@@ -269,3 +269,73 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: "startupProbe must be configured — without it liveness fires immediately and can kill MAT during registration (issue #4298)"
+
+  # Each pod hashes only its own ConfigMap, so adding or editing one pod
+  # leaves the other pod templates unchanged and does not restart them.
+  - it: pins the default pod's config checksum
+    template: deployment.yaml
+    asserts:
+      - equal:
+          path: &checksum spec.template.metadata.annotations["checksum/config"]
+          value: &mat0Checksum 288eb73b97edca343a34fe84ed276adfe9101f5df5aeca5a89eb6a75e38e47dc
+
+  - it: keeps the existing pod's config checksum when a pod is added
+    template: deployment.yaml
+    set:
+      mat-k8s-controller:
+        enabled: true
+      pods:
+        mat-1: &addedPod
+          machines:
+            compute:
+              hwType: supermicro_gb300_nvl
+              hostCount: 5
+    asserts:
+      - equal:
+          path: *checksum
+          value: *mat0Checksum
+        documentIndex: 0
+      - equal:
+          path: *checksum
+          value: &mat1Checksum 5dc8589d2049740e902e9a904a34d7c661d0a8dd3abc6144a1473d9eada4204c
+        documentIndex: 1
+
+  - it: changes only the edited pod's config checksum
+    template: deployment.yaml
+    set:
+      mat-k8s-controller:
+        enabled: true
+      pods:
+        mat-1:
+          machines:
+            compute:
+              hwType: supermicro_gb300_nvl
+              hostCount: 6
+    asserts:
+      - equal:
+          path: *checksum
+          value: *mat0Checksum
+        documentIndex: 0
+      - notEqual:
+          path: *checksum
+          value: *mat1Checksum
+        documentIndex: 1
+
+  - it: changes every pod's config checksum when a shared value changes
+    template: deployment.yaml
+    set:
+      mat-k8s-controller:
+        enabled: true
+      machineATron:
+        logFormat: compact
+      pods:
+        mat-1: *addedPod
+    asserts:
+      - notEqual:
+          path: *checksum
+          value: *mat0Checksum
+        documentIndex: 0
+      - notEqual:
+          path: *checksum
+          value: *mat1Checksum
+        documentIndex: 1

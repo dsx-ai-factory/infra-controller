@@ -15,11 +15,14 @@
  * limitations under the License.
  */
 
+use std::io;
 use std::net::IpAddr;
 use std::ops::Deref;
 use std::sync::Arc;
 
 use model::site_explorer::{EndpointExplorationError, EndpointExplorationReport};
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 
 use super::mock_endpoint_explorer::MockEndpointExplorer;
 use crate::errors::SiteExplorerResult;
@@ -40,6 +43,10 @@ impl TestSiteExplorer {
 
     pub fn endpoint_explorer(&self) -> &MockEndpointExplorer {
         self.endpoint_explorer.as_ref()
+    }
+
+    pub fn start(self, tasks: &mut JoinSet<()>, cancel_token: CancellationToken) -> io::Result<()> {
+        self.site_explorer.start(tasks, cancel_token)
     }
 
     pub fn endpoint_exploration_service(&self) -> Arc<EndpointExplorationService> {
@@ -69,8 +76,19 @@ impl TestSiteExplorer {
         self.endpoint_explorer.insert_endpoint_results(endpoints);
     }
 
-    pub async fn run_single_iteration(&self) -> SiteExplorerResult<SiteIdentifiedHosts> {
-        self.site_explorer.run_single_iteration().await
+    pub async fn wait_for_predicted_host_admission_request(&self) {
+        self.site_explorer
+            .host_reconciler
+            .predicted_host_admission_requested
+            .notified()
+            .await;
+    }
+
+    pub fn run_single_iteration(
+        &self,
+    ) -> impl Future<Output = SiteExplorerResult<SiteIdentifiedHosts>> + Send {
+        // Keep the exploration future out of each calling fixture's frame.
+        Box::pin(self.site_explorer.run_single_iteration())
     }
 }
 

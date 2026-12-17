@@ -38,6 +38,8 @@
 mod tests {
     use std::collections::HashMap;
 
+    use carbide_uuid::measured_boot::MeasurementSystemProfileId;
+    use db::TransactionVending as _;
     use db::measured_boot::interface::profile::{
         get_all_measurement_profile_attr_records, get_all_measurement_profile_records,
     };
@@ -50,7 +52,7 @@ mod tests {
     // sure the records themselves are correct.
     #[crate::sqlx_test]
     async fn test_profile_crudl(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
 
         let vals = HashMap::from([
             (String::from("sys_vendor"), String::from("dell")),
@@ -64,6 +66,29 @@ mod tests {
                 .await?;
         assert_eq!(profile1.name, String::from("my-profile"));
         assert_eq!(profile1.attrs.len(), 3);
+
+        let missing_id = MeasurementSystemProfileId::new();
+        let missing_name = "missing-profile";
+        for (missing, result) in [
+            (
+                missing_id.to_string(),
+                db::measured_boot::profile::load_from_id(&mut txn, missing_id).await,
+            ),
+            (
+                missing_name.to_owned(),
+                db::measured_boot::profile::load_from_name(&mut txn, missing_name.to_owned()).await,
+            ),
+        ] {
+            assert!(
+                matches!(result, Err(db::DatabaseError::NotFoundError { kind: "MeasurementSystemProfile", id }) if id == missing)
+            );
+        }
+        let subset = HashMap::from([("sys_vendor".to_string(), "dell".to_string())]);
+        assert!(
+            db::measured_boot::profile::load_from_attrs(&mut txn, &subset)
+                .await?
+                .is_none()
+        );
 
         // And now get the profile in various ways to make sure the
         // various ways work.
@@ -185,12 +210,12 @@ mod tests {
         ]);
 
         // Create the first profile and commit it
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         db::measured_boot::profile::new(&mut txn, Some(String::from("my-profile")), &vals).await?;
         txn.commit().await?;
 
         // Try to create a duplicate by name (should fail) - use separate txn since failure aborts it
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let dupe_by_name =
             db::measured_boot::profile::new(&mut txn, Some(String::from("my-profile")), &vals2)
                 .await;
@@ -198,7 +223,7 @@ mod tests {
         // txn is aborted due to error, don't try to use it further
 
         // Try to create a duplicate by attrs (should fail) - use separate txn
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let dupe_by_vals =
             db::measured_boot::profile::new(&mut txn, Some(String::from("my-profile2")), &vals)
                 .await;
@@ -206,7 +231,7 @@ mod tests {
         // txn is aborted due to error, don't try to use it further
 
         // Create a non-duplicate (should succeed)
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let not_a_dupe =
             db::measured_boot::profile::new(&mut txn, Some(String::from("my-profile2")), &vals2)
                 .await;
@@ -216,13 +241,45 @@ mod tests {
         Ok(())
     }
 
+    #[crate::sqlx_test]
+    async fn concurrent_profile_discovery_reuses_the_committed_profile(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use db::measured_boot::profile::match_from_attrs_or_new;
+
+        let attrs = HashMap::from([
+            ("sys_vendor".into(), "same".into()),
+            ("product_name".into(), "same".into()),
+        ]);
+        let mut first = pool.txn_begin().await?;
+        let created = match_from_attrs_or_new(&mut first, &attrs).await?;
+        let first_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(first.as_mut())
+            .await?;
+
+        let mut second = pool.txn_begin().await?;
+        let reused = {
+            let lookup = match_from_attrs_or_new(&mut second, &attrs);
+            tokio::pin!(lookup);
+            tokio::select! {
+                result = &mut lookup => panic!("profile lookup finished before commit: {result:?}"),
+                _ = crate::tests::wait_for_blocked_query(&pool, first_pid, "pg_advisory_xact_lock") => {}
+            }
+            first.commit().await?;
+            lookup.await?
+        };
+        assert_eq!(reused.profile_id, created.profile_id);
+        second.commit().await?;
+        Ok(())
+    }
+
     // test_profile_matching creates a 5 profiles. one with
     // a completely different set of attributes, and four with
     // different (but overlapping) attributes, and then makes sure
     // the matching logic works as expected.
     #[crate::sqlx_test]
     async fn test_profile_matching(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
 
         let vals1 = HashMap::from([
             (String::from("sys_vendor"), String::from("dell")),
@@ -341,6 +398,26 @@ mod tests {
             }
             Err(e) => return Err(eyre::eyre!("failed to create profile5: {}", e).into()),
         }
+
+        // An almost-matching profile is not a candidate when a required key is missing.
+        let vendor_only = HashMap::from([("sys_vendor".to_string(), "dell".to_string())]);
+        assert!(
+            db::measured_boot::profile::match_from_attrs(&mut txn, &vendor_only)
+                .await?
+                .is_none()
+        );
+        // Distinct profiles with equally many matching pairs have no unique winner.
+        let overlapping = HashMap::from([
+            ("sys_vendor".to_string(), "dell".to_string()),
+            ("bios_version".to_string(), "v2".to_string()),
+        ]);
+        db::measured_boot::profile::new(&mut txn, None, &overlapping).await?;
+        let mut tied = vals1.clone();
+        tied.extend(overlapping);
+        assert!(
+            matches!(db::measured_boot::profile::match_from_attrs(&mut txn, &tied).await,
+            Err(db::DatabaseError::Internal { message }) if message == "cannot determine most specific profile match")
+        );
 
         Ok(())
     }

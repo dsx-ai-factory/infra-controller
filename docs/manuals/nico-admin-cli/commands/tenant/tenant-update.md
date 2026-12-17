@@ -10,8 +10,8 @@ nico-admin-cli-tenant-update - Update an existing tenant
 
 ```text
 nico-admin-cli tenant update [-p|--routing-profile-type]
-[-v|--version] [-n|--name] [--extended]
-[--sort-by] [-h|--help] [TENANT_ORG]
+[-v|--version] [-n|--name] [-h|--help]
+[TENANT_ORG]
 ```
 
 ## DESCRIPTION
@@ -34,27 +34,9 @@ match the value of this parameter
 
 Organization name of the tenant
 
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
-
 `-h, --help`
 
-Print help (see a summary with -h)
+Print help (see a summary with '-h')
 
 [*TENANT_ORG*]
 

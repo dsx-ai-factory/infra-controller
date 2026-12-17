@@ -23,6 +23,8 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+bmc-backend = { path = "../bmc-backend" }
+bmc-platform = { path = "../bmc-platform" }
 carbide-api-db = { path = "../api-db", default-features = false }
 carbide-api-model = { path = "../api-model", default-features = false }
 carbide-credential-rotation = { path = "../credential-rotation", default-features = false }
@@ -38,11 +40,12 @@ config-version = { path = "../config-version", default-features = false }
 state-controller = { path = "../state-controller" }
 
 async-trait = { workspace = true }
+chrono = { workspace = true }
 eyre = { workspace = true }
-libredfish = { workspace = true }
 mac_address = { workspace = true }
 opentelemetry = { workspace = true }
 sqlx = { workspace = true }
+tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
@@ -54,10 +57,8 @@ carbide-rpc = { path = "../rpc" }
 carbide-secrets = { path = "../secrets", features = ["test-support"] }
 carbide-test-harness = { path = "../test-harness" }
 carbide-test-support = { path = "../test-support" }
-chrono = { workspace = true }
 librms = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true }
 tokio-util = { workspace = true }
 tonic = { workspace = true }
 uuid = { workspace = true }

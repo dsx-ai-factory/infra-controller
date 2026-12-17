@@ -26,6 +26,7 @@ repository.workspace = true
 # bmc-mock should be usable independently of NICo.
 # Do not add new carbide-* dependencies, including dev-dependencies.
 [dependencies]
+bmc-platform = { path = "../bmc-platform" }
 axum = { workspace = true }
 axum-extra = { features = ["typed-header"], workspace = true }
 axum-server = { features = ["tls-rustls"], workspace = true }
@@ -36,7 +37,7 @@ clap = { workspace = true }
 eyre = { workspace = true }
 flate2 = { workspace = true }
 form_urlencoded = { workspace = true }
-futures = { workspace = true }
+futures = { features = ["std"], workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }
 indexmap = { workspace = true }

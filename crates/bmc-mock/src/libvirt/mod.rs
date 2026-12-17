@@ -16,13 +16,18 @@
  */
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
+use std::process::Output;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 
+use nv_redfish::schema::computer_system::BootSourceOverrideEnabled;
 use nv_redfish::schema::resource::PowerState;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::{CancellationToken, DropGuard};
@@ -30,9 +35,10 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use crate::actor::{Actor, ActorCallbacks, ActorMailbox, ActorResult, AlarmId};
 use crate::persistence::PersistenceError;
 use crate::redfish::computer_system::{SingleSystemState, SystemState};
+use crate::state::boot::source_override::BootSourceOverride;
 use crate::{
     ActionError, BmcEvent, BmcResetUpdate, BmcState, BootOptionKind, Callbacks, DeviceEffect,
-    ResourceResetType, VirtualMediaUpdate, validate_power_reset,
+    ResourceResetType, VirtualMediaContents, VirtualMediaUpdate, validate_power_reset,
 };
 
 mod commands;
@@ -49,6 +55,10 @@ use virsh::Virsh;
 
 /// Maximum duration of one virsh attempt, including output collection.
 const VIRSH_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long an AC power cycle waits for the embedding application's tray power
+/// cycle; see [`LibvirtCallbacks::with_tray_power_cycle`]. Redfish clients commonly
+/// give a request 60 seconds, and the forced power-off comes out of the same budget.
+const TRAY_POWER_CYCLE_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Additional grace period for reaping after a kill request, independent of the command deadline.
 const VIRSH_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -88,6 +98,7 @@ impl LibvirtActor {
         }));
         let (actor, mailbox) = Actor::new();
         let (initialized, initialization) = watch::channel(false);
+        let virtual_media_returns_when_queued = config.virtual_media_returns_when_queued;
         (
             LibvirtActor {
                 actor,
@@ -102,6 +113,8 @@ impl LibvirtActor {
                 refresh_pending,
                 power_state,
                 initialized: initialization,
+                tray_power: None,
+                virtual_media_returns_when_queued,
                 _stop: guard,
             },
         )
@@ -160,6 +173,37 @@ pub struct Config {
     pub uri: String,
     pub domain: String,
     pub virtual_media_targets: BTreeMap<String, String>,
+    /// Whether the connection recreates the guest from its persistent definition
+    /// on reboot and reset, as on start. When set, the backend applies the
+    /// effective boot order before a restart and treats a completed restart as a
+    /// boot from the saved configuration, which consumes a one-time boot override.
+    /// Native libvirt keeps the running configuration across a restart; leave this
+    /// unset for it.
+    pub restart_loads_persistent_definition: bool,
+    /// Deadline for a command that changes virtual media, in place of the 30-second
+    /// deadline of other commands. A connection that imports the image when it is
+    /// inserted, instead of opening it in place, can need longer for a large image.
+    /// `None` keeps the 30-second deadline.
+    pub virtual_media_timeout: Option<Duration>,
+    /// Answer `InsertMedia` and `EjectMedia` once the change is queued, as a BMC that attaches
+    /// a remote image at once, instead of once the backend has applied it. The drive reports
+    /// the requested contents at once; the actor applies the change in order, so a later
+    /// power command runs after it. A failed insert triggers an eject. If an eject fails,
+    /// the drive reports its last confirmed contents. Use this for a connection that imports
+    /// the whole image and can take longer than a Redfish client waits.
+    pub virtual_media_returns_when_queued: bool,
+    /// Fetch inserted HTTP(S) media from their URLs again whenever a power command starts the
+    /// guest, as a BMC that streams remote media while its host boots. Before each `start`,
+    /// `reset` or `reboot` of a power command that applies the BMC's boot order (every Redfish
+    /// `ComputerSystem.Reset`), the backend applies each inserted URL medium again, in drive
+    /// order, with the same media change and deadline as `InsertMedia`; a power cycle does so
+    /// after it has stopped the guest. A restart keeps the guest running meanwhile: its media
+    /// change runs before the restart, never during it. The Reset response does not wait for
+    /// it. If a medium cannot be applied again, the backend ejects it and reports the drive
+    /// empty, so the guest cannot boot a stale copy unreported, and runs the power command; if
+    /// the eject fails too, the power command fails. For a connection that imports the whole
+    /// image when it is inserted.
+    pub reinsert_virtual_media_on_start: bool,
 }
 
 /// Backend handle that sends operations to one sequential libvirt actor.
@@ -168,7 +212,8 @@ pub struct Config {
 /// Power observations are published to Redfish, initially Off, updated at actor startup,
 /// after power commands and refresh notifications, and by polling with a five-second
 /// delay after each attempt. Actor work can delay polling; each virsh attempt has a 30-second
-/// deadline and up to five seconds of cleanup. Failed or unrecognized observations retain the last state.
+/// deadline, or the configured virtual media deadline for a media change, and up to five
+/// seconds of cleanup. Failed or unrecognized observations retain the last state.
 /// Power commands wait up to 40 seconds for the first recognized domain observation
 /// before validation, then return once enqueued. Expiry returns an internal error
 /// without enqueueing. Backend exit closes the readiness channel, and the caller
@@ -184,7 +229,21 @@ pub struct LibvirtCallbacks {
     refresh_pending: Arc<AtomicBool>,
     power_state: Arc<RwLock<PowerObservation>>,
     initialized: watch::Receiver<bool>,
+    tray_power: Option<TrayPower>,
+    virtual_media_returns_when_queued: bool,
     _stop: DropGuard,
+}
+
+type TrayPowerFuture = Pin<Box<dyn Future<Output = Result<(), ActionError>> + Send>>;
+
+/// Removes power from the rest of the compute tray; see
+/// [`LibvirtCallbacks::with_tray_power_cycle`].
+struct TrayPower(Box<dyn Fn() -> TrayPowerFuture + Send + Sync>);
+
+impl std::fmt::Debug for TrayPower {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TrayPower")
+    }
 }
 
 #[derive(Debug)]
@@ -201,9 +260,116 @@ enum LibvirtMessage {
         update: BmcResetUpdate,
         reply: oneshot::Sender<Result<(), ActionError>>,
     },
+    Session {
+        reply: oneshot::Sender<LibvirtSession>,
+    },
     Refresh,
     PersistState,
     Stop(oneshot::Sender<Result<(), PersistenceError>>),
+}
+
+/// Exclusive use of the libvirt backend by an embedding application.
+///
+/// While a session is open, the backend's actor runs only the session's requests:
+/// Redfish power commands, media changes, state refreshes and power polling queue
+/// behind it in order. Dropping the session ends it. Keep sessions short and do not
+/// await another backend operation, such as a Redfish request to this BMC, while
+/// holding one: that operation waits for the session to end.
+///
+/// Requests take `&mut self`, so a session has at most one request outstanding.
+/// A request future dropped after its request was sent does not cancel it: the
+/// backend finishes the request and discards the reply. The session's channel
+/// holds one request, so at most one more waits behind a request that is still
+/// running.
+#[derive(Debug)]
+pub struct LibvirtSession {
+    requests: mpsc::Sender<SessionRequest>,
+}
+
+#[derive(Debug)]
+enum SessionRequest {
+    Virsh {
+        arguments: Vec<OsString>,
+        reply: oneshot::Sender<eyre::Result<Output>>,
+    },
+    PowerState {
+        reply: oneshot::Sender<Option<PowerState>>,
+    },
+    Power {
+        reset_type: ResourceResetType,
+        boot_order: SessionBootOrder,
+        reply: oneshot::Sender<Result<(), ActionError>>,
+    },
+}
+
+/// Whether a session's power command applies the BMC's boot order first.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionBootOrder {
+    /// Apply the effective Redfish boot order when the command loads the saved
+    /// definition, as a Redfish `ComputerSystem.Reset` does.
+    Apply,
+    /// Leave the domain's boot configuration as the session prepared it. The
+    /// resulting boot does not use the BMC's boot configuration, so it leaves a
+    /// pending one-time boot override for the next boot that applies it.
+    ///
+    /// Use it only when the session itself prepared the boot configuration. The
+    /// backend cannot tell whether the session changed the saved definition, so a
+    /// session that has not changed it should use [`SessionBootOrder::Apply`]: the
+    /// boot then uses the effective boot order and consumes a one-time override.
+    Keep,
+}
+
+impl LibvirtSession {
+    async fn request<T>(
+        &mut self,
+        request: impl FnOnce(oneshot::Sender<T>) -> SessionRequest,
+    ) -> Result<T, ActionError> {
+        let (reply, response) = oneshot::channel();
+        self.requests.send(request(reply)).await.map_err(|error| {
+            ActionError::Internal(eyre::eyre!("libvirt session closed: {error}"))
+        })?;
+        response
+            .await
+            .map_err(|error| ActionError::Internal(error.into()))
+    }
+
+    /// Runs the configured virsh as `virsh --connect URI ARGUMENTS...` and returns
+    /// its output when it exits successfully. The arguments are passed unchanged;
+    /// they name the domain themselves.
+    pub async fn virsh(
+        &mut self,
+        arguments: impl IntoIterator<Item = impl Into<OsString>>,
+    ) -> Result<Output, ActionError> {
+        let arguments = arguments.into_iter().map(Into::into).collect();
+        self.request(|reply| SessionRequest::Virsh { arguments, reply })
+            .await?
+            .map_err(ActionError::Internal)
+    }
+
+    /// Observes the domain's power state, as the backend's polling does. `None`
+    /// means the state could not be read or was not recognized.
+    pub async fn power_state(&mut self) -> Result<Option<PowerState>, ActionError> {
+        self.request(|reply| SessionRequest::PowerState { reply })
+            .await
+    }
+
+    /// Runs a power command as a Redfish `ComputerSystem.Reset` would, with
+    /// lifecycle publication and, for [`SessionBootOrder::Apply`], boot-order
+    /// handling, and returns its outcome instead of only enqueueing it. Unlike a
+    /// Redfish request, the command is not validated against the published power
+    /// state first.
+    pub async fn power(
+        &mut self,
+        reset_type: ResourceResetType,
+        boot_order: SessionBootOrder,
+    ) -> Result<(), ActionError> {
+        self.request(|reply| SessionRequest::Power {
+            reset_type,
+            boot_order,
+            reply,
+        })
+        .await?
+    }
 }
 
 struct LibvirtBackend {
@@ -230,7 +396,7 @@ enum BootKind {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct AppliedState {
     persistent_boot_selection: Option<BootOptionKind>,
-    boot_source_override: serde_json::Value,
+    boot_source_override: BootSourceOverride,
 }
 
 impl LibvirtBackend {
@@ -283,6 +449,10 @@ impl LibvirtBackend {
             path: &self.config.virsh_path,
             uri: &self.config.uri,
             domain: &self.config.domain,
+            media_timeout: self
+                .config
+                .virtual_media_timeout
+                .unwrap_or(VIRSH_COMMAND_TIMEOUT),
         }
     }
 
@@ -350,30 +520,16 @@ impl LibvirtBackend {
 
     async fn apply_boot_source_override(
         &mut self,
-        boot_source_override: &serde_json::Value,
+        boot_source_override: &BootSourceOverride,
     ) -> Result<(), ActionError> {
-        let enabled = boot_source_override
-            .get("BootSourceOverrideEnabled")
-            .and_then(serde_json::Value::as_str);
-        let target = boot_source_override
-            .get("BootSourceOverrideTarget")
-            .and_then(serde_json::Value::as_str);
-        let devices = match (enabled, target) {
-            (Some("Disabled"), _) | (_, Some("None")) => &["hd"][..],
-            (_, Some("Cd")) => &["cdrom", "hd"][..],
-            (_, Some("Hdd")) => &["hd"][..],
-            (_, Some("Pxe" | "UefiHttp")) => &["network", "hd"][..],
-            (_, Some(target)) => {
-                return Err(ActionError::BadRequest(eyre::eyre!(
-                    "unsupported boot source override target: {target}"
-                )));
-            }
-            (_, None) => return Ok(()),
+        let Some(devices) = override_boot_devices(boot_source_override)? else {
+            return Ok(());
         };
         self.apply_boot_devices(devices)
             .await
             .map_err(ActionError::Internal)?;
-        self.restore_boot_after_power_on = enabled == Some("Once");
+        self.restore_boot_after_power_on =
+            boot_source_override.duration == Some(BootSourceOverrideEnabled::Once);
         Ok(())
     }
 
@@ -409,14 +565,45 @@ impl<C: Callbacks> From<&SingleSystemState<C>> for AppliedState {
     }
 }
 
-fn boot_source_override_is_active(boot_source_override: &serde_json::Value) -> bool {
-    let enabled = boot_source_override
-        .get("BootSourceOverrideEnabled")
-        .and_then(serde_json::Value::as_str);
-    let target = boot_source_override
-        .get("BootSourceOverrideTarget")
-        .and_then(serde_json::Value::as_str);
-    enabled != Some("Disabled") && !matches!(target, None | Some("None"))
+/// The libvirt boot devices an override selects, or None when it names no target.
+///
+/// `UsbCd` is the virtual CD of BMCs that attach it over USB, such as Supermicro's; the domain's
+/// virtual media CD-ROM stands in for it, as for `Cd`.
+fn override_boot_devices(
+    boot_source_override: &BootSourceOverride,
+) -> Result<Option<&'static [&'static str]>, ActionError> {
+    Ok(Some(
+        match (
+            boot_source_override.duration,
+            boot_source_override.target.as_deref(),
+        ) {
+            (Some(BootSourceOverrideEnabled::Disabled), _) | (_, Some("None")) => &["hd"][..],
+            (_, Some("Cd" | "UsbCd")) => &["cdrom", "hd"][..],
+            (_, Some("Hdd")) => &["hd"][..],
+            (_, Some("Pxe" | "UefiHttp")) => &["network", "hd"][..],
+            (_, Some(target)) => {
+                return Err(ActionError::BadRequest(eyre::eyre!(
+                    "unsupported boot source override target: {target}"
+                )));
+            }
+            (_, None) => return Ok(None),
+        },
+    ))
+}
+
+/// Whether the drive holds a medium read from an HTTP(S) URL.
+fn is_url_medium(contents: &VirtualMediaContents) -> bool {
+    match contents {
+        VirtualMediaContents::Inserted { image, .. } => {
+            url::Url::parse(image).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+        }
+        VirtualMediaContents::Empty => false,
+    }
+}
+
+fn boot_source_override_is_active(boot_source_override: &BootSourceOverride) -> bool {
+    boot_source_override.duration != Some(BootSourceOverrideEnabled::Disabled)
+        && !matches!(boot_source_override.target.as_deref(), None | Some("None"))
 }
 
 impl LibvirtBackend {
@@ -489,19 +676,41 @@ impl LibvirtBackend {
     async fn send_power_command(
         &mut self,
         reset_type: ResourceResetType,
+        boot_order: SessionBootOrder,
     ) -> Result<(), ActionError> {
         use ResourceResetType::*;
-        // Only a cold start loads the saved domain XML. Reboot and reset keep
-        // the running domain's boot configuration and their existing semantics.
-        if matches!(reset_type, On | ForceOn | PowerCycle | FullPowerCycle) {
+        // Natively, only a cold start loads the saved domain XML. Reboot and reset
+        // keep the running domain's boot configuration, unless the connection
+        // recreates the guest from its persistent definition on restart too.
+        let restart_is_cold = self.config.restart_loads_persistent_definition;
+        if boot_order == SessionBootOrder::Apply
+            && (matches!(reset_type, On | ForceOn | PowerCycle | FullPowerCycle)
+                || (restart_is_cold && matches!(reset_type, GracefulRestart | ForceRestart)))
+        {
             self.reapply_effective_boot_order().await?;
         }
         for command in VirshCommand::power(reset_type)? {
             let boot = match command {
+                // A Keep command boots the configuration its session prepared,
+                // not the BMC's, so it does not consume a one-time override.
+                VirshCommand::Start | VirshCommand::Reset | VirshCommand::Reboot
+                    if boot_order == SessionBootOrder::Keep =>
+                {
+                    Some(BootKind::Warm)
+                }
                 VirshCommand::Start => Some(BootKind::Cold),
+                VirshCommand::Reset | VirshCommand::Reboot if restart_is_cold => {
+                    Some(BootKind::Cold)
+                }
                 VirshCommand::Reset | VirshCommand::Reboot => Some(BootKind::Warm),
                 _ => None,
             };
+            if boot.is_some()
+                && boot_order == SessionBootOrder::Apply
+                && self.config.reinsert_virtual_media_on_start
+            {
+                self.reinsert_virtual_media().await?;
+            }
             self.virsh()
                 .execute(command)
                 .await
@@ -513,6 +722,95 @@ impl LibvirtBackend {
             }
         }
         Ok(())
+    }
+
+    /// Applies each inserted HTTP(S) medium again, in drive order, so the connection fetches it
+    /// from its URL for the boot that follows; see [`Config::reinsert_virtual_media_on_start`].
+    async fn reinsert_virtual_media(&self) -> Result<(), ActionError> {
+        let Some(state) = self.system_state.as_ref().and_then(Weak::upgrade) else {
+            return Ok(());
+        };
+        let Some(media) = state
+            .controlled_system()
+            .and_then(SingleSystemState::virtual_media)
+        else {
+            return Ok(());
+        };
+        let lifecycle = MediaLifecycle::new(self.virsh(), &self.config.virtual_media_targets);
+        for device_id in media.device_ids() {
+            // A drive that is locked has a change queued behind this command, which applies
+            // its own contents.
+            let Some(guard) = media.drive(device_id).and_then(|drive| drive.try_lock()) else {
+                continue;
+            };
+            let contents = guard.contents();
+            if !is_url_medium(&contents) {
+                continue;
+            }
+            let Err(error) = lifecycle.apply(device_id, &contents).await else {
+                continue;
+            };
+            tracing::warn!(domain = %self.config.domain, device = device_id, %error, "could not fetch virtual media again; ejecting it");
+            // The connection may still hold the copy it fetched before.
+            lifecycle
+                .apply(device_id, &VirtualMediaContents::Empty)
+                .await?;
+            guard.clear();
+        }
+        Ok(())
+    }
+
+    async fn execute_power_command(
+        &mut self,
+        reset_type: ResourceResetType,
+        boot_order: SessionBootOrder,
+    ) -> Result<(), ActionError> {
+        if matches!(reset_type, ResourceResetType::PowerCycle) {
+            self.power_state
+                .write()
+                .expect("power state lock poisoned")
+                .cycling = true;
+            self.publish_power_state(PowerState::Off);
+        }
+        let result = self.send_power_command(reset_type, boot_order).await;
+        match &result {
+            Ok(()) => {
+                if let Some(state) = self.bmc_state.upgrade() {
+                    state.record_power_command_completed(reset_type);
+                }
+            }
+            Err(error) => {
+                tracing::error!(domain = %self.config.domain, ?reset_type, %error, "libvirt power command failed");
+            }
+        }
+        self.refresh_power_state().await;
+        self.power_state
+            .write()
+            .expect("power state lock poisoned")
+            .cycling = false;
+        result
+    }
+
+    async fn session_request(&mut self, request: SessionRequest) {
+        match request {
+            SessionRequest::Virsh { arguments, reply } => {
+                reply
+                    .send(self.virsh().execute_arguments(&arguments).await)
+                    .ok();
+            }
+            SessionRequest::PowerState { reply } => {
+                reply.send(self.observe_power_state().await).ok();
+            }
+            SessionRequest::Power {
+                reset_type,
+                boot_order,
+                reply,
+            } => {
+                reply
+                    .send(self.execute_power_command(reset_type, boot_order).await)
+                    .ok();
+            }
+        }
     }
 
     async fn refresh(&mut self) {
@@ -553,8 +851,27 @@ impl ActorCallbacks<LibvirtMessage> for LibvirtBackend {
             LibvirtMessage::SetVirtualMedia { update, reply } => {
                 let media = MediaLifecycle::new(self.virsh(), &self.config.virtual_media_targets);
                 let result = media.apply(&update.device_id, &update.contents).await;
-                if result.is_ok() {
-                    update.commit();
+                match &result {
+                    Ok(()) => update.commit(),
+                    // The drive reported the contents when the change was queued.
+                    Err(error) if self.config.virtual_media_returns_when_queued => {
+                        tracing::warn!(device = %update.device_id, %error, "queued virtual media change failed");
+                        // A failed insert can leave the previous image attached. Do not
+                        // report an empty drive until the backend confirms the eject.
+                        if matches!(update.contents, VirtualMediaContents::Inserted { .. }) {
+                            match media
+                                .apply(&update.device_id, &VirtualMediaContents::Empty)
+                                .await
+                            {
+                                Ok(()) => update.fail(),
+                                Err(error) => tracing::warn!(
+                                    device = %update.device_id, %error,
+                                    "could not eject previous virtual media after failed insert"
+                                ),
+                            }
+                        }
+                    }
+                    Err(_) => {}
                 }
                 // Publication belongs to the actor even if the HTTP caller has gone away.
                 reply.send(result).ok();
@@ -591,21 +908,22 @@ impl ActorCallbacks<LibvirtMessage> for LibvirtBackend {
                 ActorResult::Noop
             }
             LibvirtMessage::SendPowerCommand { reset_type } => {
-                if matches!(reset_type, ResourceResetType::PowerCycle) {
-                    self.power_state
-                        .write()
-                        .expect("power state lock poisoned")
-                        .cycling = true;
-                    self.publish_power_state(PowerState::Off);
-                }
-                if let Err(error) = self.send_power_command(reset_type).await {
-                    tracing::error!(domain = %self.config.domain, ?reset_type, %error, "libvirt power command failed");
+                // Failures are logged; a Redfish caller observes the published state.
+                self.execute_power_command(reset_type, SessionBootOrder::Apply)
+                    .await
+                    .ok();
+                ActorResult::Noop
+            }
+            LibvirtMessage::Session { reply } => {
+                // One queued request: the session's `&mut self` requests allow at
+                // most one outstanding, plus one sent after a cancelled request.
+                let (requests, mut received) = mpsc::channel(1);
+                if reply.send(LibvirtSession { requests }).is_ok() {
+                    while let Some(request) = received.recv().await {
+                        self.session_request(request).await;
+                    }
                 }
                 self.refresh_power_state().await;
-                self.power_state
-                    .write()
-                    .expect("power state lock poisoned")
-                    .cycling = false;
                 ActorResult::Noop
             }
             LibvirtMessage::Refresh => {
@@ -621,6 +939,45 @@ impl ActorCallbacks<LibvirtMessage> for LibvirtBackend {
 }
 
 impl LibvirtCallbacks {
+    /// Lets the backend serve an AC power cycle ([`DeviceEffect::AuxPowerCycle`]).
+    ///
+    /// A libvirt domain is one machine, so the backend alone cannot reach the DPUs
+    /// that share the compute tray's power. `cycle` is the embedding application's
+    /// way to them: the backend forces its own domain off first, then awaits
+    /// `cycle`, which must return only once every other device in the tray is
+    /// powered off, or an error if it could not do that. The BMC reports success
+    /// to its client only when `cycle` does. Without it the backend rejects the
+    /// effect, because powering off the domain alone is not an AC power cycle.
+    ///
+    /// The backend holds a [`LibvirtSession`] from the forced power-off until
+    /// `cycle` returns, so a power command that arrives during the cycle queues
+    /// behind it and the domain is still off when the cycle reports success.
+    /// `cycle` therefore must not await an operation of this backend, such as a
+    /// Redfish request to this BMC. It has 45 seconds: after that the backend
+    /// drops the future and the effect fails with [`ActionError::Internal`].
+    /// Clients repeat a failed AC power cycle, so `cycle` should be safe to run
+    /// again.
+    #[must_use]
+    pub fn with_tray_power_cycle<F, Fut>(mut self, cycle: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), ActionError>> + Send + 'static,
+    {
+        self.tray_power = Some(TrayPower(Box::new(move || Box::pin(cycle()))));
+        self
+    }
+
+    /// Opens a [`LibvirtSession`] once the backend's earlier operations have finished.
+    pub async fn session(&self) -> Result<LibvirtSession, ActionError> {
+        let (reply, response) = oneshot::channel();
+        self.mailbox
+            .send(LibvirtMessage::Session { reply })
+            .map_err(|error| ActionError::Internal(error.into()))?;
+        response
+            .await
+            .map_err(|error| ActionError::Internal(error.into()))
+    }
+
     /// Flushes the latest BMC state and stops the actor after the application stops HTTP requests.
     /// The owner must still join its supervised task. A failed final save is returned to the owner.
     pub async fn finish(&self) -> eyre::Result<()> {
@@ -634,6 +991,14 @@ impl LibvirtCallbacks {
 impl Callbacks for LibvirtCallbacks {
     async fn set_virtual_media(&self, update: VirtualMediaUpdate) -> Result<(), ActionError> {
         let (reply, response) = oneshot::channel();
+        if self.virtual_media_returns_when_queued {
+            update.publish_pending();
+            self.mailbox
+                .send(LibvirtMessage::SetVirtualMedia { update, reply })
+                .map_err(|error| ActionError::Internal(error.into()))?;
+            drop(response);
+            return Ok(());
+        }
         self.mailbox
             .send(LibvirtMessage::SetVirtualMedia { update, reply })
             .map_err(|error| ActionError::Internal(error.into()))?;
@@ -675,12 +1040,37 @@ impl Callbacks for LibvirtCallbacks {
             .map_err(|err| ActionError::Internal(err.into()))
     }
 
-    /// A factory reset changes only BMC state; other effects are not modeled.
+    /// A factory reset changes only BMC state. An AC power cycle is served only
+    /// with [`LibvirtCallbacks::with_tray_power_cycle`].
     async fn device_effect(&self, effect: DeviceEffect) -> Result<(), ActionError> {
-        let DeviceEffect::ResetBmcToDefaults(update) = effect else {
-            return Err(ActionError::BadRequest(eyre::eyre!(
-                "bmc-mock: backend does not support device effect {effect:?}"
-            )));
+        let update = match effect {
+            DeviceEffect::ResetBmcToDefaults(update) => update,
+            DeviceEffect::AuxPowerCycle => {
+                let Some(tray_power) = &self.tray_power else {
+                    return Err(ActionError::BadRequest(eyre::eyre!(
+                        "bmc-mock: backend does not support device effect {effect:?}"
+                    )));
+                };
+                // The cycle applies whatever the power state is and leaves the
+                // domain off; an unreadable state is treated as not off.
+                let mut session = self.session().await?;
+                if session.power_state().await? != Some(PowerState::Off) {
+                    session
+                        .power(ResourceResetType::ForceOff, SessionBootOrder::Keep)
+                        .await?;
+                }
+                // The session stays open across the tray's cycle: a power command
+                // sent meanwhile waits for it, so it cannot start the domain
+                // before the cycle reports that the tray is off.
+                let cycled = tokio::time::timeout(TRAY_POWER_CYCLE_TIMEOUT, (tray_power.0)()).await;
+                drop(session);
+                return cycled.map_err(|error| {
+                    ActionError::Internal(
+                        eyre::Report::new(error)
+                            .wrap_err("timed out waiting for the tray power cycle"),
+                    )
+                })?;
+            }
         };
         let (reply, response) = oneshot::channel();
         self.mailbox

@@ -23,6 +23,7 @@ use carbide_uuid::rack::{RackGroupId, RackId, RackProfileId};
 use carbide_uuid::switch::SwitchId;
 use chrono::{DateTime, Utc};
 use config_version::{ConfigVersion, Versioned};
+use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgRow;
 use sqlx::{FromRow, Row};
@@ -90,6 +91,10 @@ pub struct FirmwareUpgradeJob {
     pub status: Option<FirmwareProgressState>,
     pub started_at: Option<DateTime<Utc>>,
     pub completed_at: Option<DateTime<Utc>>,
+    /// Supplemental ingestion firmware started after all rack maintenance finished.
+    /// Resume Completed instead of repeating NVOS, rack reboots, and NMX setup.
+    #[serde(default)]
+    pub return_to_completed: bool,
     #[serde(default)]
     pub batch_job_ids: Vec<String>,
     #[serde(default)]
@@ -98,6 +103,11 @@ pub struct FirmwareUpgradeJob {
     pub switches: Vec<FirmwareUpgradeDeviceStatus>,
     #[serde(default)]
     pub power_shelves: Vec<FirmwareUpgradeDeviceStatus>,
+    /// Shelves admitted to this automatic ingestion cycle's controller requests.
+    /// Separate from RMS handles because the backend may not return shelf jobs.
+    /// Missing on predecessor jobs; polling recovers membership from rack-owned requests.
+    #[serde(default)]
+    pub ingestion_power_shelf_ids: Option<Vec<PowerShelfId>>,
 }
 
 impl FirmwareUpgradeJob {
@@ -118,6 +128,9 @@ impl FirmwareUpgradeJob {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NvosUpdateJob {
+    /// On-demand selection retained after maintenance scope cleanup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<RackNvosUpdateRequest>,
     pub job_id: Option<String>,
     pub firmware_id: String,
     pub image_filename: String,
@@ -128,6 +141,24 @@ pub struct NvosUpdateJob {
     pub completed_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub switches: Vec<NvosUpdateSwitchStatus>,
+}
+
+/// Request facts needed to interpret the retained NVOS job after scope cleanup.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RackNvosUpdateRequest {
+    /// Stable public target for this request, independent of later rack jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_version: Option<String>,
+    /// Server acceptance boundary for excluding predecessor device results.
+    pub requested_at: DateTime<Utc>,
+    /// Switches submitted for NVOS, or selected for a pre-dispatch skip/failure.
+    pub switch_ids: Vec<SwitchId>,
+    /// This cycle has hardware firmware results to aggregate with NVOS.
+    pub firmware: bool,
+    /// The controller deliberately skipped NVOS without submitting a backend job.
+    pub skipped: bool,
+    /// Terminal controller failure, including pre-job and password recovery errors.
+    pub failure: Option<String>,
 }
 
 impl NvosUpdateJob {
@@ -170,9 +201,9 @@ pub struct NvosUpdateSwitchStatus {
 ///
 /// The state starts at [`Self::NotStarted`], advances to [`Self::InProgress`]
 /// after the backend accepts a recovery job, and reaches [`Self::Completed`]
-/// after the backend confirms the desired password. A backend-reported failure
-/// transitions the rack to [`RackState::Error`]. An unresolved job returns the
-/// state to [`Self::NotStarted`] so the same credentials can be resubmitted.
+/// after the backend confirms the desired password, or [`Self::Failed`] when
+/// recovery cannot succeed. An unresolved job returns the state to
+/// [`Self::NotStarted`] so the same credentials can be resubmitted.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum NvosPasswordUpdateState {
@@ -188,6 +219,22 @@ pub enum NvosPasswordUpdateState {
 
     /// RMS confirmed the desired password.
     Completed,
+
+    /// Recovery cannot succeed for this switch; it is not retried.
+    Failed {
+        /// Backend job that reported the failure; None when recovery could not
+        /// be submitted.
+        job_id: Option<String>,
+        /// Why recovery failed.
+        cause: String,
+    },
+}
+
+impl NvosPasswordUpdateState {
+    /// Whether recovery has finished, successfully or not.
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Completed | Self::Failed { .. })
+    }
 }
 
 /// Per-device input passed to RMS when starting a firmware upgrade.
@@ -345,10 +392,58 @@ pub fn derive_rack_aggregate_health(sources: &HealthReportSources) -> health_rep
     }
     let mut output = health_report::HealthReport::empty("rack-aggregate-health".to_string());
     for report in sources.merges.values() {
-        output.merge(report);
+        if report.source == health_report::HealthReport::RACK_FIRMWARE_SOURCE {
+            output.merge(&summarize_firmware_mismatches(report));
+        } else {
+            output.merge(report);
+        }
     }
     output.observed_at = Some(chrono::Utc::now());
     output
+}
+
+/// Summarizes component evidence without changing its persisted recovery state.
+/// The timestamp is the earliest outstanding mismatch; the target is the rack.
+fn summarize_firmware_mismatches(
+    report: &health_report::HealthReport,
+) -> health_report::HealthReport {
+    let probe_id = health_report::HealthProbeId::rack_firmware_mismatch();
+    let mut mismatches = report
+        .alerts
+        .iter()
+        .filter(|alert| alert.id == probe_id)
+        .collect::<Vec<_>>();
+    if mismatches.is_empty() {
+        return report.clone();
+    }
+    mismatches.sort_by(|first, second| first.target.cmp(&second.target));
+    let summary = health_report::HealthProbeAlert {
+        id: probe_id.clone(),
+        target: None,
+        in_alert_since: mismatches
+            .iter()
+            .filter_map(|alert| alert.in_alert_since)
+            .min(),
+        message: format!(
+            "Firmware version mismatch in {} rack component(s):\n{}",
+            mismatches.len(),
+            mismatches
+                .iter()
+                .map(|alert| alert.message.as_str())
+                .join("\n"),
+        ),
+        tenant_message: None,
+        classifications: mismatches
+            .iter()
+            .flat_map(|alert| alert.classifications.iter().cloned())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect(),
+    };
+    let mut report = report.clone();
+    report.alerts.retain(|alert| alert.id != probe_id);
+    report.alerts.push(summary);
+    report
 }
 
 /// SQL `NULL` maps to `None` for `controller_state_outcome`,
@@ -421,40 +516,37 @@ impl<'r> FromRow<'r, PgRow> for Rack {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RackErrorRecoveryPolicy {
-    /// The rack returns to Ready after all attached components become Ready.
+    /// The rack returns to Ready when no switch or power shelf is in Error
+    /// and no machine is Failed.
     /// Also applies when a persisted Error state has no recovery metadata.
     #[default]
     ComponentsReady,
 
-    /// The rack remains in Error until an operator requests rack maintenance.
+    /// Retired: rack maintenance now runs on the NVLink Domain. A rack
+    /// persisted with this policy recovers as [`Self::ComponentsReady`].
     MaintenanceRequestRequired,
 }
 
 /// State of a Rack as tracked by the controller.
 ///
-/// The rack progresses through discovery and maintenance phases, then enters
-/// validation where partitions (groups of nodes) are validated by an external
-/// service (RVS).
+/// The rack controller only counts discovered devices, checks them against
+/// the rack profile, and raises alerts. Firmware, NVOS, power reset and NMX
+/// configuration run on the rack's NVLink Domain. Rack validation is retired.
 ///
 /// ## State Flow
 ///
 /// ```text
-/// Created -> Discovering -> Maintenance -> Validating -> Ready
-///                ^               |              |          |  |
-///                |               v              v          |  |
-///                |            Error <------  Error         |  |
-///                |                                         |  |
-///                +--- topology_changed --------------------+  |
-///                                                             |
-///           Maintenance <--- reprovision_requested -----------+
+/// Created -> Discovering -> Ready
+///                ^            |  ^
+///                |            |  |
+///                +-- topology_changed
+///                             v  |
+///                            Error
 /// ```
 ///
-/// ### Maintenance Sub-states
-///
-/// ```text
-/// FirmwareUpgrade -> NVOSUpdate -> [PowerSequence(PowerReset)]
-///   -> ConfigureNmxCluster -> Completed -> Validating(Pending)
-/// ```
+/// `Maintenance` and `Validating` are retired and stay only so persisted
+/// racks decode. A rack persisted in either state returns to Ready on its next
+/// controller iteration; Ready does not mean validation ran.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum RackState {
@@ -464,27 +556,23 @@ pub enum RackState {
     #[serde(alias = "expected", alias = "unknown")]
     Created,
 
-    /// Discovery in progress - waiting for all expected devices to appear
-    /// and reach ManagedHostState::Ready.
+    /// Discovery waits for the rack profile's minimum number of ready switches.
+    /// Compute tray and power shelf counts and readiness do not gate this state.
     Discovering,
 
-    /// Rack is in the validation phase. The sub-state tracks progress from
-    /// waiting for RVS through partition-level pass/fail to a final verdict.
-    ///
-    /// The active RVS run ID is stored inside each non-`Pending` substate of
-    /// `rack_validation`. It is set on the `Pending -> InProgress` transition
-    /// when Carbide first observes an `rv.run-id` label on a rack machine.
+    /// Retired validation phase, kept so persisted racks decode. A rack in
+    /// this state moves to Ready without running validation.
     #[serde(alias = "validation")]
     Validating {
         #[serde(alias = "rack_validation")]
         validating_state: RackValidationState,
     },
 
-    /// Rack is fully validated and ready for production workloads.
+    /// Rack has its expected devices and no current failure.
     Ready,
 
-    /// Rack is undergoing maintenance (firmware upgrade, power sequencing, etc.).
-    /// Maintenance happens after discovery and before validation.
+    /// Retired maintenance phase, kept so persisted racks decode. Maintenance
+    /// runs on the rack's NVLink Domain; a rack in this state moves to Ready.
     Maintenance {
         #[serde(alias = "rack_maintenance")]
         maintenance_state: RackMaintenanceState,
@@ -492,7 +580,8 @@ pub enum RackState {
 
     /// There is error in the Rack; Rack can not be used if it's in error.
     Error {
-        /// Description of the failure that moved the rack to Error.
+        /// Current terminal component failures, or the maintenance failure that
+        /// requires a new request before the rack can recover.
         cause: String,
 
         /// Certificate diagnostics, absent for older rows and unrelated errors.
@@ -509,17 +598,13 @@ pub enum RackState {
     Deleting,
 }
 
-/// Sub-states of rack maintenance.
-///
-/// The rack enters maintenance after discovery (all devices found, all machines
-/// ready) and exits into `Validation(Pending)` once maintenance is complete,
-/// at which point the validation flow takes over.
+/// Sub-states of maintenance, run by an NVLink Domain.
 ///
 /// ## Sub-state Flow
 ///
 /// ```text
 /// FirmwareUpgrade -> NVOSUpdate -> [PowerSequence(PowerReset)]
-///   -> ConfigureNmxCluster -> Completed -> Validating(Pending)
+///   -> ConfigureNmxCluster -> Completed -> Ready
 /// ```
 /// Ingestion resets compute hosts only after an actual NVOS update succeeds.
 /// On-demand maintenance resets only for an explicit PowerSequence activity,
@@ -786,29 +871,6 @@ impl Display for RackState {
     }
 }
 
-/// Machine metadata labels set by RVS to communicate validation state.
-pub enum MachineRvLabels {
-    /// Partition ID grouping nodes into validation partitions.
-    PartitionId,
-    /// Run correlation ID -- used to filter stale labels from prior runs.
-    RunId,
-    /// Per-node validation status.
-    State,
-    /// Failure description (only when status is `fail`).
-    FailDesc,
-}
-
-impl MachineRvLabels {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            MachineRvLabels::PartitionId => "rv.part-id",
-            MachineRvLabels::RunId => "rv.run-id",
-            MachineRvLabels::State => "rv.st",
-            MachineRvLabels::FailDesc => "rv.fail-desc",
-        }
-    }
-}
-
 /// Individual maintenance activities that can be performed during on-demand
 /// rack maintenance. When the activities list on [`MaintenanceScope`] is
 /// empty, all non-power activities are performed. Compute resets require an
@@ -872,6 +934,9 @@ impl std::fmt::Display for MaintenanceActivity {
 /// is maintained.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct MaintenanceScope {
+    /// Durable CM action reference, absent for legacy work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_id: Option<uuid::Uuid>,
     #[serde(default)]
     pub machine_ids: Vec<HostMachineId>,
     #[serde(default)]
@@ -888,6 +953,11 @@ pub struct MaintenanceScope {
     /// this request's result from a leftover of the previous one.
     #[serde(default)]
     pub requested_at: Option<DateTime<Utc>>,
+    /// Rack the request was made through, stamped by the server on acceptance.
+    /// Selected devices always belong to it, so a scope that is not full-rack
+    /// applies only to this rack of its NVLink Domain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_rack_id: Option<RackId>,
 }
 
 impl MaintenanceScope {
@@ -895,6 +965,13 @@ impl MaintenanceScope {
     /// maintenance applies to every device in the rack.
     pub fn is_full_rack(&self) -> bool {
         self.machine_ids.is_empty() && self.switch_ids.is_empty() && self.power_shelf_ids.is_empty()
+    }
+
+    /// Whether this request applies to `rack_id`: a full-rack request covers
+    /// every rack of the Domain, any other covers only the rack it was made
+    /// through.
+    pub fn applies_to_rack(&self, rack_id: &RackId) -> bool {
+        self.is_full_rack() || self.requested_rack_id.as_ref() == Some(rack_id)
     }
 
     /// Selects an activity; PowerSequence requires explicit membership even
@@ -910,10 +987,11 @@ impl MaintenanceScope {
     /// (`AlreadyPending`) from a different one arriving while it is still in
     /// flight (`Busy`).
     ///
-    /// This deliberately ignores [`Self::requested_at`]. That field is stamped
-    /// on acceptance, so the pending scope always carries one and an incoming
-    /// scope never does; comparing it would make every resubmission look like a
-    /// different request and turn an idempotent retry into a spurious `Busy`.
+    /// This deliberately ignores [`Self::requested_at`] and
+    /// [`Self::requested_rack_id`]. They are stamped on acceptance, so the
+    /// pending scope always carries them and an incoming scope never does;
+    /// comparing them would make every resubmission look like a different
+    /// request and turn an idempotent retry into a spurious `Busy`.
     pub fn same_request(&self, other: &Self) -> bool {
         let Self {
             machine_ids,
@@ -921,6 +999,8 @@ impl MaintenanceScope {
             power_shelf_ids,
             activities,
             requested_at: _,
+            requested_rack_id: _,
+            action_id: _,
         } = self;
         *machine_ids == other.machine_ids
             && *switch_ids == other.switch_ids
@@ -937,8 +1017,8 @@ pub struct RackConfig {
     #[serde(default)]
     pub ingestion_in_progress: bool,
 
-    /// When set, the Ready state handler will transition back to Maintenance
-    /// to re-provision the rack to a new version.
+    /// Retired: the rack controller no longer acts on this flag; reprovision
+    /// the rack through its NVLink Domain.
     #[serde(default)]
     pub reprovision_requested: bool,
 
@@ -947,9 +1027,8 @@ pub struct RackConfig {
     #[serde(default)]
     pub topology_changed: bool,
 
-    /// On-demand maintenance request. When `Some`, the rack state handler
-    /// (in Ready or Error) transitions the rack to Maintenance. The scope
-    /// selects full-rack vs partial-rack and which activities to run.
+    /// Retired: on-demand maintenance requests go to the rack's NVLink Domain.
+    /// The rack controller clears a value left by a retired workflow.
     #[serde(default)]
     pub maintenance_requested: Option<MaintenanceScope>,
 
@@ -1039,6 +1118,102 @@ mod tests {
     use carbide_uuid::switch::{SwitchIdSource, SwitchType};
 
     use super::*;
+
+    #[test]
+    fn maintenance_scope_applies_to_selected_rack() {
+        use carbide_test_support::value_scenarios;
+
+        let rack_a = RackId::new("rack-a");
+        let rack_b = RackId::new("rack-b");
+        let gpu_on_a = MaintenanceScope {
+            machine_ids: vec![
+                "fm100htes3rn1npvbtm5qd57dkilaag7ljugl1llmm7rfuq1ov50i0rpl30"
+                    .parse()
+                    .unwrap(),
+            ],
+            requested_rack_id: Some(rack_a.clone()),
+            ..Default::default()
+        };
+        value_scenarios!(
+            run = |(scope, rack): (MaintenanceScope, &RackId)| scope.applies_to_rack(rack);
+            "a full-rack request covers every rack of the Domain" {
+                (MaintenanceScope::default(), &rack_b) => true,
+            }
+            "a device request covers the rack it was made through" {
+                (gpu_on_a.clone(), &rack_a) => true,
+            }
+            "a device request does not cover the other racks" {
+                (gpu_on_a.clone(), &rack_b) => false,
+            }
+            "a device request without a requested rack covers none" {
+                (MaintenanceScope { requested_rack_id: None, ..gpu_on_a }, &rack_a) => false,
+            }
+        );
+    }
+
+    #[test]
+    fn rack_firmware_summary_preserves_evidence_and_override_semantics() {
+        use health_report::{
+            HealthAlertClassification, HealthProbeAlert, HealthProbeId, HealthReport,
+        };
+
+        let started = Utc::now();
+        let mut report = HealthReport::empty(HealthReport::RACK_FIRMWARE_SOURCE.to_string());
+        report.alerts = [
+            ("switch/BMC", "switch BMC: 1 versus 2", started),
+            (
+                "compute/BIOS",
+                "compute BIOS: 3 versus 4",
+                started - chrono::Duration::seconds(1),
+            ),
+        ]
+        .into_iter()
+        .map(|(target, message, in_alert_since)| HealthProbeAlert {
+            id: HealthProbeId::rack_firmware_mismatch(),
+            target: Some(target.to_string()),
+            message: message.to_string(),
+            in_alert_since: Some(in_alert_since),
+            tenant_message: None,
+            classifications: vec![HealthAlertClassification::hardware()],
+        })
+        .collect();
+        let mut sources = HealthReportSources::default();
+        sources.merges.insert(report.source.clone(), report.clone());
+        let aggregate = derive_rack_aggregate_health(&sources);
+        let [alert] = aggregate.alerts.as_slice() else {
+            panic!("expected one rack firmware summary");
+        };
+        assert_eq!(alert.id, HealthProbeId::rack_firmware_mismatch());
+        assert_eq!(alert.target, None);
+        assert_eq!(
+            alert.in_alert_since,
+            Some(started - chrono::Duration::seconds(1))
+        );
+        assert_eq!(
+            alert.classifications,
+            vec![HealthAlertClassification::hardware()]
+        );
+        assert_eq!(
+            alert.message,
+            "Firmware version mismatch in 2 rack component(s):\ncompute BIOS: 3 versus 4\nswitch BMC: 1 versus 2"
+        );
+        assert_eq!(sources.merges[HealthReport::RACK_FIRMWARE_SOURCE], report);
+
+        let mut external_report = report;
+        external_report.source = "operator".to_string();
+        let mut external_sources = HealthReportSources::default();
+        external_sources
+            .merges
+            .insert(external_report.source.clone(), external_report.clone());
+        let mut expected_alerts = external_report.alerts.clone();
+        expected_alerts.sort_by(|first, second| first.target.cmp(&second.target));
+        assert_eq!(
+            derive_rack_aggregate_health(&external_sources).alerts,
+            expected_alerts
+        );
+        sources.replace = Some(external_report.clone());
+        assert_eq!(derive_rack_aggregate_health(&sources), external_report);
+    }
 
     #[test]
     fn power_sequence_preserves_legacy_states_and_submitted_targets() {
@@ -1366,6 +1541,25 @@ mod tests {
         assert_eq!(status.password_update, NvosPasswordUpdateState::NotStarted);
     }
 
+    #[test]
+    fn predecessor_nvos_job_has_no_request_metadata() {
+        let job: NvosUpdateJob = serde_json::from_str(r#"{"job_id":null,"firmware_id":"fw","image_filename":"nvos.img","local_file_path":"","version":null,"status":"completed","started_at":null,"completed_at":null}"#).unwrap();
+        assert!(job.request.is_none());
+    }
+
+    #[test]
+    fn predecessor_nvos_request_has_no_captured_target() {
+        let request: RackNvosUpdateRequest = serde_json::from_value(serde_json::json!({
+            "requested_at": "2026-11-19T00:00:00Z",
+            "switch_ids": [],
+            "firmware": true,
+            "skipped": false,
+            "failure": null
+        }))
+        .unwrap();
+        assert!(request.target_version.is_none());
+    }
+
     // ── Rack::check_accepts_maintenance ─────────────────────────────────
 
     fn test_rack(state: RackState, maintenance_requested: Option<MaintenanceScope>) -> Rack {
@@ -1486,6 +1680,52 @@ mod tests {
                 state
             );
         }
+    }
+
+    #[test]
+    fn firmware_upgrade_job_preserves_shelf_membership() {
+        for ids in [
+            None,
+            Some(Vec::new()),
+            Some(vec![PowerShelfId::from(uuid::Uuid::from_bytes([1; 16]))]),
+        ] {
+            let mut wire = serde_json::json!({ "job_id": null, "status": null, "started_at": null, "completed_at": null });
+            if let Some(ids) = &ids {
+                wire["ingestion_power_shelf_ids"] = serde_json::to_value(ids).unwrap();
+            }
+            let job: FirmwareUpgradeJob = serde_json::from_value(wire).unwrap();
+            let reloaded: FirmwareUpgradeJob =
+                serde_json::from_str(&serde_json::to_string(&job).unwrap()).unwrap();
+            assert_eq!(reloaded.ingestion_power_shelf_ids, ids);
+        }
+    }
+
+    #[test]
+    fn firmware_upgrade_job_preserves_completed_return_marker() {
+        scenarios!(
+            run = |marker: Option<bool>| -> Result<bool, String> {
+                // Predecessor job JSON has no return marker or device lists.
+                let mut wire = serde_json::json!({
+                    "job_id": "parent-job", "status": "in_progress",
+                    "started_at": null, "completed_at": null
+                });
+                if let Some(marker) = marker {
+                    wire["return_to_completed"] = serde_json::json!(marker);
+                }
+                let job: FirmwareUpgradeJob = serde_json::from_value(wire).map_err(|error| error.to_string())?;
+                let persisted = serde_json::to_string(&job).map_err(|error| error.to_string())?;
+                let resumed: FirmwareUpgradeJob =
+                    serde_json::from_str(&persisted).map_err(|error| error.to_string())?;
+                Ok(resumed.return_to_completed)
+            };
+            "legacy and normal jobs retain the normal maintenance continuation" {
+                None => Yields(false),
+                Some(false) => Yields(false),
+            }
+            "supplemental jobs retain their continuation after reload" {
+                Some(true) => Yields(true),
+            }
+        );
     }
 
     #[test]

@@ -6,6 +6,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use carbide_resource_pool_api::v1;
+use db::TransactionVending as _;
+use db::db_read::PgPoolReader;
 use db::resource_pool::{binding, registration as storage};
 use db::test_support::postgres::{wait_for_blocked_queries, wait_for_blocked_query};
 use model::resource_pool::registration::ResourcePoolRegistration;
@@ -20,11 +22,12 @@ use tonic::Code;
 use uuid::Uuid;
 
 use super::{
-    PreparedRegistration, RegistrationError, accepted, accepted_in_transaction, define,
-    latest_accepted, prepare, resume,
+    PreparedRegistration, RegistrationError, accepted, define, latest_accepted, prepare,
+    read_accepted_definition, resume,
 };
 use crate::grpc::test_server::{Fault, FaultProvider, Gate, TestServer, bounded, pool, provider};
-use crate::grpc::{GrpcResourcePoolBackend, GrpcResourcePoolError, MAX_MESSAGE_BYTES};
+use crate::grpc::{GrpcResourcePoolBackend, GrpcResourcePoolError};
+use crate::provider::{MAX_MESSAGE_BYTES, ResourcePoolProvider};
 use crate::transaction::DATABASE_WAIT_TIMEOUT;
 use crate::value::ResourcePoolEligibility;
 
@@ -36,7 +39,7 @@ struct Harness {
     database: PgPool,
     binding: ResourcePoolBinding,
     server: TestServer,
-    backend: GrpcResourcePoolBackend,
+    backend: ResourcePoolProvider,
     provider: FaultProvider,
 }
 
@@ -44,7 +47,10 @@ impl Harness {
     /// Save the binding without any pool definitions so registration must write
     /// its own request.
     async fn new(database: PgPool, fault: Fault) -> Self {
-        let mut txn = database.begin().await.expect("begin binding transaction");
+        let mut txn = database
+            .txn_begin()
+            .await
+            .expect("begin binding transaction");
         let binding = binding::bind_or_verify(&mut txn, &selection())
             .await
             .expect("save pool binding");
@@ -282,15 +288,18 @@ async fn initial_registration_reuses_the_winner_after_describe(database: PgPool)
     Ok(())
 }
 
-/// An ambiguous Define stays unavailable to allocation callers until a restarted
-/// client receives and saves acknowledgement. The database keeps the original
-/// request bytes, including the removed site field. Decoding and sending that
-/// request again omits the site field from the wire message.
+/// An ambiguous in-process Define stays unavailable to allocation callers until
+/// a gRPC replay receives and saves acknowledgement. Crossing transports keeps
+/// the original database request bytes, including the removed site field.
+/// Decoding and sending that request again omits the site field from the wire message.
 #[carbide_macros::sqlx_test]
 async fn lost_define_reply_resumes_saved_bytes_after_client_restart(
     database: PgPool,
 ) -> TestResult {
     let mut harness = Harness::new(database, Fault::DefineReplyUnavailableOnce).await;
+    // Lose the in-process reply, then replay the saved request over gRPC below.
+    harness.backend =
+        ResourcePoolProvider::in_process(harness.binding.backend_kind, harness.provider.clone())?;
     let eligibility = eligibility();
     let error = bounded(define(
         &harness.database,
@@ -329,11 +338,24 @@ async fn lost_define_reply_resumes_saved_bytes_after_client_restart(
 
     // Stats resolves a saved provider definition, proving the lost reply
     // happened after acceptance rather than before the provider applied it.
-    bounded(harness.backend.stats(v1::StatsRequest {
+    let stats = bounded(harness.backend.stats(v1::StatsRequest {
         pool: request.pool.clone(),
         eligibility_revision: request.eligibility_revision.clone(),
     }))
-    .await?;
+    .await?
+    .stats
+    .expect("provider reports accepted eligibility");
+    assert_eq!(
+        stats,
+        v1::PoolStats {
+            used: 0,
+            free: 4,
+            auto_assign_used: 0,
+            auto_assign_free: 3,
+            non_auto_assign_used: 0,
+            non_auto_assign_free: 1,
+        }
+    );
     assert_eq!(
         accepted(&harness.database, &harness.binding, 1).await?,
         None
@@ -483,7 +505,7 @@ async fn failed_acknowledgement_leaves_provider_acceptance_replayable(
 async fn latest_accepted_keeps_the_previous_revision_during_pending_growth(
     database: PgPool,
 ) -> TestResult {
-    let mut txn = database.begin().await?;
+    let mut txn = database.txn_begin().await?;
     let binding = binding::bind_or_verify(&mut txn, &selection()).await?;
     txn.commit().await?;
     assert_eq!(latest_accepted(&database, &binding).await?, None);
@@ -509,7 +531,7 @@ async fn latest_accepted_keeps_the_previous_revision_during_pending_growth(
         .eligibility
         .push(range(6, 10, v1::AssignmentMode::Automatic));
 
-    let mut txn = database.begin().await?;
+    let mut txn = database.txn_begin().await?;
     storage::lock_binding(&mut txn, binding.binding_id).await?;
     storage::insert(
         &mut txn,
@@ -539,7 +561,7 @@ async fn latest_accepted_keeps_the_previous_revision_during_pending_growth(
         ("pending revision", Some(2), None),
     ] {
         assert_eq!(
-            accepted_in_transaction(&mut txn, &binding, revision)
+            read_accepted_definition(&mut txn, &binding, revision)
                 .await?
                 .as_ref(),
             expected,
@@ -550,7 +572,7 @@ async fn latest_accepted_keeps_the_previous_revision_during_pending_growth(
     assert_eq!(latest_accepted(&database, &binding).await?, Some(original));
 
     // Committing acceptance makes the newer revision available to inspection.
-    let mut txn = database.begin().await?;
+    let mut txn = database.txn_begin().await?;
     storage::acknowledge(&mut txn, binding.binding_id, 2).await?;
     txn.commit().await?;
     assert_eq!(latest_accepted(&database, &binding).await?, Some(grown));
@@ -701,7 +723,7 @@ async fn growth_waits_for_the_competing_successor_before_checking_its_predecesso
         request: winning_request.encode_to_vec(),
         accepted: false,
     };
-    let mut writer = harness.database.begin().await?;
+    let mut writer = harness.database.txn_begin().await?;
     storage::lock_binding(&mut writer, harness.binding.binding_id).await?;
     storage::insert(&mut writer, &winner).await?;
     let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
@@ -718,9 +740,10 @@ async fn growth_waits_for_the_competing_successor_before_checking_its_predecesso
         Some(1),
         &competing_growth,
     ));
+    let mut reader = PgPoolReader::from(harness.database.clone());
     tokio::select! {
         result = &mut competing => panic!("growth did not wait for the competing writer: {result:?}"),
-        _ = bounded(wait_for_blocked_query(&harness.database, writer_pid, "resource_pool")) => {}
+        _ = bounded(wait_for_blocked_query(&mut reader, writer_pid, "resource_pool")) => {}
     }
     writer.commit().await?;
     assert!(matches!(
@@ -819,7 +842,9 @@ async fn invalid_registration_input_never_saves_or_defines(database: PgPool) -> 
             check: |error| {
                 matches!(
                     error,
-                    RegistrationError::Invalid("registration requires a named gRPC pool binding")
+                    RegistrationError::Invalid(
+                        "registration requires a named provider pool binding"
+                    )
                 )
             },
             ..defaults.clone()
@@ -861,7 +886,7 @@ async fn invalid_registration_input_never_saves_or_defines(database: PgPool) -> 
             selection.remote_pool = selection.pool_name.clone();
             selection.backend_name = None;
         }
-        let mut txn = database.begin().await?;
+        let mut txn = database.txn_begin().await?;
         let mut binding = binding::bind_or_verify(&mut txn, &selection).await?;
         txn.commit().await?;
         let provider = FaultProvider::new(provider(), case.fault);
@@ -1035,7 +1060,7 @@ async fn cancelled_registration_reads_return_the_only_connection(database: PgPoo
         LatestAccepted,
     }
     let harness = Harness::new(database, Fault::None).await;
-    let mut blocker = harness.database.begin().await?;
+    let mut blocker = harness.database.txn_begin().await?;
     let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *blocker)
         .await?;
@@ -1076,10 +1101,11 @@ async fn cancelled_registration_reads_return_the_only_connection(database: PgPoo
     }
     // Each read has its own only connection. Observe all three blocked before
     // cancelling them so their independent server deadlines can overlap.
+    let mut reader = PgPoolReader::from(harness.database.clone());
     tokio::select! {
         result = readers.join_next() => panic!("a registration read did not stay blocked: {result:?}"),
         count = bounded(wait_for_blocked_queries(
-            &harness.database, blocker_pid, "FROM resource_pool_registration", connections.len(),
+            &mut reader, blocker_pid, "FROM resource_pool_registration", connections.len(),
         )) => assert_eq!(count, connections.len()),
     }
     readers.abort_all();

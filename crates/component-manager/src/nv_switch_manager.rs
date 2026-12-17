@@ -13,9 +13,10 @@ use model::component_manager::{
 use model::rack_type::RackHardwareTopology;
 use model::switch::FabricManagerStatus;
 
-use crate::component_common::{ComponentPowerStateResult, PowerStateSource};
+use crate::component_common::{BmcOperationResult, ComponentPowerStateResult, PowerStateSource};
 use crate::error::ComponentManagerError;
 use crate::firmware_inventory::{ComponentFirmwareInventoryResult, FirmwareInventorySource};
+use crate::firmware_jobs::{ComponentFirmwareJobsResult, FirmwareJobSource};
 use crate::types::FirmwareUpdateOptions;
 
 /// Selects which `NvSwitchManager` backend is used
@@ -128,6 +129,18 @@ pub struct SwitchComponentResult {
     pub success: bool,
     /// Failure details, including whether submission may have accepted work.
     pub error: Option<ComponentManagerError>,
+}
+
+/// One switch's factory-reset submission result and optional backend batch reference.
+#[derive(Debug)]
+pub struct SwitchResetResponse {
+    /// Per-switch result, identified by BMC MAC. Success means accepted and its
+    /// job reference recorded, not completed.
+    pub result: SwitchComponentResult,
+    /// Opaque batch job reference for aggregate status queries, when available.
+    /// Retained even when the switch was rejected or recording its reference failed.
+    /// Its presence alone does not establish that this switch's reset was accepted.
+    pub parent_job_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -304,11 +317,52 @@ pub struct ComponentResetStatus {
 pub trait NvSwitchManager: Send + Sync + Debug + 'static {
     fn name(&self) -> &str;
 
+    /// Reset management controllers in input order, preserving per-endpoint failures.
+    /// Success reports command acceptance, not verified controller recovery.
+    /// Supported backends delegate to Core until they implement native BMC reset.
+    /// Receives BMC and NVOS endpoints and credentials, including before ingestion.
+    /// Core uses only the BMC fields; backends may use NVOS for controller recovery.
+    /// An unavailable Core dependency returns `Unsupported` before controller I/O.
+    async fn reset_bmc(
+        &self,
+        _endpoints: &[SwitchEndpoint],
+    ) -> Result<Vec<BmcOperationResult>, ComponentManagerError> {
+        Err(ComponentManagerError::Unsupported(format!(
+            "BMC reset is not supported by the {} backend",
+            self.name()
+        )))
+    }
+
     /// Identifies the source when `get_power_state` supports fresh, passive reads.
     /// `None` means callers must reject passive reads before fetching credentials
     /// or invoking a getter without that capability, such as NSM or mock.
     fn power_state_source(&self) -> Option<PowerStateSource> {
         None
+    }
+
+    /// Identifies passive job reads. `None` means callers report
+    /// [`ComponentManagerError::Unsupported`]; `get_firmware_status` serves executors
+    /// and does not provide this passive contract.
+    fn firmware_job_source(&self) -> Option<FirmwareJobSource> {
+        None
+    }
+
+    /// Observes known jobs in the supplied MAC order, including repeated MACs,
+    /// without registering devices, submitting work, advancing staged updates,
+    /// or writing tracking. Missing tracking, missing jobs, and read failures
+    /// remain distinct; one job's failure must preserve its peers and staged work.
+    /// Accepts BMC MACs only; job tracking needs no hardware credentials or inventory.
+    /// Unsupported backends return [`ComponentManagerError::Unsupported`] without I/O.
+    /// Implementations document admission/deadline bounds and return
+    /// [`ComponentManagerError::InvalidArgument`] for excess input.
+    async fn get_firmware_jobs(
+        &self,
+        _macs: &[MacAddress],
+    ) -> Result<Vec<ComponentFirmwareJobsResult>, ComponentManagerError> {
+        Err(ComponentManagerError::Unsupported(format!(
+            "passive firmware jobs are not supported by the {} backend",
+            self.name()
+        )))
     }
 
     /// Identifies a backend that can read firmware inventory without registering
@@ -386,6 +440,8 @@ pub trait NvSwitchManager: Send + Sync + Debug + 'static {
         &self,
         endpoints: &[SwitchEndpoint],
     ) -> Result<Vec<ComponentPowerStateResult>, ComponentManagerError>;
+    /// Submit certificate configuration for a managed or expected switch.
+    /// Identity and endpoint resolution errors are returned before submission.
     async fn configure_switch_certificate(
         &self,
         endpoint: &SwitchEndpoint,
@@ -444,25 +500,31 @@ pub trait NvSwitchManager: Send + Sync + Debug + 'static {
     ///
     /// This destructive operation wipes switch operating-system configuration, reboots
     /// each switch, and completes after the default login is reachable again. It
-    /// preserves the factory default password. `tls_server_domain` is the TLS server
-    /// domain shared by all targets. When it is absent, the selected backend uses its
-    /// configured default. A successful submission returns a non-empty, opaque job ID
-    /// that can be passed to [`Self::get_switch_factory_reset_job_status`]. Submission
-    /// does not wait for the switches to reboot or become reachable.
+    /// preserves the factory default password. `tls_server_domain` selects the NVL
+    /// certificate domain shared by all targets. When it is absent, the selected
+    /// backend uses its configured default. Returns one result per endpoint,
+    /// identified by BMC MAC; result order is unspecified. Success means accepted
+    /// and its job reference recorded, not completed. Accepted jobs replace the
+    /// device's NVOS reset reference.
+    /// Available parent job IDs can be passed to
+    /// [`Self::get_switch_factory_reset_job_status`]. Submission does not wait for
+    /// the switches to reboot or become reachable. Invalid or rejected targets do
+    /// not prevent valid targets from being submitted.
     ///
     /// `endpoints` must contain at least one switch. Backends that support this
     /// operation return [`ComponentManagerError::InvalidArgument`] for an empty slice
     /// without dispatching work.
     ///
     /// If dispatch may have reached the backend but no job ID is available, the
-    /// implementation returns [`ComponentManagerError::OperationOutcomeUnknown`].
-    /// Callers must not automatically resubmit this destructive operation. The default
-    /// implementation returns [`ComponentManagerError::Unsupported`].
+    /// switch's result contains [`ComponentManagerError::OperationOutcomeUnknown`].
+    /// An outer error applies to every endpoint. Callers must not automatically
+    /// resubmit this destructive operation. The default implementation returns
+    /// [`ComponentManagerError::Unsupported`].
     async fn batch_reset_switch_factory_default(
         &self,
         _endpoints: &[SwitchEndpoint],
         _tls_server_domain: Option<&str>,
-    ) -> Result<String, ComponentManagerError> {
+    ) -> Result<Vec<SwitchResetResponse>, ComponentManagerError> {
         Err(ComponentManagerError::Unsupported(format!(
             "switch factory reset is not supported by the {} backend",
             self.name()
@@ -483,7 +545,7 @@ pub trait NvSwitchManager: Send + Sync + Debug + 'static {
         &self,
         _endpoints: &[SwitchEndpoint],
         _domain_name: Option<&str>,
-    ) -> Result<Vec<SwitchComponentResult>, ComponentManagerError> {
+    ) -> Result<Vec<SwitchResetResponse>, ComponentManagerError> {
         Err(ComponentManagerError::Unsupported(format!(
             "component reset is not supported by the {} backend",
             self.name()
@@ -507,6 +569,22 @@ pub trait NvSwitchManager: Send + Sync + Debug + 'static {
     ) -> Result<Vec<ComponentResetStatus>, ComponentManagerError> {
         Err(ComponentManagerError::Unsupported(format!(
             "component reset status is not supported by the {} backend",
+            self.name()
+        )))
+    }
+
+    /// Observes stored NVOS factory-reset references by BMC MAC without credentials.
+    ///
+    /// Uses the same per-device identity, child-job, and error semantics as
+    /// [`Self::get_sdn_factory_reset_status`], looking up only NVOS reset references.
+    /// Completion means the backend observed factory-default login after reboot.
+    /// The default implementation returns [`ComponentManagerError::Unsupported`].
+    async fn get_nvos_factory_reset_status(
+        &self,
+        _bmc_macs: &[MacAddress],
+    ) -> Result<Vec<ComponentResetStatus>, ComponentManagerError> {
+        Err(ComponentManagerError::Unsupported(format!(
+            "NVOS factory-reset status is not supported by the {} backend",
             self.name()
         )))
     }

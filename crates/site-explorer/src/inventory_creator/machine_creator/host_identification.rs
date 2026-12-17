@@ -109,12 +109,19 @@ impl MachineCreator {
     /// Builds managed hosts and boot-interface updates from configured candidates.
     ///
     /// Identification runs independently of whether machine creation is enabled.
+    /// Unmatched observations are returned for independent reconciliation.
     pub(crate) fn identify_managed_hosts(
         candidates: Vec<ConfiguredIngestionCandidate>,
         metrics: &mut SiteExplorationMetrics,
-    ) -> (Vec<IdentifiedManagedHost>, HostBootInterfaces) {
+        instrumentation: &carbide_instrument::Instrumentation,
+    ) -> (
+        Vec<IdentifiedManagedHost>,
+        HostBootInterfaces,
+        Vec<ExploredEndpoint>,
+    ) {
         let mut managed_hosts = Vec::new();
         let mut boot_interfaces = HostBootInterfaces::new();
+        let mut unmatched_reports = Vec::new();
         for candidate in candidates {
             let ConfiguredIngestionCandidate {
                 endpoint: ep,
@@ -133,47 +140,88 @@ impl MachineCreator {
                         boot_interfaces.add(&ep, selection.mac_address);
                     }
 
-                    Some(IdentifiedManagedHost {
-                        explored_host: ExploredManagedHost {
+                    Some((
+                        ExploredManagedHost {
                             host_bmc_ip: ep.address,
                             dpus: Vec::new(),
                         },
-                        report: ep.report,
                         primary_interface_selection,
-                    })
+                    ))
                 }
                 HostDpuPolicy::Manage | HostDpuPolicy::Nic => Self::build_managed_host(
-                    ep,
+                    &ep,
                     dpus,
                     host_dpu_policy,
                     declared_primary,
                     &mut boot_interfaces,
                     metrics,
+                    instrumentation,
                 ),
             };
 
-            if let Some(managed_host) = managed_host {
-                managed_hosts.push(managed_host);
+            if let Some((explored_host, primary_interface_selection)) = managed_host {
+                managed_hosts.push(IdentifiedManagedHost {
+                    explored_host,
+                    report: ep.report,
+                    primary_interface_selection,
+                });
                 metrics.exploration_identified_managed_hosts += 1;
+            } else {
+                unmatched_reports.push(ep);
             }
         }
 
-        (managed_hosts, boot_interfaces)
+        (managed_hosts, boot_interfaces, unmatched_reports)
     }
 
-    /// Builds an identified managed host by ordering DPUs and selecting its primary interface.
+    /// Puts the primary DPU first when the report can resolve it.
+    pub(crate) fn order_reported_dpus(
+        report: &EndpointExplorationReport,
+        dpus: &mut [ExploredDpu],
+        declared_primary: Option<MacAddress>,
+        all_dpus_ready: bool,
+    ) -> bool {
+        // An absent earlier-slot DPU could be the automatic primary.
+        if !all_dpus_ready {
+            return declared_primary.is_some_and(|mac| {
+                report.find_interface_id_for_mac(mac).is_some()
+                    && dpus
+                        .iter()
+                        .filter(|dpu| dpu.host_pf_mac_address == Some(mac))
+                        .count()
+                        == 1
+                    && Self::apply_report_selection(dpus, mac) == ReportSelectionOrdering::Applied
+            });
+        }
+        if dpus.is_empty() {
+            return false;
+        }
+        Self::assign_host_chassis_ids(report, dpus);
+        if let Some(selection) = report.select_host_primary_interface(dpus, declared_primary) {
+            return Self::apply_report_selection(dpus, selection.mac_address)
+                == ReportSelectionOrdering::Applied;
+        }
+        if dpus.len() > 1 && Self::sort_dpus_by_redfish_chassis_id(dpus).is_ok() {
+            return true;
+        }
+        Self::sort_dpus_by_redfish_serial(dpus);
+        true
+    }
+
+    /// Resolves host/DPU grouping and primary-interface selection, borrowing the report.
     ///
     /// Returns `None` when the selected boot MAC does not match the discovered DPUs.
     /// Report-selected boot interfaces are recorded even when that mismatch blocks
     /// identification. The caller handles hosts with the `Ignore` policy separately.
     fn build_managed_host(
-        ep: ExploredEndpoint,
+        ep: &ExploredEndpoint,
         mut dpus_explored_for_host: Vec<ExploredDpu>,
         host_dpu_policy: HostDpuPolicy,
         declared_primary: Option<MacAddress>,
         boot_interfaces: &mut HostBootInterfaces,
         metrics: &mut SiteExplorationMetrics,
-    ) -> Option<IdentifiedManagedHost> {
+        instrumentation: &carbide_instrument::Instrumentation,
+    ) -> Option<(ExploredManagedHost, Option<HostPrimaryInterfaceSelection>)> {
         // The host report owns the physical chassis identity, while each
         // `ExploredDpu` owns the DPU endpoint report. Join those views by
         // the same serial number used for DPU pairing before we choose a
@@ -188,7 +236,7 @@ impl MachineCreator {
             .select_host_primary_interface(&dpus_explored_for_host, declared_primary);
         if let Some(selection) = primary_interface_selection {
             let mac_address = selection.mac_address;
-            boot_interfaces.add(&ep, mac_address);
+            boot_interfaces.add(ep, mac_address);
 
             match Self::apply_report_selection(&mut dpus_explored_for_host, selection.mac_address) {
                 ReportSelectionOrdering::Applied => dpu_order_resolved = true,
@@ -201,7 +249,6 @@ impl MachineCreator {
                                 .map(|x| x.to_string())
                                 .unwrap_or_default()
                         })
-                        .collect_vec()
                         .join(",");
 
                     tracing::error!(
@@ -269,7 +316,7 @@ impl MachineCreator {
                     .and_then(|system| system.serial_number.clone()),
             )
         {
-            carbide_instrument::emit(event);
+            instrumentation.emit(event);
         }
 
         // For `Nic` hosts, don't attach DPUs even if matching
@@ -296,14 +343,13 @@ impl MachineCreator {
             }
         };
 
-        Some(IdentifiedManagedHost {
-            explored_host: ExploredManagedHost {
+        Some((
+            ExploredManagedHost {
                 host_bmc_ip: ep.address,
                 dpus,
             },
-            report: ep.report,
             primary_interface_selection,
-        })
+        ))
     }
 
     /// `assign_host_chassis_ids` joins each explored DPU to one host BMC
@@ -375,9 +421,10 @@ impl MachineCreator {
         dpus: &mut [ExploredDpu],
     ) -> Option<HostPrimaryInterfaceSelection> {
         dpus.sort_by_key(|dpu| {
-            dpu.report.systems[0]
-                .serial_number
-                .as_deref()
+            dpu.report
+                .systems
+                .first()
+                .and_then(|system| system.serial_number.as_deref())
                 .unwrap_or("")
                 .to_lowercase()
         });
@@ -584,6 +631,61 @@ mod tests {
     /// Returns the locally administered MAC used by fallback ordering tests.
     fn fallback_ordering_mac(last_byte: u8) -> MacAddress {
         MacAddress::new([0x02, 0, 0, 0, 0, last_byte])
+    }
+
+    #[test]
+    fn report_and_ingestion_choose_the_same_uefi_primary_when_declared_mac_is_absent() {
+        let mac = fallback_ordering_mac;
+        let mut dpus = vec![
+            chassis_ordering_dpu(None, Some(1)),
+            chassis_ordering_dpu(None, Some(2)),
+        ];
+        dpus[1].bmc_ip = "192.0.2.2".parse().unwrap();
+        let report = EndpointExplorationReport {
+            systems: vec![ComputerSystem {
+                ethernet_interfaces: [
+                    (1, "PciRoot(0x0)/Pci(0x2,0x0)"),
+                    (2, "PciRoot(0x0)/Pci(0x1,0x0)"),
+                ]
+                .into_iter()
+                .map(|(index, path)| model::site_explorer::EthernetInterface {
+                    id: Some(format!("NIC.{index}")),
+                    mac_address: Some(mac(index)),
+                    uefi_device_path: Some(path.parse().unwrap()),
+                    ..Default::default()
+                })
+                .collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let endpoint = crate::test_support::explored_endpoint(report);
+        let declared_primary = Some(mac(3));
+        let mut reported_dpus = dpus.clone();
+        assert!(MachineCreator::order_reported_dpus(
+            &endpoint.report,
+            &mut reported_dpus,
+            declared_primary,
+            true,
+        ));
+
+        let (ingested_host, selection) = MachineCreator::build_managed_host(
+            &endpoint,
+            dpus,
+            HostDpuPolicy::Manage,
+            declared_primary,
+            &mut HostBootInterfaces::new(),
+            &mut SiteExplorationMetrics::new(),
+            &carbide_instrument::Instrumentation::noop(),
+        )
+        .expect("the missing declared MAC lets ingestion use the UEFI ordering");
+        let selection = selection.unwrap();
+        assert_eq!(
+            selection.source,
+            BootInterfaceSelectionSource::RedfishUefiPci
+        );
+        assert_eq!(selection.mac_address, mac(2));
+        assert_eq!(reported_dpus[0].bmc_ip, ingested_host.dpus[0].bmc_ip);
     }
 
     #[test]

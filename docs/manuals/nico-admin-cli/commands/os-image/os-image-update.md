@@ -13,7 +13,7 @@ name and description for an OS image.
 nico-admin-cli os-image update <-i|--id>
 [-n|--name] [-d|--description]
 [-y|--auth-type] [-p|--auth-token]
-[--extended] [--sort-by] [-h|--help]
+[-h|--help]
 ```
 
 ## DESCRIPTION
@@ -43,27 +43,9 @@ Optional, Authentication type, usually Bearer.
 
 Optional, Authentication token, usually in base64.
 
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
-
 `-h, --help`
 
-Print help (see a summary with -h)
+Print help (see a summary with '-h')
 
 ## Examples
 

@@ -57,16 +57,31 @@ Add a Host BMC interface that retains its DHCP address:
     --bmc-username admin --bmc-password mypassword --chassis-serial-number sample_serial-1 \
     --interfaces '[{\"mac_address\":\"00:11:22:33:44:55\",\"role\":\"host_bmc\",\"ip_allocation\":\"retained\"}]'
 
-Add a DPU OS interface with a fixed IP:
+Add fixed OS and loopback addresses for the same DPU MAC:
     $ nico-admin-cli expected-machine add --bmc-mac-address 00:11:22:33:44:55 \
     --bmc-username admin --bmc-password mypassword --chassis-serial-number sample_serial-1 \
-    --interfaces '[{\"mac_address\":\"02:00:00:00:20:01\",\"role\":\"dpu_os\",\"ip_allocation\":\"fixed\",\"fixed_ip\":\"192.0.2.10\"}]'
+    --interfaces '[{\"mac_address\":\"02:00:00:00:20:01\",\"role\":\"dpu_os\",\"ip_allocation\":\"fixed\",\"fixed_ip\":\"192.0.2.10\"},{\"mac_address\":\"02:00:00:00:20:01\",\"role\":\"dpu_loopback\",\"fixed_ip\":\"198.51.100.20\"}]'
 
 Retain the BMC's auto-allocated DHCP address as static for the lifetime of its
 machine-interface record:
     $ nico-admin-cli expected-machine add --bmc-mac-address 00:11:22:33:44:55 \
     --bmc-username admin --bmc-password mypassword --chassis-serial-number sample_serial-1 \
     --bmc-ip-allocation retained
+
+Preserve the BMC and DPU OS DHCP addresses across interface deletion:
+    $ nico-admin-cli expected-machine add --bmc-mac-address 00:11:22:33:44:55 \
+    --bmc-username admin --bmc-password mypassword --chassis-serial-number sample_serial-1 \
+    --bmc-ip-allocation preserved \
+    --interfaces '[{\"mac_address\":\"02:00:00:00:20:01\",\"role\":\"dpu_os\",\"ip_allocation\":\"preserved\"}]'
+
+Add a machine designated to retain its HBN config on boot. It must declare a DPU BMC and a DPU OS interface,
+and the host BMC and both DPU interfaces must use a fixed, retained, or preserved IP
+allocation:
+    $ nico-admin-cli expected-machine add --bmc-mac-address 00:11:22:33:44:55 \
+    --bmc-username admin --bmc-password mypassword --chassis-serial-number sample_serial-1 \
+    --retain-hbn-config-on-boot true \
+    --bmc-ip-allocation retained \
+    --interfaces '[{\"mac_address\":\"02:00:00:00:20:01\",\"role\":\"dpu_os\",\"ip_allocation\":\"retained\"},{\"mac_address\":\"02:00:00:00:20:02\",\"role\":\"dpu_bmc\",\"ip_allocation\":\"retained\"}]'
 
 ")]
 pub(crate) struct Args {
@@ -135,7 +150,7 @@ pub(crate) struct Args {
         long = "interfaces",
         visible_alias = "host_nics",
         value_name = "INTERFACES",
-        help = "Interfaces as a JSON array of ExpectedInterface objects (fields: mac_address, role, ip_allocation, network_segment_type, fixed_ip, fixed_mask, fixed_gateway, primary; legacy: nic_type). Accepted values: role=host|dpu_os|dpu_bmc|host_bmc and ip_allocation=dynamic|fixed|retained. network_segment_type uses protobuf enum numbers: tenant=0, admin=1, underlay=2, host_inband=3. An omitted role defaults to host. When ip_allocation is omitted, fixed_ip implies fixed; without fixed_ip, host_bmc defaults to retained and every other role defaults to dynamic. Explicit fixed policies, DPU fixed addresses, and inferred host_bmc fixed addresses with a segment guard must fall within a configured managed prefix. Legacy host entries with an omitted policy and unguarded inferred host_bmc fixed addresses keep the static-assignments fallback.",
+        help = "Interfaces as a JSON array of ExpectedInterface objects (fields: mac_address, physical_ifname, role, ip_allocation, network_segment_type, fixed_ip, fixed_mask, fixed_gateway, primary; legacy: nic_type). Accepted values: role=host|dpu_os|dpu_bmc|host_bmc|dpu_loopback and ip_allocation=dynamic|fixed|retained|preserved. network_segment_type uses protobuf enum numbers: tenant=0, admin=1, underlay=2, host_inband=3. An omitted role defaults to host. When ip_allocation is omitted, fixed_ip implies fixed; without fixed_ip, host_bmc defaults to retained and every other role defaults to dynamic. Set mac_address for DHCP matching. A physical_ifname-only declaration records inventory. A Host BMC declaration can inherit the machine's BMC MAC. DpuLoopback uses the DPU OS/admin MAC and only fixed_ip from a non-auto-assign lo-ip or lo-ip-v6 pool; omit interface-only fields. Explicit fixed policies, DPU OS/BMC fixed addresses, and inferred host_bmc fixed addresses with a segment guard must fall within a configured managed prefix. Legacy host entries with an omitted policy and unguarded inferred host_bmc fixed addresses keep the static-assignments fallback. Preserved learns each family's first stateful DHCP address and reserves it for the MAC across interface deletion; it cannot include fixed_ip. It supports Admin, Underlay, and HostInband, but not Tenant or a Host admin link served by a DPU. Editing the policy does not change an already initialized family.",
         action = clap::ArgAction::Append
     )]
     interfaces: Option<String>,
@@ -190,7 +205,7 @@ pub(crate) struct Args {
         long = "bmc-ip-allocation",
         value_name = "BMC_IP_ALLOCATION",
         value_enum,
-        help = "Per-host control over IP assignment and retention for this BMC. `auto` (default): infer from `--bmc-ip-address` -- a configured address is `fixed`, no address is `retained`; `dynamic`: a normal DHCP lease that may expire and change; `fixed`: the operator-specified `--bmc-ip-address` (static); `retained`: an auto-allocated DHCP address that stays static for the lifetime of its machine-interface record. Unset defers to the server default (`auto`)."
+        help = "Per-host control over IP assignment and retention for this BMC. `auto`: infer from `--bmc-ip-address` -- a configured address is `fixed`, no address is `retained`; `dynamic`: a normal DHCP lease that may expire and change; `fixed`: the operator-specified `--bmc-ip-address` (static); `retained`: an auto-allocated DHCP address that stays static for the lifetime of its machine-interface record; `preserved`: learn through DHCP and keep the address reserved for this MAC across interface deletion. Preserved cannot include a fixed address. An explicit flag overrides the nested host_bmc policy. If both are omitted, the server uses auto."
     )]
     bmc_ip_allocation: Option<BmcIpAllocationType>,
 
@@ -200,6 +215,13 @@ pub(crate) struct Args {
         help = "If true, do not lock down the server as part of lifecycle management within the state machine. If unset or false, preserve the default behavior of locking down the server after configuring the BIOS."
     )]
     disable_lockdown: Option<bool>,
+
+    #[clap(
+        long = "retain-hbn-config-on-boot",
+        value_name = "RETAIN_HBN_CONFIG_ON_BOOT",
+        help = "Set true to store the offline-boot designation and validate expected management addresses. Configure HBN persistence separately. The host BMC must use fixed, retained, or preserved IP allocation. DPU BMC and DPU OS declarations are also required unless this machine explicitly sets its DPU policy to `ignore`; any supplied DPU management declaration must use one of those allocation policies. Inheriting a site-level Ignore policy does not waive this validation. Retained and Preserved addresses must be learned through DHCP before offline boot. Selecting the policy leaves an active Dynamic lease unchanged. Preserved DPU management declarations must specify mac_address. The Host BMC uses --bmc-mac-address. If unset or false, the machine has no offline-boot designation."
+    )]
+    retain_hbn_config_on_boot: Option<bool>,
 }
 
 impl Args {
@@ -252,11 +274,13 @@ impl TryFrom<Args> for rpc::forge::ExpectedMachine {
                 .dpu_policy
                 .map(|policy| rpc::forge::DpuMode::from(policy) as i32),
             bmc_ip_allocation: value.bmc_ip_allocation.map(|m| m as i32),
+            replace_dpu_loopbacks: false,
             replace_host_nics: false,
-            host_lifecycle_profile: value.disable_lockdown.map(|dl| {
-                rpc::forge::HostLifecycleProfile {
-                    disable_lockdown: Some(dl),
-                }
+            host_lifecycle_profile: (value.disable_lockdown.is_some()
+                || value.retain_hbn_config_on_boot.is_some())
+            .then_some(rpc::forge::HostLifecycleProfile {
+                disable_lockdown: value.disable_lockdown,
+                retain_hbn_config_on_boot: value.retain_hbn_config_on_boot,
             }),
             server_name: None,
         })

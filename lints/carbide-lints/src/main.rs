@@ -16,9 +16,11 @@
  */
 #![deny(warnings)]
 #![feature(rustc_private)]
+#![feature(default_field_values)]
 
 mod borrowck_shim;
 mod txn_held_across_await;
+mod txn_lint_allow;
 mod txn_without_commit;
 
 extern crate rustc_abi;
@@ -71,7 +73,12 @@ impl Callbacks for CarbideLints {
             lints.register_lints(&[
                 txn_held_across_await::TXN_HELD_ACROSS_AWAIT,
                 txn_without_commit::TXN_WITHOUT_COMMIT,
+                txn_lint_allow::TXN_LINT_ALLOW_WITHOUT_REASON,
+                txn_lint_allow::TXN_LINT_CRATE_LEVEL_ALLOW,
             ]);
+            lints.register_early_lint_pass(Box::new(|| {
+                Box::new(txn_lint_allow::TxnLintAllow::default())
+            }));
         }));
 
         // Override the `mir_borrowck` query from rustc. This query has the right information
@@ -154,10 +161,10 @@ fn main() -> std::process::ExitCode {
         // set, we're checking a package in this repo, otherwise just run rustc as-is.
         if std::env::var("CARGO_PRIMARY_PACKAGE").is_ok() {
             let mut driver = CarbideLints;
-            rustc_driver::run_compiler(&args, &mut driver);
+            rustc_driver::compiler_entrypoint(&args, &mut driver);
         } else {
             let mut driver = DefaultCallbacks;
-            rustc_driver::run_compiler(&args, &mut driver);
+            rustc_driver::compiler_entrypoint(&args, &mut driver);
         }
     })
 }

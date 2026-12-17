@@ -18,24 +18,17 @@
 //! Handler for PowerShelfControllerState::ReProvisioning.
 
 use carbide_uuid::power_shelf::PowerShelfId;
-use db::db_read::PgPoolReader;
-use db::{ObjectColumnFilter, power_shelf as db_power_shelf, rack as db_rack};
+use db::{TransactionVending as _, power_shelf as db_power_shelf};
+use model::nvlink_domain::is_rack_firmware_initiator;
 use model::power_shelf::{
     PowerShelf, PowerShelfControllerState, PowerShelfReprovisionRequest, ReProvisioningState,
 };
-use model::rack::{MaintenanceActivity, RackState};
+use model::rack::MaintenanceActivity;
 use state_controller::state_handler::{
     StateHandlerContext, StateHandlerError, StateHandlerOutcome,
 };
 
 use crate::context::PowerShelfStateHandlerContextObjects;
-
-fn is_rack_level_reprovisioning(state: &PowerShelf) -> bool {
-    state
-        .power_shelf_reprovisioning_requested
-        .as_ref()
-        .is_some_and(|req| req.initiator.starts_with("rack-"))
-}
 
 fn should_run(activities: &[MaintenanceActivity], activity: &MaintenanceActivity) -> bool {
     activities.is_empty() || activities.iter().any(|a| a.same_kind(activity))
@@ -64,41 +57,43 @@ pub(crate) fn first_reprovisioning_state(
     None
 }
 
-/// If the parent rack is in `RackState::Error`, clear
-/// `power_shelf_reprovisioning_requested` and short-circuit to `Ready`.
+/// If the rack or NVLink Domain maintenance that requested this firmware update
+/// has failed, clear `power_shelf_reprovisioning_requested` and short-circuit
+/// to `Ready`.
 async fn rack_failed_abort_outcome(
     power_shelf_id: &PowerShelfId,
     state: &PowerShelf,
     ctx: &mut StateHandlerContext<'_, PowerShelfStateHandlerContextObjects>,
 ) -> Result<Option<StateHandlerOutcome<PowerShelfControllerState>>, StateHandlerError> {
-    if !is_rack_level_reprovisioning(state) {
-        return Ok(None);
-    }
-
-    let Some(rack_id) = state.rack_id.as_ref() else {
+    let Some(request) = state
+        .power_shelf_reprovisioning_requested
+        .as_ref()
+        .filter(|request| is_rack_firmware_initiator(&request.initiator))
+    else {
         return Ok(None);
     };
-
-    let mut reader: PgPoolReader = ctx.services.db_pool.clone().into();
-    let racks = db_rack::find_by(
-        reader.as_mut(),
-        ObjectColumnFilter::One(db_rack::IdColumn, rack_id),
+    if !db::nvlink_domain::lifecycle::maintenance_initiator_failed(
+        &mut db::db_read::PgPoolReader::from(ctx.services.db_pool.clone()),
+        &request.initiator,
+        state.rack_id.as_ref(),
     )
-    .await?;
-    let Some(rack) = racks.into_iter().next() else {
-        return Ok(None);
-    };
-    if !matches!(rack.controller_state.value, RackState::Error { .. }) {
+    .await?
+    {
         return Ok(None);
     }
 
     tracing::info!(
         power_shelf_id = %power_shelf_id,
-        rack_id = %rack_id,
-        "Rack is in Error; aborting power shelf ReProvisioning and returning to Ready",
+        initiator = %request.initiator,
+        "Requesting maintenance failed or no longer runs; aborting power shelf ReProvisioning and returning to Ready",
     );
 
-    let mut txn = ctx.services.db_pool.begin().await?;
+    let mut txn = ctx
+        .services
+        .db_pool
+        .txn_begin()
+        .await
+        .map_err(StateHandlerError::from_transaction)?;
     db_power_shelf::clear_power_shelf_reprovisioning_requested(txn.as_mut(), *power_shelf_id)
         .await?;
     Ok(Some(
@@ -148,7 +143,12 @@ pub async fn handle_reprovisioning(
 
             match &firmware_upgrade_status.status {
                 model::rack::RackFirmwareUpgradeState::Completed => {
-                    let mut txn = ctx.services.db_pool.begin().await?;
+                    let mut txn = ctx
+                        .services
+                        .db_pool
+                        .txn_begin()
+                        .await
+                        .map_err(StateHandlerError::from_transaction)?;
                     db_power_shelf::clear_power_shelf_reprovisioning_requested(
                         txn.as_mut(),
                         *power_shelf_id,
@@ -160,7 +160,12 @@ pub async fn handle_reprovisioning(
                     )
                 }
                 model::rack::RackFirmwareUpgradeState::Failed { cause } => {
-                    let mut txn = ctx.services.db_pool.begin().await?;
+                    let mut txn = ctx
+                        .services
+                        .db_pool
+                        .txn_begin()
+                        .await
+                        .map_err(StateHandlerError::from_transaction)?;
                     db_power_shelf::clear_power_shelf_reprovisioning_requested(
                         txn.as_mut(),
                         *power_shelf_id,

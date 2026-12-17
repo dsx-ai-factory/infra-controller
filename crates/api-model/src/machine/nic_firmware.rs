@@ -25,6 +25,7 @@
 //! state unsafe. Embedded shared catalog and execution types retain their own
 //! decoding contracts.
 
+use carbide_libmlx_model::firmware::FirmwareDeliveryMode;
 use carbide_libmlx_model::firmware::operation::{
     FirmwareOperation, FirmwareOperationPhase, FirmwareOperationState,
 };
@@ -39,6 +40,10 @@ use crate::nic_firmware::{
     NicFirmwareCardSelector, NicFirmwareProfileConfig, NicFirmwareResolution,
 };
 use crate::pci::PciBdfOrderingKey;
+
+pub mod baseline;
+pub mod idle;
+pub mod initial;
 
 #[cfg(test)]
 mod tests;
@@ -59,6 +64,10 @@ pub struct NicFirmwareOperation {
     pub targets: Vec<NicFirmwareTarget>,
     /// Execution choices sent unchanged with every card's request.
     pub options: NicFirmwareExecutionOptions,
+    /// Delivery chosen at admission, independent of subsequent site settings.
+    /// Omission preserves the original Direct behavior of an older workflow.
+    #[serde(default, skip_serializing_if = "FirmwareDeliveryMode::is_direct")]
+    pub delivery_mode: FirmwareDeliveryMode,
     /// Where the workflow stands. A step must be stored before its commands go
     /// out, so a restart resumes from it.
     pub phase: NicFirmwarePhase,
@@ -179,6 +188,30 @@ pub struct NicFirmwareExecutionOptions {
     pub verify_version: bool,
     /// How each burned card starts running its new firmware.
     pub activation: NicFirmwareActivation,
+}
+
+impl NicFirmwareExecutionOptions {
+    /// Check the supervisor's supported timing before saving an operation or accepting site policy.
+    pub fn validate(&self) -> Result<(), ConfigValidationError> {
+        if let NicFirmwareActivation::CardReset {
+            post_reset_verify_retry_interval_seconds,
+            post_reset_verify_timeout_seconds,
+            ..
+        } = self.activation
+            && [
+                post_reset_verify_retry_interval_seconds,
+                post_reset_verify_timeout_seconds,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|seconds| !(1..=1800).contains(&seconds))
+        {
+            return Err(ConfigValidationError::InvalidValue(
+                "NIC firmware post-reset verification timing must be in 1..=1800 seconds".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// How burned cards start running their new firmware. One choice covers every
@@ -302,10 +335,8 @@ pub enum NicFirmwarePhase {
     /// Wait for fresh ordinary inventory that reports each card's exact
     /// requested version.
     Reobserving {
-        /// Database time of the activation boundary, comparable with
-        /// `MlxDeviceObservation::received_at`. Inventory received at or before
-        /// it cannot establish success. Receipt time alone does not prove when
-        /// Scout collected a report.
+        /// Database time after activation or after an intervening write or
+        /// conflicting observation. Both collection and receipt must follow it.
         not_before: DateTime<Utc>,
     },
     /// Restore and independently read back each card's original lockdown policy.
@@ -527,23 +558,7 @@ impl NicFirmwareOperation {
                 "NIC firmware phase references a missing target".into(),
             ));
         }
-        if let NicFirmwareActivation::CardReset {
-            post_reset_verify_retry_interval_seconds,
-            post_reset_verify_timeout_seconds,
-            ..
-        } = self.options.activation
-            && [
-                post_reset_verify_retry_interval_seconds,
-                post_reset_verify_timeout_seconds,
-            ]
-            .into_iter()
-            .flatten()
-            .any(|seconds| !(1..=1800).contains(&seconds))
-        {
-            return Err(ConfigValidationError::InvalidValue(
-                "NIC firmware post-reset verification timing must be in 1..=1800 seconds".into(),
-            ));
-        }
+        self.options.validate()?;
         for (index, target) in self.targets.iter().enumerate() {
             target.selector.clone().validate()?;
             if target

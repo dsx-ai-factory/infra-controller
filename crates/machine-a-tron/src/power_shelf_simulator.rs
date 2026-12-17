@@ -27,6 +27,8 @@ use bmc_mock::{
     ActionError, Callbacks, DeviceEffect, HardwareType, HostMachineInfo, HostnameQuerying,
     MachineInfo, POWER_CYCLE_DELAY, ResourceResetType,
 };
+#[cfg(test)]
+use eyre::WrapErr;
 use nv_redfish::schema::resource::PowerState;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -110,9 +112,9 @@ impl Callbacks for PowerShelfCallbacks {
     }
 
     fn state_refresh_indication(&self) {
-        let _ = self
-            .mailbox
-            .send(PowerShelfMessage::Bmc(BmcCommand::StateRefreshIndication));
+        self.mailbox
+            .send(PowerShelfMessage::Bmc(BmcCommand::StateRefreshIndication))
+            .ok();
     }
 }
 
@@ -155,6 +157,7 @@ impl PowerShelfActor {
     ) -> Self {
         let (fsm, actions) = PowerShelfFsm::init(false);
         let first_run_delay = Some(first_run_offset(config.run_interval_idle));
+        let bmc_recovery = app_context.bmc_dhcp_recovery(Duration::ZERO);
         Self {
             mat_id: Uuid::new_v4(),
             machine_config_section,
@@ -168,7 +171,7 @@ impl PowerShelfActor {
             bmc_injection: Arc::new(InjectionStore::new()),
             _bmc_mock: None,
             bmc_dhcp_info: None,
-            bmc_recovery: Default::default(),
+            bmc_recovery,
             fsm,
             actions: actions.into_iter().collect(),
             first_run_delay,
@@ -204,6 +207,7 @@ impl PowerShelfActor {
         live_state.bmc_persistence =
             crate::bmc_mock_wrapper::BmcPersistence::from_saved(persisted.bmc_state);
         let first_run_delay = Some(first_run_offset(config.run_interval_idle));
+        let bmc_recovery = app_context.bmc_dhcp_recovery(Duration::ZERO);
         Self {
             mat_id: persisted.mat_id,
             machine_config_section,
@@ -214,7 +218,7 @@ impl PowerShelfActor {
             bmc_injection: Arc::new(InjectionStore::new()),
             _bmc_mock: None,
             bmc_dhcp_info: None,
-            bmc_recovery: Default::default(),
+            bmc_recovery,
             fsm,
             actions: actions.into_iter().collect(),
             first_run_delay,
@@ -237,7 +241,7 @@ impl PowerShelfActor {
             .name(&format!("Power shelf {mat_id}"))
             .spawn(actor.run(self))
             .unwrap();
-        let _ = mailbox.send(PowerShelfMessage::Run);
+        mailbox.send(PowerShelfMessage::Run).ok();
 
         PowerShelfHandle(Arc::new(PowerShelfActorHandle {
             mailbox,
@@ -515,6 +519,8 @@ enum PowerShelfMessage {
     PowerCycleExpired,
     DhcpRetryExpired,
     SetPaused(bool),
+    #[cfg(test)]
+    InboxBarrier(tokio::sync::oneshot::Sender<()>),
     Bmc(BmcCommand),
     Stop,
 }
@@ -539,10 +545,14 @@ impl ActorCallbacks<PowerShelfMessage> for PowerShelfActor {
             PowerShelfMessage::SetPaused(paused) => {
                 self.fsm_event(if paused { Event::Pause } else { Event::Resume })
             }
+            #[cfg(test)]
+            PowerShelfMessage::InboxBarrier(reply) => {
+                reply.send(()).ok();
+            }
             PowerShelfMessage::Bmc(BmcCommand::SetSystemPower { request, reply }) => {
                 let result = self.set_system_power(request);
                 if let Some(reply) = reply {
-                    let _ = reply.send(result);
+                    reply.send(result).ok();
                 }
             }
             PowerShelfMessage::Bmc(BmcCommand::DeviceEffect { effect, reply }) => {
@@ -555,7 +565,7 @@ impl ActorCallbacks<PowerShelfMessage> for PowerShelfActor {
                     ))),
                 };
                 if let Some(reply) = reply {
-                    let _ = reply.send(result);
+                    reply.send(result).ok();
                 }
             }
             PowerShelfMessage::Bmc(BmcCommand::StateRefreshIndication) => {
@@ -615,6 +625,20 @@ impl PowerShelfHandle {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(super) async fn pause_and_wait(&self, timeout: Duration) -> eyre::Result<()> {
+        self.pause()?;
+        let (reply, acknowledged) = tokio::sync::oneshot::channel();
+        self.0
+            .mailbox
+            .send(PowerShelfMessage::InboxBarrier(reply))?;
+        tokio::time::timeout(timeout, acknowledged)
+            .await
+            .wrap_err("timed out waiting for power-shelf pause")?
+            .wrap_err("power shelf stopped before acknowledging pause")?;
+        Ok(())
+    }
+
     pub(crate) fn resume(&self) -> eyre::Result<()> {
         self.0.mailbox.send(PowerShelfMessage::SetPaused(false))?;
         Ok(())
@@ -637,7 +661,6 @@ impl PowerShelfHandle {
             machine_id: None,
             hardware_type: Some(self.0.host_info.hw_type),
             mat_state: Some(state.state.to_string()),
-            api_state: "Unknown".to_string(),
             power_state: state.power_state,
             machine_ip: None,
             nvos_ip: None,
@@ -694,7 +717,7 @@ impl PowerShelfHandle {
     }
 
     pub(crate) async fn abort_and_wait(&self) -> eyre::Result<()> {
-        let _ = self.0.mailbox.send(PowerShelfMessage::Stop);
+        self.0.mailbox.send(PowerShelfMessage::Stop).ok();
         let join_handle = self.0.join_handle.lock().unwrap().take();
         if let Some(join_handle) = join_handle {
             match join_handle.await {

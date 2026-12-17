@@ -10,7 +10,7 @@ nico-admin-cli-tenant-key-set-show - Display Tenant KeySet information
 
 ```text
 nico-admin-cli tenant-key-set show [-t|--tenant-org-id]
-[--extended] [--sort-by] [-h|--help] [ID]
+[-h|--help] [ID]
 ```
 
 ## DESCRIPTION
@@ -23,27 +23,9 @@ Display Tenant KeySet information
 
 The Tenant Org ID to query
 
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
-
 `-h, --help`
 
-Print help (see a summary with -h)
+Print help (see a summary with '-h')
 
 [*ID*] [default: ]
 

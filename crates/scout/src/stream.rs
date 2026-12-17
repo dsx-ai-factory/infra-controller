@@ -17,13 +17,14 @@
 
 use std::time::Duration;
 
-use carbide_instrument::{Outcome, emit};
+use carbide_instrument::{Instrumentation, Outcome};
 use carbide_uuid::machine::MachineId;
 use libmlx::profile::error::MlxProfileError;
 use rpc::forge::ScoutStreamApiBoundMessage;
 use rpc::protos::forge::{scout_stream_api_bound_message, scout_stream_scout_bound_message};
 use rpc::protos::mlx_device as mlx_device_pb;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use crate::cfg::Options;
 use crate::metrics::{ScoutStreamConnection, ScoutStreamReconnect, ScoutStreamResponseDropped};
@@ -50,45 +51,52 @@ enum ScoutStreamError {
     ClientError(String),
 }
 
-// start_scout_stream spawns a background task that manages the streaming
-// gRPC connection to carbide-api for scout stream operations.
-pub(super) fn start_scout_stream(
+/// Runs ScoutStream until its Scout service is cancelled.
+pub(super) async fn run(
     machine_id: MachineId,
-    options: &Options,
-) -> tokio::task::JoinHandle<()> {
-    let options = options.clone();
-    tokio::spawn(async move {
-        loop {
-            tracing::info!(
-                api_endpoint = %options.api,
-                %machine_id,
-                "scout stream starting",
-            );
+    options: Options,
+    reconnect_interval: Duration,
+    instrumentation: Instrumentation,
+    cancellation: CancellationToken,
+) {
+    while !cancellation.is_cancelled() {
+        tracing::info!(
+            api_endpoint = %options.api,
+            %machine_id,
+            "scout stream starting",
+        );
 
-            match run_scout_stream_loop(machine_id, &options).await {
-                Ok(_) => {
-                    tracing::info!(
-                        api_endpoint = %options.api,
-                        %machine_id,
-                        "scout stream closed",
-                    );
-                }
-                Err(e) => {
-                    tracing::error!(
-                        api_endpoint = %options.api,
-                        %machine_id,
-                        error = %e,
-                        "scout stream error",
-                    );
-                }
-            }
-            emit(ScoutStreamReconnect {
-                api_endpoint: options.api.clone(),
-                machine_id,
-            });
-            tokio::time::sleep(Duration::from_secs(10)).await;
+        let result =
+            run_scout_stream_loop(machine_id, &options, &instrumentation, &cancellation).await;
+        if cancellation.is_cancelled() {
+            return;
         }
-    })
+        match result {
+            Ok(_) => {
+                tracing::info!(
+                    api_endpoint = %options.api,
+                    %machine_id,
+                    "scout stream closed",
+                );
+            }
+            Err(e) => {
+                tracing::error!(
+                    api_endpoint = %options.api,
+                    %machine_id,
+                    error = %e,
+                    "scout stream error",
+                );
+            }
+        }
+        instrumentation.emit(ScoutStreamReconnect {
+            api_endpoint: options.api.clone(),
+            machine_id,
+        });
+        tokio::select! {
+            () = cancellation.cancelled() => return,
+            () = tokio::time::sleep(reconnect_interval) => {}
+        }
+    }
 }
 
 // run_scout_stream_loop establishes the scout stream connection,
@@ -96,9 +104,17 @@ pub(super) fn start_scout_stream(
 async fn run_scout_stream_loop(
     machine_id: MachineId,
     options: &Options,
+    instrumentation: &Instrumentation,
+    cancellation: &CancellationToken,
 ) -> Result<(), ScoutStreamError> {
-    let mut client = client::create_forge_client(options).await.map_err(|e| {
-        emit(ScoutStreamConnection {
+    let Some(client) = cancellation
+        .run_until_cancelled(client::create_forge_client(options))
+        .await
+    else {
+        return Ok(());
+    };
+    let mut client = client.map_err(|e| {
+        instrumentation.emit(ScoutStreamConnection {
             outcome: Outcome::Error,
         });
         ScoutStreamError::ClientError(e.to_string())
@@ -124,18 +140,22 @@ async fn run_scout_stream_loop(
     })?;
 
     // Now create the response handler.
-    let mut response_stream = client
-        .scout_stream(request_stream)
+    let Some(response) = cancellation
+        .run_until_cancelled(client.scout_stream(request_stream))
         .await
+    else {
+        return Ok(());
+    };
+    let mut response_stream = response
         .map_err(|e| {
-            emit(ScoutStreamConnection {
+            instrumentation.emit(ScoutStreamConnection {
                 outcome: Outcome::Error,
             });
             ScoutStreamError::from(e)
         })?
         .into_inner();
 
-    emit(ScoutStreamConnection {
+    instrumentation.emit(ScoutStreamConnection {
         outcome: Outcome::Ok,
     });
 
@@ -146,13 +166,23 @@ async fn run_scout_stream_loop(
     );
 
     // ...and start processing streaming updates.
-    while let Some(response) = response_stream.message().await? {
+    loop {
+        let response = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Ok(()),
+            response = response_stream.message() => response?,
+        };
+        let Some(response) = response else {
+            return Err(ScoutStreamError::ConnectionLost);
+        };
         if let Some(request) = response.payload {
             // In the current model, an incoming message must have a flow_uuid associated
             // with it. If it doesn't, reject the message.
-            let flow_uuid_pb = response.flow_uuid.ok_or(ScoutStreamError::InvalidRequest(
-                "cannot determine flow, flow_uuid empty from API".to_string(),
-            ))?;
+            let flow_uuid_pb = response.flow_uuid.ok_or_else(|| {
+                ScoutStreamError::InvalidRequest(
+                    "cannot determine flow, flow_uuid empty from API".to_string(),
+                )
+            })?;
 
             let flow_uuid = flow_uuid_pb.try_into().map_err(|e| {
                 ScoutStreamError::ClientError(format!("failed to convert flow_uuid: {e}"))
@@ -160,21 +190,27 @@ async fn run_scout_stream_loop(
 
             // Handle the oneof message type from the ScoutStreamScoutBoundMessage,
             // generating a follow-up ScoutStreamApiBoundMessage "response".
-            let payload = handle_scout_stream_api_bound_message(flow_uuid, machine_id, request);
+            let payload = handle_scout_stream_api_bound_message(
+                flow_uuid,
+                machine_id,
+                request,
+                instrumentation,
+            );
 
-            // And then send the response back to carbide-api.
-            if let Err(e) = tx.send(payload).await {
-                emit(ScoutStreamResponseDropped {
+            // The hardware command has finished. A blocked reply must not delay shutdown.
+            let Some(sent) = cancellation.run_until_cancelled(tx.send(payload)).await else {
+                return Ok(());
+            };
+            if let Err(e) = sent {
+                instrumentation.emit(ScoutStreamResponseDropped {
                     api_endpoint: options.api.clone(),
                     machine_id,
                     error: e.to_string(),
                 });
-                break;
+                return Err(ScoutStreamError::ConnectionLost);
             }
         }
     }
-
-    Err(ScoutStreamError::ConnectionLost)
 }
 
 // handle_scout_stream_api_bound_message routes incoming oneof-based requests
@@ -183,6 +219,7 @@ fn handle_scout_stream_api_bound_message(
     flow_uuid: uuid::Uuid,
     machine_id: MachineId,
     request: scout_stream_scout_bound_message::Payload,
+    instrumentation: &Instrumentation,
 ) -> ScoutStreamApiBoundMessage {
     tracing::info!(
         %flow_uuid,
@@ -199,7 +236,7 @@ fn handle_scout_stream_api_bound_message(
         scout_stream_scout_bound_message::Payload::MlxDeviceProfileSyncRequest(req) => {
             let device = req.device_id.clone();
             let response = with_direct_mlx_access(&device, |access| {
-                mlx_device::handle_profile_sync(req, access)
+                mlx_device::handle_profile_sync(req, access, instrumentation)
             })
             .unwrap_or_else(|error| mlx_device_pb::MlxDeviceProfileSyncResponse {
                 reply: Some(mlx_device_pb::mlx_device_profile_sync_response::Reply::Error(error)),
@@ -212,7 +249,7 @@ fn handle_scout_stream_api_bound_message(
         scout_stream_scout_bound_message::Payload::MlxDeviceProfileCompareRequest(req) => {
             let device = req.device_id.clone();
             let response = with_direct_mlx_access(&device, |access| {
-                mlx_device::handle_profile_compare(req, access)
+                mlx_device::handle_profile_compare(req, access, instrumentation)
             })
             .unwrap_or_else(|error| mlx_device_pb::MlxDeviceProfileCompareResponse {
                 reply: Some(
@@ -227,7 +264,7 @@ fn handle_scout_stream_api_bound_message(
         scout_stream_scout_bound_message::Payload::MlxDeviceLockdownLockRequest(req) => {
             let device = req.device_id.clone();
             let response = with_direct_mlx_access(&device, |access| {
-                mlx_device::handle_lockdown_lock(req, access)
+                mlx_device::handle_lockdown_lock(req, access, instrumentation)
             })
             .unwrap_or_else(|error| mlx_device_pb::MlxDeviceLockdownResponse {
                 reply: Some(mlx_device_pb::mlx_device_lockdown_response::Reply::Error(
@@ -242,7 +279,7 @@ fn handle_scout_stream_api_bound_message(
         scout_stream_scout_bound_message::Payload::MlxDeviceLockdownUnlockRequest(req) => {
             let device = req.device_id.clone();
             let response = with_direct_mlx_access(&device, |access| {
-                mlx_device::handle_lockdown_unlock(req, access)
+                mlx_device::handle_lockdown_unlock(req, access, instrumentation)
             })
             .unwrap_or_else(|error| mlx_device_pb::MlxDeviceLockdownResponse {
                 reply: Some(mlx_device_pb::mlx_device_lockdown_response::Reply::Error(
@@ -257,7 +294,7 @@ fn handle_scout_stream_api_bound_message(
         scout_stream_scout_bound_message::Payload::MlxDeviceLockdownStatusRequest(req) => {
             let device = req.device_id.clone();
             let response = with_direct_mlx_access(&device, |access| {
-                mlx_device::handle_lockdown_status(req, access)
+                mlx_device::handle_lockdown_status(req, access, instrumentation)
             })
             .unwrap_or_else(|error| mlx_device_pb::MlxDeviceLockdownResponse {
                 reply: Some(mlx_device_pb::mlx_device_lockdown_response::Reply::Error(
@@ -272,7 +309,7 @@ fn handle_scout_stream_api_bound_message(
         scout_stream_scout_bound_message::Payload::MlxDeviceInfoDeviceRequest(req) => {
             let device = req.device_id.clone();
             let response = with_direct_mlx_access(&device, |access| {
-                mlx_device::handle_info_device(req, access)
+                mlx_device::handle_info_device(req, access, instrumentation)
             })
             .unwrap_or_else(|error| mlx_device_pb::MlxDeviceInfoDeviceResponse {
                 reply: Some(mlx_device_pb::mlx_device_info_device_response::Reply::Error(error)),
@@ -284,7 +321,7 @@ fn handle_scout_stream_api_bound_message(
         }
         scout_stream_scout_bound_message::Payload::MlxDeviceInfoReportRequest(req) => {
             let response = with_direct_mlx_access("inventory", |access| {
-                mlx_device::handle_info_report(req, access)
+                mlx_device::handle_info_report(req, access, instrumentation)
             })
             .unwrap_or_else(|error| mlx_device_pb::MlxDeviceInfoReportResponse {
                 reply: Some(mlx_device_pb::mlx_device_info_report_response::Reply::Error(error)),
@@ -302,7 +339,7 @@ fn handle_scout_stream_api_bound_message(
             )
         }
         scout_stream_scout_bound_message::Payload::MlxDeviceRegistryShowRequest(req) => {
-            let response = mlx_device::handle_registry_show(req);
+            let response = mlx_device::handle_registry_show(req, instrumentation);
             ScoutStreamApiBoundMessage::from_flow(
                 flow_uuid,
                 scout_stream_api_bound_message::Payload::MlxDeviceRegistryShowResponse(response),
@@ -311,7 +348,7 @@ fn handle_scout_stream_api_bound_message(
         scout_stream_scout_bound_message::Payload::MlxDeviceConfigQueryRequest(req) => {
             let device = req.device_id.clone();
             let response = with_direct_mlx_access(&device, |access| {
-                mlx_device::handle_config_query(req, access)
+                mlx_device::handle_config_query(req, access, instrumentation)
             })
             .unwrap_or_else(|error| mlx_device_pb::MlxDeviceConfigQueryResponse {
                 reply: Some(mlx_device_pb::mlx_device_config_query_response::Reply::Error(error)),
@@ -324,7 +361,7 @@ fn handle_scout_stream_api_bound_message(
         scout_stream_scout_bound_message::Payload::MlxDeviceConfigSetRequest(req) => {
             let device = req.device_id.clone();
             let response = with_direct_mlx_access(&device, |access| {
-                mlx_device::handle_config_set(req, access)
+                mlx_device::handle_config_set(req, access, instrumentation)
             })
             .unwrap_or_else(|error| mlx_device_pb::MlxDeviceConfigSetResponse {
                 reply: Some(mlx_device_pb::mlx_device_config_set_response::Reply::Error(
@@ -339,7 +376,7 @@ fn handle_scout_stream_api_bound_message(
         scout_stream_scout_bound_message::Payload::MlxDeviceConfigSyncRequest(req) => {
             let device = req.device_id.clone();
             let response = with_direct_mlx_access(&device, |access| {
-                mlx_device::handle_config_sync(req, access)
+                mlx_device::handle_config_sync(req, access, instrumentation)
             })
             .unwrap_or_else(|error| mlx_device_pb::MlxDeviceConfigSyncResponse {
                 reply: Some(mlx_device_pb::mlx_device_config_sync_response::Reply::Error(error)),
@@ -352,7 +389,7 @@ fn handle_scout_stream_api_bound_message(
         scout_stream_scout_bound_message::Payload::MlxDeviceConfigCompareRequest(req) => {
             let device = req.device_id.clone();
             let response = with_direct_mlx_access(&device, |access| {
-                mlx_device::handle_config_compare(req, access)
+                mlx_device::handle_config_compare(req, access, instrumentation)
             })
             .unwrap_or_else(|error| mlx_device_pb::MlxDeviceConfigCompareResponse {
                 reply: Some(mlx_device_pb::mlx_device_config_compare_response::Reply::Error(error)),
@@ -428,6 +465,142 @@ mod tests {
 
     const CHILD_DIRECTORY: &str = "SCOUT_STREAM_CLAIM_TEST_DIRECTORY";
     const CHILD_TIMEOUT: Duration = Duration::from_secs(10);
+
+    #[tokio::test]
+    async fn cancellation_stops_an_idle_connection() {
+        use std::sync::Arc;
+
+        use axum::body::Body;
+        use axum::http::Response;
+        use axum::routing::post;
+        use clap::Parser;
+        use futures_util::{StreamExt, stream};
+        use rcgen::{CertificateParams, KeyPair, SanType};
+        use rpc::forge::ScoutStreamScoutBoundMessage;
+        use tokio::sync::Notify;
+        use tokio_stream::wrappers::TcpListenerStream;
+        use tonic::codegen::{BoxFuture, BoxStream};
+        use tonic::transport::{Identity, Server, ServerTlsConfig};
+
+        struct Core(Arc<Notify>);
+        impl tonic::server::StreamingService<ScoutStreamApiBoundMessage> for Core {
+            type Response = ScoutStreamScoutBoundMessage;
+            type ResponseStream = BoxStream<Self::Response>;
+            type Future = BoxFuture<tonic::Response<Self::ResponseStream>, tonic::Status>;
+
+            fn call(
+                &mut self,
+                request: tonic::Request<tonic::Streaming<ScoutStreamApiBoundMessage>>,
+            ) -> Self::Future {
+                let ping_received = self.0.clone();
+                let mut requests = request.into_inner();
+                Box::pin(async move {
+                    tokio::spawn(async move {
+                        assert!(matches!(
+                            requests.message().await.unwrap().unwrap().payload,
+                            Some(scout_stream_api_bound_message::Payload::Init(_))
+                        ));
+                        assert!(matches!(requests.message().await.unwrap().unwrap().payload,
+                            Some(scout_stream_api_bound_message::Payload::ScoutStreamAgentPingResponse(_))));
+                        ping_received.notify_one();
+                    });
+                    let ping = ScoutStreamScoutBoundMessage::new_flow(
+                        scout_stream_scout_bound_message::Payload::ScoutStreamAgentPingRequest(
+                            Default::default(),
+                        ),
+                    );
+                    let idle: Self::ResponseStream =
+                        Box::pin(stream::iter([Ok(ping)]).chain(stream::pending()));
+                    Ok(tonic::Response::new(idle))
+                })
+            }
+        }
+
+        let ping_received = Arc::new(Notify::new());
+        let routes = axum::Router::new()
+            .route(
+                rpc::service_path!("Version"),
+                post(|| async {
+                    Response::builder()
+                        .header("content-type", "application/grpc")
+                        .header("grpc-status", "0")
+                        .body(Body::from([0; 5].as_slice()))
+                        .unwrap()
+                }),
+            )
+            .route(
+                rpc::service_path!("ScoutStream"),
+                post({
+                    let ping_received = ping_received.clone();
+                    move |request| {
+                        let core = Core(ping_received.clone());
+                        async move {
+                            tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
+                                .streaming(core, request)
+                                .await
+                                .map(Body::new)
+                        }
+                    }
+                }),
+            );
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(vec!["localhost".into()]).unwrap();
+        params.subject_alt_names.push(SanType::URI(
+            "spiffe://test/machine/scout".try_into().unwrap(),
+        ));
+        let cert = params.self_signed(&key).unwrap().pem();
+        let key = key.serialize_pem();
+        let directory = tempfile::tempdir().unwrap();
+        let cert_path = directory.path().join("cert.pem");
+        let key_path = directory.path().join("key.pem");
+        fs::write(&cert_path, &cert).unwrap();
+        fs::write(&key_path, &key).unwrap();
+        rustls::crypto::aws_lc_rs::default_provider()
+            .install_default()
+            .ok();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!(
+            "--api=https://localhost:{}",
+            listener.local_addr().unwrap().port()
+        );
+        let server = tokio::spawn(
+            Server::builder()
+                .tls_config(ServerTlsConfig::new().identity(Identity::from_pem(cert, key)))
+                .unwrap()
+                .add_routes(routes.into())
+                .serve_with_incoming(TcpListenerStream::new(listener)),
+        );
+        let cancellation = CancellationToken::new();
+        let scout = tokio::spawn(run(
+            "fm100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg"
+                .parse()
+                .unwrap(),
+            Options::parse_from([
+                "forge-scout",
+                &api,
+                "--root-ca",
+                cert_path.to_str().unwrap(),
+                "--client-cert",
+                cert_path.to_str().unwrap(),
+                "--client-key",
+                key_path.to_str().unwrap(),
+            ]),
+            Duration::from_secs(30),
+            Instrumentation::noop(),
+            cancellation.clone(),
+        ));
+
+        timeout(CHILD_TIMEOUT, ping_received.notified())
+            .await
+            .expect("Scout answered a ping");
+        cancellation.cancel();
+        timeout(CHILD_TIMEOUT, scout)
+            .await
+            .expect("Scout stops while Core keeps the stream open")
+            .unwrap();
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
 
     /// Give each exact test its own environment and private claim directory.
     /// The parent checks the child result; only the child runs the test body.
@@ -529,8 +702,12 @@ exit 1
                 key: "0123456789abcdef".into(),
             },
         );
-        let response =
-            handle_scout_stream_api_bound_message(flow_uuid, machine_id, request.clone());
+        let response = handle_scout_stream_api_bound_message(
+            flow_uuid,
+            machine_id,
+            request.clone(),
+            &carbide_instrument::Instrumentation::noop(),
+        );
 
         assert_eq!(response.flow_uuid, Some(flow_uuid.into()));
         let Some(scout_stream_api_bound_message::Payload::MlxDeviceLockdownResponse(response)) =
@@ -557,7 +734,12 @@ exit 1
 
         // Releasing the owner must allow this same request to reach flint.
         // A settled vendor failure must then remove the new direct claim.
-        let response = handle_scout_stream_api_bound_message(flow_uuid, machine_id, request);
+        let response = handle_scout_stream_api_bound_message(
+            flow_uuid,
+            machine_id,
+            request,
+            &carbide_instrument::Instrumentation::noop(),
+        );
         assert_eq!(response.flow_uuid, Some(flow_uuid.into()));
         let Some(scout_stream_api_bound_message::Payload::MlxDeviceLockdownResponse(response)) =
             response.payload

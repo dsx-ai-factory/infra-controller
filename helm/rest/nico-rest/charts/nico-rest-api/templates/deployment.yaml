@@ -17,22 +17,27 @@ spec:
     metadata:
       labels:
         {{- include "nico-rest-api.selectorLabels" . | nindent 8 }}
-      {{- with .Values.podAnnotations }}
       annotations:
+        # The API reads its config only at startup, so roll the pod when it changes.
+        checksum/config: {{ include (print .Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with omit (.Values.podAnnotations | default dict) "checksum/config" }}
         {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- end }}
+        {{- /* The CA bundle is mounted with subPath, which does not propagate
+               ConfigMap updates. Annotate the pod template with the rendered
+               bundle's checksum so a caBundle change rolls the Deployment. */}}
+        {{- if .Values.caBundle }}
+        checksum/ca-bundle: {{ include (print .Template.BasePath "/ca-bundle-configmap.yaml") . | sha256sum }}
+        {{- end }}
     spec:
       {{- with .Values.global.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      # 1000 is the `nvs` user the image declares. The image names it rather
-      # than giving a UID, which the kubelet cannot verify, so runAsNonRoot
-      # needs the number spelled out here.
+      {{- with .Values.podSecurityContext }}
       securityContext:
-        runAsNonRoot: true
-        runAsUser: 1000
-        fsGroup: 1000
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       containers:
         - name: api
           image: "{{ include "nico-rest-api.image" . }}"
@@ -51,12 +56,20 @@ spec:
           env:
             - name: CONFIG_FILE_PATH
               value: /app/config.yaml
+            {{- $reservedEnv := list "CONFIG_FILE_PATH" }}
+            {{- if .Values.caBundle }}
+            {{- $reservedEnv = append $reservedEnv "SSL_CERT_FILE" }}
+            {{- end }}
             {{- range $k, $v := .Values.extraEnv }}
-            {{- if has $k (list "CONFIG_FILE_PATH") }}
+            {{- if has $k $reservedEnv }}
             {{- fail (printf "extraEnv must not override chart-managed variable %s" $k) }}
             {{- end }}
             - name: {{ $k }}
               value: {{ $v | quote }}
+            {{- end }}
+            {{- if .Values.caBundle }}
+            - name: SSL_CERT_FILE
+              value: /etc/ssl/certs/ca-bundle.crt
             {{- end }}
           volumeMounts:
             - name: config
@@ -73,6 +86,16 @@ spec:
             - name: temporal-tls-certs
               mountPath: /var/secrets/temporal/certs
               readOnly: true
+            {{- if and .Values.siteManagerCa.secretName .Values.config.siteManager.enabled .Values.config.siteManager.tls.caPath }}
+            - name: site-manager-ca
+              mountPath: {{ dir .Values.config.siteManager.tls.caPath }}
+              readOnly: true
+            {{- end }}
+            {{- if and .Values.clientCertificate.enabled .Values.config.siteManager.enabled }}
+            - name: site-manager-client
+              mountPath: {{ include "nico-rest-api.siteManagerClientDir" . }}
+              readOnly: true
+            {{- end }}
             {{- if .Values.secrets.dbCreds }}
             - name: db-creds
               mountPath: /var/secrets/db
@@ -80,6 +103,12 @@ spec:
             {{- end }}
             - name: tmp
               mountPath: /tmp
+            {{- if .Values.caBundle }}
+            - name: ca-bundle
+              mountPath: /etc/ssl/certs/ca-bundle.crt
+              subPath: ca-bundle.crt
+              readOnly: true
+            {{- end }}
             {{- if .Values.config.powerProvisioning.dps.enabled }}
             - name: dps-creds
               mountPath: /var/secrets/dps
@@ -124,6 +153,29 @@ spec:
         - name: temporal-tls-certs
           secret:
             secretName: {{ .Values.secrets.temporalClientCerts }}
+        {{- if and .Values.siteManagerCa.secretName .Values.config.siteManager.enabled .Values.config.siteManager.tls.caPath }}
+        # The CA that signs Site Manager's listener, which is what verifies
+        # that endpoint. Only the certificate is projected. An empty caPath
+        # names no file to project it as, so nothing is mounted.
+        - name: site-manager-ca
+          secret:
+            secretName: {{ .Values.siteManagerCa.secretName }}
+            items:
+              - key: {{ .Values.siteManagerCa.key }}
+                path: {{ base .Values.config.siteManager.tls.caPath }}
+        {{- end }}
+        {{- if and .Values.clientCertificate.enabled .Values.config.siteManager.enabled }}
+        # This service's identity for Site Manager, under the names the
+        # configmap writes into config.siteManager.tls.
+        - name: site-manager-client
+          secret:
+            secretName: {{ .Values.clientCertificate.secretName }}
+            items:
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
+        {{- end }}
         {{- if .Values.secrets.dbCreds }}
         - name: db-creds
           secret:
@@ -131,6 +183,11 @@ spec:
             items:
               - key: password
                 path: password
+        {{- end }}
+        {{- if .Values.caBundle }}
+        - name: ca-bundle
+          configMap:
+            name: {{ include "nico-rest-api.name" . }}-ca-bundle
         {{- end }}
         {{- if .Values.config.powerProvisioning.dps.enabled }}
         - name: dps-creds

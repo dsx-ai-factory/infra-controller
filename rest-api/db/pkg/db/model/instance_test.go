@@ -4,8 +4,10 @@
 package model
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -300,6 +302,7 @@ func TestInstanceSQLDAO_Create(t *testing.T) {
 					Status:                   InstanceStatusPending,
 					PowerStatus:              cutil.GetPtr(InstancePowerStatusBootCompleted),
 					IpxeScript:               cutil.GetPtr("ipxe"),
+					DhcpOptionSetID:          cutil.GetPtr(uuid.New()),
 					AlwaysBootWithCustomIpxe: true,
 					PhoneHomeEnabled:         true,
 					UserData:                 cutil.GetPtr("data"),
@@ -417,6 +420,7 @@ func TestInstanceSQLDAO_Create(t *testing.T) {
 						Hostname:                               i.Hostname,
 						OperatingSystemID:                      i.OperatingSystemID,
 						IpxeScript:                             i.IpxeScript,
+						DhcpOptionSetID:                        i.DhcpOptionSetID,
 						AlwaysBootWithCustomIpxe:               i.AlwaysBootWithCustomIpxe,
 						PhoneHomeEnabled:                       i.PhoneHomeEnabled,
 						UserData:                               i.UserData,
@@ -431,6 +435,7 @@ func TestInstanceSQLDAO_Create(t *testing.T) {
 				assert.Equal(t, tc.expectError, err != nil)
 				if !tc.expectError {
 					assert.NotNil(t, got)
+					assert.Equal(t, i.DhcpOptionSetID, got.DhcpOptionSetID)
 				}
 				if i.NetworkSecurityGroupPropagationDetails != nil {
 					assert.True(t, proto.Equal(i.NetworkSecurityGroupPropagationDetails, got.NetworkSecurityGroupPropagationDetails))
@@ -498,6 +503,7 @@ func TestInstanceSQLDAO_GetByID(t *testing.T) {
 		id                             uuid.UUID
 		instance                       *Instance
 		paramRelations                 []string
+		forUpdate                      bool
 		expectedError                  bool
 		expectedErrVal                 error
 		expectedTenant                 bool
@@ -555,10 +561,26 @@ func TestInstanceSQLDAO_GetByID(t *testing.T) {
 			expectedMachine:                true,
 			expectedOperatingSystem:        true,
 		},
+		{
+			desc:                           "GetById for update with supported relations",
+			id:                             i1.ID,
+			instance:                       i1,
+			paramRelations:                 []string{TenantRelationName, InfrastructureProviderRelationName, SiteRelationName, InstanceTypeRelationName, VpcRelationName, MachineRelationName, OperatingSystemRelationName, NetworkSecurityGroupRelationName},
+			forUpdate:                      true,
+			expectedError:                  false,
+			expectedTenant:                 true,
+			expectedInfrastructureProvider: true,
+			expectedSite:                   true,
+			expectedInstanceType:           true,
+			expectedNetworkSecurityGroup:   true,
+			expectedVpc:                    true,
+			expectedMachine:                true,
+			expectedOperatingSystem:        true,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.desc, func(t *testing.T) {
-			got, err := isd.GetByID(ctx, nil, tc.id, tc.paramRelations)
+			got, err := isd.GetByID(ctx, nil, tc.id, tc.paramRelations, tc.forUpdate)
 			assert.Equal(t, tc.expectedError, err != nil)
 			if tc.expectedError {
 				assert.Equal(t, tc.expectedErrVal, err)
@@ -1000,6 +1022,84 @@ func TestInstanceSQLDAO_GetAll_AggregatedStatusFilter(t *testing.T) {
 	errorIDs := []uuid.UUID{errorMatches[0].ID, errorMatches[1].ID}
 	assert.Contains(t, errorIDs, powerErrorInstance.ID)
 	assert.Contains(t, errorIDs, lifecycleErrorInstance.ID)
+}
+
+func TestInstanceSQLDAO_GetAllIDs(t *testing.T) {
+	ctx := context.Background()
+	dbSession := testInstanceInitDB(t)
+	defer dbSession.Close()
+	testInstanceSetupSchema(t, dbSession)
+
+	ip := testInstanceBuildInfrastructureProvider(t, dbSession, "testIP")
+	site := testInstanceBuildSite(t, dbSession, ip, "testSite")
+	site2 := testInstanceBuildSite(t, dbSession, ip, "testSite2")
+	tenant := testInstanceBuildTenant(t, dbSession, "testTenant1")
+	vpc := testInstanceBuildVpc(t, dbSession, ip, site, tenant, "testVpc")
+	vpc2 := testInstanceBuildVpc(t, dbSession, ip, site2, tenant, "testVpc2")
+	user := testInstanceBuildUser(t, dbSession, "testUser")
+	isd := NewInstanceDAO(dbSession)
+
+	createInstance := func(name string, site *Site, vpc *Vpc) uuid.UUID {
+		t.Helper()
+		instance, err := isd.Create(ctx, nil, InstanceCreateInput{
+			Name:                     name,
+			TenantID:                 tenant.ID,
+			InfrastructureProviderID: ip.ID,
+			SiteID:                   site.ID,
+			VpcID:                    vpc.ID,
+			Status:                   InstanceStatusReady,
+			CreatedBy:                user.ID,
+		})
+		require.NoError(t, err)
+		return instance.ID
+	}
+
+	siteInstanceIDs := []uuid.UUID{createInstance("instance-1", site, vpc), createInstance("instance-2", site, vpc)}
+	slices.SortFunc(siteInstanceIDs, func(a, b uuid.UUID) int { return bytes.Compare(a[:], b[:]) })
+	createInstance("instance-3", site2, vpc2)
+	require.NoError(t, isd.Delete(ctx, nil, createInstance("instance-4", site, vpc)))
+
+	// Two Interfaces in the VPC join the same Instance twice.
+	ifcd := NewInterfaceDAO(dbSession)
+	for range 2 {
+		_, err := ifcd.Create(ctx, nil, InterfaceCreateInput{
+			InstanceID:      siteInstanceIDs[0],
+			VpcID:           &vpc.ID,
+			VpcIPFamilyMode: cutil.GetPtr(InterfaceVpcIPFamilyModeIPv4Only),
+			Status:          InterfaceStatusPending,
+			CreatedBy:       user.ID,
+		})
+		require.NoError(t, err)
+	}
+
+	tests := []struct {
+		desc     string
+		filter   InstanceFilterInput
+		expected []uuid.UUID
+	}{
+		{
+			desc:     "Site filter excludes other Sites and soft-deleted Instances",
+			filter:   InstanceFilterInput{SiteIDs: []uuid.UUID{site.ID}},
+			expected: siteInstanceIDs,
+		},
+		{
+			desc:     "VPC filter returns each Instance once",
+			filter:   InstanceFilterInput{VpcIDs: []uuid.UUID{vpc.ID}},
+			expected: siteInstanceIDs,
+		},
+		{
+			desc:     "no matching Instances returns an empty slice",
+			filter:   InstanceFilterInput{SiteIDs: []uuid.UUID{uuid.New()}},
+			expected: []uuid.UUID{},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.desc, func(t *testing.T) {
+			got, err := isd.GetAllIDs(ctx, nil, tc.filter)
+			require.NoError(t, err)
+			assert.Equal(t, tc.expected, got)
+		})
+	}
 }
 
 func TestInstanceSQLDAO_GetAll(t *testing.T) {
@@ -1810,6 +1910,7 @@ type InstanceWithAllocation struct {
 	OperatingSystemID                      *uuid.UUID                              `bun:"operating_system_id,type:uuid"`
 	OperatingSystem                        *OperatingSystem                        `bun:"rel:belongs-to,join:operating_system_id=id"`
 	IpxeScript                             *string                                 `bun:"ipxe_script"`
+	DhcpOptionSetID                        *uuid.UUID                              `bun:"dhcp_option_set_id,type:uuid"`
 	AlwaysBootWithCustomIpxe               bool                                    `bun:"always_boot_with_custom_ipxe,notnull"`
 	PhoneHomeEnabled                       bool                                    `bun:"phone_home_enabled,notnull"`
 	UserData                               *string                                 `bun:"user_data"`
@@ -2747,6 +2848,12 @@ func TestInstanceSQLDAO_Update(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.desc, func(t *testing.T) {
+			var previousUpdated time.Time
+			if !tc.expectedError {
+				predecessor, getErr := isd.GetByID(ctx, nil, tc.id, nil, false)
+				require.NoError(t, getErr)
+				previousUpdated = predecessor.Updated
+			}
 			got, err := isd.Update(ctx, nil,
 				InstanceUpdateInput{
 					InstanceID: tc.id,
@@ -2855,9 +2962,7 @@ func TestInstanceSQLDAO_Update(t *testing.T) {
 					assert.Equal(t, *tc.expectedTpmEkCertificate, *got.TpmEkCertificate)
 				}
 
-				if got.Updated.String() == tc.instance.Updated.String() {
-					t.Errorf("got.Updated = %v, want different value", got.Updated)
-				}
+				assert.False(t, got.Updated.Equal(previousUpdated), "updated timestamp did not change: previous=%v actual=%v", previousUpdated, got.Updated)
 
 				if tc.verifyChildSpanner {
 					span := otrace.SpanFromContext(ctx)
@@ -2886,6 +2991,7 @@ func TestInstanceSQLDAO_Clear(t *testing.T) {
 	user := testInstanceBuildUser(t, dbSession, "testUser")
 	isd := NewInstanceDAO(dbSession)
 	dummyUUID := uuid.New()
+	dhcpOptionSetID := uuid.New()
 	i1, err := isd.Create(
 		ctx, nil,
 		InstanceCreateInput{
@@ -2902,6 +3008,7 @@ func TestInstanceSQLDAO_Clear(t *testing.T) {
 			Hostname:                 cutil.GetPtr("test.com"),
 			OperatingSystemID:        cutil.GetPtr(operatingSystem.ID),
 			IpxeScript:               cutil.GetPtr("ipxe"),
+			DhcpOptionSetID:          &dhcpOptionSetID,
 			AlwaysBootWithCustomIpxe: true,
 			UserData:                 cutil.GetPtr("userdata"),
 			Labels:                   map[string]string{"label1": "value1"},
@@ -2930,6 +3037,7 @@ func TestInstanceSQLDAO_Clear(t *testing.T) {
 			Hostname:                 cutil.GetPtr("test.com"),
 			OperatingSystemID:        cutil.GetPtr(operatingSystem.ID),
 			IpxeScript:               cutil.GetPtr("ipxe"),
+			DhcpOptionSetID:          &dhcpOptionSetID,
 			AlwaysBootWithCustomIpxe: true,
 			UserData:                 cutil.GetPtr("userdata"),
 			Labels:                   map[string]string{},
@@ -2953,6 +3061,7 @@ func TestInstanceSQLDAO_Clear(t *testing.T) {
 		paramHostname                               bool
 		paramOperatingSystemID                      bool
 		paramIpxeScript                             bool
+		paramDhcpOptionSetID                        bool
 		paramRebootWithCustomIpxe                   bool
 		paramUserData                               bool
 		paramLabels                                 bool
@@ -2976,6 +3085,7 @@ func TestInstanceSQLDAO_Clear(t *testing.T) {
 		expectedHostname                               *string
 		expectedOperatingSystemID                      *uuid.UUID
 		expectedIpxeScript                             *string
+		expectedDhcpOptionSetID                        *uuid.UUID
 		expectRebootWithCustomIpxe                     *bool
 		expectedUserData                               *string
 		expectedLabels                                 map[string]string
@@ -2992,6 +3102,7 @@ func TestInstanceSQLDAO_Clear(t *testing.T) {
 			paramControlledInstanceID:   true,
 			paramHostname:               true,
 			paramIpxeScript:             true,
+			paramDhcpOptionSetID:        true,
 			paramRebootWithCustomIpxe:   true,
 			paramUserData:               true,
 			paramLabels:                 true,
@@ -3054,6 +3165,7 @@ func TestInstanceSQLDAO_Clear(t *testing.T) {
 			expectedHostname:                 cutil.GetPtr("test.com"),
 			expectedOperatingSystemID:        cutil.GetPtr(operatingSystem.ID),
 			expectedIpxeScript:               cutil.GetPtr("ipxe"),
+			expectedDhcpOptionSetID:          &dhcpOptionSetID,
 			expectedUserData:                 cutil.GetPtr("userdata"),
 			expectedStatus:                   cutil.GetPtr(InstanceStatusPending),
 			expectedLabels:                   map[string]string{},
@@ -3071,6 +3183,7 @@ func TestInstanceSQLDAO_Clear(t *testing.T) {
 					Hostname:                               tc.paramHostname,
 					OperatingSystemID:                      tc.paramOperatingSystemID,
 					IpxeScript:                             tc.paramIpxeScript,
+					DhcpOptionSetID:                        tc.paramDhcpOptionSetID,
 					UserData:                               tc.paramUserData,
 					Labels:                                 tc.paramLabels,
 					NetworkSecurityGroupID:                 tc.paramNetworkSecurityGroupID,
@@ -3111,6 +3224,7 @@ func TestInstanceSQLDAO_Clear(t *testing.T) {
 				if tc.expectedIpxeScript != nil {
 					assert.Equal(t, *tc.expectedIpxeScript, *got.IpxeScript)
 				}
+				assert.Equal(t, tc.expectedDhcpOptionSetID, got.DhcpOptionSetID)
 				if tc.expectedUserData != nil {
 					assert.Equal(t, *tc.expectedUserData, *got.UserData)
 				}
@@ -3203,7 +3317,7 @@ func TestInstanceSQLDAO_Delete(t *testing.T) {
 			err := isd.Delete(ctx, nil, tc.id)
 			assert.Equal(t, tc.expectedError, err != nil)
 			if !tc.expectedError {
-				tmp, err := isd.GetByID(ctx, nil, tc.id, nil)
+				tmp, err := isd.GetByID(ctx, nil, tc.id, nil, false)
 				assert.NotNil(t, err)
 				assert.Nil(t, tmp)
 			}
@@ -3685,6 +3799,7 @@ func TestInstanceSQLDAO_UpdateMultiple_AllFields(t *testing.T) {
 
 	// Prepare new values for update
 	newControllerInstanceID := uuid.New()
+	newDhcpOptionSetID := uuid.New()
 
 	// Update with ALL fields set to new values, applied as a shared
 	// mask to a single-ID slice.
@@ -3707,6 +3822,7 @@ func TestInstanceSQLDAO_UpdateMultiple_AllFields(t *testing.T) {
 			Hostname:                 cutil.GetPtr("new-hostname.example.com"),
 			OperatingSystemID:        &operatingSystem.ID,
 			IpxeScript:               cutil.GetPtr("new-ipxe-script"),
+			DhcpOptionSetID:          &newDhcpOptionSetID,
 			AlwaysBootWithCustomIpxe: cutil.GetPtr(true),
 			PhoneHomeEnabled:         cutil.GetPtr(true),
 			UserData:                 cutil.GetPtr("new-userdata"),
@@ -3741,6 +3857,7 @@ func TestInstanceSQLDAO_UpdateMultiple_AllFields(t *testing.T) {
 	assert.Equal(t, "new-hostname.example.com", *updated.Hostname, "Hostname not updated")
 	assert.Equal(t, &operatingSystem.ID, updated.OperatingSystemID, "OperatingSystemID not updated")
 	assert.Equal(t, "new-ipxe-script", *updated.IpxeScript, "IpxeScript not updated")
+	assert.Equal(t, &newDhcpOptionSetID, updated.DhcpOptionSetID, "DhcpOptionSetID not updated")
 	assert.True(t, updated.AlwaysBootWithCustomIpxe, "AlwaysBootWithCustomIpxe not updated")
 	assert.True(t, updated.PhoneHomeEnabled, "PhoneHomeEnabled not updated")
 	assert.Equal(t, "new-userdata", *updated.UserData, "UserData not updated")

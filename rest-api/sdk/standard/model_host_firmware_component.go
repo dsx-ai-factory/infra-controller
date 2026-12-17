@@ -25,6 +25,8 @@ var _ MappedNullable = &HostFirmwareComponent{}
 // HostFirmwareComponent One component entry in a stored host firmware config response.
 type HostFirmwareComponent struct {
 	Type HostFirmwareComponentType `json:"type"`
+	// The drive model of a `Drive` component; null for every other type.
+	DriveModel NullableString `json:"driveModel,omitempty"`
 	// Inventory regex Core uses to match reported versions for this component.
 	CurrentVersionDetectionRegEx *string `json:"currentVersionDetectionRegEx,omitempty"`
 	// Minimum firmware version required before BMC pre-ingestion can complete.
@@ -76,6 +78,49 @@ func (o *HostFirmwareComponent) GetTypeOk() (*HostFirmwareComponentType, bool) {
 // SetType sets field value
 func (o *HostFirmwareComponent) SetType(v HostFirmwareComponentType) {
 	o.Type = v
+}
+
+// GetDriveModel returns the DriveModel field value if set, zero value otherwise (both if not set or set to explicit null).
+func (o *HostFirmwareComponent) GetDriveModel() string {
+	if o == nil || IsNil(o.DriveModel.Get()) {
+		var ret string
+		return ret
+	}
+	return *o.DriveModel.Get()
+}
+
+// GetDriveModelOk returns a tuple with the DriveModel field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
+func (o *HostFirmwareComponent) GetDriveModelOk() (*string, bool) {
+	if o == nil {
+		return nil, false
+	}
+	return o.DriveModel.Get(), o.DriveModel.IsSet()
+}
+
+// HasDriveModel returns a boolean if a field has been set.
+func (o *HostFirmwareComponent) HasDriveModel() bool {
+	if o != nil && o.DriveModel.IsSet() {
+		return true
+	}
+
+	return false
+}
+
+// SetDriveModel gets a reference to the given NullableString and assigns it to the DriveModel field.
+func (o *HostFirmwareComponent) SetDriveModel(v string) {
+	o.DriveModel.Set(&v)
+}
+
+// SetDriveModelNil sets the value for DriveModel to be an explicit nil
+func (o *HostFirmwareComponent) SetDriveModelNil() {
+	o.DriveModel.Set(nil)
+}
+
+// UnsetDriveModel ensures that no value is present for DriveModel, not even an explicit nil
+func (o *HostFirmwareComponent) UnsetDriveModel() {
+	o.DriveModel.Unset()
 }
 
 // GetCurrentVersionDetectionRegEx returns the CurrentVersionDetectionRegEx field value if set, zero value otherwise.
@@ -143,6 +188,7 @@ func (o *HostFirmwareComponent) SetPreingestUpgradeWhenBelow(v string) {
 }
 
 // GetFirmware returns the Firmware field value
+// If the value is explicit nil, the zero value for []HostFirmwareVersionConfig will be returned
 func (o *HostFirmwareComponent) GetFirmware() []HostFirmwareVersionConfig {
 	if o == nil {
 		var ret []HostFirmwareVersionConfig
@@ -153,9 +199,9 @@ func (o *HostFirmwareComponent) GetFirmware() []HostFirmwareVersionConfig {
 }
 
 // GetFirmwareOk returns a tuple with the Firmware field value
-// and a boolean to check if the value has been set.
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *HostFirmwareComponent) GetFirmwareOk() ([]HostFirmwareVersionConfig, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.Firmware) {
 		return nil, false
 	}
 	return o.Firmware, true
@@ -177,6 +223,9 @@ func (o HostFirmwareComponent) MarshalJSON() ([]byte, error) {
 func (o HostFirmwareComponent) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
 	toSerialize["type"] = o.Type
+	if o.DriveModel.IsSet() {
+		toSerialize["driveModel"] = o.DriveModel.Get()
+	}
 	if !IsNil(o.CurrentVersionDetectionRegEx) {
 		toSerialize["currentVersionDetectionRegEx"] = o.CurrentVersionDetectionRegEx
 	}
@@ -188,28 +237,6 @@ func (o HostFirmwareComponent) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *HostFirmwareComponent) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"type",
-		"firmware",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varHostFirmwareComponent := _HostFirmwareComponent{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -222,6 +249,39 @@ func (o *HostFirmwareComponent) UnmarshalJSON(data []byte) (err error) {
 	*o = HostFirmwareComponent(varHostFirmwareComponent)
 
 	return err
+}
+
+func (o *HostFirmwareComponent) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"type",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into HostFirmwareComponent")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["firmware"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "firmware")
+	}
+
+	varHostFirmwareComponent := _HostFirmwareComponent{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varHostFirmwareComponent)
+	if err != nil {
+		return err
+	}
+
+	*o = HostFirmwareComponent(varHostFirmwareComponent)
+	return nil
 }
 
 type NullableHostFirmwareComponent struct {

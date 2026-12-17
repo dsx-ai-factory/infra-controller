@@ -11,8 +11,7 @@ this machine
 
 ```text
 nico-admin-cli machine hardware-info update gpus <--machine>
-<--gpu-json-file> [--extended] [--sort-by]
-[-h|--help]
+<--gpu-json-file> [-h|--help]
 ```
 
 ## DESCRIPTION
@@ -31,30 +30,12 @@ JSON file containing GPU info. It should contain an array of JSON
 objects like this: { "name": "string", "serial": "string",
 "driver_version": "string", "vbios_version": "string",
 "inforom_version": "string", "total_memory": "string", "frequency":
-"string", "pci_bus_id": "string" } Pass an empty array if you want to
-remove GPUs.
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
+"string", "pci_bus_id": "string", "pci_device_id": "string (optional)" }
+Pass an empty array if you want to remove GPUs.
 
 `-h, --help`
 
-Print help (see a summary with -h)
+Print help
 
 ---
 

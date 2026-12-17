@@ -15,11 +15,12 @@
  * limitations under the License.
  */
 use std::ffi::CString;
+use std::fmt::Write;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV6};
 use std::time::Duration;
 
 use carbide_dhcp_common::{MachineArchitecture, VendorClass};
-use carbide_instrument::emit;
+use carbide_instrument::Instrumentation;
 use rpc::forge::DhcpRecord;
 use tokio::net::UdpSocket;
 
@@ -87,10 +88,14 @@ fn dhcp_v6_multicast_groups(join_site_scoped_group: bool) -> impl Iterator<Item 
 }
 
 pub(super) fn u8_to_mac(data: &[u8]) -> String {
-    data.iter()
-        .map(|x| format!("{x:02x}"))
-        .collect::<Vec<String>>()
-        .join(":")
+    let mut mac = String::new();
+    for (index, byte) in data.iter().enumerate() {
+        if index > 0 {
+            mac.push(':');
+        }
+        write!(mac, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    mac
 }
 
 pub(super) fn u8_to_hex_string(data: &[u8]) -> Result<String, DhcpError> {
@@ -101,6 +106,7 @@ pub(super) fn machine_get_filename(
     dhcp_response: &DhcpRecord,
     vendor_class: &VendorClass,
     provisioning_server: Ipv4Addr,
+    nico_pxe_service_url: Option<&str>,
 ) -> Vec<u8> {
     // If the API sent us the URL we should boot from, just use it.
     let url = if let Some(url) = &dhcp_response.booturl {
@@ -111,14 +117,9 @@ pub(super) fn machine_get_filename(
         }
 
         let VendorClass { arch, .. } = vendor_class;
-
-        match arch {
-            MachineArchitecture::EfiX64 => {
-                format!("http://{provisioning_server}:8080/public/blobs/internal/x86_64/ipxe.efi")
-            }
-            MachineArchitecture::Arm64 => {
-                format!("http://{provisioning_server}:8080/public/blobs/internal/aarch64/ipxe.efi")
-            }
+        let boot_path = match arch {
+            MachineArchitecture::EfiX64 => "/public/blobs/internal/x86_64/ipxe.efi",
+            MachineArchitecture::Arm64 => "/public/blobs/internal/aarch64/ipxe.efi",
             MachineArchitecture::BiosX86 => {
                 tracing::warn!(
                     "Matched an HTTP client on a Legacy BIOS client, cannot provide HTTP boot URL"
@@ -129,7 +130,19 @@ pub(super) fn machine_get_filename(
                 tracing::warn!("Matched an unknown architecture, cannot provide HTTP boot URL",);
                 return vec![];
             }
-        }
+        };
+
+        // Keep option 67 in one fragment because iPXE reads only the first fragment.
+        let base_url = if let Some(url) = nico_pxe_service_url
+            .map(|url| url.trim_end_matches('/'))
+            .filter(|url| !url.is_empty())
+            .filter(|url| url.len() + boot_path.len() <= usize::from(u8::MAX))
+        {
+            url.to_owned()
+        } else {
+            format!("http://{provisioning_server}:8080")
+        };
+        format!("{base_url}{boot_path}")
     };
 
     url.into_bytes().to_vec()
@@ -137,9 +150,11 @@ pub(super) fn machine_get_filename(
 
 /// Creates a configured IPv4 UDP socket, returning the terminal setup error so listeners can drain
 /// accepted packet tasks before exiting.
+/// Opens an IPv4 listener and records setup failures through the supplied instrumentation.
 pub async fn get_socket(
     listen_address: core::net::SocketAddrV4,
     interface: String,
+    instrumentation: &Instrumentation,
 ) -> Result<UdpSocket, DhcpError> {
     let mut retry = 0;
     loop {
@@ -149,7 +164,7 @@ pub async fn get_socket(
             Ok(socket) => socket,
             Err((operation, error)) => {
                 let next_action = socket_setup_next_action(retry);
-                emit(DhcpSocketSetupFailed::new(
+                instrumentation.emit(DhcpSocketSetupFailed::new(
                     operation,
                     next_action,
                     retry,
@@ -171,7 +186,7 @@ pub async fn get_socket(
             };
             retries_left -= 1;
             let next_action = interface_bind_next_action(retries_left);
-            emit(DhcpInterfaceBindFailed::new(
+            instrumentation.emit(DhcpInterfaceBindFailed::new(
                 next_action,
                 interface.clone(),
                 retries_left,
@@ -277,16 +292,57 @@ fn if_index_for(interface: &str) -> Result<u32, DhcpError> {
 
 #[cfg(test)]
 mod tests {
-    use carbide_instrument::testing::MetricsCapture;
     use carbide_test_support::value_scenarios;
 
     use super::*;
 
     #[test]
+    fn http_boot_filename() {
+        let service_url = Some("https://PXE.example:8443///");
+        let ipv4_filename = "http://192.0.2.10:8080/public/blobs/internal/x86_64/ipxe.efi";
+        value_scenarios!(run = |(client, booturl, service_url): (&str, Option<&str>, Option<&str>)| {
+            let record = DhcpRecord {
+                booturl: booturl.map(str::to_string),
+                ..Default::default()
+            };
+            let filename = machine_get_filename(
+                &record,
+                &client.parse().unwrap(),
+                Ipv4Addr::new(192, 0, 2, 10),
+                service_url,
+            );
+            String::from_utf8(filename).unwrap()
+        };
+            "explicit boot URL takes precedence" {
+                ("HTTPClient::7::", Some("http://image.example/boot.efi?variant=custom/"), service_url)
+                    => "http://image.example/boot.efi?variant=custom/".to_string(),
+            }
+            "service URL supplies the firmware base" {
+                ("HTTPClient::7::", None, service_url)
+                    => "https://PXE.example:8443/public/blobs/internal/x86_64/ipxe.efi".to_string(),
+                ("HTTPClient::19::", None, Some("http://pxe.example:9090"))
+                    => "http://pxe.example:9090/public/blobs/internal/aarch64/ipxe.efi".to_string(),
+            }
+            "absent or empty service URL after trimming uses provisioning IPv4" {
+                ("HTTPClient::7::", None, None) => ipv4_filename.to_string(),
+                ("HTTPClient::7::", None, Some("")) => ipv4_filename.to_string(),
+                ("HTTPClient::7::", None, Some("///")) => ipv4_filename.to_string(),
+            }
+            "ineligible clients get no filename" {
+                ("PXEClient::7::", None, service_url) => String::new(),
+                ("HTTPClient::0::", None, service_url) => String::new(),
+            }
+        );
+    }
+
+    #[test]
     fn u8_to_mac_zero_pads_octets() {
-        assert_eq!(
-            u8_to_mac(&[0x00, 0x00, 0x5e, 0x00, 0x53, 0x01]),
-            "00:00:5e:00:53:01"
+        value_scenarios!(u8_to_mac:
+            "empty and arbitrary-length slices preserve the byte sequence" {
+                &[][..] => "".to_string(),
+                &[0x00, 0x0a, 0xff][..] => "00:0a:ff".to_string(),
+                &[0x00, 0x00, 0x5e, 0x00, 0x53, 0x01][..] => "00:00:5e:00:53:01".to_string(),
+            }
         );
     }
 
@@ -327,13 +383,13 @@ mod tests {
     /// cannot run if setup still panics.
     #[tokio::test(start_paused = true)]
     async fn get_socket_returns_after_interface_retry_exhaustion() {
-        // Serialize emitted socket-failure metrics with other process-global metric assertions.
-        let _metrics_guard = MetricsCapture::start();
-
         // Use a deliberately absent device so every production bind attempt takes the terminal retry path.
         let result = get_socket(
             "127.0.0.1:0".parse().unwrap(),
             "nico-missing-interface".to_string(),
+            &carbide_instrument::Instrumentation::from_meter_provider(
+                &opentelemetry::metrics::noop::NoopMeterProvider::new(),
+            ),
         )
         .await;
 

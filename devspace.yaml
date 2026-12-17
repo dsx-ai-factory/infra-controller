@@ -37,6 +37,9 @@ vars:
   LOCAL_DEV_DSX_GATEWAY_FORWARD_PORT:
     source: env
     default: "18080"
+  LOCAL_DEV_CARGO_JOBS:
+    source: env
+    default: ""
   LOCAL_DEV_DSX_GATEWAY_PROFILE: "0"
   LOCAL_DEV_EXTRA_CORE_IMAGE: ""
 
@@ -89,6 +92,8 @@ images:
       - latest
     dockerfile: dev/deployment/devspace/Dockerfile.core-artifacts
     context: .
+    buildArgs:
+      CARGO_JOBS: ${LOCAL_DEV_CARGO_JOBS}
     buildKit: {}
     skipPush: true
   nico-api:
@@ -100,6 +105,7 @@ images:
         - .dockerignore
         - Cargo.toml
         - Cargo.lock
+        - helm-prereqs/dpf-versions.toml
         - rust-toolchain.toml
         - .cargo
         - crates
@@ -107,6 +113,9 @@ images:
         - dev/docker/Dockerfile.build-container-x86_64
         - dev/docker/Dockerfile.build-container-aarch64
         - dev/docker/kea.version
+        - dev/docker/setup-kea-repository.sh
+        - dev/docker/configure-kea-runtime.sh
+        - dev/docker/isc-kea-3-0.asc
         - dev/deployment/devspace/Dockerfile.core-artifacts
         - dev/deployment/devspace/Dockerfile.core-artifacts.dockerignore
         - dev/deployment/devspace/Dockerfile.api
@@ -122,12 +131,16 @@ images:
         - .dockerignore
         - Cargo.toml
         - Cargo.lock
+        - helm-prereqs/dpf-versions.toml
         - rust-toolchain.toml
         - .cargo
         - crates
         - dev/docker/Dockerfile.build-container-x86_64
         - dev/docker/Dockerfile.build-container-aarch64
         - dev/docker/kea.version
+        - dev/docker/setup-kea-repository.sh
+        - dev/docker/configure-kea-runtime.sh
+        - dev/docker/isc-kea-3-0.asc
         - dev/deployment/devspace/Dockerfile.core-artifacts
         - dev/deployment/devspace/Dockerfile.core-artifacts.dockerignore
         - dev/deployment/devspace/Dockerfile.bmc-proxy
@@ -141,6 +154,7 @@ images:
         - .dockerignore
         - Cargo.toml
         - Cargo.lock
+        - helm-prereqs/dpf-versions.toml
         - rust-toolchain.toml
         - .cargo
         - crates
@@ -148,6 +162,9 @@ images:
         - dev/docker/Dockerfile.build-container-x86_64
         - dev/docker/Dockerfile.build-container-aarch64
         - dev/docker/kea.version
+        - dev/docker/setup-kea-repository.sh
+        - dev/docker/configure-kea-runtime.sh
+        - dev/docker/isc-kea-3-0.asc
         - dev/deployment/devspace/Dockerfile.core-artifacts
         - dev/deployment/devspace/Dockerfile.core-artifacts.dockerignore
         - dev/deployment/devspace/Dockerfile.machine-a-tron
@@ -273,6 +290,7 @@ deployments:
               realm: nico-dev
               clientID: nico-api
               serviceAccount: true
+              serviceAccountOrgs: [test-org]
         nico-rest-workflow:
           secrets:
             dbCreds: db-creds
@@ -527,6 +545,7 @@ profiles:
               - .dockerignore
               - Cargo.toml
               - Cargo.lock
+              - helm-prereqs/dpf-versions.toml
               - rust-toolchain.toml
               - .cargo
               - crates

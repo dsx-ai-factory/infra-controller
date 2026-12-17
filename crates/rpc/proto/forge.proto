@@ -31,6 +31,13 @@ option (carbide.codegen.v1.imported_extern_path) = {
   rust_type: "crate::Timestamp"
 };
 
+// Errors can include an operator description in nico-error-text. Read an
+// unmarked value as plain text. When nico-error-text-encoding is "json",
+// decode the value once as a JSON string to recover the original description.
+// Core uses this encoding for characters outside printable ASCII, including
+// tabs and line breaks. For trailers-only responses, Core omits the encoded
+// description and its marker when the HTTP/2 header list would reach 8 KiB.
+// Clients can use the standard gRPC status message when the description is absent.
 service Forge {
   // What version of Forge is this service running? Matches `--version` command line.
   rpc Version(VersionRequest) returns (BuildInfo);
@@ -73,18 +80,25 @@ service Forge {
 
   // VPC
   rpc CreateVpc(VpcCreationRequest) returns (Vpc);
+  // DEPRECATED: VPC creation no longer persists cancellation tracking state.
+  rpc CancelVpcCreation(CancelVpcCreationRequest) returns (CancelVpcCreationResponse) {
+    option deprecated = true;
+  }
   rpc UpdateVpc(VpcUpdateRequest) returns (VpcUpdateResult);
   // Changes an FNN VPC's named profile and active VNI while retaining the old
   // allocation. Success means Core committed, not that the dataplane converged.
   rpc ChangeVpcRoutingProfile(VpcChangeRoutingProfileRequest) returns (VpcRoutingState);
   // Operator cleanup after independently verifying that no DPU or fabric route
-  // still uses the retained VNI. Core does not verify dataplane convergence.
+  // still uses the retained VNI. Integrated release completes in the VPC
+  // transaction. Remote success follows provider release confirmation; an error
+  // can follow committed release intent and an advanced VPC version.
+  // Core does not verify dataplane convergence.
   rpc ReleaseVpcInactiveVni(VpcReleaseInactiveVniRequest) returns (VpcReleaseInactiveVniResult);
   rpc UpdateVpcVirtualization(VpcUpdateVirtualizationRequest) returns (VpcUpdateVirtualizationResult);
   // Deletion does not release a retained VNI implicitly. Call
   // ReleaseVpcInactiveVni after verifying convergence before deleting the VPC.
   // Retained or inconsistent owned allocations cause FailedPrecondition, as do
-  // live DNS domains owned by this VPC. Deleted domains do not block deletion.
+  // unfinished remote cancellation or release.
   rpc DeleteVpc(VpcDeletionRequest) returns (VpcDeletionResult);
   rpc FindVpcIds(VpcSearchFilter) returns (VpcIdList);
   rpc FindVpcsByIds(VpcsByIdsRequest) returns (VpcList);
@@ -129,7 +143,23 @@ service Forge {
   rpc FindNetworkSegmentIds(NetworkSegmentSearchFilter) returns (NetworkSegmentIdList);
   rpc FindNetworkSegmentsByIds(NetworkSegmentsByIdsRequest) returns (NetworkSegmentList);
   rpc CreateNetworkSegment(NetworkSegmentCreationRequest) returns (NetworkSegment);
+  // Admin-only: append the missing family to a live, Ready, unattached Underlay
+  // segment with one prefix. Matching any stored same-family prefix and settings
+  // returns the current segment without a write; different same-family settings
+  // fail with FAILED_PRECONDITION. Existing prefixes, IDs, addresses, policy and
+  // lifecycle are unchanged; the stored initial network_def is not modified.
+  // Existing SLAAC inference policy also applies to the added prefix.
+  // Invalid input, overlap with any NetworkPrefix or VPC-scoped VpcPrefix, and
+  // reused relay selectors return INVALID_ARGUMENT. A global VpcPrefix parent
+  // may overlap an unattached Underlay, as with initial network creation.
+  // Unknown segment IDs return NOT_FOUND; unsupported targets return
+  // FAILED_PRECONDITION. Success commits the prefix, version and reverse zone
+  // together; a zone is created only for zone-boundary-aligned prefixes.
+  // It does not configure site routing, router advertisements or DHCP relays.
+  rpc AddNetworkSegmentPrefix(AddNetworkSegmentPrefixRequest) returns (NetworkSegment);
   rpc AttachNetworkSegmentToVpc(AttachNetworkSegmentToVpcRequest) returns (NetworkSegment);
+  // Physical segments reject deletion with FAILED_PRECONDITION while DHCP
+  // holds their allocator lock. Retry after the allocation completes.
   rpc DeleteNetworkSegment(NetworkSegmentDeletionRequest) returns (NetworkSegmentDeletionResult);
   // TODO: This functionality should get integrated into NetworkSegmentSearchFilter
   rpc NetworkSegmentsForVpc(VpcSearchQuery) returns (NetworkSegmentList);
@@ -271,10 +301,18 @@ service Forge {
   // rpc StreamInstanceEvents(UUID) returns (stream InstanceEvent);
 
   /* Power Control */
+  // Rejects requests with FAILED_PRECONDITION while the Instance's Machine is pending
+  // force deletion, before changing boot settings, approving updates, or rebooting.
   rpc InvokeInstancePower(InstancePowerRequest) returns (InstancePowerResult);
 
   rpc ForgeAgentControl(ForgeAgentControlRequest) returns (ForgeAgentControlResponse);
-  // PRIVILEGED: Creates a new machine from nothing
+  // PRIVILEGED: Creates a new machine from nothing.
+  // Loopback group admission can return FailedPrecondition when the group
+  // changed or is busy. A lock-unavailable database error during loopback
+  // attachment, or a rejected selected-host row/history check, returns
+  // Unavailable. These rejections roll back the complete entity transaction;
+  // retry discovery with a fresh request after contention clears. These checks
+  // do not bound earlier foreign-key waits or later attached-DPU state writes.
   rpc DiscoverMachine(MachineDiscoveryInfo) returns (MachineDiscoveryResult);
   rpc RenewMachineCertificate(MachineCertificateRenewRequest) returns (MachineCertificateResult);
   rpc DiscoveryCompleted(MachineDiscoveryCompletedRequest) returns (MachineDiscoveryCompletedResponse);
@@ -294,6 +332,9 @@ service Forge {
   rpc FindIpAddress(FindIpAddressRequest) returns (FindIpAddressResponse);
   rpc FindMachineIds(MachineSearchConfig) returns (common.MachineIdList);
   rpc FindMachinesByIds(MachinesByIdsRequest) returns (MachineList);
+  // Current host and DPU lifecycle states without full machine records.
+  // Query or state-decoding errors fail the entire request with INTERNAL.
+  rpc FindMachineStatesByIds(MachineStatesByIdsRequest) returns (MachineStateList);
   // Compact per-host state for monitoring: allocatability, update eligibility
   // and the explored firmware report, read from one database snapshot.
   rpc FindHostStatesByIds(HostStatesByIdsRequest) returns (HostStateList);
@@ -363,6 +404,9 @@ service Forge {
   rpc IsBmcInManagedHost(BmcEndpointRequest) returns (IsBmcInManagedHostResponse);
   // BmcCredentialStatus returns true if site explorer has the credentials to login to this BMC
   rpc BmcCredentialStatus(BmcEndpointRequest) returns (BmcCredentialStatusResponse);
+  // Returns the drivers this API server's rules select for a BMC from its
+  // latest exploration report, and the identity they were selected from
+  rpc FindBmcDriverSelection(BmcEndpointRequest) returns (BmcDriverSelection);
   // Explore an individual BMC and show the report
   // The results of this exploration call will not be persisted in the database
   rpc Explore(BmcEndpointRequest) returns (site_explorer.EndpointExplorationReport);
@@ -401,17 +445,31 @@ service Forge {
   // The attached-Instance override removes the attached Instance control-plane
   // record without first requesting a graceful workload shutdown. Force-delete
   // cleanup may forcibly restart the host.
-  // By default, cleanup does not wait for DPU network acknowledgement. Set
-  // wait_for_instance_dpu to request Admin networking when an Instance exists
-  // and retain the records until every attached DPU acknowledges it. While
-  // waiting, return all_done=false; poll to finish deletion. An unreachable DPU
-  // can block an opted-in deletion indefinitely, and omitting the option on a
-  // retry does not cancel an already-recorded wait.
+  // By default, retained Service VPC endpoints defer deletion until the machine
+  // controller observes placement withdrawal, current DPU network configuration,
+  // and ServiceChain isolation for every endpoint DPU. The Instance and its
+  // allocations remain retained before ForceDeletion while cleanup and active
+  // DPU reprovisioning can advance. Set allow_delete_with_orphaned_dpf_crds on
+  // every poll to bypass endpoint cleanup and accept orphaned DPF resources.
+  // A DPF-ingested host without a configured DPF SDK returns FailedPrecondition
+  // unless allow_delete_with_orphaned_dpf_crds is set.
+  // Without retained Service VPC endpoints, cleanup does not wait for DPU network
+  // acknowledgement unless wait_for_instance_dpu was recorded. Set that option
+  // when an Instance exists to require every attached DPU to acknowledge Admin
+  // networking. It also applies when allowing orphaned DPF resources.
+  // While cleanup or acknowledgement is pending, return all_done=false; callers
+  // must poll to finish deletion. Unavailable DPUs or DPF observers can block
+  // Service VPC cleanup indefinitely. An unavailable DPU can also block the
+  // optional Admin wait indefinitely. Omitting wait_for_instance_dpu on a retry
+  // does not cancel an already-recorded wait.
   // Only servers supporting this option enforce the recorded wait. An older
   // server can complete cleanup without acknowledgement, including on a retry.
-  // The request remains in ForceDeletion across API restarts and cannot be canceled.
-  // Returning to Admin stops tenant networking through the DPUs, but does not shut
-  // down or wipe the tenant's operating system. A later PXE boot runs discovery again.
+  // Pending deletion survives API restarts and cannot be canceled. A later poll
+  // enters ForceDeletion after Service VPC cleanup, or with explicit orphan consent.
+  // Acknowledging Admin networking does not confirm Service VPC endpoint
+  // withdrawal on secondary DPUs when allow_delete_with_orphaned_dpf_crds
+  // bypasses endpoint cleanup. Returning to Admin does not shut down or wipe the
+  // tenant's operating system. A later PXE boot runs discovery again.
   //
   // Due to the not well defined state that hosts are in after calling this command,
   // it should not be used by Tenants or Site Providers to release instances. Those
@@ -419,6 +477,23 @@ service Forge {
   //
   // AdminForceDeleteMachine is a lower level admin tool for cases where there is no
   // appropriate customer-facing workflow available or where those workflows fail.
+  // Machine database preparation is limited to 300 seconds, or a shorter valid
+  // grpc-timeout measured from request receipt, including earlier queue waits.
+  // Detected row or advisory contention on Machine, history, interface, or
+  // network-group locks releases the attempt before waiting and rechecking
+  // host_query and deletion options. Relation-lock waits can still retain earlier
+  // locks until the preparation deadline. Cleanup requires current DPU row locks
+  // even when wait_for_instance_dpu=false; that flag controls acknowledgement.
+  // When the preparation timer expires, it returns DeadlineExceeded with
+  // NICO-API-504. Clients and admission middleware can impose an earlier limit
+  // on the whole request, including later cleanup, and can return DeadlineExceeded
+  // without that code. A commit already in flight can still succeed; inspect
+  // current state before retrying after a timeout.
+  // Preparation may mark an Instance deleted to request graceful service removal.
+  // Final Instance removal, external work, and resource cleanup follow commit.
+  // Those later steps are outside the preparation cap and can fail after
+  // ForceDeletion commits. This operation is not atomic across external work
+  // or API restarts.
   rpc AdminForceDeleteMachine(AdminForceDeleteMachineRequest) returns (AdminForceDeleteMachineResponse);
 
   // List the IP addresses of parked reservations that outlived their interface,
@@ -435,7 +510,11 @@ service Forge {
   // addresses are never released.
   rpc AdminReleaseReservedAddresses(AdminReleaseReservedAddressesRequest) returns (AdminReleaseReservedAddressesResponse);
 
-  // Starts the managed host decommissioning workflow. The host must be Ready.
+  // Starts decommissioning an unassigned host and its attached DPUs.
+  // A host in ForceDeletion is ineligible.
+  // Every attached DPU must support Redfish BFB installation.
+  // A repeated request while the host is in Decommissioning preserves the current
+  // step. A new request from Failed starts again at SuppressingSiteExplorer.
   rpc DecommissionManagedHost(DecommissionManagedHostRequest) returns (DecommissionManagedHostResponse);
 
   // Lists local inventory counts and bounds, including IPv6 prefixes with their lengths.
@@ -445,7 +524,16 @@ service Forge {
   // Inspects local and remote pools without treating unknown capacity as zero.
   rpc AdminInspectResourcePools(InspectResourcePoolsRequest) returns (InspectResourcePoolsResponse);
 
-  // Add capacity to a resource pool
+  // Add capacity to a resource pool.
+  // Adding IPv6 loopback capacity commits the pool before DPU backfill.
+  // Backfill makes up to three fresh attempts per DPU. If the reported failure
+  // is lock contention, the call returns Unavailable. Exhausted capacity returns
+  // ResourceExhausted; exhausted version conflicts or a vanished pool return
+  // FailedPrecondition; other database failures return Internal. Earlier DPU
+  // updates and pool growth remain committed after any backfill failure. The
+  // first DPU that exhausts its attempts supplies its last error, unless another
+  // non-retryable error ends the pass. Inspect current capacity and missing
+  // loopbacks before retrying the same growth request.
   rpc AdminGrowResourcePool(GrowResourcePoolRequest) returns (GrowResourcePoolResponse);
 
   // Update the Metadata of a Machine
@@ -482,8 +570,11 @@ service Forge {
   // Trigger a reset of a managed host: tear down its Instance and DPF
   // resources, then re-ingest it from DPU discovery.
   // With an Instance present, retain it and its network resources until every
-  // DPU attached to the host acknowledges Admin networking. An unreachable DPU
-  // keeps the reset waiting; hosts without an Instance skip this network wait.
+  // DPU attached to the host acknowledges Admin networking and retained Service
+  // VPC endpoints complete placement withdrawal, required network acknowledgements,
+  // and DPF chain isolation. An unreachable DPU or unavailable DPF observer can
+  // keep the reset waiting indefinitely. Hosts without an Instance skip this
+  // network wait.
   rpc TriggerManagedHostReset(ManagedHostResetRequest) returns (google.protobuf.Empty);
   // List managed hosts waiting for reset
   rpc ListManagedHostsWaitingForReset(ManagedHostResetListRequest) returns (ManagedHostResetListResponse);
@@ -509,7 +600,7 @@ service Forge {
   rpc TriggerUefiCredentialRotation(UefiCredentialRotationRequest) returns (google.protobuf.Empty);
   // Operator "force-converge this host's NIC lockdown keys now" escape hatch
   // for a single host. This is asynchronous: the handler only persists (Set) or
-  // removes (Clear) a flag maintained per host to determine whether to initiate NIC lockdown key rotation. 
+  // removes (Clear) a flag maintained per host to determine whether to initiate NIC lockdown key rotation.
   // A later machine-controller sweep observes a set flag and facilitates rotation.
   rpc TriggerNicLockdownCredentialRotation(NicLockdownCredentialRotationRequest) returns (google.protobuf.Empty);
   // TODO: Remove when manual upgrade feature is removed
@@ -549,7 +640,7 @@ service Forge {
   rpc GetCredentialRotationStatus(CredentialRotationStatusRequest)
       returns (CredentialRotationStatusResult);
 
-  // Get Container registry credentials 
+  // Get Container registry credentials
   rpc GetContainerRegistryCredential(GetContainerRegistryCredentialRequest)
     returns (GetContainerRegistryCredentialResponse);
   rpc SetContainerRegistryCredential(SetContainerRegistryCredentialRequest)
@@ -583,7 +674,11 @@ service Forge {
   // Expected Machine Management
   // Add expected machine
   rpc AddExpectedMachine(ExpectedMachine) returns (google.protobuf.Empty);
-  // Delete expected machine
+  // Delete one expected machine. Unless the request skips the guard, Core
+  // checks its BMC MAC once when handling the request. It returns
+  // FailedPrecondition if a machine owns an interface with that MAC or an
+  // explored endpoint is at an address currently assigned to an interface
+  // with that MAC.
   rpc DeleteExpectedMachine(ExpectedMachineRequest) returns (google.protobuf.Empty);
   // Update the BMC credentials for a specific username/password
   rpc UpdateExpectedMachine(ExpectedMachine) returns (google.protobuf.Empty);
@@ -594,9 +689,17 @@ service Forge {
   // Get the BMC credentials for all expected machines
   rpc GetAllExpectedMachines(google.protobuf.Empty) returns (ExpectedMachineList);
 
-  // Replace all expected machines in site
+  // Replace all expected machines in the site. Unless the request skips the
+  // guard, Core checks any omitted BMC MACs once when handling the request.
+  // It returns FailedPrecondition if a machine owns an interface with an
+  // omitted MAC or an explored endpoint is at an address currently assigned
+  // to an interface with that MAC.
+  // An empty list removes all expected machines, subject to the same guard.
   rpc ReplaceAllExpectedMachines(ExpectedMachineList) returns (google.protobuf.Empty);
-  // Delete all expected machines in site
+  // Delete all expected machines in the site. Core checks any BMC MACs in the
+  // set once when handling the request. It returns FailedPrecondition if a
+  // machine owns an interface with a checked MAC or an explored endpoint is
+  // at an address currently assigned to an interface with that MAC.
   rpc DeleteAllExpectedMachines(google.protobuf.Empty) returns (google.protobuf.Empty);
   // Expected machines connected to Explored Endpoints and Machines
   rpc GetAllExpectedMachinesLinked(google.protobuf.Empty) returns (LinkedExpectedMachineList);
@@ -669,23 +772,28 @@ service Forge {
   // Delete all expected racks in site
   rpc DeleteAllExpectedRacks(google.protobuf.Empty) returns (google.protobuf.Empty);
 
-  // Administrator-managed expected NVLink domain inventory
-  // Declare immutable expected membership. This does not configure hardware or validate
-  // physical NVLink connectivity. Unknown/ambiguous members and wrong-group racks are rejected.
-  rpc CreateExpectedNvLinkDomain(CreateExpectedNvLinkDomainRequest) returns (ExpectedNvLinkDomain);
-  // Delete only the declaration and release its MAC claims; no hardware operations occur.
+  // Administrator-managed NVLink domain inventory
+  // Declare immutable membership and initialize the Domain controller in Created.
+  // This does not configure hardware, resolve positions against RackGroup members,
+  // or validate physical NVLink connectivity. A missing RackGroup returns NOT_FOUND.
+  // Positions already claimed by another domain return ALREADY_EXISTS.
+  rpc CreateNvLinkDomain(CreateNvLinkDomainRequest) returns (NvLinkDomain);
+  // Declarations without controller state are removed immediately. In Created or Discovering,
+  // the controller removes the domain and releases its positions on reconciliation.
+  // Until removal, the declaration blocks changes to its group's racks, deletion of its group,
+  // and site-wide ExpectedRackGroup replacement or erase.
   // Missing declarations return NOT_FOUND. Observed domains and health reports are untouched.
-  rpc DeleteExpectedNvLinkDomain(ExpectedNvLinkDomainRequest) returns (google.protobuf.Empty);
-  rpc GetExpectedNvLinkDomain(ExpectedNvLinkDomainRequest) returns (ExpectedNvLinkDomain);
-  rpc FindExpectedNvLinkDomainIds(ExpectedNvLinkDomainSearchFilter) returns (ExpectedNvLinkDomainIdList);
-  rpc FindExpectedNvLinkDomainsByIds(ExpectedNvLinkDomainsByIdsRequest) returns (ExpectedNvLinkDomainList);
+  rpc DeleteNvLinkDomain(NvLinkDomainRequest) returns (google.protobuf.Empty);
+  rpc GetNvLinkDomain(NvLinkDomainRequest) returns (NvLinkDomain);
+  rpc FindNvLinkDomainIds(NvLinkDomainSearchFilter) returns (NvLinkDomainIdList);
+  rpc FindNvLinkDomainsByIds(NvLinkDomainsByIdsRequest) returns (NvLinkDomainList);
 
   // Expected Rack Group Management
   rpc AddExpectedRackGroup(ExpectedRackGroup) returns (google.protobuf.Empty);
-  // Fails with FAILED_PRECONDITION if expected NVLink domains reference this group.
+  // Fails with FAILED_PRECONDITION if NVLink domains reference this group.
   rpc DeleteExpectedRackGroup(ExpectedRackGroupRequest) returns (google.protobuf.Empty);
   // Replace the full record, including both lists and metadata.
-  // With expected NVLink domains, racks must remain unchanged.
+  // With NVLink domains, racks must remain unchanged.
   // Topology, protocol, and metadata changes are accepted.
   rpc UpdateExpectedRackGroup(ExpectedRackGroup) returns (google.protobuf.Empty);
   rpc GetExpectedRackGroup(ExpectedRackGroupRequest) returns (ExpectedRackGroup);
@@ -694,12 +802,14 @@ service Forge {
   rpc FindExpectedRackGroupIds(ExpectedRackGroupSearchFilter) returns (ExpectedRackGroupIdList);
   rpc FindExpectedRackGroupsByIds(ExpectedRackGroupsByIdsRequest) returns (ExpectedRackGroupList);
   // Atomically clear existing groups and insert the supplied list; an empty list clears all groups.
-  // Fails with FAILED_PRECONDITION while any expected NVLink domain references a group.
+  // Fails with FAILED_PRECONDITION while any NVLink domain references a group.
   rpc ReplaceAllExpectedRackGroups(ExpectedRackGroupList) returns (google.protobuf.Empty);
-  // Fails with FAILED_PRECONDITION while any expected NVLink domain references a group.
+  // Fails with FAILED_PRECONDITION while any NVLink domain references a group.
   rpc DeleteAllExpectedRackGroups(google.protobuf.Empty) returns (google.protobuf.Empty);
 
   // Perform Attestation Procedure for Measured Boot
+  // ABORTED means the hardware profile could not be confirmed while saving the quote.
+  // No decision or certificate is issued. Restart discovery for a fresh challenge and quote.
   rpc AttestQuote	(AttestQuoteRequest) returns (AttestQuoteResponse);
 
   //
@@ -788,6 +898,15 @@ service Forge {
   rpc GetNetworkSecurityGroupPropagationStatus(GetNetworkSecurityGroupPropagationStatusRequest) returns (GetNetworkSecurityGroupPropagationStatusResponse);
   rpc GetNetworkSecurityGroupAttachments(GetNetworkSecurityGroupAttachmentsRequest) returns (GetNetworkSecurityGroupAttachmentsResponse);
 
+  //
+  // DhcpOptionSets
+  //
+  rpc CreateDhcpOptionSet(CreateDhcpOptionSetRequest) returns (CreateDhcpOptionSetResponse);
+  rpc FindDhcpOptionSetIds(FindDhcpOptionSetIdsRequest) returns (FindDhcpOptionSetIdsResponse);
+  rpc FindDhcpOptionSetsByIds(FindDhcpOptionSetsByIdsRequest) returns (FindDhcpOptionSetsByIdsResponse);
+  rpc UpdateDhcpOptionSet(UpdateDhcpOptionSetRequest) returns (UpdateDhcpOptionSetResponse);
+  rpc DeleteDhcpOptionSet(DeleteDhcpOptionSetRequest) returns (DeleteDhcpOptionSetResponse);
+
 
   rpc CreateOsImage(OsImageAttributes) returns (OsImage);
   rpc DeleteOsImage(DeleteOsImageRequest) returns (DeleteOsImageResponse);
@@ -874,7 +993,11 @@ service Forge {
   // Bmc Endpoint Explorer Actions
   // Reset a BMC
   rpc AdminBmcReset(AdminBmcResetRequest) returns (AdminBmcResetResponse);
-  // Admin Power Control
+  // Sends the power command synchronously. Before sending, Core returns
+  // FAILED_PRECONDITION if the BMC target, owning host, or selected IPMI port
+  // changed during preparation, or if a DPU has multiple host attachments.
+  // An active NIC firmware update or unfinished queued instance reboot on the
+  // owning host also prevents Core from sending the command.
   rpc AdminPowerControl(AdminPowerControlRequest) returns (AdminPowerControlResponse);
   // Queues a Redfish Chassis.Reset request for later execution by the machine
   // controller through Maintenance state. Success means the request was accepted,
@@ -946,6 +1069,11 @@ service Forge {
   rpc UpsertHostFirmwareConfig(UpsertHostFirmwareConfigRequest) returns (HostFirmwareConfigResponse);
   rpc DeleteHostFirmwareConfig(DeleteHostFirmwareConfigRequest) returns (google.protobuf.Empty);
 
+  // Store a firmware baseline (one source-of-truth milestone) and assign it to
+  // a scope for each device type the scope covers that has a versioned board
+  // in the manifest.
+  rpc SetFirmwareBaseline(SetFirmwareBaselineRequest) returns (SetFirmwareBaselineResponse);
+
   // Operator-only NIC firmware profiles, scoped selections and desired firmware.
   // These methods do not update devices or change machine readiness.
   // NIC firmware selections require matching v2.4 Core and client schemas,
@@ -981,7 +1109,8 @@ service Forge {
   // Remove a SKU assignemnt from a machine.  Must be in the Ready or SkuVerifyFailed states.
   // The machine will move to the WaitingForSkuAssignment state.
   rpc RemoveSkuAssociation(RemoveSkuRequest) returns (google.protobuf.Empty);
-  // Removes an unused SKU
+  // Removes an unused SKU. If the initial lookup finds no match, a request
+  // containing exactly one nonempty SKU ID returns `NOT_FOUND`.
   rpc DeleteSku(SkuIdList) returns (google.protobuf.Empty);
   rpc GetAllSkuIds(google.protobuf.Empty) returns (SkuIdList);
   rpc FindSkusByIds(SkusByIdsRequest) returns (SkuList);
@@ -1103,11 +1232,28 @@ service Forge {
 
   // SPDM attestation APIs start
   rpc TriggerMachineAttestation(SpdmMachineAttestationTriggerRequest) returns (SpdmMachineAttestationTriggerResponse);
-  rpc CancelMachineAttestation(common.MachineId) returns (google.protobuf.Empty);
+  // Records the latest waiver target, including for terminal jobs. Unfinished devices
+  // finish BMC cleanup before the override takes effect. Later fail or waive calls replace
+  // this request. Returns NOT_FOUND for an unknown job and INVALID_ARGUMENT for an invalid UUID.
+  rpc WaiveAttestation(common.UUID) returns (google.protobuf.Empty);
+  // Records the latest failure target with the same cleanup and replacement semantics.
+  rpc FailAttestation(common.UUID) returns (google.protobuf.Empty);
+  // Sets the machine's standing waiver, replacing any earlier one. While set, its
+  // attestation failures do not block allocation. Returns UNAVAILABLE while SPDM is
+  // disabled, INVALID_ARGUMENT for an empty reason, and NOT_FOUND for an unknown machine.
+  rpc SetAttestationStandingWaiver(SetAttestationStandingWaiverRequest) returns (AttestationStandingWaiver);
+  // Clears the machine's standing waiver; a machine without one is left unchanged.
+  // Returns UNAVAILABLE while SPDM is disabled, and NOT_FOUND for an unknown machine.
+  rpc ClearAttestationStandingWaiver(common.MachineId) returns (google.protobuf.Empty);
 
-  rpc ListAttestationMachines(SpdmListAttestationMachinesRequest) returns (SpdmListAttestationMachinesResponse);
-  rpc GetAttestationMachine(common.MachineId) returns (SpdmGetAttestationMachineResponse);
-
+  rpc ListAttestation(SpdmListAttestationRequest) returns (SpdmListAttestationResponse);
+  rpc GetAttestation(common.UUID) returns (SpdmGetAttestationResponse);
+  // Lists fleet predictions in pages or assesses one machine using current attesters.
+  rpc ListMachineAttestationStatuses(ListMachineAttestationStatusesRequest) returns (ListMachineAttestationStatusesResponse);
+  // Returns the machine's last attestation event message, from the database only.
+  // A machine with no message yet returns its state built from what is stored,
+  // with revision 0. Returns NOT_FOUND for an unknown or removed machine.
+  rpc GetMachineAttestationState(common.MachineId) returns (MachineAttestationState);
   // Attestation profiles APIs
   rpc CreateAttestationProfile(CreateAttestationProfileRequest) returns (AttestationProfile);
   rpc UpdateAttestationProfile(UpdateAttestationProfileRequest) returns (AttestationProfile);
@@ -1163,6 +1309,12 @@ service Forge {
   // interconnect with a scout agent listening via an open ScoutStream connection.
   //
   // MlxAdminProfileSync is used to sync an MlxConfigProfile to a given device.
+  // Reserves the managed host (including commands sent to an attached DPU).
+  // Pending hardware commands or admitted NIC firmware work reject this request
+  // with FAILED_PRECONDITION. A reserved-host reply wait expires after 30 minutes
+  // with DEADLINE_EXCEEDED; timeout or uncertain delivery retains the reservation.
+  // Unattached DPUs have no host reservation or added reply deadline. Do not retry
+  // unresolved work as a replacement command. Read-only requests remain available.
   rpc MlxAdminProfileSync(mlx_device.MlxAdminProfileSyncRequest) returns (mlx_device.MlxAdminProfileSyncResponse);
   // MlxAdminProfileShow shows the configuration of a specific MlxConfigProfile
   // loaded into carbide-api.
@@ -1179,9 +1331,21 @@ service Forge {
   //
   // MlxAdminLockdownLock locks a Mellanox device, using whatever key is currently
   // managed internally within Carbide.
+  // Reserves the managed host (including commands sent to an attached DPU).
+  // Pending hardware commands or admitted NIC firmware work reject this request
+  // with FAILED_PRECONDITION. A reserved-host reply wait expires after 30 minutes
+  // with DEADLINE_EXCEEDED; timeout or uncertain delivery retains the reservation.
+  // Unattached DPUs have no host reservation or added reply deadline. Do not retry
+  // unresolved work as a replacement command. Read-only requests remain available.
   rpc MlxAdminLockdownLock(mlx_device.MlxAdminLockdownLockRequest) returns (mlx_device.MlxAdminLockdownLockResponse);
   // MlxAdminLockdownUnlock unlocks a Mellanox device, using whatever key is currently
   // managed internally within Carbide.
+  // Reserves the managed host (including commands sent to an attached DPU).
+  // Pending hardware commands or admitted NIC firmware work reject this request
+  // with FAILED_PRECONDITION. A reserved-host reply wait expires after 30 minutes
+  // with DEADLINE_EXCEEDED; timeout or uncertain delivery retains the reservation.
+  // Unattached DPUs have no host reservation or added reply deadline. Do not retry
+  // unresolved work as a replacement command. Read-only requests remain available.
   rpc MlxAdminLockdownUnlock(mlx_device.MlxAdminLockdownUnlockRequest) returns (mlx_device.MlxAdminLockdownUnlockResponse);
   // MlxAdminLockdownStatus returns the live lock status of a Mellanox device
   // by querying over an open ScoutStream connection.
@@ -1220,10 +1384,22 @@ service Forge {
   rpc MlxAdminConfigQuery(mlx_device.MlxAdminConfigQueryRequest) returns (mlx_device.MlxAdminConfigQueryResponse);
   // MlxAdminConfigSet is used to set one or more running mlxconfig
   // variable values for the provided target machine device.
+  // Reserves the managed host (including commands sent to an attached DPU).
+  // Pending hardware commands or admitted NIC firmware work reject this request
+  // with FAILED_PRECONDITION. A reserved-host reply wait expires after 30 minutes
+  // with DEADLINE_EXCEEDED; timeout or uncertain delivery retains the reservation.
+  // Unattached DPUs have no host reservation or added reply deadline. Do not retry
+  // unresolved work as a replacement command. Read-only requests remain available.
   rpc MlxAdminConfigSet(mlx_device.MlxAdminConfigSetRequest) returns (mlx_device.MlxAdminConfigSetResponse);
   // MlxAdminConfigSync is used to sync one or more running mlxconfig
   // variable values for the provided target machine device, reporting back
   // specifics of what changed.
+  // Reserves the managed host (including commands sent to an attached DPU).
+  // Pending hardware commands or admitted NIC firmware work reject this request
+  // with FAILED_PRECONDITION. A reserved-host reply wait expires after 30 minutes
+  // with DEADLINE_EXCEEDED; timeout or uncertain delivery retains the reservation.
+  // Unattached DPUs have no host reservation or added reply deadline. Do not retry
+  // unresolved work as a replacement command. Read-only requests remain available.
   rpc MlxAdminConfigSync(mlx_device.MlxAdminConfigSyncRequest) returns (mlx_device.MlxAdminConfigSyncResponse);
   // MlxAdminConfigSync is used to compare one or more running mlxconfig
   // variable values for the provided target machine device, reporting back
@@ -1276,11 +1452,12 @@ service Forge {
   // Release the DPF maintenance hold for named machines and complete their
   // pending DPU service sync.
   //
-  // Bypasses the host-state requirement carbide applies to itself -- that is
-  // what strands a host which can never reach Ready, and a site that has turned
-  // the automatic rollout off. It does not bypass the DPU currency check: new
-  // services must never land on a DPU whose OS is about to be replaced, and that
-  // holds however the release was asked for.
+  // Operators can release a hold outside Ready or with automatic rollout off.
+  // No outstanding request returns NOT_PENDING. Failure to claim the request
+  // or observe its hold returns FAILED. After observing the hold, Core checks
+  // DPU currency first. With current DPUs it rechecks the request, idle NIC
+  // reservation and tenant before releasing. An idle reservation keeps the
+  // hold pending and returns FAILED. Retry when the host returns to Ready.
   rpc ReleaseDPUServiceSyncHold(ReleaseDPUServiceSyncHoldRequest) returns (ReleaseDPUServiceSyncHoldResponse);
 
   // --- Component management (unified switch + power shelf operations) ---
@@ -1295,11 +1472,24 @@ service Forge {
   // read budgets, whose expiry reports ReadFailed. This method never registers
   // devices, writes policy, or submits power operations.
   rpc GetComponentPowerDetails(GetComponentPowerDetailsRequest) returns (GetComponentPowerDetailsResponse);
+  // Reads installed inventory, existing effective defaults and current firmware
+  // work independently. Flow and ForgeAdminCLI may call this passive method.
+  // Database preparation has five seconds including acquisition and commit.
+  // After release, credentials, manifest fetches and all reads share thirty
+  // seconds. Earlier caller expiry wins, including time waiting for API admission.
+  // Within each request, up to eight public read workflows run concurrently.
+  // Preparation failure, including expiry, aborts the RPC with fixed INTERNAL.
+  // After preparation, completed sections survive peer failures; unfinished
+  // reads report DeadlineExceeded. Cancellation drops pending work. This never
+  // registers devices, writes tracking or advances updates.
+  rpc GetComponentFirmwareDetails(GetComponentFirmwareDetailsRequest) returns (GetComponentFirmwareDetailsResponse);
   // Dispatch a reset directly, without scheduling state-controller maintenance.
   // Valid devices proceed even when other targets cannot be resolved or accepted.
-  // Only SDN factory reset is implemented; it disrupts fabric traffic and restores
-  // SDN defaults without reinstalling NVOS. SUCCESS means accepted and tracked,
-  // not completed. A submission error may follow dispatch: do not automatically resubmit.
+  // The RMS backend supports SDN and NVOS factory reset on switches. SDN reset
+  // disrupts fabric traffic and restores SDN defaults without reinstalling NVOS.
+  // NVOS reset erases operating-system configuration and reboots the switch.
+  // SUCCESS means accepted and tracked, not completed. A submission error may
+  // follow dispatch: do not automatically resubmit.
   rpc ComponentReset(ComponentResetRequest) returns (ComponentResetResponse);
   // Observe the latest successfully recorded accepted reset for each device/action.
   // A failed or unknown submission attempt may leave an earlier reference in place.
@@ -1385,16 +1575,28 @@ message LifecycleStatus {
 }
 
 enum SpdmAttestationStatus{
+  option allow_alias = true;
   SPDM_ATT_IN_PROGRESS = 0;
-  SPDM_ATT_CANCELLED = 1;
+  // At least one device was waived, with no unfinished or failed devices.
+  SPDM_ATT_WAIVED = 1;
+  // Legacy spelling retained for source and schema compatibility.
+  SPDM_ATT_CANCELLED = 1 [deprecated = true];
   SPDM_ATT_PASSED = 2;
   SPDM_ATT_FAILED = 3;
+  // Only in attestation messages: the machine is not attested, or not fully.
+  SPDM_ATT_NOT_ATTESTED = 4;
+  // Only in attestation messages: SPDM is disabled for the site.
+  SPDM_ATT_SPDM_DISABLED = 5;
 }
 
-message SpdmMachineAttestationStatus {
+message SpdmAttestationJobStatus {
   option (carbide.codegen.v1.message_derive) = "serde::Serialize";
-  common.MachineId machine_id = 1;
+  reserved 1;
+  reserved "machine_id";
   SpdmAttestationStatus attestation_status = 2;
+  common.UUID job_id = 3;
+  // Distinct machines this job affects.
+  repeated common.MachineId machine_ids = 4;
 }
 
 // Why one attestation scheduling attempt ended as it did.
@@ -1406,8 +1608,7 @@ enum SpdmSchedulingOutcome {
   SPDM_SCHEDULING_OUTCOME_SCHEDULED = 1;
   // The profile's mode is NONE. The BMC is not contacted.
   SPDM_SCHEDULING_OUTCOME_ATTESTATION_DISABLED = 2;
-  // The BMC offered nothing eligible, under a policy that asserted nothing
-  // about what must be there. Points at the hardware, not the profile.
+  // The BMC exposed no eligible attesters for this attempt.
   SPDM_SCHEDULING_OUTCOME_NO_ATTESTERS_FOUND = 3;
   // An operator-authored requirement went unsatisfied.
   SPDM_SCHEDULING_OUTCOME_POLICY_MATCHED_NOTHING = 4;
@@ -1419,6 +1620,14 @@ enum SpdmSchedulingOutcome {
   // Work rows were written, but an allowlist pattern matched no eligible
   // attester, so less than the profile asked for is being attested.
   SPDM_SCHEDULING_OUTCOME_PARTIALLY_SATISFIED = 7;
+  // 8 and 9 named the same two outcomes before the term "attester override".
+  reserved 8, 9;
+  reserved "SPDM_SCHEDULING_OUTCOME_INDIVIDUAL_ATTESTER_TRIGGER_MATCHED_NOTHING",
+      "SPDM_SCHEDULING_OUTCOME_INDIVIDUAL_ATTESTER_TRIGGER_SCHEDULED";
+  // Eligible attesters existed, but none matched the attester override.
+  SPDM_SCHEDULING_OUTCOME_ATTESTER_OVERRIDE_MATCHED_NOTHING = 10;
+  // One work row was written per attester the override selected.
+  SPDM_SCHEDULING_OUTCOME_ATTESTER_OVERRIDE_SCHEDULED = 11;
 }
 
 message SpdmMachineAttestationTriggerResponse {
@@ -1433,14 +1642,27 @@ message SpdmMachineAttestationTriggerResponse {
   // written for this machine's own class.
   bool used_any_fallback = 5;
   // Version of the profile that decided this call, absent when no profile
-  // applied. Scoped to this call: a later trigger replaces the machine's whole
-  // work set, so this is not a lasting claim about the attestation in flight.
+  // applied. Describes the policy used to select this job's devices.
   optional string profile_version = 6;
   // When the scheduled devices were written, absent unless something was
   // scheduled. Every device row this call wrote carries it, so a caller can
-  // tell whether its scheduling is still the live one or was replaced. The same
+  // correlate its scheduling with the stored device rows. The same
   // value is reported as SpdmAttestationDetails.started_at.
   optional google.protobuf.Timestamp started_at = 7;
+  // Present only when devices were scheduled. Use this ID to get or cancel the job.
+  common.UUID job_id = 8;
+  // IDs scheduled in this job, in ascending order. Empty when no job was created.
+  repeated string attester_ids = 9;
+  // Present when this request used an attester override instead of a profile.
+  // Echoes the applied pattern, including when it matched no eligible attesters.
+  optional string attester_id_regex = 10;
+}
+
+// Requested effective outcome after BMC evidence collection cleanup.
+enum SpdmCancellationTarget {
+  SPDM_CANCELLATION_TARGET_UNSPECIFIED = 0;
+  SPDM_CANCELLATION_TARGET_WAIVE = 1;
+  SPDM_CANCELLATION_TARGET_FAIL = 2;
 }
 
 message SpdmAttestationDetails{
@@ -1450,35 +1672,240 @@ message SpdmAttestationDetails{
   string state = 3;
 
   google.protobuf.Timestamp started_at = 7;
+  // Latest cancellation request time; legacy field name retained for wire compatibility.
   optional google.protobuf.Timestamp cancelled_at = 8;
   optional google.protobuf.Timestamp completed_at = 9;
+  // Latest operator target. Terminal stored state remains the historical attestation result.
+  optional SpdmCancellationTarget cancellation_target = 10;
+  // Why the device failed, after any operator override. Absent when it did not fail.
+  optional SpdmFailureCategory failure_category = 11;
+  // Absent when it did not fail, and when no reason is known (category UNKNOWN).
+  optional SpdmFailureReason failure_reason = 12;
 }
 
-message SpdmGetAttestationMachineResponse {
+enum SpdmFailureCategory {
+  SPDM_FAILURE_CATEGORY_UNSPECIFIED = 0;
+  SPDM_FAILURE_CATEGORY_ATTESTER = 1;
+  SPDM_FAILURE_CATEGORY_VERIFIER = 2;
+  SPDM_FAILURE_CATEGORY_EVIDENCE = 3;
+  SPDM_FAILURE_CATEGORY_ATTESTATION_RESULT = 4;
+  SPDM_FAILURE_CATEGORY_OPERATOR = 5;
+  SPDM_FAILURE_CATEGORY_UNKNOWN = 6;
+}
+
+enum SpdmFailureReason {
+  SPDM_FAILURE_REASON_UNSPECIFIED = 0;
+  // Attester
+  SPDM_FAILURE_REASON_CERTIFICATE_LINK_MISSING = 1;
+  SPDM_FAILURE_REASON_EVIDENCE_LINK_MISSING = 2;
+  SPDM_FAILURE_REASON_FIRMWARE_VERSION_UNAVAILABLE = 3;
+  SPDM_FAILURE_REASON_EVIDENCE_COLLECTION_FAILED = 4;
+  SPDM_FAILURE_REASON_REDFISH_RETRIES_EXHAUSTED = 5;
+  // Verifier
+  SPDM_FAILURE_REASON_VERIFIER_RETRIES_EXHAUSTED = 6;
+  SPDM_FAILURE_REASON_VERIFIER_REQUEST_REJECTED = 7;
+  // Evidence
+  SPDM_FAILURE_REASON_VERIFIER_REJECTED_EVIDENCE = 8;
+  SPDM_FAILURE_REASON_NONCE_MISMATCH = 9;
+  // AttestationResult
+  SPDM_FAILURE_REASON_RESULT_SIGNATURE_INVALID = 10;
+  SPDM_FAILURE_REASON_RESULT_EXPIRED = 11;
+  SPDM_FAILURE_REASON_RESULT_ISSUER_MISMATCH = 12;
+  SPDM_FAILURE_REASON_RESULT_MALFORMED = 13;
+  // Operator
+  SPDM_FAILURE_REASON_FAILED_BY_OPERATOR = 14;
+}
+
+message SpdmGetAttestationResponse {
   option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated SpdmAttestationDetails attestations_details = 1;
+}
+
+message SetAttestationStandingWaiverRequest {
+  common.MachineId machine_id = 1;
+  // Why the failures are waived. Must not be empty.
+  string reason = 2;
+}
+
+// An admin's waiver of a machine's attestation failures, until it is cleared.
+message AttestationStandingWaiver {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  // Who set it.
+  string set_by = 1;
+  google.protobuf.Timestamp set_at = 2;
+  string reason = 3;
+}
+
+// A machine's full attestation state, as its last attestation event message.
+message MachineAttestationState {
+  common.MachineId machine_id = 1;
+  // A machine that is removed and found again gets a new value, and its
+  // revision starts over.
+  google.protobuf.Timestamp machine_created_at = 2;
+  // Goes up by one with each message for the machine. 0 when it has none yet.
+  uint64 revision = 3;
+  // When the message was built. Absent with revision 0.
+  optional google.protobuf.Timestamp updated_at = 4;
+  // Absent with revision 0.
+  optional AttestationChange what_changed = 5;
+  reserved 7;
+  reserved "status_reason";
+  SpdmAttestationStatus status = 6;
+  // Present only when status is NOT_ATTESTED.
+  optional AttestationNotAttestedReason not_attested_reason = 12;
+  optional AttestationStandingWaiver standing_waiver = 8;
+  optional AttestationSchedulingDecision scheduling_decision = 9;
+  // The machine's attestation health alerts.
+  repeated health.HealthProbeAlert health_alerts = 10;
+  // One entry for each selected attester, ordered by attester ID.
+  repeated AttesterState attesters = 11;
+}
+
+// The change behind an attestation event message.
+message AttestationChange {
+  AttestationChangeKind kind = 1;
+  // Present when the change is about a job.
+  optional common.UUID job_id = 2;
+}
+
+enum AttestationChangeKind {
+  ATTESTATION_CHANGE_KIND_UNSPECIFIED = 0;
+  ATTESTATION_CHANGE_KIND_JOB_STARTED = 1;
+  ATTESTATION_CHANGE_KIND_JOB_FINISHED = 2;
+  ATTESTATION_CHANGE_KIND_JOB_WAIVED = 3;
+  ATTESTATION_CHANGE_KIND_OPERATOR_FAILED = 4;
+  ATTESTATION_CHANGE_KIND_STANDING_WAIVER_SET = 5;
+  ATTESTATION_CHANGE_KIND_STANDING_WAIVER_CLEARED = 6;
+  ATTESTATION_CHANGE_KIND_SPDM_DISABLED = 7;
+  ATTESTATION_CHANGE_KIND_SPDM_ENABLED = 8;
+  ATTESTATION_CHANGE_KIND_MACHINE_REMOVED = 9;
+  ATTESTATION_CHANGE_KIND_NOT_SCHEDULED = 10;
+}
+
+// Why a machine is not attested. The list can grow.
+enum AttestationNotAttestedReason {
+  ATTESTATION_NOT_ATTESTED_REASON_UNSPECIFIED = 0;
+  ATTESTATION_NOT_ATTESTED_REASON_MACHINE_REMOVED = 1;
+  ATTESTATION_NOT_ATTESTED_REASON_NO_DECISION = 2;
+  ATTESTATION_NOT_ATTESTED_REASON_NO_PROFILE = 3;
+  ATTESTATION_NOT_ATTESTED_REASON_CLASS_NOT_RECORDED = 4;
+  ATTESTATION_NOT_ATTESTED_REASON_ATTESTATION_DISABLED = 5;
+  ATTESTATION_NOT_ATTESTED_REASON_NO_ATTESTERS_FOUND = 6;
+  ATTESTATION_NOT_ATTESTED_REASON_POLICY_MATCHED_NOTHING = 7;
+  ATTESTATION_NOT_ATTESTED_REASON_PARTIALLY_SATISFIED = 8;
+  // A selected attester has no result.
+  ATTESTATION_NOT_ATTESTED_REASON_NO_RESULT = 9;
+}
+
+// The machine's latest scheduling decision.
+message AttestationSchedulingDecision {
+  SpdmSchedulingOutcome outcome = 1;
+  optional string hardware_class = 2;
+  bool used_any_fallback = 3;
+  optional string profile_version = 4;
+  // Which requirement went unsatisfied. Absent when none did.
+  oneof unsatisfied {
+    // These patterns matched no eligible attester.
+    ComponentIdMatchList unsatisfied_allowlist_patterns = 5;
+    // A denylist removed every attester the BMC offered.
+    google.protobuf.Empty denylist_excluded_everything = 6;
+  }
+  // The attesters an attester override selected. Empty when a profile did.
+  repeated string attester_override = 7;
+  // Present when the decision created a job.
+  optional common.UUID job_id = 8;
+}
+
+message ComponentIdMatchList {
+  repeated ComponentIdMatch patterns = 1;
+}
+
+message AttesterState {
+  string attester_id = 1;
+  optional string firmware_version = 2;
+  // The attester's newest result that counts. Absent when it has none.
+  optional AttesterResult result = 3;
+  // A job newer than the result that has not finished this attester.
+  optional AttesterUnfinishedJob unfinished_job = 4;
+}
+
+message AttesterResult {
+  common.UUID job_id = 1;
+  google.protobuf.Timestamp started_at = 2;
+  optional google.protobuf.Timestamp completed_at = 3;
+  AttesterOutcome outcome = 4;
+  // Present when the outcome is FAILED.
+  optional SpdmFailureCategory failure_category = 5;
+  // Present when the outcome is FAILED and a reason is known.
+  optional SpdmFailureReason failure_reason = 6;
+  // Present when the outcome is FAILED.
+  optional string failure_text = 7;
+  // The operator's waive or fail request on this job.
+  optional SpdmCancellationTarget operator_request = 8;
+}
+
+enum AttesterOutcome {
+  ATTESTER_OUTCOME_UNSPECIFIED = 0;
+  ATTESTER_OUTCOME_PASSED = 1;
+  ATTESTER_OUTCOME_FAILED = 2;
+  ATTESTER_OUTCOME_WAIVED = 3;
+}
+
+message AttesterUnfinishedJob {
+  common.UUID job_id = 1;
+  google.protobuf.Timestamp started_at = 2;
 }
 
 message SpdmMachineAttestationTriggerRequest {
   common.MachineId machine_id = 1;
   uint32 redfish_timeout_secs = 2;
+  // Optional attester override, replacing profile selection for this request
+  // only, including NONE or a missing profile. Uses Rust regex syntax against
+  // reported ComponentIntegrity IDs; matching is case-sensitive by default and
+  // unanchored unless ^ or $ is used.
+  // Omission uses the machine's profile. Empty or invalid patterns return
+  // INVALID_ARGUMENT before contacting the BMC. Device eligibility checks and
+  // site-wide SPDM enablement still apply. No eligible match creates no job;
+  // the response reports NO_ATTESTERS_FOUND if none were eligible, otherwise
+  // SPDM_SCHEDULING_OUTCOME_ATTESTER_OVERRIDE_MATCHED_NOTHING.
+  // The stored profile is never modified.
+  optional string attester_id_regex = 3;
 }
 
-enum SpdmListAttestationMachinesRequestSelector {
+enum SpdmListAttestationRequestSelector {
+  option allow_alias = true;
+  reserved 1;
+  reserved "SPDM_LIST_UNSUCCESSFUL";
   SPDM_LIST_IN_PROGRESS = 0;
-  SPDM_LIST_UNSUCCESSFUL = 1;
+  SPDM_LIST_WAIVED = 2;
+  // Legacy spelling retained for source and schema compatibility.
+  SPDM_LIST_CANCELLED = 2 [deprecated = true];
+  SPDM_LIST_FAILED = 3;
+  SPDM_LIST_PASSED = 4;
 }
 
-message SpdmListAttestationMachinesRequest {
-  oneof variant {
-    common.MachineId machine_id = 1;
-    SpdmListAttestationMachinesRequestSelector selector = 2;
-  }
+// Lists retained jobs by aggregate status, ordered by ascending job UUID.
+// Pages are separate reads; concurrent status changes and retention can affect membership.
+message SpdmListAttestationRequest {
+  reserved 1;
+  reserved "machine_id";
+  // Omission selects in-progress jobs. Unknown enum values return INVALID_ARGUMENT.
+  SpdmListAttestationRequestSelector selector = 2;
+  // Maximum matching jobs to return. Zero uses RuntimeConfig.max_find_by_ids;
+  // larger values are capped at that setting, which defaults to 100.
+  uint32 page_size = 4;
+  // Empty for the first page; otherwise copy the preceding response's next_page_token.
+  // Tokens are opaque and bound to selector; keep it unchanged. Page size may change.
+  // Malformed tokens or a changed selector return INVALID_ARGUMENT.
+  string page_token = 5;
 }
 
-message SpdmListAttestationMachinesResponse {
+message SpdmListAttestationResponse {
   option (carbide.codegen.v1.message_derive) = "serde::Serialize";
-  repeated SpdmMachineAttestationStatus statuses = 1;
+  // Matching jobs in ascending UUID order; empty when no jobs match.
+  repeated SpdmAttestationJobStatus statuses = 1;
+  // Empty when no further matching jobs exist; otherwise pass it as page_token.
+  string next_page_token = 2;
 }
 
 // Attestation profiles: one policy per hardware class, naming which attesters
@@ -1790,12 +2217,11 @@ message OpenIdConfigRequest {
   string organization_id = 1;
 }
 
-// Determines machine ingestion state in relation to the power on gate
+// Reports machine ingestion state relative to ingestion and power-on permission.
 // NotDiscovered - the machine has not been discovered.
-// WaitingForIngestion - the machine is stuck at the gate, will not be powered on yet.
+// WaitingForIngestion - the BMC was discovered and pause_ingestion_and_poweron is true.
+// IngestionMachineNotCreated - the BMC was discovered and pause_ingestion_and_poweron is false, but the host has not been created.
 // IngestionMachineCreated - the machine is past the gate and has been ingested.
-// IngestionMachineNotCreated - the machine is past the gate, but the entry
-// in the DB hasn't been created yet.
 enum MachineIngestionState {
   NotDiscovered = 0;
   WaitingForIngestion = 1;
@@ -2173,9 +2599,14 @@ message RuntimeConfig {
 
   // Operator FNN null routes reported by the anonymous Version RPC. When
   // site_fabric_null_routes is omitted from site configuration, this includes
-  // site_fabric_prefixes and removed operator-managed roots while they contain
-  // a VpcPrefix or VPC-attached direct NetworkPrefix. Tenant-managed roots are
-  // not added here; this is not a complete audit of DPU isolation routes. Use
+  // site_fabric_prefixes and removed operator-managed roots retained by an exact
+  // VpcPrefix reference, a contained VpcPrefix without parentage, or a contained
+  // VPC-attached direct NetworkPrefix. A direct prefix retains retiring roots
+  // while its segment exists and no Ready operator root fully covers it, including
+  // during draining. Adding or restoring that coverage releases the retiring
+  // roots without deleting the segment. VpcPrefix references remain until hard
+  // deletion. Tenant-managed roots are not added here; this is not a complete
+  // audit of DPU isolation routes. Use
   // GetManagedHostNetworkConfig for the tenant-inclusive FNN response, with RBAC
   // enforced. An explicit list is returned without checking tenant coverage.
   // Older Core versions omit this field; an empty items list is authoritative.
@@ -2293,6 +2724,43 @@ message PrefixFilterPolicyEntries {
   repeated PrefixFilterPolicyEntry values = 1;
 }
 
+// Prefix containment semantics for additional type-5 export route targets.
+// Zero defaults to GE independently of the prefix-search API's match enum.
+enum ExportPrefixMatchType {
+  // The configured prefix and all contained more-specific prefixes.
+  EXPORT_PREFIX_MATCH_TYPE_GE = 0;
+  // Contained prefixes through max_prefix_length (family width when omitted).
+  EXPORT_PREFIX_MATCH_TYPE_LE = 1;
+  // Only the configured prefix.
+  EXPORT_PREFIX_MATCH_TYPE_EXACT = 2;
+}
+
+// Adds targets to routes already eligible for type-5 export from this VPC.
+// Every matching entry contributes its targets. Order and duplicates do not change
+// routing behavior.
+// Each effective profile accepts at most 256 prefix/route-target pairs across both
+// address families. Repeated configured pairs also count.
+// This does not originate routes, authorize host announcements, or configure imports.
+message PrefixRouteTarget {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  // Required IPv4 or IPv6 CIDR prefix; host bits are cleared during conversion.
+  string prefix = 1;
+  // Omission defaults to GE; unknown enum values are rejected.
+  ExportPrefixMatchType match_type = 2;
+  // Valid only with LE, from the configured prefix length through 32 or 128.
+  // Omission means the address-family width; explicit zero remains distinguishable.
+  optional uint32 max_prefix_length = 3;
+  // Required nonempty targets using the existing literal/symbolic RT contract.
+  // Stored definitions preserve vni_self; effective and DPU profiles resolve it.
+  repeated common.RouteTarget route_targets = 4;
+}
+
+// Presence-aware conditional export list: omission inherits; empty clears.
+message PrefixRouteTargets {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  repeated PrefixRouteTarget values = 1;
+}
+
 // Routing-profile properties set directly on a VPC. Present properties
 // override its named routing profile; omitted properties inherit from it.
 // Route targets retain symbolic `vni_self` values in this stored definition.
@@ -2307,6 +2775,8 @@ message VpcRoutingProfileOverrides {
   optional bool tenant_leak_communities_accepted = 5;
   optional PrefixFilterPolicyEntries accepted_leaks_from_underlay = 6;
   optional PrefixFilterPolicyEntries allowed_anycast_prefixes = 7;
+  // Present lists replace inherited rules, including an empty list to clear them.
+  optional PrefixRouteTargets route_targets_on_exports_by_prefix = 8;
 }
 
 // The fully resolved routing profile applied to an FNN VPC. Unlike
@@ -2323,6 +2793,8 @@ message VpcEffectiveRoutingProfile {
   repeated PrefixFilterPolicyEntry allowed_anycast_prefixes = 7;
   bool internal = 8;
   uint32 access_tier = 9;
+  // Concrete conditional export targets, accumulated across all matching rules.
+  repeated PrefixRouteTarget route_targets_on_exports_by_prefix = 10;
 }
 
 message VpcConfig {
@@ -2352,6 +2824,11 @@ message VpcConfig {
   // boundary. Core reports this field explicitly. An absent value indicates a
   // response from a Core version that predates SLAAC support.
   optional bool slaac_enabled = 10;
+  reserved 11;  // was: optional string dhcp_option_set_id
+  reserved "dhcp_option_set_id";
+  // Private DNS zone this VPC holds, as an FQDN including the trailing dot.
+  // Unset means that the VPC holds no private DNS zone.
+  optional string private_dns_zone = 12;
 }
 
 message VpcStatus {
@@ -2420,7 +2897,11 @@ message VpcCreationRequest {
 
   // Desired ID for this VPC. If the ID is not provided, Forge will generate
   // a random ID.
-  // The VPC ID must be unique within the Forge site.
+  // The VPC ID must be unique within the Forge site, including soft-deleted
+  // VPCs whose rows remain stored.
+  // An existing ID found during admission fails ALREADY_EXISTS before
+  // allocation preparation. Concurrent insertion remains subject to uniqueness
+  // enforcement when the VPC is persisted.
   optional common.VpcId id = 6;
   Metadata metadata = 12;
 
@@ -2445,7 +2926,7 @@ message VpcCreationRequest {
   // type of the tenant.
   // For example, an internal tenant can request internal or external VPCs,
   // but an external tenant can only request external VPCs.
-  optional string routing_profile_type = 17;  
+  optional string routing_profile_type = 17;
 
   // Properties to overlay on the selected named routing profile. Properties
   // left unset inherit from the base profile.
@@ -2464,6 +2945,8 @@ message VpcCreationRequest {
   // SLAAC. Core evaluates this value only during VPC creation.
   // `VpcUpdateRequest` cannot change the resulting policy.
   optional bool slaac_enabled = 20;
+  reserved 21;  // was: optional string dhcp_option_set_id
+  reserved "dhcp_option_set_id";
 }
 
 enum VpcVirtualizationType {
@@ -2522,6 +3005,8 @@ message VpcUpdateRequest {
   // preserve the current association, send an empty string to remove it, or
   // send a non-empty value to replace it.
   optional string power_resource_group = 20;
+  reserved 21;  // was: optional string dhcp_option_set_id
+  reserved "dhcp_option_set_id";
 }
 
 message VpcUpdateResult {
@@ -2722,7 +3207,7 @@ message VpcPeeringCreationRequest {
   common.VpcId peer_vpc_id = 2;
 
   // The desired ID for this VPC peering. If the ID is not provided, a random one will be generated.
-  optional common.VpcPeeringId id = 3; 
+  optional common.VpcPeeringId id = 3;
 }
 
 message VpcPeeringSearchFilter {
@@ -2848,13 +3333,13 @@ message IBPartitionCreationRequest {
   // a random ID.
   // The Partition ID must be unique within the Forge site.
   optional common.IBPartitionId id = 2;
- 
+
   Metadata metadata = 3;
 }
 
 message IBPartitionUpdateRequest {
-  common.IBPartitionId id = 1; 
- 
+  common.IBPartitionId id = 1;
+
   // New IBPartitionConfig to be applied to the IBPartition.
   IBPartitionConfig config = 2;
 
@@ -2909,7 +3394,11 @@ message PowerShelfStatus {
 
   // The shelf name of PowerShelf
   optional string shelf_name = 3;
-  // Power state: "on", "off", "standby"
+  // Last saved power state. The power-shelf state controller writes `on`,
+  // `off`, `poweringon`, `poweringoff`, `paused`, `reset`, or `unknown`.
+  // Skipped or failed polls and component-manager responses without a state
+  // leave the saved value unchanged. An explicit `unknown` is an observation.
+  // Unset when no shelf status has been saved.
   optional string power_state = 4;
   // Health status: "ok", "warning", "critical"
   optional string health_status = 5;
@@ -2920,6 +3409,11 @@ message PowerShelfStatus {
   repeated HealthSourceOrigin health_sources = 8;
   // Lifecycle related status
   LifecycleStatus lifecycle = 9;
+  // Last request skipped because rack firmware reprovisioning was disabled.
+  // Cleared when a subsequent enabled rack reprovisioning request is admitted.
+  // Until then it stays set even after a later rack operation succeeds, so
+  // read it with `requested_at`.
+  PowerShelfRackReprovisioningSkip rack_firmware_reprovisioning_skip = 10;
 }
 
 // Describe a PowerShelf configuration and status
@@ -3016,6 +3510,15 @@ message PowerShelfHealthHistoriesRequest {
   google.protobuf.Timestamp start_time = 2;
   // Optional: End time of the range (inclusive) for filtering health history
   google.protobuf.Timestamp end_time = 3;
+  // Zero or omitted returns all matching records. A positive value limits the
+  // total records per page across power shelves, capped at RuntimeConfig.max_find_by_ids.
+  // Pages are separate reads in descending history record ID order. Retention
+  // may remove older records between requests.
+  uint32 page_size = 4;
+  // Empty on the first page. Copy the preceding next_page_token and keep the
+  // power shelf IDs and time bounds unchanged. Invalid tokens or a token without a
+  // positive page_size return INVALID_ARGUMENT.
+  string page_token = 5;
 }
 
 message PowerShelfQuery {
@@ -3256,6 +3759,15 @@ message SwitchHealthHistoriesRequest {
   google.protobuf.Timestamp start_time = 2;
   // Optional: End time of the range (inclusive) for filtering health history
   google.protobuf.Timestamp end_time = 3;
+  // Zero or omitted returns all matching records. A positive value limits the
+  // total records per page across switches, capped at RuntimeConfig.max_find_by_ids.
+  // Pages are separate reads in descending history record ID order. Retention
+  // may remove older records between requests.
+  uint32 page_size = 4;
+  // Empty on the first page. Copy the preceding next_page_token and keep the
+  // switch IDs and time bounds unchanged. Invalid tokens or a token without a
+  // positive page_size return INVALID_ARGUMENT.
+  string page_token = 5;
 }
 
 message StateHistories {
@@ -3398,6 +3910,10 @@ message ExpectedRackGroupMember {
   string manufacturer = 2;
   // Non-blank external inventory identifier.
   string id = 3;
+  reserved 4;
+  reserved "cartridge_index";
+  // Optional rack-unit (U) position. Zero is valid.
+  optional uint32 position = 5;
 }
 
 message ExpectedRackGroupRequest {
@@ -3636,6 +4152,10 @@ message NetworkPrefix {
   // True when `free_ip_count_v2` was capped because the exact count exceeds
   // `2^64 - 1`.
   bool free_ip_count_saturated = 11;
+  // Output-only DHCPv6 relay link-address used to identify this prefix in relayed
+  // requests. Set by the initial TOML definition or AddNetworkSegmentPrefix;
+  // CreateNetworkSegment ignores this field.
+  optional string dhcpv6_link_address = 12;
 }
 
 message MachineState {
@@ -3673,6 +4193,41 @@ message InstancePowerRequest {
   common.InstanceId instance_id = 5;
 }
 
+// Ordinary reboots return after the BMC call by default. With
+// machine_state_controller.instance_reboot_queue_enabled=true, this acknowledges a
+// saved request, not BMC acceptance or OS boot completion. The machine controller
+// sends queued reboots during Assigned/Ready reconciliation. Custom-PXE requests in
+// Ready use the existing boot-order flow; before Ready they remain synchronous
+// and do not queue an additional ordinary reboot. In either mode, approving a
+// pending update uses its existing controller flow instead of issuing an ordinary
+// reboot, while retaining any requested custom-PXE intent. A pending custom-PXE
+// flow rejects an ordinary queued reboot with FAILED_PRECONDITION.
+// With queueing enabled, terminating allocations reject every request mode with
+// FAILED_PRECONDITION. After hardware-work and terminating-allocation exclusions,
+// a missing BMC IP returns NOT_FOUND before ordinary queued-state validation.
+// With a BMC IP present, failed provisioning and host reset/deletion reject
+// ordinary queued requests with FAILED_PRECONDITION. Ordinary queued requests
+// require Assigned/Ready; other provisioning states return FAILED_PRECONDITION.
+// An otherwise eligible queued request with no BMC MAC returns NOT_FOUND.
+// Active NIC firmware work and unresolved queued reboots reject competing requests
+// with FAILED_PRECONDITION even when queueing is disabled. Other unfinished hardware
+// requests block this API only while queueing is enabled.
+// Queued sends reuse the machine controller's existing vendor power workarounds.
+// An initially powered-off host is powered on. If a second power read skips a
+// restart, the request remains pending; a proven first non-send remains cancellable.
+// Uncertain attempts use failure_retry_time (minimum one minute). Automatic resends
+// honor the reboot health override. Each retry decision checks a window of fifteen
+// retry intervals from the saved request; expiry retains ownership for intervention.
+// An attempt allowed before the cutoff keeps its separate handling deadline;
+// crossing the retry window afterward does not revoke that attempt. Reconciliation waits
+// for the original sender's saved worker reservation, independent of a replacement
+// controller's timeout. Attempted records without that reservation need intervention.
+// After a retry, a supported restart logged after the earliest saved attempt can settle
+// the request without another send, even after the retry window expires. If only the
+// latest attempt was saved, its timestamp is the lower bound for restart evidence.
+// Queued controller errors appear in HostState.state_reason; an interrupted or
+// timed-out iteration can leave the request pending with diagnostics only in
+// controller logs and metrics. Disabling the queue does not cancel saved requests.
 message InstancePowerResult {
 }
 
@@ -3856,6 +4411,8 @@ message InstanceOperatingSystemConfig {
     // Reference any operating system definition by ID (any variant except OS image).
     // On read the actual variant (iPXE / ipxe_os_definition) is resolved from the row.
     common.OperatingSystemId operating_system_id = 4;
+    // Boot from a tenant DHCP option set's boot URL. This choice always runs on every boot.
+    ExternalBoot external = 5;
   }
 
   // If this flag is set to `true` the instance will not transition to a Ready state until
@@ -3883,6 +4440,14 @@ message InstanceOperatingSystemConfig {
   bool run_provisioning_instructions_on_every_boot = 12;
   // tenant cloud-init script for any type of OS, preferred
   optional string user_data = 13;
+}
+
+// Boots from the boot URL of a tenant's DHCP option set.
+message ExternalBoot {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  // The set must belong to the instance's tenant and have a boot URL.
+  common.DhcpOptionSetId dhcp_option_set_id = 1;
 }
 
 message InlineIpxe {
@@ -3936,6 +4501,9 @@ message InstanceConfig {
   // compatibility with older clients, an empty string explicitly clears it,
   // and a non-empty value replaces it.
   optional string power_profile = 26;
+
+  reserved 27;  // was: optional string dhcp_option_set_id
+  reserved "dhcp_option_set_id";
 }
 
 // Desired network configuration for an instance
@@ -4148,8 +4716,8 @@ message InstanceStatus {
   InstanceDpuExtensionServicesStatus dpu_extension_services = 22;
   // Whether all configurations related to an instance are in-sync.
   // This is a logical AND for the settings of all sub-configurations.
-  // At this time it equals `InstanceNetworkStatus::configs_synced`,
-  // but might in the future also include readiness for other subsystems.
+  // It combines network, InfiniBand, extension-service, NVLink, and SPX
+  // synchronization with the Instance configuration version check.
   SyncState configs_synced = 101;
 
   // This indicates if updates are pending for the instance
@@ -4320,6 +4888,10 @@ message Instance {
   // Current version of the extension service configuration that is applied on the instance
   string dpu_extension_service_version = 205;
   string nvlink_config_version = 206;
+  // Version of the desired SPX configuration of the instance. It advances when
+  // the SPX configuration changes, before the change is applied;
+  // status.spx_status.configs_synced reports whether it has been applied.
+  string spx_config_version = 207;
 }
 
 message InstanceUpdateStatus {
@@ -4731,14 +5303,26 @@ message MachineHealthHistoriesRequest {
   google.protobuf.Timestamp start_time = 2;
   // Optional: End time of the range (inclusive) for filtering health history
   google.protobuf.Timestamp end_time = 3;
+  // Zero or omitted returns all matching records. A positive value limits the
+  // total records per page across machines, capped at RuntimeConfig.max_find_by_ids.
+  // Pages are separate reads in descending history record ID order. Retention
+  // may remove older records between requests.
+  uint32 page_size = 4;
+  // Empty on the first page. Copy the preceding next_page_token and keep the
+  // machine IDs and time bounds unchanged. Invalid tokens or a token without a
+  // positive page_size return INVALID_ARGUMENT.
+  string page_token = 5;
 }
 
 message HealthHistories {
-  // The Health History for each Machine
+  // Health history keyed by the requested resource ID.
   map<string, HealthHistoryRecords> histories = 1;
+  // Present for paged history replies. Empty marks the last page.
+  // Absent for full-history replies, including those from older servers.
+  optional string next_page_token = 2;
 }
 
-// A list of health history records, starting by the oldest
+// Health history records in descending record ID order.
 message HealthHistoryRecords {
   repeated HealthHistoryRecord records = 1;
 }
@@ -4928,6 +5512,9 @@ message MachineConfig {
   repeated NicFirmwareCardSelection nic_firmware_card_selections = 9;
   reserved 8;
   reserved "nic_firmware_card_overrides";
+
+  // Set by SetAttestationStandingWaiver. Absent when none is set.
+  optional AttestationStandingWaiver attestation_standing_waiver = 10;
 }
 
 message MachineStatus {
@@ -4961,6 +5548,14 @@ message MachineStatus {
   repeated InterfaceLldp lldp_neighbors = 25;
   // Observed BMC versions, populated even when individual versions are unknown.
   BmcStatus bmc_status = 26;
+  // Last hardware command reserved on this host, including a command targeting an attached DPU.
+  // Read the host's status for that reservation. Without a saved record this protobuf field
+  // is unset and the Rust machine JSON renders it as null.
+  optional NicFirmwareDispatchStatus nic_firmware_dispatch = 27;
+  // Distinct SKU IDs, sorted, that the host BMC reports as Redfish `SKU` on its GPU
+  // chassis (`HGX_GPU_*` with a `Model`), exactly as reported, for example `0x6C070000`.
+  // A blank SKU or `NA` is not reported. Empty when the GPU SKUs are unknown, and on DPUs.
+  repeated string gpu_skus = 28;
 }
 
 message Machine {
@@ -5504,6 +6099,9 @@ message DhcpRecord {
 
   // Per site NTP server IPs
   repeated string ntp_servers = 13;
+
+  // DNS servers for this record; empty uses the DHCP server's configured servers.
+  repeated string dns_servers = 16;
 }
 
 message NetworkSegmentList {
@@ -5617,6 +6215,12 @@ message SshRequest {
 }
 
 message CopyBfbToDpuRshimRequest {
+  // The DPU BMC IP must resolve to a machine interface. If endpoint_request.mac_address
+  // is supplied, it must match that interface; it does not override credential lookup.
+  // The resolved MAC is retained even when omitted, and rechecked before BFB copy
+  // and host power-off. Invalid requests do not queue recovery or pause remediation.
+  // A changed/missing target at execution fails recovery and releases the host pause.
+  // Legacy queued states without a retained MAC must be explicitly requeued.
   SshRequest ssh_request = 1;
   reserved 2;
   // Host BMC IP address. Required for the mandatory post-copy host
@@ -5746,6 +6350,10 @@ message ManagedHostNetworkConfigResponse {
   // explicitly configured zero remains present.
   optional uint32 dhcpv6_server_preference = 25;
 
+  // Optional site-wide PXE service URL for the agent's DHCP configuration.
+  // Omission supplies no URL. Preserve configured strings, including empty values.
+  optional string nico_pxe_service_url = 26;
+
   // Enable forge DHCP on HBN.
   // Deprecated: It is always enabled now.
   bool enable_dhcp = 100;
@@ -5849,6 +6457,10 @@ message ManagedHostNetworkConfigResponse {
   // not supply an inventory; present and empty means the deployment has zero
   // service slots.
   optional ServiceVpcSlotInventory service_vpc_slot_inventory = 122;
+
+  // Fingerprint of the last LLDP snapshot committed by Core. Agents send
+  // UNCHANGED only when this matches their current snapshot.
+  optional bytes accepted_lldp_snapshot_fingerprint = 123;
 }
 
 // Resolved network state for one service interface on the receiving DPU.
@@ -5886,6 +6498,14 @@ message ManagedHostServiceInterfaceConfig {
   string mac_address = 15;
   // Stable identity used to correlate this service interface across reconciliation.
   common.UUID internal_uuid = 16;
+  // DPU-local loopback shared by host and service ports in this VPC.
+  // Unlike ManagedHostNetworkConfig.loopback_ip, this address is not the DPU VXLAN VTEP.
+  // If present, must be one non-empty IPv4 or IPv6 address without CIDR notation.
+  // Omitted when fnn.use_vpc_vrf_loopback is false.
+  // Omission is valid. A rendered host port in this VPC can supply the loopback.
+  // The VPC has no loopback if no rendered port supplies one.
+  // Present host and service loopback values for the same VNI must match.
+  optional string tenant_vrf_loopback_ip = 17;
 }
 
 // Complete fixed service-slot inventory for one DPU deployment.
@@ -6099,6 +6719,9 @@ message FlatInterfaceConfig {
 
   // A UUID used to associate a network status with an interface config.
   optional common.UUID internal_uuid = 108;
+
+  // DHCP values from the instance's External DHCP option set.
+  DhcpOptions tenant_dhcp_options = 109;
 }
 
 message FlatInterfaceRoutingProfile {
@@ -6170,7 +6793,7 @@ message DpuAgentUpgradePolicyResponse {
 
 message AdminForceDeleteMachineRequest {
   option (carbide.codegen.v1.message_derive) = "serde::Serialize";
-  // UUID, IP address, host name or MAC address of either the host or DPU to force delete
+  // Machine ID, IP address, MAC address, or hostname of either the host or DPU to force delete
   string host_query = 1;
 
   // Should we delete oob_net0 and host interfaces?
@@ -6209,7 +6832,11 @@ message AdminForceDeleteMachineRequest {
 
   // When true and an Instance exists, request Admin networking and wait for
   // every attached DPU to acknowledge it before removing the Instance and
-  // Machines. Defaults to false: preserve cleanup without DPU acknowledgement.
+  // Machines, including when allow_delete_with_orphaned_dpf_crds is true.
+  // Defaults to false; Service VPC cleanup still requires its current network
+  // evidence unless allow_delete_with_orphaned_dpf_crds bypasses that cleanup.
+  // Without Service VPC endpoints or a recorded wait, false permits deletion
+  // without DPU acknowledgement.
   // A new deletion without an Instance does not wait, even when true. Once
   // recorded, the wait survives retries, omission of this option, and later
   // removal of the Instance. An unreachable DPU can leave deletion pending
@@ -6297,8 +6924,14 @@ message DecommissionManagedHostResponse {
 // Describes which resources have been released
 message AdminForceDeleteMachineResponse {
   option (carbide.codegen.v1.message_derive) = "serde::Serialize";
-  // True when deletion has completed. False while an opted-in deletion waits for
-  // DPU Admin-network acknowledgement; poll AdminForceDeleteMachine to resume.
+  // True when Core deletion has completed. False while default Service VPC
+  // endpoint cleanup or a recorded DPU Admin-network acknowledgement is pending.
+  // Host DPF cleanup also waits for DPUNode, DPUDevice, DPU, and NICo-owned BMC
+  // credential Secret removal when per-DPU BMC credentials are supported, unless
+  // allow_delete_with_orphaned_dpf_crds is set. Older DPF versions attempt
+  // DPUNode and DPUDevice deletion without confirming absence.
+  // Service VPC cleanup runs before ForceDeletion. Poll AdminForceDeleteMachine
+  // to resume and finish deletion.
   bool all_done = 1;
 
   string managed_host_machine_id = 11;
@@ -6455,6 +7088,70 @@ message BMCMetaDataGetRequest {
   optional BmcEndpointRequest bmc_endpoint_request = 4;
 }
 
+// Bytes the console client must filter out before forwarding input to the BMC.
+message ConsoleEscapeSequence {
+  oneof sequence {
+    // Single escape byte (0..=255).
+    uint32 single = 1;
+    // Two-byte escape sequence.
+    ConsoleEscapePair pair = 2;
+  }
+}
+
+message ConsoleEscapePair {
+  // Leading escape byte (0..=255).
+  uint32 lead = 1;
+  // Non-empty set of alternative second bytes (not a multi-byte suffix).
+  bytes trailing = 2;
+}
+
+// Recovery commands run when the shell answers the activation command with trigger.
+message ConsoleFallback {
+  // Non-empty shell output that triggers the fallback.
+  bytes trigger = 1;
+  // Non-empty list of non-empty commands sent in order.
+  repeated bytes commands = 2;
+}
+
+message SshShellConsoleSpec {
+  // Nonzero TCP port (1..=65535).
+  uint32 port = 1;
+  // Non-empty command typed at the shell prompt to attach to the console.
+  bytes activate = 2;
+  optional ConsoleFallback fallback = 3;
+  // Non-empty shell prompt to wait for before sending activate.
+  bytes prompt = 4;
+  // Omitted means no escape filtering.
+  optional ConsoleEscapeSequence escape_filter = 5;
+}
+
+message SshDirectConsoleSpec {
+  // Nonzero TCP port (1..=65535).
+  uint32 port = 1;
+}
+
+message IpmiSolConsoleSpec {
+  // Nonzero UDP port (1..=65535).
+  uint32 port = 1;
+  // Omitted means no escape filtering.
+  optional ConsoleEscapeSequence escape_filter = 2;
+}
+
+message NoConsoleSpec {
+  string reason = 1;
+}
+
+message ConsoleSpec {
+  // Required transport definition.
+  oneof transport {
+    SshShellConsoleSpec ssh_shell = 1;
+    SshDirectConsoleSpec ssh_direct = 2;
+    IpmiSolConsoleSpec ipmi_sol = 3;
+    // Explicitly marks the endpoint as having no console transport (no vendor fallback).
+    NoConsoleSpec none = 4;
+  }
+}
+
 message BMCMetaDataGetResponse {
   string ip = 1;
   string user = 2;
@@ -6462,10 +7159,16 @@ message BMCMetaDataGetResponse {
   string mac = 4;
   optional uint32 port = 5;
   optional uint32 ssh_port = 6;
+  // Generic IPMI port advertised by ManagerNetworkProtocol.IPMI.
   optional uint32 ipmi_port = 7;
   optional string vendor = 8;
   // SSH port for the managed system's serial console, not the manager CLI.
   optional uint32 serial_console_ssh_port = 9;
+  // Driver-defined console transport when bmc_backend is "drivers".
+  // Omitted under bmc_backend = "libredfish" (client falls back to vendor detection).
+  optional ConsoleSpec console_spec = 10;
+  // IPMI SOL port for the managed system's serial console.
+  optional uint32 serial_console_ipmi_port = 11;
 }
 
 message MachineCredentialsUpdateRequest {
@@ -6492,6 +7195,14 @@ message ForgeAgentControlRequest {
   common.MachineId machine_id = 1;
   reserved 2;
   reserved "capabilities";
+  // This Scout can pass authenticated SiteCache delivery to the durable
+  // firmware supervisor. Omission is false. Local transport settings are
+  // checked separately. Under SiteCache, an unsupported physical Scout gets
+  // NOOP for idle preparation on Ready. For an admitted SiteCache operation,
+  // the observation, unlock and update phases require this capability and
+  // return FAILED_PRECONDITION if absent. Inventory and restoration remain
+  // available. Existing receipt observation needs no current download settings.
+  bool nic_firmware_site_cache_supported = 3;
 }
 
 message ForgeAgentControlResponse {
@@ -6656,6 +7367,10 @@ message ForgeAgentControlResponse {
     // Physical card this update is for, checked by the supervisor before any
     // mutation. Omission targets the PCI address alone.
     mlx_device.MlxDeviceSelector expected_device = 6;
+    // Frozen delivery choice. Omission retains Direct behavior. SiteCache
+    // requires the request's nic_firmware_site_cache_supported advertisement;
+    // Scout supplies its own Core client configuration only over the local UDS.
+    mlx_device.FirmwareDeliveryMode delivery_mode = 7;
   }
 
   // Read the receipt for an earlier MlxDeviceUpdateFirmware without submitting,
@@ -6670,6 +7385,9 @@ message ForgeAgentControlResponse {
     mlx_device.FirmwareFlasherProfile profile = 3;
     mlx_device.FirmwareArtifactDigests expected_digests = 4;
     mlx_device.MlxDeviceSelector expected_device = 5;
+    // Repeat the original delivery choice without requiring current credentials
+    // or downloading files merely to observe an existing receipt.
+    mlx_device.FirmwareDeliveryMode delivery_mode = 6;
   }
 
   // Read or change the lockdown state of one physical card for the controller
@@ -6693,10 +7411,22 @@ message ForgeAgentControlResponse {
     }
   }
 
-  // Publish a fresh, complete NIC inventory through PublishMlxDeviceReport.
-  // The report has no correlation token. Core keeps it only when the report's
-  // own timestamp is at least as new as the stored inventory, and acknowledges
-  // an older report without replacing that inventory.
+  // Collect whole-host NIC inventory for preparation, missing-target recovery
+  // or post-activation verification. The action field determines whether Scout
+  // includes report.machine_id for S-VPC interface processing. Both forms use
+  // PublishMlxDeviceReport and follow mlx_device.PublishMlxDeviceReportRequest.
+  // A confirmed empty inventory requires a collection strictly after the
+  // applicable cutoff. During preparation the saved request must need inventory.
+  // On Ready, idle updates must be enabled and the host eligible for preflight.
+  // Publication checks neither a preceding handout nor SiteCache capability.
+  // During missing-target recovery, Core infers eligibility from the phase,
+  // target absence and a recorded Scout contact, which can predate the phase.
+  // The state revision, reboot and settled hardware-command times bound
+  // freshness. Later heartbeats do not advance the cutoff. Core can advance
+  // it after activation when another collection is needed.
+  // Eligible collection times are compared at the database's
+  // microsecond precision. An older report is acknowledged without replacing the
+  // stored inventory; equal times may replace it.
   message MlxDeviceInfoReport {
   }
 
@@ -6717,6 +7447,17 @@ message ForgeAgentControlResponse {
     MlxAction mlx_action = 11;
     FirmwareUpgrade firmware_upgrade = 12;
     MlxDeviceInfoReport mlx_device_info_report = 13;
+    // Repeat TPM preparation and host registration after a NIC firmware update.
+    // Skip the mlxconfig reset and link settings on all InfiniBand cards.
+    // A separate action keeps older Scouts from performing ordinary discovery.
+    Discovery rediscovery = 14;
+    // Collect idle Ready inventory when DPA and S-VPC are both enabled.
+    // Scout omits report.machine_id from PublishMlxDeviceReport. Its authenticated
+    // identity supplies the host for inventory storage, and the report cannot
+    // register or refresh S-VPC interfaces. Startup publication stays independent.
+    // Older Scouts ignore this action (legacy NOOP). The host remains allocatable
+    // while preparation waits for fresh inventory.
+    MlxDeviceInfoReport idle_mlx_device_info_report = 15;
   }
 }
 
@@ -6835,7 +7576,13 @@ message PxeInstructions {
   // env var URLs, allowing external hosts to reach services via an
   // alternate hostname or IP that they can resolve.
   optional string api_url_override = 2;
+  // PXE service URL for boot script rendering. nico-api supplies an applicable
+  // external_pxe_url or, when absent, a nonempty nico_pxe_service_url.
+  // If this field is absent, carbide-pxe uses its CARBIDE_PXE_URL fallback.
   optional string pxe_url_override = 3;
+  // Static artifact URL override for external clients.
+  // When present, this field takes precedence over CARBIDE_STATIC_PXE_URL and
+  // DHCP discovery for artifact downloads.
   optional string static_pxe_url_override = 4;
 }
 
@@ -6902,7 +7649,15 @@ message CloudInitInstructions {
   // env var URLs, allowing external hosts to reach services via an
   // alternate hostname or IP that they can resolve.
   optional string api_url_override = 4;
+  // PXE service URL for generated cloud-init resource links. nico-api supplies
+  // an applicable external_pxe_url or, when absent, a nonempty nico_pxe_service_url.
+  // If this field is absent, carbide-pxe uses its CARBIDE_PXE_URL fallback.
   optional string pxe_url_override = 5;
+  // MAC addresses of the host NICs behind the instance's physical
+  // interfaces, in instance interface order, without duplicates. Virtual
+  // functions are excluded. Empty when the API sends none; carbide-pxe
+  // then serves its name-based default network-config.
+  repeated string physical_interface_mac_addresses = 6;
 }
 
 // Specifies whether a network interface is physical network function (PF)
@@ -6949,6 +7704,43 @@ message DpuNetworkStatus {
   // LLDP neighbors this DPU sees, attached to the status push rather than sent
   // on its own RPC. Absent when the agent did not attempt a collection.
   optional LldpReport lldp = 18;
+  // Fingerprint of the current snapshot for UPDATED and UNCHANGED reports.
+  // Core validates it against the attached interfaces for UPDATED reports
+  // and against its accepted fingerprint for UNCHANGED reports.
+  optional bytes lldp_snapshot_fingerprint = 19;
+  // Service interfaces from a successfully reconciled network response, independent
+  // of instance_network_config_version. Omission supplies no service applied evidence.
+  // A present empty report replaces this DPU's service-interface observations with an empty set.
+  // Attachment lifecycle decisions that use this report also require its network_config_version
+  // to match the current Instance network generation.
+  // Missing or malformed identities, duplicate identities, invalid NSG metadata, or a malformed
+  // service-network generation discard the complete service report without rejecting host acknowledgement.
+  optional ServiceVpcNetworkStatusObservation service_vpc_network_observation = 20;
+}
+
+// Reports every distinct service interface in one successfully reconciled response.
+// Entries carry no host function type or VF ID because services are hidden from the tenant OS.
+message ServiceVpcNetworkStatusObservation {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  // Complete replacement of the reporting DPU's service-interface observations.
+  repeated ServiceVpcInterfaceStatusObservation interfaces = 1;
+  // Instance network generation fetched with these interfaces, including an empty removal set.
+  // With live HBN application enabled, reported only after HBN application
+  // and successful DHCP submission for that response. Local-development
+  // `container-exec` with `skip-reload = true` in `[hbn]` can report after
+  // saving HBN configuration and successful DHCP submission without applying HBN.
+  // Omission supplies no service-network generation evidence for attachment lifecycle decisions.
+  optional string network_config_version = 2;
+}
+
+// Identifies one applied service interface within the reporting DPU.
+message ServiceVpcInterfaceStatusObservation {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  // Required stable service-interface UUID for correlation with persisted configuration, including its VPC and slot.
+  common.UUID internal_uuid = 1;
+  // Omitted when no NSG is attached. An attached empty NSG still reports its ID and
+  // version. Present values require NSG_SOURCE_VPC, a nonempty ID, and a valid ConfigVersion.
+  NetworkSecurityGroupStatus network_security_group = 2;
 }
 
 message LastDhcpRequest {
@@ -7185,7 +7977,7 @@ message UpdateTenantRequest {
   optional string if_version_match = 3;
 
   reserved 4;
-  
+
   // Core treats omission as a replacement with no profile, not patch-preserve behavior.
   // When FNN is enabled, omission is rejected. When FNN is disabled, omission clears any existing
   // profile, subject to the restriction against profile changes while active FNN VPCs exist.
@@ -7881,10 +8673,14 @@ message ExpectedHostNic {
   // On update, omission clears this guard.
   optional NetworkSegmentType network_segment_type = 7;
   // Machine endpoint that owns this interface. The role selects interface type
-  // and primary behavior only; every role accepts the same allocation policies
-  // and optional segment guard. On create, missing and Unspecified mean Host.
-  // On update, omission preserves the stored role while explicit Unspecified
-  // resets it to Host.
+  // and primary behavior. DpuLoopback instead reserves fixed_ip from the
+  // loopback resource pool using the DPU OS/admin MAC; only Fixed (or inferred
+  // Fixed) is supported and physical-interface settings are rejected.
+  // On create, missing and Unspecified mean Host.
+  // On update, omission preserves a matching stored physical-interface role.
+  // An omitted DpuLoopback role is preserved only when both its MAC and fixed_ip
+  // match the stored loopback; changing its address requires explicit DpuLoopback.
+  // Explicit Unspecified resets the role to Host.
   optional ExpectedInterfaceRole role = 8;
   // Optional allocation policy. On create, omission and explicit Unspecified
   // infer Fixed from `fixed_ip`. Without one, Host BMC infers Retained and every
@@ -7892,7 +8688,8 @@ message ExpectedHostNic {
   // matching stored policy while `fixed_ip` presence is unchanged; explicit
   // Unspecified resets to inference. New interfaces use create behavior.
   // Explicit Dynamic rejects `fixed_ip`. Explicit Fixed, or a DPU role that
-  // infers Fixed, requires `fixed_ip` inside a configured managed prefix. A
+  // infers Fixed, requires `fixed_ip` inside a configured managed prefix
+  // (DpuLoopback instead requires a non-auto-assign loopback pool address). A
   // legacy Host declaration, or an inferred Host BMC Fixed policy that omits
   // `network_segment_type`, may instead fall back to `static-assignments`; only
   // the legacy Host case leaves `network_segment_type` as a first-DHCP
@@ -7939,6 +8736,8 @@ enum DpuMode {
 // - BMC_IP_ALLOCATION_TYPE_FIXED: the operator-specified `bmc_ip_address` (static).
 // - BMC_IP_ALLOCATION_TYPE_RETAINED: an auto-allocated DHCP address that stays
 //   static for the lifetime of its machine-interface record.
+// - BMC_IP_ALLOCATION_TYPE_PRESERVED: learn through stateful DHCP and reserve
+//   the address for this BMC MAC across interface deletion. No fixed address.
 //
 // On create, omission and `BMC_IP_ALLOCATION_TYPE_UNSPECIFIED` mean AUTO. On
 // single and batch update, omission preserves the effective Host BMC policy,
@@ -7953,6 +8752,10 @@ enum BmcIpAllocationType {
   BMC_IP_ALLOCATION_TYPE_DYNAMIC = 2;
   BMC_IP_ALLOCATION_TYPE_FIXED = 3;
   BMC_IP_ALLOCATION_TYPE_RETAINED = 4;
+  // Learn through stateful DHCP and reserve the address for this BMC MAC across
+  // interface deletion. Cannot be combined with bmc_ip_address. Requires Core
+  // and CLI versions that support Preserved; older readers are incompatible.
+  BMC_IP_ALLOCATION_TYPE_PRESERVED = 5;
 }
 
 // Per-host lifecycle profile for settings that affect state-machine progression.
@@ -7964,6 +8767,18 @@ message HostLifecycleProfile {
   // If true, do not lock down the server as part of host lifecycle management. If unset or false, preserve
   // the default behavior of locking down the server after configuring the BIOS.
   optional bool disable_lockdown = 1;
+  // If true, store the offline-boot designation and validate expected management
+  // addresses. Configure HBN persistence separately. The host BMC must use fixed, retained, or preserved IP
+  // allocation. DPU BMC and DPU OS declarations are also required unless this
+  // machine explicitly selects the Ignore DPU policy; any supplied DPU management
+  // declaration must use one of those allocation policies. Inheriting a site-level
+  // Ignore policy does not waive this validation. Retained and Preserved require initial
+  // DHCP before an offline boot; selecting the policy does not convert an active
+  // Dynamic lease. Preserved DPU management declarations must specify mac_address;
+  // the Host BMC uses the machine's top-level bmc_mac_address.
+  // False removes the designation. Omission preserves the stored setting on update;
+  // a new machine with this field omitted has no offline-boot designation.
+  optional bool retain_hbn_config_on_boot = 2;
 }
 
 message ExpectedMachine {
@@ -8012,7 +8827,8 @@ message ExpectedMachine {
   // Unspecified resets it to AUTO. On replace-all, omission resets a
   // legacy-only row to AUTO but preserves an existing nested HostBmc policy.
   optional BmcIpAllocationType bmc_ip_allocation = 18;
-  // Marks host_nics as a complete replacement. This is needed because a
+  // Marks physical-interface entries in host_nics as a complete replacement;
+  // DpuLoopback entries follow replace_dpu_loopbacks below. This is needed because a
   // repeated protobuf field cannot distinguish an omitted list from an empty
   // list. New update clients set this when they intentionally supply
   // host_nics, including `[]`; older clients leave it false so an unknown
@@ -8022,6 +8838,14 @@ message ExpectedMachine {
   // name will be presented to the switches in LLDP responses and is potentially
   // used for cable validation, etc.
   optional string server_name = 20;
+  // Replace the DpuLoopback subset of host_nics, including clearing it when
+  // empty. False/omitted preserves stored loopbacks unless DpuLoopback entries
+  // are supplied, which also explicitly replace the subset. This preserves
+  // reservations across older clients' read-modify-write and replace-all.
+  // Create always persists supplied DpuLoopback entries regardless of this flag.
+  // On patch, this flag applies only when host_nics is selected in the update mask.
+  // 21-28 are used by the REST protobuf snapshot's additional inventory fields.
+  bool replace_dpu_loopbacks = 29;
 }
 
 message ExpectedMachineRequest {
@@ -8029,11 +8853,23 @@ message ExpectedMachineRequest {
   // Optional unique identifier for selecting an expected machine.
   // If provided, server will use this to select the record.
   optional common.UUID id = 2;
+  // For DeleteExpectedMachine only: skip checking for a machine-owned
+  // interface with this BMC MAC or an explored endpoint at an address
+  // currently assigned to an interface with this MAC.
+  // Internal RBAC allows the admin CLI and Site Agent roles to call this
+  // RPC. REST sets the flag only for a Provider Admin of the Site.
+  bool allow_delete_with_actual_inventory = 3;
 }
 
 message ExpectedMachineList {
   option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated ExpectedMachine expected_machines = 1;
+  // For ReplaceAllExpectedMachines only: skip checking omitted BMC MACs for
+  // machine-owned interfaces or explored endpoints at addresses currently
+  // assigned to interfaces with those MACs.
+  // Internal RBAC allows the admin CLI and Site Agent roles to call this
+  // RPC. REST sets the flag only for a Provider Admin of the Site.
+  bool allow_delete_with_actual_inventory = 2;
 }
 
 message LinkedExpectedMachineList {
@@ -8322,7 +9158,7 @@ message RackMaintenanceOnDemandRequest {
 }
 
 message RackMaintenanceOnDemandResponse {
-  // RackMaintenanceOnDemandResponse 
+  // RackMaintenanceOnDemandResponse
 }
 
 // Requests termination of NICo rack maintenance orchestration. The call is
@@ -8481,15 +9317,33 @@ message MachineValidationHeartbeatRequest {
     common.UUID run_item_id = 2;
     common.UUID attempt_id = 3;
     string test_id = 4;
+    // Authorize a new plugin launch for this test's active immutable run item.
+    // Does not record liveness or stop an already running container. Callers
+    // must require plugin_launch_authorized in the response, including when
+    // talking to older servers that do not understand this target.
+    string plugin_launch_test_id = 5;
   }
 }
 
 message MachineValidationHeartbeatResponse {
   bool accepted = 1;
+  // Explicit acknowledgement of an accepted plugin_launch_test_id request.
+  // False for ordinary heartbeats and responses from older servers.
+  bool plugin_launch_authorized = 2;
 }
 
 message IsBmcInManagedHostResponse {
   bool in_managed_host = 1;
+}
+
+// A BMC's driver selection. Every field is absent until site exploration
+// records the BMC's service root in its report.
+message BmcDriverSelection {
+  // The drivers by capability, the rule that chose each, the quirks, and the
+  // rules hash, as JSON.
+  optional string selection = 1;
+  // What the latest exploration report says about the BMC, as JSON.
+  optional string identity = 2;
 }
 
 message BmcCredentialStatusResponse {
@@ -8615,6 +9469,10 @@ message MachineValidationPlugin {
   option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string image = 1;
+  // Command vector invoked without a shell. The standard contract appends it
+  // to the image ENTRYPOINT (or uses it as the command when ENTRYPOINT is empty).
+  // DSXHealthValidation overrides the executable with the first element and
+  // passes the remaining elements as arguments.
   repeated string entrypoint = 2;
   // JSON object of non-secret site-defined values included in input.json.
   string parameters_json = 3;
@@ -8622,6 +9480,11 @@ message MachineValidationPlugin {
   bool host_access_full = 5;
   // Plugin implementation type. `container` is the currently supported type.
   string type = 6;
+  // Optional contract adapter for this immutable container revision.
+  // Omission uses the standard NICo input.json/result.json contract.
+  // DSXHealthValidation prepares HealthValidation inputs and interprets only
+  // overall_severity in its JSON stdout. Unknown or empty names are rejected.
+  optional string container_plugin_adapter = 7;
 }
 
 message MachineValidationTestFullHostApprovalRequest {
@@ -8760,7 +9623,7 @@ message InstanceTypeAttributes {
   repeated InstanceTypeMachineCapabilityFilterAttributes desired_capabilities = 1;
 }
 
-// An InstanceType describes a desired set of 
+// An InstanceType describes a desired set of
 // machine capabilities.
 // It's probably easiest to just think of InstanceType
 // as a pool, and the desired capabilities of an InstanceType
@@ -8773,7 +9636,7 @@ message InstanceType {
   string version                                        = 3;
   Metadata metadata                                     = 4;
   optional string created_at                            = 5;
-  optional InstanceTypeAllocationStats allocation_stats = 6;  
+  optional InstanceTypeAllocationStats allocation_stats = 6;
 }
 
 // These match the current set of distinct
@@ -8831,7 +9694,7 @@ message FindInstanceTypeIdsResponse {
 
 message FindInstanceTypesByIdsRequest {
   repeated string instance_type_ids        = 1;
-  
+
   // Used to filter by tenant allocations.
   // In the future, this value would be ignored if the
   // caller is a tenant and the org of the tenant would
@@ -8846,7 +9709,7 @@ message FindInstanceTypesByIdsRequest {
 }
 
 message FindInstanceTypesByIdsResponse {
-  repeated InstanceType instance_types = 1;  
+  repeated InstanceType instance_types = 1;
 }
 
 message DeleteInstanceTypeRequest {
@@ -9048,7 +9911,7 @@ enum NetworkSecurityGroupSource {
   NSG_SOURCE_INVALID  = 0; // Should be rejected.  There is no default NSG source, and the reporter should be explicit about the source.
   NSG_SOURCE_NONE     = 1; // No NSG is applied: neither VPC, Instance, nor interface has an NSG configured.
   NSG_SOURCE_VPC      = 2; // NSG sourced from NSG configured on VPC.
-  NSG_SOURCE_INSTANCE = 3; // NSG sourced from NSG configured on instance, which overrides VPC.
+  NSG_SOURCE_INSTANCE = 3; // NSG sourced from NSG configured on instance, which overrides VPC policy only for host interfaces.
 }
 
 message NetworkSecurityGroupStatus {
@@ -9060,11 +9923,11 @@ message NetworkSecurityGroupStatus {
 }
 
 enum NetworkSecurityGroupPropagationStatus {
-  NSG_PROP_STATUS_UNKNOWN = 0; // The status could not be determined.
+  NSG_PROP_STATUS_UNKNOWN = 0; // The status could not be determined. The details field explains applied counts above expected counts or equal counts with nonempty unpropagated_instance_ids.
   NSG_PROP_STATUS_FULL    = 1; // Fully propagated across all related objects.
-  NSG_PROP_STATUS_PARTIAL = 2; // Propagation across some related objects but not all. E.g., Two out of three instances.
-  NSG_PROP_STATUS_NONE    = 3; // No issues, but no propagation has completed yet.
-  NSG_PROP_STATUS_ERROR   = 4; // Propagation is in a failed state and will not complete.
+  NSG_PROP_STATUS_PARTIAL = 2; // The applied interface count is nonzero and below the expected count (for example, two out of three instances with one expected interface each).
+  NSG_PROP_STATUS_NONE    = 3; // The applied interface count is zero and the expected count is nonzero. This does not establish absence of propagation failures.
+  NSG_PROP_STATUS_ERROR   = 4; // Propagation is in a failed state and will not complete. GetNetworkSecurityGroupPropagationStatus does not return this value.
 }
 
 message NetworkSecurityGroupPropagationObjectStatus {
@@ -9077,22 +9940,33 @@ message NetworkSecurityGroupPropagationObjectStatus {
   string id                                    = 1;
 
   NetworkSecurityGroupPropagationStatus status = 2;
+  // Contains "matching interface totals include unpropagated instances" when
+  // expected and applied interface counts match with nonempty unpropagated_instance_ids.
   optional string details                      = 3;
 
   // Any instances IDs related to the object
-  // In the case of VPCs, it would be any instances
-  // that do not have a more specific NSG applied at
-  // the instance level.
+  // For VPCs, include instances with host interfaces without a more specific NSG configured
+  // and instances with active service interfaces, even with an instance NSG.
+  // Active service interfaces belong to undeleted instances and reference an
+  // extension-service attachment whose id matches the interface's attachment_id
+  // and whose removed field is unset.
+  // Instance IDs are deduplicated independently of interface counts.
   repeated string related_instance_ids         = 4;
 
   // Any instances IDs related to the object that
   // are negatively affecting the propagation status
   // of the object.
-  // In the case of VPCs, it would be any instances
-  // that do not have a more specific NSG applied at
-  // the instance level and that do not have the
-  // current NSG ID and version used by the parent
-  // VPC.
+  // For VPCs, include an instance when expected and applied interface counts
+  // differ for its host interfaces or active service interfaces. Applied
+  // counts use observations matching the current VPC NSG source, ID, and version.
+  // Service counts compare distinct configured (dpu_id, internal_uuid) pairs with
+  // observations for that UUID in the configured DPU's service_vpc_network_observation.
+  // Host counts compare distinct configured interface UUIDs with matching
+  // observation rows across attached DPUs. Duplicate observations can hide
+  // missing host interface evidence, and host observations are not restricted
+  // to the DPU receiving each interface.
+  // Host interfaces with a more specific NSG configured do not contribute; service
+  // interfaces always use VPC policy. Instance IDs are deduplicated.
   repeated string unpropagated_instance_ids    = 5;
 }
 
@@ -9105,22 +9979,29 @@ message NetworkSecurityGroupIdList {
   repeated string ids = 3;
 }
 
+// At least one vpc_ids or instance_ids entry is required. Their combined number
+// of entries must not exceed the server's max_find_by_ids setting.
+// Violations return INVALID_ARGUMENT.
 message GetNetworkSecurityGroupPropagationStatusRequest {
   // Used to check the propagation of NSGs applied to VPCs across
-  // all interfaces of all instances under those VPCs.
-  // This is checking observed network_security_group_version
-  // of the interfaces with a source of VPC.
+  // host interfaces using VPC policy and active service interfaces selecting
+  // those VPCs, including VPCs used only by services.
+  // Check the observed network_security_group source, ID and version.
+  // VPCs without an attached NSG or counted interfaces are omitted.
+  // An attached NSG with empty rules still requires matching evidence.
   repeated string vpc_ids                                        = 1;
 
   // Used to check the propagation of NSGs applied to instances
-  // across all interfaces of those instances.
-  // This is checking observed network_security_group_version
+  // across host interfaces of those instances; service interfaces are excluded.
+  // Check the observed network_security_group source, ID, and version
   // of the interfaces with a source of INSTANCE.
   repeated string instance_ids                                   = 2;
 
   // Used to restrict the status results to
   // objects with attachments to a specific set of
   // NetworkSecurityGroups
+  // Omit this field to allow any attached NSG within the requested objects.
+  // A present field with an empty ids list selects no objects.
   optional NetworkSecurityGroupIdList network_security_group_ids = 3;
 }
 
@@ -9221,6 +10102,133 @@ message DesiredFirmwareVersionEntry {
   string vendor = 1;
   string model = 2;
   map<string, string> component_versions = 3;
+}
+
+// The kind of device a firmware baseline assignment covers. COMPUTE also
+// covers host machines outside racks. The server never returns UNSPECIFIED.
+enum RackCapabilityType {
+  // Not a device type.
+  RACK_CAPABILITY_TYPE_UNSPECIFIED = 0;
+  // Host machines, in compute trays or outside racks. DPUs are not included.
+  RACK_CAPABILITY_TYPE_COMPUTE = 1;
+  // Switch trays.
+  RACK_CAPABILITY_TYPE_SWITCH = 2;
+  // Power shelves.
+  RACK_CAPABILITY_TYPE_POWER_SHELF = 3;
+}
+
+// The vendor and model in the BMC report of host machines outside racks.
+message FirmwareBaselineVendorModel {
+  // Required BMC vendor, such as `Dell` or `Lenovo`, matched case-insensitively
+  // and stored in its canonical spelling. A `LenovoAMI` BMC report matches
+  // `Lenovo`. INVALID_ARGUMENT if blank or not a known vendor.
+  string vendor = 1;
+  // Required model, trimmed and matched case-insensitively. INVALID_ARGUMENT
+  // if blank.
+  string model = 2;
+}
+
+// The devices an assignment covers. A device in a rack uses the assignment
+// for the device, else its rack, else its rack's profile. A host machine
+// outside racks uses the assignment for the device, else its vendor and model.
+// A `LenovoAMI` machine uses a `LenovoAMI` assignment for its model before a
+// `Lenovo` one.
+message FirmwareBaselineScope {
+  // Required. INVALID_ARGUMENT if no member is set.
+  oneof scope {
+    // Devices in racks with this profile. Trimmed; INVALID_ARGUMENT if blank,
+    // NOT_FOUND if the site configures no such profile.
+    common.RackProfileId rack_profile_id = 1;
+    // Host machines outside racks. Only the manifest's compute boards are assigned.
+    FirmwareBaselineVendorModel vendor_model = 2;
+    // Devices in this rack. Trimmed; INVALID_ARGUMENT if blank, NOT_FOUND if
+    // there is no such rack or it is deleted. Permanently deleting the rack
+    // removes its assignments.
+    common.RackId rack_id = 3;
+    // One device. Only that device's type is assigned. INVALID_ARGUMENT if
+    // empty, a DPU or a predicted host; NOT_FOUND if there is no such device.
+    // Permanently deleting the device removes its assignment.
+    common.DeviceId device_id = 4;
+  }
+}
+
+// Stores a firmware baseline and assigns it to a scope.
+message SetFirmwareBaselineRequest {
+  // Required source-of-truth (SOT) JSON with exactly one milestone. It is
+  // stored as sent and later passed to RMS unchanged. INVALID_ARGUMENT if it
+  // fails the checks RMS applies when it adds a manifest, or if it has no
+  // board of the device type a vendor-model or device scope covers that has a
+  // version.
+  // ALREADY_EXISTS if a baseline with the same ID and different content is
+  // stored. The same content again is accepted, and the text stored first is
+  // kept even if this one differs in formatting.
+  string manifest = 1;
+  // Required. INVALID_ARGUMENT if missing.
+  FirmwareBaselineScope scope = 2;
+}
+
+// The kind of change a SetFirmwareBaseline call made to one device type's
+// assignment.
+enum FirmwareBaselineAssignmentChange {
+  // Never returned.
+  FIRMWARE_BASELINE_ASSIGNMENT_CHANGE_UNSPECIFIED = 0;
+  // The scope had no baseline for this device type.
+  FIRMWARE_BASELINE_ASSIGNMENT_CHANGE_SET = 1;
+  // The scope used another baseline for this device type.
+  FIRMWARE_BASELINE_ASSIGNMENT_CHANGE_REPLACED = 2;
+  // The scope already used this baseline, so nothing was written.
+  FIRMWARE_BASELINE_ASSIGNMENT_CHANGE_UNCHANGED = 3;
+  // The manifest has no board of this type that has a version, so the earlier
+  // baseline stays.
+  FIRMWARE_BASELINE_ASSIGNMENT_CHANGE_KEPT = 4;
+}
+
+// What a SetFirmwareBaseline call did for one device type of the scope.
+message FirmwareBaselineAssignmentResult {
+  // The device type.
+  RackCapabilityType device_type = 1;
+  // What the call did for it.
+  FirmwareBaselineAssignmentChange change = 2;
+  // The baseline the scope uses for this type after the call.
+  common.FirmwareBaselineId baseline_id = 3;
+  // The baseline it used before. Set only for REPLACED.
+  common.FirmwareBaselineId previous_baseline_id = 4;
+}
+
+// The baseline that devices of one type in one scope should run.
+message FirmwareBaselineAssignment {
+  // The devices the assignment covers.
+  FirmwareBaselineScope scope = 1;
+  // The type of device in the scope it covers.
+  RackCapabilityType device_type = 2;
+  // The assigned baseline.
+  common.FirmwareBaselineId baseline_id = 3;
+}
+
+// The stored baseline, what changed per device type, and what still
+// overrides the scope.
+message SetFirmwareBaselineResponse {
+  // The stored baseline.
+  common.FirmwareBaselineId baseline_id = 1;
+  // One entry per device type the scope has a baseline for after the call,
+  // ordered COMPUTE, SWITCH, POWER_SHELF.
+  repeated FirmwareBaselineAssignmentResult assignments = 2;
+  // Narrower assignments that take precedence over this scope for some of
+  // its devices, for the device types this call assigns (SET, REPLACED or
+  // UNCHANGED):
+  // - rack profile: assignments on its racks and on devices in those racks;
+  // - rack: assignments on devices in the rack;
+  // - vendor and model: assignments on matching host machines outside racks,
+  //   and assignments for the same model on a vendor whose BMC reports match
+  //   this one (`LenovoAMI` for `Lenovo`);
+  // - device: always empty.
+  // Rack assignments come first, ordered by rack ID, then vendor and model
+  // assignments, ordered by vendor, then device assignments, ordered by device
+  // ID; each scope's assignments are ordered by device type.
+  repeated FirmwareBaselineAssignment overriding_assignments = 3;
+  // Problems that did not stop the manifest from being stored, as text,
+  // board by board in manifest order.
+  repeated string warnings = 4;
 }
 
 message SkuComponentChassis {
@@ -9335,6 +10343,11 @@ message Sku {
   uint32 schema_version = 6;
   repeated common.MachineId associated_machine_ids = 7;
   optional string device_type = 8;
+  // Time the SKU was last modified. Set to the creation time on creation and
+  // advanced by UpdateSkuMetadata, ReplaceSku and ReplaceSkuComponents. Ignored
+  // on input. Unset for SKUs that predate update tracking or when the server
+  // predates this field.
+  optional google.protobuf.Timestamp updated = 9;
 }
 
 message SkuMachinePair {
@@ -9416,6 +10429,8 @@ message DpaInterface {
   optional string device_description = 20;
 
   DpaInterfaceType interface_type = 21;
+
+  optional string interface_name = 22;
 }
 
 enum DpaInterfaceType {
@@ -9508,7 +10523,7 @@ message PowerOptionResponse {
 message ComputeAllocationAttributes {
   option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string instance_type_id = 1; // The source of the compute resources
-  
+
   // The number of instances for this requested instance type allocated
   // for the tenant.  The total for all allocations of an instance type
   // cannot exceed the number of machines associated with the instance
@@ -9563,7 +10578,7 @@ message FindComputeAllocationIdsResponse {
 // In the future, the handler would automatically filter by the
 // tenant org of the caller.
 message FindComputeAllocationsByIdsRequest {
-  repeated common.ComputeAllocationId ids = 1;   
+  repeated common.ComputeAllocationId ids = 1;
 }
 
 message FindComputeAllocationsByIdsResponse {
@@ -9593,7 +10608,7 @@ message DeleteComputeAllocationResponse {
 
 // For use with the existing InstanceType message
 // to include allocation stats when requested in
-// FindInstanceTypesByIdsRequest 
+// FindInstanceTypesByIdsRequest
 message InstanceTypeAllocationStats {
   option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   option (carbide.codegen.v1.message_derive) = "serde::Serialize";
@@ -9610,7 +10625,7 @@ message InstanceTypeAllocationStats {
   // The number of additional instances that a user can
   // _actually_ create after filtering out all unused
   // machines in bad states
-  uint32 unused_usable   = 4;    
+  uint32 unused_usable   = 4;
 }
 
 message GetRackRequest {
@@ -9689,6 +10704,15 @@ message RackHealthHistoriesRequest {
   google.protobuf.Timestamp start_time = 2;
   // Optional: End time of the range (inclusive) for filtering health history
   google.protobuf.Timestamp end_time = 3;
+  // Zero or omitted returns all matching records. A positive value limits the
+  // total records per page across racks, capped at RuntimeConfig.max_find_by_ids.
+  // Pages are separate reads in descending history record ID order. Retention
+  // may remove older records between requests.
+  uint32 page_size = 4;
+  // Empty on the first page. Copy the preceding next_page_token and keep the
+  // rack IDs and time bounds unchanged. Invalid tokens or a token without a
+  // positive page_size return INVALID_ARGUMENT.
+  string page_token = 5;
 }
 
 message DeleteRackRequest {
@@ -9926,6 +10950,10 @@ message AstraAttachmentStatus {
   AstraStatus status = 9;
   optional AstraAttachmentVf attachment_vf = 10;
   optional AstraAttachmentOvs attachment_ovs = 11;
+  // Host IPv4 address Weave assigned to this attachment, as reported by
+  // ListVirtualNetworkAttachments. Absent when Weave reported none, including
+  // an attachment whose virtual network carries an IPv6 subnet instead.
+  optional string host_ipv4 = 12;
 }
 
 enum AstraPhase {
@@ -10055,6 +11083,11 @@ message NVLinkLogicalPartitionConfig {
   Metadata metadata = 1;
   // The ID of tenant that NVLPartition belong to
   string tenant_organization_id = 2;
+  // When true, each physical partition of this logical partition is created with a
+  // multicast groups limit proportional to the number of GPUs assigned to it in that
+  // NVLink domain, instead of the flat default. Unset on create means false; unset on
+  // update leaves the stored value unchanged.
+  optional bool scale_multicast_with_gpu_count = 3;
 }
 
 // Describe the status and applied configuration of an Logical Partition
@@ -10161,7 +11194,8 @@ message ProbeBmcVendorRequest {
 }
 
 message ProbeBmcVendorResponse {
-  // Resolved Redfish vendor, in the RedfishVendor `Display` form (e.g. "Dell").
+  // The vendor the BMC names in its Redfish service root, or else the
+  // manufacturer of its first chassis that reports one (e.g. "Dell", "Lite-On").
   string vendor = 1;
 }
 
@@ -10182,7 +11216,11 @@ message UpsertHostFirmwareConfigRequest {
   string model = 2;
   repeated UpsertHostFirmwareComponentConfig components = 3;
   optional bool explicit_start_needed = 4;
-  repeated HostFirmwareComponentType ordering = 5;
+  // Upgrade order by type alone, for Core versions without
+  // component_ordering. It cannot name a drive model, so it lists only the
+  // entries without one. Core reads it only when component_ordering is empty.
+  repeated HostFirmwareComponentType ordering = 5 [deprecated = true];
+  repeated HostFirmwareComponentRef component_ordering = 7;
 }
 
 message DeleteHostFirmwareConfigRequest {
@@ -10202,12 +11240,29 @@ enum HostFirmwareComponentType {
   HOST_FIRMWARE_COMPONENT_TYPE_COMBINED_BMC_UEFI = 8;
   HOST_FIRMWARE_COMPONENT_TYPE_GPU = 9;
   HOST_FIRMWARE_COMPONENT_TYPE_CX7 = 10;
+  HOST_FIRMWARE_COMPONENT_TYPE_DRIVE = 11;
+  // ConnectX-8 firmware identity. UpsertHostFirmwareConfig does not support
+  // Cx8 component updates or ordering entries.
+  HOST_FIRMWARE_COMPONENT_TYPE_CX8 = 12;
+}
+
+// One host firmware component, including its model when it is a drive.
+message HostFirmwareComponentRef {
+  HostFirmwareComponentType type = 1;
+  // The drive's Redfish Drive.Model as site explorer records it: nonempty,
+  // without surrounding whitespace, at most 96 bytes. Set only for
+  // HOST_FIRMWARE_COMPONENT_TYPE_DRIVE; requests require it for that type
+  // and reject it for other types.
+  optional string drive_model = 2;
 }
 
 message UpsertHostFirmwareComponentConfig {
   HostFirmwareComponentType type = 1;
   repeated HostFirmwareVersionConfig firmware = 2;
   optional string preingest_upgrade_when_below = 3;
+  // Required for HOST_FIRMWARE_COMPONENT_TYPE_DRIVE and rejected for other
+  // types. See HostFirmwareComponentRef.drive_model.
+  optional string drive_model = 4;
 }
 
 message HostFirmwareComponentConfigResponse {
@@ -10215,6 +11270,8 @@ message HostFirmwareComponentConfigResponse {
   optional string current_version_reported_as = 2;
   repeated HostFirmwareVersionConfig firmware = 3;
   optional string preingest_upgrade_when_below = 4;
+  // Set only for HOST_FIRMWARE_COMPONENT_TYPE_DRIVE.
+  optional string drive_model = 5;
 }
 
 message HostFirmwareVersionConfig {
@@ -10225,10 +11282,34 @@ message HostFirmwareVersionConfig {
   optional uint32 power_drains_needed = 5;
   bool pre_update_resets = 6;
   optional bool preingestion_exclusive_config = 7;
+  // Script Scout downloads and runs on the host to apply this version. Without
+  // it, NICo uses the script packaged for the vendor, model and component, if
+  // any. A drive version is rejected when it has neither, since drives never
+  // fall back to a BMC upload. An upsert replaces a version as a whole, so
+  // omitting upgrade_script clears a stored one.
+  optional HostFirmwareUpgradeScript upgrade_script = 8;
+}
+
+message HostFirmwareUpgradeScript {
+  // HTTPS URL ending in the script's file name.
+  string url = 1;
+  // Hex SHA-256 of the script, in either case. Stored and returned in
+  // lowercase.
+  string sha256 = 2;
+  // Non-zero limit for running the script.
+  uint32 execution_timeout_seconds = 3;
+  // Non-zero limit, in seconds, for downloading each of the version's
+  // artifacts, applied to each artifact separately. The script itself always
+  // has a fixed 30-second download limit.
+  uint32 artifact_download_timeout_seconds = 4;
 }
 
 message HostFirmwareArtifact {
   string url = 1;
+  // Hex SHA-256 of the artifact. Required when the version installs through
+  // Scout, which verifies every artifact. Scout is used in the following
+  // cases: a drive version, a version with upgrade_script, or a component
+  // with a packaged Scout script.
   optional string sha256 = 2;
 }
 
@@ -10240,9 +11321,13 @@ message HostFirmwareConfigResponse {
   string model = 2;
   repeated HostFirmwareComponentConfigResponse components = 3;
   bool explicit_start_needed = 4;
-  repeated HostFirmwareComponentType ordering = 5;
+  // Upgrade order by type alone, for clients without component_ordering:
+  // the entries of component_ordering without a drive model.
+  repeated HostFirmwareComponentType ordering = 5 [deprecated = true];
   google.protobuf.Timestamp created_at = 6;
   google.protobuf.Timestamp updated_at = 7;
+  // Upgrade order, each drive model as its own entry.
+  repeated HostFirmwareComponentRef component_ordering = 9;
 }
 
 message ListHostFirmwareRequest {
@@ -10697,6 +11782,10 @@ message InstanceDpuExtensionServiceInfo {
   // instance, this falls back to the instance-deletion timestamp. It is unset
   // only while both the attachment and instance remain active.
   optional string removed = 4;
+  // Server-owned identity of the selected attachment. Legacy attachments may omit it.
+  common.UUID attachment_id = 5;
+  // VPC selections in interface ordinal order while the attachment retains service interfaces.
+  repeated common.VpcId service_vpc_ids = 6;
 }
 
 message DpuExtensionServiceObservabilityConfigPrometheus {
@@ -10917,6 +12006,8 @@ message RoutingProfile {
   // IP prefixes that tenant hosts are allowed to announce to the DPU as
   // anycast routes. Accepts IPv4 and IPv6 CIDR prefixes.
   repeated PrefixFilterPolicyEntry allowed_anycast_prefixes = 7;
+  // Concrete additional targets on eligible type-5 exports; all matching rules apply.
+  repeated PrefixRouteTarget route_targets_on_exports_by_prefix = 8;
 }
 
 // ============================================================================
@@ -11365,6 +12456,8 @@ enum ComponentPowerActionOperation {
   COMPONENT_POWER_ACTION_OPERATION_RESET = 3;
   // Reset a specific Redfish chassis through a compute tray's BMC.
   COMPONENT_POWER_ACTION_OPERATION_CHASSIS_RESET = 4;
+  // AC power cycle the compute tray.
+  COMPONENT_POWER_ACTION_OPERATION_AC_POWERCYCLE = 5;
 }
 
 // One explicit persisted maintenance operation. There is no stable action ID,
@@ -11467,15 +12560,17 @@ message ComponentConfigureSwitchCertificateResponse {
   repeated ComponentResult results = 1;
 }
 
-// Reset operations supported by the component interface. Only SDN factory reset
-// is implemented; other valid action/target combinations return Unimplemented.
+// Reset operations supported by the component manager.
 enum ComponentResetAction {
   COMPONENT_RESET_ACTION_UNSPECIFIED = 0;
   // Reset the management controller on a compute, switch, or power shelf tray.
+  // Uses the vendor-default BMC reset, without host power cycling or factory reset.
+  // Dispatched directly, without a maintenance request or tracked job.
   COMPONENT_RESET_ACTION_BMC_RESET = 1;
   // Restore management-controller defaults on a compute, switch, or power shelf tray.
+  // Not implemented.
   COMPONENT_RESET_ACTION_BMC_FACTORY_RESET = 2;
-  // Restore the switch operating system to factory defaults; switch targets only.
+  // Initiate NVOS factory reset and reboot the switch; switch targets only.
   COMPONENT_RESET_ACTION_NVOS_FACTORY_RESET = 3;
   // Restore switch SDN configuration to factory defaults; switch targets only.
   COMPONENT_RESET_ACTION_SDN_FACTORY_RESET = 4;
@@ -11483,8 +12578,14 @@ enum ComponentResetAction {
 
 message ComponentResetRequest {
   // Required, non-empty explicit targets. Duplicates are InvalidArgument.
-  // Only switch IDs and switch BMC MACs are supported in this version. MACs can
-  // target expected inventory before ingestion; malformed MACs fail per device.
+  // BMC reset accepts all selectors; SDN/NVOS factory resets require switch targets.
+  // MACs can target discovered interfaces before ingestion using stored or expected
+  // credentials; malformed MACs fail per device. Every switch reset action requires
+  // BMC and NVOS endpoints and credentials, including before ingestion. Credentials
+  // come from Vault with expected-switch inventory as fallback; missing information
+  // fails per device.
+  // MAC-targeted BMC reset results echo
+  // the requested MAC; ID-targeted results include the ID and resolved MAC.
   oneof target {
     common.MachineIdList machine_ids = 1 [(carbide.codegen.v1.field_rust_type) = ".common.HostMachineIdList"];
     SwitchIdList switch_ids = 2;
@@ -11496,23 +12597,30 @@ message ComponentResetRequest {
   // Required; unspecified or unknown values are InvalidArgument.
   ComponentResetAction action = 7;
   // Optional NVL certificate-domain selector, only valid for SDN factory reset.
-  // Omission uses the RMS configured domain. This is not a DNS suffix; an
+  // Omission uses the configured default domain. This is not a DNS suffix; an
   // explicitly empty or whitespace-only value is InvalidArgument.
   optional string domain_name = 8;
 }
 
 message ComponentResetResponse {
-  // One result per requested device, in request order. SUCCESS means the reset
+  // One result per requested device, in request order. For BMC reset, SUCCESS
+  // means the command was accepted, not that the controller has recovered.
+  // BMC reset has no durable job reference; status is a successful no-op. A failed command
+  // response does not prove the reset was not applied; do not blindly resubmit.
+  // For SDN/NVOS factory resets, SUCCESS means the reset
   // was accepted and its reference recorded. OUTCOME_UNKNOWN means the reset may
-  // have started, including when RMS accepted it but NICo could not record its
+  // have started, including when it was accepted but NICo could not record its
   // reference; do not automatically resubmit. INVALID_ARGUMENT means the target
-  // could not be prepared or RMS rejected it before dispatch. NOT_FOUND means the
+  // could not be prepared or the request was rejected before dispatch. NOT_FOUND means the
   // target or its credentials could not be resolved. A non-SUCCESS result leaves
   // the previous recorded reference in place.
   repeated ComponentResult results = 1;
 }
 
 message GetComponentResetStatusRequest {
+  // BMC reset returns SUCCESS/COMPLETED without checking inventory, contacting the
+  // controller, or requiring a prior submission. This no-op does not verify recovery.
+  // BMC factory reset returns Unimplemented; only SDN/NVOS resets have tracked status.
   // Required, non-empty explicit targets, with the same selection and duplicate
   // rules as ComponentResetRequest. MAC status lookup requires no credentials.
   oneof target {
@@ -11523,7 +12631,7 @@ message GetComponentResetStatusRequest {
     MacAddressList switch_bmc_macs = 5;
     MacAddressList power_shelf_pmc_macs = 6;
   }
-  // Required; selects the tracked reset of this action, not the latest action.
+  // Required; for SDN/NVOS selects the tracked reset of this action, not the latest action.
   ComponentResetAction action = 7;
 }
 
@@ -11536,7 +12644,10 @@ enum ComponentResetState {
 }
 
 message ComponentResetStatus {
-  // Observation of the latest successfully recorded accepted reset reference,
+  // For BMC reset, SUCCESS/COMPLETED is an untracked no-op; malformed MACs return
+  // INVALID_ARGUMENT/UNKNOWN. Results echo IDs as supplied; valid MACs use the
+  // canonical formatting produced after parsing. Malformed MACs are echoed as supplied.
+  // For SDN/NVOS, observation of the latest successfully recorded accepted reset reference,
   // including per-device correlation and diagnostics. This may describe an
   // earlier reset than a subsequent failed or unknown submission attempt.
   // No reference is NOT_FOUND/UNKNOWN; it does not prove no reset occurred.
@@ -11663,7 +12774,7 @@ message UpdateComponentFirmwareRequest {
   // operations, rack updates, and standalone compute reprovisioning.
   // Does not change routing. Use bypass_state_controller for
   // ingested component targets that support direct firmware dispatch.
-  // Status/version requests use their existing credential lookup.
+  // Status requests accept their own overrides; version requests retain stored lookup.
   optional ComponentCredentialOverrides credential_overrides = 9;
 }
 
@@ -11681,6 +12792,12 @@ message GetComponentFirmwareStatusRequest {
     MacAddressList switch_bmc_macs = 6;
     MacAddressList power_shelf_pmc_macs = 7;
   }
+  // Device login overrides for backend status queries after direct dispatch.
+  // Omitted pairs retain stored lookup. Unsupported for rack targets.
+  // Supplied overrides select backend polling for ingested components instead of
+  // controller status. Standalone compute targets and the core compute tray
+  // backend are unsupported. Core does not persist these credentials.
+  ComponentCredentialOverrides credential_overrides = 8;
 }
 
 message GetComponentFirmwareStatusResponse {
@@ -11818,12 +12935,17 @@ enum OperatingSystemType {
 }
 
 // Identifies which machine endpoint owns an entry in `ExpectedMachine.host_nics`.
-// Each role accepts Dynamic, Fixed, and Retained allocation plus the optional
-// segment guard. The role only derives interface type and primary behavior.
+// Physical-interface roles accept Dynamic, Fixed, Retained, and Preserved
+// allocation plus the optional segment guard, and derive interface type and
+// primary behavior.
+// DpuLoopback accepts only Fixed allocation, explicit or inferred from fixed_ip,
+// and rejects physical-interface settings.
 //
 // On create, missing and `EXPECTED_INTERFACE_ROLE_UNSPECIFIED` mean Host. On
-// update, omission preserves the stored role, while explicit
-// `EXPECTED_INTERFACE_ROLE_UNSPECIFIED` resets it to Host. A Host BMC entry
+// update, omission preserves a matching physical-interface role. An omitted
+// DpuLoopback role is preserved only when both MAC and fixed_ip match the stored
+// loopback; changing its address requires explicit DpuLoopback. Explicit
+// `EXPECTED_INTERFACE_ROLE_UNSPECIFIED` resets the role to Host. A Host BMC entry
 // configures network allocation, while its identity remains on
 // `ExpectedMachine.bmc_mac_address`.
 enum ExpectedInterfaceRole {
@@ -11837,6 +12959,9 @@ enum ExpectedInterfaceRole {
   EXPECTED_INTERFACE_ROLE_DPU_BMC = 3;
   // Host Redfish/BMC interface. Never primary.
   EXPECTED_INTERFACE_ROLE_HOST_BMC = 4;
+  // Underlay loopback reservation identified by the DPU OS/admin MAC. Fixed
+  // allocation only, one fixed_ip per family. No physical interface is created.
+  EXPECTED_INTERFACE_ROLE_DPU_LOOPBACK = 5;
 }
 
 // Controls how an expected interface receives and retains its IP address.
@@ -11864,6 +12989,35 @@ enum ExpectedInterfaceIpAllocation {
   // address is not converted back to DHCP if the policy later changes. The
   // segment guard must match the relay's selected segment when configured.
   EXPECTED_INTERFACE_IP_ALLOCATION_RETAINED = 3;
+  // Learn each family's first stateful DHCP address as Static and reserve it
+  // for this MAC across interface deletion. A compatible new lifetime restores
+  // the same address. An incompatible relay, prefix or segment guard returns an
+  // error without releasing the reservation. An explicitly different policy
+  // releases it only with a successful new allocation; omission does not.
+  // Existing stateful allocations remain unchanged. SLAAC and INFO_REQUEST
+  // are observations, not stateful initialization; a later stateful request
+  // may replace the observed address when restoring the reservation.
+  // Supports Host, DpuOs, DpuBmc and HostBmc on Admin, Underlay and HostInband;
+  // not Tenant, DpuLoopback or DPU-backed Host admin links. No fixed_ip allowed.
+  // A MAC is required to apply this policy. A physical_ifname-only declaration
+  // remains inventory until a MAC is supplied; DHCP cannot resolve the name.
+  //
+  // Deploy readers and writers that support Preserved before configuring it.
+  // Older Core binaries cannot deserialize its stored JSON or BMC enum value;
+  // older CLIs can fail to export JSON containing the named interface policy.
+  // Omitted policy on a matching declaration preserves it when fixed_ip presence
+  // is unchanged; explicit Unspecified resets it to inference. Older clients
+  // that replace the declaration or send Unspecified can therefore reset it.
+  // Before rollback, replace all Preserved declarations, including the scalar
+  // Host BMC policy, and inspect reserved addresses before deciding which to
+  // release. AdminFindReservedAddressIds and AdminFindReservedAddressesByIds
+  // list parked rows; AdminReleaseReservedAddresses releases them. Active
+  // markers remain until teardown. Declaration cleanup
+  // alone does not undo the newer migration history: an older nico-api migrate
+  // or Helm migration job rejects that history. Direct nico-api run does not
+  // invoke the migration command. Use a compatible migration binary; do not
+  // delete migration records to bypass this check.
+  EXPECTED_INTERFACE_IP_ALLOCATION_PRESERVED = 4;
 }
 
 message OperatingSystem {
@@ -11933,8 +13087,16 @@ message UpdateOperatingSystemRequest {
   optional string ipxe_script = 20;
   optional common.IpxeTemplateId ipxe_template_id = 22;
   optional IpxeTemplateParameters ipxe_template_parameters = 23;
+  // Omitted lists keep their stored values; present lists replace them, including empty lists.
+  // Caller-supplied cached_url values are ignored. An unchanged template, parameter list,
+  // and artifact definition (including cache_strategy) retain the site's stored cached URLs.
+  // Changing that definition clears the cached URLs and recomputes readiness: an uncached
+  // CACHED_ONLY artifact makes the OS PROVISIONING; otherwise it is READY.
+  // Use UpdateOperatingSystemCachableIpxeTemplateArtifacts to set or clear cached URLs.
   optional IpxeTemplateArtifacts ipxe_template_artifacts = 24;
-  optional string ipxe_template_definition_hash = 25; // if provided, used as-is; otherwise recomputed
+  // If provided, used as-is. Otherwise validate the effective definition and recompute
+  // its hash. Correcting a stored hash alone does not invalidate unchanged artifacts.
+  optional string ipxe_template_definition_hash = 25;
 }
 
 message DeleteOperatingSystemRequest {
@@ -12393,10 +13555,11 @@ message ManagedHostResetRequest {
 
   // Operator acknowledgment that resetting an assigned host destroys the live
   // tenant instance and its data. The server rejects a Set on an assigned host
-  // unless this is set. This does not bypass the Admin network acknowledgement.
+  // unless this is set. This does not bypass the Admin network acknowledgement
+  // or Service VPC endpoint cleanup.
   bool allow_reset_with_instance = 4;
   // Skip host cleanup after the live instance is deleted, not the Admin
-  // network acknowledgement required before deletion.
+  // network acknowledgement or Service VPC endpoint cleanup required before deletion.
   bool ignore_cleanup = 5;
 }
 
@@ -12428,6 +13591,23 @@ enum DpuNvConfigProfile {
 // inactive VNI, and prevent attachment, peering, and routing changes through
 // cleanup. Unreachable consumers require retaining the allocation unless they
 // have been isolated. Core validates ownership, not dataplane convergence.
+// Integrated release completes in the VPC transaction; its cleanup wait returns
+// immediately.
+// Remote release intent and the advanced VPC version commit before waiting for
+// provider confirmation. Success confirms release; cancellation, timeout, or a
+// provider/database error during that wait does not roll back the committed
+// intent. Recovery finishes the original allocation's release. Keep the original
+// observation on retries, inspect GetVpcRoutingState, and wait for confirmed
+// cleanup before attempting another routing mutation.
+// Remote waits return CANCELLED on API shutdown. With either VNI pool remote,
+// acquisition, admission, and commit share a five-second SQL-phase budget.
+// Expiry returns DEADLINE_EXCEEDED. Remote SQL statements also have a five-second
+// maximum, preserving shorter operator limits. A statement timeout can return
+// INTERNAL before the phase deadline. Integrated keeps its database/session limits.
+// After commit, remote provider confirmation has a separate 30-second budget.
+// Expiry returns DEADLINE_EXCEEDED; provider unavailability returns UNAVAILABLE,
+// and database or invalid-record failures return INTERNAL. These errors after
+// commit leave release intent recoverable.
 message VpcReleaseInactiveVniRequest {
   // Required VPC whose inactive allocation will be released.
   common.VpcId id = 1;
@@ -12443,7 +13623,10 @@ message VpcReleaseInactiveVniRequest {
 }
 
 message VpcReleaseInactiveVniResult {
-  // Authoritative VPC with its advanced version after cleanup committed.
+  // VPC snapshot and advanced version committed with Integrated release or
+  // remote release intent. Remote success confirms provider release; another
+  // mutation during confirmation can make this snapshot older than the current
+  // VPC.
   Vpc vpc = 1;
   // Exact inactive allocation released by this operation.
   uint32 released_inactive_vni = 2;
@@ -12460,7 +13643,11 @@ message VpcRoutingStateRequest {
 // Supports any virtualization type with one owned allocation matching its
 // active VNI and at most one distinct allocation in the other pool. Missing,
 // duplicate, or inconsistent ownership fails instead of reporting no retained
-// allocation. VPCs without pool ownership (including configured admin VPCs)
+// allocation. One original remote assignment awaiting release confirmation is
+// reported as retained; this response does not distinguish it from an assignment
+// whose release has not started. Unattached pending/cancelling requests are
+// excluded. Routing mutations still reject unfinished cancellation or release.
+// VPCs without pool ownership (including configured admin VPCs)
 // fail FAILED_PRECONDITION. Pool values that cannot be parsed as signed 32-bit
 // integers fail INTERNAL; parsed negative values fail FAILED_PRECONDITION.
 // This is not an effective routing profile or evidence of DPU/fabric convergence;
@@ -12502,14 +13689,28 @@ message VpcRetainedVniAllocation {
 // separate operator action.
 //
 // Requires FNN configuration, named source/destination profiles, distinct
-// nonoverlapping materialized pools, and VNIs in 1..16777215. Site-global VNIs,
-// substantive VPC/interface routing overrides, and tenant-managed SitePrefix
-// attachments are unsupported. Empty override reset objects are allowed.
+// nonoverlapping pool membership, and VNIs in 1..16777215. Integrated membership
+// uses persisted inventory; remote membership uses acknowledged eligibility.
+// Site-global VNIs, substantive VPC/interface routing overrides, and
+// tenant-managed SitePrefix attachments are unsupported. Empty override reset
+// objects are allowed.
 // Same-polarity changes and a destination pool already holding the active VNI
 // are rejected. Unsupported configurations and inconsistent ownership fail
 // FAILED_PRECONDITION; missing profiles/VPCs fail NOT_FOUND; automatic allocation
-// from an exhausted pool fails RESOURCE_EXHAUSTED. Rejected requests commit
-// no changes.
+// from an exhausted pool fails RESOURCE_EXHAUSTED. Unfinished cancellation or
+// release fails FAILED_PRECONDITION. Updates rejected before VPC commit preserve
+// configuration and the active assignment. An unused remote reservation can
+// remain pending cancellation until recovery confirms cleanup. A lost commit
+// response leaves VPC commit status uncertain; inspect state using the original
+// observation.
+// API shutdown returns CANCELLED. With either VNI pool remote, each SQL phase
+// (acquisition through commit) has a five-second budget; expiry returns
+// DEADLINE_EXCEEDED. Remote SQL statements also have a five-second maximum,
+// preserving shorter operator limits; either bound can fire first, and statement
+// timeout returns INTERNAL. Integrated keeps its database/session limits.
+// Provider unavailability returns UNAVAILABLE; provider deadlines return
+// DEADLINE_EXCEEDED. Other provider rejections follow Core's provider-error
+// mapping, and invalid saved assignments or database failures return INTERNAL.
 //
 // Preserves the VPC ID, prefixes, instances, addresses, NSGs, metadata, and
 // creation-time requested VNI. External routing does not supply public
@@ -12525,8 +13726,8 @@ message VpcChangeRoutingProfileRequest {
   // Required live VPC ID. Omission fails INVALID_ARGUMENT.
   common.VpcId id = 1;
   // Required version from the original observation; missing/malformed values
-  // fail INVALID_ARGUMENT and stale versions fail FAILED_PRECONDITION. Keep this exact
-  // version on retries. A lost response leaves commit status unknown: inspect
+  // fail INVALID_ARGUMENT and stale versions fail FAILED_PRECONDITION. Keep
+  // this exact version on retries. A lost response leaves commit status unknown: inspect
   // GetVpcRoutingState and never automatically substitute a fresh version.
   optional string if_version_match = 2;
   // Required nonempty configuration-defined destination name, not a closed
@@ -12536,9 +13737,12 @@ message VpcChangeRoutingProfileRequest {
   // otherwise allocates automatically. A retained destination must match an
   // explicit request; a different value fails FAILED_PRECONDITION even if free.
   // Without a retained destination, the requested value must be a free
-  // materialized destination-pool entry, regardless of its auto_assign flag.
-  // Missing or occupied entries and the active VNI fail FAILED_PRECONDITION
-  // without falling back. Zero and values above 16777215 fail INVALID_ARGUMENT.
+  // eligible destination-pool value from either assignment partition. Integrated
+  // uses persisted inventory; remote uses its accepted eligibility revision.
+  // Integrated missing or occupied values and the active VNI fail
+  // FAILED_PRECONDITION without falling back. Remote rejection follows the
+  // provider contract and Core's error mapping; it never falls back to another
+  // value or backend. Zero and values above 16777215 fail INVALID_ARGUMENT.
   // Use only when every serving Core supports this field: older Core ignores
   // it and may choose another VNI. Verify the returned profile and active VNI;
   // a mismatched or lost response does not undo a committed change.
@@ -12609,6 +13813,7 @@ message PatchExpectedMachineRequest {
   // default_pause_ingestion_and_poweron, bmc_retain_credentials, dpu_mode,
   // bmc_ip_address, bmc_ip_allocation, host_nics,
   // host_lifecycle_profile.disable_lockdown,
+  // host_lifecycle_profile.retain_hbn_config_on_boot,
   // metadata.name, metadata.description, metadata.labels.
   //
   // Unselected values are ignored. Selected values replace the stored field,
@@ -12616,21 +13821,28 @@ message PatchExpectedMachineRequest {
   // A selected `bmc_ip_address` must be present: an empty string clears it,
   // otherwise it must parse as IPv4 or IPv6. Selected optional booleans and
   // enums must be present. False disables the selected setting; for
-  // `disable_lockdown`, it restores lockdown. `DPU_MODE_UNSPECIFIED` resets to
+  // `disable_lockdown`, it restores lockdown; for `retain_hbn_config_on_boot`, it removes the
+  // retain-hbn-config-on-boot designation. `DPU_MODE_UNSPECIFIED` resets to
   // site inheritance. Selecting only `bmc_ip_address` preserves the merged
   // allocation policy; an address incompatible with that policy is rejected.
   // Select `bmc_ip_allocation` with `BMC_IP_ALLOCATION_TYPE_UNSPECIFIED` to
   // reset allocation to inference from the BMC address. Unknown enum values
   // are rejected.
-  // Selecting Dynamic or Retained allocation clears a stored fixed address;
-  // selecting a nonempty BMC address with either policy is invalid.
+  // Selecting Dynamic, Retained, or Preserved allocation clears a stored fixed address;
+  // selecting a nonempty BMC address with any of these policies is invalid.
   //
-  // Selecting `host_nics` replaces the entire list, including an empty list.
+  // Selecting `host_nics` replaces the physical-interface entries, including an
+  // empty list. DpuLoopback entries follow the separate replacement rule below.
   // Matched interfaces retain omitted roles and allocation policies under
   // `ExpectedHostNic`'s update rules; explicit Unspecified resets them.
   // Selected top-level `bmc_ip_address` and `bmc_ip_allocation` override the
   // nested Host BMC values. The legacy `replace_host_nics` flag is ignored;
   // only the mask selects interface replacement.
+  //
+  // When host_nics is selected, replace_dpu_loopbacks explicitly replaces its
+  // loopback subset, including clearing it when empty. Without this signal or
+  // any supplied DpuLoopback entries, stored loopbacks are preserved for older
+  // clients. The flag has no effect when host_nics is not selected.
   //
   // A selected `chassis_serial_number` must contain 4-32 ASCII letters,
   // digits, hyphens, or underscores. Selected `fallback_dpu_serial_numbers`
@@ -13172,54 +14384,233 @@ message GetDesiredNicFirmwareResponse {
   repeated string warnings = 3;
 }
 
+// Lists either fleet predictions or a definitive assessment of one machine.
+// The target must be supplied; an omitted target returns INVALID_ARGUMENT.
+message ListMachineAttestationStatusesRequest {
+  oneof target {
+    // Database-only predictions, with filtering and pagination.
+    SpdmMachineAttestationFleetRequest fleet = 4;
+    // Read-only assessment using the current profile and BMC component inventory.
+    SpdmMachineAttestationMachineRequest machine = 5;
+  }
+}
+
+// Each page is ordered by ascending machine ID. Inventory and externally triggered jobs
+// are not consulted. Pages are separate reads: concurrent changes can affect membership.
+message SpdmMachineAttestationFleetRequest {
+  // Omission includes all machines of the selected type, including those without a retained controller job.
+  // A supplied status excludes machines without such a job. Unknown enum values are rejected.
+  optional SpdmAttestationStatus attestation_status = 1;
+  // Maximum matching records to return. Zero uses RuntimeConfig.max_find_by_ids;
+  // larger values are capped at that setting. This setting defaults to 100.
+  uint32 page_size = 2;
+  // Empty for the first page; otherwise copy the preceding response's next_page_token.
+  // Tokens are opaque and bound to the status and machine_type filters; keep both unchanged.
+  // Malformed tokens or changed filters return INVALID_ARGUMENT. Page size may change.
+  string page_token = 3;
+  // Omission includes every machine type. HOST selects discovered hosts, excluding predicted hosts;
+  // DPU selects DPUs. UNKNOWN, POWER_SHELF and unrecognised values return INVALID_ARGUMENT.
+  // Applied before pagination and combined with attestation_status.
+  optional MachineType machine_type = 4;
+}
+
+message SpdmMachineAttestationMachineRequest {
+  // Required. Unknown machines return NOT_FOUND; omission returns INVALID_ARGUMENT.
+  common.MachineId machine_id = 1;
+  // Omission uses 30 seconds. Explicit zero returns INVALID_ARGUMENT.
+  // Bounds the entire assessment, including profile lookup, Redfish discovery and status reads.
+  // Expiry returns DEADLINE_EXCEEDED. BMC errors are reported without a prediction fallback.
+  optional uint32 redfish_timeout_secs = 2;
+}
+
+// Why current policy and inventory selected this set of attesters. This is a read-only
+// decision: no outcome creates, cancels, or modifies attestation jobs.
+enum SpdmAttesterSelectionStatus {
+  SPDM_ATTESTER_SELECTION_STATUS_UNSPECIFIED = 0;
+  // All selection requirements were satisfied and at least one attester was selected.
+  SPDM_ATTESTER_SELECTION_STATUS_SELECTED = 1;
+  // Some allowlist patterns matched nothing. Status covers only the selected subset.
+  SPDM_ATTESTER_SELECTION_STATUS_PARTIALLY_SATISFIED = 2;
+  // Site-wide SPDM or the resolved profile disables attestation; the BMC is not contacted.
+  SPDM_ATTESTER_SELECTION_STATUS_DISABLED = 3;
+  SPDM_ATTESTER_SELECTION_STATUS_NO_ATTESTERS_FOUND = 4;
+  SPDM_ATTESTER_SELECTION_STATUS_POLICY_MATCHED_NOTHING = 5;
+  SPDM_ATTESTER_SELECTION_STATUS_CLASS_NOT_RECORDED = 6;
+  SPDM_ATTESTER_SELECTION_STATUS_NO_PROFILE = 7;
+}
+
+message SpdmMachineAttestationStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  // Always present: the machine whose status is reported.
+  common.MachineId machine_id = 1;
+  // Unfinished takes precedence over failed, waived, then all-passed.
+  // Fleet: aggregate this machine's devices in its latest retained controller job;
+  // absent when no controller job is retained (unknown).
+  // Machine: aggregate each currently selected device's latest result, including external
+  // jobs, by started_at DESC then job_id DESC. Missing device results mean in-progress.
+  // Absent when selection is empty; inspect attester_selection_status for the reason.
+  optional SpdmAttestationStatus attestation_status = 2;
+  // Present and non-UNSPECIFIED only for a definitive single-machine assessment.
+  // Partial coverage is explicit even when the selected subset's aggregate is passed.
+  optional SpdmAttesterSelectionStatus attester_selection_status = 5;
+}
+
+message ListMachineAttestationStatusesResponse {
+  // Fleet: matching machines ordered by ID, at most the effective page size.
+  // No matches produces an empty list and empty next_page_token.
+  // Machine: exactly one definitive assessment, with attester_selection_status.
+  repeated SpdmMachineAttestationStatus statuses = 1;
+  // Fleet continuation, strictly after the last returned ID. Empty means no further matches.
+  // Always empty in machine mode. This does not preserve a snapshot across requests.
+  string next_page_token = 2;
+}
+
 // Administrator-managed desired inventory, separate from an NMX-C observed domain.
 // Membership and attributes are immutable; delete and recreate to change them.
-message ExpectedNvLinkDomain {
+message NvLinkDomain {
   option (carbide.codegen.v1.message_derive) = "serde::Serialize";
-  // Core-generated declaration UUID, not an NMX-C domain UUID.
+  // Domain ID, not an NMX-C domain UUID. The value is an opaque string: Core
+  // uses the rack group ID for a Domain it manages for a group.
   common.UUID id = 1;
   common.RackGroupId rack_group_id = 2;
   // Absent when no name was supplied. Names are not unique.
   optional string name = 3;
-  // Canonical BMC MACs sorted by address; every MAC belongs to at most one declaration.
-  repeated string member_bmc_mac_addresses = 4;
+  // Members sorted by rack index, slot index, and component type.
+  repeated NvLinkDomainMember members = 4;
+  // Observed controller status. Absent for declarations without lifecycle state.
+  NvLinkDomainStatus status = 5;
+  // Time Core accepted deletion. Member positions remain claimed until removal.
+  google.protobuf.Timestamp deleted = 6;
 }
 
-message CreateExpectedNvLinkDomainRequest {
+message NvLinkDomainStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  // State JSON, state version and last controller outcome, as in RackStatus.
+  LifecycleStatus lifecycle = 1;
+}
+
+message NvLinkDomainMember {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  // Required zero-based position in the rack group's racks array; zero is valid.
+  optional uint32 rack_index = 1;
+  // Required caller-supplied slot index; zero is valid.
+  optional uint32 slot_index = 2;
+  // Required case-sensitive Core type: Compute or Switch.
+  string component_type = 3;
+}
+
+message CreateNvLinkDomainRequest {
   // Required existing group ID, nonblank and at most 128 characters.
   common.RackGroupId rack_group_id = 1;
   // Optional nonblank name, at most 256 characters. Omission stores NULL.
   optional string name = 2;
-  // Required distinct six-byte BMC MACs. Each must resolve to exactly one expected
-  // machine or switch whose rack is in the group. At least one of each type is required.
-  // Discovery is not required. Order is ignored. Claimed MACs return ALREADY_EXISTS.
-  // Membership records intent; subsequent device inventory changes do not rewrite it.
-  repeated string member_bmc_mac_addresses = 3;
+  // Required nonempty list of distinct positions. RackGroup member matching and
+  // physical topology validation are not performed.
+  // Order is ignored. Positions already claimed by another domain return ALREADY_EXISTS.
+  repeated NvLinkDomainMember members = 3;
 }
 
-message ExpectedNvLinkDomainRequest {
-  // Required non-nil declaration UUID.
+message NvLinkDomainRequest {
+  // Required Domain ID, nonblank and at most 128 characters.
   common.UUID id = 1;
 }
 
-message ExpectedNvLinkDomainSearchFilter {
-  // Optional group filter; omission lists all declaration IDs, sorted by UUID.
+message NvLinkDomainSearchFilter {
+  // Optional group filter; omission lists all declaration IDs, sorted by ID.
   common.RackGroupId rack_group_id = 1;
 }
 
-message ExpectedNvLinkDomainIdList {
+message NvLinkDomainIdList {
   repeated common.UUID ids = 1;
 }
 
-message ExpectedNvLinkDomainsByIdsRequest {
-  // Nonempty batch of non-nil UUIDs, limited by max_find_by_ids. Missing IDs are
-  // omitted and duplicates collapsed; results are sorted by UUID.
+message NvLinkDomainsByIdsRequest {
+  // Nonempty batch of Domain IDs, limited by max_find_by_ids. Missing IDs are
+  // omitted and duplicates collapsed; results are sorted by ID.
   repeated common.UUID ids = 1;
 }
 
-message ExpectedNvLinkDomainList {
+message NvLinkDomainList {
   option (carbide.codegen.v1.message_derive) = "serde::Serialize";
-  repeated ExpectedNvLinkDomain domains = 1;
+  repeated NvLinkDomain domains = 1;
+}
+
+// An IPv4 or IPv6 boot URL is required, and a family without one gets no boot URL. Boot URLs must
+// use http or https.
+message DhcpOptions {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  DhcpOptionsV4 v4 = 1;
+  DhcpOptionsV6 v6 = 2;
+}
+
+message DhcpOptionsV4 {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  optional string boot_url    = 1;
+  repeated string dns_servers = 2;
+}
+
+message DhcpOptionsV6 {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  optional string boot_url    = 1;
+  repeated string dns_servers = 2;
+}
+
+message DhcpOptionSet {
+  common.DhcpOptionSetId id     = 1;
+  string tenant_organization_id = 2;
+  Metadata metadata             = 3;
+  DhcpOptions options           = 4;
+  string version                = 5;
+  optional string created_at    = 6;
+}
+
+message CreateDhcpOptionSetRequest {
+  optional common.DhcpOptionSetId id = 1;
+  string tenant_organization_id      = 2;
+  Metadata metadata                  = 3;
+  DhcpOptions options                = 4;
+}
+
+message CreateDhcpOptionSetResponse {
+  DhcpOptionSet dhcp_option_set = 1;
+}
+
+message FindDhcpOptionSetIdsRequest {
+  optional string name                   = 1;
+  optional string tenant_organization_id = 2;
+}
+
+message FindDhcpOptionSetIdsResponse {
+  repeated common.DhcpOptionSetId ids = 1;
+}
+
+message FindDhcpOptionSetsByIdsRequest {
+  repeated common.DhcpOptionSetId ids    = 1;
+  optional string tenant_organization_id = 2;
+}
+
+message FindDhcpOptionSetsByIdsResponse {
+  repeated DhcpOptionSet dhcp_option_sets = 1;
+}
+
+message UpdateDhcpOptionSetRequest {
+  common.DhcpOptionSetId id        = 1;
+  string tenant_organization_id    = 2;
+  Metadata metadata                = 3;
+  DhcpOptions options              = 4;
+  optional string if_version_match = 5;
+}
+
+message UpdateDhcpOptionSetResponse {
+  DhcpOptionSet dhcp_option_set = 1;
+}
+
+message DeleteDhcpOptionSetRequest {
+  common.DhcpOptionSetId id     = 1;
+  string tenant_organization_id = 2;
+}
+
+message DeleteDhcpOptionSetResponse {
 }
 
 // `InspectResourcePoolsRequest` selects every pool with local inventory or a saved binding.
@@ -13458,6 +14849,10 @@ message HostState {
   // Unset when no explored report exists for bmc_ip.
   HostExploredFirmware explored = 16;
   HostUpdateEligibility update = 17;
+  google.protobuf.Timestamp firmware_update_window_start = 18;
+  google.protobuf.Timestamp firmware_update_window_end = 19;
+  // False means unknown, including replies from servers without window support.
+  bool firmware_update_window_known = 20;
 }
 
 message HostAllocation {
@@ -13584,6 +14979,8 @@ message NamedRoutingProfileConfig {
   optional uint32 access_tier = 9;
   // Profile opt-in to tenant prefix reuse; alone does not establish eligibility.
   bool tenant_prefix_overlap_eligible = 10;
+  // Unresolved conditional exports; omission remains distinct from an empty list.
+  PrefixRouteTargets route_targets_on_exports_by_prefix = 11;
 }
 
 message NamedRoutingProfileList {
@@ -13657,4 +15054,575 @@ message RmsJobStatus {
   optional string node_id = 10;
   google.protobuf.Timestamp created_at = 11;
   google.protobuf.Timestamp updated_at = 12;
+}
+
+// Adds the missing address family to an existing Underlay network segment.
+message AddNetworkSegmentPrefixRequest {
+  // Required; omission returns INVALID_ARGUMENT.
+  common.NetworkSegmentId network_segment_id = 1;
+  // Required network CIDR with an explicit numeric length and no host bits set.
+  // IPv4 must be shorter than /32 to contain its required gateway.
+  string prefix = 2;
+  // Required for IPv4, within that prefix; not accepted for IPv6.
+  optional string gateway = 3;
+  // Non-negative number of initial addresses excluded from dynamic allocation.
+  // Defaults to zero. This does not reserve or move existing allocations.
+  int32 reserve_first = 4;
+  // Optional IPv6 DHCP relay link-address selector, only for an IPv6 addition.
+  // It need not be within the added prefix. Omission uses prefix-based selection.
+  // Exact link-address matches take precedence over prefix matching. Operators
+  // must choose a selector that does not redirect another network's requests.
+  optional string dhcpv6_link_address = 5;
+}
+
+// Select current machine states without hardware, network, health, or history data.
+// Database acquisition and execution share a 300-second outer deadline; its
+// expiry fails the whole request with INTERNAL. Each SQL statement is capped
+// at 300 seconds, preserving shorter PostgreSQL limits. Configured pool or SQL
+// timeouts can fail the request earlier.
+message MachineStatesByIdsRequest {
+  // Host, predicted-host, and DPU IDs. Empty requests and requests exceeding
+  // the server's max_find_by_ids limit fail with INVALID_ARGUMENT. Duplicates
+  // count toward that limit but produce only one result per existing machine.
+  repeated common.MachineId machine_ids = 1;
+}
+
+// One machine's lifecycle state.
+message MachineStateSummary {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  // Always present in FindMachineStatesByIds responses.
+  common.MachineId id = 1;
+  // The same string as Machine.state, using the machine's own controller state.
+  string state = 2;
+}
+
+// Current lifecycle states for the requested machines.
+message MachineStateList {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  // Existing requested machines, sorted by ID, including DPUs without a host
+  // or loopback IP. Missing IDs are omitted.
+  repeated MachineStateSummary machines = 1;
+}
+
+// Last rack reprovisioning request skipped by a power shelf controller.
+message PowerShelfRackReprovisioningSkip {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  google.protobuf.Timestamp requested_at = 1;
+  string reason = 2;
+}
+
+// --- Component firmware details ---
+
+// Selects 1-64 unique managed IDs of one kind. Missing target, empty or oversized
+// lists, duplicates and malformed grpc-timeout return INVALID_ARGUMENT before
+// preparation. A zero timeout is already expired. Preparation failure, including
+// expiry, aborts the RPC with fixed INTERNAL; per-section deadlines apply after
+// preparation succeeds. Malformed typed IDs, including DPU IDs, can return
+// INTERNAL during decoding.
+// Missing managed records return NotFound per section. ForceDeletion and
+// Decommissioning hosts, Decommissioning switches/shelves and deletion-marked
+// switches/shelves return Ineligible without external reads or outstanding-work
+// projection. Other states are readable.
+// Endpoint readiness is checked in the stored snapshot: IP, MAC, role and owner
+// must agree before credentials or hardware reads. Reassignment after that
+// snapshot is not fenced. A missing/deleted owning rack supplies no profile/work.
+//
+// Standalone hosts (no rack and no MNNVL capability) use direct Core Redfish;
+// other inventory uses the selected component backend. An absent capability is
+// Unsupported before credentials. Switch inventory also requires NVOS discovery
+// and credentials. Switch comparisons and job reads require the owned BMC;
+// comparison NVOS details are optional and only use an owned endpoint. Missing
+// or unowned required endpoints report EndpointUnavailable before backend checks.
+// Host defaults use existing effective host configuration only for standalone
+// hosts. Rack state-controller and direct RMS routes use their owning profile's
+// configured firmware object, not a pending request's frozen target. Other direct
+// routes with no configured-default contract, or a selected profile route without
+// its RMS client, return Unsupported. These are configured expectations, not a
+// guarantee that an updater applies every compared component. Missing profile,
+// report or catalog/source selection is ConfigurationUnavailable. An exact
+// owning rack that is absent/deleted reports NotFound/Ineligible in desired and
+// stored rack context without erasing independent device facts. A failed fetch
+// is ManifestUnavailable. A matched host configuration without defaults is empty.
+//
+// Catalog files load synchronously before the database budget and cannot be
+// interrupted; caller expiry is checked before and after. After preparation,
+// all work shares thirty seconds. Inventory/comparison backends additionally
+// enforce thirty seconds; RMS job reads enforce ten. These limits do not promise
+// that every admitted device completes. Public API admission retains its existing
+// configured global/per-client limits and overload policy, including disablement.
+// The eight workflow slots are per request, not an outbound-call cap; credential
+// and backend member/job concurrency remain independently bounded. A job batch
+// supplies its result when complete; unfinished outer expiry has no partial
+// returned batch to publish. Other completed sections remain available.
+message GetComponentFirmwareDetailsRequest {
+  // Required homogeneous selection; never inferred from another identifier.
+  oneof target {
+    // Host IDs only; the typed Rust decoder rejects DPU IDs.
+    common.MachineIdList machine_ids = 1 [(carbide.codegen.v1.field_rust_type) = ".common.HostMachineIdList"];
+    // Managed NVLink switch IDs.
+    SwitchIdList switch_ids = 2;
+    // Managed power shelf IDs.
+    PowerShelfIdList power_shelf_ids = 3;
+  }
+}
+
+// Firmware evidence for every requested managed ID.
+message GetComponentFirmwareDetailsResponse {
+  // Exactly one entry per requested ID, in request order, including missing IDs.
+  repeated ComponentFirmwareDetails entries = 1;
+}
+
+// Independent installed, expected and current/pending firmware evidence.
+// Supporting servers populate every section and required result. Clients must
+// treat absent sections/results as unsupported data, never successful empty data.
+// With internal RBAC enabled, older servers reject the unknown RPC with
+// PERMISSION_DENIED before dispatch. If gRPC dispatch is reached, they return
+// UNIMPLEMENTED. No field establishes whole-update completion, latest-update
+// identity or exhaustive remote coverage.
+message ComponentFirmwareDetails {
+  // Requested managed ID in its canonical representation.
+  string component_id = 1;
+  // Always present, including unavailable observations.
+  ComponentFirmwareInstalled actual = 2;
+  // Always present; independent of installed inventory and pending targets.
+  ComponentFirmwareExpected desired = 3;
+  // Always present; stored facts survive failed hardware/manifest/job reads.
+  ComponentFirmwareActions actions = 4;
+}
+
+// Bounded evidence sources; component names and versions remain open strings.
+enum ComponentFirmwareSource {
+  // Never emitted; absent optional source means selection did not complete.
+  COMPONENT_FIRMWARE_SOURCE_UNSPECIFIED = 0;
+  // A passive direct BMC Redfish read.
+  COMPONENT_FIRMWARE_SOURCE_REDFISH = 1;
+  // A passive RMS inventory, comparison or tracking read.
+  COMPONENT_FIRMWARE_SOURCE_RMS = 2;
+  // Static/metadata host catalog with persisted runtime overrides applied.
+  COMPONENT_FIRMWARE_SOURCE_EFFECTIVE_HOST_CONFIGURATION = 3;
+}
+
+// Safe failure categories; errors do not establish firmware-update failure.
+enum ComponentFirmwareErrorCode {
+  // Never emitted; clients should require a specific code.
+  COMPONENT_FIRMWARE_ERROR_CODE_UNSPECIFIED = 0;
+  // Managed ID or exact owning rack is absent.
+  COMPONENT_FIRMWARE_ERROR_CODE_NOT_FOUND = 1;
+  // Managed target or owning rack is being removed/deleted.
+  COMPONENT_FIRMWARE_ERROR_CODE_INELIGIBLE = 2;
+  // Component Manager is not configured.
+  COMPONENT_FIRMWARE_ERROR_CODE_DISABLED = 3;
+  // Selected backend/remote protocol has no passive capability.
+  COMPONENT_FIRMWARE_ERROR_CODE_UNSUPPORTED = 4;
+  // Required endpoint is missing or fails snapshot ownership validation.
+  COMPONENT_FIRMWARE_ERROR_CODE_ENDPOINT_UNAVAILABLE = 5;
+  // Required management credentials cannot be loaded.
+  COMPONENT_FIRMWARE_ERROR_CODE_CREDENTIALS_UNAVAILABLE = 6;
+  // Required configured source, report, rack profile or catalog match is absent.
+  COMPONENT_FIRMWARE_ERROR_CODE_CONFIGURATION_UNAVAILABLE = 7;
+  // Configured firmware-object fetch or JSON validation failed.
+  COMPONENT_FIRMWARE_ERROR_CODE_MANIFEST_UNAVAILABLE = 8;
+  // Read failed or its result identity/cardinality was invalid.
+  COMPONENT_FIRMWARE_ERROR_CODE_READ_FAILED = 9;
+  // Backend retained-evidence bounds were exceeded; text is never clipped.
+  COMPONENT_FIRMWARE_ERROR_CODE_LIMIT_EXCEEDED = 10;
+  // Shared caller/read deadline or a backend's local read budget expired.
+  COMPONENT_FIRMWARE_ERROR_CODE_DEADLINE_EXCEEDED = 11;
+  // Persisted current tracking could not be read; no absence is established.
+  COMPONENT_FIRMWARE_ERROR_CODE_TRACKING_READ_FAILED = 12;
+  // Backend reports the retained job ID absent; this is not completion.
+  COMPONENT_FIRMWARE_ERROR_CODE_JOB_NOT_FOUND = 13;
+  // The known-job poll failed before usable evidence was obtained.
+  COMPONENT_FIRMWARE_ERROR_CODE_POLL_FAILED = 14;
+  // Known-job protocol/state/echo is unavailable or unrecognized.
+  COMPONENT_FIRMWARE_ERROR_CODE_STATUS_UNAVAILABLE = 15;
+}
+
+// Fixed safe explanation; never a backend diagnostic, payload or credential.
+message ComponentFirmwareError {
+  // Specific failure category on which callers may branch.
+  ComponentFirmwareErrorCode code = 1;
+  // Fixed text corresponding to code.
+  string message = 2;
+}
+
+// One live inventory collection or an explicit unavailable result.
+message ComponentFirmwareInstalled {
+  // Backend selected for the read, retained if it later fails. Absent if no
+  // backend could be selected.
+  optional ComponentFirmwareSource source = 1;
+  // NICo receipt time, not device time; present only with inventory.
+  google.protobuf.Timestamp observed_at = 2;
+  // Always selected; a default generated getter does not establish success.
+  oneof result {
+    // May be empty or include failed members without discarding healthy peers.
+    // The collection is available only after the backend call returns. If the
+    // public read budget expires first, this section reports DeadlineExceeded;
+    // members buffered inside the unfinished call are not returned.
+    ComponentFirmwareInventory inventory = 3;
+    // No installed collection could be obtained.
+    ComponentFirmwareError error = 4;
+  }
+}
+
+// Backend inventory order, including repeated members; not one tray version.
+message ComponentFirmwareInventory {
+  // Every listed member, including members whose individual read failed.
+  repeated ComponentFirmwareInventoryEntry entries = 1;
+}
+
+// Separately listed member and its metadata/read result.
+message ComponentFirmwareInventoryEntry {
+  // Backend lookup identifier; absent when the backend exposes no separate ID.
+  optional string inventory_id = 1;
+  // Always selected. Member failure does not discard other entries.
+  oneof result {
+    // Selected backend identity/name/version fields; no artifact or update URL.
+    ComponentFirmwareInstalledComponent component = 2;
+    // Categorized failure reading this member.
+    ComponentFirmwareError error = 3;
+  }
+}
+
+// Backend metadata. Reported versions do not establish active/staged image choice.
+// Presence, including an empty string, describes the backend model; proto3
+// backends cannot always distinguish an omitted wire string from explicit empty.
+message ComponentFirmwareInstalledComponent {
+  // Backend component ID, distinct from lookup ID; never inferred.
+  optional string id = 1;
+  // Backend component name; not guaranteed unique and never inferred from ID.
+  optional string name = 2;
+  // Observed version, including backend vendor normalization; never shortened.
+  optional string version = 3;
+}
+
+// Existing effective defaults or logical manifest comparison; not pending intent.
+message ComponentFirmwareExpected {
+  // EffectiveHostConfiguration or Rms after source selection, including failures.
+  optional ComponentFirmwareSource source = 1;
+  // NICo comparison receipt time only; host defaults have no invented timestamp.
+  google.protobuf.Timestamp observed_at = 2;
+  // Always selected; missing configuration is an error, not installed fallback.
+  oneof result {
+    // Configured defaults selected with stored vendor/model identity only.
+    ComponentHostFirmwareExpectations host = 3;
+    // RMS comparisons, not an attribution to each physical inventory instance.
+    ComponentFirmwareComparisons comparisons = 4;
+    // The expected section is unavailable independently of installed/actions.
+    ComponentFirmwareError error = 5;
+  }
+}
+
+// Existing effective host defaults. Report presence is not collection freshness.
+message ComponentHostFirmwareExpectations {
+  // Catalog-selected vendor.
+  string vendor = 1;
+  // Catalog-selected hardware model.
+  string model = 2;
+  // Existing default components sorted by component name; may be empty for a
+  // matched configuration without defaults. No installed version supplies one.
+  repeated ComponentHostFirmwareExpectation entries = 3;
+}
+
+// One configured host component default.
+message ComponentHostFirmwareExpectation {
+  // Existing configuration component spelling, including drive-model selectors.
+  string component = 1;
+  // Existing default version, preserved exactly.
+  string version = 2;
+  // Typed form of component, including the exact drive model. An unknown
+  // configured component uses HOST_FIRMWARE_COMPONENT_TYPE_UNSPECIFIED.
+  // Older producers or proxies can omit this field; component remains available.
+  HostFirmwareComponentRef component_ref = 3;
+}
+
+// Logical comparison rows in backend order, including duplicates and empty lists.
+message ComponentFirmwareComparisons {
+  // No row proves physical-instance matching or complete manifest compliance.
+  repeated ComponentFirmwareComparison entries = 1;
+}
+
+// RMS's classification of a logical manifest component/SKU comparison.
+enum ComponentFirmwareComparisonStatus {
+  // RMS supplied no classification.
+  COMPONENT_FIRMWARE_COMPARISON_STATUS_UNSPECIFIED = 0;
+  // RMS reported a matching logical comparison.
+  COMPONENT_FIRMWARE_COMPARISON_STATUS_MATCHED = 1;
+  // RMS reported a differing logical comparison.
+  COMPONENT_FIRMWARE_COMPARISON_STATUS_MISMATCHED = 2;
+  // RMS reported missing comparison inventory.
+  COMPONENT_FIRMWARE_COMPARISON_STATUS_MISSING = 3;
+  // RMS could not verify the logical comparison.
+  COMPONENT_FIRMWARE_COMPARISON_STATUS_UNVERIFIED = 4;
+  // This Core revision does not recognize the classification integer.
+  COMPONENT_FIRMWARE_COMPARISON_STATUS_UNRECOGNIZED = 5;
+}
+
+// Selected logical comparison metadata, without raw targets/URLs or diagnostics.
+message ComponentFirmwareComparison {
+  // Opaque RMS component selector; absent when RMS supplies empty text.
+  optional string component = 1;
+  // Proposed manifest version; absent does not fall back to installed firmware.
+  optional string proposed_version = 2;
+  // Reported SKU selector; absence does not identify a wildcard SKU.
+  optional string sku_id = 3;
+  // Reported logical classification, not locally computed compliance.
+  ComponentFirmwareComparisonStatus status = 4;
+  // Present exactly for Unrecognized, preserving the unknown wire integer.
+  optional int32 unrecognized_status = 5;
+}
+
+// Stored work and independently observed backend work. Neither list is history.
+message ComponentFirmwareActions {
+  // Always present, including unavailable/partial owning-rack context.
+  ComponentStoredFirmwareActions stored = 1;
+  // Always present. No backend record is joined to a replacement request by MAC.
+  ComponentFirmwareBackendWork backend = 2;
+}
+
+// Sanitized controller/request evidence from the preparation snapshot.
+message ComponentStoredFirmwareActions {
+  // Current controller work, including unresolved cleanup, in projector order.
+  repeated ComponentCurrentFirmwareWork current = 1;
+  // Outstanding saved requests; not proof of approval, admission or execution.
+  repeated ComponentFirmwareRequest outstanding_requests = 2;
+  // NotFound/Ineligible for an unreadable managed member; lists are empty then.
+  ComponentFirmwareError error = 3;
+  // NotFound/Ineligible when the member names an absent/deleted rack. Independent
+  // per-device records survive; no metadata is borrowed from another rack.
+  ComponentFirmwareError rack_context_error = 4;
+}
+
+// Selected target facts; payloads, URLs and stored failure text never appear.
+message ComponentFirmwareWorkTarget {
+  // Always selected; an absent leaf field means unknown recorded metadata
+  // or an object ID withheld for safe display.
+  oneof target {
+    // Host firmware controller work.
+    ComponentHostFirmwareTarget host = 1;
+    // RMS firmware-object work.
+    ComponentFirmwareObjectTarget firmware_object = 2;
+    // NVOS system-image work, independent of password recovery.
+    ComponentNvosFirmwareTarget nvos = 3;
+  }
+}
+
+// Host target recorded for this action, independent of a later effective default.
+message ComponentHostFirmwareTarget {
+  // Existing configuration component spelling, including drive-model selectors;
+  // absent when this action has no known component.
+  optional string component = 1;
+  // Recorded target version; absent when this action did not record one.
+  optional string version = 2;
+  // Typed form of component. Absent when this action has no known component,
+  // or when an older producer or proxy omits this field.
+  HostFirmwareComponentRef component_ref = 3;
+}
+
+// Firmware object identity only; never inline JSON or an artifact location.
+message ComponentFirmwareObjectTarget {
+  // Recorded Id/object_id; absent when unknown, malformed, or withheld for
+  // safe display.
+  optional string object_id = 1;
+}
+
+// Selected recorded NVOS target metadata.
+message ComponentNvosFirmwareTarget {
+  // Recorded firmware-object ID; absent when unknown or withheld for safe display.
+  optional string object_id = 1;
+  // Recorded NVOS version, if known.
+  optional string version = 2;
+}
+
+// Current controller work does not establish that RMS is executing it.
+message ComponentCurrentFirmwareWork {
+  // Recorded operation target; always present.
+  ComponentFirmwareWorkTarget target = 1;
+  // Recorded firmware/image job handle, if known; no synthetic action ID.
+  optional string job_id = 2;
+  // Recorded start time, if known; poll times are not submission times.
+  google.protobuf.Timestamp started_at = 3;
+  // Separate recorded password recovery job, if known.
+  optional string password_recovery_job_id = 4;
+}
+
+// Saved record that supplies request evidence; not a stable operation identity.
+enum ComponentFirmwareRequestSource {
+  // Never emitted.
+  COMPONENT_FIRMWARE_REQUEST_SOURCE_UNSPECIFIED = 0;
+  // Host reprovision request.
+  COMPONENT_FIRMWARE_REQUEST_SOURCE_HOST_REPROVISION = 1;
+  // Switch reprovision request.
+  COMPONENT_FIRMWARE_REQUEST_SOURCE_SWITCH_REPROVISION = 2;
+  // Shelf reprovision request.
+  COMPONENT_FIRMWARE_REQUEST_SOURCE_SHELF_REPROVISION = 3;
+  // Owning rack maintenance request.
+  COMPONENT_FIRMWARE_REQUEST_SOURCE_RACK_MAINTENANCE = 4;
+}
+
+// Outstanding saved request; it may replace work already executing.
+message ComponentFirmwareRequest {
+  // Source record, never Unspecified.
+  ComponentFirmwareRequestSource source = 1;
+  // Saved selected target metadata; always present.
+  ComponentFirmwareWorkTarget target = 2;
+  // Saved request time; absent for legacy records with no boundary.
+  google.protobuf.Timestamp requested_at = 3;
+  // Saved initiator, including supplied empty; absent when not recorded.
+  optional string initiator = 4;
+}
+
+// Passive observations of current tracking references, not exhaustive remote
+// discovery. Association with stored current/replacement requests is unknown.
+// Terminal jobs and abandoned Failed local stages are excluded as history.
+// Empty lists, missing jobs and absent stages never establish whole-update success.
+message ComponentFirmwareBackendWork {
+  // Rms after selection; absent for earlier Disabled/Unsupported/endpoint failures.
+  optional ComponentFirmwareSource source = 1;
+  // NICo receipt time for a completed typed reader reply, including a tracking
+  // failure with no stage. Absent before the batch replies; never the stage's
+  // sample time or a remote job timestamp.
+  google.protobuf.Timestamp observed_at = 2;
+  // Recognized nonterminal observations in firmware-object then image order.
+  repeated ComponentFirmwareActiveJob active_jobs = 3;
+  // Retained references without usable state; these do not assert active work.
+  repeated ComponentFirmwareUnresolvedReference unresolved_references = 4;
+  // Process-local Queued/Submitting sample, independent of tracking failure.
+  // It can change before receipt, differ by replica, or disappear on restart.
+  ComponentFirmwareLocalStage local_stage = 5;
+  // Reader/tracking failure. A sampled stage survives in a completed reply;
+  // an unfinished batch has no returned stage to publish.
+  ComponentFirmwareError error = 6;
+}
+
+// Protocol that owns a retained backend job ID.
+enum ComponentFirmwareJobKind {
+  // Never emitted.
+  COMPONENT_FIRMWARE_JOB_KIND_UNSPECIFIED = 0;
+  // Firmware-object apply.
+  COMPONENT_FIRMWARE_JOB_KIND_FIRMWARE_OBJECT = 1;
+  // Switch NVOS system-image apply.
+  COMPONENT_FIRMWARE_JOB_KIND_SWITCH_SYSTEM_IMAGE = 2;
+}
+
+// Only nonterminal job states are published by this read.
+enum ComponentFirmwareActiveJobState {
+  // Never emitted; unknown states are unresolved references.
+  COMPONENT_FIRMWARE_ACTIVE_JOB_STATE_UNSPECIFIED = 0;
+  // Accepted but not executing.
+  COMPONENT_FIRMWARE_ACTIVE_JOB_STATE_QUEUED = 1;
+  // Executing.
+  COMPONENT_FIRMWARE_ACTIVE_JOB_STATE_IN_PROGRESS = 2;
+  // Backend verification is pending.
+  COMPONENT_FIRMWARE_ACTIVE_JOB_STATE_VERIFYING = 3;
+}
+
+// One recognized nonterminal observation of a current tracking reference.
+message ComponentFirmwareActiveJob {
+  // Protocol used to read this handle.
+  ComponentFirmwareJobKind kind = 1;
+  // Exact retained ID; a remote echoed ID never replaces it.
+  string job_id = 2;
+  // Recognized nonterminal state; never Unspecified.
+  ComponentFirmwareActiveJobState state = 3;
+}
+
+// A current reference whose job existence/state could not be established.
+message ComponentFirmwareUnresolvedReference {
+  // Protocol associated with the retained handle.
+  ComponentFirmwareJobKind kind = 1;
+  // Exact retained ID, even when the backend no longer knows it.
+  string job_id = 2;
+  // Typed uncertainty; not a failed-update classification. Always present.
+  ComponentFirmwareError error = 3;
+}
+
+// Process-local staged firmware-object evidence; no durable admission is implied.
+enum ComponentFirmwareLocalStageState {
+  // Never emitted.
+  COMPONENT_FIRMWARE_LOCAL_STAGE_STATE_UNSPECIFIED = 0;
+  // Firmware-object phase has not been submitted; it may remain queued after
+  // the preceding image job completes, until the updater advances it.
+  COMPONENT_FIRMWARE_LOCAL_STAGE_STATE_QUEUED = 1;
+  // Submission began; this does not prove RMS accepted or rejected it.
+  COMPONENT_FIRMWARE_LOCAL_STAGE_STATE_SUBMITTING = 2;
+}
+
+// The updater's process-local phase sampled before its passive job reads.
+message ComponentFirmwareLocalStage {
+  // Queued or Submitting; terminal Failed samples are excluded.
+  ComponentFirmwareLocalStageState state = 1;
+  // Exact preceding system-image handle, not a whole-update identity.
+  string system_image_job_id = 2;
+}
+
+// Deprecated request message for the retired CancelVpcCreation RPC.
+// Core no longer persists VPC creation cancellation state and returns UNIMPLEMENTED.
+message CancelVpcCreationRequest {
+  common.VpcId id = 1;
+  string tenant_organization_id = 2;
+}
+
+// Deprecated response message for the retired CancelVpcCreation RPC.
+message CancelVpcCreationResponse {
+  oneof result {
+    // Creation committed first; this operation did not delete the VPC.
+    Vpc created_vpc = 1;
+    // Unfinished allocation cleanup completed in earlier builds.
+    google.protobuf.Empty cancelled = 2;
+  }
+}
+
+// Read-only evidence of the hardware reservation used to exclude conflicting NIC firmware work.
+// Core retains the last command after settlement until a new command replaces it.
+message NicFirmwareDispatchStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  // Always populated. Request identity assigned before dispatch.
+  common.UUID token = 1;
+  // Always populated. When Core recorded ownership, before transport delivery.
+  google.protobuf.Timestamp started_at = 2;
+  // When Core released the reservation. Absent while unresolved. For example, Core may
+  // settle when the BMC accepts a reboot, before any observed OS restart, or when it
+  // establishes that a command was never sent. The record does not distinguish the outcomes.
+  optional google.protobuf.Timestamp settled_at = 3;
+
+  // Core sets exactly one origin with the saved target. A reader that does not recognize
+  // the origin cannot use that absence to infer that the command is safe to replay.
+  oneof origin {
+    MlxAdmin mlx_admin = 4;
+    InstanceReboot instance_reboot = 5;
+  }
+
+  message MlxAdmin {
+    // Always populated. The host or attached DPU whose Scout was selected for this request.
+    common.MachineId machine_id = 1;
+    // The mutating MLX admin command saved before delivery. An unknown value conveys no
+    // evidence that the operation can be replayed.
+    Command command = 2;
+
+    enum Command {
+      COMMAND_UNSPECIFIED = 0; // Never emitted by Core.
+      COMMAND_PROFILE_SYNC = 1; // Apply a named configuration profile.
+      COMMAND_CONFIG_SET = 2; // Apply individual configuration settings.
+      COMMAND_CONFIG_SYNC = 3; // Synchronize the supplied configuration assignments.
+      COMMAND_LOCK = 4; // Enable device lockdown.
+      COMMAND_UNLOCK = 5; // Disable device lockdown.
+    }
+  }
+
+  message InstanceReboot {
+    // Always populated. Host selected for the reboot.
+    common.MachineId machine_id = 1 [(carbide.codegen.v1.field_rust_type) = ".common.HostMachineId"];
+    // Always populated. Allocation that authorized the request, even after release.
+    common.InstanceId instance_id = 2;
+    // Always populated from the BMC endpoint captured for this request. Unknown fields are unset.
+    BmcEndpoint bmc = 3;
+    // Latest attempt checkpoint, saved before sending. Absent when no attempt is recorded.
+    optional google.protobuf.Timestamp last_attempt_at = 4;
+    // Earliest time the original worker's reservation permits another controller to reconcile.
+    // The separate retry interval must also elapse. Neither expiry settles the command.
+    // An older unresolved attempt can omit this timestamp. When the reboot handler encounters
+    // such an attempt it requires manual intervention.
+    optional google.protobuf.Timestamp reconcile_after = 5;
+  }
 }

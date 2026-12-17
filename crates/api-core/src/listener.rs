@@ -23,6 +23,7 @@ use ::rpc::forge as rpc;
 use carbide_authn::SpiffeContext;
 use carbide_authn::middleware::{CertDescriptionMiddleware, ConnectionAttributes};
 use carbide_firmware::FirmwareArtifactCache;
+use carbide_instrument::Instrumentation;
 use hyper::server::conn::http2;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
@@ -43,7 +44,7 @@ use tower_http::auth::AsyncRequireAuthorizationLayer;
 use tower_http::normalize_path::NormalizePath;
 
 use crate::admission::{AdminAdmissionControl, ApiAdmissionControl, enforce_grpc};
-use crate::api::Api;
+use crate::api::{Api, grpc_receipt_layer};
 use crate::auth;
 use crate::auth::Authorization;
 use crate::cfg::file::AuthConfig;
@@ -340,9 +341,9 @@ impl TlsAcceptError {
         }
     }
 
-    fn record(self, peer_address: SocketAddr) {
+    fn record(self, instrumentation: &Instrumentation, peer_address: SocketAddr) {
         let reason = self.failure_reason();
-        carbide_instrument::emit(TlsConnectionFailed {
+        instrumentation.emit(TlsConnectionFailed {
             reason,
             error: self.to_string(),
             peer_address,
@@ -429,12 +430,12 @@ pub(crate) async fn start(
         .inspect(|trust_config| tracing::info!(?trust_config, "TrustConfig rendered from config",))
         .map(SpiffeContext::try_from)
         .transpose()?
-        .ok_or(CarbideError::InvalidConfiguration(
-            ConfigValidationError::InvalidValue(
+        .ok_or_else(|| {
+            CarbideError::InvalidConfiguration(ConfigValidationError::InvalidValue(
                 "could not parse trust config from auth config in carbide api config toml file"
                     .to_string(),
-            ),
-        ))?;
+            ))
+        })?;
 
     let cert_description_layer: CertDescriptionMiddleware<Authorization> = {
         let machine_certs_enabled = api_service.runtime_config.node_auth.mtls_enabled;
@@ -445,8 +446,12 @@ pub(crate) async fn start(
                  accepted as node identity; nodes must present bearer tokens"
             );
         }
-        let layer = CertDescriptionMiddleware::new(extra_cli_certs, spiffe_context)
-            .with_machine_certs_enabled(machine_certs_enabled);
+        let layer = CertDescriptionMiddleware::new(
+            extra_cli_certs,
+            spiffe_context,
+            api_service.instrumentation.clone(),
+        )
+        .with_machine_certs_enabled(machine_certs_enabled);
         // When node-auth is enabled, accept bearer JWTs in addition to mTLS
         // client certs (dual-support during the mTLS→JWT migration). Bearer
         // tokens must only be accepted over TLS — never plaintext — so guard the
@@ -500,6 +505,7 @@ pub(crate) async fn start(
                 auth::CasbinAuthorizer::build_casbin(
                     casbin_policy_file,
                     auth_config.permissive_mode,
+                    api_service.instrumentation.clone(),
                 )
                 .await?,
             );
@@ -515,31 +521,31 @@ pub(crate) async fn start(
         None
     } else {
         Some(AsyncRequireAuthorizationLayer::new(
-            auth::middleware::InternalRBACHandler::new(auth_config.as_ref()),
+            auth::middleware::InternalRBACHandler::new(
+                auth_config.as_ref(),
+                api_service.instrumentation.clone(),
+            ),
         ))
     };
 
     let admission_config = &api_service.runtime_config.api_admission_control;
-    let admission_control =
-        ApiAdmissionControl::from_config(admission_config, &meter, cancel_token.clone(), join_set)?;
+    let admission_control = ApiAdmissionControl::from_config(
+        admission_config,
+        &meter,
+        api_service.instrumentation.clone(),
+        cancel_token.clone(),
+        join_set,
+    )?;
     if admission_control.is_none() {
         tracing::info!("API admission control disabled");
     }
 
-    let grpc_router = axum::Router::new().route_service(
-        ::rpc::service_path!("{*rpc}"),
-        rpc::forge_server::ForgeServer::from_arc(api_service.clone()),
-    );
-    let grpc_router = match admission_control.as_ref() {
-        Some(control) => grpc_router.layer(axum::middleware::from_fn_with_state(
-            Arc::clone(control),
-            enforce_grpc,
-        )),
-        None => grpc_router,
-    };
     let router = axum::Router::new()
         .route("/", axum::routing::get(root_url))
-        .merge(grpc_router)
+        .merge(forge_router(
+            api_service.clone(),
+            admission_control.as_ref(),
+        ))
         .merge(crate::handlers::nic_firmware_artifact::router(
             api_service.database_connection.clone(),
             firmware_artifact_cache,
@@ -566,6 +572,9 @@ pub(crate) async fn start(
     };
 
     let app = tower::ServiceBuilder::new()
+        // Record ingress before authorization and admission, even
+        // when admission is disabled. Neither wait should restart the budget.
+        .layer(grpc_receipt_layer())
         .layer(LogLayer::new(meter.clone()))
         .layer(cert_description_layer)
         .option_layer(internal_rbac_layer)
@@ -583,6 +592,7 @@ pub(crate) async fn start(
     // Refreshed alongside the TLS acceptor below; both read the same client-CA
     // bundle, so they must not drift apart.
     let node_jwt_validator = api_service.node_jwt_validator.clone();
+    let instrumentation = api_service.instrumentation.clone();
 
     join_set
         .build_task()
@@ -591,11 +601,11 @@ pub(crate) async fn start(
             while let Some(incoming_connection) =
                 cancel_token.run_until_cancelled(listener.accept()).await
             {
-                carbide_instrument::emit(TlsConnectionAttempted);
+                instrumentation.emit(TlsConnectionAttempted);
                 let (conn, addr) = match incoming_connection {
                     Ok(incoming) => incoming,
                     Err(e) => {
-                        carbide_instrument::emit(TcpAcceptFailed {
+                        instrumentation.emit(TcpAcceptFailed {
                             reason: ConnectionFailReason::TcpConnectionFailure,
                             error: e.to_string(),
                         });
@@ -614,7 +624,7 @@ pub(crate) async fn start(
                     tls_config.as_ref(),
                     initialize_tls_acceptor || tls_acceptor_created.elapsed() > tls_refresh_after,
                 ) {
-                    carbide_instrument::emit(TlsCertsRefreshed);
+                    instrumentation.emit(TlsCertsRefreshed);
                     initialize_tls_acceptor = false;
                     tls_acceptor_created = Instant::now();
 
@@ -699,6 +709,7 @@ pub(crate) async fn start(
                 // Give the handler a child token of the global one, in case we want to cancel it
                 // independently.
                 let handler_cancel_token = cancel_token.child_token();
+                let connection_instrumentation = instrumentation.clone();
 
                 tokio::task::Builder::new()
                     .name("http conn handler")
@@ -709,7 +720,7 @@ pub(crate) async fn start(
                             {
                                 Ok(conn) => {
                                     let conn = TokioIo::new(conn);
-                                    carbide_instrument::emit(TlsConnectionSucceeded);
+                                    connection_instrumentation.emit(TlsConnectionSucceeded);
 
                                     let (_, session) = conn.inner().get_ref();
                                     let connection_attributes = {
@@ -740,12 +751,12 @@ pub(crate) async fn start(
                                     .await;
                                 }
                                 Err(error) => {
-                                    error.record(addr);
+                                    error.record(&connection_instrumentation, addr);
                                 }
                             }
                         } else {
                             // servicing without tls -- HTTP only
-                            carbide_instrument::emit(TlsConnectionSucceeded);
+                            connection_instrumentation.emit(TlsConnectionSucceeded);
 
                             let conn_attrs_extension_layer =
                                 AddExtensionLayer::new(Arc::new(ConnectionAttributes {
@@ -836,6 +847,26 @@ async fn root_url() -> &'static str {
     ROOT_CONTENTS
 }
 
+fn forge_router(
+    api_service: Arc<Api>,
+    admission_control: Option<&Arc<ApiAdmissionControl>>,
+) -> axum::Router {
+    let grpc_router = axum::Router::new().route_service(
+        ::rpc::service_path!("{*rpc}"),
+        rpc::forge_server::ForgeServer::from_arc(api_service),
+    );
+    let grpc_router = match admission_control {
+        Some(control) => grpc_router.layer(axum::middleware::from_fn_with_state(
+            Arc::clone(control),
+            enforce_grpc,
+        )),
+        None => grpc_router,
+    };
+    grpc_router.layer(tower::util::MapResponseLayer::new(
+        crate::errors::limit_operator_text,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::{Ipv4Addr, SocketAddr};
@@ -851,16 +882,96 @@ mod tests {
     use tokio_rustls::rustls::ServerConfig;
 
     use super::{
-        ApiTlsConfig, ConnectionFailReason, TcpAcceptFailed, TlsAcceptError, TlsCertsRefreshed,
-        accept_tls_connection, get_tls_acceptor,
+        ApiTlsConfig, ConnectionFailReason, Instrumentation, TcpAcceptFailed, TlsAcceptError,
+        TlsCertsRefreshed, accept_tls_connection, get_tls_acceptor,
     };
+
+    /// The generated Forge dispatcher runs on Core's worker stack. Keep both
+    /// router tests on that same stack while SQLx creates their isolated databases.
+    fn run_router_test<F: std::future::Future<Output = ()> + Send + 'static>(
+        name: &'static str,
+        test: fn(sqlx::PgPool) -> F,
+    ) {
+        let args = sqlx::testing::TestArgs::new(name);
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || sqlx_testing::TestFn::run_test(test, args))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn forge_router_preserves_the_status_when_operator_text_does_not_fit() {
+        run_router_test(
+            concat!(
+                module_path!(),
+                "::forge_router_preserves_the_status_when_operator_text_does_not_fit"
+            ),
+            check_operator_text_on_forge_router,
+        );
+    }
+
+    async fn check_operator_text_on_forge_router(pool: sqlx::PgPool) {
+        use ::rpc::forge::GetTenantNicFirmwareConfigRequest;
+        use ::rpc::forge::forge_client::ForgeClient;
+
+        let env = crate::tests::create_test_env(pool).await;
+        let mut client = ForgeClient::new(super::forge_router(env.api.clone(), None));
+        for (organization_id, expect_text) in [("é".repeat(600), true), ("é".repeat(700), false)]
+        {
+            let status = client
+                .get_tenant_nic_firmware_config(GetTenantNicFirmwareConfigRequest {
+                    tenant_organization_id: organization_id.clone(),
+                })
+                .await
+                .unwrap_err();
+            let message = format!("ID {organization_id} is not a valid tenant organization ID");
+            assert_eq!(status.code(), tonic::Code::InvalidArgument);
+            assert_eq!(status.message(), message);
+            assert!(status.metadata().contains_key("nico-error-code"));
+            if expect_text {
+                assert_eq!(
+                    status.metadata().get("nico-error-text-encoding").unwrap(),
+                    "json"
+                );
+                let text = status
+                    .metadata()
+                    .get("nico-error-text")
+                    .unwrap()
+                    .to_str()
+                    .unwrap();
+                assert_eq!(
+                    serde_json::from_str::<String>(text).unwrap(),
+                    format!("argument is invalid: {message}")
+                );
+            } else {
+                assert!(!status.metadata().contains_key("nico-error-text"));
+                assert!(!status.metadata().contains_key("nico-error-text-encoding"));
+            }
+        }
+    }
+
+    #[test]
+    fn force_delete_admission_timeout_preserves_the_commit_boundary() {
+        async fn check(pool: sqlx::PgPool) {
+            crate::tests::check_force_delete_admission_timeout(pool, super::forge_router).await;
+        }
+        run_router_test(
+            concat!(
+                module_path!(),
+                "::force_delete_admission_timeout_preserves_the_commit_boundary"
+            ),
+            check,
+        );
+    }
 
     const FAILURE_METRIC: &str = "carbide_api_tls_connection_fail_total";
     const TLS_CERT_REFRESH_METRIC: &str = "carbide_api_tls_cert_refreshes_total";
 
     struct FailureInput {
         reason: &'static str,
-        emit: fn(),
+        emit: fn(&Instrumentation),
     }
 
     #[derive(Debug, PartialEq)]
@@ -881,26 +992,28 @@ mod tests {
         peer_address: Option<String>,
     }
 
-    fn emit_tcp_accept_failure() {
-        carbide_instrument::emit(TcpAcceptFailed {
+    fn emit_tcp_accept_failure(instrumentation: &Instrumentation) {
+        instrumentation.emit(TcpAcceptFailed {
             reason: ConnectionFailReason::TcpConnectionFailure,
             error: "accept failed".to_string(),
         });
     }
 
-    fn emit_tls_connection_failure() {
+    fn emit_tls_connection_failure(instrumentation: &Instrumentation) {
         TlsAcceptError::Handshake(std::io::Error::other("handshake failed")).record(
+            instrumentation,
             "192.0.2.10:443"
                 .parse::<SocketAddr>()
                 .expect("test peer address is valid"),
         );
     }
 
-    fn emit_tls_handshake_timeout() {
+    fn emit_tls_handshake_timeout(instrumentation: &Instrumentation) {
         TlsAcceptError::Timeout {
             timeout: Duration::from_secs(10),
         }
         .record(
+            instrumentation,
             "192.0.2.11:443"
                 .parse::<SocketAddr>()
                 .expect("test peer address is valid"),
@@ -908,8 +1021,10 @@ mod tests {
     }
 
     fn observe_failure(input: FailureInput) -> FailureObservation {
-        let metrics = MetricsCapture::start();
-        let logs = capture_logs(input.emit)
+        let test_meter = carbide_utils::test_support::test_meter::TestMeter::default();
+        let instrumentation = Instrumentation::new(test_meter.meter());
+        let metrics = MetricsCapture::for_registry(test_meter.registry());
+        let logs = capture_logs(|| (input.emit)(&instrumentation))
             .into_iter()
             .map(|log| {
                 let event_name = log.field("event_name").map(str::to_owned);
@@ -1057,7 +1172,7 @@ mod tests {
                 },
             ],
             |admin_ca| {
-                let _ = std::fs::remove_file(&config.admin_root_cafile_path);
+                std::fs::remove_file(&config.admin_root_cafile_path).ok();
                 let contents = match admin_ca {
                     AdminCa::Valid => Some(ca_pem()),
                     AdminCa::Missing => None,
@@ -1164,8 +1279,10 @@ mod tests {
     /// record operators use to see when the listener triggers a reload.
     #[test]
     fn tls_cert_refresh_emits_its_metric_and_info_log() {
-        let metrics = MetricsCapture::start();
-        let logs = capture_logs(|| carbide_instrument::emit(TlsCertsRefreshed));
+        let test_meter = carbide_utils::test_support::test_meter::TestMeter::default();
+        let instrumentation = Instrumentation::new(test_meter.meter());
+        let metrics = MetricsCapture::for_registry(test_meter.registry());
+        let logs = capture_logs(|| instrumentation.emit(TlsCertsRefreshed));
 
         assert_eq!(metrics.counter_delta(TLS_CERT_REFRESH_METRIC, &[]), 1.0);
         let [log] = logs.as_slice() else {

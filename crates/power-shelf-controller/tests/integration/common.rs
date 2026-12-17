@@ -36,7 +36,7 @@ use component_manager::compute_tray_manager::Backend as ComputeBackend;
 use component_manager::config::ComponentManagerConfig;
 use component_manager::nv_switch_manager::Backend as NvSwitchBackend;
 use component_manager::power_shelf_manager::Backend as PowerShelfBackend;
-use db::power_shelf as db_power_shelf;
+use db::{TransactionVending as _, power_shelf as db_power_shelf};
 use mac_address::MacAddress;
 use model::allocation_type::AllocationType;
 use model::power_shelf::{PowerShelf, PowerShelfControllerState};
@@ -45,7 +45,9 @@ use model::test_support::rms_rack_profiles;
 use sqlx::{PgConnection, PgPool};
 use state_controller::controller::StateController;
 use state_controller::db_write_batch::DbWriteBatch;
-use state_controller::state_handler::{StateHandler, StateHandlerContext, StateHandlerOutcome};
+use state_controller::state_handler::{
+    StateHandler, StateHandlerContext, StateHandlerError, StateHandlerOutcome,
+};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
@@ -92,6 +94,8 @@ impl ControllerEnv {
             None,
             Some(pool.clone()),
             None,
+            None,
+            carbide_instrument::Instrumentation::noop(),
         )
         .await
         .expect("test component manager should build");
@@ -115,18 +119,22 @@ impl ControllerEnv {
             .build()
             .await;
         let controller = StateController::builder()
-            .database(pool.clone(), harness.api().work_lock_manager_handle())
+            .database(
+                pool.clone(),
+                harness.api().work_lock_manager_handle(),
+                harness.api().instrumentation(),
+            )
             .meter("carbide_power_shelves", harness.test_meter.meter())
             .processor_id(uuid::Uuid::new_v4().to_string())
             .services(
                 PowerShelfStateHandlerServices {
+                    instrumentation: harness.api().instrumentation().clone(),
                     db_pool: pool.clone(),
                     component_manager: Some(component_manager),
                     credential_manager: credential_manager.clone(),
                     per_object_metrics_registry: per_object_metrics_registry.clone(),
                     rack_firmware_reprovisioning_enabled: false,
-                    redfish_client_pool: redfish_sim.clone(),
-                    bmc_credential_ops: redfish_sim.clone(),
+                    bmc_connector: bmc_backend::BmcConnector::Libredfish(redfish_sim.clone()),
                     bmc_rotation_gate: carbide_credential_rotation::RotationGate::new_for_family(
                         db::credential_rotation::CredentialRotationType::Bmc,
                     ),
@@ -163,6 +171,9 @@ pub(super) fn services_without_component_manager(
     // the same instance behind both handles.
     let redfish_sim: Arc<RedfishSim> = Arc::new(RedfishSim::default());
     PowerShelfStateHandlerServices {
+        instrumentation: carbide_instrument::Instrumentation::from_meter_provider(
+            &opentelemetry::metrics::noop::NoopMeterProvider::new(),
+        ),
         db_pool: pool.clone(),
         component_manager: None,
         credential_manager: Arc::new(TestCredentialManager::default()),
@@ -171,8 +182,7 @@ pub(super) fn services_without_component_manager(
             Duration::from_secs(60),
         ),
         rack_firmware_reprovisioning_enabled,
-        redfish_client_pool: redfish_sim.clone(),
-        bmc_credential_ops: redfish_sim,
+        bmc_connector: bmc_backend::BmcConnector::Libredfish(redfish_sim),
         bmc_rotation_gate: carbide_credential_rotation::RotationGate::new_for_family(
             db::credential_rotation::CredentialRotationType::Bmc,
         ),
@@ -186,7 +196,7 @@ pub(super) async fn seed_pmc_endpoint(
     pool: &PgPool,
     power_shelf_id: PowerShelfId,
 ) -> Result<MacAddress, Box<dyn std::error::Error>> {
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
 
     let segment_id: NetworkSegmentId = sqlx::query_scalar(
         "INSERT INTO network_segments (name, version, network_segment_type)
@@ -224,8 +234,7 @@ pub(super) async fn seed_pmc_endpoint(
 }
 
 pub(super) async fn load_power_shelf(pool: &PgPool, id: &PowerShelfId) -> PowerShelf {
-    let mut conn = pool.acquire().await.unwrap();
-    db_power_shelf::find_by_id(conn.as_mut(), id)
+    db_power_shelf::find_by_id(pool, id)
         .await
         .unwrap()
         .expect("power shelf should exist")
@@ -235,10 +244,21 @@ pub(super) async fn run_handler(
     services: &mut PowerShelfStateHandlerServices,
     state: &mut PowerShelf,
 ) -> StateHandlerOutcome<PowerShelfControllerState> {
+    try_run_handler(services, state)
+        .await
+        .expect("state handler should not return an error result")
+}
+
+pub(super) async fn try_run_handler(
+    services: &mut PowerShelfStateHandlerServices,
+    state: &mut PowerShelf,
+) -> Result<StateHandlerOutcome<PowerShelfControllerState>, StateHandlerError> {
     let handler = PowerShelfStateHandler::default();
     let mut metrics = PowerShelfMetrics::default();
     let mut writes = DbWriteBatch::default();
     let mut ctx = StateHandlerContext::<PowerShelfStateHandlerContextObjects> {
+        deadline: tokio::time::Instant::now()
+            + state_controller::config::IterationConfig::default().max_object_handling_time,
         services,
         metrics: &mut metrics,
         pending_db_writes: &mut writes,
@@ -248,7 +268,6 @@ pub(super) async fn run_handler(
     handler
         .handle_object_state(&power_shelf_id, state, &controller_state, &mut ctx)
         .await
-        .expect("state handler should not return an error result")
 }
 
 pub(super) fn extract_transition(

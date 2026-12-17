@@ -4,6 +4,7 @@
 package tenant
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -15,6 +16,8 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/google/uuid"
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/uptrace/bun/extra/bundebug"
@@ -94,6 +97,7 @@ func TestManageTenant_UpdateTenantsInDB(t *testing.T) {
 	st := cwu.TestBuildSite(t, dbSession, ip, "test-site", cdbm.SiteStatusRegistered, nil, ipu)
 	st2 := cwu.TestBuildSite(t, dbSession, ip, "test-site-2", cdbm.SiteStatusRegistered, nil, ipu)
 	st3 := cwu.TestBuildSite(t, dbSession, ip, "test-site-3", cdbm.SiteStatusRegistered, nil, ipu)
+	st4 := cwu.TestBuildSite(t, dbSession, ip, "test-site-4", cdbm.SiteStatusRegistered, nil, ipu)
 
 	// Build Tenant inventory that is paginated
 	// Generate data for 34 Tenants reported from Site Agent while Cloud has 38 Tenants
@@ -117,6 +121,7 @@ func TestManageTenant_UpdateTenantsInDB(t *testing.T) {
 	for i := 0; i < 34; i++ {
 		ctrlTenant := &corev1.Tenant{
 			OrganizationId: pagedTenants[i].Org,
+			Version:        "V7-T1761856992374052",
 			Metadata: &corev1.Metadata{
 				Name: pagedTenants[i].Name,
 			},
@@ -131,6 +136,10 @@ func TestManageTenant_UpdateTenantsInDB(t *testing.T) {
 		}
 		pagedCtrlTenants = append(pagedCtrlTenants, ctrlTenant)
 	}
+
+	removedTenantSite := cwu.TestBuildTenantSiteAssociation(t, dbSession, pagedTenants[1].Org, pagedTenants[1].ID, st4.ID, ipu.ID)
+	err := cdbm.NewTenantSiteDAO(dbSession).Delete(ctx, nil, removedTenantSite.ID)
+	assert.NoError(t, err)
 
 	tenantsToCreate := pagedTenants[34:38]
 	cwu.TestBuildTenantSiteAssociation(t, dbSession, pagedTenants[0].Org, pagedTenants[0].ID, st2.ID, ipu.ID)
@@ -152,6 +161,8 @@ func TestManageTenant_UpdateTenantsInDB(t *testing.T) {
 	mtc2 := &tmocks.Client{}
 	mtc2.Mock.On("ExecuteWorkflow", context.Background(), mock.AnythingOfType("internal.StartWorkflowOptions"), "UpdateTenant", mock.Anything).Return(wrun, nil)
 
+	mtcNoAssociation := &tmocks.Client{}
+
 	type fields struct {
 		dbSession        *cdb.Session
 		siteClientPool   *sc.ClientPool
@@ -166,12 +177,16 @@ func TestManageTenant_UpdateTenantsInDB(t *testing.T) {
 	}
 
 	tests := []struct {
-		name            string
-		fields          fields
-		args            args
-		tenantsToCreate []*cdbm.Tenant
-		tenantsToUpdate []*cdbm.Tenant
-		wantErr         bool
+		name             string
+		fields           fields
+		args             args
+		tenantsToCreate  []*cdbm.Tenant
+		tenantsToUpdate  []*cdbm.Tenant
+		wantErr          bool
+		wantLogMessage   string
+		wantLogLevel     string
+		absentLogMessage string
+		wantNoWorkflow   bool
 	}{
 		{
 			name: "test Tenant inventory processing error, non-existent Site",
@@ -189,6 +204,82 @@ func TestManageTenant_UpdateTenantsInDB(t *testing.T) {
 				},
 			},
 			wantErr: true,
+		},
+		{
+			name: "test Tenant inventory processing, Tenant without active Site association",
+			fields: fields{
+				dbSession:        dbSession,
+				siteClientPool:   tSiteClientPool,
+				clientPoolClient: mtcNoAssociation,
+				env:              env,
+			},
+			args: args{
+				ctx:    ctx,
+				siteID: st4.ID,
+				vpcInventory: &corev1.TenantInventory{
+					Tenants:         []*corev1.Tenant{pagedCtrlTenants[1]},
+					Timestamp:       timestamppb.Now(),
+					InventoryStatus: corev1.InventoryStatus_INVENTORY_STATUS_SUCCESS,
+				},
+			},
+			wantLogMessage:   "skipping Tenant inventory entry because Tenant is not associated with Site",
+			wantLogLevel:     "debug",
+			absentLogMessage: "Tenant does not have a record in DB",
+			wantNoWorkflow:   true,
+		},
+		{
+			name: "test Tenant inventory processing, Tenant without a record in DB",
+			fields: fields{
+				dbSession:        dbSession,
+				siteClientPool:   tSiteClientPool,
+				clientPoolClient: mtcNoAssociation,
+				env:              env,
+			},
+			args: args{
+				ctx:    ctx,
+				siteID: st4.ID,
+				vpcInventory: &corev1.TenantInventory{
+					Tenants:         []*corev1.Tenant{{OrganizationId: "test-org-without-tenant"}},
+					Timestamp:       timestamppb.Now(),
+					InventoryStatus: corev1.InventoryStatus_INVENTORY_STATUS_SUCCESS,
+				},
+			},
+			wantLogMessage:   "Tenant does not have a record in DB, possibly created directly on Site",
+			wantLogLevel:     "warn",
+			absentLogMessage: "Tenant is not associated with Site",
+			wantNoWorkflow:   true,
+		},
+		{
+			name: "test Tenant inventory processing, out-of-sync Tenant without a version",
+			fields: fields{
+				dbSession:        dbSession,
+				siteClientPool:   tSiteClientPool,
+				clientPoolClient: &tmocks.Client{},
+				env:              env,
+			},
+			args: args{
+				ctx:    ctx,
+				siteID: st.ID,
+				vpcInventory: &corev1.TenantInventory{
+					Tenants: []*corev1.Tenant{{
+						OrganizationId: pagedTenants[0].Org,
+						Metadata:       &corev1.Metadata{},
+					}},
+					Timestamp:       timestamppb.Now(),
+					InventoryStatus: corev1.InventoryStatus_INVENTORY_STATUS_SUCCESS,
+					InventoryPage: &corev1.InventoryPage{
+						CurrentPage: 1,
+						TotalPages:  2,
+						PageSize:    20,
+						TotalItems:  38,
+						ItemIds:     []string{pagedTenants[0].Org},
+					},
+				},
+			},
+			wantLogMessage:   "skipping Tenant update because Site did not report a Tenant version",
+			wantLogLevel:     "warn",
+			absentLogMessage: "workflow to update Tenant",
+			wantNoWorkflow:   true,
 		},
 		{
 			name:            "test paged Tenant inventory processing, empty inventory",
@@ -278,8 +369,32 @@ func TestManageTenant_UpdateTenantsInDB(t *testing.T) {
 
 			mv.siteClientPool.IDClientMap[tt.args.siteID.String()] = tt.fields.clientPoolClient
 
+			var logOutput bytes.Buffer
+			if tt.wantLogMessage != "" {
+				originalLogger := log.Logger
+				originalLevel := zerolog.GlobalLevel()
+				log.Logger = zerolog.New(&logOutput).Level(zerolog.DebugLevel)
+				// config.NewConfig sets the global level from config.yaml,
+				// which would otherwise filter the debug message.
+				zerolog.SetGlobalLevel(zerolog.DebugLevel)
+				t.Cleanup(func() {
+					log.Logger = originalLogger
+					zerolog.SetGlobalLevel(originalLevel)
+				})
+			}
+
+			workflowCallCount := len(tt.fields.clientPoolClient.Calls)
 			err := mv.UpdateTenantsInDB(tt.args.ctx, tt.args.siteID, tt.args.vpcInventory)
 			assert.Equal(t, tt.wantErr, err != nil)
+
+			if tt.wantLogMessage != "" {
+				assert.Contains(t, logOutput.String(), `"level":"`+tt.wantLogLevel+`"`)
+				assert.Contains(t, logOutput.String(), tt.wantLogMessage)
+				assert.NotContains(t, logOutput.String(), tt.absentLogMessage)
+			}
+			if tt.wantNoWorkflow {
+				assert.Len(t, tt.fields.clientPoolClient.Calls, workflowCallCount)
+			}
 
 			if tt.wantErr {
 				return
@@ -302,6 +417,7 @@ func TestManageTenant_UpdateTenantsInDB(t *testing.T) {
 					scReq := scCall.Arguments[3].(*corev1.UpdateTenantRequest)
 					if scReq.OrganizationId == tenant.Org {
 						found = true
+						assert.Equal(t, "V7-T1761856992374052", scReq.GetIfVersionMatch())
 					}
 				}
 				assert.True(t, found, fmt.Sprintf("UpdateTenant workflow was not triggered for Tenant %v", tenant.Org))

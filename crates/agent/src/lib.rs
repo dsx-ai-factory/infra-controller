@@ -23,17 +23,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ::rpc::DiscoveryInfo;
-use ::rpc::forge_tls_client::ForgeClientConfig;
+use ::rpc::carbide_tls_client::CarbideClientConfig;
 use ::rpc::machine_discovery::{DmiData, DpuData};
 use carbide_host_support::agent_config::AgentConfig;
 use carbide_host_support::hardware_enumeration::{
     enumerate_and_save_hardware, enumerate_hardware, load_hardware_from_cache,
 };
 use carbide_host_support::registration::register_machine;
+use carbide_tls::client_config::ClientCert;
 use carbide_utils::arch::CpuArchitecture;
 pub use command_line::{AgentCommand, AgentPlatformType, Options, RunOptions, WriteTarget};
 use eyre::WrapErr;
-use forge_tls::client_config::ClientCert;
 use futures_util::TryStreamExt;
 use mac_address::MacAddress;
 use network_monitor::{NetworkPingerType, Ping};
@@ -79,6 +79,8 @@ pub mod network_monitor;
 pub mod nvue; // pub so that integration tests can read nvue::PATH
 mod ovs;
 mod periodic_config_fetcher;
+mod runtime;
+mod service_network;
 mod supplemental_config;
 mod sysfs;
 #[cfg(test)]
@@ -249,6 +251,67 @@ fn contains_unsupported_pem_begin_marker(contents: &[u8]) -> bool {
     false
 }
 
+/// Atomically replaces the host IPAM executable so CNI never runs a partially copied binary.
+///
+/// # Arguments
+/// * `source` - Executable packaged in the agent image; a failed read preserves the installed copy.
+/// * `directory` - Mounted host CNI directory where the fixed executable name is installed.
+fn install_service_vpc_ipam(source: &Path, directory: &Path) -> eyre::Result<()> {
+    // Copy into the destination filesystem so rename can replace the executable atomically.
+    let mut executable = std::fs::File::open(source)
+        .wrap_err_with(|| format!("opening service-VPC IPAM executable {}", source.display()))?;
+    let mut temporary = tempfile::NamedTempFile::new_in(directory).wrap_err_with(|| {
+        format!(
+            "creating temporary service-VPC IPAM executable in {}",
+            directory.display()
+        )
+    })?;
+    std::io::copy(&mut executable, &mut temporary).wrap_err_with(|| {
+        format!(
+            "copying service-VPC IPAM executable {} into {}",
+            source.display(),
+            directory.display()
+        )
+    })?;
+    temporary
+        .as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o755))
+        .wrap_err_with(|| {
+            format!(
+                "setting service-VPC IPAM executable permissions in {}",
+                directory.display()
+            )
+        })?;
+    temporary.as_file().sync_all().wrap_err_with(|| {
+        format!(
+            "syncing temporary service-VPC IPAM executable in {}",
+            directory.display()
+        )
+    })?;
+
+    // Retain the installed executable through drain and DEL; Core owns address reclamation.
+    // Close the writable file before rename to prevent ETXTBSY during concurrent CNI execution.
+    temporary
+        .into_temp_path()
+        .persist(directory.join("nico-service-vpc-ipam"))
+        .map_err(|error| error.error)
+        .wrap_err_with(|| {
+            format!(
+                "installing service-VPC IPAM executable in {}",
+                directory.display()
+            )
+        })?;
+    std::fs::File::open(directory)
+        .and_then(|directory| directory.sync_all())
+        .wrap_err_with(|| {
+            format!(
+                "syncing service-VPC IPAM directory {} after executable publication",
+                directory.display()
+            )
+        })?;
+    Ok(())
+}
+
 fn install_bootstrap_ca(contents: &[u8], output_path: &Path) -> eyre::Result<()> {
     // Validate before creating a temporary file so a bad source cannot disturb
     // the last known-good trust anchor.
@@ -395,10 +458,12 @@ pub async fn start(cmdline: command_line::Options) -> eyre::Result<()> {
         None => (AgentConfig::default(), "default".to_string()),
         // development overrides
         Some(config_path) => (
-            AgentConfig::load_from(&config_path).wrap_err(format!(
-                "error loading agent configuration from {}",
-                config_path.display()
-            ))?,
+            AgentConfig::load_from(&config_path).wrap_err_with(|| {
+                format!(
+                    "error loading agent configuration from {}",
+                    config_path.display()
+                )
+            })?,
             config_path.display().to_string(),
         ),
     };
@@ -413,8 +478,7 @@ pub async fn start(cmdline: command_line::Options) -> eyre::Result<()> {
     }
 
     // Published once here so it exists before anything else starts, then kept
-    // current by `main_loop::run_single_iteration`, which reconciles it beside
-    // certificate renewal.
+    // current by the DPU service loop alongside certificate renewal.
     republish_bootstrap_ca_if_changed(&agent.forge_system.root_ca);
 
     // Node-auth (#355): the agent is the only process on the DPU that holds
@@ -425,8 +489,8 @@ pub async fn start(cmdline: command_line::Options) -> eyre::Result<()> {
         agent.forge_system.client_cert.clone(),
         agent.forge_system.client_key.clone(),
     );
-    let forge_client_config = Arc::new(
-        ForgeClientConfig::new(
+    let carbide_client_config = Arc::new(
+        CarbideClientConfig::new(
             agent.forge_system.root_ca.clone(),
             Some(ClientCert {
                 cert_path: agent.forge_system.client_cert.clone(),
@@ -448,12 +512,18 @@ pub async fn start(cmdline: command_line::Options) -> eyre::Result<()> {
                 tracing::warn!("Upgrades disabled. Dev only");
             }
 
+            // Share accepted responses so IPAM cannot retain a withdrawn endpoint reservation.
+            let network_config = Arc::new(arc_swap::ArcSwapOption::default());
             let local_api = {
+                let network_config = network_config.clone();
                 let minter = node_jwt_minter.clone();
                 let socket_path = agent.forge_system.local_api_socket.clone();
                 async move {
                     loop {
-                        if let Err(error) = local_api::serve(minter.clone(), &socket_path).await {
+                        if let Err(error) =
+                            local_api::serve(minter.clone(), &socket_path, network_config.clone())
+                                .await
+                        {
                             tracing::warn!(target: "node_auth", %error, "node-auth: agent local API server failed; retrying");
                         }
                         tokio::time::sleep(std::time::Duration::from_secs(10)).await;
@@ -479,9 +549,10 @@ pub async fn start(cmdline: command_line::Options) -> eyre::Result<()> {
                 result = main_loop::setup_and_run(
                     machine_id,
                     factory_mac_address,
-                    forge_client_config,
+                    carbide_client_config,
                     agent,
                     *options,
+                    network_config,
                 ) => result.wrap_err("main_loop error exit"),
                 () = local_api => unreachable!("the agent local API retry loop cannot finish"),
             };
@@ -511,6 +582,18 @@ pub async fn start(cmdline: command_line::Options) -> eyre::Result<()> {
         // Init-container entry point: provision the CA + snapshot hardware to the shared volume.
         // Output path is fixed (HW_CACHE_PATH) so the main container can always find it.
         Some(AgentCommand::InitContainer(options)) => {
+            // Publish the executable before the main agent starts serving reservations.
+            if let Some(directory) = options.service_vpc_cni_bin_dir.clone() {
+                // Keep copying and fsync on a blocking thread while preserving init-container ordering.
+                tokio::task::spawn_blocking(move || {
+                    install_service_vpc_ipam(
+                        Path::new("/usr/bin/nico-service-vpc-ipam"),
+                        &directory,
+                    )
+                })
+                .await
+                .wrap_err("joining service-VPC IPAM installation task")??;
+            }
             provision_bootstrap_ca(&options, &agent.forge_system.root_ca).await?;
             enumerate_and_save_hardware().await?;
             util::save_host_nameservers()?;
@@ -567,7 +650,7 @@ pub async fn start(cmdline: command_line::Options) -> eyre::Result<()> {
                 network_monitor::NetworkMonitor::new(machine_id, None, pinger);
 
             network_monitor
-                .run_onetime(&agent.forge_system.api_server, &forge_client_config)
+                .run_onetime(&agent.forge_system.api_server, &carbide_client_config)
                 .await;
         }
 
@@ -596,20 +679,24 @@ pub async fn start(cmdline: command_line::Options) -> eyre::Result<()> {
             let forge_api_server = agent.forge_system.api_server.clone();
             let periodic_config_fetcher = periodic_config_fetcher::PeriodicConfigFetcher::new(
                 periodic_config_fetcher::PeriodicConfigFetcherConfig {
+                    network_config: Arc::default(),
                     config_fetch_interval: Duration::from_secs(
                         agent.period.network_config_fetch_secs,
                     ),
                     machine_id,
-                    forge_api: forge_api_server.clone(),
-                    forge_client_config: Arc::clone(&forge_client_config),
+                    source: Arc::new(periodic_config_fetcher::LinuxConfigSource {
+                        forge_api: forge_api_server.clone(),
+                        carbide_client_config: Arc::clone(&carbide_client_config),
+                    }),
                 },
+                crate::instrumentation::get_event_instrumentation(),
             )
             .await;
 
             let host_machine_id = match get_host_machine_id_retry(
                 &agent,
                 &periodic_config_fetcher,
-                Arc::clone(&forge_client_config),
+                Arc::clone(&carbide_client_config),
                 &forge_api_server,
             )
             .await
@@ -648,7 +735,7 @@ pub async fn start(cmdline: command_line::Options) -> eyre::Result<()> {
             // --dhcp-servers 10.217.126.2  # comma separated list
             // --l3-domain 4096,10.0.0.1,svi  # repeat for multiple
             // --ct-external-access 4096  # comma separated list
-            // --ct-port-config '{"interface_name": "if1", "vlan": 123, "vni": 456, "gateway_cidr": "10.0.0.100/32"}' # repeated for multiple
+            // --ct-port-config '{"interface_name": "if1", "vlan": 123, "vni": 456, "gateway_cidrs": ["10.0.0.100/32"]}' # repeated for multiple
             // --hbn_version 1.5.0-doca2.2.0
             WriteTarget::Nvue(opts) => {
                 let mut port_configs = Vec::with_capacity(opts.ct_port_config.len());
@@ -907,7 +994,9 @@ async fn register(
                 e
             )
         })?,
-        None => eyre::bail!("missing DPU info, should be impossible"),
+        None => {
+            eyre::bail!("missing DPU info, should be impossible");
+        }
     };
 
     let (registration_data, ..) = register_machine(
@@ -959,14 +1048,14 @@ fn fake_dpu_discovery_info() -> DiscoveryInfo {
 }
 
 pub fn pretty_cmd(c: &Command) -> String {
-    format!(
-        "{} {}",
-        c.get_program().to_string_lossy(),
-        c.get_args()
-            .map(|x| x.to_string_lossy())
-            .collect::<Vec<std::borrow::Cow<'_, str>>>()
-            .join(" ")
-    )
+    let mut output = format!("{} ", c.get_program().to_string_lossy());
+    for (index, argument) in c.get_args().enumerate() {
+        if index != 0 {
+            output.push(' ');
+        }
+        output.push_str(&argument.to_string_lossy());
+    }
+    output
 }
 
 // fill_fake_dpu_info will take a pre-populated DiscoveryInfo

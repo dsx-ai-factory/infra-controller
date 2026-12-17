@@ -5,8 +5,15 @@
 # build context, so other builds download every module from the proxy.
 FROM scratch AS gomodcache
 
+FROM nvcr.io/nvidia/distroless/go:v4.2.5@sha256:ac671abf62b809027a55338d70f93306c270f08840595165dcaf1a4255cda150 AS runtime
+
+FROM --platform=$BUILDPLATFORM golang:1.27.5@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb AS ca-bundle
+COPY --from=runtime /etc/ssl/certs/ca-certificates.crt /ca-certificates.crt
+RUN --mount=type=bind,source=docker/production/distrusted-roots.sh,target=/distrusted-roots.sh \
+    sh /distrusted-roots.sh /ca-certificates.crt
+
 # Build stage
-FROM --platform=$BUILDPLATFORM golang:1.27.3@sha256:f20d83a83e18dbd2a4714b8ffd4b30b287b6243962dd75608e86abcc63ba4efc AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27.5@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb AS builder
 
 # Docker automatically provides these args during multi-platform builds
 ARG TARGETOS=linux
@@ -52,7 +59,8 @@ RUN VERSION=${VERSION} && \
         ./cmd/migrations
 
 # Final stage
-FROM nvcr.io/nvidia/distroless/go:v4.0.8 AS final
+FROM runtime AS final
+COPY --from=ca-bundle /ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 
 WORKDIR /app
 

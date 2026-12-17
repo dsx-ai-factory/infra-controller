@@ -10,13 +10,13 @@ for a host
 ## SYNOPSIS
 
 ```text
-nico-admin-cli mlx info identities [--extended]
-[--sort-by] [-h|--help] <MACHINE_ID>
+nico-admin-cli mlx info identities [-h|--help]
+<MACHINE_ID>
 ```
 
 ## DESCRIPTION
 
-Show NIC identity evidence from the hosts stored Scout observation and
+Show NIC identity evidence from the host's stored Scout observation and
 current managed-DPU associations. Does not contact Scout.
 
 The observed device fields do not establish physical-card identity or
@@ -30,27 +30,9 @@ devices were reported.
 
 ## OPTIONS
 
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
-
 `-h, --help`
 
-Print help (see a summary with -h)
+Print help (see a summary with '-h')
 
 `<MACHINE_ID>`
 

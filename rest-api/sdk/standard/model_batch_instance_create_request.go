@@ -31,7 +31,7 @@ type BatchInstanceCreateRequest struct {
 	// Description applied to all instances in the batch, optional
 	Description NullableString `json:"description,omitempty"`
 	// ID of the Tenant creating the Instances
-	TenantId string `json:"tenantId"`
+	TenantId *string `json:"tenantId,omitempty"`
 	// ID of the Instance Type to use for all Instances in the batch
 	InstanceTypeId string `json:"instanceTypeId"`
 	// Optional exact-match selector applied to Machine labels during placement. Property names are arbitrary Machine label keys rather than predefined selector fields. Every supplied key/value pair must match (AND semantics). An omitted or empty object does not restrict placement. The selector constrains placement only; it is not persisted on the created Instances.  A non-empty object requires the Tenant to have effective `targetedInstanceCreation` capability for the selected Site; otherwise the request is rejected with 403. Selection occurs before topology optimization. When `topologyOptimized` is true, all selected Machines must both match the selector and belong to the same NVLink domain. If too few matching Machines are available, the request is rejected with 409.
@@ -42,19 +42,21 @@ type BatchInstanceCreateRequest struct {
 	SecondaryVpcIds []string `json:"secondaryVpcIds,omitempty"`
 	// User data applied to all instances. Can only be specified if allowOverride is set to true in Operating System. Limited to 32768 bytes (32 KiB), measured on the effective value NICo stores rather than the text submitted. Operating System defaults are inherited first, and when phone-home is configured the document is re-serialized with a `phone_home` block added. Re-serialization normalizes indentation and can grow the document, so a request just under the limit may still be rejected.
 	UserData NullableString `json:"userData,omitempty"`
-	// Must be specified if iPXE Script field is empty
+	// Must be specified if iPXE Script field is empty, unless `dhcpOptionSetId` is specified
 	OperatingSystemId NullableString `json:"operatingSystemId,omitempty"`
 	// Power profile to apply to every Instance in the batch. A non-empty value requires the Site's `dpsPowerManagement` capability to be `true`.
 	PowerProfile NullableString `json:"powerProfile,omitempty"`
 	// ID of a Network Security Group to attach to all Instances. This Instance-level policy takes precedence over VPC-level policy on every Interface.
 	NetworkSecurityGroupId NullableString `json:"networkSecurityGroupId,omitempty"`
-	// Override iPXE script specified in OS, must be specified if Operating System is not specified
+	// Override iPXE script specified in OS, must be specified if Operating System is not specified, unless `dhcpOptionSetId` is specified
 	IpxeScript NullableString `json:"ipxeScript,omitempty"`
+	// ID of a DHCP Option Set whose boot URL the Instances boot from on every boot. It must belong to the Tenant on the Instances' Site and have a boot URL. Cannot be specified with `operatingSystemId` or `ipxeScript`. `alwaysBootWithCustomIpxe` defaults to true and cannot be false.
+	DhcpOptionSetId NullableString `json:"dhcpOptionSetId,omitempty"`
 	// When set to true, the iPXE script specified by OS or overridden here will always be run when rebooting the Instances. OS must be of iPXE type.
 	AlwaysBootWithCustomIpxe *bool `json:"alwaysBootWithCustomIpxe,omitempty"`
 	// When set to true, the Instances will be enabled with the Phone Home service.
 	PhoneHomeEnabled *bool `json:"phoneHomeEnabled,omitempty"`
-	// Key-value objects to be applied to all instances (shared across all instances)
+	// Labels applied to every Instance in the batch. Omitting `labels` or sending `null` or an empty object creates the Instances without labels.
 	Labels map[string]string `json:"labels,omitempty"`
 	// Interface configuration shared across all Instances. At least one interface must be specified unless `autoNetwork` is true. Interfaces must all be Subnet-backed or all be VPC-backed; VPC-backed interfaces may use an explicit `vpcPrefixId` or ask the Controller to select a prefix using `vpcId` and `ipFamilies`. A non-primary VPC-backed Interface may select a same-Site Ready FNN VPC or VPC Prefix owned by another Tenant only with effective `crossTenantInterfaceCreation`; cross-Tenant Subnets are never supported. Each batch member is resolved independently and may use a different prefix. The primary physical Interface must select the primary VPC. Only one network can be attached over a physical interface. Interface `ipAddress` is not supported for batch instance creation requests. Mutually exclusive with `autoNetwork`: when `autoNetwork` is true this list MUST be empty.
 	Interfaces []InterfaceCreateRequest `json:"interfaces,omitempty"`
@@ -80,11 +82,10 @@ type _BatchInstanceCreateRequest BatchInstanceCreateRequest
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewBatchInstanceCreateRequest(namePrefix string, count int32, tenantId string, instanceTypeId string, vpcId string) *BatchInstanceCreateRequest {
+func NewBatchInstanceCreateRequest(namePrefix string, count int32, instanceTypeId string, vpcId string) *BatchInstanceCreateRequest {
 	this := BatchInstanceCreateRequest{}
 	this.NamePrefix = namePrefix
 	this.Count = count
-	this.TenantId = tenantId
 	this.InstanceTypeId = instanceTypeId
 	this.VpcId = vpcId
 	var topologyOptimized bool = true
@@ -193,28 +194,36 @@ func (o *BatchInstanceCreateRequest) UnsetDescription() {
 	o.Description.Unset()
 }
 
-// GetTenantId returns the TenantId field value
+// GetTenantId returns the TenantId field value if set, zero value otherwise.
 func (o *BatchInstanceCreateRequest) GetTenantId() string {
-	if o == nil {
+	if o == nil || IsNil(o.TenantId) {
 		var ret string
 		return ret
 	}
-
-	return o.TenantId
+	return *o.TenantId
 }
 
-// GetTenantIdOk returns a tuple with the TenantId field value
+// GetTenantIdOk returns a tuple with the TenantId field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 func (o *BatchInstanceCreateRequest) GetTenantIdOk() (*string, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.TenantId) {
 		return nil, false
 	}
-	return &o.TenantId, true
+	return o.TenantId, true
 }
 
-// SetTenantId sets field value
+// HasTenantId returns a boolean if a field has been set.
+func (o *BatchInstanceCreateRequest) HasTenantId() bool {
+	if o != nil && !IsNil(o.TenantId) {
+		return true
+	}
+
+	return false
+}
+
+// SetTenantId gets a reference to the given string and assigns it to the TenantId field.
 func (o *BatchInstanceCreateRequest) SetTenantId(v string) {
-	o.TenantId = v
+	o.TenantId = &v
 }
 
 // GetInstanceTypeId returns the InstanceTypeId field value
@@ -544,6 +553,49 @@ func (o *BatchInstanceCreateRequest) UnsetIpxeScript() {
 	o.IpxeScript.Unset()
 }
 
+// GetDhcpOptionSetId returns the DhcpOptionSetId field value if set, zero value otherwise (both if not set or set to explicit null).
+func (o *BatchInstanceCreateRequest) GetDhcpOptionSetId() string {
+	if o == nil || IsNil(o.DhcpOptionSetId.Get()) {
+		var ret string
+		return ret
+	}
+	return *o.DhcpOptionSetId.Get()
+}
+
+// GetDhcpOptionSetIdOk returns a tuple with the DhcpOptionSetId field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
+func (o *BatchInstanceCreateRequest) GetDhcpOptionSetIdOk() (*string, bool) {
+	if o == nil {
+		return nil, false
+	}
+	return o.DhcpOptionSetId.Get(), o.DhcpOptionSetId.IsSet()
+}
+
+// HasDhcpOptionSetId returns a boolean if a field has been set.
+func (o *BatchInstanceCreateRequest) HasDhcpOptionSetId() bool {
+	if o != nil && o.DhcpOptionSetId.IsSet() {
+		return true
+	}
+
+	return false
+}
+
+// SetDhcpOptionSetId gets a reference to the given NullableString and assigns it to the DhcpOptionSetId field.
+func (o *BatchInstanceCreateRequest) SetDhcpOptionSetId(v string) {
+	o.DhcpOptionSetId.Set(&v)
+}
+
+// SetDhcpOptionSetIdNil sets the value for DhcpOptionSetId to be an explicit nil
+func (o *BatchInstanceCreateRequest) SetDhcpOptionSetIdNil() {
+	o.DhcpOptionSetId.Set(nil)
+}
+
+// UnsetDhcpOptionSetId ensures that no value is present for DhcpOptionSetId, not even an explicit nil
+func (o *BatchInstanceCreateRequest) UnsetDhcpOptionSetId() {
+	o.DhcpOptionSetId.Unset()
+}
+
 // GetAlwaysBootWithCustomIpxe returns the AlwaysBootWithCustomIpxe field value if set, zero value otherwise.
 func (o *BatchInstanceCreateRequest) GetAlwaysBootWithCustomIpxe() bool {
 	if o == nil || IsNil(o.AlwaysBootWithCustomIpxe) {
@@ -608,9 +660,9 @@ func (o *BatchInstanceCreateRequest) SetPhoneHomeEnabled(v bool) {
 	o.PhoneHomeEnabled = &v
 }
 
-// GetLabels returns the Labels field value if set, zero value otherwise.
+// GetLabels returns the Labels field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *BatchInstanceCreateRequest) GetLabels() map[string]string {
-	if o == nil || IsNil(o.Labels) {
+	if o == nil {
 		var ret map[string]string
 		return ret
 	}
@@ -911,7 +963,9 @@ func (o BatchInstanceCreateRequest) ToMap() (map[string]interface{}, error) {
 	if o.Description.IsSet() {
 		toSerialize["description"] = o.Description.Get()
 	}
-	toSerialize["tenantId"] = o.TenantId
+	if !IsNil(o.TenantId) {
+		toSerialize["tenantId"] = o.TenantId
+	}
 	toSerialize["instanceTypeId"] = o.InstanceTypeId
 	if !IsNil(o.MachineLabelSelector) {
 		toSerialize["machineLabelSelector"] = o.MachineLabelSelector
@@ -935,13 +989,16 @@ func (o BatchInstanceCreateRequest) ToMap() (map[string]interface{}, error) {
 	if o.IpxeScript.IsSet() {
 		toSerialize["ipxeScript"] = o.IpxeScript.Get()
 	}
+	if o.DhcpOptionSetId.IsSet() {
+		toSerialize["dhcpOptionSetId"] = o.DhcpOptionSetId.Get()
+	}
 	if !IsNil(o.AlwaysBootWithCustomIpxe) {
 		toSerialize["alwaysBootWithCustomIpxe"] = o.AlwaysBootWithCustomIpxe
 	}
 	if !IsNil(o.PhoneHomeEnabled) {
 		toSerialize["phoneHomeEnabled"] = o.PhoneHomeEnabled
 	}
-	if !IsNil(o.Labels) {
+	if o.Labels != nil {
 		toSerialize["labels"] = o.Labels
 	}
 	if !IsNil(o.Interfaces) {
@@ -972,31 +1029,6 @@ func (o BatchInstanceCreateRequest) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *BatchInstanceCreateRequest) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"namePrefix",
-		"count",
-		"tenantId",
-		"instanceTypeId",
-		"vpcId",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varBatchInstanceCreateRequest := _BatchInstanceCreateRequest{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -1009,6 +1041,39 @@ func (o *BatchInstanceCreateRequest) UnmarshalJSON(data []byte) (err error) {
 	*o = BatchInstanceCreateRequest(varBatchInstanceCreateRequest)
 
 	return err
+}
+
+func (o *BatchInstanceCreateRequest) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"namePrefix",
+		"count",
+		"instanceTypeId",
+		"vpcId",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into BatchInstanceCreateRequest")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varBatchInstanceCreateRequest := _BatchInstanceCreateRequest{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varBatchInstanceCreateRequest)
+	if err != nil {
+		return err
+	}
+
+	*o = BatchInstanceCreateRequest(varBatchInstanceCreateRequest)
+	return nil
 }
 
 type NullableBatchInstanceCreateRequest struct {

@@ -4,8 +4,10 @@
 package model
 
 import (
+	"bytes"
 	"context"
 	"testing"
+	"time"
 
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 	"github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
@@ -243,7 +245,6 @@ func TestInterfaceSQLDAO_Create(t *testing.T) {
 	)
 	assert.Nil(t, err)
 	assert.NotNil(t, i1)
-	domain := testSubnetBuildDomain(t, dbSession, "testDomain")
 	ipv4Block := testSubnetBuildIPBlock(t, dbSession, &site.ID, &ip.ID, "ipv4Block", cutil.GetPtr(user.ID))
 	ipv6Block := testSubnetBuildIPBlock(t, dbSession, &site.ID, &ip.ID, "ipv6Block", cutil.GetPtr(user.ID))
 
@@ -258,7 +259,6 @@ func TestInterfaceSQLDAO_Create(t *testing.T) {
 		Org:                        "test",
 		SiteID:                     site.ID,
 		VpcID:                      vpc.ID,
-		DomainID:                   &domain.ID,
 		TenantID:                   tenant.ID,
 		ControllerNetworkSegmentID: &dummyUUID,
 		RoutingType:                &ipv4Block.RoutingType,
@@ -512,7 +512,6 @@ func TestInterfaceSQLDAO_GetByID(t *testing.T) {
 	)
 	assert.Nil(t, err)
 	assert.NotNil(t, i1)
-	domain := testSubnetBuildDomain(t, dbSession, "testDomain")
 	ipv4Block := testSubnetBuildIPBlock(t, dbSession, &site.ID, &ip.ID, "ipv4Block", &user.ID)
 	ipv6Block := testSubnetBuildIPBlock(t, dbSession, &site.ID, &ip.ID, "ipv6Block", &user.ID)
 
@@ -527,7 +526,6 @@ func TestInterfaceSQLDAO_GetByID(t *testing.T) {
 		Org:                        "test",
 		SiteID:                     site.ID,
 		VpcID:                      vpc.ID,
-		DomainID:                   &domain.ID,
 		TenantID:                   tenant.ID,
 		ControllerNetworkSegmentID: &dummyUUID,
 		RoutingType:                &ipv4Block.RoutingType,
@@ -729,7 +727,6 @@ func TestInterfaceSQLDAO_GetAll(t *testing.T) {
 		assert.NoError(t, err)
 		instances = append(instances, *instance)
 	}
-	domain := testSubnetBuildDomain(t, dbSession, "testDomain")
 	ipv4Block := testSubnetBuildIPBlock(t, dbSession, &site.ID, &ip.ID, "ipv4Block", cutil.GetPtr(user.ID))
 	ipv6Block := testSubnetBuildIPBlock(t, dbSession, &site.ID, &ip.ID, "ipv6Block", cutil.GetPtr(user.ID))
 
@@ -744,7 +741,6 @@ func TestInterfaceSQLDAO_GetAll(t *testing.T) {
 		Org:                        "test",
 		SiteID:                     site.ID,
 		VpcID:                      vpc.ID,
-		DomainID:                   &domain.ID,
 		TenantID:                   tenant.ID,
 		ControllerNetworkSegmentID: &dummyUUID,
 		RoutingType:                &ipv4Block.RoutingType,
@@ -766,7 +762,6 @@ func TestInterfaceSQLDAO_GetAll(t *testing.T) {
 		Org:                        "test",
 		SiteID:                     site.ID,
 		VpcID:                      vpc.ID,
-		DomainID:                   &domain.ID,
 		TenantID:                   tenant.ID,
 		ControllerNetworkSegmentID: &dummyUUID,
 		RoutingType:                &ipv4Block.RoutingType,
@@ -914,7 +909,7 @@ func TestInterfaceSQLDAO_GetAll(t *testing.T) {
 
 		expectedFirstID := first.ID
 		expectedSecondID := second.ID
-		if expectedFirstID.String() > expectedSecondID.String() {
+		if bytes.Compare(expectedFirstID[:], expectedSecondID[:]) > 0 {
 			expectedFirstID, expectedSecondID = expectedSecondID, expectedFirstID
 		}
 		assert.Equal(t, expectedFirstID, pageOne[0].ID)
@@ -1014,9 +1009,14 @@ func TestInterfaceSQLDAO_GetAll(t *testing.T) {
 	})
 	assert.NoError(t, err)
 
+	deletedIfc, err := ifcd.Create(ctx, nil, InterfaceCreateInput{InstanceID: instances[0].ID, SubnetID: &subnet1.ID, Status: InterfaceStatusDeleting, CreatedBy: user.ID})
+	require.NoError(t, err)
+	require.NoError(t, ifcd.Delete(ctx, nil, deletedIfc.ID))
+
 	tests := []struct {
 		desc               string
 		InstanceID         *uuid.UUID
+		includeDeleted     bool
 		SubnetID           *uuid.UUID
 		VpcPrefixID        *uuid.UUID
 		Device             *string
@@ -1040,6 +1040,14 @@ func TestInterfaceSQLDAO_GetAll(t *testing.T) {
 			expectedCount:      5, // 4 original + 1 IP address test interface
 			expectedError:      false,
 			verifyChildSpanner: true,
+		},
+		{
+			desc:           "GetAll with IncludeDeleted returns soft-deleted objects",
+			InstanceID:     &instances[0].ID,
+			SubnetID:       &subnet1.ID,
+			includeDeleted: true,
+			expectedCount:  3, // 2 active + 1 soft-deleted
+			expectedError:  false,
 		},
 		{
 			desc:          "GetAll with Subnet ID filter returns objects",
@@ -1167,6 +1175,7 @@ func TestInterfaceSQLDAO_GetAll(t *testing.T) {
 				DeviceInstance: tc.DeviceInstance,
 				IsPhysical:     tc.IsPhysical,
 				IPAddresses:    tc.IPAddresses,
+				IncludeDeleted: tc.includeDeleted,
 			}
 
 			if tc.status != nil {
@@ -1424,7 +1433,6 @@ func TestInterfaceSQLDAO_Clear(t *testing.T) {
 	)
 	assert.Nil(t, err)
 
-	domain := testSubnetBuildDomain(t, dbSession, "testDomain")
 	ipv4Block := testSubnetBuildIPBlock(t, dbSession, &site.ID, &ip.ID, "ipv4Block", cutil.GetPtr(user.ID))
 	ipv6Block := testSubnetBuildIPBlock(t, dbSession, &site.ID, &ip.ID, "ipv6Block", cutil.GetPtr(user.ID))
 	dummyUUID := uuid.New()
@@ -1440,7 +1448,6 @@ func TestInterfaceSQLDAO_Clear(t *testing.T) {
 		Org:                        "test",
 		SiteID:                     site.ID,
 		VpcID:                      vpc.ID,
-		DomainID:                   &domain.ID,
 		TenantID:                   tenant.ID,
 		ControllerNetworkSegmentID: &dummyUUID,
 		RoutingType:                &ipv4Block.RoutingType,
@@ -1488,8 +1495,21 @@ func TestInterfaceSQLDAO_Clear(t *testing.T) {
 	_, err = ifcd.Update(ctx, nil, InterfaceUpdateInput{
 		InterfaceID:          ifc.ID,
 		SecondaryVpcPrefixID: &secondaryVpcPrefix.ID,
+		MacAddress:           cutil.GetPtr("02:00:00:00:00:01"),
+		Device:               cutil.GetPtr("BlueField"),
+		DeviceInstance:       cutil.GetPtr(1),
+		VirtualFunctionID:    cutil.GetPtr(2),
 	})
 	require.NoError(t, err)
+	deletedIfc, err := ifcd.Create(ctx, nil, InterfaceCreateInput{
+		InstanceID: instance.ID,
+		SubnetID:   &subnet.ID,
+		IsPhysical: true,
+		Status:     InterfaceStatusDeleting,
+		CreatedBy:  user.ID,
+	})
+	require.NoError(t, err)
+	require.NoError(t, ifcd.Delete(ctx, nil, deletedIfc.ID))
 
 	badSession, err := db.NewSession(context.Background(), "localhost", 1234, "postgres", "postgres", "postgres", "")
 	assert.Nil(t, err)
@@ -1547,6 +1567,18 @@ func TestInterfaceSQLDAO_Clear(t *testing.T) {
 			expectRouting:      nil,
 			verifyChildSpanner: true,
 		},
+		{
+			desc: "can clear observed MAC address, device and virtual function ID",
+			dao:  ifcd,
+			input: InterfaceClearInput{
+				InterfaceID: ifc.ID, MacAddress: true, Device: true, DeviceInstance: true, VirtualFunctionID: true,
+			},
+		},
+		{
+			desc:  "can clear soft-delete timestamp",
+			dao:   ifcd,
+			input: InterfaceClearInput{InterfaceID: deletedIfc.ID, Deleted: true},
+		},
 	}
 
 	for _, tc := range tests {
@@ -1558,6 +1590,13 @@ func TestInterfaceSQLDAO_Clear(t *testing.T) {
 				return
 			}
 
+			assert.Nil(t, got.Deleted)
+			if tc.input.MacAddress {
+				assert.Nil(t, got.MacAddress)
+				assert.Nil(t, got.Device)
+				assert.Nil(t, got.DeviceInstance)
+				assert.Nil(t, got.VirtualFunctionID)
+			}
 			assert.Equal(t, tc.expectRequestedIP, got.RequestedIpAddress)
 			assert.Equal(t, tc.expectRouting, got.InlineRoutingProfile)
 			assert.Equal(t, tc.expectSecondaryID, got.SecondaryVpcPrefixID)
@@ -1632,7 +1671,6 @@ func TestInterfaceSQLDAO_Update(t *testing.T) {
 	)
 	assert.Nil(t, err)
 	assert.NotNil(t, i2)
-	domain := testSubnetBuildDomain(t, dbSession, "testDomain")
 	ipv4Block := testSubnetBuildIPBlock(t, dbSession, &site.ID, &ip.ID, "ipv4Block", cutil.GetPtr(user.ID))
 	ipv6Block := testSubnetBuildIPBlock(t, dbSession, &site.ID, &ip.ID, "ipv6Block", cutil.GetPtr(user.ID))
 
@@ -1647,7 +1685,6 @@ func TestInterfaceSQLDAO_Update(t *testing.T) {
 		Org:                        "test",
 		SiteID:                     site.ID,
 		VpcID:                      vpc.ID,
-		DomainID:                   &domain.ID,
 		TenantID:                   tenant.ID,
 		ControllerNetworkSegmentID: &dummyUUID,
 		RoutingType:                &ipv4Block.RoutingType,
@@ -1669,7 +1706,6 @@ func TestInterfaceSQLDAO_Update(t *testing.T) {
 		Org:                        "test",
 		SiteID:                     site.ID,
 		VpcID:                      vpc.ID,
-		DomainID:                   &domain.ID,
 		TenantID:                   tenant.ID,
 		ControllerNetworkSegmentID: &dummyUUID,
 		RoutingType:                &ipv4Block.RoutingType,
@@ -1908,6 +1944,12 @@ func TestInterfaceSQLDAO_Update(t *testing.T) {
 				IpAddresses:          tc.paramIPAddresses,
 				Status:               tc.paramStatus,
 			}
+			var previousUpdated time.Time
+			if !tc.expectError {
+				predecessor, getErr := ifcd.GetByID(ctx, nil, tc.id, nil)
+				require.NoError(t, getErr)
+				previousUpdated = predecessor.Updated
+			}
 			got, err := ifcd.Update(ctx, nil, input)
 			assert.Equal(t, tc.expectError, err != nil)
 			if err == nil {
@@ -1948,9 +1990,7 @@ func TestInterfaceSQLDAO_Update(t *testing.T) {
 					assert.Equal(t, *tc.expectedDeviceInstance, *got.DeviceInstance)
 				}
 
-				if got.Updated.String() == ifc.Updated.String() {
-					t.Errorf("got.Updated = %v, want different value", got.Updated)
-				}
+				assert.False(t, got.Updated.Equal(previousUpdated), "updated timestamp did not change: previous=%v actual=%v", previousUpdated, got.Updated)
 			}
 
 			if tc.verifyChildSpanner {
@@ -2034,7 +2074,6 @@ func TestInterfaceSQLDAO_Delete(t *testing.T) {
 	)
 	assert.Nil(t, err)
 	assert.NotNil(t, i1)
-	domain := testSubnetBuildDomain(t, dbSession, "testDomain")
 	ipv4Block := testSubnetBuildIPBlock(t, dbSession, &site.ID, &ip.ID, "ipv4Block", cutil.GetPtr(user.ID))
 	ipv6Block := testSubnetBuildIPBlock(t, dbSession, &site.ID, &ip.ID, "ipv6Block", cutil.GetPtr(user.ID))
 
@@ -2049,7 +2088,6 @@ func TestInterfaceSQLDAO_Delete(t *testing.T) {
 		Org:                        "test",
 		SiteID:                     site.ID,
 		VpcID:                      vpc.ID,
-		DomainID:                   &domain.ID,
 		TenantID:                   tenant.ID,
 		ControllerNetworkSegmentID: &dummyUUID,
 		RoutingType:                &ipv4Block.RoutingType,
@@ -2106,7 +2144,7 @@ func TestInterfaceSQLDAO_Delete(t *testing.T) {
 			err := ifcd.Delete(ctx, nil, tc.id)
 			assert.Equal(t, tc.expectedError, err != nil)
 			if !tc.expectedError {
-				tmp, err := isd.GetByID(ctx, nil, tc.id, nil)
+				tmp, err := isd.GetByID(ctx, nil, tc.id, nil, false)
 				assert.NotNil(t, err)
 				assert.Nil(t, tmp)
 			}

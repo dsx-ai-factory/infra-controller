@@ -30,17 +30,17 @@ use ::rpc::forge::{
     TenantIdentityConfigResponse, TenantIdentitySigningKey, TokenDelegationRequest,
     TokenDelegationResponse, token_delegation,
 };
+use carbide_instrument::Instrumentation;
 use carbide_secrets::credentials::CredentialReader;
 use carbide_secrets::key_encryption;
 use carbide_utils::none_if_empty::NoneIfEmpty;
 use db::{ConditionalWrite, WithTransaction, tenant, tenant_identity_config};
 use model::tenant::identity_config::TenantIdentityCurrentSigningKeySlot;
 use model::tenant::{
-    EncryptedSigningPrivateKey, EncryptedTokenDelegationAuthConfig, EncryptionKeyId,
-    IdentityConfigValidationBounds, IdentityConfigValidationError, InvalidNonEmptyStr,
-    InvalidTenantOrg, KeyId, SigningKeyMaterial, SigningPublicKeyPem, TenantIdentityConfig,
-    TenantIdentityConfigDecrypted, TenantOrganizationId, TokenDelegation,
-    TokenDelegationValidationBounds, TokenDelegationValidationError,
+    EncryptedSigningPrivateKey, EncryptedTokenDelegationAuthConfig, IdentityConfigValidationBounds,
+    IdentityConfigValidationError, InvalidNonEmptyStr, InvalidTenantOrg, KeyId, SigningKeyMaterial,
+    SigningPublicKeyPem, TenantIdentityConfig, TenantIdentityConfigDecrypted, TenantOrganizationId,
+    TokenDelegation, TokenDelegationValidationBounds, TokenDelegationValidationError,
 };
 use rpc::model::tenant::{identity_config_try_from_proto, validate_identity_overlap_for_rotation};
 use tonic::{Request, Response, Status};
@@ -49,7 +49,7 @@ use crate::CarbideError;
 use crate::api::{Api, log_request_data, log_request_data_redacted};
 use crate::handlers::machine_identity::require_machine_identity_site_enabled;
 use crate::machine_identity::{
-    MachineIdentityStoredSecretDecryptionFailed, ReencryptBlobOutcome,
+    MachineIdentityStoredSecretDecryptionFailed, ReencryptBlobOutcome, ReencryptTarget,
     StoredMachineIdentitySecretKind, decrypt_token_delegation_encrypted_blob,
     machine_identity_encryption_secret, reencrypt_ciphertext_if_needed,
 };
@@ -57,6 +57,7 @@ use crate::machine_identity::{
 /// Decrypts DB ciphertext into [`TenantIdentityConfigDecrypted`]: `row` keeps envelope in
 /// `encrypted_auth_method_config`; plaintext JSON is only in `auth_method_config`.
 async fn tenant_identity_with_decrypted_token_delegation(
+    instrumentation: &Instrumentation,
     credentials: &dyn CredentialReader,
     cfg: TenantIdentityConfig,
 ) -> Result<TenantIdentityConfigDecrypted, Status> {
@@ -66,7 +67,7 @@ async fn tenant_identity_with_decrypted_token_delegation(
     )
     .await
     .inspect_err(|e| {
-        carbide_instrument::emit(
+        instrumentation.emit(
             MachineIdentityStoredSecretDecryptionFailed::TokenDelegationAuth {
                 organization_id: cfg.organization_id.to_string(),
                 error: e.message().to_string(),
@@ -177,7 +178,6 @@ pub(crate) async fn get_configuration(
     let org_id_str = org_id.as_str().to_string();
 
     let cfg = api
-        .database_connection
         .with_txn(|txn| {
             Box::pin(async move {
                 tenant_identity_config::gc_expired_non_active_signing_key(&org_id, txn).await?;
@@ -191,7 +191,7 @@ pub(crate) async fn get_configuration(
         None => {
             return Err(CarbideError::NotFoundError {
                 kind: "tenant_identity_config",
-                id: org_id_str.clone(),
+                id: org_id_str,
             }
             .into());
         }
@@ -227,19 +227,17 @@ pub(crate) async fn delete_configuration(
     require_machine_identity_site_enabled(api)?;
 
     let req = request.into_inner();
-    let org_id = req.organization_id.trim();
-    if org_id.is_empty() {
+    let org_id_text = req.organization_id.trim();
+    if org_id_text.is_empty() {
         return Err(
             CarbideError::InvalidArgument("organization_id is required".to_string()).into(),
         );
     }
-    let org_id: TenantOrganizationId = org_id
+    let org_id: TenantOrganizationId = org_id_text
         .parse()
         .map_err(|e: InvalidTenantOrg| CarbideError::InvalidArgument(e.to_string()))?;
-    let org_id_str = org_id.as_str().to_string();
 
     let deleted = api
-        .database_connection
         .with_txn(|txn| {
             Box::pin(async move {
                 let deleted = tenant_identity_config::delete(&org_id, txn).await?;
@@ -254,7 +252,7 @@ pub(crate) async fn delete_configuration(
     if !deleted {
         return Err(CarbideError::NotFoundError {
             kind: "tenant_identity_config",
-            id: org_id_str,
+            id: org_id_text.to_string(),
         }
         .into());
     }
@@ -299,15 +297,7 @@ pub(crate) async fn set_configuration(
         .map_err(|e: InvalidTenantOrg| CarbideError::InvalidArgument(e.to_string()))?;
     let org_id_str = org_id.as_str().to_string();
 
-    let org_id_for_find = org_id.clone();
-    let existing = api
-        .database_connection
-        .with_txn(|txn| {
-            Box::pin(
-                async move { tenant_identity_config::find(&org_id_for_find, txn.as_mut()).await },
-            )
-        })
-        .await??;
+    let existing = tenant_identity_config::find(&org_id, api.pg_pool()).await?;
 
     validate_identity_overlap_for_rotation(&config)
         .map_err(|e: IdentityConfigValidationError| CarbideError::InvalidArgument(e.0))?;
@@ -344,7 +334,6 @@ pub(crate) async fn set_configuration(
     };
 
     let cfg = api
-        .database_connection
         .with_txn(|txn| {
             Box::pin(async move {
                 let tenant_exists = tenant::find(org_id.as_str(), false, txn).await?;
@@ -398,30 +387,24 @@ pub(crate) async fn get_token_delegation(
     }
 
     let req = request.into_inner();
-    let org_id = req.organization_id.trim();
-    if org_id.is_empty() {
+    let org_id_text = req.organization_id.trim();
+    if org_id_text.is_empty() {
         return Err(
             CarbideError::InvalidArgument("organization_id is required".to_string()).into(),
         );
     }
-    let org_id: TenantOrganizationId = org_id
+    let org_id: TenantOrganizationId = org_id_text
         .parse()
         .map_err(|e: InvalidTenantOrg| CarbideError::InvalidArgument(e.to_string()))?;
-    let org_id_str = org_id.as_str().to_string();
 
-    let cfg = api
-        .database_connection
-        .with_txn(|txn| {
-            Box::pin(async move { tenant_identity_config::find(&org_id, txn.as_mut()).await })
-        })
-        .await??;
+    let cfg = tenant_identity_config::find(&org_id, api.pg_pool()).await?;
 
     let cfg = match cfg {
         Some(c) => c,
         None => {
             return Err(CarbideError::NotFoundError {
                 kind: "tenant_identity_config",
-                id: org_id_str.clone(),
+                id: org_id_text.to_string(),
             }
             .into());
         }
@@ -430,11 +413,16 @@ pub(crate) async fn get_token_delegation(
     if cfg.token_endpoint.is_none() || cfg.auth_method.is_none() {
         return Err(Status::from(CarbideError::NotFoundError {
             kind: "token_delegation",
-            id: org_id_str.clone(),
+            id: org_id_text.to_string(),
         }));
     }
 
-    let cfg = tenant_identity_with_decrypted_token_delegation(&api.credential_manager, cfg).await?;
+    let cfg = tenant_identity_with_decrypted_token_delegation(
+        &api.instrumentation,
+        &api.credential_manager,
+        cfg,
+    )
+    .await?;
     Ok(Response::new(cfg.try_into().map_err(CarbideError::from)?))
 }
 
@@ -475,14 +463,8 @@ pub(crate) async fn set_token_delegation(
         Status::from(CarbideError::InvalidArgument(e.to_string()))
     })?;
 
-    let org_id_for_find = org_id.clone();
-    api.database_connection
-        .with_txn(|txn| {
-            Box::pin(
-                async move { tenant_identity_config::find(&org_id_for_find, txn.as_mut()).await },
-            )
-        })
-        .await??
+    tenant_identity_config::find(&org_id, api.pg_pool())
+        .await?
         .ok_or_else(|| CarbideError::NotFoundError {
             kind: "tenant_identity_config",
             id: org_id.as_str().to_string(),
@@ -501,7 +483,6 @@ pub(crate) async fn set_token_delegation(
             .map_err(|e: InvalidNonEmptyStr| CarbideError::InvalidArgument(e.to_string()))?;
 
     let cfg = api
-        .database_connection
         .with_txn(|txn| {
             Box::pin(async move {
                 let tenant_exists = tenant::find(org_id.as_str(), false, txn).await?;
@@ -525,7 +506,12 @@ pub(crate) async fn set_token_delegation(
         })
         .await??;
 
-    let cfg = tenant_identity_with_decrypted_token_delegation(&api.credential_manager, cfg).await?;
+    let cfg = tenant_identity_with_decrypted_token_delegation(
+        &api.instrumentation,
+        &api.credential_manager,
+        cfg,
+    )
+    .await?;
     Ok(Response::new(cfg.try_into().map_err(CarbideError::from)?))
 }
 
@@ -553,17 +539,16 @@ pub(crate) async fn delete_token_delegation(
         .parse()
         .map_err(|e: InvalidTenantOrg| CarbideError::InvalidArgument(e.to_string()))?;
 
-    api.database_connection
-        .with_txn(|txn| {
-            Box::pin(async move {
-                let result = tenant_identity_config::delete_token_delegation(&org_id, txn).await?;
-                if result.is_some() {
-                    tenant::increment_version(org_id.as_str(), txn).await?;
-                }
-                Ok::<_, db::DatabaseError>(())
-            })
+    api.with_txn(|txn| {
+        Box::pin(async move {
+            let result = tenant_identity_config::delete_token_delegation(&org_id, txn).await?;
+            if result.is_some() {
+                tenant::increment_version(org_id.as_str(), txn).await?;
+            }
+            Ok::<_, db::DatabaseError>(())
         })
-        .await??;
+    })
+    .await??;
 
     Ok(Response::new(()))
 }
@@ -610,24 +595,23 @@ fn tally_reencrypt_field(
 }
 
 async fn reencrypt_one_field(
-    credentials: &dyn CredentialReader,
+    api: &Api,
     org_id: &str,
     field: ReencryptField,
     ciphertext: Option<&str>,
-    target_key_id: &EncryptionKeyId,
-    target_aes: &key_encryption::Aes256Key,
+    target: ReencryptTarget<'_>,
     dry_run: bool,
 ) -> Result<ReencryptFieldResult, Status> {
     let Some(ciphertext) = ciphertext.none_if_empty() else {
         return Ok(ReencryptFieldResult::Absent);
     };
     match reencrypt_ciphertext_if_needed(
-        credentials,
+        api.credential_manager.as_ref(),
+        &api.instrumentation,
         ciphertext,
         field.secret_kind,
         org_id,
-        target_key_id,
-        target_aes,
+        target,
         dry_run,
     )
     .await
@@ -696,11 +680,10 @@ enum SigningKeySlot {
 }
 
 async fn reencrypt_signing_key_fields(
-    credentials: &dyn CredentialReader,
+    api: &Api,
     org_id_str: &str,
     plan: &mut ReencryptOrgPlan,
-    target_key_id: &EncryptionKeyId,
-    target_aes: &key_encryption::Aes256Key,
+    target: ReencryptTarget<'_>,
     dry_run: bool,
 ) -> Result<(), Status> {
     for slot in [SigningKeySlot::Key1, SigningKeySlot::Key2] {
@@ -723,12 +706,11 @@ async fn reencrypt_signing_key_fields(
         if let Some(new_ciphertext) = tally_reencrypt_field(
             plan,
             reencrypt_one_field(
-                credentials,
+                api,
                 org_id_str,
                 field,
                 ciphertext.as_deref(),
-                target_key_id,
-                target_aes,
+                target,
                 dry_run,
             )
             .await?,
@@ -750,11 +732,10 @@ async fn reencrypt_signing_key_fields(
 }
 
 async fn plan_org_reencrypt(
-    credentials: &dyn CredentialReader,
+    api: &Api,
     org_id: &TenantOrganizationId,
     row: &TenantIdentityConfig,
-    target_key_id: &EncryptionKeyId,
-    target_aes: &key_encryption::Aes256Key,
+    target: ReencryptTarget<'_>,
     dry_run: bool,
 ) -> Result<ReencryptOrgPlan, Status> {
     let org_id_str = org_id.as_str();
@@ -768,15 +749,7 @@ async fn plan_org_reencrypt(
         failures: Vec::new(),
     };
 
-    reencrypt_signing_key_fields(
-        credentials,
-        org_id_str,
-        &mut plan,
-        target_key_id,
-        target_aes,
-        dry_run,
-    )
-    .await?;
+    reencrypt_signing_key_fields(api, org_id_str, &mut plan, target, dry_run).await?;
 
     let delegation_ciphertext = plan
         .delegation
@@ -786,15 +759,14 @@ async fn plan_org_reencrypt(
     if let Some(new_ciphertext) = tally_reencrypt_field(
         &mut plan,
         reencrypt_one_field(
-            credentials,
+            api,
             org_id_str,
             ReencryptField {
                 name: "encrypted_auth_method_config",
                 secret_kind: StoredMachineIdentitySecretKind::TokenDelegationAuth,
             },
             delegation_ciphertext.as_deref(),
-            target_key_id,
-            target_aes,
+            target,
             dry_run,
         )
         .await?,
@@ -863,11 +835,13 @@ pub(crate) async fn reencrypt_tenant_identity_secrets(
         };
 
         let plan = plan_org_reencrypt(
-            api.credential_manager.as_ref(),
+            api,
             &org_id,
             &row,
-            &target_key_id,
-            &target_aes,
+            ReencryptTarget {
+                key_id: &target_key_id,
+                aes: &target_aes,
+            },
             dry_run,
         )
         .await?;
@@ -884,7 +858,6 @@ pub(crate) async fn reencrypt_tenant_identity_secrets(
                 let enc2 = plan.enc2;
                 let delegation = plan.delegation;
                 let write = api
-                    .database_connection
                     .with_txn(|txn| {
                         Box::pin(async move {
                             let write = tenant_identity_config::update_encrypted_fields(

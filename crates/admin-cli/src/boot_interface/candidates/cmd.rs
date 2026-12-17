@@ -172,10 +172,6 @@ impl From<forgerpc::GetMachineBootInterfacesResponse> for CandidatesReport {
                 })
             })
             .collect();
-        let explored_macs: Vec<String> = explored_defaults
-            .iter()
-            .map(|d| d.mac_address.clone())
-            .collect();
 
         let mark = |mac: &str, pick: &Option<String>| pick.as_deref() == Some(mac);
         // Primary wins regardless of segment; non-primary underlay rows are
@@ -198,20 +194,26 @@ impl From<forgerpc::GetMachineBootInterfacesResponse> for CandidatesReport {
                 eligible: is_eligible(i.primary_interface, i.network_segment_type.as_deref()),
                 current: mark(&i.mac_address, &current_mac),
                 default: mark(&i.mac_address, &default_mac),
-                explored_default: explored_macs.contains(&i.mac_address),
+                explored_default: explored_defaults
+                    .iter()
+                    .any(|d| d.mac_address == i.mac_address),
             })
             .collect();
-        candidates.extend(r.predicted_interfaces.iter().map(|p| CandidateRow {
-            mac_address: p.mac_address.clone(),
-            interface_id: None,
-            boot_interface_id: p.boot_interface_id.clone(),
-            network_segment_type: p.network_segment_type.clone(),
-            source: CandidateSource::Predicted,
-            primary_interface: p.primary_interface,
-            eligible: is_eligible(p.primary_interface, p.network_segment_type.as_deref()),
-            current: mark(&p.mac_address, &current_mac),
-            default: mark(&p.mac_address, &default_mac),
-            explored_default: explored_macs.contains(&p.mac_address),
+        candidates.extend(r.predicted_interfaces.iter().map(|p| {
+            CandidateRow {
+                mac_address: p.mac_address.clone(),
+                interface_id: None,
+                boot_interface_id: p.boot_interface_id.clone(),
+                network_segment_type: p.network_segment_type.clone(),
+                source: CandidateSource::Predicted,
+                primary_interface: p.primary_interface,
+                eligible: is_eligible(p.primary_interface, p.network_segment_type.as_deref()),
+                current: mark(&p.mac_address, &current_mac),
+                default: mark(&p.mac_address, &default_mac),
+                explored_default: explored_defaults
+                    .iter()
+                    .any(|d| d.mac_address == p.mac_address),
+            }
         }));
 
         CandidatesReport {
@@ -259,15 +261,14 @@ pub(super) async fn handle_candidates(
 /// One row per candidate NIC, then a summary block naming each pick.
 fn render_candidates(report: &CandidatesReport) -> String {
     let mut out = String::new();
-    let dash = |s: &Option<String>| s.as_deref().unwrap_or("-").to_string();
     let summary_width = SUMMARY_LABEL_WIDTH;
 
     let machine_id = report
         .machine_id
         .map(|id| id.to_string())
         .unwrap_or_default();
-    let _ = writeln!(out, "Boot-interface candidates for machine {machine_id}");
-    let _ = writeln!(out);
+    writeln!(out, "Boot-interface candidates for machine {machine_id}").ok();
+    writeln!(out).ok();
 
     let mut table = Table::new();
     table.set_titles(Row::new(
@@ -315,17 +316,17 @@ fn render_candidates(report: &CandidatesReport) -> String {
             };
             table.add_row(Row::new(vec![
                 Cell::new(&c.mac_address),
-                Cell::new(&dash(&c.interface_id)),
-                Cell::new(&dash(&c.boot_interface_id)),
-                Cell::new(&dash(&c.network_segment_type)),
+                Cell::new(c.interface_id.as_deref().unwrap_or("-")),
+                Cell::new(c.boot_interface_id.as_deref().unwrap_or("-")),
+                Cell::new(c.network_segment_type.as_deref().unwrap_or("-")),
                 Cell::new(source),
-                Cell::new(&c.primary_interface.to_string()),
+                Cell::new(if c.primary_interface { "true" } else { "false" }),
                 Cell::new(eligible),
                 Cell::new(&markers),
             ]));
         }
     }
-    let _ = write!(out, "{table}");
+    write!(out, "{table}").ok();
 
     // Summary: each pick on its own line, then divergence. Every pick renders
     // whatever halves of its boot pair are recorded -- the MAC plus the
@@ -343,7 +344,7 @@ fn render_candidates(report: &CandidatesReport) -> String {
         Some(CandidateSource::Predicted) => " (from a prediction -- not yet leased)",
         None => "",
     };
-    let _ = writeln!(
+    writeln!(
         out,
         "\n{:<summary_width$} {}{}",
         "Current boot interface:",
@@ -352,8 +353,9 @@ fn render_candidates(report: &CandidatesReport) -> String {
             report.current_boot_interface_id.as_deref(),
         ),
         current_source,
-    );
-    let _ = writeln!(
+    )
+    .ok();
+    writeln!(
         out,
         "{:<summary_width$} {}",
         "Default (auto) pick:",
@@ -361,7 +363,8 @@ fn render_candidates(report: &CandidatesReport) -> String {
             report.default_boot_interface_mac.as_deref(),
             report.default_boot_interface_id.as_deref(),
         ),
-    );
+    )
+    .ok();
     // The pre-first-lease story only matters while predictions exist.
     let predictions: Vec<_> = report
         .candidates
@@ -378,7 +381,7 @@ fn render_candidates(report: &CandidatesReport) -> String {
             && !predictions.iter().any(|p| p.primary_interface);
         match (&report.predicted_boot_interface_mac, refusal_visible) {
             (Some(_), _) => {
-                let _ = writeln!(
+                writeln!(
                     out,
                     "{:<summary_width$} {}",
                     "Predicted pick:",
@@ -386,23 +389,25 @@ fn render_candidates(report: &CandidatesReport) -> String {
                         report.predicted_boot_interface_mac.as_deref(),
                         report.predicted_boot_interface_id.as_deref(),
                     )
-                );
+                )
+                .ok();
             }
             (None, false) => {
-                let _ = writeln!(out, "{:<summary_width$} -", "Predicted pick:");
+                writeln!(out, "{:<summary_width$} -", "Predicted pick:").ok();
             }
             (None, true) => {
-                let _ = writeln!(
+                writeln!(
                     out,
                     "{:<summary_width$} none -- multiple predictions and none declared \
                      primary, so the system refuses to guess (declare one via the expected \
                      machine's `interfaces[].primary`)",
                     "Predicted pick:",
-                );
+                )
+                .ok();
             }
         }
     }
-    let _ = writeln!(
+    writeln!(
         out,
         "{:<summary_width$} {}",
         "Explored default(s):",
@@ -416,24 +421,31 @@ fn render_candidates(report: &CandidatesReport) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         },
-    );
-    let _ = writeln!(
+    )
+    .ok();
+    writeln!(
         out,
         "{:<summary_width$} {}",
         "Stores diverge on boot MAC:", report.divergent,
-    );
-    let _ = writeln!(
+    )
+    .ok();
+    writeln!(
         out,
         "{:<summary_width$} {}",
         "Desired selection source:",
-        dash(&report.desired_selection_source),
-    );
-    let _ = writeln!(
+        report.desired_selection_source.as_deref().unwrap_or("-"),
+    )
+    .ok();
+    writeln!(
         out,
         "{:<summary_width$} {}",
         "Selection updated at:",
-        dash(&report.desired_selection_updated_at),
-    );
+        report
+            .desired_selection_updated_at
+            .as_deref()
+            .unwrap_or("-"),
+    )
+    .ok();
 
     out
 }

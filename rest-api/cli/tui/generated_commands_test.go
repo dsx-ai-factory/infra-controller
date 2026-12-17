@@ -6,6 +6,7 @@ package tui
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -602,15 +603,19 @@ func TestGeneratedCommand_SensitiveNestedAndArrayBodiesRedactHistory(t *testing.
 	for _, name := range []string{
 		"dpu-extension-service create",
 		"expected-machine batch-create",
+		"rack firmware",
+		"rack firmware-all",
+		"tray firmware",
+		"tray firmware-all",
 	} {
-		info := requireGeneratedInfo(t, name)
-		assert.True(t, generatedCommandHasSensitiveBody(info), name)
-
 		command := requireTUICommand(t, name)
 		assert.True(t, command.Sensitive, name)
 		commandMap := map[string]Command{name: command}
-		got := commandHistoryLine(name+` --data '{"password":"secret"}'`, commandMap, []Command{command})
-		assert.Equal(t, name+" <redacted>", got)
+		for _, field := range []string{"authenticationData", "downloadCredentials"} {
+			line := fmt.Sprintf(`%s --data '{%q:{"shared":"synthetic-secret"}}'`, name, field)
+			got := commandHistoryLine(line, commandMap, []Command{command})
+			assert.Equal(t, name+" <redacted>", got)
+		}
 	}
 }
 
@@ -737,6 +742,9 @@ func TestGeneratedPathResourcePolicy_CoversEveryParameter(t *testing.T) {
 		}
 	}
 	assert.ElementsMatch(t, []string{
+		"dns-domain delete|id",
+		"dns-domain get|id",
+		"dns-domain update|id",
 		"measured-boot machine remove|id",
 		"measured-boot profile remove|id",
 		"measured-boot-trusted-machine delete|id",
@@ -749,6 +757,8 @@ func TestGeneratedPathResourcePolicy_CoversEveryParameter(t *testing.T) {
 	}, freeForm)
 }
 
+// TestCanonicalGeneratedResourceType_NormalizesSelectorKeys preserves resource
+// fetcher names across field spellings so guided selectors can list their resources.
 func TestCanonicalGeneratedResourceType_NormalizesSelectorKeys(t *testing.T) {
 	for name, test := range map[string]struct {
 		command   string
@@ -769,6 +779,10 @@ func TestCanonicalGeneratedResourceType_NormalizesSelectorKeys(t *testing.T) {
 		},
 		"numbered vpc": {
 			command: "vpc-peering create", parameter: "vpc1Id", want: "vpc",
+		},
+		// Service VPC selections use the VPC fetcher despite the deployment-specific field name.
+		"service vpc": {
+			command: "instance batch-create", parameter: "serviceVpcIds", want: "vpc",
 		},
 		"tenant account": {
 			command: "tenant-account get", parameter: "accountId", want: "tenant-account",
@@ -1098,7 +1112,7 @@ func TestFetchAllocationConstraints_UsesIDWhenDisplayPartsAreEmpty(t *testing.T)
 	defer server.Close()
 	session := &Session{Client: appcli.NewClient(server.URL, "acme", "token", nil, false)}
 
-	items, err := session.fetchAllocationConstraints("allocation-1")
+	items, err := session.fetchAllocationConstraints(context.Background(), "allocation-1")
 
 	require.NoError(t, err)
 	require.Len(t, items, 1)
@@ -1359,6 +1373,8 @@ func TestRunGeneratedTUICommand(t *testing.T) {
 		{name: "rule Site selection", run: testGeneratedRuleGet_ResolvesSiteBeforeRule},
 		{name: "rule JSON input", run: testGeneratedRuleCreate_OpaqueJSONPreservesAuthoredSite},
 		{name: "rack and tray Site selection", run: testGeneratedRackAndTrayPaths_SelectSiteBeforeResource},
+		{name: "tray state selectors", run: testGeneratedTrayState_Selectors},
+		{name: "rack firmware state selectors", run: testGeneratedRackFirmwareState_Selectors},
 		{name: "optional query filters", run: testGeneratedOptionalQueryFiltersAreNotForced},
 		{name: "guided create resource names", run: testGeneratedTUICommandGuidedBodyResolvesNamesToIDs},
 		{name: "resource selectors", run: testRunGeneratedTUICommand_ResourceSelectors},
@@ -1552,6 +1568,196 @@ func TestResolveGeneratedResource_MatchesCaseByResourceType(t *testing.T) {
 			}
 			require.NoError(t, err)
 			assert.Equal(t, test.wantID, item.ID)
+		})
+	}
+}
+
+// testGeneratedRackFirmwareState_Selectors preserves exact external IDs so
+// resolving a supplied or completed ID cannot select a different rack. Picker
+// results, explicit Site selection and dash-prefixed IDs must also survive the
+// generated CLI's parse without changing which rack the user selected.
+func testGeneratedRackFirmwareState_Selectors(t *testing.T) {
+	for _, test := range []struct {
+		name            string
+		args            []string
+		completionInput string
+		wantSuggestions []string
+		listResponse    string
+		escapedPath     string
+		listCalls       int32
+		initialScope    *Scope
+		cachedRacks     []NamedItem
+	}{
+		{
+			// Spaces and case belong to the supplied ID; inventory must not replace it.
+			name: "explicit ID", args: []string{" Rack-A "},
+			listResponse: `[{"id":"rack-a","name":"Lowercase rack"},{"id":"Rack-A","name":"Mixed case rack"}]`,
+			escapedPath:  "/v2/org/acme/nico/rack/%20Rack-A%20/firmware",
+		},
+		{
+			// A display name that is another rack's ID must not change the selection.
+			name:            "completion inserts the selected ID",
+			completionInput: "rack firmware-state get rack-b",
+			wantSuggestions: []string{"rack firmware-state get rack-a", "rack firmware-state get rack-b"},
+			listResponse:    `[{"id":"rack-a","name":"rack-b"},{"id":"rack-b","name":"Other rack"}]`,
+			escapedPath:     "/v2/org/acme/nico/rack/rack-a/firmware", listCalls: 1,
+		},
+		{
+			// Completion must protect a dash-prefixed ID at the first TUI parse,
+			// retaining the supplied query flag before the positional delimiter.
+			name:            "completion inserts the positional delimiter",
+			completionInput: "rack firmware-state get --site-id site-1 Selected",
+			wantSuggestions: []string{"rack firmware-state get --site-id site-1 -- --help"},
+			listResponse:    `[{"id":"--help","name":"Selected rack"}]`,
+			escapedPath:     "/v2/org/acme/nico/rack/--help/firmware", listCalls: 1,
+		},
+		{
+			// Cached racks from the active Site must not supply an ID for another
+			// Site. Completion itself must leave the active scope and cache intact.
+			name:            "completion uses the explicit Site instead of cached inventory",
+			completionInput: "rack firmware-state get --site-id site-1 Selected",
+			wantSuggestions: []string{"rack firmware-state get --site-id site-1 rack-from-b"},
+			listResponse:    `[{"id":"rack-from-b","name":"Selected rack"}]`,
+			escapedPath:     "/v2/org/acme/nico/rack/rack-from-b/firmware", listCalls: 1,
+			initialScope: &Scope{SiteID: "site-a", SiteName: "Site A", VpcID: "vpc-a", VpcName: "VPC A"},
+			cachedRacks:  []NamedItem{{ID: "rack-from-a", Name: "Selected rack"}},
+		},
+		{
+			// A complete explicit Site flag also supports completion before the
+			// session has selected any Site; it must not issue an unscoped list.
+			name:            "completion uses an explicit Site without active scope",
+			completionInput: "rack firmware-state get --site-id=site-1 Selected",
+			wantSuggestions: []string{"rack firmware-state get --site-id=site-1 rack-from-b"},
+			listResponse:    `[{"id":"rack-from-b","name":"Selected rack"}]`,
+			escapedPath:     "/v2/org/acme/nico/rack/rack-from-b/firmware", listCalls: 1,
+			initialScope: &Scope{},
+		},
+		{
+			// Dropping the explicit delimiter could print help successfully without a GET.
+			name: "explicit dash-prefixed ID", args: []string{"--", "--help"},
+			escapedPath: "/v2/org/acme/nico/rack/--help/firmware",
+		},
+		{
+			// Picker IDs need the delimiter even though the user supplied no arguments.
+			name:         "inventory picker",
+			listResponse: `[{"id":"--help","name":"Selected rack"}]`,
+			escapedPath:  "/v2/org/acme/nico/rack/--help/firmware", listCalls: 1,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var listCalls, stateCalls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, http.MethodGet, r.Method)
+				assert.Equal(t, "site-1", r.URL.Query().Get("siteId"))
+				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Path == "/v2/org/acme/nico/rack" {
+					listCalls.Add(1)
+					_, err := io.WriteString(w, test.listResponse)
+					assert.NoError(t, err)
+					return
+				}
+				stateCalls.Add(1)
+				assert.Equal(t, test.escapedPath, r.URL.EscapedPath())
+				_, err := io.WriteString(w, `{"id":"rack-result","components":[]}`)
+				assert.NoError(t, err)
+			}))
+			t.Cleanup(server.Close)
+			session := NewSession(appcli.NewClient(server.URL, "acme", "token", nil, false), "acme", "")
+			session.Scope = Scope{SiteID: "site-1", SiteName: "Site One"}
+			if test.initialScope != nil {
+				session.Scope = *test.initialScope
+			}
+			if test.cachedRacks != nil {
+				session.Cache.Set("rack", test.cachedRacks)
+			}
+			command := requireTUICommand(t, "rack firmware-state get")
+			require.NotNil(t, command.Run)
+
+			args := test.args
+			if test.completionInput != "" {
+				// Execute the first offered completion through the same argument
+				// parser and registered command used when the user accepts it.
+				suggestions := getAllSuggestions(session, test.completionInput, []string{command.Name})
+				require.Equal(t, test.wantSuggestions, suggestions)
+				if test.initialScope != nil {
+					// Only executing the completed command may persist the new Site.
+					assert.Equal(t, *test.initialScope, session.Scope)
+					assert.Equal(t, test.cachedRacks, session.Cache.Get("rack"))
+				}
+				var parseErr error
+				args, parseErr = splitCommandArguments(strings.TrimPrefix(suggestions[0], command.Name+" "))
+				require.NoError(t, parseErr)
+			}
+
+			var runErr error
+			output := captureStdout(func() {
+				runErr = command.Run(session, args)
+			})
+
+			require.NoError(t, runErr)
+			assert.Equal(t, test.listCalls, listCalls.Load())
+			assert.Equal(t, int32(1), stateCalls.Load())
+			assert.Contains(t, output, `"components"`)
+		})
+	}
+}
+
+// testGeneratedTrayState_Selectors distinguishes direct MAC reads from names
+// that need inventory resolution before reaching a tray state endpoint.
+func testGeneratedTrayState_Selectors(t *testing.T) {
+	for _, test := range []struct {
+		command  string
+		endpoint string
+		selector string
+		id       string
+		lookup   bool
+	}{
+		// Firmware must send the MAC directly to its read endpoint.
+		{command: "tray firmware-state get", endpoint: "firmware", selector: "aa:bb:cc:dd:ee:ff", id: "aa:bb:cc:dd:ee:ff"},
+		// Power also accepts MACs at the API, even before inventory assigns a managed ID.
+		{command: "tray power-state get", endpoint: "power", selector: "aa:bb:cc:dd:ee:ff", id: "aa:bb:cc:dd:ee:ff"},
+		// A name must still resolve to the managed component ID through inventory.
+		{command: "tray firmware-state get", endpoint: "firmware", selector: "Tray One", id: "managed-tray", lookup: true},
+	} {
+		t.Run(test.endpoint+"/"+test.selector, func(t *testing.T) {
+			path := "/v2/org/acme/nico/tray/" + test.id + "/" + test.endpoint
+			requests := make(chan string, 10)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests <- r.Method + " " + r.URL.Path
+				assert.Equal(t, "site-1", r.URL.Query().Get("siteId"))
+				if test.lookup && r.Method == http.MethodGet && r.URL.Path == "/v2/org/acme/nico/tray" {
+					w.Header().Set("Content-Type", "application/json")
+					_, err := io.WriteString(w, `[{"id":"managed-tray","name":"Tray One","type":"NVSwitch"}]`)
+					assert.NoError(t, err)
+					return
+				}
+				if r.Method != http.MethodGet || r.URL.Path != path {
+					http.NotFound(w, r)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, err := io.WriteString(w, `{"id":null,"type":"NVSwitch","rackId":null,"actual":{},"desired":{},"operations":{}}`)
+				assert.NoError(t, err)
+			}))
+			t.Cleanup(server.Close)
+			session := NewSession(appcli.NewClient(server.URL, "acme", "token", nil, false), "acme", "")
+			session.Scope = Scope{SiteID: "site-1", SiteName: "Site One"}
+
+			command := requireTUICommand(t, test.command)
+			var runErr error
+			output := captureStdout(func() {
+				runErr = command.Run(session, []string{test.selector})
+			})
+
+			require.NoError(t, runErr)
+			assert.Contains(t, output, "NVSwitch")
+			if test.lookup {
+				require.Len(t, requests, 2, "a name requires inventory resolution before reading state")
+				assert.Equal(t, "GET /v2/org/acme/nico/tray", <-requests)
+			} else {
+				require.Len(t, requests, 1, "an explicit MAC bypasses inventory-name resolution")
+			}
+			assert.Equal(t, "GET "+path, <-requests)
 		})
 	}
 }

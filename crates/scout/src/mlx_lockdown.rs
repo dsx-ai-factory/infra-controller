@@ -657,11 +657,13 @@ mod tests {
                 command: Some(fac::mlx_device_action::Command::Lockdown(task)),
             }],
             Ok(config),
+            None,
             |_| panic!("lockdown commands never use the legacy discovery"),
             |request| {
                 published = Some(request);
                 std::future::ready(Ok(pb::PublishMlxObservationReportResponse::default()))
             },
+            &carbide_instrument::Instrumentation::noop(),
         )
         .await;
         published.map(|request| request.report.unwrap().observations)
@@ -796,9 +798,11 @@ esac
         let helper = std::env::current_exe()
             .unwrap()
             .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .expect("test executable has no fifth-level parent directory")
             .join("mlx-firmware-supervisor");
         assert!(
             helper.is_file(),

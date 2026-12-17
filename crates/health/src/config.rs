@@ -15,19 +15,22 @@
  * limitations under the License.
  */
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Debug;
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use figment::providers::{Env, Format, Serialized, Toml};
 use figment::value::{Dict, Map, Value};
 use figment::{Error as FigmentError, Figment, Metadata, Profile, Provider};
+use glob::Pattern;
 use mac_address::MacAddress;
 use rustls_pki_types::DnsName;
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_with::{DisplayFromStr, serde_as};
 use tokio::sync::Semaphore;
 use url::Url;
 
@@ -35,6 +38,9 @@ use crate::collectors::CANCELLED_CONNECT_GRACE;
 use crate::metrics::BmcLatencyAttribute;
 
 const MAX_GNMI_RECONCILE_INTERVAL: Duration = Duration::from_secs(366 * 24 * 60 * 60);
+const MIN_SSE_SUBSCRIPTION_IDLE_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_SSE_SUBSCRIPTION_IDLE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const MAX_SSE_SUBSCRIPTION_VERIFICATION_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_BMC_REQUEST_CONCURRENCY: NonZeroUsize = NonZeroUsize::MIN.saturating_add(3);
 const ENDPOINT_SOURCES_CONFIG_KEY: &str = "endpoint_sources";
 const NICO_API_CONFIG_KEY: &str = "nico_api";
@@ -79,9 +85,10 @@ pub struct Config {
 
     pub sinks: SinksConfig,
 
-    /// Global token bucket that every collector iteration waits on before it
-    /// runs. Disabled by default; a `[rate_limit]` table enables it, with
-    /// defaults for any omitted field.
+    /// Shared token bucket for polling iterations. TCP reachability probes
+    /// use their configured interval. SSE verification uses its idle timer.
+    /// A `[rate_limit]` table enables the bucket and applies defaults to
+    /// omitted fields.
     pub rate_limit: Configurable<RateLimitConfig>,
 
     pub collectors: CollectorsConfig,
@@ -113,9 +120,16 @@ pub struct Config {
     #[serde(with = "humantime_serde")]
     pub endpoint_discovery_interval: Duration,
 
-    /// Budget for draining started collectors on SIGTERM or SIGINT; collectors
-    /// still running when it passes are abandoned. Defaults to 20 seconds and
-    /// must be greater than zero.
+    /// Budget for graceful shutdown, starting when the service observes SIGTERM
+    /// or SIGINT. Discovery completion, collector draining, and the sink flush
+    /// share one deadline: collectors that run up to it leave the sink flush no
+    /// time. The deadline stops waiting but does not guarantee that remaining
+    /// collectors and sink deliveries terminate immediately; records still
+    /// queued or in delivery at the deadline are logged as dropped, and records
+    /// an abandoned collector never queued are not counted. Counts are in
+    /// queued entries and are approximate for entries in transit at the
+    /// deadline and for partially rejected OTLP exports. Defaults to 20 seconds
+    /// and must be greater than zero.
     #[serde(with = "humantime_serde")]
     pub shutdown_timeout: Duration,
 
@@ -636,9 +650,30 @@ pub struct TracingSinkConfig {
     pub include_diagnostics: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+/// Startup settings for the Prometheus sink. Changes require a restart.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
-pub struct PrometheusSinkConfig {}
+pub struct PrometheusSinkConfig {
+    /// Export per-component report severity and observation time on `/metrics`. Defaults to `false`.
+    pub component_health_state: bool,
+
+    /// Offer negotiated gzip on `/telemetry`. Defaults to `false`.
+    pub gzip: bool,
+
+    /// Gzip compression level from 1 through 9. Defaults to 1 and is validated
+    /// whenever the sink is enabled, including when gzip is disabled.
+    pub gzip_level: u32,
+}
+
+impl Default for PrometheusSinkConfig {
+    fn default() -> Self {
+        Self {
+            component_health_state: false,
+            gzip: false,
+            gzip_level: 1,
+        }
+    }
+}
 
 /// Configuration for the JSONL log file sink.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -713,11 +748,27 @@ pub struct OtlpTargetConfig {
     /// Maximum number of entries waiting in each signal queue for this target.
     ///
     /// Logs and metrics have independent queues of this size. When a queue is
-    /// full, inserting a new identity drops its oldest entry. The active export
-    /// batch is bounded separately by `batch_size`. Defaults to 32,768 and must
-    /// be greater than zero.
+    /// full, inserting a new identity drops its oldest entry; the metric queue
+    /// drops the oldest entry of one shard, see `metric_queue_shards`. The
+    /// active export batch is bounded separately by `batch_size`. Defaults to
+    /// 32,768 and must be greater than zero.
     #[serde(default = "OtlpTargetConfig::default_queue_capacity")]
     pub queue_capacity: usize,
+
+    /// Number of independently locked shards that hold this target's metric
+    /// queue.
+    ///
+    /// Entries are assigned to shards by identity, so collectors on different
+    /// threads seldom wait for each other when they enqueue. Entries leave a
+    /// shard in arrival order, and the shards are exported from in turn. A
+    /// full queue drops the oldest entry of the new identity's shard, or of
+    /// another shard when that one is empty. With one shard the whole metric
+    /// queue is exported in arrival order and drops its oldest entry. Omit to
+    /// use one shard for every 1,024 entries of `queue_capacity`, at least one
+    /// and at most 64. Must be greater than zero and no greater than
+    /// `queue_capacity` or 1,024. The log queue is not sharded.
+    #[serde(default)]
+    pub metric_queue_shards: Option<NonZeroUsize>,
 
     /// Maximum encoded size, in bytes, of one export request.
     ///
@@ -768,6 +819,11 @@ impl OtlpTargetConfig {
     pub(crate) const DEFAULT_QUEUE_CAPACITY: usize = 32_768;
     pub(crate) const DEFAULT_MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
     pub(crate) const DEFAULT_MAX_CONCURRENT_EXPORTS: usize = 4;
+    const DEFAULT_ENTRIES_PER_METRIC_QUEUE_SHARD: usize = 1024;
+    const DEFAULT_MAX_METRIC_QUEUE_SHARDS: usize = 64;
+    /// Every shard is allocated when the queue is created and looked at when
+    /// the queue is drained, whether or not it holds entries.
+    const MAX_METRIC_QUEUE_SHARDS: usize = 1024;
 
     fn default_batch_size() -> usize {
         512
@@ -775,6 +831,21 @@ impl OtlpTargetConfig {
 
     fn default_queue_capacity() -> usize {
         Self::DEFAULT_QUEUE_CAPACITY
+    }
+
+    /// The shard count of a metric queue whose `metric_queue_shards` is
+    /// omitted.
+    pub(crate) fn default_metric_queue_shards(queue_capacity: usize) -> NonZeroUsize {
+        let shards = (queue_capacity / Self::DEFAULT_ENTRIES_PER_METRIC_QUEUE_SHARD)
+            .min(Self::DEFAULT_MAX_METRIC_QUEUE_SHARDS);
+
+        NonZeroUsize::new(shards).unwrap_or(NonZeroUsize::MIN)
+    }
+
+    /// The number of shards that hold this target's metric queue.
+    pub(crate) fn metric_queue_shard_count(&self) -> NonZeroUsize {
+        self.metric_queue_shards
+            .unwrap_or_else(|| Self::default_metric_queue_shards(self.queue_capacity))
     }
 
     fn default_max_request_bytes() -> usize {
@@ -798,6 +869,21 @@ impl OtlpTargetConfig {
 
         if self.queue_capacity == 0 {
             return Err(format!("{path}.queue_capacity must be greater than 0"));
+        }
+
+        if let Some(shards) = self.metric_queue_shards {
+            if shards.get() > Self::MAX_METRIC_QUEUE_SHARDS {
+                return Err(format!(
+                    "{path}.metric_queue_shards must not be greater than {}",
+                    Self::MAX_METRIC_QUEUE_SHARDS
+                ));
+            }
+
+            if shards.get() > self.queue_capacity {
+                return Err(format!(
+                    "{path}.metric_queue_shards must not be greater than queue_capacity"
+                ));
+            }
         }
 
         if self.max_request_bytes == 0 {
@@ -1094,7 +1180,7 @@ pub struct CollectorsConfig {
     /// Firmware collector configuration (if present, firmware collector is enabled)
     pub firmware: Configurable<FirmwareCollectorConfig>,
 
-    /// Power shelf Manager collector configuration (if present, manager collector is enabled).
+    /// Redfish Manager collector configuration (if present, manager collector is enabled).
     pub manager: Configurable<ManagerCollectorConfig>,
 
     /// Leak detector collector configuration (if present, leak detector collector is enabled)
@@ -1164,6 +1250,9 @@ pub enum ReachabilityLogMode {
 /// remains the source of truth for whether its target and port exist. Each
 /// completed probe is sent to configured metric sinks; configured log sinks
 /// receive policy-selected records.
+/// Each probe reports both reachability and elapsed seconds, including time
+/// spent waiting for a refusal or timeout. Filter by reachable state 1 to
+/// measure successful connections only.
 /// Results never create health reports. It is disabled by default.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -1372,6 +1461,9 @@ pub struct ProcessorsConfig {
 
     /// Rack-level leak processor: aggregates tray leak reports per rack.
     pub rack_leak: Configurable<RackLeakProcessorConfig>,
+
+    /// Projects source collector observations into structured resource-status logs.
+    pub resource_status: Configurable<ResourceStatusProcessorConfig>,
 }
 
 impl Default for ProcessorsConfig {
@@ -1379,9 +1471,15 @@ impl Default for ProcessorsConfig {
         Self {
             leak_detection: Configurable::Enabled(LeakDetectionProcessorConfig::default()),
             rack_leak: Configurable::Enabled(RackLeakProcessorConfig::default()),
+            resource_status: Configurable::Disabled,
         }
     }
 }
+
+/// Configuration for structured Redfish resource-status log projection.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ResourceStatusProcessorConfig {}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -1414,6 +1512,7 @@ impl Default for RackLeakProcessorConfig {
     }
 }
 
+#[serde_as]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SensorCollectorConfig {
@@ -1423,6 +1522,11 @@ pub struct SensorCollectorConfig {
 
     /// Include sensor thresholds in the metrics attributes.
     pub include_sensor_thresholds: bool,
+
+    /// Case-sensitive globs for full Redfish sensor resource IDs. An empty list
+    /// selects all discovered sensors. A nonempty list selects only matches.
+    #[serde_as(as = "Arc<Vec<DisplayFromStr>>")]
+    pub(crate) include_sensor_paths: Arc<Vec<Pattern>>,
 }
 
 impl Default for SensorCollectorConfig {
@@ -1430,6 +1534,7 @@ impl Default for SensorCollectorConfig {
         Self {
             sensor_fetch_interval: Duration::from_secs(60),
             include_sensor_thresholds: true,
+            include_sensor_paths: Arc::default(),
         }
     }
 }
@@ -1453,7 +1558,7 @@ impl Default for FirmwareCollectorConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ManagerCollectorConfig {
-    /// Interval between power-shelf manager (PMC) status polls.
+    /// Interval between Redfish Manager polls.
     #[serde(with = "humantime_serde")]
     pub poll_interval: Duration,
 }
@@ -1476,6 +1581,14 @@ pub struct LeakDetectorCollectorConfig {
     /// Interval between thermal subsystem leak detector discovery refreshes.
     #[serde(with = "humantime_serde")]
     pub state_refresh_interval: Duration,
+
+    /// Redfish `Id`s of aggregate leak detectors, which roll up the other
+    /// detectors on their chassis. Each entry must equal the last segment of
+    /// a detector's `@odata.id` exactly. Aggregates are ignored when their
+    /// chassis exposes individual detectors. If the chassis exposes only
+    /// aggregates, all are reported. Defaults to `["leakage_aggr"]`; `[]`
+    /// reports every detector.
+    pub aggregate_detector_ids: BTreeSet<String>,
 }
 
 impl Default for LeakDetectorCollectorConfig {
@@ -1483,6 +1596,7 @@ impl Default for LeakDetectorCollectorConfig {
         Self {
             poll_interval: Duration::from_secs(60),
             state_refresh_interval: Duration::from_secs(60 * 30),
+            aggregate_detector_ids: BTreeSet::from(["leakage_aggr".to_string()]),
         }
     }
 }
@@ -1550,6 +1664,19 @@ pub struct SseLogConfig {
     #[serde(with = "humantime_serde")]
     pub close_timeout: Duration,
 
+    /// Time before checking an identified subscription. The timer starts when
+    /// the collector accepts the stream and resets after a payload or a check
+    /// that leaves the stream open. Defaults to 5 minutes. The allowed range is
+    /// 1 second to 1 hour.
+    #[serde(with = "humantime_serde")]
+    pub subscription_idle_interval: Duration,
+
+    /// Deadline for one verification GET, including waits for a request slot
+    /// and a read lock on the installed credentials. Defaults to 10 seconds
+    /// and must be positive and at most 60 seconds.
+    #[serde(with = "humantime_serde")]
+    pub subscription_verification_timeout: Duration,
+
     /// Delete every SSE destination on a BMC at its cap. Enable only where
     /// hw-health is the BMC's sole SSE consumer. Has no effect on BMCs that drop
     /// a capped SSE open without an HTTP response (LiteOn). Disabled by default.
@@ -1567,6 +1694,8 @@ impl Default for SseLogConfig {
             initial_backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(30),
             close_timeout: Duration::from_secs(5),
+            subscription_idle_interval: Duration::from_secs(300),
+            subscription_verification_timeout: Duration::from_secs(10),
             reap_on_cap: false,
         }
     }
@@ -1591,6 +1720,36 @@ impl SseLogConfig {
 
         if self.close_timeout.is_zero() {
             return Err("[collectors.logs.sse].close_timeout must be greater than 0".to_string());
+        }
+
+        Self::validate_subscription_timers(
+            self.subscription_idle_interval,
+            self.subscription_verification_timeout,
+        )
+    }
+
+    /// Validate the timer bounds before enabling subscription verification.
+    pub(crate) fn validate_subscription_timers(
+        idle_interval: Duration,
+        verification_timeout: Duration,
+    ) -> Result<(), String> {
+        if !(MIN_SSE_SUBSCRIPTION_IDLE_INTERVAL..=MAX_SSE_SUBSCRIPTION_IDLE_INTERVAL)
+            .contains(&idle_interval)
+        {
+            return Err(format!(
+                "[collectors.logs.sse].subscription_idle_interval must be between {}s and {}s",
+                MIN_SSE_SUBSCRIPTION_IDLE_INTERVAL.as_secs(),
+                MAX_SSE_SUBSCRIPTION_IDLE_INTERVAL.as_secs()
+            ));
+        }
+
+        if verification_timeout.is_zero()
+            || verification_timeout > MAX_SSE_SUBSCRIPTION_VERIFICATION_TIMEOUT
+        {
+            return Err(format!(
+                "[collectors.logs.sse].subscription_verification_timeout must be greater than 0 and at most {}s",
+                MAX_SSE_SUBSCRIPTION_VERIFICATION_TIMEOUT.as_secs()
+            ));
         }
 
         Ok(())
@@ -2615,7 +2774,9 @@ impl Default for NvueRestConfig {
 
 /// Supported NVUE REST API paths.
 /// - system_health_enabled: Poll `/nvue_v1/system/health`.
-/// - system_reboot_reason_enabled: Poll `/nvue_v1/system/reboot/reason`.
+/// - system_reboot_reason_enabled: Poll `/nvue_v1/system/reboot/reason`. When a
+///   log sink is enabled, also read `/nvue_v1/system` once per reported `gentime`
+///   for the switch time zone, which converts `gentime` to RFC 3339.
 /// - cluster_apps_enabled: Poll `/nvue_v1/cluster/apps`.
 /// - sdn_partitions_enabled: Poll `/nvue_v1/sdn/partition` (including per-partition details)
 /// - interfaces_enabled: Poll `/nvue_v1/interface`.
@@ -2808,8 +2969,9 @@ impl<P: Provider> Provider for CanonicalNicoApiProvider<P> {
 }
 
 impl Config {
-    /// Loads defaults, an optional TOML file, and `CARBIDE_HEALTH__` environment
-    /// overrides, in that order, then validates the resulting configuration.
+    /// Loads defaults, an optional TOML file, `CARBIDE_HEALTH__` environment
+    /// overrides, and `NICO_HEALTH__` environment overrides, in that order, then
+    /// validates the resulting configuration.
     /// Malformed enabled sections return an error instead of falling back to defaults.
     pub fn load(config_path: Option<&Path>) -> Result<Self, String> {
         let mut figment = Figment::new().merge(Serialized::defaults(Config::default()));
@@ -2818,17 +2980,24 @@ impl Config {
             figment = figment.merge(CanonicalNicoApiProvider(Toml::file(path)));
         }
 
-        figment = figment.merge(CanonicalNicoApiProvider(
-            Env::prefixed("CARBIDE_HEALTH__").split("__"),
-        ));
+        // Dual-prefix for the carbide->nico transition; NICO_HEALTH__ wins if both set.
+        figment = figment
+            .merge(CanonicalNicoApiProvider(
+                Env::prefixed("CARBIDE_HEALTH__").split("__"),
+            ))
+            .merge(CanonicalNicoApiProvider(
+                Env::prefixed("NICO_HEALTH__").split("__"),
+            ));
 
         let config: Config = figment.extract().map_err(|error| {
             let sources = match config_path {
                 Some(path) => format!(
-                    "{} and CARBIDE_HEALTH__ environment variables",
+                    "{} and CARBIDE_HEALTH__/NICO_HEALTH__ environment variables",
                     path.display()
                 ),
-                None => "defaults and CARBIDE_HEALTH__ environment variables".to_string(),
+                None => {
+                    "defaults and CARBIDE_HEALTH__/NICO_HEALTH__ environment variables".to_string()
+                }
             };
 
             let location = if error.path.is_empty() {
@@ -2880,6 +3049,12 @@ impl Config {
                 "bmc_request_concurrency must not exceed {}",
                 Semaphore::MAX_PERMITS
             ));
+        }
+
+        if let Configurable::Enabled(prometheus) = &self.sinks.prometheus
+            && !(1..=9).contains(&prometheus.gzip_level)
+        {
+            return Err("sinks.prometheus.gzip_level must be from 1 through 9".to_string());
         }
 
         self.metrics.validate()?;
@@ -3133,6 +3308,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn prometheus_gzip_defaults_bounds_and_disabled_payloads() {
+        let invalid_level = "sinks.prometheus.gzip_level must be from 1 through 9";
+
+        value_scenarios!(run = |input: &str| {
+            let config: Config = Figment::new().merge(Toml::string(input)).extract().unwrap();
+
+            let settings = config.sinks.prometheus.as_option().map(|sink| (sink.gzip, sink.gzip_level));
+
+            (settings, config.validate())
+        };
+            "defaults" {
+                "" => (Some((false, 1)), Ok(())),
+                "[sinks.prometheus]\nenabled = true" => (Some((false, 1)), Ok(())),
+            }
+
+            "gzip settings" {
+                "[sinks.prometheus]\ngzip = true" => (Some((true, 1)), Ok(())),
+                "[sinks.prometheus]\ngzip = true\ngzip_level = 9" => (Some((true, 9)), Ok(())),
+            }
+
+            "invalid levels" {
+                "[sinks.prometheus]\ngzip_level = 0" => (Some((false, 0)), Err(invalid_level.into())),
+                "[sinks.prometheus]\ngzip = true\ngzip_level = 10" =>
+                    (Some((true, 10)), Err(invalid_level.into())),
+            }
+
+            "disabled malformed payload" {
+                "[sinks.prometheus]\nenabled = false\ngzip = 1\ngzip_level = \"invalid\"" =>
+                    (None, Ok(())),
+            }
+        );
+    }
+
+    #[test]
     fn gnmi_reconciliation_config_contract() {
         for (input, seconds, valid) in [
             ("", None, true),
@@ -3229,6 +3438,7 @@ mod tests {
             queue_capacity: OtlpTargetConfig::DEFAULT_QUEUE_CAPACITY,
             max_request_bytes: OtlpTargetConfig::DEFAULT_MAX_REQUEST_BYTES,
             max_concurrent_exports: OtlpTargetConfig::DEFAULT_MAX_CONCURRENT_EXPORTS,
+            metric_queue_shards: None,
             flush_interval: Duration::from_secs(2),
             include_diagnostics: false,
             include_alert_details: false,
@@ -3355,6 +3565,7 @@ mod tests {
 
         assert!(config.collectors.sensors.is_enabled());
         assert!(config.collectors.firmware.is_enabled());
+        assert!(config.processors.resource_status.is_enabled());
         if let Configurable::Enabled(ref manager) = config.collectors.manager {
             assert_eq!(manager.poll_interval, Duration::from_secs(120));
         } else {
@@ -3408,6 +3619,10 @@ mod tests {
                 leak_detector.state_refresh_interval,
                 Duration::from_secs(1800)
             );
+            assert_eq!(
+                leak_detector.aggregate_detector_ids,
+                BTreeSet::from(["leakage_aggr".to_string()])
+            );
         } else {
             panic!("leak detector collector is disabled")
         }
@@ -3446,6 +3661,34 @@ mod tests {
         } else {
             panic!("nvue config should be enabled in example config");
         }
+    }
+
+    #[test]
+    fn component_health_state_is_opt_in() {
+        let config = |prometheus| {
+            Figment::new()
+                .merge(Toml::string(prometheus))
+                .extract::<Config>()
+                .unwrap()
+        };
+
+        assert!(
+            !config("")
+                .sinks
+                .prometheus
+                .as_option()
+                .unwrap()
+                .component_health_state
+        );
+
+        assert!(
+            config("[sinks.prometheus]\ncomponent_health_state = true")
+                .sinks
+                .prometheus
+                .as_option()
+                .unwrap()
+                .component_health_state
+        );
     }
 
     #[test]
@@ -3529,6 +3772,7 @@ cache_size = 50
         }
 
         assert!(!config.collectors.firmware.is_enabled());
+        assert!(!config.processors.resource_status.is_enabled());
         if let Configurable::Enabled(ref manager) = config.collectors.manager {
             assert_eq!(manager.poll_interval, Duration::from_secs(300));
         } else {
@@ -4095,6 +4339,37 @@ include_diagnostics = true
     }
 
     #[test]
+    fn metric_queue_shard_count_follows_the_setting_or_the_queue_capacity() {
+        value_scenarios!(run = |(queue_capacity, metric_queue_shards): (usize, usize)| {
+            OtlpTargetConfig {
+                queue_capacity,
+                metric_queue_shards: NonZeroUsize::new(metric_queue_shards),
+                ..otlp_target("http://site.example:4317")
+            }
+            .metric_queue_shard_count()
+            .get()
+        };
+            "omitted: one shard for every 1,024 entries" {
+                (1, 0) => 1,
+                (2047, 0) => 1,
+                (2048, 0) => 2,
+                (OtlpTargetConfig::DEFAULT_QUEUE_CAPACITY, 0) => 32,
+            }
+
+            "omitted: at most 64 shards" {
+                (65 * 1024, 0) => 64,
+                (1_048_576, 0) => 64,
+            }
+
+            "configured" {
+                (OtlpTargetConfig::DEFAULT_QUEUE_CAPACITY, 1) => 1,
+                (1_048_576, 256) => 256,
+                (16, 16) => 16,
+            }
+        );
+    }
+
+    #[test]
     fn otlp_target_list_parses_independent_settings() {
         let otlp: OtlpSinkConfig = Figment::new()
             .merge(Toml::string(
@@ -4106,6 +4381,7 @@ endpoint = "https://site.example:4317"
 endpoint = "https://central.example:4317"
 batch_size = 1024
 queue_capacity = 2048
+metric_queue_shards = 4
 flush_interval = "5s"
 include_diagnostics = true
 include_alert_details = true
@@ -4135,6 +4411,8 @@ reload_interval = "30s"
         assert_eq!(targets[0].flush_interval, Duration::from_secs(2));
         assert_eq!(targets[1].batch_size, 1024);
         assert_eq!(targets[1].queue_capacity, 2048);
+        assert_eq!(targets[0].metric_queue_shards, None);
+        assert_eq!(targets[1].metric_queue_shards, NonZeroUsize::new(4));
         assert_eq!(targets[1].flush_interval, Duration::from_secs(5));
         assert!(targets[1].include_diagnostics);
         assert!(!targets[0].include_alert_details);
@@ -4213,6 +4491,48 @@ reload_interval = "30s"
                 IndexedOtlpTarget {
                     index: 2,
                     target: OtlpTargetConfig {
+                        queue_capacity: 8,
+                        metric_queue_shards: NonZeroUsize::new(8),
+                        ..otlp_target("http://site.example:4317")
+                    },
+                } => Yields(()),
+
+                IndexedOtlpTarget {
+                    index: 2,
+                    target: OtlpTargetConfig {
+                        queue_capacity: 8,
+                        metric_queue_shards: NonZeroUsize::new(9),
+                        ..otlp_target("http://site.example:4317")
+                    },
+                } => FailsWith(
+                    "sinks.otlp.targets[2].metric_queue_shards must not be greater than queue_capacity"
+                        .to_string()
+                ),
+
+                IndexedOtlpTarget {
+                    index: 2,
+                    target: OtlpTargetConfig {
+                        queue_capacity: 1_048_576,
+                        metric_queue_shards: NonZeroUsize::new(1024),
+                        ..otlp_target("http://site.example:4317")
+                    },
+                } => Yields(()),
+
+                IndexedOtlpTarget {
+                    index: 2,
+                    target: OtlpTargetConfig {
+                        queue_capacity: 1_048_576,
+                        metric_queue_shards: NonZeroUsize::new(1025),
+                        ..otlp_target("http://site.example:4317")
+                    },
+                } => FailsWith(
+                    "sinks.otlp.targets[2].metric_queue_shards must not be greater than 1024"
+                        .to_string()
+                ),
+
+                IndexedOtlpTarget {
+                    index: 2,
+                    target: OtlpTargetConfig {
                         max_request_bytes: 0,
                         ..otlp_target("http://site.example:4317")
                     },
@@ -4224,6 +4544,7 @@ reload_interval = "30s"
                     index: 2,
                     target: OtlpTargetConfig {
                         max_concurrent_exports: 0,
+                        metric_queue_shards: None,
                         ..otlp_target("http://site.example:4317")
                     },
                 } => FailsWith(
@@ -4406,6 +4727,7 @@ reload_interval = "30s"
                             max_request_bytes: OtlpTargetConfig::DEFAULT_MAX_REQUEST_BYTES,
                             max_concurrent_exports:
                                 OtlpTargetConfig::DEFAULT_MAX_CONCURRENT_EXPORTS,
+                            metric_queue_shards: None,
                             flush_interval: Duration::from_secs(2),
                             include_diagnostics: false,
                             include_alert_details: false,
@@ -4448,6 +4770,7 @@ reload_interval = "30s"
                             max_request_bytes: OtlpTargetConfig::DEFAULT_MAX_REQUEST_BYTES,
                             max_concurrent_exports:
                                 OtlpTargetConfig::DEFAULT_MAX_CONCURRENT_EXPORTS,
+                            metric_queue_shards: None,
                             flush_interval: Duration::from_secs(2),
                             include_diagnostics: true,
                             include_alert_details: false,
@@ -4470,6 +4793,7 @@ reload_interval = "30s"
                                 max_request_bytes: OtlpTargetConfig::DEFAULT_MAX_REQUEST_BYTES,
                                 max_concurrent_exports:
                                     OtlpTargetConfig::DEFAULT_MAX_CONCURRENT_EXPORTS,
+                                metric_queue_shards: None,
                                 flush_interval: Duration::from_secs(2),
                                 include_diagnostics: false,
                                 include_alert_details: false,
@@ -4482,6 +4806,7 @@ reload_interval = "30s"
                                 max_request_bytes: OtlpTargetConfig::DEFAULT_MAX_REQUEST_BYTES,
                                 max_concurrent_exports:
                                     OtlpTargetConfig::DEFAULT_MAX_CONCURRENT_EXPORTS,
+                                metric_queue_shards: None,
                                 flush_interval: Duration::from_secs(2),
                                 include_diagnostics: true,
                                 include_alert_details: false,
@@ -4532,6 +4857,7 @@ reload_interval = "30s"
                             max_request_bytes: OtlpTargetConfig::DEFAULT_MAX_REQUEST_BYTES,
                             max_concurrent_exports:
                                 OtlpTargetConfig::DEFAULT_MAX_CONCURRENT_EXPORTS,
+                            metric_queue_shards: None,
                             flush_interval: Duration::from_secs(2),
                             include_diagnostics: false,
                             include_alert_details: false,
@@ -4661,6 +4987,80 @@ reload_interval = "30s"
                 (&[][..], &["CARBIDE_API", "NICO_API"][..]) => "https://nico-api.example:1079/".to_string(),
             }
         );
+    }
+
+    #[test]
+    #[allow(clippy::result_large_err)] // Figment controls the error representation.
+    fn env_prefixes_layer_over_defaults() {
+        // Loads the config inside a jail with only the given environment variables set.
+        let load_with = |vars: &[(&str, &str)]| {
+            let mut config = None;
+            figment::Jail::expect_with(|jail| {
+                jail.clear_env();
+                for (key, value) in vars {
+                    jail.set_env(key, value);
+                }
+                config = Some(Config::load(None).expect("config should load"));
+                Ok(())
+            });
+            config.expect("config should be produced")
+        };
+        let nico_api_url = |config: &Config| {
+            config
+                .endpoint_sources
+                .carbide_api
+                .as_option()
+                .expect("NICo API source should stay enabled")
+                .api_url
+                .to_string()
+        };
+
+        // 1. Nothing set: compiled-in defaults.
+        let config = load_with(&[]);
+        assert_eq!(config.cache_size, 100);
+        assert_eq!(config.shards_count, 1);
+        assert_eq!(config.bmc_proxy_url, None);
+        assert_eq!(
+            nico_api_url(&config),
+            "https://nico-api.nico-system.svc.cluster.local:1079/"
+        );
+
+        // 2. Legacy CARBIDE_HEALTH__ prefix overrides the defaults.
+        let legacy = [
+            ("CARBIDE_HEALTH__CACHE_SIZE", "250"),
+            ("CARBIDE_HEALTH__SHARDS_COUNT", "3"),
+            (
+                "CARBIDE_HEALTH__BMC_PROXY_URL",
+                "https://legacy-proxy.example/",
+            ),
+            (
+                "CARBIDE_HEALTH__ENDPOINT_SOURCES__CARBIDE_API__API_URL",
+                "https://carbide-api.example:1079/",
+            ),
+        ];
+        let config = load_with(&legacy);
+        assert_eq!(config.cache_size, 250);
+        assert_eq!(config.shards_count, 3);
+        assert_eq!(
+            config.bmc_proxy_url.as_ref().map(ToString::to_string),
+            Some("https://legacy-proxy.example/".to_string())
+        );
+        assert_eq!(nico_api_url(&config), "https://carbide-api.example:1079/");
+
+        // 3. NICO_HEALTH__ overrides one legacy key; the other legacy keys still apply.
+        let mut both = legacy.to_vec();
+        both.push(("NICO_HEALTH__CACHE_SIZE", "999"));
+        let config = load_with(&both);
+        assert_eq!(
+            config.cache_size, 999,
+            "NICO_HEALTH__ should win over CARBIDE_HEALTH__"
+        );
+        assert_eq!(config.shards_count, 3);
+        assert_eq!(
+            config.bmc_proxy_url.as_ref().map(ToString::to_string),
+            Some("https://legacy-proxy.example/".to_string())
+        );
+        assert_eq!(nico_api_url(&config), "https://carbide-api.example:1079/");
     }
 
     #[test]
@@ -5384,6 +5784,76 @@ interface_paths = [["state", "oper-status"], ["phy-diag", "state", "raw-ber"]]
 
     #[test]
     #[allow(clippy::result_large_err)] // Figment controls the error representation.
+    fn sensor_path_filter_config() {
+        figment::Jail::expect_with(|jail| {
+            jail.clear_env();
+
+            for (contents, expected) in [
+                ("[collectors.sensors]", &[][..]),
+                ("[collectors.sensors]\ninclude_sensor_paths = []", &[]),
+                (
+                    r#"[collectors.sensors]
+include_sensor_paths = ["/redfish/v1/Chassis/*/Sensors/*Power*"]"#,
+                    &["/redfish/v1/Chassis/*/Sensors/*Power*"],
+                ),
+            ] {
+                jail.create_file("health.toml", contents)?;
+
+                let config = Config::load(Some(Path::new("health.toml"))).expect("valid config");
+
+                let sensors = config
+                    .collectors
+                    .sensors
+                    .as_option()
+                    .expect("enabled sensors");
+
+                let paths: Vec<_> = sensors
+                    .include_sensor_paths
+                    .iter()
+                    .map(Pattern::as_str)
+                    .collect();
+
+                assert_eq!(paths, expected);
+            }
+
+            jail.create_file(
+                "health.toml",
+                r#"[collectors.sensors]
+include_sensor_paths = ["/redfish/v1/Chassis/1/Sensors/Power", "/redfish/v1/["]"#,
+            )?;
+
+            let error = Config::load(Some(Path::new("health.toml")))
+                .expect_err("invalid glob should fail startup");
+
+            assert!(error.contains("collectors.sensors"), "{error}");
+            assert!(error.contains("include_sensor_paths.1"), "{error}");
+
+            jail.set_env(
+                "NICO_HEALTH__COLLECTORS__SENSORS__INCLUDE_SENSOR_PATHS",
+                r#"["/redfish/v1/Chassis/*/Sensors/*Power*"]"#,
+            );
+
+            let config = Config::load(Some(Path::new("health.toml"))).expect("valid env override");
+
+            let sensors = config
+                .collectors
+                .sensors
+                .as_option()
+                .expect("enabled sensors");
+
+            assert_eq!(
+                sensors.include_sensor_paths.as_slice(),
+                ["/redfish/v1/Chassis/*/Sensors/*Power*"
+                    .parse::<Pattern>()
+                    .expect("valid glob")]
+            );
+
+            Ok(())
+        });
+    }
+
+    #[test]
+    #[allow(clippy::result_large_err)] // Figment controls the error representation.
     fn malformed_enabled_sections_fail_configuration_loading() {
         figment::Jail::expect_with(|jail| {
             jail.clear_env();
@@ -6079,7 +6549,7 @@ machine = { id = "fm100htjtiaehv1n5vh67tbmqq4eabcjdng40f7jupsadbedhruh6rag1l0", 
 [[endpoint_sources.static_bmc_endpoints]]
 ip = "10.0.1.1"
 mac = "11:22:33:44:55:66"
-switch = { id = "fsw100htjtiaehv1n5vh67tbmqq4eabcjdng40f7jupsadbedhruh6rag1l0", serial = "SN-SW-001", slot_number = 7, tray_index = 3 }
+switch = { id = "sw100ntp3cjkejbr97jqsqmmge529nn3eicofll0eud2vipdk7285tk9220", serial = "SN-SW-001", slot_number = 7, tray_index = 3 }
 
 [[endpoint_sources.static_bmc_endpoints]]
 ip = "10.0.2.1"
@@ -6124,7 +6594,7 @@ power_shelf = { id = "fps100htjtiaehv1n5vh67tbmqq4eabcjdng40f7jupsadbedhruh6rag1
                 .switch
                 .as_ref()
                 .and_then(|switch| switch.id.as_deref()),
-            Some("fsw100htjtiaehv1n5vh67tbmqq4eabcjdng40f7jupsadbedhruh6rag1l0")
+            Some("sw100ntp3cjkejbr97jqsqmmge529nn3eicofll0eud2vipdk7285tk9220")
         );
         assert_eq!(
             config.endpoint_sources.static_bmc_endpoints[2]
@@ -6215,7 +6685,7 @@ static_credentials_file = "credentials.json"
 [[endpoint_sources.static_bmc_endpoints]]
 ip = "10.0.1.1"
 mac = "11:22:33:44:55:66"
-switch = { id = "fsw100htjtiaehv1n5vh67tbmqq4eabcjdng40f7jupsadbedhruh6rag1l0", serial = "SN-SW-001", endpoint_role = "host", is_primary = true }
+switch = { id = "sw100ntp3cjkejbr97jqsqmmge529nn3eicofll0eud2vipdk7285tk9220", serial = "SN-SW-001", endpoint_role = "host", is_primary = true }
 "#;
 
         let config: Config = Figment::new()
@@ -6247,7 +6717,7 @@ static_credentials_file = "credentials.json"
 [[endpoint_sources.static_bmc_endpoints]]
 ip = "10.0.1.2"
 mac = "11:22:33:44:55:77"
-switch = { id = "fsw100htjtiaehv1n5vh67tbmqq4eabcjdng40f7jupsadbedhruh6rag1l0", serial = "SN-SW-002", endpoint_role = "host", is_primary = false, nmxc_enabled = true, nmxt_enabled = true, nvlink_domain_uuid = "9f4b45ec-705a-4af4-89f7-a112bc9c8f4e" }
+switch = { id = "sw100ntp3cjkejbr97jqsqmmge529nn3eicofll0eud2vipdk7285tk9220", serial = "SN-SW-002", endpoint_role = "host", is_primary = false, nmxc_enabled = true, nmxt_enabled = true, nvlink_domain_uuid = "9f4b45ec-705a-4af4-89f7-a112bc9c8f4e" }
 "#;
 
         let config: Config = Figment::new()
@@ -6531,6 +7001,20 @@ switch = { serial = "SN-SW-001", physical_slot_number = 7, compute_tray_index = 
 
         config.validate().expect("example config should be valid");
 
+        for endpoint in config
+            .endpoint_sources
+            .static_bmc_endpoints
+            .iter()
+            .chain(&config.endpoint_sources.static_switch_host_endpoints)
+        {
+            if let Some(switch) = &endpoint.switch {
+                let id = switch.id.as_deref().expect("example switch ID");
+                let parsed: carbide_uuid::switch::SwitchId =
+                    id.parse().expect("example switch ID should be valid");
+                assert_eq!(parsed.to_string(), id);
+            }
+        }
+
         assert_eq!(config.endpoint_sources.static_bmc_endpoints.len(), 3);
         assert_eq!(
             config.endpoint_sources.static_switch_host_endpoints.len(),
@@ -6557,7 +7041,7 @@ switch = { serial = "SN-SW-001", physical_slot_number = 7, compute_tray_index = 
                 .switch
                 .as_ref()
                 .and_then(|switch| switch.id.as_deref()),
-            Some("fsw100htjtiaehv1n5vh67tbmqq4eabcjdng40f7jupsadbedhruh6rag1l0")
+            Some("sw100ntp3cjkejbr97jqsqmmge529nn3eicofll0eud2vipdk7285tk9220")
         );
         assert_eq!(
             config.endpoint_sources.static_bmc_endpoints[1]
@@ -6638,6 +7122,46 @@ switch = { serial = "SN-SW-001", physical_slot_number = 7, compute_tray_index = 
                     ..SseLogConfig::default()
                 } => FailsWith(
                     "[collectors.logs.sse].max_backoff must be greater than or equal to initial_backoff"
+                        .to_string()
+                ),
+            }
+
+            "subscription verification duration limits" {
+                SseLogConfig {
+                    subscription_idle_interval: Duration::from_secs(3600),
+                    subscription_verification_timeout: Duration::from_secs(60),
+                    ..SseLogConfig::default()
+                } => Yields(()),
+
+                SseLogConfig {
+                    subscription_idle_interval: Duration::from_secs(3601),
+                    ..SseLogConfig::default()
+                } => FailsWith(
+                    "[collectors.logs.sse].subscription_idle_interval must be between 1s and 3600s"
+                        .to_string()
+                ),
+
+                SseLogConfig {
+                    subscription_idle_interval: Duration::from_millis(1),
+                    ..SseLogConfig::default()
+                } => FailsWith(
+                    "[collectors.logs.sse].subscription_idle_interval must be between 1s and 3600s"
+                        .to_string()
+                ),
+
+                SseLogConfig {
+                    subscription_verification_timeout: Duration::ZERO,
+                    ..SseLogConfig::default()
+                } => FailsWith(
+                    "[collectors.logs.sse].subscription_verification_timeout must be greater than 0 and at most 60s"
+                        .to_string()
+                ),
+
+                SseLogConfig {
+                    subscription_verification_timeout: Duration::from_secs(61),
+                    ..SseLogConfig::default()
+                } => FailsWith(
+                    "[collectors.logs.sse].subscription_verification_timeout must be greater than 0 and at most 60s"
                         .to_string()
                 ),
             }
@@ -7052,12 +7576,16 @@ mode = "sse"
 [sse]
 initial_backoff = "2s"
 max_backoff = "1m"
+subscription_idle_interval = "1s"
+subscription_verification_timeout = "500ms"
 "# => Yields(LogsConfigProjection {
                     mode: LogCollectionMode::Sse,
                     validation: Ok(()),
                     configured_sse: Some(SseLogConfig {
                         initial_backoff: Duration::from_secs(2),
                         max_backoff: Duration::from_secs(60),
+                        subscription_idle_interval: Duration::from_secs(1),
+                        subscription_verification_timeout: Duration::from_millis(500),
                         ..SseLogConfig::default()
                     }),
                     configured_periodic: None,
@@ -7065,6 +7593,8 @@ max_backoff = "1m"
                     effective_sse: SseLogConfig {
                         initial_backoff: Duration::from_secs(2),
                         max_backoff: Duration::from_secs(60),
+                        subscription_idle_interval: Duration::from_secs(1),
+                        subscription_verification_timeout: Duration::from_millis(500),
                         ..SseLogConfig::default()
                     },
                     effective_periodic: PeriodicLogConfig::default(),
@@ -7184,6 +7714,16 @@ max_backoff = "45s"
 
         assert_eq!(defaults.initial_backoff, Duration::from_secs(1));
         assert_eq!(defaults.max_backoff, Duration::from_secs(30));
+
+        assert_eq!(
+            defaults.subscription_idle_interval,
+            Duration::from_secs(300)
+        );
+
+        assert_eq!(
+            defaults.subscription_verification_timeout,
+            Duration::from_secs(10)
+        );
     }
 
     #[test]

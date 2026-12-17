@@ -405,6 +405,7 @@ func TestVpc_GetAll(t *testing.T) {
 		VpcIDs                    []uuid.UUID
 		org                       *string
 		networkVirtualizationType *string
+		powerResourceGroup        *string
 		searchQuery               *string
 		status                    *string
 		offset                    *int
@@ -435,7 +436,7 @@ func TestVpc_GetAll(t *testing.T) {
 
 	networkSecurityGroup := testInstanceBuildNetworkSecurityGroup(t, dbSession, tn1, st, "testNetworkSecurityGroup")
 
-	nvlinkLogicalPartition := testBuildNVLinkLogicalPartition(t, dbSession, nil, "test-nvlinklogicalpartition", nil, tn1.Org, tn1.ID, st.ID, cutil.GetPtr(NVLinkLogicalPartitionStatusReady), tnu1.ID)
+	nvlinkLogicalPartition := testBuildNVLinkLogicalPartition(t, dbSession, nil, "test-nvlinklogicalpartition", nil, nil, tn1.Org, tn1.ID, st.ID, cutil.GetPtr(NVLinkLogicalPartitionStatusReady), tnu1.ID)
 
 	totalCount := 30
 
@@ -462,6 +463,13 @@ func TestVpc_GetAll(t *testing.T) {
 
 		vpcs = append(vpcs, *vpc)
 	}
+
+	// One VPC stores a padded DPS resource group name for the trimmed filter case.
+	_, err := VpcSQLDAO{dbSession: dbSession}.Update(ctx, nil, VpcUpdateInput{
+		VpcID:              vpcs[0].ID,
+		PowerResourceGroup: cutil.GetPtr(" rg-filter "),
+	})
+	require.NoError(t, err)
 
 	tests := []struct {
 		name               string
@@ -979,6 +987,20 @@ func TestVpc_GetAll(t *testing.T) {
 			wantTotalCount: totalCount / 2,
 			wantErr:        false,
 		},
+		{
+			name: "get all Vpcs with power resource group ignores surrounding whitespace",
+			fields: fields{
+				dbSession: dbSession,
+			},
+			args: args{
+				ctx:                context.Background(),
+				powerResourceGroup: cutil.GetPtr("rg-filter"),
+			},
+			wantCount:      1,
+			wantTotalCount: 1,
+			wantFirstEntry: &vpcs[0],
+			wantErr:        false,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -991,6 +1013,7 @@ func TestVpc_GetAll(t *testing.T) {
 				InfrastructureProviderID:  tt.args.infrastructureProviderID,
 				Org:                       tt.args.org,
 				NetworkVirtualizationType: tt.args.networkVirtualizationType,
+				PowerResourceGroup:        tt.args.powerResourceGroup,
 				SearchQuery:               tt.args.searchQuery,
 				VpcIDs:                    tt.args.VpcIDs,
 			}
@@ -1021,7 +1044,7 @@ func TestVpc_GetAll(t *testing.T) {
 				require.Error(t, err)
 			}
 
-			assert.Equal(t, tt.wantCount, len(got))
+			require.Len(t, got, tt.wantCount)
 			assert.Equal(t, tt.wantTotalCount, total)
 
 			if len(got) > 0 && len(tt.args.paramRelations) > 0 {

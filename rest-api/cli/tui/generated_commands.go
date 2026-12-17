@@ -89,6 +89,8 @@ func appendGeneratedCommandInfos(commands []Command, infos []appcli.GeneratedCom
 	return append(commands, generated...)
 }
 
+// runGeneratedTUICommand resolves interactive input before invoking the generated
+// CLI, preserving the boundary between options and resource IDs.
 func runGeneratedTUICommand(s *Session, info appcli.GeneratedCommandInfo, args []string) error {
 	if s == nil || s.Client == nil {
 		return fmt.Errorf("interactive session client is required")
@@ -157,7 +159,13 @@ func runGeneratedTUICommand(s *Session, info appcli.GeneratedCommandInfo, args [
 		!hasGeneratedOption(info, flagArgs, "all", "page-number", "page-size") {
 		flagArgs = append(flagArgs, "--all")
 	}
-	preparedArgs := append(flagArgs, positionalArgs...)
+	preparedArgs := flagArgs
+	if len(positionalArgs) > 0 {
+		// Resolved IDs can begin with a dash, including IDs supplied by a picker.
+		// The second CLI parse must not interpret them as options.
+		preparedArgs = append(preparedArgs, "--")
+		preparedArgs = append(preparedArgs, positionalArgs...)
+	}
 
 	if info.Method != http.MethodGet && !confirmed {
 		ok, confirmErr := confirmGeneratedCommand(info)
@@ -715,7 +723,7 @@ func generatedCommandHasSensitiveInput(info appcli.GeneratedCommandInfo) bool {
 
 func generatedSensitiveName(name string) bool {
 	normalized := strings.NewReplacer("-", "", "_", "").Replace(strings.ToLower(name))
-	for _, fragment := range []string{"credential", "password", "secret", "token", "privatekey"} {
+	for _, fragment := range []string{"credential", "authenticationdata", "password", "secret", "token", "privatekey"} {
 		if strings.Contains(normalized, fragment) {
 			return true
 		}

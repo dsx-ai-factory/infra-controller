@@ -1,4 +1,8 @@
 ### DPF contract ###
+# NICo sets this from [dpf].multiClusterSupport. Enable only with DPF 30.0 rc.4
+# or newer and compatible HBN, DTS, and NICo charts. False preserves legacy metrics
+# addresses.
+multiClusterSupport: false
 serviceDaemonSet:
   nodeSelector:
   labels: {}
@@ -53,8 +57,10 @@ nodeExporter:
 # alongside otelcol-contrib (see bluefield/containers/transceiver-exporter).
 transceiverExporter:
   image:
-    repository: nvcr.io/0837451325059433/carbide-dev/transceiver-exporter
-    # Defaults to the otelcol-contrib image tag (built in the same CI run).
+    # Empty: the sibling `transceiver-exporter` path next to image.repository.
+    repository: ""
+    # Empty: the otelcol-contrib image tag, or the chart appVersion when both
+    # tags are empty.
     tag: ""
     pullPolicy: IfNotPresent
   # Must match the prometheus/transceiver scrape target (localhost:9300) in otel_config.yaml.

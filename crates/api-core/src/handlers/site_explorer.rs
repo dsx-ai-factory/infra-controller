@@ -19,6 +19,10 @@ use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 
 use ::rpc::forge::{self as rpc, IsBmcInManagedHostResponse};
+use bmc_drivers::Drivers;
+use carbide_site_explorer::{
+    ManagedHostReportScope, ReportedManagedHost, match_explored_managed_hosts,
+};
 use config_version::ConfigVersion;
 use db::ConditionalWrite::{Applied, NotApplied};
 use db::explored_endpoints::EndpointReportNotCurrent;
@@ -86,13 +90,30 @@ pub(crate) async fn find_explored_managed_host_ids(
 ) -> Result<Response<::rpc::site_explorer::ExploredManagedHostIdList>, Status> {
     log_request_data(&request);
 
-    let filter: model::site_explorer::ExploredManagedHostSearchFilter = request.into_inner().into();
-
-    let host_ips = db::explored_managed_host::find_ips(&api.database_connection, filter).await?;
+    let endpoints = db::explored_endpoints::find_all(api.pg_pool()).await?;
+    let managed_hosts = match_explored_managed_hosts(
+        api.pg_pool(),
+        ManagedHostReportScope::All(&endpoints),
+        &api.runtime_config.site_explorer,
+    )
+    .await?;
+    let host_ids = managed_hosts
+        .iter()
+        .map(|report| report.host.host_bmc_ip.to_string())
+        .collect();
+    let managed_host_list = request.into_inner().include_managed_hosts.then(|| {
+        ::rpc::site_explorer::ExploredManagedHostList {
+            managed_hosts: managed_hosts
+                .into_iter()
+                .map(reported_host_to_rpc)
+                .collect(),
+        }
+    });
 
     Ok(Response::new(
         ::rpc::site_explorer::ExploredManagedHostIdList {
-            host_ids: host_ips.iter().map(|ip| ip.to_string()).collect(),
+            host_ids,
+            managed_host_list,
         },
     ))
 }
@@ -123,17 +144,20 @@ pub(crate) async fn find_explored_managed_hosts_by_ids(
         );
     }
 
-    let result = db::explored_managed_host::find_by_ips(&api.database_connection, ips)
-        .await
-        .map(|ep| ::rpc::site_explorer::ExploredManagedHostList {
-            managed_hosts: ep
+    let managed_hosts = match_explored_managed_hosts(
+        api.pg_pool(),
+        ManagedHostReportScope::ByIps(ips),
+        &api.runtime_config.site_explorer,
+    )
+    .await?;
+    Ok(Response::new(
+        ::rpc::site_explorer::ExploredManagedHostList {
+            managed_hosts: managed_hosts
                 .into_iter()
-                .map(::rpc::site_explorer::ExploredManagedHost::from)
+                .map(reported_host_to_rpc)
                 .collect(),
-        })
-        .map(Response::new)?;
-
-    Ok(result)
+        },
+    ))
 }
 
 pub(crate) async fn get_site_exploration_report(
@@ -142,11 +166,37 @@ pub(crate) async fn get_site_exploration_report(
 ) -> Result<Response<::rpc::site_explorer::SiteExplorationReport>, Status> {
     log_request_data(&request);
 
-    let report = db::site_exploration_report::fetch(&mut api.db_reader()).await?;
-
-    let mut report: ::rpc::site_explorer::SiteExplorationReport = report.into();
+    let endpoints = db::explored_endpoints::find_all(api.pg_pool()).await?;
+    let managed_hosts = match_explored_managed_hosts(
+        api.pg_pool(),
+        ManagedHostReportScope::All(&endpoints),
+        &api.runtime_config.site_explorer,
+    )
+    .await?;
+    let last_run = db::site_explorer_run_status::fetch(api.pg_pool()).await?;
+    let mut report = ::rpc::site_explorer::SiteExplorationReport {
+        endpoints: endpoints.into_iter().map(Into::into).collect(),
+        managed_hosts: managed_hosts
+            .into_iter()
+            .map(reported_host_to_rpc)
+            .collect(),
+        last_run: last_run.map(Into::into),
+    };
     populate_dpf_suppression(api, &mut report.endpoints).await?;
     Ok(tonic::Response::new(report))
+}
+
+fn reported_host_to_rpc(report: ReportedManagedHost) -> ::rpc::site_explorer::ExploredManagedHost {
+    let host = report.host.into();
+    if report.has_primary_dpu {
+        host
+    } else {
+        ::rpc::site_explorer::ExploredManagedHost {
+            dpu_bmc_ip: String::new(),
+            host_pf_mac_address: None,
+            ..host
+        }
+    }
 }
 
 async fn populate_dpf_suppression(
@@ -170,7 +220,7 @@ pub(crate) async fn get_site_explorer_last_run(
 ) -> Result<Response<::rpc::site_explorer::SiteExplorerLastRunResponse>, Status> {
     log_request_data(&request);
 
-    let last_run = db::site_explorer_run_status::fetch(&mut api.db_reader()).await?;
+    let last_run = db::site_explorer_run_status::fetch(api.pg_pool()).await?;
 
     Ok(tonic::Response::new(
         ::rpc::site_explorer::SiteExplorerLastRunResponse {
@@ -232,6 +282,8 @@ pub(crate) async fn find_explored_mlx_devices_by_ids(
     // constrained to DPU reports, so a host with a coincidentally matching serial
     // is not pulled in.
     let mut endpoints = db::explored_endpoints::find_by_ips(&api.database_connection, ips).await?;
+    // DPU inputs are not hosts; load relevant DPUs once through the serial lookup.
+    endpoints.retain(|ep| !ep.report.is_dpu());
     let serials: Vec<String> = endpoints
         .iter()
         .flat_map(|ep| ep.report.bluefield_device_serials())
@@ -314,6 +366,7 @@ pub(crate) async fn re_explore_endpoint(
             bmc_ip,
             bmc_interface.mac_address,
             carbide_site_explorer::suppression::ExplorationRequest::ReExplore,
+            &api.instrumentation,
         )
         .await
         .map_err(CarbideError::from)?;
@@ -362,7 +415,7 @@ pub(crate) async fn refresh_endpoint_report(
     let bmc_ip = IpAddr::from_str(&req.ip_address).map_err(CarbideError::from)?;
     let endpoint = api
         .endpoint_exploration_service
-        .refresh_endpoint_report(bmc_ip)
+        .refresh_endpoint_report(bmc_ip, &api.instrumentation)
         .await
         .map_err(CarbideError::from)?;
 
@@ -426,6 +479,42 @@ pub(crate) async fn is_bmc_in_managed_host(
     }))
 }
 
+pub(crate) async fn find_bmc_driver_selection(
+    api: &Api,
+    request: tonic::Request<::rpc::forge::BmcEndpointRequest>,
+) -> Result<Response<rpc::BmcDriverSelection>, tonic::Status> {
+    log_request_data(&request);
+    let bmc_ip = IpAddr::from_str(&request.into_inner().ip_address).map_err(CarbideError::from)?;
+    let Some(endpoint) =
+        db::explored_endpoints::find_by_ips(&api.database_connection, vec![bmc_ip])
+            .await?
+            .into_iter()
+            .next()
+    else {
+        return Err(CarbideError::NotFoundError {
+            kind: "explored_endpoint",
+            id: bmc_ip.to_string(),
+        }
+        .into());
+    };
+    // A report without the service root, from a failed first exploration or
+    // an older binary, cannot tell vendors apart, so it selects nothing.
+    if endpoint.report.service_root.is_none() {
+        return Ok(Response::new(rpc::BmcDriverSelection::default()));
+    }
+    let identity = bmc_runtime::platform_identity(&endpoint.report);
+    let rules = api
+        .runtime_config
+        .driver_rules()
+        .map_err(|error| CarbideError::internal(error.to_string()))?;
+    let selection = Drivers::select(&rules, &identity)
+        .map_err(|error| CarbideError::internal(error.to_string()))?;
+    Ok(Response::new(rpc::BmcDriverSelection {
+        selection: Some(serde_json::to_string(&selection).map_err(CarbideError::from)?),
+        identity: Some(serde_json::to_string(&identity).map_err(CarbideError::from)?),
+    }))
+}
+
 /// Checks every resolved address because a managed machine's BMC address
 /// may not be the hostname's first DNS answer.
 async fn is_any_bmc_in_managed_host(
@@ -467,15 +556,9 @@ pub(crate) async fn delete_explored_endpoint(
         }));
     }
 
-    // Check if a machine exists for this endpoint
-    let in_managed_host =
-        carbide_site_explorer::is_endpoint_in_managed_host(bmc_ip, txn.as_pgconn())
-            .await
-            .map_err(|e| CarbideError::internal(e.to_string()))?;
-
-    if in_managed_host {
+    if db::machine_interface::is_bmc_ingested(txn.as_mut(), bmc_ip).await? {
         return Err(CarbideError::InvalidArgument(format!(
-            "cannot delete endpoint {bmc_ip} because a machine exists for it. did you mean to force-delete the machine?"
+            "cannot delete endpoint {bmc_ip} because an ingested device owns it"
         ))
         .into());
     }
@@ -513,7 +596,7 @@ mod tests {
             [0x26; 32],
             MachineType::Host,
         );
-        let mut txn = env.api.database_connection.begin().await.unwrap();
+        let mut txn = env.api.txn_begin().await.unwrap();
         db::machine::create(
             txn.as_mut(),
             None,

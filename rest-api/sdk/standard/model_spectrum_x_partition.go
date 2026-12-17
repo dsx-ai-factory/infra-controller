@@ -30,7 +30,7 @@ type SpectrumXPartition struct {
 	// Name of the SpectrumX Partition
 	Name string `json:"name"`
 	// Description of the SpectrumX Partition
-	Description NullableString `json:"description,omitempty"`
+	Description NullableString `json:"description"`
 	// ID of the Site the Partition belongs to
 	SiteId string `json:"siteId"`
 	// Summary of the Site, present when requested through includeRelation
@@ -40,17 +40,17 @@ type SpectrumXPartition struct {
 	// Summary of the Tenant, present when requested through includeRelation
 	Tenant *TenantSummary `json:"tenant,omitempty"`
 	// VXLAN Network Identifier for the Partition. Allocated by the Site when the create request omits it
-	Vni NullableInt32 `json:"vni,omitempty"`
+	Vni NullableInt32 `json:"vni"`
 	// String key-value pairs describing Partition labels. Up to 10 key-value pairs can be specified
-	Labels map[string]string `json:"labels,omitempty"`
+	Labels map[string]string `json:"labels"`
 	// Status of the SpectrumX Partition. A Partition becomes Ready once the Site reports it in inventory
 	Status string `json:"status"`
 	// Status detail records for the SpectrumX Partition over time
-	StatusHistory []StatusDetail `json:"statusHistory,omitempty"`
+	StatusHistory []StatusDetail `json:"statusHistory"`
 	// ISO datetime string for when the SpectrumX Partition was created
-	Created *time.Time `json:"created,omitempty"`
+	Created time.Time `json:"created"`
 	// ISO datetime string for when the SpectrumX Partition was last updated
-	Updated *time.Time `json:"updated,omitempty"`
+	Updated time.Time `json:"updated"`
 }
 
 type _SpectrumXPartition SpectrumXPartition
@@ -59,13 +59,19 @@ type _SpectrumXPartition SpectrumXPartition
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewSpectrumXPartition(id string, name string, siteId string, tenantId string, status string) *SpectrumXPartition {
+func NewSpectrumXPartition(id string, name string, description NullableString, siteId string, tenantId string, vni NullableInt32, labels map[string]string, status string, statusHistory []StatusDetail, created time.Time, updated time.Time) *SpectrumXPartition {
 	this := SpectrumXPartition{}
 	this.Id = id
 	this.Name = name
+	this.Description = description
 	this.SiteId = siteId
 	this.TenantId = tenantId
+	this.Vni = vni
+	this.Labels = labels
 	this.Status = status
+	this.StatusHistory = statusHistory
+	this.Created = created
+	this.Updated = updated
 	return &this
 }
 
@@ -125,16 +131,18 @@ func (o *SpectrumXPartition) SetName(v string) {
 	o.Name = v
 }
 
-// GetDescription returns the Description field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetDescription returns the Description field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *SpectrumXPartition) GetDescription() string {
-	if o == nil || IsNil(o.Description.Get()) {
+	if o == nil || o.Description.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Description.Get()
 }
 
-// GetDescriptionOk returns a tuple with the Description field value if set, nil otherwise
+// GetDescriptionOk returns a tuple with the Description field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *SpectrumXPartition) GetDescriptionOk() (*string, bool) {
@@ -144,28 +152,9 @@ func (o *SpectrumXPartition) GetDescriptionOk() (*string, bool) {
 	return o.Description.Get(), o.Description.IsSet()
 }
 
-// HasDescription returns a boolean if a field has been set.
-func (o *SpectrumXPartition) HasDescription() bool {
-	if o != nil && o.Description.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetDescription gets a reference to the given NullableString and assigns it to the Description field.
+// SetDescription sets field value
 func (o *SpectrumXPartition) SetDescription(v string) {
 	o.Description.Set(&v)
-}
-
-// SetDescriptionNil sets the value for Description to be an explicit nil
-func (o *SpectrumXPartition) SetDescriptionNil() {
-	o.Description.Set(nil)
-}
-
-// UnsetDescription ensures that no value is present for Description, not even an explicit nil
-func (o *SpectrumXPartition) UnsetDescription() {
-	o.Description.Unset()
 }
 
 // GetSiteId returns the SiteId field value
@@ -280,16 +269,18 @@ func (o *SpectrumXPartition) SetTenant(v TenantSummary) {
 	o.Tenant = &v
 }
 
-// GetVni returns the Vni field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetVni returns the Vni field value
+// If the value is explicit nil, the zero value for int32 will be returned
 func (o *SpectrumXPartition) GetVni() int32 {
-	if o == nil || IsNil(o.Vni.Get()) {
+	if o == nil || o.Vni.Get() == nil {
 		var ret int32
 		return ret
 	}
+
 	return *o.Vni.Get()
 }
 
-// GetVniOk returns a tuple with the Vni field value if set, nil otherwise
+// GetVniOk returns a tuple with the Vni field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *SpectrumXPartition) GetVniOk() (*int32, bool) {
@@ -299,58 +290,31 @@ func (o *SpectrumXPartition) GetVniOk() (*int32, bool) {
 	return o.Vni.Get(), o.Vni.IsSet()
 }
 
-// HasVni returns a boolean if a field has been set.
-func (o *SpectrumXPartition) HasVni() bool {
-	if o != nil && o.Vni.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetVni gets a reference to the given NullableInt32 and assigns it to the Vni field.
+// SetVni sets field value
 func (o *SpectrumXPartition) SetVni(v int32) {
 	o.Vni.Set(&v)
 }
 
-// SetVniNil sets the value for Vni to be an explicit nil
-func (o *SpectrumXPartition) SetVniNil() {
-	o.Vni.Set(nil)
-}
-
-// UnsetVni ensures that no value is present for Vni, not even an explicit nil
-func (o *SpectrumXPartition) UnsetVni() {
-	o.Vni.Unset()
-}
-
-// GetLabels returns the Labels field value if set, zero value otherwise.
+// GetLabels returns the Labels field value
 func (o *SpectrumXPartition) GetLabels() map[string]string {
-	if o == nil || IsNil(o.Labels) {
+	if o == nil {
 		var ret map[string]string
 		return ret
 	}
+
 	return o.Labels
 }
 
-// GetLabelsOk returns a tuple with the Labels field value if set, an empty map otherwise
+// GetLabelsOk returns a tuple with the Labels field value
 // and a boolean to check if the value has been set.
 func (o *SpectrumXPartition) GetLabelsOk() (map[string]string, bool) {
-	if o == nil || IsNil(o.Labels) {
+	if o == nil {
 		return map[string]string{}, false
 	}
 	return o.Labels, true
 }
 
-// HasLabels returns a boolean if a field has been set.
-func (o *SpectrumXPartition) HasLabels() bool {
-	if o != nil && !IsNil(o.Labels) {
-		return true
-	}
-
-	return false
-}
-
-// SetLabels gets a reference to the given map[string]string and assigns it to the Labels field.
+// SetLabels sets field value
 func (o *SpectrumXPartition) SetLabels(v map[string]string) {
 	o.Labels = v
 }
@@ -379,100 +343,76 @@ func (o *SpectrumXPartition) SetStatus(v string) {
 	o.Status = v
 }
 
-// GetStatusHistory returns the StatusHistory field value if set, zero value otherwise.
+// GetStatusHistory returns the StatusHistory field value
 func (o *SpectrumXPartition) GetStatusHistory() []StatusDetail {
-	if o == nil || IsNil(o.StatusHistory) {
+	if o == nil {
 		var ret []StatusDetail
 		return ret
 	}
+
 	return o.StatusHistory
 }
 
-// GetStatusHistoryOk returns a tuple with the StatusHistory field value if set, nil otherwise
+// GetStatusHistoryOk returns a tuple with the StatusHistory field value
 // and a boolean to check if the value has been set.
 func (o *SpectrumXPartition) GetStatusHistoryOk() ([]StatusDetail, bool) {
-	if o == nil || IsNil(o.StatusHistory) {
+	if o == nil {
 		return nil, false
 	}
 	return o.StatusHistory, true
 }
 
-// HasStatusHistory returns a boolean if a field has been set.
-func (o *SpectrumXPartition) HasStatusHistory() bool {
-	if o != nil && !IsNil(o.StatusHistory) {
-		return true
-	}
-
-	return false
-}
-
-// SetStatusHistory gets a reference to the given []StatusDetail and assigns it to the StatusHistory field.
+// SetStatusHistory sets field value
 func (o *SpectrumXPartition) SetStatusHistory(v []StatusDetail) {
 	o.StatusHistory = v
 }
 
-// GetCreated returns the Created field value if set, zero value otherwise.
+// GetCreated returns the Created field value
 func (o *SpectrumXPartition) GetCreated() time.Time {
-	if o == nil || IsNil(o.Created) {
+	if o == nil {
 		var ret time.Time
 		return ret
 	}
-	return *o.Created
+
+	return o.Created
 }
 
-// GetCreatedOk returns a tuple with the Created field value if set, nil otherwise
+// GetCreatedOk returns a tuple with the Created field value
 // and a boolean to check if the value has been set.
 func (o *SpectrumXPartition) GetCreatedOk() (*time.Time, bool) {
-	if o == nil || IsNil(o.Created) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Created, true
+	return &o.Created, true
 }
 
-// HasCreated returns a boolean if a field has been set.
-func (o *SpectrumXPartition) HasCreated() bool {
-	if o != nil && !IsNil(o.Created) {
-		return true
-	}
-
-	return false
-}
-
-// SetCreated gets a reference to the given time.Time and assigns it to the Created field.
+// SetCreated sets field value
 func (o *SpectrumXPartition) SetCreated(v time.Time) {
-	o.Created = &v
+	o.Created = v
 }
 
-// GetUpdated returns the Updated field value if set, zero value otherwise.
+// GetUpdated returns the Updated field value
 func (o *SpectrumXPartition) GetUpdated() time.Time {
-	if o == nil || IsNil(o.Updated) {
+	if o == nil {
 		var ret time.Time
 		return ret
 	}
-	return *o.Updated
+
+	return o.Updated
 }
 
-// GetUpdatedOk returns a tuple with the Updated field value if set, nil otherwise
+// GetUpdatedOk returns a tuple with the Updated field value
 // and a boolean to check if the value has been set.
 func (o *SpectrumXPartition) GetUpdatedOk() (*time.Time, bool) {
-	if o == nil || IsNil(o.Updated) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Updated, true
+	return &o.Updated, true
 }
 
-// HasUpdated returns a boolean if a field has been set.
-func (o *SpectrumXPartition) HasUpdated() bool {
-	if o != nil && !IsNil(o.Updated) {
-		return true
-	}
-
-	return false
-}
-
-// SetUpdated gets a reference to the given time.Time and assigns it to the Updated field.
+// SetUpdated sets field value
 func (o *SpectrumXPartition) SetUpdated(v time.Time) {
-	o.Updated = &v
+	o.Updated = v
 }
 
 func (o SpectrumXPartition) MarshalJSON() ([]byte, error) {
@@ -487,9 +427,7 @@ func (o SpectrumXPartition) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
 	toSerialize["id"] = o.Id
 	toSerialize["name"] = o.Name
-	if o.Description.IsSet() {
-		toSerialize["description"] = o.Description.Get()
-	}
+	toSerialize["description"] = o.Description.Get()
 	toSerialize["siteId"] = o.SiteId
 	if !IsNil(o.Site) {
 		toSerialize["site"] = o.Site
@@ -498,51 +436,16 @@ func (o SpectrumXPartition) ToMap() (map[string]interface{}, error) {
 	if !IsNil(o.Tenant) {
 		toSerialize["tenant"] = o.Tenant
 	}
-	if o.Vni.IsSet() {
-		toSerialize["vni"] = o.Vni.Get()
-	}
-	if !IsNil(o.Labels) {
-		toSerialize["labels"] = o.Labels
-	}
+	toSerialize["vni"] = o.Vni.Get()
+	toSerialize["labels"] = o.Labels
 	toSerialize["status"] = o.Status
-	if !IsNil(o.StatusHistory) {
-		toSerialize["statusHistory"] = o.StatusHistory
-	}
-	if !IsNil(o.Created) {
-		toSerialize["created"] = o.Created
-	}
-	if !IsNil(o.Updated) {
-		toSerialize["updated"] = o.Updated
-	}
+	toSerialize["statusHistory"] = o.StatusHistory
+	toSerialize["created"] = o.Created
+	toSerialize["updated"] = o.Updated
 	return toSerialize, nil
 }
 
 func (o *SpectrumXPartition) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"id",
-		"name",
-		"siteId",
-		"tenantId",
-		"status",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varSpectrumXPartition := _SpectrumXPartition{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -555,6 +458,50 @@ func (o *SpectrumXPartition) UnmarshalJSON(data []byte) (err error) {
 	*o = SpectrumXPartition(varSpectrumXPartition)
 
 	return err
+}
+
+func (o *SpectrumXPartition) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"id",
+		"name",
+		"siteId",
+		"tenantId",
+		"labels",
+		"status",
+		"statusHistory",
+		"created",
+		"updated",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into SpectrumXPartition")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["description"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "description")
+	}
+	if _, exists := allProperties["vni"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "vni")
+	}
+
+	varSpectrumXPartition := _SpectrumXPartition{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varSpectrumXPartition)
+	if err != nil {
+		return err
+	}
+
+	*o = SpectrumXPartition(varSpectrumXPartition)
+	return nil
 }
 
 type NullableSpectrumXPartition struct {

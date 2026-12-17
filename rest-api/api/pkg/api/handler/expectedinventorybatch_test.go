@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -24,13 +25,19 @@ import (
 	cdbm "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/model"
 	"github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/paginator"
 	corev1 "github.com/NVIDIA/infra-controller/rest-api/proto/core/gen/v1"
+	"github.com/NVIDIA/infra-controller/rest-api/workflow/pkg/activity/expectedmachine"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/labstack/echo/v4"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"github.com/uptrace/bun"
+	enumspb "go.temporal.io/api/enums/v1"
+	workflowpb "go.temporal.io/api/workflow/v1"
+	workflowservice "go.temporal.io/api/workflowservice/v1"
+	tclient "go.temporal.io/sdk/client"
 	tmocks "go.temporal.io/sdk/mocks"
+	"google.golang.org/protobuf/proto"
 )
 
 // Keep the deployed key independent of its production helper in lock tests.
@@ -49,7 +56,7 @@ func TestExpectedInventoryBatchHandlersRejectIncompleteRequests(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			recorder := invokeExpectedInventoryBatchHandler(t, user, "test-org", http.MethodPut, test.path, fmt.Sprintf(`{"siteId":%q}`, siteID), "", test.handle)
+			recorder := invokeExpectedInventoryBatchHandler(t, user, "test-org", http.MethodPut, test.path, strings.NewReader(fmt.Sprintf(`{"siteId":%q}`, siteID)), "", test.handle)
 			require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
 		})
 	}
@@ -64,7 +71,7 @@ func TestExpectedInventoryBatchHandlersRejectIncompleteRequests(t *testing.T) {
 	}
 	for _, test := range deleteHandlers {
 		t.Run("delete "+test.name+" without siteId", func(t *testing.T) {
-			recorder := invokeExpectedInventoryBatchHandler(t, user, "test-org", http.MethodDelete, test.path, "", "", test.handle)
+			recorder := invokeExpectedInventoryBatchHandler(t, user, "test-org", http.MethodDelete, test.path, strings.NewReader(""), "", test.handle)
 			require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
 		})
 	}
@@ -80,7 +87,7 @@ func testExpectedMachineMutationRejectsInventoryLock(t *testing.T, test expected
 	dbSession := testExpectedRackInitDB(t)
 	t.Cleanup(func() { dbSession.Close() })
 	ctx := context.Background()
-	for _, dbModel := range []any{(*cdbm.InstanceType)(nil), (*cdbm.Machine)(nil), (*cdbm.SKU)(nil), (*cdbm.ExpectedMachine)(nil)} {
+	for _, dbModel := range []any{(*cdbm.InstanceType)(nil), (*cdbm.Machine)(nil), (*cdbm.SKU)(nil), (*cdbm.ExpectedMachine)(nil), (*cdbm.PendingExpectedMachine)(nil)} {
 		require.NoError(t, dbSession.DB.ResetModel(ctx, dbModel))
 	}
 
@@ -236,23 +243,39 @@ func testExpectedMachineBatchSerialAdmission(t *testing.T, test expectedMachineS
 	}
 	client := &tmocks.Client{}
 	run := &tmocks.WorkflowRun{}
+	var dispatched *corev1.BatchExpectedMachineOperationRequest
 	if !test.commitAfterLockFailure {
 		workflowName := "InvokeCoreGRPC"
 		if test.mutation == "batch create" {
 			workflowName = "CreateExpectedMachines"
 		}
 		client.On("ExecuteWorkflow", mock.Anything, mock.Anything, workflowName, mock.Anything).
-			Run(func(mock.Arguments) { probeSharedLock(false) }).Return(run, nil).Once()
-		run.On("Get", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+			Run(func(args mock.Arguments) {
+				probeSharedLock(test.mutation == "batch create")
+				if test.mutation == "batch create" {
+					dispatched = args.Get(3).(*corev1.BatchExpectedMachineOperationRequest)
+				}
+			}).Return(run, nil).Once()
+		var resultCall *mock.Call
+		if test.mutation == "batch create" {
+			run.On("GetRunID").Return("serial-admission-run").Once()
+			resultCall = run.On("GetWithOptions", mock.Anything, mock.Anything, tclient.WorkflowRunGetOptions{DisableFollowingRuns: true})
+		} else {
+			resultCall = run.On("Get", mock.Anything, mock.Anything)
+		}
+		resultCall.Run(func(args mock.Arguments) {
 			result, ok := args.Get(1).(*corev1.BatchExpectedMachineOperationResponse)
 			if ok {
-				result.Results = []*corev1.ExpectedMachineOperationResult{{Success: true}}
+				result.Results = []*corev1.ExpectedMachineOperationResult{{Id: dispatched.GetExpectedMachines().GetExpectedMachines()[0].GetId(), Success: true}}
 			}
 		}).Return(nil).Once()
 	}
 	pool := sc.NewClientPool(nil)
 	pool.IDClientMap[site.ID.String()] = client
 	cfg := common.GetTestConfig()
+	if test.mutation == "batch create" {
+		cfg = expectedMachineBatchRecoveryConfig(t)
+	}
 	path := "/v2/org/test-org/nico/expected-machine/batch"
 	var method, body, winnerBody, submittedSerial string
 	var handle func(echo.Context) error
@@ -260,9 +283,6 @@ func testExpectedMachineBatchSerialAdmission(t *testing.T, test expectedMachineS
 	winnerID := uuid.New()
 	switch test.mutation {
 	case "batch create":
-		if !test.commitAfterLockFailure {
-			run.On("GetID").Return("serial-workflow")
-		}
 		method = http.MethodPost
 		submittedSerial = "Committed-Serial"
 		body = fmt.Sprintf(`[{"siteId":%q,"bmcMacAddress":"00:11:22:33:44:12","chassisSerialNumber":%q}]`, site.ID.String(), submittedSerial)
@@ -359,7 +379,7 @@ func testExpectedMachineBatchSerialAdmission(t *testing.T, test expectedMachineS
 	require.NoError(t, json.Unmarshal(loser.Body.Bytes(), &response))
 	require.Equal(t, "Failed to validate Expected Machine update data", response.Message)
 	require.Equal(t, map[string]map[string]string{
-		"0": {"chassisSerialNumber": "Expected Machine with Chassis Serial Number: " + submittedSerial + " already exists"},
+		"0": {"chassisSerialNumber": "the Expected Machine with Chassis Serial Number: " + submittedSerial + " already exists"},
 	}, response.Data)
 	stored, err := dao.Get(ctx, nil, original.ID, nil, false)
 	require.NoError(t, err)
@@ -399,21 +419,22 @@ func testExpectedMachineBatchCreateWorkflowDeadline(t *testing.T) {
 	require.NoError(t, err)
 	client := &tmocks.Client{}
 	run := &tmocks.WorkflowRun{}
+	run.On("GetRunID").Return("deadline-run")
 	var startCtx, resultCtx context.Context
 	client.On("ExecuteWorkflow", mock.Anything, mock.Anything, "CreateExpectedMachines", mock.Anything).
 		Run(func(args mock.Arguments) { startCtx = args.Get(0).(context.Context) }).Return(run, nil).Once()
-	run.On("GetID").Return("deadline-workflow").Once()
-	run.On("Get", mock.Anything, mock.Anything).
+	run.On("GetWithOptions", mock.Anything, mock.Anything, tclient.WorkflowRunGetOptions{DisableFollowingRuns: true}).
 		Run(func(args mock.Arguments) { resultCtx = args.Get(0).(context.Context) }).
 		Return(errors.New("injected workflow result error")).Once()
+	client.On("DescribeWorkflowExecution", mock.Anything, mock.Anything, "").Return(&workflowservice.DescribeWorkflowExecutionResponse{WorkflowExecutionInfo: &workflowpb.WorkflowExecutionInfo{Status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING}}, nil).Once()
 	pool := sc.NewClientPool(nil)
 	pool.IDClientMap[site.ID.String()] = client
 	body := fmt.Sprintf(`[{"siteId":%q,"bmcMacAddress":"00:11:22:33:44:11","chassisSerialNumber":"deadline-serial"}]`, site.ID.String())
 	started := time.Now()
-	recorder := invokeExpectedInventoryMutationHandler(t, user, org, http.MethodPost, "/v2/org/test-org/nico/expected-machine/batch", body, "", NewCreateExpectedMachinesHandler(dbSession, pool, common.GetTestConfig()).Handle)
+	recorder := invokeExpectedInventoryMutationHandler(t, user, org, http.MethodPost, "/v2/org/test-org/nico/expected-machine/batch", body, "", NewCreateExpectedMachinesHandler(dbSession, pool, expectedMachineBatchRecoveryConfig(t)).Handle)
 	finished := time.Now()
 	require.Equal(t, http.StatusInternalServerError, recorder.Code, recorder.Body.String())
-	require.Contains(t, recorder.Body.String(), "injected workflow result error")
+	require.Contains(t, recorder.Body.String(), "Failed to verify batch Expected Machine creation workflow results")
 	require.NotNil(t, startCtx)
 	deadline, hasDeadline := startCtx.Deadline()
 	require.True(t, hasDeadline, "workflow start and result wait must share a bounded context")
@@ -423,7 +444,11 @@ func testExpectedMachineBatchCreateWorkflowDeadline(t *testing.T) {
 	require.ErrorIs(t, startCtx.Err(), context.Canceled, "the handler must release the workflow context after a result error")
 	count, err := dbSession.DB.NewSelect().Model((*cdbm.ExpectedMachine)(nil)).Count(ctx)
 	require.NoError(t, err)
-	require.Zero(t, count, "a workflow result error must roll back the batch")
+	require.Zero(t, count, "an unconfirmed batch must remain private")
+	pending, err := cdbm.NewPendingExpectedMachineBatchDAO(dbSession).GetAll(ctx, nil, site.ID)
+	require.NoError(t, err)
+	require.Len(t, pending, 1)
+	require.Equal(t, "deadline-serial", pending[0].Inputs[0].ChassisSerialNumber)
 	probeTx, err := cdb.BeginTx(ctx, dbSession, nil)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, probeTx.Rollback()) }()
@@ -465,10 +490,10 @@ func testExpectedMachineBatchCreateStoredIdentity(t *testing.T, test expectedMac
 	run := &tmocks.WorkflowRun{}
 	var dispatched *corev1.BatchExpectedMachineOperationRequest
 	if test.status == http.StatusCreated {
+		run.On("GetRunID").Return("stored-identity-run").Once()
 		client.On("ExecuteWorkflow", mock.Anything, mock.Anything, "CreateExpectedMachines", mock.Anything).
 			Run(func(args mock.Arguments) { dispatched = args.Get(3).(*corev1.BatchExpectedMachineOperationRequest) }).Return(run, nil).Once()
-		run.On("GetID").Return("stored-identity-workflow").Once()
-		run.On("Get", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+		run.On("GetWithOptions", mock.Anything, mock.Anything, tclient.WorkflowRunGetOptions{DisableFollowingRuns: true}).Run(func(args mock.Arguments) {
 			result := args.Get(1).(*corev1.BatchExpectedMachineOperationResponse)
 			result.Results = []*corev1.ExpectedMachineOperationResult{{Id: dispatched.ExpectedMachines.ExpectedMachines[0].Id, Success: true}}
 		}).Return(nil).Once()
@@ -476,7 +501,7 @@ func testExpectedMachineBatchCreateStoredIdentity(t *testing.T, test expectedMac
 	pool := sc.NewClientPool(nil)
 	pool.IDClientMap[site.ID.String()] = client
 	body := fmt.Sprintf(`[{"siteId":%q,"bmcMacAddress":%q,"chassisSerialNumber":%q}]`, site.ID.String(), test.bmcMacAddress, test.chassisSerialNumber)
-	recorder := invokeExpectedInventoryMutationHandler(t, user, org, http.MethodPost, "/v2/org/test-org/nico/expected-machine/batch", body, "", NewCreateExpectedMachinesHandler(dbSession, pool, common.GetTestConfig()).Handle)
+	recorder := invokeExpectedInventoryMutationHandler(t, user, org, http.MethodPost, "/v2/org/test-org/nico/expected-machine/batch", body, "", NewCreateExpectedMachinesHandler(dbSession, pool, expectedMachineBatchRecoveryConfig(t)).Handle)
 	require.Equal(t, test.status, recorder.Code, recorder.Body.String())
 	if test.status == http.StatusCreated {
 		var response []model.APIExpectedMachine
@@ -500,7 +525,7 @@ func testExpectedMachineBatchCreateStoredIdentity(t *testing.T, test expectedMac
 		require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
 		require.Equal(t, "Failed to validate Expected Machine update data", response.Message)
 		require.Equal(t, map[string]map[string]string{
-			"0": {"bmcMacAddress": "Expected Machine with BMC MAC Address: " + test.bmcMacAddress + " already exist"},
+			"0": {"bmcMacAddress": "the Expected Machine with BMC MAC Address: " + test.bmcMacAddress + " already exist"},
 		}, response.Data)
 		require.Empty(t, client.Calls, "a stored MAC duplicate must not reach Core")
 		count, err := dbSession.DB.NewSelect().Model((*cdbm.ExpectedMachine)(nil)).Count(ctx)
@@ -580,7 +605,7 @@ func testExpectedMachineBatchLegacySerial(t *testing.T) {
 	require.NoError(t, json.Unmarshal(rejected.Body.Bytes(), &response))
 	require.Equal(t, "Failed to validate Expected Machine update data", response.Message)
 	require.Equal(t, map[string]map[string]string{
-		"0": {"chassisSerialNumber": "Expected Machine with Chassis Serial Number: legacy-duplicate already exists"},
+		"0": {"chassisSerialNumber": "the Expected Machine with Chassis Serial Number: legacy-duplicate already exists"},
 	}, response.Data)
 	for i, id := range ids {
 		stored, err := dao.Get(ctx, nil, id, nil, false)
@@ -706,7 +731,16 @@ func TestReplaceAllExpectedMachinesHandler_Handle(t *testing.T) {
 		name string
 		run  func(*testing.T)
 	}{
+		// Replacement must not drop a declaration whose creation is still pending.
+		{name: "pending creation conflicts with replacement", run: func(t *testing.T) {
+			testExpectedMachinePendingOverlap(t, "replace all")
+		}},
+		{name: "actual inventory guard and override", run: func(t *testing.T) {
+			testExpectedMachineRemovalOptions(t, "replace all", http.StatusOK)
+		}},
 		{name: "Core failure rolls back replacement", run: testReplaceAllExpectedMachinesRollsBackOnCoreFailure},
+		{name: "retained machine loopback intent", run: testReplaceAllExpectedMachinesLoopbacks},
+		{name: "GET and replace-all preserve server name and interface policies", run: testReplaceAllExpectedMachinesInventoryRoundTrip},
 		{name: "requested SKU among larger Site inventory", run: testReplaceAllExpectedMachinesFindsRequestedSKUAmongLargerSiteInventory},
 		{name: "SKU recreated on another Site before attachment", run: func(t *testing.T) {
 			testExpectedMachineRejectsRecreatedSKU(t, "replace all")
@@ -717,11 +751,218 @@ func TestReplaceAllExpectedMachinesHandler_Handle(t *testing.T) {
 	}
 }
 
+// Exercise the real inventory converter and persistence before exporting the
+// REST list back through replacement. Unknown policy values otherwise become
+// empty strings that REST rejects when the exported list is submitted again.
+func testReplaceAllExpectedMachinesInventoryRoundTrip(t *testing.T) {
+	t.Helper()
+	dbSession := testExpectedMachineInitDB(t)
+	t.Cleanup(dbSession.Close)
+	ctx := context.Background()
+	const org = "test-org"
+	const serverName = "core-server"
+	const path = "/v2/org/test-org/nico/expected-machine"
+	_, site := testExpectedMachineSetupTestData(t, dbSession, org)
+	user := &cdbm.User{
+		ID: uuid.New(), StarfleetID: cutil.GetPtr("server-name-user"),
+		OrgData: cdbm.OrgData{org: cdbm.Org{Name: org, Roles: []string{"FORGE_PROVIDER_ADMIN"}}},
+	}
+	_, err := dbSession.DB.NewInsert().Model(user).Exec(ctx)
+	require.NoError(t, err)
+
+	manager := expectedmachine.NewManageExpectedMachine(dbSession, nil)
+	interfaces := []*corev1.ExpectedHostNic{
+		{
+			// Core omits the default Host role without omitting its policy.
+			MacAddress:   cutil.GetPtr("00:11:22:33:44:00"),
+			IpAllocation: corev1.ExpectedInterfaceIpAllocation_EXPECTED_INTERFACE_IP_ALLOCATION_PRESERVED.Enum(),
+		},
+		{
+			MacAddress:   cutil.GetPtr("00:11:22:33:44:01"),
+			Role:         corev1.ExpectedInterfaceRole_EXPECTED_INTERFACE_ROLE_DPU_OS.Enum(),
+			IpAllocation: corev1.ExpectedInterfaceIpAllocation_EXPECTED_INTERFACE_IP_ALLOCATION_PRESERVED.Enum(),
+		},
+		{
+			MacAddress:   cutil.GetPtr("00:11:22:33:44:02"),
+			Role:         corev1.ExpectedInterfaceRole_EXPECTED_INTERFACE_ROLE_DPU_BMC.Enum(),
+			IpAllocation: corev1.ExpectedInterfaceIpAllocation_EXPECTED_INTERFACE_IP_ALLOCATION_PRESERVED.Enum(),
+		},
+		{
+			MacAddress:   cutil.GetPtr("00:11:22:33:AA:BB"),
+			Role:         corev1.ExpectedInterfaceRole_EXPECTED_INTERFACE_ROLE_HOST_BMC.Enum(),
+			IpAllocation: corev1.ExpectedInterfaceIpAllocation_EXPECTED_INTERFACE_IP_ALLOCATION_PRESERVED.Enum(),
+		},
+	}
+	err = manager.UpdateExpectedMachinesInDB(ctx, site.ID, &corev1.ExpectedMachineInventory{
+		InventoryStatus: corev1.InventoryStatus_INVENTORY_STATUS_SUCCESS,
+		ExpectedMachines: []*corev1.ExpectedMachine{{
+			Id:                  &corev1.UUID{Value: uuid.NewString()},
+			BmcMacAddress:       "00:11:22:33:AA:BB",
+			ChassisSerialNumber: "SN-CORE",
+			ServerName:          cutil.GetPtr(serverName),
+			HostNics:            interfaces,
+			BmcIpAllocation:     corev1.BmcIpAllocationType_BMC_IP_ALLOCATION_TYPE_PRESERVED.Enum(),
+		}},
+	})
+	require.NoError(t, err)
+
+	cfg := common.GetTestConfig()
+	getHandler := NewGetAllExpectedMachineHandler(dbSession, cfg)
+	list := invokeExpectedInventoryBatchHandler(t, user, org, http.MethodGet, path, nil, site.ID.String(), getHandler.Handle)
+	require.Equal(t, http.StatusOK, list.Code, list.Body.String())
+	var listed []model.APIExpectedMachine
+	require.NoError(t, json.Unmarshal(list.Body.Bytes(), &listed))
+	require.Len(t, listed, 1)
+	require.Equal(t, cutil.GetPtr(serverName), listed[0].ServerName)
+	require.Len(t, listed[0].Interfaces, len(interfaces))
+	for index, expected := range interfaces {
+		require.Equal(t, cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationPreserved), listed[0].Interfaces[index].IPAllocation)
+		require.True(t, proto.Equal(expected, listed[0].Interfaces[index].ToDBModel().ToProto()), "GET must preserve MAC, role presence, and policy")
+	}
+
+	client := &tmocks.Client{}
+	run := &tmocks.WorkflowRun{}
+	client.On("ExecuteWorkflow", mock.Anything, mock.Anything, grpcproxy.Core.WorkflowName, mock.Anything).
+		Run(func(args mock.Arguments) {
+			var captured corev1.ExpectedMachineList
+			testDecodeExpectedComponentPatch(t, args.Get(3), site.ID.String(), &captured)
+			require.Len(t, captured.ExpectedMachines, 1)
+			require.Equal(t, serverName, captured.ExpectedMachines[0].GetServerName())
+			// The nested HostBmc carries the policy without a scalar override.
+			require.Nil(t, captured.ExpectedMachines[0].BmcIpAllocation)
+			require.Len(t, captured.ExpectedMachines[0].HostNics, len(interfaces))
+			for index, expected := range interfaces {
+				require.True(t, proto.Equal(expected, captured.ExpectedMachines[0].HostNics[index]), "replacement must forward the complete declaration")
+			}
+		}).Return(run, nil).Once()
+	run.On("Get", mock.Anything, mock.Anything).Return(nil).Once()
+	pool := sc.NewClientPool(nil)
+	pool.IDClientMap[site.ID.String()] = client
+	replaceHandler := NewReplaceAllExpectedMachinesHandler(dbSession, pool, cfg)
+	body := fmt.Sprintf(`{"siteId":%q,"expectedMachines":%s}`, site.ID.String(), list.Body.Bytes())
+	result := invokeExpectedInventoryBatchHandler(t, user, org, http.MethodPut, path+"/all", strings.NewReader(body), "", replaceHandler.Handle)
+	require.Equal(t, http.StatusOK, result.Code, result.Body.String())
+	// Replacement writes Cloud rows separately from constructing the Core RPC.
+	// Check both the response and the new row, not just the outgoing declarations.
+	var replaced []model.APIExpectedMachine
+	require.NoError(t, json.Unmarshal(result.Body.Bytes(), &replaced))
+	require.Len(t, replaced, 1)
+	require.NotEqual(t, listed[0].ID, replaced[0].ID)
+	require.Equal(t, listed[0].Interfaces, replaced[0].Interfaces)
+	stored, err := cdbm.NewExpectedMachineDAO(dbSession).Get(ctx, nil, replaced[0].ID, nil, false)
+	require.NoError(t, err)
+	require.Len(t, stored.Interfaces, len(interfaces))
+	for index, expected := range interfaces {
+		require.True(t, proto.Equal(expected, stored.Interfaces[index].ToProto()), "replacement must persist the complete declaration")
+	}
+	client.AssertExpectations(t)
+	run.AssertExpectations(t)
+}
+
+func testReplaceAllExpectedMachinesLoopbacks(t *testing.T) {
+	dbSession := testExpectedMachineInitDB(t)
+	t.Cleanup(func() { dbSession.Close() })
+	ctx := context.Background()
+	const org = "test-org"
+	_, site := testExpectedMachineSetupTestData(t, dbSession, org)
+	user := &cdbm.User{ID: uuid.New(), StarfleetID: cutil.GetPtr("loopback-user"), OrgData: cdbm.OrgData{org: cdbm.Org{Name: org, Roles: []string{"FORGE_PROVIDER_ADMIN"}}}}
+	_, err := dbSession.DB.NewInsert().Model(user).Exec(ctx)
+	require.NoError(t, err)
+	dao := cdbm.NewExpectedMachineDAO(dbSession)
+	loopback := cdbm.ExpectedMachineInterface{
+		MacAddress: cutil.GetPtr("02:00:00:00:00:20"), Role: cutil.GetPtr(cdbm.ExpectedInterfaceRoleDpuLoopback),
+		FixedIP: cutil.GetPtr("198.51.100.20"), IPAllocation: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationFixed),
+	}
+	client := &tmocks.Client{}
+	run := &tmocks.WorkflowRun{}
+	var captured corev1.ExpectedMachineList
+	client.On("ExecuteWorkflow", mock.Anything, mock.Anything, grpcproxy.Core.WorkflowName, mock.Anything).
+		Run(func(args mock.Arguments) {
+			captured = corev1.ExpectedMachineList{}
+			testDecodeExpectedComponentPatch(t, args.Get(3), site.ID.String(), &captured)
+		}).Return(run, nil)
+	run.On("Get", mock.Anything, mock.Anything).Return(nil)
+	pool := sc.NewClientPool(nil)
+	pool.IDClientMap[site.ID.String()] = client
+	handler := NewReplaceAllExpectedMachinesHandler(dbSession, pool, common.GetTestConfig())
+	tests := []struct {
+		name          string
+		fields        string
+		wantLoopback  string
+		wantPhysical  bool
+		wantWireCount int
+		wantReplace   bool
+	}{
+		{
+			name:         "physical-only retained machine preserves reservations",
+			fields:       `,"interfaces":[{"macAddress":"02:00:00:00:00:20","role":"DpuOs"}]`,
+			wantLoopback: "198.51.100.20", wantPhysical: true, wantWireCount: 1,
+		},
+		{name: "omitted interfaces preserve loopbacks only", wantLoopback: "198.51.100.20"},
+		{name: "explicit empty replacement clears reservations", fields: `,"interfaces":[],"replaceDpuLoopbacks":true`, wantReplace: true},
+		{
+			name:         "supplied loopback replaces prior subset",
+			fields:       `,"interfaces":[{"macAddress":"02:00:00:00:00:20","role":"DpuLoopback","fixedIp":"198.51.100.21","ipAllocation":"Fixed"}]`,
+			wantLoopback: "198.51.100.21", wantWireCount: 1,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			require.NoError(t, dao.DeleteAll(ctx, nil, cdbm.ExpectedMachineFilterInput{SiteIDs: []uuid.UUID{site.ID}}))
+			retained, err := dao.Create(ctx, nil, cdbm.ExpectedMachineCreateInput{
+				ExpectedMachineID: uuid.New(), SiteID: site.ID, BmcMacAddress: "00:11:22:33:AA:BB",
+				ChassisSerialNumber: "retained", CreatedBy: user.ID,
+				Interfaces: []cdbm.ExpectedMachineInterface{
+					{MacAddress: loopback.MacAddress, Role: cutil.GetPtr(cdbm.ExpectedInterfaceRoleDpuOs), FixedIP: cutil.GetPtr("192.0.2.20")},
+					loopback,
+				},
+			})
+			require.NoError(t, err)
+			removed, err := dao.Create(ctx, nil, cdbm.ExpectedMachineCreateInput{
+				ExpectedMachineID: uuid.New(), SiteID: site.ID, BmcMacAddress: "00:11:22:33:AA:CC",
+				ChassisSerialNumber: "removed", CreatedBy: user.ID,
+			})
+			require.NoError(t, err)
+			body := fmt.Sprintf(`{"siteId":%q,"expectedMachines":[{"siteId":%q,"bmcMacAddress":"00-11-22-33-aa-bb","chassisSerialNumber":"retained"%s}]}`, site.ID.String(), site.ID.String(), test.fields)
+			recorder := invokeExpectedInventoryBatchHandler(t, user, org, http.MethodPut,
+				"/v2/org/test-org/nico/expected-machine/all", strings.NewReader(body), "", handler.Handle)
+			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+			require.Len(t, captured.ExpectedMachines, 1)
+			forwarded := captured.ExpectedMachines[0]
+			require.True(t, forwarded.ReplaceHostNics)
+			require.Equal(t, test.wantReplace, forwarded.ReplaceDpuLoopbacks)
+			require.Len(t, forwarded.HostNics, test.wantWireCount, "Core must only receive submitted declarations")
+			var response []model.APIExpectedMachine
+			require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
+			require.Len(t, response, 1)
+			require.NotEqual(t, retained.ID, response[0].ID, "preservation must use the MAC, not replaced DB IDs")
+			stored, err := dao.Get(ctx, nil, response[0].ID, nil, false)
+			require.NoError(t, err)
+			want := []cdbm.ExpectedMachineInterface{}
+			if test.wantPhysical {
+				want = append(want, cdbm.ExpectedMachineInterface{MacAddress: loopback.MacAddress, Role: cutil.GetPtr(cdbm.ExpectedInterfaceRoleDpuOs)})
+			}
+			if test.wantLoopback != "" {
+				reservation := loopback
+				reservation.FixedIP = cutil.GetPtr(test.wantLoopback)
+				want = append(want, reservation)
+			}
+			require.Equal(t, want, stored.Interfaces)
+			require.Equal(t, model.NewAPIExpectedMachine(stored).Interfaces, response[0].Interfaces)
+			_, err = dao.Get(ctx, nil, removed.ID, nil, false)
+			require.ErrorIs(t, err, cdb.ErrDoesNotExist)
+			_, count, err := dao.GetAll(ctx, nil, cdbm.ExpectedMachineFilterInput{SiteIDs: []uuid.UUID{site.ID}}, paginator.PageInput{}, nil)
+			require.NoError(t, err)
+			require.Equal(t, 1, count)
+		})
+	}
+}
+
 func testReplaceAllExpectedMachinesRollsBackOnCoreFailure(t *testing.T) {
 	dbSession := testExpectedRackInitDB(t)
 	t.Cleanup(func() { dbSession.Close() })
 	ctx := context.Background()
-	for _, model := range []any{(*cdbm.InstanceType)(nil), (*cdbm.Machine)(nil), (*cdbm.SKU)(nil), (*cdbm.ExpectedMachine)(nil)} {
+	for _, model := range []any{(*cdbm.InstanceType)(nil), (*cdbm.Machine)(nil), (*cdbm.SKU)(nil), (*cdbm.ExpectedMachine)(nil), (*cdbm.PendingExpectedMachine)(nil)} {
 		require.NoError(t, dbSession.DB.ResetModel(ctx, model))
 	}
 
@@ -749,7 +990,7 @@ func testReplaceAllExpectedMachinesRollsBackOnCoreFailure(t *testing.T) {
 	})
 
 	body := fmt.Sprintf(`{"siteId":%q,"expectedMachines":[{"siteId":%q,"bmcMacAddress":"00:11:22:33:44:11","chassisSerialNumber":"replacement"}]}`, site.ID.String(), site.ID.String())
-	recorder := invokeExpectedInventoryBatchHandler(t, user, org, http.MethodPut, "/v2/org/test-org/nico/expected-machine/all", body, "", NewReplaceAllExpectedMachinesHandler(dbSession, pool, common.GetTestConfig()).Handle)
+	recorder := invokeExpectedInventoryBatchHandler(t, user, org, http.MethodPut, "/v2/org/test-org/nico/expected-machine/all", strings.NewReader(body), "", NewReplaceAllExpectedMachinesHandler(dbSession, pool, common.GetTestConfig()).Handle)
 	require.Equal(t, http.StatusInternalServerError, recorder.Code, recorder.Body.String())
 
 	stored, err := dao.Get(ctx, nil, original.ID, nil, false)
@@ -764,7 +1005,7 @@ func testReplaceAllExpectedMachinesFindsRequestedSKUAmongLargerSiteInventory(t *
 	dbSession := testExpectedRackInitDB(t)
 	t.Cleanup(func() { dbSession.Close() })
 	ctx := context.Background()
-	for _, model := range []any{(*cdbm.InstanceType)(nil), (*cdbm.Machine)(nil), (*cdbm.SKU)(nil), (*cdbm.ExpectedMachine)(nil)} {
+	for _, model := range []any{(*cdbm.InstanceType)(nil), (*cdbm.Machine)(nil), (*cdbm.SKU)(nil), (*cdbm.ExpectedMachine)(nil), (*cdbm.PendingExpectedMachine)(nil)} {
 		require.NoError(t, dbSession.DB.ResetModel(ctx, model))
 	}
 
@@ -806,7 +1047,7 @@ func testReplaceAllExpectedMachinesFindsRequestedSKUAmongLargerSiteInventory(t *
 	})
 
 	body := fmt.Sprintf(`{"siteId":%q,"expectedMachines":[{"siteId":%q,"bmcMacAddress":"00:11:22:33:44:01","chassisSerialNumber":"machine-1","skuId":"requested-sku"}]}`, site.ID.String(), site.ID.String())
-	recorder := invokeExpectedInventoryBatchHandler(t, user, org, http.MethodPut, "/v2/org/test-org/nico/expected-machine/all", body, "", NewReplaceAllExpectedMachinesHandler(dbSession, pool, common.GetTestConfig()).Handle)
+	recorder := invokeExpectedInventoryBatchHandler(t, user, org, http.MethodPut, "/v2/org/test-org/nico/expected-machine/all", strings.NewReader(body), "", NewReplaceAllExpectedMachinesHandler(dbSession, pool, common.GetTestConfig()).Handle)
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 	require.True(t, lockProbe.fired, "the lock probe must run before inserting the Expected Machine")
 	var pgErr *pgconn.PgError
@@ -830,7 +1071,7 @@ func TestExpectedInventoryBatchHandlers(t *testing.T) {
 	dbSession := testExpectedRackInitDB(t)
 	t.Cleanup(func() { dbSession.Close() })
 	ctx := context.Background()
-	for _, model := range []any{(*cdbm.InstanceType)(nil), (*cdbm.Machine)(nil), (*cdbm.SKU)(nil), (*cdbm.ExpectedMachine)(nil), (*cdbm.ExpectedSwitch)(nil), (*cdbm.ExpectedPowerShelf)(nil)} {
+	for _, model := range []any{(*cdbm.InstanceType)(nil), (*cdbm.Machine)(nil), (*cdbm.SKU)(nil), (*cdbm.ExpectedMachine)(nil), (*cdbm.PendingExpectedMachine)(nil), (*cdbm.ExpectedSwitch)(nil), (*cdbm.ExpectedPowerShelf)(nil)} {
 		require.NoError(t, dbSession.DB.ResetModel(ctx, model))
 	}
 
@@ -851,8 +1092,8 @@ func TestExpectedInventoryBatchHandlers(t *testing.T) {
 	var captured []grpcproxy.Request
 	client.On("ExecuteWorkflow", mock.Anything, mock.Anything, "InvokeCoreGRPC", mock.Anything).
 		Run(func(args mock.Arguments) { captured = append(captured, args.Get(3).(grpcproxy.Request)) }).
-		Return(run, nil).Times(6)
-	run.On("Get", mock.Anything, mock.Anything).Return(nil).Times(6)
+		Return(run, nil).Times(8)
+	run.On("Get", mock.Anything, mock.Anything).Return(nil).Times(8)
 	t.Cleanup(func() {
 		client.AssertExpectations(t)
 		run.AssertExpectations(t)
@@ -871,7 +1112,7 @@ func TestExpectedInventoryBatchHandlers(t *testing.T) {
 	}{
 		{
 			name: "machine", path: "/v2/org/test-org/nico/expected-machine/all",
-			body:    fmt.Sprintf(`{"siteId":%q,"expectedMachines":[{"siteId":%q,"bmcMacAddress":"00:11:22:33:44:01","chassisSerialNumber":"machine-1","defaultBmcUsername":"machine-user","defaultBmcPassword":"machine-pass","interfaces":[{"macAddress":"02:00:00:00:00:09","nicType":"CX9","fixedIp":"192.0.2.9"}]},{"siteId":%q,"bmcMacAddress":"00:11:22:33:44:09","chassisSerialNumber":"machine-empty","interfaces":[]}]}`, site.ID.String(), site.ID.String(), site.ID.String()),
+			body:    fmt.Sprintf(`{"siteId":%q,"expectedMachines":[{"siteId":%q,"bmcMacAddress":"00:11:22:33:44:01","chassisSerialNumber":"machine-1","defaultBmcUsername":"machine-user","defaultBmcPassword":"machine-pass","retainBmcCredentials":true,"dpuPolicy":"Ignore","interfaces":[{"macAddress":"02:00:00:00:00:09","nicType":"CX9","fixedIp":"192.0.2.9"}]},{"siteId":%q,"bmcMacAddress":"00:11:22:33:44:09","chassisSerialNumber":"machine-empty"}]}`, site.ID.String(), site.ID.String(), site.ID.String()),
 			handle:  NewReplaceAllExpectedMachinesHandler(dbSession, pool, cfg).Handle,
 			method:  corev1.Forge_ReplaceAllExpectedMachines_FullMethodName,
 			secrets: []string{"machine-user", "machine-pass"},
@@ -894,7 +1135,7 @@ func TestExpectedInventoryBatchHandlers(t *testing.T) {
 
 	for _, replacement := range replacements {
 		t.Run("replace all "+replacement.name, func(t *testing.T) {
-			recorder := invokeExpectedInventoryBatchHandler(t, user, org, http.MethodPut, replacement.path, replacement.body, "", replacement.handle)
+			recorder := invokeExpectedInventoryBatchHandler(t, user, org, http.MethodPut, replacement.path, strings.NewReader(replacement.body), "", replacement.handle)
 			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 			request := captured[len(captured)-1]
 			require.Equal(t, replacement.method, request.FullMethod)
@@ -907,12 +1148,27 @@ func TestExpectedInventoryBatchHandlers(t *testing.T) {
 	require.Len(t, machineList.ExpectedMachines, 2)
 	for _, machine := range machineList.ExpectedMachines {
 		require.True(t, machine.ReplaceHostNics, "replace-all must explicitly remove interfaces omitted from each replacement")
+		require.False(t, machine.ReplaceDpuLoopbacks, "replace-all must preserve omitted loopbacks without explicit intent")
 	}
 	require.Empty(t, machineList.ExpectedMachines[1].HostNics)
 	require.Equal(t, "machine-pass", machineList.ExpectedMachines[0].BmcPassword)
+	require.Equal(t, cutil.GetPtr(true), machineList.ExpectedMachines[0].BmcRetainCredentials)
+	require.Equal(t, cutil.GetPtr(false), machineList.ExpectedMachines[1].BmcRetainCredentials, "omitted retention is replaced with false")
 	require.Len(t, machineList.ExpectedMachines[0].HostNics, 1)
 	require.Equal(t, "CX9", machineList.ExpectedMachines[0].HostNics[0].GetNicType())
 	require.Equal(t, "192.0.2.9", machineList.ExpectedMachines[0].HostNics[0].GetFixedIp())
+	require.Equal(t, cutil.GetPtr(corev1.DpuMode_NO_DPU), machineList.ExpectedMachines[0].DpuMode)
+	require.Equal(t, cutil.GetPtr(corev1.DpuMode_DPU_MODE), machineList.ExpectedMachines[1].DpuMode, "omitted policy is replaced with Inherit")
+	storedMachines, _, err := cdbm.NewExpectedMachineDAO(dbSession).GetAll(ctx, nil, cdbm.ExpectedMachineFilterInput{SiteIDs: []uuid.UUID{site.ID}}, paginator.PageInput{}, nil)
+	require.NoError(t, err)
+	wantPolicies := map[string]cdbm.ExpectedMachineDpuPolicy{
+		"00:11:22:33:44:01": cdbm.ExpectedMachineDpuPolicyIgnore,
+		"00:11:22:33:44:09": cdbm.ExpectedMachineDpuPolicyInherit,
+	}
+	require.Len(t, storedMachines, len(wantPolicies))
+	for _, stored := range storedMachines {
+		require.Equal(t, cutil.GetPtr(wantPolicies[stored.BmcMacAddress]), stored.DpuPolicy)
+	}
 	var switchList corev1.ExpectedSwitchList
 	testDecodeExpectedComponentPatch(t, captured[1], site.ID.String(), &switchList)
 	require.Len(t, switchList.ExpectedSwitches, 1)
@@ -928,49 +1184,90 @@ func TestExpectedInventoryBatchHandlers(t *testing.T) {
 	require.Len(t, shelfList.ExpectedPowerShelves, 1)
 	require.Equal(t, "shelf-pass", shelfList.ExpectedPowerShelves[0].BmcPassword)
 
+	// Reuse these rows to prove each deletion, including a rejected one, acts on existing inventory.
+	seedSwitch := func(t *testing.T) {
+		t.Helper()
+		_, err := cdbm.NewExpectedSwitchDAO(dbSession).Create(ctx, nil, cdbm.ExpectedSwitchCreateInput{
+			ExpectedSwitchID: uuid.New(), SiteID: site.ID, BmcMacAddress: "00:11:22:33:44:22",
+			SwitchSerialNumber: "retained-switch", CreatedBy: user.ID,
+		})
+		require.NoError(t, err)
+	}
+	seedPowerShelf := func(t *testing.T) {
+		t.Helper()
+		_, err := cdbm.NewExpectedPowerShelfDAO(dbSession).Create(ctx, nil, cdbm.ExpectedPowerShelfCreateInput{
+			ExpectedPowerShelfID: uuid.New(), SiteID: site.ID, BmcMacAddress: "00:11:22:33:44:23",
+			ShelfSerialNumber: "retained-shelf", CreatedBy: user.ID,
+		})
+		require.NoError(t, err)
+	}
+
 	deletions := []struct {
 		name, path, method string
 		handle             func(echo.Context) error
+		overrideValues     []string
+		model              any
+		seed               func(*testing.T)
 	}{
-		{"machine", "/v2/org/test-org/nico/expected-machine/all", corev1.Forge_DeleteAllExpectedMachines_FullMethodName, NewDeleteAllExpectedMachinesHandler(dbSession, pool, cfg).Handle},
-		{"switch", "/v2/org/test-org/nico/expected-switch/all", corev1.Forge_DeleteAllExpectedSwitches_FullMethodName, NewDeleteAllExpectedSwitchesHandler(dbSession, pool, cfg).Handle},
-		{"power shelf", "/v2/org/test-org/nico/expected-power-shelf/all", corev1.Forge_DeleteAllExpectedPowerShelves_FullMethodName, NewDeleteAllExpectedPowerShelvesHandler(dbSession, pool, cfg).Handle},
+		{
+			name: "machine", path: "/v2/org/test-org/nico/expected-machine/all",
+			method:         corev1.Forge_DeleteAllExpectedMachines_FullMethodName,
+			handle:         NewDeleteAllExpectedMachinesHandler(dbSession, pool, cfg).Handle,
+			overrideValues: []string{""}, model: (*cdbm.ExpectedMachine)(nil),
+		},
+		{
+			name: "switch", path: "/v2/org/test-org/nico/expected-switch/all",
+			method:         corev1.Forge_DeleteAllExpectedSwitches_FullMethodName,
+			handle:         NewDeleteAllExpectedSwitchesHandler(dbSession, pool, cfg).Handle,
+			overrideValues: []string{"true", "invalid"}, model: (*cdbm.ExpectedSwitch)(nil), seed: seedSwitch,
+		},
+		{
+			name: "power shelf", path: "/v2/org/test-org/nico/expected-power-shelf/all",
+			method:         corev1.Forge_DeleteAllExpectedPowerShelves_FullMethodName,
+			handle:         NewDeleteAllExpectedPowerShelvesHandler(dbSession, pool, cfg).Handle,
+			overrideValues: []string{"true", "invalid"}, model: (*cdbm.ExpectedPowerShelf)(nil), seed: seedPowerShelf,
+		},
 	}
 	for _, deletion := range deletions {
 		t.Run("delete all "+deletion.name, func(t *testing.T) {
-			recorder := invokeExpectedInventoryBatchHandler(t, user, org, http.MethodDelete, deletion.path, "", site.ID.String(), deletion.handle)
-			require.Equal(t, http.StatusNoContent, recorder.Code, recorder.Body.String())
-			request := captured[len(captured)-1]
-			require.Equal(t, deletion.method, request.FullMethod)
-			require.Empty(t, request.EncryptedSecrets)
+			for _, value := range deletion.overrideValues {
+				name, path := "override omitted", deletion.path
+				if value != "" {
+					name = "ignores override value " + value
+					path += "?allowDeleteWithActualInventory=" + value
+				}
+				t.Run(name, func(t *testing.T) {
+					if deletion.seed != nil {
+						deletion.seed(t)
+					}
+					count, err := dbSession.DB.NewSelect().Model(deletion.model).Where("site_id = ?", site.ID).Count(ctx)
+					require.NoError(t, err)
+					require.Positive(t, count)
+
+					callsBefore := len(captured)
+					recorder := invokeExpectedInventoryBatchHandler(t, user, org, http.MethodDelete, path, strings.NewReader(""), site.ID.String(), deletion.handle)
+					require.Equal(t, http.StatusNoContent, recorder.Code, recorder.Body.String())
+					require.Len(t, captured, callsBefore+1)
+					request := captured[callsBefore]
+					require.Equal(t, deletion.method, request.FullMethod)
+					require.JSONEq(t, `{}`, string(request.RequestJSON))
+					require.Empty(t, request.EncryptedSecrets)
+
+					count, err = dbSession.DB.NewSelect().Model(deletion.model).Where("site_id = ?", site.ID).Count(ctx)
+					require.NoError(t, err)
+					require.Zero(t, count)
+				})
+			}
 		})
 	}
-
-	_, count, err := cdbm.NewExpectedMachineDAO(dbSession).GetAll(ctx, nil, cdbm.ExpectedMachineFilterInput{SiteIDs: []uuid.UUID{site.ID}}, paginator.PageInput{}, nil)
-	require.NoError(t, err)
-	require.Zero(t, count)
-	_, count, err = cdbm.NewExpectedSwitchDAO(dbSession).GetAll(ctx, nil, cdbm.ExpectedSwitchFilterInput{SiteIDs: []uuid.UUID{site.ID}}, paginator.PageInput{}, nil)
-	require.NoError(t, err)
-	require.Zero(t, count)
-	_, count, err = cdbm.NewExpectedPowerShelfDAO(dbSession).GetAll(ctx, nil, cdbm.ExpectedPowerShelfFilterInput{SiteIDs: []uuid.UUID{site.ID}}, paginator.PageInput{}, nil)
-	require.NoError(t, err)
-	require.Zero(t, count)
 
 	_, err = cdbm.NewExpectedMachineDAO(dbSession).Create(ctx, nil, cdbm.ExpectedMachineCreateInput{
 		ExpectedMachineID: uuid.New(), SiteID: site.ID, BmcMacAddress: "00:11:22:33:44:21",
 		ChassisSerialNumber: "retained-machine", CreatedBy: user.ID,
 	})
 	require.NoError(t, err)
-	_, err = cdbm.NewExpectedSwitchDAO(dbSession).Create(ctx, nil, cdbm.ExpectedSwitchCreateInput{
-		ExpectedSwitchID: uuid.New(), SiteID: site.ID, BmcMacAddress: "00:11:22:33:44:22",
-		SwitchSerialNumber: "retained-switch", CreatedBy: user.ID,
-	})
-	require.NoError(t, err)
-	_, err = cdbm.NewExpectedPowerShelfDAO(dbSession).Create(ctx, nil, cdbm.ExpectedPowerShelfCreateInput{
-		ExpectedPowerShelfID: uuid.New(), SiteID: site.ID, BmcMacAddress: "00:11:22:33:44:23",
-		ShelfSerialNumber: "retained-shelf", CreatedBy: user.ID,
-	})
-	require.NoError(t, err)
+	seedSwitch(t)
+	seedPowerShelf(t)
 
 	lockTx, err := cdb.BeginTx(ctx, dbSession, nil)
 	require.NoError(t, err)
@@ -980,7 +1277,7 @@ func TestExpectedInventoryBatchHandlers(t *testing.T) {
 	for _, replacement := range replacements {
 		t.Run("reject concurrent "+replacement.name+" replacement", func(t *testing.T) {
 			callsBefore := len(captured)
-			recorder := invokeExpectedInventoryBatchHandler(t, user, org, http.MethodPut, replacement.path, replacement.body, "", replacement.handle)
+			recorder := invokeExpectedInventoryBatchHandler(t, user, org, http.MethodPut, replacement.path, strings.NewReader(replacement.body), "", replacement.handle)
 			require.Equal(t, http.StatusConflict, recorder.Code, recorder.Body.String())
 			require.Len(t, captured, callsBefore, "lock conflict must not reach Core")
 		})
@@ -988,7 +1285,7 @@ func TestExpectedInventoryBatchHandlers(t *testing.T) {
 	for _, deletion := range deletions {
 		t.Run("reject concurrent "+deletion.name+" deletion", func(t *testing.T) {
 			callsBefore := len(captured)
-			recorder := invokeExpectedInventoryBatchHandler(t, user, org, http.MethodDelete, deletion.path, "", site.ID.String(), deletion.handle)
+			recorder := invokeExpectedInventoryBatchHandler(t, user, org, http.MethodDelete, deletion.path, strings.NewReader(""), site.ID.String(), deletion.handle)
 			require.Equal(t, http.StatusConflict, recorder.Code, recorder.Body.String())
 			require.Len(t, captured, callsBefore, "lock conflict must not reach Core")
 		})
@@ -1008,9 +1305,9 @@ func TestExpectedInventoryBatchHandlers(t *testing.T) {
 	require.Equal(t, "retained-shelf", shelves[0].ShelfSerialNumber)
 }
 
-func invokeExpectedInventoryBatchHandler(t *testing.T, user *cdbm.User, org, method, path, body, siteID string, handle func(echo.Context) error) *httptest.ResponseRecorder {
+func invokeExpectedInventoryBatchHandler(t *testing.T, user *cdbm.User, org, method, path string, body io.Reader, siteID string, handle func(echo.Context) error) *httptest.ResponseRecorder {
 	t.Helper()
-	request := httptest.NewRequest(method, path, strings.NewReader(body))
+	request := httptest.NewRequest(method, path, body)
 	request.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 	if siteID != "" {
 		query := request.URL.Query()

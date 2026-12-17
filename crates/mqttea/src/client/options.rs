@@ -67,6 +67,9 @@ pub struct ClientOptions {
     // processed concurrently. If unset, defaults to 1, which is
     // effectively sequential processing.
     pub max_concurrency: Option<usize>,
+    // max_packet_size is the largest MQTT packet, in bytes, the client
+    // sends or receives. Defaults to the rumqttc default of 10 KiB.
+    pub max_packet_size: Option<usize>,
 }
 
 impl ClientOptions {
@@ -103,6 +106,11 @@ impl ClientOptions {
 
     pub fn with_max_concurrency(mut self, max_concurrency: usize) -> Self {
         self.max_concurrency = Some(max_concurrency);
+        self
+    }
+
+    pub fn with_max_packet_size(mut self, max_packet_size: usize) -> Self {
+        self.max_packet_size = Some(max_packet_size);
         self
     }
 

@@ -4,43 +4,25 @@
 
 ## NAME
 
-nico-admin-cli-ssh-copy-bfb - Copy BFB to the DPU BMCs RSHIM
+nico-admin-cli-ssh-copy-bfb - Copy BFB to the DPU BMC's RSHIM
 
 ## SYNOPSIS
 
 ```text
-nico-admin-cli ssh copy-bfb [--extended] [--sort-by]
-[-h|--help] <BMC_IP_ADDRESS> <BMC_USERNAME>
-<BMC_PASSWORD> <BFB_PATH>
+nico-admin-cli ssh copy-bfb [-h|--help]
+<BMC_IP_ADDRESS> <BMC_USERNAME> <BMC_PASSWORD>
+<BFB_PATH>
 ```
 
 ## DESCRIPTION
 
-Copy BFB to the DPU BMCs RSHIM
+Copy BFB to the DPU BMC's RSHIM
 
 ## OPTIONS
 
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
-
 `-h, --help`
 
-Print help (see a summary with -h)
+Print help (see a summary with '-h')
 
 `<BMC_IP_ADDRESS>`
 

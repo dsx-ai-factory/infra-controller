@@ -4,6 +4,10 @@ description: Helm chart for the NICo PXE component
 type: application
 version: 0.1.0
 appVersion: "latest"
+dependencies:
+  - name: nico-helm-common
+    version: "0.1.0"
+    repository: "file://../nico-helm-common"
 keywords:
   - nico
   - pxe

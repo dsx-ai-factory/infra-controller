@@ -33,8 +33,8 @@ type HostFirmwareConfig struct {
 	Components []HostFirmwareComponent `json:"components"`
 	// Whether host firmware updates require an explicit start.
 	ExplicitStartNeeded bool `json:"explicitStartNeeded"`
-	// Stored update order for configured components.
-	Ordering []HostFirmwareComponentType `json:"ordering"`
+	// Stored update order for configured components, each drive model as its own entry.
+	Ordering []HostFirmwareOrderingEntry `json:"ordering"`
 	// When this vendor/model configuration was first created.
 	Created time.Time `json:"created"`
 	// When this vendor/model configuration was last updated.
@@ -47,7 +47,7 @@ type _HostFirmwareConfig HostFirmwareConfig
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewHostFirmwareConfig(vendor string, model string, components []HostFirmwareComponent, explicitStartNeeded bool, ordering []HostFirmwareComponentType, created time.Time, updated time.Time) *HostFirmwareConfig {
+func NewHostFirmwareConfig(vendor string, model string, components []HostFirmwareComponent, explicitStartNeeded bool, ordering []HostFirmwareOrderingEntry, created time.Time, updated time.Time) *HostFirmwareConfig {
 	this := HostFirmwareConfig{}
 	this.Vendor = vendor
 	this.Model = model
@@ -164,9 +164,9 @@ func (o *HostFirmwareConfig) SetExplicitStartNeeded(v bool) {
 }
 
 // GetOrdering returns the Ordering field value
-func (o *HostFirmwareConfig) GetOrdering() []HostFirmwareComponentType {
+func (o *HostFirmwareConfig) GetOrdering() []HostFirmwareOrderingEntry {
 	if o == nil {
-		var ret []HostFirmwareComponentType
+		var ret []HostFirmwareOrderingEntry
 		return ret
 	}
 
@@ -175,7 +175,7 @@ func (o *HostFirmwareConfig) GetOrdering() []HostFirmwareComponentType {
 
 // GetOrderingOk returns a tuple with the Ordering field value
 // and a boolean to check if the value has been set.
-func (o *HostFirmwareConfig) GetOrderingOk() ([]HostFirmwareComponentType, bool) {
+func (o *HostFirmwareConfig) GetOrderingOk() ([]HostFirmwareOrderingEntry, bool) {
 	if o == nil {
 		return nil, false
 	}
@@ -183,7 +183,7 @@ func (o *HostFirmwareConfig) GetOrderingOk() ([]HostFirmwareComponentType, bool)
 }
 
 // SetOrdering sets field value
-func (o *HostFirmwareConfig) SetOrdering(v []HostFirmwareComponentType) {
+func (o *HostFirmwareConfig) SetOrdering(v []HostFirmwareOrderingEntry) {
 	o.Ordering = v
 }
 
@@ -256,33 +256,6 @@ func (o HostFirmwareConfig) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *HostFirmwareConfig) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"vendor",
-		"model",
-		"components",
-		"explicitStartNeeded",
-		"ordering",
-		"created",
-		"updated",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varHostFirmwareConfig := _HostFirmwareConfig{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -295,6 +268,42 @@ func (o *HostFirmwareConfig) UnmarshalJSON(data []byte) (err error) {
 	*o = HostFirmwareConfig(varHostFirmwareConfig)
 
 	return err
+}
+
+func (o *HostFirmwareConfig) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"vendor",
+		"model",
+		"components",
+		"explicitStartNeeded",
+		"ordering",
+		"created",
+		"updated",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into HostFirmwareConfig")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varHostFirmwareConfig := _HostFirmwareConfig{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varHostFirmwareConfig)
+	if err != nil {
+		return err
+	}
+
+	*o = HostFirmwareConfig(varHostFirmwareConfig)
+	return nil
 }
 
 type NullableHostFirmwareConfig struct {

@@ -100,7 +100,18 @@ func (target *APIVpcRouteTarget) FromDBModel(dbTarget cdbm.VpcRouteTarget) {
 	*target = APIVpcRouteTarget{ASN: dbTarget.ASN, VNI: vni, VniSelf: dbTarget.VniSelf}
 }
 
-// APIVpcRouteTargets is a collection of API route targets with DB conversion behavior.
+// FromProto populates an API route target from its protobuf representation.
+func (target *APIVpcRouteTarget) FromProto(protoTarget *corev1.RouteTarget) {
+	*target = APIVpcRouteTarget{}
+	if protoTarget == nil {
+		return
+	}
+	target.ASN = protoTarget.GetAsn()
+	target.VNI = protoTarget.Vni
+	target.VniSelf = protoTarget.GetVniSelf()
+}
+
+// APIVpcRouteTargets is a collection of API route targets with proto and DB conversion behavior.
 type APIVpcRouteTargets []APIVpcRouteTarget
 
 // Validate checks that every route target selects exactly one unambiguous VNI source.
@@ -125,6 +136,17 @@ func (targets *APIVpcRouteTargets) FromDBModel(dbTargets []cdbm.VpcRouteTarget) 
 	for _, dbTarget := range dbTargets {
 		target := APIVpcRouteTarget{}
 		target.FromDBModel(dbTarget)
+		*targets = append(*targets, target)
+	}
+}
+
+// FromProto populates route targets from their protobuf representation.
+// Nil input is normalized to an allocated empty slice.
+func (targets *APIVpcRouteTargets) FromProto(protoTargets []*corev1.RouteTarget) {
+	*targets = make(APIVpcRouteTargets, 0, len(protoTargets))
+	for _, protoTarget := range protoTargets {
+		target := APIVpcRouteTarget{}
+		target.FromProto(protoTarget)
 		*targets = append(*targets, target)
 	}
 }
@@ -374,9 +396,9 @@ func (ascr APIVpcCreateRequest) Validate() error {
 		}
 	}
 
-	if ascr.Vni != nil && (*ascr.Vni < 0 || *ascr.Vni > maxVpcRoutingVni) {
+	if ascr.Vni != nil && (*ascr.Vni < 1 || *ascr.Vni > maxVpcRoutingVni) {
 		return validation.Errors{
-			"vni": fmt.Errorf("VNI must be an integer between 0 and %d", maxVpcRoutingVni),
+			"vni": fmt.Errorf("VNI must be an integer between 1 and %d", maxVpcRoutingVni),
 		}
 	}
 
@@ -398,7 +420,7 @@ func (ascr APIVpcCreateRequest) Validate() error {
 // that the handler has performed any cross-context checks Validate
 // cannot see (e.g. resolved network-virtualization against site
 // config). Specifically, the VNI cast is safe because Validate
-// bounds `Vni` to `[0, maxVpcRoutingVni]`.
+// bounds `Vni` to `[1, maxVpcRoutingVni]`.
 func (ascr APIVpcCreateRequest) ToProto(vpc *cdbm.Vpc) *corev1.VpcCreationRequest {
 	var vni *uint32
 	if ascr.Vni != nil {

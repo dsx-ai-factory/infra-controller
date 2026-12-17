@@ -132,9 +132,10 @@ impl BuildAndFillLegacyFields for ForgeAgentControlResponse {
                     })
                     .transpose()?,
             ),
-            // No legacy action requests inventory, and DISCOVERY would also
-            // re-register the host, so older readers see a no-op.
-            fac::Action::MlxDeviceInfoReport(_) => (fac::LegacyAction::Noop, None),
+            // Legacy DISCOVERY resets the IB configuration before registration.
+            fac::Action::MlxDeviceInfoReport(_)
+            | fac::Action::IdleMlxDeviceInfoReport(_)
+            | fac::Action::Rediscovery(_) => (fac::LegacyAction::Noop, None),
         };
         Ok(ForgeAgentControlResponse {
             action: Some(action),
@@ -254,11 +255,12 @@ mod tests {
             ["test-a"]
         );
         println!("Legacy data: {:?}", legacy_data);
+        let validation_id = validation_id.to_string();
         assert!(
             legacy_data
                 .pair
                 .iter()
-                .any(|pair| pair.key == "ValidationId" && pair.value == validation_id.to_string())
+                .any(|pair| pair.key == "ValidationId" && pair.value == validation_id)
         );
         assert!(
             legacy_data
@@ -401,18 +403,58 @@ mod tests {
         );
     }
 
-    /// No legacy action requests inventory; mapping it to DISCOVERY would make
-    /// an older reader re-register the host.
+    /// Earlier Scouts must not substitute ordinary discovery or interface
+    /// registration when a newer action is absent from their oneof.
     #[test]
-    fn response_from_inventory_refresh_sets_legacy_noop() {
-        let action = fac::Action::MlxDeviceInfoReport(fac::MlxDeviceInfoReport {});
+    fn inventory_and_rediscovery_preserve_older_scout_actions() {
+        use prost::Message;
 
-        let response =
-            ForgeAgentControlResponse::build_and_fill_legacy_fields(action.clone()).unwrap();
+        // The predecessor can dispatch ordinary discovery and publish
+        // inventory that announces interfaces to S-VPC.
+        #[derive(Clone, PartialEq, prost::Message)]
+        struct OlderScoutReader {
+            #[prost(message, optional, tag = "5")]
+            discovery: Option<fac::Discovery>,
+            #[prost(message, optional, tag = "13")]
+            inventory: Option<fac::MlxDeviceInfoReport>,
+        }
 
-        assert_eq!(response.legacy_action(), fac::LegacyAction::Noop);
-        assert_eq!(response.action, Some(action));
-        assert!(response.data.is_none());
+        // Prove this reader recognizes ordinary discovery before checking that
+        // the new actions cannot accidentally request it.
+        let ordinary = ForgeAgentControlResponse::build_and_fill_legacy_fields(
+            fac::Action::Discovery(fac::Discovery {}),
+        )
+        .unwrap();
+        assert!(
+            OlderScoutReader::decode(ordinary.encode_to_vec().as_slice())
+                .unwrap()
+                .discovery
+                .is_some()
+        );
+
+        for (action, publishes_interfaces) in [
+            // Existing initial and release scans still use tag 13.
+            (
+                fac::Action::MlxDeviceInfoReport(fac::MlxDeviceInfoReport {}),
+                true,
+            ),
+            // An unknown idle action must not fall back to ordinary inventory.
+            (
+                fac::Action::IdleMlxDeviceInfoReport(fac::MlxDeviceInfoReport {}),
+                false,
+            ),
+            // Post-flash registration must preserve the current IB settings.
+            (fac::Action::Rediscovery(fac::Discovery {}), false),
+        ] {
+            let response =
+                ForgeAgentControlResponse::build_and_fill_legacy_fields(action.clone()).unwrap();
+            let older = OlderScoutReader::decode(response.encode_to_vec().as_slice()).unwrap();
+            assert!(older.discovery.is_none());
+            assert_eq!(older.inventory.is_some(), publishes_interfaces);
+            assert_eq!(response.legacy_action(), fac::LegacyAction::Noop);
+            assert_eq!(response.action, Some(action));
+            assert!(response.data.is_none());
+        }
     }
 
     #[test]

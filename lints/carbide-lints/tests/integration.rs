@@ -87,3 +87,42 @@ fn driver_runs_and_emits_expected_lint() {
         "Compiler output did not match expected. Diff:\n\n{diff}"
     );
 }
+
+#[test]
+fn crate_level_txn_allows_are_test_only() {
+    let test_dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/driver_tests/crate_level_allow");
+    std::fs::create_dir_all(&test_dir).expect("create crate_level_allow test dir");
+    std::fs::write(
+        test_dir.join("allows.rs"),
+        r#"#![cfg_attr(test, allow(txn_held_across_await, txn_without_commit))]
+#![cfg_attr(feature = "test-support", allow(txn_held_across_await, reason = "fixtures"))]
+"#,
+    )
+    .expect("write allows.rs");
+
+    for (args, allowed) in [
+        (&[][..], true),
+        (&["--test"], true),
+        (&["--cfg", r#"feature="test-support""#], false),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_carbide-lints"))
+            .current_dir(&test_dir)
+            .args([
+                "--crate-type=lib",
+                "--edition=2024",
+                "-Dwarnings",
+                "--emit=metadata",
+            ])
+            .args(args)
+            .arg("allows.rs")
+            .env("CARGO_PRIMARY_PACKAGE", "1")
+            .output()
+            .expect("run carbide-lints");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.success(), allowed, "{args:?}: {stderr}");
+        if !allowed {
+            assert!(stderr.contains("txn_lint_crate_level_allow"), "{stderr}");
+        }
+    }
+}

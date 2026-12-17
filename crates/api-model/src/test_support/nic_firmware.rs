@@ -17,7 +17,7 @@
 
 //! Admitted NIC firmware operation fixtures, without physical hardware qualification.
 
-use carbide_libmlx_model::firmware::FirmwareSpec;
+use carbide_libmlx_model::firmware::{FirmwareDeliveryMode, FirmwareSpec};
 use config_version::ConfigVersion;
 use mac_address::MacAddress;
 
@@ -70,6 +70,7 @@ pub fn target() -> NicFirmwareTarget {
 pub fn operation() -> NicFirmwareOperation {
     NicFirmwareOperation {
         operation_id: "nic-workflow".to_string(),
+        delivery_mode: FirmwareDeliveryMode::Direct,
         purpose: NicFirmwarePurpose::Baseline {
             continuation: NicFirmwareBaselineContinuation::Ready,
         },
@@ -81,5 +82,29 @@ pub fn operation() -> NicFirmwareOperation {
         },
         phase: NicFirmwarePhase::ObservingSupervisor { target_index: 0 },
         lockdown: Default::default(),
+    }
+}
+
+/// A previously verified image for testing later writes from another hardware flow.
+pub fn verified_card(
+    guid: &str,
+    device_type: &str,
+) -> crate::machine::nic_firmware::baseline::VerifiedNicFirmware {
+    use crate::machine::nic_firmware::baseline::VerifiedNicFirmware;
+
+    let target = target();
+    let identity = NicFirmwareCardSelector::Guid(guid.into());
+    let now = chrono::Utc::now();
+    VerifiedNicFirmware {
+        identity: identity.clone(),
+        selector: identity,
+        base_mac: None,
+        device_type: device_type.into(),
+        profile_id: target.resolution.profile_id,
+        profile_version: target.resolution.profile_version,
+        firmware: target.resolution.entry.firmware,
+        image: target.resolution.entry.image,
+        observed_at: now,
+        received_at: now,
     }
 }

@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+use std::any::Any;
 use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -23,9 +24,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 use nv_redfish::ServiceRoot;
-use nv_redfish::core::{Bmc, BmcError as _, BmcErrorClass, EntityTypeRef, NavProperty};
+use nv_redfish::core::{Bmc, BmcError as _, BmcErrorClass, EntityTypeRef, NavProperty, ODataId};
 use nv_redfish::event_service::{Event, EventDestination, EventStreamPayload, SubscriptionType};
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
@@ -38,6 +39,7 @@ use super::redfish::{
     nvidia_error_id, push_message_identity, redfish_event_type_string, redfish_log_type,
 };
 use crate::HealthError;
+use crate::bmc::BmcClient;
 use crate::collectors::inventory::{
     EntityInventory, GpuIdentity, SharedInventory, normalize_odata_id,
 };
@@ -45,6 +47,7 @@ use crate::collectors::runtime::{
     CloseReason, EventStream, OpenedDestination, SseOpenError, StreamingCollector,
     StreamingConnectResult, open_sse_stream,
 };
+use crate::config::SseLogConfig;
 use crate::endpoint::BmcEndpoint;
 use crate::metrics::MetricLabel;
 use crate::sink::{CollectorEvent, LogRecord};
@@ -177,6 +180,9 @@ async fn delete_destination<B: Bmc>(
 
 /// Configuration for the Redfish SSE log collector.
 pub struct SseLogCollectorConfig<B: Bmc> {
+    /// Destination for subscription and event-record resolution metrics.
+    /// Retain its provider until the collector stops.
+    pub instrumentation: carbide_instrument::Instrumentation,
     /// Attach Redfish diagnostic payloads to emitted log records.
     pub include_diagnostics: bool,
 
@@ -191,19 +197,37 @@ pub struct SseLogCollectorConfig<B: Bmc> {
     /// for each cap diagnosis, including its `reap_on_cap` sweep.
     pub close_timeout: Duration,
 
+    /// Idle time before checking an identified subscription.
+    pub(crate) subscription_idle_interval: Duration,
+
+    /// Deadline for verification, including admission.
+    pub(crate) subscription_verification_timeout: Duration,
+
     /// Delete every SSE destination on a BMC at its cap, at most once per 30 minutes.
     pub reap_on_cap: bool,
 }
 
+enum SseDestination<B: Bmc> {
+    Tracked(EventDestination<B>),
+    Missing(ODataId),
+}
+
+/// Collects Redfish event logs over server-sent events (SSE).
+///
+/// With a [`BmcClient`], checks an identified subscription after the configured
+/// idle interval. A missing subscription ends the stream for reconnect.
 pub struct SseLogCollector<B: Bmc> {
+    instrumentation: carbide_instrument::Instrumentation,
     bmc: Arc<B>,
     endpoint: Arc<BmcEndpoint>,
     include_diagnostics: bool,
     request_concurrency: usize,
     gpu_inventory: Option<SharedInventory<B>>,
     close_timeout: Duration,
+    subscription_idle_interval: Duration,
+    subscription_verification_timeout: Duration,
     reap_on_cap: bool,
-    destination: Option<EventDestination<B>>,
+    destination: Option<SseDestination<B>>,
     none_created: bool,
     undeleted_destination: Option<String>,
     last_cap_warning: Option<Instant>,
@@ -260,7 +284,7 @@ impl<B: Bmc + 'static> SseLogCollector<B> {
         if warn {
             self.last_cap_warning = Some(Instant::now());
 
-            carbide_instrument::emit(SseCapacityExhausted {
+            self.instrumentation.emit(SseCapacityExhausted {
                 endpoint_address: endpoint_address.clone(),
                 sse_destination_count: ids.len(),
                 sse_destinations: ids.join(","),
@@ -284,7 +308,7 @@ impl<B: Bmc + 'static> SseLogCollector<B> {
 
             let (outcome, error) = delete_destination(destination, remaining).await;
 
-            carbide_instrument::emit(SseSubscriptionReaped {
+            self.instrumentation.emit(SseSubscriptionReaped {
                 outcome,
                 odata_id,
                 endpoint_address: endpoint_address.clone(),
@@ -303,13 +327,22 @@ impl<B: Bmc + 'static> StreamingCollector<B> for SseLogCollector<B> {
         endpoint: Arc<BmcEndpoint>,
         config: Self::Config,
     ) -> Result<Self, HealthError> {
+        SseLogConfig::validate_subscription_timers(
+            config.subscription_idle_interval,
+            config.subscription_verification_timeout,
+        )
+        .map_err(HealthError::GenericError)?;
+
         Ok(Self {
             bmc,
             endpoint,
+            instrumentation: config.instrumentation,
             include_diagnostics: config.include_diagnostics,
             request_concurrency: config.request_concurrency.get(),
             gpu_inventory: config.gpu_inventory,
             close_timeout: config.close_timeout,
+            subscription_idle_interval: config.subscription_idle_interval,
+            subscription_verification_timeout: config.subscription_verification_timeout,
             reap_on_cap: config.reap_on_cap,
             destination: None,
             none_created: false,
@@ -344,7 +377,9 @@ impl<B: Bmc + 'static> StreamingCollector<B> for SseLogCollector<B> {
         self.none_created = matches!(opened, OpenedDestination::NoneCreated);
 
         self.destination = match opened {
-            OpenedDestination::Identified(destination) => Some(destination),
+            OpenedDestination::Identified(destination) => {
+                Some(SseDestination::Tracked(destination))
+            }
             OpenedDestination::NoneCreated | OpenedDestination::Unknown => None,
         };
 
@@ -355,22 +390,29 @@ impl<B: Bmc + 'static> StreamingCollector<B> for SseLogCollector<B> {
         }
 
         let event_stream = map_event_stream(
-            sse_stream,
+            watch_subscription(
+                sse_stream,
+                self.bmc.as_ref(),
+                &mut self.destination,
+                self.subscription_idle_interval,
+                self.subscription_verification_timeout,
+            ),
             Arc::clone(&self.bmc),
             self.include_diagnostics,
             self.request_concurrency,
             self.gpu_inventory.clone(),
+            self.instrumentation.clone(),
         );
 
         Ok(StreamingConnectResult::Connected(event_stream))
     }
 
-    /// Deletes the destination the stream created; some BMCs keep it after the stream closes.
+    /// Deletes the stream's destination if it may still exist.
     async fn disconnect(&mut self, reason: CloseReason) {
         let endpoint_address = format!("{:?}", self.endpoint.addr);
 
         let Some(destination) = self.destination.take() else {
-            carbide_instrument::emit(SseSubscriptionClosed {
+            self.instrumentation.emit(SseSubscriptionClosed {
                 outcome: SseCloseOutcome::SocketOnly,
                 odata_id: String::new(),
                 endpoint_address,
@@ -390,8 +432,16 @@ impl<B: Bmc + 'static> StreamingCollector<B> for SseLogCollector<B> {
             return;
         };
 
-        let odata_id = destination.raw().odata_id().to_string();
-        let (outcome, error) = delete_destination(destination, self.close_timeout).await;
+        let (outcome, odata_id, error) = match destination {
+            SseDestination::Tracked(destination) => {
+                let odata_id = destination.raw().odata_id().to_string();
+                let (outcome, error) = delete_destination(destination, self.close_timeout).await;
+                (outcome, odata_id, error)
+            }
+            SseDestination::Missing(id) => {
+                (SseCloseOutcome::AlreadyGone, id.to_string(), String::new())
+            }
+        };
 
         if matches!(
             outcome,
@@ -400,7 +450,7 @@ impl<B: Bmc + 'static> StreamingCollector<B> for SseLogCollector<B> {
             self.undeleted_destination = Some(odata_id.clone());
         }
 
-        carbide_instrument::emit(SseSubscriptionClosed {
+        self.instrumentation.emit(SseSubscriptionClosed {
             outcome,
             odata_id,
             endpoint_address,
@@ -413,12 +463,77 @@ impl<B: Bmc + 'static> StreamingCollector<B> for SseLogCollector<B> {
     }
 }
 
+fn watch_subscription<'a, B, S>(
+    stream: S,
+    bmc: &'a B,
+    destination: &'a mut Option<SseDestination<B>>,
+    idle_interval: Duration,
+    verification_timeout: Duration,
+) -> impl Stream<Item = Result<EventStreamPayload, HealthError>> + Send + 'a
+where
+    B: Bmc + 'static,
+    S: Stream<Item = Result<EventStreamPayload, HealthError>> + Send + Unpin + 'a,
+{
+    let bmc = (bmc as &dyn Any).downcast_ref::<BmcClient>();
+    let verify_at = Instant::now() + idle_interval;
+
+    futures::stream::try_unfold(
+        (stream, destination, verify_at),
+        move |(mut stream, destination, mut verify_at)| async move {
+            let item = loop {
+                let (Some(bmc), Some(SseDestination::Tracked(active))) =
+                    (bmc, destination.as_ref())
+                else {
+                    break stream.next().await;
+                };
+
+                let raw = active.raw();
+                let id = raw.odata_id();
+                let verify = async {
+                    tokio::time::sleep_until(verify_at).await;
+
+                    bmc.is_sse_subscription_missing(id, Instant::now() + verification_timeout)
+                        .await
+                };
+
+                // Poll the stream first so activity cancels even an in-flight check.
+                let missing = tokio::select! {
+                    biased;
+                    item = stream.next() => break item,
+                    missing = verify => missing,
+                };
+
+                if missing {
+                    *destination = Some(SseDestination::Missing(id.clone()));
+
+                    return Err(HealthError::SseNotAvailable(format!(
+                        "BMC removed SSE subscription {id}"
+                    )));
+                }
+
+                verify_at = Instant::now() + idle_interval;
+            };
+
+            // Preserve upstream errors as items. The verification error ends the stream.
+            Ok(item.map(|item| {
+                if item.is_ok() {
+                    verify_at = Instant::now() + idle_interval;
+                }
+
+                (item, (stream, destination, verify_at))
+            }))
+        },
+    )
+    .map(Result::flatten)
+}
+
 fn map_event_stream<'a, B, S>(
     sse_stream: S,
     bmc: Arc<B>,
     include_diagnostics: bool,
     request_concurrency: usize,
     gpu_inventory: Option<SharedInventory<B>>,
+    instrumentation: carbide_instrument::Instrumentation,
 ) -> EventStream<'a>
 where
     B: Bmc + 'static,
@@ -431,6 +546,7 @@ where
             let bmc = Arc::clone(&bmc);
             let fetch_permits = Arc::clone(&fetch_permits);
             let gpu_inventory = gpu_inventory.clone();
+            let instrumentation = instrumentation.clone();
             async move {
                 map_payload(
                     result,
@@ -438,6 +554,7 @@ where
                     include_diagnostics,
                     fetch_permits.as_ref(),
                     gpu_inventory.as_ref(),
+                    &instrumentation,
                 )
                 .await
             }
@@ -453,6 +570,7 @@ async fn map_payload<B: Bmc>(
     include_diagnostics: bool,
     fetch_permits: &Semaphore,
     gpu_inventory: Option<&SharedInventory<B>>,
+    instrumentation: &carbide_instrument::Instrumentation,
 ) -> Vec<Result<CollectorEvent, HealthError>> {
     match result {
         Ok(EventStreamPayload::Event(event)) => {
@@ -463,6 +581,7 @@ async fn map_payload<B: Bmc>(
                 fetch_permits,
                 EVENT_RECORD_RESOLUTION_TIMEOUT,
                 gpu_inventory,
+                instrumentation,
             )
             .await
         }
@@ -479,6 +598,7 @@ async fn event_to_logs<B: Bmc>(
     fetch_permits: &Semaphore,
     resolution_timeout: Duration,
     gpu_inventory: Option<&SharedInventory<B>>,
+    instrumentation: &carbide_instrument::Instrumentation,
 ) -> Vec<Result<CollectorEvent, HealthError>> {
     let deadline = tokio::time::Instant::now() + resolution_timeout;
 
@@ -486,7 +606,7 @@ async fn event_to_logs<B: Bmc>(
         event
             .events
             .iter()
-            .map(|nav| resolve_event_record(nav, bmc, fetch_permits, deadline)),
+            .map(|nav| resolve_event_record(nav, bmc, fetch_permits, deadline, instrumentation)),
     )
     .await
     .into_iter()
@@ -581,6 +701,7 @@ async fn resolve_event_record<B: Bmc>(
     bmc: &B,
     fetch_permits: &Semaphore,
     deadline: tokio::time::Instant,
+    instrumentation: &carbide_instrument::Instrumentation,
 ) -> Option<Arc<nv_redfish::schema::event::EventRecord>> {
     let odata_id = nav.odata_id().to_string();
     let is_reference = matches!(nav, NavProperty::Reference(_));
@@ -607,7 +728,7 @@ async fn resolve_event_record<B: Bmc>(
                 let retry_at = (tokio::time::Instant::now() + retry_backoff).min(deadline);
                 tokio::time::sleep_until(retry_at).await;
                 if retry_at == deadline {
-                    carbide_instrument::emit(EventRecordResolutionFailed {
+                    instrumentation.emit(EventRecordResolutionFailed {
                         reason: EventRecordResolutionFailure::Fetch,
                         odata_id,
                         error: error.to_string(),
@@ -617,7 +738,7 @@ async fn resolve_event_record<B: Bmc>(
                 retry_backoff = (retry_backoff * 2).min(EVENT_RECORD_RETRY_MAX_BACKOFF);
             }
             Ok(Err(error)) => {
-                carbide_instrument::emit(EventRecordResolutionFailed {
+                instrumentation.emit(EventRecordResolutionFailed {
                     reason: EventRecordResolutionFailure::Fetch,
                     odata_id,
                     error: error.to_string(),
@@ -625,7 +746,7 @@ async fn resolve_event_record<B: Bmc>(
                 return None;
             }
             Err(error) => {
-                carbide_instrument::emit(EventRecordResolutionFailed {
+                instrumentation.emit(EventRecordResolutionFailed {
                     reason: EventRecordResolutionFailure::Timeout,
                     odata_id,
                     error: error.to_string(),
@@ -775,7 +896,7 @@ fn record_to_log(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
@@ -879,14 +1000,19 @@ mod tests {
                 None,
             ));
 
+            let defaults = SseLogConfig::default();
+
             let mut collector = SseLogCollector::new_runner(
                 Arc::clone(endpoint.bmc()),
                 endpoint,
                 SseLogCollectorConfig {
+                    instrumentation: carbide_instrument::Instrumentation::noop(),
                     include_diagnostics: false,
                     request_concurrency: NonZeroUsize::MIN,
                     gpu_inventory: None,
                     close_timeout: Duration::from_secs(5),
+                    subscription_idle_interval: defaults.subscription_idle_interval,
+                    subscription_verification_timeout: defaults.subscription_verification_timeout,
                     reap_on_cap: false,
                 },
             )
@@ -956,14 +1082,19 @@ mod tests {
             None,
         ));
 
+        let defaults = SseLogConfig::default();
+
         let mut collector = SseLogCollector::new_runner(
             Arc::clone(endpoint.bmc()),
             endpoint,
             SseLogCollectorConfig {
+                instrumentation: carbide_instrument::Instrumentation::noop(),
                 include_diagnostics: false,
                 request_concurrency: NonZeroUsize::MIN,
                 gpu_inventory: None,
                 close_timeout: Duration::from_secs(5),
+                subscription_idle_interval: defaults.subscription_idle_interval,
+                subscription_verification_timeout: defaults.subscription_verification_timeout,
                 reap_on_cap: false,
             },
         )
@@ -1001,10 +1132,134 @@ mod tests {
 
     const CAPACITY_EXHAUSTED: &str = "carbide_health_redfish_sse_capacity_exhausted_total";
     const REAPED: &str = "carbide_health_redfish_sse_subscriptions_reaped_total";
+    const TEST_SUBSCRIPTION_IDLE_INTERVAL: Duration = Duration::from_secs(30);
+    const TEST_SUBSCRIPTION_VERIFICATION_TIMEOUT: Duration = Duration::from_secs(1);
+
+    #[tokio::test]
+    async fn deleted_idle_subscription_errors_with_the_response_body_open() {
+        use axum::body::Body;
+        use axum::extract::Request;
+        use axum::http::Method;
+        use axum::middleware::{self, Next};
+        use bmc_mock::EventServiceConfig;
+        use bmc_mock::test_support::{dell_poweredge_r750_router_with_event_limits, serve_https};
+
+        let (router, state) =
+            dell_poweredge_r750_router_with_event_limits(EventServiceConfig::default());
+        let events = state.event_service.as_ref().unwrap();
+        let deletes = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&deletes);
+        let delay_first_check = Arc::new(AtomicBool::new(false));
+        let delay = Arc::clone(&delay_first_check);
+
+        let router = router.layer(middleware::from_fn(move |req: Request, next: Next| {
+            if req.method() == Method::DELETE {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+
+            let path = req.uri().path();
+            let sse = path == "/redfish/v1/EventService/SSE";
+
+            let slow_check = req.method() == Method::GET
+                && path.starts_with("/redfish/v1/EventService/Subscriptions/")
+                && delay.swap(false, Ordering::Relaxed);
+
+            async move {
+                if slow_check {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+
+                let response = next.run(req).await;
+
+                if sse {
+                    // Simulate a BMC that stops sending events but keeps the socket open.
+                    let (parts, body) = response.into_parts();
+                    let body = body.into_data_stream().chain(futures::stream::pending());
+                    return axum::response::Response::from_parts(parts, Body::from_stream(body));
+                }
+
+                response
+            }
+        }));
+        let (mut server, base_url) = serve_https("health-sse-vanished", router);
+        let mut collector = sse_collector(
+            &base_url,
+            Duration::from_secs(2),
+            carbide_instrument::Instrumentation::noop(),
+        );
+
+        let StreamingConnectResult::Connected(mut stream) = collector.connect().await.unwrap()
+        else {
+            panic!("collector connects");
+        };
+
+        let connected_at = Instant::now();
+
+        assert_eq!(events.stats().subscribers, 1);
+        events.close_subscribers();
+
+        assert_eq!(events.stats().subscribers, 0);
+        delay_first_check.store(true, Ordering::Relaxed);
+
+        tokio::time::pause();
+        tokio::time::advance(TEST_SUBSCRIPTION_IDLE_INTERVAL).await;
+        tokio::time::resume();
+
+        // The first GET times out before the BMC returns 404. The watcher
+        // keeps the same stream open until the next check.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(4), stream.next())
+                .await
+                .is_err()
+        );
+
+        assert!(!delay_first_check.load(Ordering::Relaxed));
+
+        tokio::time::pause();
+        tokio::time::advance(TEST_SUBSCRIPTION_IDLE_INTERVAL).await;
+        tokio::time::resume();
+
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), stream.next()).await.unwrap(),
+            Some(Err(HealthError::SseNotAvailable(message))) if message.starts_with("BMC removed SSE subscription ")
+        ));
+        drop(stream);
+
+        collector
+            .disconnect(CloseReason::Ended {
+                received: false,
+                connected_for: connected_at.elapsed(),
+            })
+            .await;
+        assert_eq!(deletes.load(Ordering::Relaxed), 0);
+
+        let StreamingConnectResult::Connected(mut replacement) = collector.connect().await.unwrap()
+        else {
+            panic!("collector reconnects");
+        };
+        let path = "/redfish/v1/EventService/Events/replacement";
+        events
+            .publish(json!({
+                "@odata.type": "#Event.Event", "@odata.id": path,
+                "Id": "replacement", "Name": "replacement", "Events": [c12_platform_record(path)]
+            }))
+            .unwrap();
+
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), replacement.next())
+                .await
+                .unwrap(),
+            Some(Ok(CollectorEvent::Log(_)))
+        ));
+        drop(replacement);
+        collector.disconnect(CloseReason::Cancelled).await;
+        server.stop().await.unwrap();
+    }
 
     fn sse_collector(
         base_url: &Url,
         close_timeout: Duration,
+        instrumentation: carbide_instrument::Instrumentation,
     ) -> SseLogCollector<crate::bmc::BmcClient> {
         use crate::endpoint::test_support::endpoint_with_creds;
         use crate::endpoint::{BmcAddr, BmcCredentials as HealthCredentials};
@@ -1026,10 +1281,13 @@ mod tests {
             Arc::clone(endpoint.bmc()),
             endpoint,
             SseLogCollectorConfig {
+                instrumentation,
                 include_diagnostics: false,
                 request_concurrency: NonZeroUsize::MIN,
                 gpu_inventory: None,
                 close_timeout,
+                subscription_idle_interval: TEST_SUBSCRIPTION_IDLE_INTERVAL,
+                subscription_verification_timeout: TEST_SUBSCRIPTION_VERIFICATION_TIMEOUT,
                 reap_on_cap: false,
             },
         )
@@ -1199,7 +1457,7 @@ mod tests {
         use bmc_mock::{EventServiceConfig, EventServiceLimits};
         use carbide_instrument::testing::MetricsCapture;
 
-        let metrics = MetricsCapture::start();
+        let metrics = MetricsCapture::owned();
 
         let limits = EventServiceConfig::try_from(EventServiceLimits {
             max_subscribers: 1,
@@ -1212,7 +1470,11 @@ mod tests {
         let (router, state) = dell_poweredge_r750_router_with_event_limits(limits);
         let events = Arc::clone(state.event_service.as_ref().expect("event service"));
         let (mut server, base_url) = serve_https("health-sse-cap", router);
-        let mut collector = sse_collector(&base_url, Duration::from_secs(5));
+        let mut collector = sse_collector(
+            &base_url,
+            Duration::from_secs(5),
+            metrics.instrumentation().clone(),
+        );
         let bmc = Arc::clone(&collector.bmc);
 
         tokio::time::timeout(Duration::from_secs(30), async {
@@ -1247,7 +1509,7 @@ mod tests {
                     .expect("event service exists");
 
                 for leaked in event_service.subscriptions().await.expect("listing") {
-                    let _ = leaked.delete().await.expect("leaked subscription deletes");
+                    assert!(leaked.delete().await.is_ok(), "leaked subscription deletes");
                 }
             }
         })
@@ -1320,9 +1582,13 @@ mod tests {
         ];
 
         for (name, bmc, expected) in cases {
-            let metrics = MetricsCapture::start();
+            let metrics = MetricsCapture::owned();
             let (mut server, base_url) = serve_https("health-sse-refused", bmc.router());
-            let mut collector = sse_collector(&base_url, Duration::from_secs(5));
+            let mut collector = sse_collector(
+                &base_url,
+                Duration::from_secs(5),
+                metrics.instrumentation().clone(),
+            );
 
             let connected = tokio::time::timeout(Duration::from_secs(10), collector.connect())
                 .await
@@ -1336,7 +1602,6 @@ mod tests {
                 "{name}"
             );
 
-            drop(metrics);
             server.stop().await.expect("server stops");
         }
     }
@@ -1378,7 +1643,7 @@ mod tests {
         ];
 
         for (name, creates_destination, reason, expected) in cases {
-            let metrics = MetricsCapture::start();
+            let metrics = MetricsCapture::owned();
 
             let bmc = CapacityBmc {
                 creates_destination,
@@ -1387,7 +1652,11 @@ mod tests {
 
             let listings = Arc::clone(&bmc.listings);
             let (mut server, base_url) = serve_https("health-sse-early-end", bmc.router());
-            let mut collector = sse_collector(&base_url, Duration::from_secs(5));
+            let mut collector = sse_collector(
+                &base_url,
+                Duration::from_secs(5),
+                metrics.instrumentation().clone(),
+            );
 
             tokio::time::timeout(Duration::from_secs(10), async {
                 assert!(matches!(
@@ -1413,7 +1682,6 @@ mod tests {
                 "{name}"
             );
 
-            drop(metrics);
             server.stop().await.expect("server stops");
         }
     }
@@ -1423,7 +1691,7 @@ mod tests {
         use bmc_mock::test_support::serve_https;
         use carbide_instrument::testing::MetricsCapture;
 
-        let metrics = MetricsCapture::start();
+        let metrics = MetricsCapture::owned();
         let close_timeout = Duration::from_millis(300);
 
         // `connect` lists before and after the open; the diagnosis listing never answers.
@@ -1433,7 +1701,8 @@ mod tests {
         };
 
         let (mut server, base_url) = serve_https("health-sse-stalled", bmc.router());
-        let mut collector = sse_collector(&base_url, close_timeout);
+        let mut collector =
+            sse_collector(&base_url, close_timeout, metrics.instrumentation().clone());
 
         assert!(matches!(
             collector.connect().await,
@@ -1464,7 +1733,7 @@ mod tests {
         use bmc_mock::{EventServiceConfig, EventServiceLimits};
         use carbide_instrument::testing::MetricsCapture;
 
-        let metrics = MetricsCapture::start();
+        let metrics = MetricsCapture::owned();
 
         let limits = EventServiceConfig::try_from(EventServiceLimits {
             max_subscribers: 1,
@@ -1477,7 +1746,11 @@ mod tests {
         let (router, state) = dell_poweredge_r750_router_with_event_limits(limits);
         let events = Arc::clone(state.event_service.as_ref().expect("event service"));
         let (mut server, base_url) = serve_https("health-sse-reap", router);
-        let mut collector = sse_collector(&base_url, Duration::from_secs(5));
+        let mut collector = sse_collector(
+            &base_url,
+            Duration::from_secs(5),
+            metrics.instrumentation().clone(),
+        );
         collector.reap_on_cap = true;
 
         tokio::time::timeout(Duration::from_secs(30), async {
@@ -1541,10 +1814,14 @@ mod tests {
         ];
 
         for (name, bmc, reason, expected) in cases {
-            let metrics = MetricsCapture::start();
+            let metrics = MetricsCapture::owned();
             let deletes = Arc::clone(&bmc.deletes);
             let (mut server, base_url) = serve_https("health-sse-reap-trigger", bmc.router());
-            let mut collector = sse_collector(&base_url, Duration::from_secs(5));
+            let mut collector = sse_collector(
+                &base_url,
+                Duration::from_secs(5),
+                metrics.instrumentation().clone(),
+            );
             collector.reap_on_cap = true;
 
             tokio::time::timeout(Duration::from_secs(10), async {
@@ -1574,7 +1851,6 @@ mod tests {
                 "{name}"
             );
 
-            drop(metrics);
             server.stop().await.expect("server stops");
         }
     }
@@ -1584,7 +1860,7 @@ mod tests {
         use bmc_mock::test_support::serve_https;
         use carbide_instrument::testing::MetricsCapture;
 
-        let metrics = MetricsCapture::start();
+        let metrics = MetricsCapture::owned();
         let close_timeout = Duration::from_millis(300);
 
         let bmc = CapacityBmc {
@@ -1594,7 +1870,8 @@ mod tests {
 
         let deletes = Arc::clone(&bmc.deletes);
         let (mut server, base_url) = serve_https("health-sse-reap-stalled", bmc.router());
-        let mut collector = sse_collector(&base_url, close_timeout);
+        let mut collector =
+            sse_collector(&base_url, close_timeout, metrics.instrumentation().clone());
         collector.reap_on_cap = true;
 
         assert!(matches!(
@@ -1636,6 +1913,7 @@ mod tests {
             &fetch_permits,
             resolution_timeout,
             None,
+            &carbide_instrument::Instrumentation::noop(),
         )
         .await
     }
@@ -1671,6 +1949,7 @@ mod tests {
             false,
             &fetch_permits,
             None,
+            &carbide_instrument::Instrumentation::noop(),
         )
         .await;
 
@@ -1945,6 +2224,7 @@ mod tests {
                 task_permits.as_ref(),
                 Duration::from_secs(1),
                 None,
+                &carbide_instrument::Instrumentation::noop(),
             )
             .await
         });
@@ -2016,7 +2296,14 @@ mod tests {
             Ok(EventStreamPayload::Event(referenced_event(&[hung_path]))),
             Ok(EventStreamPayload::Event(referenced_event(&[good_path]))),
         ]);
-        let mut event_stream = map_event_stream(sse_stream, bmc, false, 2, None);
+        let mut event_stream = map_event_stream(
+            sse_stream,
+            bmc,
+            false,
+            2,
+            None,
+            carbide_instrument::Instrumentation::noop(),
+        );
         let next_event = tokio::spawn(async move { event_stream.next().await });
 
         tokio::time::timeout(Duration::from_secs(1), good_request_started.notified())

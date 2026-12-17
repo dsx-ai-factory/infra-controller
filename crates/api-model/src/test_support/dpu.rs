@@ -54,10 +54,13 @@ impl From<&DpuConfig> for HardwareInfo {
             HardwareInfoTemplate::Default => DPU_INFO_JSON,
             HardwareInfoTemplate::Custom(data) => data,
         };
-        let mut info = serde_json::from_slice::<HardwareInfo>(template).unwrap();
-        info.dpu_info.as_mut().unwrap().factory_mac_address = value.host_mac_address.to_string();
-        info.dpu_info.as_mut().unwrap().firmware_version = "24.42.1000".to_string();
-        info.dmi_data.as_mut().unwrap().product_serial = value.serial.clone();
+        let mut info = serde_json::from_slice::<HardwareInfo>(template)
+            .expect("DPU fixture must be valid HardwareInfo JSON");
+        let dpu = info.dpu_info.as_mut().expect("DPU fixture needs dpu_info");
+        dpu.factory_mac_address = value.host_mac_address.to_string();
+        dpu.firmware_version = "24.42.1000".to_string();
+        let dmi = info.dmi_data.as_mut().expect("DPU fixture needs dmi_data");
+        dmi.product_serial = value.serial.clone();
         assert!(info.is_dpu());
         info
     }
@@ -85,6 +88,8 @@ impl From<DpuConfig> for EndpointExplorationReport {
                     link_status: None,
                     uefi_device_path: None,
                 }],
+                firmware_version: None,
+                model: None,
             }],
             systems: vec![ComputerSystem {
                 id: "Bluefield".to_string(),
@@ -120,7 +125,9 @@ impl From<DpuConfig> for EndpointExplorationReport {
                 boot_order: None,
                 bios_version: None,
                 serial_console_ssh_port: None,
+                serial_console_ipmi_port: None,
                 processors: None,
+                part_number: None,
             }],
             chassis: vec![Chassis {
                 id: "Card1".to_string(),
@@ -128,6 +135,8 @@ impl From<DpuConfig> for EndpointExplorationReport {
                 model: Some("Bluefield 3 SmartNIC Main Card".to_string()),
                 part_number: Some("900-9D3B6-00CV-AA0".to_string()),
                 serial_number: Some(value.serial),
+                sku: None,
+                assemblies: Vec::new(),
                 network_adapters: vec![],
                 compute_tray_index: None,
                 physical_slot_number: None,
@@ -197,7 +206,6 @@ impl From<DpuConfig> for EndpointExplorationReport {
             lockdown_status: None,
             power_shelf_id: None,
             switch_id: None,
-            remediation_error: None,
             ..Default::default()
         }
     }

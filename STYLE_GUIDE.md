@@ -656,14 +656,24 @@ Treat a production lint finding as a design problem: finish the transaction befo
 that work outside the transaction. Do not add `#[allow(txn_held_across_await)]` merely to silence the lint.
 
 Test code is an exception to this rule, and so we allow these lints for test builds, since we don't have to worry about
-connection build-up like we do in production. Do not allow the lints individually for each test method and helper,
-instead allow the lints globally for test configurations, at the top of a crate's `lib.rs` or `main.rs`. For example:
+connection build-up like we do in production. Do not allow the lints individually for each test method and helper.
+Instead, allow the lints globally for unit tests at the top of a crate's `lib.rs` or `main.rs`. For the `test-support`
+feature, put the `#[allow(...)]` on `pub mod test_support;` so that `cargo carbide-lints --all-features` still checks
+production code.
+
+Outside the crate root, include a non-blank `reason = "..."` when you use `#[allow(...)]` for `txn_held_across_await`
+or `txn_without_commit`.
 
 ```rust
-#![cfg_attr(
-    any(test, feature = "test-support"),
-    allow(txn_held_across_await, txn_without_commit)
+#![cfg_attr(test, allow(txn_held_across_await, txn_without_commit))]
+
+#[cfg(any(test, feature = "test-support"))]
+#[allow(
+    txn_held_across_await,
+    txn_without_commit,
+    reason = "test-support fixtures may hold or drop transactions across awaits"
 )]
+pub mod test_support;
 ```
 
 ### Concurrent updates
@@ -734,9 +744,18 @@ or overlapping external work safe through fencing, idempotency, or reconciliatio
   OO-style methods on db-specific types. This allows the model types to live in a separate model crate, without the
   temptation for an OO-style database type to become a quasi-model unto itself.
 
-- Read vs Write: Prefer accepting a `impl DbReader` as a connection if your database function is read-only. This allows
-  callers to pass a `PgPool` and avoid needing boilerplate to begin a transaction and commit it just to call a
-  read-only function.
+### Read-only database queries
+
+If a database function only reads from the database, it does not need a transaction. Such functions should accept a
+`DbReader` instead of a `PgConnection` or `PgTransaction`. Use `impl DbReader<'_>` for a single use of the reader and
+`&mut DB` with the higher-ranked trait bound for repeated borrows. See the [`DbReader`
+documentation](crates/api-db/src/db_read.rs) for signatures and examples.
+
+For code paths which only call read-only database functions, pass a `&PgPool` if the function accepts `impl
+DbReader<'_>`, and use a `PgPoolReader` for functions that accept a `&mut DB`. Reuse an existing reader helper such as
+`Api::db_reader()` when available. If a code path mixes reads and writes, and you need to use a transaction, reborrow
+the existing transaction with `&mut *txn` or `txn.as_mut()` to call read-only functions. Use transactions where the
+operation requires them, such as writes, row locks, or a snapshot shared across queries.
 
 ## Background tasks
 
@@ -1213,6 +1232,7 @@ discard errors. This is error-prone: if `foo()` is later refactored to become as
 silences the compiler warning that `.await` is missing. When intentionally discarding an error, prefer `.ok()` to
 convert it into a discardable `Option`; this makes such an async refactor fail to compile. The use of `.ok()` does not
 itself justify ignoring an operational failure.
+The workspace denies `clippy::let_underscore_must_use` to enforce this rule for `let _ = expr;` bindings.
 
 ```rust
 fn fails() -> std::io::Result<()> {
@@ -1240,7 +1260,7 @@ Best-effort paths should still make repeated operational failures observable. Fo
 Do not use a panicking operation — including `unwrap()`, `expect()`, `panic!`, `assert!`, or `unreachable!` — when
 failure can be caused by routine or malformed request data, persisted data, configuration, the network, hardware, or a
 recoverable dependency failure. Return a typed error with context so callers retain the option to apply appropriate
-logging, metrics, retry, and API error mapping. Do not leave `todo!` or `unimplemented!` on a reachable production path.
+logging, metrics, retry, and API error mapping. Do not leave `unimplemented!` on a reachable production path (`clippy::todo` is denied workspace-wide in CI).
 
 Tests may use panicking assertions and call `unwrap()` on known-good fixture values when a panic is the intended failure
 report. In production, a task- or process-terminating operation is acceptable only for a proven local invariant or an

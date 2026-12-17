@@ -24,9 +24,11 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use carbide_instrument::{Event, LabelValue, MetricFamily};
+use carbide_metrics_utils::OtelView;
 use http::Method;
 use metrics_endpoint::{MetricsEndpointConfig, MetricsSetup};
 use opentelemetry::StringValue;
+use opentelemetry_sdk::metrics::{Aggregation, InstrumentKind};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -45,8 +47,10 @@ pub(crate) async fn start(
         .build_task()
         .name("bmc-proxy metrics service")
         .spawn(async move {
+            let _meter_provider = metrics_setup.meter_provider;
             if let Err(e) = metrics_endpoint::run_metrics_endpoint_with_listener(
                 &MetricsEndpointConfig {
+                    instrumentation: metrics_setup.instrumentation.clone(),
                     address,
                     registry: metrics_setup.registry,
                     health_controller: Some(metrics_setup.health_controller),
@@ -497,11 +501,44 @@ pub(crate) struct UpstreamRequestCompleted {
     pub(crate) took: Duration,
 }
 
+/// OpenTelemetry's default millisecond boundaries, kept so existing `le` series remain,
+/// extended to the 30-minute maximum class budget, which bounds a slot wait.
+const SLOT_WAIT_BOUNDARIES_MS: [f64; 23] = [
+    0.0, 5.0, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0, 500.0, 750.0, 1000.0, 2500.0, 5000.0, 7500.0,
+    10000.0, 15000.0, 30000.0, 60000.0, 120000.0, 300000.0, 600000.0, 1200000.0, 1800000.0,
+];
+
+/// Extended to four hours, the cap on a streamed upload's timeout.
+const UPSTREAM_REQUEST_BOUNDARIES_MS: [f64; 26] = [
+    0.0, 5.0, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0, 500.0, 750.0, 1000.0, 2500.0, 5000.0, 7500.0,
+    10000.0, 15000.0, 30000.0, 60000.0, 120000.0, 300000.0, 600000.0, 1200000.0, 1800000.0,
+    3600000.0, 7200000.0, 14400000.0,
+];
+
+pub(crate) fn upstream_budget_histogram_views() -> carbide_metrics_utils::Result<[OtelView; 2]> {
+    let view = |name, boundaries: &[f64]| {
+        carbide_metrics_utils::new_view(
+            name,
+            Some(InstrumentKind::Histogram),
+            Aggregation::ExplicitBucketHistogram {
+                boundaries: boundaries.to_vec(),
+                record_min_max: true,
+            },
+        )
+    };
+    Ok([
+        view(
+            "carbide_bmc_proxy_upstream_request_duration",
+            &UPSTREAM_REQUEST_BOUNDARIES_MS,
+        )?,
+        view("carbide_bmc_proxy_admission_wait", &SLOT_WAIT_BOUNDARIES_MS)?,
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
-    use carbide_instrument::emit;
     use carbide_instrument::testing::{ApproxHistogramSum, MetricsCapture, capture_logs};
     use carbide_test_support::{Check, check_values, value_scenarios};
     use opentelemetry::StringValue;
@@ -515,7 +552,7 @@ mod tests {
     struct AuthorizationEventInput {
         authorization_layer: &'static str,
         method: &'static str,
-        emit: fn(),
+        emit: fn(&carbide_instrument::Instrumentation),
     }
 
     #[derive(Debug, PartialEq)]
@@ -541,16 +578,16 @@ mod tests {
         present_principals: Option<String>,
     }
 
-    fn emit_request_acl_denied() {
-        emit(RequestAclDenied::new(
+    fn emit_request_acl_denied(instrumentation: &carbide_instrument::Instrumentation) {
+        instrumentation.emit(RequestAclDenied::new(
             &Method::PATCH,
             r#"["spiffe-service-id/nico-api", "anonymous"]"#.to_string(),
             "/redfish/v1/Systems/1".to_string(),
         ));
     }
 
-    fn emit_principal_allow_list_denied() {
-        emit(PrincipalAllowListDenied::new(
+    fn emit_principal_allow_list_denied(instrumentation: &carbide_instrument::Instrumentation) {
+        instrumentation.emit(PrincipalAllowListDenied::new(
             &Method::GET,
             r#"{"spiffe-service-id/nico-api"}"#.to_string(),
             r#"["trusted-certificate", "anonymous"]"#.to_string(),
@@ -558,14 +595,18 @@ mod tests {
         ));
     }
 
-    fn emit_request_acl_auth_context_missing() {
-        emit(AuthContextMissing::RequestAcl {
+    fn emit_request_acl_auth_context_missing(
+        instrumentation: &carbide_instrument::Instrumentation,
+    ) {
+        instrumentation.emit(AuthContextMissing::RequestAcl {
             method_label: (&Method::DELETE).into(),
         });
     }
 
-    fn emit_principal_allow_list_auth_context_missing() {
-        emit(AuthContextMissing::PrincipalAllowList {
+    fn emit_principal_allow_list_auth_context_missing(
+        instrumentation: &carbide_instrument::Instrumentation,
+    ) {
+        instrumentation.emit(AuthContextMissing::PrincipalAllowList {
             method_label: (&Method::OPTIONS).into(),
         });
     }
@@ -573,8 +614,8 @@ mod tests {
     fn observe_authorization_event(
         input: AuthorizationEventInput,
     ) -> AuthorizationEventObservation {
-        let metrics = MetricsCapture::start();
-        let mut logs = capture_logs(input.emit);
+        let metrics = MetricsCapture::owned();
+        let mut logs = capture_logs(|| (input.emit)(metrics.instrumentation()));
         assert_eq!(logs.len(), 1, "an authorization Event logs exactly once");
         let log = logs.pop().expect("the authorization Event log");
         let field = |name: &str| log.field(name).map(str::to_owned);
@@ -895,9 +936,9 @@ mod tests {
 
     #[test]
     fn redirect_event_counts_its_bounded_labels_without_logging() {
-        let metrics = MetricsCapture::start();
+        let metrics = MetricsCapture::owned();
         let logs = capture_logs(|| {
-            emit(RedirectObserved {
+            metrics.instrumentation().emit(RedirectObserved {
                 mode: RedirectMode::FollowSameOrigin,
                 status: RedirectStatus::TemporaryRedirect,
                 target: RedirectTarget::SameOrigin,
@@ -1015,19 +1056,19 @@ mod tests {
     /// log line -- the forward boundary has never logged per request.
     #[test]
     fn upstream_request_events_record_per_label_without_logging() {
-        let metrics = MetricsCapture::start();
+        let metrics = MetricsCapture::owned();
         let logs = capture_logs(|| {
-            emit(UpstreamRequestCompleted {
+            metrics.instrumentation().emit(UpstreamRequestCompleted {
                 method: MethodLabel::Patch,
                 status: UpstreamStatus::Http5xx,
                 took: Duration::from_millis(1500),
             });
-            emit(UpstreamRequestCompleted {
+            metrics.instrumentation().emit(UpstreamRequestCompleted {
                 method: MethodLabel::Patch,
                 status: UpstreamStatus::Http5xx,
                 took: Duration::from_millis(500),
             });
-            emit(UpstreamRequestCompleted {
+            metrics.instrumentation().emit(UpstreamRequestCompleted {
                 method: MethodLabel::Delete,
                 status: UpstreamStatus::Error,
                 took: Duration::from_millis(250),

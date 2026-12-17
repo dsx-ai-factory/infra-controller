@@ -15,12 +15,12 @@
  * limitations under the License.
  */
 
-mod cancel;
 mod coverage;
-mod get;
-mod list;
+mod job;
+mod machines;
 mod profile;
 mod trigger;
+mod waiver;
 
 use clap::Parser;
 use prettytable::Table;
@@ -60,14 +60,21 @@ async fn write_output<T: Serialize>(
 // a list of subcommands
 #[derive(Dispatch, Parser, Debug)]
 pub(crate) enum Cmd {
-    #[clap(about = "Cancel attestation for a given machine id")]
-    Cancel(cancel::args::Args),
     #[clap(about = "Show which hardware classes the site has and what would attest each")]
     Coverage(coverage::args::Args),
-    #[clap(about = "Get SPDM attestation details for a given machine id")]
-    Get(get::args::Args),
-    #[clap(about = "List SPDM attestation machine statuses")]
-    List(list::args::Args),
+    #[dispatch]
+    #[clap(
+        subcommand,
+        about = "Manage SPDM attestation jobs",
+        visible_alias = "jobs"
+    )]
+    Job(job::Cmd),
+    #[dispatch]
+    #[clap(
+        subcommand,
+        about = "Inspect predicted fleet statuses or assess one machine using current attesters"
+    )]
+    Machines(machines::Cmd),
     #[dispatch]
     #[clap(
         subcommand,
@@ -76,4 +83,10 @@ pub(crate) enum Cmd {
     Profile(profile::Cmd),
     #[clap(about = "Trigger attestation for a given machine with id")]
     Trigger(trigger::args::Args),
+    #[dispatch]
+    #[clap(
+        subcommand,
+        about = "Manage the standing waiver of a machine's attestation failures"
+    )]
+    Waiver(waiver::Cmd),
 }

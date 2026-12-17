@@ -47,7 +47,7 @@ use state_controller::controller::StateController;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
-use super::{dpf_config, expect_dpf_service_inventory, phase_observation};
+use super::{bf4_deployment_config, dpf_config, expect_dpf_service_inventory, phase_observation};
 use crate::cfg::file::CarbideConfig;
 use crate::machine_update_manager::dpu_nic_firmware::DpuNicFirmwareUpdate;
 use crate::machine_update_manager::machine_update_module::MachineUpdateModule;
@@ -109,6 +109,8 @@ async fn fixture_with_config(
     let mut mock = MockDpfOperations::new();
     mock.expect_register_dpu_device()
         .returning(|_, _, _| Ok(()));
+    mock.expect_set_dpu_node_host_machine_id()
+        .returning(|_, _| Ok(()));
     mock.expect_register_dpu_node().returning(|_| Ok(()));
     mock.expect_release_maintenance_hold().returning(|_| Ok(()));
     mock.expect_is_reboot_required().returning(|_| Ok(false));
@@ -145,7 +147,7 @@ async fn fixture_with_config(
             reads.fetch_add(1, Ordering::SeqCst);
             deployments.lock().unwrap().push(deployment);
             if reject_reads
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
                     remaining.checked_sub(1)
                 })
                 .is_ok()
@@ -170,6 +172,13 @@ async fn fixture_with_config(
     expect_dpf_service_inventory(&mut mock);
     let dpf: Arc<dyn DpfOperations> = Arc::new(mock);
     config.dpf = dpf_config();
+    // Configure both BF4 classes because preflight tests can add CX9 inventory after Generic provisioning.
+    if deployment == DpuDeploymentType::Bf4Generic {
+        // Enable deployment-scoped ServiceInterfaces because configuring bf4_astra requires them.
+        config.dpf.deployment_scoped_service_interfaces = true;
+        config.dpf.deployments.bf4_generic = Some(bf4_deployment_config("bf4-generic"));
+        config.dpf.deployments.bf4_astra = Some(bf4_deployment_config("bf4-astra"));
+    }
     let env = create_test_env_with_overrides(
         pool,
         TestEnvOverrides::with_config(config).with_dpf_sdk(dpf.clone()),
@@ -191,6 +200,7 @@ async fn fixture_with_config(
         target_source: "updated-bfb".to_string(),
     });
     let updater = DpuNicFirmwareUpdate {
+        instrumentation: env.api.instrumentation.clone(),
         reported_wrong_versions: Mutex::new(HashSet::new()),
         metrics: None,
         config: env.config.clone(),
@@ -214,12 +224,19 @@ async fn fixture_with_config(
 #[crate::sqlx_test]
 async fn automatic_update_defers_incompatible_or_unavailable_dpf(pool: sqlx::PgPool) {
     let f = fixture(pool).await;
+    let work_lock = f
+        .env
+        .api
+        .work_lock_manager_handle
+        .try_acquire_lock("dpf-update-preflight-test".into())
+        .await
+        .expect("acquire update admission work lock");
     for observation in [LabelObservation::Stale, LabelObservation::Unavailable] {
         *f.labels.lock().unwrap() = observation;
         let snapshots = get_all_snapshots(&f.env).await;
         let started = f
             .updater
-            .start_updates(&f.env.pool, 1, &HashSet::new(), &snapshots)
+            .start_updates(&f.env.pool, &work_lock, 1, &HashSet::new(), &snapshots)
             .await
             .unwrap();
         assert!(started.is_empty(), "{observation:?}");
@@ -247,21 +264,19 @@ async fn automatic_update_defers_incompatible_or_unavailable_dpf(pool: sqlx::PgP
     let snapshots = get_all_snapshots(&f.env).await;
     assert_eq!(
         f.updater
-            .start_updates(&f.env.pool, 1, &HashSet::new(), &snapshots)
+            .start_updates(&f.env.pool, &work_lock, 1, &HashSet::new(), &snapshots)
             .await
             .unwrap(),
         HashSet::from([f.host.id.into()])
     );
-    let mut txn = f.env.db_txn().await;
     let request = f
         .host
         .dpu()
-        .db_machine(&mut txn)
+        .db_machine(&f.env.pool)
         .await
         .reprovision_requested
         .unwrap();
     assert!(request.started_at.is_none());
-    txn.commit().await.unwrap();
     assert_eq!(f.label_reads.load(Ordering::SeqCst), 3);
 }
 
@@ -270,6 +285,13 @@ async fn automatic_update_defers_incompatible_or_unavailable_dpf(pool: sqlx::PgP
 #[crate::sqlx_test]
 async fn automatic_update_times_out_blocked_inventory_and_recovers(pool: sqlx::PgPool) {
     let f = fixture(pool).await;
+    let work_lock = f
+        .env
+        .api
+        .work_lock_manager_handle
+        .try_acquire_lock("dpf-update-preflight-test".into())
+        .await
+        .expect("acquire update admission work lock");
     let other_host = timeout(TEST_TIMEOUT, create_managed_host_with_dpf_bf4(&f.env))
         .await
         .expect("timed out provisioning the second deadline candidate");
@@ -284,9 +306,6 @@ async fn automatic_update_times_out_blocked_inventory_and_recovers(pool: sqlx::P
         .acquire_timeout(Duration::from_secs(60))
         .after_connect(|connection, _| {
             Box::pin(async move {
-                // Keep server cleanup short after advancing the Tokio budget.
-                // `deployment_reads_bound_server_work_and_preserve_operator_limits`
-                // separately checks the production SQL cap.
                 sqlx::query(
                     "SELECT set_config('statement_timeout', '5s', false), \
                      set_config('lock_timeout', '0', false)",
@@ -299,6 +318,15 @@ async fn automatic_update_times_out_blocked_inventory_and_recovers(pool: sqlx::P
         .connect_with(f.env.pool.connect_options().as_ref().clone())
         .await
         .unwrap();
+    // The abandoned backend waits for this cap before exiting. Leave time for
+    // both lock observations, and keep the 5s default on replacement sessions.
+    // `deployment_reads_bound_server_work_and_preserve_operator_limits`
+    // separately checks the production SQL cap.
+    let (reader_pid, _): (i32, String) =
+        sqlx::query_as("SELECT pg_backend_pid(), set_config('statement_timeout', '2s', false)")
+            .fetch_one(&reader_pool)
+            .await
+            .unwrap();
     let mut blocker = f.env.db_txn().await;
     sqlx::query("LOCK TABLE expected_machines IN ACCESS EXCLUSIVE MODE")
         .execute(blocker.as_mut())
@@ -309,15 +337,19 @@ async fn automatic_update_times_out_blocked_inventory_and_recovers(pool: sqlx::P
         .await
         .unwrap();
     let updating_hosts = HashSet::new();
-    let admission = f
-        .updater
-        .start_updates(&reader_pool, 1, &updating_hosts, &snapshots);
+    let admission =
+        f.updater
+            .start_updates(&reader_pool, &work_lock, 1, &updating_hosts, &snapshots);
     tokio::pin!(admission);
     let started_at = tokio::time::Instant::now();
     let blocked_pid = tokio::select! {
         result = &mut admission => panic!("inventory read did not wait for the table lock: {result:?}"),
         pid = wait_for_blocked_query(&f.env.pool, blocker_pid, "expected_machines") => pid,
     };
+    assert_eq!(
+        blocked_pid, reader_pid,
+        "the original inventory read must remain blocked until observation"
+    );
     // The real query is blocked. Admission must finish on its Tokio deadline,
     // before PostgreSQL's separate wall-clock cap can release the query.
     tokio::time::pause();
@@ -327,8 +359,16 @@ async fn automatic_update_times_out_blocked_inventory_and_recovers(pool: sqlx::P
         "blocked inventory must not fail before the compatibility deadline"
     );
     tokio::time::advance(Duration::from_secs(2)).await;
-    let timed_out_admission = timeout(Duration::from_millis(100), &mut admission).await;
+    let timed_out_admission = timeout(Duration::from_millis(100), &mut admission)
+        .await
+        .expect("admission must stop on its deadline while the database query is still blocked")
+        .unwrap();
     tokio::time::resume();
+    assert_eq!(
+        reader_pool.size(),
+        0,
+        "cancelled inventory read must release local capacity immediately"
+    );
     let still_blocked: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
          WHERE pid = $1 AND wait_event_type = 'Lock' \
@@ -343,12 +383,7 @@ async fn automatic_update_times_out_blocked_inventory_and_recovers(pool: sqlx::P
         still_blocked,
         "admission must stop before PostgreSQL releases the blocked query"
     );
-    assert!(
-        timed_out_admission
-            .expect("admission must stop on its deadline while the database query is still blocked")
-            .unwrap()
-            .is_empty()
-    );
+    assert!(timed_out_admission.is_empty());
     assert_eq!(f.label_reads.load(Ordering::SeqCst), 0);
     let connection = timeout(Duration::from_secs(5), reader_pool.acquire())
         .await
@@ -371,16 +406,14 @@ async fn automatic_update_times_out_blocked_inventory_and_recovers(pool: sqlx::P
     })
     .await
     .expect("the cancelled backend must exit while its table blocker remains held");
-    let mut txn = f.env.db_txn().await;
     assert!(
         f.host
             .dpu()
-            .db_machine(&mut txn)
+            .db_machine(&f.env.pool)
             .await
             .reprovision_requested
             .is_none()
     );
-    txn.commit().await.unwrap();
     blocker.commit().await.unwrap();
 
     // The public compatibility check must return an operator's statement timeout.
@@ -412,17 +445,16 @@ async fn automatic_update_times_out_blocked_inventory_and_recovers(pool: sqlx::P
     let admitted = timeout(
         TEST_TIMEOUT,
         f.updater
-            .start_updates(&reader_pool, 1, &HashSet::new(), &snapshots),
+            .start_updates(&reader_pool, &work_lock, 1, &HashSet::new(), &snapshots),
     )
     .await
     .expect("admission must recover after the inventory lock is released")
     .unwrap();
     assert_eq!(admitted.len(), 1);
-    let mut txn = f.env.db_txn().await;
     for host in [&f.host, &other_host] {
         assert_eq!(
             host.dpu()
-                .db_machine(&mut txn)
+                .db_machine(&f.env.pool)
                 .await
                 .reprovision_requested
                 .is_some(),
@@ -431,7 +463,6 @@ async fn automatic_update_times_out_blocked_inventory_and_recovers(pool: sqlx::P
             host.id
         );
     }
-    txn.commit().await.unwrap();
     assert_eq!(f.label_reads.load(Ordering::SeqCst), 1);
     reader_pool.close().await;
 }
@@ -441,6 +472,13 @@ async fn automatic_update_times_out_blocked_inventory_and_recovers(pool: sqlx::P
 #[crate::sqlx_test]
 async fn automatic_update_skips_dpf_preflight_for_legacy_reprovision(pool: sqlx::PgPool) {
     let f = fixture_with_deployment(pool, DpuDeploymentType::Bf3, 1).await;
+    let work_lock = f
+        .env
+        .api
+        .work_lock_manager_handle
+        .try_acquire_lock("dpf-update-preflight-test".into())
+        .await
+        .expect("acquire update admission work lock");
     let mut txn = f.env.db_txn().await;
     db::machine_topology::update_firmware_version_by_machine_id(
         txn.as_mut(),
@@ -465,26 +503,23 @@ async fn automatic_update_skips_dpf_preflight_for_legacy_reprovision(pool: sqlx:
     );
     assert_eq!(
         f.updater
-            .start_updates(&f.env.pool, 1, &HashSet::new(), &snapshots)
+            .start_updates(&f.env.pool, &work_lock, 1, &HashSet::new(), &snapshots)
             .await
             .unwrap(),
         HashSet::from([f.host.id.into()])
     );
     assert_eq!(f.label_reads.load(Ordering::SeqCst), 0);
-    let mut txn = f.env.db_txn().await;
     assert!(
         f.host
             .dpu()
-            .db_machine(&mut txn)
+            .db_machine(&f.env.pool)
             .await
             .reprovision_requested
             .is_some_and(|request| request.started_at.is_none())
     );
-    txn.commit().await.unwrap();
     f.env.run_machine_state_controller_iteration().await;
-    let mut txn = f.env.db_txn().await;
-    let host = f.host.host().db_machine(&mut txn).await;
-    let dpu = f.host.dpu().db_machine(&mut txn).await;
+    let host = f.host.host().db_machine(&f.env.pool).await;
+    let dpu = f.host.dpu().db_machine(&f.env.pool).await;
     let ManagedHostState::DPUReprovision { dpu_states } = host.state.value else {
         panic!("expected legacy reprovision, got {:?}", host.state.value);
     };
@@ -505,6 +540,13 @@ async fn automatic_update_skips_dpf_preflight_for_legacy_reprovision(pool: sqlx:
 #[crate::sqlx_test]
 async fn runtime_dpf_disable_preserves_legacy_ready_reprovision(pool: sqlx::PgPool) {
     let f = fixture(pool).await;
+    let work_lock = f
+        .env
+        .api
+        .work_lock_manager_handle
+        .try_acquire_lock("dpf-update-preflight-test".into())
+        .await
+        .expect("acquire update admission work lock");
     let snapshots = get_all_snapshots(&f.env).await;
     assert!(
         snapshots[&f.host.id]
@@ -515,7 +557,7 @@ async fn runtime_dpf_disable_preserves_legacy_ready_reprovision(pool: sqlx::PgPo
     );
     assert_eq!(
         f.updater
-            .start_updates(&f.env.pool, 1, &HashSet::new(), &snapshots)
+            .start_updates(&f.env.pool, &work_lock, 1, &HashSet::new(), &snapshots)
             .await
             .unwrap(),
         HashSet::from([f.host.id.into()])
@@ -528,6 +570,7 @@ async fn runtime_dpf_disable_preserves_legacy_ready_reprovision(pool: sqlx::PgPo
         .database(
             f.env.pool.clone(),
             f.env.api.work_lock_manager_handle.clone(),
+            &f.env.api.instrumentation,
         )
         .processor_id(uuid::Uuid::new_v4().to_string())
         .services(Arc::new(services))
@@ -546,9 +589,8 @@ async fn runtime_dpf_disable_preserves_legacy_ready_reprovision(pool: sqlx::PgPo
         .await
         .expect("legacy reprovision did not start after runtime DPF disable");
 
-    let mut txn = f.env.db_txn().await;
-    let host = f.host.host().db_machine(&mut txn).await;
-    let dpu = f.host.dpu().db_machine(&mut txn).await;
+    let host = f.host.host().db_machine(&f.env.pool).await;
+    let dpu = f.host.dpu().db_machine(&f.env.pool).await;
     let ManagedHostState::DPUReprovision { dpu_states } = host.state.value else {
         panic!("expected legacy reprovision, got {:?}", host.state.value);
     };
@@ -586,6 +628,13 @@ async fn runtime_dpf_disable_preserves_legacy_ready_reprovision(pool: sqlx::PgPo
 #[crate::sqlx_test]
 async fn automatic_update_preserves_concurrent_manual_request(pool: sqlx::PgPool) {
     let f = fixture(pool).await;
+    let work_lock = f
+        .env
+        .api
+        .work_lock_manager_handle
+        .try_acquire_lock("dpf-update-preflight-test".into())
+        .await
+        .expect("acquire update admission work lock");
     let snapshots = get_all_snapshots(&f.env).await;
     let mut manual = f.env.db_txn().await;
     db::machine::trigger_dpu_reprovisioning_request(
@@ -607,11 +656,13 @@ async fn automatic_update_preserves_concurrent_manual_request(pool: sqlx::PgPool
         .await
         .unwrap();
     let updating_hosts = HashSet::new();
-    let admission =
-        capture_logs_async(
-            f.updater
-                .start_updates(&f.env.pool, 1, &updating_hosts, &snapshots),
-        );
+    let admission = capture_logs_async(f.updater.start_updates(
+        &f.env.pool,
+        &work_lock,
+        1,
+        &updating_hosts,
+        &snapshots,
+    ));
     tokio::pin!(admission);
     tokio::select! {
         result = &mut admission => panic!("automatic request did not wait for the manual writer: {result:?}"),
@@ -626,11 +677,10 @@ async fn automatic_update_preserves_concurrent_manual_request(pool: sqlx::PgPool
         log.field("event_name"),
         Some("firmware_update_failed" | "firmware_update_progress")
     )));
-    let mut txn = f.env.db_txn().await;
     assert_eq!(
         f.host
             .dpu()
-            .db_machine(&mut txn)
+            .db_machine(&f.env.pool)
             .await
             .reprovision_requested,
         expected_request
@@ -643,6 +693,13 @@ async fn automatic_update_preserves_concurrent_manual_request(pool: sqlx::PgPool
 #[crate::sqlx_test]
 async fn incompatible_dpf_update_does_not_consume_capacity(pool: sqlx::PgPool) {
     let f = fixture(pool).await;
+    let work_lock = f
+        .env
+        .api
+        .work_lock_manager_handle
+        .try_acquire_lock("dpf-update-preflight-test".into())
+        .await
+        .expect("acquire update admission work lock");
     let mut other_hosts = Vec::new();
     for _ in 0..2 {
         let host = timeout(TEST_TIMEOUT, create_managed_host_with_dpf_bf4(&f.env))
@@ -659,16 +716,15 @@ async fn incompatible_dpf_update_does_not_consume_capacity(pool: sqlx::PgPool) {
     let snapshots = get_all_snapshots(&f.env).await;
     let started = f
         .updater
-        .start_updates(&f.env.pool, 1, &HashSet::new(), &snapshots)
+        .start_updates(&f.env.pool, &work_lock, 1, &HashSet::new(), &snapshots)
         .await
         .unwrap();
     assert_eq!(started.len(), 1);
     assert_eq!(f.label_reads.load(Ordering::SeqCst), 2);
-    let mut txn = f.env.db_txn().await;
     for host in std::iter::once(&f.host).chain(&other_hosts) {
         assert_eq!(
             host.dpu()
-                .db_machine(&mut txn)
+                .db_machine(&f.env.pool)
                 .await
                 .reprovision_requested
                 .is_some(),
@@ -679,19 +735,41 @@ async fn incompatible_dpf_update_does_not_consume_capacity(pool: sqlx::PgPool) {
 
 /// A request admitted earlier must be checked again if labels or Kubernetes
 /// availability change before the `Ready` controller starts it.
-#[crate::sqlx_test]
-async fn queued_dpf_update_rechecks_before_restart(pool: sqlx::PgPool) {
+#[test]
+fn queued_dpf_update_rechecks_before_restart() {
+    let args = sqlx::testing::TestArgs::new(concat!(
+        module_path!(),
+        "::queued_dpf_update_rechecks_before_restart"
+    ));
+    let test_fn: fn(sqlx::PgPool) -> _ = queued_dpf_update_rechecks_before_restart_body;
+    // Match Core's worker stack: this preflight path nests enough unoptimized
+    // state-machine frames to exceed libtest's default without changing
+    // production runtime settings.
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || sqlx_testing::TestFn::run_test(test_fn, args))
+        .expect("spawn queued DPF update recheck test")
+        .join()
+        .expect("queued DPF update recheck test panicked");
+}
+
+async fn queued_dpf_update_rechecks_before_restart_body(pool: sqlx::PgPool) {
     let f = fixture(pool).await;
+    let work_lock = f
+        .env
+        .api
+        .work_lock_manager_handle
+        .try_acquire_lock("dpf-update-preflight-test".into())
+        .await
+        .expect("acquire update admission work lock");
     let timepoint = f.env.redfish_sim.timepoint();
-    let mut txn = f.env.db_txn().await;
     let reboot_before = f
         .host
         .dpu()
-        .db_machine(&mut txn)
+        .db_machine(&f.env.pool)
         .await
         .status
         .last_reboot_requested;
-    txn.commit().await.unwrap();
 
     for (observation, expected_reason) in [
         (
@@ -704,7 +782,7 @@ async fn queued_dpf_update_rechecks_before_restart(pool: sqlx::PgPool) {
         let snapshots = get_all_snapshots(&f.env).await;
         assert_eq!(
             f.updater
-                .start_updates(&f.env.pool, 1, &HashSet::new(), &snapshots)
+                .start_updates(&f.env.pool, &work_lock, 1, &HashSet::new(), &snapshots)
                 .await
                 .unwrap(),
             HashSet::from([f.host.id.into()])
@@ -760,15 +838,14 @@ async fn queued_dpf_update_rechecks_before_restart(pool: sqlx::PgPool) {
     let snapshots = get_all_snapshots(&f.env).await;
     assert_eq!(
         f.updater
-            .start_updates(&f.env.pool, 1, &HashSet::new(), &snapshots)
+            .start_updates(&f.env.pool, &work_lock, 1, &HashSet::new(), &snapshots)
             .await
             .unwrap(),
         HashSet::from([f.host.id.into()])
     );
     f.env.run_machine_state_controller_iteration().await;
-    let mut txn = f.env.db_txn().await;
-    let host = f.host.host().db_machine(&mut txn).await;
-    let dpu = f.host.dpu().db_machine(&mut txn).await;
+    let host = f.host.host().db_machine(&f.env.pool).await;
+    let dpu = f.host.dpu().db_machine(&f.env.pool).await;
     assert!(matches!(
         host.state.value,
         ManagedHostState::DPUReprovision { .. }
@@ -785,14 +862,12 @@ async fn queued_dpf_update_rechecks_before_restart(pool: sqlx::PgPool) {
             .any(|action| matches!(action, RedfishSimAction::Power(_)))
     );
     assert_eq!(f.label_reads.load(Ordering::SeqCst), 6);
-    txn.commit().await.unwrap();
 
     // Admission cannot prevent selector drift after the request starts.
     // Execution must still reject the incompatible node before touching DPF.
     *f.labels.lock().unwrap() = LabelObservation::Stale;
     f.env.run_machine_state_controller_iteration().await;
-    let mut txn = f.env.db_txn().await;
-    let host = f.host.host().db_machine(&mut txn).await;
+    let host = f.host.host().db_machine(&f.env.pool).await;
     assert!(matches!(
         host.state.value,
         ManagedHostState::Failed { details, .. }
@@ -806,6 +881,13 @@ async fn queued_dpf_update_rechecks_before_restart(pool: sqlx::PgPool) {
 #[crate::sqlx_test]
 async fn queued_dpf_update_preserves_concurrent_request_changes(pool: sqlx::PgPool) {
     let f = fixture(pool).await;
+    let work_lock = f
+        .env
+        .api
+        .work_lock_manager_handle
+        .try_acquire_lock("dpf-update-preflight-test".into())
+        .await
+        .expect("acquire update admission work lock");
     for (case, observation, replacement, expected_reason) in [
         (
             "clear before claim",
@@ -845,7 +927,7 @@ async fn queued_dpf_update_preserves_concurrent_request_changes(pool: sqlx::PgPo
         f.label_reads.store(0, Ordering::SeqCst);
         assert_eq!(
             f.updater
-                .start_updates(&f.env.pool, 1, &HashSet::new(), &snapshots)
+                .start_updates(&f.env.pool, &work_lock, 1, &HashSet::new(), &snapshots)
                 .await
                 .unwrap(),
             HashSet::from([f.host.id.into()])
@@ -949,6 +1031,13 @@ async fn queued_dpf_update_preserves_concurrent_request_changes(pool: sqlx::PgPo
 #[crate::sqlx_test]
 async fn queued_dpf_update_preserves_concurrent_allocation(pool: sqlx::PgPool) {
     let f = fixture(pool).await;
+    let work_lock = f
+        .env
+        .api
+        .work_lock_manager_handle
+        .try_acquire_lock("dpf-update-preflight-test".into())
+        .await
+        .expect("acquire update admission work lock");
     let segment_id = f.env.create_vpc_and_tenant_segment().await;
     let snapshots = get_all_snapshots(&f.env).await;
     let host_before = &snapshots[&f.host.id].host_snapshot;
@@ -957,19 +1046,17 @@ async fn queued_dpf_update_preserves_concurrent_allocation(pool: sqlx::PgPool) {
         .last_reboot_requested;
     assert_eq!(
         f.updater
-            .start_updates(&f.env.pool, 1, &HashSet::new(), &snapshots)
+            .start_updates(&f.env.pool, &work_lock, 1, &HashSet::new(), &snapshots)
             .await
             .unwrap(),
         HashSet::from([f.host.id.into()])
     );
-    let mut txn = f.env.db_txn().await;
     let expected_request = f
         .host
         .dpu()
-        .db_machine(&mut txn)
+        .db_machine(&f.env.pool)
         .await
         .reprovision_requested;
-    txn.commit().await.unwrap();
 
     // Allocation owns the host row before inserting the instance. Hold only
     // that insert so the controller can observe Ready and finish preflight.
@@ -1015,8 +1102,10 @@ async fn queued_dpf_update_preserves_concurrent_allocation(pool: sqlx::PgPool) {
         .expect("allocation and controller did not finish after releasing the instance insert");
     let instance_id = allocation.unwrap().into_inner().id.unwrap();
 
-    let mut txn = f.env.db_txn().await;
-    let snapshot = f.host.snapshot(&mut txn).await;
+    let snapshot = f
+        .host
+        .snapshot(&mut db::db_read::PgPoolReader::from(f.env.pool.clone()))
+        .await;
     assert_eq!(snapshot.instance.as_ref().unwrap().id, instance_id);
     assert_eq!(snapshot.host_snapshot.state.value, ManagedHostState::Ready);
     assert_eq!(
@@ -1053,10 +1142,17 @@ async fn queued_dpf_update_preserves_concurrent_allocation(pool: sqlx::PgPool) {
 #[crate::sqlx_test]
 async fn queued_dpf_update_defers_contended_dpu_locks(pool: sqlx::PgPool) {
     let f = fixture(pool).await;
+    let work_lock = f
+        .env
+        .api
+        .work_lock_manager_handle
+        .try_acquire_lock("dpf-update-preflight-test".into())
+        .await
+        .expect("acquire update admission work lock");
     let snapshots = get_all_snapshots(&f.env).await;
     assert_eq!(
         f.updater
-            .start_updates(&f.env.pool, 1, &HashSet::new(), &snapshots)
+            .start_updates(&f.env.pool, &work_lock, 1, &HashSet::new(), &snapshots)
             .await
             .unwrap(),
         HashSet::from([f.host.id.into()])
@@ -1181,6 +1277,13 @@ async fn queued_dpf_update_rechecks_pending_work_before_claim(pool: sqlx::PgPool
     let mut config = get_config();
     config.bom_validation.enabled = true;
     let f = fixture_with_config(pool, DpuDeploymentType::Bf4Generic, 1, config).await;
+    let work_lock = f
+        .env
+        .api
+        .work_lock_manager_handle
+        .try_acquire_lock("dpf-update-preflight-test".into())
+        .await
+        .expect("acquire update admission work lock");
 
     for (work, check_request) in cases {
         let snapshots = get_all_snapshots(&f.env).await;
@@ -1189,7 +1292,7 @@ async fn queued_dpf_update_rechecks_pending_work_before_claim(pool: sqlx::PgPool
         f.label_reads.store(0, Ordering::SeqCst);
         assert_eq!(
             f.updater
-                .start_updates(&f.env.pool, 1, &HashSet::new(), &snapshots)
+                .start_updates(&f.env.pool, &work_lock, 1, &HashSet::new(), &snapshots)
                 .await
                 .unwrap(),
             HashSet::from([f.host.id.into()]),
@@ -1336,8 +1439,7 @@ async fn queued_dpf_update_rechecks_pending_work_before_claim(pool: sqlx::PgPool
     }
 
     f.env.run_machine_state_controller_iteration().await;
-    let mut txn = f.env.db_txn().await;
-    let host = f.host.host().db_machine(&mut txn).await;
+    let host = f.host.host().db_machine(&f.env.pool).await;
     assert_eq!(
         host.state.value,
         ManagedHostState::Decommissioning {
@@ -1348,7 +1450,7 @@ async fn queued_dpf_update_rechecks_pending_work_before_claim(pool: sqlx::PgPool
     assert!(
         f.host
             .dpu()
-            .db_machine(&mut txn)
+            .db_machine(&f.env.pool)
             .await
             .reprovision_requested
             .unwrap()
@@ -1376,9 +1478,8 @@ async fn manual_dpf_update_defers_and_recovers(pool: sqlx::PgPool) {
     *f.labels.lock().unwrap() = LabelObservation::Stale;
     let timepoint = f.env.redfish_sim.timepoint();
     f.env.run_machine_state_controller_iteration().await;
-    let mut txn = f.env.db_txn().await;
-    let host = f.host.host().db_machine(&mut txn).await;
-    let dpu = f.host.dpu().db_machine(&mut txn).await;
+    let host = f.host.host().db_machine(&f.env.pool).await;
+    let dpu = f.host.dpu().db_machine(&f.env.pool).await;
     assert_eq!(host.state.value, ManagedHostState::Ready);
     assert!(
         matches!(host.controller_state_outcome, Some(PersistentStateHandlerOutcome::Wait { reason, .. }) if reason.contains("reconcile expected hardware inventory and deployment selector labels before reprovisioning"))
@@ -1396,12 +1497,10 @@ async fn manual_dpf_update_defers_and_recovers(pool: sqlx::PgPool) {
             .iter()
             .all(|action| !matches!(action, RedfishSimAction::Power(_)))
     );
-    txn.commit().await.unwrap();
     *f.labels.lock().unwrap() = LabelObservation::Current;
     f.env.run_machine_state_controller_iteration().await;
-    let mut txn = f.env.db_txn().await;
-    let host = f.host.host().db_machine(&mut txn).await;
-    let dpu = f.host.dpu().db_machine(&mut txn).await;
+    let host = f.host.host().db_machine(&f.env.pool).await;
+    let dpu = f.host.dpu().db_machine(&f.env.pool).await;
     assert!(matches!(
         host.state.value,
         ManagedHostState::DPUReprovision { .. }
@@ -1456,11 +1555,10 @@ async fn automatic_dpf_update_rolls_back_rejected_batch(pool: sqlx::PgPool) {
             .unwrap()
     );
     txn.commit().await.unwrap();
-    let mut txn = f.env.db_txn().await;
     assert!(
         f.host
             .dpu_n(0)
-            .db_machine(&mut txn)
+            .db_machine(&f.env.pool)
             .await
             .reprovision_requested
             .is_none()
@@ -1468,7 +1566,7 @@ async fn automatic_dpf_update_rolls_back_rejected_batch(pool: sqlx::PgPool) {
     assert_eq!(
         f.host
             .dpu_n(1)
-            .db_machine(&mut txn)
+            .db_machine(&f.env.pool)
             .await
             .reprovision_requested,
         expected
@@ -1480,10 +1578,17 @@ async fn automatic_dpf_update_rolls_back_rejected_batch(pool: sqlx::PgPool) {
 #[crate::sqlx_test]
 async fn started_dpf_update_retry_preserves_start_time(pool: sqlx::PgPool) {
     let f = fixture(pool).await;
+    let work_lock = f
+        .env
+        .api
+        .work_lock_manager_handle
+        .try_acquire_lock("dpf-update-preflight-test".into())
+        .await
+        .expect("acquire update admission work lock");
     let snapshots = get_all_snapshots(&f.env).await;
     assert_eq!(
         f.updater
-            .start_updates(&f.env.pool, 1, &HashSet::new(), &snapshots)
+            .start_updates(&f.env.pool, &work_lock, 1, &HashSet::new(), &snapshots)
             .await
             .unwrap(),
         HashSet::from([f.host.id.into()])
@@ -1499,9 +1604,8 @@ async fn started_dpf_update_retry_preserves_start_time(pool: sqlx::PgPool) {
     );
     let failed_attempt = f.env.redfish_sim.timepoint();
     f.env.run_machine_state_controller_iteration().await;
-    let mut txn = f.env.db_txn().await;
-    let host = f.host.host().db_machine(&mut txn).await;
-    let dpu = f.host.dpu().db_machine(&mut txn).await;
+    let host = f.host.host().db_machine(&f.env.pool).await;
+    let dpu = f.host.dpu().db_machine(&f.env.pool).await;
     assert_eq!(host.state.value, ManagedHostState::Ready);
     assert!(matches!(
         host.controller_state_outcome,
@@ -1518,7 +1622,6 @@ async fn started_dpf_update_retry_preserves_start_time(pool: sqlx::PgPool) {
         dpu.status.last_reboot_requested,
         dpu_before.status.last_reboot_requested
     );
-    txn.commit().await.unwrap();
     assert_eq!(
         f.env
             .redfish_sim
@@ -1533,9 +1636,8 @@ async fn started_dpf_update_retry_preserves_start_time(pool: sqlx::PgPool) {
     *f.labels.lock().unwrap() = LabelObservation::Stale;
     let timepoint = f.env.redfish_sim.timepoint();
     f.env.run_machine_state_controller_iteration().await;
-    let mut txn = f.env.db_txn().await;
-    let host = f.host.host().db_machine(&mut txn).await;
-    let dpu = f.host.dpu().db_machine(&mut txn).await;
+    let host = f.host.host().db_machine(&f.env.pool).await;
+    let dpu = f.host.dpu().db_machine(&f.env.pool).await;
     assert!(matches!(
         host.state.value,
         ManagedHostState::DPUReprovision { .. }
@@ -1593,6 +1695,13 @@ async fn dpf_update_compatibility_rejects_mixed_deployments(pool: sqlx::PgPool) 
 #[crate::sqlx_test]
 async fn dpf_update_compatibility_uses_expected_astra_inventory(pool: sqlx::PgPool) {
     let f = fixture(pool).await;
+    let work_lock = f
+        .env
+        .api
+        .work_lock_manager_handle
+        .try_acquire_lock("dpf-update-preflight-test".into())
+        .await
+        .expect("acquire update admission work lock");
     *f.labels.lock().unwrap() = LabelObservation::AstraOnly;
     let snapshots = get_all_snapshots(&f.env).await;
     let snapshot = &snapshots[&f.host.id];
@@ -1643,7 +1752,7 @@ async fn dpf_update_compatibility_uses_expected_astra_inventory(pool: sqlx::PgPo
     let snapshots = get_all_snapshots(&f.env).await;
     assert_eq!(
         f.updater
-            .start_updates(&f.env.pool, 1, &HashSet::new(), &snapshots)
+            .start_updates(&f.env.pool, &work_lock, 1, &HashSet::new(), &snapshots)
             .await
             .unwrap(),
         HashSet::from([f.host.id.into()])
@@ -1665,8 +1774,7 @@ async fn dpf_update_compatibility_uses_expected_astra_inventory(pool: sqlx::PgPo
         *f.verified_deployments.lock().unwrap(),
         vec![DpuDeploymentType::Bf4Astra]
     );
-    let mut txn = f.env.db_txn().await;
-    let host = f.host.host().db_machine(&mut txn).await;
+    let host = f.host.host().db_machine(&f.env.pool).await;
     assert!(matches!(
         host.state.value,
         ManagedHostState::Failed { details, .. }

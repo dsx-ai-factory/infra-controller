@@ -23,7 +23,7 @@ use axum::extract::{self, Path as AxumPath, State as AxumState};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use carbide_api_core::{Api, AuthContext};
 use carbide_uuid::machine::MachineId;
-use carbide_uuid::nvlink::NvLinkDomainId;
+use carbide_uuid::nvlink::NvLinkFabricId;
 use carbide_uuid::power_shelf::PowerShelfId;
 use carbide_uuid::rack::RackId;
 use carbide_uuid::switch::SwitchId;
@@ -49,18 +49,76 @@ struct HealthPage {
     id: String,
     object_label: String,
     object_detail_url: String,
+    panel: HealthPanel,
+}
+
+/// Health reports, report management, and history for one object. Rendered
+/// in detail pages' Health tab and on the NVLink domain health page.
+#[derive(Template)]
+#[template(path = "health_panel.html")]
+pub(super) struct HealthPanel {
+    health_url: String,
+    object_label: String,
     show_machine_templates: bool,
     entries: Vec<HealthReportEntry>,
     aggregate_health: LabeledHealthReport,
     health_contributors: Vec<LabeledHealthReport>,
     history_url: Option<String>,
     history: HealthHistoryTable,
+    /// The health history page, when `history` omits older records.
+    older_history_url: Option<String>,
 }
 
-#[derive(Template)]
+/// Detail pages render every tab up front, so their Health tab requests only
+/// the newest records; the health history page shows all of them.
+const HEALTH_TAB_HISTORY_PAGE_SIZE: u32 = 20;
+
+#[derive(Template, Default)]
 #[template(path = "health_history_table.html")]
 pub(super) struct HealthHistoryTable {
     pub(super) records: Vec<HealthHistoryRecord>,
+    /// Whether records older than `records` exist.
+    has_older: bool,
+}
+
+/// One health history record prepared for display.
+struct HealthHistoryEntry<'a> {
+    record: &'a HealthHistoryRecord,
+    recorded_at: String,
+    duration: String,
+    is_current: bool,
+}
+
+impl HealthHistoryTable {
+    /// Records newest first, each with how long that health lasted.
+    fn entries(&self) -> Vec<HealthHistoryEntry<'_>> {
+        let mut records: Vec<_> = self
+            .records
+            .iter()
+            .map(|record| {
+                let recorded_at = chrono::DateTime::parse_from_rfc3339(&record.timestamp)
+                    .ok()
+                    .map(|time| time.with_timezone(&chrono::Utc));
+                (recorded_at, record)
+            })
+            .collect();
+        records.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
+        let times: Vec<_> = records.iter().map(|(time, _)| *time).collect();
+        let durations = super::state_history::history_durations(&times);
+        records
+            .into_iter()
+            .zip(durations)
+            .enumerate()
+            .map(|(index, ((time, record), duration))| HealthHistoryEntry {
+                record,
+                recorded_at: time
+                    .map(super::state_history::format_history_time)
+                    .unwrap_or_else(|| record.timestamp.clone()),
+                duration,
+                is_current: index == 0,
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -91,7 +149,7 @@ struct LabeledHealthReport {
 #[derive(Clone)]
 enum HealthObject {
     Machine(MachineId),
-    NvLinkDomain(NvLinkDomainId),
+    NvLinkDomain(NvLinkFabricId),
     PowerShelf(PowerShelfId),
     Rack(RackId),
     Switch(SwitchId),
@@ -157,7 +215,7 @@ impl HealthObject {
 }
 
 /// Builds the admin health URL for an NVLink domain.
-pub(super) fn nvlink_domain_health_url(domain_id: &NvLinkDomainId) -> String {
+pub(super) fn nvlink_domain_health_url(domain_id: &NvLinkFabricId) -> String {
     HealthObject::NvLinkDomain(*domain_id).health_url()
 }
 
@@ -173,72 +231,42 @@ struct MachineHealthSnapshot {
     associated_dpu_machine_ids: Vec<MachineId>,
 }
 
-/// View machine health.
-pub(super) async fn machine_health(
-    AxumState(state): AxumState<Arc<Api>>,
-    AxumPath(machine_id): AxumPath<String>,
-) -> Response {
+/// Machine health lives in the machine page's Health tab.
+pub(super) async fn machine_health(AxumPath(machine_id): AxumPath<String>) -> Response {
     let Ok(machine_id) = MachineId::from_str(&machine_id) else {
         return (StatusCode::BAD_REQUEST, "invalid machine id").into_response();
     };
-
-    let data = match fetch_machine_health_page_data(&state, &machine_id).await {
-        Ok(data) => data,
-        Err(response) => return response,
-    };
-
-    render_health(HealthObject::Machine(machine_id), data)
+    redirect_to_health_tab(HealthObject::Machine(machine_id))
 }
 
-/// View rack health.
-pub(super) async fn rack_health(
-    AxumState(state): AxumState<Arc<Api>>,
-    AxumPath(rack_id): AxumPath<String>,
-) -> Response {
+/// Rack health lives in the rack page's Health tab.
+pub(super) async fn rack_health(AxumPath(rack_id): AxumPath<String>) -> Response {
     let Ok(rack_id) = RackId::from_str(&rack_id) else {
         return (StatusCode::BAD_REQUEST, "invalid rack id").into_response();
     };
-
-    let data = match fetch_rack_health_page_data(&state, &rack_id).await {
-        Ok(data) => data,
-        Err(response) => return response,
-    };
-
-    render_health(HealthObject::Rack(rack_id), data)
+    redirect_to_health_tab(HealthObject::Rack(rack_id))
 }
 
-/// View power shelf health.
-pub(super) async fn power_shelf_health(
-    AxumState(state): AxumState<Arc<Api>>,
-    AxumPath(power_shelf_id): AxumPath<String>,
-) -> Response {
+/// Power shelf health lives in the power shelf page's Health tab.
+pub(super) async fn power_shelf_health(AxumPath(power_shelf_id): AxumPath<String>) -> Response {
     let Ok(power_shelf_id) = PowerShelfId::from_str(&power_shelf_id) else {
         return (StatusCode::BAD_REQUEST, "invalid power shelf id").into_response();
     };
-
-    let data = match fetch_power_shelf_health_page_data(&state, &power_shelf_id).await {
-        Ok(data) => data,
-        Err(response) => return response,
-    };
-
-    render_health(HealthObject::PowerShelf(power_shelf_id), data)
+    redirect_to_health_tab(HealthObject::PowerShelf(power_shelf_id))
 }
 
-/// View switch health.
-pub(super) async fn switch_health(
-    AxumState(state): AxumState<Arc<Api>>,
-    AxumPath(switch_id): AxumPath<String>,
-) -> Response {
+/// Switch health lives in the switch page's Health tab.
+pub(super) async fn switch_health(AxumPath(switch_id): AxumPath<String>) -> Response {
     let Ok(switch_id) = SwitchId::from_str(&switch_id) else {
         return (StatusCode::BAD_REQUEST, "invalid switch id").into_response();
     };
+    redirect_to_health_tab(HealthObject::Switch(switch_id))
+}
 
-    let data = match fetch_switch_health_page_data(&state, &switch_id).await {
-        Ok(data) => data,
-        Err(response) => return response,
-    };
-
-    render_health(HealthObject::Switch(switch_id), data)
+/// Keeps old `/health` links working; NVLink domains have no detail page and
+/// keep their standalone health page.
+fn redirect_to_health_tab(object: HealthObject) -> Response {
+    Redirect::to(&format!("{}?tab=health", object.detail_url())).into_response()
 }
 
 /// View NVLink domain health.
@@ -246,7 +274,7 @@ pub(super) async fn nvlink_domain_health(
     AxumState(state): AxumState<Arc<Api>>,
     AxumPath(domain_id): AxumPath<String>,
 ) -> Response {
-    let Ok(domain_id) = NvLinkDomainId::from_str(&domain_id) else {
+    let Ok(domain_id) = NvLinkFabricId::from_str(&domain_id) else {
         return (StatusCode::BAD_REQUEST, "invalid NVLink domain id").into_response();
     };
 
@@ -260,7 +288,7 @@ pub(super) async fn nvlink_domain_health(
 
 /// Redirect NVLink domain details to the health page.
 pub(super) async fn nvlink_domain_detail(AxumPath(domain_id): AxumPath<String>) -> Response {
-    let Ok(domain_id) = NvLinkDomainId::from_str(&domain_id) else {
+    let Ok(domain_id) = NvLinkFabricId::from_str(&domain_id) else {
         return (StatusCode::BAD_REQUEST, "invalid NVLink domain id").into_response();
     };
 
@@ -270,6 +298,57 @@ pub(super) async fn nvlink_domain_detail(AxumPath(domain_id): AxumPath<String>) 
 }
 
 fn render_health(object: HealthObject, data: HealthPageData) -> Response {
+    let display = HealthPage {
+        id: object.id(),
+        object_label: object.label(),
+        object_detail_url: object.detail_url(),
+        panel: health_panel(&object, data),
+    };
+
+    (StatusCode::OK, Html(display.render().unwrap())).into_response()
+}
+
+/// Loads a detail page's Health tab. `None` when the health data cannot be
+/// loaded; the failure is logged and the rest of the page renders.
+fn health_tab(object: HealthObject, data: Result<HealthPageData, Response>) -> Option<HealthPanel> {
+    match data {
+        Ok(data) => Some(health_panel(&object, data)),
+        Err(response) => {
+            tracing::warn!(
+                object = object.kind(),
+                id = %object.id(),
+                status = %response.status(),
+                "health panel unavailable"
+            );
+            None
+        }
+    }
+}
+
+pub(super) async fn machine_health_panel(api: &Api, machine_id: MachineId) -> Option<HealthPanel> {
+    let data = fetch_machine_health_page_data(api, &machine_id).await;
+    health_tab(HealthObject::Machine(machine_id), data)
+}
+
+pub(super) async fn rack_health_panel(api: &Api, rack_id: RackId) -> Option<HealthPanel> {
+    let data = fetch_rack_health_page_data(api, &rack_id).await;
+    health_tab(HealthObject::Rack(rack_id), data)
+}
+
+pub(super) async fn switch_health_panel(api: &Api, switch_id: SwitchId) -> Option<HealthPanel> {
+    let data = fetch_switch_health_page_data(api, &switch_id).await;
+    health_tab(HealthObject::Switch(switch_id), data)
+}
+
+pub(super) async fn power_shelf_health_panel(
+    api: &Api,
+    power_shelf_id: PowerShelfId,
+) -> Option<HealthPanel> {
+    let data = fetch_power_shelf_health_page_data(api, &power_shelf_id).await;
+    health_tab(HealthObject::PowerShelf(power_shelf_id), data)
+}
+
+fn health_panel(object: &HealthObject, data: HealthPageData) -> HealthPanel {
     let mut entries = data.entries;
     // Sort by type first and source name second.
     entries.sort_by(|a, b| {
@@ -289,28 +368,34 @@ fn render_health(object: HealthObject, data: HealthPageData) -> Response {
         .map(HealthReportEntry::from_rpc_convert_invalid)
         .collect();
 
-    let display = HealthPage {
-        id: object.id(),
+    HealthPanel {
+        health_url: object.health_url(),
         object_label: object.label(),
-        object_detail_url: object.detail_url(),
         show_machine_templates: object.show_machine_templates(),
         aggregate_health: LabeledHealthReport {
-            label: "Aggregate Health".to_string(),
+            label: String::new(),
             report: data.aggregate_health,
         },
         health_contributors: data.health_contributors,
         entries,
         history_url: object.history_url(),
+        older_history_url: data
+            .history
+            .has_older
+            .then(|| object.history_url())
+            .flatten(),
         history: data.history,
-    };
-
-    (StatusCode::OK, Html(display.render().unwrap())).into_response()
+    }
 }
 
 fn not_found_response(kind: &str, id: &impl fmt::Display) -> Response {
     (StatusCode::NOT_FOUND, format!("{kind} not found: {id}")).into_response()
 }
 
+#[expect(
+    clippy::result_large_err,
+    reason = "page-loading failures carry HTTP responses returned directly to Axum"
+)]
 async fn fetch_machine_health_page_data(
     api: &Api,
     machine_id: &MachineId,
@@ -326,8 +411,10 @@ async fn fetch_machine_health_page_data(
     };
     let health_contributors =
         fetch_dpu_health_contributors(api, machine_id, snapshot.associated_dpu_machine_ids).await?;
-    let history = match fetch_machine_health_history(api, machine_id).await {
-        Ok(records) => HealthHistoryTable { records },
+    let history = match fetch_machine_health_history(api, machine_id, HEALTH_TAB_HISTORY_PAGE_SIZE)
+        .await
+    {
+        Ok(history) => history,
         Err(err) => {
             tracing::error!(error = %err, %machine_id, "find_machine_health_histories");
             return Err((StatusCode::INTERNAL_SERVER_ERROR, Html(err.to_string())).into_response());
@@ -342,6 +429,10 @@ async fn fetch_machine_health_page_data(
     })
 }
 
+#[expect(
+    clippy::result_large_err,
+    reason = "page-loading failures carry HTTP responses returned directly to Axum"
+)]
 async fn fetch_rack_health_page_data(
     api: &Api,
     rack_id: &RackId,
@@ -355,8 +446,9 @@ async fn fetch_rack_health_page_data(
             return Err((StatusCode::INTERNAL_SERVER_ERROR, Html(err.to_string())).into_response());
         }
     };
-    let history = match fetch_rack_health_history(api, rack_id).await {
-        Ok(records) => HealthHistoryTable { records },
+    let history = match fetch_rack_health_history(api, rack_id, HEALTH_TAB_HISTORY_PAGE_SIZE).await
+    {
+        Ok(history) => history,
         Err(err) => {
             tracing::error!(error = %err, %rack_id, "find_rack_health_histories");
             return Err((StatusCode::INTERNAL_SERVER_ERROR, Html(err.to_string())).into_response());
@@ -371,6 +463,10 @@ async fn fetch_rack_health_page_data(
     })
 }
 
+#[expect(
+    clippy::result_large_err,
+    reason = "page-loading failures carry HTTP responses returned directly to Axum"
+)]
 async fn fetch_power_shelf_health_page_data(
     api: &Api,
     power_shelf_id: &PowerShelfId,
@@ -384,13 +480,18 @@ async fn fetch_power_shelf_health_page_data(
             return Err((StatusCode::INTERNAL_SERVER_ERROR, Html(err.to_string())).into_response());
         }
     };
-    let history = match fetch_power_shelf_health_history(api, power_shelf_id).await {
-        Ok(records) => HealthHistoryTable { records },
-        Err(err) => {
-            tracing::error!(error = %err, %power_shelf_id, "find_power_shelf_health_histories");
-            return Err((StatusCode::INTERNAL_SERVER_ERROR, Html(err.to_string())).into_response());
-        }
-    };
+    let history =
+        match fetch_power_shelf_health_history(api, power_shelf_id, HEALTH_TAB_HISTORY_PAGE_SIZE)
+            .await
+        {
+            Ok(history) => history,
+            Err(err) => {
+                tracing::error!(error = %err, %power_shelf_id, "find_power_shelf_health_histories");
+                return Err(
+                    (StatusCode::INTERNAL_SERVER_ERROR, Html(err.to_string())).into_response()
+                );
+            }
+        };
 
     Ok(HealthPageData {
         entries,
@@ -400,6 +501,10 @@ async fn fetch_power_shelf_health_page_data(
     })
 }
 
+#[expect(
+    clippy::result_large_err,
+    reason = "page-loading failures carry HTTP responses returned directly to Axum"
+)]
 async fn fetch_switch_health_page_data(
     api: &Api,
     switch_id: &SwitchId,
@@ -413,8 +518,10 @@ async fn fetch_switch_health_page_data(
             return Err((StatusCode::INTERNAL_SERVER_ERROR, Html(err.to_string())).into_response());
         }
     };
-    let history = match fetch_switch_health_history(api, switch_id).await {
-        Ok(records) => HealthHistoryTable { records },
+    let history = match fetch_switch_health_history(api, switch_id, HEALTH_TAB_HISTORY_PAGE_SIZE)
+        .await
+    {
+        Ok(history) => history,
         Err(err) => {
             tracing::error!(error = %err, %switch_id, "find_switch_health_histories");
             return Err((StatusCode::INTERNAL_SERVER_ERROR, Html(err.to_string())).into_response());
@@ -429,9 +536,13 @@ async fn fetch_switch_health_page_data(
     })
 }
 
+#[expect(
+    clippy::result_large_err,
+    reason = "page-loading failures carry HTTP responses returned directly to Axum"
+)]
 async fn fetch_nvlink_domain_health_page_data(
     api: &Api,
-    domain_id: &NvLinkDomainId,
+    domain_id: &NvLinkFabricId,
 ) -> Result<HealthPageData, Response> {
     match db::nvlink_domain_health_report::find(api.db_reader().as_mut(), domain_id).await {
         Ok(Some(_)) => {}
@@ -456,12 +567,14 @@ async fn fetch_nvlink_domain_health_page_data(
         entries,
         aggregate_health,
         health_contributors: Vec::new(),
-        history: HealthHistoryTable {
-            records: Vec::new(),
-        },
+        history: HealthHistoryTable::default(),
     })
 }
 
+#[expect(
+    clippy::result_large_err,
+    reason = "page-loading failures carry HTTP responses returned directly to Axum"
+)]
 async fn fetch_dpu_health_contributors(
     api: &Api,
     host_machine_id: &MachineId,
@@ -556,7 +669,7 @@ async fn list_switch_health_report_entries(
 
 async fn list_nvlink_domain_health_report_entries(
     api: &Api,
-    domain_id: &NvLinkDomainId,
+    domain_id: &NvLinkFabricId,
 ) -> Result<Vec<::rpc::forge::HealthReportEntry>, tonic::Status> {
     Ok(api
         .list_nv_link_domain_health_reports(tonic::Request::new(
@@ -569,6 +682,10 @@ async fn list_nvlink_domain_health_report_entries(
         .health_report_entries)
 }
 
+#[expect(
+    clippy::result_large_err,
+    reason = "page-loading failures carry HTTP responses returned directly to Axum"
+)]
 async fn fetch_machine_health_snapshot(
     api: &Api,
     machine_id: &MachineId,
@@ -616,6 +733,10 @@ async fn fetch_machine_health_snapshot(
     })
 }
 
+#[expect(
+    clippy::result_large_err,
+    reason = "page-loading failures carry HTTP responses returned directly to Axum"
+)]
 async fn fetch_rack_aggregate_health(
     api: &Api,
     rack_id: &RackId,
@@ -652,6 +773,10 @@ async fn fetch_rack_aggregate_health(
         .map(|health| health_report_from_rpc_convert_invalid(health.clone())))
 }
 
+#[expect(
+    clippy::result_large_err,
+    reason = "page-loading failures carry HTTP responses returned directly to Axum"
+)]
 async fn fetch_power_shelf_aggregate_health(
     api: &Api,
     power_shelf_id: &PowerShelfId,
@@ -693,6 +818,10 @@ async fn fetch_power_shelf_aggregate_health(
         .map(|health| health_report_from_rpc_convert_invalid(health.clone())))
 }
 
+#[expect(
+    clippy::result_large_err,
+    reason = "page-loading failures carry HTTP responses returned directly to Axum"
+)]
 async fn fetch_switch_aggregate_health(
     api: &Api,
     switch_id: &SwitchId,
@@ -865,7 +994,7 @@ pub(super) async fn add_nvlink_domain_health_report(
     auth_context: Option<axum::Extension<AuthContext>>,
     extract::Json(payload): extract::Json<HealthReportEntry>,
 ) -> Response {
-    let domain_id = match domain_id.parse::<NvLinkDomainId>() {
+    let domain_id = match domain_id.parse::<NvLinkFabricId>() {
         Ok(id) => id,
         Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     };
@@ -1030,7 +1159,7 @@ pub(super) async fn remove_nvlink_domain_health_report(
     AxumPath(domain_id): AxumPath<String>,
     extract::Json(payload): extract::Json<RemoveHealthReport>,
 ) -> Response {
-    let domain_id = match domain_id.parse::<NvLinkDomainId>() {
+    let domain_id = match domain_id.parse::<NvLinkFabricId>() {
         Ok(id) => id,
         Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     };
@@ -1131,101 +1260,105 @@ fn aggregate_health_report_entries(
 }
 
 /// Extracts and converts the records for `object_id` from a `HealthHistories`
-/// response map, dropping entries for any other object id.
-fn health_history_records_for(
-    mut histories: std::collections::HashMap<String, ::rpc::forge::HealthHistoryRecords>,
+/// response, dropping entries for any other object id.
+fn health_history_table_for(
+    mut response: ::rpc::forge::HealthHistories,
     object_id: &str,
-) -> Vec<HealthHistoryRecord> {
-    histories
-        .remove(object_id)
-        .unwrap_or_default()
-        .records
-        .into_iter()
-        .map(HealthHistoryRecord::from_rpc_convert_invalid)
-        .collect()
+) -> HealthHistoryTable {
+    HealthHistoryTable {
+        records: response
+            .histories
+            .remove(object_id)
+            .unwrap_or_default()
+            .records
+            .into_iter()
+            .map(HealthHistoryRecord::from_rpc_convert_invalid)
+            .collect(),
+        has_older: response
+            .next_page_token
+            .is_some_and(|token| !token.is_empty()),
+    }
 }
 
+/// Fetches the newest `page_size` records, or all of them when `page_size` is zero.
 pub(super) async fn fetch_machine_health_history(
     api: &Api,
     machine_id: &MachineId,
-) -> Result<Vec<HealthHistoryRecord>, tonic::Status> {
-    let histories = api
+    page_size: u32,
+) -> Result<HealthHistoryTable, tonic::Status> {
+    let response = api
         .find_machine_health_histories(tonic::Request::new(
             ::rpc::forge::MachineHealthHistoriesRequest {
                 machine_ids: vec![*machine_id],
-                start_time: None,
-                end_time: None,
+                page_size,
+                ..Default::default()
             },
         ))
-        .await
-        .map(|response| response.into_inner())?
-        .histories;
+        .await?
+        .into_inner();
 
-    Ok(health_history_records_for(
-        histories,
-        &machine_id.to_string(),
-    ))
+    Ok(health_history_table_for(response, &machine_id.to_string()))
 }
 
+/// Fetches the newest `page_size` records, or all of them when `page_size` is zero.
 pub(super) async fn fetch_switch_health_history(
     api: &Api,
     switch_id: &SwitchId,
-) -> Result<Vec<HealthHistoryRecord>, tonic::Status> {
-    let histories = api
+    page_size: u32,
+) -> Result<HealthHistoryTable, tonic::Status> {
+    let response = api
         .find_switch_health_histories(tonic::Request::new(
             ::rpc::forge::SwitchHealthHistoriesRequest {
                 switch_ids: vec![*switch_id],
-                start_time: None,
-                end_time: None,
+                page_size,
+                ..Default::default()
             },
         ))
-        .await
-        .map(|response| response.into_inner())?
-        .histories;
+        .await?
+        .into_inner();
 
-    Ok(health_history_records_for(
-        histories,
-        &switch_id.to_string(),
-    ))
+    Ok(health_history_table_for(response, &switch_id.to_string()))
 }
 
+/// Fetches the newest `page_size` records, or all of them when `page_size` is zero.
 pub(super) async fn fetch_rack_health_history(
     api: &Api,
     rack_id: &RackId,
-) -> Result<Vec<HealthHistoryRecord>, tonic::Status> {
-    let histories = api
+    page_size: u32,
+) -> Result<HealthHistoryTable, tonic::Status> {
+    let response = api
         .find_rack_health_histories(tonic::Request::new(
             ::rpc::forge::RackHealthHistoriesRequest {
                 rack_ids: vec![rack_id.clone()],
-                start_time: None,
-                end_time: None,
+                page_size,
+                ..Default::default()
             },
         ))
-        .await
-        .map(|response| response.into_inner())?
-        .histories;
+        .await?
+        .into_inner();
 
-    Ok(health_history_records_for(histories, rack_id.as_ref()))
+    Ok(health_history_table_for(response, rack_id.as_ref()))
 }
 
+/// Fetches the newest `page_size` records, or all of them when `page_size` is zero.
 pub(super) async fn fetch_power_shelf_health_history(
     api: &Api,
     power_shelf_id: &PowerShelfId,
-) -> Result<Vec<HealthHistoryRecord>, tonic::Status> {
-    let histories = api
+    page_size: u32,
+) -> Result<HealthHistoryTable, tonic::Status> {
+    let response = api
         .find_power_shelf_health_histories(tonic::Request::new(
             ::rpc::forge::PowerShelfHealthHistoriesRequest {
                 power_shelf_ids: vec![*power_shelf_id],
-                start_time: None,
-                end_time: None,
+                page_size,
+                ..Default::default()
             },
         ))
-        .await
-        .map(|response| response.into_inner())?
-        .histories;
+        .await?
+        .into_inner();
 
-    Ok(health_history_records_for(
-        histories,
+    Ok(health_history_table_for(
+        response,
         &power_shelf_id.to_string(),
     ))
 }

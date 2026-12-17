@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "common_ui.html" as common %}
 
 {% block title %}Expected Machines{% endblock %}
 
@@ -49,25 +50,29 @@
 {% endmacro %}
 
 {% block content %}
+{# Regions marked data-tab-swap are replaced in place when tabs.js loads another tab #}
+<div id="expected-machine-json" data-tab-swap>
 {% if active_tab == "all" %}
 <div id="json">
 	<a href="/admin/expected-machine-definition.json">JSON</a>
 </div>
 {% endif %}
-<h1>Expected Machines ({{ page.total_items() }})</h1>
+</div>
+<h1 id="expected-machine-title" data-tab-swap>Expected Machines ({{ page.total_items() }})</h1>
 {% include "site_explorer_run_status.html" %}
 
 <!-- Tab Navigation -->
 <div class="tab-nav">
-	<a class="tab-button {% if active_tab == "all" %}active{% endif %}" href="/admin/expected-machine?tab=all" title="All expected machines">All ({{ all_count }})</a>
-	<a class="tab-button {% if active_tab == "completed" %}active{% endif %}" href="/admin/expected-machine?tab=completed" title="Success">Completed ({{ completed_count }})</a>
-	<a class="tab-button {% if active_tab == "unseen" %}active{% endif %}" href="/admin/expected-machine?tab=unseen" title="Has not sent DHCP">Unseen ({{ unseen_count }})</a>
-	<a class="tab-button {% if active_tab == "unexplored" %}active{% endif %}" href="/admin/expected-machine?tab=unexplored" title="Not Redfish explored yet">Unexplored ({{ unexplored_count }})</a>
-	<a class="tab-button {% if active_tab == "unlinked" %}active{% endif %}" href="/admin/expected-machine?tab=unlinked" title="Not paired with managed host yet">Unlinked ({{ unlinked_count }})</a>
-	<a class="tab-button {% if active_tab == "unexpected" %}active{% endif %}" href="/admin/expected-machine?tab=unexpected" title="Explored BMCs not listed in expected_machines">Unexpected ({{ unexpected_count }})</a>
+	<a class="tab-button {% if active_tab == "all" %}active{% endif %}" href="/admin/expected-machine?tab=all" title="All expected machines">{% call common::tab_icon("all") %}{% endcall %}<span>All ({{ all_count }})</span></a>
+	<a class="tab-button {% if active_tab == "completed" %}active{% endif %}" href="/admin/expected-machine?tab=completed" title="Success">{% call common::tab_icon("completed") %}{% endcall %}<span>Completed ({{ completed_count }})</span></a>
+	<a class="tab-button {% if active_tab == "unseen" %}active{% endif %}" href="/admin/expected-machine?tab=unseen" title="Has not sent DHCP">{% call common::tab_icon("unseen") %}{% endcall %}<span>Unseen ({{ unseen_count }})</span></a>
+	<a class="tab-button {% if active_tab == "unexplored" %}active{% endif %}" href="/admin/expected-machine?tab=unexplored" title="Not Redfish explored yet">{% call common::tab_icon("unexplored") %}{% endcall %}<span>Unexplored ({{ unexplored_count }})</span></a>
+	<a class="tab-button {% if active_tab == "unlinked" %}active{% endif %}" href="/admin/expected-machine?tab=unlinked" title="Not paired with managed host yet">{% call common::tab_icon("unlinked") %}{% endcall %}<span>Unlinked ({{ unlinked_count }})</span></a>
+	<a class="tab-button {% if active_tab == "unexpected" %}active{% endif %}" href="/admin/expected-machine?tab=unexpected" title="Explored BMCs not listed in expected_machines">{% call common::tab_icon("unexpected") %}{% endcall %}<span>Unexpected ({{ unexpected_count }})</span></a>
 	<div class="tab-indicator"></div>
 </div>
 
+<div id="expected-machine-tab" data-tab-swap>
 {% if active_tab != "unexpected" %}
 	{% call expected_machines_table(expected_rows) %}{% endcall %}
 {% else %}
@@ -103,5 +108,6 @@
 {% endif %}
 
 {% include "pages_footer.html" %}
+</div>
 
 {% endblock %}

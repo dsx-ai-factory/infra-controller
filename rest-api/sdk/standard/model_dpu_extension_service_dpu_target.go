@@ -43,15 +43,8 @@ func (v *DpuExtensionServiceDpuTarget) UnmarshalJSON(src []byte) error {
 	if err != nil {
 		return err
 	}
-	enumTypeValue := DpuExtensionServiceDpuTarget(value)
-	for _, existing := range AllowedDpuExtensionServiceDpuTargetEnumValues {
-		if existing == enumTypeValue {
-			*v = enumTypeValue
-			return nil
-		}
-	}
-
-	return fmt.Errorf("%+v is not a valid DpuExtensionServiceDpuTarget", value)
+	*v = DpuExtensionServiceDpuTarget(value)
+	return nil
 }
 
 // NewDpuExtensionServiceDpuTargetFromValue returns a pointer to a valid DpuExtensionServiceDpuTarget

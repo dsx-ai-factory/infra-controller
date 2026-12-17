@@ -31,9 +31,9 @@ use hyper::{Request, Response, header};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use prost::Message;
 use rpc::admin_cli::OutputFormat;
+use rpc::carbide_api_client::CarbideApiClient;
+use rpc::carbide_tls_client::{ApiConfig, CarbideClientConfig};
 use rpc::forge;
-use rpc::forge_api_client::ForgeApiClient;
-use rpc::forge_tls_client::{ApiConfig, ForgeClientConfig};
 use tokio::net::TcpListener;
 
 use super::Cmd;
@@ -107,6 +107,7 @@ fn populated_group() -> forge::ExpectedRackGroup {
             forge::ExpectedRackGroupRack {
                 rack_id: Some("rack-01".parse().unwrap()),
                 members: vec![forge::ExpectedRackGroupMember {
+                    position: Some(0),
                     r#type: "Switch".into(),
                     manufacturer: "NVIDIA".into(),
                     id: "switch-01".into(),
@@ -142,6 +143,8 @@ async fn writes_dispatch_expected_rpc_payloads() {
         "--label",
         "location.datacenter:JHB01",
     ];
+    let mut unpositioned = populated_group();
+    unpositioned.racks[0].members[0].position = None;
     for (args, method, expected) in [
         (
             ["add", "nvl5-gp1-jhb01", "NVLINK_V6", "gb200_nvl72r1_c2g4"]
@@ -149,7 +152,7 @@ async fn writes_dispatch_expected_rpc_payloads() {
                 .chain(attributes)
                 .collect::<Vec<_>>(),
             "AddExpectedRackGroup",
-            populated_group(),
+            unpositioned.clone(),
         ),
         (
             [
@@ -164,7 +167,7 @@ async fn writes_dispatch_expected_rpc_payloads() {
             .chain(attributes)
             .collect(),
             "UpdateExpectedRackGroup",
-            populated_group(),
+            unpositioned,
         ),
         (
             vec![
@@ -413,8 +416,26 @@ async fn json_export_round_trips_and_count_guard_prevents_replace() {
     result.unwrap();
     let path =
         std::env::temp_dir().join(format!("expected-rack-group-{}.json", uuid::Uuid::new_v4()));
+    let help = parse(&["replace-all", "--help"]).unwrap_err().to_string();
+    let example = help
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with(r#"{"expected_rack_groups":"#))
+        .expect("replace-all help must include an inventory JSON example")
+        .to_owned();
     for (json, expected) in [
         (output, Some(groups)),
+        (
+            example,
+            Some(forge::ExpectedRackGroupList {
+                expected_rack_groups: vec![forge::ExpectedRackGroup {
+                    rack_group_id: Some("nvl5-gp1-jhb01".parse().unwrap()),
+                    protocol: String::new(),
+                    topology: "gb200_nvl72r1_c2g4".into(),
+                    ..Default::default()
+                }],
+            }),
+        ),
         (
             r#"{"expected_rack_groups":[],"expected_rack_groups_count":0}"#.into(),
             Some(forge::ExpectedRackGroupList::default()),
@@ -429,6 +450,14 @@ async fn json_export_round_trips_and_count_guard_prevents_replace() {
         ),
         (
             r#"{"expected_rack_groups":[],"expected_rack_group_count":1}"#.into(),
+            None,
+        ),
+        (
+            r#"{"expected_rack_groups":[{"rack_group_id":"group","protocol":"NVLINK_V6","topology":"topology","racks":[{"rack_id":"rack-01","members":[{"type":"Switch","manufacturer":"NVIDIA","id":"switch-01","postion":19}]}]}]}"#.into(),
+            None,
+        ),
+        (
+            r#"{"expected_rack_groups":[{"rack_group_id":"group","protocol":"NVLINK_V6","topology":"topology","racks":[{"rack_id":"rack-01","members":[{"type":"Switch","manufacturer":"NVIDIA","id":"switch-01","cartridge_index":7}]}]}]}"#.into(),
             None,
         ),
     ] {
@@ -456,6 +485,26 @@ async fn json_export_round_trips_and_count_guard_prevents_replace() {
         }
     }
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn rack_argument_rejects_unknown_member_keys() {
+    let member = |extra: &str| {
+        format!(
+            r#"{{"rack_id":"rack-01","members":[{{"type":"Switch","manufacturer":"NVIDIA","id":"switch-01"{extra}}}]}}"#
+        )
+    };
+    for (extra, accepted) in [
+        ("", true),
+        (r#","position":0"#, true),
+        (r#","position":null"#, true),
+        (r#","postion":19"#, false),
+        (r#","cartridge_index":7"#, false),
+    ] {
+        let rack = member(extra);
+        let result = parse(&["add", "group-01", "NVLINK_V6", "topology", "--rack", &rack]);
+        assert_eq!(result.is_ok(), accepted, "{extra}");
+    }
 }
 
 async fn dispatch(
@@ -517,16 +566,16 @@ async fn dispatch(
             .await
             .unwrap();
     });
-    let client_config = ForgeClientConfig {
+    let client_config = CarbideClientConfig {
         request_timeout: Some(Duration::from_secs(5)),
         ..Default::default()
     };
     let mut captured = CapturedOutput::new();
     let ctx = RuntimeContext {
-        api_client: ApiClient(ForgeApiClient::new(&ApiConfig::new(
-            &format!("http://{address}"),
-            &client_config,
-        ))),
+        api_client: ApiClient(CarbideApiClient::new(
+            &ApiConfig::new(&format!("http://{address}"), &client_config),
+            carbide_instrument::Instrumentation::noop(),
+        )),
         config: RuntimeConfig {
             format,
             request_timeout: client_config.request_timeout,

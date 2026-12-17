@@ -85,8 +85,6 @@ type Subnet struct {
 	Site                       *Site      `bun:"rel:belongs-to,join:site_id=id"`
 	VpcID                      uuid.UUID  `bun:"vpc_id,type:uuid,notnull"`
 	Vpc                        *Vpc       `bun:"rel:belongs-to,join:vpc_id=id"`
-	DomainID                   *uuid.UUID `bun:"domain_id,type:uuid"`
-	Domain                     *Domain    `bun:"rel:belongs-to,join:domain_id=id"`
 	TenantID                   uuid.UUID  `bun:"tenant_id,type:uuid"`
 	Tenant                     *Tenant    `bun:"rel:belongs-to,join:tenant_id=id"`
 	ControllerNetworkSegmentID *uuid.UUID `bun:"controller_network_segment_id,type:uuid"`
@@ -149,9 +147,6 @@ func (s *Subnet) ToProto() *corev1.NetworkSegment {
 	config := &corev1.NetworkSegmentConfig{
 		VpcId: &corev1.VpcId{Value: s.VpcID.String()},
 	}
-	if s.DomainID != nil {
-		config.SubdomainId = &corev1.DomainId{Value: s.DomainID.String()}
-	}
 	if s.MTU != nil {
 		mtu := int32(*s.MTU)
 		config.Mtu = &mtu
@@ -183,10 +178,10 @@ func (s *Subnet) ToProto() *corev1.NetworkSegment {
 //   - `s.ID` is preserved on a missing or unparseable `proto.Id`,
 //     because callers pre-validate the UUID before calling.
 //   - `Name` is sourced from the structured `proto.Metadata.Name`.
-//   - Desired-configuration fields (VpcID, DomainID, MTU, prefixes) are
+//   - Desired-configuration fields (VpcID, MTU, prefixes) are
 //     read from the structured `config` only. Deprecated flat mirrors are
 //     not consulted during entity reconstruction.
-//   - Optional pointer fields (DomainID, MTU, IPv4Prefix, IPv4Gateway)
+//   - Optional pointer fields (MTU, IPv4Prefix, IPv4Gateway)
 //     are cleared when the proto omits them OR when the proto value is
 //     invalid (e.g. an unparseable UUID, an unparseable prefix). This
 //     makes `FromProto` a clean reset rather than a partial merge.
@@ -217,12 +212,6 @@ func (s *Subnet) FromProto(proto *corev1.NetworkSegment) {
 	if cfg.VpcId != nil {
 		if id, err := uuid.Parse(cfg.VpcId.Value); err == nil {
 			s.VpcID = id
-		}
-	}
-	s.DomainID = nil
-	if cfg.SubdomainId != nil {
-		if id, err := uuid.Parse(cfg.SubdomainId.Value); err == nil {
-			s.DomainID = &id
 		}
 	}
 	s.MTU = nil
@@ -328,7 +317,6 @@ type SubnetCreateInput struct {
 	Org                        string
 	SiteID                     uuid.UUID
 	VpcID                      uuid.UUID
-	DomainID                   *uuid.UUID
 	TenantID                   uuid.UUID
 	ControllerNetworkSegmentID *uuid.UUID
 	RoutingType                *string
@@ -352,7 +340,6 @@ type SubnetUpdateInput struct {
 	Org                        *string
 	SiteID                     *uuid.UUID
 	VpcID                      *uuid.UUID
-	DomainID                   *uuid.UUID
 	TenantID                   *uuid.UUID
 	ControllerNetworkSegmentID *uuid.UUID
 	IPv4Prefix                 *string
@@ -371,7 +358,6 @@ type SubnetUpdateInput struct {
 type SubnetClearInput struct {
 	SubnetId                   uuid.UUID
 	Description                bool
-	DomainID                   bool
 	ControllerNetworkSegmentID bool
 	IPv4Prefix                 bool
 	IPv4Gateway                bool
@@ -382,20 +368,24 @@ type SubnetClearInput struct {
 	Mtu                        bool
 	// Deleted clears the soft-delete timestamp (undelete).
 	Deleted bool
+	// IfDeletedAt requires Deleted and must be a deletion timestamp read from the database.
+	// When set, every field in this update is cleared only if that timestamp still matches.
+	// A missing row, a different timestamp, or an already active row returns db.ErrDoesNotExist.
+	IfDeletedAt *time.Time
 }
 
 // SubnetFilterInput input parameters for GetAll method
 type SubnetFilterInput struct {
-	SubnetIDs    []uuid.UUID
-	Names        []string
-	SiteIDs      []uuid.UUID
-	VpcIDs       []uuid.UUID
-	DomainIDs    []uuid.UUID
-	TenantIDs    []uuid.UUID
-	IPv4BlockIDs []uuid.UUID
-	IPv6BlockIDs []uuid.UUID
-	Statuses     []string
-	SearchQuery  *string
+	SubnetIDs                   []uuid.UUID
+	ControllerNetworkSegmentIDs []uuid.UUID
+	Names                       []string
+	SiteIDs                     []uuid.UUID
+	VpcIDs                      []uuid.UUID
+	TenantIDs                   []uuid.UUID
+	IPv4BlockIDs                []uuid.UUID
+	IPv6BlockIDs                []uuid.UUID
+	Statuses                    []string
+	SearchQuery                 *string
 	// IncludeDeleted returns soft-deleted rows in addition to active ones.
 	IncludeDeleted bool
 }
@@ -420,7 +410,6 @@ var _ bun.BeforeCreateTableHook = (*Subnet)(nil)
 func (it *Subnet) BeforeCreateTable(ctx context.Context, query *bun.CreateTableQuery) error {
 	query.ForeignKey(`("site_id") REFERENCES "site" ("id")`).
 		ForeignKey(`("vpc_id") REFERENCES "vpc" ("id")`).
-		ForeignKey(`("domain_id") REFERENCES "domain" ("id")`).
 		ForeignKey(`("tenant_id") REFERENCES "tenant" ("id")`).
 		ForeignKey(`("ipv4_block_id") REFERENCES "ip_block" ("id")`).
 		ForeignKey(`("ipv6_block_id") REFERENCES "ip_block" ("id")`)
@@ -476,7 +465,6 @@ func (ssd SubnetSQLDAO) Create(ctx context.Context, tx *db.Tx, input SubnetCreat
 		Org:                        input.Org,
 		SiteID:                     input.SiteID,
 		VpcID:                      input.VpcID,
-		DomainID:                   input.DomainID,
 		TenantID:                   input.TenantID,
 		ControllerNetworkSegmentID: input.ControllerNetworkSegmentID,
 		RoutingType:                input.RoutingType,
@@ -507,7 +495,7 @@ func (ssd SubnetSQLDAO) Create(ctx context.Context, tx *db.Tx, input SubnetCreat
 }
 
 // GetByID returns a Subnet by ID
-// includeRelation can be a subset of Vpc, Domain, Tenant
+// includeRelation can be a subset of Vpc, Tenant
 // returns db.ErrDoesNotExist error if the record is not found
 func (ssd SubnetSQLDAO) GetByID(ctx context.Context, tx *db.Tx, id uuid.UUID, includeRelations []string) (_ *Subnet, retErr error) {
 	// Create a child span and set the attributes for current request
@@ -579,7 +567,7 @@ func (ssd SubnetSQLDAO) GetCountByStatus(ctx context.Context, tx *db.Tx, tenantI
 	return results, nil
 }
 
-// GetAll returns all Subnets filtering by Vpc, Domain, Tenant
+// GetAll returns all Subnets filtering by Vpc, Tenant
 // errors are returned only when there is a db related error
 // if records not found, then error is nil, but length of returned slice is 0
 // if orderBy is nil, then records are ordered by column specified in SubnetOrderByDefault in ascending order
@@ -598,6 +586,9 @@ func (ssd SubnetSQLDAO) GetAll(ctx context.Context, tx *db.Tx, filter SubnetFilt
 	if filter.SubnetIDs != nil {
 		query = query.Where("su.id IN (?)", bun.In(filter.SubnetIDs))
 	}
+	if filter.ControllerNetworkSegmentIDs != nil {
+		query = query.Where("su.controller_network_segment_id IN (?)", bun.In(filter.ControllerNetworkSegmentIDs))
+	}
 	if filter.Names != nil {
 		query = query.Where("su.name IN (?)", bun.In(filter.Names))
 	}
@@ -606,9 +597,6 @@ func (ssd SubnetSQLDAO) GetAll(ctx context.Context, tx *db.Tx, filter SubnetFilt
 	}
 	if filter.VpcIDs != nil {
 		query = query.Where("su.vpc_id IN (?)", bun.In(filter.VpcIDs))
-	}
-	if filter.DomainIDs != nil {
-		query = query.Where("su.domain_id IN (?)", bun.In(filter.DomainIDs))
 	}
 	if filter.TenantIDs != nil {
 		query = query.Where("su.tenant_id IN (?)", bun.In(filter.TenantIDs))
@@ -698,11 +686,6 @@ func (ssd SubnetSQLDAO) Update(ctx context.Context, tx *db.Tx, input SubnetUpdat
 		updatedFields = append(updatedFields, "vpc_id")
 		cotel.SetAttribute(sbDAOSpan, attribute.String("vpc_id", input.VpcID.String()))
 	}
-	if input.DomainID != nil {
-		s.DomainID = input.DomainID
-		updatedFields = append(updatedFields, "domain_id")
-		cotel.SetAttribute(sbDAOSpan, attribute.String("domain_id", input.DomainID.String()))
-	}
 	if input.TenantID != nil {
 		s.TenantID = *input.TenantID
 		updatedFields = append(updatedFields, "tenant_id")
@@ -778,15 +761,20 @@ func (ssd SubnetSQLDAO) Update(ctx context.Context, tx *db.Tx, input SubnetUpdat
 	return nv, nil
 }
 
-// Clear sets parameters of an existing Subnet to null values in db
-// parameters description, tenantID when true, the are set to null in db
-// since there are 2 operations (UPDATE, SELECT), it is required that
-// this must be within a transaction
+// Clear sets the selected Subnet fields to null. Callers must use a transaction
+// to keep the update and readback together. IfDeletedAt requires Deleted, or
+// Clear returns db.ErrInvalidParams without writing. A conditional restore that
+// does not match returns db.ErrDoesNotExist and leaves every field unchanged.
 func (ssd SubnetSQLDAO) Clear(ctx context.Context, tx *db.Tx, input SubnetClearInput) (_ *Subnet, retErr error) {
 	// Create a child span and set the attributes for current request
 	ctx, sbDAOSpan := cotel.StartSpan(ctx, "SubnetDAO.Clear")
 	defer func() { cotel.EndSpan(sbDAOSpan, retErr) }()
 	cotel.SetAttribute(sbDAOSpan, attribute.String("id", input.SubnetId.String()))
+
+	if input.IfDeletedAt != nil && !input.Deleted {
+		return nil, db.ErrInvalidParams
+	}
+	conditionalRestore := input.IfDeletedAt != nil
 
 	s := &Subnet{
 		ID: input.SubnetId,
@@ -797,10 +785,6 @@ func (ssd SubnetSQLDAO) Clear(ctx context.Context, tx *db.Tx, input SubnetClearI
 	if input.Description {
 		s.Description = nil
 		updatedFields = append(updatedFields, "description")
-	}
-	if input.DomainID {
-		s.DomainID = nil
-		updatedFields = append(updatedFields, "domain_id")
 	}
 	if input.ControllerNetworkSegmentID {
 		s.ControllerNetworkSegmentID = nil
@@ -846,10 +830,22 @@ func (ssd SubnetSQLDAO) Clear(ctx context.Context, tx *db.Tx, input SubnetClearI
 		// Soft-deleted rows are excluded by default; include them when undeleting.
 		if input.Deleted {
 			query = query.WhereAllWithDeleted()
+			if conditionalRestore {
+				query = query.Where("deleted = ?", input.IfDeletedAt)
+			}
 		}
-		_, err := query.Exec(ctx)
+		result, err := query.Exec(ctx)
 		if err != nil {
 			return nil, err
+		}
+		if conditionalRestore {
+			matched, rowsErr := result.RowsAffected()
+			if rowsErr != nil {
+				return nil, rowsErr
+			}
+			if matched == 0 {
+				return nil, db.ErrDoesNotExist
+			}
 		}
 	}
 
@@ -922,7 +918,7 @@ func subnetPrefixUsageFromInterfaces(ctx context.Context, cidr string, ifcCount 
 
 	ipamPrefix = ipamer.PrefixFrom(ctx, validatedCidr)
 	if ipamPrefix == nil {
-		return nil, fmt.Errorf("Prefix %q was not found in IPAM after loading IPs", validatedCidr)
+		return nil, fmt.Errorf("prefix %q was not found in IPAM after loading IPs", validatedCidr)
 	}
 
 	usage := ipamPrefix.Usage()
@@ -950,7 +946,7 @@ func (ssd SubnetSQLDAO) GetPrefixUsage(ctx context.Context, tx *db.Tx, subnets .
 	subnetIDs := make([]uuid.UUID, 0, len(subnets))
 	for _, sn := range subnets {
 		if sn == nil {
-			return nil, fmt.Errorf("Failed to calculate usage stats for Subnet: nil argument specified")
+			return nil, fmt.Errorf("failed to calculate usage stats for Subnet: nil argument specified")
 		}
 		cidr := sn.GetIPv4CIDR()
 		if cidr == nil {

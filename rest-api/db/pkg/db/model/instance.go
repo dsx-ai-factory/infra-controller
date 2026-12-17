@@ -7,6 +7,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/google/uuid"
@@ -162,6 +163,7 @@ type Instance struct {
 	OperatingSystemID                      *uuid.UUID                              `bun:"operating_system_id,type:uuid"`
 	OperatingSystem                        *OperatingSystem                        `bun:"rel:belongs-to,join:operating_system_id=id"`
 	IpxeScript                             *string                                 `bun:"ipxe_script"`
+	DhcpOptionSetID                        *uuid.UUID                              `bun:"dhcp_option_set_id,type:uuid"`
 	AlwaysBootWithCustomIpxe               bool                                    `bun:"always_boot_with_custom_ipxe,notnull"`
 	PhoneHomeEnabled                       bool                                    `bun:"phone_home_enabled,notnull"`
 	UserData                               *string                                 `bun:"user_data"`
@@ -303,6 +305,7 @@ type InstanceCreateInput struct {
 	Hostname                               *string
 	OperatingSystemID                      *uuid.UUID
 	IpxeScript                             *string
+	DhcpOptionSetID                        *uuid.UUID
 	AlwaysBootWithCustomIpxe               bool
 	PhoneHomeEnabled                       bool
 	UserData                               *string
@@ -338,6 +341,7 @@ type InstanceUpdateCommonInput struct {
 	Hostname                               *string
 	OperatingSystemID                      *uuid.UUID
 	IpxeScript                             *string
+	DhcpOptionSetID                        *uuid.UUID
 	AlwaysBootWithCustomIpxe               *bool
 	PhoneHomeEnabled                       *bool
 	UserData                               *string
@@ -381,6 +385,7 @@ type InstanceClearInput struct {
 	Hostname                               bool
 	OperatingSystemID                      bool
 	IpxeScript                             bool
+	DhcpOptionSetID                        bool
 	UserData                               bool
 	Labels                                 bool
 	TpmEkCertificate                       bool
@@ -400,6 +405,7 @@ type InstanceFilterInput struct {
 	MachineIDs                []string
 	ControllerInstanceIDs     []uuid.UUID
 	OperatingSystemIDs        []uuid.UUID
+	DhcpOptionSetIDs          []uuid.UUID
 	Statuses                  []string
 	SearchQuery               *string
 }
@@ -440,11 +446,13 @@ type InstanceDAO interface {
 	//
 	CreateMultiple(ctx context.Context, tx *db.Tx, inputs []InstanceCreateInput) ([]Instance, error)
 	//
-	GetByID(ctx context.Context, tx *db.Tx, id uuid.UUID, includeRelations []string) (*Instance, error)
+	GetByID(ctx context.Context, tx *db.Tx, id uuid.UUID, includeRelations []string, forUpdate bool) (*Instance, error)
 	//
 	GetCountByStatus(ctx context.Context, tx *db.Tx, tenantID *uuid.UUID, siteID *uuid.UUID) (InstanceCountByStatus, error)
 	//
 	GetAll(ctx context.Context, tx *db.Tx, filter InstanceFilterInput, page paginator.PageInput, includeRelations []string) ([]Instance, int, error)
+	// GetAllIDs returns the IDs of all rows matching the filter
+	GetAllIDs(ctx context.Context, tx *db.Tx, filter InstanceFilterInput) ([]uuid.UUID, error)
 	//
 	Update(ctx context.Context, tx *db.Tx, input InstanceUpdateInput) (*Instance, error)
 	// UpdateMultiple applies a single shared update patch to every
@@ -487,7 +495,7 @@ func (isd InstanceSQLDAO) Create(ctx context.Context, tx *db.Tx, input InstanceC
 // "Site", "InstanceType", "Vpc", "Machine", "OperatingSystem", "NetworkSecurityGroup"
 // Allocation relations are intentionally omitted because direct instance-allocation linkage was removed.
 // returns db.ErrDoesNotExist error if the record is not found
-func (isd InstanceSQLDAO) GetByID(ctx context.Context, tx *db.Tx, id uuid.UUID, includeRelations []string) (_ *Instance, retErr error) {
+func (isd InstanceSQLDAO) GetByID(ctx context.Context, tx *db.Tx, id uuid.UUID, includeRelations []string, forUpdate bool) (_ *Instance, retErr error) {
 	i := &Instance{}
 	// Create a child span and set the attributes for current request
 	ctx, instanceDAOSpan := cotel.StartSpan(ctx, "InstanceDAO.GetByID")
@@ -495,6 +503,12 @@ func (isd InstanceSQLDAO) GetByID(ctx context.Context, tx *db.Tx, id uuid.UUID, 
 	cotel.SetAttribute(instanceDAOSpan, attribute.String("id", id.String()))
 
 	query := db.GetIDB(tx, isd.dbSession).NewSelect().Model(i).Where("i.id = ?", id)
+
+	// Lock only the Instance row. Relations load through LEFT JOINs, and
+	// Postgres rejects FOR UPDATE on the nullable side of an outer join.
+	if forUpdate {
+		query = query.For("UPDATE OF i")
+	}
 
 	for _, relation := range includeRelations {
 		query = query.Relation(relation)
@@ -616,6 +630,10 @@ func (isd InstanceSQLDAO) setQueryWithFilter(filter InstanceFilterInput, query *
 		query = query.Where("i.operating_system_id IN (?)", bun.In(filter.OperatingSystemIDs))
 	}
 
+	if filter.DhcpOptionSetIDs != nil {
+		query = query.Where("i.dhcp_option_set_id IN (?)", bun.In(filter.DhcpOptionSetIDs))
+	}
+
 	if filter.Statuses != nil {
 		query = query.Where("("+instanceAggregatedStatusQuery()+") IN (?)", bun.In(filter.Statuses))
 	}
@@ -637,7 +655,7 @@ func (isd InstanceSQLDAO) setQueryWithFilter(filter InstanceFilterInput, query *
 
 // GetAll returns all Instances filtered by the fields in InstanceFilterInput:
 // InstanceIDs, Names, TenantIDs, InfrastructureProviderIDs, SiteIDs, InstanceTypeIDs,
-// VpcIDs, MachineIDs, ControllerInstanceIDs, OperatingSystemIDs, IDsNotIn, SearchQuery,
+// VpcIDs, MachineIDs, ControllerInstanceIDs, OperatingSystemIDs, DhcpOptionSetIDs, IDsNotIn, SearchQuery,
 // Statuses, TenantOrgName, Labels, NetworkSecurityGroupIDs, and Hostnames.
 // Allocation-based filters are intentionally omitted because direct instance-allocation linkage was removed.
 // errors are returned only when there is a db related error
@@ -700,6 +718,30 @@ func (isd InstanceSQLDAO) GetAll(ctx context.Context, tx *db.Tx, filter Instance
 	}
 
 	return instances, paginator.Total, nil
+}
+
+// GetAllIDs returns the IDs of all Instances matching the filter, ordered by ID
+// The returned slice is empty but not nil when no Instances match
+func (isd InstanceSQLDAO) GetAllIDs(ctx context.Context, tx *db.Tx, filter InstanceFilterInput) (_ []uuid.UUID, retErr error) {
+	// Create a child span and set the attributes for current request
+	ctx, instanceDAOSpan := cotel.StartSpan(ctx, "InstanceDAO.GetAllIDs")
+	defer func() { cotel.EndSpan(instanceDAOSpan, retErr) }()
+
+	ids := []uuid.UUID{}
+
+	query := db.GetIDB(tx, isd.dbSession).NewSelect().Model((*Instance)(nil)).Column("id")
+
+	query, err := isd.setQueryWithFilter(filter, query, instanceDAOSpan)
+	if err != nil {
+		return nil, err
+	}
+
+	err = query.Order("i.id").Scan(ctx, &ids)
+	if err != nil {
+		return nil, err
+	}
+
+	return ids, nil
 }
 
 // GetCount returns total count of rows for specified filter
@@ -777,6 +819,10 @@ func (isd InstanceSQLDAO) Clear(ctx context.Context, tx *db.Tx, input InstanceCl
 		i.IpxeScript = nil
 		updatedFields = append(updatedFields, "ipxe_script")
 	}
+	if input.DhcpOptionSetID {
+		i.DhcpOptionSetID = nil
+		updatedFields = append(updatedFields, "dhcp_option_set_id")
+	}
 	if input.UserData {
 		i.UserData = nil
 		updatedFields = append(updatedFields, "user_data")
@@ -811,7 +857,7 @@ func (isd InstanceSQLDAO) Clear(ctx context.Context, tx *db.Tx, input InstanceCl
 		}
 	}
 
-	nv, err := isd.GetByID(ctx, tx, i.ID, nil)
+	nv, err := isd.GetByID(ctx, tx, i.ID, nil, false)
 	if err != nil {
 		return nil, err
 	}
@@ -876,6 +922,7 @@ func (isd InstanceSQLDAO) CreateMultiple(ctx context.Context, tx *db.Tx, inputs 
 			Hostname:                               input.Hostname,
 			OperatingSystemID:                      input.OperatingSystemID,
 			IpxeScript:                             input.IpxeScript,
+			DhcpOptionSetID:                        input.DhcpOptionSetID,
 			AlwaysBootWithCustomIpxe:               input.AlwaysBootWithCustomIpxe,
 			PhoneHomeEnabled:                       input.PhoneHomeEnabled,
 			UserData:                               input.UserData,
@@ -1043,15 +1090,20 @@ func (isd InstanceSQLDAO) UpdateMultiple(ctx context.Context, tx *db.Tx, input I
 		columns = append(columns, "ipxe_script")
 		tracePresence("ipxe_script")
 	}
+	if c.DhcpOptionSetID != nil {
+		proto.DhcpOptionSetID = c.DhcpOptionSetID
+		columns = append(columns, "dhcp_option_set_id")
+		trace("dhcp_option_set_id", c.DhcpOptionSetID.String())
+	}
 	if c.AlwaysBootWithCustomIpxe != nil {
 		proto.AlwaysBootWithCustomIpxe = *c.AlwaysBootWithCustomIpxe
 		columns = append(columns, "always_boot_with_custom_ipxe")
-		trace("always_boot_with_custom_ipxe", fmt.Sprintf("%t", *c.AlwaysBootWithCustomIpxe))
+		trace("always_boot_with_custom_ipxe", strconv.FormatBool(*c.AlwaysBootWithCustomIpxe))
 	}
 	if c.PhoneHomeEnabled != nil {
 		proto.PhoneHomeEnabled = *c.PhoneHomeEnabled
 		columns = append(columns, "phone_home_enabled")
-		trace("phone_home_enabled", fmt.Sprintf("%t", *c.PhoneHomeEnabled))
+		trace("phone_home_enabled", strconv.FormatBool(*c.PhoneHomeEnabled))
 	}
 	if c.UserData != nil {
 		proto.UserData = c.UserData
@@ -1061,7 +1113,7 @@ func (isd InstanceSQLDAO) UpdateMultiple(ctx context.Context, tx *db.Tx, input I
 	if c.AutoNetwork != nil {
 		proto.AutoNetwork = *c.AutoNetwork
 		columns = append(columns, "auto_network")
-		trace("auto_network", fmt.Sprintf("%t", *c.AutoNetwork))
+		trace("auto_network", strconv.FormatBool(*c.AutoNetwork))
 	}
 	if c.Labels != nil {
 		proto.Labels = c.Labels
@@ -1070,7 +1122,7 @@ func (isd InstanceSQLDAO) UpdateMultiple(ctx context.Context, tx *db.Tx, input I
 	if c.IsUpdatePending != nil {
 		proto.IsUpdatePending = *c.IsUpdatePending
 		columns = append(columns, "is_update_pending")
-		trace("is_update_pending", fmt.Sprintf("%t", *c.IsUpdatePending))
+		trace("is_update_pending", strconv.FormatBool(*c.IsUpdatePending))
 	}
 	if c.InfinityRCRStatus != nil {
 		proto.InfinityRCRStatus = c.InfinityRCRStatus
@@ -1095,7 +1147,7 @@ func (isd InstanceSQLDAO) UpdateMultiple(ctx context.Context, tx *db.Tx, input I
 	if c.IsMissingOnSite != nil {
 		proto.IsMissingOnSite = *c.IsMissingOnSite
 		columns = append(columns, "is_missing_on_site")
-		trace("is_missing_on_site", fmt.Sprintf("%t", *c.IsMissingOnSite))
+		trace("is_missing_on_site", strconv.FormatBool(*c.IsMissingOnSite))
 	}
 	if c.NetworkSecurityGroupPropagationDetails != nil {
 		proto.NetworkSecurityGroupPropagationDetails = c.NetworkSecurityGroupPropagationDetails

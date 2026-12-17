@@ -25,6 +25,8 @@ use carbide_uuid::machine_validation::MachineValidationId;
 use carbide_uuid::network::{NetworkPrefixId, NetworkSegmentId};
 use carbide_uuid::vpc::VpcPrefixId;
 use config_version::ConfigVersion;
+use db::TransactionVending as _;
+use db::db_read::DbReader;
 use mac_address::MacAddress;
 use model::instance::config::extension_services::InstanceExtensionServiceConfig;
 use model::instance::config::network::{DeviceLocator, InstanceServiceInterfaceConfig};
@@ -109,11 +111,6 @@ impl<'a, 'b> TestInstanceBuilder<'a, 'b> {
         self
     }
 
-    pub(in crate::tests) fn hostname(mut self, hostname: impl Into<String>) -> Self {
-        self.tenant.hostname = Some(hostname.into());
-        self
-    }
-
     pub(in crate::tests) fn tenant_org(mut self, tenant_org: impl Into<String>) -> Self {
         self.tenant.tenant_organization_id = tenant_org.into();
         self
@@ -165,14 +162,17 @@ pub(in crate::tests) struct TestInstance<'a, 'b> {
     mh: &'b TestManagedHost,
 }
 
-type Txn<'a> = sqlx::Transaction<'a, sqlx::Postgres>;
-
 impl<'a, 'b> TestInstance<'a, 'b> {
-    pub(in crate::tests) async fn db_instance(&self, txn: &mut Txn<'_>) -> InstanceSnapshot {
-        db::instance::find_by_id(txn.as_mut(), self.id)
-            .await
-            .unwrap()
-            .unwrap()
+    pub(in crate::tests) async fn db_instance(
+        &self,
+        db: impl DbReader<'_>,
+    ) -> Box<InstanceSnapshot> {
+        Box::new(
+            db::instance::find_by_id(db, self.id)
+                .await
+                .unwrap()
+                .unwrap(),
+        )
     }
 
     pub(in crate::tests) async fn rpc_instance(&self) -> RpcInstance {
@@ -196,9 +196,10 @@ impl<'a, 'b> TestInstance<'a, 'b> {
 
 /// Persists a synthetic attachment and matching service interface for lifecycle guard tests.
 ///
-/// Public activation remains fail-closed until the complete lifecycle is enabled. Matching IDs
-/// satisfy attachment-to-service-interface validation, while one transaction and a committed
-/// reread prove both configurations were stored for cleanup tests.
+/// Reuses an existing fixture tenant so callers can seed multiple service attachments.
+///
+/// Matching IDs satisfy attachment-to-service-interface validation, while one transaction and a
+/// committed reread prove both configurations were stored for cleanup tests.
 pub(in crate::tests) async fn seed_service_vpc_endpoint(
     env: &TestEnv,
     instance_id: InstanceId,
@@ -211,43 +212,6 @@ pub(in crate::tests) async fn seed_service_vpc_endpoint(
         .expect("fixture segment belongs to a VPC")
         .id;
     let attachment_id = uuid::Uuid::new_v4();
-    let service_id = ExtensionServiceId::new();
-
-    // Register the fixture tenant before creating the synthetic service to satisfy
-    // the extension service's tenant foreign key.
-    let tenant_config = default_tenant_config();
-    create_fixture_tenant(env, tenant_config.tenant_organization_id.clone())
-        .await
-        .unwrap();
-
-    // Register the synthetic Pod service so managed-host snapshot loading can
-    // resolve the directly seeded attachment before public endpoint creation exists.
-    let registered_version: ConfigVersion = env
-        .api
-        .create_dpu_extension_service(tonic::Request::new(
-            rpc::forge::CreateDpuExtensionServiceRequest {
-                deployment_type: 0,
-                dpu_target: None,
-                service_vpc_interfaces: vec![],
-                service_id: Some(service_id.to_string()),
-                service_name: format!("service-vpc-guard-{attachment_id}"),
-                description: None,
-                tenant_organization_id: tenant_config.tenant_organization_id,
-                service_type: rpc::forge::DpuExtensionServiceType::KubernetesPod.into(),
-                data: "apiVersion: v1\nkind: Pod\nmetadata:\n  name: service-vpc-guard\nspec:\n  containers:\n    - name: app\n      image: nginx:1.27"
-                    .to_string(),
-                credential: None,
-                observability: None,
-            },
-        ))
-        .await
-        .unwrap()
-        .into_inner()
-        .latest_version_info
-        .expect("created service has an initial version")
-        .version
-        .parse()
-        .expect("created service returned a valid config version");
 
     // Attachment, DPU, and VPC identity drive the guard. The remaining fields
     // make the synthetic row a valid fixed-slot endpoint for snapshot loading.
@@ -264,6 +228,77 @@ pub(in crate::tests) async fn seed_service_vpc_endpoint(
         mac_address: MacAddress::new([0x02, 0, 0, 0, 0, 1]),
         internal_uuid: uuid::Uuid::new_v4(),
     };
+
+    // Register the fixture tenant before creating the synthetic service to satisfy
+    // the extension service's tenant foreign key.
+    let tenant_config = default_tenant_config();
+    if let Err(error) =
+        create_fixture_tenant(env, tenant_config.tenant_organization_id.clone()).await
+    {
+        // Reuse an already registered tenant while rejecting other fixture setup failures.
+        assert_eq!(error.code(), tonic::Code::AlreadyExists, "{error}");
+    }
+    persist_service_vpc_attachment(
+        env,
+        instance_id,
+        tenant_config.tenant_organization_id.to_string(),
+        vec![endpoint.clone()],
+    )
+    .await;
+
+    endpoint
+}
+
+/// Persists one attachment and its exact endpoint records so response tests can model committed service networking through stored instance configuration.
+///
+/// Callers must create the supplied tenant first because the synthetic service is registered to it.
+pub(in crate::tests) async fn persist_service_vpc_attachment(
+    env: &TestEnv,
+    instance_id: InstanceId,
+    tenant_organization_id: String,
+    endpoints: Vec<InstanceServiceInterfaceConfig>,
+) -> ExtensionServiceId {
+    // Require one shared attachment ID so every endpoint correlates with the persisted attachment.
+    let attachment_id = endpoints
+        .first()
+        .expect("a service-VPC attachment fixture needs at least one endpoint")
+        .attachment_id;
+    assert!(
+        endpoints
+            .iter()
+            .all(|endpoint| endpoint.attachment_id == attachment_id),
+        "one fixture attachment cannot own endpoints with different attachment IDs"
+    );
+    let service_id = ExtensionServiceId::new();
+
+    // Register the synthetic Pod service so managed-host snapshot loading can
+    // resolve the directly seeded attachment independently of public endpoint allocation.
+    let registered_version: ConfigVersion = env
+        .api
+        .create_dpu_extension_service(tonic::Request::new(
+            rpc::forge::CreateDpuExtensionServiceRequest {
+                deployment_type: 0,
+                dpu_target: None,
+                service_vpc_interfaces: vec![],
+                service_id: Some(service_id.to_string()),
+                service_name: format!("service-vpc-guard-{attachment_id}"),
+                description: None,
+                tenant_organization_id,
+                service_type: rpc::forge::DpuExtensionServiceType::KubernetesPod.into(),
+                data: "apiVersion: v1\nkind: Pod\nmetadata:\n  name: service-vpc-guard\nspec:\n  containers:\n    - name: app\n      image: nginx:1.27"
+                    .to_string(),
+                credential: None,
+                observability: None,
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .latest_version_info
+        .expect("created service has an initial version")
+        .version
+        .parse()
+        .expect("created service returned a valid config version");
 
     // Write the attachment and service interface in one conditional statement so a committed
     // Instance cannot contain only one side of the relationship.
@@ -284,10 +319,10 @@ pub(in crate::tests) async fn seed_service_vpc_endpoint(
     services_with_attachment
         .service_configs
         .push(attachment.clone());
-    let mut network_with_endpoint = stored.config.network.clone();
-    network_with_endpoint
+    let mut network_with_endpoints = stored.config.network.clone();
+    network_with_endpoints
         .service_interfaces
-        .push(endpoint.clone());
+        .extend(endpoints.clone());
     assert!(matches!(
         db::instance::update_service_network_config(
             txn.as_mut(),
@@ -297,7 +332,7 @@ pub(in crate::tests) async fn seed_service_vpc_endpoint(
             &services_with_attachment,
             stored.network_config_version,
             &stored.config.network,
-            &network_with_endpoint,
+            &network_with_endpoints,
             false,
         )
         .await
@@ -318,15 +353,15 @@ pub(in crate::tests) async fn seed_service_vpc_endpoint(
             .service_configs
             .contains(&attachment)
     );
-    assert!(
+    assert!(endpoints.iter().all(|endpoint| {
         persisted
             .config
             .network
             .service_interfaces
-            .contains(&endpoint)
-    );
+            .contains(endpoint)
+    }));
 
-    endpoint
+    service_id
 }
 
 pub(in crate::tests) async fn create_instance_with_ib_config<'a, 'b>(
@@ -661,9 +696,9 @@ pub(in crate::tests) async fn delete_instance(
             .is_empty()
     );
 
-    // Run network state machine handler here.
+    // Clean up generated segments; the default zero drain period avoids
+    // waiting between the draining and `DBDelete` transitions.
     env.run_network_segment_controller_iteration().await;
-    tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
     env.run_network_segment_controller_iteration().await;
     env.run_network_segment_controller_iteration().await;
 }
@@ -672,7 +707,7 @@ pub(in crate::tests) async fn handle_delete_post_bootingwithdiscoveryimage(
     env: &TestEnv,
     mh: &TestManagedHost,
 ) {
-    let mut txn = env.pool.begin().await.unwrap();
+    let mut txn = env.pool.txn_begin().await.unwrap();
     let machine = mh.host().db_machine(&mut txn).await;
     db::machine::update_reboot_time(&machine, &mut txn)
         .await
@@ -720,7 +755,7 @@ pub(in crate::tests) async fn handle_delete_post_bootingwithdiscoveryimage(
     )
     .await;
 
-    let mut txn = env.pool.begin().await.unwrap();
+    let mut txn = env.pool.txn_begin().await.unwrap();
     let machine = mh.host().db_machine(&mut txn).await;
     db::machine::update_reboot_time(&machine, &mut txn)
         .await
@@ -768,7 +803,7 @@ pub(in crate::tests) async fn handle_delete_post_bootingwithdiscoveryimage(
     machine_validation_result.validation_id = Some(validation_id.parse().unwrap());
     persist_machine_validation_result(env, machine_validation_result.clone()).await;
 
-    let mut txn = env.pool.begin().await.unwrap();
+    let mut txn = env.pool.txn_begin().await.unwrap();
     db::machine::update_machine_validation_time(&mh.host().id, &mut txn)
         .await
         .unwrap();
@@ -785,7 +820,7 @@ pub(in crate::tests) async fn handle_delete_post_bootingwithdiscoveryimage(
     )
     .await;
 
-    let mut txn = env.pool.begin().await.unwrap();
+    let mut txn = env.pool.txn_begin().await.unwrap();
     let machine = mh.host().db_machine(&mut txn).await;
     db::machine::update_reboot_time(&machine, &mut txn)
         .await
@@ -804,12 +839,12 @@ pub(in crate::tests) async fn handle_delete_post_bootingwithdiscoveryimage(
 pub(in crate::tests) async fn update_instance_network_status_observation(
     dpu_id: &MachineId,
     obs: &InstanceNetworkStatusObservation,
-    txn: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    txn: &mut db::Transaction<'_>,
 ) {
     let query = "UPDATE machines SET network_status_observation = jsonb_set(network_status_observation, ARRAY['instance_network_observation'], $1) WHERE id=$2";
     let _query_result = sqlx::query(query)
         .bind(sqlx::types::Json(obs))
-        .bind(dpu_id.to_string())
+        .bind(dpu_id)
         .execute(txn.deref_mut())
         .await
         .unwrap();
@@ -828,14 +863,14 @@ pub(in crate::tests) async fn create_instance_with_nvlink_config<'a, 'b>(
 }
 
 pub(in crate::tests) async fn update_instance_nvlink_config(
-    txn: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    txn: &mut db::Transaction<'_>,
     id: &InstanceId,
     config: &InstanceNvLinkConfig,
 ) {
     let query = "UPDATE instances SET nvlink_config=$1::json where id = $2::uuid returning id";
     let _query_result = sqlx::query(query)
         .bind(sqlx::types::Json(config))
-        .bind(id.to_string())
+        .bind(id)
         .execute(txn.deref_mut())
         .await
         .unwrap();

@@ -24,12 +24,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use carbide_instrument::{Event, LabelValue, MetricFamily, emit};
+use carbide_instrument::{Event, Instrumentation, LabelValue, MetricFamily};
 use eyre::{ContextCompat, WrapErr, eyre};
 use opentelemetry::StringValue;
 use rand::RngExt;
 use tokio::sync::mpsc::{Receiver, Sender};
+use tokio::task::JoinSet;
 use tokio::time::sleep;
+use tokio_util::sync::CancellationToken;
 use vaultrs::api::kv2::requests::SetSecretRequestOptions;
 use vaultrs::api::pki::requests::GenerateCertificateRequest;
 use vaultrs::client::{
@@ -48,15 +50,18 @@ use crate::credentials::{
 const DEFAULT_VAULT_CA_PATH: &str = "/var/run/secrets/forge-roots/ca.crt";
 const VAULT_CACERT_ENV_VAR: &str = "VAULT_CACERT";
 const VAULT_NAMESPACE_ENV_VAR: &str = "VAULT_NAMESPACE";
+const VAULT_KUBERNETES_AUTH_MOUNT_ENV_VAR: &str = "VAULT_KUBERNETES_AUTH_MOUNT";
+const DEFAULT_VAULT_KUBERNETES_AUTH_MOUNT: &str = "kubernetes";
 const DEFAULT_SPIFFE_TRUST_DOMAIN: &str = "nico.local";
 const DEFAULT_SPIFFE_MACHINE_BASE_PATH: &str = "/forge-system/machine/";
 const VAULT_SPIFFE_TRUST_DOMAIN_ENV_VAR: &str = "VAULT_SPIFFE_TRUST_DOMAIN";
 const VAULT_SPIFFE_MACHINE_BASE_PATH_ENV_VAR: &str = "VAULT_SPIFFE_MACHINE_BASE_PATH";
 
 /// Where `vault_token_refresh` writes its token-validation probe on every
-/// authentication (first login and every renewal), so it exists on every
-/// site from startup on. It is not a `Credentials`-shaped value -- reading it
-/// as one fails deserialization -- and bulk enumeration must never try:
+/// authentication (first login and every renewal) of a client that stores
+/// credentials, so it exists in every credential Vault from startup on. It is
+/// not a `Credentials`-shaped value -- reading it as one fails
+/// deserialization -- and bulk enumeration must never try:
 /// this path, not a real credential path, is excluded unconditionally rather
 /// than through the caller-supplied `CredentialPrefix` exclusions.
 const TOKEN_REFRESH_PROBE_PATH: &str = "machines/token_refresh/current_token";
@@ -82,9 +87,14 @@ struct ForgeVaultClientConfig {
     pub auth_type: ForgeVaultAuthenticationType,
     pub vault_address: String,
     pub kv_mount_location: String,
+    /// Whether a refreshed token is validated with a KV write before it is
+    /// handed out. `false` for a certificate-only client, whose Vault policy
+    /// need not grant any KV capability.
+    validate_token_with_kv_write: bool,
     pub pki_mount_location: String,
     pub pki_role_name: String,
     namespace: Option<String>,
+    kubernetes_auth_mount: String,
     spiffe_trust_domain: String,
     spiffe_machine_base_path: String,
     vault_root_ca_path: String,
@@ -281,7 +291,8 @@ struct VaultCredentialsNotFound {
 }
 
 /// `VaultCredentialsGetFailed` pairs a non-`404` read failure with its
-/// existing `ERROR` record before the error returns to the caller.
+/// existing `ERROR` record before the error returns to the caller. Every GET
+/// caller receives a categorical NICo diagnostic; dependency logs remain separate.
 #[derive(Event)]
 #[event(
     event_name = "vault_credentials_get_failed",
@@ -438,9 +449,12 @@ struct VaultRequestDuration {
 /// The one Vault metric that stays a hand-rolled OpenTelemetry instrument: a
 struct RefresherMessage {
     response_tx: tokio::sync::oneshot::Sender<Result<Arc<VaultClient>, eyre::Report>>,
+    #[cfg(test)]
+    panic_before_refresh: bool,
 }
 
 pub struct ForgeVaultClient {
+    instrumentation: Instrumentation,
     vault_client_config: ForgeVaultClientConfig,
     vault_refresher_tx: Sender<RefresherMessage>,
 }
@@ -478,9 +492,10 @@ async fn validate_vault_token_attempt(
     kv_mount_location: &str,
     data: &HashMap<&str, String>,
     will_retry: bool,
+    instrumentation: &Instrumentation,
 ) -> bool {
     let request_type = VaultRequestType::ValidateToken;
-    emit(VaultRequestAttempted { request_type });
+    instrumentation.emit(VaultRequestAttempted { request_type });
 
     let started = Instant::now();
     let response = kv2::set(
@@ -490,18 +505,18 @@ async fn validate_vault_token_attempt(
         data,
     )
     .await;
-    emit(VaultRequestDuration {
+    instrumentation.emit(VaultRequestDuration {
         request_type,
         duration_ms: started.elapsed().as_millis() as u64,
     });
 
     match response {
         Ok(_) => {
-            emit(VaultRequestSucceeded { request_type });
+            instrumentation.emit(VaultRequestSucceeded { request_type });
             true
         }
         Err(error) => {
-            record_vault_token_validation_error(&error, will_retry);
+            record_vault_token_validation_error(&error, will_retry, instrumentation);
             false
         }
     }
@@ -509,6 +524,7 @@ async fn validate_vault_token_attempt(
 
 async fn vault_token_refresh(
     vault_client_config: &ForgeVaultClientConfig,
+    instrumentation: &Instrumentation,
 ) -> Result<(ForgeVaultAuthentication, Arc<VaultClient>), eyre::ErrReport> {
     let (vault_token, vault_token_expiry_secs) = match vault_client_config.auth_type {
         ForgeVaultAuthenticationType::Root(ref root_token) => {
@@ -534,29 +550,29 @@ async fn vault_token_refresh(
                 vault_client_config,
             )?;
             let vault_client = VaultClient::new(vault_client_settings)?;
-            emit(VaultRequestAttempted {
+            instrumentation.emit(VaultRequestAttempted {
                 request_type: VaultRequestType::ServiceAccountLogin,
             });
             let time_started_vault_request = Instant::now();
             let vault_response = vaultrs::auth::kubernetes::login(
                 &vault_client,
-                "kubernetes",
+                vault_client_config.kubernetes_auth_mount.as_str(),
                 role_name.as_str(),
                 jwt.as_str(),
             )
             .await;
             let elapsed_request_duration = time_started_vault_request.elapsed().as_millis() as u64;
-            emit(VaultRequestDuration {
+            instrumentation.emit(VaultRequestDuration {
                 request_type: VaultRequestType::ServiceAccountLogin,
                 duration_ms: elapsed_request_duration,
             });
             let auth_info = vault_response
                 .inspect_err(|err| {
-                    record_vault_service_account_error(err);
+                    record_vault_service_account_error(err, instrumentation);
                 })
                 .wrap_err("failed to execute kubernetes service account login request")?;
 
-            emit(VaultRequestSucceeded {
+            instrumentation.emit(VaultRequestSucceeded {
                 request_type: VaultRequestType::ServiceAccountLogin,
             });
             // start refreshing before it expires
@@ -581,13 +597,22 @@ async fn vault_token_refresh(
 
     let kv_mount_location = vault_client_config.kv_mount_location.as_str();
     let data = HashMap::from([("timestamp_seconds", timestamp_secs.to_string())]);
-    while !validate_vault_token_attempt(&vault_client, kv_mount_location, &data, attempts > 1).await
-    {
-        attempts -= 1;
-        if attempts <= 0 {
-            break;
+    if vault_client_config.validate_token_with_kv_write {
+        while !validate_vault_token_attempt(
+            &vault_client,
+            kv_mount_location,
+            &data,
+            attempts > 1,
+            instrumentation,
+        )
+        .await
+        {
+            attempts -= 1;
+            if attempts <= 0 {
+                break;
+            }
+            sleep(Duration::from_secs(2)).await;
         }
-        sleep(Duration::from_secs(2)).await;
     }
 
     Ok((
@@ -601,8 +626,9 @@ async fn vault_token_refresh(
 async fn maybe_refresh_vault_client(
     vault_client_config: &ForgeVaultClientConfig,
     vault_auth_status: ForgeVaultAuthenticationStatus,
+    instrumentation: &Instrumentation,
 ) -> Result<(ForgeVaultAuthentication, Arc<VaultClient>), eyre::ErrReport> {
-    let refresh_fut = vault_token_refresh(vault_client_config);
+    let refresh_fut = vault_token_refresh(vault_client_config, instrumentation);
     match vault_auth_status {
         ForgeVaultAuthenticationStatus::Initialized => refresh_fut.await,
         ForgeVaultAuthenticationStatus::Authenticated(authentication, client) => {
@@ -610,7 +636,7 @@ async fn maybe_refresh_vault_client(
                 .expiry
                 .saturating_duration_since(Instant::now());
 
-            emit(VaultTokenRefreshWindowObserved {
+            instrumentation.emit(VaultTokenRefreshWindowObserved {
                 time_until_refresh: time_remaining_until_refresh,
             });
 
@@ -626,10 +652,17 @@ async fn maybe_refresh_vault_client(
 async fn vault_refresher_loop(
     mut vault_refresher_rx: Receiver<RefresherMessage>,
     vault_client_config: ForgeVaultClientConfig,
+    instrumentation: Instrumentation,
 ) {
     let mut auth_status = ForgeVaultAuthenticationStatus::Initialized;
     while let Some(message) = vault_refresher_rx.recv().await {
-        match maybe_refresh_vault_client(&vault_client_config, auth_status).await {
+        #[cfg(test)]
+        assert!(
+            !message.panic_before_refresh,
+            "injected Vault refresher panic"
+        );
+        match maybe_refresh_vault_client(&vault_client_config, auth_status, &instrumentation).await
+        {
             Ok((auth, client)) => {
                 message.response_tx.send(Ok(client.clone())).ok();
                 auth_status = ForgeVaultAuthenticationStatus::Authenticated(auth, client);
@@ -655,21 +688,44 @@ impl From<VaultClientSettingsBuilderError> for SecretsError {
 }
 
 impl ForgeVaultClient {
-    fn new(vault_client_config: ForgeVaultClientConfig) -> Self {
+    fn new(
+        vault_client_config: ForgeVaultClientConfig,
+        instrumentation: Instrumentation,
+        supervisor: Option<(&mut JoinSet<()>, CancellationToken)>,
+    ) -> eyre::Result<Self> {
         let (vault_refresher_tx, vault_refresher_rx) = tokio::sync::mpsc::channel(1);
-        let vault_client_config_clone = vault_client_config.clone();
-        tokio::spawn(async move {
-            vault_refresher_loop(vault_refresher_rx, vault_client_config_clone).await;
-        });
-        Self {
+        let refresher = vault_refresher_loop(
+            vault_refresher_rx,
+            vault_client_config.clone(),
+            instrumentation.clone(),
+        );
+        if let Some((join_set, cancel_token)) = supervisor {
+            join_set
+                .build_task()
+                .name("vault_token_refresher")
+                .spawn(async move {
+                    cancel_token.run_until_cancelled(refresher).await;
+                    // An import-only client can be dropped before API shutdown.
+                    // Normal completion must not trip the early-task-return guard.
+                    cancel_token.cancelled().await;
+                })?;
+        } else {
+            tokio::spawn(refresher);
+        }
+        Ok(Self {
+            instrumentation,
             vault_client_config,
             vault_refresher_tx,
-        }
+        })
     }
 
     async fn vault_client(&self) -> Result<Arc<VaultClient>, eyre::Report> {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let message = RefresherMessage { response_tx: tx };
+        let message = RefresherMessage {
+            response_tx: tx,
+            #[cfg(test)]
+            panic_before_refresh: false,
+        };
 
         self.vault_refresher_tx
             .send(message)
@@ -685,7 +741,11 @@ impl ForgeVaultClient {
 
 #[async_trait]
 trait VaultTask<T> {
-    async fn execute(&self, vault_client: Arc<VaultClient>) -> Result<T, SecretsError>;
+    async fn execute(
+        &self,
+        vault_client: Arc<VaultClient>,
+        instrumentation: &Instrumentation,
+    ) -> Result<T, SecretsError>;
 }
 
 struct GetCredentialsHelper<'key, 'location> {
@@ -698,8 +758,9 @@ impl VaultTask<Option<Credentials>> for GetCredentialsHelper<'_, '_> {
     async fn execute(
         &self,
         vault_client: Arc<VaultClient>,
+        instrumentation: &Instrumentation,
     ) -> Result<Option<Credentials>, SecretsError> {
-        emit(VaultRequestAttempted {
+        instrumentation.emit(VaultRequestAttempted {
             request_type: VaultRequestType::GetCredentials,
         });
 
@@ -711,20 +772,21 @@ impl VaultTask<Option<Credentials>> for GetCredentialsHelper<'_, '_> {
         )
         .await;
         let elapsed_request_duration = time_started_vault_request.elapsed().as_millis() as u64;
-        emit(VaultRequestDuration {
+        instrumentation.emit(VaultRequestDuration {
             request_type: VaultRequestType::GetCredentials,
             duration_ms: elapsed_request_duration,
         });
 
         match vault_response {
             Ok(creds) => {
-                emit(VaultRequestSucceeded {
+                instrumentation.emit(VaultRequestSucceeded {
                     request_type: VaultRequestType::GetCredentials,
                 });
                 Ok(Some(creds))
             }
             Err(ce) => {
-                let status_code = record_vault_credentials_get_error(&ce, self.key);
+                let status_code =
+                    record_vault_credentials_get_error(&ce, self.key, instrumentation);
                 match status_code {
                     Some(404) => {
                         // Not found errors are common and of no concern
@@ -743,24 +805,29 @@ impl VaultTask<Option<Credentials>> for GetCredentialsHelper<'_, '_> {
 fn record_vault_metric_only_error(
     err: &ClientError,
     request_type: VaultRequestType,
+    instrumentation: &Instrumentation,
 ) -> Option<u16> {
     let status_code = vault_client_error_status(err);
-    emit(VaultRequestFailed {
+    instrumentation.emit(VaultRequestFailed {
         request_type,
         http_response_status_code: VaultFailureStatusCode(status_code),
     });
     status_code
 }
 
-fn record_vault_token_validation_error(err: &ClientError, will_retry: bool) -> Option<u16> {
+fn record_vault_token_validation_error(
+    err: &ClientError,
+    will_retry: bool,
+    instrumentation: &Instrumentation,
+) -> Option<u16> {
     let status_code = vault_client_error_status(err);
     if will_retry {
-        emit(VaultTokenValidationRetrying {
+        instrumentation.emit(VaultTokenValidationRetrying {
             request_type: VaultRequestType::ValidateToken,
             http_response_status_code: VaultFailureStatusCode(status_code),
         });
     } else {
-        emit(VaultTokenValidationFailed {
+        instrumentation.emit(VaultTokenValidationFailed {
             request_type: VaultRequestType::ValidateToken,
             http_response_status_code: VaultFailureStatusCode(status_code),
         });
@@ -768,9 +835,13 @@ fn record_vault_token_validation_error(err: &ClientError, will_retry: bool) -> O
     status_code
 }
 
-fn record_vault_secret_path_list_error(err: &ClientError, prefix: &str) -> Option<u16> {
+fn record_vault_secret_path_list_error(
+    err: &ClientError,
+    prefix: &str,
+    instrumentation: &Instrumentation,
+) -> Option<u16> {
     let status_code = vault_client_error_status(err);
-    emit(VaultSecretPathListFailed {
+    instrumentation.emit(VaultSecretPathListFailed {
         request_type: VaultRequestType::ListSecrets,
         http_response_status_code: VaultFailureStatusCode(status_code),
         prefix: prefix.to_string(),
@@ -779,9 +850,13 @@ fn record_vault_secret_path_list_error(err: &ClientError, prefix: &str) -> Optio
     status_code
 }
 
-fn record_vault_secret_not_found(err: &ClientError, path: &str) -> Option<u16> {
+fn record_vault_secret_not_found(
+    err: &ClientError,
+    path: &str,
+    instrumentation: &Instrumentation,
+) -> Option<u16> {
     let status_code = vault_client_error_status(err);
-    emit(VaultSecretNotFound {
+    instrumentation.emit(VaultSecretNotFound {
         request_type: VaultRequestType::GetSecrets,
         http_response_status_code: VaultFailureStatusCode(status_code),
         path: path.to_string(),
@@ -789,9 +864,13 @@ fn record_vault_secret_not_found(err: &ClientError, path: &str) -> Option<u16> {
     status_code
 }
 
-fn record_vault_secret_read_error(err: &ClientError, path: &str) -> Option<u16> {
+fn record_vault_secret_read_error(
+    err: &ClientError,
+    path: &str,
+    instrumentation: &Instrumentation,
+) -> Option<u16> {
     let status_code = vault_client_error_status(err);
-    emit(VaultSecretReadFailed {
+    instrumentation.emit(VaultSecretReadFailed {
         request_type: VaultRequestType::GetSecrets,
         http_response_status_code: VaultFailureStatusCode(status_code),
         path: path.to_string(),
@@ -800,12 +879,18 @@ fn record_vault_secret_read_error(err: &ClientError, path: &str) -> Option<u16> 
     status_code
 }
 
-fn record_vault_service_account_error(err: &ClientError) -> Option<u16> {
-    record_vault_metric_only_error(err, VaultRequestType::ServiceAccountLogin)
+fn record_vault_service_account_error(
+    err: &ClientError,
+    instrumentation: &Instrumentation,
+) -> Option<u16> {
+    record_vault_metric_only_error(err, VaultRequestType::ServiceAccountLogin, instrumentation)
 }
 
-fn record_vault_certificate_error(err: &ClientError) -> Option<u16> {
-    record_vault_metric_only_error(err, VaultRequestType::GetCertificate)
+fn record_vault_certificate_error(
+    err: &ClientError,
+    instrumentation: &Instrumentation,
+) -> Option<u16> {
+    record_vault_metric_only_error(err, VaultRequestType::GetCertificate, instrumentation)
 }
 
 fn vault_client_error_status(err: &ClientError) -> Option<u16> {
@@ -818,29 +903,39 @@ fn vault_client_error_status(err: &ClientError) -> Option<u16> {
 fn record_vault_credentials_get_error(
     err: &ClientError,
     credential_key: &CredentialKey,
+    instrumentation: &Instrumentation,
 ) -> Option<u16> {
     let status_code = vault_client_error_status(err);
     let credential_key = credential_key.to_key_str().into_owned();
     if status_code == Some(404) {
-        emit(VaultCredentialsNotFound {
+        instrumentation.emit(VaultCredentialsNotFound {
             request_type: VaultRequestType::GetCredentials,
             http_response_status_code: VaultFailureStatusCode(status_code),
             credential_key,
         });
     } else {
-        emit(VaultCredentialsGetFailed {
+        instrumentation.emit(VaultCredentialsGetFailed {
             request_type: VaultRequestType::GetCredentials,
             http_response_status_code: VaultFailureStatusCode(status_code),
             credential_key,
-            error: format!("{err:?}"),
+            // Remote Vault errors can include credential or artifact text. Keep
+            // the typed status and a fixed category for every credential GET.
+            error: match err {
+                ClientError::APIError { .. } => "api_error",
+                _ => "client_error",
+            }
+            .to_string(),
         });
     }
     status_code
 }
 
-fn record_vault_credentials_set_error(err: &ClientError) -> Option<u16> {
+fn record_vault_credentials_set_error(
+    err: &ClientError,
+    instrumentation: &Instrumentation,
+) -> Option<u16> {
     let status_code = vault_client_error_status(err);
-    emit(VaultCredentialsSetFailed {
+    instrumentation.emit(VaultCredentialsSetFailed {
         request_type: VaultRequestType::SetCredentials,
         http_response_status_code: VaultFailureStatusCode(status_code),
         error: format!("{err:?}"),
@@ -848,9 +943,12 @@ fn record_vault_credentials_set_error(err: &ClientError) -> Option<u16> {
     status_code
 }
 
-fn record_vault_credentials_delete_error(err: &ClientError) -> Option<u16> {
+fn record_vault_credentials_delete_error(
+    err: &ClientError,
+    instrumentation: &Instrumentation,
+) -> Option<u16> {
     let status_code = vault_client_error_status(err);
-    emit(VaultCredentialsDeleteFailed {
+    instrumentation.emit(VaultCredentialsDeleteFailed {
         request_type: VaultRequestType::DeleteCredentials,
         http_response_status_code: VaultFailureStatusCode(status_code),
         error: format!("{err:?}"),
@@ -867,8 +965,12 @@ struct SetCredentialsHelper<'key, 'location> {
 
 #[async_trait]
 impl VaultTask<()> for SetCredentialsHelper<'_, '_> {
-    async fn execute(&self, vault_client: Arc<VaultClient>) -> Result<(), SecretsError> {
-        emit(VaultRequestAttempted {
+    async fn execute(
+        &self,
+        vault_client: Arc<VaultClient>,
+        instrumentation: &Instrumentation,
+    ) -> Result<(), SecretsError> {
+        instrumentation.emit(VaultRequestAttempted {
             request_type: VaultRequestType::SetCredentials,
         });
 
@@ -900,16 +1002,16 @@ impl VaultTask<()> for SetCredentialsHelper<'_, '_> {
         };
 
         let elapsed_request_duration = time_started_vault_request.elapsed().as_millis() as u64;
-        emit(VaultRequestDuration {
+        instrumentation.emit(VaultRequestDuration {
             request_type: VaultRequestType::SetCredentials,
             duration_ms: elapsed_request_duration,
         });
 
         let _secret_version_metadata = vault_response.inspect_err(|err| {
-            record_vault_credentials_set_error(err);
+            record_vault_credentials_set_error(err, instrumentation);
         })?;
 
-        emit(VaultRequestSucceeded {
+        instrumentation.emit(VaultRequestSucceeded {
             request_type: VaultRequestType::SetCredentials,
         });
         Ok(())
@@ -923,8 +1025,12 @@ struct DeleteCredentialsHelper<'key, 'location> {
 
 #[async_trait]
 impl VaultTask<()> for DeleteCredentialsHelper<'_, '_> {
-    async fn execute(&self, vault_client: Arc<VaultClient>) -> Result<(), SecretsError> {
-        emit(VaultRequestAttempted {
+    async fn execute(
+        &self,
+        vault_client: Arc<VaultClient>,
+        instrumentation: &Instrumentation,
+    ) -> Result<(), SecretsError> {
+        instrumentation.emit(VaultRequestAttempted {
             request_type: VaultRequestType::DeleteCredentials,
         });
 
@@ -937,16 +1043,16 @@ impl VaultTask<()> for DeleteCredentialsHelper<'_, '_> {
         .await;
 
         let elapsed_request_duration = time_started_vault_request.elapsed().as_millis() as u64;
-        emit(VaultRequestDuration {
+        instrumentation.emit(VaultRequestDuration {
             request_type: VaultRequestType::DeleteCredentials,
             duration_ms: elapsed_request_duration,
         });
 
         let _secret_version_metadata = vault_response.inspect_err(|err| {
-            record_vault_credentials_delete_error(err);
+            record_vault_credentials_delete_error(err, instrumentation);
         })?;
 
-        emit(VaultRequestSucceeded {
+        instrumentation.emit(VaultRequestSucceeded {
             request_type: VaultRequestType::DeleteCredentials,
         });
         Ok(())
@@ -965,7 +1071,9 @@ impl CredentialReader for ForgeVaultClient {
             key,
         };
         let vault_client = self.vault_client().await?;
-        get_credentials_helper.execute(vault_client).await
+        get_credentials_helper
+            .execute(vault_client, &self.instrumentation)
+            .await
     }
 }
 
@@ -991,7 +1099,9 @@ impl CredentialWriter for ForgeVaultClient {
             allow_overwrite: true,
         };
         let vault_client = self.vault_client().await?;
-        set_credentials_helper.execute(vault_client).await
+        set_credentials_helper
+            .execute(vault_client, &self.instrumentation)
+            .await
     }
 
     async fn create_credentials(
@@ -1007,7 +1117,9 @@ impl CredentialWriter for ForgeVaultClient {
             allow_overwrite: false,
         };
         let vault_client = self.vault_client().await?;
-        set_credentials_helper.execute(vault_client).await
+        set_credentials_helper
+            .execute(vault_client, &self.instrumentation)
+            .await
     }
 
     async fn delete_credentials(&self, key: &CredentialKey) -> Result<(), SecretsError> {
@@ -1017,7 +1129,9 @@ impl CredentialWriter for ForgeVaultClient {
             kv_mount_location,
         };
         let vault_client = self.vault_client().await?;
-        delete_credentials_helper.execute(vault_client).await
+        delete_credentials_helper
+            .execute(vault_client, &self.instrumentation)
+            .await
     }
 }
 
@@ -1040,8 +1154,12 @@ struct GetCertificateHelper {
 
 #[async_trait]
 impl VaultTask<Certificate> for GetCertificateHelper {
-    async fn execute(&self, vault_client: Arc<VaultClient>) -> Result<Certificate, SecretsError> {
-        emit(VaultRequestAttempted {
+    async fn execute(
+        &self,
+        vault_client: Arc<VaultClient>,
+        instrumentation: &Instrumentation,
+    ) -> Result<Certificate, SecretsError> {
+        instrumentation.emit(VaultRequestAttempted {
             request_type: VaultRequestType::GetCertificate,
         });
 
@@ -1079,16 +1197,16 @@ impl VaultTask<Certificate> for GetCertificateHelper {
         )
         .await;
         let elapsed_request_duration = time_started_vault_request.elapsed().as_millis() as u64;
-        emit(VaultRequestDuration {
+        instrumentation.emit(VaultRequestDuration {
             request_type: VaultRequestType::GetCertificate,
             duration_ms: elapsed_request_duration,
         });
 
         let generate_certificate_response = vault_response.inspect_err(|err| {
-            record_vault_certificate_error(err);
+            record_vault_certificate_error(err, instrumentation);
         })?;
 
-        emit(VaultRequestSucceeded {
+        instrumentation.emit(VaultRequestSucceeded {
             request_type: VaultRequestType::GetCertificate,
         });
 
@@ -1118,7 +1236,9 @@ impl CertificateProvider for ForgeVaultClient {
             ttl,
         };
         let vault_client = self.vault_client().await?;
-        get_certificate_helper.execute(vault_client).await
+        get_certificate_helper
+            .execute(vault_client, &self.instrumentation)
+            .await
     }
 }
 
@@ -1181,34 +1301,35 @@ async fn list_vault_path(
     mount: &str,
     prefix: &str,
     mode: EnumerationMode,
+    instrumentation: &Instrumentation,
 ) -> Result<Option<Vec<String>>, SecretsError> {
     let request_type = VaultRequestType::ListSecrets;
-    emit(VaultRequestAttempted { request_type });
+    instrumentation.emit(VaultRequestAttempted { request_type });
 
     let started = Instant::now();
     let response = kv2::list(vault_client, mount, prefix).await;
-    emit(VaultRequestDuration {
+    instrumentation.emit(VaultRequestDuration {
         request_type,
         duration_ms: started.elapsed().as_millis() as u64,
     });
 
     match response {
         Ok(entries) => {
-            emit(VaultRequestSucceeded { request_type });
+            instrumentation.emit(VaultRequestSucceeded { request_type });
             Ok(Some(entries))
         }
         Err(error) if vault_client_error_status(&error) == Some(404) => {
-            record_vault_metric_only_error(&error, request_type);
+            record_vault_metric_only_error(&error, request_type, instrumentation);
             Ok(None)
         }
         Err(error) if mode == EnumerationMode::Strict => {
-            record_vault_metric_only_error(&error, request_type);
+            record_vault_metric_only_error(&error, request_type, instrumentation);
             Err(SecretsError::GenericError(eyre!(
                 "failed to list vault path {prefix:?}: {error}"
             )))
         }
         Err(error) => {
-            record_vault_secret_path_list_error(&error, prefix);
+            record_vault_secret_path_list_error(&error, prefix, instrumentation);
             Ok(None)
         }
     }
@@ -1219,34 +1340,35 @@ async fn read_vault_secret(
     mount: &str,
     path: &str,
     mode: EnumerationMode,
+    instrumentation: &Instrumentation,
 ) -> Result<Option<Credentials>, SecretsError> {
     let request_type = VaultRequestType::GetSecrets;
-    emit(VaultRequestAttempted { request_type });
+    instrumentation.emit(VaultRequestAttempted { request_type });
 
     let started = Instant::now();
     let response = kv2::read::<Credentials>(vault_client, mount, path).await;
-    emit(VaultRequestDuration {
+    instrumentation.emit(VaultRequestDuration {
         request_type,
         duration_ms: started.elapsed().as_millis() as u64,
     });
 
     match response {
         Ok(credentials) => {
-            emit(VaultRequestSucceeded { request_type });
+            instrumentation.emit(VaultRequestSucceeded { request_type });
             Ok(Some(credentials))
         }
         Err(error) if vault_client_error_status(&error) == Some(404) => {
-            record_vault_secret_not_found(&error, path);
+            record_vault_secret_not_found(&error, path, instrumentation);
             Ok(None)
         }
         Err(error) if mode == EnumerationMode::Strict => {
-            record_vault_metric_only_error(&error, request_type);
+            record_vault_metric_only_error(&error, request_type, instrumentation);
             Err(SecretsError::GenericError(eyre!(
                 "failed to read vault secret {path:?}: {error}"
             )))
         }
         Err(error) => {
-            record_vault_secret_read_error(&error, path);
+            record_vault_secret_read_error(&error, path, instrumentation);
             Ok(None)
         }
     }
@@ -1312,7 +1434,14 @@ impl ForgeVaultClient {
         let mut excluded_path_found = false;
 
         while let Some(dir) = stack.pop() {
-            let Some(entries) = list_vault_path(vault_client.deref(), mount, &dir, mode).await?
+            let Some(entries) = list_vault_path(
+                vault_client.deref(),
+                mount,
+                &dir,
+                mode,
+                &self.instrumentation,
+            )
+            .await?
             else {
                 continue;
             };
@@ -1439,8 +1568,14 @@ impl ForgeVaultClient {
 
         let mut secrets = Vec::with_capacity(paths.len());
         for path in paths {
-            if let Some(credentials) =
-                read_vault_secret(vault_client.deref(), mount, path, mode).await?
+            if let Some(credentials) = read_vault_secret(
+                vault_client.deref(),
+                mount,
+                path,
+                mode,
+                &self.instrumentation,
+            )
+            .await?
             {
                 secrets.push((path.clone(), credentials));
             }
@@ -1463,6 +1598,8 @@ pub struct VaultConfig {
     /// When configured, this takes precedence over `VAULT_NAMESPACE` and is
     /// sent as `X-Vault-Namespace` on every Vault API request.
     pub namespace: Option<String>,
+    /// Vault Kubernetes auth mount path.
+    pub kubernetes_auth_mount: Option<String>,
     /// SPIFFE trust domain for machine PKI URI SANs. Defaults to `nico.local`.
     pub spiffe_trust_domain: Option<String>,
     /// Path prefix after the trust domain, e.g. `/forge-system/machine/`.
@@ -1520,6 +1657,12 @@ impl VaultConfig {
             .or_else(|| normalize_vault_namespace(env::var(VAULT_NAMESPACE_ENV_VAR).ok()))
     }
 
+    pub fn kubernetes_auth_mount(&self) -> String {
+        normalize_vault_mount(self.kubernetes_auth_mount.clone())
+            .or_else(|| normalize_vault_mount(env::var(VAULT_KUBERNETES_AUTH_MOUNT_ENV_VAR).ok()))
+            .unwrap_or_else(|| DEFAULT_VAULT_KUBERNETES_AUTH_MOUNT.to_string())
+    }
+
     pub fn spiffe_trust_domain(&self) -> String {
         self.spiffe_trust_domain
             .clone()
@@ -1543,7 +1686,25 @@ fn normalize_vault_namespace(namespace: Option<String>) -> Option<String> {
     })
 }
 
-pub fn create_vault_client(vault_config: &VaultConfig) -> eyre::Result<Arc<ForgeVaultClient>> {
+fn normalize_vault_mount(mount: Option<String>) -> Option<String> {
+    mount.and_then(|mount| {
+        let mount = mount.trim_matches(|c: char| c == '/' || c.is_whitespace());
+        (!mount.is_empty()).then(|| mount.to_string())
+    })
+}
+
+/// Creates a shared Vault client whose requests and token refresher use `instrumentation`.
+/// Retain the instrumentation provider until the client is dropped.
+///
+/// A supervisor reports refresher panics through its task set. Its cancellation
+/// token stops the refresher even if clients remain; normal completion after the
+/// last client is dropped waits for cancellation before returning to the task set.
+/// With `None`, the refresher remains detached and exits when its client is dropped.
+pub fn create_vault_client(
+    vault_config: &VaultConfig,
+    instrumentation: Instrumentation,
+    supervisor: Option<(&mut JoinSet<()>, CancellationToken)>,
+) -> eyre::Result<Arc<ForgeVaultClient>> {
     let configured_ca_path = vault_config
         .vault_cacert()
         .unwrap_or_else(|_| DEFAULT_VAULT_CA_PATH.to_string());
@@ -1562,15 +1723,18 @@ pub fn create_vault_client(vault_config: &VaultConfig) -> eyre::Result<Arc<Forge
         auth_type,
         vault_address: vault_config.address()?,
         kv_mount_location: vault_config.kv_mount_location()?,
+        validate_token_with_kv_write: true,
         pki_mount_location: vault_config.pki_mount_location()?,
         pki_role_name: vault_config.pki_role_name()?,
         namespace: vault_config.namespace(),
+        kubernetes_auth_mount: vault_config.kubernetes_auth_mount(),
         spiffe_trust_domain: vault_config.spiffe_trust_domain(),
         spiffe_machine_base_path: vault_config.spiffe_machine_base_path(),
         vault_root_ca_path,
     };
 
-    let forge_vault_client = ForgeVaultClient::new(vault_client_config);
+    let forge_vault_client =
+        ForgeVaultClient::new(vault_client_config, instrumentation, supervisor)?;
     Ok(Arc::new(forge_vault_client))
 }
 
@@ -1644,9 +1808,13 @@ impl std::fmt::Debug for DedicatedVaultConfig {
 /// settings, with NO environment-variable fallback for the connection fields.
 /// A missing required setting fails here, at startup, rather than silently
 /// inheriting the credential Vault's configuration.
+/// Request and refresher metrics use `instrumentation`; retain its provider.
+/// `supervisor` follows the lifecycle described by [`create_vault_client`].
 pub fn create_dedicated_vault_client(
     config: &DedicatedVaultConfig,
     spiffe: SpiffeIdentity,
+    instrumentation: Instrumentation,
+    supervisor: Option<(&mut JoinSet<()>, CancellationToken)>,
 ) -> eyre::Result<Arc<ForgeVaultClient>> {
     // Required fields are non-`Option`, but an empty string would still slip
     // through serde and build a client that fails confusingly on first use.
@@ -1691,15 +1859,21 @@ pub fn create_dedicated_vault_client(
         vault_address: config.address.clone(),
         // Certificate vending never touches the KV engine.
         kv_mount_location: String::new(),
+        validate_token_with_kv_write: false,
         pki_mount_location: config.pki_mount_location.clone(),
         pki_role_name: config.pki_role_name.clone(),
         namespace: config.namespace(),
+        kubernetes_auth_mount: DEFAULT_VAULT_KUBERNETES_AUTH_MOUNT.to_string(),
         spiffe_trust_domain: spiffe.trust_domain,
         spiffe_machine_base_path: spiffe.machine_base_path,
         vault_root_ca_path,
     };
 
-    Ok(Arc::new(ForgeVaultClient::new(vault_client_config)))
+    Ok(Arc::new(ForgeVaultClient::new(
+        vault_client_config,
+        instrumentation,
+        supervisor,
+    )?))
 }
 
 /// Build raw vaultrs client settings for a separate vault consumer (the
@@ -1745,18 +1919,81 @@ mod tests {
     use std::time::Duration;
 
     use base64::Engine;
+    use carbide_instrument::Instrumentation;
     use serde_json::json;
     use serial_test::serial;
+    use tokio::task::JoinSet;
+    use tokio::time::timeout;
+    use tokio_util::sync::CancellationToken;
     use vaultrs::client::VaultClient;
     use vaultrs::{kv2, pki};
 
     use super::{
-        DedicatedVaultConfig, ForgeVaultAuthenticationType, ForgeVaultClientConfig, PathExclusion,
-        SpiffeIdentity, VaultConfig, VaultTokenRefreshWindowObserved,
-        create_dedicated_vault_client, create_vault_client_settings, machine_spiffe_uri,
-        service_account_role_name_from_jwt, vault_path_exclusion,
+        DedicatedVaultConfig, ForgeVaultAuthenticationType, ForgeVaultClient,
+        ForgeVaultClientConfig, PathExclusion, RefresherMessage, SpiffeIdentity, VaultConfig,
+        VaultTokenRefreshWindowObserved, create_dedicated_vault_client,
+        create_vault_client_settings, machine_spiffe_uri, service_account_role_name_from_jwt,
+        vault_path_exclusion, vault_token_refresh,
     };
     use crate::credentials::CredentialPrefix;
+
+    #[tokio::test]
+    #[ignore = "requires the disposable dependency network qualification services"]
+    async fn credentials_round_trip_through_external_vault() -> eyre::Result<()> {
+        use crate::credentials::{
+            BmcCredentialType, CredentialKey, CredentialReader, CredentialWriter, Credentials,
+        };
+
+        let config = VaultConfig {
+            address: Some(std::env::var("NICO_TEST_VAULT_URL")?),
+            token: Some(std::env::var("NICO_TEST_VAULT_TOKEN")?),
+            vault_cacert: Some(std::env::var("NICO_TEST_VAULT_CA")?),
+            kv_mount_location: Some(std::env::var("NICO_TEST_VAULT_MOUNT")?),
+            pki_mount_location: Some("unused".to_string()),
+            pki_role_name: Some("unused".to_string()),
+            ..Default::default()
+        };
+        let mut join_set = JoinSet::new();
+        let cancel_token = CancellationToken::new();
+        let client = super::create_vault_client(
+            &config,
+            Instrumentation::from_meter_provider(
+                &opentelemetry::metrics::noop::NoopMeterProvider::new(),
+            ),
+            Some((&mut join_set, cancel_token.clone())),
+        )?;
+        let key = CredentialKey::BmcCredentials {
+            credential_type: BmcCredentialType::BmcRoot {
+                bmc_mac_address: mac_address::MacAddress::new([0x02, 0, 0, 0, 0x54, 0x03]),
+            },
+        };
+        let expected = Credentials::UsernamePassword {
+            username: "dependency-qualification".to_string(),
+            password: "disposable-test-value".to_string(),
+        };
+        let result = tokio::time::timeout(Duration::from_secs(15), async {
+            eyre::ensure!(
+                client.get_credentials(&key).await?.is_none(),
+                "vault credential must be absent before creation"
+            );
+            client.set_credentials(&key, &expected).await?;
+            let actual = client.get_credentials(&key).await;
+            client.delete_credentials(&key).await?;
+            eyre::ensure!(actual? == Some(expected), "vault credential did not match");
+            eyre::ensure!(
+                client.get_credentials(&key).await?.is_none(),
+                "vault credential must be absent after deletion"
+            );
+            Ok::<_, eyre::Report>(())
+        })
+        .await;
+        cancel_token.cancel();
+        while let Some(task) = join_set.join_next().await {
+            task?;
+        }
+        result??;
+        Ok(())
+    }
 
     #[test]
     fn excluded_vault_prefix_covers_the_directory_and_its_credentials() {
@@ -1858,9 +2095,11 @@ mod tests {
             auth_type: ForgeVaultAuthenticationType::Root("test-token".to_string()),
             vault_address: address,
             kv_mount_location: "secret".to_string(),
+            validate_token_with_kv_write: true,
             pki_mount_location: "pki".to_string(),
             pki_role_name: "nico".to_string(),
             namespace: namespace.map(str::to_string),
+            kubernetes_auth_mount: "kubernetes".to_string(),
             spiffe_trust_domain: "nico.local".to_string(),
             spiffe_machine_base_path: "/forge-system/machine/".to_string(),
             // The settings builder checks that a CA path is configured, but an
@@ -1918,10 +2157,14 @@ mod tests {
             .expect("build Vault client settings");
         let client = VaultClient::new(settings).expect("create Vault client");
 
-        let _ = vaultrs::auth::kubernetes::login(&client, "kubernetes", "nico", "jwt").await;
+        vaultrs::auth::kubernetes::login(&client, "kubernetes", "nico", "jwt")
+            .await
+            .ok();
         let data = HashMap::from([("key", "value")]);
-        let _ = kv2::set(&client, "secret", "machines/test", &data).await;
-        let _ = pki::cert::generate(&client, "pki", "nico", None).await;
+        kv2::set(&client, "secret", "machines/test", &data)
+            .await
+            .ok();
+        pki::cert::generate(&client, "pki", "nico", None).await.ok();
 
         let requests = requests
             .recv_timeout(Duration::from_secs(5))
@@ -1970,8 +2213,10 @@ mod tests {
             carbide_instrument::MetricKind::Gauge { unit: "s" }
         );
 
-        let metrics = MetricsCapture::start();
-        carbide_instrument::emit(VaultTokenRefreshWindowObserved {
+        let test_meter = carbide_utils::test_support::test_meter::TestMeter::default();
+        let instrumentation = Instrumentation::new(test_meter.meter());
+        let metrics = MetricsCapture::for_registry(test_meter.registry());
+        instrumentation.emit(VaultTokenRefreshWindowObserved {
             time_until_refresh: Duration::from_secs(42),
         });
         assert_eq!(
@@ -1991,7 +2236,14 @@ mod tests {
         ] {
             let mut config = dedicated_config();
             mutate(&mut config);
-            let err = match create_dedicated_vault_client(&config, test_spiffe()) {
+            let err = match create_dedicated_vault_client(
+                &config,
+                test_spiffe(),
+                carbide_instrument::Instrumentation::from_meter_provider(
+                    &opentelemetry::metrics::noop::NoopMeterProvider::new(),
+                ),
+                None,
+            ) {
                 Ok(_) => panic!("empty required field must be rejected"),
                 Err(err) => err,
             };
@@ -2074,6 +2326,181 @@ mod tests {
     }
 
     #[test]
+    #[serial]
+    fn vault_kubernetes_auth_mount_defaults_to_kubernetes() {
+        let _mount = EnvironmentVariableGuard::set("VAULT_KUBERNETES_AUTH_MOUNT", " / ");
+
+        assert_eq!(VaultConfig::default().kubernetes_auth_mount(), "kubernetes");
+    }
+
+    #[test]
+    #[serial]
+    fn vault_kubernetes_auth_mount_from_environment_with_config_precedence() {
+        let _mount =
+            EnvironmentVariableGuard::set("VAULT_KUBERNETES_AUTH_MOUNT", "/site-a/kubernetes/");
+
+        assert_eq!(
+            VaultConfig::default().kubernetes_auth_mount(),
+            "site-a/kubernetes"
+        );
+
+        let config = VaultConfig {
+            kubernetes_auth_mount: Some("site/kubernetes".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(config.kubernetes_auth_mount(), "site/kubernetes");
+    }
+
+    #[test]
+    fn vault_kubernetes_auth_mount_normalization_trims_whitespace_and_slashes_together() {
+        assert_eq!(
+            super::normalize_vault_mount(Some(" /site-a/kubernetes / ".to_string())).as_deref(),
+            Some("site-a/kubernetes")
+        );
+        assert_eq!(super::normalize_vault_mount(Some("/ /".to_string())), None);
+    }
+
+    #[tokio::test]
+    async fn service_account_login_uses_the_configured_kubernetes_auth_mount() {
+        use carbide_instrument::testing::MetricsCapture;
+
+        let mut server = mockito::Server::new_async().await;
+        let default_mount_login = server
+            .mock("POST", "/v1/auth/kubernetes/login")
+            .expect(0)
+            .create_async()
+            .await;
+        let login = server
+            .mock("POST", "/v1/auth/site-a/kubernetes/login")
+            .match_body(mockito::Matcher::PartialJson(json!({ "role": "nico-api" })))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                json!({
+                    "request_id": "login",
+                    "lease_id": "",
+                    "renewable": false,
+                    "lease_duration": 0,
+                    "data": null,
+                    "wrap_info": null,
+                    "warnings": null,
+                    "auth": {
+                        "client_token": "s.site-a",
+                        "accessor": "accessor",
+                        "policies": ["default"],
+                        "token_policies": ["default"],
+                        "metadata": { "role": "nico-api", "service_account_name": "nico-api" },
+                        "lease_duration": 3600,
+                        "renewable": true,
+                        "entity_id": "entity",
+                        "token_type": "service",
+                        "orphan": true
+                    }
+                })
+                .to_string(),
+            )
+            .expect(1)
+            .create_async()
+            .await;
+        let token_probe = server
+            .mock(
+                "POST",
+                "/v1/secret/data/machines/token_refresh/current_token",
+            )
+            .match_header("x-vault-token", "s.site-a")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                json!({
+                    "request_id": "probe",
+                    "lease_id": "",
+                    "renewable": false,
+                    "lease_duration": 0,
+                    "data": {
+                        "created_time": "2024-01-01T00:00:00Z",
+                        "deletion_time": "",
+                        "custom_metadata": null,
+                        "destroyed": false,
+                        "version": 1
+                    }
+                })
+                .to_string(),
+            )
+            .expect(1)
+            .create_async()
+            .await;
+
+        let token_file = tempfile::NamedTempFile::new().expect("create service account token");
+        std::fs::write(token_file.path(), jwt_with_account("nico-api".into()))
+            .expect("write service account token");
+        let config = ForgeVaultClientConfig {
+            auth_type: ForgeVaultAuthenticationType::ServiceAccount(token_file.path().to_owned()),
+            kubernetes_auth_mount: "site-a/kubernetes".to_string(),
+            ..vault_client_config(server.url(), None)
+        };
+
+        let test_meter = carbide_utils::test_support::test_meter::TestMeter::default();
+        let instrumentation = Instrumentation::new(test_meter.meter());
+        let metrics = MetricsCapture::for_registry(test_meter.registry());
+        vault_token_refresh(&config, &instrumentation)
+            .await
+            .expect("service account login");
+
+        login.assert_async().await;
+        token_probe.assert_async().await;
+        default_mount_login.assert_async().await;
+        assert_eq!(
+            metrics.counter_delta(
+                "carbide_api_vault_requests_succeeded_total",
+                &[("request_type", "service_account_login")]
+            ),
+            1.0
+        );
+    }
+
+    /// A certificate-only Vault policy grants no KV capability, so refreshing
+    /// the dedicated client's token must not send the KV write probe that such
+    /// a policy can only deny.
+    #[tokio::test]
+    async fn dedicated_vault_token_refresh_sends_no_kv_probe() {
+        let mut server = mockito::Server::new_async().await;
+        let any_write = server
+            .mock("POST", mockito::Matcher::Any)
+            .expect(0)
+            .create_async()
+            .await;
+
+        let instrumentation = Instrumentation::from_meter_provider(
+            &opentelemetry::metrics::noop::NoopMeterProvider::new(),
+        );
+        let client = create_dedicated_vault_client(
+            &DedicatedVaultConfig {
+                address: server.url(),
+                token: Some("s.certificates".to_string()),
+                // An HTTP address never reads the CA, but the file must exist.
+                vault_cacert: Some(format!("{}/Cargo.toml", env!("CARGO_MANIFEST_DIR"))),
+                ..dedicated_config()
+            },
+            test_spiffe(),
+            instrumentation.clone(),
+            None,
+        )
+        .expect("create dedicated Vault client");
+        // Root auth sends no login, so the probe is the only request a refresh
+        // could send, whether or not the test runs in a Kubernetes pod.
+        let config = ForgeVaultClientConfig {
+            auth_type: ForgeVaultAuthenticationType::Root("s.certificates".to_string()),
+            ..client.vault_client_config.clone()
+        };
+
+        vault_token_refresh(&config, &instrumentation)
+            .await
+            .expect("refresh the dedicated Vault token");
+
+        any_write.assert_async().await;
+    }
+
+    #[test]
     fn vault_client_settings_apply_nested_namespace() {
         let config = vault_client_config(
             "http://127.0.0.1:8200".to_string(),
@@ -2084,6 +2511,78 @@ mod tests {
             .expect("build Vault client settings");
 
         assert_eq!(settings.namespace.as_deref(), Some("admin/platform/nico"));
+    }
+
+    #[tokio::test]
+    async fn vault_refresher_panic_is_reported_to_supervisor() {
+        let mut join_set = JoinSet::new();
+        let client = ForgeVaultClient::new(
+            vault_client_config("http://127.0.0.1:8200".to_string(), None),
+            Instrumentation::from_meter_provider(
+                &opentelemetry::metrics::noop::NoopMeterProvider::new(),
+            ),
+            Some((&mut join_set, CancellationToken::new())),
+        )
+        .expect("create supervised Vault client");
+        let (response_tx, _response_rx) = tokio::sync::oneshot::channel();
+        assert!(
+            client
+                .vault_refresher_tx
+                .send(RefresherMessage {
+                    response_tx,
+                    panic_before_refresh: true,
+                })
+                .await
+                .is_ok()
+        );
+
+        let error = timeout(Duration::from_secs(5), join_set.join_next())
+            .await
+            .expect("refresher panic must reach the supervisor")
+            .expect("refresher must be registered")
+            .expect_err("injected refresher panic must fail the task");
+        assert!(error.is_panic());
+    }
+
+    #[tokio::test]
+    async fn vault_refresher_supervision_waits_for_shutdown() {
+        for (scenario, retain_client) in [
+            ("client released after import", false),
+            ("client retained through shutdown", true),
+        ] {
+            let mut join_set = JoinSet::new();
+            let cancel_token = CancellationToken::new();
+            let client = ForgeVaultClient::new(
+                vault_client_config("http://127.0.0.1:8200".to_string(), None),
+                Instrumentation::from_meter_provider(
+                    &opentelemetry::metrics::noop::NoopMeterProvider::new(),
+                ),
+                Some((&mut join_set, cancel_token.clone())),
+            )
+            .expect("create supervised Vault client");
+            let client = if retain_client {
+                Some(client)
+            } else {
+                drop(client);
+                None
+            };
+
+            assert!(
+                timeout(Duration::from_millis(100), join_set.join_next())
+                    .await
+                    .is_err(),
+                "{scenario}: refresher must not report early completion"
+            );
+            cancel_token.cancel();
+            timeout(Duration::from_secs(5), join_set.join_next())
+                .await
+                .expect("shutdown must stop the refresher")
+                .expect("refresher must be registered")
+                .expect("shutdown must complete without panicking");
+            if let Some(client) = client {
+                assert!(client.vault_refresher_tx.is_closed(), "{scenario}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -2268,7 +2767,7 @@ mod tests {
         struct FailureInput {
             request_type: VaultRequestType,
             request_type_label: &'static str,
-            status_code: u16,
+            status_code: Option<u16>,
             error: &'static str,
         }
 
@@ -2307,7 +2806,7 @@ mod tests {
             metadata_name: &str,
             message: &str,
             request_type: &str,
-            status_code: u16,
+            status_code: Option<u16>,
             credential_key: Option<String>,
             error: Option<String>,
         ) -> Vec<ObservedLog> {
@@ -2318,7 +2817,9 @@ mod tests {
                 event_name: Some(metadata_name.to_string()),
                 metric_name: Some("carbide_api_vault_requests_failed_total".to_string()),
                 request_type: Some(request_type.to_string()),
-                http_response_status_code: Some(status_code.to_string()),
+                http_response_status_code: Some(
+                    status_code.map(|code| code.to_string()).unwrap_or_default(),
+                ),
                 credential_key,
                 error,
             }]
@@ -2336,7 +2837,7 @@ mod tests {
                     input: FailureInput {
                         request_type: VaultRequestType::GetCredentials,
                         request_type_label: "get_credentials",
-                        status_code: 404,
+                        status_code: Some(404),
                         error: "credential not found",
                     },
                     expect: FailureObservation {
@@ -2347,7 +2848,7 @@ mod tests {
                             "vault_credentials_not_found",
                             "Credentials not found",
                             "get_credentials",
-                            404,
+                            Some(404),
                             Some(credential_key_string.clone()),
                             None,
                         ),
@@ -2358,8 +2859,8 @@ mod tests {
                     input: FailureInput {
                         request_type: VaultRequestType::GetCredentials,
                         request_type_label: "get_credentials",
-                        status_code: 403,
-                        error: "credential read failed",
+                        status_code: Some(403),
+                        error: "private-credential-get-marker https://private-artifact-token/firmware",
                     },
                     expect: FailureObservation {
                         status_code: Some(403),
@@ -2369,9 +2870,33 @@ mod tests {
                             "vault_credentials_get_failed",
                             "Error getting credentials",
                             "get_credentials",
-                            403,
+                            Some(403),
+                            Some(credential_key_string.clone()),
+                            Some("api_error".to_string()),
+                        ),
+                    },
+                },
+                Check {
+                    // `kv2::read` can receive a successful response whose credential
+                    // value cannot deserialize. The parser error quotes that value.
+                    scenario: "credential response parse failed without HTTP status",
+                    input: FailureInput {
+                        request_type: VaultRequestType::GetCredentials,
+                        request_type_label: "get_credentials",
+                        status_code: None,
+                        error: "private-credential-get-marker https://private-artifact-token/credential-format",
+                    },
+                    expect: FailureObservation {
+                        status_code: None,
+                        metric_delta: 1.0,
+                        logs: expected_log(
+                            tracing::Level::ERROR,
+                            "vault_credentials_get_failed",
+                            "Error getting credentials",
+                            "get_credentials",
+                            None,
                             Some(credential_key_string),
-                            Some(client_error_text(403, "credential read failed")),
+                            Some("client_error".to_string()),
                         ),
                     },
                 },
@@ -2380,7 +2905,7 @@ mod tests {
                     input: FailureInput {
                         request_type: VaultRequestType::SetCredentials,
                         request_type_label: "set_credentials",
-                        status_code: 500,
+                        status_code: Some(500),
                         error: "credential write failed",
                     },
                     expect: FailureObservation {
@@ -2391,7 +2916,7 @@ mod tests {
                             "vault_credentials_set_failed",
                             "Error setting credentials",
                             "set_credentials",
-                            500,
+                            Some(500),
                             None,
                             Some(client_error_text(500, "credential write failed")),
                         ),
@@ -2402,7 +2927,7 @@ mod tests {
                     input: FailureInput {
                         request_type: VaultRequestType::DeleteCredentials,
                         request_type_label: "delete_credentials",
-                        status_code: 503,
+                        status_code: Some(503),
                         error: "credential delete failed",
                     },
                     expect: FailureObservation {
@@ -2413,7 +2938,7 @@ mod tests {
                             "vault_credentials_delete_failed",
                             "Error deleting credentials",
                             "delete_credentials",
-                            503,
+                            Some(503),
                             None,
                             Some(client_error_text(503, "credential delete failed")),
                         ),
@@ -2424,7 +2949,7 @@ mod tests {
                     input: FailureInput {
                         request_type: VaultRequestType::ServiceAccountLogin,
                         request_type_label: "service_account_login",
-                        status_code: 401,
+                        status_code: Some(401),
                         error: "service account login failed",
                     },
                     expect: FailureObservation {
@@ -2438,7 +2963,7 @@ mod tests {
                     input: FailureInput {
                         request_type: VaultRequestType::GetCertificate,
                         request_type_label: "get_certificate",
-                        status_code: 502,
+                        status_code: Some(502),
                         error: "certificate request failed",
                     },
                     expect: FailureObservation {
@@ -2449,26 +2974,42 @@ mod tests {
                 },
             ],
             |input| {
-                let error = ClientError::APIError {
-                    code: input.status_code,
-                    errors: vec![input.error.to_string()],
+                let error = match input.status_code {
+                    Some(code) => ClientError::APIError {
+                        code,
+                        errors: vec![input.error.to_string()],
+                    },
+                    None => {
+                        let source = serde_json::from_value::<crate::credentials::Credentials>(
+                            serde_json::Value::String(input.error.to_string()),
+                        )
+                        .expect_err("an unknown credential variant must fail deserialization");
+                        assert!(source.to_string().contains(input.error));
+                        ClientError::JsonParseError { source }
+                    }
                 };
-                let metrics = MetricsCapture::start();
+                let test_meter = carbide_utils::test_support::test_meter::TestMeter::default();
+                let instrumentation = Instrumentation::new(test_meter.meter());
+                let metrics = MetricsCapture::for_registry(test_meter.registry());
                 let mut status_code = None;
                 let logs = capture_logs(|| {
                     status_code = match input.request_type {
                         VaultRequestType::ServiceAccountLogin => {
-                            record_vault_service_account_error(&error)
+                            record_vault_service_account_error(&error, &instrumentation)
                         }
-                        VaultRequestType::GetCertificate => record_vault_certificate_error(&error),
-                        VaultRequestType::GetCredentials => {
-                            record_vault_credentials_get_error(&error, &credential_key)
+                        VaultRequestType::GetCertificate => {
+                            record_vault_certificate_error(&error, &instrumentation)
                         }
+                        VaultRequestType::GetCredentials => record_vault_credentials_get_error(
+                            &error,
+                            &credential_key,
+                            &instrumentation,
+                        ),
                         VaultRequestType::SetCredentials => {
-                            record_vault_credentials_set_error(&error)
+                            record_vault_credentials_set_error(&error, &instrumentation)
                         }
                         VaultRequestType::DeleteCredentials => {
-                            record_vault_credentials_delete_error(&error)
+                            record_vault_credentials_delete_error(&error, &instrumentation)
                         }
                         VaultRequestType::ValidateToken
                         | VaultRequestType::ListSecrets
@@ -2477,7 +3018,22 @@ mod tests {
                         }
                     };
                 });
-                let status_label = input.status_code.to_string();
+                // This checks the NICo GET Event only; the pinned Vault SDK
+                // can emit its own parser diagnostic before this owner runs.
+                if matches!(input.request_type, VaultRequestType::GetCredentials)
+                    && input.status_code != Some(404)
+                {
+                    for marker in ["private-credential-get-marker", "private-artifact-token"] {
+                        assert!(
+                            logs.iter().all(|log| !format!("{log:?}").contains(marker)),
+                            "{marker}"
+                        );
+                    }
+                }
+                let status_label = input
+                    .status_code
+                    .map(|code| code.to_string())
+                    .unwrap_or_default();
 
                 FailureObservation {
                     status_code,
@@ -2758,24 +3314,34 @@ mod tests {
                     code: input.status_code,
                     errors: vec![input.error.to_string()],
                 };
-                let metrics = MetricsCapture::start();
+                let test_meter = carbide_utils::test_support::test_meter::TestMeter::default();
+                let instrumentation = Instrumentation::new(test_meter.meter());
+                let metrics = MetricsCapture::for_registry(test_meter.registry());
                 let mut status_code = None;
                 let logs = capture_logs(|| {
                     status_code = match input.kind {
                         FailureKind::TokenValidation { will_retry } => {
-                            record_vault_token_validation_error(&error, will_retry)
+                            record_vault_token_validation_error(
+                                &error,
+                                will_retry,
+                                &instrumentation,
+                            )
                         }
-                        FailureKind::SecretPathList => {
-                            record_vault_secret_path_list_error(&error, "machines/")
-                        }
+                        FailureKind::SecretPathList => record_vault_secret_path_list_error(
+                            &error,
+                            "machines/",
+                            &instrumentation,
+                        ),
                         FailureKind::SecretNotFound => {
-                            record_vault_secret_not_found(&error, "machines/node")
+                            record_vault_secret_not_found(&error, "machines/node", &instrumentation)
                         }
-                        FailureKind::SecretRead => {
-                            record_vault_secret_read_error(&error, "machines/node")
-                        }
+                        FailureKind::SecretRead => record_vault_secret_read_error(
+                            &error,
+                            "machines/node",
+                            &instrumentation,
+                        ),
                         FailureKind::MetricOnly(request_type) => {
-                            record_vault_metric_only_error(&error, request_type)
+                            record_vault_metric_only_error(&error, request_type, &instrumentation)
                         }
                     };
                 });
@@ -3094,7 +3660,9 @@ mod tests {
                     .create_async()
                     .await;
                 let client = mock_backed_vault_client(&server);
-                let metrics = MetricsCapture::start();
+                let test_meter = carbide_utils::test_support::test_meter::TestMeter::default();
+                let instrumentation = Instrumentation::new(test_meter.meter());
+                let metrics = MetricsCapture::for_registry(test_meter.registry());
 
                 let result = match input.request {
                     Request::ValidateToken { will_retry } => {
@@ -3107,6 +3675,7 @@ mod tests {
                             "secret",
                             &data,
                             will_retry,
+                            &instrumentation,
                         )
                         .await
                         {
@@ -3116,15 +3685,29 @@ mod tests {
                         }
                     }
                     Request::ListSecrets { mode } => {
-                        match list_vault_path(client.as_ref(), "secret", "machines/", mode).await {
+                        match list_vault_path(
+                            client.as_ref(),
+                            "secret",
+                            "machines/",
+                            mode,
+                            &instrumentation,
+                        )
+                        .await
+                        {
                             Ok(Some(_)) => RequestResult::Succeeded,
                             Ok(None) => RequestResult::HandledFailure,
                             Err(_) => RequestResult::ReturnedFailure,
                         }
                     }
                     Request::GetSecrets { mode } => {
-                        match read_vault_secret(client.as_ref(), "secret", "machines/node", mode)
-                            .await
+                        match read_vault_secret(
+                            client.as_ref(),
+                            "secret",
+                            "machines/node",
+                            mode,
+                            &instrumentation,
+                        )
+                        .await
                         {
                             Ok(Some(_)) => RequestResult::Succeeded,
                             Ok(None) => RequestResult::HandledFailure,
@@ -3204,8 +3787,12 @@ mod tests {
                 key: &key,
             };
 
-            let metrics = MetricsCapture::start();
-            let result = helper.execute(mock_backed_vault_client(&server)).await;
+            let test_meter = carbide_utils::test_support::test_meter::TestMeter::default();
+            let instrumentation = Instrumentation::new(test_meter.meter());
+            let metrics = MetricsCapture::for_registry(test_meter.registry());
+            let result = helper
+                .execute(mock_backed_vault_client(&server), &instrumentation)
+                .await;
 
             assert!(result.is_err(), "a 403 read must surface as an error");
             assert_eq!(
@@ -3251,8 +3838,12 @@ mod tests {
                 key: &key,
             };
 
-            let metrics = MetricsCapture::start();
-            let result = helper.execute(mock_backed_vault_client(&server)).await;
+            let test_meter = carbide_utils::test_support::test_meter::TestMeter::default();
+            let instrumentation = Instrumentation::new(test_meter.meter());
+            let metrics = MetricsCapture::for_registry(test_meter.registry());
+            let result = helper
+                .execute(mock_backed_vault_client(&server), &instrumentation)
+                .await;
 
             assert!(
                 matches!(&result, Ok(Some(_))),

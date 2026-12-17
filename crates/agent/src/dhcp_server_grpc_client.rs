@@ -31,9 +31,9 @@ use carbide_rpc_utils::dhcp::{
     DhcpConfig as ModelDhcpConfig, HostConfig as ModelHostConfig,
     InterfaceInfo as ModelInterfaceInfo, InterfaceInfoV6 as ModelInterfaceInfoV6,
     ServiceConfig as ModelServiceConfig,
-    ServiceInterfaceReservations as ModelServiceInterfaceReservations,
-    ServiceLink as ModelServiceLink, ServiceLinkV4 as ModelServiceLinkV4,
-    ServiceLinkV6 as ModelServiceLinkV6, ServiceReservation as ModelServiceReservation,
+    ServiceDhcpInterfaceReservations as ModelServiceDhcpInterfaceReservations,
+    ServiceDhcpReservation as ModelServiceDhcpReservation, ServiceLink as ModelServiceLink,
+    ServiceLinkV4 as ModelServiceLinkV4, ServiceLinkV6 as ModelServiceLinkV6,
 };
 use carbide_uuid::machine::MachineInterfaceId;
 #[cfg(test)]
@@ -58,6 +58,7 @@ impl From<ModelDhcpConfig> for proto::DhcpConfig {
                 .map(|ip| ip.to_string())
                 .collect(),
             carbide_api_url: c.carbide_api_url,
+            nico_pxe_service_url: c.nico_pxe_service_url,
             carbide_ntpservers: c
                 .carbide_ntpservers
                 .iter()
@@ -110,6 +111,10 @@ impl From<ModelInterfaceInfo> for proto::InterfaceInfo {
             prefix: i.prefix,
             fqdn: i.fqdn,
             booturl: i.booturl,
+            booturl_v4: i.booturl_v4,
+            booturl_v6: i.booturl_v6,
+            dns_servers_v4: i.dns_servers_v4,
+            dns_servers_v6: i.dns_servers_v6,
             mtu: i.mtu,
             ipv6: i.ipv6.map(Into::into),
         }
@@ -149,8 +154,8 @@ impl From<ModelServiceLinkV6> for proto::ServiceLinkV6 {
     }
 }
 
-impl From<ModelServiceReservation> for proto::ServiceReservation {
-    fn from(reservation: ModelServiceReservation) -> Self {
+impl From<ModelServiceDhcpReservation> for proto::ServiceReservation {
+    fn from(reservation: ModelServiceDhcpReservation) -> Self {
         let link = match reservation.link {
             ModelServiceLink::Ipv4(link) => proto::service_reservation::Link::Ipv4(link.into()),
             ModelServiceLink::Ipv6(link) => proto::service_reservation::Link::Ipv6(link.into()),
@@ -165,8 +170,8 @@ impl From<ModelServiceReservation> for proto::ServiceReservation {
     }
 }
 
-impl From<ModelServiceInterfaceReservations> for proto::ServiceInterfaceReservations {
-    fn from(group: ModelServiceInterfaceReservations) -> Self {
+impl From<ModelServiceDhcpInterfaceReservations> for proto::ServiceInterfaceReservations {
+    fn from(group: ModelServiceDhcpInterfaceReservations) -> Self {
         Self {
             receiving_interface: group.receiving_interface,
             reservations: group.reservations.into_iter().map(Into::into).collect(),
@@ -402,7 +407,7 @@ mod tests {
                     .expect("DHCP control task must not panic")
                     .expect_err("pending response headers must time out");
                 server.abort();
-                let _ = server.await;
+                server.await.ok();
                 Ok::<_, ()>(format!("{error:#}"))
             },
         )
@@ -493,6 +498,23 @@ mod tests {
     }
 
     #[test]
+    fn nico_pxe_service_url_in_control_request() {
+        value_scenarios!(run = |url: Option<&str>| {
+                proto::DhcpConfig::from(ModelDhcpConfig {
+                    nico_pxe_service_url: url.map(str::to_string),
+                    ..Default::default()
+                }).nico_pxe_service_url
+            };
+            "optional PXE service URL" {
+                None => None,
+                Some("") => Some(String::new()),
+                Some("http://PXE.example:8080/path%2F/")
+                    => Some("http://PXE.example:8080/path%2F/".to_string()),
+            }
+        );
+    }
+
+    #[test]
     fn provisioning_ipv6_preserves_presence_in_control_request() {
         value_scenarios!(run = |address: Option<Ipv6Addr>| {
                 proto::DhcpConfig::from(ModelDhcpConfig {
@@ -552,22 +574,22 @@ mod tests {
     }
 
     /// Verifies the agent's outbound control conversion preserves empty listeners and every
-    /// `ServiceReservation` field because the server cannot reconstruct them from host
+    /// `ServiceDhcpReservation` field because the server cannot reconstruct them from host
     /// configuration.
     #[test]
     fn service_reservations_survive_control_transport() {
         let service_config = ModelServiceConfig::try_new(vec![
             // Keep the first listener empty because its presence prevents host fallback after detach.
-            ModelServiceInterfaceReservations {
+            ModelServiceDhcpInterfaceReservations {
                 receiving_interface: "d_iface_svc_1".to_string(),
                 reservations: vec![],
             },
             // Populate the second listener with both families to exercise the complete wire union.
-            ModelServiceInterfaceReservations {
+            ModelServiceDhcpInterfaceReservations {
                 receiving_interface: "d_iface_svc_2".to_string(),
                 reservations: vec![
                     // The IPv4 binding drives the DHCP response fields used by service clients.
-                    ModelServiceReservation {
+                    ModelServiceDhcpReservation {
                         attachment_id: "11111111-1111-1111-1111-111111111111"
                             .parse()
                             .expect("IPv4 attachment UUID"),
@@ -583,7 +605,7 @@ mod tests {
                         }),
                     },
                     // Add an IPv6 binding to exercise transport of the independent fixed-link variant.
-                    ModelServiceReservation {
+                    ModelServiceDhcpReservation {
                         attachment_id: "33333333-3333-3333-3333-333333333333"
                             .parse()
                             .expect("IPv6 attachment UUID"),

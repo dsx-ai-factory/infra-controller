@@ -23,12 +23,15 @@
 use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
 
+use bmc_platform::{PowerState, ResetType};
 use carbide_dpf::{
     DpfError, DpuDeploymentType, DpuFailureObservation, DpuPhase, DpuPhaseObservation,
     dpu_node_cr_name,
 };
+use carbide_redfish::state_handler::state_handler_platform_error as platform_error;
 use carbide_uuid::machine::{DpuMachineId, MachineId, MachineIdSubtypeTrait};
-use libredfish::SystemPowerControl;
+use db::TransactionVending as _;
+use itertools::Itertools;
 use model::expected_machine::ExpectedMachine;
 use model::machine::{
     DpfState, DpuInitState, DpuMachine, DpuReprovisionStates, FailureCause, FailureDetails,
@@ -39,14 +42,15 @@ use state_controller::state_handler::{
     ExternalServiceError, StateHandlerContext, StateHandlerError, StateHandlerOutcome,
 };
 
+use super::handler_host_power_control;
 use super::helpers::{DpuInitStateHelper, ManagedHostStateHelper, ReprovisionStateHelper};
-use super::{handler_host_power_control, host_power_state};
 use crate::context::MachineStateHandlerContextObjects;
 use crate::dpf::DpfOperations;
 use crate::dpf::deployment::{
     DEPLOYMENT_MIGRATION_SOURCE, DEPLOYMENT_MIGRATION_TARGET, consistent_deployment_type,
     deployment_types_for_host,
 };
+use crate::redfish::power_state;
 
 /// Keep suppression and the controller transition in the same transaction, including
 /// exits through reset, restart, and failure handling outside the DPF handlers.
@@ -432,6 +436,7 @@ async fn create_and_register_dpudevices_and_dpunode(
     let node_info = carbide_dpf::DpuNodeInfo {
         node_id: dpf_id(&state.host_snapshot)?,
         host_bmc_ip: bmc_ip(&state.host_snapshot)?,
+        host_machine_id: state.host_snapshot.id.to_string(),
         device_ids,
         deployment_type,
     };
@@ -573,6 +578,22 @@ fn dpf_deployment_migration_failed(
     ))
 }
 
+/// Replaces a predicted host ID label on the host's DPUNode with the stable ID
+/// committed by discovery. A missing DPUNode has nothing to label.
+pub(super) async fn set_dpu_node_host_machine_id(
+    state: &ManagedHostStateSnapshot,
+    dpf_sdk: &dyn DpfOperations,
+) -> Result<(), StateHandlerError> {
+    let node_name = dpu_node_cr_name(&dpf_id(&state.host_snapshot)?);
+    match dpf_sdk
+        .set_dpu_node_host_machine_id(&node_name, &state.host_snapshot.id.to_string())
+        .await
+    {
+        Err(error) if !error.is_not_found() => Err(dpf_error(error)),
+        _ => Ok(()),
+    }
+}
+
 /// Handle DpfState::Provisioning: register all DPU devices and the node, then
 /// transition all DPUs to WaitingForReady.
 async fn handle_dpf_provisioning(
@@ -635,17 +656,14 @@ async fn handle_dpf_handle_reboot(
         ));
     }
 
-    let power_state = {
-        let redfish_client = ctx
-            .services
-            .create_redfish_client_from_machine(&state.host_snapshot)
-            .await?;
-        host_power_state(redfish_client.as_ref()).await?
-    };
+    let bmc = ctx.services.connect_bmc(&state.host_snapshot).await?;
+    let power_state = power_state(&bmc)
+        .await
+        .map_err(|e| platform_error("get_power_state", e))?;
 
     match op {
         PerformPowerOperation::Off => {
-            if power_state == libredfish::PowerState::Off {
+            if power_state == Some(PowerState::Off) {
                 let next = transition_all_dpus_to_dpf_state(
                     DpfState::HandleReboot {
                         op: PerformPowerOperation::On,
@@ -660,7 +678,7 @@ async fn handle_dpf_handle_reboot(
                     retry_count,
                     "Host did not power off; retrying ForceOff"
                 );
-                handler_host_power_control(state, ctx, SystemPowerControl::ForceOff).await?;
+                handler_host_power_control(state, ctx, ResetType::ForceOff).await?;
                 let next = transition_all_dpus_to_dpf_state(
                     DpfState::HandleReboot {
                         op: PerformPowerOperation::Off,
@@ -681,7 +699,7 @@ async fn handle_dpf_handle_reboot(
             }
         }
         PerformPowerOperation::On => {
-            if power_state == libredfish::PowerState::On {
+            if power_state == Some(PowerState::On) {
                 dpf_sdk
                     .reboot_complete(node_name)
                     .await
@@ -701,7 +719,7 @@ async fn handle_dpf_handle_reboot(
                         "Host did not power on; retrying On"
                     );
                 }
-                handler_host_power_control(state, ctx, SystemPowerControl::On).await?;
+                handler_host_power_control(state, ctx, ResetType::On).await?;
                 let next = transition_all_dpus_to_dpf_state(
                     DpfState::HandleReboot {
                         op: PerformPowerOperation::On,
@@ -737,6 +755,22 @@ async fn handle_dpf_waiting_for_ready(
     let dpu_machine_id = dpu_snapshot.id;
     let node_name = dpu_node_cr_name(&dpf_id(&state.host_snapshot)?);
     let dpu_device_name = dpf_id(dpu_snapshot)?;
+    // Reprovisioning advances one DPU at a time. Return Wait so the host loop
+    // can delete the peer's old CR before checking deployment conformance.
+    if deployment_type == DEPLOYMENT_MIGRATION_TARGET
+        && state.dpu_snapshots.iter().any(|dpu| {
+            matches!(
+                state.managed_state.as_reprovision_state(&dpu.id),
+                Some(ReprovisionState::DpfStates {
+                    substate: DpfState::Reprovisioning,
+                })
+            )
+        })
+    {
+        return Ok(StateHandlerOutcome::wait(
+            "Waiting for reprovisioning to start on every requested DPU".to_string(),
+        ));
+    }
     // During a deployment migration the source and target DPUSet reuse the
     // deterministic DPU name. Read ownership, phase, and Ready conformance from
     // one observation scoped to the target so an old source DPU cannot release
@@ -837,37 +871,21 @@ async fn handle_dpf_waiting_for_ready(
         }
     }
 
-    dpf_sdk
-        .release_maintenance_hold(&node_name)
-        .await
-        .map_err(dpf_error)?;
-
-    // The watcher records a pending service sync for any DPU it sees in the
-    // NodeEffect phase, because the phase does not say why the DPU is parked --
-    // a provisioning pass produces one just as a DPUService change does. This
-    // release satisfies whichever it was, so retire the marker here rather than
-    // leave the Ready handler to rediscover it and call Kubernetes for work that
-    // has already happened.
-    //
-    // Bookkeeping only: a failure here costs a redundant check later, so it must
-    // not fail provisioning.
-    if let Err(error) =
-        super::dpu_action_handler::complete_pending_sync(ctx, &state.host_snapshot).await
-    {
-        tracing::warn!(
-            machine_id = %state.host_snapshot.id,
-            node = %node_name,
-            %error,
-            "Could not retire the host's pending DPU service sync after releasing its hold"
-        );
-    }
+    crate::dpu_service_sync::release_provisioning_hold(
+        dpf_sdk,
+        &ctx.services.db_pool,
+        &state.host_snapshot.id,
+        &node_name,
+    )
+    .await
+    .map_err(dpf_error)?;
 
     if dpf_sdk
         .is_reboot_required(&node_name)
         .await
         .map_err(dpf_error)?
     {
-        handler_host_power_control(state, ctx, SystemPowerControl::ForceOff).await?;
+        handler_host_power_control(state, ctx, ResetType::ForceOff).await?;
         let next = transition_all_dpus_to_dpf_state(
             DpfState::HandleReboot {
                 op: PerformPowerOperation::Off,
@@ -880,12 +898,22 @@ async fn handle_dpf_waiting_for_ready(
 
     // wait for dpf to report that the dpu is ready
     if current_phase != DpuPhase::Ready {
+        // The reason is what an operator sees for the host, so it names the DPU and says what DPF
+        // last reported about it.
+        let waiting = format!("Waiting for DPU {dpu_machine_id} to reach Ready phase");
+        let wait_reason = match &observation.latest_condition {
+            Some(condition) => format!(
+                "{waiting}; latest DPF condition {}={}, reason {}, message {:?}",
+                condition.type_, condition.status, condition.reason, condition.message
+            ),
+            None => waiting,
+        };
         return update_phase_detail_or_wait(
             state,
             &dpu_machine_id,
             waiting_phase_detail,
             &current_phase,
-            "Waiting for DPU to reach Ready phase",
+            &wait_reason,
         );
     }
 
@@ -1058,7 +1086,12 @@ async fn handle_dpf_reprovisioning(
         )?;
 
         let outcome = StateHandlerOutcome::transition(next);
-        let mut txn = ctx.services.db_pool.begin().await?;
+        let mut txn = ctx
+            .services
+            .db_pool
+            .txn_begin()
+            .await
+            .map_err(StateHandlerError::from_transaction)?;
         db::machine::mark_machine_ingestion_done_with_dpf(&mut txn, &state.host_snapshot.id)
             .await?;
         return Ok(outcome.with_txn(txn));
@@ -1112,9 +1145,9 @@ pub(super) async fn handle_dpf_state(
                 .dpu_snapshots
                 .iter()
                 .zip(&deployment_types)
-                .map(|(dpu, deployment_type)| format!("{}={deployment_type:?}", dpu.id))
-                .collect::<Vec<_>>()
-                .join(", ");
+                .format_with(", ", |(dpu, deployment_type), f| {
+                    f(&format_args!("{}={deployment_type:?}", dpu.id))
+                });
             let error = format!("{error}: {selections}");
 
             return Ok(dpf_deployment_selection_failed(state, error.as_str()));

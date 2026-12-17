@@ -20,6 +20,7 @@ use std::iter;
 use std::net::IpAddr;
 use std::str::FromStr;
 
+use carbide_network::BaseMac;
 use carbide_uuid::machine::DpuMachineId;
 use itertools::Itertools;
 use mac_address::MacAddress;
@@ -164,10 +165,11 @@ impl From<&ManagedHostConfig> for HardwareInfo {
                 HardwareInfoTemplate::Default => X86_INFO_JSON,
                 HardwareInfoTemplate::Custom(data) => data,
             })
-            .unwrap();
+            .expect("host fixture must be valid HardwareInfo JSON");
         info.tpm_ek_certificate = Some(config.tpm_ek_cert.clone());
-        info.dmi_data.as_mut().unwrap().product_serial = config.serial.clone();
-        info.dmi_data.as_mut().unwrap().chassis_serial = config.serial.clone();
+        let dmi = info.dmi_data.as_mut().expect("host fixture needs dmi_data");
+        dmi.product_serial = config.serial.clone();
+        dmi.chassis_serial = config.serial.clone();
         info.network_interfaces = config
             .dpus
             .iter()
@@ -180,6 +182,7 @@ impl From<&ManagedHostConfig> for HardwareInfo {
                     numa_node: 1,
                     description: None,
                     slot: None,
+                    device_id: None,
                 }),
             })
             .chain(config.non_dpu_macs.iter().map(|m| NetworkInterface {
@@ -277,7 +280,7 @@ impl From<ManagedHostConfig> for EndpointExplorationReport {
                             UefiDevicePath::from_str(&format!(
                                 "PciRoot(0x8)/Pci(0x2,0xa)/Pci(0x0,0x{:x})/MAC({},0x1)",
                                 index + 1,
-                                dpu.host_mac_address.to_string().replace(':', ""),
+                                BaseMac::from(dpu.host_mac_address),
                             ))
                             .unwrap(),
                         ),
@@ -305,6 +308,8 @@ impl From<ManagedHostConfig> for EndpointExplorationReport {
                     link_status: None,
                     uefi_device_path: None,
                 }],
+                firmware_version: None,
+                model: None,
             }],
             systems: vec![ComputerSystem {
                 id: "System.Embedded.1".to_string(),
@@ -320,7 +325,9 @@ impl From<ManagedHostConfig> for EndpointExplorationReport {
                 boot_order: None,
                 bios_version: None,
                 serial_console_ssh_port: None,
+                serial_console_ipmi_port: None,
                 processors: None,
+                part_number: None,
             }],
             chassis: vec![Chassis {
                 id: "System.Embedded.1".to_string(),
@@ -328,6 +335,8 @@ impl From<ManagedHostConfig> for EndpointExplorationReport {
                 model: Some("PowerEdge R750".to_string()),
                 part_number: Some("SB27A42862".to_string()),
                 serial_number: Some(value.serial),
+                sku: None,
+                assemblies: Vec::new(),
                 network_adapters,
                 compute_tray_index: None,
                 physical_slot_number: None,
@@ -361,7 +370,6 @@ impl From<ManagedHostConfig> for EndpointExplorationReport {
             lockdown_status: None,
             power_shelf_id: None,
             switch_id: None,
-            remediation_error: None,
             ..Default::default()
         }
     }

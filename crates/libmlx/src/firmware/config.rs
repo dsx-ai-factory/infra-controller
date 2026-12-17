@@ -29,6 +29,10 @@ use std::time::Duration;
 
 use carbide_libmlx_model::device::identity::MlxDeviceSelector;
 pub use carbide_libmlx_model::firmware::FirmwareSpec;
+use carbide_libmlx_model::firmware::{
+    DEFAULT_POST_RESET_VERIFY_RETRY_INTERVAL_SECONDS, DEFAULT_POST_RESET_VERIFY_TIMEOUT_SECONDS,
+    FirmwareDeliveryMode,
+};
 use rpc::protos::mlx_device::{
     FirmwareArtifactDigests as FirmwareArtifactDigestsPb,
     FirmwareFlasherProfile as FirmwareFlasherProfilePb, FlashOptions as FlashOptionsPb,
@@ -99,6 +103,9 @@ impl From<FirmwareArtifactDigests> for FirmwareArtifactDigestsPb {
 pub struct FirmwareUpdateContext {
     /// Whole-workflow phase ID containing 1-256 printable nonspace ASCII bytes.
     pub phase_id: String,
+    /// Frozen download route. Omitted Direct preserves existing journal fingerprints.
+    #[serde(default, skip_serializing_if = "FirmwareDeliveryMode::is_direct")]
+    pub delivery_mode: FirmwareDeliveryMode,
     /// Expected image and optional configuration bytes, checked before mutation.
     pub expected_digests: FirmwareArtifactDigests,
     /// Optional reported base MAC or GUID checked against the live device before
@@ -362,7 +369,7 @@ fn normalize_submission_source(
         };
         *source = format!("ssh://{}@{host}:{}", ssh.username, ssh.remote_path);
         if credentials.is_none() {
-            // Match forge_ssh's default authentication, not an agent fallback.
+            // Match carbide_ssh's default authentication, not an agent fallback.
             let home = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
             let key = Path::new(&home).join(".ssh/id_rsa");
             *credentials = Some(Credentials::ssh_key(key.to_string_lossy()));
@@ -403,8 +410,6 @@ fn default_reset_level() -> u8 {
     DEFAULT_RESET_LEVEL
 }
 
-const DEFAULT_POST_RESET_VERIFY_RETRY_INTERVAL_SECONDS: u32 = 10;
-const DEFAULT_POST_RESET_VERIFY_TIMEOUT_SECONDS: u32 = 30 * 60;
 const MAX_POST_RESET_VERIFICATION_SECONDS: u32 = 30 * 60;
 
 /// `FlashOptions` selects post-burn phases and verification timing for `apply`.
@@ -803,6 +808,7 @@ mod tests {
             let mut profile = profile.clone();
             profile.flash_spec.device_conf_url = source.map(str::to_owned);
             let context = FirmwareUpdateContext {
+                delivery_mode: Default::default(),
                 phase_id: "dispatch-1".into(),
                 expected_digests: FirmwareArtifactDigests {
                     image_sha256: [0; 32],
@@ -828,6 +834,7 @@ mod tests {
         )
         .unwrap();
         let context = FirmwareUpdateContext {
+            delivery_mode: Default::default(),
             phase_id: "dispatch-1".into(),
             expected_digests: FirmwareArtifactDigests {
                 image_sha256: [0; 32],
@@ -862,6 +869,7 @@ mod tests {
         )
         .unwrap();
         let context = FirmwareUpdateContext {
+            delivery_mode: Default::default(),
             phase_id: "dispatch-1".into(),
             expected_digests: FirmwareArtifactDigests {
                 image_sha256: [0; 32],

@@ -17,20 +17,17 @@
 
 use carbide_api_core::bootstrap::ApiMetricsEmitter;
 use carbide_metrics_utils::OtelView;
+use metrics_endpoint::{HealthController, MetricsSetup};
 use opentelemetry::metrics::{Meter, MeterProvider};
-use opentelemetry_sdk::metrics::SdkMeterProvider;
 use opentelemetry_semantic_conventions as semcov;
 use spancounter::SpanCountReader;
 
-#[derive(Debug, Clone)]
-pub(crate) struct Metrics {
-    pub registry: prometheus::Registry,
-    pub meter: Meter,
-    // Need to retain this, if it's dropped, metrics are not held
-    pub _meter_provider: SdkMeterProvider,
-}
-
-pub(crate) fn setup_metrics(spancount_reader: Option<SpanCountReader>) -> eyre::Result<Metrics> {
+/// Creates the API's meter provider, Prometheus registry, and aggregation views.
+///
+/// Does not install the provider globally. The caller selects the global provider
+/// before recording compatibility metrics and passes this setup to [`crate::run`]
+/// so its recording destination and metrics endpoint use the same provider.
+pub fn setup_metrics() -> eyre::Result<MetricsSetup> {
     // Histograms without a matching view use OpenTelemetry's default boundaries.
     // Unit-specific and count-oriented histograms register explicit views below.
     // See https://github.com/open-telemetry/opentelemetry-rust/blob/495330f63576cfaec2d48946928f3dc3332ba058/opentelemetry-sdk/src/metrics/reader.rs#L155-L158
@@ -54,6 +51,7 @@ pub(crate) fn setup_metrics(spancount_reader: Option<SpanCountReader>) -> eyre::
         .with_view(admission_duration_histogram_view()?)
         .with_view(time_in_state_histogram_view()?)
         .with_view(handler_latency_histogram_view()?)
+        .with_view(grpc_server_duration_histogram_view()?)
         .with_view(retry_histogram_view("*_attempts_*")?)
         .with_view(retry_histogram_view("*_retries_*")?)
         .with_view(ApiMetricsEmitter::machine_reboot_duration_view()?)
@@ -67,21 +65,36 @@ pub(crate) fn setup_metrics(spancount_reader: Option<SpanCountReader>) -> eyre::
             "carbide_endpoint_exploration_step_latency",
         )?)
         .build();
-    // After this call `global::meter()` will be available
-    opentelemetry::global::set_meter_provider(meter_provider.clone());
     let meter = meter_provider.meter("carbide-api");
 
-    register_spancount_gauge(&meter, spancount_reader);
-    register_tokio_runtime_metrics(&meter, tokio::runtime::Handle::current());
     // Counts are process-global, so this also exposes an embedding host's layer.
     carbide_instrument::log_events::register(&meter);
-    forge_http_connector::connector::register_global_metrics(&meter);
+    carbide_http_connector::connector::register_global_metrics(&meter);
 
-    Ok(Metrics {
+    Ok(MetricsSetup {
+        instrumentation: carbide_instrument::Instrumentation::from_meter_provider(&meter_provider),
         registry,
         meter,
-        _meter_provider: meter_provider,
+        meter_provider,
+        health_controller: HealthController::new(),
     })
+}
+
+pub(super) fn register_runtime_metrics(meter: &Meter, spancount_reader: Option<SpanCountReader>) {
+    register_spancount_gauge(meter, spancount_reader);
+    register_tokio_runtime_metrics(meter, tokio::runtime::Handle::current());
+}
+
+/// Exports `carbide_api_ready` from the same controller `/ready` reads, so the gauge
+/// that alerts and dashboards use cannot disagree with what Kubernetes sees.
+pub(super) fn register_api_ready_gauge(meter: &Meter, health_controller: HealthController) {
+    meter
+        .u64_observable_gauge("carbide_api_ready")
+        .with_description("Whether the NICo API is ready to serve requests; mirrors /ready")
+        .with_callback(move |observer| {
+            observer.observe(u64::from(health_controller.is_ready()), &[]);
+        })
+        .build();
 }
 
 fn admission_duration_histogram_view() -> carbide_metrics_utils::Result<OtelView> {
@@ -101,7 +114,7 @@ fn admission_duration_histogram_view() -> carbide_metrics_utils::Result<OtelView
 /// Configures a View for the state controllers' `*_time_in_state` histograms, which
 /// record seconds. Objects can wait hours or days in one state, beyond the last default
 /// boundary of 10000. The default boundaries are kept so existing `le` series remain,
-/// with larger ones appended up to 7 days.
+/// with larger ones appended up to 90 days.
 fn time_in_state_histogram_view() -> carbide_metrics_utils::Result<OtelView> {
     carbide_metrics_utils::new_view(
         "carbide_*_time_in_state",
@@ -109,12 +122,20 @@ fn time_in_state_histogram_view() -> carbide_metrics_utils::Result<OtelView> {
         opentelemetry_sdk::metrics::Aggregation::ExplicitBucketHistogram {
             boundaries: vec![
                 0.0, 5.0, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0, 500.0, 750.0, 1000.0, 2500.0,
-                5000.0, 7500.0, 10000.0, 14400.0, 28800.0, 86400.0, 259200.0, 604800.0,
+                5000.0, 7500.0, 10000.0, 14400.0, 28800.0, 86400.0, 259200.0, 604800.0, 1209600.0,
+                2592000.0, 7776000.0,
             ],
             record_min_max: true,
         },
     )
 }
+
+/// OpenTelemetry's default millisecond boundaries, kept so existing `le` series remain,
+/// extended to five minutes.
+const FIVE_MINUTE_LATENCY_BOUNDARIES_MS: [f64; 21] = [
+    0.0, 5.0, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0, 500.0, 750.0, 1000.0, 2500.0, 5000.0, 7500.0,
+    10000.0, 15000.0, 30000.0, 60000.0, 120000.0, 180000.0, 300000.0,
+];
 
 /// Keeps existing millisecond buckets and resolves handlers through the default
 /// three-minute handling budget, with headroom up to five minutes.
@@ -123,10 +144,19 @@ fn handler_latency_histogram_view() -> carbide_metrics_utils::Result<OtelView> {
         "carbide_*_handler_latency_in_state",
         Some(opentelemetry_sdk::metrics::InstrumentKind::Histogram),
         opentelemetry_sdk::metrics::Aggregation::ExplicitBucketHistogram {
-            boundaries: vec![
-                0.0, 5.0, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0, 500.0, 750.0, 1000.0, 2500.0,
-                5000.0, 7500.0, 10000.0, 15000.0, 30000.0, 60000.0, 120000.0, 180000.0, 300000.0,
-            ],
+            boundaries: FIVE_MINUTE_LATENCY_BOUNDARIES_MS.to_vec(),
+            record_min_max: true,
+        },
+    )
+}
+
+/// Resolves gRPC requests through admission's default five-minute execution limit.
+fn grpc_server_duration_histogram_view() -> carbide_metrics_utils::Result<OtelView> {
+    carbide_metrics_utils::new_view(
+        "carbide-api.grpc.server.duration",
+        Some(opentelemetry_sdk::metrics::InstrumentKind::Histogram),
+        opentelemetry_sdk::metrics::Aggregation::ExplicitBucketHistogram {
+            boundaries: FIVE_MINUTE_LATENCY_BOUNDARIES_MS.to_vec(),
             record_min_max: true,
         },
     )
@@ -201,6 +231,24 @@ mod tests {
     use prometheus::{Encoder, TextEncoder};
 
     use super::*;
+
+    /// The gauge follows the controller `/ready` reads, in both directions.
+    #[test]
+    fn api_ready_gauge_follows_health_controller() {
+        let test_meter = TestMeter::default();
+        let health_controller = HealthController::new();
+        health_controller.set_ready(false);
+        register_api_ready_gauge(&test_meter.meter(), health_controller.clone());
+
+        for (ready, expected) in [(false, "0"), (true, "1"), (false, "0")] {
+            health_controller.set_ready(ready);
+            assert_eq!(
+                test_meter.formatted_metric("carbide_api_ready").as_deref(),
+                Some(expected),
+                "ready={ready}"
+            );
+        }
+    }
 
     /// The worker count and one busy-time series per worker are exported.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -306,7 +354,7 @@ mod tests {
     /// Exercise production view registration and Prometheus export for slow steps.
     #[tokio::test]
     async fn endpoint_exploration_step_latency_uses_extended_buckets() {
-        let metrics = setup_metrics(None).unwrap();
+        let metrics = setup_metrics().unwrap();
         metrics
             .meter
             .f64_histogram("carbide_endpoint_exploration_step_latency")
@@ -534,16 +582,30 @@ mod tests {
             [
                 Check {
                     scenario: "handler latency covers slow calls and the handling budget",
-                    input: "carbide_power_shelves_handler_latency_in_state",
+                    input: (
+                        "carbide_power_shelves_handler_latency_in_state",
+                        "carbide_power_shelves_handler_latency_in_state_milliseconds",
+                    ),
+                    expect: handler_buckets.clone(),
+                },
+                Check {
+                    scenario: "gRPC server duration covers the admission execution limit",
+                    input: (
+                        "carbide-api.grpc.server.duration",
+                        "carbide_api_grpc_server_duration_milliseconds",
+                    ),
                     expect: handler_buckets,
                 },
                 Check {
                     scenario: "unrelated controller latency keeps default buckets",
-                    input: "carbide_power_shelves_iteration_latency",
+                    input: (
+                        "carbide_power_shelves_iteration_latency",
+                        "carbide_power_shelves_iteration_latency_milliseconds",
+                    ),
                     expect: default_buckets,
                 },
             ],
-            |name| {
+            |(name, exported_name)| {
                 let registry = prometheus::Registry::new();
                 let exporter = opentelemetry_prometheus::exporter()
                     .with_registry(registry.clone())
@@ -554,6 +616,7 @@ mod tests {
                 let provider = opentelemetry_sdk::metrics::MeterProviderBuilder::default()
                     .with_reader(exporter)
                     .with_view(handler_latency_histogram_view().unwrap())
+                    .with_view(grpc_server_duration_histogram_view().unwrap())
                     .build();
                 let histogram = provider
                     .meter("test")
@@ -565,11 +628,10 @@ mod tests {
                 }
 
                 let families = registry.gather();
-                let exported_name = format!("{name}_milliseconds");
                 let family = families
                     .iter()
                     .find(|family| family.name() == exported_name)
-                    .unwrap();
+                    .unwrap_or_else(|| panic!("{name}: missing {exported_name} histogram"));
                 let histogram = family.get_metric()[0].get_histogram();
                 assert_eq!(histogram.get_sample_count(), 4, "{name}: count");
                 assert_eq!(histogram.get_sample_sum(), 440050.0, "{name}: sum");
@@ -596,13 +658,15 @@ mod tests {
             .with_view(time_in_state_histogram_view().unwrap())
             .with_view(handler_latency_histogram_view().unwrap())
             .build();
-        // Two days, past the last default boundary of 10000.
-        provider
+        let histogram = provider
             .meter("test")
             .f64_histogram("carbide_machines_time_in_state")
             .with_unit("s")
-            .build()
-            .record(172800.0, &[]);
+            .build();
+        // Two days and twelve days, past the default 10000 and past one week.
+        for seconds in [172800.0, 1036800.0] {
+            histogram.record(seconds, &[]);
+        }
 
         let mut buffer = vec![];
         TextEncoder::new()
@@ -610,8 +674,17 @@ mod tests {
             .unwrap();
         let encoded = String::from_utf8(buffer).unwrap();
 
-        assert!(encoded.contains("carbide_machines_time_in_state_seconds_bucket{le=\"10000\"} 0"));
-        assert!(encoded.contains("carbide_machines_time_in_state_seconds_bucket{le=\"86400\"} 0"));
-        assert!(encoded.contains("carbide_machines_time_in_state_seconds_bucket{le=\"259200\"} 1"));
+        for (le, count) in [
+            ("10000", 0),
+            ("86400", 0),
+            ("259200", 1),
+            ("604800", 1),
+            ("1209600", 2),
+            ("7776000", 2),
+        ] {
+            let sample =
+                format!("carbide_machines_time_in_state_seconds_bucket{{le=\"{le}\"}} {count}");
+            assert!(encoded.contains(&sample), "missing {sample}");
+        }
     }
 }

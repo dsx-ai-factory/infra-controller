@@ -986,6 +986,7 @@ fn populated_operation_round_trips_through_json() {
     // Populate workflow options and progress so the round trip detects loss of
     // those values.
     let mut operation = operation();
+    operation.delivery_mode = FirmwareDeliveryMode::SiteCache;
     operation.purpose = NicFirmwarePurpose::RestoreBaseline {
         instance_id: uuid::Uuid::nil().into(),
         cleanup_context: CleanupContext::Reset,
@@ -1022,6 +1023,18 @@ fn populated_operation_round_trips_through_json() {
     let encoded = serde_json::to_string(&operation).expect("encode operation");
     let decoded: NicFirmwareOperation = serde_json::from_str(&encoded).expect("decode operation");
 
+    assert_eq!(decoded, operation);
+}
+
+/// Operations saved without a delivery mode retain Direct semantics.
+#[test]
+fn omitted_delivery_mode_preserves_direct_operations() {
+    let operation = operation();
+    let encoded = serde_json::to_value(&operation).expect("encode legacy-compatible operation");
+    assert!(encoded.get("delivery_mode").is_none());
+    let decoded: NicFirmwareOperation =
+        serde_json::from_value(encoded).expect("decode saved operation");
+    assert_eq!(decoded.delivery_mode, FirmwareDeliveryMode::Direct);
     assert_eq!(decoded, operation);
 }
 
@@ -1103,4 +1116,35 @@ fn lifecycle_purpose_rejects_an_incompatible_owner() {
         ],
         |(purpose, owner)| purpose.matches_owner(owner),
     );
+}
+
+/// Baseline read-modify-write must not erase future fields, including fields
+/// inside a card, a provisional collection, or an independent write marker.
+#[test]
+fn unknown_baseline_fields_cannot_be_dropped_on_rewrite() {
+    use super::baseline::{NicFirmwareBaseline, NicFirmwareVerification};
+    use crate::test_support::nic_firmware::verified_card;
+
+    let card = verified_card("card", "ConnectX-7");
+    let mut baseline = NicFirmwareBaseline {
+        cards: vec![card.clone()],
+        ..Default::default()
+    };
+    baseline.record_submission("write", &card.identity, &card.firmware, &[]);
+    baseline.restoring = Some(NicFirmwareVerification {
+        operation_id: "verify".into(),
+        cards: vec![card],
+        ambiguous_macs: Vec::new(),
+    });
+    for path in ["", "/cards/0", "/writes/0", "/restoring"] {
+        let mut saved = serde_json::to_value(&baseline).unwrap();
+        saved.pointer_mut(path).unwrap()["future_evidence"] = true.into();
+        let error = serde_json::from_value::<NicFirmwareBaseline>(saved).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unknown field `future_evidence`"),
+            "{path}: {error}"
+        );
+    }
 }

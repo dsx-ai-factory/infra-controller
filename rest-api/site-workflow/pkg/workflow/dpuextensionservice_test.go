@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/suite"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -83,13 +84,21 @@ func (s *CreateDpuExtensionServiceTestSuite) AfterTest(suiteName, testName strin
 	s.env.AssertExpectations(s.T())
 }
 
+// Test_CreateDpuExtensionService_Success proves the Site data converter retains service VPC requirements and Helm placement in activity arguments and results.
 func (s *CreateDpuExtensionServiceTestSuite) Test_CreateDpuExtensionService_Success() {
 	var dpuExtensionServiceManager iActivity.ManageDpuExtensionService
+	s.env.SetDataConverter(util.NewTemporalDataConverter())
 
+	// Supply a demand-driven Helm definition so the interface requirement belongs to a supported service.
+	target := corev1.DpuExtensionServiceDpuTarget_DPU_EXTENSION_SERVICE_DPU_TARGET_ALL
 	request := &corev1.CreateDpuExtensionServiceRequest{
 		ServiceId:            util.GetStrPtr("test-service-id"),
 		ServiceName:          "test-service-name",
-		ServiceType:          corev1.DpuExtensionServiceType_KUBERNETES_POD,
+		ServiceType:          corev1.DpuExtensionServiceType_DPF_HELM_CHART,
+		DeploymentType:       corev1.DpuExtensionServiceDeploymentType_DPU_EXTENSION_SERVICE_DEPLOYMENT_TYPE_DEMAND_DRIVEN,
+		DpuTarget:            &target,
+		Data:                 `{"repoURL":"https://example.com/charts","chartName":"chart","chartVersion":"1.0.0","serviceID":"chart-v1","deployInCluster":false,"security":{"privileged":false}}`,
+		ServiceVpcInterfaces: []*corev1.ServiceVpcInterfaceRequirement{{AddressFamily: corev1.ServiceVpcAddressFamily_SERVICE_VPC_ADDRESS_FAMILY_IPV4}},
 		TenantOrganizationId: "test-tenant-org-id",
 	}
 
@@ -97,12 +106,17 @@ func (s *CreateDpuExtensionServiceTestSuite) Test_CreateDpuExtensionService_Succ
 		ServiceId:            *request.ServiceId,
 		ServiceName:          request.ServiceName,
 		ServiceType:          request.ServiceType,
+		DeploymentType:       request.DeploymentType,
+		DpuTarget:            &target,
+		VersionCtr:           1,
 		TenantOrganizationId: request.TenantOrganizationId,
+		ServiceVpcInterfaces: request.ServiceVpcInterfaces,
 	}
 
 	// Mock CreateDpuExtensionServiceOnSite activity
 	s.env.RegisterActivity(dpuExtensionServiceManager.CreateDpuExtensionServiceOnSite)
-	s.env.OnActivity(dpuExtensionServiceManager.CreateDpuExtensionServiceOnSite, mock.Anything, mock.Anything).Return(expectedResult, nil)
+	s.env.OnActivity(dpuExtensionServiceManager.CreateDpuExtensionServiceOnSite, mock.Anything,
+		mock.MatchedBy(func(got *corev1.CreateDpuExtensionServiceRequest) bool { return proto.Equal(request, got) })).Return(expectedResult, nil)
 
 	// Execute CreateDpuExtensionService workflow
 	s.env.ExecuteWorkflow(CreateDpuExtensionService, request)
@@ -112,10 +126,8 @@ func (s *CreateDpuExtensionServiceTestSuite) Test_CreateDpuExtensionService_Succ
 	var result *corev1.DpuExtensionService
 	s.Require().NoError(s.env.GetWorkflowResult(&result))
 
-	s.Equal(result.ServiceId, *request.ServiceId)
-	s.Equal(result.ServiceName, request.ServiceName)
-	s.Equal(result.ServiceType, request.ServiceType)
-	s.Equal(result.TenantOrganizationId, request.TenantOrganizationId)
+	// Verify the serialized activity result retains every reported value, including required placement and target.
+	s.True(proto.Equal(expectedResult, result))
 }
 
 func (s *CreateDpuExtensionServiceTestSuite) Test_CreateDpuExtensionService_Failure() {
@@ -158,36 +170,55 @@ func (s *UpdateDpuExtensionServiceTestSuite) AfterTest(suiteName, testName strin
 	s.env.AssertExpectations(s.T())
 }
 
+// Test_UpdateDpuExtensionService_Success proves populated replacements and explicit removals retain their wrapper through the Site data converter.
 func (s *UpdateDpuExtensionServiceTestSuite) Test_UpdateDpuExtensionService_Success() {
-	var dpuExtensionServiceManager iActivity.ManageDpuExtensionService
+	for _, tc := range []struct {
+		name       string
+		interfaces []*corev1.ServiceVpcInterfaceRequirement
+	}{
+		// A populated wrapper carries the requested family across workflow and activity serialization.
+		{name: "replace service interfaces", interfaces: []*corev1.ServiceVpcInterfaceRequirement{{AddressFamily: corev1.ServiceVpcAddressFamily_SERVICE_VPC_ADDRESS_FAMILY_IPV6}}},
+		// An empty wrapper must remain present because omission does not express network removal.
+		{name: "remove service interfaces", interfaces: []*corev1.ServiceVpcInterfaceRequirement{}},
+	} {
+		s.Run(tc.name, func() {
+			var manager iActivity.ManageDpuExtensionService
+			env := s.NewTestWorkflowEnvironment()
+			env.SetDataConverter(util.NewTemporalDataConverter())
+			defer env.AssertExpectations(s.T())
 
-	request := &corev1.UpdateDpuExtensionServiceRequest{
-		ServiceId:   "test-service-id",
-		ServiceName: util.GetStrPtr("updated-service-name"),
-		Description: util.GetStrPtr("updated-service-description"),
+			// Supply complete Helm data and an explicit wrapper to exercise replacement and removal independently.
+			target := corev1.DpuExtensionServiceDpuTarget_DPU_EXTENSION_SERVICE_DPU_TARGET_ALL
+			initialVersionCounter := int32(1)
+			request := &corev1.UpdateDpuExtensionServiceRequest{
+				ServiceId: "test-service-id", ServiceName: util.GetStrPtr("updated-service-name"), Description: util.GetStrPtr("updated-service-description"),
+				Data:                 `{"repoURL":"https://example.com/charts","chartName":"chart","chartVersion":"1.0.0","serviceID":"chart-v1","deployInCluster":false,"security":{"privileged":false}}`,
+				IfVersionCtrMatch:    &initialVersionCounter,
+				ServiceVpcInterfaces: &corev1.ServiceVpcInterfaceRequirements{Interfaces: tc.interfaces},
+			}
+			expectedResult := &corev1.DpuExtensionService{
+				ServiceId: request.ServiceId, ServiceName: *request.ServiceName, Description: *request.Description,
+				ServiceType:    corev1.DpuExtensionServiceType_DPF_HELM_CHART,
+				DeploymentType: corev1.DpuExtensionServiceDeploymentType_DPU_EXTENSION_SERVICE_DEPLOYMENT_TYPE_DEMAND_DRIVEN,
+				DpuTarget:      &target, VersionCtr: 2, ServiceVpcInterfaces: tc.interfaces,
+			}
+			env.RegisterActivity(manager.UpdateDpuExtensionServiceOnSite)
+			env.OnActivity(manager.UpdateDpuExtensionServiceOnSite, mock.Anything,
+				mock.MatchedBy(func(got *corev1.UpdateDpuExtensionServiceRequest) bool {
+					return got.ServiceVpcInterfaces != nil && proto.Equal(request, got)
+				})).Return(expectedResult, nil)
+
+			// Execute the workflow with the same converter used by Site Temporal clients.
+			env.ExecuteWorkflow(UpdateDpuExtensionService, request)
+			s.Require().True(env.IsWorkflowCompleted())
+			s.Require().NoError(env.GetWorkflowError())
+			var result *corev1.DpuExtensionService
+			s.Require().NoError(env.GetWorkflowResult(&result))
+
+			// Verify the activity result retains service identity, placement, target, counter, and accepted interfaces.
+			s.True(proto.Equal(expectedResult, result))
+		})
 	}
-
-	expectedResult := &corev1.DpuExtensionService{
-		ServiceId:   request.ServiceId,
-		ServiceName: *request.ServiceName,
-		Description: *request.Description,
-	}
-
-	// Mock UpdateDpuExtensionServiceOnSite activity
-	s.env.RegisterActivity(dpuExtensionServiceManager.UpdateDpuExtensionServiceOnSite)
-	s.env.OnActivity(dpuExtensionServiceManager.UpdateDpuExtensionServiceOnSite, mock.Anything, mock.Anything).Return(expectedResult, nil)
-
-	// Execute UpdateDpuExtensionService workflow
-	s.env.ExecuteWorkflow(UpdateDpuExtensionService, request)
-	s.True(s.env.IsWorkflowCompleted())
-	s.NoError(s.env.GetWorkflowError())
-
-	var result *corev1.DpuExtensionService
-	s.Require().NoError(s.env.GetWorkflowResult(&result))
-
-	s.Equal(result.ServiceId, request.ServiceId)
-	s.Equal(result.ServiceName, *request.ServiceName)
-	s.Equal(result.Description, *request.Description)
 }
 
 func (s *UpdateDpuExtensionServiceTestSuite) Test_UpdateDpuExtensionService_Failure() {

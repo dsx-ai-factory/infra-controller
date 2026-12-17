@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-use carbide_uuid::nvlink::{NvLinkDomainId, NvLinkLogicalPartitionId, NvLinkPartitionId};
+use carbide_uuid::nvlink::{NvLinkFabricId, NvLinkLogicalPartitionId, NvLinkPartitionId};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgRow;
@@ -34,8 +34,10 @@ pub struct NewNvlPartition {
     pub id: NvLinkPartitionId,
     pub name: NvlPartitionName,
     pub logical_partition_id: NvLinkLogicalPartitionId,
-    pub domain_uuid: NvLinkDomainId,
+    pub domain_uuid: NvLinkFabricId,
     pub nmx_c_partition_id: i32,
+    /// The multicast groups limit the NMX-C partition was created with.
+    pub multicast_groups_limit: Option<i32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,12 +71,15 @@ impl From<NvlPartitionName> for String {
 pub struct NvlPartition {
     pub id: NvLinkPartitionId,
     pub nmx_c_partition_id: i32,
-    pub domain_uuid: NvLinkDomainId,
+    pub domain_uuid: NvLinkFabricId,
     pub name: NvlPartitionName,
     pub created: DateTime<Utc>,
     pub updated: DateTime<Utc>,
     pub deleted: Option<DateTime<Utc>>,
     pub logical_partition_id: Option<NvLinkLogicalPartitionId>,
+    /// The multicast groups limit the NMX-C partition was created with. `None` for
+    /// rows written before the limit was recorded.
+    pub multicast_groups_limit: Option<i32>,
 }
 
 /// Returns whether the NvLink partition was deleted
@@ -87,11 +92,12 @@ pub struct NvlPartitionSnapshotPgJson {
     pub id: NvLinkPartitionId,
     pub nmx_c_partition_id: i32,
     pub name: NvlPartitionName,
-    pub domain_uuid: NvLinkDomainId,
+    pub domain_uuid: NvLinkFabricId,
     pub created: DateTime<Utc>,
     pub updated: DateTime<Utc>,
     pub deleted: Option<DateTime<Utc>>,
     pub logical_partition_id: Option<NvLinkLogicalPartitionId>,
+    pub multicast_groups_limit: Option<i32>,
 }
 
 impl TryFrom<NvlPartitionSnapshotPgJson> for NvlPartition {
@@ -106,6 +112,7 @@ impl TryFrom<NvlPartitionSnapshotPgJson> for NvlPartition {
             updated: value.updated,
             deleted: value.deleted,
             logical_partition_id: value.logical_partition_id,
+            multicast_groups_limit: value.multicast_groups_limit,
         })
     }
 }

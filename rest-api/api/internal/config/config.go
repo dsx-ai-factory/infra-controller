@@ -4,6 +4,7 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -20,6 +21,7 @@ import (
 	dpsclient "github.com/NVIDIA/infra-controller/rest-api/api/pkg/client/dps"
 	cauth "github.com/NVIDIA/infra-controller/rest-api/auth/pkg/config"
 	cconfig "github.com/NVIDIA/infra-controller/rest-api/common/pkg/config"
+	csm "github.com/NVIDIA/infra-controller/rest-api/site-manager/pkg/sites"
 
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
@@ -53,6 +55,9 @@ const (
 	ConfigAPIPort = "api.port"
 	// ConfigAPIRouteVersion specifies the version of the API
 	ConfigAPIRouteVersion = "api.route.version"
+	// ConfigExpectedMachineBatchRecoveryEnabled enables durable reservations
+	// for new Expected Machine create batches.
+	ConfigExpectedMachineBatchRecoveryEnabled = "api.expectedMachineBatchRecovery.enabled"
 
 	// ConfigLogLevel specifies the log level
 	ConfigLogLevel = "log.level"
@@ -100,6 +105,15 @@ const (
 	ConfigSiteManagerEnabled = "siteManager.enabled"
 	// ConfigSiteManagerEndpoint is the service endpoint for site manager
 	ConfigSiteManagerEndpoint = "siteManager.svcEndpoint"
+	// ConfigSiteManagerCaPath specifies the path for the CA bundle that signs
+	// the site manager endpoint
+	ConfigSiteManagerCaPath = "siteManager.tls.caPath"
+	// ConfigSiteManagerCertPath specifies the path for the client cert this
+	// service presents to site manager
+	ConfigSiteManagerCertPath = "siteManager.tls.certPath"
+	// ConfigSiteManagerKeyPath specifies the path for the client key this
+	// service presents to site manager
+	ConfigSiteManagerKeyPath = "siteManager.tls.keyPath"
 
 	// ConfigSitePhoneHomeUrl is a phone home url from the site
 	ConfigSitePhoneHomeUrl = "site.phoneHomeUrl"
@@ -135,6 +149,8 @@ const (
 	ConfigKeycloakClientSecret = "keycloak.clientSecret"
 	// ConfigKeycloakServiceAccountEnabled is a feature flag for service account support
 	ConfigKeycloakServiceAccountEnabled = "keycloak.serviceAccount"
+	// ConfigKeycloakServiceAccountOrgs lists the only orgs whose Keycloak clients can be service accounts
+	ConfigKeycloakServiceAccountOrgs = "keycloak.serviceAccountOrgs"
 
 	// ConfigRateLimiterEnabled is a feature flag for rate limiter
 	ConfigRateLimiterEnabled = "rateLimiter.enabled"
@@ -234,18 +250,13 @@ func NewConfig() *Config {
 	}
 
 	c := Config{
-		v: newViper(),
+		v: newAPIConfigViper(),
 	}
 
 	// Set defaults
 	c.v.SetDefault(ConfigLogLevel, "info")
 	c.v.SetDefault(ConfigEnvDev, false)
 	c.v.SetDefault(ConfigEnvDisconnected, false)
-
-	// Set API name
-	c.v.SetDefault(ConfigAPIName, "nico")
-	c.v.SetDefault(ConfigAPIPort, 8388)
-	c.v.SetDefault(ConfigAPIRouteVersion, "v1")
 
 	// Set config file
 	// Check environment variable. If not set, use default
@@ -286,7 +297,6 @@ func NewConfig() *Config {
 	c.v.SetDefault(ConfigDPSEnabled, false)
 	c.v.SetDefault(ConfigDPSRequestTimeout, 15*time.Second)
 
-	c.v.AutomaticEnv()
 	c.v.SetConfigFile(c.GetPathToConfig())
 
 	log.Warn().Str("config.file", c.GetPathToConfig()).Msg("loading config")
@@ -646,6 +656,7 @@ func (c *Config) ValidateIssuersConfig(issuers []IssuerConfig) error {
 	seenURLs := make(map[string]bool)
 	seenStaticOrgs := make(map[string]bool)
 	seenDynamicOrg := false
+	seenServiceAccountMapping := false
 	originCounts := make(map[string]int)
 
 	for i, issuer := range issuers {
@@ -729,9 +740,11 @@ func (c *Config) ValidateIssuersConfig(issuers []IssuerConfig) error {
 				if mapping.OrgAttribute != "" {
 					return fmt.Errorf("issuer %s: claimMapping %d: orgAttribute cannot be specified when isServiceAccount is true", issuer.Name, j)
 				}
-				if !c.GetEnvDisconnected() {
-					return fmt.Errorf("issuer %s: claimMapping %d: isServiceAccount is only supported in disconnected mode", issuer.Name, j)
+				// A disconnected deployment has a single Site, which only one org can claim.
+				if c.GetEnvDisconnected() && seenServiceAccountMapping {
+					return fmt.Errorf("issuer %s: claimMapping %d: only one claimMapping with isServiceAccount is allowed across all issuers in disconnected mode", issuer.Name, j)
 				}
+				seenServiceAccountMapping = true
 			}
 
 			// Dynamic org mapping
@@ -761,13 +774,6 @@ func (c *Config) ValidateIssuersConfig(issuers []IssuerConfig) error {
 				if !cauth.IsValidRole(role) {
 					return fmt.Errorf("issuer %s: claimMapping %d: invalid role: %s", issuer.Name, j, role)
 				}
-			}
-		}
-
-		// Service account validation
-		if issuer.ServiceAccount {
-			if !c.GetEnvDisconnected() {
-				return fmt.Errorf("issuer %s: service account is only supported in disconnected mode", issuer.Name)
 			}
 		}
 	}
@@ -864,6 +870,12 @@ func (c *Config) GetAPIPort() int {
 // GetAPIRouteVersion returns the version of the API
 func (c *Config) GetAPIRouteVersion() string {
 	return c.v.GetString(ConfigAPIRouteVersion)
+}
+
+// GetExpectedMachineBatchRecoveryEnabled reports whether new create batches
+// use durable reservations. It defaults to false.
+func (c *Config) GetExpectedMachineBatchRecoveryEnabled() bool {
+	return c.v.GetBool(ConfigExpectedMachineBatchRecoveryEnabled)
 }
 
 // GetLogLevel returns the log level
@@ -996,7 +1008,7 @@ func (c *Config) SetTemporalEncryptionKey() {
 	if err != nil {
 		log.Panic().Err(err).Msgf("failed to read encryption key file: %s", err)
 	}
-	encryptionKey := strings.TrimSpace(string(encryptionKeyBytes))
+	encryptionKey := string(bytes.TrimSpace(encryptionKeyBytes))
 
 	c.v.Set(ConfigTemporalEncryptionKey, encryptionKey)
 }
@@ -1027,6 +1039,15 @@ func (c *Config) SetSiteManagerEndpoint(value string) {
 // GetSiteManagerEndpoint gets the path for site manager service endpoint
 func (c *Config) GetSiteManagerEndpoint() string {
 	return c.v.GetString(ConfigSiteManagerEndpoint)
+}
+
+// GetSiteManagerClientOptions gets how this service reaches site manager.
+func (c *Config) GetSiteManagerClientOptions() csm.ClientOptions {
+	return csm.ClientOptions{
+		CAPath:         c.v.GetString(ConfigSiteManagerCaPath),
+		ClientCertPath: c.v.GetString(ConfigSiteManagerCertPath),
+		ClientKeyPath:  c.v.GetString(ConfigSiteManagerKeyPath),
+	}
 }
 
 // SetSitePhoneHomeUrl sets the url for PhoneHome
@@ -1156,7 +1177,7 @@ func (c *Config) SetKeycloakClientSecret() {
 	if err != nil {
 		log.Panic().Err(err).Msgf("failed to read keycloak client secret file: %s", err)
 	}
-	secret := strings.TrimSpace(string(secretBytes))
+	secret := string(bytes.TrimSpace(secretBytes))
 
 	c.v.Set(ConfigKeycloakClientSecret, secret)
 }
@@ -1171,12 +1192,25 @@ func (c *Config) SetKeycloakServiceAccountEnabled(value bool) {
 	c.v.Set(ConfigKeycloakServiceAccountEnabled, value)
 }
 
+// GetKeycloakServiceAccountOrgs gets the orgs whose Keycloak clients can be service accounts, lowercased
+// to match the org names NICo reads from realm roles, without empty or repeated entries
+func (c *Config) GetKeycloakServiceAccountOrgs() []string {
+	var orgs []string
+	for _, org := range c.v.GetStringSlice(ConfigKeycloakServiceAccountOrgs) {
+		org = strings.ToLower(strings.TrimSpace(org))
+		if org != "" && !slices.Contains(orgs, org) {
+			orgs = append(orgs, org)
+		}
+	}
+	return orgs
+}
+
 // GetOrInitKeycloakConfig gets the Keycloak configuration
 func (c *Config) GetOrInitKeycloakConfig() (*cauth.KeycloakConfig, error) {
 	if c.KeycloakConfig == nil {
 		if !c.GetKeycloakEnabled() {
 			log.Info().Msg("Keycloak is disabled in configuration")
-			return nil, errors.New("Keycloak is not enabled")
+			return nil, errors.New("keycloak is not enabled")
 		}
 
 		log.Info().Str("baseURL", c.GetKeycloakBaseURL()).
@@ -1193,6 +1227,7 @@ func (c *Config) GetOrInitKeycloakConfig() (*cauth.KeycloakConfig, error) {
 			c.GetKeycloakClientSecret(),
 			c.GetKeycloakRealm(),
 			c.GetKeycloakServiceAccountEnabled(),
+			c.GetKeycloakServiceAccountOrgs(),
 		)
 		log.Info().Msg("Keycloak configuration created successfully")
 	}
@@ -1219,6 +1254,17 @@ func (c *Config) ValidateKeycloakConfig() error {
 
 	if c.GetKeycloakClientSecret() == "" && c.GetKeycloakClientSecretPath() == "" {
 		return fmt.Errorf("keycloak client secret or client secret path must be specified when Keycloak is enabled")
+	}
+
+	if c.GetKeycloakServiceAccountEnabled() {
+		orgs := c.GetKeycloakServiceAccountOrgs()
+		if len(orgs) == 0 {
+			return fmt.Errorf("keycloak service account orgs must be specified when service account is enabled")
+		}
+		// A disconnected deployment has a single Site, which only one org can claim.
+		if c.GetEnvDisconnected() && len(orgs) > 1 {
+			return fmt.Errorf("keycloak service account orgs must list exactly one org in disconnected mode")
+		}
 	}
 
 	return nil
@@ -1288,11 +1334,17 @@ func (c *Config) WatchSecretFilePaths() {
 
 		// Add secret file paths to watcher
 		log.Info().Str("WatchSecretFilePaths", dbPassFileDir).Msg("adding db path for watcher")
-		watcher.Add(dbPassFileDir)
+		err = watcher.Add(dbPassFileDir)
+		if err != nil {
+			log.Error().Err(err).Str("WatchSecretFilePaths", dbPassFileDir).Msg("failed to add db path to watcher")
+		}
 
 		if c.GetKeycloakEnabled() {
 			log.Info().Str("WatchSecretFilePaths", keycloakClientSecretFileDir).Msg("adding keycloak client secret path for watcher")
-			watcher.Add(keycloakClientSecretFileDir)
+			err = watcher.Add(keycloakClientSecretFileDir)
+			if err != nil {
+				log.Error().Err(err).Str("WatchSecretFilePaths", keycloakClientSecretFileDir).Msg("failed to add keycloak client secret path to watcher")
+			}
 		}
 
 		initWG.Done()   // done initializing the watch in this go routine, so the parent routine can move on...
@@ -1377,6 +1429,16 @@ func (c *Config) GetRateLimiterExpiresIn() int {
 // SetRateLimiterExpiresIn sets the expiration time in seconds
 func (c *Config) SetRateLimiterExpiresIn(value int) {
 	c.v.Set(ConfigRateLimiterExpiresIn, value)
+}
+
+func newAPIConfigViper() *viper.Viper {
+	v := newViper()
+	v.SetDefault(ConfigAPIName, "nico")
+	v.SetDefault(ConfigAPIPort, 8388)
+	v.SetDefault(ConfigAPIRouteVersion, "v1")
+	v.SetDefault(ConfigExpectedMachineBatchRecoveryEnabled, false)
+	v.AutomaticEnv()
+	return v
 }
 
 func newViper() *viper.Viper {

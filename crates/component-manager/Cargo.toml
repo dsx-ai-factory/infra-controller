@@ -28,6 +28,9 @@ test-support = []
 
 [dependencies]
 async-trait = { workspace = true }
+bmc-backend = { path = "../bmc-backend" }
+bmc-platform = { path = "../bmc-platform" }
+bmc-runtime = { path = "../bmc-runtime" }
 bmc-vendor = { path = "../bmc-vendor" }
 carbide-api-db = { path = "../api-db", default-features = false }
 carbide-api-model = { path = "../api-model" }
@@ -35,6 +38,7 @@ carbide-instrument = { path = "../instrument" }
 carbide-rack = { path = "../rack", default-features = false }
 carbide-redfish = { path = "../redfish" }
 carbide-secrets = { path = "../secrets" }
+carbide-utils = { path = "../utils", default-features = false }
 carbide-uuid = { path = "../uuid" }
 trace-propagation = { path = "../trace-propagation" }
 chrono = { workspace = true }
@@ -52,8 +56,12 @@ tonic-prost = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tracing = { workspace = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
+carbide-api-db = { path = "../api-db", default-features = false, features = [
+  "test-support",
+] }
 carbide-api-test-helper = { path = "../api-test-helper" }
 carbide-instrument = { path = "../instrument", features = ["test-support"] }
 carbide-macros = { path = "../macros" }
@@ -62,7 +70,6 @@ carbide-secrets = { path = "../secrets", features = ["test-support"] }
 carbide-sqlx-testing = { path = "../sqlx-testing" }
 carbide-test-support = { path = "../test-support" }
 toml = { workspace = true }
-uuid = { workspace = true }
 
 [build-dependencies]
 tonic-prost-build = { workspace = true }

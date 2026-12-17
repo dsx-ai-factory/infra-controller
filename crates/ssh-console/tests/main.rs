@@ -231,9 +231,30 @@ async fn test_shutdown_deactivates_owned_ipmi_sol_session() -> eyre::Result<()> 
     let ipmi_port = mock_host
         .ipmi_port
         .expect("IPMI mock should provide an IPMI port");
+    // The simulator only listens on the SOL port. A client selecting the manager port cannot connect.
+    let api = ssh_console_mock_api_server::MockApiServer {
+        mock_hosts: Arc::new(vec![ssh_console_mock_api_server::MockHost {
+            serial_console_ipmi_port: Some(ipmi_port),
+            ipmi_port: Some(1623),
+            console_spec: Some(ssh_console_mock_api_server::forge::ConsoleSpec {
+                transport: Some(
+                    ssh_console_mock_api_server::forge::console_spec::Transport::IpmiSol(
+                        ssh_console_mock_api_server::forge::IpmiSolConsoleSpec {
+                            port: 623,
+                            escape_filter: None,
+                        },
+                    ),
+                ),
+            }),
+            ..mock_host.clone()
+        }]),
+        reply_delay: None,
+    }
+    .spawn()
+    .await?;
     let ipmitool = RecordingIpmitool::new(false)?;
     let handle = ssh_console_test_helper::spawn(
-        env.mock_api_server.addr.port(),
+        api.addr.port(),
         Some(ssh_console_test_helper::ConfigOverrides {
             ipmitool_path: Some(ipmitool.path.clone()),
             ..Default::default()
@@ -688,6 +709,112 @@ async fn test_ssh_console_log_rotation() -> eyre::Result<()> {
         }
     }
 
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_ssh_listener_accepts_connections_before_the_first_api_reply() -> eyre::Result<()> {
+    // Every API reply arrives long after the deadline for the listener.
+    const API_REPLY_DELAY: Duration = Duration::from_secs(30);
+    const LISTENER_DEADLINE: Duration = Duration::from_secs(10);
+    if std::env::var("REPO_ROOT").is_err() {
+        tracing::info!("Skipping running ssh-console integration tests, as REPO_ROOT is not set");
+        return Ok(());
+    }
+    let mock_api_server = ssh_console_mock_api_server::MockApiServer {
+        mock_hosts: Arc::new(Vec::new()),
+        reply_delay: Some(API_REPLY_DELAY),
+    }
+    .spawn()
+    .await
+    .context("error spawning mock API server")?;
+
+    let (_handle, _session) = tokio::time::timeout(LISTENER_DEADLINE, async {
+        let handle = ssh_console_test_helper::spawn(mock_api_server.addr.port(), None).await?;
+        let session = russh::client::connect(
+            Arc::new(russh::client::Config::default()),
+            handle.addr,
+            PermissiveSshClient,
+        )
+        .await
+        .context("error connecting to the SSH listener")?;
+        Ok::<_, eyre::Error>((handle, session))
+    })
+    .await
+    .context("the SSH listener accepted no connection while the first API reply was pending")??;
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_ssh_console_uses_driver_console_spec_over_vendor() -> eyre::Result<()> {
+    if std::env::var("REPO_ROOT").is_err() {
+        tracing::info!("Skipping running ssh-console integration tests, as REPO_ROOT is not set");
+        return Ok(());
+    }
+    let machine_id = carbide_uuid::machine::MachineId::new(
+        carbide_uuid::machine::MachineIdSource::Tpm,
+        rand::random(),
+        carbide_uuid::machine::MachineType::Host,
+    );
+    let console_output = machine_a_tron::ConsoleOutputController::new(machine_id.to_string());
+    let bmc_handle = machine_a_tron::spawn_mock_ssh_server(
+        None,
+        Arc::new(util::KnownHostname(machine_id.to_string())),
+        Some(machine_a_tron::MockSshCredentials {
+            user: "root".to_string(),
+            password: "password".to_string(),
+        }),
+        machine_a_tron::PromptBehavior::Dell,
+        Some(console_output.clone()),
+    )
+    .await?;
+    console_output.start();
+
+    let console_spec = ssh_console_mock_api_server::forge::ConsoleSpec {
+        transport: Some(
+            ssh_console_mock_api_server::forge::console_spec::Transport::SshShell(
+                ssh_console_mock_api_server::forge::SshShellConsoleSpec {
+                    port: 22,
+                    activate: b"connect com2".to_vec(),
+                    fallback: None,
+                    prompt: b"\nracadm>>".to_vec(),
+                    escape_filter: Some(
+                        ssh_console_mock_api_server::forge::ConsoleEscapeSequence {
+                            sequence: Some(
+                                ssh_console_mock_api_server::forge::console_escape_sequence::Sequence::Single(0x1c),
+                            ),
+                        },
+                    ),
+                },
+            ),
+        ),
+    };
+    let mock_api_server = ssh_console_mock_api_server::MockApiServer {
+        mock_hosts: Arc::new(vec![ssh_console_mock_api_server::MockHost {
+            machine_id,
+            instance_id: uuid::Uuid::new_v4(),
+            tenant_public_key: TENANT_SSH_PUBKEY.to_string(),
+            // Legacy vendor detection would reject this, proving console_spec drives the session.
+            sys_vendor: "UnknownVendor",
+            bmc_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            serial_console_ssh_port: Some(bmc_handle.port),
+            serial_console_ipmi_port: None,
+            ipmi_port: None,
+            bmc_user: "root".to_string(),
+            bmc_password: "password".to_string(),
+            console_spec: Some(console_spec),
+        }]),
+        reply_delay: None,
+    }
+    .spawn()
+    .await
+    .context("error spawning mock API server")?;
+
+    let handle = ssh_console_test_helper::spawn(mock_api_server.addr.port(), None).await?;
+    wait_for_bmc_state(handle.metrics_address, &machine_id.to_string(), "Connected").await?;
+    handle.spawn_handle.shutdown_and_wait().await;
+    drop(bmc_handle);
     Ok(())
 }
 

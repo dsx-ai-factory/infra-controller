@@ -49,12 +49,20 @@ spec:
               value: /app/config.yaml
             - name: TEMPORAL_NAMESPACE
               value: cloud
-            {{- range $k, $v := merge (dict) .Values.cloudWorker.extraEnv .Values.extraEnv }}
+            {{- $extraEnv := merge (dict) .Values.cloudWorker.extraEnv .Values.extraEnv }}
+            {{- range $k, $v := $extraEnv }}
             {{- if has $k (list "CONFIG_FILE_PATH" "TEMPORAL_NAMESPACE" "TEMPORAL_QUEUE") }}
             {{- fail (printf "extraEnv must not override chart-managed variable %s" $k) }}
             {{- end }}
             - name: {{ $k }}
               value: {{ $v | quote }}
+            {{- end }}
+            {{- /* A GOMEMLIMIT in extraEnv replaces the one derived from the memory limit. */}}
+            {{- if not (hasKey $extraEnv "GOMEMLIMIT") }}
+            {{- with include "nico-rest-workflow.goMemLimit" .Values.cloudWorker.resources }}
+            - name: GOMEMLIMIT
+              value: {{ . | quote }}
+            {{- end }}
             {{- end }}
             - name: TEMPORAL_QUEUE
               value: cloud
@@ -68,6 +76,8 @@ spec:
             - name: temporal-tls-certs
               mountPath: /var/secrets/temporal/certs
               readOnly: true
+            {{- include "nico-rest-workflow.siteManagerCaVolumeMount" . | nindent 12 }}
+            {{- include "nico-rest-workflow.siteManagerClientVolumeMount" . | nindent 12 }}
             {{- include "nico-rest-workflow.dbCredsVolumeMount" . | nindent 12 }}
             - name: tmp
               mountPath: /tmp
@@ -91,13 +101,10 @@ spec:
             capabilities:
               drop:
                 - ALL
-      # 1000 is the `nvs` user the image declares. The image names it rather
-      # than giving a UID, which the kubelet cannot verify, so runAsNonRoot
-      # needs the number spelled out here.
+      {{- with .Values.podSecurityContext }}
       securityContext:
-        runAsNonRoot: true
-        runAsUser: 1000
-        fsGroup: 1000
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       volumes:
         # Scratch space for the read-only root filesystem. Go puts temp files
         # under /tmp.
@@ -115,4 +122,6 @@ spec:
         - name: temporal-tls-certs
           secret:
             secretName: {{ .Values.secrets.temporalClientCerts }}
+        {{- include "nico-rest-workflow.siteManagerCaVolume" . | nindent 8 }}
+        {{- include "nico-rest-workflow.siteManagerClientVolume" . | nindent 8 }}
         {{- include "nico-rest-workflow.dbCredsVolume" . | nindent 8 }}

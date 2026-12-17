@@ -14,9 +14,8 @@ nico-admin-cli machine-validation tests add <--name>
 [--execute-in-host] [--container-arg] [--description]
 [--extra-err-file] [--extra-output-file]
 [--external-config-file] [--pre-condition] [--timeout]
-[--extended] [--supported-platforms] [--custom-tags]
-[--components] [--is-enabled] [--read-only]
-[--sort-by] [-h|--help]
+[--supported-platforms] [--custom-tags] [--components]
+[--is-enabled] [--read-only] [-h|--help]
 ```
 
 ## DESCRIPTION
@@ -83,14 +82,6 @@ Pre condition
 
 Command Timeout
 
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
 `--supported-platforms <SUPPORTED_PLATFORMS>`
 
 List of supported platforms
@@ -123,19 +114,9 @@ Is read-only
 >
 > - false
 
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
-
 `-h, --help`
 
-Print help (see a summary with -h)
+Print help
 
 ---
 

@@ -18,11 +18,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ::rpc::forge_tls_client::ForgeClientConfig;
+use ::rpc::carbide_tls_client::CarbideClientConfig;
+use carbide_certs::cert_renewal::ClientCertRenewer;
 use carbide_host_support::agent_config::AgentConfig;
 use carbide_systemd::systemd;
-use forge_certs::cert_renewal::ClientCertRenewer;
-use forge_tls::client_config::ClientCert;
 use humantime::format_duration as dt;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::time::sleep;
@@ -30,7 +29,7 @@ use tokio::time::sleep;
 use crate::command_line;
 
 pub(super) async fn setup_and_run(
-    forge_client_config: Arc<ForgeClientConfig>,
+    carbide_client_config: Arc<CarbideClientConfig>,
     agent_config: AgentConfig,
     options: command_line::RunOptions,
 ) -> eyre::Result<()> {
@@ -44,8 +43,15 @@ pub(super) async fn setup_and_run(
 
     // Setup client certificate renewal
     let forge_api_server = agent_config.forge_system.api_server.clone();
-    let client_cert_renewer =
-        ClientCertRenewer::new(forge_api_server.clone(), Arc::clone(&forge_client_config));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the embedding process owns the certificate renewal meter"
+    )]
+    let client_cert_renewer = ClientCertRenewer::new(
+        forge_api_server.clone(),
+        Arc::clone(&carbide_client_config),
+        carbide_instrument::Instrumentation::global(),
+    );
 
     let main_loop = MainLoop {
         agent_config,
@@ -72,13 +78,8 @@ impl MainLoop {
     async fn run(mut self) -> Result<(), eyre::Report> {
         let mut term_signal = signal(SignalKind::terminate())?;
 
-        let certs = ClientCert {
-            cert_path: self.agent_config.forge_system.client_cert.clone(),
-            key_path: self.agent_config.forge_system.client_key.clone(),
-        };
-
         loop {
-            let result = self.run_single_iteration(&certs).await?;
+            let result = self.run_single_iteration().await?;
             if result.stop {
                 return Ok(());
             }
@@ -96,16 +97,13 @@ impl MainLoop {
     }
 
     /// Runs a single iteration of the main loop
-    async fn run_single_iteration(
-        &mut self,
-        certs: &ClientCert,
-    ) -> Result<IterationResult, eyre::Report> {
+    async fn run_single_iteration(&mut self) -> Result<IterationResult, eyre::Report> {
         let iteration_start = Instant::now();
 
         notify_watchdog().await;
 
         self.client_cert_renewer
-            .renew_certificates_if_necessary(Some(certs))
+            .renew_certificates_if_necessary()
             .await;
 
         let loop_period = Duration::from_secs(self.agent_config.period.main_loop_idle_secs);

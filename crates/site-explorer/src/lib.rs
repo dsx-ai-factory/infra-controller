@@ -16,17 +16,19 @@
  */
 
 use std::borrow::Cow;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::panic::Location;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
+use bmc_explorer::model_power_state;
+use bmc_platform::{PowerState as BmcPowerState, ResetType};
 use carbide_firmware::FirmwareConfigSnapshot;
-use carbide_redfish::libredfish::conv::IntoModel;
+use carbide_resource_pool::ResourcePoolRegistry;
 use carbide_secrets::credentials::CredentialManager;
 use carbide_utils::periodic_timer::PeriodicTimer;
 use carbide_uuid::machine::MachineType;
@@ -34,13 +36,12 @@ use chrono::Utc;
 use component_manager::MachineInfoProvider;
 use config::SiteExplorerConfig;
 use db::explored_endpoints::EndpointReportNotCurrent;
-use db::{self, ConditionalWrite, DatabaseError, Transaction, machine};
+use db::{self, ConditionalWrite, DatabaseError, TransactionVending as _, machine};
 use futures_util::stream::FuturesUnordered;
 use futures_util::{StreamExt, TryFutureExt};
 use itertools::Itertools;
 use mac_address::MacAddress;
 use model::bmc_suppression::BmcSuppressionSubsystem;
-use model::errors::OperatorError;
 use model::expected_entity::ExpectedEntity;
 use model::machine::MachineInterfaceSnapshot;
 use model::machine::machine_search_config::MachineSearchConfig;
@@ -49,9 +50,8 @@ use model::rack_type::RackProfileConfig;
 use model::resource_pool::common::CommonPools;
 use model::site_explorer::{
     BlueFieldOperatingMode, EndpointExplorationError, EndpointExplorationReport, EndpointType,
-    ExplorationTier, ExploredDpu, ExploredEndpoint, ExploredManagedHost,
-    HostPrimaryInterfaceSelection, MachineExpectation, PowerState, PreingestionState,
-    SiteExplorerLastRun,
+    ExploredDpu, ExploredEndpoint, ExploredManagedHost, HostPrimaryInterfaceSelection,
+    MachineExpectation, PowerState, PreingestionState, SiteExplorerLastRun,
 };
 use sqlx::PgPool;
 use tokio::task::JoinSet;
@@ -60,12 +60,16 @@ use tracing::Instrument;
 use version_compare::Cmp;
 mod attester_inventory;
 mod endpoint_explorer;
-pub use endpoint_explorer::{AuthenticatedBmc, EndpointExplorer};
+pub use endpoint_explorer::{AuthenticatedBmc, EndpointExplorer, PreparedPowerControl};
 mod endpoint_exploration_service;
+use endpoint_exploration_service::EndpointExplorationTaskResult;
 pub use endpoint_exploration_service::{
     EndpointExplorationService, EndpointExplorationServiceError,
 };
 mod credentials;
+pub use credentials::{
+    EndpointCredentials, PlannedBmcRootCredentials, SiteWideBmcPassword, SiteWideBmcPasswordLoader,
+};
 mod endpoint_lock;
 mod metrics;
 pub mod suppression;
@@ -74,14 +78,22 @@ pub mod test_support;
 pub use metrics::{SiteExplorationMetrics, site_explorer_latency_histogram_view};
 mod bmc_endpoint_explorer;
 mod redfish;
-pub use bmc_endpoint_explorer::{AuthenticatedBmcClient, BmcEndpointExplorer};
-pub use redfish::{BmcAccess, EstablishedBmc, ProxiedPools};
+pub use bmc_endpoint_explorer::{
+    AuthenticatedBmcClient, BmcEndpointExplorer, DpfBmcRecoveryDrainCheck,
+};
+pub use redfish::{BmcAccess, EstablishedBmc, ProxiedPools, lockdown_report};
 mod boot_interfaces;
+mod host_interfaces;
+mod machine_interfaces;
 use boot_interfaces::NicBootInterfaces;
 mod host_dpu_matches;
 use host_dpu_matches::{HostDpuMatches, MatchedDpu};
+mod host_reconciler;
+use host_reconciler::HostReconciler;
 mod boot_order_tracker;
 use boot_order_tracker::BootOrderTracker;
+pub mod dpu_asn;
+pub mod dpu_loopback;
 mod inventory_creator;
 pub use inventory_creator::{
     Config as InventoryCreatorConfig, MachineCreator, PowerShelfCreator, SwitchCreator,
@@ -93,23 +105,26 @@ mod endpoint_exploration_report_ext;
 mod explored_endpoint_ext;
 use explored_endpoint_ext::ExploredEndpointExt;
 pub use explored_endpoint_ext::get_sys_image_version;
+mod expected_interface_reconciler;
+mod expected_inventory;
+use expected_interface_reconciler::ExpectedInterfaceReconciler;
+pub use expected_interface_reconciler::{try_apply_expected_interface, try_preallocate_one};
 pub mod explored_endpoint_index;
+mod managed_host_report;
+pub use managed_host_report::{
+    ManagedHostReportScope, ReportedManagedHost, match_explored_managed_hosts,
+};
 mod managed_host;
 mod rack_order;
 use carbide_uuid::rack::RackId;
 use db::ObjectColumnFilter;
-use db::work_lock_manager::WorkLockManagerHandle;
+use db::work_lock_manager::{AcquireLockError, KeepAliveError, WorkLock, WorkLockManagerHandle};
 pub use managed_host::is_endpoint_in_managed_host;
-use model::expected_machine::{
-    ExpectedInterface, ExpectedInterfaceIpAllocation, ExpectedMachine, ExpectedMachineRequest,
-    HostDpuPolicy,
-};
+use model::expected_machine::HostDpuPolicy;
 use model::firmware::FirmwareComponentType;
-use model::network_segment::NetworkSegmentType;
 use model::rack::Rack;
 pub mod config;
 pub mod errors;
-use std::sync::atomic::AtomicBool;
 
 use errors::{SiteExplorerError, SiteExplorerResult};
 
@@ -118,8 +133,13 @@ use self::metrics::{
     DpuMigrationSignal, PairingBlockerReason, SiteExplorerIterationFinished,
     exploration_error_to_metric_label,
 };
-use crate::config::SiteExplorerExploreMode;
+mod exploration_plan;
+mod explored_endpoint_candidates;
+use crate::expected_inventory::ExpectedInventory;
+use crate::exploration_plan::ExplorationPlan;
+use crate::explored_endpoint_candidates::{Candidate, ExploredEndpointCandidates};
 use crate::explored_endpoint_index::ExploredEndpointIndex;
+use crate::suppression::SiteExplorerSuppressions;
 
 /// Return whether a HostInband row can be treated as a Redfish endpoint.
 ///
@@ -149,22 +169,18 @@ fn should_scan_underlay_interface_for_redfish(
 }
 
 /// Build an endpoint explorer over the authenticated BMC client supplied by
-/// the application composition root.
+/// the application composition root. Events use `instrumentation`; retain its provider
+/// while the explorer runs.
 pub fn new_bmc_explorer(
     bmc_client: Arc<AuthenticatedBmcClient>,
-    rotate_switch_nvos_credentials: Arc<AtomicBool>,
-    mode: SiteExplorerExploreMode,
-    explore_drive_firmware: bool,
+    config: &SiteExplorerConfig,
     database_connection: PgPool,
+    instrumentation: carbide_instrument::Instrumentation,
 ) -> Arc<BmcEndpointExplorer> {
-    BmcEndpointExplorer::new(
-        bmc_client,
-        rotate_switch_nvos_credentials,
-        mode,
-        Some(database_connection),
-    )
-    .with_drive_firmware(explore_drive_firmware)
-    .into()
+    BmcEndpointExplorer::new(bmc_client, Some(database_connection), instrumentation)
+        .with_drive_firmware(config.explore_drive_firmware)
+        .with_host_serial_rules(config.host_serial_rules.clone())
+        .into()
 }
 
 pub fn enrich_endpoint_exploration_report(
@@ -224,7 +240,7 @@ fn topology_firmware_versions(report: &EndpointExplorationReport) -> Option<(&st
         .map(String::as_str)
         .map(str::trim)
         .filter(|version| !version.is_empty())
-        .or_else(|| report.system_bios_version())?;
+        .or_else(|| report.observed_host_bios_version())?;
 
     Some((bmc_version, bios_version))
 }
@@ -238,7 +254,12 @@ pub(crate) async fn ensure_rack_exists(
     txn: &mut sqlx::PgConnection,
     rack_id: &RackId,
 ) -> SiteExplorerResult<Option<Rack>> {
-    match db::rack::find_by(txn, ObjectColumnFilter::One(db::rack::IdColumn, rack_id)).await {
+    match db::rack::find_by(
+        &mut *txn,
+        ObjectColumnFilter::One(db::rack::IdColumn, rack_id),
+    )
+    .await
+    {
         Ok(mut racks) if !racks.is_empty() => Ok(racks.pop()),
         Ok(_) | Err(DatabaseError::NotFoundError { .. }) => {
             let expected = db::expected_rack::find_by_rack_id(&mut *txn, rack_id).await?;
@@ -268,192 +289,17 @@ fn rms_location_value(value: Option<u32>) -> Result<Option<i32>, u32> {
 }
 
 pub struct Endpoint<'a> {
-    address: IpAddr,
+    target: SocketAddr,
     iface: &'a MachineInterfaceSnapshot,
     last_explored: Option<&'a ExploredEndpoint>,
     pub(crate) expected: Option<&'a ExpectedEntity>,
     pause_ingestion_and_poweron: bool,
 }
 
-/// An explored endpoint and the underlay interface it is probed through.
-type Candidate<'a> = (IpAddr, &'a MachineInterfaceSnapshot, &'a ExploredEndpoint);
-
-/// What one iteration probes, in probe order. Operator requests sit outside
-/// the `explorations_per_run` budget; the other three tiers share it.
-#[derive(Debug, Default)]
-struct ExplorationPlan<'a> {
-    /// `exploration_requested` endpoints, by address.
-    priority: Vec<Candidate<'a>>,
-    /// Interfaces with no report yet, oldest interface first.
-    unexplored: Vec<(IpAddr, &'a MachineInterfaceSnapshot)>,
-    /// Endpoints waiting on their next report: expected BMCs whose first few
-    /// probes failed and endpoints preingestion parked with
-    /// `waiting_for_explorer_refresh`, oldest report first.
-    refresh_waits: Vec<Candidate<'a>>,
-    /// Everything else, oldest report first.
-    routine: Vec<Candidate<'a>>,
-    unexplored_candidates: usize,
-    refresh_wait_candidates: usize,
-    routine_candidates: usize,
-}
-
-impl ExplorationPlan<'_> {
-    fn selected_total(&self) -> usize {
-        self.priority.len() + self.unexplored.len() + self.refresh_waits.len() + self.routine.len()
-    }
-
-    /// Candidate and selected counts per tier, as recorded on the metrics.
-    fn counts(&self) -> [(&'static str, usize); 9] {
-        [
-            ("priority_update_candidates", self.priority.len()),
-            ("unexplored_candidates", self.unexplored_candidates),
-            ("refresh_wait_candidates", self.refresh_wait_candidates),
-            ("routine_update_candidates", self.routine_candidates),
-            ("selected_priority_updates", self.priority.len()),
-            ("selected_unexplored", self.unexplored.len()),
-            ("selected_refresh_waits", self.refresh_waits.len()),
-            ("selected_routine_updates", self.routine.len()),
-            ("selected_total", self.selected_total()),
-        ]
-    }
-}
-
-/// Shares of the `explorations_per_run` budget for the three tiers inside it.
-const UNEXPLORED_SHARE_PERCENT: usize = 70;
-const REFRESH_WAIT_SHARE_PERCENT: usize = 20;
-const ROUTINE_SHARE_PERCENT: usize = 10;
-const _: () =
-    assert!(UNEXPLORED_SHARE_PERCENT + REFRESH_WAIT_SHARE_PERCENT + ROUTINE_SHARE_PERCENT == 100);
-
-/// Endpoints per tier of the `explorations_per_run` budget: candidates or slots.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct TierCounts {
-    unexplored: usize,
-    refresh_waits: usize,
-    routine: usize,
-}
-
-impl TierCounts {
-    fn total(&self) -> usize {
-        self.unexplored + self.refresh_waits + self.routine
-    }
-}
-
-/// Sorts the candidates into tiers and spends `budget` on them. A candidate
-/// without a successful report is a refresh wait only for its first few
-/// failed probes and only when its interface MAC is in `expected_bmc_macs`,
-/// the BMC MACs of the expected machines, switches and power shelves; an
-/// undeclared one, or one that keeps failing, stays routine. A BMC whose
-/// timeouts have not yet reached `timeouts_before_prevent_allocations` is a
-/// refresh wait too. Each tier gets its share of the budget (the
-/// `*_SHARE_PERCENT` constants) oldest first:
-/// unexplored endpoints by interface creation, the other two by report time.
-/// Slots a tier cannot fill go to the other tiers in the same order,
-/// unexplored first, so no slot stays unused while any tier has candidates.
-/// From a budget of ten up every tier holds its share, so bring-up cannot
-/// starve parked BMCs and parked BMCs cannot starve the routine refresh. Below
-/// that the smaller shares round to zero and those tiers live on what the
-/// earlier tiers leave.
-fn plan_explorations<'a>(
-    candidates: Vec<Candidate<'a>>,
-    mut unexplored: Vec<(IpAddr, &'a MachineInterfaceSnapshot)>,
-    budget: usize,
-    expected_bmc_macs: &HashSet<MacAddress>,
-    timeouts_before_prevent_allocations: u32,
-) -> ExplorationPlan<'a> {
-    let mut priority = Vec::new();
-    let mut refresh_waits = Vec::new();
-    let mut routine = Vec::new();
-    for candidate in candidates {
-        let (_, iface, endpoint) = candidate;
-        match endpoint.exploration_tier(
-            expected_bmc_macs.contains(&iface.mac_address),
-            timeouts_before_prevent_allocations,
-        ) {
-            ExplorationTier::Priority => priority.push(candidate),
-            ExplorationTier::RefreshWait => refresh_waits.push(candidate),
-            ExplorationTier::Routine => routine.push(candidate),
-        }
-    }
-    let oldest_report_first =
-        |(address, _, endpoint): &Candidate<'a>| (endpoint.report_version.timestamp(), *address);
-    priority.sort_by_key(|(address, _, _)| *address);
-    unexplored.sort_by_key(|(address, iface)| (iface.created, *address));
-    refresh_waits.sort_by_key(oldest_report_first);
-    routine.sort_by_key(oldest_report_first);
-
-    let unexplored_candidates = unexplored.len();
-    let refresh_wait_candidates = refresh_waits.len();
-    let routine_candidates = routine.len();
-    let take = allocate(
-        budget,
-        TierCounts {
-            unexplored: unexplored_candidates,
-            refresh_waits: refresh_wait_candidates,
-            routine: routine_candidates,
-        },
-    );
-    unexplored.truncate(take.unexplored);
-    refresh_waits.truncate(take.refresh_waits);
-    routine.truncate(take.routine);
-    ExplorationPlan {
-        priority,
-        unexplored,
-        refresh_waits,
-        routine,
-        unexplored_candidates,
-        refresh_wait_candidates,
-        routine_candidates,
-    }
-}
-
 /// Probe and host-check parallelism: `concurrent_explorations`, at least 1 so
 /// a configured 0 cannot leave every task waiting on an empty semaphore.
 fn exploration_concurrency(configured: u64) -> usize {
     usize::try_from(configured).unwrap_or(usize::MAX).max(1)
-}
-
-/// How many of `budget` each tier gets: its share, capped by its candidates,
-/// then the unused rest tier by tier in order. Rounding leftovers go to the
-/// first tier, so a budget below ten still reaches the tiers in order.
-fn allocate(budget: usize, candidates: TierCounts) -> TierCounts {
-    let budget = budget.min(candidates.total());
-    let mut quotas = TierCounts {
-        unexplored: budget * UNEXPLORED_SHARE_PERCENT / 100,
-        refresh_waits: budget * REFRESH_WAIT_SHARE_PERCENT / 100,
-        routine: budget * ROUTINE_SHARE_PERCENT / 100,
-    };
-    quotas.unexplored += budget - quotas.total();
-    let mut take = TierCounts {
-        unexplored: quotas.unexplored.min(candidates.unexplored),
-        refresh_waits: quotas.refresh_waits.min(candidates.refresh_waits),
-        routine: quotas.routine.min(candidates.routine),
-    };
-    let mut spare = budget - take.total();
-    for (taken, wanted) in [
-        (&mut take.unexplored, candidates.unexplored),
-        (&mut take.refresh_waits, candidates.refresh_waits),
-        (&mut take.routine, candidates.routine),
-    ] {
-        let more = (wanted - *taken).min(spare);
-        *taken += more;
-        spare -= more;
-    }
-    take
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-struct EndpointExplorationStepDurations {
-    redfish_explore: Duration,
-    failure_context_load: Option<Duration>,
-    report_enrich: Option<Duration>,
-}
-
-struct EndpointExplorationTaskResult<'a> {
-    endpoint: Endpoint<'a>,
-    result: Result<EndpointExplorationReport, EndpointExplorationError>,
-    exploration_duration: Duration,
-    steps: EndpointExplorationStepDurations,
 }
 
 /// The endpoints one `update_explored_endpoints` phase probed.
@@ -477,7 +323,7 @@ enum HostIngestDecision {
 
 impl Display for Endpoint<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.address)
+        write!(f, "{}", self.target.ip())
     }
 }
 
@@ -574,6 +420,7 @@ impl RecentBmcResets {
 /// * `max_concurrent_machine_updates` the maximum number of updates allowed across all modules
 /// * `machine_update_run_interval` how often the manager calls the modules to start updates
 pub struct SiteExplorer {
+    instrumentation: carbide_instrument::Instrumentation,
     database_connection: PgPool,
     config: SiteExplorerConfig,
     metric_holder: Arc<metrics::MetricHolder>,
@@ -584,6 +431,8 @@ pub struct SiteExplorer {
     endpoint_exploration_service: Arc<EndpointExplorationService>,
     work_lock_manager_handle: WorkLockManagerHandle,
     inventory_creator: InventoryCreator,
+    host_reconciler: HostReconciler,
+    expected_interface_reconciler: ExpectedInterfaceReconciler,
     machine_location_reconciler: MachineLocationReconciler,
     boot_order_tracker: BootOrderTracker,
     /// Backstops the persisted BMC-reset timestamps for the reset rate limit,
@@ -591,18 +440,27 @@ pub struct SiteExplorer {
     recent_bmc_resets: RecentBmcResets,
 }
 
-/// State captured once and applied throughout a Site Explorer iteration.
-struct SiteExplorerRunContext {
-    suppressed_bmc_macs: HashSet<MacAddress>,
-    dpf_provisioning_bmc_macs: HashSet<MacAddress>,
+impl db::TransactionVending for SiteExplorer {
+    #[track_caller]
+    fn txn_begin(
+        &self,
+    ) -> impl Future<Output = Result<db::Transaction<'static>, db::DatabaseError>> {
+        db::Transaction::begin_instrumented(&self.database_connection, &self.instrumentation)
+    }
 }
 
 impl SiteExplorer {
-    const ITERATION_WORK_KEY: &'static str = "SiteExplorer::run_single_iteration";
+    // Keep the existing key so older replicas honor the worker's lease during a rolling upgrade.
+    const WORK_KEY: &'static str = "SiteExplorer::run_single_iteration";
     const SITE_EXPLORER_HEALTH_REPORT_WRITE_BATCH_SIZE: usize = 500;
 
     #[allow(clippy::too_many_arguments)]
-    /// Creates a site explorer.
+    /// Creates a site explorer with explicit Event instrumentation. Retain its
+    /// provider until the explorer and its background operations stop.
+    ///
+    /// The registry selects each DPU's IPv4 loopback backend. Creation and
+    /// reconciliation prepare provider allocations before the machine transaction; `start` supplies
+    /// the shutdown token for that preparation.
     ///
     /// When `dpf_enabled_at_site` is true, eligible hosts are marked for DPF-managed ingestion.
     /// Otherwise, hosts use the non-DPF ingestion path.
@@ -612,31 +470,50 @@ impl SiteExplorer {
         meter: opentelemetry::metrics::Meter,
         endpoint_exploration_service: Arc<EndpointExplorationService>,
         bmc_client: Arc<dyn AuthenticatedBmc>,
+        resource_pool_registry: ResourcePoolRegistry,
         common_pools: Arc<CommonPools>,
         work_lock_manager_handle: WorkLockManagerHandle,
         rack_profiles: RackProfileConfig,
         machine_info_provider: Option<Arc<dyn MachineInfoProvider>>,
         credential_manager: Arc<dyn CredentialManager>,
         dpf_enabled_at_site: bool,
+        instrumentation: carbide_instrument::Instrumentation,
     ) -> Self {
         let metric_holder = Arc::new(metrics::MetricHolder::new(meter, &explorer_config));
         let rack_profiles = Arc::new(rack_profiles);
         let endpoint_explorer = endpoint_exploration_service.endpoint_explorer();
 
         SiteExplorer {
+            instrumentation: instrumentation.clone(),
+            expected_interface_reconciler: ExpectedInterfaceReconciler::new(
+                database_connection.clone(),
+                explorer_config.retained_boot_interface_window,
+                instrumentation.clone(),
+            ),
+            host_reconciler: HostReconciler::new(
+                database_connection.clone(),
+                explorer_config.retained_boot_interface_window,
+                explorer_config.machine_creation_timeout,
+                resource_pool_registry.clone(),
+                common_pools.clone(),
+                instrumentation.clone(),
+            ),
             machine_location_reconciler: MachineLocationReconciler::new(
                 database_connection.clone(),
                 rack_profiles.clone(),
                 machine_info_provider.clone(),
                 credential_manager,
+                instrumentation.clone(),
             ),
             inventory_creator: InventoryCreator::new(
                 database_connection.clone(),
                 (&explorer_config).into(),
+                resource_pool_registry,
                 common_pools,
                 rack_profiles,
                 machine_info_provider,
                 dpf_enabled_at_site,
+                instrumentation,
             ),
             database_connection,
             config: explorer_config,
@@ -650,13 +527,16 @@ impl SiteExplorer {
         }
     }
 
-    /// Start the SiteExplorer background task. The task always runs and checks
-    /// `config.enabled` each iteration, allowing runtime pause/unpause via the API.
+    /// Start the SiteExplorer background task. While enabled, the active replica
+    /// holds the site-wide lock across iterations. Pausing releases the lock.
     pub fn start(
         mut self,
         join_set: &mut JoinSet<()>,
         cancel_token: CancellationToken,
     ) -> io::Result<()> {
+        self.inventory_creator
+            .set_preparation_cancel_token(cancel_token.clone());
+        self.host_reconciler.preparation_cancel_token = cancel_token.clone();
         join_set
             .build_task()
             .name("site_explorer")
@@ -667,39 +547,72 @@ impl SiteExplorer {
 
     async fn run(&mut self, cancel_token: CancellationToken) {
         let timer = PeriodicTimer::new(self.config.run_interval);
-        loop {
+        let mut work_lock: Option<WorkLock> = None;
+        while !cancel_token.is_cancelled() {
             let tick = timer.tick();
 
-            if self.config.enabled.load(Ordering::Relaxed) {
-                match self.run_single_iteration().await {
-                    Ok(identified_hosts) => self
-                        .boot_order_tracker
-                        .track_hosts(Instant::now(), &identified_hosts),
-                    Err(e) => {
-                        tracing::warn!(error = %e, "SiteExplorer error");
-                    }
+            match &work_lock {
+                _ if !self.config.enabled.load(Ordering::Relaxed) => {
+                    drop(work_lock.take());
+                    tracing::warn!("SiteExplorer is disabled, skipping iteration");
                 }
-            } else {
-                tracing::warn!("SiteExplorer is disabled, skipping iteration");
+                None => match self.acquire_work_lock().await {
+                    Ok(lock) => {
+                        work_lock = Some(lock);
+                        continue;
+                    }
+                    Err(AcquireLockError::WorkAlreadyLocked(_)) => {}
+                    Err(error) => tracing::warn!(%error, "Failed to acquire the SiteExplorer lock"),
+                },
+                Some(lock) => match lock.renew().await {
+                    Ok(()) if cancel_token.is_cancelled() => break,
+                    Ok(()) => match self
+                        .run_iteration(Utc::now(), SiteExplorationMetrics::new())
+                        .await
+                    {
+                        Ok(identified_hosts) => self
+                            .boot_order_tracker
+                            .track_hosts(Instant::now(), &identified_hosts),
+                        Err(error) => tracing::warn!(%error, "SiteExplorer error"),
+                    },
+                    Err(KeepAliveError::LockLost(error)) => {
+                        tracing::warn!(%error, "SiteExplorer lost the lock");
+                        work_lock = None;
+                        continue;
+                    }
+                    Err(error) => tracing::warn!(%error, "Failed to renew the SiteExplorer lock"),
+                },
             }
 
             tokio::select! {
                 _ = tick.sleep() => {},
-                _ = cancel_token.cancelled() => {
-                    tracing::info!("SiteExplorer stop was requested");
-                    return;
-                }
+                _ = cancel_token.cancelled() => break,
             }
         }
+
+        tracing::info!("SiteExplorer stop was requested");
+        if let Some(lock) = work_lock
+            && let Err(error) = lock.release().await
+        {
+            tracing::warn!(%error, "Failed to release the SiteExplorer lock");
+        }
+    }
+
+    async fn acquire_work_lock(&self) -> Result<WorkLock, AcquireLockError> {
+        let lock = self
+            .work_lock_manager_handle
+            .try_acquire_lock(Self::WORK_KEY.into())
+            .await?;
+        tracing::trace!(lock = Self::WORK_KEY, "SiteExplorer acquired the lock");
+        Ok(lock)
     }
 
     // This function can just async when
     // https://github.com/rust-lang/rust/issues/110011 will be
     // implemented
     #[track_caller]
-    fn txn_begin(&self) -> impl Future<Output = SiteExplorerResult<db::Transaction<'_>>> {
-        let loc = Location::caller();
-        db::Transaction::begin_with_location(&self.database_connection, loc).map_err(Into::into)
+    fn txn_begin(&self) -> impl Future<Output = SiteExplorerResult<db::Transaction<'static>>> {
+        db::TransactionVending::txn_begin(self).map_err(Into::into)
     }
 
     fn last_run_status(
@@ -728,6 +641,7 @@ impl SiteExplorer {
 
     fn run_failure_category(error: &SiteExplorerError) -> String {
         match error {
+            SiteExplorerError::ResourcePool(_) => "resource_pool",
             SiteExplorerError::DatabaseError(_) => "database_error",
             SiteExplorerError::ModelError(_) => "model_error",
             SiteExplorerError::AlreadyFoundError { .. } => "already_found",
@@ -768,9 +682,10 @@ impl SiteExplorer {
     fn emit_iteration_finished(
         metrics: &SiteExplorationMetrics,
         error: Option<&SiteExplorerError>,
+        instrumentation: &carbide_instrument::Instrumentation,
     ) {
         let latency = metrics.recording_started_at.elapsed();
-        carbide_instrument::emit(match error {
+        instrumentation.emit(match error {
             None => SiteExplorerIterationFinished::Succeeded { latency },
             Some(error) => SiteExplorerIterationFinished::Failed {
                 latency,
@@ -802,11 +717,7 @@ impl SiteExplorer {
         let started_at = Utc::now();
         let mut metrics = SiteExplorationMetrics::new();
 
-        let _work_lock = match self
-            .work_lock_manager_handle
-            .try_acquire_lock(Self::ITERATION_WORK_KEY.into())
-            .await
-        {
+        let _work_lock = match self.acquire_work_lock().await {
             Ok(lock) => lock,
             Err(e) => {
                 let result = Err(SiteExplorerError::internal(format!(
@@ -815,21 +726,21 @@ impl SiteExplorer {
                 Self::record_run_status_metric(&mut metrics, &result);
                 self.record_last_run_result(started_at, &metrics, &result)
                     .await;
-                // `run` already records this returned error at `WARN`. Passing
-                // `None` keeps `SiteExplorerIterationFinished` metric-only, so
-                // expected replica contention does not also produce an
-                // `ERROR`.
-                Self::emit_iteration_finished(&metrics, None);
+                // Expected lock contention only needs the iteration metrics here.
+                Self::emit_iteration_finished(&metrics, None, &self.instrumentation);
                 self.metric_holder.update_metrics(metrics);
                 return result;
             }
         };
 
-        tracing::trace!(
-            lock = SiteExplorer::ITERATION_WORK_KEY,
-            "SiteExplorer acquired the lock",
-        );
+        self.run_iteration(started_at, metrics).await
+    }
 
+    async fn run_iteration(
+        &self,
+        started_at: chrono::DateTime<Utc>,
+        mut metrics: SiteExplorationMetrics,
+    ) -> SiteExplorerResult<SiteIdentifiedHosts> {
         let span_id: String = format!("{:#x}", u64::from_le_bytes(rand::random::<[u8; 8]>()));
 
         let explore_site_span = tracing::span!(
@@ -891,7 +802,7 @@ impl SiteExplorer {
         Self::record_run_status_metric(&mut metrics, &res);
         self.record_last_run_result(started_at, &metrics, &res)
             .await;
-        Self::emit_iteration_finished(&metrics, res.as_ref().err());
+        Self::emit_iteration_finished(&metrics, res.as_ref().err(), &self.instrumentation);
 
         // Cache all other metrics that have been captured in this iteration.
         // Those will be queried by OTEL on demand
@@ -904,21 +815,21 @@ impl SiteExplorer {
     /// Also updates the Site Explorer Health Report for all explored endpoints based on the last exploration data.
     ///
     /// * `metrics`                   - A metrics collector for accumulating and later emitting metrics.
-    /// * `matched_expected_machines` - A map of expected machines that have been matched to interfaces, indexed by IP(s).
-    async fn audit_exploration_results(
+    /// * `expected_endpoint_index`  - Expected entities matched with explored endpoints.
+    /// * `explored_managed_hosts`   - The host/DPU associations identified this iteration.
+    async fn audit_exploration_results<'a>(
         &self,
         metrics: &mut SiteExplorationMetrics,
         expected_endpoint_index: &ExploredEndpointIndex,
+        explored_managed_hosts: impl Iterator<Item = &'a ExploredManagedHost>,
     ) -> SiteExplorerResult<()> {
         let audit_load_start = Instant::now();
-        let mut txn = self.txn_begin().await?;
 
         // Grab them all because we care about everything,
         // not just the subset in the current run.
-        let explored_endpoints = db::explored_endpoints::find_all(txn.as_pgconn()).await?;
-        let explored_managed_hosts = db::explored_managed_host::find_all(txn.as_pgconn()).await?;
+        let explored_endpoints =
+            db::explored_endpoints::find_all(&self.database_connection).await?;
 
-        txn.rollback().await?;
         metrics.record_phase_latency("audit_load", audit_load_start.elapsed());
 
         let bmc_endpoint_addresses = explored_endpoints
@@ -927,35 +838,33 @@ impl SiteExplorer {
             .map(|ep| ep.address)
             .collect_vec();
         let audit_state_load_start = Instant::now();
-        let mut txn = self.txn_begin().await?;
         let machine_audit_states = db::machine::find_site_explorer_machine_audit_states_by_bmc_ips(
-            &mut txn,
+            &self.database_connection,
             &bmc_endpoint_addresses,
         )
         .await?;
-        txn.rollback().await?;
         metrics.record_phase_latency("audit_state_load", audit_state_load_start.elapsed());
         let machine_audit_states: HashMap<IpAddr, db::machine::SiteExplorerMachineAuditState> =
             machine_audit_states
                 .into_iter()
                 .map(|state| (state.bmc_ip, state))
                 .collect();
-        let mut pending_health_report_updates = Vec::new();
+        struct MachineAuditReport<'a> {
+            previous: Option<&'a health_report::HealthReport>,
+            report: health_report::HealthReport,
+            host_expectation: MachineExpectation,
+        }
+        let mut machine_health_reports: HashMap<_, MachineAuditReport<'_>> = HashMap::new();
         let audit_compute_start = Instant::now();
 
-        // Go through all the explored endpoints and collect metrics and submit
-        // health reports
+        // Metrics count individual endpoints. Health reports are replaced per machine.
         for ep in explored_endpoints.into_iter() {
             if ep.report.endpoint_type != EndpointType::Bmc {
                 // Skip anything that isn't a BMC.
                 continue;
             }
 
-            // We need to find the last health report for the endpoint in order to update it with latest health data
             let machine_audit_state = machine_audit_states.get(&ep.address);
-            let machine_id = machine_audit_state.map(|state| state.machine_id);
-            let previous_health_report =
-                machine_audit_state.and_then(|state| state.site_explorer_health_report.as_ref());
             let mut new_health_report: health_report::HealthReport =
                 health_report::HealthReport::empty(
                     health_report::HealthReport::SITE_EXPLORER_SOURCE.to_string(),
@@ -979,8 +888,7 @@ impl SiteExplorer {
                     _ => false,
                 };
 
-                // The target allows to distinguish multiple DPUs which might
-                // exhibit different alerts
+                // Keep the failing address as the target, even for aliases of the same BMC.
                 new_health_report
                     .alerts
                     .push(health_report::HealthProbeAlert {
@@ -1025,18 +933,9 @@ impl SiteExplorer {
             if let Some(expected_machine) = expected_machine {
                 let expected_sn = &expected_machine.data.serial_number;
 
-                // Check expected vs actual serial number
-                // using the primary system serial number.
-                // If nothing found, try again with chassis
-                // serial numbers.
                 if !ep
                     .report
-                    .primary_system()
-                    .is_some_and(|s| s.check_serial_number(expected_sn) || s.check_sku(expected_sn))
-                    && !ep.report.chassis.iter().any(|s| match s.serial_number {
-                        Some(ref sn) => sn == expected_sn,
-                        _ => false,
-                    })
+                    .matches_expected_serial_number(expected_sn, &self.config.host_serial_rules)
                 {
                     metrics
                         .increment_endpoint_explorations_expected_serial_number_mismatches_overall_count(
@@ -1050,7 +949,7 @@ impl SiteExplorer {
                             target: Some(ep.address.to_string()),
                             in_alert_since: None,
                             message: format!(
-                                "Expected serial number {expected_sn} can not be found"
+                                "Explored inventory does not match expected serial number {expected_sn}"
                             ),
                             tenant_message: None,
                             classifications: vec![
@@ -1058,12 +957,37 @@ impl SiteExplorer {
                             ],
                         });
                 }
-            } else if matches!(machine_type, MachineType::Host) && machine_id.is_some() {
-                // Orphan: a Managed Host whose BMC MAC is no longer listed in
-                // `expected_machines`. Carbide keeps maintaining the host, but
-                // it will not be re-ingested if force-deleted. This alert is a warning
-                // only and does not block allocations.
-                new_health_report
+            }
+
+            if let Some(state) = machine_audit_state {
+                // Merge observations by (probe ID, target) so a healthy alias cannot
+                // clear an unchanged failure on another address.
+                match machine_health_reports.entry(state.machine_id) {
+                    Entry::Occupied(entry) => {
+                        let audit_report = entry.into_mut();
+                        audit_report.report.merge(&new_health_report);
+                        audit_report.host_expectation =
+                            merge_host_expectations(audit_report.host_expectation, expected);
+                    }
+                    Entry::Vacant(entry) => {
+                        entry.insert(MachineAuditReport {
+                            previous: state.site_explorer_health_report.as_ref(),
+                            report: new_health_report,
+                            host_expectation: expected,
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut pending_health_report_updates = Vec::new();
+        // Compare once per machine, after collecting every address in this audit.
+        for (id, mut audit_report) in machine_health_reports {
+            if audit_report.host_expectation == MachineExpectation::Unexpected {
+                // Orphan hosts are still maintained but cannot be re-ingested
+                // after force-deletion; this warning does not block allocations.
+                audit_report
+                    .report
                     .alerts
                     .push(health_report::HealthProbeAlert {
                         id: "OrphanManagedHost".parse().unwrap(),
@@ -1075,14 +999,12 @@ impl SiteExplorer {
                     });
             }
 
-            new_health_report.update_in_alert_since(previous_health_report);
-            if let Some(id) = machine_id
-                && site_explorer_health_report_needs_update(
-                    previous_health_report,
-                    &new_health_report,
-                )
+            audit_report
+                .report
+                .update_in_alert_since(audit_report.previous);
+            if site_explorer_health_report_needs_update(audit_report.previous, &audit_report.report)
             {
-                pending_health_report_updates.push((id, new_health_report));
+                pending_health_report_updates.push((id, audit_report.report));
             }
         }
         metrics.record_phase_latency("audit_compute", audit_compute_start.elapsed());
@@ -1122,12 +1044,85 @@ impl SiteExplorer {
         &self,
         metrics: &mut SiteExplorationMetrics,
     ) -> SiteExplorerResult<SiteIdentifiedHosts> {
-        let run_context = self.acknowledge_site_explorer_suppressions().await?;
-        self.check_preconditions(metrics).await?;
+        let suppressions = self.acknowledge_site_explorer_suppressions().await?;
+        let sitewide_bmc_password = self
+            .endpoint_explorer
+            .load_sitewide_bmc_password()
+            .await
+            .map_err(|err| SiteExplorerError::EndpointExplorationError {
+                action: "load_sitewide_bmc_password",
+                err,
+            })?;
 
         let update_explored_endpoints_start = Instant::now();
-        let (expected_endpoint_index, explored_this_run) = self
-            .update_explored_endpoints(metrics, &run_context)
+        let expected_load_start = Instant::now();
+        let expected = ExpectedInventory::load(&self.database_connection).await?;
+        metrics.record_phase_latency(
+            "update_explored_endpoints_expected_load",
+            expected_load_start.elapsed(),
+        );
+        metrics.record_expected_inventory_counts(&expected);
+        let sku_device_types = expected
+            .load_sku_device_types(&self.database_connection)
+            .await?;
+        metrics.record_expected_inventory_skus(&expected, sku_device_types);
+        let reconcile_start = Instant::now();
+        self.expected_interface_reconciler
+            .reconcile(&expected, suppressions.suppressed_bmc_macs())
+            .await;
+        metrics.record_phase_latency(
+            "update_explored_endpoints_preallocate",
+            reconcile_start.elapsed(),
+        );
+        let report_load_start = Instant::now();
+        let explored_endpoints =
+            db::explored_endpoints::find_all(&self.database_connection).await?;
+        let report_load_duration = report_load_start.elapsed();
+        let (expected_endpoint_index, load_metrics) =
+            ExploredEndpointIndex::load(&self.database_connection, expected).await?;
+        metrics.record_endpoint_index_load(
+            load_metrics,
+            report_load_duration,
+            explored_endpoints.len(),
+        );
+        let explored_endpoints = explored_endpoints
+            .into_iter()
+            .map(|endpoint| (endpoint.address, endpoint))
+            .collect::<HashMap<_, _>>();
+
+        let ExploredEndpointCandidates {
+            eligible: exploration_candidates,
+            stale_addresses: stale_endpoints,
+        } = ExploredEndpointCandidates::new(
+            &expected_endpoint_index,
+            &explored_endpoints,
+            &suppressions,
+            &self.instrumentation,
+        );
+        metrics.record_update_explored_endpoints_count(
+            "stale_delete_candidates",
+            stale_endpoints.len(),
+        );
+        let delete_stale_start = Instant::now();
+        if !stale_endpoints.is_empty() {
+            let mut txn = self.txn_begin().await?;
+            db::explored_endpoints::delete_many(&mut txn, &stale_endpoints).await?;
+            txn.commit().await?;
+        }
+        metrics.record_phase_latency(
+            "update_explored_endpoints_delete_stale",
+            delete_stale_start.elapsed(),
+        );
+
+        let explored_this_run = self
+            .update_explored_endpoints(
+                &expected_endpoint_index,
+                &explored_endpoints,
+                exploration_candidates,
+                metrics,
+                &suppressions,
+                &sitewide_bmc_password,
+            )
             .await?;
         let ExploredThisRun {
             endpoints: explored_this_run,
@@ -1146,11 +1141,34 @@ impl SiteExplorer {
         // 2b) If the endpoint is for a host: make sure that the host is on and that infinite boot is enabled. Otherwise, we will not be able to provision the DPU appropriately
         // once we create a managed host and add it to the state machine.
         let identify_machines_to_ingest_start = Instant::now();
+        // Probing can finish preingestion after the earlier index was loaded.
+        // Share this fresh read with inventory creation instead of decoding the
+        // switch and power shelf reports again unless a periodic pass refreshes them.
+        let mut completed_endpoints =
+            db::explored_endpoints::find_all_preingestion_complete(&self.database_connection)
+                .await?;
+        let mut inventory_endpoints = Some(
+            completed_endpoints
+                .extract_if(.., |endpoint| {
+                    endpoint.report.is_power_shelf() || endpoint.report.is_switch()
+                })
+                .filter(|endpoint| {
+                    endpoint.report.endpoint_type == EndpointType::Bmc
+                        && (expected_endpoint_index
+                            .matched_expected_power_shelf(&endpoint.address)
+                            .is_some()
+                            || expected_endpoint_index
+                                .matched_expected_switch(&endpoint.address)
+                                .is_some())
+                })
+                .collect::<Vec<_>>(),
+        );
         let (explored_dpus, explored_hosts, already_ingested_bmc_ips) = self
             .identify_machines_to_ingest(
                 metrics,
+                completed_endpoints,
                 &expected_endpoint_index,
-                &run_context,
+                suppressions.suppressed_bmc_macs(),
                 &refreshed_this_run,
             )
             .await?;
@@ -1176,12 +1194,7 @@ impl SiteExplorer {
         // physical card. BF4 does not expose that serial on the DPU system
         // object, so this uses `EndpointExplorationReport::dpu_pairing_serial_number`
         // rather than reading `systems[0].serial_number` directly.
-        let mut dpu_sn_to_endpoint = HashMap::new();
-        for (_, ep) in explored_dpus {
-            if let Some(sn) = ep.report.dpu_pairing_serial_number() {
-                dpu_sn_to_endpoint.insert(sn.to_string(), ep);
-            }
-        }
+        let dpu_sn_to_endpoint = HostDpuMatches::index_dpus(explored_dpus.values());
 
         let mut candidates = Vec::with_capacity(explored_hosts.len());
         for (_, ep) in explored_hosts {
@@ -1210,6 +1223,7 @@ impl SiteExplorer {
                     &dpu_sn_to_endpoint,
                     expected_machine,
                     host_dpu_policy,
+                    &self.config.host_bluefield_rules,
                 )),
             };
             candidates.push(IngestionCandidate {
@@ -1221,6 +1235,9 @@ impl SiteExplorer {
         }
 
         let mut configured_candidates = Vec::with_capacity(candidates.len());
+        // Retain fresh observations even when creation policy rejects their
+        // matching, so existing-host reconciliation can select its own work.
+        let mut unmatched_host_reports = Vec::new();
         for candidate in candidates {
             let dpus = match candidate.dpu_matches {
                 Some(dpu_matches) => {
@@ -1233,6 +1250,7 @@ impl SiteExplorer {
                         )
                         .await
                     else {
+                        unmatched_host_reports.push(candidate.endpoint);
                         continue;
                     };
                     dpus
@@ -1248,11 +1266,16 @@ impl SiteExplorer {
             });
         }
 
-        let (mut identified_hosts, boot_interfaces) =
-            MachineCreator::identify_managed_hosts(configured_candidates, metrics);
+        let (mut identified_hosts, boot_interfaces, unmatched_reports) =
+            MachineCreator::identify_managed_hosts(
+                configured_candidates,
+                metrics,
+                &self.instrumentation,
+            );
+
+        unmatched_host_reports.extend(unmatched_reports);
 
         let mut txn = self.txn_begin().await?;
-        Self::persist_identified_managed_hosts(&mut txn, &identified_hosts).await?;
         boot_interfaces.persist(&mut txn).await?;
         nic_boot_interfaces.persist(&mut txn).await?;
         txn.commit().await?;
@@ -1263,20 +1286,63 @@ impl SiteExplorer {
         );
 
         self.inventory_creator
-            .create_inventory(
+            .create_hosts(
                 metrics,
                 &mut identified_hosts,
                 &expected_endpoint_index,
                 &already_ingested_bmc_ips,
+                suppressions.suppressed_bmc_macs(),
+                &mut inventory_endpoints,
+            )
+            .await;
+
+        let reconcile_hosts_start = Instant::now();
+        let reconcile_hosts_res = self
+            .host_reconciler
+            .run_single_iteration(
+                identified_hosts.iter().map(|host| &host.explored_host),
+                identified_hosts
+                    .iter()
+                    .map(|host| (host.explored_host.host_bmc_ip, &host.report))
+                    .chain(
+                        unmatched_host_reports
+                            .iter()
+                            .map(|endpoint| (endpoint.address, &endpoint.report)),
+                    ),
+                &expected_endpoint_index,
+                &already_ingested_bmc_ips,
                 &explored_this_run,
-                &run_context.suppressed_bmc_macs,
+            )
+            .await;
+        metrics.record_phase_latency("reconcile_hosts", reconcile_hosts_start.elapsed());
+        if let Err(error) = reconcile_hosts_res {
+            tracing::warn!(
+                %error,
+                "Desired boot-interface reconciliation pass failed; a later Site Explorer run will retry"
+            );
+        }
+        // Rejected reports are only retained for reconciliation; release them
+        // before audit loads the full endpoint set for health reporting.
+        drop(unmatched_host_reports);
+
+        self.inventory_creator
+            .create_switches_and_power_shelves(
+                metrics,
+                &expected_endpoint_index,
+                suppressions.suppressed_bmc_macs(),
+                inventory_endpoints.as_deref(),
             )
             .await?;
+        drop(inventory_endpoints);
 
         // Audit after everything has been explored, identified, and created.
         let audit_exploration_results_start = Instant::now();
-        self.audit_exploration_results(metrics, &expected_endpoint_index)
-            .await?;
+        self.audit_exploration_results(
+            metrics,
+            &expected_endpoint_index,
+            identified_hosts.iter().map(|host| &host.explored_host),
+        )
+        .await?;
         metrics.record_phase_latency(
             "audit_exploration_results",
             audit_exploration_results_start.elapsed(),
@@ -1287,19 +1353,13 @@ impl SiteExplorer {
         // so MACs that never return don't occupy table rows indefinitely.
         // (A no-op without a window: records wait for their machine.)
         if self.config.retained_boot_interface_window.is_some() {
-            let mut txn = self
-                .database_connection
-                .begin()
-                .await
-                .map_err(|e| DatabaseError::new("begin retained boot interface sweep", e))?;
+            let mut txn = self.database_connection.txn_begin().await?;
             let swept = db::retained_boot_interface::delete_expired(
                 &mut txn,
                 self.config.retained_boot_interface_window,
             )
             .await?;
-            txn.commit()
-                .await
-                .map_err(|e| DatabaseError::new("end retained boot interface sweep", e))?;
+            txn.commit().await?;
             if swept > 0 {
                 tracing::info!(
                     removed_retained_boot_interface_count = swept,
@@ -1334,48 +1394,38 @@ impl SiteExplorer {
             .collect())
     }
 
-    /// identify_machines_to_ingest returns two maps and a set.
+    /// Identifies machines from the completed reports read after probing,
+    /// with switch and power-shelf reports already separated by the caller.
     /// The first map returned identifies all of the DPUs that site explorer will try to ingest.
-    /// The latter identifies all of the hosts the the site explorer will try to ingest.
+    /// The second map identifies all of the hosts that site explorer will try to ingest.
     /// Both map from machine BMC IP address to the corresponding explored endpoint.
     /// The set holds the BMC IPs that already belong to an ingested machine, so
     /// `create_machines` can skip existing hosts without reading it again.
     async fn identify_machines_to_ingest(
         &self,
         metrics: &mut SiteExplorationMetrics,
+        explored_endpoints: Vec<ExploredEndpoint>,
         expected_endpoint_index: &ExploredEndpointIndex,
-        run_context: &SiteExplorerRunContext,
+        suppressed_bmc_macs: &HashSet<MacAddress>,
         refreshed_this_run: &HashSet<IpAddr>,
     ) -> SiteExplorerResult<(
         HashMap<IpAddr, ExploredEndpoint>,
         HashMap<IpAddr, ExploredEndpoint>,
         HashSet<IpAddr>,
     )> {
-        let mut txn = self.txn_begin().await?;
-
-        // TODO: We reload the endpoint list even though we just regenerated it
-        // Could optimize this by keeping it in memory. But since the manipulations
-        // are quite complicated in the previous step, this makes things much easier
-        let explored_endpoints =
-            db::explored_endpoints::find_all_preingestion_complete(&mut txn).await?;
-
         // Ingested BMC IPs are read once for the whole loop and for `create_machines`
         // rather than per endpoint. The iteration work lock makes site-explorer the
         // only writer that ingests machines, so the snapshot stays exact until
         // `create_machines` starts creating.
         let already_ingested_bmc_ips =
-            db::machine_topology::find_all_ingested_bmc_ips(&mut txn).await?;
-
-        txn.commit().await?;
+            db::machine_topology::find_all_ingested_bmc_ips(&self.database_connection).await?;
 
         let mut explored_dpus = HashMap::new();
         let mut explored_hosts = HashMap::new();
         let mut host_endpoints = Vec::new();
         for ep in explored_endpoints.into_iter() {
             if let Some(bmc_interface) = expected_endpoint_index.underlay_interface(&ep.address)
-                && run_context
-                    .suppressed_bmc_macs
-                    .contains(&bmc_interface.mac_address)
+                && suppressed_bmc_macs.contains(&bmc_interface.mac_address)
             {
                 tracing::info!(
                     bmc_ip_address = %ep.address,
@@ -1386,14 +1436,6 @@ impl SiteExplorer {
             }
 
             if ep.report.endpoint_type != EndpointType::Bmc {
-                continue;
-            }
-
-            if ep.report.is_power_shelf() {
-                continue;
-            }
-
-            if ep.report.is_switch() {
                 continue;
             }
 
@@ -1514,7 +1556,7 @@ impl SiteExplorer {
                 );
                 metrics.increment_dpu_migration_signal(DpuMigrationSignal::ResetRequested);
 
-                if let Err(err) = self.redfish_powercycle(ep.address).await {
+                if let Err(err) = self.redfish_powercycle(ep).await {
                     tracing::warn!(
                         bmc_ip_address = %ep.address,
                         error = %err,
@@ -1613,23 +1655,6 @@ impl SiteExplorer {
         cfg_status
     }
 
-    async fn persist_identified_managed_hosts(
-        txn: &mut Transaction<'_>,
-        managed_hosts: &[IdentifiedManagedHost],
-    ) -> SiteExplorerResult<()> {
-        db::explored_managed_host::update(
-            txn,
-            managed_hosts
-                .iter()
-                .map(|identified| &identified.explored_host)
-                .collect::<Vec<_>>()
-                .as_slice(),
-        )
-        .await?;
-
-        Ok(())
-    }
-
     /// Sends a mode-setting request when the DPU reports a different current mode.
     ///
     /// Returns `false` after a successful request, `true` when no request is
@@ -1666,7 +1691,12 @@ impl SiteExplorer {
         let interface = self.find_machine_interface_for_ip(dpu_ep.address).await?;
 
         self.bmc_client
-            .set_nic_mode(bmc_target_addr, &interface, target_operating_mode)
+            .set_nic_mode(
+                bmc_target_addr,
+                &interface,
+                Some(&dpu_ep.report),
+                target_operating_mode,
+            )
             .await
             .map_err(|err| SiteExplorerError::EndpointExplorationError {
                 action: "set_nic_mode",
@@ -1676,36 +1706,37 @@ impl SiteExplorer {
         Ok(false)
     }
 
-    /// Checks if all data that a site exploration run requires is actually configured
-    ///
-    /// Doing this upfront avoids the risk of trying to log into BMCs without
-    /// the necessary credentials - which could trigger a lockout.
-    async fn check_preconditions(
-        &self,
-        metrics: &mut SiteExplorationMetrics,
-    ) -> SiteExplorerResult<()> {
-        self.endpoint_explorer
-            .check_preconditions(metrics)
-            .await
-            .map_err(|err| SiteExplorerError::EndpointExplorationError {
-                action: "check_preconditions",
-                err,
-            })
-    }
-
     /// Loads the run's suppressed and DPF-provisioning BMC sets, acknowledging
     /// pending suppressions that require endpoint guards. DPF provisioning does
     /// not wait for acknowledgement.
     async fn acknowledge_site_explorer_suppressions(
         &self,
-    ) -> SiteExplorerResult<SiteExplorerRunContext> {
+    ) -> SiteExplorerResult<SiteExplorerSuppressions> {
         let suppressions = db::bmc_suppression::find_all_by_subsystem(
             &self.database_connection,
             BmcSuppressionSubsystem::SiteExplorer,
         )
         .await?;
+        let rotation_macs = suppressions
+            .iter()
+            .filter(|suppression| {
+                suppression.source
+                    == model::bmc_suppression::BmcSuppressionSource::BmcCredentialRotation
+            })
+            .map(|suppression| suppression.bmc_mac_address)
+            .collect::<Vec<_>>();
+        let recovering = if rotation_macs.is_empty() {
+            Vec::new()
+        } else {
+            db::dpf_bmc_rotation::detached_macs(&self.database_connection, &rotation_macs).await?
+        };
         let suppressed_bmc_macs = suppressions
             .iter()
+            .filter(|suppression| {
+                suppression.source
+                    != model::bmc_suppression::BmcSuppressionSource::BmcCredentialRotation
+                    || !recovering.contains(&suppression.bmc_mac_address)
+            })
             .map(|suppression| suppression.bmc_mac_address)
             .collect();
 
@@ -1758,383 +1789,55 @@ impl SiteExplorer {
         }
         drop(guards);
 
-        Ok(SiteExplorerRunContext {
+        Ok(SiteExplorerSuppressions::new(
             suppressed_bmc_macs,
             dpf_provisioning_bmc_macs,
-        })
+        ))
     }
 
-    /// Returns the endpoint index and the addresses explored in this run.
-    async fn update_explored_endpoints(
+    fn prepare_exploration_plan<'a>(
         &self,
-        metrics: &mut SiteExplorationMetrics,
-        run_context: &SiteExplorerRunContext,
-    ) -> SiteExplorerResult<(ExploredEndpointIndex, ExploredThisRun)> {
-        let load_start = Instant::now();
-        let mut txn = self.txn_begin().await?;
-
-        let underlay_segments =
-            db::network_segment::list_segment_ids(&mut txn, Some(NetworkSegmentType::Underlay))
-                .await?;
-        // A BMC that shares the host network is preallocated on a HostInband segment so scan
-        // those too, but only for BMC interfaces. The host in-band NIC also DHCPs onto a
-        // HostInband segment with no machine_id and must never be treated as a Redfish endpoint.
-        let host_inband_segments =
-            db::network_segment::list_segment_ids(&mut txn, Some(NetworkSegmentType::HostInband))
-                .await?;
-        let explored_endpoints = db::explored_endpoints::find_all(txn.as_pgconn()).await?;
-        let expected_switches = db::expected_switch::find_all(&mut txn).await?;
-        let expected_machines = db::expected_machine::find_all(&mut txn).await?;
-        let expected_power_shelves = db::expected_power_shelf::find_all(&mut txn).await?;
-
-        // Load SKU information for expected machines to record metrics
-        let sku_ids: Vec<&str> = expected_machines
-            .iter()
-            .filter_map(|em| em.data.sku_id.as_deref())
-            .collect();
-        let skus = db::sku::find(&mut txn, &sku_ids).await?;
-
-        txn.commit().await?;
-        metrics.record_phase_latency("update_explored_endpoints_load", load_start.elapsed());
-
-        let explored_endpoint_count = explored_endpoints.len();
-        let expected_switch_count = expected_switches.len();
-        let expected_machine_count = expected_machines.len();
-        let expected_power_shelf_count = expected_power_shelves.len();
-        metrics.record_update_explored_endpoints_count(
-            "explored_endpoints_loaded",
-            explored_endpoint_count,
-        );
-        metrics.record_update_explored_endpoints_count("expected_switches", expected_switch_count);
-        metrics.record_update_explored_endpoints_count("expected_machines", expected_machine_count);
-        metrics.record_update_explored_endpoints_count(
-            "expected_power_shelves",
-            expected_power_shelf_count,
-        );
-
-        // Create a map of sku_id -> device_type for quick lookup
-        let sku_device_types: HashMap<String, Option<String>> = skus
-            .into_iter()
-            .map(|sku| (sku.id, sku.device_type))
-            .collect();
-
-        // Record Expected Machine metrics and create initial Fixed
-        // reservations. DHCP inserts Retained allocations as `Static`; later
-        // inventory passes leave existing allocation types unchanged.
-        let preallocate_start = Instant::now();
-        for expected_machine in &expected_machines {
-            let device_type = expected_machine
-                .data
-                .sku_id
-                .as_ref()
-                .and_then(|sku_id| sku_device_types.get(sku_id))
-                .and_then(|dt| dt.as_deref());
-            metrics.increment_expected_machines_sku_count(
-                expected_machine.data.sku_id.as_deref(),
-                device_type,
-            );
-
-            if run_context
-                .suppressed_bmc_macs
-                .contains(&expected_machine.bmc_mac_address)
-            {
-                tracing::info!(
-                    bmc_mac_address = %expected_machine.bmc_mac_address,
-                    "Skipping network reservation preallocation for suppressed expected machine",
-                );
-                continue;
-            }
-
-            // Compatibility columns may be the only Host BMC configuration on
-            // rows created before the nested role existed. Resolve that one
-            // declaration in memory, then skip any stored entry at the BMC
-            // identity so Site Explorer applies its policy exactly once.
-            let host_bmc = expected_machine.effective_host_bmc();
-            try_apply_expected_interface(
-                &self.database_connection,
-                expected_machine,
-                &host_bmc,
-                self.config.retained_boot_interface_window,
-            )
-            .await;
-            for nic in
-                expected_machine.data.interfaces.iter().filter(|interface| {
-                    interface.mac_address != Some(expected_machine.bmc_mac_address)
-                })
-            {
-                try_apply_expected_interface(
-                    &self.database_connection,
-                    expected_machine,
-                    nic,
-                    self.config.retained_boot_interface_window,
-                )
-                .await;
-            }
-        }
-
-        for expected_switch in &expected_switches {
-            if run_context
-                .suppressed_bmc_macs
-                .contains(&expected_switch.bmc_mac_address)
-            {
-                tracing::info!(
-                    bmc_mac_address = %expected_switch.bmc_mac_address,
-                    "Skipping network reservation preallocation for suppressed expected switch",
-                );
-                continue;
-            }
-
-            if let Some(bmc_ip) = expected_switch.bmc_ip_address {
-                try_preallocate_one(
-                    &self.database_connection,
-                    expected_switch.bmc_mac_address,
-                    bmc_ip,
-                    InterfaceType::Bmc,
-                    "expected_switch BMC",
-                    self.config.retained_boot_interface_window,
-                )
-                .await;
-            }
-            // NVOS static IP: handler-side validation pairs `nvos_ip_address` with
-            // exactly one `nvos_interfaces` entry (the single wired NVOS port).
-            // Re-check here, with the failure case being a
-            // log and skip for this pass.
-            if let Some(nvos_ip) = expected_switch.nvos_ip_address {
-                match expected_switch.nvos_mac_addresses().as_slice() {
-                    [nvos_mac] => {
-                        try_preallocate_one(
-                            &self.database_connection,
-                            *nvos_mac,
-                            nvos_ip,
-                            InterfaceType::Data,
-                            "expected_switch NVOS",
-                            self.config.retained_boot_interface_window,
-                        )
-                        .await;
-                    }
-                    macs => {
-                        tracing::warn!(
-                            bmc_mac_address = %expected_switch.bmc_mac_address,
-                            nvos_ip_address = %nvos_ip,
-                            nvos_mac_address_count = macs.len(),
-                            "Skipping NVOS preallocation: nvos_ip_address requires exactly one nvos_interfaces entry"
-                        );
-                    }
-                }
-            }
-        }
-
-        for expected_power_shelf in &expected_power_shelves {
-            if run_context
-                .suppressed_bmc_macs
-                .contains(&expected_power_shelf.bmc_mac_address)
-            {
-                tracing::info!(
-                    bmc_mac_address = %expected_power_shelf.bmc_mac_address,
-                    "Skipping network reservation preallocation for suppressed expected power shelf",
-                );
-                continue;
-            }
-
-            if let Some(bmc_ip) = expected_power_shelf.bmc_ip_address {
-                try_preallocate_one(
-                    &self.database_connection,
-                    expected_power_shelf.bmc_mac_address,
-                    bmc_ip,
-                    InterfaceType::Bmc,
-                    "expected_power_shelf BMC",
-                    self.config.retained_boot_interface_window,
-                )
-                .await;
-            }
-        }
-        metrics.record_phase_latency(
-            "update_explored_endpoints_preallocate",
-            preallocate_start.elapsed(),
-        );
-
-        let expected_count = expected_machines.len();
-        let expected_host_bmc_macs = expected_machines
-            .iter()
-            .map(|machine| machine.bmc_mac_address)
-            .collect::<HashSet<_>>();
-        let expected_bmc_macs = expected_machines
-            .iter()
-            .map(|machine| machine.bmc_mac_address)
-            // A DpuBmc interface is the Redfish endpoint of a DPU declared on
-            // its host.
-            .chain(
-                expected_machines
-                    .iter()
-                    .flat_map(|machine| &machine.data.interfaces)
-                    .filter(|interface| {
-                        interface.role == model::expected_machine::ExpectedInterfaceRole::DpuBmc
-                    })
-                    .filter_map(|interface| interface.mac_address),
-            )
-            .chain(
-                expected_switches
-                    .iter()
-                    .map(|switch| switch.bmc_mac_address),
-            )
-            .chain(
-                expected_power_shelves
-                    .iter()
-                    .map(|power_shelf| power_shelf.bmc_mac_address),
-            )
-            .collect::<HashSet<_>>();
-        let expected_non_redfish_interface_macs = expected_machines
-            .iter()
-            .flat_map(|machine| &machine.data.interfaces)
-            .filter(|interface| {
-                // A DpuOs interface terminates on the DPU operating system,
-                // not its management controller. Redfish is exposed through
-                // the separate DpuBmc interface.
-                interface.role == model::expected_machine::ExpectedInterfaceRole::DpuOs
-            })
-            .filter_map(|interface| interface.mac_address)
-            .chain(
-                expected_switches
-                    .iter()
-                    .flat_map(|switch| switch.nvos_mac_addresses()),
-            )
-            // An explicit BMC identity wins if legacy data assigns the same
-            // MAC address to both a BMC and an OS interface.
-            .filter(|mac_address| !expected_bmc_macs.contains(mac_address))
-            .collect::<HashSet<_>>();
-
-        // Tenant and Admin segments are never Redfish discovery networks. The
-        // Underlay may contain DPU OS and switch NVOS data interfaces, so keep
-        // their explicit MACs out of the scan unless a MAC is also an expected
-        // BMC identity. Host remains the compatibility default for legacy
-        // ExpectedMachine entries, and DPU BMC interfaces remain eligible.
-        //
-        // Load interfaces after allocation reconciliation so this iteration
-        // also sees newly-created fixed reservations.
-        let interface_load_start = Instant::now();
-        let mut txn = self.txn_begin().await?;
-        let interfaces = db::machine_interface::find_all(&mut txn).await?;
-        txn.commit().await?;
-        metrics.record_phase_latency(
-            "update_explored_endpoints_interface_load",
-            interface_load_start.elapsed(),
-        );
-
-        let build_index_start = Instant::now();
-        let scannable_interfaces: Vec<MachineInterfaceSnapshot> = interfaces
-            .into_iter()
-            .filter(|iface| {
-                let underlay = underlay_segments.contains(&iface.segment_id)
-                    && should_scan_underlay_interface_for_redfish(
-                        iface,
-                        &expected_non_redfish_interface_macs,
-                    );
-                // Host data interfaces also DHCP on HostInband. Only scan BMC
-                // rows plus an anonymous row at an ExpectedMachine BMC identity,
-                // which covers historical rows that were left typed as Data.
-                let host_inband = host_inband_segments.contains(&iface.segment_id)
-                    && should_scan_host_inband_interface_for_redfish(
-                        iface,
-                        &expected_host_bmc_macs,
-                    );
-                underlay || host_inband
-            })
-            .collect();
-        let scannable_interface_count = scannable_interfaces.len();
-        metrics.record_update_explored_endpoints_count(
-            "scannable_interfaces",
-            scannable_interface_count,
-        );
-
-        // Start an index of all scannable interfaces, expected machines, expected power shelves, and expected switches.
-        let index = ExploredEndpointIndex::builder(explored_endpoints, scannable_interfaces)
-            .with_expected_machines(expected_machines)
-            .with_expected_switches(expected_switches)
-            .with_expected_power_shelves(expected_power_shelves)
-            .build();
-        metrics.record_phase_latency(
-            "update_explored_endpoints_build_index",
-            build_index_start.elapsed(),
-        );
-
-        // If a previously explored endpoint is not part of `MachineInterfaces` anymore,
-        // we can delete knowledge about it. Otherwise we might try to refresh the
-        // information about the endpoint
-        let plan_start = Instant::now();
-        let mut delete_endpoints = Vec::new();
-        let mut candidates: Vec<Candidate<'_>> =
-            Vec::with_capacity(index.explored_endpoints().len());
-        for (address, endpoint) in index.explored_endpoints() {
-            match index.underlay_interface(address) {
-                Some(iface) => {
-                    if run_context.suppressed_bmc_macs.contains(&iface.mac_address) {
-                        if run_context
-                            .dpf_provisioning_bmc_macs
-                            .contains(&iface.mac_address)
-                        {
-                            suppression::record_deferred(
-                                *address,
-                                suppression::ExplorationRequest::Periodic,
-                            );
-                        }
-                        tracing::info!(bmc_ip_address = %address, bmc_mac_address = %iface.mac_address, "Skipping exploration of suppressed BMC");
-                        continue;
-                    }
-                    candidates.push((*address, iface, endpoint));
-                }
-                None => {
-                    if endpoint.report.is_power_shelf() {
-                        tracing::info!(bmc_ip_address = %address, "Retaining power shelf endpoint with no underlay interface; power shelves are sourced from their expected static IP");
-                    } else {
-                        delete_endpoints.push(*address)
-                    }
-                }
-            }
-        }
-        metrics.record_update_explored_endpoints_count(
-            "stale_delete_candidates",
-            delete_endpoints.len(),
-        );
-
-        // The unknown endpoints can quickly be cleaned up
-        let delete_stale_start = Instant::now();
-        if !delete_endpoints.is_empty() {
-            let mut txn = self.txn_begin().await?;
-            db::explored_endpoints::delete_many(&mut txn, &delete_endpoints).await?;
-            txn.commit().await?;
-        }
-        metrics.record_phase_latency(
-            "update_explored_endpoints_delete_stale",
-            delete_stale_start.elapsed(),
-        );
-
+        index: &'a ExploredEndpointIndex,
+        explored_endpoints: &HashMap<IpAddr, ExploredEndpoint>,
+        candidates: Vec<Candidate<'a>>,
+        suppressions: &SiteExplorerSuppressions,
+    ) -> ExplorationPlan<'a> {
         // If there is a MachineInterface and no previously discovered information,
         // we need to detect it. This includes both regular machines, PowerShelves
         // and Switches.
         let unexplored_endpoints = index
-            .get_unexplored_endpoints()
+            .get_unexplored_endpoints(explored_endpoints)
             .into_iter()
             .filter(|(address, iface)| {
-                if run_context
-                    .suppressed_bmc_macs
-                    .contains(&iface.mac_address)
-                {
-                    if run_context.dpf_provisioning_bmc_macs.contains(&iface.mac_address) {
-                        suppression::record_deferred(*address, suppression::ExplorationRequest::Periodic);
-                    }
-                    tracing::info!(bmc_ip_address = %address, bmc_mac_address = %iface.mac_address, "Skipping exploration of suppressed BMC");
-                    return false;
-                }
-                true
+                !suppressions.should_skip_periodic_probe(
+                    *address,
+                    iface.mac_address,
+                    &self.instrumentation,
+                )
             })
             .collect::<Vec<_>>();
-        let plan = plan_explorations(
+        ExplorationPlan::new(
             candidates,
             unexplored_endpoints,
             self.config.explorations_per_run as usize,
-            &expected_bmc_macs,
+            index.expected_bmc_macs(),
             self.config.exploration_timeouts_before_prevent_allocations,
-        );
+        )
+    }
+
+    /// Returns the addresses probed and the reports refreshed in this run.
+    async fn update_explored_endpoints<'a>(
+        &self,
+        index: &'a ExploredEndpointIndex,
+        explored_endpoints: &HashMap<IpAddr, ExploredEndpoint>,
+        candidates: Vec<Candidate<'a>>,
+        metrics: &mut SiteExplorationMetrics,
+        suppressions: &SiteExplorerSuppressions,
+        sitewide_bmc_password: &SiteWideBmcPassword,
+    ) -> SiteExplorerResult<ExploredThisRun> {
+        let plan_start = Instant::now();
+        let plan =
+            self.prepare_exploration_plan(index, explored_endpoints, candidates, suppressions);
         for (kind, count) in plan.counts() {
             metrics.record_update_explored_endpoints_count(kind, count);
         }
@@ -2147,8 +1850,9 @@ impl SiteExplorer {
             routine,
             ..
         } = plan;
+        let port = self.config.override_target_port.unwrap_or(443);
         let explored = |(address, iface, endpoint)| Endpoint {
-            address,
+            target: SocketAddr::new(address, port),
             iface,
             last_explored: Some(endpoint),
             pause_ingestion_and_poweron: endpoint.pause_ingestion_and_poweron,
@@ -2159,7 +1863,7 @@ impl SiteExplorer {
             let pause_ingestion_and_poweron =
                 pause_ingestion_and_poweron(index.expected(), &iface.mac_address);
             explore_endpoint_data.push(Endpoint {
-                address,
+                target: SocketAddr::new(address, port),
                 iface,
                 last_explored: None,
                 pause_ingestion_and_poweron,
@@ -2168,156 +1872,72 @@ impl SiteExplorer {
         }
         explore_endpoint_data.extend(refresh_waits.into_iter().map(explored));
         explore_endpoint_data.extend(routine.into_iter().map(explored));
+        let concurrency = exploration_concurrency(self.config.concurrent_explorations);
+        let planned_macs = explore_endpoint_data
+            .iter()
+            .map(|endpoint| endpoint.iface.mac_address)
+            .unique()
+            .collect::<Vec<_>>();
+        let root_credentials = futures_util::stream::iter(planned_macs)
+            .map(|mac| async move {
+                let credentials = self.endpoint_explorer.load_bmc_root_credentials(mac).await;
+                (mac, PlannedBmcRootCredentials::from_pointee(credentials))
+            })
+            .buffer_unordered(concurrency)
+            .collect::<HashMap<_, _>>()
+            .await;
         metrics.record_phase_latency("update_explored_endpoints_plan", plan_start.elapsed());
 
-        let task_set = FuturesUnordered::new();
-        let concurrency_limiter = Arc::new(tokio::sync::Semaphore::new(exploration_concurrency(
-            self.config.concurrent_explorations,
-        )));
-
-        // Record the difference between the total expected machine count and
-        // the number of expected machines we've actually "seen."
-        metrics.endpoint_explorations_expected_machines_missing_overall_count =
-            expected_count - index.all_matched_expected_machines().len();
-        let fw_config_snapshot = Arc::new(
-            self.endpoint_exploration_service
-                .firmware_config_snapshot()
-                .await?,
-        );
+        let concurrency_limiter = tokio::sync::Semaphore::new(concurrency);
 
         let probe_start = Instant::now();
-        for endpoint in explore_endpoint_data.into_iter() {
-            let endpoint_exploration_service = self.endpoint_exploration_service.clone();
-            let concurrency_limiter = concurrency_limiter.clone();
-
-            let bmc_target_port = self.config.override_target_port.unwrap_or(443);
-            let bmc_target_addr = SocketAddr::new(endpoint.address, bmc_target_port);
-            let fw_config_snapshot = fw_config_snapshot.clone();
-            let database_connection = self.database_connection.clone();
-
-            task_set.push(
-                async move {
-                    let start = Instant::now();
-                    let mut steps = EndpointExplorationStepDurations::default();
-
-                    // Acquire a permit which will block more than `concurrent_explorations`
-                    // tasks from running.
-                    // Note that assigning the permit to a named variable is necessary
-                    // to make it live until the end of the scope. Using `_` would
-                    // immediately dispose the permit.
-                    let _permit = concurrency_limiter
-                        .acquire()
-                        .await
-                        .expect("Semaphore can't be closed");
-
-                    let Some(probe) = endpoint_exploration_service
-                        .try_explore_endpoint(
-                            bmc_target_addr,
-                            endpoint.iface,
-                            endpoint.expected,
-                            endpoint
-                                .last_explored
-                                .and_then(|e| e.report.last_exploration_error.as_ref()),
-                            endpoint
-                                .last_explored
-                                .and_then(ExploredEndpoint::boot_interface_target)
-                                .map(Into::into),
-                        )
-                        .await
-                    else {
-                        tracing::info!(
-                            bmc_ip_address = %endpoint.address,
-                            "Skipping periodic endpoint exploration; endpoint already in progress"
-                        );
-                        return Ok(None);
-                    };
-                    steps.redfish_explore = probe.redfish_explore_duration;
-                    let mut result = probe.result;
-
-                    if let Err(error) = &result {
-                        // For logging purposes
-                        let failure_context_load_start = Instant::now();
-                        let machine_state = match get_machine_state_by_bmc_ip(
-                            &database_connection,
-                            &endpoint.address.to_string(),
-                        )
-                        .await
-                        {
-                            Ok(state) if !state.is_empty() => Some(state),
-                            _ => None,
-                        };
-                        steps.failure_context_load = Some(failure_context_load_start.elapsed());
-                        let schema = error.operator_error_schema();
-                        if let Some(machine_state) = machine_state.as_deref() {
-                            tracing::info!(
-                                endpoint = %bmc_target_addr,
-                                error = %error,
-                                error_code = %schema.error_code,
-                                mitigation = %schema.mitigation_for_log(),
-                                machine_state,
-                                "Failed to explore endpoint"
-                            );
-                        } else {
-                            tracing::info!(
-                                endpoint = %bmc_target_addr,
-                                error = %error,
-                                error_code = %schema.error_code,
-                                mitigation = %schema.mitigation_for_log(),
-                                "Failed to explore endpoint"
-                            );
-                        }
-                    }
-
-                    if let Ok(report) = &mut result {
-                        let report_enrich_start = Instant::now();
-                        enrich_endpoint_exploration_report(report, &fw_config_snapshot);
-                        steps.report_enrich = Some(report_enrich_start.elapsed());
-                    }
-
-                    Ok(Some(EndpointExplorationTaskResult {
+        // Drain all probes before persisting the batch.
+        let mut exploration_results = explore_endpoint_data
+            .into_iter()
+            .map(|endpoint| {
+                let credentials = &root_credentials[&endpoint.iface.mac_address];
+                self.endpoint_exploration_service
+                    .probe_endpoint(
                         endpoint,
-                        result,
-                        exploration_duration: start.elapsed(),
-                        steps,
-                    }))
-                }
-                .in_current_span(),
-            );
-        }
-
-        // We want for all tasks to run to completion here and therefore can't
-        // return early until the `TaskSet` is fully consumed.
-        // If we would return early then some tasks might still work on an object
-        // even thought the next controller iteration already started.
-        // Therefore we drain the `task_set` here completely and record all errors
-        // before returning.
-        let mut exploration_results = task_set
+                        &concurrency_limiter,
+                        credentials,
+                        sitewide_bmc_password,
+                    )
+                    .in_current_span()
+            })
+            .collect::<FuturesUnordered<_>>()
+            .filter_map(std::future::ready)
             .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .collect::<SiteExplorerResult<Vec<_>>>()?
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>();
+            .await;
         // Any transaction touching multiple explored_endpoints needs to sort them the same way to
         // avoid deadlocks: sort by IP.
-        exploration_results.sort_by_key(|result| result.endpoint.address);
+        exploration_results.sort_by_key(|result| result.endpoint.target.ip());
         let probed_endpoints: HashSet<IpAddr> = exploration_results
             .iter()
-            .map(|result| result.endpoint.address)
+            .map(|result| result.endpoint.target.ip())
             .collect();
         // An endpoint counts as refreshed once the database accepts its
         // report, so a report rejected as stale is not trusted later.
         let mut refreshed_endpoints = HashSet::new();
         metrics.record_phase_latency("update_explored_endpoints_probe", probe_start.elapsed());
-        for EndpointExplorationTaskResult { steps, .. } in &exploration_results {
+        for probe in &exploration_results {
             metrics
-                .record_endpoint_exploration_step_latency("redfish_explore", steps.redfish_explore);
-            if let Some(duration) = steps.failure_context_load {
+                .record_endpoint_exploration_step_latency("redfish_explore", probe.redfish_explore);
+            if let Some(duration) = probe.failure_context_load {
                 metrics.record_endpoint_exploration_step_latency("failure_context_load", duration);
             }
-            if let Some(duration) = steps.report_enrich {
-                metrics.record_endpoint_exploration_step_latency("report_enrich", duration);
+        }
+
+        if exploration_results.iter().any(|probe| probe.result.is_ok()) {
+            let firmware = self
+                .endpoint_exploration_service
+                .firmware_config_snapshot()
+                .await?;
+            for report in exploration_results
+                .iter_mut()
+                .filter_map(|probe| probe.result.as_mut().ok())
+            {
+                enrich_endpoint_exploration_report(report, &firmware);
             }
         }
 
@@ -2340,34 +1960,27 @@ impl SiteExplorer {
         let mut firmware_version_update_attempts = 0;
 
         for EndpointExplorationTaskResult {
-            endpoint,
-            result,
-            exploration_duration,
-            ..
+            endpoint, result, ..
         } in exploration_results
         {
-            let address = endpoint.address;
-            let mut redfish_error = None;
-
+            let address = endpoint.target.ip();
             metrics.endpoint_explorations += 1;
-            metrics
-                .endpoint_exploration_duration
-                .push(exploration_duration);
+            let mut redfish_error = None;
             match &result {
                 Ok(report) => {
                     metrics.endpoint_explorations_success += 1;
-                    if let Some(e) = &report.remediation_error {
-                        redfish_error = Some(e.clone());
-                    }
+                    metrics
+                        .endpoint_exploration_duration
+                        .extend(report.last_exploration_latency);
                 }
-                Err(e) => {
+                Err(failure) => {
+                    metrics.endpoint_exploration_duration.push(failure.latency);
                     *metrics
                         .endpoint_explorations_failures_by_type
-                        .entry(exploration_error_to_metric_label(e))
+                        .entry(exploration_error_to_metric_label(&failure.error))
                         .or_default() += 1;
-
-                    if e.is_redfish() {
-                        redfish_error = Some(e.clone());
+                    if failure.error.is_redfish() {
+                        redfish_error = Some(failure.error.clone());
                     }
                 }
             }
@@ -2404,9 +2017,8 @@ impl SiteExplorer {
                 Some(explored) => {
                     let old_version = explored.report_version;
                     let old_report = &explored.report;
-                    match result {
-                        Ok(mut report) => {
-                            report.last_exploration_latency = Some(exploration_duration);
+                    match &result {
+                        Ok(report) => {
                             if old_report.endpoint_type == EndpointType::Unknown {
                                 tracing::info!(
                                     bmc_ip_address = %address,
@@ -2417,7 +2029,7 @@ impl SiteExplorer {
                             let report_write = db::explored_endpoints::try_update(
                                 address,
                                 old_version,
-                                &report,
+                                report,
                                 false,
                                 &mut txn,
                             )
@@ -2425,26 +2037,30 @@ impl SiteExplorer {
                             endpoint_report_update_attempts += 1;
                             match report_write {
                                 ConditionalWrite::Applied(()) => {
-                                    attester_inventory::record(&report, &mut txn).await?;
+                                    attester_inventory::record(
+                                        report,
+                                        &mut txn,
+                                        &self.instrumentation,
+                                    )
+                                    .await?;
                                     refreshed_endpoints.insert(address);
                                 }
                                 ConditionalWrite::NotApplied(EndpointReportNotCurrent) => {
-                                    // Skip transient remediation: it would use
-                                    // the rejected report's stale endpoint snapshot.
+                                    // Undo topology changes from the rejected report.
                                     txn.rollback().await?;
                                     continue;
                                 }
                             }
                         }
-                        Err(e) => {
+                        Err(failure) => {
                             // If an endpoint can not be explored we don't delete the known information, since it's
                             // still helpful. The failure might just be intermittent.
                             let error_write =
                                 db::explored_endpoints::try_update_last_exploration_error(
                                     address,
                                     old_version,
-                                    &e,
-                                    exploration_duration,
+                                    &failure.error,
+                                    failure.latency,
                                     &mut txn,
                                 )
                                 .await?;
@@ -2464,51 +2080,38 @@ impl SiteExplorer {
                 None => {
                     let should_pause_ingestion_and_poweron =
                         pause_ingestion_and_poweron(index.expected(), &endpoint.iface.mac_address);
-                    match result {
-                        Ok(mut report) => {
-                            report.last_exploration_latency = Some(exploration_duration);
-                            tracing::info!(
-                                bmc_ip_address = %address,
-                                exploration_report = ?report,
-                                "Initial exploration of endpoint"
-                            );
-                            db::explored_endpoints::insert(
-                                address,
-                                &report,
-                                should_pause_ingestion_and_poweron,
-                                &mut txn,
-                            )
+                    let has_fresh_inventory = result.is_ok();
+                    let report = result.unwrap_or_else(EndpointExplorationReport::from);
+                    if has_fresh_inventory {
+                        tracing::info!(
+                            bmc_ip_address = %address,
+                            exploration_report = ?report,
+                            "Initial exploration of endpoint"
+                        );
+                    }
+                    db::explored_endpoints::insert(
+                        address,
+                        &report,
+                        should_pause_ingestion_and_poweron,
+                        &mut txn,
+                    )
+                    .await?;
+                    insert_endpoint_attempts += 1;
+                    if has_fresh_inventory {
+                        attester_inventory::record(&report, &mut txn, &self.instrumentation)
                             .await?;
-                            attester_inventory::record(&report, &mut txn).await?;
-                            insert_endpoint_attempts += 1;
-                            refreshed_endpoints.insert(address);
-                        }
-                        Err(e) => {
-                            // If an endpoint exploration failed we still track the result in the database
-                            // That will avoid immmediatly retrying the exploration in the next run
-                            let mut report = EndpointExplorationReport::new_with_error(e);
-                            report.last_exploration_latency = Some(exploration_duration);
-                            db::explored_endpoints::insert(
-                                address,
-                                &report,
-                                should_pause_ingestion_and_poweron,
-                                &mut txn,
-                            )
-                            .await?;
-                            insert_endpoint_attempts += 1;
-                        }
+                        refreshed_endpoints.insert(address);
                     }
 
                     let power_shelf_manual_ingestion = endpoint
                         .expected
                         .is_some_and(|v| matches!(v, ExpectedEntity::PowerShelf(_)));
 
-                    if !self.config.create_machines.load(Ordering::Relaxed)
-                        || power_shelf_manual_ingestion
-                        || is_endpoint_in_managed_host(address, txn.as_pgconn()).await?
+                    if power_shelf_manual_ingestion
+                        || db::machine_interface::is_bmc_ingested(txn.as_pgconn(), address).await?
                     {
-                        // Manual ingestion must not run automatic setup, and managed BMCs
-                        // must not repeat preingestion for another address. Keep this in the
+                        // Power shelves use manual setup, and ingested devices must not
+                        // repeat preingestion when an endpoint is rediscovered. Keep this in the
                         // insert branch so refreshes preserve explicit preingestion retries.
                         db::explored_endpoints::set_preingestion_complete(address, &mut txn).await?
                     }
@@ -2561,7 +2164,7 @@ impl SiteExplorer {
             remediate_start.elapsed(),
         );
 
-        Ok((index, explored_this_run))
+        Ok(explored_this_run)
     }
 
     /// Records one terminal BMC-reset attempt. `bmc_reset_count` remains the
@@ -2573,6 +2176,7 @@ impl SiteExplorer {
         method: BmcResetMethod,
         address: IpAddr,
         metrics: &mut SiteExplorationMetrics,
+        instrumentation: &carbide_instrument::Instrumentation,
     ) -> bool {
         let (status, error, succeeded) = match result {
             Ok(()) => {
@@ -2582,7 +2186,7 @@ impl SiteExplorer {
             Err(err) => (BmcResetStatus::Failed, err.to_string(), false),
         };
 
-        carbide_instrument::emit(match status {
+        instrumentation.emit(match status {
             BmcResetStatus::Succeeded => BmcResetFinished::Succeeded {
                 method,
                 address,
@@ -2614,6 +2218,18 @@ impl SiteExplorer {
             return;
         }
 
+        let primary_bmc_ip_address = endpoint.iface.primary_bmc_address();
+        if primary_bmc_ip_address != Some(endpoint.target.ip()) {
+            tracing::info!(
+                %endpoint,
+                bmc_mac_address = %endpoint.iface.mac_address,
+                ?primary_bmc_ip_address,
+                %error,
+                "Site explorer will not remediate error through a secondary BMC address",
+            );
+            return;
+        }
+
         // If site explorer can't log in, there's nothing we can do.
         if !self.bmc_client.have_credentials(endpoint.iface).await {
             return;
@@ -2632,16 +2248,13 @@ impl SiteExplorer {
             return;
         }
 
-        match self
-            .is_managed_host_created_for_endpoint(endpoint.address)
-            .await
-        {
-            Ok(managed_host_exists) => {
-                if managed_host_exists {
+        match self.is_endpoint_ingested(endpoint.target.ip()).await {
+            Ok(is_ingested) => {
+                if is_ingested {
                     tracing::info!(
                         %endpoint,
                         %error,
-                        "Site explorer will not remediate error because a managed host has already been created for this endpoint"
+                        "Site explorer will not remediate error because this endpoint belongs to an ingested device"
                     );
                     return;
                 }
@@ -2650,7 +2263,7 @@ impl SiteExplorer {
                 tracing::error!(
                     %endpoint,
                     error = %e,
-                    "Failed to determine whether managed host was created"
+                    "Failed to determine whether endpoint belongs to an ingested device"
                 );
                 return;
             }
@@ -2664,14 +2277,11 @@ impl SiteExplorer {
             && !matches!(power_state, PowerState::On)
         {
             tracing::warn!(
-                bmc_ip_address = %endpoint.address,
+                bmc_ip_address = %endpoint.target.ip(),
                 "Site Explorer found a host that isn't on. Turning it on now.",
             );
 
-            match self
-                .redfish_power(endpoint, libredfish::SystemPowerControl::On)
-                .await
-            {
+            match self.redfish_power(endpoint, ResetType::On).await {
                 Ok(()) => return,
                 Err(err) => {
                     tracing::error!(
@@ -2696,7 +2306,7 @@ impl SiteExplorer {
         // in-memory marker. A physical reset whose timestamp write failed still
         // left an in-memory time, and it must keep the reset throttled rather
         // than letting a stale persisted timestamp trigger a too-soon re-reset.
-        let recent_bmc_resets = self.recent_bmc_resets.get(endpoint.address);
+        let recent_bmc_resets = self.recent_bmc_resets.get(endpoint.target.ip());
         let time_since_redfish_bmc_reset = start.signed_duration_since(
             endpoint
                 .last_explored
@@ -2736,31 +2346,6 @@ impl SiteExplorer {
             "Site explorer captured an error"
         );
 
-        // If the endpoint is a DPU, and the error is that the BIOS attributes are coming up as empty for this DPU,
-        // reboot the DPU as our first course of action. This is the official workaround from the DPU redfish team to mitigate empty UEFI attributes
-        // until https://redmine.mellanox.com/issues/3746477 is fixed.
-        //
-        // If this fails, and we continue seeing the BIOS attributes come up as empty after twenty minutes (providing plenty of time)
-        // for the DPU to come back up after the reboot, lets try resetting the BMC to see if it helps.
-
-        if (error.is_dpu_redfish_bios_response_invalid())
-            && time_since_redfish_reboot > reset_rate_limit
-            && self
-                .redfish_power(endpoint, libredfish::SystemPowerControl::ForceRestart)
-                .await
-                .map_err(|err| {
-                    tracing::error!(
-                        bmc_ip_address = %endpoint.address,
-                        error = %err,
-                        "Site Explorer failed to reboot"
-                    )
-                })
-                .is_ok()
-        {
-            metrics.bmc_reboot_count += 1;
-            return;
-        }
-
         if self.is_viking_bmc(endpoint).await && time_since_redfish_reboot > reset_rate_limit {
             match self.clear_nvram(endpoint).await {
                 Ok(_) => {
@@ -2769,7 +2354,7 @@ impl SiteExplorer {
                 }
                 Err(e) => {
                     tracing::error!(
-                        bmc_ip_address = %endpoint.address,
+                        bmc_ip_address = %endpoint.target.ip(),
                         error = %e,
                         "Site Explorer failed to clear nvram"
                     )
@@ -2781,8 +2366,9 @@ impl SiteExplorer {
             && Self::record_bmc_reset_outcome(
                 self.redfish_reset_bmc(endpoint).await,
                 BmcResetMethod::Redfish,
-                endpoint.address,
+                endpoint.target.ip(),
                 metrics,
+                &self.instrumentation,
             )
         {
             return;
@@ -2792,8 +2378,9 @@ impl SiteExplorer {
             Self::record_bmc_reset_outcome(
                 self.ipmitool_reset_bmc(endpoint).await,
                 BmcResetMethod::Ipmitool,
-                endpoint.address,
+                endpoint.target.ip(),
                 metrics,
+                &self.instrumentation,
             );
         }
     }
@@ -2812,15 +2399,13 @@ impl SiteExplorer {
 
     pub async fn ipmitool_reset_bmc(&self, endpoint: &Endpoint<'_>) -> SiteExplorerResult<()> {
         tracing::info!(
-            bmc_ip_address = %endpoint.address,
+            bmc_ip_address = %endpoint.target.ip(),
             "SiteExplorer is initiating a cold BMC reset through IPMI"
         );
 
-        let bmc_target_port = self.config.override_target_port.unwrap_or(443);
-        let bmc_target_addr = SocketAddr::new(endpoint.address, bmc_target_port);
         match self
             .bmc_client
-            .ipmitool_reset_bmc(bmc_target_addr, endpoint.iface)
+            .ipmitool_reset_bmc(endpoint.target, endpoint.iface)
             .await
         {
             Ok(_) => {
@@ -2831,19 +2416,24 @@ impl SiteExplorer {
                 // bookkeeping: a failure there must not be reported as a reset
                 // failure, or the successful reset would be miscounted.
                 self.recent_bmc_resets
-                    .record_ipmitool(endpoint.address, Utc::now());
-                if let Err(e) = self.persist_last_ipmitool_bmc_reset(endpoint.address).await {
-                    carbide_instrument::emit(BmcResetTimestampPersistenceFailed {
-                        method: BmcResetMethod::Ipmitool,
-                        bmc_ip_address: endpoint.address,
-                        error: e.to_string(),
-                    });
+                    .record_ipmitool(endpoint.target.ip(), Utc::now());
+                if let Err(e) = self
+                    .persist_last_ipmitool_bmc_reset(endpoint.target.ip())
+                    .await
+                {
+                    self.instrumentation
+                        .emit(BmcResetTimestampPersistenceFailed {
+                            method: BmcResetMethod::Ipmitool,
+                            bmc_ip_address: endpoint.target.ip(),
+                            error: e.to_string(),
+                        });
                 }
                 Ok(())
             }
             Err(e) => Err(SiteExplorerError::internal(format!(
                 "site-explorer failed to cold reset bmc through ipmitool {}: {:#?}",
-                endpoint.address, e
+                endpoint.target.ip(),
+                e
             ))),
         }
     }
@@ -2862,14 +2452,17 @@ impl SiteExplorer {
 
     pub async fn redfish_reset_bmc(&self, endpoint: &Endpoint<'_>) -> SiteExplorerResult<()> {
         tracing::info!(
-            bmc_ip_address = %endpoint.address,
+            bmc_ip_address = %endpoint.target.ip(),
             "SiteExplorer is initiating a BMC reset through Redfish"
         );
-        let bmc_target_port = self.config.override_target_port.unwrap_or(443);
-        let bmc_target_addr = SocketAddr::new(endpoint.address, bmc_target_port);
         match self
             .bmc_client
-            .redfish_reset_bmc(bmc_target_addr, endpoint.iface, None)
+            .redfish_reset_bmc(
+                endpoint.target,
+                endpoint.iface,
+                endpoint.last_explored.map(|explored| &explored.report),
+                None,
+            )
             .await
         {
             Ok(_) => {
@@ -2881,19 +2474,24 @@ impl SiteExplorer {
                 // failure, or the successful reset would be miscounted and the
                 // dispatch would fall through to a redundant second reset via IPMI.
                 self.recent_bmc_resets
-                    .record_redfish(endpoint.address, Utc::now());
-                if let Err(e) = self.persist_last_redfish_bmc_reset(endpoint.address).await {
-                    carbide_instrument::emit(BmcResetTimestampPersistenceFailed {
-                        method: BmcResetMethod::Redfish,
-                        bmc_ip_address: endpoint.address,
-                        error: e.to_string(),
-                    });
+                    .record_redfish(endpoint.target.ip(), Utc::now());
+                if let Err(e) = self
+                    .persist_last_redfish_bmc_reset(endpoint.target.ip())
+                    .await
+                {
+                    self.instrumentation
+                        .emit(BmcResetTimestampPersistenceFailed {
+                            method: BmcResetMethod::Redfish,
+                            bmc_ip_address: endpoint.target.ip(),
+                            error: e.to_string(),
+                        });
                 }
                 Ok(())
             }
             Err(e) => Err(SiteExplorerError::internal(format!(
                 "site-explorer failed to reset bmc through redfish {}: {:#?}",
-                endpoint.address, e
+                endpoint.target.ip(),
+                e
             ))),
         }
     }
@@ -2902,13 +2500,14 @@ impl SiteExplorer {
         &self,
         endpoint: &Endpoint<'_>,
     ) -> SiteExplorerResult<PowerState> {
-        let bmc_target_port = self.config.override_target_port.unwrap_or(443);
-        let bmc_target_addr = SocketAddr::new(endpoint.address, bmc_target_port);
-
         self.bmc_client
-            .redfish_get_power_state(bmc_target_addr, endpoint.iface)
+            .redfish_get_power_state(
+                endpoint.target,
+                endpoint.iface,
+                endpoint.last_explored.map(|explored| &explored.report),
+            )
             .await
-            .map(IntoModel::into_model)
+            .map(site_power_state)
             .map_err(|err| SiteExplorerError::EndpointExplorationError {
                 action: "redfish_get_power_state",
                 err,
@@ -2918,14 +2517,17 @@ impl SiteExplorer {
     async fn redfish_power(
         &self,
         endpoint: &Endpoint<'_>,
-        action: libredfish::SystemPowerControl,
+        action: ResetType,
     ) -> SiteExplorerResult<()> {
-        let is_reboot = matches!(&action, libredfish::SystemPowerControl::ForceRestart);
-        let bmc_target_port = self.config.override_target_port.unwrap_or(443);
-        let bmc_target_addr = SocketAddr::new(endpoint.address, bmc_target_port);
+        let is_reboot = action == ResetType::ForceRestart;
 
         self.bmc_client
-            .redfish_power_control(bmc_target_addr, endpoint.iface, action)
+            .redfish_power_control(
+                endpoint.target,
+                endpoint.iface,
+                endpoint.last_explored.map(|explored| &explored.report),
+                action,
+            )
             .await
             .map_err(|err| SiteExplorerError::EndpointExplorationError {
                 action: "redfish_power",
@@ -2934,7 +2536,7 @@ impl SiteExplorer {
 
         if is_reboot {
             let mut txn = self.txn_begin().await?;
-            db::explored_endpoints::set_last_redfish_reboot(endpoint.address, &mut txn).await?;
+            db::explored_endpoints::set_last_redfish_reboot(endpoint.target.ip(), &mut txn).await?;
             txn.commit().await?;
         }
 
@@ -2942,17 +2544,15 @@ impl SiteExplorer {
     }
 
     pub async fn is_viking_bmc(&self, endpoint: &Endpoint<'_>) -> bool {
-        let bmc_target_port = self.config.override_target_port.unwrap_or(443);
-        let bmc_target_addr = SocketAddr::new(endpoint.address, bmc_target_port);
         match self
             .bmc_client
-            .is_viking(bmc_target_addr, endpoint.iface)
+            .is_viking(endpoint.target, endpoint.iface)
             .await
         {
             Ok(is_viking) => is_viking,
             Err(e) => {
                 tracing::warn!(
-                    bmc_ip_address = %endpoint.address,
+                    bmc_ip_address = %endpoint.target.ip(),
                     error = %e,
                     "could not retrieve vendor"
                 );
@@ -2962,38 +2562,33 @@ impl SiteExplorer {
     }
     pub async fn clear_nvram(&self, endpoint: &Endpoint<'_>) -> SiteExplorerResult<()> {
         tracing::info!(
-            bmc_ip_address = %endpoint.address,
+            bmc_ip_address = %endpoint.target.ip(),
             "Site explorer is clearing NVRAM through Redfish"
         );
-        let bmc_target_port = self.config.override_target_port.unwrap_or(443);
-        let bmc_target_addr = SocketAddr::new(endpoint.address, bmc_target_port);
 
         self.bmc_client
-            .clear_nvram(bmc_target_addr, endpoint.iface)
+            .clear_nvram(
+                endpoint.target,
+                endpoint.iface,
+                endpoint.last_explored.map(|explored| &explored.report),
+            )
             .await
             .map_err(|err| {
                 SiteExplorerError::internal(format!(
                     "site-explorer failed to clear nvram {}: {:#?}",
-                    endpoint.address, err
+                    endpoint.target.ip(),
+                    err
                 ))
             })?;
 
-        self.redfish_power(endpoint, libredfish::SystemPowerControl::ForceRestart)
-            .await
+        self.redfish_power(endpoint, ResetType::ForceRestart).await
     }
 
-    async fn is_managed_host_created_for_endpoint(
-        &self,
-        bmc_ip_address: IpAddr,
-    ) -> SiteExplorerResult<bool> {
-        let mut txn = self.txn_begin().await?;
-
-        let is_endpoint_in_managed_host =
-            is_endpoint_in_managed_host(bmc_ip_address, txn.as_pgconn()).await?;
-
-        txn.commit().await?;
-
-        Ok(is_endpoint_in_managed_host)
+    async fn is_endpoint_ingested(&self, bmc_ip_address: IpAddr) -> SiteExplorerResult<bool> {
+        Ok(
+            db::machine_interface::is_bmc_ingested(&self.database_connection, bmc_ip_address)
+                .await?,
+        )
     }
 
     /// can_ingest_dpu_endpoint returns a boolean indicating whether the site explorer should continue ingesting a DPU endpoint.
@@ -3060,16 +2655,16 @@ impl SiteExplorer {
 
     async fn redfish_power_control(
         &self,
-        bmc_ip_address: IpAddr,
-        action: libredfish::SystemPowerControl,
+        endpoint: &ExploredEndpoint,
+        action: ResetType,
     ) -> SiteExplorerResult<()> {
         let bmc_target_port = self.config.override_target_port.unwrap_or(443);
-        let bmc_target_addr = SocketAddr::new(bmc_ip_address, bmc_target_port);
+        let bmc_target_addr = SocketAddr::new(endpoint.address, bmc_target_port);
 
-        let interface = self.find_machine_interface_for_ip(bmc_ip_address).await?;
+        let interface = self.find_machine_interface_for_ip(endpoint.address).await?;
 
         self.bmc_client
-            .redfish_power_control(bmc_target_addr, &interface, action)
+            .redfish_power_control(bmc_target_addr, &interface, Some(&endpoint.report), action)
             .await
             .map_err(|err| SiteExplorerError::EndpointExplorationError {
                 action: "redfish_power_control",
@@ -3085,9 +2680,10 @@ impl SiteExplorer {
     /// wrappers implement, so the queued change still applies without an
     /// operator. If both are refused the error propagates and the caller
     /// surfaces `ManualPowerCycleRequired`.
-    async fn redfish_powercycle(&self, bmc_ip_address: IpAddr) -> SiteExplorerResult<()> {
+    async fn redfish_powercycle(&self, endpoint: &ExploredEndpoint) -> SiteExplorerResult<()> {
+        let bmc_ip_address = endpoint.address;
         if let Err(power_cycle_err) = self
-            .redfish_power_control(bmc_ip_address, libredfish::SystemPowerControl::PowerCycle)
+            .redfish_power_control(endpoint, ResetType::PowerCycle)
             .await
         {
             tracing::warn!(
@@ -3095,11 +2691,8 @@ impl SiteExplorer {
                 error = %power_cycle_err,
                 "PowerCycle failed; falling back to ACPowercycle to apply the queued NIC mode change",
             );
-            self.redfish_power_control(
-                bmc_ip_address,
-                libredfish::SystemPowerControl::ACPowercycle,
-            )
-            .await?;
+            self.redfish_power_control(endpoint, ResetType::FullPowerCycle)
+                .await?;
         }
 
         let mut txn = self.txn_begin().await?;
@@ -3113,11 +2706,8 @@ impl SiteExplorer {
         &self,
         ip_address: IpAddr,
     ) -> SiteExplorerResult<MachineInterfaceSnapshot> {
-        let mut txn = self.txn_begin().await?;
-
-        let machine_interface = db::machine_interface::find_by_ip(&mut txn, ip_address).await?;
-
-        txn.commit().await?;
+        let machine_interface =
+            db::machine_interface::find_by_ip(&self.database_connection, ip_address).await?;
 
         match machine_interface {
             Some(interface) => Ok(interface),
@@ -3198,10 +2788,14 @@ impl SiteExplorer {
                     _ => match interface {
                         Some(interface) => self
                             .bmc_client
-                            .redfish_get_power_state(bmc_target_addr, interface)
+                            .redfish_get_power_state(
+                                bmc_target_addr,
+                                interface,
+                                Some(&host_endpoint.report),
+                            )
                             .await
                             .ok()
-                            .map(IntoModel::into_model),
+                            .map(site_power_state),
                         None => None,
                     },
                 }
@@ -3233,7 +2827,8 @@ impl SiteExplorer {
                         .redfish_power_control(
                             bmc_target_addr,
                             interface,
-                            libredfish::SystemPowerControl::On,
+                            Some(&host_endpoint.report),
+                            ResetType::On,
                         )
                         .await
                         .map_err(|err| {
@@ -3331,7 +2926,12 @@ impl SiteExplorer {
             };
 
             self.bmc_client
-                .machine_setup(bmc_target_addr, interface, None)
+                .machine_setup(
+                    bmc_target_addr,
+                    interface,
+                    Some(&host_endpoint.report),
+                    None,
+                )
                 .await
                 .inspect_err(|err| {
                     tracing::error!(
@@ -3346,7 +2946,8 @@ impl SiteExplorer {
                 .redfish_power_control(
                     bmc_target_addr,
                     interface,
-                    libredfish::SystemPowerControl::ForceRestart,
+                    Some(&host_endpoint.report),
+                    ResetType::ForceRestart,
                 )
                 .await
                 .inspect_err(|err| {
@@ -3366,197 +2967,6 @@ impl SiteExplorer {
         } else {
             HostIngestDecision::Skip { blocker: None }
         })
-    }
-}
-
-/// `try_preallocate_one` reconciles one generic fixed-address reservation in
-/// its own transaction.
-///
-/// Site Explorer uses this for switch NVOS and switch/power-shelf BMC
-/// configuration. ExpectedMachine interfaces use
-/// [`try_apply_expected_interface`] because their role and segment guard also
-/// need to be applied. Database operations are idempotent, and a failure is
-/// logged without stopping the wider reconciliation pass.
-///
-/// This is `pub` so tests can drive a single (mac, ip, interface_type)
-/// preallocation directly without needing to create a full `SiteExplorer`.
-pub async fn try_preallocate_one(
-    pool: &PgPool,
-    mac: MacAddress,
-    ip: IpAddr,
-    interface_type: InterfaceType,
-    kind: &'static str,
-    retained_window: Option<chrono::Duration>,
-) {
-    let mut txn = match db::Transaction::begin(pool).await {
-        Ok(t) => t,
-        Err(error) => {
-            tracing::warn!(
-                %error,
-                mac_address = %mac,
-                ip_address = %ip,
-                kind,
-                "Site-explorer preallocation: txn_begin failed"
-            );
-            return;
-        }
-    };
-    let result = match interface_type {
-        InterfaceType::Bmc => {
-            db::machine_interface::preallocate_bmc_machine_interface(
-                txn.as_pgconn(),
-                mac,
-                ip,
-                retained_window,
-            )
-            .await
-        }
-        InterfaceType::Data => {
-            db::machine_interface::preallocate_machine_interface(
-                txn.as_pgconn(),
-                mac,
-                ip,
-                retained_window,
-            )
-            .await
-        }
-    };
-    match result {
-        Ok(()) => {
-            if let Err(error) = txn.commit().await {
-                tracing::warn!(
-                    %error,
-                    mac_address = %mac,
-                    ip_address = %ip,
-                    kind,
-                    "Site-explorer preallocation: commit failed"
-                );
-            }
-        }
-        Err(error) => {
-            tracing::warn!(
-                %error,
-                mac_address = %mac,
-                ip_address = %ip,
-                kind,
-                "Site-explorer preallocation skipped"
-            );
-        }
-    }
-}
-
-/// `try_apply_expected_interface` applies the allocation policy for one
-/// configured or compatibility-derived expected interface.
-///
-/// Fixed reservations apply only before that family's first stateful
-/// allocation. Dynamic and Retained allocations are created by DHCP, so
-/// neither requires reconciliation here.
-///
-/// Each interface gets its own transaction so one invalid reservation cannot
-/// stop Site Explorer from processing the remaining expected inventory.
-///
-/// The captured `expected_machine` must identify a stored row. Its declaration
-/// is revalidated under a lock held through the address write and commit.
-/// Deleted or changed declarations are skipped; the next inventory pass reads
-/// the new configuration.
-pub async fn try_apply_expected_interface(
-    pool: &PgPool,
-    expected_machine: &ExpectedMachine,
-    expected_interface: &ExpectedInterface,
-    retained_window: Option<chrono::Duration>,
-) {
-    // Cerebro-only declarations are stored until name-to-MAC resolution is implemented.
-    let Some(mac_address) = expected_interface.mac_address else {
-        return;
-    };
-    if expected_interface.resolved_ip_allocation() != ExpectedInterfaceIpAllocation::Fixed {
-        return;
-    }
-    let mut txn = match db::Transaction::begin(pool).await {
-        Ok(txn) => txn,
-        Err(error) => {
-            tracing::warn!(
-                %error,
-                mac_address = %mac_address,
-                "Site-explorer expected-interface allocation: txn_begin failed"
-            );
-            return;
-        }
-    };
-
-    // The inventory snapshot was read in an earlier transaction. Keep this
-    // lock through allocation so an edit or deletion cannot commit between
-    // validating the declaration and writing a `Static` address.
-    let current = match db::expected_machine::find_for_update(
-        txn.as_pgconn(),
-        &ExpectedMachineRequest {
-            id: expected_machine.id,
-            bmc_mac_address: None,
-        },
-    )
-    .await
-    {
-        Ok(Some(current)) => current,
-        Ok(None) => {
-            txn.rollback_or_log("expected machine deleted before allocation")
-                .await;
-            return;
-        }
-        Err(error) => {
-            tracing::warn!(
-                %error,
-                expected_machine_id = ?expected_machine.id,
-                mac_address = %mac_address,
-                "Site-explorer expected-interface allocation: configuration lookup failed"
-            );
-            txn.rollback_or_log("expected interface allocation lookup failed")
-                .await;
-            return;
-        }
-    };
-
-    let declaration_matches = if mac_address == current.bmc_mac_address {
-        current.effective_host_bmc() == *expected_interface
-    } else {
-        current.data.interfaces.contains(expected_interface)
-    };
-    // Replace-all can reuse an ID for a different BMC MAC. That must not
-    // authorize a declaration captured for the previous owner.
-    if current.bmc_mac_address != expected_machine.bmc_mac_address || !declaration_matches {
-        tracing::debug!(
-            expected_machine_id = ?expected_machine.id,
-            mac_address = %mac_address,
-            "Site-explorer expected-interface allocation: owner or declaration changed, skipping"
-        );
-        txn.rollback_or_log("expected owner or interface declaration changed before allocation")
-            .await;
-        return;
-    }
-
-    let result = db::machine_interface::preallocate_expected_machine_interface(
-        txn.as_pgconn(),
-        expected_interface,
-        retained_window,
-    )
-    .await;
-
-    match result {
-        Ok(()) => {
-            if let Err(error) = txn.commit().await {
-                tracing::warn!(
-                    %error,
-                    mac_address = %mac_address,
-                    "Site-explorer expected-interface allocation: commit failed"
-                );
-            }
-        }
-        Err(error) => {
-            tracing::warn!(
-                %error,
-                mac_address = %mac_address,
-                "Site-explorer expected-interface allocation skipped"
-            );
-        }
     }
 }
 
@@ -3662,23 +3072,24 @@ fn classify_matched_dpu(
 
 pub async fn get_machine_state_by_bmc_ip(
     database_connection: &PgPool,
-    bmc_ip: &str,
+    bmc_ip: IpAddr,
 ) -> Result<String, DatabaseError> {
-    let mut txn = Transaction::begin(database_connection).await?;
-
-    let state = match db::machine_topology::find_machine_id_by_bmc_ip(txn.as_pgconn(), bmc_ip)
-        .await?
-    {
-        Some(machine_id) => {
-            match machine::find_one(&mut txn, &machine_id, MachineSearchConfig::default()).await? {
-                Some(machine) => machine.current_state().to_string(),
-                None => String::new(),
+    let state =
+        match db::machine_topology::find_machine_id_by_bmc_ip(database_connection, bmc_ip).await? {
+            Some(machine_id) => {
+                match machine::find_one(
+                    database_connection,
+                    &machine_id,
+                    MachineSearchConfig::default(),
+                )
+                .await?
+                {
+                    Some(machine) => machine.current_state().to_string(),
+                    None => String::new(),
+                }
             }
-        }
-        None => String::new(),
-    };
-
-    txn.commit().await?;
+            None => String::new(),
+        };
 
     Ok(state)
 }
@@ -3697,6 +3108,21 @@ fn pause_ingestion_and_poweron(
     }
 
     false
+}
+
+/// Expected Machines matches host BMCs by MAC. A match on any host endpoint
+/// suffices, but a DPU observation is not evidence of host membership.
+fn merge_host_expectations(
+    previous: MachineExpectation,
+    observed: MachineExpectation,
+) -> MachineExpectation {
+    use MachineExpectation::{Expected, NotApplicable, Unexpected};
+
+    match (previous, observed) {
+        (Expected, _) | (_, Expected) => Expected,
+        (Unexpected, _) | (_, Unexpected) => Unexpected,
+        (NotApplicable, NotApplicable) => NotApplicable,
+    }
 }
 
 fn site_explorer_health_report_needs_update(
@@ -3723,13 +3149,19 @@ fn health_reports_equal_ignoring_observed_at(
     left == right
 }
 
+/// The site-explorer power state for a BMC's live reading. A state NICo does
+/// not classify is `Unknown`, not the report's `On` default, so remediation
+/// never mistakes it for a host that is on.
+fn site_power_state(state: Option<BmcPowerState>) -> PowerState {
+    state
+        .and_then(model_power_state)
+        .unwrap_or(PowerState::Unknown)
+}
+
 #[cfg(test)]
 mod tests {
     use carbide_test_support::{Check, check_values, value_scenarios};
-    use config_version::ConfigVersion;
-    use model::site_explorer::{
-        ComputerSystem, InitialBmcResetPhase, Inventory, PreingestionState, Service,
-    };
+    use model::site_explorer::{ComputerSystem, Inventory, Service};
 
     use super::*;
     use crate::host_dpu_matches::matched_inventory_dpu;
@@ -3788,6 +3220,66 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    /// Builds the firmware layout GB200 exposes when `System_0` omits its BIOS version.
+    fn gb200_firmware_report() -> EndpointExplorationReport {
+        EndpointExplorationReport {
+            service: vec![Service {
+                id: "FirmwareInventory".to_string(),
+                inventories: vec![
+                    Inventory {
+                        id: "FW_BMC_0".to_string(),
+                        version: Some("observed-bmc".to_string()),
+                        ..Default::default()
+                    },
+                    Inventory {
+                        id: "HGX_FW_CPU_0".to_string(),
+                        version: Some("observed-bios".to_string()),
+                        ..Default::default()
+                    },
+                ],
+            }],
+            systems: vec![ComputerSystem {
+                id: "System_0".to_string(),
+                bios_version: None,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// Verifies GB200 topology versions use inventory fallbacks unless configuration overrides them.
+    #[test]
+    fn topology_firmware_versions_selects_gb200_sources_by_precedence() {
+        value_scenarios!(
+            run = |report| {
+                topology_firmware_versions(&report)
+                    .map(|(bmc, bios)| (bmc.to_string(), bios.to_string()))
+            };
+            "GB200 topology firmware sources" {
+                // Without matching configuration, GB200's inventory entries provide both versions.
+                gb200_firmware_report() => Some((
+                    "observed-bmc".to_string(),
+                    "observed-bios".to_string(),
+                )),
+
+                // Configured extraction remains authoritative when the same report has both sources.
+                {
+                    let mut report = gb200_firmware_report();
+                    report
+                        .versions
+                        .insert(FirmwareComponentType::Bmc, "configured-bmc".to_string());
+                    report
+                        .versions
+                        .insert(FirmwareComponentType::Uefi, "configured-bios".to_string());
+                    report
+                } => Some((
+                    "configured-bmc".to_string(),
+                    "configured-bios".to_string(),
+                )),
+            }
+        );
     }
 
     #[test]
@@ -4119,7 +3611,9 @@ mod tests {
                 let result = error.map_or(Ok(()), |error| {
                     Err(SiteExplorerError::internal(error.to_string()))
                 });
-                let event_metrics = MetricsCapture::start();
+                let test_meter = carbide_utils::test_support::test_meter::TestMeter::default();
+                let instrumentation = carbide_instrument::Instrumentation::new(test_meter.meter());
+                let event_metrics = MetricsCapture::for_registry(test_meter.registry());
                 let mut run_metrics = SiteExplorationMetrics::new();
                 let mut succeeded = false;
                 let logs = capture_logs(|| {
@@ -4128,6 +3622,7 @@ mod tests {
                         method,
                         address,
                         &mut run_metrics,
+                        &instrumentation,
                     );
                 });
                 let log = logs.first().map(|log| LogObservation {
@@ -4268,9 +3763,9 @@ mod tests {
         value_scenarios!(
             run = |method: BmcResetMethod| {
                 let method_label = method.to_string();
-                let event_metrics = MetricsCapture::start();
+                let event_metrics = MetricsCapture::owned();
                 let logs = capture_logs(|| {
-                    carbide_instrument::emit(BmcResetTimestampPersistenceFailed {
+                    event_metrics.instrumentation().emit(BmcResetTimestampPersistenceFailed {
                         method,
                         bmc_ip_address,
                         error: "simulated timestamp write failure".to_string(),
@@ -4352,54 +3847,6 @@ mod tests {
         let _ = load_dell_ep_report();
     }
 
-    /// A candidate for `plan_explorations`: a successfully explored endpoint at
-    /// `address` whose report carries `version`, with the interface it is
-    /// probed through.
-    fn planned(
-        address: &str,
-        state: PreingestionState,
-        waiting: bool,
-        requested: bool,
-        version: ConfigVersion,
-    ) -> (ExploredEndpoint, MachineInterfaceSnapshot) {
-        let mut endpoint = explored_endpoint(EndpointExplorationReport::default());
-        endpoint.report.endpoint_type = EndpointType::Bmc;
-        endpoint.address = address.parse().unwrap();
-        endpoint.preingestion_state = state;
-        endpoint.waiting_for_explorer_refresh = waiting;
-        endpoint.exploration_requested = requested;
-        endpoint.report_version = version;
-        let iface = MachineInterfaceSnapshot::mock_with_mac(MacAddress::new([2, 0, 0, 0, 0, 1]));
-        (endpoint, iface)
-    }
-
-    /// A `planned` candidate whose only report is a failed probe, reached
-    /// through an interface whose MAC ends in `octet`.
-    fn failed_probe(
-        address: &str,
-        state: PreingestionState,
-        waiting: bool,
-        octet: u8,
-        version: ConfigVersion,
-    ) -> (ExploredEndpoint, MachineInterfaceSnapshot) {
-        let (mut endpoint, mut iface) = planned(address, state, waiting, false, version);
-        endpoint.report =
-            EndpointExplorationReport::new_with_error(EndpointExplorationError::Unreachable {
-                details: None,
-            });
-        iface.mac_address = MacAddress::new([2, 0, 0, 0, 0, octet]);
-        (endpoint, iface)
-    }
-
-    /// A report version whose timestamp is `micros` after the epoch.
-    fn version_at(micros: i64) -> ConfigVersion {
-        format!("V1-T{micros}").parse().unwrap()
-    }
-
-    fn addresses<T>(selected: &[T], address: impl Fn(&T) -> IpAddr) -> Vec<IpAddr> {
-        selected.iter().map(address).collect()
-    }
-
     #[test]
     fn exploration_concurrency_is_at_least_one() {
         check_values(
@@ -4417,518 +3864,6 @@ mod tests {
             ],
             exploration_concurrency,
         );
-    }
-
-    #[test]
-    fn allocate_gives_each_tier_its_share_and_passes_unused_slots_on() {
-        let counts = |unexplored, refresh_waits, routine| TierCounts {
-            unexplored,
-            refresh_waits,
-            routine,
-        };
-        // input: (budget, candidates per tier); expect: slots per tier
-        check_values(
-            [
-                Check {
-                    scenario: "every tier full: 70/20/10",
-                    input: (10, counts(20, 20, 20)),
-                    expect: counts(7, 2, 1),
-                },
-                Check {
-                    scenario: "no unexplored: its share flows to refresh waits, then routine",
-                    input: (10, counts(0, 5, 20)),
-                    expect: counts(0, 5, 5),
-                },
-                Check {
-                    scenario: "no candidates for the later tiers: unexplored takes everything",
-                    input: (10, counts(20, 0, 0)),
-                    expect: counts(10, 0, 0),
-                },
-                Check {
-                    scenario: "the rounding leftover of a small budget goes to unexplored",
-                    input: (1, counts(1, 1, 1)),
-                    expect: counts(1, 0, 0),
-                },
-                Check {
-                    scenario: "fewer candidates than budget: all of them",
-                    input: (10, counts(1, 1, 1)),
-                    expect: counts(1, 1, 1),
-                },
-            ],
-            |(budget, candidates)| allocate(budget, candidates),
-        );
-    }
-
-    #[test]
-    fn plan_explorations_spends_the_budget_by_tier() {
-        let parked = || PreingestionState::InitialBMCReset {
-            phase: InitialBmcResetPhase::WaitForExplorerRefresh,
-        };
-        struct Case {
-            name: &'static str,
-            // (address, state, waiting, requested, report timestamp in micros)
-            explored: Vec<(&'static str, PreingestionState, bool, bool, i64)>,
-            // (address, interface creation time in seconds)
-            unexplored: Vec<(&'static str, i64)>,
-            budget: usize,
-            priority: Vec<&'static str>,
-            selected_unexplored: Vec<&'static str>,
-            refresh_waits: Vec<&'static str>,
-            routine: Vec<&'static str>,
-        }
-        let cases = [
-            Case {
-                name: "an operator request is served outside the budget even when parked",
-                explored: vec![
-                    ("10.0.0.1", parked(), true, true, 10),
-                    ("10.0.0.2", PreingestionState::Complete, false, false, 20),
-                ],
-                unexplored: vec![],
-                budget: 0,
-                priority: vec!["10.0.0.1"],
-                selected_unexplored: vec![],
-                refresh_waits: vec![],
-                routine: vec![],
-            },
-            Case {
-                name: "during bring-up unexplored endpoints get 70 percent, oldest interface first, and the other tiers keep theirs",
-                explored: vec![
-                    ("10.0.0.1", parked(), true, false, 10),
-                    ("10.0.0.2", parked(), true, false, 11),
-                    ("10.0.0.3", parked(), true, false, 12),
-                    ("10.0.0.4", PreingestionState::Complete, false, false, 13),
-                    ("10.0.0.5", PreingestionState::Complete, false, false, 14),
-                ],
-                unexplored: vec![
-                    ("10.0.1.1", 300),
-                    ("10.0.1.2", 100),
-                    ("10.0.1.3", 200),
-                    ("10.0.1.4", 400),
-                    ("10.0.1.5", 500),
-                    ("10.0.1.6", 600),
-                    ("10.0.1.7", 700),
-                    ("10.0.1.8", 800),
-                    ("10.0.1.9", 900),
-                ],
-                budget: 10,
-                priority: vec![],
-                selected_unexplored: vec![
-                    "10.0.1.2", "10.0.1.3", "10.0.1.1", "10.0.1.4", "10.0.1.5", "10.0.1.6",
-                    "10.0.1.7",
-                ],
-                refresh_waits: vec!["10.0.0.1", "10.0.0.2"],
-                routine: vec!["10.0.0.4"],
-            },
-            Case {
-                name: "slots unexplored endpoints cannot use flow to refresh waits, then routine",
-                explored: vec![
-                    ("10.0.0.1", parked(), true, false, 10),
-                    ("10.0.0.2", parked(), true, false, 11),
-                    ("10.0.0.3", parked(), true, false, 12),
-                    ("10.0.0.4", PreingestionState::Complete, false, false, 13),
-                    ("10.0.0.5", PreingestionState::Complete, false, false, 14),
-                ],
-                unexplored: vec![("10.0.1.1", 100)],
-                budget: 5,
-                priority: vec![],
-                selected_unexplored: vec!["10.0.1.1"],
-                refresh_waits: vec!["10.0.0.1", "10.0.0.2", "10.0.0.3"],
-                routine: vec!["10.0.0.4"],
-            },
-            Case {
-                name: "a refresh wait is served before an older routine report when the budget is one",
-                explored: vec![
-                    ("10.0.0.1", PreingestionState::Complete, false, false, 10),
-                    ("10.0.0.2", parked(), true, false, 20),
-                ],
-                unexplored: vec![],
-                budget: 1,
-                priority: vec![],
-                selected_unexplored: vec![],
-                refresh_waits: vec!["10.0.0.2"],
-                routine: vec![],
-            },
-            Case {
-                name: "refresh waits are served oldest report first, so a failed probe rotates to the back",
-                explored: vec![
-                    ("10.0.0.1", parked(), true, false, 30),
-                    ("10.0.0.2", parked(), true, false, 10),
-                    ("10.0.0.3", parked(), true, false, 20),
-                ],
-                unexplored: vec![],
-                budget: 2,
-                priority: vec![],
-                selected_unexplored: vec![],
-                refresh_waits: vec!["10.0.0.2", "10.0.0.3"],
-                routine: vec![],
-            },
-            Case {
-                name: "a wave of parked BMCs leaves the routine refresh its 10 percent",
-                explored: vec![
-                    ("10.0.0.1", parked(), true, false, 10),
-                    ("10.0.0.2", parked(), true, false, 11),
-                    ("10.0.0.3", parked(), true, false, 12),
-                    ("10.0.0.4", parked(), true, false, 13),
-                    ("10.0.0.5", parked(), true, false, 14),
-                    ("10.0.0.6", parked(), true, false, 15),
-                    ("10.0.0.7", parked(), true, false, 16),
-                    ("10.0.0.8", parked(), true, false, 17),
-                    ("10.0.0.9", parked(), true, false, 18),
-                    ("10.0.0.10", parked(), true, false, 19),
-                    ("10.0.0.11", PreingestionState::Complete, false, false, 20),
-                    ("10.0.0.12", PreingestionState::Complete, false, false, 21),
-                ],
-                unexplored: vec![],
-                budget: 10,
-                priority: vec![],
-                selected_unexplored: vec![],
-                refresh_waits: vec![
-                    "10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4", "10.0.0.5", "10.0.0.6",
-                    "10.0.0.7", "10.0.0.8", "10.0.0.9",
-                ],
-                routine: vec!["10.0.0.11"],
-            },
-            Case {
-                name: "only the states that read the next report are refresh waits",
-                explored: vec![
-                    (
-                        "10.0.0.1",
-                        PreingestionState::RecheckVersions,
-                        true,
-                        false,
-                        10,
-                    ),
-                    (
-                        "10.0.0.2",
-                        PreingestionState::NewFirmwareReportedWait {
-                            final_version: "1.0".to_string(),
-                            upgrade_type: FirmwareComponentType::Bmc,
-                            previous_reset_time: None,
-                        },
-                        true,
-                        false,
-                        11,
-                    ),
-                    (
-                        "10.0.0.3",
-                        PreingestionState::RecheckVersionsAfterFailure {
-                            reason: "job failed".to_string(),
-                        },
-                        true,
-                        false,
-                        12,
-                    ),
-                    (
-                        "10.0.0.4",
-                        PreingestionState::InitialBMCReset {
-                            phase: InitialBmcResetPhase::WaitForBmc,
-                        },
-                        true,
-                        false,
-                        13,
-                    ),
-                    ("10.0.0.5", PreingestionState::Initial, true, false, 14),
-                    ("10.0.0.6", PreingestionState::Complete, true, false, 15),
-                    (
-                        "10.0.0.7",
-                        PreingestionState::Failed {
-                            reason: "bmc never answered".to_string(),
-                        },
-                        true,
-                        false,
-                        16,
-                    ),
-                ],
-                unexplored: vec![],
-                budget: 7,
-                priority: vec![],
-                selected_unexplored: vec![],
-                refresh_waits: vec!["10.0.0.1", "10.0.0.2", "10.0.0.3"],
-                routine: vec!["10.0.0.4", "10.0.0.5", "10.0.0.6", "10.0.0.7"],
-            },
-        ];
-        for case in cases {
-            let explored: Vec<_> = case
-                .explored
-                .iter()
-                .map(|(address, state, waiting, requested, micros)| {
-                    planned(
-                        address,
-                        state.clone(),
-                        *waiting,
-                        *requested,
-                        version_at(*micros),
-                    )
-                })
-                .collect();
-            let unexplored_ifaces: Vec<(IpAddr, MachineInterfaceSnapshot)> = case
-                .unexplored
-                .iter()
-                .map(|(address, created)| {
-                    let mut iface = MachineInterfaceSnapshot::mock_with_mac(MacAddress::new([
-                        2, 0, 0, 0, 0, 2,
-                    ]));
-                    iface.created = chrono::DateTime::from_timestamp(*created, 0).unwrap();
-                    (address.parse().unwrap(), iface)
-                })
-                .collect();
-            let plan = plan_explorations(
-                explored
-                    .iter()
-                    .map(|(endpoint, iface)| (endpoint.address, iface, endpoint))
-                    .collect(),
-                unexplored_ifaces
-                    .iter()
-                    .map(|(address, iface)| (*address, iface))
-                    .collect(),
-                case.budget,
-                &HashSet::new(),
-                1,
-            );
-            let ips = |list: &[&str]| -> Vec<IpAddr> {
-                list.iter().map(|a| a.parse().unwrap()).collect()
-            };
-            assert_eq!(
-                addresses(&plan.priority, |c| c.0),
-                ips(&case.priority),
-                "{}: priority",
-                case.name
-            );
-            assert_eq!(
-                addresses(&plan.unexplored, |c| c.0),
-                ips(&case.selected_unexplored),
-                "{}: unexplored",
-                case.name
-            );
-            assert_eq!(
-                addresses(&plan.refresh_waits, |c| c.0),
-                ips(&case.refresh_waits),
-                "{}: refresh waits",
-                case.name
-            );
-            assert_eq!(
-                addresses(&plan.routine, |c| c.0),
-                ips(&case.routine),
-                "{}: routine",
-                case.name
-            );
-            assert_eq!(
-                plan.selected_total(),
-                case.priority.len()
-                    + case.selected_unexplored.len()
-                    + case.refresh_waits.len()
-                    + case.routine.len(),
-                "{}: total",
-                case.name
-            );
-        }
-    }
-
-    /// An expected endpoint without a successful report is a refresh wait in
-    /// any state. It takes its place among the parked BMCs by report time and
-    /// ahead of every routine refresh, so a declared BMC whose first probe
-    /// failed does not queue behind older complete rows.
-    #[test]
-    fn plan_explorations_serves_expected_never_explored_endpoints_as_refresh_waits() {
-        let complete = planned(
-            "10.0.0.1",
-            PreingestionState::Complete,
-            false,
-            false,
-            version_at(10),
-        );
-        let initial = failed_probe(
-            "10.0.0.2",
-            PreingestionState::Initial,
-            true,
-            2,
-            version_at(30),
-        );
-        let manual = failed_probe(
-            "10.0.0.3",
-            PreingestionState::Complete,
-            false,
-            3,
-            version_at(20),
-        );
-        let parked = planned(
-            "10.0.0.4",
-            PreingestionState::InitialBMCReset {
-                phase: InitialBmcResetPhase::WaitForExplorerRefresh,
-            },
-            true,
-            false,
-            version_at(25),
-        );
-        // Declared, but every quick retry failed too: back to routine.
-        let exhausted = failed_probe(
-            "10.0.0.5",
-            PreingestionState::Initial,
-            true,
-            5,
-            "V4-T5".parse().unwrap(),
-        );
-        let explored = [complete, initial, manual, parked, exhausted];
-        let expected = HashSet::from([
-            MacAddress::new([2, 0, 0, 0, 0, 2]),
-            MacAddress::new([2, 0, 0, 0, 0, 3]),
-            MacAddress::new([2, 0, 0, 0, 0, 5]),
-        ]);
-
-        let plan = plan_explorations(
-            explored
-                .iter()
-                .map(|(endpoint, iface)| (endpoint.address, iface, endpoint))
-                .collect(),
-            Vec::new(),
-            3,
-            &expected,
-            1,
-        );
-
-        let ips =
-            |list: [&str; 3]| -> Vec<IpAddr> { list.iter().map(|a| a.parse().unwrap()).collect() };
-        assert_eq!(
-            addresses(&plan.refresh_waits, |c| c.0),
-            ips(["10.0.0.3", "10.0.0.4", "10.0.0.2"])
-        );
-        assert!(plan.routine.is_empty());
-        assert_eq!(
-            (plan.refresh_wait_candidates, plan.routine_candidates),
-            (3, 2)
-        );
-    }
-
-    /// A never-explored row nobody declared is routine, so it neither takes a
-    /// refresh-wait slot from the parked BMCs during bring-up nor the spare
-    /// budget from the complete reports of a steady fleet, and it is retried
-    /// in its turn by report time. A declared one competes with the parked
-    /// BMCs.
-    #[test]
-    fn plan_explorations_keeps_undeclared_never_explored_endpoints_routine() {
-        let complete = |address: &str, micros: i64| {
-            planned(
-                address,
-                PreingestionState::Complete,
-                false,
-                false,
-                version_at(micros),
-            )
-        };
-        let parked = |address: &str, micros: i64| {
-            planned(
-                address,
-                PreingestionState::InitialBMCReset {
-                    phase: InitialBmcResetPhase::WaitForExplorerRefresh,
-                },
-                true,
-                false,
-                version_at(micros),
-            )
-        };
-        let failed = |address: &str, octet: u8, micros: i64| {
-            failed_probe(
-                address,
-                PreingestionState::Initial,
-                true,
-                octet,
-                version_at(micros),
-            )
-        };
-        let explored = [
-            complete("10.0.0.1", 20),
-            complete("10.0.0.2", 21),
-            complete("10.0.0.3", 22),
-            complete("10.0.0.4", 23),
-            complete("10.0.0.5", 24),
-            complete("10.0.0.6", 25),
-            parked("10.0.0.7", 40),
-            parked("10.0.0.8", 41),
-            failed("10.0.0.9", 9, 45),
-            failed("10.0.0.10", 10, 30),
-            failed("10.0.0.11", 11, 31),
-            failed("10.0.0.12", 12, 32),
-        ];
-        let expected = HashSet::from([MacAddress::new([2, 0, 0, 0, 0, 9])]);
-        let unexplored_ifaces: Vec<(IpAddr, MachineInterfaceSnapshot)> = (1..=7)
-            .map(|octet| {
-                (
-                    format!("10.0.1.{octet}").parse().unwrap(),
-                    MachineInterfaceSnapshot::mock_with_mac(MacAddress::new([
-                        2, 0, 0, 0, 1, octet,
-                    ])),
-                )
-            })
-            .collect();
-        struct Case {
-            name: &'static str,
-            unexplored: usize,
-            refresh_waits: Vec<&'static str>,
-            routine: Vec<&'static str>,
-        }
-        let cases = [
-            Case {
-                name: "bring-up: the parked BMCs keep the refresh-wait share",
-                unexplored: 7,
-                refresh_waits: vec!["10.0.0.7", "10.0.0.8"],
-                routine: vec!["10.0.0.1"],
-            },
-            Case {
-                name: "steady state: the spare budget refreshes complete reports before the undeclared row",
-                unexplored: 0,
-                refresh_waits: vec!["10.0.0.7", "10.0.0.8", "10.0.0.9"],
-                routine: vec![
-                    "10.0.0.1",
-                    "10.0.0.2",
-                    "10.0.0.3",
-                    "10.0.0.4",
-                    "10.0.0.5",
-                    "10.0.0.6",
-                    "10.0.0.10",
-                ],
-            },
-        ];
-        let ips =
-            |list: &[&str]| -> Vec<IpAddr> { list.iter().map(|a| a.parse().unwrap()).collect() };
-        for case in cases {
-            let plan = plan_explorations(
-                explored
-                    .iter()
-                    .map(|(endpoint, iface)| (endpoint.address, iface, endpoint))
-                    .collect(),
-                unexplored_ifaces[..case.unexplored]
-                    .iter()
-                    .map(|(address, iface)| (*address, iface))
-                    .collect(),
-                10,
-                &expected,
-                1,
-            );
-            assert_eq!(
-                plan.unexplored.len(),
-                case.unexplored,
-                "{}: unexplored",
-                case.name
-            );
-            assert_eq!(
-                addresses(&plan.refresh_waits, |c| c.0),
-                ips(&case.refresh_waits),
-                "{}: refresh waits",
-                case.name
-            );
-            assert_eq!(
-                addresses(&plan.routine, |c| c.0),
-                ips(&case.routine),
-                "{}: routine",
-                case.name
-            );
-            assert_eq!(
-                (plan.refresh_wait_candidates, plan.routine_candidates),
-                (3, 9),
-                "{}: candidates",
-                case.name
-            );
-        }
     }
 
     #[test]
@@ -4977,6 +3912,25 @@ mod tests {
             classify_matched_dpu(&matched_inventory_dpu(&dpu), &host, Some(Err(err))),
             DiscoveredDpu::ModeCheckFailed(_)
         ));
+    }
+
+    /// An unrelated DPU observation must not clear an orphan warning; a matched
+    /// host BMC must clear it regardless of endpoint iteration order.
+    #[test]
+    fn orphan_membership_uses_only_host_observations() {
+        use MachineExpectation::{Expected, NotApplicable, Unexpected};
+
+        value_scenarios!(
+            run = |(a, b)| merge_host_expectations(a, b);
+            "unmatched host and DPU in either order" {
+                (Unexpected, NotApplicable) => Unexpected,
+                (NotApplicable, Unexpected) => Unexpected,
+            }
+            "unmatched and matched host BMCs in either order" {
+                (Unexpected, Expected) => Expected,
+                (Expected, Unexpected) => Expected,
+            }
+        );
     }
 
     #[test]

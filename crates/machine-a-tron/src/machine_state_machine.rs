@@ -43,6 +43,7 @@ use crate::dhcp_wrapper::{
     DhcpRelayError, DhcpRelayResult, DhcpRequestInfo, DhcpRequester, DhcpResponseInfo,
     DpuDhcpRelay, vendor_class,
 };
+use crate::expected_inventory::pushback_delay;
 use crate::lifecycle_timings::{LifecycleTimings, PlatformTimingProfile};
 use crate::machine_fsm::{Action as FsmAction, DhcpType, Event, MachineFsm, Timer};
 use crate::machine_state_machine::MachineStateError::MissingMachineId;
@@ -120,6 +121,20 @@ fn resolve_pxe_boot(
     }
 }
 
+/// Wait before a DPU network observation that nico-api admission control
+/// rejected is sent again: `poll_interval` or the advertised pushback, whichever
+/// is longer, as the DPU agent keeps its fetch interval after a failed periodic
+/// fetch. `None` for any other failure.
+fn admission_rejection_wait(
+    error: &MachineStateError,
+    poll_interval: Duration,
+) -> Option<Duration> {
+    let MachineStateError::ClientApi(api_error) = error else {
+        return None;
+    };
+    pushback_delay(api_error).map(|pushback| pushback.max(poll_interval))
+}
+
 /// Installed OS a machine starts with. A DPF-managed DPU without a recorded OS gets the
 /// DPU agent image: DPF writes the BFB before NICo first answers its PXE request with
 /// EXIT, so the simulated disk must already be bootable.
@@ -148,12 +163,18 @@ pub(super) struct MachineStateMachine {
     bmc_recovery: BmcDhcpRecovery,
     bmc_injection: Arc<InjectionStore>,
     power_cycle_deadline: Option<Instant>,
+    /// The command completed by the next PowerOn observation. Cancelled power
+    /// transitions discard it; an ordinary startup has no originating command.
+    power_on_command: Option<ResourceResetType>,
     machine_on_deadline: Option<Instant>,
     /// `Timer::OsReady`: the booting host asks for DHCP when this passes.
     os_ready_deadline: Option<Instant>,
     /// `Timer::PowerOffGraceful`: a graceful shutdown completes when this passes.
     power_off_deadline: Option<Instant>,
     agent_polling_deadline: Option<(Instant, Timer)>,
+    /// Earliest time to send again a DPU network observation that nico-api
+    /// admission control rejected. An earlier wake-up leaves it queued.
+    network_observation_retry_at: Option<Instant>,
     /// Spreads a fleet that starts together over the idle interval.
     first_run_delay: Option<Duration>,
     bmc_dhcp_info: Option<DhcpResponseInfo>,
@@ -240,9 +261,9 @@ impl Callbacks for LiveStateCallbacks {
     }
 
     fn state_refresh_indication(&self) {
-        let _ = self
-            .command_channel
-            .send(BmcCommand::StateRefreshIndication);
+        self.command_channel
+            .send(BmcCommand::StateRefreshIndication)
+            .ok();
     }
 }
 
@@ -278,7 +299,6 @@ pub(super) struct LiveState {
     pub(super) booted_os: MaybeOsImage,
     pub(super) installed_os: OsImage,
     pub(super) state_string: Option<&'static str>,
-    pub(super) api_state: String,
     pub(super) tpm_ek_certificate: Option<Vec<u8>>,
     pub(super) ssh_host_key: Option<String>,
     pub(super) infiniband_port_states: HashMap<Guid, InfinibandPortState>,
@@ -321,7 +341,6 @@ impl Default for LiveState {
             booted_os: Default::default(),
             installed_os: Default::default(),
             state_string: None,
-            api_state: "Unknown".to_string(),
             tpm_ek_certificate: None,
             ssh_host_key: None,
             infiniband_port_states: HashMap::new(),
@@ -461,15 +480,16 @@ impl MachineStateMachine {
             actions: actions.into_iter().collect(),
             bmc_mock: None,
             bmc_state: None,
-            bmc_recovery: BmcDhcpRecovery::with_renewal(
-                app_context.app_config.bmc_dhcp_renewal_interval,
-            ),
+            bmc_recovery: app_context
+                .bmc_dhcp_recovery(app_context.app_config.bmc_dhcp_renewal_interval),
             bmc_injection: Arc::new(InjectionStore::new()),
             power_cycle_deadline: None,
+            power_on_command: None,
             machine_on_deadline: None,
             os_ready_deadline: None,
             power_off_deadline: None,
             agent_polling_deadline: None,
+            network_observation_retry_at: None,
             first_run_delay: Some(first_run_offset(config.run_interval_idle)),
             bmc_dhcp_info: None,
             machine_dhcp_info: None,
@@ -518,9 +538,8 @@ impl MachineStateMachine {
             bmc_dhcp_info: None,
             bmc_mock: None,
             bmc_state: None,
-            bmc_recovery: BmcDhcpRecovery::with_renewal(
-                app_context.app_config.bmc_dhcp_renewal_interval,
-            ),
+            bmc_recovery: app_context
+                .bmc_dhcp_recovery(app_context.app_config.bmc_dhcp_renewal_interval),
             bmc_injection: Arc::new(InjectionStore::new()),
             machine_dhcp_info: None,
             machine_interface_id: None,
@@ -530,8 +549,10 @@ impl MachineStateMachine {
             os_ready_deadline: None,
             power_off_deadline: None,
             agent_polling_deadline: None,
+            network_observation_retry_at: None,
             first_run_delay: Some(first_run_offset(config.run_interval_idle)),
             power_cycle_deadline: None,
+            power_on_command: None,
             installed_os,
             dpu_os_generation: 0,
             machine_info,
@@ -767,8 +788,15 @@ impl MachineStateMachine {
                     Err(_) => return Some(self.config.run_interval_working),
                 },
                 FsmAction::BmcEvent(event) => {
+                    let completed_command = match event {
+                        BmcEvent::PowerOn => self.power_on_command.take(),
+                        BmcEvent::BootCompleted => None,
+                    };
                     if let Some(bmc_state) = &self.bmc_state {
-                        bmc_state.on_event(event)
+                        bmc_state.on_event(event);
+                        if let Some(command) = completed_command {
+                            bmc_state.record_power_command_completed(command);
+                        }
                     }
                     let dpu_power_on = matches!(event, BmcEvent::PowerOn)
                         && matches!(self.machine_info, MachineInfo::Dpu(_));
@@ -842,7 +870,7 @@ impl MachineStateMachine {
                                 self.scout_stream = Some(scout_stream::Handle::start(
                                     machine_id,
                                     self.app_context.app_config.carbide_api_url.clone(),
-                                    self.app_context.forge_client_config.clone(),
+                                    self.app_context.carbide_client_config.clone(),
                                     self.app_context.app_config.scout_stream_reconnect_interval,
                                 ));
                             }
@@ -860,6 +888,13 @@ impl MachineStateMachine {
                     }
                 }
                 FsmAction::DpuAgentNetworkObservation => {
+                    if let Some(retry_at) = self.network_observation_retry_at {
+                        let remaining = retry_at.saturating_duration_since(Instant::now());
+                        if !remaining.is_zero() {
+                            return Some(remaining);
+                        }
+                        self.network_observation_retry_at = None;
+                    }
                     match self.dpu_agent_network_observation().await {
                         Ok(maybe_dhcp_relay_handle) => {
                             if let Some(dhcp_relay_handle) = maybe_dhcp_relay_handle {
@@ -874,7 +909,18 @@ impl MachineStateMachine {
                             self.live_state.write().unwrap().tenant_network_config = None;
                             self.fsm_event(Event::MachineNotFound)
                         }
-                        Err(_) => return Some(self.config.run_interval_working),
+                        Err(error) => {
+                            // Jitter the poll interval, not the result, so the wait
+                            // never ends before the advertised pushback.
+                            let Some(wait) = admission_rejection_wait(
+                                &error,
+                                jitter_interval(self.config.network_status_run_interval),
+                            ) else {
+                                return Some(self.config.run_interval_working);
+                            };
+                            self.network_observation_retry_at = Some(Instant::now() + wait);
+                            return Some(wait);
+                        }
                     }
                 }
                 FsmAction::CleanupOnPowerOff => {
@@ -945,10 +991,12 @@ impl MachineStateMachine {
             );
 
             self.machine_on_deadline = None;
+            self.power_on_command = None;
             self.os_ready_deadline = None;
             self.power_off_deadline = None;
             self.power_cycle_deadline = None;
             self.agent_polling_deadline = None;
+            self.network_observation_retry_at = None;
         }
 
         let old_state = self.fsm;
@@ -1139,7 +1187,7 @@ impl MachineStateMachine {
                     let machine_id = result.machine_id.as_ref().ok_or(MissingMachineId)?;
                     // Inform the API that we have finished our reboot (ie. scout is now running)
                     self.app_context
-                        .forge_api_client
+                        .carbide_api_client
                         .reboot_completed(*machine_id)
                         .await?;
                 }
@@ -1194,7 +1242,9 @@ impl MachineStateMachine {
         );
 
         match &control_response.action {
-            Some(Action::Discovery(_)) => self.send_discovery_complete(&machine_id).await?,
+            Some(Action::Discovery(_) | Action::Rediscovery(_)) => {
+                self.send_discovery_complete(&machine_id).await?
+            }
             Some(Action::MachineValidation(_)) if os_image == OsImage::Scout => {
                 if let Some(validation_id) = get_validation_id(&control_response) {
                     self.app_context
@@ -1234,7 +1284,7 @@ impl MachineStateMachine {
             .ok_or(MissingMachineId)?;
         let network_config = match self
             .app_context
-            .forge_api_client
+            .carbide_api_client
             .get_managed_host_network_config(DpuMachineId::try_from(machine_id)?)
             .await
         {
@@ -1313,30 +1363,12 @@ impl MachineStateMachine {
 
     /// Return the active host firmware versions from the live BMC mock inventory.
     /// Returns `None` when the BMC mock has not started yet, or when this
-    /// platform has no host firmware simulation (inventory IDs are `None`).
+    /// platform has no host firmware simulation.
     pub(super) fn current_host_firmware(&self) -> Option<bmc_mock::HostFirmwareVersions> {
-        let bmc_state = self.bmc_state.as_ref()?;
-        // host_bmc_inventory_id is None for platforms without host firmware simulation
-        // (switches, power shelves, Dell R760+BF4, etc.).  Return None early so
-        // live_state.active_host_firmware stays None for those machines.
-        let bmc_id = bmc_state
-            .update_service_state
-            .host_bmc_inventory_id
-            .as_deref()?;
-        let uefi_id = bmc_state
-            .update_service_state
-            .host_uefi_inventory_id
-            .as_deref();
-        let bmc = bmc_state
-            .update_service_state
-            .find_firmware_inventory(bmc_id)
-            .and_then(|v| v["Version"].as_str().map(str::to_owned));
-        let uefi = uefi_id.and_then(|id| {
-            bmc_state
-                .update_service_state
-                .find_firmware_inventory(id)
-                .and_then(|v| v["Version"].as_str().map(str::to_owned))
-        });
+        let update_service = &self.bmc_state.as_ref()?.update_service_state;
+        let (bmc_id, uefi_id) = update_service.host_firmware_inventory_ids()?;
+        let bmc = update_service.firmware_version(bmc_id);
+        let uefi = uefi_id.and_then(|id| update_service.firmware_version(id));
         if bmc.is_some() || uefi.is_some() {
             Some(bmc_mock::HostFirmwareVersions { bmc, uefi })
         } else {
@@ -1357,14 +1389,15 @@ impl MachineStateMachine {
             return;
         };
         let update_service = &bmc_state.update_service_state;
+        let Some((bmc_id, uefi_id)) = update_service.host_firmware_inventory_ids() else {
+            return;
+        };
         let (bmc_target, uefi_target) = match &desired {
             Some(fw) => (fw.bmc.as_deref(), fw.uefi.as_deref()),
             None => (None, None),
         };
-        if let Some(id) = update_service.host_bmc_inventory_id.as_deref() {
-            update_service.retarget_pending_upgrade(id, bmc_target);
-        }
-        if let Some(id) = update_service.host_uefi_inventory_id.as_deref() {
+        update_service.retarget_pending_upgrade(bmc_id, bmc_target);
+        if let Some(id) = uefi_id {
             update_service.retarget_pending_upgrade(id, uefi_target);
         }
     }
@@ -1533,9 +1566,16 @@ impl MachineStateMachine {
     ) -> Result<(), ActionError> {
         use ResourceResetType::*;
         match request {
-            On | ForceOn => self.fsm_event(Event::PowerOn),
+            On | ForceOn => {
+                let previous_power = self.fsm.power_state();
+                self.fsm_event(Event::PowerOn);
+                if self.fsm.power_state() != previous_power {
+                    self.power_on_command = Some(request);
+                }
+            }
             GracefulRestart | ForceRestart | PowerCycle | FullPowerCycle => {
-                self.fsm_event(Event::PowerCycle)
+                self.fsm_event(Event::PowerCycle);
+                self.power_on_command = Some(request);
             }
             GracefulShutdown => self.fsm_event(Event::PowerOffGraceful),
             ForceOff => self.fsm_event(Event::PowerOff),
@@ -1643,7 +1683,7 @@ impl MachineStateMachine {
     async fn send_discovery_complete(&self, machine_id: &MachineId) -> Result<(), ClientApiError> {
         let start = Instant::now();
         self.app_context
-            .forge_api_client
+            .carbide_api_client
             .discovery_completed(*machine_id)
             .await
             .map_err(ClientApiError::InvocationError)?;
@@ -1781,11 +1821,17 @@ pub(super) enum AddressConfigError {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use bmc_mock::HostMachineInfo;
     use bmc_mock::mac_address_pool::{MacAddressPool, PoolConfig as MacAddressPoolConfig};
     use carbide_test_support::Outcome::*;
     use carbide_test_support::{Case, Check, check_cases, check_values};
     use mac_address::MacAddress;
+    use rpc::admission_retry::ADMISSION_RETRY_PUSHBACK_HEADER;
+    use rpc::carbide_api_client::CarbideApiClient;
+    use rpc::carbide_tls_client::CarbideClientT;
+    use tonic::metadata::MetadataValue;
 
     use super::*;
 
@@ -1950,6 +1996,54 @@ mod tests {
         state_machine.set_installed_os(OsImage::DpuAgent);
 
         (router, bmc_state, state_machine, bmc_command_rx)
+    }
+
+    #[tokio::test]
+    async fn power_on_completion_preserves_the_originating_command() {
+        let (_, _, mut machine, _) = dpu_with_bmc(None);
+        machine.fsm = MachineFsm::init(false, false)
+            .0
+            .event(Event::DhcpComplete)
+            .0;
+        machine.actions.clear();
+
+        for command in [
+            ResourceResetType::On,
+            ResourceResetType::ForceRestart,
+            ResourceResetType::PowerCycle,
+        ] {
+            machine.set_system_power(command).unwrap();
+            assert!(machine.process_actions().await.is_none());
+            if command != ResourceResetType::On {
+                machine.fsm_event(Event::TimerAlert(Timer::PowerCycle));
+                assert!(machine.process_actions().await.is_none());
+            }
+            assert_eq!(machine.power_on_command, Some(command));
+
+            machine.fsm_event(Event::TimerAlert(Timer::MachineOn));
+            // A redundant On must not replace the restart awaiting completion.
+            machine.set_system_power(ResourceResetType::On).unwrap();
+            // The original command survives until its PowerOn action is applied.
+            assert_eq!(machine.power_on_command, Some(command));
+            assert!(machine.process_actions().await.is_none());
+            assert_eq!(machine.power_on_command, None);
+        }
+
+        machine
+            .set_system_power(ResourceResetType::ForceRestart)
+            .unwrap();
+        assert!(machine.set_system_power(ResourceResetType::Nmi).is_err());
+        assert_eq!(
+            machine.power_on_command,
+            Some(ResourceResetType::ForceRestart)
+        );
+        machine
+            .set_system_power(ResourceResetType::ForceOff)
+            .unwrap();
+        assert_eq!(
+            machine.power_on_command, None,
+            "power-off cancels the restart"
+        );
     }
 
     /// A BFB install accepted by the DPU's BMC restarts the DPU, and on that
@@ -2229,6 +2323,134 @@ mod tests {
                 OsImage::from_dpu_disk_image(image)
             );
         }
+    }
+
+    fn admission_rejected(pushback: &str) -> tonic::Status {
+        let mut status = tonic::Status::resource_exhausted("admission");
+        status.metadata_mut().insert(
+            ADMISSION_RETRY_PUSHBACK_HEADER,
+            MetadataValue::try_from(pushback).unwrap(),
+        );
+        status
+    }
+
+    #[test]
+    fn admission_rejection_wait_is_the_longer_of_pushback_and_poll_interval() {
+        check_values(
+            [
+                Check {
+                    scenario: "admission pushback shorter than the poll interval",
+                    input: admission_rejected("2000"),
+                    expect: Some(Duration::from_secs(5)),
+                },
+                Check {
+                    scenario: "admission pushback longer than the poll interval",
+                    input: admission_rejected("30000"),
+                    expect: Some(Duration::from_secs(30)),
+                },
+                Check {
+                    scenario: "failure other than an admission rejection",
+                    input: tonic::Status::unavailable("connection refused"),
+                    expect: None,
+                },
+            ],
+            |status| {
+                admission_rejection_wait(&MachineStateError::from(status), Duration::from_secs(5))
+            },
+        );
+    }
+
+    /// Connection provider for an API that rejects every call for admission
+    /// and counts the calls.
+    #[derive(Debug)]
+    struct AdmissionRejectingApi(Arc<AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl tonic_client_wrapper::ConnectionProvider<CarbideClientT> for AdmissionRejectingApi {
+        async fn provide_connection(&self) -> Result<CarbideClientT, tonic::Status> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(admission_rejected("2000"))
+        }
+
+        async fn connection_is_stale(&self, _: std::time::SystemTime) -> bool {
+            false
+        }
+
+        fn connection_url(&self) -> &str {
+            "https://api.test"
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejected_network_observation_is_not_sent_again_before_its_wait_ends() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut app_context = MachineATronContext::for_test();
+        let context = Arc::get_mut(&mut app_context).expect("a new test context is not shared");
+        context.carbide_api_client = CarbideApiClient::build(
+            AdmissionRejectingApi(calls.clone()),
+            carbide_instrument::Instrumentation::noop(),
+        );
+        let config = app_context.app_config.machines["config"].clone();
+        let mac = MacAddress::new([2, 0, 0, 0, 0, 0]);
+        let mut mac_pool = MacAddressPool::new_pool(MacAddressPoolConfig::new(mac, 24).unwrap());
+        let dpu_info = bmc_mock::DpuMachineInfo::new(
+            config.hw_type,
+            &mut mac_pool,
+            bmc_mock::DpuSettings::default(),
+        );
+        let (bmc_command_tx, _bmc_command_rx) = mpsc::unbounded_channel();
+        let mut machine = MachineStateMachine::new(
+            MachineInfo::Dpu(dpu_info),
+            config,
+            app_context,
+            bmc_command_tx,
+            None,
+            None,
+            Uuid::new_v4(),
+        );
+        let dpu_id: MachineId = "fm100dsq7h9eabr4qrfh88vipv7il5sbpfgfq6lhb30n36offacbmusfb50"
+            .parse()
+            .unwrap();
+        machine.machine_discovery_result = Some(MachineDiscoveryResult {
+            machine_id: Some(dpu_id),
+            ..Default::default()
+        });
+        machine.actions = VecDeque::from([FsmAction::DpuAgentNetworkObservation]);
+
+        // The test config polls every 5 s, jittered by up to 10 percent, and
+        // the advertised pushback is 2 s.
+        let wait = machine
+            .process_actions()
+            .await
+            .expect("a rejected observation waits");
+        assert!(
+            (Duration::from_millis(4500)..=Duration::from_millis(5500)).contains(&wait),
+            "{wait:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // A wake-up before the wait ends sends nothing.
+        tokio::time::advance(wait - Duration::from_millis(1)).await;
+        assert_eq!(
+            machine.process_actions().await,
+            Some(Duration::from_millis(1))
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // The observation stayed queued and is sent again once the wait ends.
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(machine.process_actions().await.is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(matches!(
+            machine.actions.front(),
+            Some(FsmAction::DpuAgentNetworkObservation)
+        ));
+
+        // A power change drops the wait.
+        machine
+            .set_system_power(ResourceResetType::ForceOff)
+            .unwrap();
+        assert!(machine.network_observation_retry_at.is_none());
     }
 
     #[test]

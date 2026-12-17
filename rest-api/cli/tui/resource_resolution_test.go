@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	appcli "github.com/NVIDIA/infra-controller/rest-api/cli/pkg"
@@ -35,7 +36,7 @@ func TestSession_fetchDPUMachines(t *testing.T) {
 				assert.Equal(t, "/v2/org/acme/nico/dpu", r.URL.Path)
 				assert.Equal(t, test.site, r.URL.Query().Get("siteId"))
 				assert.Equal(t, "100", r.URL.Query().Get("pageSize"))
-				assert.Equal(t, fmt.Sprint(requests), r.URL.Query().Get("pageNumber"))
+				assert.Equal(t, strconv.Itoa(requests), r.URL.Query().Get("pageNumber"))
 				if requests == 1 {
 					machines := make([]map[string]string, 100)
 					for i := range machines {
@@ -151,7 +152,7 @@ func TestSession_fetchLabelKeys(t *testing.T) {
 				assert.Equal(t, "/v2/org/acme/nico/"+test.resource+"/label/key", r.URL.Path)
 				assert.Equal(t, "site-1", r.URL.Query().Get("siteId"))
 				assert.Equal(t, "100", r.URL.Query().Get("pageSize"))
-				assert.Equal(t, fmt.Sprint(requests), r.URL.Query().Get("pageNumber"))
+				assert.Equal(t, strconv.Itoa(requests), r.URL.Query().Get("pageNumber"))
 				if requests == 1 && test.wantCount > 100 {
 					keys := make([]string, 100)
 					for i := range keys {
@@ -165,7 +166,7 @@ func TestSession_fetchLabelKeys(t *testing.T) {
 			defer server.Close()
 			session := NewSession(appcli.NewClient(server.URL, "acme", "token", nil, false), "acme", "")
 			session.Scope.SiteID = "site-1"
-			items, err := session.fetchLabelKeys(test.resource)
+			items, err := session.fetchLabelKeys(context.Background(), test.resource)
 			if test.wantError != "" {
 				require.ErrorContains(t, err, test.wantError)
 				return
@@ -226,7 +227,7 @@ func TestSession_fetchMachineChassis(t *testing.T) {
 						return
 					}
 					pages++
-					assert.Equal(t, fmt.Sprint(pages), r.URL.Query().Get("pageNumber"))
+					assert.Equal(t, strconv.Itoa(pages), r.URL.Query().Get("pageNumber"))
 					if pages == 1 {
 						endpoints := make([]map[string]interface{}, 100)
 						for i := range endpoints {
@@ -243,7 +244,7 @@ func TestSession_fetchMachineChassis(t *testing.T) {
 			defer server.Close()
 			session := NewSession(appcli.NewClient(server.URL, "acme", "token", nil, false), "acme", "")
 			session.Scope.SiteID = "different-active-site"
-			items, err := session.fetchMachineChassis("machine-1")
+			items, err := session.fetchMachineChassis(context.Background(), "machine-1")
 			assert.Equal(t, test.wantEndpointRequests, endpointRequests)
 			assert.Equal(t, "different-active-site", session.Scope.SiteID)
 			if test.wantError != "" {
@@ -493,6 +494,103 @@ func testResolveGeneratedPathParameters_ExplicitDiscoveryValues(t *testing.T) {
 			got, _, err := resolveGeneratedPathParameters(session, requireGeneratedInfo(t, test.command), test.args)
 			require.NoError(t, err)
 			assert.Equal(t, test.args, got)
+		})
+	}
+}
+
+func TestSession_ResolveGeneratedResource(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		scope     string
+		args      []string
+		wantSite  string
+		profile   string
+		wantError string
+	}{
+		{
+			name:     "choose Site before discovering all profile pages",
+			args:     []string{"Edge+%/tenant"},
+			wantSite: "site-one",
+		},
+		{
+			name:     "inherit Site scope",
+			scope:    "site-two",
+			args:     []string{"Edge+%/tenant"},
+			wantSite: "site-two",
+		},
+		{
+			name:     "explicit Site overrides scope",
+			scope:    "site-one",
+			args:     []string{"--site-id", "site-two", "Edge+%/tenant"},
+			wantSite: "site-two",
+		},
+		{
+			name:      "profile names remain case sensitive",
+			scope:     "site-one",
+			args:      []string{"edge+%/tenant"},
+			wantSite:  "site-one",
+			wantError: "no site-routing-profile-definition matching",
+		},
+		{
+			name:     "profile whitespace distinguishes configured names",
+			scope:    "site-one",
+			args:     []string{" edge "},
+			wantSite: "site-one",
+			profile:  " edge ",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			profileName := test.profile
+			if profileName == "" {
+				profileName = "Edge+%/tenant"
+			}
+			var paths []string
+			var pages []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				paths = append(paths, r.URL.Path)
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/v2/org/acme/nico/site":
+					_, _ = io.WriteString(w, `[{"id":"site-one","name":"Site One","status":"Registered"}]`)
+				case "/v2/org/acme/nico/site/routing-profile":
+					assert.Equal(t, test.wantSite, r.URL.Query().Get("siteId"))
+					assert.Equal(t, "100", r.URL.Query().Get("pageSize"))
+					page := r.URL.Query().Get("pageNumber")
+					pages = append(pages, page)
+					w.Header().Set("X-Pagination", `{"total":101}`)
+					if page == "1" {
+						profiles := make([]map[string]string, 100)
+						for i := range profiles {
+							profiles[i] = map[string]string{"name": fmt.Sprintf("profile-%d", i)}
+						}
+						profiles[0] = map[string]string{"name": "edge"}
+						require.NoError(t, json.NewEncoder(w).Encode(profiles))
+					} else {
+						require.NoError(t, json.NewEncoder(w).Encode([]map[string]string{{"name": profileName}}))
+					}
+				case "/v2/org/acme/nico/site/routing-profile/" + profileName:
+					assert.Equal(t, test.wantSite, r.URL.Query().Get("siteId"))
+					_, _ = fmt.Fprintf(w, `{"name":%q,"config":{}}`, profileName)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			session := NewSession(appcli.NewClient(server.URL, "acme", "token", nil, false), "acme", "")
+			session.Scope.SiteID = test.scope
+			var runErr error
+			_ = captureStdout(func() {
+				runErr = requireTUICommand(t, "site routing-profile-definition get").Run(session, test.args)
+			})
+			assert.Equal(t, []string{"1", "2"}, pages)
+			if test.wantError != "" {
+				require.ErrorContains(t, runErr, test.wantError)
+				assert.NotContains(t, paths, "/v2/org/acme/nico/site/routing-profile/"+profileName)
+				return
+			}
+			require.NoError(t, runErr)
+			assert.Equal(t, "/v2/org/acme/nico/site/routing-profile/"+profileName, paths[len(paths)-1])
+			assert.Equal(t, test.wantSite, session.Scope.SiteID)
 		})
 	}
 }

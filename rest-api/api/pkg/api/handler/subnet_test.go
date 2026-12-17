@@ -4,15 +4,19 @@
 package handler
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/handler/util/common"
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/model"
@@ -277,13 +281,16 @@ func TestSubnetHandler_Create(t *testing.T) {
 	errSiteNotReady, err := json.Marshal(model.APISubnetCreateRequest{Name: "ok5", Description: cutil.GetPtr(""), VpcID: vpc5.ID.String(), IPv4BlockID: cutil.GetPtr(ipb1.ID.String()), PrefixLength: prefixLen})
 	assert.Nil(t, err)
 
+	invalidBlockDuplicateBody, err := json.Marshal(model.APISubnetCreateRequest{Name: "invalid-block-duplicate", VpcID: vpc1.ID.String(), IPv4BlockID: cutil.GetPtr(uuid.NewString()), PrefixLength: 24})
+	require.NoError(t, err)
+
 	// OTEL Spanner configuration
 	ctx = common.TestCommonTraceProviderSetup(t, ctx)
 
 	tests := []struct {
 		name               string
 		reqOrgName         string
-		reqBody            string
+		reqBody            []byte
 		user               *cdbm.User
 		expectedErr        bool
 		expectedStatus     int
@@ -292,11 +299,12 @@ func TestSubnetHandler_Create(t *testing.T) {
 		expectedGateway    string
 		expectedPrefix     string
 		verifyChildSpanner bool
+		prepare            func(*testing.T)
 	}{
 		{
 			name:           "error when user not found in request context",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(okBody),
+			reqBody:        okBody,
 			user:           nil,
 			expectedErr:    true,
 			expectedStatus: http.StatusInternalServerError,
@@ -304,7 +312,7 @@ func TestSubnetHandler_Create(t *testing.T) {
 		{
 			name:           "error when user not found in org",
 			reqOrgName:     "SomeOrg",
-			reqBody:        string(okBody),
+			reqBody:        okBody,
 			user:           tnu,
 			expectedErr:    true,
 			expectedStatus: http.StatusForbidden,
@@ -312,7 +320,7 @@ func TestSubnetHandler_Create(t *testing.T) {
 		{
 			name:           "error when request body doesnt bind",
 			reqOrgName:     tnOrg1,
-			reqBody:        "SomeNonJsonBody",
+			reqBody:        []byte("SomeNonJsonBody"),
 			user:           tnu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -320,7 +328,7 @@ func TestSubnetHandler_Create(t *testing.T) {
 		{
 			name:           "error when request doesnt validate",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(errBodyDoesntValidate),
+			reqBody:        errBodyDoesntValidate,
 			user:           tnu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -328,7 +336,7 @@ func TestSubnetHandler_Create(t *testing.T) {
 		{
 			name:           "error when tenant doesnt exist for org",
 			reqOrgName:     tnOrg3,
-			reqBody:        string(okBody),
+			reqBody:        okBody,
 			user:           tnu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -336,7 +344,7 @@ func TestSubnetHandler_Create(t *testing.T) {
 		{
 			name:           "error when tenant in request does not match that in org",
 			reqOrgName:     tnOrg2,
-			reqBody:        string(okBody),
+			reqBody:        okBody,
 			user:           tnu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -344,7 +352,7 @@ func TestSubnetHandler_Create(t *testing.T) {
 		{
 			name:           "error when vpc in request doesnt exist",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(errBodyBadVpcID),
+			reqBody:        errBodyBadVpcID,
 			user:           tnu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -352,7 +360,7 @@ func TestSubnetHandler_Create(t *testing.T) {
 		{
 			name:           "error when vpc in request doesnt match tenant in org",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(errBodyBadVpcTenantMismatch),
+			reqBody:        errBodyBadVpcTenantMismatch,
 			user:           tnu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -360,7 +368,7 @@ func TestSubnetHandler_Create(t *testing.T) {
 		{
 			name:           "REST Subnet creation rejects an FNN VPC",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(errBodyBadVpctype),
+			reqBody:        errBodyBadVpctype,
 			user:           tnu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -368,7 +376,7 @@ func TestSubnetHandler_Create(t *testing.T) {
 		{
 			name:           "REST Subnet creation rejects ipv6BlockId",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(errBodyBadIPv6BlockID),
+			reqBody:        errBodyBadIPv6BlockID,
 			user:           tnu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -376,7 +384,7 @@ func TestSubnetHandler_Create(t *testing.T) {
 		{
 			name:           "REST Subnet creation requires ipv4BlockId",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(errBodyNoIPv4),
+			reqBody:        errBodyNoIPv4,
 			user:           tnu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -384,7 +392,7 @@ func TestSubnetHandler_Create(t *testing.T) {
 		{
 			name:           "error when ipv4 block in request doesnt exist",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(errBodyBadIPv4BlockID),
+			reqBody:        errBodyBadIPv4BlockID,
 			user:           tnu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -392,7 +400,7 @@ func TestSubnetHandler_Create(t *testing.T) {
 		{
 			name:           "Pending tenant IPv4 block is rejected before IPAM allocation",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(errBodyPendingIPv4Block),
+			reqBody:        errBodyPendingIPv4Block,
 			user:           tnu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -401,7 +409,7 @@ func TestSubnetHandler_Create(t *testing.T) {
 		{
 			name:           "ipv4BlockId rejects an IPv6 IP block",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(errBodyIPv6AsIPv4Block),
+			reqBody:        errBodyIPv6AsIPv4Block,
 			user:           tnu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -410,7 +418,7 @@ func TestSubnetHandler_Create(t *testing.T) {
 		{
 			name:           "Tenant SitePrefix cannot be the source IP Block for a Subnet",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(errBodyTenantSitePrefixID),
+			reqBody:        errBodyTenantSitePrefixID,
 			user:           tnu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -419,7 +427,7 @@ func TestSubnetHandler_Create(t *testing.T) {
 		{
 			name:           "error when ipv4 block in request is not derived for tenant",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(errBodyBadIPv4BlockIDTenantMismatch),
+			reqBody:        errBodyBadIPv4BlockIDTenantMismatch,
 			user:           tnu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -427,7 +435,7 @@ func TestSubnetHandler_Create(t *testing.T) {
 		{
 			name:           "error when site is mismatched between ipblock and site",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(errBodyBadIPv4BlockIDSiteMismatch),
+			reqBody:        errBodyBadIPv4BlockIDSiteMismatch,
 			user:           tnu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -435,7 +443,7 @@ func TestSubnetHandler_Create(t *testing.T) {
 		{
 			name:           "error when ipam creation for subnet fails",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(errBodyIpamFail),
+			reqBody:        errBodyIpamFail,
 			user:           tnu,
 			expectedErr:    true,
 			expectedErrMsg: "Could not create IPAM entry for Subnet. Details: child prefix length must be at least the source prefix length: got 15, minimum 16",
@@ -444,7 +452,7 @@ func TestSubnetHandler_Create(t *testing.T) {
 		{
 			name:            "success case",
 			reqOrgName:      tnOrg1,
-			reqBody:         string(okBody),
+			reqBody:         okBody,
 			user:            tnu,
 			expectedErr:     false,
 			expectedStatus:  http.StatusCreated,
@@ -454,7 +462,7 @@ func TestSubnetHandler_Create(t *testing.T) {
 		{
 			name:            "Ready legacy VPC without networkVirtualizationType remains compatible",
 			reqOrgName:      tnOrg1,
-			reqBody:         string(okBodyLegacyVpc),
+			reqBody:         okBodyLegacyVpc,
 			user:            tnu,
 			expectedErr:     false,
 			expectedStatus:  http.StatusCreated,
@@ -464,7 +472,7 @@ func TestSubnetHandler_Create(t *testing.T) {
 		{
 			name:               "success case with Full Grant",
 			reqOrgName:         tnOrg1,
-			reqBody:            string(okBodyFG),
+			reqBody:            okBodyFG,
 			user:               tnu,
 			expectedErr:        false,
 			expectedStatus:     http.StatusCreated,
@@ -475,7 +483,7 @@ func TestSubnetHandler_Create(t *testing.T) {
 		{
 			name:            "success case with /30",
 			reqOrgName:      tnOrg1,
-			reqBody:         string(okBodySlash30),
+			reqBody:         okBodySlash30,
 			user:            tnu,
 			expectedErr:     false,
 			expectedStatus:  http.StatusCreated,
@@ -485,15 +493,32 @@ func TestSubnetHandler_Create(t *testing.T) {
 		{
 			name:           "error case with /31",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(errBodySlash31),
+			reqBody:        errBodySlash31,
 			user:           tnu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
 		},
+		// Seed this duplicate inside the row so a focused run still proves error precedence.
+		{
+			name:           "invalid block precedes duplicate subnet name",
+			reqOrgName:     tnOrg1,
+			reqBody:        invalidBlockDuplicateBody,
+			user:           tnu,
+			expectedErr:    true,
+			expectedStatus: http.StatusBadRequest,
+			expectedErrMsg: "Could not find a Ready, tenant-allocated IPv4 IP block specified by ipv4BlockId",
+			prepare: func(t *testing.T) {
+				body, err := json.Marshal(model.APISubnetCreateRequest{Name: "invalid-block-duplicate", VpcID: vpc1.ID.String(), IPv4BlockID: cutil.GetPtr(ipb1.ID.String()), PrefixLength: 24})
+				require.NoError(t, err)
+				created, err := testCreateSubnet(ctx, t, dbSession, scp, ipamStorage, tnu, tnOrg1, body)
+				require.NoError(t, err)
+				require.NotEmpty(t, created.ID)
+			},
+		},
 		{
 			name:           "error when subnet with same name already exists",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(errBodyNameClash),
+			reqBody:        errBodyNameClash,
 			user:           tnu,
 			expectedErr:    true,
 			expectedStatus: http.StatusConflict,
@@ -501,7 +526,7 @@ func TestSubnetHandler_Create(t *testing.T) {
 		{
 			name:            "success when Subnet with same name exists, but for another Site",
 			reqOrgName:      tnOrg1,
-			reqBody:         string(okBodyNameClash),
+			reqBody:         okBodyNameClash,
 			user:            tnu,
 			expectedErr:     false,
 			expectedStatus:  http.StatusCreated,
@@ -511,7 +536,7 @@ func TestSubnetHandler_Create(t *testing.T) {
 		{
 			name:           "error when vpc from subnet is not ready state",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(errVpcNotReady),
+			reqBody:        errVpcNotReady,
 			user:           tnu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -519,7 +544,7 @@ func TestSubnetHandler_Create(t *testing.T) {
 		{
 			name:           "error when site from vpc is not ready state",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(errSiteNotReady),
+			reqBody:        errSiteNotReady,
 			user:           tnu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -527,7 +552,7 @@ func TestSubnetHandler_Create(t *testing.T) {
 		{
 			name:           "subnet creation fails, sync workflow timeout",
 			reqOrgName:     tnOrg2,
-			reqBody:        string(okBodyTimeout),
+			reqBody:        okBodyTimeout,
 			user:           tnu,
 			expectedErr:    true,
 			expectedStatus: http.StatusInternalServerError,
@@ -535,10 +560,13 @@ func TestSubnetHandler_Create(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.prepare != nil {
+				tc.prepare(t)
+			}
 			assert.NotEqual(t, tc.name, "")
 			// Setup echo server/context
 			e := echo.New()
-			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(tc.reqBody))
+			req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(tc.reqBody))
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 
@@ -610,12 +638,167 @@ func TestSubnetHandler_Create(t *testing.T) {
 			}
 		})
 	}
+
+	// Both races retain the provider prefix in IPAM. One removes the tenant block;
+	// the other fills its capacity. Neither may admit a new child from stale state.
+	for i, tc := range []struct {
+		name        string
+		deleteGrant bool
+		wantMessage string
+	}{
+		// Whole-grant deletion removes the tenant block but retains the provider CIDR.
+		{name: "rejects a grant deleted before the allocation lock", deleteGrant: true, wantMessage: "Could not find a Ready, tenant-allocated IPv4 IP block"},
+		// A full grant changes a still-active block, so checking existence alone is insufficient.
+		{name: "reloads a full grant committed before the allocation lock", wantMessage: "already has a full grant"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raceCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			root := testIPBlockBuildIPBlock(t, dbSession, "concurrent-grant", site, ip, nil, cdbm.IPBlockRoutingTypeDatacenterOnly, fmt.Sprintf("10.70.%d.0", i), 24, cdbm.IPBlockProtocolVersionV4, false, cdbm.IPBlockStatusReady, ipu)
+			parent, err := ipam.CreateIpamEntryForIPBlock(raceCtx, ipamStorage, root.Prefix, root.PrefixLength, root.RoutingType, ip.ID.String(), site.ID.String())
+			require.NoError(t, err)
+			allocationBody, err := json.Marshal(model.APIAllocationCreateRequest{
+				Name: fmt.Sprintf("concurrent-grant-%d", i), TenantID: tenant1.ID.String(), SiteID: site.ID.String(),
+				AllocationConstraints: []model.APIAllocationConstraintCreateRequest{{ResourceType: cdbm.AllocationResourceTypeIPBlock, ResourceTypeID: root.ID.String(), ConstraintType: cdbm.AllocationConstraintTypeReserved, ConstraintValue: 24}},
+			})
+			require.NoError(t, err)
+			allocation := testCreateAllocation(t, dbSession, ipamStorage, ipu, ipOrg1, allocationBody)
+			blockID := uuid.MustParse(*allocation.AllocationConstraints[0].DerivedResourceID)
+			block, err := cdbm.NewIPBlockDAO(dbSession).GetByID(raceCtx, nil, blockID, nil)
+			require.NoError(t, err)
+
+			hook := &testTenantIPBlockQueryHook{lockID: cdbm.TenantIPBlockLockID(tenant1.ID, blockID)}
+			var peerErr, deletedBlockErr error
+			var deleteStatus int
+			var deleteBody string
+			hook.beforeLock = func() {
+				if tc.deleteGrant {
+					// Run the public deletion with an unmarked context, so its own locks proceed.
+					e := echo.New()
+					rec := httptest.NewRecorder()
+					ec := e.NewContext(httptest.NewRequest(http.MethodDelete, "/", nil).WithContext(raceCtx), rec)
+					ec.SetParamNames("orgName", "id")
+					ec.SetParamValues(ipOrg1, allocation.ID)
+					ec.Set("user", ipu)
+					handler := DeleteAllocationHandler{dbSession: dbSession, tc: tempClient, cfg: cfg}
+					peerErr = handler.Handle(ec)
+					deleteStatus, deleteBody = rec.Code, rec.Body.String()
+					_, deletedBlockErr = cdbm.NewIPBlockDAO(dbSession).GetByID(raceCtx, nil, blockID, nil)
+					return
+				}
+				// Commit a peer's full grant under the same key before the creator can read it.
+				peerErr = cdb.WithTx(raceCtx, dbSession, func(tx *cdb.Tx) error {
+					lockErr := tx.TryAcquireAdvisoryLock(raceCtx, hook.lockID, nil)
+					if lockErr != nil {
+						return lockErr
+					}
+					_, claimErr := ipam.CreateChildIpamEntryForIPBlock(raceCtx, tx, dbSession, ipam.NewIpamStorage(dbSession.DB, tx.GetBunTx()), block, block.PrefixLength)
+					return claimErr
+				})
+			}
+			dbSession.DB.AddQueryHook(hook)
+			requestBody, err := json.Marshal(model.APISubnetCreateRequest{Name: fmt.Sprintf("stale-grant-%d", i), VpcID: vpc1.ID.String(), IPv4BlockID: cutil.GetPtr(blockID.String()), PrefixLength: 26})
+			require.NoError(t, err)
+			e := echo.New()
+			req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(requestBody)).WithContext(context.WithValue(raceCtx, hook, true))
+			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+			rec := httptest.NewRecorder()
+			ec := e.NewContext(req, rec)
+			ec.SetParamNames("orgName")
+			ec.SetParamValues(tnOrg1)
+			ec.Set("user", tnu)
+			// An unexpected Site create is a test failure rather than a permitted mock call.
+			noSiteCalls := &tmocks.Client{}
+			pool := sc.NewClientPool(tcfg)
+			pool.IDClientMap[site.ID.String()] = noSiteCalls
+			handler := CreateSubnetHandler{dbSession: dbSession, tc: tempClient, cfg: cfg, scp: pool}
+			require.NoError(t, handler.Handle(ec))
+			require.True(t, hook.attempted, "the competing writer must commit before lock acquisition")
+			// Check callback results only after the outer handler has released its transaction.
+			require.NoError(t, peerErr)
+			if tc.deleteGrant {
+				require.Equal(t, http.StatusAccepted, deleteStatus, deleteBody)
+				require.ErrorIs(t, deletedBlockErr, cdb.ErrDoesNotExist)
+			}
+			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+			assert.Contains(t, rec.Body.String(), tc.wantMessage)
+			noSiteCalls.AssertNotCalled(t, "ExecuteWorkflow", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+
+			// Rejection before reservation must leave no new Subnet or IPAM child.
+			_, count, err := cdbm.NewSubnetDAO(dbSession).GetAll(raceCtx, nil, cdbm.SubnetFilterInput{IPv4BlockIDs: []uuid.UUID{blockID}}, paginator.PageInput{}, nil)
+			require.NoError(t, err)
+			assert.Zero(t, count)
+			namespace := ipam.GetIpamNamespaceForIPBlock(raceCtx, root.RoutingType, ip.ID.String(), site.ID.String())
+			_, err = ipamStorage.ReadPrefix(raceCtx, fmt.Sprintf("%s/26", root.Prefix), namespace)
+			require.ErrorIs(t, err, sql.ErrNoRows)
+			persistedParent, err := ipamStorage.ReadPrefix(raceCtx, parent.Cidr, namespace)
+			require.NoError(t, err)
+			assert.Equal(t, parent.Usage(), persistedParent.Usage())
+			if !tc.deleteGrant {
+				persistedBlock, readErr := cdbm.NewIPBlockDAO(dbSession).GetByID(raceCtx, nil, blockID, nil)
+				require.NoError(t, readErr)
+				assert.True(t, persistedBlock.FullGrant)
+			}
+		})
+	}
+
+	t.Run("rejects a same-block name committed before lock acquisition", func(t *testing.T) {
+		raceCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		block := testIPBlockBuildIPBlock(t, dbSession, "duplicate-race", site, ip, &tenant1.ID, cdbm.IPBlockRoutingTypeDatacenterOnly, "10.72.0.0", 24, cdbm.IPBlockProtocolVersionV4, false, cdbm.IPBlockStatusReady, ipu)
+		parent, err := ipam.CreateIpamEntryForIPBlock(raceCtx, ipamStorage, block.Prefix, block.PrefixLength, block.RoutingType, ip.ID.String(), site.ID.String())
+		require.NoError(t, err)
+		body, err := json.Marshal(model.APISubnetCreateRequest{Name: "concurrent-duplicate", VpcID: vpc1.ID.String(), IPv4BlockID: cutil.GetPtr(block.ID.String()), PrefixLength: 26})
+		require.NoError(t, err)
+		pool := sc.NewClientPool(tcfg)
+		siteClient := &tmocks.Client{}
+		pool.IDClientMap[site.ID.String()] = siteClient
+		var winner *model.APISubnet
+		var createErr error
+		hook := &testTenantIPBlockQueryHook{lockID: cdbm.TenantIPBlockLockID(tenant1.ID, block.ID)}
+		hook.beforeLock = func() {
+			// The competing POST uses an unmarked context and completes before the loser locks.
+			winner, createErr = testCreateSubnet(raceCtx, t, dbSession, pool, ipamStorage, tnu, tnOrg1, body)
+		}
+		dbSession.DB.AddQueryHook(hook)
+		e := echo.New()
+		req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body)).WithContext(context.WithValue(raceCtx, hook, true))
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		rec := httptest.NewRecorder()
+		ec := e.NewContext(req, rec)
+		ec.SetParamNames("orgName")
+		ec.SetParamValues(tnOrg1)
+		ec.Set("user", tnu)
+		handler := CreateSubnetHandler{dbSession: dbSession, tc: tempClient, cfg: cfg, scp: pool}
+		require.NoError(t, handler.Handle(ec))
+		require.True(t, hook.attempted)
+		require.NoError(t, createErr)
+		require.NotNil(t, winner)
+		require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+		assert.Contains(t, rec.Body.String(), winner.ID)
+		siteClient.AssertNumberOfCalls(t, "ExecuteWorkflow", 1)
+
+		// Only the winner owns a row and prefix; the rejected request cannot consume a second child.
+		rows, count, err := cdbm.NewSubnetDAO(dbSession).GetAll(raceCtx, nil, cdbm.SubnetFilterInput{IPv4BlockIDs: []uuid.UUID{block.ID}}, paginator.PageInput{}, nil)
+		require.NoError(t, err)
+		require.Equal(t, 1, count)
+		require.Len(t, rows, 1)
+		assert.Equal(t, winner.ID, rows[0].ID.String())
+		namespace := ipam.GetIpamNamespaceForIPBlock(raceCtx, block.RoutingType, ip.ID.String(), site.ID.String())
+		_, err = ipamStorage.ReadPrefix(raceCtx, testSubnetCIDREntity(t, &rows[0]), namespace)
+		require.NoError(t, err)
+		persistedParent, err := ipamStorage.ReadPrefix(raceCtx, parent.Cidr, namespace)
+		require.NoError(t, err)
+		assert.EqualValues(t, 1, persistedParent.Usage().AcquiredPrefixes)
+	})
+
 }
 
-func testCreateSubnet(t *testing.T, dbSession *cdb.Session, scp *sc.ClientPool, ipamStorage cipam.Storage, user *cdbm.User, reqOrgName, reqBody string) *model.APISubnet {
-	ctx := context.Background()
+// testCreateSubnet runs a successful mocked Site create using the caller's context.
+// It returns failures so lock-hook callers can assert after their outer transaction unwinds.
+func testCreateSubnet(ctx context.Context, t *testing.T, dbSession *cdb.Session, scp *sc.ClientPool, ipamStorage cipam.Storage, user *cdbm.User, reqOrgName string, reqBody []byte) (*model.APISubnet, error) {
 	e := echo.New()
-	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(reqBody))
+	req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(reqBody))
 	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 	rec := httptest.NewRecorder()
 	ec := e.NewContext(req, rec)
@@ -657,12 +840,18 @@ func testCreateSubnet(t *testing.T, dbSession *cdb.Session, scp *sc.ClientPool, 
 		scp:       scp,
 	}
 	err := cipbh.Handle(ec)
-	assert.Nil(t, err)
-	assert.Equal(t, rec.Code, http.StatusCreated)
+	if err != nil {
+		return nil, err
+	}
+	if rec.Code != http.StatusCreated {
+		return nil, fmt.Errorf("create Subnet returned HTTP %d: %s", rec.Code, rec.Body.String())
+	}
 	rsp := &model.APISubnet{}
 	err = json.Unmarshal(rec.Body.Bytes(), rsp)
-	assert.Nil(t, err)
-	return rsp
+	if err != nil {
+		return nil, err
+	}
+	return rsp, nil
 }
 
 func TestSubnetHandler_GetAll(t *testing.T) {
@@ -750,7 +939,8 @@ func TestSubnetHandler_GetAll(t *testing.T) {
 		prefixLen := 24
 		subnetBody, err := json.Marshal(model.APISubnetCreateRequest{Name: fmt.Sprintf("subnet-%02d", i), Description: cutil.GetPtr(""), VpcID: vpcID.String(), IPv4BlockID: cutil.GetPtr(ipbID.String()), PrefixLength: prefixLen})
 		assert.Nil(t, err)
-		apiSubnet := testCreateSubnet(t, dbSession, scp, ipamStorage, tnu, tnOrg1, string(subnetBody))
+		apiSubnet, err := testCreateSubnet(ctx, t, dbSession, scp, ipamStorage, tnu, tnOrg1, subnetBody)
+		require.NoError(t, err)
 		assert.NotNil(t, apiSubnet)
 
 		sid, _ := uuid.Parse(apiSubnet.ID)
@@ -1028,10 +1218,10 @@ func TestSubnetHandler_GetAll(t *testing.T) {
 				q.Add("status", *tc.queryStatus)
 			}
 			if tc.pageNumber != nil {
-				q.Set("pageNumber", fmt.Sprintf("%v", *tc.pageNumber))
+				q.Set("pageNumber", strconv.Itoa(*tc.pageNumber))
 			}
 			if tc.pageSize != nil {
-				q.Set("pageSize", fmt.Sprintf("%v", *tc.pageSize))
+				q.Set("pageSize", strconv.Itoa(*tc.pageSize))
 			}
 			if tc.orderBy != nil {
 				q.Set("orderBy", *tc.orderBy)
@@ -1195,13 +1385,15 @@ func TestSubnetHandler_Get(t *testing.T) {
 	parentIpbBody, err := json.Marshal(model.APISubnetCreateRequest{Name: "ok1", Description: cutil.GetPtr(""), VpcID: vpc1.ID.String(), IPv4BlockID: cutil.GetPtr(ipb1.ID.String()), PrefixLength: prefixLen})
 	assert.Nil(t, err)
 
-	subnet := testCreateSubnet(t, dbSession, scp, ipamStorage, tnu, tnOrg1, string(parentIpbBody))
+	subnet, err := testCreateSubnet(ctx, t, dbSession, scp, ipamStorage, tnu, tnOrg1, parentIpbBody)
+	require.NoError(t, err)
 
 	ifaceSubnetBody, err := json.Marshal(model.APISubnetCreateRequest{
 		Name: "iface-subnet-usage", Description: cutil.GetPtr(""), VpcID: vpc1.ID.String(),
 		IPv4BlockID: cutil.GetPtr(ipb1.ID.String()), PrefixLength: prefixLen})
 	require.NoError(t, err)
-	subnetWithIfaceWorkload := testCreateSubnet(t, dbSession, scp, ipamStorage, tnu, tnOrg1, string(ifaceSubnetBody))
+	subnetWithIfaceWorkload, err := testCreateSubnet(ctx, t, dbSession, scp, ipamStorage, tnu, tnOrg1, ifaceSubnetBody)
+	require.NoError(t, err)
 	var wantUsageAcquiredPrefixes0 uint64
 	wantUsageAcquiredPrefixes1 := uint64(0)
 
@@ -1511,9 +1703,11 @@ func TestSubnetHandler_Update(t *testing.T) {
 	subnetBody2, err := json.Marshal(model.APISubnetCreateRequest{Name: "test-subnet-2", Description: cutil.GetPtr(""), VpcID: vpc1.ID.String(), IPv4BlockID: cutil.GetPtr(ipb1.ID.String()), PrefixLength: prefixLen})
 	assert.Nil(t, err)
 
-	subnet := testCreateSubnet(t, dbSession, scp, ipamStorage, tnu, tnOrg1, string(subnetBody))
+	subnet, err := testCreateSubnet(ctx, t, dbSession, scp, ipamStorage, tnu, tnOrg1, subnetBody)
+	require.NoError(t, err)
 
-	subnet2 := testCreateSubnet(t, dbSession, scp, ipamStorage, tnu, tnOrg1, string(subnetBody2))
+	subnet2, err := testCreateSubnet(ctx, t, dbSession, scp, ipamStorage, tnu, tnOrg1, subnetBody2)
+	require.NoError(t, err)
 	assert.NotNil(t, subnet2)
 
 	errBody1, err := json.Marshal(model.APIAllocationUpdateRequest{Name: cutil.GetPtr("a")})
@@ -1535,7 +1729,7 @@ func TestSubnetHandler_Update(t *testing.T) {
 	tests := []struct {
 		name               string
 		reqOrgName         string
-		reqBody            string
+		reqBody            []byte
 		user               *cdbm.User
 		id                 string
 		expectedErr        bool
@@ -1547,7 +1741,7 @@ func TestSubnetHandler_Update(t *testing.T) {
 		{
 			name:           "error when user not found in request context",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(okBody1),
+			reqBody:        okBody1,
 			user:           nil,
 			id:             subnet.ID,
 			expectedErr:    true,
@@ -1556,7 +1750,7 @@ func TestSubnetHandler_Update(t *testing.T) {
 		{
 			name:           "error when user not found in org",
 			reqOrgName:     "SomeOrg",
-			reqBody:        string(okBody1),
+			reqBody:        okBody1,
 			user:           tnu,
 			id:             subnet.ID,
 			expectedErr:    true,
@@ -1565,7 +1759,7 @@ func TestSubnetHandler_Update(t *testing.T) {
 		{
 			name:           "error when reqBody doesnt bind",
 			reqOrgName:     tnOrg1,
-			reqBody:        "BadBody",
+			reqBody:        []byte("BadBody"),
 			user:           tnu,
 			id:             subnet.ID,
 			expectedErr:    true,
@@ -1574,7 +1768,7 @@ func TestSubnetHandler_Update(t *testing.T) {
 		{
 			name:           "error when reqBody validation fails",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(errBody1),
+			reqBody:        errBody1,
 			user:           tnu,
 			id:             subnet.ID,
 			expectedErr:    true,
@@ -1615,7 +1809,7 @@ func TestSubnetHandler_Update(t *testing.T) {
 		{
 			name:           "error when name clashes",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(errBodyNameClash),
+			reqBody:        errBodyNameClash,
 			user:           tnu,
 			id:             subnet.ID,
 			expectedErr:    true,
@@ -1624,7 +1818,7 @@ func TestSubnetHandler_Update(t *testing.T) {
 		{
 			name:           "success when name is updated with non-clashing value",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(okBody1),
+			reqBody:        okBody1,
 			user:           tnu,
 			id:             subnet.ID,
 			expectedErr:    false,
@@ -1635,7 +1829,7 @@ func TestSubnetHandler_Update(t *testing.T) {
 		{
 			name:               "success case when name and description are updated",
 			reqOrgName:         tnOrg1,
-			reqBody:            string(okBody2),
+			reqBody:            okBody2,
 			user:               tnu,
 			id:                 subnet.ID,
 			expectedErr:        false,
@@ -1647,7 +1841,7 @@ func TestSubnetHandler_Update(t *testing.T) {
 		{
 			name:           "success case when name is updated with the same value",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(okBody3),
+			reqBody:        okBody3,
 			user:           tnu,
 			id:             subnet2.ID,
 			expectedErr:    false,
@@ -1660,7 +1854,7 @@ func TestSubnetHandler_Update(t *testing.T) {
 			assert.NotEqual(t, tc.name, "")
 			// Setup echo server/context
 			e := echo.New()
-			req := httptest.NewRequest(http.MethodPatch, "/", strings.NewReader(tc.reqBody))
+			req := httptest.NewRequest(http.MethodPatch, "/", bytes.NewReader(tc.reqBody))
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 
@@ -1680,6 +1874,12 @@ func TestSubnetHandler_Update(t *testing.T) {
 				tc:        tempClient,
 				cfg:       cfg,
 			}
+			var previousUpdated time.Time
+			if !tc.expectedErr {
+				predecessor, getErr := cdbm.NewSubnetDAO(dbSession).GetByID(ctx, nil, uuid.MustParse(tc.id), nil)
+				require.NoError(t, getErr)
+				previousUpdated = predecessor.Updated
+			}
 			err := tah.Handle(ec)
 			assert.Nil(t, err)
 			assert.Equal(t, tc.expectedErr, rec.Code != http.StatusOK)
@@ -1694,7 +1894,7 @@ func TestSubnetHandler_Update(t *testing.T) {
 				if tc.expectedDesc != nil {
 					assert.Equal(t, *tc.expectedDesc, *rsp.Description)
 				}
-				assert.NotEqual(t, rsp.Updated.String(), subnet.Updated.String())
+				assert.False(t, rsp.Updated.Equal(previousUpdated), "updated timestamp did not change: previous=%v actual=%v", previousUpdated, rsp.Updated)
 				assert.Equal(t, cdbm.IPBlockRoutingTypeDatacenterOnly, *rsp.RoutingType)
 			}
 
@@ -1832,9 +2032,12 @@ func TestSubnetHandler_Delete(t *testing.T) {
 	okBodyFG, err := json.Marshal(model.APISubnetCreateRequest{Name: "okFG", Description: cutil.GetPtr(""), VpcID: vpc1.ID.String(), IPv4BlockID: cutil.GetPtr(ipbFG.ID.String()), PrefixLength: prefixLen})
 	assert.Nil(t, err)
 
-	subnet := testCreateSubnet(t, dbSession, scp, ipamStorage, tnu, tnOrg1, string(okBody))
-	subnet2 := testCreateSubnet(t, dbSession, scp, ipamStorage, tnu, tnOrg1, string(okBody2))
-	subnetFG := testCreateSubnet(t, dbSession, scp, ipamStorage, tnu, tnOrg1, string(okBodyFG))
+	subnet, err := testCreateSubnet(ctx, t, dbSession, scp, ipamStorage, tnu, tnOrg1, okBody)
+	require.NoError(t, err)
+	subnet2, err := testCreateSubnet(ctx, t, dbSession, scp, ipamStorage, tnu, tnOrg1, okBody2)
+	require.NoError(t, err)
+	subnetFG, err := testCreateSubnet(ctx, t, dbSession, scp, ipamStorage, tnu, tnOrg1, okBodyFG)
+	require.NoError(t, err)
 	subnet2ID := uuid.MustParse(subnet2.ID)
 
 	it1 := testMachineBuildInstanceType(t, dbSession, ip, site, "testIT")
@@ -1850,7 +2053,7 @@ func TestSubnetHandler_Delete(t *testing.T) {
 	acGoodIT := model.APIAllocationConstraintCreateRequest{ResourceType: cdbm.AllocationResourceTypeInstanceType, ResourceTypeID: it1.ID.String(), ConstraintType: cdbm.AllocationConstraintTypeReserved, ConstraintValue: 2}
 	okBodyIT, err := json.Marshal(model.APIAllocationCreateRequest{Name: "ok1", Description: cutil.GetPtr(""), TenantID: tenant1.ID.String(), SiteID: site.ID.String(), AllocationConstraints: []model.APIAllocationConstraintCreateRequest{acGoodIT}})
 	assert.Nil(t, err)
-	aIT := testCreateAllocation(t, dbSession, ipamStorage, ipu, ipOrg1, string(okBodyIT))
+	aIT := testCreateAllocation(t, dbSession, ipamStorage, ipu, ipOrg1, okBodyIT)
 	_ = uuid.MustParse(aIT.ID)
 	_ = uuid.MustParse(aIT.AllocationConstraints[0].ID)
 	os1 := testAllocationBuildOperatingSystem(t, dbSession, "ubuntu")

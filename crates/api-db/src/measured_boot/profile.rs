@@ -24,25 +24,60 @@ use std::collections::HashMap;
 
 use carbide_uuid::machine::MachineId;
 use carbide_uuid::measured_boot::MeasurementSystemProfileId;
+use itertools::Itertools;
 use measured_boot::profile::MeasurementSystemProfile;
 use measured_boot::records::{MeasurementSystemProfileAttrRecord, MeasurementSystemProfileRecord};
-use sqlx::{PgConnection, PgTransaction};
+use sqlx::PgConnection;
 
-use crate::db_read::DbReader;
+use crate::db_read::{AsDbReader, DbReader};
 use crate::measured_boot::interface::common;
 use crate::measured_boot::interface::common::acquire_advisory_txn_lock;
 use crate::measured_boot::interface::profile::{
-    delete_profile_attr_records_for_id, delete_profile_record_for_id,
-    get_all_measurement_profile_records, get_machines_for_profile_id,
-    get_measurement_profile_attrs_for_profile_id, get_measurement_profile_record_by_attrs,
-    get_measurement_profile_record_by_id, get_measurement_profile_record_by_name,
-    insert_measurement_profile_attr_records, insert_measurement_profile_record,
-    rename_profile_for_profile_id, rename_profile_for_profile_name,
+    delete_profile_attr_records_for_id, delete_profile_record_for_id, get_all_measurement_profiles,
+    get_machines_for_profile_id, get_measurement_profile_attrs_for_profile_id,
+    get_measurement_profile_record_by_attrs, get_measurement_profile_record_by_id,
+    get_measurement_profile_record_by_name, insert_measurement_profile_attr_records,
+    insert_measurement_profile_record, rename_profile_for_profile_id,
+    rename_profile_for_profile_name,
 };
 use crate::{DatabaseError, DatabaseResult};
 
+/// Reports and promotions can evaluate the same profile concurrently. Changes
+/// to its revocations must have a stable set of committed reports to reconcile.
+/// Acquire the profile lock before writing reports or taking a bundle creation
+/// lock. Read matching bundles after acquiring it so committed changes are visible.
+pub(super) enum BundleAccess {
+    Evaluate,
+    ChangeRevocations,
+}
+
+impl BundleAccess {
+    pub(super) async fn lock(
+        self,
+        txn: &mut crate::Transaction<'_>,
+        profile_id: MeasurementSystemProfileId,
+    ) -> DatabaseResult<()> {
+        let query = match self {
+            Self::Evaluate => {
+                "SELECT profile_id FROM measurement_system_profiles WHERE profile_id = $1 FOR SHARE"
+            }
+            Self::ChangeRevocations => {
+                "SELECT profile_id FROM measurement_system_profiles WHERE profile_id = $1 FOR NO KEY UPDATE"
+            }
+        };
+        sqlx::query(query)
+            .bind(profile_id)
+            .fetch_one(txn.as_mut())
+            .await
+            .map_err(|error| {
+                DatabaseError::new("lock measured-boot profile for bundle matching", error)
+            })?;
+        Ok(())
+    }
+}
+
 pub async fn new(
-    txn: &mut PgTransaction<'_>,
+    txn: &mut crate::Transaction<'_>,
     name: Option<String>,
     attrs: &HashMap<String, String>,
 ) -> DatabaseResult<MeasurementSystemProfile> {
@@ -68,45 +103,79 @@ pub fn from_info_and_attrs(
 }
 
 pub async fn match_from_attrs_or_new(
-    txn: &mut PgTransaction<'_>,
+    txn: &mut crate::Transaction<'_>,
     attrs: &HashMap<String, String>,
 ) -> DatabaseResult<MeasurementSystemProfile> {
-    match match_profile(txn.as_mut(), attrs).await? {
-        Some(profile_id) => Ok(load_from_id(txn, profile_id).await?),
-        None => Ok(new(txn, None, attrs).await?),
+    if let Some(profile) = match_from_attrs(txn, attrs).await? {
+        return Ok(profile);
+    }
+
+    // Another submission may create a matching profile while we wait.
+    acquire_advisory_txn_lock(txn, &attr_map_to_string(attrs)).await?;
+    match match_from_attrs(txn, attrs).await? {
+        Some(profile) => Ok(profile),
+        None => create_measurement_profile_locked(txn, common::generate_name()?, attrs).await,
     }
 }
 
-pub async fn load_from_id(
-    txn: &mut PgConnection,
+/// Loads a profile and its attributes by ID. An unknown ID returns
+/// [`DatabaseError::NotFoundError`] with kind `"MeasurementSystemProfile"`.
+/// As with [`load_from_name`] and [`load_from_attrs`], each query borrows the
+/// caller's reader. The lookup does not start a transaction or guarantee one snapshot.
+///
+/// ```rust,no_run
+/// use std::collections::HashMap;
+///
+/// use carbide_uuid::measured_boot::MeasurementSystemProfileId;
+/// use db::db_read::AsDbReader;
+/// use db::measured_boot::profile;
+/// use measured_boot::profile::MeasurementSystemProfile;
+///
+/// enum Lookup {
+///     Id(MeasurementSystemProfileId),
+///     Name(String),
+///     Exact(HashMap<String, String>),
+/// }
+///
+/// async fn lookup(
+///     db: &mut impl AsDbReader,
+///     key: Lookup,
+/// ) -> db::DatabaseResult<Option<MeasurementSystemProfile>> {
+///     match key {
+///         Lookup::Id(id) => profile::load_from_id(db, id).await.map(Some),
+///         Lookup::Name(name) => profile::load_from_name(db, name).await.map(Some),
+///         Lookup::Exact(attrs) => profile::load_from_attrs(db, &attrs).await,
+///     }
+/// }
+/// ```
+pub async fn load_from_id<DB: AsDbReader>(
+    conn: &mut DB,
     profile_id: MeasurementSystemProfileId,
 ) -> DatabaseResult<MeasurementSystemProfile> {
-    get_measurement_profile_by_id(txn, profile_id).await
+    get_measurement_profile_by_id(conn, profile_id).await
 }
 
-////////////////////////////////////////////////////////////////
-/// load_from_name loads an existing measurement profile (and its
-/// attributes), returning a MeasurementSystemProfile instance.
-////////////////////////////////////////////////////////////////
-pub async fn load_from_name(
-    txn: &mut PgConnection,
+/// Loads a profile and its attributes by name. An unknown name returns
+/// [`DatabaseError::NotFoundError`] with kind `"MeasurementSystemProfile"`.
+pub async fn load_from_name<DB: AsDbReader>(
+    conn: &mut DB,
     name: String,
 ) -> DatabaseResult<MeasurementSystemProfile> {
-    get_measurement_profile_by_name(txn, name).await
+    get_measurement_profile_by_name(conn, name).await
 }
 
-////////////////////////////////////////////////////////////////
-/// load_from_attrs loads an existing measurement profile (and
-/// its attributes), returning a MeasurementSystemProfile instance.
-////////////////////////////////////////////////////////////////
-pub async fn load_from_attrs(
-    txn: &mut PgConnection,
+/// Looks up a profile by its exact attribute set and loads its attributes.
+/// Returns `None` if no set matches. For a most-specific subset match, use [`match_from_attrs`].
+pub async fn load_from_attrs<DB: AsDbReader>(
+    conn: &mut DB,
     attrs: &HashMap<String, String>,
 ) -> DatabaseResult<Option<MeasurementSystemProfile>> {
-    let info = get_measurement_profile_record_by_attrs(txn, attrs).await?;
+    let info = get_measurement_profile_record_by_attrs(conn, attrs).await?;
     match info {
         Some(info) => {
-            let attrs = get_measurement_profile_attrs_for_profile_id(txn, info.profile_id).await?;
+            let attrs =
+                get_measurement_profile_attrs_for_profile_id(conn.as_db_reader(), info.profile_id)
+                    .await?;
             Ok(Some(MeasurementSystemProfile {
                 profile_id: info.profile_id,
                 name: info.name,
@@ -181,40 +250,44 @@ pub async fn rename_for_name(
     from_info_and_attrs(info, attrs)
 }
 
-pub async fn get_all<DB>(txn: &mut DB) -> DatabaseResult<Vec<MeasurementSystemProfile>>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
-    get_all_profiles(txn).await
+/// `get_all` returns all profiles and their attributes from one database snapshot.
+/// Profiles without attributes have an empty `attrs`; neither list has a defined order.
+pub async fn get_all(db: impl DbReader<'_>) -> DatabaseResult<Vec<MeasurementSystemProfile>> {
+    get_all_profiles(db).await
 }
 
 /// get_machines gets a list of all MachineIds for a given
 /// system measurement profile.
 pub async fn get_machines(
     profile: &MeasurementSystemProfile,
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
 ) -> DatabaseResult<Vec<MachineId>> {
-    get_machines_for_profile_id(txn, profile.profile_id).await
+    get_machines_for_profile_id(conn, profile.profile_id).await
 }
 
-/// match_profile takes a map of k/v pairs and returns a singular matching
-/// profile based on the exact k/v pairs and the number of pairs, should
-/// one exist.
-///
-/// The code is written as such to only allow one profile with the same set
-/// of attributes, so if two matching profiles end up existing, it's because
-/// someone was messing around in the tables (or there's a bug).
-async fn match_profile<DB>(
-    txn: &mut DB,
+/// An absent topology or missing DMI data cannot identify a hardware profile.
+pub(super) async fn match_topology(
+    txn: &mut crate::Transaction<'_>,
+    topology: Option<super::machine::CandidateMachineRecord>,
+) -> DatabaseResult<Option<MeasurementSystemProfileId>> {
+    let Some(attrs) = topology.and_then(|record| record.dmi_attributes()) else {
+        return Ok(None);
+    };
+    let attrs = super::interface::common::filter_machine_discovery_attrs(&attrs)?;
+    match_profile(txn, &attrs).await
+}
+
+/// Reads the catalogue once and returns the ID of the most specific profile
+/// whose key/value pairs are a subset of `attrs`. No match returns `None`.
+/// Different profiles can match equally many pairs; a tie for first is an error.
+pub(super) async fn match_profile(
+    db: impl DbReader<'_>,
     attrs: &HashMap<String, String>,
-) -> DatabaseResult<Option<MeasurementSystemProfileId>>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> DatabaseResult<Option<MeasurementSystemProfileId>> {
     // Get all profiles, and figure out which one intersects
     // with the provided attrs. After that, we'll attempt to find the
     // most specific match (if there are multiple matches).
-    let mut all_profiles = get_all_profiles(txn).await?;
+    let mut all_profiles = get_all_profiles(db).await?;
 
     let match_attempts: DatabaseResult<Vec<MeasurementSystemProfile>> = all_profiles
         .drain(..)
@@ -230,18 +303,13 @@ where
         Err(e) => return Err(e),
     };
 
-    // If there are no matching bundles, or a single matching
-    // bundle, it's simple to handle here.
     if matching.is_empty() {
         return Ok(None);
     } else if matching.len() == 1 {
         return Ok(Some(matching[0].profile_id));
     }
 
-    // Otherwise, sort by the number of bundle values
-    // in the bundle, and return the most specific bundle
-    // match (as in, the most unique values, if there is
-    // one). If there's a conflict, then return an error.
+    // A tie for the largest matching attribute set has no unique winner.
     matching.sort_by_key(|b| std::cmp::Reverse(b.attrs.len()));
     if matching[0].attrs.len() == matching[1].attrs.len() {
         return Err(DatabaseError::internal(String::from(
@@ -258,7 +326,7 @@ where
 /// into both the measurement_system_profiles and measurement_system_profiles_attrs
 /// tables.
 pub async fn create_measurement_profile(
-    txn: &mut PgTransaction<'_>,
+    txn: &mut crate::Transaction<'_>,
     profile_name: String,
     attrs: &HashMap<String, String>,
 ) -> DatabaseResult<MeasurementSystemProfile> {
@@ -266,7 +334,14 @@ pub async fn create_measurement_profile(
     // whose hash key is generated by the attrs, ensuring that a duplicate
     // profile cannot be created during this time.
     acquire_advisory_txn_lock(txn, &attr_map_to_string(attrs)).await?;
+    create_measurement_profile_locked(txn, profile_name, attrs).await
+}
 
+async fn create_measurement_profile_locked(
+    txn: &mut crate::Transaction<'_>,
+    profile_name: String,
+    attrs: &HashMap<String, String>,
+) -> DatabaseResult<MeasurementSystemProfile> {
     if let Some(existing) = load_from_attrs(txn, attrs).await? {
         return Err(DatabaseError::AlreadyFoundError {
             kind: "MeasurementSystemProfile",
@@ -286,8 +361,7 @@ pub async fn create_measurement_profile(
                     },
                     sqlx::error::ErrorKind::NotNullViolation => DatabaseError::internal(format!(
                         "system profile missing not null value: {} (msg: {})",
-                        profile_name.clone(),
-                        db_err
+                        profile_name, db_err
                     )),
                     _ => DatabaseError::new("MeasurementSystemProfile.new db_err", sqlx_err),
                 },
@@ -304,15 +378,16 @@ pub async fn create_measurement_profile(
     })
 }
 
-/// get_measurement_profile_by_id returns a MeasurementSystemProfile
-/// for the given MeasurementSystemProfileId.
-pub async fn get_measurement_profile_by_id(
-    txn: &mut PgConnection,
+/// Implements [`load_from_id`], fetching attributes only after finding the profile.
+pub async fn get_measurement_profile_by_id<DB: AsDbReader>(
+    conn: &mut DB,
     profile_id: MeasurementSystemProfileId,
 ) -> DatabaseResult<MeasurementSystemProfile> {
-    match get_measurement_profile_record_by_id(txn, profile_id).await? {
+    match get_measurement_profile_record_by_id(conn.as_db_reader(), profile_id).await? {
         Some(info) => {
-            let attrs = get_measurement_profile_attrs_for_profile_id(txn, info.profile_id).await?;
+            let attrs =
+                get_measurement_profile_attrs_for_profile_id(conn.as_db_reader(), info.profile_id)
+                    .await?;
             Ok(MeasurementSystemProfile {
                 profile_id: info.profile_id,
                 name: info.name,
@@ -327,15 +402,16 @@ pub async fn get_measurement_profile_by_id(
     }
 }
 
-/// get_measurement_profile_by_name returns a MeasurementSystemProfile
-/// for the given name.
-pub async fn get_measurement_profile_by_name(
-    txn: &mut PgConnection,
+/// Implements [`load_from_name`], fetching attributes only after finding the profile.
+pub async fn get_measurement_profile_by_name<DB: AsDbReader>(
+    conn: &mut DB,
     name: String,
 ) -> DatabaseResult<MeasurementSystemProfile> {
-    match get_measurement_profile_record_by_name(txn, name.clone()).await? {
+    match get_measurement_profile_record_by_name(conn.as_db_reader(), name.clone()).await? {
         Some(info) => {
-            let attrs = get_measurement_profile_attrs_for_profile_id(txn, info.profile_id).await?;
+            let attrs =
+                get_measurement_profile_attrs_for_profile_id(conn.as_db_reader(), info.profile_id)
+                    .await?;
             Ok(MeasurementSystemProfile {
                 profile_id: info.profile_id,
                 name: info.name,
@@ -378,23 +454,11 @@ pub async fn delete_profile_for_name(
     delete_profile_for_id(txn, profile.profile_id).await
 }
 
-pub async fn get_all_profiles<DB>(txn: &mut DB) -> DatabaseResult<Vec<MeasurementSystemProfile>>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
-    let mut res: Vec<MeasurementSystemProfile> = Vec::new();
-    let mut infos = get_all_measurement_profile_records(&mut *txn).await?;
-    for info in infos.drain(..) {
-        let attrs =
-            get_measurement_profile_attrs_for_profile_id(&mut *txn, info.profile_id).await?;
-        res.push(MeasurementSystemProfile {
-            profile_id: info.profile_id,
-            name: info.name,
-            ts: info.ts,
-            attrs,
-        });
-    }
-    Ok(res)
+/// `get_all_profiles` loads the same complete profiles as [`get_all`] in one statement.
+pub async fn get_all_profiles(
+    db: impl DbReader<'_>,
+) -> DatabaseResult<Vec<MeasurementSystemProfile>> {
+    get_all_measurement_profiles(db).await
 }
 
 /// attr_map_to_string takes a hashmap of attribute key/val
@@ -405,9 +469,8 @@ fn attr_map_to_string(attr_map: &HashMap<String, String>) -> String {
     attr_tuples.sort_by_key(|&(key, _)| key);
     attr_tuples
         .into_iter()
-        .map(|(key, val)| format!("{key}:{val}"))
-        .collect::<Vec<_>>()
-        .join(",")
+        .format_with(",", |(key, val), f| f(&format_args!("{key}:{val}")))
+        .to_string()
 }
 
 /// attr_records_to_string returns a consistent (sorted by key)
@@ -421,12 +484,14 @@ pub fn attr_records_to_string(profile: &MeasurementSystemProfile) -> String {
     attr_map_to_string(&attr_map)
 }
 
-pub async fn match_from_attrs(
-    txn: &mut PgConnection,
+/// Hydrates the most specific matching profile. Returns `None` for no match,
+/// or an error if multiple profiles tie for the largest matching attribute set.
+pub async fn match_from_attrs<DB: AsDbReader>(
+    conn: &mut DB,
     attrs: &HashMap<String, String>,
 ) -> DatabaseResult<Option<MeasurementSystemProfile>> {
-    match match_profile(&mut *txn, attrs).await? {
-        Some(info) => Ok(Some(load_from_id(txn, info).await?)),
+    match match_profile(conn.as_db_reader(), attrs).await? {
+        Some(info) => Ok(Some(load_from_id(conn, info).await?)),
         None => Ok(None),
     }
 }

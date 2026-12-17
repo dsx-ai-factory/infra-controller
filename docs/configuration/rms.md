@@ -1,4 +1,4 @@
-# RMS Configuration (Day 1) <Badge intent="info">v2.0</Badge>
+# RMS Configuration (Day 1)
 
 Reference for the `nico-api` site-configuration settings that connect NICo to the
 **[Rack Management Service (RMS)](https://docs.nvidia.com/rms/documentation/home/)** and
@@ -117,7 +117,12 @@ non-RMS values.
 | `power_shelf_backend` | `rms`, `psm`, `mock` | `rms` |
 
 The `nsm` and `psm` values require externally managed services. The NICo deployment charts do
-not install NSM or PSM.
+not install NSM or PSM. When started with `serve --datastore Persistent`, both services keep
+device credentials in Vault, and a credential backend without Vault is not planned for them
+([#5954](https://github.com/dsx-ai-factory/infra-controller/issues/5954)).
+The default in-memory datastore needs no Vault, but it keeps registrations and credentials in
+process memory only. On a site without Vault, keep `nv_switch_backend` and `power_shelf_backend`
+at their default `rms` value.
 
 ### State Controller Routing
 
@@ -170,13 +175,46 @@ accepted the string at startup.
 | `rack_capabilities.<role>.vendor` | Non-empty string; RMS validates support at request time | For each role whose backend is `rms` |
 | `rack_capabilities.<role>.count` | Non-negative integer | Always, for all three roles |
 
-`count` is independent of RMS. It tells the rack state machine how many devices of that role a
-rack must have before it can progress. A rack stays in `Created` until all three roles have at
-least `count` devices registered, and stays in `Discovering` until all three roles have at
-least `count` devices in `Ready` state.
+`count` is independent of RMS and describes expected inventory for missing-component health
+alerts. Only the switch count gates ingestion: `Created` waits for at least that many
+registered switches, and `Discovering` waits for at least that many switches in `Ready`.
+Compute and power shelf counts and readiness do not gate these transitions. See the
+[rack state machine](../architecture/state_machines/rackstatemachine.md#discovering-r_discovering)
+for shipped defaults and transition details.
 
 Each rack that uses an RMS-backed operation must have a `rack_profile_id` matching a key under
 `[rack_profiles]`.
+
+### Where Profiles Are Defined
+
+`nico-api` loads two TOML files at startup and merges the second over the first,
+followed by `CARBIDE_API_` environment overrides:
+
+| File | Helm source | Contents |
+| :--- | :---------- | :------- |
+| Global (`--config-path`) | Generated from the `nico-api` chart; a custom `configFiles.nicoApiConfig` replaces it entirely | Shipped defaults, including the qualified `[rack_profiles]` entries |
+| Site (`--site-config-path`) | `siteConfig.nicoApiSiteConfig` | Site-specific values, including profile additions and overrides |
+
+Profiles merge per key. Put a new profile or an override in
+`siteConfig.nicoApiSiteConfig` rather than replacing the global file, so the
+shipped profiles keep receiving chart updates. A site entry for an existing
+profile ID overrides only the fields it sets; for example, the block
+below changes only the compute count and leaves every other field as shipped.
+Enable `siteConfig.enabled` for the chart to render and mount the site
+configuration. A profile override is shared by all racks using that profile ID;
+check their hardware requirements before changing vendor or count settings.
+
+```toml
+# siteConfig.nicoApiSiteConfig
+[rack_profiles.GB200_NVL72R1_C2G4_NVIDIA.rack_capabilities.compute]
+count = 18
+```
+
+The key must equal the ID Core derives from the rack's Expected Rack Group. See
+[Rack profile selection](../provisioning/expected-inventory.md#rack-profile-selection)
+for the derivation. `nico-api` reads these files at startup, so restart it
+after changing them; Helm normally does this when the rendered ConfigMap
+changes. `nico-admin-cli rack profile list` shows the effective profiles.
 
 ### `firmware_object` — Rack Firmware Manifest Source
 
@@ -211,7 +249,7 @@ Selects which switch services receive the certificate NICo installs through RMS.
 | --- | --- |
 | Type | Array of strings |
 | Required | No |
-| Default | All four services |
+| Default | All four services before role filtering |
 
 Accepted values, written in snake case:
 
@@ -222,10 +260,16 @@ Accepted values, written in snake case:
 | `scale_up_fabric_manager` | ScaleUpFabric manager daemon (NMX-C) |
 | `scale_up_fabric_telemetry_interface` | ScaleUpFabric telemetry interface (gNMI) |
 
-Omitting the field **and** supplying an empty list select all four services for
-switch state-controller and direct RPC operations. The switch state controller
-omits primary-only cluster applications on non-primary switches; the direct RPC
-is unchanged.
+Omit the field or specify an empty list to select all four default services
+before filtering. A non-empty list replaces those defaults. Pre-ingestion
+always omits
+`scale_up_fabric_manager` and `scale_up_fabric_telemetry`. The switch state
+controller applies the same filtering to non-primary switches; the direct RPC
+forwards the effective list. If filtering leaves no services, either
+pre-ingestion submission phase returns an error and retains its state. Correct
+the setting and restart `nico-api` to load the new list and retry the retained
+phase. Polling an already saved job skips this check. See
+[switch certificates before firmware](../operations/firmware-updates/pre-ingestion.md#switch-certificates-before-firmware).
 
 <Note>
 `[rack_state_controller] nmx_cluster_switch_mtls_services` is deprecated. The setting is still

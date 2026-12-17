@@ -15,9 +15,12 @@
  * limitations under the License.
  */
 
+pub mod service_vpc;
+
 use std::collections::BTreeMap;
 
 use carbide_uuid::extension_service::ExtensionServiceId;
+use carbide_uuid::machine::DpuMachineId;
 use chrono::prelude::*;
 use config_version::{ConfigVersion, Versioned};
 use mac_address::MacAddress;
@@ -64,6 +67,23 @@ pub enum ServiceVpcAddressFamily {
 pub struct ServiceVpcInterfaceRequirement {
     /// Address family used by this interface.
     pub address_family: ServiceVpcAddressFamily,
+}
+
+/// Retains desired DPU exclusions across attachment cleanup and DPF chain recreation.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, sqlx::FromRow)]
+pub struct ExtensionServiceChainSelector {
+    /// Extension service whose chain uses these exclusions.
+    pub service_id: ExtensionServiceId,
+    /// Zero-based service interface position.
+    #[sqlx(try_from = "i32")]
+    pub interface_ordinal: u32,
+    /// Fixed service-VPC slot selected by the chain.
+    #[sqlx(try_from = "i32")]
+    pub slot: u32,
+    /// DPUs excluded from this chain; ordering has no meaning.
+    pub excluded_dpu_ids: Vec<DpuMachineId>,
+    /// Configuration version advanced whenever exclusion membership changes.
+    pub version: ConfigVersion,
 }
 
 /// Stable MAC assignment shared by every attachment of one service interface.
@@ -582,6 +602,9 @@ pub struct DpfHelmChartServiceData {
     pub chart_version: String,
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "serviceID")]
     pub service_id: Option<String>,
+    /// If not provided, uses `dpf-operator-system`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -677,6 +700,11 @@ pub enum DpfHelmChartServiceDataError {
     MissingField(&'static str),
     #[error("serviceID must not contain NUL characters")]
     InvalidServiceIdNul,
+    /// Rejects malformed namespace names before they can be used in Kubernetes requests.
+    #[error(
+        "namespace must be at most 63 lowercase letters, digits, or hyphens, beginning and ending with a letter or digit"
+    )]
+    InvalidNamespace,
     #[error("repoURL must begin with oci:// or https://")]
     InvalidRepositoryUrl,
     #[error(
@@ -685,6 +713,13 @@ pub enum DpfHelmChartServiceDataError {
     InvalidDeployInCluster,
     #[error("tenant values may not set NICo-owned field serviceDaemonSet.nodeSelector")]
     ReservedNodeSelector,
+    /// Rejects invalid SF requests during Service VPC resource construction to avoid replacing
+    /// malformed caller quantities with a derived minimum.
+    #[error(
+        // xtask:allow-error-case (Kubernetes is a proper noun)
+        "serviceDaemonSet.resources[\"nvidia.com/bf_sf\"] must be a nonnegative whole-number Kubernetes quantity within the signed 64-bit range"
+    )]
+    InvalidSfQuantity,
 }
 
 impl DpfHelmChartServiceData {
@@ -694,6 +729,20 @@ impl DpfHelmChartServiceData {
             .map_err(|error| DpfHelmChartServiceDataError::Json(error.to_string()))?;
         parsed.validate()?;
         Ok(parsed)
+    }
+
+    /// Parses the DPUService namespace only for deletion
+    pub fn parse_namespace(data: &str) -> Result<Option<String>, DpfHelmChartServiceDataError> {
+        #[derive(Deserialize)]
+        struct Namespace {
+            namespace: Option<String>,
+        }
+
+        // Deserialize only the field needed to locate the Kubernetes resource.
+        let Namespace { namespace } = serde_json::from_str(data)
+            .map_err(|error| DpfHelmChartServiceDataError::Json(error.to_string()))?;
+        Self::validate_namespace(namespace.as_deref())?;
+        Ok(namespace)
     }
 
     /// Produces a stable, normalized encoding suitable for durable desired
@@ -729,6 +778,7 @@ impl DpfHelmChartServiceData {
         if self.service_id.as_ref().is_some_and(|id| id.contains('\0')) {
             return Err(DpfHelmChartServiceDataError::InvalidServiceIdNul);
         }
+        Self::validate_namespace(self.namespace.as_deref())?;
         // Currently only allow deploy_in_cluster to be false so extension service
         // only gets deployed in DPU clusters
         if self.deploy_in_cluster != Some(false) {
@@ -741,6 +791,27 @@ impl DpfHelmChartServiceData {
                 .is_some_and(|service_daemon_set| service_daemon_set.contains_key("nodeSelector"))
         }) {
             return Err(DpfHelmChartServiceDataError::ReservedNodeSelector);
+        }
+        Ok(())
+    }
+
+    /// Applies the same Kubernetes namespace validation during registration and cleanup
+    /// so both paths address the same resource.
+    fn validate_namespace(namespace: Option<&str>) -> Result<(), DpfHelmChartServiceDataError> {
+        let Some(namespace) = namespace else {
+            return Ok(());
+        };
+
+        // Validate the provided name before it becomes part of a Kubernetes request.
+        let is_valid_namespace = !namespace.is_empty()
+            && namespace.len() <= 63
+            && namespace
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && !namespace.starts_with('-')
+            && !namespace.ends_with('-');
+        if !is_valid_namespace {
+            return Err(DpfHelmChartServiceDataError::InvalidNamespace);
         }
         Ok(())
     }
@@ -927,6 +998,46 @@ mod tests {
         assert_eq!(
             DpfHelmChartServiceData::parse(&host_cluster),
             Err(DpfHelmChartServiceDataError::InvalidDeployInCluster)
+        );
+    }
+
+    /// Verifies the namespace fits Kubernetes DNS-label syntax and survives normalization so that
+    /// reconciliation can use the stored name directly in namespaced requests.
+    #[test]
+    fn dpf_helm_chart_data_validates_namespace() {
+        // Start with otherwise valid Helm data so only the namespace changes the outcome.
+        let input = serde_json::json!({
+            "repoURL": "oci://registry.example.com/charts",
+            "chartName": "tenant-service",
+            "chartVersion": "1.2.3",
+            "serviceID": "tenant-service-v1",
+            "deployInCluster": false,
+            "security": {"privileged": false},
+        });
+        scenarios!(
+            run = |namespace: String| {
+                let mut input = input.clone();
+                input["namespace"] = serde_json::Value::String(namespace);
+                let normalized = DpfHelmChartServiceData::parse_normalized(&input.to_string())?;
+                Ok(DpfHelmChartServiceData::parse(&normalized)?.namespace)
+            };
+            "valid namespace" {
+                // The chosen namespace must be retained in durable chart data.
+                "tenant-workloads".to_owned() => Yields(Some("tenant-workloads".to_owned())),
+                // A DNS label can start with a digit and reach the Kubernetes length limit.
+                "1".repeat(63) => Yields(Some("1".repeat(63))),
+            }
+
+            "invalid namespace" {
+                // An explicit empty value must fail instead of selecting the default namespace.
+                String::new() => FailsWith(DpfHelmChartServiceDataError::InvalidNamespace),
+                // A path separator must never become part of the namespaced request path.
+                "tenant/workloads".to_owned() => FailsWith(DpfHelmChartServiceDataError::InvalidNamespace),
+                // A trailing hyphen violates the label boundary even when the interior is valid.
+                "workloads-".to_owned() => FailsWith(DpfHelmChartServiceDataError::InvalidNamespace),
+                // Kubernetes rejects labels above its maximum length.
+                "a".repeat(64) => FailsWith(DpfHelmChartServiceDataError::InvalidNamespace),
+            }
         );
     }
 

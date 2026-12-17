@@ -4,12 +4,15 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,8 +21,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"github.com/uptrace/bun"
+	"go.temporal.io/api/serviceerror"
 	temporalClient "go.temporal.io/sdk/client"
 	tmocks "go.temporal.io/sdk/mocks"
+	"go.temporal.io/sdk/temporal"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/handler/util/common"
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/model"
@@ -28,14 +35,17 @@ import (
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 	cdb "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
 	cdbm "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/model"
+	cdbp "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/paginator"
+	swe "github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/error"
 
 	authz "github.com/NVIDIA/infra-controller/rest-api/auth/pkg/authorization"
 	corev1 "github.com/NVIDIA/infra-controller/rest-api/proto/core/gen/v1"
 )
 
-const validDpfHelmChartData = `{"repoURL":"oci://registry.example.com/charts","chartName":"firewall","chartVersion":"1.2.3","serviceID":"firewall-v1","deployInCluster":false,"security":{"privileged":false,"spiffe":{}},"serviceDaemonSet":{"labels":{"app.kubernetes.io/name":"firewall"},"annotations":{"example.com/owner":"tenant"},"resources":{"nvidia.com/bf_sf":"1"},"updateStrategy":{"type":"RollingUpdate","rollingUpdate":{"maxUnavailable":1}}}}`
+const validDpfHelmChartData = `{"repoURL":"oci://registry.example.com/charts","chartName":"firewall","chartVersion":"1.2.3","serviceID":"firewall-v1","namespace":"test-extension-services","deployInCluster":false,"security":{"privileged":false,"spiffe":{}},"serviceDaemonSet":{"labels":{"app.kubernetes.io/name":"firewall"},"annotations":{"example.com/owner":"tenant"},"resources":{"nvidia.com/bf_sf":"1"},"updateStrategy":{"type":"RollingUpdate","rollingUpdate":{"maxUnavailable":1}}}}`
 
-// TestCreateDpuExtensionServiceHandler_Handle tests the Create DPU Extension Service handler
+// TestCreateDpuExtensionServiceHandler_Handle proves validated registrations persist requested interfaces only after Site success while version-write failures remain recoverable through inventory.
+// Core replies also refresh committed interface requirements through the best-effort update.
 func TestCreateDpuExtensionServiceHandler_Handle(t *testing.T) {
 	ctx := context.Background()
 	dbSession := common.TestInitDB(t)
@@ -109,57 +119,6 @@ func TestCreateDpuExtensionServiceHandler_Handle(t *testing.T) {
 	dpfServiceName := "test-dpf-service"
 	dpfUnknownLifecycleServiceName := "test-dpf-service-unknown-lifecycle"
 
-	mockTC := &tmocks.Client{}
-	mockWorkflowRun := &tmocks.WorkflowRun{}
-	var capturedCreateRequest *corev1.CreateDpuExtensionServiceRequest
-	mockWorkflowRun.On("Get", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
-		arg := args.Get(1)
-		if ptr, ok := arg.(**corev1.DpuExtensionService); ok {
-			serviceName := "test-service"
-			description := "Test Description"
-			serviceType := corev1.DpuExtensionServiceType_KUBERNETES_POD
-			responseVersionInfo := versionInfo
-			var lifecycleStatus *corev1.LifecycleStatus
-			if capturedCreateRequest != nil {
-				serviceName = capturedCreateRequest.ServiceName
-				if capturedCreateRequest.Description != nil {
-					description = *capturedCreateRequest.Description
-				}
-				serviceType = capturedCreateRequest.ServiceType
-				if serviceType == corev1.DpuExtensionServiceType_DPF_HELM_CHART {
-					responseVersionInfo = &corev1.DpuExtensionServiceVersionInfo{
-						Version: version,
-						Data:    capturedCreateRequest.Data,
-						Created: createdTime.Format(cdbm.DpuExtensionServiceTimeFormat),
-					}
-					lifecycleStatus = &corev1.LifecycleStatus{State: `{"state":"ready"}`}
-					if serviceName == dpfUnknownLifecycleServiceName {
-						lifecycleStatus = &corev1.LifecycleStatus{State: `{"state":"bogus"}`}
-					}
-				}
-			}
-			*ptr = &corev1.DpuExtensionService{
-				ServiceName:       serviceName,
-				Description:       description,
-				ServiceType:       serviceType,
-				LatestVersionInfo: responseVersionInfo,
-				ActiveVersions:    []string{version},
-				LifecycleStatus:   lifecycleStatus,
-			}
-		}
-	}).Return(nil)
-	mockWorkflowRun.On("GetID").Return("test-workflow-id")
-	mockTC.On("ExecuteWorkflow", mock.Anything, mock.Anything, "CreateDpuExtensionService", mock.Anything).Run(func(args mock.Arguments) {
-		capturedCreateRequest = args.Get(3).(*corev1.CreateDpuExtensionServiceRequest)
-	}).Return(mockWorkflowRun, nil)
-
-	// Mock Site Client Pool
-	mockSCP := &sc.ClientPool{
-		IDClientMap: map[string]temporalClient.Client{
-			st1.ID.String(): mockTC,
-		},
-	}
-
 	okBody := model.APIDpuExtensionServiceCreateRequest{
 		Name:        "test-service",
 		Description: cutil.GetPtr("Test Description"),
@@ -173,14 +132,17 @@ func TestCreateDpuExtensionServiceHandler_Handle(t *testing.T) {
 		},
 		Observability: expectedObservability,
 	}
+	// Return the complete accepted Pod definition so the successful reply remains a supported Core result.
+	versionInfo.Data = okBody.Data
 	okBodyBytes, _ := json.Marshal(okBody)
 	dpfBody := model.APIDpuExtensionServiceCreateRequest{
-		Name:        dpfServiceName,
-		Description: cutil.GetPtr("Test DPF Description"),
-		ServiceType: model.DpuExtensionServiceTypeDpfHelmChart,
-		DpuTarget:   cutil.GetPtr(model.DpuExtensionServiceDpuTargetAllActive),
-		SiteID:      st1.ID.String(),
-		Data:        validDpfHelmChartData,
+		ServiceVpcInterfaces: model.APIServiceVpcInterfaceRequirements{{AddressFamily: cdbm.ServiceVpcAddressFamilyIPv4}}, // Exercise service-network creation alongside the Helm definition.
+		Name:                 dpfServiceName,
+		Description:          cutil.GetPtr("Test DPF Description"),
+		ServiceType:          model.DpuExtensionServiceTypeDpfHelmChart,
+		DpuTarget:            cutil.GetPtr(model.DpuExtensionServiceDpuTargetAllActive),
+		SiteID:               st1.ID.String(),
+		Data:                 validDpfHelmChartData,
 	}
 	dpfBodyBytes, _ := json.Marshal(dpfBody)
 
@@ -214,6 +176,19 @@ func TestCreateDpuExtensionServiceHandler_Handle(t *testing.T) {
 	dpfUnknownLifecycleBody.Name = dpfUnknownLifecycleServiceName
 	dpfUnknownLifecycleBodyBytes, _ := json.Marshal(dpfUnknownLifecycleBody)
 
+	baselineBody := dpfBody
+	baselineBody.Name = "baseline-service"
+	baselineBody.DeploymentType = cutil.GetPtr(cdbm.DpuExtensionServiceDeploymentTypeBaseline)
+	baselineBody.DpuTarget = nil
+	// Remove the inherited demand-driven requirements because Baseline services cannot declare a service network.
+	baselineBody.ServiceVpcInterfaces = nil
+	baselineBodyBytes, err := json.Marshal(baselineBody)
+	require.NoError(t, err)
+	mismatchedBaselineBody := baselineBody
+	mismatchedBaselineBody.Name = "baseline-core-mismatch"
+	mismatchedBaselineBodyBytes, err := json.Marshal(mismatchedBaselineBody)
+	require.NoError(t, err)
+
 	nameClashBody := okBody
 	nameClashBody.Name = "existing-service"
 	nameClashBodyBytes, _ := json.Marshal(nameClashBody)
@@ -225,18 +200,22 @@ func TestCreateDpuExtensionServiceHandler_Handle(t *testing.T) {
 	invalidBodyBytes := []byte(`{"name": "test"}`)
 
 	tests := []struct {
-		name              string
-		reqOrgName        string
-		reqBody           string
-		user              *cdbm.User
-		expectedErr       bool
-		expectedStatus    int
-		expectedErrorData map[string]string
+		name               string
+		reqOrgName         string
+		reqBody            []byte
+		user               *cdbm.User
+		expectedErr        bool
+		expectedStatus     int
+		expectedErrorData  map[string]string
+		acceptedInterfaces []*corev1.ServiceVpcInterfaceRequirement
+		expectedInterfaces model.APIServiceVpcInterfaceRequirements
+		failVersionWrite   bool
+		workflowError      error
 	}{
 		{
 			name:           "error when user not found in request context",
 			reqOrgName:     tnOrg,
-			reqBody:        string(okBodyBytes),
+			reqBody:        okBodyBytes,
 			user:           nil,
 			expectedErr:    true,
 			expectedStatus: http.StatusInternalServerError,
@@ -244,7 +223,7 @@ func TestCreateDpuExtensionServiceHandler_Handle(t *testing.T) {
 		{
 			name:           "error when user does not belong to org",
 			reqOrgName:     "SomeOtherOrg",
-			reqBody:        string(okBodyBytes),
+			reqBody:        okBodyBytes,
 			user:           tnu1,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -252,7 +231,7 @@ func TestCreateDpuExtensionServiceHandler_Handle(t *testing.T) {
 		{
 			name:           "error when user role is forbidden",
 			reqOrgName:     tnOrg,
-			reqBody:        string(okBodyBytes),
+			reqBody:        okBodyBytes,
 			user:           tnu1Forbidden,
 			expectedErr:    true,
 			expectedStatus: http.StatusForbidden,
@@ -260,7 +239,7 @@ func TestCreateDpuExtensionServiceHandler_Handle(t *testing.T) {
 		{
 			name:           "error when request body is invalid",
 			reqOrgName:     tnOrg,
-			reqBody:        string(invalidBodyBytes),
+			reqBody:        invalidBodyBytes,
 			user:           tnu1,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -269,7 +248,7 @@ func TestCreateDpuExtensionServiceHandler_Handle(t *testing.T) {
 		{
 			name:           "error when DPF Helm chart service ID is omitted",
 			reqOrgName:     tnOrg,
-			reqBody:        string(missingDpfServiceIDBodyBytes),
+			reqBody:        missingDpfServiceIDBodyBytes,
 			user:           tnu1,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -277,7 +256,7 @@ func TestCreateDpuExtensionServiceHandler_Handle(t *testing.T) {
 		{
 			name:           "error when DPF Helm chart service ID is empty",
 			reqOrgName:     tnOrg,
-			reqBody:        string(emptyDpfServiceIDBodyBytes),
+			reqBody:        emptyDpfServiceIDBodyBytes,
 			user:           tnu1,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -285,7 +264,7 @@ func TestCreateDpuExtensionServiceHandler_Handle(t *testing.T) {
 		{
 			name:           "error when DPF Helm chart omits deployInCluster",
 			reqOrgName:     tnOrg,
-			reqBody:        string(missingDeployInClusterBodyBytes),
+			reqBody:        missingDeployInClusterBodyBytes,
 			user:           tnu1,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -293,7 +272,7 @@ func TestCreateDpuExtensionServiceHandler_Handle(t *testing.T) {
 		{
 			name:           "error when deployInCluster is set to true",
 			reqOrgName:     tnOrg,
-			reqBody:        string(unsupportedDeployInClusterBodyBytes),
+			reqBody:        unsupportedDeployInClusterBodyBytes,
 			user:           tnu1,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -302,7 +281,7 @@ func TestCreateDpuExtensionServiceHandler_Handle(t *testing.T) {
 		{
 			name:           "error when DPF Helm chart omits DPU target",
 			reqOrgName:     tnOrg,
-			reqBody:        string(missingDpuTargetBodyBytes),
+			reqBody:        missingDpuTargetBodyBytes,
 			user:           tnu1,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -314,7 +293,7 @@ func TestCreateDpuExtensionServiceHandler_Handle(t *testing.T) {
 		{
 			name:           "error when DPF Helm chart DPU target is empty",
 			reqOrgName:     tnOrg,
-			reqBody:        string(emptyDpuTargetBodyBytes),
+			reqBody:        emptyDpuTargetBodyBytes,
 			user:           tnu1,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -325,7 +304,7 @@ func TestCreateDpuExtensionServiceHandler_Handle(t *testing.T) {
 		{
 			name:           "error when site does not exist",
 			reqOrgName:     tnOrg,
-			reqBody:        string(invalidSiteBodyBytes),
+			reqBody:        invalidSiteBodyBytes,
 			user:           tnu1,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -333,39 +312,134 @@ func TestCreateDpuExtensionServiceHandler_Handle(t *testing.T) {
 		{
 			name:           "error when name already exists",
 			reqOrgName:     tnOrg,
-			reqBody:        string(nameClashBodyBytes),
+			reqBody:        nameClashBodyBytes,
 			user:           tnu1,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
 		},
 		{
+			name:           "success creating baseline DPF Helm chart DPU Extension Service",
+			reqOrgName:     tnOrg,
+			reqBody:        baselineBodyBytes,
+			user:           tnu1,
+			expectedStatus: http.StatusCreated,
+		},
+		{
+			name:        "error when Core returns a different deployment type",
+			reqOrgName:  tnOrg,
+			reqBody:     mismatchedBaselineBodyBytes,
+			user:        tnu1,
+			expectedErr: true, expectedStatus: http.StatusInternalServerError,
+		},
+
+		{
 			name:           "success creating DPU Extension Service",
 			reqOrgName:     tnOrg,
-			reqBody:        string(okBodyBytes),
+			reqBody:        okBodyBytes,
 			user:           tnu1,
 			expectedErr:    false,
 			expectedStatus: http.StatusCreated,
 		},
+		// A distinct reply list identifies Core as the source of the optional interface refresh.
 		{
-			name:           "success creating DPF Helm chart DPU Extension Service",
-			reqOrgName:     tnOrg,
-			reqBody:        string(dpfBodyBytes),
-			user:           tnu1,
-			expectedErr:    false,
-			expectedStatus: http.StatusCreated,
+			name:               "success creating DPF Helm chart DPU Extension Service",
+			acceptedInterfaces: []*corev1.ServiceVpcInterfaceRequirement{{AddressFamily: corev1.ServiceVpcAddressFamily_SERVICE_VPC_ADDRESS_FAMILY_IPV6}},
+			expectedInterfaces: model.APIServiceVpcInterfaceRequirements{{AddressFamily: cdbm.ServiceVpcAddressFamilyIPv6}},
+			reqOrgName:         tnOrg,
+			reqBody:            dpfBodyBytes,
+			user:               tnu1,
+			expectedErr:        false,
+			expectedStatus:     http.StatusCreated,
 		},
+		// Unknown lifecycle keeps Pending while requested interfaces still commit with the registration.
 		{
-			name:           "success creating DPF Helm chart DPU Extension Service with unknown Core lifecycle state",
-			reqOrgName:     tnOrg,
-			reqBody:        string(dpfUnknownLifecycleBodyBytes),
-			user:           tnu1,
-			expectedErr:    false,
-			expectedStatus: http.StatusCreated,
+			name:               "success creating DPF Helm chart DPU Extension Service with unknown Core lifecycle state",
+			acceptedInterfaces: []*corev1.ServiceVpcInterfaceRequirement{{AddressFamily: corev1.ServiceVpcAddressFamily_SERVICE_VPC_ADDRESS_FAMILY_IPV4}},
+			reqOrgName:         tnOrg,
+			reqBody:            dpfUnknownLifecycleBodyBytes,
+			user:               tnu1,
+			expectedErr:        false,
+			expectedStatus:     http.StatusCreated,
+		},
+		// Core rejection must roll back the registration and its requested interfaces together.
+		{
+			name: "Core rejection rolls back registration", reqOrgName: tnOrg,
+			reqBody: bytes.Replace(dpfBodyBytes, []byte(dpfServiceName), []byte("rejected-create"), 1), user: tnu1, expectedErr: true, expectedStatus: http.StatusPreconditionFailed,
+			workflowError: temporal.NewNonRetryableApplicationError("service network rejected", swe.ErrTypeNICoFailedPrecondition, nil),
+		},
+		// A version-cache failure must preserve the committed interface requirements and successful registration.
+		{
+			name: "version save failure preserves registration", reqOrgName: tnOrg,
+			reqBody: bytes.Replace(dpfBodyBytes, []byte(dpfServiceName), []byte("best-effort-create"), 1), user: tnu1, expectedStatus: http.StatusCreated,
+			acceptedInterfaces: []*corev1.ServiceVpcInterfaceRequirement{{AddressFamily: corev1.ServiceVpcAddressFamily_SERVICE_VPC_ADDRESS_FAMILY_IPV4}},
+			failVersionWrite:   true,
+		},
+		// Cleanup must target the timed-out run even when the same workflow ID has a replacement execution.
+		{
+			name: "timeout cleanup preserves a replacement execution", reqOrgName: tnOrg,
+			reqBody: bytes.Replace(dpfBodyBytes, []byte(dpfServiceName), []byte("timed-out-create"), 1), user: tnu1, expectedErr: true, expectedStatus: http.StatusInternalServerError,
+			workflowError: context.DeadlineExceeded,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			// Return a supported Core definition and capture the forwarded request independently.
+			mockTC := &tmocks.Client{}
+			mockWorkflowRun := &tmocks.WorkflowRun{}
+			var capturedCreateRequest *corev1.CreateDpuExtensionServiceRequest
+			mockWorkflowRun.On("Get", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+				serviceType := capturedCreateRequest.ServiceType
+				responseVersionInfo := versionInfo
+				var lifecycleStatus *corev1.LifecycleStatus
+				if serviceType == corev1.DpuExtensionServiceType_DPF_HELM_CHART {
+					responseVersionInfo = &corev1.DpuExtensionServiceVersionInfo{
+						Version: version, Data: validDpfHelmChartData, Created: createdTime.Format(cdbm.DpuExtensionServiceTimeFormat),
+					}
+					lifecycleStatus = &corev1.LifecycleStatus{State: `{"state":"ready"}`}
+					if capturedCreateRequest.ServiceName == dpfUnknownLifecycleServiceName {
+						lifecycleStatus = &corev1.LifecycleStatus{State: `{"state":"bogus"}`}
+					}
+				}
+				deploymentType := capturedCreateRequest.DeploymentType
+				if capturedCreateRequest.ServiceName == "baseline-core-mismatch" {
+					deploymentType = corev1.DpuExtensionServiceDeploymentType_DPU_EXTENSION_SERVICE_DEPLOYMENT_TYPE_DEMAND_DRIVEN
+				}
+				*args.Get(1).(**corev1.DpuExtensionService) = &corev1.DpuExtensionService{
+					ServiceId: *capturedCreateRequest.ServiceId, ServiceName: capturedCreateRequest.ServiceName,
+					ServiceType: serviceType, DeploymentType: deploymentType, DpuTarget: capturedCreateRequest.DpuTarget,
+					VersionCtr: 1, LatestVersionInfo: responseVersionInfo, ActiveVersions: []string{version},
+					LifecycleStatus: lifecycleStatus, ServiceVpcInterfaces: tt.acceptedInterfaces,
+				}
+			}).Return(tt.workflowError)
+			mockWorkflowRun.On("GetID").Return("test-workflow-id")
+			mockWorkflowRun.On("GetRunID").Return("timed-out-run")
+			mockTC.On("ExecuteWorkflow", mock.Anything, mock.Anything, "CreateDpuExtensionService", mock.Anything).Run(func(args mock.Arguments) {
+				capturedCreateRequest = args.Get(3).(*corev1.CreateDpuExtensionServiceRequest)
+			}).Return(mockWorkflowRun, nil)
+			replacementRunActive := true
+			mockTC.On("TerminateWorkflow", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+				// An empty run ID addresses the replacement rather than the execution this request started.
+				if args.String(2) == "" || args.String(2) == "replacement-run" {
+					replacementRunActive = false
+				}
+			}).Return(nil)
+			mockSCP := &sc.ClientPool{IDClientMap: map[string]temporalClient.Client{st1.ID.String(): mockTC}}
+
+			// Fail the selected write without cancelling the request context used for rollback and independent reads.
+			injectedWriteFailed := false
+			if tt.failVersionWrite {
+				dbSession.DB.AddQueryHook(tenantIPBlockQueryHook(func(ctx context.Context, event *bun.QueryEvent) context.Context {
+					if !injectedWriteFailed && event.Operation() == "UPDATE" && strings.Contains(event.Query, `"version_info"`) &&
+						capturedCreateRequest != nil && strings.Contains(event.Query, *capturedCreateRequest.ServiceId) {
+						injectedWriteFailed = true
+						failedContext, cancel := context.WithCancel(ctx)
+						cancel()
+						return failedContext
+					}
+					return ctx
+				}))
+			}
 			cdesh := CreateDpuExtensionServiceHandler{
 				dbSession: dbSession,
 				tc:        mockTC,
@@ -375,7 +449,7 @@ func TestCreateDpuExtensionServiceHandler_Handle(t *testing.T) {
 
 			// Setup echo server/context
 			e := echo.New()
-			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(tt.reqBody))
+			req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(tt.reqBody))
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 
@@ -391,6 +465,26 @@ func TestCreateDpuExtensionServiceHandler_Handle(t *testing.T) {
 
 			require.Equal(t, tt.expectedStatus, rec.Code)
 
+			if tt.workflowError != nil {
+				// Look up the allocated request ID because an error response contains no resource identity.
+				require.NotNil(t, capturedCreateRequest)
+				_, getErr := cdbm.NewDpuExtensionServiceDAO(dbSession).GetByID(ctx, nil, uuid.MustParse(*capturedCreateRequest.ServiceId), nil)
+				require.ErrorIs(t, getErr, cdb.ErrDoesNotExist)
+			}
+			if tt.workflowError == context.DeadlineExceeded {
+				// A later execution must survive cleanup for the earlier timed-out run.
+				mockTC.AssertCalled(t, "TerminateWorkflow", mock.Anything, "test-workflow-id", "timed-out-run", mock.Anything)
+				assert.True(t, replacementRunActive)
+			}
+
+			if tt.name == "error when Core returns a different deployment type" {
+				// The failed remote confirmation must not leave a misleading local registration.
+				rows, _, getErr := cdbm.NewDpuExtensionServiceDAO(dbSession).GetAll(ctx, nil,
+					cdbm.DpuExtensionServiceFilterInput{Names: []string{mismatchedBaselineBody.Name}}, cdbp.PageInput{}, nil)
+				require.NoError(t, getErr)
+				assert.Empty(t, rows)
+			}
+
 			if tt.expectedErrorData != nil {
 				var response struct {
 					Data map[string]string `json:"data"`
@@ -405,6 +499,13 @@ func TestCreateDpuExtensionServiceHandler_Handle(t *testing.T) {
 				require.NoError(t, err)
 				expectedBody := okBody
 				switch {
+				case tt.failVersionWrite:
+					expectedBody = model.APIDpuExtensionServiceCreateRequest{}
+					require.NoError(t, json.Unmarshal(tt.reqBody, &expectedBody))
+					assert.Equal(t, cdbm.DpuExtensionServiceStatusPending, apiDES.Status)
+				case strings.Contains(tt.name, "baseline DPF"):
+					expectedBody = baselineBody
+					assert.Equal(t, cdbm.DpuExtensionServiceStatusReady, apiDES.Status)
 				case strings.Contains(tt.name, "unknown Core lifecycle state"):
 					// Core did not report a usable state, so the service stays Pending
 					expectedBody = dpfUnknownLifecycleBody
@@ -417,6 +518,46 @@ func TestCreateDpuExtensionServiceHandler_Handle(t *testing.T) {
 				}
 				assert.Equal(t, expectedBody.Name, apiDES.Name)
 				assert.Equal(t, expectedBody.ServiceType, apiDES.ServiceType)
+				// Reload by the allocated request ID so the response cannot choose its own persistence assertion target.
+				require.NotNil(t, capturedCreateRequest)
+				assert.Equal(t, *capturedCreateRequest.ServiceId, apiDES.ID)
+				stored, getErr := cdbm.NewDpuExtensionServiceDAO(dbSession).GetByID(ctx, nil, uuid.MustParse(*capturedCreateRequest.ServiceId), nil)
+				require.NoError(t, getErr)
+				expectedPolicy := cdbm.DpuExtensionServiceDeploymentTypeDemandDriven
+				if expectedBody.DeploymentType != nil {
+					expectedPolicy = *expectedBody.DeploymentType
+				}
+				assert.Equal(t, expectedPolicy, stored.DeploymentType)
+				assert.Equal(t, expectedPolicy, apiDES.DeploymentType)
+				// A failed refresh keeps the request; successful refreshes can use the independent Core reply.
+				expectedInterfaces := expectedBody.ServiceVpcInterfaces
+				if tt.expectedInterfaces != nil {
+					expectedInterfaces = tt.expectedInterfaces
+				}
+				assert.True(t, slices.Equal(expectedInterfaces.ToDBModel(), stored.ServiceVpcInterfaces))
+				assert.True(t, slices.Equal(expectedInterfaces, apiDES.ServiceVpcInterfaces))
+				assert.Equal(t, apiDES.Version, stored.Version)
+				assert.Equal(t, apiDES.ActiveVersions, stored.ActiveVersions)
+				assert.Equal(t, apiDES.Status, stored.Status)
+				if tt.failVersionWrite {
+					// The mandatory interfaces commit survives while version fields retain their initial values.
+					assert.True(t, injectedWriteFailed)
+					assert.Nil(t, apiDES.Version)
+					assert.Nil(t, apiDES.VersionInfo)
+					assert.Nil(t, stored.VersionInfo)
+					assert.Empty(t, apiDES.ActiveVersions)
+					// Do not record Core's Ready status when its best-effort status write failed.
+					assert.Len(t, apiDES.StatusHistory, 1)
+					return
+				}
+				require.NotNil(t, stored.VersionInfo)
+				assert.Equal(t, apiDES.VersionInfo.Data, stored.VersionInfo.Data)
+				require.NotNil(t, apiDES.ServiceVpcInterfaces)
+
+				if len(expectedBody.ServiceVpcInterfaces) > 0 {
+					require.Len(t, capturedCreateRequest.ServiceVpcInterfaces, 1)
+					assert.Equal(t, corev1.ServiceVpcAddressFamily_SERVICE_VPC_ADDRESS_FAMILY_IPV4, capturedCreateRequest.ServiceVpcInterfaces[0].AddressFamily)
+				}
 				assert.Equal(t, expectedBody.DpuTarget, apiDES.DpuTarget)
 				assert.Equal(t, expectedBody.SiteID, apiDES.SiteID)
 				assert.Equal(t, version, *apiDES.Version)
@@ -426,8 +567,13 @@ func TestCreateDpuExtensionServiceHandler_Handle(t *testing.T) {
 				assert.Equal(t, expectedBody.Name, capturedCreateRequest.ServiceName)
 				assert.Equal(t, expectedBody.Data, capturedCreateRequest.Data)
 				if expectedBody.ServiceType == model.DpuExtensionServiceTypeDpfHelmChart {
-					require.NotNil(t, capturedCreateRequest.DpuTarget)
-					assert.Equal(t, corev1.DpuExtensionServiceDpuTarget_DPU_EXTENSION_SERVICE_DPU_TARGET_ALL_ACTIVE, *capturedCreateRequest.DpuTarget)
+					if expectedPolicy == cdbm.DpuExtensionServiceDeploymentTypeBaseline {
+						assert.Equal(t, corev1.DpuExtensionServiceDeploymentType_DPU_EXTENSION_SERVICE_DEPLOYMENT_TYPE_BASELINE, capturedCreateRequest.DeploymentType)
+						assert.Nil(t, capturedCreateRequest.DpuTarget)
+					} else {
+						require.NotNil(t, capturedCreateRequest.DpuTarget)
+						assert.Equal(t, corev1.DpuExtensionServiceDpuTarget_DPU_EXTENSION_SERVICE_DPU_TARGET_ALL_ACTIVE, *capturedCreateRequest.DpuTarget)
+					}
 					assert.Nil(t, capturedCreateRequest.Credential)
 					assert.Nil(t, capturedCreateRequest.Observability)
 					return
@@ -448,7 +594,8 @@ func TestCreateDpuExtensionServiceHandler_Handle(t *testing.T) {
 	}
 }
 
-// TestGetAllDpuExtensionServiceHandler_Handle tests the GetAll DPU Extension Service handler
+// TestGetAllDpuExtensionServiceHandler_Handle tests the GetAll DPU Extension Service handler.
+// It checks populated and empty serviceVpcInterfaces with literal JSON keys so response-model tags cannot mask a wire regression.
 func TestGetAllDpuExtensionServiceHandler_Handle(t *testing.T) {
 	ctx := context.Background()
 	dbSession := common.TestInitDB(t)
@@ -478,8 +625,15 @@ func TestGetAllDpuExtensionServiceHandler_Handle(t *testing.T) {
 	common.TestBuildAllocation(t, dbSession, st1, tn1, "test-allocation-1", ipu)
 
 	// Create multiple DPU Extension Services
-	des1 := common.TestBuildDpuExtensionService(t, dbSession, "service-1", model.DpuExtensionServiceTypeKubernetesPod, tn1, st1, "V1-T1761856992374052", cdbm.DpuExtensionServiceStatusReady, tnu1)
+	des1 := common.TestBuildDpuExtensionService(t, dbSession, "service-1", model.DpuExtensionServiceTypeDpfHelmChart, tn1, st1, "V1-T1761856992374052", cdbm.DpuExtensionServiceStatusReady, tnu1)
 	assert.NotNil(t, des1)
+	// Populate one supported Helm service so reads exercise the public list keys alongside an empty Pod service.
+	interfaces := cdbm.ServiceVpcInterfaceRequirements{{AddressFamily: cdbm.ServiceVpcAddressFamilyIPv4}}
+	_, err = cdbm.NewDpuExtensionServiceDAO(dbSession).Update(ctx, nil, cdbm.DpuExtensionServiceUpdateInput{
+		DpuExtensionServiceID: des1.ID, ServiceVpcInterfaces: &interfaces,
+		VersionInfo: &cdbm.DpuExtensionServiceVersionInfo{Version: "V1-T1761856992374052", Data: validDpfHelmChartData, Created: des1.Created},
+	})
+	require.NoError(t, err)
 	des2 := common.TestBuildDpuExtensionService(t, dbSession, "service-2", model.DpuExtensionServiceTypeKubernetesPod, tn1, st1, "V1-T1761856992374052", cdbm.DpuExtensionServiceStatusPending, tnu1)
 	assert.NotNil(t, des2)
 
@@ -610,6 +764,20 @@ func TestGetAllDpuExtensionServiceHandler_Handle(t *testing.T) {
 				require.NoError(t, err)
 				assert.Equal(t, tt.expectedCount, len(apiDESList))
 
+				if len(tt.queryParams) == 0 {
+					// Check both populated and empty values with literal JSON keys independently of the response model.
+					var responseFields []map[string]json.RawMessage
+					require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &responseFields))
+					interfacesByID := make(map[string]json.RawMessage, len(responseFields))
+					for _, fields := range responseFields {
+						var id string
+						require.NoError(t, json.Unmarshal(fields["id"], &id))
+						interfacesByID[id] = fields["serviceVpcInterfaces"]
+					}
+					assert.JSONEq(t, `[{"addressFamily":"IPv4"}]`, string(interfacesByID[des1.ID.String()]))
+					assert.JSONEq(t, `[]`, string(interfacesByID[des2.ID.String()]))
+				}
+
 				if tt.validatePagination {
 					paginationHeader := rec.Header().Get(pagination.ResponseHeaderName)
 					assert.NotEmpty(t, paginationHeader)
@@ -623,7 +791,8 @@ func TestGetAllDpuExtensionServiceHandler_Handle(t *testing.T) {
 	}
 }
 
-// TestGetDpuExtensionServiceHandler_Handle tests the Get DPU Extension Service handler
+// TestGetDpuExtensionServiceHandler_Handle tests the Get DPU Extension Service handler.
+// It checks populated serviceVpcInterfaces with literal JSON keys so response-model tags cannot mask a wire regression.
 func TestGetDpuExtensionServiceHandler_Handle(t *testing.T) {
 	ctx := context.Background()
 	dbSession := common.TestInitDB(t)
@@ -654,8 +823,15 @@ func TestGetDpuExtensionServiceHandler_Handle(t *testing.T) {
 	tn2 := common.TestBuildTenant(t, dbSession, "test-tenant-2", tnOrg2, tnu2)
 
 	// Create DPU Extension Services
-	des1 := common.TestBuildDpuExtensionService(t, dbSession, "service-1", model.DpuExtensionServiceTypeKubernetesPod, tn1, st1, "V1-T1761856992374052", cdbm.DpuExtensionServiceStatusReady, tnu1)
+	des1 := common.TestBuildDpuExtensionService(t, dbSession, "service-1", model.DpuExtensionServiceTypeDpfHelmChart, tn1, st1, "V1-T1761856992374052", cdbm.DpuExtensionServiceStatusReady, tnu1)
 	assert.NotNil(t, des1)
+	// Populate one supported Helm service so the detail response exercises the public list keys.
+	interfaces := cdbm.ServiceVpcInterfaceRequirements{{AddressFamily: cdbm.ServiceVpcAddressFamilyIPv4}}
+	_, err := cdbm.NewDpuExtensionServiceDAO(dbSession).Update(ctx, nil, cdbm.DpuExtensionServiceUpdateInput{
+		DpuExtensionServiceID: des1.ID, ServiceVpcInterfaces: &interfaces,
+		VersionInfo: &cdbm.DpuExtensionServiceVersionInfo{Version: "V1-T1761856992374052", Data: validDpfHelmChartData, Created: des1.Created},
+	})
+	require.NoError(t, err)
 	des2 := common.TestBuildDpuExtensionService(t, dbSession, "service-2", model.DpuExtensionServiceTypeKubernetesPod, tn2, st1, "V1-T1761856992374052", cdbm.DpuExtensionServiceStatusReady, tnu2)
 	assert.NotNil(t, des2)
 
@@ -770,12 +946,17 @@ func TestGetDpuExtensionServiceHandler_Handle(t *testing.T) {
 				require.NoError(t, err)
 				assert.Equal(t, tt.expectedDESName, apiDES.Name)
 				assert.Equal(t, tt.dpuExtensionServiceID, apiDES.ID)
+				// Inspect JSON keys directly so matching mistakes in API struct tags cannot hide a wire-contract regression.
+				var responseFields map[string]json.RawMessage
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &responseFields))
+				assert.JSONEq(t, `[{"addressFamily":"IPv4"}]`, string(responseFields["serviceVpcInterfaces"]))
 			}
 		})
 	}
 }
 
-// TestUpdateDpuExtensionServiceHandler_Handle tests the Update DPU Extension Service handler
+// TestUpdateDpuExtensionServiceHandler_Handle proves replacements, removals, and omission persist the requested interfaces only after Site success while version-write failures stay successful and delayed replies cannot overwrite newer updates.
+// Core replies also refresh committed interface requirements through the best-effort update.
 func TestUpdateDpuExtensionServiceHandler_Handle(t *testing.T) {
 	ctx := context.Background()
 	dbSession := common.TestInitDB(t)
@@ -811,13 +992,46 @@ func TestUpdateDpuExtensionServiceHandler_Handle(t *testing.T) {
 	assert.NotNil(t, desDpf)
 	desDpfPending := common.TestBuildDpuExtensionService(t, dbSession, "service-dpf-pending", model.DpuExtensionServiceTypeDpfHelmChart, tn1, st1, "V1-T1761856992374052", cdbm.DpuExtensionServiceStatusPending, tnu1)
 	assert.NotNil(t, desDpfPending)
+	// Start replacement without requirements and removal or preservation at IPv4 to distinguish the PATCH operations.
+	desDpfClear := common.TestBuildDpuExtensionService(t, dbSession, "service-dpf-clear", model.DpuExtensionServiceTypeDpfHelmChart, tn1, st1, "V1-T1761856992374052", cdbm.DpuExtensionServiceStatusPending, tnu1)
+	desDpfPreserve := common.TestBuildDpuExtensionService(t, dbSession, "service-dpf-preserve", model.DpuExtensionServiceTypeDpfHelmChart, tn1, st1, "V1-T1761856992374052", cdbm.DpuExtensionServiceStatusPending, tnu1)
+	initialInterfaces := cdbm.ServiceVpcInterfaceRequirements{{AddressFamily: cdbm.ServiceVpcAddressFamilyIPv4}}
+	for _, service := range []*cdbm.DpuExtensionService{desDpfPending, desDpfClear, desDpfPreserve} {
+		interfaces := initialInterfaces
+		// An empty starting list makes a skipped replacement observable.
+		if service.ID == desDpfPending.ID {
+			interfaces = cdbm.ServiceVpcInterfaceRequirements{}
+		}
+		_, err = cdbm.NewDpuExtensionServiceDAO(dbSession).Update(ctx, nil, cdbm.DpuExtensionServiceUpdateInput{
+			DpuExtensionServiceID: service.ID, ServiceVpcInterfaces: &interfaces,
+		})
+		require.NoError(t, err)
+	}
 	cfg := common.GetTestConfig()
+
+	// Provide a baseline service so update validation uses the stored immutable deployment type.
+	baselineService, err := cdbm.NewDpuExtensionServiceDAO(dbSession).Create(ctx, nil, cdbm.DpuExtensionServiceCreateInput{
+		Name: "baseline-no-network", ServiceType: cdbm.DpuExtensionServiceServiceTypeDpfHelmChart,
+		DeploymentType: cdbm.DpuExtensionServiceDeploymentTypeBaseline,
+		SiteID:         st1.ID, TenantID: tn1.ID, Status: cdbm.DpuExtensionServiceStatusReady, CreatedBy: tnu1.ID,
+	})
+	require.NoError(t, err)
+
+	// Seed valid Helm versions so accepted definitions replace supported prior data.
+	for _, service := range []*cdbm.DpuExtensionService{desDpf, desDpfPending, desDpfClear, desDpfPreserve, baselineService} {
+		_, err = cdbm.NewDpuExtensionServiceDAO(dbSession).Update(ctx, nil, cdbm.DpuExtensionServiceUpdateInput{
+			DpuExtensionServiceID: service.ID,
+			VersionInfo:           &cdbm.DpuExtensionServiceVersionInfo{Version: "V1-T1761856992374052", Data: validDpfHelmChartData, Created: service.Created},
+		})
+		require.NoError(t, err)
+	}
 
 	// OTEL Spanner configuration
 	ctx = common.TestCommonTraceProviderSetup(t, ctx)
 
 	// Mock Temporal client
-	version := "V1-T1761856992374065"
+	version := "V2-T1761856992374065"
+	helmVersion := "V1-T1761856992374052"
 	createdTime := time.Now().UTC().Round(time.Microsecond)
 	updateObsName := "service-logs"
 	versionInfo := &corev1.DpuExtensionServiceVersionInfo{
@@ -839,41 +1053,6 @@ func TestUpdateDpuExtensionServiceHandler_Handle(t *testing.T) {
 		},
 	}
 
-	mockTC := &tmocks.Client{}
-	mockWorkflowRun := &tmocks.WorkflowRun{}
-	var capturedUpdateRequest *corev1.UpdateDpuExtensionServiceRequest
-	mockWorkflowRun.On("Get", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
-		arg := args.Get(1)
-		if ptr, ok := arg.(**corev1.DpuExtensionService); ok {
-			serviceName := "service-1"
-			description := "Updated Description"
-			if capturedUpdateRequest != nil && capturedUpdateRequest.ServiceName != nil {
-				serviceName = *capturedUpdateRequest.ServiceName
-			}
-			if capturedUpdateRequest != nil && capturedUpdateRequest.Description != nil {
-				description = *capturedUpdateRequest.Description
-			}
-			*ptr = &corev1.DpuExtensionService{
-				ServiceName:       serviceName,
-				Description:       description,
-				ServiceType:       corev1.DpuExtensionServiceType_KUBERNETES_POD,
-				LatestVersionInfo: versionInfo,
-				ActiveVersions:    []string{version},
-			}
-		}
-	}).Return(nil)
-	mockWorkflowRun.On("GetID").Return("test-workflow-id")
-	mockTC.On("ExecuteWorkflow", mock.Anything, mock.Anything, "UpdateDpuExtensionService", mock.Anything).Run(func(args mock.Arguments) {
-		capturedUpdateRequest = args.Get(3).(*corev1.UpdateDpuExtensionServiceRequest)
-	}).Return(mockWorkflowRun, nil)
-
-	// Mock Site Client Pool
-	mockSCP := &sc.ClientPool{
-		IDClientMap: map[string]temporalClient.Client{
-			st1.ID.String(): mockTC,
-		},
-	}
-
 	okBody := model.APIDpuExtensionServiceUpdateRequest{
 		Name:        cutil.GetPtr("updated-service-name"),
 		Description: cutil.GetPtr("Updated Description"),
@@ -888,9 +1067,10 @@ func TestUpdateDpuExtensionServiceHandler_Handle(t *testing.T) {
 	invalidBodyBytes := []byte(`{"name": ""}`)
 
 	okBody2 := model.APIDpuExtensionServiceUpdateRequest{
-		Name:        cutil.GetPtr("updated-service-name-2"),
-		Description: cutil.GetPtr("Updated Description"),
-		Data:        cutil.GetPtr("apiVersion: v1\nkind: Pod\nmetadata:\n  name: updated-service\nspec:\n  containers:\n  - name: test\n    image: test:latest"),
+		ServiceVpcInterfaces: model.APIServiceVpcInterfaceRequirements{}, // Pod services accept an explicit empty list.
+		Name:                 cutil.GetPtr("updated-service-name-2"),
+		Description:          cutil.GetPtr("Updated Description"),
+		Data:                 cutil.GetPtr("apiVersion: v1\nkind: Pod\nmetadata:\n  name: updated-service\nspec:\n  containers:\n  - name: test\n    image: test:latest"),
 		Credentials: &model.APIDpuExtensionServiceCredentials{
 			RegistryURL: "https://registry.hub.docker.com",
 			Username:    cutil.GetPtr("testuser"),
@@ -908,12 +1088,20 @@ func TestUpdateDpuExtensionServiceHandler_Handle(t *testing.T) {
 		},
 	}
 	okBody2Bytes, _ := json.Marshal(okBody2)
+	// Return a complete Pod definition rather than the abbreviated legacy fixture.
+	versionInfo.Data = *okBody2.Data
 
 	dpfBody := model.APIDpuExtensionServiceUpdateRequest{
-		Description: cutil.GetPtr("Updated DPF Description"),
-		Data:        cutil.GetPtr(validDpfHelmChartData),
+		ServiceVpcInterfaces: model.APIServiceVpcInterfaceRequirements{{AddressFamily: cdbm.ServiceVpcAddressFamilyIPv6}}, // Replace the empty list with an IPv6 requirement.
+		Description:          cutil.GetPtr("Updated DPF Description"),
+		Data:                 cutil.GetPtr(validDpfHelmChartData),
 	}
 	dpfBodyBytes, _ := json.Marshal(dpfBody)
+	// Keep valid Helm data while supplying an empty list to distinguish removal from omission.
+	removeInterfacesBody := dpfBody
+	removeInterfacesBody.ServiceVpcInterfaces = model.APIServiceVpcInterfaceRequirements{}
+	removeInterfacesBodyBytes, err := json.Marshal(removeInterfacesBody)
+	require.NoError(t, err)
 
 	// Change only the deployment location so the update case specifically
 	// verifies rejection of the unsupported host-cluster mode.
@@ -932,20 +1120,32 @@ func TestUpdateDpuExtensionServiceHandler_Handle(t *testing.T) {
 	missingDpfServiceIDBody.Data = &missingDpfServiceIDData
 	missingDpfServiceIDBodyBytes, _ := json.Marshal(missingDpfServiceIDBody)
 
+	// Change only the namespace to exercise Helm validation against the stored service type.
+	invalidDpfNamespaceBody := dpfBody
+	invalidDpfNamespaceBody.Data = cutil.GetPtr(strings.Replace(validDpfHelmChartData, `"namespace":"test-extension-services"`, `"namespace":"tenant.workloads"`, 1))
+	invalidDpfNamespaceBodyBytes, err := json.Marshal(invalidDpfNamespaceBody)
+	require.NoError(t, err)
+
 	tests := []struct {
 		name                  string
 		reqOrgName            string
 		dpuExtensionServiceID string
-		reqBody               string
+		reqBody               []byte
 		user                  *cdbm.User
 		expectedErr           bool
 		expectedStatus        int
+		acceptedInterfaces    []*corev1.ServiceVpcInterfaceRequirement
+		expectedInterfaces    model.APIServiceVpcInterfaceRequirements
+		uncachedInterfaces    bool
+		failVersionWrite      bool
+		workflowError         error
+		scheduleError         error
 	}{
 		{
 			name:                  "error when user not found in request context",
 			reqOrgName:            tnOrg,
 			dpuExtensionServiceID: des1.ID.String(),
-			reqBody:               string(okBodyBytes),
+			reqBody:               okBodyBytes,
 			user:                  nil,
 			expectedErr:           true,
 			expectedStatus:        http.StatusInternalServerError,
@@ -954,7 +1154,7 @@ func TestUpdateDpuExtensionServiceHandler_Handle(t *testing.T) {
 			name:                  "error when user does not belong to org",
 			reqOrgName:            "SomeOtherOrg",
 			dpuExtensionServiceID: des1.ID.String(),
-			reqBody:               string(okBodyBytes),
+			reqBody:               okBodyBytes,
 			user:                  tnu1,
 			expectedErr:           true,
 			expectedStatus:        http.StatusBadRequest,
@@ -963,7 +1163,7 @@ func TestUpdateDpuExtensionServiceHandler_Handle(t *testing.T) {
 			name:                  "error when user role is forbidden",
 			reqOrgName:            tnOrg,
 			dpuExtensionServiceID: des1.ID.String(),
-			reqBody:               string(okBodyBytes),
+			reqBody:               okBodyBytes,
 			user:                  tnu1Forbidden,
 			expectedErr:           true,
 			expectedStatus:        http.StatusForbidden,
@@ -972,7 +1172,7 @@ func TestUpdateDpuExtensionServiceHandler_Handle(t *testing.T) {
 			name:                  "error when request body is invalid",
 			reqOrgName:            tnOrg,
 			dpuExtensionServiceID: des1.ID.String(),
-			reqBody:               string(invalidBodyBytes),
+			reqBody:               invalidBodyBytes,
 			user:                  tnu1,
 			expectedErr:           true,
 			expectedStatus:        http.StatusBadRequest,
@@ -981,7 +1181,7 @@ func TestUpdateDpuExtensionServiceHandler_Handle(t *testing.T) {
 			name:                  "error when Kubernetes Pod data is not a Pod specification",
 			reqOrgName:            tnOrg,
 			dpuExtensionServiceID: des1.ID.String(),
-			reqBody:               `{"data": "kind: Deployment"}`,
+			reqBody:               []byte(`{"data": "kind: Deployment"}`),
 			user:                  tnu1,
 			expectedErr:           true,
 			expectedStatus:        http.StatusBadRequest,
@@ -990,7 +1190,7 @@ func TestUpdateDpuExtensionServiceHandler_Handle(t *testing.T) {
 			name:                  "error when DPF Helm chart data is not a chart definition",
 			reqOrgName:            tnOrg,
 			dpuExtensionServiceID: desDpf.ID.String(),
-			reqBody:               `{"data": "kind: Pod"}`,
+			reqBody:               []byte(`{"data": "kind: Pod"}`),
 			user:                  tnu1,
 			expectedErr:           true,
 			expectedStatus:        http.StatusBadRequest,
@@ -1000,7 +1200,17 @@ func TestUpdateDpuExtensionServiceHandler_Handle(t *testing.T) {
 			name:                  "error when DPF Helm chart update omits service ID",
 			reqOrgName:            tnOrg,
 			dpuExtensionServiceID: desDpf.ID.String(),
-			reqBody:               string(missingDpfServiceIDBodyBytes),
+			reqBody:               missingDpfServiceIDBodyBytes,
+			user:                  tnu1,
+			expectedErr:           true,
+			expectedStatus:        http.StatusBadRequest,
+		},
+		// An invalid namespace on a Helm service must be rejected before dispatch.
+		{
+			name:                  "error when DPF Helm chart update has an invalid namespace",
+			reqOrgName:            tnOrg,
+			dpuExtensionServiceID: desDpf.ID.String(),
+			reqBody:               invalidDpfNamespaceBodyBytes,
 			user:                  tnu1,
 			expectedErr:           true,
 			expectedStatus:        http.StatusBadRequest,
@@ -1010,7 +1220,7 @@ func TestUpdateDpuExtensionServiceHandler_Handle(t *testing.T) {
 			name:                  "error when DPF Helm chart update omits deployInCluster",
 			reqOrgName:            tnOrg,
 			dpuExtensionServiceID: desDpf.ID.String(),
-			reqBody:               string(missingDpfDeployBodyBytes),
+			reqBody:               missingDpfDeployBodyBytes,
 			user:                  tnu1,
 			expectedErr:           true,
 			expectedStatus:        http.StatusBadRequest,
@@ -1020,7 +1230,7 @@ func TestUpdateDpuExtensionServiceHandler_Handle(t *testing.T) {
 			name:                  "error when DPF Helm chart update deploys in the host cluster",
 			reqOrgName:            tnOrg,
 			dpuExtensionServiceID: desDpf.ID.String(),
-			reqBody:               string(unsupportedDpfDeployBodyBytes),
+			reqBody:               unsupportedDpfDeployBodyBytes,
 			user:                  tnu1,
 			expectedErr:           true,
 			expectedStatus:        http.StatusBadRequest,
@@ -1029,7 +1239,7 @@ func TestUpdateDpuExtensionServiceHandler_Handle(t *testing.T) {
 			name:                  "error when DPF Helm chart update carries only credentials",
 			reqOrgName:            tnOrg,
 			dpuExtensionServiceID: desDpf.ID.String(),
-			reqBody:               `{"credentials": {"registryUrl": "https://registry.hub.docker.com", "username": "testuser", "password": "testpass"}}`,
+			reqBody:               []byte(`{"credentials": {"registryUrl": "https://registry.hub.docker.com", "username": "testuser", "password": "testpass"}}`),
 			user:                  tnu1,
 			expectedErr:           true,
 			expectedStatus:        http.StatusBadRequest,
@@ -1038,7 +1248,7 @@ func TestUpdateDpuExtensionServiceHandler_Handle(t *testing.T) {
 			name:                  "error when DPF Helm chart update carries only observability",
 			reqOrgName:            tnOrg,
 			dpuExtensionServiceID: desDpf.ID.String(),
-			reqBody:               `{"observability": {"configs": []}}`,
+			reqBody:               []byte(`{"observability": {"configs": []}}`),
 			user:                  tnu1,
 			expectedErr:           true,
 			expectedStatus:        http.StatusBadRequest,
@@ -1047,7 +1257,7 @@ func TestUpdateDpuExtensionServiceHandler_Handle(t *testing.T) {
 			name:                  "error when DPU Extension Service does not exist",
 			reqOrgName:            tnOrg,
 			dpuExtensionServiceID: uuid.New().String(),
-			reqBody:               string(okBodyBytes),
+			reqBody:               okBodyBytes,
 			user:                  tnu1,
 			expectedErr:           true,
 			expectedStatus:        http.StatusNotFound,
@@ -1056,16 +1266,30 @@ func TestUpdateDpuExtensionServiceHandler_Handle(t *testing.T) {
 			name:                  "error when name already exists",
 			reqOrgName:            tnOrg,
 			dpuExtensionServiceID: des1.ID.String(),
-			reqBody:               string(nameClashBodyBytes),
+			reqBody:               nameClashBodyBytes,
 			user:                  tnu1,
 			expectedErr:           true,
 			expectedStatus:        http.StatusBadRequest,
+		},
+		// Pod services cannot acquire a service VPC network through PATCH.
+		{
+			name:       "Pod rejects service VPC interfaces",
+			reqOrgName: tnOrg, dpuExtensionServiceID: des1.ID.String(),
+			reqBody: []byte(`{"serviceVpcInterfaces":[{"addressFamily":"IPv4"}]}`),
+			user:    tnu1, expectedErr: true, expectedStatus: http.StatusBadRequest,
+		},
+		// Baseline placement must be read from the stored service because PATCH does not carry it.
+		{
+			name:       "baseline rejects service VPC interfaces",
+			reqOrgName: tnOrg, dpuExtensionServiceID: baselineService.ID.String(),
+			reqBody: []byte(`{"serviceVpcInterfaces":[{"addressFamily":"IPv4"}]}`),
+			user:    tnu1, expectedErr: true, expectedStatus: http.StatusBadRequest,
 		},
 		{
 			name:                  "success updating DPU Extension Service name/description",
 			reqOrgName:            tnOrg,
 			dpuExtensionServiceID: des1.ID.String(),
-			reqBody:               string(okBodyBytes),
+			reqBody:               okBodyBytes,
 			user:                  tnu1,
 			expectedErr:           false,
 			expectedStatus:        http.StatusOK,
@@ -1074,19 +1298,73 @@ func TestUpdateDpuExtensionServiceHandler_Handle(t *testing.T) {
 			name:                  "success updating DPU Extension Service data/credentials",
 			reqOrgName:            tnOrg,
 			dpuExtensionServiceID: des1.ID.String(),
-			reqBody:               string(okBody2Bytes),
+			reqBody:               okBody2Bytes,
 			user:                  tnu1,
 			expectedErr:           false,
 			expectedStatus:        http.StatusOK,
 		},
+		// Omission must forward stored IPv4 requirements so Core can accept a metadata-only update.
+		{
+			name: "success preserving DPF Helm chart service VPC interfaces", reqOrgName: tnOrg,
+			dpuExtensionServiceID: desDpfPreserve.ID.String(),
+			reqBody:               []byte(`{"description":"Updated DPF Description"}`),
+			user:                  tnu1, expectedStatus: http.StatusOK,
+			acceptedInterfaces: []*corev1.ServiceVpcInterfaceRequirement{{AddressFamily: corev1.ServiceVpcAddressFamily_SERVICE_VPC_ADDRESS_FAMILY_IPV4}},
+		},
+		// An explicit removal must clear a pre-existing network while retaining the service definition.
+		{
+			name:                  "success removing DPF Helm chart service VPC interfaces",
+			reqOrgName:            tnOrg,
+			dpuExtensionServiceID: desDpfClear.ID.String(),
+			reqBody:               removeInterfacesBodyBytes,
+			user:                  tnu1,
+			expectedStatus:        http.StatusOK,
+		},
+		// A distinct reply list proves the optional interface refresh while absent lifecycle preserves Pending.
 		{
 			name:                  "success updating DPF Helm chart DPU Extension Service without Core lifecycle status",
+			acceptedInterfaces:    []*corev1.ServiceVpcInterfaceRequirement{{AddressFamily: corev1.ServiceVpcAddressFamily_SERVICE_VPC_ADDRESS_FAMILY_IPV4}},
+			expectedInterfaces:    model.APIServiceVpcInterfaceRequirements{{AddressFamily: cdbm.ServiceVpcAddressFamilyIPv4}},
 			reqOrgName:            tnOrg,
 			dpuExtensionServiceID: desDpfPending.ID.String(),
-			reqBody:               string(dpfBodyBytes),
+			reqBody:               dpfBodyBytes,
 			user:                  tnu1,
 			expectedErr:           false,
 			expectedStatus:        http.StatusOK,
+		},
+		// A version-cache failure must retain committed metadata and interface removal, leaving version/status repair to inventory.
+		{
+			name: "version save failure preserves accepted changes", reqOrgName: tnOrg,
+			dpuExtensionServiceID: desDpfPending.ID.String(), reqBody: []byte(`{"name":"best-effort-patch","description":"metadata-saved","data":` + fmt.Sprintf("%q", validDpfHelmChartData) + `,"serviceVpcInterfaces":[]}`),
+			user: tnu1, expectedStatus: http.StatusOK, failVersionWrite: true,
+		},
+		// A migrated NULL must not become an explicit clear in the Core request.
+		{
+			name: "uncached requirements remain omitted on Core rejection", reqOrgName: tnOrg,
+			dpuExtensionServiceID: desDpfPending.ID.String(),
+			reqBody:               []byte(fmt.Sprintf(`{"description":"uncached-network","data":%q}`, strings.Replace(validDpfHelmChartData, `"chartVersion":"1.2.3"`, `"chartVersion":"1.2.4"`, 1))),
+			user:                  tnu1, expectedErr: true, expectedStatus: http.StatusBadRequest, uncachedInterfaces: true,
+			workflowError: temporal.NewNonRetryableApplicationError("service_vpc_interfaces must be provided", swe.ErrTypeNICoInvalidArgument, nil),
+		},
+		// Core rejection must roll back metadata and interface removal on an existing populated definition.
+		{
+			name: "Core rejection preserves the requested service", reqOrgName: tnOrg,
+			dpuExtensionServiceID: desDpfPending.ID.String(), reqBody: []byte(`{"description":"rejected","data":` + fmt.Sprintf("%q", validDpfHelmChartData) + `,"serviceVpcInterfaces":[]}`),
+			user: tnu1, expectedErr: true, expectedStatus: http.StatusPreconditionFailed,
+			workflowError: temporal.NewNonRetryableApplicationError("service has attachments", swe.ErrTypeNICoFailedPrecondition, nil),
+		},
+		// An older active workflow must be rejected rather than reused for this request's different definition.
+		{
+			name: "already-running workflow preserves the requested service", reqOrgName: tnOrg,
+			dpuExtensionServiceID: desDpfPending.ID.String(), reqBody: dpfBodyBytes, user: tnu1,
+			expectedErr: true, expectedStatus: http.StatusConflict,
+			scheduleError: serviceerror.NewWorkflowExecutionAlreadyStarted("already running", "original-request", "active-run"),
+		},
+		// Cleanup must preserve a later execution after the original update workflow times out.
+		{
+			name: "timeout cleanup preserves a replacement execution", reqOrgName: tnOrg,
+			dpuExtensionServiceID: desDpfPending.ID.String(), reqBody: dpfBodyBytes, user: tnu1,
+			expectedErr: true, expectedStatus: http.StatusInternalServerError, workflowError: context.DeadlineExceeded,
 		},
 	}
 
@@ -1106,10 +1384,88 @@ func TestUpdateDpuExtensionServiceHandler_Handle(t *testing.T) {
 					tnu1,
 				)
 				require.NotNil(t, freshService)
+				_, err = cdbm.NewDpuExtensionServiceDAO(dbSession).Update(ctx, nil, cdbm.DpuExtensionServiceUpdateInput{DpuExtensionServiceID: freshService.ID, VersionInfo: &cdbm.DpuExtensionServiceVersionInfo{Version: "V1-T1761856992374052", Data: *okBody2.Data, HasCredentials: true, Created: freshService.Created}})
+				require.NoError(t, err)
 				dpuExtensionServiceID = freshService.ID.String()
 			}
 
-			capturedUpdateRequest = nil
+			// Give each operational failure its own populated Helm definition.
+			if tt.failVersionWrite || tt.workflowError != nil || tt.scheduleError != nil {
+				freshService := common.TestBuildDpuExtensionService(t, dbSession, "service-"+uuid.NewString(), model.DpuExtensionServiceTypeDpfHelmChart, tn1, st1, helmVersion, cdbm.DpuExtensionServiceStatusPending, tnu1)
+				_, err = cdbm.NewDpuExtensionServiceDAO(dbSession).Update(ctx, nil, cdbm.DpuExtensionServiceUpdateInput{
+					DpuExtensionServiceID: freshService.ID, ServiceVpcInterfaces: &initialInterfaces,
+					VersionInfo: &cdbm.DpuExtensionServiceVersionInfo{Version: helmVersion, Data: validDpfHelmChartData, Created: freshService.Created},
+				})
+				require.NoError(t, err)
+				if tt.uncachedInterfaces {
+					// Reproduce the migration's SQL NULL without relying on slice serialization.
+					_, err = dbSession.DB.ExecContext(ctx, "UPDATE dpu_extension_service SET service_vpc_interfaces = NULL WHERE id = ?", freshService.ID)
+					require.NoError(t, err)
+				}
+				dpuExtensionServiceID = freshService.ID.String()
+			}
+
+			// Capture the requested row before mutation so failures cannot choose their own persistence assertion target.
+			var originalService *cdbm.DpuExtensionService
+			if tt.failVersionWrite || tt.workflowError != nil || tt.scheduleError != nil {
+				originalService, err = cdbm.NewDpuExtensionServiceDAO(dbSession).GetByID(ctx, nil, uuid.MustParse(dpuExtensionServiceID), nil)
+				require.NoError(t, err)
+				if tt.uncachedInterfaces {
+					require.Nil(t, originalService.ServiceVpcInterfaces)
+				}
+			}
+
+			// Supply independent accepted requirements and service-type-correct version information.
+			mockTC := &tmocks.Client{}
+			mockWorkflowRun := &tmocks.WorkflowRun{}
+			var capturedUpdateRequest *corev1.UpdateDpuExtensionServiceRequest
+			mockWorkflowRun.On("Get", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+				reply := &corev1.DpuExtensionService{
+					ServiceId: dpuExtensionServiceID, ServiceType: corev1.DpuExtensionServiceType_KUBERNETES_POD,
+					DeploymentType: corev1.DpuExtensionServiceDeploymentType_DPU_EXTENSION_SERVICE_DEPLOYMENT_TYPE_DEMAND_DRIVEN,
+					VersionCtr:     2, LatestVersionInfo: versionInfo, ActiveVersions: []string{"V1-T1761856992374052", version}, ServiceVpcInterfaces: tt.acceptedInterfaces,
+				}
+				if strings.Contains(tt.name, "DPF Helm chart") || originalService != nil {
+					reply.ServiceType = corev1.DpuExtensionServiceType_DPF_HELM_CHART
+					reply.DpuTarget = cutil.GetPtr(corev1.DpuExtensionServiceDpuTarget_DPU_EXTENSION_SERVICE_DPU_TARGET_ALL_ACTIVE)
+					reply.LatestVersionInfo = &corev1.DpuExtensionServiceVersionInfo{Version: helmVersion, Data: validDpfHelmChartData, Created: createdTime.Format(cdbm.DpuExtensionServiceTimeFormat)}
+					reply.ActiveVersions = []string{helmVersion}
+					if tt.failVersionWrite {
+						reply.LifecycleStatus = &corev1.LifecycleStatus{State: `{"state":"ready"}`}
+					}
+				}
+				*args.Get(1).(**corev1.DpuExtensionService) = reply
+			}).Return(tt.workflowError)
+			mockWorkflowRun.On("GetID").Return("test-workflow-id")
+			mockWorkflowRun.On("GetRunID").Return("timed-out-run")
+			mockTC.On("ExecuteWorkflow", mock.Anything, mock.Anything, "UpdateDpuExtensionService", mock.Anything).Run(func(args mock.Arguments) {
+				capturedUpdateRequest = args.Get(3).(*corev1.UpdateDpuExtensionServiceRequest)
+				options := args.Get(1).(temporalClient.StartWorkflowOptions)
+				assert.Equal(t, "dpu-extension-service-update-"+dpuExtensionServiceID, options.ID)
+				assert.True(t, options.WorkflowExecutionErrorWhenAlreadyStarted)
+			}).Return(mockWorkflowRun, tt.scheduleError)
+			replacementRunActive := true
+			mockTC.On("TerminateWorkflow", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+				// An empty run ID addresses the replacement rather than the execution this request started.
+				if args.String(2) == "" || args.String(2) == "replacement-run" {
+					replacementRunActive = false
+				}
+			}).Return(nil)
+			mockSCP := &sc.ClientPool{IDClientMap: map[string]temporalClient.Client{st1.ID.String(): mockTC}}
+
+			// Fail the selected write without cancelling rollback or the independent persistence read.
+			injectedWriteFailed := false
+			if tt.failVersionWrite {
+				dbSession.DB.AddQueryHook(tenantIPBlockQueryHook(func(ctx context.Context, event *bun.QueryEvent) context.Context {
+					if !injectedWriteFailed && event.Operation() == "UPDATE" && strings.Contains(event.Query, `"version_info"`) && strings.Contains(event.Query, dpuExtensionServiceID) {
+						injectedWriteFailed = true
+						failedContext, cancel := context.WithCancel(ctx)
+						cancel()
+						return failedContext
+					}
+					return ctx
+				}))
+			}
 
 			udesh := UpdateDpuExtensionServiceHandler{
 				dbSession: dbSession,
@@ -1120,7 +1476,7 @@ func TestUpdateDpuExtensionServiceHandler_Handle(t *testing.T) {
 
 			// Setup echo server/context
 			e := echo.New()
-			req := httptest.NewRequest(http.MethodPatch, "/", strings.NewReader(tt.reqBody))
+			req := httptest.NewRequest(http.MethodPatch, "/", bytes.NewReader(tt.reqBody))
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 
@@ -1136,7 +1492,62 @@ func TestUpdateDpuExtensionServiceHandler_Handle(t *testing.T) {
 
 			require.Equal(t, tt.expectedStatus, rec.Code)
 
-			if strings.Contains(tt.name, "carries only") {
+			if originalService != nil {
+				// Check the forwarded requirements even when the operation fails.
+				var intended model.APIDpuExtensionServiceUpdateRequest
+				require.NoError(t, json.Unmarshal(tt.reqBody, &intended))
+				require.NotNil(t, capturedUpdateRequest)
+				expectedInterfaces := &corev1.ServiceVpcInterfaceRequirements{Interfaces: intended.ServiceVpcInterfaces.ToDBModel().ToProto()}
+				if tt.uncachedInterfaces {
+					expectedInterfaces = nil
+				}
+				assert.True(t, proto.Equal(expectedInterfaces, capturedUpdateRequest.ServiceVpcInterfaces))
+			}
+
+			if tt.failVersionWrite {
+				// Reload by the requested ID to prove metadata and removal committed before the cache failed.
+				stored, getErr := cdbm.NewDpuExtensionServiceDAO(dbSession).GetByID(ctx, nil, uuid.MustParse(dpuExtensionServiceID), nil)
+				require.NoError(t, getErr)
+				require.True(t, injectedWriteFailed)
+				var apiDES model.APIDpuExtensionService
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &apiDES))
+				assert.Equal(t, dpuExtensionServiceID, apiDES.ID)
+				assert.Equal(t, "best-effort-patch", stored.Name)
+				assert.Equal(t, stored.Name, apiDES.Name)
+				assert.Equal(t, cutil.GetPtr("metadata-saved"), stored.Description)
+				assert.Equal(t, stored.Description, apiDES.Description)
+				assert.Empty(t, stored.ServiceVpcInterfaces)
+				assert.Empty(t, apiDES.ServiceVpcInterfaces)
+				// Preserve the prior version/status when their optional write fails, without losing the committed response object.
+				assert.Equal(t, originalService.Version, stored.Version)
+				assert.Equal(t, originalService.VersionInfo, stored.VersionInfo)
+				assert.Equal(t, originalService.ActiveVersions, stored.ActiveVersions)
+				assert.Equal(t, originalService.Status, stored.Status)
+				assert.Equal(t, stored.Version, apiDES.Version)
+				require.NotNil(t, apiDES.VersionInfo)
+				assert.Equal(t, stored.VersionInfo.Data, apiDES.VersionInfo.Data)
+				assert.Equal(t, stored.VersionInfo.Created, apiDES.VersionInfo.Created)
+				assert.True(t, slices.Equal(stored.ActiveVersions, apiDES.ActiveVersions))
+				assert.Equal(t, stored.Status, apiDES.Status)
+				return
+			}
+
+			if originalService != nil {
+				// Reload by the requested ID to prove the rejected operation retained all previously committed fields.
+				stored, getErr := cdbm.NewDpuExtensionServiceDAO(dbSession).GetByID(ctx, nil, uuid.MustParse(dpuExtensionServiceID), nil)
+				require.NoError(t, getErr)
+				assert.Equal(t, originalService, stored)
+			}
+			if tt.scheduleError != nil {
+				mockWorkflowRun.AssertNotCalled(t, "Get", mock.Anything, mock.Anything)
+			}
+			if tt.workflowError == context.DeadlineExceeded {
+				// A later execution must survive cleanup for the earlier timed-out run.
+				mockTC.AssertCalled(t, "TerminateWorkflow", mock.Anything, "test-workflow-id", "timed-out-run", mock.Anything)
+				assert.True(t, replacementRunActive)
+			}
+
+			if strings.Contains(tt.name, "carries only") || strings.Contains(tt.name, "rejects service VPC interfaces") {
 				assert.Nil(t, capturedUpdateRequest)
 			}
 
@@ -1144,16 +1555,50 @@ func TestUpdateDpuExtensionServiceHandler_Handle(t *testing.T) {
 				var apiDES model.APIDpuExtensionService
 				err := json.Unmarshal(rec.Body.Bytes(), &apiDES)
 				require.NoError(t, err)
+				// Read the requested row independently so a response for another service cannot satisfy persistence checks.
+				assert.Equal(t, dpuExtensionServiceID, apiDES.ID)
+				stored, getErr := cdbm.NewDpuExtensionServiceDAO(dbSession).GetByID(ctx, nil, uuid.MustParse(dpuExtensionServiceID), nil)
+				require.NoError(t, getErr)
 				if strings.Contains(tt.name, "DPF Helm chart") {
 					// Core did not report a lifecycle state, so the stored status is kept
 					assert.Equal(t, cdbm.DpuExtensionServiceStatusPending, apiDES.Status)
-					assert.Equal(t, *dpfBody.Description, *apiDES.Description)
+					// Derive expectations from the HTTP body so ignored metadata or replacement cannot pass.
+					var intended model.APIDpuExtensionServiceUpdateRequest
+					require.NoError(t, json.Unmarshal(tt.reqBody, &intended))
+					assert.Equal(t, intended.Description, apiDES.Description)
 					require.NotNil(t, capturedUpdateRequest)
-					assert.Equal(t, *dpfBody.Data, capturedUpdateRequest.Data)
+					expectedData := ""
+					if intended.Data != nil {
+						expectedData = *intended.Data
+					}
+					assert.Equal(t, expectedData, capturedUpdateRequest.Data)
+					expectedInterfaces := intended.ServiceVpcInterfaces
+					if intended.ServiceVpcInterfaces == nil {
+						// Reuse the fixture's IPv4 list without resubmitting unchanged Helm data.
+						expectedInterfaces.FromDBModel(initialInterfaces)
+					}
+					require.NotNil(t, capturedUpdateRequest.ServiceVpcInterfaces)
+					assert.True(t, proto.Equal(&corev1.ServiceVpcInterfaceRequirements{
+						Interfaces: expectedInterfaces.ToDBModel().ToProto(),
+					}, capturedUpdateRequest.ServiceVpcInterfaces), "Core request must contain the requested or stored interfaces")
+					// Check the refreshed interfaces separately from the requirements forwarded to Core.
+					if tt.expectedInterfaces != nil {
+						expectedInterfaces = tt.expectedInterfaces
+					}
+					assert.Equal(t, expectedInterfaces, apiDES.ServiceVpcInterfaces)
+
+					// Compare the raw stored requirements so an explicit clear cannot pass as nil.
+					assert.Equal(t, expectedInterfaces.ToDBModel(), stored.ServiceVpcInterfaces)
+					// Keep the explicit-clear expectation independent of the request converter.
+					if intended.ServiceVpcInterfaces != nil && len(intended.ServiceVpcInterfaces) == 0 {
+						assert.Equal(t, cdbm.ServiceVpcInterfaceRequirements{}, stored.ServiceVpcInterfaces)
+					}
 				} else if strings.Contains(tt.name, "data/credentials") {
 					assert.Equal(t, *okBody2.Name, apiDES.Name)
 					assert.Equal(t, *okBody2.Description, *apiDES.Description)
 					require.NotNil(t, capturedUpdateRequest)
+					require.NotNil(t, capturedUpdateRequest.ServiceVpcInterfaces)
+					assert.Empty(t, capturedUpdateRequest.ServiceVpcInterfaces.Interfaces)
 					require.NotNil(t, capturedUpdateRequest.ServiceName)
 					assert.Equal(t, *okBody2.Name, *capturedUpdateRequest.ServiceName)
 					assert.Equal(t, *okBody2.Data, capturedUpdateRequest.Data)
@@ -1171,16 +1616,209 @@ func TestUpdateDpuExtensionServiceHandler_Handle(t *testing.T) {
 					assert.NotNil(t, capturedUpdateRequest.ServiceName)
 					assert.Equal(t, *okBody.Name, *capturedUpdateRequest.ServiceName)
 				}
-				assert.Equal(t, version, *apiDES.Version)
+				// Match the accepted version fields to both the response and an independent read when their refresh succeeds.
+				expectedVersion := version
+				expectedActiveVersions := []string{"V1-T1761856992374052", version}
+				if strings.Contains(tt.name, "DPF Helm chart") {
+					expectedVersion = helmVersion
+					expectedActiveVersions = []string{helmVersion}
+					assert.Nil(t, apiDES.VersionInfo.Observability)
+				} else {
+					require.NotNil(t, apiDES.VersionInfo.Observability)
+					require.Len(t, apiDES.VersionInfo.Observability.Configs, 1)
+					require.NotNil(t, apiDES.VersionInfo.Observability.Configs[0].Logging)
+					assert.Equal(t, "/var/log/service.log", apiDES.VersionInfo.Observability.Configs[0].Logging.Path)
+				}
+				assert.Equal(t, expectedVersion, *apiDES.Version)
 				assert.Equal(t, createdTime, apiDES.VersionInfo.Created)
-				assert.Equal(t, []string{version}, apiDES.ActiveVersions)
-				require.NotNil(t, apiDES.VersionInfo.Observability)
-				require.Greater(t, len(apiDES.VersionInfo.Observability.Configs), 0, "expected at least one API observability config")
-				require.NotNil(t, apiDES.VersionInfo.Observability.Configs[0].Logging, "expected first API observability config to be logging")
-				assert.Equal(t, "/var/log/service.log", apiDES.VersionInfo.Observability.Configs[0].Logging.Path)
+				assert.Equal(t, expectedActiveVersions, apiDES.ActiveVersions)
+				assert.Equal(t, apiDES.Version, stored.Version)
+				assert.Equal(t, apiDES.ActiveVersions, stored.ActiveVersions)
+				assert.Equal(t, apiDES.Status, stored.Status)
+				assert.Equal(t, apiDES.VersionInfo.Data, stored.VersionInfo.Data)
+
 			}
 		})
 	}
+	// Reject competing PATCHes before commit, and preserve a newer result when an older version refresh resumes after commit.
+	for _, tc := range []struct {
+		name             string
+		pauseAfterCommit bool
+	}{
+		// Keep the Site call active to prove a second REST request cannot join its execution.
+		{name: "active workflow rejects a competing update"},
+		// A committed PATCH releases its lock, so a later reply must survive an older delayed version refresh.
+		{name: "delayed version refresh preserves a newer committed update", pauseAfterCommit: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Start from a Helm definition without a service network so Ready updates can change data.
+			service := common.TestBuildDpuExtensionService(t, dbSession, "serialized-"+uuid.NewString(), model.DpuExtensionServiceTypeDpfHelmChart, tn1, st1, helmVersion, cdbm.DpuExtensionServiceStatusPending, tnu1)
+			_, err := cdbm.NewDpuExtensionServiceDAO(dbSession).Update(ctx, nil, cdbm.DpuExtensionServiceUpdateInput{
+				DpuExtensionServiceID: service.ID, ServiceVpcInterfaces: cutil.GetPtr(cdbm.ServiceVpcInterfaceRequirements{}),
+				VersionInfo: &cdbm.DpuExtensionServiceVersionInfo{Version: helmVersion, Data: validDpfHelmChartData, Created: service.Created},
+			})
+			require.NoError(t, err)
+			registeredService, err := cdbm.NewDpuExtensionServiceDAO(dbSession).GetByID(ctx, nil, service.ID, nil)
+			require.NoError(t, err)
+			firstChartVersion := "1.2.4"
+			firstData := strings.Replace(validDpfHelmChartData, `"chartVersion":"1.2.3"`, fmt.Sprintf(`"chartVersion":%q`, firstChartVersion), 1)
+			retryData := strings.Replace(validDpfHelmChartData, `"chartVersion":"1.2.3"`, `"chartVersion":"1.2.5"`, 1)
+			// Omit name and description to exercise updates containing only versioned fields.
+			firstBody := fmt.Sprintf(`{"data":%q,"serviceVpcInterfaces":[]}`, firstData)
+			retryBody := fmt.Sprintf(`{"data":%q,"serviceVpcInterfaces":[]}`, retryData)
+			if !tc.pauseAfterCommit {
+				// Exercise PATCH serialization even when neither request writes local fields before calling Core.
+				firstBody = fmt.Sprintf(`{"data":%q}`, firstData)
+				retryBody = fmt.Sprintf(`{"data":%q}`, retryData)
+			}
+			firstReply := &corev1.DpuExtensionService{
+				ServiceId: service.ID.String(), ServiceType: corev1.DpuExtensionServiceType_DPF_HELM_CHART,
+				DeploymentType: corev1.DpuExtensionServiceDeploymentType_DPU_EXTENSION_SERVICE_DEPLOYMENT_TYPE_DEMAND_DRIVEN,
+				DpuTarget:      cutil.GetPtr(corev1.DpuExtensionServiceDpuTarget_DPU_EXTENSION_SERVICE_DPU_TARGET_ALL_ACTIVE),
+				VersionCtr:     2, LatestVersionInfo: &corev1.DpuExtensionServiceVersionInfo{Version: helmVersion, Data: firstData, Created: createdTime.Format(cdbm.DpuExtensionServiceTimeFormat)},
+				ActiveVersions: []string{helmVersion}, LifecycleStatus: &corev1.LifecycleStatus{State: `{"state":"ready"}`},
+			}
+			retryReply := &corev1.DpuExtensionService{
+				ServiceId: service.ID.String(), ServiceType: firstReply.ServiceType, DeploymentType: firstReply.DeploymentType, DpuTarget: firstReply.DpuTarget,
+				VersionCtr: 3, LatestVersionInfo: &corev1.DpuExtensionServiceVersionInfo{Version: helmVersion, Data: retryData, Created: createdTime.Format(cdbm.DpuExtensionServiceTimeFormat)},
+				ActiveVersions: []string{helmVersion}, LifecycleStatus: &corev1.LifecycleStatus{State: `{"state":"ready"}`},
+			}
+
+			// Pause the active workflow or optional refresh and release it even if an assertion fails.
+			paused := make(chan struct{})
+			resume := make(chan struct{})
+			finished := make(chan struct{})
+			var pauseOnce, releaseOnce sync.Once
+			t.Cleanup(func() {
+				// Join the request before later tests reset or close its database session.
+				releaseOnce.Do(func() { close(resume) })
+				select {
+				case <-finished:
+				case <-time.After(10 * time.Second):
+					t.Error("first update did not finish during cleanup")
+				}
+			})
+			client := &tmocks.Client{}
+			firstRun := &tmocks.WorkflowRun{}
+			firstRun.On("GetID").Return("serialized-workflow")
+			firstRun.On("Get", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+				if !tc.pauseAfterCommit {
+					pauseOnce.Do(func() { close(paused); <-resume })
+				}
+				*args.Get(1).(**corev1.DpuExtensionService) = firstReply
+			}).Return(nil)
+			retryRun := &tmocks.WorkflowRun{}
+			retryRun.On("GetID").Return("retried-workflow")
+			retryRun.On("Get", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+				*args.Get(1).(**corev1.DpuExtensionService) = retryReply
+			}).Return(nil)
+			var forwarded []*corev1.UpdateDpuExtensionServiceRequest
+			client.On("ExecuteWorkflow", mock.Anything, mock.Anything, "UpdateDpuExtensionService", mock.Anything).Run(func(args mock.Arguments) {
+				forwarded = append(forwarded, args.Get(3).(*corev1.UpdateDpuExtensionServiceRequest))
+				assert.Equal(t, "dpu-extension-service-update-"+service.ID.String(), args.Get(1).(temporalClient.StartWorkflowOptions).ID)
+				assert.True(t, args.Get(1).(temporalClient.StartWorkflowOptions).WorkflowExecutionErrorWhenAlreadyStarted)
+			}).Return(firstRun, nil).Once()
+			client.On("ExecuteWorkflow", mock.Anything, mock.Anything, "UpdateDpuExtensionService", mock.Anything).Run(func(args mock.Arguments) {
+				forwarded = append(forwarded, args.Get(3).(*corev1.UpdateDpuExtensionServiceRequest))
+				assert.Equal(t, "dpu-extension-service-update-"+service.ID.String(), args.Get(1).(temporalClient.StartWorkflowOptions).ID)
+				assert.True(t, args.Get(1).(temporalClient.StartWorkflowOptions).WorkflowExecutionErrorWhenAlreadyStarted)
+			}).Return(retryRun, nil).Once()
+			pool := &sc.ClientPool{IDClientMap: map[string]temporalClient.Client{st1.ID.String(): client}}
+			handler := UpdateDpuExtensionServiceHandler{dbSession: dbSession, tc: client, scp: pool, cfg: cfg}
+			if tc.pauseAfterCommit {
+				dbSession.DB.AddQueryHook(tenantIPBlockQueryHook(func(ctx context.Context, event *bun.QueryEvent) context.Context {
+					// Only pause the first Core reply so the competing request can finish while its refresh waits.
+					if event.Operation() == "UPDATE" && strings.Contains(event.Query, `"version_info"`) && strings.Contains(event.Query, service.ID.String()) && strings.Contains(event.Query, firstChartVersion) {
+						pauseOnce.Do(func() { close(paused); <-resume })
+					}
+					return ctx
+				}))
+			}
+
+			// Run the first update until its selected pause, keeping HTTP response objects private to that request.
+			request := httptest.NewRequest(http.MethodPatch, "/", strings.NewReader(firstBody))
+			request.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+			firstResponse := httptest.NewRecorder()
+			firstContext := echo.New().NewContext(request, firstResponse)
+			firstContext.SetParamNames("orgName", "id")
+			firstContext.SetParamValues(tnOrg, service.ID.String())
+			firstContext.Set("user", tnu1)
+			completed := make(chan error, 1)
+			go func() {
+				defer close(finished)
+				completed <- handler.Handle(firstContext)
+			}()
+			select {
+			case <-paused:
+			case <-time.After(10 * time.Second):
+				t.Fatal("first update did not reach the selected pause")
+			}
+
+			// Bound row-lock waits so unexpected blocking cannot strand either concurrency schedule.
+			competing := invokeExpectedInventoryMutationHandler(t, tnu1, tnOrg, http.MethodPatch, "/", retryBody, service.ID.String(), func(c echo.Context) error {
+				requestContext, cancel := context.WithTimeout(c.Request().Context(), 5*time.Second)
+				defer cancel()
+				c.SetRequest(c.Request().WithContext(requestContext))
+				return handler.Handle(c)
+			})
+			if tc.pauseAfterCommit {
+				// Complete the later definition before allowing the older cached version fields to reach SQL.
+				require.Equal(t, http.StatusOK, competing.Code, competing.Body.String())
+				client.AssertNumberOfCalls(t, "ExecuteWorkflow", 2)
+				newer, getErr := cdbm.NewDpuExtensionServiceDAO(dbSession).GetByID(ctx, nil, service.ID, nil)
+				require.NoError(t, getErr)
+				assert.Equal(t, retryData, newer.VersionInfo.Data)
+			} else {
+				// The first transaction still owns the PATCH lock despite having no local fields to write.
+				require.Equal(t, http.StatusConflict, competing.Code, competing.Body.String())
+				client.AssertNumberOfCalls(t, "ExecuteWorkflow", 1)
+				beforeCommit, getErr := cdbm.NewDpuExtensionServiceDAO(dbSession).GetByID(ctx, nil, service.ID, nil)
+				require.NoError(t, getErr)
+				assert.Empty(t, beforeCommit.ServiceVpcInterfaces)
+				assert.Equal(t, registeredService.Updated, beforeCommit.Updated)
+			}
+
+			// Release the first request and require success even when its optional refresh was superseded.
+			releaseOnce.Do(func() { close(resume) })
+			select {
+			case err := <-completed:
+				require.NoError(t, err)
+			case <-time.After(10 * time.Second):
+				t.Fatal("first update did not complete after release")
+			}
+			require.Equal(t, http.StatusOK, firstResponse.Code, firstResponse.Body.String())
+			if !tc.pauseAfterCommit {
+				// Retry the rejected request only after the first accepted definition is committed and refreshed.
+				firstAccepted, getErr := cdbm.NewDpuExtensionServiceDAO(dbSession).GetByID(ctx, nil, service.ID, nil)
+				require.NoError(t, getErr)
+				assert.Equal(t, firstData, firstAccepted.VersionInfo.Data)
+				assert.Empty(t, firstAccepted.ServiceVpcInterfaces)
+				retried := invokeExpectedInventoryMutationHandler(t, tnu1, tnOrg, http.MethodPatch, "/", retryBody, service.ID.String(), handler.Handle)
+				require.Equal(t, http.StatusOK, retried.Code, retried.Body.String())
+			}
+
+			// Both omitted and explicit empty requirements must reach Core as a present empty list.
+			require.Len(t, forwarded, 2)
+			for _, request := range forwarded {
+				require.NotNil(t, request.ServiceVpcInterfaces)
+				assert.Empty(t, request.ServiceVpcInterfaces.Interfaces)
+			}
+			assert.Nil(t, forwarded[0].ServiceName)
+			assert.Nil(t, forwarded[0].Description)
+			assert.Nil(t, forwarded[1].ServiceName)
+			assert.Nil(t, forwarded[1].Description)
+			assert.Equal(t, retryData, forwarded[1].Data)
+			// The later definition must remain stored after both HTTP requests finish.
+			stored, err := cdbm.NewDpuExtensionServiceDAO(dbSession).GetByID(ctx, nil, service.ID, nil)
+			require.NoError(t, err)
+			assert.Equal(t, retryData, stored.VersionInfo.Data)
+			assert.Empty(t, stored.ServiceVpcInterfaces)
+			assert.Equal(t, service.Description, stored.Description)
+			assert.Equal(t, cdbm.DpuExtensionServiceStatusReady, stored.Status)
+			client.AssertNumberOfCalls(t, "ExecuteWorkflow", 2)
+		})
+	}
+
 }
 
 // TestDeleteDpuExtensionServiceHandler_Handle tests the Delete DPU Extension Service handler
@@ -1236,20 +1874,6 @@ func TestDeleteDpuExtensionServiceHandler_Handle(t *testing.T) {
 	// OTEL Spanner configuration
 	ctx = common.TestCommonTraceProviderSetup(t, ctx)
 
-	// Mock Temporal client
-	mockTC := &tmocks.Client{}
-	mockWorkflowRun := &tmocks.WorkflowRun{}
-	mockWorkflowRun.On("Get", mock.Anything, mock.Anything).Return(nil)
-	mockWorkflowRun.On("GetID").Return("test-workflow-id")
-	mockTC.On("ExecuteWorkflow", mock.Anything, mock.Anything, "DeleteDpuExtensionService", mock.Anything).Return(mockWorkflowRun, nil)
-
-	// Mock Site Client Pool
-	mockSCP := &sc.ClientPool{
-		IDClientMap: map[string]temporalClient.Client{
-			st1.ID.String(): mockTC,
-		},
-	}
-
 	tests := []struct {
 		name                  string
 		reqOrgName            string
@@ -1257,6 +1881,10 @@ func TestDeleteDpuExtensionServiceHandler_Handle(t *testing.T) {
 		user                  *cdbm.User
 		expectedErr           bool
 		expectedStatus        int
+		serviceType           string
+		siteDelete            bool
+		workflowErr           error
+		retry                 bool
 	}{
 		{
 			name:                  "error when user not found in request context",
@@ -1298,6 +1926,27 @@ func TestDeleteDpuExtensionServiceHandler_Handle(t *testing.T) {
 			expectedErr:           true,
 			expectedStatus:        http.StatusBadRequest,
 		},
+
+		{
+			name:           "failed Pod deletion rolls back the deleted row",
+			siteDelete:     true,
+			serviceType:    model.DpuExtensionServiceTypeKubernetesPod,
+			workflowErr:    temporal.NewNonRetryableApplicationError("service still exists", swe.ErrTypeNICoObjectNotFound, nil),
+			expectedStatus: http.StatusNotFound,
+		},
+		{
+			name:           "failed DPF deletion rolls back Deleting",
+			siteDelete:     true,
+			workflowErr:    temporal.NewNonRetryableApplicationError("service still exists", swe.ErrTypeNICoObjectNotFound, nil),
+			expectedStatus: http.StatusNotFound,
+		},
+		{
+			name:           "failed workflow rolls back and retry commits Deleting",
+			siteDelete:     true,
+			workflowErr:    temporal.NewNonRetryableApplicationError("unavailable", swe.ErrTypeNICoUnavailable, nil),
+			retry:          true,
+			expectedStatus: http.StatusServiceUnavailable,
+		},
 		{
 			name:                  "success deleting DPU Extension Service",
 			reqOrgName:            tnOrg,
@@ -1318,6 +1967,26 @@ func TestDeleteDpuExtensionServiceHandler_Handle(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+
+			if tt.siteDelete {
+				serviceType := tt.serviceType
+				if serviceType == "" {
+					serviceType = model.DpuExtensionServiceTypeDpfHelmChart
+				}
+				service := common.TestBuildDpuExtensionService(t, dbSession, "delete-regression-"+uuid.NewString(), serviceType, tn1, st1, "V1-T1761856992374052", cdbm.DpuExtensionServiceStatusReady, tnu1)
+				tt.dpuExtensionServiceID = service.ID.String()
+				tt.reqOrgName, tt.user = tnOrg, tnu1
+				tt.expectedErr = tt.expectedStatus != http.StatusAccepted && tt.expectedStatus != http.StatusNoContent
+			}
+			mockTC := &tmocks.Client{}
+			mockWorkflowRun := &tmocks.WorkflowRun{}
+			mockWorkflowRun.On("GetID").Return("test-workflow-id")
+			mockWorkflowRun.On("Get", mock.Anything, mock.Anything).Return(tt.workflowErr).Once()
+			if tt.retry {
+				mockWorkflowRun.On("Get", mock.Anything, mock.Anything).Return(nil).Once()
+			}
+			mockTC.On("ExecuteWorkflow", mock.Anything, mock.Anything, "DeleteDpuExtensionService", mock.Anything).Return(mockWorkflowRun, nil)
+			mockSCP := &sc.ClientPool{IDClientMap: map[string]temporalClient.Client{st1.ID.String(): mockTC}}
 			ddesh := DeleteDpuExtensionServiceHandler{
 				dbSession: dbSession,
 				tc:        mockTC,
@@ -1342,6 +2011,27 @@ func TestDeleteDpuExtensionServiceHandler_Handle(t *testing.T) {
 			require.NoError(t, err)
 
 			require.Equal(t, tt.expectedStatus, rec.Code)
+			if tt.expectedErr && !tt.siteDelete {
+				mockTC.AssertNotCalled(t, "ExecuteWorkflow", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+			}
+			if tt.siteDelete && tt.expectedErr {
+				stored, getErr := cdbm.NewDpuExtensionServiceDAO(dbSession).GetByID(ctx, nil, uuid.MustParse(tt.dpuExtensionServiceID), nil)
+				require.NoError(t, getErr)
+				assert.Equal(t, cdbm.DpuExtensionServiceStatusReady, stored.Status, "failed workflow must roll back Deleting")
+			}
+			if tt.retry {
+				retryRec := httptest.NewRecorder()
+				retryContext := e.NewContext(req.Clone(ctx), retryRec)
+				retryContext.SetParamNames("orgName", "id")
+				retryContext.SetParamValues(tt.reqOrgName, tt.dpuExtensionServiceID)
+				retryContext.Set("user", tt.user)
+				require.NoError(t, ddesh.Handle(retryContext))
+				require.Equal(t, http.StatusAccepted, retryRec.Code)
+				stored, getErr := cdbm.NewDpuExtensionServiceDAO(dbSession).GetByID(ctx, nil, uuid.MustParse(tt.dpuExtensionServiceID), nil)
+				require.NoError(t, getErr)
+				assert.Equal(t, cdbm.DpuExtensionServiceStatusDeleting, stored.Status)
+				mockTC.AssertNumberOfCalls(t, "ExecuteWorkflow", 2)
+			}
 
 			if !tt.expectedErr && rec.Code == http.StatusNoContent {
 				// Verify the service status is updated to Deleting
@@ -1350,7 +2040,7 @@ func TestDeleteDpuExtensionServiceHandler_Handle(t *testing.T) {
 				require.Error(t, err)
 				assert.ErrorIs(t, err, cdb.ErrDoesNotExist)
 			}
-			if !tt.expectedErr && rec.Code == http.StatusAccepted {
+			if rec.Code == http.StatusAccepted {
 				assertDeletionAcceptedResponse(t, rec.Body.Bytes())
 				desDAO := cdbm.NewDpuExtensionServiceDAO(dbSession)
 				stored, getErr := desDAO.GetByID(context.Background(), nil, uuid.MustParse(tt.dpuExtensionServiceID), nil)
@@ -1678,6 +2368,7 @@ func TestDeleteDpuExtensionServiceVersionHandler_Handle(t *testing.T) {
 		expectedStatus        int
 		expectedVersion       *string
 		expectServiceDeletion bool
+		coreMissing           bool
 	}{
 		{
 			name:                  "error when user not found in request context",
@@ -1733,6 +2424,7 @@ func TestDeleteDpuExtensionServiceVersionHandler_Handle(t *testing.T) {
 			expectedErr:           true,
 			expectedStatus:        http.StatusBadRequest,
 		},
+		{name: "missing Core version remains an error and retains logical version", reqOrgName: tnOrg, dpuExtensionServiceID: des1.ID, versionID: *des1.Version, user: tnu1, expectedErr: true, expectedStatus: http.StatusNotFound, coreMissing: true},
 		{
 			name:                  "success deleting DPU Extension Service version",
 			reqOrgName:            tnOrg,
@@ -1767,10 +2459,21 @@ func TestDeleteDpuExtensionServiceVersionHandler_Handle(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			casePool := mockSCP
+			if tt.coreMissing {
+				client := &tmocks.Client{}
+				run := &tmocks.WorkflowRun{}
+				run.On("GetID").Return("test-workflow-id")
+				run.On("Get", mock.Anything, mock.Anything).Return(temporal.NewNonRetryableApplicationError("version absent", swe.ErrTypeNICoObjectNotFound, nil))
+				client.On("ExecuteWorkflow", mock.Anything, mock.Anything, "DeleteDpuExtensionService", mock.MatchedBy(func(request *corev1.DeleteDpuExtensionServiceRequest) bool {
+					return request.ServiceId == tt.dpuExtensionServiceID.String() && len(request.Versions) == 1 && request.Versions[0] == tt.versionID
+				})).Return(run, nil)
+				casePool = &sc.ClientPool{IDClientMap: map[string]temporalClient.Client{st1.ID.String(): client}}
+			}
 			ddesvh := DeleteDpuExtensionServiceVersionHandler{
 				dbSession: dbSession,
 				tc:        mockTC,
-				scp:       mockSCP,
+				scp:       casePool,
 				cfg:       cfg,
 			}
 
@@ -1791,6 +2494,12 @@ func TestDeleteDpuExtensionServiceVersionHandler_Handle(t *testing.T) {
 			require.NoError(t, err)
 
 			require.Equal(t, tt.expectedStatus, rec.Code)
+			if tt.coreMissing {
+				stored, getErr := cdbm.NewDpuExtensionServiceDAO(dbSession).GetByID(ctx, nil, tt.dpuExtensionServiceID, nil)
+				require.NoError(t, getErr)
+				assert.Equal(t, cdbm.DpuExtensionServiceStatusReady, stored.Status)
+				assert.Contains(t, stored.ActiveVersions, tt.versionID)
+			}
 
 			if rec.Code != http.StatusNoContent {
 				return

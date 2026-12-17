@@ -27,23 +27,23 @@ type EndpointExplorationReport struct {
 	// Type of the explored endpoint.
 	EndpointType string `json:"endpointType"`
 	// Last exploration error serialized as JSON, when present.
-	LastExplorationError NullableString `json:"lastExplorationError,omitempty"`
+	LastExplorationError NullableString `json:"lastExplorationError"`
 	// Machine ID derived for the endpoint when available.
-	MachineId NullableString `json:"machineId,omitempty"`
+	MachineId NullableString `json:"machineId"`
 	// Go duration string for the last exploration latency (for example `1.5s`).
-	LastExplorationLatency NullableString `json:"lastExplorationLatency,omitempty"`
+	LastExplorationLatency NullableString `json:"lastExplorationLatency"`
 	// Vendor reported by Redfish.
-	Vendor             NullableString              `json:"vendor,omitempty"`
-	Managers           []ExploredManager           `json:"managers,omitempty"`
-	Systems            []ExploredComputerSystem    `json:"systems,omitempty"`
-	Chassis            []ExploredChassis           `json:"chassis,omitempty"`
-	Service            []ExploredService           `json:"service,omitempty"`
-	MachineSetupStatus *ExploredMachineSetupStatus `json:"machineSetupStatus,omitempty"`
-	SecureBootStatus   *ExploredSecureBootStatus   `json:"secureBootStatus,omitempty"`
-	LockdownStatus     *ExploredLockdownStatus     `json:"lockdownStatus,omitempty"`
+	Vendor             NullableString                     `json:"vendor"`
+	Managers           []ExploredManager                  `json:"managers"`
+	Systems            []ExploredComputerSystem           `json:"systems"`
+	Chassis            []ExploredChassis                  `json:"chassis"`
+	Service            []ExploredService                  `json:"service"`
+	MachineSetupStatus NullableExploredMachineSetupStatus `json:"machineSetupStatus"`
+	SecureBootStatus   NullableExploredSecureBootStatus   `json:"secureBootStatus"`
+	LockdownStatus     NullableExploredLockdownStatus     `json:"lockdownStatus"`
 	// Parsed firmware component versions keyed by component name.
-	FirmwareVersions           map[string]string    `json:"firmwareVersions,omitempty"`
-	LastExplorationErrorSchema *OperatorErrorSchema `json:"lastExplorationErrorSchema,omitempty"`
+	FirmwareVersions           map[string]string           `json:"firmwareVersions"`
+	LastExplorationErrorSchema NullableOperatorErrorSchema `json:"lastExplorationErrorSchema"`
 }
 
 type _EndpointExplorationReport EndpointExplorationReport
@@ -52,9 +52,22 @@ type _EndpointExplorationReport EndpointExplorationReport
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewEndpointExplorationReport(endpointType string) *EndpointExplorationReport {
+func NewEndpointExplorationReport(endpointType string, lastExplorationError NullableString, machineId NullableString, lastExplorationLatency NullableString, vendor NullableString, managers []ExploredManager, systems []ExploredComputerSystem, chassis []ExploredChassis, service []ExploredService, machineSetupStatus NullableExploredMachineSetupStatus, secureBootStatus NullableExploredSecureBootStatus, lockdownStatus NullableExploredLockdownStatus, firmwareVersions map[string]string, lastExplorationErrorSchema NullableOperatorErrorSchema) *EndpointExplorationReport {
 	this := EndpointExplorationReport{}
 	this.EndpointType = endpointType
+	this.LastExplorationError = lastExplorationError
+	this.MachineId = machineId
+	this.LastExplorationLatency = lastExplorationLatency
+	this.Vendor = vendor
+	this.Managers = managers
+	this.Systems = systems
+	this.Chassis = chassis
+	this.Service = service
+	this.MachineSetupStatus = machineSetupStatus
+	this.SecureBootStatus = secureBootStatus
+	this.LockdownStatus = lockdownStatus
+	this.FirmwareVersions = firmwareVersions
+	this.LastExplorationErrorSchema = lastExplorationErrorSchema
 	return &this
 }
 
@@ -90,16 +103,18 @@ func (o *EndpointExplorationReport) SetEndpointType(v string) {
 	o.EndpointType = v
 }
 
-// GetLastExplorationError returns the LastExplorationError field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetLastExplorationError returns the LastExplorationError field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *EndpointExplorationReport) GetLastExplorationError() string {
-	if o == nil || IsNil(o.LastExplorationError.Get()) {
+	if o == nil || o.LastExplorationError.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.LastExplorationError.Get()
 }
 
-// GetLastExplorationErrorOk returns a tuple with the LastExplorationError field value if set, nil otherwise
+// GetLastExplorationErrorOk returns a tuple with the LastExplorationError field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *EndpointExplorationReport) GetLastExplorationErrorOk() (*string, bool) {
@@ -109,40 +124,23 @@ func (o *EndpointExplorationReport) GetLastExplorationErrorOk() (*string, bool) 
 	return o.LastExplorationError.Get(), o.LastExplorationError.IsSet()
 }
 
-// HasLastExplorationError returns a boolean if a field has been set.
-func (o *EndpointExplorationReport) HasLastExplorationError() bool {
-	if o != nil && o.LastExplorationError.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetLastExplorationError gets a reference to the given NullableString and assigns it to the LastExplorationError field.
+// SetLastExplorationError sets field value
 func (o *EndpointExplorationReport) SetLastExplorationError(v string) {
 	o.LastExplorationError.Set(&v)
 }
 
-// SetLastExplorationErrorNil sets the value for LastExplorationError to be an explicit nil
-func (o *EndpointExplorationReport) SetLastExplorationErrorNil() {
-	o.LastExplorationError.Set(nil)
-}
-
-// UnsetLastExplorationError ensures that no value is present for LastExplorationError, not even an explicit nil
-func (o *EndpointExplorationReport) UnsetLastExplorationError() {
-	o.LastExplorationError.Unset()
-}
-
-// GetMachineId returns the MachineId field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetMachineId returns the MachineId field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *EndpointExplorationReport) GetMachineId() string {
-	if o == nil || IsNil(o.MachineId.Get()) {
+	if o == nil || o.MachineId.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.MachineId.Get()
 }
 
-// GetMachineIdOk returns a tuple with the MachineId field value if set, nil otherwise
+// GetMachineIdOk returns a tuple with the MachineId field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *EndpointExplorationReport) GetMachineIdOk() (*string, bool) {
@@ -152,40 +150,23 @@ func (o *EndpointExplorationReport) GetMachineIdOk() (*string, bool) {
 	return o.MachineId.Get(), o.MachineId.IsSet()
 }
 
-// HasMachineId returns a boolean if a field has been set.
-func (o *EndpointExplorationReport) HasMachineId() bool {
-	if o != nil && o.MachineId.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetMachineId gets a reference to the given NullableString and assigns it to the MachineId field.
+// SetMachineId sets field value
 func (o *EndpointExplorationReport) SetMachineId(v string) {
 	o.MachineId.Set(&v)
 }
 
-// SetMachineIdNil sets the value for MachineId to be an explicit nil
-func (o *EndpointExplorationReport) SetMachineIdNil() {
-	o.MachineId.Set(nil)
-}
-
-// UnsetMachineId ensures that no value is present for MachineId, not even an explicit nil
-func (o *EndpointExplorationReport) UnsetMachineId() {
-	o.MachineId.Unset()
-}
-
-// GetLastExplorationLatency returns the LastExplorationLatency field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetLastExplorationLatency returns the LastExplorationLatency field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *EndpointExplorationReport) GetLastExplorationLatency() string {
-	if o == nil || IsNil(o.LastExplorationLatency.Get()) {
+	if o == nil || o.LastExplorationLatency.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.LastExplorationLatency.Get()
 }
 
-// GetLastExplorationLatencyOk returns a tuple with the LastExplorationLatency field value if set, nil otherwise
+// GetLastExplorationLatencyOk returns a tuple with the LastExplorationLatency field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *EndpointExplorationReport) GetLastExplorationLatencyOk() (*string, bool) {
@@ -195,40 +176,23 @@ func (o *EndpointExplorationReport) GetLastExplorationLatencyOk() (*string, bool
 	return o.LastExplorationLatency.Get(), o.LastExplorationLatency.IsSet()
 }
 
-// HasLastExplorationLatency returns a boolean if a field has been set.
-func (o *EndpointExplorationReport) HasLastExplorationLatency() bool {
-	if o != nil && o.LastExplorationLatency.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetLastExplorationLatency gets a reference to the given NullableString and assigns it to the LastExplorationLatency field.
+// SetLastExplorationLatency sets field value
 func (o *EndpointExplorationReport) SetLastExplorationLatency(v string) {
 	o.LastExplorationLatency.Set(&v)
 }
 
-// SetLastExplorationLatencyNil sets the value for LastExplorationLatency to be an explicit nil
-func (o *EndpointExplorationReport) SetLastExplorationLatencyNil() {
-	o.LastExplorationLatency.Set(nil)
-}
-
-// UnsetLastExplorationLatency ensures that no value is present for LastExplorationLatency, not even an explicit nil
-func (o *EndpointExplorationReport) UnsetLastExplorationLatency() {
-	o.LastExplorationLatency.Unset()
-}
-
-// GetVendor returns the Vendor field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetVendor returns the Vendor field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *EndpointExplorationReport) GetVendor() string {
-	if o == nil || IsNil(o.Vendor.Get()) {
+	if o == nil || o.Vendor.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Vendor.Get()
 }
 
-// GetVendorOk returns a tuple with the Vendor field value if set, nil otherwise
+// GetVendorOk returns a tuple with the Vendor field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *EndpointExplorationReport) GetVendorOk() (*string, bool) {
@@ -238,41 +202,24 @@ func (o *EndpointExplorationReport) GetVendorOk() (*string, bool) {
 	return o.Vendor.Get(), o.Vendor.IsSet()
 }
 
-// HasVendor returns a boolean if a field has been set.
-func (o *EndpointExplorationReport) HasVendor() bool {
-	if o != nil && o.Vendor.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetVendor gets a reference to the given NullableString and assigns it to the Vendor field.
+// SetVendor sets field value
 func (o *EndpointExplorationReport) SetVendor(v string) {
 	o.Vendor.Set(&v)
 }
 
-// SetVendorNil sets the value for Vendor to be an explicit nil
-func (o *EndpointExplorationReport) SetVendorNil() {
-	o.Vendor.Set(nil)
-}
-
-// UnsetVendor ensures that no value is present for Vendor, not even an explicit nil
-func (o *EndpointExplorationReport) UnsetVendor() {
-	o.Vendor.Unset()
-}
-
-// GetManagers returns the Managers field value if set, zero value otherwise.
+// GetManagers returns the Managers field value
+// If the value is explicit nil, the zero value for []ExploredManager will be returned
 func (o *EndpointExplorationReport) GetManagers() []ExploredManager {
-	if o == nil || IsNil(o.Managers) {
+	if o == nil {
 		var ret []ExploredManager
 		return ret
 	}
+
 	return o.Managers
 }
 
-// GetManagersOk returns a tuple with the Managers field value if set, nil otherwise
-// and a boolean to check if the value has been set.
+// GetManagersOk returns a tuple with the Managers field value
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *EndpointExplorationReport) GetManagersOk() ([]ExploredManager, bool) {
 	if o == nil || IsNil(o.Managers) {
 		return nil, false
@@ -280,31 +227,24 @@ func (o *EndpointExplorationReport) GetManagersOk() ([]ExploredManager, bool) {
 	return o.Managers, true
 }
 
-// HasManagers returns a boolean if a field has been set.
-func (o *EndpointExplorationReport) HasManagers() bool {
-	if o != nil && !IsNil(o.Managers) {
-		return true
-	}
-
-	return false
-}
-
-// SetManagers gets a reference to the given []ExploredManager and assigns it to the Managers field.
+// SetManagers sets field value
 func (o *EndpointExplorationReport) SetManagers(v []ExploredManager) {
 	o.Managers = v
 }
 
-// GetSystems returns the Systems field value if set, zero value otherwise.
+// GetSystems returns the Systems field value
+// If the value is explicit nil, the zero value for []ExploredComputerSystem will be returned
 func (o *EndpointExplorationReport) GetSystems() []ExploredComputerSystem {
-	if o == nil || IsNil(o.Systems) {
+	if o == nil {
 		var ret []ExploredComputerSystem
 		return ret
 	}
+
 	return o.Systems
 }
 
-// GetSystemsOk returns a tuple with the Systems field value if set, nil otherwise
-// and a boolean to check if the value has been set.
+// GetSystemsOk returns a tuple with the Systems field value
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *EndpointExplorationReport) GetSystemsOk() ([]ExploredComputerSystem, bool) {
 	if o == nil || IsNil(o.Systems) {
 		return nil, false
@@ -312,31 +252,24 @@ func (o *EndpointExplorationReport) GetSystemsOk() ([]ExploredComputerSystem, bo
 	return o.Systems, true
 }
 
-// HasSystems returns a boolean if a field has been set.
-func (o *EndpointExplorationReport) HasSystems() bool {
-	if o != nil && !IsNil(o.Systems) {
-		return true
-	}
-
-	return false
-}
-
-// SetSystems gets a reference to the given []ExploredComputerSystem and assigns it to the Systems field.
+// SetSystems sets field value
 func (o *EndpointExplorationReport) SetSystems(v []ExploredComputerSystem) {
 	o.Systems = v
 }
 
-// GetChassis returns the Chassis field value if set, zero value otherwise.
+// GetChassis returns the Chassis field value
+// If the value is explicit nil, the zero value for []ExploredChassis will be returned
 func (o *EndpointExplorationReport) GetChassis() []ExploredChassis {
-	if o == nil || IsNil(o.Chassis) {
+	if o == nil {
 		var ret []ExploredChassis
 		return ret
 	}
+
 	return o.Chassis
 }
 
-// GetChassisOk returns a tuple with the Chassis field value if set, nil otherwise
-// and a boolean to check if the value has been set.
+// GetChassisOk returns a tuple with the Chassis field value
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *EndpointExplorationReport) GetChassisOk() ([]ExploredChassis, bool) {
 	if o == nil || IsNil(o.Chassis) {
 		return nil, false
@@ -344,31 +277,24 @@ func (o *EndpointExplorationReport) GetChassisOk() ([]ExploredChassis, bool) {
 	return o.Chassis, true
 }
 
-// HasChassis returns a boolean if a field has been set.
-func (o *EndpointExplorationReport) HasChassis() bool {
-	if o != nil && !IsNil(o.Chassis) {
-		return true
-	}
-
-	return false
-}
-
-// SetChassis gets a reference to the given []ExploredChassis and assigns it to the Chassis field.
+// SetChassis sets field value
 func (o *EndpointExplorationReport) SetChassis(v []ExploredChassis) {
 	o.Chassis = v
 }
 
-// GetService returns the Service field value if set, zero value otherwise.
+// GetService returns the Service field value
+// If the value is explicit nil, the zero value for []ExploredService will be returned
 func (o *EndpointExplorationReport) GetService() []ExploredService {
-	if o == nil || IsNil(o.Service) {
+	if o == nil {
 		var ret []ExploredService
 		return ret
 	}
+
 	return o.Service
 }
 
-// GetServiceOk returns a tuple with the Service field value if set, nil otherwise
-// and a boolean to check if the value has been set.
+// GetServiceOk returns a tuple with the Service field value
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *EndpointExplorationReport) GetServiceOk() ([]ExploredService, bool) {
 	if o == nil || IsNil(o.Service) {
 		return nil, false
@@ -376,178 +302,137 @@ func (o *EndpointExplorationReport) GetServiceOk() ([]ExploredService, bool) {
 	return o.Service, true
 }
 
-// HasService returns a boolean if a field has been set.
-func (o *EndpointExplorationReport) HasService() bool {
-	if o != nil && !IsNil(o.Service) {
-		return true
-	}
-
-	return false
-}
-
-// SetService gets a reference to the given []ExploredService and assigns it to the Service field.
+// SetService sets field value
 func (o *EndpointExplorationReport) SetService(v []ExploredService) {
 	o.Service = v
 }
 
-// GetMachineSetupStatus returns the MachineSetupStatus field value if set, zero value otherwise.
+// GetMachineSetupStatus returns the MachineSetupStatus field value
+// If the value is explicit nil, the zero value for ExploredMachineSetupStatus will be returned
 func (o *EndpointExplorationReport) GetMachineSetupStatus() ExploredMachineSetupStatus {
-	if o == nil || IsNil(o.MachineSetupStatus) {
+	if o == nil || o.MachineSetupStatus.Get() == nil {
 		var ret ExploredMachineSetupStatus
 		return ret
 	}
-	return *o.MachineSetupStatus
+
+	return *o.MachineSetupStatus.Get()
 }
 
-// GetMachineSetupStatusOk returns a tuple with the MachineSetupStatus field value if set, nil otherwise
+// GetMachineSetupStatusOk returns a tuple with the MachineSetupStatus field value
 // and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *EndpointExplorationReport) GetMachineSetupStatusOk() (*ExploredMachineSetupStatus, bool) {
-	if o == nil || IsNil(o.MachineSetupStatus) {
+	if o == nil {
 		return nil, false
 	}
-	return o.MachineSetupStatus, true
+	return o.MachineSetupStatus.Get(), o.MachineSetupStatus.IsSet()
 }
 
-// HasMachineSetupStatus returns a boolean if a field has been set.
-func (o *EndpointExplorationReport) HasMachineSetupStatus() bool {
-	if o != nil && !IsNil(o.MachineSetupStatus) {
-		return true
-	}
-
-	return false
-}
-
-// SetMachineSetupStatus gets a reference to the given ExploredMachineSetupStatus and assigns it to the MachineSetupStatus field.
+// SetMachineSetupStatus sets field value
 func (o *EndpointExplorationReport) SetMachineSetupStatus(v ExploredMachineSetupStatus) {
-	o.MachineSetupStatus = &v
+	o.MachineSetupStatus.Set(&v)
 }
 
-// GetSecureBootStatus returns the SecureBootStatus field value if set, zero value otherwise.
+// GetSecureBootStatus returns the SecureBootStatus field value
+// If the value is explicit nil, the zero value for ExploredSecureBootStatus will be returned
 func (o *EndpointExplorationReport) GetSecureBootStatus() ExploredSecureBootStatus {
-	if o == nil || IsNil(o.SecureBootStatus) {
+	if o == nil || o.SecureBootStatus.Get() == nil {
 		var ret ExploredSecureBootStatus
 		return ret
 	}
-	return *o.SecureBootStatus
+
+	return *o.SecureBootStatus.Get()
 }
 
-// GetSecureBootStatusOk returns a tuple with the SecureBootStatus field value if set, nil otherwise
+// GetSecureBootStatusOk returns a tuple with the SecureBootStatus field value
 // and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *EndpointExplorationReport) GetSecureBootStatusOk() (*ExploredSecureBootStatus, bool) {
-	if o == nil || IsNil(o.SecureBootStatus) {
+	if o == nil {
 		return nil, false
 	}
-	return o.SecureBootStatus, true
+	return o.SecureBootStatus.Get(), o.SecureBootStatus.IsSet()
 }
 
-// HasSecureBootStatus returns a boolean if a field has been set.
-func (o *EndpointExplorationReport) HasSecureBootStatus() bool {
-	if o != nil && !IsNil(o.SecureBootStatus) {
-		return true
-	}
-
-	return false
-}
-
-// SetSecureBootStatus gets a reference to the given ExploredSecureBootStatus and assigns it to the SecureBootStatus field.
+// SetSecureBootStatus sets field value
 func (o *EndpointExplorationReport) SetSecureBootStatus(v ExploredSecureBootStatus) {
-	o.SecureBootStatus = &v
+	o.SecureBootStatus.Set(&v)
 }
 
-// GetLockdownStatus returns the LockdownStatus field value if set, zero value otherwise.
+// GetLockdownStatus returns the LockdownStatus field value
+// If the value is explicit nil, the zero value for ExploredLockdownStatus will be returned
 func (o *EndpointExplorationReport) GetLockdownStatus() ExploredLockdownStatus {
-	if o == nil || IsNil(o.LockdownStatus) {
+	if o == nil || o.LockdownStatus.Get() == nil {
 		var ret ExploredLockdownStatus
 		return ret
 	}
-	return *o.LockdownStatus
+
+	return *o.LockdownStatus.Get()
 }
 
-// GetLockdownStatusOk returns a tuple with the LockdownStatus field value if set, nil otherwise
+// GetLockdownStatusOk returns a tuple with the LockdownStatus field value
 // and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *EndpointExplorationReport) GetLockdownStatusOk() (*ExploredLockdownStatus, bool) {
-	if o == nil || IsNil(o.LockdownStatus) {
+	if o == nil {
 		return nil, false
 	}
-	return o.LockdownStatus, true
+	return o.LockdownStatus.Get(), o.LockdownStatus.IsSet()
 }
 
-// HasLockdownStatus returns a boolean if a field has been set.
-func (o *EndpointExplorationReport) HasLockdownStatus() bool {
-	if o != nil && !IsNil(o.LockdownStatus) {
-		return true
-	}
-
-	return false
-}
-
-// SetLockdownStatus gets a reference to the given ExploredLockdownStatus and assigns it to the LockdownStatus field.
+// SetLockdownStatus sets field value
 func (o *EndpointExplorationReport) SetLockdownStatus(v ExploredLockdownStatus) {
-	o.LockdownStatus = &v
+	o.LockdownStatus.Set(&v)
 }
 
-// GetFirmwareVersions returns the FirmwareVersions field value if set, zero value otherwise.
+// GetFirmwareVersions returns the FirmwareVersions field value
 func (o *EndpointExplorationReport) GetFirmwareVersions() map[string]string {
-	if o == nil || IsNil(o.FirmwareVersions) {
+	if o == nil {
 		var ret map[string]string
 		return ret
 	}
+
 	return o.FirmwareVersions
 }
 
-// GetFirmwareVersionsOk returns a tuple with the FirmwareVersions field value if set, an empty map otherwise
+// GetFirmwareVersionsOk returns a tuple with the FirmwareVersions field value
 // and a boolean to check if the value has been set.
 func (o *EndpointExplorationReport) GetFirmwareVersionsOk() (map[string]string, bool) {
-	if o == nil || IsNil(o.FirmwareVersions) {
+	if o == nil {
 		return map[string]string{}, false
 	}
 	return o.FirmwareVersions, true
 }
 
-// HasFirmwareVersions returns a boolean if a field has been set.
-func (o *EndpointExplorationReport) HasFirmwareVersions() bool {
-	if o != nil && !IsNil(o.FirmwareVersions) {
-		return true
-	}
-
-	return false
-}
-
-// SetFirmwareVersions gets a reference to the given map[string]string and assigns it to the FirmwareVersions field.
+// SetFirmwareVersions sets field value
 func (o *EndpointExplorationReport) SetFirmwareVersions(v map[string]string) {
 	o.FirmwareVersions = v
 }
 
-// GetLastExplorationErrorSchema returns the LastExplorationErrorSchema field value if set, zero value otherwise.
+// GetLastExplorationErrorSchema returns the LastExplorationErrorSchema field value
+// If the value is explicit nil, the zero value for OperatorErrorSchema will be returned
 func (o *EndpointExplorationReport) GetLastExplorationErrorSchema() OperatorErrorSchema {
-	if o == nil || IsNil(o.LastExplorationErrorSchema) {
+	if o == nil || o.LastExplorationErrorSchema.Get() == nil {
 		var ret OperatorErrorSchema
 		return ret
 	}
-	return *o.LastExplorationErrorSchema
+
+	return *o.LastExplorationErrorSchema.Get()
 }
 
-// GetLastExplorationErrorSchemaOk returns a tuple with the LastExplorationErrorSchema field value if set, nil otherwise
+// GetLastExplorationErrorSchemaOk returns a tuple with the LastExplorationErrorSchema field value
 // and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *EndpointExplorationReport) GetLastExplorationErrorSchemaOk() (*OperatorErrorSchema, bool) {
-	if o == nil || IsNil(o.LastExplorationErrorSchema) {
+	if o == nil {
 		return nil, false
 	}
-	return o.LastExplorationErrorSchema, true
+	return o.LastExplorationErrorSchema.Get(), o.LastExplorationErrorSchema.IsSet()
 }
 
-// HasLastExplorationErrorSchema returns a boolean if a field has been set.
-func (o *EndpointExplorationReport) HasLastExplorationErrorSchema() bool {
-	if o != nil && !IsNil(o.LastExplorationErrorSchema) {
-		return true
-	}
-
-	return false
-}
-
-// SetLastExplorationErrorSchema gets a reference to the given OperatorErrorSchema and assigns it to the LastExplorationErrorSchema field.
+// SetLastExplorationErrorSchema sets field value
 func (o *EndpointExplorationReport) SetLastExplorationErrorSchema(v OperatorErrorSchema) {
-	o.LastExplorationErrorSchema = &v
+	o.LastExplorationErrorSchema.Set(&v)
 }
 
 func (o EndpointExplorationReport) MarshalJSON() ([]byte, error) {
@@ -561,70 +446,23 @@ func (o EndpointExplorationReport) MarshalJSON() ([]byte, error) {
 func (o EndpointExplorationReport) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
 	toSerialize["endpointType"] = o.EndpointType
-	if o.LastExplorationError.IsSet() {
-		toSerialize["lastExplorationError"] = o.LastExplorationError.Get()
-	}
-	if o.MachineId.IsSet() {
-		toSerialize["machineId"] = o.MachineId.Get()
-	}
-	if o.LastExplorationLatency.IsSet() {
-		toSerialize["lastExplorationLatency"] = o.LastExplorationLatency.Get()
-	}
-	if o.Vendor.IsSet() {
-		toSerialize["vendor"] = o.Vendor.Get()
-	}
-	if !IsNil(o.Managers) {
-		toSerialize["managers"] = o.Managers
-	}
-	if !IsNil(o.Systems) {
-		toSerialize["systems"] = o.Systems
-	}
-	if !IsNil(o.Chassis) {
-		toSerialize["chassis"] = o.Chassis
-	}
-	if !IsNil(o.Service) {
-		toSerialize["service"] = o.Service
-	}
-	if !IsNil(o.MachineSetupStatus) {
-		toSerialize["machineSetupStatus"] = o.MachineSetupStatus
-	}
-	if !IsNil(o.SecureBootStatus) {
-		toSerialize["secureBootStatus"] = o.SecureBootStatus
-	}
-	if !IsNil(o.LockdownStatus) {
-		toSerialize["lockdownStatus"] = o.LockdownStatus
-	}
-	if !IsNil(o.FirmwareVersions) {
-		toSerialize["firmwareVersions"] = o.FirmwareVersions
-	}
-	if !IsNil(o.LastExplorationErrorSchema) {
-		toSerialize["lastExplorationErrorSchema"] = o.LastExplorationErrorSchema
-	}
+	toSerialize["lastExplorationError"] = o.LastExplorationError.Get()
+	toSerialize["machineId"] = o.MachineId.Get()
+	toSerialize["lastExplorationLatency"] = o.LastExplorationLatency.Get()
+	toSerialize["vendor"] = o.Vendor.Get()
+	toSerialize["managers"] = o.Managers
+	toSerialize["systems"] = o.Systems
+	toSerialize["chassis"] = o.Chassis
+	toSerialize["service"] = o.Service
+	toSerialize["machineSetupStatus"] = o.MachineSetupStatus.Get()
+	toSerialize["secureBootStatus"] = o.SecureBootStatus.Get()
+	toSerialize["lockdownStatus"] = o.LockdownStatus.Get()
+	toSerialize["firmwareVersions"] = o.FirmwareVersions
+	toSerialize["lastExplorationErrorSchema"] = o.LastExplorationErrorSchema.Get()
 	return toSerialize, nil
 }
 
 func (o *EndpointExplorationReport) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"endpointType",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varEndpointExplorationReport := _EndpointExplorationReport{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -637,6 +475,73 @@ func (o *EndpointExplorationReport) UnmarshalJSON(data []byte) (err error) {
 	*o = EndpointExplorationReport(varEndpointExplorationReport)
 
 	return err
+}
+
+func (o *EndpointExplorationReport) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"endpointType",
+		"firmwareVersions",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into EndpointExplorationReport")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["lastExplorationError"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "lastExplorationError")
+	}
+	if _, exists := allProperties["machineId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "machineId")
+	}
+	if _, exists := allProperties["lastExplorationLatency"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "lastExplorationLatency")
+	}
+	if _, exists := allProperties["vendor"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "vendor")
+	}
+	if _, exists := allProperties["managers"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "managers")
+	}
+	if _, exists := allProperties["systems"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "systems")
+	}
+	if _, exists := allProperties["chassis"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "chassis")
+	}
+	if _, exists := allProperties["service"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "service")
+	}
+	if _, exists := allProperties["machineSetupStatus"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "machineSetupStatus")
+	}
+	if _, exists := allProperties["secureBootStatus"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "secureBootStatus")
+	}
+	if _, exists := allProperties["lockdownStatus"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "lockdownStatus")
+	}
+	if _, exists := allProperties["lastExplorationErrorSchema"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "lastExplorationErrorSchema")
+	}
+
+	varEndpointExplorationReport := _EndpointExplorationReport{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varEndpointExplorationReport)
+	if err != nil {
+		return err
+	}
+
+	*o = EndpointExplorationReport(varEndpointExplorationReport)
+	return nil
 }
 
 type NullableEndpointExplorationReport struct {

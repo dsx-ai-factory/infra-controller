@@ -4,11 +4,11 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 
@@ -35,59 +35,91 @@ import (
 	swe "github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/error"
 )
 
-func TestCreateOrUpdateHostFirmwareConfigHandler_returns201OnCreate(t *testing.T) {
-	fixture := newHostFirmwareConfigHandlerFixture(t, hostFirmwareConfigHandlerFixtureOptions{
-		responseProto: hostFirmwareConfigProtoResponse(t, true),
-	})
+// TestCreateOrUpdateHostFirmwareConfigHandler_Handle protects response status,
+// authorization and validation before requests can start a Core workflow.
+func TestCreateOrUpdateHostFirmwareConfigHandler_Handle(t *testing.T) {
+	cases := []struct {
+		name  string
+		check func(*testing.T)
+	}{
+		{name: "create", check: func(t *testing.T) {
+			fixture := newHostFirmwareConfigHandlerFixture(t, hostFirmwareConfigHandlerFixtureOptions{
+				responseProto: hostFirmwareConfigProtoResponse(t, true),
+			})
 
-	rec, proxiedReq := fixture.put(t, validHostFirmwareUpsertRequest(fixture.siteID))
-	assert.Equal(t, http.StatusCreated, rec.Code)
+			rec, proxiedReq := fixture.put(t, validHostFirmwareUpsertRequest(fixture.siteID))
+			assert.Equal(t, http.StatusCreated, rec.Code)
+			fixture.temporalClient.AssertNumberOfCalls(t, "ExecuteWorkflow", 1)
 
-	var resp model.APIHostFirmwareConfig
-	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+			var resp model.APIHostFirmwareConfig
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
 
-	assert.Equal(t, upsertHostFirmwareConfigMethod, proxiedReq.FullMethod)
-	var coreReq corev1.UpsertHostFirmwareConfigRequest
-	require.NoError(t, protojson.Unmarshal(proxiedReq.RequestJSON, &coreReq))
-}
+			assert.Equal(t, upsertHostFirmwareConfigMethod, proxiedReq.FullMethod)
+			var coreReq corev1.UpsertHostFirmwareConfigRequest
+			require.NoError(t, protojson.Unmarshal(proxiedReq.RequestJSON, &coreReq))
+		}},
 
-func TestCreateOrUpdateHostFirmwareConfigHandler_returns200OnUpdate(t *testing.T) {
-	fixture := newHostFirmwareConfigHandlerFixture(t, hostFirmwareConfigHandlerFixtureOptions{
-		responseProto: hostFirmwareConfigProtoResponse(t, false),
-	})
+		{name: "update", check: func(t *testing.T) {
+			fixture := newHostFirmwareConfigHandlerFixture(t, hostFirmwareConfigHandlerFixtureOptions{
+				responseProto: hostFirmwareConfigProtoResponse(t, false),
+			})
 
-	rec, _ := fixture.put(t, validHostFirmwareUpsertRequest(fixture.siteID))
-	assert.Equal(t, http.StatusOK, rec.Code)
-}
+			rec, _ := fixture.put(t, validHostFirmwareUpsertRequest(fixture.siteID))
+			assert.Equal(t, http.StatusOK, rec.Code)
+		}},
 
-func TestCreateOrUpdateHostFirmwareConfigHandler_rejectsInvalidRequest(t *testing.T) {
-	fixture := newHostFirmwareConfigHandlerFixture(t, hostFirmwareConfigHandlerFixtureOptions{})
+		{name: "reject before dispatch", check: func(t *testing.T) {
+			fixture := newHostFirmwareConfigHandlerFixture(t, hostFirmwareConfigHandlerFixtureOptions{})
+			cases := []struct {
+				name      string
+				mutate    func(*model.APIHostFirmwareConfigCreateOrUpdateRequest)
+				errorText string
+			}{
+				// Required components are checked before any workflow starts.
+				{name: "missing components", mutate: func(r *model.APIHostFirmwareConfigCreateOrUpdateRequest) { r.Components = nil }, errorText: "components"},
+				// Writable ordering leaves the component as the only invalid field.
+				{name: "Cx8 component", mutate: func(r *model.APIHostFirmwareConfigCreateOrUpdateRequest) {
+					r.Components[0].Type = model.HostFirmwareComponentTypeCx8
+				}, errorText: "components"},
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					request := validHostFirmwareUpsertRequest(fixture.siteID)
+					tc.mutate(&request)
 
-	rec, _ := fixture.put(t, model.APIHostFirmwareConfigCreateOrUpdateRequest{
-		Vendor: "Nvidia",
-		Model:  "DGXH100",
-	})
-	assert.Equal(t, http.StatusBadRequest, rec.Code)
-}
+					rec, _ := fixture.put(t, request)
 
-func TestCreateOrUpdateHostFirmwareConfigHandler_rejectsNonProviderAdmin(t *testing.T) {
-	fixture := newHostFirmwareConfigHandlerFixture(t, hostFirmwareConfigHandlerFixtureOptions{
-		roles: []string{authz.TenantAdminRole},
-	})
+					assert.Equal(t, http.StatusBadRequest, rec.Code)
+					assert.Contains(t, rec.Body.String(), tc.errorText)
+					fixture.temporalClient.AssertNumberOfCalls(t, "ExecuteWorkflow", 0)
+				})
+			}
+		}},
 
-	rec, _ := fixture.put(t, validHostFirmwareUpsertRequest(fixture.siteID))
-	assert.Equal(t, http.StatusForbidden, rec.Code)
-}
+		{name: "provider authorization", check: func(t *testing.T) {
+			fixture := newHostFirmwareConfigHandlerFixture(t, hostFirmwareConfigHandlerFixtureOptions{
+				roles: []string{authz.TenantAdminRole},
+			})
 
-func TestCreateOrUpdateHostFirmwareConfigHandler_surfacesCoreGRPCError(t *testing.T) {
-	grpcErr := status.Error(codes.InvalidArgument, "model is required")
-	fixture := newHostFirmwareConfigHandlerFixture(t, hostFirmwareConfigHandlerFixtureOptions{
-		getErr: tp.NewApplicationErrorWithCause("model is required", swe.ErrTypeNICoInvalidArgument, grpcErr),
-	})
+			rec, _ := fixture.put(t, validHostFirmwareUpsertRequest(fixture.siteID))
+			assert.Equal(t, http.StatusForbidden, rec.Code)
+			fixture.temporalClient.AssertNumberOfCalls(t, "ExecuteWorkflow", 0)
+		}},
 
-	rec, _ := fixture.put(t, validHostFirmwareUpsertRequest(fixture.siteID))
-	assert.Equal(t, http.StatusBadRequest, rec.Code)
-	assert.Contains(t, rec.Body.String(), "model is required")
+		{name: "Core error", check: func(t *testing.T) {
+			grpcErr := status.Error(codes.InvalidArgument, "model is required")
+			fixture := newHostFirmwareConfigHandlerFixture(t, hostFirmwareConfigHandlerFixtureOptions{
+				getErr: tp.NewApplicationErrorWithCause("model is required", swe.ErrTypeNICoInvalidArgument, grpcErr),
+			})
+
+			rec, _ := fixture.put(t, validHostFirmwareUpsertRequest(fixture.siteID))
+			assert.Equal(t, http.StatusBadRequest, rec.Code)
+			assert.Contains(t, rec.Body.String(), "model is required")
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, tc.check)
+	}
 }
 
 func TestDeleteHostFirmwareConfigHandler_success(t *testing.T) {
@@ -144,6 +176,7 @@ type hostFirmwareConfigHandlerFixture struct {
 	createUpdateHandler CreateOrUpdateHostFirmwareConfigHandler
 	deleteHandler       DeleteHostFirmwareConfigHandler
 	proxiedReq          *grpcproxy.Request
+	temporalClient      *tmocks.Client
 }
 
 func newHostFirmwareConfigHandlerFixture(t *testing.T, opts hostFirmwareConfigHandlerFixtureOptions) hostFirmwareConfigHandlerFixture {
@@ -213,6 +246,7 @@ func newHostFirmwareConfigHandlerFixture(t *testing.T, opts hostFirmwareConfigHa
 		createUpdateHandler: NewCreateOrUpdateHostFirmwareConfigHandler(dbSession, scp),
 		deleteHandler:       NewDeleteHostFirmwareConfigHandler(dbSession, scp),
 		proxiedReq:          proxiedReq,
+		temporalClient:      tsc,
 	}
 }
 
@@ -235,7 +269,7 @@ func (f hostFirmwareConfigHandlerFixture) doRequest(t *testing.T, method string,
 	require.NoError(t, err)
 
 	e := echo.New()
-	req := httptest.NewRequest(method, "/", strings.NewReader(string(body)))
+	req := httptest.NewRequest(method, "/", bytes.NewReader(body))
 	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 	rec := httptest.NewRecorder()
 	ec := e.NewContext(req, rec)
@@ -254,7 +288,7 @@ func validHostFirmwareUpsertRequest(siteID string) model.APIHostFirmwareConfigCr
 		Vendor:              "Nvidia",
 		Model:               "DGXH100",
 		ExplicitStartNeeded: &explicitStart,
-		Ordering:            []model.HostFirmwareComponentType{model.HostFirmwareComponentTypeCx7},
+		Ordering:            []model.APIHostFirmwareComponentRef{{Type: model.HostFirmwareComponentTypeCx7}},
 		Components: []model.APIHostFirmwareComponentConfig{{
 			Type: model.HostFirmwareComponentTypeCx7,
 			Firmware: []model.APIHostFirmwareVersionConfig{{
@@ -281,7 +315,7 @@ func hostFirmwareConfigProtoResponse(t *testing.T, created bool) *corev1.HostFir
 		Vendor:              "Nvidia",
 		Model:               "DGXH100",
 		ExplicitStartNeeded: true,
-		Ordering:            []corev1.HostFirmwareComponentType{corev1.HostFirmwareComponentType_HOST_FIRMWARE_COMPONENT_TYPE_CX7},
+		ComponentOrdering:   []*corev1.HostFirmwareComponentRef{{Type: corev1.HostFirmwareComponentType_HOST_FIRMWARE_COMPONENT_TYPE_CX7}},
 		CreatedAt:           timestamppb.New(createdAt),
 		UpdatedAt:           timestamppb.New(updatedAt),
 		Components: []*corev1.HostFirmwareComponentConfigResponse{{

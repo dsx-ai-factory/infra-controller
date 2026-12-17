@@ -11,8 +11,7 @@ nico-admin-cli-vpc-create - Create VPC
 ```text
 nico-admin-cli vpc create <--name> [--description]
 [--id] <--org-id> [--virtualization-type]
-[--slaac-enabled] [--extended] [--sort-by]
-[-h|--help]
+[--slaac-enabled] [-h|--help]
 ```
 
 ## DESCRIPTION
@@ -60,9 +59,9 @@ Network virtualization type
 >   underlay (zero-DPU hosts, or hosts with their DPU in NIC mode).
 >   Their interfaces are bound to `HostInband` network segments rather
 >   than a Carbide-managed overlay. Flat VPCs are still real tenant VPCs
->   with a VNI and NSGs, but Carbide doesnt drive their data plane --
+>   with a VNI and NSGs, but Carbide doesn't drive their data plane --
 >   routing and ACL enforcement between Flat VPCs and other VPCs is the
->   network operators responsibility
+>   network operator's responsibility
 
 `--slaac-enabled <SLAAC_ENABLED>`
 
@@ -78,27 +77,9 @@ be changed after creation
 >
 > - false
 
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
-
 `-h, --help`
 
-Print help (see a summary with -h)
+Print help (see a summary with '-h')
 
 ## Examples
 

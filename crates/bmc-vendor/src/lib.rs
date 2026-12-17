@@ -19,18 +19,10 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Deserializer, Serialize};
+
 #[derive(
-    Clone,
-    Copy,
-    Debug,
-    Default,
-    Hash,
-    Eq,
-    PartialEq,
-    clap::ValueEnum,
-    clap::Parser,
-    serde::Serialize,
-    serde::Deserialize,
+    Clone, Copy, Debug, Default, Hash, Eq, PartialEq, clap::ValueEnum, clap::Parser, Serialize,
 )]
 pub enum BMCVendor {
     Lenovo,
@@ -43,15 +35,37 @@ pub enum BMCVendor {
     Liteon,
     Delta,
     Sushy,
-    #[serde(other)]
     #[default]
     Unknown,
 }
 
+/// Case-insensitive deserialize so lowercased figment/env map keys (e.g. `dell`)
+/// resolve to the matching vendor instead of silently becoming [`BMCVendor::Unknown`].
+impl<'de> Deserialize<'de> for BMCVendor {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Ok(BMCVendor::from(value.as_str()))
+    }
+}
+
 impl fmt::Display for BMCVendor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let s = format!("{self:?}").to_lowercase();
-        write!(f, "{s}")
+        f.write_str(match self {
+            Self::Lenovo => "lenovo",
+            Self::LenovoAMI => "lenovoami",
+            Self::GigaComputing => "gigacomputing",
+            Self::Dell => "dell",
+            Self::Supermicro => "supermicro",
+            Self::Hpe => "hpe",
+            Self::Nvidia => "nvidia",
+            Self::Liteon => "liteon",
+            Self::Delta => "delta",
+            Self::Sushy => "sushy",
+            Self::Unknown => "unknown",
+        })
     }
 }
 
@@ -111,7 +125,7 @@ impl fmt::Display for DpuModel {
             DpuModel::BlueField4 => "bf4",
             DpuModel::Unknown => "unknown",
         };
-        write!(f, "{s}")
+        f.write_str(s)
     }
 }
 
@@ -213,6 +227,16 @@ impl BMCVendor {
 
     pub fn is_unknown(&self) -> bool {
         *self == Self::Unknown
+    }
+
+    /// The vendor whose firmware to use when none is configured for this one.
+    /// LenovoAMI identifies the BMC implementation; firmware bundle
+    /// compatibility is still scoped by the Lenovo hardware model.
+    pub fn firmware_fallback(self) -> Option<Self> {
+        match self {
+            Self::LenovoAMI => Some(Self::Lenovo),
+            _ => None,
+        }
     }
 }
 
@@ -378,6 +402,29 @@ mod tests {
             "unknown system vendors" {
                 "Acme Corp" => BMCVendor::Unknown,
                 "dell inc." => BMCVendor::Unknown,
+            }
+        );
+    }
+
+    #[test]
+    fn bmc_vendor_deserializes_case_insensitively() {
+        use serde::de::IntoDeserializer;
+        use serde::de::value::{Error as ValueError, StrDeserializer};
+
+        value_scenarios!(
+            run = |input: &str| {
+                let deserializer: StrDeserializer<'_, ValueError> = input.into_deserializer();
+                BMCVendor::deserialize(deserializer).unwrap()
+            };
+            "pascal, lower, and mixed case map to the same vendor" {
+                "Dell" => BMCVendor::Dell,
+                "dell" => BMCVendor::Dell,
+                "DELL" => BMCVendor::Dell,
+                "GigaComputing" => BMCVendor::GigaComputing,
+                "gigacomputing" => BMCVendor::GigaComputing,
+            }
+            "unrecognized names become Unknown" {
+                "Acme" => BMCVendor::Unknown,
             }
         );
     }

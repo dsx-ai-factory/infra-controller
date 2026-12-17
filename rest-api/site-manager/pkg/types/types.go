@@ -4,6 +4,8 @@
 // Package types defines api structure types
 package types
 
+import "time"
+
 // SiteCreateRequest defines a site create request
 type SiteCreateRequest struct {
 	// SiteUUID is the uuid for the site
@@ -20,7 +22,8 @@ type SiteCreateRequest struct {
 	FCOrg string `json:"fcorg,omitempty"`
 }
 
-// SiteGetResponse defines a site get response. Empty fields are returned as empty strings.
+// SiteGetResponse defines a site get response. Every field is present in the
+// response, empty as its zero value rather than omitted.
 type SiteGetResponse struct {
 	// SiteUUID is the uuid for the site
 	SiteUUID string `json:"siteuuid"`
@@ -44,8 +47,9 @@ type SiteGetResponse struct {
 	// OTP is the current one time passcode
 	OTP string `json:"otp"`
 
-	// OTPExpiry is the expiry timestamp
-	OTPExpiry string `json:"otpexpiry"`
+	// OTPExpiry is the expiry timestamp, encoded as RFC 3339. A Site without
+	// a valid expiry returns null.
+	OTPExpiry *time.Time `json:"otpexpiry"`
 }
 
 // SiteCredsRequest defines a site credentials request

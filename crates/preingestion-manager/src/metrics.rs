@@ -20,11 +20,10 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use ::carbide_utils::metrics::SharedMetricsHolder;
+use bmc_platform::PlatformError;
 use carbide_instrument::{
-    DynamicLog, DynamicMessage, Event, LabelValue, LogAt, MetricFamily, Outcome, emit,
+    DynamicLog, DynamicMessage, Event, Instrumentation, LabelValue, LogAt, MetricFamily, Outcome,
 };
-use libredfish::model::task::TaskState;
-use libredfish::{RedfishError, SystemPowerControl};
 use model::firmware::FirmwareComponentType;
 use opentelemetry::StringValue;
 use opentelemetry::metrics::Meter;
@@ -182,14 +181,13 @@ pub(crate) enum BfbCopyFinished {
     },
 }
 /// The Redfish route a preingestion firmware upload went through, as a
-/// bounded metric label: `SimpleUpdate` is the BFB image-URI path,
-/// `Multipart` the standard file push, and `HttpPush` the fallback when a
-/// BMC does not support multipart.
+/// bounded metric label: `SimpleUpdate` is the BFB image-URI path and
+/// `Multipart` the standard file push, through whichever upload route the BMC
+/// driver chooses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, LabelValue)]
 pub(crate) enum FirmwareUploadMethod {
     SimpleUpdate,
     Multipart,
-    HttpPush,
 }
 
 /// One firmware upload attempt. A success is counted and stays quiet for
@@ -234,39 +232,6 @@ pub(crate) enum FirmwareUploadFinished {
         #[context]
         error: String,
     },
-
-    #[event(
-        labels(outcome = Outcome::Error, method = FirmwareUploadMethod::HttpPush),
-        log = error,
-        message = "Failed to upload firmware via HttpPushUri"
-    )]
-    HttpPushFailed {
-        #[context]
-        bmc_ip_address: IpAddr,
-        #[context]
-        error: String,
-    },
-}
-/// A BMC declined the multipart route, so the upload falls back to
-/// `HttpPushUri`. Declining a route is not an upload result: the upload has not
-/// failed and its real result arrives on the following `http_push`
-/// [`FirmwareUploadFinished`]. This Event is therefore the WARN alone, so a
-/// fallback never counts against the multipart failure series.
-#[derive(Event)]
-#[event(
-    event_name = "preingestion_firmware_upload_multipart_unsupported",
-    component = "preingestion-manager",
-    log = warn,
-    metric = none,
-    message = "Multipart firmware update is not supported; trying HttpPushUri"
-)]
-pub(crate) struct MultipartFirmwareUploadUnsupported {
-    /// The BMC whose multipart route rejected the upload.
-    #[context]
-    pub(crate) bmc_ip_address: IpAddr,
-    /// The Redfish unsupported-route error that triggered fallback.
-    #[context]
-    pub(crate) error: String,
 }
 
 /// `FirmwareComponentType` as a bounded metric label. The manual impl is the
@@ -290,6 +255,7 @@ impl LabelValue for FirmwareComponentLabel {
             FirmwareComponentType::CombinedBmcUefi => "combined_bmc_uefi",
             FirmwareComponentType::Gpu => "gpu",
             FirmwareComponentType::Cx7 => "cx7",
+            FirmwareComponentType::Cx8 => "cx8",
             FirmwareComponentType::Drive { .. } => "drive",
             FirmwareComponentType::Unknown => "unknown",
         })
@@ -308,15 +274,15 @@ pub(crate) enum UpgradeTaskFinalState {
 }
 
 impl UpgradeTaskFinalState {
-    /// Maps a failed Redfish task state onto the label. `Killed` doubles as
-    /// the fallback for anything outside the failure states the caller
-    /// matches -- the same fallback the site's failure text has always used
-    /// for an absent state.
-    pub(crate) fn from_failed_task_state(state: TaskState) -> Self {
+    /// Maps the name a failed task's state reports onto the label. `Killed`
+    /// doubles as the fallback for any other way the work ended, such as a
+    /// rejected Task Monitor's `HTTP 400` -- the same fallback the site's
+    /// failure text has always used for an absent state.
+    pub(crate) fn from_failed_task_state(state: &str) -> Self {
         match state {
-            TaskState::Exception => Self::Exception,
-            TaskState::Interrupted => Self::Interrupted,
-            TaskState::Cancelled => Self::Cancelled,
+            "Exception" => Self::Exception,
+            "Interrupted" => Self::Interrupted,
+            "Cancelled" => Self::Cancelled,
             _ => Self::Killed,
         }
     }
@@ -359,40 +325,22 @@ pub(crate) enum FirmwareUpgradeTaskFinished {
         error: String,
     },
 }
-/// The Redfish power operation performed, as a bounded metric label. Host
-/// power controls mirror `SystemPowerControl` variant for variant; the BMC
-/// and chassis resets are the two reset calls preingestion also issues.
+/// The Redfish power operation performed, as a bounded metric label: the host
+/// power controls preingestion issues, and its BMC and chassis resets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, LabelValue)]
 pub(crate) enum PowerOperation {
     On,
-    GracefulShutdown,
     ForceOff,
-    GracefulRestart,
     ForceRestart,
     AcPowercycle,
-    PowerCycle,
     BmcReset,
     ChassisReset,
 }
 
-impl From<SystemPowerControl> for PowerOperation {
-    fn from(control: SystemPowerControl) -> Self {
-        match control {
-            SystemPowerControl::On => Self::On,
-            SystemPowerControl::GracefulShutdown => Self::GracefulShutdown,
-            SystemPowerControl::ForceOff => Self::ForceOff,
-            SystemPowerControl::GracefulRestart => Self::GracefulRestart,
-            SystemPowerControl::ForceRestart => Self::ForceRestart,
-            SystemPowerControl::ACPowercycle => Self::AcPowercycle,
-            SystemPowerControl::PowerCycle => Self::PowerCycle,
-        }
-    }
-}
-
 impl PowerOperation {
-    /// Whether `RedfishError::UnnecessaryOperation` means this operation's
-    /// goal already held. libredfish maps every HTTP 409 onto that error: for
-    /// an operation that targets a power state a 409 means "already in the
+    /// Whether a BMC's HTTP 409 means this operation's goal already held. Both
+    /// backends report it as `PlatformError::Bmc` with status 409: for an
+    /// operation that targets a power state a 409 means "already in the
     /// requested state", which is success in all but name. Restarts and
     /// powercycles are transitions with no requested state to already be in
     /// -- a 409 is the BMC refusing the operation (a powercycle on a chassis
@@ -400,7 +348,7 @@ impl PowerOperation {
     /// and the BMC and chassis resets likewise, so for all of those it stays
     /// an error.
     fn treats_unnecessary_as_ok(self) -> bool {
-        matches!(self, Self::On | Self::GracefulShutdown | Self::ForceOff)
+        matches!(self, Self::On | Self::ForceOff)
     }
 }
 
@@ -650,21 +598,22 @@ enum BfbPlatformPowerControlFinished {
 /// Wraps one preingestion Redfish power operation: the result is returned
 /// untouched, while one Event updates the counter and owns any terminal log.
 /// For operations that target a power state (`On`, `GracefulShutdown`,
-/// `ForceOff`), `RedfishError::UnnecessaryOperation` counts as `ok` (the
-/// requested state already held); for restarts, powercycles, and the BMC and
-/// chassis resets it counts as `error` -- there is no state to already be in,
-/// so a 409 is a refusal (see [`PowerOperation::treats_unnecessary_as_ok`]).
+/// `ForceOff`), a 409 counts as `ok` (the requested state already held); for
+/// restarts, powercycles, and the BMC and chassis resets it counts as `error`
+/// -- there is no state to already be in, so a 409 is a refusal (see
+/// [`PowerOperation::treats_unnecessary_as_ok`]).
 pub(crate) async fn instrument_power_op<T>(
     operation: PowerOperation,
-    call: impl Future<Output = Result<T, RedfishError>>,
+    call: impl Future<Output = Result<T, PlatformError>>,
     log: PowerControlLog,
-) -> Result<T, RedfishError> {
+    instrumentation: &Instrumentation,
+) -> Result<T, PlatformError> {
     let result = call.await;
+    let unnecessary = matches!(result, Err(PlatformError::Bmc { status: 409, .. }));
+    let unsupported = matches!(result, Err(PlatformError::Unsupported));
     let outcome = match &result {
         Ok(_) => Outcome::Ok,
-        Err(RedfishError::UnnecessaryOperation) if operation.treats_unnecessary_as_ok() => {
-            Outcome::Ok
-        }
+        Err(_) if unnecessary && operation.treats_unnecessary_as_ok() => Outcome::Ok,
         Err(_) => Outcome::Error,
     };
     let error = result
@@ -678,10 +627,10 @@ pub(crate) async fn instrument_power_op<T>(
             bmc_ip_address,
             mut step,
         } => {
-            if step == PowerControlStep::CecChassisReset && error.contains("is not supported") {
+            if step == PowerControlStep::CecChassisReset && unsupported {
                 step = PowerControlStep::CecChassisResetUnsupported;
             }
-            emit(PowerControlFinished {
+            instrumentation.emit(PowerControlFinished {
                 operation,
                 outcome,
                 bmc_ip_address,
@@ -693,7 +642,7 @@ pub(crate) async fn instrument_power_op<T>(
             bmc_ip_address,
             attempt,
             max_attempts,
-        } => emit(InitialBmcResetFinished {
+        } => instrumentation.emit(InitialBmcResetFinished {
             operation,
             outcome,
             bmc_ip_address,
@@ -702,19 +651,17 @@ pub(crate) async fn instrument_power_op<T>(
             error,
         }),
         PowerControlLog::RecoverySequence { bmc_ip_address } => {
-            let power_step = match (operation, &result) {
-                (PowerOperation::ForceOff, Err(RedfishError::UnnecessaryOperation)) => {
+            let power_step = match operation {
+                PowerOperation::ForceOff if unnecessary => {
                     PowerControlStep::RecoveryPowerOffNotNeeded
                 }
-                (PowerOperation::ForceOff, _) => PowerControlStep::RecoveryPowerOff,
-                (PowerOperation::BmcReset, _) => PowerControlStep::RecoveryBmcReset,
-                (PowerOperation::On, Err(RedfishError::UnnecessaryOperation)) => {
-                    PowerControlStep::RecoveryPowerOnNotNeeded
-                }
-                (PowerOperation::On, _) => PowerControlStep::RecoveryPowerOn,
+                PowerOperation::ForceOff => PowerControlStep::RecoveryPowerOff,
+                PowerOperation::BmcReset => PowerControlStep::RecoveryBmcReset,
+                PowerOperation::On if unnecessary => PowerControlStep::RecoveryPowerOnNotNeeded,
+                PowerOperation::On => PowerControlStep::RecoveryPowerOn,
                 _ => PowerControlStep::RecoveryPowerControl,
             };
-            emit(PowerControlFinished {
+            instrumentation.emit(PowerControlFinished {
                 operation,
                 outcome,
                 bmc_ip_address,
@@ -726,7 +673,7 @@ pub(crate) async fn instrument_power_op<T>(
             dpu_bmc_ip_address,
             host_bmc_ip_address,
             post_install,
-        } => emit(match (outcome, operation) {
+        } => instrumentation.emit(match (outcome, operation) {
             (Outcome::Ok, _) => BfbPlatformPowerControlFinished::Succeeded { operation },
             (Outcome::Error, PowerOperation::On) => BfbPlatformPowerControlFinished::OnFailed {
                 dpu_bmc_ip_address,
@@ -802,24 +749,20 @@ mod tests {
         }
     }
 
-    /// The label vocabularies are the dashboard contract: every power
-    /// operation renders as its snake_case name, and the `From` mapping
-    /// covers `SystemPowerControl` variant for variant.
+    /// The label vocabulary is the dashboard contract: every power operation
+    /// renders as its snake_case name.
     #[test]
-    fn power_operation_label_covers_every_system_power_control() {
+    fn power_operation_labels_are_snake_case() {
         value_scenarios!(
             run = |operation: PowerOperation| operation.label_value().to_string();
-            "mapped from SystemPowerControl" {
-                PowerOperation::from(SystemPowerControl::On) => "on".to_string(),
-                PowerOperation::from(SystemPowerControl::GracefulShutdown) => "graceful_shutdown".to_string(),
-                PowerOperation::from(SystemPowerControl::ForceOff) => "force_off".to_string(),
-                PowerOperation::from(SystemPowerControl::GracefulRestart) => "graceful_restart".to_string(),
-                PowerOperation::from(SystemPowerControl::ForceRestart) => "force_restart".to_string(),
-                PowerOperation::from(SystemPowerControl::ACPowercycle) => "ac_powercycle".to_string(),
-                PowerOperation::from(SystemPowerControl::PowerCycle) => "power_cycle".to_string(),
+            "host power controls" {
+                PowerOperation::On => "on".to_string(),
+                PowerOperation::ForceOff => "force_off".to_string(),
+                PowerOperation::ForceRestart => "force_restart".to_string(),
+                PowerOperation::AcPowercycle => "ac_powercycle".to_string(),
             }
 
-            "not reachable from SystemPowerControl" {
+            "resets" {
                 PowerOperation::BmcReset => "bmc_reset".to_string(),
                 PowerOperation::ChassisReset => "chassis_reset".to_string(),
             }
@@ -864,27 +807,27 @@ mod tests {
             [
                 Check {
                     scenario: "exception",
-                    input: TaskState::Exception,
+                    input: "Exception",
                     expect: "exception".to_string(),
                 },
                 Check {
                     scenario: "interrupted",
-                    input: TaskState::Interrupted,
+                    input: "Interrupted",
                     expect: "interrupted".to_string(),
                 },
                 Check {
                     scenario: "cancelled",
-                    input: TaskState::Cancelled,
+                    input: "Cancelled",
                     expect: "cancelled".to_string(),
                 },
                 Check {
                     scenario: "killed",
-                    input: TaskState::Killed,
+                    input: "Killed",
                     expect: "killed".to_string(),
                 },
                 Check {
                     scenario: "fallback outside the failure set",
-                    input: TaskState::Running,
+                    input: "HTTP 400",
                     expect: "killed".to_string(),
                 },
             ],
@@ -901,18 +844,18 @@ mod tests {
     /// ERROR for a failure or timeout.
     #[test]
     fn bfb_copy_finished_records_duration_and_owns_the_completion_line() {
-        let metrics = MetricsCapture::start();
+        let metrics = MetricsCapture::owned();
         let logs = capture_logs(|| {
-            emit(BfbCopyFinished::Ok {
+            metrics.instrumentation().emit(BfbCopyFinished::Ok {
                 took: Duration::from_secs(90),
                 address: IpAddr::from([10, 0, 0, 5]),
             });
-            emit(BfbCopyFinished::Error {
+            metrics.instrumentation().emit(BfbCopyFinished::Error {
                 took: Duration::from_secs(30),
                 address: IpAddr::from([10, 0, 0, 6]),
                 error: "ssh connection reset".to_string(),
             });
-            emit(BfbCopyFinished::Timeout {
+            metrics.instrumentation().emit(BfbCopyFinished::Timeout {
                 took: Duration::from_secs(2100),
                 address: IpAddr::from([10, 0, 0, 7]),
                 error: "BFB copy timed out after 35 minutes".to_string(),
@@ -972,33 +915,29 @@ mod tests {
     }
 
     fn observe_firmware_upload(input: FirmwareUploadInput) -> FirmwareUploadObservation {
-        let metrics = MetricsCapture::start();
+        let metrics = MetricsCapture::owned();
         let bmc_ip_address = IpAddr::from([10, 0, 0, 5]);
         let method_label = input.method.label_value();
         let outcome_label = input.outcome.label_value();
         let logs = capture_logs(|| {
             let error = input.error.to_string();
-            emit(match (input.outcome, input.method) {
-                (Outcome::Ok, method) => FirmwareUploadFinished::Succeeded { method },
-                (Outcome::Error, FirmwareUploadMethod::SimpleUpdate) => {
-                    FirmwareUploadFinished::SimpleUpdateFailed {
-                        bmc_ip_address,
-                        error,
+            metrics
+                .instrumentation()
+                .emit(match (input.outcome, input.method) {
+                    (Outcome::Ok, method) => FirmwareUploadFinished::Succeeded { method },
+                    (Outcome::Error, FirmwareUploadMethod::SimpleUpdate) => {
+                        FirmwareUploadFinished::SimpleUpdateFailed {
+                            bmc_ip_address,
+                            error,
+                        }
                     }
-                }
-                (Outcome::Error, FirmwareUploadMethod::Multipart) => {
-                    FirmwareUploadFinished::MultipartFailed {
-                        bmc_ip_address,
-                        error,
+                    (Outcome::Error, FirmwareUploadMethod::Multipart) => {
+                        FirmwareUploadFinished::MultipartFailed {
+                            bmc_ip_address,
+                            error,
+                        }
                     }
-                }
-                (Outcome::Error, FirmwareUploadMethod::HttpPush) => {
-                    FirmwareUploadFinished::HttpPushFailed {
-                        bmc_ip_address,
-                        error,
-                    }
-                }
-            });
+                });
         })
         .into_iter()
         .map(|log| {
@@ -1102,106 +1041,30 @@ mod tests {
                         )),
                     ),
                 },
-                Check {
-                    scenario: "HttpPush success",
-                    input: FirmwareUploadInput {
-                        method: FirmwareUploadMethod::HttpPush,
-                        outcome: Outcome::Ok,
-                        error: "",
-                    },
-                    expect: expected_firmware_upload(
-                        FirmwareUploadMethod::HttpPush,
-                        Outcome::Ok,
-                        "",
-                        None,
-                    ),
-                },
-                Check {
-                    scenario: "HttpPush failure",
-                    input: FirmwareUploadInput {
-                        method: FirmwareUploadMethod::HttpPush,
-                        outcome: Outcome::Error,
-                        error: "HTTP push failed",
-                    },
-                    expect: expected_firmware_upload(
-                        FirmwareUploadMethod::HttpPush,
-                        Outcome::Error,
-                        "HTTP push failed",
-                        Some((
-                            tracing::Level::ERROR,
-                            "preingestion_firmware_upload_finished",
-                            "Failed to upload firmware via HttpPushUri",
-                        )),
-                    ),
-                },
             ],
             observe_firmware_upload,
         );
     }
 
-    /// A declined multipart route writes its WARN and leaves the upload counter
-    /// alone: the fallback that follows records the upload's only result, so the
-    /// multipart failure series stays a count of real multipart failures.
-    #[test]
-    fn a_declined_multipart_route_does_not_count_as_an_upload_failure() {
-        let metrics = MetricsCapture::start();
-        let logs = capture_logs(|| {
-            emit(MultipartFirmwareUploadUnsupported {
-                bmc_ip_address: IpAddr::from([10, 0, 0, 6]),
-                error: "multipart is unsupported".to_string(),
-            });
-            emit(FirmwareUploadFinished::Succeeded {
-                method: FirmwareUploadMethod::HttpPush,
-            });
-        });
-
-        assert_eq!(logs.len(), 1, "only the declined route logs: {logs:?}");
-        assert_eq!(logs[0].level, tracing::Level::WARN);
-        assert_eq!(
-            logs[0].field("event_name"),
-            Some("preingestion_firmware_upload_multipart_unsupported"),
-        );
-        assert_eq!(
-            logs[0].field("metric_name"),
-            None,
-            "a declined route records no metric",
-        );
-        assert_eq!(
-            metrics.counter_delta(
-                "carbide_preingestion_firmware_upload_total",
-                &[("method", "multipart"), ("outcome", "error")],
-            ),
-            0.0,
-            "the fallback must not count against multipart failures",
-        );
-        assert_eq!(
-            metrics.counter_delta(
-                "carbide_preingestion_firmware_upload_total",
-                &[("method", "http_push"), ("outcome", "ok")],
-            ),
-            1.0,
-            "the upload's real result is the one the counter records",
-        );
-    }
-
-    /// `FirmwareUpgradeTaskFinished` counts every terminal task state.
-    /// Successes stay silent; failures also write the WARN record with
-    /// `address` and `error` as diagnostic context.
     #[test]
     fn firmware_upgrade_task_failures_own_the_warn_line() {
-        let metrics = MetricsCapture::start();
+        let metrics = MetricsCapture::owned();
         let logs = capture_logs(|| {
-            emit(FirmwareUpgradeTaskFinished::Ok {
-                firmware: FirmwareComponentLabel(FirmwareComponentType::Bmc),
-                final_state: UpgradeTaskFinalState::Completed,
-            });
-            emit(FirmwareUpgradeTaskFinished::Error {
-                firmware: FirmwareComponentLabel(FirmwareComponentType::Uefi),
-                final_state: UpgradeTaskFinalState::Exception,
+            metrics
+                .instrumentation()
+                .emit(FirmwareUpgradeTaskFinished::Ok {
+                    firmware: FirmwareComponentLabel(FirmwareComponentType::Bmc),
+                    final_state: UpgradeTaskFinalState::Completed,
+                });
+            metrics
+                .instrumentation()
+                .emit(FirmwareUpgradeTaskFinished::Error {
+                    firmware: FirmwareComponentLabel(FirmwareComponentType::Uefi),
+                    final_state: UpgradeTaskFinalState::Exception,
 
-                address: IpAddr::from([10, 0, 0, 6]),
-                error: "flash verification failed".to_string(),
-            });
+                    address: IpAddr::from([10, 0, 0, 6]),
+                    error: "flash verification failed".to_string(),
+                });
         });
 
         assert_eq!(logs.len(), 1, "only the failure logs: {logs:?}");
@@ -1231,23 +1094,20 @@ mod tests {
         );
     }
 
-    /// `UnnecessaryOperation` is successful only for operations whose target
-    /// is a durable power state. Restarts, powercycles, and reset calls ask the
+    /// A 409 is successful only for operations whose target is a durable
+    /// power state. Restarts, powercycles, and reset calls ask the
     /// BMC to perform a transition, so the same HTTP 409 remains an error.
     #[test]
     fn power_operation_classifies_unnecessary_operation() {
         value_scenarios!(run = |operation| operation.treats_unnecessary_as_ok();
             "state targets" {
                 PowerOperation::On => true,
-                PowerOperation::GracefulShutdown => true,
                 PowerOperation::ForceOff => true,
             }
 
             "transitions and reset calls" {
-                PowerOperation::GracefulRestart => false,
                 PowerOperation::ForceRestart => false,
                 PowerOperation::AcPowercycle => false,
-                PowerOperation::PowerCycle => false,
                 PowerOperation::BmcReset => false,
                 PowerOperation::ChassisReset => false,
             }
@@ -1257,24 +1117,34 @@ mod tests {
     #[derive(Clone, Copy)]
     enum PowerCall {
         Ok,
-        Unnecessary,
-        NotSupported(&'static str),
+        Conflict,
+        Unsupported,
+        Failed(&'static str),
     }
 
     impl PowerCall {
-        fn result(self) -> Result<(), RedfishError> {
+        fn result(self) -> Result<(), PlatformError> {
             match self {
                 Self::Ok => Ok(()),
-                Self::Unnecessary => Err(RedfishError::UnnecessaryOperation),
-                Self::NotSupported(error) => Err(RedfishError::NotSupported(error.to_string())),
+                Self::Conflict => Err(PlatformError::Bmc {
+                    status: 409,
+                    message_id: None,
+                    message: "already off".to_string(),
+                }),
+                Self::Unsupported => Err(PlatformError::Unsupported),
+                Self::Failed(message) => Err(PlatformError::Bmc {
+                    status: 500,
+                    message_id: None,
+                    message: message.to_string(),
+                }),
             }
         }
 
         fn metric_outcome(self, operation: PowerOperation) -> Outcome {
             match self {
                 Self::Ok => Outcome::Ok,
-                Self::Unnecessary if operation.treats_unnecessary_as_ok() => Outcome::Ok,
-                Self::Unnecessary | Self::NotSupported(_) => Outcome::Error,
+                Self::Conflict if operation.treats_unnecessary_as_ok() => Outcome::Ok,
+                Self::Conflict | Self::Unsupported | Self::Failed(_) => Outcome::Error,
             }
         }
     }
@@ -1296,7 +1166,9 @@ mod tests {
     fn observe_power_control(input: PowerControlInput) -> PowerControlObservation {
         use futures_util::FutureExt as _;
 
-        let metrics = MetricsCapture::start();
+        let test_meter = carbide_utils::test_support::test_meter::TestMeter::default();
+        let instrumentation = Instrumentation::new(test_meter.meter());
+        let metrics = MetricsCapture::for_registry(test_meter.registry());
         let metric_outcome = input.call.metric_outcome(input.operation);
         let operation_label = input.operation.label_value();
         let outcome_label = metric_outcome.label_value();
@@ -1306,6 +1178,7 @@ mod tests {
                 input.operation,
                 std::future::ready(input.call.result()),
                 input.log,
+                &instrumentation,
             )
             .now_or_never()
             .expect("ready future")
@@ -1451,7 +1324,7 @@ mod tests {
                     scenario: "workflow failure",
                     input: PowerControlInput {
                         operation: PowerOperation::ForceOff,
-                        call: PowerCall::NotSupported("power control unavailable"),
+                        call: PowerCall::Failed("power control unavailable"),
                         log: PowerControlLog::Step {
                             bmc_ip_address,
                             step: PowerControlStep::PowerOff,
@@ -1460,7 +1333,7 @@ mod tests {
                     expect: expected_power_control(
                         true,
                         Some(
-                            "Level(Error)|preingestion_power_control_finished|Failed to power off|operation=force_off|outcome=error|bmc=10.0.0.5|dpu=-|host=-|step=power_off|attempt=-|max=-|post_install=-|error=BMC vendor does not support this operation: power control unavailable",
+                            "Level(Error)|preingestion_power_control_finished|Failed to power off|operation=force_off|outcome=error|bmc=10.0.0.5|dpu=-|host=-|step=power_off|attempt=-|max=-|post_install=-|error=BMC request failed with HTTP status 500: power control unavailable",
                         ),
                     ),
                 },
@@ -1468,7 +1341,7 @@ mod tests {
                     scenario: "already-off workflow failure still logs but counts as ok",
                     input: PowerControlInput {
                         operation: PowerOperation::ForceOff,
-                        call: PowerCall::Unnecessary,
+                        call: PowerCall::Conflict,
                         log: PowerControlLog::Step {
                             bmc_ip_address,
                             step: PowerControlStep::PowerOff,
@@ -1477,7 +1350,7 @@ mod tests {
                     expect: expected_power_control(
                         true,
                         Some(
-                            "Level(Error)|preingestion_power_control_finished|Failed to power off|operation=force_off|outcome=ok|bmc=10.0.0.5|dpu=-|host=-|step=power_off|attempt=-|max=-|post_install=-|error=UnnecessaryOperation such as trying to turn on a machine that is already on.",
+                            "Level(Error)|preingestion_power_control_finished|Failed to power off|operation=force_off|outcome=ok|bmc=10.0.0.5|dpu=-|host=-|step=power_off|attempt=-|max=-|post_install=-|error=BMC request failed with HTTP status 409: already off",
                         ),
                     ),
                 },
@@ -1485,13 +1358,13 @@ mod tests {
                     scenario: "already-off recovery step",
                     input: PowerControlInput {
                         operation: PowerOperation::ForceOff,
-                        call: PowerCall::Unnecessary,
+                        call: PowerCall::Conflict,
                         log: PowerControlLog::RecoverySequence { bmc_ip_address },
                     },
                     expect: expected_power_control(
                         true,
                         Some(
-                            "Level(Debug)|preingestion_power_control_finished|Power off not needed|operation=force_off|outcome=ok|bmc=10.0.0.5|dpu=-|host=-|step=recovery_power_off_not_needed|attempt=-|max=-|post_install=-|error=UnnecessaryOperation such as trying to turn on a machine that is already on.",
+                            "Level(Debug)|preingestion_power_control_finished|Power off not needed|operation=force_off|outcome=ok|bmc=10.0.0.5|dpu=-|host=-|step=recovery_power_off_not_needed|attempt=-|max=-|post_install=-|error=BMC request failed with HTTP status 409: already off",
                         ),
                     ),
                 },
@@ -1499,7 +1372,7 @@ mod tests {
                     scenario: "retryable initial BMC reset",
                     input: PowerControlInput {
                         operation: PowerOperation::BmcReset,
-                        call: PowerCall::NotSupported("reset unavailable"),
+                        call: PowerCall::Failed("reset unavailable"),
                         log: PowerControlLog::InitialBmcReset {
                             bmc_ip_address,
                             attempt: 1,
@@ -1509,7 +1382,7 @@ mod tests {
                     expect: expected_power_control(
                         true,
                         Some(
-                            "Level(Warn)|preingestion_initial_bmc_reset_finished|Initial BMC reset failed; will retry|operation=bmc_reset|outcome=error|bmc=10.0.0.5|dpu=-|host=-|step=-|attempt=1|max=3|post_install=-|error=BMC vendor does not support this operation: reset unavailable",
+                            "Level(Warn)|preingestion_initial_bmc_reset_finished|Initial BMC reset failed; will retry|operation=bmc_reset|outcome=error|bmc=10.0.0.5|dpu=-|host=-|step=-|attempt=1|max=3|post_install=-|error=BMC request failed with HTTP status 500: reset unavailable",
                         ),
                     ),
                 },
@@ -1517,7 +1390,7 @@ mod tests {
                     scenario: "final initial BMC reset attempt",
                     input: PowerControlInput {
                         operation: PowerOperation::BmcReset,
-                        call: PowerCall::NotSupported("reset unavailable"),
+                        call: PowerCall::Failed("reset unavailable"),
                         log: PowerControlLog::InitialBmcReset {
                             bmc_ip_address,
                             attempt: 3,
@@ -1527,7 +1400,7 @@ mod tests {
                     expect: expected_power_control(
                         true,
                         Some(
-                            "Level(Warn)|preingestion_initial_bmc_reset_finished|Initial BMC reset failed; proceeding with preingestion without it|operation=bmc_reset|outcome=error|bmc=10.0.0.5|dpu=-|host=-|step=-|attempt=3|max=3|post_install=-|error=BMC vendor does not support this operation: reset unavailable",
+                            "Level(Warn)|preingestion_initial_bmc_reset_finished|Initial BMC reset failed; proceeding with preingestion without it|operation=bmc_reset|outcome=error|bmc=10.0.0.5|dpu=-|host=-|step=-|attempt=3|max=3|post_install=-|error=BMC request failed with HTTP status 500: reset unavailable",
                         ),
                     ),
                 },
@@ -1535,7 +1408,7 @@ mod tests {
                     scenario: "unsupported CEC reset",
                     input: PowerControlInput {
                         operation: PowerOperation::ChassisReset,
-                        call: PowerCall::NotSupported("reset is not supported"),
+                        call: PowerCall::Unsupported,
                         log: PowerControlLog::Step {
                             bmc_ip_address,
                             step: PowerControlStep::CecChassisReset,
@@ -1544,7 +1417,7 @@ mod tests {
                     expect: expected_power_control(
                         true,
                         Some(
-                            "Level(Error)|preingestion_power_control_finished|Chassis reset is not supported by current CEC firmware; host power cycle required|operation=chassis_reset|outcome=error|bmc=10.0.0.5|dpu=-|host=-|step=cec_chassis_reset_unsupported|attempt=-|max=-|post_install=-|error=BMC vendor does not support this operation: reset is not supported",
+                            "Level(Error)|preingestion_power_control_finished|Chassis reset is not supported by current CEC firmware; host power cycle required|operation=chassis_reset|outcome=error|bmc=10.0.0.5|dpu=-|host=-|step=cec_chassis_reset_unsupported|attempt=-|max=-|post_install=-|error=operation is unsupported",
                         ),
                     ),
                 },
@@ -1552,7 +1425,7 @@ mod tests {
                     scenario: "BFB platform power failure",
                     input: PowerControlInput {
                         operation: PowerOperation::ForceOff,
-                        call: PowerCall::NotSupported("host power unavailable"),
+                        call: PowerCall::Failed("host power unavailable"),
                         log: PowerControlLog::BfbPlatformPowercycle {
                             dpu_bmc_ip_address: IpAddr::from([10, 0, 0, 6]),
                             host_bmc_ip_address: bmc_ip_address,
@@ -1562,7 +1435,7 @@ mod tests {
                     expect: expected_power_control(
                         true,
                         Some(
-                            "Level(Error)|preingestion_bfb_platform_power_control_finished|Failed to power off host during BFB power cycle; will retry|operation=force_off|outcome=error|bmc=-|dpu=10.0.0.6|host=10.0.0.5|step=-|attempt=-|max=-|post_install=true|error=BMC vendor does not support this operation: host power unavailable",
+                            "Level(Error)|preingestion_bfb_platform_power_control_finished|Failed to power off host during BFB power cycle; will retry|operation=force_off|outcome=error|bmc=-|dpu=10.0.0.6|host=10.0.0.5|step=-|attempt=-|max=-|post_install=true|error=BMC request failed with HTTP status 500: host power unavailable",
                         ),
                     ),
                 },
@@ -1575,8 +1448,8 @@ mod tests {
     /// HELP text or adding log-only context to the Prometheus label set.
     #[test]
     fn power_control_counter_exposition_stays_stable() {
-        let metrics = MetricsCapture::start();
-        emit(PowerControlFinished {
+        let metrics = MetricsCapture::owned();
+        metrics.instrumentation().emit(PowerControlFinished {
             operation: PowerOperation::ForceOff,
             outcome: Outcome::Ok,
             bmc_ip_address: IpAddr::from([10, 0, 0, 5]),

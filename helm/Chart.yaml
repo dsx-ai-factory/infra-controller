@@ -11,6 +11,8 @@ keywords:
   - umbrella
 
 dependencies:
+  - name: nico-helm-common
+    version: "0.1.0"
   # Core components - mandatory, no condition. See helm/values.yaml.
   - name: nico-api
     version: "0.1.1"

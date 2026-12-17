@@ -22,10 +22,13 @@ use sqlx::postgres::PgRow;
 use sqlx::{FromRow, PgConnection, Row};
 
 use crate::DatabaseError;
+use crate::db_read::DbReader;
 
 /// History of health for a single Object
 #[derive(Debug, Clone)]
 struct DbHealthHistoryRecord {
+    id: i64,
+
     /// The ID of the object associated with the health record
     pub object_id: String,
 
@@ -39,6 +42,7 @@ struct DbHealthHistoryRecord {
 impl<'r> FromRow<'r, PgRow> for DbHealthHistoryRecord {
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
         Ok(DbHealthHistoryRecord {
+            id: row.try_get("id")?,
             object_id: row.try_get("object_id")?,
             health: row
                 .try_get::<sqlx::types::Json<health_report::HealthReport>, _>("health")?
@@ -83,23 +87,53 @@ impl HealthHistoryTableId {
 /// the history of health that has been observed by the object, starting with the
 /// newest.
 pub async fn find_by_object_ids(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     table_id: HealthHistoryTableId,
     ids: &[impl std::fmt::Display],
     // Only include records between the given start and end time
     start_time: Option<DateTime<Utc>>,
     end_time: Option<DateTime<Utc>>,
 ) -> Result<std::collections::HashMap<String, Vec<HealthHistoryRecord>>, DatabaseError> {
-    let mut qb = sqlx::QueryBuilder::new("SELECT object_id, health, time FROM ");
-    qb.push(table_id.sql_table());
-    qb.push(" WHERE object_id IN");
+    Ok(
+        find_page_by_object_ids(conn, table_id, ids, start_time, end_time, None)
+            .await?
+            .histories,
+    )
+}
 
-    qb.push(" (");
-    let mut separated = qb.separated(", ");
-    for id in ids {
-        separated.push_bind(id.to_string());
-    }
-    qb.push(")");
+/// Cursor for reading older matching records in descending history ID order.
+#[derive(Debug, Clone, Copy)]
+pub struct HistoryPageRequest {
+    /// Maximum total records across the requested objects.
+    pub size: std::num::NonZeroU32,
+    /// Exclusive upper bound on record IDs, absent on the first page.
+    pub before_id: Option<i64>,
+}
+
+/// One read across all matching objects. The final page has no continuation ID.
+#[derive(Debug)]
+pub struct HistoryPage {
+    /// Records grouped by object ID, newest record ID first within each group.
+    pub histories: std::collections::HashMap<String, Vec<HealthHistoryRecord>>,
+    /// Last included ID when more matching records exist.
+    pub next_before_id: Option<i64>,
+}
+
+/// Read matching records within the inclusive time bounds across the requested objects.
+/// Omitting the page returns the full history.
+pub async fn find_page_by_object_ids(
+    conn: impl DbReader<'_>,
+    table_id: HealthHistoryTableId,
+    ids: &[impl std::fmt::Display],
+    start_time: Option<DateTime<Utc>>,
+    end_time: Option<DateTime<Utc>>,
+    page: Option<HistoryPageRequest>,
+) -> Result<HistoryPage, DatabaseError> {
+    let mut qb = sqlx::QueryBuilder::new("SELECT id, object_id, health, time FROM ");
+    qb.push(table_id.sql_table());
+    qb.push(" WHERE object_id = ANY(")
+        .push_bind(ids.iter().map(ToString::to_string).collect::<Vec<_>>())
+        .push(")");
 
     if let Some(start_time) = start_time {
         qb.push(" AND time >= ");
@@ -110,13 +144,29 @@ pub async fn find_by_object_ids(
         qb.push_bind(end_time);
     }
 
+    if let Some(before_id) = page.and_then(|p| p.before_id) {
+        qb.push(" AND id < ").push_bind(before_id);
+    }
     qb.push(" ORDER BY id DESC");
+    if let Some(page) = page {
+        qb.push(" LIMIT ").push_bind(i64::from(page.size.get()) + 1);
+    }
 
     let query = qb.build_query_as();
-    let query_results: Vec<DbHealthHistoryRecord> = query
-        .fetch_all(txn)
+    let mut query_results: Vec<DbHealthHistoryRecord> = query
+        .fetch_all(conn)
         .await
         .map_err(|e| DatabaseError::query("find_health_history", e))?;
+
+    // The extra row tells us whether to return a continuation without a separate count.
+    let next_before_id = page.and_then(|page| {
+        let size = page.size.get() as usize;
+        if query_results.len() <= size {
+            return None;
+        }
+        query_results.truncate(size);
+        query_results.last().map(|record| record.id)
+    });
 
     let mut histories = std::collections::HashMap::new();
     for result in query_results.into_iter() {
@@ -124,7 +174,10 @@ pub async fn find_by_object_ids(
             histories.entry(result.object_id.clone()).or_default();
         records.push(result.into());
     }
-    Ok(histories)
+    Ok(HistoryPage {
+        histories,
+        next_before_id,
+    })
 }
 
 /// Compile-time SQL template for [`persist`]. The table name is spliced into a
@@ -182,7 +235,7 @@ pub async fn persist(
         HealthHistoryTableId::Rack => persist_query!("rack_health_history"),
     };
     let _query_result = sqlx::query(query)
-        .bind(object_id.to_string())
+        .bind(sqlx::types::Text(object_id))
         .bind(sqlx::types::Json(health))
         .bind(health_hash)
         .bind(chrono::Utc::now())
@@ -215,8 +268,8 @@ pub async fn update_object_ids(
         HealthHistoryTableId::Rack => update_object_ids_query!("rack_health_history"),
     };
     sqlx::query(query)
-        .bind(new_object_id.to_string())
-        .bind(old_object_id.to_string())
+        .bind(sqlx::types::Text(new_object_id))
+        .bind(sqlx::types::Text(old_object_id))
         .execute(txn)
         .await
         .map_err(|e| DatabaseError::query(query, e))?;
@@ -341,6 +394,51 @@ mod tests {
         SELECT * FROM new_history_record
         WHERE NOT EXISTS (SELECT health_hash FROM last_history_record WHERE last_history_record.health_hash = new_history_record.health_hash);";
         assert_eq!(persist_query!("rack_health_history"), original);
+    }
+
+    #[crate::sqlx_test]
+    async fn machine_health_history_retains_newest_250_records(
+        pool: PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        // Exercise the migrated machine retention trigger without provisioning a host.
+        let mut conn = pool.acquire().await?;
+        let object_id = "machine-health-history-retention-test";
+        const EXPECTED_LIMIT: usize = 250;
+        let reports: Vec<_> = (0..=EXPECTED_LIMIT)
+            .map(|i| health_with_alert(&format!("Alert{i}")))
+            .collect();
+
+        for report in &reports[..EXPECTED_LIMIT] {
+            persist(&mut conn, HealthHistoryTableId::Machine, &object_id, report).await?;
+        }
+        assert_eq!(
+            count_records(&mut conn, HealthHistoryTableId::Machine, object_id).await,
+            EXPECTED_LIMIT
+        );
+
+        persist(
+            &mut conn,
+            HealthHistoryTableId::Machine,
+            &object_id,
+            &reports[EXPECTED_LIMIT],
+        )
+        .await?;
+
+        let records = find_by_object_ids(
+            &mut *conn,
+            HealthHistoryTableId::Machine,
+            &[object_id],
+            None,
+            None,
+        )
+        .await?
+        .remove(object_id)
+        .expect("machine health history must exist after insertion");
+        let retained_reports: Vec<_> = records.into_iter().map(|record| record.health).collect();
+        let expected_reports: Vec<_> = reports.into_iter().skip(1).rev().collect();
+        assert_eq!(retained_reports, expected_reports);
+
+        Ok(())
     }
 
     #[crate::sqlx_test]
@@ -742,7 +840,7 @@ mod tests {
 
         // The full window returns both records.
         let all = find_by_object_ids(
-            &mut conn,
+            &mut *conn,
             HealthHistoryTableId::Machine,
             &ids,
             Some(before),
@@ -753,7 +851,7 @@ mod tests {
 
         // An end_time before the second write excludes it, leaving only AlertA.
         let first_only = find_by_object_ids(
-            &mut conn,
+            &mut *conn,
             HealthHistoryTableId::Machine,
             &ids,
             None,
@@ -770,7 +868,7 @@ mod tests {
 
         // A start_time after the first write excludes it, leaving only AlertB.
         let second_only = find_by_object_ids(
-            &mut conn,
+            &mut *conn,
             HealthHistoryTableId::Machine,
             &ids,
             Some(between),
@@ -787,7 +885,7 @@ mod tests {
 
         // A window entirely after both writes returns nothing.
         let future = find_by_object_ids(
-            &mut conn,
+            &mut *conn,
             HealthHistoryTableId::Machine,
             &ids,
             Some(after + chrono::Duration::hours(1)),

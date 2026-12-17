@@ -24,10 +24,11 @@
 //! operation, outcome}`. The pool wraps every client it hands out
 //! ([`super::implementation`]), so the one decorator covers every consumer
 //! -- machine-controller, spdm-controller, site-explorer, preingestion, and
-//! the rest -- without touching their call sites. The `operation` label is
-//! the trait method's own name, or a fixed compile-time label for a direct
-//! operation that needs response metadata unavailable through the trait. It
-//! is never a URL or other wire data.
+//! the rest -- without touching their call sites. The `operation` label
+//! normally matches the trait method name. Family-aware boot methods keep
+//! the labels of their original BIOS and boot-order operations. Direct calls
+//! that need response metadata unavailable through the trait also have fixed
+//! labels. None of these labels come from URLs or other wire data.
 //!
 //! This backend's `outcome` has a third value beyond the shared helper's
 //! ok/error: `unsupported`, for calls a vendor answers with a local
@@ -36,17 +37,18 @@
 //!
 //! Two kinds of methods are written out by hand rather than by the
 //! delegation macro. Password-bearing operations supply their password
-//! arguments to the instrumentation boundary, which sanitizes the error
-//! before either logging or returning it. And
-//! [`Redfish::ac_powercycle_supported_by_power`] is a local capability
-//! check with no BMC I/O to meter, so it delegates plainly.
+//! arguments to the instrumentation boundary, which sanitizes returned errors.
+//! Local capability checks perform no BMC I/O, so they delegate without
+//! recording an external call.
+//!
+//! All decorated consumers receive categorical NICo failure diagnostics without
+//! URLs or response text. Enabled dependency logs are separate from this boundary.
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use carbide_instrument::red;
-use carbide_utils::redfish::log_redfish_http_error;
 use libredfish::model::account_service::ManagerAccount;
 use libredfish::model::certificate::Certificate;
 use libredfish::model::component_integrity::{CaCertificate, ComponentIntegrities, Evidence};
@@ -65,10 +67,10 @@ use libredfish::model::{BootOption, ComputerSystem, Manager, ODataId};
 use libredfish::standard::RedfishStandard;
 use libredfish::{
     Assembly, BiosProfileType, BiosProfileVendor, Boot, BootInterfaceRef, BootOptions,
-    BootOverride, Chassis, Collection, EnabledDisabled, EthernetInterface, JobState,
-    MachineSetupStatus, ManagerResetType, NetworkAdapter, NetworkDeviceFunction, NetworkPort,
-    PCIeDevice, PowerState, Redfish, RedfishError, RedfishFuture, Resource, RoleId,
-    SpxNicModelAndName, Status, SystemPowerControl,
+    BootOverride, BossController, Chassis, Collection, EnabledDisabled, EthernetInterface,
+    HttpBootFamily, JobState, MachineSetupStatus, ManagerResetType, NetworkAdapter,
+    NetworkDeviceFunction, NetworkPort, PCIeDevice, PowerState, Redfish, RedfishError,
+    RedfishFuture, Resource, RoleId, SpxNicModelAndName, Status, SystemPowerControl,
 };
 
 /// The `backend` label every Redfish external call records under.
@@ -76,8 +78,9 @@ pub(super) const REDFISH_BACKEND: &str = "redfish";
 
 /// A [`Redfish`] client whose every call records the RED triad.
 pub(super) struct InstrumentedRedfish {
+    instrumentation: carbide_instrument::Instrumentation,
     inner: Box<dyn Redfish>,
-    /// Retained only to scrub an untrusted BMC response before it is logged or returned.
+    /// Retained to scrub known secrets from an untrusted BMC error before returning it.
     authentication_sensitive_values: Vec<String>,
 }
 
@@ -85,8 +88,10 @@ impl InstrumentedRedfish {
     pub(super) fn new(
         inner: Box<dyn Redfish>,
         authentication_sensitive_values: Vec<String>,
+        instrumentation: carbide_instrument::Instrumentation,
     ) -> Self {
         Self {
+            instrumentation,
             inner,
             authentication_sensitive_values: authentication_sensitive_values
                 .into_iter()
@@ -97,7 +102,8 @@ impl InstrumentedRedfish {
 
     /// Times a single Redfish call on the shared RED instrument. The client's
     /// authentication secrets and any password arguments belonging to this
-    /// operation are union-redacted before an error is logged or returned.
+    /// operation are union-redacted before an error is returned. The diagnostic
+    /// uses a fixed category, independently of the dependency's error text.
     async fn instrumented_redfish<'a, T, const N: usize>(
         &'a self,
         operation: &'static str,
@@ -105,6 +111,7 @@ impl InstrumentedRedfish {
         call: impl Future<Output = Result<T, RedfishError>> + 'a,
     ) -> Result<T, RedfishError> {
         instrumented_redfish_call(
+            &self.instrumentation,
             operation,
             true,
             self.authentication_sensitive_values
@@ -120,11 +127,12 @@ impl InstrumentedRedfish {
 /// Instruments client creation without changing its existing outcome contract:
 /// every initialization error remains an `error`, including `NotSupported`.
 pub(super) async fn instrumented_redfish_initialization<'a, T>(
+    instrumentation: &carbide_instrument::Instrumentation,
     operation: &'static str,
     sensitive_values: impl IntoIterator<Item = &'a str>,
     call: impl Future<Output = Result<T, RedfishError>>,
 ) -> Result<T, RedfishError> {
-    instrumented_redfish_call(operation, false, sensitive_values, call).await
+    instrumented_redfish_call(instrumentation, operation, false, sensitive_values, call).await
 }
 
 /// Records `NotSupported` as an expected `unsupported` outcome for ordinary
@@ -136,6 +144,7 @@ pub(super) async fn instrumented_redfish_initialization<'a, T>(
     fields(backend = REDFISH_BACKEND, operation = operation, outcome = tracing::field::Empty)
 )]
 async fn instrumented_redfish_call<'a, T>(
+    instrumentation: &carbide_instrument::Instrumentation,
     operation: &'static str,
     not_supported_is_expected: bool,
     sensitive_values: impl IntoIterator<Item = &'a str>,
@@ -152,7 +161,8 @@ async fn instrumented_redfish_call<'a, T>(
     let result = call.await;
     let external_duration = started.elapsed();
 
-    // Scrub untrusted response text before either logging or returning it.
+    // Returned errors retain their existing detail after known-secret scrubbing.
+    // The NICo diagnostic below never formats dependency text or URLs.
     let result = if sensitive_values.is_empty() {
         result
     } else {
@@ -167,6 +177,7 @@ async fn instrumented_redfish_call<'a, T>(
     };
     tracing::Span::current().record("outcome", outcome);
     red::record(
+        instrumentation,
         REDFISH_BACKEND,
         operation,
         outcome,
@@ -175,23 +186,20 @@ async fn instrumented_redfish_call<'a, T>(
     if let Err(error) = &result
         && !is_expected_not_supported
     {
+        // The existing `error` field intentionally contains a fixed category,
+        // independent of the scrubbed dependency detail returned to the caller.
         match error {
-            RedfishError::HTTPErrorCode {
-                url,
-                status_code,
-                response_body,
-            } => log_redfish_http_error(
-                REDFISH_BACKEND,
+            RedfishError::HTTPErrorCode { status_code, .. } => tracing::warn!(
+                backend = REDFISH_BACKEND,
                 operation,
-                url,
-                status_code.as_u16(),
-                response_body,
-                sensitive_values.iter().copied(),
+                http_status = status_code.as_u16(),
+                error = "http_error",
+                "external call failed"
             ),
             _ => tracing::warn!(
                 backend = REDFISH_BACKEND,
                 operation,
-                error = %error,
+                error = "redfish_error",
                 "external call failed"
             ),
         }
@@ -200,16 +208,18 @@ async fn instrumented_redfish_call<'a, T>(
 }
 
 /// Generates the delegating trait methods: each one passes its arguments to
-/// the inner client and records the RED triad with the method's own name as
-/// the `operation` label. Entries are the trait's signatures with the return
-/// type written as the `Ok` type only; the macro restores the
+/// the inner client and records the RED triad. The method name is the
+/// `operation` label unless an alias keeps an existing metric series.
+/// Entries give the `Ok` type; the macro restores the
 /// `RedfishFuture<Result<_, RedfishError>>` shell.
 macro_rules! delegate_with_red {
+    (@operation $method:ident => $alias:ident) => { stringify!($alias) };
+    (@operation $method:ident) => { stringify!($method) };
     ($(
         fn $method:ident<$lt:lifetime>(
             & $selflt:lifetime self
             $(, $arg:ident : $ty:ty )* $(,)?
-        ) -> $ok:ty;
+        ) -> $ok:ty $(=> $alias:ident)?;
     )+) => {
         $(
             fn $method<$lt>(
@@ -217,7 +227,7 @@ macro_rules! delegate_with_red {
                 $(, $arg : $ty )*
             ) -> RedfishFuture<$lt, Result<$ok, RedfishError>> {
                 Box::pin(self.instrumented_redfish(
-                    stringify!($method),
+                    delegate_with_red!(@operation $method $(=> $alias)?),
                     [],
                     self.inner.$method($( $arg ),*),
                 ))
@@ -239,6 +249,7 @@ impl Redfish for InstrumentedRedfish {
         fn get_software_inventories<'a>(&'a self) -> Vec<String>;
         fn get_tasks<'a>(&'a self) -> Vec<String>;
         fn get_task<'a>(&'a self, id: &'a str) -> Task;
+        fn cancel_task<'a>(&'a self, id: &'a str) -> bool;
         fn get_power_state<'a>(&'a self) -> PowerState;
         fn get_service_root<'a>(&'a self) -> ServiceRoot;
         fn get_systems<'a>(&'a self) -> Vec<String>;
@@ -283,6 +294,14 @@ impl Redfish for InstrumentedRedfish {
             selected_profile: BiosProfileType,
             oem_manager_profiles: &'a BiosProfileVendor,
         ) -> Option<String>;
+        fn machine_setup_for_http_boot<'a>(
+            &'a self,
+            boot_interface: Option<BootInterfaceRef<'a>>,
+            bios_profiles: &'a BiosProfileVendor,
+            selected_profile: BiosProfileType,
+            oem_manager_profiles: &'a BiosProfileVendor,
+            family: HttpBootFamily,
+        ) -> Option<String> => machine_setup;
         fn machine_setup_status<'a>(
             &'a self,
             boot_interface: Option<BootInterfaceRef<'a>>,
@@ -290,6 +309,11 @@ impl Redfish for InstrumentedRedfish {
         fn set_enable_onboard_nics<'a>(&'a self, enable_onboard_nics: EnabledDisabled) -> ();
         fn are_onboard_nics_enabled<'a>(&'a self) -> Option<EnabledDisabled>;
         fn is_bios_setup<'a>(&'a self, boot_interface: Option<BootInterfaceRef<'a>>) -> bool;
+        fn is_bios_setup_for_http_boot<'a>(
+            &'a self,
+            boot_interface: Option<BootInterfaceRef<'a>>,
+            family: HttpBootFamily,
+        ) -> bool => is_bios_setup;
         fn set_machine_password_policy<'a>(&'a self) -> ();
         fn lockdown<'a>(&'a self, target: EnabledDisabled) -> ();
         fn lockdown_status<'a>(&'a self) -> Status;
@@ -366,6 +390,11 @@ impl Redfish for InstrumentedRedfish {
             &'a self,
             boot_interface: BootInterfaceRef<'a>,
         ) -> Option<String>;
+        fn set_http_boot_first<'a>(
+            &'a self,
+            boot_interface: BootInterfaceRef<'a>,
+            family: HttpBootFamily,
+        ) -> Option<String> => set_boot_order_dpu_first;
         fn get_update_service<'a>(&'a self) -> UpdateService;
         fn get_base_mac_address<'a>(&'a self) -> Option<String>;
         fn lockdown_bmc<'a>(&'a self, target: EnabledDisabled) -> ();
@@ -380,7 +409,7 @@ impl Redfish for InstrumentedRedfish {
         fn set_host_rshim<'a>(&'a self, enabled: EnabledDisabled) -> ();
         fn get_host_rshim<'a>(&'a self) -> Option<EnabledDisabled>;
         fn set_idrac_lockdown<'a>(&'a self, enabled: EnabledDisabled) -> ();
-        fn get_boss_controller<'a>(&'a self) -> Option<String>;
+        fn get_boss_controller<'a>(&'a self) -> Option<BossController>;
         fn decommission_storage_controller<'a>(
             &'a self,
             controller_id: &'a str,
@@ -391,6 +420,11 @@ impl Redfish for InstrumentedRedfish {
             volume_name: &'a str,
         ) -> Option<String>;
         fn is_boot_order_setup<'a>(&'a self, boot_interface: BootInterfaceRef<'a>) -> bool;
+        fn is_http_boot_first<'a>(
+            &'a self,
+            boot_interface: BootInterfaceRef<'a>,
+            family: HttpBootFamily,
+        ) -> bool => is_boot_order_setup;
         fn get_component_integrities<'a>(&'a self) -> ComponentIntegrities;
         fn get_firmware_for_component<'a>(
             &'a self,
@@ -489,7 +523,7 @@ impl Redfish for InstrumentedRedfish {
         ))
     }
 
-    // MARK: - Local capability check
+    // MARK: - Local capability checks
 
     fn ac_powercycle_supported_by_power(&self) -> bool {
         // No BMC I/O happens here, so there is no external call to meter.
@@ -499,7 +533,7 @@ impl Redfish for InstrumentedRedfish {
 
 #[cfg(test)]
 mod tests {
-    use carbide_instrument::testing::{CapturedFieldKind, MetricsCapture};
+    use carbide_instrument::testing::{CapturedFieldKind, MetricsCapture, capture_logs_async};
     use carbide_secrets::credentials::{CredentialKey, CredentialType};
     use carbide_utils::redfish::redfish_basic_authorization_context;
 
@@ -507,7 +541,10 @@ mod tests {
     use crate::libredfish::test_support::RedfishSim;
     use crate::libredfish::{RedfishAuth, RedfishClientPool};
 
-    async fn sim_client(sim: &RedfishSim) -> InstrumentedRedfish {
+    async fn sim_client(
+        sim: &RedfishSim,
+        instrumentation: carbide_instrument::Instrumentation,
+    ) -> InstrumentedRedfish {
         let client = sim
             .create_client(
                 "localhost",
@@ -519,14 +556,42 @@ mod tests {
             )
             .await
             .expect("sim client");
-        InstrumentedRedfish::new(client, Vec::new())
+        InstrumentedRedfish::new(client, Vec::new(), instrumentation)
+    }
+
+    #[tokio::test]
+    async fn task_cancellation_delegates_and_records_metrics() {
+        let sim = RedfishSim::default();
+        let metrics = MetricsCapture::owned();
+        let client = sim_client(&sim, metrics.instrumentation().clone()).await;
+
+        // Protocol cases belong in libredfish; this proves the adapter forwards
+        // the task ID and meters cancellation through the same path as other calls.
+        assert!(
+            !client
+                .cancel_task("task-1")
+                .await
+                .expect("pending cancellation")
+        );
+        assert_eq!(sim.task_cancellation_requests(), vec!["task-1"]);
+        assert_eq!(
+            metrics.histogram_count_delta(
+                "carbide_external_call_duration_milliseconds",
+                &[
+                    ("backend", "redfish"),
+                    ("operation", "cancel_task"),
+                    ("outcome", "ok"),
+                ],
+            ),
+            1,
+        );
     }
 
     #[tokio::test]
     async fn ipmi_account_access_is_delegated() {
         let sim = RedfishSim::default();
         sim.seed_user("1", "site_pass");
-        let client = sim_client(&sim).await;
+        let client = sim_client(&sim, carbide_instrument::Instrumentation::noop()).await;
         client
             .enable_ipmi_account_access("1", "site_pass")
             .await
@@ -537,7 +602,7 @@ mod tests {
     #[tokio::test]
     async fn onboard_nics_methods_delegate_to_vendor_client() {
         let sim = RedfishSim::default();
-        let client = sim_client(&sim).await;
+        let client = sim_client(&sim, carbide_instrument::Instrumentation::noop()).await;
         assert_eq!(client.are_onboard_nics_enabled().await.unwrap(), None);
         let timepoint = sim.timepoint();
         for target in [EnabledDisabled::Enabled, EnabledDisabled::Disabled] {
@@ -563,9 +628,9 @@ mod tests {
     #[tokio::test]
     async fn ok_call_records_the_external_call_histogram() {
         let sim = RedfishSim::default();
-        let client = sim_client(&sim).await;
+        let metrics = MetricsCapture::owned();
+        let client = sim_client(&sim, metrics.instrumentation().clone()).await;
 
-        let metrics = MetricsCapture::start();
         assert_eq!(
             client.get_power_state().await.expect("sim power state"),
             PowerState::On,
@@ -587,17 +652,26 @@ mod tests {
     #[tokio::test]
     async fn failed_call_records_the_error_outcome_and_returns_the_error() {
         let sim = RedfishSim::default();
-        let client = sim_client(&sim).await;
+        let metrics = MetricsCapture::owned();
+        let client = sim_client(&sim, metrics.instrumentation().clone()).await;
 
-        let metrics = MetricsCapture::start();
-        let error = client
-            .change_password_by_id("2", "site_pass")
-            .await
-            .expect_err("no account id 2 is seeded");
-        assert!(
-            matches!(&error, RedfishError::UserNotFound(id) if id == "2"),
-            "expected UserNotFound(\"2\"), got {error:?}",
-        );
+        // The simulator echoes the missing account ID in a non-HTTP error.
+        // Preserve that returned error while the owned diagnostic stays categorical.
+        const PRIVATE_ACCOUNT: &str = "private-non-http-account";
+
+        let (result, logs) =
+            capture_logs_async(client.change_password_by_id(PRIVATE_ACCOUNT, "site_pass")).await;
+
+        let error = result.expect_err("the account is not seeded");
+        assert!(matches!(&error, RedfishError::UserNotFound(id) if id == PRIVATE_ACCOUNT));
+        let log = logs
+            .iter()
+            .find(|log| log.message == "external call failed")
+            .expect("failure diagnostic");
+        assert_eq!(log.field("error"), Some("redfish_error"));
+        assert_eq!(log.field("backend"), Some(REDFISH_BACKEND));
+        assert_eq!(log.field("operation"), Some("change_password_by_id"));
+        assert!(!format!("{log:?}").contains(PRIVATE_ACCOUNT));
 
         assert_eq!(
             metrics.histogram_count_delta(
@@ -613,20 +687,22 @@ mod tests {
     }
 
     #[test]
-    fn initialization_failure_is_redacted_before_logging_and_returning() {
+    fn initialization_wrapper_emits_category_and_scrubs_returned_password() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("current-thread runtime");
+        let metrics = MetricsCapture::owned();
         let mut result = None;
         let logs = carbide_instrument::testing::capture_logs(|| {
             result = Some(rt.block_on(instrumented_redfish_initialization::<()>(
+                metrics.instrumentation(),
                 "create_client",
                 ["secret"],
                 std::future::ready(Err(RedfishError::HTTPErrorCode {
-                    url: "https://bmc.example/redfish/v1".to_string(),
+                    url: "https://private-initialization-url/redfish/v1".to_string(),
                     status_code: http::StatusCode::UNAUTHORIZED,
                     response_body:
-                        r#"{"error":{"message":"credential s\u0065cret rejected"}}"#.to_string(),
+                        r#"{"error":{"message":"credential s\u0065cret rejected private-init-marker https://private-artifact-token/firmware"}}"#.to_string(),
                 })),
             )));
         });
@@ -639,11 +715,43 @@ mod tests {
         };
         let response: serde_json::Value =
             serde_json::from_str(&response_body).expect("redacted body remains valid JSON");
-        assert_eq!(response["error"]["message"], "credential REDACTED rejected");
+        assert_eq!(
+            response["error"]["message"],
+            "credential REDACTED rejected private-init-marker https://private-artifact-token/firmware"
+        );
 
         let log = logs.first().expect("one initialization failure log");
         assert_eq!(logs.len(), 1);
-        assert_eq!(log.field("error"), Some("credential REDACTED rejected"));
+        assert_eq!(log.field("error"), Some("http_error"));
+        for secret in ["secret", r#"s\u0065cret"#] {
+            assert!(
+                logs.iter().all(|log| !format!("{log:?}").contains(secret)),
+                "{secret}"
+            );
+        }
+        assert_eq!(log.field("backend"), Some(REDFISH_BACKEND));
+        assert_eq!(log.field("operation"), Some("create_client"));
+        assert_eq!(log.field("http_status"), Some("401"));
+        assert_eq!(log.field_kind("http_status"), Some(CapturedFieldKind::U64));
+        assert_eq!(log.field("url"), None);
+        for marker in [
+            "private-init-marker",
+            "private-artifact-token",
+            "private-initialization-url",
+        ] {
+            assert!(!format!("{log:?}").contains(marker), "{marker}");
+        }
+        assert_eq!(
+            metrics.histogram_count_delta(
+                "carbide_external_call_duration_milliseconds",
+                &[
+                    ("backend", "redfish"),
+                    ("operation", "create_client"),
+                    ("outcome", "error")
+                ],
+            ),
+            1,
+        );
     }
 
     /// The three-way outcome split: a vendor's local `NotSupported` answer
@@ -654,10 +762,11 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("current-thread runtime");
-        let metrics = MetricsCapture::start();
+        let metrics = MetricsCapture::owned();
         let logs = carbide_instrument::testing::capture_logs(|| {
             rt.block_on(async {
                 instrumented_redfish_call::<()>(
+                    metrics.instrumentation(),
                     "lockdown_status",
                     true,
                     [],
@@ -669,16 +778,17 @@ mod tests {
                 .expect_err("the refusal still propagates");
 
                 let error = instrumented_redfish_call::<()>(
+                    metrics.instrumentation(),
                     "lockdown_status",
                     true,
                     [],
                     std::future::ready(Err(RedfishError::HTTPErrorCode {
-                        url: "https://bmc.example/redfish/v1/Systems/1".to_string(),
+                        url: "https://private-operation-url/redfish/v1/Systems/1".to_string(),
                         status_code: http::StatusCode::INTERNAL_SERVER_ERROR,
                         response_body: r#"{
                             "error": {
                                 "@Message.ExtendedInfo": [{
-                                    "Message": "internal service error"
+                                    "Message": "private-operation-marker https://private-operation-artifact/firmware"
                                 }]
                             }
                         }"#
@@ -704,13 +814,17 @@ mod tests {
         );
         assert_eq!(log.field("backend"), Some(REDFISH_BACKEND));
         assert_eq!(log.field("operation"), Some("lockdown_status"));
-        assert_eq!(
-            log.field("url"),
-            Some("https://bmc.example/redfish/v1/Systems/1")
-        );
+        assert_eq!(log.field("url"), None);
         assert_eq!(log.field("http_status"), Some("500"));
         assert_eq!(log.field_kind("http_status"), Some(CapturedFieldKind::U64));
-        assert_eq!(log.field("error"), Some("internal service error"));
+        assert_eq!(log.field("error"), Some("http_error"));
+        for marker in [
+            "private-operation-marker",
+            "private-operation-artifact",
+            "private-operation-url",
+        ] {
+            assert!(!format!("{log:?}").contains(marker), "{marker}");
+        }
         assert_eq!(
             metrics.histogram_count_delta(
                 "carbide_external_call_duration_milliseconds",
@@ -738,7 +852,7 @@ mod tests {
     /// Verifies ordinary client failures remove plaintext, complete Basic
     /// header, and bare payload forms before crossing the client boundary.
     #[test]
-    fn ordinary_failure_redacts_authentication_secrets_before_logging_and_returning() {
+    fn decorated_http_failure_emits_category_and_scrubs_returned_authentication() {
         // Build a decorated client with the same redaction context retained by
         // the production pool for direct Basic authentication.
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -756,7 +870,11 @@ mod tests {
         let (basic_authorization, sensitive_values) =
             redfish_basic_authorization_context("root", Some("secret"));
         let basic_payload = sensitive_values[1].clone();
-        let client = InstrumentedRedfish::new(inner, sensitive_values);
+        let client = InstrumentedRedfish::new(
+            inner,
+            sensitive_values,
+            carbide_instrument::Instrumentation::noop(),
+        );
 
         // Return an untrusted BMC body that echoes each credential form,
         // including case-normalized schemes and a bare payload.
@@ -775,7 +893,8 @@ mod tests {
             )));
         });
 
-        // The returned error and emitted diagnostic must expose neither form.
+        // The returned error must scrub every authentication form. This NICo
+        // diagnostic uses a fixed category rather than the returned body.
         let error = result
             .expect("captured result")
             .expect_err("the simulated HTTP failure remains an error");
@@ -792,11 +911,18 @@ mod tests {
         let log = logs.first().expect("one ordinary failure log");
         assert_eq!(logs.len(), 1);
         assert_eq!(log.field("operation"), Some("get_system"));
-        assert_eq!(
-            log.field("error"),
-            Some(
-                "credential REDACTED or REDACTED or basic REDACTED or BASIC REDACTED or REDACTED rejected"
-            )
-        );
+        assert_eq!(log.field("error"), Some("http_error"));
+        // Inspect every captured field, not only the categorical `error` field.
+        for secret in [
+            "secret",
+            r#"s\u0065cret"#,
+            basic_authorization.as_str(),
+            basic_payload.as_str(),
+        ] {
+            assert!(
+                logs.iter().all(|log| !format!("{log:?}").contains(secret)),
+                "{secret}"
+            );
+        }
     }
 }

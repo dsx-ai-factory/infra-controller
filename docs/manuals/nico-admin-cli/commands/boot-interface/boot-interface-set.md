@@ -11,8 +11,7 @@ host (promotes it to the primary interface)
 
 ```text
 nico-admin-cli boot-interface set [--force-reconcile]
-[--reboot] [--extended] [--sort-by]
-[-h|--help] <MACHINE> <INTERFACE>
+[--reboot] [-h|--help] <MACHINE> <INTERFACE>
 ```
 
 ## DESCRIPTION
@@ -42,27 +41,9 @@ support. Sends reboot=true and force_reconcile=true; supporting servers
 treat it as reconciliation, while older servers force-restart the host
 after changing the target
 
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
-
 `-h, --help`
 
-Print help (see a summary with -h)
+Print help (see a summary with '-h')
 
 `<MACHINE>`
 

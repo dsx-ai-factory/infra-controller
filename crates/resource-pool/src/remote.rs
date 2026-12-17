@@ -45,7 +45,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use v1::operation_status::State;
 
-use crate::grpc::{GrpcResourcePoolBackend, GrpcResourcePoolError};
+use crate::provider::{ResourcePoolProvider, ResourcePoolProviderError};
 use crate::transaction::{DATABASE_WAIT_TIMEOUT, database_transaction};
 use crate::value::{ResourcePoolEligibility, ValueConversionError};
 
@@ -69,13 +69,14 @@ struct RecoveryCursor {
 }
 
 /// `RemoteResourcePool` executes requests for one known provider authority.
-/// Clones share admission capacity and the provider's connection pool.
+/// Clones share admission capacity and the provider handle.
 #[derive(Clone)]
 pub struct RemoteResourcePool {
     pool: PgPool,
+    instrumentation: carbide_instrument::Instrumentation,
     work_locks: WorkLockManagerHandle,
     authority_id: String,
-    provider: GrpcResourcePoolBackend,
+    provider: ResourcePoolProvider,
     operations: Arc<Semaphore>,
 }
 
@@ -91,7 +92,7 @@ pub enum RemoteResourcePoolError {
     Storage(Box<storage::RemoteAllocationError>),
     /// A provider call failed; its source retains the protocol status.
     #[error(transparent)]
-    Provider(#[from] GrpcResourcePoolError),
+    Provider(#[from] ResourcePoolProviderError),
     /// The operation lease could not be acquired.
     #[error(transparent)]
     Acquire(#[from] AcquireLockError),
@@ -130,18 +131,27 @@ impl From<storage::RemoteAllocationError> for RemoteResourcePoolError {
     }
 }
 
+impl db::TransactionVending for RemoteResourcePool {
+    #[track_caller]
+    fn txn_begin(&self) -> impl Future<Output = Result<db::Transaction<'static>, DatabaseError>> {
+        db::Transaction::begin_instrumented(&self.pool, &self.instrumentation)
+    }
+}
+
 impl RemoteResourcePool {
     /// `new` shares at most 32 operations across clones, with immediate `Busy`
     /// on excess admission. `authority_id` is the provider's already resolved
     /// stable identity; selecting or discovering a provider belongs to the caller.
     pub fn new(
         pool: PgPool,
+        instrumentation: carbide_instrument::Instrumentation,
         work_locks: WorkLockManagerHandle,
         authority_id: String,
-        provider: GrpcResourcePoolBackend,
+        provider: ResourcePoolProvider,
     ) -> Self {
         Self {
             pool,
+            instrumentation,
             work_locks,
             authority_id,
             provider,
@@ -155,9 +165,14 @@ impl RemoteResourcePool {
         &self.authority_id
     }
 
-    /// `provider` borrows the shared client used to register this provider's pools.
-    /// Registration and allocation therefore use the same connection and credentials.
-    pub fn provider(&self) -> &GrpcResourcePoolBackend {
+    /// A configured authority can only serve bindings for its own backend kind.
+    pub(super) fn serves(&self, kind: ResourcePoolBackendKind, authority_id: &str) -> bool {
+        kind.uses_provider() && self.provider.kind() == kind && self.authority_id == authority_id
+    }
+
+    /// `provider` borrows the shared handle used to register this provider's pools.
+    /// Registration and allocation therefore use the same gRPC or in-process service.
+    pub fn provider(&self) -> &ResourcePoolProvider {
         &self.provider
     }
 
@@ -575,7 +590,7 @@ impl RemoteResourcePool {
             _ => {}
         }
         let status = match self.recover(record).await {
-            Err(RemoteResourcePoolError::Provider(GrpcResourcePoolError::InvalidResponse(
+            Err(RemoteResourcePoolError::Provider(ResourcePoolProviderError::InvalidResponse(
                 reason,
             ))) => {
                 self.request_cancel(work_lock, record.allocation_id).await?;
@@ -695,7 +710,7 @@ impl RemoteResourcePool {
         &self,
         request_id: Uuid,
     ) -> Result<ResourcePoolAllocation, RemoteResourcePoolError> {
-        let mut txn = database_transaction(&self.pool).await?;
+        let mut txn = database_transaction(self).await?;
         let record = storage::load(&mut txn, request_id).await?;
         txn.commit().await?;
         record.ok_or(RemoteResourcePoolError::NotCurrent)
@@ -706,15 +721,14 @@ impl RemoteResourcePool {
         pool_name: &str,
         binding_id: Uuid,
     ) -> Result<ResourcePoolBinding, RemoteResourcePoolError> {
-        let mut txn = database_transaction(&self.pool).await?;
+        let mut txn = database_transaction(self).await?;
         let binding = binding::load(&mut txn, pool_name).await?;
         txn.commit().await?;
         let binding = binding.ok_or(RemoteResourcePoolError::InvalidRecord(
             "pool binding is missing",
         ))?;
         if binding.binding_id != binding_id
-            || binding.backend_kind != ResourcePoolBackendKind::Grpc
-            || binding.authority_id != self.authority_id
+            || !self.serves(binding.backend_kind, &binding.authority_id)
         {
             return Err(RemoteResourcePoolError::InvalidRecord(
                 "pool binding differs from the original authority",
@@ -730,7 +744,7 @@ impl RemoteResourcePool {
         state: AllocationState,
         cursor: &mut Option<RecoveryCursor>,
     ) -> Result<Vec<ResourcePoolAllocation>, DatabaseError> {
-        let mut txn = database_transaction(&self.pool).await?;
+        let mut txn = database_transaction(self).await?;
         let (after, through) = match *cursor {
             Some(cursor) => (Some(cursor.after), Some(cursor.through)),
             None => (None, storage::last_request_id(&mut txn, state).await?),
@@ -762,8 +776,8 @@ impl RemoteResourcePool {
     async fn transaction(
         &self,
         work_lock: &WorkLock,
-    ) -> Result<Transaction<'_>, RemoteResourcePoolError> {
-        let mut txn = database_transaction(&self.pool).await?;
+    ) -> Result<Transaction<'static>, RemoteResourcePoolError> {
+        let mut txn = database_transaction(self).await?;
         work_lock.fence_transaction(&mut txn).await?;
         Ok(txn)
     }
@@ -829,7 +843,9 @@ impl RemoteResourcePool {
         let mut txn = self.transaction(work_lock).await?;
         // Read the row after checking its deadline so callers see any
         // cancellation recorded here, or the unchanged state if it did not expire.
-        let _ = storage::request_cancel_if_expired(&mut txn, request_id).await?;
+        match storage::request_cancel_if_expired(&mut txn, request_id).await? {
+            db::ConditionalWrite::Applied(()) | db::ConditionalWrite::NotApplied(_) => {}
+        }
         let record = storage::load(&mut txn, request_id).await?;
         txn.commit().await?;
         record.ok_or(RemoteResourcePoolError::NotCurrent)
@@ -978,7 +994,7 @@ impl RemoteResourcePool {
 impl RemoteResourcePoolError {
     fn provider_code(&self) -> Option<tonic::Code> {
         match self {
-            Self::Provider(GrpcResourcePoolError::Rpc(error)) => Some(error.code()),
+            Self::Provider(ResourcePoolProviderError::Rpc(error)) => Some(error.code()),
             _ => None,
         }
     }
@@ -1032,7 +1048,7 @@ fn remaining(deadline: Instant) -> Result<Duration, RemoteResourcePoolError> {
 }
 
 fn call<T>(
-    future: impl Future<Output = Result<T, GrpcResourcePoolError>>,
+    future: impl Future<Output = Result<T, ResourcePoolProviderError>>,
 ) -> impl Future<Output = Result<T, RemoteResourcePoolError>> {
     // Keep the large gRPC future out of the coordinator's nested stack frames.
     // Box it before creating the async block so even an unpolled call stays small.
@@ -1060,15 +1076,15 @@ where
     }
 }
 
-fn retryable(error: &GrpcResourcePoolError) -> bool {
+fn retryable(error: &ResourcePoolProviderError) -> bool {
     // Each retry recovers the saved operation before deciding whether allocation
     // can be resent. Tonic can report transport failures as `Internal`, `Unknown`,
     // or `Cancelled`; none proves the provider rejected the operation.
     match error {
-        GrpcResourcePoolError::Connect(_)
-        | GrpcResourcePoolError::Busy
-        | GrpcResourcePoolError::DeadlineExceeded => true,
-        GrpcResourcePoolError::Rpc(error) => matches!(
+        ResourcePoolProviderError::Connect(_)
+        | ResourcePoolProviderError::Busy
+        | ResourcePoolProviderError::DeadlineExceeded => true,
+        ResourcePoolProviderError::Rpc(error) => matches!(
             error.code(),
             tonic::Code::Unavailable
                 | tonic::Code::DeadlineExceeded

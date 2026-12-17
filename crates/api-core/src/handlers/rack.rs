@@ -19,7 +19,7 @@ use std::str::FromStr;
 
 use ::rpc::errors::RpcDataConversionError;
 use ::rpc::forge::{self as rpc, HealthReportEntry};
-use carbide_instrument::{Event, emit};
+use carbide_instrument::{Event, Instrumentation};
 use carbide_rack::firmware_object::{
     rack_maintenance_access_token_key, rms_access_token_or_noauth,
 };
@@ -30,7 +30,7 @@ use carbide_uuid::rack::RackId;
 use carbide_uuid::switch::SwitchId;
 use component_manager::component_manager::{
     RackMaintenanceAccessToken, RackMaintenanceEligibility, RackMaintenanceRequestOutcome,
-    request_rack_maintenance_via_state_controller,
+    lock_nvlink_domain, nvlink_domain_for_rack, request_rack_maintenance_via_state_controller,
 };
 use db::{
     ObjectColumnFilter, WithTransaction, machine as db_machine, power_shelf as db_power_shelf,
@@ -38,9 +38,11 @@ use db::{
 };
 use futures_util::FutureExt;
 use health_report::HealthReportApplyMode;
+use itertools::Itertools;
 use model::machine::machine_search_config::MachineSearchConfig;
 use model::metadata::Metadata;
-use model::rack::{MaintenanceActivity, MaintenanceScope, RackState};
+use model::nvlink_domain::NvLinkDomainState;
+use model::rack::{MaintenanceActivity, MaintenanceScope};
 use tonic::{Request, Response, Status};
 
 use crate::CarbideError;
@@ -118,10 +120,8 @@ pub(crate) async fn find_by_ids(
         );
     }
 
-    let mut txn = api.txn_begin().await?;
-
     let racks = db::rack::find_by(
-        &mut txn,
+        api.pg_pool(),
         ObjectColumnFilter::List(db::rack::IdColumn, &rack_ids),
     )
     .await?;
@@ -130,8 +130,6 @@ pub(crate) async fn find_by_ids(
     for rack in racks {
         result.push(rack.into());
     }
-
-    txn.rollback_or_log("read-only load of racks by id").await;
 
     Ok(Response::new(rpc::RackList { racks: result }))
 }
@@ -156,10 +154,8 @@ pub(crate) async fn find_rack_state_histories(
         );
     }
 
-    let mut txn = api.txn_begin().await?;
-
     let results = db::state_history::find_by_object_ids(
-        &mut txn,
+        api.pg_pool(),
         db::state_history::StateHistoryTableId::Rack,
         &rack_ids,
     )
@@ -175,8 +171,6 @@ pub(crate) async fn find_rack_state_histories(
             },
         );
     }
-
-    txn.commit().await?;
 
     Ok(tonic::Response::new(response))
 }
@@ -194,6 +188,8 @@ pub(crate) async fn find_rack_health_histories(
         db::health_history::HealthHistoryTableId::Rack,
         request.start_time,
         request.end_time,
+        request.page_size,
+        &request.page_token,
     )
     .await
 }
@@ -252,6 +248,7 @@ struct RackForceDeleteAccessTokenCleanupFailed {
 }
 
 async fn delete_rack_maintenance_access_token_after_force_delete(
+    instrumentation: &Instrumentation,
     credential_manager: &dyn CredentialManager,
     rack_id: &RackId,
 ) {
@@ -259,7 +256,7 @@ async fn delete_rack_maintenance_access_token_after_force_delete(
         .delete_credentials(&rack_maintenance_access_token_key(rack_id))
         .await
     {
-        emit(RackForceDeleteAccessTokenCleanupFailed {
+        instrumentation.emit(RackForceDeleteAccessTokenCleanupFailed {
             rack_id: rack_id.clone(),
             error: error.to_string(),
         });
@@ -282,14 +279,11 @@ pub(crate) async fn admin_force_delete_rack(
 
     let mut txn = api.txn_begin().await?;
 
-    let rack_list = db_rack::find_by(
-        &mut txn,
-        ObjectColumnFilter::One(db_rack::IdColumn, &rack_id),
-    )
-    .await
-    .map_err(CarbideError::from)?;
+    let deleted = db_rack::final_delete(&mut txn, &rack_id)
+        .await
+        .map_err(CarbideError::from)?;
 
-    if rack_list.is_empty() {
+    if !deleted {
         return Err(CarbideError::NotFoundError {
             kind: "rack",
             id: rack_id.to_string(),
@@ -297,13 +291,10 @@ pub(crate) async fn admin_force_delete_rack(
         .into());
     }
 
-    db_rack::final_delete(&mut txn, &rack_id)
-        .await
-        .map_err(CarbideError::from)?;
-
     txn.commit().await?;
 
     delete_rack_maintenance_access_token_after_force_delete(
+        &api.instrumentation,
         api.credential_manager.as_ref(),
         &rack_id,
     )
@@ -326,7 +317,7 @@ pub(crate) async fn list_rack_health_reports(
         .ok_or_else(|| CarbideError::MissingArgument("rack_id"))?;
 
     let rack = db_rack::find_by(
-        api.db_reader().as_mut(),
+        api.pg_pool(),
         ObjectColumnFilter::One(db_rack::IdColumn, &rack_id),
     )
     .await
@@ -478,7 +469,7 @@ pub(crate) async fn get_rack_profile(
         .ok_or_else(|| CarbideError::MissingArgument("rack_id"))?;
 
     let rack = db_rack::find_by(
-        api.db_reader().as_mut(),
+        api.pg_pool(),
         ObjectColumnFilter::One(db_rack::IdColumn, &rack_id),
     )
     .await
@@ -628,6 +619,7 @@ struct RackMaintenanceTerminationAccessTokenCleanupFailed {
 }
 
 async fn delete_rack_maintenance_access_token_after_termination(
+    instrumentation: &Instrumentation,
     credential_manager: &dyn CredentialManager,
     rack_id: &RackId,
 ) {
@@ -635,7 +627,7 @@ async fn delete_rack_maintenance_access_token_after_termination(
         .delete_credentials(&rack_maintenance_access_token_key(rack_id))
         .await
     {
-        emit(RackMaintenanceTerminationAccessTokenCleanupFailed {
+        instrumentation.emit(RackMaintenanceTerminationAccessTokenCleanupFailed {
             rack_id: rack_id.clone(),
             error: error.to_string(),
         });
@@ -653,52 +645,54 @@ pub(crate) async fn terminate_rack_maintenance(
         .ok_or_else(|| CarbideError::InvalidArgument("rack_id is required".into()))?;
 
     let mut txn = api.txn_begin().await?;
-    if !db_rack::lock_for_update(txn.as_mut(), &rack_id)
+    let domain_id = nvlink_domain_for_rack(txn.as_mut(), &rack_id)
         .await
-        .map_err(CarbideError::from)?
-    {
-        return Err(CarbideError::NotFoundError {
-            kind: "rack",
-            id: rack_id.to_string(),
-        }
-        .into());
-    }
+        .map_err(component_manager_error_to_status)?;
+    let mut domain = lock_nvlink_domain(txn.as_mut(), &domain_id)
+        .await
+        .map_err(component_manager_error_to_status)?;
 
-    let mut rack = db_rack::find_by(
-        &mut txn,
-        ObjectColumnFilter::One(db_rack::IdColumn, &rack_id),
-    )
-    .await
-    .map_err(CarbideError::from)?
-    .pop()
-    .ok_or_else(|| CarbideError::NotFoundError {
-        kind: "rack",
-        id: rack_id.to_string(),
-    })?;
-
-    if !matches!(rack.controller_state.value, RackState::Maintenance { .. }) {
+    if !matches!(
+        domain.controller_state.value,
+        NvLinkDomainState::Maintenance { .. }
+    ) {
         return Err(CarbideError::InvalidArgument(format!(
-            "rack {rack_id} is not in maintenance (current: {:?})",
-            rack.controller_state.value
+            "the NVLink domain containing rack {rack_id} is not in maintenance (current: {})",
+            domain.controller_state.value
         ))
         .into());
     }
 
-    if !rack.config.maintenance_termination_requested {
-        rack.config.maintenance_termination_requested = true;
-        db_rack::update(txn.as_mut(), &rack_id, &rack.config)
-            .await
-            .map_err(CarbideError::from)?;
+    if !domain.config.maintenance_termination_requested {
+        domain.config.maintenance_termination_requested = true;
+        db::nvlink_domain::lifecycle::request_config(
+            txn.as_mut(),
+            &domain_id,
+            domain.config.version,
+            &domain.config,
+        )
+        .await
+        .map_err(CarbideError::from)?;
     }
+    let member_racks =
+        db::nvlink_domain::members::resolve_domain_members(txn.as_mut(), &domain.domain)
+            .await
+            .map_err(CarbideError::from)?
+            .into_iter()
+            .map(|member| member.rack_id)
+            .collect::<std::collections::BTreeSet<_>>();
     txn.commit().await?;
 
     // The database request is durable before external credential cleanup. The
-    // rack controller will still terminate if the credential store is unavailable.
-    delete_rack_maintenance_access_token_after_termination(
-        api.credential_manager.as_ref(),
-        &rack_id,
-    )
-    .await;
+    // Domain controller will still terminate if the credential store is unavailable.
+    for member_rack_id in &member_racks {
+        delete_rack_maintenance_access_token_after_termination(
+            &api.instrumentation,
+            api.credential_manager.as_ref(),
+            member_rack_id,
+        )
+        .await;
+    }
 
     tracing::info!(rack_id = %rack_id, "Rack maintenance termination requested");
     Ok(Response::new(rpc::RackMaintenanceTerminateResponse {}))
@@ -710,14 +704,19 @@ pub(crate) async fn on_demand_rack_maintenance(
 ) -> Result<Response<rpc::RackMaintenanceOnDemandResponse>, Status> {
     log_request_data_redacted("RackMaintenanceOnDemandRequest { redacted }");
 
+    let trace_id =
+        trace_propagation::correlation::from_headers(&request.metadata().clone().into_headers());
     let req = request.into_inner();
 
     let rack_id = req
         .rack_id
         .ok_or_else(|| CarbideError::InvalidArgument("rack_id is required".into()))?;
 
-    let rack = db_rack::find_by(
-        api.db_reader().as_mut(),
+    // Reject an unknown rack before validating its scope. Eligibility and
+    // pending requests belong to the rack's NVLink Domain and are checked
+    // atomically when the request is written.
+    db_rack::find_by(
+        api.pg_pool(),
         ObjectColumnFilter::One(db_rack::IdColumn, &rack_id),
     )
     .await
@@ -727,25 +726,6 @@ pub(crate) async fn on_demand_rack_maintenance(
         kind: "rack",
         id: rack_id.to_string(),
     })?;
-
-    if !matches!(
-        *rack.controller_state,
-        RackState::Ready | RackState::Error { .. }
-    ) {
-        return Err(CarbideError::InvalidArgument(format!(
-            "rack {} is not in ready or error state (current: {:?}). maintenance can only be requested when the rack is ready or in error",
-            rack_id, *rack.controller_state
-        ))
-        .into());
-    }
-
-    if rack.config.maintenance_requested.is_some() {
-        return Err(CarbideError::InvalidArgument(format!(
-            "on-demand maintenance for rack {} is already scheduled",
-            rack_id,
-        ))
-        .into());
-    }
 
     use rpc::maintenance_activity_config::Activity as ProtoActivity;
 
@@ -814,6 +794,7 @@ pub(crate) async fn on_demand_rack_maintenance(
     }
 
     let scope = MaintenanceScope {
+        action_id: None,
         machine_ids: proto_scope
             .machine_ids
             .iter()
@@ -834,6 +815,7 @@ pub(crate) async fn on_demand_rack_maintenance(
             .map_err(|e| CarbideError::InvalidArgument(format!("invalid power_shelf_id: {e}")))?,
         activities,
         requested_at: None,
+        requested_rack_id: None,
     };
 
     if !scope.is_full_rack() {
@@ -861,11 +843,7 @@ pub(crate) async fn on_demand_rack_maintenance(
             if !foreign.is_empty() {
                 return Err(CarbideError::InvalidArgument(format!(
                     "machine(s) [{}] do not belong to rack {rack_id}",
-                    foreign
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", "),
+                    foreign.iter().format(", "),
                 ))
                 .into());
             }
@@ -892,11 +870,7 @@ pub(crate) async fn on_demand_rack_maintenance(
             if !foreign.is_empty() {
                 return Err(CarbideError::InvalidArgument(format!(
                     "switch(es) [{}] do not belong to rack {rack_id}",
-                    foreign
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", "),
+                    foreign.iter().format(", "),
                 ))
                 .into());
             }
@@ -923,11 +897,7 @@ pub(crate) async fn on_demand_rack_maintenance(
             if !foreign.is_empty() {
                 return Err(CarbideError::InvalidArgument(format!(
                     "power shelf/shelves [{}] do not belong to rack {rack_id}",
-                    foreign
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", "),
+                    foreign.iter().format(", "),
                 ))
                 .into());
             }
@@ -940,12 +910,15 @@ pub(crate) async fn on_demand_rack_maintenance(
             token,
         });
 
-    let schedule_result = request_rack_maintenance_via_state_controller(
-        &api.database_connection,
-        &rack_id,
-        scope,
-        RackMaintenanceEligibility::AllowErrorRecovery,
-        maintenance_access_token,
+    let schedule_result = trace_propagation::correlation::scope(
+        trace_id,
+        request_rack_maintenance_via_state_controller(
+            api,
+            &rack_id,
+            scope,
+            RackMaintenanceEligibility::AllowErrorRecovery,
+            maintenance_access_token,
+        ),
     )
     .await;
 
@@ -956,15 +929,13 @@ pub(crate) async fn on_demand_rack_maintenance(
         ) => None,
         Ok(RackMaintenanceRequestOutcome::Busy) => Some(
             CarbideError::InvalidArgument(format!(
-                "on-demand maintenance for rack {} is already scheduled",
-                rack_id,
+                "maintenance of the NVLink domain containing rack {rack_id} is already scheduled",
             ))
             .into(),
         ),
         Ok(RackMaintenanceRequestOutcome::Deferred { state }) => Some(
             CarbideError::InvalidArgument(format!(
-                "rack {} is not in ready or error state (current: {:?}). maintenance can only be requested when the rack is ready or in error",
-                rack_id, state,
+                "the NVLink domain containing rack {rack_id} is not in ready or error state (current: {state}). maintenance can only be requested when the domain is ready or in error",
             ))
             .into(),
         ),
@@ -1048,9 +1019,12 @@ mod tests {
             run = |delete_fails: bool| {
                 let credential_manager = TestCredentialManager::default();
                 credential_manager.set_delete_credentials_failure(delete_fails);
-                let metrics = MetricsCapture::start();
+                let test_meter = carbide_utils::test_support::test_meter::TestMeter::default();
+                let instrumentation = Instrumentation::new(test_meter.meter());
+                let metrics = MetricsCapture::for_registry(test_meter.registry());
                 let logs = capture_logs(|| {
                     runtime.block_on(delete_rack_maintenance_access_token_after_force_delete(
+                        &instrumentation,
                         &credential_manager,
                         &rack_id,
                     ));

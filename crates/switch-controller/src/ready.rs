@@ -18,7 +18,8 @@
 //! Handler for SwitchControllerState::Ready.
 
 use carbide_uuid::switch::SwitchId;
-use db::switch as db_switch;
+use db::{TransactionVending as _, switch as db_switch};
+use model::nvlink_domain::is_rack_firmware_initiator;
 use model::switch::{ConfiguringState, Switch, SwitchControllerState, SwitchDecommissioningState};
 use state_controller::state_handler::{
     StateHandlerContext, StateHandlerError, StateHandlerOutcome,
@@ -48,7 +49,12 @@ pub async fn handle_ready(
     }
 
     if state.decommission_requested {
-        let mut txn = ctx.services.db_pool.begin().await?;
+        let mut txn = ctx
+            .services
+            .db_pool
+            .txn_begin()
+            .await
+            .map_err(StateHandlerError::from_transaction)?;
         db_switch::clear_decommission_requested(&mut txn, *switch_id).await?;
         return Ok(
             StateHandlerOutcome::transition(SwitchControllerState::Decommissioning {
@@ -70,7 +76,7 @@ pub async fn handle_ready(
     }
 
     if let Some(req) = &state.switch_reprovisioning_requested {
-        if !req.initiator.starts_with("rack-") {
+        if !is_rack_firmware_initiator(&req.initiator) {
             tracing::warn!(
                 initiator = %req.initiator,
                 "Unknown initiator for switch reprovisioning request",
@@ -79,11 +85,19 @@ pub async fn handle_ready(
                 "unknown initiator for switch reprovisioning request: {}",
                 req.initiator
             );
-            let mut txn = ctx.services.db_pool.begin().await?;
+            let mut txn = ctx
+                .services
+                .db_pool
+                .txn_begin()
+                .await
+                .map_err(StateHandlerError::from_transaction)?;
             db_switch::clear_switch_reprovisioning_requested(txn.as_mut(), *switch_id).await?;
             return Ok(
-                StateHandlerOutcome::transition(SwitchControllerState::Error { cause })
-                    .with_txn(txn),
+                StateHandlerOutcome::transition(SwitchControllerState::Error {
+                    cause,
+                    resume_bring_up: false,
+                })
+                .with_txn(txn),
             );
         }
 
@@ -93,7 +107,12 @@ pub async fn handle_ready(
                 initiator = %req.initiator,
                 "Rack reprovision request has no switch-relevant activities; clearing request"
             );
-            let mut txn = ctx.services.db_pool.begin().await?;
+            let mut txn = ctx
+                .services
+                .db_pool
+                .txn_begin()
+                .await
+                .map_err(StateHandlerError::from_transaction)?;
             db_switch::clear_switch_reprovisioning_requested(txn.as_mut(), *switch_id).await?;
             return Ok(StateHandlerOutcome::do_nothing().with_txn(txn));
         };

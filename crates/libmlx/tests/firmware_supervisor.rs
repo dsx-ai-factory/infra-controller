@@ -474,19 +474,38 @@ cat | '{helper}' | {{
 /// child waiting before launching a tool, or the kernel discards its exit status.
 #[tokio::test]
 async fn inherited_ignored_sigchld_does_not_discard_tool_status() {
-    let directory = tempfile::tempdir().expect("create ignored SIGCHLD fixture");
-    let helper = SUPERVISOR.replace('\'', "'\\''");
+    let directory = tempfile::Builder::new()
+        .prefix("ignored-sigchld=")
+        .tempdir()
+        .unwrap();
+    let signals = directory.path().join("signals");
+    std::os::unix::fs::symlink(SUPERVISOR, directory.path().join("supervisor")).unwrap();
+    // GNU env treats even an absolute command containing '=' as an environment assignment.
+    // Run the helper by relative name immediately after setting and recording SIG_IGN.
     let wrapper = write_script(
         directory.path(),
         "ignore-sigchld.sh",
-        &format!("trap '' CHLD\nexec '{helper}'"),
+        r#"cd "${0%/*}"
+exec env --ignore-signal=CHLD --list-signal-handling ./supervisor 2>signals"#,
     );
     let command = CommandSpec::new("/bin/sh")
         .args(["-c", "printf command-out; printf command-err >&2; exit 7"]);
     let output = FirmwareToolExecutor::with_supervisor_path(wrapper)
         .execute(&command, WATCHDOG)
         .await
-        .expect("helper resets inherited SIGCHLD disposition");
+        .unwrap_or_else(|error| {
+            panic!(
+                "helper failed to reset inherited SIGCHLD: {error}; {}",
+                fs::read_to_string(&signals).unwrap_or_default()
+            )
+        });
+    let signals = fs::read_to_string(signals).unwrap();
+    assert!(
+        signals
+            .lines()
+            .any(|line| line.contains("CHLD") && line.contains("IGNORE")),
+        "{signals}"
+    );
     assert_eq!(output.status.code(), Some(7));
     assert_eq!(output.stdout, b"command-out");
     assert_eq!(output.stderr, b"command-err");

@@ -22,10 +22,9 @@ use carbide_rack_controller::created::handle_created;
 use carbide_rack_controller::deleting::handle_deleting;
 use carbide_rack_controller::discovering::handle_discovering;
 use carbide_rack_controller::error_state::handle_error;
-use carbide_rack_controller::maintenance::handle_maintenance;
 use carbide_rack_controller::ready::handle_ready;
-use carbide_rack_controller::validating::handle_validating;
 use carbide_uuid::rack::RackId;
+use db::TransactionVending as _;
 use model::rack::{Rack, RackState, derive_rack_aggregate_health};
 use state_controller::db_write_batch::DbWriteBatch;
 use state_controller::state_handler::{
@@ -68,11 +67,22 @@ impl RackStateHandler {
         let Some(capabilities) = capabilities else {
             return;
         };
-        let previous = state
-            .health_reports
-            .merges
-            .get(COMPONENT_INVENTORY_HEALTH_SOURCE);
-        let mut desired = component_counts.missing_component_report(capabilities);
+        self.reconcile_health_report(
+            state,
+            COMPONENT_INVENTORY_HEALTH_SOURCE,
+            component_counts.missing_component_report(capabilities),
+            pending_db_writes,
+        );
+    }
+
+    fn reconcile_health_report(
+        &self,
+        state: &mut Rack,
+        source: &'static str,
+        mut desired: Option<health_report::HealthReport>,
+        pending_db_writes: &mut DbWriteBatch,
+    ) {
+        let previous = state.health_reports.merges.get(source);
 
         if let Some(desired) = desired.as_mut() {
             desired.update_in_alert_since(previous);
@@ -80,21 +90,18 @@ impl RackStateHandler {
 
         match (previous, desired) {
             (Some(_), None) => {
-                state
-                    .health_reports
-                    .merges
-                    .remove(COMPONENT_INVENTORY_HEALTH_SOURCE);
+                state.health_reports.merges.remove(source);
                 pending_db_writes.push(RemoveRackComponentHealth {
                     rack_id: state.id.clone(),
-                    source: COMPONENT_INVENTORY_HEALTH_SOURCE,
+                    source,
                 });
             }
             (Some(previous), Some(desired)) if previous.alerts == desired.alerts => {}
             (_, Some(desired)) => {
-                state.health_reports.merges.insert(
-                    COMPONENT_INVENTORY_HEALTH_SOURCE.to_string(),
-                    desired.clone(),
-                );
+                state
+                    .health_reports
+                    .merges
+                    .insert(source.to_string(), desired.clone());
                 pending_db_writes.push(PersistRackComponentHealth {
                     rack_id: state.id.clone(),
                     health_report: desired,
@@ -155,12 +162,11 @@ impl RackStateHandler {
             RackState::Discovering => {
                 handle_discovering(id, state, rack_profile_id.as_ref(), ctx).await
             }
-            RackState::Maintenance { maintenance_state } => {
-                handle_maintenance(id, state, rack_profile_id.as_ref(), maintenance_state, ctx)
-                    .await
-            }
-            RackState::Validating { validating_state } => {
-                handle_validating(id, state, validating_state, ctx).await
+            // Maintenance and validation run in the rack's NVLink Domain. A rack
+            // persisted mid-workflow by an earlier release returns to Ready;
+            // device requests it posted are aborted by their controllers.
+            RackState::Maintenance { .. } | RackState::Validating { .. } => {
+                leave_retired_workflow(id, state, controller_state, ctx).await
             }
             RackState::Ready => handle_ready(id, state, &config, ctx).await,
             RackState::Error {
@@ -171,6 +177,41 @@ impl RackStateHandler {
             RackState::Deleting => handle_deleting().await,
         }
     }
+}
+
+/// Returns a rack persisted mid-maintenance or mid-validation to Ready, and
+/// drops its maintenance request. The termination latch is consumed first,
+/// since it blocks every state change out of Maintenance.
+async fn leave_retired_workflow(
+    id: &RackId,
+    state: &mut Rack,
+    controller_state: &RackState,
+    ctx: &mut StateHandlerContext<'_, RackStateHandlerContextObjects>,
+) -> Result<StateHandlerOutcome<RackState>, StateHandlerError> {
+    tracing::info!(
+        rack_id = %id,
+        rack_state = %controller_state,
+        "Rack maintenance and validation run in the NVLink Domain, transitioning to Ready",
+    );
+    let mut txn = ctx
+        .services
+        .db_pool
+        .txn_begin()
+        .await
+        .map_err(StateHandlerError::from_transaction)?;
+    if matches!(controller_state, RackState::Maintenance { .. })
+        && state.config.maintenance_termination_requested
+    {
+        state.config = db::rack::consume_maintenance_termination_request(txn.as_mut(), id)
+            .await?
+            .config;
+    }
+    if state.config.maintenance_requested.is_some() || state.config.ingestion_in_progress {
+        state.config.maintenance_requested = None;
+        state.config.ingestion_in_progress = false;
+        db::rack::update(txn.as_mut(), id, &state.config).await?;
+    }
+    Ok(StateHandlerOutcome::transition(RackState::Ready).with_txn(txn))
 }
 
 #[async_trait::async_trait]
@@ -209,6 +250,14 @@ impl StateHandler for RackStateHandler {
 
         let capabilities = resolve_capabilities(id, state.rack_profile_id.as_ref(), ctx).cloned();
         let component_counts = RackComponentCounts::load(&ctx.services.db_pool, id).await?;
+        let firmware_health =
+            crate::firmware_health::load_report(&ctx.services.db_pool, state).await?;
+        self.reconcile_health_report(
+            state,
+            crate::firmware_health::SOURCE,
+            firmware_health,
+            ctx.pending_db_writes,
+        );
         self.reconcile_component_health(
             state,
             capabilities.as_ref(),

@@ -28,10 +28,69 @@ func TestAPIExpectedPowerShelfCreateRequest_Validate(t *testing.T) {
 	validBmcIpAddress := "192.168.1.100"
 
 	tests := []struct {
-		desc      string
-		obj       APIExpectedPowerShelfCreateRequest
-		expectErr bool
+		desc          string
+		obj           APIExpectedPowerShelfCreateRequest
+		expectErr     bool
+		expectedError string
 	}{
+		{
+			desc: "DefaultBmcUsername with 16 multibyte characters",
+			obj: APIExpectedPowerShelfCreateRequest{
+				BmcMacAddress:      "00:11:22:33:44:55",
+				ShelfSerialNumber:  "SERIAL123",
+				SiteID:             "550e8400-e29b-41d4-a716-446655440000",
+				DefaultBmcUsername: cutil.GetPtr(strings.Repeat("é", 16)),
+			},
+		},
+		{
+			desc: "DefaultBmcUsername with 17 multibyte characters",
+			obj: APIExpectedPowerShelfCreateRequest{
+				BmcMacAddress:      "00:11:22:33:44:55",
+				ShelfSerialNumber:  "SERIAL123",
+				SiteID:             "550e8400-e29b-41d4-a716-446655440000",
+				DefaultBmcUsername: cutil.GetPtr(strings.Repeat("é", 17)),
+			},
+			expectErr:     true,
+			expectedError: "defaultBmcUsername: BMC username must be 16 characters or less.",
+		},
+		{
+			desc: "DefaultBmcPassword with 255 multibyte characters",
+			obj: APIExpectedPowerShelfCreateRequest{
+				BmcMacAddress:      "00:11:22:33:44:55",
+				ShelfSerialNumber:  "SERIAL123",
+				SiteID:             "550e8400-e29b-41d4-a716-446655440000",
+				DefaultBmcPassword: cutil.GetPtr(strings.Repeat("é", 255)),
+			},
+		},
+		{
+			desc: "DefaultBmcPassword with 256 multibyte characters",
+			obj: APIExpectedPowerShelfCreateRequest{
+				BmcMacAddress:      "00:11:22:33:44:55",
+				ShelfSerialNumber:  "SERIAL123",
+				SiteID:             "550e8400-e29b-41d4-a716-446655440000",
+				DefaultBmcPassword: cutil.GetPtr(strings.Repeat("é", 256)),
+			},
+			expectErr:     true,
+			expectedError: "defaultBmcPassword: BMC password must be 255 characters or less.",
+		},
+		{
+			desc: "ShelfSerialNumber with 32 multibyte characters",
+			obj: APIExpectedPowerShelfCreateRequest{
+				BmcMacAddress:     "00:11:22:33:44:55",
+				ShelfSerialNumber: strings.Repeat("é", 32),
+				SiteID:            "550e8400-e29b-41d4-a716-446655440000",
+			},
+		},
+		{
+			desc: "ShelfSerialNumber with 33 multibyte characters",
+			obj: APIExpectedPowerShelfCreateRequest{
+				BmcMacAddress:     "00:11:22:33:44:55",
+				ShelfSerialNumber: strings.Repeat("é", 33),
+				SiteID:            "550e8400-e29b-41d4-a716-446655440000",
+			},
+			expectErr:     true,
+			expectedError: "shelfSerialNumber: Shelf serial number must be 32 characters or less.",
+		},
 		{
 			desc: "ok when all required fields are provided",
 			obj: APIExpectedPowerShelfCreateRequest{
@@ -116,27 +175,29 @@ func TestAPIExpectedPowerShelfCreateRequest_Validate(t *testing.T) {
 			},
 			expectErr: true,
 		},
-		// Boundary tests for BMC password (max 20 characters)
+		// Boundary tests for BMC password (max 255 characters)
 		{
-			desc: "ok when BMC password is exactly 20 characters",
+			desc: "ok when BMC password is exactly 255 characters",
 			obj: APIExpectedPowerShelfCreateRequest{
 				SiteID:             "550e8400-e29b-41d4-a716-446655440000",
 				BmcMacAddress:      "00:11:22:33:44:55",
 				DefaultBmcUsername: &validUsername,
-				DefaultBmcPassword: cutil.GetPtr(strings.Repeat("a", 20)),
+				DefaultBmcPassword: cutil.GetPtr(strings.Repeat("a", 255)),
 				ShelfSerialNumber:  validShelfSerial,
 			},
 			expectErr: false,
 		},
 		{
-			desc: "error when BMC password is 21 characters (over limit)",
+			desc: "error when BMC password is 256 characters (over limit)",
 			obj: APIExpectedPowerShelfCreateRequest{
+				SiteID:             "550e8400-e29b-41d4-a716-446655440000",
 				BmcMacAddress:      "00:11:22:33:44:55",
 				DefaultBmcUsername: &validUsername,
-				DefaultBmcPassword: cutil.GetPtr(strings.Repeat("a", 21)),
+				DefaultBmcPassword: cutil.GetPtr(strings.Repeat("a", 256)),
 				ShelfSerialNumber:  validShelfSerial,
 			},
-			expectErr: true,
+			expectErr:     true,
+			expectedError: "defaultBmcPassword: BMC password must be 255 characters or less.",
 		},
 		// Boundary tests for shelf serial number (max 32 characters)
 		{
@@ -291,6 +352,9 @@ func TestAPIExpectedPowerShelfCreateRequest_Validate(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.desc, func(t *testing.T) {
 			err := tc.obj.Validate()
+			if tc.expectedError != "" {
+				assert.EqualError(t, err, tc.expectedError)
+			}
 			assert.Equal(t, tc.expectErr, err != nil)
 			if err != nil {
 				fmt.Println(err.Error())
@@ -362,10 +426,53 @@ func TestAPIExpectedPowerShelfUpdateRequest_Validate(t *testing.T) {
 	validPassword := "password123"
 
 	tests := []struct {
-		desc      string
-		obj       APIExpectedPowerShelfUpdateRequest
-		expectErr bool
+		desc          string
+		obj           APIExpectedPowerShelfUpdateRequest
+		expectErr     bool
+		expectedError string
 	}{
+		{
+			desc: "DefaultBmcUsername with 16 multibyte characters",
+			obj: APIExpectedPowerShelfUpdateRequest{
+				DefaultBmcUsername: cutil.GetPtr(strings.Repeat("é", 16)),
+			},
+		},
+		{
+			desc: "DefaultBmcUsername with 17 multibyte characters",
+			obj: APIExpectedPowerShelfUpdateRequest{
+				DefaultBmcUsername: cutil.GetPtr(strings.Repeat("é", 17)),
+			},
+			expectErr:     true,
+			expectedError: "defaultBmcUsername: BMC Username must be 1-16 characters.",
+		},
+		{
+			desc: "DefaultBmcPassword with 255 multibyte characters",
+			obj: APIExpectedPowerShelfUpdateRequest{
+				DefaultBmcPassword: cutil.GetPtr(strings.Repeat("é", 255)),
+			},
+		},
+		{
+			desc: "DefaultBmcPassword with 256 multibyte characters",
+			obj: APIExpectedPowerShelfUpdateRequest{
+				DefaultBmcPassword: cutil.GetPtr(strings.Repeat("é", 256)),
+			},
+			expectErr:     true,
+			expectedError: "defaultBmcPassword: BMC Password must be 1-255 characters.",
+		},
+		{
+			desc: "ShelfSerialNumber with 32 multibyte characters",
+			obj: APIExpectedPowerShelfUpdateRequest{
+				ShelfSerialNumber: cutil.GetPtr(strings.Repeat("é", 32)),
+			},
+		},
+		{
+			desc: "ShelfSerialNumber with 33 multibyte characters",
+			obj: APIExpectedPowerShelfUpdateRequest{
+				ShelfSerialNumber: cutil.GetPtr(strings.Repeat("é", 33)),
+			},
+			expectErr:     true,
+			expectedError: "shelfSerialNumber: Shelf Serial Number must be 1-32 characters.",
+		},
 		{
 			desc: "ok when all fields are provided",
 			obj: APIExpectedPowerShelfUpdateRequest{
@@ -460,23 +567,23 @@ func TestAPIExpectedPowerShelfUpdateRequest_Validate(t *testing.T) {
 			},
 			expectErr: true,
 		},
-		// Boundary tests for BMC password (max 20 characters)
+		// Boundary tests for BMC password (max 255 characters)
 		{
-			desc: "ok when BMC password is exactly 20 characters",
+			desc: "ok when BMC password is exactly 255 characters",
 			obj: APIExpectedPowerShelfUpdateRequest{
 				ShelfSerialNumber:  &validShelfSerial,
 				DefaultBmcUsername: &validUsername,
-				DefaultBmcPassword: cutil.GetPtr(strings.Repeat("a", 20)),
+				DefaultBmcPassword: cutil.GetPtr(strings.Repeat("a", 255)),
 				Labels:             map[string]string{"env": "test"},
 			},
 			expectErr: false,
 		},
 		{
-			desc: "error when BMC password is 21 characters (over limit)",
+			desc: "error when BMC password is 256 characters (over limit)",
 			obj: APIExpectedPowerShelfUpdateRequest{
 				ShelfSerialNumber:  &validShelfSerial,
 				DefaultBmcUsername: &validUsername,
-				DefaultBmcPassword: cutil.GetPtr(strings.Repeat("a", 21)),
+				DefaultBmcPassword: cutil.GetPtr(strings.Repeat("a", 256)),
 				Labels:             map[string]string{"env": "test"},
 			},
 			expectErr: true,
@@ -556,6 +663,9 @@ func TestAPIExpectedPowerShelfUpdateRequest_Validate(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.desc, func(t *testing.T) {
 			err := tc.obj.Validate()
+			if tc.expectedError != "" {
+				assert.EqualError(t, err, tc.expectedError)
+			}
 			assert.Equal(t, tc.expectErr, err != nil)
 			if err != nil {
 				fmt.Println(err.Error())
@@ -639,16 +749,17 @@ func TestNewAPIExpectedPowerShelfWithSite(t *testing.T) {
 	siteID := uuid.New()
 	epsID := uuid.New()
 
-	t.Run("maps Site when provided", func(t *testing.T) {
+	t.Run("maps Site summary without registration credentials", func(t *testing.T) {
 		site := &cdbm.Site{
-			ID:                       siteID,
-			Name:                     "Test Site",
-			Org:                      "test-org",
-			InfrastructureProviderID: uuid.New(),
-			IsSerialConsoleEnabled:   false,
-			Status:                   "active",
-			Created:                  time.Now(),
-			Updated:                  time.Now(),
+			ID:                          siteID,
+			Name:                        "Test Site",
+			InfrastructureProviderID:    uuid.New(),
+			IsSerialConsoleEnabled:      false,
+			Status:                      cdbm.SiteStatusRegistered,
+			RegistrationToken:           cutil.GetPtr("test-registration-token"),
+			RegistrationTokenExpiration: cutil.GetPtr(time.Now()),
+			Created:                     time.Now(),
+			Updated:                     time.Now(),
 		}
 
 		dbEPS := &cdbm.ExpectedPowerShelf{
@@ -665,10 +776,20 @@ func TestNewAPIExpectedPowerShelfWithSite(t *testing.T) {
 
 		apiEPS := NewAPIExpectedPowerShelf(dbEPS)
 		assert.NotNil(t, apiEPS)
-		assert.NotNil(t, apiEPS.Site)
+		require.NotNil(t, apiEPS.Site)
 		assert.Equal(t, siteID.String(), apiEPS.Site.ID)
 		assert.Equal(t, "Test Site", apiEPS.Site.Name)
-		assert.Equal(t, "test-org", apiEPS.Site.Org)
+		assert.Equal(t, site.InfrastructureProviderID.String(), apiEPS.Site.InfrastructureProviderID)
+
+		raw, err := json.Marshal(apiEPS)
+		require.NoError(t, err)
+		var response struct {
+			Site map[string]json.RawMessage `json:"site"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &response))
+		require.Contains(t, response.Site, "id")
+		assert.NotContains(t, response.Site, "registrationToken")
+		assert.NotContains(t, response.Site, "registrationTokenExpiration")
 	})
 
 	t.Run("handles nil Site gracefully", func(t *testing.T) {

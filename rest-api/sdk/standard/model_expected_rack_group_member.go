@@ -24,6 +24,8 @@ var _ MappedNullable = &ExpectedRackGroupMember{}
 
 // ExpectedRackGroupMember External device identity; the case-sensitive tuple (type, manufacturer, id) is unique within a group.
 type ExpectedRackGroupMember struct {
+	// Rack-unit (U) position, or null when unknown.
+	Position NullableUint32 `json:"position,omitempty"`
 	// Case-sensitive REST rack component type. NVSwitch maps to Switch in Core.
 	Type string `json:"type"`
 	// Non-blank manufacturer name.
@@ -52,6 +54,49 @@ func NewExpectedRackGroupMember(type_ string, manufacturer string, id string) *E
 func NewExpectedRackGroupMemberWithDefaults() *ExpectedRackGroupMember {
 	this := ExpectedRackGroupMember{}
 	return &this
+}
+
+// GetPosition returns the Position field value if set, zero value otherwise (both if not set or set to explicit null).
+func (o *ExpectedRackGroupMember) GetPosition() uint32 {
+	if o == nil || IsNil(o.Position.Get()) {
+		var ret uint32
+		return ret
+	}
+	return *o.Position.Get()
+}
+
+// GetPositionOk returns a tuple with the Position field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
+func (o *ExpectedRackGroupMember) GetPositionOk() (*uint32, bool) {
+	if o == nil {
+		return nil, false
+	}
+	return o.Position.Get(), o.Position.IsSet()
+}
+
+// HasPosition returns a boolean if a field has been set.
+func (o *ExpectedRackGroupMember) HasPosition() bool {
+	if o != nil && o.Position.IsSet() {
+		return true
+	}
+
+	return false
+}
+
+// SetPosition gets a reference to the given NullableUint32 and assigns it to the Position field.
+func (o *ExpectedRackGroupMember) SetPosition(v uint32) {
+	o.Position.Set(&v)
+}
+
+// SetPositionNil sets the value for Position to be an explicit nil
+func (o *ExpectedRackGroupMember) SetPositionNil() {
+	o.Position.Set(nil)
+}
+
+// UnsetPosition ensures that no value is present for Position, not even an explicit nil
+func (o *ExpectedRackGroupMember) UnsetPosition() {
+	o.Position.Unset()
 }
 
 // GetType returns the Type field value
@@ -136,6 +181,9 @@ func (o ExpectedRackGroupMember) MarshalJSON() ([]byte, error) {
 
 func (o ExpectedRackGroupMember) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
+	if o.Position.IsSet() {
+		toSerialize["position"] = o.Position.Get()
+	}
 	toSerialize["type"] = o.Type
 	toSerialize["manufacturer"] = o.Manufacturer
 	toSerialize["id"] = o.Id
@@ -143,29 +191,6 @@ func (o ExpectedRackGroupMember) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *ExpectedRackGroupMember) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"type",
-		"manufacturer",
-		"id",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varExpectedRackGroupMember := _ExpectedRackGroupMember{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -178,6 +203,38 @@ func (o *ExpectedRackGroupMember) UnmarshalJSON(data []byte) (err error) {
 	*o = ExpectedRackGroupMember(varExpectedRackGroupMember)
 
 	return err
+}
+
+func (o *ExpectedRackGroupMember) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"type",
+		"manufacturer",
+		"id",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into ExpectedRackGroupMember")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varExpectedRackGroupMember := _ExpectedRackGroupMember{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varExpectedRackGroupMember)
+	if err != nil {
+		return err
+	}
+
+	*o = ExpectedRackGroupMember(varExpectedRackGroupMember)
+	return nil
 }
 
 type NullableExpectedRackGroupMember struct {

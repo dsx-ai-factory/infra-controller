@@ -15,12 +15,20 @@
  * limitations under the License.
  */
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use carbide_firmware::downloader::FirmwareDownloadConfig;
+use carbide_libmlx_model::firmware::{
+    DEFAULT_POST_RESET_VERIFY_RETRY_INTERVAL_SECONDS, DEFAULT_POST_RESET_VERIFY_TIMEOUT_SECONDS,
+    FirmwareDeliveryMode, FirmwareSpec,
+};
 use carbide_utils::config::as_duration;
 use chrono::Duration;
 use duration_str::deserialize_duration_chrono;
+use model::machine::HostMachine;
+use model::machine::nic_firmware::initial::NicFirmwarePreparationTarget;
+use model::machine::nic_firmware::{NicFirmwareActivation, NicFirmwareExecutionOptions};
 use serde::{Deserialize, Serialize};
 
 /// Global firmware management settings controlling
@@ -28,16 +36,31 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct FirmwareGlobal {
+    /// Check selected NIC firmware during ingestion, ordinary instance release
+    /// and automatic idle Ready maintenance.
+    /// Defaults to false; changes require a Core restart. Already-admitted
+    /// operations continue while disabled. Release retains unresolved writes
+    /// and waits if resolving them needs a new flash while updates are disabled
+    /// or no profile is selected. Keep this disabled while upgrading all Core
+    /// replicas before enabling idle updates. Older builds reject persisted
+    /// idle requests, including unreserved ones; disabling does not remove them
+    /// or make rollback compatible.
+    #[serde(default)]
+    pub nic_firmware_updates_enabled: bool,
+    /// Qualified host and NIC combinations for new flashes. An empty list
+    /// qualifies no hardware. Each entry specifies its tested activation options.
+    /// Identity fields contain 1–256 UTF-8 bytes, without surrounding whitespace
+    /// or control characters. Vendor/product/part-number/PSID tuples must be unique.
+    #[serde(default, deserialize_with = "deserialize_nic_firmware_platforms")]
+    pub nic_firmware_platforms: Vec<NicFirmwarePlatform>,
     /// Enables automatic host firmware updates via the
     /// background firmware manager.
     #[serde(default)]
     pub autoupdate: bool,
-    /// Host model names to force-enable autoupdate on,
-    /// regardless of the global `autoupdate` setting.
+    /// Legacy field. Automatic host selection does not read it.
     #[serde(default)]
     pub host_enable_autoupdate: Vec<String>,
-    /// Host model names to force-disable autoupdate on,
-    /// regardless of the global `autoupdate` setting.
+    /// Host machine IDs excluded from automatic host selection.
     #[serde(default)]
     pub host_disable_autoupdate: Vec<String>,
     /// Frequency at which the firmware manager checks for
@@ -53,8 +76,11 @@ pub struct FirmwareGlobal {
     /// Default is 4.
     #[serde(default = "FirmwareGlobal::max_uploads_default")]
     pub max_uploads: usize,
-    /// Maximum concurrent firmware flashing operations
-    /// across all machines.
+    /// Maximum number of pre-ingestion endpoint tasks running concurrently
+    /// within one pass. Use 1 through [`tokio::sync::Semaphore::MAX_PERMITS`].
+    /// Zero stalls a nonempty pass; values above that maximum panic when
+    /// the pass starts.
+    /// Separate from Machine Update Manager capacity for managed hosts.
     /// Default is 16.
     #[serde(default = "FirmwareGlobal::concurrency_limit_default")]
     pub concurrency_limit: usize,
@@ -78,6 +104,13 @@ pub struct FirmwareGlobal {
     /// outside this limit. Changes require a Core restart.
     #[serde(default = "FirmwareGlobal::nic_firmware_cache_capacity_bytes_default")]
     pub nic_firmware_cache_capacity_bytes: u64,
+    /// Site-wide policy for new NIC firmware operations: `site_cache` (default)
+    /// uses authenticated Core delivery; `direct` uses anonymous origin HTTP(S).
+    /// Changes require a Core restart. New operations save the delivery mode before flashing.
+    /// Saved operations retain their frozen mode; an omitted mode means
+    /// `Direct`. Legacy host-script and DPU updates do not use this policy.
+    #[serde(default = "FirmwareGlobal::nic_firmware_delivery_mode_default")]
+    pub nic_firmware_delivery_mode: FirmwareDeliveryMode,
     /// Delay before retrying a failed host firmware
     /// upgrade.
     /// Default is 60 minutes.
@@ -87,8 +120,13 @@ pub struct FirmwareGlobal {
         serialize_with = "as_duration"
     )]
     pub host_firmware_upgrade_retry_interval: Duration,
-    /// Requires manual tagging of instances before
-    /// firmware updates are applied.
+    /// Restricts automatic host candidate discovery to top-level `Ready`
+    /// when `true`. When `false`, discovery skips this state filter and
+    /// still sorts `Ready` first. Other admission and execution gates apply.
+    /// Core merges base, site, and `CARBIDE_API_` configuration before
+    /// applying defaults: `true` if the merged `firmware_global` table
+    /// omits this field, or `false` if that table is absent. A
+    /// `[firmware_global.downloads]` section also creates the parent table.
     #[serde(default = "FirmwareGlobal::instance_updates_manual_tagging_default")]
     pub instance_updates_manual_tagging: bool,
     /// Disables retry logic after BMC resets during
@@ -104,8 +142,8 @@ pub struct FirmwareGlobal {
         serialize_with = "as_duration"
     )]
     pub hgx_bmc_gpu_reboot_delay: Duration,
-    /// Forces all firmware upgrades to require explicit
-    /// administrator approval.
+    /// Pause host firmware upgrades on MNNVL-capable hosts until the operator
+    /// marks the platform's required manual firmware upgrade complete.
     #[serde(default)]
     pub requires_manual_upgrade: bool,
     #[serde(default = "FirmwareGlobal::max_concurrent_bfb_copies_default")]
@@ -113,9 +151,77 @@ pub struct FirmwareGlobal {
 }
 
 impl FirmwareGlobal {
+    /// Before starting a write, exclude selected cards managed by legacy SuperNIC
+    /// firmware profiles. Only cards that need a write require a qualified platform.
+    pub fn initial_nic_firmware_options<'a>(
+        &self,
+        host: &HostMachine,
+        selected: impl IntoIterator<Item = &'a FirmwareSpec>,
+        changes: &[NicFirmwarePreparationTarget],
+        legacy_pairs: &[(String, String)],
+    ) -> Result<Option<NicFirmwareExecutionOptions>, &'static str> {
+        if changes.is_empty() {
+            return Ok(None);
+        }
+        if selected.into_iter().any(|firmware| {
+            legacy_pairs
+                .iter()
+                .any(|(part, psid)| part == &firmware.part_number && psid == &firmware.psid)
+        }) {
+            return Err("selected card also has a legacy SuperNIC firmware profile");
+        }
+        let dmi = host
+            .status
+            .hardware_info
+            .as_ref()
+            .and_then(|info| info.dmi_data.as_ref())
+            .ok_or("waiting for the host DMI identity for NIC firmware qualification")?;
+        self.nic_firmware_execution_options(
+            &dmi.sys_vendor,
+            &dmi.product_name,
+            changes.iter().map(|target| {
+                let firmware = &target.resolution.entry.firmware;
+                (firmware.part_number.as_str(), firmware.psid.as_str())
+            }),
+        )
+        .map(Some)
+    }
+
+    /// Choose the qualified execution options for all cards that need a flash.
+    /// One host operation can use only one set of options. Keep the first
+    /// entry's original values when later entries spell out equivalent defaults.
+    fn nic_firmware_execution_options<'a>(
+        &self,
+        sys_vendor: &str,
+        product_name: &str,
+        cards: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<NicFirmwareExecutionOptions, &'static str> {
+        let mut options = None;
+        for (part_number, psid) in cards {
+            let platform = self
+                .nic_firmware_platforms
+                .iter()
+                .find(|entry| entry.identity() == [sys_vendor, product_name, part_number, psid])
+                .ok_or("selected NIC firmware is not qualified for this platform")?;
+            let first = *options.get_or_insert(&platform.options);
+            if first != &platform.options
+                && effective_options(first) != effective_options(&platform.options)
+            {
+                return Err("selected cards require conflicting firmware execution options");
+            }
+        }
+        options.cloned().ok_or("no NIC firmware targets")
+    }
+
+    fn nic_firmware_delivery_mode_default() -> FirmwareDeliveryMode {
+        FirmwareDeliveryMode::SiteCache
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn test_default() -> Self {
         FirmwareGlobal {
+            nic_firmware_updates_enabled: false,
+            nic_firmware_platforms: Vec::new(),
             autoupdate: true,
             host_enable_autoupdate: vec![],
             host_disable_autoupdate: vec![],
@@ -127,6 +233,7 @@ impl FirmwareGlobal {
             downloads: FirmwareDownloadConfig::default(),
             nic_firmware_cache_capacity_bytes:
                 FirmwareGlobal::nic_firmware_cache_capacity_bytes_default(),
+            nic_firmware_delivery_mode: FirmwareGlobal::nic_firmware_delivery_mode_default(),
             host_firmware_upgrade_retry_interval: Self::get_retry_interval(),
             instance_updates_manual_tagging: false,
             no_reset_retries: false,
@@ -140,6 +247,76 @@ impl FirmwareGlobal {
     pub fn get_retry_interval() -> Duration {
         Duration::seconds(1)
     }
+}
+
+/// One qualified pairing of a host's DMI identity and the card's part number and PSID.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NicFirmwarePlatform {
+    /// Host DMI system vendor, matched literally.
+    pub sys_vendor: String,
+    /// Host DMI product name paired with the system vendor.
+    pub product_name: String,
+    /// Reported NIC part number, matched together with its PSID.
+    pub part_number: String,
+    /// Firmware parameter-set identifier for the approved board.
+    pub psid: String,
+    /// Activation and verification policy qualified for this combination.
+    pub options: NicFirmwareExecutionOptions,
+}
+
+impl NicFirmwarePlatform {
+    fn identity(&self) -> [&str; 4] {
+        [
+            &self.sys_vendor,
+            &self.product_name,
+            &self.part_number,
+            &self.psid,
+        ]
+    }
+}
+
+fn deserialize_nic_firmware_platforms<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<NicFirmwarePlatform>, D::Error> {
+    use serde::de::Error;
+
+    let platforms = Vec::<NicFirmwarePlatform>::deserialize(deserializer)?;
+    let mut identities = HashSet::new();
+    for platform in &platforms {
+        let identity = platform.identity();
+        if identity.iter().any(|value| {
+            value.is_empty()
+                || value.len() > 256
+                || value.trim() != *value
+                || value.chars().any(char::is_control)
+        }) {
+            return Err(D::Error::custom(
+                "NIC firmware platform identity fields must contain 1–256 UTF-8 bytes without surrounding whitespace or control characters",
+            ));
+        }
+        if !identities.insert(identity) {
+            return Err(D::Error::custom("duplicate NIC firmware platform identity"));
+        }
+        platform.options.validate().map_err(D::Error::custom)?;
+    }
+    Ok(platforms)
+}
+
+fn effective_options(options: &NicFirmwareExecutionOptions) -> NicFirmwareExecutionOptions {
+    let mut effective = options.clone();
+    if let NicFirmwareActivation::CardReset {
+        post_reset_verify_retry_interval_seconds: interval,
+        post_reset_verify_timeout_seconds: timeout,
+        ..
+    } = &mut effective.activation
+    {
+        let verify = options.verify_image || options.verify_version;
+        *interval =
+            verify.then(|| interval.unwrap_or(DEFAULT_POST_RESET_VERIFY_RETRY_INTERVAL_SECONDS));
+        *timeout = verify.then(|| timeout.unwrap_or(DEFAULT_POST_RESET_VERIFY_TIMEOUT_SECONDS));
+    }
+    effective
 }
 
 impl FirmwareGlobal {
@@ -185,6 +362,8 @@ impl FirmwareGlobal {
 impl Default for FirmwareGlobal {
     fn default() -> FirmwareGlobal {
         FirmwareGlobal {
+            nic_firmware_updates_enabled: false,
+            nic_firmware_platforms: Vec::new(),
             autoupdate: false,
             host_enable_autoupdate: vec![],
             host_disable_autoupdate: vec![],
@@ -197,6 +376,7 @@ impl Default for FirmwareGlobal {
             downloads: FirmwareDownloadConfig::default(),
             nic_firmware_cache_capacity_bytes:
                 FirmwareGlobal::nic_firmware_cache_capacity_bytes_default(),
+            nic_firmware_delivery_mode: FirmwareGlobal::nic_firmware_delivery_mode_default(),
             host_firmware_upgrade_retry_interval:
                 FirmwareGlobal::host_firmware_upgrade_retry_interval_default(),
             instance_updates_manual_tagging: false,
@@ -204,6 +384,116 @@ impl Default for FirmwareGlobal {
             hgx_bmc_gpu_reboot_delay: FirmwareGlobal::hgx_bmc_gpu_reboot_delay_default(),
             requires_manual_upgrade: false,
             max_concurrent_bfb_copies: FirmwareGlobal::max_concurrent_bfb_copies_default(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Legacy ownership prevents writes, but must not strand an already-current host.
+    #[test]
+    fn initial_nic_firmware_legacy_overlap_only_blocks_writes() {
+        use carbide_test_support::Outcome::{FailsWith, Yields};
+        use carbide_test_support::scenarios;
+        use model::test_support::{machine_snapshot, nic_firmware};
+
+        let host = machine_snapshot::host_machine().into();
+        let target = nic_firmware::target();
+        let firmware = &target.resolution.entry.firmware;
+        let legacy = vec![(firmware.part_number.clone(), firmware.psid.clone())];
+        let changed = NicFirmwarePreparationTarget {
+            selector: target.selector.clone(),
+            pci_name: target.pci_name.clone(),
+            resolution: target.resolution.clone(),
+            lockdown: None,
+        };
+        let global = FirmwareGlobal::default();
+        let check = |needs_write| {
+            global.initial_nic_firmware_options(
+                &host,
+                [firmware],
+                if needs_write {
+                    std::slice::from_ref(&changed)
+                } else {
+                    &[]
+                },
+                &legacy,
+            )
+        };
+        scenarios!(check:
+            // No write needs qualification or exclusive firmware ownership.
+            "already current" { false => Yields(None) }
+            // The read-only exception must not authorize a competing write.
+            "write required" {
+                true => FailsWith("selected card also has a legacy SuperNIC firmware profile")
+            }
+        );
+    }
+
+    /// Every changed card must qualify with the same effective execution policy.
+    #[test]
+    fn initial_nic_firmware_options_require_one_qualified_policy() {
+        let options = NicFirmwareExecutionOptions {
+            verify_image: false,
+            verify_version: true,
+            activation: NicFirmwareActivation::CardReset {
+                reset_level: 3,
+                post_reset_verify_retry_interval_seconds: None,
+                post_reset_verify_timeout_seconds: None,
+            },
+        };
+        let platform = |psid: &str, options| NicFirmwarePlatform {
+            sys_vendor: "vendor".into(),
+            product_name: "host".into(),
+            part_number: "card".into(),
+            psid: psid.into(),
+            options,
+        };
+        let with_interval = |seconds| NicFirmwareExecutionOptions {
+            activation: NicFirmwareActivation::CardReset {
+                reset_level: 3,
+                post_reset_verify_retry_interval_seconds: Some(seconds),
+                post_reset_verify_timeout_seconds: None,
+            },
+            ..options.clone()
+        };
+        let global = FirmwareGlobal {
+            nic_firmware_platforms: vec![
+                platform("implicit", options.clone()),
+                // Explicit defaults preserve the first selected representation.
+                platform(
+                    "explicit",
+                    with_interval(DEFAULT_POST_RESET_VERIFY_RETRY_INTERVAL_SECONDS),
+                ),
+                // Timing differences matter even when all verification flags agree.
+                platform(
+                    "different",
+                    with_interval(DEFAULT_POST_RESET_VERIFY_RETRY_INTERVAL_SECONDS + 1),
+                ),
+            ],
+            ..Default::default()
+        };
+        let select = |host, ids: [&str; 2]| {
+            global.nic_firmware_execution_options("vendor", host, ids.map(|id| ("card", id)))
+        };
+        assert_eq!(select("host", ["implicit", "explicit"]), Ok(options));
+        assert_eq!(
+            select("host", ["implicit", "different"]),
+            Err("selected cards require conflicting firmware execution options")
+        );
+        for (host, ids) in [
+            // A matching card alone does not qualify a different host.
+            ("other", ["implicit", "explicit"]),
+            // Qualification of one target does not authorize its unlisted peer.
+            ("host", ["implicit", "unknown"]),
+        ] {
+            assert_eq!(
+                select(host, ids),
+                Err("selected NIC firmware is not qualified for this platform"),
+                "host {host}, targets {ids:?}"
+            );
         }
     }
 }

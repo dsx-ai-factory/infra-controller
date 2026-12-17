@@ -210,17 +210,16 @@ pub(super) async fn handle_boot_interfaces(
 /// disagreement, and desired-state reconciliation.
 fn render_tables(report: &BootInterfacesReport) -> String {
     let mut out = String::new();
-    let dash = |s: &Option<String>| s.as_deref().unwrap_or("-").to_string();
     let summary_width = SUMMARY_LABEL_WIDTH;
 
     let machine_id = report
         .machine_id
         .map(|id| id.to_string())
         .unwrap_or_default();
-    let _ = writeln!(out, "Boot interfaces for machine {machine_id}");
+    writeln!(out, "Boot interfaces for machine {machine_id}").ok();
 
     // Store 1: managed interface candidates and primary selection.
-    let _ = writeln!(out, "\nmachine_interfaces (managed rows):");
+    writeln!(out, "\nmachine_interfaces (managed rows):").ok();
     let mut managed = Table::new();
     managed.set_titles(Row::new(
         [
@@ -239,16 +238,16 @@ fn render_tables(report: &BootInterfacesReport) -> String {
         for i in &report.machine_interfaces {
             managed.add_row(Row::new(vec![
                 Cell::new(&i.mac_address),
-                Cell::new(&i.primary_interface.to_string()),
-                Cell::new(&dash(&i.boot_interface_id)),
-                Cell::new(&dash(&i.network_segment_type)),
+                Cell::new(if i.primary_interface { "true" } else { "false" }),
+                Cell::new(i.boot_interface_id.as_deref().unwrap_or("-")),
+                Cell::new(i.network_segment_type.as_deref().unwrap_or("-")),
             ]));
         }
     }
-    let _ = write!(out, "{managed}");
+    write!(out, "{managed}").ok();
 
     // Store 2: predictions (pre-first-lease candidates).
-    let _ = writeln!(out, "\npredicted_machine_interfaces:");
+    writeln!(out, "\npredicted_machine_interfaces:").ok();
     let mut predicted = Table::new();
     predicted.set_titles(Row::new(
         [
@@ -267,20 +266,21 @@ fn render_tables(report: &BootInterfacesReport) -> String {
         for p in &report.predicted_interfaces {
             predicted.add_row(Row::new(vec![
                 Cell::new(&p.mac_address),
-                Cell::new(&p.primary_interface.to_string()),
-                Cell::new(&dash(&p.boot_interface_id)),
-                Cell::new(&dash(&p.network_segment_type)),
+                Cell::new(if p.primary_interface { "true" } else { "false" }),
+                Cell::new(p.boot_interface_id.as_deref().unwrap_or("-")),
+                Cell::new(p.network_segment_type.as_deref().unwrap_or("-")),
             ]));
         }
     }
-    let _ = write!(out, "{predicted}");
+    write!(out, "{predicted}").ok();
 
     // Store 3: explored endpoint default (machine-less default; shown for the
     // machine's BMC endpoints).
-    let _ = writeln!(
+    writeln!(
         out,
         "\nexplored_endpoints (default for endpoints without a machine):"
-    );
+    )
+    .ok();
     let mut explored = Table::new();
     explored.set_titles(Row::new(
         [
@@ -298,18 +298,19 @@ fn render_tables(report: &BootInterfacesReport) -> String {
         for e in &report.explored_endpoints {
             explored.add_row(Row::new(vec![
                 Cell::new(&e.address),
-                Cell::new(&dash(&e.boot_interface_mac)),
-                Cell::new(&dash(&e.boot_interface_id)),
+                Cell::new(e.boot_interface_mac.as_deref().unwrap_or("-")),
+                Cell::new(e.boot_interface_id.as_deref().unwrap_or("-")),
             ]));
         }
     }
-    let _ = write!(out, "{explored}");
+    write!(out, "{explored}").ok();
 
     // Store 4: retained post-deletion pairs (raw, including stale records).
-    let _ = writeln!(
+    writeln!(
         out,
         "\nretained_boot_interfaces (post-deletion, incl. stale):"
-    );
+    )
+    .ok();
     let mut retained = Table::new();
     retained.set_titles(Row::new(
         ["MAC Address", "Boot Interface Id", "Recorded At"]
@@ -324,31 +325,37 @@ fn render_tables(report: &BootInterfacesReport) -> String {
             retained.add_row(Row::new(vec![
                 Cell::new(&t.mac_address),
                 Cell::new(&t.boot_interface_id),
-                Cell::new(&dash(&t.recorded_at)),
+                Cell::new(t.recorded_at.as_deref().unwrap_or("-")),
             ]));
         }
     }
-    let _ = write!(out, "{retained}");
+    write!(out, "{retained}").ok();
 
     // Summary: the effective pick, store agreement, and controller progress
     // toward the persisted desired target.
-    let _ = writeln!(
+    writeln!(
         out,
         "\n{:<summary_width$} {}",
         "Effective boot interface MAC:",
-        dash(&report.effective_boot_interface_mac)
-    );
-    let _ = writeln!(
+        report
+            .effective_boot_interface_mac
+            .as_deref()
+            .unwrap_or("-")
+    )
+    .ok();
+    writeln!(
         out,
         "{:<summary_width$} {}",
         "Effective boot interface id:",
-        dash(&report.effective_boot_interface_id)
-    );
-    let _ = writeln!(
+        report.effective_boot_interface_id.as_deref().unwrap_or("-")
+    )
+    .ok();
+    writeln!(
         out,
         "{:<summary_width$} {}",
         "Stores diverge on boot MAC:", report.divergent,
-    );
+    )
+    .ok();
     if let Some(reconciliation) = &report.reconciliation {
         let desired_boot_interface = reconciliation
             .desired_boot_interface
@@ -385,7 +392,10 @@ fn render_tables(report: &BootInterfacesReport) -> String {
             out,
             "{:<summary_width$} {}",
             "Selection updated at:",
-            dash(&reconciliation.selection_updated_at),
+            reconciliation
+                .selection_updated_at
+                .as_deref()
+                .unwrap_or("-"),
         )
         .ok();
         writeln!(
@@ -394,7 +404,7 @@ fn render_tables(report: &BootInterfacesReport) -> String {
             "Reconciliation:",
             reconciliation.reconciliation_state,
             reconciliation.desired_version,
-            dash(&reconciliation.verified_version),
+            reconciliation.verified_version.as_deref().unwrap_or("-"),
         )
         .ok();
         writeln!(
@@ -402,7 +412,7 @@ fn render_tables(report: &BootInterfacesReport) -> String {
             "{:<summary_width$} {} (active {})",
             "Machine controller:",
             reconciliation.machine_state,
-            dash(&reconciliation.reconciling_version),
+            reconciliation.reconciling_version.as_deref().unwrap_or("-"),
         )
         .ok();
         writeln!(out, "{:<summary_width$} {observation}", "Last observation:",).ok();
@@ -410,7 +420,7 @@ fn render_tables(report: &BootInterfacesReport) -> String {
             out,
             "{:<summary_width$} {}",
             "Reconciliation failure:",
-            dash(&reconciliation.failure),
+            reconciliation.failure.as_deref().unwrap_or("-"),
         )
         .ok();
     } else {

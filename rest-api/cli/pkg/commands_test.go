@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -454,96 +455,313 @@ func TestBuildCommands_NoDuplicateFlags(t *testing.T) {
 	visit("nicocli", cmds)
 }
 
-func TestGeneratedCommandInfos_ContainsConciseAliases(t *testing.T) {
-	spec, err := ParseSpec(openapi.Spec)
-	require.NoError(t, err)
-
-	operations := make(map[string]string)
-	for _, info := range GeneratedCommandInfos(spec) {
-		operations[info.Name] = info.OperationID
-	}
-
-	assert.Equal(t, "machine-power-control-machine", operations["machine power"])
-	assert.Equal(t, "get-all-dpu-machines", operations["dpu-machine list"])
-	assert.Equal(t, "get-dpu-machine", operations["dpu-machine get"])
-	assert.Equal(t,
-		"machine-power-control-machine",
-		operations["machine power-control-machine machine-power-control-machine"],
-	)
-
-	for operationID, path := range commandPathAliases {
-		assert.Equalf(t,
-			operationID,
-			operations[strings.Join(path, " ")],
-			"concise command path for %q does not identify the same operation",
-			operationID,
-		)
-	}
-	for operationID, path := range commandPathReplacements {
-		assert.Equalf(t,
-			operationID,
-			operations[strings.Join(path, " ")],
-			"replacement command path for %q does not identify the same operation",
-			operationID,
-		)
-	}
-	for operationID, paths := range additionalCommandPathAliases {
-		for _, path := range paths {
-			assert.Equalf(t,
-				operationID,
-				operations[strings.Join(path, " ")],
-				"additional command path for %q does not identify the same operation",
-				operationID,
-			)
-		}
-	}
-}
-
-func TestGeneratedCommandInfos_ExpectedInventoryBatchPaths(t *testing.T) {
-	spec, err := ParseSpec(openapi.Spec)
-	require.NoError(t, err)
-
-	operations := make(map[string]GeneratedCommandInfo)
-	for _, info := range GeneratedCommandInfos(spec) {
-		operations[info.OperationID] = info
-	}
-
+func TestGeneratedCommandInfos(t *testing.T) {
 	tests := []struct {
-		operationID string
-		method      string
-		path        string
+		name string
+		run  func(*testing.T)
 	}{
 		{
-			operationID: "replace-all-expected-rack",
-			method:      http.MethodPut,
-			path:        "/v2/org/{org}/nico/expected-rack/all",
+			name: "concise aliases",
+			run: func(t *testing.T) {
+				spec, err := ParseSpec(openapi.Spec)
+				require.NoError(t, err)
+
+				operations := make(map[string]string)
+				for _, info := range GeneratedCommandInfos(spec) {
+					operations[info.Name] = info.OperationID
+				}
+
+				assert.Equal(t, "machine-power-control-machine", operations["machine power"])
+				assert.Equal(t, "get-all-dpu-machines", operations["dpu-machine list"])
+				assert.Equal(t, "get-dpu-machine", operations["dpu-machine get"])
+				assert.Equal(t,
+					"machine-power-control-machine",
+					operations["machine power-control-machine machine-power-control-machine"],
+				)
+
+				for operationID, path := range commandPathAliases {
+					assert.Equalf(t,
+						operationID,
+						operations[strings.Join(path, " ")],
+						"concise command path for %q does not identify the same operation",
+						operationID,
+					)
+				}
+				for operationID, path := range commandPathReplacements {
+					assert.Equalf(t,
+						operationID,
+						operations[strings.Join(path, " ")],
+						"replacement command path for %q does not identify the same operation",
+						operationID,
+					)
+				}
+				for operationID, paths := range additionalCommandPathAliases {
+					for _, path := range paths {
+						assert.Equalf(t,
+							operationID,
+							operations[strings.Join(path, " ")],
+							"additional command path for %q does not identify the same operation",
+							operationID,
+						)
+					}
+				}
+			},
 		},
 		{
-			operationID: "replace-all-expected-rack-group",
-			method:      http.MethodPut,
-			path:        "/v2/org/{org}/nico/expected-rack-group/all",
+			name: "expected inventory batch paths",
+			run: func(t *testing.T) {
+				spec, err := ParseSpec(openapi.Spec)
+				require.NoError(t, err)
+
+				operations := make(map[string]GeneratedCommandInfo)
+				for _, info := range GeneratedCommandInfos(spec) {
+					operations[info.OperationID] = info
+				}
+
+				tests := []struct {
+					operationID string
+					method      string
+					path        string
+				}{
+					{
+						operationID: "replace-all-expected-rack",
+						method:      http.MethodPut,
+						path:        "/v2/org/{org}/nico/expected-rack/all",
+					},
+					{
+						operationID: "replace-all-expected-rack-group",
+						method:      http.MethodPut,
+						path:        "/v2/org/{org}/nico/expected-rack-group/all",
+					},
+					{operationID: "replace-all-expected-machine", method: http.MethodPut, path: "/v2/org/{org}/nico/expected-machine/all"},
+					{operationID: "delete-all-expected-machine", method: http.MethodDelete, path: "/v2/org/{org}/nico/expected-machine/all"},
+					{operationID: "replace-all-expected-switch", method: http.MethodPut, path: "/v2/org/{org}/nico/expected-switch/all"},
+					{operationID: "delete-all-expected-switch", method: http.MethodDelete, path: "/v2/org/{org}/nico/expected-switch/all"},
+					{operationID: "replace-all-expected-power-shelf", method: http.MethodPut, path: "/v2/org/{org}/nico/expected-power-shelf/all"},
+					{operationID: "delete-all-expected-power-shelf", method: http.MethodDelete, path: "/v2/org/{org}/nico/expected-power-shelf/all"},
+				}
+				for _, tt := range tests {
+					t.Run(tt.operationID, func(t *testing.T) {
+						operation, ok := operations[tt.operationID]
+						require.True(t, ok, "missing %s", tt.operationID)
+						assert.Equal(t, tt.method, operation.Method)
+						assert.Equal(t, tt.path, operation.Path)
+					})
+				}
+
+				_, hasRackLegacy := operations["replace-all-expected-rack-legacy"]
+				assert.False(t, hasRackLegacy)
+				_, hasRackGroupLegacy := operations["replace-all-expected-rack-group-legacy"]
+				assert.False(t, hasRackGroupLegacy)
+			},
 		},
-		{operationID: "replace-all-expected-machine", method: http.MethodPut, path: "/v2/org/{org}/nico/expected-machine/all"},
-		{operationID: "delete-all-expected-machine", method: http.MethodDelete, path: "/v2/org/{org}/nico/expected-machine/all"},
-		{operationID: "replace-all-expected-switch", method: http.MethodPut, path: "/v2/org/{org}/nico/expected-switch/all"},
-		{operationID: "delete-all-expected-switch", method: http.MethodDelete, path: "/v2/org/{org}/nico/expected-switch/all"},
-		{operationID: "replace-all-expected-power-shelf", method: http.MethodPut, path: "/v2/org/{org}/nico/expected-power-shelf/all"},
-		{operationID: "delete-all-expected-power-shelf", method: http.MethodDelete, path: "/v2/org/{org}/nico/expected-power-shelf/all"},
-	}
-	for _, tt := range tests {
-		operation, ok := operations[tt.operationID]
-		require.True(t, ok, "missing %s", tt.operationID)
-		assert.Equal(t, tt.method, operation.Method)
-		assert.Equal(t, tt.path, operation.Path)
+		{
+			name: "repeatable query parameters",
+			run: func(t *testing.T) {
+				spec, err := ParseSpec(openapi.Spec)
+				require.NoError(t, err)
+
+				operations := make(map[string]GeneratedCommandInfo)
+				for _, info := range GeneratedCommandInfos(spec) {
+					operations[info.OperationID] = info
+				}
+
+				tests := []struct {
+					name        string
+					operationID string
+					parameter   string
+					repeatable  bool
+				}{
+					// A scalar description is the source of truth for legacy repeatable filters.
+					{name: "documented scalar", operationID: "get-all-vpc-peering", parameter: "status", repeatable: true},
+					// Array schemas carry repeatability structurally instead of through prose.
+					{name: "OpenAPI array", operationID: "get-all-ipxe-template", parameter: "siteId", repeatable: true},
+					// Relation handlers consume every repeated includeRelation value across endpoint families.
+					{name: "relation", operationID: "get-vpc-prefix", parameter: "includeRelation", repeatable: true},
+					// Operation-scoped metadata covers legacy scalar schemas whose handlers consume every value.
+					{name: "allocation tenant IDs", operationID: "get-all-allocation", parameter: "tenantId", repeatable: true},
+					{name: "operating system types", operationID: "get-all-operating-system", parameter: "type", repeatable: true},
+					{name: "machine hardware SKU device types", operationID: "get-all-machine", parameter: "hwSkuDeviceType", repeatable: true},
+					{name: "rack names", operationID: "get-all-rack", parameter: "name", repeatable: true},
+					{name: "rack manufacturers", operationID: "get-all-rack", parameter: "manufacturer", repeatable: true},
+					{name: "rack validation names", operationID: "validate-racks", parameter: "name", repeatable: true},
+					{name: "rack validation manufacturers", operationID: "validate-racks", parameter: "manufacturer", repeatable: true},
+					{name: "tray validation names", operationID: "validate-trays", parameter: "name", repeatable: true},
+					{name: "tray validation manufacturers", operationID: "validate-trays", parameter: "manufacturer", repeatable: true},
+					// Generic parameter names remain scalar outside reviewed operation/parameter pairs.
+					{name: "generic type remains scalar", operationID: "validate-trays", parameter: "type", repeatable: false},
+					// Pagination remains scalar even next to repeatable filters.
+					{name: "scalar pagination", operationID: "get-all-vpc-peering", parameter: "pageSize", repeatable: false},
+				}
+
+				for _, test := range tests {
+					t.Run(test.name, func(t *testing.T) {
+						operation, ok := operations[test.operationID]
+						require.True(t, ok, "missing operation %s", test.operationID)
+						for _, parameter := range operation.QueryParameters {
+							if parameter.Name == test.parameter {
+								assert.Equal(t, test.repeatable, parameter.Repeatable)
+								return
+							}
+						}
+						t.Fatalf("missing parameter %s on operation %s", test.parameter, test.operationID)
+					})
+				}
+			},
+		},
 	}
 
-	_, hasRackLegacy := operations["replace-all-expected-rack-legacy"]
-	assert.False(t, hasRackLegacy)
-	_, hasRackGroupLegacy := operations["replace-all-expected-rack-group-legacy"]
-	assert.False(t, hasRackGroupLegacy)
+	for _, test := range tests {
+		t.Run(test.name, test.run)
+	}
 }
 
-func TestNewApp_VpcRoutingProfileCommands(t *testing.T) {
+// TestRunGeneratedCommand groups request behavior for alternate interfaces
+// that execute the generated command tree with an existing client.
+func TestRunGeneratedCommand(t *testing.T) {
+	tests := []struct {
+		name string
+		run  func(*testing.T)
+	}{
+		// The alternate command entry point must preserve every exact flag value.
+		{
+			name: "repeated strings preserve exact values",
+			run: func(t *testing.T) {
+				spec, err := ParseSpec(openapi.Spec)
+				require.NoError(t, err)
+
+				var observed url.Values
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+					observed = request.URL.Query()
+					w.WriteHeader(http.StatusNoContent)
+				}))
+				t.Cleanup(server.Close)
+				client := NewClient(server.URL, "test-org", "test-token", nil, false)
+
+				// Repeated flags remain separate while each occurrence preserves its
+				// comma and surrounding spaces through the alternate execution path.
+				err = RunGeneratedCommand(
+					spec,
+					client,
+					"vpc-peering list",
+					[]string{"--status", " Ready,Error ", "--status", "Pending", "--status=-Leading"},
+				)
+				require.NoError(t, err)
+				assert.Equal(t, []string{" Ready,Error ", "Pending", "-Leading"}, observed["status"])
+			},
+		},
+		// Alternate interfaces must reject a following flag consumed as a missing value.
+		{
+			name: "missing repeated value rejected before request",
+			run: func(t *testing.T) {
+				spec, err := ParseSpec(openapi.Spec)
+				require.NoError(t, err)
+
+				var requestCount atomic.Int32
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					requestCount.Add(1)
+					w.WriteHeader(http.StatusNoContent)
+				}))
+				t.Cleanup(server.Close)
+				client := NewClient(server.URL, "test-org", "test-token", nil, false)
+
+				err = RunGeneratedCommand(
+					spec,
+					client,
+					"vpc-peering list",
+					[]string{"--status", "--output=json"},
+				)
+				require.ErrorContains(t, err, "flag needs an argument")
+				assert.Zero(t, requestCount.Load())
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, tt.run)
+	}
+}
+
+func TestValidateMissingFlagValues(t *testing.T) {
+	commands := []*cli.Command{
+		{
+			Name:    "resource",
+			Aliases: []string{"r"},
+			Subcommands: []*cli.Command{
+				{
+					Name:    "list",
+					Aliases: []string{"ls"},
+					Flags: []cli.Flag{
+						&cli.StringSliceFlag{Name: "status"},
+						&cli.StringFlag{Name: "output"},
+						&cli.BoolFlag{Name: "verbose"},
+					},
+				},
+			},
+		},
+	}
+	tests := []struct {
+		name      string
+		args      []string
+		wantError string
+	}{
+		// A recognized flag cannot satisfy the preceding value-taking flag.
+		{
+			name:      "missing value before recognized flag",
+			args:      []string{"resource", "list", "--status", "--output=json"},
+			wantError: "flag needs an argument: -status",
+		},
+		// Equals syntax makes a leading-dash value unambiguous.
+		{
+			name: "explicit leading-dash value",
+			args: []string{"resource", "list", "--status=-Ready", "--output=json"},
+		},
+		// A non-flag token is consumed as the preceding flag's value.
+		{
+			name: "separate consumed value token",
+			args: []string{"resource", "list", "--status", "Ready", "--output=json"},
+		},
+		// Command aliases follow the same leaf flag contract.
+		{
+			name:      "command aliases",
+			args:      []string{"r", "ls", "--status", "--output=json"},
+			wantError: "flag needs an argument: -status",
+		},
+		// Once a value has been consumed, the separator ends option parsing.
+		{
+			name: "separator after consumed value",
+			args: []string{"resource", "list", "--status", "Ready", "--", "--output=json"},
+		},
+		// A separator encountered while no value is pending ends flag parsing.
+		{
+			name: "separator ends flag parsing",
+			args: []string{"resource", "list", "--", "--status", "--output=json"},
+		},
+		// The parser consumes a separator token when a preceding flag still needs a value.
+		{
+			name: "separator consumed as value",
+			args: []string{"resource", "list", "--status", "--", "--output=json"},
+		},
+		// A positional token ends stdlib flag parsing; misplaced flags are handled separately.
+		{
+			name: "positional ends flag parsing",
+			args: []string{"resource", "list", "machine-1", "--status", "--output=json"},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			err := validateMissingFlagValues(test.args, commands)
+			if test.wantError != "" {
+				require.ErrorContains(t, err, test.wantError)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func testNewApp_VpcRoutingProfileCommands(t *testing.T) {
 	tests := []struct {
 		action string
 		flags  []string
@@ -580,7 +798,7 @@ func TestNewApp_VpcRoutingProfileCommands(t *testing.T) {
 	}
 }
 
-func TestNewApp_VpcPrefixCreateSelectors(t *testing.T) {
+func testNewApp_VpcPrefixCreateSelectors(t *testing.T) {
 	app, err := NewApp(openapi.Spec)
 	require.NoError(t, err)
 	vpcPrefix := app.Command("vpc-prefix")
@@ -607,7 +825,7 @@ func TestNewApp_VpcPrefixCreateSelectors(t *testing.T) {
 	assert.Contains(t, output.String(), "exactly one of --prefix or --prefix-length is required")
 }
 
-func TestNewApp_VpcPrefixCreateSelectorValidation(t *testing.T) {
+func testNewApp_VpcPrefixCreateSelectorValidation(t *testing.T) {
 	requestCount := 0
 	requestBody := ""
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
@@ -938,17 +1156,120 @@ func TestBuildRequestBody_VpcPrefixSelectors(t *testing.T) {
 	}
 }
 
-// TestNewApp_DpuExtensionServiceCreate_DoesNotPanic loads the real embedded
+// testNewApp_DpuExtensionServiceCreate_DoesNotPanic loads the real embedded
 // OpenAPI spec and runs `nicocli dpu-extension-service create --help`. Prior
 // to the reserved-flag fix this invocation panics with
 // "create flag redefined: data" during urfave/cli flag-set construction.
-func TestNewApp_DpuExtensionServiceCreate_DoesNotPanic(t *testing.T) {
+func testNewApp_DpuExtensionServiceCreate_DoesNotPanic(t *testing.T) {
 	app, err := NewApp(openapi.Spec)
 	require.NoError(t, err, "NewApp failed")
 
 	require.NotPanics(t, func() {
 		require.NoError(t, app.Run([]string{"nicocli", "dpu-extension-service", "create", "--help"}))
 	})
+}
+
+// testNewApp_DpuExtensionServiceServiceVpcInterfaces verifies JSON bodies preserve
+// interface requirements and empty removal without exposing a scalar flag that
+// would encode the array as a string.
+func testNewApp_DpuExtensionServiceServiceVpcInterfaces(t *testing.T) {
+	t.Helper()
+
+	// Supply complete Helm data so each request can change interface requirements.
+	const helmData = `{"repoURL":"https://example.com/charts","chartName":"chart","chartVersion":"1.0.0","serviceID":"chart-v1","deployInCluster":false,"security":{"privileged":false}}`
+	const serviceID = "497f6eca-6276-4993-bfeb-53cbbbba6f08"
+	tests := []struct {
+		name           string
+		action         string
+		method         string
+		responseStatus int
+		path           string
+		body           string
+		fromFile       bool
+	}{
+		// Creation must retain the selected family as an object inside an array.
+		{
+			name:           "create IPv4 inline",
+			action:         "create",
+			method:         http.MethodPost,
+			responseStatus: http.StatusCreated,
+			path:           "/v2/org/test-org/nico/dpu-extension-service",
+			body:           fmt.Sprintf(`{"name":"storage-client","serviceType":"DpfHelmChart","deploymentType":"DemandDriven","dpuTarget":"AllActive","siteId":"60189e9c-7d12-438c-b9ca-6998d9c364b1","data":%q,"serviceVpcInterfaces":[{"addressFamily":"IPv4"}]}`, helmData),
+		},
+		// File input must preserve an IPv6 replacement through the update command.
+		{
+			name:           "update IPv6 file",
+			action:         "update",
+			method:         http.MethodPatch,
+			responseStatus: http.StatusOK,
+			path:           "/v2/org/test-org/nico/dpu-extension-service/" + serviceID,
+			body:           fmt.Sprintf(`{"data":%q,"serviceVpcInterfaces":[{"addressFamily":"IPv6"}]}`, helmData),
+			fromFile:       true,
+		},
+		// Removing interfaces requires an explicit empty array rather than omission.
+		{
+			name:           "remove interfaces inline",
+			action:         "update",
+			method:         http.MethodPatch,
+			responseStatus: http.StatusOK,
+			path:           "/v2/org/test-org/nico/dpu-extension-service/" + serviceID,
+			body:           fmt.Sprintf(`{"data":%q,"serviceVpcInterfaces":[]}`, helmData),
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			// Capture the request generated from the embedded OpenAPI operation.
+			receivedBodies := make(chan []byte, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+				assert.Equal(t, test.method, request.Method)
+				assert.Equal(t, test.path, request.URL.Path)
+				assert.Equal(t, "application/json", request.Header.Get("Content-Type"))
+				body, err := io.ReadAll(request.Body)
+				assert.NoError(t, err)
+				select {
+				case receivedBodies <- body:
+				default:
+					t.Error("unexpected duplicate request")
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(test.responseStatus)
+				_, err = fmt.Fprintf(w, `{"id":%q,"name":"storage-client","status":"Ready","serviceVpcInterfaces":[]}`, serviceID)
+				assert.NoError(t, err)
+			}))
+			t.Cleanup(server.Close)
+			app, err := NewApp(openapi.Spec)
+			require.NoError(t, err)
+			resource := app.Command("dpu-extension-service")
+			require.NotNil(t, resource)
+			command := resource.Command(test.action)
+			require.NotNil(t, command)
+			require.NotNil(t, command.Action)
+
+			// Object arrays use JSON bodies rather than generated scalar flags.
+			for _, flag := range command.Flags {
+				assert.NotContains(t, flag.Names(), "service-vpc-interfaces")
+			}
+
+			// Keep request flags before the update command's positional service ID.
+			args := []string{"nicocli", "--base-url", server.URL, "--org", "test-org", "--token", "test-token", "dpu-extension-service", test.action}
+			if test.fromFile {
+				requestPath := filepath.Join(t.TempDir(), "request.json")
+				require.NoError(t, os.WriteFile(requestPath, []byte(test.body), 0600))
+				args = append(args, "--data-file", requestPath)
+			} else {
+				args = append(args, "--data", test.body)
+			}
+			if test.action == "update" {
+				args = append(args, serviceID)
+			}
+			require.NoError(t, app.Run(args))
+
+			// Verify the HTTP body retains the selected family or explicit removal.
+			require.Len(t, receivedBodies, 1)
+			assert.JSONEq(t, test.body, string(<-receivedBodies))
+		})
+	}
 }
 
 // TestBuildActionCommand_UsageTextUsesBinaryName guards against regressing the
@@ -984,7 +1305,7 @@ func TestBuildActionCommand_UsageTextUsesBinaryName(t *testing.T) {
 		"UsageText must not start with the literal word 'cli '; got %q", cmd.UsageText)
 }
 
-func TestNewApp_RackGetUsageShowsOptionsBeforeID(t *testing.T) {
+func testNewApp_RackGetUsageShowsOptionsBeforeID(t *testing.T) {
 	app, err := NewApp(openapi.Spec)
 	require.NoError(t, err)
 
@@ -1274,7 +1595,7 @@ func TestBuildTagSubcommands_AliasCollisionIsOrderIndependent(t *testing.T) {
 		"command surface must not depend on the order primaryOps is built in")
 }
 
-// TestNewApp_CurrentSingletonCommandSurface walks the embedded production spec
+// testNewApp_CurrentSingletonCommandSurface walks the embedded production spec
 // and asserts that the get-current-<resource> singletons expose the `current`
 // action (and `stats` for their -stats endpoints) instead of the bare `get`
 // action or the full operationId. Because `current` and `stats` are distinct
@@ -1283,7 +1604,7 @@ func TestBuildTagSubcommands_AliasCollisionIsOrderIndependent(t *testing.T) {
 // regression guard for NVBug 6100988 (`tenant current` must be runnable from
 // the command line, matching what the interactive TUI prints) and replaces the
 // old guard that asserted the colliding pair expanded to full operationIds.
-func TestNewApp_CurrentSingletonCommandSurface(t *testing.T) {
+func testNewApp_CurrentSingletonCommandSurface(t *testing.T) {
 	app, err := NewApp(openapi.Spec)
 	require.NoError(t, err, "NewApp failed")
 
@@ -1320,7 +1641,7 @@ func TestNewApp_CurrentSingletonCommandSurface(t *testing.T) {
 	}
 }
 
-func TestNewApp_UEFICredentialCreateCommand(t *testing.T) {
+func testNewApp_UEFICredentialCreateCommand(t *testing.T) {
 	app, err := NewApp(openapi.Spec)
 	require.NoError(t, err, "NewApp failed")
 
@@ -1351,9 +1672,25 @@ func TestBuildCommands_RunnablePaths(t *testing.T) {
 	cmds := BuildCommands(spec)
 
 	tests := []struct {
-		name string
-		path []string
+		name                  string
+		path                  []string
+		wantInventoryOverride bool
 	}{
+		{name: "tray factory reset", path: []string{"tray", "factory-reset"}},
+		{name: "domain factory reset", path: []string{"domain", "nvlink", "factory-reset"}},
+		{name: "site routing profile definition detail", path: []string{"site", "routing-profile-definition", "get"}},
+		{name: "site routing profile definition list", path: []string{"site", "routing-profile-definition", "list"}},
+		{name: "tenant routing profile detail", path: []string{"tenant", "routing-profile", "get"}},
+		{name: "current tenant routing profile detail", path: []string{"tenant", "routing-profile", "current"}},
+		{name: "tenant routing profile update", path: []string{"tenant", "routing-profile", "update"}},
+		{name: "current tenant routing profile update", path: []string{"tenant", "routing-profile", "update-current"}},
+		{name: "DNS Domain create", path: []string{"dns-domain", "create"}},
+		{name: "DNS Domain list", path: []string{"dns-domain", "list"}},
+		{name: "DNS Domain get", path: []string{"dns-domain", "get"}},
+		{name: "DNS Domain update", path: []string{"dns-domain", "update"}},
+		{name: "DNS Domain delete", path: []string{"dns-domain", "delete"}},
+		{name: "NVLink Domain list", path: []string{"domain", "list"}},
+		{name: "NVLink Domain get", path: []string{"domain", "get"}},
 		{name: "tenant current", path: []string{"tenant", "current"}},
 		{name: "infrastructure provider current", path: []string{"infrastructure-provider", "current"}},
 		{name: "service account current", path: []string{"service-account", "current"}},
@@ -1370,9 +1707,14 @@ func TestBuildCommands_RunnablePaths(t *testing.T) {
 		{name: "rack health report delete", path: []string{"rack", "health-report", "delete"}},
 		{name: "rack health report list", path: []string{"rack", "health-report", "list"}},
 		{name: "rack health report update", path: []string{"rack", "health-report", "update"}},
+		{name: "tray decommission", path: []string{"tray", "decommission", "decommission-tray"}},
+		{name: "machine decommission", path: []string{"machine", "decommission", "decommission-machine"}},
 		{name: "tray health report delete", path: []string{"tray", "health-report", "delete"}},
 		{name: "tray health report list", path: []string{"tray", "health-report", "list"}},
 		{name: "tray health report update", path: []string{"tray", "health-report", "update"}},
+		{name: "expected machine delete", path: []string{"expected-machine", "delete"}, wantInventoryOverride: true},
+		{name: "expected machine replace all", path: []string{"expected-machine", "replace-all", "replace-all-expected-machine"}, wantInventoryOverride: true},
+		{name: "expected machine delete all", path: []string{"expected-machine", "all", "delete"}, wantInventoryOverride: true},
 	}
 
 	for _, test := range tests {
@@ -1391,6 +1733,17 @@ func TestBuildCommands_RunnablePaths(t *testing.T) {
 				children = command.Subcommands
 			}
 			require.NotNilf(t, command.Action, "command path %q must be executable", strings.Join(test.path, " "))
+			if test.wantInventoryOverride {
+				var override *cli.BoolFlag
+				for _, flag := range command.Flags {
+					if flag.Names()[0] == "allow-delete-with-actual-inventory" {
+						override, _ = flag.(*cli.BoolFlag)
+						break
+					}
+				}
+				require.NotNil(t, override, "must expose --allow-delete-with-actual-inventory as a boolean flag")
+				require.False(t, override.Value)
+			}
 		})
 	}
 }
@@ -1489,7 +1842,7 @@ func TestBuildCommands_AllocationConstraintIsUpdateOnly(t *testing.T) {
 			"removed from the OpenAPI spec because the server never registered those routes (NVBug 6232163)")
 }
 
-func TestNewApp_ListAllEmptyCollectionOutputsArray(t *testing.T) {
+func testNewApp_ListAllEmptyCollectionOutputsArray(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		assert.Equal(t, "100", request.URL.Query().Get("pageSize"))
 		assert.Equal(t, "1", request.URL.Query().Get("pageNumber"))
@@ -1527,7 +1880,246 @@ func TestNewApp_ListAllEmptyCollectionOutputsArray(t *testing.T) {
 	assert.JSONEq(t, `[]`, string(output))
 }
 
-func TestNewApp_VpcPeeringList(t *testing.T) {
+// testNewAppPreservesRepeatedQueryFlags captures generated CLI requests to
+// prove each repeatable contract reaches HTTP as a separate query value.
+func testNewAppPreservesRepeatedQueryFlags(t *testing.T) {
+	const (
+		firstID  = "00000000-0000-4000-8000-000000000001"
+		secondID = "00000000-0000-4000-8000-000000000002"
+	)
+	tests := []struct {
+		name      string
+		command   []string
+		wantPath  string
+		wantQuery url.Values
+		wantError string
+	}{
+		// Status is a scalar schema whose description promises repeatable filtering.
+		{
+			name:      "documented statuses",
+			command:   []string{"vpc-peering", "list", "--status", "Ready", "--status", "Error", "--output", "json"},
+			wantPath:  "/v2/org/test-org/nico/vpc-peering",
+			wantQuery: url.Values{"status": {"Ready", "Error"}},
+		},
+		// A following flag cannot be consumed as the missing repeated value.
+		{
+			name:      "missing repeated string value",
+			command:   []string{"vpc-peering", "list", "--status", "--output=json"},
+			wantError: "flag needs an argument",
+		},
+		// One occurrence remains one exact value even when it contains spaces and a comma.
+		{
+			name:      "repeatable string contents",
+			command:   []string{"vpc-peering", "list", "--status", " Ready,Error ", "--output", "json"},
+			wantPath:  "/v2/org/test-org/nico/vpc-peering",
+			wantQuery: url.Values{"status": {" Ready,Error "}},
+		},
+		// UUID filters use the same documented scalar-repeat contract as status.
+		{
+			name:      "documented IDs",
+			command:   []string{"vpc-peering", "list", "--vpc-id", firstID, "--vpc-id", secondID, "--output", "json"},
+			wantPath:  "/v2/org/test-org/nico/vpc-peering",
+			wantQuery: url.Values{"vpcId": {firstID, secondID}},
+		},
+		{
+			name:      "repeated integers including zero",
+			command:   []string{"allocation", "list", "--constraint-value", "0", "--constraint-value", "42"},
+			wantPath:  "/v2/org/test-org/nico/allocation",
+			wantQuery: url.Values{"constraintValue": {"0", "42"}},
+		},
+		{
+			name:      "invalid repeated integer",
+			command:   []string{"allocation", "list", "--constraint-value", "1", "--constraint-value", "not-an-integer"},
+			wantError: "not-an-integer",
+		},
+		// A comma inside one integer occurrence is not an alternate list syntax.
+		{
+			name:      "invalid comma-separated repeated integers",
+			command:   []string{"allocation", "list", "--constraint-value", "1,2"},
+			wantError: "1,2",
+		},
+		// Repeated inactive-device indices preserve their caller-supplied order.
+		{
+			name:      "inactive devices in order",
+			command:   []string{"machine", "capabilities", "list", "--site-id", firstID, "--inactive-devices", "1", "--inactive-devices", "3"},
+			wantPath:  "/v2/org/test-org/nico/machine-capability",
+			wantQuery: url.Values{"siteId": {firstID}, "inactiveDevices": {"1", "3"}},
+		},
+		// Relation expansion is repeatable in the shared handler contract.
+		{
+			name:      "relations",
+			command:   []string{"vpc-prefix", "get", "--include-relation", "Vpc", "--include-relation", "Site", "--output", "json", firstID},
+			wantPath:  "/v2/org/test-org/nico/vpc-prefix/" + firstID,
+			wantQuery: url.Values{"includeRelation": {"Vpc", "Site"}},
+		},
+		// An OpenAPI array must serialize using the repeated-key convention consumed by Echo.
+		{
+			name:      "OpenAPI array",
+			command:   []string{"ipxe-template", "list", "--site-id", firstID, "--site-id", secondID},
+			wantPath:  "/v2/org/test-org/nico/ipxe-template",
+			wantQuery: url.Values{"siteId": {firstID, secondID}},
+		},
+		// Reviewed operation metadata preserves repeated filters omitted from legacy OpenAPI prose.
+		{
+			name:      "allocation tenant IDs",
+			command:   []string{"allocation", "list", "--tenant-id", firstID, "--tenant-id", secondID},
+			wantPath:  "/v2/org/test-org/nico/allocation",
+			wantQuery: url.Values{"tenantId": {firstID, secondID}},
+		},
+		{
+			name:      "operating system types",
+			command:   []string{"operating-system", "list", "--type", "Image", "--type", "iPXE"},
+			wantPath:  "/v2/org/test-org/nico/operating-system",
+			wantQuery: url.Values{"type": {"Image", "iPXE"}},
+		},
+		{
+			name:      "machine hardware SKU device types",
+			command:   []string{"machine", "list", "--hw-sku-device-type", "gpu", "--hw-sku-device-type", "storage"},
+			wantPath:  "/v2/org/test-org/nico/machine",
+			wantQuery: url.Values{"hwSkuDeviceType": {"gpu", "storage"}},
+		},
+		// The equals form must preserve a value that begins with a dash.
+		{
+			name:      "explicit leading-dash value",
+			command:   []string{"machine", "list", "--hw-sku-device-type=-gpu"},
+			wantPath:  "/v2/org/test-org/nico/machine",
+			wantQuery: url.Values{"hwSkuDeviceType": {"-gpu"}},
+		},
+		{
+			name:      "rack names and manufacturers",
+			command:   []string{"rack", "list", "--site-id", firstID, "--name", "rack-a", "--name", "rack-b", "--manufacturer", "vendor-a", "--manufacturer", "vendor-b"},
+			wantPath:  "/v2/org/test-org/nico/rack",
+			wantQuery: url.Values{"siteId": {firstID}, "name": {"rack-a", "rack-b"}, "manufacturer": {"vendor-a", "vendor-b"}},
+		},
+		{
+			name:      "rack validation names and manufacturers",
+			command:   []string{"rack", "validate-all", "--site-id", firstID, "--name", "rack-a", "--name", "rack-b", "--manufacturer", "vendor-a", "--manufacturer", "vendor-b"},
+			wantPath:  "/v2/org/test-org/nico/rack/validation",
+			wantQuery: url.Values{"siteId": {firstID}, "name": {"rack-a", "rack-b"}, "manufacturer": {"vendor-a", "vendor-b"}},
+		},
+		{
+			name:      "tray validation names and manufacturers",
+			command:   []string{"tray", "validate-all", "--site-id", firstID, "--name", "tray-a", "--name", "tray-b", "--manufacturer", "vendor-a", "--manufacturer", "vendor-b"},
+			wantPath:  "/v2/org/test-org/nico/tray/validation",
+			wantQuery: url.Values{"siteId": {firstID}, "name": {"tray-a", "tray-b"}, "manufacturer": {"vendor-a", "vendor-b"}},
+		},
+		// Scalar values and omitted OpenAPI defaults retain their existing request shape.
+		{
+			name:      "scalar regression",
+			command:   []string{"vpc-peering", "list", "--site-id", firstID, "--page-size", "25", "--output", "json"},
+			wantPath:  "/v2/org/test-org/nico/vpc-peering",
+			wantQuery: url.Values{"siteId": {firstID}, "pageSize": {"25"}},
+		},
+		{
+			name:      "scalar false",
+			command:   []string{"vpc-peering", "list", "--is-multi-tenant=false", "--output", "json"},
+			wantPath:  "/v2/org/test-org/nico/vpc-peering",
+			wantQuery: url.Values{"isMultiTenant": {"false"}},
+		},
+		{
+			name:      "scalar zero",
+			command:   []string{"tray", "validate-all", "--site-id", firstID, "--rack-id", secondID, "--slot-id", "0"},
+			wantPath:  "/v2/org/test-org/nico/tray/validation",
+			wantQuery: url.Values{"siteId": {firstID}, "rackId": {secondID}, "slotId": {"0"}},
+		},
+		{
+			name:      "omitted query parameters",
+			command:   []string{"vpc-peering", "list", "--output", "json"},
+			wantPath:  "/v2/org/test-org/nico/vpc-peering",
+			wantQuery: url.Values{},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var requestCount atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+				assert.Equal(t, http.MethodGet, request.Method)
+				assert.Equal(t, test.wantPath, request.URL.Path)
+				assert.Equal(t, test.wantQuery, request.URL.Query())
+				requestCount.Add(1)
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			t.Cleanup(server.Close)
+
+			app, err := NewApp(openapi.Spec)
+			require.NoError(t, err)
+			args := []string{"nicocli", "--base-url", server.URL, "--org", "test-org", "--token", "test-token"}
+			args = append(args, test.command...)
+
+			err = app.Run(args)
+			if test.wantError != "" {
+				require.ErrorContains(t, err, test.wantError)
+				assert.Zero(t, requestCount.Load())
+				return
+			}
+			require.NoError(t, err)
+			assert.EqualValues(t, 1, requestCount.Load())
+		})
+	}
+}
+
+// testNewAppListAllPreservesRepeatedFilters captures every paginated request
+// so a filter cannot narrow silently after the first page.
+func testNewAppListAllPreservesRepeatedFilters(t *testing.T) {
+	var queries []url.Values
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		query := request.URL.Query()
+		queries = append(queries, query)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Pagination", fmt.Sprintf(
+			`{"pageNumber":%s,"pageSize":100,"total":101}`,
+			query.Get("pageNumber"),
+		))
+		if query.Get("pageNumber") == "1" {
+			items := "[" + strings.TrimSuffix(strings.Repeat(`{"id":"item"},`, 100), ",") + "]"
+			_, err := io.WriteString(w, items)
+			require.NoError(t, err)
+			return
+		}
+		_, err := io.WriteString(w, `[{"id":"last-item"}]`)
+		require.NoError(t, err)
+	}))
+	t.Cleanup(server.Close)
+
+	app, err := NewApp(openapi.Spec)
+	require.NoError(t, err)
+	previousStdout := os.Stdout
+	reader, writer, err := os.Pipe()
+	require.NoError(t, err)
+	os.Stdout = writer
+	t.Cleanup(func() {
+		os.Stdout = previousStdout
+	})
+
+	// Exercise the public --all path so both generated flag reading and page mutation are covered.
+	err = app.Run([]string{
+		"nicocli",
+		"--base-url", server.URL,
+		"--org", "test-org",
+		"--token", "test-token",
+		"vpc-peering", "list", "--all",
+		"--status", "Ready",
+		"--status", "Error",
+	})
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+	os.Stdout = previousStdout
+	_, err = io.ReadAll(reader)
+	require.NoError(t, err)
+	require.NoError(t, reader.Close())
+
+	// Every page must retain both filters while only pagination values change.
+	require.Len(t, queries, 2)
+	assert.Equal(t, []string{"Ready", "Error"}, queries[0]["status"])
+	assert.Equal(t, []string{"Ready", "Error"}, queries[1]["status"])
+	assert.Equal(t, "100", queries[0].Get("pageSize"))
+	assert.Equal(t, "100", queries[1].Get("pageSize"))
+	assert.Equal(t, "1", queries[0].Get("pageNumber"))
+	assert.Equal(t, "2", queries[1].Get("pageNumber"))
+}
+
+func testNewApp_VpcPeeringList(t *testing.T) {
 	const response = `[
 		{
 			"id": "peering-id",
@@ -1558,21 +2150,25 @@ func TestNewApp_VpcPeeringList(t *testing.T) {
 	}
 	firstPageBody, err := json.Marshal(firstPage)
 	require.NoError(t, err)
-	secondPageBody, err := json.Marshal([]map[string]interface{}{pagedPeering("last-peering")})
+	lastPeering := pagedPeering("last-peering")
+	lastPeering["vpc1"] = map[string]string{"name": "Last Application VPC"}
+	lastPeering["vpc2"] = map[string]string{"name": "Last Storage VPC"}
+	secondPageBody, err := json.Marshal([]map[string]interface{}{lastPeering})
 	require.NoError(t, err)
 
 	tests := []struct {
-		name          string
-		flags         []string
-		pages         []string
-		wantRelations []string
-		wantTable     string
-		wantJSON      bool
-		wantYAML      bool
+		name              string
+		flags             []string
+		pages             [][]byte
+		wantRelations     []string
+		wantTable         string
+		wantTableContains []string
+		wantJSON          bool
+		wantYAML          bool
 	}{
 		{
 			name:          "defaults to table and requests both VPC relations",
-			pages:         []string{response},
+			pages:         [][]byte{[]byte(response)},
 			wantRelations: []string{"Vpc1", "Vpc2"},
 			wantTable: "" +
 				"ID                 VPC1 Name        VPC1 ID  VPC2 Name    VPC2 ID\n" +
@@ -1582,20 +2178,24 @@ func TestNewApp_VpcPeeringList(t *testing.T) {
 		{
 			name:     "JSON remains available without relation expansion",
 			flags:    []string{"--output", "json"},
-			pages:    []string{response},
+			pages:    [][]byte{[]byte(response)},
 			wantJSON: true,
 		},
 		{
 			name:     "YAML remains available without relation expansion",
 			flags:    []string{"--output", "yaml"},
-			pages:    []string{response},
+			pages:    [][]byte{[]byte(response)},
 			wantYAML: true,
 		},
 		{
 			name:          "all keeps relations across pages",
 			flags:         []string{"--all", "--include-relation", "Site"},
-			pages:         []string{string(firstPageBody), string(secondPageBody)},
+			pages:         [][]byte{firstPageBody, secondPageBody},
 			wantRelations: []string{"Site", "Vpc1", "Vpc2"},
+			wantTableContains: []string{
+				"peering-0 Application VPC vpc1-id Storage VPC vpc2-id",
+				"last-peering Last Application VPC vpc1-id Last Storage VPC vpc2-id",
+			},
 		},
 	}
 
@@ -1606,7 +2206,7 @@ func TestNewApp_VpcPeeringList(t *testing.T) {
 				requests = append(requests, request.URL.Query())
 				page := test.pages[min(len(requests), len(test.pages))-1]
 				w.Header().Set("Content-Type", "application/json")
-				_, writeErr := w.Write([]byte(page))
+				_, writeErr := w.Write(page)
 				assert.NoError(t, writeErr)
 			}))
 			t.Cleanup(server.Close)
@@ -1632,12 +2232,22 @@ func TestNewApp_VpcPeeringList(t *testing.T) {
 			for index, query := range requests {
 				assert.Equal(t, test.wantRelations, query["includeRelation"])
 				if len(test.pages) > 1 {
-					assert.Equal(t, fmt.Sprint(index+1), query.Get("pageNumber"))
+					assert.Equal(t, strconv.Itoa(index+1), query.Get("pageNumber"))
 					assert.Equal(t, "100", query.Get("pageSize"))
 				}
 			}
 			if test.wantTable != "" {
 				assert.Equal(t, test.wantTable, output)
+			}
+			if len(test.wantTableContains) > 0 {
+				lines := strings.Split(strings.TrimSuffix(output, "\n"), "\n")
+				require.Len(t, lines, 102, "expected a header and all 101 peering rows")
+				for i, line := range lines {
+					lines[i] = strings.Join(strings.Fields(line), " ")
+				}
+				for _, row := range test.wantTableContains {
+					assert.Contains(t, lines, row)
+				}
 			}
 			if test.wantJSON {
 				assert.JSONEq(t, response, output)
@@ -1680,7 +2290,7 @@ func TestAddDefaultTableRelations(t *testing.T) {
 	}
 }
 
-func TestNewApp_MachineValidationCommandSurface(t *testing.T) {
+func testNewApp_MachineValidationCommandSurface(t *testing.T) {
 	app, err := NewApp(openapi.Spec)
 	require.NoError(t, err)
 
@@ -1736,7 +2346,7 @@ func TestNewApp_MachineValidationCommandSurface(t *testing.T) {
 	}
 }
 
-func TestNewApp_MachineValidationStartExecutesRESTRequest(t *testing.T) {
+func testNewApp_MachineValidationStartExecutesRESTRequest(t *testing.T) {
 	var method, path, authorization, body string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		method = request.Method
@@ -1782,7 +2392,7 @@ func normalizedOptionHelpLine(output, option string) string {
 	return ""
 }
 
-func TestNewApp_MachineValidationReadCommandsExecuteRESTRequests(t *testing.T) {
+func testNewApp_MachineValidationReadCommandsExecuteRESTRequests(t *testing.T) {
 	tests := []struct {
 		name         string
 		resource     string
@@ -1833,14 +2443,48 @@ func TestNewApp_MachineValidationReadCommandsExecuteRESTRequests(t *testing.T) {
 	}
 }
 
-// TestNewApp keeps the generated power-state command separate
-// from the existing mutation alias, so inspecting power cannot change it.
 func TestNewApp(t *testing.T) {
 	clearAllNicoEnv(t)
 	previousConfigPath := configOverridePath
 	SetConfigPath(filepath.Join(t.TempDir(), "config.yaml"))
 	t.Cleanup(func() { SetConfigPath(previousConfigPath) })
 
+	tests := []struct {
+		name string
+		run  func(*testing.T)
+	}{
+		{name: "VPC routing profile commands", run: testNewApp_VpcRoutingProfileCommands},
+		{name: "VPC prefix create selectors", run: testNewApp_VpcPrefixCreateSelectors},
+		{name: "VPC prefix selector validation", run: testNewApp_VpcPrefixCreateSelectorValidation},
+		{name: "DPU extension service create", run: testNewApp_DpuExtensionServiceCreate_DoesNotPanic},
+		// Exercise service VPC JSON bodies through the public generated commands.
+		{name: "DPU extension service interface bodies", run: testNewApp_DpuExtensionServiceServiceVpcInterfaces},
+		{name: "rack get usage", run: testNewApp_RackGetUsageShowsOptionsBeforeID},
+		{name: "singleton command surface", run: testNewApp_CurrentSingletonCommandSurface},
+		{name: "UEFI credential create command", run: testNewApp_UEFICredentialCreateCommand},
+		{name: "empty list-all output", run: testNewApp_ListAllEmptyCollectionOutputsArray},
+		{name: "VPC peering list output", run: testNewApp_VpcPeeringList},
+		{name: "machine validation command surface", run: testNewApp_MachineValidationCommandSurface},
+		{name: "machine validation start request", run: testNewApp_MachineValidationStartExecutesRESTRequest},
+		{name: "machine validation read requests", run: testNewApp_MachineValidationReadCommandsExecuteRESTRequests},
+		{name: "rejects invalid output format", run: testNewApp_OutputFlagRejectsUnknownValueAtRuntime},
+		{name: "site bootstrap command", run: testNewAppIncludesSiteBootstrapCommand},
+		{name: "preserves repeated query flags", run: testNewAppPreservesRepeatedQueryFlags},
+		{name: "preserves repeated filters across pages", run: testNewAppListAllPreservesRepeatedFilters},
+		{name: "power commands", run: testNewAppPowerCommands},
+		{name: "firmware commands", run: testNewAppFirmwareCommands},
+		{
+			name: "array enum values in help",
+			run:  testNewAppArrayEnumHelp,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, tt.run)
+	}
+}
+
+func testNewAppPowerCommands(t *testing.T) {
 	const siteID = "550e8400-e29b-41d4-a716-446655440000"
 	const trayID = "aa:bb:cc:dd:ee:ff"
 	tests := []struct {
@@ -1850,6 +2494,7 @@ func TestNewApp(t *testing.T) {
 		method    string
 		wantQuery string
 		wantBody  string
+		wantPath  string
 	}{
 		{
 			// The OpenAPI getter must produce an executable command with a
@@ -1859,6 +2504,7 @@ func TestNewApp(t *testing.T) {
 			args:      []string{"--site-id", siteID, trayID},
 			method:    http.MethodGet,
 			wantQuery: "siteId=" + siteID,
+			wantPath:  "/v2/org/test-org/nico/tray/" + trayID + "/power",
 		},
 		{
 			// Adding a getter at the same REST path must preserve the
@@ -1868,6 +2514,25 @@ func TestNewApp(t *testing.T) {
 			args:     []string{"--site-id", siteID, "--state", "On", trayID},
 			method:   http.MethodPatch,
 			wantBody: `{"siteId":"550e8400-e29b-41d4-a716-446655440000","state":"On"}`,
+			wantPath: "/v2/org/test-org/nico/tray/" + trayID + "/power",
+		},
+		{
+			// The rack getter must execute the new operation from the embedded OpenAPI spec.
+			name:      "read rack power state",
+			command:   []string{"rack", "power-state", "get"},
+			args:      []string{"--site-id", siteID, "rack-01"},
+			method:    http.MethodGet,
+			wantQuery: "siteId=" + siteID,
+			wantPath:  "/v2/org/test-org/nico/rack/rack-01/power",
+		},
+		{
+			// The existing rack power alias must keep sending PATCH after GET is added.
+			name:     "change rack power",
+			command:  []string{"rack", "power"},
+			args:     []string{"--site-id", siteID, "--state", "On", "rack-01"},
+			method:   http.MethodPatch,
+			wantBody: `{"siteId":"550e8400-e29b-41d4-a716-446655440000","state":"On"}`,
+			wantPath: "/v2/org/test-org/nico/rack/rack-01/power",
 		},
 	}
 
@@ -1876,7 +2541,7 @@ func TestNewApp(t *testing.T) {
 			var requestCount atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 				assert.Equal(t, test.method, request.Method)
-				assert.Equal(t, "/v2/org/test-org/nico/tray/"+trayID+"/power", request.URL.Path)
+				assert.Equal(t, test.wantPath, request.URL.Path)
 				assert.Equal(t, test.wantQuery, request.URL.RawQuery)
 				body, err := io.ReadAll(request.Body)
 				assert.NoError(t, err)
@@ -1930,5 +2595,131 @@ func sortStrings(s []string) {
 		for j := i; j > 0 && s[j-1] > s[j]; j-- {
 			s[j-1], s[j] = s[j], s[j-1]
 		}
+	}
+}
+
+func testNewAppArrayEnumHelp(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{
+			name: "operating system types",
+			args: []string{"nicocli", "operating-system", "list", "--help"},
+			want: "[Image, iPXE, TemplatedIpxe]",
+		},
+		{
+			name: "machine relations",
+			args: []string{"nicocli", "machine", "get", "--help"},
+			want: "[InfrastructureProvider, Site, InstanceType]",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			app, err := NewApp(openapi.Spec)
+			require.NoError(t, err)
+			var output bytes.Buffer
+			app.Writer = &output
+			app.ErrWriter = &output
+			err = app.Run(test.args)
+			require.NoError(t, err)
+			assert.Contains(t, output.String(), test.want)
+		})
+	}
+}
+
+// testNewAppFirmwareCommands proves the generated getters render nested
+// firmware evidence while the existing update commands still send PATCH.
+func testNewAppFirmwareCommands(t *testing.T) {
+	const siteID = "550e8400-e29b-41d4-a716-446655440000"
+	for _, tc := range []struct {
+		name, id, wantPath            string
+		command, flags                []string
+		method, query, body, response string
+	}{
+		{
+			// The default output must retain populated nested firmware evidence.
+			name: "read populated firmware", command: []string{"tray", "firmware-state", "get"},
+			id: "tray-01", wantPath: "/v2/org/test-org/nico/tray/tray-01/firmware",
+			flags: []string{"--site-id", siteID}, method: http.MethodGet, query: "siteId=" + siteID,
+			response: `{"id":"tray-01","type":"Compute","rackId":"rack-01","actual":{"source":"Redfish","observed":null,"entries":[{"inventoryId":"BMC","component":{"id":"BMC","name":"BMC firmware","version":"24.10"},"error":null}],"error":null},"desired":{"observed":null,"host":null,"comparisons":null,"error":"Unsupported"},"operations":{"actions":[],"actionsError":null,"tasks":[],"tasksError":null}}`,
+		},
+		{
+			// Empty lists and their availability errors must survive CLI output.
+			name: "read empty firmware", command: []string{"tray", "firmware-state", "get"},
+			id: "tray-01", wantPath: "/v2/org/test-org/nico/tray/tray-01/firmware",
+			flags: []string{"--site-id", siteID, "--output", "json"}, method: http.MethodGet, query: "siteId=" + siteID,
+			response: `{"id":null,"type":"NVSwitch","rackId":null,"actual":{"source":null,"observed":null,"entries":[],"error":"NotLinked"},"desired":{"observed":null,"host":null,"comparisons":null,"error":"NotLinked"},"operations":{"actions":[],"actionsError":{"read":"NotLinked","stored":null,"rackContext":null,"backend":null},"tasks":[],"tasksError":"NotLinked"}}`,
+		},
+		{
+			// The existing update alias still dispatches PATCH with a body at the same URL.
+			name: "update firmware", command: []string{"tray", "firmware"},
+			id: "tray-01", wantPath: "/v2/org/test-org/nico/tray/tray-01/firmware",
+			flags: []string{"--site-id", siteID, "--output", "json"}, method: http.MethodPatch,
+			body: `{"siteId":"550e8400-e29b-41d4-a716-446655440000"}`, response: `{"taskIds":[]}`,
+		},
+		{
+			// Opaque rack IDs and nested firmware must survive the generated command unchanged.
+			name: "read populated rack firmware", command: []string{"rack", "firmware-state", "get"},
+			id: "Rack/A%2F+", wantPath: "/v2/org/test-org/nico/rack/Rack%2FA%252F+/firmware",
+			flags: []string{"--site-id", siteID}, method: http.MethodGet, query: "siteId=" + siteID,
+			response: `{"id":"Rack/A%2F+","actual":{"total":1,"reporting":1,"unsupported":0,"unavailable":0},"desired":{"total":1,"reporting":0,"unsupported":1,"unavailable":0},"operations":{"tasks":[],"tasksError":null},"components":[{"id":"tray-01","type":"Compute","actual":{"source":"Redfish","observed":null,"entries":[{"inventoryId":"BMC","component":{"id":"BMC","name":"BMC firmware","version":"24.10"},"error":null}],"error":null},"desired":{"observed":null,"host":null,"comparisons":null,"error":"Unsupported"},"operations":{"actions":[],"actionsError":null,"tasks":[],"tasksError":null}}]}`,
+		},
+		{
+			// Adding the rack getter must not replace the existing firmware update alias.
+			name: "update rack firmware", command: []string{"rack", "firmware"},
+			id: "rack-01", wantPath: "/v2/org/test-org/nico/rack/rack-01/firmware",
+			flags: []string{"--site-id", siteID, "--output", "json"}, method: http.MethodPatch,
+			body: `{"siteId":"550e8400-e29b-41d4-a716-446655440000"}`, response: `{"taskIds":[]}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				assert.Equal(t, tc.method, r.Method)
+				assert.Equal(t, tc.wantPath, r.URL.EscapedPath())
+				assert.Equal(t, tc.query, r.URL.RawQuery)
+				assert.Equal(t, "Bearer test-token", r.Header.Get("Authorization"))
+				body, err := io.ReadAll(r.Body)
+				assert.NoError(t, err)
+				if tc.body == "" {
+					assert.Empty(t, body)
+				} else {
+					assert.JSONEq(t, tc.body, string(body))
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, err = io.WriteString(w, tc.response)
+				assert.NoError(t, err)
+			}))
+			t.Cleanup(server.Close)
+			app, err := NewApp(openapi.Spec)
+			require.NoError(t, err)
+			children := app.Commands
+			var command *cli.Command
+			for _, name := range tc.command {
+				command = nil
+				for _, candidate := range children {
+					if candidate.HasName(name) {
+						command = candidate
+						break
+					}
+				}
+				require.NotNilf(t, command, "missing command %q", name)
+				children = command.Subcommands
+			}
+			require.NotNil(t, command.Action, "the leaf must execute, not only print help")
+			args := []string{"nicocli", "--base-url", server.URL, "--org", "test-org", "--token", "test-token"}
+			args = append(args, tc.command...)
+			args = append(args, tc.flags...)
+			args = append(args, tc.id)
+
+			output := captureStdout(t, func() { err = app.Run(args) })
+
+			require.NoError(t, err)
+			assert.EqualValues(t, 1, calls.Load())
+			assert.JSONEq(t, tc.response, output)
+		})
 	}
 }

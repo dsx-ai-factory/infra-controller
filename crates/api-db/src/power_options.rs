@@ -21,6 +21,7 @@ use model::power_manager::{PowerOptions, PowerState};
 use sqlx::PgConnection;
 
 use crate::DatabaseError;
+use crate::db_read::DbReader;
 
 #[cfg(test)]
 mod test_explicit_columns;
@@ -71,14 +72,14 @@ pub async fn update_desired_state(
     Ok(updated_value)
 }
 
-pub async fn get_all(txn: &mut PgConnection) -> Result<Vec<PowerOptions>, DatabaseError> {
+pub async fn get_all(conn: impl DbReader<'_>) -> Result<Vec<PowerOptions>, DatabaseError> {
     let query = format!(
         "SELECT {} FROM power_options",
         PowerOptions::db_table_columns(),
     );
 
     let all_options = sqlx::query_as(sqlx::AssertSqlSafe(query.as_str()))
-        .fetch_all(txn)
+        .fetch_all(conn)
         .await
         .map_err(|e| DatabaseError::query(&query, e))?;
 
@@ -87,7 +88,7 @@ pub async fn get_all(txn: &mut PgConnection) -> Result<Vec<PowerOptions>, Databa
 
 pub async fn get_by_ids(
     machine_ids: &[HostMachineId],
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
 ) -> Result<Vec<PowerOptions>, DatabaseError> {
     let query = format!(
         "SELECT {} FROM power_options WHERE host_id = ANY($1)",
@@ -96,11 +97,32 @@ pub async fn get_by_ids(
 
     let all_options = sqlx::query_as(sqlx::AssertSqlSafe(query.as_str()))
         .bind(machine_ids)
-        .fetch_all(txn)
+        .fetch_all(conn)
         .await
         .map_err(|e| DatabaseError::query(&query, e))?;
 
     Ok(all_options)
+}
+
+/// Hold the power policy and observations stable for the caller's eligibility
+/// snapshot. A concurrent writer returns false. A host without power options
+/// returns true because the caller's host lock prevents a new attachment.
+///
+/// # Arguments
+/// * `host_id` - Ready host whose power options the caller will read.
+/// * `txn` - Transaction already holding the host row for update.
+pub async fn try_lock_for_read(
+    host_id: &HostMachineId,
+    txn: &mut crate::Transaction<'_>,
+) -> Result<bool, DatabaseError> {
+    let query =
+        "SELECT EXISTS (SELECT 1 FROM power_options WHERE host_id = $1 FOR SHARE SKIP LOCKED)
+                     OR NOT EXISTS (SELECT 1 FROM power_options WHERE host_id = $1)";
+    sqlx::query_scalar(query)
+        .bind(host_id)
+        .fetch_one(txn.as_mut())
+        .await
+        .map_err(|error| DatabaseError::query(query, error))
 }
 
 pub async fn persist(options: &PowerOptions, txn: &mut PgConnection) -> Result<(), DatabaseError> {

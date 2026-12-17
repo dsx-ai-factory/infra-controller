@@ -54,6 +54,12 @@ message RackGroupId {
   string id = 1;
 }
 
+message FirmwareBaselineId {
+  option (carbide.codegen.v1.message_extern_path) = "::carbide_uuid::firmware_baseline::FirmwareBaselineId";
+  // `{ProductName}_{milestone Name}`
+  string id = 1;
+}
+
 message SwitchId {
   option (carbide.codegen.v1.message_extern_path) = "::carbide_uuid::switch::SwitchId";
   option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
@@ -156,7 +162,7 @@ message NVLinkLogicalPartitionId {
 }
 
 message NVLinkDomainId {
-  option (carbide.codegen.v1.message_extern_path) = "::carbide_uuid::nvlink::NvLinkDomainId";
+  option (carbide.codegen.v1.message_extern_path) = "::carbide_uuid::nvlink::NvLinkFabricId";
   option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string value = 1;
 }
@@ -179,6 +185,11 @@ message OperatingSystemId {
 
 message IpxeTemplateId {
   option (carbide.codegen.v1.message_extern_path) = "::carbide_uuid::ipxe_template::IpxeTemplateId";
+  string value = 1;
+}
+
+message DhcpOptionSetId {
+  option (carbide.codegen.v1.message_extern_path) = "::carbide_uuid::dhcp_option_set::DhcpOptionSetId";
   string value = 1;
 }
 

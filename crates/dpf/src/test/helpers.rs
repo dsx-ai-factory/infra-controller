@@ -34,7 +34,11 @@ use crate::crds::dpus_generated::*;
 use crate::error::DpfError;
 use crate::repository::{DpfOperatorConfigRepository, DpuRepository, K8sConfigRepository};
 
-pub(super) const DPF_VERSION: &str = "26.8.0";
+pub(super) static DPF_VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let manifest: toml::Value =
+        toml::from_str(include_str!("../../../../helm-prereqs/dpf-versions.toml")).unwrap();
+    manifest["version"].as_str().unwrap().to_string()
+});
 
 pub(super) struct Collector<T> {
     pub(super) items: Mutex<Vec<T>>,
@@ -105,7 +109,7 @@ impl WatcherMock {
     }
 
     pub(super) fn emit_dpu(&self, dpu: DPU) {
-        let _ = self.dpu_tx.send(dpu);
+        self.dpu_tx.send(dpu).ok();
     }
 
     pub(super) async fn wait_for_watchers(&self, n: usize) {
@@ -188,7 +192,7 @@ impl DpuRepository for WatcherMock {
                     _ = cancel.cancelled() => break,
                     item = stream.next() => {
                         let Some(dpu) = item else { break };
-                        let _ = handler(Arc::new(dpu)).await;
+                        handler(Arc::new(dpu)).await.ok();
                     }
                 }
             }
@@ -202,6 +206,7 @@ pub(super) fn make_status(phase: DpuStatusPhase) -> DpuStatus {
         bf_cfg_file: None,
         bfb_file: None,
         bfb_version: None,
+        bmc_last_reset_time_before_restart: None,
         conditions: None,
         dpf_version: None,
         dpu_install_interface: None,
@@ -325,7 +330,7 @@ impl K8sConfigRepository for ConfigMock {
     ) -> Result<Option<BTreeMap<String, Vec<u8>>>, DpfError> {
         Ok(None)
     }
-    async fn apply_secret(
+    async fn create_secret_if_absent(
         &self,
         _: &str,
         _: &str,

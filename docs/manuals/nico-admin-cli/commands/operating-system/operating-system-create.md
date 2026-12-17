@@ -14,8 +14,7 @@ nico-admin-cli operating-system create <-n|--name>
 [-o|--org] [--id] [-d|--description]
 [--is-active] [--allow-override]
 [--phone-home-enabled] [--user-data] [--ipxe-script]
-[--ipxe-template-id] [--param] [--extended]
-[--sort-by] [-h|--help]
+[--ipxe-template-id] [--param] [-h|--help]
 ```
 
 ## DESCRIPTION
@@ -90,27 +89,9 @@ ID of the iPXE template to use (mutually exclusive with --ipxe-script).
 
 iPXE parameter in KEY=VALUE format. May be repeated.
 
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
-
 `-h, --help`
 
-Print help (see a summary with -h)
+Print help (see a summary with '-h')
 
 ## Examples
 

@@ -3,17 +3,22 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-//! Reconcile an already admitted NIC firmware operation. Production admission is
-//! tracked by https://github.com/dsx-ai-factory/infra-controller/issues/6680.
+//! Reconcile NIC firmware operations and resume their saved lifecycle purpose.
 //! Each transition is a committed recovery point. Scout command delivery consumes
 //! that state independently, while this handler owns activation and continuation.
 
 use std::time::Duration;
 
+use bmc_platform::ResetType;
+use carbide_libmlx_model::device::identity::normalize_pci_address;
 use carbide_libmlx_model::firmware::operation::FirmwareOperationState;
 use chrono::{DateTime, Utc};
-use libredfish::SystemPowerControl;
+use db::TransactionVending as _;
 use model::machine::machine_search_config::MachineSearchConfig;
+use model::machine::nic_firmware::baseline::{
+    NicFirmwareVerification, VerifiedNicFirmware, observed_identity,
+};
+use model::machine::nic_firmware::initial::InitialNicFirmwareStage;
 use model::machine::nic_firmware::{
     NicFirmwareActivation, NicFirmwareBaselineContinuation, NicFirmwareLockdownPolicy,
     NicFirmwareLockdownProgress, NicFirmwareLockdownResult, NicFirmwareLockdownStep,
@@ -30,6 +35,8 @@ use state_controller::state_handler::{
 
 use crate::context::MachineStateHandlerContextObjects;
 
+pub(super) mod initial;
+
 // One attempt includes client/credential lookup and the power request. A timeout
 // leaves activation pending: only Scout's reboot report can advance the phase.
 const REBOOT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(120);
@@ -45,6 +52,18 @@ pub(super) async fn handle(
         ))
     })?;
 
+    if snapshot
+        .host_snapshot
+        .status
+        .hardware_dispatch
+        .as_ref()
+        .is_some_and(|dispatch| dispatch.is_pending())
+    {
+        return Ok(StateHandlerOutcome::wait(
+            "an earlier hardware command is still awaiting its result".to_string(),
+        ));
+    }
+
     let machine_failure = super::get_failed_state(snapshot);
     let machine_failure_reason = machine_failure.as_ref().map(|(machine_id, details)| {
         // FailureDetails Display can include free text for some causes.
@@ -57,7 +76,13 @@ pub(super) async fn handle(
     });
     let stop_reason = machine_failure_reason
         .clone()
-        .or_else(|| ownership_failure(snapshot, &operation.purpose));
+        .or_else(|| ownership_failure(snapshot, &operation.purpose))
+        .or_else(|| {
+            snapshot.host_snapshot.decommission_requested.then(|| {
+                "decommission requested; no further NIC firmware targets will be started"
+                    .to_string()
+            })
+        });
     if let Some(reason) = stop_reason {
         let recovering = matches!(
             operation.phase,
@@ -251,8 +276,13 @@ pub(super) async fn handle(
             // taken before Scout's report must not cause an avoidable reboot.
             let version = snapshot.host_snapshot.state.version;
             let host_machine_id = snapshot.host_snapshot.id;
-            let mut txn = ctx.services.db_pool.begin().await?;
-            db::machine::lock_nic_firmware_state(&mut txn, &host_machine_id, version)
+            let mut txn = ctx
+                .services
+                .db_pool
+                .txn_begin()
+                .await
+                .map_err(StateHandlerError::from_transaction)?;
+            db::machine::lock_controller_state(&mut txn, &host_machine_id, version)
                 .await?
                 .check_applied()?;
             let current = db::machine::find_one(
@@ -344,14 +374,16 @@ pub(super) async fn handle(
             )
             .await?
             .check_applied()?;
-            txn.commit().await?;
+            txn.commit()
+                .await
+                .map_err(StateHandlerError::from_transaction)?;
 
             let attempt = tokio::time::timeout(
                 REBOOT_ATTEMPT_TIMEOUT,
                 super::handler_host_power_control_with_location(
                     snapshot,
                     ctx,
-                    SystemPowerControl::ForceRestart,
+                    ResetType::ForceRestart,
                     std::panic::Location::caller(),
                     Some(now),
                 ),
@@ -383,18 +415,69 @@ pub(super) async fn handle(
                     "waiting for ordinary NIC inventory after activation".into(),
                 ));
             };
-            if let Err(reason) = accept_inventory(operation, observation, *not_before) {
-                return Ok(StateHandlerOutcome::wait(reason));
-            }
+            let cards = match accept_inventory(operation, observation, *not_before) {
+                Ok(cards) => cards,
+                Err(reason) => return Ok(StateHandlerOutcome::wait(reason)),
+            };
             let mut next = operation.clone();
             next.phase = NicFirmwarePhase::RestoringLockdown {
                 target_index: 0,
                 failure: None,
             };
             next.lockdown = NicFirmwareLockdownProgress::default();
-            Ok(StateHandlerOutcome::transition(
-                ManagedHostState::NicFirmwareUpdating { operation: next },
-            ))
+            let outcome = StateHandlerOutcome::transition(ManagedHostState::NicFirmwareUpdating {
+                operation: next,
+            });
+            let mut txn = ctx
+                .services
+                .db_pool
+                .txn_begin()
+                .await
+                .map_err(StateHandlerError::from_transaction)?;
+            let host = snapshot.host_snapshot.id;
+            db::machine::lock_controller_state(
+                &mut txn,
+                &host,
+                snapshot.host_snapshot.state.version,
+            )
+            .await?
+            .check_applied()?;
+            let still_current = db::nic_firmware::baseline::update_with_inventory(
+                &mut txn,
+                host,
+                |baseline, current| {
+                    // Publishing a new inventory does not advance the controller version.
+                    // Only save the collection we verified if it is still the current one.
+                    if current != Some(observation) {
+                        return false;
+                    }
+                    // Tenant firmware satisfies this allocation. Keep the saved
+                    // tenant-free image for a later release.
+                    if !matches!(operation.purpose, NicFirmwarePurpose::Allocation { .. }) {
+                        let ambiguous_macs = baseline
+                            .restoring
+                            .take()
+                            .filter(|prior| prior.operation_id == operation.operation_id)
+                            .map(|prior| prior.ambiguous_macs)
+                            .unwrap_or_default();
+                        baseline.restoring = Some(NicFirmwareVerification {
+                            operation_id: operation.operation_id.clone(),
+                            cards,
+                            ambiguous_macs,
+                        });
+                        baseline.note_ambiguous_macs(&observation.devices);
+                    }
+                    true
+                },
+            )
+            .await?;
+            if !still_current {
+                return Ok(StateHandlerOutcome::wait(
+                    "NIC inventory changed during firmware verification".into(),
+                )
+                .with_txn(txn));
+            }
+            Ok(outcome.with_txn(txn))
         }
         NicFirmwarePhase::RestoringLockdown {
             target_index,
@@ -414,12 +497,41 @@ pub(super) async fn handle(
             }
             match failure {
                 None => complete(snapshot, operation, ctx).await,
-                Some(reason) => Ok(transition(
-                    operation,
-                    NicFirmwarePhase::Failed {
-                        reason: reason.clone(),
-                    },
-                )),
+                Some(reason) => {
+                    // No later phase of this operation can approve the pending
+                    // inventory. Keep prior approvals and all possible writes.
+                    let host = snapshot.host_snapshot.id;
+                    let mut txn = ctx
+                        .services
+                        .db_pool
+                        .txn_begin()
+                        .await
+                        .map_err(StateHandlerError::from_transaction)?;
+                    db::machine::lock_controller_state(
+                        &mut txn,
+                        &host,
+                        snapshot.host_snapshot.state.version,
+                    )
+                    .await?
+                    .check_applied()?;
+                    db::nic_firmware::baseline::update(&mut txn, host, |baseline| {
+                        if baseline
+                            .restoring
+                            .as_ref()
+                            .is_some_and(|v| v.operation_id == operation.operation_id)
+                        {
+                            baseline.restoring = None;
+                        }
+                    })
+                    .await?;
+                    Ok(transition(
+                        operation,
+                        NicFirmwarePhase::Failed {
+                            reason: reason.clone(),
+                        },
+                    )
+                    .with_txn(txn))
+                }
             }
         }
         NicFirmwarePhase::Failed { reason } => {
@@ -432,7 +544,12 @@ pub(super) async fn handle(
                 // Only safe, independently restored failure reaches this phase.
                 // A deleted original owner must still follow normal network and
                 // instance teardown; jumping to cleanup would skip those steps.
-                let mut txn = ctx.services.db_pool.begin().await?;
+                let mut txn = ctx
+                    .services
+                    .db_pool
+                    .txn_begin()
+                    .await
+                    .map_err(StateHandlerError::from_transaction)?;
                 db::machine::prepare_nic_firmware_owner_release(
                     &mut txn,
                     &snapshot.host_snapshot.id,
@@ -623,7 +740,7 @@ fn accept_inventory(
     operation: &NicFirmwareOperation,
     observation: &MlxDeviceObservation,
     not_before: DateTime<Utc>,
-) -> Result<(), String> {
+) -> Result<Vec<VerifiedNicFirmware>, String> {
     let received_at = observation
         .received_at
         .ok_or_else(|| "waiting for inventory with a Core receipt timestamp".to_string())?;
@@ -632,6 +749,7 @@ fn accept_inventory(
     if received_at <= not_before || observation.observed_at <= not_before {
         return Err("waiting for inventory collected after firmware activation".into());
     }
+    let mut cards = Vec::with_capacity(operation.targets.len());
     for target in &operation.targets {
         let index = target
             .selector
@@ -639,7 +757,7 @@ fn accept_inventory(
             .map_err(|error| error.to_string())?;
         let device = &observation.devices[index];
         let firmware = &target.resolution.entry.firmware;
-        if device.pci_name != target.pci_name
+        if normalize_pci_address(&device.pci_name).as_deref() != Some(target.pci_name.as_str())
             || device.part_number.as_deref() != Some(firmware.part_number.as_str())
             || device.psid.as_deref() != Some(firmware.psid.as_str())
             || device.fw_version_current.as_deref() != Some(firmware.version.as_str())
@@ -650,8 +768,15 @@ fn accept_inventory(
                 target.pci_name
             ));
         }
+        cards.push(VerifiedNicFirmware::from_inventory(
+            target,
+            observed_identity(&target.selector, &observation.devices),
+            device,
+            observation.observed_at,
+            received_at,
+        ));
     }
-    Ok(())
+    Ok(cards)
 }
 
 /// Resume the frozen lifecycle purpose only after all cards have converged and
@@ -661,7 +786,7 @@ async fn complete(
     operation: &NicFirmwareOperation,
     ctx: &mut StateHandlerContext<'_, MachineStateHandlerContextObjects>,
 ) -> Result<StateHandlerOutcome<ManagedHostState>, StateHandlerError> {
-    let continuation = match &operation.purpose {
+    let mut continuation = match &operation.purpose {
         NicFirmwarePurpose::Baseline { continuation } => match continuation {
             NicFirmwareBaselineContinuation::InitialPreparation { skip_reboot_wait } => {
                 ManagedHostState::HostInit {
@@ -684,7 +809,12 @@ async fn complete(
     };
     // Recheck the owner under the same locks and transaction as the ordinary
     // controller state transition, so a stale snapshot cannot hand off a host.
-    let mut txn = ctx.services.db_pool.begin().await?;
+    let mut txn = ctx
+        .services
+        .db_pool
+        .txn_begin()
+        .await
+        .map_err(StateHandlerError::from_transaction)?;
     db::machine::prepare_nic_firmware_completion(
         &mut txn,
         &snapshot.host_snapshot.id,
@@ -693,6 +823,50 @@ async fn complete(
     )
     .await?
     .check_applied()?;
+    if !matches!(operation.purpose, NicFirmwarePurpose::Allocation { .. }) {
+        let verified = db::nic_firmware::baseline::update_with_inventory(
+            &mut txn,
+            snapshot.host_snapshot.id,
+            |baseline, latest| {
+                if matches!(continuation, ManagedHostState::HostInit { .. })
+                    && matches!(
+                        baseline.initial_preparation,
+                        Some(InitialNicFirmwareStage::Requalifying { .. })
+                    )
+                {
+                    // Confirm this operation's collection before repeating platform discovery.
+                    // Operations without that marker keep their original continuation.
+                    if !baseline
+                        .restoring
+                        .as_ref()
+                        .is_some_and(|v| v.operation_id == operation.operation_id)
+                    {
+                        return false;
+                    }
+                    continuation = ManagedHostState::HostInit {
+                        machine_state: MachineState::WaitingForPlatformConfiguration {
+                            retry_count: 0,
+                        },
+                    };
+                }
+                baseline.finish(
+                    &operation.operation_id,
+                    operation.targets.len(),
+                    latest.map_or(&[][..], |report| report.devices.as_slice()),
+                )
+            },
+        )
+        .await?;
+        if !verified {
+            // The saved collection can be missing or invalidated by fresh inventory
+            // or a later write. Repeat verification and lockdown checks before
+            // completing this firmware operation.
+            let not_before = db::machine::database_now(txn.as_pgconn()).await?;
+            return Ok(
+                transition(operation, NicFirmwarePhase::Reobserving { not_before }).with_txn(txn),
+            );
+        }
+    }
     Ok(StateHandlerOutcome::transition(continuation).with_txn(txn))
 }
 
@@ -809,7 +983,7 @@ mod tests {
                     expect: Outcome::Fails,
                 },
             ],
-            |report| accept_inventory(&operation(), &report, barrier),
+            |report| accept_inventory(&operation(), &report, barrier).map(drop),
         );
     }
 

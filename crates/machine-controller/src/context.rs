@@ -15,24 +15,37 @@
  * limitations under the License.
  */
 
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
+use bmc_backend::{BackendBmc, BmcConnectError, BmcConnector};
+use bmc_runtime::{ExploredBmcRefError, ExploredConnectError};
 use carbide_credential_rotation::RotationGate;
 use carbide_health_metrics::PerObjectMetricsRegistry;
 use carbide_ipmi::IPMITool;
-use carbide_redfish::libredfish::{BmcCredentialOps, RedfishClientPool};
+use carbide_redfish::libredfish::RedfishClientPool;
 use carbide_secrets::credentials::CredentialManager;
-use carbide_uuid::machine::MachineIdSubtypeTrait;
+use carbide_utils::redfish::BmcAccessInfo;
+use carbide_uuid::machine::{MachineId, MachineIdSubtypeTrait};
 use component_manager::component_manager::ComponentManager;
 use db::db_read::PgPoolReader;
-use libredfish::Redfish;
 use model::machine::Machine;
 use sqlx::PgPool;
-use state_controller::state_handler::{StateHandlerContextObjects, StateHandlerError};
+use state_controller::state_handler::{
+    ExternalServiceError, StateHandlerContextObjects, StateHandlerError,
+};
 
 use crate::config::MachineStateHandlerSiteConfig;
 use crate::metrics::MachineMetrics;
 use crate::per_object::MachinePerObjectInfo;
+
+/// How a connection treats a failed mutation request.
+pub(crate) enum MutationRetries {
+    /// Reads and idempotent requests: the client may repeat them.
+    Allowed,
+    /// A durable hardware request: send it at most once.
+    None,
+}
 
 pub struct MachineStateHandlerContextObjects {}
 
@@ -43,18 +56,18 @@ impl StateHandlerContextObjects for MachineStateHandlerContextObjects {
 
 #[derive(Clone)]
 pub struct MachineStateHandlerServices {
+    /// Destination for Event metrics owned by this controller instance.
+    pub instrumentation: carbide_instrument::Instrumentation,
+    /// Selects the backend that owns each pool used by machine cleanup.
+    pub resource_pool_registry: Arc<carbide_resource_pool::ResourcePoolRegistry>,
     pub db_pool: PgPool,
     /// Postgres database pool that can be passed directly to read-only db functions without a
     /// transaction
     pub db_reader: PgPoolReader,
     /// API for interaction with Libredfish
     pub redfish_client_pool: Arc<dyn RedfishClientPool>,
-    /// Credential-lifecycle operations (password set/rotate/clear,
-    /// candidate validation). A sealed trait implemented only by the direct
-    /// pool, so handing these to a wrapper pool is a compile error (a
-    /// wrong-pool guard, not a wire-path guarantee -- see
-    /// [`BmcCredentialOps`]).
-    pub bmc_credential_ops: Arc<dyn BmcCredentialOps>,
+    /// Connects moved BMC operations through the site's `bmc_backend`.
+    pub bmc_connector: BmcConnector,
     /// An implementation of the IPMITool that understands how to reboot a machine
     pub ipmi_tool: Arc<dyn IPMITool>,
     /// Configuration used by MachineStateHandler.
@@ -82,6 +95,9 @@ pub struct MachineStateHandlerServices {
     /// `RotatingBmc` state as BMC root (a single root-authenticated Redfish call
     /// with no host-power impact), so this gate only decides *entry*.
     pub dpu_bmc_service_rotation_gate: RotationGate,
+    /// Startup-cached DPF capability; DPF owns BF4 service-account passwords when true.
+    pub dpf_per_dpu_bmc_credentials: bool,
+    pub dpf_rotation_locks: Option<db::work_lock_manager::WorkLockManagerHandle>,
     /// Short-TTL cache of the site-wide NIC lockdown IKM rotation aggregate,
     /// shared across this replica's per-object ticks. Family-scoped to
     /// `lockdown_ikm` and keyed by each NIC's MAC.
@@ -94,29 +110,75 @@ pub struct MachineStateHandlerServices {
 }
 
 impl MachineStateHandlerServices {
-    pub async fn create_redfish_client_from_machine(
+    /// Connects to `machine`'s BMC at its current inventory address.
+    pub(crate) async fn connect_bmc(
         &self,
         machine: &Machine<impl MachineIdSubtypeTrait>,
-    ) -> Result<Box<dyn Redfish>, StateHandlerError> {
-        let bmc_access_info = self.bmc_access_info_for_machine(machine).await?;
-        self.redfish_client_pool
-            .client_by_info(&bmc_access_info)
+    ) -> Result<BackendBmc, StateHandlerError> {
+        let access = self.bmc_access_info_for_machine(machine).await?;
+        self.connect_bmc_at(machine.id.into(), &access, MutationRetries::Allowed)
             .await
-            .map_err(StateHandlerError::from)
     }
 
-    /// Resolves a machine's BMC access info; credential-lifecycle call sites
-    /// hand this to [`BmcCredentialOps`], which builds its own direct client.
+    /// Connects to the BMC at the captured `access`.
+    pub(crate) async fn connect_bmc_at(
+        &self,
+        machine_id: MachineId,
+        access: &BmcAccessInfo,
+        retries: MutationRetries,
+    ) -> Result<BackendBmc, StateHandlerError> {
+        let report = || async {
+            let ip = access
+                .host
+                .parse::<IpAddr>()
+                .map_err(|error| StateHandlerError::GenericError(error.into()))?;
+            db::explored_endpoints::find_by_ips(&self.db_pool, vec![ip])
+                .await?
+                .into_iter()
+                .next()
+                .map(|endpoint| endpoint.report)
+                .ok_or_else(|| StateHandlerError::MissingData {
+                    object_id: machine_id.to_string(),
+                    missing: "explored endpoint of the BMC",
+                })
+        };
+        // Boxed so the state handler's future stays within the query depth limit.
+        let result = match retries {
+            MutationRetries::Allowed => Box::pin(self.bmc_connector.connect(access, report)).await,
+            MutationRetries::None => {
+                Box::pin(
+                    self.bmc_connector
+                        .connect_without_mutation_retries(access, report),
+                )
+                .await
+            }
+        };
+        result.map_err(|error| match error {
+            BmcConnectError::Report(error) => error,
+            BmcConnectError::Libredfish(error) => error.into(),
+            BmcConnectError::Drivers(ExploredConnectError::Reference(
+                ExploredBmcRefError::NoServiceRoot,
+            )) => StateHandlerError::MissingData {
+                object_id: machine_id.to_string(),
+                missing: "service root in the BMC's explored endpoint",
+            },
+            BmcConnectError::Drivers(error) => ExternalServiceError::with_source(
+                "redfish",
+                "create_client",
+                error.to_string(),
+                "redfish_client_creation_error",
+                error,
+            )
+            .into(),
+        })
+    }
+
+    /// Resolves a machine's BMC access info.
     pub(crate) async fn bmc_access_info_for_machine(
         &self,
         machine: &Machine<impl MachineIdSubtypeTrait>,
     ) -> Result<carbide_utils::redfish::BmcAccessInfo, StateHandlerError> {
-        let addr = machine
-            .bmc_addr()
-            .ok_or_else(|| StateHandlerError::MissingData {
-                object_id: machine.id.to_string(),
-                missing: "BMC Endpoint Information (bmc_info.ip)",
-            })?;
+        let addr = bmc_addr(machine)?;
         Ok(db::machine_interface::lookup_bmc_access_info(
             &self.db_pool,
             addr.ip(),
@@ -124,4 +186,15 @@ impl MachineStateHandlerServices {
         )
         .await?)
     }
+}
+
+fn bmc_addr(
+    machine: &Machine<impl MachineIdSubtypeTrait>,
+) -> Result<SocketAddr, StateHandlerError> {
+    machine
+        .bmc_addr()
+        .ok_or_else(|| StateHandlerError::MissingData {
+            object_id: machine.id.to_string(),
+            missing: "BMC Endpoint Information (bmc_info.ip)",
+        })
 }

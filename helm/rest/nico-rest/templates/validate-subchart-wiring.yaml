@@ -4,9 +4,10 @@
 {{/*
 nico-rest-site-manager has to reach nico-rest-cert-manager over verified TLS,
 which needs the hostname it dials and the CA it trusts to agree with how that
-subchart is actually deployed. A subchart cannot read a sibling's values, so
-neither can keep itself in step; this chart is the only scope that sees both.
-Each failure names the setting to adjust.
+subchart is actually deployed. nico-rest-api and nico-rest-workflow in turn
+have to reach nico-rest-site-manager. A subchart cannot read a sibling's
+values, so none of them can keep itself in step. This chart is the only scope
+that sees all of them. Each failure names the setting to adjust.
 */}}
 {{- $certManager := (index .Values "nico-rest-cert-manager") | default dict -}}
 {{- $siteManager := (index .Values "nico-rest-site-manager") | default dict -}}
@@ -71,5 +72,78 @@ are rejected by x509.VerifyHostname and so are not accepted here either.
 {{- fail (printf "nico-rest-cert-manager.config.dnsNames covers neither %q, the host nico-rest-site-manager dials, nor %q, so its TLS hostname verification would fail. Add one of those names, or set nico-rest-site-manager.args.credsManagerUrl to a host the list does cover." $endpointHost $wildcardHost) -}}
 {{- end -}}
 
+{{- end -}}
+
+{{- $siteContext := dict "Values" $siteManager "Release" .Release "Chart" (dict "Name" "nico-rest-site-manager") -}}
+{{- $certContext := dict "Values" $certManager "Release" .Release -}}
+{{- $clientID := include "nico-rest-site-manager.clientIdentity" $siteContext -}}
+{{- $allowedIDs := include "nico-rest-cert-manager.allowedIdentities" $certContext | fromYamlArray -}}
+{{- if not (has $clientID $allowedIDs) -}}
+{{- fail (printf "Site Manager client SPIFFE ID %q is missing from nico-rest-cert-manager.authorization.allowedIdentities" $clientID) -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Site Manager endpoint. nico-rest-api and nico-rest-workflow call Site Manager
+at config.siteManager.svcEndpoint. Its default names the Site Manager Service
+by its chart name on port 8100 in the caller's own namespace. Renaming or
+moving that Service, or changing its port, leaves the default pointing at a
+Service that doesn't exist. Only enforced while an endpoint still carries the
+default, since an operator who set it has aimed it deliberately.
+*/}}
+{{- if $siteManager.enabled -}}
+{{- $defaultSiteManagerEndpoint := "https://nico-rest-site-manager:8100/v1/site" -}}
+{{- $siteManagerName := $siteManager.nameOverride | default "nico-rest-site-manager" | trunc 63 | trimSuffix "-" -}}
+{{- $siteManagerNamespace := $siteManager.namespaceOverride | default .Release.Namespace | trunc 63 | trimSuffix "-" -}}
+{{- $siteManagerPort := ($siteManager.service | default dict).port | default 8100 | int -}}
+{{- $siteManagerAuthMode := ($siteManager.authorization | default dict).mode | default "DISABLED" -}}
+{{- range $caller := list "nico-rest-api" "nico-rest-workflow" -}}
+{{- $callerValues := (index $.Values $caller) | default dict -}}
+{{- $callerSiteManager := ($callerValues.config | default dict).siteManager | default dict -}}
+{{/* nico-rest-workflow has no enabled flag. It always calls Site Manager. */}}
+{{- $callsSiteManager := ternary $callerSiteManager.enabled true (hasKey $callerSiteManager "enabled") -}}
+{{- $callerNamespace := $callerValues.namespaceOverride | default $.Release.Namespace | trunc 63 | trimSuffix "-" -}}
+{{- $endpointIsDefault := eq ($callerSiteManager.svcEndpoint | default "") $defaultSiteManagerEndpoint -}}
+{{- $defaultIsWrong := or (ne $siteManagerName "nico-rest-site-manager") (ne $siteManagerNamespace $callerNamespace) (ne $siteManagerPort 8100) -}}
+{{- if and $callerValues.enabled $callsSiteManager $endpointIsDefault $defaultIsWrong -}}
+{{- $host := ternary $siteManagerName (printf "%s.%s" $siteManagerName $siteManagerNamespace) (eq $siteManagerNamespace $callerNamespace) -}}
+{{- fail (printf "%s.config.siteManager.svcEndpoint is still the default %q, but the nico-rest-site-manager Service is %q in namespace %q on port %d. Set %s.config.siteManager.svcEndpoint to %q." $caller $defaultSiteManagerEndpoint $siteManagerName $siteManagerNamespace $siteManagerPort $caller (printf "https://%s:%d/v1/site" $host $siteManagerPort)) -}}
+{{- end -}}
+
+{{/*
+Caller identity. Site Manager authorizes the Site routes by the SPIFFE URI in
+the client certificate, and its allowlist default derives the two caller
+identities independently of how those charts derive their own. A
+namespaceOverride, a nameOverride or a spiffeID on either side separates the
+two, which in ENFORCE drops every call with 403 and in AUDIT silently logs one.
+*/}}
+{{/*
+Nested rather than combined into one condition, because a disabled subchart
+contributes no templates and its clientIdentity helper would not be defined.
+*/}}
+{{- if and $callerValues.enabled $callsSiteManager (ne $siteManagerAuthMode "DISABLED") -}}
+{{/*
+An identity has to exist before there is any point comparing it to the
+allowlist. clientCertificate.enabled is the only thing that issues and mounts
+one: with it off the chart leaves certPath and keyPath out of the rendered
+config even when they are set explicitly, so the caller connects anonymously
+and is turned away before any allowlist is consulted.
+
+The allowlist check is the other branch rather than a sequel to this one,
+because clientIdentity derives the URI of the certificate this chart would
+issue. With no certificate issued that URI describes nothing the caller
+presents, so comparing it to the allowlist answers a question nobody asked.
+*/}}
+{{- if not ($callerValues.clientCertificate | default dict).enabled -}}
+{{- $outcome := ternary "rejected with 401" "served but logged as a 401 rejection" (eq $siteManagerAuthMode "ENFORCE") -}}
+{{- fail (printf "%s.clientCertificate.enabled is false, so it presents no client certificate, but nico-rest-site-manager.authorization.mode is %s and authorizes the Site routes by the SPIFFE identity in one. Every call from %s would be %s. Enable %s.clientCertificate, or set nico-rest-site-manager.authorization.mode to DISABLED." $caller $siteManagerAuthMode $caller $outcome $caller) -}}
+{{- else -}}
+{{- $callerIdentity := include (printf "%s.clientIdentity" $caller) (dict "Values" $callerValues "Release" $.Release "Chart" (dict "Name" $caller)) -}}
+{{- $allowed := include "nico-rest-site-manager.allowedIdentities" (dict "Values" $siteManager "Release" $.Release) | fromYamlArray -}}
+{{- if not (has $callerIdentity $allowed) -}}
+{{- fail (printf "%s presents the SPIFFE identity %q, which nico-rest-site-manager.authorization.allowedIdentities does not list, so Site Manager in %s would reject its calls. Add it to that list, or align %s.clientCertificate.spiffeID with it." $caller $callerIdentity $siteManagerAuthMode $caller) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}

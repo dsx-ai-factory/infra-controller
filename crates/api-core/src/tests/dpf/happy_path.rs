@@ -26,13 +26,14 @@ use ::rpc::forge::forge_server::Forge;
 use carbide_dpf::{DpfError, DpuDeploymentType, DpuPhase, DpuServiceVersion};
 use carbide_machine_controller::dpf::{DpfOperations, MockDpfOperations};
 use carbide_redfish::libredfish::test_support::{RedfishSimAction, RedfishSimPlatformAction};
+use carbide_uuid::machine::MachineId;
 use model::machine::ManagedHostState;
 use tokio::time::timeout;
 use tonic::Request;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-use super::{dpf_config, expect_dpf_service_inventory, phase_observation};
+use super::{bf4_deployment_config, dpf_config, expect_dpf_service_inventory, phase_observation};
 use crate::tests::common::api_fixtures::{
     TestEnvOverrides, create_managed_host_with_dpf, create_managed_host_with_dpf_bf4,
     create_test_env_with_overrides, get_config,
@@ -42,6 +43,8 @@ fn default_mock(deployment_type: DpuDeploymentType) -> MockDpfOperations {
     let mut mock = MockDpfOperations::new();
     mock.expect_register_dpu_device()
         .returning(|_, _, _| Ok(()));
+    mock.expect_set_dpu_node_host_machine_id()
+        .returning(|_, _| Ok(()));
     mock.expect_register_dpu_node().returning(|_| Ok(()));
     mock.expect_release_maintenance_hold().returning(|_| Ok(()));
     mock.expect_is_reboot_required().returning(|_| Ok(false));
@@ -71,9 +74,8 @@ async fn test_dpu_and_host_till_ready(pool: sqlx::PgPool) {
         .await
         .expect("timed out during initial provisioning");
 
-    let mut txn = env.db_txn().await;
-    let host = mh.host().db_machine(&mut txn).await;
-    let dpu = mh.dpu().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
+    let dpu = mh.dpu().db_machine(&env.pool).await;
 
     assert!(host.config.dpf.used_for_ingestion);
     assert!(matches!(dpu.current_state(), ManagedHostState::Ready));
@@ -86,15 +88,82 @@ async fn test_dpu_and_host_till_ready(pool: sqlx::PgPool) {
     )));
 }
 
-/// Provision a BF4 through DPF and verify that NICo performs only the
+/// DPF registration labels the DPUNode with the predicted host ID; host
+/// discovery must replace it with the stable ID.
+#[crate::sqlx_test]
+async fn test_dpu_node_host_machine_id_label_moves_to_stable_id(pool: sqlx::PgPool) {
+    let registered_ids = Arc::new(Mutex::new(Vec::new()));
+    let labeled_ids = Arc::new(Mutex::new(Vec::new()));
+
+    let mut mock = MockDpfOperations::new();
+    expect_dpf_service_inventory(&mut mock);
+    mock.expect_register_dpu_device()
+        .returning(|_, _, _| Ok(()));
+    let registered_ids_for_mock = registered_ids.clone();
+    mock.expect_register_dpu_node().returning(move |info| {
+        registered_ids_for_mock
+            .lock()
+            .unwrap()
+            .push(info.host_machine_id);
+        Ok(())
+    });
+    let labeled_ids_for_mock = labeled_ids.clone();
+    mock.expect_set_dpu_node_host_machine_id()
+        .returning(move |_, host_machine_id| {
+            labeled_ids_for_mock
+                .lock()
+                .unwrap()
+                .push(host_machine_id.to_string());
+            Ok(())
+        });
+    mock.expect_release_maintenance_hold().returning(|_| Ok(()));
+    mock.expect_is_reboot_required().returning(|_| Ok(false));
+    mock.expect_get_dpu_phase_observation()
+        .returning(|_, _| Ok(phase_observation(DpuPhase::Ready)));
+    mock.expect_deployment_type_for_dpu()
+        .returning(|_, _| Ok(DpuDeploymentType::Bf3));
+    mock.expect_verify_node_labels().returning(|_, _| Ok(true));
+    let dpf_sdk: Arc<dyn DpfOperations> = Arc::new(mock);
+
+    let mut config = get_config();
+    config.dpf = dpf_config();
+    let env = create_test_env_with_overrides(
+        pool,
+        TestEnvOverrides::with_config(config).with_dpf_sdk(dpf_sdk),
+    )
+    .await;
+    let mh = timeout(TEST_TIMEOUT, create_managed_host_with_dpf(&env))
+        .await
+        .expect("timed out during initial provisioning");
+    let registered_ids = registered_ids.lock().unwrap().clone();
+    assert!(
+        !registered_ids.is_empty()
+            && registered_ids.iter().all(|id| {
+                id.parse::<MachineId>()
+                    .expect("registered host machine ID")
+                    .machine_type()
+                    .is_predicted_host()
+            }),
+        "DPUNode was not registered with the predicted host ID: {registered_ids:?}"
+    );
+    assert_eq!(*labeled_ids.lock().unwrap(), vec![mh.id.to_string()]);
+}
+
+/// Provision a DPU through DPF and verify that NICo performs only the
 /// credential portion of post-ready platform handling.
-async fn assert_bf4_skips_platform_configuration(pool: sqlx::PgPool, enable_secure_boot: bool) {
-    let mut mock = default_mock(DpuDeploymentType::Bf4Generic);
+async fn assert_dpf_skips_platform_configuration(
+    pool: sqlx::PgPool,
+    enable_secure_boot: bool,
+    deployment_type: DpuDeploymentType,
+) {
+    let mut mock = default_mock(deployment_type);
     expect_dpf_service_inventory(&mut mock);
     let dpf_sdk: Arc<dyn DpfOperations> = Arc::new(mock);
 
     let mut config = get_config();
     config.dpf = dpf_config();
+    // Configure the BF4 deployment to match the Bf4Generic provisioning reported by the mock.
+    config.dpf.deployments.bf4_generic = Some(bf4_deployment_config("bf4-generic"));
     config.dpu_config.dpu_enable_secure_boot = enable_secure_boot;
 
     let env = create_test_env_with_overrides(
@@ -104,13 +173,18 @@ async fn assert_bf4_skips_platform_configuration(pool: sqlx::PgPool, enable_secu
     .await;
     let redfish_timepoint = env.redfish_sim.timepoint();
 
-    let mh = timeout(TEST_TIMEOUT, create_managed_host_with_dpf_bf4(&env))
-        .await
-        .expect("timed out during BF4 initial provisioning");
+    let mh = timeout(TEST_TIMEOUT, async {
+        if deployment_type == DpuDeploymentType::Bf4Generic {
+            create_managed_host_with_dpf_bf4(&env).await
+        } else {
+            create_managed_host_with_dpf(&env).await
+        }
+    })
+    .await
+    .expect("timed out during initial provisioning");
 
-    let mut txn = env.db_txn().await;
-    let host = mh.host().db_machine(&mut txn).await;
-    let dpu = mh.dpu().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
+    let dpu = mh.dpu().db_machine(&env.pool).await;
 
     assert!(host.config.dpf.used_for_ingestion);
     assert!(matches!(dpu.current_state(), ManagedHostState::Ready));
@@ -122,7 +196,7 @@ async fn assert_bf4_skips_platform_configuration(pool: sqlx::PgPool, enable_secu
         .expect("DPU BMC IP must be present")
         .to_string();
 
-    // BF4 must not receive the opaque vendor machine_setup call.
+    // DPF-ingested DPUs must not receive the opaque vendor machine_setup call.
     let dpu_redfish_actions = env
         .redfish_sim
         .actions_since(&redfish_timepoint)
@@ -131,7 +205,7 @@ async fn assert_bf4_skips_platform_configuration(pool: sqlx::PgPool, enable_secu
         dpu_redfish_actions
             .iter()
             .all(|action| !matches!(action, RedfishSimAction::MachineSetup { .. })),
-        "BF4 received machine_setup: {dpu_redfish_actions:?}"
+        "DPF-ingested DPU received machine_setup: {dpu_redfish_actions:?}"
     );
 
     let platform_actions = env.redfish_sim.platform_actions();
@@ -140,13 +214,16 @@ async fn assert_bf4_skips_platform_configuration(pool: sqlx::PgPool, enable_secu
     assert_eq!(
         platform_actions
             .iter()
-            .filter(|action| matches!(action, RedfishSimPlatformAction::UefiSetup { dpu: true }))
+            .filter(|action| matches!(
+                action,
+                RedfishSimPlatformAction::ReadBios { host } if *host == dpu_bmc_ip
+            ))
             .count(),
         1,
-        "BF4 DPU UEFI credential was not replaced exactly once: {platform_actions:?}"
+        "DPU UEFI credential replacement was not attempted exactly once: {platform_actions:?}"
     );
 
-    // No BF4 platform mutation or BIOS verification may run after DPF reports Ready.
+    // No platform mutation or BIOS verification may run after DPF reports Ready.
     assert!(
         platform_actions.iter().all(|action| !matches!(
             action,
@@ -155,20 +232,30 @@ async fn assert_bf4_skips_platform_configuration(pool: sqlx::PgPool, enable_secu
                 | RedfishSimPlatformAction::IsBiosSetup { host }
                 if host == &dpu_bmc_ip
         )),
-        "BF4 received post-ready platform configuration: {platform_actions:?}"
+        "DPF-ingested DPU received post-ready platform configuration: {platform_actions:?}"
     );
 }
 
 /// BF4 skips `machine_setup` when the legacy non-secure-boot branch is selected.
 #[crate::sqlx_test]
 async fn test_bf4_dpf_skips_machine_setup(pool: sqlx::PgPool) {
-    assert_bf4_skips_platform_configuration(pool, false).await;
+    assert_dpf_skips_platform_configuration(pool, false, DpuDeploymentType::Bf4Generic).await;
 }
 
 /// BF4 skips the RShim and host-privilege mutations when secure boot is enabled.
 #[crate::sqlx_test]
 async fn test_bf4_dpf_skips_secure_boot_platform_setup(pool: sqlx::PgPool) {
-    assert_bf4_skips_platform_configuration(pool, true).await;
+    assert_dpf_skips_platform_configuration(pool, true, DpuDeploymentType::Bf4Generic).await;
+}
+
+#[crate::sqlx_test]
+async fn test_bf3_dpf_skips_machine_setup(pool: sqlx::PgPool) {
+    assert_dpf_skips_platform_configuration(pool, false, DpuDeploymentType::Bf3).await;
+}
+
+#[crate::sqlx_test]
+async fn test_bf3_dpf_skips_secure_boot_platform_setup(pool: sqlx::PgPool) {
+    assert_dpf_skips_platform_configuration(pool, true, DpuDeploymentType::Bf3).await;
 }
 
 /// Verifies DPF inventory uses the host ingestion flag and composite DPU CR name,

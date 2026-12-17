@@ -20,7 +20,7 @@ type CoreGrpcInterface interface {
 	RegisterSubscriber() error
 	CreateGrpcClient() error
 	GetGrpcClient() *client.CoreGrpcClient
-	UpdateGrpcClientState(err error)
+	UpdateGrpcClientState(ctx context.Context, err error)
 	GetGrpcClientVersion() int64
 	CheckConnection(ctx context.Context)
 	CoreGrpcExpansion

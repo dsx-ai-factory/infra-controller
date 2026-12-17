@@ -4,6 +4,7 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -156,6 +158,9 @@ func testInstanceSetupSchema(t *testing.T, dbSession *cdb.Session) {
 	assert.Nil(t, err)
 	// create Interface table
 	err = dbSession.DB.ResetModel(context.Background(), (*cdbm.Interface)(nil))
+	assert.Nil(t, err)
+	// create DhcpOptionSet table
+	err = dbSession.DB.ResetModel(context.Background(), (*cdbm.DhcpOptionSet)(nil))
 	assert.Nil(t, err)
 	// create Instance table
 	err = dbSession.DB.ResetModel(context.Background(), (*cdbm.Instance)(nil))
@@ -493,6 +498,26 @@ func testInstanceBuildInstance(t *testing.T, dbSession *cdb.Session, name string
 	return ins
 }
 
+// testInstanceBuildDhcpOptionSets creates a DHCP Option Set that an Instance of tenant on site can boot
+// from, and sets it cannot: one without a boot URL, one on otherSite and one of otherTenant.
+func testInstanceBuildDhcpOptionSets(t *testing.T, dbSession *cdb.Session, site, otherSite *cdbm.Site, tenant, otherTenant *cdbm.Tenant, user *cdbm.User) (*cdbm.DhcpOptionSet, *cdbm.DhcpOptionSet, *cdbm.DhcpOptionSet, *cdbm.DhcpOptionSet) {
+	t.Helper()
+	usable := testBuildDhcpOptionSet(t, &dhcpOptionSetFixture{dbSession: dbSession, site: site, user: user}, "instance-boot", tenant)
+	onOtherSite := testBuildDhcpOptionSet(t, &dhcpOptionSetFixture{dbSession: dbSession, site: otherSite, user: user}, "instance-boot-other-site", tenant)
+	ofOtherTenant := testBuildDhcpOptionSet(t, &dhcpOptionSetFixture{dbSession: dbSession, site: site, user: user}, "instance-boot-other-tenant", otherTenant)
+	dnsOnly, err := cdbm.NewDhcpOptionSetDAO(dbSession).Create(context.Background(), nil, cdbm.DhcpOptionSetCreateInput{
+		Name:      "instance-dns-only",
+		TenantOrg: tenant.Org,
+		SiteID:    site.ID,
+		TenantID:  tenant.ID,
+		Options:   &cdbm.DhcpOptions{DhcpOptions: &corev1.DhcpOptions{V4: &corev1.DhcpOptionsV4{DnsServers: []string{"10.0.0.53"}}}},
+		Status:    cdbm.DhcpOptionSetStatusReady,
+		CreatedBy: user.ID,
+	})
+	require.NoError(t, err)
+	return usable, dnsOnly, onOtherSite, ofOtherTenant
+}
+
 func testInstanceBuildVPCPrefix(t *testing.T, dbSession *cdb.Session, name string, tn *cdbm.Tenant, vpc *cdbm.Vpc, ipbID *uuid.UUID, prefix string, prefixLength int, status string, user *cdbm.User) *cdbm.VpcPrefix {
 	vpcPrefixDAO := cdbm.NewVpcPrefixDAO(dbSession)
 
@@ -726,6 +751,246 @@ func assertInterfaceVpcSelection(t *testing.T, actual *corev1.InstanceInterfaceC
 		require.FailNow(t, "unsupported VPC IP family mode", "mode: %s", familyMode)
 	}
 	assert.Equal(t, expectedFamilyMode, selection.Vpc.FamilyMode)
+}
+
+// assertInstanceServiceVpcs checks nonempty requested selections reach Core, responses, and storage so handlers cannot silently discard them.
+func assertInstanceServiceVpcs(t *testing.T, dbSession *cdb.Session, expected []model.APIDpuExtensionServiceDeploymentRequest, response *model.APIInstance, config *corev1.InstanceConfig) {
+	t.Helper()
+	for _, requested := range expected {
+		if len(requested.ServiceVpcIDs) == 0 {
+			continue
+		}
+
+		// Compare the outbound selection directly with request intent.
+		var sent []*corev1.InstanceDpuExtensionServiceConfig
+		for _, deployment := range config.GetDpuExtensionServices().GetServiceConfigs() {
+			if deployment.ServiceId == requested.DpuExtensionServiceID && deployment.Version == requested.Version {
+				sent = append(sent, deployment)
+			}
+		}
+		require.Len(t, sent, 1)
+		var sentVpcIDs []string
+		for _, vpc := range sent[0].ServiceVpcIds {
+			sentVpcIDs = append(sentVpcIDs, vpc.GetValue())
+		}
+		assert.Equal(t, requested.ServiceVpcIDs, sentVpcIDs)
+
+		// Verify the API response and independently read the stored deployment.
+		// The service summary may be nil, so match response rows by their persisted service ID.
+		var returned []model.APIDpuExtensionServiceDeployment
+		for _, deployment := range response.DpuExtensionServiceDeployments {
+			persisted, err := cdbm.NewDpuExtensionServiceDeploymentDAO(dbSession).GetByID(context.Background(), nil, uuid.MustParse(deployment.ID), nil)
+			require.NoError(t, err)
+			if persisted.DpuExtensionServiceID.String() == requested.DpuExtensionServiceID && persisted.Version == requested.Version {
+				returned = append(returned, deployment)
+				assert.Equal(t, response.ID, persisted.InstanceID.String())
+				assert.Equal(t, requested.ServiceVpcIDs, []string(persisted.ServiceVpcIDs))
+			}
+		}
+		require.Len(t, returned, 1)
+		assert.Equal(t, requested.Version, returned[0].Version)
+		assert.Equal(t, requested.ServiceVpcIDs, returned[0].ServiceVpcIDs)
+	}
+}
+
+// TestValidateDpuExtensionServiceVpcs checks VPC access independently of OS interfaces so attaching services cannot bypass Tenant or Site isolation.
+// Retained foreign selections survive revocation without authorizing another deployment's use.
+func TestValidateDpuExtensionServiceVpcs(t *testing.T) {
+	// Share read-only VPC records; each case supplies the selection, grant, and deployment identity under validation.
+	dbSession := testInstanceInitDB(t)
+	t.Cleanup(func() { dbSession.Close() })
+	common.TestSetupSchema(t, dbSession)
+	user := common.TestBuildUser(t, dbSession, uuid.NewString(), "test-org", []string{"admin"})
+	provider := common.TestBuildInfrastructureProvider(t, dbSession, "provider", "test-org", user)
+	tenant := common.TestBuildTenant(t, dbSession, "tenant", "tenant-org", user)
+	otherTenant := common.TestBuildTenant(t, dbSession, "other-tenant", "other-org", user)
+	site := common.TestBuildSite(t, dbSession, provider, "site", user)
+	otherSite := common.TestBuildSite(t, dbSession, provider, "other-site", user)
+	vpc := testInstanceBuildVPC(t, dbSession, "vpc", provider, tenant, site, cutil.GetPtr(uuid.New()), nil, cutil.GetPtr(cdbm.VpcFNN), nil, cdbm.VpcStatusReady, user)
+	otherTenantVpc := testInstanceBuildVPC(t, dbSession, "other-tenant-vpc", provider, otherTenant, site, cutil.GetPtr(uuid.New()), nil, cutil.GetPtr(cdbm.VpcFNN), nil, cdbm.VpcStatusReady, user)
+	otherSiteVpc := testInstanceBuildVPC(t, dbSession, "other-site-vpc", provider, otherTenant, otherSite, cutil.GetPtr(uuid.New()), nil, cutil.GetPtr(cdbm.VpcFNN), nil, cdbm.VpcStatusReady, user)
+	// Vary one admission prerequisite per VPC so each rejection has a distinct cause.
+	unreadyVpc := testInstanceBuildVPC(t, dbSession, "unready-vpc", provider, tenant, site, cutil.GetPtr(uuid.New()), nil, cutil.GetPtr(cdbm.VpcFNN), nil, cdbm.VpcStatusProvisioning, user)
+	missingControllerVpc := testInstanceBuildVPC(t, dbSession, "missing-controller-vpc", provider, tenant, site, nil, nil, cutil.GetPtr(cdbm.VpcFNN), nil, cdbm.VpcStatusReady, user)
+	ethernetVpc := testInstanceBuildVPC(t, dbSession, "ethernet-vpc", provider, tenant, site, cutil.GetPtr(uuid.New()), nil, cutil.GetPtr(cdbm.VpcEthernetVirtualizer), nil, cdbm.VpcStatusReady, user)
+	missingTypeVpc := testInstanceBuildVPC(t, dbSession, "missing-type-vpc", provider, tenant, site, cutil.GetPtr(uuid.New()), nil, nil, nil, cdbm.VpcStatusReady, user)
+	account := common.TestBuildTenantAccount(t, dbSession, provider, &tenant.ID, tenant.Org, cdbm.TenantAccountStatusReady, user)
+	tenantSite := common.TestBuildTenantSite(t, dbSession, tenant, site, user)
+	logger := zerolog.Nop()
+
+	// Use distinct service/version identities to separate retained foreign selections from new attachments.
+	serviceID := uuid.New()
+	otherServiceID := uuid.New()
+	ownSelection := model.APIDpuExtensionServiceDeploymentRequest{
+		DpuExtensionServiceID: otherServiceID.String(), Version: "1.0.0", ServiceVpcIDs: []string{vpc.ID.String()},
+	}
+	foreignSelection := model.APIDpuExtensionServiceDeploymentRequest{
+		DpuExtensionServiceID: serviceID.String(), Version: "1.0.0", ServiceVpcIDs: []string{otherTenantVpc.ID.String()},
+	}
+	emptySelection := model.APIDpuExtensionServiceDeploymentRequest{
+		DpuExtensionServiceID: serviceID.String(), Version: "1.0.0",
+	}
+	activeDeployment := &cdbm.DpuExtensionServiceDeployment{
+		DpuExtensionServiceID: serviceID, Version: "1.0.0",
+		ServiceVpcIDs: cdbm.DpuExtensionServiceVpcIDs{otherTenantVpc.ID.String()}, // Model an existing foreign selection without a current grant.
+		Status:        cdbm.DpuExtensionServiceDeploymentStatusRunning,            // Running distinguishes retention from reattachment.
+	}
+	activeDeployments := map[string]*cdbm.DpuExtensionServiceDeployment{serviceID.String() + ":1.0.0": activeDeployment}
+	// Model a cached Terminating row with the same foreign VPCs for reattachment cases.
+	terminatingDeployment := *activeDeployment
+	terminatingDeployment.Status = cdbm.DpuExtensionServiceDeploymentStatusTerminating
+	terminatingDeployments := map[string]*cdbm.DpuExtensionServiceDeployment{serviceID.String() + ":1.0.0": &terminatingDeployment}
+
+	// Retain the same service identity while its VPC is not Ready to distinguish retention from reattachment.
+	unreadyDeployment := *activeDeployment
+	unreadyDeployment.ServiceVpcIDs = cdbm.DpuExtensionServiceVpcIDs{unreadyVpc.ID.String()}
+	unreadyDeployments := map[string]*cdbm.DpuExtensionServiceDeployment{serviceID.String() + ":1.0.0": &unreadyDeployment}
+	unreadyReattachment := unreadyDeployment
+	unreadyReattachment.Status = cdbm.DpuExtensionServiceDeploymentStatusTerminating
+	unreadyReattachments := map[string]*cdbm.DpuExtensionServiceDeployment{serviceID.String() + ":1.0.0": &unreadyReattachment}
+
+	// Keep the service/version fixed so eligibility cases vary only the selected VPC.
+	deploymentsForVpc := func(vpc *cdbm.Vpc) []model.APIDpuExtensionServiceDeploymentRequest {
+		return []model.APIDpuExtensionServiceDeploymentRequest{{
+			DpuExtensionServiceID: serviceID.String(), Version: "1.0.0", ServiceVpcIDs: []string{vpc.ID.String()},
+		}}
+	}
+
+	missingVpcID := uuid.NewString()
+	for _, tc := range []struct {
+		name                string
+		deployments         []model.APIDpuExtensionServiceDeploymentRequest
+		existingDeployments map[string]*cdbm.DpuExtensionServiceDeployment
+		accountGrant        bool
+		siteOverride        *bool
+		status              int
+		message             string
+	}{
+		// A service can use its Tenant's VPC without the foreign-attachment capability or an OS interface.
+		{name: "accepts own VPC without a grant", deployments: []model.APIDpuExtensionServiceDeploymentRequest{ownSelection}},
+		// A VPC still being provisioned cannot be selected for a new attachment.
+		{
+			name: "rejects a VPC before it is Ready", deployments: deploymentsForVpc(unreadyVpc),
+			status: http.StatusBadRequest, message: "is not ready for use",
+		},
+		// Ready alone does not establish that the VPC is available at Core.
+		{
+			name: "rejects a VPC without a controller ID", deployments: deploymentsForVpc(missingControllerVpc),
+			status: http.StatusBadRequest, message: "is not ready for use",
+		},
+		// A known unsupported virtualization type cannot provide service networking.
+		{
+			name: "rejects a non-FNN VPC", deployments: deploymentsForVpc(ethernetVpc),
+			status: http.StatusBadRequest, message: "must use FNN virtualization",
+		},
+		// Missing virtualization metadata must be rejected without dereferencing nil.
+		{
+			name: "rejects a VPC without a virtualization type", deployments: deploymentsForVpc(missingTypeVpc),
+			status: http.StatusBadRequest, message: "must use FNN virtualization",
+		},
+		// Retention does not reapply admission while inventory reports a VPC state change.
+		{
+			name: "retains an existing selection while its VPC is not Ready", deployments: deploymentsForVpc(unreadyVpc),
+			existingDeployments: unreadyDeployments,
+		},
+		// Reattachment revalidates the cached VPC even when the request omits its IDs.
+		{
+			name: "rejects reattachment while the cached VPC is not Ready", deployments: []model.APIDpuExtensionServiceDeploymentRequest{emptySelection},
+			existingDeployments: unreadyReattachments,
+			status:              http.StatusBadRequest, message: "is not ready for use",
+		},
+		// A well-formed UUID must identify an existing VPC, even after an accessible first deployment.
+		{
+			name: "rejects a missing VPC", status: http.StatusBadRequest, message: missingVpcID,
+			deployments: []model.APIDpuExtensionServiceDeploymentRequest{ownSelection, {
+				DpuExtensionServiceID: serviceID.String(), Version: "1.0.0", ServiceVpcIDs: []string{missingVpcID},
+			}},
+		},
+		// VPC existence and an earlier accessible selection cannot substitute for the Tenant's grant.
+		{
+			name: "rejects foreign VPC without a grant", deployments: []model.APIDpuExtensionServiceDeploymentRequest{ownSelection, foreignSelection},
+			status: http.StatusForbidden, message: "Tenant does not have crossTenantInterfaceCreation capability enabled",
+		},
+		// The Ready TenantAccount grants new foreign selections at Sites without an override.
+		{
+			name: "accepts foreign VPC with an account grant", deployments: []model.APIDpuExtensionServiceDeploymentRequest{foreignSelection},
+			accountGrant: true,
+		},
+		// A false override must win over an enabled account at the Instance's Site.
+		{
+			name: "Site override denies an account grant", deployments: []model.APIDpuExtensionServiceDeploymentRequest{foreignSelection},
+			accountGrant: true, siteOverride: cutil.GetPtr(false),
+			status: http.StatusForbidden, message: "Tenant does not have crossTenantInterfaceCreation capability enabled",
+		},
+		// Granting foreign use cannot make another Site's VPC available to this Instance.
+		{
+			name: "rejects another Site despite a grant", accountGrant: true,
+			deployments: []model.APIDpuExtensionServiceDeploymentRequest{ownSelection, {
+				DpuExtensionServiceID: serviceID.String(), Version: "1.0.0", ServiceVpcIDs: []string{otherSiteVpc.ID.String()},
+			}},
+			status: http.StatusForbidden, message: otherSiteVpc.ID.String(),
+		},
+		// An active attachment keeps its explicit foreign selection after its creation grant is revoked.
+		{
+			name: "retains an explicit active selection without a grant", deployments: []model.APIDpuExtensionServiceDeploymentRequest{foreignSelection},
+			existingDeployments: activeDeployments,
+		},
+		// Empty selection preserves the same active attachment instead of requesting a new foreign use.
+		{
+			name: "retains an empty active selection without a grant", deployments: []model.APIDpuExtensionServiceDeploymentRequest{emptySelection},
+			existingDeployments: activeDeployments,
+		},
+		// Reattaching a Terminating deployment requests new foreign use even when its cached IDs are omitted.
+		{
+			name: "rejects empty reattachment without a grant", deployments: []model.APIDpuExtensionServiceDeploymentRequest{emptySelection},
+			existingDeployments: terminatingDeployments,
+			status:              http.StatusForbidden, message: "Tenant does not have crossTenantInterfaceCreation capability enabled",
+		},
+		// The effective grant authorizes the cached foreign selection used for reattachment.
+		{
+			name: "accepts empty reattachment with a grant", deployments: []model.APIDpuExtensionServiceDeploymentRequest{emptySelection},
+			existingDeployments: terminatingDeployments, accountGrant: true,
+		},
+		// Validating a retained use first must not exempt a new service using the identical foreign VPC.
+		{
+			name: "retained use cannot authorize a new service", existingDeployments: activeDeployments,
+			deployments: []model.APIDpuExtensionServiceDeploymentRequest{foreignSelection, {
+				DpuExtensionServiceID: otherServiceID.String(), Version: "1.0.0", ServiceVpcIDs: []string{otherTenantVpc.ID.String()},
+			}},
+			status: http.StatusForbidden, message: "Tenant does not have crossTenantInterfaceCreation capability enabled",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Reset the account default and Site override so each case establishes its effective grant.
+			_, err := cdbm.NewTenantAccountDAO(dbSession).Update(context.Background(), nil, cdbm.TenantAccountUpdateInput{
+				TenantAccountID: account.ID,
+				Config:          &cdbm.TenantAccountConfig{CrossTenantInterfaceCreation: tc.accountGrant},
+			})
+			require.NoError(t, err)
+			_, err = cdbm.NewTenantSiteDAO(dbSession).Clear(context.Background(), nil, cdbm.TenantSiteClearInput{
+				TenantSiteID: tenantSite.ID, Config: cdbm.TenantAccountConfig{CrossTenantInterfaceCreation: true},
+			})
+			require.NoError(t, err)
+			if tc.siteOverride != nil {
+				_, err = cdbm.NewTenantSiteDAO(dbSession).Update(context.Background(), nil, cdbm.TenantSiteUpdateInput{
+					TenantSiteID: tenantSite.ID, Config: &cdbm.TenantSiteConfig{CrossTenantInterfaceCreation: tc.siteOverride},
+				})
+				require.NoError(t, err)
+			}
+
+			// The callers validate service metadata; this check consumes VPC selections and persisted attachment identities.
+			// Leave the Interface grant unresolved so new foreign selections consult the Instance's Site.
+			apiErr := validateDpuExtensionServiceVpcs(context.Background(), &logger, dbSession, nil, tc.deployments, site.ID, tenant, tc.existingDeployments, false)
+			// Denied grants use the shared capability error; VPC lookup and Site failures identify their cause.
+			if tc.status == 0 {
+				require.Nil(t, apiErr)
+			} else {
+				require.NotNil(t, apiErr)
+				assert.Equal(t, tc.status, apiErr.Code)
+				assert.Contains(t, apiErr.Message, tc.message)
+			}
+		})
+	}
 }
 
 func TestBuildInstanceNetworkConfig(t *testing.T) {
@@ -1035,10 +1300,10 @@ func TestCreateInstanceHandler_Handle(t *testing.T) {
 	assert.NotNil(t, osPhoneHome)
 
 	// create a default NVLink Logical Partition
-	nvllpDefault := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-default", cutil.GetPtr("Test NVLink Logical Partition"), tnOrg, st1, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
+	nvllpDefault := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-default", cutil.GetPtr("Test NVLink Logical Partition"), nil, tnOrg, st1, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
 	assert.NotNil(t, nvllpDefault)
 
-	nvllpNotDefault := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-not-default", cutil.GetPtr("Test NVLink Logical Partition"), tnOrg, st1, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
+	nvllpNotDefault := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-not-default", cutil.GetPtr("Test NVLink Logical Partition"), nil, tnOrg, st1, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
 	assert.NotNil(t, nvllpNotDefault)
 
 	vpc1 := testInstanceBuildVPC(t, dbSession, "test-vpc-1", ip, tn1, st1, cutil.GetPtr(uuid.New()), nil, cutil.GetPtr(cdbm.VpcEthernetVirtualizer), cutil.GetPtr(nvllpDefault.ID), cdbm.VpcStatusReady, tnu1)
@@ -1098,7 +1363,8 @@ func TestCreateInstanceHandler_Handle(t *testing.T) {
 	mci1 := testInstanceBuildMachineInterface(t, dbSession, subnet1.ID, mc1.ID)
 	assert.NotNil(t, mci1)
 
-	desd1 := common.TestBuildDpuExtensionService(t, dbSession, "test-dpu-extension-service-1", model.DpuExtensionServiceTypeKubernetesPod, tn1, st1, "V1-T1761856992374052", cdbm.DpuExtensionServiceStatusReady, tnu1)
+	// Use a Helm service and a separate FNN VPC to exercise service networking without tenant OS interfaces.
+	desd1 := common.TestBuildDpuExtensionService(t, dbSession, "test-dpu-extension-service-1", model.DpuExtensionServiceTypeDpfHelmChart, tn1, st1, "V1-T1761856992374052", cdbm.DpuExtensionServiceStatusReady, tnu1)
 	assert.NotNil(t, desd1)
 
 	desd2 := common.TestBuildDpuExtensionService(t, dbSession, "test-dpu-extension-service-2", model.DpuExtensionServiceTypeKubernetesPod, tn1, st1, "V1-T1761856992374052", cdbm.DpuExtensionServiceStatusReady, tnu1)
@@ -1385,10 +1651,10 @@ func TestCreateInstanceHandler_Handle(t *testing.T) {
 	vpcPrefixExhaustedUsage := vpcPrefixExhaustedUsageMap[vpcPrefixExhausted.ID]
 
 	// NvLink Logical Partition
-	nvllp1 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-1", cutil.GetPtr("Test NVLink Logical Partition"), tnOrg, st1, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
+	nvllp1 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-1", cutil.GetPtr("Test NVLink Logical Partition"), nil, tnOrg, st1, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
 	assert.NotNil(t, nvllp1)
 
-	nvllp2 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-2", cutil.GetPtr("Test NVLink Logical Partition"), tnOrg, st1, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
+	nvllp2 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-2", cutil.GetPtr("Test NVLink Logical Partition"), nil, tnOrg, st1, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
 	assert.NotNil(t, nvllp2)
 
 	e := echo.New()
@@ -1530,7 +1796,106 @@ func TestCreateInstanceHandler_Handle(t *testing.T) {
 		check                    func(t *testing.T)
 		checkResponse            func(t *testing.T, response *model.APIInstance)
 	}
+
+	// Baseline intent belongs to the registration and must block instance-scoped deployments.
+	baselineService, baselineErr := cdbm.NewDpuExtensionServiceDAO(dbSession).Create(context.Background(), nil, cdbm.DpuExtensionServiceCreateInput{
+		Name:           "baseline-attachment-test",
+		ServiceType:    cdbm.DpuExtensionServiceServiceTypeDpfHelmChart,
+		DeploymentType: cdbm.DpuExtensionServiceDeploymentTypeBaseline,
+		TenantID:       tn1.ID, SiteID: st1.ID, CreatedBy: tnu1.ID,
+		Status:         cdbm.DpuExtensionServiceStatusReady,
+		ActiveVersions: []string{"V1-T1761856992374052", "2.0.0"},
+	})
+	require.NoError(t, baselineErr)
+
+	dhcpOptionSet, dhcpOptionSetDNSOnly, dhcpOptionSetOtherSite, dhcpOptionSetOtherTenant := testInstanceBuildDhcpOptionSets(t, dbSession, st1, st2, tn1, tn2, tnu1)
+	dhcpOptionSetCreateReq := func(dhcpOptionSetID string) *model.APIInstanceCreateRequest {
+		return &model.APIInstanceCreateRequest{
+			Name:            "Test Instance rejected DHCP Option Set",
+			TenantID:        tn1.ID.String(),
+			InstanceTypeID:  cutil.GetPtr(ist1.ID.String()),
+			VpcID:           vpc1.ID.String(),
+			DhcpOptionSetID: cutil.GetPtr(dhcpOptionSetID),
+			Interfaces:      []model.APIInterfaceCreateOrUpdateRequest{{SubnetID: cutil.GetPtr(subnet1.ID.String())}},
+		}
+	}
+
 	tests := []testCase{
+		{
+			name: "test Instance create API endpoint success booting from a DHCP Option Set",
+			fields: fields{
+				dbSession: dbSession,
+				tc:        tc,
+				cfg:       cfg,
+			},
+			args: args{
+				reqData: &model.APIInstanceCreateRequest{
+					Name:            "Test Instance DHCP Option Set",
+					TenantID:        tn1.ID.String(),
+					VpcID:           vpc1.ID.String(),
+					DhcpOptionSetID: cutil.GetPtr(dhcpOptionSet.ID.String()),
+					Interfaces: []model.APIInterfaceCreateOrUpdateRequest{
+						{SubnetID: cutil.GetPtr(subnet1.ID.String())},
+					},
+				},
+				prepareReq: func(t *testing.T, req *model.APIInstanceCreateRequest) {
+					ist := testInstanceBuildInstanceType(t, dbSession, ip, "ist-dhcp-option-set", st1, cdbm.InstanceStatusReady)
+					al := testInstanceSiteBuildAllocation(t, dbSession, st1, tn1, "test-allocation-dhcp-option-set", ipu)
+					testInstanceSiteBuildAllocationContraints(t, dbSession, al, cdbm.AllocationResourceTypeInstanceType, ist.ID, cdbm.AllocationConstraintTypeReserved, 1, ipu)
+					mc := testInstanceBuildMachine(t, dbSession, ip.ID, st1.ID, cutil.GetPtr(false), nil)
+					testInstanceBuildMachineInstanceType(t, dbSession, mc, ist)
+					testInstanceBuildMachineInterface(t, dbSession, subnet1.ID, mc.ID)
+					req.InstanceTypeID = cutil.GetPtr(ist.ID.String())
+				},
+				reqOrg:   tnOrg,
+				reqUser:  tnu1,
+				respCode: http.StatusCreated,
+			},
+		},
+		{
+			name:   "test Instance create API endpoint rejects a DHCP Option Set without a boot URL",
+			fields: fields{dbSession: dbSession, tc: tc, cfg: cfg},
+			args: args{
+				reqData:     dhcpOptionSetCreateReq(dhcpOptionSetDNSOnly.ID.String()),
+				reqOrg:      tnOrg,
+				reqUser:     tnu1,
+				respCode:    http.StatusBadRequest,
+				respMessage: "DHCP Option Set with ID specified in request data has no boot URL",
+			},
+		},
+		{
+			name:   "test Instance create API endpoint rejects an unknown DHCP Option Set",
+			fields: fields{dbSession: dbSession, tc: tc, cfg: cfg},
+			args: args{
+				reqData:     dhcpOptionSetCreateReq(uuid.NewString()),
+				reqOrg:      tnOrg,
+				reqUser:     tnu1,
+				respCode:    http.StatusBadRequest,
+				respMessage: "Could not find DHCP Option Set with ID specified in request data",
+			},
+		},
+		{
+			name:   "test Instance create API endpoint rejects a DHCP Option Set on another Site",
+			fields: fields{dbSession: dbSession, tc: tc, cfg: cfg},
+			args: args{
+				reqData:     dhcpOptionSetCreateReq(dhcpOptionSetOtherSite.ID.String()),
+				reqOrg:      tnOrg,
+				reqUser:     tnu1,
+				respCode:    http.StatusForbidden,
+				respMessage: "DHCP Option Set with ID specified in request data does not belong to Site",
+			},
+		},
+		{
+			name:   "test Instance create API endpoint rejects another Tenant's DHCP Option Set",
+			fields: fields{dbSession: dbSession, tc: tc, cfg: cfg},
+			args: args{
+				reqData:     dhcpOptionSetCreateReq(dhcpOptionSetOtherTenant.ID.String()),
+				reqOrg:      tnOrg,
+				reqUser:     tnu1,
+				respCode:    http.StatusForbidden,
+				respMessage: "DHCP Option Set with ID specified in request data does not belong to Tenant",
+			},
+		},
 		{
 			name: "test Instance create API endpoint rejects power profile when DPS power management is disabled",
 			fields: fields{
@@ -1558,6 +1923,42 @@ func TestCreateInstanceHandler_Handle(t *testing.T) {
 				respMessage: "Site does not have DPS power management enabled",
 			},
 			wantErr: false,
+		},
+		// Service VPC access must be checked by the public create handler before dispatch or persistence.
+		{
+			name:   "rejects another Tenant's service VPC on create without crossTenantInterfaceCreation",
+			fields: fields{dbSession: dbSession, tc: tc, cfg: cfg},
+			args: args{
+				reqData: &model.APIInstanceCreateRequest{
+					Name: "foreign-service-vpc", TenantID: tn1.ID.String(), InstanceTypeID: cutil.GetPtr(ist1.ID.String()),
+					VpcID: vpc1.ID.String(), OperatingSystemID: cutil.GetPtr(os1.ID.String()),
+					Interfaces: []model.APIInterfaceCreateOrUpdateRequest{{SubnetID: cutil.GetPtr(subnet1.ID.String())}},
+					DpuExtensionServiceDeployments: []model.APIDpuExtensionServiceDeploymentRequest{{
+						DpuExtensionServiceID: desd1.ID.String(), Version: "V1-T1761856992374052", ServiceVpcIDs: []string{crossTenantVpcSt1.ID.String()},
+					}},
+				},
+				reqOrg: tnOrg, reqUser: tnu1, respCode: http.StatusForbidden,
+				respMessage: "Tenant does not have crossTenantInterfaceCreation capability enabled",
+				prepareReq: func(t *testing.T, _ *model.APIInstanceCreateRequest) {
+					disableCrossTenantInterfaceCreation(t)
+					// Snapshot resources and calls before the handler checks VPC access.
+					beforeCalls := len(tsc.Calls)
+					beforeInstances, err := cdbm.NewInstanceDAO(dbSession).GetCount(ctx, nil, cdbm.InstanceFilterInput{})
+					require.NoError(t, err)
+					_, beforeDeployments, err := cdbm.NewDpuExtensionServiceDeploymentDAO(dbSession).GetAll(ctx, nil, cdbm.DpuExtensionServiceDeploymentFilterInput{}, cdbp.PageInput{Limit: cutil.GetPtr(1)}, nil)
+					require.NoError(t, err)
+					t.Cleanup(func() {
+						// Rejection must leave both resource counts and Site calls unchanged.
+						afterInstances, err := cdbm.NewInstanceDAO(dbSession).GetCount(ctx, nil, cdbm.InstanceFilterInput{})
+						require.NoError(t, err)
+						_, afterDeployments, err := cdbm.NewDpuExtensionServiceDeploymentDAO(dbSession).GetAll(ctx, nil, cdbm.DpuExtensionServiceDeploymentFilterInput{}, cdbp.PageInput{Limit: cutil.GetPtr(1)}, nil)
+						require.NoError(t, err)
+						assert.Equal(t, beforeInstances, afterInstances)
+						assert.Equal(t, beforeDeployments, afterDeployments)
+						assert.Len(t, tsc.Calls, beforeCalls)
+					})
+				},
+			},
 		},
 		{
 			name: "test Instance create API endpoint success with subnet interface and ssh key group iPXE script and Labels",
@@ -1595,6 +1996,7 @@ func TestCreateInstanceHandler_Handle(t *testing.T) {
 						{
 							DpuExtensionServiceID: desd1.ID.String(),
 							Version:               "V1-T1761856992374052",
+							ServiceVpcIDs:         []string{crossTenantVpcSt1.ID.String()}, // Select another Tenant's VPC without adding an OS interface.
 						},
 						{
 							DpuExtensionServiceID: desd2.ID.String(),
@@ -1630,35 +2032,6 @@ func TestCreateInstanceHandler_Handle(t *testing.T) {
 			},
 			wantErr:            false,
 			verifyChildSpanner: true,
-		},
-		{
-			name:   "targeted creation rejects an unresolved deletion despite a cleared marker and unhealthy override",
-			fields: fields{dbSession: dbSession, tc: tc, cfg: cfg},
-			args: args{
-				reqData: &model.APIInstanceCreateRequest{
-					Name: "retained-force-deletion", TenantID: tn1.ID.String(), VpcID: vpc1.ID.String(),
-					IpxeScript:            cutil.GetPtr(common.DefaultIpxeScript),
-					Interfaces:            []model.APIInterfaceCreateOrUpdateRequest{{SubnetID: cutil.GetPtr(subnet1.ID.String())}},
-					AllowUnhealthyMachine: cutil.GetPtr(true), PhoneHomeEnabled: cutil.GetPtr(false),
-				},
-				prepareReq: func(t *testing.T, req *model.APIInstanceCreateRequest) {
-					machine := testInstanceBuildMachine(t, dbSession, ip.ID, st1.ID, cutil.GetPtr(false), nil)
-					testInstanceBuildMachineInstanceType(t, dbSession, machine, ist1)
-					_, err := cdbm.NewMachineDAO(dbSession).Update(ctx, nil, cdbm.MachineUpdateInput{
-						MachineID: machine.ID, IsForceDeletionRequested: cutil.GetPtr(false), IsForceDeletionComplete: cutil.GetPtr(true), ForceDeletionWorkflowID: cutil.GetPtr("unresolved-attempt"), IsUsableByTenant: cutil.GetPtr(false),
-					})
-					require.NoError(t, err)
-					req.MachineID = cutil.GetPtr(machine.ID)
-					t.Cleanup(func() {
-						retained, getErr := cdbm.NewMachineDAO(dbSession).GetByID(ctx, nil, machine.ID, nil, false)
-						require.NoError(t, getErr)
-						assert.False(t, retained.IsAssigned)
-						assert.Equal(t, cutil.GetPtr("unresolved-attempt"), retained.ForceDeletionWorkflowID)
-					})
-				},
-				reqOrg: tnOrg, reqUser: tnu1, respCode: http.StatusBadRequest,
-				respMessage: "has a force-deletion request and cannot be used for a new Instance",
-			},
 		},
 		{
 			name: "test Instance create API endpoint failure, machine DB status not Ready but controller Ready without allowUnhealthyMachine",
@@ -2733,6 +3106,42 @@ func TestCreateInstanceHandler_Handle(t *testing.T) {
 			},
 			wantErr: false,
 		},
+		// Baseline placement cannot be activated through instance attachment.
+		{
+			name: "rejects baseline service attachment on create",
+			fields: fields{
+				dbSession: dbSession,
+				tc:        tc,
+				cfg:       cfg,
+			},
+			args: args{
+				reqData: &model.APIInstanceCreateRequest{
+					Name:       "Test Instance with DPU Extension Service specified for deployment belongs to a different Site",
+					TenantID:   tn1.ID.String(),
+					MachineID:  cutil.GetPtr(mcassigned.ID),
+					VpcID:      vpc1.ID.String(),
+					UserData:   cutil.GetPtr(""),
+					IpxeScript: cutil.GetPtr(common.DefaultIpxeScript),
+					Interfaces: []model.APIInterfaceCreateOrUpdateRequest{
+						{
+							SubnetID: cutil.GetPtr(subnet1.ID.String()),
+						},
+					},
+					DpuExtensionServiceDeployments: []model.APIDpuExtensionServiceDeploymentRequest{
+						{
+							DpuExtensionServiceID: baselineService.ID.String(),
+							Version:               "V1-T1761856992374052",
+						},
+					},
+					PhoneHomeEnabled: cutil.GetPtr(false),
+				},
+				reqOrg:      tnOrg,
+				reqUser:     tnu1,
+				respCode:    http.StatusBadRequest,
+				respMessage: "Baseline DPU Extension Services cannot be attached",
+			},
+			wantErr: false,
+		},
 		{
 			name: "test Instance create API endpoint failure, DPU Extension Service specified for deployment belongs to a different Site",
 			fields: fields{
@@ -3134,7 +3543,7 @@ func TestCreateInstanceHandler_Handle(t *testing.T) {
 				reqOrg:      tnOrg5,
 				reqUser:     tnu5,
 				respCode:    http.StatusBadRequest,
-				respMessage: "either `operatingSystemId` or `ipxeScript` must be specified",
+				respMessage: "either `operatingSystemId`, `ipxeScript` or `dhcpOptionSetId` must be specified",
 			},
 			wantErr: false,
 		},
@@ -3556,7 +3965,7 @@ func TestCreateInstanceHandler_Handle(t *testing.T) {
 				reqOrg:      tnOrg,
 				reqUser:     tnu1,
 				respCode:    http.StatusBadRequest,
-				respMessage: "Operating System specified in request does not allow overriding `userData`",
+				respMessage: "the Operating System specified in request does not allow overriding `userData`",
 			},
 			wantErr: false,
 		},
@@ -4108,7 +4517,7 @@ func TestCreateInstanceHandler_Handle(t *testing.T) {
 				reqOrg:      tnOrg,
 				reqUser:     tnu1,
 				respCode:    http.StatusBadRequest,
-				respMessage: "Duplicate Interface configuration specified for Device MT42822 BlueField-2 integrated ConnectX-6 Dx network controller",
+				respMessage: "duplicate Interface configuration specified for Device MT42822 BlueField-2 integrated ConnectX-6 Dx network controller",
 			},
 			wantErr:            false,
 			verifyChildSpanner: true,
@@ -4575,7 +4984,7 @@ func TestCreateInstanceHandler_Handle(t *testing.T) {
 			jsonData, _ := json.Marshal(tt.args.reqData)
 
 			// Setup echo server/context
-			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(string(jsonData)))
+			req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(jsonData))
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 
@@ -4661,6 +5070,7 @@ func TestCreateInstanceHandler_Handle(t *testing.T) {
 
 			assert.Equal(t, rst.Name, tt.args.reqData.Name)
 			assert.Equal(t, rst.NetworkSecurityGroupID, tt.args.reqData.NetworkSecurityGroupID)
+			assert.Equal(t, rst.DhcpOptionSetID, tt.args.reqData.DhcpOptionSetID)
 			assert.Equal(t, rst.Description, tt.args.reqData.Description)
 			assert.Equal(t, rst.Status, cdbm.InstanceStatusPending)
 			if tt.args.reqMachine != nil {
@@ -4729,8 +5139,18 @@ func TestCreateInstanceHandler_Handle(t *testing.T) {
 				}
 			}
 
+			// Require the V2 dispatch even when this case runs without earlier mock calls.
+			if len(tt.args.reqData.DpuExtensionServiceDeployments) > 0 {
+				require.NotEmpty(t, tsc.Calls)
+				require.Equal(t, "CreateInstanceV2", tsc.Calls[len(tsc.Calls)-1].Arguments[2])
+			}
 			if len(tsc.Calls) > 0 && len(tsc.Calls[len(tsc.Calls)-1].Arguments) > 3 {
 				req := tsc.Calls[len(tsc.Calls)-1].Arguments[3].(*corev1.InstanceAllocationRequest)
+				if len(tt.args.reqData.DpuExtensionServiceDeployments) > 0 {
+					assert.Equal(t, rst.ID, req.InstanceId.GetValue())
+					require.Len(t, req.Config.GetNetwork().GetInterfaces(), len(tt.args.reqData.Interfaces))
+				}
+				assertInstanceServiceVpcs(t, dbSession, tt.args.reqData.DpuExtensionServiceDeployments, rst, req.Config)
 
 				// Check that the list of IDs match in size and order.
 				if len(tt.args.reqData.SSHKeyGroupIDs) > 0 {
@@ -4746,11 +5166,16 @@ func TestCreateInstanceHandler_Handle(t *testing.T) {
 					assert.Equal(t, *tt.args.reqData.InstanceTypeID, *req.InstanceTypeId)
 				}
 
+				if tt.args.reqData.DhcpOptionSetID != nil {
+					assert.Equal(t, *tt.args.reqData.DhcpOptionSetID, req.Config.Os.GetExternal().GetDhcpOptionSetId().GetValue())
+					assert.True(t, req.Config.Os.RunProvisioningInstructionsOnEveryBoot)
+				}
+
 				// Check that the allow unhealthy machine flag is set correctly
 				if tt.args.reqData.AllowUnhealthyMachine != nil && *tt.args.reqData.AllowUnhealthyMachine {
-					assert.True(t, req.AllowUnhealthyMachine, fmt.Sprintf("%v", req))
+					assert.True(t, req.AllowUnhealthyMachine, "%v", req)
 				} else {
-					assert.False(t, req.AllowUnhealthyMachine, fmt.Sprintf("%v", req))
+					assert.False(t, req.AllowUnhealthyMachine, "%v", req)
 				}
 
 				for i, reqIfc := range tt.args.reqData.Interfaces {
@@ -4865,6 +5290,102 @@ func resetInstanceStatus(t *testing.T, dbSession *cdb.Session, instanceID uuid.U
 	assert.Nil(t, err)
 }
 
+func TestHasCurrentNVLinkBindings(t *testing.T) {
+	deleting := cdbm.NVLinkInterface{Status: cdbm.NVLinkInterfaceStatusDeleting}
+	tests := []struct {
+		name string
+		rows []cdbm.NVLinkInterface
+		want bool
+	}{
+		{name: "no rows"},
+		{name: "only Deleting", rows: []cdbm.NVLinkInterface{deleting, deleting}},
+		{name: "Ready between two Deleting rows", rows: []cdbm.NVLinkInterface{deleting, {Status: cdbm.NVLinkInterfaceStatusReady}, deleting}, want: true},
+		{name: "Pending", rows: []cdbm.NVLinkInterface{deleting, {Status: cdbm.NVLinkInterfaceStatusPending}}, want: true},
+		{name: "Provisioning", rows: []cdbm.NVLinkInterface{deleting, {Status: cdbm.NVLinkInterfaceStatusProvisioning}}, want: true},
+		{name: "Error", rows: []cdbm.NVLinkInterface{deleting, {Status: cdbm.NVLinkInterfaceStatusError}}, want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, hasCurrentNVLinkBindings(tt.rows))
+		})
+	}
+}
+
+func TestMatchesNVLinkAssignments(t *testing.T) {
+	partitionA, partitionB := uuid.New(), uuid.New()
+	gpu0 := model.APINVLinkInterfaceCreateOrUpdateRequest{DeviceInstance: 0, NVLinkLogicalPartitionID: partitionA.String()}
+	gpu1 := model.APINVLinkInterfaceCreateOrUpdateRequest{DeviceInstance: 1, NVLinkLogicalPartitionID: partitionB.String()}
+	gpu0InB := model.APINVLinkInterfaceCreateOrUpdateRequest{DeviceInstance: 0, NVLinkLogicalPartitionID: partitionB.String()}
+	pending := cdbm.NVLinkInterface{DeviceInstance: 0, NVLinkLogicalPartitionID: partitionA, Status: cdbm.NVLinkInterfaceStatusPending}
+	failed := cdbm.NVLinkInterface{DeviceInstance: 1, NVLinkLogicalPartitionID: partitionB, Status: cdbm.NVLinkInterfaceStatusError}
+	retiring := cdbm.NVLinkInterface{DeviceInstance: 0, NVLinkLogicalPartitionID: partitionB, Status: cdbm.NVLinkInterfaceStatusDeleting}
+	tests := []struct {
+		name      string
+		requested []model.APINVLinkInterfaceCreateOrUpdateRequest
+		existing  []cdbm.NVLinkInterface
+		want      bool
+	}{
+		{name: "both empty", want: true},
+		{
+			name:      "empty list matches only Deleting rows",
+			requested: []model.APINVLinkInterfaceCreateOrUpdateRequest{},
+			existing:  []cdbm.NVLinkInterface{retiring},
+			want:      true,
+		},
+		{
+			name:      "reordered live assignments match despite a retiring partition on the same GPU",
+			requested: []model.APINVLinkInterfaceCreateOrUpdateRequest{gpu1, gpu0},
+			existing:  []cdbm.NVLinkInterface{retiring, pending, failed},
+			want:      true,
+		},
+		{
+			name:      "Deleting row cannot satisfy an assignment",
+			requested: []model.APINVLinkInterfaceCreateOrUpdateRequest{gpu0InB},
+			existing:  []cdbm.NVLinkInterface{retiring},
+		},
+		{
+			name:      "same partition on a different GPU",
+			requested: []model.APINVLinkInterfaceCreateOrUpdateRequest{gpu0InB},
+			existing:  []cdbm.NVLinkInterface{failed},
+		},
+		{
+			name:      "same GPU in a different partition",
+			requested: []model.APINVLinkInterfaceCreateOrUpdateRequest{gpu0InB},
+			existing:  []cdbm.NVLinkInterface{pending},
+		},
+		{
+			name:      "request omits a live GPU",
+			requested: []model.APINVLinkInterfaceCreateOrUpdateRequest{gpu0},
+			existing:  []cdbm.NVLinkInterface{pending, failed},
+		},
+		{
+			name:      "request adds a GPU",
+			requested: []model.APINVLinkInterfaceCreateOrUpdateRequest{gpu0, gpu1},
+			existing:  []cdbm.NVLinkInterface{pending},
+		},
+		{
+			name:      "request repeats the same assignment",
+			requested: []model.APINVLinkInterfaceCreateOrUpdateRequest{gpu0, gpu0},
+			existing:  []cdbm.NVLinkInterface{pending},
+		},
+		{
+			name:      "request lists one GPU in two partitions",
+			requested: []model.APINVLinkInterfaceCreateOrUpdateRequest{gpu0InB, gpu0},
+			existing:  []cdbm.NVLinkInterface{pending},
+		},
+		{
+			name:      "one request cannot match two identical live rows",
+			requested: []model.APINVLinkInterfaceCreateOrUpdateRequest{gpu0},
+			existing:  []cdbm.NVLinkInterface{pending, pending},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, matchesNVLinkAssignments(tt.requested, tt.existing))
+		})
+	}
+}
+
 func TestUpdateInstanceHandler_Handle(t *testing.T) {
 	ctx := context.Background()
 	dbSession := testInstanceInitDB(t)
@@ -4895,7 +5416,30 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 
 	tnu2 := testInstanceBuildUser(t, dbSession, "test-starfleet-id-3", tnOrg1, tnOrgRoles1)
 	tn2 := testInstanceBuildTenant(t, dbSession, "test-tenant-3", tnOrg1, tnu2)
-	_ = common.TestBuildTenantAccount(t, dbSession, ip, &tn1.ID, tnOrg1, cdbm.TenantAccountStatusReady, tnu1)
+	tenantAccount := common.TestBuildTenantAccount(t, dbSession, ip, &tn1.ID, tnOrg1, cdbm.TenantAccountStatusReady, tnu1)
+
+	// enableCrossTenantInterfaceCreation grants new foreign service attachments while restoring unprivileged fixtures after each scenario.
+	enableCrossTenantInterfaceCreation := func(t *testing.T) {
+		t.Helper()
+		accountDAO := cdbm.NewTenantAccountDAO(dbSession)
+		originalConfig := tenantAccount.Config
+		enabledConfig := originalConfig
+		enabledConfig.CrossTenantInterfaceCreation = true
+		// Change only the grant while preserving the other TenantAccount configuration.
+		_, err := accountDAO.Update(ctx, nil, cdbm.TenantAccountUpdateInput{
+			TenantAccountID: tenantAccount.ID,
+			Config:          &enabledConfig,
+		})
+		require.NoError(t, err)
+		// Restore the original grant so other scenarios keep crossTenantInterfaceCreation disabled.
+		t.Cleanup(func() {
+			_, cleanupErr := accountDAO.Update(ctx, nil, cdbm.TenantAccountUpdateInput{
+				TenantAccountID: tenantAccount.ID,
+				Config:          &originalConfig,
+			})
+			assert.NoError(t, cleanupErr)
+		})
+	}
 
 	al1 := testInstanceSiteBuildAllocation(t, dbSession, st1, tn1, "test-allocation-1", ipu)
 	assert.NotNil(t, al1)
@@ -5030,6 +5574,62 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 	sxpReplacement := testBuildSpectrumXPartition(t, dbSession, "test-spectrumx-partition-replacement", tnOrg1, st1, tn1, nil, cdbm.SpectrumXPartitionStatusReady)
 	sxpPending := testBuildSpectrumXPartition(t, dbSession, "test-spectrumx-partition-pending", tnOrg1, st1, tn1, nil, cdbm.SpectrumXPartitionStatusPending)
 	assert.NotNil(t, sxp1)
+
+	spectrumXReissueMachine := testInstanceBuildMachine(t, dbSession, ip.ID, st1.ID, cutil.GetPtr(false), nil)
+	assert.NotNil(t, spectrumXReissueMachine)
+	assert.NotNil(t, testInstanceBuildMachineInstanceType(t, dbSession, spectrumXReissueMachine, ist1))
+	spectrumXReissueInstance := testInstanceBuildInstance(
+		t,
+		dbSession,
+		"test-instance-spectrumx-reissue",
+		tn1.ID,
+		ip.ID,
+		st1.ID,
+		&ist1.ID,
+		vpc1.ID,
+		cutil.GetPtr(spectrumXReissueMachine.ID),
+		&os2.ID,
+		nil,
+		cdbm.InstanceStatusReady,
+	)
+	staleMacAddress := "00:11:22:33:44:55"
+	staleIPAddress := "192.0.2.15"
+	// An older retiring row with the same identity.
+	duplicateDeletingSpectrumXAttachment, sxaErr := cdbm.NewSpectrumXAttachmentDAO(dbSession).Create(ctx, nil, cdbm.SpectrumXAttachmentCreateInput{
+		InstanceID:           spectrumXReissueInstance.ID,
+		SiteID:               st1.ID,
+		SpectrumXPartitionID: sxp1.ID,
+		Device:               "NVIDIA BlueField-3 B3140L E-Series FHHL SuperNIC",
+		DeviceInstance:       0,
+		AttachmentType:       cdbm.SpectrumXAttachmentTypePhysical,
+		Status:               cdbm.SpectrumXAttachmentStatusDeleting,
+		CreatedBy:            tnu1.ID,
+	})
+	require.NoError(t, sxaErr)
+	deletingSpectrumXAttachment, sxaErr := cdbm.NewSpectrumXAttachmentDAO(dbSession).Create(ctx, nil, cdbm.SpectrumXAttachmentCreateInput{
+		InstanceID:           spectrumXReissueInstance.ID,
+		SiteID:               st1.ID,
+		SpectrumXPartitionID: sxp1.ID,
+		Device:               "NVIDIA BlueField-3 B3140L E-Series FHHL SuperNIC",
+		DeviceInstance:       0,
+		AttachmentType:       cdbm.SpectrumXAttachmentTypePhysical,
+		MacAddress:           &staleMacAddress,
+		IPAddress:            &staleIPAddress,
+		Status:               cdbm.SpectrumXAttachmentStatusDeleting,
+		CreatedBy:            tnu1.ID,
+	})
+	require.NoError(t, sxaErr)
+	replacementSpectrumXAttachment, sxaErr := cdbm.NewSpectrumXAttachmentDAO(dbSession).Create(ctx, nil, cdbm.SpectrumXAttachmentCreateInput{
+		InstanceID:           spectrumXReissueInstance.ID,
+		SiteID:               st1.ID,
+		SpectrumXPartitionID: sxpReplacement.ID,
+		Device:               "NVIDIA BlueField-3 B3140L E-Series FHHL SuperNIC",
+		DeviceInstance:       0,
+		AttachmentType:       cdbm.SpectrumXAttachmentTypePhysical,
+		Status:               cdbm.SpectrumXAttachmentStatusPending,
+		CreatedBy:            tnu1.ID,
+	})
+	require.NoError(t, sxaErr)
 
 	existingPowerProfile := "balanced"
 	_, updatePowerProfileErr := dbSession.DB.Exec("UPDATE instance SET power_profile = ? WHERE id = ?", existingPowerProfile, inst1.ID)
@@ -5342,13 +5942,41 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 	inst13 := testInstanceBuildInstance(t, dbSession, "test-instance-nvlink-update", tn1.ID, ip.ID, st3.ID, &ist4.ID, vpc4.ID, cutil.GetPtr(mc5.ID), &os2.ID, nil, cdbm.InstanceStatusReady)
 
 	// Add NVLink GPU capability to Machine
-	common.TestBuildMachineCapability(t, dbSession, &mc5.ID, nil, cdbm.MachineCapabilityTypeGPU, "NVIDIA GB200", nil, nil, cutil.GetPtr("NVIDIA"), cutil.GetPtr(4), cutil.GetPtr(cdbm.MachineCapabilityDeviceTypeNVLink), nil)
+	nvlinkGPUCapability := common.TestBuildMachineCapability(t, dbSession, &mc5.ID, nil, cdbm.MachineCapabilityTypeGPU, "NVIDIA GB200", nil, nil, cutil.GetPtr("NVIDIA"), cutil.GetPtr(4), cutil.GetPtr(cdbm.MachineCapabilityDeviceTypeNVLink), nil)
 
-	nvllp1 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-1", cutil.GetPtr("Test NVLink Logical Partition"), tnOrg1, st3, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
+	nvllp1 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-1", cutil.GetPtr("Test NVLink Logical Partition"), nil, tnOrg1, st3, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
 	assert.NotNil(t, nvllp1)
 
-	nvllp2 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-2", cutil.GetPtr("Test NVLink Logical Partition"), tnOrg1, st3, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
+	nvllp2 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-2", cutil.GetPtr("Test NVLink Logical Partition"), nil, tnOrg1, st3, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
 	assert.NotNil(t, nvllp2)
+
+	defaultVPC := testInstanceBuildVPC(t, dbSession, "nvlink-default-vpc", ip, tn1, st3, nil, nil, cutil.GetPtr(cdbm.VpcFNN), &nvllp1.ID, cdbm.VpcStatusReady, tnu1)
+	defaultInstance := testInstanceBuildInstance(t, dbSession, "nvlink-default-instance", tn1.ID, ip.ID, st3.ID, &ist4.ID, defaultVPC.ID, &mc5.ID, &os2.ID, nil, cdbm.InstanceStatusReady)
+	firstAssignmentInstance := testInstanceBuildInstance(t, dbSession, "nvlink-first-assignment", tn1.ID, ip.ID, st3.ID, &ist4.ID, defaultVPC.ID, &mc5.ID, &os2.ID, nil, cdbm.InstanceStatusReady)
+	var firstBinding *cdbm.NVLinkInterface
+	lastBindingInstance := testInstanceBuildInstance(t, dbSession, "nvlink-last-binding", tn1.ID, ip.ID, st3.ID, &ist4.ID, defaultVPC.ID, &mc5.ID, &os2.ID, nil, cdbm.InstanceStatusReady)
+	lastBinding := testInstanceBuildInstanceNVLinkInterface(t, dbSession, st3.ID, lastBindingInstance.ID, nvllp1.ID, nil, nil, 0, cdbm.NVLinkInterfaceStatusReady)
+	var defaultBindings []*cdbm.NVLinkInterface
+	for gpu := range 2 {
+		row := testInstanceBuildInstanceNVLinkInterface(t, dbSession, st3.ID, defaultInstance.ID, nvllp1.ID, nil, nil, gpu, cdbm.NVLinkInterfaceStatusReady)
+		defaultBindings = append(defaultBindings, row)
+	}
+
+	nullInstance := testInstanceBuildInstance(t, dbSession, "nvlink-explicit-null", tn1.ID, ip.ID, st3.ID, &ist4.ID, vpc4.ID, &mc5.ID, &os2.ID, nil, cdbm.InstanceStatusReady)
+	nullBinding := testInstanceBuildInstanceNVLinkInterface(t, dbSession, st3.ID, nullInstance.ID, nvllp1.ID, nil, nil, 0, cdbm.NVLinkInterfaceStatusReady)
+
+	replayInstance := testInstanceBuildInstance(t, dbSession, "nvlink-default-replay", tn1.ID, ip.ID, st3.ID, &ist4.ID, defaultVPC.ID, &mc5.ID, &os2.ID, nil, cdbm.InstanceStatusReady)
+	replayBindings := []*cdbm.NVLinkInterface{
+		testInstanceBuildInstanceNVLinkInterface(t, dbSession, st3.ID, replayInstance.ID, nvllp1.ID, nil, nil, 0, cdbm.NVLinkInterfaceStatusPending),
+		testInstanceBuildInstanceNVLinkInterface(t, dbSession, st3.ID, replayInstance.ID, nvllp1.ID, nil, nil, 1, cdbm.NVLinkInterfaceStatusError),
+		testInstanceBuildInstanceNVLinkInterface(t, dbSession, st3.ID, replayInstance.ID, nvllp2.ID, nil, nil, 0, cdbm.NVLinkInterfaceStatusDeleting),
+	}
+	replayUpdated := time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Microsecond)
+	_, replayErr := dbSession.DB.Exec("UPDATE nvlink_interface SET updated = ? WHERE instance_id = ?", replayUpdated, replayInstance.ID)
+	require.NoError(t, replayErr)
+
+	retiredInstance := testInstanceBuildInstance(t, dbSession, "nvlink-default-retired", tn1.ID, ip.ID, st3.ID, &ist4.ID, defaultVPC.ID, &mc5.ID, &os2.ID, nil, cdbm.InstanceStatusReady)
+	retiredBinding := testInstanceBuildInstanceNVLinkInterface(t, dbSession, st3.ID, retiredInstance.ID, nvllp1.ID, nil, nil, 0, cdbm.NVLinkInterfaceStatusDeleting)
 
 	instnvlifc1 := testInstanceBuildInstanceNVLinkInterface(t, dbSession, st3.ID, inst13.ID, nvllp1.ID, cutil.GetPtr(uuid.New()), cutil.GetPtr("NVIDIA GB200"), 0, cdbm.NVLinkInterfaceStatusReady)
 	assert.NotNil(t, instnvlifc1)
@@ -5361,6 +5989,13 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 
 	instnvlifc4 := testInstanceBuildInstanceNVLinkInterface(t, dbSession, st3.ID, inst13.ID, nvllp2.ID, cutil.GetPtr(uuid.New()), cutil.GetPtr("NVIDIA GB200"), 3, cdbm.NVLinkInterfaceStatusReady)
 	assert.NotNil(t, instnvlifc4)
+
+	existingNVLinkBindings := []model.APINVLinkInterfaceCreateOrUpdateRequest{
+		{NVLinkLogicalPartitionID: nvllp1.ID.String(), DeviceInstance: 0},
+		{NVLinkLogicalPartitionID: nvllp1.ID.String(), DeviceInstance: 1},
+		{NVLinkLogicalPartitionID: nvllp2.ID.String(), DeviceInstance: 2},
+		{NVLinkLogicalPartitionID: nvllp2.ID.String(), DeviceInstance: 3},
+	}
 
 	// Dedicated instances for four-NVLink → two-NVLink subset updates (avoid mutating inst13 used by later tests).
 	instSubsetFourToTwoA := testInstanceBuildInstance(t, dbSession, "test-instance-nvlink-four-to-two-a", tn1.ID, ip.ID, st3.ID, &ist4.ID, vpc4.ID, cutil.GetPtr(mc5.ID), &os2.ID, nil, cdbm.InstanceStatusReady)
@@ -5376,6 +6011,10 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 
 	instSubsetFourToTwoB := testInstanceBuildInstance(t, dbSession, "test-instance-nvlink-four-to-two-b", tn1.ID, ip.ID, st3.ID, &ist4.ID, vpc4.ID, cutil.GetPtr(mc5.ID), &os2.ID, nil, cdbm.InstanceStatusReady)
 	assert.NotNil(t, instSubsetFourToTwoB)
+	// Retired assignments can fill the default inventory page before active GPUs appear.
+	for range cdbp.DefaultLimit {
+		testInstanceBuildInstanceNVLinkInterface(t, dbSession, st3.ID, instSubsetFourToTwoB.ID, nvllp1.ID, nil, nil, 0, cdbm.NVLinkInterfaceStatusDeleting)
+	}
 	instSubsetBNvl1 := testInstanceBuildInstanceNVLinkInterface(t, dbSession, st3.ID, instSubsetFourToTwoB.ID, nvllp1.ID, cutil.GetPtr(uuid.New()), cutil.GetPtr("NVIDIA GB200"), 0, cdbm.NVLinkInterfaceStatusReady)
 	assert.NotNil(t, instSubsetBNvl1)
 	instSubsetBNvl2 := testInstanceBuildInstanceNVLinkInterface(t, dbSession, st3.ID, instSubsetFourToTwoB.ID, nvllp1.ID, cutil.GetPtr(uuid.New()), cutil.GetPtr("NVIDIA GB200"), 1, cdbm.NVLinkInterfaceStatusReady)
@@ -5384,6 +6023,14 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 	assert.NotNil(t, instSubsetBNvl3)
 	instSubsetBNvl4 := testInstanceBuildInstanceNVLinkInterface(t, dbSession, st3.ID, instSubsetFourToTwoB.ID, nvllp2.ID, cutil.GetPtr(uuid.New()), cutil.GetPtr("NVIDIA GB200"), 3, cdbm.NVLinkInterfaceStatusReady)
 	assert.NotNil(t, instSubsetBNvl4)
+
+	instClearNVLink := testInstanceBuildInstance(t, dbSession, "test-instance-clear-nvlink", tn1.ID, ip.ID, st3.ID, &ist4.ID, vpc4.ID, &mc5.ID, &os2.ID, nil, cdbm.InstanceStatusReady)
+	clearNVLink0 := testInstanceBuildInstanceNVLinkInterface(t, dbSession, st3.ID, instClearNVLink.ID, nvllp1.ID, nil, nil, 0, cdbm.NVLinkInterfaceStatusReady)
+	clearNVLink1 := testInstanceBuildInstanceNVLinkInterface(t, dbSession, st3.ID, instClearNVLink.ID, nvllp1.ID, nil, nil, 1, cdbm.NVLinkInterfaceStatusReady)
+	clearRetired := testInstanceBuildInstanceNVLinkInterface(t, dbSession, st3.ID, instClearNVLink.ID, nvllp2.ID, nil, nil, 2, cdbm.NVLinkInterfaceStatusDeleting)
+
+	instClearedNVLink := testInstanceBuildInstance(t, dbSession, "test-instance-cleared-nvlink", tn1.ID, ip.ID, st3.ID, &ist4.ID, vpc4.ID, &mc5.ID, &os2.ID, nil, cdbm.InstanceStatusReady)
+	clearedNVLink := testInstanceBuildInstanceNVLinkInterface(t, dbSession, st3.ID, instClearedNVLink.ID, nvllp1.ID, nil, nil, 0, cdbm.NVLinkInterfaceStatusDeleting)
 
 	// Instances with four Pending NVLink interfaces — isolate stale vs fresh `updated` timestamp behavior across subtests.
 	inst13PendingStale := testInstanceBuildInstance(t, dbSession, "test-instance-nvlink-pending-stale", tn1.ID, ip.ID, st3.ID, &ist4.ID, vpc4.ID, cutil.GetPtr(mc5.ID), &os2.ID, nil, cdbm.InstanceStatusReady)
@@ -5410,7 +6057,7 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 	inst13pfNvl4 := testInstanceBuildInstanceNVLinkInterface(t, dbSession, st3.ID, inst13PendingFresh.ID, nvllp2.ID, cutil.GetPtr(uuid.New()), cutil.GetPtr("NVIDIA GB200"), 3, cdbm.NVLinkInterfaceStatusPending)
 	assert.NotNil(t, inst13pfNvl4)
 
-	// Instance with four Deleting NVLink rows (devices 0–3 across nvllp1/nvllp2); same multiset re-request must re-issue new Pending rows.
+	// Re-requesting these four assignments creates new bindings and leaves the original rows Deleting.
 	instFourDeletingNVLink := testInstanceBuildInstance(t, dbSession, "test-instance-nvlink-four-all-deleting", tn1.ID, ip.ID, st3.ID, &ist4.ID, vpc4.ID, cutil.GetPtr(mc5.ID), &os2.ID, nil, cdbm.InstanceStatusReady)
 	assert.NotNil(t, instFourDeletingNVLink)
 
@@ -5531,6 +6178,19 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 	ibiIbDup3 := testInstanceBuildIBInterface(t, dbSession, instIbReadyDup, st1, ibp6, 3, true, nil, cutil.GetPtr(cdbm.InfiniBandInterfaceStatusReady), false)
 	assert.NotNil(t, ibiIbDup3)
 
+	// Instance with two READY InfiniBand interfaces — used for subset removal test [A, B] -> [A].
+	mcIbSubset := testInstanceBuildMachine(t, dbSession, ip.ID, st1.ID, cutil.GetPtr(false), nil)
+	assert.NotNil(t, mcIbSubset)
+
+	instIbSubset := testInstanceBuildInstance(t, dbSession, "test-instance-ib-subset", tn1.ID, ip.ID, st1.ID, &ist1.ID, vpc1.ID, cutil.GetPtr(mcIbSubset.ID), &os2.ID, nil, cdbm.InstanceStatusReady)
+	assert.NotNil(t, instIbSubset)
+
+	ibiSubsetA := testInstanceBuildIBInterface(t, dbSession, instIbSubset, st1, ibp2, 0, true, nil, cutil.GetPtr(cdbm.InfiniBandInterfaceStatusReady), false)
+	assert.NotNil(t, ibiSubsetA)
+
+	ibiSubsetB := testInstanceBuildIBInterface(t, dbSession, instIbSubset, st1, ibp3, 1, true, nil, cutil.GetPtr(cdbm.InfiniBandInterfaceStatusReady), false)
+	assert.NotNil(t, ibiSubsetB)
+
 	// Instance with one READY InfiniBand — used only for partition-in-map-key behavior (same device/instance, different partition is not a no-op).
 	mcIbPartitionSwap := testInstanceBuildMachine(t, dbSession, ip.ID, st1.ID, cutil.GetPtr(false), nil)
 	assert.NotNil(t, mcIbPartitionSwap)
@@ -5567,7 +6227,11 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 	inst15 := testInstanceBuildInstance(t, dbSession, "test-instance-des-preserve", tn1.ID, ip.ID, st1.ID, &ist1.ID, vpc1.ID, cutil.GetPtr(mc15.ID), &os2.ID, nil, cdbm.InstanceStatusReady)
 	assert.NotNil(t, inst15)
 
-	des1 := common.TestBuildDpuExtensionService(t, dbSession, "test-dpu-extension-service-1", model.DpuExtensionServiceTypeKubernetesPod, tn1, st1, "1.0.0", cdbm.DpuExtensionServiceStatusReady, tnu1)
+	// A Helm service and separate FNN VPC exercise service networking request forwarding.
+	des1 := common.TestBuildDpuExtensionService(t, dbSession, "test-dpu-extension-service-1", model.DpuExtensionServiceTypeDpfHelmChart, tn1, st1, "1.0.0", cdbm.DpuExtensionServiceStatusReady, tnu1)
+	otherServiceVpc := testInstanceBuildVPC(t, dbSession, "other-service-vpc", ip, tn1, st1, nil, nil, cutil.GetPtr(cdbm.VpcFNN), nil, cdbm.VpcStatusReady, tnu1)
+	// Isolate Tenant authorization from Site and VPC-type validation.
+	foreignServiceVpc := testInstanceBuildVPC(t, dbSession, "foreign-service-vpc", ip, tn2, st1, cutil.GetPtr(uuid.New()), nil, cutil.GetPtr(cdbm.VpcFNN), nil, cdbm.VpcStatusReady, tnu2)
 	assert.NotNil(t, des1)
 
 	// Add a second version to des1
@@ -5598,6 +6262,9 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 
 	desd16 := common.TestBuildDpuExtensionServiceDeployment(t, dbSession, des1, inst16.ID, "1.0.0", cdbm.DpuExtensionServiceDeploymentStatusRunning, tnu1)
 	assert.NotNil(t, desd16)
+	// Persist a foreign selection with the grant disabled to exercise PATCH preservation after revocation.
+	_, selectionErr := cdbm.NewDpuExtensionServiceDeploymentDAO(dbSession).Update(ctx, nil, cdbm.DpuExtensionServiceDeploymentUpdateInput{DpuExtensionServiceDeploymentID: desd16.ID, ServiceVpcIDs: cutil.GetPtr(cdbm.DpuExtensionServiceVpcIDs{foreignServiceVpc.ID.String()})})
+	require.NoError(t, selectionErr)
 
 	// Instance to test creation of new DPU Extension Service Deployments when empty array is provided in request
 	mc17 := testInstanceBuildMachine(t, dbSession, ip.ID, st1.ID, cutil.GetPtr(false), nil)
@@ -5676,6 +6343,25 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 	retiringNVLink := testInstanceBuildInstanceNVLinkInterface(t, dbSession, st3.ID, instRetiringNVLink.ID, nvllp1.ID, nil, nil, 0, cdbm.NVLinkInterfaceStatusDeleting)
 	activeNVLink := testInstanceBuildInstanceNVLinkInterface(t, dbSession, st3.ID, instRetiringNVLink.ID, nvllp2.ID, nil, nil, 1, cdbm.NVLinkInterfaceStatusReady)
 
+	assertDefaultBindingsUnchanged := func(t *testing.T) {
+		t.Helper()
+		rows, _, err := cdbm.NewNVLinkInterfaceDAO(dbSession).GetAll(ctx, nil, cdbm.NVLinkInterfaceFilterInput{InstanceIDs: []uuid.UUID{defaultInstance.ID}}, cdbp.PageInput{}, nil)
+		require.NoError(t, err)
+		bindings := make(map[int]uuid.UUID)
+		for _, row := range rows {
+			assert.Equal(t, cdbm.NVLinkInterfaceStatusReady, row.Status)
+			assert.Equal(t, nvllp1.ID, row.NVLinkLogicalPartitionID)
+			bindings[row.DeviceInstance] = row.ID
+		}
+		require.Len(t, rows, len(defaultBindings))
+		for _, original := range defaultBindings {
+			assert.Equal(t, original.ID, bindings[original.DeviceInstance])
+		}
+		tsc.AssertNotCalled(t, "ExecuteWorkflow", mock.Anything, mock.Anything, "UpdateInstance", mock.MatchedBy(func(req *corev1.InstanceConfigUpdateRequest) bool {
+			return req.GetInstanceId().GetValue() == defaultInstance.ID.String()
+		}))
+	}
+
 	type fields struct {
 		dbSession *cdb.Session
 		tc        temporalClient.Client
@@ -5690,7 +6376,6 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 		reqInstance                      string
 		cleanInstanceToStatus            string
 		respNoOfInterfaces               *int
-		respNoOfNVLinkInterfaces         *int
 		expectedRespNVLinkInterfaceCount *int
 		ethInterfacesToDelete            []cdbm.Interface
 		ibInterfaceToDelete              []cdbm.InfiniBandInterface
@@ -5713,25 +6398,130 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 		expectedSiteSpectrumXAttachmentType   *corev1.SpxAttachmentType
 		expectedSiteSpectrumXAttachmentBridge *string
 		expectSpectrumXUnchanged              bool
-		// When true, only assert len(siteReq.Config.Nvlink.GpuConfigs) matches the request (e.g. NVLink no-op where workflow uses DB order).
-		nvLinkGpuConfigsVerifyCountOnly bool
-		// When non-nil, expected len(siteReq.Config.Nvlink.GpuConfigs) for verifySiteControllerRequest (default: len(reqData.NVLinkInterfaces)).
-		expectSiteNVLinkGpuConfigCount *int
-		// When true with nvlinkInterfacesToDelete, still assert those rows are Deleting but skip Pending-row count/order checks.
-		nvLinkSkipPendingDBAssertions bool
+		retainedNVLinkInterfaces              []*cdbm.NVLinkInterface
+		// Override the request list when Site receives persisted bindings in the order read by PATCH.
+		expectedSiteNVLinkInterfaces []model.APINVLinkInterfaceCreateOrUpdateRequest
+		requestJSON                  string
 		// Optional hook after building the echo context and before Handle (e.g. adjust DB timestamps for time-sensitive branches).
 		beforeHandle func(t *testing.T)
-		// Optional hook after a successful Handle (e.g. assert persisted DB state).
-		afterHandle            func(t *testing.T)
+		// Optional hook after checking the response status (e.g. assert persisted DB state).
+		afterHandle func(t *testing.T)
+		// Optional check of the parsed 200 OK APIInstance response.
+		checkResponse func(t *testing.T, rst *model.APIInstance)
+		// Optional check of the OS config sent to the Site; requires verifySiteControllerRequest.
+		checkSiteOs            func(t *testing.T, os *corev1.InstanceOperatingSystemConfig)
 		ethernetReconciliation *ethernetReconciliationExpectation
 		// respSecondaryVpcIDs overrides the expected response when a dropped Interface is still Deleting.
 		respSecondaryVpcIDs []string
+	}
+
+	mcEthPageBoundary := testInstanceBuildMachine(t, dbSession, ip.ID, st1.ID, cutil.GetPtr(false), nil)
+	require.NotNil(t, mcEthPageBoundary)
+	instEthPageBoundary := testInstanceBuildInstance(t, dbSession, "test-instance-eth-page-boundary", tn1.ID, ip.ID, st1.ID, &ist1.ID, vpc1.ID, cutil.GetPtr(mcEthPageBoundary.ID), &os2.ID, os2.IpxeScript, cdbm.InstanceStatusReady)
+	for range cdbp.DefaultLimit {
+		testInstanceBuildInstanceInterface(t, dbSession, instEthPageBoundary.ID, &subnet1.ID, nil, nil, cdbm.InterfaceStatusDeleting)
+	}
+	readyEthIfcAfterPage := testInstanceBuildInstanceInterface(t, dbSession, instEthPageBoundary.ID, &subnet1.ID, nil, nil, cdbm.InterfaceStatusReady)
+
+	mcRebootAllChildren := testInstanceBuildMachine(t, dbSession, ip.ID, st1.ID, cutil.GetPtr(false), nil)
+	require.NotNil(t, mcRebootAllChildren)
+	instRebootAllChildren := testInstanceBuildInstance(t, dbSession, "test-instance-reboot-all-children", tn1.ID, ip.ID, st1.ID, &ist1.ID, vpc1.ID, cutil.GetPtr(mcRebootAllChildren.ID), &os2.ID, os2.IpxeScript, cdbm.InstanceStatusReady)
+	rebootEthIfc := testInstanceBuildInstanceInterface(t, dbSession, instRebootAllChildren.ID, &subnet1.ID, nil, nil, cdbm.InterfaceStatusReady)
+	rebootIBIfc := testInstanceBuildIBInterface(t, dbSession, instRebootAllChildren, st1, ibp1, 0, true, nil, cutil.GetPtr(cdbm.InfiniBandInterfaceStatusReady), false)
+	nvllpSt1 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-reboot-st1", cutil.GetPtr("Test NVLink Logical Partition"), nil, tnOrg1, st1, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
+	rebootNvlIfc := testInstanceBuildInstanceNVLinkInterface(t, dbSession, st1.ID, instRebootAllChildren.ID, nvllpSt1.ID, nil, nil, 0, cdbm.NVLinkInterfaceStatusReady)
+	rebootDesd := common.TestBuildDpuExtensionServiceDeployment(t, dbSession, des1, instRebootAllChildren.ID, "1.0.0", cdbm.DpuExtensionServiceDeploymentStatusRunning, tnu1)
+	_ = testInstanceBuildSSHKeyGroupInstanceAssociation(t, dbSession, skg1.ID, st1.ID, instRebootAllChildren.ID)
+	rebootSxA, rebootSxAErr := cdbm.NewSpectrumXAttachmentDAO(dbSession).Create(ctx, nil, cdbm.SpectrumXAttachmentCreateInput{
+		InstanceID:           instRebootAllChildren.ID,
+		SiteID:               st1.ID,
+		SpectrumXPartitionID: sxp1.ID,
+		Device:               "NVIDIA BlueField-3 B3140L E-Series FHHL SuperNIC",
+		DeviceInstance:       0,
+		AttachmentType:       cdbm.SpectrumXAttachmentTypePhysical,
+		Status:               cdbm.SpectrumXAttachmentStatusReady,
+		CreatedBy:            tnu1.ID,
+	})
+	require.NoError(t, rebootSxAErr)
+
+	// A P1 → P2 → P1 round trip before inventory must leave the original P1 row Deleting and send only the replacement P1 on a later rename.
+	roundTripInstance := testInstanceBuildInstance(t, dbSession, "nvlink-round-trip", tn1.ID, ip.ID, st3.ID, &ist4.ID, vpc4.ID, &mc5.ID, &os2.ID, os2.IpxeScript, cdbm.InstanceStatusReady)
+	originalP1 := testInstanceBuildInstanceNVLinkInterface(t, dbSession, st3.ID, roundTripInstance.ID, nvllp1.ID, nil, nil, 0, cdbm.NVLinkInterfaceStatusReady)
+	roundTrip := args{
+		reqInstance:                      roundTripInstance.ID.String(),
+		reqOrg:                           tnOrg1,
+		reqUser:                          tnu1,
+		respCode:                         http.StatusOK,
+		expectedRespNVLinkInterfaceCount: cutil.GetPtr(2),
+	}
+	moveToP2 := roundTrip
+	moveToP2.reqData = &model.APIInstanceUpdateRequest{
+		NVLinkInterfaces: []model.APINVLinkInterfaceCreateOrUpdateRequest{
+			{DeviceInstance: 0, NVLinkLogicalPartitionID: nvllp2.ID.String()},
+		},
+	}
+	moveToP2.nvlinkInterfacesToDelete = []cdbm.NVLinkInterface{*originalP1}
+
+	returnToP1 := roundTrip
+	returnToP1.reqData = &model.APIInstanceUpdateRequest{NVLinkInterfaces: existingNVLinkBindings[:1]}
+	returnToP1.nvlinkInterfacesToDelete = moveToP2.nvlinkInterfacesToDelete
+	returnToP1.expectedRespNVLinkInterfaceCount = cutil.GetPtr(3)
+
+	rename := returnToP1
+	rename.reqData = &model.APIInstanceUpdateRequest{Name: cutil.GetPtr("renamed after reissue")}
+	rename.requestJSON = `{"name":"renamed after reissue"}`
+	rename.expectedSiteNVLinkInterfaces = returnToP1.reqData.NVLinkInterfaces
+
+	// Baseline intent belongs to the registration and must block instance-scoped deployments.
+	baselineService, baselineErr := cdbm.NewDpuExtensionServiceDAO(dbSession).Create(context.Background(), nil, cdbm.DpuExtensionServiceCreateInput{
+		Name:           "baseline-attachment-test",
+		ServiceType:    cdbm.DpuExtensionServiceServiceTypeDpfHelmChart,
+		DeploymentType: cdbm.DpuExtensionServiceDeploymentTypeBaseline,
+		TenantID:       tn1.ID, SiteID: st1.ID, CreatedBy: tnu1.ID,
+		Status:         cdbm.DpuExtensionServiceStatusReady,
+		ActiveVersions: []string{"V1-T1761856992374052", "2.0.0"},
+	})
+	require.NoError(t, baselineErr)
+
+	dhcpOptionSet, dhcpOptionSetDNSOnly, dhcpOptionSetOtherSite, dhcpOptionSetOtherTenant := testInstanceBuildDhcpOptionSets(t, dbSession, st1, st2, tn1, tn2, tnu1)
+	buildDhcpInstance := func(name string, ipxeScript *string, dhcpOptionSetID *uuid.UUID) *cdbm.Instance {
+		inst := testInstanceBuildInstance(t, dbSession, name, tn1.ID, ip.ID, st1.ID, &ist1.ID, vpc1.ID, cutil.GetPtr(mc1.ID), nil, ipxeScript, cdbm.InstanceStatusReady)
+		inst, err := cdbm.NewInstanceDAO(dbSession).Update(ctx, nil, cdbm.InstanceUpdateInput{
+			InstanceID:                inst.ID,
+			InstanceUpdateCommonInput: cdbm.InstanceUpdateCommonInput{DhcpOptionSetID: dhcpOptionSetID, AlwaysBootWithCustomIpxe: cutil.GetPtr(dhcpOptionSetID != nil)},
+		})
+		require.NoError(t, err)
+		return inst
+	}
+	instDhcpSwitch := buildDhcpInstance("test-instance-dhcp-switch", cutil.GetPtr(common.DefaultIpxeScript), nil)
+	instDhcpKeep := buildDhcpInstance("test-instance-dhcp-keep", nil, &dhcpOptionSet.ID)
+	instDhcpLeave := buildDhcpInstance("test-instance-dhcp-leave", nil, &dhcpOptionSet.ID)
+	instDhcpClearOS := buildDhcpInstance("test-instance-dhcp-clear-os", nil, &dhcpOptionSet.ID)
+	checkSiteBootsFromDhcpOptionSet := func(t *testing.T, os *corev1.InstanceOperatingSystemConfig) {
+		assert.Equal(t, dhcpOptionSet.ID.String(), os.GetExternal().GetDhcpOptionSetId().GetValue())
+		assert.True(t, os.RunProvisioningInstructionsOnEveryBoot)
+	}
+	checkSiteBootsFromIpxeOnce := func(t *testing.T, os *corev1.InstanceOperatingSystemConfig) {
+		assert.Equal(t, common.DefaultIpxeScript, os.GetIpxe().GetIpxeScript())
+		assert.False(t, os.RunProvisioningInstructionsOnEveryBoot)
+	}
+	checkStoredDhcpOptionSet := func(id uuid.UUID, want *uuid.UUID) func(t *testing.T) {
+		return func(t *testing.T) {
+			got, err := cdbm.NewInstanceDAO(dbSession).GetByID(ctx, nil, id, nil, false)
+			require.NoError(t, err)
+			assert.Equal(t, want, got.DhcpOptionSetID)
+			if want != nil {
+				assert.Nil(t, got.OperatingSystemID)
+				assert.Nil(t, got.IpxeScript)
+			}
+		}
 	}
 
 	tests := []struct {
 		name                        string
 		fields                      fields
 		args                        args
+		followUp                    []args
 		wantErr                     bool
 		expectedInterfaceVpcID      *uuid.UUID
 		expectedControllerVpcIDs    map[string]uuid.UUID
@@ -5739,6 +6529,114 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 		verifySiteControllerRequest bool
 		verifyChildSpanner          bool
 	}{
+		{
+			name:   "test Instance update switches an iPXE Instance to a DHCP Option Set",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData:               &model.APIInstanceUpdateRequest{DhcpOptionSetID: cutil.GetPtr(dhcpOptionSet.ID.String())},
+				reqInstance:           instDhcpSwitch.ID.String(),
+				cleanInstanceToStatus: cdbm.InstanceStatusReady,
+				reqOrg:                tnOrg1,
+				reqUser:               tnu1,
+				respCode:              http.StatusOK,
+				checkSiteOs:           checkSiteBootsFromDhcpOptionSet,
+				afterHandle:           checkStoredDhcpOptionSet(instDhcpSwitch.ID, &dhcpOptionSet.ID),
+			},
+			verifySiteControllerRequest: true,
+		},
+		{
+			name:   "test Instance update keeps a DHCP Option Set Instance on its set for an unrelated change",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData:               &model.APIInstanceUpdateRequest{Name: cutil.GetPtr("test-instance-dhcp-keep-renamed")},
+				reqInstance:           instDhcpKeep.ID.String(),
+				cleanInstanceToStatus: cdbm.InstanceStatusReady,
+				reqOrg:                tnOrg1,
+				reqUser:               tnu1,
+				respCode:              http.StatusOK,
+				checkSiteOs:           checkSiteBootsFromDhcpOptionSet,
+				afterHandle:           checkStoredDhcpOptionSet(instDhcpKeep.ID, &dhcpOptionSet.ID),
+			},
+			verifySiteControllerRequest: true,
+		},
+		{
+			name:   "test Instance update switches a DHCP Option Set Instance to an iPXE script",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData:               &model.APIInstanceUpdateRequest{IpxeScript: cutil.GetPtr(common.DefaultIpxeScript)},
+				reqInstance:           instDhcpLeave.ID.String(),
+				cleanInstanceToStatus: cdbm.InstanceStatusReady,
+				reqOrg:                tnOrg1,
+				reqUser:               tnu1,
+				respCode:              http.StatusOK,
+				checkSiteOs:           checkSiteBootsFromIpxeOnce,
+				afterHandle:           checkStoredDhcpOptionSet(instDhcpLeave.ID, nil),
+			},
+			verifySiteControllerRequest: true,
+		},
+		{
+			name:   "test Instance update clearing the OS of a DHCP Option Set Instance boots from the iPXE script once",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData:               &model.APIInstanceUpdateRequest{OperatingSystemID: cutil.GetPtr(""), IpxeScript: cutil.GetPtr(common.DefaultIpxeScript)},
+				reqInstance:           instDhcpClearOS.ID.String(),
+				cleanInstanceToStatus: cdbm.InstanceStatusReady,
+				reqOrg:                tnOrg1,
+				reqUser:               tnu1,
+				respCode:              http.StatusOK,
+				checkSiteOs:           checkSiteBootsFromIpxeOnce,
+				afterHandle:           checkStoredDhcpOptionSet(instDhcpClearOS.ID, nil),
+			},
+			verifySiteControllerRequest: true,
+		},
+		{
+			name:   "test Instance update rejects a DHCP Option Set without a boot URL",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData:     &model.APIInstanceUpdateRequest{DhcpOptionSetID: cutil.GetPtr(dhcpOptionSetDNSOnly.ID.String())},
+				reqInstance: instDhcpSwitch.ID.String(),
+				reqOrg:      tnOrg1,
+				reqUser:     tnu1,
+				respCode:    http.StatusBadRequest,
+				respMessage: cutil.GetPtr("DHCP Option Set with ID specified in request data has no boot URL"),
+			},
+		},
+		{
+			name:   "test Instance update rejects an unknown DHCP Option Set",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData:     &model.APIInstanceUpdateRequest{DhcpOptionSetID: cutil.GetPtr(uuid.NewString())},
+				reqInstance: instDhcpSwitch.ID.String(),
+				reqOrg:      tnOrg1,
+				reqUser:     tnu1,
+				respCode:    http.StatusBadRequest,
+				respMessage: cutil.GetPtr("Could not find DHCP Option Set with ID specified in request data"),
+			},
+		},
+		{
+			name:   "test Instance update rejects a DHCP Option Set on another Site",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData:     &model.APIInstanceUpdateRequest{DhcpOptionSetID: cutil.GetPtr(dhcpOptionSetOtherSite.ID.String())},
+				reqInstance: instDhcpSwitch.ID.String(),
+				reqOrg:      tnOrg1,
+				reqUser:     tnu1,
+				respCode:    http.StatusForbidden,
+				respMessage: cutil.GetPtr("DHCP Option Set with ID specified in request data does not belong to Site"),
+			},
+		},
+		{
+			name:   "test Instance update rejects another Tenant's DHCP Option Set",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData:     &model.APIInstanceUpdateRequest{DhcpOptionSetID: cutil.GetPtr(dhcpOptionSetOtherTenant.ID.String())},
+				reqInstance: instDhcpSwitch.ID.String(),
+				reqOrg:      tnOrg1,
+				reqUser:     tnu1,
+				respCode:    http.StatusForbidden,
+				respMessage: cutil.GetPtr("DHCP Option Set with ID specified in request data does not belong to Tenant"),
+			},
+		},
 		{
 			name: "test Instance update preserves persisted power profile when omitted",
 			fields: fields{
@@ -5876,6 +6774,71 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 					})
 				},
 			},
+		},
+		{
+			name: "test Instance update creates a new SpectrumX Attachment when the matching one is Deleting",
+			fields: fields{
+				dbSession: dbSession,
+				tc:        tc,
+				scp:       scp,
+				cfg:       cfg,
+			},
+			args: args{
+				reqData: &model.APIInstanceUpdateRequest{
+					IpxeScript: os2.IpxeScript,
+					SpectrumXAttachments: []model.APISpectrumXAttachmentCreateOrUpdateRequest{{
+						SpectrumXPartitionID: sxp1.ID.String(),
+						Device:               "NVIDIA BlueField-3 B3140L E-Series FHHL SuperNIC",
+						DeviceInstance:       cutil.GetPtr(0),
+						AttachmentType:       cdbm.SpectrumXAttachmentTypePhysical,
+					}},
+				},
+				reqInstance:                          spectrumXReissueInstance.ID.String(),
+				cleanInstanceToStatus:                spectrumXReissueInstance.Status,
+				reqOrg:                               tnOrg1,
+				reqUser:                              tnu1,
+				respCode:                             http.StatusOK,
+				expectedSiteSpectrumXAttachmentCount: cutil.GetPtr(1),
+				afterHandle: func(t *testing.T) {
+					sxaDAO := cdbm.NewSpectrumXAttachmentDAO(dbSession)
+					// Deleting is terminal, so every retiring row is left for inventory and
+					// keeps the Site allocations and Updated time its cleanup relies on.
+					retiring, gerr := sxaDAO.Get(context.Background(), nil, deletingSpectrumXAttachment.ID, nil)
+					require.NoError(t, gerr)
+					assert.Equal(t, cdbm.SpectrumXAttachmentStatusDeleting, retiring.Status)
+					require.NotNil(t, retiring.MacAddress)
+					assert.Equal(t, staleMacAddress, *retiring.MacAddress)
+					require.NotNil(t, retiring.IPAddress)
+					assert.Equal(t, staleIPAddress, *retiring.IPAddress)
+					assert.True(t, retiring.Updated.Equal(deletingSpectrumXAttachment.Updated))
+
+					duplicate, gerr := sxaDAO.Get(context.Background(), nil, duplicateDeletingSpectrumXAttachment.ID, nil)
+					require.NoError(t, gerr)
+					assert.Equal(t, cdbm.SpectrumXAttachmentStatusDeleting, duplicate.Status)
+
+					replacement, gerr := sxaDAO.Get(context.Background(), nil, replacementSpectrumXAttachment.ID, nil)
+					require.NoError(t, gerr)
+					assert.Equal(t, cdbm.SpectrumXAttachmentStatusDeleting, replacement.Status)
+
+					attachments, count, gerr := sxaDAO.GetAll(
+						context.Background(),
+						nil,
+						cdbm.SpectrumXAttachmentFilterInput{InstanceIDs: []uuid.UUID{spectrumXReissueInstance.ID}},
+						cdbp.PageInput{},
+						nil,
+					)
+					require.NoError(t, gerr)
+					assert.Equal(t, 4, count)
+					require.Len(t, attachments, 4)
+
+					created := attachments[len(attachments)-1]
+					assert.Equal(t, sxp1.ID, created.SpectrumXPartitionID)
+					assert.Equal(t, cdbm.SpectrumXAttachmentStatusPending, created.Status)
+					assert.Nil(t, created.MacAddress)
+					assert.Nil(t, created.IPAddress)
+				},
+			},
+			verifySiteControllerRequest: true,
 		},
 		{
 			name: "test Instance update marks the Instance configuring for a SpectrumX-only update",
@@ -6201,6 +7164,92 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 			verifyChildSpanner:          true,
 		},
 		{
+			name: "test Instance update API endpoint success with omitted InfiniBandInterfaces preserves existing READY interfaces",
+			fields: fields{
+				dbSession: dbSession,
+				tc:        tc,
+				scp:       scp,
+				cfg:       cfg,
+			},
+			args: args{
+				reqData: &model.APIInstanceUpdateRequest{
+					Name:       cutil.GetPtr("Test Instance IB omit"),
+					IpxeScript: os2.IpxeScript,
+					Labels: map[string]string{
+						"new_key": "new_value",
+					},
+				},
+				reqInstance:                           inst1.ID.String(),
+				cleanInstanceToStatus:                 inst1.Status,
+				reqOrg:                                tnOrg1,
+				reqUser:                               tnu1,
+				respCode:                              http.StatusOK,
+				expectInfiniBandInterfacesRemainReady: []uuid.UUID{ibi1.ID},
+			},
+			wantErr:                     false,
+			verifySiteControllerRequest: true,
+			verifyChildSpanner:          true,
+		},
+		{
+			name: "test Instance update API endpoint success with subset removal of InfiniBandInterfaces",
+			fields: fields{
+				dbSession: dbSession,
+				tc:        tc,
+				scp:       scp,
+				cfg:       cfg,
+			},
+			args: args{
+				reqData: &model.APIInstanceUpdateRequest{
+					Name:       cutil.GetPtr("Test Instance IB subset"),
+					IpxeScript: os2.IpxeScript,
+					InfiniBandInterfaces: []model.APIInfiniBandInterfaceCreateOrUpdateRequest{
+						{
+							InfiniBandPartitionID: ibp2.ID.String(),
+							Device:                "MT28908 Family [ConnectX-6]",
+							Vendor:                cutil.GetPtr("Mellanox Technologies"),
+							DeviceInstance:        0,
+							IsPhysical:            true,
+						},
+					},
+				},
+				reqInstance:                           instIbSubset.ID.String(),
+				cleanInstanceToStatus:                 instIbSubset.Status,
+				reqOrg:                                tnOrg1,
+				reqUser:                               tnu1,
+				respCode:                              http.StatusOK,
+				ibInterfaceToDelete:                   []cdbm.InfiniBandInterface{*ibiSubsetB},
+				expectInfiniBandInterfacesRemainReady: []uuid.UUID{ibiSubsetA.ID},
+			},
+			wantErr:                     false,
+			verifySiteControllerRequest: true,
+			verifyChildSpanner:          true,
+		},
+		{
+			name: "test Instance update API endpoint success with explicit empty InfiniBandInterfaces list clears all interfaces",
+			fields: fields{
+				dbSession: dbSession,
+				tc:        tc,
+				scp:       scp,
+				cfg:       cfg,
+			},
+			args: args{
+				reqData: &model.APIInstanceUpdateRequest{
+					Name:                 cutil.GetPtr("Test Instance IB clear"),
+					IpxeScript:           os2.IpxeScript,
+					InfiniBandInterfaces: []model.APIInfiniBandInterfaceCreateOrUpdateRequest{},
+				},
+				reqInstance:           instIbSubset.ID.String(),
+				cleanInstanceToStatus: instIbSubset.Status,
+				reqOrg:                tnOrg1,
+				reqUser:               tnu1,
+				respCode:              http.StatusOK,
+				ibInterfaceToDelete:   []cdbm.InfiniBandInterface{*ibiSubsetA, *ibiSubsetB},
+			},
+			wantErr:                     false,
+			verifySiteControllerRequest: true,
+			verifyChildSpanner:          true,
+		},
+		{
 			name: "test Instance update API endpoint success with InfiniBand Interface when partition differs on same device instance (not a no-op; keyed by partition+device+instance)",
 			fields: fields{
 				dbSession: dbSession,
@@ -6471,6 +7520,7 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 					Name:       cutil.GetPtr("test-instance-des-preserve-renamed"),
 					IpxeScript: os2.IpxeScript,
 				},
+				requestJSON:           fmt.Sprintf(`{"name":"test-instance-des-preserve-renamed","ipxeScript":%q}`, *os2.IpxeScript),
 				reqInstance:           inst16.ID.String(),
 				cleanInstanceToStatus: inst16.Status,
 				reqOrg:                tnOrg1,
@@ -6481,6 +7531,115 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 			wantErr:                     false,
 			verifySiteControllerRequest: true,
 			verifyChildSpanner:          true,
+		},
+		// Empty selections preserve foreign connectivity even after capability revocation.
+		{
+			name:   "empty service VPC selection preserves existing connectivity",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData: &model.APIInstanceUpdateRequest{
+					IpxeScript: os2.IpxeScript,
+					DpuExtensionServiceDeployments: []model.APIDpuExtensionServiceDeploymentRequest{{
+						DpuExtensionServiceID: des1.ID.String(),
+						Version:               "1.0.0",
+						ServiceVpcIDs:         []string{},
+					}},
+				},
+				reqInstance:           inst16.ID.String(),
+				cleanInstanceToStatus: inst16.Status,
+				reqOrg:                tnOrg1, reqUser: tnu1, respCode: http.StatusOK,
+			},
+			verifySiteControllerRequest: true,
+		},
+		// Repeating a retained foreign selection must not require the revoked capability.
+		{
+			name:   "repeating the service VPC selection succeeds",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				expectedDesdIDs: []string{desd16.ID.String()},
+				reqData: &model.APIInstanceUpdateRequest{
+					IpxeScript: os2.IpxeScript,
+					DpuExtensionServiceDeployments: []model.APIDpuExtensionServiceDeploymentRequest{{
+						DpuExtensionServiceID: des1.ID.String(),
+						Version:               "1.0.0",
+						ServiceVpcIDs:         []string{foreignServiceVpc.ID.String()},
+					}},
+				},
+				reqInstance:           inst16.ID.String(),
+				cleanInstanceToStatus: inst16.Status,
+				reqOrg:                tnOrg1, reqUser: tnu1, respCode: http.StatusOK,
+			},
+			verifySiteControllerRequest: true,
+		},
+		// PATCH must authorize supplied service VPCs before committing changes to the Instance or deployment.
+		{
+			name:   "rejects a new foreign service attachment on PATCH without crossTenantInterfaceCreation",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData: &model.APIInstanceUpdateRequest{IpxeScript: os2.IpxeScript, DpuExtensionServiceDeployments: []model.APIDpuExtensionServiceDeploymentRequest{{
+					DpuExtensionServiceID: des1.ID.String(), Version: "2.0.0", ServiceVpcIDs: []string{foreignServiceVpc.ID.String()},
+				}}},
+				reqInstance: inst16.ID.String(), reqOrg: tnOrg1, reqUser: tnu1, respCode: http.StatusForbidden,
+				respMessage: cutil.GetPtr("Tenant does not have crossTenantInterfaceCreation capability enabled"),
+				beforeHandle: func(t *testing.T) {
+					// Retain complete rows so same-count updates cannot hide a rejected mutation.
+					beforeCalls := len(tsc.Calls)
+					beforeInstance, err := cdbm.NewInstanceDAO(dbSession).GetByID(ctx, nil, inst16.ID, nil, false)
+					require.NoError(t, err)
+					beforeDeployment, err := cdbm.NewDpuExtensionServiceDeploymentDAO(dbSession).GetByID(ctx, nil, desd16.ID, nil)
+					require.NoError(t, err)
+					t.Cleanup(func() {
+						// Rejection must preserve persisted values and avoid Site dispatch.
+						afterInstance, err := cdbm.NewInstanceDAO(dbSession).GetByID(ctx, nil, inst16.ID, nil, false)
+						require.NoError(t, err)
+						afterDeployment, err := cdbm.NewDpuExtensionServiceDeploymentDAO(dbSession).GetByID(ctx, nil, desd16.ID, nil)
+						require.NoError(t, err)
+						assert.Equal(t, beforeInstance, afterInstance)
+						assert.Equal(t, beforeDeployment, afterDeployment)
+						assert.Len(t, tsc.Calls, beforeCalls)
+					})
+				},
+			},
+		},
+		// Changing an existing selection requires attachment removal and cleanup.
+		{
+			name:   "changing the service VPC selection is rejected",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData: &model.APIInstanceUpdateRequest{
+					IpxeScript: os2.IpxeScript,
+					DpuExtensionServiceDeployments: []model.APIDpuExtensionServiceDeploymentRequest{{
+						DpuExtensionServiceID: des1.ID.String(),
+						Version:               "1.0.0",
+						ServiceVpcIDs:         []string{otherServiceVpc.ID.String()},
+					}},
+				},
+				reqInstance:           inst16.ID.String(),
+				cleanInstanceToStatus: inst16.Status,
+				reqOrg:                tnOrg1, reqUser: tnu1, respCode: http.StatusBadRequest,
+				respMessage: cutil.GetPtr("Cannot change serviceVpcIds"),
+			},
+			verifySiteControllerRequest: false,
+		},
+		// An existing unnetworked attachment requires removal before selecting a VPC, even without access to that VPC.
+		{
+			name:   "adding networking to an existing attachment is rejected",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData: &model.APIInstanceUpdateRequest{
+					IpxeScript: os2.IpxeScript,
+					DpuExtensionServiceDeployments: []model.APIDpuExtensionServiceDeploymentRequest{{
+						DpuExtensionServiceID: des1.ID.String(),
+						Version:               "1.0.0",
+						ServiceVpcIDs:         []string{foreignServiceVpc.ID.String()}, // The foreign VPC requires a grant that this Tenant does not have.
+					}},
+				},
+				reqInstance:           inst15.ID.String(),
+				cleanInstanceToStatus: inst15.Status,
+				reqOrg:                tnOrg1, reqUser: tnu1, respCode: http.StatusBadRequest,
+				respMessage: cutil.GetPtr("Cannot change serviceVpcIds"),
+			},
+			verifySiteControllerRequest: false,
 		},
 		{
 			name: "test Instance update API endpoint success clears DPU Extension Service Deployments when explicitly empty in request",
@@ -6507,6 +7666,35 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 			verifySiteControllerRequest: true,
 			verifyChildSpanner:          true,
 		},
+		// Baseline placement cannot be activated through instance attachment.
+		{
+			name: "rejects baseline service attachment on update",
+			fields: fields{
+				dbSession: dbSession,
+				tc:        tc,
+				scp:       scp,
+				cfg:       cfg,
+			},
+			args: args{
+				reqData: &model.APIInstanceUpdateRequest{
+					Name:        cutil.GetPtr("test-instance-des-update"),
+					Description: cutil.GetPtr("Test Instance updated description"),
+					IpxeScript:  os2.IpxeScript,
+					DpuExtensionServiceDeployments: []model.APIDpuExtensionServiceDeploymentRequest{{
+						DpuExtensionServiceID: baselineService.ID.String(), Version: "2.0.0",
+					}},
+				},
+				reqInstance:           inst15.ID.String(),
+				cleanInstanceToStatus: inst15.Status,
+				reqOrg:                tnOrg1,
+				reqUser:               tnu1,
+				respCode:              http.StatusBadRequest,
+				respMessage:           cutil.GetPtr("Baseline DPU Extension Services cannot be attached"),
+			},
+			wantErr:                     false,
+			verifySiteControllerRequest: false,
+			verifyChildSpanner:          true,
+		},
 		{
 			name: "test Instance update API endpoint success with DPU Extension Service Deployments",
 			fields: fields{
@@ -6524,6 +7712,7 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 						{
 							DpuExtensionServiceID: des1.ID.String(),
 							Version:               "2.0.0",
+							ServiceVpcIDs:         []string{foreignServiceVpc.ID.String()}, // The replacement version creates a new foreign attachment.
 						},
 						{
 							DpuExtensionServiceID: des2.ID.String(),
@@ -6536,6 +7725,7 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 				reqOrg:                tnOrg1,
 				reqUser:               tnu1,
 				respCode:              http.StatusOK,
+				beforeHandle:          enableCrossTenantInterfaceCreation,
 			},
 			wantErr:                     false,
 			verifySiteControllerRequest: true,
@@ -8305,6 +9495,258 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 			wantErr: false,
 		},
 		{
+			name:   "reject clearing existing NVLink bindings when the VPC has a default partition",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData: &model.APIInstanceUpdateRequest{
+					IpxeScript:       os2.IpxeScript,
+					NVLinkInterfaces: []model.APINVLinkInterfaceCreateOrUpdateRequest{},
+				},
+				reqInstance: defaultInstance.ID.String(),
+				reqOrg:      tnOrg1,
+				reqUser:     tnu1,
+				respCode:    http.StatusBadRequest,
+				respMessage: cutil.GetPtr("Cannot update NVLink Interfaces if VPC has default NVLink Logical Partition"),
+				afterHandle: assertDefaultBindingsUnchanged,
+			},
+		},
+		{
+			name:   "reject matching VPC-default NVLink assignments when the partition is no longer Ready",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData:     &model.APIInstanceUpdateRequest{IpxeScript: os2.IpxeScript, NVLinkInterfaces: existingNVLinkBindings[:2]},
+				reqInstance: defaultInstance.ID.String(),
+				reqOrg:      tnOrg1,
+				reqUser:     tnu1,
+				respCode:    http.StatusBadRequest,
+				respMessage: cutil.GetPtr(fmt.Sprintf("NVLink Logical Partition: %s specified in request data is not in Ready state", nvllp1.ID)),
+				beforeHandle: func(t *testing.T) {
+					dao := cdbm.NewNVLinkLogicalPartitionDAO(dbSession)
+					input := cdbm.NVLinkLogicalPartitionUpdateInput{NVLinkLogicalPartitionID: nvllp1.ID, Status: cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusError)}
+					_, err := dao.Update(ctx, nil, input)
+					require.NoError(t, err)
+					t.Cleanup(func() {
+						input.Status = &nvllp1.Status
+						_, err := dao.Update(ctx, nil, input)
+						require.NoError(t, err)
+					})
+				},
+				afterHandle: assertDefaultBindingsUnchanged,
+			},
+		},
+		{
+			name:   "reject matching VPC-default NVLink assignments that exceed the current GPU count",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData:     &model.APIInstanceUpdateRequest{IpxeScript: os2.IpxeScript, NVLinkInterfaces: existingNVLinkBindings[:2]},
+				reqInstance: defaultInstance.ID.String(),
+				reqOrg:      tnOrg1,
+				reqUser:     tnu1,
+				respCode:    http.StatusBadRequest,
+				respMessage: cutil.GetPtr("number of NVLink Interfaces (2) exceeds the number of available GPU indexes (1)"),
+				beforeHandle: func(t *testing.T) {
+					dao := cdbm.NewMachineCapabilityDAO(dbSession)
+					input := cdbm.MachineCapabilityUpdateInput{ID: nvlinkGPUCapability.ID, Count: cutil.GetPtr(1)}
+					_, err := dao.Update(ctx, nil, input)
+					require.NoError(t, err)
+					t.Cleanup(func() {
+						input.Count = nvlinkGPUCapability.Count
+						_, err := dao.Update(ctx, nil, input)
+						require.NoError(t, err)
+					})
+				},
+				afterHandle: assertDefaultBindingsUnchanged,
+			},
+		},
+		{
+			name:   "preserve reordered VPC-default NVLink bindings including stale Pending and Error",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData: &model.APIInstanceUpdateRequest{
+					IpxeScript:       os2.IpxeScript,
+					NVLinkInterfaces: []model.APINVLinkInterfaceCreateOrUpdateRequest{existingNVLinkBindings[1], existingNVLinkBindings[0]},
+				},
+				reqInstance:                  replayInstance.ID.String(),
+				reqOrg:                       tnOrg1,
+				reqUser:                      tnu1,
+				respCode:                     http.StatusOK,
+				retainedNVLinkInterfaces:     replayBindings,
+				expectedSiteNVLinkInterfaces: existingNVLinkBindings[:2],
+				afterHandle: func(t *testing.T) {
+					rows, _, err := cdbm.NewNVLinkInterfaceDAO(dbSession).GetAll(ctx, nil, cdbm.NVLinkInterfaceFilterInput{InstanceIDs: []uuid.UUID{replayInstance.ID}}, cdbp.PageInput{}, nil)
+					require.NoError(t, err)
+					require.Len(t, rows, len(replayBindings))
+					for _, row := range rows {
+						assert.True(t, replayUpdated.Equal(row.Updated), "binding %s was updated", row.ID)
+					}
+				},
+			},
+			verifySiteControllerRequest: true,
+		},
+		{
+			name:   "reject a VPC-default NVLink partition change with the same GPU indices",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData: &model.APIInstanceUpdateRequest{
+					IpxeScript: os2.IpxeScript,
+					NVLinkInterfaces: []model.APINVLinkInterfaceCreateOrUpdateRequest{
+						{NVLinkLogicalPartitionID: nvllp2.ID.String(), DeviceInstance: 0}, existingNVLinkBindings[1],
+					},
+				},
+				reqInstance: defaultInstance.ID.String(),
+				reqOrg:      tnOrg1,
+				reqUser:     tnu1,
+				respCode:    http.StatusBadRequest,
+				respMessage: cutil.GetPtr("Cannot update NVLink Interfaces if VPC has default NVLink Logical Partition"),
+			},
+		},
+		{
+			name:   "reject an extra GPU in VPC-default NVLink assignments",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData:     &model.APIInstanceUpdateRequest{IpxeScript: os2.IpxeScript, NVLinkInterfaces: existingNVLinkBindings[:3]},
+				reqInstance: defaultInstance.ID.String(),
+				reqOrg:      tnOrg1,
+				reqUser:     tnu1,
+				respCode:    http.StatusBadRequest,
+				respMessage: cutil.GetPtr("Cannot update NVLink Interfaces if VPC has default NVLink Logical Partition"),
+			},
+		},
+		{
+			name:   "allow an empty VPC-default NVLink list when only Deleting bindings remain",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData: &model.APIInstanceUpdateRequest{
+					IpxeScript: os2.IpxeScript, NVLinkInterfaces: []model.APINVLinkInterfaceCreateOrUpdateRequest{},
+				},
+				reqInstance:              retiredInstance.ID.String(),
+				cleanInstanceToStatus:    cdbm.InstanceStatusReady,
+				reqOrg:                   tnOrg1,
+				reqUser:                  tnu1,
+				respCode:                 http.StatusOK,
+				retainedNVLinkInterfaces: []*cdbm.NVLinkInterface{retiredBinding},
+			},
+			verifySiteControllerRequest: true,
+		},
+		{
+			name:   "allow a new VPC-default NVLink assignment when only Deleting bindings remain",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData: &model.APIInstanceUpdateRequest{
+					IpxeScript: os2.IpxeScript, NVLinkInterfaces: []model.APINVLinkInterfaceCreateOrUpdateRequest{existingNVLinkBindings[1]},
+				},
+				reqInstance:                      retiredInstance.ID.String(),
+				reqOrg:                           tnOrg1,
+				reqUser:                          tnu1,
+				respCode:                         http.StatusOK,
+				retainedNVLinkInterfaces:         []*cdbm.NVLinkInterface{retiredBinding},
+				expectedRespNVLinkInterfaceCount: cutil.GetPtr(2),
+			},
+			verifySiteControllerRequest: true,
+		},
+		{
+			name:   "allow an empty NVLink list in a VPC with a default partition before the first binding",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData: &model.APIInstanceUpdateRequest{
+					IpxeScript:       os2.IpxeScript,
+					NVLinkInterfaces: []model.APINVLinkInterfaceCreateOrUpdateRequest{},
+				},
+				reqInstance:           firstAssignmentInstance.ID.String(),
+				cleanInstanceToStatus: cdbm.InstanceStatusReady,
+				reqOrg:                tnOrg1,
+				reqUser:               tnu1,
+				respCode:              http.StatusOK,
+			},
+			verifySiteControllerRequest: true,
+		},
+		{
+			name:   "reject clearing a VPC-default NVLink binding committed after request validation",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData: &model.APIInstanceUpdateRequest{
+					IpxeScript:       os2.IpxeScript,
+					NVLinkInterfaces: []model.APINVLinkInterfaceCreateOrUpdateRequest{},
+				},
+				reqInstance: firstAssignmentInstance.ID.String(),
+				reqOrg:      tnOrg1,
+				reqUser:     tnu1,
+				respCode:    http.StatusBadRequest,
+				respMessage: cutil.GetPtr("Cannot update NVLink Interfaces if VPC has default NVLink Logical Partition"),
+				beforeHandle: func(t *testing.T) {
+					// Commit the first assignment between validation and the instance update transaction.
+					dbSession.DB.AddQueryHook(&expectedMachineQueryHook{queryPrefix: "BEGIN", armed: true, beforeQuery: func() {
+						firstBinding = testInstanceBuildInstanceNVLinkInterface(t, dbSession, st3.ID, firstAssignmentInstance.ID, nvllp1.ID, nil, nil, 0, cdbm.NVLinkInterfaceStatusReady)
+					}})
+				},
+				afterHandle: func(t *testing.T) {
+					require.NotNil(t, firstBinding)
+					row, err := cdbm.NewNVLinkInterfaceDAO(dbSession).GetByID(ctx, nil, firstBinding.ID, nil)
+					require.NoError(t, err)
+					assert.Equal(t, cdbm.NVLinkInterfaceStatusReady, row.Status)
+					instance, err := insDAO.GetByID(ctx, nil, firstAssignmentInstance.ID, nil, false)
+					require.NoError(t, err)
+					assert.Equal(t, cdbm.InstanceStatusReady, instance.Status)
+				},
+			},
+		},
+		{
+			name:   "allow a VPC-default NVLink repeat when the last binding retires after validation",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData: &model.APIInstanceUpdateRequest{
+					IpxeScript:       os2.IpxeScript,
+					NVLinkInterfaces: existingNVLinkBindings[:1],
+				},
+				reqInstance:                      lastBindingInstance.ID.String(),
+				reqOrg:                           tnOrg1,
+				reqUser:                          tnu1,
+				respCode:                         http.StatusOK,
+				expectedRespNVLinkInterfaceCount: cutil.GetPtr(2),
+				nvlinkInterfacesToDelete:         []cdbm.NVLinkInterface{*lastBinding},
+				beforeHandle: func(t *testing.T) {
+					// Retire the matching binding between preflight and the transaction.
+					dbSession.DB.AddQueryHook(&expectedMachineQueryHook{queryPrefix: "BEGIN", armed: true, beforeQuery: func() {
+						_, err := cdbm.NewNVLinkInterfaceDAO(dbSession).Update(ctx, nil, cdbm.NVLinkInterfaceUpdateInput{
+							NVLinkInterfaceID: lastBinding.ID, Status: cutil.GetPtr(cdbm.NVLinkInterfaceStatusDeleting),
+						})
+						require.NoError(t, err)
+					}})
+				},
+			},
+			verifySiteControllerRequest: true,
+		},
+		{
+			name:   "omitting NVLink interfaces preserves VPC-default assignments in the Site config",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData:                      &model.APIInstanceUpdateRequest{},
+				requestJSON:                  `{"ipxeScript":"#!ipxe","description":"updated description"}`,
+				reqInstance:                  defaultInstance.ID.String(),
+				reqOrg:                       tnOrg1,
+				reqUser:                      tnu1,
+				respCode:                     http.StatusOK,
+				retainedNVLinkInterfaces:     defaultBindings,
+				expectedSiteNVLinkInterfaces: existingNVLinkBindings[:2],
+			},
+			verifySiteControllerRequest: true,
+		},
+		{
+			name:   "explicit null NVLink interfaces preserve current assignments",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData:                      &model.APIInstanceUpdateRequest{},
+				requestJSON:                  `{"ipxeScript":"#!ipxe","nvLinkInterfaces":null}`,
+				reqInstance:                  nullInstance.ID.String(),
+				reqOrg:                       tnOrg1,
+				reqUser:                      tnu1,
+				respCode:                     http.StatusOK,
+				retainedNVLinkInterfaces:     []*cdbm.NVLinkInterface{nullBinding},
+				expectedSiteNVLinkInterfaces: existingNVLinkBindings[:1],
+			},
+			verifySiteControllerRequest: true,
+		},
+		{
 			name: "test Instance update API endpoint success when NVLink interfaces unchanged (no-op, multiset order)",
 			fields: fields{
 				dbSession: dbSession,
@@ -8323,11 +9765,12 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 						{NVLinkLogicalPartitionID: nvllp1.ID.String(), DeviceInstance: 1},
 					},
 				},
-				reqInstance:                     inst13.ID.String(),
-				reqOrg:                          tnOrg1,
-				reqUser:                         tnu1,
-				respCode:                        http.StatusOK,
-				nvLinkGpuConfigsVerifyCountOnly: true,
+				reqInstance:                  inst13.ID.String(),
+				reqOrg:                       tnOrg1,
+				reqUser:                      tnu1,
+				respCode:                     http.StatusOK,
+				expectedSiteNVLinkInterfaces: existingNVLinkBindings,
+				retainedNVLinkInterfaces:     []*cdbm.NVLinkInterface{instnvlifc1, instnvlifc2, instnvlifc3, instnvlifc4},
 			},
 			wantErr:                     false,
 			verifySiteControllerRequest: true,
@@ -8351,11 +9794,11 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 						{NVLinkLogicalPartitionID: nvllp1.ID.String(), DeviceInstance: 1},
 					},
 				},
-				reqInstance:                     inst13PendingStale.ID.String(),
-				reqOrg:                          tnOrg1,
-				reqUser:                         tnu1,
-				respCode:                        http.StatusOK,
-				nvLinkGpuConfigsVerifyCountOnly: true,
+				reqInstance:              inst13PendingStale.ID.String(),
+				reqOrg:                   tnOrg1,
+				reqUser:                  tnu1,
+				respCode:                 http.StatusOK,
+				nvlinkInterfacesToDelete: []cdbm.NVLinkInterface{*inst13psNvl1, *inst13psNvl2, *inst13psNvl3, *inst13psNvl4},
 				beforeHandle: func(t *testing.T) {
 					stale := time.Now().UTC().Add(-2 * time.Minute)
 					_, err := dbSession.DB.Exec(
@@ -8388,11 +9831,12 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 						{NVLinkLogicalPartitionID: nvllp1.ID.String(), DeviceInstance: 1},
 					},
 				},
-				reqInstance:                     inst13PendingFresh.ID.String(),
-				reqOrg:                          tnOrg1,
-				reqUser:                         tnu1,
-				respCode:                        http.StatusOK,
-				nvLinkGpuConfigsVerifyCountOnly: true,
+				reqInstance:                  inst13PendingFresh.ID.String(),
+				reqOrg:                       tnOrg1,
+				reqUser:                      tnu1,
+				respCode:                     http.StatusOK,
+				expectedSiteNVLinkInterfaces: existingNVLinkBindings,
+				retainedNVLinkInterfaces:     []*cdbm.NVLinkInterface{inst13pfNvl1, inst13pfNvl2, inst13pfNvl3, inst13pfNvl4},
 				beforeHandle: func(t *testing.T) {
 					// Ensure timestamps are within NVLinkInterfaceStatusSyncGraceWindow but not "just now" only.
 					recent := time.Now().UTC().Add(-45 * time.Second)
@@ -8428,7 +9872,6 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 				reqOrg:                   tnOrg1,
 				reqUser:                  tnu1,
 				respCode:                 http.StatusOK,
-				respNoOfNVLinkInterfaces: cutil.GetPtr(1),
 				nvlinkInterfacesToDelete: []cdbm.NVLinkInterface{*nvlinkErrGraceIfc},
 				beforeHandle: func(t *testing.T) {
 					recent := time.Now().UTC().Add(-45 * time.Second)
@@ -8464,7 +9907,6 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 				reqOrg:                   tnOrg1,
 				reqUser:                  tnu1,
 				respCode:                 http.StatusOK,
-				respNoOfNVLinkInterfaces: cutil.GetPtr(1),
 				nvlinkInterfacesToDelete: []cdbm.NVLinkInterface{*nvlinkErrStaleIfc},
 				beforeHandle: func(t *testing.T) {
 					stale := time.Now().UTC().Add(-2 * time.Minute)
@@ -8481,8 +9923,7 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 			verifyChildSpanner:          true,
 		},
 		{
-			// Reflects handler today: multiset match on all-Deleting NVLink rows is treated as a no-op — no Pending rows and no GpuConfigs (all rows stay Deleting).
-			name: "test Instance update NVLink all-Deleting multiset match no-ops (no Pending GpuConfigs)",
+			name: "test Instance update NVLink requested again while previous bindings are Deleting",
 			fields: fields{
 				dbSession: dbSession,
 				tc:        tc,
@@ -8492,7 +9933,7 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 			args: args{
 				reqData: &model.APIInstanceUpdateRequest{
 					IpxeScript: os2.IpxeScript,
-					// Same four bindings as DB (nvllp1: 0,1 and nvllp2: 2,3); order shuffled. All rows Deleting → handler no-ops NVLink subset.
+					// Request all four retired assignments again in a different order.
 					NVLinkInterfaces: []model.APINVLinkInterfaceCreateOrUpdateRequest{
 						{NVLinkLogicalPartitionID: nvllp2.ID.String(), DeviceInstance: 3},
 						{NVLinkLogicalPartitionID: nvllp1.ID.String(), DeviceInstance: 0},
@@ -8500,32 +9941,18 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 						{NVLinkLogicalPartitionID: nvllp1.ID.String(), DeviceInstance: 1},
 					},
 				},
-				reqInstance:                    instFourDeletingNVLink.ID.String(),
-				reqOrg:                         tnOrg1,
-				reqUser:                        tnu1,
-				respCode:                       http.StatusOK,
-				respNoOfNVLinkInterfaces:       cutil.GetPtr(4),
-				nvLinkSkipPendingDBAssertions:  true,
-				expectSiteNVLinkGpuConfigCount: cutil.GetPtr(0),
-				nvlinkInterfacesToDelete: []cdbm.NVLinkInterface{
-					*inst4DelNvl1, *inst4DelNvl2, *inst4DelNvl3, *inst4DelNvl4,
-				},
-				beforeHandle: func(t *testing.T) {
-					recent := time.Now().UTC().Add(-45 * time.Second)
-					_, err := dbSession.DB.Exec(
-						"UPDATE nvlink_interface SET updated = ? WHERE instance_id = ?",
-						recent,
-						instFourDeletingNVLink.ID,
-					)
-					require.NoError(t, err)
-				},
+				reqInstance:                      instFourDeletingNVLink.ID.String(),
+				reqOrg:                           tnOrg1,
+				reqUser:                          tnu1,
+				respCode:                         http.StatusOK,
+				nvlinkInterfacesToDelete:         []cdbm.NVLinkInterface{*inst4DelNvl1, *inst4DelNvl2, *inst4DelNvl3, *inst4DelNvl4},
+				expectedRespNVLinkInterfaceCount: cutil.GetPtr(8),
 			},
 			wantErr:                     false,
 			verifySiteControllerRequest: true,
 			verifyChildSpanner:          true,
 		},
 		{
-			// Reflects handler today: request keys matching Ready rows no-op NVLink churn; unchanged Ready rows remain and Site Controller still receives all active GpuConfigs from DB order.
 			name: "test Instance update API endpoint success when Instance has four NVLink interfaces and update requests two (nvllp1 devices 0 and 1)",
 			fields: fields{
 				dbSession: dbSession,
@@ -8547,21 +9974,20 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 						},
 					},
 				},
-				reqInstance:                     instSubsetFourToTwoA.ID.String(),
-				reqOrg:                          tnOrg1,
-				reqUser:                         tnu1,
-				respCode:                        http.StatusOK,
-				respNoOfNVLinkInterfaces:        cutil.GetPtr(2),
-				expectSiteNVLinkGpuConfigCount:  cutil.GetPtr(4),
-				nvLinkGpuConfigsVerifyCountOnly: true,
+				reqInstance:                      instSubsetFourToTwoA.ID.String(),
+				reqOrg:                           tnOrg1,
+				reqUser:                          tnu1,
+				respCode:                         http.StatusOK,
+				expectedRespNVLinkInterfaceCount: cutil.GetPtr(4),
+				retainedNVLinkInterfaces:         []*cdbm.NVLinkInterface{instSubsetANvl1, instSubsetANvl2},
+				nvlinkInterfacesToDelete:         []cdbm.NVLinkInterface{*instSubsetANvl3, *instSubsetANvl4},
 			},
 			wantErr:                     false,
 			verifySiteControllerRequest: true,
 			verifyChildSpanner:          true,
 		},
 		{
-			// Reflects handler today — same multiset no-op semantics as nvllp1 subset case above.
-			name: "test Instance update API endpoint success when Instance has four NVLink interfaces and update requests two (nvllp2 devices 2 and 3)",
+			name: "retain one GPU and reassign another after a full page of retired NVLink bindings",
 			fields: fields{
 				dbSession: dbSession,
 				tc:        tc,
@@ -8577,18 +10003,18 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 							DeviceInstance:           2,
 						},
 						{
-							NVLinkLogicalPartitionID: nvllp2.ID.String(),
+							NVLinkLogicalPartitionID: nvllp1.ID.String(),
 							DeviceInstance:           3,
 						},
 					},
 				},
-				reqInstance:                     instSubsetFourToTwoB.ID.String(),
-				reqOrg:                          tnOrg1,
-				reqUser:                         tnu1,
-				respCode:                        http.StatusOK,
-				respNoOfNVLinkInterfaces:        cutil.GetPtr(2),
-				expectSiteNVLinkGpuConfigCount:  cutil.GetPtr(4),
-				nvLinkGpuConfigsVerifyCountOnly: true,
+				reqInstance: instSubsetFourToTwoB.ID.String(),
+				reqOrg:      tnOrg1,
+				reqUser:     tnu1,
+				respCode:    http.StatusOK,
+
+				retainedNVLinkInterfaces: []*cdbm.NVLinkInterface{instSubsetBNvl3},
+				nvlinkInterfacesToDelete: []cdbm.NVLinkInterface{*instSubsetBNvl1, *instSubsetBNvl2, *instSubsetBNvl4},
 			},
 			wantErr:                     false,
 			verifySiteControllerRequest: true,
@@ -8624,11 +10050,10 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 						},
 					},
 				},
-				reqInstance:              inst13.ID.String(),
-				reqOrg:                   tnOrg1,
-				reqUser:                  tnu1,
-				respCode:                 http.StatusOK,
-				respNoOfNVLinkInterfaces: cutil.GetPtr(4),
+				reqInstance: inst13.ID.String(),
+				reqOrg:      tnOrg1,
+				reqUser:     tnu1,
+				respCode:    http.StatusOK,
 				nvlinkInterfacesToDelete: []cdbm.NVLinkInterface{
 					*instnvlifc1,
 					*instnvlifc2,
@@ -8653,21 +10078,46 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 					IpxeScript:       os2.IpxeScript,
 					NVLinkInterfaces: []model.APINVLinkInterfaceCreateOrUpdateRequest{},
 				},
-				reqInstance:              inst13.ID.String(),
-				reqOrg:                   tnOrg1,
-				reqUser:                  tnu1,
-				respCode:                 http.StatusOK,
-				respNoOfNVLinkInterfaces: cutil.GetPtr(4),
-				nvlinkInterfacesToDelete: []cdbm.NVLinkInterface{
-					*instnvlifc1,
-					*instnvlifc2,
-					*instnvlifc3,
-					*instnvlifc4,
+				reqInstance:                      instClearNVLink.ID.String(),
+				reqOrg:                           tnOrg1,
+				reqUser:                          tnu1,
+				respCode:                         http.StatusOK,
+				expectedRespNVLinkInterfaceCount: cutil.GetPtr(3),
+				nvlinkInterfacesToDelete:         []cdbm.NVLinkInterface{*clearNVLink0, *clearNVLink1},
+				afterHandle: func(t *testing.T) {
+					row, err := cdbm.NewNVLinkInterfaceDAO(dbSession).GetByID(ctx, nil, clearRetired.ID, nil)
+					require.NoError(t, err)
+					assert.Equal(t, cdbm.NVLinkInterfaceStatusDeleting, row.Status)
+					assert.True(t, row.Updated.Equal(clearRetired.Updated))
 				},
 			},
 			wantErr:                     false,
 			verifySiteControllerRequest: true,
 			verifyChildSpanner:          true,
+		},
+		{
+			name:   "reassign a cleared GPU to another NVLink partition",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData: &model.APIInstanceUpdateRequest{
+					IpxeScript: os2.IpxeScript,
+					NVLinkInterfaces: []model.APINVLinkInterfaceCreateOrUpdateRequest{
+						{NVLinkLogicalPartitionID: nvllp2.ID.String(), DeviceInstance: 0},
+					},
+				},
+				reqInstance:                      instClearedNVLink.ID.String(),
+				reqOrg:                           tnOrg1,
+				reqUser:                          tnu1,
+				respCode:                         http.StatusOK,
+				expectedRespNVLinkInterfaceCount: cutil.GetPtr(2),
+				nvlinkInterfacesToDelete:         []cdbm.NVLinkInterface{*clearedNVLink},
+				afterHandle: func(t *testing.T) {
+					row, err := cdbm.NewNVLinkInterfaceDAO(dbSession).GetByID(ctx, nil, clearedNVLink.ID, nil)
+					require.NoError(t, err)
+					assert.True(t, row.Updated.Equal(clearedNVLink.Updated))
+				},
+			},
+			verifySiteControllerRequest: true,
 		},
 		{
 			name: "test Instance update API endpoint failure, Instance is missing on site",
@@ -8787,7 +10237,7 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 			verifySiteControllerRequest: true,
 		},
 		{
-			name:   "NVLink reissue preserves already deleting interface timestamp",
+			name:   "NVLink reissue preserves an already Deleting interface timestamp",
 			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
 			args: args{
 				reqData: &model.APIInstanceUpdateRequest{
@@ -8796,11 +10246,12 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 						NVLinkLogicalPartitionID: nvllp1.ID.String(), DeviceInstance: retiringNVLink.DeviceInstance,
 					}},
 				},
-				reqInstance:              instRetiringNVLink.ID.String(),
-				reqOrg:                   tnOrg1,
-				reqUser:                  tnu1,
-				respCode:                 http.StatusOK,
-				nvlinkInterfacesToDelete: []cdbm.NVLinkInterface{*retiringNVLink, *activeNVLink},
+				reqInstance:                      instRetiringNVLink.ID.String(),
+				reqOrg:                           tnOrg1,
+				reqUser:                          tnu1,
+				respCode:                         http.StatusOK,
+				nvlinkInterfacesToDelete:         []cdbm.NVLinkInterface{*activeNVLink, *retiringNVLink},
+				expectedRespNVLinkInterfaceCount: cutil.GetPtr(3),
 				beforeHandle: func(t *testing.T) {
 					_, err := dbSession.DB.Exec("UPDATE nvlink_interface SET updated = ? WHERE instance_id = ?", retiringUpdated, instRetiringNVLink.ID)
 					require.NoError(t, err)
@@ -8809,7 +10260,7 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 					dao := cdbm.NewNVLinkInterfaceDAO(dbSession)
 					retiring, err := dao.GetByID(ctx, nil, retiringNVLink.ID, nil)
 					require.NoError(t, err)
-					assert.True(t, retiring.Updated.Equal(retiringUpdated), "reissue must not refresh the deleting row")
+					assert.True(t, retiring.Updated.Equal(retiringUpdated), "reissue must preserve the original retirement time")
 					active, err := dao.GetByID(ctx, nil, activeNVLink.ID, nil)
 					require.NoError(t, err)
 					assert.True(t, active.Updated.After(retiringUpdated), "new deletion must update the active row")
@@ -8817,9 +10268,115 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 			},
 			verifySiteControllerRequest: true,
 		},
+		{
+			name:                        "rapid partition reassignment and rename send only the replacement GPU binding",
+			fields:                      fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args:                        moveToP2,
+			followUp:                    []args{returnToP1, rename},
+			verifySiteControllerRequest: true,
+		},
+		// Accepted reattachment must survive an unrelated PATCH before inventory refreshes status.
+		{
+			name:   "reattachment remains configured on a subsequent metadata PATCH",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData: &model.APIInstanceUpdateRequest{IpxeScript: os2.IpxeScript, DpuExtensionServiceDeployments: []model.APIDpuExtensionServiceDeploymentRequest{{
+					DpuExtensionServiceID: des1.ID.String(), Version: "1.0.0",
+					ServiceVpcIDs: []string{}, // Reuse the cached selection when Core accepts reattachment after cleanup.
+				}}},
+				reqInstance: inst16.ID.String(), cleanInstanceToStatus: inst16.Status,
+				reqOrg: tnOrg1, reqUser: tnu1, respCode: http.StatusOK,
+				expectedDesdIDs: []string{desd16.ID.String()},
+				beforeHandle: func(t *testing.T) {
+					// Reattachment reuses foreign VPCs, so restore the grant before authorizing cached IDs.
+					enableCrossTenantInterfaceCreation(t)
+					// Retain a terminating cache row, as can remain after Core finishes cleanup.
+					_, err := cdbm.NewDpuExtensionServiceDeploymentDAO(dbSession).Update(ctx, nil, cdbm.DpuExtensionServiceDeploymentUpdateInput{
+						DpuExtensionServiceDeploymentID: desd16.ID, Status: cutil.GetPtr(cdbm.DpuExtensionServiceDeploymentStatusTerminating),
+					})
+					require.NoError(t, err)
+				},
+				afterHandle: func(t *testing.T) {
+					// Reload accepted intent; the next PATCH must not rely on inventory changing this status.
+					persisted, err := cdbm.NewDpuExtensionServiceDeploymentDAO(dbSession).GetByID(ctx, nil, desd16.ID, nil)
+					require.NoError(t, err)
+					assert.Equal(t, cdbm.DpuExtensionServiceDeploymentStatusPending, persisted.Status)
+				},
+			},
+			followUp: []args{{
+				reqData:     &model.APIInstanceUpdateRequest{Name: cutil.GetPtr("renamed after reattachment")},
+				requestJSON: `{"name":"renamed after reattachment"}`,
+				reqInstance: inst16.ID.String(), cleanInstanceToStatus: inst16.Status,
+				reqOrg: tnOrg1, reqUser: tnu1, respCode: http.StatusOK,
+				expectedDesdIDs: []string{desd16.ID.String()},
+			}},
+			verifySiteControllerRequest: true,
+		},
+		{
+			name:   "reboot response includes all child collections and nested summaries",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData: &model.APIInstanceUpdateRequest{
+					TriggerReboot:        cutil.GetPtr(true),
+					RebootWithCustomIpxe: cutil.GetPtr(true),
+				},
+				reqInstance:           instRebootAllChildren.ID.String(),
+				cleanInstanceToStatus: instRebootAllChildren.Status,
+				reqOrg:                tnOrg1,
+				reqUser:               tnu1,
+				respCode:              http.StatusOK,
+				checkResponse: func(t *testing.T, rst *model.APIInstance) {
+					require.Len(t, rst.Interfaces, 1)
+					assert.Equal(t, rebootEthIfc.ID.String(), rst.Interfaces[0].ID)
+					require.NotNil(t, rst.Interfaces[0].Subnet)
+					assert.Equal(t, subnet1.ID.String(), rst.Interfaces[0].Subnet.ID)
+
+					require.Len(t, rst.InfiniBandInterfaces, 1)
+					assert.Equal(t, rebootIBIfc.ID.String(), rst.InfiniBandInterfaces[0].ID)
+					require.NotNil(t, rst.InfiniBandInterfaces[0].InfiniBandPartition)
+					assert.Equal(t, ibp1.ID.String(), rst.InfiniBandInterfaces[0].InfiniBandPartition.ID)
+
+					require.Len(t, rst.SpectrumXAttachments, 1)
+					assert.Equal(t, rebootSxA.ID.String(), rst.SpectrumXAttachments[0].ID)
+					require.NotNil(t, rst.SpectrumXAttachments[0].SpectrumXPartition)
+					assert.Equal(t, sxp1.ID.String(), rst.SpectrumXAttachments[0].SpectrumXPartition.ID)
+
+					require.Len(t, rst.NVLinkInterfaces, 1)
+					assert.Equal(t, rebootNvlIfc.ID.String(), rst.NVLinkInterfaces[0].ID)
+
+					require.Len(t, rst.DpuExtensionServiceDeployments, 1)
+					assert.Equal(t, rebootDesd.ID.String(), rst.DpuExtensionServiceDeployments[0].ID)
+					require.NotNil(t, rst.DpuExtensionServiceDeployments[0].DpuExtensionService)
+					assert.Equal(t, des1.ID.String(), rst.DpuExtensionServiceDeployments[0].DpuExtensionService.ID)
+
+					require.Len(t, rst.SSHKeyGroups, 1)
+					assert.Equal(t, skg1.ID.String(), rst.SSHKeyGroups[0].ID)
+				},
+			},
+		},
+		{
+			name:   "omitted interfaces preserves Ready Ethernet Interface after a full page of Deleting entries",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData: &model.APIInstanceUpdateRequest{
+					Name: cutil.GetPtr("test-instance-eth-page-boundary-renamed"),
+				},
+				reqInstance: instEthPageBoundary.ID.String(),
+				reqOrg:      tnOrg1,
+				reqUser:     tnu1,
+				respCode:    http.StatusOK,
+				checkResponse: func(t *testing.T, rst *model.APIInstance) {
+					require.Len(t, rst.Interfaces, cdbp.DefaultLimit+1)
+					assert.Equal(t, readyEthIfcAfterPage.ID.String(), rst.Interfaces[cdbp.DefaultLimit].ID)
+					assert.Equal(t, cdbm.InterfaceStatusReady, rst.Interfaces[cdbp.DefaultLimit].Status)
+				},
+			},
+			verifySiteControllerRequest: true,
+		},
 	}
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
+		runPatch := func(t *testing.T) {
+			t.Helper()
 			uih := UpdateInstanceHandler{
 				dbSession: tt.fields.dbSession,
 				tc:        tt.fields.tc,
@@ -8828,9 +10385,12 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 			}
 
 			jsonData, _ := json.Marshal(tt.args.reqData)
+			if tt.args.requestJSON != "" {
+				jsonData = []byte(tt.args.requestJSON)
+			}
 
 			// Setup echo server/context
-			req := httptest.NewRequest(http.MethodPatch, "/", strings.NewReader(string(jsonData)))
+			req := httptest.NewRequest(http.MethodPatch, "/", bytes.NewReader(jsonData))
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 
@@ -8852,7 +10412,7 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 			var beforeSpectrumXSSHAssociations []cdbm.SSHKeyGroupInstanceAssociation
 			if len(tt.args.reqData.SpectrumXAttachments) > 0 && (tt.args.respCode == http.StatusOK || tt.args.expectSpectrumXUnchanged) {
 				var readErr error
-				beforeSpectrumXInstance, readErr = cdbm.NewInstanceDAO(dbSession).GetByID(ctx, nil, uuid.MustParse(tt.args.reqInstance), nil)
+				beforeSpectrumXInstance, readErr = cdbm.NewInstanceDAO(dbSession).GetByID(ctx, nil, uuid.MustParse(tt.args.reqInstance), nil, false)
 				require.NoError(t, readErr)
 				require.NotNil(t, beforeSpectrumXInstance.MachineID)
 				id := *beforeSpectrumXInstance.MachineID
@@ -8876,6 +10436,25 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 				require.NotEmpty(t, beforeSpectrumXSSHAssociations)
 			}
 
+			var previousUpdated time.Time
+			var siteClient *tmocks.Client
+			var firstSiteCall int
+			if tt.args.respCode == http.StatusOK {
+				predecessor := beforeSpectrumXInstance
+				if predecessor == nil {
+					var getErr error
+					predecessor, getErr = cdbm.NewInstanceDAO(dbSession).GetByID(ctx, nil, uuid.MustParse(tt.args.reqInstance), nil, false)
+					require.NoError(t, getErr)
+				}
+				previousUpdated = predecessor.Updated
+				if tt.verifySiteControllerRequest {
+					client, err := tt.fields.scp.GetClientByID(predecessor.SiteID)
+					require.NoError(t, err)
+					siteClient = client.(*tmocks.Client)
+					// Earlier PATCHes may have sent updates for the same instance.
+					firstSiteCall = len(siteClient.Calls)
+				}
+			}
 			if err := uih.Handle(ec); (err != nil) != tt.wantErr {
 				t.Errorf("UpdateInstanceHandler.Handle() error = %v, wantErr %v", err, tt.wantErr)
 			}
@@ -8885,7 +10464,7 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 				}
 				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
 				assert.Equal(t, "nico", response.Source)
-				after, readErr := cdbm.NewInstanceDAO(dbSession).GetByID(ctx, nil, beforeSpectrumXInstance.ID, nil)
+				after, readErr := cdbm.NewInstanceDAO(dbSession).GetByID(ctx, nil, beforeSpectrumXInstance.ID, nil, false)
 				require.NoError(t, readErr)
 				assert.Equal(t, beforeSpectrumXInstance, after)
 				page := cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}
@@ -8908,6 +10487,9 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 			if tt.args.respMessage != nil {
 				assert.Contains(t, rec.Body.String(), *tt.args.respMessage)
 			}
+			if tt.args.afterHandle != nil {
+				tt.args.afterHandle(t)
+			}
 			if tt.args.respCode != http.StatusOK {
 				return
 			}
@@ -8919,12 +10501,29 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 				t.Fatal(serr)
 			}
 
-			if tt.args.expectedRespNVLinkInterfaceCount != nil {
-				require.Len(t, rst.NVLinkInterfaces, *tt.args.expectedRespNVLinkInterfaceCount)
+			seenIfcIDs := make(map[string]struct{}, len(rst.Interfaces))
+			for _, apiIfc := range rst.Interfaces {
+				_, dup := seenIfcIDs[apiIfc.ID]
+				assert.False(t, dup, "duplicate Interface %s in PATCH response", apiIfc.ID)
+				seenIfcIDs[apiIfc.ID] = struct{}{}
+			}
+			for _, apiIb := range rst.InfiniBandInterfaces {
+				require.NotNil(t, apiIb.InfiniBandPartition, "missing InfiniBandPartition summary on %s in PATCH response", apiIb.ID)
+				assert.Equal(t, apiIb.InfiniBandPartitonID, apiIb.InfiniBandPartition.ID)
+			}
+			for _, apiSxA := range rst.SpectrumXAttachments {
+				require.NotNil(t, apiSxA.SpectrumXPartition, "missing SpectrumXPartition summary on %s in PATCH response", apiSxA.ID)
+				assert.Equal(t, apiSxA.SpectrumXPartitionID, apiSxA.SpectrumXPartition.ID)
+			}
+			for _, apiDesd := range rst.DpuExtensionServiceDeployments {
+				require.NotNil(t, apiDesd.DpuExtensionService, "missing DpuExtensionService summary on %s in PATCH response", apiDesd.ID)
+			}
+			if tt.args.checkResponse != nil {
+				tt.args.checkResponse(t, rst)
 			}
 
-			if tt.args.afterHandle != nil {
-				tt.args.afterHandle(t)
+			if tt.args.expectedRespNVLinkInterfaceCount != nil {
+				require.Len(t, rst.NVLinkInterfaces, *tt.args.expectedRespNVLinkInterfaceCount)
 			}
 
 			if tt.args.reqData.Name != nil {
@@ -9007,7 +10606,7 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 				}
 			}
 
-			reqIns, _ := insDAO.GetByID(ec.Request().Context(), nil, uuid.MustParse(tt.args.reqInstance), nil)
+			reqIns, _ := insDAO.GetByID(ec.Request().Context(), nil, uuid.MustParse(tt.args.reqInstance), nil, false)
 
 			if len(tt.expectedControllerVpcIDs) > 0 && len(tt.args.reqData.Interfaces) > 0 {
 				require.Len(t, rst.Interfaces, len(tt.args.reqData.Interfaces))
@@ -9030,7 +10629,7 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 			}
 
 			if tt.expectedInterfaceVpcID != nil {
-				require.NotEmpty(t, rst.Interfaces)
+				require.Len(t, rst.Interfaces, 1)
 				responseIfc := rst.Interfaces[0]
 				require.NotNil(t, responseIfc.VpcID)
 				assert.Equal(t, tt.expectedInterfaceVpcID.String(), *responseIfc.VpcID)
@@ -9054,9 +10653,6 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 					assert.Equal(t, *tt.expectedResolvedVpcPrefixID, *persistedIfcs[0].VpcPrefixID)
 				}
 			}
-
-			ttsc, _ := tt.fields.scp.GetClientByID(reqIns.SiteID)
-			ttscm := ttsc.(*tmocks.Client)
 
 			if len(tt.args.ethInterfacesToDelete) > 0 && len(tt.args.reqData.Interfaces) > 0 {
 				// Make sure the Interfaces are deleting
@@ -9213,7 +10809,9 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 				assert.Equal(t, *tt.args.expectedPropagationStatus, rst.NetworkSecurityGroupPropagationDetails.Status)
 			}
 
-			if len(tt.args.ibInterfaceToDelete) > 0 && len(tt.args.reqData.InfiniBandInterfaces) > 0 {
+			// An explicit InfiniBandInterfaces list (including empty []) triggers replacement logic.
+			// Check Deleting status for interfaces that should be removed.
+			if len(tt.args.ibInterfaceToDelete) > 0 && tt.args.reqData.InfiniBandInterfaces != nil {
 				// Make sure the InfiniBand Interfaces are deleting
 				ibiDAO := cdbm.NewInfiniBandInterfaceDAO(tt.fields.dbSession)
 				for _, ibifc := range tt.args.ibInterfaceToDelete {
@@ -9230,18 +10828,27 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 					}
 				}
 
-				// Make sure the InfiniBand Interfaces are pending
+				// Make sure the InfiniBand Interfaces are pending (for non-empty request lists)
 				// It should be in order of the request received
 				// Get all InfiniBand Interfaces for the Instance in creation and assert they are in order and status is pending
+				// When subset removal occurs, only new interfaces create Pending rows; retained Ready interfaces don't.
 				ibifcs, _, _ := ibiDAO.GetAll(ec.Request().Context(), nil,
 					cdbm.InfiniBandInterfaceFilterInput{InstanceIDs: []uuid.UUID{reqIns.ID},
 						Statuses: []string{cdbm.InfiniBandInterfaceStatusPending}},
 					cdbp.PageInput{OrderBy: &cdbp.OrderBy{Field: cdbm.InfiniBandInterfaceOrderByCreated, Order: cdbp.OrderAscending}},
 					[]string{cdbm.InfiniBandPartitionRelationName})
-				assert.Equal(t, len(ibifcs), len(tt.args.reqData.InfiniBandInterfaces))
-				for i := range ibifcs {
-					assert.Equal(t, tt.args.reqData.InfiniBandInterfaces[i].InfiniBandPartitionID, ibifcs[i].InfiniBandPartitionID.String())
-					assert.Equal(t, cdbm.InfiniBandInterfaceStatusPending, ibifcs[i].Status)
+				expectedPending := len(tt.args.reqData.InfiniBandInterfaces) - len(tt.args.expectInfiniBandInterfacesRemainReady)
+				require.Len(t, ibifcs, expectedPending)
+				// When there are no retained interfaces, assert pending rows match requested partition IDs in order
+				if len(tt.args.expectInfiniBandInterfacesRemainReady) == 0 {
+					for i := range ibifcs {
+						assert.Equal(t, tt.args.reqData.InfiniBandInterfaces[i].InfiniBandPartitionID, ibifcs[i].InfiniBandPartitionID.String())
+						assert.Equal(t, cdbm.InfiniBandInterfaceStatusPending, ibifcs[i].Status)
+					}
+				} else {
+					for i := range ibifcs {
+						assert.Equal(t, cdbm.InfiniBandInterfaceStatusPending, ibifcs[i].Status)
+					}
 				}
 			}
 
@@ -9274,35 +10881,51 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 				}
 			}
 
-			if len(tt.args.nvlinkInterfacesToDelete) > 0 && tt.args.reqData.NVLinkInterfaces != nil {
-				// Make sure the NVLink Interfaces are deleting
-				nvlIfcDAO := cdbm.NewNVLinkInterfaceDAO(tt.fields.dbSession)
-				for _, nvlifc := range tt.args.nvlinkInterfacesToDelete {
-					got, _ := nvlIfcDAO.GetByID(ec.Request().Context(), nil, nvlifc.ID, nil)
-					assert.Equal(t, cdbm.NVLinkInterfaceStatusDeleting, got.Status)
+			expectedNVLink := tt.args.reqData.NVLinkInterfaces
+			if tt.args.expectedSiteNVLinkInterfaces != nil {
+				expectedNVLink = tt.args.expectedSiteNVLinkInterfaces
+			}
+			if expectedNVLink != nil {
+				dao := cdbm.NewNVLinkInterfaceDAO(dbSession)
+				rows, _, err := dao.GetAll(ctx, nil, cdbm.NVLinkInterfaceFilterInput{InstanceIDs: []uuid.UUID{reqIns.ID}}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
+				require.NoError(t, err)
+				retained := make(map[uuid.UUID]string)
+				for _, row := range tt.args.retainedNVLinkInterfaces {
+					retained[row.ID] = row.Status
 				}
-
-				if len(tt.args.reqData.NVLinkInterfaces) > 0 && !tt.args.nvLinkSkipPendingDBAssertions {
-					// Make sure the NVLink Interfaces are pending
-					// It should be in order of the request received
-					nvlifcs, _, _ := nvlIfcDAO.GetAll(ec.Request().Context(), nil,
-						cdbm.NVLinkInterfaceFilterInput{InstanceIDs: []uuid.UUID{reqIns.ID},
-							Statuses: []string{cdbm.NVLinkInterfaceStatusPending}},
-						cdbp.PageInput{OrderBy: &cdbp.OrderBy{Field: cdbm.NVLinkInterfaceOrderByCreated, Order: cdbp.OrderAscending}},
-						[]string{cdbm.NVLinkLogicalPartitionRelationName})
-					require.Equal(t, len(tt.args.reqData.NVLinkInterfaces), len(nvlifcs))
-					for i := range nvlifcs {
-						assert.Equal(t, tt.args.reqData.NVLinkInterfaces[i].NVLinkLogicalPartitionID, nvlifcs[i].NVLinkLogicalPartitionID.String())
-						assert.Equal(t, cdbm.NVLinkInterfaceStatusPending, nvlifcs[i].Status)
+				require.Len(t, rst.NVLinkInterfaces, len(rows))
+				responseRows := make(map[string]model.APINVLinkInterface, len(rows))
+				for _, row := range rst.NVLinkInterfaces {
+					responseRows[row.ID] = row
+				}
+				byID := make(map[uuid.UUID]string)
+				var active []model.APINVLinkInterfaceCreateOrUpdateRequest
+				for _, row := range rows {
+					byID[row.ID] = row.Status
+					response, ok := responseRows[row.ID.String()]
+					require.True(t, ok, "missing NVLink interface %s in PATCH response", row.ID)
+					assert.Equal(t, row.Status, response.Status)
+					assert.True(t, row.Updated.Equal(response.Updated), "NVLink interface %s: database updated %v, response updated %v", row.ID, row.Updated, response.Updated)
+					if row.Status != cdbm.NVLinkInterfaceStatusDeleting {
+						active = append(active, model.APINVLinkInterfaceCreateOrUpdateRequest{NVLinkLogicalPartitionID: row.NVLinkLogicalPartitionID.String(), DeviceInstance: row.DeviceInstance})
+						_, reused := retained[row.ID]
+						if !reused {
+							assert.Equal(t, cdbm.NVLinkInterfaceStatusPending, row.Status)
+						}
 					}
+				}
+				assert.ElementsMatch(t, expectedNVLink, active)
+				for id, status := range retained {
+					assert.Equal(t, status, byID[id])
+				}
+				for _, row := range tt.args.nvlinkInterfacesToDelete {
+					assert.Equal(t, cdbm.NVLinkInterfaceStatusDeleting, byID[row.ID])
 				}
 			}
 
 			if tt.verifySiteControllerRequest {
-				// Collect the last matching ExecuteWorkflow call for this instance
-				// (multiple tests may trigger calls for the same instance; verify only against the current test's call)
 				var siteReq *corev1.InstanceConfigUpdateRequest
-				for _, call := range ttscm.Calls {
+				for _, call := range siteClient.Calls[firstSiteCall:] {
 					if call.Method == "ExecuteWorkflow" && call.Arguments[2] == "UpdateInstance" {
 						req := call.Arguments[3].(*corev1.InstanceConfigUpdateRequest)
 						if req.InstanceId.Value == tt.args.reqInstance {
@@ -9312,6 +10935,9 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 				}
 				require.NotNil(t, siteReq, "expected UpdateInstance workflow request for Instance %s", tt.args.reqInstance)
 				if siteReq != nil {
+					if tt.args.checkSiteOs != nil {
+						tt.args.checkSiteOs(t, siteReq.Config.Os)
+					}
 					if tt.args.expectedSitePowerProfile != nil {
 						require.NotNil(t, siteReq.Config.PowerProfile)
 						assert.Equal(t, *tt.args.expectedSitePowerProfile, *siteReq.Config.PowerProfile)
@@ -9400,30 +11026,36 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 						}
 					}
 
-					// Verify the InfiniBand Interfaces are in the Site Controller request
-					if len(tt.args.reqData.InfiniBandInterfaces) > 0 {
+					// Verify the InfiniBand Interfaces are in the Site Controller request.
+					// An explicit list (including empty []) replaces the config; nil omits the field and preserves existing.
+					if tt.args.reqData.InfiniBandInterfaces != nil {
 						assert.Equal(t, len(siteReq.Config.Infiniband.IbInterfaces), len(tt.args.reqData.InfiniBandInterfaces))
 
-						// Make sure order to should be same as the request received
+						// Make sure order is the same as the request received
 						for i := range siteReq.Config.Infiniband.IbInterfaces {
 							assert.Equal(t, siteReq.Config.Infiniband.IbInterfaces[i].IbPartitionId.Value, tt.args.reqData.InfiniBandInterfaces[i].InfiniBandPartitionID)
 						}
+					} else if len(tt.args.expectInfiniBandInterfacesRemainReady) > 0 {
+						// Field omitted but preserved READY interfaces should still be sent to Core
+						require.NotNil(t, siteReq.Config.Infiniband)
+						require.NotNil(t, siteReq.Config.Infiniband.IbInterfaces)
+						assert.Equal(t, len(tt.args.expectInfiniBandInterfacesRemainReady), len(siteReq.Config.Infiniband.IbInterfaces))
+						ibiDAO := cdbm.NewInfiniBandInterfaceDAO(tt.fields.dbSession)
+						for i := range siteReq.Config.Infiniband.IbInterfaces {
+							// Fetch the expected interface by ID and compare its partition ID
+							expectedIfaceID := tt.args.expectInfiniBandInterfacesRemainReady[i]
+							expectedIface, err := ibiDAO.GetByID(ec.Request().Context(), nil, expectedIfaceID, nil)
+							require.NoError(t, err)
+							assert.Equal(t, expectedIface.InfiniBandPartitionID.String(), siteReq.Config.Infiniband.IbInterfaces[i].IbPartitionId.Value)
+						}
 					}
 
-					// Verify the NVLink Interfaces are in the Site Controller request
-					if len(tt.args.reqData.NVLinkInterfaces) > 0 {
-						expNVL := len(tt.args.reqData.NVLinkInterfaces)
-						if tt.args.expectSiteNVLinkGpuConfigCount != nil {
-							expNVL = *tt.args.expectSiteNVLinkGpuConfigCount
-						}
-						assert.Equal(t, expNVL, len(siteReq.Config.Nvlink.GpuConfigs))
-
-						if !tt.args.nvLinkGpuConfigsVerifyCountOnly {
-							// Make sure order to should be same as the request received
-							for i := range siteReq.Config.Nvlink.GpuConfigs {
-								assert.Equal(t, siteReq.Config.Nvlink.GpuConfigs[i].LogicalPartitionId.Value, tt.args.reqData.NVLinkInterfaces[i].NVLinkLogicalPartitionID)
-								assert.Equal(t, siteReq.Config.Nvlink.GpuConfigs[i].DeviceInstance, uint32(tt.args.reqData.NVLinkInterfaces[i].DeviceInstance))
-							}
+					if expectedNVLink != nil {
+						require.NotNil(t, siteReq.Config.Nvlink)
+						require.Len(t, siteReq.Config.Nvlink.GpuConfigs, len(expectedNVLink))
+						for i, gpu := range siteReq.Config.Nvlink.GpuConfigs {
+							assert.Equal(t, expectedNVLink[i].NVLinkLogicalPartitionID, gpu.GetLogicalPartitionId().GetValue())
+							assert.Equal(t, uint32(expectedNVLink[i].DeviceInstance), gpu.GetDeviceInstance())
 						}
 					}
 
@@ -9476,8 +11108,14 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 						for _, reqSxA := range tt.args.reqData.SpectrumXAttachments {
 							matched := 0
 							for _, apiSxA := range rst.SpectrumXAttachments {
+								// Retiring rows stay in the response as Deleting, as they do for
+								// InfiniBand Interfaces, and can share the requested identity.
+								if apiSxA.Status == cdbm.SpectrumXAttachmentStatusDeleting {
+									continue
+								}
 								if apiSxA.SpectrumXPartitionID != reqSxA.SpectrumXPartitionID ||
 									apiSxA.Device != reqSxA.Device ||
+									apiSxA.DeviceInstance != *reqSxA.DeviceInstance ||
 									apiSxA.AttachmentType != reqSxA.AttachmentType {
 									continue
 								}
@@ -9487,6 +11125,12 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 							}
 							assert.Equal(t, 1, matched, "the response must carry the requested SpectrumX Attachment back exactly once")
 						}
+					}
+
+					assertInstanceServiceVpcs(t, dbSession, tt.args.reqData.DpuExtensionServiceDeployments, rst, siteReq.Config)
+					// Omitted deployments must retain the known selection in Core, the response, and storage.
+					if tt.args.reqInstance == inst16.ID.String() {
+						assertInstanceServiceVpcs(t, dbSession, []model.APIDpuExtensionServiceDeploymentRequest{{DpuExtensionServiceID: des1.ID.String(), Version: "1.0.0", ServiceVpcIDs: []string{foreignServiceVpc.ID.String()}}}, rst, siteReq.Config)
 					}
 
 					// Verify the DPU Extension Service Deployments are in the Site Controller request
@@ -9520,7 +11164,7 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 			}
 
 			assert.NotNil(t, rst.SerialConsoleURL)
-			assert.NotEqual(t, rst.Updated.String(), inst1.Updated.String())
+			assert.False(t, rst.Updated.Equal(previousUpdated), "updated timestamp did not change: previous=%v actual=%v", previousUpdated, rst.Updated)
 
 			// Verify Instance status is configuring if any of the interfaces are being updated
 			if tt.args.reqData.NVLinkInterfaces != nil || tt.args.reqData.Interfaces != nil || tt.args.reqData.InfiniBandInterfaces != nil ||
@@ -9536,11 +11180,18 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 			if tt.args.cleanInstanceToStatus != "" && uuid.MustParse(tt.args.reqInstance) != uuid.Nil {
 				defer resetInstanceStatus(t, tt.fields.dbSession, uuid.MustParse(tt.args.reqInstance), tt.args.cleanInstanceToStatus)
 			}
+		}
+		t.Run(tt.name, func(t *testing.T) {
+			runPatch(t)
+			for _, next := range tt.followUp {
+				tt.args = next
+				runPatch(t)
+			}
 		})
 	}
-
 }
 
+// TestGetInstanceHandler_Handle verifies Instance reads, including requirements loaded through deployment relations so nested service summaries preserve their declared network.
 func TestGetInstanceHandler_Handle(t *testing.T) {
 	ctx := context.Background()
 
@@ -9655,8 +11306,15 @@ func TestGetInstanceHandler_Handle(t *testing.T) {
 	assert.NotNil(t, instsub1)
 
 	// DPU Extension Service Deployment Support
-	des1 := common.TestBuildDpuExtensionService(t, dbSession, "test-dpu-extension-service-1", model.DpuExtensionServiceTypeKubernetesPod, tn1, st1, "1.0.0", cdbm.DpuExtensionServiceStatusReady, tnu1)
+	des1 := common.TestBuildDpuExtensionService(t, dbSession, "test-dpu-extension-service-1", model.DpuExtensionServiceTypeDpfHelmChart, tn1, st1, "1.0.0", cdbm.DpuExtensionServiceStatusReady, tnu1)
 	assert.NotNil(t, des1)
+	// Populate the attached Helm service to exercise the Instance's nested service summary constructor.
+	serviceInterfaces := cdbm.ServiceVpcInterfaceRequirements{{AddressFamily: cdbm.ServiceVpcAddressFamilyIPv6}}
+	_, err := cdbm.NewDpuExtensionServiceDAO(dbSession).Update(ctx, nil, cdbm.DpuExtensionServiceUpdateInput{
+		DpuExtensionServiceID: des1.ID, ServiceVpcInterfaces: &serviceInterfaces,
+		VersionInfo: &cdbm.DpuExtensionServiceVersionInfo{Version: "1.0.0", Data: validDpfHelmChartData, Created: des1.Created},
+	})
+	require.NoError(t, err)
 
 	desd1 := common.TestBuildDpuExtensionServiceDeployment(t, dbSession, des1, inst1.ID, "1.0.0", cdbm.DpuExtensionServiceDeploymentStatusRunning, tnu1)
 	assert.NotNil(t, desd1)
@@ -10181,7 +11839,9 @@ func TestGetInstanceHandler_Handle(t *testing.T) {
 			if tt.expectedDpuExtensionServiceDeploymentID != nil {
 				assert.Greater(t, len(rst.DpuExtensionServiceDeployments), 0)
 				assert.Equal(t, *tt.expectedDpuExtensionServiceDeploymentID, rst.DpuExtensionServiceDeployments[0].ID)
-				assert.NotNil(t, rst.DpuExtensionServiceDeployments[0].DpuExtensionService)
+				require.NotNil(t, rst.DpuExtensionServiceDeployments[0].DpuExtensionService)
+				// The nested summary must include requirements loaded through the deployment relation.
+				assert.Equal(t, model.APIServiceVpcInterfaceRequirements{{AddressFamily: cdbm.ServiceVpcAddressFamilyIPv6}}, rst.DpuExtensionServiceDeployments[0].DpuExtensionService.ServiceVpcInterfaces)
 				assert.NotEqual(t, rst.DpuExtensionServiceDeployments[0].Version, "")
 				assert.NotEqual(t, rst.DpuExtensionServiceDeployments[0].Status, "")
 			}
@@ -10499,7 +12159,7 @@ func TestGetAllInstanceHandler_Handle(t *testing.T) {
 			Status         string
 		}
 		expectSubnet       bool
-		verifyChildSpanner bool
+		verifyTraceContext bool
 	}{
 		{
 			name: "test Instance getall API endpoint success with infrastructure provider ID",
@@ -10521,7 +12181,7 @@ func TestGetAllInstanceHandler_Handle(t *testing.T) {
 			expectedCount:                            20,
 			expectedTotal:                            29,
 			expectedFirstEntryName:                   instarr[0].Name,
-			verifyChildSpanner:                       true,
+			verifyTraceContext:                       true,
 			expectedIBInterfaceID:                    cutil.GetPtr(ibi1.ID.String()),
 			expectedDpuExtensionServiceDeploymentID:  cutil.GetPtr(desd1.ID.String()),
 			expectSubnet:                             true,
@@ -10566,7 +12226,7 @@ func TestGetAllInstanceHandler_Handle(t *testing.T) {
 			expectedTotal: 30,
 		},
 		{
-			name: "test Instance getall API endpoint failure, org does not have a Tenant associated",
+			name: "test Instance getall API endpoint failure, user lacks Tenant Admin role",
 			fields: fields{
 				dbSession: dbSession,
 				tc:        tc,
@@ -10690,7 +12350,7 @@ func TestGetAllInstanceHandler_Handle(t *testing.T) {
 			args: args{
 				reqInstance:                 inst1,
 				reqSiteIDs:                  []string{st1.ID.String()},
-				reqInfrastructureProviderID: uuid.New().String(),
+				reqInfrastructureProviderID: ip.ID.String(),
 				reqOrg:                      tnOrg1,
 				reqUser:                     tnu1,
 				respCode:                    http.StatusBadRequest,
@@ -11002,6 +12662,23 @@ func TestGetAllInstanceHandler_Handle(t *testing.T) {
 			wantErr: false,
 		},
 		{
+			name: "test Instance getall API endpoint failure with existing and non-existent operating system IDs",
+			fields: fields{
+				dbSession: dbSession,
+				tc:        tc,
+				cfg:       cfg,
+			},
+			args: args{
+				reqSiteIDs: []string{st1.ID.String()},
+				reqOrg:     tnOrg1,
+				reqUser:    tnu1,
+				respCode:   http.StatusNotFound,
+			},
+			filter: cdbm.InstanceFilterInput{
+				OperatingSystemIDs: []uuid.UUID{os1.ID, uuid.New()},
+			},
+		},
+		{
 			name: "test Instance getall API endpoint success with machine ID",
 			fields: fields{
 				dbSession: dbSession,
@@ -11134,7 +12811,7 @@ func TestGetAllInstanceHandler_Handle(t *testing.T) {
 			expectedTotal: 29,
 		},
 		{
-			name: "test Instance getall API endpoint success with status search query",
+			name: "test Instance getall API endpoint unmatched status search returns no objects",
 			fields: fields{
 				dbSession: dbSession,
 				tc:        tc,
@@ -11651,10 +13328,10 @@ func TestGetAllInstanceHandler_Handle(t *testing.T) {
 			}
 
 			if tt.pageNumber != nil {
-				q.Set("pageNumber", fmt.Sprintf("%v", *tt.pageNumber))
+				q.Set("pageNumber", strconv.Itoa(*tt.pageNumber))
 			}
 			if tt.pageSize != nil {
-				q.Set("pageSize", fmt.Sprintf("%v", *tt.pageSize))
+				q.Set("pageSize", strconv.Itoa(*tt.pageSize))
 			}
 			if tt.orderBy != nil {
 				q.Set("orderBy", *tt.orderBy)
@@ -11700,6 +13377,17 @@ func TestGetAllInstanceHandler_Handle(t *testing.T) {
 			assert.NoError(t, err)
 
 			assert.Equal(t, tt.expectedTotal, pr.Total)
+
+			expectedPageNumber, expectedPageSize := 1, cdbp.DefaultLimit
+			if tt.pageNumber != nil {
+				expectedPageNumber = *tt.pageNumber
+			}
+			if tt.pageSize != nil {
+				expectedPageSize = *tt.pageSize
+			}
+			assert.Equal(t, expectedPageNumber, pr.PageNumber)
+			assert.Equal(t, expectedPageSize, pr.PageSize)
+			assert.Equal(t, tt.orderBy, pr.OrderBy)
 
 			if len(rst) > 0 {
 				expectedMachineID := cutil.GetPtr(mc1.ID)
@@ -11830,7 +13518,8 @@ func TestGetAllInstanceHandler_Handle(t *testing.T) {
 				assert.NotEqual(t, rst[0].DpuExtensionServiceDeployments[0].Status, "")
 			}
 
-			if tt.verifyChildSpanner {
+			// Setup supplies a valid parent context; this checks validity, not child creation.
+			if tt.verifyTraceContext {
 				span := oteltrace.SpanFromContext(ec.Request().Context())
 				assert.True(t, span.SpanContext().IsValid())
 			}
@@ -12206,7 +13895,7 @@ func TestDeleteInstanceHandler_Handle(t *testing.T) {
 			jsonData, _ := json.Marshal(tt.args.reqData)
 
 			// Setup echo server/context
-			req := httptest.NewRequest(http.MethodDelete, "/", strings.NewReader(string(jsonData)))
+			req := httptest.NewRequest(http.MethodDelete, "/", bytes.NewReader(jsonData))
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 
@@ -12235,7 +13924,7 @@ func TestDeleteInstanceHandler_Handle(t *testing.T) {
 			// Verify Instance in terminating state
 			insDAO := cdbm.NewInstanceDAO(dbSession)
 			insID, _ := uuid.Parse(tt.args.reqInstance)
-			dinstance, terr := insDAO.GetByID(context.Background(), nil, insID, nil)
+			dinstance, terr := insDAO.GetByID(context.Background(), nil, insID, nil, false)
 			assert.Nil(t, terr)
 			assert.Equal(t, cdbm.InstanceStatusTerminating, dinstance.Status)
 

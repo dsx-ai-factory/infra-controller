@@ -15,14 +15,17 @@
  * limitations under the License.
  */
 
+use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use carbide_health_metrics::PerObjectMetricsRegistry;
 use carbide_rack::test_support::RmsSim;
 use carbide_redfish::libredfish::test_support::RedfishSim;
 use carbide_secrets::test_support::credentials::TestCredentialManager;
-use carbide_switch_controller::context::SwitchStateHandlerServices;
+use carbide_switch_controller::context::{NvosProber, SwitchStateHandlerServices};
 use carbide_switch_controller::handler::SwitchStateHandler;
 use carbide_switch_controller::io::SwitchStateControllerIO;
 use carbide_test_harness::{Api, TestHarness, rpc};
@@ -34,7 +37,7 @@ use component_manager::compute_tray_manager::Backend as ComputeBackend;
 use component_manager::config::ComponentManagerConfig;
 use component_manager::nv_switch_manager::Backend as NvSwitchBackend;
 use component_manager::power_shelf_manager::Backend as PowerShelfBackend;
-use db::switch as db_switch;
+use db::{TransactionVending as _, switch as db_switch};
 use model::allocation_type::AllocationType;
 use model::switch::{ConfigureCertificateState, ConfiguringState, SwitchControllerState};
 use model::test_support::rms_rack_profiles;
@@ -86,6 +89,8 @@ impl ControllerEnv {
             None,
             Some(pool.clone()),
             None,
+            None,
+            carbide_instrument::Instrumentation::noop(),
         )
         .await
         .expect("test component manager should build");
@@ -109,22 +114,27 @@ impl ControllerEnv {
             .await;
         let api = harness.api_arc();
         let switch_controller = StateController::builder()
-            .database(pool.clone(), api.work_lock_manager_handle())
+            .database(
+                pool.clone(),
+                api.work_lock_manager_handle(),
+                api.instrumentation(),
+            )
             .meter("carbide_switches", harness.test_meter.meter())
             .processor_id(uuid::Uuid::new_v4().to_string())
             .services(
                 SwitchStateHandlerServices {
+                    instrumentation: api.instrumentation().clone(),
                     db_pool: pool.clone(),
                     component_manager: Some(component_manager),
                     credential_manager: test_credential_manager.clone(),
                     switch_mtls_services: default_switch_mtls_services(),
                     per_object_metrics_registry: per_object_metrics_registry.clone(),
-                    redfish_client_pool: redfish_sim.clone(),
-                    bmc_credential_ops: redfish_sim.clone(),
+                    bmc_connector: bmc_backend::BmcConnector::Libredfish(redfish_sim.clone()),
                     bmc_rotation_gate: carbide_credential_rotation::RotationGate::new_for_family(
                         db::credential_rotation::CredentialRotationType::Bmc,
                     ),
                     bmc_rotation_enabled: false,
+                    nvos_prober: crate::common::reachable_prober(),
                 }
                 .into(),
             )
@@ -196,7 +206,8 @@ pub(super) async fn new_switch(
             bmc_mac_address: bmc_mac.to_string(),
             bmc_username: "ADMIN".to_string(),
             bmc_password: "Pwd2023x0x0x0x7".to_string(),
-            switch_serial_number: format!("SW-{}", &fixture_id.simple().to_string()[..24]),
+            // Keep the first 24 lowercase hex digits of the UUID.
+            switch_serial_number: format!("SW-{:024x}", fixture_id.as_u128() >> 32),
             metadata: Some(rpc::forge::Metadata {
                 name,
                 ..Default::default()
@@ -215,7 +226,7 @@ pub(super) async fn new_switch(
         .create_switch(0, 0)
         .await;
 
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     let segment_id: NetworkSegmentId = sqlx::query_scalar(
         "INSERT INTO network_segments (name, version, network_segment_type) \
          VALUES ($1, 'V1-T0', 'underlay') RETURNING id",
@@ -298,7 +309,7 @@ pub(super) async fn transition_switch_controller_state(
     switch_id: &SwitchId,
     new_state: SwitchControllerState,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let switch = db_switch::find_by_id(txn, switch_id)
+    let switch = db_switch::find_by_id(&mut *txn, switch_id)
         .await?
         .expect("switch should exist");
     let updated = db_switch::try_update_controller_state(
@@ -318,6 +329,10 @@ pub(super) fn configure_certificate_start_state() -> SwitchControllerState {
     SwitchControllerState::Configuring {
         config_state: ConfiguringState::ConfigureCertificate {
             configure_certificate: ConfigureCertificateState::Start,
+            retry_count: 0,
+            retry_at: None,
+            mtls_removed: false,
+            unknown_since: None,
         },
     }
 }
@@ -329,6 +344,10 @@ pub(super) fn configure_certificate_wait_state(job_id: &str) -> SwitchController
             configure_certificate: ConfigureCertificateState::WaitForComplete {
                 job_id: job_id.to_string(),
             },
+            retry_count: 0,
+            retry_at: None,
+            mtls_removed: false,
+            unknown_since: None,
         },
     }
 }
@@ -344,4 +363,37 @@ pub(super) async fn mark_switch_as_deleted(
         .await?;
 
     Ok(())
+}
+
+/// NVOS prober whose answer a test can flip.
+pub(crate) struct ScriptedNvosProber {
+    reachable: AtomicBool,
+}
+
+impl ScriptedNvosProber {
+    pub(crate) fn new(reachable: bool) -> Arc<Self> {
+        Arc::new(Self {
+            reachable: AtomicBool::new(reachable),
+        })
+    }
+
+    pub(crate) fn set_reachable(&self, reachable: bool) {
+        self.reachable.store(reachable, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl NvosProber for ScriptedNvosProber {
+    async fn probe(&self, _ip: IpAddr) -> Result<(), String> {
+        if self.reachable.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err("connection refused".to_string())
+        }
+    }
+}
+
+/// Prober for tests that don't exercise reachability.
+pub(crate) fn reachable_prober() -> Arc<dyn NvosProber> {
+    ScriptedNvosProber::new(true)
 }

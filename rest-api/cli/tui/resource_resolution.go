@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -25,6 +26,11 @@ type GeneratedResourceDescriptor struct {
 	ScopeParameter     string
 	FreeFormReason     string
 	RegisteredSiteOnly bool
+	// AllowMAC preserves an explicit hardware address before inventory has an ID.
+	AllowMAC bool
+	// PreserveExplicitID keeps a supplied ID's case and whitespace, without
+	// looking it up in inventory. Empty input still opens the picker.
+	PreserveExplicitID bool
 }
 
 // CanonicalGeneratedResourceType derives the resolver key for an OpenAPI
@@ -59,7 +65,7 @@ func CanonicalGeneratedResourceType(commandName, parameter string) string {
 		return "tray-component"
 	case "run":
 		return "task-run"
-	case "vpc1", "vpc2", "secondary-vpc":
+	case "vpc1", "vpc2", "secondary-vpc", "service-vpc":
 		return "vpc"
 	default:
 		return resourceType
@@ -74,6 +80,13 @@ func GeneratedPathResourceDescriptor(commandName, parameter string) GeneratedRes
 	}
 
 	switch {
+	case commandName == "site routing-profile-definition get" && parameter == "profileName":
+		descriptor.ResourceType = "site-routing-profile-definition"
+		descriptor.ScopeParameter = "siteId"
+	case commandName == "rack firmware-state get" && parameter == "id":
+		descriptor.PreserveExplicitID = true
+	case (commandName == "tray firmware-state get" || commandName == "tray power-state get") && parameter == "id":
+		descriptor.AllowMAC = true
 	case commandName == "allocation constraint update" && strings.EqualFold(parameter, "allocationConstraintId"):
 		descriptor.ResourceType = "allocation-constraint"
 		descriptor.ParentParameter = "allocationId"
@@ -103,6 +116,9 @@ func GeneratedPathResourceDescriptor(commandName, parameter string) GeneratedRes
 	if descriptor.ResourceType == "task" {
 		descriptor.FreeFormReason = "task IDs come from prior lifecycle actions; no site-wide task list API exists"
 	}
+	if descriptor.ResourceType == "dns-domain" {
+		descriptor.FreeFormReason = "DNS Domain names are not unique, so a name cannot select one; enter the ID returned by dns-domain list"
+	}
 	if strings.HasPrefix(commandName, "measured-boot") && strings.EqualFold(parameter, "id") {
 		descriptor.FreeFormReason = "measured-boot approvals and their selected machine or profile IDs share this parameter; enter the ID that matches --selector"
 	}
@@ -110,7 +126,8 @@ func GeneratedPathResourceDescriptor(commandName, parameter string) GeneratedRes
 }
 
 // ResolveGeneratedResource resolves a supplied name/ID, or opens an
-// interactive selector when value is empty. supported is false only when the
+// interactive selector when value is empty. Descriptors can preserve explicit
+// IDs or MACs before inventory lookup. supported is false only when the
 // parameter has no known list surface.
 func (s *Session) ResolveGeneratedResource(
 	ctx context.Context,
@@ -123,6 +140,15 @@ func (s *Session) ResolveGeneratedResource(
 		return nil, false, fmt.Errorf("interactive session is required")
 	}
 	if value != "" {
+		if descriptor.PreserveExplicitID {
+			return &NamedItem{ID: value}, true, nil
+		}
+		if descriptor.AllowMAC {
+			_, parseErr := net.ParseMAC(value)
+			if parseErr == nil {
+				return &NamedItem{ID: value}, true, nil
+			}
+		}
 		switch descriptor.ResourceType {
 		case "machine-label-key", "expected-machine-label-key", "machine-chassis":
 			// Explicit keys and chassis IDs don't depend on discovery and
@@ -135,7 +161,10 @@ func (s *Session) ResolveGeneratedResource(
 		return nil, supported, err
 	}
 
-	value = strings.TrimSpace(value)
+	// Configured routing profile names are exact map keys, including whitespace.
+	if descriptor.ResourceType != "site-routing-profile-definition" {
+		value = strings.TrimSpace(value)
+	}
 	if value == "" {
 		if s.Resolver == nil {
 			return nil, true, fmt.Errorf(
@@ -163,15 +192,15 @@ func (s *Session) ResolveGeneratedResource(
 }
 
 // matchingGeneratedResourceItems matches value against item IDs, then names.
-// NVLink domain IDs can differ only in case, so domains match exactly; other
-// resources match case-insensitively.
+// NVLink domain IDs and configured routing profile names are case-sensitive;
+// other resources match case-insensitively.
 func matchingGeneratedResourceItems(
 	descriptor GeneratedResourceDescriptor,
 	items []NamedItem,
 	value string,
 ) []NamedItem {
 	equal := strings.EqualFold
-	if descriptor.ResourceType == "domain" {
+	if descriptor.ResourceType == "domain" || descriptor.ResourceType == "site-routing-profile-definition" {
 		equal = func(a, b string) bool { return a == b }
 	}
 	var idMatches []NamedItem
@@ -204,26 +233,33 @@ func (s *Session) GeneratedResourceItems(
 		return nil, false, nil
 	}
 	switch descriptor.ResourceType {
+	case "site-routing-profile-definition":
+		siteID := strings.TrimSpace(resolvedValues[descriptor.ScopeParameter])
+		if siteID == "" {
+			siteID = strings.TrimSpace(s.Scope.SiteID)
+		}
+		items, err := s.fetchSiteRoutingProfileDefinitionsForSite(ctx, siteID)
+		return items, true, err
 	case "allocation-constraint":
 		parent, err := requiredResolvedValue(descriptor, resolvedValues)
 		if err != nil {
 			return nil, true, err
 		}
-		items, err := s.fetchAllocationConstraints(parent)
+		items, err := s.fetchAllocationConstraints(ctx, parent)
 		return items, true, err
 	case "dpu-extension-service-version":
 		parent, err := requiredResolvedValue(descriptor, resolvedValues)
 		if err != nil {
 			return nil, true, err
 		}
-		items, err := s.fetchDPUExtensionServiceVersions(parent)
+		items, err := s.fetchDPUExtensionServiceVersions(ctx, parent)
 		return items, true, err
 	case "health-report-source":
 		parent, err := requiredResolvedValue(descriptor, resolvedValues)
 		if err != nil {
 			return nil, true, err
 		}
-		items, err := s.fetchMachineHealthReportSources(parent)
+		items, err := s.fetchMachineHealthReportSources(ctx, parent)
 		return items, true, err
 	case "instance-type-machine":
 		parent, err := requiredResolvedValue(descriptor, resolvedValues)
@@ -237,7 +273,7 @@ func (s *Session) GeneratedResourceItems(
 		if err != nil {
 			return nil, true, err
 		}
-		items, err := s.fetchMachineChassis(parent)
+		items, err := s.fetchMachineChassis(ctx, parent)
 		return items, true, err
 	case "rule":
 		siteID := strings.TrimSpace(resolvedValues[descriptor.ScopeParameter])
@@ -278,12 +314,12 @@ func (s *Session) GeneratedResourceItems(
 	}
 }
 
-func (s *Session) fetchExpectedRackGroups(_ context.Context) ([]NamedItem, error) {
+func (s *Session) fetchExpectedRackGroups(ctx context.Context) ([]NamedItem, error) {
 	query := map[string]string{}
 	if s.Scope.SiteID != "" {
 		query["siteId"] = s.Scope.SiteID
 	}
-	groups, err := s.fetchAll(apiPath(s, "expected-rack-group"), query)
+	groups, err := s.fetchAll(ctx, apiPath(s, "expected-rack-group"), query)
 	if err != nil {
 		return nil, err
 	}
@@ -310,8 +346,8 @@ func (s *Session) fetchNVLinkDomains(ctx context.Context) ([]NamedItem, error) {
 	return s.fetchNVLinkDomainsForSite(ctx, siteID)
 }
 
-func (s *Session) fetchNVLinkDomainsForSite(_ context.Context, siteID string) ([]NamedItem, error) {
-	domains, err := s.fetchAll(apiPath(s, "domain/nvlink"), map[string]string{"siteId": siteID})
+func (s *Session) fetchNVLinkDomainsForSite(ctx context.Context, siteID string) ([]NamedItem, error) {
+	domains, err := s.fetchAll(ctx, apiPath(s, "domain/nvlink"), map[string]string{"siteId": siteID})
 	if err != nil {
 		return nil, err
 	}
@@ -330,6 +366,31 @@ func (s *Session) fetchNVLinkDomainsForSite(_ context.Context, siteID string) ([
 	return items, nil
 }
 
+func (s *Session) fetchSiteRoutingProfileDefinitions(ctx context.Context) ([]NamedItem, error) {
+	return s.fetchSiteRoutingProfileDefinitionsForSite(ctx, strings.TrimSpace(s.Scope.SiteID))
+}
+
+func (s *Session) fetchSiteRoutingProfileDefinitionsForSite(ctx context.Context, siteID string) ([]NamedItem, error) {
+	if siteID == "" {
+		return nil, fmt.Errorf("siteId must be resolved before Site routing profile definitions")
+	}
+	profiles, err := s.fetchAll(ctx, apiPath(s, "site/routing-profile"), map[string]string{"siteId": siteID})
+	if err != nil {
+		return nil, err
+	}
+	items := make([]NamedItem, len(profiles))
+	for i, profile := range profiles {
+		name := str(profile, "name")
+		items[i] = NamedItem{
+			Name:  name,
+			ID:    name,
+			Extra: map[string]string{"siteId": siteID},
+			Raw:   profile,
+		}
+	}
+	return items, nil
+}
+
 func requiredResolvedValue(descriptor GeneratedResourceDescriptor, resolvedValues map[string]string) (string, error) {
 	value := strings.TrimSpace(resolvedValues[descriptor.ParentParameter])
 	if value == "" {
@@ -342,11 +403,11 @@ func requiredResolvedValue(descriptor GeneratedResourceDescriptor, resolvedValue
 	return value, nil
 }
 
-func (s *Session) fetchDPUMachines(_ context.Context) ([]NamedItem, error) {
+func (s *Session) fetchDPUMachines(ctx context.Context) ([]NamedItem, error) {
 	if s.Scope.SiteID == "" {
 		return nil, fmt.Errorf("siteId must be resolved before DPU machines")
 	}
-	machines, err := s.fetchAll(apiPath(s, "dpu"), map[string]string{"siteId": s.Scope.SiteID})
+	machines, err := s.fetchAll(ctx, apiPath(s, "dpu"), map[string]string{"siteId": s.Scope.SiteID})
 	if err != nil {
 		return nil, err
 	}
@@ -369,7 +430,7 @@ func (s *Session) fetchSpectrumXPartitions(ctx context.Context) ([]NamedItem, er
 	if s.Scope.SiteID != "" {
 		query["siteId"] = s.Scope.SiteID
 	}
-	partitions, err := s.fetchAll(apiPath(s, "spectrumx-partition"), query)
+	partitions, err := s.fetchAll(ctx, apiPath(s, "spectrumx-partition"), query)
 	if err != nil {
 		return nil, err
 	}
@@ -386,7 +447,7 @@ func (s *Session) fetchSpectrumXPartitions(ctx context.Context) ([]NamedItem, er
 	return items, nil
 }
 
-func (s *Session) fetchLabelKeys(resourceType string) ([]NamedItem, error) {
+func (s *Session) fetchLabelKeys(ctx context.Context, resourceType string) ([]NamedItem, error) {
 	query := map[string]string{"pageSize": "100"}
 	if s.Scope.SiteID != "" {
 		query["siteId"] = s.Scope.SiteID
@@ -394,7 +455,7 @@ func (s *Session) fetchLabelKeys(resourceType string) ([]NamedItem, error) {
 	items := make([]NamedItem, 0)
 	for page := 1; page <= 1000; page++ {
 		query["pageNumber"] = strconv.Itoa(page)
-		raw, _, err := s.Client.Do("GET", apiPath(s, resourceType+"/label/key"), nil, query, nil)
+		raw, _, err := s.Client.DoWithContext(ctx, "GET", apiPath(s, resourceType+"/label/key"), nil, query, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -413,8 +474,8 @@ func (s *Session) fetchLabelKeys(resourceType string) ([]NamedItem, error) {
 	return nil, fmt.Errorf("%s label keys exceed 1000 pages", resourceType)
 }
 
-func (s *Session) fetchMachineChassis(machineID string) ([]NamedItem, error) {
-	machine, err := s.fetchResourceObject("machine/" + url.PathEscape(machineID))
+func (s *Session) fetchMachineChassis(ctx context.Context, machineID string) ([]NamedItem, error) {
+	machine, err := s.fetchResourceObject(ctx, "machine/"+url.PathEscape(machineID))
 	if err != nil {
 		return nil, err
 	}
@@ -422,13 +483,13 @@ func (s *Session) fetchMachineChassis(machineID string) ([]NamedItem, error) {
 	if siteID == "" {
 		return nil, fmt.Errorf("machine %s has no siteId", machineID)
 	}
-	endpoints, err := s.fetchAll(apiPath(s, "site-explorer/endpoint"), map[string]string{"siteId": siteID, "machineId": machineID})
+	endpoints, err := s.fetchAll(ctx, apiPath(s, "site-explorer/endpoint"), map[string]string{"siteId": siteID, "machineId": machineID})
 	// REST versions without `machineId` reject the query before listing.
 	// The report check below still selects the machine on those servers.
 	var apiErr *appcli.APIError
 	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusBadRequest &&
 		apiErr.Message == "Unknown query parameter specified in request: machineId" {
-		endpoints, err = s.fetchAll(apiPath(s, "site-explorer/endpoint"), map[string]string{"siteId": siteID})
+		endpoints, err = s.fetchAll(ctx, apiPath(s, "site-explorer/endpoint"), map[string]string{"siteId": siteID})
 	}
 	if err != nil {
 		return nil, err
@@ -452,8 +513,8 @@ func (s *Session) fetchMachineChassis(machineID string) ([]NamedItem, error) {
 	return items, nil
 }
 
-func (s *Session) fetchAllocationConstraints(allocationID string) ([]NamedItem, error) {
-	resource, err := s.fetchResourceObject("allocation/" + url.PathEscape(allocationID))
+func (s *Session) fetchAllocationConstraints(ctx context.Context, allocationID string) ([]NamedItem, error) {
+	resource, err := s.fetchResourceObject(ctx, "allocation/"+url.PathEscape(allocationID))
 	if err != nil {
 		return nil, err
 	}
@@ -496,8 +557,8 @@ func (s *Session) fetchAllocationConstraints(allocationID string) ([]NamedItem, 
 	return items, nil
 }
 
-func (s *Session) fetchDPUExtensionServiceVersions(serviceID string) ([]NamedItem, error) {
-	resource, err := s.fetchResourceObject("dpu-extension-service/" + url.PathEscape(serviceID))
+func (s *Session) fetchDPUExtensionServiceVersions(ctx context.Context, serviceID string) ([]NamedItem, error) {
+	resource, err := s.fetchResourceObject(ctx, "dpu-extension-service/"+url.PathEscape(serviceID))
 	if err != nil {
 		return nil, err
 	}
@@ -527,8 +588,8 @@ func (s *Session) fetchDPUExtensionServiceVersions(serviceID string) ([]NamedIte
 	return items, nil
 }
 
-func (s *Session) fetchMachineHealthReportSources(machineID string) ([]NamedItem, error) {
-	raw, _, err := s.Client.Do(
+func (s *Session) fetchMachineHealthReportSources(ctx context.Context, machineID string) ([]NamedItem, error) {
+	raw, _, err := s.Client.DoWithContext(ctx,
 		"GET",
 		apiPath(s, "machine/"+url.PathEscape(machineID)+"/health-report"),
 		nil,
@@ -563,7 +624,7 @@ func (s *Session) fetchMachineHealthReportSources(machineID string) ([]NamedItem
 }
 
 func (s *Session) fetchInstanceTypeMachines(ctx context.Context, instanceTypeID string) ([]NamedItem, error) {
-	associations, err := s.fetchAll(
+	associations, err := s.fetchAll(ctx,
 		apiPath(s, "instance/type/"+url.PathEscape(instanceTypeID)+"/machine"),
 		nil,
 	)
@@ -601,8 +662,8 @@ func (s *Session) fetchInstanceTypeMachines(ctx context.Context, instanceTypeID 
 	return items, nil
 }
 
-func (s *Session) fetchResourceObject(resourcePath string) (map[string]interface{}, error) {
-	raw, _, err := s.Client.Do("GET", apiPath(s, resourcePath), nil, nil, nil)
+func (s *Session) fetchResourceObject(ctx context.Context, resourcePath string) (map[string]interface{}, error) {
+	raw, _, err := s.Client.DoWithContext(ctx, "GET", apiPath(s, resourcePath), nil, nil, nil)
 	if err != nil {
 		return nil, err
 	}

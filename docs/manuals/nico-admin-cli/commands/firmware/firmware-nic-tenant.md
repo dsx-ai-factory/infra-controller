@@ -10,13 +10,13 @@ selections
 ## SYNOPSIS
 
 ```text
-nico-admin-cli firmware nic tenant [OPTIONS] <COMMAND>
+nico-admin-cli firmware nic tenant <COMMAND>
 ```
 
 ## DESCRIPTION
 
 Read or change the operator-selected NIC firmware profile for a tenant.
-The selection uses the tenants shared configuration version: ordinary
+The selection uses the tenant's shared configuration version: ordinary
 tenant updates and identity-configuration updates also invalidate an
 observed token. Every successful set or clear advances that version,
 including writes that leave the selection unchanged. Tenant selections
@@ -53,31 +53,13 @@ ID columns; an unset profile has an empty cell. Put --format ascii-table
 (default), csv, json, or yaml and --output PATH before the firmware
 subcommand. Output defaults to stdout. --output requires a path that
 does not exist and creates it before the operation, even if the
-operation fails. --sort-by and --extended have no effect.
+operation fails.
 
 ## OPTIONS
 
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
-
 `-h, --help`
 
-Print help (see a summary with -h)
+Print help (see a summary with '-h')
 
 ## Examples
 

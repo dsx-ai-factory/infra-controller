@@ -15,10 +15,73 @@
  * limitations under the License.
  */
 
+use std::collections::HashMap;
+
 use carbide_test_support::value_scenarios;
-use model::firmware::{Firmware, FirmwareComponentType, HostFirmwareConfig};
+use model::firmware::{Firmware, FirmwareComponentType, FirmwareVersionFormat, HostFirmwareConfig};
 
 use crate::config::*;
+
+#[test]
+fn bluefield_bmc_reports_resolve_existing_firmware_profiles() {
+    use bmc_vendor::BMCVendor;
+    use model::site_explorer::{Chassis, ComputerSystem, EndpointExplorationReport};
+
+    let profiles = |names: &[&str]| {
+        names
+            .iter()
+            .map(|&model| {
+                (
+                    model.to_owned(),
+                    Firmware {
+                        vendor: BMCVendor::Nvidia,
+                        model: model.to_owned(),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect()
+    };
+    let snapshot = FirmwareConfig::new(
+        Default::default(),
+        &profiles(&["B4240", "B4240V"]),
+        &profiles(&[
+            "Bluefield 2 SmartNIC Main Card",
+            "Bluefield 3 SmartNIC Main Card",
+        ]),
+    )
+    .create_snapshot();
+    for (system_model, card_model, expected_profile) in [
+        (
+            None,
+            "NVIDIA BlueField 2 DPU",
+            "Bluefield 2 SmartNIC Main Card",
+        ),
+        (None, "BlueField-3 DPU", "Bluefield 3 SmartNIC Main Card"),
+        (Some("B4240"), "B4240", "B4240"),
+        (Some("B4240V"), "B4240V", "B4240V"),
+    ] {
+        let report = EndpointExplorationReport {
+            vendor: Some(BMCVendor::Nvidia),
+            systems: vec![ComputerSystem {
+                id: "Bluefield".into(),
+                model: system_model.map(str::to_owned),
+                ..Default::default()
+            }],
+            chassis: vec![Chassis {
+                id: "Card1".into(),
+                model: Some(card_model.into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let selected = snapshot.find_fw_info_for_host_report(&report);
+        assert_eq!(
+            selected.as_ref().map(|fw| fw.model.as_str()),
+            Some(expected_profile)
+        );
+    }
+}
 
 const LENOVO_CFG: &str = r#"
 model = "ThinkSystem HS350X V3"
@@ -33,6 +96,59 @@ version = "1.27.260418"
 filename = "/opt/carbide/firmware/lenovo-thinksystem_hs350x_v3-bmc-1.27.260418/lnvgy_fw_BMC_igc602j-1.27_anyos_noarch.ima"
 default = true
 "#;
+
+/// Host default lookup reaches these diagnostics from a public passive read.
+/// Keep useful lookup/parse categories without dumping signed artifact URLs or
+/// the source snippets included in TOML parser errors.
+#[test]
+fn catalog_diagnostics_exclude_artifacts_and_invalid_source() -> eyre::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let invalid = directory.path().join("invalid");
+    std::fs::create_dir(&invalid)?;
+    let invalid_source = "version = [private-parser-source";
+    let parse_error = toml::from_str::<Firmware>(invalid_source).expect_err("malformed metadata");
+    let expected_span = parse_error
+        .span()
+        .expect("TOML parser exposes the invalid byte range");
+    std::fs::write(invalid.join("metadata.toml"), invalid_source)?;
+    let mut config = FirmwareConfig::new(directory.path().into(), &HashMap::new(), &HashMap::new());
+    config.add_test_override(
+        LENOVO_CFG
+            .replace("filename =", "url =")
+            .replace("/opt/carbide/firmware/", "https://private-artifact-token/"),
+    );
+
+    let logs = carbide_instrument::testing::capture_logs(|| {
+        assert!(
+            config
+                .create_snapshot()
+                .find(bmc_vendor::BMCVendor::Lenovo, "ThinkSystem HS350X V3")
+                .is_some()
+        );
+    });
+
+    assert!(logs.iter().any(|log| log.field("found") == Some("true")));
+    let parse_log = logs
+        .iter()
+        .find(|log| log.field("error_category") == Some("invalid_metadata"))
+        .expect("invalid metadata retains its diagnostic category");
+    assert_eq!(
+        parse_log.field("error_byte_start"),
+        Some(expected_span.start.to_string().as_str())
+    );
+    assert_eq!(
+        parse_log.field("error_byte_end"),
+        Some(expected_span.end.to_string().as_str())
+    );
+    assert_eq!(parse_log.field("error"), None);
+    for marker in ["private-artifact-token", "private-parser-source"] {
+        assert!(
+            logs.iter().all(|log| !format!("{log:?}").contains(marker)),
+            "{marker}"
+        );
+    }
+    Ok(())
+}
 
 const LENOVOAMI_CFG: &str = r#"
 model = "ThinkSystem HS350X V3"
@@ -171,6 +287,81 @@ fn summarize_lenovo_lookup(case: LenovoLookupCase) -> Option<FirmwareLookupSumma
         .create_snapshot()
         .find(vendor, "ThinkSystem HS350X V3")
         .map(summarize_firmware)
+}
+
+#[test]
+fn merging_config_keeps_version_format_unless_newer_entry_sets_it() {
+    let gpu = |extra: &str| {
+        format!(
+            r#"
+vendor = "Lenovo"
+model = "ThinkSystem SR680a V4"
+
+[components.gpu]
+current_version_reported_as = "^ExpBoard_1$"
+{extra}
+"#
+        )
+    };
+    let mut config: FirmwareConfig = Default::default();
+    config.add_test_override(gpu(r#"version_format = "vbios""#));
+    config.add_test_override(gpu(r#"preingest_upgrade_when_below = "97.10.7E.00.03""#));
+
+    let snapshot = config.create_snapshot();
+    let component =
+        &snapshot.data["lenovo:thinksystem sr680a v4"].components[&FirmwareComponentType::Gpu];
+    assert_eq!(component.version_format, Some(FirmwareVersionFormat::Vbios));
+    assert_eq!(
+        component.preingest_upgrade_when_below.as_deref(),
+        Some("97.10.7E.00.03")
+    );
+}
+
+#[test]
+fn merging_config_skips_entry_whose_minimum_breaks_version_format() {
+    let gpu = |extra: &str| {
+        format!(
+            r#"
+vendor = "Lenovo"
+model = "ThinkSystem SR680a V4"
+
+[components.gpu]
+current_version_reported_as = "^ExpBoard_1$"
+{extra}
+"#
+        )
+    };
+    // Each case is (older entry, newer entry, kept format, kept minimum). The
+    // newer entry is skipped because the merged component is malformed.
+    let cases = [
+        (
+            "version_format = \"vbios\"\npreingest_upgrade_when_below = \"97.10.7E.00.03\"",
+            "version_format = \"vbios\"\npreingest_upgrade_when_below = \"97.10.7E.00.3\"",
+            Some(FirmwareVersionFormat::Vbios),
+            "97.10.7E.00.03",
+        ),
+        // The format and the minimum come from different entries.
+        (
+            r#"preingest_upgrade_when_below = "1.13.2""#,
+            r#"version_format = "vbios""#,
+            None,
+            "1.13.2",
+        ),
+    ];
+    for (older, newer, version_format, minimum) in cases {
+        let mut config: FirmwareConfig = Default::default();
+        config.add_test_override(gpu(older));
+        config.add_test_override(gpu(newer));
+
+        let snapshot = config.create_snapshot();
+        let component =
+            &snapshot.data["lenovo:thinksystem sr680a v4"].components[&FirmwareComponentType::Gpu];
+        assert_eq!(component.version_format, version_format);
+        assert_eq!(
+            component.preingest_upgrade_when_below.as_deref(),
+            Some(minimum)
+        );
+    }
 }
 
 #[test]

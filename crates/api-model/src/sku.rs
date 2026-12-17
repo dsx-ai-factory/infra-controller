@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::fmt::{Display, Write};
 
 use chrono::{DateTime, Utc};
+use config_version::ConfigVersion;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgRow;
@@ -37,6 +38,9 @@ pub struct Sku {
     pub id: String,
     pub description: String,
     pub created: DateTime<Utc>,
+    /// Timestamp of the last modification. `None` for SKUs whose last change
+    /// predates update tracking.
+    pub updated: Option<DateTime<Utc>>,
     pub components: SkuComponents,
     pub device_type: Option<String>,
 }
@@ -69,6 +73,7 @@ impl<'r> FromRow<'r, PgRow> for Sku {
         let id: String = row.try_get("id")?;
         let description: String = row.try_get("description")?;
         let created: DateTime<Utc> = row.try_get("created")?;
+        let updated: Option<DateTime<Utc>> = row.try_get("updated")?;
         let components = row
             .try_get::<sqlx::types::Json<SkuComponents>, _>("components")?
             .0;
@@ -78,13 +83,16 @@ impl<'r> FromRow<'r, PgRow> for Sku {
             id,
             description,
             created,
+            updated,
             components,
             device_type,
         })
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+/// `SkuComponents` holds a complete hardware definition. Equality compares every
+/// component field, including collection order.
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub struct SkuComponents {
     pub chassis: SkuComponentChassis,
     pub cpus: Vec<SkuComponentCpu>,
@@ -97,7 +105,7 @@ pub struct SkuComponents {
     pub tpm: Option<SkuComponentTpm>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, Default)]
+#[derive(Clone, Debug, Deserialize, Serialize, Default, Eq, PartialEq)]
 pub struct SkuComponentChassis {
     pub vendor: String,
     pub model: String,
@@ -186,21 +194,33 @@ pub struct SkuComponentStorage {
 impl Display for SkuComponentStorage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "model: {} count {}", self.model, self.count)?;
-        match (self.min_size_mb, self.max_size_mb) {
-            (None, None) => {}
-            (min, max) => write!(
+        if self.min_size_mb.is_some() || self.max_size_mb.is_some() {
+            write!(
                 f,
-                " size {}-{} MB",
-                min.map(|v| v.to_string())
-                    .unwrap_or_else(|| "*".to_string()),
-                max.map(|v| v.to_string())
-                    .unwrap_or_else(|| "*".to_string()),
-            )?,
+                " size {} MB",
+                StorageSizeRange(self.min_size_mb, self.max_size_mb)
+            )?;
         }
         if !self.pci_patterns.is_empty() {
             write!(f, " pci {:?}", self.pci_patterns)?;
         }
         Ok(())
+    }
+}
+
+struct StorageSizeRange(Option<u32>, Option<u32>);
+
+impl Display for StorageSizeRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(min) => write!(f, "{min}")?,
+            None => f.write_str("*")?,
+        }
+        f.write_str("-")?;
+        match self.1 {
+            Some(max) => write!(f, "{max}"),
+            None => f.write_str("*"),
+        }
     }
 }
 
@@ -216,15 +236,23 @@ impl Display for SkuComponentTpm {
     }
 }
 
-// Store information for communication between the state
-// machine and other components.  This is kept as a json
-// field in the machines table
+/// The controller revision on which Core accepted a SKU verification request.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct SkuVerificationRequestRevision {
+    state_version: ConfigVersion,
+    requested_at: DateTime<Utc>,
+}
+
+/// SKU validation and matching status stored in the machine's `hw_sku_status` JSON.
 #[derive(Clone, Debug, Default, Deserialize, FromRow, Serialize)]
 pub struct SkuStatus {
-    // The time of the last SKU validation request or None.
-    // used by the state machine to determing if a machine needs
-    // to be validated against its assigned SKU
+    /// Time of the last SKU validation request, also exposed by the public API.
     pub verify_request_time: Option<DateTime<Utc>>,
+    /// Binds the matching request time to one controller revision. Older
+    /// writers only update `verify_request_time` and preserve other JSON fields.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[sqlx(default, json(nullable))]
+    pub verify_request_revision: Option<SkuVerificationRequestRevision>,
     // Periodically the state machine will attempt to find a match
     // for this machine.  This is the last time an attempt was made.
     // None means no attempt has been made.  This value is not valid
@@ -237,6 +265,26 @@ pub struct SkuStatus {
     // if the assigned SKU exists or the assigned SKU is not from the
     // expected machine.
     pub last_generate_attempt: Option<DateTime<Utc>>,
+}
+
+impl SkuStatus {
+    /// Check whether this request still applies to the supplied controller revision.
+    ///
+    /// # Arguments
+    /// * `revision` - Current machine state revision, also the time boundary for legacy requests.
+    pub(crate) fn verification_requested_for(&self, revision: ConfigVersion) -> bool {
+        let Some(requested_at) = self.verify_request_time else {
+            return false;
+        };
+        if let Some(request) = &self.verify_request_revision
+            && request.requested_at == requested_at
+        {
+            return request.state_version == revision;
+        }
+        // Rows written by an older Core use the timestamp alone, including
+        // when it overwrote a newer Core's request during a rolling upgrade.
+        requested_at > revision.timestamp()
+    }
 }
 
 /// First SKU schema version that validates storage by drive size range and
@@ -474,13 +522,10 @@ struct DiscoveredDrive<'a> {
 
 impl DiscoveredDrive<'_> {
     fn describe(&self) -> String {
-        format!(
-            "path {}, size {}",
-            self.path.unwrap_or("<unknown>"),
-            self.size_mb
-                .map(|v| format!("{v} MB"))
-                .unwrap_or_else(|| "<unknown>".to_string()),
-        )
+        match self.size_mb {
+            Some(size) => format!("path {}, size {size} MB", self.path.unwrap_or("<unknown>")),
+            None => format!("path {}, size <unknown>", self.path.unwrap_or("<unknown>")),
+        }
     }
 
     fn size_in_range(&self, min: Option<u32>, max: Option<u32>) -> bool {
@@ -673,14 +718,9 @@ fn diff_storage_by_location(actual_sku: &Sku, expected_sku: &Sku, diffs: &mut Ve
         let es = groups[g];
         if !es.pci_patterns.is_empty() && !drive.size_in_range(es.min_size_mb, es.max_size_mb) {
             diffs.push(format!(
-                "Storage drive ({}) is outside expected size range {}-{} MB",
+                "Storage drive ({}) is outside expected size range {} MB",
                 drive.describe(),
-                es.min_size_mb
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "*".to_string()),
-                es.max_size_mb
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "*".to_string()),
+                StorageSizeRange(es.min_size_mb, es.max_size_mb)
             ));
         }
     }
@@ -698,9 +738,63 @@ fn diff_storage_by_location(actual_sku: &Sku, expected_sku: &Sku, diffs: &mut Ve
 
 #[cfg(test)]
 mod tests {
-    use carbide_test_support::{Check, check_values};
+    use carbide_test_support::{Check, check_values, value_scenarios};
+    use serde_json::json;
 
     use super::*;
+
+    /// Decode stored statuses as a mixed-version site would after the controller clock moves back.
+    #[test]
+    fn verification_request_survives_clock_skew_and_legacy_writes() {
+        // A second Core advanced the revision while its wall clock was behind.
+        let earlier_revision: ConfigVersion = "V4-T2000000".parse().unwrap();
+        let current_revision: ConfigVersion = "V5-T1000000".parse().unwrap();
+        let request_time = earlier_revision.timestamp();
+        let marker = json!({"state_version": earlier_revision, "requested_at": request_time});
+        value_scenarios!(run = |status| serde_json::from_value::<SkuStatus>(status).unwrap()
+            .verification_requested_for(current_revision);
+            // Comparing wall time here would replay the completed request.
+            "an advanced revision consumes a request with a later timestamp" {
+                json!({"verify_request_time": request_time, "verify_request_revision": marker}) => false,
+            }
+            // Pre-upgrade machines have no revision member in their stored JSON.
+            "a legacy row uses its public timestamp" {
+                json!({"verify_request_time": request_time}) => true,
+            }
+            // An older writer changes one JSON field and leaves this marker behind.
+            "a legacy writer replaced the timestamp after the marked request" {
+                json!({
+                    "verify_request_time": request_time + chrono::TimeDelta::seconds(1),
+                    "verify_request_revision": marker,
+                }) => true,
+            }
+        );
+    }
+
+    #[test]
+    fn discovered_drive_description_preserves_known_and_unknown_fields() {
+        value_scenarios!(run = |(path, size_mb)| DiscoveredDrive { path, size_mb }.describe();
+            "known path and capacity" {
+                (Some("0000:04:00.0"), Some(1_920_000))
+                    => "path 0000:04:00.0, size 1920000 MB".to_string(),
+            }
+            "unknown path and capacity" {
+                (None, None) => "path <unknown>, size <unknown>".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn storage_display_preserves_optional_size_bounds() {
+        value_scenarios!(run = |(min_size_mb, max_size_mb)| SkuComponentStorage {
+            model: "nvme".to_string(), count: 2, min_size_mb, max_size_mb, pci_patterns: Vec::new(),
+        }.to_string();
+            "unbounded" { (None, None) => "model: nvme count 2".to_string(), }
+            "lower bound" { (Some(0), None) => "model: nvme count 2 size 0-* MB".to_string(), }
+            "upper bound" { (None, Some(100)) => "model: nvme count 2 size *-100 MB".to_string(), }
+            "both bounds" { (Some(1), Some(100)) => "model: nvme count 2 size 1-100 MB".to_string(), }
+        );
+    }
 
     fn sku(schema_version: u32, storage: Vec<SkuComponentStorage>) -> Sku {
         Sku {
@@ -708,6 +802,7 @@ mod tests {
             id: "test".to_string(),
             description: String::new(),
             created: DateTime::<Utc>::from_timestamp(0, 0).unwrap(),
+            updated: None,
             components: SkuComponents {
                 chassis: SkuComponentChassis::default(),
                 cpus: Vec::new(),
@@ -923,20 +1018,25 @@ mod tests {
 
     #[test]
     fn v5_drive_size_out_of_range() {
-        let diffs = v5_storage_diffs(
+        value_scenarios!(run = |(min, max)| v5_storage_diffs(
             vec![drive(PATH_A, 1_920_000)],
-            vec![expected(
-                1,
-                Some(3_800_000),
-                Some(4_000_000),
-                &[r"0000:04:00\.0"],
-            )],
+            vec![expected(1, min, max, &[r"0000:04:00\.0"])],
         );
-        assert!(
-            diffs
-                .iter()
-                .any(|d| d.contains("outside expected size range")),
-            "got {diffs:?}"
+            "drive below a two-sided range" {
+                (Some(3_800_000), Some(4_000_000)) => vec![format!(
+                    "Storage drive (path {PATH_A}, size 1920000 MB) is outside expected size range 3800000-4000000 MB"
+                )],
+            }
+            "drive below the lower bound" {
+                (Some(3_800_000), None) => vec![format!(
+                    "Storage drive (path {PATH_A}, size 1920000 MB) is outside expected size range 3800000-* MB"
+                )],
+            }
+            "drive above the upper bound" {
+                (None, Some(1_000_000)) => vec![format!(
+                    "Storage drive (path {PATH_A}, size 1920000 MB) is outside expected size range *-1000000 MB"
+                )],
+            }
         );
     }
 

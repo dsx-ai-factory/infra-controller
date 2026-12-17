@@ -51,13 +51,13 @@ func TestClient_Authenticate(t *testing.T) {
 
 				switch r.URL.Path {
 				case "/v2/org/test-org/nico/metadata":
-					_, _ = io.WriteString(w, `{"version":"`+tt.metadataVersion+`"}`)
+					_, _ = io.WriteString(w, `{"version":"`+tt.metadataVersion+`","buildTime":"2026-01-15T12:00:00Z"}`)
 				case "/v2/org/test-org/nico/infrastructure-provider/current":
-					_, _ = io.WriteString(w, `{"id":"provider-1"}`)
+					_, _ = io.WriteString(w, `{"id":"provider-1","org":"test-org","orgDisplayName":null,"created":"2026-01-15T12:00:00Z","updated":"2026-01-15T12:00:00Z"}`)
 				case "/v2/org/test-org/nico/tenant/current":
-					_, _ = io.WriteString(w, `{"id":"tenant-1"}`)
+					_, _ = io.WriteString(w, `{"id":"tenant-1","org":"test-org","orgDisplayName":null,"capabilities":{},"created":"2026-01-15T12:00:00Z","updated":"2026-01-15T12:00:00Z"}`)
 				case "/v2/org/test-org/nico/site":
-					_, _ = io.WriteString(w, `[{"id":"site-1","name":"site-1"}]`)
+					_, _ = io.WriteString(w, `[{"id":"site-1","name":"site-1","description":null,"org":"test-org","infrastructureProviderId":"provider-1","siteControllerVersion":null,"siteAgentVersion":null,"registrationToken":null,"registrationTokenExpiration":null,"serialConsoleHostname":null,"isSerialConsoleEnabled":false,"serialConsoleIdleTimeout":null,"serialConsoleMaxSessionLength":null,"isOnline":true,"status":"Registered","statusHistory":[],"location":null,"contact":null,"machineStats":null,"gpuStats":null,"capabilities":{"nativeNetworking":true,"networkSecurityGroup":true,"nvLinkPartition":false,"flow":false,"imageBasedOperatingSystem":false,"vpcSlaac":false,"dpsPowerManagement":false},"created":"2026-01-15T12:00:00Z","updated":"2026-01-15T12:00:00Z"}]`)
 				case "/v2/org/test-org/nico/vpc":
 					_, _ = io.WriteString(w, `[]`)
 				default:

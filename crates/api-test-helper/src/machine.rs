@@ -20,8 +20,10 @@ use std::time;
 
 use carbide_uuid::machine::MachineId;
 use eyre::ContextCompat;
+use rpc::forge::admin_power_control_request::SystemPowerControl;
 use rpc::forge::{
-    AdminForceDeleteMachineRequest, AdminForceDeleteMachineResponse, Machine, MachinesByIdsRequest,
+    AdminForceDeleteMachineRequest, AdminForceDeleteMachineResponse, AdminPowerControlRequest,
+    Machine, MachinesByIdsRequest,
 };
 
 use crate::api_client;
@@ -40,7 +42,22 @@ pub async fn force_delete(
     .await
 }
 
-pub async fn get_by_id(addrs: &[SocketAddr], machine_id: &MachineId) -> eyre::Result<Machine> {
+/// Force-restarts a machine through Core and its configured BMC.
+pub async fn restart(addrs: &[SocketAddr], machine_id: MachineId) -> eyre::Result<()> {
+    api_client::call(addrs, "AdminPowerControl", |mut client| async move {
+        client
+            .admin_power_control(AdminPowerControlRequest {
+                machine_id: Some(machine_id.to_string()),
+                action: SystemPowerControl::ForceRestart as i32,
+                ..Default::default()
+            })
+            .await
+    })
+    .await?;
+    Ok(())
+}
+
+pub async fn get_by_id(addrs: &[SocketAddr], machine_id: &MachineId) -> eyre::Result<Box<Machine>> {
     let request = MachinesByIdsRequest {
         machine_ids: vec![*machine_id],
         include_history: false,
@@ -53,6 +70,7 @@ pub async fn get_by_id(addrs: &[SocketAddr], machine_id: &MachineId) -> eyre::Re
         .machines
         .into_iter()
         .next()
+        .map(Box::new)
         .ok_or_else(|| eyre::eyre!("machine {machine_id} was not returned by FindMachinesByIds"))
 }
 

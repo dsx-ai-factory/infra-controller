@@ -20,8 +20,8 @@ use model::attestation::profile::{
 };
 use sqlx::PgConnection;
 
-use crate::db_read::DbReader;
-use crate::{DatabaseError, DatabaseResult};
+use crate::db_read::{AsDbReader, DbReader};
+use crate::{DatabaseError, DatabaseResult, Transaction};
 
 const KIND: &str = "attestation profile";
 
@@ -76,10 +76,20 @@ pub async fn find(
         .map_err(|error| DatabaseError::query(query, error))
 }
 
-/// Reads one profile and holds it against concurrent writers, so a caller can
-/// compare versions and write inside the same transaction.
+/// Reads and locks the matching profile so the caller can compare versions and
+/// write in the same transaction. Returns `None` if no profile matches.
+///
+/// A project transaction is required; a bare connection is rejected:
+///
+/// ```compile_fail
+/// async fn lock_profile(connection: &mut sqlx::PgConnection) {
+///     db::attestation_profile::find_for_update(connection, "any")
+///         .await
+///         .unwrap();
+/// }
+/// ```
 pub async fn find_for_update(
-    txn: &mut PgConnection,
+    txn: &mut Transaction<'_>,
     hardware_class: &str,
 ) -> DatabaseResult<Option<AttestationProfile>> {
     let query = "SELECT hardware_class, version, policy_document, updated_at, updated_by
@@ -98,15 +108,16 @@ pub async fn find_for_update(
 /// An exact class match wins over `any`, and an endpoint with no class reaches
 /// `any` too, since a profile written for everything is one an operator meant
 /// to apply to hardware they had not classified either.
-pub async fn resolve<DB>(
+///
+/// Each attempted lookup borrows the supplied [`AsDbReader`]; this helper
+/// starts no transaction. A shared snapshot depends on the caller's handle
+/// and isolation level.
+pub async fn resolve<DB: AsDbReader>(
     db: &mut DB,
     recorded_class: Option<&str>,
-) -> DatabaseResult<ProfileResolution>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> DatabaseResult<ProfileResolution> {
     if let Some(recorded_class) = recorded_class
-        && let Some(profile) = find(&mut *db, recorded_class).await?
+        && let Some(profile) = find(db.as_db_reader(), recorded_class).await?
     {
         return Ok(ProfileResolution::Resolved {
             profile,
@@ -114,7 +125,7 @@ where
         });
     }
 
-    match find(db, ANY_HARDWARE_CLASS).await? {
+    match find(db.as_db_reader(), ANY_HARDWARE_CLASS).await? {
         Some(profile) => Ok(ProfileResolution::Resolved {
             profile,
             used_any_fallback: true,
@@ -202,6 +213,7 @@ mod test {
     use sqlx::Connection;
 
     use super::*;
+    use crate::TransactionVending as _;
 
     const OPERATOR: &str = "external-role/nico-admin";
 
@@ -225,14 +237,16 @@ mod test {
     #[crate::sqlx_test]
     async fn attestation_profile_queries_survive_added_columns(pool: sqlx::PgPool) {
         let mut api_connection = pool.acquire().await.unwrap();
-        let mut txn = api_connection.begin().await.unwrap();
+        let mut txn = crate::Transaction::begin_inner(&mut api_connection)
+            .await
+            .unwrap();
         exercise_profile_queries(&mut txn).await;
         // Release the row lock and fixture, but keep the connection's cached statements.
         txn.rollback().await.unwrap();
         assert!(api_connection.cached_statements_size() > 0);
 
         // A migration commits on another connection while the API connection stays open.
-        let mut migration = pool.begin().await.unwrap();
+        let mut migration = pool.txn_begin().await.unwrap();
         sqlx::raw_sql(
             "SET LOCAL lock_timeout = '5s';
              ALTER TABLE attestation_profiles ADD COLUMN test_added_column text;",
@@ -242,7 +256,9 @@ mod test {
         .unwrap();
         migration.commit().await.unwrap();
 
-        let mut txn = api_connection.begin().await.unwrap();
+        let mut txn = crate::Transaction::begin_inner(&mut api_connection)
+            .await
+            .unwrap();
         let updated = exercise_profile_queries(&mut txn).await;
         txn.commit().await.unwrap();
 
@@ -253,7 +269,7 @@ mod test {
         assert_profile(&stored, &updated);
     }
 
-    async fn exercise_profile_queries(txn: &mut PgConnection) -> AttestationProfile {
+    async fn exercise_profile_queries(txn: &mut Transaction<'_>) -> AttestationProfile {
         // Both the insert default and update use `now()`, which is fixed for this transaction.
         let transaction_time: DateTime<Utc> = sqlx::query_scalar("SELECT now()")
             .fetch_one(&mut *txn)
@@ -327,7 +343,7 @@ mod test {
 
     #[crate::sqlx_test]
     async fn create_stores_a_policy_that_reads_back_unchanged(pool: sqlx::PgPool) {
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
 
         let created = create(
             &mut txn,
@@ -360,7 +376,7 @@ mod test {
 
     #[crate::sqlx_test]
     async fn a_class_can_hold_only_one_profile(pool: sqlx::PgPool) {
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
         create(
             &mut txn,
             "dell-inc_poweredge-r750",
@@ -387,7 +403,7 @@ mod test {
 
     #[crate::sqlx_test]
     async fn update_moves_the_version_on_and_refuses_a_stale_one(pool: sqlx::PgPool) {
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
         let created = create(
             &mut txn,
             "dell-inc_poweredge-r750",
@@ -445,7 +461,7 @@ mod test {
     async fn delete_refuses_a_stale_version_and_a_later_create_cannot_be_mistaken_for_the_old_row(
         pool: sqlx::PgPool,
     ) {
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
         let created = create(
             &mut txn,
             "dell-inc_poweredge-r750",
@@ -567,7 +583,7 @@ mod test {
         ];
 
         for case in cases {
-            let mut txn = pool.begin().await.unwrap();
+            let mut txn = pool.txn_begin().await.unwrap();
             for class in case.stored {
                 create(&mut txn, class, &gpu_allowlist(), OPERATOR)
                     .await
@@ -583,7 +599,7 @@ mod test {
 
     #[crate::sqlx_test]
     async fn list_orders_by_class(pool: sqlx::PgPool) {
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
         let all = policy(AttesterSelectionMode::All, vec![]);
         for class in ["dell-inc_poweredge-r750", "any", "nvidia_dgx-gb200"] {
             create(&mut txn, class, &all, OPERATOR).await.unwrap();

@@ -119,7 +119,9 @@ fn build_exploration_report(
             boot_order: None,
             bios_version: None,
             serial_console_ssh_port: None,
+            serial_console_ipmi_port: None,
             processors: None,
+            part_number: None,
         }],
         chassis: vec![Chassis {
             model: Some(model.to_string()),
@@ -127,6 +129,8 @@ fn build_exploration_report(
             manufacturer: Some(vendor.to_string()),
             part_number: None,
             serial_number: None,
+            sku: None,
+            assemblies: Vec::new(),
             network_adapters: vec![],
             compute_tray_index: None,
             physical_slot_number: None,
@@ -151,7 +155,6 @@ fn build_exploration_report(
         lockdown_status: None,
         power_shelf_id: None,
         switch_id: None,
-        remediation_error: None,
         ..Default::default()
     }
 }

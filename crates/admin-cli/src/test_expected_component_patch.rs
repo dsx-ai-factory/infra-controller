@@ -30,9 +30,9 @@ use hyper::service::service_fn;
 use hyper::{Request, Response, header};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use prost::Message;
+use rpc::carbide_api_client::{CarbideApiClient, EXPECTED_SWITCH_UPDATE_MASK_HEADER};
+use rpc::carbide_tls_client::{ApiConfig, CarbideClientConfig};
 use rpc::forge;
-use rpc::forge_api_client::{EXPECTED_SWITCH_UPDATE_MASK_HEADER, ForgeApiClient};
-use rpc::forge_tls_client::{ApiConfig, ForgeClientConfig};
 use tokio::net::TcpListener;
 use tonic::Code;
 
@@ -77,6 +77,71 @@ async fn confirmed_erases_call_their_delete_rpc_once() {
         },
     )
     .await;
+}
+
+/// Verifies that each new flag reaches Core on the intended RPC, including
+/// signatures that must default to refusing deletion of live inventory.
+#[tokio::test]
+async fn expected_machine_actual_inventory_override_reaches_core() {
+    const FLAG: &str = "--allow-delete-with-actual-inventory";
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    serde_json::to_writer(
+        file.as_file_mut(),
+        &serde_json::json!({
+            "expected_machines": [],
+            "allow_delete_with_actual_inventory": true,
+        }),
+    )
+    .unwrap();
+    let filename = file.path().to_str().unwrap();
+    for (command, args, method, expected) in [
+        // An explicit single-delete flag must reach the request.
+        ("delete", vec![MAC, FLAG], "DeleteExpectedMachine", true),
+        // A field in the JSON cannot override the guard without the CLI flag.
+        (
+            "replace-all",
+            vec!["--filename", filename],
+            "ReplaceAllExpectedMachines",
+            false,
+        ),
+        // The flag comes from Clap rather than the JSON file.
+        (
+            "replace-all",
+            vec!["--filename", filename, FLAG],
+            "ReplaceAllExpectedMachines",
+            true,
+        ),
+        // Erase with the override is an empty replacement.
+        (
+            "erase",
+            vec!["--confirm", FLAG],
+            "ReplaceAllExpectedMachines",
+            true,
+        ),
+    ] {
+        let mut cli = vec!["expected-machine", command];
+        cli.extend(args);
+        let (result, requests) = dispatch(&cli, Code::Ok).await;
+        result.unwrap();
+        assert_methods(&requests, &[method]);
+        let request = &requests[0];
+        let actual = match command {
+            "delete" => {
+                request
+                    .decode::<forge::ExpectedMachineRequest>()
+                    .allow_delete_with_actual_inventory
+            }
+            "replace-all" | "erase" => {
+                let replacement = request.decode::<forge::ExpectedMachineList>();
+                if command == "erase" {
+                    assert!(replacement.expected_machines.is_empty());
+                }
+                replacement.allow_delete_with_actual_inventory
+            }
+            _ => unreachable!(),
+        };
+        assert_eq!(actual, expected, "{cli:?}");
+    }
 }
 
 #[tokio::test]
@@ -202,10 +267,12 @@ async fn machine_flags_select_only_supplied_fields() {
                 bmc_retain_credentials: Some(false),
                 host_lifecycle_profile: Some(forge::HostLifecycleProfile {
                     disable_lockdown: Some(false),
+                    retain_hbn_config_on_boot: None,
                 }),
                 dpu_mode: Some(forge::DpuMode::Unspecified as i32),
                 bmc_ip_allocation: Some(forge::BmcIpAllocationType::Auto as i32),
                 metadata: Some(forge::Metadata::default()),
+                replace_dpu_loopbacks: true,
                 ..Default::default()
             },
         },
@@ -225,6 +292,28 @@ async fn machine_flags_select_only_supplied_fields() {
                 id: Some(rpc_id()),
                 host_lifecycle_profile: Some(forge::HostLifecycleProfile {
                     disable_lockdown: Some(false),
+                    retain_hbn_config_on_boot: None,
+                }),
+                ..Default::default()
+            },
+        },
+        Case {
+            scenario: "standalone retain-hbn-config-on-boot flag selects only the nested lifecycle field",
+            args: vec![
+                "expected-machine",
+                "patch",
+                "--id",
+                ID,
+                "--retain-hbn-config-on-boot",
+                "true",
+            ],
+            methods: &["PatchExpectedMachine"],
+            paths: &["host_lifecycle_profile.retain_hbn_config_on_boot"],
+            expected: forge::ExpectedMachine {
+                id: Some(rpc_id()),
+                host_lifecycle_profile: Some(forge::HostLifecycleProfile {
+                    disable_lockdown: None,
+                    retain_hbn_config_on_boot: Some(true),
                 }),
                 ..Default::default()
             },
@@ -243,6 +332,7 @@ async fn machine_flags_select_only_supplied_fields() {
             paths: &["host_nics"],
             expected: forge::ExpectedMachine {
                 id: Some(rpc_id()),
+                replace_dpu_loopbacks: true,
                 host_nics: vec![
                     forge::ExpectedInterface {
                         mac_address: Some("00:11:22:33:44:66".to_string()),
@@ -299,10 +389,12 @@ async fn machine_files_preserve_their_metadata_and_interface_selection_contract(
         scenario: &'static str,
         filename: &'static str,
         paths: &'static [&'static str],
+        replace_dpu_loopbacks: bool,
     }
     for case in [
         Case {
             scenario: "omitted metadata clears its leaves while omitted interfaces preserve",
+            replace_dpu_loopbacks: false,
             filename: concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/testdata/expected-machine-patch-omitted.json"
@@ -318,6 +410,7 @@ async fn machine_files_preserve_their_metadata_and_interface_selection_contract(
         },
         Case {
             scenario: "null metadata clears its leaves and an empty interface list replaces",
+            replace_dpu_loopbacks: true,
             filename: concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/testdata/expected-machine-patch-empty.json"
@@ -350,6 +443,7 @@ async fn machine_files_preserve_their_metadata_and_interface_selection_contract(
                 bmc_password: "file-password".to_string(),
                 chassis_serial_number: "FILE-001".to_string(),
                 metadata: Some(forge::Metadata::default()),
+                replace_dpu_loopbacks: case.replace_dpu_loopbacks,
                 ..Default::default()
             }),
             "{}",
@@ -561,6 +655,39 @@ async fn unsupported_machine_patches_use_the_original_read_merge_update() {
                 }),
                 host_nics: Vec::new(),
                 replace_host_nics: true,
+                replace_dpu_loopbacks: true,
+                #[allow(deprecated)]
+                dpf_enabled: true,
+                is_dpf_enabled: None,
+                ..stored_machine()
+            },
+        },
+        Case {
+            scenario: "legacy lockdown patch keeps the stored retain-hbn-config-on-boot designation",
+            args: &[
+                "expected-machine",
+                "patch",
+                "--id",
+                ID,
+                "--disable-lockdown",
+                "true",
+            ],
+            patch_reply: PatchReply::Grpc(Code::Unimplemented),
+            lookup_id: Some(ID),
+            methods: &[
+                "PatchExpectedMachine",
+                "GetExpectedMachine",
+                "UpdateExpectedMachine",
+            ],
+            selector: forge::ExpectedMachineRequest {
+                id: Some(rpc_id()),
+                ..Default::default()
+            },
+            expected: forge::ExpectedMachine {
+                host_lifecycle_profile: Some(forge::HostLifecycleProfile {
+                    disable_lockdown: Some(true),
+                    retain_hbn_config_on_boot: Some(true),
+                }),
                 #[allow(deprecated)]
                 dpf_enabled: true,
                 is_dpf_enabled: None,
@@ -587,6 +714,7 @@ async fn unsupported_machine_patches_use_the_original_read_merge_update() {
                 "UpdateExpectedMachine",
             ],
             selector: forge::ExpectedMachineRequest {
+                allow_delete_with_actual_inventory: false,
                 bmc_mac_address: MAC.to_string(),
                 id: None,
             },
@@ -621,6 +749,7 @@ async fn unsupported_machine_patches_use_the_original_read_merge_update() {
                 "UpdateExpectedMachine",
             ],
             selector: forge::ExpectedMachineRequest {
+                allow_delete_with_actual_inventory: false,
                 bmc_mac_address: MAC.to_string(),
                 id: None,
             },
@@ -862,6 +991,37 @@ async fn switch_lookup_without_an_id_uses_the_original_mac_update_and_mask() {
     );
 }
 
+/// An older site has no `retain_hbn_config_on_boot` field. The legacy update would drop it
+/// and still answer OK, so the CLI would report a designation the site never
+/// stored and never validated. Fail before the legacy write instead.
+#[tokio::test]
+async fn legacy_fallback_rejects_a_retain_hbn_config_on_boot_designation() {
+    let (result, requests) = dispatch_with_replies(
+        &[
+            "expected-machine",
+            "patch",
+            "--id",
+            ID,
+            "--retain-hbn-config-on-boot",
+            "true",
+        ],
+        PatchReply::Grpc(Code::Unimplemented),
+        Code::Ok,
+        Some(ID),
+    )
+    .await;
+    let error =
+        result.expect_err("the legacy update cannot store a retain-hbn-config-on-boot designation");
+    assert!(
+        error
+            .to_string()
+            .contains("retain-hbn-config-on-boot designation"),
+        "unexpected error: {error}"
+    );
+    // The legacy read/merge/update must not run at all.
+    assert_methods(&requests, &["PatchExpectedMachine"]);
+}
+
 #[tokio::test]
 async fn core_patch_errors_propagate_without_legacy_fallback() {
     struct Case {
@@ -933,6 +1093,7 @@ async fn machine_and_switch_selectors_reach_their_delete_or_show_rpc() {
                 assert_eq!(
                     request.decode::<forge::ExpectedMachineRequest>(),
                     forge::ExpectedMachineRequest {
+                        allow_delete_with_actual_inventory: false,
                         bmc_mac_address: MAC.to_string(),
                         id: None,
                     },
@@ -947,6 +1108,7 @@ async fn machine_and_switch_selectors_reach_their_delete_or_show_rpc() {
                 assert_eq!(
                     request.decode::<forge::ExpectedMachineRequest>(),
                     forge::ExpectedMachineRequest {
+                        allow_delete_with_actual_inventory: false,
                         bmc_mac_address: String::new(),
                         id: Some(rpc_id()),
                     },
@@ -1164,15 +1326,15 @@ async fn dispatch_with_replies(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let request_timeout = Duration::from_secs(5);
-    let client_config = ForgeClientConfig {
+    let client_config = CarbideClientConfig {
         request_timeout: Some(request_timeout),
         ..Default::default()
     };
     let ctx = RuntimeContext {
-        api_client: ApiClient(ForgeApiClient::new(&ApiConfig::new(
-            &format!("http://{address}"),
-            &client_config,
-        ))),
+        api_client: ApiClient(CarbideApiClient::new(
+            &ApiConfig::new(&format!("http://{address}"), &client_config),
+            carbide_instrument::Instrumentation::noop(),
+        )),
         config: RuntimeConfig {
             format: options.format,
             request_timeout: client_config.request_timeout,
@@ -1272,6 +1434,7 @@ async fn mock_request(
                 }
             } else {
                 forge::ExpectedMachineRequest {
+                    allow_delete_with_actual_inventory: false,
                     bmc_mac_address: MAC.to_string(),
                     id: None,
                 }
@@ -1371,6 +1534,7 @@ async fn mock_request(
         "DeleteAllExpectedMachines" | "DeleteAllExpectedSwitches" | "DeleteAllExpectedRacks" => {
             grpc_reply(Vec::new(), Code::Ok)
         }
+        "ReplaceAllExpectedMachines" => grpc_reply(Vec::new(), Code::Ok),
         "UpdateExpectedMachine" | "UpdateExpectedPowerShelf" | "UpdateExpectedSwitch" => {
             grpc_reply(Vec::new(), legacy_code)
         }
@@ -1396,6 +1560,10 @@ fn stored_machine() -> forge::ExpectedMachine {
             mac_address: Some("00:11:22:33:44:66".to_string()),
             ..Default::default()
         }],
+        host_lifecycle_profile: Some(forge::HostLifecycleProfile {
+            disable_lockdown: None,
+            retain_hbn_config_on_boot: Some(true),
+        }),
         ..Default::default()
     }
 }
@@ -1430,7 +1598,7 @@ fn grpc_reply(payload: Vec<u8>, code: Code) -> Response<UnsyncBoxBody<Bytes, Inf
     data.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes());
     data.extend_from_slice(&payload);
     let mut trailers = hyper::HeaderMap::new();
-    trailers.insert("grpc-status", (code as i32).to_string().parse().unwrap());
+    trailers.insert("grpc-status", header::HeaderValue::from(code as i32));
     if code != Code::Ok {
         trailers.insert("grpc-message", header::HeaderValue::from_static(CORE_ERROR));
     }

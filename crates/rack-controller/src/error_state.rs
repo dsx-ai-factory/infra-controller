@@ -18,8 +18,7 @@
 //! Handler for RackState::Error.
 
 use carbide_rack_controller::context::RackStateHandlerContextObjects;
-use carbide_rack_controller::maintenance::first_maintenance_state;
-use carbide_rack_controller::ready::all_components_ready;
+use carbide_rack_controller::ready::detect_component_failure;
 use carbide_uuid::rack::RackId;
 use model::rack::{Rack, RackConfig, RackErrorRecoveryPolicy, RackState};
 use state_controller::state_handler::{
@@ -31,71 +30,29 @@ use crate as carbide_rack_controller;
 pub async fn handle_error(
     id: &RackId,
     _state: &mut Rack,
-    config: &RackConfig,
+    _config: &RackConfig,
     cause: &str,
-    recovery_policy: RackErrorRecoveryPolicy,
+    _recovery_policy: RackErrorRecoveryPolicy,
     ctx: &mut StateHandlerContext<'_, RackStateHandlerContextObjects>,
 ) -> Result<StateHandlerOutcome<RackState>, StateHandlerError> {
-    if let Some(scope) = &config.maintenance_requested {
-        let activities_desc = if scope.activities.is_empty() {
-            "all non-power activities".to_string()
-        } else {
-            scope
-                .activities
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        if scope.is_full_rack() {
-            tracing::info!(
-                rack_id = %id,
-                activity_description = %activities_desc,
-                "Rack on-demand maintenance requested from Error state (full rack, activities), transitioning to Maintenance",
-            );
-        } else {
-            tracing::info!(
-                rack_id = %id,
-                requested_machine_count = scope.machine_ids.len(),
-                requested_switch_count = scope.switch_ids.len(),
-                requested_power_shelf_count = scope.power_shelf_ids.len(),
-                activity_description = %activities_desc,
-                "Rack on-demand maintenance requested from Error state (partial: machines, switches, power shelves, activities), transitioning to Maintenance",
-            );
-        }
-        let txn = ctx.services.db_pool.begin().await?;
-        return Ok(StateHandlerOutcome::transition(RackState::Maintenance {
-            maintenance_state: first_maintenance_state(scope),
-        })
-        .with_txn(txn));
-    }
-
-    if recovery_policy == RackErrorRecoveryPolicy::MaintenanceRequestRequired {
-        tracing::error!(
-            rack_id = %id,
-            cause = %cause,
-            "Rack maintenance failed; a new maintenance request is required",
-        );
-
-        return Ok(StateHandlerOutcome::wait(format!(
-            "rack maintenance failed: {cause}"
-        )));
-    }
-
-    if all_components_ready(id, ctx).await? {
+    // Maintenance failures belong to the rack's NVLink Domain; a rack left in
+    // Error by its former maintenance recovers once its components do.
+    let Some(current_cause) = detect_component_failure(id, ctx).await? else {
         tracing::info!(
             rack_id = %id,
-            "Rack components all Ready, transitioning from Error back to Ready",
+            "No terminal component failure remains, transitioning rack from Error back to Ready",
         );
-        let txn = ctx.services.db_pool.begin().await?;
-        return Ok(StateHandlerOutcome::transition(RackState::Ready).with_txn(txn));
+        return Ok(StateHandlerOutcome::transition(RackState::Ready));
+    };
+
+    if current_cause != cause {
+        return Ok(StateHandlerOutcome::transition(RackState::Error {
+            cause: current_cause,
+            certificate_failure: None,
+            recovery_policy: RackErrorRecoveryPolicy::ComponentsReady,
+        }));
     }
 
-    tracing::error!(
-        rack_id = %id,
-        cause = %cause,
-        "Rack is in error state",
-    );
     Ok(StateHandlerOutcome::wait(format!(
         "rack in error state: {}",
         cause

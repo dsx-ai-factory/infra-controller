@@ -40,6 +40,7 @@ struct SwitchShow {
 #[derive(Debug)]
 struct SwitchRecord {
     id: String,
+    rack_id: String,
     name: String,
     state_display: super::StateDisplay,
     slot_number: String,
@@ -67,6 +68,7 @@ pub(super) async fn show_html(state: AxumState<Arc<Api>>) -> Response {
             let config = switch.config.unwrap_or_default();
             SwitchRecord {
                 id: switch.id.map(|id| id.to_string()).unwrap_or_default(),
+                rack_id: switch.rack_id.map(|id| id.to_string()).unwrap_or_default(),
                 name: config.name,
                 state_display,
                 slot_number: switch
@@ -144,7 +146,6 @@ struct SwitchDetail {
     name: String,
     slot_number: String,
     tray_index: String,
-    enable_nmxc: bool,
     lifecycle_detail: super::LifecycleDetail,
     power_state: Option<String>,
     health_status: Option<String>,
@@ -153,6 +154,7 @@ struct SwitchDetail {
     nvos_ports: Vec<SwitchNvosPortRecord>,
     metadata_detail: super::MetadataDetail,
     health_detail: super::HealthDetail,
+    health_panel: Option<super::health::HealthPanel>,
     history: StateHistoryTable,
 }
 
@@ -246,12 +248,7 @@ impl SwitchDetail {
         let lifecycle = status.and_then(|s| s.lifecycle.clone()).unwrap_or_default();
         let power_state = status.and_then(|s| s.power_state.clone());
         let health_status = status.and_then(|s| s.health_status.clone());
-        let health_detail = super::HealthDetail::new(
-            format!("/admin/switch/{id}/health"),
-            "Go to Switch health reports",
-            status.and_then(|s| s.health.clone()),
-            status.map(|s| s.health_sources.clone()).unwrap_or_default(),
-        );
+        let health_detail = super::HealthDetail::new(status.and_then(|s| s.health.clone()));
         let metadata_detail = super::MetadataDetail {
             metadata: switch.metadata.unwrap_or_default(),
             metadata_version: switch.version,
@@ -272,7 +269,6 @@ impl SwitchDetail {
                 .and_then(|p| p.tray_index)
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| "N/A".to_string()),
-            enable_nmxc: config.enable_nmxc,
             lifecycle_detail: lifecycle.into(),
             power_state,
             health_status,
@@ -281,6 +277,7 @@ impl SwitchDetail {
             nvos_ports,
             metadata_detail,
             health_detail,
+            health_panel: None, // filled in later
             history,
         }
     }
@@ -320,15 +317,23 @@ pub(super) async fn detail(
         }
     };
 
+    let switch_id_parsed = switch.id;
     let mut detail = SwitchDetail::new(switch, history);
     detail.firmware_inventory = FirmwareInventory::load(
         &api,
         detail.bmc_info.as_ref().and_then(|bmc| bmc.ip.as_deref()),
     )
     .await;
+    if let Some(switch_id) = switch_id_parsed {
+        detail.health_panel = super::health::switch_health_panel(&api, switch_id).await;
+    }
     (StatusCode::OK, Html(detail.render().unwrap())).into_response()
 }
 
+#[expect(
+    clippy::result_large_err,
+    reason = "page-loading failures carry HTTP responses returned directly to Axum"
+)]
 async fn fetch_switch(api: &Api, switch_id: &str) -> Result<Option<rpc::forge::Switch>, Response> {
     let switch_id_parsed = match SwitchId::from_str(switch_id) {
         Ok(id) => id,

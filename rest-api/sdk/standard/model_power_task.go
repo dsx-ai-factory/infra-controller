@@ -35,7 +35,7 @@ type PowerTask struct {
 	OverrideReadinessCheck bool `json:"overrideReadinessCheck"`
 	// Complete recorded selection grouped by type, using external inventory IDs available at read time. Null with targetsError when any external target metadata is unavailable; an empty array with no error means an explicitly empty selection. Groups follow Flow's component-type name order; IDs retain recorded UUID order, including repeated external IDs. IDs are not sorted by their external values or deduplicated across types.
 	Targets []PowerTaskTargetGroup `json:"targets"`
-	// Null when rackId and the complete target selection are available. Missing metadata reports `Unsupported`; missing, empty, or purged inventory identities report `NotLinked`. Malformed metadata reports `InvalidResponse`; lookup failures retain their error category. `LimitExceeded` means the recorded target identifiers alone exceed the proxy response allowance, or external metadata was removed to meet that allowance. Any error makes rackId and targets null, without removing the task or returning a partial selection.
+	// Null when rackId and the complete target selection are available. Missing metadata reports `Unsupported`; missing, empty, or purged inventory identities report `NotLinked`. Malformed metadata reports `InvalidResponse`; lookup failures retain their error category. `LimitExceeded` means the recorded target identifiers alone exceed the proxy response allowance, or the tray endpoint removed external metadata to meet that allowance. The rack endpoint preserves metadata and fails the whole request if replacing nonempty successful waiting context lists with `LimitExceeded` cannot make the response fit. Any error makes rackId and targets null, without removing the task or returning a partial selection.
 	TargetsError NullablePowerReadError `json:"targetsError"`
 	// `Pending` includes Flow `Waiting` and admitted `Pending`; `Running` does not prove hardware dispatch. `Unknown` represents an unrecognized service value.
 	Status string `json:"status"`
@@ -45,7 +45,7 @@ type PowerTask struct {
 	Updated NullableTime `json:"updated"`
 	// Recorded execution start; null until recorded.
 	Started NullableTime `json:"started"`
-	// `Selected` means a recorded target; `RackAffected` means the task selects a shelf in this tray's current rack and can affect this tray without selecting it.
+	// `Selected` means a recorded target; `RackAffected` means the task selects a shelf in this tray's current rack and can affect this tray without selecting it. `Unknown` represents an unrecognized or unspecified service value, including root rack task records; their per-member task references supply relevance.
 	Relevance string `json:"relevance"`
 	// Present for every Flow `Waiting` task, which reports public status `Pending`, and null for every other task. When an older service doesn't supply the context, both lists are empty and `error` is `Unsupported`. Neither list establishes a definitive blocker, queue position or future execution order.
 	WaitingContext NullablePowerTaskWaitingContext `json:"waitingContext"`
@@ -192,7 +192,7 @@ func (o *PowerTask) GetTargets() []PowerTaskTargetGroup {
 }
 
 // GetTargetsOk returns a tuple with the Targets field value
-// and a boolean to check if the value has been set.
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *PowerTask) GetTargetsOk() ([]PowerTaskTargetGroup, bool) {
 	if o == nil || IsNil(o.Targets) {
 		return nil, false
@@ -409,48 +409,6 @@ func (o PowerTask) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *PowerTask) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"id",
-		"rackId",
-		"operation",
-		"overrideReadinessCheck",
-		"targets",
-		"targetsError",
-		"status",
-		"created",
-		"updated",
-		"started",
-		"relevance",
-		"waitingContext",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	nullableRequiredProperties := map[string]struct{}{
-		"rackId":         {},
-		"targets":        {},
-		"targetsError":   {},
-		"created":        {},
-		"updated":        {},
-		"started":        {},
-		"waitingContext": {},
-	}
-	for _, requiredProperty := range requiredProperties {
-		_, nullable := nullableRequiredProperties[requiredProperty]
-		if value, exists := allProperties[requiredProperty]; !exists || (value == nil && !nullable) {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varPowerTask := _PowerTask{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -463,6 +421,61 @@ func (o *PowerTask) UnmarshalJSON(data []byte) (err error) {
 	*o = PowerTask(varPowerTask)
 
 	return err
+}
+
+func (o *PowerTask) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"id",
+		"operation",
+		"overrideReadinessCheck",
+		"status",
+		"relevance",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into PowerTask")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["rackId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "rackId")
+	}
+	if _, exists := allProperties["targets"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "targets")
+	}
+	if _, exists := allProperties["targetsError"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "targetsError")
+	}
+	if _, exists := allProperties["created"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "created")
+	}
+	if _, exists := allProperties["updated"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "updated")
+	}
+	if _, exists := allProperties["started"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "started")
+	}
+	if _, exists := allProperties["waitingContext"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "waitingContext")
+	}
+
+	varPowerTask := _PowerTask{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varPowerTask)
+	if err != nil {
+		return err
+	}
+
+	*o = PowerTask(varPowerTask)
+	return nil
 }
 
 type NullablePowerTask struct {

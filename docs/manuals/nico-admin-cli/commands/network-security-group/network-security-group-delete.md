@@ -11,8 +11,7 @@ group
 
 ```text
 nico-admin-cli network-security-group delete <-i|--id>
-<-t|--tenant-organization-id> [--extended]
-[--sort-by] [-h|--help]
+<-t|--tenant-organization-id> [-h|--help]
 ```
 
 ## DESCRIPTION
@@ -29,27 +28,9 @@ Network security group ID to delete
 
 Tenant organization ID of the network security group
 
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
-
 `-h, --help`
 
-Print help (see a summary with -h)
+Print help (see a summary with '-h')
 
 ## Examples
 

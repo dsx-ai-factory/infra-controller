@@ -9,8 +9,7 @@ nico-admin-cli-machine - Machine related handling
 ## SYNOPSIS
 
 ```text
-nico-admin-cli machine [--extended] [--sort-by]
-[-h|--help] <subcommands>
+nico-admin-cli machine [-h|--help] <subcommands>
 ```
 
 ## DESCRIPTION
@@ -19,33 +18,16 @@ Machine related handling
 
 ## OPTIONS
 
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
-
 `-h, --help`
 
-Print help (see a summary with -h)
+Print help
 
 ## Subcommands
 
 | Subcommand | Description |
 |---|---|
 | [`show`](./machine-show.md) | Display Machine information |
+| [`states`](./machine-states.md) | Display machine lifecycle states without full records |
 | [`network`](./machine-network.md) | Networking information |
 | [`health-report`](./machine-health-report.md) | Manage health report sources |
 | [`reboot`](./machine-reboot.md) | Reboot a machine |

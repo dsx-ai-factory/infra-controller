@@ -19,11 +19,15 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bmc_explorer::test_support::generate_managed_host_reports;
 use bmc_mock::HardwareType;
-use carbide_site_explorer::config::{SiteExplorerConfig, SiteExplorerExploreMode};
+use bmc_platform::{PowerState as BmcPowerState, ResetType};
+use carbide_instrument::testing::capture_logs_on_current_thread;
+use carbide_secrets::credentials::Credentials;
+use carbide_site_explorer::config::SiteExplorerConfig;
 use carbide_test_harness::network::segment::TestNetworkSegment;
 use carbide_test_harness::prelude::*;
 use carbide_test_harness::test_support::fixture_config::{
@@ -32,9 +36,11 @@ use carbide_test_harness::test_support::fixture_config::{
 use carbide_uuid::machine::{MachineId, MachineType};
 use db::explored_endpoints::EndpointReportNotCurrent;
 use db::sku::CURRENT_SKU_VERSION;
-use db::{ConditionalWrite, ObjectFilter};
+use db::work_lock_manager::{self, AcquireLockError, WorkerId};
+use db::{ConditionalWrite, ObjectFilter, TransactionVending as _};
 use itertools::Itertools;
 use mac_address::MacAddress;
+use model::allocation_type::AllocationType;
 use model::bmc_suppression::{BmcSuppressionSource, BmcSuppressionSubsystem, NewBmcSuppression};
 use model::expected_machine::{ExpectedMachine, ExpectedMachineData};
 use model::hardware_info::{DmiData, HardwareInfo};
@@ -46,7 +52,7 @@ use model::machine::{
 use model::machine_boot_interface::BootInterfaceSelectionSource;
 use model::metadata::Metadata;
 use model::site_explorer::{
-    BlueFieldOperatingMode, Chassis, ComponentIntegrityEntry, ComputerSystem,
+    BlueFieldOperatingMode, Chassis, ChassisAssembly, ComponentIntegrityEntry, ComputerSystem,
     EndpointExplorationError, EndpointExplorationReport, EndpointType, ExploredDpu,
     ExploredManagedHost, InitialBmcResetPhase, Inventory, NetworkAdapter, PowerState,
     PreingestionState, Service, UefiDevicePath,
@@ -54,11 +60,241 @@ use model::site_explorer::{
 use model::test_support::{DpuConfig, ManagedHostConfig};
 use rpc::forge::GetSiteExplorationRequest;
 use rpc::site_explorer::ExploredDpu as RpcExploredDpu;
+use tokio::sync::{Semaphore, mpsc};
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 use tonic::Request;
 
 use crate::env::{self, Env};
 
 const LAST_RUN_MISSING_CREDENTIAL_KEY: &str = "machines/bmc/site/root";
+
+#[sqlx_test]
+async fn periodic_plan_loads_selected_bmc_credentials_once_with_bounded_concurrency(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = Env::new(pool).await;
+    let mut bmcs = vec![
+        env.new_machine("02:00:00:00:10:01", "Vendor"),
+        env.new_machine("02:00:00:00:10:02", "Vendor"),
+        env.new_machine("02:00:00:00:10:03", "Vendor"),
+        env.new_machine("02:00:00:00:10:04", "Vendor"),
+    ];
+    bmcs.discover_dhcp(env.api()).await?;
+    let alias = "2001:db8::10".parse()?;
+    let selected = [
+        bmcs[0].ip.parse()?,
+        alias,
+        bmcs[1].ip.parse()?,
+        bmcs[2].ip.parse()?,
+    ];
+    let report = EndpointExplorationReport {
+        endpoint_type: EndpointType::Bmc,
+        ..Default::default()
+    };
+    let mut txn = env.pool.txn_begin().await?;
+    let interfaces = db::machine_interface::find_by_mac_address(txn.as_mut(), bmcs[0].mac).await?;
+    db::machine_interface_address::insert(
+        txn.as_mut(),
+        interfaces[0].id,
+        alias,
+        AllocationType::Dhcp,
+    )
+    .await?;
+    for address in selected {
+        db::explored_endpoints::insert(address, &report, false, &mut txn).await?;
+    }
+    db::explored_endpoints::request_exploration_for_addresses(&selected, txn.as_mut()).await?;
+    txn.commit().await?;
+
+    let explorer = env.test_site_explorer(SiteExplorerConfig {
+        explorations_per_run: 0,
+        concurrent_explorations: 2,
+        ..Default::default()
+    });
+    explorer.insert_endpoints(selected.map(|address| (address, report.clone())).to_vec());
+
+    let [stored_mac, missing_mac, failing_mac] = [bmcs[0].mac, bmcs[1].mac, bmcs[2].mac];
+    let missing = EndpointExplorationError::MissingCredentials {
+        key: "missing BMC credential".to_string(),
+        cause: "no credentials exist".to_string(),
+    };
+    let vault_failure = EndpointExplorationError::SecretsEngineError {
+        cause: "injected Vault failure".to_string(),
+    };
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    let (started, mut loads) = mpsc::unbounded_channel();
+    explorer
+        .endpoint_explorer()
+        .set_bmc_root_credential_loader({
+            let (active, peak, release) = (active.clone(), peak.clone(), release.clone());
+            let (missing, vault_failure) = (missing.clone(), vault_failure.clone());
+            move |mac| {
+                let (active, peak, release) = (active.clone(), peak.clone(), release.clone());
+                let started = started.clone();
+                let result = match mac {
+                    mac if mac == stored_mac => Ok(Credentials::new("root", "test-password")),
+                    mac if mac == missing_mac => Err(missing.clone()),
+                    mac if mac == failing_mac => Err(vault_failure.clone()),
+                    _ => panic!("loaded credentials for an endpoint outside the plan"),
+                };
+                Box::pin(async move {
+                    peak.fetch_max(
+                        active.fetch_add(1, Ordering::Relaxed) + 1,
+                        Ordering::Relaxed,
+                    );
+                    started.send(mac).unwrap();
+                    release.acquire().await.unwrap().forget();
+                    active.fetch_sub(1, Ordering::Relaxed);
+                    result
+                })
+            }
+        });
+
+    let release_loads = async {
+        let first = loads.recv().await.unwrap();
+        let second = loads.recv().await.unwrap();
+        assert_eq!(
+            explorer.endpoint_explorer().explore_endpoint_call_count(),
+            0
+        );
+        release.add_permits(1);
+        let third = loads.recv().await.unwrap();
+        release.add_permits(2);
+        [first, second, third]
+    };
+    let (iteration, observed) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(explorer.run_single_iteration(), release_loads)
+    })
+    .await?;
+    iteration?;
+    assert_eq!(peak.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        observed.into_iter().sorted().collect::<Vec<_>>(),
+        [stored_mac, missing_mac, failing_mac],
+    );
+    assert!(
+        loads.try_recv().is_err(),
+        "an alias must not reload credentials"
+    );
+    let calls = explorer
+        .endpoint_explorer()
+        .explore_endpoint_calls
+        .lock()
+        .unwrap();
+    assert_eq!(calls.len(), selected.len());
+    for (address, expected) in
+        selected
+            .into_iter()
+            .zip([Ok(()), Ok(()), Err(missing), Err(vault_failure)])
+    {
+        let call = calls
+            .iter()
+            .find(|call| call.ip_address == address)
+            .unwrap();
+        assert_eq!(call.planned_root.as_ref(), Some(&expected));
+        assert_eq!(call.sitewide_bmc_password_version, Some(0));
+    }
+    assert_eq!(
+        explorer
+            .endpoint_explorer()
+            .sitewide_bmc_password_loads
+            .load(Ordering::Relaxed),
+        1,
+    );
+    Ok(())
+}
+
+#[sqlx_test]
+async fn background_explorer_keeps_work_lock_between_iterations(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Keep using the key that an older replica would request for one iteration.
+    const WORK_KEY: &str = "SiteExplorer::run_single_iteration";
+    let env = Env::new(pool).await;
+    let config = SiteExplorerConfig {
+        run_interval: Duration::from_millis(200),
+        ..SiteExplorerConfig::default()
+    };
+    let enabled = config.enabled.clone();
+    let explorer = env.test_site_explorer(config);
+    let mut contender_tasks = JoinSet::new();
+    let contender = work_lock_manager::start(
+        &mut contender_tasks,
+        env.pool.clone(),
+        Default::default(),
+        env.api().instrumentation().clone(),
+    )
+    .await?;
+
+    let mut explorer_tasks = JoinSet::new();
+    let cancel = CancellationToken::new();
+    explorer.start(&mut explorer_tasks, cancel.clone())?;
+
+    let wait_for_run = async |after: Option<chrono::DateTime<chrono::Utc>>| {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(run) = db::site_explorer_run_status::fetch(&env.pool)
+                    .await
+                    .unwrap()
+                    && after.is_none_or(|after| run.started_at > after)
+                {
+                    assert!(run.success, "Site Explorer failed: {:?}", run.error);
+                    return run.finished_at;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("Site Explorer did not finish an iteration")
+    };
+    let worker_id = async || {
+        sqlx::query_scalar::<_, WorkerId>("SELECT worker_id FROM work_locks WHERE work_key = $1")
+            .bind(WORK_KEY)
+            .fetch_one(&env.pool)
+            .await
+            .expect("Site Explorer did not hold the lock after the iteration")
+    };
+
+    let first_run = wait_for_run(None).await;
+    let owner = worker_id().await;
+    assert!(matches!(
+        contender.try_acquire_lock(WORK_KEY.into()).await,
+        Err(AcquireLockError::WorkAlreadyLocked(_))
+    ));
+    wait_for_run(Some(first_run)).await;
+    assert_eq!(worker_id().await, owner, "the lease changed between runs");
+
+    enabled.store(false, Ordering::Relaxed);
+    let contender_lock = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match contender.try_acquire_lock(WORK_KEY.into()).await {
+                Err(AcquireLockError::WorkAlreadyLocked(_)) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                result => break result,
+            }
+        }
+    })
+    .await??;
+    contender_lock.release().await?;
+    let resumed_at = chrono::Utc::now();
+    enabled.store(true, Ordering::Relaxed);
+    wait_for_run(Some(resumed_at)).await;
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(10), explorer_tasks.join_next())
+        .await?
+        .expect("Site Explorer task did not start")?;
+    contender
+        .try_acquire_lock(WORK_KEY.into())
+        .await?
+        .release()
+        .await?;
+    Ok(())
+}
 
 trait EnvExt {
     fn new_machine(&self, mac: &str, vendor: &str) -> FakeMachine;
@@ -179,19 +415,17 @@ async fn exploration_records_the_attester_set_its_class_carries(
     explorer.insert_endpoints(vec![(address, report)]);
     explorer.run_single_iteration().await?;
 
-    let mut txn = env.pool.begin().await?;
     let digest: Option<String> =
         sqlx::query_scalar("SELECT attester_digest FROM explored_endpoints WHERE address = $1")
             .bind(address)
-            .fetch_one(txn.as_mut())
+            .fetch_one(&env.pool)
             .await?;
     assert_eq!(digest.as_deref(), Some(expected.digest.as_str()));
 
     let (class, ids): (String, serde_json::Value) =
         sqlx::query_as("SELECT hardware_class, attester_ids FROM hardware_class_attesters")
-            .fetch_one(txn.as_mut())
+            .fetch_one(&env.pool)
             .await?;
-    txn.commit().await?;
 
     assert_eq!(class, "nvidia_dgx-gb300");
     assert_eq!(
@@ -236,6 +470,44 @@ fn cached_suppression_report(details: &str) -> EndpointExplorationReport {
 }
 
 #[sqlx_test]
+async fn test_stale_endpoint_cleanup_preserves_power_shelves_without_interfaces(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = Env::new(pool).await;
+    let stale_ip = "192.0.2.10".parse()?;
+    let shelf_ip = "192.0.2.11".parse()?;
+    let bmc_report = EndpointExplorationReport {
+        endpoint_type: EndpointType::Bmc,
+        ..Default::default()
+    };
+    let shelf_report = EndpointExplorationReport {
+        chassis: vec![Chassis {
+            id: "powershelf".into(),
+            ..Default::default()
+        }],
+        ..bmc_report.clone()
+    };
+    let mut txn = env.pool.txn_begin().await?;
+    db::explored_endpoints::insert(stale_ip, &bmc_report, false, &mut txn).await?;
+    db::explored_endpoints::insert(shelf_ip, &shelf_report, false, &mut txn).await?;
+    txn.commit().await?;
+
+    let explorer = env.test_site_explorer(SiteExplorerConfig {
+        explorations_per_run: 0,
+        create_machines: Arc::new(false.into()),
+        create_power_shelves: Arc::new(false.into()),
+        ..Default::default()
+    });
+    explorer.run_single_iteration().await?;
+
+    let retained = db::explored_endpoints::find_by_ips(&env.pool, vec![stale_ip, shelf_ip]).await?;
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].address, shelf_ip);
+    assert_eq!(retained[0].report, shelf_report);
+    Ok(())
+}
+
+#[sqlx_test]
 async fn test_periodic_suppression_skips_every_candidate_class(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -255,7 +527,7 @@ async fn test_periodic_suppression_skips_every_candidate_class(
     let priority_report = cached_suppression_report("priority refresh");
     let routine_report = cached_suppression_report("routine refresh");
 
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     db::explored_endpoints::insert(priority_ip, &priority_report, false, txn.as_mut()).await?;
     db::explored_endpoints::insert(routine_ip, &routine_report, false, txn.as_mut()).await?;
     db::explored_endpoints::request_exploration_for_addresses(&[priority_ip], txn.as_mut()).await?;
@@ -301,22 +573,21 @@ async fn test_periodic_suppression_skips_every_candidate_class(
         vec![dhcp_only_ip]
     );
 
-    let mut txn = env.pool.begin().await?;
     assert!(
-        db::explored_endpoints::find_all_by_ip(unexplored_ip, txn.as_mut())
+        db::explored_endpoints::find_all_by_ip(unexplored_ip, &env.pool)
             .await?
             .is_empty()
     );
     assert_eq!(
-        db::explored_endpoints::find_all_by_ip(priority_ip, txn.as_mut()).await?,
+        db::explored_endpoints::find_all_by_ip(priority_ip, &env.pool).await?,
         priority_before
     );
     assert_eq!(
-        db::explored_endpoints::find_all_by_ip(routine_ip, txn.as_mut()).await?,
+        db::explored_endpoints::find_all_by_ip(routine_ip, &env.pool).await?,
         routine_before
     );
     assert_eq!(
-        db::explored_endpoints::find_all_by_ip(dhcp_only_ip, txn.as_mut())
+        db::explored_endpoints::find_all_by_ip(dhcp_only_ip, &env.pool)
             .await?
             .len(),
         1
@@ -324,7 +595,7 @@ async fn test_periodic_suppression_skips_every_candidate_class(
     for machine in &machines[..3] {
         assert!(
             db::bmc_suppression::find(
-                txn.as_mut(),
+                &env.pool,
                 machine.mac,
                 BmcSuppressionSubsystem::SiteExplorer,
                 BmcSuppressionSource::Decommissioning,
@@ -336,7 +607,7 @@ async fn test_periodic_suppression_skips_every_candidate_class(
         );
     }
     let dhcp_only_suppression = db::bmc_suppression::find(
-        txn.as_mut(),
+        &env.pool,
         machines[3].mac,
         BmcSuppressionSubsystem::Dhcp,
         BmcSuppressionSource::Decommissioning,
@@ -344,7 +615,6 @@ async fn test_periodic_suppression_skips_every_candidate_class(
     .await?
     .unwrap();
     assert!(dhcp_only_suppression.acknowledged_at.is_none());
-    txn.commit().await?;
 
     Ok(())
 }
@@ -386,7 +656,7 @@ async fn test_suppression_skips_cached_switch_and_power_shelf_ingestion(
         ..Default::default()
     };
 
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     db::expected_switch::create(
         &mut txn,
         model::expected_switch::ExpectedSwitch {
@@ -449,20 +719,32 @@ async fn test_suppression_skips_cached_switch_and_power_shelf_ingestion(
         power_shelves_created_per_run: 1,
         ..suppression_test_config(2)
     });
-    explorer.run_single_iteration().await?;
+    let (capture_guard, read_logs) = capture_logs_on_current_thread();
+    let result = explorer.run_single_iteration().await;
+    drop(capture_guard);
+    let logs = read_logs();
+    result?;
+    carbide_test_support::value_scenarios!(
+        run = |(message, address): (&str, IpAddr)| logs.iter().any(|log| {
+            log.message == message
+                && log.field("bmc_ip_address") == Some(address.to_string().as_str())
+        });
+        "the suppressed devices reach their ingestion guards" {
+            ("Skipping ingestion of suppressed switch", switch_ip) => true,
+            ("Skipping ingestion of suppressed power shelf", power_shelf_ip) => true,
+        }
+    );
 
-    let mut txn = env.pool.begin().await?;
     assert!(
-        db::switch::find_by_bmc_mac_address(txn.as_mut(), devices[0].mac)
+        db::switch::find_by_bmc_mac_address(&env.pool, devices[0].mac)
             .await?
             .is_none()
     );
     assert!(
-        db::power_shelf::find_by_bmc_mac_address(txn.as_mut(), devices[1].mac)
+        db::power_shelf::find_by_bmc_mac_address(&env.pool, devices[1].mac)
             .await?
             .is_none()
     );
-    txn.commit().await?;
 
     Ok(())
 }
@@ -480,7 +762,7 @@ async fn test_suppressed_unexplored_endpoint_does_not_consume_budget_and_resumes
 
     let suppressed_ip: IpAddr = machines[0].ip.parse()?;
     let routine_ip: IpAddr = machines[1].ip.parse()?;
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     db::explored_endpoints::insert(
         routine_ip,
         &cached_suppression_report("eligible routine refresh"),
@@ -527,7 +809,7 @@ async fn test_suppressed_unexplored_endpoint_does_not_consume_budget_and_resumes
             .collect::<Vec<_>>(),
         vec![routine_ip]
     );
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     assert!(
         db::explored_endpoints::find_all_by_ip(suppressed_ip, txn.as_mut())
             .await?
@@ -567,14 +849,12 @@ async fn test_suppressed_unexplored_endpoint_does_not_consume_budget_and_resumes
             .collect::<Vec<_>>(),
         vec![suppressed_ip]
     );
-    let mut txn = env.pool.begin().await?;
     assert_eq!(
-        db::explored_endpoints::find_all_by_ip(suppressed_ip, txn.as_mut())
+        db::explored_endpoints::find_all_by_ip(suppressed_ip, &env.pool)
             .await?
             .len(),
         1
     );
-    txn.commit().await?;
 
     Ok(())
 }
@@ -639,7 +919,7 @@ async fn test_new_ipv6_address_of_managed_bmc_skips_preingestion(
 
         // Only the ownership predicate needs a Ready machine row; no topology or
         // DPU inventory is needed to prove the endpoint's initial stored state.
-        let mut txn = env.pool.begin().await?;
+        let mut txn = env.pool.txn_begin().await?;
         db::machine::create(
             &mut txn,
             None,
@@ -683,14 +963,12 @@ async fn test_new_ipv6_address_of_managed_bmc_skips_preingestion(
         }
         explorer.run_single_iteration().await?;
 
-        let mut txn = env.pool.begin().await?;
-        let discovered = db::explored_endpoints::find_all_by_ip(ipv6, txn.as_mut()).await?;
-        let original_after = db::explored_endpoints::find_all_by_ip(ipv4, txn.as_mut()).await?;
+        let discovered = db::explored_endpoints::find_all_by_ip(ipv6, &env.pool).await?;
+        let original_after = db::explored_endpoints::find_all_by_ip(ipv4, &env.pool).await?;
         let interfaces_after =
-            db::machine_interface::find_by_mac_address(txn.as_mut(), bmc.mac).await?;
+            db::machine_interface::find_by_mac_address(&env.pool, bmc.mac).await?;
         let preingestion =
-            db::explored_endpoints::find_preingest_not_waiting_not_error(txn.as_mut()).await?;
-        txn.commit().await?;
+            db::explored_endpoints::find_preingest_not_waiting_not_error(&env.pool).await?;
 
         assert_eq!(discovered.len(), 1);
         let endpoint = &discovered[0];
@@ -762,7 +1040,7 @@ async fn test_new_ipv6_address_of_managed_bmc_skips_preingestion(
         } else {
             // Clearing an actual Failed state requests a retry through the public API.
             // Refresh must save the report without completing that existing retry.
-            let mut txn = env.pool.begin().await?;
+            let mut txn = env.pool.txn_begin().await?;
             db::explored_endpoints::set_preingestion_failed(
                 ipv6,
                 "operator retry fixture".to_string(),
@@ -799,14 +1077,12 @@ async fn test_new_ipv6_address_of_managed_bmc_skips_preingestion(
             // Requested refreshes also leave routine capacity, which can probe IPv4.
             explorer.run_single_iteration().await?;
 
-            let mut txn = env.pool.begin().await?;
-            let refreshed = db::explored_endpoints::find_all_by_ip(ipv6, txn.as_mut())
+            let refreshed = db::explored_endpoints::find_all_by_ip(ipv6, &env.pool)
                 .await?
                 .pop()
                 .expect("the managed IPv6 endpoint remains saved after refresh");
             let preingestion =
-                db::explored_endpoints::find_preingest_not_waiting_not_error(txn.as_mut()).await?;
-            txn.commit().await?;
+                db::explored_endpoints::find_preingest_not_waiting_not_error(&env.pool).await?;
             assert_eq!(
                 refreshed.report_version.version_nr(),
                 cleared.report_version.version_nr() + 1
@@ -817,7 +1093,7 @@ async fn test_new_ipv6_address_of_managed_bmc_skips_preingestion(
 
             // Delete only the alias endpoint to re-enter first persistence with its
             // addresses and ownership intact. Reject Complete, not the initial INSERT.
-            let mut txn = env.pool.begin().await?;
+            let mut txn = env.pool.txn_begin().await?;
             db::explored_endpoints::delete(txn.as_mut(), ipv6).await?;
             let sibling_before_fault =
                 db::explored_endpoints::find_all_by_ip(ipv4, txn.as_mut()).await?;
@@ -963,7 +1239,7 @@ async fn test_unowned_bmc_first_discovery_remains_in_preingestion(
     };
     // Match the managed fixture's family and completed sibling. Only ownership
     // differs, so neither IPv6 nor sibling completion alone may skip preingestion.
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     let interfaces = db::machine_interface::find_by_mac_address(txn.as_mut(), bmc.mac).await?;
     let interface = interfaces
         .first()
@@ -987,11 +1263,9 @@ async fn test_unowned_bmc_first_discovery_remains_in_preingestion(
     explorer.insert_endpoints(vec![(address, report)]);
     explorer.run_single_iteration().await?;
 
-    let mut txn = env.pool.begin().await?;
-    let discovered = db::explored_endpoints::find_all_by_ip(address, txn.as_mut()).await?;
+    let discovered = db::explored_endpoints::find_all_by_ip(address, &env.pool).await?;
     let preingestion =
-        db::explored_endpoints::find_preingest_not_waiting_not_error(txn.as_mut()).await?;
-    txn.commit().await?;
+        db::explored_endpoints::find_preingest_not_waiting_not_error(&env.pool).await?;
     assert_eq!(discovered.len(), 1);
     assert_eq!(discovered[0].report.endpoint_type, EndpointType::Bmc);
     assert_eq!(discovered[0].preingestion_state, PreingestionState::Initial);
@@ -1026,7 +1300,7 @@ async fn test_failed_first_probe_is_retried_before_routine_refresh(
     machines.discover_dhcp(env.api()).await?;
     let routine_ip: IpAddr = machines[0].ip.parse()?;
     let retry_ip: IpAddr = machines[1].ip.parse()?;
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     // Declare the BMC so failed probes qualify for refresh-wait retries.
     db::expected_machine::create(
         &mut txn,
@@ -1052,11 +1326,7 @@ async fn test_failed_first_probe_is_retried_before_routine_refresh(
     let routine_before = db::explored_endpoints::find_all_by_ip(routine_ip, txn.as_mut()).await?;
     txn.commit().await?;
 
-    // Keep automatic ingestion enabled so the failure retains the production Initial state.
-    let explorer = env.test_site_explorer(SiteExplorerConfig {
-        create_machines: Arc::new(true.into()),
-        ..suppression_test_config(1)
-    });
+    let explorer = env.test_site_explorer(suppression_test_config(1));
     let error = EndpointExplorationError::ConnectionRefused {
         details: "synthetic first probe failure".to_string(),
     };
@@ -1071,9 +1341,7 @@ async fn test_failed_first_probe_is_retried_before_routine_refresh(
 
     // The unseen interface gets its first attempt; reload the actual persisted failure row.
     explorer.run_single_iteration().await?;
-    let mut txn = env.pool.begin().await?;
-    let first_failure = db::explored_endpoints::find_all_by_ip(retry_ip, txn.as_mut()).await?;
-    txn.commit().await?;
+    let first_failure = db::explored_endpoints::find_all_by_ip(retry_ip, &env.pool).await?;
     assert_eq!(first_failure.len(), 1);
     assert_eq!(first_failure[0].report_version.version_nr(), 1);
     assert_eq!(first_failure[0].report.endpoint_type, EndpointType::Unknown);
@@ -1093,10 +1361,8 @@ async fn test_failed_first_probe_is_retried_before_routine_refresh(
 
     // A repeated failure must still be attempted before the older identified report.
     explorer.run_single_iteration().await?;
-    let mut txn = env.pool.begin().await?;
-    let repeated_failure = db::explored_endpoints::find_all_by_ip(retry_ip, txn.as_mut()).await?;
-    let routine_after = db::explored_endpoints::find_all_by_ip(routine_ip, txn.as_mut()).await?;
-    txn.commit().await?;
+    let repeated_failure = db::explored_endpoints::find_all_by_ip(retry_ip, &env.pool).await?;
+    let routine_after = db::explored_endpoints::find_all_by_ip(routine_ip, &env.pool).await?;
     assert_eq!(
         repeated_failure[0].report.endpoint_type,
         EndpointType::Unknown
@@ -1124,9 +1390,7 @@ async fn test_failed_first_probe_is_retried_before_routine_refresh(
         },
     )]);
     explorer.run_single_iteration().await?;
-    let mut txn = env.pool.begin().await?;
-    let recovered = db::explored_endpoints::find_all_by_ip(retry_ip, txn.as_mut()).await?;
-    txn.commit().await?;
+    let recovered = db::explored_endpoints::find_all_by_ip(retry_ip, &env.pool).await?;
     assert_eq!(recovered[0].report.endpoint_type, EndpointType::Bmc);
     assert!(recovered[0].report.last_exploration_error.is_none());
     assert!(!recovered[0].waiting_for_explorer_refresh);
@@ -1137,10 +1401,8 @@ async fn test_failed_first_probe_is_retried_before_routine_refresh(
 
     // After identification, the older routine report must regain the single available slot.
     explorer.run_single_iteration().await?;
-    let mut txn = env.pool.begin().await?;
-    let retry_after = db::explored_endpoints::find_all_by_ip(retry_ip, txn.as_mut()).await?;
-    let routine_after = db::explored_endpoints::find_all_by_ip(routine_ip, txn.as_mut()).await?;
-    txn.commit().await?;
+    let retry_after = db::explored_endpoints::find_all_by_ip(retry_ip, &env.pool).await?;
+    let routine_after = db::explored_endpoints::find_all_by_ip(routine_ip, &env.pool).await?;
     assert_eq!(retry_after[0].report_version, recovered[0].report_version);
     assert_eq!(
         routine_after[0].report_version.version_nr(),
@@ -1182,7 +1444,7 @@ async fn test_preingestion_refresh_wait_is_served_within_the_budget(
     let parked_ip: IpAddr = machines[2].ip.parse()?;
     let report = cached_suppression_report("refresh wait tiering");
 
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     // Inserted first, so the routine endpoint carries the oldest report.
     db::explored_endpoints::insert(routine_ip, &report, false, txn.as_mut()).await?;
     db::explored_endpoints::insert(completed_ip, &report, false, txn.as_mut()).await?;
@@ -1232,32 +1494,32 @@ async fn test_preingestion_refresh_wait_is_served_within_the_budget(
         vec![parked_ip],
         "the budget of one goes to the parked BMC, not the oldest routine report"
     );
-    let mut txn = env.pool.begin().await?;
-    let parked_after = db::explored_endpoints::find_all_by_ip(parked_ip, txn.as_mut()).await?;
+    let parked_after = db::explored_endpoints::find_all_by_ip(parked_ip, &env.pool).await?;
     assert!(!parked_after[0].waiting_for_explorer_refresh);
     assert_eq!(
         parked_after[0].report_version.version_nr(),
         parked_before[0].report_version.version_nr() + 1
     );
-    let completed_after =
-        db::explored_endpoints::find_all_by_ip(completed_ip, txn.as_mut()).await?;
+    let completed_after = db::explored_endpoints::find_all_by_ip(completed_ip, &env.pool).await?;
     assert!(completed_after[0].waiting_for_explorer_refresh);
     assert_eq!(
         completed_after[0].report_version,
         completed_before[0].report_version
     );
-    txn.commit().await?;
 
     Ok(())
 }
 
 #[sqlx_test]
-async fn test_suppression_is_acknowledged_before_precondition_failure(
+async fn test_suppression_is_acknowledged_before_credential_loading_failure(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let env = Env::new(pool).await;
+    // Leave an unsuppressed endpoint eligible, so a missing snapshot must prevent a probe.
+    let mut machine = env.new_machine("02:00:00:00:12:02", "Vendor");
+    machine.discover_dhcp(env.api()).await?;
     let suppressed_mac: MacAddress = "02:00:00:00:12:01".parse()?;
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     db::bmc_suppression::upsert(
         txn.as_mut(),
         &suppression_input(suppressed_mac, BmcSuppressionSubsystem::SiteExplorer),
@@ -1266,25 +1528,24 @@ async fn test_suppression_is_acknowledged_before_precondition_failure(
     txn.commit().await?;
 
     let explorer = env.test_site_explorer(suppression_test_config(1));
-    explorer.endpoint_explorer().set_precondition_result(Err(
-        EndpointExplorationError::MissingCredentials {
+    explorer
+        .endpoint_explorer()
+        .set_sitewide_bmc_password_result(Err(EndpointExplorationError::MissingCredentials {
             key: LAST_RUN_MISSING_CREDENTIAL_KEY.to_string(),
             cause: "missing site-wide credential".to_string(),
-        },
-    ));
+        }));
     explorer
         .run_single_iteration()
         .await
-        .expect_err("credential precondition should fail the iteration");
+        .expect_err("credential loading should fail the iteration");
 
     assert_eq!(
         explorer.endpoint_explorer().explore_endpoint_call_count(),
         0
     );
-    let mut txn = env.pool.begin().await?;
     assert!(
         db::bmc_suppression::find(
-            txn.as_mut(),
+            &env.pool,
             suppressed_mac,
             BmcSuppressionSubsystem::SiteExplorer,
             BmcSuppressionSource::Decommissioning,
@@ -1294,7 +1555,6 @@ async fn test_suppression_is_acknowledged_before_precondition_failure(
         .acknowledged_at
         .is_some()
     );
-    txn.commit().await?;
 
     Ok(())
 }
@@ -1312,7 +1572,7 @@ async fn test_suppression_acknowledgement_waits_for_in_flight_exploration(
         ..Default::default()
     };
 
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     db::explored_endpoints::insert(bmc_ip, &report, false, txn.as_mut()).await?;
     txn.commit().await?;
 
@@ -1320,10 +1580,15 @@ async fn test_suppression_acknowledgement_waits_for_in_flight_exploration(
     explorer.insert_endpoints(vec![(bmc_ip, report)]);
     let blocker = explorer.endpoint_explorer().block_next_exploration();
     let service = explorer.endpoint_exploration_service();
-    let refresh = tokio::spawn(async move { service.refresh_endpoint_report(bmc_ip).await });
+    let instrumentation = env.api().instrumentation().clone();
+    let refresh = tokio::spawn(async move {
+        service
+            .refresh_endpoint_report(bmc_ip, &instrumentation)
+            .await
+    });
     blocker.wait_until_started().await;
 
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     db::bmc_suppression::upsert(
         txn.as_mut(),
         &suppression_input(machine.mac, BmcSuppressionSubsystem::SiteExplorer),
@@ -1368,10 +1633,11 @@ async fn test_suppression_acknowledgement_waits_for_in_flight_exploration(
 async fn test_exploration_failure_logs_error_once(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use carbide_instrument::testing::capture_logs;
+    use carbide_instrument::testing::capture_logs_on_current_thread;
     use carbide_test_support::value_scenarios;
     use model::machine_interface_address::MachineInterfaceAssociation;
 
+    let target_port = 8443;
     let env = Env::new(pool).await;
     let mut machines = vec![
         env.new_machine("02:00:00:00:15:01", "Vendor1"),
@@ -1387,7 +1653,7 @@ async fn test_exploration_failure_logs_error_once(
         ..Default::default()
     };
     let machine_id = from_hardware_info_with_type(&hardware_info, MachineType::Host)?;
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     db::machine::create(
         &mut txn,
         None,
@@ -1412,6 +1678,7 @@ async fn test_exploration_failure_logs_error_once(
         retained_boot_interface_window: None,
         explorations_per_run: 2,
         concurrent_explorations: 1,
+        override_target_port: Some(target_port),
         create_machines: Arc::new(false.into()),
         ..Default::default()
     });
@@ -1422,25 +1689,27 @@ async fn test_exploration_failure_logs_error_once(
         explorer.insert_endpoint_result(machine.ip.parse()?, Err(error.clone()));
     }
 
-    let (result, logs) = tokio::task::spawn_blocking(move || {
-        let mut result = None;
-        // Keep the subscriber active until the exploration runtime has shut down.
-        let logs = capture_logs(|| {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("create site-explorer test runtime");
-            result = Some(runtime.block_on(explorer.run_single_iteration()));
-        });
-        (result.expect("site-explorer iteration ran"), logs)
-    })
-    .await?;
-    result?;
+    // Keep pooled connections on the test runtime for the report reads below.
+    let (guard, read_logs) = capture_logs_on_current_thread();
+    explorer.run_single_iteration().await?;
+    drop(guard);
+    let logs = read_logs();
+    for machine in &machines {
+        let report = db::explored_endpoints::find_report_by_ip(&env.pool, machine.ip.parse()?)
+            .await?
+            .expect("the first failure must produce a stored report");
+        assert_eq!(report.last_exploration_error.as_ref(), Some(&error));
+        assert!(report.last_exploration_latency.is_some());
+    }
     let expected_error = error.to_string();
 
     value_scenarios!(
         run = |index: usize| {
-            let endpoint = format!("{}:443", machines[index].ip);
+            let endpoint = format!("{}:{target_port}", machines[index].ip);
+            assert!(logs.iter().any(|log| {
+                log.message == "Endpoint is getting explored"
+                    && log.field("bmc_ip_address") == Some(endpoint.as_str())
+            }), "expected a probe to {endpoint}");
             let mut events = logs.iter().filter(|log| {
                 log.message == "Failed to explore endpoint"
                     && log.field("endpoint") == Some(endpoint.as_str())
@@ -1464,16 +1733,25 @@ async fn test_exploration_failure_logs_error_once(
 }
 
 #[sqlx_test]
-async fn test_handle_redfish_error_powers_on_machine(
+async fn test_handle_redfish_error_powers_on_primary_machine_address(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    use model::allocation_type::AllocationType;
+
     let env = Env::new(pool).await;
+    let target_port = 8443;
 
     let mut machine = env.new_machine("6a:6b:6c:6d:6e:70", "Vendor1");
     machine.discover_dhcp(env.api()).await?;
     let bmc_ip: IpAddr = machine.ip.parse()?;
+    let ipv6: IpAddr = "2001:db8::6e70".parse()?;
 
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
+    let interface = db::machine_interface::find_by_ip(txn.as_mut(), bmc_ip)
+        .await?
+        .expect("DHCP created the BMC interface");
+    db::machine_interface_address::insert(&mut txn, interface.id, ipv6, AllocationType::Dhcp)
+        .await?;
     db::expected_machine::create(
         &mut txn,
         ExpectedMachine {
@@ -1491,27 +1769,28 @@ async fn test_handle_redfish_error_powers_on_machine(
     let explorer_config = SiteExplorerConfig {
         enabled: Arc::new(true.into()),
         retained_boot_interface_window: None,
-        explorations_per_run: 1,
+        explorations_per_run: 2,
         concurrent_explorations: 1,
+        override_target_port: Some(target_port),
         run_interval: std::time::Duration::from_secs(1),
         create_machines: Arc::new(true.into()),
         ..Default::default()
     };
     let explorer = env.test_site_explorer(explorer_config);
-    explorer.insert_endpoint_result(
-        bmc_ip,
-        Err(EndpointExplorationError::RedfishError {
-            details: "transient redfish failure".to_string(),
-            response_body: None,
-            response_code: Some(500),
-        }),
-    );
-    explorer
-        .endpoint_explorer()
-        .power_states
-        .lock()
-        .unwrap()
-        .insert(bmc_ip, libredfish::PowerState::Off);
+    let error = EndpointExplorationError::RedfishError {
+        details: "transient redfish failure".to_string(),
+        response_body: None,
+        response_code: Some(500),
+    };
+    for address in [bmc_ip, ipv6] {
+        explorer.insert_endpoint_result(address, Err(error.clone()));
+        explorer
+            .endpoint_explorer()
+            .power_states
+            .lock()
+            .unwrap()
+            .insert(address, BmcPowerState::Off);
+    }
 
     explorer.run_single_iteration().await?;
 
@@ -1524,16 +1803,109 @@ async fn test_handle_redfish_error_powers_on_machine(
         assert_eq!(
             calls.as_slice(),
             &[(
-                std::net::SocketAddr::new(bmc_ip, 443),
-                libredfish::SystemPowerControl::On
+                std::net::SocketAddr::new(bmc_ip, target_port),
+                ResetType::On
             )]
         );
     }
 
-    let mut txn = env.pool.begin().await?;
-    let endpoints = db::explored_endpoints::find_all_by_ip(bmc_ip, &mut txn).await?;
+    let endpoints = db::explored_endpoints::find_by_ips(&env.pool, vec![bmc_ip, ipv6]).await?;
+    assert_eq!(endpoints.len(), 2);
+    for endpoint in endpoints {
+        assert_eq!(endpoint.preingestion_state, PreingestionState::Initial);
+        assert_eq!(endpoint.report.last_exploration_error, Some(error.clone()));
+        assert!(endpoint.last_redfish_bmc_reset.is_none());
+        assert!(endpoint.last_ipmitool_bmc_reset.is_none());
+    }
+    Ok(())
+}
+
+#[sqlx_test]
+async fn test_handle_redfish_error_resets_only_primary_bmc_address(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use model::allocation_type::AllocationType;
+
+    let env = Env::new(pool).await;
+    let mut machine = env.new_machine("02:00:00:00:15:03", "Vendor1");
+    machine.discover_dhcp(env.api()).await?;
+    let ipv4: IpAddr = machine.ip.parse()?;
+    let ipv6: IpAddr = "2001:db8::1503".parse()?;
+    let report = EndpointExplorationReport {
+        endpoint_type: EndpointType::Bmc,
+        ..Default::default()
+    };
+    let mut txn = env.pool.txn_begin().await?;
+    let interface = db::machine_interface::find_by_ip(txn.as_mut(), ipv4)
+        .await?
+        .expect("DHCP created the BMC interface");
+    db::machine_interface_address::insert(&mut txn, interface.id, ipv6, AllocationType::Dhcp)
+        .await?;
+    for address in [ipv4, ipv6] {
+        db::explored_endpoints::insert(address, &report, false, &mut txn).await?;
+        db::explored_endpoints::set_preingestion_complete(address, &mut txn).await?;
+    }
     txn.commit().await?;
-    assert_eq!(endpoints.len(), 1, "expected one explored endpoint");
+
+    let explorer = env.test_site_explorer(SiteExplorerConfig {
+        enabled: Arc::new(true.into()),
+        retained_boot_interface_window: None,
+        explorations_per_run: 2,
+        concurrent_explorations: 1,
+        create_machines: Arc::new(false.into()),
+        ..Default::default()
+    });
+    let error = EndpointExplorationError::RedfishError {
+        details: "transient redfish failure".to_string(),
+        response_body: None,
+        response_code: Some(500),
+    };
+    for address in [ipv4, ipv6] {
+        explorer.insert_endpoint_result(address, Err(error.clone()));
+    }
+
+    explorer.run_single_iteration().await?;
+
+    let endpoints = db::explored_endpoints::find_by_ips(&env.pool, vec![ipv4, ipv6]).await?;
+    assert_eq!(endpoints.len(), 2);
+    for endpoint in endpoints {
+        assert_eq!(endpoint.preingestion_state, PreingestionState::Complete);
+        assert_eq!(endpoint.report.last_exploration_error, Some(error.clone()));
+        assert_eq!(
+            endpoint.last_redfish_bmc_reset.is_some(),
+            endpoint.address == ipv4
+        );
+        assert!(endpoint.last_ipmitool_bmc_reset.is_none());
+    }
+
+    // IPv6 becomes the remediation address when it is the interface's only address.
+    let mut txn = env.pool.txn_begin().await?;
+    assert!(
+        db::machine_interface_address::delete_by_interface_family(
+            &mut txn,
+            interface.id,
+            carbide_network::ip::IpAddressFamily::Ipv4,
+            AllocationType::Dhcp,
+        )
+        .await?
+    );
+    db::explored_endpoints::delete(&mut txn, ipv4).await?;
+    txn.commit().await?;
+    explorer.run_single_iteration().await?;
+
+    let endpoints = db::explored_endpoints::find_by_ips(&env.pool, vec![ipv6]).await?;
+    assert_eq!(endpoints.len(), 1);
+    assert_eq!(endpoints[0].preingestion_state, PreingestionState::Complete);
+    assert!(endpoints[0].last_redfish_bmc_reset.is_some());
+    assert!(endpoints[0].last_ipmitool_bmc_reset.is_none());
+    assert!(
+        explorer
+            .endpoint_explorer()
+            .redfish_power_control_calls
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
     Ok(())
 }
 
@@ -1554,7 +1926,7 @@ async fn test_rejected_exploration_error_skips_only_its_remediation(
         last_exploration_latency: Some(Duration::from_secs(12)),
         ..Default::default()
     };
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     for machine in &machines {
         db::expected_machine::create(
             &mut txn,
@@ -1581,7 +1953,7 @@ async fn test_rejected_exploration_error_skips_only_its_remediation(
     // Set `exploration_requested` to probe this endpoint first. The persistence
     // loop sorts by IP, so rejecting the first write must still allow the
     // sibling's update.
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     assert_eq!(
         db::explored_endpoints::re_explore_if_version_matches(
             stale_endpoint.address,
@@ -1613,7 +1985,7 @@ async fn test_rejected_exploration_error_skips_only_its_remediation(
             .power_states
             .lock()
             .unwrap()
-            .insert(endpoint.address, libredfish::PowerState::Off);
+            .insert(endpoint.address, BmcPowerState::Off);
     }
 
     let blocker = explorer.endpoint_explorer().block_next_exploration();
@@ -1674,7 +2046,7 @@ async fn test_rejected_exploration_error_skips_only_its_remediation(
             .as_slice(),
         &[(
             std::net::SocketAddr::new(sibling_endpoint.address, 443),
-            libredfish::SystemPowerControl::On,
+            ResetType::On,
         )],
     );
 
@@ -1702,7 +2074,7 @@ async fn test_rejected_report_is_not_treated_as_refreshed_for_ingestion(
     let machine = &machines[0];
     let address: IpAddr = machine.ip.parse()?;
     let serial = format!("host-{}", machine.mac);
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     db::expected_machine::create(
         &mut txn,
         ExpectedMachine {
@@ -1753,7 +2125,7 @@ async fn test_rejected_report_is_not_treated_as_refreshed_for_ingestion(
         .power_states
         .lock()
         .unwrap()
-        .insert(address, libredfish::PowerState::Off);
+        .insert(address, BmcPowerState::Off);
 
     // The operator's clear commits while the probe is in flight, so the
     // probe's report is rejected as stale.
@@ -1809,17 +2181,157 @@ async fn test_rejected_report_is_not_treated_as_refreshed_for_ingestion(
             .lock()
             .unwrap()
             .as_slice(),
-        &[(
-            std::net::SocketAddr::new(address, 443),
-            libredfish::SystemPowerControl::On,
-        )],
+        &[(std::net::SocketAddr::new(address, 443), ResetType::On,)],
         "the live reading drives a power-on, not an ingestion"
     );
     Ok(())
 }
 
+/// Verifies GB200 firmware inventory fallbacks refresh topology when System_0 omits its BIOS version.
 #[sqlx_test]
-async fn test_rejected_successful_report_preserves_topology_and_skips_only_its_remediation(
+async fn test_site_explorer_uses_gb200_firmware_inventory_for_topology_versions(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = Env::new(pool).await;
+    let mut machine = env.new_machine("02:00:00:00:15:01", "SyntheticVendor");
+    machine.discover_dhcp(env.api()).await?;
+    let address: IpAddr = machine.ip.parse()?;
+
+    // Seed a discovered host whose topology still contains old firmware versions.
+    let serial = "synthetic-host-serial";
+    let hardware_info = HardwareInfo {
+        dmi_data: Some(DmiData {
+            product_serial: serial.to_string(),
+            bios_version: "old-bios-version".to_string(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let machine_id = from_hardware_info_with_type(&hardware_info, MachineType::Host)?;
+    let mut txn = env.pool.begin().await?;
+    db::machine::create(
+        &mut txn,
+        None,
+        &machine_id,
+        ManagedHostState::Ready,
+        None,
+        CURRENT_STATE_MODEL_VERSION,
+    )
+    .await?;
+    db::machine_topology::create_or_update(&mut txn, &machine_id, &hardware_info).await?;
+    db::machine_topology::update_firmware_version_by_machine_id(
+        &mut txn,
+        &machine_id,
+        "old-bmc-version",
+        "old-bios-version",
+    )
+    .await?;
+    db::expected_machine::create(
+        &mut txn,
+        ExpectedMachine {
+            id: None,
+            bmc_mac_address: machine.mac,
+            data: ExpectedMachineData {
+                serial_number: serial.to_string(),
+                ..Default::default()
+            },
+        },
+    )
+    .await?;
+
+    // Register an earlier report so the endpoint is eligible for an explicit refresh.
+    let prior_report = EndpointExplorationReport {
+        endpoint_type: EndpointType::Bmc,
+        machine_id: Some(machine_id),
+        systems: vec![ComputerSystem {
+            id: "System_0".to_string(),
+            serial_number: Some(serial.to_string()),
+            bios_version: Some("old-bios-version".to_string()),
+            ..Default::default()
+        }],
+        service: vec![Service {
+            id: "FirmwareInventory".to_string(),
+            inventories: vec![Inventory {
+                id: "BMC".to_string(),
+                version: Some("old-bmc-version".to_string()),
+                ..Default::default()
+            }],
+        }],
+        ..Default::default()
+    };
+    db::explored_endpoints::insert(address, &prior_report, false, &mut txn).await?;
+    db::explored_endpoints::request_exploration_for_addresses(&[address], txn.as_mut()).await?;
+    txn.commit().await?;
+
+    // Return GB200's layout: no System_0 BIOS and only firmware-inventory versions.
+    let report = EndpointExplorationReport {
+        endpoint_type: EndpointType::Bmc,
+        machine_id: Some(machine_id),
+        systems: vec![ComputerSystem {
+            id: "System_0".to_string(),
+            serial_number: Some(serial.to_string()),
+            bios_version: None,
+            ..Default::default()
+        }],
+        service: vec![Service {
+            id: "FirmwareInventory".to_string(),
+            inventories: vec![
+                Inventory {
+                    id: "FW_BMC_0".to_string(),
+                    version: Some("new-bmc-version".to_string()),
+                    ..Default::default()
+                },
+                Inventory {
+                    id: "HGX_FW_CPU_0".to_string(),
+                    version: Some("new-bios-version".to_string()),
+                    ..Default::default()
+                },
+            ],
+        }],
+        ..Default::default()
+    };
+    assert!(report.versions.is_empty());
+    let explorer = env.test_site_explorer(SiteExplorerConfig {
+        enabled: Arc::new(true.into()),
+        retained_boot_interface_window: None,
+        explorations_per_run: 1,
+        concurrent_explorations: 1,
+        create_machines: Arc::new(false.into()),
+        ..Default::default()
+    });
+    explorer.insert_endpoint_result(address, Ok(report));
+    explorer
+        .endpoint_explorer()
+        .power_states
+        .lock()
+        .unwrap()
+        .insert(address, BmcPowerState::Off);
+    explorer.run_single_iteration().await?;
+
+    // Both topology versions must come from the GB200 firmware inventory entries.
+    let topologies =
+        db::machine_topology::find_latest_by_machine_ids(&env.pool, &[machine_id]).await?;
+    let topology = &topologies[&machine_id].topology;
+    assert_eq!(
+        topology.bmc_info.firmware_version.as_deref(),
+        Some("new-bmc-version")
+    );
+    assert_eq!(
+        topology
+            .discovery_data
+            .info
+            .dmi_data
+            .as_ref()
+            .unwrap()
+            .bios_version,
+        "new-bios-version"
+    );
+
+    Ok(())
+}
+
+#[sqlx_test]
+async fn test_rejected_successful_report_preserves_only_accepted_topology(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let env = Env::new(pool).await;
@@ -1828,7 +2340,7 @@ async fn test_rejected_successful_report_preserves_topology_and_skips_only_its_r
         env.new_machine("02:00:00:00:14:02", "Vendor2"),
     ];
     machines.discover_dhcp(env.api()).await?;
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     for machine in &machines {
         let serial = format!("host-{}", machine.mac);
         let hardware_info = HardwareInfo {
@@ -1849,7 +2361,6 @@ async fn test_rejected_successful_report_preserves_topology_and_skips_only_its_r
             CURRENT_STATE_MODEL_VERSION,
         )
         .await?;
-        // Leave the BMC interface unattached for preingestion remediation.
         // The report's machine_id identifies this topology for firmware writes.
         db::machine_topology::create_or_update(&mut txn, &machine_id, &hardware_info).await?;
         db::machine_topology::update_firmware_version_by_machine_id(
@@ -1906,7 +2417,7 @@ async fn test_rejected_successful_report_preserves_topology_and_skips_only_its_r
         .iter()
         .map(|endpoint| endpoint.report.machine_id.unwrap())
         .collect::<Vec<_>>();
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     let original_topologies =
         db::machine_topology::find_latest_by_machine_ids(&mut txn, &machine_ids).await?;
     // Probe the stale endpoint first, but persist the sibling first (IP order).
@@ -1932,18 +2443,13 @@ async fn test_rejected_successful_report_preserves_topology_and_skips_only_its_r
         report.systems[0].model = Some("updated hardware model".to_string());
         report.systems[0].bios_version = Some("new-bios".to_string());
         report.service[0].inventories[0].version = Some("new-bmc".to_string());
-        report.remediation_error = Some(EndpointExplorationError::RedfishError {
-            details: "transient redfish failure".to_string(),
-            response_body: None,
-            response_code: Some(500),
-        });
         explorer.insert_endpoint_result(endpoint.address, Ok(report));
         explorer
             .endpoint_explorer()
             .power_states
             .lock()
             .unwrap()
-            .insert(endpoint.address, libredfish::PowerState::Off);
+            .insert(endpoint.address, BmcPowerState::Off);
     }
 
     let blocker = explorer.endpoint_explorer().block_next_exploration();
@@ -2002,10 +2508,8 @@ async fn test_rejected_successful_report_preserves_topology_and_skips_only_its_r
         persisted[0].report_version.version_nr(),
         sibling_endpoint.report_version.version_nr() + 1,
     );
-    let mut txn = env.pool.begin().await?;
     let topologies =
-        db::machine_topology::find_latest_by_machine_ids(&mut txn, &machine_ids).await?;
-    txn.commit().await?;
+        db::machine_topology::find_latest_by_machine_ids(&env.pool, &machine_ids).await?;
     assert_eq!(
         topologies[&machine_ids[1]].topology,
         original_topologies[&machine_ids[1]].topology
@@ -2025,17 +2529,14 @@ async fn test_rejected_successful_report_preserves_topology_and_skips_only_its_r
             .bios_version,
         "new-bios"
     );
-    assert_eq!(
+    assert!(
         explorer
             .endpoint_explorer()
             .redfish_power_control_calls
             .lock()
             .unwrap()
-            .as_slice(),
-        &[(
-            std::net::SocketAddr::new(sibling_endpoint.address, 443),
-            libredfish::SystemPowerControl::On,
-        )],
+            .is_empty(),
+        "successful reports do not trigger error remediation"
     );
     Ok(())
 }
@@ -2055,7 +2556,7 @@ async fn test_site_explorer_skips_unexpected_zero_dpu_host(
 
     // ExpectedMachine with the default `Manage` policy -- the host is expected
     // to have DPUs.
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     db::expected_machine::create(
         &mut txn,
         ExpectedMachine {
@@ -2099,14 +2600,14 @@ async fn test_site_explorer_skips_unexpected_zero_dpu_host(
     // First iteration populates `explored_endpoints`; second runs
     // `identify_managed_hosts` after preingestion is complete.
     explorer.run_single_iteration().await.unwrap();
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     db::explored_endpoints::set_preingestion_complete(machine.ip.parse().unwrap(), &mut txn)
         .await?;
     txn.commit().await?;
-    explorer.run_single_iteration().await.unwrap();
+    let identified = explorer.run_single_iteration().await.unwrap();
 
     // No managed host should have been identified.
-    let explored_managed_hosts = db::explored_managed_host::find_all(&env.pool).await?;
+    let explored_managed_hosts = identified.into_iter().map(|(host, _)| host).collect_vec();
     assert!(
         explored_managed_hosts.is_empty(),
         "strict gate should refuse to ingest a zero-DPU host whose policy resolves to `Manage`, got {:?}",
@@ -2147,7 +2648,7 @@ async fn test_site_explorer_ingests_nic_mode_host_with_no_observed_dpus(
     let mut machine = env.new_machine("AA:AB:AC:AD:AA:22", "Vendor1");
     machine.discover_dhcp(env.api()).await?;
 
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     db::expected_machine::create(
         &mut txn,
         ExpectedMachine {
@@ -2187,13 +2688,13 @@ async fn test_site_explorer_ingests_nic_mode_host_with_no_observed_dpus(
     )]);
 
     explorer.run_single_iteration().await.unwrap();
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     db::explored_endpoints::set_preingestion_complete(machine.ip.parse().unwrap(), &mut txn)
         .await?;
     txn.commit().await?;
-    explorer.run_single_iteration().await.unwrap();
+    let identified = explorer.run_single_iteration().await.unwrap();
 
-    let explored_managed_hosts = db::explored_managed_host::find_all(&env.pool).await?;
+    let explored_managed_hosts = identified.into_iter().map(|(host, _)| host).collect_vec();
     assert_eq!(
         explored_managed_hosts.len(),
         1,
@@ -2221,7 +2722,7 @@ async fn test_site_explorer_ingests_no_dpu_host(
     let mut machine = env.new_machine("AA:AB:AC:AD:AA:33", "Vendor1");
     machine.discover_dhcp(env.api()).await?;
 
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     db::expected_machine::create(
         &mut txn,
         ExpectedMachine {
@@ -2261,13 +2762,13 @@ async fn test_site_explorer_ingests_no_dpu_host(
     )]);
 
     explorer.run_single_iteration().await.unwrap();
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     db::explored_endpoints::set_preingestion_complete(machine.ip.parse().unwrap(), &mut txn)
         .await?;
     txn.commit().await?;
-    explorer.run_single_iteration().await.unwrap();
+    let identified = explorer.run_single_iteration().await.unwrap();
 
-    let explored_managed_hosts = db::explored_managed_host::find_all(&env.pool).await?;
+    let explored_managed_hosts = identified.into_iter().map(|(host, _)| host).collect_vec();
     assert_eq!(
         explored_managed_hosts.len(),
         1,
@@ -2289,14 +2790,12 @@ async fn test_site_explorer_unknown_vendor(pool: PgPool) -> Result<(), Box<dyn s
     let mut machine = env.new_machine("B8:3F:D2:90:97:A7", "Vendor1");
     machine.discover_dhcp(env.api()).await?;
 
-    let mut txn = env.pool.begin().await?;
     assert_eq!(
-        db::machine_interface::count_by_segment_id(&mut txn, &underlay_segment.id)
+        db::machine_interface::count_by_segment_id(&env.pool, &underlay_segment.id)
             .await
             .unwrap(),
         1
     );
-    txn.commit().await.unwrap();
 
     let explorer_config = SiteExplorerConfig {
         enabled: Arc::new(true.into()),
@@ -2321,11 +2820,7 @@ async fn test_site_explorer_unknown_vendor(pool: PgPool) -> Result<(), Box<dyn s
 
     explorer.run_single_iteration().await.unwrap();
     // Since we configured a limit of 2 entries, we should have those 2 results now
-    let mut txn = env.pool.begin().await?;
-    let explored = db::explored_endpoints::find_all(txn.as_mut())
-        .await
-        .unwrap();
-    txn.commit().await?;
+    let explored = db::explored_endpoints::find_all(&env.pool).await.unwrap();
     assert_eq!(explored.len(), 1);
     let report = &explored[0];
     assert_eq!(report.report_version.version_nr(), 1);
@@ -2368,13 +2863,14 @@ async fn test_expected_machine_device_type_metrics(
     machines.discover_dhcp(env.api()).await?;
 
     // Create test SKUs in database
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
 
     let test_sku_with_device_type = model::sku::Sku {
         schema_version: db::sku::CURRENT_SKU_VERSION,
         id: test_sku_gpu_id.clone(),
         description: "Test GPU SKU".to_string(),
         created: chrono::Utc::now(),
+        updated: None,
         components: model::sku::SkuComponents {
             chassis: model::sku::SkuComponentChassis {
                 vendor: format!("test_vendor_gpu_{}", uuid::Uuid::new_v4()),
@@ -2396,6 +2892,7 @@ async fn test_expected_machine_device_type_metrics(
         id: test_sku_no_type_id.clone(),
         description: "Test SKU without device type".to_string(),
         created: chrono::Utc::now(),
+        updated: None,
         components: model::sku::SkuComponents {
             chassis: model::sku::SkuComponentChassis {
                 vendor: format!("test_vendor_no_type_{}", uuid::Uuid::new_v4()),
@@ -2438,6 +2935,7 @@ async fn test_expected_machine_device_type_metrics(
                 bmc_ip_allocation: Default::default(),
                 host_lifecycle_profile: Default::default(),
                 server_name: None,
+                replace_dpu_loopbacks: false,
             },
         },
     )
@@ -2465,6 +2963,7 @@ async fn test_expected_machine_device_type_metrics(
                 bmc_ip_allocation: Default::default(),
                 host_lifecycle_profile: Default::default(),
                 server_name: None,
+                replace_dpu_loopbacks: false,
             },
         },
     )
@@ -2492,6 +2991,7 @@ async fn test_expected_machine_device_type_metrics(
                 bmc_ip_allocation: Default::default(),
                 host_lifecycle_profile: Default::default(),
                 server_name: None,
+                replace_dpu_loopbacks: false,
             },
         },
     )
@@ -2538,7 +3038,6 @@ async fn test_expected_machine_device_type_metrics(
                 lockdown_status: None,
                 power_shelf_id: None,
                 switch_id: None,
-                remediation_error: None,
                 ..Default::default()
             }),
         ),
@@ -2564,7 +3063,6 @@ async fn test_expected_machine_device_type_metrics(
                 lockdown_status: None,
                 power_shelf_id: None,
                 switch_id: None,
-                remediation_error: None,
                 ..Default::default()
             }),
         ),
@@ -2590,7 +3088,6 @@ async fn test_expected_machine_device_type_metrics(
                 lockdown_status: None,
                 power_shelf_id: None,
                 switch_id: None,
-                remediation_error: None,
                 ..Default::default()
             }),
         ),
@@ -2648,7 +3145,7 @@ async fn test_site_explorer_default_pause_ingestion_and_poweron(
     let underlay_segment = env.underlay_segment.id;
 
     let bmc_mac_address = "6a:6b:6c:6d:6e:6f".parse().unwrap();
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     db::expected_machine::create(
         &mut txn,
         ExpectedMachine {
@@ -2671,16 +3168,21 @@ async fn test_site_explorer_default_pause_ingestion_and_poweron(
     let mut machines = vec![env.new_machine(&bmc_mac_address.to_string(), "Vendor1")];
     machines.discover_dhcp(env.api()).await?;
 
-    let mut txn = env.pool.begin().await?;
     assert_eq!(
-        db::machine_interface::count_by_segment_id(&mut txn, &underlay_segment)
+        db::machine_interface::count_by_segment_id(&env.pool, &underlay_segment)
             .await
             .unwrap(),
         1
     );
-    txn.commit().await?;
 
-    let mock_host = machines[0].as_mock_host(vec![]);
+    let alternate_bmc_mac: MacAddress = "6a:6b:6c:6d:6e:70".parse()?;
+    let mut mock_host: EndpointExplorationReport = machines[0].as_mock_host(vec![]).into();
+    mock_host.managers[0]
+        .ethernet_interfaces
+        .push(model::site_explorer::EthernetInterface {
+            mac_address: Some(alternate_bmc_mac),
+            ..Default::default()
+        });
 
     let explorer_config = SiteExplorerConfig {
         enabled: Arc::new(true.into()),
@@ -2692,10 +3194,7 @@ async fn test_site_explorer_default_pause_ingestion_and_poweron(
         ..Default::default()
     };
     let explorer = env.test_site_explorer(explorer_config);
-    explorer.insert_endpoint_results(vec![(
-        machines[0].ip.parse().unwrap(),
-        Ok(mock_host.clone().into()),
-    )]);
+    explorer.insert_endpoint_results(vec![(machines[0].ip.parse().unwrap(), Ok(mock_host))]);
 
     // check the ingestion state of the machine
     let response = env
@@ -2713,11 +3212,7 @@ async fn test_site_explorer_default_pause_ingestion_and_poweron(
     // run the exploration cycle
     explorer.run_single_iteration().await.unwrap();
 
-    let mut txn = env.pool.begin().await?;
-    let explored = db::explored_endpoints::find_all(txn.as_mut())
-        .await
-        .unwrap();
-    txn.commit().await?;
+    let explored = db::explored_endpoints::find_all(&env.pool).await.unwrap();
     assert_eq!(explored.len(), 1);
     assert!(explored[0].pause_ingestion_and_poweron);
 
@@ -2735,14 +3230,14 @@ async fn test_site_explorer_default_pause_ingestion_and_poweron(
     );
 
     // now that the explored endpoint has been added to the DB, mark it as preingestion complete
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     db::explored_endpoints::set_preingestion_complete(explored[0].address, &mut txn)
         .await
         .unwrap();
     txn.commit().await?;
 
     // and run another exploration cycle
-    explorer.run_single_iteration().await.unwrap();
+    let identified = explorer.run_single_iteration().await.unwrap();
 
     // make sure the machie still has not been ingested
     let response = env
@@ -2760,10 +3255,10 @@ async fn test_site_explorer_default_pause_ingestion_and_poweron(
     let machine_snapshots =
         db::managed_host::load_all(&env.pool, LoadSnapshotOptions::default()).await?;
     assert_eq!(machine_snapshots.len(), 0);
-    let explored_managed_hosts = db::explored_managed_host::find_all(&env.pool).await?;
+    let explored_managed_hosts = identified.into_iter().map(|(host, _)| host).collect_vec();
     assert_eq!(explored_managed_hosts.len(), 0);
 
-    // now flip the flag and run another interation
+    // Clearing the pause should change the status before the next exploration pass.
     let _ = env
         .api()
         .allow_ingestion_and_power_on(tonic::Request::new(rpc::forge::BmcEndpointRequest {
@@ -2772,14 +3267,6 @@ async fn test_site_explorer_default_pause_ingestion_and_poweron(
         }))
         .await?;
 
-    // run the exploration cycle
-    explorer.run_single_iteration().await.unwrap();
-
-    // the machine should be ingested now
-    // unfortunately, there is no way to test a hypothetical situation when
-    // an explored managed host has been created, but the machine has not
-    // been created yet as those are performed in the same site explorer
-    // iteration
     let response = env
         .api()
         .determine_machine_ingestion_state(tonic::Request::new(rpc::forge::BmcEndpointRequest {
@@ -2788,11 +3275,31 @@ async fn test_site_explorer_default_pause_ingestion_and_poweron(
         }))
         .await?;
     assert_eq!(
-        rpc::forge::MachineIngestionState::IngestionMachineCreated,
+        rpc::forge::MachineIngestionState::IngestionMachineNotCreated,
         response.into_inner().machine_ingestion_state()
     );
 
-    let explored_managed_hosts = db::explored_managed_host::find_all(&env.pool).await?;
+    // run the exploration cycle
+    let identified = explorer.run_single_iteration().await.unwrap();
+
+    for mac in [bmc_mac_address, alternate_bmc_mac] {
+        let response = env
+            .api()
+            .determine_machine_ingestion_state(tonic::Request::new(
+                rpc::forge::BmcEndpointRequest {
+                    mac_address: Some(mac.to_string()),
+                    ip_address: "".to_string(),
+                },
+            ))
+            .await?;
+        assert_eq!(
+            rpc::forge::MachineIngestionState::IngestionMachineCreated,
+            response.into_inner().machine_ingestion_state(),
+            "BMC MAC {mac}",
+        );
+    }
+
+    let explored_managed_hosts = identified.into_iter().map(|(host, _)| host).collect_vec();
     assert_eq!(explored_managed_hosts.len(), 1);
     let machine_snapshots =
         db::managed_host::load_all(&env.pool, LoadSnapshotOptions::default()).await?;
@@ -2828,25 +3335,23 @@ async fn test_site_explorer_main(pool: PgPool) -> Result<(), Box<dyn std::error:
     ];
     machines.discover_dhcp(test_harness.api()).await?;
 
-    let mut txn = pool.begin().await?;
     assert_eq!(
-        db::machine_interface::count_by_segment_id(&mut txn, &underlay_segment_id)
+        db::machine_interface::count_by_segment_id(&pool, &underlay_segment_id)
             .await
             .unwrap(),
         3
     );
     assert_eq!(
-        db::machine_interface::count_by_segment_id(&mut txn, &admin_segment_id)
+        db::machine_interface::count_by_segment_id(&pool, &admin_segment_id)
             .await
             .unwrap(),
         1
     );
-    txn.commit().await.unwrap();
 
     // Register `expected_machines` so site-explorer accepts these hosts: the
     // host with a DPU pair resolves to `HostDpuPolicy::Manage`, and the zero-DPU
     // host resolves to `HostDpuPolicy::Ignore` to pass the strict ingestion gate.
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     db::expected_machine::create(
         &mut txn,
         ExpectedMachine {
@@ -2890,6 +3395,12 @@ async fn test_site_explorer_main(pool: PgPool) -> Result<(), Box<dyn std::error:
         ..Default::default()
     };
     let explorer = env::test_site_explorer(&test_harness, explorer_config);
+    explorer
+        .endpoint_explorer()
+        .set_sitewide_bmc_password_result(Ok(carbide_site_explorer::SiteWideBmcPassword {
+            version: 7,
+            password: "pass-wide-bmc-password".to_string(),
+        }));
     explorer.insert_endpoint_results(vec![
         (machines[0].ip.parse().unwrap(), Ok(mock_dpu.clone().into())),
         (
@@ -2925,7 +3436,6 @@ async fn test_site_explorer_main(pool: PgPool) -> Result<(), Box<dyn std::error:
                 lockdown_status: None,
                 power_shelf_id: None,
                 switch_id: None,
-                remediation_error: None,
                 ..Default::default()
             }),
         ),
@@ -2933,12 +3443,29 @@ async fn test_site_explorer_main(pool: PgPool) -> Result<(), Box<dyn std::error:
     let test_meter = &test_harness.test_meter;
 
     explorer.run_single_iteration().await.unwrap();
+    assert_eq!(
+        explorer
+            .endpoint_explorer()
+            .sitewide_bmc_password_loads
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "one credential load serves every probe in the pass"
+    );
+    {
+        let calls = explorer
+            .endpoint_explorer()
+            .explore_endpoint_calls
+            .lock()
+            .unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(
+            calls
+                .iter()
+                .all(|call| call.sitewide_bmc_password_version == Some(7))
+        );
+    }
     // Since we configured a limit of 2 entries, we should have those 2 results now
-    let mut txn = pool.begin().await?;
-    let explored = db::explored_endpoints::find_all(txn.as_mut())
-        .await
-        .unwrap();
-    txn.commit().await?;
+    let explored = db::explored_endpoints::find_all(&pool).await.unwrap();
     assert_eq!(explored.len(), 2);
 
     for report in &explored {
@@ -2976,12 +3503,12 @@ async fn test_site_explorer_main(pool: PgPool) -> Result<(), Box<dyn std::error:
             .formatted_metric("carbide_endpoint_exploration_success_count")
             .is_some()
     );
-    // The failure metric is not emitted if no failure happened
+    // Each explored endpoint contributes a duration observation.
     assert_eq!(
         test_meter
             .formatted_metric("carbide_endpoint_exploration_duration_milliseconds_count")
-            .unwrap_or("2".to_string()),
-        "2"
+            .as_deref(),
+        Some("2")
     );
     assert_eq!(
         test_meter
@@ -2996,14 +3523,36 @@ async fn test_site_explorer_main(pool: PgPool) -> Result<(), Box<dyn std::error:
         "0"
     );
 
-    // Running again should yield all 3 entries
+    // The next pass must load a fresh snapshot and share it across its probes.
+    explorer
+        .endpoint_explorer()
+        .set_sitewide_bmc_password_result(Ok(carbide_site_explorer::SiteWideBmcPassword {
+            version: 8,
+            password: "next-pass-wide-bmc-password".to_string(),
+        }));
     explorer.run_single_iteration().await.unwrap();
+    assert_eq!(
+        explorer
+            .endpoint_explorer()
+            .sitewide_bmc_password_loads
+            .load(std::sync::atomic::Ordering::Relaxed),
+        2,
+    );
+    {
+        let calls = explorer
+            .endpoint_explorer()
+            .explore_endpoint_calls
+            .lock()
+            .unwrap();
+        assert!(calls.len() > 2);
+        assert!(
+            calls[2..]
+                .iter()
+                .all(|call| call.sitewide_bmc_password_version == Some(8))
+        );
+    }
     // Since we configured a limit of 2 entries, we should have those 2 results now
-    let mut txn = pool.begin().await?;
-    let explored = db::explored_endpoints::find_all(txn.as_mut())
-        .await
-        .unwrap();
-    txn.commit().await?;
+    let explored = db::explored_endpoints::find_all(&pool).await.unwrap();
     assert_eq!(explored.len(), 3);
     let mut versions = Vec::new();
     for report in &explored {
@@ -3027,9 +3576,21 @@ async fn test_site_explorer_main(pool: PgPool) -> Result<(), Box<dyn std::error:
     versions.sort();
     assert_eq!(&versions, &[1, 1, 2]);
 
-    // Retrieve the report via gRPC
+    // The on-demand report includes the explored zero-DPU host before ingestion.
     let report = fetch_exploration_report(api).await;
-    assert!(report.managed_hosts.is_empty());
+    assert_eq!(report.managed_hosts.len(), 1);
+    assert_eq!(report.managed_hosts[0].host_bmc_ip, machines[2].ip);
+    assert!(report.managed_hosts[0].dpus.is_empty());
+
+    let dpu_state = api
+        .determine_machine_ingestion_state(tonic::Request::new(rpc::forge::BmcEndpointRequest {
+            mac_address: Some(machines[0].mac.to_string()),
+            ip_address: String::new(),
+        }))
+        .await?
+        .into_inner()
+        .machine_ingestion_state();
+    assert_eq!(dpu_state, rpc::forge::MachineIngestionState::NotDiscovered);
 
     assert_eq!(
         test_meter
@@ -3045,8 +3606,8 @@ async fn test_site_explorer_main(pool: PgPool) -> Result<(), Box<dyn std::error:
     assert_eq!(
         test_meter
             .formatted_metric("carbide_endpoint_exploration_duration_milliseconds_count")
-            .unwrap_or("4".to_string()),
-        "4"
+            .as_deref(),
+        Some("4")
     );
     assert_eq!(
         test_meter
@@ -3078,7 +3639,7 @@ async fn test_site_explorer_main(pool: PgPool) -> Result<(), Box<dyn std::error:
     ]);
 
     // We don't want to test the preingestion stuff here, so fake that it all completed successfully.
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     for addr in ["192.0.1.3", "192.0.1.4", "192.0.1.5"] {
         db::explored_endpoints::set_preingestion_complete(
             std::net::IpAddr::from_str(addr).unwrap(),
@@ -3091,11 +3652,7 @@ async fn test_site_explorer_main(pool: PgPool) -> Result<(), Box<dyn std::error:
 
     explorer.run_single_iteration().await.unwrap();
     explorer.run_single_iteration().await.unwrap();
-    let mut txn = pool.begin().await?;
-    let explored = db::explored_endpoints::find_all(txn.as_mut())
-        .await
-        .unwrap();
-    txn.commit().await?;
+    let explored = db::explored_endpoints::find_all(&pool).await.unwrap();
     assert_eq!(explored.len(), 3);
     let mut versions = Vec::new();
     for report in &explored {
@@ -3187,14 +3744,10 @@ async fn test_site_explorer_main(pool: PgPool) -> Result<(), Box<dyn std::error:
 async fn test_site_explorer_audit_exploration_results(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // This iteration records a failed creation; see the mutex's comment.
-    let _failed_creation_guard = super::machine_creator::FAILED_CREATION_METRIC_TEST_SERIAL
-        .lock()
-        .await;
     let env = Env::new(pool.clone()).await;
     let underlay_segment = env.underlay_segment.id;
 
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     for (bmc_mac_address, serial_number, fallback_dpu_serial_numbers) in [
         ("0a:0b:0c:0d:0e:0f", "VVG121GG", vec![]),
         ("1a:1b:1c:1d:1e:1f", "VVG121GH", vec![]),
@@ -3251,20 +3804,29 @@ async fn test_site_explorer_audit_exploration_results(
 
     machines.discover_dhcp(env.api()).await?;
 
-    let mut txn = env.pool.begin().await?;
     assert_eq!(
-        db::machine_interface::count_by_segment_id(&mut txn, &underlay_segment)
+        db::machine_interface::count_by_segment_id(&env.pool, &underlay_segment)
             .await
             .unwrap(),
         7
     );
-    txn.commit().await.unwrap();
 
-    // Make a mock host for machines[4] to generate the report
-    // This serial is from the create_expected_machine.sql seed.
+    // Only the site-selected enclosure assembly carries the expected serial for machines[4].
     let machine_4_host = ManagedHostConfig::default()
-        .with_serial("VVG121GJ".to_string())
+        .with_serial("BOARD-4".to_string())
         .with_dpus(vec![DpuConfig::with_serial("dpu_serial1".to_string())]);
+    let mut host_report: EndpointExplorationReport = machine_4_host.clone().into();
+    host_report.chassis.push(Chassis {
+        id: "Enclosure".into(),
+        serial_number: Some("BOARD-4".into()),
+        assemblies: vec![ChassisAssembly {
+            member_id: "0".into(),
+            name: Some("Tray FRU".into()),
+            model: None,
+            serial_number: Some("VVG121GJ".into()),
+        }],
+        ..Default::default()
+    });
 
     let explorer_config = SiteExplorerConfig {
         enabled: Arc::new(true.into()),
@@ -3279,6 +3841,7 @@ async fn test_site_explorer_audit_exploration_results(
         machine_creation_concurrency: SiteExplorerConfig::default_machine_creation_concurrency(),
         switch_and_power_shelf_pass_interval:
             SiteExplorerConfig::default_switch_and_power_shelf_pass_interval(),
+        machine_creation_timeout: SiteExplorerConfig::default_machine_creation_timeout(),
         override_target_ip: None,
         override_target_port: None,
         allow_changing_bmc_proxy: None,
@@ -3290,10 +3853,14 @@ async fn test_site_explorer_audit_exploration_results(
         create_switches: Arc::new(true.into()),
         switches_created_per_run: 1,
         rotate_switch_nvos_credentials: Arc::new(false.into()),
+        host_bluefield_rules: Default::default(),
+        host_serial_rules: serde_json::from_value(serde_json::json!([{
+            "id": "site-tray",
+            "source": {"kind": "chassis_assembly", "chassis_id": {"prefix": "encl"}, "name": {"exact": "Tray FRU"}}
+        }]))?,
         dpu_policy: None,
         deprecated_force_dpu_nic_mode: None,
-        // Tests use MockEndpointExplorer. So this doesn't affect anything.
-        explore_mode: SiteExplorerExploreMode::NvRedfish,
+        deprecated_explore_mode: None,
         explore_drive_firmware: false,
     };
     let explorer = env.test_site_explorer(explorer_config);
@@ -3330,7 +3897,6 @@ async fn test_site_explorer_audit_exploration_results(
                 lockdown_status: None,
                 power_shelf_id: None,
                 switch_id: None,
-                remediation_error: None,
                 ..Default::default()
             },
         ),
@@ -3361,7 +3927,6 @@ async fn test_site_explorer_audit_exploration_results(
                 lockdown_status: None,
                 power_shelf_id: None,
                 switch_id: None,
-                remediation_error: None,
                 ..Default::default()
             },
         ),
@@ -3387,14 +3952,10 @@ async fn test_site_explorer_audit_exploration_results(
                 lockdown_status: None,
                 power_shelf_id: None,
                 switch_id: None,
-                remediation_error: None,
                 ..Default::default()
             },
         ),
-        (
-            machines[4].ip.parse().unwrap(),
-            machine_4_host.clone().into(),
-        ),
+        (machines[4].ip.parse().unwrap(), host_report),
         (
             machines[5].ip.parse().unwrap(),
             EndpointExplorationReport {
@@ -3417,7 +3978,6 @@ async fn test_site_explorer_audit_exploration_results(
                 lockdown_status: None,
                 power_shelf_id: None,
                 switch_id: None,
-                remediation_error: None,
                 ..Default::default()
             },
         ),
@@ -3452,7 +4012,7 @@ async fn test_site_explorer_audit_exploration_results(
         "1"
     );
 
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     for final_octet in 2..10 {
         db::explored_endpoints::set_preingestion_complete(
             std::net::IpAddr::from(std::net::Ipv4Addr::new(192, 0, 1, final_octet)),
@@ -3464,11 +4024,7 @@ async fn test_site_explorer_audit_exploration_results(
     txn.commit().await?;
     explorer.run_single_iteration().await.unwrap();
 
-    let mut txn = env.pool.begin().await?;
-    let explored = db::explored_endpoints::find_all(txn.as_mut())
-        .await
-        .unwrap();
-    txn.commit().await?;
+    let explored = db::explored_endpoints::find_all(&env.pool).await.unwrap();
     assert_eq!(explored.len(), 7);
 
     for report in &explored {
@@ -3583,14 +4139,12 @@ async fn test_site_explorer_reexplore(pool: PgPool) -> Result<(), Box<dyn std::e
 
     machines.discover_dhcp(env.api()).await?;
 
-    let mut txn = env.pool.begin().await?;
     assert_eq!(
-        db::machine_interface::count_by_segment_id(&mut txn, &underlay_segment)
+        db::machine_interface::count_by_segment_id(&env.pool, &underlay_segment)
             .await
             .unwrap(),
         2
     );
-    txn.commit().await.unwrap();
 
     let explorer_config = SiteExplorerConfig {
         enabled: Arc::new(true.into()),
@@ -3624,11 +4178,7 @@ async fn test_site_explorer_reexplore(pool: PgPool) -> Result<(), Box<dyn std::e
 
     explorer.run_single_iteration().await.unwrap();
     // Since we configured a limit of 1 entries, we should have 1 results now
-    let mut txn = env.pool.begin().await?;
-    let explored = db::explored_endpoints::find_all(txn.as_mut())
-        .await
-        .unwrap();
-    txn.commit().await?;
+    let explored = db::explored_endpoints::find_all(&env.pool).await.unwrap();
     assert_eq!(explored.len(), 1);
     let explored_ip = explored[0].address;
 
@@ -3648,11 +4198,7 @@ async fn test_site_explorer_reexplore(pool: PgPool) -> Result<(), Box<dyn std::e
         .unwrap();
 
     // Calling the API should set the `exploration_requested` flag on the endpoint
-    let mut txn = env.pool.begin().await?;
-    let explored = db::explored_endpoints::find_all(txn.as_mut())
-        .await
-        .unwrap();
-    txn.commit().await?;
+    let explored = db::explored_endpoints::find_all(&env.pool).await.unwrap();
     for report in &explored {
         assert!(report.exploration_requested);
     }
@@ -3660,11 +4206,7 @@ async fn test_site_explorer_reexplore(pool: PgPool) -> Result<(), Box<dyn std::e
     // The 2nd iteration updates the priority endpoint and still uses the
     // routine budget to discover another endpoint.
     explorer.run_single_iteration().await.unwrap();
-    let mut txn = env.pool.begin().await?;
-    let explored = db::explored_endpoints::find_all(txn.as_mut())
-        .await
-        .unwrap();
-    txn.commit().await?;
+    let explored = db::explored_endpoints::find_all(&env.pool).await.unwrap();
     assert_eq!(explored.len(), 2);
 
     let reexplored = explored
@@ -3694,11 +4236,7 @@ async fn test_site_explorer_reexplore(pool: PgPool) -> Result<(), Box<dyn std::e
         )
     );
 
-    let mut txn = env.pool.begin().await?;
-    let explored = db::explored_endpoints::find_all(txn.as_mut())
-        .await
-        .unwrap();
-    txn.commit().await?;
+    let explored = db::explored_endpoints::find_all(&env.pool).await.unwrap();
     for report in &explored {
         assert!(!report.exploration_requested);
     }
@@ -3713,11 +4251,7 @@ async fn test_site_explorer_reexplore(pool: PgPool) -> Result<(), Box<dyn std::e
         .unwrap()
         .into_inner();
 
-    let mut txn = env.pool.begin().await?;
-    let explored = db::explored_endpoints::find_all(txn.as_mut())
-        .await
-        .unwrap();
-    txn.commit().await?;
+    let explored = db::explored_endpoints::find_all(&env.pool).await.unwrap();
     let reexplored = explored
         .iter()
         .find(|report| report.address == explored_ip)
@@ -3726,11 +4260,7 @@ async fn test_site_explorer_reexplore(pool: PgPool) -> Result<(), Box<dyn std::e
 
     // 3rd iteration still yields the same two known endpoints.
     explorer.run_single_iteration().await.unwrap();
-    let mut txn = env.pool.begin().await?;
-    let explored = db::explored_endpoints::find_all(txn.as_mut())
-        .await
-        .unwrap();
-    txn.commit().await?;
+    let explored = db::explored_endpoints::find_all(&env.pool).await.unwrap();
     assert_eq!(explored.len(), 2);
 
     Ok(())
@@ -3758,13 +4288,11 @@ async fn test_site_explorer_clear_last_known_error(
     .into();
     dpu_report1.generate_machine_id(false)?;
 
-    let mut txn = db::Transaction::begin(&env.pool).await?;
+    let mut txn = env.pool.txn_begin().await?;
     db::explored_endpoints::insert(bmc_ip, &dpu_report1, false, &mut txn).await?;
     txn.commit().await?;
 
-    txn = db::Transaction::begin(&env.pool).await?;
-    let nodes = db::explored_endpoints::find_all_by_ip(bmc_ip, &mut txn).await?;
-    txn.commit().await?;
+    let nodes = db::explored_endpoints::find_all_by_ip(bmc_ip, &env.pool).await?;
     assert_eq!(nodes.len(), 1);
     let node = nodes.first().unwrap();
     assert_eq!(node.report.last_exploration_error, last_error);
@@ -3778,9 +4306,7 @@ async fn test_site_explorer_clear_last_known_error(
         .unwrap()
         .into_inner();
 
-    let mut txn = env.pool.begin().await?;
-    let nodes = db::explored_endpoints::find_all_by_ip(bmc_ip, &mut txn).await?;
-    txn.commit().await?;
+    let nodes = db::explored_endpoints::find_all_by_ip(bmc_ip, &env.pool).await?;
     assert_eq!(nodes.len(), 1);
     let node = nodes.first().unwrap();
     assert_eq!(node.report.last_exploration_error, None);
@@ -3789,7 +4315,7 @@ async fn test_site_explorer_clear_last_known_error(
         old_version.version_nr() + 1
     );
 
-    let mut txn = db::Transaction::begin(&env.pool).await?;
+    let mut txn = env.pool.txn_begin().await?;
     let stale_write = db::explored_endpoints::try_update_last_exploration_error(
         bmc_ip,
         old_version,
@@ -3805,9 +4331,7 @@ async fn test_site_explorer_clear_last_known_error(
         "a stale exploration result must not overwrite a cleared error"
     );
 
-    let mut txn = env.pool.begin().await?;
-    let nodes = db::explored_endpoints::find_all_by_ip(bmc_ip, &mut txn).await?;
-    txn.commit().await?;
+    let nodes = db::explored_endpoints::find_all_by_ip(bmc_ip, &env.pool).await?;
     assert_eq!(nodes.len(), 1);
     assert_eq!(nodes.first().unwrap().report.last_exploration_error, None);
 
@@ -3815,7 +4339,7 @@ async fn test_site_explorer_clear_last_known_error(
     // first. The clear must wait for that write to commit, then clear the error
     // from the freshly persisted report.
     let version_before_race = nodes.first().unwrap().report_version;
-    let mut exploration_txn = db::Transaction::begin(&env.pool).await?;
+    let mut exploration_txn = env.pool.txn_begin().await?;
     let exploration_write = db::explored_endpoints::try_update_last_exploration_error(
         bmc_ip,
         version_before_race,
@@ -3826,7 +4350,7 @@ async fn test_site_explorer_clear_last_known_error(
     .await?;
     assert_eq!(exploration_write, ConditionalWrite::Applied(()));
 
-    let mut clear_txn = db::Transaction::begin(&env.pool).await?;
+    let mut clear_txn = env.pool.txn_begin().await?;
     {
         let clear = db::explored_endpoints::clear_last_known_error(bmc_ip, &mut clear_txn);
         tokio::pin!(clear);
@@ -3842,9 +4366,7 @@ async fn test_site_explorer_clear_last_known_error(
     }
     clear_txn.commit().await?;
 
-    let mut txn = env.pool.begin().await?;
-    let nodes = db::explored_endpoints::find_all_by_ip(bmc_ip, &mut txn).await?;
-    txn.commit().await?;
+    let nodes = db::explored_endpoints::find_all_by_ip(bmc_ip, &env.pool).await?;
     assert_eq!(nodes.len(), 1);
     assert_eq!(
         nodes.first().unwrap().report.last_exploration_error,
@@ -3863,7 +4385,7 @@ async fn test_clear_error_resets_failed_preingestion(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let env = Env::new(pool).await;
-    let mut txn = db::Transaction::begin(&env.pool).await?;
+    let mut txn = env.pool.txn_begin().await?;
     let ip_address = "192.168.1.2";
     let bmc_ip: IpAddr = IpAddr::from_str(ip_address)?;
 
@@ -3889,9 +4411,7 @@ async fn test_clear_error_resets_failed_preingestion(
         .unwrap()
         .into_inner();
 
-    let mut txn = db::Transaction::begin(&env.pool).await?;
-    let nodes = db::explored_endpoints::find_all_by_ip(bmc_ip, &mut txn).await?;
-    txn.commit().await?;
+    let nodes = db::explored_endpoints::find_all_by_ip(bmc_ip, &env.pool).await?;
     assert_eq!(nodes.len(), 1);
     assert_eq!(
         nodes.first().unwrap().preingestion_state,
@@ -3963,7 +4483,7 @@ async fn test_fallback_dpu_serial(pool: PgPool) -> Result<(), Box<dyn std::error
     ]);
 
     // Create expected_machine entry for host1 w.o fallback_dpu_serial_number
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
 
     // Create the SKU record first
     let test_sku = model::sku::Sku {
@@ -3971,6 +4491,7 @@ async fn test_fallback_dpu_serial(pool: PgPool) -> Result<(), Box<dyn std::error
         id: "Sku1".to_string(),
         description: "Test SKU for site explorer test".to_string(),
         created: chrono::Utc::now(),
+        updated: None,
         components: model::sku::SkuComponents {
             chassis: model::sku::SkuComponentChassis {
                 vendor: "Vendor1".to_string(),
@@ -3992,7 +4513,7 @@ async fn test_fallback_dpu_serial(pool: PgPool) -> Result<(), Box<dyn std::error
         &mut txn,
         ExpectedMachine {
             id: None,
-            bmc_mac_address: HOST1_BMC_MAC.to_string().parse().unwrap(),
+            bmc_mac_address: HOST1_BMC_MAC.parse().unwrap(),
             data: ExpectedMachineData {
                 bmc_username: "user1".to_string(),
                 bmc_password: "pw".to_string(),
@@ -4010,6 +4531,7 @@ async fn test_fallback_dpu_serial(pool: PgPool) -> Result<(), Box<dyn std::error
                 bmc_ip_allocation: Default::default(),
                 host_lifecycle_profile: Default::default(),
                 server_name: None,
+                replace_dpu_loopbacks: false,
             },
         },
     )
@@ -4018,7 +4540,7 @@ async fn test_fallback_dpu_serial(pool: PgPool) -> Result<(), Box<dyn std::error
 
     // Run site explorer
     explorer.run_single_iteration().await.unwrap();
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     let explored_endpoints = db::explored_endpoints::find_all(txn.as_mut())
         .await
         .unwrap();
@@ -4031,7 +4553,6 @@ async fn test_fallback_dpu_serial(pool: PgPool) -> Result<(), Box<dyn std::error
 
     assert_eq!(explored_endpoints.len(), 2);
 
-    let mut explored_managed_hosts = db::explored_managed_host::find_all(&pool).await?;
     let mut machines = db::machine::find(
         &pool,
         ObjectFilter::<MachineId>::All,
@@ -4040,12 +4561,10 @@ async fn test_fallback_dpu_serial(pool: PgPool) -> Result<(), Box<dyn std::error
     .await
     .unwrap();
 
-    // There should be no managed host
-    assert_eq!(explored_managed_hosts.len(), 0);
     assert_eq!(machines.len(), 0);
 
     // Now update expected_machine entry with fallback_dpu_serial
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     let mut host1_expected_machine =
         db::expected_machine::find_by_bmc_mac_address(txn.as_mut(), HOST1_BMC_MAC.parse().unwrap())
             .await?
@@ -4067,12 +4586,13 @@ async fn test_fallback_dpu_serial(pool: PgPool) -> Result<(), Box<dyn std::error
         bmc_ip_allocation: Default::default(),
         host_lifecycle_profile: Default::default(),
         server_name: None,
+        replace_dpu_loopbacks: false,
     };
     db::expected_machine::update(&mut txn, &host1_expected_machine).await?;
     txn.commit().await?;
 
-    explorer.run_single_iteration().await.unwrap();
-    explored_managed_hosts = db::explored_managed_host::find_all(&pool).await?;
+    let identified = explorer.run_single_iteration().await.unwrap();
+    let explored_managed_hosts = identified.into_iter().map(|(host, _)| host).collect_vec();
     machines = db::machine::find(
         &pool,
         ObjectFilter::<MachineId>::All,
@@ -4146,7 +4666,6 @@ async fn test_select_host_primary_interface(
     const NUM_DPUS: usize = 2;
 
     let env = Env::new(pool).await;
-    let mut oob_interfaces = Vec::new();
     let mut explored_dpus = Vec::new();
 
     for (i, mock_dpu) in mock_dpus.iter().enumerate() {
@@ -4160,12 +4679,8 @@ async fn test_select_host_primary_interface(
         dpu_bmc.discover_dhcp(env.api()).await?;
 
         assert!(!dpu_bmc.ip.is_empty());
-        let mut txn = env.pool.begin().await?;
-        let oob_interface =
-            db::machine_interface::find_by_mac_address(txn.as_mut(), oob_mac).await?;
-        txn.commit().await?;
+        let oob_interface = db::machine_interface::find_by_mac_address(&env.pool, oob_mac).await?;
         assert!(oob_interface[0].primary_interface);
-        oob_interfaces.push(oob_interface[0].clone());
 
         let mut dpu_report: EndpointExplorationReport = mock_dpu.clone().into();
         dpu_report.generate_machine_id(false)?;
@@ -4266,7 +4781,7 @@ async fn test_site_explorer_ingests_serial_matched_dpu_without_part_number(
         ..DpuConfig::default()
     };
     let host = ManagedHostConfig::default().with_dpus(vec![dpu.clone()]);
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     db::expected_machine::create(
         &mut txn,
         ExpectedMachine {
@@ -4309,14 +4824,32 @@ async fn test_site_explorer_ingests_serial_matched_dpu_without_part_number(
     explorer.insert_endpoints(vec![(host_ip, host_report), (dpu_ip, dpu.into())]);
     explorer.run_single_iteration().await?;
 
-    let mut txn = env.pool.begin().await?;
+    let preingestion =
+        db::explored_endpoints::find_preingest_not_waiting_not_error(&env.pool).await?;
+    for (kind, ip) in [("host", host_ip), ("DPU", dpu_ip)] {
+        let endpoint = preingestion
+            .iter()
+            .find(|endpoint| endpoint.address == ip)
+            .unwrap_or_else(|| {
+                panic!(
+                    "{kind} BMC must remain eligible for preingestion with create_machines=false"
+                )
+            });
+        assert_eq!(
+            endpoint.preingestion_state,
+            PreingestionState::Initial,
+            "{kind}"
+        );
+    }
+
+    let mut txn = env.pool.txn_begin().await?;
     for ip in [host_ip, dpu_ip] {
         db::explored_endpoints::set_preingestion_complete(ip, &mut txn).await?;
     }
     txn.commit().await?;
-    explorer.run_single_iteration().await?;
+    let identified = explorer.run_single_iteration().await?;
 
-    let managed_hosts = db::explored_managed_host::find_all(&env.pool).await?;
+    let managed_hosts = identified.into_iter().map(|(host, _)| host).collect_vec();
     assert_eq!(managed_hosts.len(), 1);
     assert_eq!(managed_hosts[0].host_bmc_ip, host_ip);
     assert_eq!(managed_hosts[0].dpus.len(), 1);
@@ -4369,7 +4902,7 @@ async fn test_site_explorer_retries_matched_dpu_mode_on_next_iteration(
     // `HostDpuPolicy::Nic` and matches the mock host's BMC MAC.
     // Site-explorer's per-host resolution will look this up by IP via the
     // expected-endpoint index after DHCP assigns the host its BMC IP.
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     db::expected_machine::create(
         &mut txn,
         ExpectedMachine {
@@ -4420,7 +4953,7 @@ async fn test_site_explorer_retries_matched_dpu_mode_on_next_iteration(
 
     // First iteration: initial endpoint exploration.
     explorer.run_single_iteration().await.unwrap();
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     for ip in [host_bmc.ip.parse()?, dpu_bmc.ip.parse()?] {
         db::explored_endpoints::set_preingestion_complete(ip, &mut txn).await?;
     }
@@ -4432,7 +4965,7 @@ async fn test_site_explorer_retries_matched_dpu_mode_on_next_iteration(
         },
     );
     // The expected-serial fallback must not retry the failed PCIe match.
-    explorer.run_single_iteration().await.unwrap();
+    let identified = explorer.run_single_iteration().await.unwrap();
 
     let dpu_address = std::net::SocketAddr::new(dpu_bmc.ip.parse()?, 443);
     assert_eq!(
@@ -4443,11 +4976,7 @@ async fn test_site_explorer_retries_matched_dpu_mode_on_next_iteration(
             .unwrap(),
         vec![(dpu_address, BlueFieldOperatingMode::Nic)],
     );
-    assert!(
-        db::explored_managed_host::find_all(&env.pool)
-            .await?
-            .is_empty()
-    );
+    assert!(identified.is_empty());
     let host_endpoint = db::explored_endpoints::find_by_ips(&env.pool, vec![host_bmc.ip.parse()?])
         .await?
         .pop()
@@ -4464,7 +4993,7 @@ async fn test_site_explorer_retries_matched_dpu_mode_on_next_iteration(
 
     // The transient error is gone. Queue the mode change once and reset the
     // host, but keep waiting for a report that confirms the new mode.
-    explorer.run_single_iteration().await.unwrap();
+    let identified = explorer.run_single_iteration().await.unwrap();
     assert_eq!(
         *explorer
             .endpoint_explorer()
@@ -4473,11 +5002,7 @@ async fn test_site_explorer_retries_matched_dpu_mode_on_next_iteration(
             .unwrap(),
         vec![(dpu_address, BlueFieldOperatingMode::Nic); 2],
     );
-    assert!(
-        db::explored_managed_host::find_all(&env.pool)
-            .await?
-            .is_empty()
-    );
+    assert!(identified.is_empty());
     let host_endpoint = db::explored_endpoints::find_by_ips(&env.pool, vec![host_bmc.ip.parse()?])
         .await?
         .pop()
@@ -4490,7 +5015,7 @@ async fn test_site_explorer_retries_matched_dpu_mode_on_next_iteration(
             .redfish_power_control_calls
             .lock()
             .unwrap(),
-        vec![(host_address, libredfish::SystemPowerControl::PowerCycle)],
+        vec![(host_address, ResetType::PowerCycle)],
     );
 
     Ok(())
@@ -4522,7 +5047,7 @@ async fn test_site_explorer_power_cycles_non_dell_host_to_apply_nic_mode(
     };
     let host_bmc_mac = mock_host.bmc_mac_address;
 
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     db::expected_machine::create(
         &mut txn,
         ExpectedMachine {
@@ -4566,7 +5091,7 @@ async fn test_site_explorer_power_cycles_non_dell_host_to_apply_nic_mode(
 
     // First iteration: initial endpoint exploration.
     explorer.run_single_iteration().await.unwrap();
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     db::explored_endpoints::set_preingestion_complete(host_bmc_ip, &mut txn).await?;
     db::explored_endpoints::set_preingestion_complete(dpu_bmc_ip, &mut txn).await?;
     txn.commit().await?;
@@ -4595,7 +5120,7 @@ async fn test_site_explorer_power_cycles_non_dell_host_to_apply_nic_mode(
     assert!(
         power_calls
             .iter()
-            .any(|(_, action)| matches!(action, libredfish::SystemPowerControl::PowerCycle)),
+            .any(|(_, action)| matches!(action, ResetType::PowerCycle)),
         "expected an automatic host PowerCycle on the non-Dell (Lenovo) host to apply the queued NIC mode change; power calls so far: {power_calls:?}"
     );
 
@@ -4625,7 +5150,7 @@ async fn test_site_explorer_falls_back_to_ac_powercycle_when_powercycle_refused(
     };
     let host_bmc_mac = mock_host.bmc_mac_address;
 
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     db::expected_machine::create(
         &mut txn,
         ExpectedMachine {
@@ -4665,7 +5190,7 @@ async fn test_site_explorer_falls_back_to_ac_powercycle_when_powercycle_refused(
     // back to the cold `ACPowercycle`.
     explorer
         .endpoint_explorer()
-        .fail_power_control(libredfish::SystemPowerControl::PowerCycle);
+        .fail_power_control(ResetType::PowerCycle);
     explorer.insert_endpoints(
         mock_host
             .exploration_results(Some(host_bmc_ip), &[(0, dpu_bmc_ip)])?
@@ -4674,7 +5199,7 @@ async fn test_site_explorer_falls_back_to_ac_powercycle_when_powercycle_refused(
 
     // First iteration: initial endpoint exploration.
     explorer.run_single_iteration().await.unwrap();
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     db::explored_endpoints::set_preingestion_complete(host_bmc_ip, &mut txn).await?;
     db::explored_endpoints::set_preingestion_complete(dpu_bmc_ip, &mut txn).await?;
     txn.commit().await?;
@@ -4696,10 +5221,10 @@ async fn test_site_explorer_falls_back_to_ac_powercycle_when_powercycle_refused(
         .collect::<Vec<_>>();
     let powercycle_pos = host_power_calls
         .iter()
-        .position(|(_, action)| matches!(action, libredfish::SystemPowerControl::PowerCycle));
+        .position(|(_, action)| matches!(action, ResetType::PowerCycle));
     let acpowercycle_pos = host_power_calls
         .iter()
-        .position(|(_, action)| matches!(action, libredfish::SystemPowerControl::ACPowercycle));
+        .position(|(_, action)| matches!(action, ResetType::FullPowerCycle));
     assert!(
         powercycle_pos.is_some(),
         "expected `PowerCycle` to be attempted; power calls so far: {power_calls:?}"
@@ -4731,7 +5256,7 @@ async fn test_site_explorer_resets_inventory_dpu_with_ready_fallback(
     };
     let fallback_dpu = DpuConfig::default();
     let host = ManagedHostConfig::default().with_dpus(vec![inventory_dpu.clone()]);
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     db::expected_machine::create(
         &mut txn,
         ExpectedMachine {
@@ -4774,11 +5299,15 @@ async fn test_site_explorer_resets_inventory_dpu_with_ready_fallback(
         (fallback_ip, fallback_dpu.into()),
     ]);
     explorer.run_single_iteration().await?;
+    let mut txn = env.pool.txn_begin().await?;
+    for ip in [host_ip, inventory_ip, fallback_ip] {
+        db::explored_endpoints::set_preingestion_complete(ip, &mut txn).await?;
+    }
+    txn.commit().await?;
+    let identified = explorer.run_single_iteration().await?;
 
     assert!(
-        db::explored_managed_host::find_all(&env.pool)
-            .await?
-            .is_empty(),
+        identified.is_empty(),
         "a ready fallback must not bypass a pending inventory mode change",
     );
     let endpoint_explorer = explorer.endpoint_explorer();
@@ -4796,7 +5325,7 @@ async fn test_site_explorer_resets_inventory_dpu_with_ready_fallback(
             .unwrap(),
         vec![(
             std::net::SocketAddr::new(host_ip, 443),
-            libredfish::SystemPowerControl::PowerCycle,
+            ResetType::PowerCycle,
         )],
     );
     let host_endpoint = db::explored_endpoints::find_by_ips(&env.pool, vec![host_ip])
@@ -4822,7 +5351,7 @@ async fn test_site_explorer_waits_for_all_fallback_dpus(
         ..DpuConfig::default()
     };
     let host = ManagedHostConfig::default().with_dpus(vec![ready_dpu.clone()]);
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     db::expected_machine::create(
         &mut txn,
         ExpectedMachine {
@@ -4860,14 +5389,18 @@ async fn test_site_explorer_waits_for_all_fallback_dpus(
     });
     explorer.insert_endpoints(vec![(host_ip, host.into()), (ready_ip, ready_dpu.into())]);
     let endpoint_explorer = explorer.endpoint_explorer();
+    explorer.run_single_iteration().await?;
+    let mut txn = env.pool.txn_begin().await?;
+    for ip in [host_ip, ready_ip] {
+        db::explored_endpoints::set_preingestion_complete(ip, &mut txn).await?;
+    }
+    txn.commit().await?;
 
     // A fully matched PCIe/chassis inventory must still wait for another DPU
     // listed only in expected serials. The reported DPU is also in that list.
-    explorer.run_single_iteration().await?;
+    let identified = explorer.run_single_iteration().await?;
     assert!(
-        db::explored_managed_host::find_all(&env.pool)
-            .await?
-            .is_empty(),
+        identified.is_empty(),
         "host must wait for the second fallback DPU to be discovered",
     );
     assert!(
@@ -4892,6 +5425,10 @@ async fn test_site_explorer_waits_for_all_fallback_dpus(
     let pending_address = std::net::SocketAddr::new(pending_ip, 443);
     let host_address = std::net::SocketAddr::new(host_ip, 443);
     explorer.insert_endpoints(vec![(pending_ip, pending_dpu.clone().into())]);
+    explorer.run_single_iteration().await?;
+    let mut txn = env.pool.txn_begin().await?;
+    db::explored_endpoints::set_preingestion_complete(pending_ip, &mut txn).await?;
+    txn.commit().await?;
     endpoint_explorer.fail_next_set_nic_mode(EndpointExplorationError::ConnectionTimeout {
         details: "injected transient fallback mode-setting failure".to_string(),
         consecutive_count: 1,
@@ -4903,11 +5440,9 @@ async fn test_site_explorer_waits_for_all_fallback_dpus(
         ("queued mode change", 2, 1),
         ("waiting within the reset rate limit", 3, 1),
     ] {
-        explorer.run_single_iteration().await?;
+        let identified = explorer.run_single_iteration().await?;
         assert!(
-            db::explored_managed_host::find_all(&env.pool)
-                .await?
-                .is_empty(),
+            identified.is_empty(),
             "{scenario}: one ready DPU must not allow ingestion",
         );
         assert_eq!(
@@ -4936,7 +5471,7 @@ async fn test_site_explorer_waits_for_all_fallback_dpus(
                 .redfish_power_control_calls
                 .lock()
                 .unwrap(),
-            vec![(host_address, libredfish::SystemPowerControl::PowerCycle); resets],
+            vec![(host_address, ResetType::PowerCycle); resets],
             "{scenario}",
         );
     }
@@ -4949,8 +5484,8 @@ async fn test_site_explorer_waits_for_all_fallback_dpus(
         }
         .into(),
     )]);
-    explorer.run_single_iteration().await?;
-    let managed_hosts = db::explored_managed_host::find_all(&env.pool).await?;
+    let identified = explorer.run_single_iteration().await?;
+    let managed_hosts = identified.into_iter().map(|(host, _)| host).collect_vec();
     assert_eq!(managed_hosts.len(), 1);
     assert_eq!(managed_hosts[0].host_bmc_ip, host_ip);
     let mut actual_dpu_ips = managed_hosts[0]
@@ -5004,7 +5539,7 @@ async fn test_site_explorer_enforces_nic_mode_on_fallback_serial_match(
 
     // Operator selects `HostDpuPolicy::Nic` and lists the DPU's serial as
     // a pairing fallback.
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     db::expected_machine::create(
         &mut txn,
         ExpectedMachine {
@@ -5046,14 +5581,14 @@ async fn test_site_explorer_enforces_nic_mode_on_fallback_serial_match(
 
     // First iteration: initial endpoint exploration.
     explorer.run_single_iteration().await.unwrap();
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     for ip in [host_bmc.ip.parse()?, dpu_bmc.ip.parse()?] {
         db::explored_endpoints::set_preingestion_complete(ip, &mut txn).await?;
     }
     txn.commit().await?;
     // Second iteration: per-host matching falls through to the fallback-serial
     // path, which must enforce the resolved `Nic` policy.
-    explorer.run_single_iteration().await.unwrap();
+    let identified = explorer.run_single_iteration().await.unwrap();
 
     {
         let calls = explorer
@@ -5072,7 +5607,7 @@ async fn test_site_explorer_enforces_nic_mode_on_fallback_serial_match(
     // The host must not settle as a zero-DPU managed host until the flip has
     // applied -- otherwise the database records a `Nic` host while the
     // BlueField is still physically in DPU mode.
-    let explored_managed_hosts = db::explored_managed_host::find_all(&env.pool).await?;
+    let explored_managed_hosts = identified.into_iter().map(|(host, _)| host).collect_vec();
     assert!(
         explored_managed_hosts.is_empty(),
         "host should wait for the queued NIC-mode flip to apply, not register as zero-DPU this pass"
@@ -5090,7 +5625,7 @@ async fn test_site_explorer_enforces_nic_mode_on_fallback_serial_match(
         assert!(
             power_calls
                 .iter()
-                .any(|(_, action)| matches!(action, libredfish::SystemPowerControl::PowerCycle)),
+                .any(|(_, action)| matches!(action, ResetType::PowerCycle)),
             "host should be power-cycled to apply the queued NIC-mode flip; power calls so far: {power_calls:?}"
         );
     }
@@ -5173,7 +5708,7 @@ async fn test_site_explorer_combines_dpu_matching_sources(
         };
         let additional_dpu = DpuConfig::default();
         let host = ManagedHostConfig::default().with_dpus(vec![pcie_dpu.clone()]);
-        let mut txn = env.pool.begin().await?;
+        let mut txn = env.pool.txn_begin().await?;
         db::expected_machine::create(
             &mut txn,
             ExpectedMachine {
@@ -5236,9 +5771,15 @@ async fn test_site_explorer_combines_dpu_matching_sources(
         hosts.push((case, host_ip, additional_ip));
     }
 
-    // Manual ingestion completes preingestion during exploration, so the same
-    // iteration can pair endpoints and persist the managed-host decision.
+    // Complete preparation before testing DPU matching and configuration.
     explorer.run_single_iteration().await?;
+    let endpoints = db::explored_endpoints::find_all(&env.pool).await?;
+    let mut txn = env.pool.txn_begin().await?;
+    for endpoint in endpoints {
+        db::explored_endpoints::set_preingestion_complete(endpoint.address, &mut txn).await?;
+    }
+    txn.commit().await?;
+    let identified = explorer.run_single_iteration().await?;
 
     let expected_mode_calls = hosts
         .iter()
@@ -5264,7 +5805,7 @@ async fn test_site_explorer_combines_dpu_matching_sources(
             );
         }
     }
-    let managed_hosts = db::explored_managed_host::find_all(&env.pool).await?;
+    let managed_hosts = identified.into_iter().map(|(host, _)| host).collect_vec();
     for (case, host_ip, additional_ip) in hosts {
         let host_endpoint = db::explored_endpoints::find_by_ips(&env.pool, vec![host_ip])
             .await?
@@ -5312,20 +5853,47 @@ async fn test_site_explorer_combines_dpu_matching_sources(
 async fn test_site_explorer_pairs_dpu_from_chassis_serial(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use model::expected_machine::{ExpectedMachine, ExpectedMachineData};
-    use model::site_explorer::BlueFieldOperatingMode;
+    assert_chassis_pairing(
+        pool,
+        "900-9D3B6-00CN-PA0",
+        Default::default(),
+        BlueFieldOperatingMode::Dpu,
+    )
+    .await
+}
 
-    // This iteration records a failed creation; see the mutex's comment.
-    let _failed_creation_guard = super::machine_creator::FAILED_CREATION_METRIC_TEST_SERIAL
-        .lock()
-        .await;
+#[sqlx_test]
+async fn test_site_explorer_pairs_oem_dpu_with_site_rule(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use figment::providers::{Format, Toml};
+
+    let config = figment::Figment::from(Toml::string(
+        r#"
+        [[site_explorer.host_bluefield_rules]]
+        id = "site-oem-bf3"
+        sources = ["chassis"]
+        part_numbers = [{ exact = "OEM-BF3-A" }]
+        product = "bluefield3_dpu"
+        "#,
+    ))
+    .extract_inner("site_explorer")?;
+    assert_chassis_pairing(pool, "OEM-BF3-A", config, BlueFieldOperatingMode::Nic).await
+}
+
+async fn assert_chassis_pairing(
+    pool: PgPool,
+    part_number: &str,
+    config: SiteExplorerConfig,
+    initial_mode: BlueFieldOperatingMode,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use model::expected_machine::{ExpectedMachine, ExpectedMachineData};
+
     let env = Env::new(pool).await;
 
     const CHASSIS_DPU_SERIAL: &str = "chassis-reported-dpu-serial";
-    // The DPU's BMC reports DPU mode; the host BMC carries no DPU PCIe device,
-    // only the BlueField chassis below, so the chassis serial is the only link.
     let dpu_config = DpuConfig {
-        nic_mode: Some(BlueFieldOperatingMode::Dpu),
+        nic_mode: Some(initial_mode),
         serial: CHASSIS_DPU_SERIAL.to_string(),
         ..DpuConfig::default()
     };
@@ -5334,7 +5902,7 @@ async fn test_site_explorer_pairs_dpu_from_chassis_serial(
     let mock_host = ManagedHostConfig::zero_dpu();
     let host_bmc_mac = mock_host.bmc_mac_address;
 
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     db::expected_machine::create(
         &mut txn,
         ExpectedMachine {
@@ -5357,7 +5925,7 @@ async fn test_site_explorer_pairs_dpu_from_chassis_serial(
         id: "Riser_Slot1_BlueField_3_SmartNIC_Main_Card".to_string(),
         manufacturer: Some("Nvidia".to_string()),
         model: Some("BlueField-3 SmartNIC Main Card".to_string()),
-        part_number: Some("900-9D3B6-00CN-PA0".to_string()),
+        part_number: Some(part_number.to_owned()),
         serial_number: Some(CHASSIS_DPU_SERIAL.to_string()),
         network_adapters: vec![NetworkAdapter {
             id: "Riser_Slot1_BlueField_3_SmartNIC_Main_Card".to_string(),
@@ -5379,25 +5947,47 @@ async fn test_site_explorer_pairs_dpu_from_chassis_serial(
         concurrent_explorations: 1,
         run_interval: std::time::Duration::from_secs(1),
         create_machines: Arc::new(true.into()),
-        ..Default::default()
+        ..config
     };
     let explorer = env.test_site_explorer(explorer_config);
-    explorer.insert_endpoint_results(vec![
-        (dpu_bmc.ip.parse().unwrap(), Ok(dpu_config.clone().into())),
-        (host_bmc.ip.parse().unwrap(), Ok(host_report)),
+    let dpu_ip: IpAddr = dpu_bmc.ip.parse()?;
+    let host_ip: IpAddr = host_bmc.ip.parse()?;
+    explorer.insert_endpoints(vec![
+        (dpu_ip, dpu_config.clone().into()),
+        (host_ip, host_report),
     ]);
 
     // First iteration: initial endpoint exploration.
-    explorer.run_single_iteration().await.unwrap();
-    let mut txn = env.pool.begin().await?;
-    for ip in [host_bmc.ip.parse()?, dpu_bmc.ip.parse()?] {
+    explorer.run_single_iteration().await?;
+    let mut txn = env.pool.txn_begin().await?;
+    for ip in [host_ip, dpu_ip] {
         db::explored_endpoints::set_preingestion_complete(ip, &mut txn).await?;
     }
     txn.commit().await?;
-    // Second iteration: per-host matching pairs the DPU off the chassis serial.
-    explorer.run_single_iteration().await.unwrap();
+    let mut identified = explorer.run_single_iteration().await?;
 
-    let explored_managed_hosts = db::explored_managed_host::find_all(&env.pool).await?;
+    if initial_mode == BlueFieldOperatingMode::Nic {
+        let bmc = explorer.endpoint_explorer();
+        assert_eq!(
+            *bmc.set_nic_mode_calls.lock().unwrap(),
+            vec![((dpu_ip, 443).into(), BlueFieldOperatingMode::Dpu)],
+        );
+        assert_eq!(
+            *bmc.redfish_power_control_calls.lock().unwrap(),
+            vec![((host_ip, 443).into(), ResetType::PowerCycle)],
+        );
+        assert!(identified.is_empty());
+
+        // The next DPU report confirms the mode change after the host reset.
+        let switched_dpu = DpuConfig {
+            nic_mode: Some(BlueFieldOperatingMode::Dpu),
+            ..dpu_config
+        };
+        explorer.insert_endpoints(vec![(dpu_ip, switched_dpu.into())]);
+        identified = explorer.run_single_iteration().await?;
+    }
+
+    let explored_managed_hosts = identified.into_iter().map(|(host, _)| host).collect_vec();
     assert_eq!(
         explored_managed_hosts.len(),
         1,
@@ -5408,15 +5998,15 @@ async fn test_site_explorer_pairs_dpu_from_chassis_serial(
         1,
         "the chassis-matched DPU should be attached to the host"
     );
+    assert_eq!(explored_managed_hosts[0].dpus[0].bmc_ip, dpu_ip);
 
     Ok(())
 }
 
 /// A host can report one BlueField in PCIe, a network adapter, and a separate
-/// chassis, including copies without part numbers. Refresh must replace a
-/// persisted duplicate list and ingest each distinct DPU once.
+/// chassis, including copies without part numbers. Ingest each distinct DPU once.
 #[sqlx_test]
-async fn test_site_explorer_deduplicates_inventory_serials_and_repairs_persisted_host(
+async fn test_site_explorer_deduplicates_inventory_serials_before_ingestion(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let env = Env::new(pool).await;
@@ -5484,7 +6074,7 @@ async fn test_site_explorer_deduplicates_inventory_serials_and_repairs_persisted
         .collect_vec();
     dpu_bmcs.discover_dhcp(env.api()).await?;
 
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     db::expected_machine::create(
         &mut txn,
         ExpectedMachine {
@@ -5529,7 +6119,7 @@ async fn test_site_explorer_deduplicates_inventory_serials_and_repairs_persisted
     explorer.insert_endpoint_results(endpoint_results);
     explorer.run_single_iteration().await?;
 
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     for ip in [
         host_bmc_ip,
         explored_dpus[0].bmc_ip,
@@ -5537,21 +6127,10 @@ async fn test_site_explorer_deduplicates_inventory_serials_and_repairs_persisted
     ] {
         db::explored_endpoints::set_preingestion_complete(ip, &mut txn).await?;
     }
-    // Reproduce the stored list left by a pass that counted both chassis
-    // representations. The next pass must heal it before machine creation.
-    let stale_host = ExploredManagedHost {
-        host_bmc_ip,
-        dpus: vec![
-            explored_dpus[0].clone(),
-            explored_dpus[1].clone(),
-            explored_dpus[0].clone(),
-        ],
-    };
-    db::explored_managed_host::update(&mut txn, &[&stale_host]).await?;
     txn.commit().await?;
-    explorer.run_single_iteration().await?;
+    let identified = explorer.run_single_iteration().await?;
 
-    let hosts = db::explored_managed_host::find_all(&env.pool).await?;
+    let hosts = identified.into_iter().map(|(host, _)| host).collect_vec();
     assert_eq!(hosts.len(), 1);
     assert_eq!(hosts[0].host_bmc_ip, host_bmc_ip);
     assert_eq!(
@@ -5566,7 +6145,7 @@ async fn test_site_explorer_deduplicates_inventory_serials_and_repairs_persisted
             .map(|dpu| dpu.bmc_ip)
             .sorted()
             .collect_vec(),
-        "each distinct DPU must be persisted once"
+        "each distinct DPU must be identified once"
     );
 
     // Creation errors are logged by Site Explorer, so successful iteration
@@ -5611,10 +6190,6 @@ async fn test_site_explorer_deduplicates_inventory_serials_and_repairs_persisted
 async fn test_site_explorer_pairs_vr_bf4_from_bluefield_chassis(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // This iteration records a failed creation; see the mutex's comment.
-    let _failed_creation_guard = super::machine_creator::FAILED_CREATION_METRIC_TEST_SERIAL
-        .lock()
-        .await;
     let env = Env::new(pool).await;
 
     let reports = generate_managed_host_reports(HardwareType::NvidiaDgxVr).await?;
@@ -5646,7 +6221,7 @@ async fn test_site_explorer_pairs_vr_bf4_from_bluefield_chassis(
     let host_bmc_ip: IpAddr = host_bmc.ip.parse()?;
     let dpu_bmc_ip: IpAddr = dpu_bmc.ip.parse()?;
 
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     db::expected_machine::create(
         &mut txn,
         ExpectedMachine {
@@ -5680,14 +6255,14 @@ async fn test_site_explorer_pairs_vr_bf4_from_bluefield_chassis(
     ]);
 
     explorer.run_single_iteration().await.unwrap();
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     for ip in [host_bmc_ip, dpu_bmc_ip] {
         db::explored_endpoints::set_preingestion_complete(ip, &mut txn).await?;
     }
     txn.commit().await?;
-    explorer.run_single_iteration().await.unwrap();
+    let identified = explorer.run_single_iteration().await.unwrap();
 
-    let explored_managed_hosts = db::explored_managed_host::find_all(&env.pool).await?;
+    let explored_managed_hosts = identified.into_iter().map(|(host, _)| host).collect_vec();
     assert_eq!(
         explored_managed_hosts.len(),
         1,
@@ -5762,10 +6337,11 @@ async fn test_site_explorer_backfills_boot_interface_id_onto_machine_interface(
     // the boot interface id from the predicted interface.
     explorer.run_single_iteration().await.unwrap();
 
-    let mut txn = test_harness.db_txn().await;
-    let interfaces =
-        db::machine_interface::find_by_machine_ids(&mut txn, &[created_host.host.id]).await?;
-    txn.commit().await?;
+    let interfaces = db::machine_interface::find_by_machine_ids(
+        &test_harness.api().database_connection,
+        &[created_host.host.id],
+    )
+    .await?;
     let primary = interfaces
         .get(&created_host.host.id)
         .into_iter()
@@ -5791,12 +6367,14 @@ async fn test_site_explorer_backfills_boot_interface_id_onto_machine_interface(
 async fn test_dpf_suppression_preserves_report_and_resumes(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let metrics = carbide_instrument::testing::MetricsCapture::start();
     let env = Env::new(pool).await;
+    let metrics = carbide_instrument::testing::MetricsCapture::for_registry(
+        env.test_harness.test_meter.registry(),
+    );
     let mut machines = vec![env.new_machine("02:00:00:00:10:31", "Vendor1")];
     machines.discover_dhcp(env.api()).await?;
     let address = machines[0].ip.parse()?;
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     db::explored_endpoints::insert(
         address,
         &cached_suppression_report("cached"),
@@ -5811,7 +6389,7 @@ async fn test_dpf_suppression_preserves_report_and_resumes(
     let explorer = env.test_site_explorer(suppression_test_config(1));
     let queued = explorer
         .endpoint_exploration_service()
-        .refresh_endpoint_report(address)
+        .refresh_endpoint_report(address, env.api().instrumentation())
         .await?;
     assert!(queued.exploration_requested);
     let before = db::explored_endpoints::find_by_ips(&env.pool, vec![address]).await?;
@@ -5834,7 +6412,7 @@ async fn test_dpf_suppression_preserves_report_and_resumes(
             &[("request", "periodic")],
         ) >= 1.0
     );
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     db::bmc_suppression::delete(txn.as_mut(), machines[0].mac, input.subsystem, input.source)
         .await?;
     txn.commit().await?;
@@ -5865,7 +6443,7 @@ async fn test_queued_refresh_survives_in_flight_exploration(
     machine.discover_dhcp(env.api()).await?;
     let address = machine.ip.parse()?;
     let report = cached_suppression_report("cached");
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     db::explored_endpoints::insert(address, &report, false, txn.as_mut()).await?;
     txn.commit().await?;
     let explorer = Arc::new(env.test_site_explorer(suppression_test_config(1)));
@@ -5882,13 +6460,13 @@ async fn test_queued_refresh_survives_in_flight_exploration(
         let running_explorer = Arc::clone(&explorer);
         let in_flight = tokio::spawn(async move { running_explorer.run_single_iteration().await });
         blocker.wait_until_started().await;
-        let mut txn = env.pool.begin().await?;
+        let mut txn = env.pool.txn_begin().await?;
         db::bmc_suppression::upsert(txn.as_mut(), &input).await?;
         txn.commit().await?;
 
         let queued = explorer
             .endpoint_exploration_service()
-            .refresh_endpoint_report(address)
+            .refresh_endpoint_report(address, env.api().instrumentation())
             .await?;
         assert!(queued.exploration_requested);
         blocker.release();
@@ -5899,7 +6477,7 @@ async fn test_queued_refresh_survives_in_flight_exploration(
                 .exploration_requested
         );
 
-        let mut txn = env.pool.begin().await?;
+        let mut txn = env.pool.txn_begin().await?;
         db::bmc_suppression::delete(txn.as_mut(), machine.mac, input.subsystem, input.source)
             .await?;
         txn.commit().await?;

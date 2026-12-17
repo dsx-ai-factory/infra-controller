@@ -4,6 +4,7 @@
 package handler
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/labstack/echo/v4"
@@ -70,12 +71,6 @@ func (lh LoginHandler) Handle(c echo.Context) error {
 	if req.IsClientCredentials() {
 		logger.Info().Str("client_id", *req.ClientID).Msg("Processing client credentials authentication")
 
-		// Check if service accounts are enabled
-		if !lh.keycloakAuth.IsServiceAccountEnabled() {
-			logger.Error().Str("client_id", *req.ClientID).Msg("Client credentials requested but service accounts are not enabled")
-			return ccu.NewAPIErrorResponse(c, http.StatusUnauthorized, "Service accounts are not enabled", nil)
-		}
-
 		tokens, err := lh.keycloakAuth.ClientCredentialsAuth(ctx, *req.ClientID, *req.ClientSecret)
 		if err != nil {
 			logger.Error().Err(err).Msg("failed client credentials authentication")
@@ -118,7 +113,7 @@ func NewCallbackHandler(keycloakAuth *caa.KeycloakAuthService) CallbackHandler {
 // @Tags auth
 // @Accept json
 // @Produce json
-// @Param message body cam.APICallbackRequest true "Callback request with code and code_verifier from BFF"
+// @Param message body cam.APICallbackRequest true "Callback request with code, state and codeVerifier from BFF"
 // @Success 200 {object} cam.APITokenResponse "Token exchange successful"
 // @Router /auth/callback [post]
 func (ch CallbackHandler) Handle(c echo.Context) error {
@@ -148,8 +143,12 @@ func (ch CallbackHandler) Handle(c echo.Context) error {
 	}
 
 	// Exchange code for tokens
-	tokens, err := ch.keycloakAuth.ExchangeCodeForTokens(ctx, req.Code, req.RedirectURI, "")
+	tokens, err := ch.keycloakAuth.ExchangeCodeForTokens(ctx, req.Code, req.RedirectURI, req.State, req.CodeVerifier)
 	if err != nil {
+		if errors.Is(err, caa.ErrInvalidOAuthState) {
+			logger.Warn().Err(err).Msg("rejected callback with invalid state or code verifier")
+			return ccu.NewAPIErrorResponse(c, http.StatusBadRequest, "Invalid state or code verifier specified in request data", nil)
+		}
 		logger.Error().Err(err).Msg("failed to exchange code for tokens")
 		return ccu.NewAPIErrorResponse(c, http.StatusUnauthorized, "Failed to exchange authorization code for tokens", nil)
 	}

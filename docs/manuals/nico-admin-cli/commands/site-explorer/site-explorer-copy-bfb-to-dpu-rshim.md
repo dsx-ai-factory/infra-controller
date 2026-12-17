@@ -10,8 +10,8 @@ nico-admin-cli-site-explorer-copy-bfb-to-dpu-rshim
 
 ```text
 nico-admin-cli site-explorer copy-bfb-to-dpu-rshim [--mac]
-<--host-bmc-ip> [--pre-copy-powercycle] [--extended]
-[--sort-by] [-h|--help] <ADDRESS>
+<--host-bmc-ip> [--pre-copy-powercycle]
+[-h|--help] <ADDRESS>
 ```
 
 ## DESCRIPTION
@@ -20,7 +20,9 @@ nico-admin-cli site-explorer copy-bfb-to-dpu-rshim [--mac]
 
 `--mac <MAC>`
 
-The MAC address the BMC sent DHCP from
+Expected DPU BMC MAC address. Must match the interface assigned to the
+IP. If omitted, the resolved interface MAC is retained. Recovery fails
+if the mapping changes before BFB copy or host power-off.
 
 `--host-bmc-ip <HOST_BMC_IP>`
 
@@ -32,36 +34,19 @@ power-cycle that applies the new BFB image to the DPU.
 Power-cycle the host before the BFB copy to release rshim control to the
 DPU BMC.
 
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
-
 `-h, --help`
 
-Print help (see a summary with -h)
+Print help (see a summary with '-h')
 
 `<ADDRESS>`
 
-BMC IP address or hostname with optional port
+DPU BMC IP address
 
 ## Examples
 
 ```sh
 nico-admin-cli site-explorer copy-bfb-to-dpu-rshim 192.0.2.10 --host-bmc-ip 192.0.2.20
+nico-admin-cli site-explorer copy-bfb-to-dpu-rshim 192.0.2.10 --host-bmc-ip 192.0.2.20 --mac 00:11:22:33:44:55
 nico-admin-cli site-explorer copy-bfb-to-dpu-rshim 192.0.2.10 --host-bmc-ip 192.0.2.20 --pre-copy-powercycle
 ```
 

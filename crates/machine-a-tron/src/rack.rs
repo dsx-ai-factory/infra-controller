@@ -65,11 +65,13 @@ impl RackMemberRegistration {
             | HardwareType::NvidiaDgxH100
             | HardwareType::GenericAmi
             | HardwareType::HpeProliantDl380aGen11
-            | HardwareType::GenericSupermicro => {
-                eyre::bail!("{} is not a rack member hardware type", self.hardware_type)
+            | HardwareType::GenericSupermicro
+            | HardwareType::SupermicroX13 => {
+                eyre::bail!("{} is not a rack member hardware type", self.hardware_type);
             }
         };
         Ok(ExpectedRackGroupMember {
+            position: Some(u32::from(self.placement.position())),
             r#type: device_type.to_string(),
             manufacturer: manufacturer.to_string(),
             id: self.machine_config_section.clone(),

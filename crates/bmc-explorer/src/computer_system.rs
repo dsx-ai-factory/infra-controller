@@ -28,7 +28,7 @@ use model::site_explorer::{
 };
 use nv_redfish::computer_system::boot_option::UefiDevicePath as BootOptionUefiDevicePath;
 use nv_redfish::computer_system::{
-    Bios, BootOption, ComputerSystem, SecureBoot, SecureBootCurrentBootType,
+    Bios, BootOption, BootOptionReference, ComputerSystem, SecureBoot, SecureBootCurrentBootType,
 };
 use nv_redfish::ethernet_interface::{EthernetInterface, UefiDevicePath as EthUefiDevicePath};
 use nv_redfish::oem::nvidia::NvidiaComputerSystem;
@@ -70,6 +70,10 @@ pub(crate) struct ExploredComputerSystem<B: Bmc> {
     pub(crate) system: ComputerSystem<B>,
     pub(crate) bios: Option<Bios<B>>,
     pub(crate) boot_options: Option<Vec<BootOption<B>>>,
+    /// HPE inventory uses the individual System, even without a selected NIC.
+    /// `None` means not requested; `Some(Err)` retains a failed read instead of
+    /// silently falling back to the expanded System's possibly stale order.
+    pub(super) hpe_order: Option<Result<bmc_platform::HpeBootOrder, nv_redfish::Error<B>>>,
     ethernet_interfaces: Vec<EthernetInterface<B>>,
     oem_nvidia_bluefield: Option<NvidiaComputerSystem<B>>,
     secure_boot: Option<SecureBoot<B>>,
@@ -140,6 +144,7 @@ impl<B: Bmc> ExploredComputerSystem<B> {
             system,
             bios,
             boot_options,
+            hpe_order: None,
             ethernet_interfaces,
             oem_nvidia_bluefield,
             processors,
@@ -238,33 +243,21 @@ impl<B: Bmc> ExploredComputerSystem<B> {
             let power_state = self
                 .system
                 .power_state()
-                .and_then(|state| match state {
-                    PowerState::On => Some(ModelPowerState::On),
-                    PowerState::Off => Some(ModelPowerState::Off),
-                    PowerState::PoweringOn => Some(ModelPowerState::PoweringOn),
-                    PowerState::PoweringOff => Some(ModelPowerState::PoweringOff),
-                    PowerState::Paused => Some(ModelPowerState::Paused),
-                    PowerState::Hibernating => Some(ModelPowerState::Hibernating),
-                    PowerState::Sleeping => Some(ModelPowerState::Sleeping),
-                    PowerState::UnsupportedValue => None,
-                })
+                .and_then(model_power_state)
                 .unwrap_or_default();
-            let serial_console_ssh_port = self.system
-            .raw()
-            .serial_console
-            .as_ref()
-            .and_then(|console| console.ssh.as_ref())
-            .map(enabled_serial_console_ssh_port)
-            .transpose()
-            .unwrap_or_else(|invalid_port| {
-                tracing::warn!(system_id = %self.system.raw().id, serial_console_ssh_port = invalid_port,
-                    "Ignoring invalid SSH serial-console port reported by Redfish");
-                None
-            })
-            .flatten();
+            let system = self.system.raw();
+            let console = system.serial_console.as_ref();
+            let port = |name, protocol: Option<&SerialConsoleProtocol>| {
+                let protocol = protocol?;
+                enabled_serial_console_port(protocol).unwrap_or_else(|invalid_port| {
+                    tracing::warn!(system_id = %system.id, protocol = name, invalid_port,
+                        "Ignoring invalid serial-console port reported by Redfish");
+                    None
+                })
+            };
 
             ModelComputerSystem {
-                id: self.system.raw().id.clone(),
+                id: system.id.clone(),
                 manufacturer: hw_id.manufacturer.map(|value| value.to_string()),
                 model: hw_id.model.map(|value| value.to_string()),
                 serial_number: hw_id
@@ -280,7 +273,9 @@ impl<B: Bmc> ExploredComputerSystem<B> {
                     .flatten()
                     .map(|value| value.trim().to_string())
                     .filter(|value| !value.is_empty()),
-                serial_console_ssh_port,
+                serial_console_ssh_port: port("SSH", console.and_then(|c| c.ssh.as_ref())),
+                serial_console_ipmi_port: port("IPMI", console.and_then(|c| c.ipmi.as_ref())),
+                part_number: self.system.raw().part_number.clone().flatten(),
                 ..Default::default()
             }
         };
@@ -337,22 +332,47 @@ impl<B: Bmc> ExploredComputerSystem<B> {
         }
 
         let boot_order = self.boot_options.as_ref().and_then(|boot_options| {
-            self.system.boot_order().map(|order| ModelBootOrder {
-                boot_order: order
-                    .iter()
-                    .filter_map(|boot_ref| {
-                        boot_options
-                            .iter()
-                            .find(|opt| opt.boot_reference() == *boot_ref)
-                            .map(|opt| ModelBootOption {
-                                id: opt.raw().id.clone(),
-                                display_name: opt
-                                    .display_name()
-                                    .map(|v| v.to_string())
-                                    .unwrap_or("".into()),
-                                uefi_device_path: opt.uefi_device_path().map(|v| v.to_string()),
-                                boot_option_enabled: opt.enabled(),
-                            })
+            let order = self.persistent_order()?;
+            let options = if matches!(
+                hw_type,
+                Some(hw::HwType::Gb200 | hw::HwType::DgxGb300 | hw::HwType::SupermicroGb300)
+            ) {
+                // Inventory and setup must resolve the same Id/description
+                // aliases; otherwise the report can silently lose its first entry.
+                let order = order.iter().map(ToString::to_string).collect::<Vec<_>>();
+                bmc_platform::gbx00_ordered_boot_options(&order, boot_options).ok()?
+            } else {
+                let options = order.iter().map(|boot_ref| {
+                    boot_options.iter().find(|opt| {
+                        if self.hpe_order.is_some() {
+                            !boot_ref.inner().is_empty()
+                                && opt.raw().boot_option_reference.as_deref()
+                                    == Some(*boot_ref.inner())
+                        } else {
+                            opt.boot_reference() == *boot_ref
+                        }
+                    })
+                });
+                // This field holds resolved options, not raw references. Like
+                // GBx00 above, iLO needs every entry to resolve, including the
+                // tail. Setup independently compares the actual first reference.
+                if self.hpe_order.is_some() {
+                    options.collect::<Option<Vec<_>>>()?
+                } else {
+                    options.flatten().collect()
+                }
+            };
+            Some(ModelBootOrder {
+                boot_order: options
+                    .into_iter()
+                    .map(|opt| ModelBootOption {
+                        id: opt.raw().id.clone(),
+                        display_name: opt
+                            .display_name()
+                            .map(|v| v.to_string())
+                            .unwrap_or("".into()),
+                        uefi_device_path: opt.uefi_device_path().map(|v| v.to_string()),
+                        boot_option_enabled: opt.enabled(),
                     })
                     .collect(),
             })
@@ -409,6 +429,21 @@ impl<B: Bmc> ExploredComputerSystem<B> {
         Ok(Some(SecureBootStatus {
             is_enabled: enabled && current_boot == SecureBootCurrentBootType::Enabled,
         }))
+    }
+
+    /// Use the same iLO observation for setup status and inventory. When no
+    /// separate snapshot was needed, preserve the collection's original view.
+    pub(super) fn persistent_order(&self) -> Option<Vec<BootOptionReference<&str>>> {
+        match &self.hpe_order {
+            Some(Err(_)) => None,
+            Some(Ok(order)) => order.entries.as_ref().map(|entries| {
+                entries
+                    .iter()
+                    .map(|r| BootOptionReference::new(r.as_str()))
+                    .collect()
+            }),
+            None => self.system.boot_order(),
+        }
     }
 
     pub(crate) fn boot_order_first_option(&self) -> Option<&BootOption<B>> {
@@ -672,6 +707,21 @@ impl<B: Bmc> ExploredComputerSystem<B> {
     }
 }
 
+/// The site-explorer power state for one a BMC reports; `None` for a value
+/// NICo does not classify, which callers resolve by their own default.
+pub fn model_power_state(state: PowerState) -> Option<ModelPowerState> {
+    match state {
+        PowerState::On => Some(ModelPowerState::On),
+        PowerState::Off => Some(ModelPowerState::Off),
+        PowerState::PoweringOn => Some(ModelPowerState::PoweringOn),
+        PowerState::PoweringOff => Some(ModelPowerState::PoweringOff),
+        PowerState::Paused => Some(ModelPowerState::Paused),
+        PowerState::Hibernating => Some(ModelPowerState::Hibernating),
+        PowerState::Sleeping => Some(ModelPowerState::Sleeping),
+        PowerState::UnsupportedValue => None,
+    }
+}
+
 fn is_usable_ethernet_mac_address(
     interface_enabled: Option<bool>,
     mac_address: Option<&str>,
@@ -773,10 +823,11 @@ fn pcie_device_to_model<B: Bmc>(
     })
 }
 
-fn enabled_serial_console_ssh_port(ssh: &SerialConsoleProtocol) -> Result<Option<u16>, i64> {
-    ssh.service_enabled
+fn enabled_serial_console_port(protocol: &SerialConsoleProtocol) -> Result<Option<u16>, i64> {
+    protocol
+        .service_enabled
         .filter(|enabled| *enabled)
-        .and(ssh.port.flatten())
+        .and(protocol.port.flatten())
         .map(|port| {
             let converted = u16::try_from(port).map_err(|_| port)?;
             (converted != 0).then_some(converted).ok_or(port)
@@ -789,7 +840,7 @@ mod tests {
     use carbide_test_support::value_scenarios;
 
     use super::{
-        SerialConsoleProtocol, enabled_serial_console_ssh_port, is_usable_ethernet_mac_address,
+        SerialConsoleProtocol, enabled_serial_console_port, is_usable_ethernet_mac_address,
     };
 
     #[tokio::test]
@@ -852,8 +903,10 @@ mod tests {
                 .unwrap();
             let explore_config = ExploreConfig {
                 boot_interface_mac: None,
+                boot_address_family: carbide_network::ip::IpAddressFamily::Ipv4,
                 error_classifier: &|_| None,
                 retry_timeout: std::time::Duration::ZERO,
+                collect_chassis_assembly: &|_| false,
                 explore_drive_firmware: false,
             };
             let config = Config {
@@ -893,7 +946,7 @@ mod tests {
     }
 
     #[test]
-    fn extracts_only_enabled_valid_ssh_serial_console_ports() {
+    fn extracts_only_enabled_valid_ssh_and_ipmi_serial_console_ports() {
         let cases = [
             ("enabled", Some(true), Some(Some(2200)), Ok(Some(2200))),
             ("disabled", Some(false), Some(Some(2200)), Ok(None)),
@@ -918,7 +971,7 @@ mod tests {
 
         for (name, service_enabled, port, expected) in cases {
             assert_eq!(
-                enabled_serial_console_ssh_port(&SerialConsoleProtocol {
+                enabled_serial_console_port(&SerialConsoleProtocol {
                     service_enabled,
                     port,
                     shared_with_manager_cli: None,

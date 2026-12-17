@@ -15,9 +15,13 @@
  * limitations under the License.
  */
 
-//! Exercise admitted NIC work through authenticated reporting, Scout delivery,
-//! and persisted controller iterations. Admission itself remains disabled.
+//! Exercise NIC work through authenticated reporting, Scout delivery, and
+//! persisted controller iterations. Delivery fixtures keep new starts disabled;
+//! initial, release, and idle modules also exercise their preparation paths.
 
+use std::error::Error as _;
+
+use carbide_libmlx_model::firmware::FirmwareDeliveryMode;
 use carbide_libmlx_model::firmware::operation::{
     FirmwareOperation, FirmwareOperationPhase, FirmwareOperationState,
 };
@@ -28,10 +32,12 @@ use carbide_secrets::credentials::{CredentialKey, CredentialWriter, Credentials,
 use carbide_uuid::machine::{HostMachineId, MachineId};
 use carbide_uuid::network::NetworkSegmentId;
 use chrono::Utc;
+use db::TransactionVending as _;
 use libredfish::SystemPowerControl;
 use model::controller_outcome::PersistentStateHandlerOutcome;
 use model::dpa_interface::{DpaInterfaceType, NewDpaInterface};
 use model::machine::machine_search_config::MachineSearchConfig;
+use model::machine::nic_firmware::baseline::NicFirmwareBaseline;
 use model::machine::nic_firmware::{
     NicFirmwareActivation, NicFirmwareBaselineContinuation, NicFirmwareDeliveryErrorCode,
     NicFirmwareLockdownPolicy, NicFirmwareLockdownResult, NicFirmwareLockdownStatus,
@@ -40,7 +46,8 @@ use model::machine::nic_firmware::{
 };
 use model::machine::{
     CleanupContext, CleanupState, HostMachine, InstanceState, MachineLastRebootRequested,
-    MachineLastRebootRequestedMode, MachineState, ManagedHostState, ResetRequest,
+    MachineLastRebootRequestedMode, MachineState, ManagedHostState, ManagedHostStateSnapshot,
+    ResetRequest,
 };
 use model::nic_firmware::{NicFirmwareArtifact, NicFirmwareCardSelector};
 use model::test_support::nic_firmware as fixtures;
@@ -69,6 +76,19 @@ use crate::tests::common::postgres::wait_for_blocked_query;
 use crate::tests::common::rpc_builder::{
     InstanceAllocationRequest, InstanceConfig, InstanceConfigExt,
 };
+use crate::tests::mlx_device_report::{
+    live_report, observation as stored_inventory, scout_connection,
+};
+
+mod idle_allocation;
+mod idle_dpu_restart;
+mod idle_lifecycle;
+mod idle_power;
+mod idle_preflight;
+mod idle_preparation;
+mod idle_requests;
+mod initial_preparation;
+mod release;
 
 fn authenticated<T>(message: T, machine_id: MachineId) -> Request<T> {
     let mut request = Request::new(message);
@@ -87,7 +107,7 @@ async fn environment(pool: sqlx::PgPool) -> TestEnv {
     create_test_env_with_overrides(
         pool,
         TestEnvOverrides {
-            config: Some(config),
+            config: Some(Box::new(config)),
             ..Default::default()
         },
     )
@@ -131,7 +151,7 @@ async fn queued(env: &TestEnv, host_id: HostMachineId) -> bool {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM machine_state_controller_queued_objects WHERE object_id = $1)",
     )
-    .bind(host_id.to_string())
+    .bind(host_id)
     .fetch_one(&env.pool)
     .await
     .expect("read machine queue")
@@ -150,7 +170,11 @@ async fn operation(env: &TestEnv, host_id: HostMachineId) -> NicFirmwareOperatio
 // The real controller and RPC handlers perform every subsequent transition.
 async fn seed(env: &TestEnv, host_id: HostMachineId, operation: NicFirmwareOperation) {
     operation.validate().expect("valid admitted fixture");
-    let mut txn = env.pool.begin().await.expect("begin fixture transaction");
+    let mut txn = env
+        .pool
+        .txn_begin()
+        .await
+        .expect("begin fixture transaction");
     db::machine::update_state(
         &mut txn,
         &host_id,
@@ -241,10 +265,19 @@ async fn record_cleanup_failure(env: &TestEnv, machine_id: MachineId, message: &
 }
 
 async fn action(env: &TestEnv, host_id: HostMachineId) -> fac::Action {
+    action_with_site_cache_support(env, host_id, false).await
+}
+
+async fn action_with_site_cache_support(
+    env: &TestEnv,
+    host_id: HostMachineId,
+    site_cache_supported: bool,
+) -> fac::Action {
     env.api
         .forge_agent_control(authenticated(
             ForgeAgentControlRequest {
                 machine_id: Some(host_id.into()),
+                nic_firmware_site_cache_supported: site_cache_supported,
             },
             host_id.into(),
         ))
@@ -290,6 +323,7 @@ fn device(target: &NicFirmwareTarget) -> pb::MlxDeviceInfo {
     pb::MlxDeviceInfo {
         pci_name: target.pci_name.clone(),
         base_mac: mac.to_string(),
+        base_guid: Some(format!("guid-{mac}")),
         part_number: target.resolution.entry.firmware.part_number.clone(),
         psid: target.resolution.entry.firmware.psid.clone(),
         fw_version_running: Some(target.resolution.entry.firmware.version.clone()),
@@ -358,9 +392,20 @@ async fn inventory(
     devices: Vec<pb::MlxDeviceInfo>,
 ) -> chrono::DateTime<Utc> {
     let observed_at = Utc::now();
+    inventory_at(env, host_id, devices, observed_at).await;
+    observed_at
+}
+
+async fn inventory_at(
+    env: &TestEnv,
+    host_id: HostMachineId,
+    devices: Vec<pb::MlxDeviceInfo>,
+    observed_at: chrono::DateTime<Utc>,
+) {
     env.api
         .publish_mlx_device_report(authenticated(
             pb::PublishMlxDeviceReportRequest {
+                is_partial: false,
                 report: Some(pb::MlxDeviceReport {
                     machine_id: Some(host_id.into()),
                     timestamp: Some(observed_at.into()),
@@ -372,7 +417,506 @@ async fn inventory(
         ))
         .await
         .expect("publish ordinary inventory");
-    observed_at
+}
+
+/// Build Scout's authenticated whole-host report for a completed empty scan.
+///
+/// # Arguments
+/// * `id` - Host used for both the report and the authenticated caller.
+/// * `observed_at` - Scout collection time compared with the request cutoff.
+fn empty_inventory_report(
+    id: HostMachineId,
+    observed_at: chrono::DateTime<Utc>,
+) -> Request<pb::PublishMlxDeviceReportRequest> {
+    authenticated(
+        pb::PublishMlxDeviceReportRequest {
+            report: Some(pb::MlxDeviceReport {
+                machine_id: Some(id.into()),
+                timestamp: Some(observed_at.into()),
+                ..Default::default()
+            }),
+            is_partial: false,
+        },
+        id.into(),
+    )
+}
+
+/// Seed a completed burn that now needs a whole-host inventory. The caller
+/// exercises the report RPC or changes phase while that RPC is waiting.
+async fn seed_inventory_request(
+    env: &TestEnv,
+    host_id: HostMachineId,
+    not_before: chrono::DateTime<Utc>,
+) -> NicFirmwareOperation {
+    let mut saved = fixtures::operation();
+    saved.targets[0].supervisor_instance_id = Some("helper".into());
+    saved.targets[0].receipt = Some(complete(&saved, &saved.targets[0]));
+    saved.phase = NicFirmwarePhase::Reobserving { not_before };
+    seed(env, host_id, saved.clone()).await;
+    saved
+}
+
+/// Only a requested Scout inventory may report that every NIC disappeared. An
+/// admin read still returns its live results while the controller waits for Scout.
+#[crate::sqlx_test]
+async fn requested_scout_inventory_can_replace_the_host_report_with_no_devices(pool: sqlx::PgPool) {
+    let env = environment(pool).await;
+    let host = create_managed_host(&env).await;
+    let host_id = *host.id;
+    let target = device(&fixtures::target());
+    let empty_at = |time: chrono::DateTime<Utc>| pb::MlxDeviceReport {
+        timestamp: Some(time.into()),
+        ..Default::default()
+    };
+    let publish = |report| {
+        env.api.publish_mlx_device_report(authenticated(
+            pb::PublishMlxDeviceReportRequest {
+                is_partial: false,
+                report: Some(report),
+            },
+            host_id.into(),
+        ))
+    };
+
+    let not_before = Utc::now() - chrono::Duration::minutes(1);
+    publish(pb::MlxDeviceReport {
+        devices: vec![target.clone()],
+        ..empty_at(not_before - chrono::Duration::seconds(1))
+    })
+    .await
+    .unwrap();
+    let original = stored_inventory(&env.pool, host_id).await.unwrap();
+
+    // An unsolicited empty publication on a Ready host must preserve its last inventory.
+    let error = publish(empty_at(Utc::now())).await.unwrap_err();
+    assert_eq!(error.code(), Code::InvalidArgument);
+    assert_eq!(
+        stored_inventory(&env.pool, host_id).await.as_ref(),
+        Some(&original)
+    );
+
+    let request = seed_inventory_request(&env, host_id, not_before).await;
+    assert!(matches!(
+        action(&env, host_id).await,
+        fac::Action::MlxDeviceInfoReport(_)
+    ));
+
+    // The activation boundary and the whole-host requirement both apply to an empty report.
+    for rejected in [
+        empty_at(not_before),
+        pb::MlxDeviceReport {
+            filters: Some(pb::DeviceFilterSet {
+                filters: vec![pb::DeviceFilter {
+                    field: pb::DeviceField::DeviceType.into(),
+                    values: vec!["ConnectX-8".into()],
+                    match_mode: pb::MatchMode::Exact.into(),
+                }],
+            }),
+            ..empty_at(Utc::now())
+        },
+    ] {
+        let error = publish(rejected).await.unwrap_err();
+        assert_eq!(error.code(), Code::InvalidArgument);
+        assert_eq!(
+            stored_inventory(&env.pool, host_id).await.as_ref(),
+            Some(&original)
+        );
+    }
+
+    let (sender, mut requests) = scout_connection(&env.api, host_id.into(), Some(host_id.into()))
+        .await
+        .unwrap();
+    // A fully populated live diagnostic still cannot replace firmware inventory.
+    live_report(
+        &env.api,
+        host_id.into(),
+        &sender,
+        &mut requests,
+        pb::MlxDeviceReport {
+            devices: vec![target.clone()],
+            ..empty_at(Utc::now())
+        },
+    )
+    .await;
+    assert_eq!(
+        stored_inventory(&env.pool, host_id).await.as_ref(),
+        Some(&original)
+    );
+
+    // A post-activation collection is eligible, but a later populated report still wins.
+    let old = not_before + chrono::Duration::seconds(1);
+    publish(pb::MlxDeviceReport {
+        devices: vec![target],
+        ..empty_at(old + chrono::Duration::seconds(1))
+    })
+    .await
+    .unwrap();
+    let populated = stored_inventory(&env.pool, host_id).await.unwrap();
+    publish(empty_at(old)).await.unwrap();
+    assert_eq!(stored_inventory(&env.pool, host_id).await, Some(populated));
+
+    let observed_at = inventory(&env, host_id, vec![]).await;
+    let stored = stored_inventory(&env.pool, host_id).await.unwrap();
+    assert!(stored.devices.is_empty());
+    assert_eq!(stored.observed_at, observed_at);
+    assert!(stored.received_at.is_some());
+
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    assert_eq!(operation(&env, host_id).await, request);
+    assert!(
+        matches!(machine(&env, host_id).await.controller_state_outcome,
+        Some(PersistentStateHandlerOutcome::Wait { reason, .. })
+        if reason.contains("does not match any observed device"))
+    );
+}
+
+/// Optional admin snapshots must not hold up the live reply on a busy Ready host.
+/// A newer report and no firmware operation leave the row lock as the only reason
+/// to skip storage; after release, the same report must be retained.
+#[crate::sqlx_test]
+async fn admin_report_does_not_wait_for_busy_ready_host(pool: sqlx::PgPool) {
+    let env = environment(pool).await;
+    let host = create_managed_host(&env).await;
+    let host_id = *host.id;
+    assert_eq!(
+        machine(&env, host_id).await.state.value,
+        ManagedHostState::Ready
+    );
+    let target = device(&fixtures::target());
+    inventory(&env, host_id, vec![target.clone()]).await;
+    let original = stored_inventory(&env.pool, host_id).await.unwrap();
+    let observed_at = original.observed_at + chrono::Duration::seconds(1);
+    let diagnostic = pb::MlxDeviceReport {
+        timestamp: Some(observed_at.into()),
+        devices: vec![target],
+        ..Default::default()
+    };
+    let (sender, mut requests) = scout_connection(&env.api, host_id.into(), Some(host_id.into()))
+        .await
+        .unwrap();
+
+    // Scout contact writes use the same host row without changing firmware state.
+    // Keep this lock until the real stream reply has reached the admin caller.
+    let mut writer = env.pool.txn_begin().await.unwrap();
+    db::machine::update_scout_contact_time(&host_id.into(), writer.as_mut())
+        .await
+        .unwrap();
+    live_report(
+        &env.api,
+        host_id.into(),
+        &sender,
+        &mut requests,
+        diagnostic.clone(),
+    )
+    .await;
+    assert_eq!(
+        stored_inventory(&env.pool, host_id).await.as_ref(),
+        Some(&original)
+    );
+    writer.commit().await.unwrap();
+
+    live_report(&env.api, host_id.into(), &sender, &mut requests, diagnostic).await;
+    let retained = stored_inventory(&env.pool, host_id).await.unwrap();
+    assert_eq!(retained.observed_at, observed_at);
+    assert_eq!(retained.devices, original.devices);
+}
+
+/// A report waiting on another transaction observes its committed phase change.
+/// An unlocked read would see the previous request and replace the populated report.
+#[crate::sqlx_test]
+async fn empty_scout_inventory_waits_for_the_current_firmware_phase(pool: sqlx::PgPool) {
+    let env = environment(pool).await;
+    let host = create_managed_host(&env).await;
+    let id = *host.id;
+    let mut request = seed_inventory_request(&env, id, Utc::now()).await;
+    inventory(&env, id, vec![device(&request.targets[0])]).await;
+    let original = stored_inventory(&env.pool, id).await.unwrap();
+
+    let mut writer = env.pool.txn_begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(writer.as_mut())
+        .await
+        .unwrap();
+    request.phase = NicFirmwarePhase::RestoringLockdown {
+        target_index: 0,
+        failure: None,
+    };
+    db::machine::update_state(
+        &mut writer,
+        &id,
+        &ManagedHostState::NicFirmwareUpdating { operation: request },
+    )
+    .await
+    .unwrap();
+
+    let empty = pb::MlxDeviceReport {
+        timestamp: Some(Utc::now().into()),
+        ..Default::default()
+    };
+    // A busy row must return the database's lock timeout without replacing inventory.
+    // Keep the writer alive so a hung publication cannot pass by eventual lock release.
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        env.api.publish_mlx_device_report(authenticated(
+            pb::PublishMlxDeviceReportRequest {
+                is_partial: false,
+                report: Some(empty.clone()),
+            },
+            id.into(),
+        )),
+    )
+    .await
+    .expect("the database lock deadline must return while the row is still busy")
+    .unwrap_err();
+    assert_eq!(error.code(), Code::Internal);
+    let source = error
+        .source()
+        .unwrap()
+        .downcast_ref::<crate::errors::CarbideErrorWithLocation>()
+        .unwrap();
+    let crate::CarbideError::DBError(database) = &source.error else {
+        panic!("expected the original database error: {source:?}");
+    };
+    assert_eq!(
+        database
+            .source
+            .as_database_error()
+            .unwrap()
+            .code()
+            .as_deref(),
+        Some("55P03")
+    );
+    assert_eq!(
+        stored_inventory(&env.pool, id).await.as_ref(),
+        Some(&original)
+    );
+
+    // Ordering uses a longer test-only lock budget; the call above proves the
+    // production deadline independently of scheduler speed.
+    let publication = crate::handlers::INVENTORY_LOCK_ORDER_TEST.scope(
+        (),
+        env.api.publish_mlx_device_report(authenticated(
+            pb::PublishMlxDeviceReportRequest {
+                is_partial: false,
+                report: Some(empty),
+            },
+            id.into(),
+        )),
+    );
+    let commit = async {
+        wait_for_blocked_query(&env.pool, pid, "SELECT controller_state FROM machines").await;
+        writer.commit().await.unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(publication, commit)
+    })
+    .await
+    .expect("the publication must finish after the transition commits");
+    let error = result.unwrap_err();
+    assert_eq!(error.code(), Code::InvalidArgument);
+    assert!(error.message().contains(
+        "requires eligible firmware preparation or execution and a collection after its inventory cutoff"
+    ));
+    assert_eq!(
+        stored_inventory(&env.pool, id).await.as_ref(),
+        Some(&original)
+    );
+}
+
+/// If a report validates the phase first, the same transaction must continue
+/// to hold the host row while its inventory write is waiting to run.
+#[crate::sqlx_test]
+async fn empty_scout_inventory_holds_the_phase_lock_through_its_write(pool: sqlx::PgPool) {
+    let env = environment(pool).await;
+    let host = create_managed_host(&env).await;
+    let id = *host.id;
+    seed_inventory_request(&env, id, Utc::now()).await;
+    let mut blocker = env.pool.txn_begin().await.unwrap();
+    // SHARE permits the report's locking SELECT but prevents its UPDATE.
+    sqlx::query("LOCK TABLE machines IN SHARE MODE")
+        .execute(blocker.as_mut())
+        .await
+        .unwrap();
+    let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(blocker.as_mut())
+        .await
+        .unwrap();
+    // The watchdog, rather than the short production deadline, bounds this ordering proof.
+    let publish = crate::handlers::INVENTORY_LOCK_ORDER_TEST.scope((), inventory(&env, id, vec![]));
+    let check = async {
+        wait_for_blocked_query(&env.pool, pid, "UPDATE machines SET mlx_device_observation").await;
+        assert!(
+            !db::machine::try_lock_by_id_for_no_key_update(blocker.as_mut(), &id.into())
+                .await
+                .unwrap(),
+            "the pending inventory write must still own the host row"
+        );
+        blocker.commit().await.unwrap();
+    };
+    let (observed_at, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(publish, check)
+    })
+    .await
+    .expect("the report must finish once its write is released");
+    let stored = stored_inventory(&env.pool, id).await.unwrap();
+    assert_eq!(stored.observed_at, observed_at);
+    assert!(stored.devices.is_empty());
+}
+
+#[crate::sqlx_test]
+async fn site_cache_delivery_requires_support_and_preserves_recovery(pool: sqlx::PgPool) {
+    let env = environment(pool).await;
+    let host = create_managed_host(&env).await;
+    let host_id = *host.id;
+    let mut admitted = fixtures::operation();
+    admitted.delivery_mode = FirmwareDeliveryMode::SiteCache;
+
+    for phase in [
+        NicFirmwarePhase::ObservingSupervisor { target_index: 0 },
+        NicFirmwarePhase::Unlocking { target_index: 0 },
+        NicFirmwarePhase::UpdatingFirmware { target_index: 0 },
+    ] {
+        admitted.phase = phase;
+        admitted.targets[0].supervisor_instance_id =
+            (!matches!(admitted.phase, NicFirmwarePhase::ObservingSupervisor { .. }))
+                .then(|| "helper".into());
+        seed(&env, host_id, admitted.clone()).await;
+        let error = env
+            .api
+            .forge_agent_control(authenticated(
+                ForgeAgentControlRequest {
+                    machine_id: Some(host_id.into()),
+                    nic_firmware_site_cache_supported: false,
+                },
+                host_id.into(),
+            ))
+            .await
+            .expect_err("unsupported Scout cannot receive SiteCache work");
+        assert_eq!(error.code(), Code::FailedPrecondition);
+        assert!(error.message().contains("SiteCache"));
+        assert_eq!(operation(&env, host_id).await, admitted);
+
+        let resumed = command(action_with_site_cache_support(&env, host_id, true).await);
+        assert_eq!(operation(&env, host_id).await, admitted);
+        match (admitted.phase.clone(), resumed) {
+            (
+                NicFirmwarePhase::ObservingSupervisor { .. },
+                fac::mlx_device_action::Command::ObserveFirmwareUpdate(observe),
+            ) => {
+                assert_eq!(observe.operation_id, admitted.operation_id);
+                assert_eq!(
+                    observe.delivery_mode,
+                    i32::from(pb::FirmwareDeliveryMode::SiteCache)
+                );
+                // No firmware was submitted by the rejected poll. A capable
+                // Scout can still establish the helper and authorize unlocking.
+                publish(
+                    &env,
+                    host_id,
+                    missing(&admitted, &admitted.targets[0], "helper"),
+                )
+                .await;
+                env.run_machine_state_controller_iteration_without_requeue()
+                    .await;
+                let mut expected = admitted.clone();
+                expected.targets[0].supervisor_instance_id = Some("helper".into());
+                expected.phase = NicFirmwarePhase::Unlocking { target_index: 0 };
+                assert_eq!(operation(&env, host_id).await, expected);
+            }
+            (
+                NicFirmwarePhase::Unlocking { .. },
+                fac::mlx_device_action::Command::Lockdown(lockdown),
+            ) => {
+                assert_eq!(
+                    lockdown.expected_device,
+                    Some(admitted.targets[0].selector.clone().into())
+                );
+                assert!(matches!(lockdown.request, Some(LockdownRequest::Status(_))));
+            }
+            (
+                NicFirmwarePhase::UpdatingFirmware { .. },
+                fac::mlx_device_action::Command::UpdateFirmware(update),
+            ) => {
+                assert_eq!(update.operation_id, admitted.operation_id);
+                assert_eq!(
+                    update.supervisor_instance_id,
+                    admitted.targets[0].supervisor_instance_id
+                );
+                assert_eq!(
+                    update.delivery_mode,
+                    i32::from(pb::FirmwareDeliveryMode::SiteCache)
+                );
+            }
+            (phase, command) => panic!("unexpected resumed command for {phase:?}: {command:?}"),
+        }
+    }
+
+    admitted.targets[0].receipt = Some(complete(&admitted, &admitted.targets[0]));
+    admitted.phase = NicFirmwarePhase::RestoringLockdown {
+        target_index: 0,
+        failure: None,
+    };
+    seed(&env, host_id, admitted.clone()).await;
+    assert!(matches!(
+        command(action(&env, host_id).await),
+        fac::mlx_device_action::Command::Lockdown(_)
+    ));
+    assert_eq!(operation(&env, host_id).await, admitted);
+
+    admitted.phase = NicFirmwarePhase::Reobserving {
+        not_before: Utc::now(),
+    };
+    seed(&env, host_id, admitted.clone()).await;
+    assert!(matches!(
+        action(&env, host_id).await,
+        fac::Action::MlxDeviceInfoReport(_)
+    ));
+    assert_eq!(operation(&env, host_id).await, admitted);
+}
+
+#[crate::sqlx_test]
+async fn site_cache_tasks_keep_the_saved_mode_and_original_sources(pool: sqlx::PgPool) {
+    let env = environment(pool).await;
+    let host = create_managed_host(&env).await;
+    let host_id = *host.id;
+    let mut admitted = fixtures::operation();
+    admitted.delivery_mode = FirmwareDeliveryMode::SiteCache;
+    admitted.targets[0].supervisor_instance_id = Some("helper".into());
+    admitted.targets[0].resolution.entry.device_config = Some(NicFirmwareArtifact {
+        url: "https://firmware.example.test/device.conf".parse().unwrap(),
+        sha256: "cd".repeat(32),
+    });
+    seed(&env, host_id, admitted.clone()).await;
+    let fac::mlx_device_action::Command::ObserveFirmwareUpdate(observe) =
+        command(action_with_site_cache_support(&env, host_id, true).await)
+    else {
+        panic!("supported Scout receives checked SiteCache observation")
+    };
+    admitted.phase = NicFirmwarePhase::UpdatingFirmware { target_index: 0 };
+    seed(&env, host_id, admitted.clone()).await;
+    let fac::mlx_device_action::Command::UpdateFirmware(update) =
+        command(action_with_site_cache_support(&env, host_id, true).await)
+    else {
+        panic!("supported Scout receives frozen SiteCache update")
+    };
+    assert_eq!(
+        update.delivery_mode,
+        i32::from(pb::FirmwareDeliveryMode::SiteCache)
+    );
+    assert_eq!(observe.delivery_mode, update.delivery_mode);
+    assert_eq!(observe.profile, update.profile);
+    assert_eq!(observe.expected_digests, update.expected_digests);
+    let flash = update.profile.unwrap().flash_spec.unwrap();
+    assert_eq!(
+        flash.firmware_url,
+        admitted.targets[0].resolution.entry.image.url.as_str()
+    );
+    assert_eq!(
+        flash.device_conf_url.as_deref(),
+        Some("https://firmware.example.test/device.conf")
+    );
+    assert_eq!(operation(&env, host_id).await, admitted);
 }
 
 // Drive authenticated reports into actual control delivery with DPA disabled.
@@ -449,7 +993,7 @@ async fn generic_delivery_freezes_helper_before_submission_and_never_replaces_it
     };
 
     sqlx::query("DELETE FROM machine_state_controller_queued_objects WHERE object_id = $1")
-        .bind(host_id.to_string())
+        .bind(host_id)
         .execute(&env.pool)
         .await
         .unwrap();
@@ -476,6 +1020,8 @@ async fn generic_delivery_freezes_helper_before_submission_and_never_replaces_it
         operation(&env, host_id).await.phase,
         NicFirmwarePhase::UpdatingFirmware { target_index: 0 }
     );
+    // The ordinary handout can identify this MAC by its current GUID.
+    inventory(&env, host_id, vec![device(target)]).await;
     let submitted_action = action(&env, host_id).await;
     let fac::Action::MlxAction(ref mlx) = submitted_action else {
         panic!("expected MLX delivery")
@@ -517,6 +1063,7 @@ async fn generic_delivery_freezes_helper_before_submission_and_never_replaces_it
                 image_sha256: "ab".repeat(32),
                 configuration_sha256: Some("cd".repeat(32)),
             }),
+            delivery_mode: pb::FirmwareDeliveryMode::Direct.into(),
             expected_device: Some(pb::MlxDeviceSelector {
                 identity: Some(pb::mlx_device_selector::Identity::BaseMac(
                     "02:00:00:00:00:01".into()
@@ -529,6 +1076,7 @@ async fn generic_delivery_freezes_helper_before_submission_and_never_replaces_it
     assert_eq!(observe.profile, submit.profile);
     assert_eq!(observe.expected_digests, submit.expected_digests);
     assert_eq!(observe.expected_device, submit.expected_device);
+    assert_eq!(observe.delivery_mode, submit.delivery_mode);
 
     // Delivery failures stay visible independently of receipt availability.
     // Unavailable remains retryable under the same frozen helper and recipe.
@@ -745,6 +1293,28 @@ async fn generic_delivery_freezes_helper_before_submission_and_never_replaces_it
         command(action(&env, host_id).await),
         fac::mlx_device_action::Command::ObserveFirmwareUpdate(_)
     ));
+    // Later progress belongs to the original handout even if the same MAC
+    // now resolves to a different GUID in inventory.
+    let handed_out = saved_baseline(&env, host_id).await;
+    let mut replacement = device(target);
+    replacement.base_guid = Some("replacement-at-same-mac".into());
+    inventory(&env, host_id, vec![replacement]).await;
+    existing.phase = Some(FirmwareOperationPhase::Burn);
+    publish(
+        &env,
+        host_id,
+        observation(
+            &initial,
+            target,
+            FirmwareResult::Receipt(existing.clone().into()),
+        ),
+    )
+    .await;
+    assert_eq!(
+        operation(&env, host_id).await.targets[0].receipt.as_ref(),
+        Some(&existing)
+    );
+    assert_eq!(saved_baseline(&env, host_id).await, handed_out);
     publish(
         &env,
         host_id,
@@ -794,7 +1364,7 @@ async fn retried_firmware_report_commits_before_queueing(pool: sqlx::PgPool) {
     admitted.targets[0].supervisor_instance_id = Some("observed-helper".into());
     seed(&env, host_id, admitted.clone()).await;
     sqlx::query("DELETE FROM machine_state_controller_queued_objects WHERE object_id = $1")
-        .bind(host_id.to_string())
+        .bind(host_id)
         .execute(&env.pool)
         .await
         .expect("clear this host's queued work");
@@ -814,7 +1384,7 @@ async fn retried_firmware_report_commits_before_queueing(pool: sqlx::PgPool) {
     let mut newer = admitted.clone();
     newer.targets[0].diagnostic = Some("newer controller diagnostic".into());
     let winner_version = before.state.version.increment();
-    let mut winner = env.pool.begin().await.unwrap();
+    let mut winner = env.pool.txn_begin().await.unwrap();
     let winner_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(winner.as_mut())
         .await
@@ -856,7 +1426,7 @@ async fn retried_firmware_report_commits_before_queueing(pool: sqlx::PgPool) {
 
     // This fixture has its own database. Pause only its queue insert so an
     // independent connection can prove the retry's receipt already committed.
-    let mut queue_gate = env.pool.begin().await.unwrap();
+    let mut queue_gate = env.pool.txn_begin().await.unwrap();
     let queue_gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(queue_gate.as_mut())
         .await
@@ -960,7 +1530,7 @@ async fn generic_reports_reject_foreign_or_contradictory_evidence_without_state_
     ];
     let before = machine(&env, host_id).await;
     sqlx::query("DELETE FROM machine_state_controller_queued_objects WHERE object_id = $1")
-        .bind(host_id.to_string())
+        .bind(host_id)
         .execute(&env.pool)
         .await
         .unwrap();
@@ -1002,6 +1572,7 @@ async fn generic_reports_reject_foreign_or_contradictory_evidence_without_state_
     for principal in [None, Some(host.dpu().id.into())] {
         let poll = ForgeAgentControlRequest {
             machine_id: Some(host_id.into()),
+            nic_firmware_site_cache_supported: false,
         };
         let request = principal.map_or_else(
             || Request::new(poll.clone()),
@@ -1019,6 +1590,51 @@ async fn generic_reports_reject_foreign_or_contradictory_evidence_without_state_
         assert_eq!(after_poll.state.value, before.state.value);
         assert_eq!(after_poll.state.version, before.state.version);
     }
+}
+
+// Read through another connection so a cached controller snapshot cannot
+// satisfy assertions about the verification and outstanding writes.
+async fn saved_baseline(env: &TestEnv, host: HostMachineId) -> NicFirmwareBaseline {
+    db::nic_firmware::baseline::find(&env.pool, host)
+        .await
+        .unwrap()
+        .unwrap_or_default()
+}
+
+// Run the real handler on a previously loaded matching report. Both tenant-free
+// and allocation operations must wait when a newer report committed meanwhile.
+async fn assert_inventory_superseded(env: &TestEnv, earlier: &mut ManagedHostStateSnapshot) {
+    let host_id = earlier.host_snapshot.id;
+    let state = earlier.host_snapshot.state.value.clone();
+    let mut services = env.machine_state_handler_services();
+    let mut metrics = MachineMetrics::default();
+    let mut writes = DbWriteBatch::new();
+    let mut ctx = StateHandlerContext {
+        deadline: tokio::time::Instant::now()
+            + services
+                .site_config
+                .machine_state_controller
+                .controller
+                .max_object_handling_time,
+        services: &mut services,
+        metrics: &mut metrics,
+        pending_db_writes: &mut writes,
+    };
+    let result = env
+        .machine_state_handler
+        .handle_object_state(&host_id, earlier, &state, &mut ctx)
+        .await
+        .unwrap();
+    let StateHandlerOutcome::Wait {
+        reason,
+        txn: Some(txn),
+        ..
+    } = result
+    else {
+        panic!("the superseded inventory must not advance to lockdown")
+    };
+    assert_eq!(reason, "NIC inventory changed during firmware verification");
+    txn.commit().await.unwrap();
 }
 
 // Process cards in order, then require fresh inventory and independent
@@ -1043,6 +1659,19 @@ async fn cards_converge_sequentially_after_inventory_retry_and_lockdown_readback
     second.selector = NicFirmwareCardSelector::Mac("02:00:00:00:00:02".parse().unwrap());
     second.pci_name = "0000:02:00.0".into();
     second.supervisor_instance_id = None;
+    // Identical cards can be pinned to different firmware.
+    second.resolution.profile_id = "alternate".parse().unwrap();
+    second.resolution.profile_version = second.resolution.profile_version.increment();
+    second.resolution.entry.firmware.version = "2.5.0".into();
+    second.resolution.entry.image.sha256 = "cd".repeat(32);
+    // Older operations may carry a parameter file. Checking firmware versions
+    // and lockdown must never copy that file into the verified baseline.
+    second.resolution.entry.device_config = Some(NicFirmwareArtifact {
+        url: "https://firmware.example.test/old-parameters.conf"
+            .parse()
+            .unwrap(),
+        sha256: "ef".repeat(32),
+    });
     admitted.targets.push(second);
     let NicFirmwareCardSelector::Mac(mac_address) = admitted.targets[0].selector else {
         unreachable!()
@@ -1081,7 +1710,7 @@ async fn cards_converge_sequentially_after_inventory_retry_and_lockdown_readback
     // may have changed hardware, so the next committed step is another read.
     // A mixed batch has two independent destinations: generic progress stays
     // on the machine, while the legacy profile observation stays on its DPA.
-    let mut txn = env.pool.begin().await.unwrap();
+    let mut txn = env.pool.txn_begin().await.unwrap();
     let legacy = db::dpa_interface::persist(
         NewDpaInterface {
             machine_id: host_id,
@@ -1090,6 +1719,7 @@ async fn cards_converge_sequentially_after_inventory_retry_and_lockdown_readback
             pci_name: "0000:99:00.0".into(),
             device_description: None,
             interface_type: DpaInterfaceType::Svpc,
+            interface_name: None,
         },
         &mut txn,
     )
@@ -1227,6 +1857,10 @@ async fn cards_converge_sequentially_after_inventory_retry_and_lockdown_readback
         command(action(&replica, host_id).await),
         fac::mlx_device_action::Command::UpdateFirmware(_)
     ));
+    // Another Core can see the possible write even if Scout never receives the reply.
+    let handed_out = saved_baseline(&env, host_id).await;
+    assert_eq!(handed_out.writes.len(), 1);
+    assert_eq!(handed_out.writes[0].identity, admitted.targets[0].selector);
 
     publish(
         &env,
@@ -1299,9 +1933,20 @@ async fn cards_converge_sequentially_after_inventory_retry_and_lockdown_readback
         action(&replica, host_id).await,
         fac::Action::MlxDeviceInfoReport(fac::MlxDeviceInfoReport {})
     );
+    inventory(
+        &replica,
+        host_id,
+        admitted.targets.iter().map(device).collect(),
+    )
+    .await;
+    let mut earlier = host.snapshot(&mut env.db_reader()).await;
     let mut wrong_versions: Vec<_> = admitted.targets.iter().map(device).collect();
     wrong_versions[0].fw_version_running = Some("0.9.0".into());
     inventory(&replica, host_id, wrong_versions).await;
+    // Publishing inventory leaves the host state version alone. A worker that
+    // loaded the matching report must see the newer mismatch when saving proof.
+    assert_inventory_superseded(&env, &mut earlier).await;
+    assert!(saved_baseline(&replica, host_id).await.restoring.is_none());
     env.run_machine_state_controller_iteration_without_requeue()
         .await;
     assert_eq!(operation(&env, host_id).await, awaiting_inventory);
@@ -1313,12 +1958,10 @@ async fn cards_converge_sequentially_after_inventory_retry_and_lockdown_readback
         action(&replica, host_id).await,
         fac::Action::MlxDeviceInfoReport(_)
     ));
-    inventory(
-        &replica,
-        host_id,
-        admitted.targets.iter().map(device).collect(),
-    )
-    .await;
+    // This host has one card with a GUID and one that MFT identifies by MAC.
+    let mut collection: Vec<_> = admitted.targets.iter().map(device).collect();
+    collection[1].base_guid = None;
+    inventory(&replica, host_id, collection.clone()).await;
     env.run_machine_state_controller_iteration_without_requeue()
         .await;
     let restoring = operation(&env, host_id).await;
@@ -1328,6 +1971,13 @@ async fn cards_converge_sequentially_after_inventory_retry_and_lockdown_readback
             target_index: 0,
             failure: None,
         }
+    );
+    let pending = saved_baseline(&replica, host_id).await;
+    assert!(pending.cards.is_empty());
+    assert_eq!(pending.writes.len(), 2);
+    assert_eq!(
+        pending.restoring.unwrap().operation_id,
+        admitted.operation_id
     );
     // A successful lock command is not independent readback. The Ready
     // continuation must wait for a later status request under its own revision.
@@ -1360,6 +2010,33 @@ async fn cards_converge_sequentially_after_inventory_retry_and_lockdown_readback
         NicFirmwareLockdownStep::Observe
     );
     assert!(waiting_readback.lockdown.result.is_none());
+    // The original MAC and PCI slot can now belong to a replacement. Its
+    // lock result cannot certify the GUID from the accepted inventory.
+    // Neither its matching status nor an opposing status can complete this
+    // card or authorize changing the replacement. A second Core resumes the
+    // original GUID and retains a diagnostic while it waits for that card.
+    for locked in [true, false] {
+        let req = lockdown_action(&replica, host_id).await;
+        let mut replaced = lockdown_observation(
+            &req,
+            &admitted.targets[0],
+            status(&admitted.targets[0], locked),
+        );
+        replaced.device_info.as_mut().unwrap().base_guid = Some("replacement-card".into());
+        publish(&replica, host_id, replaced).await;
+        let evidence = operation(&env, host_id).await;
+        let Some(NicFirmwareLockdownResult::Error { diagnostic }) = evidence.lockdown.result else {
+            panic!("expected a diagnostic for the physical card mismatch")
+        };
+        assert!(diagnostic.contains(device(&admitted.targets[0]).base_guid.as_deref().unwrap()));
+        env.run_machine_state_controller_iteration_without_requeue()
+            .await;
+        let retry = operation(&replica, host_id).await;
+        assert_eq!(retry.phase, waiting_readback.phase);
+        assert_eq!(retry.lockdown.step, NicFirmwareLockdownStep::Observe);
+        assert!(retry.lockdown.result.is_none());
+        assert_eq!(retry.targets[0].diagnostic, Some(diagnostic));
+    }
     report_lockdown(
         &replica,
         host_id,
@@ -1376,17 +2053,94 @@ async fn cards_converge_sequentially_after_inventory_retry_and_lockdown_readback
             failure: None,
         }
     );
-    report_lockdown(
-        &replica,
-        host_id,
-        &admitted.targets[1],
-        status(&admitted.targets[1], false),
-    )
-    .await;
+    let second = &admitted.targets[1];
+    let mut readback = lockdown_observation(
+        &lockdown_action(&replica, host_id).await,
+        second,
+        status(second, false),
+    );
+    let reported = readback.device_info.as_mut().unwrap();
+    reported.base_guid = None;
+    // Lockdown's single-device query reads MFT. The whole-host inventory
+    // above already checked the driver's running version.
+    reported.fw_version_running = None;
+    // The first card already restored lockdown. A newer report now contradicts
+    // its running version; restoring the second card cannot approve both images.
+    let mut changed = collection.clone();
+    changed[0].fw_version_running = Some("0.9.0".into());
+    inventory(&replica, host_id, changed).await;
+    publish(&replica, host_id, readback).await;
     env.run_machine_state_controller_iteration_without_requeue()
         .await;
+    assert!(matches!(
+        operation(&replica, host_id).await.phase,
+        NicFirmwarePhase::Reobserving { .. }
+    ));
+    let rejected = saved_baseline(&replica, host_id).await;
+    assert!(rejected.cards.is_empty());
+    assert!(rejected.restoring.is_none());
+    assert_eq!(rejected.writes, pending.writes);
+
+    // A fresh matching collection, in a different order, can verify both cards.
+    collection.reverse();
+    let collected_at = inventory(&replica, host_id, collection.clone()).await;
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    let received_at = machine(&env, host_id)
+        .await
+        .status
+        .mlx_device_observation
+        .unwrap()
+        .received_at;
+    // The MAC-only card still reports its installed version. An omitted running
+    // version in a later poll does not contradict the version already verified.
+    collection[0].fw_version_running = None;
+    inventory(&replica, host_id, collection.clone()).await;
+    // Exercise a real MAC-only completion: the second NIC also omits its
+    // GUID in the independent lockdown response that takes the host to Ready.
+    for (target, locked) in [(&admitted.targets[0], true), (second, false)] {
+        let request = lockdown_action(&replica, host_id).await;
+        let mut readback = lockdown_observation(&request, target, status(target, locked));
+        readback.device_info = collection
+            .iter()
+            .find(|d| d.pci_name == target.pci_name)
+            .cloned();
+        publish(&replica, host_id, readback).await;
+        env.run_machine_state_controller_iteration_without_requeue()
+            .await;
+    }
     let finished = machine(&env, host_id).await;
     assert_eq!(finished.state.value, ManagedHostState::Ready);
+    let baseline = saved_baseline(&replica, host_id).await;
+    assert!(baseline.restoring.is_none());
+    assert!(baseline.writes.is_empty());
+    assert_eq!(baseline.cards.len(), 2);
+    assert!(
+        !serde_json::to_string(&baseline.cards)
+            .unwrap()
+            .contains("old-parameters.conf")
+    );
+
+    assert_eq!(
+        baseline.cards[0].identity,
+        NicFirmwareCardSelector::Guid(device(&admitted.targets[0]).base_guid.unwrap())
+    );
+    assert_eq!(baseline.cards[1].identity, second.selector);
+    for (card, target) in baseline.cards.iter().zip(&admitted.targets) {
+        assert_eq!(card.firmware, target.resolution.entry.firmware);
+        assert_eq!(card.image, target.resolution.entry.image);
+        assert_eq!(card.selector, target.selector);
+        assert_eq!(
+            card.base_mac,
+            Some(device(target).base_mac.parse().unwrap())
+        );
+        assert_eq!(card.profile_id, target.resolution.profile_id);
+        assert_eq!(card.profile_version, target.resolution.profile_version);
+        assert_eq!(card.observed_at, collected_at);
+        assert_eq!(Some(card.received_at), received_at);
+        assert_eq!(card.device_type, "ConnectX");
+    }
+
     assert!(
         env.redfish_sim
             .actions_since(&power_before)
@@ -1394,6 +2148,127 @@ async fn cards_converge_sequentially_after_inventory_retry_and_lockdown_readback
             .is_empty(),
         "supervisor reset must not add a Core reset"
     );
+}
+
+// A MAC-only firmware verification and matching lockdown readback cannot clear
+// another GUID's write if that card subsequently appears at the same MAC.
+#[crate::sqlx_test]
+async fn final_inventory_must_match_the_guid_seen_during_lockdown(pool: sqlx::PgPool) {
+    let env = environment(pool).await;
+    let host_id = *create_managed_host(&env).await.id;
+    let mut admitted = fixtures::operation();
+    admitted.targets[0].supervisor_instance_id = Some("helper".into());
+    admitted.targets[0].receipt = Some(complete(&admitted, &admitted.targets[0]));
+    admitted.phase = NicFirmwarePhase::Reobserving {
+        not_before: Utc::now(),
+    };
+    seed(&env, host_id, admitted.clone()).await;
+    let target = &admitted.targets[0];
+    let other = fixtures::verified_card("replacement", "ConnectX");
+    let row = device(target);
+    let mac = row.base_mac.parse().unwrap();
+    let mut old = fixtures::verified_card("unused", "ConnectX-7");
+    old.identity = target.selector.clone();
+    old.selector = target.selector.clone();
+    old.base_mac = Some(mac);
+    old.image.sha256 = "cd".repeat(32);
+    let mut txn = env.db_txn().await;
+    let previous = db::nic_firmware::baseline::update(&mut txn, host_id, |baseline| {
+        baseline.cards.extend([other.clone(), old.clone()]);
+        baseline.record_cx7_write();
+        baseline.record_submission("earlier-write", &other.identity, &other.firmware, &[]);
+        baseline.clone()
+    })
+    .await
+    .unwrap();
+    txn.commit().await.unwrap();
+
+    let mut reported = device(target);
+    reported.base_guid = None;
+    inventory(&env, host_id, vec![reported.clone()]).await;
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    // If host inventory assigns the reply's GUID to a different card, the
+    // reply cannot establish either the lock status or a new identity here.
+    let mut other_slot = device(target);
+    other_slot.pci_name = "0000:02:00.0".into();
+    other_slot.base_mac = "02:00:00:00:00:02".into();
+    reported.base_guid = Some("replacement".into());
+    inventory(&env, host_id, vec![reported.clone(), other_slot]).await;
+    report_lockdown(&env, host_id, target, status(target, false)).await;
+    assert!(matches!(
+        operation(&env, host_id).await.lockdown.result,
+        Some(NicFirmwareLockdownResult::Error { .. })
+    ));
+    assert_eq!(
+        saved_baseline(&env, host_id).await.restoring.unwrap().cards[0].identity,
+        target.selector
+    );
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    reported.base_guid = None;
+    inventory(&env, host_id, vec![reported.clone()]).await;
+    // The independent status read sees the original card's GUID for the first time.
+    report_lockdown(&env, host_id, target, status(target, false)).await;
+    let saved = saved_baseline(&env, host_id).await;
+    assert_eq!(
+        saved.restoring.unwrap().cards[0].identity,
+        NicFirmwareCardSelector::Guid(device(target).base_guid.unwrap())
+    );
+
+    reported.base_guid = Some("replacement".into());
+    inventory(&env, host_id, vec![reported]).await;
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    assert!(matches!(
+        operation(&env, host_id).await.phase,
+        NicFirmwarePhase::Reobserving { .. }
+    ));
+    assert_eq!(saved_baseline(&env, host_id).await, previous);
+
+    // A new readback confirms the returning target. Two peers share its MAC in
+    // an intervening inventory, so its GUID cannot retire the older MAC image.
+    let verified_at = inventory(&env, host_id, vec![row.clone()]).await;
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    report_lockdown(&env, host_id, target, status(target, false)).await;
+    let peers = [("0000:02:00.0", "peer"), ("0000:03:00.0", "other")]
+        .map(|(pci, guid)| pb::MlxDeviceInfo {
+            pci_name: pci.into(),
+            base_guid: Some(guid.into()),
+            ..row.clone()
+        })
+        .to_vec();
+    let stale = verified_at - chrono::Duration::seconds(1);
+    inventory_at(&env, host_id, peers.clone(), stale).await;
+    let pending = saved_baseline(&env, host_id).await.restoring.unwrap();
+    assert!(
+        pending.ambiguous_macs.is_empty(),
+        "stale reports have no effect"
+    );
+    inventory(&env, host_id, peers).await;
+    inventory(&env, host_id, vec![row.clone()]).await;
+    let pending = saved_baseline(&env, host_id).await.restoring.unwrap();
+    assert_eq!(pending.ambiguous_macs, [mac]);
+    let guid = NicFirmwareCardSelector::Guid(row.base_guid.unwrap());
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    let saved = saved_baseline(&env, host_id).await;
+    assert!(saved.restoring.is_none());
+    assert!(
+        saved
+            .cards
+            .iter()
+            .any(|card| card.identity == guid && card.image == target.resolution.entry.image)
+    );
+    assert!(saved.cards.contains(&old));
+    assert!(
+        previous
+            .writes
+            .iter()
+            .any(|write| write.identity == old.identity)
+    );
+    assert_eq!(saved.writes, previous.writes);
 }
 
 // All completed cards share one host activation. Retaining both its request
@@ -1478,9 +2353,7 @@ async fn completed_burn_reboot_recovery(pool: sqlx::PgPool) {
 
     // A newer state version revokes this snapshot's reboot authorization even
     // when its operation is unchanged. Reject it before issuing a power action.
-    let mut txn = env.db_txn().await;
-    let mut stale_snapshot = host.snapshot(&mut txn).await;
-    txn.commit().await.unwrap();
+    let mut stale_snapshot = host.snapshot(&mut env.db_reader()).await;
     let stale_state = stale_snapshot.host_snapshot.state.value.clone();
     seed(&env, host_id, ready_to_reboot.clone()).await;
     let winner = machine(&env, host_id).await;
@@ -1492,6 +2365,12 @@ async fn completed_burn_reboot_recovery(pool: sqlx::PgPool) {
     let mut metrics = MachineMetrics::default();
     let mut pending_db_writes = DbWriteBatch::new();
     let mut ctx = StateHandlerContext {
+        deadline: tokio::time::Instant::now()
+            + services
+                .site_config
+                .machine_state_controller
+                .controller
+                .max_object_handling_time,
         services: &mut services,
         metrics: &mut metrics,
         pending_db_writes: &mut pending_db_writes,
@@ -1559,9 +2438,7 @@ async fn completed_burn_reboot_recovery(pool: sqlx::PgPool) {
     // Missing DPU snapshots must not strand already-authorized firmware work.
     // Keep the association, omit its snapshot, and reach the actual reboot
     // attempt so the persisted marker proves recovery passed that guard.
-    let mut txn = env.db_txn().await;
-    let mut recovery_snapshot = host.snapshot(&mut txn).await;
-    txn.commit().await.unwrap();
+    let mut recovery_snapshot = host.snapshot(&mut env.db_reader()).await;
     assert!(
         !recovery_snapshot
             .host_snapshot
@@ -1574,6 +2451,12 @@ async fn completed_burn_reboot_recovery(pool: sqlx::PgPool) {
     let mut recovery_metrics = MachineMetrics::default();
     let mut recovery_writes = DbWriteBatch::new();
     let mut recovery_ctx = StateHandlerContext {
+        deadline: tokio::time::Instant::now()
+            + recovery_services
+                .site_config
+                .machine_state_controller
+                .controller
+                .max_object_handling_time,
         services: &mut recovery_services,
         metrics: &mut recovery_metrics,
         pending_db_writes: &mut recovery_writes,
@@ -1717,6 +2600,12 @@ async fn completed_burn_reboot_recovery(pool: sqlx::PgPool) {
     let mut metrics = MachineMetrics::default();
     let mut writes = DbWriteBatch::new();
     let mut ctx = StateHandlerContext {
+        deadline: tokio::time::Instant::now()
+            + services
+                .site_config
+                .machine_state_controller
+                .controller
+                .max_object_handling_time,
         services: &mut services,
         metrics: &mut metrics,
         pending_db_writes: &mut writes,
@@ -1790,6 +2679,14 @@ async fn uncertain_execution_keeps_lockdown_restoration_and_reset_excluded(pool:
     admitted.phase = NicFirmwarePhase::UpdatingFirmware { target_index: 0 };
     admitted.targets[0].supervisor_instance_id = Some("helper".into());
     admitted.options.verify_version = true;
+    // A predecessor may have persisted progress before Core tracked handouts.
+    admitted.targets[0].receipt = Some(FirmwareOperation {
+        operation_id: admitted.operation_id.clone(),
+        state: FirmwareOperationState::Running,
+        phase: Some(FirmwareOperationPhase::Burn),
+        report: FirmwareFlashReport::default(),
+        diagnostic: None,
+    });
     seed(&env, host_id, admitted.clone()).await;
     let target = &admitted.targets[0];
     let mut receipt = complete(&admitted, target);
@@ -1798,6 +2695,17 @@ async fn uncertain_execution_keeps_lockdown_restoration_and_reset_excluded(pool:
     receipt.diagnostic = Some("version query timed out".into());
     receipt.report.verified_version = Some(false);
     receipt.report.observed_version = None;
+    // A diagnostic that retains that receipt is no evidence of a new write.
+    // A subsequent real receipt must cover the original MAC regardless of the
+    // GUID now reported there.
+    let mut replacement = device(target);
+    replacement.base_guid = Some("replacement-at-same-mac".into());
+    inventory(&env, host_id, vec![replacement]).await;
+    publish(&env, host_id, missing(&admitted, target, "helper")).await;
+    let reported = operation(&env, host_id).await;
+    assert_eq!(reported.targets[0].receipt, target.receipt);
+    assert!(reported.targets[0].diagnostic.is_some());
+    assert!(saved_baseline(&env, host_id).await.writes.is_empty());
     publish(
         &env,
         host_id,
@@ -1808,6 +2716,11 @@ async fn uncertain_execution_keeps_lockdown_restoration_and_reset_excluded(pool:
         ),
     )
     .await;
+    let baseline = saved_baseline(&env, host_id).await;
+    let [write] = baseline.writes.as_slice() else {
+        panic!("the uncertain receipt must record the outstanding write");
+    };
+    assert_eq!(write.identity, target.selector);
 
     // An operator's ordinary host-reset request must not overtake unsettled
     // firmware work. Keep it pending until recovery establishes a safe exit.
@@ -2268,6 +3181,43 @@ async fn recorded_failure_restarts_successful_lockdown_restoration(pool: sqlx::P
         NicFirmwareLockdownStatus::Unlocked,
     ));
     seed(&env, host_id, admitted.clone()).await;
+    // Model the provisional collection for this saved workflow alongside
+    // prior firmware that the failed operation must leave available for restoration.
+    let old = fixtures::verified_card("existing-card", "ConnectX-7");
+    let mut baseline = NicFirmwareBaseline {
+        cards: vec![old.clone()],
+        ..Default::default()
+    };
+    baseline.record_submission("earlier-write", &old.identity, &old.firmware, &[]);
+    let expected = baseline.clone();
+    let cards = admitted
+        .targets
+        .iter()
+        .map(|target| {
+            let info = device(target).try_into().unwrap();
+            model::machine::nic_firmware::baseline::VerifiedNicFirmware::from_inventory(
+                target,
+                target.selector.clone(),
+                &info,
+                old.observed_at,
+                old.received_at,
+            )
+        })
+        .collect();
+    baseline.restoring = Some(
+        model::machine::nic_firmware::baseline::NicFirmwareVerification {
+            operation_id: admitted.operation_id.clone(),
+            cards,
+            ambiguous_macs: Vec::new(),
+        },
+    );
+    sqlx::query("UPDATE machines SET nic_firmware_baseline = $2 WHERE id = $1")
+        .bind(host_id)
+        .bind(sqlx::types::Json(baseline))
+        .execute(&env.pool)
+        .await
+        .unwrap();
+
     record_cleanup_failure(&env, host_id.into(), "failure after successful burns").await;
     let failure = machine(&env, host_id).await.status.failure_details;
     env.run_machine_state_controller_iteration_without_requeue()
@@ -2286,60 +3236,69 @@ async fn recorded_failure_restarts_successful_lockdown_restoration(pool: sqlx::P
     assert_eq!(restarting.purpose, admitted.purpose);
     assert_eq!(restarting.lockdown.step, NicFirmwareLockdownStep::Observe);
     assert!(restarting.lockdown.result.is_none());
+    for target in &admitted.targets {
+        report_lockdown(&env, host_id, target, status(target, false)).await;
+        env.run_machine_state_controller_iteration_without_requeue()
+            .await;
+    }
+    assert!(matches!(
+        operation(&env, host_id).await.phase,
+        NicFirmwarePhase::Failed { .. }
+    ));
+    assert_eq!(saved_baseline(&env, host_id).await, expected);
 }
 
-// The contact write must finish before FAC decides whether a loaded request
-// still has permission to submit; an older host snapshot is insufficient.
+// A failure may commit after FAC has checked the host in its contact transaction
+// but before it records the write and hands the command to Scout.
 #[crate::sqlx_test]
-async fn scout_submission_rechecks_failure_after_contact_write_waits(pool: sqlx::PgPool) {
+async fn scout_submission_rechecks_failure_before_recording_delivery(pool: sqlx::PgPool) {
     let env = environment(pool).await;
     let host = create_managed_host(&env).await;
     let host_id = *host.id;
     let mut admitted = fixtures::operation();
     admitted.phase = NicFirmwarePhase::UpdatingFirmware { target_index: 0 };
-    admitted.targets[0].supervisor_instance_id = Some("contact-wait-helper".into());
+    admitted.targets[0].supervisor_instance_id = Some("handout-helper".into());
     seed(&env, host_id, admitted.clone()).await;
-    assert!(matches!(
-        command(action(&env, host_id).await),
-        fac::mlx_device_action::Command::UpdateFirmware(_)
-    ));
 
-    let mut writer = env.pool.begin().await.unwrap();
-    let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(writer.as_mut())
-        .await
-        .unwrap();
     let failure = model::machine::FailureDetails {
         cause: model::machine::FailureCause::NVMECleanFailed {
-            err: "failure committed while FAC waits for the contact row".into(),
+            err: "failure after Scout contact".into(),
         },
         source: model::machine::FailureSource::Scout,
         failed_at: Utc::now(),
     };
-    db::machine::update_failure_details_by_machine_id(
-        &host_id.into(),
-        writer.as_mut(),
-        failure.clone(),
+    // Inject the failure at contact commit, after the first check and before
+    // the handout starts. A short Scout lock budget makes racing a waiter here
+    // depend on the test runner's scheduling.
+    sqlx::raw_sql(
+        "CREATE TABLE test_handout_failure (details jsonb);
+         CREATE FUNCTION fail_host_at_contact_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             UPDATE machines SET failure_details = (SELECT details FROM test_handout_failure)
+             WHERE id = NEW.id;
+             RETURN NULL;
+         END $$;
+         CREATE CONSTRAINT TRIGGER test_fail_after_contact
+         AFTER UPDATE OF last_scout_contact_time ON machines DEFERRABLE INITIALLY DEFERRED
+         FOR EACH ROW EXECUTE FUNCTION fail_host_at_contact_commit()",
     )
+    .execute(&env.pool)
     .await
     .unwrap();
-    let mut response = Box::pin(action(&env, host_id));
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        tokio::select! {
-            _ = &mut response => panic!("the contact write must wait for the failure writer"),
-            _pid = wait_for_blocked_query(&env.pool, writer_pid, "UPDATE machines SET last_scout_contact_time") => {},
-        }
-    })
-    .await
-    .expect("FAC must load the old snapshot before its contact write blocks");
-    writer.commit().await.unwrap();
-    let response = tokio::time::timeout(std::time::Duration::from_secs(5), response)
+    sqlx::query("INSERT INTO test_handout_failure VALUES ($1)")
+        .bind(sqlx::types::Json(&failure))
+        .execute(&env.pool)
         .await
-        .expect("FAC must finish after the failure writer commits");
+        .unwrap();
+    let response = action(&env, host_id).await;
     assert!(matches!(
         command(response),
         fac::mlx_device_action::Command::ObserveFirmwareUpdate(_)
     ));
+    assert_eq!(
+        saved_baseline(&env, host_id).await,
+        NicFirmwareBaseline::default()
+    );
     assert_eq!(operation(&env, host_id).await, admitted);
     assert_eq!(machine(&env, host_id).await.status.failure_details, failure);
 }
@@ -2366,6 +3325,21 @@ async fn lost_allocation_owner_recovery(pool: sqlx::PgPool) {
     admitted.phase = NicFirmwarePhase::UpdatingFirmware { target_index: 0 };
     admitted.targets[0].supervisor_instance_id = Some("helper".into());
     seed(&env, host_id, admitted.clone()).await;
+    // A pre-mutation failure can clear this submission, but an earlier write
+    // to another card must survive the same report.
+    let mut txn = env.db_txn().await;
+    db::nic_firmware::baseline::update(&mut txn, host_id, |baseline| {
+        baseline.record_submission(
+            "earlier-burn",
+            &NicFirmwareCardSelector::Guid("other-card".into()),
+            &admitted.targets[0].resolution.entry.firmware,
+            &[],
+        );
+    })
+    .await
+    .unwrap();
+    txn.commit().await.unwrap();
+    let independent_write = saved_baseline(&env, host_id).await;
     // The live attached owner permits guarded submission; deletion below must
     // change delivery to observation without losing the already authorized work.
     assert!(matches!(
@@ -2373,6 +3347,25 @@ async fn lost_allocation_owner_recovery(pool: sqlx::PgPool) {
         fac::mlx_device_action::Command::UpdateFirmware(update)
             if update.operation_id == admitted.operation_id
                 && update.supervisor_instance_id == admitted.targets[0].supervisor_instance_id
+    ));
+
+    // Contact still sees the live instance while its deletion is uncommitted.
+    // Hold the row until the response to prove Scout can poll again on contention.
+    let before_deletion = saved_baseline(&env, host_id).await;
+    let mut deletion = env.pool.txn_begin().await.unwrap();
+    db::instance::mark_as_deleted(owner.id(), deletion.as_mut())
+        .await
+        .unwrap();
+    let deferred = tokio::time::timeout(std::time::Duration::from_secs(5), action(&env, host_id))
+        .await
+        .expect("the busy allocation cannot hold the Scout poll");
+    assert_eq!(deferred, fac::Action::noop());
+    assert_eq!(saved_baseline(&env, host_id).await, before_deletion);
+    deletion.commit().await.unwrap();
+    let response = action(&env, host_id).await;
+    assert!(matches!(
+        command(response),
+        fac::mlx_device_action::Command::ObserveFirmwareUpdate(_)
     ));
 
     // Losing the owner before submission also revokes a pending unlock. Use a
@@ -2401,11 +3394,6 @@ async fn lost_allocation_owner_recovery(pool: sqlx::PgPool) {
         .await
         .unwrap();
     seed(&env, host_id, before_submission.clone()).await;
-    let mut txn = env.pool.begin().await.unwrap();
-    db::instance::mark_as_deleted(owner.id(), txn.as_mut())
-        .await
-        .unwrap();
-    txn.commit().await.unwrap();
 
     assert_eq!(action(&env, host_id).await, fac::Action::noop());
     env.run_machine_state_controller_iteration_without_requeue()
@@ -2446,6 +3434,14 @@ async fn lost_allocation_owner_recovery(pool: sqlx::PgPool) {
 
     // This receipt establishes that preparation failed before mutation. It is
     // the evidence that permits lockdown restoration after allocation deletion.
+    let pending = saved_baseline(&env, host_id).await;
+    assert_eq!(pending.writes.len(), 2);
+    assert!(
+        pending
+            .writes
+            .iter()
+            .any(|w| w.identity == admitted.targets[0].selector)
+    );
     let failed_prepare = FirmwareOperation {
         operation_id: admitted.operation_id.clone(),
         state: FirmwareOperationState::Failed,
@@ -2463,6 +3459,7 @@ async fn lost_allocation_owner_recovery(pool: sqlx::PgPool) {
         ),
     )
     .await;
+    assert_eq!(saved_baseline(&env, host_id).await, independent_write);
     env.run_machine_state_controller_iteration_without_requeue()
         .await;
     let restoring = operation(&env, host_id).await;
@@ -2517,7 +3514,7 @@ async fn lost_allocation_owner_recovery(pool: sqlx::PgPool) {
     ));
     // Explicitly clearing the recorded failure permits the retained ordinary
     // release proof to continue with the same deleted owner and firmware state.
-    let mut txn = env.pool.begin().await.unwrap();
+    let mut txn = env.pool.txn_begin().await.unwrap();
     db::machine::clear_failure_details(&dpu_id.into(), txn.as_mut())
         .await
         .unwrap();
@@ -2571,13 +3568,11 @@ async fn lost_allocation_owner_recovery(pool: sqlx::PgPool) {
         env.redfish_sim.actions_since(&handoff_power).all_hosts(),
         vec![RedfishSimAction::Power(SystemPowerControl::ForceRestart)]
     );
-    let mut txn = env.pool.begin().await.unwrap();
-    let retained_owner = db::instance::find_by_id(txn.as_mut(), owner.id())
+    let retained_owner = db::instance::find_by_id(&env.pool, owner.id())
         .await
         .unwrap()
         .unwrap();
     assert!(retained_owner.deleted.is_some());
-    txn.commit().await.unwrap();
 
     // Completed burns still require their committed activation despite a new
     // recorded failure. Neither that failure nor owner loss permits success.
@@ -2658,6 +3653,218 @@ async fn lost_allocation_owner_recovery(pool: sqlx::PgPool) {
     assert_eq!(restoring.purpose, burned.purpose);
 }
 
+// Decommission must retain accepted firmware work until its receipt settles and
+// lockdown is independently observed, then consume the same pending request.
+#[crate::sqlx_test]
+async fn decommission_waits_for_nic_firmware_and_lockdown_recovery(pool: sqlx::PgPool) {
+    use model::machine::nic_firmware::initial::InitialNicFirmwareStage;
+
+    let env = idle_preflight::idle_environment(pool).await;
+    let manager = idle_preparation::manager(&env);
+    let card = fixtures::target();
+    let (host, approved) =
+        idle_allocation::prepared_idle_update(&env, &manager, card.clone()).await;
+    let host_id = *host.id;
+    manager.run_single_iteration().await.unwrap();
+    let reserved = operation(&env, host_id).await;
+    // Settle preflight and deliver the actual handout before decommission arrives.
+    publish(
+        &env,
+        host_id,
+        missing(&reserved, &card, "decommission-helper"),
+    )
+    .await;
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    report_lockdown(&env, host_id, &card, status(&card, false)).await;
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    assert!(matches!(
+        command(action(&env, host_id).await),
+        fac::mlx_device_action::Command::UpdateFirmware(_)
+    ));
+    let running = FirmwareOperation {
+        operation_id: reserved.operation_id.clone(),
+        state: FirmwareOperationState::Running,
+        phase: Some(FirmwareOperationPhase::Prepare),
+        report: FirmwareFlashReport::default(),
+        diagnostic: None,
+    };
+    publish(
+        &env,
+        host_id,
+        observation(&reserved, &card, FirmwareResult::Receipt(running.into())),
+    )
+    .await;
+    let admitted = operation(&env, host_id).await;
+    let submitted = saved_baseline(&env, host_id).await;
+    let stage = Some(InitialNicFirmwareStage::Requalifying {
+        cards: vec![reserved.targets[0].selector.clone()],
+        submitted: vec![reserved.targets[0].selector.clone()],
+    });
+    assert_eq!(submitted.initial_preparation, stage);
+    assert_eq!(submitted.cards, approved.cards);
+    assert_eq!(submitted.writes.len(), 1);
+    let state_version = machine(&env, host_id).await.state.version;
+    env.api
+        .decommission_managed_host(Request::new(rpc::forge::DecommissionManagedHostRequest {
+            machine_id: Some(host.id),
+        }))
+        .await
+        .unwrap();
+
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    let waiting = machine(&env, host_id).await;
+    assert_eq!(operation(&env, host_id).await, admitted);
+    assert_eq!(waiting.state.version, state_version);
+    assert!(waiting.decommission_requested);
+    assert!(matches!(
+        waiting.controller_state_outcome,
+        Some(PersistentStateHandlerOutcome::Wait { reason, .. })
+            if reason.contains("decommission requested")
+                && reason.contains("waiting for already authorized NIC firmware effects to settle")
+    ));
+
+    // A settled preparation failure permits lockdown readback, but cannot skip it.
+    let failed = FirmwareOperation {
+        operation_id: admitted.operation_id.clone(),
+        state: FirmwareOperationState::Failed,
+        phase: Some(FirmwareOperationPhase::Prepare),
+        report: FirmwareFlashReport::default(),
+        diagnostic: Some("image unavailable before mutation".into()),
+    };
+    let target = &admitted.targets[0];
+    publish(
+        &env,
+        host_id,
+        observation(
+            &admitted,
+            target,
+            FirmwareResult::Receipt(failed.clone().into()),
+        ),
+    )
+    .await;
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    let restoring = operation(&env, host_id).await;
+    assert!(matches!(
+        &restoring.phase,
+        NicFirmwarePhase::RestoringLockdown {
+            failure: Some(reason),
+            ..
+        } if reason.contains("decommission requested")
+    ));
+    assert_eq!(restoring.targets[0].receipt, Some(failed.clone()));
+    assert!(machine(&env, host_id).await.decommission_requested);
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    assert_eq!(operation(&env, host_id).await, restoring);
+    assert!(machine(&env, host_id).await.decommission_requested);
+
+    report_lockdown(&env, host_id, &card, status(&card, false)).await;
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    let settled = operation(&env, host_id).await;
+    assert!(matches!(settled.phase, NicFirmwarePhase::Failed { .. }));
+    assert_eq!(settled.targets[0].receipt, Some(failed));
+    assert!(machine(&env, host_id).await.decommission_requested);
+
+    // Safe failure must not strand the request in the firmware intervention state.
+    let mut recovery_evidence = saved_baseline(&env, host_id).await;
+    assert!(recovery_evidence.idle_update.is_some());
+    assert_eq!(recovery_evidence.initial_preparation, stage);
+    assert_eq!(recovery_evidence.cards, approved.cards);
+    assert!(recovery_evidence.writes.is_empty());
+    assert!(
+        db::nic_firmware::idle::in_progress(&env.pool)
+            .await
+            .unwrap()
+            .contains(&host_id)
+    );
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    let decommissioning = machine(&env, host_id).await;
+    assert_eq!(
+        decommissioning.state.value,
+        ManagedHostState::Decommissioning {
+            decommissioning_state: model::machine::DecommissioningState::SuppressingSiteExplorer,
+        }
+    );
+    assert!(!decommissioning.decommission_requested);
+    recovery_evidence.idle_update = None;
+    assert_eq!(saved_baseline(&env, host_id).await, recovery_evidence);
+    assert!(
+        !db::nic_firmware::idle::in_progress(&env.pool)
+            .await
+            .unwrap()
+            .contains(&host_id)
+    );
+}
+
+// An operation that has never submitted must not wait for a supervisor to
+// appear before decommission. It still needs independent lockdown readback.
+#[crate::sqlx_test]
+async fn decommission_stops_before_nic_firmware_submission(pool: sqlx::PgPool) {
+    let env = environment(pool).await;
+    let host = create_managed_host(&env).await;
+    let host_id = *host.id;
+    let admitted = fixtures::operation();
+    seed(&env, host_id, admitted.clone()).await;
+    env.api
+        .decommission_managed_host(Request::new(rpc::forge::DecommissionManagedHostRequest {
+            machine_id: Some(host.id),
+        }))
+        .await
+        .unwrap();
+    assert_eq!(operation(&env, host_id).await, admitted);
+
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    let restoring = operation(&env, host_id).await;
+    assert!(matches!(
+        &restoring.phase,
+        NicFirmwarePhase::RestoringLockdown {
+            target_index: 0,
+            failure: Some(reason),
+        } if reason.contains("decommission requested")
+    ));
+    assert_eq!(restoring.targets, admitted.targets);
+    assert_eq!(restoring.purpose, admitted.purpose);
+    assert_eq!(restoring.lockdown.step, NicFirmwareLockdownStep::Observe);
+    assert!(machine(&env, host_id).await.decommission_requested);
+    assert!(saved_baseline(&env, host_id).await.writes.is_empty());
+
+    // The original unlocked policy is already correct, so status is the only
+    // card command required. No firmware or lockdown mutation is authorized.
+    let target = &admitted.targets[0];
+    let request = report_lockdown(&env, host_id, target, status(target, false)).await;
+    assert!(matches!(request.request, Some(LockdownRequest::Status(_))));
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    let settled = operation(&env, host_id).await;
+    assert!(matches!(
+        &settled.phase,
+        NicFirmwarePhase::Failed { reason } if reason.contains("decommission requested")
+    ));
+    assert_eq!(settled.targets, admitted.targets);
+    assert_eq!(settled.purpose, admitted.purpose);
+    assert!(machine(&env, host_id).await.decommission_requested);
+    assert!(saved_baseline(&env, host_id).await.writes.is_empty());
+
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    let decommissioning = machine(&env, host_id).await;
+    assert_eq!(
+        decommissioning.state.value,
+        ManagedHostState::Decommissioning {
+            decommissioning_state: model::machine::DecommissioningState::SuppressingSiteExplorer,
+        }
+    );
+    assert!(!decommissioning.decommission_requested);
+    assert!(saved_baseline(&env, host_id).await.writes.is_empty());
+}
+
 // Each lifecycle resumes its persisted continuation after independent
 // lockdown readback, while allocation configuration edits preserve ownership.
 #[crate::sqlx_test]
@@ -2705,7 +3912,7 @@ async fn safe_completion_resumes_the_frozen_lifecycle_owner(pool: sqlx::PgPool) 
                         },
                     )
                 } else {
-                    let mut txn = env.pool.begin().await.unwrap();
+                    let mut txn = env.pool.txn_begin().await.unwrap();
                     db::instance::mark_as_deleted(owner.id(), txn.as_mut())
                         .await
                         .unwrap();
@@ -2724,12 +3931,20 @@ async fn safe_completion_resumes_the_frozen_lifecycle_owner(pool: sqlx::PgPool) 
             }
         };
         admitted.purpose = purpose.clone();
-        admitted.phase = NicFirmwarePhase::RestoringLockdown {
-            target_index: 0,
-            failure: None,
+        admitted.phase = match scenario {
+            // A workflow already restoring when Core was upgraded has no saved inventory.
+            Continuation::InitialPreparation => NicFirmwarePhase::RestoringLockdown {
+                target_index: 0,
+                failure: None,
+            },
+            _ => NicFirmwarePhase::Reobserving {
+                not_before: Utc::now() - chrono::Duration::seconds(1),
+            },
         };
         admitted.targets[0].receipt = Some(complete(&admitted, &admitted.targets[0]));
         seed(&env, host_id, admitted.clone()).await;
+        let target = &admitted.targets[0];
+        let mut tenant_free = NicFirmwareBaseline::default();
         if let NicFirmwarePurpose::Allocation { instance_id } = purpose {
             let owner = env.one_instance(instance_id).await;
             let previous_version = owner.config_version();
@@ -2750,21 +3965,101 @@ async fn safe_completion_resumes_the_frozen_lifecycle_owner(pool: sqlx::PgPool) 
                 previous_version
             );
             assert_eq!(operation(&env, host_id).await, admitted);
+
+            let observed = device(target);
+            let mut old =
+                fixtures::verified_card(observed.base_guid.as_deref().unwrap(), "ConnectX");
+            old.image.sha256 = "cd".repeat(32);
+            tenant_free.cards.push(old);
+            tenant_free.record_svpc_write(&target.resolution.entry.firmware);
+            let mut txn = env.db_txn().await;
+            db::nic_firmware::baseline::update(&mut txn, host_id, |b| *b = tenant_free.clone())
+                .await
+                .unwrap();
+            txn.commit().await.unwrap();
+
+            // A new empty inventory can supersede the report an allocation worker
+            // loaded. Keep its phase and the tenant-free restoration target intact.
+            inventory(&env, host_id, vec![device(target)]).await;
+            let mut earlier = host.snapshot(&mut env.db_reader()).await;
+            let mut txn = env.db_txn().await;
+            let empty = model::machine::status::MlxDeviceObservation {
+                observed_at: Utc::now(),
+                received_at: None,
+                devices: vec![],
+            };
+            assert_eq!(
+                db::machine::update_mlx_device_observation(&mut txn, &host_id, &empty)
+                    .await
+                    .unwrap(),
+                db::ConditionalWrite::Applied(())
+            );
+            txn.commit().await.unwrap();
+            assert_inventory_superseded(&env, &mut earlier).await;
+            assert_eq!(operation(&env, host_id).await, admitted);
+            assert_eq!(saved_baseline(&env, host_id).await, tenant_free);
         }
 
-        report_lockdown(
-            &env,
-            host_id,
-            &admitted.targets[0],
-            status(&admitted.targets[0], false),
-        )
-        .await;
+        let verify_inventory = || async {
+            let observed_at = inventory(&env, host_id, vec![device(target)]).await;
+            env.run_machine_state_controller_iteration_without_requeue()
+                .await;
+            observed_at
+        };
+        if !matches!(scenario, Continuation::InitialPreparation) {
+            verify_inventory().await;
+        }
+        let mut replacement_observation = None;
+        if matches!(scenario, Continuation::RestoreBaseline) {
+            // A later SVPC write invalidates the ordinary inventory during lockdown.
+            let mut txn = env.db_txn().await;
+            db::nic_firmware::baseline::update(&mut txn, host_id, |baseline| {
+                baseline.record_svpc_write(&target.resolution.entry.firmware);
+            })
+            .await
+            .unwrap();
+            txn.commit().await.unwrap();
+            report_lockdown(&env, host_id, target, status(target, false)).await;
+            env.run_machine_state_controller_iteration_without_requeue()
+                .await;
+            assert!(matches!(
+                operation(&env, host_id).await.phase,
+                NicFirmwarePhase::Reobserving { .. }
+            ));
+            let pending = saved_baseline(&env, host_id).await;
+            assert!(pending.cards.is_empty());
+            assert_eq!(pending.writes.len(), 1);
+            // The stored inventory predates the intervening write. A controller
+            // pass without a new report must still wait for another collection.
+            let waiting = operation(&env, host_id).await;
+            env.run_machine_state_controller_iteration_without_requeue()
+                .await;
+            assert_eq!(operation(&env, host_id).await, waiting);
+            assert!(matches!(
+                machine(&env, host_id).await.controller_state_outcome,
+                Some(PersistentStateHandlerOutcome::Wait { reason, .. })
+                    if reason.contains("collected after firmware activation")
+            ));
+            replacement_observation = Some(verify_inventory().await);
+        }
+
+        report_lockdown(&env, host_id, target, status(target, false)).await;
         let before = machine(&env, host_id).await;
         env.run_machine_state_controller_iteration_without_requeue()
             .await;
         let finished = machine(&env, host_id).await;
         assert_eq!(finished.state.value, expected);
         assert_ne!(finished.state.version, before.state.version);
+        let saved = saved_baseline(&env, host_id).await;
+        if let Some(observed_at) = replacement_observation {
+            let [card] = saved.cards.as_slice() else {
+                panic!("the new collection must approve the restored card");
+            };
+            assert_eq!(card.observed_at, observed_at);
+            assert!(saved.writes.is_empty());
+        } else {
+            assert_eq!(saved, tenant_free);
+        }
         if let NicFirmwarePurpose::Allocation { instance_id }
         | NicFirmwarePurpose::RestoreBaseline { instance_id, .. } = purpose
         {
@@ -2812,16 +4107,18 @@ async fn activation_timeout_keeps_the_committed_attempt_without_accepting_a_rebo
         SystemPowerControl::ForceRestart,
         std::time::Duration::from_secs(240),
     );
-    let mut txn = env.db_txn().await;
-    let mut snapshot = host.snapshot(&mut txn).await;
-    txn.commit()
-        .await
-        .expect("commit the activation snapshot read");
+    let mut snapshot = host.snapshot(&mut env.db_reader()).await;
     let state = snapshot.host_snapshot.state.value.clone();
     let mut services = env.machine_state_handler_services();
     let mut metrics = MachineMetrics::default();
     let mut pending_db_writes = DbWriteBatch::new();
     let mut ctx = StateHandlerContext {
+        deadline: tokio::time::Instant::now()
+            + services
+                .site_config
+                .machine_state_controller
+                .controller
+                .max_object_handling_time,
         services: &mut services,
         metrics: &mut metrics,
         pending_db_writes: &mut pending_db_writes,
@@ -3067,7 +4364,7 @@ async fn firmware_report_deadline_rolls_back_before_retry(pool: sqlx::PgPool) {
     admitted.targets[0].supervisor_instance_id = Some("helper".into());
     seed(&env, host_id, admitted.clone()).await;
     sqlx::query("DELETE FROM machine_state_controller_queued_objects WHERE object_id = $1")
-        .bind(host_id.to_string())
+        .bind(host_id)
         .execute(&env.pool)
         .await
         .unwrap();
@@ -3081,7 +4378,7 @@ async fn firmware_report_deadline_rolls_back_before_retry(pool: sqlx::PgPool) {
             FirmwareResult::Receipt(receipt.clone().into()),
         ),
     );
-    let mut gate = env.pool.begin().await.unwrap();
+    let mut gate = env.pool.txn_begin().await.unwrap();
     let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(gate.as_mut())
         .await
@@ -3115,6 +4412,30 @@ async fn firmware_report_deadline_rolls_back_before_retry(pool: sqlx::PgPool) {
     assert_eq!(after.state.version, before.state.version);
     assert!(!queued(&env, host_id).await);
     gate.rollback().await.unwrap();
+
+    // Let the state CAS succeed, then reject the receipt's write marker.
+    sqlx::query(
+        "ALTER TABLE machines ADD CONSTRAINT reject_firmware_marker
+         CHECK (nic_firmware_baseline IS NULL)",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let rejected = env
+        .api
+        .publish_mlx_observation_report(authenticated(report.clone(), host_id.into()))
+        .await
+        .expect_err("the marker write must fail the report");
+    assert_eq!(rejected.code(), Code::Internal);
+    let rolled_back = machine(&env, host_id).await;
+    assert_eq!(rolled_back.state.value, before.state.value);
+    assert_eq!(rolled_back.state.version, before.state.version);
+    assert!(saved_baseline(&env, host_id).await.writes.is_empty());
+    assert!(!queued(&env, host_id).await);
+    sqlx::query("ALTER TABLE machines DROP CONSTRAINT reject_firmware_marker")
+        .execute(&env.pool)
+        .await
+        .unwrap();
     env.api
         .publish_mlx_observation_report(authenticated(report, host_id.into()))
         .await
@@ -3128,6 +4449,7 @@ async fn firmware_report_deadline_rolls_back_before_retry(pool: sqlx::PgPool) {
         retried.state.version.version_nr(),
         before.state.version.version_nr() + 1
     );
+    assert_eq!(saved_baseline(&env, host_id).await.writes.len(), 1);
     assert!(queued(&env, host_id).await);
 }
 
@@ -3228,23 +4550,20 @@ async fn firmware_activation_preserves_the_ipmi_route_and_committed_request_time
 
     #[derive(Default)]
     struct RecordingIpmi {
-        calls: Mutex<Vec<(MachineId, SocketAddr, bool, CredentialKey)>>,
+        calls: Mutex<Vec<(SocketAddr, bool, CredentialKey)>>,
     }
     #[async_trait]
     impl carbide_ipmi::IPMITool for RecordingIpmi {
         async fn restart(
             &self,
-            machine_id: &MachineId,
             address: SocketAddr,
             legacy_boot: bool,
             credential_key: &CredentialKey,
         ) -> Result<(), eyre::Report> {
-            self.calls.lock().unwrap().push((
-                *machine_id,
-                address,
-                legacy_boot,
-                credential_key.clone(),
-            ));
+            self.calls
+                .lock()
+                .unwrap()
+                .push((address, legacy_boot, credential_key.clone()));
             Ok(())
         }
         async fn bmc_cold_reset(
@@ -3294,9 +4613,7 @@ async fn firmware_activation_preserves_the_ipmi_route_and_committed_request_time
         .execute(&env.pool)
         .await
         .unwrap();
-    let mut txn = env.db_txn().await;
-    let mut snapshot = host.snapshot(&mut txn).await;
-    txn.commit().await.unwrap();
+    let mut snapshot = host.snapshot(&mut env.db_reader()).await;
     let bmc_mac = snapshot.host_snapshot.status.bmc_info.mac.unwrap();
     let state = snapshot.host_snapshot.state.value.clone();
     let ipmi = Arc::new(RecordingIpmi::default());
@@ -3305,6 +4622,12 @@ async fn firmware_activation_preserves_the_ipmi_route_and_committed_request_time
     let mut metrics = MachineMetrics::default();
     let mut writes = DbWriteBatch::new();
     let mut ctx = StateHandlerContext {
+        deadline: tokio::time::Instant::now()
+            + services
+                .site_config
+                .machine_state_controller
+                .controller
+                .max_object_handling_time,
         services: &mut services,
         metrics: &mut metrics,
         pending_db_writes: &mut writes,
@@ -3322,8 +4645,7 @@ async fn firmware_activation_preserves_the_ipmi_route_and_committed_request_time
     {
         let calls = ipmi.calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
-        let (machine_id, address_used, legacy_boot, credential_key) = &calls[0];
-        assert_eq!(*machine_id, host_id.into());
+        let (address_used, legacy_boot, credential_key) = &calls[0];
         assert_eq!(
             *address_used,
             SocketAddr::new(address, carbide_ipmi::DEFAULT_IPMI_PORT)
@@ -3355,4 +4677,72 @@ async fn firmware_activation_preserves_the_ipmi_route_and_committed_request_time
         .unwrap();
     assert_eq!(requested.time, attempted_at);
     assert_eq!(requested.mode, MachineLastRebootRequestedMode::Reboot);
+}
+
+/// An unresolved legacy command must block both Scout delivery and the persisted
+/// controller branch when it consumes a saved operation.
+#[crate::sqlx_test]
+async fn hardware_dispatch_blocks_saved_nic_work_until_exact_settlement(pool: sqlx::PgPool) {
+    use model::hardware_dispatch::{HardwareDispatchOwner, MlxAdminCommand};
+
+    let env = environment(pool).await;
+    let host = create_managed_host(&env).await;
+    let host_id = *host.id;
+    let owner = HardwareDispatchOwner::MlxAdmin {
+        machine_id: host_id.into(),
+        command: MlxAdminCommand::ConfigSet,
+    };
+    let token = uuid::Uuid::new_v4();
+    let mut txn = env.pool.txn_begin().await.unwrap();
+    db::hardware_dispatch::begin(&mut txn, token, &owner)
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    // Reproduce a saved NIC operation encountering an already committed command;
+    // this fixture write is not a new production admission path.
+    let admitted = fixtures::operation();
+    seed(&env, host_id, admitted.clone()).await;
+    let before = machine(&env, host_id).await;
+    assert!(matches!(action(&env, host_id).await, fac::Action::Noop(_)));
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    let blocked = machine(&env, host_id).await;
+    assert_eq!(blocked.state.version, before.state.version);
+    assert_eq!(operation(&env, host_id).await, admitted);
+    assert_eq!(
+        blocked.status.last_reboot_requested,
+        before.status.last_reboot_requested
+    );
+    assert!(matches!(blocked.controller_state_outcome,
+        Some(PersistentStateHandlerOutcome::Wait { reason, .. })
+            if reason == "an earlier hardware command is still awaiting its result"));
+    assert!(
+        blocked
+            .status
+            .hardware_dispatch
+            .as_ref()
+            .unwrap()
+            .is_pending()
+    );
+
+    // Exact settlement permits saved work to resume. No
+    // baseline selection or automatic admission is enabled by this test.
+    let mut txn = env.pool.txn_begin().await.unwrap();
+    assert!(
+        db::hardware_dispatch::settle(&mut txn, host_id, token, &owner)
+            .await
+            .unwrap()
+    );
+    txn.commit().await.unwrap();
+    assert!(matches!(
+        command(action(&env, host_id).await),
+        fac::mlx_device_action::Command::ObserveFirmwareUpdate(_)
+    ));
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    let resumed = machine(&env, host_id).await;
+    assert!(matches!(resumed.controller_state_outcome,
+        Some(PersistentStateHandlerOutcome::Wait { reason, .. })
+            if reason == "waiting for the initial NIC firmware supervisor observation"));
+    assert_eq!(operation(&env, host_id).await, admitted);
 }

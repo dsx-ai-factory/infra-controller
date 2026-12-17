@@ -22,38 +22,45 @@ use std::num::NonZeroUsize;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
-use carbide_uuid::nvlink::NvLinkDomainId;
+use carbide_tls::client_config::ClientCert;
+use carbide_uuid::nvlink::NvLinkFabricId;
 use carbide_uuid::rack::RackId;
 use carbide_uuid::switch::SwitchId;
-use forge_tls::client_config::ClientCert;
 use mac_address::MacAddress;
 use nv_redfish::bmc_http::reqwest::Client as ReqwestClient;
+use rpc::carbide_api_client::CarbideApiClient;
+use rpc::carbide_tls_client::{ApiConfig, CarbideClientConfig};
 use rpc::forge::MachineSearchConfig;
-use rpc::forge_api_client::ForgeApiClient;
-use rpc::forge_tls_client::{ApiConfig, ForgeClientConfig};
 use url::Url;
 
 use crate::HealthError;
 use crate::bmc::{
-    BmcClient, BmcLatencyEndpointLabels, BmcLatencyInstrumentation, BoxFuture, CredentialProvider,
+    BmcClient, BmcInstrumentation, BmcLatencyEndpointLabels, BoxFuture, CredentialProvider,
     bmc_latency_endpoint_labels,
 };
 use crate::endpoint::{
     BmcAddr, BmcCredentials, BmcEndpoint, ComponentInventory, EndpointMetadata, EndpointSnapshot,
     EndpointSource, InventorySnapshot, MachineData, PowerShelfData, RackInventory,
-    SharedSystemUuid, SwitchData, SwitchEndpointRole,
+    SharedSystemUuid, SwitchData, SwitchEndpointRole, SwitchLogCheckpointIdentity,
 };
-use crate::metrics::BmcLatencyMetrics;
 
 /// [`ApiEndpointSource`].
 #[derive(Clone)]
 pub struct ApiClientWrapper {
-    client: ForgeApiClient,
+    client: CarbideApiClient,
 }
 
 impl ApiClientWrapper {
-    pub fn new(root_ca: String, client_cert: String, client_key: String, api_url: &Url) -> Self {
-        let client_config = ForgeClientConfig::new(
+    /// Builds an API client whose RED metrics use `instrumentation`.
+    /// Retain its provider until the client stops.
+    pub fn new(
+        root_ca: String,
+        client_cert: String,
+        client_key: String,
+        api_url: &Url,
+        instrumentation: carbide_instrument::Instrumentation,
+    ) -> Self {
+        let client_config = CarbideClientConfig::new(
             root_ca,
             Some(ClientCert {
                 cert_path: client_cert,
@@ -61,7 +68,7 @@ impl ApiClientWrapper {
             }),
         );
         let api_config = ApiConfig::new(api_url.as_str(), &client_config);
-        let client = ForgeApiClient::new(&api_config);
+        let client = CarbideApiClient::new(&api_config, instrumentation);
 
         Self { client }
     }
@@ -141,7 +148,7 @@ impl ApiClientWrapper {
     /// probe identifier.
     pub async fn submit_nvlink_domain_health_report(
         &self,
-        domain_id: &NvLinkDomainId,
+        domain_id: &NvLinkFabricId,
         report: health_report::HealthReport,
     ) -> Result<(), HealthError> {
         let ovrd = rpc::forge::HealthReportEntry {
@@ -245,7 +252,7 @@ impl ApiCredentialKind {
 
 #[derive(Clone)]
 struct ApiCredentialProvider {
-    client: ForgeApiClient,
+    client: CarbideApiClient,
     kind: ApiCredentialKind,
     mac: MacAddress,
 }
@@ -294,7 +301,10 @@ fn switch_data(
     nmxt_enabled: bool,
 ) -> SwitchData {
     SwitchData {
-        log_checkpoint_identity: switch.config.as_ref().map(|config| config.name.clone()),
+        log_checkpoint_identity: switch
+            .config
+            .as_ref()
+            .map(|config| SwitchLogCheckpointIdentity::ApiName(config.name.clone())),
         id: switch.id,
         serial: switch
             .status
@@ -311,7 +321,7 @@ fn switch_data(
             .and_then(|placement| placement.tray_index),
         nvlink_domain_uuid: switch
             .nvlink_domain_uuid
-            .filter(|domain_uuid| domain_uuid != &NvLinkDomainId::nil()),
+            .filter(|domain_uuid| domain_uuid != &NvLinkFabricId::nil()),
         endpoint_role,
         is_primary: switch.is_primary,
         nmxc_enabled: switch
@@ -343,7 +353,7 @@ fn machine_data(machine: &rpc::forge::Machine) -> MachineData {
         nvlink_domain_uuid: status
             .and_then(|status| status.nvlink_info.as_ref())
             .and_then(|info| info.domain_uuid)
-            .filter(|domain_uuid| domain_uuid != &NvLinkDomainId::nil()),
+            .filter(|domain_uuid| domain_uuid != &NvLinkFabricId::nil()),
         driver_version: unique_gpu_driver_version(discovery_info),
     }
 }
@@ -424,7 +434,7 @@ fn power_shelf_component_inventory(
             serial: None,
             nvlink_domain_uuid: power_shelf
                 .nvlink_domain_uuid
-                .filter(|domain_uuid| domain_uuid != &NvLinkDomainId::nil()),
+                .filter(|domain_uuid| domain_uuid != &NvLinkFabricId::nil()),
         }),
         bmc_mac: inventory_bmc_mac(power_shelf.bmc_info.as_ref()),
     }))
@@ -449,7 +459,7 @@ pub struct ApiEndpointSource {
     proxy_url: Option<Url>,
     cache_size: usize,
     bmc_request_concurrency: NonZeroUsize,
-    bmc_latency_metrics: Option<Arc<BmcLatencyMetrics>>,
+    instrumentation: BmcInstrumentation,
     bmc_client_cache: Mutex<HashMap<MacAddress, CachedBmcClient>>,
 }
 
@@ -483,7 +493,7 @@ impl ApiEndpointSource {
         reqwest: ReqwestClient,
         proxy_url: Option<Url>,
         cache_size: usize,
-        bmc_latency_metrics: Option<Arc<BmcLatencyMetrics>>,
+        instrumentation: BmcInstrumentation,
     ) -> Self {
         Self::new_with_request_concurrency(
             api,
@@ -491,7 +501,7 @@ impl ApiEndpointSource {
             proxy_url,
             cache_size,
             NonZeroUsize::MIN,
-            bmc_latency_metrics,
+            instrumentation,
         )
     }
 
@@ -501,7 +511,7 @@ impl ApiEndpointSource {
         proxy_url: Option<Url>,
         cache_size: usize,
         bmc_request_concurrency: NonZeroUsize,
-        bmc_latency_metrics: Option<Arc<BmcLatencyMetrics>>,
+        instrumentation: BmcInstrumentation,
     ) -> Self {
         Self {
             api,
@@ -509,7 +519,7 @@ impl ApiEndpointSource {
             proxy_url,
             cache_size,
             bmc_request_concurrency,
-            bmc_latency_metrics,
+            instrumentation,
             bmc_client_cache: Mutex::new(HashMap::new()),
         }
     }
@@ -726,7 +736,7 @@ impl ApiEndpointSource {
                 match self.extract_machine_endpoint(&machine) {
                     Ok(endpoint) => endpoints.push(endpoint),
                     Err(error) => tracing::warn!(
-                        ?machine,
+                        machine_id = machine.id.as_ref().map(tracing::field::display),
                         ?error,
                         rack_id = machine.rack_id.as_ref().map(tracing::field::display),
                         "Could not add machine endpoint due to error"
@@ -969,7 +979,7 @@ impl ApiEndpointSource {
                 serial: None,
                 nvlink_domain_uuid: power_shelf
                     .nvlink_domain_uuid
-                    .filter(|domain_uuid| domain_uuid != &NvLinkDomainId::nil()),
+                    .filter(|domain_uuid| domain_uuid != &NvLinkFabricId::nil()),
             })),
             power_shelf.rack_id.clone(),
             ApiCredentialKind::Bmc,
@@ -987,10 +997,7 @@ impl ApiEndpointSource {
             HealthError::GenericError(format!("API endpoint {} has no BMC MAC address", addr.ip))
         })?;
         let latency_labels = bmc_latency_endpoint_labels(metadata.as_ref(), rack_id.as_ref());
-        let bmc_latency_instrumentation = self
-            .bmc_latency_metrics
-            .clone()
-            .map(|metrics| BmcLatencyInstrumentation::new(metrics, latency_labels.clone()));
+        let bmc_instrumentation = self.instrumentation.for_endpoint(latency_labels.clone());
         let cached = {
             let mut cache = self.bmc_client_cache.lock().expect("cache mutex poisoned");
             let binding = ClientBinding {
@@ -1010,7 +1017,7 @@ impl ApiEndpointSource {
                     self.proxy_url.clone(),
                     self.cache_size,
                     self.bmc_request_concurrency,
-                    bmc_latency_instrumentation,
+                    bmc_instrumentation,
                 )?))
             })?
         };
@@ -1227,7 +1234,7 @@ mod tests {
     use axum::http::{Request, Response};
     use carbide_test_support::{Check, check_values, value_scenarios};
     use carbide_uuid::machine::{MachineId, MachineIdSource, MachineType};
-    use carbide_uuid::nvlink::NvLinkDomainId;
+    use carbide_uuid::nvlink::NvLinkFabricId;
     use carbide_uuid::power_shelf::{PowerShelfId, PowerShelfIdSource, PowerShelfType};
     use carbide_uuid::switch::{SwitchId, SwitchIdSource, SwitchType};
     use nv_redfish::bmc_http::reqwest::ClientParams as ReqwestClientParams;
@@ -1237,6 +1244,7 @@ mod tests {
 
     use super::*;
     use crate::bmc::FixedCredentialProvider;
+    use crate::metrics::BmcLatencyMetrics;
 
     fn test_mac() -> MacAddress {
         MacAddress::from_str("00:11:22:33:44:55").expect("valid mac")
@@ -1292,7 +1300,7 @@ mod tests {
             None,
             10,
             NonZeroUsize::MIN,
-            None,
+            BmcInstrumentation::new(carbide_instrument::Instrumentation::noop(), None),
         )?))
     }
 
@@ -1353,17 +1361,17 @@ mod tests {
         use crate::otlp::convert::build_metrics_export_request;
         use crate::sink::{EventContext, MetricSample};
 
-        let client = ForgeApiClient::new(&ApiConfig::new(
-            "http://127.0.0.1:1079",
-            &ForgeClientConfig::default(),
-        ));
+        let client = CarbideApiClient::new(
+            &ApiConfig::new("http://127.0.0.1:1079", &CarbideClientConfig::default()),
+            carbide_instrument::Instrumentation::noop(),
+        );
 
         let source = ApiEndpointSource::new(
             Arc::new(ApiClientWrapper { client }),
             reqwest(),
             None,
             10,
-            None,
+            crate::bmc::BmcInstrumentation::new(carbide_instrument::Instrumentation::noop(), None),
         );
 
         for (serial, expected) in [
@@ -1485,11 +1493,12 @@ mod tests {
                 "test-client.pem".to_string(),
                 "test-client-key.pem".to_string(),
                 &Url::parse("https://127.0.0.1:1079").expect("valid API URL"),
+                carbide_instrument::Instrumentation::noop(),
             )),
             reqwest(),
             None,
             10,
-            None,
+            crate::bmc::BmcInstrumentation::new(carbide_instrument::Instrumentation::noop(), None),
         );
         let endpoint = rpc::forge::BmcEndpoint {
             ip: Some("2001:db8::10".into()),
@@ -1647,7 +1656,7 @@ mod tests {
 
     #[test]
     fn switch_data_uses_non_nil_api_domain() {
-        let domain = NvLinkDomainId::from_str("9f4b45ec-705a-4af4-89f7-a112bc9c8f4e")
+        let domain = NvLinkFabricId::from_str("9f4b45ec-705a-4af4-89f7-a112bc9c8f4e")
             .expect("valid domain UUID");
 
         check_values(
@@ -1659,7 +1668,7 @@ mod tests {
                 },
                 Check {
                     scenario: "nil domain is absent",
-                    input: Some(NvLinkDomainId::nil()),
+                    input: Some(NvLinkFabricId::nil()),
                     expect: None,
                 },
                 Check {
@@ -1689,7 +1698,7 @@ mod tests {
 
     #[test]
     fn machine_inventory_uses_non_nil_api_domain() {
-        let domain = NvLinkDomainId::from_str("9f4b45ec-705a-4af4-89f7-a112bc9c8f4e")
+        let domain = NvLinkFabricId::from_str("9f4b45ec-705a-4af4-89f7-a112bc9c8f4e")
             .expect("valid domain UUID");
 
         check_values(
@@ -1701,7 +1710,7 @@ mod tests {
                 },
                 Check {
                     scenario: "nil domain is absent",
-                    input: Some(NvLinkDomainId::nil()),
+                    input: Some(NvLinkFabricId::nil()),
                     expect: None,
                 },
                 Check {
@@ -1754,15 +1763,16 @@ mod tests {
                 "test-client.pem".to_string(),
                 "test-client-key.pem".to_string(),
                 &api_url,
+                carbide_instrument::Instrumentation::noop(),
             )),
             reqwest(),
             None,
             10,
-            None,
+            crate::bmc::BmcInstrumentation::new(carbide_instrument::Instrumentation::noop(), None),
         );
 
         let rack_id = RackId::new("RACK_1");
-        let domain = NvLinkDomainId::new();
+        let domain = NvLinkFabricId::new();
 
         check_values(
             [
@@ -1773,7 +1783,7 @@ mod tests {
                 },
                 Check {
                     scenario: "nil domain is absent",
-                    input: Some(NvLinkDomainId::nil()),
+                    input: Some(NvLinkFabricId::nil()),
                     expect: None,
                 },
                 Check {
@@ -1872,11 +1882,12 @@ mod tests {
                 "test-client.pem".to_string(),
                 "test-client-key.pem".to_string(),
                 &Url::parse("https://127.0.0.1:1079").expect("valid API URL"),
+                carbide_instrument::Instrumentation::noop(),
             )),
             reqwest(),
             None,
             10,
-            None,
+            crate::bmc::BmcInstrumentation::new(carbide_instrument::Instrumentation::noop(), None),
         );
         let error = source
             .endpoint_for(
@@ -2135,14 +2146,17 @@ mod tests {
         let mut server = JoinSet::new();
         server.spawn(async move { axum::serve(listener, app).await });
 
-        let client = ForgeApiClient::new(&ApiConfig::new(&url, &ForgeClientConfig::default()));
+        let client = CarbideApiClient::new(
+            &ApiConfig::new(&url, &CarbideClientConfig::default()),
+            carbide_instrument::Instrumentation::noop(),
+        );
 
         let source = ApiEndpointSource::new(
             Arc::new(ApiClientWrapper { client }),
             reqwest(),
             None,
             10,
-            None,
+            crate::bmc::BmcInstrumentation::new(carbide_instrument::Instrumentation::noop(), None),
         );
 
         let cached_client = {
@@ -2397,7 +2411,10 @@ mod tests {
         let mut server = JoinSet::new();
         let app = axum::Router::new().fallback(credentials_response);
         server.spawn(async move { axum::serve(listener, app).await });
-        let client = ForgeApiClient::new(&ApiConfig::new(&url, &ForgeClientConfig::default()));
+        let client = CarbideApiClient::new(
+            &ApiConfig::new(&url, &CarbideClientConfig::default()),
+            carbide_instrument::Instrumentation::noop(),
+        );
 
         // A recorded Redfish BMC over HTTPS, reached through the proxy setting.
         let (_bmc, bmc_url) = bmc_mock::test_support::serve_https(
@@ -2414,7 +2431,10 @@ mod tests {
                 reqwest(),
                 Some(bmc_url),
                 10,
-                Some(latency),
+                crate::bmc::BmcInstrumentation::new(
+                    carbide_instrument::Instrumentation::noop(),
+                    Some(latency),
+                ),
             ),
             machine_id: std::sync::Mutex::new(test_machine_id()),
         });
@@ -2434,6 +2454,7 @@ mod tests {
             Arc::new(NoopLimiter),
             Arc::new(MetricsManager::new("machine_change_iteration").expect("metrics manager")),
             Arc::new(config),
+            carbide_instrument::Instrumentation::noop(),
         )
         .expect("discovery context");
         let shard_manager = ShardManager {

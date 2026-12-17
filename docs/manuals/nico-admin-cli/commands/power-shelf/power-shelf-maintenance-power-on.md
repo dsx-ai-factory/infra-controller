@@ -11,8 +11,7 @@ power shelves to power on
 
 ```text
 nico-admin-cli power-shelf maintenance power-on
-<--power-shelf-id> [--reference] [--extended]
-[--sort-by] [-h|--help]
+<--power-shelf-id> [--reference] [-h|--help]
 ```
 
 ## DESCRIPTION
@@ -29,33 +28,15 @@ One or more Power Shelf IDs to drive into maintenance
 
 URL of reference (ticket, issue, etc) for this maintenance request
 
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
-
 `-h, --help`
 
-Print help (see a summary with -h)
+Print help (see a summary with '-h')
 
 ## Examples
 
 ```sh
-nico-admin-cli power-shelf maintenance power-on --power-shelf-id 12345678-1234-5678-90ab-cdef01234567
-nico-admin-cli power-shelf maintenance power-on --power-shelf-id 12345678-1234-5678-90ab-cdef01234567 abcdef01-2345-6789-abcd-ef0123456789 --reference https://tickets.example.com/PS-42
+nico-admin-cli power-shelf maintenance power-on --power-shelf-id ps100htjtiaehv1n5vh67tbmqq4eabcjdng40f7jupsadbedhruh6rag1l0
+nico-admin-cli power-shelf maintenance power-on --power-shelf-id ps100htjtiaehv1n5vh67tbmqq4eabcjdng40f7jupsadbedhruh6rag1l0 ps100hsasb5dsh6e6ogogslpovne4rj82rp9jlf00qd7mcvmaadv85phk3g --reference https://tickets.example.com/PS-42
 ```
 
 ---

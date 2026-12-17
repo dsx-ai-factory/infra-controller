@@ -4,19 +4,21 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strconv"
-	"strings"
 	"testing"
 
 	"github.com/NVIDIA/infra-controller/rest-api/api/internal/config"
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/handler/util/common"
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/model"
+	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/pagination"
 	sc "github.com/NVIDIA/infra-controller/rest-api/api/pkg/client/site"
 	authz "github.com/NVIDIA/infra-controller/rest-api/auth/pkg/authorization"
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
@@ -37,7 +39,7 @@ import (
 	tp "go.temporal.io/sdk/temporal"
 )
 
-func testBuildNVLinkLogicalPartition(t *testing.T, dbSession *cdb.Session, name string, description *string, org string, site *cdbm.Site, tenant *cdbm.Tenant, status *cdbm.NVLinkLogicalPartitionStatus, isMissingOnSite bool) *cdbm.NVLinkLogicalPartition {
+func testBuildNVLinkLogicalPartition(t *testing.T, dbSession *cdb.Session, name string, description *string, labels map[string]string, org string, site *cdbm.Site, tenant *cdbm.Tenant, status *cdbm.NVLinkLogicalPartitionStatus, isMissingOnSite bool) *cdbm.NVLinkLogicalPartition {
 	if status == nil {
 		status = cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady)
 	}
@@ -45,6 +47,7 @@ func testBuildNVLinkLogicalPartition(t *testing.T, dbSession *cdb.Session, name 
 		ID:              uuid.New(),
 		Name:            name,
 		Description:     description,
+		Labels:          labels,
 		Org:             org,
 		SiteID:          site.ID,
 		TenantID:        tenant.ID,
@@ -110,7 +113,7 @@ func TestNVLinkLogicalPartitionHandler_Create(t *testing.T) {
 	al2 := testBuildAllocation(t, dbSession, site3, tn1, "test-allocation-2", tnu1)
 	assert.NotNil(t, al2)
 
-	nvllpObj := model.APINVLinkLogicalPartitionCreateRequest{Name: "test-nvllp-1", Description: cutil.GetPtr("test"), SiteID: site1.ID.String()}
+	nvllpObj := model.APINVLinkLogicalPartitionCreateRequest{Name: "test-nvllp-1", Description: cutil.GetPtr("test"), SiteID: site1.ID.String(), Labels: map[string]string{"workload": "training", "experimental": ""}}
 	okBody, err := json.Marshal(nvllpObj)
 	assert.Nil(t, err)
 
@@ -187,7 +190,7 @@ func TestNVLinkLogicalPartitionHandler_Create(t *testing.T) {
 		fields             fields
 		name               string
 		reqOrgName         string
-		reqBody            string
+		reqBody            []byte
 		reqBodyModel       *model.APINVLinkLogicalPartitionCreateRequest
 		user               *cdbm.User
 		expectedStatus     int
@@ -202,7 +205,7 @@ func TestNVLinkLogicalPartitionHandler_Create(t *testing.T) {
 			},
 			name:           "error when user not found in request context",
 			reqOrgName:     tnOrg2,
-			reqBody:        string(okBody),
+			reqBody:        okBody,
 			reqBodyModel:   &nvllpObj,
 			user:           nil,
 			expectedStatus: http.StatusInternalServerError,
@@ -215,7 +218,7 @@ func TestNVLinkLogicalPartitionHandler_Create(t *testing.T) {
 			},
 			name:           "error when user not found in org",
 			reqOrgName:     "SomeOrg",
-			reqBody:        string(okBody),
+			reqBody:        okBody,
 			reqBodyModel:   &nvllpObj,
 			user:           tnu1,
 			expectedStatus: http.StatusForbidden,
@@ -228,7 +231,7 @@ func TestNVLinkLogicalPartitionHandler_Create(t *testing.T) {
 			},
 			name:           "error when org tenant is not admin",
 			reqOrgName:     tnOrg2,
-			reqBody:        string(okBody),
+			reqBody:        okBody,
 			reqBodyModel:   &nvllpObj,
 			user:           tnu2,
 			expectedStatus: http.StatusForbidden,
@@ -241,7 +244,7 @@ func TestNVLinkLogicalPartitionHandler_Create(t *testing.T) {
 			},
 			name:           "error when request body doesnt bind",
 			reqOrgName:     tnOrg1,
-			reqBody:        "SomeNonJsonBody",
+			reqBody:        []byte("SomeNonJsonBody"),
 			user:           tnu1,
 			expectedStatus: http.StatusBadRequest,
 		},
@@ -253,7 +256,7 @@ func TestNVLinkLogicalPartitionHandler_Create(t *testing.T) {
 			},
 			name:           "error when request doesnt validate",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(errBodyDoesntValidate),
+			reqBody:        errBodyDoesntValidate,
 			user:           tnu1,
 			expectedStatus: http.StatusBadRequest,
 		},
@@ -265,7 +268,7 @@ func TestNVLinkLogicalPartitionHandler_Create(t *testing.T) {
 			},
 			name:           "error when tenant doesnt exist for org",
 			reqOrgName:     tnOrg3,
-			reqBody:        string(okBody),
+			reqBody:        okBody,
 			user:           tnu3,
 			expectedStatus: http.StatusBadRequest,
 		},
@@ -277,7 +280,7 @@ func TestNVLinkLogicalPartitionHandler_Create(t *testing.T) {
 			},
 			name:           "error when site id not specified in request",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(errBodyMissingSite),
+			reqBody:        errBodyMissingSite,
 			user:           tnu1,
 			expectedStatus: http.StatusBadRequest,
 		},
@@ -289,7 +292,7 @@ func TestNVLinkLogicalPartitionHandler_Create(t *testing.T) {
 			},
 			name:           "error when site id is invalid specified in request",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(errBodyInvalidSite),
+			reqBody:        errBodyInvalidSite,
 			user:           tnu1,
 			expectedStatus: http.StatusBadRequest,
 		},
@@ -301,7 +304,7 @@ func TestNVLinkLogicalPartitionHandler_Create(t *testing.T) {
 			},
 			name:               "success case with CreateNVLinkLogicalPartition workflow",
 			reqOrgName:         tnOrg1,
-			reqBody:            string(okBody),
+			reqBody:            okBody,
 			reqBodyModel:       &nvllpObj,
 			user:               tnu1,
 			expectedStatus:     http.StatusCreated,
@@ -315,7 +318,7 @@ func TestNVLinkLogicalPartitionHandler_Create(t *testing.T) {
 			},
 			name:               "timeout case with CreateNVLinkLogicalPartitionV2 workflow",
 			reqOrgName:         tnOrg1,
-			reqBody:            string(okBody2),
+			reqBody:            okBody2,
 			reqBodyModel:       &nvllpObj6,
 			user:               tnu1,
 			expectedStatus:     http.StatusInternalServerError,
@@ -329,7 +332,7 @@ func TestNVLinkLogicalPartitionHandler_Create(t *testing.T) {
 			},
 			name:           "error due to name clash",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(errBodyNameClash),
+			reqBody:        errBodyNameClash,
 			user:           tnu1,
 			expectedStatus: http.StatusConflict,
 		},
@@ -339,7 +342,7 @@ func TestNVLinkLogicalPartitionHandler_Create(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.NotEqual(t, tc.name, "")
 
-			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(tc.reqBody))
+			req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(tc.reqBody))
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 
@@ -367,6 +370,7 @@ func TestNVLinkLogicalPartitionHandler_Create(t *testing.T) {
 				err := json.Unmarshal(rec.Body.Bytes(), rsp)
 				assert.Nil(t, err)
 				// validate response fields
+				assert.EqualValues(t, tc.reqBodyModel.Labels, rsp.Labels)
 				assert.Equal(t, len(rsp.StatusHistory), 2)
 				assert.Equal(t, rsp.Name, tc.reqBodyModel.Name)
 				if tc.reqBodyModel.Description != nil {
@@ -377,6 +381,9 @@ func TestNVLinkLogicalPartitionHandler_Create(t *testing.T) {
 				if len(tsc.Calls) > 0 {
 					req := tsc.Calls[0].Arguments[3].(*corev1.NVLinkLogicalPartitionCreationRequest)
 					assert.Equal(t, req.Config.Metadata.Name, tc.reqBodyModel.Name)
+					var sentLabels cdbm.Labels
+					sentLabels.FromProto(req.Config.Metadata.Labels)
+					assert.EqualValues(t, tc.reqBodyModel.Labels, sentLabels)
 					if tc.reqBodyModel.Description != nil {
 						assert.Equal(t, *tc.reqBodyModel.Description, req.Config.Metadata.Description)
 					}
@@ -440,20 +447,29 @@ func TestNVLinkLogicalPartitionHandler_Update(t *testing.T) {
 	ts3 := testBuildTenantSiteAssociation(t, dbSession, tnOrg1, tn1.ID, site3.ID, tnu1.ID)
 	assert.NotNil(t, ts3)
 
-	nvllp1 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-1", cutil.GetPtr("Test NVLink Logical Partition"), tnOrg1, site1, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusPending), false)
+	nvllp1 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-1", cutil.GetPtr("Test NVLink Logical Partition"), nil, tnOrg1, site1, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusPending), false)
 	assert.NotNil(t, nvllp1)
 
-	nvllp2 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-2", cutil.GetPtr("Test NVLink Logical Partition"), tnOrg1, site2, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusPending), false)
+	nvllp2 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-2", cutil.GetPtr("Test NVLink Logical Partition"), map[string]string{"workload": "training"}, tnOrg1, site2, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusPending), false)
 	assert.NotNil(t, nvllp2)
 
-	nvllp3 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-3", cutil.GetPtr("Test NVLink Logical Partition"), tnOrg2, site1, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusPending), false)
+	nvllp3 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-3", cutil.GetPtr("Test NVLink Logical Partition"), nil, tnOrg2, site1, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusPending), false)
 	assert.NotNil(t, nvllp3)
 
-	nvllp4 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-4", cutil.GetPtr("Test NVLink Logical Partition"), tnOrg1, site3, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusPending), false)
+	nvllp4 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-4", cutil.GetPtr("Test NVLink Logical Partition"), nil, tnOrg1, site3, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusPending), false)
 	assert.NotNil(t, nvllp4)
 
-	nvllp5 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-5", cutil.GetPtr("preserved-for-nico"), tnOrg1, site1, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusPending), false)
+	nvllp5 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-5", cutil.GetPtr("preserved-for-nico"), nil, tnOrg1, site1, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusPending), false)
 	assert.NotNil(t, nvllp5)
+
+	nvllp6 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-6", cutil.GetPtr("Test NVLink Logical Partition"), nil, tnOrg1, site1, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusPending), false)
+	assert.NotNil(t, nvllp6)
+
+	nvllp7 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-7", cutil.GetPtr("Test NVLink Logical Partition"), map[string]string{"workload": "training"}, tnOrg1, site1, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusPending), false)
+	assert.NotNil(t, nvllp7)
+
+	nvllp8 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-8", cutil.GetPtr("Test NVLink Logical Partition"), map[string]string{"owner": "tenant", "workload": "training"}, tnOrg1, site1, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusPending), false)
+	assert.NotNil(t, nvllp8)
 
 	noupdateObj := model.APINVLinkLogicalPartitionUpdateRequest{Name: cutil.GetPtr("test-nvllp-1"), Description: cutil.GetPtr("Test NVLink Logical Partition")}
 	noupdateBody, err := json.Marshal(noupdateObj)
@@ -525,11 +541,12 @@ func TestNVLinkLogicalPartitionHandler_Update(t *testing.T) {
 		fields                          fields
 		name                            string
 		reqOrgName                      string
-		reqBody                         string
+		reqBody                         []byte
 		reqBodyModel                    *model.APINVLinkLogicalPartitionUpdateRequest
 		nvllpID                         string
 		user                            *cdbm.User
 		expectedStatus                  int
+		expectedLabels                  map[string]string
 		expectedName                    bool
 		verifyChildSpanner              bool
 		verifyTemporalCall              bool
@@ -545,7 +562,7 @@ func TestNVLinkLogicalPartitionHandler_Update(t *testing.T) {
 			name:           "error when user not found in request context",
 			nvllpID:        nvllp1.ID.String(),
 			reqOrgName:     tnOrg2,
-			reqBody:        string(okBody),
+			reqBody:        okBody,
 			reqBodyModel:   &nvllpObj,
 			user:           nil,
 			expectedStatus: http.StatusInternalServerError,
@@ -559,7 +576,7 @@ func TestNVLinkLogicalPartitionHandler_Update(t *testing.T) {
 			name:           "error when user not found in org",
 			reqOrgName:     "SomeOrg",
 			nvllpID:        nvllp1.ID.String(),
-			reqBody:        string(okBody),
+			reqBody:        okBody,
 			reqBodyModel:   &nvllpObj,
 			user:           tnu1,
 			expectedStatus: http.StatusForbidden,
@@ -573,7 +590,7 @@ func TestNVLinkLogicalPartitionHandler_Update(t *testing.T) {
 			name:           "error when org tenant is not admin",
 			nvllpID:        nvllp1.ID.String(),
 			reqOrgName:     tnOrg2,
-			reqBody:        string(okBody),
+			reqBody:        okBody,
 			reqBodyModel:   &nvllpObj,
 			user:           tnu2,
 			expectedStatus: http.StatusForbidden,
@@ -587,7 +604,7 @@ func TestNVLinkLogicalPartitionHandler_Update(t *testing.T) {
 			name:           "error when request body doesnt bind",
 			nvllpID:        nvllp1.ID.String(),
 			reqOrgName:     tnOrg1,
-			reqBody:        "SomeNonJsonBody",
+			reqBody:        []byte("SomeNonJsonBody"),
 			user:           tnu1,
 			expectedStatus: http.StatusBadRequest,
 		},
@@ -600,7 +617,7 @@ func TestNVLinkLogicalPartitionHandler_Update(t *testing.T) {
 			name:           "error when request doesnt validate",
 			nvllpID:        nvllp1.ID.String(),
 			reqOrgName:     tnOrg1,
-			reqBody:        string(errBodyDoesntValidate),
+			reqBody:        errBodyDoesntValidate,
 			user:           tnu1,
 			expectedStatus: http.StatusBadRequest,
 		},
@@ -613,7 +630,7 @@ func TestNVLinkLogicalPartitionHandler_Update(t *testing.T) {
 			name:           "error when tenant doesnt exist for org",
 			nvllpID:        nvllp1.ID.String(),
 			reqOrgName:     tnOrg3,
-			reqBody:        string(okBody),
+			reqBody:        okBody,
 			user:           tnu3,
 			expectedStatus: http.StatusBadRequest,
 		},
@@ -626,7 +643,7 @@ func TestNVLinkLogicalPartitionHandler_Update(t *testing.T) {
 			name:           "error due to name clash",
 			nvllpID:        nvllp1.ID.String(),
 			reqOrgName:     tnOrg1,
-			reqBody:        string(errBodyNameClash),
+			reqBody:        errBodyNameClash,
 			user:           tnu1,
 			expectedStatus: http.StatusConflict,
 		},
@@ -639,7 +656,7 @@ func TestNVLinkLogicalPartitionHandler_Update(t *testing.T) {
 			name:               "success case with UpdateNVLinkLogicalPartition workflow when there is no change",
 			nvllpID:            nvllp1.ID.String(),
 			reqOrgName:         tnOrg1,
-			reqBody:            string(noupdateBody),
+			reqBody:            noupdateBody,
 			reqBodyModel:       &noupdateObj,
 			user:               tnu1,
 			expectedStatus:     http.StatusOK,
@@ -655,7 +672,7 @@ func TestNVLinkLogicalPartitionHandler_Update(t *testing.T) {
 			name:               "success case with UpdateNVLinkLogicalPartition workflow",
 			nvllpID:            nvllp1.ID.String(),
 			reqOrgName:         tnOrg1,
-			reqBody:            string(okBody),
+			reqBody:            okBody,
 			reqBodyModel:       &nvllpObj,
 			user:               tnu1,
 			expectedStatus:     http.StatusOK,
@@ -671,7 +688,7 @@ func TestNVLinkLogicalPartitionHandler_Update(t *testing.T) {
 			name:                            "success case description-only update request sends current name to NICo",
 			nvllpID:                         nvllp2.ID.String(),
 			reqOrgName:                      tnOrg1,
-			reqBody:                         string(descOnlyBody),
+			reqBody:                         descOnlyBody,
 			reqBodyModel:                    &descOnlyObj,
 			user:                            tnu1,
 			expectedStatus:                  http.StatusOK,
@@ -689,7 +706,7 @@ func TestNVLinkLogicalPartitionHandler_Update(t *testing.T) {
 			name:                            "success case name-only update request sends DB name and preserved description to NICo",
 			nvllpID:                         nvllp5.ID.String(),
 			reqOrgName:                      tnOrg1,
-			reqBody:                         string(nameOnlyBody),
+			reqBody:                         nameOnlyBody,
 			reqBodyModel:                    &nameOnlyObj,
 			user:                            tnu1,
 			expectedStatus:                  http.StatusOK,
@@ -707,19 +724,72 @@ func TestNVLinkLogicalPartitionHandler_Update(t *testing.T) {
 			name:               "timeout case with UpdateNVLinkLogicalPartition workflow",
 			nvllpID:            nvllp4.ID.String(),
 			reqOrgName:         tnOrg1,
-			reqBody:            string(okBody2),
+			reqBody:            okBody2,
 			reqBodyModel:       &nvllpObj6,
 			user:               tnu1,
 			expectedStatus:     http.StatusInternalServerError,
 			verifyChildSpanner: true,
 		},
+		{
+			fields:                   fields{dbSession: dbSession, tc: tsc, cfg: cfg},
+			name:                     "success with labels-only update",
+			nvllpID:                  nvllp6.ID.String(),
+			reqOrgName:               tnOrg1,
+			reqBody:                  []byte(`{"labels":{"workload":"training"}}`),
+			reqBodyModel:             &model.APINVLinkLogicalPartitionUpdateRequest{Labels: map[string]string{"workload": "training"}},
+			user:                     tnu1,
+			expectedStatus:           http.StatusOK,
+			expectedLabels:           map[string]string{"workload": "training"},
+			expectedNICoMetadataName: nvllp6.Name,
+			verifyTemporalCall:       true,
+		},
+		{
+			fields:                   fields{dbSession: dbSession, tc: tsc, cfg: cfg},
+			name:                     "success preserves omitted labels",
+			nvllpID:                  nvllp2.ID.String(),
+			reqOrgName:               tnOrg1,
+			reqBody:                  []byte(`{"description":"changed"}`),
+			reqBodyModel:             &model.APINVLinkLogicalPartitionUpdateRequest{Description: cutil.GetPtr("changed")},
+			user:                     tnu1,
+			expectedStatus:           http.StatusOK,
+			expectedLabels:           map[string]string{"workload": "training"},
+			expectedNICoMetadataName: nvllp2.Name,
+			verifyTemporalCall:       true,
+		},
+		{
+			fields:                   fields{dbSession: dbSession, tc: tsc, cfg: cfg},
+			name:                     "success replaces labels",
+			nvllpID:                  nvllp7.ID.String(),
+			reqOrgName:               tnOrg1,
+			reqBody:                  []byte(`{"labels":{"owner":"tenant"}}`),
+			reqBodyModel:             &model.APINVLinkLogicalPartitionUpdateRequest{Labels: map[string]string{"owner": "tenant"}},
+			user:                     tnu1,
+			expectedStatus:           http.StatusOK,
+			expectedLabels:           map[string]string{"owner": "tenant"},
+			expectedNICoMetadataName: nvllp7.Name,
+			verifyTemporalCall:       true,
+		},
+		{
+			fields:                   fields{dbSession: dbSession, tc: tsc, cfg: cfg},
+			name:                     "success clears labels",
+			nvllpID:                  nvllp8.ID.String(),
+			reqOrgName:               tnOrg1,
+			reqBody:                  []byte(`{"labels":{}}`),
+			reqBodyModel:             &model.APINVLinkLogicalPartitionUpdateRequest{Labels: map[string]string{}},
+			user:                     tnu1,
+			expectedStatus:           http.StatusOK,
+			expectedLabels:           map[string]string{},
+			expectedNICoMetadataName: nvllp8.Name,
+			verifyTemporalCall:       true,
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			callsBefore := len(tsc.Calls)
 			// Setup echo server/context
 			e := echo.New()
-			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(tc.reqBody))
+			req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(tc.reqBody))
 
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
@@ -748,6 +818,15 @@ func TestNVLinkLogicalPartitionHandler_Update(t *testing.T) {
 				rsp := &model.APINVLinkLogicalPartition{}
 				err := json.Unmarshal(rec.Body.Bytes(), rsp)
 				assert.Nil(t, err)
+				if tc.expectedLabels != nil {
+					assert.EqualValues(t, tc.expectedLabels, rsp.Labels)
+					assert.Equal(t, tc.expectedNICoMetadataName, rsp.Name)
+
+					// The response is built from the updated row, so read the row back separately.
+					stored, getErr := cdbm.NewNVLinkLogicalPartitionDAO(dbSession).GetByID(ctx, nil, uuid.MustParse(tc.nvllpID), nil)
+					require.NoError(t, getErr)
+					assert.EqualValues(t, tc.expectedLabels, stored.Labels)
+				}
 				if tc.reqBodyModel.Name != nil {
 					assert.Equal(t, *tc.reqBodyModel.Name, rsp.Name)
 				}
@@ -756,8 +835,7 @@ func TestNVLinkLogicalPartitionHandler_Update(t *testing.T) {
 				}
 
 				var updateReq *corev1.NVLinkLogicalPartitionUpdateRequest
-				for i := len(tsc.Calls) - 1; i >= 0; i-- {
-					call := tsc.Calls[i]
+				for _, call := range tsc.Calls[callsBefore:] {
 					if call.Method == "ExecuteWorkflow" && len(call.Arguments) > 3 {
 						if wfName, ok := call.Arguments[2].(string); ok && wfName == "UpdateNVLinkLogicalPartition" {
 							updateReq, _ = call.Arguments[3].(*corev1.NVLinkLogicalPartitionUpdateRequest)
@@ -771,6 +849,13 @@ func TestNVLinkLogicalPartitionHandler_Update(t *testing.T) {
 				} else {
 					require.Nil(t, updateReq, "UpdateNVLinkLogicalPartition workflow should not have been called")
 					return
+				}
+
+				if tc.expectedLabels != nil {
+					var labels cdbm.Labels
+					labels.FromProto(updateReq.Config.Metadata.Labels)
+					assert.True(t, maps.Equal(tc.expectedLabels, labels))
+					assert.Equal(t, tc.expectedNICoMetadataName, updateReq.Config.Metadata.Name)
 				}
 
 				if tc.reqBodyModel.Description != nil || tc.reqBodyModel.Name != nil {
@@ -882,11 +967,16 @@ func TestNVLinkLogicalPartitionHandler_GetAll(t *testing.T) {
 	nvllps := []cdbm.NVLinkLogicalPartition{}
 
 	for i := 0; i < totalCount; i++ {
+		var labels map[string]string
+		if i == 0 {
+			labels = map[string]string{"workload": "training"}
+		}
 		nvllp, err := nvllpDAO.Create(
 			ctx,
 			nil,
 			cdbm.NVLinkLogicalPartitionCreateInput{
 				Name:        fmt.Sprintf("test-nvllp-%02d", i),
+				Labels:      labels,
 				Description: cutil.GetPtr("test"),
 				TenantOrg:   tnOrg1,
 				SiteID:      site1.ID,
@@ -906,13 +996,13 @@ func TestNVLinkLogicalPartitionHandler_GetAll(t *testing.T) {
 
 	//Site 2
 
-	nvllp1 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-1-site2", cutil.GetPtr("Test NVLink Logical Partition"), tnOrg4, site2, tn2, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
+	nvllp1 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-1-site2", cutil.GetPtr("Test NVLink Logical Partition"), nil, tnOrg4, site2, tn2, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
 	assert.NotNil(t, nvllp1)
 
 	common.TestBuildStatusDetail(t, dbSession, nvllp1.ID.String(), string(cdbm.NVLinkLogicalPartitionStatusPending), cutil.GetPtr("request received, pending processing"))
 	common.TestBuildStatusDetail(t, dbSession, nvllp1.ID.String(), string(cdbm.NVLinkLogicalPartitionStatusReady), cutil.GetPtr("NVLinkLogical Partition is now ready for use"))
 
-	nvllp2 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-2-site2", cutil.GetPtr("Test NVLink Logical Partition"), tnOrg4, site2, tn2, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
+	nvllp2 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-2-site2", cutil.GetPtr("Test NVLink Logical Partition"), nil, tnOrg4, site2, tn2, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
 	assert.NotNil(t, nvllp2)
 
 	common.TestBuildStatusDetail(t, dbSession, nvllp2.ID.String(), string(cdbm.NVLinkLogicalPartitionStatusPending), cutil.GetPtr("request received, pending processing"))
@@ -1055,7 +1145,7 @@ func TestNVLinkLogicalPartitionHandler_GetAll(t *testing.T) {
 			reqOrgName:             tnOrg1,
 			user:                   tnu1,
 			querySiteID:            cutil.GetPtr(site1.ID.String()),
-			queryIncludeRelations1: cutil.GetPtr(cdbm.SiteRelationName),
+			queryIncludeRelations3: cutil.GetPtr(cdbm.SiteRelationName),
 			expectedErr:            false,
 			expectedStatus:         http.StatusOK,
 			expectedCnt:            paginator.DefaultLimit,
@@ -1082,7 +1172,7 @@ func TestNVLinkLogicalPartitionHandler_GetAll(t *testing.T) {
 			expectedErr:        false,
 			expectedStatus:     http.StatusOK,
 			expectedCnt:        10,
-			expectedTotal:      cutil.GetPtr(totalCount / 2),
+			expectedTotal:      &totalCount,
 			expectedFirstEntry: &nvllps[29],
 		},
 		{
@@ -1152,6 +1242,17 @@ func TestNVLinkLogicalPartitionHandler_GetAll(t *testing.T) {
 			expectedCnt:    0,
 			expectedTotal:  cutil.GetPtr(0),
 		},
+		{
+			name:               "success when searching by label key",
+			reqOrgName:         tnOrg1,
+			user:               tnu1,
+			querySiteID:        cutil.GetPtr(site1.ID.String()),
+			querySearch:        cutil.GetPtr("workload"),
+			expectedStatus:     http.StatusOK,
+			expectedCnt:        1,
+			expectedTotal:      cutil.GetPtr(1),
+			expectedFirstEntry: &nvllps[0],
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1170,10 +1271,10 @@ func TestNVLinkLogicalPartitionHandler_GetAll(t *testing.T) {
 				q.Add("status", *tc.queryStatus)
 			}
 			if tc.queryIncludeVpcs != nil {
-				q.Add("includeVpcs", fmt.Sprintf("%v", *tc.queryIncludeVpcs))
+				q.Add("includeVpcs", strconv.FormatBool(*tc.queryIncludeVpcs))
 			}
 			if tc.queryIncludeInterfaces != nil {
-				q.Add("includeInterfaces", fmt.Sprintf("%v", *tc.queryIncludeInterfaces))
+				q.Add("includeInterfaces", strconv.FormatBool(*tc.queryIncludeInterfaces))
 			}
 			if tc.queryIncludeRelations1 != nil {
 				q.Add("includeRelation", *tc.queryIncludeRelations1)
@@ -1181,14 +1282,14 @@ func TestNVLinkLogicalPartitionHandler_GetAll(t *testing.T) {
 			if tc.queryIncludeRelations2 != nil {
 				q.Add("includeRelation", *tc.queryIncludeRelations2)
 			}
-			if tc.queryIncludeRelations2 != nil {
+			if tc.queryIncludeRelations3 != nil {
 				q.Add("includeRelation", *tc.queryIncludeRelations3)
 			}
 			if tc.pageNumber != nil {
-				q.Set("pageNumber", fmt.Sprintf("%v", *tc.pageNumber))
+				q.Set("pageNumber", strconv.Itoa(*tc.pageNumber))
 			}
 			if tc.pageSize != nil {
-				q.Set("pageSize", fmt.Sprintf("%v", *tc.pageSize))
+				q.Set("pageSize", strconv.Itoa(*tc.pageSize))
 			}
 			if tc.orderBy != nil {
 				q.Set("orderBy", *tc.orderBy)
@@ -1230,6 +1331,32 @@ func TestNVLinkLogicalPartitionHandler_GetAll(t *testing.T) {
 				err := json.Unmarshal(rec.Body.Bytes(), &rsp)
 				assert.Nil(t, err)
 				assert.Equal(t, tc.expectedCnt, len(rsp))
+				header := rec.Header().Get(pagination.ResponseHeaderName)
+				require.NotEmpty(t, header)
+				page := &pagination.PageResponse{}
+				require.NoError(t, json.Unmarshal([]byte(header), page))
+				expectedPageNumber, expectedPageSize := 1, paginator.DefaultLimit
+				if tc.pageNumber != nil {
+					expectedPageNumber = *tc.pageNumber
+				}
+				if tc.pageSize != nil {
+					expectedPageSize = *tc.pageSize
+				}
+				assert.Equal(t, expectedPageNumber, page.PageNumber)
+				assert.Equal(t, expectedPageSize, page.PageSize)
+				assert.Equal(t, tc.orderBy, page.OrderBy)
+				if tc.expectedTotal != nil {
+					assert.Equal(t, *tc.expectedTotal, page.Total)
+				} else if tc.expectedCnt == 0 {
+					assert.Zero(t, page.Total)
+				}
+				if tc.expectedFirstEntry != nil {
+					require.NotEmpty(t, rsp)
+					assert.Equal(t, tc.expectedFirstEntry.ID.String(), rsp[0].ID)
+					assert.Equal(t, tc.expectedFirstEntry.Name, rsp[0].Name)
+					assert.EqualValues(t, tc.expectedFirstEntry.Labels, rsp[0].Labels)
+				}
+
 				for i := 0; i < tc.expectedCnt; i++ {
 					assert.Equal(t, tn1.ID.String(), rsp[i].TenantID)
 				}
@@ -1239,6 +1366,7 @@ func TestNVLinkLogicalPartitionHandler_GetAll(t *testing.T) {
 						assert.Equal(t, *tc.expectedTenantOrg, rsp[0].Tenant.Org)
 					}
 					if tc.expectedSite != nil {
+						require.NotNil(t, rsp[0].Site)
 						assert.Equal(t, tc.expectedSite.Name, rsp[0].Site.Name)
 					}
 				} else {
@@ -1343,10 +1471,10 @@ func TestNVLinkLogicalPartitionHandler_GetByID(t *testing.T) {
 	os1 := testInstanceBuildOperatingSystem(t, dbSession, "test-operating-system-1", tn1, cdbm.OperatingSystemTypeImage, false, nil, false, cdbm.OperatingSystemStatusReady, tnu1)
 	assert.NotNil(t, os1)
 
-	nvllp1 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-1", cutil.GetPtr("Test NVLink Logical Partition"), tnOrg1, site1, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
+	nvllp1 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-1", cutil.GetPtr("Test NVLink Logical Partition"), nil, tnOrg1, site1, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
 	assert.NotNil(t, nvllp1)
 
-	nvllp2 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-2", cutil.GetPtr("Test NVLink Logical Partition"), tnOrg2, site2, tn2, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
+	nvllp2 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-2", cutil.GetPtr("Test NVLink Logical Partition"), nil, tnOrg2, site2, tn2, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
 	assert.NotNil(t, nvllp2)
 
 	vpc1 := testInstanceBuildVPC(t, dbSession, "test-vpc-1", ip1, tn1, site1, cutil.GetPtr(uuid.New()), nil, cutil.GetPtr(cdbm.VpcEthernetVirtualizer), cutil.GetPtr(nvllp1.ID), cdbm.VpcStatusReady, tnu1)
@@ -1632,10 +1760,10 @@ func TestNVLinkLogicalPartitionHandler_Delete(t *testing.T) {
 	ts4 := testBuildTenantSiteAssociation(t, dbSession, tnOrg4, tn4.ID, site2.ID, tnu4.ID)
 	assert.NotNil(t, ts4)
 
-	nvllp1 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-1", cutil.GetPtr("Test NVLink Logical Partition"), tnOrg1, site1, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
+	nvllp1 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-1", cutil.GetPtr("Test NVLink Logical Partition"), nil, tnOrg1, site1, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
 	assert.NotNil(t, nvllp1)
 
-	nvllp4 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-4", cutil.GetPtr("Test NVLink Logical Partition"), tnOrg4, site2, tn4, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
+	nvllp4 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-4", cutil.GetPtr("Test NVLink Logical Partition"), nil, tnOrg4, site2, tn4, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
 	assert.NotNil(t, nvllp4)
 
 	ipuNvDel := testFabricBuildUser(t, dbSession, uuid.NewString(), []string{ipOrg1}, []string{authz.ProviderAdminRole})
@@ -1870,7 +1998,7 @@ func TestNVLinkLogicalPartitionHandler_Delete(t *testing.T) {
 
 			var before *cdbm.NVLinkLogicalPartition
 			if tc.remoteErrorType != "" {
-				before = testBuildNVLinkLogicalPartition(t, dbSession, uuid.NewString(), nil, tnOrg3, site2, tn3, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
+				before = testBuildNVLinkLogicalPartition(t, dbSession, uuid.NewString(), nil, nil, tnOrg3, site2, tn3, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
 				tc.nvllpID = before.ID.String()
 				remoteClient := &tmocks.Client{}
 				remoteRun := &tmocks.WorkflowRun{}

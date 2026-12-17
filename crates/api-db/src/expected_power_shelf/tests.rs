@@ -21,6 +21,7 @@ use sqlx::Connection;
 
 use super::*;
 use crate as db;
+use crate::TransactionVending as _;
 
 #[crate::sqlx_test]
 async fn expected_power_shelf_queries_survive_added_columns(
@@ -31,7 +32,7 @@ async fn expected_power_shelf_queries_survive_added_columns(
     assert!(api_connection.cached_statements_size() > 0);
 
     // Keep the API's prepared statements while another connection applies DDL.
-    let mut migration = pool.begin().await?;
+    let mut migration = pool.txn_begin().await?;
     sqlx::raw_sql(
         "SET LOCAL lock_timeout = '5s';
          ALTER TABLE expected_power_shelves ADD COLUMN test_added_column text;",
@@ -47,7 +48,7 @@ async fn expected_power_shelf_queries_survive_added_columns(
 async fn exercise_expected_power_shelf_queries(
     connection: &mut PgConnection,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut txn = connection.begin().await?;
+    let mut txn = crate::Transaction::begin_inner(&mut *connection).await?;
     let id = Uuid::new_v4();
     let rack_id = RackId::new("projection-rack");
     let expected = ExpectedPowerShelf {
@@ -147,7 +148,7 @@ async fn create_expected_power_shelves(
 #[crate::sqlx_test]
 async fn test_lookup_by_mac(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
     let mut txn = pool
-        .begin()
+        .txn_begin()
         .await
         .expect("unable to create transaction on database pool");
     let shelves = create_expected_power_shelves(&mut txn).await;
@@ -179,7 +180,7 @@ async fn test_lookup_by_mac(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error
 async fn expected_power_shelf_lookup_rejects_non_host_prefix(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     let shelf = create(
         &mut txn,
         ExpectedPowerShelf {
@@ -228,7 +229,7 @@ async fn expected_power_shelf_lookup_rejects_non_host_prefix(
 async fn test_create_preserves_bmc_ip_addresses(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     let shelves = create_expected_power_shelves(&mut txn).await;
 
     // Shelves at indices 3 and 4 are created with IP addresses
@@ -248,7 +249,7 @@ async fn test_create_preserves_bmc_ip_addresses(
 #[crate::sqlx_test]
 async fn test_duplicate_fail_create(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
     let mut txn = pool
-        .begin()
+        .txn_begin()
         .await
         .expect("unable to create transaction on database pool");
     let shelves = create_expected_power_shelves(&mut txn).await;
@@ -280,9 +281,42 @@ async fn test_duplicate_fail_create(pool: sqlx::PgPool) -> Result<(), Box<dyn st
 }
 
 #[crate::sqlx_test]
+async fn update_reports_the_missing_id_when_the_mac_exists(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut txn = pool.txn_begin().await?;
+    let mac = expected_power_shelf_bmc_mac_address(1);
+    let mut shelf = create(
+        &mut txn,
+        ExpectedPowerShelf {
+            bmc_mac_address: mac,
+            serial_number: "original".into(),
+            ..Default::default()
+        },
+    )
+    .await?;
+
+    let missing_id = Uuid::new_v4();
+    shelf.expected_power_shelf_id = Some(missing_id);
+    shelf.serial_number = "replacement".into();
+    let error = update(&mut txn, &shelf)
+        .await
+        .expect_err("the supplied UUID does not exist");
+    assert!(
+        matches!(&error, DatabaseError::NotFoundError { kind: "expected_power_shelf", id } if id == &missing_id.to_string()),
+        "expected a missing power shelf for {missing_id}, got {error}"
+    );
+    let stored = find_by_bmc_mac_address(&mut txn, mac)
+        .await?
+        .expect("the shelf with the supplied MAC still exists");
+    assert_eq!(stored.serial_number, "original");
+    Ok(())
+}
+
+#[crate::sqlx_test]
 async fn test_update_bmc_credentials(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
     let mut txn = pool
-        .begin()
+        .txn_begin()
         .await
         .expect("unable to create transaction on database pool");
     let shelves = create_expected_power_shelves(&mut txn).await;
@@ -292,6 +326,8 @@ async fn test_update_bmc_credentials(pool: sqlx::PgPool) -> Result<(), Box<dyn s
     assert_eq!(power_shelf.bmc_username, "ADMIN");
     assert_eq!(power_shelf.bmc_password, "Pwd2023x0x0x0x0x7");
 
+    // Supply the second shelf's MAC so only the UUID identifies the first shelf.
+    power_shelf.bmc_mac_address = shelves[1].bmc_mac_address;
     power_shelf.bmc_username = "ADMIN2".to_string();
     power_shelf.bmc_password = "wysiwyg".to_string();
     db::expected_power_shelf::update(&mut txn, &power_shelf)
@@ -301,7 +337,7 @@ async fn test_update_bmc_credentials(pool: sqlx::PgPool) -> Result<(), Box<dyn s
     txn.commit().await.expect("Failed to commit transaction");
 
     let mut txn = pool
-        .begin()
+        .txn_begin()
         .await
         .expect("unable to create transaction on database pool");
 
@@ -314,12 +350,18 @@ async fn test_update_bmc_credentials(pool: sqlx::PgPool) -> Result<(), Box<dyn s
     assert_eq!(power_shelf.bmc_username, "ADMIN2");
     assert_eq!(power_shelf.bmc_password, "wysiwyg");
 
+    let other = find_by_bmc_mac_address(&mut txn, shelves[1].bmc_mac_address)
+        .await?
+        .expect("the shelf with the supplied MAC still exists");
+    assert_eq!(other.bmc_username, shelves[1].bmc_username);
+    assert_eq!(other.bmc_password, shelves[1].bmc_password);
+
     Ok(())
 }
 
 #[crate::sqlx_test]
 async fn test_delete(pool: sqlx::PgPool) -> () {
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     let shelves = create_expected_power_shelves(&mut txn).await;
     let mac = shelves[0].bmc_mac_address;
     txn.commit().await.expect("Failed to commit transaction");
@@ -345,7 +387,7 @@ async fn test_find_rms_identities_by_bmc_macs(
 
     use model::rack::RackConfig;
 
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
 
     let bmc_expected_only = "02:00:00:00:0e:01";
     let bmc_live_rack = "02:00:00:00:0e:02";
@@ -359,9 +401,9 @@ async fn test_find_rms_identities_by_bmc_macs(
     // Both racks are declared in expected_racks; only rack_live also has a
     // live racks row (with a different profile) to prove COALESCE precedence.
     sqlx::query("INSERT INTO expected_racks (rack_id, rack_profile_id) VALUES ($1, $2), ($3, $4)")
-        .bind(rack_expected.to_string())
-        .bind(profile_expected.to_string())
-        .bind(rack_live.to_string())
+        .bind(rack_expected.as_str())
+        .bind(profile_expected.as_str())
+        .bind(rack_live.as_str())
         .bind("NVL72-EXPECTED-IGNORED")
         .execute(txn.as_mut())
         .await?;
@@ -383,9 +425,9 @@ async fn test_find_rms_identities_by_bmc_macs(
                 ('PS-NORACK', $5::macaddr, 'admin', 'pw', NULL)",
     )
     .bind(bmc_expected_only)
-    .bind(rack_expected.to_string())
+    .bind(rack_expected.as_str())
     .bind(bmc_live_rack)
-    .bind(rack_live.to_string())
+    .bind(rack_live.as_str())
     .bind(bmc_no_rack)
     .execute(txn.as_mut())
     .await?;

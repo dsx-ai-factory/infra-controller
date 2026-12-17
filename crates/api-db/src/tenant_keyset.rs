@@ -14,7 +14,9 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-use model::tenant::{TenantKeyset, TenantKeysetId, TenantKeysetIdentifier, UpdateTenantKeyset};
+use model::tenant::{
+    TenantKeyset, TenantKeysetId, TenantKeysetIdentifier, TenantOrganizationId, UpdateTenantKeyset,
+};
 use sqlx::PgConnection;
 
 use crate::db_read::DbReader;
@@ -28,10 +30,10 @@ pub async fn create(
         RETURNING organization_id, keyset_id, content, version";
 
     sqlx::query_as(query)
-        .bind(value.keyset_identifier.organization_id.to_string())
+        .bind(&value.keyset_identifier.organization_id)
         .bind(&value.keyset_identifier.keyset_id)
         .bind(sqlx::types::Json(&value.keyset_content))
-        .bind(value.version.to_string())
+        .bind(&value.version)
         .fetch_one(txn)
         .await
         .map_err(|error| match error {
@@ -77,8 +79,7 @@ pub async fn find_by_ids(
          FROM tenant_keysets WHERE (organization_id, keyset_id) IN ",
     );
     builder.push_tuples(ids.iter(), |mut b, id| {
-        b.push_bind(id.organization_id.to_string())
-            .push_bind(&id.keyset_id);
+        b.push_bind(&id.organization_id).push_bind(&id.keyset_id);
     });
     // execute
     let query = builder.build_query_as();
@@ -96,11 +97,20 @@ pub async fn find_by_ids(
     Ok(keysets)
 }
 
+/// `find` returns keysets selected by organization and keyset ID.
+///
+/// With an organization, `keyset_filter` selects all, one, or the listed
+/// keysets; an empty list returns no rows. Without an organization, this
+/// returns every tenant's keysets and ignores `keyset_filter`.
+///
+/// Results have no guaranteed order. When `include_key_data` is false,
+/// their `public_keys` vectors are empty. Database and decoding failures
+/// return an error.
 pub async fn find(
-    organization_id: Option<String>,
+    organization_id: Option<&TenantOrganizationId>,
     keyset_filter: ObjectFilter<'_, String>,
     include_key_data: bool,
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
 ) -> Result<Vec<TenantKeyset>, DatabaseError> {
     let mut result = if let Some(organization_id) = organization_id {
         match keyset_filter {
@@ -108,8 +118,8 @@ pub async fn find(
                 "SELECT organization_id, keyset_id, content, version
                      FROM tenant_keysets WHERE organization_id = $1",
             )
-            .bind(organization_id.to_string())
-            .fetch_all(txn)
+            .bind(organization_id)
+            .fetch_all(conn)
             .await
             .map_err(|e| DatabaseError::new("keyset All", e)),
 
@@ -117,9 +127,9 @@ pub async fn find(
                 let query = "SELECT organization_id, keyset_id, content, version
                     FROM tenant_keysets WHERE organization_id = $1 AND keyset_id = $2";
                 sqlx::query_as(query)
-                    .bind(organization_id.to_string())
+                    .bind(organization_id)
                     .bind(keyset_id)
-                    .fetch_all(txn)
+                    .fetch_all(conn)
                     .await
                     .map_err(|e| DatabaseError::query(query, e))
             }
@@ -128,9 +138,9 @@ pub async fn find(
                 let query = "SELECT organization_id, keyset_id, content, version
                     FROM tenant_keysets WHERE organization_id = $1 AND keyset_id = ANY($2)";
                 sqlx::query_as(query)
-                    .bind(organization_id.to_string())
+                    .bind(organization_id)
                     .bind(keyset_ids)
-                    .fetch_all(txn)
+                    .fetch_all(conn)
                     .await
                     .map_err(|e| DatabaseError::query(query, e))
             }
@@ -138,7 +148,7 @@ pub async fn find(
     } else {
         let query = "SELECT organization_id, keyset_id, content, version FROM tenant_keysets";
         sqlx::query_as::<_, TenantKeyset>(query)
-            .fetch_all(txn)
+            .fetch_all(conn)
             .await
             .map_err(|e| DatabaseError::query(query, e))
     }?;
@@ -181,10 +191,10 @@ pub async fn update(
 ) -> Result<(), DatabaseError> {
     // Validate if sent version is same.
     let current_keyset = find(
-        Some(value.keyset_identifier.organization_id.to_string()),
-        ObjectFilter::One(value.keyset_identifier.keyset_id.clone()),
+        Some(&value.keyset_identifier.organization_id),
+        ObjectFilter::List(std::slice::from_ref(&value.keyset_identifier.keyset_id)),
         false,
-        txn,
+        &mut *txn,
     )
     .await?;
 
@@ -197,24 +207,24 @@ pub async fn update(
 
     let expected_version = value
         .if_version_match
-        .clone()
-        .unwrap_or(current_keyset[0].version.to_string());
+        .as_deref()
+        .unwrap_or(current_keyset[0].version.as_str());
 
     let query = "UPDATE tenant_keysets SET content=$1, version=$2 WHERE organization_id=$3 AND keyset_id=$4 AND version=$5
         RETURNING organization_id, keyset_id, content, version";
     match sqlx::query_as::<_, TenantKeyset>(query)
         .bind(sqlx::types::Json(&value.keyset_content))
-        .bind(value.version.to_string())
-        .bind(value.keyset_identifier.organization_id.to_string())
+        .bind(&value.version)
+        .bind(&value.keyset_identifier.organization_id)
         .bind(&value.keyset_identifier.keyset_id)
-        .bind(&expected_version)
+        .bind(expected_version)
         .fetch_one(txn)
         .await
     {
         Ok(_) => Ok(()),
         Err(sqlx::Error::RowNotFound) => Err(DatabaseError::ConcurrentModificationError(
             "keyset",
-            expected_version,
+            expected_version.to_owned(),
         )),
         Err(e) => Err(DatabaseError::query(query, e)),
     }
@@ -226,6 +236,7 @@ mod tests {
     use sqlx::Connection;
 
     use super::*;
+    use crate::TransactionVending as _;
 
     #[crate::sqlx_test]
     async fn tenant_keyset_queries_survive_added_columns(
@@ -237,7 +248,7 @@ mod tests {
 
         // Keep the API connection and its prepared statements while another
         // connection applies the schema change, just as a migration would.
-        let mut migration = pool.begin().await?;
+        let mut migration = pool.txn_begin().await?;
         sqlx::raw_sql(
             "SET LOCAL lock_timeout = '5s';
              ALTER TABLE tenant_keysets ADD COLUMN test_added_column text;",
@@ -253,7 +264,7 @@ mod tests {
     async fn exercise_tenant_keyset_queries(
         connection: &mut PgConnection,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = connection.begin().await?;
+        let mut txn = crate::Transaction::begin_inner(&mut *connection).await?;
         let mut expected = TenantKeyset {
             keyset_identifier: TenantKeysetIdentifier {
                 organization_id: "projection-tenant".parse()?,
@@ -299,7 +310,7 @@ mod tests {
             (
                 "find all for tenant",
                 find(
-                    Some("projection-tenant".to_string()),
+                    Some(&expected.keyset_identifier.organization_id),
                     ObjectFilter::All,
                     true,
                     &mut txn,
@@ -309,7 +320,7 @@ mod tests {
             (
                 "find one for tenant",
                 find(
-                    Some("projection-tenant".to_string()),
+                    Some(&expected.keyset_identifier.organization_id),
                     ObjectFilter::One(expected.keyset_identifier.keyset_id.clone()),
                     true,
                     &mut txn,
@@ -319,8 +330,8 @@ mod tests {
             (
                 "find list for tenant",
                 find(
-                    Some("projection-tenant".to_string()),
-                    ObjectFilter::List(&[expected.keyset_identifier.keyset_id.clone()]),
+                    Some(&expected.keyset_identifier.organization_id),
+                    ObjectFilter::List(std::slice::from_ref(&expected.keyset_identifier.keyset_id)),
                     true,
                     &mut txn,
                 )

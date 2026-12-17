@@ -15,7 +15,6 @@ import (
 	"github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/util"
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
-	"github.com/rs/zerolog/log"
 	tClient "go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
 	"google.golang.org/grpc/codes"
@@ -105,11 +104,11 @@ func (pii *pagedInventoryInput) buildPage() *corev1.InventoryPage {
 	}
 }
 
-// CollectAndPublishInventory fetches the inventory from Core a site page at a time and publishes
-// each page onwards to Cloud, so only one site page is held in memory. Both page sizes adapt: the
-// Core fetch shrinks when a response outgrows the gRPC receive limit, and a published page shrinks
-// until it fits Temporal's blob limit. A failure before any page goes out is reported to Cloud as
-// a FAILED status page.
+// CollectAndPublishInventory fetches inventory from Core in site pages and buffers items into
+// Cloud pages. Core requests shrink after ResourceExhausted or when a rejected batch exceeds
+// Core's advertised ID limit. Pages with Core enrichment also honor that learned limit.
+// Cloud pages shrink to the publish budget when they can be split. Once connected, it attempts
+// to report collection failures before publication as FAILED pages through the resource's publisher.
 func (impl *manageInventoryImpl[K, R, P]) CollectAndPublishInventory(ctx context.Context, logger *zerolog.Logger) error {
 	// get Core gRPC client
 	grpcClient := impl.config.CoreGrpcAtomicClient.GetClient()
@@ -125,7 +124,7 @@ func (impl *manageInventoryImpl[K, R, P]) CollectAndPublishInventory(ctx context
 		// The fallback reports its own failures, so returning here keeps a failed fallback from
 		// publishing a second FAILED page under the same workflow ID.
 		if status.Code(err) == codes.Unimplemented && impl.internalFindFallback != nil {
-			log.Info().Msg("Using fallback API to get inventory")
+			logger.Debug().Msg("Using fallback API to get inventory")
 			return impl.collectAndPublishFallback(ctx, logger, grpcClient)
 		}
 		logger.Warn().Err(err).Msg("Failed to retrieve IDs using Core gRPC API")
@@ -144,9 +143,8 @@ func (impl *manageInventoryImpl[K, R, P]) CollectAndPublishInventory(ctx context
 		return nil
 	}
 
-	// Fetch the inventory a site page at a time and publish each site page onwards to Cloud, so
-	// only one site page is held in memory at a time. The cursor advances by however many IDs the
-	// fetch consumed, which shrinks when the site page ladder steps down.
+	// Fetch one site page at a time, retaining the tail needed to fill a Cloud page. The cursor
+	// advances only by IDs consumed by a successful fetch, including after a size reduction.
 	remainingIDs := allIDs
 	for len(remainingIDs) > 0 {
 		siteItems, consumed, err := collector.fetchSitePage(ctx, logger, remainingIDs)
@@ -269,7 +267,7 @@ func (impl *manageInventoryImpl[K, R, P]) newCollector(grpcClient *cClient.CoreG
 		impl:          impl,
 		grpcClient:    grpcClient,
 		workflowName:  fmt.Sprintf("Update%sInventory", impl.itemType),
-		workflowID:    fmt.Sprintf("update-%s-inventory-%s", strings.ToLower(impl.itemType), impl.config.SiteID.String()),
+		workflowID:    fmt.Sprintf("update-%s-inventory-%s", strings.ToLower(impl.itemType), impl.config.SiteID),
 		dataConverter: util.NewTemporalDataConverter(),
 		// Both loops advance by the page size, so a caller that left either unset would spin
 		// forever on empty pages instead of failing.
@@ -278,9 +276,10 @@ func (impl *manageInventoryImpl[K, R, P]) newCollector(grpcClient *cClient.CoreG
 	}
 }
 
-// fetchSitePage retrieves one page of items from Core and reports how many IDs it consumed. A
-// response larger than the client receive limit comes back as ResourceExhausted, so the page
-// size steps down and the same IDs are requested again.
+// fetchSitePage retrieves one page of items from Core and reports how many IDs it consumed.
+// ResourceExhausted retains the response-size fallback. After InvalidArgument, a Version call
+// asks for Core's configured ID limit. A positive limit below the rejected batch permits a retry.
+// Either reduction retries from the same cursor and applies to later pages.
 func (col *inventoryCollector[K, R, P]) fetchSitePage(ctx context.Context, logger *zerolog.Logger, ids []K) ([]R, int, error) {
 	for {
 		pageIDs := ids[:min(col.sitePageSize, len(ids))]
@@ -289,12 +288,40 @@ func (col *inventoryCollector[K, R, P]) fetchSitePage(ctx context.Context, logge
 			col.sitePagesFetched++
 			return items, len(pageIDs), nil
 		}
-		if status.Code(err) != codes.ResourceExhausted || len(pageIDs) <= minSitePageSize {
+		// One ID cannot shrink further, so no config lookup can enable another retry.
+		if len(pageIDs) <= minSitePageSize {
 			return nil, 0, err
 		}
-		col.sitePageSize = max(minSitePageSize, len(pageIDs)-sitePageSizeStep)
-		logger.Warn().Err(err).Int("Site Page Size", col.sitePageSize).
-			Msg("Core response exceeded the gRPC receive limit, retrying with a smaller site page")
+		switch status.Code(err) {
+		case codes.ResourceExhausted:
+			col.sitePageSize = max(minSitePageSize, len(pageIDs)-sitePageSizeStep)
+			logger.Warn().Err(err).Int("Site Page Size", col.sitePageSize).
+				Msg("Core fetch returned ResourceExhausted, retrying with a smaller site page")
+		case codes.InvalidArgument:
+			buildInfo, versionErr := col.grpcClient.GrpcServiceClient().Version(ctx, &corev1.VersionRequest{DisplayConfig: true})
+			if versionErr != nil {
+				logger.Warn().Err(versionErr).Msg("Failed to read Core's ID limit after a rejected inventory fetch")
+				return nil, 0, err
+			}
+			maxFindByIDs := buildInfo.GetRuntimeConfig().GetMaxFindByIds()
+			// InvalidArgument also covers unrelated request errors. Only a limit below
+			// this batch justifies a retry; otherwise preserve Core's original error.
+			if maxFindByIDs == 0 || uint64(maxFindByIDs) >= uint64(len(pageIDs)) {
+				logger.Debug().Uint32("Core ID Limit", maxFindByIDs).Int("Rejected Batch Size", len(pageIDs)).
+					Msg("Core's advertised ID limit cannot reduce the rejected inventory fetch")
+				return nil, 0, err
+			}
+			col.sitePageSize = int(maxFindByIDs)
+			// Instance and VPC enrichment send a Core request for each Cloud page. Do not
+			// recombine smaller fetches into an enrichment request above the learned limit.
+			if col.impl.internalPagedInventoryPostProcess != nil {
+				col.cloudPageSize = min(col.cloudPageSize, col.sitePageSize)
+			}
+			logger.Warn().Err(err).Int("Site Page Size", col.sitePageSize).
+				Msg("Retrying rejected Core fetch using its advertised ID limit")
+		default:
+			return nil, 0, err
+		}
 	}
 }
 
@@ -326,7 +353,7 @@ func (col *inventoryCollector[K, R, P]) flush(ctx context.Context, logger *zerol
 
 	// Core reported IDs but returned no object for any of them. Publishing the ID list with no
 	// items lets Cloud reconcile against a complete run instead of receiving nothing and holding
-	// the previous inventory. Every reported ID is present, so nothing gets deleted.
+	// the previous inventory. Reported IDs remain protected from the deletion sweep.
 	if col.pagesPublished == 0 {
 		return col.publishNextPage(ctx, logger)
 	}
@@ -422,8 +449,8 @@ func (col *inventoryCollector[K, R, P]) buildInventoryPage(ctx context.Context, 
 
 	page := col.impl.internalPagedInventory(reportedIDs, items, input)
 
-	// Handle any requested post processing
-	if col.impl.internalPagedInventoryPostProcess != nil {
+	// An ID-only completion has no objects to enrich. Core enrichment rejects empty selectors.
+	if pageItems > 0 && col.impl.internalPagedInventoryPostProcess != nil {
 		return col.impl.internalPagedInventoryPostProcess(ctx, col.grpcClient, page)
 	}
 	return page, nil

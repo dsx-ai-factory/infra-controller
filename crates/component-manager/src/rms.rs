@@ -15,13 +15,17 @@
  * limitations under the License.
  */
 
+mod firmware_expectations;
+mod firmware_jobs;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write;
 use std::future::Future;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use carbide_instrument::{Event, emit, red};
+use carbide_instrument::{Event, red};
 use carbide_rack::firmware_object::{
     ANY_RACK_HARDWARE_TYPE, RMS_NOAUTH_ACCESS_TOKEN, profile_hardware_type_wire_value,
     rms_access_token_or_noauth,
@@ -35,6 +39,7 @@ use carbide_rack::rms_node_type::{
 use carbide_secrets::credentials::Credentials;
 use carbide_uuid::rack::{RackId, RackProfileId};
 use carbide_uuid::switch::SwitchId;
+use db::db_read::DbReader;
 use db::direct_dispatch_rms_job::RmsJobKind;
 use librms::protos::{rack_manager as rms, rack_manager_v2 as rms_v2};
 use librms::{RackManagerError, RmsApi};
@@ -55,13 +60,15 @@ use sqlx::PgPool;
 use tokio::time::{Instant, timeout_at};
 use tracing::instrument;
 
-use crate::component_common::ComponentPowerStateResult;
+use crate::component_common::{BmcEndpoint, BmcOperationResult, ComponentPowerStateResult};
 use crate::compute_tray_manager::{
     Backend as ComputeTrayBackend, ComputeTrayEndpoint, ComputeTrayFirmwareUpdateStatus,
     ComputeTrayManager, ComputeTrayResult,
 };
 use crate::config::ComponentManagerConfig;
 use crate::error::ComponentManagerError;
+use crate::firmware_inventory::FirmwareReadError;
+use crate::firmware_jobs::{ComponentFirmwareJobsResult, FirmwareJobSource};
 use crate::machine_info_provider::{
     MachineInfoProvider, MachineLocationError, MachineLocationObservation, MachineLocationTarget,
 };
@@ -72,7 +79,7 @@ use crate::nv_switch_manager::{
     ScaleUpFabricSwitchStatus, SwitchCertificateEndpoint, SwitchComponentResult, SwitchEndpoint,
     SwitchFactoryResetJobStatus, SwitchFactoryResetState, SwitchFirmwareUpdateStatus,
     SwitchMtlsDisableJobStatus, SwitchMtlsDisableState, SwitchPasswordRotationState,
-    SwitchSlotAndTrayResult,
+    SwitchResetResponse, SwitchSlotAndTrayResult,
 };
 use crate::power_shelf_manager::{
     Backend as PowerShelfBackend, PowerShelfComponentResult, PowerShelfEndpoint,
@@ -80,8 +87,13 @@ use crate::power_shelf_manager::{
 };
 use crate::types::FirmwareUpdateOptions;
 use crate::{
-    NvosUpdateManager, NvosUpdateRequest, RackFirmwareUpdateManager, RackFirmwareUpdateRequest,
+    DeviceFirmwareExpectations, NvosUpdateManager, NvosUpdateRequest,
+    RackFirmwareExpectationsRequest, RackFirmwareUpdateManager, RackFirmwareUpdateRequest,
 };
+
+mod firmware_inventory;
+
+use crate::firmware_inventory::{ComponentFirmwareInventoryResult, FirmwareInventorySource};
 
 /// Common RMS identity needed to address a device in RMS.
 #[derive(Clone)]
@@ -122,13 +134,6 @@ impl From<db::expected_power_shelf::PreIngestionPowerShelfRmsIdentity> for RmsId
 struct ResolvedRmsNode<'a> {
     identity: &'a RmsIdentity,
     node_identity: RmsNodeIdentity,
-}
-
-/// One switch's RMS submission outcome before NICo stores its job reference.
-#[derive(Debug)]
-struct SwitchResetResponse {
-    result: SwitchComponentResult,
-    parent_job_id: Option<String>,
 }
 
 /// Role for MAC-keyed switch and power shelf lookups.
@@ -172,7 +177,7 @@ impl RmsTrackedFirmwareJob {
         match job_kind {
             RmsJobKind::FirmwareObject => Some(RmsTrackedFirmwareJob::FirmwareObject(job_id)),
             RmsJobKind::SwitchSystemImage => Some(RmsTrackedFirmwareJob::SwitchSystemImage(job_id)),
-            RmsJobKind::SwitchSdnFactoryReset => None,
+            RmsJobKind::SwitchSdnFactoryReset | RmsJobKind::SwitchNvosFactoryReset => None,
         }
     }
 }
@@ -252,6 +257,41 @@ fn rms_node_descriptor_config_error(
 
 /// `RmsBackend` implements component operations through RMS.
 ///
+/// # Firmware reads
+///
+/// Passive inventory reads accept at most 256 endpoints; larger input returns
+/// `InvalidArgument` before allocating endpoint vectors or performing I/O.
+/// Empty input performs no I/O.
+/// Reads do not register devices, submit updates, or change firmware tracking.
+/// Results retain caller order and repeated slots. Full preparation failure
+/// fails every slot; individual identity/profile failures remain per endpoint.
+/// Identical descriptors share a query; conflicting descriptors fail that node.
+///
+/// Compute and shelves use ingested identities, then expected inventory with a
+/// declared rack. Switches require an ingested switch and retain both supplied
+/// BMC and NVUE endpoints. Compute and shelves send BMC endpoints only. Compute
+/// checks known machine BMC-IP owners in the snapshot before fallback. It does
+/// not check other component types or prevent reassignment after the snapshot.
+///
+/// Sequential batches contain at most 64 nodes from one rack, sorted by rack
+/// and node ID. Preparation and all batches share 30 seconds, so a slow batch
+/// can leave later nodes unqueried. Preparation owns a read-only snapshot;
+/// acquisition and setup share the total budget, and a five-second statement cap
+/// applies after setup, preserving shorter server limits. The session ends
+/// before RMS. Cancellation drops local futures and releases local DB capacity;
+/// completed observations survive later failures and deadline expiry.
+///
+/// Each inventory retains at most 256 members in backend order with repeats.
+/// Names, versions and update targets each have a 1 KiB limit and share a 64 KiB
+/// retained metadata budget per node. Oversized members fail in place; excessive
+/// member counts fail the collection. These post-decoding bounds do not cap wire
+/// allocations. Missing inventory is unavailable; a present empty list succeeds.
+/// Only RMS name/version/target are retained, including empty scalar strings;
+/// no identifiers or resource URIs are invented. The established observation
+/// model has no `health`, `updateable` or `firmware_type` fields. Remote
+/// `Unimplemented` is nested `FirmwareReadError::Unsupported` after attempted
+/// I/O; whole-call capability rejection remains unsupported without I/O.
+///
 /// # Power reads
 ///
 /// Compute, switch, and shelf power reads return one result per endpoint in
@@ -274,16 +314,53 @@ fn rms_node_descriptor_config_error(
 /// reads require an ingested switch. Reads pass endpoint details directly to
 /// RMS without registering devices or changing their power state.
 ///
+/// # Firmware job polling
+///
+/// Firmware-object polls use `GetJobStatus` without child states and require
+/// exactly one record matching the tracked ID. Unrecognized states or invalid
+/// records yield `Unknown` with a diagnostic. A missing job yields `Unknown`
+/// for shelves and `Failed` for switches and compute trays. NVOS continues to
+/// use the separate system-image status protocol.
+///
+/// # Passive firmware jobs
+///
+/// `get_firmware_jobs` accepts at most 64 management MACs to bound retained and
+/// queued work. Eight endpoint workflows each allow two concurrent known-job
+/// polls, for at most 16 concurrent RMS RPCs per request. Supported in-memory
+/// jobs are scheduled before database fallbacks so a tracking-store stall does
+/// not consume their workflow slots. Results retain caller order and repeats.
+///
+/// Each fallback reads one MAC in a read-only snapshot. At most one fallback
+/// session is active per request; a full request can use 64 sessions in sequence.
+/// Queueing, acquisition, setup and both RMS protocols share ten seconds.
+/// Subsequent SQL statements have a five-second cap after snapshot setup,
+/// preserving tighter site limits. Completed results survive deadline expiry.
+/// Dropping the reader drops unfinished local work without retries.
+///
+/// Empty input performs no I/O. Reads prefer supported in-memory IDs, falling
+/// back to recognized persisted kinds only when that set is empty. The reader
+/// neither merges the two sets nor refreshes tracking maps. The staged phase is
+/// sampled before RPCs and can change before response time; only switches have
+/// it. `None` never establishes completion or whether a phase was requested
+/// before restart. No apply payloads or operation history are exposed.
+/// Firmware-object `NotFound` becomes `JobNotFound`; invalid records or unknown
+/// execution states become `StatusUnavailable`. An observed failed execution
+/// is a successful observation of `Failed`, distinct from a lookup failure.
+///
 /// # Compute power and firmware commands
 ///
-/// If the machine lookup finds a different MAC at a requested BMC IP, the
-/// command returns a failure under the requested IP and MAC with no job ID.
+/// Compute AC power cycles delegate to Core's Redfish implementation using the
+/// supplied endpoints and credentials, without an RMS identity lookup or job.
+/// For commands sent to RMS, if the machine lookup finds a different MAC at a
+/// requested BMC IP, the command returns a failure under the requested IP and MAC with no job ID.
 /// That endpoint is not sent to RMS and its firmware tracking is unchanged;
 /// other valid endpoints can proceed. The check uses the machine ownership
 /// found during lookup, including machines without a rack. It does not check
 /// other inventory kinds or prevent reassignment after the lookup.
 pub struct RmsBackend {
+    instrumentation: carbide_instrument::Instrumentation,
     client: Arc<dyn RmsApi>,
+    core_component_manager: Option<Arc<crate::core_component_manager::CoreComponentManager>>,
     switch_system_image_client: Option<Arc<dyn RmsSwitchSystemImageStatusApi>>,
     db: PgPool,
     rack_profiles: Arc<RackProfileConfig>,
@@ -314,6 +391,7 @@ enum StagedFirmwareObject {
     /// job completes.
     Staged {
         system_image_job: String,
+        trace_id: Option<trace_propagation::correlation::TraceId>,
         config_json: String,
         component_filters: Vec<String>,
         options: FirmwareUpdateOptions,
@@ -392,8 +470,9 @@ impl RmsSwitchSystemImageStatusApi for librms::RackManagerApi {
     }
 }
 
-/// RMS implementation of durable rack-level firmware-object operations.
+/// RMS implementation of rack firmware updates and passive manifest comparisons.
 struct RmsRackFirmwareUpdateManager {
+    instrumentation: carbide_instrument::Instrumentation,
     client: Arc<dyn RmsApi>,
 }
 
@@ -480,6 +559,13 @@ impl crate::rack_firmware_update_manager::sealed::Sealed for RmsRackFirmwareUpda
 
 #[async_trait::async_trait]
 impl RackFirmwareUpdateManager for RmsRackFirmwareUpdateManager {
+    async fn get_firmware_expectations(
+        &self,
+        request: RackFirmwareExpectationsRequest<'_>,
+    ) -> Result<Vec<DeviceFirmwareExpectations>, ComponentManagerError> {
+        self.read_firmware_expectations(request).await
+    }
+
     async fn start_firmware_update(
         &self,
         request: RackFirmwareUpdateRequest<'_>,
@@ -566,8 +652,9 @@ impl RackFirmwareUpdateManager for RmsRackFirmwareUpdateManager {
 
             let response = self
                 .client
-                .get_firmware_job_status(rms::GetFirmwareJobStatusRequest {
+                .get_job_status(rms::GetJobStatusRequest {
                     job_id: job_id.clone(),
+                    include_child_job_states: false,
                 })
                 .await;
 
@@ -819,86 +906,96 @@ fn finish_rack_firmware_job(mut job: FirmwareUpgradeJob) -> FirmwareUpgradeJob {
 fn apply_rack_firmware_job_status_response(
     device: &mut FirmwareUpgradeDeviceStatus,
     job_id: &str,
-    response: Result<rms::GetFirmwareJobStatusResponse, RackManagerError>,
+    response: Result<rms::GetJobStatusResponse, RackManagerError>,
 ) {
-    match response {
-        Ok(response) if response.status == rms::ReturnCode::Success as i32 => {
-            if !response.node_id.is_empty() {
-                device.node_id = response.node_id.clone();
-            }
-
-            match rms::FirmwareJobState::try_from(response.job_state) {
-                Ok(rms::FirmwareJobState::Queued) => {
-                    device.status = FirmwareProgressState::Pending;
-                    device.error_message = None;
-                }
-                Ok(rms::FirmwareJobState::Running) => {
-                    device.status = FirmwareProgressState::InProgress;
-                    device.error_message = None;
-                }
-                Ok(rms::FirmwareJobState::Completed) => {
-                    device.status = FirmwareProgressState::Completed;
-                    device.error_message = None;
-                }
-                Ok(rms::FirmwareJobState::Failed) => {
-                    device.status = FirmwareProgressState::Failed;
-
-                    device.error_message = Some(if response.error_message.is_empty() {
-                        response.state_description
-                    } else {
-                        response.error_message
-                    });
-                }
-                Ok(rms::FirmwareJobState::Unspecified) | Err(_) => {
-                    tracing::warn!(
-                        job_id = %job_id,
-                        job_state = response.job_state,
-                        "RMS returned unknown firmware job state; keeping previous device status",
-                    );
-
-                    device.error_message = Some(format!(
-                        "Unknown RMS firmware job state {}",
-                        response.job_state
-                    ));
-                }
-            }
-        }
-        Ok(response) => {
-            let message = if response.error_message.is_empty() {
-                if response.state_description.is_empty() {
-                    format!("RMS could not report status for firmware job {job_id}")
-                } else {
-                    response.state_description
-                }
+    let response = match response {
+        Ok(response) => response,
+        Err(RackManagerError::ApiInvocationError(status))
+            if status.code() == tonic::Code::NotFound =>
+        {
+            let message = if status.message().is_empty() {
+                format!("RMS could not report status for firmware job {job_id}")
             } else {
-                response.error_message
+                status.message().to_owned()
             };
 
             tracing::warn!(
-                job_id = %job_id,
-                job_status = response.status,
+                %job_id,
                 error = %message,
-                "RMS returned a non-success firmware job status lookup; retrying later",
+                "RMS could not find the firmware job; retrying later",
             );
 
             device.error_message = Some(message);
+            return;
         }
         Err(error) => {
-            let error = carbide_rack::rack_manager_error("get_firmware_job_status", error);
+            let error = carbide_rack::rack_manager_error("get_job_status", error);
 
             tracing::warn!(
-                job_id = %job_id,
+                %job_id,
                 error = %error,
                 "Transient RMS firmware job polling error; retrying later",
             );
 
             device.error_message = Some(error.to_string());
+            return;
+        }
+    };
+
+    let Some(response) = select_firmware_job_status(response, job_id) else {
+        tracing::warn!(%job_id, "RMS returned invalid firmware job status evidence; retrying later");
+
+        device.error_message = Some(format!(
+            "RMS could not report status for firmware job {job_id}"
+        ));
+
+        return;
+    };
+
+    if let Some(node_id) = response.node_id.filter(|node_id| !node_id.is_empty()) {
+        device.node_id = node_id;
+    }
+
+    match rms::JobExecutionState::try_from(response.execution_state) {
+        Ok(rms::JobExecutionState::Queued) => {
+            device.status = FirmwareProgressState::Pending;
+            device.error_message = None;
+        }
+        Ok(rms::JobExecutionState::Running) => {
+            device.status = FirmwareProgressState::InProgress;
+            device.error_message = None;
+        }
+        Ok(rms::JobExecutionState::Completed) => {
+            device.status = FirmwareProgressState::Completed;
+            device.error_message = None;
+        }
+        Ok(rms::JobExecutionState::Failed) => {
+            device.status = FirmwareProgressState::Failed;
+
+            device.error_message = Some(if response.error_message.is_empty() {
+                response.state_description
+            } else {
+                response.error_message
+            });
+        }
+        Ok(rms::JobExecutionState::Unspecified) | Err(_) => {
+            tracing::warn!(
+                %job_id,
+                execution_state = response.execution_state,
+                "RMS returned unknown firmware job state; keeping previous device status",
+            );
+
+            device.error_message = Some(format!(
+                "Unknown RMS firmware job state {}",
+                response.execution_state
+            ));
         }
     }
 }
 
 /// RMS implementation of durable rack-level NVOS operations.
 struct RmsNvosUpdateManager {
+    instrumentation: carbide_instrument::Instrumentation,
     client: Arc<dyn RmsApi>,
 }
 
@@ -1036,6 +1133,7 @@ impl NvosUpdateManager for RmsNvosUpdateManager {
         let all_failed = total > 0 && failed == total;
 
         Ok(NvosUpdateJob {
+            request: None,
             job_id: parent_job_id,
             firmware_id: response.object_id,
             image_filename: response.image_filename,
@@ -1156,14 +1254,26 @@ impl NvosUpdateManager for RmsNvosUpdateManager {
         // restart, sending the desired password as both the current and target
         // password is safe: RMS verifies it first, then uses the factory admin
         // credential only when recovery is needed.
-        rms_ensure_switch_password_rotation(self.client.as_ref(), node, credentials, password).await
+        rms_ensure_switch_password_rotation(
+            &self.instrumentation,
+            self.client.as_ref(),
+            node,
+            credentials,
+            password,
+        )
+        .await
     }
 
     async fn get_nvos_password_update_status(
         &self,
         job_id: &str,
     ) -> Result<SwitchPasswordRotationState, ComponentManagerError> {
-        rms_get_switch_password_rotation_job_status(self.client.as_ref(), job_id).await
+        rms_get_switch_password_rotation_job_status(
+            &self.instrumentation,
+            self.client.as_ref(),
+            job_id,
+        )
+        .await
     }
 }
 
@@ -1254,8 +1364,14 @@ fn apply_nvos_job_status_response(
 }
 
 /// Creates the RMS implementation of durable rack-level NVOS operations.
-pub fn rms_nvos_update_manager(client: Arc<dyn RmsApi>) -> impl NvosUpdateManager {
-    RmsNvosUpdateManager { client }
+pub fn rms_nvos_update_manager(
+    client: Arc<dyn RmsApi>,
+    instrumentation: carbide_instrument::Instrumentation,
+) -> impl NvosUpdateManager {
+    RmsNvosUpdateManager {
+        client,
+        instrumentation,
+    }
 }
 
 /// Creates the RMS implementation of machine slot and tray discovery.
@@ -1263,9 +1379,35 @@ pub fn rms_machine_info_provider(client: Arc<dyn RmsApi>) -> impl MachineInfoPro
     RmsMachineInfoProvider { client }
 }
 
-/// Creates the RMS implementation of durable rack-level firmware-object operations.
-pub fn rms_rack_firmware_update_manager(client: Arc<dyn RmsApi>) -> impl RackFirmwareUpdateManager {
-    RmsRackFirmwareUpdateManager { client }
+/// Creates the RMS manager for durable firmware updates and passive manifest comparisons.
+///
+/// Comparison admits 256 total caller slots and sends at most 64 unique nodes
+/// per RPC. Batches never mix roles, so one call can require six sequential RPCs.
+/// One 30-second ceiling covers preparation, SDK connection setup and retries,
+/// RPCs and projection. This bounds caller work; QA must assess full-rack latency.
+/// It does not guarantee that every admitted device completes.
+///
+/// The manifest limit is 16 MiB. The rack ID, each filter and endpoint field
+/// (including credentials), vendor/product family and descriptor key/value are
+/// each limited to 1024 bytes. Filters and each attribute map allow 256 entries.
+/// Filter text has a 64 KiB budget; all four profile attribute maps share another
+/// 64 KiB text budget. These local admission limits do not guarantee that a
+/// deployment's transport accepts the request; remote rejection is `ReadFailed`.
+///
+/// Each decoded reply allows 256 comparison records and 256 operation records.
+/// Exceeding either limit makes that batch `LimitExceeded` before node scans.
+/// Within those limits, invalid evidence for one node preserves healthy peers.
+/// Each device allows 256 rows, 1024 bytes per retained field and 64 KiB of
+/// retained metadata. Response limits apply after decoding and do not cap SDK
+/// wire allocations.
+pub fn rms_rack_firmware_update_manager(
+    client: Arc<dyn RmsApi>,
+    instrumentation: carbide_instrument::Instrumentation,
+) -> impl RackFirmwareUpdateManager {
+    RmsRackFirmwareUpdateManager {
+        client,
+        instrumentation,
+    }
 }
 
 impl std::fmt::Debug for RmsBackend {
@@ -1277,21 +1419,87 @@ impl std::fmt::Debug for RmsBackend {
 }
 
 impl RmsBackend {
+    async fn firmware_trace_id(
+        &self,
+        bmc_mac: MacAddress,
+        job: &RmsTrackedFirmwareJob,
+    ) -> Option<trace_propagation::correlation::TraceId> {
+        match db::direct_dispatch_rms_job::trace_id(&self.db, bmc_mac, job.kind(), job.job_id())
+            .await
+        {
+            Ok(id) => id,
+            Err(error) => {
+                tracing::warn!(%bmc_mac, error = %error, "Failed to read firmware log correlation");
+                None
+            }
+        }
+    }
+
+    async fn poll_firmware_job(
+        &self,
+        bmc_mac: MacAddress,
+        job: &RmsTrackedFirmwareJob,
+    ) -> (FirmwareState, Option<String>) {
+        let trace_id = self.firmware_trace_id(bmc_mac, job).await;
+        trace_propagation::correlation::resume(trace_id, async {
+            let outcome = query_tracked_firmware_job_status(
+                &self.instrumentation,
+                self.client.as_ref(),
+                self.switch_system_image_client.as_deref(),
+                job,
+            )
+            .await;
+            self.finish_firmware_action(bmc_mac, job, outcome.0).await;
+            outcome
+        })
+        .await
+    }
+
+    async fn finish_firmware_action(
+        &self,
+        bmc_mac: MacAddress,
+        job: &RmsTrackedFirmwareJob,
+        state: FirmwareState,
+    ) {
+        if matches!(
+            state,
+            FirmwareState::Completed | FirmwareState::Failed | FirmwareState::Cancelled
+        ) && let Err(error) =
+            db::direct_dispatch_rms_job::finish(&self.db, bmc_mac, job.kind(), job.job_id()).await
+        {
+            tracing::warn!(%bmc_mac, error = %error, "Failed to complete firmware log correlation");
+        }
+    }
+
+    /// Creates an RMS backend whose diagnostic Events use the supplied destination.
+    /// Retain its provider while backend requests can run.
     pub fn new(
         client: Arc<dyn RmsApi>,
         switch_system_image_client: Option<Arc<dyn RmsSwitchSystemImageStatusApi>>,
         db: PgPool,
         rack_profiles: Arc<RackProfileConfig>,
         _nvos_password_rotation_enabled: bool,
+        instrumentation: carbide_instrument::Instrumentation,
     ) -> Self {
         Self {
+            instrumentation,
             client,
+            core_component_manager: None,
             switch_system_image_client,
             db,
             rack_profiles,
             firmware_jobs: Mutex::new(HashMap::new()),
             staged_firmware_objects: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Delegates compute AC cycles and all management-controller resets to Core.
+    pub(crate) fn with_core_component_manager(
+        mut self,
+        manager: Option<Arc<crate::core_component_manager::CoreComponentManager>>,
+    ) -> Self {
+        self.core_component_manager = manager;
+        self
     }
 
     /// Installs `jobs` as the full set of firmware jobs tracked for `bmc_mac`,
@@ -1467,75 +1675,87 @@ impl RmsBackend {
             config_json,
             component_filters,
             options,
+            trace_id,
             ..
         }) = claimed
         else {
             return Some(StagedFirmwareObjectOutcome::Waiting);
         };
 
-        let submitted = self
-            .submit_staged_firmware_object(endpoint, &config_json, &component_filters, &options)
-            .await;
-        let job_id = match submitted {
-            Ok(Some(job_id)) => job_id,
-            Ok(None) => {
-                return Some(self.abandon_staged_firmware_object(
+        trace_propagation::correlation::resume(trace_id, async {
+            let submitted = self
+                .submit_staged_firmware_object(endpoint, &config_json, &component_filters, &options)
+                .await;
+            let job_id = match submitted {
+                Ok(Some(job_id)) => job_id,
+                Ok(None) => {
+                    return Some(self.abandon_staged_firmware_object(
                     bmc_mac,
                     &system_image_job,
                     "RMS accepted the firmware-object update without a job id, so its progress \
                      cannot be tracked"
                         .to_owned(),
                 ));
-            }
-            Err(error) => {
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        bmc_mac_address = %bmc_mac,
+                        %error,
+                        "staged switch firmware-object update failed to submit"
+                    );
+                    return Some(self.abandon_staged_firmware_object(
+                        bmc_mac,
+                        &system_image_job,
+                        error,
+                    ));
+                }
+            };
+
+            // Release the phase only while it is still the one this poll claimed.
+            // A newer update for this switch owns its staged phase and its tracked
+            // jobs now, and both of this poll's are stale.
+            let released = {
+                let staged = self.staged_firmware_objects.lock().unwrap();
+                matches!(
+                    staged.get(&bmc_mac),
+                    Some(StagedFirmwareObject::Submitting {
+                        system_image_job: job,
+                    }) if *job == system_image_job
+                )
+            };
+            if !released {
                 tracing::warn!(
                     bmc_mac_address = %bmc_mac,
-                    %error,
-                    "staged switch firmware-object update failed to submit"
+                    backend_job_id = %job_id,
+                    "a newer switch update superseded this firmware-object update after RMS \
+                     accepted it, so its job is not tracked"
                 );
-                return Some(self.abandon_staged_firmware_object(
-                    bmc_mac,
-                    &system_image_job,
-                    error,
-                ));
+                return Some(StagedFirmwareObjectOutcome::Waiting);
             }
-        };
 
-        // Release the phase only while it is still the one this poll claimed.
-        // A newer update for this switch owns its staged phase and its tracked
-        // jobs now, and both of this poll's are stale.
-        let released = {
-            let mut staged = self.staged_firmware_objects.lock().unwrap();
-            let mine = matches!(
-                staged.get(&bmc_mac),
-                Some(StagedFirmwareObject::Submitting {
-                    system_image_job: job,
-                }) if *job == system_image_job
-            );
-            if mine {
-                staged.remove(&bmc_mac);
-            }
-            mine
-        };
-        if !released {
-            tracing::warn!(
+            tracing::info!(
                 bmc_mac_address = %bmc_mac,
                 backend_job_id = %job_id,
-                "a newer switch update superseded this firmware-object update after RMS \
-                 accepted it, so its job is not tracked"
+                "Submitted the staged switch firmware-object update after its NVOS job completed"
             );
-            return Some(StagedFirmwareObjectOutcome::Waiting);
-        }
-
-        tracing::info!(
-            bmc_mac_address = %bmc_mac,
-            backend_job_id = %job_id,
-            "Submitted the staged switch firmware-object update after its NVOS job completed"
-        );
-        let job = RmsTrackedFirmwareJob::FirmwareObject(job_id);
-        self.add_tracked_switch_firmware_job(bmc_mac, job.clone())
-            .await;
-        Some(StagedFirmwareObjectOutcome::Submitted(job))
+            let job = RmsTrackedFirmwareJob::FirmwareObject(job_id);
+            self.add_tracked_switch_firmware_job(bmc_mac, job.clone())
+                .await;
+            // Keep Submitting visible until both persisted and in-memory job
+            // tracking include the follow-up job.
+            {
+                let mut staged = self.staged_firmware_objects.lock().unwrap();
+                if matches!(
+                    staged.get(&bmc_mac),
+                    Some(StagedFirmwareObject::Submitting { system_image_job: current })
+                        if *current == system_image_job
+                ) {
+                    staged.remove(&bmc_mac);
+                }
+            }
+            Some(StagedFirmwareObjectOutcome::Submitted(job))
+        })
+        .await
     }
 
     /// Submits one staged firmware-object apply, returning its backend job id.
@@ -1586,6 +1806,7 @@ impl RmsBackend {
         .map_err(|error| error.to_string())?;
 
         let response = red::instrumented(
+            &self.instrumentation,
             "rms",
             "apply_firmware_object",
             self.client.apply_firmware_object(request),
@@ -1602,30 +1823,205 @@ impl RmsBackend {
         }
     }
 
+    /// Resolves and submits reset targets, recording accepted jobs by device and action.
+    async fn submit_switch_reset_batch(
+        &self,
+        endpoints: &[SwitchEndpoint],
+        job_kind: RmsJobKind,
+        domain_name: Option<&str>,
+    ) -> Result<Vec<SwitchResetResponse>, ComponentManagerError> {
+        if endpoints.is_empty() {
+            return Err(ComponentManagerError::InvalidArgument(
+                "switch reset requires at least one endpoint".into(),
+            ));
+        }
+        if job_kind == RmsJobKind::SwitchSdnFactoryReset
+            && domain_name.is_some_and(|domain| domain.trim().is_empty())
+        {
+            return Err(ComponentManagerError::InvalidArgument(
+                "SDN certificate domain must be non-empty when supplied".into(),
+            ));
+        }
+
+        let macs: Vec<_> = endpoints.iter().map(|endpoint| endpoint.bmc_mac).collect();
+        let mut identities = resolve_switch_identities(&self.db, &macs).await?;
+        let pre_ingestion_macs: Vec<_> = macs
+            .into_iter()
+            .filter(|mac| !identities.contains_key(mac))
+            .collect();
+        identities
+            .extend(resolve_pre_ingestion_switch_identities(&self.db, &pre_ingestion_macs).await?);
+        let hostnames = resolve_switch_machine_interface_hostnames(&self.db, endpoints).await?;
+
+        let mut switches = Vec::with_capacity(endpoints.len());
+        let mut responses = Vec::with_capacity(endpoints.len());
+        for endpoint in endpoints {
+            let resolved = match self.resolve_switch_or_power_shelf_node(
+                &identities,
+                endpoint.bmc_mac,
+                SwitchOrPowerShelfRole::Switch,
+            ) {
+                Ok(resolved) => resolved,
+                Err(error) => {
+                    responses.push(SwitchResetResponse {
+                        result: SwitchComponentResult {
+                            bmc_mac: endpoint.bmc_mac,
+                            success: false,
+                            error: Some(ComponentManagerError::RejectedBeforeDispatch(error)),
+                        },
+                        parent_job_id: None,
+                    });
+                    continue;
+                }
+            };
+            let node = build_switch_node_info(
+                endpoint,
+                &resolved,
+                hostnames.get(&endpoint.nvos_mac).cloned(),
+            );
+            switches.push((endpoint.bmc_mac, node));
+        }
+        if switches.is_empty() {
+            return Ok(responses);
+        }
+
+        let submitted_macs: Vec<_> = switches.iter().map(|(bmc_mac, _)| *bmc_mac).collect();
+        let submission = rms_batch_reset_switch(
+            &self.instrumentation,
+            self.client.as_ref(),
+            switches,
+            job_kind,
+            domain_name,
+        )
+        .await;
+        match submission {
+            Ok(submitted) => responses.extend(submitted),
+            Err(error) => {
+                for bmc_mac in submitted_macs {
+                    responses.push(SwitchResetResponse {
+                        result: SwitchComponentResult {
+                            bmc_mac,
+                            success: false,
+                            error: Some(error.clone()),
+                        },
+                        parent_job_id: None,
+                    });
+                }
+            }
+        }
+        for response in &mut responses {
+            let result = &mut response.result;
+            let bmc_mac = result.bmc_mac;
+            if result.success {
+                // Only accepted switches replace their previous job references.
+                let saved = match response.parent_job_id.as_deref() {
+                    Some(parent_job_id) => db::direct_dispatch_rms_job::save(
+                        &self.db,
+                        bmc_mac,
+                        job_kind,
+                        parent_job_id,
+                    )
+                    .await
+                    .map_err(|error| {
+                        tracing::error!(
+                            %bmc_mac,
+                            rms_job_id = %parent_job_id,
+                            %error,
+                            "could not record component reset job"
+                        );
+                        ComponentManagerError::OperationOutcomeUnknown(format!(
+                            "RMS accepted the reset but NICo could not record its reference: {error}; do not automatically resubmit"
+                        ))
+                    }),
+                    None => Err(ComponentManagerError::OperationOutcomeUnknown(
+                        "RMS accepted the reset but returned no job reference".into(),
+                    )),
+                };
+                if let Err(error) = saved {
+                    result.success = false;
+                    result.error = Some(error);
+                }
+            }
+        }
+        Ok(responses)
+    }
+
+    async fn get_component_reset_status(
+        &self,
+        bmc_macs: &[MacAddress],
+        job_kind: RmsJobKind,
+    ) -> Result<Vec<ComponentResetStatus>, ComponentManagerError> {
+        if bmc_macs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let switch_ids: HashMap<_, _> = db::switch::find_ids_by_bmc_macs(&self.db, bmc_macs)
+            .await
+            .map_err(|error| {
+                ComponentManagerError::Internal(format!(
+                    "failed to resolve switch reset identities: {error}"
+                ))
+            })?
+            .into_iter()
+            .map(|row| (row.bmc_mac_address, row.id))
+            .collect();
+
+        let mut statuses = Vec::with_capacity(bmc_macs.len());
+        for &bmc_mac in bmc_macs {
+            let state = self
+                .get_reset_status_for_switch(bmc_mac, switch_ids.get(&bmc_mac).copied(), job_kind)
+                .await;
+            statuses.push(ComponentResetStatus { bmc_mac, state });
+        }
+        Ok(statuses)
+    }
+
     /// Reads one stored reset reference and observes only this switch's RMS child.
-    async fn get_sdn_factory_reset_status_for_switch(
+    async fn get_reset_status_for_switch(
         &self,
         bmc_mac: MacAddress,
         switch_id: Option<SwitchId>,
+        job_kind: RmsJobKind,
     ) -> Result<ComponentResetState, ComponentManagerError> {
-        let parent_job_id =
-            db::direct_dispatch_rms_job::get(&self.db, bmc_mac, RmsJobKind::SwitchSdnFactoryReset)
-                .await
-                .map_err(|error| ComponentManagerError::Internal(error.to_string()))?
-                .ok_or_else(|| {
-                    ComponentManagerError::NotFound(
-                        "NICo has no tracked reset for this device and action".into(),
-                    )
-                })?;
-        let jobs =
-            rms_get_switch_job_tree(self.client.as_ref(), SDN_RESET_JOB_LABELS, &parent_job_id)
-                .await?;
+        let parent_job_id = db::direct_dispatch_rms_job::get(&self.db, bmc_mac, job_kind)
+            .await
+            .map_err(|error| ComponentManagerError::Internal(error.to_string()))?
+            .ok_or_else(|| {
+                ComponentManagerError::NotFound(
+                    "NICo has no tracked reset for this device and action".into(),
+                )
+            })?;
+        let job_labels = job_kind.to_labels()?;
+        let trace_id = match db::direct_dispatch_rms_job::trace_id(
+            &self.db,
+            bmc_mac,
+            job_kind,
+            &parent_job_id,
+        )
+        .await
+        {
+            Ok(trace_id) => trace_id,
+            Err(error) => {
+                tracing::warn!(%bmc_mac, error = %error, "Failed to read reset log correlation");
+                None
+            }
+        };
+        let jobs = trace_propagation::correlation::resume(
+            trace_id,
+            rms_get_switch_job_tree(
+                &self.instrumentation,
+                self.client.as_ref(),
+                job_labels,
+                &parent_job_id,
+            ),
+        )
+        .await?;
         let parent = jobs
             .iter()
             .find(|job| job.job_id == parent_job_id)
             .ok_or_else(|| {
                 ComponentManagerError::OperationOutcomeUnknown(format!(
-                    "RMS returned no state for switch SDN factory-reset job {parent_job_id}"
+                    "RMS returned no state for {} job {parent_job_id}",
+                    job_labels.operation
                 ))
             })?;
         let mac_node_id = bmc_mac.to_string();
@@ -1643,12 +2039,14 @@ impl RmsBackend {
         });
         let child = children.next().ok_or_else(|| {
             ComponentManagerError::OperationOutcomeUnknown(format!(
-                "RMS returned no SDN reset child for switch {bmc_mac} in job {parent_job_id}"
+                "RMS returned no {} child for switch {bmc_mac} in job {parent_job_id}",
+                job_labels.operation
             ))
         })?;
         if children.next().is_some() {
             return Err(ComponentManagerError::OperationOutcomeUnknown(format!(
-                "RMS returned multiple SDN reset children for switch {bmc_mac} in job {parent_job_id}"
+                "RMS returned multiple {} children for switch {bmc_mac} in job {parent_job_id}",
+                job_labels.operation
             )));
         }
         match rms::JobExecutionState::try_from(child.execution_state) {
@@ -1656,12 +2054,12 @@ impl RmsBackend {
             Ok(rms::JobExecutionState::Running) => Ok(ComponentResetState::InProgress),
             Ok(rms::JobExecutionState::Completed) => Ok(ComponentResetState::Completed),
             Ok(rms::JobExecutionState::Failed) => Ok(ComponentResetState::Failed(
-                rms_switch_job_failure(SDN_RESET_JOB_LABELS, child),
+                rms_switch_job_failure(job_labels, child),
             )),
             Ok(rms::JobExecutionState::Unspecified) | Err(_) => {
                 Err(ComponentManagerError::OperationOutcomeUnknown(format!(
-                    "RMS SDN reset child {} returned unknown execution state {}",
-                    child.job_id, child.execution_state
+                    "RMS {} child {} returned unknown execution state {}",
+                    job_labels.operation, child.job_id, child.execution_state
                 )))
             }
         }
@@ -1792,7 +2190,7 @@ impl RmsBackend {
 
 /// Resolve power shelf MAC addresses to RMS identities via the api-db layer.
 async fn resolve_power_shelf_identities(
-    db: &PgPool,
+    db: impl DbReader<'_>,
     macs: &[MacAddress],
 ) -> Result<HashMap<MacAddress, RmsIdentity>, ComponentManagerError> {
     let rows = db::power_shelf::find_rms_identities_by_macs(db, macs)
@@ -1832,7 +2230,7 @@ async fn resolve_power_shelf_identities(
 /// as an opaque string and the request also carries the full node descriptor and
 /// endpoints. Mirrors `resolve_pre_ingestion_switch_identities`.
 async fn resolve_pre_ingestion_power_shelf_identities(
-    db: &PgPool,
+    db: impl DbReader<'_>,
     macs: &[MacAddress],
 ) -> Result<HashMap<MacAddress, RmsIdentity>, ComponentManagerError> {
     if macs.is_empty() {
@@ -1908,7 +2306,7 @@ impl From<db::expected_machine::PreIngestionComputeRmsIdentity> for ComputeTrayR
 /// `resolve_compute_tray_identities` loads BMC IP owners and eligible RMS
 /// identities, retaining owners whose machine has no `rack_id`.
 async fn resolve_compute_tray_identities(
-    db: &PgPool,
+    db: impl DbReader<'_>,
     bmc_ips: &[IpAddr],
 ) -> Result<ComputeTrayIdentityLookup, ComponentManagerError> {
     let rows = db::machine::find_rms_identities_by_bmc_ips(db, bmc_ips)
@@ -1947,7 +2345,7 @@ async fn resolve_compute_tray_identities(
 
 /// Resolve switch MAC addresses to RMS identities via the api-db layer.
 async fn resolve_switch_identities(
-    db: &PgPool,
+    db: impl DbReader<'_>,
     macs: &[MacAddress],
 ) -> Result<HashMap<MacAddress, RmsIdentity>, ComponentManagerError> {
     let rows = db::switch::find_rms_identities_by_macs(db, macs)
@@ -1974,14 +2372,13 @@ async fn resolve_switch_identities(
     Ok(map)
 }
 
-/// Resolve RMS identities for pre-ingestion (row-less) switches from the
-/// expected inventory, keyed by BMC MAC.
+/// Resolve RMS identities from expected switch inventory, keyed by BMC MAC.
 ///
 /// Every switch is rack-scale (RMS-managed), so its expected record is expected
 /// to declare a `rack_id`; that rack is required to build the RMS node
 /// descriptor. A record missing a `rack_id` is a misconfiguration and is
 /// omitted here, surfacing as an identity-lookup error at dispatch. The BMC MAC
-/// doubles as the RMS node id because no switch id exists yet — RMS treats
+/// doubles as the RMS node id for this fallback — RMS treats
 /// `node_id` as an opaque string and the request also carries the full node
 /// descriptor and endpoints. Mirrors `resolve_pre_ingestion_compute_identities`.
 async fn resolve_pre_ingestion_switch_identities(
@@ -2006,23 +2403,61 @@ async fn resolve_pre_ingestion_switch_identities(
         .collect())
 }
 
-fn to_rms_power_operation(action: PowerAction) -> i32 {
+/// Resolve certificate identities from managed switches, then expected inventory
+/// for unresolved MACs.
+async fn resolve_switch_certificate_identities(
+    db: &PgPool,
+    macs: &[MacAddress],
+) -> Result<HashMap<MacAddress, RmsIdentity>, ComponentManagerError> {
+    let mut identities = resolve_switch_identities(db, macs).await?;
+    let unresolved: Vec<_> = macs
+        .iter()
+        .copied()
+        .filter(|mac| !identities.contains_key(mac))
+        .collect();
+    identities.extend(resolve_pre_ingestion_switch_identities(db, &unresolved).await?);
+    Ok(identities)
+}
+
+fn to_rms_power_operation(action: PowerAction) -> Result<i32, ComponentManagerError> {
     match action {
-        PowerAction::On => rms::PowerOperation::On as i32,
-        PowerAction::GracefulShutdown => rms::PowerOperation::Off as i32,
-        PowerAction::ForceOff => rms::PowerOperation::ForceOff as i32,
-        PowerAction::GracefulRestart | PowerAction::ForceRestart | PowerAction::AcPowercycle => {
-            rms::PowerOperation::Reset as i32
-        }
+        PowerAction::On => Ok(rms::PowerOperation::On as i32),
+        PowerAction::GracefulShutdown => Ok(rms::PowerOperation::Off as i32),
+        PowerAction::ForceOff => Ok(rms::PowerOperation::ForceOff as i32),
+        PowerAction::GracefulRestart => Ok(rms::PowerOperation::GracefulRestart as i32),
+        PowerAction::ForceRestart => Ok(rms::PowerOperation::ForceRestart as i32),
+        PowerAction::AcPowercycle => Err(ComponentManagerError::Unsupported(
+            "RMS power control does not support AC power cycle".into(),
+        )),
     }
 }
 
+/// Accepts exactly one record for the requested job, regardless of response order.
+/// Child or unrelated records cannot establish the requested job's completion.
+fn select_firmware_job_status(
+    response: rms::GetJobStatusResponse,
+    job_id: &str,
+) -> Option<rms::JobStatus> {
+    let mut matches = response
+        .job_states
+        .into_iter()
+        .filter(|job| job.job_id == job_id);
+
+    let job = matches.next()?;
+
+    if matches.next().is_some() {
+        return None;
+    }
+
+    Some(job)
+}
+
 fn map_rms_firmware_job_state(state: i32) -> FirmwareState {
-    match rms::FirmwareJobState::try_from(state) {
-        Ok(rms::FirmwareJobState::Queued) => FirmwareState::Queued,
-        Ok(rms::FirmwareJobState::Running) => FirmwareState::InProgress,
-        Ok(rms::FirmwareJobState::Completed) => FirmwareState::Completed,
-        Ok(rms::FirmwareJobState::Failed) => FirmwareState::Failed,
+    match rms::JobExecutionState::try_from(state) {
+        Ok(rms::JobExecutionState::Queued) => FirmwareState::Queued,
+        Ok(rms::JobExecutionState::Running) => FirmwareState::InProgress,
+        Ok(rms::JobExecutionState::Completed) => FirmwareState::Completed,
+        Ok(rms::JobExecutionState::Failed) => FirmwareState::Failed,
         _ => FirmwareState::Unknown,
     }
 }
@@ -2075,10 +2510,9 @@ fn aggregate_firmware_job_states(states: &[FirmwareState]) -> FirmwareState {
 /// shelves. Mirrors the value used by `crate::power_shelf_controller::maintenance`.
 const POWER_SHELF_BMC_PORT: u32 = 443;
 
-/// Build the `rms::NodeInfo` describing a power shelf for inclusion in a
-/// `BatchSetPowerState` request. The caller-supplied variant of the
-/// RPC requires the BMC connection details inline rather than relying on
-/// RMS's inventory; power shelves do not expose a host endpoint.
+/// Build the `rms::NodeInfo` describing a power shelf for batch power and
+/// firmware requests. These RPCs require BMC connection details inline;
+/// power shelves do not expose a host endpoint.
 fn build_power_shelf_node_info(
     ep: &PowerShelfEndpoint,
     resolved: &ResolvedRmsNode<'_>,
@@ -2108,12 +2542,51 @@ fn build_power_shelf_node_info(
 
 #[async_trait::async_trait]
 impl PowerShelfManager for RmsBackend {
+    async fn reset_bmc(
+        &self,
+        endpoints: &[BmcEndpoint],
+    ) -> Result<Vec<BmcOperationResult>, ComponentManagerError> {
+        self.core_component_manager
+            .as_ref()
+            .ok_or_else(|| {
+                ComponentManagerError::Unsupported(
+                    "BMC reset requires the Core Redfish manager".into(),
+                )
+            })?
+            .reset_bmc(endpoints)
+            .await
+    }
+
+    fn firmware_inventory_source(&self) -> Option<FirmwareInventorySource> {
+        Some(FirmwareInventorySource::Rms)
+    }
+
+    async fn get_firmware_inventory(
+        &self,
+        endpoints: &[PowerShelfEndpoint],
+    ) -> Result<Vec<ComponentFirmwareInventoryResult>, ComponentManagerError> {
+        self.read_power_shelf_firmware(endpoints).await
+    }
+
     fn power_state_source(&self) -> Option<crate::component_common::PowerStateSource> {
         Some(crate::component_common::PowerStateSource::Rms)
     }
 
     fn name(&self) -> &str {
         "rms"
+    }
+
+    fn firmware_job_source(&self) -> Option<FirmwareJobSource> {
+        Some(FirmwareJobSource::Rms)
+    }
+
+    #[instrument(skip(self, macs), fields(backend = "rms"))]
+    async fn get_firmware_jobs(
+        &self,
+        macs: &[MacAddress],
+    ) -> Result<Vec<ComponentFirmwareJobsResult>, ComponentManagerError> {
+        let deadline = Instant::now() + firmware_jobs::READ_TIMEOUT;
+        self.observe_firmware_jobs(macs, false, deadline).await
     }
 
     fn supports_firmware_object_json(&self) -> bool {
@@ -2126,6 +2599,7 @@ impl PowerShelfManager for RmsBackend {
         endpoints: &[PowerShelfEndpoint],
         action: PowerAction,
     ) -> Result<Vec<PowerShelfComponentResult>, ComponentManagerError> {
+        let operation = to_rms_power_operation(action)?;
         let macs: Vec<MacAddress> = endpoints.iter().map(|ep| ep.pmc_mac).collect();
         let mut ids = resolve_power_shelf_identities(&self.db, &macs).await?;
         // Power shelves with no `power_shelves` row yet (pre-ingestion) fall back
@@ -2140,7 +2614,6 @@ impl PowerShelfManager for RmsBackend {
         ids.extend(
             resolve_pre_ingestion_power_shelf_identities(&self.db, &pre_ingestion_macs).await?,
         );
-        let operation = to_rms_power_operation(action);
         let mut results = Vec::with_capacity(endpoints.len());
 
         for ep in endpoints {
@@ -2170,6 +2643,7 @@ impl PowerShelfManager for RmsBackend {
             };
 
             match red::instrumented(
+                &self.instrumentation,
                 "rms",
                 "batch_set_power_state",
                 self.client.batch_set_power_state(request),
@@ -2267,6 +2741,7 @@ impl PowerShelfManager for RmsBackend {
             };
 
             match red::instrumented(
+                &self.instrumentation,
                 "rms",
                 "apply_firmware_object",
                 self.client.apply_firmware_object(request),
@@ -2413,31 +2888,36 @@ impl PowerShelfManager for RmsBackend {
                 continue;
             };
 
-            let request = rms::GetFirmwareJobStatusRequest {
+            let request = rms::GetJobStatusRequest {
                 job_id: job_id.clone(),
+                include_child_job_states: false,
             };
 
-            match red::instrumented(
-                "rms",
-                "get_firmware_job_status",
-                self.client.get_firmware_job_status(request),
+            let trace_id = self
+                .firmware_trace_id(
+                    *pmc_mac,
+                    &RmsTrackedFirmwareJob::FirmwareObject(job_id.clone()),
+                )
+                .await;
+            match trace_propagation::correlation::resume(
+                trace_id,
+                red::instrumented(
+                    &self.instrumentation,
+                    "rms",
+                    "get_job_status",
+                    self.client.get_job_status(request),
+                ),
             )
             .await
             {
                 Ok(response) => {
-                    let status_success = response.status == rms::ReturnCode::Success as i32;
-                    let state = if status_success {
-                        map_rms_firmware_job_state(response.job_state)
-                    } else {
-                        FirmwareState::Unknown
-                    };
-                    let error = if response.error_message.is_empty() {
-                        (!status_success).then(|| {
-                            format!("RMS could not report status for firmware job {job_id}")
-                        })
-                    } else {
-                        Some(response.error_message)
-                    };
+                    let (state, error) = firmware_job_status_result(response, &job_id);
+                    self.finish_firmware_action(
+                        *pmc_mac,
+                        &RmsTrackedFirmwareJob::FirmwareObject(job_id.clone()),
+                        state,
+                    )
+                    .await;
                     statuses.push(PowerShelfFirmwareUpdateStatus {
                         pmc_mac: *pmc_mac,
                         state,
@@ -2456,7 +2936,16 @@ impl PowerShelfManager for RmsBackend {
                         pmc_mac: *pmc_mac,
                         state: FirmwareState::Unknown,
                         target_version: String::new(),
-                        error: Some(e.to_string()),
+                        error: Some(match &e {
+                            RackManagerError::ApiInvocationError(status)
+                                if status.code() == tonic::Code::NotFound =>
+                            {
+                                format!(
+                                    "RMS could not report status for firmware job {job_id}: {e}"
+                                )
+                            }
+                            _ => e.to_string(),
+                        }),
                     });
                 }
             }
@@ -2465,7 +2954,7 @@ impl PowerShelfManager for RmsBackend {
         Ok(statuses)
     }
 
-    #[instrument(skip(self), fields(backend = "rms"))]
+    #[instrument(skip(self, endpoints), fields(backend = "rms"))]
     async fn list_firmware(
         &self,
         endpoints: &[PowerShelfEndpoint],
@@ -2484,41 +2973,98 @@ impl PowerShelfManager for RmsBackend {
         ids.extend(
             resolve_pre_ingestion_power_shelf_identities(&self.db, &pre_ingestion_macs).await?,
         );
+
         let mut results = Vec::with_capacity(endpoints.len());
 
         for ep in endpoints {
-            let Some(identity) = ids.get(&ep.pmc_mac) else {
-                results.push(PowerShelfFirmwareVersions {
-                    pmc_mac: ep.pmc_mac,
-                    versions: vec![],
-                    error: Some(RMS_IDENTITY_LOOKUP_ERROR.into()),
-                });
-                continue;
+            let resolved = match self.resolve_switch_or_power_shelf_node(
+                &ids,
+                ep.pmc_mac,
+                SwitchOrPowerShelfRole::PowerShelf,
+            ) {
+                Ok(resolved) => resolved,
+                Err(error) => {
+                    results.push(PowerShelfFirmwareVersions {
+                        pmc_mac: ep.pmc_mac,
+                        versions: vec![],
+                        error: Some(error),
+                    });
+
+                    continue;
+                }
             };
 
-            let request = rms::GetNodeFirmwareInventoryRequest {
-                node_id: identity.node_id.clone(),
-                rack_id: identity.rack_id.clone(),
+            let request = rms::BatchGetFirmwareInventoryRequest {
+                nodes: Some(rms::NodeSet {
+                    nodes: vec![build_power_shelf_node_info(ep, &resolved)],
+                }),
+            };
+
+            // RMS errors can echo endpoint credentials. Sanitize them before
+            // RED logs the error or it reaches the per-shelf result.
+            let rpc = async {
+                self.client
+                    .batch_get_firmware_inventory(request)
+                    .await
+                    .map_err(|_| FirmwareReadError::ReadFailed)
             };
 
             match red::instrumented(
+                &self.instrumentation,
                 "rms",
-                "get_node_firmware_inventory",
-                self.client.get_node_firmware_inventory(request),
+                "batch_get_firmware_inventory",
+                rpc,
             )
             .await
             {
                 Ok(response) => {
-                    if response.status != rms::ReturnCode::Success as i32 {
+                    // An omitted summary defaults to Unspecified and fails the success check.
+                    let batch = response.response.unwrap_or_default();
+
+                    if batch.status != rms::ReturnCode::Success as i32 {
                         results.push(PowerShelfFirmwareVersions {
                             pmc_mac: ep.pmc_mac,
                             versions: vec![],
+                            // Batch and node messages can also echo credentials.
                             error: Some("RMS firmware inventory query failed".into()),
                         });
+
                         continue;
                     }
 
-                    let versions = response
+                    let mut inventories = response
+                        .nodes
+                        .into_iter()
+                        .filter(|node| node.node_id == resolved.identity.node_id);
+
+                    let inventory = inventories.next();
+
+                    if inventories.next().is_some() {
+                        results.push(PowerShelfFirmwareVersions {
+                            pmc_mac: ep.pmc_mac,
+                            versions: vec![],
+                            error: Some(
+                                "RMS returned duplicate firmware inventories for power shelf"
+                                    .into(),
+                            ),
+                        });
+
+                        continue;
+                    }
+
+                    let Some(inventory) = inventory else {
+                        results.push(PowerShelfFirmwareVersions {
+                            pmc_mac: ep.pmc_mac,
+                            versions: vec![],
+                            error: Some(
+                                "RMS returned no firmware inventory for power shelf".into(),
+                            ),
+                        });
+
+                        continue;
+                    };
+
+                    let versions = inventory
                         .firmware_list
                         .into_iter()
                         .map(|fi| fi.version)
@@ -2577,15 +3123,24 @@ impl PowerShelfManager for RmsBackend {
                 })
                 .collect())
         };
-        Ok(query_rms_power_states(self.client.as_ref(), &macs, prepare_nodes, deadline).await)
+        Ok(query_rms_power_states(
+            &self.instrumentation,
+            self.client.as_ref(),
+            &macs,
+            prepare_nodes,
+            deadline,
+        )
+        .await)
     }
 }
 
 /// Query all firmware object IDs from RMS.
 async fn list_firmware_object_ids(
+    instrumentation: &carbide_instrument::Instrumentation,
     client: &dyn RmsApi,
 ) -> Result<Vec<String>, ComponentManagerError> {
     let response = red::instrumented(
+        instrumentation,
         "rms",
         "list_firmware_objects",
         client.list_firmware_objects(rms::ListFirmwareObjectsRequest {
@@ -2784,6 +3339,7 @@ struct RmsPowerRead {
 /// individual preparation errors as entries. Whole-preparation errors fail all
 /// slots; failures after dispatch preserve observations from completed batches.
 async fn query_rms_power_states(
+    instrumentation: &carbide_instrument::Instrumentation,
     client: &dyn RmsApi,
     macs: &[MacAddress],
     prepare_nodes: impl Future<
@@ -2889,20 +3445,21 @@ async fn query_rms_power_states(
                     nodes: chunk.iter().map(|read| read.node.clone()).collect(),
                 }),
             };
-            let response = red::instrumented("rms", "batch_get_power_state", async {
-                timeout_at(deadline, client.batch_get_power_state(request))
-                    .await
-                    .map_err(|_| RMS_POWER_READ_TIMEOUT_ERROR.to_owned())?
-                    // RMS can echo endpoint credentials in a transport error.
-                    // Strip that text before RED logs and returns the failure.
-                    .map_err(|error| match error {
-                        RackManagerError::ApiInvocationError(status) => {
-                            format!("RMS power read RPC failed: {:?}", status.code())
-                        }
-                        RackManagerError::TlsError(_) => "RMS power read TLS failed".to_owned(),
-                    })
-            })
-            .await;
+            let response =
+                red::instrumented(instrumentation, "rms", "batch_get_power_state", async {
+                    timeout_at(deadline, client.batch_get_power_state(request))
+                        .await
+                        .map_err(|_| RMS_POWER_READ_TIMEOUT_ERROR.to_owned())?
+                        // RMS can echo endpoint credentials in a transport error.
+                        // Strip that text before RED logs and returns the failure.
+                        .map_err(|error| match error {
+                            RackManagerError::ApiInvocationError(status) => {
+                                format!("RMS power read RPC failed: {:?}", status.code())
+                            }
+                            RackManagerError::TlsError(_) => "RMS power read TLS failed".to_owned(),
+                        })
+                })
+                .await;
             for read in chunk {
                 let observed = match &response {
                     Ok(response) => rms_power_state_for_node(response, &read.node.node_id),
@@ -3214,7 +3771,7 @@ fn summarize_firmware_batch(
     let success = batch.status == rms::ReturnCode::Success as i32
         && stats.failed_nodes == 0
         && node_failure.is_none();
-    let job_id = node_job_id.or_else(|| (!batch.job_id.is_empty()).then_some(batch.job_id.clone()));
+    let job_id = node_job_id.or_else(|| (!batch.job_id.is_empty()).then(|| batch.job_id.clone()));
 
     if success {
         return (true, None, job_id);
@@ -3240,41 +3797,67 @@ fn summarize_firmware_batch(
     (false, Some(error), job_id)
 }
 
+/// Normalizes ordinary firmware polling while retaining the selected job's diagnostic.
+fn firmware_job_status_result(
+    response: rms::GetJobStatusResponse,
+    job_id: &str,
+) -> (FirmwareState, Option<String>) {
+    let Some(job) = select_firmware_job_status(response, job_id) else {
+        return (
+            FirmwareState::Unknown,
+            Some(format!(
+                "RMS could not report status for firmware job {job_id}"
+            )),
+        );
+    };
+
+    let state = map_rms_firmware_job_state(job.execution_state);
+
+    let error = if !job.error_message.is_empty() {
+        Some(job.error_message)
+    } else if state == FirmwareState::Unknown {
+        Some(format!(
+            "Unknown RMS firmware job state {} for job {job_id}",
+            job.execution_state
+        ))
+    } else {
+        None
+    };
+
+    (state, error)
+}
+
 async fn query_tracked_firmware_job_status(
+    instrumentation: &carbide_instrument::Instrumentation,
     client: &dyn RmsApi,
     switch_system_image_client: Option<&dyn RmsSwitchSystemImageStatusApi>,
     job: &RmsTrackedFirmwareJob,
 ) -> (FirmwareState, Option<String>) {
     match job {
         RmsTrackedFirmwareJob::FirmwareObject(job_id) => {
-            let request = rms::GetFirmwareJobStatusRequest {
+            let request = rms::GetJobStatusRequest {
                 job_id: job_id.clone(),
+                include_child_job_states: false,
             };
 
             match red::instrumented(
+                instrumentation,
                 "rms",
-                "get_firmware_job_status",
-                client.get_firmware_job_status(request),
+                "get_job_status",
+                client.get_job_status(request),
             )
             .await
             {
-                Ok(response) => {
-                    let status_success = response.status == rms::ReturnCode::Success as i32;
-                    let state = if status_success {
-                        map_rms_firmware_job_state(response.job_state)
-                    } else {
-                        // RMS returns a non-success response when the requested
-                        // firmware-object job ID is no longer tracked.
-                        FirmwareState::Failed
-                    };
-                    let error = if response.error_message.is_empty() {
-                        (!status_success).then(|| {
-                            format!("RMS could not report status for firmware job {job_id}")
-                        })
-                    } else {
-                        Some(response.error_message)
-                    };
-                    (state, error)
+                Ok(response) => firmware_job_status_result(response, job_id),
+                Err(RackManagerError::ApiInvocationError(status))
+                    if status.code() == tonic::Code::NotFound =>
+                {
+                    (
+                        FirmwareState::Failed,
+                        Some(format!(
+                            "RMS could not report status for firmware job {job_id}: {status}"
+                        )),
+                    )
                 }
                 Err(e) => (FirmwareState::Unknown, Some(e.to_string())),
             }
@@ -3291,6 +3874,7 @@ async fn query_tracked_firmware_job_status(
             };
 
             match red::instrumented(
+                instrumentation,
                 "rms",
                 "get_switch_system_image_job_status",
                 client.get_switch_system_image_job_status(request),
@@ -3532,12 +4116,51 @@ pub fn scale_up_fabric_service_statuses_from_rms(
 
 #[async_trait::async_trait]
 impl NvSwitchManager for RmsBackend {
+    async fn reset_bmc(
+        &self,
+        endpoints: &[SwitchEndpoint],
+    ) -> Result<Vec<BmcOperationResult>, ComponentManagerError> {
+        self.core_component_manager
+            .as_ref()
+            .ok_or_else(|| {
+                ComponentManagerError::Unsupported(
+                    "BMC reset requires the Core Redfish manager".into(),
+                )
+            })?
+            .reset_switch_bmc(endpoints)
+            .await
+    }
+
+    fn firmware_inventory_source(&self) -> Option<FirmwareInventorySource> {
+        Some(FirmwareInventorySource::Rms)
+    }
+
+    async fn get_firmware_inventory(
+        &self,
+        endpoints: &[SwitchEndpoint],
+    ) -> Result<Vec<ComponentFirmwareInventoryResult>, ComponentManagerError> {
+        self.read_switch_firmware(endpoints).await
+    }
+
     fn power_state_source(&self) -> Option<crate::component_common::PowerStateSource> {
         Some(crate::component_common::PowerStateSource::Rms)
     }
 
     fn name(&self) -> &str {
         "rms"
+    }
+
+    fn firmware_job_source(&self) -> Option<FirmwareJobSource> {
+        Some(FirmwareJobSource::Rms)
+    }
+
+    #[instrument(skip(self, macs), fields(backend = "rms"))]
+    async fn get_firmware_jobs(
+        &self,
+        macs: &[MacAddress],
+    ) -> Result<Vec<ComponentFirmwareJobsResult>, ComponentManagerError> {
+        let deadline = Instant::now() + firmware_jobs::READ_TIMEOUT;
+        self.observe_firmware_jobs(macs, true, deadline).await
     }
 
     fn supports_password_rotation(&self) -> bool {
@@ -3554,6 +4177,7 @@ impl NvSwitchManager for RmsBackend {
         endpoints: &[SwitchEndpoint],
         action: PowerAction,
     ) -> Result<Vec<SwitchComponentResult>, ComponentManagerError> {
+        let operation = to_rms_power_operation(action)?;
         let macs: Vec<MacAddress> = endpoints.iter().map(|ep| ep.bmc_mac).collect();
         let mut ids = resolve_switch_identities(&self.db, &macs).await?;
         // Switches with no `switches` row yet (pre-ingestion) fall back to the
@@ -3566,7 +4190,6 @@ impl NvSwitchManager for RmsBackend {
             .filter(|m| !ids.contains_key(m))
             .collect();
         ids.extend(resolve_pre_ingestion_switch_identities(&self.db, &pre_ingestion_macs).await?);
-        let operation = to_rms_power_operation(action);
         let mut results = Vec::with_capacity(endpoints.len());
         let hostnames = resolve_switch_machine_interface_hostnames(&self.db, endpoints).await?;
 
@@ -3598,6 +4221,7 @@ impl NvSwitchManager for RmsBackend {
             };
 
             match red::instrumented(
+                &self.instrumentation,
                 "rms",
                 "batch_set_power_state",
                 self.client.batch_set_power_state(request),
@@ -3696,6 +4320,7 @@ impl NvSwitchManager for RmsBackend {
                     options,
                 ) {
                     Ok(request) => match red::instrumented(
+                        &self.instrumentation,
                         "rms",
                         "apply_switch_system_image",
                         self.client.apply_switch_system_image(request),
@@ -3753,6 +4378,7 @@ impl NvSwitchManager for RmsBackend {
                 if let Some(system_image_job) = system_image_job {
                     staged_firmware_object = Some(StagedFirmwareObject::Staged {
                         system_image_job,
+                        trace_id: trace_propagation::correlation::current_id(),
                         config_json: bundle_version.to_owned(),
                         component_filters: component_filters.clone(),
                         options: options.clone(),
@@ -3780,6 +4406,7 @@ impl NvSwitchManager for RmsBackend {
                     &component_filters,
                 ) {
                     Ok(request) => match red::instrumented(
+                        &self.instrumentation,
                         "rms",
                         "apply_firmware_object",
                         self.client.apply_firmware_object(request),
@@ -3906,12 +4533,7 @@ impl NvSwitchManager for RmsBackend {
             let mut states = Vec::with_capacity(jobs.len());
             let mut errors = Vec::new();
             for job in &jobs {
-                let (state, error) = query_tracked_firmware_job_status(
-                    self.client.as_ref(),
-                    self.switch_system_image_client.as_deref(),
-                    job,
-                )
-                .await;
+                let (state, error) = self.poll_firmware_job(bmc_mac, job).await;
                 states.push(state);
                 if let Some(error) = error {
                     errors.push(error);
@@ -3930,12 +4552,7 @@ impl NvSwitchManager for RmsBackend {
                 .await
             {
                 Some(StagedFirmwareObjectOutcome::Submitted(job)) => {
-                    let (state, error) = query_tracked_firmware_job_status(
-                        self.client.as_ref(),
-                        self.switch_system_image_client.as_deref(),
-                        &job,
-                    )
-                    .await;
+                    let (state, error) = self.poll_firmware_job(bmc_mac, &job).await;
                     states.push(state);
                     if let Some(error) = error {
                         errors.push(error);
@@ -3952,7 +4569,19 @@ impl NvSwitchManager for RmsBackend {
                 Some(StagedFirmwareObjectOutcome::Waiting) => {
                     states.push(FirmwareState::InProgress)
                 }
-                None => {}
+                None => {
+                    // A concurrent poll may have published a follow-up after
+                    // our snapshot. Its state has not been polled here yet.
+                    if self
+                        .firmware_jobs
+                        .lock()
+                        .unwrap()
+                        .get(&bmc_mac)
+                        .is_some_and(|current| current.iter().any(|job| !jobs.contains(job)))
+                    {
+                        states.push(FirmwareState::InProgress);
+                    }
+                }
             }
 
             if states.is_empty() {
@@ -3972,7 +4601,7 @@ impl NvSwitchManager for RmsBackend {
 
     #[instrument(skip(self), fields(backend = "rms"))]
     async fn list_firmware_bundles(&self) -> Result<Vec<String>, ComponentManagerError> {
-        list_firmware_object_ids(self.client.as_ref()).await
+        list_firmware_object_ids(&self.instrumentation, self.client.as_ref()).await
     }
 
     #[instrument(skip(self, endpoints), fields(backend = "rms"))]
@@ -3999,7 +4628,14 @@ impl NvSwitchManager for RmsBackend {
                 })
                 .collect())
         };
-        Ok(query_rms_power_states(self.client.as_ref(), &macs, prepare_nodes, deadline).await)
+        Ok(query_rms_power_states(
+            &self.instrumentation,
+            self.client.as_ref(),
+            &macs,
+            prepare_nodes,
+            deadline,
+        )
+        .await)
     }
 
     #[instrument(skip(self), fields(backend = "rms"))]
@@ -4040,6 +4676,7 @@ impl NvSwitchManager for RmsBackend {
             };
 
             match red::instrumented(
+                &self.instrumentation,
                 "rms",
                 "batch_get_node_device_info",
                 self.client.batch_get_node_device_info(request),
@@ -4051,7 +4688,7 @@ impl NvSwitchManager for RmsBackend {
                         let summary = if info.message.is_empty() {
                             format!("status {}", info.status)
                         } else {
-                            info.message.clone()
+                            info.message
                         };
                         results.push(SwitchSlotAndTrayResult {
                             bmc_mac: ep.bmc_mac,
@@ -4097,8 +4734,11 @@ impl NvSwitchManager for RmsBackend {
         domain_name: Option<&str>,
         services: Option<&[i32]>,
     ) -> Result<String, ComponentManagerError> {
-        let ids =
-            resolve_switch_identities(&self.db, std::slice::from_ref(&endpoint.bmc_mac)).await?;
+        let ids = resolve_switch_certificate_identities(
+            &self.db,
+            std::slice::from_ref(&endpoint.bmc_mac),
+        )
+        .await?;
 
         let resolved = match self.resolve_switch_or_power_shelf_node(
             &ids,
@@ -4124,6 +4764,7 @@ impl NvSwitchManager for RmsBackend {
         let node_id = device.node_id.clone();
 
         rms_configure_switch_certificate(
+            &self.instrumentation,
             self.client.as_ref(),
             vec![device],
             Some(&node_id),
@@ -4153,8 +4794,15 @@ impl NvSwitchManager for RmsBackend {
             .await
             .map_err(|error| ComponentManagerError::RejectedBeforeDispatch(error.to_string()))?;
 
-        rms_configure_switch_certificate(self.client.as_ref(), nodes, None, domain_name, services)
-            .await
+        rms_configure_switch_certificate(
+            &self.instrumentation,
+            self.client.as_ref(),
+            nodes,
+            None,
+            domain_name,
+            services,
+        )
+        .await
     }
 
     #[instrument(skip(self), fields(backend = "rms", job_id))]
@@ -4162,7 +4810,12 @@ impl NvSwitchManager for RmsBackend {
         &self,
         job_id: &str,
     ) -> Result<ConfigureSwitchCertificateJobStatus, ComponentManagerError> {
-        rms_get_configure_switch_certificate_job_status(self.client.as_ref(), job_id).await
+        rms_get_configure_switch_certificate_job_status(
+            self.client.as_ref(),
+            job_id,
+            &self.instrumentation,
+        )
+        .await
     }
 
     #[instrument(skip(self, endpoints, domain_name), fields(backend = "rms"))]
@@ -4170,109 +4823,9 @@ impl NvSwitchManager for RmsBackend {
         &self,
         endpoints: &[SwitchEndpoint],
         domain_name: Option<&str>,
-    ) -> Result<Vec<SwitchComponentResult>, ComponentManagerError> {
-        if endpoints.is_empty() {
-            return Err(ComponentManagerError::InvalidArgument(
-                "SDN reset requires at least one endpoint".into(),
-            ));
-        }
-        if domain_name.is_some_and(|domain| domain.trim().is_empty()) {
-            return Err(ComponentManagerError::InvalidArgument(
-                "SDN certificate domain must be non-empty when supplied".into(),
-            ));
-        }
-        let macs: Vec<_> = endpoints.iter().map(|endpoint| endpoint.bmc_mac).collect();
-        let mut identities = resolve_switch_identities(&self.db, &macs).await?;
-        let pre_ingestion_macs: Vec<_> = macs
-            .into_iter()
-            .filter(|mac| !identities.contains_key(mac))
-            .collect();
-        identities
-            .extend(resolve_pre_ingestion_switch_identities(&self.db, &pre_ingestion_macs).await?);
-        let hostnames = resolve_switch_machine_interface_hostnames(&self.db, endpoints).await?;
-
-        let mut switches = Vec::new();
-        let mut results = Vec::with_capacity(endpoints.len());
-        for endpoint in endpoints {
-            let resolved = match self.resolve_switch_or_power_shelf_node(
-                &identities,
-                endpoint.bmc_mac,
-                SwitchOrPowerShelfRole::Switch,
-            ) {
-                Ok(resolved) => resolved,
-                Err(error) => {
-                    results.push(SwitchComponentResult {
-                        bmc_mac: endpoint.bmc_mac,
-                        success: false,
-                        error: Some(ComponentManagerError::RejectedBeforeDispatch(error)),
-                    });
-                    continue;
-                }
-            };
-            let node = build_switch_node_info(
-                endpoint,
-                &resolved,
-                hostnames.get(&endpoint.nvos_mac).cloned(),
-            );
-            switches.push((endpoint.bmc_mac, node));
-        }
-
-        if switches.is_empty() {
-            return Ok(results);
-        }
-        let submitted_macs: Vec<_> = switches.iter().map(|(bmc_mac, _)| *bmc_mac).collect();
-        let submission =
-            rms_batch_reset_switch_sdn_factory_default(self.client.as_ref(), switches, domain_name)
-                .await;
-        let responses = match submission {
-            Ok(responses) => responses,
-            Err(error) => {
-                for bmc_mac in submitted_macs {
-                    results.push(SwitchComponentResult {
-                        bmc_mac,
-                        success: false,
-                        error: Some(error.clone()),
-                    });
-                }
-                return Ok(results);
-            }
-        };
-        for response in responses {
-            let mut result = response.result;
-            let bmc_mac = result.bmc_mac;
-            if result.success {
-                // Only accepted switches replace their previous job references.
-                let saved = match response.parent_job_id {
-                    Some(parent_job_id) => db::direct_dispatch_rms_job::save(
-                        &self.db,
-                        bmc_mac,
-                        RmsJobKind::SwitchSdnFactoryReset,
-                        &parent_job_id,
-                    )
-                    .await
-                    .map_err(|error| {
-                        tracing::error!(
-                            %bmc_mac,
-                            rms_job_id = %parent_job_id,
-                            %error,
-                            "could not record component reset job"
-                        );
-                        ComponentManagerError::OperationOutcomeUnknown(format!(
-                            "RMS accepted the reset but NICo could not record its reference: {error}; do not automatically resubmit"
-                        ))
-                    }),
-                    None => Err(ComponentManagerError::OperationOutcomeUnknown(
-                        "RMS accepted the SDN reset but returned no job reference".into(),
-                    )),
-                };
-                if let Err(error) = saved {
-                    result.success = false;
-                    result.error = Some(error);
-                }
-            }
-            results.push(result);
-        }
-        Ok(results)
+    ) -> Result<Vec<SwitchResetResponse>, ComponentManagerError> {
+        self.submit_switch_reset_batch(endpoints, RmsJobKind::SwitchSdnFactoryReset, domain_name)
+            .await
     }
 
     #[instrument(skip(self, bmc_macs), fields(backend = "rms"))]
@@ -4280,28 +4833,17 @@ impl NvSwitchManager for RmsBackend {
         &self,
         bmc_macs: &[MacAddress],
     ) -> Result<Vec<ComponentResetStatus>, ComponentManagerError> {
-        if bmc_macs.is_empty() {
-            return Ok(Vec::new());
-        }
-        let switch_ids: HashMap<_, _> = db::switch::find_ids_by_bmc_macs(&self.db, bmc_macs)
+        self.get_component_reset_status(bmc_macs, RmsJobKind::SwitchSdnFactoryReset)
             .await
-            .map_err(|error| {
-                ComponentManagerError::Internal(format!(
-                    "failed to resolve switch reset identities: {error}"
-                ))
-            })?
-            .into_iter()
-            .map(|row| (row.bmc_mac_address, row.id))
-            .collect();
+    }
 
-        let mut statuses = Vec::with_capacity(bmc_macs.len());
-        for &bmc_mac in bmc_macs {
-            let state = self
-                .get_sdn_factory_reset_status_for_switch(bmc_mac, switch_ids.get(&bmc_mac).copied())
-                .await;
-            statuses.push(ComponentResetStatus { bmc_mac, state });
-        }
-        Ok(statuses)
+    #[instrument(skip(self, bmc_macs), fields(backend = "rms"))]
+    async fn get_nvos_factory_reset_status(
+        &self,
+        bmc_macs: &[MacAddress],
+    ) -> Result<Vec<ComponentResetStatus>, ComponentManagerError> {
+        self.get_component_reset_status(bmc_macs, RmsJobKind::SwitchNvosFactoryReset)
+            .await
     }
 
     #[instrument(skip(self, endpoints, tls_server_domain), fields(backend = "rms"))]
@@ -4309,35 +4851,13 @@ impl NvSwitchManager for RmsBackend {
         &self,
         endpoints: &[SwitchEndpoint],
         tls_server_domain: Option<&str>,
-    ) -> Result<String, ComponentManagerError> {
-        if endpoints.is_empty() {
-            return Err(ComponentManagerError::InvalidArgument(
-                "switch factory reset requires at least one endpoint".to_string(),
-            ));
-        }
-
-        let macs: Vec<MacAddress> = endpoints.iter().map(|endpoint| endpoint.bmc_mac).collect();
-        let identities = resolve_switch_identities(&self.db, &macs).await?;
-        let hostnames = resolve_switch_machine_interface_hostnames(&self.db, endpoints).await?;
-        let mut nodes = Vec::with_capacity(endpoints.len());
-
-        for endpoint in endpoints {
-            let resolved = self
-                .resolve_switch_or_power_shelf_node(
-                    &identities,
-                    endpoint.bmc_mac,
-                    SwitchOrPowerShelfRole::Switch,
-                )
-                .map_err(ComponentManagerError::Internal)?;
-
-            nodes.push(build_switch_node_info(
-                endpoint,
-                &resolved,
-                hostnames.get(&endpoint.nvos_mac).cloned(),
-            ));
-        }
-
-        rms_batch_reset_switch_factory_default(self.client.as_ref(), nodes, tls_server_domain).await
+    ) -> Result<Vec<SwitchResetResponse>, ComponentManagerError> {
+        self.submit_switch_reset_batch(
+            endpoints,
+            RmsJobKind::SwitchNvosFactoryReset,
+            tls_server_domain,
+        )
+        .await
     }
 
     #[instrument(skip(self), fields(backend = "rms", job_id))]
@@ -4345,7 +4865,8 @@ impl NvSwitchManager for RmsBackend {
         &self,
         job_id: &str,
     ) -> Result<SwitchFactoryResetJobStatus, ComponentManagerError> {
-        rms_get_switch_factory_reset_job_status(self.client.as_ref(), job_id).await
+        rms_get_switch_factory_reset_job_status(&self.instrumentation, self.client.as_ref(), job_id)
+            .await
     }
 
     #[instrument(skip(self, endpoints, services), fields(backend = "rms"))]
@@ -4372,7 +4893,7 @@ impl NvSwitchManager for RmsBackend {
             ComponentManagerError::RejectedBeforeDispatch(error.to_string())
         };
         let macs: Vec<MacAddress> = endpoints.iter().map(|endpoint| endpoint.bmc_mac).collect();
-        let identities = resolve_switch_identities(&self.db, &macs)
+        let identities = resolve_switch_certificate_identities(&self.db, &macs)
             .await
             .map_err(reject)?;
         let hostnames = resolve_switch_machine_interface_hostnames(&self.db, endpoints)
@@ -4396,7 +4917,8 @@ impl NvSwitchManager for RmsBackend {
             ));
         }
 
-        rms_batch_disable_switch_mtls(self.client.as_ref(), nodes, services).await
+        rms_batch_disable_switch_mtls(&self.instrumentation, self.client.as_ref(), nodes, services)
+            .await
     }
 
     #[instrument(skip(self), fields(backend = "rms", job_id))]
@@ -4404,7 +4926,8 @@ impl NvSwitchManager for RmsBackend {
         &self,
         job_id: &str,
     ) -> Result<SwitchMtlsDisableJobStatus, ComponentManagerError> {
-        rms_get_switch_mtls_disable_job_status(self.client.as_ref(), job_id).await
+        rms_get_switch_mtls_disable_job_status(&self.instrumentation, self.client.as_ref(), job_id)
+            .await
     }
 
     #[instrument(skip(self, endpoints, topology), fields(backend = "rms"))]
@@ -4416,6 +4939,7 @@ impl NvSwitchManager for RmsBackend {
         let nodes = self.resolve_scale_up_fabric_nodes(endpoints).await?;
 
         let response = red::instrumented(
+            &self.instrumentation,
             "rms",
             "configure_scale_up_fabric_manager_v2",
             self.client.configure_scale_up_fabric_manager_v2(
@@ -4443,6 +4967,7 @@ impl NvSwitchManager for RmsBackend {
         job_id: &str,
     ) -> Result<Option<ScaleUpFabricManagerJobStatus>, ComponentManagerError> {
         let response = match red::instrumented(
+            &self.instrumentation,
             "rms",
             "get_job_status",
             self.client.get_job_status(rms::GetJobStatusRequest {
@@ -4471,6 +4996,7 @@ impl NvSwitchManager for RmsBackend {
         let nodes = self.resolve_scale_up_fabric_nodes(endpoints).await?;
 
         let response = red::instrumented(
+            &self.instrumentation,
             "rms",
             "get_scale_up_fabric_status",
             self.client
@@ -4492,6 +5018,7 @@ impl NvSwitchManager for RmsBackend {
         let nodes = self.resolve_scale_up_fabric_nodes(endpoints).await?;
 
         let response = red::instrumented(
+            &self.instrumentation,
             "rms",
             "batch_get_scale_up_fabric_service_status",
             self.client.batch_get_scale_up_fabric_service_status(
@@ -4511,8 +5038,22 @@ impl NvSwitchManager for RmsBackend {
         endpoint: &SwitchEndpoint,
         next_password: &str,
     ) -> Result<String, ComponentManagerError> {
-        let identities =
-            resolve_switch_identities(&self.db, std::slice::from_ref(&endpoint.bmc_mac)).await?;
+        let macs = std::slice::from_ref(&endpoint.bmc_mac);
+        let mut identities = resolve_switch_identities(&self.db, macs).await?;
+        // Initial password rotation precedes managed switch creation. A managed
+        // row with missing rack metadata must not fall back to expected inventory.
+        if !identities.contains_key(&endpoint.bmc_mac)
+            && db::switch::find_ids_by_bmc_macs(&self.db, macs)
+                .await
+                .map_err(|error| {
+                    ComponentManagerError::Internal(format!(
+                        "failed to look up switch for password rotation: {error}"
+                    ))
+                })?
+                .is_empty()
+        {
+            identities.extend(resolve_pre_ingestion_switch_identities(&self.db, macs).await?);
+        }
 
         let resolved = self
             .resolve_switch_or_power_shelf_node(
@@ -4533,6 +5074,7 @@ impl NvSwitchManager for RmsBackend {
         );
 
         rms_ensure_switch_password_rotation(
+            &self.instrumentation,
             self.client.as_ref(),
             device,
             &endpoint.nvos_credentials,
@@ -4546,7 +5088,12 @@ impl NvSwitchManager for RmsBackend {
         &self,
         job_id: &str,
     ) -> Result<SwitchPasswordRotationState, ComponentManagerError> {
-        rms_get_switch_password_rotation_job_status(self.client.as_ref(), job_id).await
+        rms_get_switch_password_rotation_job_status(
+            &self.instrumentation,
+            self.client.as_ref(),
+            job_id,
+        )
+        .await
     }
 }
 
@@ -4556,6 +5103,7 @@ impl NvSwitchManager for RmsBackend {
 /// response without a job ID is not accepted as convergence evidence because
 /// older RMS builds used that shape for non-resumable synchronous work.
 async fn rms_ensure_switch_password_rotation(
+    instrumentation: &carbide_instrument::Instrumentation,
     client: &dyn RmsApi,
     device: rms::NodeInfo,
     current_credentials: &Credentials,
@@ -4582,6 +5130,7 @@ async fn rms_ensure_switch_password_rotation(
     };
 
     let response = red::instrumented(
+        instrumentation,
         "rms",
         "update_switch_system_password",
         client.update_switch_system_password(request),
@@ -4638,70 +5187,116 @@ fn map_rms_password_rotation_state(job: &rms::JobStatus) -> SwitchPasswordRotati
     }
 }
 
-/// Submits a reset batch and associates each RMS outcome with its switch's MAC.
-async fn rms_batch_reset_switch_sdn_factory_default(
+/// Submits switch resets and associates each admission result with its BMC MAC.
+async fn rms_batch_reset_switch(
+    instrumentation: &carbide_instrument::Instrumentation,
     client: &dyn RmsApi,
     switches: Vec<(MacAddress, rms::NodeInfo)>,
+    job_kind: RmsJobKind,
     domain_name: Option<&str>,
 ) -> Result<Vec<SwitchResetResponse>, ComponentManagerError> {
-    let submitted_switches: HashMap<_, _> = switches
+    let submitted_switches: Vec<_> = switches
         .iter()
-        .map(|(bmc_mac, node)| (node.node_id.clone(), *bmc_mac))
+        .map(|(bmc_mac, node)| (*bmc_mac, node.node_id.clone()))
         .collect();
-    let submitted_node_ids: Vec<_> = switches
-        .iter()
-        .map(|(_, node)| node.node_id.clone())
-        .collect();
-    let request = rms::BatchResetSwitchSdnFactoryDefaultRequest {
-        nodes: Some(rms::NodeSet {
-            nodes: switches.into_iter().map(|(_, node)| node).collect(),
-        }),
-        domain: domain_name.map(str::to_owned),
-    };
-    let response = red::instrumented(
-        "rms",
-        "batch_reset_switch_sdn_factory_default",
-        client.batch_reset_switch_sdn_factory_default(request),
-    )
-    .await
-    .map_err(|error| match error {
-        RackManagerError::ApiInvocationError(status)
-            if status.code() == tonic::Code::Unimplemented =>
-        {
-            ComponentManagerError::Unsupported(
-                "RMS does not support switch SDN factory reset".into(),
-            )
-        }
-        error => ComponentManagerError::OperationOutcomeUnknown(format!(
-            "RMS switch SDN factory-reset submission returned no observable result: {error}"
-        )),
-    })?;
-
-    let batch = response.response.ok_or_else(|| {
-        ComponentManagerError::OperationOutcomeUnknown(
-            "RMS switch SDN factory-reset response is missing its batch response".into(),
+    let nodes = Some(rms::NodeSet {
+        nodes: switches.into_iter().map(|(_, node)| node).collect(),
+    });
+    let domain = domain_name.map(str::to_owned);
+    let job_labels = job_kind.to_labels()?;
+    let response = match job_kind {
+        RmsJobKind::SwitchSdnFactoryReset => red::instrumented(
+            instrumentation,
+            "rms",
+            "batch_reset_switch_sdn_factory_default",
+            client.batch_reset_switch_sdn_factory_default(
+                rms::BatchResetSwitchSdnFactoryDefaultRequest { nodes, domain },
+            ),
         )
-    })?;
-
-    if let Err(error) = validate_sdn_reset_batch_response(&batch, &submitted_node_ids) {
-        // Preserve a candidate handle for investigation without recording
-        // it as an accepted reset.
-        if !batch.job_id.trim().is_empty() {
-            tracing::warn!(
-                rms_job_id = %batch.job_id,
-                error,
-                "RMS SDN reset response was ambiguous; inspect candidate job before retrying"
-            );
+        .await
+        .map(|response| response.response),
+        RmsJobKind::SwitchNvosFactoryReset => red::instrumented(
+            instrumentation,
+            "rms",
+            "batch_reset_switch_factory_default",
+            client.batch_reset_switch_factory_default(rms::BatchResetSwitchFactoryDefaultRequest {
+                nodes,
+                domain,
+                allow_ssh_fallback: true,
+            }),
+        )
+        .await
+        .map(|response| response.response),
+        RmsJobKind::FirmwareObject | RmsJobKind::SwitchSystemImage => {
+            return Err(ComponentManagerError::Internal(format!(
+                "expected a reset job kind, got {job_kind:?}"
+            )));
         }
-        return Err(ComponentManagerError::OperationOutcomeUnknown(format!(
-            "RMS switch SDN factory-reset response {error}"
-        )));
-    }
+    };
+    let batch = response
+        .map_err(|error| match error {
+            // Only Unimplemented proves that the submission accepted no reset work.
+            RackManagerError::ApiInvocationError(status)
+                if status.code() == tonic::Code::Unimplemented =>
+            {
+                ComponentManagerError::Unsupported(format!(
+                    "RMS does not support {}",
+                    job_labels.operation
+                ))
+            }
+            error => ComponentManagerError::OperationOutcomeUnknown(format!(
+                "RMS {} submission returned no observable result: {error}",
+                job_labels.operation
+            )),
+        })?
+        .ok_or_else(|| {
+            ComponentManagerError::OperationOutcomeUnknown(format!(
+                "RMS {} response is missing its batch response",
+                job_labels.operation
+            ))
+        })?;
+    interpret_switch_reset_response(batch, submitted_switches, job_kind)
+}
+
+/// Interprets action-specific RMS admission records into common per-switch results.
+fn interpret_switch_reset_response(
+    batch: rms::NodeBatchResponse,
+    submitted_switches: Vec<(MacAddress, String)>,
+    job_kind: RmsJobKind,
+) -> Result<Vec<SwitchResetResponse>, ComponentManagerError> {
+    let job_labels = job_kind.to_labels()?;
     let node_results_by_id: HashMap<_, _> = batch
         .node_results
         .iter()
         .map(|result| (result.node_id.as_str(), result))
         .collect();
+    let validation = if job_kind == RmsJobKind::SwitchSdnFactoryReset {
+        let submitted_node_ids: Vec<_> = submitted_switches
+            .iter()
+            .map(|(_, node_id)| node_id.clone())
+            .collect();
+        validate_sdn_reset_batch_response(&batch, &submitted_node_ids)
+    } else if node_results_by_id.len() != batch.node_results.len() {
+        Err("contains duplicate node IDs")
+    } else {
+        Ok(())
+    };
+    if let Err(error) = validation {
+        // Preserve a candidate handle for investigation without recording
+        // it as an accepted reset.
+        if !batch.job_id.trim().is_empty() {
+            tracing::warn!(
+                rms_job_id = %batch.job_id,
+                operation = job_labels.operation,
+                error,
+                "RMS reset response was ambiguous; inspect candidate job before retrying"
+            );
+        }
+        return Err(ComponentManagerError::OperationOutcomeUnknown(format!(
+            "RMS {} response {error}",
+            job_labels.operation
+        )));
+    }
     let all_rejected = batch
         .stats
         .as_ref()
@@ -4710,21 +5305,45 @@ async fn rms_batch_reset_switch_sdn_factory_default(
 
     Ok(submitted_switches
         .into_iter()
-        .map(|(node_id, bmc_mac)| {
-            let rejection = node_results_by_id
-                .get(node_id.as_str())
-                .filter(|result| result.status == rms::ReturnCode::Failure as i32);
-            // RMS can reject the whole batch before producing individual records.
-            let error = if all_rejected || rejection.is_some() {
-                let reason = rejection
-                    .map(|result| result.error_message.as_str())
-                    .filter(|message| !message.is_empty())
-                    .unwrap_or(&batch.message);
-                Some(ComponentManagerError::RejectedBeforeDispatch(format!(
-                    "RMS rejected SDN reset for node {node_id}: {reason}"
-                )))
-            } else {
-                None
+        .map(|(bmc_mac, node_id)| {
+            let node_result = node_results_by_id.get(node_id.as_str());
+            let status = match job_kind {
+                // SDN lists only rejections. Validated counts establish whether
+                // an omitted node was accepted or the entire batch was rejected.
+                RmsJobKind::SwitchSdnFactoryReset => {
+                    Some(if all_rejected || node_result.is_some() {
+                        rms::ReturnCode::Failure
+                    } else {
+                        rms::ReturnCode::Success
+                    })
+                }
+                // NVOS explicitly reports every accepted or rejected node.
+                RmsJobKind::SwitchNvosFactoryReset => {
+                    node_result.and_then(|result| rms::ReturnCode::try_from(result.status).ok())
+                }
+                RmsJobKind::FirmwareObject | RmsJobKind::SwitchSystemImage => None,
+            };
+            let error = match status {
+                Some(rms::ReturnCode::Failure) => {
+                    let reason = node_result
+                        .map(|result| result.error_message.as_str())
+                        .filter(|message| !message.is_empty())
+                        .unwrap_or(&batch.message);
+                    Some(ComponentManagerError::RejectedBeforeDispatch(format!(
+                        "RMS rejected {} for node {node_id}: {reason}",
+                        job_labels.operation
+                    )))
+                }
+                Some(rms::ReturnCode::Success) if parent_job_id.is_some() => None,
+                Some(rms::ReturnCode::Success) => {
+                    Some(ComponentManagerError::OperationOutcomeUnknown(
+                        "RMS accepted the reset but returned no job reference".into(),
+                    ))
+                }
+                _ => Some(ComponentManagerError::OperationOutcomeUnknown(format!(
+                    "RMS did not establish {} acceptance for node {node_id}",
+                    job_labels.operation
+                ))),
             };
             SwitchResetResponse {
                 result: SwitchComponentResult {
@@ -4782,62 +5401,6 @@ fn validate_sdn_reset_batch_response(
     Ok(())
 }
 
-/// Submits a factory-reset batch and requires RMS to return a job ID.
-///
-/// `tls_server_domain` overrides the RMS switch domain. If omitted, RMS uses its
-/// configured domain.
-/// The request enables SSH fallback for NVUE connection or TLS failures before
-/// reset submission.
-async fn rms_batch_reset_switch_factory_default(
-    client: &dyn RmsApi,
-    nodes: Vec<rms::NodeInfo>,
-    tls_server_domain: Option<&str>,
-) -> Result<String, ComponentManagerError> {
-    let request = rms::BatchResetSwitchFactoryDefaultRequest {
-        allow_ssh_fallback: true,
-        nodes: Some(rms::NodeSet { nodes }),
-        domain: tls_server_domain.map(str::to_owned),
-    };
-
-    let response = red::instrumented(
-        "rms",
-        "batch_reset_switch_factory_default",
-        client.batch_reset_switch_factory_default(request),
-    )
-    .await
-    .map_err(|error| match error {
-        // The contract guarantees that an unimplemented RPC accepted no reset work.
-        // Other status or transport failures can arrive after dispatch, so they must
-        // not invite an automatic retry of this destructive operation.
-        RackManagerError::ApiInvocationError(status)
-            if status.code() == tonic::Code::Unimplemented =>
-        {
-            ComponentManagerError::Unsupported(
-                "RMS does not support switch factory reset".to_string(),
-            )
-        }
-        _ => ComponentManagerError::OperationOutcomeUnknown(
-            "RMS switch factory-reset submission returned no durable job ID".to_string(),
-        ),
-    })?;
-
-    let batch = response.response.ok_or_else(|| {
-        ComponentManagerError::OperationOutcomeUnknown(
-            "RMS switch factory-reset submission returned no operation response or job ID"
-                .to_string(),
-        )
-    })?;
-
-    if !batch.job_id.trim().is_empty() {
-        return Ok(batch.job_id);
-    }
-
-    Err(ComponentManagerError::OperationOutcomeUnknown(format!(
-        "RMS switch factory-reset submission returned no job ID (status {}); the operation outcome is unknown",
-        batch.status
-    )))
-}
-
 /// Names an asynchronous switch operation in aggregated RMS job diagnostics.
 #[derive(Clone, Copy)]
 struct RmsSwitchJobLabels {
@@ -4846,6 +5409,22 @@ struct RmsSwitchJobLabels {
 
     /// Noun for the outcome that cannot be established, such as `reset`.
     outcome: &'static str,
+}
+
+trait RmsJobKindExt {
+    fn to_labels(self) -> Result<RmsSwitchJobLabels, ComponentManagerError>;
+}
+
+impl RmsJobKindExt for RmsJobKind {
+    fn to_labels(self) -> Result<RmsSwitchJobLabels, ComponentManagerError> {
+        match self {
+            Self::SwitchSdnFactoryReset => Ok(SDN_RESET_JOB_LABELS),
+            Self::SwitchNvosFactoryReset => Ok(FACTORY_RESET_JOB_LABELS),
+            Self::FirmwareObject | Self::SwitchSystemImage => Err(ComponentManagerError::Internal(
+                format!("expected a reset job kind, got {self:?}"),
+            )),
+        }
+    }
 }
 
 const SDN_RESET_JOB_LABELS: RmsSwitchJobLabels = RmsSwitchJobLabels {
@@ -5042,6 +5621,7 @@ fn summarize_rms_switch_mtls_disable_jobs(
 /// not prove that the operation never started, so those cases preserve the unknown
 /// outcome.
 async fn rms_get_switch_job_tree(
+    instrumentation: &carbide_instrument::Instrumentation,
     client: &dyn RmsApi,
     labels: RmsSwitchJobLabels,
     job_id: &str,
@@ -5058,7 +5638,14 @@ async fn rms_get_switch_job_tree(
         include_child_job_states: true,
     };
 
-    match red::instrumented("rms", "get_job_status", client.get_job_status(request)).await {
+    match red::instrumented(
+        instrumentation,
+        "rms",
+        "get_job_status",
+        client.get_job_status(request),
+    )
+    .await
+    {
         Ok(response) => Ok(response.job_states),
         Err(RackManagerError::ApiInvocationError(status)) => match status.code() {
             tonic::Code::NotFound => Err(ComponentManagerError::OperationOutcomeUnknown(format!(
@@ -5096,26 +5683,31 @@ async fn rms_get_switch_job_tree(
 
 /// Reads and aggregates the RMS parent and child states for a factory reset.
 async fn rms_get_switch_factory_reset_job_status(
+    instrumentation: &carbide_instrument::Instrumentation,
     client: &dyn RmsApi,
     job_id: &str,
 ) -> Result<SwitchFactoryResetJobStatus, ComponentManagerError> {
-    let jobs = rms_get_switch_job_tree(client, FACTORY_RESET_JOB_LABELS, job_id).await?;
+    let jobs =
+        rms_get_switch_job_tree(instrumentation, client, FACTORY_RESET_JOB_LABELS, job_id).await?;
 
     summarize_rms_switch_factory_reset_jobs(job_id, &jobs)
 }
 
 /// Reads and aggregates the RMS parent and child states for an mTLS disable.
 async fn rms_get_switch_mtls_disable_job_status(
+    instrumentation: &carbide_instrument::Instrumentation,
     client: &dyn RmsApi,
     job_id: &str,
 ) -> Result<SwitchMtlsDisableJobStatus, ComponentManagerError> {
-    let jobs = rms_get_switch_job_tree(client, MTLS_DISABLE_JOB_LABELS, job_id).await?;
+    let jobs =
+        rms_get_switch_job_tree(instrumentation, client, MTLS_DISABLE_JOB_LABELS, job_id).await?;
 
     summarize_rms_switch_mtls_disable_jobs(job_id, &jobs)
 }
 
 /// Submits one mTLS-disable batch and requires a durable job handle.
 async fn rms_batch_disable_switch_mtls(
+    instrumentation: &carbide_instrument::Instrumentation,
     client: &dyn RmsApi,
     nodes: Vec<rms::NodeInfo>,
     services: &[i32],
@@ -5126,6 +5718,7 @@ async fn rms_batch_disable_switch_mtls(
     };
 
     let response = red::instrumented(
+        instrumentation,
         "rms",
         "batch_disable_switch_mtls",
         client.batch_disable_switch_mtls(request),
@@ -5246,6 +5839,7 @@ fn summarize_password_rotation_jobs(
 
 /// Reads and classifies the latest password-rotation job observation.
 async fn rms_get_switch_password_rotation_job_status(
+    instrumentation: &carbide_instrument::Instrumentation,
     client: &dyn RmsApi,
     job_id: &str,
 ) -> Result<SwitchPasswordRotationState, ComponentManagerError> {
@@ -5260,7 +5854,14 @@ async fn rms_get_switch_password_rotation_job_status(
         include_child_job_states: true,
     };
 
-    match red::instrumented("rms", "get_job_status", client.get_job_status(request)).await {
+    match red::instrumented(
+        instrumentation,
+        "rms",
+        "get_job_status",
+        client.get_job_status(request),
+    )
+    .await
+    {
         Ok(response) => Ok(summarize_password_rotation_jobs(
             job_id,
             &response.job_states,
@@ -5333,6 +5934,7 @@ fn map_rms_configure_switch_certificate_job_state(
 }
 
 async fn rms_configure_switch_certificate(
+    instrumentation: &carbide_instrument::Instrumentation,
     client: &dyn RmsApi,
     nodes: Vec<rms::NodeInfo>,
     node_id: Option<&str>,
@@ -5353,6 +5955,7 @@ async fn rms_configure_switch_certificate(
     };
 
     let response = red::instrumented(
+        instrumentation,
         "rms",
         "configure_switch_certificate",
         client.configure_switch_certificate(request),
@@ -5373,16 +5976,20 @@ async fn rms_configure_switch_certificate(
     });
 
     let batch = response.response.ok_or_else(|| {
-        let jobs = response
+        let mut message = "RMS switch certificate submission returned no batch result".to_string();
+        for (index, job) in response
             .jobs
             .iter()
             .filter(|job| !job.job_id.trim().is_empty())
-            .map(|job| format!("node {}: job {}", job.node_id, job.job_id))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let mut message = "RMS switch certificate submission returned no batch result".to_string();
-        if !jobs.is_empty() {
-            message.push_str(&format!("; returned node jobs: {jobs}"));
+            .enumerate()
+        {
+            message.push_str(if index == 0 {
+                "; returned node jobs: "
+            } else {
+                ", "
+            });
+            write!(message, "node {}: job {}", job.node_id, job.job_id)
+                .expect("writing to a String cannot fail");
         }
         ComponentManagerError::OperationOutcomeUnknown(message)
     })?;
@@ -5501,12 +6108,14 @@ fn certificate_node_failures(
 async fn rms_get_configure_switch_certificate_job_status(
     client: &dyn RmsApi,
     job_id: &str,
+    instrumentation: &carbide_instrument::Instrumentation,
 ) -> Result<ConfigureSwitchCertificateJobStatus, ComponentManagerError> {
     let request = rms::GetConfigureSwitchCertificateJobStatusRequest {
         job_id: job_id.to_owned(),
     };
 
     let response = red::instrumented(
+        instrumentation,
         "rms",
         "get_configure_switch_certificate_job_status",
         client.get_configure_switch_certificate_job_status(request),
@@ -5535,11 +6144,12 @@ async fn rms_get_configure_switch_certificate_job_status(
 
     let state =
         map_rms_configure_switch_certificate_job_state(&response.state).unwrap_or_else(|| {
-            emit(RmsSwitchCertificateJobStateUnrecognized);
+            instrumentation.emit(RmsSwitchCertificateJobStateUnrecognized);
             ConfigureSwitchCertificateState::InProgress
         });
     let (error, failure) = if state == ConfigureSwitchCertificateState::Failed {
         let jobs = red::instrumented(
+            instrumentation,
             "rms",
             "get_job_status",
             client.get_job_status(rms::GetJobStatusRequest {
@@ -5583,14 +6193,14 @@ impl RmsBackend {
     /// resolve; the BMC MAC is used as the RMS node id because no machine id
     /// exists yet.
     async fn resolve_pre_ingestion_compute_identities(
-        &self,
+        db: impl DbReader<'_>,
         bmc_macs: &[MacAddress],
     ) -> Result<HashMap<MacAddress, ComputeTrayRmsIdentity>, ComponentManagerError> {
         if bmc_macs.is_empty() {
             return Ok(HashMap::new());
         }
 
-        let rows = db::expected_machine::find_rms_identities_by_bmc_macs(&self.db, bmc_macs)
+        let rows = db::expected_machine::find_rms_identities_by_bmc_macs(db, bmc_macs)
             .await
             .map_err(|e| {
                 ComponentManagerError::Internal(format!(
@@ -5654,6 +6264,7 @@ impl RmsBackend {
         };
 
         match red::instrumented(
+            &self.instrumentation,
             "rms",
             "apply_firmware_object",
             self.client.apply_firmware_object(request),
@@ -5725,12 +6336,51 @@ impl RmsBackend {
 
 #[async_trait::async_trait]
 impl ComputeTrayManager for RmsBackend {
+    async fn reset_bmc(
+        &self,
+        endpoints: &[BmcEndpoint],
+    ) -> Result<Vec<BmcOperationResult>, ComponentManagerError> {
+        self.core_component_manager
+            .as_ref()
+            .ok_or_else(|| {
+                ComponentManagerError::Unsupported(
+                    "BMC reset requires the Core Redfish manager".into(),
+                )
+            })?
+            .reset_bmc(endpoints)
+            .await
+    }
+
+    fn firmware_inventory_source(&self) -> Option<FirmwareInventorySource> {
+        Some(FirmwareInventorySource::Rms)
+    }
+
+    async fn get_firmware_inventory(
+        &self,
+        endpoints: &[ComputeTrayEndpoint],
+    ) -> Result<Vec<ComponentFirmwareInventoryResult>, ComponentManagerError> {
+        self.read_compute_firmware(endpoints).await
+    }
+
     fn power_state_source(&self) -> Option<crate::component_common::PowerStateSource> {
         Some(crate::component_common::PowerStateSource::Rms)
     }
 
     fn name(&self) -> &str {
         "rms"
+    }
+
+    fn firmware_job_source(&self) -> Option<FirmwareJobSource> {
+        Some(FirmwareJobSource::Rms)
+    }
+
+    #[instrument(skip(self, macs), fields(backend = "rms"))]
+    async fn get_firmware_jobs(
+        &self,
+        macs: &[MacAddress],
+    ) -> Result<Vec<ComponentFirmwareJobsResult>, ComponentManagerError> {
+        let deadline = Instant::now() + firmware_jobs::READ_TIMEOUT;
+        self.observe_firmware_jobs(macs, false, deadline).await
     }
 
     fn backend(&self) -> ComputeTrayBackend {
@@ -5752,9 +6402,9 @@ impl ComputeTrayManager for RmsBackend {
                 .filter(|ep| !ingested.rms_identities.contains_key(&ep.bmc_ip))
                 .map(|ep| ep.bmc_mac)
                 .collect();
-            let pre_ingestion = self
-                .resolve_pre_ingestion_compute_identities(&pre_ingestion_macs)
-                .await?;
+            let pre_ingestion =
+                Self::resolve_pre_ingestion_compute_identities(&self.db, &pre_ingestion_macs)
+                    .await?;
             Ok(endpoints
                 .iter()
                 .map(|ep| {
@@ -5771,7 +6421,14 @@ impl ComputeTrayManager for RmsBackend {
                 })
                 .collect())
         };
-        Ok(query_rms_power_states(self.client.as_ref(), &macs, prepare_nodes, deadline).await)
+        Ok(query_rms_power_states(
+            &self.instrumentation,
+            self.client.as_ref(),
+            &macs,
+            prepare_nodes,
+            deadline,
+        )
+        .await)
     }
 
     #[instrument(skip(self), fields(backend = "rms"))]
@@ -5780,6 +6437,15 @@ impl ComputeTrayManager for RmsBackend {
         endpoints: &[ComputeTrayEndpoint],
         action: PowerAction,
     ) -> Result<Vec<ComputeTrayResult>, ComponentManagerError> {
+        if action == PowerAction::AcPowercycle {
+            let core = self.core_component_manager.as_ref().ok_or_else(|| {
+                ComponentManagerError::Unsupported(
+                    "compute AC power cycle requires the Core Redfish manager".into(),
+                )
+            })?;
+            return core.power_control(endpoints, action).await;
+        }
+        let operation = to_rms_power_operation(action)?;
         // Ingested trays resolve their RMS identity from the machine row by BMC
         // IP.
         let bmc_ips: Vec<IpAddr> = endpoints.iter().map(|ep| ep.bmc_ip).collect();
@@ -5793,16 +6459,9 @@ impl ComputeTrayManager for RmsBackend {
             .filter(|ep| !ingested.rms_identities.contains_key(&ep.bmc_ip))
             .map(|ep| ep.bmc_mac)
             .collect();
-        let pre_ingestion = self
-            .resolve_pre_ingestion_compute_identities(&pre_ingestion_macs)
-            .await?;
+        let pre_ingestion =
+            Self::resolve_pre_ingestion_compute_identities(&self.db, &pre_ingestion_macs).await?;
 
-        // Preserve graceful compute reboots without changing switch, shelf, or
-        // legacy force-restart/power-cycle mappings.
-        let operation = match action {
-            PowerAction::GracefulRestart => rms::PowerOperation::GracefulRestart as i32,
-            _ => to_rms_power_operation(action),
-        };
         let mut results = Vec::with_capacity(endpoints.len());
 
         for ep in endpoints {
@@ -5862,6 +6521,7 @@ impl ComputeTrayManager for RmsBackend {
             };
 
             match red::instrumented(
+                &self.instrumentation,
                 "rms",
                 "batch_set_power_state",
                 self.client.batch_set_power_state(request),
@@ -5920,9 +6580,8 @@ impl ComputeTrayManager for RmsBackend {
             .filter(|ep| !ingested.rms_identities.contains_key(&ep.bmc_ip))
             .map(|ep| ep.bmc_mac)
             .collect();
-        let pre_ingestion = self
-            .resolve_pre_ingestion_compute_identities(&pre_ingestion_macs)
-            .await?;
+        let pre_ingestion =
+            Self::resolve_pre_ingestion_compute_identities(&self.db, &pre_ingestion_macs).await?;
 
         let component_filters = compute_tray_firmware_object_component_filters(components);
         let mut results = Vec::with_capacity(endpoints.len());
@@ -6044,8 +6703,7 @@ impl ComputeTrayManager for RmsBackend {
 
             let job = RmsTrackedFirmwareJob::FirmwareObject(job_id);
 
-            let (state, error) =
-                query_tracked_firmware_job_status(self.client.as_ref(), None, &job).await;
+            let (state, error) = self.poll_firmware_job(ep.bmc_mac, &job).await;
 
             statuses.push(ComputeTrayFirmwareUpdateStatus {
                 bmc_ip: ep.bmc_ip,
@@ -6068,8 +6726,7 @@ impl ComputeTrayManager for RmsBackend {
     ) -> Result<ComputeTrayFirmwareUpdateStatus, ComponentManagerError> {
         let job = RmsTrackedFirmwareJob::FirmwareObject(job_id.to_string());
 
-        let (state, error) =
-            query_tracked_firmware_job_status(self.client.as_ref(), None, &job).await;
+        let (state, error) = self.poll_firmware_job(bmc_mac, &job).await;
 
         Ok(ComputeTrayFirmwareUpdateStatus {
             bmc_ip,
@@ -6082,7 +6739,7 @@ impl ComputeTrayManager for RmsBackend {
 
     #[instrument(skip(self), fields(backend = "rms"))]
     async fn list_firmware_bundles(&self) -> Result<Vec<String>, ComponentManagerError> {
-        list_firmware_object_ids(self.client.as_ref()).await
+        list_firmware_object_ids(&self.instrumentation, self.client.as_ref()).await
     }
 }
 
@@ -6096,6 +6753,8 @@ mod tests {
     use carbide_uuid::power_shelf::PowerShelfId;
     use carbide_uuid::rack::RackId;
     use carbide_uuid::switch::SwitchId;
+    use db::TransactionVending as _;
+    use db::db_read::PgPoolReader;
     use model::rack::FirmwareUpgradeDeviceInfo;
     use model::rack_type::{
         RackCapabilitiesSet, RackCapabilityCompute, RackCapabilityPowerShelf, RackCapabilitySwitch,
@@ -6128,6 +6787,407 @@ mod tests {
 
     // ---- Mapping unit tests ----
 
+    #[tokio::test]
+    async fn firmware_polling_preserves_consumer_failure_policies() {
+        use FirmwareState::{Completed, Failed, Unknown};
+        use rms::JobExecutionState as Execution;
+
+        let cases = [
+            (
+                "completed",
+                Ok(MockRmsApi::job_status_ok("tracked", Execution::Completed)),
+                Completed,
+                Completed,
+            ),
+            (
+                "failed execution",
+                Ok(MockRmsApi::job_status_ok("tracked", Execution::Failed)),
+                Failed,
+                Failed,
+            ),
+            (
+                "invalid evidence",
+                Ok(rms::GetJobStatusResponse::default()),
+                Unknown,
+                Unknown,
+            ),
+            (
+                "absent",
+                Err(tonic::Status::not_found("absent")),
+                Unknown,
+                Failed,
+            ),
+            (
+                "transport",
+                Err(tonic::Status::unavailable("unavailable")),
+                Unknown,
+                Unknown,
+            ),
+            (
+                "invalid ID",
+                Err(tonic::Status::invalid_argument("job ID is required")),
+                Unknown,
+                Unknown,
+            ),
+        ];
+
+        for (label, response, shelf_state, tracked_state) in cases {
+            let mock = Arc::new(MockRmsApi::new());
+
+            let pool = sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgresql://localhost/unused")
+                .unwrap();
+
+            let backend = RmsBackend::new(
+                mock.clone(),
+                Some(mock.clone()),
+                pool,
+                Arc::default(),
+                true,
+                carbide_instrument::Instrumentation::noop(),
+            );
+
+            for mac in [PS_MAC_1, SW_MAC_1, CT_MAC_1] {
+                backend.firmware_jobs.lock().unwrap().insert(
+                    mac.parse().unwrap(),
+                    vec![RmsTrackedFirmwareJob::FirmwareObject("tracked".into())],
+                );
+            }
+
+            for _ in 0..4 {
+                mock.enqueue_get_job_status(response.clone().map_err(Into::into))
+                    .await;
+            }
+
+            let shelf =
+                PowerShelfManager::get_firmware_status(&backend, &[make_ps_endpoint(PS_MAC_1)])
+                    .await
+                    .unwrap();
+
+            let switch =
+                NvSwitchManager::get_firmware_status(&backend, &[make_sw_endpoint(SW_MAC_1)])
+                    .await
+                    .unwrap();
+
+            let tray = ComputeTrayManager::get_firmware_status(
+                &backend,
+                &[make_ct_endpoint(CT_IP_1, CT_MAC_1)],
+            )
+            .await
+            .unwrap();
+
+            let explicit = ComputeTrayManager::get_firmware_job_status(
+                &backend,
+                CT_IP_1.parse().unwrap(),
+                CT_MAC_1.parse().unwrap(),
+                "tracked",
+            )
+            .await
+            .unwrap();
+
+            for (state, error, expected) in [
+                (shelf[0].state, &shelf[0].error, shelf_state),
+                (switch[0].state, &switch[0].error, tracked_state),
+                (tray[0].state, &tray[0].error, tracked_state),
+                (explicit.state, &explicit.error, tracked_state),
+            ] {
+                assert_eq!(state, expected, "{label}");
+
+                assert_eq!(
+                    error.is_some(),
+                    expected == Unknown || label == "absent",
+                    "{label}"
+                );
+            }
+
+            let calls = mock.get_job_status_calls().await;
+
+            assert_eq!(calls.len(), 4, "{label}");
+
+            assert!(
+                calls
+                    .iter()
+                    .all(|call| call.job_id == "tracked" && !call.include_child_job_states),
+                "{label}"
+            );
+
+            assert!(
+                mock.get_firmware_job_status_calls().await.is_empty(),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn firmware_status_rejects_invalid_evidence() {
+        let completed = MockRmsApi::job_status_ok("tracked", rms::JobExecutionState::Completed);
+
+        let cases = [
+            ("empty", rms::GetJobStatusResponse::default()),
+            (
+                "mismatched",
+                MockRmsApi::job_status_ok("other", rms::JobExecutionState::Completed),
+            ),
+            (
+                "duplicate",
+                rms::GetJobStatusResponse {
+                    job_states: completed.job_states.into_iter().cycle().take(2).collect(),
+                },
+            ),
+            (
+                "unspecified",
+                MockRmsApi::job_status_ok("tracked", rms::JobExecutionState::Unspecified),
+            ),
+            (
+                "unknown",
+                rms::GetJobStatusResponse {
+                    job_states: vec![rms::JobStatus {
+                        job_id: "tracked".into(),
+                        execution_state: i32::MAX,
+                        ..Default::default()
+                    }],
+                },
+            ),
+        ];
+
+        for (label, response) in cases {
+            let (state, error) = firmware_job_status_result(response, "tracked");
+
+            assert_eq!(state, FirmwareState::Unknown, "{label}");
+            assert!(error.is_some(), "{label}");
+        }
+    }
+
+    #[test]
+    fn firmware_status_selects_exact_record_and_preserves_diagnostics() {
+        let response = rms::GetJobStatusResponse {
+            job_states: vec![
+                rms::JobStatus {
+                    job_id: "unrelated".into(),
+                    execution_state: rms::JobExecutionState::Completed as i32,
+                    ..Default::default()
+                },
+                rms::JobStatus {
+                    job_id: "tracked".into(),
+                    execution_state: rms::JobExecutionState::Failed as i32,
+                    error_message: "checksum mismatch".into(),
+                    ..Default::default()
+                },
+            ],
+        };
+
+        let (state, error) = firmware_job_status_result(response, "tracked");
+
+        assert_eq!(state, FirmwareState::Failed);
+        assert_eq!(error.as_deref(), Some("checksum mismatch"));
+    }
+
+    #[tokio::test]
+    async fn rack_firmware_polling_retains_progress_and_recovers() {
+        let mock = Arc::new(MockRmsApi::new());
+
+        let manager = RmsRackFirmwareUpdateManager {
+            instrumentation: carbide_instrument::Instrumentation::noop(),
+            client: mock.clone(),
+        };
+
+        let mut job = FirmwareUpgradeJob {
+            machines: ["child", "parent"]
+                .into_iter()
+                .map(|id| FirmwareUpgradeDeviceStatus {
+                    node_id: "original-node".into(),
+                    mac: "00:11:22:33:44:55".into(),
+                    bmc_ip: "192.0.2.1".into(),
+                    status: FirmwareProgressState::InProgress,
+                    job_id: Some(id.into()),
+                    parent_job_id: Some("parent".into()),
+                    error_message: None,
+                })
+                .collect(),
+            ..Default::default()
+        };
+
+        let duplicate = rms::GetJobStatusResponse {
+            job_states: MockRmsApi::job_status_ok("child", rms::JobExecutionState::Completed)
+                .job_states
+                .into_iter()
+                .cycle()
+                .take(2)
+                .collect(),
+        };
+
+        let cases = [
+            ("absent", Err(tonic::Status::not_found("absent"))),
+            (
+                "absent without a message",
+                Err(tonic::Status::not_found("")),
+            ),
+            ("transport", Err(tonic::Status::unavailable("unavailable"))),
+            ("empty", Ok(rms::GetJobStatusResponse::default())),
+            (
+                "mismatched",
+                Ok(MockRmsApi::job_status_ok(
+                    "other",
+                    rms::JobExecutionState::Completed,
+                )),
+            ),
+            ("duplicate", Ok(duplicate)),
+            (
+                "unspecified",
+                Ok(MockRmsApi::job_status_ok(
+                    "child",
+                    rms::JobExecutionState::Unspecified,
+                )),
+            ),
+            (
+                "unknown",
+                Ok(rms::GetJobStatusResponse {
+                    job_states: vec![rms::JobStatus {
+                        job_id: "child".into(),
+                        execution_state: i32::MAX,
+                        ..Default::default()
+                    }],
+                }),
+            ),
+        ];
+
+        for (label, response) in cases {
+            for _ in 0..2 {
+                mock.enqueue_get_job_status(response.clone().map_err(Into::into))
+                    .await;
+            }
+
+            job = manager.get_firmware_update_status(&job).await.unwrap();
+
+            assert_eq!(
+                job.status,
+                Some(FirmwareProgressState::InProgress),
+                "{label}"
+            );
+
+            assert!(job.completed_at.is_none(), "{label}");
+
+            assert!(
+                job.machines.iter().all(|device| device.status
+                    == FirmwareProgressState::InProgress
+                    && device
+                        .error_message
+                        .as_ref()
+                        .is_some_and(|message| !message.is_empty())),
+                "{label}"
+            );
+        }
+
+        for id in ["child", "parent"] {
+            mock.enqueue_get_job_status(Ok(MockRmsApi::job_status_ok(
+                id,
+                rms::JobExecutionState::Completed,
+            )))
+            .await;
+        }
+
+        let completed = manager.get_firmware_update_status(&job).await.unwrap();
+        let calls = mock.get_job_status_calls().await;
+
+        assert_eq!(completed.status, Some(FirmwareProgressState::Completed));
+        assert!(completed.completed_at.is_some());
+
+        assert!(
+            completed
+                .machines
+                .iter()
+                .all(|device| device.error_message.is_none())
+        );
+
+        assert!(
+            calls
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|pair| pair[0].job_id == "child" && pair[1].job_id == "parent")
+        );
+
+        assert!(calls.iter().all(|call| !call.include_child_job_states));
+        assert!(mock.get_firmware_job_status_calls().await.is_empty());
+    }
+
+    #[test]
+    fn rack_firmware_status_preserves_identity_and_failed_job_diagnostics() {
+        use rms::JobExecutionState::{Completed, Failed, Queued, Running};
+
+        let cases = [
+            (
+                Queued,
+                None,
+                "",
+                FirmwareProgressState::Pending,
+                "original",
+                None,
+            ),
+            (
+                Running,
+                Some(""),
+                "",
+                FirmwareProgressState::InProgress,
+                "original",
+                None,
+            ),
+            (
+                Completed,
+                Some("updated"),
+                "",
+                FirmwareProgressState::Completed,
+                "updated",
+                None,
+            ),
+            (
+                Failed,
+                Some("updated"),
+                "failure detail",
+                FirmwareProgressState::Failed,
+                "updated",
+                Some("failure detail"),
+            ),
+            (
+                Failed,
+                None,
+                "",
+                FirmwareProgressState::Failed,
+                "original",
+                Some("failure description"),
+            ),
+        ];
+
+        for (state, node_id, error_message, expected, expected_node, expected_error) in cases {
+            let mut device = FirmwareUpgradeDeviceStatus {
+                node_id: "original".into(),
+                mac: "00:11:22:33:44:55".into(),
+                bmc_ip: "192.0.2.1".into(),
+                status: FirmwareProgressState::InProgress,
+                job_id: Some("tracked".into()),
+                parent_job_id: None,
+                error_message: Some("stale diagnostic".into()),
+            };
+
+            let response = rms::GetJobStatusResponse {
+                job_states: vec![rms::JobStatus {
+                    job_id: "tracked".into(),
+                    execution_state: state as i32,
+                    node_id: node_id.map(str::to_owned),
+                    error_message: error_message.into(),
+                    state_description: "failure description".into(),
+                    ..Default::default()
+                }],
+            };
+
+            apply_rack_firmware_job_status_response(&mut device, "tracked", Ok(response));
+
+            assert_eq!(device.status, expected, "{state:?}");
+            assert_eq!(device.node_id, expected_node, "{state:?}");
+            assert_eq!(device.error_message.as_deref(), expected_error, "{state:?}");
+        }
+    }
+
     #[test]
     fn rack_firmware_device_status_uses_batch_error_when_child_job_missing() {
         let status = rack_firmware_device_status(
@@ -6158,6 +7218,7 @@ mod tests {
         let mock = Arc::new(MockRmsApi::new());
 
         let manager = RmsRackFirmwareUpdateManager {
+            instrumentation: carbide_instrument::Instrumentation::noop(),
             client: mock.clone(),
         };
 
@@ -6345,32 +7406,152 @@ mod tests {
 
     #[test]
     fn power_action_maps_to_rms_operation() {
-        value_scenarios!(to_rms_power_operation:
+        carbide_test_support::scenarios!(
+            run = |action| to_rms_power_operation(action).map_err(|error| error.to_string());
             "power on" {
-                PowerAction::On => rms::PowerOperation::On as i32,
+                PowerAction::On => Yields(rms::PowerOperation::On as i32),
             }
 
             "power off" {
-                PowerAction::GracefulShutdown => rms::PowerOperation::Off as i32,
-                PowerAction::ForceOff => rms::PowerOperation::ForceOff as i32,
+                PowerAction::GracefulShutdown => Yields(rms::PowerOperation::Off as i32),
+                PowerAction::ForceOff => Yields(rms::PowerOperation::ForceOff as i32),
             }
 
             "reset" {
-                PowerAction::GracefulRestart => rms::PowerOperation::Reset as i32,
-                PowerAction::ForceRestart => rms::PowerOperation::Reset as i32,
-                PowerAction::AcPowercycle => rms::PowerOperation::Reset as i32,
+                PowerAction::GracefulRestart => Yields(rms::PowerOperation::GracefulRestart as i32),
+                PowerAction::ForceRestart => Yields(rms::PowerOperation::ForceRestart as i32),
+            }
+            "unsupported AC cycle" {
+                PowerAction::AcPowercycle => FailsWith(
+                    "unsupported operation: RMS power control does not support AC power cycle".to_string(),
+                ),
             }
         );
     }
 
+    #[tokio::test]
+    async fn ac_power_cycle_is_rejected_before_rms_dispatch_for_switches_and_shelves() {
+        // A closed pool makes accidental identity lookups fail immediately.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgresql://localhost/unused")
+            .unwrap();
+        pool.close().await;
+        let mock = Arc::new(MockRmsApi::new());
+        let backend = RmsBackend::new(
+            mock.clone(),
+            Some(mock.clone()),
+            pool,
+            Arc::new(rack_profile_config()),
+            true,
+            carbide_instrument::Instrumentation::noop(),
+        );
+        let action = PowerAction::AcPowercycle;
+        for (component, error) in [
+            (
+                "switch",
+                NvSwitchManager::power_control(&backend, &[make_sw_endpoint(SW_MAC_1)], action)
+                    .await
+                    .unwrap_err(),
+            ),
+            (
+                "power shelf",
+                PowerShelfManager::power_control(&backend, &[make_ps_endpoint(PS_MAC_1)], action)
+                    .await
+                    .unwrap_err(),
+            ),
+        ] {
+            assert!(
+                matches!(error, ComponentManagerError::Unsupported(_)),
+                "{component}: {error}"
+            );
+        }
+        assert!(mock.batch_set_power_state_calls().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn compute_ac_power_cycle_uses_core_and_preserves_per_device_results() {
+        use carbide_redfish::libredfish::test_support::{RedfishSim, RedfishSimAction};
+
+        use crate::component_manager::build_component_manager;
+        use crate::config::ComponentManagerConfig;
+
+        // AC cycles need neither an RMS identity nor an RMS connection.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgresql://localhost/unused")
+            .unwrap();
+        pool.close().await;
+        let mock = Arc::new(MockRmsApi::new());
+        let redfish = Arc::new(RedfishSim::default());
+        let manager = build_component_manager(
+            &ComponentManagerConfig {
+                compute_tray_backend: ComputeTrayBackend::Rms,
+                nv_switch_backend: NvSwitchBackend::Mock,
+                power_shelf_backend: PowerShelfBackend::Mock,
+                ..Default::default()
+            },
+            rack_profile_config(),
+            Some(mock.clone()),
+            None,
+            Some(pool),
+            Some(redfish.clone()),
+            None,
+            carbide_instrument::Instrumentation::noop(),
+        )
+        .await
+        .unwrap();
+        let endpoints = [
+            make_ct_endpoint(CT_IP_1, CT_MAC_1),
+            make_ct_endpoint(CT_IP_2, CT_MAC_2),
+        ];
+        let before = redfish.timepoint();
+        redfish.fail_next_power_action(
+            libredfish::SystemPowerControl::ACPowercycle,
+            "AC cycle rejected",
+        );
+        let results = manager
+            .compute_tray
+            .power_control(&endpoints, PowerAction::AcPowercycle)
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 2);
+        for (result, endpoint) in results.iter().zip(&endpoints) {
+            assert_eq!(result.bmc_ip, endpoint.bmc_ip);
+            assert_eq!(result.bmc_mac, endpoint.bmc_mac);
+            assert!(result.backend_job_id.is_none());
+        }
+        assert!(!results[0].success);
+        assert!(
+            results[0]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("AC cycle rejected")
+        );
+        assert!(results[1].success);
+        assert!(results[1].error.is_none());
+        assert_eq!(
+            redfish.actions_since(&before).for_host(CT_IP_1),
+            vec![RedfishSimAction::PowerFailed(
+                libredfish::SystemPowerControl::ACPowercycle
+            )]
+        );
+        assert_eq!(
+            redfish.actions_since(&before).for_host(CT_IP_2),
+            vec![RedfishSimAction::Power(
+                libredfish::SystemPowerControl::ACPowercycle
+            )]
+        );
+        assert!(mock.batch_set_power_state_calls().await.is_empty());
+    }
+
     #[test]
     fn firmware_job_state_maps_each_variant() {
-        value_scenarios!(run = |state: rms::FirmwareJobState| map_rms_firmware_job_state(state as i32);
+        value_scenarios!(run = |state: rms::JobExecutionState| map_rms_firmware_job_state(state as i32);
             "states" {
-                rms::FirmwareJobState::Queued => FirmwareState::Queued,
-                rms::FirmwareJobState::Running => FirmwareState::InProgress,
-                rms::FirmwareJobState::Completed => FirmwareState::Completed,
-                rms::FirmwareJobState::Failed => FirmwareState::Failed,
+                rms::JobExecutionState::Queued => FirmwareState::Queued,
+                rms::JobExecutionState::Running => FirmwareState::InProgress,
+                rms::JobExecutionState::Completed => FirmwareState::Completed,
+                rms::JobExecutionState::Failed => FirmwareState::Failed,
             }
         );
     }
@@ -6379,6 +7560,7 @@ mod tests {
     fn firmware_job_state_unknown_for_unrecognized_value() {
         value_scenarios!(map_rms_firmware_job_state:
             "unrecognized" {
+                0 => FirmwareState::Unknown,
                 9999 => FirmwareState::Unknown,
             }
         );
@@ -6399,10 +7581,19 @@ mod tests {
         .await;
 
         let manager = RmsNvosUpdateManager {
+            instrumentation: carbide_instrument::Instrumentation::noop(),
             client: mock.clone(),
         };
 
         let job = NvosUpdateJob {
+            request: Some(model::rack::RackNvosUpdateRequest {
+                target_version: Some("firmware-id".into()),
+                requested_at: chrono::Utc::now(),
+                switch_ids: vec![],
+                firmware: false,
+                skipped: false,
+                failure: None,
+            }),
             job_id: Some("parent-job".into()),
             firmware_id: "firmware-id".into(),
             image_filename: "nvos.img".into(),
@@ -6427,6 +7618,15 @@ mod tests {
             .get_nvos_update_status(&job)
             .await
             .expect("NVOS polling should succeed");
+        assert_eq!(
+            updated.request.as_ref().unwrap().requested_at,
+            job.request.as_ref().unwrap().requested_at
+        );
+
+        assert_eq!(
+            updated.request.as_ref().unwrap().target_version.as_deref(),
+            Some("firmware-id")
+        );
 
         assert_eq!(updated.switches[0].node_id, "new-node-id");
         assert_eq!(updated.switches[0].status, "in_progress");
@@ -6565,6 +7765,7 @@ mod tests {
         .await;
 
         let manager = RmsNvosUpdateManager {
+            instrumentation: carbide_instrument::Instrumentation::noop(),
             client: mock.clone(),
         };
 
@@ -6653,6 +7854,7 @@ mod tests {
         .await;
 
         let manager = RmsNvosUpdateManager {
+            instrumentation: carbide_instrument::Instrumentation::noop(),
             client: mock.clone(),
         };
 
@@ -6750,6 +7952,7 @@ mod tests {
         .await;
 
         let manager = RmsNvosUpdateManager {
+            instrumentation: carbide_instrument::Instrumentation::noop(),
             client: mock.clone(),
         };
 
@@ -7142,10 +8345,11 @@ mod tests {
         ))
         .await;
 
-        let metrics = MetricsCapture::start();
+        let metrics = MetricsCapture::owned();
         let (status, logs) = capture_logs_async(rms_get_configure_switch_certificate_job_status(
             &mock,
             "cert-job-1",
+            metrics.instrumentation(),
         ))
         .await;
         let status = status.expect("unknown RMS state keeps certificate polling active");
@@ -7173,6 +8377,16 @@ mod tests {
                 Err(RackManagerError::ApiInvocationError(
                     tonic::Status::unavailable("connection lost"),
                 )),
+                None,
+            ),
+            (
+                Ok(rms::ConfigureSwitchCertificateResponse {
+                    response: Some(rms::NodeBatchResponse {
+                        status: rms::ReturnCode::Success as i32,
+                        ..Default::default()
+                    }),
+                    jobs: Vec::new(),
+                }),
                 None,
             ),
             (
@@ -7206,6 +8420,7 @@ mod tests {
             mock.enqueue_configure_switch_certificate(response).await;
 
             let error = rms_configure_switch_certificate(
+                &carbide_instrument::Instrumentation::noop(),
                 &mock,
                 vec![rms::NodeInfo::default()],
                 None,
@@ -7246,6 +8461,7 @@ mod tests {
         .await;
 
         let error = rms_configure_switch_certificate(
+            &carbide_instrument::Instrumentation::noop(),
             &mock,
             vec![rms::NodeInfo::default()],
             Some("switch-a"),
@@ -7421,9 +8637,13 @@ mod tests {
             ))
             .await;
 
-            let error = rms_get_configure_switch_certificate_job_status(&mock, "cert-job-1")
-                .await
-                .expect_err("a missing RMS job must be reported");
+            let error = rms_get_configure_switch_certificate_job_status(
+                &mock,
+                "cert-job-1",
+                &carbide_instrument::Instrumentation::noop(),
+            )
+            .await
+            .expect_err("a missing RMS job must be reported");
 
             let ComponentManagerError::NotFound(detail) = error else {
                 panic!("expected a missing RMS job error");
@@ -7838,10 +9058,549 @@ mod tests {
         }
     }
 
+    /// Exercises firmware wiring once for each role, including expected compute
+    /// inventory and an occupied IP that must never receive its credentials.
+    #[carbide_macros::sqlx_test]
+    async fn firmware_inventory_uses_passive_descriptor_routes(pool: sqlx::PgPool) {
+        use crate::firmware_inventory::{
+            FirmwareComponent, FirmwareInventoryEntry, FirmwareReadError,
+        };
+
+        let (mock, mut backend, rack_id, ps1, _, sw1, _) = make_backend(&pool).await;
+        // The expected rack sorts after the managed rack's UUID, fixing RPC order.
+        let expected_rack = RackId::new("zz-firmware-expected");
+        let capabilities = &mut Arc::make_mut(&mut backend.rack_profiles)
+            .rack_profiles
+            .get_mut(TEST_RACK_PROFILE_ID)
+            .unwrap()
+            .rack_capabilities;
+        capabilities.compute.count = 1;
+        capabilities.switch.count = 2;
+        capabilities.power_shelf.count = 2;
+        let mut txn = pool.txn_begin().await.unwrap();
+        let ct1 = seed_machine(&mut txn, CT_MAC_1, CT_IP_1, "CT-001", &rack_id).await;
+        seed_pre_ingestion_compute_tray(&mut txn, CT_MAC_2, &expected_rack, false).await;
+        txn.commit().await.unwrap();
+        let switch_mac = SW_MAC_1.parse().unwrap();
+        let tracked = HashMap::from([(
+            switch_mac,
+            vec![RmsTrackedFirmwareJob::SwitchSystemImage(
+                "system-job".to_owned(),
+            )],
+        )]);
+        *backend.firmware_jobs.lock().unwrap() = tracked.clone();
+        backend.staged_firmware_objects.lock().unwrap().insert(
+            switch_mac,
+            StagedFirmwareObject::Staged {
+                system_image_job: "system-job".to_owned(),
+                trace_id: None,
+                config_json: "private manifest".to_owned(),
+                component_filters: vec!["bmc".to_owned()],
+                options: FirmwareUpdateOptions {
+                    access_token: Some("private access token".to_owned()),
+                    force_update: true,
+                },
+            },
+        );
+        db::direct_dispatch_rms_job::save(
+            &pool,
+            switch_mac,
+            RmsJobKind::SwitchSystemImage,
+            "system-job",
+        )
+        .await
+        .unwrap();
+        let saved = db::direct_dispatch_rms_job::get_firmware_jobs(&pool, switch_mac)
+            .await
+            .unwrap();
+        assert_eq!(
+            saved,
+            [(RmsJobKind::SwitchSystemImage, "system-job".to_owned())]
+        );
+        let mut switch = make_sw_endpoint(SW_MAC_1);
+        switch.nvos_host_name = Some("switch-host.example".to_owned());
+        for node_id in [
+            sw1.to_string(),
+            ps1.to_string(),
+            ct1.to_string(),
+            CT_MAC_2.parse::<MacAddress>().unwrap().to_string(),
+        ] {
+            mock.enqueue_batch_get_firmware_inventory(Ok(rms::BatchGetFirmwareInventoryResponse {
+                // Declare Success explicitly: proto default means Unspecified.
+                response: Some(rms::NodeBatchResponse {
+                    status: rms::ReturnCode::Success as i32,
+                    ..Default::default()
+                }),
+                nodes: vec![rms::NodeFirmwareInventory {
+                    firmware_list: if node_id == sw1.to_string() {
+                        vec![rms::FirmwareInventoryInfo {
+                            name: "switch-fw".to_owned(),
+                            version: "42".to_owned(),
+                            target: "/switch-fw".to_owned(),
+                            ..Default::default()
+                        }]
+                    } else {
+                        Vec::new()
+                    },
+                    node_id,
+                }],
+            }))
+            .await;
+        }
+        let compute = [
+            make_ct_endpoint(CT_IP_2, CT_MAC_2),
+            make_ct_endpoint(CT_IP_1, CT_MAC_1),
+            make_ct_endpoint(CT_IP_1, CT_MAC_1),
+            // Valid expected inventory cannot authorize the occupied BMC IP.
+            make_ct_endpoint(CT_IP_1, CT_MAC_2),
+        ];
+
+        let switch_results = NvSwitchManager::get_firmware_inventory(&backend, &[switch])
+            .await
+            .unwrap();
+        let shelf_results =
+            PowerShelfManager::get_firmware_inventory(&backend, &[make_ps_endpoint(PS_MAC_1)])
+                .await
+                .unwrap();
+        let compute_results = ComputeTrayManager::get_firmware_inventory(&backend, &compute)
+            .await
+            .unwrap();
+
+        for source in [
+            NvSwitchManager::firmware_inventory_source(&backend),
+            PowerShelfManager::firmware_inventory_source(&backend),
+            ComputeTrayManager::firmware_inventory_source(&backend),
+        ] {
+            assert_eq!(source, Some(FirmwareInventorySource::Rms));
+        }
+        for (results, macs) in [
+            (&switch_results, vec![SW_MAC_1]),
+            (&shelf_results, vec![PS_MAC_1]),
+            (
+                &compute_results,
+                vec![CT_MAC_2, CT_MAC_1, CT_MAC_1, CT_MAC_2],
+            ),
+        ] {
+            assert_eq!(results.len(), macs.len());
+            for (result, mac) in results.iter().zip(macs) {
+                assert_eq!(result.mac_address, mac.parse::<MacAddress>().unwrap());
+            }
+        }
+        assert_eq!(
+            switch_results[0].inventory,
+            Ok(vec![FirmwareInventoryEntry {
+                inventory_id: None,
+                firmware: Ok(FirmwareComponent {
+                    id: None,
+                    resource_uri: None,
+                    name: Some("switch-fw".to_owned()),
+                    version: Some("42".to_owned()),
+                    update_target: Some("/switch-fw".to_owned()),
+                    description: None,
+                    release_date: None,
+                }),
+            }])
+        );
+        assert_eq!(shelf_results[0].inventory, Ok(Vec::new()));
+        assert!(
+            compute_results[..3]
+                .iter()
+                .all(|result| result.inventory == Ok(Vec::new()))
+        );
+        assert_eq!(
+            compute_results[3].inventory,
+            Err(FirmwareReadError::ReadFailed)
+        );
+        let calls = mock.batch_get_firmware_inventory_calls().await;
+        assert_eq!(calls.len(), 4);
+        for (call, node_id, role, mac, ip, rack) in [
+            (
+                &calls[0],
+                sw1.to_string(),
+                ROLE_SWITCH,
+                SW_MAC_1,
+                "10.0.0.1",
+                &rack_id,
+            ),
+            (
+                &calls[1],
+                ps1.to_string(),
+                ROLE_POWER_SHELF,
+                PS_MAC_1,
+                "10.0.0.1",
+                &rack_id,
+            ),
+            (
+                &calls[2],
+                ct1.to_string(),
+                ROLE_COMPUTE,
+                CT_MAC_1,
+                CT_IP_1,
+                &rack_id,
+            ),
+            (
+                &calls[3],
+                CT_MAC_2.parse::<MacAddress>().unwrap().to_string(),
+                ROLE_COMPUTE,
+                CT_MAC_2,
+                CT_IP_2,
+                &expected_rack,
+            ),
+        ] {
+            let nodes = &call.nodes.as_ref().unwrap().nodes;
+            assert_eq!(nodes.len(), 1);
+            let node = &nodes[0];
+            assert_eq!(node.node_id, node_id);
+            assert_eq!(node.rack_id, rack.to_string());
+            assert_descriptor_node(node, role);
+            if role != ROLE_SWITCH {
+                assert!(node.host_endpoint.is_none());
+            }
+            let endpoint = node.bmc_endpoint.as_ref().unwrap();
+            assert_eq!(endpoint.interface.as_ref().unwrap().mac_address, mac);
+            assert_eq!(endpoint.interface.as_ref().unwrap().ip_address, ip);
+            assert_eq!(
+                endpoint.credentials,
+                Some(credentials_to_rms(&Credentials::UsernamePassword {
+                    username: "admin".to_owned(),
+                    password: "pass".to_owned(),
+                }))
+            );
+        }
+        let host = calls[0].nodes.as_ref().unwrap().nodes[0]
+            .host_endpoint
+            .as_ref()
+            .unwrap();
+        assert_eq!(host.interface.as_ref().unwrap().ip_address, "10.0.0.2");
+        assert_eq!(
+            host.interface.as_ref().unwrap().mac_address,
+            "11:22:33:44:55:66"
+        );
+        assert_eq!(
+            host.interface.as_ref().unwrap().host_name.as_deref(),
+            Some("switch-host.example")
+        );
+        assert_eq!(
+            host.credentials,
+            Some(credentials_to_rms(&Credentials::UsernamePassword {
+                username: "nvos-admin".to_owned(),
+                password: "nvos-pass".to_owned(),
+            }))
+        );
+        assert!(mock.list_node_inventory_calls().await.is_empty());
+        assert!(mock.create_nodes_calls().await.is_empty());
+        assert!(mock.update_node_calls().await.is_empty());
+        assert!(mock.delete_node_calls().await.is_empty());
+        assert!(mock.get_node_firmware_inventory_calls().await.is_empty());
+        assert!(mock.apply_firmware_object_calls().await.is_empty());
+        assert!(mock.apply_switch_system_image_calls().await.is_empty());
+        assert!(mock.batch_set_power_state_calls().await.is_empty());
+        assert!(mock.set_power_state_calls().await.is_empty());
+        assert_eq!(*backend.firmware_jobs.lock().unwrap(), tracked);
+        {
+            let staged = backend.staged_firmware_objects.lock().unwrap();
+            assert_eq!(staged.len(), 1);
+            let StagedFirmwareObject::Staged {
+                system_image_job,
+                config_json,
+                component_filters,
+                options,
+                ..
+            } = staged.get(&switch_mac).unwrap()
+            else {
+                panic!("passive read changed the staged phase")
+            };
+            assert_eq!(
+                (
+                    system_image_job.as_str(),
+                    config_json.as_str(),
+                    component_filters.as_slice(),
+                    options.access_token.as_deref(),
+                    options.force_update
+                ),
+                (
+                    "system-job",
+                    "private manifest",
+                    &["bmc".to_owned()][..],
+                    Some("private access token"),
+                    true
+                )
+            );
+        }
+        assert_eq!(
+            db::direct_dispatch_rms_job::get_firmware_jobs(&pool, switch_mac)
+                .await
+                .unwrap(),
+            saved
+        );
+    }
+
+    /// Explicit names stay with their slots; missing names come only from DB,
+    /// even when another endpoint supplies a name for the same interface MAC.
+    #[carbide_macros::sqlx_test]
+    async fn firmware_switch_hostnames_preserve_slot_conflicts_and_db_fallback(pool: sqlx::PgPool) {
+        use crate::firmware_inventory::FirmwareReadError;
+        let (mock, mut backend, rack, _, _, sw1, sw2) = make_backend(&pool).await;
+        let capabilities = &mut Arc::make_mut(&mut backend.rack_profiles)
+            .rack_profiles
+            .get_mut(TEST_RACK_PROFILE_ID)
+            .unwrap()
+            .rack_capabilities;
+        capabilities.compute.count = 1;
+        capabilities.switch.count = 2;
+        capabilities.power_shelf.count = 2;
+        let mut txn = pool.txn_begin().await.unwrap();
+        seed_machine(&mut txn, CT_MAC_1, CT_IP_1, "hostname-from-db", &rack).await;
+        txn.commit().await.unwrap();
+        let mut first = make_sw_endpoint(SW_MAC_1);
+        first.nvos_host_name = Some("caller-a".to_owned());
+        let mut second = first.clone();
+        second.nvos_host_name = Some("caller-b".to_owned());
+        let mut healthy = make_sw_endpoint(SW_MAC_2);
+        healthy.nvos_host_name = Some("healthy".to_owned());
+        mock.enqueue_batch_get_firmware_inventory(Ok(rms::BatchGetFirmwareInventoryResponse {
+            response: Some(rms::NodeBatchResponse {
+                status: rms::ReturnCode::Success as i32,
+                ..Default::default()
+            }),
+            nodes: vec![rms::NodeFirmwareInventory {
+                node_id: sw2.to_string(),
+                firmware_list: Vec::new(),
+            }],
+        }))
+        .await;
+
+        let results = NvSwitchManager::get_firmware_inventory(
+            &backend,
+            &[first.clone(), second, first, healthy.clone()],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(results.len(), 4);
+        assert!(
+            results[..3]
+                .iter()
+                .all(|result| result.inventory == Err(FirmwareReadError::ReadFailed))
+        );
+        assert_eq!(results[3].inventory, Ok(Vec::new()));
+        let calls = mock.batch_get_firmware_inventory_calls().await;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].nodes.as_ref().unwrap().nodes.len(), 1);
+        assert_eq!(
+            calls[0].nodes.as_ref().unwrap().nodes[0].node_id,
+            sw2.to_string()
+        );
+
+        // Reuse the seeded interface's hostname as the missing NVUE name. Both
+        // endpoints use its MAC, but the healthy slot's explicit name stays local.
+        let mut missing = make_sw_endpoint(SW_MAC_1);
+        missing.nvos_mac = CT_MAC_1.parse().unwrap();
+        healthy.nvos_mac = missing.nvos_mac;
+        mock.enqueue_batch_get_firmware_inventory(Ok(rms::BatchGetFirmwareInventoryResponse {
+            response: Some(rms::NodeBatchResponse {
+                status: rms::ReturnCode::Success as i32,
+                ..Default::default()
+            }),
+            nodes: [sw1.to_string(), sw2.to_string()]
+                .into_iter()
+                .map(|node_id| rms::NodeFirmwareInventory {
+                    node_id,
+                    firmware_list: Vec::new(),
+                })
+                .collect(),
+        }))
+        .await;
+
+        let results = NvSwitchManager::get_firmware_inventory(&backend, &[missing, healthy])
+            .await
+            .unwrap();
+
+        assert!(
+            results
+                .iter()
+                .all(|result| result.inventory == Ok(Vec::new()))
+        );
+        let calls = mock.batch_get_firmware_inventory_calls().await;
+        let nodes = &calls[1].nodes.as_ref().unwrap().nodes;
+        assert_eq!(nodes.len(), 2);
+        for (id, name) in [
+            (sw1.to_string(), "hostname-from-db"),
+            (sw2.to_string(), "healthy"),
+        ] {
+            let node = nodes.iter().find(|node| node.node_id == id).unwrap();
+            assert_eq!(
+                node.host_endpoint
+                    .as_ref()
+                    .unwrap()
+                    .interface
+                    .as_ref()
+                    .unwrap()
+                    .host_name
+                    .as_deref(),
+                Some(name)
+            );
+        }
+    }
+
+    /// Every role releases a healthy snapshot before RMS, drops a blocked
+    /// snapshot on caller cancellation, and includes pool waits in its budget.
+    #[carbide_macros::sqlx_test]
+    async fn firmware_preparation_cancellation_releases_database_capacity(pool: sqlx::PgPool) {
+        use crate::firmware_inventory::FirmwareReadError;
+        let (mock, mut backend, rack_id, ps1, _, sw1, _) = make_backend(&pool).await;
+        let capabilities = &mut Arc::make_mut(&mut backend.rack_profiles)
+            .rack_profiles
+            .get_mut(TEST_RACK_PROFILE_ID)
+            .unwrap()
+            .rack_capabilities;
+        capabilities.compute.count = 1;
+        capabilities.switch.count = 2;
+        capabilities.power_shelf.count = 2;
+        let mut txn = pool.txn_begin().await.unwrap();
+        let ct1 = seed_machine(&mut txn, CT_MAC_1, CT_IP_1, "CT-001", &rack_id).await;
+        txn.commit().await.unwrap();
+        let compute = [make_ct_endpoint(CT_IP_1, CT_MAC_1)];
+        let switches = [make_sw_endpoint(SW_MAC_1)];
+        let shelves = [make_ps_endpoint(PS_MAC_1)];
+        for (role, table, node_id) in [
+            (ROLE_COMPUTE, "machines", ct1.to_string()),
+            (ROLE_SWITCH, "switches", sw1.to_string()),
+            (ROLE_POWER_SHELF, "power_shelves", ps1.to_string()),
+        ] {
+            let reader_pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .acquire_timeout(Duration::from_secs(60))
+                .connect_with(pool.connect_options().as_ref().clone())
+                .await
+                .unwrap();
+            backend.db = reader_pool.clone();
+            // Disable an inherited timeout so it cannot rescue blocked cleanup.
+            let _: String =
+                sqlx::query_scalar("SELECT set_config('statement_timeout', '0', false)")
+                    .fetch_one(&reader_pool)
+                    .await
+                    .unwrap();
+            let reader_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&reader_pool)
+                .await
+                .unwrap();
+            let request = || async {
+                match role {
+                    ROLE_COMPUTE => {
+                        ComputeTrayManager::get_firmware_inventory(&backend, &compute).await
+                    }
+                    ROLE_SWITCH => {
+                        NvSwitchManager::get_firmware_inventory(&backend, &switches).await
+                    }
+                    _ => PowerShelfManager::get_firmware_inventory(&backend, &shelves).await,
+                }
+            };
+            mock.enqueue_batch_get_firmware_inventory(Ok(rms::BatchGetFirmwareInventoryResponse {
+                response: Some(rms::NodeBatchResponse {
+                    status: rms::ReturnCode::Success as i32,
+                    ..Default::default()
+                }),
+                nodes: vec![rms::NodeFirmwareInventory {
+                    node_id,
+                    firmware_list: Vec::new(),
+                }],
+            }))
+            .await;
+            let (arrival, release) = mock.block_next_batch_get_firmware_inventory().await;
+            let mut read = Box::pin(request());
+            tokio::select! {
+                arrived = tokio::time::timeout(Duration::from_secs(10), arrival) => arrived.unwrap().unwrap(),
+                result = &mut read => panic!("{role} RPC finished before its gate: {result:?}"),
+            }
+
+            let reused: i32 = tokio::time::timeout(
+                Duration::from_secs(2),
+                sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&reader_pool),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                reused, reader_pid,
+                "{role} snapshot must commit and return before RMS"
+            );
+            release.send(()).unwrap();
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(10), read)
+                    .await
+                    .unwrap()
+                    .unwrap()[0]
+                    .inventory,
+                Ok(Vec::new())
+            );
+
+            let mut blocker = pool.txn_begin().await.unwrap();
+            let lock_statement = match role {
+                ROLE_COMPUTE => "LOCK TABLE machines IN ACCESS EXCLUSIVE MODE",
+                ROLE_SWITCH => "LOCK TABLE switches IN ACCESS EXCLUSIVE MODE",
+                _ => "LOCK TABLE power_shelves IN ACCESS EXCLUSIVE MODE",
+            };
+            sqlx::query(lock_statement)
+                .execute(&mut *blocker)
+                .await
+                .unwrap();
+            let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *blocker)
+                .await
+                .unwrap();
+            let mut read = Box::pin(request());
+            let fragment = format!("FROM {table}");
+            let mut observer = PgPoolReader::from(pool.clone());
+            let blocked_pid = tokio::select! {
+                observed = tokio::time::timeout(Duration::from_secs(2), db::test_support::postgres::wait_for_blocked_query(&mut observer, blocker_pid, &fragment)) => observed.unwrap(),
+                result = &mut read => panic!("{role} query did not block: {result:?}"),
+            };
+            assert_eq!(blocked_pid, reader_pid);
+
+            drop(read);
+
+            assert_eq!(
+                reader_pool.size(),
+                0,
+                "{role} caller drop must release capacity synchronously"
+            );
+            // Keep the lock until a replacement borrower completes, so normal
+            // SQLx cleanup cannot conceal a retained local pool slot.
+            let recovered = tokio::time::timeout(
+                Duration::from_secs(2),
+                sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&reader_pool),
+            )
+            .await;
+            blocker.rollback().await.unwrap();
+            assert_eq!(recovered.unwrap().unwrap(), 1);
+
+            let held = reader_pool.acquire().await.unwrap();
+            tokio::time::pause();
+            let start = Instant::now();
+            let timed_out = tokio::time::timeout(Duration::from_secs(120), request()).await;
+            let finished = Instant::now();
+            tokio::time::resume();
+            drop(held);
+            let deadline = start + Duration::from_secs(30);
+            // A timer started after real SQL setup can round up by one tick.
+            assert!(
+                (deadline..=deadline + Duration::from_millis(1)).contains(&finished),
+                "{role}"
+            );
+            assert_eq!(
+                timed_out.unwrap().unwrap()[0].inventory,
+                Err(FirmwareReadError::DeadlineExceeded)
+            );
+            reader_pool.close().await;
+        }
+        assert_eq!(mock.batch_get_firmware_inventory_calls().await.len(), 3);
+    }
+
     #[carbide_macros::sqlx_test]
     async fn power_observations_identify_management_macs_in_endpoint_order(pool: sqlx::PgPool) {
         let (mock, backend, rack_id, ps1, ps2, sw1, sw2) = make_backend(&pool).await;
-        let mut txn = pool.begin().await.expect("begin compute setup");
+        let mut txn = pool.txn_begin().await.expect("begin compute setup");
         let ct1 = seed_machine(&mut txn, CT_MAC_1, CT_IP_1, "CT-001", &rack_id).await;
         let ct2 = seed_machine(&mut txn, CT_MAC_2, CT_IP_2, "CT-002", &rack_id).await;
         txn.commit().await.expect("commit compute setup");
@@ -8022,7 +9781,10 @@ mod tests {
     async fn compute_power_read_resolves_expected_inventory(pool: sqlx::PgPool) {
         let (mock, backend, _, _, _, _, _) = make_backend(&pool).await;
         let rack_id = RackId::new("expected-compute-rack");
-        let mut txn = pool.begin().await.expect("begin expected compute setup");
+        let mut txn = pool
+            .txn_begin()
+            .await
+            .expect("begin expected compute setup");
         seed_pre_ingestion_compute_tray(&mut txn, CT_MAC_1, &rack_id, false).await;
         txn.commit().await.expect("commit expected compute setup");
         let endpoint = make_ct_endpoint(CT_IP_1, CT_MAC_1);
@@ -8049,7 +9811,10 @@ mod tests {
     async fn compute_power_read_rejects_ip_owner_without_rack(pool: sqlx::PgPool) {
         let (mock, backend, owner_rack_id, _, _, _, _) = make_backend(&pool).await;
         let expected_rack_id = RackId::new("expected-compute-rack");
-        let mut txn = pool.begin().await.expect("begin conflicting owner setup");
+        let mut txn = pool
+            .txn_begin()
+            .await
+            .expect("begin conflicting owner setup");
 
         // The requested MAC has valid expected inventory, while a different
         // machine owns its supplied IP without belonging to any managed rack.
@@ -8123,7 +9888,7 @@ mod tests {
     async fn shelf_power_read_resolves_expected_inventory(pool: sqlx::PgPool) {
         let (mock, backend, _, _, _, _, _) = make_backend(&pool).await;
         let rack_id = RackId::new("expected-shelf-rack");
-        let mut txn = pool.begin().await.expect("begin expected shelf setup");
+        let mut txn = pool.txn_begin().await.expect("begin expected shelf setup");
         seed_pre_ingestion_power_shelf(&mut txn, UNKNOWN_MAC, &rack_id, false).await;
         txn.commit().await.expect("commit expected shelf setup");
         let endpoint = make_ps_endpoint(UNKNOWN_MAC);
@@ -8309,6 +10074,7 @@ mod tests {
     ) -> Vec<ComponentPowerStateResult> {
         let macs = vec![PS_MAC_1.parse().expect("management MAC"); nodes.len()];
         query_rms_power_states(
+            &carbide_instrument::Instrumentation::noop(),
             mock,
             &macs,
             async { Ok(nodes.into_iter().map(Ok).collect()) },
@@ -8350,6 +10116,7 @@ mod tests {
         let macs = [PS_MAC_1, PS_MAC_2, SW_MAC_1, SW_MAC_2, CT_MAC_1]
             .map(|mac| mac.parse::<MacAddress>().expect("management MAC"));
         let results = query_rms_power_states(
+            &carbide_instrument::Instrumentation::noop(),
             &mock,
             &macs,
             async { Ok(nodes.into_iter().map(Ok).collect()) },
@@ -8546,6 +10313,7 @@ mod tests {
             let error = ComponentManagerError::Internal("identity query failed".to_owned());
             let expected_error = error.to_string();
             let results = query_rms_power_states(
+                &carbide_instrument::Instrumentation::noop(),
                 &mock,
                 &macs,
                 async { Err(error) },
@@ -8561,8 +10329,14 @@ mod tests {
             );
             assert!(mock.batch_get_power_state_calls().await.is_empty());
             let deadline = Instant::now() + RMS_POWER_READ_TIMEOUT;
-            let results =
-                query_rms_power_states(&mock, &macs, std::future::pending(), deadline).await;
+            let results = query_rms_power_states(
+                &carbide_instrument::Instrumentation::noop(),
+                &mock,
+                &macs,
+                std::future::pending(),
+                deadline,
+            )
+            .await;
             assert_eq!(Instant::now(), deadline);
             assert_eq!(
                 results,
@@ -8593,6 +10367,7 @@ mod tests {
             limited_pool.clone(),
             Arc::new(rack_profile_config()),
             true,
+            carbide_instrument::Instrumentation::noop(),
         );
         let endpoint = make_ct_endpoint(CT_IP_1, CT_MAC_1);
 
@@ -8641,7 +10416,8 @@ mod tests {
             let (first_entered, first_release) = mock.block_next_batch_get_power_state().await;
             let deadline = Instant::now() + RMS_POWER_READ_TIMEOUT;
             let macs = vec![PS_MAC_1.parse().expect("management MAC"); nodes.len()];
-            let mut read = Box::pin(query_rms_power_states(&mock, &macs, async {
+            let instrumentation = carbide_instrument::Instrumentation::noop();
+            let mut read = Box::pin(query_rms_power_states(&instrumentation, &mock, &macs, async {
                 tokio::time::sleep(RMS_POWER_READ_TIMEOUT / 4).await;
                 Ok(nodes.into_iter().map(Ok).collect())
             }, deadline));
@@ -8800,6 +10576,7 @@ mod tests {
             pool.clone(),
             Arc::new(rack_profile_config()),
             true,
+            carbide_instrument::Instrumentation::noop(),
         );
         (mock, backend, rack_id, ps1, ps2, sw1, sw2)
     }
@@ -8807,7 +10584,7 @@ mod tests {
     async fn make_compute_tray_backend(
         pool: &sqlx::PgPool,
     ) -> (Arc<MockRmsApi>, RmsBackend, RackId, MachineId, MachineId) {
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
         let rack_id = RackId::new(uuid::Uuid::new_v4().to_string());
         let rack_profile_id = RackProfileId::new(TEST_RACK_PROFILE_ID);
         db::rack::create(
@@ -8830,6 +10607,7 @@ mod tests {
             pool.clone(),
             Arc::new(rack_profile_config()),
             true,
+            carbide_instrument::Instrumentation::noop(),
         );
         (mock, backend, rack_id, ct1, ct2)
     }
@@ -9237,7 +11015,7 @@ mod tests {
         // a pre-ingestion power shelf, which previously failed with an
         // identity-lookup error.
         let rack_id = RackId::new(uuid::Uuid::new_v4().to_string());
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
         seed_pre_ingestion_power_shelf(&mut txn, PS_MAC_1, &rack_id, false).await;
         txn.commit().await.unwrap();
 
@@ -9248,6 +11026,7 @@ mod tests {
             pool.clone(),
             Arc::new(rack_profile_config()),
             true,
+            carbide_instrument::Instrumentation::noop(),
         );
 
         let pmc_mac: MacAddress = PS_MAC_1.parse().unwrap();
@@ -9564,7 +11343,8 @@ mod tests {
                 .unwrap()
                 .contains("no firmware job")
         );
-        assert!(mock.get_firmware_job_status_calls().await.is_empty());
+
+        assert!(mock.get_job_status_calls().await.is_empty());
     }
 
     #[carbide_macros::sqlx_test]
@@ -9587,8 +11367,9 @@ mod tests {
         .await
         .unwrap();
 
-        mock.enqueue_get_firmware_job_status(Ok(MockRmsApi::firmware_job_status_ok(
-            rms::FirmwareJobState::Running,
+        mock.enqueue_get_job_status(Ok(MockRmsApi::job_status_ok(
+            "job-xyz",
+            rms::JobExecutionState::Running,
         )))
         .await;
 
@@ -9599,7 +11380,7 @@ mod tests {
         assert_eq!(statuses[0].state, FirmwareState::InProgress);
         assert!(statuses[0].error.is_none());
 
-        let calls = mock.get_firmware_job_status_calls().await;
+        let calls = mock.get_job_status_calls().await;
         assert_eq!(calls[0].job_id, "job-xyz");
     }
 
@@ -9679,8 +11460,9 @@ mod tests {
         // DB row written by update_firmware survives.
         backend.firmware_jobs.lock().unwrap().clear();
 
-        mock.enqueue_get_firmware_job_status(Ok(MockRmsApi::firmware_job_status_ok(
-            rms::FirmwareJobState::Running,
+        mock.enqueue_get_job_status(Ok(MockRmsApi::job_status_ok(
+            "job-reload",
+            rms::JobExecutionState::Running,
         )))
         .await;
 
@@ -9692,7 +11474,7 @@ mod tests {
         // backend state instead of a permanent Unknown.
         assert_eq!(statuses[0].state, FirmwareState::InProgress);
         assert!(statuses[0].error.is_none());
-        let calls = mock.get_firmware_job_status_calls().await;
+        let calls = mock.get_job_status_calls().await;
         assert_eq!(calls[0].job_id, "job-reload");
     }
 
@@ -9716,8 +11498,9 @@ mod tests {
         .await
         .unwrap();
 
-        mock.enqueue_get_firmware_job_status(Ok(MockRmsApi::firmware_job_status_ok(
-            rms::FirmwareJobState::Completed,
+        mock.enqueue_get_job_status(Ok(MockRmsApi::job_status_ok(
+            "job-done",
+            rms::JobExecutionState::Completed,
         )))
         .await;
 
@@ -9747,11 +11530,13 @@ mod tests {
         .await
         .unwrap();
 
-        mock.enqueue_get_firmware_job_status(Ok(rms::GetFirmwareJobStatusResponse {
-            status: rms::ReturnCode::Success as i32,
-            job_state: rms::FirmwareJobState::Failed as i32,
-            error_message: "checksum mismatch".into(),
-            ..Default::default()
+        mock.enqueue_get_job_status(Ok(rms::GetJobStatusResponse {
+            job_states: vec![rms::JobStatus {
+                job_id: "job-fail".into(),
+                execution_state: rms::JobExecutionState::Failed as i32,
+                error_message: "checksum mismatch".into(),
+                ..Default::default()
+            }],
         }))
         .await;
 
@@ -9782,10 +11567,9 @@ mod tests {
         .await
         .unwrap();
 
-        mock.enqueue_get_firmware_job_status(Ok(rms::GetFirmwareJobStatusResponse {
-            status: rms::ReturnCode::Failure as i32,
-            ..Default::default()
-        }))
+        mock.enqueue_get_job_status(Err(
+            tonic::Status::not_found("firmware job not found").into()
+        ))
         .await;
 
         let statuses = PowerShelfManager::get_firmware_status(&backend, &eps)
@@ -9804,52 +11588,283 @@ mod tests {
     #[carbide_macros::sqlx_test]
     async fn ps_list_firmware_success(pool: sqlx::PgPool) {
         let (mock, backend, rack_id, ps1, _, _, _) = make_backend(&pool).await;
-        mock.enqueue_get_node_firmware_inventory(Ok(MockRmsApi::firmware_inventory_ok(&[
-            ("PMC", "1.2.3"),
-            ("PSU", "4.5.6"),
-        ])))
+
+        mock.enqueue_batch_get_firmware_inventory(Ok(rms::BatchGetFirmwareInventoryResponse {
+            response: Some(rms::NodeBatchResponse {
+                status: rms::ReturnCode::Success as i32,
+                ..Default::default()
+            }),
+            nodes: vec![rms::NodeFirmwareInventory {
+                node_id: ps1.to_string(),
+                firmware_list: vec![
+                    rms::FirmwareInventoryInfo {
+                        name: "PMC".into(),
+                        version: "1.2.3".into(),
+                        ..Default::default()
+                    },
+                    rms::FirmwareInventoryInfo {
+                        name: "PSU".into(),
+                        version: "4.5.6".into(),
+                        ..Default::default()
+                    },
+                ],
+            }],
+        }))
         .await;
 
         let eps = vec![make_ps_endpoint(PS_MAC_1)];
+
         let results = backend.list_firmware(&eps).await.unwrap();
 
         assert_eq!(results[0].versions, vec!["1.2.3", "4.5.6"]);
         assert!(results[0].error.is_none());
 
-        let calls = mock.get_node_firmware_inventory_calls().await;
-        assert_eq!(calls[0].node_id, ps1.to_string());
-        assert_eq!(calls[0].rack_id, rack_id.to_string());
+        let calls = mock.batch_get_firmware_inventory_calls().await;
+
+        let [call] = calls.as_slice() else {
+            panic!("expected one batch firmware inventory call");
+        };
+
+        let nodes = call.nodes.as_ref().expect("request nodes");
+
+        let [node] = nodes.nodes.as_slice() else {
+            panic!("expected one power shelf node");
+        };
+
+        assert_eq!(node.node_id, ps1.to_string());
+        assert_eq!(node.rack_id, rack_id.to_string());
+        assert_descriptor_node(node, ROLE_POWER_SHELF);
+        assert!(node.host_endpoint.is_none());
+
+        let bmc = node.bmc_endpoint.as_ref().expect("BMC endpoint");
+        let interface = bmc.interface.as_ref().expect("BMC interface");
+
+        assert_eq!(interface.ip_address, "10.0.0.1");
+        assert_eq!(interface.mac_address, PS_MAC_1);
+        assert_eq!(bmc.port, 443);
+
+        assert!(matches!(
+            bmc.credentials.as_ref().and_then(|credentials| credentials.auth.as_ref()),
+            Some(rms::credentials::Auth::UserPass(credentials))
+                if credentials.username == "admin" && credentials.password == "pass"
+        ));
     }
 
     #[carbide_macros::sqlx_test]
-    async fn ps_list_firmware_rms_failure(pool: sqlx::PgPool) {
-        let (mock, backend, _, _, _, _, _) = make_backend(&pool).await;
-        mock.enqueue_get_node_firmware_inventory(Ok(rms::GetNodeFirmwareInventoryResponse {
-            status: rms::ReturnCode::Failure as i32,
-            ..Default::default()
-        }))
-        .await;
+    async fn ps_list_firmware_batch_failures(pool: sqlx::PgPool) {
+        let (mock, backend, _, ps1, _, _, _) = make_backend(&pool).await;
+        let node_id = ps1.to_string();
+
+        let cases = [
+            (
+                "node failure text is sanitized",
+                rms::BatchGetFirmwareInventoryResponse {
+                    response: Some(rms::NodeBatchResponse {
+                        status: rms::ReturnCode::Failure as i32,
+                        message: "query failed: password=pass".into(),
+                        node_results: vec![rms::NodeOperationResult {
+                            node_id: node_id.clone(),
+                            status: rms::ReturnCode::Failure as i32,
+                            error_message: "BMC unavailable: password=pass".into(),
+                        }],
+                        ..Default::default()
+                    }),
+                    nodes: vec![],
+                },
+                "RMS firmware inventory query failed",
+            ),
+            (
+                "batch failure text is sanitized",
+                rms::BatchGetFirmwareInventoryResponse {
+                    response: Some(rms::NodeBatchResponse {
+                        status: rms::ReturnCode::Failure as i32,
+                        message: "query failed: password=pass".into(),
+                        ..Default::default()
+                    }),
+                    nodes: vec![],
+                },
+                "RMS firmware inventory query failed",
+            ),
+            (
+                "missing summary is a failure",
+                rms::BatchGetFirmwareInventoryResponse::default(),
+                "RMS firmware inventory query failed",
+            ),
+            (
+                "success requires inventory for the requested node",
+                rms::BatchGetFirmwareInventoryResponse {
+                    response: Some(rms::NodeBatchResponse {
+                        status: rms::ReturnCode::Success as i32,
+                        ..Default::default()
+                    }),
+                    nodes: vec![rms::NodeFirmwareInventory {
+                        node_id: "another-node".into(),
+                        firmware_list: vec![],
+                    }],
+                },
+                "RMS returned no firmware inventory for power shelf",
+            ),
+            (
+                "duplicate inventories for the requested node are rejected",
+                rms::BatchGetFirmwareInventoryResponse {
+                    response: Some(rms::NodeBatchResponse {
+                        status: rms::ReturnCode::Success as i32,
+                        ..Default::default()
+                    }),
+                    nodes: ["1.2.3", "9.9.9"]
+                        .into_iter()
+                        .map(|version| rms::NodeFirmwareInventory {
+                            node_id: node_id.clone(),
+                            firmware_list: vec![rms::FirmwareInventoryInfo {
+                                name: "PMC".into(),
+                                version: version.into(),
+                                ..Default::default()
+                            }],
+                        })
+                        .collect(),
+                },
+                "RMS returned duplicate firmware inventories for power shelf",
+            ),
+        ];
 
         let eps = vec![make_ps_endpoint(PS_MAC_1)];
-        let results = backend.list_firmware(&eps).await.unwrap();
 
-        assert!(results[0].versions.is_empty());
-        assert!(results[0].error.is_some());
+        for (scenario, response, expected_error) in cases {
+            mock.enqueue_batch_get_firmware_inventory(Ok(response))
+                .await;
+
+            let (results, logs) = capture_logs_async(backend.list_firmware(&eps)).await;
+            let results = results.unwrap();
+
+            assert!(results[0].versions.is_empty(), "{scenario}");
+
+            assert_eq!(
+                results[0].error.as_deref(),
+                Some(expected_error),
+                "{scenario}"
+            );
+
+            assert!(
+                logs.iter().all(|log| {
+                    !log.message.contains("password=pass")
+                        && log
+                            .fields
+                            .iter()
+                            .all(|(_, value)| !value.contains("password=pass"))
+                }),
+                "{scenario}"
+            );
+        }
     }
 
     #[carbide_macros::sqlx_test]
     async fn ps_list_firmware_transport_error(pool: sqlx::PgPool) {
-        let (mock, backend, _, _, _, _, _) = make_backend(&pool).await;
-        mock.enqueue_get_node_firmware_inventory(Err(
-            librms::RackManagerError::ApiInvocationError(tonic::Status::unavailable("down")),
+        let (mock, backend, _, _, ps2, _, _) = make_backend(&pool).await;
+
+        mock.enqueue_batch_get_firmware_inventory(Err(
+            librms::RackManagerError::ApiInvocationError(tonic::Status::unavailable(
+                "BMC unavailable: password=pass",
+            )),
         ))
         .await;
 
-        let eps = vec![make_ps_endpoint(PS_MAC_1)];
-        let results = backend.list_firmware(&eps).await.unwrap();
+        mock.enqueue_batch_get_firmware_inventory(Ok(rms::BatchGetFirmwareInventoryResponse {
+            response: Some(rms::NodeBatchResponse {
+                status: rms::ReturnCode::Success as i32,
+                ..Default::default()
+            }),
+            nodes: vec![rms::NodeFirmwareInventory {
+                node_id: ps2.to_string(),
+                firmware_list: vec![],
+            }],
+        }))
+        .await;
 
+        let eps = vec![make_ps_endpoint(PS_MAC_1), make_ps_endpoint(PS_MAC_2)];
+
+        let (results, logs) = capture_logs_async(backend.list_firmware(&eps)).await;
+        let results = results.unwrap();
+
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].pmc_mac, eps[0].pmc_mac);
         assert!(results[0].versions.is_empty());
-        assert!(results[0].error.as_ref().unwrap().contains("down"));
+
+        assert_eq!(
+            results[0].error.as_deref(),
+            Some("firmware inventory read failed")
+        );
+
+        assert_eq!(results[1].pmc_mac, eps[1].pmc_mac);
+        assert!(results[1].versions.is_empty());
+        assert!(results[1].error.is_none());
+
+        let failure_log = logs
+            .iter()
+            .find(|log| {
+                log.message == "external call failed"
+                    && log.field("operation") == Some("batch_get_firmware_inventory")
+            })
+            .expect("RED reports the transport failure");
+
+        assert_eq!(
+            failure_log.field("error"),
+            Some("firmware inventory read failed")
+        );
+
+        assert!(logs.iter().all(|log| {
+            !log.message.contains("password=pass")
+                && log
+                    .fields
+                    .iter()
+                    .all(|(_, value)| !value.contains("password=pass"))
+        }));
+    }
+
+    #[carbide_macros::sqlx_test]
+    async fn ps_list_firmware_pre_ingestion_uses_expected_rack_profile(pool: sqlx::PgPool) {
+        let rack_id = RackId::new(uuid::Uuid::new_v4().to_string());
+        let mut txn = pool.txn_begin().await.unwrap();
+
+        seed_pre_ingestion_power_shelf(&mut txn, PS_MAC_1, &rack_id, false).await;
+        txn.commit().await.unwrap();
+
+        let mock = Arc::new(MockRmsApi::new());
+
+        let backend = RmsBackend::new(
+            mock.clone(),
+            Some(mock.clone()),
+            pool,
+            Arc::new(rack_profile_config()),
+            true,
+            carbide_instrument::Instrumentation::noop(),
+        );
+
+        mock.enqueue_batch_get_firmware_inventory(Ok(rms::BatchGetFirmwareInventoryResponse {
+            response: Some(rms::NodeBatchResponse {
+                status: rms::ReturnCode::Success as i32,
+                ..Default::default()
+            }),
+            nodes: vec![rms::NodeFirmwareInventory {
+                node_id: PS_MAC_1.to_owned(),
+                firmware_list: vec![],
+            }],
+        }))
+        .await;
+
+        let results = backend
+            .list_firmware(&[make_ps_endpoint(PS_MAC_1)])
+            .await
+            .unwrap();
+
+        assert_eq!(results.len(), 1);
+        assert!(results[0].error.is_none());
+
+        let calls = mock.batch_get_firmware_inventory_calls().await;
+        let node = &calls[0].nodes.as_ref().unwrap().nodes[0];
+
+        assert_eq!(node.node_id, PS_MAC_1);
+        assert_eq!(node.rack_id, rack_id.to_string());
+        assert_descriptor_node(node, ROLE_POWER_SHELF);
     }
 
     #[carbide_macros::sqlx_test]
@@ -9880,9 +11895,13 @@ mod tests {
 
         mock.enqueue_get_job_status(Ok(response)).await;
 
-        let status = rms_get_switch_factory_reset_job_status(&mock, "factory-reset-job-1")
-            .await
-            .expect("factory-reset job status should be readable");
+        let status = rms_get_switch_factory_reset_job_status(
+            &carbide_instrument::Instrumentation::noop(),
+            &mock,
+            "factory-reset-job-1",
+        )
+        .await
+        .expect("factory-reset job status should be readable");
 
         assert_eq!(status.state, SwitchFactoryResetState::Pending);
         assert!(status.error.is_none());
@@ -9907,9 +11926,13 @@ mod tests {
             mock.enqueue_get_job_status(Err(RackManagerError::ApiInvocationError(status)))
                 .await;
 
-            let error = rms_get_switch_factory_reset_job_status(&mock, "factory-reset-job-1")
-                .await
-                .unwrap_err();
+            let error = rms_get_switch_factory_reset_job_status(
+                &carbide_instrument::Instrumentation::noop(),
+                &mock,
+                "factory-reset-job-1",
+            )
+            .await
+            .unwrap_err();
 
             assert!(matches!(
                 error,
@@ -10045,6 +12068,7 @@ mod tests {
             mock.enqueue_batch_disable_switch_mtls(response).await;
 
             let error = rms_batch_disable_switch_mtls(
+                &carbide_instrument::Instrumentation::noop(),
                 &mock,
                 vec![rms::NodeInfo::default()],
                 &[rms::SwitchService::NvueApi as i32],
@@ -10075,6 +12099,7 @@ mod tests {
         .await;
 
         let error = rms_batch_disable_switch_mtls(
+            &carbide_instrument::Instrumentation::noop(),
             &mock,
             vec![rms::NodeInfo::default()],
             &[rms::SwitchService::NvueApi as i32],
@@ -10104,6 +12129,7 @@ mod tests {
         .await;
 
         let error = rms_batch_disable_switch_mtls(
+            &carbide_instrument::Instrumentation::noop(),
             &mock,
             vec![rms::NodeInfo::default()],
             &[rms::SwitchService::NvueApi as i32],
@@ -10151,9 +12177,13 @@ mod tests {
         )))
         .await;
 
-        let status = rms_get_switch_mtls_disable_job_status(&mock, "disable-mtls-job-1")
-            .await
-            .expect("a failed child job is an observed terminal status");
+        let status = rms_get_switch_mtls_disable_job_status(
+            &carbide_instrument::Instrumentation::noop(),
+            &mock,
+            "disable-mtls-job-1",
+        )
+        .await
+        .expect("a failed child job is an observed terminal status");
 
         assert_eq!(status.state, SwitchMtlsDisableState::Failed);
 
@@ -10163,9 +12193,13 @@ mod tests {
                 && error.contains("ssh login failed")
         }));
 
-        let error = rms_get_switch_mtls_disable_job_status(&mock, "disable-mtls-job-1")
-            .await
-            .unwrap_err();
+        let error = rms_get_switch_mtls_disable_job_status(
+            &carbide_instrument::Instrumentation::noop(),
+            &mock,
+            "disable-mtls-job-1",
+        )
+        .await
+        .unwrap_err();
 
         assert!(matches!(
             error,
@@ -10177,39 +12211,76 @@ mod tests {
     include!("rms/reset_tests.rs");
 
     #[carbide_macros::sqlx_test]
-    async fn sw_batch_reset_switch_factory_default_maps_endpoints_and_returns_job_id(
+    async fn sw_batch_reset_switch_factory_default_preserves_parent_for_aggregate_polling(
         pool: sqlx::PgPool,
     ) {
-        let (mock, backend, _, _, _, sw1, _) = make_backend(&pool).await;
-
-        let expected_response = rms::BatchResetSwitchFactoryDefaultResponse {
-            response: Some(rms::NodeBatchResponse {
-                status: rms::ReturnCode::Success as i32,
-                job_id: "factory-reset-job-1".to_string(),
-                ..Default::default()
-            }),
-        };
-
-        mock.enqueue_batch_reset_switch_factory_default(Ok(expected_response))
-            .await;
-
-        let endpoint = make_sw_endpoint(SW_MAC_1);
-
+        let (mock, backend, _, _, _, sw1, sw2) = make_backend(&pool).await;
+        let manager = crate::component_manager::ComponentManager::new(
+            Arc::new(backend),
+            Arc::new(crate::mock::MockPowerShelfManager),
+            Arc::new(crate::mock::MockComputeTrayManager),
+            false,
+            false,
+            false,
+        );
+        let endpoints = [make_sw_endpoint(SW_MAC_1), make_sw_endpoint(SW_MAC_2)];
         let tls_server_domain = "switches.example.test";
-
-        let job_id = NvSwitchManager::batch_reset_switch_factory_default(
-            &backend,
-            std::slice::from_ref(&endpoint),
-            Some(tls_server_domain),
+        sqlx::query(
+            "ALTER TABLE direct_dispatch_rms_jobs ADD CHECK (job_id <> 'unrecorded-reset')",
         )
+        .execute(&pool)
         .await
         .unwrap();
-
-        assert_eq!(job_id, "factory-reset-job-1");
+        for (scenario, response, targets, expected_parent) in [
+            (
+                "accepted reset",
+                nvos_reset_batch_response("factory-reset-job-1", &[&sw1.to_string()], &[]),
+                &endpoints[..1],
+                Some("factory-reset-job-1"),
+            ),
+            (
+                "all targets rejected despite a parent ID",
+                nvos_reset_batch_response("factory-reset-job-1", &[], &[&sw1.to_string()]),
+                &endpoints[..1],
+                None,
+            ),
+            (
+                "known parent survives tracking failure",
+                nvos_reset_batch_response("unrecorded-reset", &[&sw1.to_string()], &[]),
+                &endpoints[..1],
+                Some("unrecorded-reset"),
+            ),
+            (
+                "rejected first target does not hide accepted peer",
+                nvos_reset_batch_response(
+                    "partial-reset-job",
+                    &[&sw2.to_string()],
+                    &[&sw1.to_string()],
+                ),
+                &endpoints[..],
+                Some("partial-reset-job"),
+            ),
+        ] {
+            mock.enqueue_batch_reset_switch_factory_default(Ok(response))
+                .await;
+            let result = manager
+                .batch_reset_switch_factory_default(targets, Some(tls_server_domain))
+                .await;
+            match expected_parent {
+                Some(expected) => assert_eq!(result.unwrap(), expected, "{scenario}"),
+                None => assert!(
+                    matches!(
+                        result,
+                        Err(ComponentManagerError::RejectedBeforeDispatch(_))
+                    ),
+                    "{scenario}: {result:?}",
+                ),
+            }
+        }
 
         let calls = mock.batch_reset_switch_factory_default_calls().await;
 
-        assert_eq!(calls.len(), 1);
+        assert_eq!(calls.len(), 4);
         assert_eq!(calls[0].domain.as_deref(), Some(tls_server_domain));
         assert!(calls[0].allow_ssh_fallback);
 
@@ -10223,35 +12294,113 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sw_batch_reset_switch_factory_default_requires_durable_job_id() {
-        let cases = [
-            (
-                "missing response",
-                rms::BatchResetSwitchFactoryDefaultResponse::default(),
-            ),
-            (
-                "empty job ID",
-                rms::BatchResetSwitchFactoryDefaultResponse {
-                    response: Some(rms::NodeBatchResponse::default()),
-                },
-            ),
-        ];
-
-        for (scenario, response) in cases {
-            let mock = MockRmsApi::new();
-            mock.enqueue_batch_reset_switch_factory_default(Ok(response))
+    async fn sw_batch_reset_switch_factory_default_requires_observable_admission() {
+        let response = nvos_reset_batch_response("parent", &["node-1", "node-2"], &[]);
+        let mut duplicate = response.clone();
+        let batch = duplicate.response.as_mut().unwrap();
+        batch.node_results.push(batch.node_results[0].clone());
+        let mut missing_node = response.clone();
+        missing_node.response.as_mut().unwrap().node_results.pop();
+        let mut unknown_status = response;
+        unknown_status.response.as_mut().unwrap().node_results[1].status = 999;
+        carbide_test_support::check_cases_async(
+            [
+                (
+                    "missing response",
+                    rms::BatchResetSwitchFactoryDefaultResponse::default(),
+                    None,
+                    None,
+                ),
+                ("duplicate node ID", duplicate, None, None),
+                (
+                    "missing node preserves accepted peer",
+                    missing_node,
+                    Some(["accepted", "unknown"]),
+                    Some("parent"),
+                ),
+                (
+                    "unknown node status preserves accepted peer",
+                    unknown_status,
+                    Some(["accepted", "unknown"]),
+                    Some("parent"),
+                ),
+                (
+                    "missing parent preserves explicit rejection",
+                    nvos_reset_batch_response(" \t", &["node-1"], &["node-2"]),
+                    Some(["unknown", "rejected"]),
+                    None,
+                ),
+            ]
+            .into_iter()
+            .map(|(scenario, input, outcomes, parent_job_id)| Case {
+                scenario,
+                input,
+                expect: Yields((outcomes.map(Vec::from), parent_job_id.map(str::to_owned))),
+            }),
+            |response| async move {
+                let mock = MockRmsApi::new();
+                mock.enqueue_batch_reset_switch_factory_default(Ok(response))
+                    .await;
+                let switches =
+                    [(SW_MAC_1, "node-1"), (SW_MAC_2, "node-2")].map(|(mac, node_id)| {
+                        (
+                            mac.parse::<MacAddress>().unwrap(),
+                            rms::NodeInfo {
+                                node_id: node_id.to_owned(),
+                                ..Default::default()
+                            },
+                        )
+                    });
+                let result = rms_batch_reset_switch(
+                    &carbide_instrument::Instrumentation::noop(),
+                    &mock,
+                    switches.into(),
+                    RmsJobKind::SwitchNvosFactoryReset,
+                    None,
+                )
                 .await;
-
-            let error =
-                rms_batch_reset_switch_factory_default(&mock, vec![rms::NodeInfo::default()], None)
-                    .await
-                    .expect_err(scenario);
-
-            assert!(matches!(
-                error,
-                ComponentManagerError::OperationOutcomeUnknown(_)
-            ));
-        }
+                assert_eq!(
+                    mock.batch_reset_switch_factory_default_calls().await.len(),
+                    1
+                );
+                let responses = match result {
+                    Ok(responses) => responses,
+                    Err(ComponentManagerError::OperationOutcomeUnknown(_)) => {
+                        return Ok((None, None));
+                    }
+                    Err(error) => return Err(format!("unexpected submission error: {error:?}")),
+                };
+                assert_eq!(responses.len(), 2);
+                let parent_job_id = responses[0].parent_job_id.clone();
+                assert!(
+                    responses
+                        .iter()
+                        .all(|response| response.parent_job_id == parent_job_id)
+                );
+                let responses: HashMap<_, _> = responses
+                    .into_iter()
+                    .map(|response| (response.result.bmc_mac, response.result))
+                    .collect();
+                let outcomes = [SW_MAC_1, SW_MAC_2]
+                    .into_iter()
+                    .map(|mac| {
+                        let result = &responses[&mac.parse::<MacAddress>().unwrap()];
+                        match (&result.error, result.success) {
+                            (None, true) => Ok("accepted"),
+                            (Some(ComponentManagerError::RejectedBeforeDispatch(_)), false) => {
+                                Ok("rejected")
+                            }
+                            (Some(ComponentManagerError::OperationOutcomeUnknown(_)), false) => {
+                                Ok("unknown")
+                            }
+                            other => Err(format!("unexpected reset result: {other:?}")),
+                        }
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok((Some(outcomes), parent_job_id))
+            },
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -10263,10 +12412,15 @@ mod tests {
         )))
         .await;
 
-        let error =
-            rms_batch_reset_switch_factory_default(&mock, vec![rms::NodeInfo::default()], None)
-                .await
-                .unwrap_err();
+        let error = rms_batch_reset_switch(
+            &carbide_instrument::Instrumentation::noop(),
+            &mock,
+            vec![(SW_MAC_1.parse().unwrap(), rms::NodeInfo::default())],
+            RmsJobKind::SwitchNvosFactoryReset,
+            None,
+        )
+        .await
+        .unwrap_err();
 
         assert!(matches!(
             error,
@@ -10283,9 +12437,11 @@ mod tests {
             )))
             .await;
 
-        let error = rms_batch_reset_switch_factory_default(
+        let error = rms_batch_reset_switch(
+            &carbide_instrument::Instrumentation::noop(),
             &invalid_argument,
-            vec![rms::NodeInfo::default()],
+            vec![(SW_MAC_1.parse().unwrap(), rms::NodeInfo::default())],
+            RmsJobKind::SwitchNvosFactoryReset,
             None,
         )
         .await
@@ -10303,9 +12459,11 @@ mod tests {
             )))
             .await;
 
-        let error = rms_batch_reset_switch_factory_default(
+        let error = rms_batch_reset_switch(
+            &carbide_instrument::Instrumentation::noop(),
             &unimplemented,
-            vec![rms::NodeInfo::default()],
+            vec![(SW_MAC_1.parse().unwrap(), rms::NodeInfo::default())],
+            RmsJobKind::SwitchNvosFactoryReset,
             None,
         )
         .await
@@ -10472,6 +12630,262 @@ mod tests {
             Some("nvos-pass"),
             "endpoint must retain the current password until RMS accepts the job"
         );
+
+        // Expected inventory still has a valid rack, but it must not mask
+        // missing rack metadata on the managed switch.
+        let updated = sqlx::query("UPDATE switches SET rack_id = NULL WHERE id = $1")
+            .bind(sw1)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(updated.rows_affected(), 1);
+        let error = NvSwitchManager::ensure_password_rotation(&backend, &endpoint, "next-password")
+            .await
+            .expect_err("a managed switch without a rack must prevent RMS dispatch");
+        assert!(matches!(
+            error,
+            ComponentManagerError::Internal(message) if message == RMS_IDENTITY_LOOKUP_ERROR
+        ));
+        assert_eq!(mock.update_switch_system_password_calls().await.len(), 1);
+    }
+
+    async fn make_pre_ingestion_switch_backend(
+        pool: &sqlx::PgPool,
+    ) -> (Arc<MockRmsApi>, RmsBackend, RackId, SwitchEndpoint) {
+        let endpoint = make_sw_endpoint(SW_MAC_1);
+        let rack_id = RackId::new(uuid::Uuid::new_v4().to_string());
+        let mut txn = pool.txn_begin().await.unwrap();
+        db::expected_rack::create(
+            &mut txn,
+            &model::expected_rack::ExpectedRack {
+                rack_group_id: None,
+                rack_id: rack_id.clone(),
+                rack_profile_id: RackProfileId::new(TEST_RACK_PROFILE_ID),
+                metadata: model::metadata::Metadata::default(),
+            },
+        )
+        .await
+        .unwrap();
+        db::expected_switch::create(
+            &mut txn,
+            model::expected_switch::ExpectedSwitch {
+                bmc_mac_address: endpoint.bmc_mac,
+                rack_id: Some(rack_id.clone()),
+                nvos_interfaces: vec![model::expected_switch::ExpectedNvosInterface {
+                    mac_address: endpoint.nvos_mac,
+                    is_primary: true,
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "WITH segment AS (
+                INSERT INTO network_segments (name, version, network_segment_type)
+                VALUES ('preingestion-password', 'V1-T0', 'admin') RETURNING id
+             )
+             INSERT INTO machine_interfaces
+                (segment_id, mac_address, primary_interface, hostname)
+             SELECT id, $1, false, 'preingestion-nvos' FROM segment",
+        )
+        .bind(endpoint.nvos_mac)
+        .execute(&mut *txn)
+        .await
+        .unwrap();
+        txn.commit().await.unwrap();
+
+        // Neither a managed switch nor a live rack exists. Security operations
+        // address the expected switch and its unassociated NVOS interface.
+        let mock = Arc::new(MockRmsApi::new());
+        let backend = RmsBackend::new(
+            mock.clone(),
+            Some(mock.clone()),
+            pool.clone(),
+            Arc::new(rack_profile_config()),
+            true,
+            carbide_instrument::Instrumentation::noop(),
+        );
+        (mock, backend, rack_id, endpoint)
+    }
+
+    #[carbide_macros::sqlx_test]
+    async fn sw_pre_ingestion_certificate_rotation_dispatches_via_expected_rack(
+        pool: sqlx::PgPool,
+    ) {
+        let (mock, backend, rack_id, endpoint) = make_pre_ingestion_switch_backend(&pool).await;
+        let node_id = endpoint.bmc_mac.to_string();
+        let services = [rms::SwitchService::NvueApi as i32];
+        mock.enqueue_batch_disable_switch_mtls(Ok(rms::BatchDisableSwitchMtlsResponse {
+            response: Some(rms::NodeBatchResponse {
+                status: rms::ReturnCode::Success as i32,
+                job_id: "disable-mtls-job".to_string(),
+                ..Default::default()
+            }),
+        }))
+        .await;
+        mock.enqueue_configure_switch_certificate(Ok(MockRmsApi::configure_switch_certificate_ok(
+            &node_id, "cert-job",
+        )))
+        .await;
+
+        assert_eq!(
+            NvSwitchManager::batch_disable_switch_mtls(
+                &backend,
+                std::slice::from_ref(&endpoint),
+                &services,
+            )
+            .await
+            .unwrap(),
+            "disable-mtls-job"
+        );
+        assert_eq!(
+            NvSwitchManager::configure_switch_certificate(
+                &backend,
+                &endpoint,
+                None,
+                Some(&services),
+            )
+            .await
+            .unwrap(),
+            "cert-job"
+        );
+
+        let disable_calls = mock.batch_disable_switch_mtls_calls().await;
+        let certificate_calls = mock.configure_switch_certificate_calls().await;
+        assert_eq!(disable_calls.len(), 1);
+        assert_eq!(certificate_calls.len(), 1);
+        for (operation, nodes, actual_services) in [
+            (
+                "disable mTLS",
+                &disable_calls[0].nodes,
+                &disable_calls[0].services,
+            ),
+            (
+                "configure certificate",
+                &certificate_calls[0].nodes,
+                &certificate_calls[0].services,
+            ),
+        ] {
+            assert_eq!(actual_services, &services, "{operation}");
+            let nodes = &nodes.as_ref().unwrap().nodes;
+            assert_eq!(nodes.len(), 1, "{operation}");
+            let node = &nodes[0];
+            assert_eq!(node.node_id, node_id, "{operation}");
+            assert_eq!(node.rack_id, rack_id.to_string(), "{operation}");
+            assert_descriptor_node(node, ROLE_SWITCH);
+            let host = node.host_endpoint.as_ref().unwrap();
+            let interface = host.interface.as_ref().unwrap();
+            assert_eq!(
+                interface.ip_address,
+                endpoint.nvos_ip.to_string(),
+                "{operation}"
+            );
+            assert_eq!(
+                interface.host_name.as_deref(),
+                Some("preingestion-nvos"),
+                "{operation}"
+            );
+            assert_eq!(
+                host.credentials,
+                Some(credentials_to_rms(&endpoint.nvos_credentials)),
+                "{operation}"
+            );
+        }
+
+        // A managed switch without a rack can also use expected inventory.
+        let mut txn = pool.txn_begin().await.unwrap();
+        db::switch::create(
+            &mut txn,
+            &model::switch::NewSwitch {
+                id: crate::test_support::test_switch_id("managed-without-rack"),
+                config: model::switch::SwitchConfig {
+                    name: "managed-without-rack".to_string(),
+                    enable_nmxc: false,
+                    fabric_manager_config: None,
+                },
+                bmc_mac_address: Some(endpoint.bmc_mac),
+                metadata: None,
+                rack_id: None,
+                slot_number: None,
+                tray_index: None,
+            },
+        )
+        .await
+        .unwrap();
+        txn.commit().await.unwrap();
+
+        let identities =
+            resolve_switch_certificate_identities(&pool, std::slice::from_ref(&endpoint.bmc_mac))
+                .await
+                .unwrap();
+        let identity = identities.get(&endpoint.bmc_mac).unwrap();
+        assert_eq!(identity.node_id, node_id);
+        assert_eq!(identity.rack_id, rack_id.to_string());
+        assert_eq!(
+            identity.rack_profile_id,
+            Some(RackProfileId::new(TEST_RACK_PROFILE_ID))
+        );
+
+        sqlx::query("UPDATE expected_switches SET rack_id = NULL WHERE bmc_mac_address = $1")
+            .bind(endpoint.bmc_mac)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let error = NvSwitchManager::configure_switch_certificate(
+            &backend,
+            &endpoint,
+            None,
+            Some(&services),
+        )
+        .await
+        .expect_err("certificate setup requires a managed or expected rack identity");
+        assert!(matches!(
+            error,
+            ComponentManagerError::Internal(message) if message == RMS_IDENTITY_LOOKUP_ERROR
+        ));
+        assert_eq!(mock.configure_switch_certificate_calls().await.len(), 1);
+    }
+
+    #[carbide_macros::sqlx_test]
+    async fn sw_pre_ingestion_password_rotation_dispatches_via_expected_rack(pool: sqlx::PgPool) {
+        let (mock, backend, rack_id, endpoint) = make_pre_ingestion_switch_backend(&pool).await;
+        let node_id = endpoint.bmc_mac.to_string();
+        mock.enqueue_update_switch_system_password(Ok(rms::UpdateSwitchSystemPasswordResponse {
+            response: Some(rms::NodeBatchResponse {
+                status: rms::ReturnCode::Success as i32,
+                job_id: "password-job".to_string(),
+                ..Default::default()
+            }),
+        }))
+        .await;
+        assert_eq!(
+            NvSwitchManager::ensure_password_rotation(&backend, &endpoint, "next-password")
+                .await
+                .unwrap(),
+            "password-job"
+        );
+
+        let calls = mock.update_switch_system_password_calls().await;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].username, "nvos-admin");
+        assert_eq!(calls[0].password, "next-password");
+        let nodes = &calls[0].nodes.as_ref().unwrap().nodes;
+        assert_eq!(nodes.len(), 1);
+        let node = &nodes[0];
+        assert_eq!(node.node_id, node_id);
+        assert_eq!(node.rack_id, rack_id.to_string());
+        assert_descriptor_node(node, ROLE_SWITCH);
+        assert!(node.bmc_endpoint.is_none());
+        let host = node.host_endpoint.as_ref().unwrap();
+        let interface = host.interface.as_ref().unwrap();
+        assert_eq!(interface.ip_address, endpoint.nvos_ip.to_string());
+        assert_eq!(interface.mac_address, endpoint.nvos_mac.to_string());
+        assert_eq!(interface.host_name.as_deref(), Some("preingestion-nvos"));
+        assert_eq!(
+            host.credentials,
+            Some(credentials_to_rms(&endpoint.nvos_credentials))
+        );
     }
 
     #[tokio::test]
@@ -10492,6 +12906,7 @@ mod tests {
         };
 
         let result = rms_ensure_switch_password_rotation(
+            &carbide_instrument::Instrumentation::noop(),
             &mock,
             rms::NodeInfo::default(),
             &credentials,
@@ -10520,6 +12935,7 @@ mod tests {
         };
 
         let result = rms_ensure_switch_password_rotation(
+            &carbide_instrument::Instrumentation::noop(),
             &mock,
             rms::NodeInfo::default(),
             &credentials,
@@ -10553,6 +12969,7 @@ mod tests {
         };
 
         let started = rms_ensure_switch_password_rotation(
+            &carbide_instrument::Instrumentation::noop(),
             &mock,
             rms::NodeInfo::default(),
             &credentials,
@@ -10585,6 +13002,7 @@ mod tests {
         };
 
         let result = rms_ensure_switch_password_rotation(
+            &carbide_instrument::Instrumentation::noop(),
             &mock,
             rms::NodeInfo::default(),
             &credentials,
@@ -10614,6 +13032,7 @@ mod tests {
         };
 
         let result = rms_ensure_switch_password_rotation(
+            &carbide_instrument::Instrumentation::noop(),
             &mock,
             rms::NodeInfo::default(),
             &credentials,
@@ -10643,6 +13062,7 @@ mod tests {
         };
 
         let result = rms_ensure_switch_password_rotation(
+            &carbide_instrument::Instrumentation::noop(),
             &mock,
             rms::NodeInfo::default(),
             &credentials,
@@ -10670,9 +13090,13 @@ mod tests {
         }))
         .await;
 
-        let status = rms_get_switch_password_rotation_job_status(&mock, "password-job-1")
-            .await
-            .expect("password job should be readable");
+        let status = rms_get_switch_password_rotation_job_status(
+            &carbide_instrument::Instrumentation::noop(),
+            &mock,
+            "password-job-1",
+        )
+        .await
+        .expect("password job should be readable");
 
         assert_eq!(status, SwitchPasswordRotationState::Completed);
 
@@ -10692,9 +13116,13 @@ mod tests {
         )))
         .await;
 
-        let status = rms_get_switch_password_rotation_job_status(&mock, "password-job-1")
-            .await
-            .expect("missing jobs are observations, not polling errors");
+        let status = rms_get_switch_password_rotation_job_status(
+            &carbide_instrument::Instrumentation::noop(),
+            &mock,
+            "password-job-1",
+        )
+        .await
+        .expect("missing jobs are observations, not polling errors");
 
         assert_eq!(status, SwitchPasswordRotationState::NotFound);
     }
@@ -10708,7 +13136,12 @@ mod tests {
         )))
         .await;
 
-        let result = rms_get_switch_password_rotation_job_status(&mock, "password-job-1").await;
+        let result = rms_get_switch_password_rotation_job_status(
+            &carbide_instrument::Instrumentation::noop(),
+            &mock,
+            "password-job-1",
+        )
+        .await;
 
         assert!(matches!(
             result,
@@ -10721,7 +13154,12 @@ mod tests {
     async fn sw_password_rotation_poll_rejects_empty_job_id_without_rpc() {
         let mock = MockRmsApi::new();
 
-        let result = rms_get_switch_password_rotation_job_status(&mock, "").await;
+        let result = rms_get_switch_password_rotation_job_status(
+            &carbide_instrument::Instrumentation::noop(),
+            &mock,
+            "",
+        )
+        .await;
 
         assert!(matches!(
             result,
@@ -10741,7 +13179,12 @@ mod tests {
         )))
         .await;
 
-        let result = rms_get_switch_password_rotation_job_status(&mock, "password-job-1").await;
+        let result = rms_get_switch_password_rotation_job_status(
+            &carbide_instrument::Instrumentation::noop(),
+            &mock,
+            "password-job-1",
+        )
+        .await;
 
         assert!(matches!(
             result,
@@ -10971,6 +13414,396 @@ mod tests {
         assert!(results[0].success);
     }
 
+    /// Includes `created` so an upsert of the same IDs cannot masquerade as a
+    /// passive read. Both stories compare the real persistence boundary.
+    async fn firmware_tracking_snapshot(pool: &PgPool) -> Vec<(String, String, String, String)> {
+        sqlx::query_as(
+            "SELECT bmc_mac::text, job_kind, job_id, created::text \
+             FROM direct_dispatch_rms_jobs ORDER BY bmc_mac, job_kind",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("snapshot firmware tracking")
+    }
+
+    /// NVOS completion is only one job's result. A passive read must leave the
+    /// still-queued firmware-object phase and all submission tracking untouched.
+    #[carbide_macros::sqlx_test]
+    async fn sw_passive_jobs_do_not_advance_completed_nvos(pool: sqlx::PgPool) {
+        use crate::firmware_jobs::{FirmwareJobKind as ObservedJobKind, StagedFirmwareJob};
+        const PRIVATE_TOKEN: &str = "staged-firmware-private-access-token";
+        let (mock, mut backend, _, _, _, sw1, _) = make_backend(&pool).await;
+        // This fixture creates two switches and two shelves, with no compute
+        // trays. Keep the profile aligned with that inventory during submission.
+        let capabilities = &mut Arc::make_mut(&mut backend.rack_profiles)
+            .rack_profiles
+            .get_mut(TEST_RACK_PROFILE_ID)
+            .expect("fixture rack profile")
+            .rack_capabilities;
+        capabilities.switch.count = 2;
+        capabilities.power_shelf.count = 2;
+        let endpoints = [make_sw_endpoint(SW_MAC_1)];
+        let options = FirmwareUpdateOptions {
+            access_token: Some(PRIVATE_TOKEN.into()),
+            force_update: true,
+        };
+        queue_mixed_switch_update(
+            &mock,
+            &backend,
+            &sw1.to_string(),
+            &endpoints,
+            &options,
+            "image-job",
+        )
+        .await;
+        let persisted = firmware_tracking_snapshot(&pool).await;
+        assert_eq!(
+            persisted.len(),
+            1,
+            "the passive comparison must include actual persisted tracking"
+        );
+        let macs = [endpoints[0].bmc_mac];
+        let tracked = tracked_jobs(&backend, SW_MAC_1);
+        for _ in 0..2 {
+            mock.enqueue_get_switch_system_image_job_status(Ok(
+                rms::GetSwitchSystemImageJobStatusResponse {
+                    job_id: "image-job".into(),
+                    ..MockRmsApi::switch_system_image_job_status_ok("completed")
+                },
+            ))
+            .await;
+        }
+
+        let (observations, logs) = capture_logs_async(async {
+            let first = NvSwitchManager::get_firmware_jobs(&backend, &macs)
+                .await
+                .expect("first passive poll");
+            let second = NvSwitchManager::get_firmware_jobs(&backend, &macs)
+                .await
+                .expect("repeated passive poll");
+            assert_eq!(first, second);
+            second
+        })
+        .await;
+
+        assert_eq!(observations[0].mac_address, endpoints[0].bmc_mac);
+        let jobs = observations[0].jobs.as_ref().expect("known NVOS job");
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(
+            (jobs[0].kind, jobs[0].job_id.as_str(), jobs[0].state),
+            (
+                ObservedJobKind::SwitchSystemImage,
+                "image-job",
+                Ok(FirmwareState::Completed)
+            )
+        );
+        assert_eq!(
+            observations[0].staged,
+            Some(StagedFirmwareJob::Queued {
+                system_image_job_id: "image-job".into()
+            })
+        );
+        assert!(!format!("{observations:?}").contains(PRIVATE_TOKEN));
+        assert!(!format!("{observations:?}").contains("fw-json"));
+        assert!(logs.iter().all(|log| {
+            !log.message.contains(PRIVATE_TOKEN)
+                && log
+                    .fields
+                    .iter()
+                    .all(|(_, value)| !value.contains(PRIVATE_TOKEN))
+        }));
+        assert!(mock.apply_firmware_object_calls().await.is_empty());
+        assert_eq!(mock.apply_switch_system_image_calls().await.len(), 1);
+        assert_eq!(
+            mock.get_switch_system_image_job_status_calls()
+                .await
+                .iter()
+                .map(|call| call.job_id.clone())
+                .collect::<Vec<_>>(),
+            ["image-job", "image-job"]
+        );
+
+        assert!(mock.get_job_status_calls().await.is_empty());
+        assert_eq!(tracked_jobs(&backend, SW_MAC_1), tracked);
+        assert_eq!(firmware_tracking_snapshot(&pool).await, persisted);
+        let staged = backend.staged_firmware_objects.lock().unwrap();
+        let Some(StagedFirmwareObject::Staged {
+            options,
+            config_json,
+            ..
+        }) = staged.get(&macs[0])
+        else {
+            panic!("passive reads must leave the original queued phase");
+        };
+        assert_eq!(options.access_token.as_deref(), Some(PRIVATE_TOKEN));
+        assert_eq!(config_json, r#"{"Id":"fw-json"}"#);
+    }
+
+    /// Persisted recovery needs no rack identity or credential I/O, does not
+    /// refresh memory, and preserves independent jobs, absent tracking and DB failure.
+    #[carbide_macros::sqlx_test]
+    async fn passive_jobs_recover_persisted_ids_without_rewriting_tracking(pool: sqlx::PgPool) {
+        use db::direct_dispatch_rms_job::RmsJobKind as StoredJobKind;
+
+        use crate::firmware_jobs::{
+            FirmwareJobKind as ObservedJobKind, FirmwareJobReadError, StagedFirmwareJob,
+        };
+        let mock = Arc::new(MockRmsApi::new());
+        // Closing this pool simulates unavailable tracking while the fixture
+        // pool remains usable for checking that persisted rows stayed intact.
+        let read_pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(pool.connect_options().as_ref().clone())
+            .await
+            .expect("reader pool");
+        let backend = RmsBackend::new(
+            mock.clone(),
+            Some(mock.clone()),
+            read_pool.clone(),
+            Arc::default(),
+            true,
+            carbide_instrument::Instrumentation::noop(),
+        );
+        for (mac, kind, id) in [
+            (CT_MAC_1, StoredJobKind::FirmwareObject, "compute-job"),
+            // Shared persistence may include a foreign role's supported kind;
+            // compute must neither expose nor poll that NVOS job.
+            (CT_MAC_1, StoredJobKind::SwitchSystemImage, "foreign-image"),
+            (PS_MAC_1, StoredJobKind::FirmwareObject, "shelf-job"),
+            (SW_MAC_1, StoredJobKind::SwitchSystemImage, "image-job"),
+            (SW_MAC_1, StoredJobKind::FirmwareObject, "switch-job"),
+            // The renamed shared store also tracks resets. They must neither
+            // accompany firmware nor turn a reset-only device into a firmware job.
+            (
+                CT_MAC_1,
+                StoredJobKind::SwitchSdnFactoryReset,
+                "compute-reset",
+            ),
+            (
+                UNKNOWN_MAC,
+                StoredJobKind::SwitchSdnFactoryReset,
+                "reset-only",
+            ),
+        ] {
+            db::direct_dispatch_rms_job::save(
+                &pool,
+                mac.parse().expect("management MAC"),
+                kind,
+                id,
+            )
+            .await
+            .expect("persist job");
+        }
+
+        let persisted = firmware_tracking_snapshot(&pool).await;
+
+        for id in ["compute-job", "shelf-job"] {
+            mock.enqueue_get_job_status(Ok(MockRmsApi::job_status_ok(
+                id,
+                rms::JobExecutionState::Completed,
+            )))
+            .await;
+        }
+
+        for _ in 0..2 {
+            mock.enqueue_get_job_status(Err(
+                tonic::Status::internal("private-response-body").into()
+            ))
+            .await;
+
+            mock.enqueue_get_switch_system_image_job_status(Ok(
+                rms::GetSwitchSystemImageJobStatusResponse {
+                    job_id: "image-job".into(),
+                    ..MockRmsApi::switch_system_image_job_status_ok("completed")
+                },
+            ))
+            .await;
+        }
+        let ct = [CT_MAC_1.parse::<MacAddress>().expect("compute MAC")];
+        let ps = [PS_MAC_1.parse::<MacAddress>().expect("shelf MAC")];
+        let switch_mac = SW_MAC_1.parse::<MacAddress>().expect("switch MAC");
+        let switches = [
+            switch_mac,
+            UNKNOWN_MAC.parse().expect("MAC without firmware tracking"),
+            switch_mac,
+        ];
+
+        let compute = ComputeTrayManager::get_firmware_jobs(&backend, &ct)
+            .await
+            .expect("compute jobs");
+        let shelf = PowerShelfManager::get_firmware_jobs(&backend, &ps)
+            .await
+            .expect("shelf jobs");
+        let switch = NvSwitchManager::get_firmware_jobs(&backend, &switches)
+            .await
+            .expect("switch jobs");
+
+        // Recovered IDs do not create a local stage. In particular, a missing
+        // stage must not become a fabricated Failed phase for any tray type.
+        assert!(
+            compute
+                .iter()
+                .chain(&shelf)
+                .chain(&switch)
+                .all(|result| result.staged.is_none()),
+            "recovered jobs have no local staged phase"
+        );
+
+        for (result, mac, id) in [
+            (&compute[0], ct[0], "compute-job"),
+            (&shelf[0], ps[0], "shelf-job"),
+        ] {
+            assert_eq!(result.mac_address, mac);
+            let jobs = result.jobs.as_ref().expect("persisted job");
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(
+                (jobs[0].kind, jobs[0].job_id.as_str(), jobs[0].state),
+                (
+                    ObservedJobKind::FirmwareObject,
+                    id,
+                    Ok(FirmwareState::Completed)
+                )
+            );
+        }
+        assert_eq!(
+            switch
+                .iter()
+                .map(|result| result.mac_address)
+                .collect::<Vec<_>>(),
+            switches
+        );
+        assert_eq!(switch[0], switch[2]);
+        assert_eq!(switch[1].jobs, Ok(Vec::new()));
+        let jobs = switch[0].jobs.as_ref().expect("independent switch jobs");
+        assert_eq!(
+            jobs.iter()
+                .map(|job| (job.kind, job.job_id.as_str(), job.state))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    ObservedJobKind::FirmwareObject,
+                    "switch-job",
+                    Err(FirmwareJobReadError::PollFailed)
+                ),
+                (
+                    ObservedJobKind::SwitchSystemImage,
+                    "image-job",
+                    Ok(FirmwareState::Completed)
+                ),
+            ]
+        );
+        assert!(backend.firmware_jobs.lock().unwrap().is_empty());
+        assert_eq!(firmware_tracking_snapshot(&pool).await, persisted);
+
+        // A current submission can be known only in memory after persistence
+        // fails. Its full set supersedes both conflicting stored kinds; no merge.
+        let memory_jobs = vec![RmsTrackedFirmwareJob::FirmwareObject("memory-job".into())];
+        backend
+            .firmware_jobs
+            .lock()
+            .unwrap()
+            .insert(switch_mac, memory_jobs.clone());
+
+        mock.enqueue_get_job_status(Ok(MockRmsApi::job_status_ok(
+            "memory-job",
+            rms::JobExecutionState::Completed,
+        )))
+        .await;
+
+        let current = NvSwitchManager::get_firmware_jobs(&backend, &[switch_mac])
+            .await
+            .expect("current memory tracking");
+
+        assert_eq!(
+            current[0]
+                .jobs
+                .as_ref()
+                .expect("memory job")
+                .iter()
+                .map(|job| (job.kind, job.job_id.as_str(), job.state))
+                .collect::<Vec<_>>(),
+            [(
+                ObservedJobKind::FirmwareObject,
+                "memory-job",
+                Ok(FirmwareState::Completed)
+            )]
+        );
+        assert_eq!(
+            backend.firmware_jobs.lock().unwrap().get(&switch_mac),
+            Some(&memory_jobs)
+        );
+
+        assert_eq!(firmware_tracking_snapshot(&pool).await, persisted);
+
+        assert_eq!(
+            mock.get_job_status_calls()
+                .await
+                .iter()
+                .map(|call| call.job_id.clone())
+                .collect::<Vec<_>>(),
+            [
+                "compute-job",
+                "shelf-job",
+                "switch-job",
+                "switch-job",
+                "memory-job"
+            ]
+        );
+        assert_eq!(
+            mock.get_switch_system_image_job_status_calls()
+                .await
+                .iter()
+                .map(|call| call.job_id.clone())
+                .collect::<Vec<_>>(),
+            ["image-job", "image-job"]
+        );
+
+        // Losing tracking storage cannot erase a local terminal phase or turn
+        // unavailable tracking into an empty successful observation.
+        backend.staged_firmware_objects.lock().unwrap().insert(
+            switches[1],
+            StagedFirmwareObject::Failed("private-staged-error".into()),
+        );
+        read_pool.close().await;
+
+        let (unavailable, logs) = capture_logs_async(NvSwitchManager::get_firmware_jobs(
+            &backend,
+            &switches[1..2],
+        ))
+        .await;
+        let unavailable = unavailable.expect("per-endpoint tracking error");
+
+        assert_eq!(
+            unavailable[0].jobs,
+            Err(FirmwareJobReadError::TrackingReadFailed)
+        );
+        assert_eq!(unavailable[0].staged, Some(StagedFirmwareJob::Failed));
+        assert!(!format!("{unavailable:?}{logs:?}").contains("private-staged-error"));
+        let diagnostic = logs
+            .iter()
+            .find(|log| log.message == "firmware job tracking read failed")
+            .expect("safe tracking context");
+        assert_eq!(
+            diagnostic.field("failure_class"),
+            Some("TrackingReadFailed")
+        );
+        assert_eq!(
+            diagnostic.field("management_mac_address"),
+            Some(switches[1].to_string().as_str())
+        );
+        assert_eq!(
+            diagnostic.fields.len(),
+            3,
+            "only fixed classes and requested MAC are diagnostic fields"
+        );
+        assert_eq!(
+            diagnostic.field("database_error_class"),
+            Some("pool_closed")
+        );
+        assert!(mock.apply_firmware_object_calls().await.is_empty());
+        assert!(mock.apply_switch_system_image_calls().await.is_empty());
+    }
+
     // RMS runs one job per node, so a mixed NVOS + firmware-object update must
     // not submit both applies at once: the second is rejected while the first
     // is still active. NVOS goes first so the switch is never left running an
@@ -10981,13 +13814,17 @@ mod tests {
     async fn sw_mixed_update_defers_firmware_object_until_nvos_completes(pool: sqlx::PgPool) {
         let (mock, backend, _, _, _, sw1, _) = make_backend(&pool).await;
         let eps = vec![make_sw_endpoint(SW_MAC_1)];
-        queue_mixed_switch_update(
-            &mock,
-            &backend,
-            &sw1.to_string(),
-            &eps,
-            &firmware_update_options(),
-            "sw-nvos-job",
+        let origin = trace_propagation::correlation::TraceId::generate();
+        trace_propagation::correlation::scope(
+            origin,
+            queue_mixed_switch_update(
+                &mock,
+                &backend,
+                &sw1.to_string(),
+                &eps,
+                &firmware_update_options(),
+                "sw-nvos-job",
+            ),
         )
         .await;
 
@@ -11024,8 +13861,10 @@ mod tests {
             "sw-fw-job",
         )))
         .await;
-        mock.enqueue_get_firmware_job_status(Ok(MockRmsApi::firmware_job_status_ok(
-            rms::FirmwareJobState::Running,
+
+        mock.enqueue_get_job_status(Ok(MockRmsApi::job_status_ok(
+            "sw-fw-job",
+            rms::JobExecutionState::Running,
         )))
         .await;
 
@@ -11035,6 +13874,18 @@ mod tests {
 
         assert_eq!(statuses[0].state, FirmwareState::InProgress);
         let apply_calls = mock.apply_firmware_object_calls().await;
+        assert_eq!(
+            db::direct_dispatch_rms_job::trace_id(
+                &pool,
+                SW_MAC_1.parse().unwrap(),
+                RmsJobKind::FirmwareObject,
+                "sw-fw-job",
+            )
+            .await
+            .unwrap(),
+            Some(origin),
+            "the follow-up job retains the submission's trace, not the poll's"
+        );
         assert_eq!(apply_calls.len(), 1);
         assert_eq!(apply_calls[0].config_json, r#"{"Id":"fw-json"}"#);
         assert_eq!(apply_calls[0].access_token.as_deref(), Some("token"));
@@ -11091,8 +13942,10 @@ mod tests {
             "sw-fw-job",
         )))
         .await;
-        mock.enqueue_get_firmware_job_status(Ok(MockRmsApi::firmware_job_status_ok(
-            rms::FirmwareJobState::Running,
+
+        mock.enqueue_get_job_status(Ok(MockRmsApi::job_status_ok(
+            "sw-fw-job",
+            rms::JobExecutionState::Running,
         )))
         .await;
 
@@ -11315,8 +14168,9 @@ mod tests {
             .await
             .unwrap();
 
-        mock.enqueue_get_firmware_job_status(Ok(MockRmsApi::firmware_job_status_ok(
-            rms::FirmwareJobState::Completed,
+        mock.enqueue_get_job_status(Ok(MockRmsApi::job_status_ok(
+            "sw-job-2",
+            rms::JobExecutionState::Completed,
         )))
         .await;
 
@@ -11326,7 +14180,7 @@ mod tests {
 
         assert_eq!(statuses[0].state, FirmwareState::Completed);
 
-        let calls = mock.get_firmware_job_status_calls().await;
+        let calls = mock.get_job_status_calls().await;
         assert_eq!(calls[0].job_id, "sw-job-2");
     }
 
@@ -11352,10 +14206,9 @@ mod tests {
             .await
             .unwrap();
 
-        mock.enqueue_get_firmware_job_status(Ok(rms::GetFirmwareJobStatusResponse {
-            status: rms::ReturnCode::Failure as i32,
-            ..Default::default()
-        }))
+        mock.enqueue_get_job_status(Err(
+            tonic::Status::not_found("firmware job not found").into()
+        ))
         .await;
 
         let statuses = NvSwitchManager::get_firmware_status(&backend, &eps)
@@ -11442,6 +14295,7 @@ mod tests {
                 pool.clone(),
                 Arc::new(rack_profile_config()),
                 true,
+                carbide_instrument::Instrumentation::noop(),
             );
 
             // Power responses summarize batch success. Queue enough successes
@@ -11540,6 +14394,7 @@ mod tests {
                 pool.clone(),
                 Arc::new(rack_profile_config()),
                 true,
+                carbide_instrument::Instrumentation::noop(),
             );
 
             // A command rejected before dispatch must preserve both job stores.
@@ -11676,8 +14531,7 @@ mod tests {
                 PowerAction::GracefulRestart,
                 rms::PowerOperation::GracefulRestart,
             ),
-            (PowerAction::ForceRestart, rms::PowerOperation::Reset),
-            (PowerAction::AcPowercycle, rms::PowerOperation::Reset),
+            (PowerAction::ForceRestart, rms::PowerOperation::ForceRestart),
         ] {
             let previous_calls = mock.batch_set_power_state_calls().await.len();
             for id in [ct1, ct2] {
@@ -11787,7 +14641,7 @@ mod tests {
         // entirely from the expected inventory, with the node id synthesized
         // from the BMC MAC.
         let rack_id = RackId::new(uuid::Uuid::new_v4().to_string());
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
         seed_pre_ingestion_compute_tray(&mut txn, CT_MAC_1, &rack_id, false).await;
         txn.commit().await.unwrap();
 
@@ -11798,6 +14652,7 @@ mod tests {
             pool.clone(),
             Arc::new(rack_profile_config()),
             true,
+            carbide_instrument::Instrumentation::noop(),
         );
 
         let bmc_mac: MacAddress = CT_MAC_1.parse().unwrap();
@@ -11855,6 +14710,7 @@ mod tests {
             pool.clone(),
             Arc::new(rack_profile_config()),
             true,
+            carbide_instrument::Instrumentation::noop(),
         );
 
         let eps = vec![make_ct_endpoint(CT_IP_1, CT_MAC_1)];
@@ -11898,8 +14754,9 @@ mod tests {
         .await
         .unwrap();
 
-        mock.enqueue_get_firmware_job_status(Ok(MockRmsApi::firmware_job_status_ok(
-            rms::FirmwareJobState::Completed,
+        mock.enqueue_get_job_status(Ok(MockRmsApi::job_status_ok(
+            "ct-job-status",
+            rms::JobExecutionState::Completed,
         )))
         .await;
 
@@ -11910,10 +14767,9 @@ mod tests {
         assert_eq!(statuses[0].state, FirmwareState::Completed);
         assert!(statuses[0].error.is_none());
 
-        mock.enqueue_get_firmware_job_status(Ok(rms::GetFirmwareJobStatusResponse {
-            status: rms::ReturnCode::Failure as i32,
-            ..Default::default()
-        }))
+        mock.enqueue_get_job_status(Err(
+            tonic::Status::not_found("firmware job not found").into()
+        ))
         .await;
 
         let statuses = ComputeTrayManager::get_firmware_status(&backend, &eps)

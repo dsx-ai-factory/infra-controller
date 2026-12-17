@@ -88,7 +88,7 @@ mod tests {
     use serial_test::serial;
 
     use super::*;
-    use crate::credentials::{CredentialKey, CredentialType, Credentials};
+    use crate::credentials::{CredentialKey, CredentialType, Credentials, MqttCredentialType};
 
     fn env_name(parts: &[&str]) -> String {
         let mut name = "CARBIDE_STATIC_CREDENTIAL".to_string();
@@ -100,7 +100,6 @@ mod tests {
     }
 
     #[tokio::test]
-    // Mutates process environment variables. Keep serialized to avoid cross-test interference.
     #[serial]
     async fn parses_credentials_from_env_config_style() {
         let key = CredentialKey::DpuUefi {
@@ -109,9 +108,8 @@ mod tests {
         let user_env = env_name(&["DPU_UEFI_SITE_DEFAULT", "USERNAME"]);
         let pass_env = env_name(&["DPU_UEFI_SITE_DEFAULT", "PASSWORD"]);
 
-        // SAFETY: Initial lint enablement: `#[serial]` serializes participating tests,
-        // but it cannot prove Unix process-wide exclusion from unmarked environment
-        // readers. This needs owner review.
+        // SAFETY: `#[serial]` serializes participating tests; this test
+        // removes the variables before it returns.
         unsafe {
             std::env::set_var(&user_env, "operator");
             std::env::set_var(&pass_env, "secret");
@@ -122,9 +120,7 @@ mod tests {
             .get_credentials(&key)
             .await
             .expect("parse env credentials");
-        // SAFETY: Initial lint enablement: `#[serial]` serializes participating tests,
-        // but it cannot prove Unix process-wide exclusion from unmarked environment
-        // readers. This needs owner review.
+        // SAFETY: as above.
         unsafe {
             std::env::remove_var(&user_env);
             std::env::remove_var(&pass_env);
@@ -140,7 +136,6 @@ mod tests {
     }
 
     #[tokio::test]
-    // Mutates process environment variables. Keep serialized to avoid cross-test interference.
     #[serial]
     async fn parses_ufm_credentials_from_documented_environment_names() {
         let key = CredentialKey::UfmAuth {
@@ -149,9 +144,8 @@ mod tests {
         let user_env = env_name(&["UFM_AUTH_BY_FABRIC", "DEFAULT", "USERNAME"]);
         let pass_env = env_name(&["UFM_AUTH_BY_FABRIC", "DEFAULT", "PASSWORD"]);
 
-        // SAFETY: Initial lint enablement: `#[serial]` serializes participating tests,
-        // but it cannot prove Unix process-wide exclusion from unmarked environment
-        // readers. This needs owner review.
+        // SAFETY: `#[serial]` serializes participating tests; this test
+        // removes the variables before it returns.
         unsafe {
             std::env::set_var(&user_env, "operator");
             std::env::set_var(&pass_env, "token");
@@ -162,9 +156,7 @@ mod tests {
             .get_credentials(&key)
             .await
             .expect("parse UFM env credentials");
-        // SAFETY: Initial lint enablement: `#[serial]` serializes participating tests,
-        // but it cannot prove Unix process-wide exclusion from unmarked environment
-        // readers. This needs owner review.
+        // SAFETY: as above.
         unsafe {
             std::env::remove_var(&user_env);
             std::env::remove_var(&pass_env);
@@ -180,7 +172,44 @@ mod tests {
     }
 
     #[tokio::test]
-    // Mutates process environment variables. Keep serialized to avoid cross-test interference.
+    #[serial]
+    async fn parses_host_redfish_factory_default_vendor_keys_case_insensitively() {
+        let key = CredentialKey::HostRedfish {
+            credential_type: CredentialType::HostHardwareDefault {
+                vendor: bmc_vendor::BMCVendor::Dell,
+            },
+        };
+        let user_env = env_name(&["HOST_REDFISH_FACTORY_DEFAULT_BY_VENDOR", "DELL", "USERNAME"]);
+        let pass_env = env_name(&["HOST_REDFISH_FACTORY_DEFAULT_BY_VENDOR", "DELL", "PASSWORD"]);
+
+        // SAFETY: `#[serial]` serializes participating tests; this test
+        // removes the variables before it returns.
+        unsafe {
+            std::env::set_var(&user_env, "root");
+            std::env::set_var(&pass_env, "factory_password");
+        }
+        let provider =
+            EnvCredentials::new(EnvCredentialsConfig::default()).expect("create env provider");
+        let credentials = provider
+            .get_credentials(&key)
+            .await
+            .expect("parse vendor-keyed env credentials");
+        // SAFETY: as above.
+        unsafe {
+            std::env::remove_var(&user_env);
+            std::env::remove_var(&pass_env);
+        }
+
+        assert_eq!(
+            credentials,
+            Some(Credentials::UsernamePassword {
+                username: "root".to_string(),
+                password: "factory_password".to_string(),
+            })
+        );
+    }
+
+    #[tokio::test]
     #[serial]
     async fn snapshots_env_at_startup() {
         let key = CredentialKey::DpuUefi {
@@ -189,9 +218,8 @@ mod tests {
         let user_env = env_name(&["DPU_UEFI_SITE_DEFAULT", "USERNAME"]);
         let pass_env = env_name(&["DPU_UEFI_SITE_DEFAULT", "PASSWORD"]);
 
-        // SAFETY: Initial lint enablement: `#[serial]` serializes participating tests,
-        // but it cannot prove Unix process-wide exclusion from unmarked environment
-        // readers. This needs owner review.
+        // SAFETY: `#[serial]` serializes participating tests; this test
+        // removes the variables before it returns.
         unsafe {
             std::env::set_var(&user_env, "operator");
             std::env::set_var(&pass_env, "initial");
@@ -200,9 +228,7 @@ mod tests {
         let provider =
             EnvCredentials::new(EnvCredentialsConfig::default()).expect("create env provider");
 
-        // SAFETY: Initial lint enablement: `#[serial]` serializes participating tests,
-        // but it cannot prove Unix process-wide exclusion from unmarked environment
-        // readers. This needs owner review.
+        // SAFETY: as above.
         unsafe {
             std::env::set_var(&pass_env, "updated");
         }
@@ -212,9 +238,7 @@ mod tests {
             .await
             .expect("read startup snapshot");
 
-        // SAFETY: Initial lint enablement: `#[serial]` serializes participating tests,
-        // but it cannot prove Unix process-wide exclusion from unmarked environment
-        // readers. This needs owner review.
+        // SAFETY: as above.
         unsafe {
             std::env::remove_var(&user_env);
             std::env::remove_var(&pass_env);
@@ -227,5 +251,51 @@ mod tests {
                 password: "initial".to_string(),
             })
         );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn reads_mqtt_credentials_for_every_type_from_env() {
+        let cases = [
+            ("DPA", MqttCredentialType::Dpa),
+            (
+                "DSXEXCHANGEEVENTBUS",
+                MqttCredentialType::DsxExchangeEventBus,
+            ),
+            (
+                "DSXEXCHANGECONSUMER",
+                MqttCredentialType::DsxExchangeConsumer,
+            ),
+        ];
+        for (env_key, credential_type) in cases {
+            let section = format!("MQTT_AUTH_BY_CREDENTIAL_TYPE__{env_key}");
+            let user_env = env_name(&[section.as_str(), "USERNAME"]);
+            let pass_env = env_name(&[section.as_str(), "PASSWORD"]);
+            // SAFETY: `#[serial]` serializes participating tests; this test
+            // removes the variables before it returns.
+            unsafe {
+                std::env::set_var(&user_env, "mqtt-user");
+                std::env::set_var(&pass_env, "mqtt-pass");
+            }
+            let provider = EnvCredentials::new(EnvCredentialsConfig::default());
+            // SAFETY: as above.
+            unsafe {
+                std::env::remove_var(&user_env);
+                std::env::remove_var(&pass_env);
+            }
+            let found = provider
+                .expect("MQTT type key parses from the environment")
+                .get_credentials(&CredentialKey::MqttAuth { credential_type })
+                .await
+                .expect("read");
+            assert_eq!(
+                found,
+                Some(Credentials::UsernamePassword {
+                    username: "mqtt-user".to_string(),
+                    password: "mqtt-pass".to_string(),
+                }),
+                "{env_key}"
+            );
+        }
     }
 }

@@ -134,9 +134,9 @@ mod opt_duration_str {
             None => s.serialize_none(),
             Some(d) => {
                 if d.subsec_millis() > 0 || d.as_secs() == 0 {
-                    s.serialize_str(&format!("{}ms", d.as_millis()))
+                    s.collect_str(&format_args!("{}ms", d.as_millis()))
                 } else {
-                    s.serialize_str(&format!("{}s", d.as_secs()))
+                    s.collect_str(&format_args!("{}s", d.as_secs()))
                 }
             }
         }
@@ -322,18 +322,18 @@ impl PlatformTimingProfile {
                 firmware_upgrade: FIRMWARE_UPGRADE_DEFAULT,
             },
 
-            // Supermicro GB300 NVL and generic Supermicro.
-            HardwareType::SupermicroGb300Nvl | HardwareType::GenericSupermicro => {
-                LifecycleTimings {
-                    power_on_os_ready: Duration::ZERO,
-                    power_off_graceful: Duration::ZERO,
-                    power_off_force,
-                    reboot: Duration::from_secs(480),
-                    bmc_ssh_ready_offset: Duration::from_secs(30),
-                    bmc_reset: Duration::from_secs(90),
-                    firmware_upgrade: FIRMWARE_UPGRADE_DEFAULT,
-                }
-            }
+            // Supermicro GB300 NVL and the other Supermicro servers.
+            HardwareType::SupermicroGb300Nvl
+            | HardwareType::GenericSupermicro
+            | HardwareType::SupermicroX13 => LifecycleTimings {
+                power_on_os_ready: Duration::ZERO,
+                power_off_graceful: Duration::ZERO,
+                power_off_force,
+                reboot: Duration::from_secs(480),
+                bmc_ssh_ready_offset: Duration::from_secs(30),
+                bmc_reset: Duration::from_secs(90),
+                firmware_upgrade: FIRMWARE_UPGRADE_DEFAULT,
+            },
 
             // HPE iLO6: faster BMC reset than most platforms.
             HardwareType::HpeProliantDl380aGen11 => LifecycleTimings {
@@ -382,6 +382,29 @@ impl PlatformTimingProfile {
 mod tests {
     use super::*;
 
+    #[test]
+    fn optional_duration_serialization_preserves_units_and_absence() {
+        carbide_test_support::value_scenarios!(run = |duration| {
+            opt_duration_str::serialize(&duration, serde_json::value::Serializer)
+                .expect("optional duration serializes")
+        };
+            "seconds" {
+                Some(Duration::from_secs(2)) => serde_json::json!("2s"),
+            }
+            "milliseconds" {
+                Some(Duration::from_millis(1500)) => serde_json::json!("1500ms"),
+                Some(Duration::ZERO) => serde_json::json!("0ms"),
+            }
+            "submillisecond truncation" {
+                Some(Duration::from_nanos(1)) => serde_json::json!("0ms"),
+                Some(Duration::from_secs(1) + Duration::from_nanos(1)) => serde_json::json!("1s"),
+            }
+            "absent" {
+                None => serde_json::Value::Null,
+            }
+        );
+    }
+
     // ── Phase 2: platform defaults ────────────────────────────────────────────
 
     #[test]
@@ -397,6 +420,7 @@ mod tests {
             HardwareType::SupermicroGb300Nvl,
             HardwareType::GenericAmi,
             HardwareType::GenericSupermicro,
+            HardwareType::SupermicroX13,
             HardwareType::HpeProliantDl380aGen11,
             HardwareType::LiteOnPowerShelf,
             HardwareType::DeltaPowerShelf,
@@ -466,6 +490,7 @@ mod tests {
             HardwareType::SupermicroGb300Nvl,
             HardwareType::GenericAmi,
             HardwareType::GenericSupermicro,
+            HardwareType::SupermicroX13,
             HardwareType::HpeProliantDl380aGen11,
             HardwareType::LiteOnPowerShelf,
             HardwareType::DeltaPowerShelf,

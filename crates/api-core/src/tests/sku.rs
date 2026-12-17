@@ -17,9 +17,9 @@
 pub(in crate::tests) mod tests {
     use std::time::Duration;
 
-    use carbide_uuid::machine::MachineId;
+    use carbide_uuid::machine::{HostMachineId, MachineId, StableHostMachineId};
     use db::sku::CURRENT_SKU_VERSION;
-    use db::{self, DatabaseError, ObjectFilter, WithTransaction};
+    use db::{self, DatabaseError, ObjectFilter, TransactionVending as _, WithTransaction};
     use futures_util::FutureExt;
     use model::expected_machine::{ExpectedMachine, ExpectedMachineData};
     use model::machine::machine_search_config::MachineSearchConfig;
@@ -38,7 +38,7 @@ pub(in crate::tests) mod tests {
         create_managed_host_with_config, create_test_env, create_test_env_with_overrides,
         get_config,
     };
-    use crate::tests::common::postgres::wait_for_blocked_query;
+    use crate::tests::common::postgres::{pending_at, wait_for_blocked_query};
 
     // ================================================================================
     // SKU Test Suite Structure
@@ -70,7 +70,7 @@ pub(in crate::tests) mod tests {
     // ├────┼───┼───┼─────────────────────────────┼────────────────────────────┼──────────────────────────────────────────────────────────┤
     // │ 2. WaitingForSkuAssignment State                                                                                                 │
     // ├────┼───┼───┼─────────────────────────────┼────────────────────────────┼──────────────────────────────────────────────────────────┤
-    // │2.1 │ F │ F │ WaitingForSkuAssignment     │ Stays in Waiting           │ test_stays_in_waiting_state_when_not_assigned            │
+    // │2.1 │ F │ F │ New SKU breaks prior match  │ Unassigned, waits for SKU  │ test_stays_in_waiting_state_when_not_assigned            │
     // │2.2 │ F │ F │ Waiting → Test assigns SKU  │ → UpdatingInventory        │ test_leave_waiting_when_assigned                         │
     // │2.3 │ F │ F │ No SKU assigned             │ Stuck in Waiting           │ test_stuck_in_waiting_without_sku                        │
     // │2.4 │ T │ F │ No SKU assigned             │ Stays in Waiting           │ test_allow_allocation_does_not_bypass_unassigned_sku     │
@@ -90,7 +90,7 @@ pub(in crate::tests) mod tests {
     // ├────┼───┼───┼─────────────────────────────┼────────────────────────────┼──────────────────────────────────────────────────────────┤
     // │ 5. SKU Verification Failure Scenarios                                                                                            │
     // ├────┼───┼───┼─────────────────────────────┼────────────────────────────┼──────────────────────────────────────────────────────────┤
-    // │5.1 │ F │ * │ Re-verify mismatched SKU    │ → VerificationFailed       │ test_stays_in_failed_when_verification_fails             │
+    // │5.1 │ F │ * │ SKU replaced before verify  │ Replacement mismatch alert │ test_stays_in_failed_when_verification_fails             │
     // │5.2 │ F │ * │ Replace SKU, no re-verify   │ Stays Ready (no validation)│ test_continues_to_ready_when_verification_fails          │
     // │5.3 │ T │ * │ Assigned SKU mismatches     │ → MachineValidation        │ test_allow_allocation_proceeds_despite_sku_mismatch      │
     // ├────┼───┼───┼─────────────────────────────┼────────────────────────────┼──────────────────────────────────────────────────────────┤
@@ -116,6 +116,7 @@ pub(in crate::tests) mod tests {
         "id": "sku id",
         "description": "PowerEdge R760; 2xCPU; 8xGPU; 256 GiB",
         "created": "2025-01-22T04:33:27.950438037Z",
+        "updated": "2025-01-22T04:33:27.950438037Z",
         "machines_associated_count": 0,
         "components": {
           "chassis": {
@@ -173,6 +174,7 @@ pub(in crate::tests) mod tests {
   "id": "sku id",
   "description": "PowerEdge R750; 1xCPU; 1xGPU; 2 GiB; 6xIB",
   "created": "2025-01-24T21:51:12.465131195Z",
+  "updated": "2025-01-24T21:51:12.465131195Z",
   "machines_associated_count": 0,
   "components": {
     "chassis": {
@@ -261,11 +263,36 @@ pub(in crate::tests) mod tests {
         )
         .await;
 
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
         db::machine::update_discovery_time(&mh.host().id, &mut txn)
             .await
             .unwrap();
         txn.commit().await.unwrap();
+    }
+
+    /// Commit a hardware-definition replacement while BOM matching or
+    /// verification waits to read it, then let the controller persist its decision.
+    ///
+    /// # Arguments
+    /// * `env` - Controller fixture already in MatchingSku or VerifyingSku.
+    /// * `sku` - Replacement hardware definition to commit ahead of the BOM read.
+    async fn run_bom_iteration_during_replacement(
+        env: &TestEnv,
+        sku: &Sku,
+    ) -> Result<(), eyre::Error> {
+        let mut txn = env.pool.txn_begin().await?;
+        db::sku::replace(&mut txn, sku).await?;
+        let writer_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(txn.as_mut())
+            .await?;
+        let iteration = env.run_machine_state_controller_iteration_no_requeue();
+        tokio::pin!(iteration);
+        // The predecessor and current controller both need an ordinary SKU read.
+        // The replacement's table lock also protects the initial host snapshot.
+        pending_at(iteration.as_mut(), &env.pool, writer_pid, "SELECT").await;
+        txn.commit().await?;
+        iteration.await;
+        Ok(())
     }
 
     async fn create_test_env_for_bom_validation(
@@ -286,7 +313,7 @@ pub(in crate::tests) mod tests {
         if let Some(find_match_interval) = find_match_interval {
             config.bom_validation.find_match_interval = find_match_interval;
         }
-        overrides.config = Some(config);
+        overrides.config = Some(Box::new(config));
 
         let test_env = create_test_env_with_overrides(db_pool, overrides).await;
 
@@ -301,14 +328,13 @@ pub(in crate::tests) mod tests {
         config.bom_validation.enabled = true;
         config.bom_validation.ignore_unassigned_machines = true;
         config.bom_validation.allow_allocation_on_validation_failure = false;
-        overrides.config = Some(config);
+        overrides.config = Some(Box::new(config));
 
         create_test_env_with_overrides(db_pool, overrides).await
     }
 
     async fn get_machine_state(pool: &sqlx::PgPool, mh: &TestManagedHost) -> ManagedHostState {
-        let mut txn = pool.begin().await.unwrap();
-        let machine = mh.host().db_machine(&mut txn).await;
+        let machine = mh.host().db_machine(pool).await;
         machine.current_state().clone()
     }
 
@@ -318,7 +344,7 @@ pub(in crate::tests) mod tests {
         machine_id: &MachineId,
         current_sku_id: &str,
     ) -> Result<String, eyre::Error> {
-        let correct_sku = db::sku::find(txn, &[current_sku_id.to_string()])
+        let correct_sku = db::sku::find(&mut *txn, &[current_sku_id.to_string()])
             .await?
             .pop()
             .unwrap();
@@ -336,11 +362,11 @@ pub(in crate::tests) mod tests {
 
     /// Helper: Get machine by ID from database
     async fn get_machine_by_id(
-        txn: &mut PgConnection,
+        pool: &sqlx::PgPool,
         machine_id: &MachineId,
     ) -> Result<model::machine::AnyMachine, eyre::Error> {
         db::machine::find(
-            txn,
+            pool,
             ObjectFilter::One(*machine_id),
             MachineSearchConfig::default(),
         )
@@ -349,18 +375,14 @@ pub(in crate::tests) mod tests {
         .ok_or_else(|| eyre::eyre!("machine not found: {}", machine_id))
     }
 
-    /// Helper: Test SKU version compatibility and backward compatibility
-    /// Creates a machine with latest SKU version, then generates an older version SKU
-    /// from the same hardware to verify version handling and diff behavior
+    /// Generate an older SKU from an ingested host to check version and diff behavior.
     async fn test_match_sku_versions(
         env: &TestEnv,
+        machine_id: StableHostMachineId,
         old_schema_version: u32,
     ) -> Result<(), eyre::Error> {
-        let (machine_id, _dpu_id) = create_managed_host(env).await.into();
-
-        let mut txn = env.pool.begin().await?;
         let machine = db::machine::find(
-            txn.as_mut(),
+            &env.pool,
             ObjectFilter::One(machine_id),
             MachineSearchConfig::default(),
         )
@@ -371,7 +393,7 @@ pub(in crate::tests) mod tests {
         assert_eq!(machine.current_state(), &ManagedHostState::Ready);
         assert!(machine.config.hw_sku.is_some());
 
-        let new_sku = db::sku::find(&mut txn, &[machine.config.hw_sku.unwrap()])
+        let new_sku = db::sku::find(&env.pool, &[machine.config.hw_sku.unwrap()])
             .await?
             .pop()
             .unwrap();
@@ -380,7 +402,7 @@ pub(in crate::tests) mod tests {
 
         // create an older version sku from new topology data will create a backwards compatible sku
         let old_sku = db::sku::generate_sku_from_machine_at_version(
-            txn.as_mut(),
+            &env.pool,
             &machine_id,
             old_schema_version,
         )
@@ -404,7 +426,10 @@ pub(in crate::tests) mod tests {
 
     #[crate::sqlx_test]
     pub(in crate::tests) async fn test_sku_create(pool: sqlx::PgPool) -> Result<(), eyre::Error> {
-        let mut txn = pool.begin().await?;
+        use carbide_test_support::Outcome::FailsWith;
+        use carbide_test_support::{Case, check_cases_async};
+
+        let mut txn = pool.txn_begin().await?;
         let rpc_sku: rpc::forge::Sku = serde_json::de::from_str(FULL_SKU_DATA)?;
         let expected_sku: Sku = rpc_sku.into();
         let expected_sku_json = serde_json::ser::to_string_pretty(&expected_sku)?;
@@ -414,24 +439,181 @@ pub(in crate::tests) mod tests {
         let mut actual_sku = db::sku::find(&mut txn, std::slice::from_ref(&expected_sku.id))
             .await?
             .remove(0);
-        // cheat the created timestamp
+        // cheat the created/updated timestamps (DB sets both to now())
         actual_sku.created = expected_sku.created;
+        actual_sku.updated = expected_sku.updated;
 
         let actual_sku_json = serde_json::ser::to_string_pretty(&actual_sku)?;
 
         assert_eq!(actual_sku_json, expected_sku_json);
+        txn.commit().await?;
 
-        let error = db::sku::create(&mut txn, &expected_sku)
+        let mut different_vendor = expected_sku.clone();
+        different_vendor.id = "different-vendor-sku".to_string();
+        different_vendor.components.chassis.vendor = "different vendor".to_string();
+        let expected_error = format!(
+            "argument is invalid: Specified SKU matches SKU with ID: {}",
+            expected_sku.id
+        );
+        check_cases_async(
+            [
+                Case {
+                    scenario: "identical definition",
+                    input: expected_sku.clone(),
+                    expect: FailsWith(expected_error.clone()),
+                },
+                Case {
+                    scenario: "hardware match with a different informational vendor",
+                    input: different_vendor,
+                    expect: FailsWith(expected_error),
+                },
+            ],
+            |candidate| {
+                let pool = &pool;
+                async move {
+                    let mut connection = pool.acquire().await.map_err(|error| error.to_string())?;
+                    db::sku::create(&mut connection, &candidate)
+                        .await
+                        .map_err(|error| error.to_string())
+                }
+            },
+        )
+        .await;
+        assert_eq!(db::sku::get_sku_ids(&pool).await?, vec![expected_sku.id]);
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn test_sku_create_rejects_exact_two_drive_definition(
+        pool: sqlx::PgPool,
+    ) -> Result<(), eyre::Error> {
+        let rpc_sku: rpc::forge::Sku = serde_json::de::from_str(FULL_SKU_DATA)?;
+        let mut sku: Sku = rpc_sku.into();
+        sku.components.storage[0].count = 2;
+
+        let mut txn = pool.txn_begin().await?;
+        db::sku::create(&mut txn, &sku).await?;
+
+        let error = db::sku::create(&mut txn, &sku)
             .await
-            .expect_err("Duplicate SKU create should have failed");
+            .expect_err("reusing this ID must preserve the unique-ID error");
+        assert!(
+            matches!(error, DatabaseError::AlreadyFoundError { kind: "SKU", ref id } if id == &sku.id),
+            "{error}"
+        );
 
+        let duplicate = Sku {
+            id: "duplicate-two-drive-sku".to_string(),
+            description: "different description".to_string(),
+            device_type: Some("different device type".to_string()),
+            ..sku.clone()
+        };
+        // The hardware comparison sees one drive, while this definition asks for two.
+        assert!(
+            db::sku::find_matching(&mut txn, &duplicate)
+                .await?
+                .is_none()
+        );
+        let error = db::sku::create(&mut txn, &duplicate)
+            .await
+            .expect_err("an exact two-drive definition must be rejected");
         assert_eq!(
             error.to_string(),
             format!(
                 "argument is invalid: Specified SKU matches SKU with ID: {}",
-                expected_sku.id
+                sku.id
             )
         );
+        txn.commit().await?;
+
+        assert_eq!(db::sku::get_sku_ids(&pool).await?, vec![sku.id]);
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn test_sku_create_preserves_exact_definition_boundaries(
+        pool: sqlx::PgPool,
+    ) -> Result<(), eyre::Error> {
+        use carbide_test_support::Outcome::Yields;
+        use carbide_test_support::{Case, check_cases_async};
+
+        let rpc_sku: rpc::forge::Sku = serde_json::de::from_str(FULL_SKU_DATA)?;
+        let mut sku: Sku = rpc_sku.into();
+        sku.components.storage[0].count = 2;
+        let mut second_storage = sku.components.storage[0].clone();
+        second_storage.model = "another storage model".to_string();
+        sku.components.storage.push(second_storage);
+        let mut txn = pool.txn_begin().await?;
+        db::sku::create(&mut txn, &sku).await?;
+        txn.commit().await?;
+
+        let mut different_model = sku.clone();
+        different_model.id = "different-storage-model".to_string();
+        different_model.components.storage[0].model = "informational model".to_string();
+        let mut different_order = sku;
+        different_order.id = "different-storage-order".to_string();
+        different_order.components.storage.reverse();
+
+        check_cases_async(
+            [
+                Case {
+                    scenario: "informational storage model differs",
+                    input: different_model,
+                    expect: Yields(()),
+                },
+                Case {
+                    scenario: "storage collection order differs",
+                    input: different_order,
+                    expect: Yields(()),
+                },
+            ],
+            |candidate| {
+                let pool = &pool;
+                async move {
+                    let mut txn = pool.txn_begin().await.map_err(|error| error.to_string())?;
+                    db::sku::create(&mut txn, &candidate)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    txn.commit().await.map_err(|error| error.to_string())?;
+                    let saved = db::sku::find(pool, &[candidate.id])
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    assert_eq!(saved[0].components, candidate.components);
+                    Ok::<(), String>(())
+                }
+            },
+        )
+        .await;
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn test_sku_create_preserves_cross_version_definition_matching(
+        pool: sqlx::PgPool,
+    ) -> Result<(), eyre::Error> {
+        let rpc_sku: rpc::forge::Sku = serde_json::de::from_str(FULL_SKU_DATA)?;
+        let mut candidate: Sku = rpc_sku.into();
+        candidate.components.storage.clear();
+        candidate
+            .components
+            .gpus
+            .push(candidate.components.gpus[0].clone());
+
+        let mut txn = pool.txn_begin().await?;
+        // Historical rows cannot be created through the current-version-only writer.
+        sqlx::query(
+            "INSERT INTO machine_skus (id, description, components, schema_version)
+             VALUES ('historical-definition', '', $1, 4)",
+        )
+        .bind(sqlx::types::Json(&candidate.components))
+        .execute(&mut *txn)
+        .await?;
+        db::sku::create(&mut txn, &candidate).await?;
+        txn.commit().await?;
+
+        let saved = db::sku::find(&pool, &[candidate.id]).await?;
+        assert_eq!(saved[0].schema_version, CURRENT_SKU_VERSION);
+        assert_eq!(saved[0].components, candidate.components);
         Ok(())
     }
 
@@ -535,7 +717,7 @@ pub(in crate::tests) mod tests {
     pub(in crate::tests) async fn test_sku_create_rejects_empty_id(
         pool: sqlx::PgPool,
     ) -> Result<(), eyre::Error> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let rpc_sku: rpc::forge::Sku = serde_json::de::from_str(FULL_SKU_DATA)?;
         let mut sku: Sku = rpc_sku.into();
         sku.id = String::new();
@@ -553,7 +735,7 @@ pub(in crate::tests) mod tests {
 
     #[crate::sqlx_test]
     pub(in crate::tests) async fn test_sku_delete(pool: sqlx::PgPool) -> Result<(), eyre::Error> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let rpc_sku: rpc::forge::Sku = serde_json::de::from_str(FULL_SKU_DATA)?;
         let expected_sku: Sku = rpc_sku.into();
 
@@ -585,9 +767,10 @@ pub(in crate::tests) mod tests {
         let expected_sku: Sku = serde_json::de::from_str::<rpc::forge::Sku>(SKU_DATA)?.into();
 
         let mut actual_sku = db::sku::generate_sku_from_machine(&pool, &machine_id).await?;
-        // cheat the created timestamp and id
+        // cheat the created/updated timestamps (DB sets both to now()) and id
         actual_sku.id = "sku id".to_string();
         actual_sku.created = expected_sku.created;
+        actual_sku.updated = expected_sku.updated;
 
         let actual_sku_json: String = serde_json::ser::to_string_pretty(&actual_sku)?;
         tracing::info!(
@@ -609,7 +792,7 @@ pub(in crate::tests) mod tests {
     async fn test_api_happy_path(pool: sqlx::PgPool) -> Result<(), eyre::Error> {
         let env = create_test_env(pool.clone()).await;
         let (machine_id, _dpu_id) = create_managed_host(&env).await.into();
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
 
         let actual_sku = db::sku::generate_sku_from_machine(txn.as_mut(), &machine_id).await?;
         db::sku::create(&mut txn, &actual_sku).await?;
@@ -729,47 +912,58 @@ pub(in crate::tests) mod tests {
         Ok(())
     }
 
-    /// Test 2.1: WaitingForSkuAssignment State
-    /// Conditions:
-    /// - allow_allocation_on_validation_failure = false (standard mode)
-    /// - auto_generate_missing_sku = false
-    /// - machine has no assigned SKU
-    /// Expected: machine stays in WaitingForSkuAssignment state
+    /// An unassigned machine stays in WaitingForSkuAssignment when replacement
+    /// changes its only matching SKU before the controller can assign it.
     #[crate::sqlx_test]
     async fn test_stays_in_waiting_state_when_not_assigned(
         pool: sqlx::PgPool,
     ) -> Result<(), eyre::Error> {
-        let env = create_test_env_for_bom_validation(pool.clone(), false, None, false).await;
+        // Retry immediately once the first matching definition is published.
+        let env =
+            create_test_env_for_bom_validation(pool.clone(), false, Some(Duration::ZERO), false)
+                .await;
+        let waiting = ManagedHostState::BomValidating {
+            bom_validating_state: BomValidating::WaitingForSkuAssignment(BomValidatingContext {
+                machine_validation_context: Some(MachineValidationContext::Discovery),
+                ..Default::default()
+            }),
+        };
+        let mh = create_managed_host_with_config(
+            &env,
+            ManagedHostConfig::default().with_expected_state(waiting),
+        )
+        .await;
+        let mut txn = pool.txn_begin().await?;
+        let mut sku = db::sku::generate_sku_from_machine(txn.as_mut(), &mh.host().id).await?;
+        db::sku::create(&mut txn, &sku).await?;
+        txn.commit().await?;
+        handle_inventory_update(&pool, &env, &mh).await;
+        env.run_machine_state_controller_iteration_no_requeue()
+            .await;
+        assert!(matches!(
+            get_machine_state(&pool, &mh).await,
+            ManagedHostState::BomValidating {
+                bom_validating_state: BomValidating::MatchingSku(_)
+            }
+        ));
 
-        // Create machine config with expected state
-        let managed_host_config =
-            ManagedHostConfig::default().with_expected_state(ManagedHostState::BomValidating {
-                bom_validating_state: BomValidating::WaitingForSkuAssignment(
-                    BomValidatingContext {
-                        machine_validation_context: Some(MachineValidationContext::Discovery),
-                        ..BomValidatingContext::default()
-                    },
-                ),
-            });
-        // Note: auto_assign_sku_in_fixture doesn't matter here because when
-        // expected_state == WaitingForSkuAssignment, fixture returns immediately
-        // when machine reaches that state, without calling assign_sku_if_needed
-
-        let mh = create_managed_host_with_config(&env, managed_host_config).await;
-
-        // Verify machine stays in WaitingForSkuAssignment (run state machine a few times to ensure it's stable)
-        env.run_machine_state_controller_iteration().await;
-        env.run_machine_state_controller_iteration().await;
-
-        let mut txn = pool.begin().await?;
-        let machine = mh.host().db_machine(&mut txn).await;
-
+        // The old definition would match and immediately assign the SKU.
+        sku.components.cpus[0].count += 1;
+        run_bom_iteration_during_replacement(&env, &sku).await?;
+        let machine = mh.host().db_machine(&pool).await;
         assert!(matches!(
             machine.current_state(),
             ManagedHostState::BomValidating {
                 bom_validating_state: BomValidating::WaitingForSkuAssignment(_)
             }
         ));
+        assert!(machine.config.hw_sku.is_none());
+
+        env.run_machine_state_controller_iteration().await;
+        assert_eq!(
+            get_machine_state(&pool, &mh).await,
+            *machine.current_state()
+        );
 
         Ok(())
     }
@@ -797,7 +991,7 @@ pub(in crate::tests) mod tests {
         let mh = create_managed_host_with_config(&env, managed_host_config).await;
         let machine_id = mh.host().id;
 
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
 
         let actual_sku = db::sku::generate_sku_from_machine(txn.as_mut(), &machine_id).await?;
         db::sku::create(&mut txn, &actual_sku).await?;
@@ -809,8 +1003,7 @@ pub(in crate::tests) mod tests {
         // once the sku is assigned, the state machine should move to update inventory before it verifies it.
         env.run_machine_state_controller_iteration().await;
 
-        let mut txn = pool.begin().await?;
-        let machine = mh.host().db_machine(&mut txn).await;
+        let machine = mh.host().db_machine(&pool).await;
         assert!(matches!(
             machine.current_state(),
             ManagedHostState::BomValidating {
@@ -845,8 +1038,7 @@ pub(in crate::tests) mod tests {
 
         let mh = create_managed_host_with_config(&env, config).await;
 
-        let mut txn = pool.begin().await?;
-        let machine = mh.host().db_machine(&mut txn).await;
+        let machine = mh.host().db_machine(&pool).await;
 
         // Machine should be stuck in WaitingForSkuAssignment
         assert!(
@@ -859,7 +1051,6 @@ pub(in crate::tests) mod tests {
             "Machine should be stuck in WaitingForSkuAssignment"
         );
         assert!(machine.config.hw_sku.is_none());
-        txn.commit().await?;
 
         Ok(())
     }
@@ -888,8 +1079,7 @@ pub(in crate::tests) mod tests {
         config.auto_assign_sku_in_fixture = false;
 
         let mh = create_managed_host_with_config(&env, config).await;
-        let mut txn = pool.begin().await?;
-        let machine = mh.host().db_machine(&mut txn).await;
+        let machine = mh.host().db_machine(&pool).await;
 
         assert!(matches!(
             machine.current_state(),
@@ -918,8 +1108,7 @@ pub(in crate::tests) mod tests {
         };
 
         let mh = create_managed_host_with_config(&env, config).await;
-        let mut txn = pool.begin().await?;
-        let machine = mh.host().db_machine(&mut txn).await;
+        let machine = mh.host().db_machine(&pool).await;
 
         assert_eq!(machine.current_state(), &ManagedHostState::Ready);
         assert!(machine.config.hw_sku.is_none());
@@ -953,7 +1142,7 @@ pub(in crate::tests) mod tests {
                 }),
             });
 
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         db::expected_machine::create(
             &mut txn,
             ExpectedMachine {
@@ -976,6 +1165,7 @@ pub(in crate::tests) mod tests {
                     bmc_ip_allocation: Default::default(),
                     host_lifecycle_profile: Default::default(),
                     server_name: None,
+                    replace_dpu_loopbacks: false,
                 },
             },
         )
@@ -989,7 +1179,7 @@ pub(in crate::tests) mod tests {
         env.run_machine_state_controller_iteration().await;
         env.run_machine_state_controller_iteration().await;
 
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let machine = mh.host().db_machine(&mut txn).await;
         let machine_id = mh.host().id;
 
@@ -1050,7 +1240,7 @@ pub(in crate::tests) mod tests {
                 }),
             });
 
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         db::expected_machine::create(
             &mut txn,
             ExpectedMachine {
@@ -1073,6 +1263,7 @@ pub(in crate::tests) mod tests {
                     bmc_ip_allocation: Default::default(),
                     host_lifecycle_profile: Default::default(),
                     server_name: None,
+                    replace_dpu_loopbacks: false,
                 },
             },
         )
@@ -1083,15 +1274,14 @@ pub(in crate::tests) mod tests {
         let machine_id = mh.host().id;
 
         // Remove the SKU assignment from the machine
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         db::machine::unassign_sku(&mut txn, &machine_id).await?;
         txn.commit().await?;
 
         // Run state controller - should transition to WaitingForSkuAssignment
         env.run_machine_state_controller_iteration().await;
 
-        let mut txn = pool.begin().await?;
-        let machine = mh.host().db_machine(&mut txn).await;
+        let machine = mh.host().db_machine(&pool).await;
 
         // Should transition to WaitingForSkuAssignment when SKU ID is removed
         assert!(matches!(
@@ -1122,7 +1312,7 @@ pub(in crate::tests) mod tests {
                 }),
             });
 
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         db::expected_machine::create(
             &mut txn,
             ExpectedMachine {
@@ -1145,6 +1335,7 @@ pub(in crate::tests) mod tests {
                     bmc_ip_allocation: Default::default(),
                     host_lifecycle_profile: Default::default(),
                     server_name: None,
+                    replace_dpu_loopbacks: false,
                 },
             },
         )
@@ -1154,8 +1345,7 @@ pub(in crate::tests) mod tests {
         let mh = create_managed_host_with_config(&env, managed_host_config).await;
         let machine_id = mh.host().id;
 
-        let mut txn = pool.begin().await?;
-        let machine = mh.host().db_machine(&mut txn).await;
+        let machine = mh.host().db_machine(&pool).await;
 
         assert!(matches!(
             machine.current_state(),
@@ -1163,7 +1353,6 @@ pub(in crate::tests) mod tests {
                 bom_validating_state: BomValidating::SkuMissing(_)
             }
         ));
-        txn.commit().await?;
 
         // Auto-gen enabled: SKU should be auto-generated
         handle_inventory_update(&pool, &env, &mh).await;
@@ -1211,7 +1400,7 @@ pub(in crate::tests) mod tests {
                 }),
             });
 
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         db::expected_machine::create(
             &mut txn,
             ExpectedMachine {
@@ -1234,6 +1423,7 @@ pub(in crate::tests) mod tests {
                     bmc_ip_allocation: Default::default(),
                     host_lifecycle_profile: Default::default(),
                     server_name: None,
+                    replace_dpu_loopbacks: false,
                 },
             },
         )
@@ -1243,8 +1433,7 @@ pub(in crate::tests) mod tests {
         let mh = create_managed_host_with_config(&env, managed_host_config).await;
         let machine_id = mh.host().id;
 
-        let mut txn = pool.begin().await?;
-        let machine = mh.host().db_machine(&mut txn).await;
+        let machine = mh.host().db_machine(&pool).await;
 
         assert!(matches!(
             machine.current_state(),
@@ -1252,7 +1441,6 @@ pub(in crate::tests) mod tests {
                 bom_validating_state: BomValidating::SkuMissing(_)
             }
         ));
-        txn.commit().await?;
 
         // With allow_allocation_on_validation_failure=true, machine should escape SkuMissing
         // and proceed to MachineValidation
@@ -1285,11 +1473,13 @@ pub(in crate::tests) mod tests {
     /// - auto_generate_missing_sku = false
     /// - machine validation context = "Discovery"
     /// - SKU is assigned and verified
-    /// Expected: machine progresses through VerifyingSku to MachineValidation state
+    /// Expected: the BOM decision commits before a concurrent replacement can request verification.
     #[crate::sqlx_test]
     async fn test_discovery_moves_to_machine_validation_state(
         pool: sqlx::PgPool,
     ) -> Result<(), eyre::Error> {
+        use rpc::forge::forge_server::Forge;
+
         let env = create_test_env_for_bom_validation(pool.clone(), false, None, false).await;
         let managed_host_config =
             ManagedHostConfig::default().with_expected_state(ManagedHostState::BomValidating {
@@ -1304,7 +1494,7 @@ pub(in crate::tests) mod tests {
         let mh = create_managed_host_with_config(&env, managed_host_config).await;
         let machine_id = mh.host().id;
 
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
 
         let actual_sku = db::sku::generate_sku_from_machine(txn.as_mut(), &machine_id).await?;
         db::sku::create(&mut txn, &actual_sku).await?;
@@ -1325,10 +1515,43 @@ pub(in crate::tests) mod tests {
             }
         ));
 
-        env.run_machine_state_controller_iteration().await;
-        let state = get_machine_state(&pool, &mh).await;
+        // Pause the controller's actual state write after verifying the original SKU.
+        // At that point replacement must still wait on the BOM transaction.
+        let mut gate = pool.txn_begin().await?;
+        sqlx::query("LOCK TABLE machine_state_history IN SHARE MODE")
+            .execute(gate.as_mut())
+            .await?;
+        let gate_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(gate.as_mut())
+            .await?;
+        let bom = env.run_machine_state_controller_iteration_no_requeue();
+        tokio::pin!(bom);
+        let bom_pid = pending_at(
+            bom.as_mut(),
+            &pool,
+            gate_pid,
+            "INSERT INTO machine_state_history",
+        )
+        .await;
+        let mut changed_sku = actual_sku;
+        changed_sku.components.cpus[0].count += 1;
+        let replacement = env.api.replace_sku(tonic::Request::new(changed_sku.into()));
+        tokio::pin!(replacement);
+        pending_at(
+            replacement.as_mut(),
+            &pool,
+            bom_pid,
+            "LOCK TABLE machine_skus IN ACCESS EXCLUSIVE MODE",
+        )
+        .await;
+        gate.commit().await?;
+        let ((), replaced) = tokio::join!(bom, replacement);
+        replaced?;
+
+        let machine = mh.host().db_machine(&pool).await;
+        assert!(machine.is_sku_verification_requested());
         assert!(matches!(
-            state,
+            machine.current_state(),
             ManagedHostState::Validation {
                 validation_state: ValidationState::MachineValidation {
                     machine_validation: MachineValidatingState::RebootHost { .. }
@@ -1349,34 +1572,234 @@ pub(in crate::tests) mod tests {
         Ok(())
     }
 
+    /// Commit a revision from an ahead-of-clock Core while a SKU RPC waits on Ready.
+    ///
+    /// # Arguments
+    /// * `pool` - Database shared with the request under test.
+    /// * `host_id` - Ready machine whose history and state rows the writer holds.
+    /// * `next_state` - Revision that the waiting request must use when checking eligibility.
+    /// * `request` - Public SKU action or replacement whose machine-row lock wait is observed.
+    async fn transition_ready_while_sku_request_waits<F: Future>(
+        pool: &sqlx::PgPool,
+        host_id: &HostMachineId,
+        next_state: &ManagedHostState,
+        request: F,
+    ) -> F::Output {
+        let mut writer = pool.txn_begin().await.unwrap();
+        db::machine::lock_machine_state_history(&mut writer, host_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            db::machine::lock_managed_host_state(&mut writer, host_id)
+                .await
+                .unwrap(),
+            Some(ManagedHostState::Ready)
+        );
+        let writer_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(writer.as_mut())
+            .await
+            .unwrap();
+        tokio::pin!(request);
+        pending_at(request.as_mut(), pool, writer_pid, "FOR NO KEY UPDATE").await;
+        // This writer already owns the machine. Read its revision directly so
+        // a catalog replacement waiting here never needs to release its SKU lock.
+        let version: config_version::ConfigVersion =
+            sqlx::query_scalar("SELECT controller_state_version FROM machines WHERE id = $1")
+                .bind(host_id)
+                .fetch_one(writer.as_mut())
+                .await
+                .unwrap();
+        let fast_time = chrono::Utc::now() + chrono::TimeDelta::minutes(5);
+        let fast_version = format!(
+            "V{}-T{}",
+            version.version_nr() + 1,
+            fast_time.timestamp_micros()
+        )
+        .parse()
+        .unwrap();
+        assert_eq!(
+            db::machine::try_update_controller_state(
+                writer.as_mut(),
+                host_id,
+                version,
+                fast_version,
+                next_state,
+            )
+            .await
+            .unwrap(),
+            db::ConditionalWrite::Applied(())
+        );
+        writer.commit().await.unwrap();
+        request.await
+    }
+
+    /// A non-force SKU edit or verification waiting on Ready must see the committed NIC update.
+    #[crate::sqlx_test]
+    async fn sku_requests_recheck_eligibility_after_ready(
+        pool: sqlx::PgPool,
+    ) -> Result<(), eyre::Error> {
+        use model::machine::nic_firmware::{NicFirmwareBaselineContinuation, NicFirmwarePurpose};
+        use rpc::forge::forge_server::Forge;
+        use rpc::forge::{RemoveSkuRequest, SkuMachinePair};
+        use tonic::Request;
+
+        let env = create_test_env_for_bom_validation(pool.clone(), false, None, false).await;
+        let host = create_managed_host(&env).await;
+        let id = host.host().id;
+        let sku_id = host.host().db_machine(&pool).await.config.hw_sku.unwrap();
+        // Preserve an earlier real request so a rejected call cannot clear or replace its marker.
+        env.api
+            .verify_sku_for_machine(Request::new(id.into()))
+            .await?;
+        let mut operation = model::test_support::nic_firmware::operation();
+        operation.purpose = NicFirmwarePurpose::Baseline {
+            continuation: NicFirmwareBaselineContinuation::InitialPreparation {
+                skip_reboot_wait: true,
+            },
+        };
+        let updating = ManagedHostState::NicFirmwareUpdating { operation };
+        let saved_assignment = || {
+            sqlx::query_as::<_, (Option<String>, Option<serde_json::Value>)>(
+                "SELECT hw_sku, hw_sku_status FROM machines WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+        };
+        for (assigned, rejected_action, request) in [
+            // An unlocked Ready read would permit assigning this valid SKU.
+            (
+                false,
+                "assigning a SKU",
+                env.api
+                    .assign_sku_to_machine(Request::new(SkuMachinePair {
+                        machine_id: Some(id.into()),
+                        sku_id: sku_id.clone(),
+                        force: false,
+                    }))
+                    .boxed(),
+            ),
+            // An accepted verification would replace the saved request.
+            (
+                true,
+                "machine SKU verification",
+                env.api
+                    .verify_sku_for_machine(Request::new(id.into()))
+                    .boxed(),
+            ),
+            // A stale removal could clear the existing assignment during the update.
+            (
+                true,
+                "removing SKU association",
+                env.api
+                    .remove_sku_association(Request::new(RemoveSkuRequest {
+                        machine_id: Some(id.into()),
+                        force: false,
+                    }))
+                    .boxed(),
+            ),
+        ] {
+            let mut setup = pool.txn_begin().await?;
+            db::machine::update_state(&mut setup, &id, &ManagedHostState::Ready).await?;
+            if assigned {
+                db::machine::assign_sku(&mut setup, &id, &sku_id).await?;
+            } else {
+                db::machine::unassign_sku(&mut setup, &id).await?;
+            }
+            setup.commit().await?;
+            let before = saved_assignment().await?;
+            let error = transition_ready_while_sku_request_waits(&pool, &id, &updating, request)
+                .await
+                .expect_err(rejected_action);
+            assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+            assert!(error.message().contains(rejected_action), "{error}");
+            assert_eq!(saved_assignment().await?, before, "{rejected_action}");
+            assert_eq!(get_machine_state(&pool, &host).await, updating);
+        }
+        Ok(())
+    }
+
+    /// An assignment waiting on a predecessor's replacement leaves the machine
+    /// row available for that writer's final verification request.
+    #[crate::sqlx_test]
+    async fn sku_assignment_waits_for_catalog_before_locking_machine(
+        pool: sqlx::PgPool,
+    ) -> Result<(), eyre::Error> {
+        use rpc::forge::SkuMachinePair;
+        use rpc::forge::forge_server::Forge;
+
+        let env = create_test_env_for_bom_validation(pool.clone(), false, None, false).await;
+        let host = create_managed_host(&env).await;
+        let id = host.host().id;
+        let sku_id = host.host().db_machine(&pool).await.config.hw_sku.unwrap();
+        let mut replacement = pool.txn_begin().await?;
+        sqlx::query("LOCK TABLE machine_skus IN ACCESS EXCLUSIVE MODE")
+            .execute(replacement.as_mut())
+            .await?;
+        let blocker = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(replacement.as_mut())
+            .await?;
+
+        // Force makes an existing assignment eligible for reassignment to this catalog entry.
+        let assignment = env
+            .api
+            .assign_sku_to_machine(tonic::Request::new(SkuMachinePair {
+                machine_id: Some(id.into()),
+                sku_id: sku_id.clone(),
+                force: true,
+            }));
+        tokio::pin!(assignment);
+        pending_at(assignment.as_mut(), &pool, blocker, "FROM machine_skus").await;
+        assert!(
+            db::machine::try_lock_by_id_for_no_key_update(replacement.as_mut(), &id.into()).await?
+        );
+        replacement.commit().await?;
+        assignment.await?;
+
+        let machine = host.host().db_machine(&pool).await;
+        assert_eq!(machine.config.hw_sku.as_deref(), Some(sku_id.as_str()));
+        assert!(machine.is_sku_verification_requested());
+        Ok(())
+    }
+
     /// Test 4.2: Manual re-verify skips MachineValidation
     /// Conditions:
     /// - allow_allocation_on_validation_failure = false (standard mode)
     /// - auto_generate_missing_sku = false
-    /// - verify_request_time is manually updated
+    /// - A public verification request waits for a Ready revision.
     /// Expected: machine skips MachineValidation and goes directly to Ready state
     #[crate::sqlx_test]
     async fn test_manual_verify_skips_machine_validation(
         pool: sqlx::PgPool,
     ) -> Result<(), eyre::Error> {
+        use rpc::forge::forge_server::Forge;
+
         let env = create_test_env_for_bom_validation(pool.clone(), false, None, false).await;
-
         let mh = create_managed_host(&env).await;
-
-        let state = get_machine_state(&pool, &mh).await;
-
-        assert!(matches!(state, ManagedHostState::Ready));
-
-        let mut txn = pool.begin().await?;
-
-        let machine = mh.host().db_machine(&mut txn).await;
         let machine_id = mh.host().id;
+        let verify = env
+            .api
+            .verify_sku_for_machine(tonic::Request::new(machine_id.into()));
+        transition_ready_while_sku_request_waits(
+            &pool,
+            &machine_id,
+            &ManagedHostState::Ready,
+            verify,
+        )
+        .await?;
+        let machine = mh.host().db_machine(&pool).await;
+        let sku = machine.status.hw_sku.as_ref().unwrap();
+        assert!(sku.verify_request_time.unwrap() < machine.current_version().timestamp());
+        assert!(machine.is_sku_verification_requested());
 
-        db::machine::update_sku_status_verify_request_time(&mut txn, &machine_id).await?;
-
-        txn.commit().await?;
-
-        let mut state = machine.current_state().clone();
+        handle_inventory_update(&pool, &env, &mh).await;
+        env.run_machine_state_controller_iteration().await;
+        let mut state = get_machine_state(&pool, &mh).await;
+        assert!(matches!(
+            state,
+            ManagedHostState::BomValidating {
+                bom_validating_state: BomValidating::VerifyingSku(..)
+            }
+        ));
 
         for _ in 0..20 {
             env.run_machine_state_controller_iteration().await;
@@ -1384,30 +1807,17 @@ pub(in crate::tests) mod tests {
             assert!(!matches!(
                 state,
                 ManagedHostState::Validation {
-                    validation_state: ValidationState::MachineValidation {
-                        machine_validation: MachineValidatingState::MachineValidating { .. }
-                    }
+                    validation_state: ValidationState::MachineValidation { .. }
                 }
             ));
             if state == ManagedHostState::Ready {
                 break;
             }
-            if matches!(
-                state,
-                ManagedHostState::BomValidating {
-                    bom_validating_state: BomValidating::UpdatingInventory(..)
-                }
-            ) {
-                let mut txn = pool.begin().await?;
-
-                db::machine::update_discovery_time(&machine.id, &mut txn)
-                    .await
-                    .unwrap();
-                txn.commit().await.unwrap();
-            }
         }
 
         assert_eq!(state, ManagedHostState::Ready);
+        let ready = mh.host().db_machine(&pool).await;
+        assert!(!ready.is_sku_verification_requested());
 
         Ok(())
     }
@@ -1432,7 +1842,7 @@ pub(in crate::tests) mod tests {
 
         assert!(matches!(state, ManagedHostState::Ready));
 
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
 
         let machine = mh.host().db_machine(&mut txn).await;
         let machine_id = mh.host().id;
@@ -1491,7 +1901,7 @@ pub(in crate::tests) mod tests {
         )
         .await;
 
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
 
         db::machine::unassign_sku(&mut txn, &machine_id).await?;
         db::machine::assign_sku(&mut txn, &machine_id, &original_sku.id).await?;
@@ -1546,12 +1956,8 @@ pub(in crate::tests) mod tests {
         Ok(())
     }
 
-    /// Test 5.1: SKU Verification Failure → stays in failed state
-    /// Conditions:
-    /// - allow_allocation_on_validation_failure = false (testing standard state machine flow from SkuVerificationFailed state)
-    /// - auto_generate_missing_sku = * (doesn't matter - SKU exists, just mismatched)
-    /// - machine has assigned SKU that doesn't match hardware, explicit re-verification is triggered
-    /// Expected: machine stays in SkuVerificationFailed state (blocked from allocation)
+    /// An assigned machine fails verification against a replacement that
+    /// changes its expected CPU count while verification is pending.
     #[crate::sqlx_test]
     async fn test_stays_in_failed_when_verification_fails(
         pool: sqlx::PgPool,
@@ -1561,33 +1967,37 @@ pub(in crate::tests) mod tests {
         let mh = create_managed_host(&env).await;
         let machine_id = mh.host().id;
 
-        let mut txn = pool.begin().await?;
-        let machine = mh.host().db_machine(&mut txn).await;
-        let current_sku_id = machine.config.hw_sku.clone().unwrap();
-
-        // Assign a mismatched SKU
-        assign_mismatched_sku(&mut txn, &machine_id, &current_sku_id).await?;
-
-        // Trigger re-verification
+        let mut txn = pool.txn_begin().await?;
+        let sku_id = mh.host().db_machine(&mut txn).await.config.hw_sku.unwrap();
+        let mut sku = db::sku::find(&mut txn, &[sku_id]).await?.pop().unwrap();
         db::machine::update_sku_status_verify_request_time(&mut txn, &machine_id).await?;
         txn.commit().await?;
 
         handle_inventory_update(&pool, &env, &mh).await;
 
-        // Run state controller to process SKU verification
-        env.run_machine_state_controller_iteration().await;
-        env.run_machine_state_controller_iteration().await;
+        env.run_machine_state_controller_iteration_no_requeue()
+            .await;
+        assert!(matches!(
+            get_machine_state(&pool, &mh).await,
+            ManagedHostState::BomValidating {
+                bom_validating_state: BomValidating::VerifyingSku(_)
+            }
+        ));
 
-        let mut txn = pool.begin().await?;
-        let machine = get_machine_by_id(&mut txn, &machine_id).await?;
-
-        // With prevent_allocation=true, should stay in SkuVerificationFailed
+        // The original definition would pass. Only the replacement expects two CPUs.
+        sku.components.cpus[0].count += 1;
+        run_bom_iteration_during_replacement(&env, &sku).await?;
+        let machine = get_machine_by_id(&pool, &machine_id).await?;
         assert!(matches!(
             machine.current_state(),
             ManagedHostState::BomValidating {
                 bom_validating_state: BomValidating::SkuVerificationFailed(_)
             }
         ));
+        assert_eq!(
+            machine.sku_validation_health_report().unwrap().alerts[0].message,
+            "Number of CPUs (1) does not match expected (2)"
+        );
 
         Ok(())
     }
@@ -1607,7 +2017,7 @@ pub(in crate::tests) mod tests {
         let mh = create_managed_host(&env).await;
         let machine_id = mh.host().id;
 
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let current_sku = db::sku::generate_sku_from_machine(txn.as_mut(), &machine_id).await?;
         db::sku::create(&mut txn, &current_sku).await?;
         assign_mismatched_sku(&mut txn, &machine_id, &current_sku.id).await?;
@@ -1618,8 +2028,7 @@ pub(in crate::tests) mod tests {
         env.run_machine_state_controller_iteration().await;
         env.run_machine_state_controller_iteration().await;
 
-        let mut txn = pool.begin().await?;
-        let machine = get_machine_by_id(&mut txn, &machine_id).await?;
+        let machine = get_machine_by_id(&pool, &machine_id).await?;
         assert!(matches!(
             machine.current_state(),
             ManagedHostState::BomValidating {
@@ -1647,7 +2056,7 @@ pub(in crate::tests) mod tests {
         let mh = create_managed_host(&env).await;
         let machine_id = mh.host().id;
 
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let machine = mh.host().db_machine(&mut txn).await;
         let current_sku_id = machine.config.hw_sku.clone().unwrap();
 
@@ -1664,8 +2073,7 @@ pub(in crate::tests) mod tests {
         )
         .await;
 
-        let mut txn = pool.begin().await?;
-        let machine = get_machine_by_id(&mut txn, &machine_id).await?;
+        let machine = get_machine_by_id(&pool, &machine_id).await?;
 
         // Should reach Ready state despite SKU mismatch
         assert_eq!(machine.current_state(), &ManagedHostState::Ready);
@@ -1686,7 +2094,7 @@ pub(in crate::tests) mod tests {
     ) -> Result<(), eyre::Error> {
         let env = create_test_env_for_bom_validation(pool.clone(), true, None, false).await;
 
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let mut mismatched_sku: Sku = serde_json::from_str(SKU_DATA)?;
         mismatched_sku.components.cpus[0].count += 1;
         db::sku::create(&mut txn, &mismatched_sku).await?;
@@ -1700,7 +2108,7 @@ pub(in crate::tests) mod tests {
         };
         let managed_host_config =
             ManagedHostConfig::default().with_expected_state(verifying_sku.clone());
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         db::expected_machine::create(
             &mut txn,
             ExpectedMachine {
@@ -1723,6 +2131,7 @@ pub(in crate::tests) mod tests {
                     bmc_ip_allocation: Default::default(),
                     host_lifecycle_profile: Default::default(),
                     server_name: None,
+                    replace_dpu_loopbacks: false,
                 },
             },
         )
@@ -1732,18 +2141,17 @@ pub(in crate::tests) mod tests {
         let mh = create_managed_host_with_config(&env, managed_host_config).await;
         let machine_id = mh.host().id;
 
-        let mut txn = pool.begin().await?;
-        let machine = get_machine_by_id(&mut txn, &machine_id).await?;
+        let machine = get_machine_by_id(&pool, &machine_id).await?;
         assert_eq!(machine.current_state(), &verifying_sku);
         assert_eq!(machine.config.hw_sku.as_ref(), Some(&mismatched_sku.id));
         assert!(machine.discovery_machine_validation_id.is_none());
 
-        let assigned_sku = db::sku::find(&mut txn, std::slice::from_ref(&mismatched_sku.id))
+        let assigned_sku = db::sku::find(&pool, std::slice::from_ref(&mismatched_sku.id))
             .await?
             .pop()
             .expect("assigned SKU should exist");
         let actual_sku = db::sku::generate_sku_from_machine_at_version(
-            txn.as_mut(),
+            &pool,
             &machine_id,
             assigned_sku.schema_version,
         )
@@ -1754,12 +2162,10 @@ pub(in crate::tests) mod tests {
             model::sku::diff_skus(&actual_sku, &assigned_sku),
             ["Number of CPUs (1) does not match expected (2)"]
         );
-        txn.commit().await?;
 
         env.run_machine_state_controller_iteration().await;
 
-        let mut txn = pool.begin().await?;
-        let machine = get_machine_by_id(&mut txn, &machine_id).await?;
+        let machine = get_machine_by_id(&pool, &machine_id).await?;
         let validation_id = machine
             .discovery_machine_validation_id
             .expect("discovery validation ID should be persisted");
@@ -1771,10 +2177,9 @@ pub(in crate::tests) mod tests {
                 },
             }
         );
-        let validation = db::machine_validation::find_by_id(txn.as_mut(), &validation_id).await?;
+        let validation = db::machine_validation::find_by_id(&pool, &validation_id).await?;
         assert_eq!(validation.machine_id, machine.id);
         assert_eq!(validation.context.as_deref(), Some("Discovery"));
-        txn.commit().await?;
 
         Ok(())
     }
@@ -1802,7 +2207,7 @@ pub(in crate::tests) mod tests {
         let mh = create_managed_host_with_config(&env, managed_host_config).await;
         let machine_id = mh.host().id;
 
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
 
         let actual_sku = db::sku::generate_sku_from_machine(txn.as_mut(), &machine_id).await?;
         db::sku::create(&mut txn, &actual_sku).await?;
@@ -1814,8 +2219,7 @@ pub(in crate::tests) mod tests {
         // once the sku is assigned, the state machine should move to update inventory before it verifies it.
         env.run_machine_state_controller_iteration().await;
 
-        let mut txn = pool.begin().await?;
-        let machine = mh.host().db_machine(&mut txn).await;
+        let machine = mh.host().db_machine(&pool).await;
         assert!(matches!(
             machine.current_state(),
             ManagedHostState::BomValidating {
@@ -1830,7 +2234,7 @@ pub(in crate::tests) mod tests {
 
         let mh2 = create_managed_host(&env).await;
 
-        let machine2 = mh2.host().db_machine(&mut txn).await;
+        let machine2 = mh2.host().db_machine(&pool).await;
 
         assert_eq!(machine2.config.hw_sku, Some(expected_sku_id));
 
@@ -1843,16 +2247,16 @@ pub(in crate::tests) mod tests {
     /// - auto_generate_missing_sku = false
     /// - machine has assigned SKU
     /// - SKU components are replaced
-    /// Expected: verify_request_time is updated, triggering re-verification
+    /// Expected: replacement remains pending on the newer Ready revision even
+    /// when the Core that wrote that revision has a faster clock.
     #[crate::sqlx_test]
     async fn test_replace_triggers_verify(pool: sqlx::PgPool) -> Result<(), eyre::Error> {
         let env = create_test_env_for_bom_validation(pool.clone(), false, None, false).await;
         let (machine_id, _dpu_id) = create_managed_host(&env).await.into();
-        let mut txn = pool.begin().await?;
 
         // The SKU should have been auto-created and assigned by create_managed_host when BOM validation is enabled
         let machine = db::machine::find(
-            txn.as_mut(),
+            &pool,
             ObjectFilter::One(machine_id),
             MachineSearchConfig::default(),
         )
@@ -1865,7 +2269,7 @@ pub(in crate::tests) mod tests {
             .hw_sku
             .clone()
             .expect("SKU should have been assigned");
-        let mut actual_sku = db::sku::find(&mut txn, std::slice::from_ref(&sku_id))
+        let mut actual_sku = db::sku::find(&pool, std::slice::from_ref(&sku_id))
             .await?
             .pop()
             .expect("SKU should exist");
@@ -1873,11 +2277,17 @@ pub(in crate::tests) mod tests {
         let original_verify_time = machine.status.hw_sku.map(|s| s.verify_request_time);
         assert_eq!(machine.config.hw_sku.unwrap(), actual_sku.id);
 
-        txn.commit().await?;
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
 
         actual_sku.components.cpus[0].thread_count *= 2;
-        db::sku::replace(&mut txn, &actual_sku).await?;
+        let replace = db::sku::replace(&mut txn, &actual_sku);
+        transition_ready_while_sku_request_waits(
+            &pool,
+            &machine_id,
+            &ManagedHostState::Ready,
+            replace,
+        )
+        .await?;
 
         txn.commit().await?;
 
@@ -1890,6 +2300,7 @@ pub(in crate::tests) mod tests {
         .pop()
         .unwrap();
 
+        assert!(machine.is_sku_verification_requested());
         let replace_verify_time = machine.status.hw_sku.map(|s| s.verify_request_time);
 
         assert_ne!(original_verify_time, replace_verify_time);
@@ -1909,6 +2320,7 @@ pub(in crate::tests) mod tests {
             machine.current_state(),
             ManagedHostState::BomValidating { .. }
         ));
+        assert!(!machine.is_sku_verification_requested());
 
         Ok(())
     }
@@ -1932,9 +2344,8 @@ pub(in crate::tests) mod tests {
 
         let (machine_id, _dpu_id) = create_managed_host(&env).await.into();
 
-        let mut txn = pool.begin().await?;
         let machine = db::machine::find(
-            txn.as_mut(),
+            &pool,
             ObjectFilter::One(machine_id),
             MachineSearchConfig::default(),
         )
@@ -1950,19 +2361,17 @@ pub(in crate::tests) mod tests {
             .hw_sku
             .clone()
             .expect("SKU should have been assigned");
-        let expected_sku = db::sku::find(&mut txn, std::slice::from_ref(&expected_sku_id))
+        let expected_sku = db::sku::find(&pool, std::slice::from_ref(&expected_sku_id))
             .await?
             .pop()
             .expect("SKU should exist");
-
-        txn.commit().await?;
 
         // A new machine with the same hardware is automatically assigned the above
         // sku and moves on.
 
         let (machine_id, _dpu_id) = create_managed_host(&env).await.into();
 
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
 
         let machine = db::machine::find(
             txn.as_mut(),
@@ -1999,7 +2408,7 @@ pub(in crate::tests) mod tests {
         tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
 
         // Update discovery time to satisfy the inventory freshness check
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
         db::machine::update_discovery_time(&machine_id, &mut txn)
             .await
             .unwrap();
@@ -2037,8 +2446,10 @@ pub(in crate::tests) mod tests {
     #[crate::sqlx_test]
     async fn test_match_all_sku_versions(pool: sqlx::PgPool) -> Result<(), eyre::Error> {
         let env = create_test_env_for_bom_validation(pool.clone(), false, None, false).await;
+        let (machine_id, _dpu_id) = create_managed_host(&env).await.into();
+
         for old_sku_version in 0..CURRENT_SKU_VERSION {
-            test_match_sku_versions(&env, old_sku_version).await?;
+            test_match_sku_versions(&env, machine_id, old_sku_version).await?;
         }
         Ok(())
     }
@@ -2085,7 +2496,7 @@ pub(in crate::tests) mod tests {
                 |txn| {
                     async move {
                         let mut unassigned_sku =
-                            db::sku::find(txn, std::slice::from_ref(&assigned_sku_id))
+                            db::sku::find(txn.as_mut(), std::slice::from_ref(&assigned_sku_id))
                                 .await?
                                 .remove(0);
                         unassigned_sku.id = "unassigned-sku".to_string();
@@ -2118,7 +2529,7 @@ pub(in crate::tests) mod tests {
     pub(in crate::tests) fn test_sku_metadata_update(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
 
         db::sku::update_metadata(
             &mut txn,
@@ -2143,7 +2554,7 @@ pub(in crate::tests) mod tests {
     pub(in crate::tests) fn test_sku_metadata_update_description(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
 
         db::sku::update_metadata(
             &mut txn,
@@ -2192,7 +2603,7 @@ pub(in crate::tests) mod tests {
     pub(in crate::tests) fn test_sku_metadata_update_device_type(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
 
         db::sku::update_metadata(
             &mut txn,
@@ -2217,7 +2628,7 @@ pub(in crate::tests) mod tests {
     pub(in crate::tests) fn test_sku_metadata_update_invalid(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
 
         let result = db::sku::update_metadata(&mut txn, "sku1".to_string(), None, None).await;
 
@@ -2229,7 +2640,7 @@ pub(in crate::tests) mod tests {
     pub(in crate::tests) fn test_sku_replace(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let sku_id = "sku1".to_string();
         let original_sku = db::sku::find(&mut txn, std::slice::from_ref(&sku_id))
             .await?
@@ -2242,12 +2653,11 @@ pub(in crate::tests) mod tests {
         let replacement_sku_json = serde_json::ser::to_string_pretty(&replacement_sku)?;
         tracing::info!(replacement_sku_json, "replacment");
 
-        let expected_sku = Sku {
+        let mut expected_sku = Sku {
             schema_version: CURRENT_SKU_VERSION,
             components: replacement_sku.components,
             ..original_sku
         };
-        let expected_sku_json = serde_json::ser::to_string_pretty(&expected_sku)?;
 
         let returned_sku = db::sku::replace(&mut txn, &expected_sku).await?;
 
@@ -2255,9 +2665,11 @@ pub(in crate::tests) mod tests {
 
         let mut actual_sku = db::sku::find(&mut txn, &[sku_id]).await?.remove(0);
 
-        // cheat the created timestamp
+        // cheat the created timestamp; preserve the persisted replacement timestamp for comparison
         actual_sku.created = expected_sku.created;
+        expected_sku.updated = actual_sku.updated;
 
+        let expected_sku_json = serde_json::ser::to_string_pretty(&expected_sku)?;
         let actual_sku_json = serde_json::ser::to_string_pretty(&actual_sku)?;
 
         assert_eq!(actual_sku_json, returned_sku_json);
@@ -2289,6 +2701,88 @@ pub(in crate::tests) mod tests {
         Ok(())
     }
 
+    #[crate::sqlx_test]
+    async fn test_sku_replace_rejects_exact_anchored_pci_definition(
+        pool: sqlx::PgPool,
+    ) -> Result<(), eyre::Error> {
+        #[derive(Debug)]
+        enum Replacement {
+            Full,
+            Components,
+        }
+
+        let rpc_sku: rpc::forge::Sku = serde_json::de::from_str(FULL_SKU_DATA)?;
+        let mut sku: Sku = rpc_sku.into();
+        let storage = &mut sku.components.storage[0];
+        storage.pci_patterns = vec![r"^/devices/pci0000:00/0000:64:00\.0/nvme$".to_string()];
+
+        let mut target = sku.clone();
+        target.id = "anchored-pci-replacement-target".to_string();
+        target.components.chassis.model = "different chassis".to_string();
+        let mut txn = pool.txn_begin().await?;
+        db::sku::create(&mut txn, &sku).await?;
+        db::sku::create(&mut txn, &target).await?;
+        let original_target = db::sku::find(&mut txn, std::slice::from_ref(&target.id))
+            .await?
+            .pop()
+            .expect("replacement target should exist");
+        txn.commit().await?;
+
+        let replacement = Sku {
+            id: target.id.clone(),
+            description: "rejected description".to_string(),
+            device_type: Some("rejected device type".to_string()),
+            ..sku.clone()
+        };
+        for method in [Replacement::Full, Replacement::Components] {
+            let mut txn = pool.txn_begin().await?;
+            // An anchored pattern cannot match its own text as a discovered path.
+            assert!(
+                db::sku::find_matching(&mut txn, &replacement)
+                    .await?
+                    .is_none()
+            );
+            let result = match method {
+                Replacement::Full => db::sku::replace(&mut txn, &replacement).await,
+                Replacement::Components => {
+                    db::sku::replace_components(
+                        &mut txn,
+                        SkuComponentsReplacement {
+                            id: replacement.id.clone(),
+                            components: replacement.components.clone(),
+                            schema_version: replacement.schema_version,
+                            description: Some(replacement.description.clone()),
+                            device_type: replacement.device_type.clone(),
+                        },
+                    )
+                    .await
+                }
+            };
+            let error = result.expect_err("an exact anchored PCI definition must be rejected");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "argument is invalid: Specified SKU matches SKU with ID: {}",
+                    sku.id
+                ),
+                "{method:?}"
+            );
+            // Commit so any write escaping rejection is visible to the saved-target check.
+            txn.commit().await?;
+
+            let saved_target = db::sku::find(&pool, std::slice::from_ref(&target.id))
+                .await?
+                .pop()
+                .expect("rejected replacement should retain its target");
+            assert_eq!(
+                serde_json::to_value(saved_target)?,
+                serde_json::to_value(&original_target)?,
+                "{method:?}"
+            );
+        }
+        Ok(())
+    }
+
     #[crate::sqlx_test(fixtures("create_sku"))]
     async fn test_replace_sku_components_preserves_concurrent_metadata(
         pool: sqlx::PgPool,
@@ -2297,13 +2791,10 @@ pub(in crate::tests) mod tests {
 
         let env = create_test_env(pool.clone()).await;
         let sku_id = "sku1".to_string();
-        let mut sku = db::sku::find(
-            pool.acquire().await?.as_mut(),
-            std::slice::from_ref(&sku_id),
-        )
-        .await?
-        .pop()
-        .expect("fixture SKU should exist");
+        let mut sku = db::sku::find(&pool, std::slice::from_ref(&sku_id))
+            .await?
+            .pop()
+            .expect("fixture SKU should exist");
         sku.components.chassis.model = "replacement chassis".to_string();
         let request = rpc::forge::ReplaceSkuComponentsRequest {
             sku_id: sku_id.clone(),
@@ -2313,7 +2804,7 @@ pub(in crate::tests) mod tests {
             device_type: None,
         };
 
-        let mut metadata_txn = pool.begin().await?;
+        let mut metadata_txn = pool.txn_begin().await?;
         db::sku::update_metadata(
             &mut metadata_txn,
             sku_id.clone(),
@@ -2337,7 +2828,7 @@ pub(in crate::tests) mod tests {
         metadata_txn.commit().await?;
         let response = replacement.await?.into_inner();
 
-        let saved_sku = db::sku::find(pool.acquire().await?.as_mut(), &[sku_id])
+        let saved_sku = db::sku::find(&pool, &[sku_id])
             .await?
             .pop()
             .expect("replaced SKU should exist");
@@ -2405,7 +2896,7 @@ pub(in crate::tests) mod tests {
                 let pool = &pool;
                 async move {
                     let result = async {
-                        let mut txn = pool.begin().await?;
+                        let mut txn = pool.txn_begin().await?;
                         let sku = db::sku::find(&mut txn, &["sku1"])
                             .await?
                             .pop()
@@ -2565,9 +3056,7 @@ pub(in crate::tests) mod tests {
         assert_eq!(error.code(), tonic::Code::NotFound);
         assert_eq!(error.message(), format!("SKU not found: {sku_id}"));
         assert!(
-            db::sku::find(pool.acquire().await?.as_mut(), &[sku_id])
-                .await?
-                .is_empty(),
+            db::sku::find(&pool, &[sku_id]).await?.is_empty(),
             "replacement must not create the missing SKU"
         );
 
@@ -2591,7 +3080,7 @@ pub(in crate::tests) mod tests {
         let machine_id: MachineId = machine_id.into();
 
         let (mut sku, mut original_verify_request_time) = {
-            let mut txn = pool.begin().await?;
+            let mut txn = pool.txn_begin().await?;
             let sku = db::sku::generate_sku_from_machine(txn.as_mut(), &machine_id).await?;
             db::sku::create(&mut txn, &sku).await?;
             db::machine::assign_sku(&mut txn, &machine_id, &sku.id).await?;
@@ -2654,8 +3143,7 @@ pub(in crate::tests) mod tests {
 
             assert_eq!(response.components, expected_components, "{replacement:?}");
 
-            let mut connection = pool.acquire().await?;
-            let saved_sku = db::sku::find(&mut connection, std::slice::from_ref(&sku.id))
+            let saved_sku = db::sku::find(&pool, std::slice::from_ref(&sku.id))
                 .await?
                 .pop()
                 .expect("replaced SKU should exist");
@@ -2675,13 +3163,10 @@ pub(in crate::tests) mod tests {
             };
             assert_eq!(response, expected_response, "{replacement:?}");
 
-            let saved_machine = db::machine::find_one(
-                connection.as_mut(),
-                &machine_id,
-                MachineSearchConfig::default(),
-            )
-            .await?
-            .expect("assigned machine should exist after replacement");
+            let saved_machine =
+                db::machine::find_one(&pool, &machine_id, MachineSearchConfig::default())
+                    .await?
+                    .expect("assigned machine should exist after replacement");
             assert_eq!(
                 saved_machine.config.hw_sku.as_ref(),
                 Some(&sku.id),
@@ -2704,10 +3189,11 @@ pub(in crate::tests) mod tests {
         let mut other_sku = sku.clone();
         other_sku.id = "other-sku".to_string();
         other_sku.components.chassis.model = "other chassis".to_string();
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         db::sku::create(&mut txn, &other_sku).await?;
         txn.commit().await?;
 
+        other_sku.components.chassis.vendor = "different informational vendor".to_string();
         let error = env
             .api
             .replace_sku_components(tonic::Request::new(
@@ -2724,19 +3210,15 @@ pub(in crate::tests) mod tests {
         assert_eq!(error.code(), tonic::Code::InvalidArgument);
         assert!(error.message().contains("other-sku"), "{error}");
 
-        let mut connection = pool.acquire().await?;
-        let saved_sku = db::sku::find(&mut connection, std::slice::from_ref(&sku.id))
+        let saved_sku = db::sku::find(&pool, std::slice::from_ref(&sku.id))
             .await?
             .pop()
             .expect("rejected replacement should retain its SKU");
         assert_eq!(rpc::forge::Sku::from(saved_sku), rpc::forge::Sku::from(sku));
-        let saved_machine = db::machine::find_one(
-            connection.as_mut(),
-            &machine_id,
-            MachineSearchConfig::default(),
-        )
-        .await?
-        .expect("assigned machine should exist after rejected replacement");
+        let saved_machine =
+            db::machine::find_one(&pool, &machine_id, MachineSearchConfig::default())
+                .await?
+                .expect("assigned machine should exist after rejected replacement");
         assert_eq!(
             saved_machine
                 .status
@@ -2744,6 +3226,168 @@ pub(in crate::tests) mod tests {
                 .and_then(|status| status.verify_request_time),
             original_verify_request_time,
             "rejected components must not request verification"
+        );
+
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn test_sku_updates_use_transaction_timestamp(
+        pool: sqlx::PgPool,
+    ) -> Result<(), eyre::Error> {
+        use rpc::forge::forge_server::Forge;
+
+        let env = create_test_env(pool.clone()).await;
+        let mut connection = pool.acquire().await?;
+        let (machine_id, _) = create_managed_host(&env).await.into();
+        let machine_id: MachineId = machine_id.into();
+
+        let original_sku =
+            db::sku::generate_sku_from_machine(connection.as_mut(), &machine_id).await?;
+        db::sku::create(&mut connection, &original_sku).await?;
+
+        let fetched = db::sku::find(connection.as_mut(), std::slice::from_ref(&original_sku.id))
+            .await?
+            .pop()
+            .expect("created SKU should exist");
+        assert_eq!(fetched.updated, Some(fetched.created));
+
+        let mut txn = db::Transaction::begin_inner(connection.as_mut()).await?;
+        let metadata_updated: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT NOW()")
+            .fetch_one(txn.as_pgconn())
+            .await?;
+        db::sku::update_metadata(
+            txn.as_pgconn(),
+            original_sku.id.clone(),
+            Some("updated description".to_string()),
+            None,
+        )
+        .await?;
+        txn.commit().await?;
+
+        let after_metadata =
+            db::sku::find(connection.as_mut(), std::slice::from_ref(&original_sku.id))
+                .await?
+                .pop()
+                .expect("SKU should exist after metadata update");
+        assert_eq!(after_metadata.description, "updated description");
+        assert_eq!(after_metadata.updated, Some(metadata_updated));
+
+        let mut replace_req = original_sku.clone();
+        replace_req.description = "replaced description".to_string();
+        let mut txn = db::Transaction::begin_inner(connection.as_mut()).await?;
+        let replacement_updated: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT NOW()")
+            .fetch_one(txn.as_pgconn())
+            .await?;
+        let replaced_sku = db::sku::replace(txn.as_pgconn(), &replace_req).await?;
+        txn.commit().await?;
+        assert_eq!(replaced_sku.description, "replaced description");
+        assert_eq!(replaced_sku.created, fetched.created);
+        assert_eq!(replaced_sku.updated, Some(replacement_updated));
+
+        // Verify across gRPC boundary
+        let rpc_res = env
+            .api
+            .find_skus_by_ids(tonic::Request::new(rpc::forge::SkusByIdsRequest {
+                ids: vec![original_sku.id],
+            }))
+            .await?
+            .into_inner();
+        let rpc_sku = &rpc_res.skus[0];
+        assert!(rpc_sku.created.is_some());
+        assert_eq!(rpc_sku.updated, replaced_sku.updated.map(Into::into));
+
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn test_delete_sku_errors_and_committed_deletion(
+        pool: sqlx::PgPool,
+    ) -> Result<(), eyre::Error> {
+        use carbide_test_support::Outcome::FailsWith;
+        use carbide_test_support::{Case, check_cases_async};
+        use rpc::forge::SkuIdList;
+        use rpc::forge::forge_server::Forge;
+
+        let env =
+            create_test_env_with_overrides(pool.clone(), TestEnvOverrides::no_network_segments())
+                .await;
+        let api = &env.api;
+        let sku: Sku = serde_json::from_str::<rpc::forge::Sku>(FULL_SKU_DATA)?.into();
+        let mut txn = pool.txn_begin().await?;
+        db::sku::create(&mut txn, &sku).await?;
+        txn.commit().await?;
+
+        check_cases_async(
+            [
+                Case {
+                    scenario: "one nonempty missing ID",
+                    input: vec!["missing-sku"],
+                    expect: FailsWith((
+                        tonic::Code::NotFound,
+                        "SKU not found: missing-sku".to_string(),
+                        Some("NICO-API-404".to_string()),
+                    )),
+                },
+                Case {
+                    scenario: "no IDs",
+                    input: vec![],
+                    expect: FailsWith((
+                        tonic::Code::InvalidArgument,
+                        "the SKU  does not exist".to_string(),
+                        Some("NICO-API-400".to_string()),
+                    )),
+                },
+                Case {
+                    scenario: "one empty ID",
+                    input: vec![""],
+                    expect: FailsWith((
+                        tonic::Code::InvalidArgument,
+                        "the SKU  does not exist".to_string(),
+                        Some("NICO-API-400".to_string()),
+                    )),
+                },
+                Case {
+                    scenario: "multiple missing IDs",
+                    input: vec!["missing-sku", "other-missing-sku"],
+                    expect: FailsWith((
+                        tonic::Code::InvalidArgument,
+                        "the SKU missing-sku does not exist".to_string(),
+                        Some("NICO-API-400".to_string()),
+                    )),
+                },
+            ],
+            |ids| async move {
+                api.delete_sku(tonic::Request::new(SkuIdList {
+                    ids: ids.into_iter().map(str::to_string).collect(),
+                }))
+                .await
+                .map(tonic::Response::into_inner)
+                .map_err(|error| {
+                    (
+                        error.code(),
+                        error.message().to_string(),
+                        error
+                            .metadata()
+                            .get("nico-error-code")
+                            .and_then(|value| value.to_str().ok())
+                            .map(str::to_string),
+                    )
+                })
+            },
+        )
+        .await;
+
+        api.delete_sku(tonic::Request::new(SkuIdList {
+            ids: vec![sku.id.clone()],
+        }))
+        .await?;
+
+        assert!(
+            db::sku::find(&pool, std::slice::from_ref(&sku.id))
+                .await?
+                .is_empty(),
+            "successful handler deletion must be committed"
         );
 
         Ok(())
@@ -2761,7 +3405,7 @@ pub(in crate::tests) mod tests {
         let (machine_id_2, _dpu2) = create_managed_host(&env).await.into();
 
         let sku_id = {
-            let mut txn = pool.begin().await?;
+            let mut txn = pool.txn_begin().await?;
             let sku = db::sku::generate_sku_from_machine(txn.as_mut(), &machine_id_1).await?;
             db::sku::create(&mut txn, &sku).await?;
             db::machine::assign_sku(&mut txn, &machine_id_1, &sku.id).await?;

@@ -70,7 +70,7 @@ impl MaintenanceFlowMock {
     }
 
     fn emit_dpu(&self, dpu: DPU) {
-        let _ = self.dpu_tx.send(dpu);
+        self.dpu_tx.send(dpu).ok();
     }
 
     fn insert_node(&self, node: &DPUNode) {
@@ -147,7 +147,7 @@ impl DpuRepository for MaintenanceFlowMock {
                     _ = cancel.cancelled() => break,
                     item = stream.next() => {
                         let Some(dpu) = item else { break };
-                        let _ = handler(Arc::new(dpu)).await;
+                        handler(Arc::new(dpu)).await.ok();
                     }
                 }
             }
@@ -246,7 +246,7 @@ impl K8sConfigRepository for MaintenanceFlowMock {
     ) -> Result<Option<BTreeMap<String, Vec<u8>>>, DpfError> {
         Ok(None)
     }
-    async fn apply_secret(
+    async fn create_secret_if_absent(
         &self,
         _: &str,
         _: &str,
@@ -284,6 +284,8 @@ async fn test_node_effect_maintenance_then_ready() {
         metadata: ObjectMeta {
             name: Some("n1-hold".into()),
             namespace: Some(TEST_NS.into()),
+            uid: Some("n1-hold-uid".into()),
+            resource_version: Some("1".into()),
             annotations: Some(BTreeMap::from([(HOLD_ANNOTATION.into(), "true".into())])),
             ..Default::default()
         },
@@ -349,8 +351,9 @@ async fn test_node_effect_maintenance_then_ready() {
             .annotations
             .as_ref()
             .unwrap()
-            .get(HOLD_ANNOTATION),
-        Some(&"true".to_string())
+            .get(HOLD_ANNOTATION)
+            .map(String::as_str),
+        Some("true")
     );
 
     sdk.release_maintenance_hold("n1").await.unwrap();
@@ -361,8 +364,9 @@ async fn test_node_effect_maintenance_then_ready() {
             .annotations
             .as_ref()
             .unwrap()
-            .get(HOLD_ANNOTATION),
-        Some(&"false".to_string())
+            .get(HOLD_ANNOTATION)
+            .map(String::as_str),
+        Some("false")
     );
 
     mock.emit_dpu(make_dpu(TEST_NS, "d1", "dev1", "n1", DpuStatusPhase::Ready));
@@ -395,6 +399,8 @@ async fn test_reboot_then_node_effect_then_ready() {
         metadata: ObjectMeta {
             name: Some("n1-hold".into()),
             namespace: Some(TEST_NS.into()),
+            uid: Some("n1-hold-uid".into()),
+            resource_version: Some("1".into()),
             annotations: Some(BTreeMap::from([(HOLD_ANNOTATION.into(), "true".into())])),
             ..Default::default()
         },
@@ -473,8 +479,9 @@ async fn test_reboot_then_node_effect_then_ready() {
             .annotations
             .as_ref()
             .unwrap()
-            .get(HOLD_ANNOTATION),
-        Some(&"true".to_string())
+            .get(HOLD_ANNOTATION)
+            .map(String::as_str),
+        Some("true")
     );
 
     sdk.release_maintenance_hold("n1").await.unwrap();
@@ -484,8 +491,9 @@ async fn test_reboot_then_node_effect_then_ready() {
             .annotations
             .as_ref()
             .unwrap()
-            .get(HOLD_ANNOTATION),
-        Some(&"false".to_string())
+            .get(HOLD_ANNOTATION)
+            .map(String::as_str),
+        Some("false")
     );
 
     mock.emit_dpu(make_dpu(TEST_NS, "d1", "dev1", "n1", DpuStatusPhase::Ready));

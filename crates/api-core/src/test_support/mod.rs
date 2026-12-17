@@ -33,6 +33,7 @@ use std::time::Duration;
 
 use carbide_secrets::credentials::CredentialManager;
 use db::work_lock_manager::WorkLockManagerHandle;
+pub use ib_fabric::ib_fabric_test_manager;
 use model::resource_pool::common::CommonPools;
 pub use rpc;
 use tokio::task::JoinSet;
@@ -50,8 +51,18 @@ pub fn default_credential_key(credential: &crate::api::DefaultCredential) -> &st
 }
 
 impl Api {
+    /// Returns the Event metric destination shared with this fixture's components.
+    pub fn instrumentation(&self) -> &carbide_instrument::Instrumentation {
+        &self.instrumentation
+    }
+
     pub fn work_lock_manager_handle(&self) -> WorkLockManagerHandle {
         self.work_lock_manager_handle.clone()
+    }
+
+    /// Shares the API's configured backends with controllers in integration tests.
+    pub fn resource_pool_registry(&self) -> &carbide_resource_pool::ResourcePoolRegistry {
+        &self.resource_pool_registry
     }
 
     pub fn common_pools(&self) -> &Arc<CommonPools> {
@@ -72,11 +83,28 @@ impl Api {
             .start_reset_task(join_set, period, cancel_token);
     }
 
+    /// Exercise Scout's real firmware delivery and advance the handout clock
+    /// after PostgreSQL confirms that a repeat poll is waiting for the host.
+    pub async fn forge_agent_control_with_firmware_clock(
+        &self,
+        request: tonic::Request<rpc::forge::ForgeAgentControlRequest>,
+        now: impl Fn() -> chrono::DateTime<chrono::Utc>,
+    ) -> Result<tonic::Response<rpc::forge::ForgeAgentControlResponse>, tonic::Status> {
+        crate::handlers::machine_scout::forge_agent_control_with_firmware_clock(self, request, now)
+            .await
+    }
+
     pub async fn process_scout_req_for_test(
         &self,
         machine_id: carbide_uuid::machine::HostMachineId,
     ) -> crate::CarbideResult<rpc::forge_agent_control_response::Action> {
-        crate::handlers::process_scout_req_for_test(self, machine_id).await
+        let host = db::machine::find_one(self.pg_pool(), &machine_id, Default::default())
+            .await?
+            .ok_or_else(|| crate::CarbideError::NotFoundError {
+                kind: "machine",
+                id: machine_id.to_string(),
+            })?;
+        crate::handlers::process_scout_req_for_test(self, machine_id, host.current_version()).await
     }
 }
 

@@ -154,8 +154,7 @@ impl SoaRecord {
     /// current Unix time in seconds. Time-based serials are readable and have
     /// no per-day change limit; the `+ 1` floor keeps two changes within one
     /// second distinct, and lets a serial that is already ahead of the clock
-    /// keep counting rather than go backwards. Zones written to the database
-    /// use the same rule in SQL, so the two paths never disagree on direction.
+    /// keep counting rather than go backwards.
     pub fn increment_serial(&mut self) {
         self.serial = self
             .serial

@@ -28,10 +28,85 @@ func TestAPIExpectedMachineCreateRequest_Validate(t *testing.T) {
 	validPassword := "password123"
 
 	tests := []struct {
-		desc      string
-		obj       APIExpectedMachineCreateRequest
-		expectErr bool
+		desc          string
+		obj           APIExpectedMachineCreateRequest
+		expectErr     bool
+		expectedError string
 	}{
+		{
+			desc: "DefaultBmcUsername with 255 multibyte characters",
+			obj: APIExpectedMachineCreateRequest{
+				BmcMacAddress:       "00:11:22:33:44:55",
+				ChassisSerialNumber: "SERIAL123",
+				DefaultBmcUsername:  cutil.GetPtr(strings.Repeat("é", 255)),
+			},
+		},
+		{
+			desc: "DefaultBmcUsername with 256 multibyte characters",
+			obj: APIExpectedMachineCreateRequest{
+				BmcMacAddress:       "00:11:22:33:44:55",
+				ChassisSerialNumber: "SERIAL123",
+				DefaultBmcUsername:  cutil.GetPtr(strings.Repeat("é", 256)),
+			},
+			expectErr:     true,
+			expectedError: "defaultBmcUsername: BMC username must be 255 characters or less.",
+		},
+		{
+			desc: "DefaultBmcPassword with 255 multibyte characters",
+			obj: APIExpectedMachineCreateRequest{
+				BmcMacAddress:       "00:11:22:33:44:55",
+				ChassisSerialNumber: "SERIAL123",
+				DefaultBmcPassword:  cutil.GetPtr(strings.Repeat("é", 255)),
+			},
+		},
+		{
+			desc: "DefaultBmcPassword with 256 multibyte characters",
+			obj: APIExpectedMachineCreateRequest{
+				BmcMacAddress:       "00:11:22:33:44:55",
+				ChassisSerialNumber: "SERIAL123",
+				DefaultBmcPassword:  cutil.GetPtr(strings.Repeat("é", 256)),
+			},
+			expectErr:     true,
+			expectedError: "defaultBmcPassword: BMC password must be 255 characters or less.",
+		},
+		{
+			desc: "ChassisSerialNumber with 32 multibyte characters",
+			obj: APIExpectedMachineCreateRequest{
+				BmcMacAddress:       "00:11:22:33:44:55",
+				ChassisSerialNumber: strings.Repeat("é", 32),
+			},
+		},
+		{
+			desc: "ChassisSerialNumber with 33 multibyte characters",
+			obj: APIExpectedMachineCreateRequest{
+				BmcMacAddress:       "00:11:22:33:44:55",
+				ChassisSerialNumber: strings.Repeat("é", 33),
+			},
+			expectErr:     true,
+			expectedError: "chassisSerialNumber: Chassis serial number must be 32 characters or less.",
+		},
+		{
+			desc: "loopback replacement requires interfaces",
+			obj: APIExpectedMachineCreateRequest{
+				BmcMacAddress: "00:11:22:33:44:55", ChassisSerialNumber: validChassisSerial,
+				ReplaceDpuLoopbacks: cutil.GetPtr(true),
+			},
+			expectErr: true,
+		},
+		{
+			desc: "loopback replacement accepts an empty list",
+			obj: APIExpectedMachineCreateRequest{
+				BmcMacAddress: "00:11:22:33:44:55", ChassisSerialNumber: validChassisSerial,
+				ReplaceDpuLoopbacks: cutil.GetPtr(true), Interfaces: APIExpectedMachineInterfaces{},
+			},
+		},
+		{
+			desc: "false loopback replacement allows omitted interfaces",
+			obj: APIExpectedMachineCreateRequest{
+				BmcMacAddress: "00:11:22:33:44:55", ChassisSerialNumber: validChassisSerial,
+				ReplaceDpuLoopbacks: cutil.GetPtr(false),
+			},
+		},
 		{
 			desc: "ok when all required fields are provided",
 			obj: APIExpectedMachineCreateRequest{
@@ -104,44 +179,44 @@ func TestAPIExpectedMachineCreateRequest_Validate(t *testing.T) {
 			},
 			expectErr: true,
 		},
-		// Boundary tests for BMC username (max 16 characters)
+		// Boundary tests for BMC username (max 255 characters)
 		{
-			desc: "ok when BMC username is exactly 16 characters",
+			desc: "ok when BMC username is exactly 255 characters",
 			obj: APIExpectedMachineCreateRequest{
 				BmcMacAddress:       "00:11:22:33:44:55",
-				DefaultBmcUsername:  cutil.GetPtr(strings.Repeat("a", 16)),
+				DefaultBmcUsername:  cutil.GetPtr(strings.Repeat("a", 255)),
 				DefaultBmcPassword:  &validPassword,
 				ChassisSerialNumber: validChassisSerial,
 			},
 			expectErr: false,
 		},
 		{
-			desc: "error when BMC username is 17 characters (over limit)",
+			desc: "error when BMC username is 256 characters (over limit)",
 			obj: APIExpectedMachineCreateRequest{
 				BmcMacAddress:       "00:11:22:33:44:55",
-				DefaultBmcUsername:  cutil.GetPtr(strings.Repeat("a", 17)),
+				DefaultBmcUsername:  cutil.GetPtr(strings.Repeat("a", 256)),
 				DefaultBmcPassword:  &validPassword,
 				ChassisSerialNumber: validChassisSerial,
 			},
 			expectErr: true,
 		},
-		// Boundary tests for BMC password (max 20 characters)
+		// Boundary tests for BMC password (max 255 characters)
 		{
-			desc: "ok when BMC password is exactly 20 characters",
+			desc: "ok when BMC password is exactly 255 characters",
 			obj: APIExpectedMachineCreateRequest{
 				BmcMacAddress:       "00:11:22:33:44:55",
 				DefaultBmcUsername:  &validUsername,
-				DefaultBmcPassword:  cutil.GetPtr(strings.Repeat("a", 20)),
+				DefaultBmcPassword:  cutil.GetPtr(strings.Repeat("a", 255)),
 				ChassisSerialNumber: validChassisSerial,
 			},
 			expectErr: false,
 		},
 		{
-			desc: "error when BMC password is 21 characters (over limit)",
+			desc: "error when BMC password is 256 characters (over limit)",
 			obj: APIExpectedMachineCreateRequest{
 				BmcMacAddress:       "00:11:22:33:44:55",
 				DefaultBmcUsername:  &validUsername,
-				DefaultBmcPassword:  cutil.GetPtr(strings.Repeat("a", 21)),
+				DefaultBmcPassword:  cutil.GetPtr(strings.Repeat("a", 256)),
 				ChassisSerialNumber: validChassisSerial,
 			},
 			expectErr: true,
@@ -333,10 +408,46 @@ func TestAPIExpectedMachineCreateRequest_Validate(t *testing.T) {
 			},
 			expectErr: false,
 		},
+		{
+			desc: "ok with dpuPolicy ignore",
+			obj: APIExpectedMachineCreateRequest{
+				BmcMacAddress:       "00:11:22:33:44:55",
+				DefaultBmcUsername:  &validUsername,
+				DefaultBmcPassword:  &validPassword,
+				ChassisSerialNumber: validChassisSerial,
+				DpuPolicy:           cutil.GetPtr(cdbm.ExpectedMachineDpuPolicyIgnore),
+			},
+			expectErr: false,
+		},
+		{
+			desc: "error when dpuPolicy is invalid",
+			obj: APIExpectedMachineCreateRequest{
+				BmcMacAddress:       "00:11:22:33:44:55",
+				DefaultBmcUsername:  &validUsername,
+				DefaultBmcPassword:  &validPassword,
+				ChassisSerialNumber: validChassisSerial,
+				DpuPolicy:           cutil.GetPtr(cdbm.ExpectedMachineDpuPolicy("bogus")),
+			},
+			expectErr: true,
+		},
+		{
+			desc: "error when dpuPolicy is empty string",
+			obj: APIExpectedMachineCreateRequest{
+				BmcMacAddress:       "00:11:22:33:44:55",
+				DefaultBmcUsername:  &validUsername,
+				DefaultBmcPassword:  &validPassword,
+				ChassisSerialNumber: validChassisSerial,
+				DpuPolicy:           cutil.GetPtr(cdbm.ExpectedMachineDpuPolicy("")),
+			},
+			expectErr: true,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.desc, func(t *testing.T) {
 			err := tc.obj.Validate()
+			if tc.expectedError != "" {
+				assert.EqualError(t, err, tc.expectedError)
+			}
 			assert.Equal(t, tc.expectErr, err != nil)
 			if err != nil {
 				fmt.Println(err.Error())
@@ -369,6 +480,10 @@ func TestAPIExpectedMachineInterface_Validate(t *testing.T) {
 		{name: "empty segment", value: APIExpectedMachineInterface{MacAddress: cutil.GetPtr("02:00:00:00:00:09"), NetworkSegmentType: cutil.GetPtr(cdbm.ExpectedInterfaceNetworkSegmentType(""))}, wantErr: "networkSegmentType"},
 		{name: "unknown allocation", value: APIExpectedMachineInterface{MacAddress: cutil.GetPtr("02:00:00:00:00:09"), IPAllocation: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocation("invalid"))}, wantErr: "ipAllocation"},
 		{name: "Fixed requires address", value: APIExpectedMachineInterface{MacAddress: cutil.GetPtr("02:00:00:00:00:09"), IPAllocation: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationFixed)}, wantErr: "fixedIp"},
+		// Preserved learns its address through DHCP; an address supplied here
+		// would instead require Fixed allocation.
+		{name: "Preserved accepts omitted fixedIp", value: APIExpectedMachineInterface{MacAddress: cutil.GetPtr("02:00:00:00:00:09"), IPAllocation: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationPreserved)}},
+		{name: "Preserved forbids address", value: APIExpectedMachineInterface{MacAddress: cutil.GetPtr("02:00:00:00:00:09"), IPAllocation: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationPreserved), FixedIP: cutil.GetPtr("192.0.2.9")}, wantErr: "fixedIp"},
 		{name: "Dynamic forbids address", value: APIExpectedMachineInterface{MacAddress: cutil.GetPtr("02:00:00:00:00:09"), IPAllocation: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationDynamic), FixedIP: cutil.GetPtr("192.0.2.9")}, wantErr: "fixedIp"},
 		{name: "DPU forbids primary", value: APIExpectedMachineInterface{MacAddress: cutil.GetPtr("02:00:00:00:00:09"), Role: cutil.GetPtr(cdbm.ExpectedInterfaceRoleDpuOs), Primary: cutil.GetPtr(false)}, wantErr: "primary"},
 		{name: "HostBmc forbids primary true", value: APIExpectedMachineInterface{MacAddress: cutil.GetPtr("02:00:00:00:00:09"), Role: cutil.GetPtr(cdbm.ExpectedInterfaceRoleHostBmc), Primary: cutil.GetPtr(true)}, wantErr: "primary"},
@@ -544,6 +659,11 @@ func TestAPIExpectedMachineInterface_ToDBModel(t *testing.T) {
 			IpAllocation:       corev1.ExpectedInterfaceIpAllocation_EXPECTED_INTERFACE_IP_ALLOCATION_FIXED.Enum(),
 		}},
 		{name: "legacy declaration without new fields", input: &corev1.ExpectedHostNic{MacAddress: cutil.GetPtr("02:00:00:00:00:09")}},
+		{name: "DPU loopback reservation", input: &corev1.ExpectedHostNic{
+			MacAddress: cutil.GetPtr("02:00:00:00:00:09"), FixedIp: cutil.GetPtr("198.51.100.9"),
+			Role:         corev1.ExpectedInterfaceRole_EXPECTED_INTERFACE_ROLE_DPU_LOOPBACK.Enum(),
+			IpAllocation: corev1.ExpectedInterfaceIpAllocation_EXPECTED_INTERFACE_IP_ALLOCATION_FIXED.Enum(),
+		}},
 		{name: "Astra names without a MAC", input: &corev1.ExpectedHostNic{
 			PhysicalIfname: cutil.GetPtr("C1-1-L1"), LogicalIfname: cutil.GetPtr("eth_r0_p0"),
 			NicType: cutil.GetPtr("CX9"), FixedIp: cutil.GetPtr("192.0.2.11"),
@@ -586,6 +706,81 @@ func TestAPIExpectedMachineInterface_ToDBModel(t *testing.T) {
 	}
 }
 
+func TestAPIExpectedMachineInterfaces_ToDBModelPreservingLoopbacks(t *testing.T) {
+	physical := cdbm.ExpectedMachineInterface{
+		MacAddress: cutil.GetPtr("02:AA:00:00:00:09"), FixedIP: cutil.GetPtr("192.0.2.9"), Role: cutil.GetPtr(cdbm.ExpectedInterfaceRoleDpuOs),
+	}
+	ipv4 := cdbm.ExpectedMachineInterface{
+		MacAddress: physical.MacAddress, FixedIP: cutil.GetPtr("198.51.100.9"), Role: cutil.GetPtr(cdbm.ExpectedInterfaceRoleDpuLoopback),
+		IPAllocation: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationFixed),
+	}
+	ipv6 := ipv4
+	ipv6.FixedIP = cutil.GetPtr("2001:db8::9")
+	stored := []cdbm.ExpectedMachineInterface{physical, ipv4, ipv6}
+	legacy := APIExpectedMachineInterface{
+		Identifier: macIdentifier("02-aa-00-00-00-09"), FixedIP: cutil.GetPtr("2001:db8:0:0:0:0:0:9"), Primary: cutil.GetPtr(false),
+	}
+	restored := ipv6
+	restored.FixedIP = legacy.FixedIP
+	changedAddress := APIExpectedMachineInterface{MacAddress: physical.MacAddress, FixedIP: cutil.GetPtr("198.51.100.10")}
+	explicitPhysical := physical
+	explicitPhysical.FixedIP = ipv4.FixedIP
+	tests := []struct {
+		name       string
+		interfaces APIExpectedMachineInterfaces
+		replace    bool
+		want       []cdbm.ExpectedMachineInterface
+	}{
+		{name: "omitted list preserves every interface"},
+		{
+			name: "empty physical list retains both loopback families", interfaces: APIExpectedMachineInterfaces{},
+			want: []cdbm.ExpectedMachineInterface{ipv4, ipv6},
+		},
+		{
+			name:       "physical entry sharing the MAC retains loopbacks",
+			interfaces: APIExpectedMachineInterfaces{NewAPIExpectedMachineInterface(physical)},
+			want:       stored,
+		},
+		{
+			name: "explicit clear removes loopbacks", interfaces: APIExpectedMachineInterfaces{}, replace: true,
+			want: []cdbm.ExpectedMachineInterface{},
+		},
+		{
+			name: "explicit clear keeps supplied physical interfaces", replace: true,
+			interfaces: APIExpectedMachineInterfaces{NewAPIExpectedMachineInterface(physical)},
+			want:       []cdbm.ExpectedMachineInterface{physical},
+		},
+		{
+			name:       "supplied loopback replaces the entire loopback subset",
+			interfaces: APIExpectedMachineInterfaces{NewAPIExpectedMachineInterface(physical), NewAPIExpectedMachineInterface(ipv6)},
+			want:       []cdbm.ExpectedMachineInterface{physical, ipv6},
+		},
+		{
+			name:       "omitted role recognizes an unchanged address before the shared physical MAC",
+			interfaces: APIExpectedMachineInterfaces{legacy},
+			want:       []cdbm.ExpectedMachineInterface{restored},
+		},
+		{
+			name:       "changed address without a role does not claim loopback replacement",
+			interfaces: APIExpectedMachineInterfaces{changedAddress},
+			want:       []cdbm.ExpectedMachineInterface{changedAddress.ToDBModel(), ipv4, ipv6},
+		},
+		{
+			name:       "explicit physical role is never inherited as a loopback",
+			interfaces: APIExpectedMachineInterfaces{NewAPIExpectedMachineInterface(explicitPhysical)},
+			want:       []cdbm.ExpectedMachineInterface{explicitPhysical, ipv4, ipv6},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			require.NoError(t, test.interfaces.Validate())
+			assert.Equal(t, test.want, test.interfaces.ToDBModelPreservingLoopbacks(stored, test.replace))
+		})
+	}
+	assert.Nil(t, legacy.Role, "cache conversion must not change the original request forwarded to Core")
+	assert.Equal(t, cutil.GetPtr(false), legacy.Primary)
+}
+
 func TestAPIExpectedMachineUpdateRequest_InterfacesJSONSemantics(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -595,8 +790,8 @@ func TestAPIExpectedMachineUpdateRequest_InterfacesJSONSemantics(t *testing.T) {
 	}{
 		{name: "omitted preserves", body: `{}`, wantNil: true},
 		{name: "null preserves", body: `{"interfaces":null}`, wantNil: true},
-		{name: "empty clears", body: `{"interfaces":[]}`},
-		{name: "populated replaces", body: `{"interfaces":[{"macAddress":"02:00:00:00:00:09","nicType":"CX9","fixedIp":"192.0.2.9"}]}`, wantLength: 1},
+		{name: "empty clears physical interfaces", body: `{"interfaces":[]}`},
+		{name: "populated replaces physical interfaces", body: `{"interfaces":[{"macAddress":"02:00:00:00:00:09","nicType":"CX9","fixedIp":"192.0.2.9"}]}`, wantLength: 1},
 	}
 
 	for _, test := range tests {
@@ -613,8 +808,12 @@ func TestNewAPIExpectedMachine(t *testing.T) {
 	tests := []struct {
 		desc                 string
 		isDpfEnabled         *bool
+		retainBmcCredentials *bool
+		dpuPolicy            *cdbm.ExpectedMachineDpuPolicy
 		hostLifecycleProfile cdbm.HostLifecycleProfile
 		wantDpfJSON          string
+		wantRetainJSON       string
+		wantDpuPolicyJSON    string
 		wantProfile          *APIHostLifecycleProfile
 		labels               cdbm.Labels
 		dpuSerials           []string
@@ -670,6 +869,24 @@ func TestNewAPIExpectedMachine(t *testing.T) {
 			wantDpfJSON:  "true",
 		},
 		{
+			desc:              "unset DPU policy is returned as Inherit",
+			wantDpuPolicyJSON: `"Inherit"`,
+		},
+		{
+			desc:              "stored DPU policy is returned",
+			dpuPolicy:         cutil.GetPtr(cdbm.ExpectedMachineDpuPolicyIgnore),
+			wantDpuPolicyJSON: `"Ignore"`,
+		},
+		{
+			desc:           "unset BMC credential retention is returned as false",
+			wantRetainJSON: "false",
+		},
+		{
+			desc:                 "stored BMC credential retention true is returned",
+			retainBmcCredentials: cutil.GetPtr(true),
+			wantRetainJSON:       "true",
+		},
+		{
 			desc:                 "disableLockdown true round-trips",
 			hostLifecycleProfile: cdbm.HostLifecycleProfile{DisableLockdown: cutil.GetPtr(true)},
 			wantProfile:          &APIHostLifecycleProfile{DisableLockdown: cutil.GetPtr(true)},
@@ -678,6 +895,22 @@ func TestNewAPIExpectedMachine(t *testing.T) {
 			desc:                 "disableLockdown false round-trips",
 			hostLifecycleProfile: cdbm.HostLifecycleProfile{DisableLockdown: cutil.GetPtr(false)},
 			wantProfile:          &APIHostLifecycleProfile{DisableLockdown: cutil.GetPtr(false)},
+		},
+		{
+			desc:                 "retainHbnConfigOnBoot alone round-trips",
+			hostLifecycleProfile: cdbm.HostLifecycleProfile{RetainHBNConfigOnBoot: cutil.GetPtr(true)},
+			wantProfile:          &APIHostLifecycleProfile{RetainHBNConfigOnBoot: cutil.GetPtr(true)},
+		},
+		{
+			desc: "both profile fields round-trip together",
+			hostLifecycleProfile: cdbm.HostLifecycleProfile{
+				DisableLockdown:       cutil.GetPtr(true),
+				RetainHBNConfigOnBoot: cutil.GetPtr(false),
+			},
+			wantProfile: &APIHostLifecycleProfile{
+				DisableLockdown:       cutil.GetPtr(true),
+				RetainHBNConfigOnBoot: cutil.GetPtr(false),
+			},
 		},
 	}
 
@@ -689,6 +922,8 @@ func TestNewAPIExpectedMachine(t *testing.T) {
 				FallbackDpuSerialNumbers: tc.dpuSerials,
 				Labels:                   tc.labels,
 				IsDpfEnabled:             tc.isDpfEnabled,
+				RetainBmcCredentials:     tc.retainBmcCredentials,
+				DpuPolicy:                tc.dpuPolicy,
 				HostLifecycleProfile:     tc.hostLifecycleProfile,
 				Interfaces:               tc.interfaces,
 				Created:                  cdb.GetCurTime(),
@@ -716,8 +951,14 @@ func TestNewAPIExpectedMachine(t *testing.T) {
 			if tc.wantDpfJSON != "" {
 				assert.Equal(t, tc.wantDpfJSON, string(fields["isDpfEnabled"]))
 			}
+			if tc.wantRetainJSON != "" {
+				assert.Equal(t, tc.wantRetainJSON, string(fields["retainBmcCredentials"]))
+			}
 			if tc.wantInterfacesJSON != "" {
 				assert.JSONEq(t, tc.wantInterfacesJSON, string(fields["interfaces"]))
+			}
+			if tc.wantDpuPolicyJSON != "" {
+				assert.Equal(t, tc.wantDpuPolicyJSON, string(fields["dpuPolicy"]))
 			}
 		})
 	}
@@ -735,9 +976,18 @@ func TestAPIHostLifecycleProfile_Conversions(t *testing.T) {
 		}
 	})
 
+	t.Run("ToDBModel maps retainHbnConfigOnBoot", func(t *testing.T) {
+		dbTrue := (&APIHostLifecycleProfile{RetainHBNConfigOnBoot: cutil.GetPtr(true)}).ToDBModel()
+		if assert.NotNil(t, dbTrue.RetainHBNConfigOnBoot) {
+			assert.Equal(t, true, *dbTrue.RetainHBNConfigOnBoot)
+		}
+		assert.Nil(t, dbTrue.DisableLockdown)
+	})
+
 	t.Run("ToDBModel on nil receiver yields zero value", func(t *testing.T) {
 		var p *APIHostLifecycleProfile
 		assert.Nil(t, p.ToDBModel().DisableLockdown)
+		assert.Nil(t, p.ToDBModel().RetainHBNConfigOnBoot)
 	})
 
 	t.Run("ToDBModelPtr preserves nil-vs-set distinction", func(t *testing.T) {
@@ -749,6 +999,13 @@ func TestAPIHostLifecycleProfile_Conversions(t *testing.T) {
 		if assert.NotNil(t, ptr) {
 			assert.Equal(t, true, *ptr.DisableLockdown)
 		}
+
+		// retainHbnConfigOnBoot alone is a meaningful write, so it must survive the
+		// nil-vs-set collapse that ToDBModelPtr performs.
+		cpOnly := (&APIHostLifecycleProfile{RetainHBNConfigOnBoot: cutil.GetPtr(true)}).ToDBModelPtr()
+		if assert.NotNil(t, cpOnly) {
+			assert.Equal(t, true, *cpOnly.RetainHBNConfigOnBoot)
+		}
 	})
 
 	t.Run("NewAPIHostLifecycleProfile omits unset profile", func(t *testing.T) {
@@ -757,6 +1014,12 @@ func TestAPIHostLifecycleProfile_Conversions(t *testing.T) {
 		got := NewAPIHostLifecycleProfile(cdbm.HostLifecycleProfile{DisableLockdown: cutil.GetPtr(false)})
 		if assert.NotNil(t, got) {
 			assert.Equal(t, false, *got.DisableLockdown)
+		}
+
+		cpOnly := NewAPIHostLifecycleProfile(cdbm.HostLifecycleProfile{RetainHBNConfigOnBoot: cutil.GetPtr(true)})
+		if assert.NotNil(t, cpOnly) {
+			assert.Nil(t, cpOnly.DisableLockdown)
+			assert.Equal(t, true, *cpOnly.RetainHBNConfigOnBoot)
 		}
 	})
 }
@@ -771,12 +1034,34 @@ func TestAPIExpectedMachine_HostLifecycleProfile_JSONRoundTrip(t *testing.T) {
 
 		raw, err := json.Marshal(orig)
 		assert.NoError(t, err)
-		assert.Contains(t, string(raw), `"hostLifecycleProfile":{"disableLockdown":true}`)
+		// Profile fields carry no omitempty, so an unset sibling is rendered as
+		// null rather than dropped. See the REST empty-value contract.
+		assert.Contains(t, string(raw), `"hostLifecycleProfile":{"disableLockdown":true,"retainHbnConfigOnBoot":null}`)
 
 		var round APIExpectedMachine
 		assert.NoError(t, json.Unmarshal(raw, &round))
 		if assert.NotNil(t, round.HostLifecycleProfile) {
 			assert.Equal(t, true, *round.HostLifecycleProfile.DisableLockdown)
+			assert.Nil(t, round.HostLifecycleProfile.RetainHBNConfigOnBoot)
+		}
+	})
+
+	t.Run("retainHbnConfigOnBoot true survives marshal/unmarshal", func(t *testing.T) {
+		orig := &APIExpectedMachine{
+			BmcMacAddress:        "00:11:22:33:44:55",
+			ChassisSerialNumber:  "CHASSIS123",
+			HostLifecycleProfile: &APIHostLifecycleProfile{RetainHBNConfigOnBoot: cutil.GetPtr(true)},
+		}
+
+		raw, err := json.Marshal(orig)
+		assert.NoError(t, err)
+		assert.Contains(t, string(raw), `"hostLifecycleProfile":{"disableLockdown":null,"retainHbnConfigOnBoot":true}`)
+
+		var round APIExpectedMachine
+		assert.NoError(t, json.Unmarshal(raw, &round))
+		if assert.NotNil(t, round.HostLifecycleProfile) {
+			assert.Nil(t, round.HostLifecycleProfile.DisableLockdown)
+			assert.Equal(t, true, *round.HostLifecycleProfile.RetainHBNConfigOnBoot)
 		}
 	})
 
@@ -845,10 +1130,68 @@ func TestAPIExpectedMachineUpdateRequest_Validate(t *testing.T) {
 	validPassword := "password123"
 
 	tests := []struct {
-		desc      string
-		obj       APIExpectedMachineUpdateRequest
-		expectErr bool
+		desc          string
+		obj           APIExpectedMachineUpdateRequest
+		expectErr     bool
+		expectedError string
 	}{
+		{
+			desc: "DefaultBmcUsername with 255 multibyte characters",
+			obj: APIExpectedMachineUpdateRequest{
+				DefaultBmcUsername: cutil.GetPtr(strings.Repeat("é", 255)),
+			},
+		},
+		{
+			desc: "DefaultBmcUsername with 256 multibyte characters",
+			obj: APIExpectedMachineUpdateRequest{
+				DefaultBmcUsername: cutil.GetPtr(strings.Repeat("é", 256)),
+			},
+			expectErr:     true,
+			expectedError: "defaultBmcUsername: BMC Username must be 1-255 characters.",
+		},
+		{
+			desc: "DefaultBmcPassword with 255 multibyte characters",
+			obj: APIExpectedMachineUpdateRequest{
+				DefaultBmcPassword: cutil.GetPtr(strings.Repeat("é", 255)),
+			},
+		},
+		{
+			desc: "DefaultBmcPassword with 256 multibyte characters",
+			obj: APIExpectedMachineUpdateRequest{
+				DefaultBmcPassword: cutil.GetPtr(strings.Repeat("é", 256)),
+			},
+			expectErr:     true,
+			expectedError: "defaultBmcPassword: BMC Password must be 1-255 characters.",
+		},
+		{
+			desc: "ChassisSerialNumber with 32 multibyte characters",
+			obj: APIExpectedMachineUpdateRequest{
+				ChassisSerialNumber: cutil.GetPtr(strings.Repeat("é", 32)),
+			},
+		},
+		{
+			desc: "ChassisSerialNumber with 33 multibyte characters",
+			obj: APIExpectedMachineUpdateRequest{
+				ChassisSerialNumber: cutil.GetPtr(strings.Repeat("é", 33)),
+			},
+			expectErr:     true,
+			expectedError: "chassisSerialNumber: Chassis Serial Number must be 1-32 characters.",
+		},
+		{
+			desc:      "loopback replacement requires interfaces",
+			obj:       APIExpectedMachineUpdateRequest{ReplaceDpuLoopbacks: cutil.GetPtr(true)},
+			expectErr: true,
+		},
+		{
+			desc: "loopback replacement accepts an empty list",
+			obj: APIExpectedMachineUpdateRequest{
+				ReplaceDpuLoopbacks: cutil.GetPtr(true), Interfaces: APIExpectedMachineInterfaces{},
+			},
+		},
+		{
+			desc: "false loopback replacement allows omitted interfaces",
+			obj:  APIExpectedMachineUpdateRequest{ReplaceDpuLoopbacks: cutil.GetPtr(false)},
+		},
 		{
 			desc: "ok when all fields are provided",
 			obj: APIExpectedMachineUpdateRequest{
@@ -1005,44 +1348,44 @@ func TestAPIExpectedMachineUpdateRequest_Validate(t *testing.T) {
 			},
 			expectErr: false,
 		},
-		// Boundary tests for BMC username (max 16 characters)
+		// Boundary tests for BMC username (max 255 characters)
 		{
-			desc: "ok when BMC username is exactly 16 characters",
+			desc: "ok when BMC username is exactly 255 characters",
 			obj: APIExpectedMachineUpdateRequest{
 				ChassisSerialNumber: &validChassisSerial,
-				DefaultBmcUsername:  cutil.GetPtr(strings.Repeat("a", 16)),
+				DefaultBmcUsername:  cutil.GetPtr(strings.Repeat("a", 255)),
 				DefaultBmcPassword:  &validPassword,
 				Labels:              map[string]string{"env": "test"},
 			},
 			expectErr: false,
 		},
 		{
-			desc: "error when BMC username is 17 characters (over limit)",
+			desc: "error when BMC username is 256 characters (over limit)",
 			obj: APIExpectedMachineUpdateRequest{
 				ChassisSerialNumber: &validChassisSerial,
-				DefaultBmcUsername:  cutil.GetPtr(strings.Repeat("a", 17)),
+				DefaultBmcUsername:  cutil.GetPtr(strings.Repeat("a", 256)),
 				DefaultBmcPassword:  &validPassword,
 				Labels:              map[string]string{"env": "test"},
 			},
 			expectErr: true,
 		},
-		// Boundary tests for BMC password (max 20 characters)
+		// Boundary tests for BMC password (max 255 characters)
 		{
-			desc: "ok when BMC password is exactly 20 characters",
+			desc: "ok when BMC password is exactly 255 characters",
 			obj: APIExpectedMachineUpdateRequest{
 				ChassisSerialNumber: &validChassisSerial,
 				DefaultBmcUsername:  &validUsername,
-				DefaultBmcPassword:  cutil.GetPtr(strings.Repeat("a", 20)),
+				DefaultBmcPassword:  cutil.GetPtr(strings.Repeat("a", 255)),
 				Labels:              map[string]string{"env": "test"},
 			},
 			expectErr: false,
 		},
 		{
-			desc: "error when BMC password is 21 characters (over limit)",
+			desc: "error when BMC password is 256 characters (over limit)",
 			obj: APIExpectedMachineUpdateRequest{
 				ChassisSerialNumber: &validChassisSerial,
 				DefaultBmcUsername:  &validUsername,
-				DefaultBmcPassword:  cutil.GetPtr(strings.Repeat("a", 21)),
+				DefaultBmcPassword:  cutil.GetPtr(strings.Repeat("a", 256)),
 				Labels:              map[string]string{"env": "test"},
 			},
 			expectErr: true,
@@ -1142,11 +1485,36 @@ func TestAPIExpectedMachineUpdateRequest_Validate(t *testing.T) {
 			},
 			expectErr: false,
 		},
+		{
+			desc:      "ok with dpuPolicy Nic",
+			obj:       APIExpectedMachineUpdateRequest{DpuPolicy: cutil.GetPtr(cdbm.ExpectedMachineDpuPolicyNic)},
+			expectErr: false,
+		},
+		{
+			desc:      "ok with dpuPolicy Inherit to reset it",
+			obj:       APIExpectedMachineUpdateRequest{DpuPolicy: cutil.GetPtr(cdbm.ExpectedMachineDpuPolicyInherit)},
+			expectErr: false,
+		},
+		{
+			desc:          "error when dpuPolicy is empty",
+			obj:           APIExpectedMachineUpdateRequest{DpuPolicy: cutil.GetPtr(cdbm.ExpectedMachineDpuPolicy(""))},
+			expectErr:     true,
+			expectedError: "dpuPolicy: must be Inherit, Nic, or Ignore.",
+		},
+		{
+			desc:          "error when dpuPolicy is invalid",
+			obj:           APIExpectedMachineUpdateRequest{DpuPolicy: cutil.GetPtr(cdbm.ExpectedMachineDpuPolicy("Manage"))},
+			expectErr:     true,
+			expectedError: "dpuPolicy: must be Inherit, Nic, or Ignore.",
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.desc, func(t *testing.T) {
 			err := tc.obj.Validate()
+			if tc.expectedError != "" {
+				assert.EqualError(t, err, tc.expectedError)
+			}
 			assert.Equal(t, tc.expectErr, err != nil)
 			if err != nil {
 				fmt.Println(err.Error())
@@ -1303,16 +1671,17 @@ func TestNewAPIExpectedMachineWithSkuAndSite(t *testing.T) {
 		assert.Nil(t, apiEM.SkuID)
 	})
 
-	t.Run("maps Site when provided", func(t *testing.T) {
+	t.Run("maps Site summary without registration credentials", func(t *testing.T) {
 		site := &cdbm.Site{
-			ID:                       siteID,
-			Name:                     "Test Site",
-			Org:                      "test-org",
-			InfrastructureProviderID: uuid.New(),
-			IsSerialConsoleEnabled:   false,
-			Status:                   "active",
-			Created:                  time.Now(),
-			Updated:                  time.Now(),
+			ID:                          siteID,
+			Name:                        "Test Site",
+			InfrastructureProviderID:    uuid.New(),
+			IsSerialConsoleEnabled:      false,
+			Status:                      cdbm.SiteStatusRegistered,
+			RegistrationToken:           cutil.GetPtr("test-registration-token"),
+			RegistrationTokenExpiration: cutil.GetPtr(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)),
+			Created:                     time.Now(),
+			Updated:                     time.Now(),
 		}
 
 		dbEM := &cdbm.ExpectedMachine{
@@ -1328,11 +1697,20 @@ func TestNewAPIExpectedMachineWithSkuAndSite(t *testing.T) {
 		}
 
 		apiEM := NewAPIExpectedMachine(dbEM)
-		assert.NotNil(t, apiEM)
-		assert.NotNil(t, apiEM.Site)
+		require.NotNil(t, apiEM.Site)
 		assert.Equal(t, siteID.String(), apiEM.Site.ID)
 		assert.Equal(t, "Test Site", apiEM.Site.Name)
-		assert.Equal(t, "test-org", apiEM.Site.Org)
+		assert.Equal(t, site.InfrastructureProviderID.String(), apiEM.Site.InfrastructureProviderID)
+
+		raw, err := json.Marshal(apiEM)
+		require.NoError(t, err)
+		var response struct {
+			Site map[string]json.RawMessage `json:"site"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &response))
+		require.Contains(t, response.Site, "id")
+		assert.NotContains(t, response.Site, "registrationToken")
+		assert.NotContains(t, response.Site, "registrationTokenExpiration")
 	})
 
 	t.Run("handles nil Site gracefully", func(t *testing.T) {
@@ -1673,37 +2051,81 @@ func TestNewAPIExpectedMachineWithSkuComponents(t *testing.T) {
 
 func TestAPIExpectedMachineUpdateRequest_ToProto(t *testing.T) {
 	tests := []struct {
-		name      string
-		body      string
-		wantPaths []string
+		name                 string
+		body                 string
+		wantPaths            []string
+		wantReplaceLoopbacks bool
+		wantDpuMode          *corev1.DpuMode
+		wantHostNics         []*corev1.ExpectedHostNic
 	}{
 		{name: "omitted fields preserve Core state", body: `{}`},
-		{name: "null fields preserve Core state", body: `{"defaultBmcUsername":null,"defaultBmcPassword":null,"labels":null,"slotId":null,"bmcIpAddress":null}`},
-		{name: "explicit zero and empty values remain selected", body: `{"slotId":0,"labels":{},"fallbackDPUSerialNumbers":[],"isDpfEnabled":false,"hostLifecycleProfile":{"disableLockdown":false},"bmcIpAddress":""}`, wantPaths: []string{"bmc_ip_address", "metadata.labels", "fallback_dpu_serial_numbers", "is_dpf_enabled", "host_lifecycle_profile.disable_lockdown"}},
+		{name: "null fields preserve Core state", body: `{"defaultBmcUsername":null,"defaultBmcPassword":null,"labels":null,"slotId":null,"bmcIpAddress":null,"retainBmcCredentials":null,"interfaces":null}`},
+		{name: "explicit zero and empty values remain selected", body: `{"slotId":0,"labels":{},"fallbackDPUSerialNumbers":[],"isDpfEnabled":false,"retainBmcCredentials":false,"hostLifecycleProfile":{"disableLockdown":false},"bmcIpAddress":""}`, wantPaths: []string{"bmc_ip_address", "metadata.labels", "fallback_dpu_serial_numbers", "is_dpf_enabled", "bmc_retain_credentials", "host_lifecycle_profile.disable_lockdown"}},
 		{name: "BMC address selects automatic allocation", body: `{"bmcIpAddress":"192.0.2.31"}`, wantPaths: []string{"bmc_ip_address", "bmc_ip_allocation"}},
+		{
+			// Both forms must reach Core with the scalar override selected.
+			name:      "BMC address overrides a supplied nested policy",
+			body:      `{"bmcIpAddress":"192.0.2.31","interfaces":[{"macAddress":"02:00:00:00:00:10","role":"HostBmc","ipAllocation":"Preserved"}]}`,
+			wantPaths: []string{"bmc_ip_address", "bmc_ip_allocation", "host_nics"},
+			wantHostNics: []*corev1.ExpectedHostNic{{
+				MacAddress:   cutil.GetPtr("02:00:00:00:00:10"),
+				Role:         corev1.ExpectedInterfaceRole_EXPECTED_INTERFACE_ROLE_HOST_BMC.Enum(),
+				IpAllocation: corev1.ExpectedInterfaceIpAllocation_EXPECTED_INTERFACE_IP_ALLOCATION_PRESERVED.Enum(),
+			}},
+		},
 		{name: "slot ID alone selects derived labels", body: `{"slotId":0}`, wantPaths: []string{"metadata.labels"}},
 		{name: "BMC username leaves the password unselected", body: `{"defaultBmcUsername":"admin","defaultBmcPassword":null}`, wantPaths: []string{"bmc_username"}},
 		{name: "BMC password leaves the username unselected", body: `{"defaultBmcPassword":"secret"}`, wantPaths: []string{"bmc_password"}},
 		{name: "BMC pair is selected together", body: `{"defaultBmcUsername":"admin","defaultBmcPassword":"secret"}`, wantPaths: []string{"bmc_username", "bmc_password"}},
 		{name: "empty lifecycle profile preserves policy", body: `{"hostLifecycleProfile":{}}`},
+		{name: "control plane designation is selected", body: `{"hostLifecycleProfile":{"retainHbnConfigOnBoot":true}}`, wantPaths: []string{"host_lifecycle_profile.retain_hbn_config_on_boot"}},
+		{name: "explicit false control plane remains selected", body: `{"hostLifecycleProfile":{"retainHbnConfigOnBoot":false}}`, wantPaths: []string{"host_lifecycle_profile.retain_hbn_config_on_boot"}},
+		{name: "both lifecycle flags are selected together", body: `{"hostLifecycleProfile":{"disableLockdown":true,"retainHbnConfigOnBoot":true}}`, wantPaths: []string{"host_lifecycle_profile.disable_lockdown", "host_lifecycle_profile.retain_hbn_config_on_boot"}},
 		{name: "interfaces replace Core host NICs", body: `{"interfaces":[{"macAddress":"02:00:00:00:00:09","nicType":"CX9","fixedIp":"192.0.2.9"}]}`, wantPaths: []string{"host_nics"}},
 		{name: "empty interfaces clear Core host NICs", body: `{"interfaces":[]}`, wantPaths: []string{"host_nics"}},
+		{name: "explicit intent clears loopbacks", body: `{"interfaces":[],"replaceDpuLoopbacks":true}`, wantPaths: []string{"host_nics"}, wantReplaceLoopbacks: true},
+		{name: "false intent preserves loopbacks", body: `{"interfaces":[],"replaceDpuLoopbacks":false}`, wantPaths: []string{"host_nics"}},
+		{name: "null intent preserves loopbacks", body: `{"interfaces":[],"replaceDpuLoopbacks":null}`, wantPaths: []string{"host_nics"}},
+		{name: "supplied loopbacks retain their own replacement signal", body: `{"interfaces":[{"macAddress":"02:00:00:00:00:09","role":"DpuLoopback","fixedIp":"198.51.100.9"}],"replaceDpuLoopbacks":false}`, wantPaths: []string{"host_nics"}},
 		{name: "server name selects server_name path", body: `{"serverName":"server-1"}`, wantPaths: []string{"server_name"}},
 		{name: "empty server name clears Core state", body: `{"serverName":""}`, wantPaths: []string{"server_name"}},
 		{name: "null server name preserves Core state", body: `{"serverName":null}`},
+		{name: "null dpu policy preserves Core state", body: `{"dpuPolicy":null}`, wantDpuMode: corev1.DpuMode_NIC_MODE.Enum()},
+		{name: "explicit dpu policy overrides the stored one", body: `{"dpuPolicy":"Ignore"}`, wantPaths: []string{"dpu_mode"}, wantDpuMode: corev1.DpuMode_NO_DPU.Enum()},
+		{name: "Inherit dpu policy resets Core to the site policy", body: `{"dpuPolicy":"Inherit"}`, wantPaths: []string{"dpu_mode"}, wantDpuMode: corev1.DpuMode_DPU_MODE.Enum()},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			var request APIExpectedMachineUpdateRequest
 			require.NoError(t, json.Unmarshal([]byte(test.body), &request))
 			require.NoError(t, request.Validate())
-			patch := request.ToProto(&cdbm.ExpectedMachine{SlotID: cutil.GetPtr(int32(0)), IsDpfEnabled: cutil.GetPtr(false), ServerName: cutil.GetPtr("server-1"), HostLifecycleProfile: cdbm.HostLifecycleProfile{DisableLockdown: cutil.GetPtr(false)}})
+			// The stored retention value differs from the explicit false request
+			// so the patch must carry the request value, not the row's.
+			patch := request.ToProto(&cdbm.ExpectedMachine{
+				SlotID: cutil.GetPtr(int32(0)), IsDpfEnabled: cutil.GetPtr(false), RetainBmcCredentials: cutil.GetPtr(true), ServerName: cutil.GetPtr("server-1"),
+				DpuPolicy:            cutil.GetPtr(cdbm.ExpectedMachineDpuPolicyNic),
+				HostLifecycleProfile: cdbm.HostLifecycleProfile{DisableLockdown: cutil.GetPtr(false)},
+				Interfaces: []cdbm.ExpectedMachineInterface{{
+					MacAddress: cutil.GetPtr("02:00:00:00:00:09"), FixedIP: cutil.GetPtr("198.51.100.9"), Role: cutil.GetPtr(cdbm.ExpectedInterfaceRoleDpuLoopback),
+				}},
+			})
 			encoded, err := protojson.Marshal(patch)
 			require.NoError(t, err)
 			var decoded corev1.PatchExpectedMachineRequest
 			require.NoError(t, protojson.Unmarshal(encoded, &decoded))
 			require.NotNil(t, decoded.UpdateMask)
 			assert.Equal(t, test.wantPaths, decoded.GetUpdateMask().GetPaths())
+			assert.Equal(t, test.wantReplaceLoopbacks, decoded.GetExpectedMachine().GetReplaceDpuLoopbacks())
+			if test.wantHostNics != nil {
+				require.Len(t, decoded.GetExpectedMachine().GetHostNics(), len(test.wantHostNics))
+				for index, expected := range test.wantHostNics {
+					assert.True(t, proto.Equal(expected, decoded.GetExpectedMachine().GetHostNics()[index]))
+				}
+			}
+			if test.wantDpuMode != nil {
+				require.NotNil(t, decoded.GetExpectedMachine().DpuMode)
+				assert.Equal(t, *test.wantDpuMode, decoded.GetExpectedMachine().GetDpuMode())
+			}
 			if request.SlotID != nil {
 				labels := decoded.GetExpectedMachine().GetMetadata().GetLabels()
 				require.Len(t, labels, 1)
@@ -1717,6 +2139,9 @@ func TestAPIExpectedMachineUpdateRequest_ToProto(t *testing.T) {
 				assert.Equal(t, *request.DefaultBmcPassword, decoded.GetExpectedMachine().GetBmcPassword())
 			}
 			assert.Equal(t, request.BmcIpAddress, decoded.GetExpectedMachine().BmcIpAddress)
+			if request.RetainBmcCredentials != nil {
+				assert.Equal(t, request.RetainBmcCredentials, decoded.GetExpectedMachine().BmcRetainCredentials)
+			}
 			if request.BmcIpAddress != nil && *request.BmcIpAddress != "" {
 				assert.Equal(t, corev1.BmcIpAllocationType_BMC_IP_ALLOCATION_TYPE_AUTO, decoded.GetExpectedMachine().GetBmcIpAllocation())
 			}
@@ -1725,10 +2150,8 @@ func TestAPIExpectedMachineUpdateRequest_ToProto(t *testing.T) {
 			}
 			if request.Interfaces != nil {
 				require.Len(t, decoded.GetExpectedMachine().GetHostNics(), len(request.Interfaces))
-				if len(request.Interfaces) > 0 {
-					assert.Equal(t, "02:00:00:00:00:09", decoded.GetExpectedMachine().GetHostNics()[0].GetMacAddress())
-					assert.Equal(t, "CX9", decoded.GetExpectedMachine().GetHostNics()[0].GetNicType())
-					assert.Equal(t, "192.0.2.9", decoded.GetExpectedMachine().GetHostNics()[0].GetFixedIp())
+				for index, incoming := range request.Interfaces {
+					assert.True(t, proto.Equal(incoming.ToDBModel().ToProto(), decoded.GetExpectedMachine().GetHostNics()[index]), "Core must receive original incoming intent, without cache-preserved loopbacks")
 				}
 			}
 		})

@@ -24,16 +24,22 @@ use std::time::Duration;
 
 use carbide_firmware::test_support::script_setup;
 use carbide_preingestion_manager::PreingestionManager;
-use carbide_redfish::libredfish::test_support::{RedfishSim, RedfishSimAction};
+use carbide_redfish::libredfish::test_support::{RedfishSim, RedfishSimAction, RedfishSimActions};
 use carbide_test_harness::prelude::*;
 use carbide_test_harness::test_support::default_config;
+use db::TransactionVending as _;
 use libredfish::{PowerState, SystemPowerControl};
 use model::DpuModel;
 use model::firmware::{
-    FirmwareComponentType, FirmwareEntry, FirmwareFileArtifact, HostFirmwareConfig,
+    Firmware, FirmwareComponentType, FirmwareEntry, FirmwareFileArtifact, FirmwareVersionFormat,
+    HostFirmwareConfig,
 };
-use model::site_explorer::{InitialResetPhase, PowerDrainState, PreingestionState};
+use model::site_explorer::{
+    ComputerSystem, EndpointExplorationReport, EndpointType, InitialResetPhase, Inventory,
+    PowerDrainState, PreingestionState, Service,
+};
 use rpc::forge::DhcpDiscovery;
+use tokio::io::AsyncWriteExt;
 
 use crate::common;
 
@@ -59,6 +65,7 @@ async fn test_preingestion_defers_once_on_an_incomplete_report(
         None,
         env.api().work_lock_manager_handle(),
         config.ntp_servers.clone(),
+        env.api().instrumentation().clone(),
     );
 
     let response = env
@@ -136,7 +143,7 @@ async fn test_preingestion_defers_once_on_an_incomplete_report(
 
     for case in cases {
         // The helper only builds complete reports: store the incomplete one via try_update.
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         db::explored_endpoints::delete(&mut txn, address).await?;
         common::insert_endpoint_version(
             &mut txn,
@@ -179,7 +186,7 @@ async fn test_preingestion_defers_once_on_an_incomplete_report(
         mgr.run_single_iteration().await?;
         mgr.run_single_iteration().await?;
 
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let deferred = db::explored_endpoints::find_all_by_ip(address, &mut txn)
             .await?
             .remove(0);
@@ -248,11 +255,11 @@ async fn test_preingestion_defers_once_on_an_incomplete_report(
             None,
             env.api().work_lock_manager_handle(),
             config.ntp_servers.clone(),
+            env.api().instrumentation().clone(),
         );
         restarted.run_single_iteration().await?;
 
-        let mut txn = pool.begin().await?;
-        let after = db::explored_endpoints::find_all_by_ip(address, &mut txn)
+        let after = db::explored_endpoints::find_all_by_ip(address, &pool)
             .await?
             .remove(0);
         if case.expect_upgrade {
@@ -273,7 +280,6 @@ async fn test_preingestion_defers_once_on_an_incomplete_report(
                 case.scenario
             );
         }
-        txn.commit().await?;
     }
     Ok(())
 }
@@ -303,6 +309,7 @@ async fn test_preingestion_does_not_defer_when_autoupdate_is_off(
         None,
         env.api().work_lock_manager_handle(),
         config.ntp_servers.clone(),
+        env.api().instrumentation().clone(),
     );
 
     let response = env
@@ -319,7 +326,7 @@ async fn test_preingestion_does_not_defer_when_autoupdate_is_off(
 
     // A known model whose BMC entry reports no version: the case the check
     // would defer with autoupdate on.
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     common::insert_endpoint_version(&mut txn, addr, "4.9", "1.13.2", false).await?;
     let inserted = db::explored_endpoints::find_all_by_ip(address, &mut txn)
         .await?
@@ -343,8 +350,7 @@ async fn test_preingestion_does_not_defer_when_autoupdate_is_off(
     mgr.run_single_iteration().await?;
     mgr.run_single_iteration().await?;
 
-    let mut txn = pool.begin().await?;
-    let after = db::explored_endpoints::find_all_by_ip(address, &mut txn)
+    let after = db::explored_endpoints::find_all_by_ip(address, &pool)
         .await?
         .remove(0);
     assert_eq!(
@@ -356,7 +362,6 @@ async fn test_preingestion_does_not_defer_when_autoupdate_is_off(
         !after.waiting_for_explorer_refresh,
         "autoupdate off must not ask the explorer for a refresh"
     );
-    txn.commit().await?;
     Ok(())
 }
 
@@ -381,6 +386,7 @@ async fn lenovo_preingestion_releases_firmware_lockdown(
         None,
         env.api().work_lock_manager_handle(),
         config.ntp_servers.clone(),
+        env.api().instrumentation().clone(),
     );
     let response = env
         .api()
@@ -401,7 +407,7 @@ async fn lenovo_preingestion_releases_firmware_lockdown(
         .unwrap();
     bmc.preingest_upgrade_when_below = Some("2.97".to_string());
     bmc.known_firmware = vec![FirmwareEntry::standard("2.97")];
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     common::insert_endpoint_version(&mut txn, &response.address, "2.03", "1.13.2", false).await?;
     let mut endpoint = db::explored_endpoints::find_all_by_ip(address, &mut txn)
         .await?
@@ -429,8 +435,7 @@ async fn lenovo_preingestion_releases_firmware_lockdown(
     let mut uploaded = false;
     for _ in 0..4 {
         manager.run_single_iteration().await?;
-        let mut txn = pool.begin().await?;
-        let endpoints = db::explored_endpoints::find_all_by_ip(address, &mut txn).await?;
+        let endpoints = db::explored_endpoints::find_all_by_ip(address, &pool).await?;
         if matches!(
             endpoints[0].preingestion_state,
             PreingestionState::UpgradeFirmwareWait { .. }
@@ -453,6 +458,18 @@ async fn lenovo_preingestion_releases_firmware_lockdown(
 #[sqlx_test]
 async fn test_preingestion_bmc_upgrade(pool: PgPool) -> Result<(), Box<dyn std::error::Error>> {
     let env = TestHarness::builder(pool.clone()).build().await;
+    let metrics =
+        carbide_instrument::testing::MetricsCapture::for_registry(env.test_meter.registry());
+    let completed_tasks = || {
+        metrics.counter_delta(
+            "carbide_preingestion_firmware_upgrade_tasks_total",
+            &[
+                ("outcome", "ok"),
+                ("firmware", "bmc"),
+                ("final_state", "completed"),
+            ],
+        )
+    };
     let domain = env.test_domain().await;
     let nc = env.network_controller();
     let underlay_segment = nc.create_underlay_segment(&domain).await;
@@ -468,6 +485,7 @@ async fn test_preingestion_bmc_upgrade(pool: PgPool) -> Result<(), Box<dyn std::
         None,
         env.api().work_lock_manager_handle(),
         config.ntp_servers.clone(),
+        env.api().instrumentation().clone(),
     );
 
     let response = env
@@ -482,7 +500,7 @@ async fn test_preingestion_bmc_upgrade(pool: PgPool) -> Result<(), Box<dyn std::
 
     // First, a host where it's already up to date; it should go to complete
     // after passing through the explicit NTP setup state.
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     let addr = response.address.as_str();
     common::insert_endpoint_version(&mut txn, addr, "6.00.30.00", "1.13.2", false).await?;
     txn.commit().await?;
@@ -490,7 +508,7 @@ async fn test_preingestion_bmc_upgrade(pool: PgPool) -> Result<(), Box<dyn std::
     mgr.run_single_iteration().await?;
 
     mgr.run_single_iteration().await?;
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     assert!(
         db::explored_endpoints::find_preingest_not_waiting_not_error(txn.as_mut())
             .await?
@@ -511,7 +529,7 @@ async fn test_preingestion_bmc_upgrade(pool: PgPool) -> Result<(), Box<dyn std::
     mgr.run_single_iteration().await?;
     mgr.run_single_iteration().await?;
 
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     assert!(
         db::explored_endpoints::find_preingest_not_waiting_not_error(txn.as_mut())
             .await?
@@ -534,10 +552,8 @@ async fn test_preingestion_bmc_upgrade(pool: PgPool) -> Result<(), Box<dyn std::
     // The "upload" is synchronous now and will be complete at this point.
 
     // At this point, we expect that it shows as having completed upload
-    let mut txn = pool.begin().await.unwrap();
 
-    let endpoints =
-        db::explored_endpoints::find_preingest_not_waiting_not_error(txn.as_mut()).await?;
+    let endpoints = db::explored_endpoints::find_preingest_not_waiting_not_error(&pool).await?;
     assert!(endpoints.len() == 1);
     let endpoint = endpoints.first().unwrap();
     match &endpoint.preingestion_state {
@@ -554,13 +570,13 @@ async fn test_preingestion_bmc_upgrade(pool: PgPool) -> Result<(), Box<dyn std::
             panic!("Bad preingestion state: {endpoint:?}");
         }
     }
-    txn.commit().await?;
+
+    assert_eq!(completed_tasks(), 0.0);
 
     // Second firmware upload
     mgr.run_single_iteration().await?;
 
-    let mut txn = pool.begin().await.unwrap();
-    let endpoints = db::explored_endpoints::find_all(txn.as_mut()).await?;
+    let endpoints = db::explored_endpoints::find_all(&pool).await?;
     assert!(endpoints.len() == 1);
     let endpoint = endpoints.first().unwrap();
     if let PreingestionState::UpgradeFirmwareWait {
@@ -571,24 +587,25 @@ async fn test_preingestion_bmc_upgrade(pool: PgPool) -> Result<(), Box<dyn std::
     } else {
         panic!("Bad preingestion state: {endpoint:?}");
     };
-    txn.commit().await?;
+
+    assert_eq!(completed_tasks(), 1.0);
 
     // Let it go to NewFirmwareReportedWait
     mgr.run_single_iteration().await?;
 
-    let mut txn = pool.begin().await.unwrap();
-    let endpoints = db::explored_endpoints::find_all(txn.as_mut()).await?;
+    let endpoints = db::explored_endpoints::find_all(&pool).await?;
     assert!(endpoints.len() == 1);
     let endpoint = endpoints.first().unwrap();
     let PreingestionState::NewFirmwareReportedWait { .. } = endpoint.preingestion_state else {
         panic!("Bad preingestion state: {endpoint:?}");
     };
-    txn.commit().await?;
+
+    assert_eq!(completed_tasks(), 2.0);
 
     // One more, to make sure noething is weird with retrying resets
     mgr.run_single_iteration().await?;
 
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     let endpoints = db::explored_endpoints::find_all(txn.as_mut()).await?;
     assert!(endpoints.len() == 1);
     let mut endpoint = endpoints.into_iter().next().unwrap();
@@ -612,8 +629,7 @@ async fn test_preingestion_bmc_upgrade(pool: PgPool) -> Result<(), Box<dyn std::
     // The next run of the state machine should see that the task shows as complete and move us back to checking again
     mgr.run_single_iteration().await?;
 
-    let mut txn = pool.begin().await.unwrap();
-    let endpoints = db::explored_endpoints::find_all(txn.as_mut()).await?;
+    let endpoints = db::explored_endpoints::find_all(&pool).await?;
     assert!(endpoints.len() == 1);
     let endpoint = endpoints.first().unwrap();
     match &endpoint.preingestion_state {
@@ -624,25 +640,27 @@ async fn test_preingestion_bmc_upgrade(pool: PgPool) -> Result<(), Box<dyn std::
             panic!("Bad preingestion state: {endpoint:?}");
         }
     }
-    txn.commit().await?;
 
     // Now it should go to completion
     mgr.run_single_iteration().await?;
 
-    let mut txn = pool.begin().await.unwrap();
     assert!(
-        db::explored_endpoints::find_preingest_not_waiting_not_error(txn.as_mut())
+        db::explored_endpoints::find_preingest_not_waiting_not_error(&pool)
             .await?
             .is_empty()
     );
     assert!(
-        db::explored_endpoints::find_all_preingestion_complete(&mut txn)
+        db::explored_endpoints::find_all_preingestion_complete(&pool)
             .await?
             .len()
             == 1
     );
-    txn.commit().await?;
 
+    assert_eq!(
+        completed_tasks(),
+        2.0,
+        "later state-machine iterations must not recount completed tasks"
+    );
     Ok(())
 }
 
@@ -671,6 +689,7 @@ async fn test_preingestion_uefi_activation_powers_on_an_off_host(
         None,
         env.api().work_lock_manager_handle(),
         config.ntp_servers.clone(),
+        env.api().instrumentation().clone(),
     );
 
     let response = env
@@ -715,7 +734,7 @@ async fn test_preingestion_uefi_activation_powers_on_an_off_host(
     for case in cases {
         // BMC up to date, UEFI below the pre-ingestion minimum: the UEFI
         // upload runs first and its completion lands in ResetForNewFirmware.
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         db::explored_endpoints::delete(&mut txn, ip_addr).await?;
         common::insert_endpoint_version(&mut txn, addr, "6.00.30.00", "1.0", false).await?;
         txn.commit().await?;
@@ -727,9 +746,7 @@ async fn test_preingestion_uefi_activation_powers_on_an_off_host(
         let mut uploaded = false;
         for _ in 0..4 {
             mgr.run_single_iteration().await?;
-            let mut txn = pool.begin().await?;
-            let endpoints = db::explored_endpoints::find_all_by_ip(ip_addr, &mut txn).await?;
-            txn.commit().await?;
+            let endpoints = db::explored_endpoints::find_all_by_ip(ip_addr, &pool).await?;
             if let PreingestionState::UpgradeFirmwareWait { upgrade_type, .. } =
                 &endpoints[0].preingestion_state
             {
@@ -771,9 +788,7 @@ async fn test_preingestion_uefi_activation_powers_on_an_off_host(
             "{}",
             case.scenario
         );
-        let mut txn = pool.begin().await?;
-        let endpoints = db::explored_endpoints::find_all_by_ip(ip_addr, &mut txn).await?;
-        txn.commit().await?;
+        let endpoints = db::explored_endpoints::find_all_by_ip(ip_addr, &pool).await?;
         assert!(
             matches!(
                 endpoints[0].preingestion_state,
@@ -782,6 +797,195 @@ async fn test_preingestion_uefi_activation_powers_on_an_off_host(
             "{}: {:?}",
             case.scenario,
             endpoints[0].preingestion_state
+        );
+    }
+
+    Ok(())
+}
+
+/// On Lenovo, a completed power drain replaces the fixed-delay HGX/GPU AC power
+/// cycle, and the host gets exactly one power sequence per GPU push.
+#[sqlx_test]
+async fn test_preingestion_lenovo_gpu_power_cycles_once_after_push(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = TestHarness::builder(pool.clone()).build().await;
+    let domain = env.test_domain().await;
+    let nc = env.network_controller();
+    let underlay_segment = nc.create_underlay_segment(&domain).await;
+    let config = default_config::get();
+    let mut preingestion_config = config.preingestion_manager();
+    preingestion_config.hgx_bmc_gpu_reboot_delay = Duration::ZERO;
+
+    let redfish_sim = Arc::new(RedfishSim::default());
+    redfish_sim.set_ac_powercycle_supported(true);
+    let mgr = PreingestionManager::new(
+        pool.clone(),
+        preingestion_config,
+        redfish_sim.clone(),
+        env.test_meter.meter(),
+        None,
+        None,
+        None,
+        env.api().work_lock_manager_handle(),
+        config.ntp_servers.clone(),
+        env.api().instrumentation().clone(),
+    );
+
+    let response = env
+        .api()
+        .discover_dhcp(
+            DhcpDiscovery::builder("b8:3f:d2:90:97:a6", underlay_segment.relay_address)
+                .vendor_string("Lenovo")
+                .tonic_request(),
+        )
+        .await?
+        .into_inner();
+    let addr = response.address.as_str();
+    let ip_addr = IpAddr::from_str(addr).unwrap();
+
+    let mut txn = pool.txn_begin().await?;
+    common::insert_endpoint_version(&mut txn, addr, "6.00.30.00", "1.13.2", false).await?;
+    txn.commit().await?;
+
+    struct Case {
+        scenario: &'static str,
+        /// The catalog entry's `power_drains_needed`.
+        power_drains_needed: u32,
+        /// `(power_drains_needed, last_power_drain_operation)` persisted after
+        /// each pass that stays in ResetForNewFirmware.
+        expect_drain_states: Vec<(Option<u32>, Option<PowerDrainState>)>,
+        expect_power_actions: Vec<SystemPowerControl>,
+    }
+    let cases = [
+        Case {
+            scenario: "no drain runs, so the fixed-delay cycle activates the firmware",
+            power_drains_needed: 0,
+            expect_drain_states: vec![],
+            expect_power_actions: vec![SystemPowerControl::ACPowercycle, SystemPowerControl::On],
+        },
+        Case {
+            scenario: "one drain runs, so the fixed-delay cycle is skipped",
+            power_drains_needed: 1,
+            expect_drain_states: vec![
+                (Some(1), Some(PowerDrainState::Off)),
+                (Some(1), Some(PowerDrainState::Powercycle)),
+                (Some(0), Some(PowerDrainState::On)),
+            ],
+            expect_power_actions: vec![
+                SystemPowerControl::ForceOff,
+                SystemPowerControl::ACPowercycle,
+                SystemPowerControl::On,
+            ],
+        },
+    ];
+
+    for case in cases {
+        let mut txn = pool.txn_begin().await?;
+        // A report write clears `waiting_for_explorer_refresh`, which the
+        // previous case set when it left ResetForNewFirmware.
+        let mut endpoint = db::explored_endpoints::find_all_by_ip(ip_addr, txn.as_mut())
+            .await?
+            .remove(0);
+        endpoint.report.vendor = Some(bmc_vendor::BMCVendor::Lenovo);
+        assert_eq!(
+            db::explored_endpoints::try_update(
+                ip_addr,
+                endpoint.report_version,
+                &endpoint.report,
+                false,
+                &mut txn
+            )
+            .await?,
+            db::ConditionalWrite::Applied(()),
+            "{}",
+            case.scenario
+        );
+        // The GPU bundle task has completed; no drain step has run yet.
+        db::explored_endpoints::set_preingestion_for_addresses(
+            &[ip_addr],
+            PreingestionState::ResetForNewFirmware {
+                final_version: "1.0".to_string(),
+                upgrade_type: FirmwareComponentType::Gpu,
+                power_drains_needed: Some(case.power_drains_needed),
+                delay_until: None,
+                last_power_drain_operation: None,
+            },
+            &mut txn,
+        )
+        .await?;
+        txn.commit().await?;
+
+        let timepoint = redfish_sim.timepoint();
+        let mut drain_states = Vec::new();
+
+        // One drain takes three passes (Off, Powercycle, On) and a fourth pass that
+        // leaves ResetForNewFirmware. The extra passes let a drain that keeps
+        // running show up in `drain_states` instead of being cut off.
+        const MAX_ITERATIONS: usize = 6;
+        for _ in 0..MAX_ITERATIONS {
+            mgr.run_single_iteration().await?;
+
+            let endpoint = db::explored_endpoints::find_all_by_ip(ip_addr, &pool)
+                .await?
+                .remove(0);
+            let PreingestionState::ResetForNewFirmware {
+                final_version,
+                upgrade_type,
+                power_drains_needed,
+                last_power_drain_operation,
+                ..
+            } = endpoint.preingestion_state
+            else {
+                break;
+            };
+            drain_states.push((power_drains_needed, last_power_drain_operation.clone()));
+            // Skip the wait between drain steps.
+            let mut txn = pool.txn_begin().await?;
+            db::explored_endpoints::set_preingestion_for_addresses(
+                &[ip_addr],
+                PreingestionState::ResetForNewFirmware {
+                    final_version,
+                    upgrade_type,
+                    power_drains_needed,
+                    delay_until: None,
+                    last_power_drain_operation,
+                },
+                &mut txn,
+            )
+            .await?;
+            txn.commit().await?;
+        }
+
+        assert_eq!(drain_states, case.expect_drain_states, "{}", case.scenario);
+        let power_actions: Vec<_> = redfish_sim
+            .actions_since(&timepoint)
+            .for_host(addr)
+            .into_iter()
+            .filter(|action| {
+                matches!(
+                    action,
+                    RedfishSimAction::Power(_) | RedfishSimAction::PowerFailed(_)
+                )
+            })
+            .collect();
+        let expect_power_actions: Vec<_> = case
+            .expect_power_actions
+            .into_iter()
+            .map(RedfishSimAction::Power)
+            .collect();
+        assert_eq!(power_actions, expect_power_actions, "{}", case.scenario);
+        let endpoint = db::explored_endpoints::find_all_by_ip(ip_addr, &pool)
+            .await?
+            .remove(0);
+        assert!(
+            matches!(
+                endpoint.preingestion_state,
+                PreingestionState::RecheckVersions
+            ),
+            "{}: {:?}",
+            case.scenario,
+            endpoint.preingestion_state
         );
     }
 
@@ -798,16 +1002,19 @@ async fn test_preingestion_bmc_upgrade_uses_runtime_host_firmware_config(
     let underlay_segment = nc.create_underlay_segment(&domain).await;
     let config = default_config::get();
 
+    let redfish = Arc::new(RedfishSim::default());
+    let start = redfish.timepoint();
     let mgr = PreingestionManager::new(
         pool.clone(),
         config.preingestion_manager(),
-        Arc::new(RedfishSim::default()),
+        redfish.clone(),
         env.test_meter.meter(),
         None,
         None,
         None,
         env.api().work_lock_manager_handle(),
         config.ntp_servers.clone(),
+        env.api().instrumentation().clone(),
     );
 
     let response = env
@@ -826,28 +1033,72 @@ async fn test_preingestion_bmc_upgrade_uses_runtime_host_firmware_config(
         .get_mut(&FirmwareComponentType::Bmc)
         .unwrap();
     bmc_component.preingest_upgrade_when_below = Some("6.50.00.00".to_string());
-    bmc_component.known_firmware = vec![FirmwareEntry::standard("6.50.00.00")];
+    // The legacy ImageURI uses the configured base verbatim, even for an opaque URI.
+    let mut firmware = FirmwareEntry::standard_filename("6.50.00.00", "legacy.bfb");
+    firmware.url = Some("bfb:private-user@firmware.invalid".into());
+    bmc_component.known_firmware = vec![firmware];
 
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     let addr = response.address.as_str();
     common::insert_endpoint_version(&mut txn, addr, "5.1", "1.13.2", false).await?;
     db::host_firmware_config::upsert(&mut txn, &runtime_config).await?;
     txn.commit().await?;
 
     mgr.run_single_iteration().await?;
-    mgr.run_single_iteration().await?;
 
-    let mut txn = pool.begin().await.unwrap();
-    let endpoints =
-        db::explored_endpoints::find_preingest_not_waiting_not_error(txn.as_mut()).await?;
+    // The first submission is rejected with a response body containing the original URI.
+    // The next check submits the same image successfully.
+    const IMAGE_URI: &str = "bfb:private-user@firmware.invalid/legacy.bfb";
+    redfish.reject_next_simple_update();
+    let (guard, read_logs) = carbide_instrument::testing::capture_logs_on_current_thread();
+    mgr.run_single_iteration().await?;
+    mgr.run_single_iteration().await?;
+    // A failed poll can reflect the submitted URI. Keep the accepted task for the next poll.
+    redfish.fail_next_task_lookup(libredfish::RedfishError::GenericError {
+        error: format!("Failed to get the task for {IMAGE_URI}"),
+    });
+    mgr.run_single_iteration().await?;
+    drop(guard);
+
+    let logs = read_logs();
+    let upload = logs
+        .iter()
+        .find(|log| log.message == "Using simple update for firmware upload")
+        .unwrap();
+    assert_eq!(upload.field("filename"), Some("legacy.bfb"));
+    let failed = logs
+        .iter()
+        .find(|log| log.message == "Simple firmware update failed")
+        .expect("the rejected submission should report the BMC failure");
+    assert_eq!(failed.level, tracing::Level::ERROR);
+    assert_eq!(failed.field("bmc_ip_address"), Some(addr));
+    assert_eq!(failed.field("error"), Some("Redfish HTTP 400"));
+    let poll = logs
+        .iter()
+        .find(|log| log.message == "Getting Redfish task failed")
+        .expect("the failed task lookup should warn before retrying");
+    assert_eq!(poll.level, tracing::Level::WARN);
+    assert_eq!(poll.field("bmc_ip_address"), Some(addr));
+    assert_eq!(poll.field("error"), Some("Redfish request failed"));
+    for log in &logs {
+        assert!(!format!("{log:?}").contains("private-"), "{log:?}");
+    }
+    assert_eq!(
+        simple_update_uris(redfish.actions_since(&start), addr),
+        [IMAGE_URI; 2]
+    );
+
+    let endpoints = db::explored_endpoints::find_preingest_not_waiting_not_error(&pool).await?;
     assert_eq!(endpoints.len(), 1);
-    let endpoint = endpoints.first().unwrap();
+    let mut endpoint = endpoints.into_iter().next().unwrap();
     match &endpoint.preingestion_state {
         PreingestionState::UpgradeFirmwareWait {
+            task_id,
             final_version,
             upgrade_type,
             ..
         } => {
+            assert_eq!(task_id, "0");
             assert_eq!(final_version.as_str(), "6.50.00.00");
             assert_eq!(*upgrade_type, FirmwareComponentType::Bmc);
         }
@@ -855,7 +1106,170 @@ async fn test_preingestion_bmc_upgrade_uses_runtime_host_firmware_config(
             panic!("Bad preingestion state: {endpoint:?}");
         }
     }
+
+    // The BMC accepted the image, but its next inventory has no version for the matching component.
+    endpoint.report.service[0].inventories[0].version = None;
+    let mut txn = pool.txn_begin().await?;
+    assert_eq!(
+        db::explored_endpoints::try_update(
+            endpoint.address,
+            endpoint.report_version,
+            &endpoint.report,
+            false,
+            &mut txn,
+        )
+        .await?,
+        db::ConditionalWrite::Applied(())
+    );
     txn.commit().await?;
+
+    let (guard, read_logs) = carbide_instrument::testing::capture_logs_on_current_thread();
+    mgr.run_single_iteration().await?;
+    drop(guard);
+    let logs = read_logs();
+    let missing = logs
+        .iter()
+        .find(|log| {
+            log.message == "Could not find current version while waiting for firmware upgrade"
+        })
+        .expect("a completed upload with no reported version must explain the refresh");
+    assert_eq!(missing.level, tracing::Level::ERROR);
+    for (field, value) in [
+        ("bmc_ip_address", addr),
+        ("vendor", "dell"),
+        ("model", "PowerEdge R750"),
+        ("firmware_type", "BMC"),
+        ("final_version", "6.50.00.00"),
+        ("current_version_reported_as", "^Installed-.*__iDRAC."),
+    ] {
+        assert_eq!(missing.field(field), Some(value), "{field}");
+    }
+    for log in &logs {
+        assert!(!format!("{log:?}").contains("private-"), "{log:?}");
+    }
+    let saved = db::explored_endpoints::find_all_by_ip(endpoint.address, &pool)
+        .await?
+        .remove(0);
+    assert_eq!(saved.preingestion_state, PreingestionState::RecheckVersions);
+    assert!(saved.waiting_for_explorer_refresh);
+
+    Ok(())
+}
+
+/// Lenovo ThinkSystem SR680a V4 reports its HGX bundle as `ExpBoard_1` with hexadecimal VBIOS bytes.
+/// The vbios format must handle it correctly
+#[sqlx_test]
+async fn test_preingestion_threshold_uses_component_version_format(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    const MODEL: &str = "ThinkSystem SR680a V4";
+    const OLD_BUNDLE: &str = "97.10.64.00.0C";
+    const TARGET_BUNDLE: &str = "97.10.7E.00.03";
+
+    let env = TestHarness::builder(pool.clone()).build().await;
+    let domain = env.test_domain().await;
+    let nc = env.network_controller();
+    let underlay = nc.create_underlay_segment(&domain).await;
+
+    // The gpu entry as an operator writes it in metadata.toml.
+    let mut config = default_config::get();
+    let catalog: Firmware = toml::from_str(&format!(
+        r#"
+vendor = "Lenovo"
+model = "{MODEL}"
+ordering = ["gpu"]
+
+[components.gpu]
+current_version_reported_as = "^ExpBoard_1$"
+preingest_upgrade_when_below = "{TARGET_BUNDLE}"
+version_format = "vbios"
+
+[[components.gpu.known_firmware]]
+version = "{TARGET_BUNDLE}"
+default = true
+filename = "/dev/null"
+"#
+    ))?;
+    assert_eq!(
+        catalog.components[&FirmwareComponentType::Gpu].version_format,
+        Some(FirmwareVersionFormat::Vbios)
+    );
+    config.host_models.insert("sr680a-v4".to_string(), catalog);
+
+    let mgr = PreingestionManager::new(
+        pool.clone(),
+        config.preingestion_manager(),
+        Arc::new(RedfishSim::default()),
+        env.test_meter.meter(),
+        None,
+        None,
+        None,
+        env.api().work_lock_manager_handle(),
+        config.ntp_servers.clone(),
+        env.api().instrumentation().clone(),
+    );
+
+    let response = env
+        .api()
+        .discover_dhcp(
+            DhcpDiscovery::builder("02:00:00:00:06:80", underlay.relay_address)
+                .vendor_string("Lenovo")
+                .tonic_request(),
+        )
+        .await?
+        .into_inner();
+    let address: IpAddr = response.address.parse()?;
+
+    // The SR680a V4 exploration report from the issue, reduced to the
+    // ExpBoard_1 inventory entry that the gpu component matches.
+    let report = EndpointExplorationReport {
+        endpoint_type: EndpointType::Bmc,
+        vendor: Some(bmc_vendor::BMCVendor::Lenovo),
+        model: Some(MODEL.to_string()),
+        systems: vec![ComputerSystem {
+            manufacturer: Some("Lenovo".to_string()),
+            model: Some(MODEL.to_string()),
+            ..Default::default()
+        }],
+        service: vec![Service {
+            id: String::new(),
+            inventories: vec![Inventory {
+                id: "ExpBoard_1".to_string(),
+                version: Some(OLD_BUNDLE.to_string()),
+                ..Default::default()
+            }],
+        }],
+        ..Default::default()
+    };
+    let mut txn = pool.txn_begin().await?;
+    common::insert_endpoint_report(&mut txn, &response.address, &report).await?;
+    txn.commit().await?;
+
+    let mut state = None;
+    for _ in 0..4 {
+        mgr.run_single_iteration().await?;
+        let endpoint = db::explored_endpoints::find_all_by_ip(address, &pool)
+            .await?
+            .remove(0);
+        if matches!(
+            endpoint.preingestion_state,
+            PreingestionState::UpgradeFirmwareWait { .. } | PreingestionState::Complete
+        ) {
+            state = Some(endpoint.preingestion_state);
+            break;
+        }
+    }
+    match state {
+        Some(PreingestionState::UpgradeFirmwareWait {
+            final_version,
+            upgrade_type,
+            ..
+        }) => {
+            assert_eq!(final_version, TARGET_BUNDLE);
+            assert_eq!(upgrade_type, FirmwareComponentType::Gpu);
+        }
+        other => panic!("SR680a V4 with {OLD_BUNDLE} must start a gpu round, got {other:?}"),
+    }
 
     Ok(())
 }
@@ -870,6 +1284,7 @@ async fn test_preingestion_bmc_upgrade_with_url_only_files_artifacts(
     let underlay_segment = nc.create_underlay_segment(&domain).await;
     let tempdir = tempfile::tempdir()?;
 
+    const BFB_URL: &str = "https://private-user:private-password@firmware.invalid/dpu.bfb?sig=private-query#private-fragment";
     let first_artifact = tempdir.path().join("first.bin");
     let second_artifact = tempdir.path().join("second.bin");
     fs::write(&first_artifact, b"firmware-one")?;
@@ -888,6 +1303,12 @@ async fn test_preingestion_bmc_upgrade_with_url_only_files_artifacts(
         version: "6.00.30.00".to_string(),
         default: true,
         files: vec![
+            // Redfish can receive this BFB immediately because it needs no local staging.
+            FirmwareFileArtifact {
+                filename: None,
+                url: Some(BFB_URL.into()),
+                sha256: String::new(),
+            },
             FirmwareFileArtifact {
                 filename: None,
                 url: Some(file_url(&first_artifact)),
@@ -904,16 +1325,21 @@ async fn test_preingestion_bmc_upgrade_with_url_only_files_artifacts(
         ..FirmwareEntry::default()
     }];
 
+    let redfish = Arc::new(RedfishSim::default());
+    redfish.set_firmware_upload_delay(Duration::ZERO);
+    let start = redfish.timepoint();
+    let upload_limiter = Arc::new(tokio::sync::Semaphore::new(0));
     let mgr = PreingestionManager::new(
         pool.clone(),
         config.preingestion_manager(),
-        Arc::new(RedfishSim::default()),
+        redfish.clone(),
         env.test_meter.meter(),
         None,
-        None,
+        Some(upload_limiter.clone()),
         None,
         env.api().work_lock_manager_handle(),
         config.ntp_servers.clone(),
+        env.api().instrumentation().clone(),
     );
 
     let response = env
@@ -926,13 +1352,64 @@ async fn test_preingestion_bmc_upgrade_with_url_only_files_artifacts(
         .await?
         .into_inner();
 
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     let addr = response.address.as_str();
+    let address = addr.parse()?;
     common::insert_endpoint_version(&mut txn, addr, "4.9", "1.13.2", false).await?;
+    db::explored_endpoints::set_preingestion_for_addresses(
+        &[address],
+        PreingestionState::CheckFirmware,
+        &mut txn,
+    )
+    .await?;
     txn.commit().await?;
 
-    run_until_firmware_number(&mgr, &pool, Some(0)).await?;
-    run_until_firmware_number(&mgr, &pool, Some(1)).await?;
+    // Each endpoint runs in a spawned task on the single-threaded SQLx runtime.
+    let (guard, read_logs) = carbide_instrument::testing::capture_logs_on_current_thread();
+    // A full upload queue defers this endpoint until a permit becomes available.
+    mgr.run_single_iteration().await?;
+    let deferred = db::explored_endpoints::find_all_by_ip(address, &pool)
+        .await?
+        .remove(0);
+    assert_eq!(
+        deferred.preingestion_state,
+        PreingestionState::CheckFirmware
+    );
+    assert!(simple_update_uris(redfish.actions_since(&start), addr).is_empty());
+    upload_limiter.add_permits(1);
+    for index in 0..3 {
+        run_until_firmware_number(&mgr, &pool, index).await?;
+    }
+    drop(guard);
+    let logs = read_logs();
+    for log in &logs {
+        assert!(!format!("{log:?}").contains("private-"), "{log:?}");
+    }
+    for (message, index) in [
+        (
+            "Deferring firmware installation because too many uploads are active",
+            "0",
+        ),
+        ("Installing firmware", "0"),
+        ("Installing firmware chain step", "1"),
+        ("Installing firmware chain step", "2"),
+        ("Using simple update for firmware upload", "0"),
+    ] {
+        let log = logs
+            .iter()
+            .find(|log| log.message == message && log.field("firmware_number") == Some(index))
+            .unwrap_or_else(|| panic!("missing {message} for artifact {index}"));
+        assert_eq!(log.field("bmc_ip_address"), Some(addr));
+        assert_eq!(log.field("firmware_type"), Some("BMC"));
+        assert_eq!(log.field("final_version"), Some("6.00.30.00"));
+        if message == "Using simple update for firmware upload" {
+            assert_eq!(log.field("filename"), Some("dpu.bfb"));
+        }
+    }
+    assert_eq!(
+        simple_update_uris(redfish.actions_since(&start), addr),
+        [BFB_URL]
+    );
 
     Ok(())
 }
@@ -959,6 +1436,7 @@ async fn test_preingestion_preupdate_powercycling(
         None,
         env.api().work_lock_manager_handle(),
         config.ntp_servers.clone(),
+        env.api().instrumentation().clone(),
     );
 
     let response = env
@@ -971,7 +1449,7 @@ async fn test_preingestion_preupdate_powercycling(
         .await?
         .into_inner();
 
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     let addr = response.address.as_str();
     common::insert_endpoint_version(&mut txn, addr, "4.9", "1.1", true).await?;
     txn.commit().await?;
@@ -981,9 +1459,7 @@ async fn test_preingestion_preupdate_powercycling(
     // The "upload" is synchronous now and will be complete at this point.
 
     // Expect "reset" the BMC
-    let mut txn = pool.begin().await.unwrap();
-    let endpoints =
-        db::explored_endpoints::find_preingest_not_waiting_not_error(txn.as_mut()).await?;
+    let endpoints = db::explored_endpoints::find_preingest_not_waiting_not_error(&pool).await?;
     let endpoint = endpoints.first().unwrap();
     match &endpoint.preingestion_state {
         PreingestionState::InitialReset { phase, .. } => {
@@ -993,11 +1469,10 @@ async fn test_preingestion_preupdate_powercycling(
             panic!("Bad preingestion state: {:?}", endpoint.preingestion_state);
         }
     }
-    txn.commit().await?;
     mgr.run_single_iteration().await?;
 
     // Expect WaitHostBoot
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     let endpoints =
         db::explored_endpoints::find_preingest_not_waiting_not_error(txn.as_mut()).await?;
     let endpoint = endpoints.first().unwrap();
@@ -1019,19 +1494,16 @@ async fn test_preingestion_preupdate_powercycling(
     mgr.run_single_iteration().await?;
 
     // Recheck versions
-    let mut txn = pool.begin().await.unwrap();
-    let endpoints =
-        db::explored_endpoints::find_preingest_not_waiting_not_error(txn.as_mut()).await?;
+    let endpoints = db::explored_endpoints::find_preingest_not_waiting_not_error(&pool).await?;
     let endpoint = endpoints.first().unwrap();
     assert_eq!(
         endpoint.preingestion_state,
         PreingestionState::RecheckVersions
     );
-    txn.commit().await?;
     mgr.run_single_iteration().await?;
 
     // At this point, we expect that it shows as having completed upload
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
 
     let endpoints =
         db::explored_endpoints::find_preingest_not_waiting_not_error(txn.as_mut()).await?;
@@ -1078,7 +1550,7 @@ async fn test_preingestion_preupdate_powercycling(
     ] {
         mgr.run_single_iteration().await?;
 
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
         let endpoints = db::explored_endpoints::find_all(txn.as_mut()).await?;
         assert!(endpoints.len() == 1);
         let mut endpoint = endpoints.into_iter().next().unwrap();
@@ -1119,9 +1591,7 @@ async fn test_preingestion_preupdate_powercycling(
     }
 
     mgr.run_single_iteration().await?;
-    let mut txn = pool.begin().await.unwrap();
-    let endpoints = db::explored_endpoints::find_all(txn.as_mut()).await?;
-    txn.commit().await?;
+    let endpoints = db::explored_endpoints::find_all(&pool).await?;
     assert!(endpoints.len() == 1);
     let endpoint = endpoints.first().unwrap();
     let PreingestionState::RecheckVersions = endpoint.preingestion_state else {
@@ -1130,19 +1600,17 @@ async fn test_preingestion_preupdate_powercycling(
 
     // Now it should go to completion
     mgr.run_single_iteration().await?;
-    let mut txn = pool.begin().await.unwrap();
     assert!(
-        db::explored_endpoints::find_preingest_not_waiting_not_error(txn.as_mut())
+        db::explored_endpoints::find_preingest_not_waiting_not_error(&pool)
             .await?
             .is_empty()
     );
     assert!(
-        db::explored_endpoints::find_all_preingestion_complete(&mut txn)
+        db::explored_endpoints::find_all_preingestion_complete(&pool)
             .await?
             .len()
             == 1
     );
-    txn.commit().await?;
 
     Ok(())
 }
@@ -1170,6 +1638,7 @@ async fn test_preingestion_preupdate_fails_if_host_never_reaches_on_after_restar
         None,
         env.api().work_lock_manager_handle(),
         config.ntp_servers.clone(),
+        env.api().instrumentation().clone(),
     );
 
     let response = env
@@ -1183,7 +1652,7 @@ async fn test_preingestion_preupdate_fails_if_host_never_reaches_on_after_restar
         .into_inner();
     let ip_addr = IpAddr::from_str(&response.address)?;
 
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     common::insert_endpoint_version(&mut txn, &response.address, "4.9", "1.1", true).await?;
     common::mark_endpoint_bluefield3(&mut txn, ip_addr).await?;
     let endpoint = db::explored_endpoints::find_all_by_ip(ip_addr, &mut txn)
@@ -1195,8 +1664,7 @@ async fn test_preingestion_preupdate_fails_if_host_never_reaches_on_after_restar
 
     mgr.run_single_iteration().await?;
     mgr.run_single_iteration().await?;
-    let mut txn = pool.begin().await?;
-    let endpoint = db::explored_endpoints::find_all_by_ip(ip_addr, &mut txn)
+    let endpoint = db::explored_endpoints::find_all_by_ip(ip_addr, &pool)
         .await?
         .pop()
         .expect("endpoint should exist");
@@ -1207,15 +1675,13 @@ async fn test_preingestion_preupdate_fails_if_host_never_reaches_on_after_restar
             ..
         }
     ));
-    txn.commit().await?;
 
     let restart_timepoint = redfish_sim.timepoint();
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     db::explored_endpoints::pregestion_hostboot_time_test(ip_addr, &mut txn).await?;
     txn.commit().await?;
     mgr.run_single_iteration().await?;
-    let mut txn = pool.begin().await?;
-    let endpoint = db::explored_endpoints::find_all_by_ip(ip_addr, &mut txn)
+    let endpoint = db::explored_endpoints::find_all_by_ip(ip_addr, &pool)
         .await?
         .pop()
         .expect("endpoint should exist");
@@ -1226,7 +1692,6 @@ async fn test_preingestion_preupdate_fails_if_host_never_reaches_on_after_restar
             ..
         }
     ));
-    txn.commit().await?;
     assert!(
         redfish_sim
             .actions_since(&restart_timepoint)
@@ -1235,18 +1700,16 @@ async fn test_preingestion_preupdate_fails_if_host_never_reaches_on_after_restar
         "the simulator should accept ForceRestart while leaving the DPU paused"
     );
 
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     db::explored_endpoints::pregestion_hostboot_time_test(ip_addr, &mut txn).await?;
     txn.commit().await?;
     mgr.run_single_iteration().await?;
 
-    let mut txn = pool.begin().await?;
-    let state = db::explored_endpoints::find_all_by_ip(ip_addr, &mut txn)
+    let state = db::explored_endpoints::find_all_by_ip(ip_addr, &pool)
         .await?
         .pop()
         .expect("endpoint should exist")
         .preingestion_state;
-    txn.commit().await?;
     assert_ne!(state, PreingestionState::RecheckVersions);
     match state {
         PreingestionState::Failed { reason } => assert_eq!(
@@ -1283,6 +1746,7 @@ async fn test_preingestion_preupdate_fails_if_host_never_powers_on_after_bmc_res
         None,
         env.api().work_lock_manager_handle(),
         config.ntp_servers.clone(),
+        env.api().instrumentation().clone(),
     );
 
     let response = env
@@ -1296,19 +1760,17 @@ async fn test_preingestion_preupdate_fails_if_host_never_powers_on_after_bmc_res
         .into_inner();
     let ip_addr = IpAddr::from_str(&response.address)?;
 
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     common::insert_endpoint_version(&mut txn, &response.address, "4.9", "1.1", true).await?;
     txn.commit().await?;
 
     let timepoint = redfish_sim.timepoint();
     mgr.run_single_iteration().await?;
     mgr.run_single_iteration().await?;
-    let mut txn = pool.begin().await?;
-    let endpoint = db::explored_endpoints::find_all_by_ip(ip_addr, &mut txn)
+    let endpoint = db::explored_endpoints::find_all_by_ip(ip_addr, &pool)
         .await?
         .pop()
         .expect("endpoint should exist");
-    txn.commit().await?;
     assert!(matches!(
         endpoint.preingestion_state,
         PreingestionState::InitialReset {
@@ -1317,18 +1779,16 @@ async fn test_preingestion_preupdate_fails_if_host_never_powers_on_after_bmc_res
         }
     ));
 
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     db::explored_endpoints::pregestion_hostboot_time_test(ip_addr, &mut txn).await?;
     txn.commit().await?;
     mgr.run_single_iteration().await?;
 
-    let mut txn = pool.begin().await?;
-    let state = db::explored_endpoints::find_all_by_ip(ip_addr, &mut txn)
+    let state = db::explored_endpoints::find_all_by_ip(ip_addr, &pool)
         .await?
         .pop()
         .expect("endpoint should exist")
         .preingestion_state;
-    txn.commit().await?;
     match state {
         PreingestionState::Failed { reason } => assert_eq!(
             reason,
@@ -1370,6 +1830,7 @@ async fn test_preingestion_preupdate_rechecks_host_still_powering_on(
         None,
         env.api().work_lock_manager_handle(),
         config.ntp_servers.clone(),
+        env.api().instrumentation().clone(),
     );
 
     let response = env
@@ -1383,7 +1844,7 @@ async fn test_preingestion_preupdate_rechecks_host_still_powering_on(
         .into_inner();
     let ip_addr = IpAddr::from_str(&response.address)?;
 
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     common::insert_endpoint_version(&mut txn, &response.address, "4.9", "1.1", true).await?;
     txn.commit().await?;
 
@@ -1391,13 +1852,11 @@ async fn test_preingestion_preupdate_rechecks_host_still_powering_on(
         pool: &sqlx::PgPool,
         ip_addr: IpAddr,
     ) -> Result<PreingestionState, Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
-        let state = db::explored_endpoints::find_all_by_ip(ip_addr, &mut txn)
+        let state = db::explored_endpoints::find_all_by_ip(ip_addr, pool)
             .await?
             .pop()
             .expect("endpoint should exist")
             .preingestion_state;
-        txn.commit().await?;
         Ok(state)
     }
 
@@ -1421,7 +1880,7 @@ async fn test_preingestion_preupdate_rechecks_host_still_powering_on(
 
     for transient in [PowerState::PoweringOn, PowerState::Reset] {
         redfish_sim.set_power_state(&ip_addr.to_string(), transient);
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         db::explored_endpoints::pregestion_hostboot_time_test(ip_addr, &mut txn).await?;
         txn.commit().await?;
         mgr.run_single_iteration().await?;
@@ -1438,7 +1897,7 @@ async fn test_preingestion_preupdate_rechecks_host_still_powering_on(
     }
 
     redfish_sim.set_power_state(&ip_addr.to_string(), PowerState::On);
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     db::explored_endpoints::pregestion_hostboot_time_test(ip_addr, &mut txn).await?;
     txn.commit().await?;
     mgr.run_single_iteration().await?;
@@ -1450,6 +1909,18 @@ async fn test_preingestion_preupdate_rechecks_host_still_powering_on(
     Ok(())
 }
 
+/// Isolates the URI received by the BMC from unrelated discovery and power actions.
+fn simple_update_uris(actions: RedfishSimActions, addr: &str) -> Vec<String> {
+    actions
+        .for_host(addr)
+        .into_iter()
+        .filter_map(|action| match action {
+            RedfishSimAction::FirmwareSimpleUpdate(uri) => Some(uri),
+            _ => None,
+        })
+        .collect()
+}
+
 fn file_url(path: &Path) -> String {
     format!("file://{}", path.display())
 }
@@ -1457,16 +1928,13 @@ fn file_url(path: &Path) -> String {
 async fn run_until_firmware_number(
     mgr: &PreingestionManager,
     pool: &PgPool,
-    expected_firmware_number: Option<u32>,
+    expected_firmware_number: u32,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut last_state = None;
     for _ in 0..10 {
         mgr.run_single_iteration().await?;
-        tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let mut txn = pool.begin().await?;
-        let endpoints = db::explored_endpoints::find_all(txn.as_mut()).await?;
-        txn.commit().await?;
+        let endpoints = db::explored_endpoints::find_all(pool).await?;
         let Some(endpoint) = endpoints.first() else {
             continue;
         };
@@ -1475,10 +1943,11 @@ async fn run_until_firmware_number(
         if let PreingestionState::UpgradeFirmwareWait {
             firmware_number, ..
         } = endpoint.preingestion_state
-            && firmware_number == expected_firmware_number
+            && firmware_number == Some(expected_firmware_number)
         {
             return Ok(());
         }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
     panic!(
@@ -1496,7 +1965,7 @@ async fn test_preingestion_upgrade_script(
     let underlay_segment = nc.create_underlay_segment(&domain).await;
     let mut config = default_config::get();
 
-    let (_tmpdir, host_models) = script_setup();
+    let (script, host_models) = script_setup();
     config.host_models = host_models;
 
     let mgr = PreingestionManager::new(
@@ -1509,6 +1978,7 @@ async fn test_preingestion_upgrade_script(
         None,
         env.api().work_lock_manager_handle(),
         config.ntp_servers.clone(),
+        env.api().instrumentation().clone(),
     );
 
     let response = env
@@ -1522,7 +1992,7 @@ async fn test_preingestion_upgrade_script(
         .into_inner();
 
     let addr = response.address.as_str();
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     db::explored_endpoints::delete(&mut txn, IpAddr::from_str(addr).unwrap()).await?;
     common::insert_endpoint_version(&mut txn, addr, "0", "0", false).await?;
     txn.commit().await?;
@@ -1530,9 +2000,7 @@ async fn test_preingestion_upgrade_script(
     mgr.run_single_iteration().await?;
     mgr.run_single_iteration().await?;
 
-    let mut txn = pool.begin().await.unwrap();
-    let endpoints =
-        db::explored_endpoints::find_preingest_not_waiting_not_error(txn.as_mut()).await?;
+    let endpoints = db::explored_endpoints::find_preingest_not_waiting_not_error(&pool).await?;
     assert!(endpoints.len() == 1);
     let endpoint = endpoints.first().unwrap();
     match &endpoint.preingestion_state {
@@ -1542,25 +2010,33 @@ async fn test_preingestion_upgrade_script(
             panic!("Bad preingestion state: {endpoint:?}");
         }
     }
-    txn.commit().await?;
 
-    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-
-    mgr.run_single_iteration().await?;
-
-    let mut txn = pool.begin().await.unwrap();
-    let endpoints =
-        db::explored_endpoints::find_preingest_not_waiting_not_error(txn.as_mut()).await?;
-    assert!(endpoints.len() == 1);
-    let endpoint = endpoints.first().unwrap();
-    match &endpoint.preingestion_state {
-        // We expect it to be have gone back to rechecking versions, we won't bother testing that here
-        PreingestionState::RecheckVersions => {}
-        _ => {
-            panic!("Bad preingestion state: {endpoint:?}");
+    let mut script_connection = script
+        .wait_until_started()
+        .await
+        .expect("wait for firmware script to validate its BMC IP and connect");
+    tokio::time::timeout(Duration::from_secs(30), script_connection.write_all(b"\n"))
+        .await
+        .expect("firmware script release timed out")
+        .expect("release firmware script");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            mgr.run_single_iteration().await?;
+            let endpoints =
+                db::explored_endpoints::find_preingest_not_waiting_not_error(&pool).await?;
+            assert_eq!(endpoints.len(), 1);
+            let endpoint = endpoints.first().unwrap();
+            match &endpoint.preingestion_state {
+                PreingestionState::ScriptRunning => {}
+                PreingestionState::RecheckVersions => {
+                    return Ok::<(), Box<dyn std::error::Error>>(());
+                }
+                _ => panic!("unexpected state while waiting for script completion: {endpoint:?}"),
+            }
         }
-    }
-    txn.commit().await?;
+    })
+    .await
+    .expect("preingestion script did not reach RecheckVersions within 30 seconds")?;
 
     Ok(())
 }

@@ -21,7 +21,7 @@
 //! | :----- | :------- | :-------- |
 //! | `dpu/` | A BlueField DPU fetching its kickstart | `user-data` |
 //! | `tenant/` | An assigned instance's NoCloud datasource | `user-data`, `meta-data`, `vendor-data`, `network-config` |
-//! | `scout/` | A host booting the discovery OS | `user-data`, `meta-data` |
+//! | `scout/` | A host booting the discovery OS | `user-data`, `meta-data`; empty `vendor-data`, `network-config` |
 //!
 //! Separate prefixes rather than one set of routes that infers the caller,
 //! because a machine mid-transition can resolve to more than one consumer. The
@@ -30,7 +30,7 @@
 use std::collections::HashMap;
 
 use axum::Router;
-use carbide_instrument::emit;
+use carbide_instrument::Instrumentation;
 
 use crate::common::AppState;
 use crate::metrics::{BootEndpoint, OutcomeReason, PxeCloudInitRequestFailed};
@@ -46,11 +46,12 @@ pub(crate) mod tenant;
 /// The Scout routes do not use this -- the error template would stop NoCloud
 /// bringing the datasource up at all, costing the snippets entirely.
 fn log_and_generate_generic_error(
+    instrumentation: &Instrumentation,
     error: String,
     reason: OutcomeReason,
     endpoint: BootEndpoint,
 ) -> (String, HashMap<String, String>) {
-    emit(PxeCloudInitRequestFailed {
+    instrumentation.emit(PxeCloudInitRequestFailed {
         endpoint,
         reason,
         error,

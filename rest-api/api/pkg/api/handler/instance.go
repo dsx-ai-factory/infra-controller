@@ -138,6 +138,95 @@ func loadInstanceInterfaceVpcs(ctx context.Context, logger *zerolog.Logger, dbSe
 	return vpcByID, nil
 }
 
+// validateDpuExtensionServiceVpcs verifies selection immutability, VPC eligibility, and access for attachment requests, returning an API error on failure.
+// Callers must validate DpuExtensionServiceID and ServiceVpcIDs UUID syntax before calling this function.
+// A supplied capability grant must have been resolved for this Tenant and Site.
+func validateDpuExtensionServiceVpcs(
+	ctx context.Context,
+	logger *zerolog.Logger,
+	dbSession *cdb.Session,
+	tx *cdb.Tx,
+	deployments []model.APIDpuExtensionServiceDeploymentRequest,
+	siteID uuid.UUID,
+	tenant *cdbm.Tenant,
+	existingDeployments map[string]*cdbm.DpuExtensionServiceDeployment,
+	hasCrossTenantInterfaceCreation bool,
+) *cutil.APIError {
+	// Fetch each requested VPC once, even when several services use it.
+	// Track new selections separately so a retained deployment cannot authorize another attachment.
+	requested := map[uuid.UUID]bool{}
+	for _, deployment := range deployments {
+		serviceID, _ := uuid.Parse(deployment.DpuExtensionServiceID)
+		existingDeployment := existingDeployments[fmt.Sprintf("%s:%s", serviceID, deployment.Version)]
+		serviceVpcIDs := deployment.ServiceVpcIDs
+		// Core preserves an empty selection and requires removal before selecting another VPC.
+		// Reject changes before checking access to a VPC that this attachment cannot select.
+		if existingDeployment != nil && len(serviceVpcIDs) > 0 && !slices.EqualFunc(existingDeployment.ServiceVpcIDs, serviceVpcIDs, strings.EqualFold) {
+			return cutil.NewAPIError(http.StatusBadRequest, fmt.Sprintf("Cannot change serviceVpcIds to %v for existing DPU Extension Service: %s version: %s; remove the deployment and wait for cleanup before reattaching", serviceVpcIDs, serviceID, deployment.Version), nil)
+		}
+		retainsSelection := existingDeployment != nil &&
+			existingDeployment.Status != cdbm.DpuExtensionServiceDeploymentStatusTerminating
+
+		// Authorize cached selections during reattachment because empty IDs preserve the Terminating deployment's VPCs.
+		if existingDeployment != nil && existingDeployment.Status == cdbm.DpuExtensionServiceDeploymentStatusTerminating && len(serviceVpcIDs) == 0 {
+			serviceVpcIDs = existingDeployment.ServiceVpcIDs
+		}
+		for _, value := range serviceVpcIDs {
+			id, _ := uuid.Parse(value) // Requests are validated, and cached selections are stored as UUIDs.
+			requested[id] = requested[id] || !retainsSelection
+		}
+	}
+	if len(requested) == 0 {
+		return nil
+	}
+	ids := make([]uuid.UUID, 0, len(requested))
+	for id := range requested {
+		ids = append(ids, id)
+	}
+	vpcs, _, err := cdbm.NewVpcDAO(dbSession).GetAll(ctx, tx, cdbm.VpcFilterInput{VpcIDs: ids}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
+	if err != nil {
+		logger.Error().Err(err).Msg("failed to retrieve service VPCs")
+		return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve service VPCs", nil)
+	}
+
+	// Authorize service VPCs independently of the Instance's tenant OS interfaces.
+	// Check new selections before Site errors can reveal another Tenant's VPC state.
+	for _, vpc := range vpcs {
+		if vpc.TenantID == tenant.ID || !requested[vpc.ID] || hasCrossTenantInterfaceCreation {
+			continue
+		}
+		hasCrossTenantInterfaceCreation, err = cdbm.TenantHasCrossTenantInterfaceCreation(ctx, tx, dbSession, tenant, siteID)
+		if err != nil {
+			logger.Error().Err(err).Msg("failed to resolve crossTenantInterfaceCreation capability")
+			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to resolve crossTenantInterfaceCreation capability, DB error", nil)
+		}
+		if !hasCrossTenantInterfaceCreation {
+			return cutil.NewAPIError(http.StatusForbidden, "Tenant does not have crossTenantInterfaceCreation capability enabled", nil)
+		}
+	}
+
+	// Keep Site and existence checks for every supplied selection, including retained selections.
+	for _, vpc := range vpcs {
+		if vpc.SiteID != siteID {
+			return cutil.NewAPIError(http.StatusForbidden, fmt.Sprintf("Service VPC: %s does not belong to Site where Instance is deployed", vpc.ID), nil)
+		}
+		// Revalidate new attachments and reattachments while preserving selections during VPC state changes.
+		if requested[vpc.ID] {
+			if vpc.ControllerVpcID == nil || vpc.Status != cdbm.VpcStatusReady {
+				return cutil.NewAPIError(http.StatusBadRequest, fmt.Sprintf("Service VPC: %s is not ready for use", vpc.ID), nil)
+			}
+			if vpc.NetworkVirtualizationType == nil || *vpc.NetworkVirtualizationType != cdbm.VpcFNN {
+				return cutil.NewAPIError(http.StatusBadRequest, fmt.Sprintf("Service VPC: %s must use FNN virtualization", vpc.ID), nil)
+			}
+		}
+		delete(requested, vpc.ID)
+	}
+	for id := range requested {
+		return cutil.NewAPIError(http.StatusBadRequest, fmt.Sprintf("Service VPC: %s specified in request was not found", id), nil)
+	}
+	return nil
+}
+
 // instanceInterfaceVpcSelection converts persisted REST VPC intent to the
 // Controller request shape and returns nil for non-VPC-selection interfaces.
 func instanceInterfaceVpcSelection(ifc *cdbm.Interface) (*corev1.InstanceInterfaceVpcSelection, error) {
@@ -233,6 +322,19 @@ func (cih CreateInstanceHandler) buildInstanceCreateRequestOsConfig(c echo.Conte
 		if err := apiRequest.ValidateAndSetOperatingSystemData(cih.cfg, nil); err != nil {
 			logger.Error().Err(err).Msg("failed to validate OperatingSystem")
 			return nil, nil, cutil.NewAPIError(http.StatusBadRequest, "Failed to validate OperatingSystem data", err)
+		}
+
+		if apiRequest.DhcpOptionSetID != nil {
+			return &corev1.InstanceOperatingSystemConfig{
+				RunProvisioningInstructionsOnEveryBoot: *apiRequest.AlwaysBootWithCustomIpxe, // Set by the earlier call to ValidateAndSetOperatingSystemData
+				PhoneHomeEnabled:                       *apiRequest.PhoneHomeEnabled,         // Set by the earlier call to ValidateAndSetOperatingSystemData
+				Variant: &corev1.InstanceOperatingSystemConfig_External{
+					External: &corev1.ExternalBoot{
+						DhcpOptionSetId: &corev1.DhcpOptionSetId{Value: *apiRequest.DhcpOptionSetID},
+					},
+				},
+				UserData: apiRequest.UserData,
+			}, nil, nil
 		}
 
 		return &corev1.InstanceOperatingSystemConfig{
@@ -546,7 +648,7 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 	}
 
 	if site.Status != cdbm.SiteStatusRegistered {
-		logger.Warn().Msg(fmt.Sprintf("The Site: %v where this Instance is being created is not in Registered state", vpc.SiteID.String()))
+		logger.Warn().Msgf("The Site: %v where this Instance is being created is not in Registered state", vpc.SiteID)
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "The Site where this Instance is being created is not in Registered state", nil)
 	}
 	if apiErr := util.ValidateSitePowerManagement(site.Config, apiRequest.PowerProfile); apiErr != nil {
@@ -628,8 +730,10 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 	// crossTenantInterfaceCreation
 	// at the Site. Check it before validating the selectors, so the errors can't reveal another
 	// Tenant's VPC state.
+	hasCrossTenantInterfaceCreation := false
 	if model.HasCrossTenantInterface(apiRequest.Interfaces, tenant.ID, interfaceVpcIDMap, vpcPrefixIDMap) {
-		hasCrossTenantInterfaceCreation, capErr := cdbm.TenantHasCrossTenantInterfaceCreation(ctx, nil, cih.dbSession, tenant, site.ID)
+		var capErr error
+		hasCrossTenantInterfaceCreation, capErr = cdbm.TenantHasCrossTenantInterfaceCreation(ctx, nil, cih.dbSession, tenant, site.ID)
 		if capErr != nil {
 			logger.Error().Err(capErr).Msg("failed to resolve crossTenantInterfaceCreation capability")
 			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to resolve crossTenantInterfaceCreation capability, DB error", nil)
@@ -684,7 +788,7 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 				return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("SpectrumX Partition: %v specified in spectrumXAttachments request does not belong to Site", partitionID), nil)
 			}
 			if sxp.Status != cdbm.SpectrumXPartitionStatusReady {
-				logger.Warn().Msg(fmt.Sprintf("SpectrumXPartition: %v specified in request data is not in Ready state", partitionID))
+				logger.Warn().Msgf("SpectrumXPartition: %v specified in request data is not in Ready state", partitionID)
 				return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("SpectrumX Partition: %v specified in request data is not in Ready state", partitionID), nil)
 			}
 		}
@@ -750,27 +854,27 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 
 			subnet, ok := subnetIDMap[subnetID]
 			if !ok {
-				logger.Warn().Msg(fmt.Sprintf("Subnet: %v specified in request data is not found in DB", subnetID))
+				logger.Warn().Msgf("Subnet: %v specified in request data is not found in DB", subnetID)
 				return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("Subnet: %v specified in request data is not found in DB", subnetID), nil)
 			}
 
 			if subnet.TenantID != tenant.ID {
-				logger.Warn().Msg(fmt.Sprintf("Subnet: %v specified in request is not owned by Tenant", subnetID))
+				logger.Warn().Msgf("Subnet: %v specified in request is not owned by Tenant", subnetID)
 				return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("Subnet: %v specified in request is not owned by Tenant", subnetID), nil)
 			}
 
 			if subnet.ControllerNetworkSegmentID == nil || subnet.Status != cdbm.SubnetStatusReady {
-				logger.Warn().Msg(fmt.Sprintf("Subnet: %v specified in request data is not in Ready state", subnetID))
+				logger.Warn().Msgf("Subnet: %v specified in request data is not in Ready state", subnetID)
 				return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("Subnet: %v specified in request data is not in Ready state", subnetID), nil)
 			}
 
 			if subnet.VpcID != vpc.ID {
-				logger.Warn().Msg(fmt.Sprintf("Subnet: %v specified in request does not match with VPC", subnetID))
+				logger.Warn().Msgf("Subnet: %v specified in request does not match with VPC", subnetID)
 				return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("Subnet: %v specified in request does not match with VPC", subnetID), nil)
 			}
 
 			if vpc.NetworkVirtualizationType != nil && *vpc.NetworkVirtualizationType != cdbm.VpcEthernetVirtualizer {
-				logger.Warn().Msg(fmt.Sprintf("VPC: %v specified in request must have Ethernet network virtualization type in order to create Subnet based interfaces", vpc.ID))
+				logger.Warn().Msgf("VPC: %v specified in request must have Ethernet network virtualization type in order to create Subnet based interfaces", vpc.ID)
 				return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("VPC: %v specified in request must have Ethernet network virtualization type in order to create Subnet based interfaces", vpc.ID), nil)
 			}
 
@@ -800,17 +904,17 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 
 			vpcPrefix, ok := vpcPrefixIDMap[vpcPrefixID]
 			if !ok {
-				logger.Warn().Msg(fmt.Sprintf("VPC Prefix: %v specified in request data is not found in DB", vpcPrefixID))
+				logger.Warn().Msgf("VPC Prefix: %v specified in request data is not found in DB", vpcPrefixID)
 				return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("VPC Prefix: %v specified in request data is not found in DB", vpcPrefixID), nil)
 			}
 
 			if vpcPrefix.Status != cdbm.VpcPrefixStatusReady {
-				logger.Warn().Msg(fmt.Sprintf("VPC Prefix: %v specified in request data is not in Ready state", vpcPrefixID))
+				logger.Warn().Msgf("VPC Prefix: %v specified in request data is not in Ready state", vpcPrefixID)
 				return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("VPC Prefix: %v specified in request data is not in Ready state", vpcPrefixID), nil)
 			}
 
 			if vpcPrefix.SiteID != site.ID {
-				logger.Warn().Msg(fmt.Sprintf("VPC Prefix: %v specified in request does not belong to Site", vpcPrefixID))
+				logger.Warn().Msgf("VPC Prefix: %v specified in request does not belong to Site", vpcPrefixID)
 				return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("VPC Prefix: %v specified in request does not belong to Site", vpcPrefixID), nil)
 			}
 
@@ -851,7 +955,7 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 			}
 
 			if vpc.NetworkVirtualizationType == nil || *vpc.NetworkVirtualizationType != cdbm.VpcFNN {
-				logger.Warn().Msg(fmt.Sprintf("VPC: %v specified in request must have FNN network virtualization type in order to create VPC Prefix based interfaces", vpc.ID))
+				logger.Warn().Msgf("VPC: %v specified in request must have FNN network virtualization type in order to create VPC Prefix based interfaces", vpc.ID)
 				return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("VPC: %v specified in request must have FNN network virtualization type in order to create VPC Prefix based interfaces", vpc.ID), nil)
 			}
 
@@ -884,7 +988,7 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 			interfaceVpcID := uuid.MustParse(*ifc.VpcID)
 			interfaceVpc := interfaceVpcIDMap[interfaceVpcID]
 			if vpc.NetworkVirtualizationType == nil || *vpc.NetworkVirtualizationType != cdbm.VpcFNN {
-				logger.Warn().Msg(fmt.Sprintf("VPC: %v specified in request must have FNN network virtualization type in order to create VPC based interfaces", vpc.ID))
+				logger.Warn().Msgf("VPC: %v specified in request must have FNN network virtualization type in order to create VPC based interfaces", vpc.ID)
 				return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("VPC: %v specified in request must have FNN network virtualization type in order to create VPC based interfaces", vpc.ID), nil)
 			}
 
@@ -994,18 +1098,22 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 
 		des, ok := desIDMap[desID]
 		if !ok {
-			logger.Warn().Msg(fmt.Sprintf("DPU Extension Service: %v specified in request data is not found in DB", desID))
+			logger.Warn().Msgf("DPU Extension Service: %v specified in request data is not found in DB", desID)
 			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("DPU Extension Service: %v specified in request data is not found in DB", desID), nil)
 		}
 
 		if des.TenantID != tenant.ID {
 			logger.Warn().Str("Tenant ID", tenant.ID.String()).Str("DPU Extension Service ID", desID.String()).Msg("DPU Extension Service does not belong to current Tenant")
-			return cutil.NewAPIErrorResponse(c, http.StatusForbidden, fmt.Sprintf("DPU Extension Service: %s does not belong to current Tenant", desID.String()), nil)
+			return cutil.NewAPIErrorResponse(c, http.StatusForbidden, fmt.Sprintf("DPU Extension Service: %s does not belong to current Tenant", desID), nil)
 		}
 
 		if des.SiteID != site.ID {
 			logger.Warn().Str("Site ID", site.ID.String()).Str("DPU Extension Service ID", desID.String()).Msg("DPU Extension Service does not belong to Site")
-			return cutil.NewAPIErrorResponse(c, http.StatusForbidden, fmt.Sprintf("DPU Extension Service: %s does not belong to Site where Instance is being created", desID.String()), nil)
+			return cutil.NewAPIErrorResponse(c, http.StatusForbidden, fmt.Sprintf("DPU Extension Service: %s does not belong to Site where Instance is being created", desID), nil)
+		}
+
+		if des.DeploymentType == cdbm.DpuExtensionServiceDeploymentTypeBaseline {
+			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Baseline DPU Extension Services cannot be attached to Instances", nil)
 		}
 
 		versionFound := false
@@ -1016,8 +1124,12 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 			}
 		}
 		if !versionFound {
-			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("Version: %s was not found for DPU Extension Service: %s", apiDesd.Version, desID.String()), nil)
+			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("Version: %s was not found for DPU Extension Service: %s", apiDesd.Version, desID), nil)
 		}
+	}
+	serviceVpcErr := validateDpuExtensionServiceVpcs(ctx, &logger, cih.dbSession, nil, apiRequest.DpuExtensionServiceDeployments, site.ID, tenant, nil, hasCrossTenantInterfaceCreation)
+	if serviceVpcErr != nil {
+		return cutil.NewAPIErrorResponse(c, serviceVpcErr.Code, serviceVpcErr.Message, nil)
 	}
 	// End validating DPU Extension Service Deployments
 
@@ -1046,6 +1158,15 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 		}
 	}
 	// End validating Network Security Group
+
+	var dhcpOptionSetID *uuid.UUID
+	if apiRequest.DhcpOptionSetID != nil {
+		id, apiErr := getDhcpOptionSetIDForInstance(ctx, logger, cih.dbSession, *apiRequest.DhcpOptionSetID, site.ID, tenant.ID)
+		if apiErr != nil {
+			return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
+		}
+		dhcpOptionSetID = id
+	}
 
 	// Begin validating SSH Key Group
 	sshKeyGroupIDs := []uuid.UUID{}
@@ -1094,8 +1215,8 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 
 		skg, ok := sshKeyGroupIDMap[skgID]
 		if !ok {
-			logger.Warn().Msg(fmt.Sprintf("SSH Key Group: %v specified in request data is not found in DB", skgID))
-			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("SSH Key Group: %s specified in request data was not found in DB", skgID.String()), nil)
+			logger.Warn().Msgf("SSH Key Group: %v specified in request data is not found in DB", skgID)
+			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("SSH Key Group: %s specified in request data was not found in DB", skgID), nil)
 		}
 
 		if skg.TenantID != tenant.ID {
@@ -1106,8 +1227,8 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 		// Verify if SSH Key Group Site Association exists
 		_, ok = skgSiteAssociationIDMap[skg.ID]
 		if !ok {
-			logger.Warn().Msg(fmt.Sprintf("SSH Key Group: %s specified in request data is not associated with the Site where Instance is being created", skgID.String()))
-			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("SSH Key Group: %s specified in request data is not associated with the Site where Instance is being created", skgID.String()), nil)
+			logger.Warn().Msgf("SSH Key Group: %s specified in request data is not associated with the Site where Instance is being created", skgID)
+			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("SSH Key Group: %s specified in request data is not associated with the Site where Instance is being created", skgID), nil)
 		}
 	}
 
@@ -1265,11 +1386,6 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 			// the Ready status check, not just health - consider renaming the parameter later.
 			if apiRequest.AllowUnhealthyMachine != nil {
 				allowUnhealthyMachine = *apiRequest.AllowUnhealthyMachine
-			}
-
-			// A retained deletion record is unavailable even with an unhealthy override.
-			if machine.IsForceDeletionQuarantined() {
-				return cutil.NewAPIError(http.StatusBadRequest, fmt.Sprintf("Machine: %s has a force-deletion request and cannot be used for a new Instance", machine.ID), nil)
 			}
 
 			// Check if Machine is missing on site
@@ -1547,17 +1663,17 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 				}
 
 				if ibp.SiteID != site.ID {
-					logger.Warn().Msg(fmt.Sprintf("InfiniBandPartition: %v specified in request does not match with Instance Site", ibp.ID))
+					logger.Warn().Msgf("InfiniBandPartition: %v specified in request does not match with Instance Site", ibp.ID)
 					return cutil.NewAPIError(http.StatusBadRequest, fmt.Sprintf("InfiniBand Partition: %v specified in request does not match with Instance Site", ibp.ID), nil)
 				}
 
 				if ibp.TenantID != tenant.ID {
-					logger.Warn().Msg(fmt.Sprintf("InfiniBandPartition: %v specified in request is not owned by Tenant", ibp.ID))
+					logger.Warn().Msgf("InfiniBandPartition: %v specified in request is not owned by Tenant", ibp.ID)
 					return cutil.NewAPIError(http.StatusBadRequest, fmt.Sprintf("InfiniBand Partition: %v specified in request is not owned by Tenant", ibp.ID), nil)
 				}
 
 				if ibp.ControllerIBPartitionID == nil || ibp.Status != cdbm.InfiniBandPartitionStatusReady {
-					logger.Warn().Msg(fmt.Sprintf("InfiniBandPartition: %v specified in request data is not in Ready state", ibp.ID))
+					logger.Warn().Msgf("InfiniBandPartition: %v specified in request data is not in Ready state", ibp.ID)
 					return cutil.NewAPIError(http.StatusBadRequest, fmt.Sprintf("InfiniBand Partition: %v specified in request data is not in Ready state", ibp.ID), nil)
 				}
 
@@ -1673,17 +1789,17 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 				} else {
 					// Validate NVLink Logical Partition only if it's not the default
 					if nvllp.SiteID != site.ID {
-						logger.Warn().Msg(fmt.Sprintf("NVLink Logical Partition: %v specified in request does not match with Instance Site", nvllp.ID))
+						logger.Warn().Msgf("NVLink Logical Partition: %v specified in request does not match with Instance Site", nvllp.ID)
 						return cutil.NewAPIError(http.StatusBadRequest, fmt.Sprintf("NVLink Logical Partition: %v specified in request does not match with Instance Site", nvllp.ID), nil)
 					}
 
 					if nvllp.TenantID != tenant.ID {
-						logger.Warn().Msg(fmt.Sprintf("NVLink Logical Partition: %v specified in request data is not owned by Tenant", nvllp.ID))
+						logger.Warn().Msgf("NVLink Logical Partition: %v specified in request data is not owned by Tenant", nvllp.ID)
 						return cutil.NewAPIError(http.StatusBadRequest, fmt.Sprintf("NVLink Logical Partition: %v specified in request data is not owned by Tenant", nvllp.ID), nil)
 					}
 
 					if nvllp.Status != cdbm.NVLinkLogicalPartitionStatusReady {
-						logger.Warn().Msg(fmt.Sprintf("NVLink Logical Partition: %v specified in request data is not in Ready state", nvllp.ID))
+						logger.Warn().Msgf("NVLink Logical Partition: %v specified in request data is not in Ready state", nvllp.ID)
 						return cutil.NewAPIError(http.StatusBadRequest, fmt.Sprintf("NVLink Logical Partition: %v specified in request data is not in Ready state", nvllp.ID), nil)
 					}
 				}
@@ -1727,6 +1843,7 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 			MachineID:                cutil.GetPtr(machine.ID),
 			OperatingSystemID:        osID,
 			IpxeScript:               apiRequest.IpxeScript,
+			DhcpOptionSetID:          dhcpOptionSetID,
 			AlwaysBootWithCustomIpxe: *apiRequest.AlwaysBootWithCustomIpxe,
 			PhoneHomeEnabled:         *apiRequest.PhoneHomeEnabled,
 			UserData:                 apiRequest.UserData,
@@ -1977,6 +2094,7 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 				InstanceID:            instance.ID,
 				DpuExtensionServiceID: desdID,
 				Version:               adesdr.Version,
+				ServiceVpcIDs:         adesdr.ServiceVpcIDs,
 				Status:                cdbm.DpuExtensionServiceDeploymentStatusPending,
 				CreatedBy:             dbUser.ID,
 			})
@@ -1991,8 +2109,9 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 			desds = append(desds, *desd)
 
 			desdConfigs = append(desdConfigs, &corev1.InstanceDpuExtensionServiceConfig{
-				ServiceId: desd.DpuExtensionServiceID.String(),
-				Version:   desd.Version,
+				ServiceId:     desd.DpuExtensionServiceID.String(),
+				Version:       desd.Version,
+				ServiceVpcIds: desd.ServiceVpcIDs.ToProto(),
 			})
 		}
 
@@ -2252,14 +2371,95 @@ func (uih UpdateInstanceHandler) handleReboot(c echo.Context, logger *zerolog.Lo
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve client for Site", nil)
 	}
 
+	// A reboot leaves the Instance's Ethernet Interfaces, SSH Key Groups, InfiniBand
+	// Interfaces, SpectrumX Attachments, NVLink Interfaces and DPU Extension Service
+	// Deployments untouched. Load them before starting the transaction so pure reads stay
+	// out of the workflow-spanning transaction and any read failure stops before Core
+	// reboots the Machine.
+	ifcDAO := cdbm.NewInterfaceDAO(uih.dbSession)
+	retifc, _, err := ifcDAO.GetAll(
+		ctx,
+		nil,
+		cdbm.InterfaceFilterInput{InstanceIDs: []uuid.UUID{instance.ID}},
+		cdbp.PageInput{
+			OrderBy: &cdbp.OrderBy{Field: cdbm.InterfaceOrderByCreated, Order: cdbp.OrderAscending},
+			Limit:   cutil.GetPtr(cdbp.TotalLimit),
+		},
+		[]string{cdbm.SubnetRelationName, cdbm.VpcRelationName, cdbm.VpcPrefixRelationName},
+	)
+	if err != nil {
+		logger.Error().Err(err).Msg("error retrieving Instance Subnets Details from DB")
+		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Instance Subnets for Instance", nil)
+	}
+
+	skgiaDAO := cdbm.NewSSHKeyGroupInstanceAssociationDAO(uih.dbSession)
+	skgias, _, err := skgiaDAO.GetAll(ctx, nil, cdbm.SSHKeyGroupInstanceAssociationFilterInput{
+		SiteIDs:     []uuid.UUID{instance.Site.ID},
+		InstanceIDs: []uuid.UUID{instance.ID},
+	}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, []string{cdbm.SSHKeyGroupRelationName})
+	if err != nil {
+		logger.Error().Err(err).Msg("error retrieving ssh key group instance association Details from DB")
+		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve SSH Key Group Instance Association for Instance", nil)
+	}
+
+	dbskgs := make([]cdbm.SSHKeyGroup, 0, len(skgias))
+	for _, skgia := range skgias {
+		dbskgs = append(dbskgs, *skgia.SSHKeyGroup)
+	}
+
+	ibifcDAO := cdbm.NewInfiniBandInterfaceDAO(uih.dbSession)
+	ibIfcs, _, err := ibifcDAO.GetAll(ctx, nil, cdbm.InfiniBandInterfaceFilterInput{
+		InstanceIDs: []uuid.UUID{instance.ID},
+	}, cdbp.PageInput{
+		OrderBy: &cdbp.OrderBy{Field: cdbm.InfiniBandInterfaceOrderByCreated, Order: cdbp.OrderAscending},
+		Limit:   cutil.GetPtr(cdbp.TotalLimit),
+	}, []string{cdbm.InfiniBandPartitionRelationName})
+	if err != nil {
+		logger.Error().Err(err).Msg("error retrieving InfiniBand Interfaces for rebooted Instance")
+		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Instance InfiniBand Interfaces for Instance", nil)
+	}
+
+	sxaDAO := cdbm.NewSpectrumXAttachmentDAO(uih.dbSession)
+	sxas, _, err := sxaDAO.GetAll(ctx, nil, cdbm.SpectrumXAttachmentFilterInput{
+		InstanceIDs: []uuid.UUID{instance.ID},
+	}, cdbp.PageInput{
+		OrderBy: &cdbp.OrderBy{Field: cdbm.SpectrumXAttachmentOrderByDefault, Order: cdbp.OrderAscending},
+		Limit:   cutil.GetPtr(cdbp.TotalLimit),
+	}, []string{cdbm.SpectrumXPartitionRelationName})
+	if err != nil {
+		logger.Error().Err(err).Msg("error retrieving SpectrumX Attachments for rebooted Instance")
+		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve SpectrumX Attachments for Instance", nil)
+	}
+
+	nvlDAO := cdbm.NewNVLinkInterfaceDAO(uih.dbSession)
+	nvlIfcs, _, err := nvlDAO.GetAll(ctx, nil, cdbm.NVLinkInterfaceFilterInput{
+		InstanceIDs: []uuid.UUID{instance.ID},
+	}, cdbp.PageInput{
+		OrderBy: &cdbp.OrderBy{Field: cdbm.NVLinkInterfaceOrderByCreated, Order: cdbp.OrderAscending},
+		Limit:   cutil.GetPtr(cdbp.TotalLimit),
+	}, nil)
+	if err != nil {
+		logger.Error().Err(err).Msg("error retrieving NVLink Interfaces for rebooted Instance")
+		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Instance NVLink interfaces for Instance", nil)
+	}
+
+	desdDAO := cdbm.NewDpuExtensionServiceDeploymentDAO(uih.dbSession)
+	desds, _, err := desdDAO.GetAll(ctx, nil, cdbm.DpuExtensionServiceDeploymentFilterInput{
+		InstanceIDs: []uuid.UUID{instance.ID},
+	}, cdbp.PageInput{
+		OrderBy: &cdbp.OrderBy{Field: cdbm.DpuExtensionServiceDeploymentOrderByDefault, Order: cdbp.OrderAscending},
+		Limit:   cutil.GetPtr(cdbp.TotalLimit),
+	}, []string{cdbm.DpuExtensionServiceRelationName})
+	if err != nil {
+		logger.Error().Err(err).Msg("error retrieving DPU Extension Service Deployments for rebooted Instance")
+		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve DPU Extension Service Deployments for instance", nil)
+	}
+
 	// Values populated inside the transaction closure that are needed for the response.
 	var ui *cdbm.Instance
-	var retifc []cdbm.Interface
-	var dbskgs []cdbm.SSHKeyGroup
 	var ssds []cdbm.StatusDetail
-	reqCtx := ctx
 
-	// timeoutResp lets the closure signal a post-rollback handler — the
+	// timeoutResp lets the closure signal a post-rollback handler. The
 	// TerminateWorkflow call has to run after the closure returns so that
 	// the DB tx unwinds before we make the second remote call. nil means
 	// no timeout occurred and the normal flow continues.
@@ -2305,29 +2505,6 @@ func (uih UpdateInstanceHandler) handleReboot(c echo.Context, logger *zerolog.Lo
 		if serr != nil {
 			logger.Error().Err(serr).Msg("error creating Status Detail DB entry")
 			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to create Status Detail for Instance reboot", nil)
-		}
-
-		// Get the instance subnets record from the db
-		ifcDAO := cdbm.NewInterfaceDAO(uih.dbSession)
-		retifc, _, derr = ifcDAO.GetAll(ctx, tx, cdbm.InterfaceFilterInput{InstanceIDs: []uuid.UUID{instance.ID}}, cdbp.PageInput{}, []string{cdbm.SubnetRelationName, cdbm.VpcRelationName, cdbm.VpcPrefixRelationName})
-		if derr != nil {
-			logger.Error().Err(derr).Msg("error retrieving Instance Subnets Details from DB")
-			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Instance Subnets for Instance", nil)
-		}
-
-		// Get the ssh key group instance associations record from the db
-		skgiaDAO := cdbm.NewSSHKeyGroupInstanceAssociationDAO(uih.dbSession)
-		skgias, _, derr := skgiaDAO.GetAll(ctx, nil, cdbm.SSHKeyGroupInstanceAssociationFilterInput{
-			SiteIDs:     []uuid.UUID{instance.Site.ID},
-			InstanceIDs: []uuid.UUID{instance.ID},
-		}, cdbp.PageInput{}, []string{cdbm.SSHKeyGroupRelationName})
-		if derr != nil {
-			logger.Error().Err(derr).Msg("error retrieving ssh key group instance association Details from DB")
-			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve SSH Key Group Instance Association for Instance", nil)
-		}
-
-		for _, skgia := range skgias {
-			dbskgs = append(dbskgs, *skgia.SSHKeyGroup)
 		}
 
 		// Get status details
@@ -2404,24 +2581,10 @@ func (uih UpdateInstanceHandler) handleReboot(c echo.Context, logger *zerolog.Lo
 		return timeoutResp()
 	}
 
-	// A reboot leaves the Instance's SpectrumX Attachments untouched, so load them rather
-	// than returning an empty array that contradicts the GET immediately afterward.
-	sxaDAO := cdbm.NewSpectrumXAttachmentDAO(uih.dbSession)
-	sxas, _, serr := sxaDAO.GetAll(reqCtx, nil, cdbm.SpectrumXAttachmentFilterInput{
-		InstanceIDs: []uuid.UUID{ui.ID},
-	}, cdbp.PageInput{
-		OrderBy: &cdbp.OrderBy{Field: cdbm.SpectrumXAttachmentOrderByDefault, Order: cdbp.OrderAscending},
-		Limit:   cutil.GetPtr(cdbp.TotalLimit),
-	}, []string{cdbm.SpectrumXPartitionRelationName})
-	if serr != nil {
-		logger.Error().Err(serr).Msg("error retrieving SpectrumX Attachments for rebooted Instance")
-		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve SpectrumX Attachments for Instance", nil)
-	}
-
 	// Create response
-	apiInstance := model.NewAPIInstance(ui, instance.Site, retifc, nil, sxas, nil, nil, dbskgs, ssds)
+	apiInstance := model.NewAPIInstance(ui, instance.Site, retifc, ibIfcs, sxas, desds, nvlIfcs, dbskgs, ssds)
 	if ui.NetworkSecurityGroupID == nil {
-		err = AttachVpcNsgPropagationDetailsToApiInstance(c, reqCtx, logger, uih.dbSession, ui, retifc, apiInstance)
+		err = AttachVpcNsgPropagationDetailsToApiInstance(c, ctx, logger, uih.dbSession, ui, retifc, apiInstance)
 		if err != nil {
 			logger.Error().Err(err).Msg("failed to attach VPC NSG propagation details to rebooted Instance response")
 			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve VPC NSG propagation details for Instance", nil)
@@ -2444,6 +2607,37 @@ func (uih UpdateInstanceHandler) buildInstanceUpdateRequestOsConfig(c echo.Conte
 
 	ctx := c.Request().Context()
 
+	// The Instance boots from its DHCP Option Set's boot URL, so it has no OS or iPXE script.
+	bootDhcpOptionSetID := apiRequest.BootDhcpOptionSetID(instance)
+	if bootDhcpOptionSetID != nil {
+		err := apiRequest.ValidateAndSetOperatingSystemData(uih.cfg, instance, nil)
+		if err != nil {
+			logger.Error().Err(err).Msg("failed to validate OperatingSystem")
+			return nil, nil, cutil.NewAPIError(http.StatusBadRequest, "Failed to validate OperatingSystem data", err)
+		}
+
+		userData := instance.UserData
+		if apiRequest.UserData != nil {
+			userData = apiRequest.UserData
+		}
+
+		phoneHomeEnabled := instance.PhoneHomeEnabled
+		if apiRequest.PhoneHomeEnabled != nil {
+			phoneHomeEnabled = *apiRequest.PhoneHomeEnabled
+		}
+
+		return &corev1.InstanceOperatingSystemConfig{
+			RunProvisioningInstructionsOnEveryBoot: true,
+			PhoneHomeEnabled:                       phoneHomeEnabled,
+			Variant: &corev1.InstanceOperatingSystemConfig_External{
+				External: &corev1.ExternalBoot{
+					DhcpOptionSetId: &corev1.DhcpOptionSetId{Value: *bootDhcpOptionSetID},
+				},
+			},
+			UserData: userData,
+		}, nil, nil
+	}
+
 	// The OS is being cleared.
 	if apiRequest.OperatingSystemID != nil && *apiRequest.OperatingSystemID == "" {
 
@@ -2452,8 +2646,13 @@ func (uih UpdateInstanceHandler) buildInstanceUpdateRequestOsConfig(c echo.Conte
 			return nil, nil, cutil.NewAPIError(http.StatusBadRequest, "Failed to validate OperatingSystem data", err)
 		}
 
+		alwaysBootWithCustomIpxe := instance.AlwaysBootWithCustomIpxe
+		if apiRequest.AlwaysBootWithCustomIpxe != nil {
+			alwaysBootWithCustomIpxe = *apiRequest.AlwaysBootWithCustomIpxe
+		}
+
 		return &corev1.InstanceOperatingSystemConfig{
-			RunProvisioningInstructionsOnEveryBoot: instance.AlwaysBootWithCustomIpxe,
+			RunProvisioningInstructionsOnEveryBoot: alwaysBootWithCustomIpxe,
 			PhoneHomeEnabled:                       *apiRequest.PhoneHomeEnabled, // Set by the earlier call to ValidateAndSetOperatingSystemData
 			Variant: &corev1.InstanceOperatingSystemConfig_Ipxe{
 				Ipxe: &corev1.InlineIpxe{
@@ -2645,6 +2844,37 @@ func (uih UpdateInstanceHandler) buildInstanceUpdateRequestOsConfig(c echo.Conte
 	}, osID, nil
 }
 
+func hasCurrentNVLinkBindings(rows []cdbm.NVLinkInterface) bool {
+	for _, row := range rows {
+		if row.Status != cdbm.NVLinkInterfaceStatusDeleting {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesNVLinkAssignments(requested []model.APINVLinkInterfaceCreateOrUpdateRequest, existing []cdbm.NVLinkInterface) bool {
+	byGPU := make(map[int]uuid.UUID, len(requested))
+	for _, binding := range requested {
+		_, duplicate := byGPU[binding.DeviceInstance]
+		if duplicate {
+			return false
+		}
+		byGPU[binding.DeviceInstance] = uuid.MustParse(binding.NVLinkLogicalPartitionID)
+	}
+	for _, row := range existing {
+		if row.Status == cdbm.NVLinkInterfaceStatusDeleting {
+			continue
+		}
+		id, ok := byGPU[row.DeviceInstance]
+		if !ok || id != row.NVLinkLogicalPartitionID {
+			return false
+		}
+		delete(byGPU, row.DeviceInstance)
+	}
+	return len(byGPU) == 0
+}
+
 // Handle godoc
 // @Summary Update an existing Instance
 // @Description Update an existing Instance for the org
@@ -2714,7 +2944,7 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 	instanceDAO := cdbm.NewInstanceDAO(uih.dbSession)
 
 	// Check that Instance exists
-	instance, err := instanceDAO.GetByID(ctx, nil, instanceID, []string{cdbm.SiteRelationName, cdbm.TenantRelationName, cdbm.VpcRelationName, cdbm.MachineRelationName})
+	instance, err := instanceDAO.GetByID(ctx, nil, instanceID, []string{cdbm.SiteRelationName, cdbm.TenantRelationName, cdbm.VpcRelationName, cdbm.MachineRelationName}, false)
 	if err != nil {
 		logger.Warn().Err(err).Msg("error retrieving Instance DB entity")
 		return cutil.NewAPIErrorResponse(c, http.StatusNotFound, "Could not retrieve Instance to update", nil)
@@ -2856,6 +3086,15 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 		nsgID = cutil.GetPtr(nsg.ID)
 	}
 
+	var dhcpOptionSetID *uuid.UUID
+	if apiRequest.DhcpOptionSetID != nil {
+		id, apiErr := getDhcpOptionSetIDForInstance(ctx, logger, uih.dbSession, *apiRequest.DhcpOptionSetID, site.ID, tenant.ID)
+		if apiErr != nil {
+			return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
+		}
+		dhcpOptionSetID = id
+	}
+
 	// Validate Interfaces if present
 	sbDAO := cdbm.NewSubnetDAO(uih.dbSession)
 	vpDAO := cdbm.NewVpcPrefixDAO(uih.dbSession)
@@ -2935,6 +3174,7 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 			requestedSxpIDs = append(requestedSxpIDs, partitionID)
 		}
 	}
+	sxpByID := make(map[uuid.UUID]*cdbm.SpectrumXPartition, len(requestedSxpIDs))
 	if len(requestedSxpIDs) > 0 {
 		requestedSxps, _, sxpErr := cdbm.NewSpectrumXPartitionDAO(uih.dbSession).GetAll(ctx, nil, cdbm.SpectrumXPartitionFilterInput{
 			SpectrumXPartitionIDs: requestedSxpIDs,
@@ -2944,9 +3184,8 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve SpectrumX Partitions from DB by IDs", nil)
 		}
 
-		sxpByID := make(map[uuid.UUID]cdbm.SpectrumXPartition, len(requestedSxps))
-		for _, sxp := range requestedSxps {
-			sxpByID[sxp.ID] = sxp
+		for i := range requestedSxps {
+			sxpByID[requestedSxps[i].ID] = &requestedSxps[i]
 		}
 
 		for _, partitionID := range requestedSxpIDs {
@@ -2961,7 +3200,7 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 				return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("SpectrumX Partition: %v specified in spectrumXAttachments request does not belong to Site", partitionID), nil)
 			}
 			if sxp.Status != cdbm.SpectrumXPartitionStatusReady {
-				logger.Warn().Msg(fmt.Sprintf("SpectrumXPartition: %v specified in request data is not in Ready state", partitionID))
+				logger.Warn().Msgf("SpectrumXPartition: %v specified in request data is not in Ready state", partitionID)
 				return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("SpectrumX Partition: %v specified in request data is not in Ready state", partitionID), nil)
 			}
 		}
@@ -3082,22 +3321,22 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 			}
 
 			if subnet.TenantID != tenant.ID {
-				logger.Warn().Msg(fmt.Sprintf("Subnet: %v specified in request is not owned by Tenant", subnetID))
+				logger.Warn().Msgf("Subnet: %v specified in request is not owned by Tenant", subnetID)
 				return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("Subnet: %v specified in request is not owned by Tenant", subnetID), nil)
 			}
 
 			if subnet.ControllerNetworkSegmentID == nil || subnet.Status != cdbm.SubnetStatusReady {
-				logger.Warn().Msg(fmt.Sprintf("Subnet: %v specified in request data is not in Ready state", subnetID))
+				logger.Warn().Msgf("Subnet: %v specified in request data is not in Ready state", subnetID)
 				return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("Subnet: %v specified in request data is not in Ready state", subnetID), nil)
 			}
 
 			if subnet.VpcID != vpc.ID {
-				logger.Warn().Msg(fmt.Sprintf("Subnet: %v specified in request does not match with VPC", subnetID))
+				logger.Warn().Msgf("Subnet: %v specified in request does not match with VPC", subnetID)
 				return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("Subnet: %v specified in request does not match with VPC", subnetID), nil)
 			}
 
 			if vpc.NetworkVirtualizationType != nil && *vpc.NetworkVirtualizationType != cdbm.VpcEthernetVirtualizer {
-				logger.Warn().Msg(fmt.Sprintf("VPC: %v specified in request must have Ethernet network virtualization type in order to create Subnet based interfaces", instance.VpcID))
+				logger.Warn().Msgf("VPC: %v specified in request must have Ethernet network virtualization type in order to create Subnet based interfaces", instance.VpcID)
 				return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("VPC: %v specified in request must have Ethernet network virtualization type in order to create Subnet based interfaces", instance.VpcID), nil)
 			}
 
@@ -3135,12 +3374,12 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 			}
 
 			if vpcPrefix.Status != cdbm.VpcPrefixStatusReady {
-				logger.Warn().Msg(fmt.Sprintf("VPC Prefix: %v specified in request data is not in Ready state", vpcPrefixID))
+				logger.Warn().Msgf("VPC Prefix: %v specified in request data is not in Ready state", vpcPrefixID)
 				return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("VPC Prefix: %v specified in request data is not in Ready state", vpcPrefixID), nil)
 			}
 
 			if vpcPrefix.SiteID != site.ID {
-				logger.Warn().Msg(fmt.Sprintf("VPC Prefix: %v specified in request does not belong to Site", vpcPrefixID))
+				logger.Warn().Msgf("VPC Prefix: %v specified in request does not belong to Site", vpcPrefixID)
 				return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("VPC Prefix: %v specified in request does not belong to Site", vpcPrefixID), nil)
 			}
 
@@ -3181,7 +3420,7 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 			}
 
 			if vpc.NetworkVirtualizationType == nil || *vpc.NetworkVirtualizationType != cdbm.VpcFNN {
-				logger.Warn().Msg(fmt.Sprintf("VPC: %v specified in request must have FNN network virtualization type in order to create VPC Prefix based interfaces", instance.VpcID))
+				logger.Warn().Msgf("VPC: %v specified in request must have FNN network virtualization type in order to create VPC Prefix based interfaces", instance.VpcID)
 				return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("VPC: %v specified in request must have FNN network virtualization type in order to create VPC Prefix based interfaces", instance.VpcID), nil)
 			}
 
@@ -3217,7 +3456,7 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 			interfaceVpcID := uuid.MustParse(*ifc.VpcID)
 			interfaceVpc := interfaceVpcIDMap[interfaceVpcID]
 			if vpc.NetworkVirtualizationType == nil || *vpc.NetworkVirtualizationType != cdbm.VpcFNN {
-				logger.Warn().Msg(fmt.Sprintf("VPC: %v specified in request must have FNN network virtualization type in order to create VPC based interfaces", instance.VpcID))
+				logger.Warn().Msgf("VPC: %v specified in request must have FNN network virtualization type in order to create VPC based interfaces", instance.VpcID)
 				return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("VPC: %v specified in request must have FNN network virtualization type in order to create VPC based interfaces", instance.VpcID), nil)
 			}
 
@@ -3361,17 +3600,17 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 		}
 
 		if ibp.SiteID != site.ID {
-			logger.Warn().Msg(fmt.Sprintf("InfiniBandPartition: %v specified in request does not match with Instance Site", ibpID))
+			logger.Warn().Msgf("InfiniBandPartition: %v specified in request does not match with Instance Site", ibpID)
 			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("InfiniBand Partition: %v specified in request does not match with Instance Site", ibpID), nil)
 		}
 
 		if ibp.TenantID != tenant.ID {
-			logger.Warn().Msg(fmt.Sprintf("InfiniBandPartition: %v specified in request is not owned by Tenant", ibpID))
+			logger.Warn().Msgf("InfiniBandPartition: %v specified in request is not owned by Tenant", ibpID)
 			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("InfiniBand Partition: %v specified in request is not owned by Tenant", ibpID), nil)
 		}
 
 		if ibp.ControllerIBPartitionID == nil || ibp.Status != cdbm.InfiniBandPartitionStatusReady {
-			logger.Warn().Msg(fmt.Sprintf("InfiniBandPartition: %v specified in request data is not in Ready state", ibpID))
+			logger.Warn().Msgf("InfiniBandPartition: %v specified in request data is not in Ready state", ibpID)
 			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("InfiniBand Partition: %v specified in request data is not in Ready state", ibpID), nil)
 		}
 	}
@@ -3444,12 +3683,16 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 
 		if des.TenantID != tenant.ID {
 			logger.Warn().Str("DPU Extension Service ID", desID.String()).Msg("DPU Extension Service does not belong to current Tenant")
-			return cutil.NewAPIErrorResponse(c, http.StatusForbidden, fmt.Sprintf("DPU Extension Service: %s does not belong to current Tenant", desID.String()), nil)
+			return cutil.NewAPIErrorResponse(c, http.StatusForbidden, fmt.Sprintf("DPU Extension Service: %s does not belong to current Tenant", desID), nil)
 		}
 
 		if des.SiteID != site.ID {
 			logger.Warn().Str("Site ID", site.ID.String()).Str("DPU Extension Service ID", desID.String()).Msg("DPU Extension Service does not belong to Site")
-			return cutil.NewAPIErrorResponse(c, http.StatusForbidden, fmt.Sprintf("DPU Extension Service: %s does not belong to Site where Instance is being created", desID.String()), nil)
+			return cutil.NewAPIErrorResponse(c, http.StatusForbidden, fmt.Sprintf("DPU Extension Service: %s does not belong to Site where Instance is being created", desID), nil)
+		}
+
+		if des.DeploymentType == cdbm.DpuExtensionServiceDeploymentTypeBaseline {
+			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Baseline DPU Extension Services cannot be attached to Instances", nil)
 		}
 
 		versionFound := false
@@ -3460,21 +3703,24 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 			}
 		}
 		if !versionFound {
-			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("Version: %s was not found for DPU Extension Service: %s", adesdr.Version, desID.String()), nil)
+			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("Version: %s was not found for DPU Extension Service: %s", adesdr.Version, desID), nil)
 		}
 	}
 
-	if len(apiRequest.NVLinkInterfaces) > 0 {
+	const defaultNVLinkUpdateError = "Cannot update NVLink Interfaces if VPC has default NVLink Logical Partition and NVLink Interfaces already exist for the Instance"
+	if apiRequest.NVLinkInterfaces != nil && vpc.NVLinkLogicalPartitionID != nil {
 		nvlIfcDAO := cdbm.NewNVLinkInterfaceDAO(uih.dbSession)
-		nvlIfcs, _, err := nvlIfcDAO.GetAll(ctx, nil, cdbm.NVLinkInterfaceFilterInput{InstanceIDs: []uuid.UUID{instance.ID}}, cdbp.PageInput{}, nil)
+		nvlIfcs, _, err := nvlIfcDAO.GetAll(ctx, nil,
+			cdbm.NVLinkInterfaceFilterInput{InstanceIDs: []uuid.UUID{instance.ID}},
+			cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
 		if err != nil {
 			logger.Error().Err(err).Msg("error retrieving NVLink Interfaces from DB for Instance")
 			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve NVLink Interfaces for Instance", nil)
 		}
 
-		// Discard if VPC has default NVLink Logical Partition specified and NVLink Interfaces are exists
-		if len(nvlIfcs) > 0 && vpc.NVLinkLogicalPartitionID != nil {
-			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Cannot update NVLink Interfaces if VPC has default NVLink Logical Partition and NVLink Interfaces already exist for the Instance", nil)
+		// A VPC default permits the first assignment and exact repeats of current bindings.
+		if hasCurrentNVLinkBindings(nvlIfcs) && !matchesNVLinkAssignments(apiRequest.NVLinkInterfaces, nvlIfcs) {
+			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, defaultNVLinkUpdateError, nil)
 		}
 	}
 
@@ -3507,7 +3753,6 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 	}
 
 	// Validate each NVLink Logical Partition
-	dbnvlic := []cdbm.NVLinkInterface{}
 	for _, nvlifc := range apiRequest.NVLinkInterfaces {
 		nvllpID := uuid.MustParse(nvlifc.NVLinkLogicalPartitionID)
 
@@ -3518,21 +3763,19 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 		}
 
 		if nvllp.SiteID != instance.SiteID {
-			logger.Warn().Msg(fmt.Sprintf("NVLink Logical Partition: %v specified in request does not match with Instance Site", nvllpID))
+			logger.Warn().Msgf("NVLink Logical Partition: %v specified in request does not match with Instance Site", nvllpID)
 			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("NVLink Logical Partition: %v specified in request does not match with Instance Site", nvllpID), nil)
 		}
 
 		if nvllp.TenantID != instance.TenantID {
-			logger.Warn().Msg(fmt.Sprintf("NVLink Logical Partition: %v specified in request data is not owned by Tenant", nvllpID))
+			logger.Warn().Msgf("NVLink Logical Partition: %v specified in request data is not owned by Tenant", nvllpID)
 			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("NVLink Logical Partition: %v specified in request data is not owned by Tenant", nvllpID), nil)
 		}
 
 		if nvllp.Status != cdbm.NVLinkLogicalPartitionStatusReady {
-			logger.Warn().Msg(fmt.Sprintf("NVLink Logical Partition: %v specified in request data is not in Ready state", nvllpID))
+			logger.Warn().Msgf("NVLink Logical Partition: %v specified in request data is not in Ready state", nvllpID)
 			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("NVLink Logical Partition: %v specified in request data is not in Ready state", nvllpID), nil)
 		}
-
-		dbnvlic = append(dbnvlic, cdbm.NVLinkInterface{NVLinkLogicalPartitionID: nvllp.ID, DeviceInstance: nvlifc.DeviceInstance})
 	}
 
 	// Validate NVLink interfaces if Instance Type has NVLink (GPU) Capability
@@ -3581,19 +3824,15 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 	var ui *cdbm.Instance
 	var newdbIfcs []cdbm.Interface
 	var newIbIfcs []cdbm.InfiniBandInterface
-	var newNvlIfcs []cdbm.NVLinkInterface
 	var updateDesds []cdbm.DpuExtensionServiceDeployment
 	var existingIfcs []cdbm.Interface
 	var existingIbIfcs []cdbm.InfiniBandInterface
-	var existingNvlIfcs []cdbm.NVLinkInterface
 	var newOrExistingIbIfcs []cdbm.InfiniBandInterface
 	var newOrExistingNvlIfcs []cdbm.NVLinkInterface
 	var newOrExistingSxAs []cdbm.SpectrumXAttachment
 	var dbskgs []cdbm.SSHKeyGroup
 	var ssds []cdbm.StatusDetail
 	reqCtx := ctx
-	reIssueInfiniBandInterfaces := false
-	reIssueNVLinkInterfaces := false
 
 	// timeoutResp lets the closure signal a post-rollback handler — the
 	// TerminateWorkflow call has to run after the closure returns so that
@@ -3670,6 +3909,7 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 					Description:              apiRequest.Description,
 					OperatingSystemID:        osID,
 					IpxeScript:               apiRequest.IpxeScript,
+					DhcpOptionSetID:          dhcpOptionSetID,
 					AlwaysBootWithCustomIpxe: apiRequest.AlwaysBootWithCustomIpxe,
 					NetworkSecurityGroupID:   nsgID,
 					PhoneHomeEnabled:         apiRequest.PhoneHomeEnabled,
@@ -3691,6 +3931,16 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 		// If this request is attempting to clear the OS for the instance, set it.
 		if apiRequest.OperatingSystemID != nil && *apiRequest.OperatingSystemID == "" {
 			clearInput.OperatingSystemID = true
+			shouldClear = true
+		}
+
+		// A DHCP Option Set replaces the OS and iPXE script, and an OS or iPXE script replaces the set.
+		if osConfig.GetExternal() != nil {
+			clearInput.OperatingSystemID = true
+			clearInput.IpxeScript = true
+			shouldClear = true
+		} else if instance.DhcpOptionSetID != nil {
+			clearInput.DhcpOptionSetID = true
 			shouldClear = true
 		}
 
@@ -3732,10 +3982,10 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 
 		// Get the existing ssh key group instance associations records from the db
 		skgiaDAO := cdbm.NewSSHKeyGroupInstanceAssociationDAO(uih.dbSession)
-		skgias, _, derr := skgiaDAO.GetAll(ctx, nil, cdbm.SSHKeyGroupInstanceAssociationFilterInput{
+		skgias, _, derr := skgiaDAO.GetAll(ctx, tx, cdbm.SSHKeyGroupInstanceAssociationFilterInput{
 			SiteIDs:     []uuid.UUID{site.ID},
 			InstanceIDs: []uuid.UUID{instanceID},
-		}, cdbp.PageInput{}, []string{cdbm.SSHKeyGroupRelationName})
+		}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, []string{cdbm.SSHKeyGroupRelationName})
 		if derr != nil {
 			logger.Error().Err(derr).Msg("error retrieving ssh key group instance association Details from DB")
 			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve SSH Key Group Instance Association for Instance", nil)
@@ -3860,7 +4110,16 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 		// OrderAscending is our best-effort to make sure we send
 		// NICo the interfaces in the order it originally received them
 		// so the config doesn't get rejected.
-		existingIfcs, _, derr = ifcDAO.GetAll(ctx, tx, cdbm.InterfaceFilterInput{InstanceIDs: []uuid.UUID{instance.ID}}, cdbp.PageInput{OrderBy: &cdbp.OrderBy{Field: cdbm.InterfaceOrderByCreated, Order: cdbp.OrderAscending}}, []string{cdbm.SubnetRelationName, cdbm.VpcRelationName, cdbm.VpcPrefixRelationName})
+		existingIfcs, _, derr = ifcDAO.GetAll(
+			ctx,
+			tx,
+			cdbm.InterfaceFilterInput{InstanceIDs: []uuid.UUID{instance.ID}},
+			cdbp.PageInput{
+				OrderBy: &cdbp.OrderBy{Field: cdbm.InterfaceOrderByCreated, Order: cdbp.OrderAscending},
+				Limit:   cutil.GetPtr(cdbp.TotalLimit),
+			},
+			[]string{cdbm.SubnetRelationName, cdbm.VpcRelationName, cdbm.VpcPrefixRelationName},
+		)
 		if derr != nil {
 			logger.Error().Err(derr).Msg("failed to retrieve current Ethernet Interfaces details for Instance")
 			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve current Ethernet Interfaces for Instance, DB error", nil)
@@ -3989,13 +4248,23 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 			existingIfcs = unmatchedIfcs
 		default:
 			newdbIfcs = existingIfcs
+			existingIfcs = nil
 		}
 
 		// Create new InfiniBand Interface records in the DB if specified in request
 		ibiDAO := cdbm.NewInfiniBandInterfaceDAO(uih.dbSession)
 
 		// OrderAscending is our best-effort to make sure we send NICo the interfaces in the order it originally received them. so the config doesn't get rejected
-		existingIbIfcs, _, derr = ibiDAO.GetAll(ctx, tx, cdbm.InfiniBandInterfaceFilterInput{InstanceIDs: []uuid.UUID{instanceID}}, cdbp.PageInput{OrderBy: &cdbp.OrderBy{Field: cdbm.InfiniBandInterfaceOrderByCreated, Order: cdbp.OrderAscending}}, nil)
+		existingIbIfcs, _, derr = ibiDAO.GetAll(
+			ctx,
+			tx,
+			cdbm.InfiniBandInterfaceFilterInput{InstanceIDs: []uuid.UUID{instanceID}},
+			cdbp.PageInput{
+				OrderBy: &cdbp.OrderBy{Field: cdbm.InfiniBandInterfaceOrderByCreated, Order: cdbp.OrderAscending},
+				Limit:   cutil.GetPtr(cdbp.TotalLimit),
+			},
+			[]string{cdbm.InfiniBandPartitionRelationName},
+		)
 		if derr != nil {
 			logger.Error().Err(derr).Msg("failed to retrieve InfinibandInterface details for Instance")
 			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Infiniband Interfaces for Instance, DB error", nil)
@@ -4003,112 +4272,93 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 
 		if apiRequest.InfiniBandInterfaces != nil {
 
+			// An explicit InfiniBandInterfaces list (including empty []) replaces the instance's IB interfaces.
+			// Omitting the field (nil) preserves existing interfaces.
 			// Bucket existing InfiniBand rows by (partition ID, device name, device instance) so we can align with the incoming request.
-			existingIbIfcMap := make(map[string][]cdbm.InfiniBandInterface)
+			existingIbIfcByKey := make(map[string]cdbm.InfiniBandInterface)
 
 			// There can be multiple historical rows per key; Ordering existingIbIfcs by Created ascending makes the slice per key chronological.
+			// Keep only the most recent non-Deleting row per key for reuse.
 			for i := range existingIbIfcs {
+				if existingIbIfcs[i].Status == cdbm.InfiniBandInterfaceStatusDeleting {
+					continue
+				}
 				key := fmt.Sprintf("%s:%s:%d", existingIbIfcs[i].InfiniBandPartitionID.String(), existingIbIfcs[i].Device, existingIbIfcs[i].DeviceInstance)
-				existingIbIfcMap[key] = append(existingIbIfcMap[key], existingIbIfcs[i])
+				existingIbIfcByKey[key] = existingIbIfcs[i]
 			}
 
-			existingReadyIbIfcsCount := 0
-			existingPendingIbIfcsCount := 0
-			existingDeletingIbIfcsCount := 0
+			retainedIbIfcIDs := map[uuid.UUID]bool{}
 
+			// For each requested interface, reuse the most recent non-Deleting row only if it's Ready
+			// or a fresh Pending (within sync grace window). Everything else falls through to create new Pending.
 			for _, apiIbIfc := range apiRequest.InfiniBandInterfaces {
 				key := fmt.Sprintf("%s:%s:%d", apiIbIfc.InfiniBandPartitionID, apiIbIfc.Device, apiIbIfc.DeviceInstance)
-				existingIbIfcsForKey := existingIbIfcMap[key]
+				existing, reusable := existingIbIfcByKey[key]
 
-				// Check the status of the most recent InfiniBand interface for this (partition, device, device instance) key.
-				if len(existingIbIfcsForKey) > 0 {
-					mostRecentIbIfc := existingIbIfcsForKey[len(existingIbIfcsForKey)-1]
-					if mostRecentIbIfc.Status == cdbm.InfiniBandInterfaceStatusReady {
-						// This interface is already ready, we don't need to re-issue the InfiniBand interface
-						existingReadyIbIfcsCount++
-					} else {
-						if mostRecentIbIfc.Updated.After(time.Now().Add(-InfiniBandInterfaceStatusSyncGraceWindow)) {
-							switch mostRecentIbIfc.Status {
-							case cdbm.InfiniBandInterfaceStatusPending:
-								existingPendingIbIfcsCount++
-							case cdbm.InfiniBandInterfaceStatusDeleting:
-								existingDeletingIbIfcsCount++
-							case cdbm.InfiniBandInterfaceStatusError:
-								reIssueInfiniBandInterfaces = true
-							}
-						} else {
-							reIssueInfiniBandInterfaces = true
-						}
-					}
-				} else {
-					// No existing InfiniBand interface found for this InfiniBand Partition ID, Device and Device Instance
-					reIssueInfiniBandInterfaces = true
-				}
-			}
-
-			// If we're here and we're not re-issuing InfiniBand interfaces, we need to check if the number of existing InfiniBand interfaces in transition is different from the number of InfiniBand interfaces in the request
-			// Assumptions:
-			// - There can be no more than 4 InfiniBand Interfaces in Ready state
-			// - There can be no more than 4 InfiniBand Interfaces in Pending state
-			// - There can more than 4 InfiniBand Interfaces in Deleting state, in multiples of 4
-			// - There cannot be Ready and Pending InfiniBand Interfaces at the same time
-			// - There cannot be Ready and Deleting InfiniBand Interfaces at the same time
-			if !reIssueInfiniBandInterfaces {
-				if existingReadyIbIfcsCount > 0 && existingReadyIbIfcsCount != len(apiRequest.InfiniBandInterfaces) {
-					reIssueInfiniBandInterfaces = true
-				} else if existingPendingIbIfcsCount > 0 && existingPendingIbIfcsCount != len(apiRequest.InfiniBandInterfaces) {
-					reIssueInfiniBandInterfaces = true
-				} else if existingDeletingIbIfcsCount > 0 && existingDeletingIbIfcsCount != len(apiRequest.InfiniBandInterfaces) {
-					reIssueInfiniBandInterfaces = true
-				}
-			}
-
-			if reIssueInfiniBandInterfaces {
-				for _, apiibifc := range apiRequest.InfiniBandInterfaces {
-					// NOTE: This is redundant due to earlier validation, but we handle it anyway
-					ibpID, err := uuid.Parse(apiibifc.InfiniBandPartitionID)
-					if err != nil {
-						logger.Error().Err(err).Msg("failed to parse InfinibandPartitionID")
-						return cutil.NewAPIError(http.StatusBadRequest, fmt.Sprintf("Failed to parse InfiniBand Partition ID specified in request: %s", apiibifc.InfiniBandPartitionID), nil)
-					}
-
-					dbibifc, err := ibiDAO.Create(ctx, tx, cdbm.InfiniBandInterfaceCreateInput{
-						InstanceID:            instanceID,
-						SiteID:                site.ID,
-						InfiniBandPartitionID: ibpID,
-						Device:                apiibifc.Device,
-						Vendor:                apiibifc.Vendor,
-						DeviceInstance:        apiibifc.DeviceInstance,
-						IsPhysical:            apiibifc.IsPhysical,
-						VirtualFunctionID:     apiibifc.VirtualFunctionID,
-						Status:                cdbm.InfiniBandInterfaceStatusPending,
-						CreatedBy:             dbUser.ID,
-					})
-
-					if err != nil {
-						logger.Error().Err(err).Msg("failed to create Infiniband Interface record in DB")
-						return cutil.NewAPIError(http.StatusInternalServerError, "Failed to create Infiniband Interface for Instance, DB error", nil)
-					}
-
-					newIbIfcs = append(newIbIfcs, *dbibifc)
-				}
-
-				// Keep Updated unchanged for deleting rows so reissues do not defer inventory cleanup.
-				for i := range existingIbIfcs {
-					if existingIbIfcs[i].Status == cdbm.InfiniBandInterfaceStatusDeleting {
+				if reusable {
+					// Retain only Ready or fresh Pending (updated within sync grace window)
+					if existing.Status == cdbm.InfiniBandInterfaceStatusReady ||
+						(existing.Status == cdbm.InfiniBandInterfaceStatusPending &&
+							existing.Updated.After(time.Now().Add(-InfiniBandInterfaceStatusSyncGraceWindow))) {
+						retainedIbIfcIDs[existing.ID] = true
+						newIbIfcs = append(newIbIfcs, existing)
 						continue
 					}
-					existingIbIfcs[i].Status = cdbm.InfiniBandInterfaceStatusDeleting
-					_, err = ibiDAO.Update(ctx, tx, cdbm.InfiniBandInterfaceUpdateInput{
-						InfiniBandInterfaceID: existingIbIfcs[i].ID,
-						Status:                cutil.GetPtr(cdbm.InfiniBandInterfaceStatusDeleting),
-					})
-					if err != nil {
-						logger.Error().Err(err).Msg("failed to update Infiniband Interface record in DB")
-						return cutil.NewAPIError(http.StatusInternalServerError, "Failed to update Infiniband Interface for Instance, DB error", nil)
-					}
+					// Otherwise (Error or stale Pending) fall through to create new Pending
 				}
+
+				// Create new Pending row (either no existing match, or reissue needed)
+				ibpID, err := uuid.Parse(apiIbIfc.InfiniBandPartitionID)
+				if err != nil {
+					logger.Error().Err(err).Msg("failed to parse InfinibandPartitionID")
+					return cutil.NewAPIError(http.StatusBadRequest, fmt.Sprintf("Failed to parse InfiniBand Partition ID specified in request: %s", apiIbIfc.InfiniBandPartitionID), nil)
+				}
+
+				dbibifc, err := ibiDAO.Create(ctx, tx, cdbm.InfiniBandInterfaceCreateInput{
+					InstanceID:            instanceID,
+					SiteID:                site.ID,
+					InfiniBandPartitionID: ibpID,
+					Device:                apiIbIfc.Device,
+					Vendor:                apiIbIfc.Vendor,
+					DeviceInstance:        apiIbIfc.DeviceInstance,
+					IsPhysical:            apiIbIfc.IsPhysical,
+					VirtualFunctionID:     apiIbIfc.VirtualFunctionID,
+					Status:                cdbm.InfiniBandInterfaceStatusPending,
+					CreatedBy:             dbUser.ID,
+				})
+				if err != nil {
+					logger.Error().Err(err).Msg("failed to create Infiniband Interface record in DB")
+					return cutil.NewAPIError(http.StatusInternalServerError, "Failed to create Infiniband Interface for Instance, DB error", nil)
+				}
+				dbibifc.InfiniBandPartition = ibpIDMap[ibpID]
+				newIbIfcs = append(newIbIfcs, *dbibifc)
 			}
+
+			// Mark any existing non-Deleting interface that was not retained as Deleting.
+			// Also build filteredIbIfcs in the same pass (preserve Deleting rows for response).
+			filteredIbIfcs := make([]cdbm.InfiniBandInterface, 0, len(existingIbIfcs))
+			for i := range existingIbIfcs {
+				if existingIbIfcs[i].Status == cdbm.InfiniBandInterfaceStatusDeleting {
+					filteredIbIfcs = append(filteredIbIfcs, existingIbIfcs[i])
+					continue
+				}
+				if retainedIbIfcIDs[existingIbIfcs[i].ID] {
+					// Retained non-Deleting: don't add to filtered (already in newIbIfcs)
+					continue
+				}
+				// Unretained non-Deleting: mark Deleting and keep for response
+				existingIbIfcs[i].Status = cdbm.InfiniBandInterfaceStatusDeleting
+				_, err := ibiDAO.Update(ctx, tx, cdbm.InfiniBandInterfaceUpdateInput{
+					InfiniBandInterfaceID: existingIbIfcs[i].ID,
+					Status:                cutil.GetPtr(cdbm.InfiniBandInterfaceStatusDeleting),
+				})
+				if err != nil {
+					logger.Error().Err(err).Msg("failed to update Infiniband Interface record in DB")
+					return cutil.NewAPIError(http.StatusInternalServerError, "Failed to update Infiniband Interface for Instance, DB error", nil)
+				}
+				filteredIbIfcs = append(filteredIbIfcs, existingIbIfcs[i])
+			}
+			existingIbIfcs = filteredIbIfcs
 		}
 
 		// Sync SpectrumX Attachments. A nil request list leaves the persisted rows untouched;
@@ -4121,7 +4371,7 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 		}, cdbp.PageInput{
 			OrderBy: &cdbp.OrderBy{Field: cdbm.SpectrumXAttachmentOrderByDefault, Order: cdbp.OrderAscending},
 			Limit:   cutil.GetPtr(cdbp.TotalLimit),
-		}, nil)
+		}, []string{cdbm.SpectrumXPartitionRelationName})
 		if derr != nil {
 			logger.Error().Err(derr).Msg("failed to retrieve SpectrumX Attachment details for Instance")
 			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve SpectrumX Attachments for Instance, DB error", nil)
@@ -4191,6 +4441,7 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 							}
 						}
 
+						updated.SpectrumXPartition = existing.SpectrumXPartition
 						newOrExistingSxAs = append(newOrExistingSxAs, *updated)
 						continue
 					}
@@ -4218,6 +4469,9 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 			if derr != nil {
 				logger.Error().Err(derr).Msg("failed to create SpectrumX Attachment records in DB")
 				return cutil.NewAPIError(http.StatusInternalServerError, "Failed to create SpectrumX Attachments for Instance, DB error", nil)
+			}
+			for i := range createdSxAs {
+				createdSxAs[i].SpectrumXPartition = sxpByID[createdSxAs[i].SpectrumXPartitionID]
 			}
 			newOrExistingSxAs = append(newOrExistingSxAs, createdSxAs...)
 
@@ -4262,7 +4516,13 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 		// Check if any DPU Extension Service Deployments are being requested to be created or removed
 		existingDesdMap := map[string]*cdbm.DpuExtensionServiceDeployment{}
 		for _, desd := range existingDesds {
-			existingDesdMap[fmt.Sprintf("%s:%s", desd.DpuExtensionServiceID.String(), desd.Version)] = &desd
+			existingDesdMap[fmt.Sprintf("%s:%s", desd.DpuExtensionServiceID, desd.Version)] = &desd
+		}
+
+		// Authorize against the deployments read after the Instance update locked its row.
+		serviceVpcErr := validateDpuExtensionServiceVpcs(ctx, &logger, uih.dbSession, tx, apiRequest.DpuExtensionServiceDeployments, site.ID, tenant, existingDesdMap, hasCrossTenantInterfaceCreation)
+		if serviceVpcErr != nil {
+			return serviceVpcErr
 		}
 
 		updatedDesdMap := map[string]*cdbm.DpuExtensionServiceDeployment{}
@@ -4278,10 +4538,24 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 					return cutil.NewAPIError(http.StatusBadRequest, fmt.Sprintf("Invalid DPU Extension Service ID: %s specified in request", adesdr.DpuExtensionServiceID), nil)
 				}
 
-				desvID := fmt.Sprintf("%s:%s", desdID.String(), adesdr.Version)
+				desvID := fmt.Sprintf("%s:%s", desdID, adesdr.Version)
 
 				existingDesd, exists := existingDesdMap[desvID]
 				if exists {
+					if existingDesd.Status == cdbm.DpuExtensionServiceDeploymentStatusTerminating {
+						// Persist reattachment intent so a later PATCH keeps it after Core accepts.
+						// The transaction rolls this back if Core rejects while cleanup is in progress.
+						reattached, serr := desdDAO.Update(ctx, tx, cdbm.DpuExtensionServiceDeploymentUpdateInput{
+							DpuExtensionServiceDeploymentID: existingDesd.ID,
+							Status:                          cutil.GetPtr(cdbm.DpuExtensionServiceDeploymentStatusPending),
+						})
+						if serr != nil {
+							logger.Error().Err(serr).Msg("failed to update reattached DPU Extension Service Deployment in DB")
+							return cutil.NewAPIError(http.StatusInternalServerError, "Failed to update reattached DPU Extension Service Deployment for Instance, DB error", nil)
+						}
+						reattached.DpuExtensionService = existingDesd.DpuExtensionService
+						existingDesd = reattached
+					}
 					updateDesds = append(updateDesds, *existingDesd)
 					updatedDesdMap[desvID] = existingDesd
 				} else {
@@ -4291,6 +4565,7 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 						InstanceID:            instance.ID,
 						DpuExtensionServiceID: desdID,
 						Version:               adesdr.Version,
+						ServiceVpcIDs:         adesdr.ServiceVpcIDs,
 						Status:                cdbm.DpuExtensionServiceDeploymentStatusPending,
 						CreatedBy:             dbUser.ID,
 					})
@@ -4306,7 +4581,7 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 			}
 
 			for _, existingDesd := range existingDesds {
-				desvID := fmt.Sprintf("%s:%s", existingDesd.DpuExtensionServiceID.String(), existingDesd.Version)
+				desvID := fmt.Sprintf("%s:%s", existingDesd.DpuExtensionServiceID, existingDesd.Version)
 				_, exists := updatedDesdMap[desvID]
 				if !exists && existingDesd.Status != cdbm.DpuExtensionServiceDeploymentStatusTerminating {
 					// The deployment is not present in request sent by user, update status to Terminating if not already in that state
@@ -4321,143 +4596,95 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 			}
 		}
 
-		// Create new NVLink Interface records in the DB if specified in request
 		nvlIfcDAO := cdbm.NewNVLinkInterfaceDAO(uih.dbSession)
-
-		// OrderAscending is our best-effort to make sure we send NICo the interfaces in the order it originally received them. so the config doesn't get rejected
-		existingNvlIfcs, _, derr = nvlIfcDAO.GetAll(ctx, tx, cdbm.NVLinkInterfaceFilterInput{InstanceIDs: []uuid.UUID{instanceID}}, cdbp.PageInput{OrderBy: &cdbp.OrderBy{Field: cdbm.NVLinkInterfaceOrderByCreated, Order: cdbp.OrderAscending}}, nil)
+		newOrExistingNvlIfcs, _, derr = nvlIfcDAO.GetAll(ctx, tx,
+			cdbm.NVLinkInterfaceFilterInput{InstanceIDs: []uuid.UUID{instanceID}},
+			cdbp.PageInput{
+				Limit:   cutil.GetPtr(cdbp.TotalLimit),
+				OrderBy: &cdbp.OrderBy{Field: cdbm.NVLinkInterfaceOrderByDefault, Order: cdbp.OrderAscending},
+			}, nil)
 		if derr != nil {
-			logger.Error().Err(derr).Msg("failed to retrieve NVLink Interfaces details for Instance")
+			logger.Error().Err(derr).Msg("failed to retrieve NVLink Interfaces for Instance")
 			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve NVLink interfaces for Instance, DB error", nil)
 		}
 
-		if apiRequest.NVLinkInterfaces != nil {
-			// Count the number of NVLink interfaces by NVLink Logical Partition ID and Device Instance
-			existingNvlIfcMap := make(map[string][]cdbm.NVLinkInterface)
-
-			// There can be multiple NVLink interfaces for the same NVLink Logical Partition ID and Device Instance
-			// Ensure that existingNvlIfcs is sorted by created timestamp in ascending order
-			for i := range existingNvlIfcs {
-				key := fmt.Sprintf("%s:%d", existingNvlIfcs[i].NVLinkLogicalPartitionID.String(), existingNvlIfcs[i].DeviceInstance)
-				existingNvlIfcMap[key] = append(existingNvlIfcMap[key], existingNvlIfcs[i])
+		if apiRequest.NVLinkInterfaces != nil && vpc.NVLinkLogicalPartitionID != nil && hasCurrentNVLinkBindings(newOrExistingNvlIfcs) {
+			// Recheck under the instance lock in case another PATCH changed the bindings.
+			// A protected match keeps every row, including Error and stale Pending rows.
+			if !matchesNVLinkAssignments(apiRequest.NVLinkInterfaces, newOrExistingNvlIfcs) {
+				return cutil.NewAPIError(http.StatusBadRequest, defaultNVLinkUpdateError, nil)
+			}
+		} else if apiRequest.NVLinkInterfaces != nil {
+			type binding struct {
+				partitionID    uuid.UUID
+				deviceInstance int
+			}
+			existing := newOrExistingNvlIfcs
+			indexByBinding := make(map[binding]int, len(existing))
+			for i, row := range existing {
+				if row.Status == cdbm.NVLinkInterfaceStatusDeleting {
+					continue
+				}
+				key := binding{row.NVLinkLogicalPartitionID, row.DeviceInstance}
+				indexByBinding[key] = i
 			}
 
-			nvllpIDs := goset.NewSet[uuid.UUID]()
-
-			existingReadyNvlIfcsCount := 0
-			existingPendingNvlIfcsCount := 0
-			existingDeletingNvlIfcsCount := 0
-
-			for _, apiNvlIfc := range apiRequest.NVLinkInterfaces {
-				// NVLink Logical Partition
-				nvllPartitionID, err := uuid.Parse(apiNvlIfc.NVLinkLogicalPartitionID)
-				if err != nil {
-					logger.Warn().Err(err).Msg("error parsing NVLink Logical Partition id in instance NVLink Interface request")
-					return cutil.NewAPIError(http.StatusBadRequest, fmt.Sprintf("NVLink Logical Partition ID: %v specified in request data is not valid", apiNvlIfc.NVLinkLogicalPartitionID), nil)
-				}
-				nvllpIDs.Add(nvllPartitionID)
-
-				// If the number of active NVLink interfaces is unchanged, consume matching keys (multiset match).
-				key := fmt.Sprintf("%s:%d", nvllPartitionID.String(), apiNvlIfc.DeviceInstance)
-				existingNvlIfcsForKey := existingNvlIfcMap[key]
-
-				// Check the status of the most recent NVLink interface for this key
-				if len(existingNvlIfcsForKey) > 0 {
-					mostRecentNvlIfc := existingNvlIfcsForKey[len(existingNvlIfcsForKey)-1]
-					if mostRecentNvlIfc.Status == cdbm.NVLinkInterfaceStatusReady {
-						// This interface is already ready, we don't need to re-issue the NVLink interface
-						existingReadyNvlIfcsCount++
-					} else {
-						if mostRecentNvlIfc.Updated.After(time.Now().Add(-NVLinkInterfaceStatusSyncGraceWindow)) {
-							switch mostRecentNvlIfc.Status {
-							case cdbm.NVLinkInterfaceStatusPending:
-								existingPendingNvlIfcsCount++
-							case cdbm.NVLinkInterfaceStatusDeleting:
-								existingDeletingNvlIfcsCount++
-							case cdbm.NVLinkInterfaceStatusError:
-								reIssueNVLinkInterfaces = true
-							}
-						} else {
-							reIssueNVLinkInterfaces = true
-						}
-					}
-					// There are no other possible statuses for an NVLink interface, so we can break out of the loop
-				} else {
-					// No existing NVLink interface found for this NVLink Logical Partition ID and Device Instance
-					reIssueNVLinkInterfaces = true
-				}
-			}
-
-			// If we're here and we're not re-issuing NVLink interfaces, we need to check if the number of existing NVLink interfaces in transition is different from the number of NVLink interfaces in the request
-			// Assumptions:
-			// - There can be no more than 4 NVLink Interfaces in Ready state
-			// - There can be no more than 4 NVLink Interfaces in Pending state
-			// - There can more than 4 NVLink Interfaces in Deleting state, in multiples of 4
-			// - There cannot be Ready and Pending NVLink Interfaces at the same time
-			// - There cannot be Ready and Deleting NVLink Interfaces at the same time
-			if !reIssueNVLinkInterfaces {
-				if existingReadyNvlIfcsCount > 0 && existingReadyNvlIfcsCount != len(apiRequest.NVLinkInterfaces) {
-					reIssueNVLinkInterfaces = true
-				} else if existingPendingNvlIfcsCount > 0 && existingPendingNvlIfcsCount != len(apiRequest.NVLinkInterfaces) {
-					reIssueNVLinkInterfaces = true
-				} else if existingDeletingNvlIfcsCount > 0 && existingDeletingNvlIfcsCount != len(apiRequest.NVLinkInterfaces) {
-					reIssueNVLinkInterfaces = true
-				}
-			}
-
-			if reIssueNVLinkInterfaces {
-				nvllpIDMap := make(map[string]*cdbm.NVLinkLogicalPartition)
-				if nvllpIDs.Cardinality() > 0 {
-					nvllps, _, err := nvllpDAO.GetAll(ctx, nil, cdbm.NVLinkLogicalPartitionFilterInput{NVLinkLogicalPartitionIDs: nvllpIDs.ToSlice()}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
-					if err != nil {
-						logger.Error().Err(err).Msg("error retrieving NVLink Logical Partitions from DB by IDs")
-						return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve NVLink Logical Partitions specified in request data, DB error", nil)
-					}
-					for i := range nvllps {
-						nvllpIDMap[nvllps[i].ID.String()] = &nvllps[i]
-					}
-				}
-				for _, apiNvlIfc := range apiRequest.NVLinkInterfaces {
-					nvllPartition, ok := nvllpIDMap[apiNvlIfc.NVLinkLogicalPartitionID]
-					if !ok {
-						return cutil.NewAPIError(http.StatusBadRequest, fmt.Sprintf("Could not find NVLink Logical Partition with ID: %v specified in request data", apiNvlIfc.NVLinkLogicalPartitionID), nil)
-					}
-
-					newNvlIfc, err := nvlIfcDAO.Create(ctx, tx, cdbm.NVLinkInterfaceCreateInput{
-						InstanceID:               instanceID,
-						SiteID:                   site.ID,
-						NVLinkLogicalPartitionID: nvllPartition.ID,
-						DeviceInstance:           apiNvlIfc.DeviceInstance,
-						Status:                   cdbm.NVLinkInterfaceStatusPending,
-						CreatedBy:                dbUser.ID,
-					})
-
-					if err != nil {
-						logger.Error().Err(err).Msg("failed to create NVLink Interface record in DB")
-						return cutil.NewAPIError(http.StatusInternalServerError, "Failed to create NVLink Interface for Instance, DB error", nil)
-					}
-					newNvlIfcs = append(newNvlIfcs, *newNvlIfc)
-				}
-				// Keep Updated unchanged for deleting rows so reissues do not defer inventory cleanup.
-				nvlIfcUpdateInputs := make([]cdbm.NVLinkInterfaceUpdateInput, 0, len(existingNvlIfcs))
-				for i := range existingNvlIfcs {
-					if existingNvlIfcs[i].Status == cdbm.NVLinkInterfaceStatusDeleting {
+			retained := make([]bool, len(existing))
+			pendingCutoff := time.Now().Add(-NVLinkInterfaceStatusSyncGraceWindow)
+			var created []cdbm.NVLinkInterface
+			for _, requested := range apiRequest.NVLinkInterfaces {
+				key := binding{uuid.MustParse(requested.NVLinkLogicalPartitionID), requested.DeviceInstance}
+				i, found := indexByBinding[key]
+				if found {
+					row := existing[i]
+					// Give a Pending binding time to sync before retrying it.
+					if row.Status == cdbm.NVLinkInterfaceStatusReady ||
+						(row.Status == cdbm.NVLinkInterfaceStatusPending && row.Updated.After(pendingCutoff)) {
+						retained[i] = true
 						continue
 					}
-					existingNvlIfcs[i].Status = cdbm.NVLinkInterfaceStatusDeleting
-					nvlIfcUpdateInputs = append(nvlIfcUpdateInputs, cdbm.NVLinkInterfaceUpdateInput{
-						NVLinkInterfaceID: existingNvlIfcs[i].ID,
-						Status:            cutil.GetPtr(cdbm.NVLinkInterfaceStatusDeleting),
-					})
 				}
-				if len(nvlIfcUpdateInputs) > 0 {
-					_, err := nvlIfcDAO.UpdateMultiple(ctx, tx, nvlIfcUpdateInputs)
-					if err != nil {
-						logger.Error().Err(err).Msg("failed to update NVLink Interface records in DB")
-						return cutil.NewAPIError(http.StatusInternalServerError, "Failed to update NVLink Interfaces for Instance, DB error", nil)
-					}
+
+				row, err := nvlIfcDAO.Create(ctx, tx, cdbm.NVLinkInterfaceCreateInput{
+					InstanceID:               instanceID,
+					SiteID:                   site.ID,
+					NVLinkLogicalPartitionID: key.partitionID,
+					DeviceInstance:           key.deviceInstance,
+					Status:                   cdbm.NVLinkInterfaceStatusPending,
+					CreatedBy:                dbUser.ID,
+				})
+				if err != nil {
+					logger.Error().Err(err).Msg("failed to create NVLink Interface record in DB")
+					return cutil.NewAPIError(http.StatusInternalServerError, "Failed to create NVLink Interface for Instance, DB error", nil)
+				}
+				created = append(created, *row)
+			}
+
+			var retiring []cdbm.NVLinkInterfaceUpdateInput
+			var retiringIndexes []int
+			for i := range existing {
+				// Keep Updated unchanged for deleting rows so reissues do not defer inventory cleanup.
+				if retained[i] || existing[i].Status == cdbm.NVLinkInterfaceStatusDeleting {
+					continue
+				}
+				retiringIndexes = append(retiringIndexes, i)
+				retiring = append(retiring, cdbm.NVLinkInterfaceUpdateInput{
+					NVLinkInterfaceID: existing[i].ID,
+					Status:            cutil.GetPtr(cdbm.NVLinkInterfaceStatusDeleting),
+				})
+			}
+			if len(retiring) > 0 {
+				updated, err := nvlIfcDAO.UpdateMultiple(ctx, tx, retiring)
+				if err != nil {
+					logger.Error().Err(err).Msg("failed to update NVLink Interface records in DB")
+					return cutil.NewAPIError(http.StatusInternalServerError, "Failed to update NVLink Interfaces for Instance, DB error", nil)
+				}
+				for i, index := range retiringIndexes {
+					existing[index] = updated[i]
 				}
 			}
+			// Core compares GPU configs in order. Preserve the order read for this PATCH when appending new bindings.
+			newOrExistingNvlIfcs = append(existing, created...)
 		}
 
 		// Get Status Details
@@ -4575,24 +4802,22 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 		// Populate DPU Extension Service Deployment details for Site Controller request
 		desdConfigs := []*corev1.InstanceDpuExtensionServiceConfig{}
 		for _, desd := range updateDesds {
-			// Skip deployments that are being deleted
+			// Explicit reattachments are Pending; remaining Terminating rows must stay out of desired config.
 			if desd.Status == cdbm.DpuExtensionServiceDeploymentStatusTerminating {
 				continue
 			}
 
 			desdConfig := &corev1.InstanceDpuExtensionServiceConfig{
-				ServiceId: desd.DpuExtensionServiceID.String(),
-				Version:   desd.Version,
+				ServiceId:     desd.DpuExtensionServiceID.String(),
+				Version:       desd.Version,
+				ServiceVpcIds: desd.ServiceVpcIDs.ToProto(),
 			}
 
 			desdConfigs = append(desdConfigs, desdConfig)
 		}
 
-		// Populate NVLink Interface details for Site Controller request
-		// IF there are any new NVLink Interfaces, that means all existing NVLink Interfaces will be in Deleting state
-		// This loop accommodates both cases where NVLink Interfaces for updated or no update was requested
+		// Site replaces the full GPU config, even when PATCH omits NVLink interfaces.
 		nvlInterfaceConfigs := []*corev1.InstanceNVLinkGpuConfig{}
-		newOrExistingNvlIfcs = append(newNvlIfcs, existingNvlIfcs...)
 		for _, newNvlIfc := range newOrExistingNvlIfcs {
 			if newNvlIfc.Status == cdbm.NVLinkInterfaceStatusDeleting {
 				// NOTE: Don't send any NVLink interfaces that are being deleted
@@ -4816,27 +5041,35 @@ func AttachVpcNsgPropagationDetailsToApiInstance(c echo.Context, ctx context.Con
 		switch {
 		case vpcCountWithNsgPropagated == 0:
 			apiInstance.NetworkSecurityGroupPropagationDetails = &model.APINetworkSecurityGroupPropagationDetails{
-				ObjectID:       instance.ID.String(),
-				DetailedStatus: model.APINetworkSecurityGroupPropagationDetailedStatusNone,
-				Status:         model.APINetworkSecurityGroupPropagationStatusSynchronizing,
+				ObjectID:                instance.ID.String(),
+				DetailedStatus:          model.APINetworkSecurityGroupPropagationDetailedStatusNone,
+				Status:                  model.APINetworkSecurityGroupPropagationStatusSynchronizing,
+				RelatedInstanceIds:      []string{},
+				UnpropagatedInstanceIds: []string{},
 			}
 		case vpcCountWithNsgPropagated < vpcCountWithNsgTotal:
 			apiInstance.NetworkSecurityGroupPropagationDetails = &model.APINetworkSecurityGroupPropagationDetails{
-				ObjectID:       instance.ID.String(),
-				DetailedStatus: model.APINetworkSecurityGroupPropagationDetailedStatusPartial,
-				Status:         model.APINetworkSecurityGroupPropagationStatusSynchronizing,
+				ObjectID:                instance.ID.String(),
+				DetailedStatus:          model.APINetworkSecurityGroupPropagationDetailedStatusPartial,
+				Status:                  model.APINetworkSecurityGroupPropagationStatusSynchronizing,
+				RelatedInstanceIds:      []string{},
+				UnpropagatedInstanceIds: []string{},
 			}
 		case vpcCountWithNsgPropagated == vpcCountWithNsgTotal:
 			apiInstance.NetworkSecurityGroupPropagationDetails = &model.APINetworkSecurityGroupPropagationDetails{
-				ObjectID:       instance.ID.String(),
-				DetailedStatus: model.APINetworkSecurityGroupPropagationDetailedStatusFull,
-				Status:         model.APINetworkSecurityGroupPropagationStatusSynchronized,
+				ObjectID:                instance.ID.String(),
+				DetailedStatus:          model.APINetworkSecurityGroupPropagationDetailedStatusFull,
+				Status:                  model.APINetworkSecurityGroupPropagationStatusSynchronized,
+				RelatedInstanceIds:      []string{},
+				UnpropagatedInstanceIds: []string{},
 			}
 		default:
 			apiInstance.NetworkSecurityGroupPropagationDetails = &model.APINetworkSecurityGroupPropagationDetails{
-				ObjectID:       instance.ID.String(),
-				DetailedStatus: model.APINetworkSecurityGroupPropagationDetailedStatusUnknown,
-				Status:         model.APINetworkSecurityGroupPropagationStatusError,
+				ObjectID:                instance.ID.String(),
+				DetailedStatus:          model.APINetworkSecurityGroupPropagationDetailedStatusUnknown,
+				Status:                  model.APINetworkSecurityGroupPropagationStatusError,
+				RelatedInstanceIds:      []string{},
+				UnpropagatedInstanceIds: []string{},
 			}
 
 		}
@@ -4873,7 +5106,7 @@ func NewGetInstanceHandler(dbSession *cdb.Session, tc temporalClient.Client, cfg
 // @Security ApiKeyAuth
 // @Param org path string true "Name of NGC organization"
 // @Param id path string true "ID of Instance"
-// @Param includeRelation query string false "Related entities to include in response e.g. 'InfrastructureProvider', 'Tenant', 'Site'"
+// @Param includeRelation query []string false "Related entities to include in response e.g. 'InfrastructureProvider', 'Tenant', 'Site'" collectionFormat(multi)
 // @Success 200 {object} model.APIInstance
 // @Router /v2/org/{org}/nico/instance/{id} [get]
 func (gih GetInstanceHandler) Handle(c echo.Context) error {
@@ -4923,7 +5156,7 @@ func (gih GetInstanceHandler) Handle(c echo.Context) error {
 	// Get Instance
 	instanceDAO := cdbm.NewInstanceDAO(gih.dbSession)
 
-	instance, err := instanceDAO.GetByID(ctx, nil, instanceID, qIncludeRelations)
+	instance, err := instanceDAO.GetByID(ctx, nil, instanceID, qIncludeRelations, false)
 	if err != nil {
 		if err == cdb.ErrDoesNotExist {
 			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, "Could not find Instance with specified ID", nil)
@@ -5107,18 +5340,20 @@ func NewGetAllInstanceHandler(dbSession *cdb.Session, tc temporalClient.Client, 
 // @Security ApiKeyAuth
 // @Param org path string true "Name of NGC organization"
 // @Param infrastructureProviderId query string false "Deprecated: Instances will no longer be filtered by Infrastructure Provider; results are scoped to the org's Tenant. Use siteId to scope results to a specific Infrastructure Provider's Sites."
-// @Param siteId query string true "ID of Site"
-// @Param vpcId query string true "ID of Vpc"
-// @Param instanceTypeId query string false "ID of Instance Type"
-// @Param operatingSystemId query string false "ID of Operating System"
+// @Param siteId query []string false "ID of Site" collectionFormat(multi)
+// @Param vpcId query []string false "ID of Vpc" collectionFormat(multi)
+// @Param instanceTypeId query []string false "ID of Instance Type" collectionFormat(multi)
+// @Param operatingSystemId query []string false "ID of Operating System" collectionFormat(multi)
 // @Param name query string false "Filter by Instance name"
-// @Param status query string false "Filter by status" e.g. 'Pending', 'Error'"
-// @Param ipAddress query string false "Filter by IP address. Can be specified multiple times to filter on more than one IP address."
+// @Param status query []string false "Filter Instances by Status e.g. 'Pending', 'Error'. Can be specified multiple times to filter on more than one status." collectionFormat(multi)
+// @Param ipAddress query []string false "Filter by IP address. Can be specified multiple times to filter on more than one IP address." collectionFormat(multi)
 // @Param query query string false "Query input for full text search"
-// @Param includeRelation query string false "Related entities to include in response e.g. 'InfrastructureProvider', 'Tenant', 'Site'"
+// @Param includeRelation query []string false "Related entities to include in response e.g. 'InfrastructureProvider', 'Tenant', 'Site'" collectionFormat(multi)
 // @Param pageNumber query integer false "Page number of results returned"
 // @Param pageSize query integer false "Number of results per page"
 // @Param orderBy query string false "Order by field"
+// @Param machineId query []string false "Filter by machineId; repeat the parameter to specify multiple values" collectionFormat(multi)
+// @Param networkSecurityGroupId query []string false "Filter by networkSecurityGroupId; repeat the parameter to specify multiple values" collectionFormat(multi)
 // @Success 200 {array} []model.APIInstance
 // @Router /v2/org/{org}/nico/instance [get]
 func (gaih GetAllInstanceHandler) Handle(c echo.Context) error {
@@ -5267,7 +5502,7 @@ func (gaih GetAllInstanceHandler) Handle(c echo.Context) error {
 		for _, status := range statusStrings {
 			_, ok := cdbm.InstanceStatusMap[status]
 			if !ok {
-				logger.Warn().Msg(fmt.Sprintf("invalid value in status query: %v", status))
+				logger.Warn().Msgf("invalid value in status query: %v", status)
 				return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Invalid Status value in query", nil)
 			}
 			filter.Statuses = append(filter.Statuses, status)
@@ -5346,14 +5581,14 @@ func (gaih GetAllInstanceHandler) Handle(c echo.Context) error {
 	if machineIDs := qParams["machineId"]; len(machineIDs) != 0 {
 		cotel.SetAttribute(handlerSpan, attribute.StringSlice("machineId", machineIDs))
 		machineDAO := cdbm.NewMachineDAO(gaih.dbSession)
-		machines, _, err := machineDAO.GetAll(ctx, nil, cdbm.MachineFilterInput{MachineIDs: machineIDs, ExcludeMetadata: true}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
+		existingMachineIDs, err := machineDAO.GetAllIDs(ctx, nil, cdbm.MachineFilterInput{MachineIDs: machineIDs})
 		if err != nil {
 			logger.Error().Err(err).Msg("error retrieving machines from DB")
 			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, fmt.Sprintf("Failed to retrieve machines with IDs %v specified in query", strings.Join(machineIDs, ", ")), nil)
 		}
 		machineMap := map[string]bool{}
-		for _, machine := range machines {
-			machineMap[machine.ID] = true
+		for _, machineID := range existingMachineIDs {
+			machineMap[machineID] = true
 		}
 		hasValidMachineID := false
 		for _, machineID := range machineIDs {
@@ -5715,27 +5950,35 @@ func (gaih GetAllInstanceHandler) Handle(c echo.Context) error {
 				switch {
 				case vpcCountWithNsgPropagated == 0:
 					apiInstance.NetworkSecurityGroupPropagationDetails = &model.APINetworkSecurityGroupPropagationDetails{
-						ObjectID:       ins.ID.String(),
-						DetailedStatus: model.APINetworkSecurityGroupPropagationDetailedStatusNone,
-						Status:         model.APINetworkSecurityGroupPropagationStatusSynchronizing,
+						ObjectID:                ins.ID.String(),
+						DetailedStatus:          model.APINetworkSecurityGroupPropagationDetailedStatusNone,
+						Status:                  model.APINetworkSecurityGroupPropagationStatusSynchronizing,
+						RelatedInstanceIds:      []string{},
+						UnpropagatedInstanceIds: []string{},
 					}
 				case vpcCountWithNsgPropagated < vpcCountWithNsgTotal:
 					apiInstance.NetworkSecurityGroupPropagationDetails = &model.APINetworkSecurityGroupPropagationDetails{
-						ObjectID:       ins.ID.String(),
-						DetailedStatus: model.APINetworkSecurityGroupPropagationDetailedStatusPartial,
-						Status:         model.APINetworkSecurityGroupPropagationStatusSynchronizing,
+						ObjectID:                ins.ID.String(),
+						DetailedStatus:          model.APINetworkSecurityGroupPropagationDetailedStatusPartial,
+						Status:                  model.APINetworkSecurityGroupPropagationStatusSynchronizing,
+						RelatedInstanceIds:      []string{},
+						UnpropagatedInstanceIds: []string{},
 					}
 				case vpcCountWithNsgPropagated == vpcCountWithNsgTotal:
 					apiInstance.NetworkSecurityGroupPropagationDetails = &model.APINetworkSecurityGroupPropagationDetails{
-						ObjectID:       ins.ID.String(),
-						DetailedStatus: model.APINetworkSecurityGroupPropagationDetailedStatusFull,
-						Status:         model.APINetworkSecurityGroupPropagationStatusSynchronized,
+						ObjectID:                ins.ID.String(),
+						DetailedStatus:          model.APINetworkSecurityGroupPropagationDetailedStatusFull,
+						Status:                  model.APINetworkSecurityGroupPropagationStatusSynchronized,
+						RelatedInstanceIds:      []string{},
+						UnpropagatedInstanceIds: []string{},
 					}
 				default:
 					apiInstance.NetworkSecurityGroupPropagationDetails = &model.APINetworkSecurityGroupPropagationDetails{
-						ObjectID:       ins.ID.String(),
-						DetailedStatus: model.APINetworkSecurityGroupPropagationDetailedStatusUnknown,
-						Status:         model.APINetworkSecurityGroupPropagationStatusError,
+						ObjectID:                ins.ID.String(),
+						DetailedStatus:          model.APINetworkSecurityGroupPropagationDetailedStatusUnknown,
+						Status:                  model.APINetworkSecurityGroupPropagationStatusError,
+						RelatedInstanceIds:      []string{},
+						UnpropagatedInstanceIds: []string{},
 					}
 				}
 			}
@@ -5830,7 +6073,7 @@ func (dih DeleteInstanceHandler) Handle(c echo.Context) error {
 	// Get Instance
 	instanceDAO := cdbm.NewInstanceDAO(dih.dbSession)
 
-	instance, err := instanceDAO.GetByID(ctx, nil, instanceID, []string{cdbm.SiteRelationName, cdbm.TenantRelationName, cdbm.VpcRelationName})
+	instance, err := instanceDAO.GetByID(ctx, nil, instanceID, []string{cdbm.SiteRelationName, cdbm.TenantRelationName, cdbm.VpcRelationName}, false)
 	if err != nil {
 		if err == cdb.ErrDoesNotExist {
 			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, "Could not find Instance with specified ID", nil)
@@ -6079,14 +6322,6 @@ func (gisdh GetInstanceStatusDetailsHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusForbidden, "User does not have Tenant Admin role with org", nil)
 	}
 
-	// Get and validate includeRelation params
-	qParams := c.QueryParams()
-	qIncludeRelations, errMsg := common.GetAndValidateQueryRelations(qParams, cdbm.InstanceRelatedEntities)
-	if errMsg != "" {
-		logger.Warn().Msg(errMsg)
-		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, errMsg, nil)
-	}
-
 	// Get Instance ID from URL param
 	instanceStrID := c.Param("id")
 	instanceID, err := uuid.Parse(instanceStrID)
@@ -6098,7 +6333,7 @@ func (gisdh GetInstanceStatusDetailsHandler) Handle(c echo.Context) error {
 
 	// Get Instance
 	instanceDAO := cdbm.NewInstanceDAO(gisdh.dbSession)
-	instance, err := instanceDAO.GetByID(ctx, nil, instanceID, qIncludeRelations)
+	instance, err := instanceDAO.GetByID(ctx, nil, instanceID, nil, false)
 	if err != nil {
 		if err == cdb.ErrDoesNotExist {
 			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, "Could not find Instance with specified ID", nil)

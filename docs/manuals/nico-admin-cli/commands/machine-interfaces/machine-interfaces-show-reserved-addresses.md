@@ -11,8 +11,7 @@ address reservations that outlived their interface
 
 ```text
 nico-admin-cli machine-interfaces show-reserved-addresses
-[--mac-address] [--address] [--extended]
-[--sort-by] [-h|--help]
+[--mac-address] [--address] [-h|--help]
 ```
 
 ## DESCRIPTION
@@ -34,27 +33,9 @@ Only show reservations owned by this MAC address.
 
 Only show the reservation for this exact address.
 
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
-
 `-h, --help`
 
-Print help (see a summary with -h)
+Print help (see a summary with '-h')
 
 ## Examples
 

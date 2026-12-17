@@ -29,7 +29,7 @@
 //!   state, alongside stamping `machines.bios_password_set_time`).
 //! * `dpu_uefi` -- when the DPU UEFI password is set on the device, at the
 //!   machine-controller `DpuInitState::WaitingForPlatformConfiguration` state
-//!   right after `uefi_setup(dpu = true)` succeeds (keyed by the DPU BMC MAC,
+//!   right after the password is staged on the DPU (keyed by the DPU BMC MAC,
 //!   mirroring the backfill).
 //! * `lockdown_ikm` -- staged as a two-phase rotation keyed by the card (NIC)
 //!   MAC, so the recorded convergence version is always the one the hardware was
@@ -75,7 +75,7 @@ use chrono::{DateTime, Duration, Utc};
 use mac_address::MacAddress;
 use sqlx::PgConnection;
 
-use crate::db_read::DbReader;
+use crate::db_read::{AsDbReader, DbReader};
 use crate::{ConditionalWrite, DatabaseError};
 
 /// Backoff floor: the first failed rotation attempt quarantines the device for
@@ -153,6 +153,36 @@ pub async fn record_device_enrolled(
         .map_err(|e| DatabaseError::query(insert, e))
 }
 
+/// Records the NVOS version confirmed during preingestion, before a switch exists.
+///
+/// Call only after the preingestion job succeeds and the per-device credential
+/// has been written and verified. An existing unconfirmed row must also receive
+/// the applied version. Clear superseded operation state while retaining attempt
+/// history; the preingestion job itself is stored on the explored endpoint.
+pub async fn record_nvos_preingestion_rotation_succeeded(
+    conn: &mut PgConnection,
+    device_mac: MacAddress,
+    applied_version: i32,
+) -> Result<(), DatabaseError> {
+    let query = "INSERT INTO device_credential_rotation \
+                     (device_mac, credential_type, current_version) \
+                 VALUES ($1, $2, $3) \
+                 ON CONFLICT (device_mac, credential_type) DO UPDATE SET \
+                     current_version = EXCLUDED.current_version, \
+                     rotating_to_version = NULL, \
+                     rotate_job_id = NULL, \
+                     rotate_quarantined_until = NULL, \
+                     rotate_last_error_redacted = NULL";
+    sqlx::query(query)
+        .bind(device_mac)
+        .bind(CredentialRotationType::Nvos)
+        .bind(applied_version)
+        .execute(conn)
+        .await
+        .map(|_| ())
+        .map_err(|e| DatabaseError::query(query, e))
+}
+
 /// Stages an in-flight rotation: records that `device_mac` is being moved to
 /// `rotating_to_version` of `credential_type`, without touching `current_version`.
 ///
@@ -192,6 +222,49 @@ pub async fn mark_device_rotating_to_version(
         .await
         .map(|_| ())
         .map_err(|e| DatabaseError::query(query, e))
+}
+
+/// Stage the prepared key in the handout transaction. A competing rotation may
+/// already hold the credential. Keep its stage and let Scout retry a stale batch.
+pub async fn try_stage_lockdown_ikm(
+    conn: &mut PgConnection,
+    mac: MacAddress,
+    version: i32,
+    allow_new_stage: impl FnOnce(Option<i32>) -> bool,
+) -> Result<bool, DatabaseError> {
+    let query = "SELECT current_version, rotating_to_version FROM device_credential_rotation
+                 WHERE device_mac=$1 AND credential_type='lockdown_ikm' FOR UPDATE NOWAIT";
+    let current: Option<(Option<i32>, Option<i32>)> = sqlx::query_as(query)
+        .bind(mac)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    match current {
+        Some((_, Some(staged))) => Ok(staged == version),
+        _ if !allow_new_stage(current.and_then(|(confirmed, _)| confirmed)) => Ok(false),
+        Some((_, None)) => {
+            mark_device_rotating_to_version(
+                conn,
+                mac,
+                CredentialRotationType::LockdownIkm,
+                version,
+            )
+            .await?;
+            Ok(true)
+        }
+        None => {
+            // First lock. If another writer just inserted a row, retry from its state.
+            let query = "INSERT INTO device_credential_rotation (device_mac, credential_type, rotating_to_version)
+                         VALUES ($1, 'lockdown_ikm', $2) ON CONFLICT (device_mac, credential_type) DO NOTHING";
+            let result = sqlx::query(query)
+                .bind(mac)
+                .bind(version)
+                .execute(conn)
+                .await
+                .map_err(|error| DatabaseError::query(query, error))?;
+            Ok(result.rows_affected() == 1)
+        }
+    }
 }
 
 /// `NoStagedCredentialRotation` means the device row is missing or has no
@@ -617,14 +690,14 @@ pub async fn delete_device_converged(
 /// rotate-TO secret at (`current + 1`) before publishing the new target with
 /// [`set_next_target_version`].
 pub async fn current_target_version(
-    conn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     credential_type: CredentialRotationType,
 ) -> Result<Option<i32>, DatabaseError> {
     let query = "SELECT target_version FROM sitewide_credential_rotation \
                  WHERE credential_type = $1";
     sqlx::query_scalar::<_, i32>(query)
         .bind(credential_type)
-        .fetch_optional(&mut *conn)
+        .fetch_optional(conn)
         .await
         .map_err(|e| DatabaseError::query(query, e))
 }
@@ -779,8 +852,8 @@ pub async fn nvos_credential_source_gaps(
 /// otherwise (including "not yet established", `current_version IS NULL`).
 /// Errors with [`DatabaseError::MissingSitewideRotationTarget`] when no target
 /// row exists.
-pub async fn rotation_status(
-    conn: &mut PgConnection,
+pub async fn rotation_status<DB: AsDbReader>(
+    conn: &mut DB,
     credential_type: CredentialRotationType,
 ) -> Result<RotationStatus, DatabaseError> {
     if credential_type == CredentialRotationType::Nvos {
@@ -809,7 +882,7 @@ pub async fn rotation_status(
 
     let counts = sqlx::query_as::<_, RotationCounts>(counts_query)
         .bind(credential_type)
-        .fetch_optional(&mut *conn)
+        .fetch_optional(conn.as_db_reader())
         .await
         .map_err(|e| DatabaseError::query(counts_query, e))?
         .ok_or(DatabaseError::MissingSitewideRotationTarget(
@@ -821,7 +894,7 @@ pub async fn rotation_status(
                       ORDER BY device_mac";
     let quarantined_device_macs = sqlx::query_scalar::<_, String>(macs_query)
         .bind(credential_type)
-        .fetch_all(&mut *conn)
+        .fetch_all(conn.as_db_reader())
         .await
         .map_err(|e| DatabaseError::query(macs_query, e))?;
 
@@ -842,7 +915,9 @@ pub async fn rotation_status(
 /// convergence. Every live switch counts once; a switch without a BMC MAC or
 /// actionable credential remains pending until its inventory is corrected or it
 /// is removed from the live set.
-async fn nvos_rotation_status(conn: &mut PgConnection) -> Result<RotationStatus, DatabaseError> {
+async fn nvos_rotation_status<DB: AsDbReader>(
+    conn: &mut DB,
+) -> Result<RotationStatus, DatabaseError> {
     let counts_query = "WITH live_devices AS ( \
                             SELECT id AS switch_id, bmc_mac_address AS device_mac \
                             FROM switches \
@@ -869,7 +944,7 @@ async fn nvos_rotation_status(conn: &mut PgConnection) -> Result<RotationStatus,
 
     let counts = sqlx::query_as::<_, RotationCounts>(counts_query)
         .bind(CredentialRotationType::Nvos)
-        .fetch_optional(&mut *conn)
+        .fetch_optional(conn.as_db_reader())
         .await
         .map_err(|e| DatabaseError::query(counts_query, e))?
         .ok_or(DatabaseError::MissingSitewideRotationTarget(
@@ -887,7 +962,7 @@ async fn nvos_rotation_status(conn: &mut PgConnection) -> Result<RotationStatus,
 
     let quarantined_device_macs = sqlx::query_scalar::<_, String>(macs_query)
         .bind(CredentialRotationType::Nvos)
-        .fetch_all(&mut *conn)
+        .fetch_all(conn.as_db_reader())
         .await
         .map_err(|e| DatabaseError::query(macs_query, e))?;
 
@@ -1023,7 +1098,7 @@ pub async fn device_rotation_operation_state(
 /// distinguishable from an unknown device before the initial target is
 /// published, and produces [`DatabaseError::MissingSitewideRotationTarget`].
 pub async fn device_rotation_status(
-    conn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     credential_type: CredentialRotationType,
     device_mac: MacAddress,
 ) -> Result<Option<DeviceRotationStatus>, DatabaseError> {
@@ -1052,13 +1127,13 @@ pub async fn device_rotation_status(
     sqlx::query_as::<_, DeviceRotationStatus>(query)
         .bind(credential_type)
         .bind(device_mac)
-        .fetch_optional(&mut *conn)
+        .fetch_optional(conn)
         .await
         .map_err(|e| DatabaseError::query(query, e))
 }
 
 async fn nvos_device_rotation_status(
-    conn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     device_mac: MacAddress,
 ) -> Result<Option<DeviceRotationStatus>, DatabaseError> {
     let query = "WITH live_device AS ( \
@@ -1443,7 +1518,7 @@ mod tests {
         .unwrap();
 
         let status = device_rotation_status(
-            &mut conn,
+            &mut *conn,
             CredentialRotationType::Bmc,
             "02:00:00:00:00:07".parse().unwrap(),
         )
@@ -1475,7 +1550,7 @@ mod tests {
         .await
         .unwrap();
         let status = device_rotation_status(
-            &mut conn,
+            &mut *conn,
             CredentialRotationType::Bmc,
             "02:00:00:00:00:07".parse().unwrap(),
         )
@@ -1540,7 +1615,7 @@ mod tests {
         );
 
         let status = device_rotation_status(
-            &mut conn,
+            &mut *conn,
             CredentialRotationType::Bmc,
             "02:00:00:00:00:08".parse().unwrap(),
         )
@@ -1595,7 +1670,7 @@ mod tests {
         assert!(updated, "an existing row must report as updated");
 
         let status = device_rotation_status(
-            &mut conn,
+            &mut *conn,
             CredentialRotationType::LockdownIkm,
             "02:00:00:00:00:0d".parse().unwrap(),
         )
@@ -2090,7 +2165,7 @@ mod tests {
             "a stale expected version must not advance the target"
         );
         assert_eq!(
-            current_target_version(&mut conn, CredentialRotationType::Bmc)
+            current_target_version(&mut *conn, CredentialRotationType::Bmc)
                 .await
                 .unwrap(),
             Some(2),
@@ -2103,7 +2178,7 @@ mod tests {
         let mut conn = pool.acquire().await.unwrap();
 
         assert_eq!(
-            current_target_version(&mut conn, CredentialRotationType::Nvos)
+            current_target_version(&mut *conn, CredentialRotationType::Nvos)
                 .await
                 .unwrap(),
             None
@@ -2132,7 +2207,7 @@ mod tests {
         assert_eq!(raced, NotApplied(RotationTargetNotCurrent));
 
         assert_eq!(
-            current_target_version(&mut conn, CredentialRotationType::Nvos)
+            current_target_version(&mut *conn, CredentialRotationType::Nvos)
                 .await
                 .unwrap(),
             Some(0)
@@ -2176,7 +2251,7 @@ mod tests {
         // A different credential type must not leak into the host_uefi counts.
         insert_device(&mut conn, "02:00:00:00:00:05", "bmc", Some(0)).await;
 
-        let status = rotation_status(&mut conn, CredentialRotationType::HostUefi)
+        let status = rotation_status(&mut *conn, CredentialRotationType::HostUefi)
             .await
             .unwrap();
         assert_eq!(status.target_version, 1);
@@ -2190,7 +2265,7 @@ mod tests {
 
         // A type with no devices reports zero everywhere but still surfaces the
         // site-wide target/started_at (the LEFT JOIN's synthetic row is ignored).
-        let empty = rotation_status(&mut conn, CredentialRotationType::DpuUefi)
+        let empty = rotation_status(&mut *conn, CredentialRotationType::DpuUefi)
             .await
             .unwrap();
         assert_eq!(empty.target_version, 0);
@@ -2201,7 +2276,7 @@ mod tests {
 
         // NVOS remains uninitialized until its first target secret is stored
         // and verified, so status must not fabricate a target.
-        let nvos = rotation_status(&mut conn, CredentialRotationType::Nvos).await;
+        let nvos = rotation_status(&mut *conn, CredentialRotationType::Nvos).await;
 
         assert!(matches!(
             nvos,
@@ -2231,7 +2306,7 @@ mod tests {
         insert_device(&mut conn, "02:00:00:00:40:01", "nvos", Some(1)).await;
         insert_device(&mut conn, "02:00:00:00:40:03", "nvos", Some(0)).await;
 
-        let status = rotation_status(&mut conn, CredentialRotationType::Nvos)
+        let status = rotation_status(&mut *conn, CredentialRotationType::Nvos)
             .await
             .unwrap();
 
@@ -2242,7 +2317,7 @@ mod tests {
 
         insert_device(&mut conn, "02:00:00:00:40:02", "nvos", Some(1)).await;
 
-        let complete = rotation_status(&mut conn, CredentialRotationType::Nvos)
+        let complete = rotation_status(&mut *conn, CredentialRotationType::Nvos)
             .await
             .unwrap();
 
@@ -2271,10 +2346,10 @@ mod tests {
         .await;
 
         let before_publish =
-            device_rotation_status(&mut conn, CredentialRotationType::Nvos, live_mac).await;
+            device_rotation_status(&mut *conn, CredentialRotationType::Nvos, live_mac).await;
 
         let credentialless_before_publish =
-            device_rotation_status(&mut conn, CredentialRotationType::Nvos, credentialless_mac)
+            device_rotation_status(&mut *conn, CredentialRotationType::Nvos, credentialless_mac)
                 .await;
 
         assert!(matches!(
@@ -2292,7 +2367,7 @@ mod tests {
         ));
 
         assert!(
-            device_rotation_status(&mut conn, CredentialRotationType::Nvos, unknown_mac)
+            device_rotation_status(&mut *conn, CredentialRotationType::Nvos, unknown_mac)
                 .await
                 .unwrap()
                 .is_none(),
@@ -2301,7 +2376,7 @@ mod tests {
 
         publish_nvos_target(&mut conn, 1).await;
 
-        let pending = device_rotation_status(&mut conn, CredentialRotationType::Nvos, live_mac)
+        let pending = device_rotation_status(&mut *conn, CredentialRotationType::Nvos, live_mac)
             .await
             .unwrap()
             .expect("live switch should report pending");
@@ -2312,7 +2387,7 @@ mod tests {
         assert_eq!(pending.rotate_attempts, 0);
 
         let credentialless_pending =
-            device_rotation_status(&mut conn, CredentialRotationType::Nvos, credentialless_mac)
+            device_rotation_status(&mut *conn, CredentialRotationType::Nvos, credentialless_mac)
                 .await
                 .unwrap()
                 .expect("live credentialless switch should remain visible as pending");
@@ -2321,7 +2396,7 @@ mod tests {
         assert_eq!(credentialless_pending.rotate_attempts, 0);
 
         assert!(
-            device_rotation_status(&mut conn, CredentialRotationType::Nvos, deleted_mac)
+            device_rotation_status(&mut *conn, CredentialRotationType::Nvos, deleted_mac)
                 .await
                 .unwrap()
                 .is_none()
@@ -2348,7 +2423,7 @@ mod tests {
         // Converged: current_version >= target (1).
         insert_device(&mut conn, "02:00:00:00:00:01", "host_uefi", Some(1)).await;
         let converged = device_rotation_status(
-            &mut conn,
+            &mut *conn,
             CredentialRotationType::HostUefi,
             "02:00:00:00:00:01".parse().unwrap(),
         )
@@ -2364,7 +2439,7 @@ mod tests {
         // Pending: behind the target, no backoff window.
         insert_device(&mut conn, "02:00:00:00:00:02", "host_uefi", Some(0)).await;
         let pending = device_rotation_status(
-            &mut conn,
+            &mut *conn,
             CredentialRotationType::HostUefi,
             "02:00:00:00:00:02".parse().unwrap(),
         )
@@ -2377,7 +2452,7 @@ mod tests {
         // Not yet established: NULL current_version is not converged.
         insert_device(&mut conn, "02:00:00:00:00:03", "host_uefi", None).await;
         let unestablished = device_rotation_status(
-            &mut conn,
+            &mut *conn,
             CredentialRotationType::HostUefi,
             "02:00:00:00:00:03".parse().unwrap(),
         )
@@ -2399,7 +2474,7 @@ mod tests {
         .await
         .unwrap();
         let quarantined = device_rotation_status(
-            &mut conn,
+            &mut *conn,
             CredentialRotationType::HostUefi,
             "02:00:00:00:00:04".parse().unwrap(),
         )
@@ -2418,7 +2493,7 @@ mod tests {
         // An unknown MAC has no row, so the per-device status is None (the
         // handler maps that to NotFound rather than guessing a state).
         let missing = device_rotation_status(
-            &mut conn,
+            &mut *conn,
             CredentialRotationType::HostUefi,
             "02:00:00:00:00:ff".parse().unwrap(),
         )

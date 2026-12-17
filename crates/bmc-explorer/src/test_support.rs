@@ -24,6 +24,7 @@ use std::time::Duration;
 use bmc_mock::test_support::TestBmc;
 use bmc_mock::test_support::axum_http_client::Error as TestBmcError;
 use bmc_mock::{DpuMachineInfo, DpuSettings, HardwareType, HostMachineInfo, MachineInfo};
+use carbide_hw_identification::host_serial::HostSerialRules;
 use model::site_explorer::EndpointExplorationReport;
 use nv_redfish::core::ODataId;
 use nv_redfish::{Bmc, ServiceRoot};
@@ -32,7 +33,7 @@ use crate::chassis::ExploredChassisCollection;
 use crate::computer_system::{self, ExploredComputerSystem};
 use crate::{
     Config, Error, ErrorClass, build_chassis_explore_config, hw, hw_type, is_bluefield_system_id,
-    nv_generate_exploration_report,
+    nv_generate_exploration_report, primary_system_index,
 };
 
 /// Resolve the [`hw::HwType`] for an endpoint, running only the chassis +
@@ -52,29 +53,27 @@ pub async fn detect_hw_type<B: Bmc>(
     mut root: Arc<ServiceRoot<B>>,
     config: &Config<'_, B>,
 ) -> Result<Option<hw::HwType>, Error<B>> {
-    let chassis_explore_config = build_chassis_explore_config(&root);
+    let chassis_explore_config =
+        build_chassis_explore_config(&root, config.collect_chassis_assembly);
     let explored_chassis =
-        ExploredChassisCollection::explore(&root, &chassis_explore_config).await?;
+        ExploredChassisCollection::explore(&root, &chassis_explore_config, config.error_classifier)
+            .await?;
 
     if explored_chassis.is_bluefield2() {
         root = root.as_ref().clone().restrict_expand().into();
     }
 
-    // Mirrors nv_generate_exploration_report's system selection.
-    let mut systems_iter = root
+    let mut systems = root
         .systems()
         .await
         .map_err(Error::nv_redfish("systems"))?
         .ok_or_else(Error::bmc_not_provided("systems"))?
         .members()
         .await
-        .map_err(Error::nv_redfish("systems members"))?
-        .into_iter();
-    let first_system = systems_iter
-        .next()
+        .map_err(Error::nv_redfish("systems members"))?;
+    let primary_index = primary_system_index(&systems)
         .ok_or_else(Error::bmc_not_provided("at least one computer system"))?;
-    let other_system_with_bios = systems_iter.find(|system| system.raw().bios.is_some());
-    let system = other_system_with_bios.unwrap_or(first_system);
+    let system = systems.swap_remove(primary_index);
 
     let is_bluefield_system = is_bluefield_system_id(&system.raw().id);
     let system_explore_config = computer_system::Config {
@@ -99,8 +98,9 @@ pub async fn explore_network_adapter_ports<B: Bmc>(
     root: &ServiceRoot<B>,
     linked_chassis_ids: &[ODataId],
 ) -> Result<Vec<model::site_explorer::Chassis>, Error<B>> {
-    let config = build_chassis_explore_config(root);
-    let mut explored_chassis = ExploredChassisCollection::explore(root, &config).await?;
+    let config = build_chassis_explore_config(root, &|_| false);
+    let mut explored_chassis =
+        ExploredChassisCollection::explore(root, &config, &|_: &B::Error| None).await?;
     explored_chassis
         .fetch_network_adapter_ports(linked_chassis_ids)
         .await;
@@ -171,8 +171,12 @@ fn host_info_for_hw_type(hw_type: HardwareType) -> HostMachineInfo {
 fn explorer_config() -> Config<'static, TestBmc> {
     Config {
         boot_interface_mac: None,
+        boot_address_family: carbide_network::ip::IpAddressFamily::Ipv4,
         error_classifier: &error_classifier,
         retry_timeout: Duration::from_millis(0),
+        collect_chassis_assembly: &|chassis| {
+            HostSerialRules::default().needs_chassis_assembly(&chassis.id)
+        },
         explore_drive_firmware: false,
     }
 }

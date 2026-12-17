@@ -10,40 +10,24 @@ nico-admin-cli-credential-delete-ufm - Delete UFM credential
 
 ```text
 nico-admin-cli credential delete-ufm <--url>
-[--extended] [--sort-by] [-h|--help]
+[-h|--help]
 ```
 
 ## DESCRIPTION
 
-Delete UFM credential
+Remove the default fabric's UFM credential, including its earlier
+versions, from the configured writer backend.
 
 ## OPTIONS
 
 `--url <URL>`
 
-The UFM url
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
+The UFM URL. It must be a valid URL, but it does not select what is
+deleted: the command always removes the default fabric's UFM credential.
 
 `-h, --help`
 
-Print help (see a summary with -h)
+Print help (see a summary with '-h')
 
 ## Examples
 

@@ -4,13 +4,17 @@
 package workflow
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"testing"
 
+	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 	corev1 "github.com/NVIDIA/infra-controller/rest-api/proto/core/gen/v1"
 	iActivity "github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/activity"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
+	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
 )
@@ -69,10 +73,13 @@ type CreateVpcV2TestSuite struct {
 	suite.Suite
 	testsuite.WorkflowTestSuite
 
-	env *testsuite.TestWorkflowEnvironment
+	env  *testsuite.TestWorkflowEnvironment
+	logs bytes.Buffer
 }
 
 func (cvv2ts *CreateVpcV2TestSuite) SetupTest() {
+	cvv2ts.logs.Reset()
+	setWorkflowTestLogger(&cvv2ts.WorkflowTestSuite, &cvv2ts.logs)
 	cvv2ts.env = cvv2ts.NewTestWorkflowEnvironment()
 }
 
@@ -98,8 +105,13 @@ func (cvv2ts *CreateVpcV2TestSuite) Test_CreateVpcV2_Success() {
 	}
 
 	// Mock CreateVpcOnSite activity
+	var workflowID, runID string
 	cvv2ts.env.RegisterActivity(VpcManager.CreateVpcOnSite)
-	cvv2ts.env.OnActivity(VpcManager.CreateVpcOnSite, mock.Anything, mock.Anything).Return(controllerVpc, nil)
+	cvv2ts.env.OnActivity(VpcManager.CreateVpcOnSite, mock.Anything, mock.Anything).Return(func(ctx context.Context, _ *corev1.VpcCreationRequest) (*corev1.Vpc, error) {
+		execution := activity.GetInfo(ctx).WorkflowExecution
+		workflowID, runID = execution.ID, execution.RunID
+		return controllerVpc, nil
+	})
 
 	// Execute CreateVPCV2 workflow
 	cvv2ts.env.ExecuteWorkflow(CreateVPCV2, request)
@@ -111,6 +123,11 @@ func (cvv2ts *CreateVpcV2TestSuite) Test_CreateVpcV2_Success() {
 	cvv2ts.Equal(controllerVpc.Id.Value, result.Id.Value)
 	cvv2ts.Equal(controllerVpc.Name, result.Name)
 	cvv2ts.Equal(activeVni, result.GetStatus().GetVni())
+	cvv2ts.Require().NotEmpty(workflowID)
+	cvv2ts.Require().NotEmpty(runID)
+	wantFields := map[string]string{"VPC ID": request.Id.Value, "WorkflowID": workflowID, "RunID": runID}
+	assertWorkflowLog(cvv2ts.T(), cvv2ts.logs.String(), "starting workflow", wantFields)
+	assertWorkflowLog(cvv2ts.T(), cvv2ts.logs.String(), "completing workflow", wantFields)
 }
 
 func (cvv2ts *CreateVpcV2TestSuite) Test_CreateVpcV2_Failure() {
@@ -126,7 +143,16 @@ func (cvv2ts *CreateVpcV2TestSuite) Test_CreateVpcV2_Failure() {
 
 	// Mock CreateVpcOnSite activity
 	cvv2ts.env.RegisterActivity(VpcManager.CreateVpcOnSite)
-	cvv2ts.env.OnActivity(VpcManager.CreateVpcOnSite, mock.Anything, mock.Anything).Return(nil, errors.New(errMsg))
+	// The original mutation gets one activity attempt. A retry would create a
+	// new foreground budget after the caller may already have stopped waiting.
+	cvv2ts.env.OnActivity(VpcManager.CreateVpcOnSite, mock.Anything, mock.Anything).Return(func(ctx context.Context, _ *corev1.VpcCreationRequest) (*corev1.Vpc, error) {
+		info := activity.GetInfo(ctx)
+		cvv2ts.Equal(int32(1), info.Attempt)
+		_, ok := ctx.Deadline()
+		cvv2ts.True(ok)
+		cvv2ts.Equal(cutil.ActivityStartToCloseTimeout, info.StartToCloseTimeout)
+		return nil, errors.New(errMsg)
+	})
 
 	// execute CreateVPCV2 workflow
 	cvv2ts.env.ExecuteWorkflow(CreateVPCV2, request)

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"testing"
 
 	"github.com/google/uuid"
@@ -30,6 +31,7 @@ import (
 	cdbm "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/model"
 )
 
+// TestGetAllNVLinkInterface_Handle verifies list filters and pagination, including Tenant isolation when Instances share a Site.
 func TestGetAllNVLinkInterface_Handle(t *testing.T) {
 	ctx := context.Background()
 	type fields struct {
@@ -107,7 +109,7 @@ func TestGetAllNVLinkInterface_Handle(t *testing.T) {
 
 	nvlinklogicalpartitions := []*cdbm.NVLinkLogicalPartition{}
 	for i := 0; i < 3; i++ {
-		nvlinklogicalpartition1 := testBuildNVLinkLogicalPartition(t, dbSession, fmt.Sprintf("test-nvlinklogicalpartition-%d", i), cutil.GetPtr("Test NVLink Logical Partition"), tn1.Org, st1, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
+		nvlinklogicalpartition1 := testBuildNVLinkLogicalPartition(t, dbSession, fmt.Sprintf("test-nvlinklogicalpartition-%d", i), cutil.GetPtr("Test NVLink Logical Partition"), nil, tn1.Org, st1, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
 		assert.NotNil(t, nvlinklogicalpartition1)
 		nvlinklogicalpartitions = append(nvlinklogicalpartitions, nvlinklogicalpartition1)
 	}
@@ -119,6 +121,14 @@ func TestGetAllNVLinkInterface_Handle(t *testing.T) {
 		assert.NotNil(t, nvlifc)
 		nvlifcs = append(nvlifcs, nvlifc)
 	}
+
+	// Give the second Tenant an Instance and interface on the same Site to exercise Tenant ownership.
+	otherTenant := testInstanceBuildTenant(t, dbSession, "test-other-tenant", tnOrg2, tnu2)
+	require.NotNil(t, testBuildTenantSiteAssociation(t, dbSession, tnOrg2, otherTenant.ID, st1.ID, tnu2.ID))
+	otherVpc := testInstanceBuildVPC(t, dbSession, "test-other-vpc", ip, otherTenant, st1, nil, nil, nil, nil, cdbm.VpcStatusReady, tnu2)
+	otherInstance := testInstanceBuildInstance(t, dbSession, "test-other-instance", otherTenant.ID, ip.ID, st1.ID, nil, otherVpc.ID, nil, nil, nil, cdbm.InstanceStatusReady)
+	otherPartition := testBuildNVLinkLogicalPartition(t, dbSession, "test-other-nvlink-partition", nil, nil, tnOrg2, st1, otherTenant, nil, false)
+	testInstanceBuildInstanceNVLinkInterface(t, dbSession, st1.ID, otherInstance.ID, otherPartition.ID, nil, nil, 0, cdbm.NVLinkInterfaceStatusReady)
 
 	e := echo.New()
 	cfg := common.GetTestConfig()
@@ -146,6 +156,20 @@ func TestGetAllNVLinkInterface_Handle(t *testing.T) {
 		expectedTotal                    int
 		verifyChildSpanner               bool
 	}{
+		// An unfiltered list returns the caller's interface and counts only that Tenant's rows.
+		{
+			name:   "list NVLinkInterfaces for the current Tenant",
+			fields: fields{dbSession: dbSession, tc: tc, cfg: cfg},
+			args: args{
+				reqOrg:   tnOrg2,
+				reqUser:  tnu2,
+				respCode: http.StatusOK,
+			},
+			expectedInstance:                 otherInstance,
+			expectedNVLinkLogicalPartitionID: &otherPartition.ID,
+			expectedCount:                    1,
+			expectedTotal:                    1,
+		},
 		{
 			name: "test NVLinkInterface getall by Instance API endpoint success",
 			fields: fields{
@@ -525,10 +549,10 @@ func TestGetAllNVLinkInterface_Handle(t *testing.T) {
 				q.Add("includeRelation", *tt.queryIncludeRelations2)
 			}
 			if tt.pageNumber != nil {
-				q.Set("pageNumber", fmt.Sprintf("%v", *tt.pageNumber))
+				q.Set("pageNumber", strconv.Itoa(*tt.pageNumber))
 			}
 			if tt.pageSize != nil {
-				q.Set("pageSize", fmt.Sprintf("%v", *tt.pageSize))
+				q.Set("pageSize", strconv.Itoa(*tt.pageSize))
 			}
 			if tt.orderBy != nil {
 				q.Set("orderBy", *tt.orderBy)
@@ -574,25 +598,25 @@ func TestGetAllNVLinkInterface_Handle(t *testing.T) {
 			assert.Equal(t, tt.expectedTotal, pr.Total)
 
 			if tt.queryIncludeRelations1 != nil || tt.queryIncludeRelations2 != nil {
-				if tt.expectedNVLinkLogicalPartitionID != nil && tt.expectedNVLinkLogicalPartitionID.String() != "" {
+				if tt.expectedNVLinkLogicalPartitionID != nil {
 					assert.Equal(t, tt.expectedNVLinkLogicalPartitionID.String(), rst[0].NVLinkLogicalPartition.ID)
 				}
-				if tt.expectedInstance != nil && tt.expectedInstance.ID.String() != "" {
+				if tt.expectedInstance != nil {
 					assert.Equal(t, tt.expectedInstance.ID.String(), rst[0].Instance.ID)
 					assert.Equal(t, tt.expectedInstance.Name, rst[0].Instance.Name)
 				}
 			} else {
 				if len(rst) > 0 {
-					if tt.expectedInstance != nil && tt.expectedInstance.ID.String() != "" {
+					if tt.expectedInstance != nil {
 						assert.Equal(t, tt.expectedInstance.ID.String(), rst[0].InstanceID)
 					}
-					if tt.expectedNVLinkLogicalPartitionID != nil && tt.expectedNVLinkLogicalPartitionID.String() != "" {
+					if tt.expectedNVLinkLogicalPartitionID != nil {
 						assert.Equal(t, tt.expectedNVLinkLogicalPartitionID.String(), rst[0].NVLinkLogicalPartitionID)
 					}
 					if tt.expectedDeviceInstance != nil {
 						assert.Equal(t, *tt.expectedDeviceInstance, rst[0].DeviceInstance)
 					}
-					if tt.expectedNVLinkDomainID != nil && tt.expectedNVLinkDomainID.String() != "" {
+					if tt.expectedNVLinkDomainID != nil {
 						assert.Equal(t, tt.expectedNVLinkDomainID.String(), *rst[0].NVLinkDomainID)
 					}
 				}
@@ -793,7 +817,7 @@ func TestGetAllInstanceNVLinkInterfaceHandler_Handle(t *testing.T) {
 
 	nvllps := []*cdbm.NVLinkLogicalPartition{}
 	for i := 0; i < 3; i++ {
-		nvlinklogicalpartition1 := testBuildNVLinkLogicalPartition(t, dbSession, fmt.Sprintf("test-nvlinklogicalpartition-%d", i), cutil.GetPtr("Test NVLink Logical Partition"), tn1.Org, st1, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
+		nvlinklogicalpartition1 := testBuildNVLinkLogicalPartition(t, dbSession, fmt.Sprintf("test-nvlinklogicalpartition-%d", i), cutil.GetPtr("Test NVLink Logical Partition"), nil, tn1.Org, st1, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
 		assert.NotNil(t, nvlinklogicalpartition1)
 		nvllps = append(nvllps, nvlinklogicalpartition1)
 	}
@@ -851,7 +875,7 @@ func TestGetAllInstanceNVLinkInterfaceHandler_Handle(t *testing.T) {
 			verifyChildSpanner: true,
 		},
 		{
-			name: "test NVLinkInterface getall by NVLinkLogicalPartition API endpoint success",
+			name: "test NVLinkInterface getall by Instance API endpoint success with paging on page 1",
 			fields: fields{
 				dbSession: dbSession,
 				tc:        tc,
@@ -873,7 +897,7 @@ func TestGetAllInstanceNVLinkInterfaceHandler_Handle(t *testing.T) {
 			expectedNVLinkLogicalPartitionID: cutil.GetPtr(nvllps[0].ID),
 		},
 		{
-			name: "test NVLinkInterface getall by NVLinkLogicalPartition success with paging on page 2",
+			name: "test NVLinkInterface getall by Instance success with paging on page 2",
 			fields: fields{
 				dbSession: dbSession,
 				tc:        tc,
@@ -997,13 +1021,14 @@ func TestGetAllInstanceNVLinkInterfaceHandler_Handle(t *testing.T) {
 				reqUser:       tnu1,
 				respCode:      http.StatusOK,
 			},
-			queryIncludeRelations1: cutil.GetPtr(cdbm.NVLinkLogicalPartitionRelationName),
-			queryIncludeRelations2: cutil.GetPtr(cdbm.InstanceRelationName),
-			expectedCount:          20,
-			expectedTotal:          25,
-			orderBy:                cutil.GetPtr("CREATED_ASC"),
-			expectedInstanceID:     cutil.GetPtr(inst1.ID),
-			wantErr:                false,
+			queryIncludeRelations1:           cutil.GetPtr(cdbm.NVLinkLogicalPartitionRelationName),
+			queryIncludeRelations2:           cutil.GetPtr(cdbm.InstanceRelationName),
+			expectedCount:                    20,
+			expectedTotal:                    25,
+			orderBy:                          cutil.GetPtr("CREATED_ASC"),
+			expectedInstanceID:               cutil.GetPtr(inst1.ID),
+			expectedNVLinkLogicalPartitionID: cutil.GetPtr(nvllps[0].ID),
+			wantErr:                          false,
 		},
 		{
 			name: "test NVLinkInterface getall by NVLinkLogicalPartition InterfaceStatusProvisioning status success",
@@ -1070,10 +1095,10 @@ func TestGetAllInstanceNVLinkInterfaceHandler_Handle(t *testing.T) {
 				q.Add("includeRelation", *tt.queryIncludeRelations2)
 			}
 			if tt.pageNumber != nil {
-				q.Set("pageNumber", fmt.Sprintf("%v", *tt.pageNumber))
+				q.Set("pageNumber", strconv.Itoa(*tt.pageNumber))
 			}
 			if tt.pageSize != nil {
-				q.Set("pageSize", fmt.Sprintf("%v", *tt.pageSize))
+				q.Set("pageSize", strconv.Itoa(*tt.pageSize))
 			}
 			if tt.orderBy != nil {
 				q.Set("orderBy", *tt.orderBy)
@@ -1126,6 +1151,24 @@ func TestGetAllInstanceNVLinkInterfaceHandler_Handle(t *testing.T) {
 			assert.NoError(t, err)
 
 			assert.Equal(t, tt.expectedTotal, pr.Total)
+
+			for _, relation := range []*string{tt.queryIncludeRelations1, tt.queryIncludeRelations2} {
+				if relation == nil {
+					continue
+				}
+				switch *relation {
+				case cdbm.NVLinkLogicalPartitionRelationName:
+					require.NotEmpty(t, rst)
+					require.NotNil(t, tt.expectedNVLinkLogicalPartitionID)
+					require.NotNil(t, rst[0].NVLinkLogicalPartition)
+					assert.Equal(t, tt.expectedNVLinkLogicalPartitionID.String(), rst[0].NVLinkLogicalPartition.ID)
+				case cdbm.InstanceRelationName:
+					require.NotEmpty(t, rst)
+					require.NotNil(t, tt.expectedInstanceID)
+					require.NotNil(t, rst[0].Instance)
+					assert.Equal(t, tt.expectedInstanceID.String(), rst[0].Instance.ID)
+				}
+			}
 
 			if len(rst) > 0 {
 				assert.Equal(t, rst[0].InstanceID, tt.args.reqInstance.ID.String())

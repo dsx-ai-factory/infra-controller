@@ -91,16 +91,18 @@ pub struct MachineInterfaceAddress {
 pub struct MachineInterfaceAddressWithType {
     pub address: IpAddr,
     pub allocation_type: AllocationType,
+    /// A marked address belongs to this MAC even when its interface is deleted.
+    pub reserved_by_mac: Option<MacAddress>,
 }
 
 pub async fn find_ipv4_for_interface(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     interface_id: MachineInterfaceId,
 ) -> Result<MachineInterfaceAddress, DatabaseError> {
     let query = "SELECT address FROM machine_interface_addresses WHERE interface_id = $1 AND family(address) = 4";
     sqlx::query_as(query)
         .bind(interface_id)
-        .fetch_one(txn)
+        .fetch_one(conn)
         .await
         .map_err(|e| DatabaseError::query(query, e))
 }
@@ -160,10 +162,11 @@ async fn find_address_owner(
         .map_err(|e| DatabaseError::query(query, e))
 }
 
-/// Return the address already reserved for a MAC in the given family, if any.
-/// A MAC may hold at most one reservation per family.
-async fn find_reserved_for_mac_family(
-    txn: &mut PgConnection,
+/// Return the active or parked address reserved for `reserved_by_mac` in
+/// `family`, using `db`'s snapshot. A MAC may reserve at most one per family.
+/// This is a read, not a lock for changing ownership.
+pub async fn find_reserved_for_mac_family(
+    db: impl DbReader<'_>,
     reserved_by_mac: MacAddress,
     family: IpAddressFamily,
 ) -> Result<Option<IpAddr>, DatabaseError> {
@@ -172,7 +175,7 @@ async fn find_reserved_for_mac_family(
     sqlx::query_scalar(query)
         .bind(reserved_by_mac)
         .bind(family.pg_family())
-        .fetch_optional(txn)
+        .fetch_optional(db)
         .await
         .map_err(|e| DatabaseError::query(query, e))
 }
@@ -186,16 +189,12 @@ pub async fn delete(
 ) -> Result<(), DatabaseError> {
     lock_interface_for_deletion(&mut *txn, *interface_id).await?;
     let query = "DELETE FROM machine_interface_addresses WHERE interface_id = $1";
-    let removed = sqlx::query(query)
+    sqlx::query(query)
         .bind(interface_id)
-        .execute(&mut *txn)
+        .execute(txn)
         .await
-        .map_err(|e| DatabaseError::query(query, e))?;
-    // The interface row still exists here; the caller deletes it afterwards.
-    if removed.rows_affected() > 0 {
-        crate::dns::domain::bump_serial_for_interface(txn, *interface_id).await?;
-    }
-    Ok(())
+        .map(|_| ())
+        .map_err(|e| DatabaseError::query(query, e))
 }
 
 /// Lock the parent before touching its address rows. Unlike assignment,
@@ -214,16 +213,15 @@ async fn lock_interface_for_deletion(
         .map_err(|error| DatabaseError::query(query, error))
 }
 
-/// Find all addresses for an interface, including their allocation type.
+/// Find all addresses for an interface, including allocation type and MAC ownership.
 pub async fn find_for_interface(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     interface_id: MachineInterfaceId,
 ) -> Result<Vec<MachineInterfaceAddressWithType>, DatabaseError> {
-    let query =
-        "SELECT address, allocation_type FROM machine_interface_addresses WHERE interface_id = $1";
+    let query = "SELECT address, allocation_type, reserved_by_mac FROM machine_interface_addresses WHERE interface_id = $1";
     sqlx::query_as(query)
         .bind(interface_id)
-        .fetch_all(txn)
+        .fetch_all(conn)
         .await
         .map_err(|e| DatabaseError::query(query, e))
 }
@@ -231,7 +229,7 @@ pub async fn find_for_interface(
 /// Find the allocation type of the existing address for a given
 /// interface and address family, if one exists.
 pub async fn find_allocation_type_for_family(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     interface_id: MachineInterfaceId,
     family: IpAddressFamily,
 ) -> Result<Option<AllocationType>, DatabaseError> {
@@ -239,7 +237,7 @@ pub async fn find_allocation_type_for_family(
     let result: Option<(AllocationType,)> = sqlx::query_as(query)
         .bind(interface_id)
         .bind(family.pg_family())
-        .fetch_optional(txn)
+        .fetch_optional(conn)
         .await
         .map_err(|e| DatabaseError::query(query, e))?;
     Ok(result.map(|(t,)| t))
@@ -255,7 +253,7 @@ pub async fn delete_by_interface_family(
     allocation_type: AllocationType,
 ) -> Result<bool, DatabaseError> {
     lock_interface_for_deletion(txn, interface_id).await?;
-    let query = "DELETE FROM machine_interface_addresses WHERE interface_id = $1 AND family(address) = $2 AND allocation_type = $3";
+    let query = "DELETE FROM machine_interface_addresses WHERE interface_id = $1 AND family(address) = $2 AND allocation_type = $3 AND reserved_by_mac IS NULL";
     let removed = sqlx::query(query)
         .bind(interface_id)
         .bind(family.pg_family())
@@ -264,9 +262,6 @@ pub async fn delete_by_interface_family(
         .await
         .map(|r| r.rows_affected() > 0)
         .map_err(|e| DatabaseError::query(query, e))?;
-    if removed {
-        crate::dns::domain::bump_serial_for_interface(txn, interface_id).await?;
-    }
     if removed && allocation_type != AllocationType::Slaac {
         crate::machine_interface::record_allocation_removal(txn, interface_id, family).await?;
     }
@@ -284,7 +279,7 @@ pub async fn delete_by_interface_and_address(
     allocation_type: AllocationType,
 ) -> Result<bool, DatabaseError> {
     lock_interface_for_deletion(&mut *txn, interface_id).await?;
-    let query = "DELETE FROM machine_interface_addresses WHERE interface_id = $1 AND address = $2::inet AND allocation_type = $3";
+    let query = "DELETE FROM machine_interface_addresses WHERE interface_id = $1 AND address = $2::inet AND allocation_type = $3 AND reserved_by_mac IS NULL";
     let removed = sqlx::query(query)
         .bind(interface_id)
         .bind(address)
@@ -293,9 +288,6 @@ pub async fn delete_by_interface_and_address(
         .await
         .map(|r| r.rows_affected() > 0)
         .map_err(|e| DatabaseError::query(query, e))?;
-    if removed {
-        crate::dns::domain::bump_serial_for_interface(txn, interface_id).await?;
-    }
     if removed && allocation_type != AllocationType::Slaac {
         crate::machine_interface::record_allocation_removal(
             txn,
@@ -336,7 +328,6 @@ pub async fn insert(
         .map_err(|e| DatabaseError::query(query, e))?
         .is_some();
     if address_inserted {
-        crate::dns::domain::bump_serial_for_interface(txn, interface_id).await?;
         return Ok(());
     }
 
@@ -436,12 +427,32 @@ pub async fn insert_reserved(
     )))
 }
 
-/// A parked address reservation with no active interface, owned by its MAC.
+/// Address ownership recorded for a MAC, either active or parked. The query
+/// returning this value determines whether an interface is still attached.
 #[derive(Debug, FromRow, Clone, PartialEq, Eq)]
 pub struct ReservedAddress {
     pub address: IpAddr,
     pub reserved_by_mac: MacAddress,
     pub allocation_type: AllocationType,
+}
+
+/// Return the active reservation for one interface family. This is separate
+/// from the operator's parked-only listing; callers that mutate the address
+/// must first hold the interface lock used by marking and teardown.
+pub async fn find_active_reserved(
+    conn: impl DbReader<'_>,
+    interface_id: MachineInterfaceId,
+    family: IpAddressFamily,
+) -> Result<Option<ReservedAddress>, DatabaseError> {
+    let query = "SELECT address, reserved_by_mac, allocation_type
+        FROM machine_interface_addresses
+        WHERE interface_id = $1 AND family(address) = $2 AND reserved_by_mac IS NOT NULL";
+    sqlx::query_as(query)
+        .bind(interface_id)
+        .bind(family.pg_family())
+        .fetch_optional(conn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))
 }
 
 /// Mark an interface's address in `family` for cross-lifetime preservation by
@@ -527,13 +538,32 @@ pub async fn restore_reserved(
         .map_err(|e| DatabaseError::query(query, e))
 }
 
+/// Lock this MAC's parked family before deciding whether to restore or release
+/// it. Callers hold segment locks first and retain this row lock through the
+/// replacement assignment, so a failed allocation cannot lose the reservation.
+pub(crate) async fn lock_parked_address(
+    txn: &mut PgConnection,
+    mac_address: MacAddress,
+    family: IpAddressFamily,
+) -> Result<Option<IpAddr>, DatabaseError> {
+    let query = "SELECT address FROM machine_interface_addresses
+        WHERE reserved_by_mac = $1::macaddr AND family(address) = $2
+          AND interface_id IS NULL FOR UPDATE";
+    sqlx::query_scalar(query)
+        .bind(mac_address)
+        .bind(family.pg_family())
+        .fetch_optional(txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))
+}
+
 /// List parked reservations, optionally narrowed to one MAC and/or address.
 ///
 /// Only parked rows are returned (`interface_id IS NULL`); active interface
 /// addresses never appear. Ordered by MAC then family then address for a
 /// deterministic operator listing.
 pub async fn find_reserved(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     mac_address: Option<MacAddress>,
     address: Option<IpAddr>,
 ) -> Result<Vec<ReservedAddress>, DatabaseError> {
@@ -546,9 +576,23 @@ pub async fn find_reserved(
     sqlx::query_as(query)
         .bind(mac_address)
         .bind(address)
-        .fetch_all(txn)
+        .fetch_all(conn)
         .await
         .map_err(|e| DatabaseError::query(query, e))
+}
+
+/// An interface address row still owns its IP after teardown parks it for a MAC.
+pub(crate) async fn is_owned(
+    conn: impl DbReader<'_>,
+    address: IpAddr,
+) -> Result<bool, DatabaseError> {
+    let query =
+        "SELECT EXISTS (SELECT 1 FROM machine_interface_addresses WHERE address = $1::inet)";
+    sqlx::query_scalar(query)
+        .bind(address)
+        .fetch_one(conn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))
 }
 
 /// List the addresses (ids) of parked reservations matching the filter.
@@ -558,7 +602,7 @@ pub async fn find_reserved(
 /// (`interface_id IS NULL`) are returned, ordered by MAC then family then
 /// address so the paged listing is deterministic.
 pub async fn find_reserved_ids(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     mac_address: Option<MacAddress>,
     address: Option<IpAddr>,
 ) -> Result<Vec<IpAddr>, DatabaseError> {
@@ -571,7 +615,7 @@ pub async fn find_reserved_ids(
     sqlx::query_scalar(query)
         .bind(mac_address)
         .bind(address)
-        .fetch_all(txn)
+        .fetch_all(conn)
         .await
         .map_err(|e| DatabaseError::query(query, e))
 }
@@ -582,7 +626,7 @@ pub async fn find_reserved_ids(
 /// since been re-owned or released is silently dropped. Ordered by MAC then
 /// family then address to match [`find_reserved_ids`].
 pub async fn find_reserved_by_ids(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     addresses: &[IpAddr],
 ) -> Result<Vec<ReservedAddress>, DatabaseError> {
     let query = "SELECT address, reserved_by_mac, allocation_type
@@ -592,7 +636,7 @@ pub async fn find_reserved_by_ids(
         ORDER BY reserved_by_mac, family(address), address";
     sqlx::query_as(query)
         .bind(addresses)
-        .fetch_all(txn)
+        .fetch_all(conn)
         .await
         .map_err(|e| DatabaseError::query(query, e))
 }
@@ -629,6 +673,9 @@ pub async fn release_reserved(
 /// - `Dhcp` or `Slaac`: the managed allocation is removed and
 ///   replaced with the static assignment.
 ///
+/// A MAC-reserved allocation rejects replacement, except assigning its same
+/// Static address again, which preserves the existing row and reservation marker.
+///
 /// Must run inside a transaction. This locks the interface before selecting an
 /// address. Callers with their own address-dependent skip or conflict rules must
 /// acquire that lock before reading the state used by those rules.
@@ -640,6 +687,16 @@ pub async fn assign_static(
     crate::machine_interface::lock_for_address_assignment(&mut *txn, interface_id).await?;
     let family = address.address_family();
 
+    if let Some(reserved) = find_active_reserved(&mut *txn, interface_id, family).await? {
+        if reserved.address == address && reserved.allocation_type == AllocationType::Static {
+            // Keep the row and its marker on an idempotent assignment.
+            return Ok(AssignStaticResult::ReplacedStatic);
+        }
+        return Err(DatabaseError::FailedPrecondition(format!(
+            "address {} is preserved for MAC {}; delete the interface and explicitly release its reservation before assigning another address",
+            reserved.address, reserved.reserved_by_mac,
+        )));
+    }
     let existing = find_allocation_type_for_family(&mut *txn, interface_id, family).await?;
 
     let result = match existing {
@@ -666,6 +723,8 @@ pub async fn assign_static(
 ///
 /// If the matching allocation moves to another interface while this waits for
 /// its original owner, leave it allocated and return an empty vector.
+/// MAC-reserved allocations reject removal; interface teardown parks them for
+/// restoration or explicit release instead.
 pub async fn delete_by_address(
     txn: &mut PgConnection,
     address: IpAddr,
@@ -682,6 +741,7 @@ pub async fn delete_by_address(
 /// against the authoritative deleted rows rather than a separate lookup.
 /// A matching allocation moved to another interface while waiting for its
 /// original owner is left allocated, returning an empty vector.
+/// MAC-reserved allocations reject removal, as in [`delete_by_address`].
 pub async fn delete_by_address_and_mac(
     txn: &mut PgConnection,
     address: IpAddr,
@@ -702,6 +762,7 @@ async fn delete_address_allocation(
         JOIN machine_interface_addresses mia ON mia.interface_id = mi.id
         WHERE mia.address = $1::inet
           AND mia.allocation_type = $2
+          AND mia.reserved_by_mac IS NULL
           AND ($3::macaddr IS NULL OR mi.mac_address = $3::macaddr)
         FOR UPDATE OF mi";
     let Some(interface_id) = sqlx::query_scalar::<_, MachineInterfaceId>(query)
@@ -730,7 +791,7 @@ async fn delete_address_allocation(
 /// has an address for the family (static or DHCP), no re-allocation
 // is needed.
 pub async fn has_address_for_family(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     interface_id: MachineInterfaceId,
     family: IpAddressFamily,
 ) -> Result<bool, DatabaseError> {
@@ -738,7 +799,7 @@ pub async fn has_address_for_family(
     sqlx::query_scalar(query)
         .bind(interface_id)
         .bind(family.pg_family())
-        .fetch_one(txn)
+        .fetch_one(conn)
         .await
         .map_err(|e| DatabaseError::query(query, e))
 }
@@ -764,6 +825,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::TransactionVending as _;
 
     /// Creates an addressless interface for address-ownership tests.
     async fn create_test_interface(
@@ -794,7 +856,7 @@ mod tests {
         allocation_type: AllocationType,
     ) -> Result<(), DatabaseError> {
         barrier.wait().await;
-        let mut txn = crate::Transaction::begin(pool).await?;
+        let mut txn = pool.txn_begin().await?;
 
         match insert(txn.as_pgconn(), interface_id, address, allocation_type).await {
             Ok(()) => txn.commit().await,
@@ -832,79 +894,11 @@ mod tests {
     }
 
     /// Verifies the new SLAAC allocation type survives a database round trip.
-    /// The stored SOA serial of a zone.
-    async fn zone_serial(
-        txn: &mut PgConnection,
-        domain_id: carbide_uuid::domain::DomainId,
-    ) -> Result<i64, sqlx::Error> {
-        sqlx::query_scalar("SELECT (soa->>'serial')::bigint FROM domains WHERE id = $1")
-            .bind(domain_id)
-            .fetch_one(txn)
-            .await
-    }
-
-    // Address ownership is the inventory write that most often changes what a
-    // zone publishes. Prove the insert and delete paths advance the owning
-    // zone's serial; `bump_serial` itself is covered in `dns::domain`.
-    #[crate::sqlx_test]
-    async fn address_changes_advance_the_zone_serial(
-        pool: sqlx::PgPool,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
-        let zone = crate::dns::domain::persist(
-            model::dns::NewDomain::new("serial-wiring.example"),
-            txn.as_mut(),
-        )
-        .await?;
-        let segment_id: NetworkSegmentId = sqlx::query_scalar(
-            "INSERT INTO network_segments (name, version, subdomain_id) VALUES ($1, 'V1-T0', $2)
-             RETURNING id",
-        )
-        .bind("serial-wiring")
-        .bind(zone.id)
-        .fetch_one(txn.as_mut())
-        .await?;
-        let interface_id: MachineInterfaceId = sqlx::query_scalar(
-            "INSERT INTO machine_interfaces
-                (segment_id, mac_address, primary_interface, hostname, domain_id)
-             VALUES ($1, '02:00:00:00:00:02'::macaddr, true, 'serial-wiring', $2)
-             RETURNING id",
-        )
-        .bind(segment_id)
-        .bind(zone.id)
-        .fetch_one(txn.as_mut())
-        .await?;
-
-        let created = zone_serial(txn.as_mut(), zone.id).await?;
-        insert(
-            txn.as_mut(),
-            interface_id,
-            "10.5.5.5".parse()?,
-            AllocationType::Dhcp,
-        )
-        .await?;
-        let after_insert = zone_serial(txn.as_mut(), zone.id).await?;
-        assert!(
-            after_insert > created,
-            "inserting an address advances the zone serial: {created} -> {after_insert}"
-        );
-
-        delete(txn.as_mut(), &interface_id).await?;
-        let after_delete = zone_serial(txn.as_mut(), zone.id).await?;
-        assert!(
-            after_delete > after_insert,
-            "deleting an address advances the zone serial: {after_insert} -> {after_delete}"
-        );
-
-        txn.rollback().await?;
-        Ok(())
-    }
-
     #[crate::sqlx_test]
     async fn slaac_allocation_type_round_trips(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
 
         // Create the minimal segment and interface rows needed to own an address.
         let segment_id: NetworkSegmentId = sqlx::query_scalar(
@@ -944,7 +938,7 @@ mod tests {
     async fn static_assignment_rechecks_slaac_after_waiting(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut setup = pool.begin().await?;
+        let mut setup = pool.txn_begin().await?;
         let segment_id: NetworkSegmentId = sqlx::query_scalar(
             "INSERT INTO network_segments (name, version)
              VALUES ('static-after-slaac', 'V1-T0') RETURNING id",
@@ -960,7 +954,7 @@ mod tests {
         .await?;
         setup.commit().await?;
 
-        let mut holder = pool.begin().await?;
+        let mut holder = pool.txn_begin().await?;
         sqlx::query("SELECT id FROM machine_interfaces WHERE id = $1 FOR UPDATE")
             .bind(interface_id)
             .fetch_one(&mut *holder)
@@ -975,7 +969,7 @@ mod tests {
         let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *holder)
             .await?;
-        let mut waiter = pool.begin().await?;
+        let mut waiter = pool.txn_begin().await?;
         let waiter_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *waiter)
             .await?;
@@ -1001,7 +995,7 @@ mod tests {
         assert_eq!(assignment?, AssignStaticResult::ReplacedDhcp);
 
         let mut connection = pool.acquire().await?;
-        let addresses = find_for_interface(&mut connection, interface_id).await?;
+        let addresses = find_for_interface(&mut *connection, interface_id).await?;
         assert_eq!(addresses.len(), 1);
         assert_eq!(addresses[0].address, static_address);
         assert_eq!(addresses[0].allocation_type, AllocationType::Static);
@@ -1012,7 +1006,7 @@ mod tests {
     async fn address_deletion_preserves_owner_changed_while_waiting(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut setup = pool.begin().await?;
+        let mut setup = pool.txn_begin().await?;
         let segment_id: NetworkSegmentId = sqlx::query_scalar(
             "INSERT INTO network_segments (name, version)
              VALUES ('expiry-after-owner-move', 'V1-T0') RETURNING id",
@@ -1043,7 +1037,7 @@ mod tests {
         .await?;
         setup.commit().await?;
 
-        let mut holder = pool.begin().await?;
+        let mut holder = pool.txn_begin().await?;
         let mut interface_ids = [source_interface_id, destination_interface_id];
         interface_ids.sort();
         for interface_id in interface_ids {
@@ -1055,7 +1049,7 @@ mod tests {
         let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *holder)
             .await?;
-        let mut waiter = pool.begin().await?;
+        let mut waiter = pool.txn_begin().await?;
         let waiter_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *waiter)
             .await?;
@@ -1091,11 +1085,11 @@ mod tests {
 
         let mut connection = pool.acquire().await?;
         assert!(
-            find_for_interface(&mut connection, source_interface_id)
+            find_for_interface(&mut *connection, source_interface_id)
                 .await?
                 .is_empty()
         );
-        let addresses = find_for_interface(&mut connection, destination_interface_id).await?;
+        let addresses = find_for_interface(&mut *connection, destination_interface_id).await?;
         assert_eq!(addresses.len(), 1);
         assert_eq!(addresses[0].address, address);
         assert_eq!(addresses[0].allocation_type, AllocationType::Dhcp);
@@ -1106,7 +1100,7 @@ mod tests {
     async fn static_removal_preserves_replacement_after_waiting(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut setup = pool.begin().await?;
+        let mut setup = pool.txn_begin().await?;
         let segment_id: NetworkSegmentId = sqlx::query_scalar(
             "INSERT INTO network_segments (name, version)
              VALUES ('static-removal-after-replacement', 'V1-T0') RETURNING id",
@@ -1131,7 +1125,7 @@ mod tests {
         .await?;
         setup.commit().await?;
 
-        let mut holder = pool.begin().await?;
+        let mut holder = pool.txn_begin().await?;
         sqlx::query("SELECT id FROM machine_interfaces WHERE id = $1 FOR UPDATE")
             .bind(interface_id)
             .fetch_one(&mut *holder)
@@ -1139,7 +1133,7 @@ mod tests {
         let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *holder)
             .await?;
-        let mut waiter = pool.begin().await?;
+        let mut waiter = pool.txn_begin().await?;
         let waiter_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *waiter)
             .await?;
@@ -1169,7 +1163,7 @@ mod tests {
         assert!(!removal?);
 
         let mut connection = pool.acquire().await?;
-        let addresses = find_for_interface(&mut connection, interface_id).await?;
+        let addresses = find_for_interface(&mut *connection, interface_id).await?;
         assert_eq!(addresses.len(), 1);
         assert_eq!(addresses[0].address, replacement_address);
         assert_eq!(addresses[0].allocation_type, AllocationType::Static);
@@ -1181,7 +1175,7 @@ mod tests {
     async fn concurrent_inserts_keep_one_address_owner(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut setup_txn = pool.begin().await?;
+        let mut setup_txn = pool.txn_begin().await?;
         let segment_id: NetworkSegmentId = sqlx::query_scalar(
             "INSERT INTO network_segments (name, version)
              VALUES ('address-owner-race', 'V1-T0')
@@ -1293,7 +1287,7 @@ mod tests {
     async fn insert_rejects_another_address_in_the_same_family(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let segment_id: NetworkSegmentId = sqlx::query_scalar(
             "INSERT INTO network_segments (name, version)
              VALUES ('address-family-conflict', 'V1-T0')
@@ -1349,7 +1343,7 @@ mod tests {
     async fn machine_interface_addresses_require_host_form(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let segment_id: NetworkSegmentId = sqlx::query_scalar(
             "INSERT INTO network_segments (name, version)
              VALUES ('host-addresses-only', 'V1-T0')
@@ -1392,7 +1386,7 @@ mod tests {
     async fn active_interface_rows_insert_without_reserved_column(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let segment_id: NetworkSegmentId = sqlx::query_scalar(
             "INSERT INTO network_segments (name, version)
              VALUES ('legacy-active-insert', 'V1-T0') RETURNING id",
@@ -1426,7 +1420,7 @@ mod tests {
     async fn ownerless_unreserved_row_rejected(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let error = sqlx::query(
             "INSERT INTO machine_interface_addresses (address, allocation_type)
              VALUES ('192.0.2.52'::inet, 'static')",
@@ -1453,7 +1447,7 @@ mod tests {
     async fn reserved_address_persists_without_interface(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let reserved_mac: MacAddress = "02:00:00:00:00:21".parse()?;
         let address: IpAddr = "192.0.2.53".parse()?;
         insert_reserved(&mut txn, reserved_mac, address, AllocationType::Static).await?;
@@ -1499,7 +1493,7 @@ mod tests {
     async fn duplicate_reservation_for_mac_family_rejected(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let reserved_mac: MacAddress = "02:00:00:00:00:22".parse()?;
         insert_reserved(
             &mut txn,
@@ -1544,7 +1538,7 @@ mod tests {
     async fn reserved_and_active_ownership_conflict(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let segment_id: NetworkSegmentId = sqlx::query_scalar(
             "INSERT INTO network_segments (name, version)
              VALUES ('reserved-active-conflict', 'V1-T0') RETURNING id",
@@ -1633,7 +1627,7 @@ mod tests {
     async fn mark_park_and_restore_lifecycle(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let segment_id: NetworkSegmentId = sqlx::query_scalar(
             "INSERT INTO network_segments (name, version)
              VALUES ('mark-park-restore', 'V1-T0') RETURNING id",
@@ -1699,7 +1693,7 @@ mod tests {
     async fn release_reserved_frees_parked_addresses(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let segment_id: NetworkSegmentId = sqlx::query_scalar(
             "INSERT INTO network_segments (name, version)
              VALUES ('release-parked-only', 'V1-T0') RETURNING id",
@@ -1750,7 +1744,7 @@ mod tests {
     async fn force_wipe_releases_marked_addresses(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let segment_id: NetworkSegmentId = sqlx::query_scalar(
             "INSERT INTO network_segments (name, version)
              VALUES ('force-wipe-release', 'V1-T0') RETURNING id",
@@ -1780,7 +1774,7 @@ mod tests {
     async fn mark_blocks_on_concurrent_interface_deletion(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut setup = pool.begin().await?;
+        let mut setup = pool.txn_begin().await?;
         let segment_id: NetworkSegmentId = sqlx::query_scalar(
             "INSERT INTO network_segments (name, version)
              VALUES ('mark-races-deletion', 'V1-T0') RETURNING id",
@@ -1794,13 +1788,13 @@ mod tests {
         setup.commit().await?;
 
         // The teardown holds the interface lock through its park and delete.
-        let mut holder = pool.begin().await?;
+        let mut holder = pool.txn_begin().await?;
         crate::machine_interface::delete(&interface_id, &mut holder, false).await?;
         let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *holder)
             .await?;
 
-        let mut waiter = pool.begin().await?;
+        let mut waiter = pool.txn_begin().await?;
         let waiter_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *waiter)
             .await?;
@@ -1824,8 +1818,74 @@ mod tests {
         assert!(!mark_result?);
 
         let mut connection = pool.acquire().await?;
-        assert!(find_reserved(&mut connection, None, None).await?.is_empty());
+        assert!(
+            find_reserved(&mut *connection, None, None)
+                .await?
+                .is_empty()
+        );
         assert!(find_by_address(&mut *connection, address).await?.is_none());
+        Ok(())
+    }
+
+    /// Active reservations survive the generic removal paths used by operator
+    /// commands and lease expiry. Include a marked DHCP row: new Preserved
+    /// allocations are Static, but the shipped marker supports either type.
+    #[crate::sqlx_test]
+    async fn preserved_active_addresses_require_interface_teardown(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut txn = pool.txn_begin().await?;
+        let segment: NetworkSegmentId = sqlx::query_scalar(
+            "INSERT INTO network_segments (name, version) VALUES ('protected-markers', 'V1-T0') RETURNING id",
+        ).fetch_one(&mut *txn).await?;
+        for (index, allocation_type) in [AllocationType::Dhcp, AllocationType::Static]
+            .into_iter()
+            .enumerate()
+        {
+            let mac: MacAddress = format!("02:00:00:00:49:{index:02x}").parse()?;
+            let address: IpAddr = format!("192.0.2.{}", 10 + index).parse()?;
+            let interface_id =
+                create_test_interface(&mut txn, segment, mac, &format!("protected-{index}"))
+                    .await?;
+            insert(&mut txn, interface_id, address, allocation_type).await?;
+            assert!(mark_reserved(&mut txn, interface_id, IpAddressFamily::Ipv4).await?);
+            assert!(
+                !delete_by_interface_family(
+                    &mut txn,
+                    interface_id,
+                    IpAddressFamily::Ipv4,
+                    allocation_type
+                )
+                .await?
+            );
+            assert!(
+                !delete_by_interface_and_address(&mut txn, interface_id, address, allocation_type)
+                    .await?
+            );
+            assert!(
+                delete_by_address_and_mac(&mut txn, address, mac, allocation_type)
+                    .await?
+                    .is_empty()
+            );
+            assert!(matches!(
+                assign_static(&mut txn, interface_id, "192.0.2.100".parse()?).await,
+                Err(DatabaseError::FailedPrecondition(_))
+            ));
+            if allocation_type == AllocationType::Static {
+                // Repeating the exact assignment is harmless and must not drop
+                // the marker by deleting and re-inserting the same address.
+                assert!(matches!(
+                    assign_static(&mut txn, interface_id, address).await?,
+                    AssignStaticResult::ReplacedStatic
+                ));
+            }
+            let persisted = find_for_interface(&mut txn, interface_id).await?;
+            assert_eq!(persisted.len(), 1);
+            assert_eq!(persisted[0].address, address);
+            assert_eq!(persisted[0].allocation_type, allocation_type);
+            assert_eq!(persisted[0].reserved_by_mac, Some(mac));
+        }
+        txn.commit().await?;
         Ok(())
     }
 }

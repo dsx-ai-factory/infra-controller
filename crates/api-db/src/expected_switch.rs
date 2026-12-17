@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{HashMap, HashSet};
 
 use carbide_uuid::rack::{RackId, RackProfileId};
 use itertools::Itertools;
@@ -24,7 +24,8 @@ use model::expected_switch::{ExpectedSwitch, ExpectedSwitchRequest, LinkedExpect
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use crate::{DatabaseError, DatabaseResult};
+use crate::db_read::{AsDbReader, DbReader};
+use crate::{DatabaseError, DatabaseResult, Transaction};
 
 mod nvos_interface;
 
@@ -52,14 +53,14 @@ const EXPECTED_SWITCH_COLUMNS: &str =
             WHERE i.bmc_mac_address = expected_switches.bmc_mac_address
         ), '[]'::jsonb) AS nvos_interfaces";
 pub async fn find_by_bmc_mac_address(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     bmc_mac_address: MacAddress,
 ) -> Result<Option<ExpectedSwitch>, DatabaseError> {
     let sql =
         format!("SELECT {EXPECTED_SWITCH_COLUMNS} FROM expected_switches WHERE bmc_mac_address=$1");
     sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(bmc_mac_address)
-        .fetch_optional(txn)
+        .fetch_optional(conn)
         .await
         .map_err(|err| DatabaseError::query(&sql, err))
 }
@@ -68,16 +69,20 @@ pub async fn find_by_bmc_mac_address(
 /// `expected_switch_nvos_interfaces`, so we resolve the owning BMC MAC there and
 /// then load the switch. Returns at most one row because the discover hook
 /// expects a 1:1 lookup.
-pub async fn find_by_nvos_mac_address(
-    txn: &mut PgConnection,
+///
+/// Both queries borrow the supplied [`AsDbReader`]; no transaction is started
+/// here. A shared snapshot depends on the caller's handle and isolation level.
+/// Returns `None` if either lookup misses, and propagates database errors.
+pub async fn find_by_nvos_mac_address<DB: AsDbReader>(
+    conn: &mut DB,
     nvos_mac_address: MacAddress,
 ) -> Result<Option<ExpectedSwitch>, DatabaseError> {
     let Some(bmc_mac_address) =
-        nvos_interface::find_switch_bmc_by_nvos_mac(&mut *txn, nvos_mac_address).await?
+        nvos_interface::find_switch_bmc_by_nvos_mac(conn.as_db_reader(), nvos_mac_address).await?
     else {
         return Ok(None);
     };
-    find_by_bmc_mac_address(txn, bmc_mac_address).await
+    find_by_bmc_mac_address(conn.as_db_reader(), bmc_mac_address).await
 }
 
 /// Serialize expected-switch writes on a transaction-scoped advisory lock so
@@ -85,7 +90,7 @@ pub async fn find_by_nvos_mac_address(
 /// check before either row lands (check-then-write under READ COMMITTED).
 /// The lock releases with the transaction; the namespaced key keeps it from
 /// colliding with other subsystems' advisory locks.
-async fn lock_expected_switch_writes(txn: &mut PgConnection) -> DatabaseResult<()> {
+async fn lock_expected_switch_writes(txn: &mut Transaction<'_>) -> DatabaseResult<()> {
     let sql = "SELECT pg_advisory_xact_lock(hashtextextended('expected_switches:write', 0))";
     sqlx::query(sql)
         .execute(txn)
@@ -109,20 +114,20 @@ async fn find_nvos_mac_claimed_elsewhere(
 }
 
 pub async fn find_by_serial_number(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     serial_number: &str,
 ) -> Result<Option<ExpectedSwitch>, DatabaseError> {
     let sql =
         format!("SELECT {EXPECTED_SWITCH_COLUMNS} FROM expected_switches WHERE serial_number=$1");
     sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(serial_number)
-        .fetch_optional(txn)
+        .fetch_optional(conn)
         .await
         .map_err(|err| DatabaseError::query(&sql, err))
 }
 
 pub async fn find_by_id(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     id: Uuid,
 ) -> Result<Option<ExpectedSwitch>, DatabaseError> {
     let sql = format!(
@@ -130,25 +135,25 @@ pub async fn find_by_id(
     );
     sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(id)
-        .fetch_optional(txn)
+        .fetch_optional(conn)
         .await
         .map_err(|err| DatabaseError::query(&sql, err))
 }
 
 pub async fn find_by_rack_id(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     rack_id: String,
 ) -> Result<Option<ExpectedSwitch>, DatabaseError> {
     let sql = format!("SELECT {EXPECTED_SWITCH_COLUMNS} FROM expected_switches WHERE rack_id=$1");
     sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(rack_id)
-        .fetch_optional(txn)
+        .fetch_optional(conn)
         .await
         .map_err(|err| DatabaseError::query(&sql, err))
 }
 
 pub async fn find_many_by_bmc_mac_address(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     bmc_mac_addresses: &[MacAddress],
 ) -> DatabaseResult<HashMap<MacAddress, ExpectedSwitch>> {
     let sql = format!(
@@ -156,7 +161,7 @@ pub async fn find_many_by_bmc_mac_address(
     );
     let v: Vec<ExpectedSwitch> = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(bmc_mac_addresses)
-        .fetch_all(txn)
+        .fetch_all(conn)
         .await
         .map_err(|err| DatabaseError::query(&sql, err))?;
 
@@ -180,28 +185,28 @@ pub async fn find_many_by_bmc_mac_address(
         .collect()
 }
 
-pub async fn find_all(txn: &mut PgConnection) -> DatabaseResult<Vec<ExpectedSwitch>> {
+pub async fn find_all(conn: impl DbReader<'_>) -> DatabaseResult<Vec<ExpectedSwitch>> {
     let sql = format!("SELECT {EXPECTED_SWITCH_COLUMNS} FROM expected_switches");
     sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
-        .fetch_all(txn)
+        .fetch_all(conn)
         .await
         .map_err(|err| DatabaseError::query(&sql, err))
 }
 
 /// find_all_by_rack_id returns all expected switches for a given rack_id.
 pub async fn find_all_by_rack_id(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     rack_id: &RackId,
 ) -> DatabaseResult<Vec<ExpectedSwitch>> {
     let sql = format!("SELECT {EXPECTED_SWITCH_COLUMNS} FROM expected_switches WHERE rack_id=$1");
     sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(rack_id)
-        .fetch_all(txn)
+        .fetch_all(conn)
         .await
         .map_err(|err| DatabaseError::query(&sql, err))
 }
 
-pub async fn find_all_linked(txn: &mut PgConnection) -> DatabaseResult<Vec<LinkedExpectedSwitch>> {
+pub async fn find_all_linked(conn: impl DbReader<'_>) -> DatabaseResult<Vec<LinkedExpectedSwitch>> {
     let sql = r#"
   SELECT
   es.serial_number,
@@ -218,13 +223,13 @@ pub async fn find_all_linked(txn: &mut PgConnection) -> DatabaseResult<Vec<Linke
   ORDER BY es.bmc_mac_address
   "#;
     sqlx::query_as(sql)
-        .fetch_all(txn)
+        .fetch_all(conn)
         .await
         .map_err(|err| DatabaseError::query(sql, err))
 }
 
 pub async fn find_one_linked(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
 ) -> DatabaseResult<Option<LinkedExpectedSwitch>> {
     let sql = r#"
   SELECT
@@ -250,15 +255,23 @@ pub async fn find_one_linked(
  LIMIT 1
  "#;
     sqlx::query_as(sql)
-        .fetch_optional(txn)
+        .fetch_optional(conn)
         .await
         .map_err(|err| DatabaseError::query(sql, err))
 }
 
-/// create inserts a new expected switch record. If the id field is None,
-/// a new UUID is generated.
+/// Inserts an expected switch, generating a UUID if needed. The transaction's
+/// advisory lock protects the NVOS MAC check and the subsequent inserts.
+///
+/// A connection alone does not guarantee that those statements share the lock:
+///
+/// ```compile_fail
+/// async fn register(conn: &mut sqlx::PgConnection, switch: model::expected_switch::ExpectedSwitch) {
+///     db::expected_switch::create(conn, switch).await.unwrap();
+/// }
+/// ```
 pub async fn create(
-    txn: &mut PgConnection,
+    txn: &mut Transaction<'_>,
     switch: ExpectedSwitch,
 ) -> DatabaseResult<ExpectedSwitch> {
     // NVOS MACs resolve a DHCPing management port to a single expected switch
@@ -339,13 +352,13 @@ fn prepare_interfaces_for_persist(
 /// find returns an expected switch by expected_switch_id if provided,
 /// otherwise by bmc_mac_address.
 pub async fn find(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     req: &ExpectedSwitchRequest,
 ) -> DatabaseResult<Option<ExpectedSwitch>> {
     if let Some(id) = req.expected_switch_id {
-        find_by_id(txn, id).await
+        find_by_id(conn, id).await
     } else if let Some(mac) = req.bmc_mac_address {
-        find_by_bmc_mac_address(txn, mac).await
+        find_by_bmc_mac_address(conn, mac).await
     } else {
         Err(DatabaseError::InvalidArgument(
             "either expected_switch_id or bmc_mac_address must be provided".into(),
@@ -353,42 +366,47 @@ pub async fn find(
     }
 }
 
-/// Locks the expected-switch write domain and returns the selected row for update.
+/// Takes the expected-switch advisory lock, then locks the matching row for update.
+/// An ID takes precedence over a MAC. Returns `None` for a missing row or
+/// [`DatabaseError::InvalidArgument`] for an empty selector, after taking the advisory lock.
+/// Committing a savepoint does not release either lock.
+///
+/// The caller must supply the transaction that will use the locked row:
+///
+/// ```compile_fail
+/// use model::expected_switch::ExpectedSwitchRequest;
+///
+/// async fn lock_switch(connection: &mut sqlx::PgConnection, request: &ExpectedSwitchRequest) {
+///     db::expected_switch::find_for_update(connection, request).await.unwrap();
+/// }
+/// ```
 pub async fn find_for_update(
-    txn: &mut PgConnection,
+    txn: &mut Transaction<'_>,
     req: &ExpectedSwitchRequest,
 ) -> DatabaseResult<Option<ExpectedSwitch>> {
     lock_expected_switch_writes(&mut *txn).await?;
 
     // Lock the base row only. The NVOS ports are loaded separately below rather
     // than via the JSON aggregate subquery, which cannot sit under `FOR UPDATE`.
-    let (query, key) = if let Some(id) = req.expected_switch_id {
-        (
-            format!(
-                "SELECT {EXPECTED_SWITCH_BASE_COLUMNS} FROM expected_switches \
-                 WHERE expected_switch_id=$1::uuid FOR UPDATE"
-            ),
-            id.to_string(),
-        )
+    let mut query = sqlx::QueryBuilder::new(format!(
+        "SELECT {EXPECTED_SWITCH_BASE_COLUMNS} FROM expected_switches WHERE "
+    ));
+    if let Some(id) = req.expected_switch_id {
+        query.push("expected_switch_id=").push_bind(id);
     } else if let Some(mac) = req.bmc_mac_address {
-        (
-            format!(
-                "SELECT {EXPECTED_SWITCH_BASE_COLUMNS} FROM expected_switches \
-                 WHERE bmc_mac_address=$1::macaddr FOR UPDATE"
-            ),
-            mac.to_string(),
-        )
+        query.push("bmc_mac_address=").push_bind(mac);
     } else {
         return Err(DatabaseError::InvalidArgument(
             "either expected_switch_id or bmc_mac_address must be provided".into(),
         ));
-    };
+    }
+    query.push(" FOR UPDATE");
 
-    let mut found: Option<ExpectedSwitch> = sqlx::query_as(sqlx::AssertSqlSafe(query.as_str()))
-        .bind(key)
+    let mut found: Option<ExpectedSwitch> = query
+        .build_query_as()
         .fetch_optional(&mut *txn)
         .await
-        .map_err(|err| DatabaseError::query(&query, err))?;
+        .map_err(|err| DatabaseError::query(query.sql(), err))?;
 
     if let Some(ref mut switch) = found {
         switch.nvos_interfaces =
@@ -450,7 +468,8 @@ pub async fn delete_by_id(txn: &mut PgConnection, id: Uuid) -> DatabaseResult<()
     Ok(())
 }
 
-pub async fn clear(txn: &mut PgConnection) -> Result<(), DatabaseError> {
+/// Takes the expected-switch advisory lock before deleting all expected switches.
+pub async fn clear(txn: &mut Transaction<'_>) -> Result<(), DatabaseError> {
     // Take the write lock before the DELETE grabs row locks so clear-then-
     // create flows (`replace_all_expected_switches`) acquire locks in the same
     // order as `create`/`update` -- advisory first, rows second -- instead of
@@ -466,12 +485,20 @@ pub async fn clear(txn: &mut PgConnection) -> Result<(), DatabaseError> {
         .map_err(|err| DatabaseError::query(query, err))
 }
 
-/// update updates an existing expected switch. If expected_switch_id is set,
-/// matches by ID; otherwise matches by bmc_mac_address.
-pub async fn update(txn: &mut PgConnection, switch: &ExpectedSwitch) -> DatabaseResult<()> {
+/// Updates an expected switch by ID if supplied, otherwise by BMC MAC. The
+/// transaction's advisory lock protects the NVOS MAC check and port replacement.
+pub async fn update(txn: &mut Transaction<'_>, switch: &ExpectedSwitch) -> DatabaseResult<()> {
     // The lock serializes the existence read, conflict check, and UPDATE as
     // one unit against concurrent expected-switch writers.
     lock_expected_switch_writes(&mut *txn).await?;
+
+    let not_found = || DatabaseError::NotFoundError {
+        kind: "expected_switch",
+        id: match switch.expected_switch_id {
+            Some(id) => id.to_string(),
+            None => switch.bmc_mac_address.to_string(),
+        },
+    };
 
     // Resolve the target first: a missing switch reports NotFound rather than
     // a MAC conflict, and the current row bounds the conflict check to newly
@@ -484,13 +511,7 @@ pub async fn update(txn: &mut PgConnection, switch: &ExpectedSwitch) -> Database
         },
     )
     .await?
-    .ok_or_else(|| DatabaseError::NotFoundError {
-        kind: "expected_switch",
-        id: switch
-            .expected_switch_id
-            .map(|id| id.to_string())
-            .unwrap_or_else(|| switch.bmc_mac_address.to_string()),
-    })?;
+    .ok_or_else(not_found)?;
 
     let current_macs = current.nvos_mac_addresses();
     let newly_claimed: Vec<MacAddress> = switch
@@ -505,32 +526,28 @@ pub async fn update(txn: &mut PgConnection, switch: &ExpectedSwitch) -> Database
     }
 
     macro_rules! update_expected_switch_query {
-        ($where_clause:literal) => {
-            concat!(
+        ($column:literal, $key:expr) => {{
+            let sql = concat!(
                 "UPDATE expected_switches \
-                 SET bmc_username=$1, bmc_password=$2, serial_number=$3, bmc_ip_address=$4, \
-                     metadata_name=$5, metadata_description=$6, metadata_labels=$7, \
-                     rack_id=$8, nvos_username=$9, nvos_password=$10, \
-                     bmc_retain_credentials=COALESCE($11, bmc_retain_credentials), \
-                     nvos_ip_address=$12::inet \
+                 SET bmc_username=$2, bmc_password=$3, serial_number=$4, bmc_ip_address=$5, \
+                     metadata_name=$6, metadata_description=$7, metadata_labels=$8, \
+                     rack_id=$9, nvos_username=$10, nvos_password=$11, \
+                     bmc_retain_credentials=COALESCE($12, bmc_retain_credentials), \
+                     nvos_ip_address=$13::inet \
                  WHERE ",
-                $where_clause,
-            )
-        };
+                $column,
+                "=$1",
+            );
+            (sql, sqlx::query(sql).bind($key))
+        }};
     }
 
-    let (query, target_id) = match switch.expected_switch_id {
-        Some(id) => (
-            update_expected_switch_query!("expected_switch_id=$13::uuid"),
-            id.to_string(),
-        ),
-        None => (
-            update_expected_switch_query!("bmc_mac_address=$13::macaddr"),
-            switch.bmc_mac_address.to_string(),
-        ),
+    let (sql, query) = match switch.expected_switch_id {
+        Some(id) => update_expected_switch_query!("expected_switch_id", id),
+        None => update_expected_switch_query!("bmc_mac_address", switch.bmc_mac_address),
     };
 
-    let result = sqlx::query(query)
+    let result = query
         .bind(&switch.bmc_username)
         .bind(&switch.bmc_password)
         .bind(&switch.serial_number)
@@ -543,16 +560,12 @@ pub async fn update(txn: &mut PgConnection, switch: &ExpectedSwitch) -> Database
         .bind(&switch.nvos_password)
         .bind(switch.bmc_retain_credentials)
         .bind(switch.nvos_ip_address)
-        .bind(&target_id)
         .execute(&mut *txn)
         .await
-        .map_err(|err| DatabaseError::query(query, err))?;
+        .map_err(|err| DatabaseError::query(sql, err))?;
 
     if result.rows_affected() == 0 {
-        return Err(DatabaseError::NotFoundError {
-            kind: "expected_switch",
-            id: target_id,
-        });
+        return Err(not_found());
     }
 
     let interfaces = prepare_interfaces_for_persist(&switch.nvos_interfaces);
@@ -560,20 +573,20 @@ pub async fn update(txn: &mut PgConnection, switch: &ExpectedSwitch) -> Database
     Ok(())
 }
 
-/// fn will insert rows that are not currently present in DB for each expected_switch arg in list,
-/// but will NOT overwrite existing rows matching by MAC addr.
+/// Skips BMC MACs found by the initial read. Each remaining switch goes through
+/// [`create`] in the same transaction, including its advisory lock and conflict checks.
 pub async fn create_missing_from(
-    txn: &mut PgConnection,
+    txn: &mut Transaction<'_>,
     expected_switches: &[ExpectedSwitch],
 ) -> DatabaseResult<()> {
-    let existing_switches = find_all(txn).await?;
-    let existing_map: BTreeMap<String, ExpectedSwitch> = existing_switches
+    let existing_switches = find_all(&mut *txn).await?;
+    let existing_macs: HashSet<MacAddress> = existing_switches
         .into_iter()
-        .map(|switch| (switch.bmc_mac_address.to_string(), switch))
+        .map(|switch| switch.bmc_mac_address)
         .collect();
 
     for expected_switch in expected_switches {
-        if existing_map.contains_key(&expected_switch.bmc_mac_address.to_string()) {
+        if existing_macs.contains(&expected_switch.bmc_mac_address) {
             tracing::debug!(
                 bmc_mac_address = %expected_switch.bmc_mac_address,
                 "Expected switch already exists; not overwriting",

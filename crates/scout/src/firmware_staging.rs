@@ -20,7 +20,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use carbide_instrument::emit;
+use carbide_instrument::Instrumentation;
 use carbide_utils::none_if_empty::NoneIfEmpty;
 use futures_util::TryStreamExt;
 use sha2::{Digest, Sha256};
@@ -43,21 +43,26 @@ struct FirmwareDownloadFailed {
 }
 
 /// `FirmwareStaging` keeps checked inputs alive until their consumer finishes.
-/// Dropping it removes successful and partial downloads together.
+/// Dropping it removes successful and partial downloads together unless the
+/// consumer explicitly retains them for reconciliation with `retain_on_drop`.
 pub(super) struct FirmwareStaging {
+    instrumentation: Instrumentation,
     work_dir: tempfile::TempDir,
     download_dir: PathBuf,
     retry_backoff: Duration,
 }
 
 impl FirmwareStaging {
-    pub(super) fn new() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+    pub(super) fn new(
+        instrumentation: Instrumentation,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let work_dir = tempfile::tempdir()?;
         let download_dir = work_dir.path().join("downloads");
         // Create directories before yielding so cancellation cannot leave a
         // filesystem worker creating a child after its parent was removed.
         std::fs::create_dir(&download_dir)?;
         Ok(Self {
+            instrumentation,
             work_dir,
             download_dir,
             retry_backoff: Duration::from_secs(1),
@@ -79,11 +84,18 @@ impl FirmwareStaging {
         &self.download_dir
     }
 
+    /// Preserve checked and partial inputs across cancellation or process loss.
+    /// The consumer becomes responsible for explicit removal when it is safe.
+    pub(super) fn retain_on_drop(&mut self) {
+        self.work_dir.disable_cleanup(true);
+    }
+
     /// `stage` returns a path only after its SHA-256 matches.
     ///
     /// The deadline covers requests, response bodies, and retry backoffs;
     /// hashing follows the download and is not part of that deadline. Errors
-    /// and cancellation leave files owned by this directory until it is dropped.
+    /// and cancellation leave files owned by this directory until it is dropped,
+    /// unless the consumer has enabled retention with `retain_on_drop`.
     /// Each input keeps its URL basename, but a collision gets its own directory
     /// so later inputs cannot overwrite bytes an earlier caller has checked.
     /// The mutable borrow keeps destination reservations and downloads ordered.
@@ -135,6 +147,7 @@ impl FirmwareStaging {
                 kind,
                 &url_context,
                 self.retry_backoff,
+                &self.instrumentation,
             ),
         )
         .await
@@ -168,7 +181,7 @@ impl FirmwareStaging {
         }
         match kind {
             FirmwareDownloadKind::Script => tracing::info!(
-                script_path = ?destination,
+                script_url = %url_context.as_str(),
                 "Firmware script downloaded and verified",
             ),
             FirmwareDownloadKind::Artifact => tracing::info!(
@@ -214,7 +227,10 @@ impl LoggableFirmwareUrl {
             return Self::invalid();
         }
 
-        let mut task_forms = vec![raw.to_string(), parsed.to_string()];
+        // URL parsing ignores leading and trailing C0 controls and spaces. Scripts
+        // may print that trimmed input without normalizing the rest of its spelling.
+        let trimmed = raw.trim_matches(|c: char| c <= ' ');
+        let mut task_forms = vec![raw.to_string(), trimmed.to_string(), parsed.to_string()];
         for remove_fragment in [false, true] {
             for remove_query in [false, true] {
                 let mut form = parsed.clone();
@@ -246,11 +262,86 @@ impl LoggableFirmwareUrl {
     }
 
     pub(super) fn redact_from(&self, text: &str) -> String {
-        let mut redacted = text.to_string();
-        for form in &self.task_forms {
-            redacted = redacted.replace(form, &self.value);
-        }
-        redacted
+        Self::redact_all(text, std::slice::from_ref(self))
+    }
+
+    /// Match across the whole task so a shorter signed URI cannot detach a
+    /// credential suffix from a longer one. A complete credential prefix is
+    /// masked even if the surrounding text could belong to a longer unrelated URL.
+    pub(super) fn redact_all(text: &str, urls: &[Self]) -> String {
+        let forms: Vec<_> = urls
+            .iter()
+            .flat_map(|url| {
+                url.task_forms.iter().filter_map(move |form| {
+                    let (scheme, _) = form.split_once(':')?;
+                    Some((scheme, form.as_str(), url.as_str()))
+                })
+            })
+            .collect();
+
+        // Match each pass on the original bytes of that pass. Rewriting a short
+        // form midway through matching can expose a longer URL's credential suffix.
+        let replace = |input: &str, neutral: bool| {
+            let mut output = String::with_capacity(input.len());
+            let mut spans = Vec::new();
+            let trimmed = input.trim_end_matches('�');
+            for (colon, _) in input.match_indices(':') {
+                let found = forms
+                    .iter()
+                    .filter_map(|&(scheme, form, public)| {
+                        let start = colon.checked_sub(scheme.len())?;
+                        if !input[..colon].ends_with(scheme) {
+                            return None;
+                        }
+                        let rest = &input[start..];
+                        let end = if rest.starts_with(form) {
+                            start + form.len()
+                        } else {
+                            // Output capture can stop within a credential or UTF-8 character.
+                            let tail = &trimmed[start..];
+                            if tail[scheme.len() + 1..].trim_start_matches('/').is_empty()
+                                || tail == public
+                                || !form.starts_with(tail)
+                            {
+                                return None;
+                            }
+                            input.len()
+                        };
+                        Some((start, end, public))
+                    })
+                    // Leading whitespace can make a shorter raw URL span more bytes.
+                    // Consume the entire signed suffix before choosing the earliest start.
+                    .max_by_key(|&(start, end, _)| (end, std::cmp::Reverse(start)));
+                if let Some(span) = found {
+                    spans.push(span);
+                }
+            }
+            spans.sort_unstable_by_key(|&(start, end, _)| (start, std::cmp::Reverse(end)));
+            let mut spans = spans.into_iter().peekable();
+            let mut consumed = 0;
+            while let Some((start, mut end, mut public)) = spans.next() {
+                // A redirect query may itself contain a signed URI extending beyond
+                // the outer match. Hide the entire overlapping range.
+                while let Some((_, next_end, _)) = spans.next_if(|&(next, _, _)| next < end) {
+                    if next_end > end {
+                        end = next_end;
+                        public = "<redacted firmware URL>";
+                    }
+                }
+                output.push_str(&input[consumed..start]);
+                output.push_str(if neutral {
+                    "<redacted firmware URL>"
+                } else {
+                    public
+                });
+                consumed = end;
+            }
+            output.push_str(&input[consumed..]);
+            output
+        };
+        // Replacing a credentialed form with its public path can join it to the
+        // next query or fragment. A neutral second replacement cannot form a URI.
+        replace(&replace(text, false), true)
     }
 
     pub(super) fn as_str(&self) -> &str {
@@ -265,6 +356,7 @@ async fn download_file_with_retries(
     kind: FirmwareDownloadKind,
     url_context: &LoggableFirmwareUrl,
     retry_backoff: Duration,
+    instrumentation: &Instrumentation,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tryhard::retry_fn(|| download_file(client, url, destination))
         .retries(DOWNLOAD_MAX_RETRIES)
@@ -277,7 +369,7 @@ async fn download_file_with_retries(
             };
             let delay = next_delay.unwrap_or_default();
             let error = url_context.redact_from(&error.to_string());
-            emit(ScoutFirmwareDownloadAttemptFailed {
+            instrumentation.emit(ScoutFirmwareDownloadAttemptFailed {
                 kind,
                 next_action,
                 attempt: i64::from(attempt),
@@ -299,7 +391,6 @@ async fn download_file(
     let url_context = LoggableFirmwareUrl::new(url.as_str());
     tracing::info!(
         url = %url_context.as_str(),
-        destination = ?destination,
         "Downloading firmware input",
     );
 
@@ -427,6 +518,14 @@ mod tests {
                     expect: "request failed for https://firmware.example/fw.bin".to_string(),
                 },
                 Check {
+                    scenario: "accepted noncanonical HTTPS spelling still hides its signed query",
+                    input: ErrorCase {
+                        error: "download https:example.org/fw?token=secret",
+                        url: "https:example.org/fw?token=secret",
+                    },
+                    expect: "download https://example.org/fw".to_string(),
+                },
+                Check {
                     scenario: "canonicalized URL is redacted independently",
                     input: ErrorCase {
                         error: "request failed for https://user:password@firmware.example/fw.bin?token=secret",
@@ -509,7 +608,7 @@ mod tests {
                 ],
                 |url| {
                     runtime.block_on(async {
-                        FirmwareStaging::new()
+                        FirmwareStaging::new(carbide_instrument::Instrumentation::noop())
                             .unwrap()
                             .stage(
                                 &reqwest::Client::new(),
@@ -567,8 +666,11 @@ printf 'first=%s second=%s' "$(cat "$1")" "$(cat "$2")"
             ],
         };
 
-        let result =
-            crate::firmware_upgrade::handle_firmware_upgrade(&reqwest::Client::new(), &task).await;
+        let result = crate::firmware_upgrade::handle_firmware_upgrade_for_test(
+            &reqwest::Client::new(),
+            &task,
+        )
+        .await;
 
         assert!(result.success, "upgrade failed: {}", result.error);
         assert_eq!(result.stdout, "first=first-image second=second-image");
@@ -581,14 +683,15 @@ printf 'first=%s second=%s' "$(cat "$1")" "$(cat "$2")"
     fn test_download_failure() {
         const SECRET: &str = "DOWNLOAD_FAILURE_SECRET_MARKER";
 
-        let metrics = MetricsCapture::start();
+        let setup = metrics_endpoint::new_metrics_setup("scout-test", "test", false).unwrap();
+        let metrics = MetricsCapture::for_registry(&setup.registry);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         let ((base, result), logs) = runtime.block_on(capture_logs_async(async {
             let (base, server) = start_server(Router::new()).await;
-            let mut staging = FirmwareStaging::new()
+            let mut staging = FirmwareStaging::new(setup.instrumentation.clone())
                 .unwrap()
                 .with_retry_backoff(Duration::from_millis(10));
             let result = staging
@@ -672,7 +775,7 @@ printf 'first=%s second=%s' "$(cat "$1")" "$(cat "$2")"
             }),
         );
         let (base, server) = start_server(app).await;
-        let mut staging = FirmwareStaging::new()
+        let mut staging = FirmwareStaging::new(carbide_instrument::Instrumentation::noop())
             .unwrap()
             .with_retry_backoff(Duration::from_millis(10));
         let path = staging
@@ -701,7 +804,8 @@ printf 'first=%s second=%s' "$(cat "$1")" "$(cat "$2")"
             .route("/config.bin", get(|| async { "wrong config" }));
         let (base, server) = start_server(app).await;
         let client = reqwest::Client::new();
-        let mut staging = FirmwareStaging::new().unwrap();
+        let mut staging =
+            FirmwareStaging::new(carbide_instrument::Instrumentation::noop()).unwrap();
         let work_dir = staging.work_dir().to_path_buf();
         let image = staging
             .stage(
@@ -767,7 +871,8 @@ printf 'first=%s second=%s' "$(cat "$1")" "$(cat "$2")"
             );
             let (base, server) = start_server(app).await;
             let client = reqwest::Client::new();
-            let mut staging = FirmwareStaging::new().unwrap();
+            let mut staging =
+                FirmwareStaging::new(carbide_instrument::Instrumentation::noop()).unwrap();
             let work_dir = staging.work_dir().to_path_buf();
             let destination = staging.download_dir().join("image.bin");
             let url = format!("{base}/image.bin");
@@ -836,7 +941,8 @@ printf 'first=%s second=%s' "$(cat "$1")" "$(cat "$2")"
         );
         let (base, server) = start_server(app).await;
         let client = reqwest::Client::new();
-        let mut staging = FirmwareStaging::new().unwrap();
+        let mut staging =
+            FirmwareStaging::new(carbide_instrument::Instrumentation::noop()).unwrap();
         let work_dir = staging.work_dir().to_path_buf();
         let url = format!("{base}/image.bin");
         // One subscriber must remain attached throughout the future, since

@@ -18,6 +18,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use ::rpc::carbide_api_client::CarbideApiClient;
 use ::rpc::forge::instance_interface_config::NetworkDetails;
 use ::rpc::forge::{
     self as rpc, BmcEndpointRequest, FindInstanceTypesByIdsRequest,
@@ -31,7 +32,6 @@ use ::rpc::forge::{
     SpxPartitionSearchFilter, UpdateMachineHardwareInfoRequest, UpdateNetworkSecurityGroupRequest,
     VpcCreationRequest, VpcSearchFilter, VpcVirtualizationType, VpcsByIdsRequest,
 };
-use ::rpc::forge_api_client::ForgeApiClient;
 use ::rpc::{Machine, NetworkSegment};
 use carbide_uuid::dpa_interface::DpaInterfaceId;
 use carbide_uuid::dpu_remediations::RemediationId;
@@ -58,10 +58,10 @@ use crate::expected_machines::common::{ExpectedMachineJson, HostDpuPolicy};
 use crate::instance::AllocateInstance;
 use crate::machine::MachineAutoupdate;
 
-/// [`ApiClient`] is a thin wrapper around [`ForgeApiClient`], which mainly adds some convenience
+/// [`ApiClient`] is a thin wrapper around [`CarbideApiClient`], which mainly adds some convenience
 /// methods.
 #[derive(Clone)]
-pub(crate) struct ApiClient(pub(crate) ForgeApiClient);
+pub(crate) struct ApiClient(pub(crate) CarbideApiClient);
 
 /// Returns `True` when `status` *can* mean the server does not implement
 /// the requested RPC, telling the caller to retry through the legacy operation.
@@ -164,7 +164,7 @@ fn replacement_has_effective_host_bmc(
 /// `legacy_bmc_patch_fields` keeps old patch behavior unless the caller
 /// supplies a `HostBmc` replacement or an explicit legacy override.
 ///
-/// `Dynamic` and `Retained` use an empty address as an explicit clear. A
+/// `Dynamic`, `Retained`, and `Preserved` use an empty address as an explicit clear. A
 /// missing protobuf string cannot express that on a full update because it also
 /// means the legacy flag was omitted.
 fn legacy_bmc_patch_fields(
@@ -179,7 +179,9 @@ fn legacy_bmc_patch_fields(
     let clears_fixed_ip = bmc_ip_allocation_override.is_some_and(|allocation| {
         matches!(
             allocation,
-            rpc::BmcIpAllocationType::Dynamic | rpc::BmcIpAllocationType::Retained
+            rpc::BmcIpAllocationType::Dynamic
+                | rpc::BmcIpAllocationType::Retained
+                | rpc::BmcIpAllocationType::Preserved
         )
     });
 
@@ -202,7 +204,7 @@ fn legacy_bmc_patch_fields(
 }
 
 // Benchmarks showed 4 had better overall performance while still overlapping page fetch latency.
-const PAGED_LIST_FETCH_CONCURRENCY: usize = 4;
+pub(crate) const PAGED_LIST_FETCH_CONCURRENCY: usize = 4;
 
 /// Attempt cap for retrying a single `RESOURCE_EXHAUSTED`-rejected call inside
 /// [`ApiClient::get_all_instances`]'s paged fetch (the id listing and each id
@@ -213,12 +215,12 @@ const MAX_PAGED_FETCH_ATTEMPTS: usize = 8;
 const MAX_PAGED_FETCH_BACKOFF: Duration = Duration::from_secs(120);
 
 // Note: You do *not* need to add every gRPC method to this wrapper. Callers can use `.0` to get
-// access to the underlying ForgeApiClient, if they want to simply call the gRPC methods themselves.
+// access to the underlying CarbideApiClient, if they want to simply call the gRPC methods themselves.
 // Add methods here if there's some value to it, like constructing rpc request objects from simpler
 // primitives, or other data conversions.
 //
 // (this module used to have more logic around establishing a connection to carbide, but this is all
-// now done in ForgeApiClient itself, leaving these methods only concerned with data conversions and
+// now done in CarbideApiClient itself, leaving these methods only concerned with data conversions and
 // other conveniences. 90% of these methods no longer justify their existence... we probably don't
 // need to add more.)
 impl ApiClient {
@@ -388,11 +390,11 @@ impl ApiClient {
             }
         };
 
-        serial_details
-            .machine_id
-            .ok_or(CarbideCliError::GenericError(
+        serial_details.machine_id.ok_or_else(|| {
+            CarbideCliError::GenericError(
                 "Serial number found without associated machine ID".to_string(),
-            ))
+            )
+        })
     }
 
     /// Resolves the full instance list matching a filter, via one id-listing
@@ -693,7 +695,7 @@ impl ApiClient {
 
         Ok(result
             .histories
-            .remove(&rack_id.to_string())
+            .remove(rack_id.as_str())
             .map(|h| h.records)
             .unwrap_or_default())
     }
@@ -708,6 +710,7 @@ impl ApiClient {
                 switch_ids: vec![switch_id],
                 start_time: None,
                 end_time: None,
+                ..Default::default()
             })
             .await?;
 
@@ -728,6 +731,7 @@ impl ApiClient {
                 power_shelf_ids: vec![power_shelf_id],
                 start_time: None,
                 end_time: None,
+                ..Default::default()
             })
             .await?;
 
@@ -740,22 +744,62 @@ impl ApiClient {
 
     pub(crate) async fn get_rack_health_history(
         &self,
-        rack_id: RackId,
+        rack_id: &RackId,
+        page_size: usize,
+        read_timeout: Duration,
     ) -> CarbideCliResult<Vec<rpc::HealthHistoryRecord>> {
-        let mut result = self
-            .0
-            .find_rack_health_histories(rpc::RackHealthHistoriesRequest {
+        let mut page_size =
+            u32::try_from(page_size).context("encode the rack health history page size")?;
+        let mut records = Vec::new();
+        let mut page_token = String::new();
+        loop {
+            let request = rpc::RackHealthHistoriesRequest {
                 rack_ids: vec![rack_id.clone()],
-                start_time: None,
-                end_time: None,
-            })
-            .await?;
-
-        Ok(result
-            .histories
-            .remove(&rack_id.to_string())
-            .map(|h| h.records)
-            .unwrap_or_default())
+                page_size,
+                page_token: page_token.clone(),
+                ..Default::default()
+            };
+            let result =
+                tokio::time::timeout(read_timeout, self.0.find_rack_health_histories(request))
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "read a health history page for rack {rack_id} within {read_timeout:?}"
+                        )
+                    })?;
+            let mut response = match result {
+                Err(status)
+                    if status.code() == tonic::Code::OutOfRange
+                        && status
+                            .message()
+                            .starts_with("Error, decoded message length too large:") =>
+                {
+                    if page_size <= 1 {
+                        return Err(status)
+                            .context("read rack health history at page size 1 (increase TONIC_MAX_DECODING_MESSAGE_SIZE to fit the reply)")
+                            .map_err(Into::into);
+                    }
+                    page_size /= 2;
+                    continue;
+                }
+                result => {
+                    result.wrap_err_with(|| format!("fetch health history for rack {rack_id}"))?
+                }
+            };
+            let page = response
+                .histories
+                .remove(rack_id.as_str())
+                .unwrap_or_default();
+            let Some(next_page_token) = response.next_page_token else {
+                // A legacy full reply replaces any prefix collected before a rollout.
+                return Ok(page.records);
+            };
+            records.extend(page.records);
+            if next_page_token.is_empty() {
+                return Ok(records);
+            }
+            page_token = next_page_token;
+        }
     }
 
     pub(crate) async fn get_machine_health_history(
@@ -768,6 +812,7 @@ impl ApiClient {
                 machine_ids: vec![machine_id],
                 start_time: None,
                 end_time: None,
+                ..Default::default()
             })
             .await?;
 
@@ -857,14 +902,9 @@ impl ApiClient {
     pub(crate) async fn create_domain(
         &self,
         name: String,
-        vpc_id: Option<VpcId>,
         default_ttl: Option<u32>,
     ) -> CarbideCliResult<::rpc::protos::dns::Domain> {
-        let request = ::rpc::protos::dns::CreateDomainRequest {
-            name,
-            vpc_id,
-            default_ttl,
-        };
+        let request = ::rpc::protos::dns::CreateDomainRequest { name, default_ttl };
         Ok(self.0.create_domain(request).await?)
     }
 
@@ -1027,14 +1067,29 @@ impl ApiClient {
         &self,
         page_size: usize,
     ) -> CarbideCliResult<Vec<::rpc::site_explorer::ExploredManagedHost>> {
-        let host_ids = match self.0.find_explored_managed_host_ids().await {
+        let host_ids = match self.0.find_explored_managed_host_ids(true).await {
             Ok(host_ids) => host_ids,
             Err(status) if maybe_unimplemented(&status) => {
                 let hosts = self.0.get_site_exploration_report().await?.managed_hosts;
                 return Ok(hosts);
             }
+            // Tonic rejects an oversized response before prost decodes it.
+            Err(status)
+                if status.code() == tonic::Code::OutOfRange
+                    && (status
+                        .message()
+                        .starts_with("Error, decoded message length too large:")
+                        || status
+                            .message()
+                            .starts_with("Error, encoded message length too large:")) =>
+            {
+                self.0.find_explored_managed_host_ids(false).await?
+            }
             Err(e) => return Err(e.into()),
         };
+        if let Some(report) = host_ids.managed_host_list {
+            return Ok(report.managed_hosts);
+        }
         let mut all_hosts = ::rpc::site_explorer::ExploredManagedHostList {
             managed_hosts: Vec::with_capacity(host_ids.host_ids.len()),
         };
@@ -1199,6 +1254,13 @@ impl ApiClient {
                     .is_some(),
                 "host_lifecycle_profile.disable_lockdown",
             ),
+            (
+                host_lifecycle_profile
+                    .as_ref()
+                    .and_then(|profile| profile.retain_hbn_config_on_boot)
+                    .is_some(),
+                "host_lifecycle_profile.retain_hbn_config_on_boot",
+            ),
             (parsed_interfaces.is_some(), "host_nics"),
         ]
         .into_iter()
@@ -1219,6 +1281,7 @@ impl ApiClient {
             (Some(mac), None) => {
                 self.0
                     .get_expected_machine(rpc::ExpectedMachineRequest {
+                        allow_delete_with_actual_inventory: false,
                         bmc_mac_address: mac.to_string(),
                         id: None,
                     })
@@ -1254,6 +1317,7 @@ impl ApiClient {
                     dpu_mode: dpu_policy.map(|policy| rpc::DpuMode::from(policy) as i32),
                     bmc_ip_allocation: bmc_ip_allocation.map(|allocation| allocation as i32),
                     host_lifecycle_profile,
+                    replace_dpu_loopbacks: parsed_interfaces.is_some(),
                     host_nics: parsed_interfaces.unwrap_or_default(),
                     ..Default::default()
                 }),
@@ -1269,6 +1333,20 @@ impl ApiClient {
                         .into());
                 }
             }
+        }
+
+        // An older site has no `retain_hbn_config_on_boot` field, so its update RPC drops the
+        // designation and still answers OK. That would report a designation the
+        // site never stored and never validated, so refuse instead. Reached for
+        // both an Unimplemented PATCH and a legacy record that has no ID.
+        if host_lifecycle_profile
+            .as_ref()
+            .is_some_and(|profile| profile.retain_hbn_config_on_boot.is_some())
+        {
+            return Err(CarbideCliError::UnsupportedOperation(
+                "this site cannot store a retain-hbn-config-on-boot designation. Upgrade the site, or retry \
+                 without --retain-hbn-config-on-boot",
+            ));
         }
 
         self.patch_expected_machine_legacy(
@@ -1330,10 +1408,12 @@ impl ApiClient {
                 ));
             }
             (_, Some(id)) => ::rpc::forge::ExpectedMachineRequest {
+                allow_delete_with_actual_inventory: false,
                 bmc_mac_address: String::new(),
                 id: Some(::rpc::common::Uuid { value: id }),
             },
             (Some(mac), None) => ::rpc::forge::ExpectedMachineRequest {
+                allow_delete_with_actual_inventory: false,
                 bmc_mac_address: mac.to_string(),
                 id: None,
             },
@@ -1345,7 +1425,7 @@ impl ApiClient {
             .wrap_err("failed to get expected machine for legacy update")?;
         let mac_str = bmc_mac_address
             .map(|m| m.to_string())
-            .unwrap_or(expected_machine.bmc_mac_address.clone());
+            .unwrap_or_else(|| expected_machine.bmc_mac_address.clone());
         let parsed_interfaces = interfaces
             .map(|s| serde_json::from_str::<Vec<rpc::ExpectedInterface>>(&s))
             .transpose()?;
@@ -1375,6 +1455,22 @@ impl ApiClient {
                 expected_machine.metadata
             };
 
+        // Merge lifecycle fields individually. The legacy update replaces the
+        // stored profile, so a half-filled one clears every member this request
+        // did not supply.
+        let merged_host_lifecycle_profile = match host_lifecycle_profile {
+            Some(supplied) => {
+                let existing = expected_machine.host_lifecycle_profile.unwrap_or_default();
+                Some(::rpc::forge::HostLifecycleProfile {
+                    disable_lockdown: supplied.disable_lockdown.or(existing.disable_lockdown),
+                    retain_hbn_config_on_boot: supplied
+                        .retain_hbn_config_on_boot
+                        .or(existing.retain_hbn_config_on_boot),
+                })
+            }
+            None => expected_machine.host_lifecycle_profile,
+        };
+
         let request = rpc::ExpectedMachine {
             bmc_mac_address: mac_str,
             bmc_username: bmc_username.unwrap_or(expected_machine.bmc_username),
@@ -1400,9 +1496,9 @@ impl ApiClient {
                 .map(|policy| ::rpc::forge::DpuMode::from(policy) as i32)
                 .or(expected_machine.dpu_mode),
             bmc_ip_allocation: legacy_bmc_fields.bmc_ip_allocation,
+            replace_dpu_loopbacks: replace_interfaces,
             replace_host_nics: replace_interfaces,
-            host_lifecycle_profile: host_lifecycle_profile
-                .or(expected_machine.host_lifecycle_profile),
+            host_lifecycle_profile: merged_host_lifecycle_profile,
             server_name: expected_machine.server_name,
         };
 
@@ -1417,6 +1513,7 @@ impl ApiClient {
     pub(crate) async fn replace_all_expected_machines(
         &self,
         expected_machine_list: Vec<ExpectedMachineJson>,
+        allow_delete_with_actual_inventory: bool,
     ) -> Result<(), CarbideCliError> {
         let request = rpc::ExpectedMachineList {
             expected_machines: expected_machine_list
@@ -1447,18 +1544,25 @@ impl ApiClient {
                     bmc_ip_allocation: machine.bmc_ip_allocation.map(|m| m as i32),
                     // replace-all is authoritative even when the JSON field is
                     // omitted and therefore resolves to an empty list.
+                    replace_dpu_loopbacks: true,
                     replace_host_nics: true,
                     host_lifecycle_profile: machine.host_lifecycle_profile.map(|hlp| {
                         ::rpc::forge::HostLifecycleProfile {
                             disable_lockdown: hlp.disable_lockdown,
+                            retain_hbn_config_on_boot: hlp.retain_hbn_config_on_boot,
                         }
                     }),
                     server_name: machine.server_name,
                 })
                 .collect(),
+            allow_delete_with_actual_inventory,
         };
 
-        Ok(self.0.replace_all_expected_machines(request).await?)
+        Ok(self
+            .0
+            .replace_all_expected_machines(request)
+            .await
+            .wrap_err("replace expected machine inventory")?)
     }
 
     pub(crate) async fn replace_all_expected_power_shelves(
@@ -1666,6 +1770,7 @@ impl ApiClient {
                 svi_ip: None,
                 free_ip_count_v2: None,
                 free_ip_count_saturated: false,
+                dhcpv6_link_address: None,
             }],
             segment_type: NetworkSegmentType::Tenant as i32,
             id: Some(id),
@@ -1751,6 +1856,7 @@ impl ApiClient {
                 svi_ip: None,
                 free_ip_count_v2: None,
                 free_ip_count_saturated: false,
+                dhcpv6_link_address: None,
             }],
             segment_type: NetworkSegmentType::HostInband as i32,
             id: Some(id),
@@ -2124,9 +2230,11 @@ impl ApiClient {
             for network_segment_id in pf_network_segment_ids {
                 let device = interface_iter
                     .next()
-                    .ok_or(CarbideCliError::GenericError(
-                        "Insufficient interfaces for selected machine".to_string(),
-                    ))?
+                    .ok_or_else(|| {
+                        CarbideCliError::GenericError(
+                            "Insufficient interfaces for selected machine".to_string(),
+                        )
+                    })?
                     .pci_properties
                     .as_ref()
                     .map(|pci| pci.device.as_str());
@@ -2342,7 +2450,11 @@ impl ApiClient {
             }),
             network_security_group_id: allocate_instance.network_security_group_id.clone(),
             infiniband: None,
-            dpu_extension_services: None,
+            dpu_extension_services: (!allocate_instance.extension_services.is_empty()).then(|| {
+                rpc::InstanceDpuExtensionServicesConfig {
+                    service_configs: allocate_instance.extension_services.clone(),
+                }
+            }),
             nvlink: None,
             spxconfig: allocate_instance.spxconfig.clone(),
             power_profile: None,
@@ -2726,13 +2838,14 @@ impl ApiClient {
         version: String,
         metadata: Option<rpc::Metadata>,
         network_security_group_id: Option<String>,
+        default_nvlink_logical_partition_id: Option<carbide_uuid::nvlink::NvLinkLogicalPartitionId>,
     ) -> CarbideCliResult<rpc::Vpc> {
         let request = rpc::VpcUpdateRequest {
             id: Some(vpc_id),
             if_version_match: Some(version),
             metadata,
             network_security_group_id,
-            default_nvlink_logical_partition_id: None,
+            default_nvlink_logical_partition_id,
             routing_profile_overrides: None,
             power_resource_group: None,
         };
@@ -3332,14 +3445,14 @@ impl ApiClient {
 
 #[cfg(test)]
 mod tests {
-    use ::rpc::forge_tls_client::{ApiConfig, ForgeClientConfig};
+    use ::rpc::carbide_tls_client::{ApiConfig, CarbideClientConfig};
     use ::rpc::{DiscoveryInfo, NetworkInterface, PciDeviceProperties};
     use carbide_test_support::{Case, Check, Outcome, check_cases_async, check_values};
     use clap::Parser;
 
     use super::{
-        AllocateInstance, ApiClient, ForgeApiClient, LegacyBmcPatchFields, Machine, NetworkDetails,
-        cap_chunk_size, legacy_bmc_patch_fields, maybe_unimplemented, rpc,
+        AllocateInstance, ApiClient, CarbideApiClient, LegacyBmcPatchFields, Machine,
+        NetworkDetails, cap_chunk_size, legacy_bmc_patch_fields, maybe_unimplemented, rpc,
     };
 
     #[tokio::test]
@@ -3457,10 +3570,10 @@ mod tests {
                     }),
                     ..Default::default()
                 };
-                let client = ApiClient(ForgeApiClient::new(&ApiConfig::new(
-                    "invalid-unconnected-url",
-                    &ForgeClientConfig::default(),
-                )));
+                let client = ApiClient(CarbideApiClient::new(
+                    &ApiConfig::new("invalid-unconnected-url", &CarbideClientConfig::default()),
+                    carbide_instrument::Instrumentation::noop(),
+                ));
                 let request = client
                     .build_instance_request(machine, &args, "vf-test", None)
                     .await
@@ -3654,6 +3767,18 @@ mod tests {
                     expect: LegacyBmcPatchFields {
                         bmc_ip_address: Some(String::new()),
                         bmc_ip_allocation: Some(LegacyAllocation::Retained as i32),
+                    },
+                },
+                Check {
+                    scenario: "an explicit preserved policy clears the compatibility address",
+                    input: LegacyBmcPatchCase {
+                        bmc_ip_address_override: None,
+                        bmc_ip_allocation_override: Some(LegacyAllocation::Preserved),
+                        replacement_interfaces: None,
+                    },
+                    expect: LegacyBmcPatchFields {
+                        bmc_ip_address: Some(String::new()),
+                        bmc_ip_allocation: Some(LegacyAllocation::Preserved as i32),
                     },
                 },
                 Check {

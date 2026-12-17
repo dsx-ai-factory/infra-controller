@@ -22,6 +22,7 @@ use model::network_security_group::{
 use sqlx::{Connection, PgPool};
 
 use super::*;
+use crate::TransactionVending as _;
 
 #[crate::sqlx_test]
 async fn network_security_group_queries_survive_added_columns(
@@ -32,7 +33,7 @@ async fn network_security_group_queries_survive_added_columns(
     assert!(api_connection.cached_statements_size() > 0);
 
     // Keep prepared statements on the API connection while a migration commits.
-    let mut migration = pool.begin().await?;
+    let mut migration = pool.txn_begin().await?;
     sqlx::raw_sql(
         "SET LOCAL lock_timeout = '5s';
          ALTER TABLE network_security_groups ADD COLUMN test_added_column text;",
@@ -48,7 +49,7 @@ async fn network_security_group_queries_survive_added_columns(
 async fn exercise_network_security_group_queries(
     connection: &mut PgConnection,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut txn = connection.begin().await?;
+    let mut txn = crate::Transaction::begin_inner(&mut *connection).await?;
     let tenant_organization_id: TenantOrganizationId = "projection-tenant".parse()?;
     crate::tenant::create_and_persist(
         tenant_organization_id.to_string(),
@@ -132,14 +133,33 @@ async fn exercise_network_security_group_queries(
     );
     expected.version = updated.version;
     assert_eq!(updated, expected);
+    let group_ids = std::slice::from_ref(&expected.id);
+    let tenant = &expected.tenant_organization_id;
+    let other_tenant: TenantOrganizationId = "other-tenant".parse()?;
+    for (name, matching_ids) in [
+        (expected.metadata.name.as_str(), group_ids),
+        ("projection group", &[]),
+    ] {
+        assert_eq!(
+            find_ids(&mut txn, Some(name), None, false).await?,
+            matching_ids,
+            "name {name}"
+        );
+    }
+    for (ids, tenant_filter, matching_ids) in [
+        (None, tenant, group_ids),
+        (Some(group_ids), &other_tenant, &[]),
+        (Some(&[]), tenant, &[]),
+    ] {
+        let attachments = find_objects_with_attachments(&mut txn, ids, Some(tenant_filter)).await?;
+        let attached_group_ids: Vec<_> = attachments.into_iter().map(|group| group.id).collect();
+        assert_eq!(
+            attached_group_ids, matching_ids,
+            "IDs {ids:?}, tenant {tenant_filter}"
+        );
+    }
     assert_eq!(
-        find_by_ids(
-            &mut txn,
-            std::slice::from_ref(&expected.id),
-            Some(&expected.tenant_organization_id),
-            true,
-        )
-        .await?,
+        find_by_ids(&mut txn, group_ids, Some(tenant), true).await?,
         vec![expected]
     );
 

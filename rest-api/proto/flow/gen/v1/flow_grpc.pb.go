@@ -52,6 +52,11 @@ const (
 	Flow_PowerOffRack_FullMethodName             = "/v1.Flow/PowerOffRack"
 	Flow_PowerResetRack_FullMethodName           = "/v1.Flow/PowerResetRack"
 	Flow_ACPowerCycleRack_FullMethodName         = "/v1.Flow/ACPowerCycleRack"
+	Flow_PreviewPowerOnRack_FullMethodName       = "/v1.Flow/PreviewPowerOnRack"
+	Flow_PreviewPowerOffRack_FullMethodName      = "/v1.Flow/PreviewPowerOffRack"
+	Flow_PreviewPowerResetRack_FullMethodName    = "/v1.Flow/PreviewPowerResetRack"
+	Flow_PreviewACPowerCycleRack_FullMethodName  = "/v1.Flow/PreviewACPowerCycleRack"
+	Flow_FactoryResetSwitches_FullMethodName     = "/v1.Flow/FactoryResetSwitches"
 	Flow_GetComponentInfoByID_FullMethodName     = "/v1.Flow/GetComponentInfoByID"
 	Flow_GetComponentInfoBySerial_FullMethodName = "/v1.Flow/GetComponentInfoBySerial"
 	Flow_GetComponents_FullMethodName            = "/v1.Flow/GetComponents"
@@ -100,6 +105,9 @@ const (
 	Flow_AdvanceOperationRunPhase_FullMethodName = "/v1.Flow/AdvanceOperationRunPhase"
 	Flow_CancelOperationRun_FullMethodName       = "/v1.Flow/CancelOperationRun"
 	Flow_GetTrayPowerDetails_FullMethodName      = "/v1.Flow/GetTrayPowerDetails"
+	Flow_GetTrayFirmwareDetails_FullMethodName   = "/v1.Flow/GetTrayFirmwareDetails"
+	Flow_GetRackPowerDetails_FullMethodName      = "/v1.Flow/GetRackPowerDetails"
+	Flow_GetRackFirmwareDetails_FullMethodName   = "/v1.Flow/GetRackFirmwareDetails"
 )
 
 // FlowClient is the client API for Flow service.
@@ -139,6 +147,16 @@ type FlowClient interface {
 	PowerOffRack(ctx context.Context, in *PowerOffRackRequest, opts ...grpc.CallOption) (*SubmitTaskResponse, error)
 	PowerResetRack(ctx context.Context, in *PowerResetRackRequest, opts ...grpc.CallOption) (*SubmitTaskResponse, error)
 	ACPowerCycleRack(ctx context.Context, in *ACPowerCycleRackRequest, opts ...grpc.CallOption) (*SubmitTaskResponse, error)
+	// Preview RPCs take the same request as their submit counterpart and report
+	// the tasks a real submission would create, without creating, locking, or
+	// dispatching anything.
+	PreviewPowerOnRack(ctx context.Context, in *PowerOnRackRequest, opts ...grpc.CallOption) (*PreviewTaskResponse, error)
+	PreviewPowerOffRack(ctx context.Context, in *PowerOffRackRequest, opts ...grpc.CallOption) (*PreviewTaskResponse, error)
+	PreviewPowerResetRack(ctx context.Context, in *PowerResetRackRequest, opts ...grpc.CallOption) (*PreviewTaskResponse, error)
+	PreviewACPowerCycleRack(ctx context.Context, in *ACPowerCycleRackRequest, opts ...grpc.CallOption) (*PreviewTaskResponse, error)
+	// Restores NVOS or SDN configuration defaults on switches. Accepted work is polled;
+	// uncertain submissions are never automatically repeated. No reprovisioning.
+	FactoryResetSwitches(ctx context.Context, in *FactoryResetSwitchesRequest, opts ...grpc.CallOption) (*SubmitTaskResponse, error)
 	// Component CRUD
 	GetComponentInfoByID(ctx context.Context, in *GetComponentInfoByIDRequest, opts ...grpc.CallOption) (*GetComponentInfoResponse, error)
 	GetComponentInfoBySerial(ctx context.Context, in *GetComponentInfoBySerialRequest, opts ...grpc.CallOption) (*GetComponentInfoResponse, error)
@@ -204,6 +222,17 @@ type FlowClient interface {
 	// This is not an atomic snapshot and does not change power or task state.
 	// Caller cancellation fails the RPC; child read failures remain section errors.
 	GetTrayPowerDetails(ctx context.Context, in *GetTrayPowerDetailsRequest, opts ...grpc.CallOption) (*GetTrayPowerDetailsResponse, error)
+	// Reads live Core firmware evidence and outstanding Flow firmware tasks.
+	// Passive and non-atomic; child failures remain independent section errors.
+	GetTrayFirmwareDetails(ctx context.Context, in *GetTrayFirmwareDetailsRequest, opts ...grpc.CallOption) (*GetTrayFirmwareDetailsResponse, error)
+	// Reads full current rack membership once, with batched Core details and one
+	// power-task list. This is informational, not an atomic snapshot.
+	// It does not change power or task state.
+	GetRackPowerDetails(ctx context.Context, in *GetRackPowerDetailsRequest, opts ...grpc.CallOption) (*GetRackPowerDetailsResponse, error)
+	// Reads current rack membership, batched Core firmware and outstanding Flow
+	// firmware tasks. Passive and non-atomic; completed batches remain available
+	// when another batch fails. Does not change firmware or task state.
+	GetRackFirmwareDetails(ctx context.Context, in *GetRackFirmwareDetailsRequest, opts ...grpc.CallOption) (*GetRackFirmwareDetailsResponse, error)
 }
 
 type flowClient struct {
@@ -498,6 +527,56 @@ func (c *flowClient) ACPowerCycleRack(ctx context.Context, in *ACPowerCycleRackR
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(SubmitTaskResponse)
 	err := c.cc.Invoke(ctx, Flow_ACPowerCycleRack_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *flowClient) PreviewPowerOnRack(ctx context.Context, in *PowerOnRackRequest, opts ...grpc.CallOption) (*PreviewTaskResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PreviewTaskResponse)
+	err := c.cc.Invoke(ctx, Flow_PreviewPowerOnRack_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *flowClient) PreviewPowerOffRack(ctx context.Context, in *PowerOffRackRequest, opts ...grpc.CallOption) (*PreviewTaskResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PreviewTaskResponse)
+	err := c.cc.Invoke(ctx, Flow_PreviewPowerOffRack_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *flowClient) PreviewPowerResetRack(ctx context.Context, in *PowerResetRackRequest, opts ...grpc.CallOption) (*PreviewTaskResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PreviewTaskResponse)
+	err := c.cc.Invoke(ctx, Flow_PreviewPowerResetRack_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *flowClient) PreviewACPowerCycleRack(ctx context.Context, in *ACPowerCycleRackRequest, opts ...grpc.CallOption) (*PreviewTaskResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PreviewTaskResponse)
+	err := c.cc.Invoke(ctx, Flow_PreviewACPowerCycleRack_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *flowClient) FactoryResetSwitches(ctx context.Context, in *FactoryResetSwitchesRequest, opts ...grpc.CallOption) (*SubmitTaskResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SubmitTaskResponse)
+	err := c.cc.Invoke(ctx, Flow_FactoryResetSwitches_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -984,6 +1063,36 @@ func (c *flowClient) GetTrayPowerDetails(ctx context.Context, in *GetTrayPowerDe
 	return out, nil
 }
 
+func (c *flowClient) GetTrayFirmwareDetails(ctx context.Context, in *GetTrayFirmwareDetailsRequest, opts ...grpc.CallOption) (*GetTrayFirmwareDetailsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetTrayFirmwareDetailsResponse)
+	err := c.cc.Invoke(ctx, Flow_GetTrayFirmwareDetails_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *flowClient) GetRackPowerDetails(ctx context.Context, in *GetRackPowerDetailsRequest, opts ...grpc.CallOption) (*GetRackPowerDetailsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetRackPowerDetailsResponse)
+	err := c.cc.Invoke(ctx, Flow_GetRackPowerDetails_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *flowClient) GetRackFirmwareDetails(ctx context.Context, in *GetRackFirmwareDetailsRequest, opts ...grpc.CallOption) (*GetRackFirmwareDetailsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetRackFirmwareDetailsResponse)
+	err := c.cc.Invoke(ctx, Flow_GetRackFirmwareDetails_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // FlowServer is the server API for Flow service.
 // All implementations should embed UnimplementedFlowServer
 // for forward compatibility.
@@ -1021,6 +1130,16 @@ type FlowServer interface {
 	PowerOffRack(context.Context, *PowerOffRackRequest) (*SubmitTaskResponse, error)
 	PowerResetRack(context.Context, *PowerResetRackRequest) (*SubmitTaskResponse, error)
 	ACPowerCycleRack(context.Context, *ACPowerCycleRackRequest) (*SubmitTaskResponse, error)
+	// Preview RPCs take the same request as their submit counterpart and report
+	// the tasks a real submission would create, without creating, locking, or
+	// dispatching anything.
+	PreviewPowerOnRack(context.Context, *PowerOnRackRequest) (*PreviewTaskResponse, error)
+	PreviewPowerOffRack(context.Context, *PowerOffRackRequest) (*PreviewTaskResponse, error)
+	PreviewPowerResetRack(context.Context, *PowerResetRackRequest) (*PreviewTaskResponse, error)
+	PreviewACPowerCycleRack(context.Context, *ACPowerCycleRackRequest) (*PreviewTaskResponse, error)
+	// Restores NVOS or SDN configuration defaults on switches. Accepted work is polled;
+	// uncertain submissions are never automatically repeated. No reprovisioning.
+	FactoryResetSwitches(context.Context, *FactoryResetSwitchesRequest) (*SubmitTaskResponse, error)
 	// Component CRUD
 	GetComponentInfoByID(context.Context, *GetComponentInfoByIDRequest) (*GetComponentInfoResponse, error)
 	GetComponentInfoBySerial(context.Context, *GetComponentInfoBySerialRequest) (*GetComponentInfoResponse, error)
@@ -1086,6 +1205,17 @@ type FlowServer interface {
 	// This is not an atomic snapshot and does not change power or task state.
 	// Caller cancellation fails the RPC; child read failures remain section errors.
 	GetTrayPowerDetails(context.Context, *GetTrayPowerDetailsRequest) (*GetTrayPowerDetailsResponse, error)
+	// Reads live Core firmware evidence and outstanding Flow firmware tasks.
+	// Passive and non-atomic; child failures remain independent section errors.
+	GetTrayFirmwareDetails(context.Context, *GetTrayFirmwareDetailsRequest) (*GetTrayFirmwareDetailsResponse, error)
+	// Reads full current rack membership once, with batched Core details and one
+	// power-task list. This is informational, not an atomic snapshot.
+	// It does not change power or task state.
+	GetRackPowerDetails(context.Context, *GetRackPowerDetailsRequest) (*GetRackPowerDetailsResponse, error)
+	// Reads current rack membership, batched Core firmware and outstanding Flow
+	// firmware tasks. Passive and non-atomic; completed batches remain available
+	// when another batch fails. Does not change firmware or task state.
+	GetRackFirmwareDetails(context.Context, *GetRackFirmwareDetailsRequest) (*GetRackFirmwareDetailsResponse, error)
 }
 
 // UnimplementedFlowServer should be embedded to have
@@ -1181,6 +1311,21 @@ func (UnimplementedFlowServer) PowerResetRack(context.Context, *PowerResetRackRe
 }
 func (UnimplementedFlowServer) ACPowerCycleRack(context.Context, *ACPowerCycleRackRequest) (*SubmitTaskResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ACPowerCycleRack not implemented")
+}
+func (UnimplementedFlowServer) PreviewPowerOnRack(context.Context, *PowerOnRackRequest) (*PreviewTaskResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method PreviewPowerOnRack not implemented")
+}
+func (UnimplementedFlowServer) PreviewPowerOffRack(context.Context, *PowerOffRackRequest) (*PreviewTaskResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method PreviewPowerOffRack not implemented")
+}
+func (UnimplementedFlowServer) PreviewPowerResetRack(context.Context, *PowerResetRackRequest) (*PreviewTaskResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method PreviewPowerResetRack not implemented")
+}
+func (UnimplementedFlowServer) PreviewACPowerCycleRack(context.Context, *ACPowerCycleRackRequest) (*PreviewTaskResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method PreviewACPowerCycleRack not implemented")
+}
+func (UnimplementedFlowServer) FactoryResetSwitches(context.Context, *FactoryResetSwitchesRequest) (*SubmitTaskResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method FactoryResetSwitches not implemented")
 }
 func (UnimplementedFlowServer) GetComponentInfoByID(context.Context, *GetComponentInfoByIDRequest) (*GetComponentInfoResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetComponentInfoByID not implemented")
@@ -1325,6 +1470,15 @@ func (UnimplementedFlowServer) CancelOperationRun(context.Context, *CancelOperat
 }
 func (UnimplementedFlowServer) GetTrayPowerDetails(context.Context, *GetTrayPowerDetailsRequest) (*GetTrayPowerDetailsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetTrayPowerDetails not implemented")
+}
+func (UnimplementedFlowServer) GetTrayFirmwareDetails(context.Context, *GetTrayFirmwareDetailsRequest) (*GetTrayFirmwareDetailsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetTrayFirmwareDetails not implemented")
+}
+func (UnimplementedFlowServer) GetRackPowerDetails(context.Context, *GetRackPowerDetailsRequest) (*GetRackPowerDetailsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetRackPowerDetails not implemented")
+}
+func (UnimplementedFlowServer) GetRackFirmwareDetails(context.Context, *GetRackFirmwareDetailsRequest) (*GetRackFirmwareDetailsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetRackFirmwareDetails not implemented")
 }
 func (UnimplementedFlowServer) testEmbeddedByValue() {}
 
@@ -1864,6 +2018,96 @@ func _Flow_ACPowerCycleRack_Handler(srv interface{}, ctx context.Context, dec fu
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(FlowServer).ACPowerCycleRack(ctx, req.(*ACPowerCycleRackRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Flow_PreviewPowerOnRack_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PowerOnRackRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(FlowServer).PreviewPowerOnRack(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Flow_PreviewPowerOnRack_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(FlowServer).PreviewPowerOnRack(ctx, req.(*PowerOnRackRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Flow_PreviewPowerOffRack_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PowerOffRackRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(FlowServer).PreviewPowerOffRack(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Flow_PreviewPowerOffRack_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(FlowServer).PreviewPowerOffRack(ctx, req.(*PowerOffRackRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Flow_PreviewPowerResetRack_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PowerResetRackRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(FlowServer).PreviewPowerResetRack(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Flow_PreviewPowerResetRack_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(FlowServer).PreviewPowerResetRack(ctx, req.(*PowerResetRackRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Flow_PreviewACPowerCycleRack_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ACPowerCycleRackRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(FlowServer).PreviewACPowerCycleRack(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Flow_PreviewACPowerCycleRack_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(FlowServer).PreviewACPowerCycleRack(ctx, req.(*ACPowerCycleRackRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Flow_FactoryResetSwitches_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(FactoryResetSwitchesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(FlowServer).FactoryResetSwitches(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Flow_FactoryResetSwitches_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(FlowServer).FactoryResetSwitches(ctx, req.(*FactoryResetSwitchesRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -2732,6 +2976,60 @@ func _Flow_GetTrayPowerDetails_Handler(srv interface{}, ctx context.Context, dec
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Flow_GetTrayFirmwareDetails_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetTrayFirmwareDetailsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(FlowServer).GetTrayFirmwareDetails(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Flow_GetTrayFirmwareDetails_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(FlowServer).GetTrayFirmwareDetails(ctx, req.(*GetTrayFirmwareDetailsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Flow_GetRackPowerDetails_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetRackPowerDetailsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(FlowServer).GetRackPowerDetails(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Flow_GetRackPowerDetails_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(FlowServer).GetRackPowerDetails(ctx, req.(*GetRackPowerDetailsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Flow_GetRackFirmwareDetails_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetRackFirmwareDetailsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(FlowServer).GetRackFirmwareDetails(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Flow_GetRackFirmwareDetails_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(FlowServer).GetRackFirmwareDetails(ctx, req.(*GetRackFirmwareDetailsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Flow_ServiceDesc is the grpc.ServiceDesc for Flow service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -2854,6 +3152,26 @@ var Flow_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ACPowerCycleRack",
 			Handler:    _Flow_ACPowerCycleRack_Handler,
+		},
+		{
+			MethodName: "PreviewPowerOnRack",
+			Handler:    _Flow_PreviewPowerOnRack_Handler,
+		},
+		{
+			MethodName: "PreviewPowerOffRack",
+			Handler:    _Flow_PreviewPowerOffRack_Handler,
+		},
+		{
+			MethodName: "PreviewPowerResetRack",
+			Handler:    _Flow_PreviewPowerResetRack_Handler,
+		},
+		{
+			MethodName: "PreviewACPowerCycleRack",
+			Handler:    _Flow_PreviewACPowerCycleRack_Handler,
+		},
+		{
+			MethodName: "FactoryResetSwitches",
+			Handler:    _Flow_FactoryResetSwitches_Handler,
 		},
 		{
 			MethodName: "GetComponentInfoByID",
@@ -3046,6 +3364,18 @@ var Flow_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetTrayPowerDetails",
 			Handler:    _Flow_GetTrayPowerDetails_Handler,
+		},
+		{
+			MethodName: "GetTrayFirmwareDetails",
+			Handler:    _Flow_GetTrayFirmwareDetails_Handler,
+		},
+		{
+			MethodName: "GetRackPowerDetails",
+			Handler:    _Flow_GetRackPowerDetails_Handler,
+		},
+		{
+			MethodName: "GetRackFirmwareDetails",
+			Handler:    _Flow_GetRackFirmwareDetails_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

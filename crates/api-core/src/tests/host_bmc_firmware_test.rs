@@ -17,16 +17,20 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::sync::Arc;
 use std::time::Duration;
 
 use carbide_firmware::test_support::script_setup;
-use carbide_machine_controller::config::{FirmwareGlobal, TimePeriod};
-use carbide_machine_controller::handler::MAX_NEW_FIRMWARE_REPORTED_RESET_RETRIES;
+use carbide_machine_controller::config::TimePeriod;
+use carbide_machine_controller::handler::{
+    MAX_NEW_FIRMWARE_REPORTED_RESET_RETRIES, MachineStateHandlerBuilder,
+};
 use carbide_uuid::machine::StableHostMachineId;
 use common::api_fixtures::instance::TestInstance;
 use common::api_fixtures::{
     self, TestEnv, TestManagedHost, create_test_env_with_overrides, get_config,
 };
+use db::TransactionVending as _;
 use model::controller_outcome::PersistentStateHandlerOutcome;
 use model::firmware::{
     Firmware, FirmwareComponent, FirmwareComponentType, FirmwareEntry, FirmwareFileArtifact,
@@ -41,6 +45,7 @@ use regex::Regex;
 use rpc::forge::forge_server::Forge;
 use rpc::model::instance::snapshot::instance_snapshot_derive_status;
 use temp_dir::TempDir;
+use tokio::io::AsyncWriteExt;
 use tokio::time::sleep;
 use tonic::Request;
 
@@ -51,13 +56,130 @@ use crate::tests::common::api_fixtures::{
     TestEnvOverrides, create_managed_host_with_hardware_info_template, create_test_env,
 };
 
+// Inspect the persisted state before each pass so a failed attempt cannot be
+// hidden by a later retry. The watchdog bounds completion; requeue stays off
+// so every controller transition is checked.
+async fn run_until_reprovision_state(
+    env: &TestEnv,
+    mh: &TestManagedHost,
+    expected_state: &str,
+    mut state_check: impl FnMut(&HostReprovisionState) -> bool,
+) {
+    let mut last_state = None;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let host = db::machine::find_one(&env.pool, &mh.id, Default::default())
+                .await
+                .unwrap()
+                .unwrap();
+            last_state = Some(host.state.value);
+            let reprovision_state = match last_state.as_ref().unwrap() {
+                ManagedHostState::HostReprovision {
+                    reprovision_state, ..
+                }
+                | ManagedHostState::Assigned {
+                    instance_state: InstanceState::HostReprovision { reprovision_state },
+                } => reprovision_state,
+                state => panic!(
+                    "machine {} left reprovisioning while waiting for {expected_state}: {state:?}",
+                    mh.id
+                ),
+            };
+            if state_check(reprovision_state) {
+                return;
+            }
+            env.run_machine_state_controller_iteration_no_requeue()
+                .await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "machine {} did not reach {expected_state} within 30 seconds; last observed state: {last_state:?}",
+            mh.id
+        )
+    });
+}
+
+async fn run_until_firmware_upgrade_started(
+    env: &TestEnv,
+    mh: &TestManagedHost,
+    expected_firmware_type: FirmwareComponentType,
+    expected_firmware_number: u32,
+) {
+    let mut first_poll = true;
+    run_until_reprovision_state(env, mh, "WaitingForFirmwareUpgrade", |state| {
+        if first_poll {
+            assert!(
+                matches!(state, HostReprovisionState::WaitingForUpload { .. }),
+                "machine {} should enter WaitingForUpload before polling: {state:?}",
+                mh.id
+            );
+            first_poll = false;
+        }
+        match state {
+            HostReprovisionState::WaitingForUpload {
+                firmware_type,
+                firmware_number,
+                ..
+            }
+            | HostReprovisionState::WaitingForFirmwareUpgrade {
+                firmware_type,
+                firmware_number,
+                ..
+            } => {
+                assert_eq!(
+                    *firmware_type, expected_firmware_type,
+                    "unexpected firmware component for machine {}: {state:?}",
+                    mh.id
+                );
+                assert_eq!(
+                    *firmware_number,
+                    Some(expected_firmware_number),
+                    "unexpected firmware index for machine {}: {state:?}",
+                    mh.id
+                );
+                matches!(
+                    state,
+                    HostReprovisionState::WaitingForFirmwareUpgrade { .. }
+                )
+            }
+            _ => panic!(
+                "machine {} left the upload phase before WaitingForFirmwareUpgrade: {state:?}",
+                mh.id
+            ),
+        }
+    })
+    .await;
+}
+
 #[crate::sqlx_test]
 async fn test_postingestion_bmc_upgrade(pool: sqlx::PgPool) -> CarbideResult<()> {
     // Keep the large nested futures on the heap so the test stays within libtest's thread stack.
     // Create an environment with one managed host in the ready state.
-    let env = Box::pin(create_test_env(pool.clone())).await;
+    let mut config = get_config();
+    let component = config
+        .host_models
+        .get_mut("1")
+        .unwrap()
+        .components
+        .get_mut(&FirmwareComponentType::Bmc)
+        .unwrap();
+    let firmware = component
+        .known_firmware
+        .iter_mut()
+        .find(|entry| entry.default)
+        .unwrap();
+    // This chain uploads local filenames. Its configured URL must still stay out of queue and chain logs.
+    firmware.url = Some("https://firmware.invalid/?sig=private-chain".into());
+    let env = Box::pin(create_test_env_with_overrides(
+        pool,
+        TestEnvOverrides::with_config(config),
+    ))
+    .await;
 
     let mh = Box::pin(common::api_fixtures::create_managed_host(&env)).await;
+    env.redfish_sim.set_firmware_upload_delay(Duration::ZERO);
 
     // Create and start an update manager
     let update_manager = MachineUpdateManager::new(
@@ -66,6 +188,7 @@ async fn test_postingestion_bmc_upgrade(pool: sqlx::PgPool) -> CarbideResult<()>
         env.test_meter.meter(),
         env.api.work_lock_manager_handle.clone(),
         None,
+        env.api.instrumentation.clone(),
     );
 
     Box::pin(test_postingestion_bmc_upgrade_uefi(
@@ -92,23 +215,16 @@ async fn test_postingestion_bmc_upgrade_uefi(
     update_manager.run_single_iteration().await.unwrap();
 
     // Check that we're properly marking it as upgrade needed
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
     assert!(host.host_reprovision_requested.is_some());
-    txn.commit().await.unwrap();
 
-    // Now we want a tick of the state machine
-    env.run_machine_state_controller_iteration().await;
+    env.run_machine_state_controller_iteration_no_requeue()
+        .await;
 
-    // Wait a bit for upload to complete
-    sleep(Duration::from_millis(6000)).await;
-
-    // Now we want a tick of the state machine
-    env.run_machine_state_controller_iteration().await;
+    run_until_firmware_upgrade_started(env, mh, FirmwareComponentType::Uefi, 0).await;
 
     // It should have "started" a UEFI upgrade
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
 
     assert!(host.host_reprovision_requested.is_some());
     let ManagedHostState::HostReprovision {
@@ -122,13 +238,11 @@ async fn test_postingestion_bmc_upgrade_uefi(
         panic!("Not in WaitingForFirmwareUpgrade");
     };
     assert_eq!(firmware_type, &FirmwareComponentType::Uefi);
-    txn.commit().await.unwrap();
 
     // The faked Redfish task will immediately show as completed, but we won't proceed further because "site explorer" (ie us) has not re-reported the info.
     env.run_machine_state_controller_iteration().await;
 
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
     let ManagedHostState::HostReprovision {
         reprovision_state, ..
     } = host.current_state()
@@ -138,12 +252,11 @@ async fn test_postingestion_bmc_upgrade_uefi(
     let HostReprovisionState::ResetForNewFirmware { .. } = reprovision_state else {
         panic!("Not in reset {reprovision_state:?}");
     };
-    txn.commit().await.unwrap();
 
     // Another state machine pass
     env.run_machine_state_controller_iteration().await;
 
-    let mut txn = env.pool.begin().await.unwrap();
+    let mut txn = env.pool.txn_begin().await.unwrap();
     let host = mh.host().db_machine(&mut txn).await;
     let ManagedHostState::HostReprovision {
         reprovision_state, ..
@@ -185,8 +298,7 @@ async fn test_postingestion_bmc_upgrade_uefi(
     // Another state machine pass
     env.run_machine_state_controller_iteration().await;
 
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
     let ManagedHostState::HostReprovision {
         reprovision_state, ..
     } = host.current_state()
@@ -196,7 +308,6 @@ async fn test_postingestion_bmc_upgrade_uefi(
     let HostReprovisionState::CheckingFirmwareRepeatV2 { .. } = reprovision_state else {
         panic!("Not in reset {reprovision_state:?}");
     };
-    txn.commit().await.unwrap();
 
     Ok(())
 }
@@ -205,18 +316,13 @@ async fn test_postingestion_bmc_upgrade_bmc(
     env: &TestEnv,
     mh: &TestManagedHost,
 ) -> CarbideResult<()> {
-    // Now we want a tick of the state machine, going to upload
-    env.run_machine_state_controller_iteration().await;
+    env.run_machine_state_controller_iteration_no_requeue()
+        .await;
 
-    // Wait a bit for upload to complete
-    sleep(Duration::from_millis(6000)).await;
-
-    // Another state machine pass
-    env.run_machine_state_controller_iteration().await;
+    run_until_firmware_upgrade_started(env, mh, FirmwareComponentType::Bmc, 0).await;
 
     // It should have "started" a BMC upgrade now
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
 
     assert!(host.host_reprovision_requested.is_some());
     let ManagedHostState::HostReprovision {
@@ -235,24 +341,61 @@ async fn test_postingestion_bmc_upgrade_bmc(
     };
     assert_eq!(firmware_type, &FirmwareComponentType::Bmc);
     assert_eq!(firmware_number, &Some(0));
-    txn.commit().await.unwrap();
 
-    // Another state machine pass
-    // WaitingForFirmwareUpgrade -> CheckingFirmware (firmware_number: 1)
-    env.run_machine_state_controller_iteration().await;
+    // The next artifact is selected but a full queue must defer its upload.
+    let (guard, read_logs) = carbide_instrument::testing::capture_logs_on_current_thread();
+    env.run_machine_state_controller_iteration_no_requeue()
+        .await;
+    let busy = MachineStateHandlerBuilder::builder(env.api.instrumentation.clone())
+        .hardware_models(env.config.get_firmware_config())
+        .upload_limiter(Arc::new(tokio::sync::Semaphore::new(0)))
+        .build();
+    let previous = std::mem::replace(&mut *env.machine_state_handler.inner.lock().await, busy);
+    env.run_machine_state_controller_iteration_no_requeue()
+        .await;
+    env.override_machine_state_controller_handler(previous)
+        .await;
+    drop(guard);
+    let logs = read_logs();
+    for log in &logs {
+        assert!(!format!("{log:?}").contains("private-"), "{log:?}");
+    }
+    for message in [
+        "Moving firmware chain step to CheckingFirmware",
+        "Deferring installation, too many uploads already active",
+    ] {
+        let event = logs
+            .iter()
+            .find(|log| log.message == message)
+            .unwrap_or_else(|| panic!("missing {message}"));
+        assert_eq!(event.field("machine_id"), Some(mh.id.to_string().as_str()));
+        assert_eq!(event.field("firmware_type"), Some("BMC"));
+        assert_eq!(event.field("final_version"), Some("6.00.30.00"));
+        assert_eq!(event.field("firmware_number"), Some("1"));
+        assert_eq!(
+            event.field("bmc_ip_address"),
+            Some(host.status.bmc_info.ip_addr().unwrap().to_string().as_str())
+        );
+    }
+    let deferred = mh.host().db_machine(&env.pool).await;
+    assert!(matches!(
+        deferred.current_state(),
+        ManagedHostState::HostReprovision {
+            reprovision_state: HostReprovisionState::CheckingFirmwareV2 {
+                firmware_type: Some(FirmwareComponentType::Bmc),
+                firmware_number: Some(1)
+            },
+            ..
+        }
+    ));
 
-    // Another state machine pass
     // CheckingFirmware -> WaitingForUpload (firmware_number: 1)
-    env.run_machine_state_controller_iteration().await;
+    env.run_machine_state_controller_iteration_no_requeue()
+        .await;
 
-    // Wait a bit for upload to complete
-    sleep(Duration::from_millis(6000)).await;
+    run_until_firmware_upgrade_started(env, mh, FirmwareComponentType::Bmc, 1).await;
 
-    // WaitingForUpload -> WaitingForFirmwareUpgrade
-    env.run_machine_state_controller_iteration().await;
-
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
 
     assert!(host.host_reprovision_requested.is_some());
     let ManagedHostState::HostReprovision {
@@ -271,12 +414,11 @@ async fn test_postingestion_bmc_upgrade_bmc(
     };
     assert_eq!(firmware_type, &FirmwareComponentType::Bmc);
     assert_eq!(*firmware_number, Some(1));
-    txn.commit().await.unwrap();
 
     // Another state machine pass
     env.run_machine_state_controller_iteration().await;
 
-    let mut txn = env.pool.begin().await.unwrap();
+    let mut txn = env.pool.txn_begin().await.unwrap();
     let host = mh.host().db_machine(&mut txn).await;
     let ManagedHostState::HostReprovision {
         reprovision_state, ..
@@ -322,8 +464,7 @@ async fn test_postingestion_bmc_upgrade_bmc(
     // Another state machine pass
     env.run_machine_state_controller_iteration().await;
 
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
     let ManagedHostState::HostReprovision {
         reprovision_state, ..
     } = host.current_state()
@@ -333,7 +474,6 @@ async fn test_postingestion_bmc_upgrade_bmc(
     let HostReprovisionState::NewFirmwareReportedWait { .. } = reprovision_state else {
         panic!("Not in waiting {reprovision_state:?}");
     };
-    txn.commit().await.unwrap();
 
     // Another state machine pass
     env.run_machine_state_controller_iteration().await;
@@ -347,8 +487,7 @@ async fn test_postingestion_bmc_upgrade_complete(
     update_manager: &MachineUpdateManager,
 ) -> CarbideResult<()> {
     // It should be checking
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
     let ManagedHostState::HostReprovision {
         reprovision_state, ..
     } = host.current_state()
@@ -358,18 +497,15 @@ async fn test_postingestion_bmc_upgrade_complete(
     let HostReprovisionState::CheckingFirmwareRepeatV2 { .. } = reprovision_state else {
         panic!("Not in checking");
     };
-    txn.commit().await.unwrap();
 
     // Another state machine pass
     env.run_machine_state_controller_iteration().await;
 
     // Now we should be back waiting for lockdown to resolve
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
     let ManagedHostState::HostInit { .. } = host.current_state() else {
         panic!("Not in HostInit");
     };
-    txn.commit().await.unwrap();
 
     // Step until we reach ready
     env.run_machine_state_controller_iteration().await;
@@ -377,13 +513,11 @@ async fn test_postingestion_bmc_upgrade_complete(
     // Now let update manager run again, it should not put us back to reprovisioning.
     update_manager.run_single_iteration().await?;
 
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
     assert!(host.host_reprovision_requested.is_none()); // Should be cleared or we'd right back in
     assert!(host.status.update_complete);
-    let reqs = db::host_machine_update::find_upgrade_needed(&mut txn, true, false).await?;
+    let reqs = db::host_machine_update::find_upgrade_needed(&env.pool, true, false).await?;
     assert!(reqs.is_empty());
-    txn.commit().await.unwrap();
 
     assert_eq!(
         env.test_meter
@@ -426,7 +560,7 @@ async fn test_host_fw_upgrade_enabledisable_global_enabled(
     let host_machine_id = mh.host().id;
 
     // Check that if it's globally enabled but specifically disabled, we don't request updates.
-    let mut txn = env.pool.begin().await.unwrap();
+    let mut txn = env.pool.txn_begin().await.unwrap();
     db::machine::set_firmware_autoupdate(&mut txn, &host_machine_id, Some(false)).await?;
     txn.commit().await.unwrap();
 
@@ -437,10 +571,11 @@ async fn test_host_fw_upgrade_enabledisable_global_enabled(
         env.test_meter.meter(),
         env.api.work_lock_manager_handle.clone(),
         None,
+        env.api.instrumentation.clone(),
     );
     update_manager.run_single_iteration().await?;
 
-    let mut txn = env.pool.begin().await.unwrap();
+    let mut txn = env.pool.txn_begin().await.unwrap();
     let host = mh.host().db_machine(&mut txn).await;
     assert!(host.host_reprovision_requested.is_none());
 
@@ -449,10 +584,8 @@ async fn test_host_fw_upgrade_enabledisable_global_enabled(
     txn.commit().await.unwrap();
 
     update_manager.run_single_iteration().await?;
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
     assert!(host.host_reprovision_requested.is_some());
-    txn.commit().await.unwrap();
 
     Ok(())
 }
@@ -470,11 +603,12 @@ async fn test_host_fw_upgrade_enabledisable_global_disabled(
         env.test_meter.meter(),
         env.api.work_lock_manager_handle.clone(),
         None,
+        env.api.instrumentation.clone(),
     );
     update_manager.run_single_iteration().await?;
 
     // Globally disabled, so it should not have requested an update
-    let mut txn = env.pool.begin().await.unwrap();
+    let mut txn = env.pool.txn_begin().await.unwrap();
     let host = mh.host().db_machine(&mut txn).await;
     assert!(host.host_reprovision_requested.is_none());
 
@@ -486,10 +620,8 @@ async fn test_host_fw_upgrade_enabledisable_global_disabled(
     tracing::info!("run iteration");
     update_manager.run_single_iteration().await?;
 
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
     assert!(host.host_reprovision_requested.is_some());
-    txn.commit().await.unwrap();
 
     Ok(())
 }
@@ -548,7 +680,7 @@ known_firmware = [
     // And a directory that has no metadata, just to make sure we don't panic
     let mut dir = tmpdir.path().to_path_buf();
     dir.push("bad");
-    fs::create_dir_all(dir.clone())?;
+    fs::create_dir_all(dir)?;
 
     let mut cfg = api_fixtures::get_config();
     cfg.firmware_global.firmware_directory = tmpdir.path().to_path_buf();
@@ -601,8 +733,8 @@ fn test_merge_firmware_configs_write(
 ) -> Result<(), eyre::Report> {
     let mut dir = tmpdir.path().to_path_buf();
     dir.push(name);
-    fs::create_dir_all(dir.clone())?;
-    let mut file = dir.clone();
+    fs::create_dir_all(&dir)?;
+    let mut file = dir;
     file.push("metadata.toml");
     fs::write(file, contents)?;
 
@@ -652,6 +784,7 @@ async fn test_instance_upgrading_actual(
         .single_interface_network_config(segment_id)
         .build()
         .await;
+    env.redfish_sim.set_firmware_upload_delay(Duration::ZERO);
 
     // Create and start an update manager
     let update_manager = MachineUpdateManager::new(
@@ -660,6 +793,7 @@ async fn test_instance_upgrading_actual(
         env.test_meter.meter(),
         env.api.work_lock_manager_handle.clone(),
         None,
+        env.api.instrumentation.clone(),
     );
 
     // Single iteration now starts it
@@ -670,15 +804,13 @@ async fn test_instance_upgrading_actual(
     } else {
         // A tick of the state machine, but we don't start anything yet and it's still in assigned/ready
         env.run_machine_state_controller_iteration().await;
-        let mut txn = env.pool.begin().await.unwrap();
-        let host = mh.host().db_machine(&mut txn).await;
+        let host = mh.host().db_machine(&env.pool).await;
         let ManagedHostState::Assigned { instance_state } = host.state.clone().value else {
             panic!("Unexpected state {:?}", host.state);
         };
         let InstanceState::Ready = instance_state else {
             panic!("Unexpecte instance state {:?}", host.state);
         };
-        txn.commit().await.unwrap();
 
         // Simulate a tenant OKing the request
         let request = rpc::forge::InstancePowerRequest {
@@ -707,11 +839,9 @@ async fn test_instance_upgrading_actual_part_2(
     tinstance: &TestInstance<'_, '_>,
     update_manager: &MachineUpdateManager,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut txn = env.pool.begin().await.unwrap();
     // Check that the TenantState is what we expect based on the instance/machine state.
-    let host = mh.host().db_machine(&mut txn).await;
-    let instance = tinstance.db_instance(&mut txn).await;
-    txn.commit().await.unwrap();
+    let host = mh.host().db_machine(&env.pool).await;
+    let instance = tinstance.db_instance(&env.pool).await;
 
     let device_id_maps = host.get_dpu_device_and_id_mappings().unwrap();
     assert_eq!(
@@ -746,8 +876,7 @@ async fn test_instance_upgrading_actual_part_2(
     env.run_machine_state_controller_iteration().await;
     env.run_machine_state_controller_iteration().await;
 
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
     let ManagedHostState::Assigned { instance_state } = host.state.clone().value else {
         panic!("Unexpected state {:?}", host.state);
     };
@@ -755,7 +884,7 @@ async fn test_instance_upgrading_actual_part_2(
         panic!("Unexpected instance state {:?}", host.state);
     };
 
-    let instance = tinstance.db_instance(&mut txn).await;
+    let instance = tinstance.db_instance(&env.pool).await;
     let device_id_maps = host.get_dpu_device_and_id_mappings().unwrap();
     assert_eq!(
         instance_snapshot_derive_status(
@@ -784,17 +913,14 @@ async fn test_instance_upgrading_actual_part_2(
             .merges
             .contains_key(HOST_FW_UPDATE_HEALTH_REPORT_SOURCE)
     );
-    txn.commit().await.unwrap();
 
     // Simulate agent saying it's booted so we can continue
     mh.host().forge_agent_control().await;
-    sleep(std::time::Duration::from_secs(2)).await;
 
     env.run_machine_state_controller_iteration().await;
 
     // Should check firmware next
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
 
     assert!(host.host_reprovision_requested.is_some());
     let ManagedHostState::Assigned { instance_state } = host.state.clone().value else {
@@ -808,7 +934,7 @@ async fn test_instance_upgrading_actual_part_2(
     };
     assert!(host.host_reprovision_requested.is_some());
 
-    let instance = tinstance.db_instance(&mut txn).await;
+    let instance = tinstance.db_instance(&env.pool).await;
     let device_id_maps = host.get_dpu_device_and_id_mappings().unwrap();
     assert_eq!(
         instance_snapshot_derive_status(
@@ -829,20 +955,17 @@ async fn test_instance_upgrading_actual_part_2(
         .state,
         TenantState::Updating
     );
-    txn.commit().await.unwrap();
 
     let request = Request::new(mh.id);
     env.api.reset_host_reprovisioning(request).await?;
 
     // Next one should start a UEFI upgrade
-    env.run_machine_state_controller_iteration().await;
+    env.run_machine_state_controller_iteration_no_requeue()
+        .await;
 
-    // Wait a second for the thread to run, and the next should show it complete
-    sleep(Duration::from_millis(6000)).await;
-    env.run_machine_state_controller_iteration().await;
+    run_until_firmware_upgrade_started(env, mh, FirmwareComponentType::Uefi, 0).await;
 
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
 
     assert!(host.host_reprovision_requested.is_some());
     let ManagedHostState::Assigned { instance_state } = host.state.clone().value else {
@@ -858,7 +981,7 @@ async fn test_instance_upgrading_actual_part_2(
     assert_eq!(firmware_type, FirmwareComponentType::Uefi);
 
     // Verify expected TenantState
-    let instance = tinstance.db_instance(&mut txn).await;
+    let instance = tinstance.db_instance(&env.pool).await;
     let device_id_maps = host.get_dpu_device_and_id_mappings().unwrap();
     assert_eq!(
         instance_snapshot_derive_status(
@@ -880,13 +1003,10 @@ async fn test_instance_upgrading_actual_part_2(
         TenantState::Updating
     );
 
-    txn.commit().await.unwrap();
-
     // The faked Redfish task will immediately show as completed, but we won't proceed further because "site explorer" (ie us) has not re-reported the info.
     env.run_machine_state_controller_iteration().await;
 
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
     let ManagedHostState::Assigned { instance_state } = host.state.clone().value else {
         panic!("Unexpected state {:?}", host.state);
     };
@@ -898,7 +1018,7 @@ async fn test_instance_upgrading_actual_part_2(
     };
 
     // Check that the TenantState is what we expect based on the instance/machine state.
-    let instance = tinstance.db_instance(&mut txn).await;
+    let instance = tinstance.db_instance(&env.pool).await;
     let device_id_maps = host.get_dpu_device_and_id_mappings().unwrap();
     assert_eq!(
         instance_snapshot_derive_status(
@@ -920,12 +1040,10 @@ async fn test_instance_upgrading_actual_part_2(
         TenantState::Updating
     );
 
-    txn.commit().await.unwrap();
-
     // Another state machine pass
     env.run_machine_state_controller_iteration().await;
 
-    let mut txn = env.pool.begin().await.unwrap();
+    let mut txn = env.pool.txn_begin().await.unwrap();
     let host = mh.host().db_machine(&mut txn).await;
     let ManagedHostState::Assigned { instance_state } = host.state.clone().value else {
         panic!("Unexpected state {:?}", host.state);
@@ -992,8 +1110,7 @@ async fn test_instance_upgrading_actual_part_2(
     // Another state machine pass
     env.run_machine_state_controller_iteration().await;
 
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
     let ManagedHostState::Assigned { instance_state } = host.state.clone().value else {
         panic!("Unexpected state {:?}", host.state);
     };
@@ -1005,7 +1122,7 @@ async fn test_instance_upgrading_actual_part_2(
     };
 
     // Check that the TenantState is what we expect based on the instance/machine state.
-    let instance = tinstance.db_instance(&mut txn).await;
+    let instance = tinstance.db_instance(&env.pool).await;
     let device_id_maps = host.get_dpu_device_and_id_mappings().unwrap();
     assert_eq!(
         instance_snapshot_derive_status(
@@ -1026,7 +1143,6 @@ async fn test_instance_upgrading_actual_part_2(
         .state,
         TenantState::Updating
     );
-    txn.commit().await.unwrap();
 
     // Box::pin to keep the nested future on the heap and limit the outer state machine size.
     Box::pin(test_instance_upgrading_actual_part_3(
@@ -1044,15 +1160,13 @@ async fn test_instance_upgrading_actual_part_3(
     tinstance: &TestInstance<'_, '_>,
     update_manager: &MachineUpdateManager,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Another state machine pass, we're do a 2 chained uploads
-    env.run_machine_state_controller_iteration().await;
-    // Wait a second for the thread to run, and the next should show it complete
-    sleep(Duration::from_millis(6000)).await;
-    env.run_machine_state_controller_iteration().await;
+    // Start the first of two chained BMC uploads.
+    env.run_machine_state_controller_iteration_no_requeue()
+        .await;
+    run_until_firmware_upgrade_started(env, mh, FirmwareComponentType::Bmc, 0).await;
 
     // It should have "started" a BMC upgrade now (first file out of 2)
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
 
     assert!(host.host_reprovision_requested.is_some());
     let ManagedHostState::Assigned { instance_state } = host.state.clone().value else {
@@ -1072,7 +1186,7 @@ async fn test_instance_upgrading_actual_part_3(
     assert_eq!(firmware_type, FirmwareComponentType::Bmc);
     assert_eq!(firmware_number, Some(0));
     // Check that the TenantState is what we expect based on the instance/machine state.
-    let instance = tinstance.db_instance(&mut txn).await;
+    let instance = tinstance.db_instance(&env.pool).await;
 
     let device_id_maps = host.get_dpu_device_and_id_mappings().unwrap();
     assert_eq!(
@@ -1095,13 +1209,11 @@ async fn test_instance_upgrading_actual_part_3(
         TenantState::Updating
     );
 
-    txn.commit().await.unwrap();
-
     // Another state machine pass
     // WaitingForFirmwareUpgrade -> CheckingFirmware (firmware_number: 1)
-    env.run_machine_state_controller_iteration().await;
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    env.run_machine_state_controller_iteration_no_requeue()
+        .await;
+    let host = mh.host().db_machine(&env.pool).await;
     let ManagedHostState::Assigned { instance_state } = host.state.clone().value else {
         panic!("Unexpected state {:?}", host.state);
     };
@@ -1116,17 +1228,14 @@ async fn test_instance_upgrading_actual_part_3(
     };
     assert_eq!(firmware_number, Some(1));
 
-    // Another state machine pass
     // CheckingFirmware -> WaitingForUpload (firmware_number: 1)
-    env.run_machine_state_controller_iteration().await;
-    sleep(Duration::from_millis(6000)).await;
-    // Another state machine pass
-    // WaitingForUpload -> WaitingForFirmwareUpgrade
-    env.run_machine_state_controller_iteration().await;
-    // Another state machine pass
+    env.run_machine_state_controller_iteration_no_requeue()
+        .await;
+    run_until_firmware_upgrade_started(env, mh, FirmwareComponentType::Bmc, 1).await;
     // WaitingForFirmwareUpgrade -> ResetForNewFirmware
-    env.run_machine_state_controller_iteration().await;
-    let mut txn = env.pool.begin().await.unwrap();
+    env.run_machine_state_controller_iteration_no_requeue()
+        .await;
+    let mut txn = env.pool.txn_begin().await.unwrap();
     let host = mh.host().db_machine(&mut txn).await;
     let ManagedHostState::Assigned { instance_state } = host.state.clone().value else {
         panic!("Unexpected state {:?}", host.state);
@@ -1204,8 +1313,7 @@ async fn test_instance_upgrading_actual_part_3(
     // Another state machine pass
     env.run_machine_state_controller_iteration().await;
 
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
     let ManagedHostState::Assigned { instance_state } = host.state.clone().value else {
         panic!("Unexpected state {:?}", host.state);
     };
@@ -1217,7 +1325,7 @@ async fn test_instance_upgrading_actual_part_3(
     };
 
     // Check that the TenantState is what we expect based on the instance/machine state.
-    let instance = tinstance.db_instance(&mut txn).await;
+    let instance = tinstance.db_instance(&env.pool).await;
 
     let device_id_maps = host.get_dpu_device_and_id_mappings().unwrap();
     assert_eq!(
@@ -1244,8 +1352,7 @@ async fn test_instance_upgrading_actual_part_3(
     env.run_machine_state_controller_iteration().await;
 
     // It should be checking
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
     let ManagedHostState::Assigned { instance_state } = host.state.clone().value else {
         panic!("Unexpected state {:?}", host.state);
     };
@@ -1257,7 +1364,7 @@ async fn test_instance_upgrading_actual_part_3(
     };
 
     // Check that the TenantState is what we expect based on the instance/machine state.
-    let instance = tinstance.db_instance(&mut txn).await;
+    let instance = tinstance.db_instance(&env.pool).await;
 
     let device_id_maps = host.get_dpu_device_and_id_mappings().unwrap();
     assert_eq!(
@@ -1280,13 +1387,10 @@ async fn test_instance_upgrading_actual_part_3(
         TenantState::Updating
     );
 
-    txn.commit().await.unwrap();
-
     // Another state machine pass, and we should be complete
     env.run_machine_state_controller_iteration().await;
 
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
     let ManagedHostState::Assigned { instance_state } = host.state.clone().value else {
         panic!("Unexpected state {:?}", host.state);
     };
@@ -1295,7 +1399,7 @@ async fn test_instance_upgrading_actual_part_3(
     };
 
     // Check that the TenantState is what we expect based on the instance/machine state.
-    let instance = tinstance.db_instance(&mut txn).await;
+    let instance = tinstance.db_instance(&env.pool).await;
 
     let device_id_maps = host.get_dpu_device_and_id_mappings().unwrap();
     assert_eq!(
@@ -1320,15 +1424,15 @@ async fn test_instance_upgrading_actual_part_3(
 
     update_manager.run_single_iteration().await.unwrap();
 
-    assert!(host.host_reprovision_requested.is_none()); // Should be cleared
-    let reqs = db::host_machine_update::find_upgrade_needed(&mut txn, true, false)
+    let host = mh.host().db_machine(&env.pool).await;
+    assert!(host.host_reprovision_requested.is_none());
+    let reqs = db::host_machine_update::find_upgrade_needed(&env.pool, true, false)
         .await
         .unwrap();
     assert!(reqs.is_empty());
-    let host = mh.host().db_machine(&mut txn).await;
 
     // Make sure TenantState agrees
-    let instance = tinstance.db_instance(&mut txn).await;
+    let instance = tinstance.db_instance(&env.pool).await;
 
     let device_id_maps = host.get_dpu_device_and_id_mappings().unwrap();
     assert_eq!(
@@ -1350,8 +1454,6 @@ async fn test_instance_upgrading_actual_part_3(
         .state,
         TenantState::Configuring
     );
-
-    txn.commit().await.unwrap();
 
     // Validate update_firmware_version_by_machine_id behavior
     assert_eq!(
@@ -1380,7 +1482,7 @@ async fn test_instance_upgrading_actual_part_3(
 
 #[crate::sqlx_test]
 async fn test_script_upgrade(pool: sqlx::PgPool) -> CarbideResult<()> {
-    let (_tmpdir, host_models) = script_setup();
+    let (script, host_models) = script_setup();
     let mut config = get_config();
     config.host_models = host_models;
 
@@ -1395,22 +1497,19 @@ async fn test_script_upgrade(pool: sqlx::PgPool) -> CarbideResult<()> {
         env.test_meter.meter(),
         env.api.work_lock_manager_handle.clone(),
         None,
+        env.api.instrumentation.clone(),
     );
     // Update manager should notice that the host is underversioned, setting the request to update it
     update_manager.run_single_iteration().await.unwrap();
 
     // Check that we're properly marking it as upgrade needed
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
     assert!(host.host_reprovision_requested.is_some());
-    txn.commit().await.unwrap();
 
     // Now we want a tick of the state machine
     env.run_machine_state_controller_iteration().await;
 
-    // It should have started the script
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
 
     assert!(host.host_reprovision_requested.is_some());
     let ManagedHostState::HostReprovision {
@@ -1422,12 +1521,25 @@ async fn test_script_upgrade(pool: sqlx::PgPool) -> CarbideResult<()> {
     let HostReprovisionState::WaitingForScript { .. } = reprovision_state else {
         panic!("Not in WaitingForScript");
     };
-    txn.commit().await.unwrap();
+
+    let mut script_connection = script
+        .wait_until_started()
+        .await
+        .expect("wait for firmware script to validate its BMC IP and connect");
+
+    // A fresh DoNothing proves the pending branch ran, rather than a skipped pass.
+    let mut txn = env.pool.txn_begin().await?;
+    db::machine::update_controller_state_outcome(
+        &mut txn,
+        &mh.host().id.into(),
+        PersistentStateHandlerOutcome::Transition { source_ref: None },
+    )
+    .await?;
+    txn.commit().await?;
 
     // The script shouldn't have completed yet, so the state machine running shouldn't change anything
     env.run_machine_state_controller_iteration().await;
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
 
     assert!(host.host_reprovision_requested.is_some());
     let ManagedHostState::HostReprovision {
@@ -1439,13 +1551,22 @@ async fn test_script_upgrade(pool: sqlx::PgPool) -> CarbideResult<()> {
     let HostReprovisionState::WaitingForScript { .. } = reprovision_state else {
         panic!("Not in WaitingForScript");
     };
-    txn.commit().await.unwrap();
+    assert!(matches!(
+        host.controller_state_outcome,
+        Some(PersistentStateHandlerOutcome::DoNothing { .. })
+    ));
 
-    // Wait a few seconds for the sleep, now the script should complete and we go to CheckingFirmwareRetry
-    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-    env.run_machine_state_controller_iteration().await;
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    tokio::time::timeout(Duration::from_secs(30), script_connection.write_all(b"\n"))
+        .await
+        .expect("firmware script release timed out")
+        .expect("release firmware script");
+    run_until_reprovision_state(&env, &mh, "CheckingFirmwareRepeatV2", |state| match state {
+        HostReprovisionState::WaitingForScript { .. } => false,
+        HostReprovisionState::CheckingFirmwareRepeatV2 { .. } => true,
+        _ => panic!("unexpected state while waiting for script completion: {state:?}"),
+    })
+    .await;
+    let host = mh.host().db_machine(&env.pool).await;
 
     assert!(host.host_reprovision_requested.is_some());
     let ManagedHostState::HostReprovision {
@@ -1457,7 +1578,6 @@ async fn test_script_upgrade(pool: sqlx::PgPool) -> CarbideResult<()> {
     let HostReprovisionState::CheckingFirmwareRepeatV2 { .. } = reprovision_state else {
         panic!("Not in CheckingFirmwareRepeat");
     };
-    txn.commit().await.unwrap();
 
     Ok(())
 }
@@ -1465,6 +1585,8 @@ async fn test_script_upgrade(pool: sqlx::PgPool) -> CarbideResult<()> {
 #[crate::sqlx_test]
 async fn test_script_upgrade_failure(pool: sqlx::PgPool) -> CarbideResult<()> {
     let mut config = get_config();
+    // Retry failed scripts immediately so the test reaches exhaustion without sleeping.
+    config.firmware_global.host_firmware_upgrade_retry_interval = chrono::TimeDelta::zero();
     config.host_models = HashMap::from([(
         "1".to_string(),
         Firmware {
@@ -1476,6 +1598,7 @@ async fn test_script_upgrade_failure(pool: sqlx::PgPool) -> CarbideResult<()> {
                 FirmwareComponent {
                     current_version_reported_as: Some(Regex::new("^Installed-.*__iDRAC.").unwrap()),
                     preingest_upgrade_when_below: None,
+                    version_format: None,
                     known_firmware: vec![FirmwareEntry::standard_script("1234", "/bin/false")],
                 },
             )]),
@@ -1493,22 +1616,21 @@ async fn test_script_upgrade_failure(pool: sqlx::PgPool) -> CarbideResult<()> {
         env.test_meter.meter(),
         env.api.work_lock_manager_handle.clone(),
         None,
+        env.api.instrumentation.clone(),
     );
     // Update manager should notice that the host is underversioned, setting the request to update it
     update_manager.run_single_iteration().await.unwrap();
 
     // Check that we're properly marking it as upgrade needed
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
     assert!(host.host_reprovision_requested.is_some());
-    txn.commit().await.unwrap();
 
-    // Now we want a tick of the state machine
-    env.run_machine_state_controller_iteration().await;
+    // Start the script without requeueing its completion before we inspect it.
+    env.run_machine_state_controller_iteration_no_requeue()
+        .await;
 
     // It should have started the script
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
 
     assert!(host.host_reprovision_requested.is_some());
     let ManagedHostState::HostReprovision {
@@ -1520,13 +1642,17 @@ async fn test_script_upgrade_failure(pool: sqlx::PgPool) -> CarbideResult<()> {
     let HostReprovisionState::WaitingForScript { .. } = reprovision_state else {
         panic!("Not in WaitingForScript");
     };
-    txn.commit().await.unwrap();
 
-    // Give it a bit to run, it will have exited with error code 0
-    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-    env.run_machine_state_controller_iteration().await;
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    run_until_reprovision_state(&env, &mh, "FailedFirmwareUpgrade", |state| match state {
+        HostReprovisionState::WaitingForScript { .. } => false,
+        HostReprovisionState::FailedFirmwareUpgrade { .. } => true,
+        _ => panic!(
+            "machine {} left the script phase before FailedFirmwareUpgrade: {state:?}",
+            mh.id
+        ),
+    })
+    .await;
+    let host = mh.host().db_machine(&env.pool).await;
 
     assert!(host.host_reprovision_requested.is_some());
     let ManagedHostState::HostReprovision {
@@ -1535,20 +1661,18 @@ async fn test_script_upgrade_failure(pool: sqlx::PgPool) -> CarbideResult<()> {
     else {
         panic!("Not in HostReprovision");
     };
-    let HostReprovisionState::FailedFirmwareUpgrade { .. } = reprovision_state else {
-        panic!("Not in FailedFirmwareUpgrade");
+    let HostReprovisionState::FailedFirmwareUpgrade {
+        report_time: Some(_),
+        ..
+    } = reprovision_state
+    else {
+        panic!("Expected FailedFirmwareUpgrade with a retry timestamp, got {reprovision_state:?}");
     };
-    txn.commit().await.unwrap();
 
     for retry_i in 1..=MAX_FIRMWARE_UPGRADE_RETRIES {
-        // Wait and try again, it will increment the retry_count and move to CheckingFirmware again
-        tokio::time::sleep(std::time::Duration::from_secs(
-            FirmwareGlobal::get_retry_interval().as_seconds_f64() as u64,
-        ))
-        .await;
-        env.run_machine_state_controller_iteration().await;
-        let mut txn = env.pool.begin().await.unwrap();
-        let host = mh.host().db_machine(&mut txn).await;
+        env.run_machine_state_controller_iteration_no_requeue()
+            .await;
+        let host = mh.host().db_machine(&env.pool).await;
 
         assert!(host.host_reprovision_requested.is_some());
         let ManagedHostState::HostReprovision {
@@ -1562,14 +1686,12 @@ async fn test_script_upgrade_failure(pool: sqlx::PgPool) -> CarbideResult<()> {
         let HostReprovisionState::CheckingFirmwareV2 { .. } = reprovision_state else {
             panic!("Not in CheckingFirmware");
         };
-        txn.commit().await.unwrap();
 
-        // Now we want another tick of the state machine
-        env.run_machine_state_controller_iteration().await;
+        env.run_machine_state_controller_iteration_no_requeue()
+            .await;
 
         // It should have started the script
-        let mut txn = env.pool.begin().await.unwrap();
-        let host = mh.host().db_machine(&mut txn).await;
+        let host = mh.host().db_machine(&env.pool).await;
 
         assert!(host.host_reprovision_requested.is_some());
         let ManagedHostState::HostReprovision {
@@ -1581,13 +1703,17 @@ async fn test_script_upgrade_failure(pool: sqlx::PgPool) -> CarbideResult<()> {
         let HostReprovisionState::WaitingForScript { .. } = reprovision_state else {
             panic!("Not in WaitingForScript");
         };
-        txn.commit().await.unwrap();
 
-        // Give it a bit to run, it will have exited with error code 0
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        env.run_machine_state_controller_iteration().await;
-        let mut txn = env.pool.begin().await.unwrap();
-        let host = mh.host().db_machine(&mut txn).await;
+        run_until_reprovision_state(&env, &mh, "FailedFirmwareUpgrade", |state| match state {
+            HostReprovisionState::WaitingForScript { .. } => false,
+            HostReprovisionState::FailedFirmwareUpgrade { .. } => true,
+            _ => panic!(
+                "machine {} left the script phase before FailedFirmwareUpgrade: {state:?}",
+                mh.id
+            ),
+        })
+        .await;
+        let host = mh.host().db_machine(&env.pool).await;
 
         assert!(host.host_reprovision_requested.is_some());
         let ManagedHostState::HostReprovision {
@@ -1598,21 +1724,29 @@ async fn test_script_upgrade_failure(pool: sqlx::PgPool) -> CarbideResult<()> {
             panic!("Not in HostReprovision");
         };
         assert_eq!(*retry_count, retry_i);
-        let HostReprovisionState::FailedFirmwareUpgrade { .. } = reprovision_state else {
-            panic!("Not in FailedFirmwareUpgrade");
+        let HostReprovisionState::FailedFirmwareUpgrade {
+            report_time: Some(_),
+            ..
+        } = reprovision_state
+        else {
+            panic!(
+                "Expected FailedFirmwareUpgrade with a retry timestamp, got {reprovision_state:?}"
+            );
         };
-        txn.commit().await.unwrap();
     }
 
-    // Wait and try again, it should not retry any more and stay in FailedFirmwareUpgrade
-    tokio::time::sleep(std::time::Duration::from_secs(
-        FirmwareGlobal::get_retry_interval().as_seconds_f64() as u64,
-    ))
-    .await;
+    // With no retry delay, this pass checks that the budget blocks another attempt.
     env.run_machine_state_controller_iteration().await;
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
 
+    assert!(
+        matches!(
+            &host.controller_state_outcome,
+            Some(PersistentStateHandlerOutcome::DoNothing { .. })
+        ),
+        "expected DoNothing after exhausting retries, got {:?}",
+        host.controller_state_outcome
+    );
     assert!(host.host_reprovision_requested.is_some());
     let ManagedHostState::HostReprovision {
         reprovision_state,
@@ -1625,7 +1759,6 @@ async fn test_script_upgrade_failure(pool: sqlx::PgPool) -> CarbideResult<()> {
     let HostReprovisionState::FailedFirmwareUpgrade { .. } = reprovision_state else {
         panic!("Not in FailedFirmwareUpgrade");
     };
-    txn.commit().await.unwrap();
 
     // The machine with the exhausted retry budget surfaces on the update
     // manager's gauge rather than in per-pass logs.
@@ -1646,8 +1779,11 @@ async fn test_script_upgrade_failure(pool: sqlx::PgPool) -> CarbideResult<()> {
 #[crate::sqlx_test]
 async fn test_artifact_download_failure_fails_upgrade(pool: sqlx::PgPool) -> CarbideResult<()> {
     let cache_dir = TempDir::with_prefix("test_artifact_download_failure").unwrap();
-    let missing_url = format!("file://{}", cache_dir.path().join("missing.bin").display());
+    let file_url = format!("file://{}", cache_dir.path().join("missing.bin").display());
+    let missing_url = format!("{file_url}?sig=private-file-query#private-file-fragment");
     let mut entry = FirmwareEntry::standard("99.99.99.99");
+    // Both URLs appear in the input catalog. Only the files[] URL is selected for download.
+    entry.url = Some("https://private-user:private-password@firmware.invalid/fw.bin?sig=private-query#private-fragment".into());
     entry.files = vec![FirmwareFileArtifact {
         filename: None,
         url: Some(missing_url),
@@ -1667,6 +1803,7 @@ async fn test_artifact_download_failure_fails_upgrade(pool: sqlx::PgPool) -> Car
                 FirmwareComponent {
                     current_version_reported_as: Some(Regex::new("^Installed-.*__iDRAC.").unwrap()),
                     preingest_upgrade_when_below: None,
+                    version_format: None,
                     known_firmware: vec![entry],
                 },
             )]),
@@ -1681,13 +1818,15 @@ async fn test_artifact_download_failure_fails_upgrade(pool: sqlx::PgPool) -> Car
         env.test_meter.meter(),
         env.api.work_lock_manager_handle.clone(),
         None,
+        env.api.instrumentation.clone(),
     );
+    // Capture both the catalog decision and the controller's download through failure.
+    let (guard, read_logs) = carbide_instrument::testing::capture_logs_on_current_thread();
     update_manager.run_single_iteration().await.unwrap();
-
-    // The first pass starts the download and waits for it without dropping the request.
     env.run_machine_state_controller_iteration().await;
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+
+    // The request remains on the host while the download runs.
+    let host = mh.host().db_machine(&env.pool).await;
     assert_eq!(host.current_state(), &ManagedHostState::Ready);
     assert!(host.host_reprovision_requested.is_some());
     let Some(PersistentStateHandlerOutcome::Wait { reason, .. }) = &host.controller_state_outcome
@@ -1697,8 +1836,10 @@ async fn test_artifact_download_failure_fails_upgrade(pool: sqlx::PgPool) -> Car
             host.controller_state_outcome
         );
     };
-    assert!(reason.contains("missing.bin"), "{reason}");
-    txn.commit().await.unwrap();
+    assert!(
+        reason.contains("missing.bin") && !reason.contains("private-"),
+        "{reason}"
+    );
 
     // The background download fails within milliseconds, but keep running passes until one
     // records it so a slow runner cannot fail the test; the limit keeps it from hanging.
@@ -1706,9 +1847,7 @@ async fn test_artifact_download_failure_fails_upgrade(pool: sqlx::PgPool) -> Car
     for _ in 0..50 {
         sleep(Duration::from_millis(100)).await;
         env.run_machine_state_controller_iteration().await;
-        let mut txn = env.pool.begin().await.unwrap();
-        let host = mh.host().db_machine(&mut txn).await;
-        txn.commit().await.unwrap();
+        let host = mh.host().db_machine(&env.pool).await;
         if host.current_state() != &ManagedHostState::Ready {
             failed_host = Some(host);
             break;
@@ -1733,7 +1872,9 @@ async fn test_artifact_download_failure_fails_upgrade(pool: sqlx::PgPool) -> Car
     };
     assert_eq!(firmware_type, &FirmwareComponentType::Bmc);
     assert!(
-        reason.contains("could not be downloaded") && reason.contains("missing.bin"),
+        reason.contains("could not be downloaded")
+            && reason.contains("missing.bin")
+            && !reason.contains("private-"),
         "{reason}"
     );
     assert!(
@@ -1741,6 +1882,32 @@ async fn test_artifact_download_failure_fails_upgrade(pool: sqlx::PgPool) -> Car
             .merges
             .contains_key(HOST_FW_UPDATE_HEALTH_REPORT_SOURCE)
     );
+
+    drop(guard);
+    let logs = read_logs();
+    let install = logs
+        .iter()
+        .find(|log| log.message == "Installing firmware")
+        .expect("the first pass should report the selected firmware");
+    assert_eq!(
+        install.field("machine_id"),
+        Some(mh.id.to_string().as_str())
+    );
+    assert_eq!(install.field("final_version"), Some("99.99.99.99"));
+    assert_eq!(install.field("firmware_number"), Some("0"));
+    assert_eq!(install.field("firmware_type"), Some("BMC"));
+    let address = host.status.bmc_info.ip_addr().unwrap().to_string();
+    assert_eq!(install.field("bmc_ip_address"), Some(address.as_str()));
+    // The absence check below must cover both the catalog and the worker that fetched the file.
+    assert!(logs.iter().any(|log| log.message == "Firmware config now"));
+    let completed = logs
+        .iter()
+        .find(|log| log.metadata_name == "firmware_download_finished")
+        .expect("the failed download should emit its completion event");
+    assert_eq!(completed.field("url"), Some(file_url.as_str()));
+    for log in &logs {
+        assert!(!format!("{log:?}").contains("private-"), "{log:?}");
+    }
 
     Ok(())
 }
@@ -1770,12 +1937,13 @@ async fn test_explicit_update(pool: sqlx::PgPool) -> CarbideResult<()> {
         env.test_meter.meter(),
         env.api.work_lock_manager_handle.clone(),
         None,
+        env.api.instrumentation.clone(),
     );
 
     // A tick of the state machine, but we don't start anything yet and it's still in ready
     update_manager.run_single_iteration().await.unwrap();
     env.run_machine_state_controller_iteration().await;
-    let mut txn = env.pool.begin().await.unwrap();
+    let mut txn = env.pool.txn_begin().await.unwrap();
     let host = mh.host().db_machine(&mut txn).await;
     let ManagedHostState::Ready = host.state.clone().value else {
         panic!("Unexpected state {:?}", host.state);
@@ -1798,7 +1966,7 @@ async fn test_explicit_update(pool: sqlx::PgPool) -> CarbideResult<()> {
     // Still doesn't start
     update_manager.run_single_iteration().await.unwrap();
     env.run_machine_state_controller_iteration().await;
-    let mut txn = env.pool.begin().await.unwrap();
+    let mut txn = env.pool.txn_begin().await.unwrap();
     let host = mh.host().db_machine(&mut txn).await;
     let ManagedHostState::Ready = host.state.clone().value else {
         panic!("Unexpected state {:?}", host.state);
@@ -1821,7 +1989,7 @@ async fn test_explicit_update(pool: sqlx::PgPool) -> CarbideResult<()> {
     // Still doesn't start
     update_manager.run_single_iteration().await.unwrap();
     env.run_machine_state_controller_iteration().await;
-    let mut txn = env.pool.begin().await.unwrap();
+    let mut txn = env.pool.txn_begin().await.unwrap();
     let host = mh.host().db_machine(&mut txn).await;
     let ManagedHostState::Ready = host.state.clone().value else {
         panic!("Unexpected state {:?}", host.state);
@@ -1844,8 +2012,7 @@ async fn test_explicit_update(pool: sqlx::PgPool) -> CarbideResult<()> {
     // Now it should start
     update_manager.run_single_iteration().await.unwrap();
     env.run_machine_state_controller_iteration().await;
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
     let ManagedHostState::HostReprovision { .. } = host.state.clone().value else {
         panic!("Unexpected state {:?}", host.state);
     };
@@ -1872,6 +2039,7 @@ async fn test_manual_firmware_upgrade_workflow(pool: sqlx::PgPool) -> CarbideRes
         ),
     )
     .await;
+    env.redfish_sim.set_firmware_upload_delay(Duration::ZERO);
 
     // Create and start an update manager
     let update_manager = MachineUpdateManager::new(
@@ -1880,21 +2048,19 @@ async fn test_manual_firmware_upgrade_workflow(pool: sqlx::PgPool) -> CarbideRes
         env.test_meter.meter(),
         env.api.work_lock_manager_handle.clone(),
         None,
+        env.api.instrumentation.clone(),
     );
     update_manager.run_single_iteration().await?;
 
     // verify reprovision was requested
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
     assert!(host.host_reprovision_requested.is_some());
-    txn.commit().await.unwrap();
 
     // state machine iteration
     // Ready -> WaitingForManualUpgrade
     env.run_machine_state_controller_iteration().await;
 
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
     assert!(
         matches!(
             host.current_state(),
@@ -1913,7 +2079,7 @@ async fn test_manual_firmware_upgrade_workflow(pool: sqlx::PgPool) -> CarbideRes
     env.run_machine_state_controller_iteration().await;
     env.run_machine_state_controller_iteration().await;
 
-    let mut txn = env.pool.begin().await.unwrap();
+    let mut txn = env.pool.txn_begin().await.unwrap();
     let host = mh.host().db_machine(&mut txn).await;
     assert!(
         matches!(
@@ -1932,10 +2098,10 @@ async fn test_manual_firmware_upgrade_workflow(pool: sqlx::PgPool) -> CarbideRes
 
     // state machine iteration
     // WaitingForManualUpgrade -> CheckingFirmwareRepeat
-    env.run_machine_state_controller_iteration().await;
+    env.run_machine_state_controller_iteration_no_requeue()
+        .await;
 
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
 
     assert!(host.manual_firmware_upgrade_completed.is_some());
 
@@ -1951,21 +2117,20 @@ async fn test_manual_firmware_upgrade_workflow(pool: sqlx::PgPool) -> CarbideRes
     );
 
     // CheckingFirmwareRepeat -> WaitingForUpload
-    env.run_machine_state_controller_iteration().await;
+    env.run_machine_state_controller_iteration_no_requeue()
+        .await;
 
-    // Wait a bit for upload to complete
-    sleep(Duration::from_millis(6000)).await;
-
-    // WaitingForUpload -> WaitingForFirmwareUpgrade
-    env.run_machine_state_controller_iteration().await;
+    run_until_firmware_upgrade_started(&env, &mh, FirmwareComponentType::Uefi, 0).await;
 
     // WaitingForFirmwareUpgrade -> ResetForNewFirmware
-    env.run_machine_state_controller_iteration().await;
+    env.run_machine_state_controller_iteration_no_requeue()
+        .await;
 
     // ResetForNewFirmware -> NewFirmwareReportedWait
     env.run_machine_state_controller_iteration().await;
 
     // "Site explorer" pass
+    let mut txn = env.pool.txn_begin().await.unwrap();
     let endpoints = db::explored_endpoints::find_by_ips(
         txn.as_mut(),
         vec![host.status.bmc_info.ip_addr().unwrap()],
@@ -2022,10 +2187,105 @@ async fn test_manual_firmware_upgrade_workflow(pool: sqlx::PgPool) -> CarbideRes
     env.run_machine_state_controller_iteration().await;
 
     // assert manual_firmware_upgrade_completed is cleared
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
 
     assert!(host.manual_firmware_upgrade_completed.is_none());
+    assert_eq!(host.current_state(), &ManagedHostState::Ready);
+
+    Ok(())
+}
+
+/// A drive component is upgraded only through Scout. Without a script URL or a
+/// packaged script it stops with an error and never falls back to the Redfish
+/// upload the same entry would take as another component.
+#[crate::sqlx_test]
+async fn test_drive_without_scout_script_errors_instead_of_redfish_upload(
+    pool: sqlx::PgPool,
+) -> CarbideResult<()> {
+    let model = model::firmware::DriveModel::new("KCD8DPUG15T3").unwrap();
+    let drive = FirmwareComponentType::Drive { model };
+    let mut config = get_config();
+    config.host_models = HashMap::from([(
+        "1".to_string(),
+        Firmware {
+            vendor: bmc_vendor::BMCVendor::Dell,
+            model: "PowerEdge R750".to_string(),
+            explicit_start_needed: false,
+            components: HashMap::from([(
+                drive,
+                FirmwareComponent {
+                    current_version_reported_as: Some(Regex::new("^Drive_KCD8DPUG15T3_").unwrap()),
+                    preingest_upgrade_when_below: None,
+                    version_format: None,
+                    known_firmware: vec![FirmwareEntry::standard("1XET7107")],
+                },
+            )]),
+            ordering: vec![drive],
+        },
+    )]);
+    let env = create_test_env_with_overrides(pool, TestEnvOverrides::with_config(config)).await;
+    let mh = common::api_fixtures::create_managed_host(&env).await;
+
+    let mut txn = env.pool.txn_begin().await.unwrap();
+    let host = mh.host().db_machine(&mut txn).await;
+    let address = host.status.bmc_info.ip_addr().unwrap();
+    let mut endpoint = db::explored_endpoints::find_by_ips(txn.as_mut(), vec![address])
+        .await
+        .unwrap()
+        .remove(0);
+    endpoint.report.service[0]
+        .inventories
+        .push(model::site_explorer::Inventory {
+            id: "Drive_KCD8DPUG15T3_drive_bay_0".to_string(),
+            version: Some("1XET7106".to_string()),
+            ..Default::default()
+        });
+    assert_eq!(
+        db::explored_endpoints::try_update(
+            address,
+            endpoint.report_version,
+            &endpoint.report,
+            false,
+            &mut txn,
+        )
+        .await
+        .unwrap(),
+        db::ConditionalWrite::Applied(())
+    );
+    let checking = HostReprovisionState::CheckingFirmwareV2 {
+        firmware_type: None,
+        firmware_number: None,
+    };
+    let state = ManagedHostState::HostReprovision {
+        reprovision_state: checking.clone(),
+        retry_count: 0,
+    };
+    db::machine::advance(&host, &mut txn, &state, None)
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+
+    env.run_machine_state_controller_iteration().await;
+
+    let host = mh.host().db_machine(&env.pool).await;
+    let ManagedHostState::HostReprovision {
+        reprovision_state, ..
+    } = host.current_state()
+    else {
+        panic!("Not in HostReprovision: {:?}", host.current_state());
+    };
+    assert_eq!(reprovision_state, &checking);
+    let Some(PersistentStateHandlerOutcome::Error { err, .. }) = &host.controller_state_outcome
+    else {
+        panic!(
+            "expected an Error outcome, got {:?}",
+            host.controller_state_outcome
+        );
+    };
+    assert!(
+        err.contains("no scout firmware script for drive model KCD8DPUG15T3"),
+        "{err}"
+    );
 
     Ok(())
 }
@@ -2038,7 +2298,7 @@ async fn put_in_waiting_for_scout_upgrade(
     power_drains_needed: Option<u32>,
     result: Option<model::machine::ScoutUpgradeResult>,
 ) {
-    let mut txn = env.pool.begin().await.unwrap();
+    let mut txn = env.pool.txn_begin().await.unwrap();
     let machine = host.db_machine(&mut txn).await;
     let state = ManagedHostState::HostReprovision {
         reprovision_state: HostReprovisionState::WaitingForScoutUpgrade {
@@ -2048,8 +2308,10 @@ async fn put_in_waiting_for_scout_upgrade(
             power_drains_needed,
             started_at: chrono::Utc::now(),
             deadline,
-            task_json: String::new(),
-            result,
+            delivered_at: Some(chrono::Utc::now()),
+            task_json:
+                r#"{"script":{"url":"https://images.example/private-script?signature=scout-test-only"}}"#.into(),
+            result: result.map(Box::new),
         },
         retry_count: 0,
     };
@@ -2065,7 +2327,7 @@ async fn put_in_new_firmware_reported_wait(
     previous_reset_time: i64,
     reset_retry_count: u32,
 ) {
-    let mut txn = env.pool.begin().await.unwrap();
+    let mut txn = env.pool.txn_begin().await.unwrap();
     let machine = mh.host().db_machine(&mut txn).await;
     let state = ManagedHostState::HostReprovision {
         reprovision_state: HostReprovisionState::NewFirmwareReportedWait {
@@ -2093,8 +2355,7 @@ async fn test_new_firmware_reported_wait_retries_reset_after_timeout(
 
     env.run_machine_state_controller_iteration().await;
 
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
     let ManagedHostState::HostReprovision {
         reprovision_state, ..
     } = host.current_state()
@@ -2128,8 +2389,7 @@ async fn test_new_firmware_reported_wait_fails_after_reset_retry_limit(
 
     env.run_machine_state_controller_iteration().await;
 
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
     let ManagedHostState::HostReprovision {
         reprovision_state, ..
     } = host.current_state()
@@ -2170,15 +2430,15 @@ async fn test_waiting_for_scout_upgrade_success_transitions_to_reset_for_new_fir
             exit_code: 0,
             stdout: "ok".to_string(),
             stderr: String::new(),
-            error: String::new(),
+            // A staging cleanup diagnostic still describes a successful script.
+            error: "could not remove staged inputs".into(),
         }),
     )
     .await;
 
     env.run_machine_state_controller_iteration().await;
 
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
     let ManagedHostState::HostReprovision {
         reprovision_state, ..
     } = host.current_state()
@@ -2221,8 +2481,7 @@ async fn test_waiting_for_scout_upgrade_failure_uses_error_as_reason(
 
     env.run_machine_state_controller_iteration().await;
 
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
     let ManagedHostState::HostReprovision {
         reprovision_state, ..
     } = host.current_state()
@@ -2261,8 +2520,7 @@ async fn test_waiting_for_scout_upgrade_failure_without_error_uses_exit_code(
 
     env.run_machine_state_controller_iteration().await;
 
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
     let ManagedHostState::HostReprovision {
         reprovision_state, ..
     } = host.current_state()
@@ -2298,8 +2556,7 @@ async fn test_waiting_for_scout_upgrade_past_deadline_times_out(
 
     env.run_machine_state_controller_iteration().await;
 
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
     let ManagedHostState::HostReprovision {
         reprovision_state, ..
     } = host.current_state()
@@ -2312,7 +2569,7 @@ async fn test_waiting_for_scout_upgrade_past_deadline_times_out(
     assert!(
         reason
             .as_deref()
-            .is_some_and(|r| r.starts_with("scout firmware upgrade timed out")),
+            .is_some_and(|r| r.starts_with("scout firmware upgrade completion report missing")),
         "unexpected reason: {reason:?}",
     );
 
@@ -2335,23 +2592,56 @@ async fn test_waiting_for_scout_upgrade_before_deadline_waits(
     )
     .await;
 
+    // An unchanged pending state also survives a failed or skipped iteration.
+    let mut txn = env.pool.txn_begin().await?;
+    db::machine::update_controller_state_outcome(
+        &mut txn,
+        &mh.host().id.into(),
+        PersistentStateHandlerOutcome::Transition { source_ref: None },
+    )
+    .await?;
+    txn.commit().await?;
+
+    // Capture the same state field operators see on the machine handler's span.
+    let log = tempfile::NamedTempFile::new().unwrap();
+    carbide_instrument::testing::keep_callsites_enabled();
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter("carbide_machine_controller::handler=info")
+        .with_ansi(false)
+        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::NEW)
+        .with_writer(log.reopen().unwrap())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
     env.run_machine_state_controller_iteration().await;
 
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = mh.host().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
     let ManagedHostState::HostReprovision {
         reprovision_state, ..
     } = host.current_state()
     else {
         panic!("Not in HostReprovision");
     };
-    assert!(
-        matches!(
-            reprovision_state,
-            HostReprovisionState::WaitingForScoutUpgrade { result: None, .. }
-        ),
-        "expected to remain in WaitingForScoutUpgrade, got {reprovision_state:?}",
-    );
+    let HostReprovisionState::WaitingForScoutUpgrade {
+        task_json,
+        result: None,
+        ..
+    } = reprovision_state
+    else {
+        panic!("expected Scout task to remain pending, got {reprovision_state:?}");
+    };
+    assert!(matches!(
+        host.controller_state_outcome,
+        Some(PersistentStateHandlerOutcome::DoNothing { .. })
+    ));
+    assert!(task_json.contains("private-script?signature=scout-test-only"));
 
+    let spans = fs::read_to_string(log.path()).unwrap();
+    let waiting = spans
+        .lines()
+        .find(|line| line.contains("handle_object_state") && line.contains("scout-upgrade-task-id"))
+        .expect("machine handler span with the queued Scout task ID");
+    assert!(waiting.contains("WaitingForScoutUpgrade"));
+    assert!(!waiting.contains("private-script"));
+    assert!(!waiting.contains("scout-test-only"));
     Ok(())
 }

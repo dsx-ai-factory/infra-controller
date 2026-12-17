@@ -37,7 +37,7 @@ type APIPowerActionOperation string
 // APIPowerTaskOperation names the power operation requested through Flow.
 type APIPowerTaskOperation string
 
-// APIPowerTaskRelevance explains why a task appears for the requested tray.
+// APIPowerTaskRelevance explains a member's relationship to a task; root rack tasks use `Unknown`.
 type APIPowerTaskRelevance string
 
 // APITaskType categorizes an active conflict or earlier waiting task, including non-power work.
@@ -91,6 +91,7 @@ var powerActionStatusNames = map[corev1.ComponentPowerActionStatus]APIPowerActio
 }
 
 var powerActionOperationNames = map[corev1.ComponentPowerActionOperation]APIPowerActionOperation{
+	corev1.ComponentPowerActionOperation_COMPONENT_POWER_ACTION_OPERATION_AC_POWERCYCLE: "AcPowercycle",
 	corev1.ComponentPowerActionOperation_COMPONENT_POWER_ACTION_OPERATION_POWER_ON:      "PowerOn",
 	corev1.ComponentPowerActionOperation_COMPONENT_POWER_ACTION_OPERATION_POWER_OFF:     "PowerOff",
 	corev1.ComponentPowerActionOperation_COMPONENT_POWER_ACTION_OPERATION_RESET:         "Reset",
@@ -114,6 +115,7 @@ var powerTaskOperationNames = map[flowv1.PowerControlOperation]APIPowerTaskOpera
 }
 
 var taskTypeNames = map[flowv1.TaskKind]APITaskType{
+	flowv1.TaskKind_TASK_KIND_COMPONENT_RESET:    "ComponentReset",
 	flowv1.TaskKind_TASK_KIND_POWER_CONTROL:      "PowerControl",
 	flowv1.TaskKind_TASK_KIND_FIRMWARE_CONTROL:   "FirmwareControl",
 	flowv1.TaskKind_TASK_KIND_BRING_UP:           "BringUp",
@@ -207,8 +209,9 @@ type APIPowerTask struct {
 	Operation APIPowerTaskOperation `json:"operation"`
 	// OverrideReadinessCheck is true when the task bypasses the component readiness gate.
 	OverrideReadinessCheck bool `json:"overrideReadinessCheck"`
-	// Targets is the complete recorded selection grouped by component type, or nil when TargetsError is set.
-	Targets []APIPowerTaskTargetGroup `json:"targets"`
+	// Targets is the complete recorded selection grouped by component type, with IDs
+	// in recorded selection order, or nil when TargetsError is set.
+	Targets []APITaskTargetGroup `json:"targets"`
 	// TargetsError explains why RackID and Targets couldn't be read, or is nil on success.
 	TargetsError *APIPowerReadError `json:"targetsError"`
 	// Status is the public task status; Flow `Waiting` and admitted `Pending` tasks both report `Pending`.
@@ -220,20 +223,12 @@ type APIPowerTask struct {
 	// Started is the recorded execution start, or nil until recorded.
 	Started *time.Time `json:"started"`
 	// Relevance is `Selected` when the tray is a recorded target, or `RackAffected` when the task
-	// selects a shelf in the tray's current rack.
+	// selects a shelf in the tray's current rack. Root rack tasks and unrecognized service values use `Unknown`;
+	// member references supply each tray's relevance to a root task.
 	Relevance APIPowerTaskRelevance `json:"relevance"`
 	// WaitingContext describes other work in the rack for a Flow `Waiting` task, and is nil for every other
 	// task. When an older service doesn't supply it, both lists are empty and Error is `Unsupported`.
 	WaitingContext *APIPowerTaskWaitingContext `json:"waitingContext"`
-}
-
-// APIPowerTaskTargetGroup preserves the recorded selection's type and order,
-// using external IDs read from retained inventory, including soft-deleted rows.
-type APIPowerTaskTargetGroup struct {
-	// Type is the recorded component type.
-	Type string `json:"type"`
-	// ComponentIDs lists external inventory component IDs in recorded selection order.
-	ComponentIDs []string `json:"componentIds"`
 }
 
 // APIPowerTaskWaitingContext supplies scheduling context, without promising a blocker or queue position.
@@ -298,7 +293,7 @@ func (d *APIPowerObservation) FromProto(p *flowv1.PowerActualDetails) {
 		if state == "" {
 			return
 		}
-		d.State, d.Observed, d.Error = &state, powerStateTimestamp(value.ObservedAt), nil
+		d.State, d.Observed, d.Error = &state, detailsTimestamp(value.ObservedAt), nil
 	case *corev1.ComponentPowerObservation_Error:
 		d.Error.FromCoreProto(observation.Error.GetCode())
 	default:
@@ -372,7 +367,7 @@ func (d *APIPowerOperations) actionsFromProto(p *flowv1.PowerActionDetails) {
 	d.ActionsError = nil
 	for _, action := range value.Actions {
 		entry := APIPowerAction{
-			Requested: powerStateTimestamp(action.GetRequestedAt()),
+			Requested: detailsTimestamp(action.GetRequestedAt()),
 			Initiator: action.Initiator,
 			Graceful:  action.Graceful,
 			ChassisID: action.ChassisId,
@@ -407,9 +402,9 @@ func (d *APIPowerTask) FromProto(p *flowv1.PowerTaskDetails) {
 	*d = APIPowerTask{
 		ID:           p.GetId().GetId(),
 		Status:       enumOr(ProtoToAPITaskStatusName, p.GetStatus(), "Unknown"),
-		Created:      powerStateTimestamp(p.GetCreatedAt()),
-		Updated:      powerStateTimestamp(p.GetUpdatedAt()),
-		Started:      powerStateTimestamp(p.GetStartedAt()),
+		Created:      detailsTimestamp(p.GetCreatedAt()),
+		Updated:      detailsTimestamp(p.GetUpdatedAt()),
+		Started:      detailsTimestamp(p.GetStartedAt()),
 		TargetsError: cutil.GetPtr[APIPowerReadError]("Unsupported"),
 	}
 	operation := p.GetOperation().GetPowerControl()
@@ -436,36 +431,11 @@ func (d *APIPowerTask) FromProto(p *flowv1.PowerTaskDetails) {
 		return
 	}
 
-	// Publish identities only after the complete recorded selection matches.
-	// Otherwise a malformed success could make a task appear to target fewer trays.
-	targets := []APIPowerTaskTargetGroup{}
-	nextTarget := 0
-	for _, group := range p.GetTargets().GetGroups() {
-		if len(group.GetComponentIds()) == 0 {
-			continue
-		}
-		componentType, known := ProtoToAPIRackComponentTypeName[group.GetType()]
-		if !known || group.GetType() == flowv1.ComponentType_COMPONENT_TYPE_UNKNOWN {
-			return
-		}
-		entry := APIPowerTaskTargetGroup{Type: componentType, ComponentIDs: []string{}}
-		for range group.GetComponentIds() {
-			if nextTarget >= len(external.Targets) {
-				return
-			}
-			target := external.Targets[nextTarget]
-			if target.GetType() != group.GetType() || target.GetId() == "" {
-				return
-			}
-			entry.ComponentIDs = append(entry.ComponentIDs, target.GetId())
-			nextTarget++
-		}
-		targets = append(targets, entry)
-	}
-	if nextTarget != len(external.Targets) {
+	groups, complete := taskTargetGroupsFromProto(p.GetTargets(), external.Targets)
+	if !complete {
 		return
 	}
-	d.RackID, d.Targets, d.TargetsError = &external.RackId, targets, nil
+	d.RackID, d.Targets, d.TargetsError = &external.RackId, groups, nil
 }
 
 // FromProto clears stale context. Nil input means the service didn't supply
@@ -567,8 +537,8 @@ func (s *APIPowerSource) FromProto(source *corev1.ComponentPowerSource) {
 	*s = powerSourceNames[*source]
 }
 
-// powerStateTimestamp preserves missing or invalid values as nil.
-func powerStateTimestamp(timestamp *timestamppb.Timestamp) *time.Time {
+// detailsTimestamp returns nil for missing or invalid timestamps.
+func detailsTimestamp(timestamp *timestamppb.Timestamp) *time.Time {
 	if timestamp == nil || timestamp.CheckValid() != nil {
 		return nil
 	}

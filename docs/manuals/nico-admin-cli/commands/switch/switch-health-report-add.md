@@ -12,8 +12,7 @@ for a switch
 ```text
 nico-admin-cli switch health-report add [--health-report]
 [--template] [--message] [--replace]
-[--print-only] [--extended] [--sort-by]
-[-h|--help] <SWITCH_ID>
+[--print-only] [-h|--help] <SWITCH_ID>
 ```
 
 ## DESCRIPTION
@@ -68,27 +67,9 @@ Replace all other health reports with this source
 
 Print the template that is going to be send to carbide
 
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
-
 `-h, --help`
 
-Print help (see a summary with -h)
+Print help (see a summary with '-h')
 
 `<SWITCH_ID>`
 

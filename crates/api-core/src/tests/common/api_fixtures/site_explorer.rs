@@ -26,7 +26,8 @@ use carbide_uuid::rack::{RackId, RackProfileId};
 use carbide_uuid::switch::SwitchId;
 use db::machine_interface::find_by_mac_address;
 use db::{
-    DatabaseError, expected_machine as db_expected_machine, rack as db_rack, switch as db_switch,
+    DatabaseError, TransactionVending as _, expected_machine as db_expected_machine,
+    rack as db_rack, switch as db_switch,
 };
 use futures_util::FutureExt;
 use health_report::HealthReport;
@@ -73,7 +74,7 @@ async fn ensure_admin_interface_primary(
     env: &TestEnv,
     mac: mac_address::MacAddress,
 ) -> eyre::Result<()> {
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     let interfaces = db::machine_interface::find_by_mac_address(txn.as_mut(), mac).await?;
     if let Some(interface) = interfaces.first()
         && !interface.primary_interface
@@ -88,9 +89,8 @@ async fn current_host_state_and_cleanup_needed(
     env: &TestEnv,
     host_machine_id: HostMachineId,
 ) -> (ManagedHostState, bool) {
-    let mut txn = env.db_txn().await;
     let machine = db::machine::find_one(
-        txn.as_mut(),
+        &env.pool,
         &host_machine_id,
         model::machine::machine_search_config::MachineSearchConfig::default(),
     )
@@ -201,6 +201,7 @@ async fn complete_initial_discovery_cleanup_if_needed(
 /// MockExploredHost presents a fluent interface for declaring a mock host and running it through
 /// the site-explorer ingestion lifecycle. Its methods are intended to be chained together to
 /// script together a sequence of expected events to ingest a mock host.
+/// Ownership stays boxed across steps so their futures move one pointer instead of the full fixture.
 pub(in crate::tests) struct MockExploredHost<'a> {
     pub(in crate::tests) test_env: &'a TestEnv,
     pub(in crate::tests) managed_host: ManagedHostConfig,
@@ -220,8 +221,11 @@ impl MockExploredHost<'_> {
 }
 
 impl<'a> MockExploredHost<'a> {
-    pub(in crate::tests) fn new(test_env: &'a TestEnv, managed_host: ManagedHostConfig) -> Self {
-        Self {
+    pub(in crate::tests) fn new(
+        test_env: &'a TestEnv,
+        managed_host: ManagedHostConfig,
+    ) -> Box<Self> {
+        Box::new(Self {
             test_env,
             managed_host,
             host_bmc_ip: None,
@@ -229,7 +233,7 @@ impl<'a> MockExploredHost<'a> {
             host_dhcp_response: None,
             machine_discovery_response: None,
             dpu_machine_ids: HashMap::new(),
-        }
+        })
     }
 
     /// Simulate the host's BMC interface getting DHCP.
@@ -238,9 +242,9 @@ impl<'a> MockExploredHost<'a> {
     pub(in crate::tests) async fn discover_dhcp_host_bmc<
         F: FnOnce(tonic::Result<tonic::Response<forge::DhcpRecord>>, &mut Self) -> eyre::Result<()>,
     >(
-        self,
+        self: Box<Self>,
         f: F,
-    ) -> eyre::Result<Self> {
+    ) -> eyre::Result<Box<Self>> {
         self.discover_dhcp_host_bmc_from_relay(FIXTURE_UNDERLAY_NETWORK_SEGMENT_GATEWAY.ip(), f)
             .await
     }
@@ -251,10 +255,10 @@ impl<'a> MockExploredHost<'a> {
     pub(in crate::tests) async fn discover_dhcp_host_bmc_from_relay<
         F: FnOnce(tonic::Result<tonic::Response<forge::DhcpRecord>>, &mut Self) -> eyre::Result<()>,
     >(
-        mut self,
+        mut self: Box<Self>,
         relay_address: IpAddr,
         f: F,
-    ) -> eyre::Result<Self> {
+    ) -> eyre::Result<Box<Self>> {
         let result = self
             .test_env
             .api
@@ -280,10 +284,10 @@ impl<'a> MockExploredHost<'a> {
     pub(in crate::tests) async fn discover_dhcp_dpu_bmc<
         F: FnOnce(tonic::Result<tonic::Response<forge::DhcpRecord>>, &mut Self) -> eyre::Result<()>,
     >(
-        mut self,
+        mut self: Box<Self>,
         dpu_index: u8,
         f: F,
-    ) -> eyre::Result<Self> {
+    ) -> eyre::Result<Box<Self>> {
         let result = self
             .test_env
             .api
@@ -309,7 +313,9 @@ impl<'a> MockExploredHost<'a> {
     // Create EndpointExplorationReports for the host and DPUs, and seed them into the
     // MockEndpointExplorer in this test env. If any of the host BMC or DPU BMC's have not run DHCP
     // yet, they will be skipped (as we won't yet know their IP.)
-    pub(in crate::tests) fn insert_site_exploration_results(mut self) -> eyre::Result<Self> {
+    pub(in crate::tests) fn insert_site_exploration_results(
+        mut self: Box<Self>,
+    ) -> eyre::Result<Box<Self>> {
         let dpu_bmc_ips = self
             .dpu_bmc_ips
             .iter()
@@ -333,9 +339,9 @@ impl<'a> MockExploredHost<'a> {
     pub(in crate::tests) async fn discover_dhcp_host_primary_iface<
         F: FnOnce(tonic::Result<tonic::Response<forge::DhcpRecord>>, &mut Self) -> eyre::Result<()>,
     >(
-        mut self,
+        mut self: Box<Self>,
         f: F,
-    ) -> eyre::Result<Self> {
+    ) -> eyre::Result<Box<Self>> {
         let result = if self.managed_host.admin_dhcp_fallback && !self.managed_host.dpus.is_empty()
         {
             let mac = self.managed_host.dhcp_mac_address();
@@ -403,9 +409,11 @@ impl<'a> MockExploredHost<'a> {
         Ok(self)
     }
 
-    pub(in crate::tests) async fn discover_dhcp_dpu_primary_iface(self, dpu_index: u8) -> Self {
-        let _ = self
-            .test_env
+    pub(in crate::tests) async fn discover_dhcp_dpu_primary_iface(
+        self: Box<Self>,
+        dpu_index: u8,
+    ) -> Box<Self> {
+        self.test_env
             .api
             .discover_dhcp(
                 DhcpDiscovery::builder(
@@ -415,7 +423,8 @@ impl<'a> MockExploredHost<'a> {
                 .vendor_string("SomeVendor")
                 .tonic_request(),
             )
-            .await;
+            .await
+            .ok();
 
         self
     }
@@ -424,11 +433,11 @@ impl<'a> MockExploredHost<'a> {
     pub(in crate::tests) async fn discover_dhcp_host_secondary_iface<
         F: FnOnce(tonic::Result<tonic::Response<forge::DhcpRecord>>, &mut Self) -> eyre::Result<()>,
     >(
-        mut self,
+        mut self: Box<Self>,
         iface_index: u8,
         relay_address: String,
         f: F,
-    ) -> eyre::Result<Self> {
+    ) -> eyre::Result<Box<Self>> {
         let mac_address = self.managed_host.non_dpu_macs[iface_index as usize].to_string();
         let result = self
             .test_env
@@ -455,9 +464,9 @@ impl<'a> MockExploredHost<'a> {
             &mut Self,
         ) -> eyre::Result<()>,
     >(
-        mut self,
+        mut self: Box<Self>,
         f: F,
-    ) -> eyre::Result<Self> {
+    ) -> eyre::Result<Box<Self>> {
         // Run scout discovery from the host
 
         let mut discovery_info =
@@ -497,24 +506,26 @@ impl<'a> MockExploredHost<'a> {
     }
 
     /// Runs one iteration of site explorer in the test env.
-    pub(in crate::tests) async fn run_site_explorer_iteration(self) -> Self {
+    pub(in crate::tests) async fn run_site_explorer_iteration(self: Box<Self>) -> Box<Self> {
         self.test_env.run_site_explorer_iteration().await;
         self
     }
 
     /// Runs dpu_state_controller with DPF.
-    pub(in crate::tests) async fn dpu_state_controller_iterations_with_dpf(self) -> Self {
+    pub(in crate::tests) async fn dpu_state_controller_iterations_with_dpf(
+        self: Box<Self>,
+    ) -> Box<Self> {
         if self.managed_host.dpus.is_empty() {
             return self;
         }
 
-        let mut txn = self.test_env.pool.begin().await.unwrap();
-
         let dpu_machine_id = self.dpu_machine_ids[&0];
         let host_machine_id =
-            db::machine::lookup_host_machine_ids_by_dpu_ids(txn.as_mut(), &[dpu_machine_id])
+            db::machine::DpuHostAssociations::load(&self.test_env.pool, &[dpu_machine_id])
                 .await
-                .unwrap()[&dpu_machine_id];
+                .unwrap()
+                .host_machine_id(&dpu_machine_id)
+                .unwrap();
 
         // Scout discovery below needs this intermediate state. Requeued
         // transitions can otherwise advance to network configuration first.
@@ -545,15 +556,14 @@ impl<'a> MockExploredHost<'a> {
 
         //run scout discovery for dpu(s)
         for dpu in self.managed_host.dpus.clone() {
-            let machine_interfaces = find_by_mac_address(txn.as_mut(), dpu.oob_mac_address)
+            let machine_interfaces = find_by_mac_address(&self.test_env.pool, dpu.oob_mac_address)
                 .await
                 .unwrap();
             let primary_interface = machine_interfaces
                 .iter()
                 .find(|interface| interface.primary_interface)
                 .unwrap();
-            let _ = self
-                .test_env
+            self.test_env
                 .api
                 .discover_machine(tonic::Request::new(rpc::MachineDiscoveryInfo {
                     machine_interface_id: Some(primary_interface.id),
@@ -563,7 +573,8 @@ impl<'a> MockExploredHost<'a> {
                     )),
                     ..Default::default()
                 }))
-                .await;
+                .await
+                .ok();
         }
 
         for machine_id in self.dpu_machine_ids.values() {
@@ -576,8 +587,6 @@ impl<'a> MockExploredHost<'a> {
 
             discovery_completed(self.test_env, machine_id).await;
         }
-
-        txn.commit().await.unwrap();
 
         self.test_env
             .run_machine_state_controller_iteration_until_state_matches(
@@ -599,18 +608,18 @@ impl<'a> MockExploredHost<'a> {
         self
     }
     /// Runs dpu_state_controller
-    pub(in crate::tests) async fn dpu_state_controller_iterations(self) -> Self {
+    pub(in crate::tests) async fn dpu_state_controller_iterations(self: Box<Self>) -> Box<Self> {
         if self.managed_host.dpus.is_empty() {
             return self;
         }
 
-        let mut txn = self.test_env.pool.begin().await.unwrap();
-
         let dpu_machine_id = self.dpu_machine_ids[&0];
         let host_machine_id =
-            db::machine::lookup_host_machine_ids_by_dpu_ids(txn.as_mut(), &[dpu_machine_id])
+            db::machine::DpuHostAssociations::load(&self.test_env.pool, &[dpu_machine_id])
                 .await
-                .unwrap()[&dpu_machine_id];
+                .unwrap()
+                .host_machine_id(&dpu_machine_id)
+                .unwrap();
 
         for machine_id in self.dpu_machine_ids.values() {
             create_machine_inventory(self.test_env, *machine_id).await;
@@ -635,15 +644,14 @@ impl<'a> MockExploredHost<'a> {
 
         //run scout discovery for dpu(s)
         for dpu in self.managed_host.dpus.clone() {
-            let machine_interfaces = find_by_mac_address(txn.as_mut(), dpu.oob_mac_address)
+            let machine_interfaces = find_by_mac_address(&self.test_env.pool, dpu.oob_mac_address)
                 .await
                 .unwrap();
             let primary_interface = machine_interfaces
                 .iter()
                 .find(|interface| interface.primary_interface)
                 .unwrap();
-            let _ = self
-                .test_env
+            self.test_env
                 .api
                 .discover_machine(tonic::Request::new(rpc::MachineDiscoveryInfo {
                     machine_interface_id: Some(primary_interface.id),
@@ -653,7 +661,8 @@ impl<'a> MockExploredHost<'a> {
                     )),
                     ..Default::default()
                 }))
-                .await;
+                .await
+                .ok();
         }
 
         for machine_id in self.dpu_machine_ids.values() {
@@ -684,8 +693,6 @@ impl<'a> MockExploredHost<'a> {
             )
             .await;
 
-        txn.commit().await.unwrap();
-
         network_configured(
             self.test_env,
             &self.dpu_machine_ids.values().copied().collect(),
@@ -704,18 +711,20 @@ impl<'a> MockExploredHost<'a> {
         self
     }
 
-    pub(in crate::tests) async fn dpu_state_controller_iterations_to_network_install(self) -> Self {
+    pub(in crate::tests) async fn dpu_state_controller_iterations_to_network_install(
+        self: Box<Self>,
+    ) -> Box<Self> {
         if self.managed_host.dpus.is_empty() {
             return self;
         }
 
-        let mut txn = self.test_env.pool.begin().await.unwrap();
-
         let dpu_machine_id = self.dpu_machine_ids[&0];
         let host_machine_id =
-            db::machine::lookup_host_machine_ids_by_dpu_ids(txn.as_mut(), &[dpu_machine_id])
+            db::machine::DpuHostAssociations::load(&self.test_env.pool, &[dpu_machine_id])
                 .await
-                .unwrap()[&dpu_machine_id];
+                .unwrap()
+                .host_machine_id(&dpu_machine_id)
+                .unwrap();
 
         for machine_id in self.dpu_machine_ids.values() {
             create_machine_inventory(self.test_env, *machine_id).await;
@@ -740,15 +749,14 @@ impl<'a> MockExploredHost<'a> {
 
         //run scout discovery for dpu(s)
         for dpu in self.managed_host.dpus.clone() {
-            let machine_interfaces = find_by_mac_address(txn.as_mut(), dpu.oob_mac_address)
+            let machine_interfaces = find_by_mac_address(&self.test_env.pool, dpu.oob_mac_address)
                 .await
                 .unwrap();
             let primary_interface = machine_interfaces
                 .iter()
                 .find(|interface| interface.primary_interface)
                 .unwrap();
-            let _ = self
-                .test_env
+            self.test_env
                 .api
                 .discover_machine(tonic::Request::new(rpc::MachineDiscoveryInfo {
                     machine_interface_id: Some(primary_interface.id),
@@ -758,7 +766,8 @@ impl<'a> MockExploredHost<'a> {
                     )),
                     ..Default::default()
                 }))
-                .await;
+                .await
+                .ok();
         }
 
         for machine_id in self.dpu_machine_ids.values() {
@@ -782,12 +791,10 @@ impl<'a> MockExploredHost<'a> {
             )
             .await;
 
-        txn.commit().await.unwrap();
-
         self
     }
 
-    pub(in crate::tests) async fn host_state_controller_iterations(self) -> Self {
+    pub(in crate::tests) async fn host_state_controller_iterations(self: Box<Self>) -> Box<Self> {
         let host_machine_id: HostMachineId = self
             .machine_discovery_response
             .as_ref()
@@ -830,13 +837,18 @@ impl<'a> MockExploredHost<'a> {
         // if SPDM attestation is enabled, we need to drive it to completion
         if self.test_env.config.spdm.enabled {
             self.test_env
-                .run_machine_state_controller_iteration_until_state_matches(
+                .run_machine_state_controller_iteration_until_state_condition(
                     &host_machine_id,
                     10,
-                    ManagedHostState::HostInit {
-                        machine_state: MachineState::SpdmMeasuring {
-                            spdm_measuring_state: SpdmMeasuringState::PollResult,
-                        },
+                    |machine| {
+                        matches!(
+                            machine.current_state(),
+                            ManagedHostState::HostInit {
+                                machine_state: MachineState::SpdmMeasuring {
+                                    spdm_measuring_state: SpdmMeasuringState::PollResult(_),
+                                },
+                            }
+                        )
                     },
                 )
                 .await;
@@ -1061,14 +1073,16 @@ impl<'a> MockExploredHost<'a> {
         self
     }
     /// Marks all BMC IP's as having completed preingestion, manually using the database.
-    pub(in crate::tests) async fn mark_preingestion_complete(self) -> eyre::Result<Self> {
+    pub(in crate::tests) async fn mark_preingestion_complete(
+        self: Box<Self>,
+    ) -> eyre::Result<Box<Self>> {
         let ips = self
             .dpu_bmc_ips
             .values()
             .copied()
             .chain(iter::once(self.host_bmc_ip.unwrap()))
             .collect::<Vec<_>>();
-        let mut txn = self.test_env.pool.begin().await?;
+        let mut txn = self.test_env.pool.txn_begin().await?;
         for ip in ips {
             db::explored_endpoints::set_preingestion_complete(ip, &mut txn).await?;
         }
@@ -1077,10 +1091,10 @@ impl<'a> MockExploredHost<'a> {
     }
 
     pub(in crate::tests) async fn host_state_controller_iterations_with_machine_validation(
-        self,
+        self: Box<Self>,
         machine_validation_result_data: Option<rpc::forge::MachineValidationResult>,
         error: Option<String>,
-    ) -> Self {
+    ) -> Box<Self> {
         let host_machine_id: HostMachineId = self
             .machine_discovery_response
             .as_ref()
@@ -1226,9 +1240,8 @@ impl<'a> MockExploredHost<'a> {
             if error.is_some() {
                 self.test_env.run_machine_state_controller_iteration().await;
 
-                let mut txn = self.test_env.pool.begin().await.unwrap();
                 let machine = db::machine::find_one(
-                    txn.as_mut(),
+                    &self.test_env.pool,
                     &self.dpu_machine_ids[&0],
                     model::machine::machine_search_config::MachineSearchConfig::default(),
                 )
@@ -1242,8 +1255,6 @@ impl<'a> MockExploredHost<'a> {
                         panic!("Incorrect state: {s}");
                     }
                 }
-
-                txn.commit().await.unwrap();
             } else if machine_validation_result.exit_code == 0 {
                 let _ = forge_agent_control(self.test_env, host_machine_id).await;
 
@@ -1313,9 +1324,9 @@ impl<'a> MockExploredHost<'a> {
     #[allow(dead_code)]
     /// Run the passed closure with a mutable referece to self
     pub(in crate::tests) async fn then<F, C: FnOnce(&mut Self) -> F>(
-        mut self,
+        mut self: Box<Self>,
         f: C,
-    ) -> eyre::Result<Self>
+    ) -> eyre::Result<Box<Self>>
     where
         F: Future<Output = eyre::Result<()>>,
     {
@@ -1325,7 +1336,10 @@ impl<'a> MockExploredHost<'a> {
 
     /// Move self to the passed closure and return the closure's result. Useful as the final step of
     /// a method chain to return a final result.
-    pub(in crate::tests) async fn finish<R, F, C: FnOnce(Self) -> F>(self, f: C) -> R
+    pub(in crate::tests) async fn finish<R, F, C: FnOnce(Box<Self>) -> F>(
+        self: Box<Self>,
+        f: C,
+    ) -> R
     where
         F: Future<Output = R>,
     {
@@ -1352,7 +1366,7 @@ impl<'a> MockExploredHost<'a> {
                 return state;
             }
 
-            let mut txn = self.test_env.pool.begin().await.unwrap();
+            let mut txn = self.test_env.pool.txn_begin().await.unwrap();
             tracing::info!("generating sku");
             let sku = db::sku::generate_sku_from_machine(txn.as_mut(), host_machine_id)
                 .await
@@ -1393,7 +1407,7 @@ impl<'a> MockExploredHost<'a> {
 
             tracing::info!("updating inventory");
             // discovery time is based on transaction start time, so this needs a new transaction
-            let mut txn = self.test_env.pool.begin().await.unwrap();
+            let mut txn = self.test_env.pool.txn_begin().await.unwrap();
             db::machine::update_discovery_time(host_machine_id, &mut txn)
                 .await
                 .unwrap();
@@ -1411,7 +1425,7 @@ impl<'a> MockExploredHost<'a> {
     ///
     /// Each step is awaited separately so the async state machine does not accumulate the full
     /// chain on the stack (see comment in [`new_mock_host_awaiting_discovery`]).
-    async fn ingest_until_host_discovery(mut self) -> eyre::Result<Self> {
+    async fn ingest_until_host_discovery(mut self: Box<Self>) -> eyre::Result<Box<Self>> {
         self = self.discover_dhcp_host_bmc(|_, _| Ok(())).boxed().await?;
         self = self.insert_site_exploration_results()?;
         self = self.run_site_explorer_iteration().boxed().await;
@@ -1426,7 +1440,7 @@ impl<'a> MockExploredHost<'a> {
     }
 
     /// Ingestion from the host's first discovery to a ready host.
-    async fn ingest_from_host_discovery(mut self) -> eyre::Result<Self> {
+    async fn ingest_from_host_discovery(mut self: Box<Self>) -> eyre::Result<Box<Self>> {
         self = self.discover_machine(|_, _| Ok(())).boxed().await?;
         self = self.run_site_explorer_iteration().boxed().await;
         self = self.host_state_controller_iterations().boxed().await;
@@ -1474,7 +1488,7 @@ async fn switch_interface_ip(
 pub(in crate::tests) async fn register_expected_switch_exploration_results(
     env: &TestEnv,
 ) -> eyre::Result<()> {
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     let expected_switches = db::expected_switch::find_all(&mut txn).await?;
     let mut endpoints = Vec::new();
     for expected_switch in expected_switches {
@@ -1547,6 +1561,7 @@ pub(in crate::tests) async fn register_expected_machine(
         .create_expected_machines(tonic::Request::new(
             rpc::forge::BatchExpectedMachineOperationRequest {
                 expected_machines: Some(rpc::forge::ExpectedMachineList {
+                    allow_delete_with_actual_inventory: false,
                     expected_machines: vec![em.into()],
                 }),
                 accept_partial_results: false,
@@ -1589,10 +1604,17 @@ pub(in crate::tests) async fn seed_bmc_root_credentials(
 /// NIC's first DHCP lease: the machine exists with predicted interfaces only,
 /// no real `machine_interfaces` rows. Registers the expected machine and
 /// seeds BMC credentials; the caller drives anything past this window.
-pub(in crate::tests) async fn ingest_zero_dpu_host_awaiting_first_lease<'a>(
+pub(in crate::tests) fn ingest_zero_dpu_host_awaiting_first_lease<'a>(
     env: &'a TestEnv,
     config: ManagedHostConfig,
-) -> eyre::Result<MockExploredHost<'a>> {
+) -> impl Future<Output = eyre::Result<Box<MockExploredHost<'a>>>> {
+    Box::pin(ingest_zero_dpu_host_awaiting_first_lease_inner(env, config))
+}
+
+async fn ingest_zero_dpu_host_awaiting_first_lease_inner<'a>(
+    env: &'a TestEnv,
+    config: ManagedHostConfig,
+) -> eyre::Result<Box<MockExploredHost<'a>>> {
     register_expected_machine(env, &config, None).await;
     seed_bmc_root_credentials(env, &config).await?;
 
@@ -1614,10 +1636,18 @@ pub(in crate::tests) async fn ingest_zero_dpu_host_awaiting_first_lease<'a>(
 /// Use this function to make a new managed host with a given number of DPUs, using site-explorer
 /// to ingest it into the database. Returns a MockExploredHost that you can call more methods on
 /// before finishing.
-pub(in crate::tests) async fn new_mock_host(
+/// Ingestion entry points return boxed futures so callers do not embed the full ingestion frame.
+pub(in crate::tests) fn new_mock_host(
     env: &'_ TestEnv,
     config: ManagedHostConfig,
-) -> eyre::Result<MockExploredHost<'_>> {
+) -> impl Future<Output = eyre::Result<Box<MockExploredHost<'_>>>> {
+    Box::pin(new_mock_host_inner(env, config))
+}
+
+async fn new_mock_host_inner(
+    env: &'_ TestEnv,
+    config: ManagedHostConfig,
+) -> eyre::Result<Box<MockExploredHost<'_>>> {
     new_mock_host_awaiting_discovery(env, config)
         .await?
         .ingest_from_host_discovery()
@@ -1627,10 +1657,17 @@ pub(in crate::tests) async fn new_mock_host(
 /// Ingests `config` up to the host's first discovery: the DPUs have
 /// registered and the host is a predicted machine whose primary admin link
 /// has leased.
-pub(in crate::tests) async fn new_mock_host_awaiting_discovery(
+pub(in crate::tests) fn new_mock_host_awaiting_discovery(
     env: &'_ TestEnv,
     config: ManagedHostConfig,
-) -> eyre::Result<MockExploredHost<'_>> {
+) -> impl Future<Output = eyre::Result<Box<MockExploredHost<'_>>>> {
+    Box::pin(new_mock_host_awaiting_discovery_inner(env, config))
+}
+
+async fn new_mock_host_awaiting_discovery_inner(
+    env: &'_ TestEnv,
+    config: ManagedHostConfig,
+) -> eyre::Result<Box<MockExploredHost<'_>>> {
     // Make the IB ports visible in Mock-UFM
     let mock_ib_fabric = env.ib_fabric_manager.get_mock_manager();
     for ib_guid in config.ib_guids.iter() {
@@ -1668,32 +1705,55 @@ pub(in crate::tests) async fn new_mock_host_awaiting_discovery(
 
 /// Use this function to make a new managed host with a given number of DPUs, using site-explorer
 /// to ingest it into the database. Returns the ManagedHostStateSnapshot of what was created
-pub(in crate::tests) async fn new_host(
+pub(in crate::tests) fn new_host(
     env: &TestEnv,
     config: ManagedHostConfig,
-) -> eyre::Result<ManagedHostStateSnapshot> {
+) -> impl Future<Output = eyre::Result<Box<ManagedHostStateSnapshot>>> {
+    Box::pin(new_host_inner(env, config))
+}
+
+async fn new_host_inner(
+    env: &TestEnv,
+    config: ManagedHostConfig,
+) -> eyre::Result<Box<ManagedHostStateSnapshot>> {
     new_mock_host(env, config)
         .await?
         .finish(|mock| async move {
             let machine_id = mock.discovered_machine_id().unwrap();
-            Ok(db::managed_host::load_snapshot(
-                &mut env.db_reader(),
-                &machine_id,
-                Default::default(),
-            )
-            .await
-            .transpose()
-            .unwrap()?)
+            Ok(Box::new(
+                db::managed_host::load_snapshot(
+                    &mut env.db_reader(),
+                    &machine_id,
+                    Default::default(),
+                )
+                .await
+                .transpose()
+                .unwrap()?,
+            ))
         })
         .await
 }
 
-pub(in crate::tests) async fn new_host_with_machine_validation(
+pub(in crate::tests) fn new_host_with_machine_validation(
     env: &TestEnv,
     dpu_count: u8,
     machine_validation_result_data: Option<rpc::forge::MachineValidationResult>,
     error: Option<String>,
-) -> eyre::Result<ManagedHostStateSnapshot> {
+) -> impl Future<Output = eyre::Result<Box<ManagedHostStateSnapshot>>> {
+    Box::pin(new_host_with_machine_validation_inner(
+        env,
+        dpu_count,
+        machine_validation_result_data,
+        error,
+    ))
+}
+
+async fn new_host_with_machine_validation_inner(
+    env: &TestEnv,
+    dpu_count: u8,
+    machine_validation_result_data: Option<rpc::forge::MachineValidationResult>,
+    error: Option<String>,
+) -> eyre::Result<Box<ManagedHostStateSnapshot>> {
     let managed_host = ManagedHostConfig::default().with_dpu_count(dpu_count.into());
     register_expected_machine(env, &managed_host, None).await;
     let mut mock_explored_host = MockExploredHost::new(env, managed_host);
@@ -1747,23 +1807,29 @@ pub(in crate::tests) async fn new_host_with_machine_validation(
         .await
         .finish(|mock| async move {
             let machine_id = mock.machine_discovery_response.unwrap().machine_id.unwrap();
-            Ok(db::managed_host::load_snapshot(
-                &mut env.db_reader(),
-                &machine_id,
-                Default::default(),
-            )
-            .await
-            .transpose()
-            .unwrap()?)
+            Ok(Box::new(
+                db::managed_host::load_snapshot(
+                    &mut env.db_reader(),
+                    &machine_id,
+                    Default::default(),
+                )
+                .await
+                .transpose()
+                .unwrap()?,
+            ))
         })
         .boxed()
         .await
 }
 
-pub(in crate::tests) async fn new_dpu(
+pub(in crate::tests) fn new_dpu(
     env: &TestEnv,
     config: ManagedHostConfig,
-) -> eyre::Result<DpuMachineId> {
+) -> impl Future<Output = eyre::Result<DpuMachineId>> {
+    Box::pin(new_dpu_inner(env, config))
+}
+
+async fn new_dpu_inner(env: &TestEnv, config: ManagedHostConfig) -> eyre::Result<DpuMachineId> {
     register_expected_machine(env, &config, None).await;
     let mut mock_explored_host = MockExploredHost::new(env, config);
 
@@ -1795,7 +1861,14 @@ pub(in crate::tests) async fn new_dpu(
     Ok(mock_explored_host.dpu_machine_ids[&0])
 }
 
-pub(in crate::tests) async fn new_dpu_in_network_install(
+pub(in crate::tests) fn new_dpu_in_network_install(
+    env: &TestEnv,
+    config: ManagedHostConfig,
+) -> impl Future<Output = eyre::Result<TestPredictedManagedHost>> {
+    Box::pin(new_dpu_in_network_install_inner(env, config))
+}
+
+async fn new_dpu_in_network_install_inner(
     env: &TestEnv,
     config: ManagedHostConfig,
 ) -> eyre::Result<TestPredictedManagedHost> {
@@ -1827,9 +1900,8 @@ pub(in crate::tests) async fn new_dpu_in_network_install(
         .boxed()
         .await;
 
-    let mut txn = env.pool.begin().await.unwrap();
     let dpu_machine_id = mock_explored_host.dpu_machine_ids[&0];
-    let host_machine_id = db::machine::find_host_by_dpu_machine_id(&mut txn, &dpu_machine_id)
+    let host_machine_id = db::machine::find_host_by_dpu_machine_id(&env.pool, &dpu_machine_id)
         .await
         .unwrap()
         .unwrap()
@@ -1926,6 +1998,58 @@ impl TestRackDbBuilder {
     }
 }
 
+/// Creates a rack group of `rack_ids` and an NVLink Domain declaring a compute
+/// position in each, moved to `state`. Domain maintenance owns these racks.
+pub(in crate::tests) async fn create_nvlink_domain_for_racks(
+    txn: &mut PgConnection,
+    rack_ids: &[RackId],
+    state: model::nvlink_domain::NvLinkDomainState,
+) -> Result<carbide_uuid::nvlink::NvLinkDomainId, DatabaseError> {
+    let group_id = uuid::Uuid::new_v4().to_string();
+    let racks = rack_ids
+        .iter()
+        .map(|rack_id| serde_json::json!({"rack_id": rack_id, "members": []}))
+        .collect::<Vec<_>>();
+    let query = "INSERT INTO expected_rack_groups (rack_group_id, topology, racks) VALUES ($1, 'topology', $2)";
+    sqlx::query(query)
+        .bind(&group_id)
+        .bind(serde_json::Value::Array(racks))
+        .execute(&mut *txn)
+        .await
+        .map_err(|e| DatabaseError::new(query, e))?;
+    let domain = model::nvlink_domain::NvLinkDomain {
+        id: carbide_uuid::nvlink::NvLinkDomainId::new(group_id.clone()),
+        rack_group_id: group_id.parse().expect("a UUID is a valid rack group ID"),
+        name: None,
+        members: (0..rack_ids.len())
+            .map(|rack_index| model::nvlink_domain::NvLinkDomainMember {
+                rack_index: rack_index.try_into().expect("small rack index"),
+                slot_index: 1,
+                component_type: model::nvlink_domain::NvLinkDomainMemberType::Compute,
+            })
+            .collect(),
+    };
+    db::nvlink_domain::lifecycle::create(&mut *txn, &domain).await?;
+    let version = db::nvlink_domain::lifecycle::find_snapshot(&mut *txn, &domain.id)
+        .await?
+        .expect("created Domain")
+        .controller_state
+        .version;
+    assert_eq!(
+        db::nvlink_domain::lifecycle::try_update_controller_state(
+            txn,
+            &domain.id,
+            version,
+            version.increment(),
+            &state,
+        )
+        .await?,
+        db::ConditionalWrite::Applied(()),
+        "a new Domain accepts its first state",
+    );
+    Ok(domain.id)
+}
+
 /// Creates a new switch for testing purposes.
 ///
 /// When `bmc_mac_address` is provided, an `ExpectedSwitch` record is also
@@ -1935,7 +2059,7 @@ pub(in crate::tests) async fn new_switch(
     name: Option<String>,
     _location: Option<String>,
 ) -> eyre::Result<SwitchId> {
-    let mut txn = env.pool.begin().await.unwrap();
+    let mut txn = env.pool.txn_begin().await.unwrap();
 
     let expected_switches = create_expected_switches(&mut txn).await;
     let expected_switch = match name {
@@ -1999,10 +2123,17 @@ pub(in crate::tests) async fn new_switch(
 }
 
 /// It is neccesary to start a tower_test server to simulate the kube environment and handle the DPF requests.
-pub(in crate::tests) async fn new_mock_host_with_dpf(
+pub(in crate::tests) fn new_mock_host_with_dpf(
     env: &'_ TestEnv,
     config: ManagedHostConfig,
-) -> eyre::Result<ManagedHostStateSnapshot> {
+) -> impl Future<Output = eyre::Result<Box<ManagedHostStateSnapshot>>> {
+    Box::pin(new_mock_host_with_dpf_inner(env, config))
+}
+
+async fn new_mock_host_with_dpf_inner(
+    env: &'_ TestEnv,
+    config: ManagedHostConfig,
+) -> eyre::Result<Box<ManagedHostStateSnapshot>> {
     // Make the IB ports visible in Mock-UFM
     let mock_ib_fabric = env.ib_fabric_manager.get_mock_manager();
     for ib_guid in config.ib_guids.iter() {
@@ -2081,15 +2212,17 @@ pub(in crate::tests) async fn new_mock_host_with_dpf(
     mock_explored_host
         .finish(|mock| async move {
             let machine_id = mock.machine_discovery_response.unwrap().machine_id.unwrap();
-            Ok(db::managed_host::load_snapshot(
-                &mut env.db_reader(),
-                &machine_id,
-                Default::default(),
-            )
-            .await
-            .transpose()
-            .unwrap()
-            .unwrap())
+            Ok(Box::new(
+                db::managed_host::load_snapshot(
+                    &mut env.db_reader(),
+                    &machine_id,
+                    Default::default(),
+                )
+                .await
+                .transpose()
+                .unwrap()
+                .unwrap(),
+            ))
         })
         .boxed()
         .await
@@ -2097,7 +2230,7 @@ pub(in crate::tests) async fn new_mock_host_with_dpf(
 
 /// Seeds one expected switch (plus BMC/NVOS machine interfaces) into the database.
 pub(in crate::tests) async fn create_expected_switch(
-    txn: &mut sqlx::PgConnection,
+    txn: &mut db::Transaction<'_>,
     index: u32,
 ) -> model::expected_switch::ExpectedSwitch {
     use model::expected_switch::{ExpectedNvosInterface, ExpectedSwitch};
@@ -2140,7 +2273,7 @@ pub(in crate::tests) async fn create_expected_switch(
         .await
         .expect("unable to create expected switch");
 
-    let network_segments = db::network_segment::admin(txn)
+    let network_segments = db::network_segment::admin(&mut *txn)
         .await
         .map_err(|e| eyre::eyre!("failed to get admin network segment: {:?}", e))
         .unwrap();
@@ -2158,7 +2291,7 @@ pub(in crate::tests) async fn create_expected_switch(
         .map_err(|e| eyre::eyre!("failed to create NVOS machine interface: {:?}", e))
         .unwrap();
     }
-    let overlay_network_segment = db::network_segment::find_by_name(txn, "UNDERLAY")
+    let overlay_network_segment = db::network_segment::find_by_name(&mut *txn, "UNDERLAY")
         .await
         .map_err(|e| eyre::eyre!("failed to get overlay network segment: {:?}", e))
         .unwrap();
@@ -2181,7 +2314,7 @@ pub(in crate::tests) async fn create_expected_switch(
 /// create_expected_switches seeds 6 expected switches into the database,
 /// replacing the create_expected_switch.sql fixture.
 pub(in crate::tests) async fn create_expected_switches(
-    txn: &mut sqlx::PgConnection,
+    txn: &mut db::Transaction<'_>,
 ) -> Vec<model::expected_switch::ExpectedSwitch> {
     let mut created = Vec::new();
     for i in 0..6 {
