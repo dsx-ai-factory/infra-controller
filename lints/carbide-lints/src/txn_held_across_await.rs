@@ -548,7 +548,7 @@ impl TxnHeldAcrossAwait {
     ///
     /// Additionally, these would all qualify as passing txn:
     ///
-    /// - `txn.prepare("SELECT true") // txn is the receiver`
+    /// - `txn.prepare(SqlStr::from_static("SELECT true")) // txn is the receiver`
     /// - `some_fn(&mut txn) // any level of borrows are ok`
     /// - `some_fn(txn.deref_mut()) // deref_mut() is a special case`
     fn is_passing_txn<'tcx>(

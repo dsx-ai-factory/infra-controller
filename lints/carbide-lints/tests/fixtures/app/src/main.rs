@@ -1,7 +1,7 @@
 use std::ops::DerefMut;
 
 use sqlx::pool::PoolConnection;
-use sqlx::{Acquire, Connection, Executor, PgConnection, PgTransaction, Postgres};
+use sqlx::{Acquire, Connection, Executor, PgConnection, PgTransaction, Postgres, SqlStr};
 
 async fn good_db_related() {
     let mut txn = make_transaction();
@@ -126,12 +126,12 @@ async fn call_good_methods(txn: &mut PgTransaction<'_>) {
     db.good_fn(txn).await;
 
     // txn can also be the receiver
-    txn.prepare("SELECT 1").await.unwrap();
+    txn.prepare(SqlStr::from_static("SELECT 1")).await.unwrap();
 }
 
 async fn good_txn_as_receiver() {
     let mut txn = make_transaction();
-    txn.prepare("SELECT 1").await.unwrap();
+    txn.prepare(SqlStr::from_static("SELECT 1")).await.unwrap();
     txn.commit().await.unwrap();
 }
 

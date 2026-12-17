@@ -20,8 +20,6 @@
 #![cfg_attr(not(feature = "linux-build"), allow(dead_code, unused_imports))]
 
 pub(crate) mod measured_boot;
-
-mod digest_crate_shim;
 pub(crate) mod tpm_ca_cert;
 
 use carbide_uuid::machine::MachineId;
