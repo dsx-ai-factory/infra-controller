@@ -2770,6 +2770,17 @@ func (mi ManageInstance) createOrUpdateInstanceFromSite(
 			return nil, fmt.Errorf("unable to create Instance found on Site: failed to acquire advisory lock on Machine, DB error: %w", lockErr)
 		}
 
+		// Site deletion may follow the inventory's Site lookup. Recheck under the Site row lock,
+		// which Site deletion waits on, so teardown cannot miss a recovered Instance.
+		_, serr := cdbm.NewSiteDAO(mi.dbSession).GetByID(ctx, tx, site.ID, nil, false, true)
+		if errors.Is(serr, cdb.ErrDoesNotExist) {
+			logger.Info().Msg("not recovering Instance because its Site was deleted")
+			return nil, nil
+		}
+		if serr != nil {
+			return nil, fmt.Errorf("unable to create Instance found on Site: failed to lock Site, DB error: %w", serr)
+		}
+
 		instanceDAO := cdbm.NewInstanceDAO(mi.dbSession)
 
 		// Lookup by primary key globally (not scoped to site.ID). A same-UUID row under
@@ -2912,6 +2923,13 @@ func (mi ManageInstance) createOrUpdateInstanceFromSite(
 			logger.Warn().Msg("unable to create Instance found on Site: VPC differs in REST cache and Site record")
 			return nil, nil
 		}
+		// REST Instance creation adds the Machine to the VPC's DPS power resource group, and removes
+		// it again when the REST transaction fails. Only the API server reaches DPS, so recovery
+		// cannot restore that membership and would record a power profile DPS does not enforce.
+		if vpc.PowerResourceGroup != nil {
+			logger.Warn().Msg("unable to create Instance found on Site: recovery cannot provision the Machine in the VPC's DPS power resource group")
+			return nil, nil
+		}
 
 		if nsgID != nil {
 			nsg, nerr := cdbm.NewNetworkSecurityGroupDAO(mi.dbSession).GetByID(ctx, tx, *nsgID, nil)
@@ -2992,11 +3010,11 @@ func (mi ManageInstance) createOrUpdateInstanceFromSite(
 			}
 		}
 
-		// An undelete restores the row as stored, so its stored name is the one to check. If an
-		// active Instance already uses the name for the Tenant/Site, append a recovered suffix.
-		// The stored description and labels are kept too, and the metadata update sends them to
-		// the Site, as it does for any Instance whose REST metadata differs.
-		if existingInstance != nil {
+		// The Site kept the Instance after the REST delete, so its metadata can be newer than the
+		// stored row. An undelete takes the metadata from the Site like the rest of the config, and
+		// keeps the stored name only when the Site reports none. If an active Instance already uses
+		// the name for the Tenant/Site, append a recovered suffix.
+		if existingInstance != nil && metadata.GetName() == "" {
 			name = existingInstance.Name
 		}
 		nameConflicts, _, serr := instanceDAO.GetAll(ctx, tx, cdbm.InstanceFilterInput{
@@ -3016,6 +3034,7 @@ func (mi ManageInstance) createOrUpdateInstanceFromSite(
 			// the ones the Site no longer reports.
 			_, serr = instanceDAO.Clear(ctx, tx, cdbm.InstanceClearInput{
 				InstanceID:             existingInstance.ID,
+				Description:            description == nil,
 				NetworkSecurityGroupID: nsgID == nil,
 				OperatingSystemID:      osID == nil,
 				IpxeScript:             ipxeScript == nil,
@@ -3028,6 +3047,8 @@ func (mi ManageInstance) createOrUpdateInstanceFromSite(
 				return nil, fmt.Errorf("unable to create Instance found on Site: failed to clear soft-delete timestamp for Instance, DB error: %w", serr)
 			}
 			updateInput := cdbm.InstanceUpdateCommonInput{
+				Description:              description,
+				Labels:                   labels,
 				NetworkSecurityGroupID:   nsgID,
 				OperatingSystemID:        osID,
 				IpxeScript:               ipxeScript,

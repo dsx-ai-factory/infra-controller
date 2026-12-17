@@ -5582,13 +5582,65 @@ func TestManageInstance_createOrUpdateInstanceFromSite(t *testing.T) {
 			setup: softDeleteInstance,
 		},
 		{
-			name: "defers Instance whose Machine is locked by another Instance operation",
-			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+			name: "defers Instance while its Machine is locked by another Instance operation",
+			inventory: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture, report func()) {
 				tx, err := cdb.BeginTx(ctx, dbSession, nil)
 				require.NoError(t, err)
-				t.Cleanup(func() { _ = tx.Rollback() })
 				require.NoError(t, tx.AcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString(f.machine.ID), false))
+				report()
+				count, err := cdbm.NewInstanceDAO(dbSession).GetCount(ctx, nil, cdbm.InstanceFilterInput{InstanceIDs: []uuid.UUID{f.instanceID}})
+				require.NoError(t, err)
+				assert.Zero(t, count)
+
+				require.NoError(t, tx.Rollback())
+				report()
 			},
+			wantRecovered: true,
+		},
+		{
+			// The inventory read the Site before its deletion, and Site teardown may already have
+			// listed the Instances it deletes.
+			name: "skips Instance whose Site was deleted after the inventory lookup",
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+				require.NoError(t, cdbm.NewSiteDAO(dbSession).Delete(ctx, nil, f.site.ID))
+			},
+		},
+		{
+			name: "skips Instance whose VPC has a DPS power resource group",
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+				_, err := dbSession.DB.NewUpdate().Model((*cdbm.Vpc)(nil)).Where("id = ?", f.vpc.ID).
+					Set("power_resource_group = ?", "test-power-group").
+					Exec(ctx)
+				require.NoError(t, err)
+			},
+		},
+		{
+			// Inventory sends REST metadata to the Site, so keeping the stored values would undo
+			// changes made on the Site after the REST delete.
+			name: "undeleted Instance takes its metadata from the Site",
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+				softDeleteStaleInstance(t, ctx, dbSession, f)
+				_, err := dbSession.DB.NewUpdate().Model((*cdbm.Instance)(nil)).WhereAllWithDeleted().Where("id = ?", f.instanceID).
+					Set("description = ?", "stored description").
+					Set("labels = ?", cdbm.Labels{"stored": "label"}).
+					Exec(ctx)
+				require.NoError(t, err)
+				f.reported.Metadata = &corev1.Metadata{
+					Name:        "site-renamed",
+					Description: "site description",
+					Labels:      []*corev1.Label{{Key: "site", Value: cutil.GetPtr("label")}},
+				}
+				f.wantName = "site-renamed"
+			},
+			inventory: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture, report func()) {
+				report()
+				recovered, err := cdbm.NewInstanceDAO(dbSession).GetByID(ctx, nil, f.instanceID, nil, false)
+				require.NoError(t, err)
+				require.NotNil(t, recovered.Description)
+				assert.Equal(t, "site description", *recovered.Description)
+				assert.Equal(t, map[string]string{"site": "label"}, recovered.Labels)
+			},
+			wantRecovered: true,
 		},
 		{
 			name: "skips Instance already created in REST",
