@@ -16,14 +16,13 @@
  */
 
 use std::fmt::{self, Write as _};
-use std::sync::Arc;
 
 use carbide_uuid::machine::MachineId;
 use eyre::Result;
 use rpc::forge::{AttestKeyBindChallenge, AttestQuoteRequest};
 use rpc::machine_discovery::{AttestKeyInfo, TpmDescription};
 use serde::{Deserialize, Serialize};
-use tpm_mock::{CertificateDer, EndorsementKey, LabCa, PrivatePkcs8KeyDer, Tpm};
+use tpm_mock::{AttestationContext, CertificateDer, LabCa, PrivatePkcs8KeyDer, Tpm};
 use zeroize::ZeroizeOnDrop;
 
 // Scout's get_pcr_quote selects PCRs 0–11.
@@ -141,7 +140,7 @@ pub(super) enum TpmIdentity {
         certificate: Option<EkCertificate>,
         private_key: Option<EkPrivateKey>,
     },
-    Active(Arc<EndorsementKey>),
+    Active(Tpm),
 }
 
 impl Default for TpmIdentity {
@@ -175,35 +174,35 @@ impl TpmIdentity {
             }
             (None, _) => ca.issue_ek(host_id)?,
         };
-        *self = Self::Active(Arc::new(ek));
+        *self = Self::Active(Tpm::new(ek));
         Ok(())
     }
 
     pub(super) fn certificate(&self) -> Option<EkCertificate> {
         match self {
             Self::Stored { certificate, .. } => certificate.clone(),
-            Self::Active(ek) => Some(ek.certificate_der().into()),
+            Self::Active(tpm) => Some(tpm.endorsement_key().certificate_der().into()),
         }
     }
 
     pub(super) fn snapshot_key(&self) -> Option<EkPrivateKey> {
         match self {
             Self::Stored { private_key, .. } => private_key.clone(),
-            Self::Active(ek) => Some(ek.private_key_der().into()),
+            Self::Active(tpm) => Some(tpm.endorsement_key().private_key_der().into()),
         }
     }
 }
 
-/// One Scout boot's TPM state, with a fresh attestation key and stable endorsement key.
-pub struct BootTpm(Tpm);
+/// A Scout attestation context that supplies evidence for machine discovery.
+pub struct BootTpm(AttestationContext);
 
 impl BootTpm {
-    /// Start a Scout boot using the host's EK and the configured firmware measurement.
+    /// Begin attestation with a fresh AK and Scout's PCR selection.
     ///
     /// If `measurement` exceeds 128 UTF-8 bytes, initialization fails with
     /// [`tpm_mock::Error::MeasurementTooLarge`].
-    pub fn new(ek: Arc<EndorsementKey>, measurement: &str) -> Result<Self> {
-        Ok(Self(Tpm::new(ek, measurement, SCOUT_PCR_COUNT)?))
+    pub fn new(tpm: &Tpm, measurement: &str) -> Result<Self> {
+        Ok(Self(tpm.begin_attestation(measurement, SCOUT_PCR_COUNT)?))
     }
 
     pub(crate) fn ek_certificate_der(&self) -> CertificateDer<'_> {
@@ -241,12 +240,13 @@ impl BootTpm {
 
         // Scout sends the decoded event log as text for diagnostics.
         let mut event_log = String::from("---\nversion: 1\nevents:\n");
-        for (index, (measurement, digest)) in self.0.measurements().enumerate() {
-            let measurement = serde_json::to_string(measurement)?;
+        for (event_num, event) in self.0.boot_events().enumerate() {
+            let measurement = serde_json::to_string(&event.measurement)?;
             writeln!(
                 event_log,
-                "- EventNum: {index}\n  PCRIndex: {index}\n  EventType: EV_ACTION\n  DigestCount: 1\n  Digests:\n  - AlgorithmId: sha256\n    Digest: '{digest}'\n  Event: {measurement}",
-                digest = hex::encode(digest),
+                "- EventNum: {event_num}\n  PCRIndex: {pcr_index}\n  EventType: EV_ACTION\n  DigestCount: 1\n  Digests:\n  - AlgorithmId: sha256\n    Digest: '{digest}'\n  Event: {measurement}",
+                pcr_index = event.pcr_index,
+                digest = hex::encode(event.digest),
             )?;
         }
 

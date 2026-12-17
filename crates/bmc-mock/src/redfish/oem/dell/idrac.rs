@@ -19,7 +19,7 @@ use std::borrow::Cow;
 use axum::Router;
 use axum::extract::{Json, Path, State};
 use axum::http::{HeaderValue, StatusCode};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use lazy_static::lazy_static;
 use nv_redfish_server_core::Enum;
@@ -32,6 +32,12 @@ use crate::state::idrac::jobs::JobState;
 use crate::state::oem::OemState;
 use crate::{Callbacks, http, redfish};
 
+pub(in crate::redfish) const JOB_SERVICE: &str =
+    "/redfish/v1/Managers/iDRAC.Embedded.1/Oem/Dell/DellJobService";
+pub(in crate::redfish) const CONFIGURATION_JOBS: &str =
+    "/redfish/v1/Managers/iDRAC.Embedded.1/Oem/Dell/Jobs";
+const DELETE_JOB_QUEUE: &str = "/redfish/v1/Managers/iDRAC.Embedded.1/Oem/Dell/DellJobService/Actions/DellJobService.DeleteJobQueue";
+
 pub(crate) fn add_routes<C: Callbacks>(r: Router<BmcState<C>>) -> Router<BmcState<C>> {
     r.route(
         "/redfish/v1/Managers/iDRAC.Embedded.1/Attributes",
@@ -43,21 +49,38 @@ pub(crate) fn add_routes<C: Callbacks>(r: Router<BmcState<C>>) -> Router<BmcStat
         "/redfish/v1/Managers/iDRAC.Embedded.1/Jobs",
         post(post_dell_create_bios_job::<C>),
     ).route(
-        "/redfish/v1/Managers/iDRAC.Embedded.1/Oem/Dell/Jobs",
+        CONFIGURATION_JOBS,
         post(post_dell_create_bios_job::<C>),
     ).route(
         "/redfish/v1/Managers/iDRAC.Embedded.1/Jobs/{job_id}",
         get(get_dell_job::<C>),
     ).route(
-        "/redfish/v1/Managers/iDRAC.Embedded.1/Oem/Dell/Jobs/{job_id}",
+        &format!("{CONFIGURATION_JOBS}/{{job_id}}"),
         get(get_dell_job::<C>),
     ).route(
-        "/redfish/v1/Managers/iDRAC.Embedded.1/Oem/Dell/DellJobService/Actions/DellJobService.DeleteJobQueue",
-        post(post_delete_job_queue)
+        JOB_SERVICE,
+        get(get_job_service::<C>),
+    ).route(
+        DELETE_JOB_QUEUE,
+        post(post_delete_job_queue::<C>)
     ).route(
         "/redfish/v1/Managers/iDRAC.Embedded.1/Actions/Oem/EID_674_Manager.ImportSystemConfiguration",
         post(post_import_sys_configuration::<C>)
     )
+}
+
+async fn get_job_service<C: Callbacks>(State(state): State<BmcState<C>>) -> Response {
+    if !matches!(state.oem_state, OemState::DellIdrac(_)) {
+        return http::not_found();
+    }
+    json!({
+        "@odata.id": JOB_SERVICE,
+        "@odata.type": "#DellJobService.v1_2_0.DellJobService",
+        "Id": "DellJobService",
+        "Name": "Dell Job Service",
+        "Actions": {"#DellJobService.DeleteJobQueue": {"target": DELETE_JOB_QUEUE}},
+    })
+    .into_ok_response()
 }
 
 fn attributes_resource() -> redfish::Resource<'static> {
@@ -140,7 +163,7 @@ async fn get_dell_job<C: Callbacks>(
         JobState::Completed => (RedfishJobState::Completed, 100),
     };
     DellJob::new(
-        format!("/redfish/v1/Managers/iDRAC.Embedded.1/Oem/Dell/Jobs/{job_id}"),
+        format!("{CONFIGURATION_JOBS}/{job_id}"),
         job_id,
         DELL_JOB_TYPE,
     )
@@ -180,8 +203,24 @@ async fn post_dell_create_bios_job<C: Callbacks>(State(state): State<BmcState<C>
     create_job_with_location(state)
 }
 
-async fn post_delete_job_queue() -> Response {
-    json!({}).into_ok_response()
+#[derive(serde::Deserialize)]
+struct DeleteJobQueueRequest {
+    #[serde(rename = "JobID")]
+    job_id: String,
+}
+
+async fn post_delete_job_queue<C: Callbacks>(
+    State(state): State<BmcState<C>>,
+    request: Result<Json<DeleteJobQueueRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if matches!(state.oem_state, OemState::DellIdrac(_))
+        && let Ok(Json(request)) = request
+        && request.job_id == "JID_CLEARALL"
+        && let Some(system) = state.system_state.controlled_system()
+    {
+        system.state.bios.cancel_pending_tpm_clear();
+    }
+    StatusCode::OK.into_response()
 }
 
 async fn post_import_sys_configuration<C: Callbacks>(State(state): State<BmcState<C>>) -> Response {

@@ -193,16 +193,15 @@ ok "Resolved config written to $NICO_TMP_CONFIG"
 # -----------------------------------------------------------------------------
 echo ""
 echo "=== Running migrations ==="
-cargo run --package carbide-api --no-default-features migrate || die "Database migrations failed; fix the issue above and re-run this script."
+cargo run --package carbide-api migrate || die "Database migrations failed; fix the issue above and re-run this script."
 
 echo ""
 echo "=== Starting Nico API ==="
-info "TPM/attestation features are not supported on Mac (requires Linux + TPM)."
-echo "   All other functionality is available."
+info "Measured boot on macOS supports the simulated machine-a-tron TPM profile."
 echo ""
 echo "   Web UI: https://localhost:1079/admin"
 echo "   gRPC:   grpcurl -insecure localhost:1079 list"
 echo ""
 
-exec env RUST_BACKTRACE=1 cargo run --package carbide-api --no-default-features -- run \
+exec env RUST_BACKTRACE=1 cargo run --package carbide-api -- run \
   --config-path "$NICO_TMP_CONFIG"

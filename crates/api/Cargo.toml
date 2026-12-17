@@ -92,10 +92,6 @@ tracing-subscriber = { workspace = true, features = [
 ] }
 vaultrs = { workspace = true }
 
-[features]
-default = ["linux-build"]
-linux-build = ["carbide-api-core/linux-build"]
-
 [build-dependencies]
 carbide-version = { path = "../version" }
 

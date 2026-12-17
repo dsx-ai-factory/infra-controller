@@ -93,6 +93,8 @@ rms-observability = { path = "../rms-observability" }
 spancounter = { path = "../spancounter" }
 state-controller = { path = "../state-controller" }
 sqlx-query-tracing = { path = "../sqlx-query-tracing" }
+tpm = { path = "../tpm", features = ["verifier"] }
+tpm-mock = { path = "../tpm-mock", optional = true }
 trace-propagation = { path = "../trace-propagation" }
 
 # External dependencies. PLEASE KEEP ALPHABETIZED ORDER.
@@ -101,7 +103,6 @@ asn1-rs = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true, features = ["http2"] }
 base64 = { workspace = true }
-byteorder = { workspace = true }
 casbin = { workspace = true, features = ["glob"] }
 chrono = { workspace = true }
 dashmap = { workspace = true }
@@ -165,7 +166,6 @@ sqlx = { workspace = true, features = [
   "macros",
   "json",
 ] }
-temp-dir = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
@@ -185,15 +185,12 @@ tracing-subscriber = { workspace = true, features = [
   "env-filter",
   "local-time",
 ] }
-tss-esapi = { workspace = true, optional = true }
 url = { workspace = true, features = ["serde"] }
 uuid = { workspace = true, features = ["v4", "serde"] }
 x509-parser = { workspace = true, features = ["verify"] }
 zeroize = { workspace = true }
 
 [features]
-default = ["linux-build"]
-linux-build = ["tss-esapi"]
 # Exposes the `test_support` fixtures (which build a real `Api`) to other crates — notably
 # `carbide-api-web`, whose admin-UI tests need them. Pulls in the test-support features of the
 # service crates the fixtures use, plus the codegen/cert helpers they need. API and integration
@@ -211,6 +208,7 @@ test-support = [
   "carbide-site-explorer/test-support",
   "carbide-utils/test-support",
   "state-controller/test-support",
+  "dep:tpm-mock",
 ]
 
 [build-dependencies]
@@ -252,6 +250,7 @@ carbide-test-support = { path = "../test-support" }
 carbide-utils = { path = "../utils", features = ["test-support"] }
 prometheus-text-parser = { path = "../prometheus-text-parser" }
 state-controller = { path = "../state-controller", features = ["test-support"] }
+tpm-mock = { path = "../tpm-mock" }
 
 # External dependencies. PLEASE KEEP ALPHABETIZED ORDER.
 ctor = { workspace = true }
@@ -262,10 +261,14 @@ prost-types = { workspace = true }
 rcgen = { workspace = true }
 reqwest = { workspace = true, features = ["http2"] }
 strum = { workspace = true }
+temp-dir = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tonic-prost = { workspace = true }
 tracing-opentelemetry = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tss-esapi = { workspace = true }
 
 [lints]
 workspace = true

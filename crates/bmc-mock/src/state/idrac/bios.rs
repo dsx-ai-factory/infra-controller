@@ -15,13 +15,26 @@
  * limitations under the License.
  */
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
-/// The mock reports the post-clear TPM state as soon as BIOS settings are written.
-pub(crate) fn apply_attribute_effects(attributes: &mut Map<String, Value>) {
-    if let Some(hierarchy) = attributes.get_mut("Tpm2Hierarchy")
-        && hierarchy.as_str() == Some("Clear")
-    {
-        *hierarchy = Value::String("Enabled".to_owned());
+use crate::json::json_patch;
+
+const TPM_HIERARCHY: &str = "Tpm2Hierarchy";
+const TPM_HIERARCHY_CLEAR: &str = "Clear";
+
+/// A write of Clear stages a boot operation and leaves the active attribute alone.
+pub(crate) fn stage_tpm_clear(attributes: &mut Map<String, Value>) -> Option<bool> {
+    let clear = attributes.get(TPM_HIERARCHY)?.as_str() == Some(TPM_HIERARCHY_CLEAR);
+    if clear {
+        attributes.remove(TPM_HIERARCHY);
     }
+    Some(clear)
+}
+
+pub(in crate::state) fn pending_tpm_clear_attributes() -> Value {
+    json!({TPM_HIERARCHY: TPM_HIERARCHY_CLEAR})
+}
+
+pub(crate) fn apply_tpm_clear(overrides: &mut Value) {
+    json_patch(overrides, json!({"Attributes": {TPM_HIERARCHY: "Enabled"}}));
 }

@@ -23,13 +23,13 @@
 
 use std::path::Path;
 use std::process::{Command, Output};
-use std::sync::Arc;
 use std::{fs, io};
 
 use aws_lc_rs::rsa::KeySize;
 use base64::prelude::*;
 use tempfile::TempDir;
-use tpm_mock::{Error, LabCa, Sha256Digest, Tpm};
+use tpm::Error as ProtocolError;
+use tpm_mock::{AttestationContext, Error, LabCa, Quote, Sha256Digest, Tpm};
 
 const HOST: &str = "02:00:00:00:00:01";
 const CREDENTIAL: [u8; 32] = [0x2a; 32];
@@ -52,10 +52,10 @@ fn tpm2_available() -> bool {
     }
 }
 
-fn make_credential(directory: &Path, tpm: &Tpm) -> (Vec<u8>, Vec<u8>) {
-    let ek_len = u16::try_from(tpm.ek_public().len()).unwrap();
+fn make_credential(directory: &Path, attestation: &AttestationContext) -> (Vec<u8>, Vec<u8>) {
+    let ek_len = u16::try_from(attestation.ek_public().len()).unwrap();
     let mut ek = ek_len.to_be_bytes().to_vec();
-    ek.extend_from_slice(tpm.ek_public());
+    ek.extend_from_slice(attestation.ek_public());
     fs::write(directory.join("ek.pub"), ek).unwrap();
     fs::write(directory.join("credential"), CREDENTIAL).unwrap();
     let output = Command::new("tpm2")
@@ -68,7 +68,7 @@ fn make_credential(directory: &Path, tpm: &Tpm) -> (Vec<u8>, Vec<u8>) {
             "-s",
             "credential",
             "-n",
-            &hex::encode(tpm.ak_name()),
+            &hex::encode(attestation.ak_name()),
             "-o",
             "challenge",
         ])
@@ -190,6 +190,14 @@ fn check_quote(directory: &Path, qualification: &[u8]) -> Output {
         .unwrap()
 }
 
+fn write_quote(directory: &Path, key: &[u8], eventlog: &[u8], quote: &Quote) {
+    fs::write(directory.join("ak.pem"), key).unwrap();
+    fs::write(directory.join("quote"), quote.message.as_ref()).unwrap();
+    fs::write(directory.join("signature"), quote.signature.as_ref()).unwrap();
+    fs::write(directory.join("pcrs"), checker_pcr_file(&quote.pcrs)).unwrap();
+    fs::write(directory.join("eventlog"), eventlog).unwrap();
+}
+
 #[test]
 fn tpm2_tools_activates_and_verifies_the_quote_and_boot_log() {
     if !tpm2_available() {
@@ -198,48 +206,44 @@ fn tpm2_tools_activates_and_verifies_the_quote_and_boot_log() {
     let workspace = TempDir::new().unwrap();
     let directory = workspace.path();
     let ca = LabCa::generate().unwrap();
-    let ek = Arc::new(ca.issue_ek(HOST).unwrap());
-    let mut tpm = Tpm::new(Arc::clone(&ek), "firmware1", PCR_COUNT).unwrap();
-    let (blob, seed) = make_credential(directory, &tpm);
+    let tpm = Tpm::new(ca.issue_ek(HOST).unwrap());
+    let mut attestation = tpm.begin_attestation("firmware1", PCR_COUNT).unwrap();
+    let (blob, seed) = make_credential(directory, &attestation);
 
     let mut malformed = blob.clone();
     malformed[1] = 31;
     assert!(matches!(
-        tpm.activate(&malformed, &seed),
-        Err(Error::ChallengeFormat)
+        attestation.activate(&malformed, &seed),
+        Err(Error::Protocol(ProtocolError::ChallengeFormat))
     ));
     let mut tampered = blob.clone();
     let last_ciphertext_byte = tampered.last_mut().unwrap();
     *last_ciphertext_byte ^= 1;
     assert!(matches!(
-        tpm.activate(&tampered, &seed),
-        Err(Error::Activation)
+        attestation.activate(&tampered, &seed),
+        Err(Error::Protocol(ProtocolError::Activation))
     ));
-    let mut restarted = Tpm::new(ek, "firmware2", PCR_COUNT).unwrap();
-    assert_eq!(restarted.ek_public(), tpm.ek_public());
-    assert_ne!(restarted.ak_name(), tpm.ak_name());
+    let mut restarted = tpm.begin_attestation("firmware2", PCR_COUNT).unwrap();
+    assert_eq!(restarted.ek_public(), attestation.ek_public());
+    assert_ne!(restarted.ak_name(), attestation.ak_name());
     assert!(matches!(
         restarted.activate(&blob, &seed),
-        Err(Error::Activation)
+        Err(Error::Protocol(ProtocolError::Activation))
     ));
 
-    let checker_key = checker_public_key(tpm.ak_public());
-    let eventlog = tpm.eventlog().to_vec();
-    let mut activated = tpm.activate(&blob, &seed).unwrap();
+    let checker_key = checker_public_key(attestation.ak_public());
+    let eventlog = attestation.eventlog().to_vec();
+    let mut activated = attestation.activate(&blob, &seed).unwrap();
     assert_eq!(activated.credential(), &CREDENTIAL);
     assert!(matches!(
         activated.quote(&[0; 65]),
-        Err(Error::QualificationTooLarge)
+        Err(Error::Protocol(ProtocolError::QualificationTooLarge))
     ));
     let quote = activated.quote(&QUALIFICATION).unwrap();
     assert_eq!(quote.pcrs.len(), usize::from(PCR_COUNT));
 
+    write_quote(directory, &checker_key, &eventlog, &quote);
     let signature_path = directory.join("signature");
-    fs::write(directory.join("ak.pem"), checker_key).unwrap();
-    fs::write(directory.join("quote"), quote.message.as_ref()).unwrap();
-    fs::write(&signature_path, quote.signature.as_ref()).unwrap();
-    fs::write(directory.join("pcrs"), checker_pcr_file(&quote.pcrs)).unwrap();
-    fs::write(directory.join("eventlog"), &eventlog).unwrap();
     assert_success(check_quote(directory, &QUALIFICATION));
     assert!(!check_quote(directory, &[0; 24]).status.success());
 
@@ -261,4 +265,32 @@ fn tpm2_tools_activates_and_verifies_the_quote_and_boot_log() {
         .unwrap();
     assert_ne!(changed.pcrs[0], quote.pcrs[0]);
     assert_eq!(changed.pcrs[1..], quote.pcrs[1..]);
+}
+
+#[test]
+fn tpm2_tools_verify_a_post_clear_quote_only_with_the_new_ak() {
+    if !tpm2_available() {
+        return;
+    }
+    let workspace = TempDir::new().unwrap();
+    let directory = workspace.path();
+    let ca = LabCa::generate().unwrap();
+    let tpm = Tpm::new(ca.issue_ek(HOST).unwrap());
+    let previous = tpm.begin_attestation("firmware1", PCR_COUNT).unwrap();
+    let previous_key = checker_public_key(previous.ak_public());
+
+    tpm.clear();
+
+    let mut reenrolled = tpm.begin_attestation("firmware1", PCR_COUNT).unwrap();
+    let (blob, seed) = make_credential(directory, &reenrolled);
+    let mut activated = reenrolled.activate(&blob, &seed).unwrap();
+    assert_eq!(activated.credential(), &CREDENTIAL);
+    let quote = activated.quote(&QUALIFICATION).unwrap();
+
+    // Keep the pre-clear boot log and change only the key used by checkquote.
+    let new_key = checker_public_key(reenrolled.ak_public());
+    write_quote(directory, &new_key, previous.eventlog(), &quote);
+    assert_success(check_quote(directory, &QUALIFICATION));
+    fs::write(directory.join("ak.pem"), previous_key).unwrap();
+    assert!(!check_quote(directory, &QUALIFICATION).status.success());
 }

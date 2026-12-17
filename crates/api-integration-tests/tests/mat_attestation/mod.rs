@@ -15,8 +15,6 @@
  * limitations under the License.
  */
 
-use std::sync::Arc;
-
 use api_test_helper::utils::{LOCALHOST_CERTS, TestApiServerArgs};
 use api_test_helper::{IntegrationTestEnvironment, utils};
 use bmc_mock::mac_address_pool::{MacAddressPool, PoolConfig};
@@ -37,7 +35,7 @@ use rpc::protos::measured_boot::{
     ShowMeasurementReportsForMachineRequest,
 };
 use tokio_util::sync::CancellationToken;
-use tpm_mock::{EndorsementKey, LabCa};
+use tpm_mock::{LabCa, Tpm};
 
 /// With attestation disabled, a TPM-equipped host receives a machine certificate
 /// without creating a measurement report.
@@ -66,8 +64,8 @@ fn mat_discovery_gets_certificate_with_attestation_disabled() -> Result<()> {
 }
 
 /// Trusting the EK issuer alone must not grant a machine certificate.
-/// Approval covers the measured firmware, so the same host is denied again
-/// when it boots firmware with different, unapproved measurements.
+/// Approval follows the host and measured firmware across a TPM clear.
+/// The same host is denied again when it boots unapproved firmware.
 #[test]
 fn mat_discovery_enforces_attestation() -> Result<()> {
     with_mat("api_test_mat_attestation_enabled", true, async |mat| {
@@ -103,6 +101,20 @@ fn mat_discovery_enforces_attestation() -> Result<()> {
             ..Default::default()
         })
         .await?;
+
+        // The old AK can no longer activate Core's challenge. A fresh AK must
+        // still authenticate the same host against the already approved report.
+        let before_clear = mat.discovery_data("firmware1")?;
+        mat.tpm.clear();
+        let Err(ClientApiError::Tpm(error)) =
+            mat.client.discover_machine(&mat.host, before_clear).await
+        else {
+            bail!("expected the cleared attestation key to be unusable");
+        };
+        assert!(matches!(
+            error.downcast_ref::<tpm_mock::Error>(),
+            Some(tpm_mock::Error::AttestationKeyCleared)
+        ));
 
         let discovery = mat
             .client
@@ -144,7 +156,7 @@ struct MatDiscovery {
     client: ApiClient,
     host: MachineInfo,
     machine_interface_id: MachineInterfaceId,
-    ek: Arc<EndorsementKey>,
+    tpm: Tpm,
     ca_cert: Vec<u8>,
 }
 
@@ -153,7 +165,7 @@ impl MatDiscovery {
         Ok(MockDiscoveryData {
             machine_interface_id: self.machine_interface_id,
             tpm_ek_certificate: None,
-            tpm: Some(BootTpm::new(Arc::clone(&self.ek), measurement)?),
+            tpm: Some(BootTpm::new(&self.tpm, measurement)?),
         })
     }
 }
@@ -247,7 +259,7 @@ async fn prepare_mat(env: &IntegrationTestEnvironment) -> Result<MatDiscovery> {
         .await?;
     let host = HostMachineInfo::new(hw_type, vec![dpu.clone()], &mut mac_pool, pool_config);
     let ca = LabCa::generate()?;
-    let ek = Arc::new(ca.issue_ek(&host.bmc_mac_address.to_string())?);
+    let tpm = Tpm::new(ca.issue_ek(&host.bmc_mac_address.to_string())?);
     // DPU discovery creates the predicted host and its admin interface.
     client
         .discover_machine(
@@ -269,7 +281,7 @@ async fn prepare_mat(env: &IntegrationTestEnvironment) -> Result<MatDiscovery> {
         client,
         host: MachineInfo::Host(host),
         machine_interface_id: host_interface.id,
-        ek,
+        tpm,
         ca_cert: ca.certificate_der().to_vec(),
     })
 }

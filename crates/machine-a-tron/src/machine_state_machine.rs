@@ -23,8 +23,8 @@ use std::time::Duration;
 
 use bmc_mock::injection::InjectionStore;
 use bmc_mock::{
-    ActionError, BmcEvent, BmcState, Callbacks, DeviceEffect, DpuOsImage, HostnameQuerying,
-    MachineInfo, ResourceResetType,
+    ActionError, BmcEvent, BmcEventEffect, BmcState, Callbacks, DeviceEffect, DpuOsImage,
+    HostnameQuerying, MachineInfo, ResourceResetType,
 };
 use carbide_network::virtualization::build_dual_stack_list;
 use carbide_uuid::machine::{DpuMachineId, InvalidMachineType, MachineId, MachineInterfaceId};
@@ -37,6 +37,7 @@ use rpc::forge_agent_control_response::Action;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
+use tpm_mock::Tpm;
 use uuid::Uuid;
 
 use crate::api_client::{ClientApiError, DpuNetworkStatusArgs, MockDiscoveryData};
@@ -151,6 +152,18 @@ fn initial_installed_os(is_dpu: bool, dpf_enabled: bool, recorded: OsImage) -> O
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScoutDiscoveryKind {
+    Initial,
+    AfterFirmwareUpdate,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScoutDiscovery {
+    Prepared(ScoutDiscoveryKind),
+    Registered(ScoutDiscoveryKind),
+}
+
 /// MachineStateMachine (yo dawg) models the state machine of a machine endpoint
 ///
 /// This code is in common between DPUs and Hosts.(ie. anything that has a BMC, boots via DHCP, can
@@ -188,6 +201,7 @@ pub(super) struct MachineStateMachine {
     machine_interface_id: Option<MachineInterfaceId>,
     dhcp_retry_deadline: Option<Instant>,
     machine_discovery_result: Option<MachineDiscoveryResult>,
+    scout_discovery: Option<ScoutDiscovery>,
 
     actions: VecDeque<FsmAction>,
     machine_info: MachineInfo,
@@ -504,6 +518,7 @@ impl MachineStateMachine {
             machine_interface_id: None,
             dhcp_retry_deadline: None,
             machine_discovery_result: None,
+            scout_discovery: None,
             installed_os,
             dpu_os_generation: 0,
             live_state: Arc::new(RwLock::new(live_state)),
@@ -556,6 +571,7 @@ impl MachineStateMachine {
             machine_interface_id: None,
             dhcp_retry_deadline: None,
             machine_discovery_result: None,
+            scout_discovery: None,
             machine_on_deadline: None,
             os_ready_deadline: None,
             power_off_deadline: None,
@@ -804,7 +820,9 @@ impl MachineStateMachine {
                         BmcEvent::BootCompleted => None,
                     };
                     if let Some(bmc_state) = &self.bmc_state {
-                        bmc_state.on_event(event);
+                        for effect in bmc_state.on_event(event) {
+                            self.apply_bmc_event_effect(effect);
+                        }
                         if let Some(command) = completed_command {
                             bmc_state.record_power_command_completed(command);
                         }
@@ -870,9 +888,10 @@ impl MachineStateMachine {
                     }
                 }
                 FsmAction::AgentControlRequest(os_image) => {
-                    match self.agent_control_request(*os_image).await {
+                    let os_image = *os_image;
+                    match self.agent_control_request(os_image).await {
                         Ok(_) => {
-                            if *os_image == OsImage::Scout && self.scout_stream.is_none() {
+                            if os_image == OsImage::Scout && self.scout_stream.is_none() {
                                 let machine_id = self
                                     .machine_discovery_result
                                     .as_ref()
@@ -890,6 +909,7 @@ impl MachineStateMachine {
                         }
                         Err(MachineStateError::MachineNotFound(machine_id)) => {
                             tracing::warn!(%machine_id, "Machine not found during agent control, likely force deleted");
+                            self.scout_discovery = None;
                             self.scout_stream = None;
                             self.actions.pop_front();
                             self.live_state.write().unwrap().tenant_network_config = None;
@@ -938,6 +958,7 @@ impl MachineStateMachine {
                     self.actions.pop_front();
                     self.machine_interface_id = None;
                     self.machine_discovery_result = None;
+                    self.scout_discovery = None;
                     self.dpu_dhcp_relay_handle = None;
                     self.live_state.write().unwrap().tenant_network_config = None;
                     self.scout_stream = None;
@@ -946,6 +967,16 @@ impl MachineStateMachine {
         }
         self.update_live_state();
         None
+    }
+
+    fn apply_bmc_event_effect(&self, effect: BmcEventEffect) {
+        match effect {
+            BmcEventEffect::ClearTpm => {
+                if let Some(tpm) = self.host_tpm() {
+                    tpm.clear();
+                }
+            }
+        }
     }
 
     /// Use a newly started BMC. A DPU's BMC learns the installed image and
@@ -1241,7 +1272,7 @@ impl MachineStateMachine {
         }
     }
 
-    async fn agent_control_request(&self, os_image: OsImage) -> Result<(), MachineStateError> {
+    async fn agent_control_request(&mut self, os_image: OsImage) -> Result<(), MachineStateError> {
         let machine_id = self
             .machine_discovery_result
             .as_ref()
@@ -1265,16 +1296,31 @@ impl MachineStateMachine {
     }
 
     async fn handle_agent_control_response(
-        &self,
+        &mut self,
         os_image: OsImage,
         machine_id: MachineId,
         control_response: &ForgeAgentControlResponse,
     ) -> Result<(), MachineStateError> {
-        match &control_response.action {
-            Some(Action::Discovery(_) | Action::Rediscovery(_)) => {
-                self.send_discovery_complete(&machine_id).await?
+        let Some(action) = &control_response.action else {
+            return Ok(());
+        };
+        if !matches!(
+            action,
+            Action::Discovery(_) | Action::Rediscovery(_) | Action::Retry(_)
+        ) {
+            self.scout_discovery = None;
+        }
+        match action {
+            Action::Discovery(_) | Action::Rediscovery(_) => {
+                let kind = if matches!(action, Action::Discovery(_)) {
+                    ScoutDiscoveryKind::Initial
+                } else {
+                    ScoutDiscoveryKind::AfterFirmwareUpdate
+                };
+                self.complete_scout_discovery(os_image, &machine_id, kind)
+                    .await?;
             }
-            Some(Action::Measure(_))
+            Action::Measure(_)
                 if os_image == OsImage::Scout && self.app_context.app_config.tpm.is_some() =>
             {
                 // Scout repeats enrollment for Measure. On failure the next control poll
@@ -1283,7 +1329,7 @@ impl MachineStateMachine {
                     tracing::warn!(%machine_id, %error, "Host measurement requested by Scout control failed");
                 }
             }
-            Some(Action::MachineValidation(_)) if os_image == OsImage::Scout => {
+            Action::MachineValidation(_) if os_image == OsImage::Scout => {
                 if let Some(validation_id) = get_validation_id(control_response) {
                     self.app_context
                         .api_client()
@@ -1291,7 +1337,7 @@ impl MachineStateMachine {
                         .await?;
                 }
             }
-            Some(Action::Reset(_)) if os_image == OsImage::Scout => {
+            Action::Reset(_) if os_image == OsImage::Scout => {
                 tracing::debug!("Got Reset action in scout image, sending cleanup_complete");
                 // Wait a bit before confirming the cleanup in order to mimic real
                 // cleanup and give the tests a higher chance to observe teh cleanup state
@@ -1301,7 +1347,7 @@ impl MachineStateMachine {
                     .cleanup_complete(&machine_id)
                     .await?;
             }
-            Some(Action::Noop(_)) => {}
+            Action::Noop(_) | Action::Retry(_) => {}
             _ => {
                 tracing::warn!(
                     action = ?control_response.action,
@@ -1312,6 +1358,31 @@ impl MachineStateMachine {
         }
         Ok(())
     }
+
+    async fn complete_scout_discovery(
+        &mut self,
+        os_image: OsImage,
+        machine_id: &MachineId,
+        kind: ScoutDiscoveryKind,
+    ) -> Result<(), MachineStateError> {
+        // Core can repeat the same offer until its controller advances. After
+        // registration succeeds, only the completion RPC needs to be repeated.
+        if os_image == OsImage::Scout
+            && matches!(self.machine_info, MachineInfo::Host(_))
+            && self.app_context.app_config.tpm.is_some()
+            && self.scout_discovery != Some(ScoutDiscovery::Registered(kind))
+        {
+            if self.scout_discovery != Some(ScoutDiscovery::Prepared(kind)) {
+                self.require_host_tpm()?.clear();
+                self.scout_discovery = Some(ScoutDiscovery::Prepared(kind));
+            }
+            self.run_machine_discovery().await?;
+            self.scout_discovery = Some(ScoutDiscovery::Registered(kind));
+        }
+        self.send_discovery_complete(machine_id).await?;
+        Ok(())
+    }
+
     async fn dpu_agent_network_observation(
         &mut self,
     ) -> Result<Option<DpuDhcpRelayHandle>, MachineStateError> {
@@ -1488,21 +1559,14 @@ impl MachineStateMachine {
         let (tpm, tpm_ek_certificate) = match (&self.machine_info, &self.app_context.app_config.tpm)
         {
             (MachineInfo::Host(_), Some(config)) => {
-                let ek = match &self.live_state.read().unwrap().tpm_identity {
-                    TpmIdentity::Active(ek) => Arc::clone(ek),
-                    TpmIdentity::Stored { .. } => {
-                        return Err(ClientApiError::Tpm(eyre::eyre!(
-                            "host TPM identity was not initialized"
-                        ))
-                        .into());
-                    }
-                };
+                let host_tpm = self.require_host_tpm()?;
                 // Generating a fresh attestation key must not block the actor runtime.
                 let measurement = config.measurement.clone();
-                let boot = tokio::task::spawn_blocking(move || BootTpm::new(ek, &measurement))
-                    .await
-                    .map_err(|err| ClientApiError::Tpm(err.into()))?
-                    .map_err(ClientApiError::Tpm)?;
+                let boot =
+                    tokio::task::spawn_blocking(move || BootTpm::new(&host_tpm, &measurement))
+                        .await
+                        .map_err(|err| ClientApiError::Tpm(err.into()))?
+                        .map_err(ClientApiError::Tpm)?;
                 (Some(boot), None)
             }
             (MachineInfo::Host(_), None) => {
@@ -1529,6 +1593,19 @@ impl MachineStateMachine {
             "discover_machine completed",
         );
         Ok(machine_discovery_result)
+    }
+
+    fn host_tpm(&self) -> Option<Tpm> {
+        match &self.live_state.read().unwrap().tpm_identity {
+            TpmIdentity::Active(tpm) => Some(tpm.clone()),
+            TpmIdentity::Stored { .. } => None,
+        }
+    }
+
+    fn require_host_tpm(&self) -> Result<Tpm, ClientApiError> {
+        self.host_tpm().ok_or_else(|| {
+            ClientApiError::Tpm(eyre::eyre!("host TPM identity was not initialized"))
+        })
     }
 
     // Machine-a-tron receives the compatibility fields from the agent-facing response.
@@ -2446,59 +2523,312 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn scout_measure_action_attempts_enrollment_only_with_tpm_simulation() {
-        let ca = tpm_mock::LabCa::generate().unwrap();
-        let tpm = crate::TpmConfig {
+    fn test_tpm_config() -> crate::TpmConfig {
+        crate::TpmConfig {
             ca_key_path: None,
             measurement: "firmware1".into(),
-        };
-        let machine_id = MachineId::new(MachineIdSource::Tpm, [0; 32], MachineType::Host);
-        let response = ForgeAgentControlResponse::measure();
+        }
+    }
 
-        for (tpm, expected_attempts) in [(None, 0), (Some(tpm), 1)] {
-            let simulate_tpm = tpm.is_some();
+    fn test_tpm_host(
+        app_context: Arc<MachineATronContext>,
+        ca: Option<&tpm_mock::LabCa>,
+    ) -> MachineStateMachine {
+        let config = app_context.app_config.machines["config"].clone();
+        let mac = MacAddress::new([2, 0, 0, 0, 0, 0]);
+        let pool_config = MacAddressPoolConfig::new(mac, 24).unwrap();
+        let mut mac_pool = MacAddressPool::new_pool(pool_config);
+        let host = HostMachineInfo::new(config.hw_type, Vec::new(), &mut mac_pool, pool_config);
+        let host_id = host.bmc_mac_address.to_string();
+        let (bmc_command_tx, _bmc_command_rx) = mpsc::unbounded_channel();
+        let machine = MachineStateMachine::new(
+            MachineInfo::Host(host),
+            config,
+            app_context,
+            bmc_command_tx,
+            Some(vec![1].into()),
+            None,
+            Uuid::new_v4(),
+        );
+        if let Some(ca) = ca {
+            machine
+                .live_state
+                .write()
+                .unwrap()
+                .tpm_identity
+                .initialize(ca, &host_id)
+                .unwrap();
+        }
+        machine
+    }
+
+    fn attestation_key_was_cleared(attestation: &mut tpm_mock::AttestationContext) -> bool {
+        // The mock rejects a cleared key before decoding the challenge.
+        matches!(
+            attestation.activate(&[], &[]),
+            Err(tpm_mock::Error::AttestationKeyCleared)
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scout_measure_and_cleanup_do_not_clear_tpm() {
+        let ca = tpm_mock::LabCa::generate().unwrap();
+        let machine_id = MachineId::new(MachineIdSource::Tpm, [0; 32], MachineType::Host);
+
+        for (simulate_tpm, expected_attempts) in [(false, 0), (true, 1)] {
             let calls = Arc::new(AtomicUsize::new(0));
             let mut app_context = MachineATronContext::for_test();
             let context = Arc::get_mut(&mut app_context).unwrap();
-            context.app_config.tpm = tpm;
+            context.app_config.tpm = simulate_tpm.then(test_tpm_config);
             context.carbide_api_client = CarbideApiClient::build(
                 AdmissionRejectingApi(calls.clone()),
                 carbide_instrument::Instrumentation::noop(),
             );
-            let config = context.app_config.machines["config"].clone();
-            let mac = MacAddress::new([2, 0, 0, 0, 0, 0]);
-            let pool_config = MacAddressPoolConfig::new(mac, 24).unwrap();
-            let mut mac_pool = MacAddressPool::new_pool(pool_config);
-            let host = HostMachineInfo::new(config.hw_type, Vec::new(), &mut mac_pool, pool_config);
-            let host_id = host.bmc_mac_address.to_string();
-            let (bmc_command_tx, _bmc_command_rx) = mpsc::unbounded_channel();
-            let mut machine = MachineStateMachine::new(
-                MachineInfo::Host(host),
-                config,
-                app_context,
-                bmc_command_tx,
-                Some(vec![1].into()),
-                None,
-                Uuid::new_v4(),
-            );
+            let mut machine = test_tpm_host(app_context, simulate_tpm.then_some(&ca));
             machine.machine_interface_id = Some(MachineInterfaceId::new());
-            if simulate_tpm {
+            let mut old_attestation = simulate_tpm.then(|| {
                 machine
-                    .live_state
-                    .write()
+                    .host_tpm()
                     .unwrap()
-                    .tpm_identity
-                    .initialize(&ca, &host_id)
-                    .unwrap();
-            }
+                    .begin_attestation("firmware1", 12)
+                    .unwrap()
+            });
 
             // Admission failure must return control to the poll loop after one attempt.
             machine
-                .handle_agent_control_response(OsImage::Scout, machine_id, &response)
+                .handle_agent_control_response(
+                    OsImage::Scout,
+                    machine_id,
+                    &ForgeAgentControlResponse::measure(),
+                )
                 .await
                 .unwrap();
             assert_eq!(calls.load(Ordering::SeqCst), expected_attempts);
+            if let Some(attestation) = &mut old_attestation {
+                assert!(!attestation_key_was_cleared(attestation));
+            }
+
+            let result = machine
+                .handle_agent_control_response(
+                    OsImage::Scout,
+                    machine_id,
+                    &ForgeAgentControlResponse::reset(),
+                )
+                .await;
+            assert!(result.is_err());
+            assert_eq!(calls.load(Ordering::SeqCst), expected_attempts + 1);
+            if let Some(attestation) = &mut old_attestation {
+                assert!(!attestation_key_was_cleared(attestation));
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct InProcessDiscoveryApi(std::sync::Mutex<CarbideClientT>);
+
+    #[async_trait::async_trait]
+    impl tonic_client_wrapper::ConnectionProvider<CarbideClientT> for InProcessDiscoveryApi {
+        async fn provide_connection(&self) -> Result<CarbideClientT, tonic::Status> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+
+        async fn connection_is_stale(&self, _: std::time::SystemTime) -> bool {
+            false
+        }
+
+        fn connection_url(&self) -> &str {
+            "https://api.test"
+        }
+    }
+
+    #[tokio::test]
+    async fn scout_discovery_clears_once_across_retries_and_duplicate_offers() {
+        use rpc::carbide_tls_client::TransportError;
+        use rpc::forge::MachineDiscoveryCompletedResponse;
+        use tonic::body::Body;
+        use tower::ServiceExt;
+
+        use crate::api_client::grpc_response;
+
+        let ca = tpm_mock::LabCa::generate().unwrap();
+        let machine_id = MachineId::new(MachineIdSource::Tpm, [0; 32], MachineType::Host);
+        let mut app_context = MachineATronContext::for_test();
+        let replies = Arc::new(std::sync::Mutex::new(VecDeque::<(
+            &str,
+            hyper::Response<Body>,
+        )>::new()));
+        let pending = replies.clone();
+        let transport = tower::service_fn(move |request: hyper::Request<Body>| {
+            let (path, response) = pending
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("expected an RPC");
+            assert_eq!(request.uri().path(), path);
+            std::future::ready(Ok::<_, TransportError>(response))
+        });
+        let context = Arc::get_mut(&mut app_context).unwrap();
+        context.app_config.tpm = Some(test_tpm_config());
+        context.carbide_api_client = CarbideApiClient::build(
+            InProcessDiscoveryApi(std::sync::Mutex::new(CarbideClientT::new(
+                transport.boxed_clone(),
+            ))),
+            carbide_instrument::Instrumentation::noop(),
+        );
+        let mut machine = test_tpm_host(app_context, Some(&ca));
+        machine.machine_interface_id = Some(MachineInterfaceId::new());
+        let host_tpm = machine.host_tpm().unwrap();
+        let discover_machine = rpc::service_path!("DiscoverMachine");
+        let discovery_completed = rpc::service_path!("DiscoveryCompleted");
+        let registration = MachineDiscoveryResult {
+            machine_id: Some(machine_id),
+            machine_certificate: Some(Default::default()),
+            ..Default::default()
+        };
+        let unavailable = || tonic::Status::unavailable("try again").into_http::<Body>();
+        let acknowledged = || grpc_response(MachineDiscoveryCompletedResponse {}).map(Body::new);
+
+        for response in [
+            ForgeAgentControlResponse::discovery(),
+            ForgeAgentControlResponse {
+                action: Some(Action::Rediscovery(
+                    rpc::forge_agent_control_response::Discovery {},
+                )),
+                ..Default::default()
+            },
+        ] {
+            replies.lock().unwrap().extend([
+                (discover_machine, unavailable()),
+                (
+                    discover_machine,
+                    grpc_response(registration.clone()).map(Body::new),
+                ),
+                (discovery_completed, unavailable()),
+                (discovery_completed, acknowledged()),
+                (discovery_completed, acknowledged()),
+            ]);
+            let mut old_attestation = host_tpm.begin_attestation("firmware1", 12).unwrap();
+            assert!(matches!(
+                machine
+                    .handle_agent_control_response(OsImage::Scout, machine_id, &response)
+                    .await,
+                Err(MachineStateError::ClientApi(ClientApiError::InvocationError(status)))
+                    if status.code() == tonic::Code::Unavailable
+            ));
+            assert!(attestation_key_was_cleared(&mut old_attestation));
+
+            let mut prepared_attestation = host_tpm.begin_attestation("firmware1", 12).unwrap();
+            for poll in [
+                ForgeAgentControlResponse::default(),
+                ForgeAgentControlResponse::retry(),
+            ] {
+                machine
+                    .handle_agent_control_response(OsImage::Scout, machine_id, &poll)
+                    .await
+                    .unwrap();
+            }
+            assert!(matches!(
+                machine
+                    .handle_agent_control_response(OsImage::Scout, machine_id, &response)
+                    .await,
+                Err(MachineStateError::ClientApi(ClientApiError::InvocationError(status)))
+                    if status.code() == tonic::Code::Unavailable
+            ));
+            assert!(!attestation_key_was_cleared(&mut prepared_attestation));
+            for _ in 0..2 {
+                machine
+                    .handle_agent_control_response(OsImage::Scout, machine_id, &response)
+                    .await
+                    .unwrap();
+                assert!(!attestation_key_was_cleared(&mut prepared_attestation));
+            }
+            assert!(replies.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn staged_dell_tpm_clear_applies_at_next_host_boot() {
+        use axum::body::Body;
+        use axum::http::{Method, Request, StatusCode};
+        use tower::ServiceExt;
+
+        let ca = tpm_mock::LabCa::generate().unwrap();
+        for simulate_tpm in [false, true] {
+            let mut app_context = MachineATronContext::for_test();
+            Arc::get_mut(&mut app_context).unwrap().app_config.tpm =
+                simulate_tpm.then(test_tpm_config);
+            let mut machine = test_tpm_host(app_context, simulate_tpm.then_some(&ca));
+            let host_tpm = simulate_tpm.then(|| machine.host_tpm().unwrap());
+            let mut old_attestation = host_tpm
+                .as_ref()
+                .map(|tpm| tpm.begin_attestation("firmware1", 12).unwrap());
+            let certificate = machine
+                .live_state
+                .read()
+                .unwrap()
+                .tpm_identity
+                .certificate();
+            let callbacks = LiveStateCallbacks::new(
+                machine.live_state.clone(),
+                machine.bmc_command_channel.clone(),
+            );
+            let (router, bmc_state) = bmc_mock::machine_router(
+                &machine.machine_info,
+                Arc::new(callbacks),
+                "test-host".into(),
+                false,
+                Default::default(),
+            );
+            machine.attach_bmc_state(bmc_state);
+            machine.set_installed_os(OsImage::Scout);
+            machine.fsm = MachineFsm::init(true, false).0.event(Event::DhcpComplete).0;
+            machine.actions.clear();
+            machine.fsm_event(Event::TimerAlert(Timer::MachineOn));
+            assert!(machine.process_actions().await.is_none());
+
+            let response = router
+                .oneshot(
+                    Request::builder()
+                        .method(Method::PATCH)
+                        .uri("/redfish/v1/Systems/System.Embedded.1/Bios/Settings")
+                        .header("Content-Type", "application/json")
+                        .body(Body::from(r#"{"Attributes":{"Tpm2Hierarchy":"Clear"}}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+
+            for reboot in 0..2 {
+                machine
+                    .set_system_power(ResourceResetType::ForceRestart)
+                    .unwrap();
+                assert!(machine.process_actions().await.is_none());
+                machine.fsm_event(Event::TimerAlert(Timer::PowerCycle));
+                assert!(machine.process_actions().await.is_none());
+                if let Some(attestation) = &mut old_attestation {
+                    assert!(!attestation_key_was_cleared(attestation));
+                }
+
+                machine.fsm_event(Event::TimerAlert(Timer::MachineOn));
+                assert!(machine.process_actions().await.is_none());
+                assert_eq!(machine.installed_os, OsImage::Scout);
+                assert_eq!(
+                    machine
+                        .live_state
+                        .read()
+                        .unwrap()
+                        .tpm_identity
+                        .certificate(),
+                    certificate
+                );
+                if let Some(attestation) = &mut old_attestation {
+                    assert_eq!(attestation_key_was_cleared(attestation), reboot == 0);
+                }
+                old_attestation = host_tpm
+                    .as_ref()
+                    .map(|tpm| tpm.begin_attestation("firmware1", 12).unwrap());
+            }
         }
     }
 

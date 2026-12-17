@@ -87,6 +87,10 @@ const HPE_FACTORY_RESET_TYPE: &str = "Default";
 fn oem_patch(oem: &Oem, manager_id: &str) -> serde_json::Value {
     match oem {
         Oem::Dell => json!({
+            "Links": {"Oem": {"Dell": {
+                "DellJobService": {"@odata.id": redfish::oem::dell::idrac::JOB_SERVICE},
+                "Jobs": {"@odata.id": redfish::oem::dell::idrac::CONFIGURATION_JOBS},
+            }}},
             "Oem": {
                 "Dell": {
                     // Required by libredfish; nv-redfish bundles no DelliDRACCard CSDL.
