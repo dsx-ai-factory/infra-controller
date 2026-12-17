@@ -2205,17 +2205,22 @@ pub struct DpfConfig {
     /// endpoints plus fixed allocations.
     #[serde(default = "default_dpf_pf_total_sf_reserved")]
     pub pf_total_sf_reserved: u32,
-    /// Chains the DHCP server on every static VF (VF0 through VF13) for topology-free BF3,
-    /// BF3 GB200 and generic BF4 deployments, instead of only the legacy VF0 through VF7 subset.
+    /// Claims every static VF (VF0 through VF15) with HBN and DHCP for topology-free BF3, BF3
+    /// GB200 and generic BF4 deployments, instead of only the legacy VF0 through VF13 HBN
+    /// inventory with its VF0 through VF7 DHCP subset. VFs at or above `dpu_config.num_of_vfs`
+    /// are still omitted, and VF15 is the highest VF claimed, matching the intercept-bridging
+    /// bound.
     ///
     /// Defaults to false, which keeps existing ServiceInterfaces and SF use unchanged. When true,
-    /// each retained VF8 through VF13 gains one DHCP ServiceInterface and consumes one more SF,
-    /// so the managed endpoints must fit `pf_total_sf_reserved`. NICo counts 33 endpoints for
-    /// BF3 or 34 for generic BF4 with the default 16-VF inventory and rejects a smaller pool at
-    /// startup; DPF and DPU services can use a few SFs that NICo does not count, so use 40.
-    /// Enabling or disabling it on a site with ingested DPUs is an inventory transition that
-    /// requires controlled cleanup and DPU re-ingestion. Ignored when intercept bridging is
-    /// configured, which already chains DHCP on every selected VF, and for BF4 Astra.
+    /// each retained VF8 through VF13 gains one DHCP ServiceInterface and one SF, and VF14 and
+    /// VF15 each gain an HBN and a DHCP ServiceInterface and two SFs. NICo counts 37 endpoints
+    /// for BF3 or 38 for generic BF4 with the default 16-VF inventory and rejects a smaller
+    /// `pf_total_sf_reserved` at startup; use 48 to leave room for SFs that DPF and DPU services
+    /// use without NICo counting them. VF14 and VF15 also lower the number of service-VPC slots
+    /// that fit HBN's 32-interface limit by two. Enabling or disabling it on a site with ingested
+    /// DPUs is an inventory transition that requires controlled cleanup and DPU re-ingestion.
+    /// Ignored when intercept bridging is configured, which already chains DHCP on every selected
+    /// VF, and for BF4 Astra.
     #[serde(default)]
     pub dhcp_on_all_static_vfs: bool,
     /// Whether carbide automatically releases DPF maintenance holds for changed
