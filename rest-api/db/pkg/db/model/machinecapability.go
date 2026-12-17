@@ -715,19 +715,10 @@ func (mcd MachineCapabilitySQLDAO) GetByID(ctx context.Context, tx *db.Tx, id uu
 // setQueryWithFilter applies the MachineCapabilityFilterInput conditions shared by GetAll and GetAllDistinct
 func (mcd MachineCapabilitySQLDAO) setQueryWithFilter(filter MachineCapabilityFilterInput, query *bun.SelectQuery, machineCapabilityDAOSpan otrace.Span) *bun.SelectQuery {
 	if filter.MachineIDs != nil {
-		if len(filter.MachineIDs) == 1 {
-			query = query.Where("mc.machine_id = ?", filter.MachineIDs[0])
-		} else {
-			query = query.Where("mc.machine_id IN (?)", bun.In(filter.MachineIDs))
-		}
+		query = query.Where("mc.machine_id IN (?)", bun.In(filter.MachineIDs))
 	}
 	if filter.InstanceTypeIDs != nil {
-		if len(filter.InstanceTypeIDs) == 1 {
-			query = query.Where("mc.instance_type_id = ?", filter.InstanceTypeIDs[0])
-			cotel.SetAttribute(machineCapabilityDAOSpan, attribute.String("instance_type_id", filter.InstanceTypeIDs[0].String()))
-		} else {
-			query = query.Where("mc.instance_type_id IN (?)", bun.In(filter.InstanceTypeIDs))
-		}
+		query = query.Where("mc.instance_type_id IN (?)", bun.In(filter.InstanceTypeIDs))
 	}
 	if filter.CapabilityType != nil {
 		query = query.Where("mc.type = ?", *filter.CapabilityType)
@@ -751,6 +742,7 @@ func (mcd MachineCapabilitySQLDAO) setQueryWithFilter(filter MachineCapabilityFi
 	}
 	if filter.Count != nil {
 		query = query.Where("mc.count = ?", *filter.Count)
+		cotel.SetAttribute(machineCapabilityDAOSpan, attribute.Int("count", *filter.Count))
 	}
 	if filter.DeviceType != nil {
 		query = query.Where("mc.device_type = ?", *filter.DeviceType)
@@ -758,6 +750,7 @@ func (mcd MachineCapabilitySQLDAO) setQueryWithFilter(filter MachineCapabilityFi
 	}
 	if filter.InactiveDevices != nil {
 		query = query.Where("mc.inactive_devices = ?", filter.InactiveDevices)
+		cotel.SetAttribute(machineCapabilityDAOSpan, attribute.String("inactive_devices", fmt.Sprintf("%v", filter.InactiveDevices)))
 	}
 
 	return query

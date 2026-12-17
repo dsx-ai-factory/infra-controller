@@ -1091,8 +1091,8 @@ func TestManageMachine_UpdateMachinesInDB(t *testing.T) {
 				// Verify reported DPU count is correct
 				if tt.args.isDPUCountReported != nil && *tt.args.isDPUCountReported {
 					mctd1s, mctd1Total, mtdserr := mcDAO.GetAll(tt.args.ctx, nil, cdbm.MachineCapabilityFilterInput{
-						MachineIDs: []string{um1.ID},
-						Name:       cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeDPU),
+						MachineIDs:     []string{um1.ID},
+						CapabilityType: cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeDPU),
 					}, cdbp.PageInput{}, nil)
 					assert.Nil(t, mtdserr)
 					if mctd1Total > 0 {
