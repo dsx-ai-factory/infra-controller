@@ -108,7 +108,11 @@ fn absent_and_null_status_are_not_reported_as_current_or_empty() {
         json!({"outdated": null, "agentStatus": null, "conditions": null}),
     ] {
         let output = render_overview(&json!({"overview": [{"dpu": {"status": optional}}]}), false);
-        assert!(output.contains("Outdated status: not reported"));
+        assert!(
+            output
+                .lines()
+                .any(|line| line == "Outdated status: not reported")
+        );
         assert!(output.contains("Lifecycle conditions: not reported"));
         assert!(output.contains("Operational conditions: not reported"));
         assert!(output.contains("Agent conditions: not reported"));
@@ -165,7 +169,7 @@ fn terminal_colors_preserve_warning_text_and_all_diagnostics() {
     let ansi = regex::Regex::new(r"\x1b\[[0-9;]*m").unwrap();
     assert_eq!(ansi.replace_all(&colored, ""), plain);
     assert_tables_aligned(&plain);
-    assert!(plain.contains("WARNING: Outdated status: not reported (currentness unknown)"));
+    assert!(plain.contains("Outdated status: not reported"));
     assert!(plain.contains("another reset was ignored"));
 }
 

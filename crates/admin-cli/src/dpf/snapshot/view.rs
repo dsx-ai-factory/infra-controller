@@ -362,11 +362,7 @@ pub(super) fn render_overview(snapshot: &Value, color: bool) -> String {
         ));
         report.facts(identity);
         if !has_content(&status["outdated"]) {
-            report.text(
-                0,
-                "WARNING: Outdated status: not reported (currentness unknown)",
-                Tone::Warning,
-            );
+            report.text(0, "Outdated status: not reported", Tone::Plain);
         } else {
             report.heading("Outdated status");
             report.text(
