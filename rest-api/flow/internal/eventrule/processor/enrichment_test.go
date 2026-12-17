@@ -149,32 +149,28 @@ func TestEnrichClassifiesFailures(t *testing.T) {
 	}
 }
 
-func TestEnrichRackUsesResolvedResourceAsRack(t *testing.T) {
+func TestProcessor_enrichRackResource(t *testing.T) {
 	rackID := uuid.New()
-	inventory := &processorInventory{
-		rack: rack.New(deviceinfo.DeviceInfo{ID: rackID}, location.Location{}),
+	for _, tc := range []struct {
+		name     string
+		resource eventrule.Resource
+		ref      identifier.Identifier
+	}{
+		{name: "external ID", resource: eventrule.Resource{Kind: eventrule.ResourceKindRack, ExternalID: "rack-1"}, ref: identifier.Identifier{ExternalID: "rack-1"}},
+		{name: "canonical UUID", resource: eventrule.Resource{Kind: eventrule.ResourceKindRack, ID: rackID}, ref: identifier.Identifier{ID: rackID}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inventory := &processorInventory{
+				rack:        rack.New(deviceinfo.DeviceInfo{ID: rackID}, location.Location{}),
+				fullRackErr: errors.New("Rack status or NVL domains must not be read"),
+			}
+			processor := newTestProcessor(t, inventory, nil)
+			result, err := processor.enrichRackResource(t.Context(), tc.resource)
+			require.NoError(t, err)
+			require.Equal(t, eventrule.ResolvedResource{Kind: eventrule.ResourceKindRack, ID: rackID, RackID: rackID}, result)
+			require.Equal(t, tc.ref, inventory.rackRef)
+		})
 	}
-	processor := newTestProcessor(
-		t,
-		inventory,
-		nil,
-	)
-
-	result, err := processor.enrich(
-		context.Background(),
-		validEnvelope(eventrule.Resource{
-			Kind:       eventrule.ResourceKindRack,
-			ExternalID: "rack-1",
-		}),
-	)
-	require.NoError(t, err)
-	require.Equal(t, rackID, result.ID)
-	require.Equal(t, rackID, result.RackID)
-	require.Equal(
-		t,
-		identifier.Identifier{ExternalID: "rack-1"},
-		inventory.rackRef,
-	)
 }
 
 func validEnvelope(resource eventrule.Resource) eventrule.Envelope {
@@ -186,11 +182,20 @@ func validEnvelope(resource eventrule.Resource) eventrule.Envelope {
 }
 
 type processorInventory struct {
-	component  *component.Component
-	components []*component.Component
-	rack       *rack.Rack
-	rackRef    identifier.Identifier
-	err        error
+	fullRackErr error
+	component   *component.Component
+	components  []*component.Component
+	rack        *rack.Rack
+	rackRef     identifier.Identifier
+	err         error
+}
+
+func (f *processorInventory) ResolveRackID(_ context.Context, ref identifier.Identifier) (uuid.UUID, error) {
+	f.rackRef = ref
+	if f.rack == nil {
+		return uuid.Nil, f.err
+	}
+	return f.rack.Info.ID, f.err
 }
 
 func (f *processorInventory) GetComponentByID(
@@ -213,5 +218,8 @@ func (f *processorInventory) GetRackByIdentifier(
 	_ bool,
 ) (*rack.Rack, error) {
 	f.rackRef = reference
+	if f.fullRackErr != nil {
+		return nil, f.fullRackErr
+	}
 	return f.rack, f.err
 }

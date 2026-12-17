@@ -10,14 +10,23 @@ import (
 
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/operations"
 	pb "github.com/NVIDIA/infra-controller/rest-api/flow/pkg/proto/v1"
+	flowvalidation "github.com/NVIDIA/infra-controller/rest-api/flow/pkg/validation"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 // TaskOperationFrom converts a reusable typed task operation into its domain
-// representation.
+// representation, applying current request validation.
 func TaskOperationFrom(spec *pb.TaskOperation) (operations.Operation, error) {
 	if spec == nil || spec.GetOperation() == nil {
 		return nil, fmt.Errorf("task operation is required")
+	}
+	ruleID, err := OptionalUUIDFrom(spec.GetRuleId())
+	if err != nil {
+		return nil, fmt.Errorf("operation rule ID: %w", err)
+	}
+	ruleIDString := ""
+	if ruleID != nil {
+		ruleIDString = ruleID.String()
 	}
 
 	var operation operations.Operation
@@ -35,6 +44,7 @@ func TaskOperationFrom(spec *pb.TaskOperation) (operations.Operation, error) {
 		}
 
 		operation = &operations.PowerControlTaskInfo{
+			RuleID:                 ruleIDString,
 			Operation:              powerOperation,
 			Forced:                 powerOperationIsForced(powerOperation),
 			OverrideReadinessCheck: typed.PowerControl.GetOverrideReadinessCheck(),
@@ -51,21 +61,23 @@ func TaskOperationFrom(spec *pb.TaskOperation) (operations.Operation, error) {
 			return nil, err
 		}
 
-		startTime, err := pbTimestampUnixSeconds(typed.FirmwareControl.StartTime)
+		start, startTime, err := pbTimestampTimeAndUnixSeconds(typed.FirmwareControl.StartTime)
 		if err != nil {
 			return nil, fmt.Errorf("firmware control start time: %w", err)
 		}
 
-		endTime, err := pbTimestampUnixSeconds(typed.FirmwareControl.EndTime)
+		end, endTime, err := pbTimestampTimeAndUnixSeconds(typed.FirmwareControl.EndTime)
 		if err != nil {
 			return nil, fmt.Errorf("firmware control end time: %w", err)
 		}
 
-		if startTime != 0 && endTime != 0 && startTime >= endTime {
-			return nil, fmt.Errorf("firmware control start time must be before end time")
+		err = flowvalidation.ValidateUnixSecondTimeWindow(start, end)
+		if err != nil {
+			return nil, fmt.Errorf("firmware control %w", err)
 		}
 
 		operation = &operations.FirmwareControlTaskInfo{
+			RuleID:                 ruleIDString,
 			Operation:              firmwareOperation,
 			TargetVersion:          typed.FirmwareControl.GetTargetVersion(),
 			StartTime:              startTime,
@@ -86,7 +98,8 @@ func TaskOperationFrom(spec *pb.TaskOperation) (operations.Operation, error) {
 }
 
 // TaskOperationTo converts a domain task operation into the reusable typed
-// protobuf representation.
+// protobuf representation. Preserve legacy partial firmware windows on reads;
+// new policy requests are validated separately.
 func TaskOperationTo(operation operations.Operation) (*pb.TaskOperation, error) {
 	if operation == nil {
 		return nil, fmt.Errorf("task operation is required")
@@ -97,11 +110,16 @@ func TaskOperationTo(operation operations.Operation) (*pb.TaskOperation, error) 
 
 	switch typed := operation.(type) {
 	case *operations.PowerControlTaskInfo:
+		ruleID, err := taskOperationRuleIDTo(typed.RuleID)
+		if err != nil {
+			return nil, err
+		}
 		powerOperation, err := powerControlOperationTo(typed.Operation)
 		if err != nil {
 			return nil, err
 		}
 		return &pb.TaskOperation{
+			RuleId: ruleID,
 			Operation: &pb.TaskOperation_PowerControl{
 				PowerControl: &pb.PowerControlTaskOperation{
 					Operation:              powerOperation,
@@ -112,6 +130,10 @@ func TaskOperationTo(operation operations.Operation) (*pb.TaskOperation, error) 
 	case *operations.FirmwareControlTaskInfo:
 		if typed.AuthenticationData != nil || typed.AccessToken != "" || typed.DeviceCredentials != nil || typed.PostFirmwarePowerCredentials != nil || typed.CredentialOverrides != nil {
 			return nil, fmt.Errorf("firmware credentials are not supported in task operations")
+		}
+		ruleID, err := taskOperationRuleIDTo(typed.RuleID)
+		if err != nil {
+			return nil, err
 		}
 		firmwareOperation, err := FirmwareControlOperationTo(typed.Operation)
 		if err != nil {
@@ -145,6 +167,7 @@ func TaskOperationTo(operation operations.Operation) (*pb.TaskOperation, error) 
 			return nil, fmt.Errorf("firmware control start time must be before end time")
 		}
 		return &pb.TaskOperation{
+			RuleId: ruleID,
 			Operation: &pb.TaskOperation_FirmwareControl{
 				FirmwareControl: converted,
 			},
@@ -154,25 +177,32 @@ func TaskOperationTo(operation operations.Operation) (*pb.TaskOperation, error) 
 	}
 }
 
-// pbTimestampUnixSeconds converts an optional protobuf timestamp into the
-// second-granularity representation used by domain operations. Fractional
-// seconds are intentionally discarded. Zero is the domain representation's
-// absence sentinel, so a supplied value cannot convert to Unix second zero.
-func pbTimestampUnixSeconds(value *timestamppb.Timestamp) (int64, error) {
+func taskOperationRuleIDTo(value string) (*pb.UUID, error) {
+	if value == "" {
+		return nil, nil
+	}
+	id, err := OptionalUUIDFrom(&pb.UUID{Id: value})
+	if err != nil {
+		return nil, fmt.Errorf("operation rule ID: %w", err)
+	}
+	return UUIDTo(*id), nil
+}
+
+// pbTimestampTimeAndUnixSeconds validates and converts an optional protobuf
+// timestamp to its full-precision time and whole Unix seconds. Omission returns
+// nil and zero; a supplied Unix epoch returns a non-nil time and zero seconds.
+func pbTimestampTimeAndUnixSeconds(value *timestamppb.Timestamp) (*time.Time, int64, error) {
 	if value == nil {
-		return 0, nil
+		return nil, 0, nil
 	}
 
-	if err := value.CheckValid(); err != nil {
-		return 0, err
+	err := value.CheckValid()
+	if err != nil {
+		return nil, 0, err
 	}
 
-	seconds := value.AsTime().Unix()
-	if seconds == 0 {
-		return 0, fmt.Errorf("timestamp cannot convert to Unix second zero because zero represents omission")
-	}
-
-	return seconds, nil
+	converted := value.AsTime()
+	return &converted, converted.Unix(), nil
 }
 
 func powerControlOperationFrom(
