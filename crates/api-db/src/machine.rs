@@ -82,7 +82,7 @@ use sqlx::postgres::PgRow;
 use sqlx::{FromRow, PgConnection, Pool, Postgres, Row};
 
 use super::{DatabaseError, ObjectFilter, Transaction, queries};
-use crate::db_read::DbReader;
+use crate::db_read::{AsDbReader, DbReader};
 use crate::{ConditionalWrite, ControllerStateNotCurrent, DatabaseResult, TransactionVending as _};
 
 mod creation_identity;
@@ -3609,15 +3609,15 @@ pub async fn list_machines_requested_for_reset(
 
 /// `find_dpu_agent_upgrade_status` reads the current upgrade inputs for an attached DPU.
 /// Returns `None` if the DPU, its host, or their non-BMC attachment is absent.
-pub async fn find_dpu_agent_upgrade_status<DB>(
+/// Both queries borrow the supplied reader. With a pool reader the attachment can change
+/// between reads, so the status query checks that the same host is still attached.
+pub async fn find_dpu_agent_upgrade_status<DB: AsDbReader>(
     conn: &mut DB,
     dpu_machine_id: &DpuMachineId,
-) -> DatabaseResult<Option<DpuAgentUpgradeStatus>>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> DatabaseResult<Option<DpuAgentUpgradeStatus>> {
     let host_ids =
-        DpuHostAssociations::load(&mut *conn, std::slice::from_ref(dpu_machine_id)).await?;
+        DpuHostAssociations::load(conn.as_db_reader(), std::slice::from_ref(dpu_machine_id))
+            .await?;
     let Some(host_machine_id) = host_ids.host_machine_id(dpu_machine_id) else {
         return Ok(None);
     };
@@ -3643,7 +3643,7 @@ where
     sqlx::query_as(query)
         .bind(dpu_machine_id)
         .bind(host_machine_id)
-        .fetch_optional(conn)
+        .fetch_optional(conn.as_db_reader())
         .await
         .map_err(|e| DatabaseError::query(query, e))
 }
@@ -7368,6 +7368,14 @@ mod test {
     async fn dpu_agent_upgrade_status_reads_current_attached_host_data(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        // Keep the lookup usable by callers that promise only an AsDbReader.
+        async fn read_status(
+            db: &mut impl crate::db_read::AsDbReader,
+            id: &DpuMachineId,
+        ) -> crate::DatabaseResult<Option<super::DpuAgentUpgradeStatus>> {
+            super::find_dpu_agent_upgrade_status(db, id).await
+        }
+
         let host_id: HostMachineId =
             "fm100htes3rn1npvbtm5qd57dkilaag7ljugl1llmm7rfuq1ov50i0rpl30".parse()?;
         let dpu_id: DpuMachineId =
@@ -7426,15 +7434,14 @@ mod test {
         }
         txn.commit().await?;
 
-        let mut reader = pool.txn_begin().await?;
-        let status = super::find_dpu_agent_upgrade_status(reader.as_mut(), &dpu_id)
+        let mut reader = PgPoolReader::from(pool.clone());
+        let status = read_status(&mut reader, &dpu_id)
             .await?
             .expect("data interfaces attach the DPU");
         assert_eq!(status.id, dpu_id);
         assert_eq!(status.agent_version, None);
         assert!(!status.upgrade_requested);
         assert!(!status.host_dpf_used_for_ingestion);
-        reader.commit().await?;
 
         let mut writer = pool.txn_begin().await?;
         let observation = model::machine::network::MachineNetworkStatusObservation {
@@ -7458,14 +7465,12 @@ mod test {
         super::mark_machine_ingestion_done_with_dpf(writer.as_mut(), &host_id).await?;
         writer.commit().await?;
 
-        let mut reader = pool.txn_begin().await?;
-        let status = super::find_dpu_agent_upgrade_status(reader.as_mut(), &dpu_id)
+        let status = read_status(&mut reader, &dpu_id)
             .await?
             .expect("data interfaces still attach the DPU");
         assert_eq!(status.agent_version.as_deref(), Some("v2026.10"));
         assert!(status.upgrade_requested);
         assert!(status.host_dpf_used_for_ingestion);
-        reader.commit().await?;
         Ok(())
     }
 
