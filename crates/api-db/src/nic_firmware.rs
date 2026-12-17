@@ -684,7 +684,6 @@ async fn unmatched_site_selection_version(
         .fetch_one(txn)
         .await
         .map_err(|error| DatabaseError::query(query, error))?;
-    let id = format!("{}/{}", hardware.part_number, hardware.psid);
     Ok(if exists {
         DatabaseError::ConcurrentModificationError(
             "NIC firmware site selection",
@@ -693,7 +692,7 @@ async fn unmatched_site_selection_version(
     } else {
         DatabaseError::NotFoundError {
             kind: "NIC firmware site selection",
-            id,
+            id: format!("{}/{}", hardware.part_number, hardware.psid),
         }
     })
 }
@@ -2495,16 +2494,21 @@ mod tests {
             (
                 "replace",
                 false,
-                (|error: &DatabaseError| {
+                (|error: &DatabaseError, expected_version: ConfigVersion| {
                     assert!(
-                        matches!(error, DatabaseError::ConcurrentModificationError(..)),
+                        matches!(error, DatabaseError::ConcurrentModificationError(
+                            "NIC firmware site selection", token,
+                        ) if token == &expected_version.to_string()),
                         "{error:?}"
                     );
-                }) as fn(&DatabaseError),
+                }) as fn(&DatabaseError, ConfigVersion),
             ),
-            ("clear", true, |error: &DatabaseError| {
+            ("clear", true, |error: &DatabaseError, _| {
                 assert!(
-                    matches!(error, DatabaseError::NotFoundError { .. }),
+                    matches!(error, DatabaseError::NotFoundError {
+                        kind: "NIC firmware site selection",
+                        id,
+                    } if id == "MCX75310AAS-NEAT/clear"),
                     "{error:?}"
                 );
             }),
@@ -2566,7 +2570,7 @@ mod tests {
                 winner.commit().await.unwrap();
             };
             let (error, ()) = tokio::join!(competing_update, release_winner);
-            check_error(&error);
+            check_error(&error, created.version);
 
             let selections = find_site_selections_by_ids(&pool, std::slice::from_ref(&hardware))
                 .await
