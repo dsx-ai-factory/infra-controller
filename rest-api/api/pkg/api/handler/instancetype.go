@@ -227,7 +227,7 @@ func (cith CreateInstanceTypeHandler) Handle(c echo.Context) error {
 		}
 
 		// Get Machine capabilities for the Instance Type
-		mcs, _, derr = mcDAO.GetAll(ctx, tx, nil, []uuid.UUID{it.ID}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, cutil.GetPtr(cdbp.TotalLimit), nil)
+		mcs, _, derr = mcDAO.GetAll(ctx, tx, cdbm.MachineCapabilityFilterInput{InstanceTypeIDs: []uuid.UUID{it.ID}}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
 		if derr != nil {
 			logger.Error().Err(derr).Msg("error retrieving Machine capabilities for Instance Type")
 			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Machine capabilities for Instance Type", nil)
@@ -607,7 +607,7 @@ func (gaith GetAllInstanceTypeHandler) Handle(c echo.Context) error {
 		itIDs = append(itIDs, it.ID)
 	}
 
-	mcs, _, serr := mcDAO.GetAll(ctx, nil, nil, itIDs, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, cutil.GetPtr(cdbp.TotalLimit), nil)
+	mcs, _, serr := mcDAO.GetAll(ctx, nil, cdbm.MachineCapabilityFilterInput{InstanceTypeIDs: itIDs}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
 	if serr != nil {
 		logger.Error().Err(serr).Msg("error retrieving Machine Capabilities for Instance Type from DB")
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Machine Capabilities for Instance Type", nil)
@@ -811,7 +811,7 @@ func (gith GetInstanceTypeHandler) Handle(c echo.Context) error {
 
 	// Get Machine capabilities for the Instance Type
 	mcDAO := cdbm.NewMachineCapabilityDAO(gith.dbSession)
-	mcs, _, err := mcDAO.GetAll(ctx, nil, nil, []uuid.UUID{it.ID}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, cutil.GetPtr(pagination.MaxPageSize), nil)
+	mcs, _, err := mcDAO.GetAll(ctx, nil, cdbm.MachineCapabilityFilterInput{InstanceTypeIDs: []uuid.UUID{it.ID}}, cdbp.PageInput{Limit: cutil.GetPtr(pagination.MaxPageSize)}, nil)
 	if err != nil {
 		logger.Error().Err(err).Msg("error retrieving Machine capabilities for Instance Type")
 		// rollback transaction
@@ -1029,7 +1029,7 @@ func (uith UpdateInstanceTypeHandler) Handle(c echo.Context) error {
 			// If we got here, then we're allowed to update the capabilities.
 
 			// Get Machine capabilities for the Instance Type because we'll need to compare.
-			existingMcs, _, derr := mcDAO.GetAll(ctx, tx, nil, []uuid.UUID{it.ID}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, cutil.GetPtr(pagination.MaxPageSize), nil)
+			existingMcs, _, derr := mcDAO.GetAll(ctx, tx, cdbm.MachineCapabilityFilterInput{InstanceTypeIDs: []uuid.UUID{it.ID}}, cdbp.PageInput{Limit: cutil.GetPtr(pagination.MaxPageSize)}, nil)
 			if derr != nil {
 				logger.Error().Err(derr).Msg("error retrieving Machine capabilities for Instance Type")
 				return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Machine capabilities for Instance Type", nil)
@@ -1130,7 +1130,7 @@ func (uith UpdateInstanceTypeHandler) Handle(c echo.Context) error {
 		}
 
 		// Get the most up-to-date capabilities for the instance type
-		mcs, _, derr = mcDAO.GetAll(ctx, tx, nil, []uuid.UUID{it.ID}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, cutil.GetPtr(cdbp.TotalLimit), nil)
+		mcs, _, derr = mcDAO.GetAll(ctx, tx, cdbm.MachineCapabilityFilterInput{InstanceTypeIDs: []uuid.UUID{it.ID}}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
 		if derr != nil {
 			logger.Error().Err(derr).Msg("error retrieving Machine capabilities for Instance Type")
 			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Machine capabilities for Instance Type", nil)

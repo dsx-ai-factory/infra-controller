@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
 	"go.opentelemetry.io/otel/attribute"
+	otrace "go.opentelemetry.io/otel/trace"
 
 	cotel "github.com/NVIDIA/infra-controller/rest-api/common/pkg/otel"
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
@@ -231,6 +232,31 @@ type MachineCapabilityUpdateInput struct {
 	InactiveDevices  []int
 	Index            *int
 	Info             map[string]interface{}
+}
+
+// MachineCapabilityClearInput input parameters for Clear method
+type MachineCapabilityClearInput struct {
+	MachineCapabilityID uuid.UUID
+	MachineID           bool
+	InstanceTypeID      bool
+	Frequency           bool
+	Capacity            bool
+	Vendor              bool
+	Info                bool
+}
+
+// MachineCapabilityFilterInput filtering options for GetAll and GetAllDistinct methods
+type MachineCapabilityFilterInput struct {
+	MachineIDs      []string
+	InstanceTypeIDs []uuid.UUID
+	CapabilityType  *string
+	Name            *string
+	Frequency       *string
+	Capacity        *string
+	Vendor          *string
+	Count           *int
+	DeviceType      *string
+	InactiveDevices []int
 }
 
 // MachineCapability represents entries in the machine_capability table
@@ -585,20 +611,15 @@ type MachineCapabilityDAO interface {
 	//
 	GetByID(ctx context.Context, tx *db.Tx, id uuid.UUID, includeRelations []string) (*MachineCapability, error)
 	//
-	GetAll(ctx context.Context, tx *db.Tx, machineIDs []string, instanceTypeIDs []uuid.UUID, capabilityType *string,
-		name *string, frequency *string, capacity *string, vendor *string,
-		count *int, deviceType *string, inactiveDevices []int, includeRelations []string, offset *int, limit *int, orderBy *paginator.OrderBy) ([]MachineCapability, int, error)
+	GetAll(ctx context.Context, tx *db.Tx, filter MachineCapabilityFilterInput, page paginator.PageInput, includeRelations []string) ([]MachineCapability, int, error)
 	//
 	GetGPUStatsBySite(ctx context.Context, tx *db.Tx, infrastructureProviderID *uuid.UUID, siteID *uuid.UUID) ([]GPUSiteStat, error)
 	//
-	GetAllDistinct(ctx context.Context, tx *db.Tx, machineIDs []string, instanceTypeID *uuid.UUID, capabilityType *string,
-		name *string, frequency *string, capacity *string, vendor *string,
-		count *int, deviceType *string, inactiveDevices []int, offset *int, limit *int, orderBy *paginator.OrderBy) ([]MachineCapability, int, error)
+	GetAllDistinct(ctx context.Context, tx *db.Tx, filter MachineCapabilityFilterInput, page paginator.PageInput) ([]MachineCapability, int, error)
 	//
 	Update(ctx context.Context, tx *db.Tx, input MachineCapabilityUpdateInput) (*MachineCapability, error)
 	//
-	ClearFromParams(ctx context.Context, tx *db.Tx, id uuid.UUID,
-		machineID, instanceTypeID, frequency, capacity, vendor, info bool) (*MachineCapability, error)
+	Clear(ctx context.Context, tx *db.Tx, input MachineCapabilityClearInput) (*MachineCapability, error)
 	//
 	DeleteByID(ctx context.Context, tx *db.Tx, id uuid.UUID, purge bool) error
 }
@@ -691,22 +712,60 @@ func (mcd MachineCapabilitySQLDAO) GetByID(ctx context.Context, tx *db.Tx, id uu
 	return m, nil
 }
 
-// GetAll returns all MachineCapabilities filtered by the given parameters
-// if orderBy is nil, then records are ordered by column specified in MachineCapabilityOrderByDefault in ascending order
-func (mcd MachineCapabilitySQLDAO) GetAll(
-	ctx context.Context, tx *db.Tx,
-	machineIDs []string,
-	instanceTypeIDs []uuid.UUID,
-	capabilityType *string,
-	name *string,
-	frequency *string,
-	capacity *string,
-	vendor *string,
-	count *int,
-	deviceType *string,
-	inactiveDevices []int,
-	includeRelations []string,
-	offset *int, limit *int, orderBy *paginator.OrderBy) (_ []MachineCapability, _ int, retErr error) {
+// setQueryWithFilter applies the MachineCapabilityFilterInput conditions shared by GetAll and GetAllDistinct
+func (mcd MachineCapabilitySQLDAO) setQueryWithFilter(filter MachineCapabilityFilterInput, query *bun.SelectQuery, machineCapabilityDAOSpan otrace.Span) *bun.SelectQuery {
+	if filter.MachineIDs != nil {
+		if len(filter.MachineIDs) == 1 {
+			query = query.Where("mc.machine_id = ?", filter.MachineIDs[0])
+		} else {
+			query = query.Where("mc.machine_id IN (?)", bun.In(filter.MachineIDs))
+		}
+	}
+	if filter.InstanceTypeIDs != nil {
+		if len(filter.InstanceTypeIDs) == 1 {
+			query = query.Where("mc.instance_type_id = ?", filter.InstanceTypeIDs[0])
+			cotel.SetAttribute(machineCapabilityDAOSpan, attribute.String("instance_type_id", filter.InstanceTypeIDs[0].String()))
+		} else {
+			query = query.Where("mc.instance_type_id IN (?)", bun.In(filter.InstanceTypeIDs))
+		}
+	}
+	if filter.CapabilityType != nil {
+		query = query.Where("mc.type = ?", *filter.CapabilityType)
+		cotel.SetAttribute(machineCapabilityDAOSpan, attribute.String("type", *filter.CapabilityType))
+	}
+	if filter.Name != nil {
+		query = query.Where("mc.name = ?", *filter.Name)
+		cotel.SetAttribute(machineCapabilityDAOSpan, attribute.String("name", *filter.Name))
+	}
+	if filter.Frequency != nil {
+		query = query.Where("mc.frequency = ?", *filter.Frequency)
+		cotel.SetAttribute(machineCapabilityDAOSpan, attribute.String("frequency", *filter.Frequency))
+	}
+	if filter.Capacity != nil {
+		query = query.Where("mc.capacity = ?", *filter.Capacity)
+		cotel.SetAttribute(machineCapabilityDAOSpan, attribute.String("capacity", *filter.Capacity))
+	}
+	if filter.Vendor != nil {
+		query = query.Where("mc.vendor = ?", *filter.Vendor)
+		cotel.SetAttribute(machineCapabilityDAOSpan, attribute.String("vendor", *filter.Vendor))
+	}
+	if filter.Count != nil {
+		query = query.Where("mc.count = ?", *filter.Count)
+	}
+	if filter.DeviceType != nil {
+		query = query.Where("mc.device_type = ?", *filter.DeviceType)
+		cotel.SetAttribute(machineCapabilityDAOSpan, attribute.String("device_type", *filter.DeviceType))
+	}
+	if filter.InactiveDevices != nil {
+		query = query.Where("mc.inactive_devices = ?", filter.InactiveDevices)
+	}
+
+	return query
+}
+
+// GetAll returns all MachineCapabilities based on the filter and paging
+// if page.OrderBy is nil, then records are ordered by column specified in MachineCapabilityOrderByDefault in ascending order
+func (mcd MachineCapabilitySQLDAO) GetAll(ctx context.Context, tx *db.Tx, filter MachineCapabilityFilterInput, page paginator.PageInput, includeRelations []string) (_ []MachineCapability, _ int, retErr error) {
 	// Create a child span and set the attributes for current request
 	ctx, MachineCapabilityDAOSpan := cotel.StartSpan(ctx, "MachineCapabilityDAO.GetAll")
 	defer func() { cotel.EndSpan(MachineCapabilityDAOSpan, retErr) }()
@@ -714,61 +773,18 @@ func (mcd MachineCapabilitySQLDAO) GetAll(
 	mcs := []MachineCapability{}
 
 	query := db.GetIDB(tx, mcd.dbSession).NewSelect().Model(&mcs)
-	if machineIDs != nil {
-		if len(machineIDs) == 1 {
-			query = query.Where("mc.machine_id = ?", machineIDs[0])
-		} else {
-			query = query.Where("mc.machine_id IN (?)", bun.In(machineIDs))
-		}
-	}
-	if instanceTypeIDs != nil {
-		if len(machineIDs) == 1 {
-			query = query.Where("mc.instance_type_id = ?", instanceTypeIDs[0])
-		} else {
-			query = query.Where("mc.instance_type_id IN (?)", bun.In(instanceTypeIDs))
-		}
-	}
-	if capabilityType != nil {
-		query = query.Where("mc.type = ?", *capabilityType)
-		cotel.SetAttribute(MachineCapabilityDAOSpan, attribute.String("type", *capabilityType))
-	}
-	if name != nil {
-		query = query.Where("mc.name = ?", *name)
-		cotel.SetAttribute(MachineCapabilityDAOSpan, attribute.String("name", *name))
-	}
-	if frequency != nil {
-		query = query.Where("mc.frequency = ?", *frequency)
-		cotel.SetAttribute(MachineCapabilityDAOSpan, attribute.String("frequency", *frequency))
-	}
-	if capacity != nil {
-		query = query.Where("mc.capacity = ?", *capacity)
-		cotel.SetAttribute(MachineCapabilityDAOSpan, attribute.String("capacity", *capacity))
-	}
-	if vendor != nil {
-		query = query.Where("mc.vendor = ?", *vendor)
-		cotel.SetAttribute(MachineCapabilityDAOSpan, attribute.String("vendor", *vendor))
-	}
-	if count != nil {
-		query = query.Where("mc.count = ?", *count)
-	}
-	if deviceType != nil {
-		query = query.Where("mc.device_type = ?", *deviceType)
-		cotel.SetAttribute(MachineCapabilityDAOSpan, attribute.String("device_type", *deviceType))
-	}
-	if inactiveDevices != nil {
-		query = query.Where("mc.inactive_devices = ?", inactiveDevices)
-	}
+	query = mcd.setQueryWithFilter(filter, query, MachineCapabilityDAOSpan)
 
 	for _, relation := range includeRelations {
 		query = query.Relation(relation)
 	}
 
 	// if no order is passed, set default to make sure objects return always in the same order and pagination works properly
-	if orderBy == nil {
-		orderBy = paginator.NewDefaultOrderBy(MachineCapabilityOrderByDefault)
+	if page.OrderBy == nil {
+		page.OrderBy = paginator.NewDefaultOrderBy(MachineCapabilityOrderByDefault)
 	}
 
-	paginator, err := paginator.NewPaginator(ctx, query, offset, limit, orderBy, MachineCapabilityOrderByFields)
+	paginator, err := paginator.NewPaginator(ctx, query, page.Offset, page.Limit, page.OrderBy, MachineCapabilityOrderByFields)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -829,20 +845,8 @@ func (mcd MachineCapabilitySQLDAO) GetGPUStatsBySite(ctx context.Context, tx *db
 	return stats, nil
 }
 
-// GetAllDistinct returns all MachineCapabilities that have distinct type, name, frequency, capacity, vendor, count, and device_type filtered by the given parameters
-func (mcd MachineCapabilitySQLDAO) GetAllDistinct(
-	ctx context.Context, tx *db.Tx,
-	machineIDs []string,
-	instanceTypeID *uuid.UUID,
-	capabilityType *string,
-	name *string,
-	frequency *string,
-	capacity *string,
-	vendor *string,
-	count *int,
-	deviceType *string,
-	inactiveDevices []int,
-	offset *int, limit *int, orderBy *paginator.OrderBy) (_ []MachineCapability, _ int, retErr error) {
+// GetAllDistinct returns all MachineCapabilities that have distinct type, name, frequency, capacity, vendor, count, and device_type based on the filter and paging
+func (mcd MachineCapabilitySQLDAO) GetAllDistinct(ctx context.Context, tx *db.Tx, filter MachineCapabilityFilterInput, page paginator.PageInput) (_ []MachineCapability, _ int, retErr error) {
 	// Create a child span and set the attributes for current request
 	ctx, MachineCapabilityDAOSpan := cotel.StartSpan(ctx, "MachineCapabilityDAO.GetAllDistinct")
 	defer func() { cotel.EndSpan(MachineCapabilityDAOSpan, retErr) }()
@@ -851,52 +855,12 @@ func (mcd MachineCapabilitySQLDAO) GetAllDistinct(
 
 	// Bun's distinct state lets the paginator count the same rows that Scan returns.
 	query := db.GetIDB(tx, mcd.dbSession).NewSelect().Model(&mcs).DistinctOn("mc.type, mc.name, mc.frequency, mc.capacity, mc.vendor, mc.count, mc.device_type, mc.inactive_devices")
-	if machineIDs != nil {
-		if len(machineIDs) == 1 {
-			query = query.Where("mc.machine_id = ?", machineIDs[0])
-		} else {
-			query = query.Where("mc.machine_id IN (?)", bun.In(machineIDs))
-		}
-	}
-	if instanceTypeID != nil {
-		query = query.Where("mc.instance_type_id = ?", *instanceTypeID)
-		cotel.SetAttribute(MachineCapabilityDAOSpan, attribute.String("instance_type_id", instanceTypeID.String()))
-	}
-	if capabilityType != nil {
-		query = query.Where("mc.type = ?", *capabilityType)
-		cotel.SetAttribute(MachineCapabilityDAOSpan, attribute.String("type", *capabilityType))
-	}
-	if name != nil {
-		query = query.Where("mc.name = ?", *name)
-		cotel.SetAttribute(MachineCapabilityDAOSpan, attribute.String("name", *name))
-	}
-	if frequency != nil {
-		query = query.Where("mc.frequency = ?", *frequency)
-		cotel.SetAttribute(MachineCapabilityDAOSpan, attribute.String("frequency", *frequency))
-	}
-	if capacity != nil {
-		query = query.Where("mc.capacity = ?", *capacity)
-		cotel.SetAttribute(MachineCapabilityDAOSpan, attribute.String("capacity", *capacity))
-	}
-	if vendor != nil {
-		query = query.Where("mc.vendor = ?", *vendor)
-		cotel.SetAttribute(MachineCapabilityDAOSpan, attribute.String("vendor", *vendor))
-	}
-	if count != nil {
-		query = query.Where("mc.count = ?", *count)
-	}
-	if deviceType != nil {
-		query = query.Where("mc.device_type = ?", *deviceType)
-		cotel.SetAttribute(MachineCapabilityDAOSpan, attribute.String("device_type", *deviceType))
-	}
-	if inactiveDevices != nil {
-		query = query.Where("mc.inactive_devices = ?", inactiveDevices)
-	}
+	query = mcd.setQueryWithFilter(filter, query, MachineCapabilityDAOSpan)
 
-	if orderBy == nil {
-		orderBy = paginator.NewDefaultOrderBy(MachineCapabilityDistinctOrderByDefault)
+	if page.OrderBy == nil {
+		page.OrderBy = paginator.NewDefaultOrderBy(MachineCapabilityDistinctOrderByDefault)
 	}
-	dbPaginator, err := paginator.NewPaginator(ctx, query, offset, limit, orderBy, MachineCapabilityDistinctOrderByFields)
+	dbPaginator, err := paginator.NewPaginator(ctx, query, page.Offset, page.Limit, page.OrderBy, MachineCapabilityDistinctOrderByFields)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -1026,48 +990,45 @@ func (mcd MachineCapabilitySQLDAO) Update(
 	return nv, nil
 }
 
-// ClearFromParams sets parameters of an existing Machine Capability to null values in db
+// Clear sets parameters of an existing Machine Capability to null values in db
 // since there are 2 operations (UPDATE, SELECT), it is required that
 // this must be within a transaction
-func (mcd MachineCapabilitySQLDAO) ClearFromParams(
-	ctx context.Context, tx *db.Tx,
-	id uuid.UUID,
-	machineID, instanceTypeID, frequency, capacity, vendor, info bool) (_ *MachineCapability, retErr error) {
+func (mcd MachineCapabilitySQLDAO) Clear(ctx context.Context, tx *db.Tx, input MachineCapabilityClearInput) (_ *MachineCapability, retErr error) {
 	// Create a child span and set the attributes for current request
-	ctx, MachineCapabilityDAOSpan := cotel.StartSpan(ctx, "MachineCapabilityDAO.ClearFromParams")
+	ctx, MachineCapabilityDAOSpan := cotel.StartSpan(ctx, "MachineCapabilityDAO.Clear")
 	defer func() { cotel.EndSpan(MachineCapabilityDAOSpan, retErr) }()
-	cotel.SetAttribute(MachineCapabilityDAOSpan, attribute.String("id", id.String()))
+	cotel.SetAttribute(MachineCapabilityDAOSpan, attribute.String("id", input.MachineCapabilityID.String()))
 
 	m := &MachineCapability{
-		ID: id,
+		ID: input.MachineCapabilityID,
 	}
 
-	if machineID && instanceTypeID {
+	if input.MachineID && input.InstanceTypeID {
 		return nil, fmt.Errorf("machineID and instanceTypeID cannot be cleared together: %w", db.ErrInvalidParams)
 	}
 
 	updatedFields := []string{}
-	if machineID {
+	if input.MachineID {
 		m.MachineID = nil
 		updatedFields = append(updatedFields, "machine_id")
 	}
-	if instanceTypeID {
+	if input.InstanceTypeID {
 		m.InstanceTypeID = nil
 		updatedFields = append(updatedFields, "instance_type_id")
 	}
-	if frequency {
+	if input.Frequency {
 		m.Frequency = nil
 		updatedFields = append(updatedFields, "frequency")
 	}
-	if capacity {
+	if input.Capacity {
 		m.Capacity = nil
 		updatedFields = append(updatedFields, "capacity")
 	}
-	if vendor {
+	if input.Vendor {
 		m.Vendor = nil
 		updatedFields = append(updatedFields, "vendor")
 	}
-	if info {
+	if input.Info {
 		m.Info = nil
 		updatedFields = append(updatedFields, "info")
 	}
@@ -1075,13 +1036,13 @@ func (mcd MachineCapabilitySQLDAO) ClearFromParams(
 	if len(updatedFields) > 0 {
 		updatedFields = append(updatedFields, "updated")
 
-		_, err := db.GetIDB(tx, mcd.dbSession).NewUpdate().Model(m).Column(updatedFields...).Where("id = ?", id).Exec(ctx)
+		_, err := db.GetIDB(tx, mcd.dbSession).NewUpdate().Model(m).Column(updatedFields...).Where("id = ?", input.MachineCapabilityID).Exec(ctx)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	nv, err := mcd.GetByID(ctx, tx, id, nil)
+	nv, err := mcd.GetByID(ctx, tx, input.MachineCapabilityID, nil)
 	if err != nil {
 		return nil, err
 	}

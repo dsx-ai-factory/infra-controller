@@ -755,8 +755,18 @@ func TestMachineCapabilitySQLDAO_GetAll(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.desc, func(t *testing.T) {
-			got, total, err := mcd.GetAll(ctx, nil, tc.MachineIDs, tc.InstanceTypeIDs, tc.Type, tc.Name, tc.Frequency, tc.Capacity, tc.Vendor, tc.Count, tc.DeviceType, tc.InactiveDevices, tc.paramRelations,
-				tc.offset, tc.limit, tc.orderBy)
+			got, total, err := mcd.GetAll(ctx, nil, MachineCapabilityFilterInput{
+				MachineIDs:      tc.MachineIDs,
+				InstanceTypeIDs: tc.InstanceTypeIDs,
+				CapabilityType:  tc.Type,
+				Name:            tc.Name,
+				Frequency:       tc.Frequency,
+				Capacity:        tc.Capacity,
+				Vendor:          tc.Vendor,
+				Count:           tc.Count,
+				DeviceType:      tc.DeviceType,
+				InactiveDevices: tc.InactiveDevices,
+			}, paginator.PageInput{Offset: tc.offset, Limit: tc.limit, OrderBy: tc.orderBy}, tc.paramRelations)
 			if err != nil {
 				t.Logf("%s", err.Error())
 			}
@@ -843,7 +853,7 @@ func TestMachineCapabilitySQLDAO_GetAllDistinct(t *testing.T) {
 	tests := []struct {
 		desc               string
 		MachineIDs         []string
-		InstanceTypeID     *uuid.UUID
+		InstanceTypeIDs    []uuid.UUID
 		Type               *string
 		Name               *string
 		Frequency          *string
@@ -862,18 +872,18 @@ func TestMachineCapabilitySQLDAO_GetAllDistinct(t *testing.T) {
 		verifyChildSpanner bool
 	}{
 		{
-			desc:           "GetAll with no filters returns all objects",
-			MachineIDs:     nil,
-			InstanceTypeID: nil,
-			Type:           nil,
-			Name:           nil,
-			Frequency:      nil,
-			Capacity:       nil,
-			Vendor:         nil,
-			Count:          nil,
-			DeviceType:     nil,
-			expectedCount:  distinctCount,
-			expectedTotal:  &distinctCount,
+			desc:            "GetAll with no filters returns all objects",
+			MachineIDs:      nil,
+			InstanceTypeIDs: nil,
+			Type:            nil,
+			Name:            nil,
+			Frequency:       nil,
+			Capacity:        nil,
+			Vendor:          nil,
+			Count:           nil,
+			DeviceType:      nil,
+			expectedCount:   distinctCount,
+			expectedTotal:   &distinctCount,
 			expectedTypes: []MachineCapabilityType{
 				MachineCapabilityTypeCPU,
 				MachineCapabilityTypeDPU,
@@ -900,135 +910,135 @@ func TestMachineCapabilitySQLDAO_GetAllDistinct(t *testing.T) {
 			expectedTotal: &distinctCount,
 		},
 		{
-			desc:           "GetAll with machine id filter",
-			MachineIDs:     []string{ms[0].ID, ms[1].ID},
-			InstanceTypeID: nil,
-			Type:           nil,
-			Name:           nil,
-			Frequency:      nil,
-			Capacity:       nil,
-			Vendor:         nil,
-			Count:          nil,
-			DeviceType:     nil,
-			expectedCount:  len(MachineCapabilityTypeChoiceMap) + 1,
+			desc:            "GetAll with machine id filter",
+			MachineIDs:      []string{ms[0].ID, ms[1].ID},
+			InstanceTypeIDs: nil,
+			Type:            nil,
+			Name:            nil,
+			Frequency:       nil,
+			Capacity:        nil,
+			Vendor:          nil,
+			Count:           nil,
+			DeviceType:      nil,
+			expectedCount:   len(MachineCapabilityTypeChoiceMap) + 1,
 		},
 		{
-			desc:           "GetAll with non-existent machine id filter",
-			MachineIDs:     []string{"test-id"},
-			InstanceTypeID: nil,
-			Type:           nil,
-			Name:           nil,
-			Frequency:      nil,
-			Capacity:       nil,
-			Vendor:         nil,
-			Count:          nil,
-			DeviceType:     nil,
-			expectedCount:  0,
+			desc:            "GetAll with non-existent machine id filter",
+			MachineIDs:      []string{"test-id"},
+			InstanceTypeIDs: nil,
+			Type:            nil,
+			Name:            nil,
+			Frequency:       nil,
+			Capacity:        nil,
+			Vendor:          nil,
+			Count:           nil,
+			DeviceType:      nil,
+			expectedCount:   0,
 		},
 		{
-			desc:           "GetAll with instance id filter",
-			MachineIDs:     nil,
-			InstanceTypeID: &it.ID,
-			Type:           nil,
-			Name:           nil,
-			Frequency:      nil,
-			Capacity:       nil,
-			Vendor:         nil,
-			Count:          nil,
-			DeviceType:     nil,
-			expectedCount:  len(MachineCapabilityTypeChoiceMap) + 1,
+			desc:            "GetAll with instance id filter",
+			MachineIDs:      nil,
+			InstanceTypeIDs: []uuid.UUID{it.ID},
+			Type:            nil,
+			Name:            nil,
+			Frequency:       nil,
+			Capacity:        nil,
+			Vendor:          nil,
+			Count:           nil,
+			DeviceType:      nil,
+			expectedCount:   len(MachineCapabilityTypeChoiceMap) + 1,
 		},
 		{
-			desc:           "GetAll with Type filter",
-			MachineIDs:     nil,
-			InstanceTypeID: nil,
-			Type:           db.GetTypedStrPtr(MachineCapabilityTypeCPU),
-			Name:           nil,
-			Frequency:      nil,
-			Capacity:       nil,
-			Vendor:         nil,
-			Count:          nil,
-			DeviceType:     nil,
-			expectedCount:  1,
-			expectedTotal:  cutil.GetPtr(1),
+			desc:            "GetAll with Type filter",
+			MachineIDs:      nil,
+			InstanceTypeIDs: nil,
+			Type:            db.GetTypedStrPtr(MachineCapabilityTypeCPU),
+			Name:            nil,
+			Frequency:       nil,
+			Capacity:        nil,
+			Vendor:          nil,
+			Count:           nil,
+			DeviceType:      nil,
+			expectedCount:   1,
+			expectedTotal:   cutil.GetPtr(1),
 		},
 		{
-			desc:           "GetAll with Type and Name filter",
-			MachineIDs:     nil,
-			InstanceTypeID: nil,
-			Type:           cutil.GetPtr(string(mcs[0].Type)),
-			Name:           &mcs[0].Name,
-			Frequency:      nil,
-			Capacity:       nil,
-			Vendor:         nil,
-			Count:          nil,
-			DeviceType:     nil,
-			expectedCount:  1,
+			desc:            "GetAll with Type and Name filter",
+			MachineIDs:      nil,
+			InstanceTypeIDs: nil,
+			Type:            cutil.GetPtr(string(mcs[0].Type)),
+			Name:            &mcs[0].Name,
+			Frequency:       nil,
+			Capacity:        nil,
+			Vendor:          nil,
+			Count:           nil,
+			DeviceType:      nil,
+			expectedCount:   1,
 		},
 		{
-			desc:           "GetAll with Type and Capacity filter",
-			MachineIDs:     nil,
-			InstanceTypeID: nil,
-			Type:           cutil.GetPtr(string(mcs[1].Type)),
-			Name:           nil,
-			Frequency:      nil,
-			Capacity:       mcs[1].Capacity,
-			Vendor:         nil,
-			Count:          nil,
-			DeviceType:     nil,
-			expectedCount:  1,
+			desc:            "GetAll with Type and Capacity filter",
+			MachineIDs:      nil,
+			InstanceTypeIDs: nil,
+			Type:            cutil.GetPtr(string(mcs[1].Type)),
+			Name:            nil,
+			Frequency:       nil,
+			Capacity:        mcs[1].Capacity,
+			Vendor:          nil,
+			Count:           nil,
+			DeviceType:      nil,
+			expectedCount:   1,
 		},
 		{
-			desc:           "GetAll with Type and Frequency filter",
-			MachineIDs:     nil,
-			InstanceTypeID: nil,
-			Type:           cutil.GetPtr(string(mcs[1].Type)),
-			Name:           nil,
-			Frequency:      mcs[1].Frequency,
-			Vendor:         nil,
-			Capacity:       nil,
-			Count:          nil,
-			DeviceType:     nil,
-			expectedCount:  1,
+			desc:            "GetAll with Type and Frequency filter",
+			MachineIDs:      nil,
+			InstanceTypeIDs: nil,
+			Type:            cutil.GetPtr(string(mcs[1].Type)),
+			Name:            nil,
+			Frequency:       mcs[1].Frequency,
+			Vendor:          nil,
+			Capacity:        nil,
+			Count:           nil,
+			DeviceType:      nil,
+			expectedCount:   1,
 		},
 		{
-			desc:           "GetAll with Type and Count filter",
-			MachineIDs:     nil,
-			InstanceTypeID: nil,
-			Type:           cutil.GetPtr(string(mcs[1].Type)),
-			Name:           nil,
-			Frequency:      nil,
-			Capacity:       nil,
-			Vendor:         nil,
-			Count:          mcs[1].Count,
-			DeviceType:     nil,
-			expectedCount:  1,
+			desc:            "GetAll with Type and Count filter",
+			MachineIDs:      nil,
+			InstanceTypeIDs: nil,
+			Type:            cutil.GetPtr(string(mcs[1].Type)),
+			Name:            nil,
+			Frequency:       nil,
+			Capacity:        nil,
+			Vendor:          nil,
+			Count:           mcs[1].Count,
+			DeviceType:      nil,
+			expectedCount:   1,
 		},
 		{
-			desc:           "GetAll with Vendor filter",
-			MachineIDs:     nil,
-			InstanceTypeID: nil,
-			Type:           nil,
-			Name:           nil,
-			Frequency:      nil,
-			Capacity:       nil,
-			Vendor:         cutil.GetPtr("Test Vendor"),
-			Count:          nil,
-			DeviceType:     nil,
-			expectedCount:  len(MachineCapabilityTypeChoiceMap) + 1,
+			desc:            "GetAll with Vendor filter",
+			MachineIDs:      nil,
+			InstanceTypeIDs: nil,
+			Type:            nil,
+			Name:            nil,
+			Frequency:       nil,
+			Capacity:        nil,
+			Vendor:          cutil.GetPtr("Test Vendor"),
+			Count:           nil,
+			DeviceType:      nil,
+			expectedCount:   len(MachineCapabilityTypeChoiceMap) + 1,
 		},
 		{
-			desc:           "GetAll with DeviceType filter",
-			MachineIDs:     nil,
-			InstanceTypeID: nil,
-			Type:           nil,
-			Name:           nil,
-			Frequency:      nil,
-			Capacity:       nil,
-			Vendor:         nil,
-			Count:          nil,
-			DeviceType:     cutil.GetPtr("DPU"),
-			expectedCount:  1,
+			desc:            "GetAll with DeviceType filter",
+			MachineIDs:      nil,
+			InstanceTypeIDs: nil,
+			Type:            nil,
+			Name:            nil,
+			Frequency:       nil,
+			Capacity:        nil,
+			Vendor:          nil,
+			Count:           nil,
+			DeviceType:      cutil.GetPtr("DPU"),
+			expectedCount:   1,
 		},
 		{
 			desc:            "GetAll with InactiveDevices filter",
@@ -1068,7 +1078,18 @@ func TestMachineCapabilitySQLDAO_GetAllDistinct(t *testing.T) {
 			if limit == nil {
 				limit = cutil.GetPtr(paginator.TotalLimit)
 			}
-			got, total, err := mcd.GetAllDistinct(ctx, nil, tc.MachineIDs, tc.InstanceTypeID, tc.Type, tc.Name, tc.Frequency, tc.Capacity, tc.Vendor, tc.Count, tc.DeviceType, tc.InactiveDevices, tc.offset, limit, tc.orderBy)
+			got, total, err := mcd.GetAllDistinct(ctx, nil, MachineCapabilityFilterInput{
+				MachineIDs:      tc.MachineIDs,
+				InstanceTypeIDs: tc.InstanceTypeIDs,
+				CapabilityType:  tc.Type,
+				Name:            tc.Name,
+				Frequency:       tc.Frequency,
+				Capacity:        tc.Capacity,
+				Vendor:          tc.Vendor,
+				Count:           tc.Count,
+				DeviceType:      tc.DeviceType,
+				InactiveDevices: tc.InactiveDevices,
+			}, paginator.PageInput{Offset: tc.offset, Limit: limit, OrderBy: tc.orderBy})
 			if tc.wantErr != nil {
 				require.ErrorIs(t, err, tc.wantErr)
 				return
@@ -1109,8 +1130,7 @@ func TestMachineCapabilitySQLDAO_GetAllDistinct(t *testing.T) {
 				_, err := migration.DB.ExecContext(ctx, "ALTER TABLE machine_capability ADD COLUMN test_added_column text")
 				require.NoError(t, err)
 			}
-			got, _, err := mcd.GetAllDistinct(ctx, nil, []string{ms[0].ID, ms[1].ID},
-				nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, cutil.GetPtr(paginator.TotalLimit), nil)
+			got, _, err := mcd.GetAllDistinct(ctx, nil, MachineCapabilityFilterInput{MachineIDs: []string{ms[0].ID, ms[1].ID}}, paginator.PageInput{Limit: cutil.GetPtr(paginator.TotalLimit)})
 			require.NoError(t, err)
 			require.Len(t, got, len(MachineCapabilityTypeChoiceMap)+1)
 			projection, _, found := strings.Cut(hook.query, " FROM ")
@@ -1382,7 +1402,7 @@ func TestMachineCapabilitySQLDAO_Update(t *testing.T) {
 	}
 }
 
-func TestMachineCapabilitySQLDAO_ClearFromParams(t *testing.T) {
+func TestMachineCapabilitySQLDAO_Clear(t *testing.T) {
 	ctx := context.Background()
 
 	dbSession := util.TestInitDB(t)
@@ -1485,8 +1505,15 @@ func TestMachineCapabilitySQLDAO_ClearFromParams(t *testing.T) {
 				require.NoError(t, getErr)
 				previousUpdated = predecessor.Updated
 			}
-			tmp, err := mcd.ClearFromParams(ctx, nil, tc.mc.ID,
-				tc.paramMachineID, tc.paramInstanceTypeID, tc.paramFrequency, tc.paramCapacity, tc.paramVendor, tc.paramInfo)
+			tmp, err := mcd.Clear(ctx, nil, MachineCapabilityClearInput{
+				MachineCapabilityID: tc.mc.ID,
+				MachineID:           tc.paramMachineID,
+				InstanceTypeID:      tc.paramInstanceTypeID,
+				Frequency:           tc.paramFrequency,
+				Capacity:            tc.paramCapacity,
+				Vendor:              tc.paramVendor,
+				Info:                tc.paramInfo,
+			})
 
 			if tc.expectError {
 				assert.NotNil(t, err)
