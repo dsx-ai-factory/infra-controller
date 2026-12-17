@@ -73,9 +73,7 @@ trait Base {
         carbide_api_core::configured_site_name().unwrap_or("local")
     }
 
-    /// Build version of the API server that rendered the page, shown in the
-    /// sidebar footer and on the Configuration page. "dev" when the build
-    /// recorded no version.
+    /// Build version of the API server, shown in the sidebar footer and on the Configuration page.
     fn nico_version() -> &'static str {
         match carbide_version::v!(build_version) {
             "" => "dev",
