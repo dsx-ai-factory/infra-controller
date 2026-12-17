@@ -16,13 +16,108 @@
  */
 
 use std::net::IpAddr;
+use std::sync::Arc;
 
+use carbide_redfish::libredfish::test_support::RedfishSim;
 use carbide_test_harness::MockEndpointExplorer;
 use carbide_test_harness::prelude::*;
 use carbide_test_harness::test_support::fixture_config::FixtureDefault as _;
 use model::site_explorer::{EndpointExplorationError, ExploredEndpoint};
-use model::test_support::ManagedHostConfig;
+use model::test_support::{DpuConfig, ManagedHostConfig};
 use tonic::Request;
+
+#[sqlx_test]
+async fn manual_exploration_leaves_detached_dpf_recovery_to_the_periodic_explorer(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use db::dpf_bmc_rotation as recovery;
+
+    let sim = Arc::new(RedfishSim::default());
+    let env = TestHarness::builder(pool.clone())
+        .with_api_builder_fn({
+            let sim = sim.clone();
+            move |builder| builder.with_redfish_pool(sim)
+        })
+        .build()
+        .await;
+    let underlay = env
+        .network_controller()
+        .create_underlay_segment(&env.test_domain().await)
+        .await;
+    let dpu = DpuConfig::default();
+    let mac = dpu.bmc_mac_address;
+    let ip: IpAddr = env
+        .api()
+        .discover_dhcp(
+            rpc::forge::DhcpDiscovery::builder(mac, underlay.relay_address).tonic_request(),
+        )
+        .await?
+        .into_inner()
+        .address
+        .parse()?;
+    let host_id = model::test_support::machine_snapshot::host_machine_id();
+    let operation_id = uuid::Uuid::new_v4();
+    let mut txn = env.db_txn().await;
+    db::explored_endpoints::insert(ip, &dpu.into(), false, &mut txn).await?;
+    recovery::insert(
+        &mut txn,
+        &recovery::Recovery {
+            device_mac: mac,
+            operation_id,
+            host_machine_id: host_id.to_string(),
+            host_dpf_id: "02-00-00-00-00-10".to_string(),
+            previous_version: Some(0),
+            target_version: 1,
+            patch_pending: false,
+            detached: false,
+        },
+    )
+    .await?;
+    recovery::set_patch_pending(&mut txn, mac, operation_id, true).await?;
+    recovery::detach(&mut txn, &host_id, &[mac]).await?;
+    txn.commit().await?;
+
+    let baseline = explored_endpoint(&env, ip).await?;
+    let error = env
+        .api()
+        .explore(Request::new(rpc::forge::BmcEndpointRequest {
+            ip_address: ip.to_string(),
+            mac_address: None,
+        }))
+        .await
+        .expect_err("ad-hoc exploration cannot recover DPF credentials");
+    assert_eq!(error.code(), tonic::Code::Internal);
+    assert!(
+        error
+            .message()
+            .contains("waiting for periodic credential recovery")
+    );
+    assert_eq!(
+        explored_endpoint(&env, ip).await?.report_version,
+        baseline.report_version
+    );
+
+    env.api()
+        .refresh_endpoint_report(Request::new(rpc::forge::RefreshEndpointReportRequest {
+            ip_address: ip.to_string(),
+        }))
+        .await?;
+    let refreshed = explored_endpoint(&env, ip).await?;
+    assert!(refreshed.report_version.version_nr() > baseline.report_version.version_nr());
+    assert!(matches!(
+        refreshed.report.last_exploration_error,
+        Some(EndpointExplorationError::Other { details })
+            if details.contains("waiting for periodic credential recovery")
+    ));
+    let pending = recovery::get(&pool, mac)
+        .await?
+        .expect("recovery must remain pending");
+    assert_eq!(pending.operation_id, operation_id);
+    assert!(pending.detached && pending.patch_pending);
+    assert!(sim.create_client_calls().is_empty());
+    assert!(sim.auth_attempts().is_empty());
+    Ok(())
+}
 
 #[sqlx_test]
 async fn test_manual_exploration_preserves_endpoint_results_when_sitewide_password_loading_fails(

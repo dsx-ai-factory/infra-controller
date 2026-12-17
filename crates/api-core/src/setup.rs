@@ -800,20 +800,6 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
             .as_ref()
             .is_some_and(|sdk| sdk.supports_per_dpu_bmc_credentials()),
     );
-    if let Some(sdk) = &dpf_sdk {
-        let sdk = sdk.clone();
-        bmc_explorer.set_dpf_recovery(
-            work_lock_manager_handle.clone(),
-            Box::new(move |node_id, device_id| {
-                let sdk = sdk.clone();
-                Box::pin(async move {
-                    sdk.bmc_credential_resources_gone(&node_id, &device_id)
-                        .await
-                        .map_err(|_| "could not verify DPF resource drain".to_string())
-                })
-            }),
-        );
-    }
 
     let component_manager = if let Some(cd_config) = &carbide_config.component_manager {
         match component_manager::component_manager::build_component_manager(
@@ -909,7 +895,7 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
         dpu_health_log_limiter: LogLimiter::default(),
         dynamic_settings,
         endpoint_explorer: bmc_explorer,
-        bmc_client,
+        bmc_client: bmc_client.clone(),
         endpoint_exploration_service: endpoint_exploration_service.clone(),
         eth_data,
         ib_fabric_manager,
@@ -941,6 +927,7 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
         initialize_and_start_controllers(
             join_set,
             api_service.clone(),
+            bmc_client,
             site_explorer_machine_info_provider,
             meter.clone(),
             per_object_metrics,
@@ -1901,6 +1888,7 @@ fn service_vpc_registration_config(
 async fn initialize_and_start_controllers<'a>(
     join_set: &mut JoinSet<()>,
     api_service: Arc<Api>,
+    bmc_client: Arc<AuthenticatedBmcClient>,
     site_explorer_machine_info_provider: Option<Arc<dyn component_manager::MachineInfoProvider>>,
     meter: Meter,
     per_object_prometheus_registry: Option<prometheus::Registry>,
@@ -2885,12 +2873,12 @@ async fn initialize_and_start_controllers<'a>(
         }
         config
     };
-    SiteExplorer::new(
+    let mut site_explorer = SiteExplorer::new(
         db_pool.clone(),
         site_explorer_config,
         meter.clone(),
         endpoint_exploration_service.clone(),
-        api_service.bmc_client.clone(),
+        bmc_client.clone(),
         api_service.resource_pool_registry.clone(),
         common_pools.clone(),
         work_lock_manager_handle.clone(),
@@ -2899,8 +2887,22 @@ async fn initialize_and_start_controllers<'a>(
         credential_manager.clone(),
         carbide_config.dpf.enabled && dpf_sdk.is_some(),
         api_service.instrumentation.clone(),
-    )
-    .start(join_set, cancel_token.clone())?;
+    );
+    if let Some(sdk) = dpf_sdk {
+        let sdk = sdk.clone();
+        site_explorer = site_explorer.with_dpf_recovery(
+            bmc_client,
+            Box::new(move |node_id, device_id| {
+                let sdk = sdk.clone();
+                Box::pin(async move {
+                    sdk.bmc_credential_resources_gone(&node_id, &device_id)
+                        .await
+                        .map_err(|_| "could not verify DPF resource drain".to_string())
+                })
+            }),
+        );
+    }
+    site_explorer.start(join_set, cancel_token.clone())?;
 
     MachineUpdateManager::new(
         db_pool.clone(),
