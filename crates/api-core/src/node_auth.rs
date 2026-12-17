@@ -531,16 +531,15 @@ mod tests {
         );
     }
 
-    /// Both the identity cross-check and algorithm pin are independent of the
-    /// x5c-chain verification. Keep explicit coverage so an otherwise-valid
-    /// certificate cannot accidentally make either attacker-controlled header
-    /// or claim authoritative.
+    /// A trusted x5c chain must not bypass the algorithm pin, leaf-key signature,
+    /// claim validation, or subject cross-check. Each row isolates one rejection.
     #[test]
-    fn certificate_backed_tokens_reject_subject_mismatch_and_other_algorithms() {
+    fn certificate_backed_tokens_reject_invalid_signatures_and_claims() {
         #[derive(Debug, Eq, PartialEq)]
         enum Rejection {
             Algorithm,
             SubjectMismatch,
+            Claims(jsonwebtoken::errors::ErrorKind),
         }
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -567,9 +566,30 @@ mod tests {
                 "iat": valid_times["iat"],
                 "exp": valid_times["exp"],
             }),
-            &jsonwebtoken::EncodingKey::from_secret(b"test signing key"),
+            &jsonwebtoken::EncodingKey::from_secret(b"test signing key")
+                .expect("nonempty HMAC key"),
         )
         .expect("test token encodes");
+
+        let valid_claims = serde_json::json!({
+            "sub": format!("spiffe://{TRUST_DOMAIN}{MACHINE_PATH}"),
+            "aud": "nico-api", "iat": now, "exp": now + 60,
+        });
+        let other_key = rcgen::KeyPair::generate().expect("unrelated signing key");
+        let wrong_signature = jsonwebtoken::encode(
+            &header_with_certificate_chain(&pki, Algorithm::ES256),
+            &valid_claims,
+            &jsonwebtoken::EncodingKey::from_ec_pem(other_key.serialize_pem().as_bytes())
+                .expect("parse unrelated signing key"),
+        )
+        .expect("encode token with wrong signature");
+        let mut expired = valid_claims.clone();
+        expired["iat"] = serde_json::json!(now - 3600);
+        expired["exp"] = serde_json::json!(now - 3540);
+        let mut wrong_audience = valid_claims.clone();
+        wrong_audience["aud"] = serde_json::json!("other-service");
+        let mut missing_audience = valid_claims;
+        missing_audience.as_object_mut().unwrap().remove("aud");
 
         check_values(
             [
@@ -583,10 +603,33 @@ mod tests {
                     input: other_algorithm,
                     expect: Rejection::Algorithm,
                 },
+                Check {
+                    scenario: "the signing key does not match the trusted leaf",
+                    input: wrong_signature,
+                    expect: Rejection::Claims(jsonwebtoken::errors::ErrorKind::InvalidSignature),
+                },
+                Check {
+                    scenario: "expiration is outside the clock-skew allowance",
+                    input: leaf_signed_token(&pki, expired),
+                    expect: Rejection::Claims(jsonwebtoken::errors::ErrorKind::ExpiredSignature),
+                },
+                Check {
+                    scenario: "the token names another audience",
+                    input: leaf_signed_token(&pki, wrong_audience),
+                    expect: Rejection::Claims(jsonwebtoken::errors::ErrorKind::InvalidAudience),
+                },
+                Check {
+                    scenario: "the required audience is absent",
+                    input: leaf_signed_token(&pki, missing_audience),
+                    expect: Rejection::Claims(
+                        jsonwebtoken::errors::ErrorKind::MissingRequiredClaim("aud".to_string()),
+                    ),
+                },
             ],
             |token| match validator.validate(&token) {
                 Err(RejectReason::Algorithm(_)) => Rejection::Algorithm,
                 Err(RejectReason::SubjectMismatch) => Rejection::SubjectMismatch,
+                Err(RejectReason::Claims(error)) => Rejection::Claims(error.kind().clone()),
                 result => panic!("unexpected node-token validation result: {result:?}"),
             },
         );
