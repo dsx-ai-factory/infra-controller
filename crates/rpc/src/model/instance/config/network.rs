@@ -552,7 +552,6 @@ impl From<&InstanceInterfaceRoceConfig> for rpc::forge::InstanceInterfaceRoceCon
                 }
             }),
             pfc_priorities: config.pfc_priorities.iter().map(|&p| u32::from(p)).collect(),
-            tos: config.tos.map(u32::from),
         }
     }
 }
@@ -563,7 +562,6 @@ impl From<&InstanceInterfaceRoceConfig> for rpc::forge::FlatInterfaceRoceConfig 
         Self {
             trust_mode: wire.trust_mode,
             pfc_priorities: wire.pfc_priorities,
-            tos: wire.tos,
         }
     }
 }
@@ -606,22 +604,9 @@ impl TryFrom<rpc::forge::InstanceInterfaceRoceConfig> for InstanceInterfaceRoceC
             pfc_priorities.push(priority);
         }
 
-        let tos = config
-            .tos
-            .map(|tos| {
-                u8::try_from(tos).map_err(|_| {
-                    RpcDataConversionError::InvalidValue(
-                        "roce_config.tos".to_string(),
-                        tos.to_string(),
-                    )
-                })
-            })
-            .transpose()?;
-
         let roce = InstanceInterfaceRoceConfig {
             trust_mode,
             pfc_priorities,
-            tos,
         };
         roce.validate().map_err(|e| match e {
             model::ConfigValidationError::InvalidValue(msg) => {
@@ -1362,7 +1347,6 @@ mod tests {
                 roce_config: Some(rpc::forge::InstanceInterfaceRoceConfig {
                     trust_mode: Some(rpc::forge::InstanceInterfaceRoceTrustMode::Dscp as i32),
                     pfc_priorities: vec![3],
-                    tos: Some(0),
                 }),
             }],
             #[allow(deprecated)]
@@ -1374,7 +1358,6 @@ mod tests {
         let roce = model.interfaces[0].roce_config.as_ref().unwrap();
         assert_eq!(roce.trust_mode, Some(InstanceInterfaceRoceTrustMode::Dscp));
         assert_eq!(roce.pfc_priorities, vec![3]);
-        assert_eq!(roce.tos, Some(0));
 
         let rpc_config: rpc::InstanceNetworkConfig = model.try_into().unwrap();
         let wire = rpc_config.interfaces[0].roce_config.as_ref().unwrap();
@@ -1383,7 +1366,6 @@ mod tests {
             Some(rpc::forge::InstanceInterfaceRoceTrustMode::Dscp as i32)
         );
         assert_eq!(wire.pfc_priorities, vec![3]);
-        assert_eq!(wire.tos, Some(0));
     }
 
     #[test]
@@ -1405,7 +1387,6 @@ mod tests {
                 roce_config: Some(rpc::forge::InstanceInterfaceRoceConfig {
                     trust_mode: None,
                     pfc_priorities: vec![8],
-                    tos: None,
                 }),
             }],
             #[allow(deprecated)]

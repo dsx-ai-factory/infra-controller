@@ -584,7 +584,6 @@ func TestBuildInterfacesForCrossTenantAuthorization(t *testing.T) {
 	roceConfig := &APIInterfaceRoceConfig{
 		TrustMode:     &dscp,
 		PfcPriorities: []int{3},
-		Tos:           cutil.GetPtr(0),
 	}
 	vpc := &cdbm.Vpc{ID: vpcID}
 	vpcPrefix := &cdbm.VpcPrefix{ID: vpcPrefixID, VpcID: vpcID}
@@ -621,7 +620,6 @@ func TestBuildInterfacesForCrossTenantAuthorization(t *testing.T) {
 	require.NotNil(t, requested[0].RoceConfig)
 	assert.Equal(t, "Dscp", *requested[0].RoceConfig.TrustMode)
 	assert.Equal(t, []int{3}, requested[0].RoceConfig.PfcPriorities)
-	assert.Equal(t, 0, *requested[0].RoceConfig.Tos)
 	assert.Equal(t, &vpcPrefixID, requested[1].VpcPrefixID)
 	assert.Same(t, vpcPrefix, requested[1].VpcPrefix)
 	assert.Nil(t, requested[1].RoceConfig)

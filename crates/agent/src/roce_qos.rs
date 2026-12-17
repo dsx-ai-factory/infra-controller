@@ -15,48 +15,51 @@
  * limitations under the License.
  */
 
-//! Helpers for Interface `roceConfig` desired-state parsing and future
-//! `mlnx_qos` argv construction.
+//! Apply Interface `roceConfig` trust/PFC on DPU physical uplinks (`p0`/`p1`).
 //!
-//! NIC apply is intentionally deferred: this release stores `roceConfig` only.
-//! Do not call `mlnx_qos` from the agent main loop until a reviewed apply path
-//! targets the correct netdevs (not eSwitch representors such as `pf0hpf` /
-//! `pf0vfN`) and avoids first-pass clear blasts on unmanaged interfaces.
+//! Representors (`pf0hpf` / `pf0vfN`) are not valid `mlnx_qos` targets. Desired
+//! state is aggregated per uplink; conflicting Interface values are rejected
+//! upstream in Core/REST validate.
 
-#![allow(dead_code)] // store-only release: helpers retained for tests / future apply
+use std::collections::BTreeMap;
+use std::process::Stdio;
+use std::time::Duration;
 
 use ::rpc::forge as rpc;
+use tokio::process::Command;
 
-/// Desired RoCE runtime QoS for one netdev.
+const MLNX_QOS_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Desired RoCE runtime QoS for one physical uplink.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct DesiredRoceQos {
-    pub trust: Option<String>,
+pub(crate) struct DesiredRoceQos {
+    pub trust: String,
     pub pfc_mask: [u8; 8],
-    pub tos: Option<u32>,
 }
 
 impl DesiredRoceQos {
     fn from_flat(config: &rpc::FlatInterfaceRoceConfig) -> Self {
-        let trust =
-            config
-                .trust_mode
-                .and_then(
-                    |mode| match rpc::InstanceInterfaceRoceTrustMode::try_from(mode) {
-                        Ok(rpc::InstanceInterfaceRoceTrustMode::Dscp) => Some("dscp".to_string()),
-                        Ok(rpc::InstanceInterfaceRoceTrustMode::Pcp) => Some("pcp".to_string()),
-                        Ok(rpc::InstanceInterfaceRoceTrustMode::Unspecified) | Err(_) => None,
-                    },
-                );
+        let trust = config
+            .trust_mode
+            .and_then(|mode| match rpc::InstanceInterfaceRoceTrustMode::try_from(mode) {
+                Ok(rpc::InstanceInterfaceRoceTrustMode::Dscp) => Some("dscp".to_string()),
+                Ok(rpc::InstanceInterfaceRoceTrustMode::Pcp) => Some("pcp".to_string()),
+                Ok(rpc::InstanceInterfaceRoceTrustMode::Unspecified) | Err(_) => None,
+            })
+            .unwrap_or_else(|| "dscp".to_string());
         let mut pfc_mask = [0u8; 8];
         for priority in &config.pfc_priorities {
             if *priority <= 7 {
                 pfc_mask[*priority as usize] = 1;
             }
         }
+        Self { trust, pfc_mask }
+    }
+
+    fn clear() -> Self {
         Self {
-            trust,
-            pfc_mask,
-            tos: config.tos,
+            trust: "dscp".to_string(),
+            pfc_mask: [0; 8],
         }
     }
 
@@ -69,43 +72,103 @@ impl DesiredRoceQos {
     }
 }
 
-/// Host eswitch netdev name historically associated with a flat interface.
-///
-/// Kept for unit coverage of PF/VF naming; not used for NIC apply in this
-/// release because representors are not valid `mlnx_qos` targets on BlueField.
-pub(super) fn host_netdev_name(interface: &rpc::FlatInterfaceConfig) -> Option<String> {
-    match interface.function_type() {
-        rpc::InterfaceFunctionType::Physical => Some("pf0hpf".to_string()),
-        rpc::InterfaceFunctionType::Virtual => {
-            interface.virtual_function_id.map(|id| format!("pf0vf{id}"))
-        }
-    }
+/// Physical uplink for flat interface RoCE apply (PF0 family → `p0`).
+pub(super) fn uplink_netdev(_interface: &rpc::FlatInterfaceConfig) -> &'static str {
+    // SuperNIC / BF PF0 Interfaces share uplink p0. Dual-port p1 mapping can be
+    // added when device locators distinguish ports in the flat config.
+    "p0"
 }
 
 /// Builds `mlnx_qos` argv for a desired state (without the binary name).
-///
-/// Retained for future apply work and unit tests. `tos` remains part of the
-/// persisted contract; `mlnx_qos` versions differ on a dedicated flag, so it is
-/// omitted from argv.
 pub(super) fn mlnx_qos_args(netdev: &str, desired: &DesiredRoceQos) -> Vec<String> {
-    let mut args = vec!["-i".to_string(), netdev.to_string()];
-    if let Some(trust) = &desired.trust {
-        args.push("--trust".to_string());
-        args.push(trust.clone());
-    }
-    args.push("--pfc".to_string());
-    args.push(desired.pfc_arg());
-    args
+    vec![
+        "-i".to_string(),
+        netdev.to_string(),
+        "--trust".to_string(),
+        desired.trust.clone(),
+        "--pfc".to_string(),
+        desired.pfc_arg(),
+    ]
 }
 
-/// Store-only release: do not program NIC QoS from `roceConfig`.
+/// Aggregates flat Interface `roceConfig` into one desired state per uplink.
+pub(super) fn desired_by_uplink(
+    network: &rpc::ManagedHostNetworkConfigResponse,
+) -> BTreeMap<String, DesiredRoceQos> {
+    let mut desired: BTreeMap<String, DesiredRoceQos> = BTreeMap::new();
+    for interface in &network.interfaces {
+        let Some(config) = interface.interface_roce_config.as_ref() else {
+            continue;
+        };
+        let uplink = uplink_netdev(interface).to_string();
+        let next = DesiredRoceQos::from_flat(config);
+        if let Some(existing) = desired.get(&uplink) {
+            if existing != &next {
+                tracing::warn!(
+                    uplink = %uplink,
+                    "conflicting roceConfig on uplink; using first value (Core should have rejected)"
+                );
+                continue;
+            }
+        } else {
+            desired.insert(uplink, next);
+        }
+    }
+    desired
+}
+
+async fn apply_mlnx_qos(netdev: &str, desired: &DesiredRoceQos) -> eyre::Result<()> {
+    let args = mlnx_qos_args(netdev, desired);
+    let mut cmd = Command::new("mlnx_qos");
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(MLNX_QOS_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| eyre::eyre!("mlnx_qos timed out after {MLNX_QOS_TIMEOUT:?}"))?
+        .map_err(|err| eyre::eyre!("failed to spawn mlnx_qos: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(eyre::eyre!(
+            "mlnx_qos {} failed ({}): {stderr}",
+            args.join(" "),
+            output.status
+        ));
+    }
+    Ok(())
+}
+
+/// Applies or clears RoCE QoS on uplinks that NICo manages.
 ///
-/// Kept as an explicit no-op entry point so callers do not reintroduce apply
-/// during network reconcile without revisiting the representor / first-pass
-/// clear review findings.
+/// `last_applied` is owned by `MainLoop`. Entries missing from `desired` are
+/// cleared only if previously applied successfully.
 pub(super) async fn ensure_for_network_config(
-    _network: &rpc::ManagedHostNetworkConfigResponse,
+    network: &rpc::ManagedHostNetworkConfigResponse,
+    last_applied: &mut BTreeMap<String, DesiredRoceQos>,
 ) -> eyre::Result<()> {
+    let desired = desired_by_uplink(network);
+
+    for (uplink, next) in &desired {
+        if last_applied.get(uplink) == Some(next) {
+            continue;
+        }
+        apply_mlnx_qos(uplink, next).await?;
+        last_applied.insert(uplink.clone(), next.clone());
+    }
+
+    let stale: Vec<String> = last_applied
+        .keys()
+        .filter(|uplink| !desired.contains_key(*uplink))
+        .cloned()
+        .collect();
+    for uplink in stale {
+        let clear = DesiredRoceQos::clear();
+        apply_mlnx_qos(&uplink, &clear).await?;
+        last_applied.remove(&uplink);
+    }
+
     Ok(())
 }
 
@@ -115,49 +178,27 @@ mod tests {
     use carbide_test_support::value_scenarios;
 
     #[test]
-    fn host_netdev_name_maps_pf_and_vf() {
-        let pf = rpc::FlatInterfaceConfig {
-            function_type: rpc::InterfaceFunctionType::Physical as i32,
-            ..Default::default()
-        };
-        assert_eq!(host_netdev_name(&pf).as_deref(), Some("pf0hpf"));
-
-        let mut vf = rpc::FlatInterfaceConfig {
-            function_type: rpc::InterfaceFunctionType::Virtual as i32,
-            virtual_function_id: Some(4),
-            ..Default::default()
-        };
-        assert_eq!(host_netdev_name(&vf).as_deref(), Some("pf0vf4"));
-
-        vf.virtual_function_id = None;
-        assert!(host_netdev_name(&vf).is_none());
-    }
-
-    #[test]
-    fn desired_from_flat_builds_pfc_mask_and_trust() {
+    fn desired_from_flat_defaults_trust_to_dscp() {
         let config = rpc::FlatInterfaceRoceConfig {
-            trust_mode: Some(rpc::InstanceInterfaceRoceTrustMode::Dscp as i32),
+            trust_mode: None,
             pfc_priorities: vec![3],
-            tos: Some(0),
         };
         let desired = DesiredRoceQos::from_flat(&config);
-        assert_eq!(desired.trust.as_deref(), Some("dscp"));
+        assert_eq!(desired.trust, "dscp");
         assert_eq!(desired.pfc_mask, [0, 0, 0, 1, 0, 0, 0, 0]);
-        assert_eq!(desired.tos, Some(0));
     }
 
     #[test]
-    fn mlnx_qos_args_include_trust_and_pfc() {
+    fn mlnx_qos_args_target_physical_uplink() {
         value_scenarios!(
-            run = |desired: DesiredRoceQos| mlnx_qos_args("pf0hpf", &desired);
+            run = |desired: DesiredRoceQos| mlnx_qos_args("p0", &desired);
             "dscp with pfc 3" {
                 DesiredRoceQos {
-                    trust: Some("dscp".into()),
+                    trust: "dscp".into(),
                     pfc_mask: [0, 0, 0, 1, 0, 0, 0, 0],
-                    tos: Some(0),
                 } => vec![
                     "-i".into(),
-                    "pf0hpf".into(),
+                    "p0".into(),
                     "--trust".into(),
                     "dscp".into(),
                     "--pfc".into(),
@@ -166,12 +207,11 @@ mod tests {
             }
             "pcp clear pfc" {
                 DesiredRoceQos {
-                    trust: Some("pcp".into()),
+                    trust: "pcp".into(),
                     pfc_mask: [0; 8],
-                    tos: None,
                 } => vec![
                     "-i".into(),
-                    "pf0hpf".into(),
+                    "p0".into(),
                     "--trust".into(),
                     "pcp".into(),
                     "--pfc".into(),
@@ -181,9 +221,35 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn ensure_for_network_config_is_noop() {
-        let network = rpc::ManagedHostNetworkConfigResponse::default();
-        ensure_for_network_config(&network).await.unwrap();
+    #[test]
+    fn desired_by_uplink_aggregates_pf_and_vf() {
+        let network = rpc::ManagedHostNetworkConfigResponse {
+            interfaces: vec![
+                rpc::FlatInterfaceConfig {
+                    function_type: rpc::InterfaceFunctionType::Physical as i32,
+                    interface_roce_config: Some(rpc::FlatInterfaceRoceConfig {
+                        trust_mode: Some(rpc::InstanceInterfaceRoceTrustMode::Dscp as i32),
+                        pfc_priorities: vec![3],
+                    }),
+                    ..Default::default()
+                },
+                rpc::FlatInterfaceConfig {
+                    function_type: rpc::InterfaceFunctionType::Virtual as i32,
+                    virtual_function_id: Some(4),
+                    interface_roce_config: Some(rpc::FlatInterfaceRoceConfig {
+                        trust_mode: Some(rpc::InstanceInterfaceRoceTrustMode::Dscp as i32),
+                        pfc_priorities: vec![3],
+                    }),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let desired = desired_by_uplink(&network);
+        assert_eq!(desired.len(), 1);
+        assert_eq!(
+            desired.get("p0").map(|d| d.pfc_mask),
+            Some([0, 0, 0, 1, 0, 0, 0, 0])
+        );
     }
 }

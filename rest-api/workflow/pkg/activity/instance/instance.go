@@ -1891,6 +1891,10 @@ func (mi ManageInstance) createOrUpdateInterfaceFromSite(
 		input.InlineRoutingProfile = &cdbm.InterfaceInlineRoutingProfile{}
 		input.InlineRoutingProfile.FromProto(interfaceConfig.GetRoutingProfile())
 	}
+	if interfaceConfig.GetRoceConfig() != nil {
+		input.RoceConfig = &cdbm.InterfaceRoceConfig{}
+		input.RoceConfig.FromProto(interfaceConfig.GetRoceConfig())
+	}
 
 	// The Site names Subnets by Network Segment ID and VPCs by Controller VPC ID, which are
 	// resolved below. VPC Prefix IDs are shared with the Site.
@@ -2102,6 +2106,7 @@ func (mi ManageInstance) createOrUpdateInterfaceFromSite(
 				VirtualFunctionID:    input.VirtualFunctionID == nil,
 				RequestedIpAddress:   input.RequestedIpAddress == nil,
 				InlineRoutingProfile: input.InlineRoutingProfile == nil,
+				RoceConfig:           input.RoceConfig == nil,
 			})
 			if clearErr != nil {
 				return nil, fmt.Errorf("unable to recover Interface: failed to undelete Interface, DB error: %w", clearErr)
@@ -2119,6 +2124,7 @@ func (mi ManageInstance) createOrUpdateInterfaceFromSite(
 				VirtualFunctionID:    input.VirtualFunctionID,
 				RequestedIpAddress:   input.RequestedIpAddress,
 				InlineRoutingProfile: input.InlineRoutingProfile,
+				RoceConfig:           input.RoceConfig,
 				IpAddresses:          []string{},
 				IPPrefixes:           []string{},
 			})

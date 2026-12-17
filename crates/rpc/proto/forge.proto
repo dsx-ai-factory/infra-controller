@@ -4771,20 +4771,18 @@ message InstanceInterfaceRoutingProfile {
   repeated PrefixFilterPolicyEntry allowed_anycast_prefixes = 1;
 }
 
-// RoCE runtime QoS knobs for an instance PF or VF, matching NIC Configuration
-// Operator `roceOptimized` runtime settings (`trust`, `pfc`, `tos`). These are
-// non-persistent and distinct from firmware nvconfig
-// (`ROCE_CC_PRIO_MASK_P*`, `CNP_DSCP_P*`, `CNP_802P_PRIO_P*`).
+// RoCE runtime QoS knobs for an instance interface. trust and PFC apply on the
+// DPU physical uplink (p0/p1), not independently per VF. Distinct from
+// firmware nvconfig (`ROCE_CC_PRIO_MASK_P*`, `CNP_DSCP_P*`, `CNP_802P_PRIO_P*`).
 message InstanceInterfaceRoceConfig {
   option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
-  // QoS trust mode. Operator `roceOptimized` default is DSCP.
+  // QoS trust mode. Apply default is DSCP when omitted but roce_config is set.
   optional InstanceInterfaceRoceTrustMode trust_mode = 1;
-  // IEEE 802.1Q priorities (0-7) with PFC enabled. Operator `roceOptimized`
-  // enables priority 3. Entries must be unique.
+  // IEEE 802.1Q priorities (0-7) with PFC enabled. Entries must be unique.
   repeated uint32 pfc_priorities = 2;
-  // IPv4 Type of Service octet (0-255). Operator `roceOptimized` default is 0.
-  optional uint32 tos = 3;
+  reserved 3;
+  reserved "tos";
 }
 
 // Trust mode for RoCE runtime QoS classification on a NIC PF/VF.
@@ -6475,8 +6473,8 @@ message FlatInterfaceConfig {
   // omits that value. At most one entry may contain tenant_vrf_loopback_ip.
   repeated InterfaceAddressConfig addresses = 22;
 
-  // RoCE runtime QoS parameters for this PF or VF representor. Mirrored from
-  // InstanceInterfaceConfig.roce_config for agent consumption.
+  // RoCE runtime QoS parameters mirrored from InstanceInterfaceConfig.roce_config.
+  // The agent aggregates these per physical uplink (p0/p1).
   optional FlatInterfaceRoceConfig interface_roce_config = 23;
 
   // The details of the network security group associated with
@@ -6506,7 +6504,8 @@ message FlatInterfaceRoceConfig {
   option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   optional InstanceInterfaceRoceTrustMode trust_mode = 1;
   repeated uint32 pfc_priorities = 2;
-  optional uint32 tos = 3;
+  reserved 3;
+  reserved "tos";
 }
 
 // IPv6 configuration for an FNN interface that includes IPv6, sent from the
