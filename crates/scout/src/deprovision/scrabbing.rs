@@ -19,7 +19,7 @@ use std::process::Stdio;
 use std::str::FromStr;
 
 use ::rpc::forge as rpc;
-use carbide_host_support::hardware_enumeration::discovery_ibs;
+use carbide_host_support::hardware_enumeration::ib_slots_to_reset;
 use carbide_instrument::Instrumentation;
 use carbide_uuid::machine::MachineId;
 use libmlx::firmware::operation::SupervisorConfig;
@@ -953,29 +953,19 @@ async fn all_hdd_cleanup(instrumentation: &Instrumentation) -> Result<(), Carbid
 //     Ok(())
 // }
 
-// Reset non-DPU IB devices to IB mode, then keep their links visible to UFM
-// regardless of host driver state. Enumeration and every command share the
-// supervisor's host claim so firmware work cannot start between these steps.
+// Reset non-DPU IB devices the host may configure to IB mode, then keep their
+// links visible to UFM regardless of host driver state. Enumeration and every
+// command share the supervisor's host claim so firmware work cannot start
+// between these steps.
 async fn reset_ib_devices() -> Result<(), CarbideClientError> {
     let config = SupervisorConfig::from_env()
         .map_err(|error| CarbideClientError::GenericError(error.to_string()))?;
     reset_ib_devices_with(
         &config,
         || {
-            discovery_ibs()
-                .map_err(|error| {
-                    CarbideClientError::GenericError(format!(
-                        "failed to discover IB devices: {error}"
-                    ))
-                })?
-                .into_iter()
-                .filter_map(|ib| ib.pci_properties)
-                .map(|properties| {
-                    properties.slot.ok_or_else(|| {
-                        CarbideClientError::GenericError("IB device has no PCI slot".to_string())
-                    })
-                })
-                .collect()
+            ib_slots_to_reset().map_err(|error| {
+                CarbideClientError::GenericError(format!("failed to discover IB devices: {error}"))
+            })
         },
         run_ib_mlxconfig,
     )
