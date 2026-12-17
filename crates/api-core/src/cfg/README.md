@@ -550,18 +550,24 @@ character. These settings are read at startup.
 
 | Field | Type | Default | Description |
 | ------- | ------ | --------- | ------------- |
-| `backend` | `Option<String>` | Integrated | Exact name of a `resource_pool_backends` entry. Omission selects the local Integrated allocator without requiring a named entry. Unknown names fail startup. Named Integrated aliases use the same local database. v2.4 rejects any pool selecting a gRPC backend before provider I/O or pool writes. |
+| `backend` | `Option<String>` | Integrated | Exact name of a `resource_pool_backends` entry. Omission selects the local Integrated allocator without requiring a named entry. Unknown names fail startup. Named Integrated aliases use the same local database. gRPC selections fail before provider I/O or pool writes pending [deployment qualification](https://github.com/dsx-ai-factory/infra-controller/issues/8566). |
 | `remote_pool` | `Option<String>` | Logical pool name | Provider lookup name. Integrated requires an explicitly supplied value to equal the logical pool name exactly; a different value is rejected at startup. Named Integrated backends are allowed. |
 
 The same pool schema is accepted in `initial_objects_file`. Unless
 `listen_only = true`, at least one source must contain a `pools` table; an empty
 table satisfies this presence check. If both sources define the same name,
-their pool definitions must match. Both sources' selectors are validated before
+their pool definitions and effective backend connection settings must match.
+Both sources' selectors are validated before
 merging; different Integrated backend names do not make matching definitions
 conflict. For matching definitions, the backend selection from
-`initial_objects_file` is used. If an ordinary pool named
-`ib_fabrics.default.pkey` has type `integer`, its backend selection is used
-instead of the default fabric's selection. Both selections are validated.
+`initial_objects_file` is used. When InfiniBand is enabled, an ordinary integer
+pool named `ib_fabrics.<id>.pkey` supplies that fabric's selection. An explicit
+fabric `backend` or `remote_pool` must agree with the ordinary pool's backend
+kind, authority, provider pool, and backend connection settings. Both selections
+are validated even when InfiniBand is disabled. Existing legacy `pkey` inventory
+is retained with an Integrated backend; new declarations use
+`ib_fabrics.default.pkeys`, with `backend` and optional `remote_pool` selecting
+a provider.
 Entries in the legacy Core `pools` table produce deprecation warnings.
 
 NICo saves each pool's accepted backend selection as a binding in the database.
@@ -569,16 +575,26 @@ On upgrade, existing pools receive Integrated bindings automatically. Later
 starts verify those bindings; removing a pool from configuration or freeing all
 its allocations does not remove its binding. Switching between Integrated aliases
 is allowed, but changing the allocator or remote pool name is rejected. The
-original binding ID and alias remain recorded. Editing a seed definition still
+original binding ID and alias remain recorded. After removing all configured
+selectors for an authority, retain at least one compatible backend alias named
+by its saved bindings. Retained aliases for that authority must use identical
+connection settings. Editing a seed definition still
 leaves an existing pool's values unchanged. Administrative growth must keep the
 pool's stored value family; a pool with only a binding also rejects changes to
 that family.
 
-The v2.4 startup gate also rejects saved gRPC bindings, even when their pools no longer appear in configuration, before registry construction or pool writes.
+Startup also rejects saved gRPC bindings before registry construction or pool
+writes, even when their pools no longer appear in configuration. The same
+[deployment qualification boundary](https://github.com/dsx-ai-factory/infra-controller/issues/8566)
+applies to these bindings.
 
 Administrative growth accepts a bare map of pool names to `ResourcePoolDef`
 tables, without the `pools` wrapper or the `backend` and `remote_pool` selectors.
 A new pool created through growth receives the default Integrated binding.
+Growth adds inventory to Integrated pools. For provider-backed pools, growth
+extends allocation eligibility within provider inventory; it does not add
+provider inventory. A growth request containing a provider-backed pool must
+contain exactly one pool; including any second entry returns `FailedPrecondition`.
 
 Startup and administrative growth check every existing pool for incompatible
 values, such as integers and IP addresses under one pool name. Mixed inventory
@@ -616,14 +632,67 @@ need no configuration changes. `remote_pool` is also optional and defaults to
 
 TOML section: `[resource_pool_backends.<name>]`. Names must be nonempty and are
 matched exactly. Unused definitions are allowed and validated at startup;
-defining a backend does not contact it or read its certificate files. In v2.4,
-pools can select only Integrated backends; selecting a gRPC backend fails startup.
+defining a backend does not contact it or read certificate or credential files.
+New pools can select Integrated or PostgreSQL backends. Selecting a gRPC backend
+fails startup pending [deployment qualification](https://github.com/dsx-ai-factory/infra-controller/issues/8566).
 
 | Field | Type | Default | Description |
 | ------- | ------ | --------- | ------------- |
-| `type` | `String` | **required** | `integrated` for the local database or `grpc` for a remote provider definition. Defining either type selects no pool. |
-| `endpoint` | `Url` | Required for `grpc` | HTTP or HTTPS URL with a host. Credentials, query strings, fragments, and paths other than empty or `/` are rejected. Not accepted for `integrated`. |
-| `tls` | `Option<ResourcePoolTlsConfig>` | — | Optional certificate paths for `grpc` (see [ResourcePoolTlsConfig](#resourcepooltlsconfig)). Not accepted for `integrated`. |
+| `type` | `String` | **required** | `integrated` for the local database, `postgres` for the in-process PostgreSQL provider, or `grpc` for a remote provider definition. Defining a type selects no pool. |
+| `endpoint` | `Url` | Required for `grpc` | HTTP or HTTPS URL with a host. Credentials, query strings, fragments, and paths other than empty or `/` are rejected. Accepted only for `grpc`. |
+| `tls` | `Option<ResourcePoolTlsConfig>` | — | Optional certificate paths for `grpc` (refer to [ResourcePoolTlsConfig](#resourcepooltlsconfig)). Accepted only for `grpc`. |
+| `authority_id` | `String` | Required for `postgres` | Stable provider identity shared by pools selecting this backend. Must be nonempty and contain no NUL. Renaming the backend does not change its authority. Accepted only for `postgres`. |
+| `database_url_file` | `PathBuf` | Required for `postgres` | Nonempty path to a regular file containing the runtime PostgreSQL URL, limited to 64 KiB of UTF-8 text. Symlinks are followed. Leading and trailing whitespace is ignored; unsupported URL options are rejected. Read only for selected or retained bindings. Accepted only for `postgres`. |
+
+Initialize PostgreSQL storage with `carbide-api migrate`, supplying both
+`--resource-pool-datastore=<provider-url>` and
+`--resource-pool-config <inventory.toml>`. The explicit provider URL uses
+schema-owner credentials; Core's `--datastore`, `DATABASE_URL`, and mounted CA
+override do not select or configure this connection. SQLx URL options,
+`PG*` environment defaults, and pgpass still apply. The runtime
+`database_url_file` uses separate credentials for the same database, schema,
+and `search_path`. Changes to backend configuration require a restart.
+Multiple selected aliases for one authority must use identical backend
+configurations.
+
+For example, use a password-free URL for the migration command and supply the
+schema-owner password through `PGPASSWORD` or pgpass:
+
+```bash
+carbide-api migrate --resource-pool-datastore=postgresql://pool_owner@pool-db/resource_pools \
+  --resource-pool-config inventory.toml
+```
+
+Provider URLs require the `postgres` or `postgresql` scheme and reject fragments.
+Accepted query keys are `host`, `hostaddr`, `port`, `dbname`, `user`, `password`,
+`application_name`, `statement-cache-capacity`, `options`, and `options[<name>]`.
+TLS keys are `sslmode`/`ssl-mode`, `sslrootcert`/`ssl-root-cert`/`ssl-ca`,
+`sslcert`/`ssl-cert`, and `sslkey`/`ssl-key`. Other query keys are rejected.
+
+SQLx reads pgpass files synchronously, outside the provider file-read and
+connection deadlines. A stalled passfile can block startup or initialization
+and delay cancellation. A password in the runtime URL file, or `PGPASSWORD`
+for the migration command, avoids passfile lookup. Keep schema-owner passwords
+out of command arguments. Bounded passfile handling remains part of
+[PostgreSQL qualification](https://github.com/dsx-ai-factory/infra-controller/issues/8572).
+
+The inventory file is UTF-8 TOML, limited to 4 MiB, with `authority_id` matching
+the backend and a `pools` table keyed by provider pool ID. Each pool uses the
+existing type, range, or prefix definition syntax; inventory ranges require
+`auto_assign = true`, which is the default. An empty `[pools]` table applies
+only the provider schema. The command validates the entire file before database
+writes, then commits each pool independently.
+
+The initializer can add new provider pools. Repeating identical definitions
+succeeds; changing an installed pool fails without undoing earlier insertions.
+Installed inventory cannot be grown or replaced through this initializer or
+Core's pool definitions. Provision the full intended inventory before selecting
+PostgreSQL; later administrative growth only extends allocation eligibility
+within that inventory. Runtime startup neither migrates nor populates provider
+inventory. Select PostgreSQL only for a new logical pool; existing bindings and
+allocations cannot be moved by changing configuration. PostgreSQL statistics
+are unsupported: a registered, readable pool reports `Unknown` with no counts.
+Missing or unreadable registration or client state reports `Unavailable`.
 
 ### `ResourcePoolTlsConfig`
 

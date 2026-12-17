@@ -7133,6 +7133,8 @@ const (
 	ResourcePoolBackendKind_RESOURCE_POOL_BACKEND_KIND_INTEGRATED ResourcePoolBackendKind = 1
 	// Allocation uses a remote gRPC resource pool service.
 	ResourcePoolBackendKind_RESOURCE_POOL_BACKEND_KIND_GRPC ResourcePoolBackendKind = 2
+	// Allocation uses an independent PostgreSQL provider database.
+	ResourcePoolBackendKind_RESOURCE_POOL_BACKEND_KIND_POSTGRES ResourcePoolBackendKind = 3
 )
 
 // Enum value maps for ResourcePoolBackendKind.
@@ -7141,11 +7143,13 @@ var (
 		0: "RESOURCE_POOL_BACKEND_KIND_UNSPECIFIED",
 		1: "RESOURCE_POOL_BACKEND_KIND_INTEGRATED",
 		2: "RESOURCE_POOL_BACKEND_KIND_GRPC",
+		3: "RESOURCE_POOL_BACKEND_KIND_POSTGRES",
 	}
 	ResourcePoolBackendKind_value = map[string]int32{
 		"RESOURCE_POOL_BACKEND_KIND_UNSPECIFIED": 0,
 		"RESOURCE_POOL_BACKEND_KIND_INTEGRATED":  1,
 		"RESOURCE_POOL_BACKEND_KIND_GRPC":        2,
+		"RESOURCE_POOL_BACKEND_KIND_POSTGRES":    3,
 	}
 )
 
@@ -7184,8 +7188,9 @@ const (
 	ResourcePoolStatsStatus_RESOURCE_POOL_STATS_STATUS_UNSPECIFIED ResourcePoolStatsStatus = 0
 	// All six counts and their total fit in uint64; stats and observed_at are present.
 	ResourcePoolStatsStatus_RESOURCE_POOL_STATS_STATUS_KNOWN ResourcePoolStatsStatus = 1
-	// The Stats RPC returned Unimplemented; stats and observed_at are absent.
-	// This can also indicate that the endpoint does not serve the expected RPC.
+	// Statistics are unsupported by the backend (including PostgreSQL), or the
+	// Stats RPC returned Unimplemented. stats and observed_at are absent.
+	// Unimplemented can also mean the endpoint does not serve the expected RPC.
 	ResourcePoolStatsStatus_RESOURCE_POOL_STATS_STATUS_UNKNOWN ResourcePoolStatsStatus = 2
 	// Reading or validating counts failed, including a missing accepted registration
 	// or numeric overflow; stats and observed_at are absent.
@@ -94145,11 +94150,12 @@ const file_nico_nico_proto_rawDesc = "" +
 	"1SPDM_ATTESTER_SELECTION_STATUS_NO_ATTESTERS_FOUND\x10\x04\x129\n" +
 	"5SPDM_ATTESTER_SELECTION_STATUS_POLICY_MATCHED_NOTHING\x10\x05\x125\n" +
 	"1SPDM_ATTESTER_SELECTION_STATUS_CLASS_NOT_RECORDED\x10\x06\x12-\n" +
-	")SPDM_ATTESTER_SELECTION_STATUS_NO_PROFILE\x10\a*\x95\x01\n" +
+	")SPDM_ATTESTER_SELECTION_STATUS_NO_PROFILE\x10\a*\xbe\x01\n" +
 	"\x17ResourcePoolBackendKind\x12*\n" +
 	"&RESOURCE_POOL_BACKEND_KIND_UNSPECIFIED\x10\x00\x12)\n" +
 	"%RESOURCE_POOL_BACKEND_KIND_INTEGRATED\x10\x01\x12#\n" +
-	"\x1fRESOURCE_POOL_BACKEND_KIND_GRPC\x10\x02*\xbf\x01\n" +
+	"\x1fRESOURCE_POOL_BACKEND_KIND_GRPC\x10\x02\x12'\n" +
+	"#RESOURCE_POOL_BACKEND_KIND_POSTGRES\x10\x03*\xbf\x01\n" +
 	"\x17ResourcePoolStatsStatus\x12*\n" +
 	"&RESOURCE_POOL_STATS_STATUS_UNSPECIFIED\x10\x00\x12$\n" +
 	" RESOURCE_POOL_STATS_STATUS_KNOWN\x10\x01\x12&\n" +

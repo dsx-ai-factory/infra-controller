@@ -378,6 +378,28 @@ async fn lost_define_reply_resumes_saved_bytes_after_client_restart(
     ));
     assert_eq!(harness.latest().await, pending);
 
+    // A pending request rejects a different provider kind before Describe or Define.
+    let mismatched_provider = FaultProvider::new(provider(), Fault::None);
+    let mismatched = ResourcePoolProvider::in_process(
+        ResourcePoolBackendKind::Postgres,
+        mismatched_provider.clone(),
+    )?;
+    assert!(matches!(
+        resume(&harness.database, &mismatched, &harness.binding, 1).await,
+        Err(RegistrationError::Invalid(
+            "provider backend differs from the saved binding"
+        ))
+    ));
+    assert_eq!(harness.latest().await, pending);
+    assert_eq!(mismatched_provider.describe_calls.load(Ordering::SeqCst), 0);
+    assert!(
+        mismatched_provider
+            .define_requests
+            .lock()
+            .expect("definition requests lock")
+            .is_empty()
+    );
+
     harness.backend = GrpcResourcePoolBackend::new(harness.server.endpoint.clone(), None)?;
     assert_eq!(
         bounded(resume(
@@ -850,6 +872,17 @@ async fn invalid_registration_input_never_saves_or_defines(database: PgPool) -> 
             ..defaults.clone()
         },
         Case {
+            name: "provider-backend-kind",
+            backend_kind: ResourcePoolBackendKind::Postgres,
+            check: |error| {
+                matches!(
+                    error,
+                    RegistrationError::Invalid("provider backend differs from the saved binding")
+                )
+            },
+            ..defaults.clone()
+        },
+        Case {
             name: "empty-eligibility",
             change: |_, eligibility| eligibility.entries.clear(),
             ..defaults.clone()
@@ -977,7 +1010,7 @@ fn preparation_obeys_the_encoded_message_limit() {
                 assert!(!saved.accepted);
             }
             Err(RegistrationError::Invalid(reason)) if size > MAX_MESSAGE_BYTES => {
-                assert_eq!(reason, "definition exceeds the gRPC message size limit");
+                assert_eq!(reason, "definition exceeds the provider message size limit");
             }
             _ => panic!("unexpected preparation outcome for an encoded length of {size}"),
         }

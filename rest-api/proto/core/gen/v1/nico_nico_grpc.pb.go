@@ -1031,12 +1031,17 @@ type ForgeClient interface {
 	// step. A new request from Failed starts again at SuppressingSiteExplorer.
 	DecommissionManagedHost(ctx context.Context, in *DecommissionManagedHostRequest, opts ...grpc.CallOption) (*DecommissionManagedHostResponse, error)
 	// Lists local inventory counts and bounds, including IPv6 prefixes with their lengths.
-	// Any saved gRPC binding makes the whole call fail with FailedPrecondition;
+	// Any saved provider binding makes the whole call fail with FailedPrecondition;
 	// use AdminInspectResourcePools to inspect every backend.
 	AdminListResourcePools(ctx context.Context, in *ListResourcePoolsRequest, opts ...grpc.CallOption) (*ResourcePools, error)
 	// Inspects local and remote pools without treating unknown capacity as zero.
 	AdminInspectResourcePools(ctx context.Context, in *InspectResourcePoolsRequest, opts ...grpc.CallOption) (*InspectResourcePoolsResponse, error)
-	// Add capacity to a resource pool.
+	// Integrated growth adds inventory. Provider growth extends eligibility without
+	// adding provider inventory; only eligible values present there can be allocated.
+	// PostgreSQL provider inventory is immutable after installation, so provision
+	// the full intended inventory up front. A request containing any provider pool
+	// must contain exactly one pool; otherwise it returns FailedPrecondition.
+	//
 	// Adding IPv6 loopback capacity commits the pool before DPU backfill.
 	// Backfill makes up to three fresh attempts per DPU. If the reported failure
 	// is lock contention, the call returns Unavailable. Exhausted capacity returns
@@ -8134,12 +8139,17 @@ type ForgeServer interface {
 	// step. A new request from Failed starts again at SuppressingSiteExplorer.
 	DecommissionManagedHost(context.Context, *DecommissionManagedHostRequest) (*DecommissionManagedHostResponse, error)
 	// Lists local inventory counts and bounds, including IPv6 prefixes with their lengths.
-	// Any saved gRPC binding makes the whole call fail with FailedPrecondition;
+	// Any saved provider binding makes the whole call fail with FailedPrecondition;
 	// use AdminInspectResourcePools to inspect every backend.
 	AdminListResourcePools(context.Context, *ListResourcePoolsRequest) (*ResourcePools, error)
 	// Inspects local and remote pools without treating unknown capacity as zero.
 	AdminInspectResourcePools(context.Context, *InspectResourcePoolsRequest) (*InspectResourcePoolsResponse, error)
-	// Add capacity to a resource pool.
+	// Integrated growth adds inventory. Provider growth extends eligibility without
+	// adding provider inventory; only eligible values present there can be allocated.
+	// PostgreSQL provider inventory is immutable after installation, so provision
+	// the full intended inventory up front. A request containing any provider pool
+	// must contain exactly one pool; otherwise it returns FailedPrecondition.
+	//
 	// Adding IPv6 loopback capacity commits the pool before DPU backfill.
 	// Backfill makes up to three fresh attempts per DPU. If the reported failure
 	// is lock contention, the call returns Unavailable. Exhausted capacity returns

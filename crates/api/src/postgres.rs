@@ -19,9 +19,9 @@ use std::net::Ipv6Addr;
 
 use sqlx::postgres::PgConnectOptions;
 
-/// `postgres_connect_options` parses a database URL with SQLx, then removes
+/// `postgres_connect_options` parses a Core database URL with SQLx, then removes
 /// brackets from the selected IPv6 host for SQLx's Tokio transport.
-/// Query `host` overrides keep SQLx's precedence; other options are unchanged.
+/// Query `host` overrides keep SQLx's precedence; unknown options remain ignored.
 /// SQLx parsing errors are returned unchanged.
 pub fn postgres_connect_options(database_url: &str) -> Result<PgConnectOptions, sqlx::Error> {
     let mut options = database_url.parse::<PgConnectOptions>()?;
@@ -62,6 +62,9 @@ mod tests {
                 "postgres://user:password@[2001:db8::5]:15432/nico?host=postgres.example" => Yields("postgres.example".to_string()),
                 "postgres://user:password@postgres.example:15432/nico?host=2001:db8::6" => Yields("2001:db8::6".to_string()),
                 "postgres://user:password@postgres.example:15432/nico?host=%5B2001:db8::6%5D" => Yields("2001:db8::6".to_string()),
+            }
+            "SQLx ignores unknown options without losing supported overrides" {
+                "postgres://user:password@original.example:15432/nico?connect_timeout=10&host=postgres.example" => Yields("postgres.example".to_string()),
             }
         );
     }
