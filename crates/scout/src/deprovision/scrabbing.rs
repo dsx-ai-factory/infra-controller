@@ -955,7 +955,7 @@ async fn all_hdd_cleanup(instrumentation: &Instrumentation) -> Result<(), Carbid
 
 /// Whether host IB preparation also disables each card's UEFI expansion ROM.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum NicOptionRom {
+pub enum NicOptionRom {
     /// Leave the ROM at the value `mlxconfig reset` restores.
     #[default]
     Keep,
