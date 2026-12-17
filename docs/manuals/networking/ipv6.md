@@ -237,7 +237,7 @@ network; storing a Flat VPC NSG does not install DPU enforcement.
 
 For FNN admin dual-stack, declare the new admin network with an IPv4 `prefix`,
 IPv4 `gateway`, and IPv6 `prefix_v6` using
-[Initial Network Configuration](../../provisioning/ip-and-network-configuration.md#initial-network-configuration).
+[Initial Network Configuration](https://github.com/dsx-ai-factory/infra-controller/blob/v2.4.0/docs/provisioning/ip-and-network-configuration.md#initial-network-configuration).
 An optional `dhcpv6_link_address` is an exact relay selector, not an IPv6 gateway.
 The same page documents the separate IPv6-only admin shape and its stateful RA.
 Existing seeded definitions are not updated by editing TOML and restarting.
