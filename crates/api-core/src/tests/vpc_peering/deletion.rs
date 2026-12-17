@@ -628,6 +628,11 @@ async fn deletion_selects_old_and_pending_receiver_attachments(pool: PgPool) {
             .await
             .unwrap();
         assert_eq!(deleted_addresses.rows_affected(), 1);
+        let retained = db::vpc_peering::find_by_ids(&mut txn, vec![id])
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
         let cases = [
             (
                 "old_config",
@@ -635,6 +640,7 @@ async fn deletion_selects_old_and_pending_receiver_attachments(pool: PgPool) {
                     old_config: instance.config.network.clone(),
                     ..Default::default()
                 },
+                instance_ids.as_slice(),
             ),
             (
                 "new_config",
@@ -642,9 +648,11 @@ async fn deletion_selects_old_and_pending_receiver_attachments(pool: PgPool) {
                     new_config: instance.config.network.clone(),
                     ..Default::default()
                 },
+                instance_ids.as_slice(),
             ),
+            ("neither", Default::default(), &[]),
         ];
-        for (location, update) in cases {
+        for (location, update, expected) in cases {
             let empty_network = model::instance::config::network::InstanceNetworkConfig::default();
             sqlx::query("UPDATE instances SET network_config = $2, update_network_config_request = $3 WHERE id = $1")
                 .bind(instance_ids[0])
@@ -653,17 +661,19 @@ async fn deletion_selects_old_and_pending_receiver_attachments(pool: PgPool) {
                 .execute(&mut *txn)
                 .await
                 .unwrap();
-            let retained = db::vpc_peering::find_by_ids(&mut txn, vec![id])
-                .await
-                .unwrap()
-                .pop()
-                .unwrap();
             let hosts = db::vpc_peering::find_receivers(&mut txn, &retained)
                 .await
                 .unwrap();
-            assert_eq!(hosts.len(), 1, "{location} remains a receiver");
-            assert_eq!(hosts[0].instance.as_ref().unwrap().id, instance_ids[0]);
+            let ids: Vec<_> = hosts.iter().map(|host| host.instance.as_ref().unwrap().id).collect();
+            assert_eq!(ids, expected, "{location}");
         }
+        // The pool still sees the original receiver; the empty result above
+        // depended on reading the caller's uncommitted changes.
+        let committed = db::vpc_peering::find_receivers(&mut env.api.db_reader(), &retained)
+            .await
+            .unwrap();
+        assert_eq!(committed.len(), 1);
+        assert_eq!(committed[0].instance.as_ref().unwrap().id, instance_ids[0]);
         txn.rollback().await.unwrap();
     })
     .await;
