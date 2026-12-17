@@ -283,8 +283,9 @@ impl DsxJwtValidator {
         let header = decode_header(token).map_err(Rejection::Malformed)?;
         // `crit` lists header extensions the recipient must support, and
         // RFC 7515 section 4.1.11 has it refuse a token that lists one it
-        // does not. None is supported here, and `jsonwebtoken` reads the
-        // parameter without acting on it.
+        // does not. None is supported here. `decode_header` reads the
+        // parameter without acting on it, and `decode` refuses it only
+        // after the key lookup and not at all for `b64`.
         if header.crit.is_some() {
             return Err(Rejection::CriticalExtension);
         }
@@ -737,7 +738,8 @@ mod tests {
         let symmetric = jsonwebtoken::encode(
             &fixture.header(Algorithm::HS256),
             &claims,
-            &jsonwebtoken::EncodingKey::from_secret(b"public key bytes"),
+            &jsonwebtoken::EncodingKey::from_secret(b"public key bytes")
+                .expect("test secret is not empty"),
         )
         .expect("test token encodes");
 

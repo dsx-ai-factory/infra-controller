@@ -107,7 +107,8 @@ const RSA_ALGORITHMS: [Algorithm; 6] = [
 ];
 
 /// The RSA modulus sizes accepted, in bits. A smaller modulus is too weak to
-/// vouch for an identity, and the verifier cannot use a larger one.
+/// vouch for an identity. A larger one is refused to bound the cost of a
+/// signature check, which a caller needs no valid credential to cause.
 const RSA_MODULUS_BITS: RangeInclusive<usize> = 2048..=4096;
 
 /// The length of an Ed25519 public key, in bytes.
@@ -430,6 +431,8 @@ fn verification_key(jwk: &Jwk) -> Option<(String, VerificationKey)> {
         }
         // A symmetric key in a public document is a secret anyone can read.
         AlgorithmParameters::OctetKey(_) => return None,
+        // A key type this build does not know.
+        _ => return None,
     };
     let algorithms = match jwk.common.key_algorithm {
         None => allowed.to_vec(),
@@ -490,7 +493,9 @@ pub(super) mod test_support {
             .expect("test key generates");
             let pem = key_pair.serialize_pem();
             let (encoding_key, mut jwk) = if algorithm == Algorithm::EdDSA {
-                // `Jwk::from_encoding_key` does not support Ed25519 keys.
+                // `Jwk::from_encoding_key` takes an Ed25519 key only when its
+                // PKCS #8 encoding is 48 bytes long, and `rcgen` writes a
+                // longer one.
                 (
                     EncodingKey::from_ed_pem(pem.as_bytes()).expect("test key parses"),
                     serde_json::json!({
