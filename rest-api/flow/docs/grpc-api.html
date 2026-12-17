@@ -403,6 +403,22 @@
                 </li>
 
                 <li>
+                  <a href="#v1.EventHandling"><span class="badge">M</span>EventHandling</a>
+                </li>
+
+                <li>
+                  <a href="#v1.EventHandlingFilter"><span class="badge">M</span>EventHandlingFilter</a>
+                </li>
+
+                <li>
+                  <a href="#v1.EventHandlingSourceFilter"><span class="badge">M</span>EventHandlingSourceFilter</a>
+                </li>
+
+                <li>
+                  <a href="#v1.EventHandlingTask"><span class="badge">M</span>EventHandlingTask</a>
+                </li>
+
+                <li>
                   <a href="#v1.EventRule"><span class="badge">M</span>EventRule</a>
                 </li>
 
@@ -431,6 +447,10 @@
                 </li>
 
                 <li>
+                  <a href="#v1.EventRulePolicy"><span class="badge">M</span>EventRulePolicy</a>
+                </li>
+
+                <li>
                   <a href="#v1.EventRuleScope"><span class="badge">M</span>EventRuleScope</a>
                 </li>
 
@@ -440,6 +460,10 @@
 
                 <li>
                   <a href="#v1.EventRuleSubmitTaskAction"><span class="badge">M</span>EventRuleSubmitTaskAction</a>
+                </li>
+
+                <li>
+                  <a href="#v1.EventTaskFilter"><span class="badge">M</span>EventTaskFilter</a>
                 </li>
 
                 <li>
@@ -684,6 +708,22 @@
 
                 <li>
                   <a href="#v1.IngestRackRequest"><span class="badge">M</span>IngestRackRequest</a>
+                </li>
+
+                <li>
+                  <a href="#v1.ListEventHandlingsRequest"><span class="badge">M</span>ListEventHandlingsRequest</a>
+                </li>
+
+                <li>
+                  <a href="#v1.ListEventHandlingsResponse"><span class="badge">M</span>ListEventHandlingsResponse</a>
+                </li>
+
+                <li>
+                  <a href="#v1.ListEventRuleBindingsRequest"><span class="badge">M</span>ListEventRuleBindingsRequest</a>
+                </li>
+
+                <li>
+                  <a href="#v1.ListEventRuleBindingsResponse"><span class="badge">M</span>ListEventRuleBindingsResponse</a>
                 </li>
 
                 <li>
@@ -1095,6 +1135,10 @@
                 </li>
 
                 <li>
+                  <a href="#v1.ReplaceEventRuleBindingRequest"><span class="badge">M</span>ReplaceEventRuleBindingRequest</a>
+                </li>
+
+                <li>
                   <a href="#v1.ResumeOperationRunRequest"><span class="badge">M</span>ResumeOperationRunRequest</a>
                 </li>
 
@@ -1132,6 +1176,10 @@
 
                 <li>
                   <a href="#v1.TaskBrief"><span class="badge">M</span>TaskBrief</a>
+                </li>
+
+                <li>
+                  <a href="#v1.TaskListAppliedFilters"><span class="badge">M</span>TaskListAppliedFilters</a>
                 </li>
 
                 <li>
@@ -1241,6 +1289,18 @@
 
                 <li>
                   <a href="#v1.DiffType"><span class="badge">E</span>DiffType</a>
+                </li>
+
+                <li>
+                  <a href="#v1.EventHandlingReason"><span class="badge">E</span>EventHandlingReason</a>
+                </li>
+
+                <li>
+                  <a href="#v1.EventHandlingStatus"><span class="badge">E</span>EventHandlingStatus</a>
+                </li>
+
+                <li>
+                  <a href="#v1.EventResourceType"><span class="badge">E</span>EventResourceType</a>
                 </li>
 
                 <li>
@@ -2374,14 +2434,26 @@ these defined count phases. </p></td>
                   <td>rule_id</td>
                   <td><a href="#v1.UUID">UUID</a></td>
                   <td></td>
-                  <td><p> </p></td>
+                  <td><p>Required. Identifies an existing persisted policy; a missing policy returns
+InvalidArgument. Creation never modifies the policy or an occupied scope. </p></td>
                 </tr>
 
                 <tr>
                   <td>scope</td>
                   <td><a href="#v1.EventRuleScope">EventRuleScope</a></td>
                   <td></td>
-                  <td><p>Required. A rack scope ID must identify an existing inventory rack. </p></td>
+                  <td><p>Required. A Rack scope must resolve to an existing inventory Rack. </p></td>
+                </tr>
+
+                <tr>
+                  <td>event_type</td>
+                  <td><a href="#string">string</a></td>
+                  <td>optional</td>
+                  <td><p>Optional verification of the intended resolution slot. When supplied,
+must be nonempty, valid, and match the destination policy&#39;s event type;
+otherwise creation returns InvalidArgument without mutation. Omission
+derives the type from the policy, preserving existing callers.
+Older servers ignore this field; upgrade Flow before relying on the check. </p></td>
                 </tr>
 
             </tbody>
@@ -2405,14 +2477,20 @@ these defined count phases. </p></td>
                   <td>name</td>
                   <td><a href="#string">string</a></td>
                   <td></td>
-                  <td><p> </p></td>
+                  <td><p>Required name, unique among persisted policies in this Site,
+across event types and enabled states. Case-sensitive, at most 128 UTF-8
+bytes, without NUL bytes or leading or trailing Unicode whitespace.
+After request and policy-definition validation succeeds, an existing name
+returns AlreadyExists even when the definition matches, without mutation.
+Deletion releases the name; a later POST can create a new policy. </p></td>
                 </tr>
 
                 <tr>
                   <td>description</td>
                   <td><a href="#string">string</a></td>
                   <td></td>
-                  <td><p> </p></td>
+                  <td><p>Optional. Nonempty text must not have leading or trailing Unicode whitespace.
+The v1 RPC does not impose a description-specific length limit. </p></td>
                 </tr>
 
                 <tr>
@@ -2428,6 +2506,14 @@ these defined count phases. </p></td>
                   <td><a href="#v1.EventRuleAction">EventRuleAction</a></td>
                   <td>repeated</td>
                   <td><p> </p></td>
+                </tr>
+
+                <tr>
+                  <td>enabled</td>
+                  <td><a href="#bool">bool</a></td>
+                  <td>optional</td>
+                  <td><p>Optional initial state, persisted atomically. Omission defaults to disabled.
+Older servers can ignore this field; upgrade Flow before callers depend on it. </p></td>
                 </tr>
 
             </tbody>
@@ -2820,7 +2906,29 @@ registered by Flow. Supported value: &#34;hardware.leak.detected&#34;. </p></td>
                   <td>scope</td>
                   <td><a href="#v1.EventRuleScope">EventRuleScope</a></td>
                   <td></td>
-                  <td><p>Required. Must exactly match the site or rack scope of the binding. </p></td>
+                  <td><p>Required. Must exactly match the Site or Rack scope of the binding. </p></td>
+                </tr>
+
+                <tr>
+                  <td>expected_rule_id</td>
+                  <td><a href="#v1.UUID">UUID</a></td>
+                  <td></td>
+                  <td><p>Optional additional policy precondition. When provided, must be a valid
+nonzero UUID; the matching binding revision must still reference that policy.
+A different policy returns AlreadyExists without mutation. Omission skips
+only this policy check; expected_revision remains required. </p></td>
+                </tr>
+
+                <tr>
+                  <td>expected_revision</td>
+                  <td><a href="#int64">int64</a></td>
+                  <td>optional</td>
+                  <td><p>Required. Positive revision from GetEventRuleBinding or ListEventRuleBindings.
+Missing, zero, or negative values return InvalidArgument before deletion.
+A different stored revision returns AlreadyExists without mutation; an absent
+binding returns NotFound after request and scope validation succeeds.
+Older servers can ignore these preconditions. Upgrade every serving Flow
+instance before deploying callers that depend on revision-checked deletion. </p></td>
                 </tr>
 
             </tbody>
@@ -2831,7 +2939,7 @@ registered by Flow. Supported value: &#34;hardware.leak.detected&#34;. </p></td>
 
 
         <h3 id="v1.DeleteEventRuleRequest">DeleteEventRuleRequest</h3>
-        <p></p>
+        <p>DeleteEventRuleRequest identifies a persisted rule to delete. All bindings</p><p>must first be removed or replaced, even for a disabled rule. A bound rule</p><p>returns AlreadyExists without mutation. The unbound check is atomic with deletion.</p><p>Older servers perform cascading deletion; upgrade Flow before deploying callers</p><p>that depend on the unbound-only contract.</p>
 
 
           <table class="field-table">
@@ -3134,7 +3242,7 @@ registered by Flow. Supported value: &#34;hardware.leak.detected&#34;. </p></td>
 
 
         <h3 id="v1.DisableEventRuleRequest">DisableEventRuleRequest</h3>
-        <p></p>
+        <p>Disables selection without changing bindings or already-triggered work.</p>
 
 
           <table class="field-table">
@@ -3196,7 +3304,7 @@ registered by Flow. Supported value: &#34;hardware.leak.detected&#34;. </p></td>
 
 
         <h3 id="v1.EnableEventRuleRequest">EnableEventRuleRequest</h3>
-        <p></p>
+        <p>Enables a persisted rule after runtime compatibility validation.</p>
 
 
           <table class="field-table">
@@ -3234,6 +3342,255 @@ registered by Flow. Supported value: &#34;hardware.leak.detected&#34;. </p></td>
                   <td><a href="#int32">int32</a></td>
                   <td></td>
                   <td><p>Required. Example: 10 means ten roughly equal phases. </p></td>
+                </tr>
+
+            </tbody>
+          </table>
+
+
+
+
+
+        <h3 id="v1.EventHandling">EventHandling</h3>
+        <p></p>
+
+
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+
+                <tr>
+                  <td>id</td>
+                  <td><a href="#v1.UUID">UUID</a></td>
+                  <td></td>
+                  <td><p>Stable UUID for the source event that caused this handling decision. </p></td>
+                </tr>
+
+                <tr>
+                  <td>event_type</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p>Registered event type handled by the rule. </p></td>
+                </tr>
+
+                <tr>
+                  <td>resource_id</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p>Current public identifier of the event source, resolved from inventory at
+read time. Empty when the public identifier is unavailable, for example
+after a Rack is purged, even if the event is retained. An empty ID cannot
+be used as source.id; omit EventHandlingFilter.source to include these
+records, subject to the other filters. </p></td>
+                </tr>
+
+                <tr>
+                  <td>resource_type</td>
+                  <td><a href="#v1.EventResourceType">EventResourceType</a></td>
+                  <td></td>
+                  <td><p>Kind of inventory resource that emitted the event, retained even when
+resource_id is empty. </p></td>
+                </tr>
+
+                <tr>
+                  <td>tasks</td>
+                  <td><a href="#v1.EventHandlingTask">EventHandlingTask</a></td>
+                  <td>repeated</td>
+                  <td><p>Tasks created by event-rule actions, ordered by creation time then UUID
+ascending. Empty when handling created no Tasks. </p></td>
+                </tr>
+
+                <tr>
+                  <td>handled_at</td>
+                  <td><a href="https://protobuf.dev/reference/protobuf/google.protobuf/">google.protobuf.Timestamp</a></td>
+                  <td></td>
+                  <td><p>Time Flow first applied an event rule for this source event. </p></td>
+                </tr>
+
+                <tr>
+                  <td>event_summary</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p>Summary captured when Flow first handled the source event. </p></td>
+                </tr>
+
+                <tr>
+                  <td>applied_policy</td>
+                  <td><a href="#v1.EventRulePolicy">EventRulePolicy</a></td>
+                  <td></td>
+                  <td><p>Required. Immutable effective policy captured for this event, including
+only actions whose conditions matched. Never resolved from the current rule. </p></td>
+                </tr>
+
+                <tr>
+                  <td>event_first_observed_at</td>
+                  <td><a href="https://protobuf.dev/reference/protobuf/google.protobuf/">google.protobuf.Timestamp</a></td>
+                  <td></td>
+                  <td><p>Source observation timestamp captured when the event was first accepted.
+Absent for older records or sources without an observation timestamp.
+Duplicate observations do not change this time. This is not the actual
+beginning of the underlying condition and can differ from handled_at. </p></td>
+                </tr>
+
+                <tr>
+                  <td>handling_status</td>
+                  <td><a href="#v1.EventHandlingStatus">EventHandlingStatus</a></td>
+                  <td></td>
+                  <td><p>Authoritative aggregate of the captured actions, executions, and Tasks.
+Failed &gt; Retrying &gt; Starting &gt; Unspecified &gt; Running &gt; Skipped &gt; Completed
+&gt; NoAction. Missing execution/task information is Unspecified. </p></td>
+                </tr>
+
+                <tr>
+                  <td>reason</td>
+                  <td><a href="#v1.EventHandlingReason">EventHandlingReason</a></td>
+                  <td></td>
+                  <td><p>Bounded diagnostic for the aggregate result; unspecified when unnecessary. </p></td>
+                </tr>
+
+                <tr>
+                  <td>message</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p>Curated handling summary. Never contains raw backend error messages. </p></td>
+                </tr>
+
+                <tr>
+                  <td>applied_rule_id</td>
+                  <td><a href="#v1.UUID">UUID</a></td>
+                  <td></td>
+                  <td><p>Original event-policy UUID; independent of Task operation-rule UUIDs. </p></td>
+                </tr>
+
+            </tbody>
+          </table>
+
+
+
+
+
+        <h3 id="v1.EventHandlingFilter">EventHandlingFilter</h3>
+        <p>EventHandlingFilter fields combine with AND. Omitted fields impose no constraint.</p>
+
+
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+
+                <tr>
+                  <td>event_type</td>
+                  <td><a href="#string">string</a></td>
+                  <td>optional</td>
+                  <td><p> </p></td>
+                </tr>
+
+                <tr>
+                  <td>policy_id</td>
+                  <td><a href="#v1.UUID">UUID</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+
+                <tr>
+                  <td>rack_id</td>
+                  <td><a href="#string">string</a></td>
+                  <td>optional</td>
+                  <td><p>External inventory Rack ID; matches captured source Rack context.
+UUID-shaped values remain external IDs; NUL bytes are invalid.
+Resolves the ID in live inventory before querying retained handling rows.
+Missing or retired Racks cause a resolution error even when history remains.
+Records without captured Rack context, including events retained from before
+Rack context capture was introduced, cannot match this filter.
+Omit this filter to include those records or when the Rack no longer resolves. </p></td>
+                </tr>
+
+                <tr>
+                  <td>source</td>
+                  <td><a href="#v1.EventHandlingSourceFilter">EventHandlingSourceFilter</a></td>
+                  <td></td>
+                  <td><p>Exact source selector. Omit to query retained history without resolving a
+source in inventory; other filters still apply. An empty selector is invalid. </p></td>
+                </tr>
+
+            </tbody>
+          </table>
+
+
+
+
+
+        <h3 id="v1.EventHandlingSourceFilter">EventHandlingSourceFilter</h3>
+        <p>EventHandlingSourceFilter selects one source in live inventory.</p><p>When supplied, both a supported type and a nonempty ID are required.</p>
+
+
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+
+                <tr>
+                  <td>type</td>
+                  <td><a href="#v1.EventResourceType">EventResourceType</a></td>
+                  <td></td>
+                  <td><p>Exact source kind; must be COMPONENT or RACK. </p></td>
+                </tr>
+
+                <tr>
+                  <td>id</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p>Exact source identifier. COMPONENT
+accepts an external component ID or BMC MAC that resolves uniquely across
+all component types in inventory; ambiguity returns FailedPrecondition.
+EventHandlingFilter.rack_id filters captured rows and does not narrow this lookup.
+RACK accepts an external Rack ID, including UUID-shaped external IDs.
+Resolves the source in live inventory before querying retained rows.
+A source absent from inventory returns NotFound even when history remains.
+Retired Racks cannot be selected even if retained rows still report their ID.
+IDs must be nonempty and must not contain NUL bytes. </p></td>
+                </tr>
+
+            </tbody>
+          </table>
+
+
+
+
+
+        <h3 id="v1.EventHandlingTask">EventHandlingTask</h3>
+        <p>EventHandlingTask summarizes a Task created by one event-rule action.</p>
+
+
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+
+                <tr>
+                  <td>id</td>
+                  <td><a href="#v1.UUID">UUID</a></td>
+                  <td></td>
+                  <td><p>Stable Flow Task UUID. </p></td>
+                </tr>
+
+                <tr>
+                  <td>status</td>
+                  <td><a href="#v1.TaskStatus">TaskStatus</a></td>
+                  <td></td>
+                  <td><p>Current Task lifecycle status. </p></td>
+                </tr>
+
+                <tr>
+                  <td>created_at</td>
+                  <td><a href="https://protobuf.dev/reference/protobuf/google.protobuf/">google.protobuf.Timestamp</a></td>
+                  <td></td>
+                  <td><p>Time Flow created the Task. </p></td>
                 </tr>
 
             </tbody>
@@ -3386,6 +3743,19 @@ registered by Flow. Supported value: &#34;hardware.leak.detected&#34;. </p></td>
             <tbody>
 
                 <tr>
+                  <td>resource_kinds</td>
+                  <td><a href="#v1.EventResourceType">EventResourceType</a></td>
+                  <td>repeated</td>
+                  <td><p>Optional source-resource kinds (OR), combined with the other fields using
+AND. Omission or an empty list imposes no resource-kind constraint. A Rack
+source never matches component_types; a Rack-only condition combined with
+component_types is invalid. Supported on creation through CreateEventRule.
+Older servers can silently ignore this field; upgrade every serving Flow
+instance before deploying callers that require it. New conditions are
+persisted using action schema v2. </p></td>
+                </tr>
+
+                <tr>
                   <td>severities</td>
                   <td><a href="#v1.EventRuleSeverity">EventRuleSeverity</a></td>
                   <td>repeated</td>
@@ -3411,7 +3781,7 @@ severities is also non-empty, both field conditions must match (AND). </p></td>
 
 
         <h3 id="v1.EventRuleActionsUpdate">EventRuleActionsUpdate</h3>
-        <p></p>
+        <p>Retained for decoding earlier v1 requests. All action updates are rejected;</p><p>create a replacement policy and update its bindings instead.</p>
 
 
           <table class="field-table">
@@ -3445,6 +3815,14 @@ severities is also non-empty, both field conditions must match (AND). </p></td>
             <tbody>
 
                 <tr>
+                  <td>revision</td>
+                  <td><a href="#int64">int64</a></td>
+                  <td></td>
+                  <td><p>Positive revision allocated from one Site-wide sequence. Changes on every
+policy replacement and recreation; a no-op assignment preserves it. </p></td>
+                </tr>
+
+                <tr>
                   <td>id</td>
                   <td><a href="#v1.UUID">UUID</a></td>
                   <td></td>
@@ -3472,6 +3850,13 @@ severities is also non-empty, both field conditions must match (AND). </p></td>
                   <td><p> </p></td>
                 </tr>
 
+                <tr>
+                  <td>rack_external_id</td>
+                  <td><a href="#string">string</a></td>
+                  <td>optional</td>
+                  <td><p>Public Rack ID when inventory is available; otherwise use scope.id. </p></td>
+                </tr>
+
             </tbody>
           </table>
 
@@ -3480,7 +3865,7 @@ severities is also non-empty, both field conditions must match (AND). </p></td>
 
 
         <h3 id="v1.EventRuleMetadataUpdate">EventRuleMetadataUpdate</h3>
-        <p></p>
+        <p>Description update. The earlier v1 metadata shape remains decodable, but</p><p>attempting to rename a rule is rejected.</p>
 
 
           <table class="field-table">
@@ -3493,14 +3878,17 @@ severities is also non-empty, both field conditions must match (AND). </p></td>
                   <td>name</td>
                   <td><a href="#string">string</a></td>
                   <td></td>
-                  <td><p> </p></td>
+                  <td><p>Optional legacy field. Omit it or supply the existing name exactly.
+A different nonempty name returns InvalidArgument; names are immutable. </p></td>
                 </tr>
 
                 <tr>
                   <td>description</td>
                   <td><a href="#string">string</a></td>
                   <td></td>
-                  <td><p> </p></td>
+                  <td><p>Replaces the description. Omitted or empty text clears it. Must be valid
+UTF-8 without NUL bytes or leading/trailing whitespace. Empty text is valid.
+No description-specific length limit is imposed by Flow. </p></td>
                 </tr>
 
             </tbody>
@@ -3534,8 +3922,33 @@ severities is also non-empty, both field conditions must match (AND). </p></td>
 
 
 
+        <h3 id="v1.EventRulePolicy">EventRulePolicy</h3>
+        <p>EventRulePolicy contains the actions selected when an event was handled.</p>
+
+
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+
+                <tr>
+                  <td>actions</td>
+                  <td><a href="#v1.EventRuleAction">EventRuleAction</a></td>
+                  <td>repeated</td>
+                  <td><p>Historical action snapshot, independent of subsequent rule edits or deletion.
+Empty when none of the selected rule&#39;s actions applied to the event. </p></td>
+                </tr>
+
+            </tbody>
+          </table>
+
+
+
+
+
         <h3 id="v1.EventRuleScope">EventRuleScope</h3>
-        <p></p>
+        <p>EventRuleScope identifies a Site or Rack scope.</p><p>Site scopes omit both identifiers; Rack scopes specify exactly one of id or rack_external_id.</p><p>Flow resolves external IDs before invoking the event-rule manager.</p><p>Responses use the canonical Rack UUID in id and omit rack_external_id.</p>
 
 
           <table class="field-table">
@@ -3548,14 +3961,24 @@ severities is also non-empty, both field conditions must match (AND). </p></td>
                   <td>type</td>
                   <td><a href="#v1.EventRuleScopeType">EventRuleScopeType</a></td>
                   <td></td>
-                  <td><p> </p></td>
+                  <td><p>Required. SITE or RACK. </p></td>
                 </tr>
 
                 <tr>
                   <td>id</td>
                   <td><a href="#v1.UUID">UUID</a></td>
                   <td></td>
-                  <td><p>Required for rack scope and omitted for site scope. </p></td>
+                  <td><p>Canonical Flow Rack UUID. Mutually exclusive with rack_external_id.
+Omitted for Site scope. </p></td>
+                </tr>
+
+                <tr>
+                  <td>rack_external_id</td>
+                  <td><a href="#string">string</a></td>
+                  <td>optional</td>
+                  <td><p>External inventory Rack ID. When provided, must be nonempty and the scope
+must be RACK. UUID-shaped values remain external IDs.
+Must be nonempty and contain no NUL bytes. Literal percent escapes are preserved. </p></td>
                 </tr>
 
             </tbody>
@@ -3634,6 +4057,37 @@ severities is also non-empty, both field conditions must match (AND). </p></td>
                   <td><p>Required. The action must specify exactly one typed operation. Targets
 are derived from the event and target_strategy rather than embedded in
 this operation. </p></td>
+                </tr>
+
+            </tbody>
+          </table>
+
+
+
+
+
+        <h3 id="v1.EventTaskFilter">EventTaskFilter</h3>
+        <p>EventTaskFilter selects immutable event provenance, independently of current</p><p>policy existence, enabled state, or bindings. It does not select operation rules.</p>
+
+
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+
+                <tr>
+                  <td>event_type</td>
+                  <td><a href="#string">string</a></td>
+                  <td>optional</td>
+                  <td><p>Registered event type. When present, must be nonempty and supported. </p></td>
+                </tr>
+
+                <tr>
+                  <td>policy_id</td>
+                  <td><a href="#v1.UUID">UUID</a></td>
+                  <td></td>
+                  <td><p>Nonzero event-policy UUID captured on the event. Unknown UUIDs match nothing. </p></td>
                 </tr>
 
             </tbody>
@@ -3910,17 +4364,19 @@ the firmware operation implementation. </p></td>
                   <td>start_time</td>
                   <td><a href="https://protobuf.dev/reference/protobuf/google.protobuf/">google.protobuf.Timestamp</a></td>
                   <td>optional</td>
-                  <td><p>Optional execution window. Supplied values are converted to whole Unix
-seconds. A value that converts to Unix second zero is rejected because
-zero represents omission. When both are set, end_time must be after
-start_time after conversion. </p></td>
+                  <td><p>Optional execution-window start. New policy requests must supply both
+start_time and end_time or omit both. Supplied values are converted to whole
+Unix seconds; values converting to zero are rejected because zero represents
+omission. end_time must follow start_time after conversion. Responses for
+stored policies and handling snapshots can retain a legacy partial window;
+reads and description or enabled-state changes do not rewrite that window. </p></td>
                 </tr>
 
                 <tr>
                   <td>end_time</td>
                   <td><a href="https://protobuf.dev/reference/protobuf/google.protobuf/">google.protobuf.Timestamp</a></td>
                   <td>optional</td>
-                  <td><p> </p></td>
+                  <td><p>Optional execution-window end; required with start_time in new policies. </p></td>
                 </tr>
 
                 <tr>
@@ -4630,7 +5086,7 @@ backend applies the update. </p></td>
                   <td>scope</td>
                   <td><a href="#v1.EventRuleScope">EventRuleScope</a></td>
                   <td></td>
-                  <td><p> </p></td>
+                  <td><p>Required. Identifies the Site or Rack scope of the binding. </p></td>
                 </tr>
 
             </tbody>
@@ -5710,8 +6166,156 @@ and task conflict checks remain enforced. Omitted means Strict. </p></td>
 
 
 
-        <h3 id="v1.ListEventRulesRequest">ListEventRulesRequest</h3>
+        <h3 id="v1.ListEventHandlingsRequest">ListEventHandlingsRequest</h3>
         <p></p>
+
+
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+
+                <tr>
+                  <td>filter</td>
+                  <td><a href="#v1.EventHandlingFilter">EventHandlingFilter</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+
+                <tr>
+                  <td>pagination</td>
+                  <td><a href="#v1.Pagination">Pagination</a></td>
+                  <td></td>
+                  <td><p>Limits rows, not bytes. Large snapshots may exceed the client&#39;s receive
+limit; retry a size-related ResourceExhausted with a smaller limit and
+the same offset and filters. After success, advance by the returned count. </p></td>
+                </tr>
+
+            </tbody>
+          </table>
+
+
+
+
+
+        <h3 id="v1.ListEventHandlingsResponse">ListEventHandlingsResponse</h3>
+        <p></p>
+
+
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+
+                <tr>
+                  <td>handlings</td>
+                  <td><a href="#v1.EventHandling">EventHandling</a></td>
+                  <td>repeated</td>
+                  <td><p>Handling records in descending handled_at and event UUID order. </p></td>
+                </tr>
+
+                <tr>
+                  <td>total_count</td>
+                  <td><a href="#int64">int64</a></td>
+                  <td></td>
+                  <td><p>Number of matching records before pagination, including when the page is empty. </p></td>
+                </tr>
+
+            </tbody>
+          </table>
+
+
+
+
+
+        <h3 id="v1.ListEventRuleBindingsRequest">ListEventRuleBindingsRequest</h3>
+        <p>ListEventRuleBindingsRequest filters combine with AND before pagination.</p><p>Omitted filters include all explicit assignments, including disabled policies.</p>
+
+
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+
+                <tr>
+                  <td>rule_id</td>
+                  <td><a href="#v1.UUID">UUID</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+
+                <tr>
+                  <td>pagination</td>
+                  <td><a href="#v1.Pagination">Pagination</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+
+                <tr>
+                  <td>event_type</td>
+                  <td><a href="#string">string</a></td>
+                  <td>optional</td>
+                  <td><p> </p></td>
+                </tr>
+
+                <tr>
+                  <td>scope_type</td>
+                  <td><a href="#v1.EventRuleScopeType">EventRuleScopeType</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+
+                <tr>
+                  <td>rack_id</td>
+                  <td><a href="#string">string</a></td>
+                  <td>optional</td>
+                  <td><p>External inventory Rack ID. UUID-shaped values remain external IDs.
+Cannot be combined with Site scope. NUL bytes are invalid. </p></td>
+                </tr>
+
+            </tbody>
+          </table>
+
+
+
+
+
+        <h3 id="v1.ListEventRuleBindingsResponse">ListEventRuleBindingsResponse</h3>
+        <p></p>
+
+
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+
+                <tr>
+                  <td>bindings</td>
+                  <td><a href="#v1.EventRuleBinding">EventRuleBinding</a></td>
+                  <td>repeated</td>
+                  <td><p> </p></td>
+                </tr>
+
+                <tr>
+                  <td>total</td>
+                  <td><a href="#int64">int64</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+
+            </tbody>
+          </table>
+
+
+
+
+
+        <h3 id="v1.ListEventRulesRequest">ListEventRulesRequest</h3>
+        <p>Policy-list filters combine with AND before pagination. The original v1 fields</p><p>keep their numbers; older servers can ignore the added name and bound filters.</p><p>Upgrade Flow before deploying callers that depend on those filters.</p>
 
 
           <table class="field-table">
@@ -5740,8 +6344,23 @@ and task conflict checks remain enforced. Omitted means Strict. </p></td>
                   <td><a href="#v1.Pagination">Pagination</a></td>
                   <td>optional</td>
                   <td><p>Optional. Omit for offset 0 and limit 100. When present, offset must be
-non-negative and limit must be greater than zero. Results are ordered by
-UUID ascending. </p></td>
+non-negative and limit must be greater than zero. Matching persisted rules
+precede built-ins, with each group ordered by ascending UUID. </p></td>
+                </tr>
+
+                <tr>
+                  <td>bound</td>
+                  <td><a href="#bool">bool</a></td>
+                  <td>optional</td>
+                  <td><p>Explicit binding presence, independent of enabled state. Built-ins are unbound. </p></td>
+                </tr>
+
+                <tr>
+                  <td>name</td>
+                  <td><a href="#string">string</a></td>
+                  <td>optional</td>
+                  <td><p>Optional exact, case-sensitive name filter, applied before pagination.
+When supplied, follows CreateEventRuleRequest.name validation. </p></td>
                 </tr>
 
             </tbody>
@@ -6175,7 +6794,10 @@ UUID ascending. </p></td>
                   <td>rack_id</td>
                   <td><a href="#v1.UUID">UUID</a></td>
                   <td>optional</td>
-                  <td><p>Restrict by rack identifier. </p></td>
+                  <td><p>External inventory ID of the Task target Rack, including UUID-shaped
+external IDs. The Rack must remain resolvable in live inventory.
+This selects the Task target, independently of the event source Rack.
+When present, must contain a nonempty ID. </p></td>
                 </tr>
 
                 <tr>
@@ -6199,7 +6821,8 @@ UUID ascending. </p></td>
                   <td><p>Restrict to Tasks that target this component identifier, regardless of
 component type. A rack_id plus
 component_id combination that references a component not on the given
-rack is not an error; it yields an empty result. </p></td>
+rack is not an error; it yields an empty result.
+When present, must contain a nonempty ID. </p></td>
                 </tr>
 
                 <tr>
@@ -6212,6 +6835,14 @@ be persisted in every Temporal activity / workflow result payload
 along the caller&#39;s path even when the caller never reads them.
 GetTasksByIDs and CancelTask always return the report and do not
 accept this flag. </p></td>
+                </tr>
+
+                <tr>
+                  <td>event_filter</td>
+                  <td><a href="#v1.EventTaskFilter">EventTaskFilter</a></td>
+                  <td></td>
+                  <td><p>Omission includes ordinary and event-triggered Tasks. An empty filter
+restricts results to event-triggered Tasks; populated fields combine with AND. </p></td>
                 </tr>
 
             </tbody>
@@ -6243,6 +6874,13 @@ accept this flag. </p></td>
                   <td><a href="#int32">int32</a></td>
                   <td></td>
                   <td><p> </p></td>
+                </tr>
+
+                <tr>
+                  <td>applied_filters</td>
+                  <td><a href="#v1.TaskListAppliedFilters">TaskListAppliedFilters</a></td>
+                  <td></td>
+                  <td><p>Present after all requested Rack, component, and event selectors have been applied. </p></td>
                 </tr>
 
             </tbody>
@@ -9750,6 +10388,58 @@ inventory member has a managed Core identity. </p></td>
 
 
 
+        <h3 id="v1.ReplaceEventRuleBindingRequest">ReplaceEventRuleBindingRequest</h3>
+        <p>ReplaceEventRuleBindingRequest replaces an existing assignment without changing</p><p>the destination policy's definition or enabled state. It cannot create a binding.</p>
+
+
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+
+                <tr>
+                  <td>expected_revision</td>
+                  <td><a href="#int64">int64</a></td>
+                  <td>optional</td>
+                  <td><p>Required positive revision from the binding being replaced. Omitted,
+zero, or negative values return InvalidArgument before mutation.
+After request, scope, and destination-policy validation succeeds, a changed
+revision or absent binding returns AlreadyExists without mutation. A
+matching same-policy assignment is a no-op and preserves its revision.
+A missing destination policy or policy event-type mismatch returns
+InvalidArgument before the binding precondition is checked. External Rack
+resolution can also fail before this check. </p></td>
+                </tr>
+
+                <tr>
+                  <td>event_type</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+
+                <tr>
+                  <td>rule_id</td>
+                  <td><a href="#v1.UUID">UUID</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+
+                <tr>
+                  <td>scope</td>
+                  <td><a href="#v1.EventRuleScope">EventRuleScope</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+
+            </tbody>
+          </table>
+
+
+
+
+
         <h3 id="v1.ResumeOperationRunRequest">ResumeOperationRunRequest</h3>
         <p></p>
 
@@ -10187,6 +10877,44 @@ Defaults to &#34;UTC&#34;. Ignored for interval and one-time specs. </p></td>
 
 
 
+        <h3 id="v1.TaskListAppliedFilters">TaskListAppliedFilters</h3>
+        <p>TaskListAppliedFilters acknowledges selectors supported and applied by Flow.</p><p>Proxy clients can reject a response from an older Agent or Flow that ignored</p><p>selectors. Identifiers retain the request representation, before normalization.</p>
+
+
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+
+                <tr>
+                  <td>rack_id</td>
+                  <td><a href="#v1.UUID">UUID</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+
+                <tr>
+                  <td>event_filter</td>
+                  <td><a href="#v1.EventTaskFilter">EventTaskFilter</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+
+                <tr>
+                  <td>component_id</td>
+                  <td><a href="#v1.UUID">UUID</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+
+            </tbody>
+          </table>
+
+
+
+
+
         <h3 id="v1.TaskOperation">TaskOperation</h3>
         <p>TaskOperation is the typed, target-independent operation definition used by</p><p>new APIs. Existing operation APIs retain their established request messages.</p>
 
@@ -10209,6 +10937,17 @@ Defaults to &#34;UTC&#34;. Ignored for interval and one-time specs. </p></td>
                   <td><a href="#v1.FirmwareControlTaskOperation">FirmwareControlTaskOperation</a></td>
                   <td></td>
                   <td><p> </p></td>
+                </tr>
+
+                <tr>
+                  <td>rule_id</td>
+                  <td><a href="#v1.UUID">UUID</a></td>
+                  <td></td>
+                  <td><p>Optional Operation Rule override. Omission uses normal rule resolution.
+A supplied ID must be a valid non-zero UUID. The rule is checked when
+Tasks are submitted; an unavailable explicit rule never falls back.
+Before relying on this override in policies, follow the all-instances
+upgrade requirement on CreateEventRule; older servers can silently ignore it. </p></td>
                 </tr>
 
             </tbody>
@@ -10701,7 +11440,7 @@ read; older services or proxies also omit it. Never uses the Flow UUID. </p></td
 
 
         <h3 id="v1.UpdateEventRuleRequest">UpdateEventRuleRequest</h3>
-        <p></p>
+        <p>Updates a persisted rule's description. Exactly one metadata update is required.</p><p>Earlier v1 rename and action-replacement requests are intentionally rejected.</p>
 
 
           <table class="field-table">
@@ -10714,7 +11453,7 @@ read; older services or proxies also omit it. Never uses the Flow UUID. </p></td
                   <td>rule_id</td>
                   <td><a href="#v1.UUID">UUID</a></td>
                   <td></td>
-                  <td><p> </p></td>
+                  <td><p>Required nonzero persisted policy UUID. Built-in policies cannot be updated. </p></td>
                 </tr>
 
                 <tr>
@@ -10728,7 +11467,7 @@ read; older services or proxies also omit it. Never uses the Flow UUID. </p></td
                   <td>actions</td>
                   <td><a href="#v1.EventRuleActionsUpdate">EventRuleActionsUpdate</a></td>
                   <td></td>
-                  <td><p> </p></td>
+                  <td><p>Unsupported legacy alternative; always returns InvalidArgument. </p></td>
                 </tr>
 
             </tbody>
@@ -11498,6 +12237,153 @@ Wire value 1 preserves backward compatibility with the former bool true (queue).
           </tbody>
         </table>
 
+        <h3 id="v1.EventHandlingReason">EventHandlingReason</h3>
+        <p>EventHandlingReason explains the aggregate handling result.</p>
+        <table class="enum-table">
+          <thead>
+            <tr><td>Name</td><td>Number</td><td>Description</td></tr>
+          </thead>
+          <tbody>
+
+              <tr>
+                <td>EVENT_HANDLING_REASON_UNSPECIFIED</td>
+                <td>0</td>
+                <td><p></p></td>
+              </tr>
+
+              <tr>
+                <td>EVENT_HANDLING_REASON_NO_TARGETS</td>
+                <td>1</td>
+                <td><p></p></td>
+              </tr>
+
+              <tr>
+                <td>EVENT_HANDLING_REASON_ATTEMPT_FAILED</td>
+                <td>2</td>
+                <td><p></p></td>
+              </tr>
+
+              <tr>
+                <td>EVENT_HANDLING_REASON_ATTEMPT_INTERRUPTED</td>
+                <td>3</td>
+                <td><p></p></td>
+              </tr>
+
+              <tr>
+                <td>EVENT_HANDLING_REASON_RETRY_SCHEDULED</td>
+                <td>4</td>
+                <td><p></p></td>
+              </tr>
+
+              <tr>
+                <td>EVENT_HANDLING_REASON_ACTION_FAILED</td>
+                <td>5</td>
+                <td><p></p></td>
+              </tr>
+
+              <tr>
+                <td>EVENT_HANDLING_REASON_TASK_FAILED</td>
+                <td>6</td>
+                <td><p></p></td>
+              </tr>
+
+              <tr>
+                <td>EVENT_HANDLING_REASON_INCOMPLETE_STATE</td>
+                <td>7</td>
+                <td><p></p></td>
+              </tr>
+
+          </tbody>
+        </table>
+
+        <h3 id="v1.EventHandlingStatus">EventHandlingStatus</h3>
+        <p>EventHandlingStatus reports progress across all applicable actions and Tasks.</p><p>Completed includes Task completion, not only successful dispatch. NoAction</p><p>means no actions applied or all applicable actions completed as no-ops.</p>
+        <table class="enum-table">
+          <thead>
+            <tr><td>Name</td><td>Number</td><td>Description</td></tr>
+          </thead>
+          <tbody>
+
+              <tr>
+                <td>EVENT_HANDLING_STATUS_UNSPECIFIED</td>
+                <td>0</td>
+                <td><p></p></td>
+              </tr>
+
+              <tr>
+                <td>EVENT_HANDLING_STATUS_NO_ACTION</td>
+                <td>1</td>
+                <td><p></p></td>
+              </tr>
+
+              <tr>
+                <td>EVENT_HANDLING_STATUS_STARTING</td>
+                <td>2</td>
+                <td><p></p></td>
+              </tr>
+
+              <tr>
+                <td>EVENT_HANDLING_STATUS_RETRYING</td>
+                <td>3</td>
+                <td><p></p></td>
+              </tr>
+
+              <tr>
+                <td>EVENT_HANDLING_STATUS_RUNNING</td>
+                <td>4</td>
+                <td><p></p></td>
+              </tr>
+
+              <tr>
+                <td>EVENT_HANDLING_STATUS_COMPLETED</td>
+                <td>5</td>
+                <td><p></p></td>
+              </tr>
+
+              <tr>
+                <td>EVENT_HANDLING_STATUS_SKIPPED</td>
+                <td>6</td>
+                <td><p></p></td>
+              </tr>
+
+              <tr>
+                <td>EVENT_HANDLING_STATUS_FAILED</td>
+                <td>7</td>
+                <td><p></p></td>
+              </tr>
+
+          </tbody>
+        </table>
+
+        <h3 id="v1.EventResourceType">EventResourceType</h3>
+        <p>EventResourceType identifies the inventory resource that emitted an event.</p>
+        <table class="enum-table">
+          <thead>
+            <tr><td>Name</td><td>Number</td><td>Description</td></tr>
+          </thead>
+          <tbody>
+
+              <tr>
+                <td>EVENT_RESOURCE_TYPE_UNSPECIFIED</td>
+                <td>0</td>
+                <td><p></p></td>
+              </tr>
+
+              <tr>
+                <td>EVENT_RESOURCE_TYPE_COMPONENT</td>
+                <td>1</td>
+                <td><p></p></td>
+              </tr>
+
+              <tr>
+                <td>EVENT_RESOURCE_TYPE_RACK</td>
+                <td>2</td>
+                <td><p></p></td>
+              </tr>
+
+          </tbody>
+        </table>
+
         <h3 id="v1.EventRuleConflictStrategy">EventRuleConflictStrategy</h3>
         <p></p>
         <table class="enum-table">
@@ -11608,19 +12494,31 @@ Wire value 1 preserves backward compatibility with the former bool true (queue).
               <tr>
                 <td>EVENT_RULE_TARGET_STRATEGY_COMPONENT</td>
                 <td>1</td>
-                <td><p></p></td>
+                <td><p>The component that produced the event. Rack sources fail target resolution;
+use a Component resource-kind condition to exclude them before resolution.
+Supported for both existing and new policies; retains its original value.</p></td>
               </tr>
 
               <tr>
                 <td>EVENT_RULE_TARGET_STRATEGY_RACK</td>
                 <td>2</td>
-                <td><p></p></td>
+                <td><p>All components in the event rack or the event component&#39;s owning rack.</p></td>
               </tr>
 
               <tr>
                 <td>EVENT_RULE_TARGET_STRATEGY_AFFECTED_COMPONENTS</td>
                 <td>3</td>
-                <td><p></p></td>
+                <td><p>Event-type-specific impact selection.</p></td>
+              </tr>
+
+              <tr>
+                <td>EVENT_RULE_TARGET_STRATEGY_SOURCE</td>
+                <td>4</td>
+                <td><p>The resource that produced the event: one component for a component event,
+or the event rack (expanded to its components) for a rack event.
+Distinct from COMPONENT in binary protobuf and ProtoJSON. Upgrade every
+serving Flow instance before creating policies that use SOURCE; older
+servers do not support this strategy.</p></td>
               </tr>
 
           </tbody>
@@ -13232,10 +14130,20 @@ listed, with deletion_requested_at set, until Core completes removal.</p></td>
                 <td>CreateEventRule</td>
                 <td><a href="#v1.CreateEventRuleRequest">CreateEventRuleRequest</a></td>
                 <td><a href="#v1.EventRule">EventRule</a></td>
-                <td><p>Creates a persisted event rule in the disabled state. The returned rule
-always has enabled set to false and does not participate in effective-rule
-selection. Callers may create its bindings while it is disabled, but must
-call EnableEventRule before it can override a site or built-in rule.</p></td>
+                <td><p>Creates a policy atomically with its initial enabled state and complete action
+conditions. Omission of enabled defaults to disabled. After request and policy
+validation succeeds, an occupied name returns AlreadyExists without mutation,
+with google.rpc.ResourceInfo: resource_type=&#34;event_rule&#34;,
+resource_name=&lt;existing policy UUID&gt;.
+New firmware actions must supply both window endpoints or neither, even
+when initially disabled. Stored policies with partial windows remain readable.
+Deploy upgraded Flow on every serving instance before deploying callers that
+rely on initial-state, resource-kind, or operation-rule override support.
+Older servers implement this method but can silently ignore enabled,
+resource_kinds, and TaskOperation.rule_id; method availability does not prove
+that these fields are enforced. An ignored override uses normal rule resolution.
+SOURCE also requires upgraded Flow on every serving instance; older servers
+reject that unsupported target strategy. COMPONENT retains its original behavior.</p></td>
               </tr>
 
               <tr>
@@ -13256,44 +14164,75 @@ call EnableEventRule before it can override a site or built-in rule.</p></td>
                 <td>ListEventRules</td>
                 <td><a href="#v1.ListEventRulesRequest">ListEventRulesRequest</a></td>
                 <td><a href="#v1.ListEventRulesResponse">ListEventRulesResponse</a></td>
-                <td><p>Returns matching persisted rules followed by built-in rules, with each
-group ordered by ascending rule ID. Filters are applied before pagination.
-When pagination is omitted, offset defaults to 0 and limit defaults to 100.</p></td>
+                <td><p>Lists persisted and built-in policies. Optional event type, enabled state,
+exact name, and explicit binding presence filters combine with AND before
+pagination. Persisted matches precede built-ins; each group is ordered by
+ascending rule ID. Omitted pagination defaults to offset 0 and limit 100.
+Deploy upgraded Flow on every serving instance before callers rely on name
+or bound filters. Older servers implement this RPC but can silently ignore
+those fields and return a broader page and total.</p></td>
               </tr>
 
               <tr>
                 <td>UpdateEventRule</td>
                 <td><a href="#v1.UpdateEventRuleRequest">UpdateEventRuleRequest</a></td>
                 <td><a href="#v1.EventRule">EventRule</a></td>
-                <td><p></p></td>
+                <td><p>Updates only a persisted rule&#39;s description, including for a bound rule.
+The name, event type, actions, UUID, enabled state, and bindings are preserved.
+Renames and action-list replacement return InvalidArgument. This intentionally
+narrows the earlier v1 update contract; create a replacement policy for action changes.
+Repeating the description preserves updated_at. Returns this update&#39;s snapshot.</p></td>
               </tr>
 
               <tr>
                 <td>EnableEventRule</td>
                 <td><a href="#v1.EnableEventRuleRequest">EnableEventRuleRequest</a></td>
                 <td><a href="#v1.EventRule">EventRule</a></td>
-                <td><p></p></td>
+                <td><p>Enables selection after validating the persisted rule&#39;s runtime compatibility.
+Repeating the enabled state preserves updated_at. Built-in rules are read-only.</p></td>
               </tr>
 
               <tr>
                 <td>DisableEventRule</td>
                 <td><a href="#v1.DisableEventRuleRequest">DisableEventRuleRequest</a></td>
                 <td><a href="#v1.EventRule">EventRule</a></td>
-                <td><p></p></td>
+                <td><p>Disables selection without changing bindings, captured history, or existing Tasks.
+Repeating the disabled state preserves updated_at. Built-in rules are read-only.</p></td>
               </tr>
 
               <tr>
                 <td>DeleteEventRule</td>
                 <td><a href="#v1.DeleteEventRuleRequest">DeleteEventRuleRequest</a></td>
                 <td><a href="https://protobuf.dev/reference/protobuf/google.protobuf/">.google.protobuf.Empty</a></td>
-                <td><p></p></td>
+                <td><p>Deletes a persisted policy only when it has no bindings. A bound policy
+returns AlreadyExists without changing the policy or its bindings, including
+when disabled. The check and deletion are atomic with binding writes.
+This intentionally replaces the earlier v1 cascading-delete behavior.
+Deploy upgraded Flow on every serving instance before deploying callers
+that depend on this guarantee; older servers still cascade-delete bindings.</p></td>
               </tr>
 
               <tr>
                 <td>CreateEventRuleBinding</td>
                 <td><a href="#v1.CreateEventRuleBindingRequest">CreateEventRuleBindingRequest</a></td>
                 <td><a href="#v1.EventRuleBinding">EventRuleBinding</a></td>
-                <td><p>Event-rule bindings</p></td>
+                <td><p>Event-rule bindings
+Creates an assignment only when the scope is empty. A rule may be shared
+across Site and Rack scopes; an occupied scope returns AlreadyExists,
+including when it already references the requested rule. A missing policy
+returns InvalidArgument. When event_type is provided, it must match the
+policy; omission preserves policy-derived event-type selection.</p></td>
+              </tr>
+
+              <tr>
+                <td>ReplaceEventRuleBinding</td>
+                <td><a href="#v1.ReplaceEventRuleBindingRequest">ReplaceEventRuleBindingRequest</a></td>
+                <td><a href="#v1.EventRuleBinding">EventRuleBinding</a></td>
+                <td><p>Replaces an existing assignment only when expected_revision is positive
+and matches the observed binding. Missing or nonpositive revisions return
+InvalidArgument; changed or absent bindings return AlreadyExists after
+request, scope, and destination-policy validation. Assigning the same
+policy with the matching revision is a no-op that preserves the revision.</p></td>
               </tr>
 
               <tr>
@@ -13307,7 +14246,33 @@ When pagination is omitted, offset defaults to 0 and limit defaults to 100.</p><
                 <td>DeleteEventRuleBinding</td>
                 <td><a href="#v1.DeleteEventRuleBindingRequest">DeleteEventRuleBindingRequest</a></td>
                 <td><a href="https://protobuf.dev/reference/protobuf/google.protobuf/">.google.protobuf.Empty</a></td>
+                <td><p>Deletes only the binding revision read by the caller. expected_revision
+is required and positive; omission or a nonpositive value is InvalidArgument.
+A changed revision or optional expected_rule_id mismatch returns AlreadyExists;
+an absent binding returns NotFound after request and scope validation succeeds.
+This intentionally removes earlier v1 unconditional and policy-only deletion.
+Upgrade every serving Flow instance before callers rely on these preconditions;
+older servers implement the same RPC but can silently ignore them.</p></td>
+              </tr>
+
+              <tr>
+                <td>ListEventRuleBindings</td>
+                <td><a href="#v1.ListEventRuleBindingsRequest">ListEventRuleBindingsRequest</a></td>
+                <td><a href="#v1.ListEventRuleBindingsResponse">ListEventRuleBindingsResponse</a></td>
                 <td><p></p></td>
+              </tr>
+
+              <tr>
+                <td>ListEventHandlings</td>
+                <td><a href="#v1.ListEventHandlingsRequest">ListEventHandlingsRequest</a></td>
+                <td><a href="#v1.ListEventHandlingsResponse">ListEventHandlingsResponse</a></td>
+                <td><p>Operational reads over captured event context. Filters apply before pagination.
+Row limits do not bound response bytes: complete snapshots and Task lists
+can exceed the client&#39;s receive limit (grpc-go defaults to 4 MiB). A
+size-related ResourceExhausted delivers neither the page nor its total.
+Retry with a smaller pagination.limit and unchanged filters and offset.
+If one record exceeds the receive limit, increase the client&#39;s limit;
+reducing the requested row count cannot resolve that case.</p></td>
               </tr>
 
               <tr>
