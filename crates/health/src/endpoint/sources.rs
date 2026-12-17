@@ -263,6 +263,7 @@ impl StaticEndpointSource {
                 metadata,
                 rack_id,
                 labels: cfg.labels.clone(),
+                periodic_logs: cfg.periodic_logs,
                 bmc,
             };
             endpoints.push(Arc::new(endpoint));
@@ -418,6 +419,7 @@ mod tests {
                 switch: None,
                 rack_id: None,
                 labels: Default::default(),
+                periodic_logs: false,
             },
             StaticBmcEndpoint {
                 ip: ip("10.0.0.2"),
@@ -429,6 +431,7 @@ mod tests {
                 switch: None,
                 rack_id: None,
                 labels: Default::default(),
+                periodic_logs: false,
             },
         ];
 
@@ -474,6 +477,7 @@ mod tests {
             }),
             rack_id: None,
             labels: Default::default(),
+            periodic_logs: false,
         }];
 
         let source = StaticEndpointSource::from_config(
@@ -627,6 +631,7 @@ mod tests {
                 }),
                 rack_id: None,
                 labels: Default::default(),
+                periodic_logs: false,
             })
             .collect::<Vec<_>>();
 
@@ -667,6 +672,7 @@ mod tests {
             switch: None,
             rack_id: None,
             labels: Default::default(),
+            periodic_logs: false,
         }];
 
         let source = StaticEndpointSource::from_config(
@@ -707,6 +713,7 @@ mod tests {
             switch: None,
             rack_id: None,
             labels: Default::default(),
+            periodic_logs: false,
         }];
 
         let source = StaticEndpointSource::from_config(
@@ -755,6 +762,7 @@ mod tests {
             switch: None,
             rack_id: Some("RACK_1".to_string()),
             labels: std::collections::BTreeMap::from([("site".to_string(), "dev".to_string())]),
+            periodic_logs: false,
         }];
 
         let source = StaticEndpointSource::from_config(
@@ -811,6 +819,7 @@ mod tests {
             switch: None,
             rack_id: None,
             labels: Default::default(),
+            periodic_logs: false,
         }];
 
         let source = StaticEndpointSource::from_config(
@@ -844,6 +853,7 @@ mod tests {
             switch: None,
             rack_id: None,
             labels: Default::default(),
+            periodic_logs: false,
         }];
 
         let source = StaticEndpointSource::from_config(
@@ -858,6 +868,38 @@ mod tests {
 
         assert_eq!(endpoints.len(), 1);
         assert!(endpoints[0].metadata.is_none());
+        assert!(!endpoints[0].supports_periodic_logs());
+    }
+
+    #[tokio::test]
+    async fn test_static_endpoint_without_metadata_opts_in_to_periodic_logs() {
+        let configs = vec![StaticBmcEndpoint {
+            ip: ip("10.0.0.1"),
+            port: Some(443),
+            mac: "aa:bb:cc:dd:ee:ff".to_string(),
+            credentials_profile: None,
+            machine: None,
+            power_shelf: None,
+            switch: None,
+            rack_id: None,
+            labels: Default::default(),
+            periodic_logs: true,
+        }];
+
+        let source = StaticEndpointSource::from_config(
+            &configs,
+            &reqwest(),
+            None,
+            10,
+            crate::bmc::BmcInstrumentation::new(carbide_instrument::Instrumentation::noop(), None),
+            test_credentials(),
+        );
+        let endpoints = source.fetch_bmc_hosts().await.unwrap();
+
+        assert_eq!(endpoints.len(), 1);
+        assert!(endpoints[0].metadata.is_none());
+        assert!(endpoints[0].periodic_logs);
+        assert!(endpoints[0].supports_periodic_logs());
     }
 
     struct FailingSource;
