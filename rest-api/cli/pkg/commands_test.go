@@ -1760,6 +1760,7 @@ func TestBuildCommands_RunnablePaths(t *testing.T) {
 		{name: "DNS Domain delete", path: []string{"dns-domain", "delete"}},
 		{name: "NVLink Domain list", path: []string{"domain", "list"}},
 		{name: "NVLink Domain get", path: []string{"domain", "get"}},
+		{name: "NVLink Domain delete", path: []string{"domain", "delete"}},
 		{name: "tenant current", path: []string{"tenant", "current"}},
 		{name: "infrastructure provider current", path: []string{"infrastructure-provider", "current"}},
 		{name: "service account current", path: []string{"service-account", "current"}},

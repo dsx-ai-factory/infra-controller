@@ -422,6 +422,8 @@ navigation:
                   path: automation/ansible/modules/domain_dns.md
                 - page: domain_dns_info
                   path: automation/ansible/modules/domain_dns_info.md
+                - page: domain_nvlink
+                  path: automation/ansible/modules/domain_nvlink.md
                 - page: domain_nvlink_factory_reset
                   path: automation/ansible/modules/domain_nvlink_factory_reset.md
                 - page: domain_nvlink_firmware
