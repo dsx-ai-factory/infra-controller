@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use bmc_backend::{BackendBmc, BmcConnectError, BmcConnector};
+use bmc_backend::{BackendBmc, BmcConnectError, BmcConnector, platform_error};
 use bmc_platform::{
     FirmwareComponent as PlatformFirmwareComponent, FirmwareFile, ImageUpdate,
     LockdownDesiredState, LockdownScope, OperationReference, OperationStatus, PlatformError,
@@ -737,7 +737,7 @@ impl PreingestionManagerStatic {
             .map_err(|error| match error {
                 BmcConnectError::Report(error) => error,
                 BmcConnectError::Libredfish(RedfishClientCreationError::RedfishError(error)) => {
-                    PreingestionManagerError::RedfishError(error)
+                    PreingestionManagerError::PlatformError(platform_error(error))
                 }
                 BmcConnectError::Libredfish(error) => {
                     PreingestionManagerError::internal(format!("{error}"))

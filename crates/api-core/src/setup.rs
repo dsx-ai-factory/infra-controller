@@ -264,7 +264,7 @@ fn create_redfish_pool(
     let pool = libredfish::RedfishClientPool::builder()
         .danger_accept_invalid_certs()
         .build()
-        .map_err(CarbideError::from)?;
+        .wrap_err("failed to build the libredfish client pool")?;
 
     // Support deprecated configuration for site_explorer.override_target_ip and
     // override_target_port. Configuration should migrate to site_explorer.bmc_proxy.
