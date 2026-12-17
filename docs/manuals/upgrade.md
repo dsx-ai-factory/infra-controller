@@ -456,7 +456,7 @@ With Helm 4, check how Helm applies the release before you upgrade it:
 helm get metadata kamaji -n dpf-operator-system
 ```
 
-Helm 4 keeps the apply method of the installed release. If the `APPLY_METHOD` line reports server-side apply, add `--force-conflicts` to the `helm upgrade` command. `setup.sh` creates the Kamaji `DataStore` with `kubectl apply` during the first install, so a server-side upgrade without the flag stops with a conflict on that object. If the line reports client-side apply, leave the flag out. Helm rejects `--force-conflicts` for a release that it applies client-side.
+Helm 4 keeps the apply method of the installed release. If the `APPLY_METHOD` line reports server-side apply, add `--force-conflicts` to the `helm upgrade` command. `setup.sh` creates the Kamaji `DataStore` with `kubectl apply` during the first install, so a server-side upgrade without the flag stops with a conflict on that object. In that case, run the same command again with the flag. If the line reports client-side apply, leave the flag out. Helm rejects `--force-conflicts` for a release that it applies client-side.
 
 Run the upgrade from `helm-prereqs/` in that checkout:
 
@@ -476,7 +476,7 @@ kubectl rollout status statefulset/kamaji-etcd -n dpf-operator-system --timeout=
 kubectl get tenantcontrolplanes -A
 ```
 
-Both `kubectl rollout status` commands must end without an error. The last command must list every `TenantControlPlane` with the status `Ready`. `setup.sh` later syncs the same chart version with the same values file, so it does not change Kamaji again.
+Both `kubectl rollout status` commands must end without an error. Repeat the last command until it lists every `TenantControlPlane` with the status `Ready`. A site without a `TenantControlPlane` prints `No resources found`. `setup.sh` later syncs the same chart version with the same values file, so it does not change Kamaji again.
 
 For a v26.8.0 bridge upgrade, keep `--reset-then-reuse-values` in the upstream Helm command for the DPF operator chart and set both `--version v26.8.0` and `--set-string controllerManager.image.tag=v26.8.0`. The NICo installer saves the operator image tag in the Helm release values. Helm reuses that value unless you override it, so a v26.4.0 installation can continue running the v26.4.0 operator after the chart upgrade.
 
