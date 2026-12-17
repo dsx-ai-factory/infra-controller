@@ -4,10 +4,13 @@
 package handler
 
 import (
+	"context"
 	"errors"
 	"net/http"
 
 	"github.com/labstack/echo/v4"
+	"github.com/rs/zerolog"
+	tclient "go.temporal.io/sdk/client"
 
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/handler/util/common"
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/model"
@@ -49,30 +52,7 @@ func (h GetMachinePowerStateHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve current user", nil)
 	}
 
-	provider, apiErr := common.IsProvider(ctx, logger, h.dbSession, org, dbUser, false)
-	if apiErr != nil {
-		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, apiErr.Data)
-	}
-
-	// A Machine of another Provider is reported as missing, as the power control endpoint does.
-	machineID := c.Param("id")
-	machine, err := cdbm.NewMachineDAO(h.dbSession).GetByID(ctx, nil, machineID, []string{cdbm.SiteRelationName}, false)
-	if err != nil {
-		if errors.Is(err, cdb.ErrDoesNotExist) {
-			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, "Could not find Machine with specified ID", nil)
-		}
-		logger.Error().Err(err).Msg("failed to retrieve Machine from DB")
-		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Machine, DB error", nil)
-	}
-	if machine.InfrastructureProviderID != provider.ID {
-		return cutil.NewAPIErrorResponse(c, http.StatusNotFound, "Could not find Machine with specified ID", nil)
-	}
-	if machine.Site == nil {
-		logger.Error().Msg("related Site was not returned for Machine")
-		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Site of Machine, DB error", nil)
-	}
-
-	stc, apiErr := common.GetRegisteredSiteClient(logger, h.scp, machine.Site)
+	machine, stc, apiErr := getProviderMachine(ctx, logger, h.dbSession, h.scp, org, dbUser, c.Param("id"))
 	if apiErr != nil {
 		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, apiErr.Data)
 	}
@@ -99,4 +79,35 @@ func (h GetMachinePowerStateHandler) Handle(c echo.Context) error {
 	state := model.APIMachinePowerState{}
 	state.FromProto(response.Entries[0])
 	return c.JSON(http.StatusOK, state)
+}
+
+// getProviderMachine returns a Machine of the org's Provider with the Temporal client of its Site.
+// A Machine of another Provider is reported as missing, as the power control endpoint does.
+func getProviderMachine(ctx context.Context, logger zerolog.Logger, dbSession *cdb.Session, scp *sc.ClientPool, org string, dbUser *cdbm.User, machineID string) (*cdbm.Machine, tclient.Client, *cutil.APIError) {
+	provider, apiErr := common.IsProvider(ctx, logger, dbSession, org, dbUser, false)
+	if apiErr != nil {
+		return nil, nil, apiErr
+	}
+
+	machine, err := cdbm.NewMachineDAO(dbSession).GetByID(ctx, nil, machineID, []string{cdbm.SiteRelationName}, false)
+	if err != nil {
+		if errors.Is(err, cdb.ErrDoesNotExist) {
+			return nil, nil, cutil.NewAPIError(http.StatusNotFound, "Could not find Machine with specified ID", nil)
+		}
+		logger.Error().Err(err).Msg("failed to retrieve Machine from DB")
+		return nil, nil, cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Machine, DB error", nil)
+	}
+	if machine.InfrastructureProviderID != provider.ID {
+		return nil, nil, cutil.NewAPIError(http.StatusNotFound, "Could not find Machine with specified ID", nil)
+	}
+	if machine.Site == nil {
+		logger.Error().Msg("related Site was not returned for Machine")
+		return nil, nil, cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Site of Machine, DB error", nil)
+	}
+
+	stc, apiErr := common.GetRegisteredSiteClient(logger, scp, machine.Site)
+	if apiErr != nil {
+		return nil, nil, apiErr
+	}
+	return machine, stc, nil
 }
