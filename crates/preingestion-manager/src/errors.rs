@@ -26,8 +26,6 @@ pub enum PreingestionManagerError {
     ComponentManager(#[from] component_manager::error::ComponentManagerError),
     #[error("credential store operation failed: {0}")]
     Credentials(carbide_secrets::SecretsError),
-    #[error("error in libredfish: {0}")]
-    RedfishError(#[from] libredfish::RedfishError),
     #[error("BMC operation failed: {0}")]
     PlatformError(#[from] PlatformError),
     #[error("argument is invalid: {0}")]
