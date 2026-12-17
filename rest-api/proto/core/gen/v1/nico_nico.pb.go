@@ -74739,7 +74739,11 @@ type CreateNetworkSegmentFromIpBlockRequest struct {
 	// returns ALREADY_EXISTS, including while deletion is pending.
 	Segment *NetworkSegmentCreationRequest `protobuf:"bytes,1,opt,name=segment,proto3" json:"segment,omitempty"`
 	GrantId *UUID                          `protobuf:"bytes,2,opt,name=grant_id,json=grantId,proto3" json:"grant_id,omitempty"`
-	// Required IPv4 Subnet prefix length, from 8 through 30 inclusive.
+	// Required IPv4 Subnet prefix length, from 8 through 30 inclusive. Core chooses
+	// the lowest aligned free CIDR admitted by the fabric and SitePrefix rules.
+	// If space of this length is free but no CIDR of this length in the grant is
+	// eligible, creation returns FAILED_PRECONDITION. RESOURCE_EXHAUSTED means
+	// the eligible space is occupied or the grant has no free CIDR of this length.
 	PrefixLength *uint32 `protobuf:"varint,3,opt,name=prefix_length,json=prefixLength,proto3,oneof" json:"prefix_length,omitempty"`
 	// Deployment's count of leading addresses reserved from dynamic allocation.
 	// Zero (the default) reserves no additional addresses. Negative values fail.
@@ -74811,9 +74815,12 @@ type CreateVpcPrefixFromIpBlockRequest struct {
 	// Provide VPC, optional resource ID and metadata. Core supplies the CIDR and
 	// resolves the source SitePrefix. Omit prefix, config and site_prefix_id.
 	// A supplied ID already in use returns ALREADY_EXISTS, including during deletion.
-	VpcPrefix     *VpcPrefixCreationRequest `protobuf:"bytes,1,opt,name=vpc_prefix,json=vpcPrefix,proto3" json:"vpc_prefix,omitempty"`
-	GrantId       *UUID                     `protobuf:"bytes,2,opt,name=grant_id,json=grantId,proto3" json:"grant_id,omitempty"`
-	Selection     *ProviderPrefixSelection  `protobuf:"bytes,3,opt,name=selection,proto3" json:"selection,omitempty"`
+	VpcPrefix *VpcPrefixCreationRequest `protobuf:"bytes,1,opt,name=vpc_prefix,json=vpcPrefix,proto3" json:"vpc_prefix,omitempty"`
+	GrantId   *UUID                     `protobuf:"bytes,2,opt,name=grant_id,json=grantId,proto3" json:"grant_id,omitempty"`
+	// Length selection uses the eligibility and exhaustion rules documented on
+	// CreateNetworkSegmentFromIpBlockRequest.prefix_length. An exact request
+	// requires the supplied CIDR to pass admission.
+	Selection     *ProviderPrefixSelection `protobuf:"bytes,3,opt,name=selection,proto3" json:"selection,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }

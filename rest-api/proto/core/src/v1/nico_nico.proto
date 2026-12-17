@@ -13207,7 +13207,11 @@ message CreateNetworkSegmentFromIpBlockRequest {
   // returns ALREADY_EXISTS, including while deletion is pending.
   NetworkSegmentCreationRequest segment = 1;
   common.UUID grant_id = 2;
-  // Required IPv4 Subnet prefix length, from 8 through 30 inclusive.
+  // Required IPv4 Subnet prefix length, from 8 through 30 inclusive. Core chooses
+  // the lowest aligned free CIDR admitted by the fabric and SitePrefix rules.
+  // If space of this length is free but no CIDR of this length in the grant is
+  // eligible, creation returns FAILED_PRECONDITION. RESOURCE_EXHAUSTED means
+  // the eligible space is occupied or the grant has no free CIDR of this length.
   optional uint32 prefix_length = 3;
   // Deployment's count of leading addresses reserved from dynamic allocation.
   // Zero (the default) reserves no additional addresses. Negative values fail.
@@ -13220,6 +13224,9 @@ message CreateVpcPrefixFromIpBlockRequest {
   // A supplied ID already in use returns ALREADY_EXISTS, including during deletion.
   VpcPrefixCreationRequest vpc_prefix = 1;
   common.UUID grant_id = 2;
+  // Length selection uses the eligibility and exhaustion rules documented on
+  // CreateNetworkSegmentFromIpBlockRequest.prefix_length. An exact request
+  // requires the supplied CIDR to pass admission.
   ProviderPrefixSelection selection = 3;
 }
 

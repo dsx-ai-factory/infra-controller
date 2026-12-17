@@ -3552,15 +3552,16 @@ async fn invalid_prefix_creates_return_while_overlap_lock_is_held(
     let mut blocker = env.pool.txn_begin().await?;
     db::tenant_prefix_overlap::lock_checks(&mut blocker).await?;
     let vpc = VpcId::new();
-    let segment = env
-        .api
-        .create_network_segment(Request::new(attached_segment_request(
-            NetworkSegmentId::new(),
-            vpc,
-            "198.51.100.0/26",
-            "198.51.100.1",
-            rpc::forge::NetworkSegmentType::Tenant,
-        )));
+    let segment = |prefix, gateway| {
+        env.api
+            .create_network_segment(Request::new(attached_segment_request(
+                NetworkSegmentId::new(),
+                vpc,
+                prefix,
+                gateway,
+                rpc::forge::NetworkSegmentType::Tenant,
+            )))
+    };
     let prefix = env
         .api
         .create_vpc_prefix(Request::new(site_prefix_child_request(
@@ -3569,13 +3570,18 @@ async fn invalid_prefix_creates_return_while_overlap_lock_is_held(
             None,
             "10.0.0.1/26",
         )));
-    let (segment, prefix) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(segment, prefix)
+    let (fabric, gateway, prefix) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            segment("198.51.100.0/26", "198.51.100.1"),
+            segment("10.0.0.0/26", "10.0.0.64"),
+            prefix,
+        )
     })
     .await?;
     blocker.commit().await?;
     for (error, message) in [
-        (segment.unwrap_err(), "configured site fabric prefixes"),
+        (fabric.unwrap_err(), "configured site fabric prefixes"),
+        (gateway.unwrap_err(), "gateway within the prefix"),
         (prefix.unwrap_err(), "canonical format"),
     ] {
         assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
