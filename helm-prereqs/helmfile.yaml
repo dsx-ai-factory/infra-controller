@@ -182,8 +182,10 @@ releases:
     values:
       - operators/values/kamaji.yaml
     hooks:
-      # Upstream applies chart CRDs before sync (deploy/helmfiles/apply-crds.sh)
+      # Upstream applies chart CRDs before sync (deploy/helmfiles/hooks/apply-crds.sh)
       # because helm only installs crds/ on first install, never on upgrade.
+      # The chart is pulled so that kubectl reads each crds/ file by itself.
+      # `helm show crds` can print the files with no separator between them.
       - events: ["presync"]
         showlogs: true
         command: "bash"
@@ -191,10 +193,12 @@ releases:
           - -c
           - |
             set -euo pipefail
-            crds="$(helm show crds oci://ghcr.io/nvidia/charts/kamaji --version 1.4.0)"
-            kubectl apply --server-side --field-manager=helmfile --force-conflicts -f - <<<"${crds}"
+            dir="$(mktemp -d)"
+            trap 'rm -rf "${dir}"' EXIT
+            helm pull oci://ghcr.io/nvidia/charts/kamaji --version 1.4.0 --untar --destination "${dir}"
+            kubectl apply --server-side --field-manager=helmfile --force-conflicts -f "${dir}"/*/crds
             # helm does not wait for CRDs that already exist.
-            kubectl wait --for=condition=Established --timeout=60s -f - <<<"${crds}"
+            kubectl wait --for=condition=Established --timeout=60s -f "${dir}"/*/crds
 
   - name: maintenance-operator
     namespace: dpf-operator-system
@@ -215,10 +219,12 @@ releases:
           - -c
           - |
             set -euo pipefail
-            crds="$(helm show crds oci://ghcr.io/mellanox/maintenance-operator-chart --version 0.3.0)"
-            kubectl apply --server-side --field-manager=helmfile --force-conflicts -f - <<<"${crds}"
+            dir="$(mktemp -d)"
+            trap 'rm -rf "${dir}"' EXIT
+            helm pull oci://ghcr.io/mellanox/maintenance-operator-chart --version 0.3.0 --untar --destination "${dir}"
+            kubectl apply --server-side --field-manager=helmfile --force-conflicts -f "${dir}"/*/crds
             # helm does not wait for CRDs that already exist.
-            kubectl wait --for=condition=Established --timeout=60s -f - <<<"${crds}"
+            kubectl wait --for=condition=Established --timeout=60s -f "${dir}"/*/crds
 
   - name: node-feature-discovery
     namespace: dpf-operator-system

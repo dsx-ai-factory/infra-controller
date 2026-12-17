@@ -36,3 +36,13 @@ boot with the new Scout image on each architecture where you use them.
 NICo v2.5 deprecates the `libredfish` backend. It remains the supported default during the migration to the [BMC Driver Platform](../../docs/architecture/redfish/bmc_driver_platform.md). Once the migration is complete, NICo will remove `libredfish` and the temporary `bmc_backend` configuration key.
 
 Preview driver selection, then verify BMC connectivity with `bmc_backend = "drivers"` in a test deployment before rolling it out to production. Refer to [Configuring BMC Drivers](../../docs/configuration/bmc-drivers.md) for migration steps and [Adding Support for New Hardware](../../docs/development/new_hardware_support.md) for hardware qualification.
+
+### Kamaji CRDs on upgrade
+
+Helm installs the `crds/` directory of a chart on first install only. `setup.sh` applies the custom resource definitions (CRDs) of the `kamaji` and `maintenance-operator` charts in a helmfile `presync` hook. The hook now pulls and unpacks each chart and applies its `crds/` directory, so `kubectl` reads each CRD file by itself.
+
+In v2.4.0 and v2.4.1, the hook does not run. An upgrade from v2.3 with one of those releases leaves the Kamaji CRDs of chart 1.2.0 in place.
+
+[PR #10112](https://github.com/dsx-ai-factory/infra-controller/pull/10112) corrected the event name so that the hook runs. That hook passed the output of `helm show crds` to `kubectl`. When that output has no `---` line between two CRDs, `kubectl` reads them as one document and applies only the last one. Only one of the three CRD files in Kamaji chart 1.4.0 starts with `---`.
+
+To check a site and to repair it, refer to [Kamaji CRDs After an Upgrade](../../docs/manuals/upgrade.md#kamaji-crds-after-an-upgrade).
