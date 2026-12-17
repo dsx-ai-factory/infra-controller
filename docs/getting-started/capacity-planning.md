@@ -138,8 +138,9 @@ Notes on the rows:
 - **Addresses.** Every managed BMC needs an address on the out-of-band (OOB)
   network, and hosts, DPUs, and switch trays need further addresses on the
   admin and underlay segments. The shipped 556-rack values size the three
-  segments at 39,476, 30,024, and 25,020 addresses. The segment layout is a
-  sizing input, not a component row. Refer to
+  segments for a demand of 39,476, 30,024, and 25,020 addresses, as a /16
+  and two /17s. The segment layout is a sizing input, not a component row.
+  Refer to
   [Capacity and Network Setup](../provisioning/ip-and-network-configuration.md#capacity-and-network-setup)
   and to the segment comments in `helm-prereqs/values/nico-core-10k-hosts.yaml`.
 
@@ -157,8 +158,8 @@ Notes on the rows:
    it is the NICo dimension closest to its measured figure. The NICo rows
    are counts of one measured fleet, not independent limits. When their
    ratios differ, the order's mix differs from the measured fleet. Use the
-   managed BMC and machine rows to compare load, use the hosts row to pick
-   the sizing row in step 7, and report every ratio.
+   managed BMC and machine rows to compare load, use the hosts and managed
+   BMC rows to pick the sizing row in step 7, and report every ratio.
 1. Divide the order's DPF-managed DPUs by 1,000 and round up. The result is
    the number of DPUClusters, and the DPF note above says how to plan site
    controllers from it.
