@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use carbide_libmlx_model::firmware::FirmwareDeliveryMode;
 use carbide_machine_controller::io::MachineStateControllerIO;
 use carbide_uuid::machine::HostMachineId;
-use db::db_read::DbReader;
+use db::db_read::AsDbReader;
 use db::nic_firmware::initial;
 use db::work_lock_manager::WorkLock;
 use model::machine::nic_firmware::idle::NicFirmwareIdleUpdate;
@@ -30,21 +30,21 @@ mod idle;
 #[cfg(test)]
 mod tests;
 
-/// Count operations and idle updates until the controller returns them to Ready,
-/// including failed operations and post-update discovery and boot configuration.
+/// Return hosts with a current NIC firmware operation or a started idle update.
+/// This includes failed operations and idle updates still in discovery or boot
+/// configuration. A host reported by both reads occupies one slot.
 ///
 /// # Arguments
 /// * `db` - Reader shared across operation and idle-window queries.
-pub(super) async fn in_progress<DB>(db: &mut DB) -> db::DatabaseResult<HashSet<HostMachineId>>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
-    let mut hosts: HashSet<_> = db::machine::find_host_nic_firmware_operations(&mut *db)
+pub(super) async fn in_progress<DB: AsDbReader>(
+    db: &mut DB,
+) -> db::DatabaseResult<HashSet<HostMachineId>> {
+    let mut hosts: HashSet<_> = db::machine::find_host_nic_firmware_operations(db.as_db_reader())
         .await?
         .into_iter()
         .map(|(id, _)| id)
         .collect();
-    hosts.extend(db::nic_firmware::idle::in_progress(&mut *db).await?);
+    hosts.extend(db::nic_firmware::idle::in_progress(db.as_db_reader()).await?);
     Ok(hosts)
 }
 
