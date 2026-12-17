@@ -45,8 +45,8 @@ pub use capabilities::{
     Lockdown, LockdownDesiredState, LockdownScope, LockdownState, LockdownStatus, ManagerSettings,
     ManagerSettingsDiff, ManagerSettingsStatus, NicMode, NonEmptyBytes, NonEmptyBytesError,
     OemBootOrder, Power, RshimState, SecureBoot, SecureBootStatus, SshShellSpec, Storage, SuperNic,
-    TimeStatus, gbx00_http_boot_option_matches,
-    gbx00_ordered_boot_options, hpe_http_boot_option_matches, matches_http_ipv4_device_path,
+    TimeStatus, gbx00_http_boot_option_matches, gbx00_ordered_boot_options,
+    hpe_http_boot_option_matches, matches_http_ipv4_device_path,
 };
 pub use error::{AuthError, PlatformError, UnreachableCause};
 pub use identity::{
