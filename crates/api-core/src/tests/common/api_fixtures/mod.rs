@@ -197,7 +197,6 @@ pub(in crate::tests) mod site_explorer;
 pub(in crate::tests) mod tenant;
 pub(in crate::tests) mod test_machine;
 pub(in crate::tests) mod test_managed_host;
-pub(in crate::tests) mod tpm_attestation;
 pub(in crate::tests) mod vpc;
 
 pub(in crate::tests) type TestMachine<ID> = test_machine::TestMachine<ID>;
