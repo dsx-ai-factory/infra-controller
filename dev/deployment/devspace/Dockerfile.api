@@ -38,8 +38,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   isc-kea-dhcp4=${KEA_VERSION} \
   isc-kea-dhcp6=${KEA_VERSION} \
   libssh-4 \
+  libtss2-mu0 \
   libudev1 \
-  tpm2-tools \
   && rm -rf /var/lib/apt/lists/*
 
 RUN sh /tmp/kea-repository/configure-kea-runtime.sh && rm -rf /tmp/kea-repository

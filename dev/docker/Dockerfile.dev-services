@@ -139,8 +139,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   ipmitool \
   iproute2 \
   iputils-ping \
+  libtss2-mu0 \
   libudev1 \
-  tpm2-tools \
   && rm -rf /var/lib/apt/lists/*
 
 RUN mkdir -p /opt/carbide /opt/carbide/firmware /mnt/persistence /var/run/kea

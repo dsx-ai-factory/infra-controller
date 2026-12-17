@@ -19,9 +19,11 @@
 
 use std::sync::LazyLock;
 
+use ::tpm::{Credential, make_credential};
 use rpc::machine_discovery::AttestKeyInfo;
-use rustls_pki_types::CertificateDer;
+use rustls_pki_types::{CertificateDer, SubjectPublicKeyInfoDer};
 use tpm_mock::{AttestationContext, LabCa, Tpm};
+use x509_parser::parse_x509_certificate;
 
 /// A stable identity for tests that register a host and then rediscover it.
 pub static TEST_TPM: LazyLock<TestTpm> = LazyLock::new(|| TestTpm::new("test-host"));
@@ -77,27 +79,19 @@ impl TestTpm {
     }
 
     /// Produce a valid starting point for quote verification and rejection tests.
-    #[cfg(feature = "linux-build")]
     pub fn signed_quote(&self, pcr_count: u8) -> TestQuote {
-        use model::hardware_info::TpmEkCertificate;
-
-        use crate::attestation::linux_build::do_compare_pub_key_against_cert;
-
         let mut attestation = self.attestation(pcr_count);
-        let ek_cert = TpmEkCertificate::from(self.ek_cert().to_vec());
-        let (matches, ek) =
-            do_compare_pub_key_against_cert(&ek_cert, attestation.ek_public()).unwrap();
-        assert!(matches);
-        let secret = rand::random::<[u8; ::tpm::CREDENTIAL_SIZE]>();
-        let (blob, seed) = crate::attestation::cli_make_cred(
-            ek,
-            &attestation.ak_name().as_ref().to_vec(),
-            &secret,
-        )
-        .unwrap();
+        let (_, ek_cert) =
+            parse_x509_certificate(self.ek_cert()).expect("parse test EK certificate");
+        let ek = SubjectPublicKeyInfoDer::from(ek_cert.public_key().raw);
+        let credential = Credential::generate().expect("generate test credential");
+        let challenge = make_credential(&ek, attestation.ak_name(), &credential)
+            .expect("encrypt test credential");
         let ak_pub = attestation.ak_public().to_vec();
-        let mut activated = attestation.activate(&blob, &seed).unwrap();
-        assert_eq!(activated.credential(), &secret);
+        let mut activated = attestation
+            .activate(&challenge.cred_blob, &challenge.encrypted_secret)
+            .unwrap();
+        assert_eq!(activated.credential(), credential.as_bytes());
         TestQuote {
             ak_pub,
             credential: activated.credential().to_vec(),
@@ -107,7 +101,6 @@ impl TestTpm {
 }
 
 /// A signed quote and the challenge record expected by the verifier.
-#[cfg(feature = "linux-build")]
 pub struct TestQuote {
     /// Marshalled public area of the key that signed this quote.
     pub ak_pub: Vec<u8>,
