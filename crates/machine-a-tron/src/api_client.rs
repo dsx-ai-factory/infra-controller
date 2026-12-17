@@ -67,7 +67,7 @@ pub struct MockDiscoveryData {
     pub machine_interface_id: MachineInterfaceId,
     /// Legacy certificate used by hosts when TPM simulation is disabled.
     pub tpm_ek_certificate: Option<EkCertificate>,
-    /// Host-only simulated TPM. DPUs ignore this option.
+    /// Scout attestation for this discovery attempt. DPUs ignore this option.
     pub tpm: Option<BootTpm>,
 }
 
@@ -954,7 +954,7 @@ mod tpm_enrollment_tests {
     use bmc_mock::mac_address_pool::{MacAddressPool, PoolConfig};
     use bmc_mock::{HardwareType, HostMachineInfo};
     use rpc::carbide_tls_client::CarbideClientT;
-    use tpm_mock::LabCa;
+    use tpm_mock::{LabCa, Tpm};
 
     use super::*;
     use crate::MachineATronContext;
@@ -999,6 +999,7 @@ mod tpm_enrollment_tests {
         );
         let ca = LabCa::generate()?;
         let ek = ca.issue_ek(&host.bmc_mac_address.to_string())?;
+        let host_tpm = Tpm::new(Arc::new(ek));
         let started = tokio::time::Instant::now();
         let result = tokio::time::timeout(
             request_timeout * 2,
@@ -1007,7 +1008,7 @@ mod tpm_enrollment_tests {
                 MockDiscoveryData {
                     machine_interface_id: MachineInterfaceId::new(),
                     tpm_ek_certificate: None,
-                    tpm: Some(BootTpm::new(Arc::new(ek), "firmware1")?),
+                    tpm: Some(BootTpm::new(&host_tpm, "firmware1")?),
                 },
             ),
         )
@@ -1019,6 +1020,24 @@ mod tpm_enrollment_tests {
         assert!(started.elapsed() >= request_timeout);
         Ok(())
     }
+}
+
+/// Encodes one successful gRPC message so the production client decodes the mock response
+/// normally.
+#[cfg(test)]
+pub(super) fn grpc_response(
+    message: impl prost::Message,
+) -> hyper::Response<http_body_util::Full<bytes::Bytes>> {
+    // Prefix the protobuf payload with the standard uncompressed gRPC frame header.
+    let mut data = Vec::with_capacity(5 + message.encoded_len());
+    data.push(0);
+    data.extend_from_slice(&(message.encoded_len() as u32).to_be_bytes());
+    message.encode(&mut data).expect("mock response encodes");
+    hyper::Response::builder()
+        .header("content-type", "application/grpc")
+        .header("grpc-status", "0")
+        .body(http_body_util::Full::new(bytes::Bytes::from(data)))
+        .expect("success response is valid")
 }
 
 #[cfg(test)]
@@ -1515,20 +1534,5 @@ mod force_delete_tests {
                 .body(Full::new(Bytes::new()))
                 .expect("rejection response is valid"))
         }
-    }
-
-    /// Encodes one successful gRPC message so the production client decodes the mock response
-    /// normally.
-    fn grpc_response(message: impl Message) -> Response<Full<Bytes>> {
-        // Prefix the protobuf payload with the standard uncompressed gRPC frame header.
-        let mut data = Vec::with_capacity(5 + message.encoded_len());
-        data.push(0);
-        data.extend_from_slice(&(message.encoded_len() as u32).to_be_bytes());
-        message.encode(&mut data).expect("mock response encodes");
-        Response::builder()
-            .header("content-type", "application/grpc")
-            .header("grpc-status", "0")
-            .body(Full::new(Bytes::from(data)))
-            .expect("success response is valid")
     }
 }

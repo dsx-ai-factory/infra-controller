@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-use super::bios::{BiosMode, BiosState};
+use super::bios::{BiosMode, BiosSettings, BiosState};
 use super::boot::{BootSnapshot, BootState};
 use super::virtual_media::VirtualMediaState;
 use crate::PowerState;
@@ -39,7 +39,8 @@ pub(crate) struct ComputerSystemState {
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PersistedSystemState {
-    bios_overrides: serde_json::Value,
+    #[serde(flatten)]
+    bios: BiosSettings,
     #[serde(flatten)]
     boot: BootSnapshot,
     secure_boot_enabled: bool,
@@ -47,7 +48,7 @@ pub(crate) struct PersistedSystemState {
 
 impl PersistedSystemState {
     pub(crate) fn is_valid(&self) -> bool {
-        self.bios_overrides.is_object()
+        self.bios.bios_overrides.is_object()
     }
 }
 
@@ -113,14 +114,14 @@ impl ComputerSystemState {
 
     pub(crate) fn snapshot(&self) -> PersistedSystemState {
         PersistedSystemState {
-            bios_overrides: self.bios.saved_overrides(),
+            bios: self.bios.snapshot(),
             boot: self.boot.snapshot(),
             secure_boot_enabled: self.secure_boot_enabled.load(Ordering::SeqCst),
         }
     }
 
     pub(crate) fn restore(&self, saved: &PersistedSystemState) {
-        self.bios.restore_overrides(saved.bios_overrides.clone());
+        self.bios.restore(saved.bios.clone());
         self.boot.restore(&saved.boot);
         self.secure_boot_enabled
             .store(saved.secure_boot_enabled, Ordering::SeqCst);

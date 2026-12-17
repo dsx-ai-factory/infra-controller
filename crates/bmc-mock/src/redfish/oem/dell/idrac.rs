@@ -53,7 +53,7 @@ pub(crate) fn add_routes<C: Callbacks>(r: Router<BmcState<C>>) -> Router<BmcStat
         get(get_dell_job::<C>),
     ).route(
         "/redfish/v1/Managers/iDRAC.Embedded.1/Oem/Dell/DellJobService/Actions/DellJobService.DeleteJobQueue",
-        post(post_delete_job_queue)
+        post(post_delete_job_queue::<C>)
     ).route(
         "/redfish/v1/Managers/iDRAC.Embedded.1/Actions/Oem/EID_674_Manager.ImportSystemConfiguration",
         post(post_import_sys_configuration::<C>)
@@ -180,7 +180,23 @@ async fn post_dell_create_bios_job<C: Callbacks>(State(state): State<BmcState<C>
     create_job_with_location(state)
 }
 
-async fn post_delete_job_queue() -> Response {
+#[derive(serde::Deserialize)]
+struct DeleteJobQueueRequest {
+    #[serde(rename = "JobID")]
+    job_id: String,
+}
+
+async fn post_delete_job_queue<C: Callbacks>(
+    State(state): State<BmcState<C>>,
+    request: Result<Json<DeleteJobQueueRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if matches!(state.oem_state, OemState::DellIdrac(_))
+        && let Ok(Json(request)) = request
+        && request.job_id == "JID_CLEARALL"
+        && let Some(system) = state.system_state.controlled_system()
+    {
+        system.state.bios.cancel_pending_tpm_clear();
+    }
     json!({}).into_ok_response()
 }
 

@@ -17,8 +17,8 @@
 
 //! RSA2048/SHA256 TPM evidence for an isolated test lab.
 //!
-//! The verifier must explicitly trust the lab CA. The caller supplies the EK for
-//! each run, and the simulated TPM generates a fresh AK in memory.
+//! The verifier must explicitly trust the lab CA. Each host has an endorsement
+//! identity and generates a fresh AK in memory for each attestation context.
 //! Modified to support selectable measurements and AWS-LC cryptographic operations.
 
 mod activation;
@@ -26,7 +26,7 @@ mod certificates;
 mod wire;
 
 use std::array::TryFromSliceError;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
 
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::rsa::{KeyPair, KeySize};
@@ -130,6 +130,9 @@ pub enum Error {
     /// The incoming credential challenge could not authenticate against this EK and AK.
     #[error("TPM credential activation failed")]
     Activation,
+    /// The host cleared the TPM after this AK was created.
+    #[error("TPM attestation key was cleared")]
+    AttestationKeyCleared,
     /// Caller-provided qualifying data exceeded its TPM2B_DATA bound.
     #[error("the quote qualification may contain at most 64 bytes")]
     QualificationTooLarge,
@@ -144,9 +147,21 @@ impl From<aws_lc_rs::error::Unspecified> for Error {
     }
 }
 
-/// A simulated TPM for one run with a supplied EK and a fresh AK.
-pub struct Tpm {
+/// A host's simulated TPM, with its endorsement identity and shared attestation key lifecycle.
+#[derive(Clone)]
+pub struct Tpm(Arc<TpmState>);
+
+struct TpmState {
     ek: Arc<EndorsementKey>,
+    generation: RwLock<Arc<AttestationGeneration>>,
+}
+
+struct AttestationGeneration;
+
+/// A fresh AK and the boot evidence it can quote for a simulated TPM.
+pub struct AttestationContext {
+    tpm: Tpm,
+    generation: Arc<AttestationGeneration>,
     ek_public: Vec<u8>,
     ak: KeyPair,
     ak_public: Vec<u8>,
@@ -156,9 +171,9 @@ pub struct Tpm {
     clock: u64,
 }
 
-/// An activated credential bound to this run's AK.
-pub struct ActivatedTpm<'a> {
-    tpm: &'a mut Tpm,
+/// An attestation context with a credential activated for its AK.
+pub struct ActivatedAttestation<'a> {
+    context: &'a mut AttestationContext,
     credential: Credential,
 }
 
@@ -173,37 +188,93 @@ pub struct Quote {
 }
 
 impl Tpm {
-    /// Start a simulated TPM with the endorsement key shared across this host's boots.
+    /// Create a simulated TPM for one host with its endorsement key.
+    pub fn new(ek: Arc<EndorsementKey>) -> Self {
+        Self(Arc::new(TpmState {
+            ek,
+            generation: RwLock::new(Arc::new(AttestationGeneration)),
+        }))
+    }
+
+    /// Borrow the host's endorsement key and certificate.
+    pub fn endorsement_key(&self) -> &EndorsementKey {
+        &self.0.ek
+    }
+
+    /// Invalidate attestation contexts created through this TPM or any of its clones.
+    /// The EK and boot measurements are preserved.
+    pub fn clear(&self) {
+        // TPM2_Clear flushes loaded endorsement objects and preserves the endorsement primary seed.
+        // https://trustedcomputinggroup.org/wp-content/uploads/TPM-Rev-2.0-Part-3-Commands-01.38.pdf#page=300
+        let next = Arc::new(AttestationGeneration);
+        // The lock protects a single token replacement, which leaves a valid token on recovery.
+        let mut generation = self
+            .0
+            .generation
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        *generation = next;
+    }
+
+    /// Begin attestation with a fresh AK under this TPM's endorsement identity.
     ///
     /// The configured PCR0 firmware measurement accepts up to 128 UTF-8 bytes.
     /// The SHA256 bank has one boot event per register, from PCR0 up to but excluding
     /// `pcr_count`. The count must be between 1 and 32.
-    pub fn new(ek: Arc<EndorsementKey>, measurement: &str, pcr_count: u8) -> Result<Self, Error> {
+    pub fn begin_attestation(
+        &self,
+        measurement: &str,
+        pcr_count: u8,
+    ) -> Result<AttestationContext, Error> {
         if measurement.len() > 128 {
             return Err(Error::MeasurementTooLarge);
         }
         if !(1..=MAX_PCR_COUNT).contains(&pcr_count) {
             return Err(Error::InvalidPcrCount(pcr_count));
         }
-        let ek_public = wire::ek_public_area(&ek.modulus);
+        let ek_public = wire::ek_public_area(&self.endorsement_key().modulus);
         let ak = KeyPair::generate(KeySize::Rsa2048)?;
         let ak_public = wire::ak_public_area(&rsa_modulus(ak.public_key())?);
         let ak_name = TpmName::from_public_area(&ak_public);
         let ek_name = TpmName::from_public_area(&ek_public);
         let qualified_ek = ek_name.qualified_by(&TPM_RH_ENDORSEMENT.to_be_bytes());
         let qualified_ak_name = ak_name.qualified_by(qualified_ek.as_ref());
-        Ok(Self {
-            ek,
+        let boot = BootEvidence::new(measurement, pcr_count);
+        let generation = Arc::clone(&self.generation());
+        Ok(AttestationContext {
+            tpm: self.clone(),
+            generation,
             ek_public,
             ak,
             ak_public,
             ak_name,
             qualified_ak_name,
-            boot: BootEvidence::new(measurement, pcr_count),
+            boot,
             clock: 0,
         })
     }
 
+    fn generation(&self) -> RwLockReadGuard<'_, Arc<AttestationGeneration>> {
+        self.0
+            .generation
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    // Hold the read lock throughout AK use so clear cannot intervene after the check.
+    fn lock_attestation_key(
+        &self,
+        generation: &Arc<AttestationGeneration>,
+    ) -> Result<RwLockReadGuard<'_, Arc<AttestationGeneration>>, Error> {
+        let current = self.generation();
+        if !Arc::ptr_eq(&current, generation) {
+            return Err(Error::AttestationKeyCleared);
+        }
+        Ok(current)
+    }
+}
+
+impl AttestationContext {
     /// Raw TPMT_PUBLIC for the EK.
     pub fn ek_public(&self) -> &[u8] {
         &self.ek_public
@@ -211,7 +282,7 @@ impl Tpm {
 
     /// DER-encoded lab certificate for the EK.
     pub fn ek_certificate_der(&self) -> CertificateDer<'_> {
-        self.ek.certificate_der()
+        self.tpm.endorsement_key().certificate_der()
     }
 
     /// Raw TPMT_PUBLIC for the AK.
@@ -238,22 +309,26 @@ impl Tpm {
     }
 
     /// Activate a 32-byte credential using the native RPC fields, with their outer
-    /// TPM2B sizes stripped. The result borrows the TPM for quote signing.
+    /// TPM2B sizes stripped. The result borrows this context for quote signing.
+    /// A cleared AK returns [`Error::AttestationKeyCleared`].
     pub fn activate(
         &mut self,
         blob: &[u8],
         encrypted_seed: &[u8],
-    ) -> Result<ActivatedTpm<'_>, Error> {
-        let challenge = CredentialChallenge::parse(blob, encrypted_seed)?;
-        let credential = challenge.activate(&self.ek.decrypting_key, &self.ak_name)?;
-        Ok(ActivatedTpm {
-            tpm: self,
+    ) -> Result<ActivatedAttestation<'_>, Error> {
+        let credential = {
+            let _generation = self.tpm.lock_attestation_key(&self.generation)?;
+            let challenge = CredentialChallenge::parse(blob, encrypted_seed)?;
+            challenge.activate(&self.tpm.endorsement_key().decrypting_key, &self.ak_name)?
+        };
+        Ok(ActivatedAttestation {
+            context: self,
             credential,
         })
     }
 }
 
-impl ActivatedTpm<'_> {
+impl ActivatedAttestation<'_> {
     /// Credential recovered from the challenge for this AK.
     pub fn credential(&self) -> &[u8; CREDENTIAL_SIZE] {
         self.credential.as_bytes()
@@ -262,26 +337,32 @@ impl ActivatedTpm<'_> {
     /// Sign the configured SHA256 bank with up to 64 bytes of qualifying data.
     /// The TPM selection uses a three-byte bitmap for up to 24 PCRs and four bytes
     /// for larger banks.
+    /// A cleared AK returns [`Error::AttestationKeyCleared`].
     pub fn quote(&mut self, qualification: &[u8]) -> Result<Quote, Error> {
+        let context = &mut *self.context;
+        let _generation = context.tpm.lock_attestation_key(&context.generation)?;
         if qualification.len() > 64 {
             return Err(Error::QualificationTooLarge);
         }
-        let tpm = &mut *self.tpm;
-        let next = tpm.clock.checked_add(1).ok_or(Error::ClockExhausted)?;
-        let message =
-            TpmsAttest::quote(&tpm.qualified_ak_name, qualification, next, &tpm.boot.pcrs);
+        let next = context.clock.checked_add(1).ok_or(Error::ClockExhausted)?;
+        let message = TpmsAttest::quote(
+            &context.qualified_ak_name,
+            qualification,
+            next,
+            &context.boot.pcrs,
+        );
         let mut raw_signature = Rsa2048Block::ZERO;
-        tpm.ak.sign(
+        context.ak.sign(
             &RSA_PSS_SHA256,
             &SystemRandom::new(),
             message.as_ref(),
             raw_signature.as_mut(),
         )?;
-        tpm.clock = next;
+        context.clock = next;
         Ok(Quote {
             message,
             signature: TpmtSignature::rsa_pss_sha256(&raw_signature),
-            pcrs: tpm.boot.pcrs.clone(),
+            pcrs: context.boot.pcrs.clone(),
         })
     }
 }
@@ -306,9 +387,10 @@ mod tests {
     #[test]
     fn invalid_pcr_counts_are_rejected() {
         let ek = Arc::new(LabCa::generate().unwrap().issue_ek("host").unwrap());
+        let tpm = Tpm::new(ek);
         for pcr_count in [0, 33] {
             assert!(matches!(
-                Tpm::new(Arc::clone(&ek), "firmware1", pcr_count),
+                tpm.begin_attestation("firmware1", pcr_count),
                 Err(Error::InvalidPcrCount(count)) if count == pcr_count
             ));
         }

@@ -97,7 +97,7 @@ mod tar_router;
 pub mod test_support;
 pub mod tls;
 
-pub use bmc_state::{BmcEvent, BmcState};
+pub use bmc_state::{BmcEvent, BmcEventEffect, BmcState};
 pub use state::virtual_media::{
     DeviceConfig as VirtualMediaDeviceConfig, VirtualMediaContents, VirtualMediaDrive,
     VirtualMediaGuard, VirtualMediaUpdate,

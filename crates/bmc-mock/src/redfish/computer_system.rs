@@ -545,7 +545,7 @@ impl<C: Callbacks> SingleSystemState<C> {
                 .patch(redfish::bios::actions(&redfish::bios::resource(
                     &self.config.id,
                 )))
-                .patch(self.state.bios.saved_overrides())
+                .patch(self.state.bios.attribute_overrides())
         })
     }
 
@@ -1587,7 +1587,7 @@ mod tests {
 
     use super::*;
     use crate::test_support::{TestBmcConfig, TestCallbacks, create_test_bmc, host_info};
-    use crate::{HardwareType, MachineRouterOptions};
+    use crate::{BmcEvent, BmcEventEffect, HardwareType, MachineRouterOptions};
 
     /// Reads one successful JSON response from the in-process mock router.
     async fn get_json(router: &Router, path: &str) -> serde_json::Value {
@@ -2288,36 +2288,113 @@ mod tests {
         panic!("no system serves a Bios resource");
     }
 
+    async fn patch_dell_bios(router: &Router, settings: &str, attributes: serde_json::Value) {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::patch(settings)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({"Attributes": attributes}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let job = response.headers()[axum::http::header::LOCATION]
+            .to_str()
+            .unwrap();
+        assert!(job.starts_with("/redfish/v1/Managers/iDRAC.Embedded.1/Jobs/JID_"));
+    }
+
     #[tokio::test]
-    async fn dell_bios_tpm_clear_reports_enabled_and_returns_a_job() {
-        let (router, _) = dell_router();
+    async fn dell_bios_tpm_clear_survives_a_bmc_reset_and_applies_once_on_host_power_on() {
+        let (router, state) = dell_router();
         let bios = bios_path(&router).await;
         let settings = format!("{bios}/Settings");
 
-        for (requested, expected) in [("Disabled", "Disabled"), ("Clear", "Enabled")] {
+        patch_dell_bios(&router, &settings, json!({"Tpm2Hierarchy": "Disabled"})).await;
+        patch_dell_bios(&router, &settings, json!({"Tpm2Hierarchy": "Clear"})).await;
+        assert_eq!(
+            get_json(&router, &bios).await["Attributes"]["Tpm2Hierarchy"],
+            "Disabled"
+        );
+        let reset = redfish::manager::reset_target("iDRAC.Embedded.1");
+        assert_eq!(post_empty(&router, &reset).await, StatusCode::OK);
+        patch_dell_bios(&router, &settings, json!({"MockProbe": "changed"})).await;
+
+        let saved = serde_json::to_value(state.persisted()).unwrap();
+        let (router, restored) = dell_router();
+        restored
+            .restore_persisted(&serde_json::from_value(saved).unwrap())
+            .unwrap();
+        assert!(restored.on_event(&BmcEvent::BootCompleted).is_empty());
+        assert_eq!(
+            get_json(&router, &bios).await["Attributes"]["Tpm2Hierarchy"],
+            "Disabled"
+        );
+        assert_eq!(
+            restored.on_event(&BmcEvent::PowerOn),
+            [BmcEventEffect::ClearTpm]
+        );
+        let applied = get_json(&router, &bios).await;
+        assert_eq!(applied["Attributes"]["Tpm2Hierarchy"], "Enabled");
+        assert_eq!(applied["Attributes"]["MockProbe"], "changed");
+        assert!(restored.on_event(&BmcEvent::PowerOn).is_empty());
+    }
+
+    #[tokio::test]
+    async fn dell_bios_tpm_clear_can_be_cancelled_before_boot() {
+        let (router, state) = dell_router();
+        let bios = bios_path(&router).await;
+        let settings = format!("{bios}/Settings");
+
+        patch_dell_bios(&router, &settings, json!({"Tpm2Hierarchy": "Clear"})).await;
+        patch_dell_bios(&router, &settings, json!({"Tpm2Hierarchy": "Disabled"})).await;
+        assert!(state.on_event(&BmcEvent::PowerOn).is_empty());
+        assert_eq!(
+            get_json(&router, &bios).await["Attributes"]["Tpm2Hierarchy"],
+            "Disabled"
+        );
+
+        patch_dell_bios(&router, &settings, json!({"Tpm2Hierarchy": "Clear"})).await;
+        let reset = format!("{bios}/Actions/Bios.ResetBios");
+        assert_eq!(post_empty(&router, &reset).await, StatusCode::NO_CONTENT);
+        assert!(state.on_event(&BmcEvent::PowerOn).is_empty());
+    }
+
+    #[tokio::test]
+    async fn dell_bios_tpm_clear_is_cancelled_by_clearing_the_job_queue() {
+        const DELETE_JOB_QUEUE: &str = "/redfish/v1/Managers/iDRAC.Embedded.1/Oem/Dell/DellJobService/Actions/DellJobService.DeleteJobQueue";
+        let (router, state) = dell_router();
+        let bios = bios_path(&router).await;
+        let settings = format!("{bios}/Settings");
+
+        for (job_id, effects) in [
+            ("JID_12345", [BmcEventEffect::ClearTpm].as_slice()),
+            ("JID_CLEARALL", &[]),
+        ] {
+            patch_dell_bios(
+                &router,
+                &settings,
+                json!({"Tpm2Hierarchy": "Disabled", "MockProbe": "changed"}),
+            )
+            .await;
+            patch_dell_bios(&router, &settings, json!({"Tpm2Hierarchy": "Clear"})).await;
             let response = router
                 .clone()
                 .oneshot(
-                    Request::builder()
-                        .method(Method::PATCH)
-                        .uri(&settings)
+                    Request::post(DELETE_JOB_QUEUE)
                         .header(CONTENT_TYPE, "application/json")
-                        .body(Body::from(
-                            json!({"Attributes": {"Tpm2Hierarchy": requested}}).to_string(),
-                        ))
+                        .body(Body::from(json!({"JobID": job_id}).to_string()))
                         .unwrap(),
                 )
                 .await
                 .unwrap();
             assert_eq!(response.status(), StatusCode::OK);
-            let job = response.headers()[axum::http::header::LOCATION]
-                .to_str()
-                .unwrap();
-            assert!(job.starts_with("/redfish/v1/Managers/iDRAC.Embedded.1/Jobs/JID_"));
-            assert_eq!(
-                get_json(&router, &bios).await["Attributes"]["Tpm2Hierarchy"],
-                expected
-            );
+            let active = get_json(&router, &bios).await;
+            assert_eq!(active["Attributes"]["Tpm2Hierarchy"], "Disabled");
+            assert_eq!(active["Attributes"]["MockProbe"], "changed");
+            assert_eq!(state.on_event(&BmcEvent::PowerOn).as_slice(), effects);
         }
     }
 

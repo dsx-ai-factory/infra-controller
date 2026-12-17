@@ -17,8 +17,10 @@
 
 //! Simulated BIOS behavior.
 
+use std::mem;
 use std::sync::Mutex;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::json::json_patch;
@@ -34,15 +36,31 @@ pub(crate) enum BiosMode {
 
 pub(crate) struct BiosState {
     mode: BiosMode,
-    overrides: Mutex<Value>,
+    settings: Mutex<BiosSettings>,
     passwords: passwords::SetupPasswords,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct BiosSettings {
+    pub(super) bios_overrides: Value,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    tpm_clear_pending: bool,
+}
+
+impl Default for BiosSettings {
+    fn default() -> Self {
+        Self {
+            bios_overrides: json!({}),
+            tpm_clear_pending: false,
+        }
+    }
 }
 
 impl BiosState {
     pub(crate) fn new(mode: BiosMode) -> Self {
         Self {
             mode,
-            overrides: Mutex::new(json!({})),
+            settings: Mutex::default(),
             passwords: passwords::SetupPasswords::default(),
         }
     }
@@ -56,24 +74,50 @@ impl BiosState {
     }
 
     pub(crate) fn patch_settings(&self, mut patch: Value) {
+        let mut settings = self.settings.lock().expect("mutex poisoned");
         if self.mode == BiosMode::DellOem
             && let Some(attributes) = patch.get_mut("Attributes").and_then(Value::as_object_mut)
+            && let Some(clear) = idrac_bios::stage_tpm_clear(attributes)
         {
-            idrac_bios::apply_attribute_effects(attributes);
+            settings.tpm_clear_pending = clear;
         }
-        json_patch(&mut self.overrides.lock().expect("mutex poisoned"), patch);
+        json_patch(&mut settings.bios_overrides, patch);
     }
 
-    pub(crate) fn saved_overrides(&self) -> Value {
-        self.overrides.lock().expect("mutex poisoned").clone()
+    pub(crate) fn apply_pending_tpm_clear(&self) -> bool {
+        let mut settings = self.settings.lock().expect("mutex poisoned");
+        if self.mode != BiosMode::DellOem || !mem::take(&mut settings.tpm_clear_pending) {
+            return false;
+        }
+        idrac_bios::apply_tpm_clear(&mut settings.bios_overrides);
+        true
     }
 
-    pub(crate) fn restore_overrides(&self, overrides: Value) {
-        *self.overrides.lock().expect("mutex poisoned") = overrides;
+    pub(crate) fn cancel_pending_tpm_clear(&self) {
+        self.settings
+            .lock()
+            .expect("mutex poisoned")
+            .tpm_clear_pending = false;
+    }
+
+    pub(crate) fn attribute_overrides(&self) -> Value {
+        self.settings
+            .lock()
+            .expect("mutex poisoned")
+            .bios_overrides
+            .clone()
+    }
+
+    pub(super) fn snapshot(&self) -> BiosSettings {
+        self.settings.lock().expect("mutex poisoned").clone()
+    }
+
+    pub(super) fn restore(&self, saved: BiosSettings) {
+        *self.settings.lock().expect("mutex poisoned") = saved;
     }
 
     /// Reset the BIOS attributes while keeping the setup passwords.
     pub(crate) fn reset_settings(&self) {
-        self.restore_overrides(json!({}));
+        self.restore(BiosSettings::default());
     }
 }
