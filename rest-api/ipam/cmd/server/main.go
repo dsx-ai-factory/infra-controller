@@ -24,7 +24,7 @@ import (
 	goipam "github.com/NVIDIA/infra-controller/rest-api/ipam"
 	"github.com/metal-stack/v"
 	"github.com/urfave/cli/v2"
-	"go.mongodb.org/mongo-driver/mongo/options"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
 func main() {
@@ -324,7 +324,7 @@ func run() int {
 			},
 			{
 				Name:  "mongodb",
-				Usage: "start with mongodb backend",
+				Usage: "start with MongoDB 4.4 or later",
 				Flags: []cli.Flag{
 					&cli.StringFlag{
 						Name:    "host",
