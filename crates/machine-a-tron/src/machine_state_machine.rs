@@ -37,6 +37,7 @@ use rpc::forge_agent_control_response::Action;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
+use tpm_mock::Tpm;
 use uuid::Uuid;
 
 use crate::api_client::{ClientApiError, DpuNetworkStatusArgs, MockDiscoveryData};
@@ -1488,21 +1489,14 @@ impl MachineStateMachine {
         let (tpm, tpm_ek_certificate) = match (&self.machine_info, &self.app_context.app_config.tpm)
         {
             (MachineInfo::Host(_), Some(config)) => {
-                let ek = match &self.live_state.read().unwrap().tpm_identity {
-                    TpmIdentity::Active(ek) => Arc::clone(ek),
-                    TpmIdentity::Stored { .. } => {
-                        return Err(ClientApiError::Tpm(eyre::eyre!(
-                            "host TPM identity was not initialized"
-                        ))
-                        .into());
-                    }
-                };
+                let host_tpm = self.require_host_tpm()?;
                 // Generating a fresh attestation key must not block the actor runtime.
                 let measurement = config.measurement.clone();
-                let boot = tokio::task::spawn_blocking(move || BootTpm::new(ek, &measurement))
-                    .await
-                    .map_err(|err| ClientApiError::Tpm(err.into()))?
-                    .map_err(ClientApiError::Tpm)?;
+                let boot =
+                    tokio::task::spawn_blocking(move || BootTpm::new(&host_tpm, &measurement))
+                        .await
+                        .map_err(|err| ClientApiError::Tpm(err.into()))?
+                        .map_err(ClientApiError::Tpm)?;
                 (Some(boot), None)
             }
             (MachineInfo::Host(_), None) => {
@@ -1529,6 +1523,19 @@ impl MachineStateMachine {
             "discover_machine completed",
         );
         Ok(machine_discovery_result)
+    }
+
+    fn host_tpm(&self) -> Option<Tpm> {
+        match &self.live_state.read().unwrap().tpm_identity {
+            TpmIdentity::Active(tpm) => Some(tpm.clone()),
+            TpmIdentity::Stored { .. } => None,
+        }
+    }
+
+    fn require_host_tpm(&self) -> Result<Tpm, ClientApiError> {
+        self.host_tpm().ok_or_else(|| {
+            ClientApiError::Tpm(eyre::eyre!("host TPM identity was not initialized"))
+        })
     }
 
     // Machine-a-tron receives the compatibility fields from the agent-facing response.

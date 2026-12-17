@@ -29,16 +29,16 @@ mod test_explicit_columns;
 /// An insert trigger removes stored entries older than one hour.
 pub async fn insert(
     txn: &mut PgConnection,
-    secret: &Vec<u8>,
-    ak_pub: &Vec<u8>,
+    secret: &[u8],
+    ak_pub: &[u8],
 ) -> DatabaseResult<SecretAkPub> {
     let query = format!(
         "INSERT INTO attestation_secret_ak_pub VALUES ($1, $2) RETURNING {}",
         SecretAkPub::db_table_columns(),
     );
     sqlx::query_as(sqlx::AssertSqlSafe(query.as_str()))
-        .bind(secret.as_slice())
-        .bind(ak_pub.as_slice())
+        .bind(secret)
+        .bind(ak_pub)
         .fetch_one(txn)
         .await
         .map_err(|e| DatabaseError::query(&query, e))

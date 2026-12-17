@@ -17,7 +17,6 @@
 // Keep these suites in one executable so libtest can run their environments in parallel.
 use db::TransactionVending as _;
 mod decommission;
-#[cfg(target_os = "linux")]
 mod mat_attestation;
 mod rack;
 
