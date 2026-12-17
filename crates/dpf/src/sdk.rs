@@ -18,6 +18,7 @@
 //! DPF SDK - High-level interface for DPF operations.
 
 mod bmc_credentials;
+mod host_snapshot;
 mod node_identity;
 mod service_vpc;
 mod version;
@@ -4786,6 +4787,13 @@ impl<R: DpuRepository + DpuNodeRepository + DpuDeviceRepository, L: ResourceLabe
     }
 }
 
+struct HostSnapshotResources {
+    summary: HostDpfSnapshot,
+    node: Option<DPUNode>,
+    devices: BTreeMap<String, DPUDevice>,
+    dpus: Vec<DPU>,
+}
+
 impl<R: DpuNodeRepository + DpuDeviceRepository + DpuRepository, L> DpfSdk<R, L> {
     /// Read a curated snapshot of the DPUNode, DPUDevices, and DPUs for a
     /// single host. `node_name` is the full `DPUNode` CR name (e.g.
@@ -4796,6 +4804,10 @@ impl<R: DpuNodeRepository + DpuDeviceRepository + DpuRepository, L> DpfSdk<R, L>
     /// yet) are silently skipped — the resulting snapshot reflects what's
     /// currently in K8s.
     pub async fn snapshot_host(&self, node_name: &str) -> Result<HostDpfSnapshot, DpfError> {
+        Ok(self.read_host_snapshot(node_name).await?.summary)
+    }
+
+    async fn read_host_snapshot(&self, node_name: &str) -> Result<HostSnapshotResources, DpfError> {
         let node = DpuNodeRepository::get(&*self.repo, node_name, &self.namespace).await?;
 
         let device_refs: Vec<String> = node
@@ -4815,10 +4827,13 @@ impl<R: DpuNodeRepository + DpuDeviceRepository + DpuRepository, L> DpfSdk<R, L>
 
         let mut dpu_devices = Vec::with_capacity(device_refs.len());
         let mut dpus = Vec::with_capacity(device_refs.len());
+        let mut device_resources = BTreeMap::new();
+        let mut dpu_resources = Vec::with_capacity(device_refs.len());
         for device_ref in &device_refs {
             if let Some(dev) =
                 DpuDeviceRepository::get(&*self.repo, device_ref, &self.namespace).await?
             {
+                device_resources.insert(device_ref.clone(), dev.clone());
                 dpu_devices.push(DpuDeviceSummary {
                     name: dev.metadata.name.clone().unwrap_or_default(),
                     labels: dev.metadata.labels.clone().unwrap_or_default(),
@@ -4836,6 +4851,7 @@ impl<R: DpuNodeRepository + DpuDeviceRepository + DpuRepository, L> DpfSdk<R, L>
                 .unwrap_or(device_ref.as_str());
             let dpu_cr = dpu_cr_name(raw_device_id, dpf_id);
             if let Some(d) = DpuRepository::get(&*self.repo, &dpu_cr, &self.namespace).await? {
+                dpu_resources.push(d.clone());
                 dpus.push(DpuSummary {
                     name: d.metadata.name.clone().unwrap_or_default(),
                     labels: d.metadata.labels.clone().unwrap_or_default(),
@@ -4859,10 +4875,15 @@ impl<R: DpuNodeRepository + DpuDeviceRepository + DpuRepository, L> DpfSdk<R, L>
             }
         }
 
-        Ok(HostDpfSnapshot {
-            dpu_node,
-            dpu_devices,
-            dpus,
+        Ok(HostSnapshotResources {
+            summary: HostDpfSnapshot {
+                dpu_node,
+                dpu_devices,
+                dpus,
+            },
+            node,
+            devices: device_resources,
+            dpus: dpu_resources,
         })
     }
 }
@@ -6688,6 +6709,18 @@ mod tests {
 
     #[async_trait]
     impl DpuServiceRepository for SdkMock {
+        async fn list_by_selector(
+            &self,
+            ns: &str,
+            selector: &str,
+        ) -> Result<Vec<DPUService>, DpfError> {
+            Ok(DpuServiceRepository::list(self, ns)
+                .await?
+                .into_iter()
+                .filter(|service| Self::matches_selector(service, Some(selector)))
+                .collect())
+        }
+
         async fn get(&self, name: &str, ns: &str) -> Result<Option<DPUService>, DpfError> {
             Ok(self
                 .services

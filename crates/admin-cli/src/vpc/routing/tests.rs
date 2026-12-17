@@ -130,6 +130,7 @@ async fn dispatch_routing_state(state: VpcRoutingState) -> Vec<u8> {
     };
     let mut captured = CapturedOutput::new();
     let ctx = RuntimeContext {
+        color_output: false,
         api_client: ApiClient(CarbideApiClient::new(
             &ApiConfig::new(&format!("http://{address}"), &client_config),
             carbide_instrument::Instrumentation::noop(),
@@ -927,6 +928,7 @@ fn release_acknowledgements_require_the_exact_cleanup_and_unchanged_active_confi
 #[tokio::test]
 async fn mutation_run_paths_require_cloud_unsafe_acknowledgement_before_io() {
     let mut ctx = RuntimeContext {
+        color_output: false,
         api_client: ApiClient(CarbideApiClient::new(
             &ApiConfig::new("invalid-unconnected-url", &CarbideClientConfig::default()),
             carbide_instrument::Instrumentation::noop(),
