@@ -56,7 +56,7 @@ opentelemetry_sdk = { version = "0.32.1", features = ["logs", "rt-tokio"] }
 opentelemetry-http = "0.32.0"
 opentelemetry-otlp = { version = "0.32.0", features = ["metrics"] }
 opentelemetry-prometheus = "0.32.0"
-opentelemetry-proto = { version = "0.32.0", default-features = false }
+opentelemetry-proto = { version = "0.33.1", default-features = false }
 opentelemetry-semantic-conventions = "0.32.1"
 # tracing-opentelemetry 0.33.0 seems to correspond to opentelemetry 0.32, confusingly enough.
 tracing-opentelemetry = "0.33.0"
