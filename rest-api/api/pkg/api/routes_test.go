@@ -66,7 +66,7 @@ func TestNewAPIRoutes(t *testing.T) {
 		"expected-rack-group":       8,
 		"expected-switch":           7,
 		"instance-type":             5,
-		"machine":                   26,
+		"machine":                   27,
 		"allocation":                6,
 		"subnet":                    5,
 		"machine-instance-type":     3,
@@ -331,6 +331,7 @@ func TestNewAPIRoutes(t *testing.T) {
 			assertRouteExists(t, got, http.MethodGet, dpuPath+"/:id/health-report")
 			assertRouteExists(t, got, http.MethodPatch, dpuPath+"/:id/power")
 			assertRouteExists(t, got, http.MethodGet, machineAdminPath+"/power")
+			assertRouteExists(t, got, http.MethodGet, machineAdminPath+"/state-history")
 			assertRouteExists(t, got, http.MethodPatch, machineAdminPath+"/bmc/reset")
 			assertRouteExists(t, got, http.MethodPatch, machineAdminPath+"/chassis/:chassisId/reset")
 			assertRouteExists(t, got, http.MethodPatch, machineAdminPath+"/dpu/reprovision")

@@ -845,6 +845,11 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 			Handler: apiHandler.NewGetMachineStatusDetailsHandler(dbSession),
 		},
 		{
+			Path:    apiPathPrefix + "/machine/:id/state-history",
+			Method:  http.MethodGet,
+			Handler: apiHandler.NewGetMachineStateHistoryHandler(dbSession, scp),
+		},
+		{
 			Path:    apiPathPrefix + "/machine/:id/dpu",
 			Method:  http.MethodGet,
 			Handler: apiHandler.NewGetAllDpuMachineHandler(dbSession, scp),
