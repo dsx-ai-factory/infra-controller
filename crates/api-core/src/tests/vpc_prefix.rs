@@ -3529,11 +3529,57 @@ async fn provider_grant_preserves_tenant_managed_prefix_ownership(
         &mut txn,
         grant,
         provider_vpc,
-        db::provider_ip_block::GrantPrefixSelection::Prefix(PrefixSelection::Length(26)),
+        db::provider_ip_block::GrantPrefixSelection::VpcPrefix(
+            26,
+            db::provider_ip_block::AllocationFabric {
+                configured: &env.config.site_fabric_prefixes,
+                require_operator_root: true,
+            },
+        ),
     )
     .await?;
     assert_eq!(free, "10.123.0.128/26".parse::<IpNetwork>()?);
     db::provider_ip_block::delete_allocation(&mut txn, allocation, provider_tenant).await?;
     txn.commit().await?;
+    Ok(())
+}
+
+#[crate::sqlx_test]
+async fn invalid_prefix_creates_return_while_overlap_lock_is_held(
+    pool: PgPool,
+) -> eyre::Result<()> {
+    let env = create_test_env_with_overrides(pool, tenant_prefix_overlap_overrides(true)).await;
+    let mut blocker = env.pool.txn_begin().await?;
+    db::tenant_prefix_overlap::lock_checks(&mut blocker).await?;
+    let vpc = VpcId::new();
+    let segment = env
+        .api
+        .create_network_segment(Request::new(attached_segment_request(
+            NetworkSegmentId::new(),
+            vpc,
+            "198.51.100.0/26",
+            "198.51.100.1",
+            rpc::forge::NetworkSegmentType::Tenant,
+        )));
+    let prefix = env
+        .api
+        .create_vpc_prefix(Request::new(site_prefix_child_request(
+            VpcPrefixId::new(),
+            vpc,
+            None,
+            "10.0.0.1/26",
+        )));
+    let (segment, prefix) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(segment, prefix)
+    })
+    .await?;
+    blocker.commit().await?;
+    for (error, message) in [
+        (segment.unwrap_err(), "configured site fabric prefixes"),
+        (prefix.unwrap_err(), "canonical format"),
+    ] {
+        assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+        assert!(error.message().contains(message), "{error}");
+    }
     Ok(())
 }

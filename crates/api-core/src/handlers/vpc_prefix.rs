@@ -17,6 +17,7 @@
 
 use std::collections::HashMap;
 
+use ::db::provider_ip_block::GrantPrefixSelection;
 use ::db::{DatabaseError, ObjectColumnFilter, vpc_prefix as db};
 use ::rpc::forge as rpc;
 use ::rpc::forge::PrefixMatchType;
@@ -26,6 +27,7 @@ use carbide_resource_pool::{AllocationStatus, ResourcePoolBackendError};
 use ipnetwork::IpNetwork;
 use model::network_prefix::NetworkPrefix;
 use model::network_segment::NetworkSegmentType;
+use model::provider_ip_block::PrefixSelection;
 use model::resource_pool::{OwnerType, ResourcePoolError};
 use model::site_prefix::{
     SitePrefix, SitePrefixAuthority, SitePrefixLifecycleState, SitePrefixRoutingScope,
@@ -291,47 +293,53 @@ pub(crate) async fn create(
 ) -> Result<Response<rpc::VpcPrefix>, Status> {
     log_request_data(&request);
 
-    create_with_grant(api, request.into_inner(), None).await
+    let prefix = parse_creation(request.into_inner())?;
+    let txn = super::tenant_prefix_overlap::begin_locked(api).await?;
+    create_prefix(api, txn, prefix, None).await
 }
 
 pub(super) async fn create_with_grant(
     api: &Api,
     mut request: rpc::VpcPrefixCreationRequest,
-    grant: Option<(uuid::Uuid, model::provider_ip_block::PrefixSelection)>,
+    grant_id: uuid::Uuid,
+    selection: PrefixSelection,
 ) -> Result<Response<rpc::VpcPrefix>, Status> {
-    let mut txn = api.txn_begin().await?;
-    ::db::tenant_prefix_overlap::lock_checks(&mut txn).await?;
-    // Grant inference can consult a second operator root even with an explicit
-    // SitePrefix. Follow reconciliation's namespace-before-row lock order.
-    ::db::site_prefix::lock_operator_managed_site_prefix_attachments(&mut txn).await?;
-    if let Some((id, selection)) = grant {
-        if let Some(id) = request.id
-            && !db::get_for_allocation_by_ids(&mut *txn, &[id])
-                .await?
-                .is_empty()
-        {
-            return Err(CarbideError::AlreadyFoundError {
-                kind: "VpcPrefix",
-                id: id.to_string(),
-            }
-            .into());
+    let mut txn = super::tenant_prefix_overlap::begin_locked(api).await?;
+    if let Some(id) = request.id
+        && !db::get_for_allocation_by_ids(&mut *txn, &[id])
+            .await?
+            .is_empty()
+    {
+        return Err(CarbideError::AlreadyFoundError {
+            kind: "VpcPrefix",
+            id: id.to_string(),
         }
-        let vpc = request
-            .vpc_id
-            .ok_or(CarbideError::MissingArgument("vpc_id"))?;
-        let (prefix, site_prefix) = ::db::provider_ip_block::select_for_vpc(
-            &mut txn,
-            id,
-            vpc,
-            ::db::provider_ip_block::GrantPrefixSelection::Prefix(selection),
-        )
-        .await?;
-        request.config = Some(rpc::VpcPrefixConfig {
-            prefix: prefix.to_string(),
-        });
-        request.site_prefix_id = site_prefix;
+        .into());
     }
-    let mut new_prefix = vpc_prefix::NewVpcPrefix::try_from(request)?;
+    let vpc = request
+        .vpc_id
+        .ok_or(CarbideError::MissingArgument("vpc_id"))?;
+    let selection = match selection {
+        PrefixSelection::Exact(prefix) => GrantPrefixSelection::Exact(prefix),
+        PrefixSelection::Length(length) => GrantPrefixSelection::VpcPrefix(
+            length,
+            super::provider_ip_block::allocation_fabric(api),
+        ),
+    };
+    let (prefix, site_prefix) =
+        ::db::provider_ip_block::select_for_vpc(&mut txn, grant_id, vpc, selection).await?;
+    request.config = Some(rpc::VpcPrefixConfig {
+        prefix: prefix.to_string(),
+    });
+    request.site_prefix_id = site_prefix;
+    let prefix = parse_creation(request)?;
+    create_prefix(api, txn, prefix, Some(grant_id)).await
+}
+
+fn parse_creation(
+    request: rpc::VpcPrefixCreationRequest,
+) -> CarbideResult<vpc_prefix::NewVpcPrefix> {
+    let new_prefix = vpc_prefix::NewVpcPrefix::try_from(request)?;
 
     // Validate that the new VPC prefix is in canonical form (no bits set to
     // 1 after the prefix).
@@ -344,9 +352,21 @@ pub(super) async fn create_with_grant(
             specified as {canonical_address}/{prefix_len} and not \
             {prefix_address}/{prefix_len}."
         );
-        return Err(CarbideError::InvalidArgument(msg).into());
+        return Err(CarbideError::InvalidArgument(msg));
     }
 
+    Ok(new_prefix)
+}
+
+async fn create_prefix(
+    api: &Api,
+    mut txn: ::db::Transaction<'_>,
+    mut new_prefix: vpc_prefix::NewVpcPrefix,
+    grant: Option<uuid::Uuid>,
+) -> Result<Response<rpc::VpcPrefix>, Status> {
+    // Grant inference can consult a second operator root even with an explicit
+    // SitePrefix. Follow reconciliation's namespace-before-row lock order.
+    ::db::site_prefix::lock_operator_managed_site_prefix_attachments(&mut txn).await?;
     // Resolve and lock the exact SitePrefix before locking the VPC. The shared
     // row lock permits concurrent child creation but conflicts with retirement
     // and configured-prefix reconciliation, which use FOR UPDATE.
@@ -509,7 +529,7 @@ pub(super) async fn create_with_grant(
         .map_err(CarbideError::from)?;
 
     let grant_id = match grant {
-        Some((id, _)) => Some(id),
+        Some(id) => Some(id),
         None if selected_site_prefix
             .as_ref()
             .is_some_and(|sp| sp.status.authority == SitePrefixAuthority::TenantManaged) =>

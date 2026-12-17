@@ -17,6 +17,17 @@ use uuid::Uuid;
 use crate::api::{Api, log_request_data};
 use crate::{CarbideError, CarbideResult};
 
+pub(super) fn allocation_fabric(api: &Api) -> blocks::AllocationFabric<'_> {
+    blocks::AllocationFabric {
+        configured: api
+            .eth_data
+            .site_fabric_prefixes
+            .as_ref()
+            .map_or(&[], |ranges| ranges.as_slice()),
+        require_operator_root: !api.runtime_config.site_fabric_prefixes.is_empty(),
+    }
+}
+
 fn required_uuid(value: Option<common::Uuid>, field: &'static str) -> CarbideResult<Uuid> {
     let id = Uuid::try_from(value.ok_or(CarbideError::MissingArgument(field))?)
         .map_err(|_| CarbideError::InvalidArgument(format!("{field} must be a UUID")))?;
@@ -99,12 +110,6 @@ fn list(rows: Vec<ProviderIpBlock>) -> rpc::ProviderIpBlockList {
     }
 }
 
-async fn begin(api: &Api) -> CarbideResult<db::Transaction<'static>> {
-    let mut txn = api.txn_begin().await?;
-    db::tenant_prefix_overlap::lock_checks(&mut txn).await?;
-    Ok(txn)
-}
-
 pub(crate) async fn register_source(
     api: &Api,
     request: Request<rpc::RegisterProviderIpSourceRequest>,
@@ -123,7 +128,7 @@ pub(crate) async fn register_source(
             .into());
         }
     };
-    let mut txn = begin(api).await?;
+    let mut txn = super::tenant_prefix_overlap::begin_locked(api).await?;
     let source = blocks::register_source(&mut txn, id, prefix, routing, r.site_prefix_id).await?;
     txn.commit().await?;
     Ok(Response::new(to_rpc(source)))
@@ -135,7 +140,7 @@ pub(crate) async fn delete_source(
 ) -> Result<Response<()>, Status> {
     log_request_data(&request);
     let id = required_uuid(request.into_inner().id, "source ID")?;
-    let mut txn = begin(api).await?;
+    let mut txn = super::tenant_prefix_overlap::begin_locked(api).await?;
     blocks::delete_source(&mut txn, id).await?;
     txn.commit().await?;
     Ok(Response::new(()))
@@ -156,7 +161,7 @@ pub(crate) async fn create_allocation(
         )
         .into());
     }
-    let mut txn = begin(api).await?;
+    let mut txn = super::tenant_prefix_overlap::begin_locked(api).await?;
     let rows = blocks::create_allocation(&mut txn, &r).await?;
     txn.commit().await?;
     Ok(Response::new(list(rows)))
@@ -184,7 +189,7 @@ pub(crate) async fn import_allocations(
         )
         .into());
     }
-    let mut txn = begin(api).await?;
+    let mut txn = super::tenant_prefix_overlap::begin_locked(api).await?;
     let rows = blocks::import_allocations(&mut txn, &requests).await?;
     txn.commit().await?;
     Ok(Response::new(list(rows)))
@@ -259,7 +264,7 @@ pub(crate) async fn resize(
         r.prefix_length
             .ok_or(CarbideError::MissingArgument("prefix_length"))?,
     )?;
-    let mut txn = begin(api).await?;
+    let mut txn = super::tenant_prefix_overlap::begin_locked(api).await?;
     let result = blocks::resize(&mut txn, id, &r.tenant_organization_id, expected, length).await?;
     txn.commit().await?;
     Ok(Response::new(to_rpc(result)))
@@ -272,7 +277,7 @@ pub(crate) async fn delete_allocation(
     log_request_data(&request);
     let r = request.into_inner();
     let id = required_uuid(r.allocation_id, "allocation ID")?;
-    let mut txn = begin(api).await?;
+    let mut txn = super::tenant_prefix_overlap::begin_locked(api).await?;
     blocks::delete_allocation(&mut txn, id, &r.tenant_organization_id).await?;
     txn.commit().await?;
     Ok(Response::new(()))
@@ -357,11 +362,11 @@ pub(crate) async fn create_network_segment(
     super::network_segment::create_with_grant(
         api,
         segment,
-        Some(super::network_segment::SubnetGrant {
+        super::network_segment::SubnetGrant {
             id: grant,
             length,
             reserve_first: r.reserve_first,
-        }),
+        },
     )
     .await
 }
@@ -382,5 +387,5 @@ pub(crate) async fn create_vpc_prefix(
         .into());
     }
     let grant = required_uuid(r.grant_id, "grant ID")?;
-    super::vpc_prefix::create_with_grant(api, prefix, Some((grant, selection(r.selection)?))).await
+    super::vpc_prefix::create_with_grant(api, prefix, grant, selection(r.selection)?).await
 }

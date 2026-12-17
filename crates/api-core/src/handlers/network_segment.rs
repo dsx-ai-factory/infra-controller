@@ -137,7 +137,11 @@ pub(crate) async fn create(
 ) -> Result<Response<rpc::NetworkSegment>, Status> {
     crate::api::log_request_data(&request);
 
-    create_with_grant(api, request.into_inner(), None).await
+    let request = request.into_inner();
+    let requested_id = request.id;
+    let segment = parse_creation(api, request)?;
+    let txn = super::tenant_prefix_overlap::begin_locked(api).await?;
+    create_segment(api, txn, segment, requested_id, None).await
 }
 
 pub(super) struct SubnetGrant {
@@ -147,6 +151,7 @@ pub(super) struct SubnetGrant {
 }
 
 async fn select_granted_prefix(
+    api: &Api,
     txn: &mut PgConnection,
     grant: &SubnetGrant,
     vpc: Option<VpcId>,
@@ -156,7 +161,10 @@ async fn select_granted_prefix(
         txn,
         grant.id,
         vpc,
-        db::provider_ip_block::GrantPrefixSelection::Ipv4Subnet(grant.length),
+        db::provider_ip_block::GrantPrefixSelection::Ipv4Subnet(
+            grant.length,
+            super::provider_ip_block::allocation_fabric(api),
+        ),
     )
     .await?;
     let gateway = prefix.iter().nth(1).ok_or_else(|| {
@@ -173,19 +181,25 @@ async fn select_granted_prefix(
 pub(super) async fn create_with_grant(
     api: &Api,
     mut request: rpc::NetworkSegmentCreationRequest,
-    grant: Option<SubnetGrant>,
+    grant: SubnetGrant,
 ) -> Result<Response<rpc::NetworkSegment>, Status> {
     let requested_id = request.id;
-    let mut txn = api.txn_begin().await?;
-    db::tenant_prefix_overlap::lock_checks(&mut txn).await?;
-    if let Some(grant) = &grant {
-        ensure_requested_id_available(&mut txn, requested_id).await?;
-        request
-            .prefixes
-            .push(select_granted_prefix(&mut txn, grant, request.vpc_id).await?);
-    }
-    let mut new_network_segment = NewNetworkSegment::try_from(request)?;
+    let mut txn = super::tenant_prefix_overlap::begin_locked(api).await?;
+    ensure_requested_id_available(&mut txn, requested_id).await?;
+    request
+        .prefixes
+        .push(select_granted_prefix(api, &mut txn, &grant, request.vpc_id).await?);
+    let segment = parse_creation(api, request)?;
+    create_segment(api, txn, segment, requested_id, Some(grant)).await
+}
 
+async fn create_segment(
+    api: &Api,
+    mut txn: db::Transaction<'_>,
+    mut new_network_segment: NewNetworkSegment,
+    requested_id: Option<NetworkSegmentId>,
+    grant: Option<SubnetGrant>,
+) -> Result<Response<rpc::NetworkSegment>, Status> {
     let requires_external_preparation =
         SegmentAllocations::requires_external_preparation(api, new_network_segment.segment_type);
     // Admission uses the usual database connection and lock waits. The provider
@@ -230,7 +244,8 @@ pub(super) async fn create_with_grant(
                 if let Some(grant) = &grant {
                     ensure_requested_id_available(&mut txn, requested_id).await?;
                     let prefix =
-                        select_granted_prefix(&mut txn, grant, new_network_segment.vpc_id).await?;
+                        select_granted_prefix(api, &mut txn, grant, new_network_segment.vpc_id)
+                            .await?;
                     new_network_segment.prefixes = vec![prefix.try_into()?];
                 }
                 let admission =
@@ -338,13 +353,11 @@ struct SegmentAdmission {
     grants: HashMap<IpNetwork, uuid::Uuid>,
 }
 
-/// Check public VPC, SitePrefix, and persistence rules under the overlap lock.
-async fn validate_creation(
+fn parse_creation(
     api: &Api,
-    txn: &mut db::Transaction<'_>,
-    ns: &NewNetworkSegment,
-    row_lock: VpcRowLock,
-) -> CarbideResult<SegmentAdmission> {
+    request: rpc::NetworkSegmentCreationRequest,
+) -> CarbideResult<NewNetworkSegment> {
+    let ns = NewNetworkSegment::try_from(request)?;
     // Only actual ::Tenant segments need to be contained within site
     // fabric prefixes. ::HostInband segments (which, yes, are also part
     // of `is_tenant()` for binding rules) are underlay networks not
@@ -374,6 +387,21 @@ async fn validate_creation(
         }
     }
 
+    for prefix in &ns.prefixes {
+        if let Some(gateway) = prefix.gateway {
+            validate_gateway(prefix.prefix, gateway)?;
+        }
+    }
+    Ok(ns)
+}
+
+/// Check public VPC, SitePrefix, and persistence rules under the overlap lock.
+async fn validate_creation(
+    api: &Api,
+    txn: &mut db::Transaction<'_>,
+    ns: &NewNetworkSegment,
+    row_lock: VpcRowLock,
+) -> CarbideResult<SegmentAdmission> {
     if ns.segment_type == NetworkSegmentType::Tenant
         && !api.runtime_config.site_fabric_prefixes.is_empty()
     {

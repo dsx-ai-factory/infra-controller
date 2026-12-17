@@ -5,6 +5,8 @@
 //! tenant prefix overlap lock before reading membership or choosing a CIDR.
 use std::collections::HashSet;
 
+use carbide_network::ip::ipset::IpSet;
+use carbide_network::ip::prefix::IpPrefix;
 use carbide_uuid::network::{NetworkPrefixId, NetworkSegmentId};
 use carbide_uuid::site_prefix::SitePrefixId;
 use carbide_uuid::vpc::{VpcId, VpcPrefixId};
@@ -618,10 +620,120 @@ pub async fn delete_allocation(
     Ok(())
 }
 
-/// Provider Subnets require IPv4. VPC Prefixes support either address family.
-pub enum GrantPrefixSelection {
-    Ipv4Subnet(u8),
-    Prefix(PrefixSelection),
+/// Fabric admission inputs used by the corresponding create handler.
+#[derive(Clone, Copy)]
+pub struct AllocationFabric<'a> {
+    /// Empty disables the local allowlist for direct and rootless resources.
+    pub configured: &'a [IpNetwork],
+    /// Whether a resource must have persisted Ready operator coverage.
+    pub require_operator_root: bool,
+}
+
+/// Only automatic selection may skip inadmissible space. Exact requests retain
+/// their requested CIDR and go through the resource's ordinary admission checks.
+#[derive(Clone, Copy)]
+pub enum GrantPrefixSelection<'a> {
+    Ipv4Subnet(u8, AllocationFabric<'a>),
+    VpcPrefix(u8, AllocationFabric<'a>),
+    Exact(IpNetwork),
+}
+
+fn network_prefix(net: IpNetwork) -> DatabaseResult<IpPrefix> {
+    IpPrefix::try_from((net.network(), net.prefix()))
+        .map_err(|e| DatabaseError::internal(e.to_string()))
+}
+
+fn networks(set: &IpSet) -> impl Iterator<Item = IpNetwork> {
+    set.get_prefixes().into_iter().map(|p| match p {
+        IpPrefix::V4(v4) => IpNetwork::V4(v4.into()),
+        IpPrefix::V6(v6) => IpNetwork::V6(v6.into()),
+    })
+}
+
+/// Exclude whole CIDR ranges so an IPv6 grant never needs a per-candidate scan.
+/// Only roots wide enough to contain a requested prefix affect its admission.
+async fn exclude_ineligible_space(
+    conn: &mut PgConnection,
+    grant: &ProviderIpBlock,
+    owner: Option<&str>,
+    selection: GrantPrefixSelection<'_>,
+    used: &mut Vec<IpNetwork>,
+) -> DatabaseResult<()> {
+    let (length, fabric) = match selection {
+        GrantPrefixSelection::Ipv4Subnet(length, fabric)
+        | GrantPrefixSelection::VpcPrefix(length, fabric) => (length, fabric),
+        GrantPrefixSelection::Exact(_) => return Ok(()),
+    };
+    let subnet = matches!(selection, GrantPrefixSelection::Ipv4Subnet(..));
+    if !subnet && grant.root_site_prefix_id.is_some() {
+        // The grant supplies an explicit operator parent, already checked for readiness.
+        return Ok(());
+    }
+    let grant_range = network_prefix(grant.prefix)?;
+    let mut outside_fabric = IpSet::new_empty();
+    if !fabric.configured.is_empty() {
+        outside_fabric.add(grant_range);
+        for net in fabric
+            .configured
+            .iter()
+            .filter(|net| net.prefix() <= length)
+        {
+            outside_fabric.remove(&network_prefix(*net)?);
+        }
+    }
+    if subnet {
+        used.extend(networks(&outside_fabric));
+        if !fabric.require_operator_root || grant.root_site_prefix_id.is_some() {
+            return Ok(());
+        }
+    }
+
+    crate::site_prefix::lock_operator_managed_site_prefix_attachments(conn).await?;
+    let rootless_owner = owner.filter(|_| !subnet && !fabric.require_operator_root);
+    if let Some(tenant) = rootless_owner {
+        crate::site_prefix::lock_tenant_site_prefix_attachments(tenant, conn).await?;
+    }
+    // Process tenant ranges first: they forbid rootless attachment but an
+    // operator parent takes precedence. Broad operator parents precede nested ones.
+    let sql = "SELECT prefix, authority, lifecycle_state FROM site_prefixes
+        WHERE prefix && $1 AND masklen(prefix) <= $2
+          AND (authority = $3 OR tenant_organization_id = $4)
+        ORDER BY (authority = $3), masklen(prefix), id";
+    let roots: Vec<(IpNetwork, SitePrefixAuthority, SitePrefixLifecycleState)> =
+        sqlx::query_as(sql)
+            .bind(grant.prefix)
+            .bind(i32::from(length))
+            .bind(SitePrefixAuthority::OperatorManaged)
+            .bind(rootless_owner)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(|e| DatabaseError::query(sql, e))?;
+    let mut uncovered = if fabric.require_operator_root {
+        IpSet::from(grant_range)
+    } else {
+        outside_fabric
+    };
+    let mut operator_ranges = IpSet::new_empty();
+    for (range, authority, state) in roots {
+        let prefix = network_prefix(range)?;
+        if authority == SitePrefixAuthority::TenantManaged {
+            uncovered.add(prefix);
+            continue;
+        }
+        if state == SitePrefixLifecycleState::Ready {
+            uncovered.remove(&prefix);
+        }
+        // A direct Subnet needs any Ready parent. An implicit VPC Prefix
+        // must have exactly one matching operator parent and it must be Ready.
+        if !subnet {
+            if state != SitePrefixLifecycleState::Ready || operator_ranges.contains(prefix) {
+                used.push(range);
+            }
+            operator_ranges.add(prefix);
+        }
+    }
+    used.extend(networks(&uncovered));
+    Ok(())
 }
 
 /// Choose space while the caller holds the overlap lock through resource persistence.
@@ -629,7 +741,7 @@ pub async fn select_for_vpc(
     conn: &mut PgConnection,
     grant_id: Uuid,
     vpc: VpcId,
-    selection: GrantPrefixSelection,
+    selection: GrantPrefixSelection<'_>,
 ) -> DatabaseResult<(IpNetwork, Option<SitePrefixId>)> {
     select_for_vpc_with_adoption(conn, grant_id, vpc, selection, &[]).await
 }
@@ -638,7 +750,7 @@ async fn select_for_vpc_with_adoption(
     conn: &mut PgConnection,
     grant_id: Uuid,
     vpc: VpcId,
-    selection: GrantPrefixSelection,
+    selection: GrantPrefixSelection<'_>,
     adopted: &[NetworkPrefixId],
 ) -> DatabaseResult<(IpNetwork, Option<SitePrefixId>)> {
     let grant = block(&mut *conn, grant_id).await?;
@@ -662,14 +774,15 @@ async fn select_for_vpc_with_adoption(
             "VPC and grant must belong to the same tenant".into(),
         ));
     }
-    let selection = match selection {
-        GrantPrefixSelection::Ipv4Subnet(_) if grant.prefix.is_ipv6() => {
+    let request = match selection {
+        GrantPrefixSelection::Ipv4Subnet(..) if grant.prefix.is_ipv6() => {
             return Err(DatabaseError::InvalidArgument(
                 "a provider Subnet requires an IPv4 grant".into(),
             ));
         }
-        GrantPrefixSelection::Ipv4Subnet(length) => PrefixSelection::Length(length),
-        GrantPrefixSelection::Prefix(selection) => selection,
+        GrantPrefixSelection::Ipv4Subnet(length, _)
+        | GrantPrefixSelection::VpcPrefix(length, _) => PrefixSelection::Length(length),
+        GrantPrefixSelection::Exact(prefix) => PrefixSelection::Exact(prefix),
     };
     check_site_prefix(
         conn,
@@ -680,8 +793,9 @@ async fn select_for_vpc_with_adoption(
     .await?;
     let mut used = child_prefixes(&mut *conn, grant.id, None).await?;
     used.extend(occupied_prefixes(&mut *conn, grant.prefix, Admission::New, adopted).await?);
+    exclude_ineligible_space(conn, &grant, owner.as_deref(), selection, &mut used).await?;
     Ok((
-        select(grant.prefix, selection, used)?,
+        select(grant.prefix, request, used)?,
         grant.root_site_prefix_id,
     ))
 }
@@ -722,7 +836,7 @@ pub async fn grant_for_prefix(
                 conn,
                 *id,
                 vpc,
-                GrantPrefixSelection::Prefix(PrefixSelection::Exact(prefix)),
+                GrantPrefixSelection::Exact(prefix),
                 adopted,
             )
             .await?;

@@ -57,6 +57,13 @@ use crate::{CarbideError, CarbideResult};
 const INELIGIBLE_OVERLAP: &str =
     "the requested prefix overlaps address space that is not eligible for reuse";
 
+/// Start a transaction that serializes overlapping prefix checks and writes.
+pub(super) async fn begin_locked(api: &Api) -> CarbideResult<db::Transaction<'static>> {
+    let mut txn = api.txn_begin().await?;
+    db::tenant_prefix_overlap::lock_checks(&mut txn).await?;
+    Ok(txn)
+}
+
 /// `overlap_error` returns the common client error for an overlap that cannot
 /// be reused.
 ///

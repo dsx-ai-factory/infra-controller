@@ -348,6 +348,9 @@ async fn allocated_subnet_and_vpc_prefix_share_space_and_recover_the_grant(pool:
         .with_vnis(10001, 10010)
         .build();
     let harness = TestHarness::builder(pool)
+        .with_api_builder_fn(|builder| {
+            builder.with_site_fabric_prefixes(vec!["192.0.4.128/25".parse().unwrap()])
+        })
         .with_resource_pools(pools)
         .build()
         .await;
@@ -416,8 +419,8 @@ async fn allocated_subnet_and_vpc_prefix_share_space_and_recover_the_grant(pool:
         .unwrap()
         .into_inner();
     let subnet = &segment.config.as_ref().unwrap().prefixes[0];
-    assert_eq!(subnet.prefix, "192.0.4.0/30");
-    assert_eq!(subnet.gateway.as_deref(), Some("192.0.4.1"));
+    assert_eq!(subnet.prefix, "192.0.4.128/30");
+    assert_eq!(subnet.gateway.as_deref(), Some("192.0.4.129"));
     assert_eq!(subnet.reserve_first, 2);
 
     let reserve = |selection| {
@@ -433,17 +436,17 @@ async fn allocated_subnet_and_vpc_prefix_share_space_and_recover_the_grant(pool:
         })
     };
     let exact = api
-        .create_vpc_prefix_from_ip_block(reserve(Value::ExactPrefix("192.0.4.128/26".into())))
+        .create_vpc_prefix_from_ip_block(reserve(Value::ExactPrefix("192.0.4.160/27".into())))
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(exact.config.unwrap().prefix, "192.0.4.128/26");
+    assert_eq!(exact.config.unwrap().prefix, "192.0.4.160/27");
     let next = api
         .create_vpc_prefix_from_ip_block(reserve(Value::PrefixLength(26)))
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(next.config.unwrap().prefix, "192.0.4.64/26");
+    assert_eq!(next.config.unwrap().prefix, "192.0.4.192/26");
 
     for filter in [
         pb::ProviderIpBlockSearchFilter {
@@ -484,7 +487,7 @@ async fn allocated_subnet_and_vpc_prefix_share_space_and_recover_the_grant(pool:
             .code(),
         Code::AlreadyExists
     );
-    let mut retry = reserve(Value::ExactPrefix("192.0.4.128/26".into())).into_inner();
+    let mut retry = reserve(Value::ExactPrefix("192.0.4.160/27".into())).into_inner();
     retry.vpc_prefix.as_mut().unwrap().id = exact.id;
     assert_eq!(
         api.create_vpc_prefix_from_ip_block(Request::new(retry))
@@ -517,6 +520,103 @@ async fn allocated_subnet_and_vpc_prefix_share_space_and_recover_the_grant(pool:
             .code(),
         Code::FailedPrecondition
     );
+}
+
+/// A replica can still allow the whole grant locally after reconciliation.
+#[sqlx_test]
+async fn grant_selection_respects_retiring_and_nested_operator_roots(pool: PgPool) {
+    let pools = ResourcePoolBuilder::default()
+        .with_vlan_ids(1, 10)
+        .with_vnis(10001, 10010)
+        .build();
+    let harness = TestHarness::builder(pool)
+        .with_resource_pools(pools)
+        .with_api_builder_fn(|builder| {
+            let mut config = carbide_test_harness::test_support::default_config::get();
+            config.site_fabric_prefixes = vec!["192.0.6.0/24".parse().unwrap()];
+            builder
+                .with_site_fabric_prefixes(config.site_fabric_prefixes.clone())
+                .with_runtime_config(config.into())
+        })
+        .build()
+        .await;
+    let api = harness.api();
+    let owner = "operator-coverage-owner";
+    tenant(api, owner).await;
+    let vpc = Some(tenant_vpc(api, owner, "coverage").await);
+    let root = source(api, "192.0.6.0/24").await;
+    let grant = api
+        .create_provider_ip_allocation(Request::new(allocation(
+            owner,
+            &root,
+            Value::PrefixLength(24),
+        )))
+        .await
+        .unwrap()
+        .into_inner()
+        .blocks
+        .remove(0)
+        .id;
+
+    let mut txn = harness.db_txn().await;
+    db::site_prefix::reconcile_configured(&mut txn, &["192.0.6.0/26".parse().unwrap()])
+        .await
+        .unwrap();
+    db::site_prefix::reconcile_configured(
+        &mut txn,
+        &[
+            "192.0.6.128/25".parse().unwrap(),
+            "192.0.6.128/26".parse().unwrap(),
+        ],
+    )
+    .await
+    .unwrap();
+    txn.commit().await.unwrap();
+
+    // .0 is retiring, .64 has no parent, and .128 has two parents.
+    let request = pb::CreateVpcPrefixFromIpBlockRequest {
+        vpc_prefix: Some(pb::VpcPrefixCreationRequest {
+            vpc_id: vpc,
+            ..Default::default()
+        }),
+        grant_id: grant.clone(),
+        selection: Some(pb::ProviderPrefixSelection {
+            value: Some(Value::PrefixLength(26)),
+        }),
+    };
+    let prefix = api
+        .create_vpc_prefix_from_ip_block(Request::new(request.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(prefix.config.unwrap().prefix, "192.0.6.192/26");
+    assert!(prefix.site_prefix_id.is_some());
+    assert_eq!(
+        api.create_vpc_prefix_from_ip_block(Request::new(request))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::ResourceExhausted
+    );
+
+    // A direct Subnet can use the nested range because either Ready root covers it.
+    let subnet = api
+        .create_network_segment_from_ip_block(Request::new(
+            pb::CreateNetworkSegmentFromIpBlockRequest {
+                segment: Some(pb::NetworkSegmentCreationRequest {
+                    vpc_id: vpc,
+                    name: "nested subnet".into(),
+                    ..Default::default()
+                }),
+                grant_id: grant,
+                prefix_length: Some(26),
+                reserve_first: 0,
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(subnet.config.unwrap().prefixes[0].prefix, "192.0.6.128/26");
 }
 
 #[sqlx_test]

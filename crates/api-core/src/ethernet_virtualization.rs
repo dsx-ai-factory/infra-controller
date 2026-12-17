@@ -83,6 +83,10 @@ impl SiteFabricPrefixList {
         prefixes.none_if_empty().map(|prefixes| Self { prefixes })
     }
 
+    pub(crate) fn as_slice(&self) -> &[IpNetwork] {
+        &self.prefixes
+    }
+
     // Check whether the given network matches any of our site fabric prefixes.
     pub(crate) fn contains(&self, network: IpNetwork) -> bool {
         use IpNetwork::*;
