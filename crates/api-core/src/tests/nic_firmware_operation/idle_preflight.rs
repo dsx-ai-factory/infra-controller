@@ -723,6 +723,16 @@ async fn idle_disabled_pending_rejects_late_scout_evidence(pool: sqlx::PgPool) {
     env.test_credential_manager
         .set_set_credentials_failure(true);
     let disabled = env.restart_with_config(config).await;
+    // Operators can still see the saved request and why the restarted Core paused it.
+    let pending_status = super::idle_lifecycle::update_status(&disabled, id).await;
+    assert_eq!(
+        pending_status.state(),
+        rpc::forge::NicFirmwareUpdateState::Pending
+    );
+    assert_eq!(
+        pending_status.diagnostic.as_deref(),
+        Some("new NIC firmware updates are disabled")
+    );
     assert_eq!(action(&disabled, id).await, fac::Action::noop());
     let response = disabled
         .api

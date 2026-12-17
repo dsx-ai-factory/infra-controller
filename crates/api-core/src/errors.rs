@@ -310,6 +310,11 @@ pub enum CarbideError {
         operation: &'static str,
     },
 
+    /// An operator NIC firmware RPC exceeded its database deadline. The message
+    /// identifies the RPC and advises queue callers to read status before retrying.
+    #[error("{0}")]
+    NicFirmwareDeadlineExceeded(&'static str),
+
     /// A reserved MLX command's local database or reply wait expired.
     #[error(
         "{operation} timed out for {machine_id}; any saved command remains unresolved until its exact result is recorded"
@@ -647,6 +652,7 @@ impl OperatorError for CarbideError {
             CarbideError::ResourcePoolCancelled { .. } => ErrorCode::nico(Api, 499),
             CarbideError::ForceDeletePreparationDeadlineExceeded
             | CarbideError::ResourcePoolDeadlineExceeded { .. }
+            | CarbideError::NicFirmwareDeadlineExceeded(_)
             | CarbideError::MlxCommandDeadlineExceeded { .. } => ErrorCode::nico(Api, 504),
             CarbideError::ResourcePoolRegistration(error) => ErrorCode::nico(
                 Api,
@@ -917,7 +923,8 @@ impl From<CarbideError> for tonic::Status {
             CarbideError::ResourcePoolDeadlineExceeded { operation } => {
                 Status::deadline_exceeded(format!("{operation} timed out"))
             }
-            error @ CarbideError::MlxCommandDeadlineExceeded { .. } => {
+            error @ (CarbideError::MlxCommandDeadlineExceeded { .. }
+            | CarbideError::NicFirmwareDeadlineExceeded(_)) => {
                 Status::deadline_exceeded(error.to_string())
             }
             CarbideError::PermissionDeniedError(msg) => Status::permission_denied(msg),
