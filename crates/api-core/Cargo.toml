@@ -93,7 +93,7 @@ rms-observability = { path = "../rms-observability" }
 spancounter = { path = "../spancounter" }
 state-controller = { path = "../state-controller" }
 sqlx-query-tracing = { path = "../sqlx-query-tracing" }
-tpm = { path = "../tpm" }
+tpm = { path = "../tpm", features = ["verifier"] }
 tpm-mock = { path = "../tpm-mock", optional = true }
 trace-propagation = { path = "../trace-propagation" }
 
@@ -185,15 +185,12 @@ tracing-subscriber = { workspace = true, features = [
   "env-filter",
   "local-time",
 ] }
-tss-esapi = { workspace = true, optional = true }
 url = { workspace = true, features = ["serde"] }
 uuid = { workspace = true, features = ["v4", "serde"] }
 x509-parser = { workspace = true, features = ["verify"] }
 zeroize = { workspace = true }
 
 [features]
-default = ["linux-build"]
-linux-build = ["tss-esapi"]
 # Exposes the `test_support` fixtures (which build a real `Api`) to other crates — notably
 # `carbide-api-web`, whose admin-UI tests need them. Pulls in the test-support features of the
 # service crates the fixtures use, plus the codegen/cert helpers they need. API and integration
@@ -269,6 +266,9 @@ tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tonic-prost = { workspace = true }
 tracing-opentelemetry = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tss-esapi = { workspace = true }
 
 [lints]
 workspace = true

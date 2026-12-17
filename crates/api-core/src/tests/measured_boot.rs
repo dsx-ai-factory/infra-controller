@@ -25,8 +25,7 @@ pub(in crate::tests) mod tests {
     use tss_esapi::traits::{Marshall, UnMarshall};
 
     use crate::CarbideError::{AttestBindKeyError, AttestQuoteError};
-    use crate::attestation::linux_build::do_compare_pub_key_against_cert;
-    use crate::attestation::{verify_pcr_hash, verify_signature};
+    use crate::attestation::{do_compare_pub_key_against_cert, verify_pcr_hash, verify_signature};
     use crate::test_support::tpm::{OTHER_TPM, TEST_TPM, TestQuote};
 
     fn ek_certificate() -> TpmEkCertificate {

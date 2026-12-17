@@ -24,8 +24,12 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+verifier = ["dep:rsa", "dep:tss-esapi"]
+
 [dependencies]
 aws-lc-rs = { workspace = true }
+rsa = { workspace = true, optional = true }
 rustls-pki-types = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
@@ -33,6 +37,9 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 hex = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tss-esapi = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 base64 = { workspace = true }

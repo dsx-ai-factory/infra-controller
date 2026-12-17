@@ -80,7 +80,7 @@ mod machine_validation;
 mod maintenance;
 mod managed_host_decommissioning;
 mod managed_host_reset;
-#[cfg(feature = "linux-build")]
+#[cfg(target_os = "linux")]
 mod measured_boot;
 mod mlx_device_report;
 mod network_security_group;

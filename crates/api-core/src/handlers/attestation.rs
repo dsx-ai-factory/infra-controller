@@ -809,7 +809,6 @@ pub(crate) async fn get_machine_attestation_state(
     Ok(Response::new(state))
 }
 
-#[cfg(feature = "linux-build")]
 pub(crate) async fn attest_quote(
     api: &Api,
     request: Request<rpc::AttestQuoteRequest>,
@@ -940,7 +939,6 @@ pub(crate) async fn attest_quote(
     }))
 }
 
-#[cfg(feature = "linux-build")]
 fn attest_report_status(machine_id: MachineId, error: db::DatabaseError) -> Status {
     match error {
         db::DatabaseError::UnconfirmedMeasurementProfile { .. } => {
@@ -956,17 +954,8 @@ fn attest_report_status(machine_id: MachineId, error: db::DatabaseError) -> Stat
     }
 }
 
-#[cfg(not(feature = "linux-build"))]
-#[allow(clippy::unused_async)]
-pub(crate) async fn attest_quote(
-    _api: &Api,
-    _request: Request<rpc::AttestQuoteRequest>,
-) -> std::result::Result<Response<rpc::AttestQuoteResponse>, Status> {
-    unimplemented!()
-}
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "linux-build")]
     #[test]
     fn attest_report_status_aborts_only_a_changed_profile() {
         use carbide_uuid::machine::{MachineId, MachineIdSource, MachineType};

@@ -18,6 +18,8 @@
 //! TPM 2.0 measured boot protocol primitives for RSA and SHA-256.
 
 mod activation;
+#[cfg(feature = "verifier")]
+pub mod verifier;
 mod wire;
 
 use std::array::TryFromSliceError;

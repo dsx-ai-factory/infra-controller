@@ -58,11 +58,18 @@ mod object_attributes {
 
 // TCG TPM 2.0 Library Part 2, rev. 1.59, Table 7 (TPM_GENERATED).
 // https://medias.cdn.trustedcomputinggroup.org/production/TCG_TPM_2_r1p59_Part2_Structures_pub_eba2e82d6a.pdf#page=41
-const TPM_GENERATED_VALUE: u32 = 0xff54_4347;
+pub(super) const TPM_GENERATED_VALUE: u32 = 0xff54_4347;
 
 // TCG TPM 2.0 Library Part 2, rev. 1.59, Table 19 (TPM_ST).
 // https://medias.cdn.trustedcomputinggroup.org/production/TCG_TPM_2_r1p59_Part2_Structures_pub_eba2e82d6a.pdf#page=62
-const TPM_ST_ATTEST_QUOTE: u16 = 0x8018;
+pub(super) const TPM_ST_ATTEST_QUOTE: u16 = 0x8018;
+
+pub(super) const MAX_QUOTE_QUALIFICATION_SIZE: usize = 64;
+pub(super) const MAT_QUOTE_RESET_COUNT: u32 = 0;
+pub(super) const MAT_QUOTE_RESTART_COUNT: u32 = 0;
+pub(super) const MAT_QUOTE_CLOCK_SAFE: u8 = 1;
+pub(super) const MAT_QUOTE_FIRMWARE_VERSION: u64 = 1;
+pub(super) const MAT_QUOTE_PCR_BANK_COUNT: u32 = 1;
 
 // Match TPM2_MAX_PCRS in tss2/tss2_tpm2_types.h, the capacity of the TSS selection bitmap.
 /// Maximum number of PCRs in a supported SHA-256 selection.
@@ -175,7 +182,7 @@ impl From<[u8; CREDENTIAL_SIZE]> for Credential {
 
 // A TPM2B is a big-endian length followed by its payload. Return the rest for the
 // next field, and reject lengths outside this TPM profile before splitting.
-fn parse_tpm2b<const N: usize>(input: &[u8]) -> Option<(&[u8; N], &[u8])> {
+pub(super) fn parse_tpm2b<const N: usize>(input: &[u8]) -> Option<(&[u8; N], &[u8])> {
     let (size, payload) = input.split_first_chunk::<{ size_of::<u16>() }>()?;
     if usize::from(u16::from_be_bytes(*size)) != N {
         return None;
@@ -298,18 +305,14 @@ impl TpmsAttest {
         clock: u64,
         pcrs: &[Sha256Digest],
     ) -> Result<Self, Error> {
-        if qualification.len() > 64 {
+        if qualification.len() > MAX_QUOTE_QUALIFICATION_SIZE {
             return Err(Error::QualificationTooLarge);
         }
         if !(1..=usize::from(MAX_PCR_COUNT)).contains(&pcrs.len()) {
             return Err(Error::InvalidPcrCount(pcrs.len()));
         }
 
-        // PCR 0 is the low bit of the first byte. Keep the PC Client profile's
-        // three-byte minimum (TPM_PT_PCR_SELECT_MIN) even for small selections.
-        // https://medias.cdn.trustedcomputinggroup.org/production/PC_Client_Specific_Platform_TPM_Profile_for_TPM_2p0_Version_1p06_pub_dfe1482304.pdf#page=16
-        let bitmap = (u32::MAX >> (usize::from(MAX_PCR_COUNT) - pcrs.len())).to_le_bytes();
-        let select_size = if pcrs.len() <= 24 { 3 } else { 4 };
+        let (bitmap, select_size) = mat_pcr_selection(pcrs.len());
         let mut hash = Sha256::new();
         for pcr in pcrs {
             hash.update(pcr);
@@ -322,11 +325,11 @@ impl TpmsAttest {
             .sized(signer.as_ref())
             .sized(qualification)
             .u64_be(clock)
-            .u32_be(0) // resetCount
-            .u32_be(0) // restartCount
-            .byte(1) // Safe logical clock for this runtime generation.
-            .u64_be(1) // Modeled firmware version.
-            .u32_be(1) // One PCR bank.
+            .u32_be(MAT_QUOTE_RESET_COUNT)
+            .u32_be(MAT_QUOTE_RESTART_COUNT)
+            .byte(MAT_QUOTE_CLOCK_SAFE)
+            .u64_be(MAT_QUOTE_FIRMWARE_VERSION)
+            .u32_be(MAT_QUOTE_PCR_BANK_COUNT)
             .u16_be(TPM_ALG_SHA256)
             .byte(select_size)
             .bytes(&bitmap[..usize::from(select_size)])
@@ -334,6 +337,16 @@ impl TpmsAttest {
             .into_vec();
         Ok(Self(message))
     }
+}
+
+// Callers supply a PCR count from 1 through MAX_PCR_COUNT. PCR 0 is the low bit
+// of the first byte. Keep the PC Client profile's three-byte minimum
+// (TPM_PT_PCR_SELECT_MIN) even for small selections.
+// https://medias.cdn.trustedcomputinggroup.org/production/PC_Client_Specific_Platform_TPM_Profile_for_TPM_2p0_Version_1p06_pub_dfe1482304.pdf#page=16
+pub(super) fn mat_pcr_selection(pcr_count: usize) -> ([u8; size_of::<u32>()], u8) {
+    let bitmap = (u32::MAX >> (usize::from(MAX_PCR_COUNT) - pcr_count)).to_le_bytes();
+    let select_size = if pcr_count <= 24 { 3 } else { 4 };
+    (bitmap, select_size)
 }
 
 impl AsRef<[u8]> for TpmsAttest {

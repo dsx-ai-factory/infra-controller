@@ -15,13 +15,18 @@
  * limitations under the License.
  */
 
+use asn1_rs::FromDer;
 use carbide_machine_controller::{MeasuringOutcome, handle_measuring_state};
 use carbide_uuid::machine::MachineId;
 use carbide_uuid::measured_boot::MeasurementReportId;
 use chrono::Utc;
 use db::db_read::AsDbReader;
+use model::hardware_info::TpmEkCertificate;
 use model::machine::MeasuringState;
+use rsa::{BoxedUint, PublicKey as RsaPublicKey};
 use sqlx::PgConnection;
+use x509_parser::certificate::X509Certificate;
+use x509_parser::public_key::PublicKey as X509PublicKey;
 
 use crate::attestation::get_ek_cert_by_machine_id;
 use crate::{CarbideError, CarbideResult};
@@ -131,48 +136,18 @@ pub(crate) fn verify_quote_state(
     }
 }
 
-#[cfg_attr(not(feature = "linux-build"), allow(unused_variables))]
 pub(crate) fn verify_signature(
     ak_pub: &[u8],
-    attest_vec: &[u8],
-    rsa_signature: &[u8],
+    attestation: &[u8],
+    signature: &[u8],
 ) -> CarbideResult<bool> {
-    #[cfg(feature = "linux-build")]
-    {
-        use tss_esapi::structures::{Public, Signature};
-        use tss_esapi::traits::UnMarshall;
-
-        let ak_pub = Public::unmarshall(ak_pub).map_err(|e| {
-            CarbideError::AttestQuoteError(format!("could not unmarshal AK pub: {e}"))
-        })?;
-
-        let signature = Signature::unmarshall(rsa_signature).map_err(|e| {
-            CarbideError::AttestQuoteError(format!("could not unmarshall signature struct: {e}"))
-        })?;
-
-        linux_build::verify_signature(&ak_pub, attest_vec, &signature)
-    }
-    #[cfg(not(feature = "linux-build"))]
-    {
-        Err(attestation_unsupported_error())
-    }
+    tpm::verifier::verify_signature(ak_pub, attestation, signature)
+        .map_err(|error| CarbideError::AttestQuoteError(error.to_string()))
 }
 
-#[cfg_attr(not(feature = "linux-build"), allow(unused_variables))]
 pub(crate) fn verify_pcr_hash(attestation: &[u8], pcr_values: &[Vec<u8>]) -> CarbideResult<bool> {
-    #[cfg(feature = "linux-build")]
-    {
-        use tss_esapi::structures::Attest;
-        use tss_esapi::traits::UnMarshall;
-        let attest = Attest::unmarshall(attestation).map_err(|e| {
-            CarbideError::AttestQuoteError(format!("could not unmarshall attest struct: {e}"))
-        })?;
-        linux_build::verify_pcr_hash(&attest, pcr_values)
-    }
-    #[cfg(not(feature = "linux-build"))]
-    {
-        Err(attestation_unsupported_error())
-    }
+    tpm::verifier::verify_pcr_hash(attestation, pcr_values)
+        .map_err(|error| CarbideError::AttestQuoteError(error.to_string()))
 }
 
 /// event_log_to_string converts the input event log (which
@@ -191,21 +166,43 @@ pub(crate) fn event_log_to_string(event_log: &Option<Vec<u8>>) -> String {
         .unwrap_or_else(|| String::from("<event log empty>"))
 }
 
-#[cfg_attr(not(feature = "linux-build"), allow(unused_variables))]
 pub(crate) async fn compare_pub_key_against_cert(
     txn: &mut PgConnection,
     machine_id: &MachineId,
     ek_pub: &[u8],
 ) -> CarbideResult<(bool, rsa::PublicKey)> {
     let tpm_ek_cert = get_ek_cert_by_machine_id(txn, machine_id).await?;
-    #[cfg(feature = "linux-build")]
-    {
-        linux_build::do_compare_pub_key_against_cert(&tpm_ek_cert, ek_pub)
-    }
-    #[cfg(not(feature = "linux-build"))]
-    {
-        Err(attestation_unsupported_error())
-    }
+    do_compare_pub_key_against_cert(&tpm_ek_cert, ek_pub)
+}
+
+pub(crate) fn do_compare_pub_key_against_cert(
+    tpm_ek_cert: &TpmEkCertificate,
+    ek_pub: &[u8],
+) -> CarbideResult<(bool, rsa::PublicKey)> {
+    let cert = X509Certificate::from_der(tpm_ek_cert.as_bytes())
+        .map_err(|error| {
+            CarbideError::AttestBindKeyError(format!("could not unmarshall EK cert: {error}"))
+        })?
+        .1;
+    let pub_key_cert_data = cert.public_key().parsed().map_err(|error| {
+        CarbideError::AttestBindKeyError(format!("could not get EK cert data: {error}"))
+    })?;
+    let X509PublicKey::RSA(cert_key) = pub_key_cert_data else {
+        return Err(CarbideError::AttestBindKeyError(
+            "TPM EK is not in RSA format".to_string(),
+        ));
+    };
+    let modulus = BoxedUint::from_be_slice_vartime(cert_key.modulus);
+    let exponent = BoxedUint::from(tpm::verifier::RSA_DEFAULT_EXPONENT);
+    let pub_key_cert = RsaPublicKey::new(modulus, exponent).map_err(|error| {
+        CarbideError::AttestBindKeyError(format!(
+            "could not create RsaPublicKey from EK cert: {error}"
+        ))
+    })?;
+
+    let pub_key_ek = tpm::verifier::ek_public_key(ek_pub)
+        .map_err(|error| CarbideError::AttestBindKeyError(error.to_string()))?;
+    Ok((pub_key_ek == pub_key_cert, pub_key_ek))
 }
 
 pub(crate) async fn has_passed_attestation<DB: AsDbReader>(
@@ -238,159 +235,6 @@ pub(crate) async fn has_passed_attestation<DB: AsDbReader>(
     }))
 }
 
-#[cfg(not(feature = "linux-build"))]
-fn attestation_unsupported_error() -> CarbideError {
-    CarbideError::AttestQuoteError("this server does not support attestation".to_string())
-}
-
-#[cfg(feature = "linux-build")]
-pub(crate) mod linux_build {
-    use asn1_rs::FromDer;
-    use model::hardware_info::TpmEkCertificate;
-    use rsa::{BoxedUint, PublicKey as RsaPublicKey};
-    use sha2::Digest;
-    use tss_esapi::structures::Signature::RsaPss;
-    use tss_esapi::structures::{Attest, AttestInfo, Public, Signature};
-    use tss_esapi::traits::UnMarshall;
-    use x509_parser::certificate::X509Certificate;
-    use x509_parser::public_key::PublicKey as x509_parser_pub_key;
-
-    use crate::errors::{CarbideError, CarbideResult};
-
-    const RSA_PUBKEY_EXPONENT: u32 = 65537u32;
-
-    pub(super) fn verify_pcr_hash(attest: &Attest, pcr_values: &[Vec<u8>]) -> CarbideResult<bool> {
-        let attest_digest = match attest.attested() {
-            AttestInfo::Quote { info } => info.pcr_digest(),
-            _other => {
-                return Err(CarbideError::AttestQuoteError(
-                    "incorrect attestation type".into(),
-                ));
-            }
-        };
-
-        let mut hasher = sha2::Sha256::new();
-
-        pcr_values.iter().for_each(|buf| {
-            hasher.update(buf);
-        });
-
-        let computed_pcr_hash = hasher.finalize();
-
-        if attest_digest.value() == computed_pcr_hash.as_slice() {
-            Ok(true)
-        } else {
-            Ok(false)
-        }
-    }
-
-    pub(crate) fn do_compare_pub_key_against_cert(
-        tpm_ek_cert: &TpmEkCertificate,
-        ek_pub: &[u8],
-    ) -> CarbideResult<(bool, rsa::PublicKey)> {
-        // compare the pub key and the cert
-
-        let cert = X509Certificate::from_der(tpm_ek_cert.as_bytes())
-            .map_err(|e| {
-                CarbideError::AttestBindKeyError(format!("could not unmarshall EK cert: {e}"))
-            })?
-            .1;
-
-        let pub_key_cert_data = cert.public_key().parsed().map_err(|e| {
-            CarbideError::AttestBindKeyError(format!("could not get EK cert data: {e}"))
-        })?;
-
-        let ek_cert_modulus = match pub_key_cert_data {
-            x509_parser_pub_key::RSA(rsa_pub_key) => rsa_pub_key.modulus,
-            _rest => {
-                return Err(CarbideError::AttestBindKeyError(
-                    "TPM EK is not in RSA format".to_string(),
-                ));
-            }
-        };
-
-        // now, we construct the actual public key from the modulus and exponent
-        let modulus = BoxedUint::from_be_slice_vartime(ek_cert_modulus);
-        let exponent: BoxedUint = BoxedUint::from(RSA_PUBKEY_EXPONENT);
-
-        let pub_key_cert = RsaPublicKey::new(modulus, exponent).map_err(|e| {
-            CarbideError::AttestBindKeyError(format!(
-                "could not create RsaPublicKey from EK cert: {e}"
-            ))
-        })?;
-        // construct the Public structure and extract the PublicKeyRsa from it, which is really just the modulus
-        let ek_pub = Public::unmarshall(ek_pub).map_err(|e| {
-            CarbideError::AttestBindKeyError(format!("could not unmarshall EK: {e}"))
-        })?;
-
-        let unique = match ek_pub {
-            Public::Rsa { unique, .. } => unique,
-            _ => {
-                return Err(CarbideError::AttestBindKeyError(
-                    "EK pub is not in RSA format".to_string(),
-                ));
-            }
-        };
-
-        // now, we construct the actual public key from the modulus and exponent
-        let modulus = BoxedUint::from_be_slice_vartime(unique.value());
-        let exponent: BoxedUint = BoxedUint::from(RSA_PUBKEY_EXPONENT);
-
-        let pub_key_ek = RsaPublicKey::new(modulus, exponent).map_err(|e| {
-            CarbideError::AttestBindKeyError(format!(
-                "could not create RsaPublicKey from TPM's EK pub: {e}"
-            ))
-        })?;
-
-        Ok((pub_key_ek == pub_key_cert, pub_key_ek))
-    }
-
-    pub(super) fn verify_signature(
-        ak_pub: &Public,
-        attest_vec: &[u8],
-        signature: &Signature,
-    ) -> CarbideResult<bool> {
-        // let's take hash of the original attestation
-        let mut hasher = sha2::Sha256::new();
-        hasher.update(attest_vec);
-        let attest_hash = hasher.finalize();
-
-        let unique = match ak_pub {
-            tss_esapi::structures::Public::Rsa { unique, .. } => unique,
-            _ => {
-                return Err(CarbideError::AttestQuoteError(
-                    "AK pub is not an RSA key".to_string(),
-                ));
-            }
-        };
-
-        // now, we construct the actual public key from the modulus and exponent
-        let modulus = BoxedUint::from_be_slice_vartime(unique.value());
-        let exponent: BoxedUint = BoxedUint::from(RSA_PUBKEY_EXPONENT);
-
-        let pub_key = RsaPublicKey::new(modulus, exponent).map_err(|e| {
-            CarbideError::AttestQuoteError(format!("could not create RsaPublicKey: {e}"))
-        })?;
-
-        let rsa_signature = match signature {
-            RsaPss(rsa_signature) => rsa_signature,
-            _ => {
-                return Err(CarbideError::AttestQuoteError(
-                    "unknown signature type".to_string(),
-                ));
-            }
-        };
-
-        match pub_key.verify(
-            rsa::Pss::<sha2::Sha256>::new(),
-            &attest_hash,
-            rsa_signature.signature().value(),
-        ) {
-            Ok(()) => Ok(true),
-            Err(_) => Ok(false),
-        }
-    }
-}
 #[cfg(test)]
 mod tests {
     use carbide_instrument::testing::{MetricsCapture, capture_logs};
