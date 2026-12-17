@@ -27,6 +27,8 @@ processors:
       go.opentelemetry.io/collector/processor/memorylimiterprocessor v${VERSION}
   - gomod: telemetrystatsprocessor v${TELEMETRYSTATS_VERSION}
   - gomod:
+      github.com/open-telemetry/opentelemetry-collector-contrib/processor/k8sattributesprocessor v${VERSION}
+  - gomod:
       github.com/open-telemetry/opentelemetry-collector-contrib/processor/resourcedetectionprocessor v${VERSION}
   - gomod:
       github.com/open-telemetry/opentelemetry-collector-contrib/processor/resourceprocessor v${VERSION}
@@ -40,6 +42,8 @@ receivers:
       github.com/open-telemetry/opentelemetry-collector-contrib/receiver/hostmetricsreceiver v${VERSION}
   - gomod:
       github.com/open-telemetry/opentelemetry-collector-contrib/receiver/journaldreceiver v${VERSION}
+  - gomod:
+      github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kubeletstatsreceiver v${VERSION}
   - gomod:
       go.opentelemetry.io/collector/receiver/otlpreceiver v${VERSION}
   - gomod:
