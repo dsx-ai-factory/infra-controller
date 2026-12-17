@@ -29816,10 +29816,10 @@ components:
             - $ref: '#/components/schemas/InterfaceRoceConfig'
             - type: 'null'
           description: |-
-            Optional RoCE runtime QoS settings for this interface (trust mode,
-            PFC priorities, and ToS). Values are stored and returned on read;
-            they are not applied to the NIC in this release. Valid on Subnet,
-            VPC Prefix, and VPC selection interfaces.
+            Optional RoCE runtime QoS settings for this interface (trust mode
+            and PFC priorities). These are physical-port settings applied on
+            the DPU uplink; Interfaces that share an uplink must use the same
+            values. Valid on Subnet, VPC Prefix, and VPC selection interfaces.
         status:
           $ref: '#/components/schemas/InterfaceStatus'
           description: 'Status of the Interface'
@@ -29866,11 +29866,10 @@ components:
       title: InterfaceRoceTrustMode
       type: string
       description: |-
-        How the NIC classifies traffic for RoCE QoS. `Dscp` trusts the IP
-        Differentiated Services field; `Pcp` trusts the VLAN Priority Code
-        Point. Omission or null leaves the stored trust mode unset; no default
-        is supplied. Values are stored and returned on read; they are not
-        applied to the NIC in this release.
+        How the DPU physical uplink classifies traffic for RoCE QoS. `Dscp`
+        trusts the IP Differentiated Services field; `Pcp` trusts the VLAN
+        Priority Code Point. Omission or null leaves the stored trust mode
+        unset; apply uses `Dscp` when trust is omitted.
       enum:
         - Dscp
         - Pcp
@@ -29879,32 +29878,31 @@ components:
       type: object
       description: |-
         Optional RoCE runtime QoS settings for an Instance interface: trust
-        mode, PFC priorities, and IPv4 ToS. Distinct from persistent DPU
-        firmware nvconfig. Values are stored and returned on read; they are
-        not applied to the NIC in this release. Allowed on Subnet, VPC
-        Prefix, and VPC selection interfaces (unlike `inlineRoutingProfile`,
-        which Subnet interfaces reject).
+        mode and PFC priorities. These are physical-port settings applied on
+        the DPU uplink. Interfaces that share an uplink must use the same
+        values. Distinct from persistent DPU firmware configuration. Allowed
+        on Subnet, VPC Prefix, and VPC selection interfaces (unlike
+        `inlineRoutingProfile`, which Subnet interfaces reject).
       examples:
         - trustMode: Dscp
           pfcPriorities:
             - 3
-          tos: 0
       properties:
         trustMode:
           oneOf:
             - $ref: '#/components/schemas/InterfaceRoceTrustMode'
             - type: 'null'
           description: |-
-            Traffic classification trust mode. Omission or null leaves the
-            stored trust mode unset when `roceConfig` is present. Specify
-            `Dscp` or `Pcp` to set it explicitly. Not applied to the NIC in
-            this release.
+            Traffic classification trust mode on the DPU physical uplink.
+            Omission or null leaves the stored trust mode unset when
+            `roceConfig` is present; apply uses `Dscp` when trust is omitted.
+            Specify `Dscp` or `Pcp` to set it explicitly.
         pfcPriorities:
           type: array
           description: |-
-            IEEE 802.1Q priorities (0-7) with priority flow control enabled.
-            Entries must be unique. An empty list means no PFC priorities.
-            Stored only; not applied to the NIC in this release.
+            IEEE 802.1Q priorities (0-7) with priority flow control enabled on
+            the DPU physical uplink. Entries must be unique. An empty list
+            means no PFC priorities.
           default: []
           uniqueItems: true
           items:
@@ -29912,17 +29910,6 @@ components:
             minimum: 0
             maximum: 7
             example: 3
-        tos:
-          type:
-            - integer
-            - 'null'
-          description: |-
-            IPv4 Type of Service octet (0-255). Stored and returned on read,
-            but not applied to traffic. Omission or null leaves the stored
-            value unset; no default is supplied.
-          minimum: 0
-          maximum: 255
-          example: 0
     InterfaceCreateRequest:
       title: InterfaceCreateRequest
       type: object
@@ -29995,8 +29982,8 @@ components:
             replacement Interface list, include the configuration to retain it:
             omission or null removes the stored configuration. An empty object
             stores an empty configuration (no trust mode, empty PFC list).
-            Values are stored and returned on read; they are not applied to the
-            NIC in this release.
+            These are physical-port settings applied on the DPU uplink;
+            Interfaces that share an uplink must use the same values.
         isPhysical:
           type: boolean
           description: Specifies whether this network should be attached to the Instance over a physical interface.

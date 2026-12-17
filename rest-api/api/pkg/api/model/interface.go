@@ -41,7 +41,7 @@ type APIInterfaceCreateOrUpdateRequest struct {
 	IPAddress *string `json:"ipAddress"`
 	// InlineRoutingProfile narrows VPC routing-profile options for this Interface.
 	InlineRoutingProfile *APIInterfaceInlineRoutingProfile `json:"inlineRoutingProfile"`
-	// RoceConfig carries RoCE runtime QoS parameters for this PF or VF.
+	// RoceConfig carries RoCE runtime QoS parameters (port-scoped on the DPU uplink).
 	RoceConfig *APIInterfaceRoceConfig `json:"roceConfig"`
 	// Device is the device name of the Interface
 	Device *string `json:"device"`
@@ -69,18 +69,16 @@ const (
 	APIInterfaceRoceTrustModePcp APIInterfaceRoceTrustMode = "Pcp"
 )
 
-// APIInterfaceRoceConfig captures optional RoCE runtime QoS settings.
-// Values are validated and persisted; host/NIC apply is a follow-up agent release.
+// APIInterfaceRoceConfig captures optional RoCE runtime QoS settings applied
+// on the DPU physical uplink. Interfaces that share an uplink must agree.
 type APIInterfaceRoceConfig struct {
-	// TrustMode is how the NIC classifies traffic (Dscp or Pcp).
+	// TrustMode is how the uplink classifies traffic (Dscp or Pcp).
 	TrustMode *APIInterfaceRoceTrustMode `json:"trustMode"`
 	// PfcPriorities lists IEEE 802.1Q priorities (0-7) with PFC enabled.
 	PfcPriorities []int `json:"pfcPriorities"`
-	// Tos is the IPv4 Type of Service octet (0-255).
-	Tos *int `json:"tos"`
 }
 
-// Validate ensures RoCE runtime fields are within operator-compatible bounds.
+// Validate ensures RoCE runtime fields are within bounds.
 func (rc *APIInterfaceRoceConfig) Validate() error {
 	if rc == nil {
 		return nil
@@ -111,14 +109,32 @@ func (rc *APIInterfaceRoceConfig) Validate() error {
 		seen[priority] = struct{}{}
 	}
 
-	if rc.Tos != nil && (*rc.Tos < 0 || *rc.Tos > 255) {
-		errs["tos"] = errors.New("tos must be between 0 and 255")
-	}
-
 	if len(errs) > 0 {
 		return errs
 	}
 	return nil
+}
+
+// EffectiveTrustMode returns the trust used for port-scoped compare/apply.
+func (rc *APIInterfaceRoceConfig) EffectiveTrustMode() APIInterfaceRoceTrustMode {
+	if rc != nil && rc.TrustMode != nil {
+		return *rc.TrustMode
+	}
+	return APIInterfaceRoceTrustModeDscp
+}
+
+// PfcMask returns an 8-bit PFC enable mask for port-scoped equality.
+func (rc *APIInterfaceRoceConfig) PfcMask() [8]int {
+	var mask [8]int
+	if rc == nil {
+		return mask
+	}
+	for _, priority := range rc.PfcPriorities {
+		if priority >= 0 && priority <= 7 {
+			mask[priority] = 1
+		}
+	}
+	return mask
 }
 
 // ToDB converts the API RoCE config into the DB model shape.
@@ -137,7 +153,6 @@ func (rc *APIInterfaceRoceConfig) ToDB() *cdbm.InterfaceRoceConfig {
 	return &cdbm.InterfaceRoceConfig{
 		TrustMode:     trustMode,
 		PfcPriorities: priorities,
-		Tos:           rc.Tos,
 	}
 }
 
@@ -151,7 +166,6 @@ func (rc *APIInterfaceRoceConfig) FromDB(dbConfig *cdbm.InterfaceRoceConfig) {
 		priorities = append(priorities, dbConfig.PfcPriorities...)
 	}
 	rc.PfcPriorities = priorities
-	rc.Tos = dbConfig.Tos
 	if dbConfig.TrustMode != nil {
 		mode := APIInterfaceRoceTrustMode(*dbConfig.TrustMode)
 		rc.TrustMode = &mode

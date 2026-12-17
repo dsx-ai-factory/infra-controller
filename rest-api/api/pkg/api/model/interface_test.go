@@ -334,7 +334,6 @@ func TestAPIInterfaceCreateOrUpdateRequest_RoceConfigValidate(t *testing.T) {
 				RoceConfig: &APIInterfaceRoceConfig{
 					TrustMode:     &dscp,
 					PfcPriorities: []int{3},
-					Tos:           cutil.GetPtr(0),
 				},
 			},
 		},
@@ -347,7 +346,6 @@ func TestAPIInterfaceCreateOrUpdateRequest_RoceConfigValidate(t *testing.T) {
 				RoceConfig: &APIInterfaceRoceConfig{
 					TrustMode:     &dscp,
 					PfcPriorities: []int{3},
-					Tos:           cutil.GetPtr(0),
 				},
 			},
 		},
@@ -421,19 +419,16 @@ func TestAPIInterfaceRoceConfig_ToDBAndFromDB(t *testing.T) {
 	apiConfig := &APIInterfaceRoceConfig{
 		TrustMode:     &dscp,
 		PfcPriorities: []int{3},
-		Tos:           cutil.GetPtr(0),
 	}
 	dbConfig := apiConfig.ToDB()
 	require.NotNil(t, dbConfig)
 	assert.Equal(t, "Dscp", *dbConfig.TrustMode)
 	assert.Equal(t, []int{3}, dbConfig.PfcPriorities)
-	assert.Equal(t, 0, *dbConfig.Tos)
 
 	roundTrip := &APIInterfaceRoceConfig{}
 	roundTrip.FromDB(dbConfig)
 	assert.Equal(t, APIInterfaceRoceTrustModeDscp, *roundTrip.TrustMode)
 	assert.Equal(t, []int{3}, roundTrip.PfcPriorities)
-	assert.Equal(t, 0, *roundTrip.Tos)
 }
 
 func TestAPIInterfaceInlineRoutingProfile_ToDB(t *testing.T) {

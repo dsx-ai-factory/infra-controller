@@ -26,8 +26,6 @@ type InterfaceRoceConfig struct {
 	TrustMode NullableInterfaceRoceTrustMode `json:"trustMode,omitempty"`
 	// IEEE 802.1Q priorities (0-7) with priority flow control enabled. Entries must be unique. An empty list means no PFC priorities. Stored only; not applied to the NIC in this release.
 	PfcPriorities []int32 `json:"pfcPriorities,omitempty"`
-	// IPv4 Type of Service octet (0-255). Stored and returned on read, but not applied to traffic. Omission or null leaves the stored value unset; no default is supplied.
-	Tos NullableInt32 `json:"tos,omitempty"`
 }
 
 // NewInterfaceRoceConfig instantiates a new InterfaceRoceConfig object
@@ -122,48 +120,11 @@ func (o *InterfaceRoceConfig) SetPfcPriorities(v []int32) {
 	o.PfcPriorities = v
 }
 
-// GetTos returns the Tos field value if set, zero value otherwise (both if not set or set to explicit null).
-func (o *InterfaceRoceConfig) GetTos() int32 {
-	if o == nil || IsNil(o.Tos.Get()) {
-		var ret int32
-		return ret
-	}
-	return *o.Tos.Get()
-}
 
-// GetTosOk returns a tuple with the Tos field value if set, nil otherwise
-// and a boolean to check if the value has been set.
-// NOTE: If the value is an explicit nil, `nil, true` will be returned
-func (o *InterfaceRoceConfig) GetTosOk() (*int32, bool) {
-	if o == nil {
-		return nil, false
-	}
-	return o.Tos.Get(), o.Tos.IsSet()
-}
 
-// HasTos returns a boolean if a field has been set.
-func (o *InterfaceRoceConfig) HasTos() bool {
-	if o != nil && o.Tos.IsSet() {
-		return true
-	}
 
-	return false
-}
 
-// SetTos gets a reference to the given NullableInt32 and assigns it to the Tos field.
-func (o *InterfaceRoceConfig) SetTos(v int32) {
-	o.Tos.Set(&v)
-}
 
-// SetTosNil sets the value for Tos to be an explicit nil
-func (o *InterfaceRoceConfig) SetTosNil() {
-	o.Tos.Set(nil)
-}
-
-// UnsetTos ensures that no value is present for Tos, not even an explicit nil
-func (o *InterfaceRoceConfig) UnsetTos() {
-	o.Tos.Unset()
-}
 
 func (o InterfaceRoceConfig) MarshalJSON() ([]byte, error) {
 	toSerialize, err := o.ToMap()
@@ -180,9 +141,6 @@ func (o InterfaceRoceConfig) ToMap() (map[string]interface{}, error) {
 	}
 	if !IsNil(o.PfcPriorities) {
 		toSerialize["pfcPriorities"] = o.PfcPriorities
-	}
-	if o.Tos.IsSet() {
-		toSerialize["tos"] = o.Tos.Get()
 	}
 	return toSerialize, nil
 }

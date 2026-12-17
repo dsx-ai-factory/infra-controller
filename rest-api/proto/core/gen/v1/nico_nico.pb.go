@@ -24629,19 +24629,15 @@ func (x *InstanceInterfaceRoutingProfile) GetAllowedAnycastPrefixes() []*PrefixF
 	return nil
 }
 
-// RoCE runtime QoS knobs for an instance PF or VF, matching NIC Configuration
-// Operator `roceOptimized` runtime settings (`trust`, `pfc`, `tos`). These are
-// non-persistent and distinct from firmware nvconfig
-// (`ROCE_CC_PRIO_MASK_P*`, `CNP_DSCP_P*`, `CNP_802P_PRIO_P*`).
+// RoCE runtime QoS knobs for an instance interface. trust and PFC apply on the
+// DPU physical uplink (p0/p1), not independently per VF. Distinct from
+// firmware nvconfig (`ROCE_CC_PRIO_MASK_P*`, `CNP_DSCP_P*`, `CNP_802P_PRIO_P*`).
 type InstanceInterfaceRoceConfig struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// QoS trust mode. Operator `roceOptimized` default is DSCP.
+	// QoS trust mode. Apply default is DSCP when omitted but roce_config is set.
 	TrustMode *InstanceInterfaceRoceTrustMode `protobuf:"varint,1,opt,name=trust_mode,json=trustMode,proto3,enum=forge.InstanceInterfaceRoceTrustMode,oneof" json:"trust_mode,omitempty"`
-	// IEEE 802.1Q priorities (0-7) with PFC enabled. Operator `roceOptimized`
-	// enables priority 3. Entries must be unique.
+	// IEEE 802.1Q priorities (0-7) with PFC enabled. Entries must be unique.
 	PfcPriorities []uint32 `protobuf:"varint,2,rep,packed,name=pfc_priorities,json=pfcPriorities,proto3" json:"pfc_priorities,omitempty"`
-	// IPv4 Type of Service octet (0-255). Operator `roceOptimized` default is 0.
-	Tos           *uint32 `protobuf:"varint,3,opt,name=tos,proto3,oneof" json:"tos,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -24688,13 +24684,6 @@ func (x *InstanceInterfaceRoceConfig) GetPfcPriorities() []uint32 {
 		return x.PfcPriorities
 	}
 	return nil
-}
-
-func (x *InstanceInterfaceRoceConfig) GetTos() uint32 {
-	if x != nil && x.Tos != nil {
-		return *x.Tos
-	}
-	return 0
 }
 
 // The configuration that a customer desires for an instances IB interface
@@ -32090,8 +32079,8 @@ type FlatInterfaceConfig struct {
 	// tenant_vrf_loopback_ip or prefixless IPv6 sidecar when a populated list
 	// omits that value. At most one entry may contain tenant_vrf_loopback_ip.
 	Addresses []*InterfaceAddressConfig `protobuf:"bytes,22,rep,name=addresses,proto3" json:"addresses,omitempty"`
-	// RoCE runtime QoS parameters for this PF or VF representor. Mirrored from
-	// InstanceInterfaceConfig.roce_config for agent consumption.
+	// RoCE runtime QoS parameters mirrored from InstanceInterfaceConfig.roce_config.
+	// The agent aggregates these per physical uplink (p0/p1).
 	InterfaceRoceConfig *FlatInterfaceRoceConfig `protobuf:"bytes,23,opt,name=interface_roce_config,json=interfaceRoceConfig,proto3,oneof" json:"interface_roce_config,omitempty"`
 	// The details of the network security group associated with
 	// either the instance or its parent VPC.
@@ -32378,7 +32367,6 @@ type FlatInterfaceRoceConfig struct {
 	state         protoimpl.MessageState          `protogen:"open.v1"`
 	TrustMode     *InstanceInterfaceRoceTrustMode `protobuf:"varint,1,opt,name=trust_mode,json=trustMode,proto3,enum=forge.InstanceInterfaceRoceTrustMode,oneof" json:"trust_mode,omitempty"`
 	PfcPriorities []uint32                        `protobuf:"varint,2,rep,packed,name=pfc_priorities,json=pfcPriorities,proto3" json:"pfc_priorities,omitempty"`
-	Tos           *uint32                         `protobuf:"varint,3,opt,name=tos,proto3,oneof" json:"tos,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -32425,13 +32413,6 @@ func (x *FlatInterfaceRoceConfig) GetPfcPriorities() []uint32 {
 		return x.PfcPriorities
 	}
 	return nil
-}
-
-func (x *FlatInterfaceRoceConfig) GetTos() uint32 {
-	if x != nil && x.Tos != nil {
-		return *x.Tos
-	}
-	return 0
 }
 
 // IPv6 configuration for an FNN interface that includes IPv6, sent from the
@@ -86258,14 +86239,12 @@ const file_nico_nico_proto_rawDesc = "" +
 	"ip_address\x18\x02 \x01(\tH\x00R\tipAddress\x88\x01\x01B\r\n" +
 	"\v_ip_address\"{\n" +
 	"\x1fInstanceInterfaceRoutingProfile\x12X\n" +
-	"\x18allowed_anycast_prefixes\x18\x01 \x03(\v2\x1e.forge.PrefixFilterPolicyEntryR\x16allowedAnycastPrefixes\"\xbd\x01\n" +
+	"\x18allowed_anycast_prefixes\x18\x01 \x03(\v2\x1e.forge.PrefixFilterPolicyEntryR\x16allowedAnycastPrefixes\"\xa9\x01\n" +
 	"\x1bInstanceInterfaceRoceConfig\x12I\n" +
 	"\n" +
 	"trust_mode\x18\x01 \x01(\x0e2%.forge.InstanceInterfaceRoceTrustModeH\x00R\ttrustMode\x88\x01\x01\x12%\n" +
-	"\x0epfc_priorities\x18\x02 \x03(\rR\rpfcPriorities\x12\x15\n" +
-	"\x03tos\x18\x03 \x01(\rH\x01R\x03tos\x88\x01\x01B\r\n" +
-	"\v_trust_modeB\x06\n" +
-	"\x04_tos\"\xd9\x02\n" +
+	"\x0epfc_priorities\x18\x02 \x03(\rR\rpfcPrioritiesB\r\n" +
+	"\v_trust_modeJ\x04\b\x03\x10\x04R\x03tos\"\xd9\x02\n" +
 	"\x19InstanceIBInterfaceConfig\x12\x16\n" +
 	"\x06device\x18\x01 \x01(\tR\x06device\x12\x1b\n" +
 	"\x06vendor\x18\x02 \x01(\tH\x00R\x06vendor\x88\x01\x01\x12'\n" +
@@ -87042,14 +87021,12 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\x17_network_security_groupB\x10\n" +
 	"\x0e_internal_uuid\"w\n" +
 	"\x1bFlatInterfaceRoutingProfile\x12X\n" +
-	"\x18allowed_anycast_prefixes\x18\x01 \x03(\v2\x1e.forge.PrefixFilterPolicyEntryR\x16allowedAnycastPrefixes\"\xb9\x01\n" +
+	"\x18allowed_anycast_prefixes\x18\x01 \x03(\v2\x1e.forge.PrefixFilterPolicyEntryR\x16allowedAnycastPrefixes\"\xa5\x01\n" +
 	"\x17FlatInterfaceRoceConfig\x12I\n" +
 	"\n" +
 	"trust_mode\x18\x01 \x01(\x0e2%.forge.InstanceInterfaceRoceTrustModeH\x00R\ttrustMode\x88\x01\x01\x12%\n" +
-	"\x0epfc_priorities\x18\x02 \x03(\rR\rpfcPriorities\x12\x15\n" +
-	"\x03tos\x18\x03 \x01(\rH\x01R\x03tos\x88\x01\x01B\r\n" +
-	"\v_trust_modeB\x06\n" +
-	"\x04_tos\"{\n" +
+	"\x0epfc_priorities\x18\x02 \x03(\rR\rpfcPrioritiesB\r\n" +
+	"\v_trust_modeJ\x04\b\x03\x10\x04R\x03tos\"{\n" +
 	"\x17FlatInterfaceIpv6Config\x12\x0e\n" +
 	"\x02ip\x18\x01 \x01(\tR\x02ip\x12)\n" +
 	"\x10interface_prefix\x18\x02 \x01(\tR\x0finterfacePrefix\x12\x1a\n" +

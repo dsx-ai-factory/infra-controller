@@ -107,10 +107,10 @@ func (irp *InterfaceInlineRoutingProfile) FromProto(proto *corev1.InstanceInterf
 }
 
 // InterfaceRoceConfig is the DB representation of RoCE runtime QoS parameters.
+// Legacy JSON may still contain a ignored `tos` key from earlier drafts.
 type InterfaceRoceConfig struct {
 	TrustMode     *string `json:"trustMode"`
 	PfcPriorities []int   `json:"pfcPriorities"`
-	Tos           *int    `json:"tos"`
 }
 
 // ToProto converts this RoCE config into its Core proto representation.
@@ -123,10 +123,6 @@ func (irc *InterfaceRoceConfig) ToProto() *corev1.InstanceInterfaceRoceConfig {
 	}
 	for _, priority := range irc.PfcPriorities {
 		config.PfcPriorities = append(config.PfcPriorities, uint32(priority))
-	}
-	if irc.Tos != nil {
-		tos := uint32(*irc.Tos)
-		config.Tos = &tos
 	}
 	if irc.TrustMode != nil {
 		switch *irc.TrustMode {
@@ -150,12 +146,6 @@ func (irc *InterfaceRoceConfig) FromProto(proto *corev1.InstanceInterfaceRoceCon
 	irc.PfcPriorities = make([]int, 0, len(proto.GetPfcPriorities()))
 	for _, priority := range proto.GetPfcPriorities() {
 		irc.PfcPriorities = append(irc.PfcPriorities, int(priority))
-	}
-	if proto.Tos != nil {
-		tos := int(*proto.Tos)
-		irc.Tos = &tos
-	} else {
-		irc.Tos = nil
 	}
 	if proto.TrustMode == nil {
 		irc.TrustMode = nil
@@ -259,9 +249,6 @@ func (ifc Interface) EthernetInterfaceKey() string {
 		values.Set("has_roce_config", "true")
 		if ifc.RoceConfig.TrustMode != nil {
 			values.Set("roce_trust_mode", *ifc.RoceConfig.TrustMode)
-		}
-		if ifc.RoceConfig.Tos != nil {
-			values.Set("roce_tos", strconv.Itoa(*ifc.RoceConfig.Tos))
 		}
 		for _, priority := range ifc.RoceConfig.PfcPriorities {
 			values.Add("roce_pfc_priority", strconv.Itoa(priority))
