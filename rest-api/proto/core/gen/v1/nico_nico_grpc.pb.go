@@ -1481,7 +1481,8 @@ type ForgeClient interface {
 	OnDemandMachineValidation(ctx context.Context, in *MachineValidationOnDemandRequest, opts ...grpc.CallOption) (*MachineValidationOnDemandResponse, error)
 	// On-demand rack maintenance (full rack or partial)
 	OnDemandRackMaintenance(ctx context.Context, in *RackMaintenanceOnDemandRequest, opts ...grpc.CallOption) (*RackMaintenanceOnDemandResponse, error)
-	// Terminate active rack maintenance and transition the rack to Error.
+	// Terminate active maintenance of the rack's NVLink Domain and transition the
+	// Domain to Error.
 	TerminateRackMaintenance(ctx context.Context, in *RackMaintenanceTerminateRequest, opts ...grpc.CallOption) (*RackMaintenanceTerminateResponse, error)
 	// TPM CA certs Management
 	//rpc TpmDeleteCaCert(TpmCaCertDetails) returns (google.protobuf.Empty);
@@ -8613,7 +8614,8 @@ type ForgeServer interface {
 	OnDemandMachineValidation(context.Context, *MachineValidationOnDemandRequest) (*MachineValidationOnDemandResponse, error)
 	// On-demand rack maintenance (full rack or partial)
 	OnDemandRackMaintenance(context.Context, *RackMaintenanceOnDemandRequest) (*RackMaintenanceOnDemandResponse, error)
-	// Terminate active rack maintenance and transition the rack to Error.
+	// Terminate active maintenance of the rack's NVLink Domain and transition the
+	// Domain to Error.
 	TerminateRackMaintenance(context.Context, *RackMaintenanceTerminateRequest) (*RackMaintenanceTerminateResponse, error)
 	// TPM CA certs Management
 	//rpc TpmDeleteCaCert(TpmCaCertDetails) returns (google.protobuf.Empty);

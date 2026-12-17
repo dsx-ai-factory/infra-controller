@@ -136,6 +136,7 @@ async fn public_commands_and_output() {
                         state: state.to_owned(),
                         ..Default::default()
                     }),
+                    discovered_members: Vec::new(),
                 }),
                 deleted: deleted_at.map(|value| {
                     value
