@@ -59,6 +59,8 @@ pub use matcher::{
 };
 /// The Redfish power types the [`Power`] capability reads and requests.
 pub use nv_redfish::resource::{PowerState, ResetType};
+/// The firmware inventory entry the [`Firmware`] capability reads.
+pub use nv_redfish::schema::software_inventory::SoftwareInventory;
 /// Standard Redfish Task schema types returned by task inspection operations.
 pub use nv_redfish::schema::task::{Task, TaskState};
 pub use operation::{

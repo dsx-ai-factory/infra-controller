@@ -42,6 +42,7 @@ use nv_redfish::schema::computer_system::BootUpdate;
 use nv_redfish::schema::manager_account::ManagerAccount;
 use nv_redfish::schema::secure_boot::SecureBootUpdate;
 use nv_redfish::schema::software_inventory::SoftwareInventory;
+use serde_json::Value;
 
 use crate::ConnectedBmc;
 use crate::observe::{driver_unavailable, observe};
@@ -231,6 +232,8 @@ capability_operations!(dpu: Dpu {
 
 capability_operations!(firmware: Firmware {
     fn inventory(&self) -> Vec<Arc<SoftwareInventory>>;
+    fn inventory_collection(&self) -> Value;
+    fn inventory_member(&self, member: &str) -> Arc<SoftwareInventory>;
     fn multipart_update(&self, upload: FirmwareUpload) -> DriverOutcome;
     fn simple_update(&self, update: &ImageUpdate) -> DriverOutcome;
 });
