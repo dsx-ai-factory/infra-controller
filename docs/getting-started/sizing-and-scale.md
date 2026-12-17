@@ -127,9 +127,10 @@ tray has 53 endpoints and 36 machines. The simulated GB300 NVL72 rack has 18
 compute trays, 9 switch trays, and 6 power shelves, which is 51 endpoints
 with the one DPU per tray that the simulator models for it. The rack
 profiles that ship in the nico-api chart configuration under
-`[rack_profiles]` carry minimum device counts for the rack state machine,
-not these totals. Size by endpoints and machines, then convert to racks for
-the rack type in use.
+`[rack_profiles]` carry expected device counts for missing-component health
+alerts, and only the switch count gates the rack state machine. They do not
+carry these totals. Size by endpoints and machines, then convert to racks
+for the rack type in use.
 
 Three things set the pace and the ceiling in the measurements:
 
