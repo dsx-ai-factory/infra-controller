@@ -4637,8 +4637,9 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 				i, found := indexByBinding[key]
 				if found {
 					row := existing[i]
-					// Give a Pending binding time to sync before retrying it.
+					// Keep existing bindings while the Site resyncs them, and give new Pending bindings time to sync.
 					if row.Status == cdbm.NVLinkInterfaceStatusReady ||
+						row.Status == cdbm.NVLinkInterfaceStatusProvisioning ||
 						(row.Status == cdbm.NVLinkInterfaceStatusPending && row.Updated.After(pendingCutoff)) {
 						retained[i] = true
 						continue
