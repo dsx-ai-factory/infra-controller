@@ -152,28 +152,6 @@ func (o DpuMachinePowerUpdateRequest) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *DpuMachinePowerUpdateRequest) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"siteId",
-		"action",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varDpuMachinePowerUpdateRequest := _DpuMachinePowerUpdateRequest{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -186,6 +164,37 @@ func (o *DpuMachinePowerUpdateRequest) UnmarshalJSON(data []byte) (err error) {
 	*o = DpuMachinePowerUpdateRequest(varDpuMachinePowerUpdateRequest)
 
 	return err
+}
+
+func (o *DpuMachinePowerUpdateRequest) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"siteId",
+		"action",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into DpuMachinePowerUpdateRequest")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varDpuMachinePowerUpdateRequest := _DpuMachinePowerUpdateRequest{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varDpuMachinePowerUpdateRequest)
+	if err != nil {
+		return err
+	}
+
+	*o = DpuMachinePowerUpdateRequest(varDpuMachinePowerUpdateRequest)
+	return nil
 }
 
 type NullableDpuMachinePowerUpdateRequest struct {
