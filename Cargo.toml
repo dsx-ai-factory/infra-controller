@@ -157,7 +157,7 @@ ipnetwork = "0.21.0"
 itertools = "0.14"
 json-patch = "4.2.0"
 jsonwebtoken = "12.0.0"
-k8s-openapi = "0.27.0"
+k8s-openapi = "0.29.0"
 kmip-ttlv = "0.3.5"
 kube = { version = "3.0.0", default-features = false }
 lazy_static = "1.5.0"
