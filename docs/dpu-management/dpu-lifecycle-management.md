@@ -365,7 +365,10 @@ complete behavior.
 
 ### Isolation Behavior
 
-If the `dpu-agent` calls `GetManagedHostNetworkConfig` and receives a `NotFound` error (the site controller does not recognize this DPU), the agent automatically configures the DPU into an isolated mode. This prevents unknown or removed DPUs from consuming network resources.
+A failed configuration lookup, including `NOT_FOUND`, leaves any previously
+accepted configuration in place. Refer to
+[Host isolation](dpu_configuration.md#host-isolation) for the retry behavior
+and how to verify cleanup.
 
 ## DPU Health Monitoring
 
