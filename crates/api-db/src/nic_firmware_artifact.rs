@@ -42,7 +42,7 @@ impl ArtifactSnapshot {
 /// the transaction that makes the new operation active; commit releases it.
 /// Bound the wait and keep the writer's critical section short. Every transition
 /// adding active membership must participate, including retries from a phase
-/// that did not retain artifacts. The initial NIC update manager takes this
+/// that did not retain artifacts. The NIC update manager takes this
 /// lock before saving its frozen operation; receipt writers preserve or shrink it.
 /// Readers and writers must use the same writable database and preserve the
 /// backend throughout each transaction, including through any pooling proxy.

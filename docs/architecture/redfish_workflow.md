@@ -2,7 +2,17 @@
 
 NICo uses [DMTF Redfish](https://www.dmtf.org/standards/redfish) to discover, provision, and monitor bare-metal hosts and their DPUs through BMC (Baseboard Management Controller) interfaces. This document traces the end-to-end workflow from initial DHCP discovery through ongoing monitoring.
 
-For the overall NICo architecture and component responsibilities, see [Overview and components](overview.md). The Site Explorer component described there is the primary consumer of Redfish APIs.
+For the overall NICo architecture and component responsibilities, refer to [Overview and components](overview.md). Site Explorer is a primary consumer of Redfish APIs.
+
+<Warning title="libredfish deprecation">
+
+NICo v2.5 deprecates the `libredfish` backend. It remains the supported default during the migration to the BMC Driver Platform. Once the migration is complete, NICo will remove `libredfish` and the temporary `bmc_backend` configuration key.
+
+Preview driver selection, then verify BMC connectivity with `bmc_backend = "drivers"` in a test deployment before rolling it out to production. For hardware qualification, refer to [Adding Support for New Hardware](../development/new_hardware_support.md).
+
+</Warning>
+
+For migration steps, refer to [Configuring BMC Drivers](../configuration/bmc-drivers.md).
 
 ## Workflow Summary
 
@@ -12,14 +22,16 @@ DHCP Request (BMC)
     → NICo Core (gRPC discover_dhcp)
       → Site Explorer probes Redfish endpoint
         → Authenticates, collects inventory
-          → Pairs DPUs to hosts via serial number matching
+          → Pairs DPUs to hosts by matching serial numbers
             → Provisioning:
-               1. Set DPU boot to HTTP IPv4 UEFI
-               2. Power cycle DPU via Redfish
-               3. DPU PXE boots nico.efi
-               4. BIOS config (SR-IOV, etc.)
-               5. Set host boot order (DPU first)
-               6. Power cycle host via Redfish
+               1. Install the DPU OS:
+                  - DPF-managed ingestion: DPF installs the OS
+                  - Direct Redfish BFB: NICo sends the BFB to the DPU BMC
+                  - iPXE: configure one-time UEFI HTTP boot and restart or power on the DPU to load carbide.efi
+               2. Start dpu-agent on the DPU
+               3. Apply host BIOS settings
+               4. Put the selected boot interface first
+               5. Restart the host when needed
             → Ongoing monitoring:
                - Firmware inventory (periodic)
                - Sensor collection (60s interval)
@@ -33,14 +45,14 @@ DHCP server (a Kea hook plugin) captures it and forwards the discovery
 information to NICo Core. Site Explorer scans conventional `Underlay` BMC
 interfaces and BMC-typed interfaces on the supported shared `HostInband`
 topology; ordinary host data interfaces on HostInband are not Redfish targets.
-See [Shared HostInband for a Host BMC and Host OS](../provisioning/ip-and-network-configuration.md#15-shared-hostinband-for-a-host-bmc-and-host-os).
+Refer to [Shared HostInband for a Host BMC and Host OS](../provisioning/ip-and-network-configuration.md#15-shared-hostinband-for-a-host-bmc-and-host-os).
 
 The Kea hook is implemented as a Rust library with C FFI bindings. When a DHCP packet arrives, the hook:
 
 1. Extracts the MAC address, vendor class string, relay address, circuit ID, and remote ID from the DHCP packet
-2. Builds a `Discovery` struct with these fields
-3. Sends a gRPC `discover_dhcp()` request to NICo Core with the MAC and vendor string
-4. Receives back a `Machine` response containing the network configuration (IP address, gateway, etc.) to return to the BMC
+1. Builds a `Discovery` struct with these fields
+1. Sends a gRPC `discover_dhcp()` request to NICo Core with the MAC and vendor string
+1. Receives back a `Machine` response containing the network configuration (IP address, gateway, etc.) to return to the BMC
 
 The vendor class string is parsed to identify the BMC type and capabilities. DHCP entries are tracked in the database by MAC address and associated with machine interfaces.
 
@@ -53,19 +65,15 @@ The vendor class string is parsed to identify the BMC type and capabilities. DHC
 
 ## 2. Redfish Endpoint Probing and Inventory
 
-Once NICo knows about a BMC IP from DHCP, the Site Explorer component continuously probes and inventories it via Redfish.
+Once NICo learns a BMC's IP address from DHCP, Site Explorer probes and inventories the BMC using Redfish.
 
 ### Probing
 
-Site Explorer first sends an anonymous (unauthenticated) GET to `/redfish/v1` (the Redfish service root) to detect the BMC vendor. The `RedfishVendor` enum identifies the vendor from the service root response, which determines vendor-specific behavior for subsequent operations.
+Site Explorer first sends an anonymous `GET` to the Redfish service root (`/redfish/v1`). The service root supplies initial vendor and product information. After exploration, driver selection can also use the manager, system, chassis, and firmware inventory.
 
 ### Authentication
 
-After vendor detection, Site Explorer creates an authenticated Redfish session using one of three methods:
-
-- **Anonymous** — Used for initial probing only
-- **Direct** — Username/password from the Expected Machines manifest (factory defaults)
-- **Key** — Credential key lookup by BMC MAC address (after credential rotation)
+Initial credential setup uses explicit credentials directly against the BMC. For established endpoints, Site Explorer can use stored credentials or delegate authentication to `nico-bmc-proxy`. Refer to [Prerequisites and Behavioral Differences](../configuration/bmc-drivers.md#prerequisites-and-behavioral-differences).
 
 ### Inventory Collection
 
@@ -90,13 +98,13 @@ selects a serial from that report. If no site rule yields a usable value, the
 audit accepts the primary-system serial, the SKU, or the tray serial selected by
 a built-in rule. If no built-in rule finds a tray serial, chassis serials are
 also eligible. Assembly collection follows the chassis patterns from all
-assembly rules. See [Select the host inventory serial number](../provisioning/ingesting-hosts.md#select-the-host-inventory-serial-number)
+assembly rules. Refer to [Select the host inventory serial number](../provisioning/ingesting-hosts.md#select-the-host-inventory-serial-number)
 for selectors, precedence, and rollout.
 
 **Key files:**
 
-- `crates/site-explorer/src/redfish.rs` — `RedfishClient`: `get_redfish_vendor()`, `create_redfish_client()`, inventory queries
-- `crates/site-explorer/src/bmc_endpoint_explorer.rs` — `BmcEndpointExplorer` orchestrates credential lookup and exploration
+- `crates/site-explorer/src/redfish.rs` — `RedfishClient::anonymous_service_root()` and `RedfishClient::nv_generate_exploration_report()` for automatic discovery, and `RedfishClient::probe_bmc_vendor()` for the standalone authenticated admin call
+- `crates/site-explorer/src/bmc_endpoint_explorer.rs` — `BmcEndpointExplorer` (`resolve_redfish_vendor()` for automatic discovery, plus credential lookup and exploration)
 - `crates/api-model/src/bmc_info.rs` — `BmcInfo` model (IP, port, MAC, firmware version)
 
 ## 3. DPU-Host Pairing
@@ -111,7 +119,7 @@ Site Explorer combines PCIe and chassis inventory with configured DPU serials. H
 For each explored DPU endpoint, extract its pairing serial number and create a map: `DPU serial → explored endpoint`.
 
 **Step 2 — Collect PCIe and chassis inventory:**
-Collect devices from `system.pcie_devices` and chassis inventory. A BlueField chassis with a usable serial supplies its own identity; otherwise its network adapters supply the device serials. Trim whitespace, omit missing or blank serials, and deduplicate devices across both sources. Prefer records with a BlueField part number; PCIe wins when both sources supply conflicting BlueField part numbers. See [OEM part numbers for host–DPU pairing](../provisioning/boot-interfaces-and-dpu-modes.md#oem-part-numbers-for-hostdpu-pairing) to configure which inventory records identify a BlueField.
+Collect devices from `system.pcie_devices` and chassis inventory. A BlueField chassis with a usable serial supplies its own identity; otherwise its network adapters supply the device serials. Trim whitespace, omit missing or blank serials, and deduplicate devices across both sources. Prefer records with a BlueField part number; PCIe wins when both sources supply conflicting BlueField part numbers. Refer to [OEM part numbers for host–DPU pairing](../provisioning/boot-interfaces-and-dpu-modes.md#oem-part-numbers-for-hostdpu-pairing) to configure which inventory records identify a BlueField.
 
 **Step 3 — Match inventory devices:**
 Look up each inventory serial in the DPU serial map. A matching explored DPU BMC identifies the device as a DPU even when the host supplies no BlueField part number. Keep the inventory part number when present and use the DPU BMC report when it is missing.
@@ -131,7 +139,7 @@ Before accepting a pairing, NICo validates:
 
 ### Ingestion
 
-Once all DPUs are matched and validated, the host enters an "ingestable" state and Site Explorer kickstarts the ingestion process via the ManagedHost state machine.
+Once the host meets the pairing and readiness requirements, Site Explorer starts ingestion through the ManagedHost state machine.
 
 **Key files:**
 
@@ -141,55 +149,49 @@ Once all DPUs are matched and validated, the host enters an "ingestable" state a
 
 ## 4. DPU Provisioning
 
-After pairing, the DPU must be provisioned with NICo software. This is orchestrated via Temporal workflows (in `nico-rest`) with Redfish power control (in `infra-controller`).
+After pairing, NICo provisions managed DPUs with the software they need to serve the host.
 
 ### Boot Configuration
 
-The DPU is configured to boot from HTTP IPv4 UEFI, which directs it to the NICo PXE server. The PXE server serves different artifacts based on architecture:
+For the iPXE installation path, NICo requests a one-time UEFI HTTP boot for the DPU. DPF-managed ingestion delegates installation to DPF. For other hosts, NICo uses direct Redfish BFB installation when the site configuration enables DPU Secure Boot and every DPU supports that path. For the iPXE path, the PXE server selects boot instructions based on machine type and architecture:
 
-- **ARM (BlueField DPUs)**: `nico.efi` with cloud-init user-data containing `machine_id` and `server_uri`
+- **ARM (BlueField DPUs)**: `carbide.efi` and `carbide.root` with `machine_id` and `server_uri` as kernel arguments
 - **x86 (Hosts)**: `scout.efi` with machine discovery parameters (`cli_cmd=auto-detect`)
 
-### Power Cycle
+### DPU Restart
 
-The DPU is power-cycled via Redfish to trigger the network boot:
+NICo restarts the DPU to trigger network boot. It requests `ForceRestart` for an `On` or `Paused` DPU and `On` for an `Off` DPU. A standard Redfish restart looks like this:
 
 ```http
 POST /redfish/v1/Systems/{system_id}/Actions/ComputerSystem.Reset
-Body: {"ResetType": "GracefulRestart"}
+Body: {"ResetType": "ForceRestart"}
 ```
 
 The power control operation supports multiple reset types: `On`, `ForceOff`, `GracefulShutdown`, `GracefulRestart`, `ForceRestart`, `ACPowercycle`, `PowerCycle`.
 
 ### Installation
 
-After PXE boot, the DPU:
+On the iPXE path, after UEFI HTTP boot, the DPU:
 
-1. Fetches `nico.efi` from the NICo PXE server over HTTP
-2. Receives cloud-init configuration with its `machine_id` and NICo API endpoint
-3. Installs and starts the DPU agent (`dpu-agent`), which connects back to NICo Core via gRPC
+1. Fetches `carbide.efi` and `carbide.root` from the NICo PXE server over HTTP
+1. Boots with `machine_id` and `server_uri` kernel arguments and its DPU cloud-init user-data URL
+1. Installs and starts the DPU agent (`dpu-agent`), which connects back to NICo Core over gRPC
 
 **Key files:**
 
-- `crates/api/src/ipxe.rs` — iPXE instruction generation per architecture
+- `crates/api-core/src/ipxe.rs` — iPXE instruction generation by machine type and architecture
 - `pxe/ipxe/local/embed.ipxe` — iPXE boot script template
-- `nico-rest/workflow/pkg/workflow/instance/reboot.go` — `RebootInstance` Temporal workflow
-- `nico-rest/site-workflow/pkg/grpc/client/instance_powercycle.go` — Power cycle gRPC call to site agent
+- `crates/machine-controller/src/platform_config.rs` — DPU platform settings and one-time HTTP boot
 
 ## 5. Host Configuration and Boot
 
-With the DPU provisioned, NICo configures the host BIOS and boot order via Redfish.
+NICo configures the host BIOS and boot order through the selected backend.
 
 ### BIOS Attribute Setting
 
-NICo sets BIOS attributes required for bare-metal infrastructure operation. This includes SR-IOV enablement and other platform-specific settings. BIOS operations use the libredfish `Redfish` trait:
+NICo applies platform-specific settings such as SR-IOV enablement. For host platform setup, the machine controller uses the selected `bios` driver with `bmc_backend = "drivers"` or the `libredfish` client with `bmc_backend = "libredfish"`. The driver path also checks Secure Boot and requests disablement if the host reports it enabled.
 
-- `bios()` — Read current BIOS attributes
-- `set_bios()` — Set BIOS attribute values
-- `machine_setup()` — Apply infrastructure-specific BIOS configuration
-- `is_bios_setup()` / `machine_setup_status()` — Check configuration state
-
-These translate to Redfish calls:
+The writable settings URI can differ across firmware versions. For example, a BMC can advertise `/Bios/SD` instead of `/Bios/Settings`. Typical calls include:
 
 ```http
 GET  /redfish/v1/Systems/{id}/Bios           — Read attributes
@@ -198,33 +200,22 @@ PATCH /redfish/v1/Systems/{id}/Bios/Settings — Write attributes (pending next 
 
 ### Boot Order Configuration
 
-The host boot order is set so the DPU's network interface is the primary boot device:
-
-```rust
-set_boot_order_dpu_first(bmc_ip, credentials, boot_interface_mac)
-```
-
-This configures the UEFI boot order to prioritize the DPU's PF MAC address, ensuring the host boots through the DPU's network path.
+NICo puts the selected interface's HTTP boot option first in the persistent UEFI boot order. A managed-DPU host normally boots from its primary DPU but can instead use a declared integrated HostInband NIC. A zero-DPU host uses its selected host NIC. Refer to [Boot Interfaces and DPU Policies](../provisioning/boot-interfaces-and-dpu-modes.md).
 
 ### Host Reboot
 
-After BIOS and boot order changes, the host is power-cycled via Redfish to apply the configuration:
+After submitting the boot-order change, the controller waits for any vendor job to reach `AwaitingReset`. If the job completes before a restart is needed, or the boot order already matches, the controller proceeds directly to verification. If a vendor job fails or is missing when the controller expects it, the controller enters recovery. For a change that requires a restart, the controller restarts the host, waits for any pending vendor job to complete, and verifies the boot order.
 
-```http
-POST /redfish/v1/Systems/{system_id}/Actions/ComputerSystem.Reset
-Body: {"ResetType": "GracefulRestart"}
-```
-
-Power cycles are rate-limited to avoid excessive reboots (checked via `time_since_redfish_powercycle` against `config.reset_rate_limit`).
+NICo requests `ForceRestart` for a running host and `On` for an off host. On systems where a Redfish restart cuts DPU power, the `redfish_restart_cuts_dpu_power` quirk directs the standard power driver to restart the host over IPMI.
 
 **Key files:**
 
-- `crates/site-explorer/src/redfish.rs` — `set_boot_order_dpu_first()`, `redfish_powercycle()`
-- `crates/site-explorer/src/bmc_endpoint_explorer.rs` — Orchestrates boot order with credential lookup
+- `crates/machine-controller/src/platform_config.rs` — Host platform configuration and boot-order checks
+- `crates/bmc-drivers/src/power/standard.rs` — Standard power control and IPMI restart selection
 
 ## 6. Ongoing Monitoring
 
-Once hosts are provisioned, the `nico-hw-health` service continuously monitors **both host BMCs and DPU BMCs** via Redfish. The endpoint discovery calls `find_machine_ids` with `include_dpus: true`, so every BMC known to NICo (host and DPU) gets its own set of collectors:
+The `nico-hw-health` service monitors both host and DPU BMCs over Redfish. Endpoint discovery calls `find_machine_ids` with `include_dpus: true`. Each monitored BMC has its own collectors:
 
 - **Health monitor** — sensor collection and health alert reporting
 - **Firmware collector** — firmware inventory polling
@@ -334,24 +325,17 @@ Sensor measurements are exported as Prometheus metrics on `/telemetry` on port 9
 
 **Key files:**
 
-- `crates/health/src/firmware_collector.rs` — `FirmwareCollector` using nv-redfish
-- `crates/health/src/discovery.rs` — Creates and manages collectors per endpoint
+- `crates/health/src/collectors/firmware.rs` — `FirmwareCollector` using `nv-redfish`
+- `crates/health/src/discovery/spawn.rs` — Starts collectors per endpoint
 - `crates/health/src/config.rs` — Polling intervals and concurrency configuration
 
 ## Redfish Libraries
 
-NICo uses **libredfish** and **nv-redfish** for Redfish access. See the
-[workspace manifest](https://github.com/dsx-ai-factory/infra-controller/blob/main/Cargo.toml)
-for dependency versions.
+NICo uses the [BMC Driver Platform](redfish/bmc_driver_platform.md) for all new hardware support. Its drivers use [nv-redfish](https://github.com/dsx-ai-factory/nv-redfish) for Redfish access. Site Explorer and hardware health collectors also use `nv-redfish` for inventory.
 
-| Library | Language | Used For | Location in Code |
-|---|---|---|---|
-| [libredfish](https://github.com/NVIDIA/libredfish) | Rust | Site Explorer: vendor detection, boot config, power control, BIOS, account management | `crates/site-explorer/`, via `crates/redfish/` |
-| [nv-redfish](https://github.com/NVIDIA/nv-redfish) | Rust | Site Explorer exploration and hardware health inventory collection | `crates/site-explorer/`, `crates/redfish/`, `crates/health/src/` |
+The deprecated [libredfish](https://github.com/dsx-ai-factory/libredfish) backend remains the supported default for backward compatibility during migration. Some calls still use `libredfish` even when `bmc_backend = "drivers"`. For rollout instructions, refer to [Configuring BMC Drivers](../configuration/bmc-drivers.md).
 
-**libredfish** provides a `Redfish` trait with vendor-specific implementations (Dell, HPE, Lenovo, Supermicro, NVIDIA DPU/GB200/GH200/Viking). It handles the full breadth of BMC operations.
-
-**nv-redfish** uses a code-generation approach: CSDL (Redfish schema XML) is compiled into strongly-typed Rust at build time. It is feature-gated so only needed Redfish services are compiled in. Currently enabled features in NICo: `std-redfish`, `update-service`, `resource-status`.
+If a firmware update changes the Redfish behavior a deployment needs, check the dependencies in the deployed NICo tag. Refer to [Getting Redfish Library Fixes into NICo](../development/new_hardware_support.md#getting-redfish-library-fixes-into-nico) for version checks, backports, and site-owned builds.
 
 During a [normal filtered sweep with a saved service root](#sensor-collection),
 `nv-telemetry-redfish` validates selected chassis sensor payloads read through
@@ -360,4 +344,4 @@ the existing hw-health BMC client.
 ## Redfish Endpoints Reference
 
 For the complete list of Redfish endpoints and their required response fields,
-see [Redfish Endpoints Reference](redfish/endpoints_reference.md).
+refer to [Redfish Endpoints Reference](redfish/endpoints_reference.md).

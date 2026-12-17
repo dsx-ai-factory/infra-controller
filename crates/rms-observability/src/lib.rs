@@ -227,7 +227,8 @@ impl RpcObservation for NicoRmsObservation {
 impl Drop for NicoRmsObservation {
     fn drop(&mut self) {
         if !self.completed {
-            let _ = self.finish("", None, tonic::Code::Cancelled, SystemTime::now());
+            self.finish("", None, tonic::Code::Cancelled, SystemTime::now())
+                .ok();
         }
     }
 }

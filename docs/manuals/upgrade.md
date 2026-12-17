@@ -37,7 +37,7 @@ After any required manual Flow overwrite, every installation phase is safe to re
 ### What changes during an upgrade
 
 - All Helm release images are updated to the new tags set in `NICO_CORE_IMAGE_TAG`, `NICO_REST_IMAGE_TAG`, and so on.
-- CRD schemas are updated to their new versions through server-side apply.
+- CRD schemas are updated to their new versions through server-side apply. To check the Kamaji CRDs of an upgraded site, refer to [Kamaji CRDs After an Upgrade](#kamaji-crds-after-an-upgrade).
 - ConfigMaps and Secrets produced by Helm are updated to reflect new chart values.
 - The NICo Core and REST database schemas are migrated forward by their respective pre-upgrade Jobs.
 - The DPF operator chart is reinstalled from the `helm-prereqs/doca-platform` commit the new `setup.sh` pins, with the operator image tag from `NICO_DPF_IMAGE_TAG` (default: the version in `helm-prereqs/dpf-versions.toml`). The DPUServices (`dts`, `doca_hbn`, and NICo's `dpu_agent`, `dhcp_server`, `fmds`, `otel`) are versioned independently by `[dpf.services.*]` in the NICo site config ([dpf.md §3.5](dpf.md#35-enable-dpf-in-the-nico-site-config)); the pin does not change them.
@@ -445,6 +445,36 @@ The preflight check of the installed version reports a warning in three cases: p
 In phase 5b, `setup.sh` polls `DPFOperatorConfig` for a nonempty `status.version` that matches `status.targetVersion`. If the reported version and the operator image tag both start with a release, setup also checks that the reported version meets the image tag's release floor. An existing matching pair can satisfy these checks if it already meets the floor. Setup uses a 10-minute polling deadline. If the wait times out, setup prints both versions and stops before deploying Core. It also prints any conditions that are not `True`, such as `PreUpgradeValidationReady`, except in the prerelease case below. Resolve the reported condition and rerun `setup.sh`. This recovery does not require `clean.sh`.
 
 A reported prerelease of the release in the image tag, such as `v30.0.0-rc.4` for the tag `v30.0.0`, meets the floor only if the tag carries the same prerelease. If the wait times out on such a version and the operator has recorded no other target, setup prints the remedy instead of the conditions. Use an operator image built with a plain release `TAG`, pushed under an image tag that the cluster has not run, and set `NICO_DPF_IMAGE_TAG` to that tag. Refer to [DPF images and registries](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#dpf-images-and-registries).
+
+### Kamaji CRDs After an Upgrade
+
+Helm installs the `crds/` directory of a chart on first install only. In phase 5b, the `kamaji` and `maintenance-operator` releases therefore have a helmfile `presync` hook. The hook pulls the chart and applies its `crds/` directory with server-side apply before the release syncs.
+
+In v2.4.0 and v2.4.1, the hook does not run. A site that moved from Kamaji chart 1.2.0 to chart 1.4.0 with one of those releases has the CRDs of chart 1.2.0. The DPF Kamaji cluster manager reports `.spec.writePermissions: field not declared in schema`.
+
+[PR #10112](https://github.com/dsx-ai-factory/infra-controller/pull/10112) made the hook run. That hook passed the output of `helm show crds` to `kubectl`. When that output has no `---` line between the CRDs, `kubectl` applies only `tenantcontrolplanes.kamaji.clastix.io`. On such a site, the Kamaji controller logs `cannot reconcile since DataStore is not ready`, and the DPU cluster `TenantControlPlane` stays at its earlier Kubernetes version.
+
+Kamaji chart 1.4.0 ships three CRDs. In both cases, the site is missing the `kubeconfiggenerators.kamaji.clastix.io` CRD. To check for it, run the following command:
+
+```bash
+kubectl get crd kubeconfiggenerators.kamaji.clastix.io
+```
+
+`helm list -n dpf-operator-system` shows the chart of the `kamaji` release. If that chart is `kamaji-1.4.0` and the command above reports `NotFound`, the site does not have all three CRDs. To apply them, pull and unpack the chart, and apply its `crds/` directory. Use the chart and version of the `kamaji` release in `helm-prereqs/helmfile.yaml`:
+
+```bash
+crd_dir="$(mktemp -d)"
+helm pull oci://ghcr.io/nvidia/charts/kamaji --version 1.4.0 --untar --destination "${crd_dir}" &&
+  kubectl apply --server-side --field-manager=helmfile --force-conflicts -f "${crd_dir}/kamaji/crds" &&
+  kubectl wait --for=condition=Established --timeout=60s -f "${crd_dir}/kamaji/crds" &&
+  kubectl diff --server-side --field-manager=helmfile --force-conflicts -f "${crd_dir}/kamaji/crds" &&
+  echo "Kamaji CRDs match the chart"
+rm -rf "${crd_dir}"
+```
+
+Each command runs only when the one before it succeeded. `kubectl diff` compares all three CRDs on the cluster with the chart and prints nothing when they match. The repair is complete only when the output ends with `Kamaji CRDs match the chart`. If that line is missing, correct the reported error and run the block again.
+
+Do not pipe the output of `helm show crds` to `kubectl`. `kubectl` can read that output as one document and apply only the last CRD.
 
 ### Upgrades That Introduce Automatic Site IP Block Reconciliation
 

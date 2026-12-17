@@ -27,30 +27,22 @@ use super::{
     CredentialFile, GrpcResourcePoolConfigError, GrpcResourcePoolError, ResourcePoolTlsConfig,
     validate_endpoint,
 };
+use crate::provider::{CALL_TIMEOUT, MAX_IN_FLIGHT, MAX_MESSAGE_BYTES};
 
 // One provider attempt must leave time inside the REST activity's 40-second
 // budget (`rest-api/common/pkg/util/workflow.go`) for Core to save its result
 // and return. These bounds do not expire a reservation; a slower provider can
 // still finish and be queried with Recover.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
-// Match tonic's normal receive limit in both directions. Definitions stay
-// compact; neither credential files nor a provider reply can grow without bound.
-pub(crate) const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+// Credential files have a separate limit from encoded requests and responses.
 const MAX_PEM_BYTES: u64 = 256 * 1024;
-
-// Share 32 slots across clones to bound memory and provider concurrency. Excess
-// calls return Busy immediately; each admitted call keeps its slot through the
-// complete response. Credential refresh is serialized, and waiting for its lock
-// consumes the same call budget as connecting and receiving the response.
-const MAX_IN_FLIGHT: usize = 32;
 
 type Client = ResourcePoolClient<TraceInjectService<Channel>>;
 
 /// `Transport` shares one connection and its credential snapshot across clones.
 #[derive(Clone)]
-pub(super) struct Transport {
+pub(crate) struct Transport {
     inner: Arc<Connection>,
     connect_timeout: Duration,
     call_timeout: Duration,
@@ -85,7 +77,7 @@ struct Credentials {
 }
 
 impl Transport {
-    pub(super) fn new(
+    pub(crate) fn new(
         endpoint: Url,
         tls: Option<ResourcePoolTlsConfig>,
     ) -> Result<Self, GrpcResourcePoolError> {
@@ -105,7 +97,7 @@ impl Transport {
     }
 
     #[tracing::instrument(skip_all, fields(resource_pool_operation = operation))]
-    pub(super) async fn call<T, R, F, Fut>(
+    pub(crate) async fn call<T, R, F, Fut>(
         &self,
         operation: &'static str,
         request: T,
@@ -261,7 +253,7 @@ impl Transport {
     }
 
     #[cfg(test)]
-    pub(super) fn with_timeouts(mut self, connect: Duration, call: Duration) -> Self {
+    pub(crate) fn with_timeouts(mut self, connect: Duration, call: Duration) -> Self {
         self.connect_timeout = connect;
         self.call_timeout = call;
         self

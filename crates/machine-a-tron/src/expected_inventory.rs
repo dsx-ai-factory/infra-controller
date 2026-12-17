@@ -67,7 +67,9 @@ enum Disposition {
 fn classify(error: &ClientApiError) -> Disposition {
     match error {
         ClientApiError::ConnectFailed(_) => Disposition::Retry,
-        ClientApiError::ConfigError(_) => Disposition::Fail,
+        ClientApiError::ConfigError(_)
+        | ClientApiError::Tpm(_)
+        | ClientApiError::AttestationDenied(_) => Disposition::Fail,
         ClientApiError::InvocationError(status) => match status.code() {
             Code::AlreadyExists => Disposition::AlreadyPresent,
             Code::ResourceExhausted => match admission_retry_delay(status) {

@@ -157,3 +157,15 @@ fn compute_anchors_slots_in_physical_order() {
             .contains("no compute position")
     );
 }
+
+#[test]
+fn rack_and_domain_initiators_select_rack_firmware() {
+    let domain_id = NvLinkDomainId::new("rg-1");
+    scenarios!(
+        run = |initiator: String| -> Result<bool, ()> { Ok(is_rack_firmware_initiator(&initiator)) };
+        "rack maintenance" { "rack-r1".to_string() => Yields(true) }
+        "domain maintenance" { nvlink_domain_maintenance_initiator(&domain_id) => Yields(true) }
+        "operator request" { "admin-cli".to_string() => Yields(false) }
+        "prefix must lead" { "x-nvlink-domain-1".to_string() => Yields(false) }
+    );
+}

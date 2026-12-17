@@ -29,15 +29,15 @@ use carbide_uuid::switch::SwitchId;
 use chrono::Utc;
 use component_manager::component_manager::{
     ComponentManager, RackMaintenanceEligibility, RackMaintenanceRequestOutcome,
-    request_rack_maintenance_via_state_controller,
+    nvlink_domain_for_rack, request_rack_maintenance_via_state_controller,
 };
-use db::ObjectColumnFilter;
 use db::db_read::PgPoolReader;
 use db::work_lock_manager::WorkLockManagerHandle;
 use model::machine::LoadSnapshotOptions;
 use model::machine::machine_search_config::MachineSearchConfig;
 use model::nmxc::NvlinkNmxcEndpoint;
-use model::rack::{MaintenanceActivity, MaintenanceScope, RackState};
+use model::nvlink_domain::NvLinkDomainState;
+use model::rack::{MaintenanceActivity, MaintenanceScope};
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::Meter;
 use rustls::client::WebPkiServerVerifier;
@@ -1253,7 +1253,7 @@ impl SwitchCertificateMonitor {
                     switch_id = %switch_id_label,
                     rack_id = %rack_id,
                     endpoint = %target.endpoint_url,
-                    "Deferring NMX-C certificate rotation because different rack maintenance is pending"
+                    "Deferring NMX-C certificate rotation because different NVLink Domain maintenance is pending"
                 );
                 Ok(SwitchCertApplyStatus::Skipped)
             }
@@ -1263,7 +1263,7 @@ impl SwitchCertificateMonitor {
                     rack_id = %rack_id,
                     endpoint = %target.endpoint_url,
                     ?state,
-                    "Deferring NMX-C certificate rotation until the rack is ready"
+                    "Deferring NMX-C certificate rotation until the rack's NVLink Domain is ready"
                 );
                 Ok(SwitchCertApplyStatus::Skipped)
             }
@@ -1272,19 +1272,24 @@ impl SwitchCertificateMonitor {
 
     /// Mirrors the conditions under which
     /// `request_rack_maintenance_via_state_controller` with
-    /// `RequireReady` would schedule new maintenance, without writing anything.
+    /// `RequireReady` would schedule new maintenance on the rack's NVLink
+    /// Domain, without writing anything.
     async fn rack_would_accept_maintenance(&self, rack_id: &RackId) -> Result<bool, String> {
-        let rack = db::rack::find_by(
-            &self.db_pool,
-            ObjectColumnFilter::One(db::rack::IdColumn, rack_id),
-        )
-        .await
-        .map_err(|error| format!("failed to load rack {rack_id}: {error}"))?
-        .into_iter()
-        .next()
-        .ok_or_else(|| format!("rack {rack_id} not found"))?;
-        Ok(rack.config.maintenance_requested.is_none()
-            && rack.controller_state.value == RackState::Ready)
+        let mut conn = self
+            .db_pool
+            .acquire()
+            .await
+            .map_err(|error| format!("failed to acquire a database connection: {error}"))?;
+        let domain_id = nvlink_domain_for_rack(&mut conn, rack_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let domain = db::nvlink_domain::lifecycle::find_snapshot(&mut *conn, &domain_id)
+            .await
+            .map_err(|error| format!("failed to load NVLink Domain {domain_id}: {error}"))?
+            .ok_or_else(|| format!("NVLink Domain {domain_id} not found"))?;
+        Ok(domain.deleted.is_none()
+            && domain.config.maintenance_requested.is_none()
+            && domain.controller_state.value == NvLinkDomainState::Ready)
     }
 
     async fn probe_endpoint_certificate(

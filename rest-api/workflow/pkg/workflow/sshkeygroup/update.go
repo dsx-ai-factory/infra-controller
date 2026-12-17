@@ -42,10 +42,11 @@ func UpdateSSHKeyGroupInventory(ctx workflow.Context, siteID string, sshKeyGroup
 	// termination path, which cleans up the orphaned Site workflow, would never
 	// run. This has to stay above that inner wait.
 	//
-	// It buys headroom rather than correctness. The wait is per object and the
-	// page holds up to 25, so a Site slow to apply keysets can still exhaust
-	// this. Making the sync asynchronous, as Tenant and VPC already do, is what
-	// would actually bound it.
+	// It buys headroom rather than correctness. The wait is per object. This
+	// was sized for a page of up to 25, and INVENTORY_CLOUD_PAGE_SIZE on the
+	// Site Agent can raise a page to 100, so a Site slow to apply keysets can
+	// still exhaust this. Making the sync asynchronous, as Tenant and VPC
+	// already do, is what would actually bound it.
 	retrypolicy := &temporal.RetryPolicy{
 		InitialInterval:    cwi.ActivityInitialInterval,
 		BackoffCoefficient: cwi.ActivityBackoffCoefficient,

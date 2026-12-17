@@ -215,6 +215,33 @@ async fn settled(router: &Router, host: HostMachineId, uri: &str) -> Response {
     .expect("artifact publication completed")
 }
 
+/// Fetch the active target image as its authenticated host, starting with an empty cache.
+///
+/// # Arguments
+/// * `pool` - Database holding the operation admitted by the real update manager.
+/// * `host` - Scout identity authorized to fetch its saved target.
+/// * `operation` - Operation containing the requested image digest and operation ID.
+pub(super) async fn fetch_admitted_image(
+    pool: &PgPool,
+    host: HostMachineId,
+    operation: &NicFirmwareOperation,
+) -> StatusCode {
+    let cache = cache(64);
+    let app = router(pool.clone(), cache.cache.clone(), cache.cancel.clone());
+    let digest = &operation
+        .current_target()
+        .unwrap()
+        .resolution
+        .entry
+        .image
+        .sha256;
+    let status = settled(&app, host, &uri(operation, digest, "image"))
+        .await
+        .status();
+    cache.finish().await;
+    status
+}
+
 async fn ready(router: &Router, host: HostMachineId, uri: &str) -> Response {
     let response = settled(router, host, uri).await;
     assert_eq!(response.status(), StatusCode::OK);

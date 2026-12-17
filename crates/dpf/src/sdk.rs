@@ -4563,36 +4563,98 @@ fn observed_generation_is_current(observed: Option<i64>, generation: Option<i64>
 }
 
 impl<R: DpuNodeMaintenanceRepository, L> DpfSdk<R, L> {
-    /// Release the hold on a DPU node maintenance.
-    /// If the DpuNodeMaintenance CR doesn't exist, this is a no-op
-    /// (the hold is effectively already released).
-    pub async fn release_maintenance_hold(&self, node_name: &str) -> Result<(), DpfError> {
-        let maintenance_name = format!("{}-hold", node_name);
-        let patch = json!({
-            "metadata": {
-                "annotations": {
-                    HOLD_ANNOTATION: "false"
-                }
-            }
-        });
-        match DpuNodeMaintenanceRepository::patch(
-            &*self.repo,
-            &maintenance_name,
-            &self.namespace,
-            patch,
+    /// Read the maintenance object for a DPUNode CR name. A missing object
+    /// or literal `false` annotation is already released. DPF sets an absent
+    /// annotation to `true` during reconciliation, so that object needs a release.
+    /// Its UID and resource version must be present to authorize a patch.
+    ///
+    /// # Arguments
+    /// * `node_name` - DPUNode CR name in the SDK namespace.
+    pub async fn observe_maintenance_hold(
+        &self,
+        node_name: &str,
+    ) -> Result<Option<DpfResourcePreconditions>, DpfError> {
+        let name = format!("{node_name}-hold");
+        let Some(hold) = bounded_management_request(
+            "observe DPUNodeMaintenance hold",
+            DpuNodeMaintenanceRepository::get(&*self.repo, &name, &self.namespace),
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        if hold
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|annotations| annotations.get(HOLD_ANNOTATION))
+            .is_some_and(|value| value == "false")
+        {
+            return Ok(None);
+        }
+        let observed = DpfResourcePreconditions {
+            uid: hold.metadata.uid.unwrap_or_default(),
+            resource_version: hold.metadata.resource_version.unwrap_or_default(),
+        };
+        Self::validate_hold_revision(node_name, &observed)?;
+        Ok(Some(observed))
+    }
+
+    /// Release only the maintenance object and revision observed for this
+    /// DPUNode CR name. Deletion settles the observed hold. A conflicting
+    /// write is returned to the caller for a fresh admission decision.
+    ///
+    /// # Arguments
+    /// * `node_name` - DPUNode CR name used when observing the hold.
+    /// * `observed` - UID and resource version returned by that observation.
+    pub async fn release_observed_maintenance_hold(
+        &self,
+        node_name: &str,
+        observed: &DpfResourcePreconditions,
+    ) -> Result<(), DpfError> {
+        Self::validate_hold_revision(node_name, observed)?;
+        let name = format!("{node_name}-hold");
+        let patch = json!({"metadata": {
+            "uid": observed.uid,
+            "resourceVersion": observed.resource_version,
+            "annotations": {HOLD_ANNOTATION: "false"},
+        }});
+        match bounded_management_request(
+            "release observed DPUNodeMaintenance hold",
+            DpuNodeMaintenanceRepository::patch(&*self.repo, &name, &self.namespace, patch),
         )
         .await
         {
-            Ok(()) => Ok(()),
-            Err(DpfError::KubeError(kube::Error::Api(ref err))) if err.code == 404 => {
-                tracing::debug!(
-                    maintenance = %maintenance_name,
-                    "DpuNodeMaintenance not found, hold already released"
-                );
+            Err(error) if error.is_not_found() => {
+                tracing::debug!(maintenance = %name, "DpuNodeMaintenance not found, hold already released");
                 Ok(())
             }
-            Err(e) => Err(e),
+            result => result,
         }
+    }
+
+    /// A missing UID or resource version cannot fence a write against a
+    /// replacement or rearmed hold with the same name.
+    fn validate_hold_revision(
+        node_name: &str,
+        observed: &DpfResourcePreconditions,
+    ) -> Result<(), DpfError> {
+        if observed.uid.is_empty() || observed.resource_version.is_empty() {
+            return Err(DpfError::InvalidState(format!(
+                "DPUNodeMaintenance {node_name}-hold requires metadata.uid and metadata.resourceVersion"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Release the maintenance hold observed on this DPUNode. A missing or
+    /// open hold is already settled. Concurrent changes require another attempt.
+    pub async fn release_maintenance_hold(&self, node_name: &str) -> Result<(), DpfError> {
+        let Some(observed) = self.observe_maintenance_hold(node_name).await? else {
+            return Ok(());
+        };
+        self.release_observed_maintenance_hold(node_name, &observed)
+            .await
     }
 }
 

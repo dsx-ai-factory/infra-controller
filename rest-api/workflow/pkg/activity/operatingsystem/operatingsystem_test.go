@@ -52,6 +52,25 @@ func (imageInventoryReadHook) AfterQuery(ctx context.Context, event *bun.QueryEv
 	}
 }
 
+// imageHistoryFailureHook observes the injected failures even though their
+// transactions roll back and leave no persisted history to inspect.
+type imageHistoryFailureHook struct{}
+
+func (imageHistoryFailureHook) BeforeQuery(ctx context.Context, _ *bun.QueryEvent) context.Context {
+	return ctx
+}
+
+func (imageHistoryFailureHook) AfterQuery(ctx context.Context, event *bun.QueryEvent) {
+	failures, ok := ctx.Value(imageHistoryFailureHook{}).(map[string]int)
+	if !ok || event.Err == nil || event.Model == nil {
+		return
+	}
+	detail, ok := event.Model.Value().(*cdbm.StatusDetail)
+	if ok && strings.Contains(event.Err.Error(), "injected inventory history failure") {
+		failures[detail.EntityID]++
+	}
+}
+
 func TestManageOsImage_UpdateOsImagesInDB(t *testing.T) {
 	dbSession := util.TestInitDB(t)
 	defer dbSession.Close()
@@ -124,10 +143,6 @@ func TestManageOsImage_UpdateOsImagesInDB(t *testing.T) {
 	// Build OsImage9
 	os9 := util.TestBuildImageOperatingSystem(t, dbSession, &ip.ID, &tn.ID, "test-OsImage-9", tnOrg, nil, cdbm.OperatingSystemStatusDeleting)
 	assert.NotNil(t, os9)
-
-	// Build OperatingSystemSiteAssociation9
-	ossa9 := util.TestBuildImageOperatingSystemSiteAssociation(t, dbSession, os9.ID, st1.ID, cdbm.OperatingSystemSiteAssociationStatusDeleting, "123123112d24782as33425", true)
-	assert.NotNil(t, ossa9)
 
 	// Build OsImage7
 	os7 := util.TestBuildImageOperatingSystem(t, dbSession, &ip.ID, &tn.ID, "test-OsImage-7", tnOrg, nil, cdbm.OperatingSystemStatusSyncing)
@@ -254,6 +269,46 @@ func TestManageOsImage_UpdateOsImagesInDB(t *testing.T) {
 	observedAssociation := util.TestBuildImageOperatingSystemSiteAssociation(t, dbSession, observedOS.ID, raceSite.ID, cdbm.OperatingSystemSiteAssociationStatusSyncing, "v1", false)
 	previouslyMissing := util.TestBuildImageOperatingSystem(t, dbSession, nil, &tn.ID, "present-failed-image", tnOrg, nil, cdbm.OperatingSystemStatusError)
 	missingAssociation := util.TestBuildImageOperatingSystemSiteAssociation(t, dbSession, previouslyMissing.ID, raceSite.ID, cdbm.OperatingSystemSiteAssociationStatusError, "v1", true)
+	failureSite := util.TestBuildSite(t, dbSession, ip, "inventory-write-failure", cdbm.SiteStatusRegistered, nil, ipu)
+	failedReportedOS := util.TestBuildImageOperatingSystem(t, dbSession, nil, &tn.ID, "failed-ready-write", tnOrg, nil, cdbm.OperatingSystemStatusSyncing)
+	failedReportedAssociation := util.TestBuildImageOperatingSystemSiteAssociation(t, dbSession, failedReportedOS.ID, failureSite.ID, cdbm.OperatingSystemSiteAssociationStatusSyncing, "v1", false)
+	failedMissingOS := util.TestBuildImageOperatingSystem(t, dbSession, nil, &tn.ID, "failed-missing-write", tnOrg, nil, cdbm.OperatingSystemStatusSyncing)
+	failedMissingAssociation := util.TestBuildImageOperatingSystemSiteAssociation(t, dbSession, failedMissingOS.ID, failureSite.ID, cdbm.OperatingSystemSiteAssociationStatusSyncing, "v1", false)
+	statusSite := util.TestBuildSite(t, dbSession, ip, "changed-parent-status", cdbm.SiteStatusRegistered, nil, ipu)
+	changedParent := util.TestBuildImageOperatingSystem(t, dbSession, nil, &tn.ID, "changed-parent-status", tnOrg, nil, cdbm.OperatingSystemStatusDeleting)
+	changedParentAssociation := util.TestBuildImageOperatingSystemSiteAssociation(t, dbSession, changedParent.ID, statusSite.ID, cdbm.OperatingSystemSiteAssociationStatusError, "v1", true)
+	flagSite := util.TestBuildSite(t, dbSession, ip, "reported-deleting-image", cdbm.SiteStatusRegistered, nil, ipu)
+	flagOS := util.TestBuildImageOperatingSystem(t, dbSession, nil, &tn.ID, "reported-deleting-image", tnOrg, nil, cdbm.OperatingSystemStatusDeleting)
+	flagAssociation := util.TestBuildImageOperatingSystemSiteAssociation(t, dbSession, flagOS.ID, flagSite.ID, cdbm.OperatingSystemSiteAssociationStatusDeleting, "v1", true)
+	typeSite := util.TestBuildSite(t, dbSession, ip, "image-and-ipxe", cdbm.SiteStatusRegistered, nil, ipu)
+	// An image OS whose association will legitimately be flagged missing.
+	imgOS := util.TestBuildImageOperatingSystem(t, dbSession, &ip.ID, &tn.ID, "test-image-os", tnOrg, nil, cdbm.OperatingSystemStatusReady)
+	imgOssa := util.TestBuildImageOperatingSystemSiteAssociation(t, dbSession, imgOS.ID, typeSite.ID, cdbm.OperatingSystemSiteAssociationStatusSynced, "img-v1", false)
+
+	// An iPXE OS owned by the OperatingSystem reconcile; it must be ignored here.
+	ipxeOS := &cdbm.OperatingSystem{
+		ID:                       uuid.New(),
+		Name:                     "test-ipxe-os",
+		Org:                      ipOrg,
+		InfrastructureProviderID: &ip.ID,
+		Type:                     cdbm.OperatingSystemTypeIPXE,
+		IpxeScript:               cutil.GetPtr("#!ipxe\nboot"),
+		Status:                   cdbm.OperatingSystemStatusReady,
+		CreatedBy:                uuid.New(),
+	}
+	_, err := dbSession.DB.NewInsert().Model(ipxeOS).Exec(context.Background())
+	require.NoError(t, err)
+	ipxeOssa := util.TestBuildImageOperatingSystemSiteAssociation(t, dbSession, ipxeOS.ID, typeSite.ID, cdbm.OperatingSystemSiteAssociationStatusSynced, "ipxe-v1", false)
+
+	// Backdate both associations past the inventory-receipt grace window so the
+	// missing-on-Site path is reachable.
+	past := time.Now().Add(-time.Duration(cutil.DefaultInventoryReceiptInterval * 2))
+	_, err = dbSession.DB.Exec("UPDATE operating_system_site_association SET created = ? WHERE id IN (?, ?)", past, imgOssa.ID.String(), ipxeOssa.ID.String())
+	require.NoError(t, err)
+
+	historyFailures := map[string]int{}
+	const historyFailureCleanup = `DROP TRIGGER IF EXISTS test_fail_image_history ON status_detail;
+DROP FUNCTION IF EXISTS test_fail_image_history()`
 	readyInventory := func(id uuid.UUID) *corev1.OsImageInventory {
 		return &corev1.OsImageInventory{
 			InventoryStatus: corev1.InventoryStatus_INVENTORY_STATUS_SUCCESS,
@@ -265,6 +320,7 @@ func TestManageOsImage_UpdateOsImagesInDB(t *testing.T) {
 		}
 	}
 	dbSession.DB.AddQueryHook(imageInventoryReadHook{})
+	dbSession.DB.AddQueryHook(imageHistoryFailureHook{})
 
 	tests := []struct {
 		name             string
@@ -328,6 +384,11 @@ func TestManageOsImage_UpdateOsImagesInDB(t *testing.T) {
 		},
 		{
 			name: "test OS Image inventory return nil successfully delete os image",
+			before: func(t *testing.T) {
+				association := util.TestBuildImageOperatingSystemSiteAssociation(t, dbSession, os9.ID, st1.ID, cdbm.OperatingSystemSiteAssociationStatusDeleting, "empty-inventory", true)
+				_, err := cdbm.NewOperatingSystemSiteAssociationDAO(dbSession).GetByID(t.Context(), nil, association.ID, nil)
+				require.NoError(t, err)
+			},
 			fields: fields{
 				dbSession:      dbSession,
 				siteClientPool: tSiteClientPool,
@@ -405,10 +466,14 @@ func TestManageOsImage_UpdateOsImagesInDB(t *testing.T) {
 					Attributes: &corev1.OsImageAttributes{Id: &corev1.UUID{Value: previouslyMissing.ID.String()}},
 					Status:     corev1.OsImageStatus_ImageFailed,
 				})
-				_, err := manager.UpdateOsImagesInDB(t.Context(), raceSite.ID, inventory)
+				updatedIDs, err := manager.UpdateOsImagesInDB(t.Context(), raceSite.ID, inventory)
 				require.NoError(t, err)
+				assert.Contains(t, updatedIDs, observedOS.ID)
+				assert.Contains(t, updatedIDs, previouslyMissing.ID)
 			},
-			check: func(t *testing.T, _ *ManageOsImage, _ []uuid.UUID) {
+			check: func(t *testing.T, _ *ManageOsImage, updatedIDs []uuid.UUID) {
+				assert.NotContains(t, updatedIDs, observedOS.ID)
+				assert.NotContains(t, updatedIDs, previouslyMissing.ID)
 				association, err := cdbm.NewOperatingSystemSiteAssociationDAO(dbSession).GetByID(t.Context(), nil, observedAssociation.ID, nil)
 				require.NoError(t, err)
 				assert.Equal(t, cdbm.OperatingSystemSiteAssociationStatusSynced, association.Status)
@@ -423,6 +488,82 @@ func TestManageOsImage_UpdateOsImagesInDB(t *testing.T) {
 				require.NoError(t, err)
 				assert.Equal(t, cdbm.OperatingSystemSiteAssociationStatusError, found.Status)
 				assert.False(t, found.IsMissingOnSite, "the reported image stayed Error when its missing flag cleared")
+				_, count, err := cdbm.NewStatusDetailDAO(dbSession).GetAll(t.Context(), nil,
+					cdbm.StatusDetailFilterInput{EntityIDs: []string{found.ID.String()}}, paginator.PageInput{})
+				require.NoError(t, err)
+				assert.Zero(t, count, "clearing only the missing flag must not add status history")
+			},
+		},
+		{
+			name:   "failed inventory history writes roll back state and return no updated IDs",
+			fields: fields{dbSession: dbSession, siteClientPool: tSiteClientPool},
+			args: args{ctx: context.WithValue(context.Background(), imageHistoryFailureHook{}, historyFailures), site: failureSite, osImageInventory: &corev1.OsImageInventory{
+				InventoryStatus: corev1.InventoryStatus_INVENTORY_STATUS_SUCCESS,
+				OsImages: []*corev1.OsImage{{
+					Attributes: &corev1.OsImageAttributes{Id: &corev1.UUID{Value: failedReportedOS.ID.String()}},
+					Status:     corev1.OsImageStatus_ImageReady,
+				}},
+			}},
+			before: func(t *testing.T) {
+				backdateOssaCreated(t.Context(), t, dbSession, failedMissingOS.ID, 2*cutil.DefaultInventoryReceiptInterval)
+				t.Cleanup(func() {
+					_, err := dbSession.DB.ExecContext(context.Background(), historyFailureCleanup)
+					require.NoError(t, err)
+				})
+				_, err := dbSession.DB.ExecContext(t.Context(), historyFailureCleanup)
+				require.NoError(t, err)
+				// Fail the history insert after each association update to prove the
+				// activity reports only transactions that commit both writes.
+				_, err = dbSession.DB.ExecContext(t.Context(), `CREATE OR REPLACE FUNCTION test_fail_image_history() RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'injected inventory history failure';
+END;
+$$ LANGUAGE plpgsql;
+CREATE TRIGGER test_fail_image_history BEFORE INSERT ON status_detail
+FOR EACH ROW EXECUTE FUNCTION test_fail_image_history()`)
+				require.NoError(t, err)
+			},
+			check: func(t *testing.T, manager *ManageOsImage, updatedIDs []uuid.UUID) {
+				assert.Empty(t, updatedIDs)
+				for _, original := range []*cdbm.OperatingSystemSiteAssociation{failedReportedAssociation, failedMissingAssociation} {
+					assert.Equal(t, 1, historyFailures[original.ID.String()], "each inventory write must reach its injected history failure")
+					stored, err := cdbm.NewOperatingSystemSiteAssociationDAO(dbSession).GetByID(t.Context(), nil, original.ID, nil)
+					require.NoError(t, err)
+					assert.Equal(t, original.Status, stored.Status)
+					assert.Equal(t, original.IsMissingOnSite, stored.IsMissingOnSite)
+					_, count, err := cdbm.NewStatusDetailDAO(dbSession).GetAll(t.Context(), nil,
+						cdbm.StatusDetailFilterInput{EntityIDs: []string{original.ID.String()}}, paginator.PageInput{})
+					require.NoError(t, err)
+					assert.Zero(t, count)
+				}
+
+				// Releasing the same failure proves both paths can commit and return
+				// their IDs, including the image missing from the inventory.
+				_, err := dbSession.DB.ExecContext(t.Context(), historyFailureCleanup)
+				require.NoError(t, err)
+				inventory := readyInventory(failedReportedOS.ID)
+				inventory.InventoryPage = nil
+				updatedIDs, err = manager.UpdateOsImagesInDB(t.Context(), failureSite.ID, inventory)
+				require.NoError(t, err)
+				assert.ElementsMatch(t, []uuid.UUID{failedReportedOS.ID, failedMissingOS.ID}, updatedIDs)
+				for _, expected := range []struct {
+					association *cdbm.OperatingSystemSiteAssociation
+					status      string
+					missing     bool
+				}{
+					{failedReportedAssociation, cdbm.OperatingSystemSiteAssociationStatusSynced, false},
+					{failedMissingAssociation, cdbm.OperatingSystemSiteAssociationStatusError, true},
+				} {
+					stored, err := cdbm.NewOperatingSystemSiteAssociationDAO(dbSession).GetByID(t.Context(), nil, expected.association.ID, nil)
+					require.NoError(t, err)
+					assert.Equal(t, expected.status, stored.Status)
+					assert.Equal(t, expected.missing, stored.IsMissingOnSite)
+					details, _, err := cdbm.NewStatusDetailDAO(dbSession).GetAll(t.Context(), nil,
+						cdbm.StatusDetailFilterInput{EntityIDs: []string{stored.ID.String()}}, paginator.PageInput{})
+					require.NoError(t, err)
+					require.Len(t, details, 1)
+					assert.Equal(t, expected.status, details[0].Status)
+				}
 			},
 		},
 		{
@@ -449,7 +590,8 @@ func TestManageOsImage_UpdateOsImagesInDB(t *testing.T) {
 				})
 				require.NoError(t, err)
 			},
-			check: func(t *testing.T, _ *ManageOsImage, _ []uuid.UUID) {
+			check: func(t *testing.T, _ *ManageOsImage, updatedIDs []uuid.UUID) {
+				assert.NotContains(t, updatedIDs, racingOS.ID)
 				ctx := context.Background()
 				association, err := cdbm.NewOperatingSystemSiteAssociationDAO(dbSession).GetByID(ctx, nil, racingAssociation.ID, nil)
 				require.NoError(t, err)
@@ -458,6 +600,63 @@ func TestManageOsImage_UpdateOsImagesInDB(t *testing.T) {
 					Where("entity_id = ? AND status = ?", association.ID.String(), cdbm.OperatingSystemSiteAssociationStatusSynced).Count(ctx)
 				require.NoError(t, err)
 				assert.Zero(t, count)
+			},
+		},
+		{
+			name:   "a parent leaving Deleting after the scan preserves its association",
+			fields: fields{dbSession: dbSession, siteClientPool: tSiteClientPool},
+			args: args{ctx: context.Background(), site: statusSite, osImageInventory: &corev1.OsImageInventory{
+				InventoryStatus: corev1.InventoryStatus_INVENTORY_STATUS_SUCCESS,
+			}},
+			afterRead: func(t *testing.T) {
+				_, err := cdbm.NewOperatingSystemDAO(dbSession).Update(t.Context(), nil, cdbm.OperatingSystemUpdateInput{
+					OperatingSystemId: changedParent.ID, Status: cutil.GetPtr(cdbm.OperatingSystemStatusReady),
+				})
+				require.NoError(t, err)
+			},
+			check: func(t *testing.T, _ *ManageOsImage, updatedIDs []uuid.UUID) {
+				assert.Empty(t, updatedIDs)
+				association, err := cdbm.NewOperatingSystemSiteAssociationDAO(dbSession).GetByID(t.Context(), nil, changedParentAssociation.ID, nil)
+				require.NoError(t, err)
+				assert.Equal(t, cdbm.OperatingSystemSiteAssociationStatusError, association.Status)
+				parent, err := cdbm.NewOperatingSystemDAO(dbSession).GetByID(t.Context(), nil, changedParent.ID, nil)
+				require.NoError(t, err)
+				assert.Equal(t, cdbm.OperatingSystemStatusReady, parent.Status)
+			},
+		},
+		{
+			name:   "a reported Deleting image clears its missing flag on a partial inventory",
+			fields: fields{dbSession: dbSession, siteClientPool: tSiteClientPool},
+			args:   args{ctx: context.Background(), site: flagSite, osImageInventory: readyInventory(flagOS.ID)},
+			check: func(t *testing.T, _ *ManageOsImage, updatedIDs []uuid.UUID) {
+				assert.Empty(t, updatedIDs)
+				association, err := cdbm.NewOperatingSystemSiteAssociationDAO(dbSession).GetByID(t.Context(), nil, flagAssociation.ID, nil)
+				require.NoError(t, err)
+				assert.Equal(t, cdbm.OperatingSystemSiteAssociationStatusDeleting, association.Status)
+				assert.False(t, association.IsMissingOnSite)
+				_, count, err := cdbm.NewStatusDetailDAO(dbSession).GetAll(t.Context(), nil,
+					cdbm.StatusDetailFilterInput{EntityIDs: []string{association.ID.String()}}, paginator.PageInput{})
+				require.NoError(t, err)
+				assert.Zero(t, count)
+			},
+		},
+		{
+			name:   "image inventory leaves iPXE associations to their own reconciler",
+			fields: fields{dbSession: dbSession, siteClientPool: tSiteClientPool},
+			args: args{ctx: context.Background(), site: typeSite, osImageInventory: &corev1.OsImageInventory{
+				InventoryStatus: corev1.InventoryStatus_INVENTORY_STATUS_SUCCESS,
+			}},
+			check: func(t *testing.T, _ *ManageOsImage, updatedIDs []uuid.UUID) {
+				assert.Equal(t, []uuid.UUID{imgOS.ID}, updatedIDs)
+				dao := cdbm.NewOperatingSystemSiteAssociationDAO(dbSession)
+				image, err := dao.GetByID(t.Context(), nil, imgOssa.ID, nil)
+				require.NoError(t, err)
+				assert.Equal(t, cdbm.OperatingSystemSiteAssociationStatusError, image.Status)
+				assert.True(t, image.IsMissingOnSite)
+				ipxe, err := dao.GetByID(t.Context(), nil, ipxeOssa.ID, nil)
+				require.NoError(t, err)
+				assert.Equal(t, cdbm.OperatingSystemSiteAssociationStatusSynced, ipxe.Status)
+				assert.False(t, ipxe.IsMissingOnSite)
 			},
 		},
 		{
@@ -704,7 +903,8 @@ FOR EACH ROW EXECUTE FUNCTION test_fail_os_deletion()`)
 					paginator.PageInput{},
 					nil,
 				)
-				assert.Nil(t, err)
+				require.NoError(t, err)
+				require.Len(t, readyossa, len(tt.args.readyoss))
 				for _, ossa := range readyossa {
 					assert.Equal(t, ossa.Status, cdbm.OperatingSystemSiteAssociationStatusSynced)
 				}
@@ -736,7 +936,8 @@ FOR EACH ROW EXECUTE FUNCTION test_fail_os_deletion()`)
 					paginator.PageInput{},
 					nil,
 				)
-				assert.Nil(t, err)
+				require.NoError(t, err)
+				require.Len(t, errorossa, len(tt.args.erroross))
 				for _, ossa := range errorossa {
 					assert.Equal(t, ossa.Status, cdbm.OperatingSystemSiteAssociationStatusError)
 				}
@@ -908,82 +1109,6 @@ func TestManageOsImage_createOrUpdateOperatingSystemFromSite(t *testing.T) {
 			tc.check(t, site, image, association, err)
 		})
 	}
-}
-
-// TestManageOsImage_UpdateOsImageInDB_IgnoresIpxeAssociations guards against a
-// cross-reconciler collision: iPXE / Templated iPXE OS associations share the
-// operating_system_site_association table but are owned by the OperatingSystem
-// inventory path (UpdateOperatingSystemsInDB), never appearing in the OS Image
-// inventory. The OS Image reconcile must leave them untouched; otherwise it
-// repeatedly flags them "missing on Site" and flips their status to Error every
-// cycle (fighting the OperatingSystem reconcile that resets them to Synced).
-func TestManageOsImage_UpdateOsImageInDB_IgnoresIpxeAssociations(t *testing.T) {
-	dbSession := util.TestInitDB(t)
-	defer dbSession.Close()
-
-	util.TestSetupSchema(t, dbSession)
-
-	ipOrg := "test-provider-org"
-	ipu := util.TestBuildUser(t, dbSession, uuid.NewString(), []string{ipOrg}, []string{"FORGE_PROVIDER_ADMIN"})
-	ip := util.TestBuildInfrastructureProvider(t, dbSession, "test-provider", ipOrg, ipu)
-
-	tnOrg := "test-tenant-org"
-	tnu := util.TestBuildUser(t, dbSession, uuid.NewString(), []string{tnOrg}, []string{"FORGE_TENANT_ADMIN"})
-	tn := util.TestBuildTenant(t, dbSession, "test-tenant", tnOrg, nil, tnu)
-	require.NotNil(t, tn)
-
-	site := util.TestBuildSite(t, dbSession, ip, "test-site", cdbm.SiteStatusRegistered, nil, ipu)
-	require.NotNil(t, site)
-
-	// An image OS whose association will legitimately be flagged missing.
-	imgOS := util.TestBuildImageOperatingSystem(t, dbSession, &ip.ID, &tn.ID, "test-image-os", tnOrg, nil, cdbm.OperatingSystemStatusReady)
-	imgOssa := util.TestBuildImageOperatingSystemSiteAssociation(t, dbSession, imgOS.ID, site.ID, cdbm.OperatingSystemSiteAssociationStatusSynced, "img-v1", false)
-
-	// An iPXE OS owned by the OperatingSystem reconcile; it must be ignored here.
-	ipxeOS := &cdbm.OperatingSystem{
-		ID:                       uuid.New(),
-		Name:                     "test-ipxe-os",
-		Org:                      ipOrg,
-		InfrastructureProviderID: &ip.ID,
-		Type:                     cdbm.OperatingSystemTypeIPXE,
-		IpxeScript:               cutil.GetPtr("#!ipxe\nboot"),
-		Status:                   cdbm.OperatingSystemStatusReady,
-		CreatedBy:                uuid.New(),
-	}
-	_, err := dbSession.DB.NewInsert().Model(ipxeOS).Exec(context.Background())
-	require.NoError(t, err)
-	ipxeOssa := util.TestBuildImageOperatingSystemSiteAssociation(t, dbSession, ipxeOS.ID, site.ID, cdbm.OperatingSystemSiteAssociationStatusSynced, "ipxe-v1", false)
-
-	// Backdate both associations past the inventory-receipt grace window so the
-	// missing-on-Site path is reachable.
-	past := time.Now().Add(-time.Duration(cutil.DefaultInventoryReceiptInterval * 2))
-	_, err = dbSession.DB.Exec("UPDATE operating_system_site_association SET created = ? WHERE id IN (?, ?)", past, imgOssa.ID.String(), ipxeOssa.ID.String())
-	require.NoError(t, err)
-
-	mv := ManageOsImage{dbSession: dbSession, siteClientPool: util.TestTemporalSiteClientPool(t)}
-
-	// Empty OS Image inventory: no image OS is reported for this Site.
-	_, err = mv.UpdateOsImagesInDB(context.Background(), site.ID, &corev1.OsImageInventory{
-		InventoryStatus: corev1.InventoryStatus_INVENTORY_STATUS_SUCCESS,
-		OsImages:        []*corev1.OsImage{},
-		Timestamp:       timestamppb.Now(),
-		InventoryPage:   &corev1.InventoryPage{CurrentPage: 1, TotalPages: 0, PageSize: 25, TotalItems: 0, ItemIds: []string{}},
-	})
-	require.NoError(t, err)
-
-	ossaDAO := cdbm.NewOperatingSystemSiteAssociationDAO(dbSession)
-
-	// The image association is flagged missing and moved to Error.
-	gotImg, err := ossaDAO.GetByID(context.Background(), nil, imgOssa.ID, nil)
-	require.NoError(t, err)
-	assert.Equal(t, cdbm.OperatingSystemSiteAssociationStatusError, gotImg.Status)
-	assert.True(t, gotImg.IsMissingOnSite)
-
-	// The iPXE association is untouched: still Synced and not missing.
-	gotIpxe, err := ossaDAO.GetByID(context.Background(), nil, ipxeOssa.ID, nil)
-	require.NoError(t, err)
-	assert.Equal(t, cdbm.OperatingSystemSiteAssociationStatusSynced, gotIpxe.Status)
-	assert.False(t, gotIpxe.IsMissingOnSite)
 }
 
 type osStatusDeletionRaceKey struct{}
@@ -1195,12 +1320,15 @@ func TestManageOsImage_UpdateOperatingSystemStatusInDB(t *testing.T) {
 func backdateOssaCreated(ctx context.Context, t *testing.T, dbSession *cdb.Session, osID uuid.UUID, age time.Duration) {
 	t.Helper()
 
-	_, err := dbSession.DB.NewUpdate().
+	result, err := dbSession.DB.NewUpdate().
 		Model((*cdbm.OperatingSystemSiteAssociation)(nil)).
 		Set("created = ?", time.Now().Add(-age)).
 		Where("operating_system_id = ?", osID).
 		Exec(ctx)
 	require.NoError(t, err)
+	count, err := result.RowsAffected()
+	require.NoError(t, err)
+	require.Positive(t, count)
 }
 
 // TestManageOsImage_UpdateOperatingSystemsInDB exercises the Operating System

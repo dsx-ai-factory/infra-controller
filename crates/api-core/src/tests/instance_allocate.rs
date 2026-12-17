@@ -868,8 +868,7 @@ async fn test_zero_dpu_instance_allocation_auto(
     let free_before = (prefix.free_ip_count, prefix.free_ip_count_v2);
     assert_eq!(free_before, (251, Some(251)));
 
-    let instance = crate::handlers::instance::allocate(
-        env.api.as_ref(),
+    let allocation_request = || {
         tonic::Request::new(forge::InstanceAllocationRequest {
             machine_id: Some(stable_host_id(&zero_dpu_host)),
             instance_type_id: None,
@@ -908,11 +907,69 @@ async fn test_zero_dpu_instance_allocation_auto(
             metadata: None,
             allow_unhealthy_machine: false,
             external_validation_request_id: None,
-        }),
+        })
+    };
+
+    // A second data NIC on the same segment must not become a second
+    // auto-configured interface or be misreported as an unknown segment.
+    let duplicate_interface_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO machine_interfaces (
+            machine_id, segment_id, mac_address, primary_interface, hostname,
+            association_type, interface_type)
+         VALUES ($1, $2, '02:00:00:10:25:00', false, 'duplicate-inband', 'Machine', 'Data')
+         RETURNING id",
     )
-    .await
-    .expect("zero-DPU instance allocation with auto: true should succeed")
-    .into_inner();
+    .bind(zero_dpu_host.host_snapshot.id)
+    .bind(host_inband_segment.id)
+    .fetch_one(&pool)
+    .await?;
+
+    let segments = db::instance_network_config::batch_get_inband_segments_by_machine_ids(
+        &pool,
+        &[zero_dpu_host.host_snapshot.id],
+    )
+    .await?;
+    assert_eq!(
+        segments[&zero_dpu_host.host_snapshot.id],
+        vec![host_inband_segment.id],
+    );
+
+    let error = crate::handlers::instance::allocate(env.api.as_ref(), allocation_request())
+        .await
+        .expect_err("two host NICs on one segment have ambiguous MAC/IP ownership");
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert!(
+        error.message().contains("multiple host interfaces"),
+        "{error}"
+    );
+    assert!(
+        error
+            .message()
+            .contains(&host_inband_segment.id.to_string()),
+        "{error}"
+    );
+    assert!(
+        error
+            .message()
+            .contains(&zero_dpu_host.host_snapshot.id.to_string()),
+        "{error}"
+    );
+    let instance_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM instances WHERE machine_id = $1")
+            .bind(zero_dpu_host.host_snapshot.id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(instance_count, 0, "failed allocation must roll back");
+
+    sqlx::query("DELETE FROM machine_interfaces WHERE id = $1")
+        .bind(duplicate_interface_id)
+        .execute(&pool)
+        .await?;
+
+    let instance = crate::handlers::instance::allocate(env.api.as_ref(), allocation_request())
+        .await
+        .expect("zero-DPU instance allocation with auto: true should succeed")
+        .into_inner();
     let instance_id = instance.id.expect("allocated instance should have an id");
 
     // Make sure getting the Machine over RPC has the correct instance network restrictions. While

@@ -1129,6 +1129,7 @@ impl forge_agent_control_response::Action {
             Self::MlxAction(_) => "MLX_ACTION",
             Self::FirmwareUpgrade(_) => "FIRMWARE_UPGRADE",
             Self::MlxDeviceInfoReport(_) => "MLX_DEVICE_INFO_REPORT",
+            Self::IdleMlxDeviceInfoReport(_) => "IDLE_MLX_DEVICE_INFO_REPORT",
         }
     }
 }

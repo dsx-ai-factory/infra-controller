@@ -172,11 +172,12 @@ fn script(pairs: &[Pair]) -> String {
     let mut s = String::new();
     for (i, p) in pairs.iter().enumerate() {
         let family = if p.vip.is_ipv6() { "-6 " } else { "" };
-        let _ = writeln!(
+        writeln!(
             s,
             "echo '@@get {i}'; ip {family}-j route get {} from {} iif lo 2>&1",
             p.probe, p.vip
-        );
+        )
+        .ok();
     }
     s.push_str("echo '@@rules'; ip -j rule show 2>&1\n");
     s.push_str(
@@ -445,7 +446,7 @@ fn summarize(
                     };
                     let mut line = describe(&h.host, pairs, h.next_hop, h.via, &first);
                     if at.len() > 1 {
-                        let _ = write!(line, "; and {} more replies the same way", at.len() - 1);
+                        write!(line, "; and {} more replies the same way", at.len() - 1).ok();
                     }
                     fails.push(line);
                 }
@@ -460,14 +461,14 @@ fn summarize(
             .collect::<Vec<_>>()
             .join("; ");
         if lines.len() > NAMED {
-            let _ = write!(shown, "; and {} more", lines.len() - NAMED);
+            write!(shown, "; and {} more", lines.len() - NAMED).ok();
         }
         shown
     };
     if !fails.is_empty() {
         let mut observed = named(&fails);
         if !unreached.is_empty() {
-            let _ = write!(observed, "; not reached: {}", unreached.join("; "));
+            write!(observed, "; not reached: {}", unreached.join("; ")).ok();
         }
         return Ok(Outcome::Fail {
             observed,
@@ -583,11 +584,11 @@ mod tests {
     fn answer(gets: &[&str], rules: &str, rp: &[(&str, u8)]) -> String {
         let mut s = String::new();
         for (i, g) in gets.iter().enumerate() {
-            let _ = writeln!(s, "@@get {i}\n{g}");
+            writeln!(s, "@@get {i}\n{g}").ok();
         }
-        let _ = writeln!(s, "@@rules\n{rules}\n@@rpfilter");
+        writeln!(s, "@@rules\n{rules}\n@@rpfilter").ok();
         for (dev, v) in rp {
-            let _ = writeln!(s, "/proc/sys/net/ipv4/conf/{dev}/rp_filter {v}");
+            writeln!(s, "/proc/sys/net/ipv4/conf/{dev}/rp_filter {v}").ok();
         }
         s
     }

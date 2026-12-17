@@ -695,7 +695,7 @@ impl DataSink for PrometheusSink {
 mod tests {
     use std::str::FromStr;
 
-    use carbide_uuid::nvlink::NvLinkDomainId;
+    use carbide_uuid::nvlink::NvLinkFabricId;
     use carbide_uuid::power_shelf::PowerShelfId;
     use carbide_uuid::rack::RackId;
     use carbide_uuid::switch::{SwitchId, SwitchIdSource, SwitchType};
@@ -1067,7 +1067,7 @@ mod tests {
                 system_uuid: Some(uuid::uuid!("4c4c4544-0044-4710-8052-cac04f4b4632")).into(),
                 slot_number: Some(15),
                 tray_index: Some(5),
-                nvlink_domain_uuid: Some(NvLinkDomainId::nil()),
+                nvlink_domain_uuid: Some(NvLinkFabricId::nil()),
                 driver_version: None,
             })),
             rack_id: Some(RackId::new("RACK_1")),
@@ -1103,7 +1103,7 @@ mod tests {
     fn test_series_labels_includes_switch_placement_metadata() {
         let switch_id = test_switch_id("switch-a");
         let switch_id_label = switch_id.to_string();
-        let nvlink_domain_uuid = NvLinkDomainId::new();
+        let nvlink_domain_uuid = NvLinkFabricId::new();
         let nvlink_domain_uuid_label = nvlink_domain_uuid.to_string();
 
         let context = EventContext {

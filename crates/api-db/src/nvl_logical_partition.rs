@@ -520,7 +520,7 @@ mod tests {
                 name: model::nvl_partition::NvlPartitionName::try_from("stale".to_string())
                     .unwrap(),
                 logical_partition_id: referenced,
-                domain_uuid: carbide_uuid::nvlink::NvLinkDomainId::new(),
+                domain_uuid: carbide_uuid::nvlink::NvLinkFabricId::new(),
                 nmx_c_partition_id: 1,
                 multicast_groups_limit: None,
             },
@@ -586,7 +586,7 @@ mod tests {
                 name: model::nvl_partition::NvlPartitionName::try_from("in-flight".to_string())
                     .unwrap(),
                 logical_partition_id: referenced,
-                domain_uuid: carbide_uuid::nvlink::NvLinkDomainId::new(),
+                domain_uuid: carbide_uuid::nvlink::NvLinkFabricId::new(),
                 nmx_c_partition_id: 1,
                 multicast_groups_limit: None,
             },
@@ -595,25 +595,47 @@ mod tests {
         .await
         .unwrap();
 
-        let purge = {
-            let pool = pool.clone();
-            tokio::spawn(async move {
-                let mut txn = pool.txn_begin().await.unwrap();
-                let deleted = final_delete_unreferenced(&[referenced, unreferenced], &mut txn)
-                    .await
-                    .unwrap();
-                txn.commit().await.unwrap();
-                deleted
-            })
-        };
-        // The purge is waiting on the parent row lock the insert holds. Giving
-        // it time to reach that wait proves the ordering; a purge that did not
-        // wait would already have failed on the foreign key by now.
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(
-            !purge.is_finished(),
-            "purge must wait for the in-flight insert"
-        );
+        let (mut txn, purge_pid) = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut txn = pool.txn_begin().await.unwrap();
+            let purge_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *txn)
+                .await
+                .unwrap();
+            (txn, purge_pid)
+        })
+        .await
+        .expect("could not prepare the purge transaction");
+        let mut purge = tokio::spawn(async move {
+            let deleted = final_delete_unreferenced(&[referenced, unreferenced], &mut txn)
+                .await
+                .unwrap();
+            txn.commit().await.unwrap();
+            deleted
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            // Observe from the held insert connection so the two transactions
+            // don't need a third pool slot to prove their lock ordering.
+            tokio::select! {
+                result = &mut purge => panic!("purge finished before the insert committed: {result:?}"),
+                _ = async {
+                    loop {
+                        let blocked: bool = sqlx::query_scalar(
+                            "SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))",
+                        )
+                        .bind(purge_pid)
+                        .fetch_one(&mut *inserting)
+                        .await
+                        .expect("could not observe the purge's lock wait");
+                        if blocked {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                } => {}
+            }
+        })
+        .await
+        .expect("purge did not wait for the in-flight insert");
         inserting.commit().await.unwrap();
 
         let deleted = tokio::time::timeout(Duration::from_secs(10), purge)

@@ -512,7 +512,7 @@ async fn polling_retains_samples_after_database_failure_and_cancels_sql(
         })
         .connect_with(database.connect_options().as_ref().clone())
         .await?;
-    let monitor = ResourcePoolMonitor::new(stats_database.clone(), &HashMap::new())?;
+    let monitor = ResourcePoolMonitor::new(stats_database.clone(), HashMap::new());
     let metrics = MetricsCapture::for_registry(env.test_meter.registry());
     let cancel = CancellationToken::new();
     let _cancel_guard = cancel.clone().drop_guard();

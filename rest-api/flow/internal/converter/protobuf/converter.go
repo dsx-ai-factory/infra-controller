@@ -1587,6 +1587,9 @@ func ScheduledOperationFrom(
 
 	switch r := scheduled.GetOperation().(type) {
 	case *pb.ScheduledOperation_PowerOn:
+		if r.PowerOn.GetDeviceCredentialOverrides() != nil {
+			return nil, operation.TargetSpec{}, nil, nil, fmt.Errorf("scheduled power operations do not support device credential overrides")
+		}
 		ts, err := TargetSpecFrom(r.PowerOn.GetTargetSpec())
 		if err != nil {
 			return nil, operation.TargetSpec{}, nil, nil, fmt.Errorf(
@@ -1600,6 +1603,9 @@ func ScheduledOperationFrom(
 		}, ts, r.PowerOn.GetQueueOptions(), r.PowerOn.GetRuleId(), nil
 
 	case *pb.ScheduledOperation_PowerOff:
+		if r.PowerOff.GetDeviceCredentialOverrides() != nil {
+			return nil, operation.TargetSpec{}, nil, nil, fmt.Errorf("scheduled power operations do not support device credential overrides")
+		}
 		powerOp := operations.PowerOperationPowerOff
 		if r.PowerOff.GetForced() {
 			powerOp = operations.PowerOperationForcePowerOff
@@ -1619,6 +1625,9 @@ func ScheduledOperationFrom(
 		}, ts, r.PowerOff.GetQueueOptions(), r.PowerOff.GetRuleId(), nil
 
 	case *pb.ScheduledOperation_PowerReset:
+		if r.PowerReset.GetDeviceCredentialOverrides() != nil {
+			return nil, operation.TargetSpec{}, nil, nil, fmt.Errorf("scheduled power operations do not support device credential overrides")
+		}
 		powerOp := operations.PowerOperationRestart
 		if r.PowerReset.GetForced() {
 			powerOp = operations.PowerOperationForceRestart
@@ -1660,7 +1669,7 @@ func ScheduledOperationFrom(
 		return &operations.BringUpTaskInfo{OpCode: taskcommon.OpCodeIngest}, ts, nil, r.Ingest.GetRuleId(), nil
 
 	case *pb.ScheduledOperation_UpgradeFirmware:
-		if r.UpgradeFirmware.GetDeviceCredentialOverrides() != nil {
+		if r.UpgradeFirmware.GetDeviceCredentialOverrides() != nil || r.UpgradeFirmware.GetReuseCredentialsForTargetPower() {
 			return nil, operation.TargetSpec{}, nil, nil, fmt.Errorf("scheduled firmware operations do not support device credential overrides")
 		}
 		info := &operations.FirmwareControlTaskInfo{

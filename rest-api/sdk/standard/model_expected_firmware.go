@@ -23,15 +23,13 @@ import (
 // checks if the ExpectedFirmware type satisfies the MappedNullable interface at compile time
 var _ MappedNullable = &ExpectedFirmware{}
 
-// ExpectedFirmware Effective configured host defaults or logical RMS comparisons, independent of an operation's requested firmware. Exactly one of `host` or `comparisons` is populated on success. Both are null when `error` is set.
+// ExpectedFirmware Effective configured host defaults or logical firmware comparisons, independent of an operation's requested firmware. Exactly one of `host` or `comparisons` is populated on success. Both are null when `error` is set.
 type ExpectedFirmware struct {
-	// Selected `EffectiveHostConfiguration` or `RMS` source, including after a read failure. Null if selection did not complete or the source is unavailable or unrecognized.
-	Source NullableFirmwareSource `json:"source"`
 	// NICo comparison receipt time. Null for host defaults, failed reads, or invalid or missing timestamps.
 	Observed NullableTime `json:"observed"`
 	// Matched effective host configuration, or null for comparisons or an unavailable result.
 	Host NullableExpectedHostFirmware `json:"host"`
-	// Logical RMS comparison rows in backend order, including duplicates. Null for host defaults or an unavailable result; an available empty comparison is an empty array. Rows do not identify physical inventory instances or prove complete manifest compliance.
+	// Logical firmware comparison rows in backend order, including duplicates. Null for host defaults or an unavailable result; an available empty comparison is an empty array. Rows do not identify physical inventory instances or prove complete manifest compliance.
 	Comparisons []FirmwareComparison `json:"comparisons"`
 	// Expectation read failure, or null on success. A failure leaves host and comparisons null.
 	Error NullableFirmwareReadError `json:"error"`
@@ -43,9 +41,8 @@ type _ExpectedFirmware ExpectedFirmware
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewExpectedFirmware(source NullableFirmwareSource, observed NullableTime, host NullableExpectedHostFirmware, comparisons []FirmwareComparison, error_ NullableFirmwareReadError) *ExpectedFirmware {
+func NewExpectedFirmware(observed NullableTime, host NullableExpectedHostFirmware, comparisons []FirmwareComparison, error_ NullableFirmwareReadError) *ExpectedFirmware {
 	this := ExpectedFirmware{}
-	this.Source = source
 	this.Observed = observed
 	this.Host = host
 	this.Comparisons = comparisons
@@ -59,32 +56,6 @@ func NewExpectedFirmware(source NullableFirmwareSource, observed NullableTime, h
 func NewExpectedFirmwareWithDefaults() *ExpectedFirmware {
 	this := ExpectedFirmware{}
 	return &this
-}
-
-// GetSource returns the Source field value
-// If the value is explicit nil, the zero value for FirmwareSource will be returned
-func (o *ExpectedFirmware) GetSource() FirmwareSource {
-	if o == nil || o.Source.Get() == nil {
-		var ret FirmwareSource
-		return ret
-	}
-
-	return *o.Source.Get()
-}
-
-// GetSourceOk returns a tuple with the Source field value
-// and a boolean to check if the value has been set.
-// NOTE: If the value is an explicit nil, `nil, true` will be returned
-func (o *ExpectedFirmware) GetSourceOk() (*FirmwareSource, bool) {
-	if o == nil {
-		return nil, false
-	}
-	return o.Source.Get(), o.Source.IsSet()
-}
-
-// SetSource sets field value
-func (o *ExpectedFirmware) SetSource(v FirmwareSource) {
-	o.Source.Set(&v)
 }
 
 // GetObserved returns the Observed field value
@@ -200,7 +171,6 @@ func (o ExpectedFirmware) MarshalJSON() ([]byte, error) {
 
 func (o ExpectedFirmware) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
-	toSerialize["source"] = o.Source.Get()
 	toSerialize["observed"] = o.Observed.Get()
 	toSerialize["host"] = o.Host.Get()
 	toSerialize["comparisons"] = o.Comparisons
@@ -239,9 +209,6 @@ func (o *ExpectedFirmware) decodeOneOfVariant(data []byte, strict bool) error {
 		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
-	}
-	if _, exists := allProperties["source"]; !exists {
-		return fmt.Errorf("no value given for required property %v", "source")
 	}
 	if _, exists := allProperties["observed"]; !exists {
 		return fmt.Errorf("no value given for required property %v", "observed")

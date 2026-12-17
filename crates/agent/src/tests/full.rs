@@ -223,12 +223,12 @@ async fn certificate_renewal_uses_configured_paths() -> eyre::Result<()> {
         }
         .await;
         agent.abort();
-        let _ = agent.await;
+        agent.await.ok();
         result
     }
     .await;
     server.abort();
-    let _ = server.await;
+    server.await.ok();
     result
 }
 

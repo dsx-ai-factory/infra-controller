@@ -1226,7 +1226,7 @@ func (dsh DeleteVpcPrefixHandler) Handle(c echo.Context) error {
 				logger.Error().Err(wferr).Msg("failed to delete VPC Prefix, timeout occurred executing workflow on Site.")
 				timeoutCause := wferr
 				timeoutResp = func() error {
-					return common.TerminateWorkflowRunOnTimeOutError(logger, stc, wid, runID, timeoutCause, "VPCPrefix", "DeleteVpcPrefix").Send(c)
+					return common.TerminateWorkflowOnTimeOut(c, logger, stc, wid, timeoutCause, "VPCPrefix", "DeleteVpcPrefix", runID)
 				}
 				return cutil.NewAPIError(http.StatusInternalServerError, "VPC Prefix delete workflow timed out", nil)
 			}

@@ -24,7 +24,7 @@ async fn inventory(pool: &sqlx::PgPool) -> NvLinkDomain {
     .await
     .unwrap();
     NvLinkDomain {
-        id: Uuid::new_v4(),
+        id: NvLinkDomainId::new(uuid::Uuid::new_v4().to_string()),
         rack_group_id: RackGroupId::new("group"),
         name: None,
         members: vec![
@@ -57,24 +57,31 @@ async fn lifecycle_and_group_dependencies(pool: sqlx::PgPool) {
     let inserted: Vec<String> = sqlx::query_scalar(
         "SELECT component_type FROM nvlink_domain_members WHERE domain_id = $1 ORDER BY insert_sequence",
     )
-    .bind(domain.id)
+    .bind(domain.id.clone())
     .fetch_all(&mut *txn)
     .await
     .unwrap();
     assert_eq!(inserted, ["Compute", "Switch"]);
     txn.commit().await.unwrap();
     assert_eq!(
-        find_by_ids(&pool, &[Uuid::new_v4(), domain.id, domain.id])
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|record| record.domain)
-            .collect::<Vec<_>>(),
+        find_by_ids(
+            &pool,
+            &[
+                NvLinkDomainId::new(uuid::Uuid::new_v4().to_string()),
+                domain.id.clone(),
+                domain.id.clone()
+            ]
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|record| record.domain)
+        .collect::<Vec<_>>(),
         vec![domain.clone()]
     );
     assert_eq!(
         find_ids(&pool, Some(&domain.rack_group_id)).await.unwrap(),
-        vec![domain.id]
+        vec![domain.id.clone()]
     );
     assert!(
         find_ids(&pool, Some(&RackGroupId::new("other")))
@@ -130,20 +137,20 @@ async fn lifecycle_and_group_dependencies(pool: sqlx::PgPool) {
     txn.rollback().await.unwrap();
 
     let mut txn = pool.txn_begin().await.unwrap();
-    delete(&mut txn, domain.id).await.unwrap();
+    delete(&mut txn, &domain.id).await.unwrap();
     assert!(matches!(
-        delete(&mut txn, domain.id).await,
+        delete(&mut txn, &domain.id).await,
         Err(DatabaseError::NotFoundError { .. })
     ));
     let replacement = NvLinkDomain {
-        id: Uuid::new_v4(),
+        id: NvLinkDomainId::new(uuid::Uuid::new_v4().to_string()),
         ..domain
     };
     create(&mut txn, &replacement).await.unwrap();
     txn.commit().await.unwrap();
     assert_eq!(find_ids(&pool, None).await.unwrap(), vec![replacement.id]);
     let peer = NvLinkDomain {
-        id: Uuid::new_v4(),
+        id: NvLinkDomainId::new(uuid::Uuid::new_v4().to_string()),
         members: vec![
             NvLinkDomainMember {
                 rack_index: 1,
@@ -186,7 +193,7 @@ async fn membership_storage_constraints(pool: sqlx::PgPool) {
     let mut txn = pool.txn_begin().await.unwrap();
     create(&mut txn, &domain).await.unwrap();
     let error = sqlx::query("INSERT INTO nvlink_domain_members (domain_id, rack_group_id, rack_index, slot_index, component_type) VALUES ($1, $2, 0, 0, 'PowerShelf')")
-        .bind(domain.id)
+        .bind(domain.id.clone())
         .bind(&domain.rack_group_id)
         .execute(&mut *txn)
         .await
@@ -211,7 +218,7 @@ async fn membership_storage_constraints(pool: sqlx::PgPool) {
     create(&mut txn, &declaration).await.unwrap();
     txn.commit().await.unwrap();
     assert_eq!(
-        find_by_ids(&pool, &[declaration.id])
+        find_by_ids(&pool, std::slice::from_ref(&declaration.id))
             .await
             .unwrap()
             .into_iter()
@@ -232,7 +239,7 @@ async fn concurrent_claims_are_atomic(pool: sqlx::PgPool) {
         .await
         .unwrap();
     let competing = NvLinkDomain {
-        id: Uuid::new_v4(),
+        id: NvLinkDomainId::new(uuid::Uuid::new_v4().to_string()),
         ..domain.clone()
     };
     let writer = tokio::spawn(async move {
@@ -267,9 +274,12 @@ async fn concurrent_claims_are_atomic(pool: sqlx::PgPool) {
         result,
         Err(DatabaseError::AlreadyFoundError { .. })
     ));
-    assert_eq!(find_ids(&pool, None).await.unwrap(), vec![domain.id]);
     assert_eq!(
-        find_by_ids(&pool, &[domain.id])
+        find_ids(&pool, None).await.unwrap(),
+        vec![domain.id.clone()]
+    );
+    assert_eq!(
+        find_by_ids(&pool, std::slice::from_ref(&domain.id))
             .await
             .unwrap()
             .into_iter()
@@ -329,7 +339,21 @@ async fn migration_preserves_existing_inventory(pool: sqlx::PgPool) {
     .execute(&mut *txn)
     .await
     .unwrap();
-    create(&mut txn, &domain).await.unwrap();
+    // Current code writes string IDs, so seed the UUID-era rows directly.
+    sqlx::query("INSERT INTO nvlink_domains (id, rack_group_id) VALUES ($1::uuid, 'group')")
+        .bind(domain.id.as_str())
+        .execute(&mut *txn)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO nvlink_domain_members
+             (domain_id, rack_group_id, rack_index, slot_index, component_type)
+         VALUES ($1::uuid, 'group', 0, 0, 'Compute'), ($1::uuid, 'group', 0, 0, 'Switch')",
+    )
+    .bind(domain.id.as_str())
+    .execute(&mut *txn)
+    .await
+    .unwrap();
     txn.commit().await.unwrap();
     sqlx::raw_sql(include_str!(
         "../../migrations/20261113203000_nvlink_domain_controller.sql"
@@ -338,13 +362,27 @@ async fn migration_preserves_existing_inventory(pool: sqlx::PgPool) {
     .await
     .unwrap();
     let historical = NvLinkDomain {
-        id: Uuid::new_v4(),
+        id: NvLinkDomainId::new(uuid::Uuid::new_v4().to_string()),
         members: vec![],
         ..domain.clone()
     };
-    let mut txn = pool.txn_begin().await.unwrap();
-    lifecycle::create(&mut txn, &historical).await.unwrap();
-    txn.commit().await.unwrap();
+    sqlx::query(
+        r#"INSERT INTO nvlink_domains
+               (id, rack_group_id, controller_state, controller_state_version, version)
+           VALUES ($1::uuid, 'group', '{"state":"created"}', 'V1-T1', 'V1-T1')"#,
+    )
+    .bind(historical.id.as_str())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"INSERT INTO nvlink_domain_state_history (object_id, state, state_version)
+           VALUES ($1, '{"state":"created"}', 'V1-T1')"#,
+    )
+    .bind(historical.id.as_str())
+    .execute(&pool)
+    .await
+    .unwrap();
 
     sqlx::raw_sql(include_str!(
         "../../migrations/20261207091500_nvlink_domain_timestamps.sql"
@@ -353,9 +391,9 @@ async fn migration_preserves_existing_inventory(pool: sqlx::PgPool) {
     .await
     .unwrap();
     let unknown: bool = sqlx::query_scalar(
-        "SELECT created IS NULL AND updated IS NULL FROM nvlink_domains WHERE id=$1",
+        "SELECT created IS NULL AND updated IS NULL FROM nvlink_domains WHERE id::text=$1",
     )
-    .bind(domain.id)
+    .bind(domain.id.clone())
     .fetch_one(&pool)
     .await
     .unwrap();
@@ -363,14 +401,20 @@ async fn migration_preserves_existing_inventory(pool: sqlx::PgPool) {
     let backfilled: bool = sqlx::query_scalar(
         "SELECT d.created = h.timestamp AND d.updated IS NULL
          FROM nvlink_domains d JOIN nvlink_domain_state_history h ON h.object_id=d.id::text
-         WHERE d.id=$1",
+         WHERE d.id::text=$1",
     )
-    .bind(historical.id)
+    .bind(historical.id.as_str())
     .fetch_one(&pool)
     .await
     .unwrap();
     assert!(backfilled);
-    let [record]: [_; 1] = find_by_ids(&pool, &[domain.id])
+    sqlx::raw_sql(include_str!(
+        "../../migrations/20261215203417_nvlink_domain_string_ids.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let [record]: [_; 1] = find_by_ids(&pool, std::slice::from_ref(&domain.id))
         .await
         .unwrap()
         .try_into()
@@ -386,7 +430,7 @@ async fn domain_timestamps_track_row_writes(pool: sqlx::PgPool) {
     lifecycle::create(&mut txn, &domain).await.unwrap();
     let (created, updated): (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>) =
         sqlx::query_as("SELECT created, updated FROM nvlink_domains WHERE id=$1")
-            .bind(domain.id)
+            .bind(domain.id.clone())
             .fetch_one(&mut *txn)
             .await
             .unwrap();
@@ -394,7 +438,7 @@ async fn domain_timestamps_track_row_writes(pool: sqlx::PgPool) {
     txn.commit().await.unwrap();
 
     let mut txn = pool.txn_begin().await.unwrap();
-    delete(&mut txn, domain.id).await.unwrap();
+    delete(&mut txn, &domain.id).await.unwrap();
     let stamped: bool = sqlx::query_scalar(
         "SELECT created=$2 AND updated=now() AND updated=deleted AND updated > $2
          FROM nvlink_domains WHERE id=$1",

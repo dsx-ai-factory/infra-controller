@@ -711,7 +711,9 @@ fn ensure_rustls_provider() {
     static INSTALL_PROVIDER: Once = Once::new();
 
     INSTALL_PROVIDER.call_once(|| {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        rustls::crypto::aws_lc_rs::default_provider()
+            .install_default()
+            .ok();
     });
 }
 

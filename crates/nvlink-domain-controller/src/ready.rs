@@ -12,11 +12,14 @@ use state_controller::state_handler::{
 };
 
 use crate::NvLinkDomainStateHandlerContext;
+use crate::maintenance::start_requested_maintenance;
 
 pub(crate) fn handle_ready(
     _txn: &mut PgConnection,
-    _state: &mut NvLinkDomainSnapshot,
+    state: &mut NvLinkDomainSnapshot,
     _ctx: &mut StateHandlerContext<'_, NvLinkDomainStateHandlerContext>,
 ) -> Ready<Result<StateHandlerOutcome<NvLinkDomainState>, StateHandlerError>> {
-    ready(Ok(StateHandlerOutcome::wait("domain is ready".into())))
+    ready(Ok(start_requested_maintenance(state).unwrap_or_else(
+        || StateHandlerOutcome::wait("domain is ready".into()),
+    )))
 }

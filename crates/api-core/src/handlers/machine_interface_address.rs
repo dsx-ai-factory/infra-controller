@@ -20,6 +20,7 @@ use std::net::IpAddr;
 use carbide_network::ip::IdentifyAddressFamily;
 use mac_address::MacAddress;
 use model::allocation_type::AllocationType;
+use model::network_segment::NetworkSegmentType;
 use rpc::forge as rpc;
 use tonic::{Request, Response, Status};
 
@@ -34,7 +35,8 @@ use crate::handlers::static_address_metrics::{
 /// Changing IPv4 keeps existing IPv6 addresses, and vice versa. If the new
 /// address moves the interface to another network segment, those retained
 /// addresses must also belong to that segment. Otherwise, reject the request
-/// without changing any addresses or interface settings.
+/// without changing any addresses or interface settings. A physical segment's
+/// SVI address cannot be assigned to an interface.
 pub(crate) async fn assign_static_address(
     api: &Api,
     request: Request<rpc::AssignStaticAddressRequest>,
@@ -76,6 +78,7 @@ async fn assign_static_address_inner(
     let ip_address: std::net::IpAddr = req.ip_address.parse()?;
 
     let mut txn = api.txn_begin().await?;
+    db::network_segment::lock_static_assignment_address(&mut txn, ip_address).await?;
     db::machine_interface::lock_for_address_assignment(txn.as_pgconn(), interface_id).await?;
 
     // Resolve the correct segment for this IP and update the interface
@@ -83,6 +86,17 @@ async fn assign_static_address_inner(
     // External IPs go on the static-assignments anchor segment.
     let target_segment =
         db::network_segment::for_static_address(txn.as_pgconn(), ip_address).await?;
+    if target_segment.config.segment_type != NetworkSegmentType::Tenant
+        && target_segment
+            .prefixes
+            .iter()
+            .any(|prefix| prefix.svi_ip == Some(ip_address))
+    {
+        return Err(CarbideError::FailedPrecondition(format!(
+            "cannot assign {ip_address} to interface {interface_id}: it is the SVI address of network segment {}",
+            target_segment.id
+        )));
+    }
 
     let current_iface = db::machine_interface::find_one(txn.as_pgconn(), interface_id).await?;
     if current_iface.segment_id != target_segment.id

@@ -39,7 +39,7 @@ use carbide_secrets::credentials::{
 use carbide_tls::client_config::ClientCert;
 use carbide_utils::HostPortPair;
 use carbide_uuid::machine::MachineId;
-use carbide_uuid::rack::{RackId, RackProfileId};
+use carbide_uuid::rack::{RackGroupId, RackId, RackProfileId};
 use db::TransactionVending as _;
 use eyre::{ContextCompat, WrapErr};
 use futures::FutureExt;
@@ -51,9 +51,14 @@ use machine_a_tron::{
 use model::address_selection_strategy::AddressSelectionStrategy;
 use model::bmc_suppression::{BmcSuppressionSource, BmcSuppressionSubsystem};
 use model::expected_rack::ExpectedRack;
+use model::expected_rack_group::{
+    ExpectedRackGroup, ExpectedRackGroupMember, ExpectedRackGroupRack, RackGroupTopology,
+};
 use model::machine_interface::InterfaceType;
+use model::nvlink_domain::NvLinkDomainState;
 use model::power_shelf::{PowerShelfControllerState, PowerShelfDecommissioningState};
-use model::rack::{RackMaintenanceState, RackState};
+use model::rack::RackMaintenanceState;
+use model::rack_type::RackCapabilityType;
 use model::site_explorer::EndpointExplorationError;
 use model::switch::{SwitchControllerState, SwitchDecommissioningState};
 use rpc::carbide_tls_client::{CarbideClientConfig, CarbideClientT, CarbideTlsClient};
@@ -63,6 +68,14 @@ use tokio::time::{Instant, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
 const RACK_ID: &str = "decommission-two-cycle-rack";
+const RACK_GROUP_ID: &str = "decommission-two-cycle-group";
+/// Simulated devices and their rack units. RMS reports slot `position - 10`,
+/// which matches the Domain slot derived from the first compute unit.
+const RACK_UNITS: [(&str, RackCapabilityType, u8); 3] = [
+    ("host", RackCapabilityType::Compute, 11),
+    ("switch", RackCapabilityType::Switch, 19),
+    ("shelf", RackCapabilityType::PowerShelf, 6),
+];
 const PROFILE_ID: &str = "DECOMMISSION_1_1_1";
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const CONVERGENCE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -157,12 +170,42 @@ async fn run() -> eyre::Result<()> {
             }))
         .await?;
         let mut txn = env.db_pool.txn_begin().await?;
+        // Fabric configuration runs on the rack's NVLink Domain, so declare a
+        // one-rack group at the rack units `mat_config` places devices in.
+        db::expected_rack_group::create(
+            &mut txn,
+            &ExpectedRackGroup {
+                rack_group_id: RackGroupId::new(RACK_GROUP_ID),
+                topology: RackGroupTopology::new("gb200_nvl72"),
+                protocol: Some(model::expected_rack_group::RackGroupProtocol::new(
+                    "NVLINK_V5",
+                )),
+                racks: vec![ExpectedRackGroupRack {
+                    rack_id: RackId::new(RACK_ID),
+                    members: RACK_UNITS
+                        .iter()
+                        .map(|(name, device_type, position)| ExpectedRackGroupMember {
+                            position: Some(u32::from(*position)),
+                            id: format!("{RACK_ID}-{name}"),
+                            device_type: device_type.clone(),
+                            manufacturer: match device_type {
+                                RackCapabilityType::PowerShelf => "LiteOn",
+                                _ => "NVIDIA",
+                            }
+                            .into(),
+                        })
+                        .collect(),
+                }],
+                metadata: Default::default(),
+            },
+        )
+        .await?;
         db::expected_rack::create(
             &mut txn,
             &ExpectedRack {
                 rack_id: RackId::new(RACK_ID),
                 rack_profile_id: RackProfileId::new(PROFILE_ID),
-                rack_group_id: None,
+                rack_group_id: Some(RackGroupId::new(RACK_GROUP_ID)),
                 metadata: Default::default(),
             },
         )
@@ -408,6 +451,7 @@ async fn save_failure_evidence(
 fn core_config(rms_addr: SocketAddr) -> eyre::Result<toml::Table> {
     Ok(toml::from_str(&format!(
         r#"
+        managed_domain = true
         [rms]
         api_url = "https://{rms_addr}"
         enforce_tls = false
@@ -454,6 +498,9 @@ fn core_config(rms_addr: SocketAddr) -> eyre::Result<toml::Table> {
         [rack_state_controller.controller]
         iteration_time = "100ms"
         processor_dispatch_interval = "50ms"
+        [nvlink_domain_state_controller.controller]
+        iteration_time = "100ms"
+        processor_dispatch_interval = "50ms"
         "#,
     ))?)
 }
@@ -465,11 +512,12 @@ fn mat_config(api_url: &str) -> eyre::Result<MachineATronConfig> {
     let rack = RackInfo {
         rack_type: RackType::WiwynnGb200Nvl72,
     };
-    for (name, hw_type, position, dpus) in [
-        ("host", HardwareType::WiwynnGB200Nvl, 11, 2),
-        ("switch", HardwareType::NvidiaSwitchNd5200Ld, 19, 0),
-        ("shelf", HardwareType::LiteOnPowerShelf, 6, 0),
-    ] {
+    for ((name, _, position), (hw_type, dpus)) in RACK_UNITS.iter().zip([
+        (HardwareType::WiwynnGB200Nvl, 2),
+        (HardwareType::NvidiaSwitchNd5200Ld, 0),
+        (HardwareType::LiteOnPowerShelf, 0),
+    ]) {
+        let (name, position) = (*name, *position);
         let mut machine: MachineConfig = toml::from_str(&format!(
             r#"
             host_count = 1
@@ -738,36 +786,40 @@ async fn ready_fingerprint(
     ))
 }
 
-/// Run the native rack workflow after ingestion, including after device-row rebuilds.
-/// Device Ready does not imply rack maintenance has configured the fabric. Scope
+/// Run the Domain workflow after ingestion, including after device-row rebuilds.
+/// Device Ready does not imply Domain maintenance has configured the fabric. Scope
 /// this request to ConfigureNmxCluster so no firmware or power activity is injected.
 async fn configure_fabric(
     env: &IntegrationTestEnvironment,
     client: &CarbideClientT,
 ) -> eyre::Result<Value> {
     let deadline = Instant::now() + CONVERGENCE_TIMEOUT;
-    let initial_version = loop {
-        let (state, version) = rack_state(client).await?;
-        let pending: bool = sqlx::query_scalar(
-            "SELECT config->'maintenance_requested' IS NOT NULL
-                AND config->'maintenance_requested' != 'null'::jsonb FROM racks WHERE id = $1",
-        )
-        .bind(RACK_ID)
-        .fetch_one(&env.db_pool)
-        .await?;
-        if matches!(state, RackState::Ready | RackState::Error { .. }) && !pending {
-            break version;
+    let (domain_id, initial_version) = loop {
+        let domain = domain_state(env).await?;
+        if let Some((domain_id, state, version, pending)) = domain {
+            if matches!(
+                state,
+                NvLinkDomainState::Ready | NvLinkDomainState::Error { .. }
+            ) && !pending
+            {
+                break (domain_id, version);
+            }
+            eyre::ensure!(
+                Instant::now() < deadline,
+                "timed out waiting to configure domain fabric; state: {state:?}, pending: {pending}"
+            );
+        } else {
+            eyre::ensure!(
+                Instant::now() < deadline,
+                "timed out waiting for the rack's NVLink domain"
+            );
         }
-        eyre::ensure!(
-            Instant::now() < deadline,
-            "timed out waiting to configure rack fabric; state: {state:?}, pending: {pending}"
-        );
         sleep(Duration::from_millis(200)).await;
     };
     let history_cutoff: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(id), 0) FROM rack_state_history WHERE object_id = $1",
+        "SELECT COALESCE(MAX(id), 0) FROM nvlink_domain_state_history WHERE object_id = $1",
     )
-    .bind(RACK_ID)
+    .bind(&domain_id)
     .fetch_one(&env.db_pool)
     .await?;
     rpc(client
@@ -787,28 +839,31 @@ async fn configure_fabric(
         }))
     .await?;
     loop {
-        let (state, version) = rack_state(client).await?;
+        let (_, state, version, _) = domain_state(env)
+            .await?
+            .context("rack's NVLink domain disappeared")?;
         eyre::ensure!(
-            version == initial_version || !matches!(state, RackState::Error { .. }),
-            "rack fabric maintenance failed: {state:?}"
+            version == initial_version || !matches!(state, NvLinkDomainState::Error { .. }),
+            "domain fabric maintenance failed: {state:?}"
         );
-        if state == RackState::Ready && version != initial_version {
+        if state == NvLinkDomainState::Ready && version != initial_version {
             let history: Vec<Value> = sqlx::query_scalar(
-                "SELECT state FROM rack_state_history WHERE object_id = $1 AND id > $2 ORDER BY id",
+                "SELECT state FROM nvlink_domain_state_history
+                    WHERE object_id = $1 AND id > $2 ORDER BY id",
             )
-            .bind(RACK_ID)
+            .bind(&domain_id)
             .bind(history_cutoff)
             .fetch_all(&env.db_pool)
             .await?;
             let states = history
                 .iter()
                 .cloned()
-                .map(serde_json::from_value::<RackState>)
+                .map(serde_json::from_value::<NvLinkDomainState>)
                 .collect::<Result<Vec<_>, _>>()?;
             let configured = states.iter().any(|state| {
                 matches!(
                     state,
-                    RackState::Maintenance {
+                    NvLinkDomainState::Maintenance {
                         maintenance_state: RackMaintenanceState::ConfigureNmxCluster { .. }
                     }
                 )
@@ -816,38 +871,46 @@ async fn configure_fabric(
             let completed = states.iter().any(|state| {
                 matches!(
                     state,
-                    RackState::Maintenance {
+                    NvLinkDomainState::Maintenance {
                         maintenance_state: RackMaintenanceState::Completed
                     }
                 )
             });
             if configured && completed {
                 return Ok(
-                    json!({"activity": "ConfigureNmxCluster", "history_cutoff": history_cutoff,
-                    "initial_version": initial_version, "ready_version": version, "history": history}),
+                    json!({"activity": "ConfigureNmxCluster", "domain_id": domain_id,
+                    "history_cutoff": history_cutoff, "initial_version": initial_version,
+                    "ready_version": version, "history": history}),
                 );
             }
         }
         eyre::ensure!(
             Instant::now() < deadline,
-            "timed out waiting for rack fabric maintenance; state: {state:?}"
+            "timed out waiting for domain fabric maintenance; state: {state:?}"
         );
         sleep(Duration::from_millis(200)).await;
     }
 }
 
-async fn rack_state(client: &CarbideClientT) -> eyre::Result<(RackState, String)> {
-    let racks = rpc(client.clone().find_racks_by_ids(forge::RacksByIdsRequest {
-        rack_ids: vec![RackId::new(RACK_ID)],
-    }))
+/// The rack's Domain ID, lifecycle state, state version, and whether a
+/// maintenance request is pending; `None` until the Domain is created.
+async fn domain_state(
+    env: &IntegrationTestEnvironment,
+) -> eyre::Result<Option<(String, NvLinkDomainState, String, bool)>> {
+    let row: Option<(String, Value, String, bool)> = sqlx::query_as(
+        "SELECT id::text, controller_state, COALESCE(controller_state_version, ''),
+            config->'maintenance_requested' IS NOT NULL
+                AND config->'maintenance_requested' != 'null'::jsonb
+            FROM nvlink_domains WHERE rack_group_id = $1 AND deleted IS NULL",
+    )
+    .bind(RACK_GROUP_ID)
+    .fetch_optional(&env.db_pool)
     .await?;
-    let rack = racks.racks.into_iter().next().context("rack is absent")?;
-    let lifecycle = rack
-        .status
-        .context("rack status missing")?
-        .lifecycle
-        .context("rack lifecycle missing")?;
-    Ok((serde_json::from_str(&lifecycle.state)?, lifecycle.version))
+    let Some((id, state, version, pending)) = row else {
+        return Ok(None);
+    };
+    let state: NvLinkDomainState = serde_json::from_value(state)?;
+    Ok(Some((id, state, version, pending)))
 }
 
 fn hardware_identity(handles: &BTreeMap<String, DeviceHandle>) -> Value {

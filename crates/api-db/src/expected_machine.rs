@@ -575,6 +575,24 @@ pub async fn find(
     }
 }
 
+enum ExpectedMachineSelector {
+    Id(Uuid),
+    BmcMacAddress(MacAddress),
+}
+
+/// Resolve a mutation's selector before it takes the table lock needed by writers.
+fn required_selector(req: &ExpectedMachineRequest) -> DatabaseResult<ExpectedMachineSelector> {
+    if let Some(id) = req.id {
+        Ok(ExpectedMachineSelector::Id(id))
+    } else if let Some(mac_address) = req.bmc_mac_address {
+        Ok(ExpectedMachineSelector::BmcMacAddress(mac_address))
+    } else {
+        Err(DatabaseError::InvalidArgument(
+            "either id or bmc_mac_address must be provided".into(),
+        ))
+    }
+}
+
 /// Lock `ids` in a stable order before an atomic inventory batch starts its
 /// physical address work in `txn`. A per-item lock can otherwise wait for a
 /// later machine while holding the allocator lock that its DHCP request needs.
@@ -618,21 +636,7 @@ pub async fn find_for_update(
     txn: &mut PgConnection,
     req: &ExpectedMachineRequest,
 ) -> DatabaseResult<Option<ExpectedMachine>> {
-    // Resolve the selector before taking a table lock so an invalid request
-    // cannot delay a real writer.
-    enum Selector {
-        Id(Uuid),
-        BmcMacAddress(MacAddress),
-    }
-    let selector = if let Some(id) = req.id {
-        Selector::Id(id)
-    } else if let Some(mac_address) = req.bmc_mac_address {
-        Selector::BmcMacAddress(mac_address)
-    } else {
-        return Err(DatabaseError::InvalidArgument(
-            "either id or bmc_mac_address must be provided".into(),
-        ));
-    };
+    let selector = required_selector(req)?;
 
     lock_table_for_update(txn).await?;
 
@@ -641,7 +645,7 @@ pub async fn find_for_update(
     // not compose in one statement, and the child rows do not need locking:
     // reservations are only written while this row lock is held.
     let mut machine: Option<ExpectedMachine> = match selector {
-        Selector::Id(id) => {
+        ExpectedMachineSelector::Id(id) => {
             let query = "SELECT id, bmc_mac_address, bmc_username, bmc_password, serial_number,
                 fallback_dpu_serial_numbers, metadata_name, metadata_description, metadata_labels,
                 sku_id, host_nics, rack_id, default_pause_ingestion_and_poweron, dpf_enabled,
@@ -654,7 +658,7 @@ pub async fn find_for_update(
                 .await
                 .map_err(|err| DatabaseError::query(query, err))?
         }
-        Selector::BmcMacAddress(mac_address) => {
+        ExpectedMachineSelector::BmcMacAddress(mac_address) => {
             let query = "SELECT id, bmc_mac_address, bmc_username, bmc_password, serial_number,
                 fallback_dpu_serial_numbers, metadata_name, metadata_description, metadata_labels,
                 sku_id, host_nics, rack_id, default_pause_ingestion_and_poweron, dpf_enabled,
@@ -683,6 +687,70 @@ pub async fn find_for_update(
     }
 
     Ok(machine)
+}
+
+/// Locks the selected expected machine and returns its stored MAC for the deletion guard.
+pub async fn find_mac_for_delete(
+    txn: &mut PgConnection,
+    req: &ExpectedMachineRequest,
+) -> DatabaseResult<MacAddress> {
+    let selector = required_selector(req)?;
+
+    lock_table_for_update(txn).await?;
+
+    match selector {
+        ExpectedMachineSelector::Id(id) => {
+            let query = "SELECT bmc_mac_address FROM expected_machines WHERE id=$1 FOR UPDATE";
+            sqlx::query_scalar(query)
+                .bind(id)
+                .fetch_optional(txn)
+                .await
+                .map_err(|err| DatabaseError::query(query, err))?
+                .ok_or_else(|| DatabaseError::NotFoundError {
+                    kind: "expected_machine",
+                    id: id.to_string(),
+                })
+        }
+        ExpectedMachineSelector::BmcMacAddress(mac) => {
+            let query =
+                "SELECT bmc_mac_address FROM expected_machines WHERE bmc_mac_address=$1 FOR UPDATE";
+            sqlx::query_scalar(query)
+                .bind(mac)
+                .fetch_optional(txn)
+                .await
+                .map_err(|err| DatabaseError::query(query, err))?
+                .ok_or_else(|| DatabaseError::NotFoundError {
+                    kind: "expected_machine",
+                    id: mac.to_string(),
+                })
+        }
+    }
+}
+
+/// Lists distinct blocking BMC MACs in order so removal can report them consistently.
+/// Do not restrict to Bmc interfaces: ownership means the hardware is in use,
+/// and a pre-ingestion interface may not have its type reconciled yet.
+/// Match explored reports only at an address still assigned to an interface
+/// with the MAC; reports whose interface or address was removed do not block.
+pub async fn find_macs_with_actual_inventory(
+    conn: impl DbReader<'_>,
+    macs: &[MacAddress],
+) -> DatabaseResult<Vec<MacAddress>> {
+    let query = "SELECT DISTINCT mi.mac_address
+        FROM machine_interfaces mi
+        WHERE mi.mac_address = ANY($1)
+          AND (mi.machine_id IS NOT NULL OR EXISTS (
+            SELECT 1
+            FROM machine_interface_addresses mia
+            JOIN explored_endpoints ee ON ee.address = mia.address
+            WHERE mia.interface_id = mi.id
+          ))
+        ORDER BY mi.mac_address";
+    sqlx::query_scalar(query)
+        .bind(macs)
+        .fetch_all(conn)
+        .await
+        .map_err(|err| DatabaseError::query(query, err))
 }
 
 /// delete deletes an expected machine by id if provided, otherwise by bmc_mac_address.
@@ -762,39 +830,34 @@ pub async fn update(txn: &mut PgConnection, machine: &ExpectedMachine) -> Databa
             .map_err(|message| DatabaseError::InvalidArgument(message.to_string()))?;
     }
     macro_rules! update_expected_machine_query {
-        ($where_clause:literal) => {
-            concat!(
+        ($column:literal, $key:expr) => {{
+            let sql = concat!(
                 "UPDATE expected_machines \
-                 SET bmc_username=$1, bmc_password=$2, serial_number=$3, \
-                     fallback_dpu_serial_numbers=$4, metadata_name=$5, metadata_description=$6, \
-                     metadata_labels=$7, sku_id=$8, host_nics=$9::jsonb, rack_id=$10, \
-                     default_pause_ingestion_and_poweron=COALESCE($11, default_pause_ingestion_and_poweron), \
-                     dpf_enabled=COALESCE($12, dpf_enabled), \
-                     bmc_ip_address=$13, \
-                     bmc_retain_credentials=COALESCE($14, bmc_retain_credentials), \
-                     dpu_mode=$15, \
-                     bmc_ip_allocation=$16, \
-                     host_lifecycle_profile=COALESCE($17, host_lifecycle_profile), \
-                     server_name=$18 \
+                 SET bmc_username=$2, bmc_password=$3, serial_number=$4, \
+                     fallback_dpu_serial_numbers=$5, metadata_name=$6, metadata_description=$7, \
+                     metadata_labels=$8, sku_id=$9, host_nics=$10::jsonb, rack_id=$11, \
+                     default_pause_ingestion_and_poweron=COALESCE($12, default_pause_ingestion_and_poweron), \
+                     dpf_enabled=COALESCE($13, dpf_enabled), \
+                     bmc_ip_address=$14, \
+                     bmc_retain_credentials=COALESCE($15, bmc_retain_credentials), \
+                     dpu_mode=$16, \
+                     bmc_ip_allocation=$17, \
+                     host_lifecycle_profile=COALESCE($18, host_lifecycle_profile), \
+                     server_name=$19 \
                  WHERE ",
-                $where_clause,
-                " RETURNING bmc_mac_address",
-            )
-        };
+                $column,
+                "=$1 RETURNING bmc_mac_address",
+            );
+            (sql, sqlx::query_scalar(sql).bind($key))
+        }};
     }
 
-    let (query, target_id) = match machine.id {
-        Some(id) => (
-            update_expected_machine_query!("id=$19::uuid"),
-            id.to_string(),
-        ),
-        None => (
-            update_expected_machine_query!("bmc_mac_address=$19::macaddr"),
-            machine.bmc_mac_address.to_string(),
-        ),
+    let (sql, query) = match machine.id {
+        Some(id) => update_expected_machine_query!("id", id),
+        None => update_expected_machine_query!("bmc_mac_address", machine.bmc_mac_address),
     };
 
-    let updated: Option<(MacAddress,)> = sqlx::query_as(query)
+    let updated: Option<MacAddress> = query
         .bind(&machine.data.bmc_username)
         .bind(&machine.data.bmc_password)
         .bind(&machine.data.serial_number)
@@ -823,15 +886,17 @@ pub async fn update(txn: &mut PgConnection, machine: &ExpectedMachine) -> Databa
                 .then_some(sqlx::types::Json(&machine.data.host_lifecycle_profile)),
         )
         .bind(&machine.data.server_name)
-        .bind(&target_id)
         .fetch_optional(&mut *txn)
         .await
-        .map_err(|err| DatabaseError::query(query, err))?;
+        .map_err(|err| DatabaseError::query(sql, err))?;
 
-    let Some((bmc_mac_address,)) = updated else {
+    let Some(bmc_mac_address) = updated else {
         return Err(DatabaseError::NotFoundError {
             kind: "expected_machine",
-            id: target_id,
+            id: match machine.id {
+                Some(id) => id.to_string(),
+                None => machine.bmc_mac_address.to_string(),
+            },
         });
     };
 

@@ -640,7 +640,7 @@ pub struct HostPrimaryInterfaceSelection {
 #[serde(tag = "state", rename_all = "lowercase")]
 pub enum PreingestionState {
     Initial,
-    /// Check firmware prerequisites after initial NVOS password handling.
+    /// Check firmware prerequisites after switch password and TLS setup.
     CheckFirmware,
     RecheckVersions,
     ScriptRunning,
@@ -729,6 +729,10 @@ pub enum PreingestionState {
     NvosPasswordRotation {
         /// Eligibility check or the captured password operation to resume.
         rotation_state: NvosPasswordRotationState,
+    },
+    /// Replace switch TLS certificates after NVOS password rotation and before firmware work.
+    SwitchCertificateRotation {
+        rotation_state: SwitchCertificateRotationState,
     },
     UpgradeFirmwareWait {
         task_id: String,
@@ -831,6 +835,18 @@ pub enum NvosPasswordRotationState {
         /// same target; `Some` retains the backend job for status polling.
         job_id: Option<String>,
     },
+}
+
+/// Durable progress of switch TLS setup before ingestion.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SwitchCertificateRotationState {
+    /// Remove stale mTLS bindings over SSH. `None` submits the operation;
+    /// `Some` polls the saved job. A restart before saving the ID may resubmit.
+    DisableMtls { job_id: Option<String> },
+    /// Install new certificates after mTLS removal completes.
+    /// `None` submits the operation; `Some` polls the saved job.
+    ConfigureCertificate { job_id: Option<String> },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2277,10 +2293,8 @@ pub struct DriveIdentity {
 
 /// The result of one Redfish machine-setup check.
 ///
-/// `is_done` and `diffs` mirror the vendor result. The evaluated boot interface
-/// records the logical target NICo asked the backend to assess, so a later
-/// controller never has to infer it from endpoint columns that may have changed
-/// after the report was written.
+/// Differences can come from the backend or from Explorer comparing inventory
+/// with NICo policy. An unsupported boot check is a difference, not readiness.
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "PascalCase")]
 pub struct MachineSetupStatus {
@@ -2288,13 +2302,13 @@ pub struct MachineSetupStatus {
     pub diffs: Vec<MachineSetupDiff>,
     /// The logical boot-interface target NICo asked the backend to assess.
     ///
-    /// This does not claim that the backend used every identifier in the
-    /// target: a backend may match with a subset (NvRedfish currently uses the
-    /// MAC) while retaining the requested `Pair` identity. This lives inside
-    /// `MachineSetupStatus` so the report's versioned JSON stores the
-    /// observation and its target together. Reports written before target
-    /// capture leave it as `None`, which tells a later controller not to treat
-    /// the status as evidence for a newly selected interface.
+    /// Site Explorer's IPv4 adapter records the supplied target even when the firmware order
+    /// is unavailable or the platform checks only the network boot group. The
+    /// target is the probe input, not proof that the NIC was first. For example,
+    /// NvRedfish can match by MAC while the report retains the requested `Pair`.
+    /// IPv6 boot-order verification is unsupported: the report includes a setup
+    /// difference and leaves the target unset. Raw Explorer reports also leave
+    /// it unset, as do probes without a target and reports predating target capture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evaluated_boot_interface: Option<MachineBootInterfaceTarget>,
 }

@@ -26,6 +26,7 @@ use carbide_tls::client_config::get_root_ca_path;
 use carbide_uuid::machine::MachineId;
 use eyre::WrapErr;
 use futures::future::try_join_all;
+use machine_a_tron::api_client::ApiClient;
 use machine_a_tron::{
     BmcMockRegistry, ControlState, DeviceHandle, DeviceStatusConfig, DhcpClient, DpuMachineHandle,
     MachineATron, MachineATronConfig, MachineATronContext, SimulatorRegistry, UdpDhcpService,
@@ -226,8 +227,11 @@ pub async fn run_local(
         "Got desired firmware versions from the server",
     );
 
-    let (dhcp_client, dhcp_service) =
-        DhcpClient::start(&app_config, carbide_api_client.clone().into()).await?;
+    let (dhcp_client, dhcp_service) = DhcpClient::start(
+        &app_config,
+        ApiClient::new(carbide_api_client.clone(), &carbide_client_config),
+    )
+    .await?;
 
     let app_context = Arc::new(MachineATronContext {
         bmc_registry: bmc_address_registry.clone(),

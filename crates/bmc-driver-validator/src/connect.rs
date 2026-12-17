@@ -27,7 +27,8 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use bmc_platform::{
-    ClassifyBmcError, Fetched, IpmiOps, PlatformError, PlatformIdentity, ServiceRootIdentity,
+    ClassifyBmcError, Fetched, IpAddressFamily, IpmiOps, PlatformError, PlatformIdentity,
+    ServiceRootIdentity,
 };
 use bmc_runtime::{
     BmcRef, ConnectedBmc, ConnectionManager, CredentialLease, CredentialRequest, EndpointIpmiOps,
@@ -234,6 +235,7 @@ impl Target {
 fn explore_config() -> bmc_explorer::Config<'static, RedfishBmc> {
     bmc_explorer::Config {
         boot_interface_mac: None,
+        boot_address_family: IpAddressFamily::Ipv4,
         error_classifier: &bmc_explorer::nv_redfish_error_class,
         collect_chassis_assembly: &|chassis| {
             HostSerialRules::default().needs_chassis_assembly(&chassis.id)

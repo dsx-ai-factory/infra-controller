@@ -20,11 +20,11 @@ import (
 // checks if the VpcPrefixUpdateRequest type satisfies the MappedNullable interface at compile time
 var _ MappedNullable = &VpcPrefixUpdateRequest{}
 
-// VpcPrefixUpdateRequest Request data for updating a VPC Prefix. Omitting `name` or passing `null` preserves the stored name. The allocated `prefix`, `prefixLength`, and `ipBlockId` are immutable. Omitting `labels` preserves the stored labels.
+// VpcPrefixUpdateRequest Request data for updating a VPC Prefix. Omitting `name` or passing `null` preserves the stored name. The allocated `prefix`, `prefixLength`, and `ipBlockId` are immutable.
 type VpcPrefixUpdateRequest struct {
 	// Name of the VPCPrefix. Omission or `null` preserves the stored name
 	Name NullableString `json:"name,omitempty"`
-	// Update labels of the VPC Prefix. The supplied map replaces all stored labels; an empty object clears them, while omission preserves them
+	// A supplied map replaces all stored labels. An empty object clears them. Omission or `null` preserves them without affecting other fields in the update.
 	Labels map[string]string `json:"labels,omitempty"`
 }
 
@@ -88,9 +88,9 @@ func (o *VpcPrefixUpdateRequest) UnsetName() {
 	o.Name.Unset()
 }
 
-// GetLabels returns the Labels field value if set, zero value otherwise.
+// GetLabels returns the Labels field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *VpcPrefixUpdateRequest) GetLabels() map[string]string {
-	if o == nil || IsNil(o.Labels) {
+	if o == nil {
 		var ret map[string]string
 		return ret
 	}
@@ -133,7 +133,7 @@ func (o VpcPrefixUpdateRequest) ToMap() (map[string]interface{}, error) {
 	if o.Name.IsSet() {
 		toSerialize["name"] = o.Name.Get()
 	}
-	if !IsNil(o.Labels) {
+	if o.Labels != nil {
 		toSerialize["labels"] = o.Labels
 	}
 	return toSerialize, nil

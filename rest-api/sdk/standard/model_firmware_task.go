@@ -35,8 +35,8 @@ type FirmwareTask struct {
 	Targets []FirmwareTaskTargetGroup `json:"targets"`
 	// Identity read failure, or null when the complete selection is available. `Unsupported` means metadata was omitted; `InvalidResponse` means identities were missing or did not match the recorded selection. `NotLinked` means retained inventory could not resolve the selection. Other read failures retain their reported category. No internal UUID substitutes for missing inventory identity.
 	TargetsError NullableFirmwareReadError `json:"targetsError"`
-	// Public task status. `Waiting` and admitted `Pending` both report `Pending`; `Running` does not prove hardware dispatch.
-	Status string `json:"status"`
+	// Public task status; waiting for admission and admitted pending work both report Pending.
+	Status TaskStatus `json:"status"`
 	// Task creation time, or null without a usable timestamp.
 	Created NullableTime `json:"created"`
 	// Last recorded task update time, or null without a usable timestamp.
@@ -51,10 +51,10 @@ type FirmwareTask struct {
 	OverrideReadinessCheck bool `json:"overrideReadinessCheck"`
 	// Whether the request asked to bypass the updater version check. The effect depends on backend support.
 	OverrideVersionCheck bool `json:"overrideVersionCheck"`
-	// Recorded requested execution-window start in Unix seconds. Omitted or stored-zero bounds are null; the requested window does not establish whether the selected backend enforces it.
-	StartTime NullableInt64 `json:"startTime"`
-	// Recorded requested execution-window end in Unix seconds. Omitted or stored-zero bounds are null; the requested window does not establish whether the selected backend enforces it.
-	EndTime NullableInt64 `json:"endTime"`
+	// Requested execution window start as an RFC 3339 UTC timestamp, distinct from `started`. Null when no bound was requested, recorded Unix seconds are zero, or the date falls outside years 0001 through 9999. This value does not establish whether the selected backend enforces the window.
+	RequestedWindowStart NullableTime `json:"requestedWindowStart"`
+	// Requested execution window end as an RFC 3339 UTC timestamp, distinct from `started`. Null when no bound was requested, recorded Unix seconds are zero, or the date falls outside years 0001 through 9999. This value does not establish whether the selected backend enforces the window.
+	RequestedWindowEnd NullableTime `json:"requestedWindowEnd"`
 	// Context for a Flow `Waiting` task, or null for other statuses. A waiting task without supplied context has empty lists and `Unsupported`.
 	WaitingContext NullableFirmwareTaskWaitingContext `json:"waitingContext"`
 }
@@ -65,7 +65,7 @@ type _FirmwareTask FirmwareTask
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewFirmwareTask(id string, rackId NullableString, operation FirmwareTaskOperation, targets []FirmwareTaskTargetGroup, targetsError NullableFirmwareReadError, status string, created NullableTime, updated NullableTime, started NullableTime, requestedTargets NullableFirmwareRequestedTargets, subTargets []string, overrideReadinessCheck bool, overrideVersionCheck bool, startTime NullableInt64, endTime NullableInt64, waitingContext NullableFirmwareTaskWaitingContext) *FirmwareTask {
+func NewFirmwareTask(id string, rackId NullableString, operation FirmwareTaskOperation, targets []FirmwareTaskTargetGroup, targetsError NullableFirmwareReadError, status TaskStatus, created NullableTime, updated NullableTime, started NullableTime, requestedTargets NullableFirmwareRequestedTargets, subTargets []string, overrideReadinessCheck bool, overrideVersionCheck bool, requestedWindowStart NullableTime, requestedWindowEnd NullableTime, waitingContext NullableFirmwareTaskWaitingContext) *FirmwareTask {
 	this := FirmwareTask{}
 	this.Id = id
 	this.RackId = rackId
@@ -80,8 +80,8 @@ func NewFirmwareTask(id string, rackId NullableString, operation FirmwareTaskOpe
 	this.SubTargets = subTargets
 	this.OverrideReadinessCheck = overrideReadinessCheck
 	this.OverrideVersionCheck = overrideVersionCheck
-	this.StartTime = startTime
-	this.EndTime = endTime
+	this.RequestedWindowStart = requestedWindowStart
+	this.RequestedWindowEnd = requestedWindowEnd
 	this.WaitingContext = waitingContext
 	return &this
 }
@@ -220,9 +220,9 @@ func (o *FirmwareTask) SetTargetsError(v FirmwareReadError) {
 }
 
 // GetStatus returns the Status field value
-func (o *FirmwareTask) GetStatus() string {
+func (o *FirmwareTask) GetStatus() TaskStatus {
 	if o == nil {
-		var ret string
+		var ret TaskStatus
 		return ret
 	}
 
@@ -231,7 +231,7 @@ func (o *FirmwareTask) GetStatus() string {
 
 // GetStatusOk returns a tuple with the Status field value
 // and a boolean to check if the value has been set.
-func (o *FirmwareTask) GetStatusOk() (*string, bool) {
+func (o *FirmwareTask) GetStatusOk() (*TaskStatus, bool) {
 	if o == nil {
 		return nil, false
 	}
@@ -239,7 +239,7 @@ func (o *FirmwareTask) GetStatusOk() (*string, bool) {
 }
 
 // SetStatus sets field value
-func (o *FirmwareTask) SetStatus(v string) {
+func (o *FirmwareTask) SetStatus(v TaskStatus) {
 	o.Status = v
 }
 
@@ -419,56 +419,56 @@ func (o *FirmwareTask) SetOverrideVersionCheck(v bool) {
 	o.OverrideVersionCheck = v
 }
 
-// GetStartTime returns the StartTime field value
-// If the value is explicit nil, the zero value for int64 will be returned
-func (o *FirmwareTask) GetStartTime() int64 {
-	if o == nil || o.StartTime.Get() == nil {
-		var ret int64
+// GetRequestedWindowStart returns the RequestedWindowStart field value
+// If the value is explicit nil, the zero value for time.Time will be returned
+func (o *FirmwareTask) GetRequestedWindowStart() time.Time {
+	if o == nil || o.RequestedWindowStart.Get() == nil {
+		var ret time.Time
 		return ret
 	}
 
-	return *o.StartTime.Get()
+	return *o.RequestedWindowStart.Get()
 }
 
-// GetStartTimeOk returns a tuple with the StartTime field value
+// GetRequestedWindowStartOk returns a tuple with the RequestedWindowStart field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
-func (o *FirmwareTask) GetStartTimeOk() (*int64, bool) {
+func (o *FirmwareTask) GetRequestedWindowStartOk() (*time.Time, bool) {
 	if o == nil {
 		return nil, false
 	}
-	return o.StartTime.Get(), o.StartTime.IsSet()
+	return o.RequestedWindowStart.Get(), o.RequestedWindowStart.IsSet()
 }
 
-// SetStartTime sets field value
-func (o *FirmwareTask) SetStartTime(v int64) {
-	o.StartTime.Set(&v)
+// SetRequestedWindowStart sets field value
+func (o *FirmwareTask) SetRequestedWindowStart(v time.Time) {
+	o.RequestedWindowStart.Set(&v)
 }
 
-// GetEndTime returns the EndTime field value
-// If the value is explicit nil, the zero value for int64 will be returned
-func (o *FirmwareTask) GetEndTime() int64 {
-	if o == nil || o.EndTime.Get() == nil {
-		var ret int64
+// GetRequestedWindowEnd returns the RequestedWindowEnd field value
+// If the value is explicit nil, the zero value for time.Time will be returned
+func (o *FirmwareTask) GetRequestedWindowEnd() time.Time {
+	if o == nil || o.RequestedWindowEnd.Get() == nil {
+		var ret time.Time
 		return ret
 	}
 
-	return *o.EndTime.Get()
+	return *o.RequestedWindowEnd.Get()
 }
 
-// GetEndTimeOk returns a tuple with the EndTime field value
+// GetRequestedWindowEndOk returns a tuple with the RequestedWindowEnd field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
-func (o *FirmwareTask) GetEndTimeOk() (*int64, bool) {
+func (o *FirmwareTask) GetRequestedWindowEndOk() (*time.Time, bool) {
 	if o == nil {
 		return nil, false
 	}
-	return o.EndTime.Get(), o.EndTime.IsSet()
+	return o.RequestedWindowEnd.Get(), o.RequestedWindowEnd.IsSet()
 }
 
-// SetEndTime sets field value
-func (o *FirmwareTask) SetEndTime(v int64) {
-	o.EndTime.Set(&v)
+// SetRequestedWindowEnd sets field value
+func (o *FirmwareTask) SetRequestedWindowEnd(v time.Time) {
+	o.RequestedWindowEnd.Set(&v)
 }
 
 // GetWaitingContext returns the WaitingContext field value
@@ -520,8 +520,8 @@ func (o FirmwareTask) ToMap() (map[string]interface{}, error) {
 	toSerialize["subTargets"] = o.SubTargets
 	toSerialize["overrideReadinessCheck"] = o.OverrideReadinessCheck
 	toSerialize["overrideVersionCheck"] = o.OverrideVersionCheck
-	toSerialize["startTime"] = o.StartTime.Get()
-	toSerialize["endTime"] = o.EndTime.Get()
+	toSerialize["requestedWindowStart"] = o.RequestedWindowStart.Get()
+	toSerialize["requestedWindowEnd"] = o.RequestedWindowEnd.Get()
 	toSerialize["waitingContext"] = o.WaitingContext.Get()
 	return toSerialize, nil
 }
@@ -586,11 +586,11 @@ func (o *FirmwareTask) decodeOneOfVariant(data []byte, strict bool) error {
 	if _, exists := allProperties["requestedTargets"]; !exists {
 		return fmt.Errorf("no value given for required property %v", "requestedTargets")
 	}
-	if _, exists := allProperties["startTime"]; !exists {
-		return fmt.Errorf("no value given for required property %v", "startTime")
+	if _, exists := allProperties["requestedWindowStart"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "requestedWindowStart")
 	}
-	if _, exists := allProperties["endTime"]; !exists {
-		return fmt.Errorf("no value given for required property %v", "endTime")
+	if _, exists := allProperties["requestedWindowEnd"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "requestedWindowEnd")
 	}
 	if _, exists := allProperties["waitingContext"]; !exists {
 		return fmt.Errorf("no value given for required property %v", "waitingContext")

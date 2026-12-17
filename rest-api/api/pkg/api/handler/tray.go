@@ -879,7 +879,7 @@ func NewUpdateTrayPowerStateHandler(dbSession *cdb.Session, tc tClient.Client, s
 // @Security ApiKeyAuth
 // @Param org path string true "Name of NGC organization"
 // @Param id path string true "ID of Tray"
-// @Param body body model.APIUpdatePowerStateRequest true "Power control request"
+// @Param body body model.APIUpdateTrayPowerStateRequest true "Power control request"
 // @Success 200 {object} model.APIUpdatePowerStateResponse
 // @Router /v2/org/{org}/nico/tray/{id}/power [patch]
 func (pcth UpdateTrayPowerStateHandler) Handle(c echo.Context) error {
@@ -932,9 +932,10 @@ func (pcth UpdateTrayPowerStateHandler) Handle(c echo.Context) error {
 	cotel.SetAttribute(handlerSpan, attribute.String("tray_id", trayStrID))
 
 	// Parse and validate request body
-	apiRequest := model.APIUpdatePowerStateRequest{}
-	if err := c.Bind(&apiRequest); err != nil {
-		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Failed to parse request data", nil)
+	apiRequest := model.APIUpdateTrayPowerStateRequest{}
+	bindErr := c.Bind(&apiRequest)
+	if bindErr != nil {
+		return firmwareRequestBindError(c, bindErr)
 	}
 	verr := apiRequest.Validate()
 	if verr != nil {
@@ -981,7 +982,7 @@ func (pcth UpdateTrayPowerStateHandler) Handle(c echo.Context) error {
 	}
 
 	flowResp, proxyErr := common.ExecutePowerControlWorkflow(ctx, logger, stc, targetSpec, apiRequest.State,
-		apiRequest.RuleID, apiRequest.OverrideReadinessCheck, fmt.Sprintf("tray-power-state-update-%s-%s", model.PowerControlStateWorkflowToken(apiRequest.State), trayStrID), "Tray", apiRequest.ExecutionMode)
+		apiRequest.RuleID, apiRequest.OverrideReadinessCheck, fmt.Sprintf("tray-power-state-update-%s-%s", model.PowerControlStateWorkflowToken(apiRequest.State), trayStrID), "Tray", apiRequest.ExecutionMode, apiRequest.DeviceCredentialOverrides.ToProto(), site.ID.String())
 	if proxyErr != nil {
 		return cutil.NewAPIErrorResponse(c, proxyErr.Code, proxyErr.Message, nil)
 	}
@@ -1029,8 +1030,9 @@ func (pctbh BatchUpdateTrayPowerStateHandler) Handle(c echo.Context) error {
 
 	// Bind and validate the JSON body
 	var request model.APIBatchUpdateTrayPowerStateRequest
-	if err := c.Bind(&request); err != nil {
-		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Failed to parse request data", nil)
+	bindErr := c.Bind(&request)
+	if bindErr != nil {
+		return firmwareRequestBindError(c, bindErr)
 	}
 	if verr := request.Validate(); verr != nil {
 		logger.Warn().Err(verr).Msg("error validating batch tray power control request")
@@ -1119,7 +1121,7 @@ func (pctbh BatchUpdateTrayPowerStateHandler) Handle(c echo.Context) error {
 	}
 
 	flowResp, proxyErr := common.ExecutePowerControlWorkflow(ctx, logger, stc, targetSpec, request.State,
-		request.RuleID, request.OverrideReadinessCheck, fmt.Sprintf("tray-power-state-batch-update-%s-%s", model.PowerControlStateWorkflowToken(request.State), common.RequestHash(request.Filter)), "Tray", request.ExecutionMode)
+		request.RuleID, request.OverrideReadinessCheck, fmt.Sprintf("tray-power-state-batch-update-%s-%s", model.PowerControlStateWorkflowToken(request.State), common.RequestHash(request.Filter)), "Tray", request.ExecutionMode, request.DeviceCredentialOverrides.ToProto(), site.ID.String())
 	if proxyErr != nil {
 		return cutil.NewAPIErrorResponse(c, proxyErr.Code, proxyErr.Message, nil)
 	}
@@ -1251,7 +1253,7 @@ func (futh UpdateTrayFirmwareHandler) Handle(c echo.Context) error {
 	flowResp, proxyErr := common.ExecuteFirmwareUpdateWorkflow(ctx, logger, stc, targetSpec, apiRequest.Version,
 		apiRequest.Targets, apiRequest.DownloadCredentialsToProto(), apiRequest.DeviceCredentialOverrides.ToProto(), apiRequest.SiteID,
 		apiRequest.RuleID, apiRequest.OverrideReadinessCheck, apiRequest.OverrideVersionCheck,
-		fmt.Sprintf("tray-firmware-update-%s", trayStrID), "Tray", apiRequest.ExecutionMode)
+		fmt.Sprintf("tray-firmware-update-%s", trayStrID), "Tray", apiRequest.ExecutionMode, true)
 	if proxyErr != nil {
 		return cutil.NewAPIErrorResponse(c, proxyErr.Code, proxyErr.Message, nil)
 	}
@@ -1391,7 +1393,7 @@ func (futbh BatchUpdateTrayFirmwareHandler) Handle(c echo.Context) error {
 	flowResp, proxyErr := common.ExecuteFirmwareUpdateWorkflow(ctx, logger, stc, targetSpec, request.Version,
 		request.Targets, request.DownloadCredentialsToProto(), request.DeviceCredentialOverrides.ToProto(), request.SiteID, request.RuleID,
 		request.OverrideReadinessCheck, request.OverrideVersionCheck,
-		fmt.Sprintf("tray-firmware-batch-update-%s", common.RequestHash(request.Filter)), "Tray", request.ExecutionMode)
+		fmt.Sprintf("tray-firmware-batch-update-%s", common.RequestHash(request.Filter)), "Tray", request.ExecutionMode, false)
 	if proxyErr != nil {
 		return cutil.NewAPIErrorResponse(c, proxyErr.Code, proxyErr.Message, nil)
 	}

@@ -28,7 +28,7 @@ type IpBlockCreateRequest struct {
 	Name string `json:"name"`
 	// Description of the IP Block. Tenant requests accept at most 1024 UTF-8 bytes and reject NUL.
 	Description NullableString `json:"description,omitempty"`
-	// String key-value pairs describing IP Block labels. Up to 10 key-value pairs can be specified. Tenant requests require ASCII label keys
+	// String key-value pairs describing IP Block labels. Up to 10 key-value pairs can be specified. Tenant requests require ASCII label keys. Omitting `labels` or sending `null` or an empty object creates the resource without labels.
 	Labels map[string]string `json:"labels,omitempty"`
 	// ID of the site
 	SiteId string `json:"siteId"`
@@ -134,9 +134,9 @@ func (o *IpBlockCreateRequest) UnsetDescription() {
 	o.Description.Unset()
 }
 
-// GetLabels returns the Labels field value if set, zero value otherwise.
+// GetLabels returns the Labels field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *IpBlockCreateRequest) GetLabels() map[string]string {
-	if o == nil || IsNil(o.Labels) {
+	if o == nil {
 		var ret map[string]string
 		return ret
 	}
@@ -300,7 +300,7 @@ func (o IpBlockCreateRequest) ToMap() (map[string]interface{}, error) {
 	if o.Description.IsSet() {
 		toSerialize["description"] = o.Description.Get()
 	}
-	if !IsNil(o.Labels) {
+	if o.Labels != nil {
 		toSerialize["labels"] = o.Labels
 	}
 	toSerialize["siteId"] = o.SiteId

@@ -895,6 +895,6 @@ mod coverage_tests {
             format!("dry run - would have executed: flint -d dev0 -i {img} verify")
         );
 
-        let _ = std::fs::remove_file(&existing);
+        std::fs::remove_file(&existing).ok();
     }
 }

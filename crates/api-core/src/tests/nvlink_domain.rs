@@ -58,8 +58,9 @@ async fn expected_domain_api_lifecycle(pool: sqlx::PgPool) {
     let lifecycle = domain.status.as_ref().unwrap().lifecycle.as_ref().unwrap();
     assert_eq!(lifecycle.state, r#"{"state":"created"}"#);
     assert!(domain.deleted.is_none());
-    let id = domain.id.as_ref().unwrap().value.parse().unwrap();
-    let snapshot = db::nvlink_domain::lifecycle::find_snapshot(&pool, id)
+    let id: carbide_uuid::nvlink::NvLinkDomainId =
+        domain.id.as_ref().unwrap().value.parse().unwrap();
+    let snapshot = db::nvlink_domain::lifecycle::find_snapshot(&pool, &id)
         .await
         .unwrap()
         .unwrap();
@@ -102,9 +103,7 @@ async fn expected_domain_api_lifecycle(pool: sqlx::PgPool) {
     for ids in [
         vec![],
         vec![domain.id.clone().unwrap(); env.api.runtime_config.max_find_by_ids as usize + 1],
-        vec![rpc::common::Uuid {
-            value: "invalid".into(),
-        }],
+        vec![rpc::common::Uuid { value: " ".into() }],
     ] {
         assert_eq!(
             env.api
@@ -119,7 +118,7 @@ async fn expected_domain_api_lifecycle(pool: sqlx::PgPool) {
         .delete_nv_link_domain(Request::new(lookup.clone()))
         .await
         .unwrap();
-    let deleting = db::nvlink_domain::lifecycle::find_snapshot(&pool, id)
+    let deleting = db::nvlink_domain::lifecycle::find_snapshot(&pool, &id)
         .await
         .unwrap()
         .unwrap();
@@ -148,7 +147,16 @@ async fn expected_domain_api_lifecycle(pool: sqlx::PgPool) {
             &env.api.instrumentation,
         )
         .processor_id("domain-api-test".into())
-        .services(Arc::new(NvLinkDomainStateHandlerServices { db_pool: pool }))
+        .services(Arc::new(NvLinkDomainStateHandlerServices {
+            db_pool: pool,
+            rack_profiles: Default::default(),
+            firmware_object_fetcher: Arc::new(reqwest::Client::new()),
+            credential_manager: env.test_credential_manager.clone(),
+            rack_firmware_update_manager: None,
+            nvos_update_manager: None,
+            component_manager: None,
+            switch_mtls_services: Vec::new(),
+        }))
         .state_handler(Arc::new(NvLinkDomainStateHandler))
         .build_for_manual_iterations(CancellationToken::new())
         .unwrap();

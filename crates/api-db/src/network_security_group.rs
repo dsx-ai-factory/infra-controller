@@ -107,12 +107,12 @@ pub async fn find_ids(
     let mut builder =
         sqlx::QueryBuilder::new("SELECT id FROM network_security_groups WHERE deleted is NULL");
 
-    if name.is_some() {
+    if let Some(name) = name {
         builder.push(" AND name = ");
         builder.push_bind(name);
     }
 
-    if tenant_organization_id.is_some() {
+    if let Some(tenant_organization_id) = tenant_organization_id {
         builder.push(" AND tenant_organization_id = ");
         builder.push_bind(tenant_organization_id);
     }
@@ -154,7 +154,7 @@ pub async fn find_by_ids(
     builder.push_bind(network_security_group_ids);
     builder.push(") ");
 
-    if tenant_organization_id.is_some() {
+    if let Some(tenant_organization_id) = tenant_organization_id {
         builder.push(" AND tenant_organization_id = ");
         builder.push_bind(tenant_organization_id);
     }
@@ -203,13 +203,13 @@ pub async fn find_objects_with_attachments(
                 nsg.deleted IS NULL",
     );
 
-    if network_security_group_ids.is_some() {
+    if let Some(network_security_group_ids) = network_security_group_ids {
         builder.push(" AND nsg.id = ANY(");
         builder.push_bind(network_security_group_ids);
         builder.push(") ");
     }
 
-    if tenant_organization_id.is_some() {
+    if let Some(tenant_organization_id) = tenant_organization_id {
         builder.push(" AND nsg.tenant_organization_id = ");
         builder.push_bind(tenant_organization_id);
     }
@@ -286,19 +286,19 @@ pub async fn get_propagation_status<DB: AsDbReader>(
             WHERE TRUE",
     );
 
-    if network_security_group_ids.is_some() {
+    if let Some(network_security_group_ids) = network_security_group_ids {
         vpc_query_builder.push(" AND nsg.id = ANY(");
         vpc_query_builder.push_bind(network_security_group_ids);
         vpc_query_builder.push(") ");
     }
 
-    if vpc_ids.is_some() {
+    if let Some(vpc_ids) = vpc_ids {
         vpc_query_builder.push(" AND v.id = ANY(");
         vpc_query_builder.push_bind(vpc_ids);
         vpc_query_builder.push(") ");
     }
 
-    if tenant_organization_id.is_some() {
+    if let Some(tenant_organization_id) = tenant_organization_id {
         vpc_query_builder.push(" AND nsg.tenant_organization_id = ");
         vpc_query_builder.push_bind(tenant_organization_id);
     }
@@ -426,19 +426,19 @@ pub async fn get_propagation_status<DB: AsDbReader>(
             JOIN network_security_groups nsg on nsg.id=i.network_security_group_id
             WHERE i.deleted IS NULL");
 
-    if network_security_group_ids.is_some() {
+    if let Some(network_security_group_ids) = network_security_group_ids {
         instance_query_builder.push(" AND nsg.id = ANY(");
         instance_query_builder.push_bind(network_security_group_ids);
         instance_query_builder.push(") ");
     }
 
-    if instance_ids.is_some() {
+    if let Some(instance_ids) = instance_ids {
         instance_query_builder.push(" AND i.id = ANY(");
         instance_query_builder.push_bind(instance_ids);
         instance_query_builder.push(") ");
     }
 
-    if tenant_organization_id.is_some() {
+    if let Some(tenant_organization_id) = tenant_organization_id {
         instance_query_builder.push(" AND nsg.tenant_organization_id = ");
         instance_query_builder.push_bind(tenant_organization_id);
     }

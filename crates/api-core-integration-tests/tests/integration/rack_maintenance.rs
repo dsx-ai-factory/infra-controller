@@ -27,15 +27,18 @@ use carbide_test_harness::test_support::mac_address_pool::{
     EXPECTED_SWITCH_BMC_MAC_ADDRESS_POOL, EXPECTED_SWITCH_NVOS_MAC_ADDRESS_POOL,
 };
 use carbide_test_harness::test_support::switch::attach_switches_with_nvos_credentials as attach_switches;
+use carbide_uuid::nvlink::NvLinkDomainId;
 use carbide_uuid::rack::{RackId, RackProfileId};
 use carbide_uuid::switch::SwitchId;
-use db::db_read::DbReader;
-use db::{ObjectColumnFilter, TransactionVending as _, rack as db_rack};
+use db::nvlink_domain::lifecycle;
+use db::{TransactionVending as _, rack as db_rack};
 use model::expected_switch::{ExpectedNvosInterface, ExpectedSwitch};
 use model::metadata::Metadata;
-use model::rack::{
-    FirmwareUpgradeState, MaintenanceActivity, Rack, RackConfig, RackMaintenanceState, RackState,
+use model::nvlink_domain::{
+    NvLinkDomain, NvLinkDomainMember, NvLinkDomainMemberType, NvLinkDomainSnapshot,
+    NvLinkDomainState,
 };
+use model::rack::{FirmwareUpgradeState, MaintenanceActivity, RackConfig, RackMaintenanceState};
 use tonic::Request;
 
 /// Builds six expected-switch models without creating database records.
@@ -153,28 +156,80 @@ async fn create_ready_rack_with_switches(
 
     let switch_ids = attach_switches_with_nvos_credentials(env, &rack_id, count).await?;
 
+    // Rack maintenance runs in the rack's NVLink Domain.
     let mut txn = pool.txn_begin().await?;
-    let rack = get_db_rack(txn.as_mut(), &rack_id).await;
-    let updated = db_rack::try_update_controller_state(
-        txn.as_mut(),
-        &rack_id,
-        rack.controller_state.version,
-        rack.controller_state.version.increment(),
-        &RackState::Ready,
-    )
-    .await?;
-    assert_eq!(updated, db::ConditionalWrite::Applied(()));
+    create_domain(txn.as_mut(), &rack_id, NvLinkDomainState::Ready).await?;
     txn.commit().await?;
 
     Ok((rack_id, switch_ids))
 }
 
-async fn get_db_rack(db: impl DbReader<'_>, rack_id: &RackId) -> Rack {
-    db_rack::find_by(db, ObjectColumnFilter::One(db_rack::IdColumn, rack_id))
-        .await
-        .unwrap()
-        .pop()
-        .unwrap()
+/// Creates a rack group holding `rack_id` and a Domain with a compute position
+/// in it, moved to `state`.
+async fn create_domain(
+    txn: &mut sqlx::PgConnection,
+    rack_id: &RackId,
+    state: NvLinkDomainState,
+) -> Result<NvLinkDomainId, Box<dyn std::error::Error>> {
+    let group_id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO expected_rack_groups (rack_group_id, topology, racks) VALUES ($1, 'topology', $2)",
+    )
+    .bind(&group_id)
+    .bind(serde_json::json!([{"rack_id": rack_id, "members": []}]))
+    .execute(&mut *txn)
+    .await?;
+    let domain = NvLinkDomain {
+        id: NvLinkDomainId::new(uuid::Uuid::new_v4().to_string()),
+        rack_group_id: group_id.parse().expect("a UUID is a valid rack group ID"),
+        name: None,
+        members: vec![NvLinkDomainMember {
+            rack_index: 0,
+            slot_index: 1,
+            component_type: NvLinkDomainMemberType::Compute,
+        }],
+    };
+    lifecycle::create(&mut *txn, &domain).await?;
+    set_domain_state(txn, &domain.id, state).await?;
+    Ok(domain.id)
+}
+
+async fn set_domain_state(
+    txn: &mut sqlx::PgConnection,
+    domain_id: &NvLinkDomainId,
+    state: NvLinkDomainState,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let version = lifecycle::find_snapshot(&mut *txn, domain_id)
+        .await?
+        .ok_or_else(|| eyre::eyre!("domain {domain_id} exists"))?
+        .controller_state
+        .version;
+    assert_eq!(
+        lifecycle::try_update_controller_state(
+            txn,
+            domain_id,
+            version,
+            version.increment(),
+            &state
+        )
+        .await?,
+        db::ConditionalWrite::Applied(())
+    );
+    Ok(())
+}
+
+/// The one Domain owning `rack_id`'s maintenance.
+async fn rack_domain(pool: &sqlx::PgPool, rack_id: &RackId) -> NvLinkDomainSnapshot {
+    let ids = db::nvlink_domain::members::domain_ids_for_rack(
+        &mut db::db_read::PgPoolReader::from(pool.clone()),
+        rack_id,
+    )
+    .await
+    .unwrap();
+    let [id] = ids.as_slice() else {
+        panic!("rack {rack_id} must belong to one Domain, found {ids:?}");
+    };
+    lifecycle::find_snapshot(pool, id).await.unwrap().unwrap()
 }
 
 #[sqlx_test]
@@ -205,11 +260,12 @@ async fn test_on_demand_rack_maintenance_schedules_nvos_only_scope(
         }))
         .await?;
 
-    let rack = get_db_rack(&env.pool, &rack_id).await;
-    let scope = rack
+    let scope = rack_domain(&env.pool, &rack_id)
+        .await
         .config
         .maintenance_requested
-        .expect("maintenance should be scheduled");
+        .clone()
+        .expect("maintenance should be scheduled on the Domain");
     assert_eq!(scope.switch_ids, vec![switch_id]);
     assert_eq!(scope.activities.len(), 1);
     assert!(matches!(
@@ -247,11 +303,12 @@ async fn test_on_demand_rack_maintenance_schedules_configure_nmx_cluster_only_sc
         }))
         .await?;
 
-    let rack = get_db_rack(&env.pool, &rack_id).await;
-    let scope = rack
+    let scope = rack_domain(&env.pool, &rack_id)
+        .await
         .config
         .maintenance_requested
-        .expect("maintenance should be scheduled");
+        .clone()
+        .expect("maintenance should be scheduled on the Domain");
     assert_eq!(scope.switch_ids, vec![switch_id]);
     assert_eq!(scope.activities.len(), 1);
     assert!(matches!(
@@ -304,11 +361,12 @@ async fn test_on_demand_rack_maintenance_schedules_firmware_and_nvos_scope(
         }))
         .await?;
 
-    let rack = get_db_rack(&env.pool, &rack_id).await;
-    let scope = rack
+    let scope = rack_domain(&env.pool, &rack_id)
+        .await
         .config
         .maintenance_requested
-        .expect("maintenance should be scheduled");
+        .clone()
+        .expect("maintenance should be scheduled on the Domain");
     assert_eq!(scope.switch_ids, vec![switch_id]);
     assert_eq!(scope.activities.len(), 2);
     assert!(matches!(
@@ -412,23 +470,18 @@ async fn test_terminate_rack_maintenance_latches_request_and_cleans_access_token
         .expect_err("Ready rack should reject maintenance termination");
     assert_eq!(error.code(), tonic::Code::InvalidArgument);
 
+    let domain_id = rack_domain(&pool, &rack_id).await.domain.id;
     let mut txn = pool.txn_begin().await?;
-    let rack = get_db_rack(txn.as_mut(), &rack_id).await;
-    assert_eq!(
-        db_rack::try_update_controller_state(
-            txn.as_mut(),
-            &rack_id,
-            rack.controller_state.version,
-            rack.controller_state.version.increment(),
-            &RackState::Maintenance {
-                maintenance_state: RackMaintenanceState::FirmwareUpgrade {
-                    rack_firmware_upgrade: FirmwareUpgradeState::WaitForComplete,
-                },
+    set_domain_state(
+        txn.as_mut(),
+        &domain_id,
+        NvLinkDomainState::Maintenance {
+            maintenance_state: RackMaintenanceState::FirmwareUpgrade {
+                rack_firmware_upgrade: FirmwareUpgradeState::WaitForComplete,
             },
-        )
-        .await?,
-        db::ConditionalWrite::Applied(())
-    );
+        },
+    )
+    .await?;
     txn.commit().await?;
 
     env.api
@@ -450,12 +503,12 @@ async fn test_terminate_rack_maintenance_latches_request_and_cleans_access_token
     // idempotent.
     env.api.terminate_rack_maintenance(request()).await?;
 
-    let rack = get_db_rack(&env.pool, &rack_id).await;
+    let domain = rack_domain(&env.pool, &rack_id).await;
     assert!(matches!(
-        rack.controller_state.value,
-        RackState::Maintenance { .. }
+        domain.controller_state.value,
+        NvLinkDomainState::Maintenance { .. }
     ));
-    assert!(rack.config.maintenance_termination_requested);
+    assert!(domain.config.maintenance_termination_requested);
     assert!(
         env.test_credential_manager
             .get_credentials(&CredentialKey::RackMaintenanceAccessToken {
