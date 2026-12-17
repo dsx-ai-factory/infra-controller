@@ -148,6 +148,8 @@ receivers:
             #   - interface errors
             #   - interface drops
             #   - named Weave and xplane flow packet/byte counters
+            #   - Spectrum-X congestion control (ppcc_eth) RTT, rate and plane counters
+            #   - ethtool packet, priority 0/3 byte, pause and ECN-mark counters
             #
             # 'regex: >-' syntax converts newlines into single space, which the
             # Prometheus regular expression parser can't handle. The multiline
@@ -159,7 +161,22 @@ receivers:
                 link_downed|\
                 link_error_recovery|\
                 .*_eth_(?:rx|tx)(?:_.*)?_errors|\
-                .*_eth_(?:rx|tx)_dropped);.*|\
+                .*_eth_(?:rx|tx)_dropped|\
+                NUM_RTT_COUNTER|\
+                SUM_RTT_COUNTER|\
+                NUM_RATE_COUNTER|\
+                SUM_RATE_COUNTER|\
+                RTT_TIMEOUT_COUNTER|\
+                TX_DEC_COUNTER|\
+                NOT_VLD_RTT_COUNTER|\
+                CNP_HANDLE_COUNTER|\
+                PLANE_UP_COUNTER|\
+                PLANE_DOWN_COUNTER|\
+                (?:rx|tx)_packets|\
+                (?:rx|tx)_prio[03]_bytes|\
+                rx_discards_phy|\
+                rx_prio3_marked|\
+                (?:rx|tx)_prio3_pause(?:_duration)?);.*|\
                 ovs_vswitchd_flow_(?:packets|bytes)_total;\
                 (?:weave_(?:host_(?:tx|rx)|tx_(?:sent|dropped)|rx_(?:dropped|decap|vni_mismatch))|\
                 xplane_(?:dropped|non_diverted|diverted)))$"
