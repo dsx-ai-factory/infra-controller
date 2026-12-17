@@ -143,6 +143,10 @@ controls the YAML→JSON name mapping.
 {{- $socketType := default "udp" $ic.dhcpSocketType -}}
 {{- $ld := default (dict) $k.leaseDatabase -}}
 {{- $mt := default (dict) $k.multiThreading -}}
+{{- $threadPoolSize := $mt.threadPoolSize -}}
+{{- if kindIs "invalid" $threadPoolSize -}}
+{{- $threadPoolSize = 4 -}}
+{{- end -}}
 {{- $subnets := default (list) $k.subnet4 -}}
 {{- $subnetIds := dict -}}
 {{- range $s := $subnets -}}
@@ -212,7 +216,7 @@ controls the YAML→JSON name mapping.
 {{- if $mt.enabled }}
     "multi-threading": {
       "enable-multi-threading": true,
-      "thread-pool-size": {{ default 4 $mt.threadPoolSize | toJson }},
+      "thread-pool-size": {{ $threadPoolSize | toJson }},
       "packet-queue-size": {{ default 28 $mt.packetQueueSize | toJson }}
     },
 {{- else }}

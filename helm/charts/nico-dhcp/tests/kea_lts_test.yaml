@@ -43,15 +43,46 @@ tests:
       dhcp.v6ServerIdentifier: "020000000001"
       config.kea.multiThreading.enabled: true
       config.kea.multiThreading.threadPoolSize: 8
+      config.kea.multiThreading.packetQueueSize: 56
     asserts:
       - matchRegex:
           path: data["kea_config.json"]
-          pattern: '"enable-multi-threading": true,\s*"thread-pool-size": 8,\s*"packet-queue-size": 28\s*}'
+          pattern: '"enable-multi-threading": true,\s*"thread-pool-size": 8,\s*"packet-queue-size": 56\s*}'
         template: configmap.yaml
       - matchRegex:
           path: data["kea_config6.json"]
           pattern: '"enable-multi-threading": false'
         template: configmap-v6.yaml
+
+  - it: falls back to 4 threads and a queue of 28 when the sizes are omitted
+    template: configmap.yaml
+    set:
+      config.kea.multiThreading.enabled: true
+      config.kea.multiThreading.threadPoolSize: null
+      config.kea.multiThreading.packetQueueSize: null
+    asserts:
+      - matchRegex:
+          path: data["kea_config.json"]
+          pattern: '"thread-pool-size": 4,\s*"packet-queue-size": 28\s*}'
+
+  - it: keeps an explicit zero thread pool so Kea sizes it automatically
+    template: configmap.yaml
+    set:
+      config.kea.multiThreading.enabled: true
+      config.kea.multiThreading.threadPoolSize: 0
+    asserts:
+      - matchRegex:
+          path: data["kea_config.json"]
+          pattern: '"thread-pool-size": 0,'
+
+  - it: keeps multi-threading off for a null multiThreading block
+    template: configmap.yaml
+    set:
+      config.kea.multiThreading: null
+    asserts:
+      - matchRegex:
+          path: data["kea_config.json"]
+          pattern: '"multi-threading": \{ "enable-multi-threading": false \}'
 
   - it: retains explicit subnet IDs independently of list order
     template: configmap.yaml
