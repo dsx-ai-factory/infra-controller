@@ -42,7 +42,7 @@ use carbide_network::ip::prefix::{IpNet, aggregate};
 use carbide_network::virtualization::RouteTargetContributions;
 use carbide_nvlink_manager::config::NvLinkConfig;
 use carbide_preingestion_manager::PreingestionManagerConfig;
-use carbide_rack_controller::config::{RackValidationConfig, RmsConfig};
+use carbide_rack_controller::config::RmsConfig;
 use carbide_site_explorer::config::SiteExplorerConfig;
 use carbide_state_controller_common::config::StateControllerConfig;
 use carbide_utils::config::{as_duration, as_option_duration, as_std_duration};
@@ -662,7 +662,7 @@ pub struct CarbideConfig {
     pub rack_state_controller: RackStateControllerConfig,
 
     /// Create a default NVLink Domain for each expected rack group that has no Domain.
-    #[serde(default)]
+    #[serde(default = "default_to_true")]
     pub managed_domain: bool,
 
     /// NVLink Domain controller scheduling, independent of the Rack controller.
@@ -756,11 +756,13 @@ pub struct CarbideConfig {
     #[serde(default)]
     pub machine_validation_config: MachineValidationConfig,
 
-    /// Rack-level validation configuration. Runs
-    /// multi-node partition tests after firmware upgrade
-    /// and maintenance to verify rack health.
-    #[serde(default)]
-    pub rack_validation_config: RackValidationConfig,
+    /// Deprecated compatibility key. Rack validation was removed, so this
+    /// section no longer affects runtime behavior. It remains accepted so
+    /// strict unknown-field validation does not block upgrades from
+    /// configurations that still contain it.
+    #[doc(hidden)]
+    #[serde(default, rename = "rack_validation_config", skip_serializing)]
+    pub deprecated_rack_validation_config: Option<serde::de::IgnoredAny>,
 
     /// Machine identity (SPIFFE JWT-SVID) settings,
     /// used by `SignMachineIdentity` to issue short-lived
@@ -5346,7 +5348,7 @@ impl From<CarbideConfig> for rpc::forge::RuntimeConfig {
             max_find_by_ids: value.max_find_by_ids,
             dpu_network_pinger_type: value.dpu_network_monitor_pinger_type,
             machine_validation_enabled: value.machine_validation_config.enabled,
-            rack_validation_enabled: value.rack_validation_config.enabled,
+            rack_validation_enabled: false,
             bom_validation_enabled: value.bom_validation.enabled,
             bom_validation_ignore_unassigned_machines: value
                 .bom_validation

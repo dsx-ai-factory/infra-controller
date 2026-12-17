@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 
-use carbide_uuid::nvlink::{NvLinkDomainId, NvLinkLogicalPartitionId};
+use carbide_uuid::nvlink::{NvLinkFabricId, NvLinkLogicalPartitionId};
 use config_version::Versioned;
 use serde::{Deserialize, Serialize};
 
@@ -78,7 +78,7 @@ impl InstanceNvLinkStatus {
                     configs_synced = SyncState::Pending;
                     InstanceNvLinkGpuStatus {
                         logical_partition_id: None,
-                        domain_id: NvLinkDomainId::default(),
+                        domain_id: NvLinkFabricId::default(),
                         gpu_guid: "".to_string(), // just an empty string as status is not ready yet
                     }
                 }
@@ -98,7 +98,7 @@ impl InstanceNvLinkStatus {
                 .iter()
                 .map(|cfg| InstanceNvLinkGpuStatus {
                     logical_partition_id: None,
-                    domain_id: NvLinkDomainId::default(),
+                    domain_id: NvLinkFabricId::default(),
                     gpu_guid: cfg.device_instance.to_string(), // just fill it with the index as status is not ready.
                 })
                 .collect(),
@@ -110,6 +110,6 @@ impl InstanceNvLinkStatus {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstanceNvLinkGpuStatus {
     pub gpu_guid: String,
-    pub domain_id: NvLinkDomainId,
+    pub domain_id: NvLinkFabricId,
     pub logical_partition_id: Option<NvLinkLogicalPartitionId>,
 }

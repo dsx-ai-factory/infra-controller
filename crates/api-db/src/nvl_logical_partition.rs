@@ -520,7 +520,7 @@ mod tests {
                 name: model::nvl_partition::NvlPartitionName::try_from("stale".to_string())
                     .unwrap(),
                 logical_partition_id: referenced,
-                domain_uuid: carbide_uuid::nvlink::NvLinkDomainId::new(),
+                domain_uuid: carbide_uuid::nvlink::NvLinkFabricId::new(),
                 nmx_c_partition_id: 1,
                 multicast_groups_limit: None,
             },
@@ -586,7 +586,7 @@ mod tests {
                 name: model::nvl_partition::NvlPartitionName::try_from("in-flight".to_string())
                     .unwrap(),
                 logical_partition_id: referenced,
-                domain_uuid: carbide_uuid::nvlink::NvLinkDomainId::new(),
+                domain_uuid: carbide_uuid::nvlink::NvLinkFabricId::new(),
                 nmx_c_partition_id: 1,
                 multicast_groups_limit: None,
             },

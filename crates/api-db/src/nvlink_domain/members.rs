@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 
 use carbide_uuid::machine::{HostMachineId, MachineId};
+use carbide_uuid::nvlink::NvLinkDomainId;
 use carbide_uuid::rack::{RackGroupId, RackId};
 use carbide_uuid::switch::SwitchId;
 use config_version::{ConfigVersion, Versioned};
@@ -16,7 +17,6 @@ use model::machine::ManagedHostState;
 use model::nvlink_domain::{NvLinkDomain, NvLinkDomainMember, NvLinkDomainMemberType};
 use model::switch::SwitchControllerState;
 use sqlx::types::Json;
-use uuid::Uuid;
 
 use crate::db_read::AsDbReader;
 use crate::{DatabaseError, DatabaseResult};
@@ -55,7 +55,7 @@ pub struct ResolvedNvLinkDomainMember {
 #[derive(Clone, Debug)]
 pub struct ResolvedNvLinkDomain {
     /// Declaration identity. Not the domain UUID NMX-C reports in Hello.
-    pub id: Uuid,
+    pub id: NvLinkDomainId,
     /// Physical inventory group the declared positions index into.
     pub rack_group_id: RackGroupId,
     /// Every declared position, in declaration order.
@@ -84,7 +84,7 @@ impl ResolvedNvLinkDomain {
 #[derive(Clone, Debug)]
 pub struct UnresolvedNvLinkDomain {
     /// Declaration identity.
-    pub id: Uuid,
+    pub id: NvLinkDomainId,
     /// Why the declaration could not be resolved against inventory.
     pub reason: String,
 }
@@ -262,6 +262,31 @@ pub async fn resolve_domain_members<DB: AsDbReader>(
     Ok(members)
 }
 
+/// `domains` with their members placed onto the rack group's racks, or the
+/// reason they cannot be placed. Placement does not read tray inventory.
+async fn place_domains<DB: AsDbReader>(
+    db: &mut DB,
+    domains: Vec<NvLinkDomain>,
+) -> DatabaseResult<
+    Vec<(
+        NvLinkDomain,
+        Result<Vec<ResolvedNvLinkDomainMember>, String>,
+    )>,
+> {
+    let groups = rack_groups(db, &domains).await?;
+
+    Ok(domains
+        .into_iter()
+        .map(|domain| {
+            let placed = groups
+                .get(&domain.rack_group_id)
+                .ok_or_else(|| format!("rack group {} not found", domain.rack_group_id))
+                .and_then(|group| member_racks(&domain, group));
+            (domain, placed)
+        })
+        .collect())
+}
+
 /// Resolve every Domain without a pending deletion in one inventory pass.
 ///
 /// Uses the same rack-index mapping and position matching as
@@ -277,27 +302,10 @@ pub async fn resolve_domain_members<DB: AsDbReader>(
 pub async fn resolve_all_domain_members<DB: AsDbReader>(
     db: &mut DB,
 ) -> DatabaseResult<ResolvedNvLinkDomains> {
-    let domains = super::find_not_deleted(db.as_db_reader()).await?;
-    let mut group_ids: Vec<RackGroupId> = domains
-        .iter()
-        .map(|domain| domain.rack_group_id.clone())
-        .collect();
-    group_ids.sort();
-    group_ids.dedup();
-    let groups: HashMap<RackGroupId, ExpectedRackGroup> =
-        crate::expected_rack_group::find_by_ids(db.as_db_reader(), &group_ids)
-            .await?
-            .into_iter()
-            .map(|group| (group.rack_group_id.clone(), group))
-            .collect();
-
     let mut result = ResolvedNvLinkDomains::default();
     let mut pending: Vec<(ResolvedNvLinkDomain, Vec<TrayPosition>)> = Vec::new();
-    for domain in domains {
-        let placed = groups
-            .get(&domain.rack_group_id)
-            .ok_or_else(|| format!("rack group {} not found", domain.rack_group_id))
-            .and_then(|group| member_racks(&domain, group));
+    let domains = super::find_not_deleted(db.as_db_reader()).await?;
+    for (domain, placed) in place_domains(db, domains).await? {
         match placed {
             Ok(members) => {
                 let positions = tray_positions(&members);
@@ -382,6 +390,91 @@ fn attach_trays(
         member.tray = inventory.get(position)?;
     }
     Ok(())
+}
+
+/// Racks in which `domain` declares at least one position, sorted. Positions
+/// whose rack index is outside the rack group are skipped, and a missing rack
+/// group declares no racks. Tray inventory is not read.
+pub async fn declared_rack_ids<DB: AsDbReader>(
+    db: &mut DB,
+    domain: &NvLinkDomain,
+) -> DatabaseResult<Vec<RackId>> {
+    let groups = rack_groups(db, std::slice::from_ref(domain)).await?;
+    Ok(declared_racks(domain, &groups))
+}
+
+/// Every rack a Domain declares a position in, mapped to those Domains sorted
+/// by ID. A Domain pending deletion still counts until it is removed, a Domain
+/// counts whether or not its trays are discovered, and a position that cannot
+/// be placed onto the rack group does not hide the Domain's other positions.
+pub async fn domain_ids_by_rack<DB: AsDbReader>(
+    db: &mut DB,
+) -> DatabaseResult<HashMap<RackId, Vec<NvLinkDomainId>>> {
+    let domains = super::find_all(db.as_db_reader()).await?;
+    let groups = rack_groups(db, &domains).await?;
+    let mut owners: HashMap<RackId, Vec<NvLinkDomainId>> = HashMap::new();
+    for domain in &domains {
+        for rack_id in declared_racks(domain, &groups) {
+            owners.entry(rack_id).or_default().push(domain.id.clone());
+        }
+    }
+    for ids in owners.values_mut() {
+        ids.sort();
+    }
+    Ok(owners)
+}
+
+/// Domains that declare a position in `rack_id`, sorted by ID, under the rules
+/// of [`domain_ids_by_rack`].
+pub async fn domain_ids_for_rack<DB: AsDbReader>(
+    db: &mut DB,
+    rack_id: &RackId,
+) -> DatabaseResult<Vec<NvLinkDomainId>> {
+    Ok(domain_ids_by_rack(db)
+        .await?
+        .remove(rack_id)
+        .unwrap_or_default())
+}
+
+async fn rack_groups<DB: AsDbReader>(
+    db: &mut DB,
+    domains: &[NvLinkDomain],
+) -> DatabaseResult<HashMap<RackGroupId, ExpectedRackGroup>> {
+    let mut group_ids: Vec<RackGroupId> = domains
+        .iter()
+        .map(|domain| domain.rack_group_id.clone())
+        .collect();
+    group_ids.sort();
+    group_ids.dedup();
+    Ok(
+        crate::expected_rack_group::find_by_ids(db.as_db_reader(), &group_ids)
+            .await?
+            .into_iter()
+            .map(|group| (group.rack_group_id.clone(), group))
+            .collect(),
+    )
+}
+
+fn declared_racks(
+    domain: &NvLinkDomain,
+    groups: &HashMap<RackGroupId, ExpectedRackGroup>,
+) -> Vec<RackId> {
+    let Some(group) = groups.get(&domain.rack_group_id) else {
+        return Vec::new();
+    };
+    let mut racks = domain
+        .members
+        .iter()
+        .filter_map(|member| {
+            usize::try_from(member.rack_index)
+                .ok()
+                .and_then(|index| group.racks.get(index))
+                .map(|rack| rack.rack_id.clone())
+        })
+        .collect::<Vec<_>>();
+    racks.sort();
+    racks.dedup();
+    racks
 }
 
 /// Find an actual tray by rack, component type, and slot_number (SlotID).

@@ -828,39 +828,34 @@ pub async fn update(txn: &mut PgConnection, machine: &ExpectedMachine) -> Databa
             .map_err(|message| DatabaseError::InvalidArgument(message.to_string()))?;
     }
     macro_rules! update_expected_machine_query {
-        ($where_clause:literal) => {
-            concat!(
+        ($column:literal, $key:expr) => {{
+            let sql = concat!(
                 "UPDATE expected_machines \
-                 SET bmc_username=$1, bmc_password=$2, serial_number=$3, \
-                     fallback_dpu_serial_numbers=$4, metadata_name=$5, metadata_description=$6, \
-                     metadata_labels=$7, sku_id=$8, host_nics=$9::jsonb, rack_id=$10, \
-                     default_pause_ingestion_and_poweron=COALESCE($11, default_pause_ingestion_and_poweron), \
-                     dpf_enabled=COALESCE($12, dpf_enabled), \
-                     bmc_ip_address=$13, \
-                     bmc_retain_credentials=COALESCE($14, bmc_retain_credentials), \
-                     dpu_mode=$15, \
-                     bmc_ip_allocation=$16, \
-                     host_lifecycle_profile=COALESCE($17, host_lifecycle_profile), \
-                     server_name=$18 \
+                 SET bmc_username=$2, bmc_password=$3, serial_number=$4, \
+                     fallback_dpu_serial_numbers=$5, metadata_name=$6, metadata_description=$7, \
+                     metadata_labels=$8, sku_id=$9, host_nics=$10::jsonb, rack_id=$11, \
+                     default_pause_ingestion_and_poweron=COALESCE($12, default_pause_ingestion_and_poweron), \
+                     dpf_enabled=COALESCE($13, dpf_enabled), \
+                     bmc_ip_address=$14, \
+                     bmc_retain_credentials=COALESCE($15, bmc_retain_credentials), \
+                     dpu_mode=$16, \
+                     bmc_ip_allocation=$17, \
+                     host_lifecycle_profile=COALESCE($18, host_lifecycle_profile), \
+                     server_name=$19 \
                  WHERE ",
-                $where_clause,
-                " RETURNING bmc_mac_address",
-            )
-        };
+                $column,
+                "=$1 RETURNING bmc_mac_address",
+            );
+            (sql, sqlx::query_scalar(sql).bind($key))
+        }};
     }
 
-    let (query, target_id) = match machine.id {
-        Some(id) => (
-            update_expected_machine_query!("id=$19::uuid"),
-            id.to_string(),
-        ),
-        None => (
-            update_expected_machine_query!("bmc_mac_address=$19::macaddr"),
-            machine.bmc_mac_address.to_string(),
-        ),
+    let (sql, query) = match machine.id {
+        Some(id) => update_expected_machine_query!("id", id),
+        None => update_expected_machine_query!("bmc_mac_address", machine.bmc_mac_address),
     };
 
-    let updated: Option<(MacAddress,)> = sqlx::query_as(query)
+    let updated: Option<MacAddress> = query
         .bind(&machine.data.bmc_username)
         .bind(&machine.data.bmc_password)
         .bind(&machine.data.serial_number)
@@ -889,15 +884,17 @@ pub async fn update(txn: &mut PgConnection, machine: &ExpectedMachine) -> Databa
                 .then_some(sqlx::types::Json(&machine.data.host_lifecycle_profile)),
         )
         .bind(&machine.data.server_name)
-        .bind(&target_id)
         .fetch_optional(&mut *txn)
         .await
-        .map_err(|err| DatabaseError::query(query, err))?;
+        .map_err(|err| DatabaseError::query(sql, err))?;
 
-    let Some((bmc_mac_address,)) = updated else {
+    let Some(bmc_mac_address) = updated else {
         return Err(DatabaseError::NotFoundError {
             kind: "expected_machine",
-            id: target_id,
+            id: match machine.id {
+                Some(id) => id.to_string(),
+                None => machine.bmc_mac_address.to_string(),
+            },
         });
     };
 

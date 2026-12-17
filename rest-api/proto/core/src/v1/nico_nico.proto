@@ -14001,7 +14001,8 @@ message ListMachineAttestationStatusesResponse {
 // Administrator-managed desired inventory, separate from an NMX-C observed domain.
 // Membership and attributes are immutable; delete and recreate to change them.
 message NvLinkDomain {
-  // Core-generated declaration UUID, not an NMX-C domain UUID.
+  // Domain ID, not an NMX-C domain UUID. The value is an opaque string: Core
+  // uses the rack group ID for a Domain it manages for a group.
   common.UUID id = 1;
   common.RackGroupId rack_group_id = 2;
   // Absent when no name was supplied. Names are not unique.
@@ -14040,12 +14041,12 @@ message CreateNvLinkDomainRequest {
 }
 
 message NvLinkDomainRequest {
-  // Required non-nil declaration UUID.
+  // Required Domain ID, nonblank and at most 128 characters.
   common.UUID id = 1;
 }
 
 message NvLinkDomainSearchFilter {
-  // Optional group filter; omission lists all declaration IDs, sorted by UUID.
+  // Optional group filter; omission lists all declaration IDs, sorted by ID.
   common.RackGroupId rack_group_id = 1;
 }
 
@@ -14054,8 +14055,8 @@ message NvLinkDomainIdList {
 }
 
 message NvLinkDomainsByIdsRequest {
-  // Nonempty batch of non-nil UUIDs, limited by max_find_by_ids. Missing IDs are
-  // omitted and duplicates collapsed; results are sorted by UUID.
+  // Nonempty batch of Domain IDs, limited by max_find_by_ids. Missing IDs are
+  // omitted and duplicates collapsed; results are sorted by ID.
   repeated common.UUID ids = 1;
 }
 

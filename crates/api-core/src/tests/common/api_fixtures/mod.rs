@@ -1979,7 +1979,6 @@ async fn create_test_env_with_overrides_inner(
                 db_pool: db_pool.clone(),
                 site_config: RackConfig {
                     rms: config.rms.clone(),
-                    rack_validation_config: config.rack_validation_config.clone(),
                     rack_profiles: config.rack_profiles.clone(),
                 }
                 .into(),

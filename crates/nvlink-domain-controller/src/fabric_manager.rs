@@ -30,7 +30,7 @@ use mac_address::MacAddress;
 use model::rack::FirmwareUpgradeDeviceInfo;
 use sqlx::PgConnection;
 
-pub(super) fn validate_switch_inventory_for_nmx_cluster(
+pub(crate) fn validate_switch_inventory_for_nmx_cluster(
     switches: &[FirmwareUpgradeDeviceInfo],
 ) -> Result<(), String> {
     for switch in switches {
@@ -53,7 +53,7 @@ pub(super) fn validate_switch_inventory_for_nmx_cluster(
     Ok(())
 }
 
-pub(super) async fn persist_fabric_manager_statuses(
+pub(crate) async fn persist_fabric_manager_statuses(
     txn: &mut PgConnection,
     rack_id: &RackId,
     switches: &[FirmwareUpgradeDeviceInfo],
@@ -118,7 +118,7 @@ pub(super) async fn persist_fabric_manager_statuses(
 /// # Errors
 ///
 /// Returns an error when RMS does not report one valid primary.
-pub(super) fn observed_primary_switch(
+pub(crate) fn observed_primary_switch(
     switches: &[FirmwareUpgradeDeviceInfo],
     response: &ScaleUpFabricStatus,
 ) -> Result<SwitchId, String> {
@@ -185,7 +185,7 @@ pub(super) fn observed_primary_switch(
     Ok(observed_primary)
 }
 
-pub(super) async fn persist_primary_switch(
+pub(crate) async fn persist_primary_switch(
     txn: &mut PgConnection,
     rack_id: &RackId,
     primary_switch_node_id: &str,
@@ -219,7 +219,7 @@ pub(super) async fn persist_primary_switch(
 /// # Errors
 ///
 /// Returns an error when the BMC or NVOS MAC/IP fields do not parse.
-pub(super) fn switch_endpoint_from_firmware_device(
+pub(crate) fn switch_endpoint_from_firmware_device(
     device: &FirmwareUpgradeDeviceInfo,
 ) -> Result<SwitchEndpoint, String> {
     let bmc_mac = MacAddress::from_str(&device.mac)

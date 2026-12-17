@@ -13,10 +13,20 @@ repository.workspace = true
 [dependencies]
 carbide-api-db = { path = "../api-db", default-features = false }
 carbide-api-model = { path = "../api-model", default-features = false }
+carbide-rack = { path = "../rack", default-features = false }
+carbide-rack-controller = { path = "../rack-controller" }
+carbide-secrets = { path = "../secrets", default-features = false }
+carbide-utils = { path = "../utils", default-features = false }
 carbide-uuid = { path = "../uuid", default-features = false }
 config-version = { path = "../config-version", default-features = false }
 state-controller = { path = "../state-controller", default-features = false }
+component-manager = { path = "../component-manager" }
 async-trait = { workspace = true }
+chrono = { workspace = true }
+eyre = { workspace = true }
+mac_address = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 sqlx = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
@@ -25,10 +35,14 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 
 [dev-dependencies]
+carbide-rack = { path = "../rack", features = ["test-support"] }
+carbide-secrets = { path = "../secrets", features = ["test-support"] }
 carbide-instrument = { path = "../instrument" }
 carbide-macros = { path = "../macros" }
 carbide-sqlx-testing = { path = "../sqlx-testing" }
+carbide-test-support = { path = "../test-support" }
 chrono = { workspace = true }
+librms = { workspace = true }
 state-controller = { path = "../state-controller", features = ["test-support"] }
 
 [lints]

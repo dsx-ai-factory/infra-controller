@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwapOption;
 use carbide_uuid::machine::MachineId;
-use carbide_uuid::nvlink::NvLinkDomainId;
+use carbide_uuid::nvlink::NvLinkFabricId;
 use carbide_uuid::power_shelf::PowerShelfId;
 use carbide_uuid::rack::RackId;
 use prometheus::{Histogram, HistogramOpts};
@@ -140,8 +140,8 @@ pub(super) struct CollectorState {
     manager: HashMap<Cow<'static, str>, Collector>,
     reachability: HashMap<Cow<'static, str>, Collector>,
     inventories: HashMap<Cow<'static, str>, SharedInventory<BmcClient>>,
-    machine_domain_uuids: HashMap<Cow<'static, str>, Option<NvLinkDomainId>>,
-    switch_metadata: HashMap<Cow<'static, str>, (Option<NvLinkDomainId>, Option<String>)>,
+    machine_domain_uuids: HashMap<Cow<'static, str>, Option<NvLinkFabricId>>,
+    switch_metadata: HashMap<Cow<'static, str>, (Option<NvLinkFabricId>, Option<String>)>,
     power_shelf_ids: HashMap<Cow<'static, str>, Option<PowerShelfId>>,
     endpoint_connections: HashMap<Cow<'static, str>, EndpointConnection>,
     pub(super) reachability_specs: HashMap<Cow<'static, str>, ReachabilitySpec>,
@@ -281,7 +281,7 @@ impl CollectorState {
     pub(super) fn observe_machine_domain(
         &mut self,
         key: &str,
-        domain_uuid: Option<NvLinkDomainId>,
+        domain_uuid: Option<NvLinkFabricId>,
     ) -> bool {
         Self::observe_value(&mut self.machine_domain_uuids, key, domain_uuid)
     }
@@ -300,7 +300,7 @@ impl CollectorState {
     pub(super) fn observe_switch_metadata(
         &mut self,
         key: &str,
-        domain_uuid: Option<NvLinkDomainId>,
+        domain_uuid: Option<NvLinkFabricId>,
         serial: Option<String>,
     ) -> bool {
         Self::observe_value(&mut self.switch_metadata, key, (domain_uuid, serial))

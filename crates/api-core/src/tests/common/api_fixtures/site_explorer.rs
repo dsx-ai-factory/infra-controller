@@ -1998,6 +1998,58 @@ impl TestRackDbBuilder {
     }
 }
 
+/// Creates a rack group of `rack_ids` and an NVLink Domain declaring a compute
+/// position in each, moved to `state`. Domain maintenance owns these racks.
+pub(in crate::tests) async fn create_nvlink_domain_for_racks(
+    txn: &mut PgConnection,
+    rack_ids: &[RackId],
+    state: model::nvlink_domain::NvLinkDomainState,
+) -> Result<carbide_uuid::nvlink::NvLinkDomainId, DatabaseError> {
+    let group_id = uuid::Uuid::new_v4().to_string();
+    let racks = rack_ids
+        .iter()
+        .map(|rack_id| serde_json::json!({"rack_id": rack_id, "members": []}))
+        .collect::<Vec<_>>();
+    let query = "INSERT INTO expected_rack_groups (rack_group_id, topology, racks) VALUES ($1, 'topology', $2)";
+    sqlx::query(query)
+        .bind(&group_id)
+        .bind(serde_json::Value::Array(racks))
+        .execute(&mut *txn)
+        .await
+        .map_err(|e| DatabaseError::new(query, e))?;
+    let domain = model::nvlink_domain::NvLinkDomain {
+        id: carbide_uuid::nvlink::NvLinkDomainId::new(group_id.clone()),
+        rack_group_id: group_id.parse().expect("a UUID is a valid rack group ID"),
+        name: None,
+        members: (0..rack_ids.len())
+            .map(|rack_index| model::nvlink_domain::NvLinkDomainMember {
+                rack_index: rack_index.try_into().expect("small rack index"),
+                slot_index: 1,
+                component_type: model::nvlink_domain::NvLinkDomainMemberType::Compute,
+            })
+            .collect(),
+    };
+    db::nvlink_domain::lifecycle::create(&mut *txn, &domain).await?;
+    let version = db::nvlink_domain::lifecycle::find_snapshot(&mut *txn, &domain.id)
+        .await?
+        .expect("created Domain")
+        .controller_state
+        .version;
+    assert_eq!(
+        db::nvlink_domain::lifecycle::try_update_controller_state(
+            txn,
+            &domain.id,
+            version,
+            version.increment(),
+            &state,
+        )
+        .await?,
+        db::ConditionalWrite::Applied(()),
+        "a new Domain accepts its first state",
+    );
+    Ok(domain.id)
+}
+
 /// Creates a new switch for testing purposes.
 ///
 /// When `bmc_mac_address` is provided, an `ExpectedSwitch` record is also

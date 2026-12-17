@@ -12,12 +12,16 @@ use state_controller::state_handler::{
 };
 
 use crate::NvLinkDomainStateHandlerContext;
+use crate::maintenance::start_requested_maintenance;
 
+/// A failed Domain stays in Error until an operator requests maintenance.
 pub(crate) fn handle_error(
     _txn: &mut PgConnection,
-    _state: &mut NvLinkDomainSnapshot,
+    state: &mut NvLinkDomainSnapshot,
     cause: &str,
     _ctx: &mut StateHandlerContext<'_, NvLinkDomainStateHandlerContext>,
 ) -> Ready<Result<StateHandlerOutcome<NvLinkDomainState>, StateHandlerError>> {
-    ready(Ok(StateHandlerOutcome::wait(cause.to_owned())))
+    ready(Ok(start_requested_maintenance(state).unwrap_or_else(
+        || StateHandlerOutcome::wait(cause.to_owned()),
+    )))
 }
