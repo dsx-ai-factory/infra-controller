@@ -13,6 +13,7 @@ repository.workspace = true
 [dependencies]
 carbide-api-db = { path = "../api-db", default-features = false }
 carbide-api-model = { path = "../api-model", default-features = false }
+carbide-health-report = { path = "../health-report", default-features = false }
 carbide-rack = { path = "../rack", default-features = false }
 carbide-rack-controller = { path = "../rack-controller" }
 carbide-secrets = { path = "../secrets", default-features = false }
