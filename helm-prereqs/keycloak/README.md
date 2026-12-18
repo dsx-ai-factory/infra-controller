@@ -1,7 +1,7 @@
 # Keycloak for NICo REST
 
 Self-contained Keycloak deployment for `nico-rest-api` authentication.
-Uses `quay.io/keycloak/keycloak:24.0` with `--import-realm` to seed the
+Uses `quay.io/keycloak/keycloak:26.8.3` with `--import-realm` to seed the
 `nico` realm on first boot.
 
 ## Quick Start
@@ -132,7 +132,8 @@ table keyed by the token's `sub` (the service-account user's UUID) with
 | `realm-configmap.yaml` | Realm JSON (roles, clients, service-account role map) |
 | `deployment.yaml` | Keycloak Deployment |
 | `service.yaml` | ClusterIP Service (8082 -> 8080) |
-| `setup.sh` | Creates secrets, DB, applies manifests |
+| `setup.sh` | Creates secrets, DB, applies manifests, reconciles client scopes |
+| `reconcile-client-scopes.sh` | Assigns the client scopes NICo depends on to a realm that already exists; `setup.sh` runs it in the Keycloak pod |
 | `clean.sh` | Deletes resources and drops DB |
 | `get-token.sh` | Fetches an ncx-service token (client_credentials) |
 | `example.sh` | End-to-end demo: token + API + DB |

@@ -96,4 +96,19 @@ envsubst '${KEYCLOAK_DB_HOST} ${KEYCLOAK_DB_NAME} ${KEYCLOAK_DB_USER} ${KEYCLOAK
 echo "  Waiting for Keycloak to be ready..."
 kubectl rollout status deployment/keycloak -n "${NS}" --timeout=180s
 
+# --import-realm skips a realm that already exists, so a realm created by an earlier
+# Keycloak never receives the client scopes realm-configmap.yaml now assigns; see the
+# script for which ones NICo depends on. Keycloak itself is up at this point, so a
+# failure here (an operator changed the admin password, say) does not fail the install.
+echo "  Reconciling client scopes in realm nico..."
+if ! kubectl exec -n "${NS}" deployment/keycloak -- \
+    bash -c "$(<"${SCRIPT_DIR}/reconcile-client-scopes.sh")" reconcile-client-scopes nico nico-rest; then
+    echo "  WARNING: could not reconcile client scopes in realm nico. Until they are assigned:"
+    echo "           - a service account client without the service_account scope gets tokens"
+    echo "             with no client_id claim, which nico-rest-api does not accept as a"
+    echo "             service account"
+    echo "           - email login through an identity provider fails, because the Keycloak"
+    echo "             Admin API answers 401 to nico-rest without the kc-admin-api scope"
+fi
+
 echo "  Keycloak ready (realm: nico, client: nico-rest)"

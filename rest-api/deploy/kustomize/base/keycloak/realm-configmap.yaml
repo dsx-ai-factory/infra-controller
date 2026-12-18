@@ -84,7 +84,10 @@ data:
             "acr",
             "profile",
             "roles",
-            "email"
+            "email",
+            "basic",
+            "service_account",
+            "kc-admin-api"
           ],
           "optionalClientScopes": [
             "address",
@@ -212,7 +215,8 @@ data:
         "email",
         "roles",
         "web-origins",
-        "acr"
+        "acr",
+        "basic"
       ],
       "defaultOptionalClientScopes": [
         "offline_access",

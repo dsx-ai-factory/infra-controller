@@ -755,6 +755,134 @@ After the upgrade:
 
 Sites using the chart-generated IPv4 catch-all with existing subnet ID `1` can upgrade directly, without a preparation release or Core database change. Check the lease storage and advertised server identifier, deploy the matching chart configuration and image, then verify a client through its relay. Stock lease storage is pod-local. Plan how active leases will survive before replacing the pod. Follow the [direct upgrade checklist](../provisioning/kea-lts-upgrade.md#direct-upgrade) for the rollout and any site-specific steps. [Issue #8084](https://github.com/dsx-ai-factory/infra-controller/issues/8084) tracks the migration.
 
+### Bundled Keycloak Major Version Upgrade
+
+`setup.sh` moves the bundled Keycloak from `24.0` to `26.8.3`. Keycloak `26.8.3` fixes `CVE-2026-127227`, an account takeover through identity brokering. It also fixes `CVE-2026-114461`. Keycloak published no fixed `24.x` image. This note applies to a Site where `nico-rest-api.config.keycloak.enabled` is `true` in `helm-prereqs/values/nico-rest.yaml`, which is the default. With `enabled: false`, `setup.sh` skips the Keycloak phase.
+
+The bundled `nico` realm has no identity provider, so it does not meet the condition for `CVE-2026-127227`. A realm where an operator added an identity provider does.
+
+**Impact:**
+
+- Keycloak migrates the `keycloak` database the first time `26.8.3` starts. Keycloak does not support an older version on a migrated database, so take the dump in [Back up the databases](#back-up-the-databases) before the upgrade.
+- The Keycloak Deployment uses the `Recreate` strategy, so the `24.0` pod stops before the `26.8.3` pod starts. Keycloak issues no tokens until the new pod is Ready.
+- Keycloak serves `/health/ready` and `/health/live` on the management port `9000`. A request to them on port `8080` gets `404`. The Deployment's probes use port `9000`. Update any monitor of your own that reads those paths on port `8080`.
+- The Deployment sets the admin user with `KC_BOOTSTRAP_ADMIN_USERNAME` and `KC_BOOTSTRAP_ADMIN_PASSWORD`, which replace `KEYCLOAK_ADMIN` and `KEYCLOAK_ADMIN_PASSWORD`. The admin user of an existing realm keeps its password.
+
+#### Client Scopes in an Existing Realm
+
+Keycloak `26.8.3` reads two client scopes that the clients of a realm created on `24.0` might not have. `--import-realm` skips a realm that already exists, so `setup.sh` runs `helm-prereqs/keycloak/reconcile-client-scopes.sh` in the Keycloak pod after the rollout. The script assigns these default client scopes in the `nico` realm:
+
+| Client scope | Assigned to | Effect without it |
+| --- | --- | --- |
+| `service_account` | Every client with service accounts enabled | Keycloak leaves the `client_id` claim out of the token of a client that requested no token before the upgrade, so `nico-rest-api` does not treat that client as a service account |
+| `kc-admin-api` | `nico-rest` | The Keycloak Admin API answers `nico-rest-api` with `401`, so email login through an identity provider fails |
+
+The script only adds scope assignments, so it is safe to run again. It logs in with `KC_BOOTSTRAP_ADMIN_PASSWORD` from the pod. If it fails, `setup.sh` prints a warning and continues, because Keycloak itself is running. To run it again:
+
+```bash
+kubectl exec -n nico-rest deployment/keycloak -- \
+  bash -c "$(<helm-prereqs/keycloak/reconcile-client-scopes.sh)" reconcile-client-scopes nico nico-rest
+```
+
+The script cannot log in after an operator changed the admin password. In that case, [open an admin session](../configuration/tenant-management-keycloak.md#opening-an-admin-session) and assign the scopes with `kcadm`. List the clients that need `service_account`:
+
+```bash
+/opt/keycloak/bin/kcadm.sh get clients -r nico \
+  --fields clientId,serviceAccountsEnabled --format csv --noquotes | grep ',true$'
+```
+
+Then assign a scope to a client. Run this for `service_account` on each listed client, then for `kc-admin-api` on `nico-rest`:
+
+```bash
+CLIENT_ID=ncx-service
+SCOPE=service_account
+
+CLIENT_UUID=$(/opt/keycloak/bin/kcadm.sh get clients -r nico \
+  -q clientId="$CLIENT_ID" --fields id --format csv --noquotes)
+SCOPE_UUID=$(/opt/keycloak/bin/kcadm.sh get client-scopes -r nico \
+  --fields id,name --format csv --noquotes | grep ",$SCOPE\$" | cut -d, -f1)
+/opt/keycloak/bin/kcadm.sh update \
+  "clients/$CLIENT_UUID/default-client-scopes/$SCOPE_UUID" -r nico
+```
+
+With `kc-admin-api` as a default scope, every token Keycloak issues to `nico-rest` carries that scope and the Admin API audience. The Admin API still requires a `realm-management` role, which the bundled realm does not grant to `nico-rest`.
+
+#### Changed Behavior
+
+- The token endpoint answers a wrong username or password with HTTP `400` and `invalid_grant`. Keycloak `24.0` answered with `401`. `nicocli login` reports `authentication failed (HTTP 400, invalid_grant)`.
+- `kcadm.sh` does not read a password from a heredoc or a pipe. It fails with `Console is not active, but password is required`. Use the prompt or the `KC_CLI_PASSWORD` environment variable, as [Opening an Admin Session](../configuration/tenant-management-keycloak.md#opening-an-admin-session) describes.
+- Keycloak rejects a client update that sets `client.session.idle.timeout` above the realm's `ssoSessionIdleTimeout`, or `client.session.max.lifespan` above the realm's `ssoSessionMaxLifespan`. Keycloak `24.0` accepted both. A client that already stores such an override keeps issuing tokens after the upgrade. However, Keycloak rejects every later update of that client, whatever it changes, until both overrides are at or below the realm's values. To find those clients, list the overrides and compare them with the realm's values from [Check the Current Values](../configuration/tenant-management-keycloak.md#check-the-current-values):
+
+  ```bash
+  /opt/keycloak/bin/kcadm.sh get clients -r nico \
+    --fields 'clientId,attributes(client.session.idle.timeout,client.session.max.lifespan)' \
+    --format csv --noquotes
+  ```
+
+#### A Realm File of Your Own
+
+The reconcile step covers a realm that already exists. A Site that imports its own realm file into an empty database needs the same scopes in that file, because a client that lists `defaultClientScopes` gets only the scopes listed:
+
+- Every client needs `basic`. Without it, the token has no `sub` claim, so `nico-rest-api` answers `401 Invalid authorization token, could not find subject ID in claim`.
+- A client with service accounts enabled needs `service_account`.
+- The client that `nico-rest-api` uses needs `kc-admin-api` for email login through an identity provider.
+
+Compare the file with `helm-prereqs/keycloak/realm-configmap.yaml`.
+
+#### Identity Providers
+
+The bundled realm has no identity provider. This section applies to a realm where an operator added one for email login.
+
+The upgrade removes the `kc.org.domain` entry from the configuration of every identity provider. `nico-rest-api` uses that entry to match an email domain to an identity provider, so `POST /auth/login` with an email fails with `Failed to initiate authentication` until the entry is restored. The identity provider's other settings, its mappers and the users already linked to it are kept.
+
+Before the upgrade, [open an admin session](../configuration/tenant-management-keycloak.md#opening-an-admin-session) and record the domain of each identity provider:
+
+```bash
+/opt/keycloak/bin/kcadm.sh get identity-provider/instances -r nico \
+  --fields 'alias,config(kc.org.domain)'
+```
+
+After the upgrade, set the entry again on each identity provider, using its alias and the recorded domain:
+
+```bash
+IDP_ALIAS=acme-corp-oidc
+IDP_DOMAIN=acme-corp.example
+
+/opt/keycloak/bin/kcadm.sh update "identity-provider/instances/$IDP_ALIAS" -r nico \
+  -s "config.\"kc.org.domain\"=$IDP_DOMAIN"
+```
+
+Email login also needs the `kc-admin-api` client scope from [Client Scopes in an Existing Realm](#client-scopes-in-an-existing-realm). With both in place, a first login, a repeat login by a linked user and a login whose email matches an existing local account behave as they did on `24.0`.
+
+Keycloak changed other parts of identity brokering between `24.0` and `26.8.3`. Review the [Keycloak upgrading guide](https://www.keycloak.org/docs/latest/upgrading/index.html#migration-changes) for a realm that sets `trustEmail` or uses identity provider mappers to grant roles.
+
+#### Verify the Upgrade
+
+Confirm the image and the rollout, then request a token for the bundled `ncx-service` client:
+
+```bash
+kubectl -n nico-rest rollout status deployment/keycloak --timeout=180s
+kubectl -n nico-rest get deployment keycloak \
+  -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+
+TOKEN=$(helm-prereqs/keycloak/get-token.sh)
+```
+
+Decode the token and confirm it carries both `sub` and `client_id`:
+
+```bash
+printf '%s' "$TOKEN" \
+  | cut -d. -f2 \
+  | tr '_-' '/+' \
+  | awk '{ while (length($0) % 4) $0 = $0 "="; print }' \
+  | base64 --decode \
+  | grep -oE '"(sub|client_id)":"[^"]+"'
+```
+
+The output has a `sub` entry and `"client_id":"ncx-service"`.
+
+To return to `24.0`, restore the `keycloak` database from the dump before deploying the prior release, as [Rollback](#rollback) describes.
+
 ### 2.4 → 2.5: Keycloak service account orgs are required
 
 **Impact:** A deployment with `keycloak.serviceAccount: true` fails to start unless it also lists `keycloak.serviceAccountOrgs`, with exactly one org in disconnected mode. The `helm-prereqs` values already list `ncx`. Before upgrading a deployment that uses its own values file, list each org whose client holds both `PROVIDER_ADMIN` and `TENANT_ADMIN`:
