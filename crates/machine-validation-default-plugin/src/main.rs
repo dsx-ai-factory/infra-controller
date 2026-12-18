@@ -60,14 +60,16 @@ pub(crate) struct Finding {
 fn main() {
     // Initialize tracing subscriber to stderr so warnings are observable.
     // Default to WARN level when RUST_LOG is unset; explicit RUST_LOG takes precedence.
-    let _ = FmtSubscriber::builder()
-        .with_env_filter(
-            EnvFilter::builder()
-                .with_default_directive(tracing::level_filters::LevelFilter::WARN.into())
-                .from_env_lossy(),
-        )
-        .with_writer(std::io::stderr)
-        .try_init();
+    drop(
+        FmtSubscriber::builder()
+            .with_env_filter(
+                EnvFilter::builder()
+                    .with_default_directive(tracing::level_filters::LevelFilter::WARN.into())
+                    .from_env_lossy(),
+            )
+            .with_writer(std::io::stderr)
+            .try_init(),
+    );
 
     let (input_path, output_path) = contract_paths();
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");

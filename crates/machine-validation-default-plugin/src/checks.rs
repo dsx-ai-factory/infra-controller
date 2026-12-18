@@ -378,7 +378,7 @@ mod tests {
             std::process::id(),
             "hanging"
         ));
-        let _ = std::fs::remove_file(&pid_file);
+        drop(std::fs::remove_file(&pid_file));
 
         let mut command = TokioCommand::new("sh");
         command
@@ -408,7 +408,7 @@ mod tests {
             !still_present,
             "a timed-out child must be terminated and reaped, but pid {pid} is still present"
         );
-        let _ = std::fs::remove_file(&pid_file);
+        drop(std::fs::remove_file(&pid_file));
     }
 
     /// The exit status is awaited before the pipes are read, so a child that
