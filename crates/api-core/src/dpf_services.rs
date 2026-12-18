@@ -214,7 +214,7 @@ fn doca_hbn_startup_yaml(interfaces: &[ServiceInterface]) -> String {
     ));
 
     for interface in interfaces {
-        let _ = writeln!(startup_yaml, "      {}:", interface.name);
+        writeln!(startup_yaml, "      {}:", interface.name).ok();
         startup_yaml.push_str("        type: swp\n");
     }
 

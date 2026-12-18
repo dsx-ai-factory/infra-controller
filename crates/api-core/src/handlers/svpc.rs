@@ -890,14 +890,7 @@ pub(crate) async fn publish_mlx_device_report(
     // Return that error after processing the DPA report; reject invalid input now.
     let observation_result =
         if let (Some(machine_id), Some(report)) = (authenticated_machine_id, req.report.as_ref()) {
-            match mlx_device_report::publish(
-                &api.database_connection,
-                machine_id,
-                report,
-                req.is_partial,
-            )
-            .await
-            {
+            match mlx_device_report::publish(api, machine_id, report, req.is_partial).await {
                 Ok(()) => Ok(()),
                 Err(error @ CarbideError::DBError(_)) => Err(error),
                 Err(error) => return Err(error.into()),
@@ -1044,7 +1037,7 @@ pub(crate) async fn publish_mlx_device_report(
                 %machine_id,
                 "counted SPX NICs",
             );
-        } else {
+        } else if authenticated_machine_id.is_none() {
             tracing::warn!(
                 hostname = %report.hostname,
                 device_count = report.devices.len(),

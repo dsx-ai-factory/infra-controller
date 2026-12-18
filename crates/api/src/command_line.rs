@@ -61,8 +61,26 @@ pub struct Daemon {
 
 #[derive(Parser)]
 pub struct Migrate {
-    #[clap(long, require_equals(true), env = "DATABASE_URL")]
-    pub datastore: String,
+    /// Core database URL. Ignored when initializing a resource-pool database.
+    #[clap(
+        long,
+        require_equals(true),
+        env = "DATABASE_URL",
+        required_unless_present = "resource_pool_config"
+    )]
+    pub datastore: Option<String>,
+    /// Initialize a dedicated PostgreSQL resource-pool database instead of Core.
+    /// The TOML file requires authority_id and a pools table with type/range/prefix
+    /// definitions, up to 4 MiB. Requires --resource-pool-datastore; the API's
+    /// runtime backend configuration uses its own database_url_file.
+    #[clap(long, requires = "resource_pool_datastore")]
+    pub resource_pool_config: Option<PathBuf>,
+    /// Explicit provider database URL with schema-owner credentials. SQLx URL,
+    /// PG* environment, and pgpass defaults apply; DATABASE_URL is not used.
+    /// Requires --resource-pool-config. Use the same database and search_path as
+    /// the runtime backend; supply the password separately, not in arguments.
+    #[clap(long, require_equals(true), requires = "resource_pool_config")]
+    pub resource_pool_datastore: Option<String>,
 }
 
 impl Options {
@@ -77,7 +95,7 @@ mod tests {
 
     use carbide_test_support::Outcome::*;
     use carbide_test_support::scenarios;
-    use clap::{CommandFactory, Parser};
+    use clap::{CommandFactory, FromArgMatches, Parser};
 
     use super::{Command, Options};
 
@@ -92,7 +110,9 @@ mod tests {
     enum ParsedCommand {
         None,
         Migrate {
-            datastore: String,
+            datastore: Option<String>,
+            resource_pool_config: Option<PathBuf>,
+            resource_pool_datastore: Option<String>,
         },
         Run {
             config_path: PathBuf,
@@ -106,6 +126,42 @@ mod tests {
     }
 
     #[test]
+    fn provider_migration_requires_its_explicit_datastore() {
+        // Point Core's environment fallback at an existing variable without
+        // changing process state shared with parallel tests.
+        let command = Options::command().mut_subcommand("migrate", |command| {
+            command.mut_arg("datastore", |argument| argument.env("PATH"))
+        });
+        let args = [
+            "carbide-api",
+            "migrate",
+            "--resource-pool-config",
+            "inventory.toml",
+        ];
+        assert!(command.clone().try_get_matches_from(args).is_err());
+        let matches = command
+            .try_get_matches_from(
+                args.into_iter()
+                    .chain(["--resource-pool-datastore=postgres://localhost/provider"]),
+            )
+            .expect("explicit provider datastore");
+        let migration = matches.subcommand_matches("migrate").unwrap();
+        assert_eq!(
+            migration.value_source("datastore"),
+            Some(clap::parser::ValueSource::EnvVariable)
+        );
+        let Some(Command::Migrate(migration)) =
+            Options::from_arg_matches(&matches).unwrap().sub_cmd
+        else {
+            panic!("expected migration command");
+        };
+        assert_eq!(
+            migration.resource_pool_datastore.as_deref(),
+            Some("postgres://localhost/provider")
+        );
+    }
+
+    #[test]
     fn parses_command_line_variants() {
         scenarios!(run = |args: Vec<&str>| {
             Options::try_parse_from(args)
@@ -116,6 +172,8 @@ mod tests {
                         None => ParsedCommand::None,
                         Some(Command::Migrate(migrate)) => ParsedCommand::Migrate {
                             datastore: migrate.datastore,
+                            resource_pool_config: migrate.resource_pool_config,
+                            resource_pool_datastore: migrate.resource_pool_datastore,
                         },
                         Some(Command::Run(run)) => ParsedCommand::Run {
                             config_path: run.config_path,
@@ -157,13 +215,34 @@ mod tests {
                     version: false,
                     debug: 0,
                     command: ParsedCommand::Migrate {
-                        datastore: "postgres://localhost/carbide".to_string(),
+                        datastore: Some("postgres://localhost/carbide".to_string()),
+                        resource_pool_config: None,
+                        resource_pool_datastore: None,
+                    },
+                }),
+                vec![
+                    "carbide-api",
+                    "migrate",
+                    "--datastore=postgres://localhost/carbide",
+                    "--resource-pool-datastore=postgres://localhost/provider",
+                    "--resource-pool-config",
+                    "/etc/nico/provider-inventory.toml",
+                ] => Yields(ParsedOptions {
+                    version: false,
+                    debug: 0,
+                    command: ParsedCommand::Migrate {
+                        datastore: Some("postgres://localhost/carbide".to_string()),
+                        resource_pool_config: Some("/etc/nico/provider-inventory.toml".into()),
+                        resource_pool_datastore: Some("postgres://localhost/provider".to_string()),
                     },
                 }),
             }
 
             "invalid subcommands" {
                 vec!["carbide-api", "run"] => Fails,
+                vec!["carbide-api", "migrate", "--datastore=postgres://localhost/provider", "--resource-pool-config"] => Fails,
+                vec!["carbide-api", "migrate", "--datastore=postgres://localhost/core", "--resource-pool-config", "inventory.toml"] => Fails,
+                vec!["carbide-api", "migrate", "--resource-pool-datastore=postgres://localhost/provider"] => Fails,
                 vec![
                     "carbide-api",
                     "migrate",

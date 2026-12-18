@@ -281,6 +281,39 @@ async fn test_duplicate_fail_create(pool: sqlx::PgPool) -> Result<(), Box<dyn st
 }
 
 #[crate::sqlx_test]
+async fn update_reports_the_missing_id_when_the_mac_exists(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut txn = pool.txn_begin().await?;
+    let mac = expected_power_shelf_bmc_mac_address(1);
+    let mut shelf = create(
+        &mut txn,
+        ExpectedPowerShelf {
+            bmc_mac_address: mac,
+            serial_number: "original".into(),
+            ..Default::default()
+        },
+    )
+    .await?;
+
+    let missing_id = Uuid::new_v4();
+    shelf.expected_power_shelf_id = Some(missing_id);
+    shelf.serial_number = "replacement".into();
+    let error = update(&mut txn, &shelf)
+        .await
+        .expect_err("the supplied UUID does not exist");
+    assert!(
+        matches!(&error, DatabaseError::NotFoundError { kind: "expected_power_shelf", id } if id == &missing_id.to_string()),
+        "expected a missing power shelf for {missing_id}, got {error}"
+    );
+    let stored = find_by_bmc_mac_address(&mut txn, mac)
+        .await?
+        .expect("the shelf with the supplied MAC still exists");
+    assert_eq!(stored.serial_number, "original");
+    Ok(())
+}
+
+#[crate::sqlx_test]
 async fn test_update_bmc_credentials(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
     let mut txn = pool
         .txn_begin()
@@ -293,6 +326,8 @@ async fn test_update_bmc_credentials(pool: sqlx::PgPool) -> Result<(), Box<dyn s
     assert_eq!(power_shelf.bmc_username, "ADMIN");
     assert_eq!(power_shelf.bmc_password, "Pwd2023x0x0x0x0x7");
 
+    // Supply the second shelf's MAC so only the UUID identifies the first shelf.
+    power_shelf.bmc_mac_address = shelves[1].bmc_mac_address;
     power_shelf.bmc_username = "ADMIN2".to_string();
     power_shelf.bmc_password = "wysiwyg".to_string();
     db::expected_power_shelf::update(&mut txn, &power_shelf)
@@ -314,6 +349,12 @@ async fn test_update_bmc_credentials(pool: sqlx::PgPool) -> Result<(), Box<dyn s
 
     assert_eq!(power_shelf.bmc_username, "ADMIN2");
     assert_eq!(power_shelf.bmc_password, "wysiwyg");
+
+    let other = find_by_bmc_mac_address(&mut txn, shelves[1].bmc_mac_address)
+        .await?
+        .expect("the shelf with the supplied MAC still exists");
+    assert_eq!(other.bmc_username, shelves[1].bmc_username);
+    assert_eq!(other.bmc_password, shelves[1].bmc_password);
 
     Ok(())
 }

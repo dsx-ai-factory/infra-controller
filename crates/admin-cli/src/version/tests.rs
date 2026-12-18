@@ -66,6 +66,7 @@ async fn run_version(site_fabric_null_routes: Option<Vec<String>>) -> String {
     };
     let mut captured = CapturedOutput::new();
     let ctx = RuntimeContext {
+        color_output: false,
         api_client: ApiClient(CarbideApiClient::new(
             &ApiConfig::new(&format!("http://{address}"), &client_config),
             carbide_instrument::Instrumentation::noop(),
@@ -258,6 +259,7 @@ async fn version_falls_back_when_the_verified_attempt_fails() {
     };
     let mut captured = CapturedOutput::new();
     let ctx = RuntimeContext {
+        color_output: false,
         api_client: ApiClient(CarbideApiClient::new(
             &ApiConfig::new(&format!("http://{refused}"), &client_config)
                 .with_retry_config(no_retries),

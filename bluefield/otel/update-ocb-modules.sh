@@ -52,16 +52,23 @@ sed \
 cd "$WORKDIR"
 ocb --config ocb_config.yaml --skip-compilation
 
-# Raise the minimum version of modules with known advisories. OCB's go mod
-# tidy may resolve older versions transitively; this bumps only these minimums
-# without changing any collector component version.
-OTEL_VERSION=v1.47.0
-OTEL_LOG_VERSION=v0.23.0
+# Select the tested security and instrumentation versions after OCB generation.
+# These exact go get requests can raise or lower versions; the check below
+# ensures collector component versions stay unchanged.
+OTEL_VERSION=v1.48.0
+OTEL_LOG_VERSION=v0.24.0
 
 cd ocb-build
+COLLECTOR_MODULES_BEFORE=$(go list -m all | grep -E '^(go\.opentelemetry\.io/collector[ /]|github\.com/open-telemetry/opentelemetry-collector-contrib/)')
 go get \
-    github.com/klauspost/compress@v1.20.2 \
-    go.opentelemetry.io/contrib/bridges/otelzap@v0.21.0 \
+    go@1.27.5 \
+    github.com/moby/go-archive@v0.3.3 \
+    github.com/go-openapi/swag@v0.30.0 \
+    github.com/go-openapi/validate@v0.26.1 \
+    github.com/klauspost/compress@v1.21.0 \
+    go.opentelemetry.io/contrib/bridges/otelzap@v0.21.1 \
+    go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc@v0.70.0 \
+    go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp@v0.70.0 \
     go.opentelemetry.io/otel@${OTEL_VERSION} \
     go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc@${OTEL_LOG_VERSION} \
     go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp@${OTEL_LOG_VERSION} \
@@ -70,18 +77,27 @@ go get \
     go.opentelemetry.io/otel/exporters/otlp/otlptrace@${OTEL_VERSION} \
     go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc@${OTEL_VERSION} \
     go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp@${OTEL_VERSION} \
-    go.opentelemetry.io/otel/exporters/stdout/stdoutlog@${OTEL_LOG_VERSION} \
+    go.opentelemetry.io/otel/exporters/prometheus@v0.70.0 \
+    go.opentelemetry.io/otel/exporters/stdout/stdoutlog@${OTEL_VERSION} \
     go.opentelemetry.io/otel/exporters/stdout/stdoutmetric@${OTEL_VERSION} \
     go.opentelemetry.io/otel/exporters/stdout/stdouttrace@${OTEL_VERSION} \
+    go.opentelemetry.io/otel/log@${OTEL_VERSION} \
+    go.opentelemetry.io/otel/metric@${OTEL_VERSION} \
     go.opentelemetry.io/otel/sdk@${OTEL_VERSION} \
     go.opentelemetry.io/otel/sdk/log@${OTEL_VERSION} \
+    go.opentelemetry.io/otel/sdk/metric@${OTEL_VERSION} \
     go.opentelemetry.io/otel/trace@${OTEL_VERSION} \
-    golang.org/x/crypto@v0.58.0 \
-    golang.org/x/mod@v0.41.0 \
-    golang.org/x/net@v0.62.0 \
-    golang.org/x/text@v0.43.0 \
-    google.golang.org/grpc@v1.83.2
+    golang.org/x/crypto@v0.61.0 \
+    golang.org/x/mod@v0.43.0 \
+    golang.org/x/net@v0.65.0 \
+    golang.org/x/text@v0.45.0 \
+    google.golang.org/grpc@v1.86.0
 go mod tidy
+COLLECTOR_MODULES_AFTER=$(go list -m all | grep -E '^(go\.opentelemetry\.io/collector[ /]|github\.com/open-telemetry/opentelemetry-collector-contrib/)')
+if [ "$COLLECTOR_MODULES_BEFORE" != "$COLLECTOR_MODULES_AFTER" ]; then
+    echo "error: security overrides changed collector component versions; revisit them for OCB $VERSION" >&2
+    exit 1
+fi
 cd ..
 
 if ! grep -q "^module otelcol-contrib" ocb-build/go.mod; then

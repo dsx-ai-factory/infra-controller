@@ -317,16 +317,20 @@ func TestManageInstance_UpdateInstancesInDBVpcSelectionInventory(t *testing.T) {
 	nilConfigInstance := buildInstance("nil-config-vpc-selection")
 	reportedPowerProfile := "reported-power-profile"
 	existingPowerProfile := "existing-power-profile"
+	reportedNetworkSecurityGroupID := util.TestBuildNetworkSecurityGroup(t, dbSession, "reported-network-security-group", site, tenant, cdbm.NetworkSecurityGroupStatusReady, tnu).ID
+	existingNetworkSecurityGroupID := util.TestBuildNetworkSecurityGroup(t, dbSession, "existing-network-security-group", site, tenant, cdbm.NetworkSecurityGroupStatusReady, tnu).ID
 	_, err = dbSession.DB.Exec(
-		"UPDATE instance SET power_profile = ?, updated = ? WHERE id = ?",
+		"UPDATE instance SET power_profile = ?, always_boot_with_custom_ipxe = true, network_security_group_id = ?, updated = ? WHERE id = ?",
 		existingPowerProfile,
+		existingNetworkSecurityGroupID,
 		time.Now().Add(-time.Duration(cutil.DefaultInventoryReceiptInterval)*2),
 		deviceInstance.ID,
 	)
 	require.NoError(t, err)
 	_, err = dbSession.DB.Exec(
-		"UPDATE instance SET power_profile = ?, is_missing_on_site = true, updated = ? WHERE id = ?",
+		"UPDATE instance SET power_profile = ?, always_boot_with_custom_ipxe = true, network_security_group_id = ?, is_missing_on_site = true, updated = ? WHERE id = ?",
 		existingPowerProfile,
+		existingNetworkSecurityGroupID,
 		time.Now().Add(-time.Duration(cutil.DefaultInventoryReceiptInterval)*2),
 		nilConfigInstance.ID,
 	)
@@ -393,6 +397,9 @@ func TestManageInstance_UpdateInstancesInDBVpcSelectionInventory(t *testing.T) {
 			Id: &corev1.InstanceId{Value: deviceLessInstance.ControllerInstanceID.String()},
 			Config: &corev1.InstanceConfig{
 				PowerProfile: &reportedPowerProfile,
+				Os:           &corev1.InstanceOperatingSystemConfig{RunProvisioningInstructionsOnEveryBoot: true},
+				// Network Security Group inventory has not created a record for this one yet.
+				NetworkSecurityGroupId: cutil.GetPtr(uuid.NewString()),
 				Network: &corev1.InstanceNetworkConfig{Interfaces: []*corev1.InstanceInterfaceConfig{
 					{
 						FunctionType: corev1.InterfaceFunctionType_PHYSICAL_FUNCTION,
@@ -412,17 +419,20 @@ func TestManageInstance_UpdateInstancesInDBVpcSelectionInventory(t *testing.T) {
 		},
 		{
 			Id: &corev1.InstanceId{Value: deviceInstance.ControllerInstanceID.String()},
-			Config: &corev1.InstanceConfig{Network: &corev1.InstanceNetworkConfig{Interfaces: []*corev1.InstanceInterfaceConfig{
-				{
-					FunctionType: corev1.InterfaceFunctionType_VIRTUAL_FUNCTION,
-					NetworkDetails: selection(
-						corev1.InstanceInterfaceIpFamilyMode_INSTANCE_INTERFACE_IP_FAMILY_MODE_IPV4_ONLY,
-					),
-					Device:            &device,
-					DeviceInstance:    uint32(deviceInstanceID),
-					VirtualFunctionId: cutil.GetPtr(uint32(virtualFunctionID)),
-				},
-			}}},
+			Config: &corev1.InstanceConfig{
+				Os: &corev1.InstanceOperatingSystemConfig{RunProvisioningInstructionsOnEveryBoot: false},
+				Network: &corev1.InstanceNetworkConfig{Interfaces: []*corev1.InstanceInterfaceConfig{
+					{
+						FunctionType: corev1.InterfaceFunctionType_VIRTUAL_FUNCTION,
+						NetworkDetails: selection(
+							corev1.InstanceInterfaceIpFamilyMode_INSTANCE_INTERFACE_IP_FAMILY_MODE_IPV4_ONLY,
+						),
+						Device:            &device,
+						DeviceInstance:    uint32(deviceInstanceID),
+						VirtualFunctionId: cutil.GetPtr(uint32(virtualFunctionID)),
+					},
+				}},
+			},
 			Status: &corev1.InstanceStatus{
 				Tenant: &corev1.InstanceTenantStatus{State: corev1.TenantState_READY},
 				Network: &corev1.InstanceNetworkStatus{
@@ -433,14 +443,17 @@ func TestManageInstance_UpdateInstancesInDBVpcSelectionInventory(t *testing.T) {
 		},
 		{
 			Id: &corev1.InstanceId{Value: shortStatusInstance.ControllerInstanceID.String()},
-			Config: &corev1.InstanceConfig{Network: &corev1.InstanceNetworkConfig{Interfaces: []*corev1.InstanceInterfaceConfig{
-				{
-					FunctionType: corev1.InterfaceFunctionType_PHYSICAL_FUNCTION,
-					NetworkDetails: selection(
-						corev1.InstanceInterfaceIpFamilyMode_INSTANCE_INTERFACE_IP_FAMILY_MODE_IPV4_ONLY,
-					),
-				},
-			}}},
+			Config: &corev1.InstanceConfig{
+				NetworkSecurityGroupId: &reportedNetworkSecurityGroupID,
+				Network: &corev1.InstanceNetworkConfig{Interfaces: []*corev1.InstanceInterfaceConfig{
+					{
+						FunctionType: corev1.InterfaceFunctionType_PHYSICAL_FUNCTION,
+						NetworkDetails: selection(
+							corev1.InstanceInterfaceIpFamilyMode_INSTANCE_INTERFACE_IP_FAMILY_MODE_IPV4_ONLY,
+						),
+					},
+				}},
+			},
 			Status: &corev1.InstanceStatus{
 				Tenant: &corev1.InstanceTenantStatus{State: corev1.TenantState_READY},
 				Network: &corev1.InstanceNetworkStatus{
@@ -510,10 +523,23 @@ func TestManageInstance_UpdateInstancesInDBVpcSelectionInventory(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, reportedProfilePersisted.PowerProfile)
 	assert.Equal(t, reportedPowerProfile, *reportedProfilePersisted.PowerProfile)
+	// An Instance update sends the stored boot flag to the Site, so it must follow the Site's.
+	assert.True(t, reportedProfilePersisted.AlwaysBootWithCustomIpxe)
+	// A Network Security Group without a record yet is deferred without losing the rest of the update.
+	assert.Nil(t, reportedProfilePersisted.NetworkSecurityGroupID)
 
 	existingProfileCleared, err := instanceDAO.GetByID(ctx, nil, deviceInstance.ID, nil, false)
 	require.NoError(t, err)
 	assert.Nil(t, existingProfileCleared.PowerProfile)
+	assert.False(t, existingProfileCleared.AlwaysBootWithCustomIpxe)
+	// A Network Security Group detached on the Site must not be attached again by the next update.
+	assert.Nil(t, existingProfileCleared.NetworkSecurityGroupID)
+
+	// The Network Security Group is the only difference the Site reports for this Instance.
+	reportedGroupPersisted, err := instanceDAO.GetByID(ctx, nil, shortStatusInstance.ID, nil, false)
+	require.NoError(t, err)
+	require.NotNil(t, reportedGroupPersisted.NetworkSecurityGroupID)
+	assert.Equal(t, reportedNetworkSecurityGroupID, *reportedGroupPersisted.NetworkSecurityGroupID)
 
 	// A config without an aligned status entry must leave its Interface untouched.
 	shortStatusUnchanged, err := interfaceDAO.GetByID(ctx, nil, shortStatusIfc.ID, nil)
@@ -530,6 +556,9 @@ func TestManageInstance_UpdateInstancesInDBVpcSelectionInventory(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, nilConfigUnchanged.PowerProfile)
 	assert.Equal(t, existingPowerProfile, *nilConfigUnchanged.PowerProfile)
+	assert.True(t, nilConfigUnchanged.AlwaysBootWithCustomIpxe)
+	require.NotNil(t, nilConfigUnchanged.NetworkSecurityGroupID)
+	assert.Equal(t, existingNetworkSecurityGroupID, *nilConfigUnchanged.NetworkSecurityGroupID)
 	assert.True(t, nilConfigUnchanged.IsMissingOnSite)
 
 	// Pending inventory is not authoritative enough to clear either resolution.

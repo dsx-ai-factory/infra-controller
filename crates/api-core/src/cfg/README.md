@@ -13,6 +13,8 @@ the invalid key's full section path and source. Names inside intentionally
 dynamic maps, such as pool names and rack-profile IDs, remain user-defined;
 fields within each map value must still match the documented schema.
 
+NICo accepts the legacy `rack_validation_config` section for upgrade compatibility and ignores its contents. Rack validation has been removed.
+
 The removed `force_dpu_nic_mode`, `rack_management_enabled`, and
 `site_explorer.explore_mode` keys are explicitly recognized, ignored, and
 reported as deprecation warnings. Use `site_explorer.dpu_policy` instead of
@@ -144,7 +146,6 @@ compatibility parsing does not restore their former behavior.
 | `component_manager` | `Option<ComponentManagerConfig>` | — | `hardware` | Component manager for NvLink switches and power shelves. |
 | `vpcs` | `Option<HashMap<String, VpcDefinition>>` | — | `networking` | VPCs to create at startup (see [VpcDefinition](#vpcdefinition)). Use the `CreateVpc` gRPC to create them later instead. |
 | `allow_bmc_basic_auth_fallback` | `bool` | `false` | `security` | When `true`, `GetBmcCredentials` may return `UsernamePassword` credentials for BMCs whose Redfish ServiceRoot does not expose `SessionService`. When `false`, such BMCs surface a `NoSessionService` error and no basic-auth fallback is performed. |
-| `rack_validation_config` | `RackValidationConfig` | *(default)* | `hardware` | Rack-level validation: multi-node partition tests after firmware upgrade and maintenance to verify rack health (see [RackValidationConfig](#rackvalidationconfig)). |
 | `oem_manager_profiles` | `BiosProfileVendor` | `{}` | `machines` | Vendor-specific iDRAC/BMC manager attributes applied during machine setup, before BMC lockdown. Keyed by vendor → model → profile → attribute name; targets the manager OEM attributes endpoint (e.g. Dell `DellAttributes`), as opposed to `bios_profiles` which targets BIOS settings. Model names are normalized to lowercase with underscores (e.g. `"PowerEdge R760"` → `"poweredge_r760"`). |
 | `external_api_url` | `Option<String>` | — | `server` | Alternate API URL for external hosts that cannot resolve the internal name, e.g. `https://carbide-stack-api.corp.example.com`. Handed to interfaces on the static-assignments subnet; unset means external hosts get the internal `api_url`. |
 | `external_pxe_url` | `Option<String>` | — | `machines` | Alternate PXE URL for external hosts. Used for cloud-init and root CA retrieval on the static-assignments segment; same rules as `external_api_url`. |
@@ -162,6 +163,7 @@ compatibility parsing does not restore their former behavior.
 | `allow_insecure_discovery` | `bool` | `false` | `machines` | Allows machines to submit discovery without enforcing the request comes from the expected IP address. Needed for *Integration tests only*, should otherwise not be used. |
 | `scout_boot_interface_correction_enabled` | `bool` | `false` | `machines` | Controls whether NICo may reconcile a boot interface selection recorded as `RedfishChassisId` or `RedfishSerialNumber` after ordering DPU-attached Admin interfaces by the `domain:bus:device.function` PCI addresses in scout's `HardwareInfo`. The setting is read at startup. NICo records available comparisons in structured logs and `carbide_scout_pci_evaluations_total` regardless of this setting. When `false`, it does not change the selection. When `true`, reconciliation requires at least two eligible interfaces, a complete and unique candidate, `ManagedHostState::Ready` or `ManagedHostState::HostInit` with `MachineState::Discovered`, no `Instance` or primary interface prediction, and no conflicting or integrated-NIC primary. If the selected MAC is already desired and primary, NICo changes only the source to `ScoutReportPci`. Otherwise it updates the desired target and primary together and enqueues the state handler. A `Ready` host enters `BootConfiguring`; `HostInit` completes its reboot handshake first. |
 | `maintenance_end_boot_config_recheck_enabled` | `bool` | `false` | `machines` | When `true`, ending maintenance on a host checks its BIOS and boot configuration again before it can be allocated. An unassigned `Ready` host enters `BootConfiguring`. A host that is already correct passes without a BIOS write, boot order change or reboot. |
+| `disable_host_nic_option_rom` | `bool` | `false` | `machines` | When `true`, Scout disables the UEFI expansion ROM (`EXP_ROM_UEFI_x86_ENABLE` or `EXP_ROM_UEFI_ARM_ENABLE`, matching the host CPU) on the host's non-DPU InfiniBand cards each time discovery or cleanup resets them, so the cards stop offering UEFI network boot ahead of the DPU. The change takes effect when the card firmware next restarts. Supermicro and Lenovo GB300 trays, identified by the `supermicro-gb300` and `lenovo-gb300` BMC driver rules, are left unchanged, as are hosts whose BMC exploration report lacks the service-root vendor, system manufacturer, or a chassis model those rules match. Rediscovery after a NIC firmware update does not reset the cards and leaves the ROM unchanged. When `false`, the ROM stays at the value `mlxconfig reset` restores. |
 | `node_auth` | `NodeAuthConfig` | *(default)* | `security` | How Scout and the DPU-agent authenticate: bearer JWTs, machine mTLS client certificates, or both during a migration (see [NodeAuthConfig](#nodeauthconfig)). |
 | `ssh_console_url` | `Option<Url>` | — | `machines` | HTTPS URL to the ssh-console service. Used for live streaming of BMC logs via the `StreamConsoleLogs` gRPC, and the admin-ui's Console Logs page for each machine. |
 | `shutdown_timeout` | `Duration` | `60s` | `server` | How long to wait for the nico-api server to shut down gracefully before forcing background tasks to abort. |
@@ -548,18 +550,24 @@ character. These settings are read at startup.
 
 | Field | Type | Default | Description |
 | ------- | ------ | --------- | ------------- |
-| `backend` | `Option<String>` | Integrated | Exact name of a `resource_pool_backends` entry. Omission selects the local Integrated allocator without requiring a named entry. Unknown names fail startup. Named Integrated aliases use the same local database. v2.4 rejects any pool selecting a gRPC backend before provider I/O or pool writes. |
+| `backend` | `Option<String>` | Integrated | Exact name of a `resource_pool_backends` entry. Omission selects the local Integrated allocator without requiring a named entry. Unknown names fail startup. Named Integrated aliases use the same local database. gRPC selections fail before provider I/O or pool writes pending [deployment qualification](https://github.com/dsx-ai-factory/infra-controller/issues/8566). |
 | `remote_pool` | `Option<String>` | Logical pool name | Provider lookup name. Integrated requires an explicitly supplied value to equal the logical pool name exactly; a different value is rejected at startup. Named Integrated backends are allowed. |
 
 The same pool schema is accepted in `initial_objects_file`. Unless
 `listen_only = true`, at least one source must contain a `pools` table; an empty
 table satisfies this presence check. If both sources define the same name,
-their pool definitions must match. Both sources' selectors are validated before
+their pool definitions and effective backend connection settings must match.
+Both sources' selectors are validated before
 merging; different Integrated backend names do not make matching definitions
 conflict. For matching definitions, the backend selection from
-`initial_objects_file` is used. If an ordinary pool named
-`ib_fabrics.default.pkey` has type `integer`, its backend selection is used
-instead of the default fabric's selection. Both selections are validated.
+`initial_objects_file` is used. When InfiniBand is enabled, an ordinary integer
+pool named `ib_fabrics.<id>.pkey` supplies that fabric's selection. An explicit
+fabric `backend` or `remote_pool` must agree with the ordinary pool's backend
+kind, authority, provider pool, and backend connection settings. Both selections
+are validated even when InfiniBand is disabled. Existing legacy `pkey` inventory
+is retained with an Integrated backend; new declarations use
+`ib_fabrics.default.pkeys`, with `backend` and optional `remote_pool` selecting
+a provider.
 Entries in the legacy Core `pools` table produce deprecation warnings.
 
 NICo saves each pool's accepted backend selection as a binding in the database.
@@ -567,16 +575,26 @@ On upgrade, existing pools receive Integrated bindings automatically. Later
 starts verify those bindings; removing a pool from configuration or freeing all
 its allocations does not remove its binding. Switching between Integrated aliases
 is allowed, but changing the allocator or remote pool name is rejected. The
-original binding ID and alias remain recorded. Editing a seed definition still
+original binding ID and alias remain recorded. After removing all configured
+selectors for an authority, retain at least one compatible backend alias named
+by its saved bindings. Retained aliases for that authority must use identical
+connection settings. Editing a seed definition still
 leaves an existing pool's values unchanged. Administrative growth must keep the
 pool's stored value family; a pool with only a binding also rejects changes to
 that family.
 
-The v2.4 startup gate also rejects saved gRPC bindings, even when their pools no longer appear in configuration, before registry construction or pool writes.
+Startup also rejects saved gRPC bindings before registry construction or pool
+writes, even when their pools no longer appear in configuration. The same
+[deployment qualification boundary](https://github.com/dsx-ai-factory/infra-controller/issues/8566)
+applies to these bindings.
 
 Administrative growth accepts a bare map of pool names to `ResourcePoolDef`
 tables, without the `pools` wrapper or the `backend` and `remote_pool` selectors.
 A new pool created through growth receives the default Integrated binding.
+Growth adds inventory to Integrated pools. For provider-backed pools, growth
+extends allocation eligibility within provider inventory; it does not add
+provider inventory. A growth request containing a provider-backed pool must
+contain exactly one pool; including any second entry returns `FailedPrecondition`.
 
 Startup and administrative growth check every existing pool for incompatible
 values, such as integers and IP addresses under one pool name. Mixed inventory
@@ -614,14 +632,67 @@ need no configuration changes. `remote_pool` is also optional and defaults to
 
 TOML section: `[resource_pool_backends.<name>]`. Names must be nonempty and are
 matched exactly. Unused definitions are allowed and validated at startup;
-defining a backend does not contact it or read its certificate files. In v2.4,
-pools can select only Integrated backends; selecting a gRPC backend fails startup.
+defining a backend does not contact it or read certificate or credential files.
+New pools can select Integrated or PostgreSQL backends. Selecting a gRPC backend
+fails startup pending [deployment qualification](https://github.com/dsx-ai-factory/infra-controller/issues/8566).
 
 | Field | Type | Default | Description |
 | ------- | ------ | --------- | ------------- |
-| `type` | `String` | **required** | `integrated` for the local database or `grpc` for a remote provider definition. Defining either type selects no pool. |
-| `endpoint` | `Url` | Required for `grpc` | HTTP or HTTPS URL with a host. Credentials, query strings, fragments, and paths other than empty or `/` are rejected. Not accepted for `integrated`. |
-| `tls` | `Option<ResourcePoolTlsConfig>` | — | Optional certificate paths for `grpc` (see [ResourcePoolTlsConfig](#resourcepooltlsconfig)). Not accepted for `integrated`. |
+| `type` | `String` | **required** | `integrated` for the local database, `postgres` for the in-process PostgreSQL provider, or `grpc` for a remote provider definition. Defining a type selects no pool. |
+| `endpoint` | `Url` | Required for `grpc` | HTTP or HTTPS URL with a host. Credentials, query strings, fragments, and paths other than empty or `/` are rejected. Accepted only for `grpc`. |
+| `tls` | `Option<ResourcePoolTlsConfig>` | — | Optional certificate paths for `grpc` (refer to [ResourcePoolTlsConfig](#resourcepooltlsconfig)). Accepted only for `grpc`. |
+| `authority_id` | `String` | Required for `postgres` | Stable provider identity shared by pools selecting this backend. Must be nonempty and contain no NUL. Renaming the backend does not change its authority. Accepted only for `postgres`. |
+| `database_url_file` | `PathBuf` | Required for `postgres` | Nonempty path to a regular file containing the runtime PostgreSQL URL, limited to 64 KiB of UTF-8 text. Symlinks are followed. Leading and trailing whitespace is ignored; unsupported URL options are rejected. Read only for selected or retained bindings. Accepted only for `postgres`. |
+
+Initialize PostgreSQL storage with `carbide-api migrate`, supplying both
+`--resource-pool-datastore=<provider-url>` and
+`--resource-pool-config <inventory.toml>`. The explicit provider URL uses
+schema-owner credentials; Core's `--datastore`, `DATABASE_URL`, and mounted CA
+override do not select or configure this connection. SQLx URL options,
+`PG*` environment defaults, and pgpass still apply. The runtime
+`database_url_file` uses separate credentials for the same database, schema,
+and `search_path`. Changes to backend configuration require a restart.
+Multiple selected aliases for one authority must use identical backend
+configurations.
+
+For example, use a password-free URL for the migration command and supply the
+schema-owner password through `PGPASSWORD` or pgpass:
+
+```bash
+carbide-api migrate --resource-pool-datastore=postgresql://pool_owner@pool-db/resource_pools \
+  --resource-pool-config inventory.toml
+```
+
+Provider URLs require the `postgres` or `postgresql` scheme and reject fragments.
+Accepted query keys are `host`, `hostaddr`, `port`, `dbname`, `user`, `password`,
+`application_name`, `statement-cache-capacity`, `options`, and `options[<name>]`.
+TLS keys are `sslmode`/`ssl-mode`, `sslrootcert`/`ssl-root-cert`/`ssl-ca`,
+`sslcert`/`ssl-cert`, and `sslkey`/`ssl-key`. Other query keys are rejected.
+
+SQLx reads pgpass files synchronously, outside the provider file-read and
+connection deadlines. A stalled passfile can block startup or initialization
+and delay cancellation. A password in the runtime URL file, or `PGPASSWORD`
+for the migration command, avoids passfile lookup. Keep schema-owner passwords
+out of command arguments. Bounded passfile handling remains part of
+[PostgreSQL qualification](https://github.com/dsx-ai-factory/infra-controller/issues/8572).
+
+The inventory file is UTF-8 TOML, limited to 4 MiB, with `authority_id` matching
+the backend and a `pools` table keyed by provider pool ID. Each pool uses the
+existing type, range, or prefix definition syntax; inventory ranges require
+`auto_assign = true`, which is the default. An empty `[pools]` table applies
+only the provider schema. The command validates the entire file before database
+writes, then commits each pool independently.
+
+The initializer can add new provider pools. Repeating identical definitions
+succeeds; changing an installed pool fails without undoing earlier insertions.
+Installed inventory cannot be grown or replaced through this initializer or
+Core's pool definitions. Provision the full intended inventory before selecting
+PostgreSQL; later administrative growth only extends allocation eligibility
+within that inventory. Runtime startup neither migrates nor populates provider
+inventory. Select PostgreSQL only for a new logical pool; existing bindings and
+allocations cannot be moved by changing configuration. PostgreSQL statistics
+are unsupported: a registered, readable pool reports `Unknown` with no counts.
+Missing or unreadable registration or client state reports `Unavailable`.
 
 ### `ResourcePoolTlsConfig`
 
@@ -731,7 +802,7 @@ verified against its own host, which for rack endpoints is the switch NVOS IP.
 | `unreachable_alert_after` | `NonZeroU32` | `3` | Consecutive failed checks of one service before its alert is raised on the switch. The first successful check clears it. Must be non-zero. |
 | `probe_timeout` | `Duration` | `10s` | Timeout for each TCP connection attempt. |
 | `nvos_port` | `u16` | `443` | Port probed on every ready switch's NVOS management address for [`SwitchUnreachable`](../../../../docs/architecture/health/health_probe_ids.md#switchunreachable). |
-| `nmx_t_port` | `u16` | `9352` | Port probed on primary switches, which host NMX-T, for [`NmxtUnreachable`](../../../../docs/architecture/health/health_probe_ids.md#nmxtunreachable). |
+| `nmx_t_port` | `u16` | `9351` | TCP port probed on primary switches for [`NmxtUnreachable`](../../../../docs/architecture/health/health_probe_ids.md#nmxtunreachable). Defaults to the NMX-T management port. |
 | `max_concurrent_switches` | `NonZeroUsize` | `32` | Maximum number of switches probed at the same time in one pass. Each switch in flight holds at most one open connection attempt, so this bounds the pass's sockets and timeout waiters. 0 and values above the Tokio semaphore limit are rejected. |
 
 Upgrade note: `enabled` previously defaulted to `false`. A site that sets
@@ -918,7 +989,14 @@ TOML section: `[switch_state_controller]`.
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `controller` | `StateControllerConfig` | *(default)* | Common state controller timing (see [StateControllerConfig](#statecontrollerconfig)). |
-| `switch_mtls_services` | `Vec<SwitchMtlsService>` | all four values below for switch and direct operations | mTLS certificate bindings selected by switch state-controller and direct `ComponentConfigureSwitchCertificate` operations. The switch state-controller omits primary-only cluster applications on non-primary switches; the direct RPC is unchanged. Rack `ConfigureNmxCluster` uses this effective list for primary nmx-telemetry and requires an explicit entry for gNMI. A non-empty list replaces the switch/direct default. Omission and `[]` both use that default. |
+| `switch_mtls_services` | `Vec<SwitchMtlsService>` | All four services before role filtering | Services selected for switch mTLS certificate operations. |
+
+Omit the field or specify an empty list to use the default. A non-empty list
+replaces the default. Pre-ingestion omits primary-only cluster applications.
+The switch state controller omits those applications on non-primary switches.
+The direct `ComponentConfigureSwitchCertificate` RPC forwards the effective
+list. Rack `ConfigureNmxCluster` uses that list for primary nmx-telemetry and
+requires an explicit entry for gNMI.
 
 `switch_mtls_services` accepts these RMS service values:
 
@@ -928,6 +1006,14 @@ TOML section: `[switch_state_controller]`.
 | `scale_up_fabric_telemetry` | Scale-up fabric telemetry service |
 | `scale_up_fabric_manager` | Scale-up fabric manager service |
 | `scale_up_fabric_telemetry_interface` | Scale-up fabric telemetry interface service |
+
+Switch pre-ingestion excludes `scale_up_fabric_manager` and
+`scale_up_fabric_telemetry`. If no services remain, either submission phase
+returns an error and retains its state. After repairing this site setting,
+restart `nico-api` to load the new service list and retry the retained phase;
+polling a saved job does not repeat this check. Otherwise it clears
+stale mTLS bindings and installs certificates after initial NVOS password
+rotation and before firmware checks.
 
 Rack `ConfigureNmxCluster` always applies `nvue_api` to every switch and also
 applies `scale_up_fabric_telemetry_interface` when explicitly configured. RMS V2 selects
@@ -974,7 +1060,7 @@ Extends `StateControllerConfig` with:
 | `failure_retry_time` | `Duration` | `90m` | Time before re-triggering reboot if machine hasn't called back. |
 | `instance_reboot_queue_enabled` | `bool` | `false` | Queues new ordinary instance reboots for the machine controller. When `false`, the API uses its existing synchronous BMC call; saved queued requests still reconcile. Active NIC firmware work and retained queued reboots reject competing `InvokeInstancePower` calls in either mode; other unfinished mlx* commands block them only when queueing is enabled. When `true`, API success acknowledges the saved request, and the controller sends it later. Read at startup; changes require an API restart. Keep disabled until [unresolved-command recovery](https://github.com/dsx-ai-factory/infra-controller/issues/8942) is available, [power coordination](https://github.com/dsx-ai-factory/infra-controller/issues/8940) is implemented and qualified, and all Core readers support the stored reboot owner. Before rollback, remove this key from effective configuration and restart every writer on compatible Core to stop new requests. Then reconcile pending requests and remove or replace all retained reboot owners, including settled records, before starting older readers. Older strict config readers reject the key even when it is `false`. This guards the reboot API rollout; it does not enable NIC firmware updates. [NIC rollout](https://github.com/dsx-ai-factory/infra-controller/issues/8946) also requires this writer protection. |
 | `dpu_up_threshold` | `Duration` | `5m` | Max time without DPU health report before assuming it's down. |
-| `scout_reporting_timeout` | `Duration` | `5m` | Duration without scout report before host is unhealthy. |
+| `scout_reporting_timeout` | `Duration` | `5m` | Time without a Scout heartbeat before the controller reports the host unhealthy. Each new idle NIC update reservation also requires a physical Scout poll sampled less than this duration ago. Zero prevents new idle reservations. |
 | `waiting_for_measurements_timeout` | `Duration` | `4h` | How long a host may remain in WaitingForMeasurements before being escalated to Failed. |
 | `uefi_boot_wait` | `Duration` | `5m` | Wait time for UEFI boot completion after host reboot. |
 | `max_bios_config_retries` | `u32` | `3` | Shared retry budget for automated host boot-configuration convergence across BIOS recovery and boot-order verification. |
@@ -1036,7 +1122,7 @@ TOML section: `[extension_service_state_controller]`.
 | `downloads` | `FirmwareDownloadConfig` | *(see below)* | Shared downloader limits, applied at Core startup. |
 | `nic_firmware_cache_capacity_bytes` | `u64` | `17179869184` (16 GiB) | Maximum payload bytes in `<firmware_download_cache_directory>/digest-v1`, including partial files and active download reservations. Accepts `1` through `1099511627776` (1 TiB), at least `downloads.max_download_bytes`. Active operations and readers prevent eviction. Verified files already present remain readable after a capacity reduction; new reservations require free space. Legacy URL-cache files are outside this limit. Each Core process must use its own cache directory; sharing it between processes is unsupported. Changes require a Core restart. |
 | `nic_firmware_delivery_mode` | `FirmwareDeliveryMode` | `site_cache` | Site policy for new NIC firmware operations. Accepts `site_cache` for authenticated Core delivery or `direct` for anonymous origin HTTP(S). Changes require a Core restart; each admitted operation freezes its mode. |
-| `nic_firmware_updates_enabled` | `bool` | `false` | Check selected NIC firmware during ingestion and ordinary instance release. Changes require a Core restart. Already-admitted operations continue when disabled; release retains unresolved writes and waits if a new flash is needed while updates are disabled or no profile is selected. |
+| `nic_firmware_updates_enabled` | `bool` | `false` | Check selected NIC firmware during ingestion, ordinary instance release, and automatic maintenance of idle Ready hosts. Changes require a Core restart. Already-admitted operations continue when disabled; release retains unresolved writes and waits if a new flash is needed while updates are disabled or no profile is selected. |
 | `nic_firmware_platforms` | `Vec<NicFirmwarePlatform>` | `[]` | Qualified host DMI and NIC part-number/PSID combinations with tested execution options, described below. An omitted or empty list qualifies no hardware. |
 | `host_firmware_upgrade_retry_interval` | `Duration` | `60m` | Retry delay for failed host firmware upgrades. |
 | `instance_updates_manual_tagging` | `bool` | `true` if field omitted; `false` if merged table absent | When `true`, automatic host candidate discovery requires top-level `Ready`. When `false`, discovery skips this state filter; `Ready` candidates still sort first. Other admission and [execution gates](../../../../docs/operations/firmware-updates/host-firmware.md#scheduling-gates) still apply. |
@@ -1054,7 +1140,13 @@ includes this table, so its omitted-field default is `true`.
 
 Core loads these settings at startup using base configuration, site configuration, then `CARBIDE_API_` environment overrides. Admission freezes `firmware_global.nic_firmware_delivery_mode` in each operation. Changing that setting alone does not start an update. Saved operations retain their mode; an omitted mode in an older operation means `Direct`, independently of the site's `site_cache` default. Legacy host-script and DPU firmware updates do not use this setting. Refer to [supervised firmware operations](../../../libmlx/README.md#supervised-firmware-operations) for delivery behavior.
 
-`firmware_global.nic_firmware_updates_enabled` and `firmware_global.nic_firmware_platforms` require a Core build and schema containing the unreleased [lifecycle admission implementation](https://github.com/dsx-ai-factory/infra-controller/issues/6680). Admission defaults to disabled, and no platform entries ship. Apply the same admission policy to all Core replicas. Refer to [NIC Firmware Recovery](../../../../docs/architecture/state_machines/managedhost.md#nic-firmware-recovery) for supporting deployments, hardware qualification, lifecycle behavior, shared capacity, recovery after disablement, and the unsupported rollback boundary.
+`firmware_global.nic_firmware_updates_enabled` and `firmware_global.nic_firmware_platforms` require the [lifecycle implementation](https://github.com/dsx-ai-factory/infra-controller/issues/6680); automatic Ready maintenance additionally requires the [idle update implementation](https://github.com/dsx-ai-factory/infra-controller/issues/6681). Admission defaults to disabled, and no platform entries ship. Apply the same admission policy to all Core replicas. At sites already using NIC updates, disable this setting and restart every Core replica before upgrading the first reader. Upgrade all Core readers before enabling it for qualified hardware. An empty platform list prevents flashing, but Core can still save a pending request that an older reader rejects. Disabling does not remove those records, so it does not make rollback to an older reader supported. Hardware and deployment qualification remains tracked in [#8946](https://github.com/dsx-ai-factory/infra-controller/issues/8946); operator guidance is maintained separately in [#8856](https://github.com/dsx-ai-factory/infra-controller/issues/8856).
+
+For the default `site_cache` delivery mode, deploy a Scout build that advertises `nic_firmware_site_cache_supported` and its matching `mlx-firmware-supervisor` on eligible hosts before enabling idle updates. Until the physical Scout advertises support, Ready polls return no idle preparation action and the host waits for a reservation. A physical poll refreshes the contact sample when its reported support changes or the sample reaches half the reporting timeout. Once the sample reaches a full timeout, a returning Scout must collect fresh inventory before reservation. Refer to [supervised NIC firmware updates](../../../scout/README.md#supervised-nic-firmware-updates) for the supervisor requirements.
+
+Disabling idle updates retains pending Ready requests. A live admin query still returns diagnostics, but Core preserves the request’s Scout inventory. If profile assignment needs to select a newly discovered card, a populated whole-host report from Scout can refresh that stored inventory while updates are disabled.
+
+At sites with both DPA and S-VPC enabled, deploy a Scout that supports `idle_mlx_device_info_report` for on-demand Ready inventory in either delivery mode. This action collects firmware evidence without registering SuperNIC interfaces for SPX allocation. Older Scouts skip this request. A separate complete inventory collected and received after the applicable cutoff can still supply the evidence.
 
 Release enrolls NIC checking on entry to `Deprovision` cleanup, including entry from failure recovery, when updates are enabled or unresolved writes remain. The check runs after cleanup, validation, and already-started host or DPU reprovisioning, before the host becomes available for allocation. Any new flash uses the current selection; a missing selection does not restore a historical image.
 
@@ -1186,7 +1278,7 @@ Reverse and subsequent topology changes are site-wide, manual operations that re
 6. Re-ingest each affected DPU and verify its flavor or flavor template, ServiceInterfaces, mandatory services, and Ready state.
 7. Scale the new release, restore `dpf.dpu_service_sync_enabled=true`, restart NICo to load that setting, and resume allocations.
 
-For a DPF-managed host with no configured intercept topology, BF3 and generic BF4 derive their inventory from the established static VF0–VF13 layout but omit every VF whose ID is greater than or equal to `dpu_config.num_of_vfs`. At the default value of 16, the full VF0–VF13 inventory and its VF0–VF7 DHCP subset remain. Setting `dpf.dhcp_on_all_static_vfs = true` chains DHCP on every retained static VF instead; it is an opt-in inventory transition that needs a large enough `pf_total_sf_reserved` and DPU re-ingestion. These profiles retain historical boolean-only instance admission in this mode. Their `pf_total_sf_reserved` value is the complete `PF_TOTAL_SF` pool and defaults to `30`. Their managed endpoints and all service-VPC and additional SF reservations must fit inside it, subject to the [deployment capacity limits](#dpuconfig). BF3 GB200 performs the same capacity validation but always emits `PF_TOTAL_SF=128`. Topology-free Astra does not use `dpu_config.num_of_vfs` to filter its inventory and retains the complete VF0–VF13 static inventory for provisioning and admission. Its base SF commitment is 40 from 28 service endpoints, eight Weave DHCP Agent SFs, and four headroom SFs, before adding `2*S + A_max + X` for service slots, endpoint reservations, and independent headroom, plus any additional direct SF demand. Reconciling these DPF inventory and DHCP surfaces would change existing ServiceInterfaces and the hashed DPUFlavor or DPUFlavorTemplate, so other inventory transitions require controlled cleanup and DPU re-ingestion.
+For a DPF-managed host with no configured intercept topology, BF3 and generic BF4 derive their inventory from the established static VF0–VF13 layout but omit every VF whose ID is greater than or equal to `dpu_config.num_of_vfs`. At the default value of 16, the full VF0–VF13 inventory and its VF0–VF7 DHCP subset remain. Setting `dpf.dhcp_on_all_static_vfs = true` instead chains DHCP on every retained static VF and also claims VF14 and VF15 with HBN and DHCP endpoints; it is an opt-in inventory transition that needs a large enough `pf_total_sf_reserved` and DPU re-ingestion. These profiles retain historical boolean-only instance admission in this mode. Their `pf_total_sf_reserved` value is the complete `PF_TOTAL_SF` pool and defaults to `30`. Their managed endpoints and all service-VPC and additional SF reservations must fit inside it, subject to the [deployment capacity limits](#dpuconfig). BF3 GB200 performs the same capacity validation but always emits `PF_TOTAL_SF=128`. Topology-free Astra does not use `dpu_config.num_of_vfs` to filter its inventory and retains the complete VF0–VF13 static inventory for provisioning and admission. Its base SF commitment is 40 from 28 service endpoints, eight Weave DHCP Agent SFs, and four headroom SFs, before adding `2*S + A_max + X` for service slots, endpoint reservations, and independent headroom, plus any additional direct SF demand. Reconciling these DPF inventory and DHCP surfaces would change existing ServiceInterfaces and the hashed DPUFlavor or DPUFlavorTemplate, so other inventory transitions require controlled cleanup and DPU re-ingestion.
 
 For a non-DPF host, instance admission follows HBN's representor selection even when DPF is enabled for the site. Explicit `hbn_reps` entries select PF0 VFs by individual ID or inclusive range, and `dpu_config.num_of_vfs` caps that selection to the configured hardware population. Omitted or empty `hbn_reps` values use HBN's VF0–VF13 fallback.
 
@@ -2011,7 +2103,7 @@ do not.
 | `enable_pci_switch_emulation` | `bool` | `false` | Add `PCI_SWITCH_EMULATION_ENABLE=1` to provisioning nvconfig for every deployment, including BF3 GB200 and the Astra flavor template, to enable PCI switch emulation for DPU-emulated storage. Read at NICo API startup. Changing this setting changes flavor hashes and makes existing BF3 and generic BF4 DPUs eligible for reprovisioning through the normal update flow. Astra template changes apply on provisioning; NICo does not detect template-only drift, so existing Astra DPUs need explicit reprovisioning. Omitted or `false` leaves the parameter unset; it does not explicitly disable firmware emulation. |
 | `deployment_scoped_service_interfaces` | `bool` | `false` | Migration knob for deployment-scoped DPUServiceInterfaces. BF3 sites (including BF3 GB200) and BF4-generic-only sites use unscoped interfaces by default for backward compatibility. BF4 Astra requires this setting so the whole DPF namespace uses scoped ServiceInterfaces and legacy unscoped ServiceInterfaces cannot also bind Astra nodes. When enabled, NICo removes legacy unscoped ServiceInterfaces before creating scoped replacements. If cleanup remains incomplete for ten minutes, NICo logs an error and continues waiting. If an operator manually completes unscoped cleanup, NICo creates scoped replacements. The setting is read only at startup. To return to unscoped interfaces, stop NICo, delete the scoped ServiceInterfaces and wait for their deletion, then restart NICo with this set to `false`. If scoped ServiceInterfaces exist, DPF initialization rejects a `false` value. |
 | `pf_total_sf_reserved` | `u32` | `30` | SF capacity reserved beyond the NICo-managed HBN, DHCP, and FMDS endpoints and service-VPC reservations when an intercept-bridging inventory is configured. NICo sets `PF_TOTAL_SF` to the effective inventory's endpoint count plus independent SF reservations and this value for BF3 and generic BF4. Without configured intercept bridging, this value is the complete `PF_TOTAL_SF` for BF3 and generic BF4, preserving the legacy default of `30`. BF4 Astra ignores this setting: its base commitment is `17 + 2V` with intercept topology, where `V` is the number of VF entries selected by the configured intercept-bridging inventory, or `40` without intercept topology. Astra adds `2*S + A_max + X` for configured service slots, endpoint reservations, and independent headroom, plus any additional direct SF demand. Changing this value changes the BF3/generic-BF4 flavor. Changing Astra's intercept inventory changes its `DPUFlavorTemplate`; initial topology enablement automatically removes the pre-topology scoped PF/VF ServiceInterfaces described above, while reverse and subsequent topology changes require controlled manual cleanup. Every intercept-inventory change requires DPU re-ingestion, even when the serialized flavor and its hash remain unchanged. Operators must select a value compatible with their platform's SF and BAR capacity. With positive service slots, the BF3/generic-BF4 generated pool must also fit the deployment's `max_sf_per_pf`. GB200 always emits a fixed 128-SF profile, and commitment must always fit 128. Without intercept bridging, commitment must also fit `pf_total_sf_reserved`. With intercept bridging, commitment plus this extra reserve must fit 128 when any of `service_vpc_slot_count`, `max_active_service_vpc_interfaces_per_dpu`, or `additional_managed_sf` is positive. When all three are zero, the shared reserve is excluded from the 128-SF check to preserve existing overrides. With configured intercept bridging, startup rejects commitment plus reserve above `u32::MAX` even when all three are zero. |
-| `dhcp_on_all_static_vfs` | `bool` | `false` | Chains the DHCP server on every static VF (VF0–VF13) for topology-free BF3, BF3 GB200 and generic BF4, instead of only the legacy VF0–VF7 subset, so tenants on VF8–VF13 get an address by DHCP. `false` keeps existing ServiceInterfaces and SF use unchanged. When `true`, each retained VF8–VF13 adds one DHCP ServiceInterface and one SF; the managed endpoints must fit `pf_total_sf_reserved`: NICo counts 33 endpoints for BF3 or 34 for generic BF4 with the default 16-VF inventory and rejects a smaller pool at startup. With no service-VPC slots or additional managed SFs, use `40`, matching topology-free Astra, because DPF and DPU services can use a few SFs that NICo does not count. If the site also reserves SFs (`service_vpc_slot_count`, `max_active_service_vpc_interfaces_per_dpu`, `additional_managed_sf`), add those reservations and headroom to the endpoint count when sizing the pool. Changing it on a site with ingested DPUs is an inventory transition that also changes the DHCP service configuration, so follow the same order as other inventory transitions: set `dpf.dpu_service_sync_enabled=false` and prevent new allocations on affected hosts, stop NICo, change the value (and `pf_total_sf_reserved` if needed), restart, re-ingest each affected DPU and verify its ServiceInterfaces and DHCP service, then restore `dpf.dpu_service_sync_enabled=true` and restart. On BF3 GB200 the DPUFlavor hash does not change, because that profile always emits `PF_TOTAL_SF=128`, so NICo does not mark existing DPUs for reprovisioning; re-ingest them explicitly. Ignored with intercept bridging, which already chains DHCP on every selected VF, and for BF4 Astra. |
+| `dhcp_on_all_static_vfs` | `bool` | `false` | Claims every static VF (VF0–VF15) with HBN and DHCP for topology-free BF3, BF3 GB200 and generic BF4, instead of the legacy VF0–VF13 HBN inventory with its VF0–VF7 DHCP subset, so tenants on VF8–VF15 get a network and an address by DHCP. VF14 and VF15 get an HBN endpoint (`pf0vfN_if`) and a DHCP endpoint (`d_pf0vfN_if`), the names intercept bridging uses. VFs at or above `dpu_config.num_of_vfs` are still omitted, and VF15 is the highest VF claimed, matching the intercept-bridging bound. `false` keeps existing ServiceInterfaces and SF use unchanged. When `true`, each retained VF8–VF13 adds one DHCP ServiceInterface and one SF, and VF14 and VF15 each add one HBN interface, two ServiceInterfaces and two SFs: NICo counts 37 endpoints for BF3 or 38 for generic BF4 with the default 16-VF inventory and rejects a smaller `pf_total_sf_reserved` at startup. With no service-VPC slots or additional managed SFs, use `48`: DPF and DPU services use SFs that NICo does not count, and a BF3 DPU used two more SFs than NICo counted. If the site also reserves SFs (`service_vpc_slot_count`, `max_active_service_vpc_interfaces_per_dpu`, `additional_managed_sf`), add those reservations and headroom on top. On generic BF4 each SF uses `PF_SF_BAR_SIZE=14` (16 MiB), so confirm the platform supports the resulting BAR size. VF14 and VF15 also add two HBN interfaces, so two fewer service-VPC slots fit HBN's 32-interface limit. The topology-free DHCP ACL already covers `pf0vf0_if`–`pf0vf15_if`, so the flavor changes only through `PF_TOTAL_SF`. Changing it on a site with ingested DPUs is an inventory transition that also changes the DHCP service configuration, so follow the same order as other inventory transitions: set `dpf.dpu_service_sync_enabled=false`, prevent new allocations on affected hosts, and drain their tenant workloads, because re-ingestion and the reprovisioning triggered by a changed DPUFlavor interrupt every VF on the DPU and a managed-host reset refuses a host with a live instance unless the operator accepts destroying it; then stop NICo, change the value (and `pf_total_sf_reserved` if needed), restart, re-ingest each affected DPU and verify its ServiceInterfaces and DHCP service, then restore `dpf.dpu_service_sync_enabled=true`, restart, and resume allocations. On BF3 GB200 the DPUFlavor hash does not change, because that profile always emits `PF_TOTAL_SF=128`, so NICo does not mark existing DPUs for reprovisioning; re-ingest them explicitly. Disabling it follows the same order and removes the HBN and DHCP endpoints of VF14 and VF15; NICo does not prune ServiceInterfaces, so after stopping NICo delete the `pf0vf14` and `pf0vf15` ServiceInterfaces (with `deployment_scoped_service_interfaces = true`, delete the per-deployment names instead: `pf0vf14-<suffix>` and `pf0vf15-<suffix>`, where the suffix is `bf3`, `bf3gb200` or `bf4`) before restarting and re-ingesting. Ignored with intercept bridging, which already chains DHCP on every selected VF, and for BF4 Astra. |
 | `dpu_service_sync_enabled` | `bool` | `true` | Whether NICo automatically releases DPF maintenance holds for changed DPUDeployment-owned DPUService revisions whose `upgradePolicy.applyNodeEffect` is `true`, after confirming that the host's DPUs match their DPUDeployment. The setting selects who opens an existing gate; it does not add one. NICo services, HBN, DTS, and extra services use the gated default. The setting does not govern direct, detached DPUService objects, including `nico-service-vpc`. Setting it to `false` leaves service-update holds for deliberate operator release. Provisioning still releases its own NodeEffect holds regardless of this setting and clears pending service-sync markers. |
 | `dpu_agent_bootstrap_ca` | `DpfDpuAgentBootstrapCa` | `legacy_download` | Bootstrap trust for the containerized DPU agent. Supports `legacy_download` and `mounted`, as described in the following examples. |
 | `services` | `Box<DpfMandatoryServicesConfig>` | built-in mandatory-service defaults | Helm chart, image, pull-secret, and `extra_helm_values` settings for the six mandatory DPF services. |
@@ -2492,10 +2584,3 @@ backends remain independently configured.
 | `pki_role_name` | `String` | **required, non-empty** | PKI role used to sign leaf certificates. |
 | `token` | `Option<String>` | — | Token for root-token auth; required only when the pod has no Kubernetes service-account token. |
 | `vault_cacert` | `Option<String>` | — | CA bundle that signs the target Vault's TLS cert. Defaults to the site root / `VAULT_CACERT`. |
-
-### `RackValidationConfig`
-
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `enabled` | `bool` | `false` | Enables rack validation testing. |
-| `run_interval` | `Duration` | `60s` | Interval between rack validation controller runs. |

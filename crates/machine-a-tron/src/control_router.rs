@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::extract::{Path, Request, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{any, get};
 use axum::{Json, Router};
@@ -57,6 +57,7 @@ pub fn append(router: Option<Router>, control_state: ControlState) -> Router {
         .route("/machines/tenant-networks", get(get_tenant_networks))
         .route("/racks/status", get(get_racks_status))
         .route("/racks/{rack_id}/status", get(get_rack_status))
+        .route("/tpm/ca", get(get_tpm_ca))
         .route(
             "/expected-inventory/status",
             get(get_expected_inventory_status),
@@ -582,6 +583,17 @@ async fn get_rack_status(
         .map(Json)
         .map(IntoResponse::into_response)
         .unwrap_or_else(|| (StatusCode::NOT_FOUND, "rack not found").into_response())
+}
+
+async fn get_tpm_ca(State(state): State<ControlRouter>) -> Response {
+    match state.control_state.simulators.tpm_ca_certificate() {
+        Some(certificate) => (
+            [(header::CONTENT_TYPE, "application/pkix-cert")],
+            certificate.as_ref().to_vec(),
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 async fn get_expected_inventory_status(

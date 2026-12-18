@@ -16,6 +16,7 @@
  */
 use std::collections::HashMap;
 use std::error::Error;
+use std::future::Future;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -43,6 +44,10 @@ const MIN_LOOP_DELAY_TIME_SECS: u64 = 240; // 80% of 300
 const MAX_LOOP_DELAY_TIME_SECS: u64 = 360; // 120% of 300
 
 const MAX_SCRIPT_TIMEOUT_SECS: u64 = 120; // two minutes, best I can do.
+
+// Allow one status write after execution, including during shutdown. This bounds the
+// entire RPC independently of the client's configurable time-to-headers deadline.
+const REPORT_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct MachineInfo {
     machine_id: DpuMachineId,
@@ -200,30 +205,52 @@ impl RemediationExecutor {
             status: Some(application_status),
         };
 
-        client.remediation_applied(applied_request).await?;
+        tokio::time::timeout(REPORT_TIMEOUT, client.remediation_applied(applied_request)).await??;
 
         Ok(())
     }
-    pub async fn run(&self) {
-        // setup a random initial sleep AND a random per-loop sleep so that the durations don't thundering herd the api server
-        let initial_delay_time =
+    /// Cancel polling on shutdown and allow a running script to finish and report its status.
+    pub async fn run(&self, shutdown: impl Future<Output = ()>) {
+        let initial_delay =
             rand::rng().random_range(MIN_INITIAL_DELAY_TIME_SECS..MAX_INITIAL_DELAY_TIME_SECS);
-        tokio::time::sleep(tokio::time::Duration::from_secs(initial_delay_time)).await;
+        self.run_with_initial_delay(shutdown, Duration::from_secs(initial_delay))
+            .await;
+    }
+
+    async fn run_with_initial_delay(
+        &self,
+        shutdown: impl Future<Output = ()>,
+        initial_delay: Duration,
+    ) {
+        tokio::pin!(shutdown);
+        tokio::select! {
+            biased;
+            () = &mut shutdown => return,
+            () = tokio::time::sleep(initial_delay) => {}
+        }
 
         // setup log rotation for tmpdir so we don't fill the disk
         loop {
-            match carbide_dpu_agent_utils::utils::create_forge_client(
-                self.forge_api_server.as_str(),
-                &self.carbide_client_config,
-            )
-            .await
-            {
+            let client = tokio::select! {
+                biased;
+                () = &mut shutdown => return,
+                result = carbide_dpu_agent_utils::utils::create_forge_client(
+                    &self.forge_api_server,
+                    &self.carbide_client_config,
+                ) => result,
+            };
+            match client {
                 Ok(mut client) => {
                     // fetch next remediation from remediation server
                     let request = GetNextRemediationForMachineRequest {
                         dpu_machine_id: Some(self.machine_info.machine_id),
                     };
-                    match client.get_next_remediation_for_machine(request).await {
+                    let next_remediation = tokio::select! {
+                        biased;
+                        () = &mut shutdown => return,
+                        result = client.get_next_remediation_for_machine(request) => result,
+                    };
+                    match next_remediation {
                         Ok(next_remediation) => {
                             let next_remediation = next_remediation.into_inner();
                             match (
@@ -231,6 +258,8 @@ impl RemediationExecutor {
                                 next_remediation.remediation_id.as_ref(),
                             ) {
                                 (Some(remediation_script), Some(remediation_id)) => {
+                                    // Once started, let the script finish and attempt to report its
+                                    // result even if shutdown arrives.
                                     match self
                                         .handle_remediation(
                                             *remediation_id,
@@ -283,7 +312,68 @@ impl RemediationExecutor {
             // setup a random initial sleep AND a random per-loop sleep so that the durations don't thundering herd the api server
             let per_loop_delay_time =
                 rand::rng().random_range(MIN_LOOP_DELAY_TIME_SECS..MAX_LOOP_DELAY_TIME_SECS);
-            tokio::time::sleep(tokio::time::Duration::from_secs(per_loop_delay_time)).await;
+            tokio::select! {
+                biased;
+                () = &mut shutdown => return,
+                () = tokio::time::sleep(Duration::from_secs(per_loop_delay_time)) => {}
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+    use tokio::time::timeout;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn shutdown_interrupts_pending_core_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind silent Core peer");
+        let addr = listener.local_addr().expect("Core peer address");
+        let config = CarbideClientConfig {
+            request_timeout: Some(Duration::from_secs(60)),
+            ..Default::default()
+        };
+        let machine_id = "fm100dtjtiaehv1n5vh67tbmqq4eabcjdng40f7jupsadbedhruh6rag1l0"
+            .parse()
+            .expect("DPU machine ID");
+        let executor = RemediationExecutor::new(
+            format!("http://{addr}"),
+            Arc::new(config),
+            MachineInfo::new(machine_id),
+            carbide_instrument::Instrumentation::noop(),
+        );
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let worker = tokio::spawn(async move {
+            executor
+                .run_with_initial_delay(
+                    async { shutdown_rx.await.expect("shutdown signal") },
+                    Duration::ZERO,
+                )
+                .await;
+        });
+
+        let deadline = Duration::from_secs(5);
+        let (mut peer, _) = timeout(deadline, listener.accept())
+            .await
+            .expect("worker must connect")
+            .expect("accept connection");
+        // Observe the client's HTTP/2 preface while withholding any response.
+        timeout(deadline, peer.read_u8())
+            .await
+            .expect("worker must start the HTTP/2 connection")
+            .expect("read preface");
+        shutdown_tx.send(()).expect("worker is still pending");
+
+        timeout(deadline, worker)
+            .await
+            .expect("worker must exit while Core remains unresponsive")
+            .expect("worker must exit cleanly");
     }
 }

@@ -468,8 +468,7 @@ async fn test_network_security_group_create(
         .into_inner()
         .network_security_group_ids;
 
-    // We should have exactly one.
-    assert_eq!(forge_network_security_group_ids.len(), 1);
+    assert_eq!(forge_network_security_group_ids, [id]);
 
     // Next, we'll retrieve the previously created network security group
     // and make sure everything still matches.

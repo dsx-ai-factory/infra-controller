@@ -560,15 +560,15 @@ pub(super) fn tenant_vrf_loopback_ip(interface: &FlatInterfaceConfig) -> Option<
         .or(interface.tenant_vrf_loopback_ip.as_deref())
 }
 
-struct NvuePlatform<F> {
-    hostname: F,
-    hbn_version: String,
-    device_names: HBNDeviceNames,
-    is_dpu_os: bool,
+pub(super) struct NvuePlatform<F> {
+    pub(super) hostname: F,
+    pub(super) hbn_version: String,
+    pub(super) device_names: HBNDeviceNames,
+    pub(super) is_dpu_os: bool,
 }
 
 #[allow(deprecated)]
-fn render_nvue(
+pub(super) fn render_nvue(
     vpc_virtualization_type: VpcVirtualizationType,
     nc: &rpc::ManagedHostNetworkConfigResponse,
     service_addrs: &ServiceAddresses,
@@ -1501,16 +1501,26 @@ fn build_dhcp_service_config(
 
 /// Carries one complete DHCP control replacement after host and service listeners have been
 /// translated and deduplicated from the same accepted network response.
-struct PreparedDhcpUpdate {
+pub(super) struct PreparedDhcpUpdate {
     dhcp_config: DhcpConfig,
     host_config: Option<HostConfig>,
     service_config: Option<ServiceConfig>,
     interfaces: Vec<String>,
 }
 
+impl PreparedDhcpUpdate {
+    pub(super) fn host_address(&self, interface_name: &str) -> Option<Ipv4Addr> {
+        self.host_config
+            .as_ref()?
+            .host_ip_addresses
+            .get(interface_name)?
+            .address
+    }
+}
+
 /// Builds one complete DHCP control replacement or selects the explicit stop operation when no
 /// known host or fixed service listener should remain active.
-fn prepare_dhcp_grpc_update(
+pub(super) fn prepare_dhcp_grpc_update(
     network_config: &rpc::ManagedHostNetworkConfigResponse,
     service_addrs: &ServiceAddresses,
     hbn_device_names: HBNDeviceNames,
@@ -1905,7 +1915,7 @@ pub(super) async fn interfaces(
 }
 
 #[allow(deprecated)]
-async fn build_interface_observations<F>(
+pub(super) async fn build_interface_observations<F>(
     network_config: &rpc::ManagedHostNetworkConfigResponse,
     factory_mac_address: MacAddress,
     virtual_mac: impl Fn(u32) -> F,
@@ -2513,11 +2523,22 @@ fn hostname() -> eyre::Result<Hostname> {
     })
 }
 
-struct Hostname {
+pub(super) struct Hostname {
     hostname: String,
     search_domain: String,
     #[cfg(test)]
     fqdn: String,
+}
+
+impl Hostname {
+    pub(super) fn unqualified(hostname: String) -> Self {
+        Self {
+            #[cfg(test)]
+            fqdn: hostname.clone(),
+            hostname,
+            search_domain: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2820,7 +2841,7 @@ mod tests {
         let server = tokio::spawn(async move {
             axum::serve(listener, app)
                 .with_graceful_shutdown(async move {
-                    let _ = shutdown_received.await;
+                    shutdown_received.await.ok();
                 })
                 .await
                 .expect("NVUE server should stop cleanly");
@@ -3904,7 +3925,7 @@ mod tests {
         )
         .await;
         server.abort();
-        let _ = server.await;
+        server.await.ok();
         assert!(submitted?, "secondary admin DPU must submit service DHCP");
 
         // Decode the request to distinguish omitted `host_config` from a present empty host
@@ -4124,7 +4145,7 @@ mod tests {
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
 
         server.abort();
-        let _ = server.await;
+        server.await.ok();
         Ok(())
     }
 

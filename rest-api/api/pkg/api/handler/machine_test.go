@@ -3565,14 +3565,14 @@ func TestMachineHandler_Delete(t *testing.T) {
 
 			tx, err := cdb.BeginTx(ctx, fixture.DBSession, nil)
 			require.NoError(t, err)
-			selected, selectionErr := common.GetUnallocatedMachineForInstanceType(ctx, zerolog.Nop(), tx, fixture.DBSession, machine.InstanceType, nil)
+			selected, selectionErr := common.GetUnallocatedMachineForInstanceType(ctx, zerolog.Nop(), tx, fixture.DBSession, machine.InstanceType, nil, nil)
 			require.Nil(t, selected)
 			require.ErrorIs(t, selectionErr, common.ErrInstanceTypeMachineNotFound)
 			require.NoError(t, tx.Rollback())
 
 			tx, err = cdb.BeginTx(ctx, fixture.DBSession, nil)
 			require.NoError(t, err)
-			selectedBatch, batchErr := allocateMachinesForBatch(ctx, tx, fixture.DBSession, machine.InstanceType, 1, false, nil, nil, zerolog.Nop())
+			selectedBatch, batchErr := allocateMachinesForBatch(ctx, tx, fixture.DBSession, machine.InstanceType, 1, false, nil, nil, nil, zerolog.Nop())
 			require.Empty(t, selectedBatch)
 			require.NotNil(t, batchErr)
 			assert.Equal(t, http.StatusConflict, batchErr.Code)

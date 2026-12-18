@@ -57,7 +57,7 @@ permissions:
 # Keep in sync with the Go version used by the REST lane and with the
 # contrib/terraform/go.mod minimum.
 env:
-  GO_VERSION: "1.27.3"
+  GO_VERSION: "1.27.5"
 
 concurrency:
   group: ${{ (github.event_name == 'push' && github.run_attempt == '1' && startsWith(github.ref, 'refs/heads/pull-request/') && format('terraform-pr-{0}', github.ref_name)) || (github.event_name == 'pull_request' && github.run_attempt == '1' && format('terraform-pr-{0}', github.event.pull_request.number)) || format('terraform-run-{0}-{1}', github.run_id, github.run_attempt) }}

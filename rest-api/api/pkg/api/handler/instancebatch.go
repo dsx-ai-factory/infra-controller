@@ -1463,7 +1463,11 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 		}
 
 		// Allocate machines with topology optimization
-		machines, apiErr := allocateMachinesForBatch(ctx, tx, bcih.dbSession, instancetype, apiRequest.Count, topologyOptimized, apiRequest.MachineLabelSelector, apiRequest.SpectrumXAttachments, logger)
+		var placementVpc *cdbm.Vpc
+		if apiRequest.AutoNetwork {
+			placementVpc = vpc
+		}
+		machines, apiErr := allocateMachinesForBatch(ctx, tx, bcih.dbSession, instancetype, apiRequest.Count, topologyOptimized, apiRequest.MachineLabelSelector, apiRequest.SpectrumXAttachments, placementVpc, logger)
 		if apiErr != nil {
 			return apiErr
 		}
@@ -2077,6 +2081,7 @@ func allocateMachinesForBatch(
 	topologyOptimized bool,
 	machineLabelSelector map[string]string,
 	spectrumXAttachments []model.APISpectrumXAttachmentCreateOrUpdateRequest,
+	autoNetworkVpc *cdbm.Vpc,
 	logger zerolog.Logger,
 ) ([]cdbm.Machine, *cutil.APIError) {
 	if instancetype == nil || count <= 0 {
@@ -2122,6 +2127,14 @@ func allocateMachinesForBatch(
 	}
 	spectrumXFiltered := len(compatible) < len(machines)
 	machines = compatible
+
+	if autoNetworkVpc != nil {
+		machines = common.FilterMachinesForAutoNetwork(autoNetworkVpc, machines)
+		if len(machines) < count {
+			return nil, cutil.NewAPIError(http.StatusConflict,
+				fmt.Sprintf("Insufficient Machines with usable HostInband interfaces for autoNetwork: requested %d, compatible %d", count, len(machines)), nil)
+		}
+	}
 
 	var candidateMachines []*cdbm.Machine
 

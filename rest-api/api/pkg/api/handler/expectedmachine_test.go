@@ -4198,9 +4198,9 @@ func testUpdateExpectedMachinesRequest(t *testing.T) {
 		requestBody string
 	}{
 		{
-			name: "rejects differing ordinary field sets before database access",
+			name: "rejects mixed null and empty labels before database access",
 			requestBody: `[
-				{"id":"00000000-0000-0000-0000-000000000001","fallbackDPUSerialNumbers":[]},
+				{"id":"00000000-0000-0000-0000-000000000001","labels":null},
 				{"id":"00000000-0000-0000-0000-000000000002","labels":{}}
 			]`,
 		},

@@ -23,3 +23,4 @@ carbide-test-support = { path = "../test-support" }
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"
 todo = "deny"
+let_underscore_must_use = "deny"

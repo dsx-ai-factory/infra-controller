@@ -121,6 +121,21 @@ pub trait DpfOperations: Send + Sync + std::fmt::Debug {
     /// Release the maintenance hold on a DPU node.
     async fn release_maintenance_hold(&self, node_name: &str) -> Result<(), DpfError>;
 
+    /// Identify the held maintenance object for this DPUNode, or return
+    /// `None` when the hold is absent or released.
+    async fn observe_maintenance_hold(
+        &self,
+        node_name: &str,
+    ) -> Result<Option<DpfResourcePreconditions>, DpfError>;
+
+    /// Release the observed object revision. Its deletion satisfies this
+    /// release, and a changed revision requires a new admission decision.
+    async fn release_observed_maintenance_hold(
+        &self,
+        node_name: &str,
+        observed: &DpfResourcePreconditions,
+    ) -> Result<(), DpfError>;
+
     /// Reprovision a DPU (delete DPU CR; operator creates a new one that waits on node effect).
     async fn reprovision_dpu(&self, dpu_device_name: &str, node_name: &str)
     -> Result<(), DpfError>;
@@ -236,6 +251,9 @@ pub trait DpfOperations: Send + Sync + std::fmt::Debug {
     /// Curated snapshot of all DPF CRs related to one host (DPUNode +
     /// DPUDevices + DPUs). `node_name` is the full DPUNode CR name.
     async fn snapshot_host(&self, node_name: &str) -> Result<HostDpfSnapshot, DpfError>;
+
+    /// Incident-only reads of the host's DPF provisioning and service resources.
+    async fn snapshot_host_overview(&self, node_name: &str) -> Result<serde_json::Value, DpfError>;
 
     /// List helm-chart versions declared on each live `DPUServiceTemplate`
     /// CR — used for comparing config vs deployed state.
@@ -1283,6 +1301,23 @@ impl DpfOperations for DpfSdkOps {
         self.sdk.release_maintenance_hold(node_name).await
     }
 
+    async fn observe_maintenance_hold(
+        &self,
+        node_name: &str,
+    ) -> Result<Option<DpfResourcePreconditions>, DpfError> {
+        self.sdk.observe_maintenance_hold(node_name).await
+    }
+
+    async fn release_observed_maintenance_hold(
+        &self,
+        node_name: &str,
+        observed: &DpfResourcePreconditions,
+    ) -> Result<(), DpfError> {
+        self.sdk
+            .release_observed_maintenance_hold(node_name, observed)
+            .await
+    }
+
     async fn force_delete_host(
         &self,
         node_id: &str,
@@ -1461,6 +1496,10 @@ impl DpfOperations for DpfSdkOps {
 
     async fn snapshot_host(&self, node_name: &str) -> Result<HostDpfSnapshot, DpfError> {
         self.sdk.snapshot_host(node_name).await
+    }
+
+    async fn snapshot_host_overview(&self, node_name: &str) -> Result<serde_json::Value, DpfError> {
+        self.sdk.snapshot_host_overview(node_name).await
     }
 
     async fn is_dpu_outdated(&self, dpu_name: &str) -> Result<bool, DpfError> {

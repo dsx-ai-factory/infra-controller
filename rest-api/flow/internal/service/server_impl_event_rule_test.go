@@ -32,6 +32,13 @@ func TestFlowServerImpl_CreateEventRule(t *testing.T) {
 	}{
 		{name: "creates disabled rule", manager: &mockEventRuleManager{}, wantCalled: true},
 		{
+			name: "duplicate name",
+			manager: &mockEventRuleManager{
+				createErr: fmt.Errorf("%w: private database diagnostics", eventrule.ErrRuleNameConflict),
+			},
+			wantCode: codes.AlreadyExists, wantCalled: true,
+		},
+		{
 			name:    "rejects invalid action at boundary",
 			manager: &mockEventRuleManager{},
 			mutate: func(req *pb.CreateEventRuleRequest) {
@@ -61,6 +68,9 @@ func TestFlowServerImpl_CreateEventRule(t *testing.T) {
 
 			require.Equal(t, test.wantCode, status.Code(err))
 			require.Equal(t, test.wantCalled, test.manager.createCalls == 1)
+			if test.wantCode == codes.AlreadyExists {
+				require.Equal(t, eventrule.ErrRuleNameConflict.Error(), status.Convert(err).Message())
+			}
 			if test.wantCode != codes.OK {
 				require.Nil(t, response)
 				return
@@ -219,6 +229,21 @@ func TestFlowServerImpl_UpdateEventRule(t *testing.T) {
 		wantCode codes.Code
 	}{
 		{
+			name: "duplicate name",
+			manager: &mockEventRuleManager{
+				updateMetadataErr: fmt.Errorf("%w: private database diagnostics", eventrule.ErrRuleNameConflict),
+			},
+			request: func(id uuid.UUID) *pb.UpdateEventRuleRequest {
+				return &pb.UpdateEventRuleRequest{
+					RuleId: &pb.UUID{Id: id.String()},
+					Update: &pb.UpdateEventRuleRequest_Metadata{
+						Metadata: &pb.EventRuleMetadataUpdate{Name: "updated"},
+					},
+				}
+			},
+			wantCode: codes.AlreadyExists,
+		},
+		{
 			name:    "metadata",
 			manager: &mockEventRuleManager{},
 			request: func(id uuid.UUID) *pb.UpdateEventRuleRequest {
@@ -280,6 +305,9 @@ func TestFlowServerImpl_UpdateEventRule(t *testing.T) {
 			)
 
 			require.Equal(t, test.wantCode, status.Code(err))
+			if test.wantCode == codes.AlreadyExists {
+				require.Equal(t, eventrule.ErrRuleNameConflict.Error(), status.Convert(err).Message())
+			}
 			if test.wantCode == codes.OK {
 				require.NotNil(t, response)
 				return

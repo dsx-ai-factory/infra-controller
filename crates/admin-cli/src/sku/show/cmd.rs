@@ -474,6 +474,7 @@ mod tests {
         };
         let mut captured = CapturedOutput::new();
         let ctx = RuntimeContext {
+            color_output: false,
             api_client: ApiClient(CarbideApiClient::new(
                 &ApiConfig::new(&format!("http://{address}"), &client_config),
                 carbide_instrument::Instrumentation::noop(),
@@ -508,7 +509,7 @@ mod tests {
             .await
             .expect("command completes before timeout")
             .expect("public sku show succeeds");
-        let _ = server.await;
+        server.await.ok();
 
         String::from_utf8(captured.into_bytes().await).expect("sku show output is UTF-8")
     }

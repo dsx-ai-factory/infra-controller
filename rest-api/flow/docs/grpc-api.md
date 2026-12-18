@@ -207,6 +207,7 @@
   - [PowerTaskReference](#v1-PowerTaskReference)
   - [PowerTaskReferenceList](#v1-PowerTaskReferenceList)
   - [PowerTaskWaitingContext](#v1-PowerTaskWaitingContext)
+  - [PreviewTaskResponse](#v1-PreviewTaskResponse)
   - [PurgeComponentRequest](#v1-PurgeComponentRequest)
   - [PurgeComponentResponse](#v1-PurgeComponentResponse)
   - [PurgeRackRequest](#v1-PurgeRackRequest)
@@ -260,6 +261,8 @@
   - [ValidateComponentsRequest](#v1-ValidateComponentsRequest)
   - [ValidateComponentsResponse](#v1-ValidateComponentsResponse)
   - [VersionRequest](#v1-VersionRequest)
+  - [WouldBeTask](#v1-WouldBeTask)
+  - [WouldBeTaskComponent](#v1-WouldBeTaskComponent)
   - [BMCType](#v1-BMCType)
   - [ComponentFilterField](#v1-ComponentFilterField)
   - [ComponentOrderByField](#v1-ComponentOrderByField)
@@ -293,6 +296,7 @@
   - [RackOrderByField](#v1-RackOrderByField)
   - [RackPowerState](#v1-RackPowerState)
   - [ScheduleSpecType](#v1-ScheduleSpecType)
+  - [TaskAdmission](#v1-TaskAdmission)
   - [TaskExecutorType](#v1-TaskExecutorType)
   - [TaskKind](#v1-TaskKind)
   - [TaskStatus](#v1-TaskStatus)
@@ -317,6 +321,7 @@
 | rule_id | [UUID](#v1-UUID) | optional | optional: override rule resolution with a specific rule |
 | override_readiness_check | [bool](#bool) |  | When true, proceed with the AC power cycle even if one or more target components (or, for rack-scoped components, any host on the owning rack) are reported as not ready for the operation by their persisted ComponentOperationStatus. Intended for operator-supervised maintenance where tenant impact has been acknowledged out-of-band; the bypass is recorded in the server log. |
 | execution_mode | [ExecutionMode](#v1-ExecutionMode) |  | Strict (default) stops on failure. BestEffort excludes missing targets and failed/unknown targets from later steps while continuing other targets. Cross-type stage ordering remains a dependency barrier; failed predecessor types skip later dependent types. Group checks retain the complete group. All exclusions and failures remain in the task report. Tenant readiness and task conflict checks remain enforced. Omitted means Strict. |
+| device_credential_overrides | [DeviceCredentialOverrides](#v1-DeviceCredentialOverrides) |  | Optional device logins for direct dispatch. Requires override_readiness_check. Omitted pairs retain configured credential lookup. |
 
 <a name="v1-AddComponentRequest"></a>
 
@@ -2377,6 +2382,7 @@ Stored Core policy, including NotApplicable/Unavailable, or a Flow read failure.
 | rule_id | [UUID](#v1-UUID) | optional | optional: override rule resolution with a specific rule |
 | override_readiness_check | [bool](#bool) |  | When true, proceed with the power-off even if one or more target components (or, for rack-scoped components, any host on the owning rack) are reported as not ready for the operation by their persisted ComponentOperationStatus. Intended for operator-supervised maintenance where tenant impact has been acknowledged out-of-band; the bypass is recorded in the server log. |
 | execution_mode | [ExecutionMode](#v1-ExecutionMode) |  | Strict (default) stops on failure. BestEffort excludes missing targets and failed/unknown targets from later steps while continuing other targets. Cross-type stage ordering remains a dependency barrier; failed predecessor types skip later dependent types. Group checks retain the complete group. All exclusions and failures remain in the task report. Tenant readiness and task conflict checks remain enforced. Omitted means Strict. |
+| device_credential_overrides | [DeviceCredentialOverrides](#v1-DeviceCredentialOverrides) |  | Optional device logins for direct dispatch. Requires override_readiness_check. Omitted pairs retain configured credential lookup. |
 
 <a name="v1-PowerOnRackRequest"></a>
 
@@ -2390,6 +2396,7 @@ Stored Core policy, including NotApplicable/Unavailable, or a Flow read failure.
 | rule_id | [UUID](#v1-UUID) | optional | optional: override rule resolution with a specific rule |
 | override_readiness_check | [bool](#bool) |  | When true, proceed with the power-on even if one or more target components (or, for rack-scoped components, any host on the owning rack) are reported as not ready for the operation by their persisted ComponentOperationStatus. Intended for operator-supervised maintenance where tenant impact has been acknowledged out-of-band; the bypass is recorded in the server log. |
 | execution_mode | [ExecutionMode](#v1-ExecutionMode) |  | Strict (default) stops on failure. BestEffort excludes missing targets and failed/unknown targets from later steps while continuing other targets. Cross-type stage ordering remains a dependency barrier; failed predecessor types skip later dependent types. Group checks retain the complete group. All exclusions and failures remain in the task report. Tenant readiness and task conflict checks remain enforced. Omitted means Strict. |
+| device_credential_overrides | [DeviceCredentialOverrides](#v1-DeviceCredentialOverrides) |  | Optional device logins for direct dispatch. Requires override_readiness_check. Omitted pairs retain configured credential lookup. |
 
 <a name="v1-PowerOperations"></a>
 
@@ -2415,6 +2422,7 @@ Core maintenance and Flow tasks are separate records without a correlation ID.
 | rule_id | [UUID](#v1-UUID) | optional | optional: override rule resolution with a specific rule |
 | override_readiness_check | [bool](#bool) |  | When true, proceed with the reset even if one or more target components (or, for rack-scoped components, any host on the owning rack) are reported as not ready for the operation by their persisted ComponentOperationStatus. Intended for operator-supervised maintenance where tenant impact has been acknowledged out-of-band; the bypass is recorded in the server log. |
 | execution_mode | [ExecutionMode](#v1-ExecutionMode) |  | Strict (default) stops on failure. BestEffort excludes missing targets and failed/unknown targets from later steps while continuing other targets. Cross-type stage ordering remains a dependency barrier; failed predecessor types skip later dependent types. Group checks retain the complete group. All exclusions and failures remain in the task report. Tenant readiness and task conflict checks remain enforced. Omitted means Strict. |
+| device_credential_overrides | [DeviceCredentialOverrides](#v1-DeviceCredentialOverrides) |  | Optional device logins for direct dispatch. Requires override_readiness_check. Omitted pairs retain configured credential lookup. |
 
 <a name="v1-PowerTaskDetails"></a>
 
@@ -2518,6 +2526,17 @@ A task can also wait for linked inventory; this context is not a readiness check
 | active_conflicts | [TaskBrief](#v1-TaskBrief) | repeated | Pending or Running tasks that match Flow&#39;s current conflict rules. |
 | earlier_waiting | [TaskBrief](#v1-TaskBrief) | repeated | Waiting tasks of any kind in the same rack with strictly earlier creation times. Equal timestamps are excluded. These references do not establish exact blockers, queue position, historical causes, or execution order. |
 | error | [PowerDetailsReadError](#v1-PowerDetailsReadError) | optional | Absent on success. LimitExceeded means the metadata row limit was exceeded or context references were removed to fit the response byte limit. DeadlineExceeded or ReadFailed means the metadata could not be read. |
+
+<a name="v1-PreviewTaskResponse"></a>
+
+### PreviewTaskResponse
+
+PreviewTaskResponse describes what a real submission of the same request
+would do. Nothing is persisted, locked, or dispatched.
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| would_be_tasks | [WouldBeTask](#v1-WouldBeTask) | repeated | One entry per rack, ordered by rack ID. |
 
 <a name="v1-PurgeComponentRequest"></a>
 
@@ -3215,6 +3234,7 @@ UpdateTaskScheduleScopeResponse returns the complete scope after reconciliation.
 | override_version_check | [bool](#bool) |  | Overrides firmware version-based checks when deciding whether to apply the update. This allows same-version reapplication and downgrade when the selected component backend supports those operations. It does not bypass readiness checks or state-controller routing. |
 | device_credential_overrides | [DeviceCredentialOverrides](#v1-DeviceCredentialOverrides) |  | Write-only device login overrides for direct firmware dispatch. Requires override_readiness_check. Unsupported for DPU updates and legacy compute controllers. Omitted pairs retain configured lookup. |
 | execution_mode | [ExecutionMode](#v1-ExecutionMode) |  | Strict (default) stops on failure. BestEffort excludes missing targets and failed/unknown targets from later steps while continuing other targets. Cross-type stage ordering remains a dependency barrier; failed predecessor types skip later dependent types. Group checks retain the complete group. All exclusions and failures remain in the task report. Tenant readiness and task conflict checks remain enforced. Omitted means Strict. |
+| reuse_credentials_for_target_power | [bool](#bool) |  | Reuses supplied logins for later power actions on one explicit component. Requires device_credential_overrides and a single component selector. |
 
 <a name="v1-ValidateComponentsRequest"></a>
 
@@ -3245,6 +3265,38 @@ UpdateTaskScheduleScopeResponse returns the complete scope after reconciliation.
 ### VersionRequest
 
 Version API messages
+
+<a name="v1-WouldBeTask"></a>
+
+### WouldBeTask
+
+WouldBeTask describes the task a real submission would create for one rack.
+It is a point-in-time snapshot: a later real submission can still be
+rejected or queued if rack state changes in between. Checks that run at
+execution time, such as component readiness, are not evaluated.
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| rack_id | [UUID](#v1-UUID) |  |  |
+| rack_name | [string](#string) |  |  |
+| components | [WouldBeTaskComponent](#v1-WouldBeTaskComponent) | repeated | Components the operation rule would operate on. |
+| skipped_components | [WouldBeTaskComponent](#v1-WouldBeTaskComponent) | repeated | Components selected by the request but not operated on: excluded before execution (EXECUTION_MODE_BEST_EFFORT), or of a type the operation rule has no step for. |
+| rule_id | [UUID](#v1-UUID) | optional | The operation rule that would be applied. rule_id is unset when the built-in default rule applies. |
+| rule_name | [string](#string) |  |  |
+| admission | [TaskAdmission](#v1-TaskAdmission) |  |  |
+| admission_reason | [string](#string) |  | Human-readable explanation when admission is REJECT or QUEUE. |
+
+<a name="v1-WouldBeTaskComponent"></a>
+
+### WouldBeTaskComponent
+
+WouldBeTaskComponent identifies a component a would-be task targets or skips.
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| type | [ComponentType](#v1-ComponentType) |  |  |
+| id | [UUID](#v1-UUID) |  |  |
+| reason | [string](#string) |  | Why the component is excluded. Set only on skipped components. |
 
 <a name="v1-BMCType"></a>
 
@@ -3683,6 +3735,19 @@ Unknown or Mixed; disabled management is coverage, never a desired Off vote.
 | SCHEDULE_SPEC_TYPE_CRON | 2 | spec is a 5-field cron expression |
 | SCHEDULE_SPEC_TYPE_ONE_TIME | 3 | spec is an RFC3339 timestamp |
 
+<a name="v1-TaskAdmission"></a>
+
+### TaskAdmission
+
+TaskAdmission is the conflict outcome a task would have if it were submitted.
+
+| Name | Number | Description |
+| ---- | ------ | ----------- |
+| TASK_ADMISSION_UNSPECIFIED | 0 |  |
+| TASK_ADMISSION_RUN | 1 | No conflicting active task, so admission would neither queue nor reject. |
+| TASK_ADMISSION_QUEUE | 2 | A conflicting task is active and the request chose CONFLICT_STRATEGY_QUEUE; the task would wait until the rack is available. |
+| TASK_ADMISSION_REJECT | 3 | The task would not be admitted (conflicting task with CONFLICT_STRATEGY_REJECT, or the rack&#39;s waiting queue is full). A real submission of the same request fails as a whole. |
+
 <a name="v1-TaskExecutorType"></a>
 
 ### TaskExecutorType
@@ -3757,6 +3822,10 @@ Task kinds include rack lifecycle work not represented by OperationType.
 | PowerOffRack | [PowerOffRackRequest](#v1-PowerOffRackRequest) | [SubmitTaskResponse](#v1-SubmitTaskResponse) |  |
 | PowerResetRack | [PowerResetRackRequest](#v1-PowerResetRackRequest) | [SubmitTaskResponse](#v1-SubmitTaskResponse) |  |
 | ACPowerCycleRack | [ACPowerCycleRackRequest](#v1-ACPowerCycleRackRequest) | [SubmitTaskResponse](#v1-SubmitTaskResponse) |  |
+| PreviewPowerOnRack | [PowerOnRackRequest](#v1-PowerOnRackRequest) | [PreviewTaskResponse](#v1-PreviewTaskResponse) | Preview RPCs take the same request as their submit counterpart and report the tasks a real submission would create, without creating, locking, or dispatching anything. |
+| PreviewPowerOffRack | [PowerOffRackRequest](#v1-PowerOffRackRequest) | [PreviewTaskResponse](#v1-PreviewTaskResponse) |  |
+| PreviewPowerResetRack | [PowerResetRackRequest](#v1-PowerResetRackRequest) | [PreviewTaskResponse](#v1-PreviewTaskResponse) |  |
+| PreviewACPowerCycleRack | [ACPowerCycleRackRequest](#v1-ACPowerCycleRackRequest) | [PreviewTaskResponse](#v1-PreviewTaskResponse) |  |
 | FactoryResetSwitches | [FactoryResetSwitchesRequest](#v1-FactoryResetSwitchesRequest) | [SubmitTaskResponse](#v1-SubmitTaskResponse) | Restores NVOS or SDN configuration defaults on switches. Accepted work is polled; uncertain submissions are never automatically repeated. No reprovisioning. |
 | GetComponentInfoByID | [GetComponentInfoByIDRequest](#v1-GetComponentInfoByIDRequest) | [GetComponentInfoResponse](#v1-GetComponentInfoResponse) | Component CRUD |
 | GetComponentInfoBySerial | [GetComponentInfoBySerialRequest](#v1-GetComponentInfoBySerialRequest) | [GetComponentInfoResponse](#v1-GetComponentInfoResponse) |  |

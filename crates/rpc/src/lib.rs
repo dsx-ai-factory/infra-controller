@@ -1096,7 +1096,7 @@ impl forge_agent_control_response::Action {
     }
 
     pub fn reset() -> Self {
-        Self::Reset(forge_agent_control_response::Reset {})
+        Self::Reset(forge_agent_control_response::Reset::default())
     }
 
     pub fn retry() -> Self {
@@ -1108,7 +1108,7 @@ impl forge_agent_control_response::Action {
     }
 
     pub fn discovery() -> Self {
-        Self::Discovery(forge_agent_control_response::Discovery {})
+        Self::Discovery(forge_agent_control_response::Discovery::default())
     }
 
     pub fn log_error() -> Self {
@@ -1129,6 +1129,7 @@ impl forge_agent_control_response::Action {
             Self::MlxAction(_) => "MLX_ACTION",
             Self::FirmwareUpgrade(_) => "FIRMWARE_UPGRADE",
             Self::MlxDeviceInfoReport(_) => "MLX_DEVICE_INFO_REPORT",
+            Self::IdleMlxDeviceInfoReport(_) => "IDLE_MLX_DEVICE_INFO_REPORT",
         }
     }
 }

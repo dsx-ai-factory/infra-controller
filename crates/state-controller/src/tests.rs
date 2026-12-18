@@ -994,11 +994,9 @@ async fn test_state_handler_metrics_are_stable(pool: sqlx::PgPool) -> eyre::Resu
     .await?;
 
     let num_objects = 100;
-    let mut object_ids = Vec::new();
     let mut txn = pool.txn_begin().await.unwrap();
     for idx in 0..num_objects {
-        let obj = create_test_object(idx.to_string(), &mut txn).await;
-        object_ids.push(obj.id);
+        create_test_object(idx.to_string(), &mut txn).await;
     }
     txn.commit().await.unwrap();
 
@@ -1090,7 +1088,7 @@ impl StateChangeHook<String, TestObjectControllerState> for ChannelHook {
             previous_state: event.previous_state.cloned(),
             new_state: event.new_state.clone(),
         };
-        let _ = self.sender.send(captured);
+        self.sender.send(captured).ok();
     }
 }
 

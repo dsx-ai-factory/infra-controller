@@ -28,3 +28,6 @@ var ErrInvalidRuleInput = errors.New("invalid event rule input")
 // ErrRuleTargetNotFound identifies a concrete rack or component that cannot
 // be resolved for effective-rule lookup.
 var ErrRuleTargetNotFound = errors.New("event rule target not found")
+
+// ErrRuleNameConflict identifies a persisted policy occupying the requested name.
+var ErrRuleNameConflict = errors.New("event rule name already exists")

@@ -126,10 +126,18 @@ func TestAllocateMachinesForBatch(t *testing.T) {
 	site := testInstanceBuildSite(t, dbSession, provider, "test-label-filter-site", cdbm.SiteStatusRegistered, true, providerUser)
 	instanceType := testInstanceBuildInstanceType(t, dbSession, provider, "test-label-filter-type", site, cdbm.InstanceStatusReady)
 
-	for i, failureDomain := range []string{"fd-a", "fd-a", "fd-b"} {
-		machine := testBatchBuildMachineWithNVLinkDomain(t, dbSession, provider.ID, site.ID, failureDomain)
+	autoNetworkVpcID := uuid.New()
+	for i, fixture := range []struct {
+		domain string
+		vpcID  uuid.UUID
+	}{
+		{"fd-a", uuid.New()},
+		{"fd-a", autoNetworkVpcID},
+		{"fd-b", uuid.Nil},
+	} {
+		machine := testBatchBuildMachineWithNVLinkDomain(t, dbSession, provider.ID, site.ID, fixture.domain)
 		machine.Labels = map[string]string{
-			"failure-domain": failureDomain,
+			"failure-domain": fixture.domain,
 			"power-domain":   fmt.Sprintf("pd-%d", i),
 		}
 		_, err := cdbm.NewMachineDAO(dbSession).Update(ctx, nil, cdbm.MachineUpdateInput{
@@ -141,6 +149,20 @@ func TestAllocateMachinesForBatch(t *testing.T) {
 		if i != 1 {
 			common.TestBuildMachineCapability(t, dbSession, &machine.ID, nil, cdbm.MachineCapabilityTypeNetwork, "ConnectX-8", nil, nil, nil, cutil.GetPtr(1), cutil.GetPtr(cdbm.MachineCapabilityDeviceTypeSpectrumX), nil)
 		}
+		status := machine.Metadata.Status
+		restrictions := &corev1.InstanceNetworkRestrictions{
+			NetworkSegmentMembershipType: corev1.InstanceNetworkSegmentMembershipType_STATIC,
+			VpcBinding:                   corev1.HostVpcBindingType_VPC_BINDING_ANY,
+		}
+		if fixture.vpcID != uuid.Nil {
+			restrictions.VpcBinding = corev1.HostVpcBindingType_VPC_BINDING_BOUND
+			restrictions.BoundVpcIds = []*corev1.VpcId{{Value: fixture.vpcID.String()}}
+		}
+		status.InstanceNetworkRestrictions = restrictions
+		_, err = cdbm.NewMachineDAO(dbSession).Update(ctx, nil, cdbm.MachineUpdateInput{
+			MachineID: machine.ID, Metadata: machine.Metadata,
+		})
+		require.NoError(t, err)
 	}
 
 	tests := []struct {
@@ -150,6 +172,7 @@ func TestAllocateMachinesForBatch(t *testing.T) {
 		wantFailureDomain    string
 		spectrumXAttachments []model.APISpectrumXAttachmentCreateOrUpdateRequest
 		wantMessage          string
+		autoNetwork          bool
 	}{
 		{
 			name:                 "insufficient matching capacity",
@@ -190,6 +213,12 @@ func TestAllocateMachinesForBatch(t *testing.T) {
 			wantStatus:  http.StatusConflict,
 			wantMessage: "Topology optimization requires all 2 machines with the requested SpectrumX capabilities on same NVLink domain, but best domain only has 1 compatible",
 		},
+		{
+			name:        "autoNetwork excludes incompatible hosts before choosing a topology domain",
+			autoNetwork: true,
+			wantStatus:  http.StatusConflict,
+			wantMessage: "Topology optimization requires all 2 machines on same NVLink domain, but best domain only has 1 available",
+		},
 	}
 
 	for _, test := range tests {
@@ -198,9 +227,14 @@ func TestAllocateMachinesForBatch(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = tx.Rollback() })
 
+			var placement *cdbm.Vpc
+			if test.autoNetwork {
+				placement = &cdbm.Vpc{SiteID: site.ID, ControllerVpcID: &autoNetworkVpcID}
+			}
+
 			machines, apiErr := allocateMachinesForBatch(
 				ctx, tx, dbSession, instanceType, 2, true,
-				test.machineLabelSelector, test.spectrumXAttachments, zerolog.Nop(),
+				test.machineLabelSelector, test.spectrumXAttachments, placement, zerolog.Nop(),
 			)
 			if test.wantStatus != 0 {
 				require.NotNil(t, apiErr)
@@ -252,7 +286,7 @@ func TestAllocateMachinesForBatch(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = tx.Rollback() })
 
-		machines, apiErr := allocateMachinesForBatch(ctx, tx, dbSession, lockedInstanceType, 1, false, nil, nil, zerolog.Nop())
+		machines, apiErr := allocateMachinesForBatch(ctx, tx, dbSession, lockedInstanceType, 1, false, nil, nil, nil, zerolog.Nop())
 		require.Nil(t, apiErr)
 		require.NoError(t, hook.err)
 		require.NotEmpty(t, hook.assigned, "batch never locked a candidate Machine")

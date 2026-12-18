@@ -109,6 +109,9 @@ type Manager interface {
 	Start(ctx context.Context) error
 	Stop(ctx context.Context)
 	SubmitTask(ctx context.Context, req *operation.Request) ([]uuid.UUID, error)
+	// PreviewTask reports the tasks SubmitTask would create without creating,
+	// locking, or dispatching anything.
+	PreviewTask(ctx context.Context, req *operation.Request) ([]TaskPreview, error)
 	CancelTask(ctx context.Context, taskID uuid.UUID) error
 }
 

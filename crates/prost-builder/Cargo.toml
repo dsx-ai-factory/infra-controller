@@ -40,3 +40,4 @@ proc-macro2 = { default-features = false, workspace = true }
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"
 todo = "deny"
+let_underscore_must_use = "deny"

@@ -73,7 +73,7 @@ impl MockNvueServer {
         let task = tokio::spawn(async move {
             axum::serve(listener, router)
                 .with_graceful_shutdown(async move {
-                    let _ = shutdown_receiver.await;
+                    shutdown_receiver.await.ok();
                 })
                 .await
         });
@@ -147,7 +147,7 @@ impl MockNvueServer {
 
     fn signal_shutdown(&mut self) {
         if let Some(shutdown) = self.shutdown.take() {
-            let _ = shutdown.send(());
+            shutdown.send(()).ok();
         }
     }
 }

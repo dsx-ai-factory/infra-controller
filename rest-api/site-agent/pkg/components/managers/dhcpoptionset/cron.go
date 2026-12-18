@@ -15,8 +15,6 @@ import (
 const (
 	// InventoryCarbidePageSize is the number of items to fetch from Core per page
 	InventoryCarbidePageSize = 100
-	// InventoryCloudPageSize is the number of items to send to Cloud per Temporal workflow page
-	InventoryCloudPageSize = 25
 )
 
 // RegisterCron registers the DhcpOptionSet inventory discovery cron

@@ -137,6 +137,48 @@ async fn expected_machine_queries_survive_added_columns(
     Ok(())
 }
 
+#[crate::sqlx_test]
+async fn expected_machine_delete_lookup_reports_the_selected_identifier(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut txn = pool.txn_begin().await?;
+    let stored_mac: MacAddress = "02:00:00:00:01:01".parse()?;
+    sqlx::query(
+        "INSERT INTO expected_machines (id, serial_number, bmc_mac_address, bmc_username, bmc_password)
+         VALUES (gen_random_uuid(), 'delete-lookup', $1, '', '')",
+    )
+    .bind(stored_mac)
+    .execute(&mut *txn)
+    .await?;
+
+    let missing_id = Uuid::new_v4();
+    let missing_mac: MacAddress = "02:00:00:00:01:02".parse()?;
+    for (scenario, id, mac, expected) in [
+        (
+            "missing UUID with an existing MAC",
+            Some(missing_id),
+            stored_mac,
+            missing_id.to_string(),
+        ),
+        ("missing MAC", None, missing_mac, missing_mac.to_string()),
+    ] {
+        let error = find_mac_for_delete(
+            &mut txn,
+            &ExpectedMachineRequest {
+                id,
+                bmc_mac_address: Some(mac),
+            },
+        )
+        .await
+        .expect_err(scenario);
+        assert!(
+            matches!(&error, DatabaseError::NotFoundError { kind: "expected_machine", id } if id == &expected),
+            "{scenario}: {error}"
+        );
+    }
+    Ok(())
+}
+
 /// Reject a selector-less delete even while another transaction holds the writer lock.
 #[crate::sqlx_test]
 async fn expected_machine_delete_validates_selector_before_lock(
@@ -343,6 +385,19 @@ async fn exercise_expected_machine_queries(
         },
     };
     assert_machine(&create(&mut txn, expected.clone()).await?, &expected);
+
+    // A missing UUID must not redirect the write to the machine with the supplied MAC.
+    let missing_id = Uuid::new_v4();
+    let mut replacement = expected.clone();
+    replacement.id = Some(missing_id);
+    replacement.data.serial_number = "replacement".into();
+    let error = update(&mut txn, &replacement)
+        .await
+        .expect_err("the supplied UUID does not exist");
+    assert!(
+        matches!(&error, DatabaseError::NotFoundError { kind: "expected_machine", id } if id == &missing_id.to_string()),
+        "expected a missing machine for {missing_id}, got {error}"
+    );
 
     for found in [
         find_by_bmc_mac_address(&mut *txn, expected.bmc_mac_address).await?,

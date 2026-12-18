@@ -17,7 +17,7 @@ After any required manual Flow overwrite, every installation phase is safe to re
 | **3 — Vault** | `helmfile sync` upgrades the release. The StatefulSet uses `updateStrategy: OnDelete`, so running Vault pods are left alone. A changed pod template, for example new probe settings, reaches a pod only when that pod is deleted, and `setup.sh` prints a warning naming such pods. Skipped on a site installed with `--skip-vault`. |
 | **4 — Vault unseal** | `unseal_vault.sh` checks whether Vault is already initialized. If it is, it skips `vault operator init` and only unseals any pods that were restarted and became sealed again. The Vault cluster keys (`vault-cluster-keys` Secret) and root token (`vaultroottoken`) are preserved. With `--skip-vault`, this step is skipped and `setup.sh` creates and labels the `nico-system` namespace itself. |
 | **4 (SSH host key)** | `bootstrap_ssh_host_key.sh` detects an existing SSH host key Secret and skips re-generation. The cluster's SSH identity is preserved across upgrades. |
-| **5 — external-secrets + nico-prereqs** | `helmfile sync` upgrades both releases. Existing `ClusterSecretStore` and `ExternalSecret` objects are reconciled to their new definitions. The ESO controller re-syncs all secrets on the next poll cycle. |
+| **5 — external-secrets + nico-prereqs** | When the `nico-prereqs` release still records `external-secrets.io/v1beta1` objects, `helmfile sync` first re-syncs `nico-prereqs` alone, which rewrites them as `v1` while ESO still serves both versions. `helmfile sync` then upgrades `external-secrets` and `nico-prereqs`. An `external-secrets` release older than 0.16.2 must be staged to 0.16.2 before the run; refer to [Upgrading from External Secrets Operator before 0.16.2](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#upgrading-from-external-secrets-operator-before-0162). Existing `ClusterSecretStore` and `ExternalSecret` objects are reconciled to their new definitions. The ESO controller re-syncs all secrets on the next poll cycle. |
 | **5b — DPF** | DPF components are upgraded through their Helm charts. The `DPFOperatorConfig`, `DPUCluster`, and `DPUService` objects are preserved. Refer to [DPF version update](#20--21-dpf-version-update). Setup waits for a reported operator version that matches the target and meets the applicable image-tag version floor. If the check times out, setup stops before deploying Core. Refer to [DPF Upgrade Source](#dpf-upgrade-source). |
 | **5c - [RMS](https://docs.nvidia.com/rms/documentation/home/)** | Unless `--skip-rms` is passed: the rack-manager release is upgraded using `helm upgrade --install` from the pinned `helm-prereqs/nv-rms` submodule. The RMS database on `nico-pg-cluster`, the ESO-synced credentials, and the operator-edited state are preserved. Seeding is create-if-absent; re-runs never overwrite. The RMS certificate is issued by `site-issuer` for 1 year and is renewed after about 8 months. RMS does not reload its TLS material, so after a renewal, and before the previous certificate expires, restart it with `kubectl rollout restart deployment/rms-api-server -n rack-manager`. Refer to [Upgrades That Fix the RMS Certificate Reissue Loop](#upgrades-that-fix-the-rms-certificate-reissue-loop). |
 | **6 — NICo Core** | `helm upgrade --install nico` rolls out the new Core image tag. On DPF sites, the same deployment carries `[dpf].enabled = true`; there is no preliminary DPF-disabled deployment or second Core rollout. With `nico-api.siteConfig.enabled: true`, the chart hashes the site configuration inputs into the pod template, so changing `nico-api.siteConfig.nicoApiSiteConfig` also rolls `nico-api` when the image is unchanged; an unchanged rerun does not restart it. The PostgreSQL database schema is migrated by the pre-upgrade Job (uses the `imagepullsecret` Secret, which is upserted). NICo state (host records, machine state, firmware inventory) lives in PostgreSQL and is preserved. |
@@ -37,7 +37,7 @@ After any required manual Flow overwrite, every installation phase is safe to re
 ### What changes during an upgrade
 
 - All Helm release images are updated to the new tags set in `NICO_CORE_IMAGE_TAG`, `NICO_REST_IMAGE_TAG`, and so on.
-- CRD schemas are updated to their new versions through server-side apply.
+- CRD schemas are updated to their new versions through server-side apply. To check the Kamaji CRDs of an upgraded site, refer to [Kamaji CRDs After an Upgrade](#kamaji-crds-after-an-upgrade).
 - ConfigMaps and Secrets produced by Helm are updated to reflect new chart values.
 - The NICo Core and REST database schemas are migrated forward by their respective pre-upgrade Jobs.
 - The DPF operator chart is reinstalled from the `helm-prereqs/doca-platform` commit the new `setup.sh` pins, with the operator image tag from `NICO_DPF_IMAGE_TAG` (default: the version in `helm-prereqs/dpf-versions.toml`). The DPUServices (`dts`, `doca_hbn`, and NICo's `dpu_agent`, `dhcp_server`, `fmds`, `otel`) are versioned independently by `[dpf.services.*]` in the NICo site config ([dpf.md §3.5](dpf.md#35-enable-dpf-in-the-nico-site-config)); the pin does not change them.
@@ -445,6 +445,36 @@ The preflight check of the installed version reports a warning in three cases: p
 In phase 5b, `setup.sh` polls `DPFOperatorConfig` for a nonempty `status.version` that matches `status.targetVersion`. If the reported version and the operator image tag both start with a release, setup also checks that the reported version meets the image tag's release floor. An existing matching pair can satisfy these checks if it already meets the floor. Setup uses a 10-minute polling deadline. If the wait times out, setup prints both versions and stops before deploying Core. It also prints any conditions that are not `True`, such as `PreUpgradeValidationReady`, except in the prerelease case below. Resolve the reported condition and rerun `setup.sh`. This recovery does not require `clean.sh`.
 
 A reported prerelease of the release in the image tag, such as `v30.0.0-rc.4` for the tag `v30.0.0`, meets the floor only if the tag carries the same prerelease. If the wait times out on such a version and the operator has recorded no other target, setup prints the remedy instead of the conditions. Use an operator image built with a plain release `TAG`, pushed under an image tag that the cluster has not run, and set `NICO_DPF_IMAGE_TAG` to that tag. Refer to [DPF images and registries](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#dpf-images-and-registries).
+
+### Kamaji CRDs After an Upgrade
+
+Helm installs the `crds/` directory of a chart on first install only. In phase 5b, the `kamaji` and `maintenance-operator` releases therefore have a helmfile `presync` hook. The hook pulls the chart and applies its `crds/` directory with server-side apply before the release syncs.
+
+In v2.4.0 and v2.4.1, the hook does not run. A site that moved from Kamaji chart 1.2.0 to chart 1.4.0 with one of those releases has the CRDs of chart 1.2.0. The DPF Kamaji cluster manager reports `.spec.writePermissions: field not declared in schema`.
+
+[PR #10112](https://github.com/dsx-ai-factory/infra-controller/pull/10112) made the hook run. That hook passed the output of `helm show crds` to `kubectl`. When that output has no `---` line between the CRDs, `kubectl` applies only `tenantcontrolplanes.kamaji.clastix.io`. On such a site, the Kamaji controller logs `cannot reconcile since DataStore is not ready`, and the DPU cluster `TenantControlPlane` stays at its earlier Kubernetes version.
+
+Kamaji chart 1.4.0 ships three CRDs. In both cases, the site is missing the `kubeconfiggenerators.kamaji.clastix.io` CRD. To check for it, run the following command:
+
+```bash
+kubectl get crd kubeconfiggenerators.kamaji.clastix.io
+```
+
+`helm list -n dpf-operator-system` shows the chart of the `kamaji` release. If that chart is `kamaji-1.4.0` and the command above reports `NotFound`, the site does not have all three CRDs. To apply them, pull and unpack the chart, and apply its `crds/` directory. Use the chart and version of the `kamaji` release in `helm-prereqs/helmfile.yaml`:
+
+```bash
+crd_dir="$(mktemp -d)"
+helm pull oci://ghcr.io/nvidia/charts/kamaji --version 1.4.0 --untar --destination "${crd_dir}" &&
+  kubectl apply --server-side --field-manager=helmfile --force-conflicts -f "${crd_dir}/kamaji/crds" &&
+  kubectl wait --for=condition=Established --timeout=60s -f "${crd_dir}/kamaji/crds" &&
+  kubectl diff --server-side --field-manager=helmfile --force-conflicts -f "${crd_dir}/kamaji/crds" &&
+  echo "Kamaji CRDs match the chart"
+rm -rf "${crd_dir}"
+```
+
+Each command runs only when the one before it succeeded. `kubectl diff` compares all three CRDs on the cluster with the chart and prints nothing when they match. The repair is complete only when the output ends with `Kamaji CRDs match the chart`. If that line is missing, correct the reported error and run the block again.
+
+Do not pipe the output of `helm show crds` to `kubectl`. `kubectl` can read that output as one document and apply only the last CRD.
 
 ### Upgrades That Introduce Automatic Site IP Block Reconciliation
 

@@ -532,7 +532,7 @@ impl MachineId {
 
     /// Whether this is the bogus placeholder value produced by [`Self::default`]
     /// when prost decodes an empty protobuf message.
-    pub(crate) fn is_placeholder(&self) -> bool {
+    pub fn is_placeholder(&self) -> bool {
         #[allow(deprecated)]
         {
             *self == Self::default()

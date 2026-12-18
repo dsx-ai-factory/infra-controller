@@ -35,15 +35,12 @@ pub mod created;
 pub mod deleting;
 pub mod discovering;
 pub mod error_state;
-pub mod fabric_manager;
 mod firmware_health;
 pub mod firmware_object;
 pub mod handler;
 pub mod io;
-pub mod maintenance;
 pub mod metrics;
 pub mod ready;
-mod validating;
 pub mod write_ops;
 
 /// Loads all machines associated with the given rack via their `rack_id` FK.

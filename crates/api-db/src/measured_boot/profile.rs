@@ -29,7 +29,7 @@ use measured_boot::profile::MeasurementSystemProfile;
 use measured_boot::records::{MeasurementSystemProfileAttrRecord, MeasurementSystemProfileRecord};
 use sqlx::PgConnection;
 
-use crate::db_read::DbReader;
+use crate::db_read::{AsDbReader, DbReader};
 use crate::measured_boot::interface::common;
 use crate::measured_boot::interface::common::acquire_advisory_txn_lock;
 use crate::measured_boot::interface::profile::{
@@ -118,45 +118,64 @@ pub async fn match_from_attrs_or_new(
     }
 }
 
-pub async fn load_from_id<DB>(
+/// Loads a profile and its attributes by ID. An unknown ID returns
+/// [`DatabaseError::NotFoundError`] with kind `"MeasurementSystemProfile"`.
+/// As with [`load_from_name`] and [`load_from_attrs`], each query borrows the
+/// caller's reader. The lookup does not start a transaction or guarantee one snapshot.
+///
+/// ```rust,no_run
+/// use std::collections::HashMap;
+///
+/// use carbide_uuid::measured_boot::MeasurementSystemProfileId;
+/// use db::db_read::AsDbReader;
+/// use db::measured_boot::profile;
+/// use measured_boot::profile::MeasurementSystemProfile;
+///
+/// enum Lookup {
+///     Id(MeasurementSystemProfileId),
+///     Name(String),
+///     Exact(HashMap<String, String>),
+/// }
+///
+/// async fn lookup(
+///     db: &mut impl AsDbReader,
+///     key: Lookup,
+/// ) -> db::DatabaseResult<Option<MeasurementSystemProfile>> {
+///     match key {
+///         Lookup::Id(id) => profile::load_from_id(db, id).await.map(Some),
+///         Lookup::Name(name) => profile::load_from_name(db, name).await.map(Some),
+///         Lookup::Exact(attrs) => profile::load_from_attrs(db, &attrs).await,
+///     }
+/// }
+/// ```
+pub async fn load_from_id<DB: AsDbReader>(
     conn: &mut DB,
     profile_id: MeasurementSystemProfileId,
-) -> DatabaseResult<MeasurementSystemProfile>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> DatabaseResult<MeasurementSystemProfile> {
     get_measurement_profile_by_id(conn, profile_id).await
 }
 
-////////////////////////////////////////////////////////////////
-/// load_from_name loads an existing measurement profile (and its
-/// attributes), returning a MeasurementSystemProfile instance.
-////////////////////////////////////////////////////////////////
-pub async fn load_from_name<DB>(
+/// Loads a profile and its attributes by name. An unknown name returns
+/// [`DatabaseError::NotFoundError`] with kind `"MeasurementSystemProfile"`.
+pub async fn load_from_name<DB: AsDbReader>(
     conn: &mut DB,
     name: String,
-) -> DatabaseResult<MeasurementSystemProfile>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> DatabaseResult<MeasurementSystemProfile> {
     get_measurement_profile_by_name(conn, name).await
 }
 
-////////////////////////////////////////////////////////////////
-/// load_from_attrs loads an existing measurement profile (and
-/// its attributes), returning a MeasurementSystemProfile instance.
-////////////////////////////////////////////////////////////////
-pub async fn load_from_attrs<DB>(
+/// Looks up a profile by its exact attribute set and loads its attributes.
+/// Returns `None` if no set matches. For a most-specific subset match, use [`match_from_attrs`].
+pub async fn load_from_attrs<DB: AsDbReader>(
     conn: &mut DB,
     attrs: &HashMap<String, String>,
-) -> DatabaseResult<Option<MeasurementSystemProfile>>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> DatabaseResult<Option<MeasurementSystemProfile>> {
     let info = get_measurement_profile_record_by_attrs(conn, attrs).await?;
     match info {
         Some(info) => {
-            let attrs = get_measurement_profile_attrs_for_profile_id(conn, info.profile_id).await?;
+            let attrs =
+                get_measurement_profile_attrs_for_profile_id(conn.as_db_reader(), info.profile_id)
+                    .await?;
             Ok(Some(MeasurementSystemProfile {
                 profile_id: info.profile_id,
                 name: info.name,
@@ -258,24 +277,17 @@ pub(super) async fn match_topology(
     match_profile(txn, &attrs).await
 }
 
-/// match_profile takes a map of k/v pairs and returns a singular matching
-/// profile based on the exact k/v pairs and the number of pairs, should
-/// one exist.
-///
-/// The code is written as such to only allow one profile with the same set
-/// of attributes, so if two matching profiles end up existing, it's because
-/// someone was messing around in the tables (or there's a bug).
-pub(super) async fn match_profile<DB>(
-    txn: &mut DB,
+/// Reads the catalogue once and returns the ID of the most specific profile
+/// whose key/value pairs are a subset of `attrs`. No match returns `None`.
+/// Different profiles can match equally many pairs; a tie for first is an error.
+pub(super) async fn match_profile(
+    db: impl DbReader<'_>,
     attrs: &HashMap<String, String>,
-) -> DatabaseResult<Option<MeasurementSystemProfileId>>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> DatabaseResult<Option<MeasurementSystemProfileId>> {
     // Get all profiles, and figure out which one intersects
     // with the provided attrs. After that, we'll attempt to find the
     // most specific match (if there are multiple matches).
-    let mut all_profiles = get_all_profiles(txn).await?;
+    let mut all_profiles = get_all_profiles(db).await?;
 
     let match_attempts: DatabaseResult<Vec<MeasurementSystemProfile>> = all_profiles
         .drain(..)
@@ -291,18 +303,13 @@ where
         Err(e) => return Err(e),
     };
 
-    // If there are no matching bundles, or a single matching
-    // bundle, it's simple to handle here.
     if matching.is_empty() {
         return Ok(None);
     } else if matching.len() == 1 {
         return Ok(Some(matching[0].profile_id));
     }
 
-    // Otherwise, sort by the number of bundle values
-    // in the bundle, and return the most specific bundle
-    // match (as in, the most unique values, if there is
-    // one). If there's a conflict, then return an error.
+    // A tie for the largest matching attribute set has no unique winner.
     matching.sort_by_key(|b| std::cmp::Reverse(b.attrs.len()));
     if matching[0].attrs.len() == matching[1].attrs.len() {
         return Err(DatabaseError::internal(String::from(
@@ -371,18 +378,16 @@ async fn create_measurement_profile_locked(
     })
 }
 
-/// get_measurement_profile_by_id returns a MeasurementSystemProfile
-/// for the given MeasurementSystemProfileId.
-pub async fn get_measurement_profile_by_id<DB>(
+/// Implements [`load_from_id`], fetching attributes only after finding the profile.
+pub async fn get_measurement_profile_by_id<DB: AsDbReader>(
     conn: &mut DB,
     profile_id: MeasurementSystemProfileId,
-) -> DatabaseResult<MeasurementSystemProfile>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
-    match get_measurement_profile_record_by_id(&mut *conn, profile_id).await? {
+) -> DatabaseResult<MeasurementSystemProfile> {
+    match get_measurement_profile_record_by_id(conn.as_db_reader(), profile_id).await? {
         Some(info) => {
-            let attrs = get_measurement_profile_attrs_for_profile_id(conn, info.profile_id).await?;
+            let attrs =
+                get_measurement_profile_attrs_for_profile_id(conn.as_db_reader(), info.profile_id)
+                    .await?;
             Ok(MeasurementSystemProfile {
                 profile_id: info.profile_id,
                 name: info.name,
@@ -397,18 +402,16 @@ where
     }
 }
 
-/// get_measurement_profile_by_name returns a MeasurementSystemProfile
-/// for the given name.
-pub async fn get_measurement_profile_by_name<DB>(
+/// Implements [`load_from_name`], fetching attributes only after finding the profile.
+pub async fn get_measurement_profile_by_name<DB: AsDbReader>(
     conn: &mut DB,
     name: String,
-) -> DatabaseResult<MeasurementSystemProfile>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
-    match get_measurement_profile_record_by_name(&mut *conn, name.clone()).await? {
+) -> DatabaseResult<MeasurementSystemProfile> {
+    match get_measurement_profile_record_by_name(conn.as_db_reader(), name.clone()).await? {
         Some(info) => {
-            let attrs = get_measurement_profile_attrs_for_profile_id(conn, info.profile_id).await?;
+            let attrs =
+                get_measurement_profile_attrs_for_profile_id(conn.as_db_reader(), info.profile_id)
+                    .await?;
             Ok(MeasurementSystemProfile {
                 profile_id: info.profile_id,
                 name: info.name,
@@ -481,14 +484,13 @@ pub fn attr_records_to_string(profile: &MeasurementSystemProfile) -> String {
     attr_map_to_string(&attr_map)
 }
 
-pub async fn match_from_attrs<DB>(
+/// Hydrates the most specific matching profile. Returns `None` for no match,
+/// or an error if multiple profiles tie for the largest matching attribute set.
+pub async fn match_from_attrs<DB: AsDbReader>(
     conn: &mut DB,
     attrs: &HashMap<String, String>,
-) -> DatabaseResult<Option<MeasurementSystemProfile>>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
-    match match_profile(&mut *conn, attrs).await? {
+) -> DatabaseResult<Option<MeasurementSystemProfile>> {
+    match match_profile(conn.as_db_reader(), attrs).await? {
         Some(info) => Ok(Some(load_from_id(conn, info).await?)),
         None => Ok(None),
     }

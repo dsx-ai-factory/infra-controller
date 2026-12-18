@@ -59,7 +59,7 @@ async fn test_network_segment_lifecycle_impl(
         seg_type
     );
     let segment_id: NetworkSegmentId = segment.id.unwrap();
-    let _: uuid::Uuid = segment
+    let _prefix_id: uuid::Uuid = segment
         .config
         .as_ref()
         .unwrap()

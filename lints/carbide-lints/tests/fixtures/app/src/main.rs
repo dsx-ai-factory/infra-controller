@@ -1,7 +1,7 @@
 use std::ops::DerefMut;
 
 use sqlx::pool::PoolConnection;
-use sqlx::{Acquire, Connection, Executor, PgConnection, PgTransaction, Postgres};
+use sqlx::{Acquire, Connection, Executor, PgConnection, PgTransaction, Postgres, SqlStr};
 
 async fn good_db_related() {
     let mut txn = make_transaction();
@@ -126,12 +126,12 @@ async fn call_good_methods(txn: &mut PgTransaction<'_>) {
     db.good_fn(txn).await;
 
     // txn can also be the receiver
-    txn.prepare("SELECT 1").await.unwrap();
+    txn.prepare(SqlStr::from_static("SELECT 1")).await.unwrap();
 }
 
 async fn good_txn_as_receiver() {
     let mut txn = make_transaction();
-    txn.prepare("SELECT 1").await.unwrap();
+    txn.prepare(SqlStr::from_static("SELECT 1")).await.unwrap();
     txn.commit().await.unwrap();
 }
 
@@ -264,7 +264,7 @@ async fn good_begin_inner_from_connection() {
     conn.close().await.unwrap();
 }
 
-#[allow(txn_without_commit)]
+#[allow(txn_without_commit, reason = "fixture focuses on txn_held_across_await")]
 async fn good_shadowed_nested_transaction() {
     let mut txn = make_transaction();
     let mut txn = db::Transaction::begin_inner(&mut txn).await;
@@ -290,7 +290,7 @@ async fn bad_unrelated_work_with_nested_transaction() {
     outer.commit().await.unwrap();
 }
 
-#[allow(txn_without_commit)]
+#[allow(txn_without_commit, reason = "fixture focuses on txn_held_across_await")]
 async fn bad_independent_transaction_lineages() {
     let mut first = make_transaction();
     let mut inner = db::Transaction::begin_inner(&mut first).await;
@@ -456,7 +456,7 @@ impl<'a> Transaction<'a> {
         &mut self.inner
     }
 
-    #[allow(txn_without_commit)]
+    #[allow(txn_without_commit, reason = "wrapper commits inner transaction")]
     async fn commit_inner(self) {
         self.inner.commit().await.unwrap();
     }
@@ -606,4 +606,33 @@ async fn bad_alternate_reader(mut txn: Transaction<'_>) {
     // This is the real AsMut trait, but the query gets a pool reader rather than txn's connection.
     db::actually_use_txn(db_read::AsDbReader::as_db_reader(txn.as_mut())).await;
     txn.commit_inner().await;
+}
+
+#[allow(txn_held_across_await)]
+pub async fn bad_allow_txn_held_across_await_without_reason() {
+    let txn = make_transaction();
+    unrelated_async_work("suppressed without reason").await;
+    txn.commit().await.unwrap();
+}
+
+#[allow(txn_without_commit)]
+pub async fn bad_allow_txn_without_commit_without_reason() {
+    let _txn = make_transaction();
+}
+
+#[allow(txn_held_across_await, reason = "   ")]
+pub async fn bad_allow_txn_held_across_await_with_blank_reason() {
+    let txn = make_transaction();
+    unrelated_async_work("suppressed with blank reason").await;
+    txn.commit().await.unwrap();
+}
+
+#[allow(
+    txn_held_across_await,
+    reason = "fixture documents why transaction stays open across await"
+)]
+pub async fn good_allow_txn_held_across_await_with_reason() {
+    let txn = make_transaction();
+    unrelated_async_work("suppressed with reason").await;
+    txn.commit().await.unwrap();
 }

@@ -51,9 +51,9 @@ use crate::cfg::file::{CarbideConfig, MaxConcurrentUpdates};
 use crate::{CarbideError, CarbideResult};
 
 /// `MachineUpdateManager` periodically starts upgrades of machine components.
-/// Each iteration counts outstanding module and NIC updates, then runs the
-/// [modules](machine_update_module::MachineUpdateModule) followed by the initial
-/// NIC update pass. Both use the shared automatic-update capacity limit.
+/// Each iteration counts outstanding updates and runs the
+/// [modules](machine_update_module::MachineUpdateModule), then prepares and starts
+/// NIC updates. Both use the shared automatic-update capacity limit.
 ///
 /// Config from [CarbideConfig]:
 /// * `max_concurrent_machine_updates` limits automatic updates across modules and NICs.
@@ -293,15 +293,24 @@ impl MachineUpdateManager {
                 .copied()
                 .collect();
         }
-        // Initial preparation may use the candidate's own queued reprovision,
-        // even when every slot is already reserved.
-        if self.config.firmware_global.nic_firmware_updates_enabled && max_concurrent_updates > 0 {
+        // Pending idle NIC work remains allocatable and reserves no slot.
+        // An idle read timeout must not prevent prepared initial/release work
+        // from using its existing reservation path.
+        if self.config.firmware_global.nic_firmware_updates_enabled {
+            let occupied_at_limit = (current_updating_machines.len()
+                >= max_concurrent_updates.max(0) as usize)
+                .then_some(&current_updating_machines);
+            let idle_candidates = self
+                .prepare_idle_nic_updates(&work_lock, &snapshots, occupied_at_limit)
+                .await?
+                .unwrap_or_default();
             updates_started_count += self
-                .start_initial_nic_updates(
+                .start_nic_updates(
                     &work_lock,
                     max_concurrent_updates,
                     &mut current_updating_machines,
                     &snapshots,
+                    idle_candidates,
                 )
                 .await?;
         }

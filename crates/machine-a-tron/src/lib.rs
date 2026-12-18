@@ -46,6 +46,7 @@ mod status;
 mod switch_fsm;
 mod switch_simulator;
 mod tenant_network;
+mod tpm;
 
 use std::time::{Duration, Instant};
 
@@ -56,7 +57,7 @@ mod bmc_reset_actor_tests;
 pub use config::{
     DhcpType, LenovoGb300RackConfig, LogFormat, MachineATronArgs, MachineATronConfig,
     MachineATronContext, MachineConfig, PersistedDevice, PersistedDpuMachine, RackConfig,
-    RackModelConfig, WiwynnGb200RackConfig,
+    RackModelConfig, TpmConfig, WiwynnGb200RackConfig,
 };
 pub use console_output::ConsoleOutputController;
 pub use control_router::{ControlState, append as append_control_routes};
@@ -81,6 +82,7 @@ pub use simulator_registry::SimulatorRegistry;
 pub use status::{
     DeviceKind, DeviceStatus, DeviceStatusConfig, DevicesStatusResponse, InfinibandPortStatus,
 };
+pub use tpm::{BootTpm, CaCertificate, EkCertificate};
 pub use ufm_mock::{Guid, InfinibandPortState};
 
 /// Add a Duration to an Instant, defaulting to a time in the far future if there is an overflow.

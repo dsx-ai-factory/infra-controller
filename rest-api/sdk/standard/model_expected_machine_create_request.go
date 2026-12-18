@@ -68,7 +68,7 @@ type ExpectedMachineCreateRequest struct {
 	DpuPolicy NullableString `json:"dpuPolicy,omitempty"`
 	// When true, Site Explorer skips BMC password rotation for this host and stores its factory-default credentials as-is. Optional. Omission or null stores false, which rotates BMC credentials.
 	RetainBmcCredentials NullableBool `json:"retainBmcCredentials,omitempty"`
-	// User-defined key-value pairs for organizing and categorizing Expected Machines
+	// User-defined key-value pairs for organizing and categorizing Expected Machines. Omitting `labels` or sending `null` or an empty object creates the resource without labels.
 	Labels map[string]string `json:"labels,omitempty"`
 	// Optional per-host lifecycle profile
 	HostLifecycleProfile *HostLifecycleProfile `json:"hostLifecycleProfile,omitempty"`
@@ -967,9 +967,9 @@ func (o *ExpectedMachineCreateRequest) UnsetRetainBmcCredentials() {
 	o.RetainBmcCredentials.Unset()
 }
 
-// GetLabels returns the Labels field value if set, zero value otherwise.
+// GetLabels returns the Labels field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *ExpectedMachineCreateRequest) GetLabels() map[string]string {
-	if o == nil || IsNil(o.Labels) {
+	if o == nil {
 		var ret map[string]string
 		return ret
 	}
@@ -1101,7 +1101,7 @@ func (o ExpectedMachineCreateRequest) ToMap() (map[string]interface{}, error) {
 	if o.RetainBmcCredentials.IsSet() {
 		toSerialize["retainBmcCredentials"] = o.RetainBmcCredentials.Get()
 	}
-	if !IsNil(o.Labels) {
+	if o.Labels != nil {
 		toSerialize["labels"] = o.Labels
 	}
 	if !IsNil(o.HostLifecycleProfile) {

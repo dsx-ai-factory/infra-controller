@@ -256,7 +256,7 @@ For DPUs whose BMC firmware does not support Redfish-based BFB install, NICo fal
 2. The managed host enters `DpuDiscoveringState`.
 3. NICo enables rshim access and disables DPU Secure Boot (the `DisableSecureBoot` sub-flow). Secure Boot must be off because the network boot image is not signed for the DPU Secure Boot chain.
 4. NICo configures the DPU to boot once from UEFI HTTP (`SetUefiHttpBoot` state) and reboots all DPUs.
-5. The DPU boots via HTTP and requests PXE instructions from `nico-pxe`. NICo serves a DPU-specific boot payload: a `nico.efi` kernel, a `nico.root` initrd, and a BlueField Kickstart script (`bfks`) delivered via cloud-init user-data. The kickstart script drives the BFB installation on the DPU.
+5. The DPU boots over HTTP and requests PXE instructions from `nico-pxe`. NICo serves a DPU-specific boot payload: a `carbide.efi` kernel, a `carbide.root` initrd, and a BlueField Kickstart script (`bfks`) with `machine_id` and `server_uri` kernel arguments (refer to [DPU Provisioning](../architecture/redfish_workflow.md#4-dpu-provisioning)). The kickstart script drives the BFB installation on the DPU.
 6. After boot, NICo enters `DPUInit/Init`, restarts all DPUs, power-cycles the host, and waits for the DPU to come up with the new image.
 7. NICo proceeds through `WaitingForPlatformConfiguration` and `WaitingForNetworkConfig`, waiting for the `dpu-agent` to apply configuration and report healthy, before moving to host initialization.
 
@@ -365,7 +365,10 @@ complete behavior.
 
 ### Isolation Behavior
 
-If the `dpu-agent` calls `GetManagedHostNetworkConfig` and receives a `NotFound` error (the site controller does not recognize this DPU), the agent automatically configures the DPU into an isolated mode. This prevents unknown or removed DPUs from consuming network resources.
+A failed configuration lookup, including `NOT_FOUND`, leaves any previously
+accepted configuration in place. Refer to
+[Host isolation](dpu_configuration.md#host-isolation) for the retry behavior
+and how to verify cleanup.
 
 ## DPU Health Monitoring
 
@@ -421,6 +424,12 @@ Key fields to check in the output:
 - **Health Probe Alerts**: which specific check failed (e.g., `HeartbeatTimeout`, `BgpStats`, `ServiceRunning`).
 - **Last seen**: when the DPU last reported to NICo. A stale timestamp suggests the DPU agent has crashed or the DPU is offline.
 - **State SLA**: if the host has been in its current state longer than the SLA, the output shows `In State > SLA: true` with the breach reason.
+
+Over REST, `nicocli` lists the DPU's health reports, one entry per report source:
+
+```bash
+nicocli dpu-machine health-report list --site-id <site-id> <dpu-machine-id>
+```
 
 [Waiting for Network Configuration and DPU Health](../playbooks/stuck_objects/waiting_for_network_config.md) documents the full troubleshooting workflow. This workflow includes how to check logs using Grafana or Loki, verify DPU liveliness, restart the agent, and diagnose specific health probe alerts.
 

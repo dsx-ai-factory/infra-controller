@@ -139,11 +139,12 @@ mod tests {
         let a = Arc::new(BmcAvailabilityState::new(Duration::from_secs(60)));
         let poisoner = Arc::clone(&a);
         // poison the mutex: panic in another thread while holding the lock
-        let _ = std::thread::spawn(move || {
+        std::thread::spawn(move || {
             let _guard = poisoner.state.lock().unwrap();
             panic!("poison the availability mutex");
         })
-        .join();
+        .join()
+        .ok();
         assert!(a.state.lock().is_err(), "mutex should be poisoned");
 
         // no panic, state still fully usable

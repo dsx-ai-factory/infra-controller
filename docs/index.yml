@@ -85,6 +85,8 @@ navigation:
           contents:
             - page: Redfish Workflow
               path: architecture/redfish_workflow.md
+            - page: BMC Driver Platform
+              path: architecture/redfish/bmc_driver_platform.md
             - page: Redfish Endpoints Reference
               path: architecture/redfish/endpoints_reference.md
         - page: Reliable State Handling
@@ -194,6 +196,8 @@ navigation:
           slug: flow-component-managers
         - page: RMS Configuration
           path: configuration/rms.md
+        - page: BMC Drivers
+          path: configuration/bmc-drivers.md
 
     - section: Operations (Day 2)
       contents:
@@ -430,8 +434,12 @@ navigation:
                   path: automation/ansible/modules/dpu_extension_service.md
                 - page: dpu_extension_service_info
                   path: automation/ansible/modules/dpu_extension_service_info.md
+                - page: dpu_health_report_info
+                  path: automation/ansible/modules/dpu_health_report_info.md
                 - page: dpu_machine_info
                   path: automation/ansible/modules/dpu_machine_info.md
+                - page: dpu_power
+                  path: automation/ansible/modules/dpu_power.md
                 - page: expected_machine
                   path: automation/ansible/modules/expected_machine.md
                 - page: expected_machine_all

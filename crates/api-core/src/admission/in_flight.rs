@@ -57,6 +57,15 @@ pub(super) fn client_identifier(key: ClientKeyRef<'_>) -> String {
     }
 }
 
+/// The certificate organization of an external user. It is part of the admission key and
+/// is not part of `client_identifier`.
+pub(super) fn client_organization(key: ClientKeyRef<'_>) -> Option<&str> {
+    match key {
+        ClientKeyRef::ExternalUser(user) => user.org.as_deref(),
+        ClientKeyRef::ServiceId(_) | ClientKeyRef::MachineId(_) | ClientKeyRef::Default => None,
+    }
+}
+
 /// Parses a gRPC `grpc-timeout` header value. Returns `None` when malformed.
 pub(super) fn parse_grpc_timeout(header: &str) -> Option<Duration> {
     if header.is_empty() {

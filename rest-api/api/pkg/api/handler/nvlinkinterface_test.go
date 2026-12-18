@@ -31,6 +31,7 @@ import (
 	cdbm "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/model"
 )
 
+// TestGetAllNVLinkInterface_Handle verifies list filters and pagination, including Tenant isolation when Instances share a Site.
 func TestGetAllNVLinkInterface_Handle(t *testing.T) {
 	ctx := context.Background()
 	type fields struct {
@@ -121,6 +122,14 @@ func TestGetAllNVLinkInterface_Handle(t *testing.T) {
 		nvlifcs = append(nvlifcs, nvlifc)
 	}
 
+	// Give the second Tenant an Instance and interface on the same Site to exercise Tenant ownership.
+	otherTenant := testInstanceBuildTenant(t, dbSession, "test-other-tenant", tnOrg2, tnu2)
+	require.NotNil(t, testBuildTenantSiteAssociation(t, dbSession, tnOrg2, otherTenant.ID, st1.ID, tnu2.ID))
+	otherVpc := testInstanceBuildVPC(t, dbSession, "test-other-vpc", ip, otherTenant, st1, nil, nil, nil, nil, cdbm.VpcStatusReady, tnu2)
+	otherInstance := testInstanceBuildInstance(t, dbSession, "test-other-instance", otherTenant.ID, ip.ID, st1.ID, nil, otherVpc.ID, nil, nil, nil, cdbm.InstanceStatusReady)
+	otherPartition := testBuildNVLinkLogicalPartition(t, dbSession, "test-other-nvlink-partition", nil, nil, tnOrg2, st1, otherTenant, nil, false)
+	testInstanceBuildInstanceNVLinkInterface(t, dbSession, st1.ID, otherInstance.ID, otherPartition.ID, nil, nil, 0, cdbm.NVLinkInterfaceStatusReady)
+
 	e := echo.New()
 	cfg := common.GetTestConfig()
 	tc := &tmocks.Client{}
@@ -147,6 +156,20 @@ func TestGetAllNVLinkInterface_Handle(t *testing.T) {
 		expectedTotal                    int
 		verifyChildSpanner               bool
 	}{
+		// An unfiltered list returns the caller's interface and counts only that Tenant's rows.
+		{
+			name:   "list NVLinkInterfaces for the current Tenant",
+			fields: fields{dbSession: dbSession, tc: tc, cfg: cfg},
+			args: args{
+				reqOrg:   tnOrg2,
+				reqUser:  tnu2,
+				respCode: http.StatusOK,
+			},
+			expectedInstance:                 otherInstance,
+			expectedNVLinkLogicalPartitionID: &otherPartition.ID,
+			expectedCount:                    1,
+			expectedTotal:                    1,
+		},
 		{
 			name: "test NVLinkInterface getall by Instance API endpoint success",
 			fields: fields{

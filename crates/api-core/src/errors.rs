@@ -21,9 +21,7 @@ use std::sync::Arc;
 
 use ::rpc::errors::RpcDataConversionError;
 use carbide_ib_fabric::errors::IbError;
-use carbide_redfish::libredfish::RedfishClientCreationError;
-use carbide_redfish::libredfish::dpu_bios::is_dpu_bios_attributes_not_ready;
-use carbide_resource_pool::grpc::GrpcResourcePoolError;
+use carbide_resource_pool::provider::ResourcePoolProviderError;
 use carbide_resource_pool::registration::RegistrationError;
 use carbide_resource_pool::remote::RemoteResourcePoolError;
 use carbide_resource_pool::{ResourcePoolBackendError, ResourcePoolRegistryError};
@@ -44,7 +42,6 @@ use model::errors::{ErrorCode, ErrorSubsystem, ModelError, OperatorError};
 use model::hardware_info::HardwareInfoError;
 use model::network_devices::LldpError;
 use model::resource_pool::remote::AllocationFailureCode;
-use model::site_explorer::EndpointExplorationError;
 use model::tenant::TenantError;
 use model::vpc::VpcCapabilityError;
 use model::{ConfigValidationError, resource_pool};
@@ -176,15 +173,6 @@ pub enum CarbideError {
 
     #[error("error in DHCP allocation/handling: {0}")]
     DhcpError(#[from] DhcpError),
-
-    #[error("error in libredfish: {0}")]
-    RedfishError(#[from] libredfish::RedfishError),
-
-    #[error("could not create connection to redfish API to {machine_id}, check logs")]
-    RedfishClientCreation {
-        inner: Box<RedfishClientCreationError>,
-        machine_id: MachineId,
-    },
 
     #[error("could not connect to BMC: {0}")]
     BmcConnection(String),
@@ -321,6 +309,11 @@ pub enum CarbideError {
         /// The local step whose wait budget expired, such as `DPU admin lock admission`.
         operation: &'static str,
     },
+
+    /// An operator NIC firmware RPC exceeded its database deadline. The message
+    /// identifies the RPC and advises queue callers to read status before retrying.
+    #[error("{0}")]
+    NicFirmwareDeadlineExceeded(&'static str),
 
     /// A reserved MLX command's local database or reply wait expired.
     #[error(
@@ -483,7 +476,8 @@ impl From<DatabaseError> for CarbideError {
                 ExpectedSwitchDuplicateNvosMacAddress(e)
             }
             DatabaseError::FailedPrecondition(e) => FailedPrecondition(e),
-            error @ DatabaseError::UnconfirmedMeasurementProfile { .. } => {
+            error @ (DatabaseError::SviAddressBusy(_)
+            | DatabaseError::UnconfirmedMeasurementProfile { .. }) => {
                 FailedPrecondition(error.to_string())
             }
             DatabaseError::FindOneReturnedManyResultsError(e) => FindOneReturnedManyResultsError(e),
@@ -658,6 +652,7 @@ impl OperatorError for CarbideError {
             CarbideError::ResourcePoolCancelled { .. } => ErrorCode::nico(Api, 499),
             CarbideError::ForceDeletePreparationDeadlineExceeded
             | CarbideError::ResourcePoolDeadlineExceeded { .. }
+            | CarbideError::NicFirmwareDeadlineExceeded(_)
             | CarbideError::MlxCommandDeadlineExceeded { .. } => ErrorCode::nico(Api, 504),
             CarbideError::ResourcePoolRegistration(error) => ErrorCode::nico(
                 Api,
@@ -680,24 +675,14 @@ impl OperatorError for CarbideError {
                     _ => 500,
                 },
             ),
-            CarbideError::RedfishError(error) if is_dpu_bios_attributes_not_ready(error) => {
-                EndpointExplorationError::INVALID_DPU_REDFISH_BIOS_RESPONSE_CODE
-            }
-            CarbideError::RedfishError(_)
-            | CarbideError::RedfishClientCreation { .. }
-            | CarbideError::BmcConnection(_) => ErrorCode::nico(Redfish, 500),
+            CarbideError::BmcConnection(_) => ErrorCode::nico(Redfish, 500),
             _ => ErrorCode::nico(Api, 500),
         }
     }
 
     fn operator_mitigation(&self) -> Option<&'static str> {
         match self {
-            CarbideError::RedfishError(error) if is_dpu_bios_attributes_not_ready(error) => {
-                Some(EndpointExplorationError::INVALID_DPU_REDFISH_BIOS_RESPONSE_MITIGATION)
-            }
-            CarbideError::RedfishError(_)
-            | CarbideError::RedfishClientCreation { .. }
-            | CarbideError::BmcConnection(_) => {
+            CarbideError::BmcConnection(_) => {
                 Some("Check BMC reachability, credentials, and Redfish service health.")
             }
             CarbideError::Ipv6LoopbackBackfillContended { .. } => Some(
@@ -773,10 +758,10 @@ fn remote_resource_pool_status_code(error: &RemoteResourcePoolError) -> tonic::C
             }
         },
         RemoteResourcePoolError::Incomplete
-        | RemoteResourcePoolError::Provider(GrpcResourcePoolError::DeadlineExceeded) => {
+        | RemoteResourcePoolError::Provider(ResourcePoolProviderError::DeadlineExceeded) => {
             tonic::Code::DeadlineExceeded
         }
-        RemoteResourcePoolError::Provider(GrpcResourcePoolError::Rpc(error))
+        RemoteResourcePoolError::Provider(ResourcePoolProviderError::Rpc(error))
             if error.code() == tonic::Code::DeadlineExceeded =>
         {
             tonic::Code::DeadlineExceeded
@@ -785,9 +770,9 @@ fn remote_resource_pool_status_code(error: &RemoteResourcePoolError) -> tonic::C
         // exhausted pool; only `Rejected` reports exhaustion.
         RemoteResourcePoolError::Busy
         | RemoteResourcePoolError::Provider(
-            GrpcResourcePoolError::Busy
-            | GrpcResourcePoolError::Connect(_)
-            | GrpcResourcePoolError::Rpc(_),
+            ResourcePoolProviderError::Busy
+            | ResourcePoolProviderError::Connect(_)
+            | ResourcePoolProviderError::Rpc(_),
         )
         | RemoteResourcePoolError::Acquire(
             AcquireLockError::WorkAlreadyLocked(_)
@@ -802,11 +787,12 @@ fn remote_resource_pool_status_code(error: &RemoteResourcePoolError) -> tonic::C
         | RemoteResourcePoolError::InvalidRecord(_)
         | RemoteResourcePoolError::InvalidResponse(_)
         | RemoteResourcePoolError::Provider(
-            GrpcResourcePoolError::InvalidConfiguration(_)
-            | GrpcResourcePoolError::Preparation(_)
-            | GrpcResourcePoolError::Credentials { .. }
-            | GrpcResourcePoolError::Tls(_)
-            | GrpcResourcePoolError::InvalidResponse(_),
+            ResourcePoolProviderError::InvalidConfiguration(_)
+            | ResourcePoolProviderError::InvalidBackendKind(_)
+            | ResourcePoolProviderError::Preparation(_)
+            | ResourcePoolProviderError::Credentials { .. }
+            | ResourcePoolProviderError::Tls(_)
+            | ResourcePoolProviderError::InvalidResponse(_),
         ) => tonic::Code::Internal,
     }
 }
@@ -817,18 +803,18 @@ fn registration_status_code(error: &RegistrationError) -> tonic::Code {
     match error {
         RegistrationError::Conflict => tonic::Code::FailedPrecondition,
         RegistrationError::DeadlineExceeded
-        | RegistrationError::Provider(GrpcResourcePoolError::DeadlineExceeded) => {
+        | RegistrationError::Provider(ResourcePoolProviderError::DeadlineExceeded) => {
             tonic::Code::DeadlineExceeded
         }
-        RegistrationError::Provider(GrpcResourcePoolError::Rpc(status))
+        RegistrationError::Provider(ResourcePoolProviderError::Rpc(status))
             if status.code() == tonic::Code::DeadlineExceeded =>
         {
             tonic::Code::DeadlineExceeded
         }
         RegistrationError::Provider(
-            GrpcResourcePoolError::Busy
-            | GrpcResourcePoolError::Connect(_)
-            | GrpcResourcePoolError::Rpc(_),
+            ResourcePoolProviderError::Busy
+            | ResourcePoolProviderError::Connect(_)
+            | ResourcePoolProviderError::Rpc(_),
         ) => tonic::Code::Unavailable,
         _ => tonic::Code::Internal,
     }
@@ -937,7 +923,8 @@ impl From<CarbideError> for tonic::Status {
             CarbideError::ResourcePoolDeadlineExceeded { operation } => {
                 Status::deadline_exceeded(format!("{operation} timed out"))
             }
-            error @ CarbideError::MlxCommandDeadlineExceeded { .. } => {
+            error @ (CarbideError::MlxCommandDeadlineExceeded { .. }
+            | CarbideError::NicFirmwareDeadlineExceeded(_)) => {
                 Status::deadline_exceeded(error.to_string())
             }
             CarbideError::PermissionDeniedError(msg) => Status::permission_denied(msg),
@@ -1374,7 +1361,7 @@ fn resource_pool_errors_preserve_status() {
             Check {
                 scenario: "provider credentials do not belong to the API caller",
                 input: CarbideError::from(RemoteResourcePoolError::Provider(
-                    GrpcResourcePoolError::Rpc(
+                    ResourcePoolProviderError::Rpc(
                         tonic::Status::permission_denied("provider credentials rejected").into(),
                     ),
                 )),
@@ -1383,7 +1370,7 @@ fn resource_pool_errors_preserve_status() {
             Check {
                 scenario: "provider deadline remains distinguishable from unavailability",
                 input: CarbideError::from(RemoteResourcePoolError::Provider(
-                    GrpcResourcePoolError::Rpc(
+                    ResourcePoolProviderError::Rpc(
                         tonic::Status::deadline_exceeded("provider operation timed out").into(),
                     ),
                 )),
@@ -1413,9 +1400,11 @@ fn resource_pool_errors_preserve_status() {
             },
             Check {
                 scenario: "an unavailable registration provider preserves retry status",
-                input: CarbideError::from(RegistrationError::Provider(GrpcResourcePoolError::Rpc(
-                    tonic::Status::unavailable("provider unavailable").into(),
-                ))),
+                input: CarbideError::from(RegistrationError::Provider(
+                    ResourcePoolProviderError::Rpc(
+                        tonic::Status::unavailable("provider unavailable").into(),
+                    ),
+                )),
                 expect: (
                     tonic::Code::Unavailable,
                     "NICO-API-503".to_owned(),
@@ -1474,7 +1463,7 @@ fn resource_pool_errors_preserve_status() {
             Check {
                 scenario: "overloaded provider is unavailable, not exhausted",
                 input: CarbideError::from(RemoteResourcePoolError::Provider(
-                    GrpcResourcePoolError::Rpc(
+                    ResourcePoolProviderError::Rpc(
                         tonic::Status::resource_exhausted("provider overloaded").into(),
                     ),
                 )),
@@ -1695,25 +1684,6 @@ fn uuid_conversion_status_includes_invalid_argument_metadata() {
                 .expect("operator error code should be ASCII");
             (status.code(), code.to_owned())
         },
-    );
-}
-
-#[test]
-fn dpu_bios_redfish_error_uses_dpu_operator_schema() {
-    let err = CarbideError::RedfishError(libredfish::RedfishError::MissingKey {
-        key: "HostPrivilegeLevel".to_string(),
-        url: "Systems/{}/Bios".to_string(),
-    });
-
-    let schema = err.operator_error_schema();
-
-    assert_eq!(
-        schema.error_code,
-        EndpointExplorationError::INVALID_DPU_REDFISH_BIOS_RESPONSE_CODE
-    );
-    assert_eq!(
-        schema.mitigation.as_deref(),
-        Some(EndpointExplorationError::INVALID_DPU_REDFISH_BIOS_RESPONSE_MITIGATION)
     );
 }
 

@@ -67,7 +67,9 @@ pub use endpoint_exploration_service::{
     EndpointExplorationService, EndpointExplorationServiceError,
 };
 mod credentials;
-pub use credentials::{SiteWideBmcPassword, SiteWideBmcPasswordLoader};
+pub use credentials::{
+    EndpointCredentials, PlannedBmcRootCredentials, SiteWideBmcPassword, SiteWideBmcPasswordLoader,
+};
 mod endpoint_lock;
 mod metrics;
 pub mod suppression;
@@ -1130,6 +1132,8 @@ impl SiteExplorer {
             "update_explored_endpoints",
             update_explored_endpoints_start.elapsed(),
         );
+        // Free the probe reports before ingestion loads the completed reports.
+        drop(explored_endpoints);
 
         // Create a list of DPUs and hosts that site explorer should try to ingest. Site explorer uses the following criteria to determine whether
         // to ingest a given endpoint (creating a managed host containing the endpoint and adding it to the state machine):
@@ -1263,6 +1267,8 @@ impl SiteExplorer {
                 declared_primary: candidate.declared_primary,
             });
         }
+        // The candidates own their DPU reports. Free the originals before host identification.
+        drop(explored_dpus);
 
         let (mut identified_hosts, boot_interfaces, unmatched_reports) =
             MachineCreator::identify_managed_hosts(
@@ -1870,19 +1876,37 @@ impl SiteExplorer {
         }
         explore_endpoint_data.extend(refresh_waits.into_iter().map(explored));
         explore_endpoint_data.extend(routine.into_iter().map(explored));
+        let concurrency = exploration_concurrency(self.config.concurrent_explorations);
+        let planned_macs = explore_endpoint_data
+            .iter()
+            .map(|endpoint| endpoint.iface.mac_address)
+            .unique()
+            .collect::<Vec<_>>();
+        let root_credentials = futures_util::stream::iter(planned_macs)
+            .map(|mac| async move {
+                let credentials = self.endpoint_explorer.load_bmc_root_credentials(mac).await;
+                (mac, PlannedBmcRootCredentials::from_pointee(credentials))
+            })
+            .buffer_unordered(concurrency)
+            .collect::<HashMap<_, _>>()
+            .await;
         metrics.record_phase_latency("update_explored_endpoints_plan", plan_start.elapsed());
 
-        let concurrency_limiter = tokio::sync::Semaphore::new(exploration_concurrency(
-            self.config.concurrent_explorations,
-        ));
+        let concurrency_limiter = tokio::sync::Semaphore::new(concurrency);
 
         let probe_start = Instant::now();
         // Drain all probes before persisting the batch.
         let mut exploration_results = explore_endpoint_data
             .into_iter()
             .map(|endpoint| {
+                let credentials = &root_credentials[&endpoint.iface.mac_address];
                 self.endpoint_exploration_service
-                    .probe_endpoint(endpoint, &concurrency_limiter, sitewide_bmc_password)
+                    .probe_endpoint(
+                        endpoint,
+                        &concurrency_limiter,
+                        credentials,
+                        sitewide_bmc_password,
+                    )
                     .in_current_span()
             })
             .collect::<FuturesUnordered<_>>()
@@ -2194,6 +2218,18 @@ impl SiteExplorer {
                 %endpoint,
                 %error,
                 "Site explorer will not remediate error because remediation is paused for this endpoint"
+            );
+            return;
+        }
+
+        let primary_bmc_ip_address = endpoint.iface.primary_bmc_address();
+        if primary_bmc_ip_address != Some(endpoint.target.ip()) {
+            tracing::info!(
+                %endpoint,
+                bmc_mac_address = %endpoint.iface.mac_address,
+                ?primary_bmc_ip_address,
+                %error,
+                "Site explorer will not remediate error through a secondary BMC address",
             );
             return;
         }
