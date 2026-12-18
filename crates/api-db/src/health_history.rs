@@ -812,31 +812,48 @@ mod tests {
         let object_id = "health-history-range-test";
         let ids = [object_id];
 
-        // Two records with distinct content (so neither is deduplicated) written
-        // at distinct times, with a boundary captured between them.
-        let before = chrono::Utc::now();
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        persist(
-            &mut conn,
-            HealthHistoryTableId::Machine,
-            &object_id,
-            &health_with_alert("AlertA"),
-        )
-        .await?;
-
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        let between = chrono::Utc::now();
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        persist(
-            &mut conn,
-            HealthHistoryTableId::Machine,
-            &object_id,
-            &health_with_alert("AlertB"),
-        )
-        .await?;
-
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        let after = chrono::Utc::now();
+        // Distinct alert content prevents history deduplication. Fixed
+        // fractional times make range filtering independent of write timing.
+        let before: chrono::DateTime<chrono::Utc> = "2026-01-01T00:00:00Z".parse()?;
+        let between = before + chrono::Duration::milliseconds(200);
+        let after = before + chrono::Duration::milliseconds(400);
+        for (alert_id, time) in [
+            ("AlertA", before + chrono::Duration::milliseconds(100)),
+            ("AlertB", before + chrono::Duration::milliseconds(300)),
+        ] {
+            let before_persist = chrono::Utc::now();
+            persist(
+                &mut conn,
+                HealthHistoryTableId::Machine,
+                &object_id,
+                &health_with_alert(alert_id),
+            )
+            .await?;
+            let after_persist = chrono::Utc::now();
+            let written =
+                find_by_object_ids(&mut *conn, HealthHistoryTableId::Machine, &ids, None, None)
+                    .await?
+                    .remove(object_id)
+                    .expect("history was persisted");
+            let written_at = written[0].time;
+            // Stored timestamps have microsecond precision.
+            assert!(
+                (before_persist - chrono::Duration::microseconds(1)..=after_persist)
+                    .contains(&written_at),
+                "{alert_id} history timestamp must be from its write"
+            );
+            let updated = sqlx::query(
+                "UPDATE machine_health_history SET time = $1
+                 WHERE object_id = $2 AND id = (
+                     SELECT MAX(id) FROM machine_health_history WHERE object_id = $2
+                 )",
+            )
+            .bind(time)
+            .bind(object_id)
+            .execute(&mut *conn)
+            .await?;
+            assert_eq!(updated.rows_affected(), 1, "update {alert_id} history time");
+        }
 
         // The full window returns both records.
         let all = find_by_object_ids(
@@ -849,7 +866,7 @@ mod tests {
         .await?;
         assert_eq!(all.get(object_id).map(Vec::len).unwrap_or(0), 2);
 
-        // An end_time before the second write excludes it, leaving only AlertA.
+        // An end_time before the second record excludes it, leaving only AlertA.
         let first_only = find_by_object_ids(
             &mut *conn,
             HealthHistoryTableId::Machine,
@@ -866,7 +883,7 @@ mod tests {
             "AlertA message"
         );
 
-        // A start_time after the first write excludes it, leaving only AlertB.
+        // A start_time after the first record excludes it, leaving only AlertB.
         let second_only = find_by_object_ids(
             &mut *conn,
             HealthHistoryTableId::Machine,
@@ -883,16 +900,16 @@ mod tests {
             "AlertB message"
         );
 
-        // A window entirely after both writes returns nothing.
-        let future = find_by_object_ids(
+        // A window after the seeded records returns nothing.
+        let after_records = find_by_object_ids(
             &mut *conn,
             HealthHistoryTableId::Machine,
             &ids,
-            Some(after + chrono::Duration::hours(1)),
-            None,
+            Some(before + chrono::Duration::milliseconds(500)),
+            Some(before + chrono::Duration::milliseconds(600)),
         )
         .await?;
-        assert_eq!(future.get(object_id).map(Vec::len).unwrap_or(0), 0);
+        assert_eq!(after_records.get(object_id).map(Vec::len).unwrap_or(0), 0);
 
         Ok(())
     }
