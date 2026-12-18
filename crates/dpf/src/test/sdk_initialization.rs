@@ -1885,11 +1885,11 @@ async fn scoped_bf3_gb200_bf4_and_astra_initialization_coexists() {
             [
                 ("p0", DOCA_HBN_SERVICE_NAME, "p0_if"),
                 ("p1", DOCA_HBN_SERVICE_NAME, "p1_if"),
-                ("c2pf3", DOCA_HBN_SERVICE_NAME, "pf0hpf_if"),
                 ("c2pf3", DHCP_SERVER_SERVICE_NAME, "d_pf0hpf_if"),
                 ("c2pf3", FMDS_SERVICE_NAME, "f_pf0hpf_if"),
-                ("c2pf3vf4", DOCA_HBN_SERVICE_NAME, "pf0vf4_if"),
+                ("c2pf3", DOCA_HBN_SERVICE_NAME, "pf0hpf_if"),
                 ("c2pf3vf4", DHCP_SERVER_SERVICE_NAME, "d_pf0vf4_if"),
+                ("c2pf3vf4", DOCA_HBN_SERVICE_NAME, "pf0vf4_if"),
             ]
         );
     }
