@@ -204,17 +204,17 @@ If you are upgrading DPF as part of this release, the DPF version is the pinned 
 
 DPF is enabled by default. On DPF sites, set the variables for the DPU cluster mode used at initial install. Preflight raises hard errors when they are unset.
 
-For a Kamaji DPU cluster:
+For a Kamaji DPU cluster, substitute the interface that advertises the DPU cluster VIP and a routable VIP for your site:
 
 ```bash
-export NICO_DPF_DPU_INTERFACE=<DPU high-speed interface, e.g. ens1f0np0>
-export NICO_DPF_DPU_CLUSTER_VIP=<VIP for the DPU cluster control plane>
+export NICO_DPF_DPU_INTERFACE=ens1f0np0
+export NICO_DPF_DPU_CLUSTER_VIP=192.0.2.100
 ```
 
-For an [existing DPU cluster](dpf.md#33b-existing-cluster):
+For an [existing DPU cluster](dpf.md#33b-existing-cluster), point the variable at the admin kubeconfig of the same DPU cluster:
 
 ```bash
-export NICO_DPF_EXISTING_CLUSTER_KUBECONFIG=<admin kubeconfig of the same DPU cluster>
+export NICO_DPF_EXISTING_CLUSTER_KUBECONFIG=/path/to/dpu-cluster-admin.kubeconfig
 ```
 
 Keep the mode and the values used at initial install, because `setup.sh` does not persist them. Setup stops if the installed `DPUCluster` uses the other mode or cannot be read.
