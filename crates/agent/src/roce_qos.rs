@@ -96,7 +96,11 @@ pub(super) fn desired_by_uplink(
     network: &rpc::ManagedHostNetworkConfigResponse,
 ) -> BTreeMap<String, DesiredRoceQos> {
     let mut desired: BTreeMap<String, DesiredRoceQos> = BTreeMap::new();
-    for interface in &network.interfaces {
+    let interfaces = network
+        .admin_interface
+        .iter()
+        .chain(network.tenant_interfaces.iter());
+    for interface in interfaces {
         let Some(config) = interface.interface_roce_config.as_ref() else {
             continue;
         };
@@ -224,25 +228,23 @@ mod tests {
     #[test]
     fn desired_by_uplink_aggregates_pf_and_vf() {
         let network = rpc::ManagedHostNetworkConfigResponse {
-            interfaces: vec![
-                rpc::FlatInterfaceConfig {
-                    function_type: rpc::InterfaceFunctionType::Physical as i32,
-                    interface_roce_config: Some(rpc::FlatInterfaceRoceConfig {
-                        trust_mode: Some(rpc::InstanceInterfaceRoceTrustMode::Dscp as i32),
-                        pfc_priorities: vec![3],
-                    }),
-                    ..Default::default()
-                },
-                rpc::FlatInterfaceConfig {
-                    function_type: rpc::InterfaceFunctionType::Virtual as i32,
-                    virtual_function_id: Some(4),
-                    interface_roce_config: Some(rpc::FlatInterfaceRoceConfig {
-                        trust_mode: Some(rpc::InstanceInterfaceRoceTrustMode::Dscp as i32),
-                        pfc_priorities: vec![3],
-                    }),
-                    ..Default::default()
-                },
-            ],
+            admin_interface: Some(rpc::FlatInterfaceConfig {
+                function_type: rpc::InterfaceFunctionType::Physical as i32,
+                interface_roce_config: Some(rpc::FlatInterfaceRoceConfig {
+                    trust_mode: Some(rpc::InstanceInterfaceRoceTrustMode::Dscp as i32),
+                    pfc_priorities: vec![3],
+                }),
+                ..Default::default()
+            }),
+            tenant_interfaces: vec![rpc::FlatInterfaceConfig {
+                function_type: rpc::InterfaceFunctionType::Virtual as i32,
+                virtual_function_id: Some(4),
+                interface_roce_config: Some(rpc::FlatInterfaceRoceConfig {
+                    trust_mode: Some(rpc::InstanceInterfaceRoceTrustMode::Dscp as i32),
+                    pfc_priorities: vec![3],
+                }),
+                ..Default::default()
+            }],
             ..Default::default()
         };
         let desired = desired_by_uplink(&network);

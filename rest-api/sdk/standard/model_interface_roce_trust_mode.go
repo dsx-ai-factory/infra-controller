@@ -18,10 +18,9 @@ import (
 	"fmt"
 )
 
-// InterfaceRoceTrustMode How the NIC classifies traffic for RoCE QoS. `Dscp` trusts the IP
-// Differentiated Services field; `Pcp` trusts the VLAN Priority Code Point. Omission or null leaves
-// the stored trust mode unset; no default is supplied. Values are stored and returned on read; they
-// are not applied to the NIC in this release.
+// InterfaceRoceTrustMode How the DPU physical uplink classifies traffic for RoCE QoS. `Dscp` trusts
+// the IP Differentiated Services field; `Pcp` trusts the VLAN Priority Code Point. Omission or null
+// leaves the stored trust mode unset; apply uses `Dscp` when trust is omitted.
 type InterfaceRoceTrustMode string
 
 // List of InterfaceRoceTrustMode
@@ -42,15 +41,8 @@ func (v *InterfaceRoceTrustMode) UnmarshalJSON(src []byte) error {
 	if err != nil {
 		return err
 	}
-	enumTypeValue := InterfaceRoceTrustMode(value)
-	for _, existing := range AllowedInterfaceRoceTrustModeEnumValues {
-		if existing == enumTypeValue {
-			*v = enumTypeValue
-			return nil
-		}
-	}
-
-	return fmt.Errorf("%+v is not a valid InterfaceRoceTrustMode", value)
+	*v = InterfaceRoceTrustMode(value)
+	return nil
 }
 
 // NewInterfaceRoceTrustModeFromValue returns a pointer to a valid InterfaceRoceTrustMode

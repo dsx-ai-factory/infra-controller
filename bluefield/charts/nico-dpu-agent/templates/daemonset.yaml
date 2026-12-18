@@ -88,7 +88,6 @@ spec:
           {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
-      dnsPolicy: ClusterFirst
       {{- /* No container in this pod calls the Kubernetes API, so the default
              service-account token is not mounted. The token's mount point,
              /var/run/secrets/kubernetes.io/serviceaccount, would land inside
