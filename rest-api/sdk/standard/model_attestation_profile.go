@@ -27,7 +27,7 @@ var _ MappedNullable = &AttestationProfile{}
 type AttestationProfile struct {
 	// Hardware class the profile applies to, or `any` for the fallback profile.
 	HardwareClass string `json:"hardwareClass"`
-	// Opaque identifier of this revision. Pass it as `version` to update or delete the profile.
+	// Opaque identifier of this revision. Pass it as `version` when updating the profile.
 	Version   string            `json:"version"`
 	Selection AttesterSelection `json:"selection"`
 	// Time this revision was written.
@@ -199,31 +199,6 @@ func (o AttestationProfile) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *AttestationProfile) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"hardwareClass",
-		"version",
-		"selection",
-		"updatedAt",
-		"updatedBy",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varAttestationProfile := _AttestationProfile{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -236,6 +211,40 @@ func (o *AttestationProfile) UnmarshalJSON(data []byte) (err error) {
 	*o = AttestationProfile(varAttestationProfile)
 
 	return err
+}
+
+func (o *AttestationProfile) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"hardwareClass",
+		"version",
+		"selection",
+		"updatedAt",
+		"updatedBy",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into AttestationProfile")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varAttestationProfile := _AttestationProfile{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varAttestationProfile)
+	if err != nil {
+		return err
+	}
+
+	*o = AttestationProfile(varAttestationProfile)
+	return nil
 }
 
 type NullableAttestationProfile struct {

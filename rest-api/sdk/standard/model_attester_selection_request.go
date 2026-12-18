@@ -25,7 +25,7 @@ var _ MappedNullable = &AttesterSelectionRequest{}
 // AttesterSelectionRequest Attester policy to store for a hardware class.
 type AttesterSelectionRequest struct {
 	Mode AttesterSelectionMode `json:"mode"`
-	// Matchers for `Allowlist` and `Denylist`, which require at least one. Must be omitted or empty for `All` and `None`. Must not be null.
+	// Matchers for `Allowlist` and `Denylist`, which require at least one. Must be omitted or empty for `All` and `None`.
 	ComponentIds []ComponentIdMatchRequest `json:"componentIds,omitempty"`
 }
 
@@ -123,27 +123,6 @@ func (o AttesterSelectionRequest) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *AttesterSelectionRequest) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"mode",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varAttesterSelectionRequest := _AttesterSelectionRequest{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -156,6 +135,36 @@ func (o *AttesterSelectionRequest) UnmarshalJSON(data []byte) (err error) {
 	*o = AttesterSelectionRequest(varAttesterSelectionRequest)
 
 	return err
+}
+
+func (o *AttesterSelectionRequest) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"mode",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into AttesterSelectionRequest")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varAttesterSelectionRequest := _AttesterSelectionRequest{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varAttesterSelectionRequest)
+	if err != nil {
+		return err
+	}
+
+	*o = AttesterSelectionRequest(varAttesterSelectionRequest)
+	return nil
 }
 
 type NullableAttesterSelectionRequest struct {

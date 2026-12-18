@@ -317,9 +317,21 @@ func (o MachineAttestationTrigger) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *MachineAttestationTrigger) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varMachineAttestationTrigger := _MachineAttestationTrigger{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varMachineAttestationTrigger)
+
+	if err != nil {
+		return err
+	}
+
+	*o = MachineAttestationTrigger(varMachineAttestationTrigger)
+
+	return err
+}
+
+func (o *MachineAttestationTrigger) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"machineId",
 		"outcome",
@@ -330,11 +342,12 @@ func (o *MachineAttestationTrigger) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into MachineAttestationTrigger")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -353,17 +366,13 @@ func (o *MachineAttestationTrigger) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	varMachineAttestationTrigger := _MachineAttestationTrigger{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varMachineAttestationTrigger)
-
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMachineAttestationTrigger)
 	if err != nil {
 		return err
 	}
 
 	*o = MachineAttestationTrigger(varMachineAttestationTrigger)
-
-	return err
+	return nil
 }
 
 type NullableMachineAttestationTrigger struct {

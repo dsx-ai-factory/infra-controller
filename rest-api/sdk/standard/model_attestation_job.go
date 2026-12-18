@@ -22,11 +22,11 @@ import (
 // checks if the AttestationJob type satisfies the MappedNullable interface at compile time
 var _ MappedNullable = &AttestationJob{}
 
-// AttestationJob Device rows of one retained attestation job.
+// AttestationJob Device entries of one retained attestation job.
 type AttestationJob struct {
 	// ID of the job, as requested.
 	JobId string `json:"jobId"`
-	// Device rows of the job, in no particular order.
+	// Device entries of the job, in no particular order.
 	Devices []AttestationDevice `json:"devices"`
 }
 
@@ -115,28 +115,6 @@ func (o AttestationJob) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *AttestationJob) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"jobId",
-		"devices",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varAttestationJob := _AttestationJob{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -149,6 +127,37 @@ func (o *AttestationJob) UnmarshalJSON(data []byte) (err error) {
 	*o = AttestationJob(varAttestationJob)
 
 	return err
+}
+
+func (o *AttestationJob) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"jobId",
+		"devices",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into AttestationJob")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varAttestationJob := _AttestationJob{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varAttestationJob)
+	if err != nil {
+		return err
+	}
+
+	*o = AttestationJob(varAttestationJob)
+	return nil
 }
 
 type NullableAttestationJob struct {
