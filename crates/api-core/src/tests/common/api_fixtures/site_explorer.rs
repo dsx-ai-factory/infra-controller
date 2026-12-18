@@ -2066,7 +2066,7 @@ pub(in crate::tests) async fn new_switch(
         Some(n) => expected_switches
             .iter()
             .find(|s| s.metadata.name == n)
-            .ok_or(eyre::eyre!("no expected switch found"))?,
+            .ok_or_else(|| eyre::eyre!("no expected switch found"))?,
         None => expected_switches.first().unwrap(),
     };
 

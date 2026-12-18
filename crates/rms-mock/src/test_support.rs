@@ -1288,7 +1288,7 @@ fn no_response_queued() -> RackManagerError {
 fn pop_or_err<T>(
     q: &mut tokio::sync::MutexGuard<'_, VecDeque<Result<T, RackManagerError>>>,
 ) -> Result<T, RackManagerError> {
-    q.pop_front().unwrap_or(Err(no_response_queued()))
+    q.pop_front().unwrap_or_else(|| Err(no_response_queued()))
 }
 
 #[async_trait::async_trait]

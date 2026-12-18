@@ -319,12 +319,12 @@ pub(super) async fn setup_and_run(
         tracing::error!(error = %e, "Couldn't ensure DOCA pods");
     }
 
-    let fmds_minimum_hbn_version = Version::from(FMDS_MINIMUM_HBN_VERSION).ok_or(eyre::eyre!(
-        "unable to convert string: {FMDS_MINIMUM_HBN_VERSION} to version"
-    ))?;
-    let nvue_minimum_hbn_version = Version::from(NVUE_MINIMUM_HBN_VERSION).ok_or(eyre::eyre!(
-        "unable to convert string: {NVUE_MINIMUM_HBN_VERSION} to version"
-    ))?;
+    let fmds_minimum_hbn_version = Version::from(FMDS_MINIMUM_HBN_VERSION).ok_or_else(|| {
+        eyre::eyre!("unable to convert string: {FMDS_MINIMUM_HBN_VERSION} to version")
+    })?;
+    let nvue_minimum_hbn_version = Version::from(NVUE_MINIMUM_HBN_VERSION).ok_or_else(|| {
+        eyre::eyre!("unable to convert string: {NVUE_MINIMUM_HBN_VERSION} to version")
+    })?;
 
     if options.agent_platform_type.is_dpu_os()
         && let Err(err) = crate::ovs::set_vswitchd_yield().await
@@ -1577,7 +1577,7 @@ impl AgentPlatform for LinuxAgentPlatform<'_> {
         };
 
         let hbn_version = Version::from(hbn_version.as_str())
-            .ok_or(eyre::eyre!("unable to convert string to version"))?;
+            .ok_or_else(|| eyre::eyre!("unable to convert string to version"))?;
         // HBN changed their naming scheme in HBN 2.3 from _sf to _if so we will pass that little bit around
         // after doing an initial version check instead of assuming _sf
         self.hbn_device_names = HBNDeviceNames::new(hbn_version.clone());

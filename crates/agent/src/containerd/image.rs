@@ -89,9 +89,7 @@ where
                 accum.push(image_name_component);
                 accum
             })
-            .ok_or(serde::de::Error::custom(
-                "Could not parse image name into components",
-            ))
+            .ok_or_else(|| serde::de::Error::custom("Could not parse image name into components"))
     })
 }
 
@@ -138,7 +136,8 @@ mod tests {
 
             "names missing a component are rejected" {
                 // No version (no colon), and no repository (no slash).
-                ["nvcr.io/nvidia/doca_hbn"].as_slice() => Fails,
+                ["nvcr.io/nvidia/doca_hbn"].as_slice()
+                    => FailsWith("Could not parse image name into components".to_string()),
                 ["doca_hbn:1.5.0"].as_slice() => Fails,
                 // One bad entry fails the whole list.
                 ["a/b:c", "bogus"].as_slice() => Fails,
