@@ -295,8 +295,8 @@ func TestNewAPIRoutes(t *testing.T) {
 				{http.MethodGet, "/attestation/job/:jobId"},
 				{http.MethodPost, "/attestation/job/:jobId/action"},
 				{http.MethodGet, "/attestation/status"},
-				{http.MethodPost, "/machine/:id/attestation"},
-				{http.MethodGet, "/machine/:id/attestation"},
+				{http.MethodPost, "/machine/:id/attestation/job"},
+				{http.MethodGet, "/machine/:id/attestation/status"},
 			} {
 				assertRouteExists(t, got, route.method, attestationPath+route.path)
 			}

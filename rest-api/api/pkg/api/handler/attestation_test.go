@@ -569,22 +569,22 @@ func TestCreateMachineAttestationJobHandler_Handle(t *testing.T) {
 		checkRetryable bool
 		wantRetryable  *bool
 	}{
-		{name: "schedules", target: "/machine/" + ready + "/attestation", body: body, replyMsg: receipt(ready), wantStatus: http.StatusOK, wantStarts: 1},
-		{name: "assigned machine", target: "/machine/" + assigned + "/attestation", body: body, wantStatus: http.StatusBadRequest, wantMessage: "assigned"},
-		{name: "missing on site", target: "/machine/" + missing + "/attestation", body: body, wantStatus: http.StatusBadRequest},
-		{name: "unknown machine", target: "/machine/no-such-machine/attestation", body: body, wantStatus: http.StatusNotFound},
-		{name: "foreign machine is not disclosed", target: "/machine/" + f.foreignMachs[0] + "/attestation", body: body, wantStatus: http.StatusNotFound},
-		{name: "control character in path", target: "/machine/a%09b/attestation", body: body, wantStatus: http.StatusBadRequest, wantMessage: "Error validating"},
-		{name: "non-ASCII in path", target: "/machine/%C3%A9/attestation", body: body, wantStatus: http.StatusBadRequest},
-		{name: "timeout above cap", target: "/machine/" + ready + "/attestation", body: `{"redfishTimeoutSecs":11}`, wantStatus: http.StatusBadRequest, checkRetryable: true},
-		{name: "disabled", target: "/machine/" + ready + "/attestation", body: body, replyErr: coreError(swe.ErrTypeNICoUnavailable, "spdm disabled"), wantStatus: http.StatusServiceUnavailable, wantMessage: "spdm disabled", wantStarts: 1},
-		{name: "BMC client creation timeout", target: "/machine/" + ready + "/attestation", body: body, replyErr: coreError("NICoInternal", "attestation error: trigger error: failed to advance state: redfish creation could not finish in 5 seconds"), wantStatus: http.StatusInternalServerError, wantMessage: "redfish creation could not finish", wantStarts: 1},
-		{name: "BMC service root timeout", target: "/machine/" + ready + "/attestation", body: body, replyErr: coreError("NICoInternal", "attestation error: trigger error: failed to advance state: redfish service_root could not finish in 5 seconds"), wantStatus: http.StatusInternalServerError, wantMessage: "redfish service_root could not finish", wantStarts: 1},
-		{name: "BMC component integrity timeout", target: "/machine/" + ready + "/attestation", body: body, replyErr: coreError("NICoInternal", "attestation error: trigger error: failed to advance state: redfish get_component_integrities could not finish in 5 seconds"), wantStatus: http.StatusInternalServerError, wantMessage: "get_component_integrities could not finish", wantStarts: 1},
-		{name: "BMC Redfish failure", target: "/machine/" + ready + "/attestation", body: body, replyErr: coreError("NICoInternal", "error in libredfish: Failed Redfish operation: get service root. Details: 10.0.0.9 refused."), wantStatus: http.StatusInternalServerError, wantMessage: "error in libredfish", wantStarts: 1},
-		{name: "BMC connection failure", target: "/machine/" + ready + "/attestation", body: body, replyErr: coreError("NICoInternal", "could not connect to BMC: connection refused"), wantStatus: http.StatusInternalServerError, wantMessage: "could not connect to BMC", wantStarts: 1},
-		{name: "other internal error", target: "/machine/" + ready + "/attestation", body: body, replyErr: coreError("NICoInternal", "attestation error: trigger error: unable to perform database transaction: reset"), wantStatus: http.StatusInternalServerError, wantMessage: "unable to perform database transaction", wantStarts: 1},
-		{name: "receipt for another machine", target: "/machine/" + ready + "/attestation", body: body, replyMsg: receipt("other"), wantStatus: http.StatusBadGateway, wantMessage: errMsgInvalidCoreReply, wantStarts: 1},
+		{name: "schedules", target: "/machine/" + ready + "/attestation/job", body: body, replyMsg: receipt(ready), wantStatus: http.StatusOK, wantStarts: 1},
+		{name: "assigned machine", target: "/machine/" + assigned + "/attestation/job", body: body, wantStatus: http.StatusBadRequest, wantMessage: "assigned"},
+		{name: "missing on site", target: "/machine/" + missing + "/attestation/job", body: body, wantStatus: http.StatusBadRequest},
+		{name: "unknown machine", target: "/machine/no-such-machine/attestation/job", body: body, wantStatus: http.StatusNotFound},
+		{name: "foreign machine is not disclosed", target: "/machine/" + f.foreignMachs[0] + "/attestation/job", body: body, wantStatus: http.StatusNotFound},
+		{name: "control character in path", target: "/machine/a%09b/attestation/job", body: body, wantStatus: http.StatusBadRequest, wantMessage: "Error validating"},
+		{name: "non-ASCII in path", target: "/machine/%C3%A9/attestation/job", body: body, wantStatus: http.StatusBadRequest},
+		{name: "timeout above cap", target: "/machine/" + ready + "/attestation/job", body: `{"redfishTimeoutSecs":11}`, wantStatus: http.StatusBadRequest, checkRetryable: true},
+		{name: "disabled", target: "/machine/" + ready + "/attestation/job", body: body, replyErr: coreError(swe.ErrTypeNICoUnavailable, "spdm disabled"), wantStatus: http.StatusServiceUnavailable, wantMessage: "spdm disabled", wantStarts: 1},
+		{name: "BMC client creation timeout", target: "/machine/" + ready + "/attestation/job", body: body, replyErr: coreError("NICoInternal", "attestation error: trigger error: failed to advance state: redfish creation could not finish in 5 seconds"), wantStatus: http.StatusInternalServerError, wantMessage: "redfish creation could not finish", wantStarts: 1},
+		{name: "BMC service root timeout", target: "/machine/" + ready + "/attestation/job", body: body, replyErr: coreError("NICoInternal", "attestation error: trigger error: failed to advance state: redfish service_root could not finish in 5 seconds"), wantStatus: http.StatusInternalServerError, wantMessage: "redfish service_root could not finish", wantStarts: 1},
+		{name: "BMC component integrity timeout", target: "/machine/" + ready + "/attestation/job", body: body, replyErr: coreError("NICoInternal", "attestation error: trigger error: failed to advance state: redfish get_component_integrities could not finish in 5 seconds"), wantStatus: http.StatusInternalServerError, wantMessage: "get_component_integrities could not finish", wantStarts: 1},
+		{name: "BMC Redfish failure", target: "/machine/" + ready + "/attestation/job", body: body, replyErr: coreError("NICoInternal", "error in libredfish: Failed Redfish operation: get service root. Details: 10.0.0.9 refused."), wantStatus: http.StatusInternalServerError, wantMessage: "error in libredfish", wantStarts: 1},
+		{name: "BMC connection failure", target: "/machine/" + ready + "/attestation/job", body: body, replyErr: coreError("NICoInternal", "could not connect to BMC: connection refused"), wantStatus: http.StatusInternalServerError, wantMessage: "could not connect to BMC", wantStarts: 1},
+		{name: "other internal error", target: "/machine/" + ready + "/attestation/job", body: body, replyErr: coreError("NICoInternal", "attestation error: trigger error: unable to perform database transaction: reset"), wantStatus: http.StatusInternalServerError, wantMessage: "unable to perform database transaction", wantStarts: 1},
+		{name: "receipt for another machine", target: "/machine/" + ready + "/attestation/job", body: body, replyMsg: receipt("other"), wantStatus: http.StatusBadGateway, wantMessage: errMsgInvalidCoreReply, wantStarts: 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -593,7 +593,7 @@ func TestCreateMachineAttestationJobHandler_Handle(t *testing.T) {
 			if tc.name == "schedules" {
 				logs = captureAttestationLog(t)
 			}
-			rec := f.serveRouted(t, http.MethodPost, "/machine/:id/attestation", tc.target, "application/json", tc.body, handler.Handle)
+			rec := f.serveRouted(t, http.MethodPost, "/machine/:id/attestation/job", tc.target, "application/json", tc.body, handler.Handle)
 			assert.Equal(t, tc.wantStatus, rec.Code, rec.Body.String())
 			assertAttestationAttemptLog(t, logs, "requesting machine attestation", `"siteID":"`+f.siteID+`"`, `"machineID":"`+ready+`"`)
 			if logs != nil {
@@ -638,17 +638,17 @@ func TestGetMachineAttestationStatusHandler_Handle(t *testing.T) {
 		wantTimeout *uint32
 		wantStarts  int
 	}{
-		{name: "assigned machines can be read", target: "/machine/" + assigned + "/attestation", replyMsg: status, wantStatus: http.StatusOK, wantStarts: 1},
-		{name: "explicit timeout", target: "/machine/" + assigned + "/attestation?redfishTimeoutSecs=35", replyMsg: status, wantStatus: http.StatusOK, wantTimeout: cutil.GetPtr(uint32(35)), wantStarts: 1},
-		{name: "timeout above cap", target: "/machine/" + assigned + "/attestation?redfishTimeoutSecs=36", wantStatus: http.StatusBadRequest},
-		{name: "non-numeric timeout", target: "/machine/" + assigned + "/attestation?redfishTimeoutSecs=x", wantStatus: http.StatusBadRequest},
-		{name: "deadline exceeded", target: "/machine/" + assigned + "/attestation", replyErr: coreError(swe.ErrTypeNICoDeadlineExceeded, "slow BMC"), wantStatus: http.StatusGatewayTimeout, wantStarts: 1},
-		{name: "fleet-shaped reply", target: "/machine/" + assigned + "/attestation", replyMsg: &corev1.ListMachineAttestationStatusesResponse{}, wantStatus: http.StatusBadGateway, wantStarts: 1},
+		{name: "assigned machines can be read", target: "/machine/" + assigned + "/attestation/status", replyMsg: status, wantStatus: http.StatusOK, wantStarts: 1},
+		{name: "explicit timeout", target: "/machine/" + assigned + "/attestation/status?redfishTimeoutSecs=35", replyMsg: status, wantStatus: http.StatusOK, wantTimeout: cutil.GetPtr(uint32(35)), wantStarts: 1},
+		{name: "timeout above cap", target: "/machine/" + assigned + "/attestation/status?redfishTimeoutSecs=36", wantStatus: http.StatusBadRequest},
+		{name: "non-numeric timeout", target: "/machine/" + assigned + "/attestation/status?redfishTimeoutSecs=x", wantStatus: http.StatusBadRequest},
+		{name: "deadline exceeded", target: "/machine/" + assigned + "/attestation/status", replyErr: coreError(swe.ErrTypeNICoDeadlineExceeded, "slow BMC"), wantStatus: http.StatusGatewayTimeout, wantStarts: 1},
+		{name: "fleet-shaped reply", target: "/machine/" + assigned + "/attestation/status", replyMsg: &corev1.ListMachineAttestationStatusesResponse{}, wantStatus: http.StatusBadGateway, wantStarts: 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			f.reply(t, tc.replyMsg, tc.replyErr)
-			rec := f.serveRouted(t, http.MethodGet, "/machine/:id/attestation", tc.target, "", "", handler.Handle)
+			rec := f.serveRouted(t, http.MethodGet, "/machine/:id/attestation/status", tc.target, "", "", handler.Handle)
 			assert.Equal(t, tc.wantStatus, rec.Code, rec.Body.String())
 			require.Len(t, f.proxied, tc.wantStarts)
 			if tc.wantStatus != http.StatusOK {

@@ -2592,7 +2592,7 @@ func (r ApiGetMachineAttestationStatusRequest) Execute() (*MachineAttestationSta
 /*
 GetMachineAttestationStatus Retrieve Machine Attestation Status
 
-Assess the Machine's attestation live from its current attestation profile and BMC component inventory. The assessment is read-only and does not schedule attestation.
+Choose attesters from the Machine's current profile and BMC inventory, then report each attester's latest retained result. `Passed` can come from an earlier job. `InProgress` includes a selected attester that has no retained result, including when no job is running. The assessment does not schedule attestation.
 
 Org must have an Infrastructure Provider entity that owns the Machine. User must have authorization role with `PROVIDER_ADMIN` suffix.
 
@@ -2626,7 +2626,7 @@ func (a *MachineAPIService) GetMachineAttestationStatusExecute(r ApiGetMachineAt
 		return localVarReturnValue, nil, &GenericOpenAPIError{error: err.Error()}
 	}
 
-	localVarPath := localBasePath + "/v2/org/{org}/nico/machine/{machineId}/attestation"
+	localVarPath := localBasePath + "/v2/org/{org}/nico/machine/{machineId}/attestation/status"
 	localVarPath = strings.Replace(localVarPath, "{"+"org"+"}", url.PathEscape(parameterValueToString(r.org, "org")), -1)
 	localVarPath = strings.Replace(localVarPath, "{"+"machineId"+"}", url.PathEscape(parameterValueToString(r.machineId, "machineId")), -1)
 
@@ -4320,7 +4320,7 @@ TriggerMachineAttestation Trigger Machine Attestation
 
 Schedule SPDM attestation of the devices that the Machine's attestation profile selects. The receipt reports the scheduled job, or the `outcome` explaining why nothing was scheduled. A Machine assigned to an Instance returns 400.
 
-A trigger can contact the Machine's BMC during discovery. Limit concurrent fleet-wide triggers according to Site capacity. Fleet status covers controller jobs only. `GET /machine/{machineId}/attestation` reads the Machine live and can contact the BMC. `GET /attestation/job/{jobId}` follows one job and does not contact the BMC.
+A trigger can contact the Machine's BMC during discovery. Limit concurrent fleet-wide triggers according to Site capacity. Fleet status covers controller jobs only. `GET /machine/{machineId}/attestation/status` reads the Machine and can contact the BMC. `GET /attestation/job/{jobId}` follows one job and does not contact the BMC.
 
 Org must have an Infrastructure Provider entity that owns the Machine. User must have authorization role with `PROVIDER_ADMIN` suffix.
 
@@ -4354,7 +4354,7 @@ func (a *MachineAPIService) TriggerMachineAttestationExecute(r ApiTriggerMachine
 		return localVarReturnValue, nil, &GenericOpenAPIError{error: err.Error()}
 	}
 
-	localVarPath := localBasePath + "/v2/org/{org}/nico/machine/{machineId}/attestation"
+	localVarPath := localBasePath + "/v2/org/{org}/nico/machine/{machineId}/attestation/job"
 	localVarPath = strings.Replace(localVarPath, "{"+"org"+"}", url.PathEscape(parameterValueToString(r.org, "org")), -1)
 	localVarPath = strings.Replace(localVarPath, "{"+"machineId"+"}", url.PathEscape(parameterValueToString(r.machineId, "machineId")), -1)
 
