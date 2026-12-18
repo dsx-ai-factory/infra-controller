@@ -87,10 +87,8 @@ func TestPostgresStore_GetRackExternalIDs(t *testing.T) {
 	t.Cleanup(pool.Close)
 	require.NoError(t, migrations.MigrateWithDB(ctx, pool.DB, migrations.MigrateOptions{}))
 	store := NewPostgres(pool)
-	domain := model.NVLDomain{ID: uuid.New(), Name: "identity-only-domain", ExternalID: stringPtr("domain-17")}
-	require.NoError(t, domain.Create(ctx, pool.DB))
 	rows := []model.Rack{
-		{Name: "first", ExternalID: stringPtr("rack-z"), NVLDomainID: domain.ID},
+		{Name: "first", ExternalID: stringPtr("rack-z")},
 		{Name: "second", ExternalID: stringPtr("rack-a")},
 		{Name: "retired", ExternalID: stringPtr("rack-retired")},
 		{Name: "unidentified"},
@@ -162,10 +160,8 @@ func TestPostgresStore_ResolveRackID(t *testing.T) {
 	t.Cleanup(pool.Close)
 	require.NoError(t, migrations.MigrateWithDB(ctx, pool.DB, migrations.MigrateOptions{}))
 	store := NewPostgres(pool)
-	domain := model.NVLDomain{ID: uuid.New(), Name: "identity-domain"}
-	require.NoError(t, domain.Create(ctx, pool.DB))
 	rows := []model.Rack{
-		{ID: uuid.New(), Name: "active", ExternalID: stringPtr("rack-17"), NVLDomainID: domain.ID},
+		{ID: uuid.New(), Name: "active", ExternalID: stringPtr("rack-17")},
 		{Name: "UUID-shaped external ID"},
 		{Name: "retired", ExternalID: stringPtr("retired-rack")},
 		{Name: "no external ID"},
@@ -383,92 +379,6 @@ func TestPostgresStore_PatchRack(t *testing.T) {
 	assert.Equal(t, componentDAO.LeakStatus, gotComponent.LeakStatus)
 }
 
-func TestPostgresStore_AttachRacksToNVLDomain(t *testing.T) {
-	if os.Getenv("DB_PORT") == "" {
-		t.Skip("Skipping integration test: no DB environment specified")
-	}
-
-	ctx := t.Context()
-	dbConf, err := cdb.ConfigFromEnv()
-	require.NoError(t, err)
-	pool, err := commonutils.UnitTestDB(ctx, t, dbConf)
-	require.NoError(t, err)
-	store := NewPostgres(pool)
-
-	domain := model.NVLDomain{Name: "attach-domain"}
-	require.NoError(t, domain.Create(ctx, pool.DB))
-	health := &types.HealthReport{Source: "rack controller"}
-	rackDAO := model.Rack{
-		Name:          "attach-rack",
-		ExternalID:    stringPtr("attach-external-id"),
-		RackProfileID: stringPtr("attach-profile"),
-		RackGroupID:   stringPtr("attach-group"),
-		Status:        model.RackStatusIngested,
-		Health:        health,
-	}
-	require.NoError(t, rackDAO.Create(ctx, pool.DB))
-
-	err = store.AttachRacksToNVLDomain(
-		ctx,
-		identifier.Identifier{Name: domain.Name},
-		[]identifier.Identifier{{ID: rackDAO.ID}},
-	)
-	require.NoError(t, err)
-
-	var got model.Rack
-	err = pool.DB.NewSelect().Model(&got).Where("id = ?", rackDAO.ID).Scan(ctx)
-	require.NoError(t, err)
-	assert.Equal(t, domain.ID, got.NVLDomainID)
-	assert.Equal(t, rackDAO.ExternalID, got.ExternalID)
-	assert.Equal(t, rackDAO.RackProfileID, got.RackProfileID)
-	assert.Equal(t, rackDAO.RackGroupID, got.RackGroupID)
-	assert.Equal(t, rackDAO.Status, got.Status)
-	assert.Equal(t, rackDAO.Health, got.Health)
-}
-
-func TestPostgresStore_DetachRacksFromNVLDomain(t *testing.T) {
-	if os.Getenv("DB_PORT") == "" {
-		t.Skip("Skipping integration test: no DB environment specified")
-	}
-
-	ctx := t.Context()
-	dbConf, err := cdb.ConfigFromEnv()
-	require.NoError(t, err)
-	pool, err := commonutils.UnitTestDB(ctx, t, dbConf)
-	require.NoError(t, err)
-	store := NewPostgres(pool)
-
-	domain := model.NVLDomain{Name: "detach-domain"}
-	require.NoError(t, domain.Create(ctx, pool.DB))
-	health := &types.HealthReport{Source: "rack controller"}
-	rackDAO := model.Rack{
-		Name:          "detach-rack",
-		NVLDomainID:   domain.ID,
-		ExternalID:    stringPtr("detach-external-id"),
-		RackProfileID: stringPtr("detach-profile"),
-		RackGroupID:   stringPtr("detach-group"),
-		Status:        model.RackStatusIngested,
-		Health:        health,
-	}
-	require.NoError(t, rackDAO.Create(ctx, pool.DB))
-
-	err = store.DetachRacksFromNVLDomain(
-		ctx,
-		[]identifier.Identifier{{ID: rackDAO.ID}},
-	)
-	require.NoError(t, err)
-
-	var got model.Rack
-	err = pool.DB.NewSelect().Model(&got).Where("id = ?", rackDAO.ID).Scan(ctx)
-	require.NoError(t, err)
-	assert.Equal(t, uuid.Nil, got.NVLDomainID)
-	assert.Equal(t, rackDAO.ExternalID, got.ExternalID)
-	assert.Equal(t, rackDAO.RackProfileID, got.RackProfileID)
-	assert.Equal(t, rackDAO.RackGroupID, got.RackGroupID)
-	assert.Equal(t, rackDAO.Status, got.Status)
-	assert.Equal(t, rackDAO.Health, got.Health)
-}
-
 // TestPostgresStore_GetRackByExternalID proves expanded membership omits persisted
 // soft-deleted components without losing a live sibling.
 func TestPostgresStore_GetRackByExternalID(t *testing.T) {
@@ -547,9 +457,7 @@ func TestPostgresStore_GetListOfComponents(t *testing.T) {
 	require.NoError(t, err)
 	store := NewPostgres(pool)
 
-	domain := model.NVLDomain{Name: "group-domain", ExternalID: stringPtr("group-01")}
-	require.NoError(t, domain.Create(ctx, pool.DB))
-	rack := model.Rack{Name: "rack", ExternalID: stringPtr("rack-01"), NVLDomainID: domain.ID}
+	rack := model.Rack{Name: "rack", ExternalID: stringPtr("rack-01")}
 	require.NoError(t, rack.Create(ctx, pool.DB))
 	component := model.Component{
 		Name:        "compute",
@@ -573,8 +481,6 @@ func TestPostgresStore_GetListOfComponents(t *testing.T) {
 	require.Len(t, components, 1)
 	assert.Equal(t, rack.ID, components[0].RackID)
 	assert.Equal(t, "rack-01", components[0].RackExternalID)
-	assert.Equal(t, domain.ID, components[0].NVLDomainID)
-	assert.Equal(t, domain.ExternalID, components[0].NVLDomainExternalID)
 }
 
 func TestPostgresStore_PatchComponent(t *testing.T) {
@@ -837,100 +743,6 @@ func TestPostgresStore_GetComponentIdentitiesByIDsIncludingDeleted(t *testing.T)
 			require.NoError(t, err)
 			require.ElementsMatch(t, tc.want, got)
 			require.Equal(t, tc.queries, counter.queries)
-		})
-	}
-}
-
-func TestPostgresStore_GetRacksForNVLDomain(t *testing.T) {
-	if os.Getenv("DB_PORT") == "" {
-		t.Skip("Skipping integration test: no DB environment specified")
-	}
-	ctx := context.Background()
-	conf, err := cdb.ConfigFromEnv()
-	require.NoError(t, err)
-	pool, err := commonutils.UnitTestDB(ctx, t, conf)
-	require.NoError(t, err)
-	store := NewPostgres(pool)
-	domain := model.NVLDomain{Name: "legacy", ExternalID: stringPtr("group-legacy")}
-	require.NoError(t, domain.Create(ctx, pool.DB))
-	legacy := model.Rack{Name: "legacy-rack", ExternalID: stringPtr("legacy-rack"), NVLDomainID: domain.ID}
-	require.NoError(t, legacy.Create(ctx, pool.DB))
-	collisionDomain := model.NVLDomain{Name: "collision", ExternalID: stringPtr("group-collision")}
-	require.NoError(t, collisionDomain.Create(ctx, pool.DB))
-	preferred := model.Rack{Name: "preferred", ExternalID: stringPtr("group-collision")}
-	require.NoError(t, preferred.Create(ctx, pool.DB))
-	comp := model.Component{Name: "compute", Type: devicetypes.ComponentTypeToString(devicetypes.ComponentTypeCompute), RackID: preferred.ID}
-	require.NoError(t, comp.Create(ctx, pool.DB))
-
-	legacyComp := model.Component{Name: "legacy-compute", Type: devicetypes.ComponentTypeToString(devicetypes.ComponentTypeCompute), RackID: legacy.ID}
-	require.NoError(t, legacyComp.Create(ctx, pool.DB))
-	tray, err := store.GetComponentByID(ctx, legacyComp.ID)
-	require.NoError(t, err)
-	assert.Equal(t, domain.ExternalID, tray.NVLDomainExternalID)
-	memberIDs := make([]uuid.UUID, 0, 2)
-	for _, name := range []string{"member-a", "member-b"} {
-		member := model.Rack{Name: name, ExternalID: stringPtr(name), NVLDomainID: collisionDomain.ID}
-		require.NoError(t, member.Create(ctx, pool.DB))
-		memberComp := model.Component{Name: name + "-compute", Type: devicetypes.ComponentTypeToString(devicetypes.ComponentTypeCompute), RackID: member.ID}
-		require.NoError(t, memberComp.Create(ctx, pool.DB))
-		memberIDs = append(memberIDs, member.ID)
-	}
-
-	tests := []struct {
-		name              string
-		id                identifier.Identifier
-		want              uuid.UUID
-		wantMembers       []uuid.UUID
-		code              codes.Code
-		cancel            bool
-		withoutComponents bool
-	}{
-		{name: "external group ID", id: identifier.Identifier{ExternalID: "group-legacy"}, want: legacy.ID},
-		{name: "no legacy UUID fallback", id: identifier.Identifier{ExternalID: domain.ID.String()}, code: codes.NotFound},
-		{name: "domain wins rack external ID collision", id: identifier.Identifier{ExternalID: "group-collision"}, wantMembers: memberIDs},
-		{name: "external group without components", id: identifier.Identifier{ExternalID: "group-legacy"}, want: legacy.ID, withoutComponents: true},
-		{name: "typed domain UUID expands all domain members despite rack collision", id: identifier.Identifier{ID: collisionDomain.ID}, wantMembers: memberIDs},
-		{name: "domain name remains supported", id: identifier.Identifier{Name: "legacy"}, want: legacy.ID},
-		{name: "unknown external ID", id: identifier.Identifier{ExternalID: "missing"}, code: codes.NotFound},
-		{name: "unknown UUID", id: identifier.Identifier{ExternalID: uuid.NewString()}, code: codes.NotFound},
-		{name: "cancelled lookup does not fall back", id: identifier.Identifier{ExternalID: domain.ID.String()}, cancel: true},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			callCtx, cancel := context.WithCancel(ctx)
-			defer cancel()
-			if tc.cancel {
-				cancel()
-			}
-			got, err := store.GetRacksForNVLDomain(callCtx, tc.id, !tc.withoutComponents)
-			if tc.cancel {
-				require.Error(t, err)
-				assert.Empty(t, got)
-				return
-			}
-			if tc.code != codes.OK {
-				require.Error(t, err)
-				assert.Equal(t, tc.code, status.Code(err))
-				return
-			}
-			require.NoError(t, err)
-			if tc.wantMembers != nil {
-				gotIDs := make([]uuid.UUID, 0, len(got))
-				for _, r := range got {
-					gotIDs = append(gotIDs, r.Info.ID)
-				}
-				assert.ElementsMatch(t, tc.wantMembers, gotIDs)
-				return
-			}
-			require.Len(t, got, 1)
-			assert.Equal(t, tc.want, got[0].Info.ID)
-			assert.Equal(t, domain.ExternalID, got[0].NVLDomainExternalID)
-			if tc.withoutComponents {
-				assert.Empty(t, got[0].Components)
-			} else {
-				require.Len(t, got[0].Components, 1)
-				assert.Equal(t, domain.ExternalID, got[0].Components[0].NVLDomainExternalID)
-			}
 		})
 	}
 }

@@ -14,8 +14,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/reflection"
 
-	emptypb "google.golang.org/protobuf/types/known/emptypb"
-
 	"github.com/rs/zerolog/log"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 
@@ -33,7 +31,6 @@ type FlowServerImpl struct {
 	flowv1.UnimplementedFlowServer
 	racks           map[string]*flowv1.Rack
 	components      map[string]*flowv1.Component
-	nvlDomains      map[string]*flowv1.NVLDomain
 	tasks           map[string]*flowv1.Task
 	rackToDomainMap map[string]string // Maps rack ID to domain ID
 }
@@ -260,161 +257,6 @@ func (r *FlowServerImpl) GetListOfRacks(ctx context.Context, req *flowv1.GetList
 	return &flowv1.GetListOfRacksResponse{
 		Racks: racks,
 		Total: int32(len(racks)),
-	}, nil
-}
-
-// CreateNVLDomain implements interface FlowServer
-func (r *FlowServerImpl) CreateNVLDomain(ctx context.Context, req *flowv1.CreateNVLDomainRequest) (*flowv1.CreateNVLDomainResponse, error) {
-	if req == nil || req.NvlDomain == nil || req.NvlDomain.Identifier == nil {
-		return nil, status.Errorf(codes.InvalidArgument, "Invalid request argument")
-	}
-
-	domainID := uuid.NewString()
-	if req.NvlDomain.Identifier.Id != nil {
-		domainID = req.NvlDomain.Identifier.Id.Id
-	}
-
-	domain := &flowv1.NVLDomain{
-		Identifier: &flowv1.Identifier{
-			Id:   &flowv1.UUID{Id: domainID},
-			Name: req.NvlDomain.Identifier.Name,
-		},
-	}
-
-	r.nvlDomains[domainID] = domain
-
-	return &flowv1.CreateNVLDomainResponse{
-		Id: &flowv1.UUID{Id: domainID},
-	}, nil
-}
-
-// AttachRacksToNVLDomain implements interface FlowServer
-func (r *FlowServerImpl) AttachRacksToNVLDomain(ctx context.Context, req *flowv1.AttachRacksToNVLDomainRequest) (*emptypb.Empty, error) {
-	if req == nil || req.NvlDomainIdentifier == nil {
-		return nil, status.Errorf(codes.InvalidArgument, "Invalid request argument")
-	}
-
-	domainID := ""
-	if req.NvlDomainIdentifier.Id != nil {
-		domainID = req.NvlDomainIdentifier.Id.Id
-	} else if req.NvlDomainIdentifier.Name != "" {
-		// Find domain by name
-		for id, domain := range r.nvlDomains {
-			if domain.Identifier != nil && domain.Identifier.Name == req.NvlDomainIdentifier.Name {
-				domainID = id
-				break
-			}
-		}
-	}
-
-	if domainID == "" {
-		return nil, status.Errorf(codes.NotFound, "NVL Domain not found")
-	}
-
-	// Attach racks to domain
-	for _, rackIdentifier := range req.RackIdentifiers {
-		rackID := ""
-		if rackIdentifier.Id != nil {
-			rackID = rackIdentifier.Id.Id
-		} else if rackIdentifier.Name != "" {
-			// Find rack by name
-			for id, rack := range r.racks {
-				if rack.Info != nil && rack.Info.Name == rackIdentifier.Name {
-					rackID = id
-					break
-				}
-			}
-		}
-
-		if rackID != "" {
-			r.rackToDomainMap[rackID] = domainID
-		}
-	}
-
-	return &emptypb.Empty{}, nil
-}
-
-// DetachRacksFromNVLDomain implements interface FlowServer
-func (r *FlowServerImpl) DetachRacksFromNVLDomain(ctx context.Context, req *flowv1.DetachRacksFromNVLDomainRequest) (*emptypb.Empty, error) {
-	if req == nil {
-		return nil, status.Errorf(codes.InvalidArgument, "Invalid request argument")
-	}
-
-	// Detach racks from domain
-	for _, rackIdentifier := range req.RackIdentifiers {
-		rackID := ""
-		if rackIdentifier.Id != nil {
-			rackID = rackIdentifier.Id.Id
-		} else if rackIdentifier.Name != "" {
-			// Find rack by name
-			for id, rack := range r.racks {
-				if rack.Info != nil && rack.Info.Name == rackIdentifier.Name {
-					rackID = id
-					break
-				}
-			}
-		}
-
-		if rackID != "" {
-			delete(r.rackToDomainMap, rackID)
-		}
-	}
-
-	return &emptypb.Empty{}, nil
-}
-
-// GetListOfNVLDomains implements interface FlowServer
-func (r *FlowServerImpl) GetListOfNVLDomains(ctx context.Context, req *flowv1.GetListOfNVLDomainsRequest) (*flowv1.GetListOfNVLDomainsResponse, error) {
-	if req == nil {
-		return nil, status.Errorf(codes.InvalidArgument, "Invalid request argument")
-	}
-
-	var domains []*flowv1.NVLDomain
-	for _, domain := range r.nvlDomains {
-		domains = append(domains, domain)
-	}
-
-	return &flowv1.GetListOfNVLDomainsResponse{
-		NvlDomains: domains,
-		Total:      int32(len(domains)),
-	}, nil
-}
-
-// GetRacksForNVLDomain implements interface FlowServer
-func (r *FlowServerImpl) GetRacksForNVLDomain(ctx context.Context, req *flowv1.GetRacksForNVLDomainRequest) (*flowv1.GetRacksForNVLDomainResponse, error) {
-	if req == nil || req.NvlDomainIdentifier == nil {
-		return nil, status.Errorf(codes.InvalidArgument, "Invalid request argument")
-	}
-
-	domainID := ""
-	if req.NvlDomainIdentifier.Id != nil {
-		domainID = req.NvlDomainIdentifier.Id.Id
-	} else if req.NvlDomainIdentifier.Name != "" {
-		// Find domain by name
-		for id, domain := range r.nvlDomains {
-			if domain.Identifier != nil && domain.Identifier.Name == req.NvlDomainIdentifier.Name {
-				domainID = id
-				break
-			}
-		}
-	}
-
-	if domainID == "" {
-		return nil, status.Errorf(codes.NotFound, "NVL Domain not found")
-	}
-
-	// Find all racks attached to this domain
-	var racks []*flowv1.Rack
-	for rackID, attachedDomainID := range r.rackToDomainMap {
-		if attachedDomainID == domainID {
-			if rack, ok := r.racks[rackID]; ok {
-				racks = append(racks, rack)
-			}
-		}
-	}
-
-	return &flowv1.GetRacksForNVLDomainResponse{
-		Racks: racks,
 	}, nil
 }
 
@@ -829,7 +671,6 @@ func FlowTest(secs int) {
 	flowv1.RegisterFlowServer(s, &FlowServerImpl{
 		racks:           make(map[string]*flowv1.Rack),
 		components:      make(map[string]*flowv1.Component),
-		nvlDomains:      make(map[string]*flowv1.NVLDomain),
 		tasks:           make(map[string]*flowv1.Task),
 		rackToDomainMap: make(map[string]string),
 	})

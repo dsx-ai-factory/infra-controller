@@ -2189,39 +2189,6 @@ func (mfgsc *MockFlowGrpcServiceClient) DeleteComponent(ctx context.Context, in 
 	return out, nil
 }
 
-/* NVL Domain mock methods */
-func (mfgsc *MockFlowGrpcServiceClient) CreateNVLDomain(ctx context.Context, in *flowv1.CreateNVLDomainRequest, opts ...grpc.CallOption) (*flowv1.CreateNVLDomainResponse, error) {
-	out := &flowv1.CreateNVLDomainResponse{
-		Id: &flowv1.UUID{Id: uuid.NewString()},
-	}
-	return out, nil
-}
-
-func (mfgsc *MockFlowGrpcServiceClient) AttachRacksToNVLDomain(ctx context.Context, in *flowv1.AttachRacksToNVLDomainRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
-	out := new(emptypb.Empty)
-	return out, nil
-}
-
-func (mfgsc *MockFlowGrpcServiceClient) DetachRacksFromNVLDomain(ctx context.Context, in *flowv1.DetachRacksFromNVLDomainRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
-	out := new(emptypb.Empty)
-	return out, nil
-}
-
-func (mfgsc *MockFlowGrpcServiceClient) GetListOfNVLDomains(ctx context.Context, in *flowv1.GetListOfNVLDomainsRequest, opts ...grpc.CallOption) (*flowv1.GetListOfNVLDomainsResponse, error) {
-	out := &flowv1.GetListOfNVLDomainsResponse{
-		NvlDomains: []*flowv1.NVLDomain{},
-		Total:      0,
-	}
-	return out, nil
-}
-
-func (mfgsc *MockFlowGrpcServiceClient) GetRacksForNVLDomain(ctx context.Context, in *flowv1.GetRacksForNVLDomainRequest, opts ...grpc.CallOption) (*flowv1.GetRacksForNVLDomainResponse, error) {
-	out := &flowv1.GetRacksForNVLDomainResponse{
-		Racks: []*flowv1.Rack{},
-	}
-	return out, nil
-}
-
 /* Task mock methods */
 func (mfgsc *MockFlowGrpcServiceClient) UpgradeFirmware(ctx context.Context, in *flowv1.UpgradeFirmwareRequest, opts ...grpc.CallOption) (*flowv1.SubmitTaskResponse, error) {
 	out := &flowv1.SubmitTaskResponse{

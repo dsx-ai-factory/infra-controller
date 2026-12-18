@@ -310,7 +310,6 @@ func (rs *FlowServerImpl) nvLinkDomainsTo(ctx context.Context, domains []*nicoap
 		if withComponents {
 			domainID := domain.ID
 			for _, c := range result.GetComponents() {
-				c.NvlDomainId = nil
 				c.NvlDomainExternalId = &domainID
 			}
 			memberComponents = append(memberComponents, result.GetComponents()...)
@@ -937,119 +936,6 @@ func (rs *FlowServerImpl) GetListOfRacks(
 		Racks: results,
 		Total: total,
 	}, nil
-}
-
-func (rs *FlowServerImpl) CreateNVLDomain(
-	ctx context.Context,
-	req *pb.CreateNVLDomainRequest,
-) (*pb.CreateNVLDomainResponse, error) {
-	id, err := rs.inventoryManager.CreateNVLDomain(
-		ctx,
-		protobuf.NVLDomainFrom(req.GetNvlDomain()),
-	)
-
-	return &pb.CreateNVLDomainResponse{Id: protobuf.UUIDTo(id)}, err
-}
-
-func (rs *FlowServerImpl) AttachRacksToNVLDomain(
-	ctx context.Context,
-	req *pb.AttachRacksToNVLDomainRequest,
-) (*emptypb.Empty, error) {
-	if req.GetNvlDomainIdentifier() == nil {
-		return &emptypb.Empty{}, errors.New(
-			"nvl domain identifier is required",
-		)
-	}
-
-	if req.GetRackIdentifiers() == nil {
-		// Nothing to do, return as no error.
-		return &emptypb.Empty{}, nil
-	}
-
-	rackIDs := make([]identifier.Identifier, 0, len(req.GetRackIdentifiers()))
-	for _, pbRackID := range req.GetRackIdentifiers() {
-		rackIDs = append(rackIDs, *protobuf.IdentifierFrom(pbRackID))
-	}
-
-	return &emptypb.Empty{}, rs.inventoryManager.AttachRacksToNVLDomain(
-		ctx,
-		*protobuf.IdentifierFrom(req.GetNvlDomainIdentifier()),
-		rackIDs,
-	)
-}
-
-func (rs *FlowServerImpl) DetachRacksFromNVLDomain(
-	ctx context.Context,
-	req *pb.DetachRacksFromNVLDomainRequest,
-) (*emptypb.Empty, error) {
-	if req.GetRackIdentifiers() == nil {
-		// Nothing to do, return as no error.
-		return &emptypb.Empty{}, nil
-	}
-
-	rackIDs := make([]identifier.Identifier, 0, len(req.GetRackIdentifiers()))
-	for _, pbRackID := range req.GetRackIdentifiers() {
-		rackIDs = append(rackIDs, *protobuf.IdentifierFrom(pbRackID))
-	}
-
-	return &emptypb.Empty{}, rs.inventoryManager.DetachRacksFromNVLDomain(
-		ctx,
-		rackIDs,
-	)
-}
-
-func (rs *FlowServerImpl) GetListOfNVLDomains(
-	ctx context.Context,
-	req *pb.GetListOfNVLDomainsRequest,
-) (*pb.GetListOfNVLDomainsResponse, error) {
-	pg := protobuf.PaginationFrom(req.GetPagination())
-	if err := pg.Validate(); err != nil {
-		return nil, fmt.Errorf("invalid pagination information: %w", err)
-	}
-
-	if req.GetInfo() == nil {
-		return nil, errors.New("info is required")
-	}
-
-	nvlDomains, total, err := rs.inventoryManager.GetListOfNVLDomains(
-		ctx,
-		*protobuf.StringQueryInfoFrom(req.GetInfo()),
-		pg,
-	)
-
-	results := make([]*pb.NVLDomain, 0, len(nvlDomains))
-	for _, n := range nvlDomains {
-		results = append(results, protobuf.NVLDomainTo(n))
-	}
-
-	return &pb.GetListOfNVLDomainsResponse{
-		NvlDomains: results,
-		Total:      total,
-	}, err
-}
-
-func (rs *FlowServerImpl) GetRacksForNVLDomain(
-	ctx context.Context,
-	req *pb.GetRacksForNVLDomainRequest,
-) (*pb.GetRacksForNVLDomainResponse, error) {
-	if req.GetNvlDomainIdentifier() == nil {
-		return nil, errors.New(
-			"nvl domain identifier is required",
-		)
-	}
-
-	racks, err := rs.inventoryManager.GetRacksForNVLDomain(
-		ctx,
-		*protobuf.IdentifierFrom(req.GetNvlDomainIdentifier()),
-		true,
-	)
-
-	results := make([]*pb.Rack, 0, len(racks))
-	for _, r := range racks {
-		results = append(results, protobuf.RackTo(r))
-	}
-
-	return &pb.GetRacksForNVLDomainResponse{Racks: results}, err
 }
 
 func powerOnInfo(req *pb.PowerOnRackRequest) *operations.PowerControlTaskInfo {

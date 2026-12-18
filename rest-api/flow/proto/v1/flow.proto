@@ -71,11 +71,6 @@ service Flow {
     rpc PurgeComponent(PurgeComponentRequest) returns (PurgeComponentResponse);
 
     // NVL Domain
-    rpc CreateNVLDomain(CreateNVLDomainRequest) returns (CreateNVLDomainResponse);
-    rpc AttachRacksToNVLDomain(AttachRacksToNVLDomainRequest) returns (google.protobuf.Empty);
-    rpc DetachRacksFromNVLDomain(DetachRacksFromNVLDomainRequest) returns (google.protobuf.Empty);
-    rpc GetListOfNVLDomains(GetListOfNVLDomainsRequest) returns (GetListOfNVLDomainsResponse);
-    rpc GetRacksForNVLDomain(GetRacksForNVLDomainRequest) returns (GetRacksForNVLDomainResponse);
     rpc GetNVLinkDomain(GetNVLinkDomainRequest) returns (GetNVLinkDomainResponse);
     rpc GetListOfNVLinkDomains(GetListOfNVLinkDomainsRequest) returns (GetListOfNVLinkDomainsResponse);
     // Requests deletion of a Core-owned domain from Core. The domain stays
@@ -395,7 +390,8 @@ message Component {
     string power_state = 8;  // Current power state (synced from external system by inventory loop)
     ComponentOperationStatus status = 9;
     LeakStatus leak_status = 10;  // Coolant leak detection status (set by the leak-detection loop)
-    UUID nvl_domain_id = 11;  // Not set on responses: Core NVLink Domain IDs are strings, see nvl_domain_external_id
+    reserved 11;
+    reserved "nvl_domain_id";
     TaskStats task_stats = 12;  // Active Tasks that explicitly target this component.
     string rack_external_id = 13;
     LeakHandlingStatus leak_handling_status = 14;  // Flow's leakage-handling status for this component.
@@ -407,7 +403,8 @@ message Rack {
     DeviceInfo info = 1;
     Location location = 2;
     repeated Component components = 3;
-    repeated UUID nvl_domain_ids = 4;  // Not set on responses: Core NVLink Domain IDs are strings, see nvl_domain_external_ids
+    reserved 4;
+    reserved "nvl_domain_ids";
     TaskStats task_stats = 5;  // All active Tasks on this rack, including component-scoped Tasks.
     string external_id = 6;
     // Operability phase aggregated from component phases.
@@ -417,11 +414,6 @@ message Rack {
     repeated string nvl_domain_external_ids = 10; // Core NVLink Domains with a discovered member in this rack, ascending; empty when Domain membership is unavailable
     // Output only. Absent on older servers; ignored on inventory writes.
     RackOperationStatusDetails operation_status_details = 11;
-}
-
-message Identifier {
-    UUID id = 1;
-    string name = 2;
 }
 
 // OperationTargetSpec contains targets for an operation.
@@ -495,12 +487,6 @@ message ComponentTarget {
 message ExternalRef {
     ComponentType type = 1;  // UNKNOWN requires an unambiguous ID.
     string id = 2;
-}
-
-message NVLDomain {
-    Identifier identifier = 1;
-    optional string external_id = 2;
-    optional string nmxc_cluster_id = 3;
 }
 
 message Pagination {
@@ -614,34 +600,6 @@ message GetListOfRacksResponse {
     int32 total = 2;
 }
 
-message CreateNVLDomainRequest {
-    NVLDomain nvl_domain = 1;
-}
-
-message CreateNVLDomainResponse {
-    UUID id = 1;
-}
-
-message AttachRacksToNVLDomainRequest {
-    Identifier nvl_domain_identifier = 1;
-    repeated Identifier rack_identifiers = 2;
-}
-
-message DetachRacksFromNVLDomainRequest {
-    repeated Identifier rack_identifiers = 1;
-}
-
-message GetListOfNVLDomainsRequest {
-    StringQueryInfo info = 1;
-    // Results are ordered by name ascending, then UUID ascending.
-    optional Pagination pagination = 2;
-}
-
-message GetListOfNVLDomainsResponse {
-    repeated NVLDomain nvl_domains = 1;
-    int32 total = 2;
-}
-
 message GetNVLinkDomainRequest {
     string id = 1;
     bool with_components = 2;
@@ -702,14 +660,6 @@ message GetListOfNVLinkDomainsRequest {
 message GetListOfNVLinkDomainsResponse {
     repeated NVLinkDomain domains = 1;
     int32 total = 2;
-}
-
-message GetRacksForNVLDomainRequest {
-    Identifier nvl_domain_identifier = 1;
-}
-
-message GetRacksForNVLDomainResponse {
-    repeated Rack racks = 1;
 }
 
 message UpgradeFirmwareRequest {

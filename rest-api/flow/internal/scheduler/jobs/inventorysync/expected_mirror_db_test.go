@@ -613,8 +613,6 @@ func TestMirrorRacks_EmptyDescriptionCleared(t *testing.T) {
 
 func TestMirrorRacks_CoreMetadataCorrectionConvergesExistingExternalID(t *testing.T) {
 	ctx, pool := mirrorTestPool(t)
-	domain := model.NVLDomain{Name: "domain-a"}
-	require.NoError(t, domain.Create(ctx, pool.DB))
 	ingestedAt := time.Now().UTC().Truncate(time.Microsecond)
 	health := &types.HealthReport{Source: "rack-aggregate-health", Successes: []types.HealthProbeSuccess{}, Alerts: []types.HealthProbeAlert{}}
 
@@ -625,7 +623,6 @@ func TestMirrorRacks_CoreMetadataCorrectionConvergesExistingExternalID(t *testin
 		ExternalID:   strPtr("a12"),
 		Description:  map[string]any{"model": "old-model", "text": "old description"},
 		Location:     map[string]any{"region": "old-region", "room": "old-room"},
-		NVLDomainID:  domain.ID,
 		Status:       model.RackStatusIngested,
 		IngestedAt:   &ingestedAt,
 		Health:       health,
@@ -659,7 +656,6 @@ func TestMirrorRacks_CoreMetadataCorrectionConvergesExistingExternalID(t *testin
 		"data_center": "new-dc",
 		"position":    "new-position",
 	}, got.Location)
-	assert.Equal(t, domain.ID, got.NVLDomainID)
 	assert.Equal(t, model.RackStatusIngested, got.Status)
 	assert.Equal(t, health, got.Health, "health is runtime-owned, must survive")
 	require.NotNil(t, got.IngestedAt)
