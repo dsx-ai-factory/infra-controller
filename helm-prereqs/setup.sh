@@ -57,9 +57,13 @@
 #   CERT_MANAGER_NS        cert-manager namespace. Default: cert-manager
 #   PREFLIGHT_CHECK_IMAGE  Image for preflight per-node checks.
 #                          Default: busybox:1.36
-#   NICO_SKIP_DPF          Skip the DPF (DOCA Platform Framework) DPU provisioning
-#                          stack, which installs by DEFAULT. Default: false.
-#                          Same as --skip-dpf. (NICO_INSTALL_DPF=false honored too.)
+#   NICO_INSTALL_DPF       Install DPF for managed-host DPUs. Default: true.
+#   NICO_SKIP_DPF          Set to true to skip DPF, overriding NICO_INSTALL_DPF.
+#                          --skip-dpf and --install-dpf override both variables;
+#                          if both flags are supplied, the last one wins.
+#                          Site controller hardware does not change the default.
+#                          With DPF enabled, omitting the interface or VIP
+#                          below is a preflight error.
 #   NICO_DPF_SRC           Local doca-platform checkout to install the DPF
 #                          operator chart from. Default: unset - the source is
 #                          the pinned helm-prereqs/doca-platform commit: the git
@@ -120,10 +124,11 @@
 #   NICO_DPF_BMC_ROOT_PASSWORD
 #                          Site-wide BMC root password used to seed a
 #                          setup-managed version-0 credential Secret before
-#                          the single Core rollout. Optional when DPF is
-#                          installed; rejected with --skip-core or --skip-dpf.
-#                          When unset, setup reuses its existing Secret or
-#                          leaves the credential backend-managed.
+#                          the single Core rollout. Optional when installing
+#                          DPF and Core; rejected if either is skipped.
+#                          In local_first or backend mode, the credential can
+#                          be set after installation and before provisioning.
+#                          See the DPF section in helm-prereqs/README.md.
 #   NICO_DPF_DPU_AGENT_CHART_VERSION
 #                          Helm chart version for nico-dpu-agent. Defaults to the
 #                          version baked into the carbide-api binary at build time
@@ -241,9 +246,8 @@ AUTO_YES=false
 IGNORE_PREFLIGHT_ERRORS=false
 SKIP_CORE=false
 SKIP_REST=false
-# DPF (DOCA Platform Framework) DPU provisioning installs by DEFAULT. Opt out
-# with --skip-dpf or NICO_SKIP_DPF=true (e.g. sites with no DPUs, or that still
-# use the deprecated iPXE DPU path). NICO_INSTALL_DPF=false is honored too.
+# DPF provisions managed-host DPUs and installs by default. The presence
+# of DPUs on the site controllers does not affect this selection.
 INSTALL_DPF="${NICO_INSTALL_DPF:-true}"
 [[ "${NICO_SKIP_DPF:-false}" == "true" ]] && INSTALL_DPF=false
 # RMS (Rack Manager Service) installs by DEFAULT, mirroring DPF. Opt out with

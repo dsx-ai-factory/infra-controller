@@ -205,7 +205,7 @@ If you are upgrading DPF as part of this release, the DPF version is the pinned 
 DPF is enabled by default, and on DPF sites two more variables are **required** — preflight raises hard errors when they are unset:
 
 ```bash
-export NICO_DPF_DPU_INTERFACE=<DPU high-speed interface, e.g. ens1f0np0>
+export NICO_DPF_DPU_INTERFACE=<controller interface carrying the DPU cluster VIP>
 export NICO_DPF_DPU_CLUSTER_VIP=<VIP for the DPU cluster control plane>
 ```
 
@@ -234,8 +234,12 @@ Before upgrading an agent that serves an active Virtualized-to-Flat peering, ins
 
 ```bash
 cd helm-prereqs/
-source ./preflight.sh
+bash ./preflight.sh
 ```
+
+Use the same [DPF settings](../getting-started/quick-start.md#choose-whether-to-install-dpf)
+for preflight and setup. If you pass `--core-values` or `--metallb-config` to
+`setup.sh`, pass the same options and paths to `preflight.sh`.
 
 Fix all errors before proceeding. On DPF sites, DPUDevice registration that
 uses the shared password requires `bmc-shared-password`. In `local_first` or
