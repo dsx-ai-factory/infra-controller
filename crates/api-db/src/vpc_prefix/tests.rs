@@ -99,6 +99,7 @@ async fn exercise_prefix_queries(
                 prefix: parent_prefix,
             },
             metadata: metadata.clone(),
+            attachment: Default::default(),
         },
         version,
         &mut txn,

@@ -133,6 +133,7 @@ impl From<Args> for VpcPrefixCreationRequest {
                 labels,
                 description: args.description.unwrap_or_default(),
             }),
+            attachment: 0, // Unspecified => L3
         }
     }
 }

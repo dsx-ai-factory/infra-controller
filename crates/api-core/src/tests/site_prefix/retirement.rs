@@ -92,6 +92,7 @@ async fn retired_operator_prefix_does_not_block_split_ranges(pool: sqlx::PgPool)
                     prefix: child.to_string(),
                 }),
                 metadata: Some(rpc_metadata("split prefix child")),
+                attachment: 0, // Unspecified => L3
             }))
             .await;
         match result {

@@ -8,7 +8,7 @@ configuration guides linked below.
 
 | Fabric | Operator-facing primitive | Isolation enforced by |
 |:-------|:--------------------------|:----------------------|
-| Ethernet | VPC + VpcPrefix (+ optional Network Security Group) | FNN routed overlay, ETV Layer 2 overlay, or operator-managed Flat fabric |
+| Ethernet | VPC + VpcPrefix (+ optional Network Security Group) | FNN routed overlay (`attachment=L3` type-5 EVPN by default; optional `attachment=L2` shared VLAN/L2VNI), ETV Layer 2 overlay, or operator-managed Flat fabric |
 | InfiniBand | InfiniBand partition | UFM P_Key partition membership; `IbFabricMonitor` reconciler |
 | NVLink | NVLink logical partition | NMX-C partition lifecycle; `NvlPartitionMonitor` reconciler |
 
@@ -59,15 +59,25 @@ See the **REST API Reference** tab and the
 See [Who configures what, and how](#who-configures-what-and-how) for the role
 and interface model.
 
-On routed FNN interfaces, an instance draws addresses from one of the
-**VpcPrefixes** attached to the VPC. For IPv4, NICo carves a /31 link-net per
-interface from the prefix — one address to the instance, one to the
-DPU's routed port in the VPC's VRF. An instance may participate in several VPCs
-at once by having interfaces drawing from prefixes in different VPCs.
-On the DPU of the managed host backing the instance, each related VPC
-materialises as a Linux VRF; every host interface drawing from a prefix
-in that VPC lives in that VRF. DPUs advertise these host routes as EVPN
-type-5 (IP-prefix) routes.
+On routed FNN interfaces (`attachment=L3`, the default), an instance draws
+addresses from one of the **VpcPrefixes** attached to the VPC. For IPv4, NICo
+carves a /31 link-net per interface from the prefix — one address to the
+instance, one to the DPU's routed port in the VPC's VRF. An instance may
+participate in several VPCs at once by having interfaces drawing from
+prefixes in different VPCs. On the DPU of the managed host backing the
+instance, each related VPC materialises as a Linux VRF; every host interface
+drawing from a prefix in that VPC lives in that VRF. DPUs advertise these
+host routes as EVPN type-5 (IP-prefix) routes.
+
+For FNN VM mix-mode, a VpcPrefix may instead use `attachment=L2`. At prefix
+create, NICo provisions one stretchable Tenant segment (VLAN and L2VNI, with
+SVI) for that prefix. Multiple Instance VFs that select the same L2 prefix
+share that L2 domain; other interfaces on the same Instance can still use L3
+prefixes for DPU↔ToR type-5 EVPN. DHCP on shared L2 uses per-port CircuitIds
+so leases stay distinct. Caller-supplied VLAN/VNI and FNN Subnet REST remain
+out of scope; see
+[VpcPrefix attachment L2|L3](../design/vpc-prefix-attachment-l2/README.md)
+and [#9876](https://github.com/dsx-ai-factory/infra-controller/issues/9876).
 
 ETV separates tenant segments into Layer 2 broadcast domains. The DPU assigns
 the host port to the segment's VLAN and maps the VLAN to its Layer 2 VNI when

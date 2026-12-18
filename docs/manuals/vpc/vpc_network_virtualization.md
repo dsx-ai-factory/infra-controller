@@ -189,7 +189,16 @@ For the per-fabric isolation story across Ethernet, InfiniBand, and NVLink, see
 
 ## Intra-VPC Connectivity
 
-An FNN VPC is a routed L3 overlay. Each IPv4 instance interface has its own `/31` point-to-point link to its DPU: the even address is the DPU gateway and the odd address is the host. A shared VPC prefix is an allocation pool, not a shared L2 subnet. The fabric must provide the underlay and EVPN connectivity described in [Network Prerequisites](../../getting-started/prerequisites/network.md).
+With the default VpcPrefix `attachment=L3`, an FNN VPC is a routed L3 overlay.
+Each IPv4 instance interface has its own `/31` point-to-point link to its DPU:
+the even address is the DPU gateway and the odd address is the host. A shared
+VPC prefix is an allocation pool, not a shared L2 subnet. For VM mix-mode,
+`attachment=L2` instead provisions one stretchable Tenant segment (VLAN and
+L2VNI) so multiple Instance VFs that select the same prefix share an L2 domain;
+see [Network Isolation](../network_isolation.md) and
+[VpcPrefix attachment L2|L3](../../design/vpc-prefix-attachment-l2/README.md).
+The fabric must provide the underlay and EVPN connectivity described in
+[Network Prerequisites](../../getting-started/prerequisites/network.md).
 
 The flow:
 

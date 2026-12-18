@@ -41,6 +41,8 @@ type VpcPrefix struct {
 	Prefix string `json:"prefix"`
 	// Length of the returned prefix. A VPC Prefix reported by a Site may fall outside the bounds for REST create requests.
 	PrefixLength int32 `json:"prefixLength"`
+	// How Instance interfaces that select this prefix attach to the fabric. `L3` (default) creates a per-interface FNN linknet. `L2` provisions one stretchable Tenant segment (VLAN and L2VNI) at prefix create so multiple VFs can share that L2 domain. Immutable after create. `L2` is valid only on FNN VPCs. The Core-owned stretchable segment ID is stored internally and is not returned on this resource.
+	Attachment *VpcPrefixAttachment `json:"attachment,omitempty"`
 	// Status of the VPC Prefix
 	Status VpcPrefixStatus `json:"status"`
 	// Present when query parameter `includeUsageStats=true` and the VPC Prefix has IPv4. This statistic reports IPv4 usage only. IP usage counts two addresses per associated Ethernet interface, while prefix usage counts each distinct `/31` containing an assigned IPv4 address.
@@ -285,6 +287,38 @@ func (o *VpcPrefix) SetPrefixLength(v int32) {
 	o.PrefixLength = v
 }
 
+// GetAttachment returns the Attachment field value if set, zero value otherwise.
+func (o *VpcPrefix) GetAttachment() VpcPrefixAttachment {
+	if o == nil || IsNil(o.Attachment) {
+		var ret VpcPrefixAttachment
+		return ret
+	}
+	return *o.Attachment
+}
+
+// GetAttachmentOk returns a tuple with the Attachment field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+func (o *VpcPrefix) GetAttachmentOk() (*VpcPrefixAttachment, bool) {
+	if o == nil || IsNil(o.Attachment) {
+		return nil, false
+	}
+	return o.Attachment, true
+}
+
+// HasAttachment returns a boolean if a field has been set.
+func (o *VpcPrefix) HasAttachment() bool {
+	if o != nil && !IsNil(o.Attachment) {
+		return true
+	}
+
+	return false
+}
+
+// SetAttachment gets a reference to the given VpcPrefixAttachment and assigns it to the Attachment field.
+func (o *VpcPrefix) SetAttachment(v VpcPrefixAttachment) {
+	o.Attachment = &v
+}
+
 // GetStatus returns the Status field value
 func (o *VpcPrefix) GetStatus() VpcPrefixStatus {
 	if o == nil {
@@ -433,6 +467,9 @@ func (o VpcPrefix) ToMap() (map[string]interface{}, error) {
 	toSerialize["ipBlockId"] = o.IpBlockId.Get()
 	toSerialize["prefix"] = o.Prefix
 	toSerialize["prefixLength"] = o.PrefixLength
+	if !IsNil(o.Attachment) {
+		toSerialize["attachment"] = o.Attachment
+	}
 	toSerialize["status"] = o.Status
 	if !IsNil(o.UsageStats) {
 		toSerialize["usageStats"] = o.UsageStats

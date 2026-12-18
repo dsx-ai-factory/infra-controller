@@ -428,6 +428,7 @@ pub(super) async fn create_tenant_overlay_prefix_with_prefix(
                 description: "desc".to_string(),
                 labels: HashMap::new(),
             },
+            attachment: Default::default(),
         },
         expected_vpc_version,
         &mut txn,

@@ -30,7 +30,8 @@ type VpcPrefixExplicitCreateRequest struct {
 	VpcId     string            `json:"vpcId"`
 	IpBlockId string            `json:"ipBlockId"`
 	// Exact network-aligned IPv4 or IPv6 CIDR to reserve. Accepted IPv6 text is canonicalized before persistence and response. IPv4 accepts `/8` through `/31`. IPv6 accepts `/8` through `/63` when the FNN VPC has `slaacEnabled=true`, or `/8` through `/126` otherwise.
-	Prefix string `json:"prefix"`
+	Prefix     string                      `json:"prefix"`
+	Attachment NullableVpcPrefixAttachment `json:"attachment,omitempty"`
 }
 
 type _VpcPrefixExplicitCreateRequest VpcPrefixExplicitCreateRequest
@@ -184,6 +185,49 @@ func (o *VpcPrefixExplicitCreateRequest) SetPrefix(v string) {
 	o.Prefix = v
 }
 
+// GetAttachment returns the Attachment field value if set, zero value otherwise (both if not set or set to explicit null).
+func (o *VpcPrefixExplicitCreateRequest) GetAttachment() VpcPrefixAttachment {
+	if o == nil || IsNil(o.Attachment.Get()) {
+		var ret VpcPrefixAttachment
+		return ret
+	}
+	return *o.Attachment.Get()
+}
+
+// GetAttachmentOk returns a tuple with the Attachment field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
+func (o *VpcPrefixExplicitCreateRequest) GetAttachmentOk() (*VpcPrefixAttachment, bool) {
+	if o == nil {
+		return nil, false
+	}
+	return o.Attachment.Get(), o.Attachment.IsSet()
+}
+
+// HasAttachment returns a boolean if a field has been set.
+func (o *VpcPrefixExplicitCreateRequest) HasAttachment() bool {
+	if o != nil && o.Attachment.IsSet() {
+		return true
+	}
+
+	return false
+}
+
+// SetAttachment gets a reference to the given NullableVpcPrefixAttachment and assigns it to the Attachment field.
+func (o *VpcPrefixExplicitCreateRequest) SetAttachment(v VpcPrefixAttachment) {
+	o.Attachment.Set(&v)
+}
+
+// SetAttachmentNil sets the value for Attachment to be an explicit nil
+func (o *VpcPrefixExplicitCreateRequest) SetAttachmentNil() {
+	o.Attachment.Set(nil)
+}
+
+// UnsetAttachment ensures that no value is present for Attachment, not even an explicit nil
+func (o *VpcPrefixExplicitCreateRequest) UnsetAttachment() {
+	o.Attachment.Unset()
+}
+
 func (o VpcPrefixExplicitCreateRequest) MarshalJSON() ([]byte, error) {
 	toSerialize, err := o.ToMap()
 	if err != nil {
@@ -201,6 +245,9 @@ func (o VpcPrefixExplicitCreateRequest) ToMap() (map[string]interface{}, error) 
 	toSerialize["vpcId"] = o.VpcId
 	toSerialize["ipBlockId"] = o.IpBlockId
 	toSerialize["prefix"] = o.Prefix
+	if o.Attachment.IsSet() {
+		toSerialize["attachment"] = o.Attachment.Get()
+	}
 	return toSerialize, nil
 }
 

@@ -431,6 +431,7 @@ async fn retain_peering_overlap_prefix(
                 name: "retained source prefix".to_string(),
                 ..Default::default()
             },
+            attachment: Default::default(),
         },
         source_version,
         txn,

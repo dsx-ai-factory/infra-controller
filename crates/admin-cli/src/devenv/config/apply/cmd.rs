@@ -287,6 +287,7 @@ async fn handle_overlay_vpc_prefix_creation(
                     .to_string(),
                 ..Default::default()
             }),
+            attachment: 0, // Unspecified => L3
         };
         let vpc_prefix = api_client.0.create_vpc_prefix(new_prefix).await?;
         let vpc_prefix_name = vpc_prefix

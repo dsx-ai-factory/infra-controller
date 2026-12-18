@@ -17,6 +17,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use carbide_uuid::network::NetworkSegmentId;
 use carbide_uuid::site_prefix::SitePrefixId;
 use carbide_uuid::vpc::{VpcId, VpcPrefixId};
 use chrono::{DateTime, Utc};
@@ -28,6 +29,73 @@ use sqlx::postgres::PgRow;
 use crate::controller_outcome::PersistentStateHandlerOutcome;
 use crate::metadata::Metadata;
 use crate::{DeletedFilter, StateSla};
+
+/// How Instance interfaces that select this VPC prefix attach to the fabric.
+///
+/// `L3` (default) keeps today's per-interface FNN linknet segments.
+/// `L2` provisions one stretchable Tenant segment at prefix create so multiple
+/// VFs can share a VLAN↔L2VNI domain (FNN mix-mode).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum VpcPrefixAttachment {
+    #[default]
+    L3,
+    L2,
+}
+
+impl VpcPrefixAttachment {
+    /// Wire / DB text form (`L3` / `L2`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::L3 => "L3",
+            Self::L2 => "L2",
+        }
+    }
+}
+
+impl std::fmt::Display for VpcPrefixAttachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for VpcPrefixAttachment {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "L3" | "l3" => Ok(Self::L3),
+            "L2" | "l2" => Ok(Self::L2),
+            other => Err(format!(
+                "invalid VPC prefix attachment `{other}`; expected L2 or L3"
+            )),
+        }
+    }
+}
+
+impl sqlx::Type<sqlx::Postgres> for VpcPrefixAttachment {
+    fn type_info() -> sqlx::postgres::PgTypeInfo {
+        <String as sqlx::Type<sqlx::Postgres>>::type_info()
+    }
+}
+
+impl<'r> sqlx::Decode<'r, sqlx::Postgres> for VpcPrefixAttachment {
+    fn decode(
+        value: sqlx::postgres::PgValueRef<'r>,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let s = <String as sqlx::Decode<'r, sqlx::Postgres>>::decode(value)?;
+        s.parse().map_err(Into::into)
+    }
+}
+
+impl sqlx::Encode<'_, sqlx::Postgres> for VpcPrefixAttachment {
+    fn encode_by_ref(
+        &self,
+        buf: &mut sqlx::postgres::PgArgumentBuffer,
+    ) -> Result<sqlx::encode::IsNull, Box<dyn std::error::Error + Send + Sync>> {
+        <&str as sqlx::Encode<sqlx::Postgres>>::encode(self.as_str(), buf)
+    }
+}
 
 const PROVISIONING_SLA: Duration = Duration::from_secs(15 * 60);
 const DELETING_DBDELETE_SLA: Duration = Duration::from_secs(15 * 60);
@@ -86,6 +154,10 @@ pub struct VpcPrefix {
     pub metadata: Metadata,
     pub status: VpcPrefixStatus,
     pub deleted: Option<DateTime<Utc>>,
+    /// Fabric attachment mode; immutable after create.
+    pub attachment: VpcPrefixAttachment,
+    /// Stretchable Tenant segment owned by an `L2` prefix; always `None` for `L3`.
+    pub l2_network_segment_id: Option<NetworkSegmentId>,
 }
 
 impl VpcPrefix {
@@ -151,6 +223,8 @@ impl<'r> sqlx::FromRow<'r, PgRow> for VpcPrefix {
                 available_linknet_segments: 0,
             },
             deleted: row.try_get("deleted")?,
+            attachment: row.try_get("attachment")?,
+            l2_network_segment_id: row.try_get("l2_network_segment_id")?,
         })
     }
 }
@@ -182,6 +256,7 @@ pub struct NewVpcPrefix {
     pub overlap_vpc_id: Option<VpcId>,
     pub config: VpcPrefixConfig,
     pub metadata: Metadata,
+    pub attachment: VpcPrefixAttachment,
 }
 
 pub struct UpdateVpcPrefix {

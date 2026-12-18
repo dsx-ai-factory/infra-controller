@@ -393,6 +393,7 @@ async fn scoped_prefix_constraints_reject_invalid_keys_and_conflicts(pool: PgPoo
                     prefix: prefix.parse().unwrap(),
                 },
                 metadata: model::metadata::Metadata::new_with_default_name(),
+                attachment: Default::default(),
             },
             config_version::ConfigVersion::initial(),
             &mut attempt,

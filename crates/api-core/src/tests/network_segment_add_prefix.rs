@@ -380,6 +380,7 @@ async fn add_prefix_rejections_preserve_segment(pool: sqlx::PgPool) -> eyre::Res
                 name: "scoped-overlap".to_string(),
                 ..Default::default()
             },
+            attachment: Default::default(),
         },
         vpc.version,
         &mut txn,
@@ -405,6 +406,7 @@ async fn add_prefix_rejections_preserve_segment(pool: sqlx::PgPool) -> eyre::Res
                 name: "global-overlap".to_string(),
                 ..Default::default()
             },
+            attachment: Default::default(),
         },
         vpc.version,
         &mut txn,

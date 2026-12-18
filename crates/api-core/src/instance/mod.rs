@@ -831,6 +831,22 @@ async fn allocate_prefix_candidate_once(
         )));
     }
 
+    // L2 prefixes own one stretchable segment created at prefix create; reuse it
+    // instead of carving per-interface linknets.
+    if vpc_prefix.attachment == model::vpc_prefix::VpcPrefixAttachment::L2 {
+        let Some(l2_segment_id) = vpc_prefix.l2_network_segment_id else {
+            return Err(CarbideError::FailedPrecondition(format!(
+                "L2 VPC prefix `{vpc_prefix_id}` is missing its stretchable network segment"
+            )));
+        };
+        let network_segment_id = match operation {
+            PrefixAllocationOperation::Create => Some(l2_segment_id),
+            // Dual-stack secondary AF already shares the L2 segment from create.
+            PrefixAllocationOperation::Attach(_) => None,
+        };
+        return Ok(CandidateAllocationOutcome::Allocated { network_segment_id });
+    }
+
     // Use a caller-pinned linknet when present; otherwise select the next free one.
     let allocator = PrefixAllocator::new(
         vpc_prefix.id,

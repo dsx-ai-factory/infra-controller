@@ -28,8 +28,9 @@ func NewManageVpcPrefix(coreGrpcAtomicClient *cClient.CoreGrpcAtomicClient) Mana
 	}
 }
 
-// Function to create VpcPrefix with NICo
-func (mvp *ManageVpcPrefix) CreateVpcPrefixOnSite(ctx context.Context, request *corev1.VpcPrefixCreationRequest) error {
+// Function to create VpcPrefix with NICo. Returns the Core-created prefix so
+// cloud can persist L2 attachment fields (e.g. l2_network_segment_id).
+func (mvp *ManageVpcPrefix) CreateVpcPrefixOnSite(ctx context.Context, request *corev1.VpcPrefixCreationRequest) (*corev1.VpcPrefix, error) {
 	logger := log.With().Str("Activity", "CreateVpcPrefixOnSite").Logger()
 
 	logger.Info().Msg("Starting activity")
@@ -46,26 +47,26 @@ func (mvp *ManageVpcPrefix) CreateVpcPrefixOnSite(ctx context.Context, request *
 	}
 
 	if err != nil {
-		return temporal.NewNonRetryableApplicationError(err.Error(), swe.ErrTypeInvalidRequest, err)
+		return nil, temporal.NewNonRetryableApplicationError(err.Error(), swe.ErrTypeInvalidRequest, err)
 	}
 
 	// Call Core gRPC API endpoint
 	grpcClient := mvp.coreGrpcAtomicClient.GetClient()
 	if grpcClient == nil {
-		return cClient.ErrCoreGrpcClientNotConnected
+		return nil, cClient.ErrCoreGrpcClientNotConnected
 	}
 	grpcServiceClient := grpcClient.GrpcServiceClient()
 
 	start := time.Now()
-	_, err = grpcServiceClient.CreateVpcPrefix(ctx, request)
+	created, err := grpcServiceClient.CreateVpcPrefix(ctx, request)
 	duration := time.Since(start)
 	if err != nil {
 		logger.Warn().Err(err).Dur("grpc_duration", duration).Msg("Failed to create VPC Prefix using Core gRPC API")
-		return swe.WrapErr(err)
+		return nil, swe.WrapErr(err)
 	}
 	logger.Info().Dur("grpc_duration", duration).Msg("Completed activity")
 
-	return nil
+	return created, nil
 }
 
 // Function to update VpcPrefix with NICo

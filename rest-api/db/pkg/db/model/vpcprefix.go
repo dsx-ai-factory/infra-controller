@@ -72,26 +72,28 @@ var (
 type VpcPrefix struct {
 	bun.BaseModel `bun:"table:vpc_prefix,alias:vp"`
 
-	ID              uuid.UUID  `bun:"type:uuid,pk"`
-	Name            string     `bun:"name,notnull"`
-	Org             string     `bun:"org,notnull"`
-	SiteID          uuid.UUID  `bun:"site_id,type:uuid,notnull"`
-	Site            *Site      `bun:"rel:belongs-to,join:site_id=id"`
-	VpcID           uuid.UUID  `bun:"vpc_id,type:uuid,notnull"`
-	Vpc             *Vpc       `bun:"rel:belongs-to,join:vpc_id=id"`
-	TenantID        uuid.UUID  `bun:"tenant_id,type:uuid"`
-	Tenant          *Tenant    `bun:"rel:belongs-to,join:tenant_id=id"`
-	IPBlockID       *uuid.UUID `bun:"ip_block_id,type:uuid"`
-	IPBlock         *IPBlock   `bun:"rel:belongs-to,join:ip_block_id=id"`
-	Labels          Labels     `bun:"labels,type:jsonb,notnull,default:'{}'"`
-	Prefix          string     `bun:"prefix,notnull"`
-	PrefixLength    int        `bun:"prefix_length,notnull"`
-	Status          string     `bun:"status,notnull"`
-	IsMissingOnSite bool       `bun:"is_missing_on_site,notnull"`
-	Created         time.Time  `bun:"created,nullzero,notnull,default:current_timestamp"`
-	Updated         time.Time  `bun:"updated,nullzero,notnull,default:current_timestamp"`
-	Deleted         *time.Time `bun:"deleted,soft_delete"`
-	CreatedBy       uuid.UUID  `bun:"type:uuid,notnull"`
+	ID                 uuid.UUID  `bun:"type:uuid,pk"`
+	Name               string     `bun:"name,notnull"`
+	Org                string     `bun:"org,notnull"`
+	SiteID             uuid.UUID  `bun:"site_id,type:uuid,notnull"`
+	Site               *Site      `bun:"rel:belongs-to,join:site_id=id"`
+	VpcID              uuid.UUID  `bun:"vpc_id,type:uuid,notnull"`
+	Vpc                *Vpc       `bun:"rel:belongs-to,join:vpc_id=id"`
+	TenantID           uuid.UUID  `bun:"tenant_id,type:uuid"`
+	Tenant             *Tenant    `bun:"rel:belongs-to,join:tenant_id=id"`
+	IPBlockID          *uuid.UUID `bun:"ip_block_id,type:uuid"`
+	IPBlock            *IPBlock   `bun:"rel:belongs-to,join:ip_block_id=id"`
+	Labels             Labels     `bun:"labels,type:jsonb,notnull,default:'{}'"`
+	Prefix             string     `bun:"prefix,notnull"`
+	PrefixLength       int        `bun:"prefix_length,notnull"`
+	Attachment         string     `bun:"attachment,notnull"`
+	L2NetworkSegmentID *uuid.UUID `bun:"l2_network_segment_id,type:uuid"`
+	Status             string     `bun:"status,notnull"`
+	IsMissingOnSite    bool       `bun:"is_missing_on_site,notnull"`
+	Created            time.Time  `bun:"created,nullzero,notnull,default:current_timestamp"`
+	Updated            time.Time  `bun:"updated,nullzero,notnull,default:current_timestamp"`
+	Deleted            *time.Time `bun:"deleted,soft_delete"`
+	CreatedBy          uuid.UUID  `bun:"type:uuid,notnull"`
 }
 
 // ToProto converts this VpcPrefix into its workflow proto representation.
@@ -116,6 +118,15 @@ func (vp *VpcPrefix) ToProto(vpc *Vpc) *corev1.VpcPrefix {
 	}
 	if vpc != nil {
 		proto.VpcId = &corev1.VpcId{Value: vpc.GetSiteID().String()}
+	}
+	switch vp.Attachment {
+	case "L2":
+		proto.Attachment = corev1.VpcPrefixAttachment_VPC_PREFIX_ATTACHMENT_L2
+	default:
+		proto.Attachment = corev1.VpcPrefixAttachment_VPC_PREFIX_ATTACHMENT_L3
+	}
+	if vp.L2NetworkSegmentID != nil {
+		proto.L2NetworkSegmentId = &corev1.NetworkSegmentId{Value: vp.L2NetworkSegmentID.String()}
 	}
 	return proto
 }
@@ -190,6 +201,19 @@ func (vp *VpcPrefix) FromProto(proto *corev1.VpcPrefix) {
 	} else {
 		vp.VpcID = uuid.Nil
 	}
+	switch proto.GetAttachment() {
+	case corev1.VpcPrefixAttachment_VPC_PREFIX_ATTACHMENT_L2:
+		vp.Attachment = "L2"
+	default:
+		vp.Attachment = "L3"
+	}
+	if proto.L2NetworkSegmentId != nil && proto.L2NetworkSegmentId.Value != "" {
+		if id, err := uuid.Parse(proto.L2NetworkSegmentId.Value); err == nil {
+			vp.L2NetworkSegmentID = &id
+		}
+	} else {
+		vp.L2NetworkSegmentID = nil
+	}
 }
 
 // ToDeletionRequestProto builds the workflow request that asks a Site to
@@ -202,33 +226,37 @@ func (vp *VpcPrefix) ToDeletionRequestProto() *corev1.VpcPrefixDeletionRequest {
 
 // VpcPrefixCreateInput input parameters for Create method
 type VpcPrefixCreateInput struct {
-	VpcPrefixID  *uuid.UUID
-	Name         string
-	TenantOrg    string
-	SiteID       uuid.UUID
-	VpcID        uuid.UUID
-	TenantID     uuid.UUID
-	IpBlockID    *uuid.UUID
-	Labels       map[string]string
-	Prefix       string
-	PrefixLength int
-	Status       string
-	CreatedBy    uuid.UUID
+	VpcPrefixID        *uuid.UUID
+	Name               string
+	TenantOrg          string
+	SiteID             uuid.UUID
+	VpcID              uuid.UUID
+	TenantID           uuid.UUID
+	IpBlockID          *uuid.UUID
+	Labels             map[string]string
+	Prefix             string
+	PrefixLength       int
+	Attachment         string
+	L2NetworkSegmentID *uuid.UUID
+	Status             string
+	CreatedBy          uuid.UUID
 }
 
 // VpcPrefixUpdateInput input parameters for Update method
 type VpcPrefixUpdateInput struct {
-	VpcPrefixID     uuid.UUID
-	Name            *string
-	TenantOrg       *string
-	VpcID           *uuid.UUID
-	TenantID        *uuid.UUID
-	IpBlockID       *uuid.UUID
-	Labels          map[string]string
-	Prefix          *string
-	PrefixLength    *int
-	Status          *string
-	IsMissingOnSite *bool
+	VpcPrefixID        uuid.UUID
+	Name               *string
+	TenantOrg          *string
+	VpcID              *uuid.UUID
+	TenantID           *uuid.UUID
+	IpBlockID          *uuid.UUID
+	Labels             map[string]string
+	Prefix             *string
+	PrefixLength       *int
+	Attachment         *string
+	L2NetworkSegmentID *uuid.UUID
+	Status             *string
+	IsMissingOnSite    *bool
 }
 
 // VpcPrefixClearInput input parameters for Clear method
@@ -322,20 +350,26 @@ func (vpsd VpcPrefixSQLDAO) Create(ctx context.Context, tx *db.Tx, input VpcPref
 		labels = Labels{}
 	}
 
+	attachment := input.Attachment
+	if attachment == "" {
+		attachment = "L3"
+	}
 	vpp := &VpcPrefix{
-		ID:              *id,
-		Name:            input.Name,
-		Org:             input.TenantOrg,
-		SiteID:          input.SiteID,
-		VpcID:           input.VpcID,
-		TenantID:        input.TenantID,
-		IPBlockID:       input.IpBlockID,
-		Labels:          labels,
-		Prefix:          input.Prefix,
-		PrefixLength:    input.PrefixLength,
-		IsMissingOnSite: false,
-		Status:          input.Status,
-		CreatedBy:       input.CreatedBy,
+		ID:                 *id,
+		Name:               input.Name,
+		Org:                input.TenantOrg,
+		SiteID:             input.SiteID,
+		VpcID:              input.VpcID,
+		TenantID:           input.TenantID,
+		IPBlockID:          input.IpBlockID,
+		Labels:             labels,
+		Prefix:             input.Prefix,
+		PrefixLength:       input.PrefixLength,
+		Attachment:         attachment,
+		L2NetworkSegmentID: input.L2NetworkSegmentID,
+		IsMissingOnSite:    false,
+		Status:             input.Status,
+		CreatedBy:          input.CreatedBy,
 	}
 
 	_, err := db.GetIDB(tx, vpsd.dbSession).NewInsert().Model(vpp).Exec(ctx)
@@ -517,6 +551,16 @@ func (vpsd VpcPrefixSQLDAO) Update(ctx context.Context, tx *db.Tx, input VpcPref
 	if input.IsMissingOnSite != nil {
 		vp.IsMissingOnSite = *input.IsMissingOnSite
 		updatedFields = append(updatedFields, "is_missing_on_site")
+	}
+	if input.Attachment != nil {
+		vp.Attachment = *input.Attachment
+		updatedFields = append(updatedFields, "attachment")
+		cotel.SetAttribute(vpDAOSpan, attribute.String("attachment", *input.Attachment))
+	}
+	if input.L2NetworkSegmentID != nil {
+		vp.L2NetworkSegmentID = input.L2NetworkSegmentID
+		updatedFields = append(updatedFields, "l2_network_segment_id")
+		cotel.SetAttribute(vpDAOSpan, attribute.String("l2_network_segment_id", input.L2NetworkSegmentID.String()))
 	}
 
 	if len(updatedFields) > 0 {

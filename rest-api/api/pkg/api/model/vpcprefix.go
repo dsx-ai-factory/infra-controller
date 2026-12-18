@@ -20,7 +20,14 @@ import (
 )
 
 const (
-	validationErrorIPBlockIDRequired = "IPBlockID is required in request"
+	// VpcPrefixAttachmentL3 is the default per-interface FNN linknet attachment.
+	VpcPrefixAttachmentL3 = "L3"
+	// VpcPrefixAttachmentL2 is shared stretchable VLAN/L2VNI attachment.
+	VpcPrefixAttachmentL2 = "L2"
+
+	validationErrorIPBlockIDRequired    = "IPBlockID is required in request"
+	validationErrorVpcPrefixAttachment  = "attachment must be L2 or L3"
+	validationErrorVpcPrefixL2PrefixLen = "attachment=L2 rejects IPv4 prefix lengths of 31 or greater and IPv6 prefix lengths of 127 or greater"
 )
 
 // APIVpcPrefixCreateRequest is the data structure to capture user request to create a new VpcPrefix
@@ -37,6 +44,8 @@ type APIVpcPrefixCreateRequest struct {
 	Prefix *string `json:"prefix"`
 	// PrefixLength is the length of the prefix
 	PrefixLength *int `json:"prefixLength"`
+	// Attachment is L3 (default) or L2; omit means L3.
+	Attachment *string `json:"attachment"`
 }
 
 // GetPrefixLength returns the requested prefix length from either allocation
@@ -59,7 +68,8 @@ func (vpcr *APIVpcPrefixCreateRequest) GetPrefixLength() (int, error) {
 // ValidatePrefixLength checks the effective prefix length against the maximum
 // resolved from the IP Block family and VPC address mode. Callers run Validate
 // first because those values are not part of the request body.
-func (vpcr *APIVpcPrefixCreateRequest) ValidatePrefixLength(maxPrefixLength int) error {
+// isIPv4 is the resolved IP Block address family (true for IPv4, false for IPv6).
+func (vpcr *APIVpcPrefixCreateRequest) ValidatePrefixLength(maxPrefixLength int, isIPv4 bool) error {
 	prefixLength, err := vpcr.GetPrefixLength()
 	if err != nil {
 		return validation.Errors{
@@ -75,6 +85,18 @@ func (vpcr *APIVpcPrefixCreateRequest) ValidatePrefixLength(maxPrefixLength int)
 		}
 		return validation.Errors{
 			field: errors.New(message),
+		}
+	}
+
+	if vpcr.ResolvedAttachment() == VpcPrefixAttachmentL2 {
+		if (isIPv4 && prefixLength >= 31) || (!isIPv4 && prefixLength >= 127) {
+			field := "prefixLength"
+			if vpcr.Prefix != nil {
+				field = "prefix"
+			}
+			return validation.Errors{
+				field: errors.New(validationErrorVpcPrefixL2PrefixLen),
+			}
 		}
 	}
 
@@ -154,7 +176,74 @@ func (vpcr *APIVpcPrefixCreateRequest) Validate() error {
 		return err
 	}
 
-	return vpcr.validatePrefix()
+	attachment := vpcr.ResolvedAttachment()
+	if attachment != VpcPrefixAttachmentL3 && attachment != VpcPrefixAttachmentL2 {
+		return validation.Errors{
+			"attachment": errors.New(validationErrorVpcPrefixAttachment),
+		}
+	}
+
+	err = vpcr.validatePrefix()
+	if err != nil {
+		return err
+	}
+
+	if attachment == VpcPrefixAttachmentL2 {
+		if err := vpcr.validateL2PrefixLength(); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// validateL2PrefixLength rejects link-sized L2 allocations. When only
+// prefixLength is supplied, family is unknown until the IP Block is resolved,
+// so only lengths that are invalid for every family (>= 127) are rejected
+// here; IPv4 /31 is rejected when an explicit IPv4 prefix is present or later
+// in ValidatePrefixLength once the block family is known.
+func (vpcr *APIVpcPrefixCreateRequest) validateL2PrefixLength() error {
+	if vpcr.Prefix != nil {
+		prefix, err := netip.ParsePrefix(*vpcr.Prefix)
+		if err != nil {
+			return validation.Errors{
+				"prefix": fmt.Errorf("prefix %q must be a valid CIDR", *vpcr.Prefix),
+			}
+		}
+		bits := prefix.Bits()
+		if prefix.Addr().Is4() && bits >= 31 {
+			return validation.Errors{
+				"prefix": errors.New(validationErrorVpcPrefixL2PrefixLen),
+			}
+		}
+		if prefix.Addr().Is6() && bits >= 127 {
+			return validation.Errors{
+				"prefix": errors.New(validationErrorVpcPrefixL2PrefixLen),
+			}
+		}
+		return nil
+	}
+
+	prefixLength, err := vpcr.GetPrefixLength()
+	if err != nil {
+		return validation.Errors{
+			validationCommonErrorField: err,
+		}
+	}
+	if prefixLength >= 127 {
+		return validation.Errors{
+			"prefixLength": errors.New(validationErrorVpcPrefixL2PrefixLen),
+		}
+	}
+	return nil
+}
+
+// ResolvedAttachment returns the effective attachment mode (default L3).
+func (vpcr *APIVpcPrefixCreateRequest) ResolvedAttachment() string {
+	if vpcr.Attachment == nil || *vpcr.Attachment == "" {
+		return VpcPrefixAttachmentL3
+	}
+	return *vpcr.Attachment
 }
 
 // ToProto builds the workflow request that asks a Site to create a new
@@ -173,12 +262,19 @@ func (vpcr *APIVpcPrefixCreateRequest) Validate() error {
 // parent VPC.
 func (vpcr *APIVpcPrefixCreateRequest) ToProto(vp *cdbm.VpcPrefix, vpc *cdbm.Vpc) *corev1.VpcPrefixCreationRequest {
 	vpProto := vp.ToProto(vpc)
-	return &corev1.VpcPrefixCreationRequest{
+	req := &corev1.VpcPrefixCreationRequest{
 		Id:       vpProto.Id,
 		VpcId:    vpProto.VpcId,
 		Config:   vpProto.Config,
 		Metadata: vpProto.Metadata,
 	}
+	switch vp.Attachment {
+	case VpcPrefixAttachmentL2:
+		req.Attachment = corev1.VpcPrefixAttachment_VPC_PREFIX_ATTACHMENT_L2
+	default:
+		req.Attachment = corev1.VpcPrefixAttachment_VPC_PREFIX_ATTACHMENT_L3
+	}
+	return req
 }
 
 // APIVpcPrefixUpdateRequest is the data structure to capture user request to update a VpcPrefix
@@ -261,6 +357,8 @@ type APIVpcPrefix struct {
 	Prefix *string `json:"prefix"`
 	// PrefixLength is the length of the network prefix
 	PrefixLength int `json:"prefixLength"`
+	// Attachment is L3 or L2 (always present).
+	Attachment string `json:"attachment"`
 	// Status is the status of the VpcPrefix
 	Status string `json:"status"`
 	// StatusHistory is the history of statuses for the VpcPrefix
@@ -275,6 +373,10 @@ type APIVpcPrefix struct {
 
 // NewAPIVpcPrefix accepts a DB layer objects and returns an API layer object
 func NewAPIVpcPrefix(dbvp *cdbm.VpcPrefix, dbsds []cdbm.StatusDetail, dbpu *ipam.Usage) *APIVpcPrefix {
+	attachment := dbvp.Attachment
+	if attachment == "" {
+		attachment = VpcPrefixAttachmentL3
+	}
 	apiVpcPrefix := APIVpcPrefix{
 		ID:           dbvp.ID.String(),
 		Name:         dbvp.Name,
@@ -284,6 +386,7 @@ func NewAPIVpcPrefix(dbvp *cdbm.VpcPrefix, dbsds []cdbm.StatusDetail, dbpu *ipam
 		IPBlockID:    util.GetUUIDPtrToStrPtr(dbvp.IPBlockID),
 		Prefix:       &dbvp.Prefix,
 		PrefixLength: dbvp.PrefixLength,
+		Attachment:   attachment,
 		Status:       dbvp.Status,
 		Created:      dbvp.Created,
 		Updated:      dbvp.Updated,

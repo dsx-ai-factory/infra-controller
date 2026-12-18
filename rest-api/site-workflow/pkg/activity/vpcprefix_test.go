@@ -190,11 +190,13 @@ func TestManageVpcPrefix_CreateVpcPrefixOnSite(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			mm := NewManageVpcPrefix(tt.fields.coreGrpcAtomicClient)
-			err := mm.CreateVpcPrefixOnSite(tt.args.ctx, tt.args.request)
+			created, err := mm.CreateVpcPrefixOnSite(tt.args.ctx, tt.args.request)
 			if tt.wantErr {
 				assert.Error(t, err)
+				assert.Nil(t, created)
 			} else {
 				assert.NoError(t, err)
+				assert.NotNil(t, created)
 			}
 		})
 	}

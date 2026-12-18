@@ -98,6 +98,7 @@ async fn retain_prefix(
                 name: "retained startup prefix".to_string(),
                 ..Default::default()
             },
+            attachment: Default::default(),
         },
         vpc.version.parse().unwrap(),
         txn,

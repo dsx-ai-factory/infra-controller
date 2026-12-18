@@ -26,10 +26,11 @@ var _ MappedNullable = &VpcPrefixAutomaticCreateRequest{}
 type VpcPrefixAutomaticCreateRequest struct {
 	Name string `json:"name"`
 	// Label keys must not be empty or whitespace-only. Keys and values may contain at most 255 characters and must not contain the Unicode NUL character (U+0000). Empty values are allowed.
-	Labels       map[string]string `json:"labels,omitempty"`
-	VpcId        string            `json:"vpcId"`
-	IpBlockId    string            `json:"ipBlockId"`
-	PrefixLength int32             `json:"prefixLength"`
+	Labels       map[string]string           `json:"labels,omitempty"`
+	VpcId        string                      `json:"vpcId"`
+	IpBlockId    string                      `json:"ipBlockId"`
+	PrefixLength int32                       `json:"prefixLength"`
+	Attachment   NullableVpcPrefixAttachment `json:"attachment,omitempty"`
 }
 
 type _VpcPrefixAutomaticCreateRequest VpcPrefixAutomaticCreateRequest
@@ -183,6 +184,49 @@ func (o *VpcPrefixAutomaticCreateRequest) SetPrefixLength(v int32) {
 	o.PrefixLength = v
 }
 
+// GetAttachment returns the Attachment field value if set, zero value otherwise (both if not set or set to explicit null).
+func (o *VpcPrefixAutomaticCreateRequest) GetAttachment() VpcPrefixAttachment {
+	if o == nil || IsNil(o.Attachment.Get()) {
+		var ret VpcPrefixAttachment
+		return ret
+	}
+	return *o.Attachment.Get()
+}
+
+// GetAttachmentOk returns a tuple with the Attachment field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
+func (o *VpcPrefixAutomaticCreateRequest) GetAttachmentOk() (*VpcPrefixAttachment, bool) {
+	if o == nil {
+		return nil, false
+	}
+	return o.Attachment.Get(), o.Attachment.IsSet()
+}
+
+// HasAttachment returns a boolean if a field has been set.
+func (o *VpcPrefixAutomaticCreateRequest) HasAttachment() bool {
+	if o != nil && o.Attachment.IsSet() {
+		return true
+	}
+
+	return false
+}
+
+// SetAttachment gets a reference to the given NullableVpcPrefixAttachment and assigns it to the Attachment field.
+func (o *VpcPrefixAutomaticCreateRequest) SetAttachment(v VpcPrefixAttachment) {
+	o.Attachment.Set(&v)
+}
+
+// SetAttachmentNil sets the value for Attachment to be an explicit nil
+func (o *VpcPrefixAutomaticCreateRequest) SetAttachmentNil() {
+	o.Attachment.Set(nil)
+}
+
+// UnsetAttachment ensures that no value is present for Attachment, not even an explicit nil
+func (o *VpcPrefixAutomaticCreateRequest) UnsetAttachment() {
+	o.Attachment.Unset()
+}
+
 func (o VpcPrefixAutomaticCreateRequest) MarshalJSON() ([]byte, error) {
 	toSerialize, err := o.ToMap()
 	if err != nil {
@@ -200,6 +244,9 @@ func (o VpcPrefixAutomaticCreateRequest) ToMap() (map[string]interface{}, error)
 	toSerialize["vpcId"] = o.VpcId
 	toSerialize["ipBlockId"] = o.IpBlockId
 	toSerialize["prefixLength"] = o.PrefixLength
+	if o.Attachment.IsSet() {
+		toSerialize["attachment"] = o.Attachment.Get()
+	}
 	return toSerialize, nil
 }
 
