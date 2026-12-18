@@ -753,6 +753,8 @@ After the upgrade:
 
 ### Upgrading from Kea 2.2 to Kea 3.0 LTS
 
+This migration applies to builds that include [PR #8775](https://github.com/dsx-ai-factory/infra-controller/pull/8775). NICo v2.5.0 uses Kea 2.2 and does not require this migration.
+
 Sites using the chart-generated IPv4 catch-all with existing subnet ID `1` can upgrade directly, without a preparation release or Core database change. Check the lease storage and advertised server identifier, deploy the matching chart configuration and image, then verify a client through its relay. Stock lease storage is pod-local. Plan how active leases will survive before replacing the pod. Follow the [direct upgrade checklist](../provisioning/kea-lts-upgrade.md#direct-upgrade) for the rollout and any site-specific steps. [Issue #8084](https://github.com/dsx-ai-factory/infra-controller/issues/8084) tracks the migration.
 
 ### 2.4 → 2.5: Keycloak service account orgs are required
