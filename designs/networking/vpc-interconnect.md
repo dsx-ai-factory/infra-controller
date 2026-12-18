@@ -288,7 +288,7 @@ route-import:
 
 Unlike `vpc_peer_vnis`, the list needs no authoritative marker. An older Core never sends it, so a rolling upgrade adds no import until Core and agent both know the field.
 
-An older agent ignores the field yet still reports the network config version it applied, so the version alone cannot show that the import was rendered. The agent therefore reports which edge VNIs it rendered, as a complete replacement of its previous report, and names the network config version they came from, as `service_vpc_network_observation` does. The report's outer `network_config_version` isn't enough, because the agent keeps its last applied report when it skips an apply, so the two can describe different configs:
+An older agent ignores the field yet still reports the network config version it applied, so the version alone cannot show that the import was rendered. The agent therefore reports the edge VNIs in the configuration HBN last accepted, as a complete replacement of its previous report, and names the network config version they came from, as `service_vpc_network_observation` does. A VNI leaves the report only after HBN accepts a configuration without it. A configuration the agent rendered and HBN refused changes nothing in the report, and on a host that is ingested again the first report still lists the imports of its saved configuration. The report's outer `network_config_version` isn't enough, because the agent keeps its last applied report when it skips an apply, so the two can describe different configs:
 
 ```protobuf
 message DpuNetworkStatus {
@@ -299,7 +299,7 @@ message DpuNetworkStatus {
 
 message EdgeImportObservation {
   repeated uint32 imported_vnis = 1;            // edge VNIs in the VRFs HBN accepted
-  optional string network_config_version = 2;   // the config they were rendered from
+  optional string network_config_version = 2;   // the config HBN accepted them from
 }
 ```
 
