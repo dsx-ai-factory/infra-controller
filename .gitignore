@@ -103,3 +103,6 @@ contrib/terraform/internal/provider/resources_registry.go
 
 # Python test coverage database (coverage.py default output)
 .coverage
+
+# Generated public Vault CA values for the local Tilt cluster.
+/dev/deployment/tilt/.local/
