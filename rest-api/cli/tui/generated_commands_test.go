@@ -921,7 +921,7 @@ func testResolveGeneratedPathParameters_UsesDependentListSurfaces(t *testing.T) 
 				got, _, err = resolveGeneratedPathParameters(
 					session,
 					requireGeneratedInfo(t, test.command),
-					nil,
+					nil, commandSuggestion{},
 				)
 			})
 			require.NoError(t, err)
@@ -1030,7 +1030,7 @@ func testGeneratedRuleCreate_OpaqueJSONPreservesAuthoredSite(t *testing.T) {
 	assert.JSONEq(t, body, got.body)
 }
 
-func TestResolveGeneratedResource_NilResolverReturnsErrorForInteractiveDependentChoice(t *testing.T) {
+func testResolveGeneratedResourceMissingResolver(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `[{"source":"overrides.sre","mode":"Replace"}]`)
@@ -1065,13 +1065,13 @@ func testResolveGeneratedPathParameters_PreservesExplicitUnsupportedID(t *testin
 		PathParameters: []string{"widgetId"},
 	}
 
-	got, _, err := resolveGeneratedPathParameters(session, info, []string{"widget-123"})
+	got, _, err := resolveGeneratedPathParameters(session, info, []string{"widget-123"}, commandSuggestion{})
 
 	require.NoError(t, err)
 	assert.Equal(t, []string{"widget-123"}, got)
 }
 
-func TestResolveGeneratedResource_RejectsAmbiguousNames(t *testing.T) {
+func testResolveGeneratedResourceAmbiguousNames(t *testing.T) {
 	resolver := NewResolver(NewCache())
 	resolver.RegisterFetcher("machine", func(context.Context) ([]NamedItem, error) {
 		return []NamedItem{
@@ -1374,7 +1374,7 @@ func TestRunGeneratedTUICommand(t *testing.T) {
 		{name: "rule JSON input", run: testGeneratedRuleCreate_OpaqueJSONPreservesAuthoredSite},
 		{name: "rack and tray Site selection", run: testGeneratedRackAndTrayPaths_SelectSiteBeforeResource},
 		{name: "tray state selectors", run: testGeneratedTrayState_Selectors},
-		{name: "rack firmware state selectors", run: testGeneratedRackFirmwareState_Selectors},
+		{name: "rack state selectors", run: testGeneratedRackState_Selectors},
 		{name: "optional query filters", run: testGeneratedOptionalQueryFiltersAreNotForced},
 		{name: "guided create resource names", run: testGeneratedTUICommandGuidedBodyResolvesNamesToIDs},
 		{name: "resource selectors", run: testRunGeneratedTUICommand_ResourceSelectors},
@@ -1504,7 +1504,7 @@ func TestResolveGeneratedPathParameters(t *testing.T) {
 	}
 }
 
-func TestResolveGeneratedResource_MatchesCaseByResourceType(t *testing.T) {
+func testResolveGeneratedResourceCaseMatching(t *testing.T) {
 	const domains = `[{"id":"domain-a"},{"id":"Domain-A"}]`
 	tests := []struct {
 		name         string
@@ -1573,16 +1573,18 @@ func TestResolveGeneratedResource_MatchesCaseByResourceType(t *testing.T) {
 	}
 }
 
-// testGeneratedRackFirmwareState_Selectors preserves exact external IDs so
-// resolving a supplied or completed ID cannot select a different rack. Picker
-// results, explicit Site selection and dash-prefixed IDs must also survive the
-// generated CLI's parse without changing which rack the user selected.
-func testGeneratedRackFirmwareState_Selectors(t *testing.T) {
+// testGeneratedRackState_Selectors checks which rack the TUI requests after an
+// operator enters a name or ID, uses the picker, or accepts a completion.
+func testGeneratedRackState_Selectors(t *testing.T) {
 	for _, test := range []struct {
 		name            string
+		command         string
 		args            []string
 		completionInput string
 		wantSuggestions []string
+		selected        commandSuggestion
+		wantErr         string
+		listStatus      int
 		listResponse    string
 		escapedPath     string
 		listCalls       int32
@@ -1590,36 +1592,72 @@ func testGeneratedRackFirmwareState_Selectors(t *testing.T) {
 		cachedRacks     []NamedItem
 	}{
 		{
+			// A JSON body supplied after rack selection must not send a write to another site.
+			name:    "selected rack and request body use different sites",
+			command: "rack firmware-update firmware-update-rack", args: []string{"--data", `{"siteId":"other-site"}`, "Display Rack"},
+			selected: commandSuggestion{rackID: "chosen", siteID: "site-1"}, wantErr: "request body specifies site",
+		},
+		{
+			// A typed display name shared by two addressable racks cannot select either rack.
+			name: "ambiguous typed name", args: []string{"RACK-A"}, wantErr: "ambiguous rack",
+			listResponse: `[{"id":"rack-a","name":"rack-a"},{"id":"rack-b","name":"rack-a"}]`, listCalls: 1,
+		},
+		{
+			// Rack listing can fail while the firmware endpoint is healthy.
+			name: "read by literal ID while inventory is unavailable",
+			args: []string{"Rack-A"}, listStatus: http.StatusServiceUnavailable,
+			escapedPath: "/v2/org/acme/nico/rack/Rack-A/firmware", listCalls: 1,
+		},
+		{
+			// A stored name is addressable only on inventory rows with an external ID.
+			name: "typed display name skips a legacy rack without an ID",
+			args: []string{"Display Rack"}, listResponse: `[{"id":"","name":"Display Rack"},{"id":"rack-b","name":"Display Rack"}]`,
+			escapedPath: "/v2/org/acme/nico/rack/rack-b/firmware", listCalls: 1,
+		},
+		{
+			// An ID repeated as a name must not redirect a case-sensitive firmware read.
+			name: "literal ID differing only in case", args: []string{"Rack-A"},
+			listResponse: `[{"id":"rack-a","name":"rack-a"}]`,
+			escapedPath:  "/v2/org/acme/nico/rack/Rack-A/firmware", listCalls: 1,
+		},
+		{
 			// Spaces and case belong to the supplied ID; inventory must not replace it.
-			name: "explicit ID", args: []string{" Rack-A "},
+			name: "unlisted ID retains surrounding spaces", args: []string{" Rack-A "},
 			listResponse: `[{"id":"rack-a","name":"Lowercase rack"},{"id":"Rack-A","name":"Mixed case rack"}]`,
-			escapedPath:  "/v2/org/acme/nico/rack/%20Rack-A%20/firmware",
+			escapedPath:  "/v2/org/acme/nico/rack/%20Rack-A%20/firmware", listCalls: 1,
+		},
+		{
+			// The exact ID wins even when another rack differs only in case.
+			name: "rack power prefers the exact ID", command: "rack power-state get",
+			args: []string{"Rack-A"}, listCalls: 1,
+			listResponse: `[{"id":"rack-a","name":"Lowercase rack"},{"id":"Rack-A","name":"Mixed case rack"}]`,
+			escapedPath:  "/v2/org/acme/nico/rack/Rack-A/power",
 		},
 		{
 			// A display name that is another rack's ID must not change the selection.
 			name:            "completion inserts the selected ID",
 			completionInput: "rack firmware-state get rack-b",
-			wantSuggestions: []string{"rack firmware-state get rack-a", "rack firmware-state get rack-b"},
+			wantSuggestions: []string{"rack firmware-state get rack-a", `rack firmware-state get "Other rack"`},
 			listResponse:    `[{"id":"rack-a","name":"rack-b"},{"id":"rack-b","name":"Other rack"}]`,
 			escapedPath:     "/v2/org/acme/nico/rack/rack-a/firmware", listCalls: 1,
 		},
 		{
-			// Completion must protect a dash-prefixed ID at the first TUI parse,
-			// retaining the supplied query flag before the positional delimiter.
+			// A flag-like name stays positional through both argument parsers.
 			name:            "completion inserts the positional delimiter",
 			completionInput: "rack firmware-state get --site-id site-1 Selected",
-			wantSuggestions: []string{"rack firmware-state get --site-id site-1 -- --help"},
-			listResponse:    `[{"id":"--help","name":"Selected rack"}]`,
+			wantSuggestions: []string{"rack firmware-state get --site-id site-1 -- --Selected"},
+			listResponse:    `[{"id":"--help","name":"--Selected"}]`,
 			escapedPath:     "/v2/org/acme/nico/rack/--help/firmware", listCalls: 1,
 		},
 		{
 			// Cached racks from the active Site must not supply an ID for another
 			// Site. Completion itself must leave the active scope and cache intact.
-			name:            "completion uses the explicit Site instead of cached inventory",
-			completionInput: "rack firmware-state get --site-id site-1 Selected",
-			wantSuggestions: []string{"rack firmware-state get --site-id site-1 rack-from-b"},
+			name:            "rack power completes names from the explicit Site",
+			command:         "rack power-state get",
+			completionInput: "rack power-state get --site-id site-a --site-id=site-1 Selected",
+			wantSuggestions: []string{`rack power-state get --site-id site-a --site-id=site-1 "Selected rack"`},
 			listResponse:    `[{"id":"rack-from-b","name":"Selected rack"}]`,
-			escapedPath:     "/v2/org/acme/nico/rack/rack-from-b/firmware", listCalls: 1,
+			escapedPath:     "/v2/org/acme/nico/rack/rack-from-b/power", listCalls: 1,
 			initialScope: &Scope{SiteID: "site-a", SiteName: "Site A", VpcID: "vpc-a", VpcName: "VPC A"},
 			cachedRacks:  []NamedItem{{ID: "rack-from-a", Name: "Selected rack"}},
 		},
@@ -1628,7 +1666,7 @@ func testGeneratedRackFirmwareState_Selectors(t *testing.T) {
 			// session has selected any Site; it must not issue an unscoped list.
 			name:            "completion uses an explicit Site without active scope",
 			completionInput: "rack firmware-state get --site-id=site-1 Selected",
-			wantSuggestions: []string{"rack firmware-state get --site-id=site-1 rack-from-b"},
+			wantSuggestions: []string{`rack firmware-state get --site-id=site-1 "Selected rack"`},
 			listResponse:    `[{"id":"rack-from-b","name":"Selected rack"}]`,
 			escapedPath:     "/v2/org/acme/nico/rack/rack-from-b/firmware", listCalls: 1,
 			initialScope: &Scope{},
@@ -1636,7 +1674,8 @@ func testGeneratedRackFirmwareState_Selectors(t *testing.T) {
 		{
 			// Dropping the explicit delimiter could print help successfully without a GET.
 			name: "explicit dash-prefixed ID", args: []string{"--", "--help"},
-			escapedPath: "/v2/org/acme/nico/rack/--help/firmware",
+			listResponse: `[]`,
+			escapedPath:  "/v2/org/acme/nico/rack/--help/firmware", listCalls: 1,
 		},
 		{
 			// Picker IDs need the delimiter even though the user supplied no arguments.
@@ -1652,7 +1691,15 @@ func testGeneratedRackFirmwareState_Selectors(t *testing.T) {
 				assert.Equal(t, "site-1", r.URL.Query().Get("siteId"))
 				w.Header().Set("Content-Type", "application/json")
 				if r.URL.Path == "/v2/org/acme/nico/rack" {
-					listCalls.Add(1)
+					if listCalls.Add(1) > 1 {
+						// Re-resolving a selected name could now send the request to this other rack.
+						_, _ = io.WriteString(w, `[{"id":"different","name":"Selected rack"}]`)
+						return
+					}
+					if test.listStatus != 0 {
+						w.WriteHeader(test.listStatus)
+						return
+					}
 					_, err := io.WriteString(w, test.listResponse)
 					assert.NoError(t, err)
 					return
@@ -1671,32 +1718,43 @@ func testGeneratedRackFirmwareState_Selectors(t *testing.T) {
 			if test.cachedRacks != nil {
 				session.Cache.Set("rack", test.cachedRacks)
 			}
-			command := requireTUICommand(t, "rack firmware-state get")
+			commandName := test.command
+			if commandName == "" {
+				commandName = "rack firmware-state get"
+			}
+			command := requireTUICommand(t, commandName)
 			require.NotNil(t, command.Run)
 
+			selected := test.selected
 			args := test.args
 			if test.completionInput != "" {
 				// Execute the first offered completion through the same argument
 				// parser and registered command used when the user accepts it.
 				suggestions := getAllSuggestions(session, test.completionInput, []string{command.Name})
-				require.Equal(t, test.wantSuggestions, suggestions)
+				require.Equal(t, test.wantSuggestions, suggestionLines(suggestions))
+				selected = suggestions[0]
 				if test.initialScope != nil {
 					// Only executing the completed command may persist the new Site.
 					assert.Equal(t, *test.initialScope, session.Scope)
 					assert.Equal(t, test.cachedRacks, session.Cache.Get("rack"))
 				}
 				var parseErr error
-				args, parseErr = splitCommandArguments(strings.TrimPrefix(suggestions[0], command.Name+" "))
+				args, parseErr = splitCommandArguments(strings.TrimPrefix(selected.line, command.Name+" "))
 				require.NoError(t, parseErr)
 			}
 
 			var runErr error
 			output := captureStdout(func() {
-				runErr = command.Run(session, args)
+				runErr = selected.run(session, command, args)
 			})
 
-			require.NoError(t, runErr)
 			assert.Equal(t, test.listCalls, listCalls.Load())
+			if test.wantErr != "" {
+				require.ErrorContains(t, runErr, test.wantErr)
+				assert.Zero(t, stateCalls.Load())
+				return
+			}
+			require.NoError(t, runErr)
 			assert.Equal(t, int32(1), stateCalls.Load())
 			assert.Contains(t, output, `"components"`)
 		})

@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -610,6 +611,22 @@ func TestCLIRegression_RealTerminalAndNonInteractive(t *testing.T) {
 		terminal.waitForEchoDisabled(t)
 		terminal.send(t, ptyDelegationClientSecret+"\r")
 		terminal.waitFor(t, "Token delegation saved")
+
+		// Tab must accept the rack that was displayed, even if the next rack
+		// list for that site would give the same name to a different rack.
+		terminal.send(t, "scope site site-two\r")
+		terminal.waitFor(t, "Scope set: site =")
+		terminal.send(t, "rack firmware-state get --site-id=site-1 ")
+		terminal.waitFor(t, `rack firmware-state get --site-id=site-1 "Display Rack"`)
+		terminal.send(t, "\t\r")
+		terminal.waitFor(t, "firmware-for-selected-rack")
+		var rackRequests []string
+		for _, request := range recorder.snapshot() {
+			if strings.HasPrefix(request.Path, "/v2/org/acme/nico/rack") && strings.Contains(request.Query, "siteId=site-1") {
+				rackRequests = append(rackRequests, request.Path)
+			}
+		}
+		assert.Equal(t, []string{"/v2/org/acme/nico/rack", "/v2/org/acme/nico/rack/chosen/firmware"}, rackRequests)
 
 		terminal.send(t, "env --mask\r")
 		terminal.waitFor(t, "REDACTED")
@@ -1280,6 +1297,7 @@ func regressionEnvironment(overrides map[string]string) []string {
 }
 
 func newInteractiveRegressionHandler(recorder *cliRegressionRecorder) http.Handler {
+	var rackLists atomic.Int32
 	return http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		body, _ := io.ReadAll(request.Body)
 		recorder.append(cliRegressionRequest{
@@ -1294,6 +1312,16 @@ func newInteractiveRegressionHandler(recorder *cliRegressionRecorder) http.Handl
 		w.Header().Set("Content-Type", "application/json")
 
 		switch {
+		case request.Method == http.MethodGet && request.URL.Path == "/v2/org/acme/nico/rack":
+			if request.URL.Query().Get("siteId") != "site-1" {
+				_, _ = io.WriteString(w, `[]`)
+			} else if rackLists.Add(1) == 1 {
+				_, _ = io.WriteString(w, `[{"name":"Display Rack","id":"chosen"}]`)
+			} else {
+				_, _ = io.WriteString(w, `[{"name":"Display Rack","id":"different"}]`)
+			}
+		case request.Method == http.MethodGet && request.URL.Path == "/v2/org/acme/nico/rack/chosen/firmware" && request.URL.Query().Get("siteId") == "site-1":
+			_, _ = io.WriteString(w, `{"id":"firmware-for-selected-rack","components":[]}`)
 		case request.Method == http.MethodGet &&
 			request.URL.Path == "/v2/org/acme/nico/site":
 			_, _ = io.WriteString(w, `[

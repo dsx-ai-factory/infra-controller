@@ -92,6 +92,12 @@ func appendGeneratedCommandInfos(commands []Command, infos []appcli.GeneratedCom
 // runGeneratedTUICommand resolves interactive input before invoking the generated
 // CLI, preserving the boundary between options and resource IDs.
 func runGeneratedTUICommand(s *Session, info appcli.GeneratedCommandInfo, args []string) error {
+	return runGeneratedTUICommandWithSelection(s, info, args, commandSuggestion{})
+}
+
+// runGeneratedTUICommandWithSelection executes the rack ID that the operator
+// accepted in the REPL. A typed command resolves its input against inventory.
+func runGeneratedTUICommandWithSelection(s *Session, info appcli.GeneratedCommandInfo, args []string, selected commandSuggestion) error {
 	if s == nil || s.Client == nil {
 		return fmt.Errorf("interactive session client is required")
 	}
@@ -132,7 +138,7 @@ func runGeneratedTUICommand(s *Session, info appcli.GeneratedCommandInfo, args [
 			return err
 		}
 	}
-	positionalArgs, bodyContext, err := resolveGeneratedPathParameters(s, info, positionalArgs)
+	positionalArgs, bodyContext, err := resolveGeneratedPathParameters(s, info, positionalArgs, selected)
 	if err != nil {
 		return err
 	}
@@ -154,6 +160,13 @@ func runGeneratedTUICommand(s *Session, info appcli.GeneratedCommandInfo, args [
 	flagArgs, err = validateGeneratedSiteSelections(s, info, flagArgs)
 	if err != nil {
 		return err
+	}
+	if selected.rackID != "" && info.Method != http.MethodGet {
+		// A guided form can collect JSON after the rack has been chosen.
+		// Validate the final site before handing the write to the CLI.
+		if err := selected.validateRackRequestSite(info, flagArgs); err != nil {
+			return err
+		}
 	}
 	if generatedCommandSupportsPagination(info) &&
 		!hasGeneratedOption(info, flagArgs, "all", "page-number", "page-size") {
@@ -272,10 +285,32 @@ func generatedFlagName(token string) (string, bool) {
 	return name, false
 }
 
+// validateRackRequestSite keeps the selected rack and the final request in
+// the same site when an operator supplies siteId in an interactive body.
+func (selected commandSuggestion) validateRackRequestSite(info appcli.GeneratedCommandInfo, args []string) error {
+	siteID, _ := generatedOptionValue(info, args, "site-id")
+	if data, ok := generatedOptionValue(info, args, "data"); ok {
+		var body struct {
+			SiteID string `json:"siteId"`
+		}
+		if err := json.Unmarshal([]byte(data), &body); err != nil {
+			return fmt.Errorf("reading rack request site: %w", err)
+		}
+		if body.SiteID != "" && body.SiteID != selected.siteID {
+			return fmt.Errorf("rack selected in site %q, but the request body specifies site %q", selected.siteID, body.SiteID)
+		}
+	}
+	if siteID != "" && siteID != selected.siteID {
+		return fmt.Errorf("rack selected in site %q, but --site-id specifies %q", selected.siteID, siteID)
+	}
+	return nil
+}
+
 func resolveGeneratedPathParameters(
 	s *Session,
 	info appcli.GeneratedCommandInfo,
 	args []string,
+	selected commandSuggestion,
 ) ([]string, map[string]string, error) {
 	resolved := append([]string(nil), args...)
 	bodyContext := make(map[string]string)
@@ -289,6 +324,17 @@ func resolveGeneratedPathParameters(
 			value = resolved[i]
 		}
 		descriptor := GeneratedPathResourceDescriptor(info.Name, parameter)
+		if selected.rackID != "" && descriptor.ResourceType == "rack" {
+			if s.Scope.SiteID != selected.siteID {
+				return nil, nil, fmt.Errorf("selected rack belongs to site %q, but the command uses site %q", selected.siteID, s.Scope.SiteID)
+			}
+			if value == "" {
+				return nil, nil, fmt.Errorf("missing rack argument for %s", info.Name)
+			}
+			resolved[i] = selected.rackID
+			resolvedValues[parameter] = selected.rackID
+			continue
+		}
 		descriptor.RegisteredSiteOnly = descriptor.ResourceType == "site" && generatedCommandRequiresRegisteredSite(info)
 
 		if value == "" {
@@ -414,12 +460,19 @@ func generatedOptionValue(
 	args []string,
 	name string,
 ) (string, bool) {
+	var value string
+	var found bool
 	for _, option := range generatedArgumentOptions(info, args) {
-		if option.name == name {
-			return strings.TrimSpace(option.value), true
+		if option.name != name {
+			continue
 		}
+		value, found = strings.TrimSpace(option.value), true
+		if name != "site-id" {
+			break
+		}
+		// Site selection follows the generated CLI's last scalar --site-id.
 	}
-	return "", false
+	return value, found
 }
 
 func persistGeneratedSiteScopeFromArgs(

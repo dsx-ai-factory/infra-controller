@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -28,9 +29,9 @@ type GeneratedResourceDescriptor struct {
 	RegisteredSiteOnly bool
 	// AllowMAC preserves an explicit hardware address before inventory has an ID.
 	AllowMAC bool
-	// PreserveExplicitID keeps a supplied ID's case and whitespace, without
-	// looking it up in inventory. Empty input still opens the picker.
-	PreserveExplicitID bool
+	// AllowUnlistedID tries the exact rack ID, then a unique display name. If
+	// inventory is unavailable or has no match, firmware uses the input verbatim.
+	AllowUnlistedID bool
 }
 
 // CanonicalGeneratedResourceType derives the resolver key for an OpenAPI
@@ -84,7 +85,7 @@ func GeneratedPathResourceDescriptor(commandName, parameter string) GeneratedRes
 		descriptor.ResourceType = "site-routing-profile-definition"
 		descriptor.ScopeParameter = "siteId"
 	case commandName == "rack firmware-state get" && parameter == "id":
-		descriptor.PreserveExplicitID = true
+		descriptor.AllowUnlistedID = true
 	case (commandName == "tray firmware-state get" || commandName == "tray power-state get") && parameter == "id":
 		descriptor.AllowMAC = true
 	case commandName == "allocation constraint update" && strings.EqualFold(parameter, "allocationConstraintId"):
@@ -126,8 +127,7 @@ func GeneratedPathResourceDescriptor(commandName, parameter string) GeneratedRes
 }
 
 // ResolveGeneratedResource resolves a supplied name/ID, or opens an
-// interactive selector when value is empty. Descriptors can preserve explicit
-// IDs or MACs before inventory lookup. supported is false only when the
+// interactive selector when value is empty. supported is false only when the
 // parameter has no known list surface.
 func (s *Session) ResolveGeneratedResource(
 	ctx context.Context,
@@ -140,9 +140,6 @@ func (s *Session) ResolveGeneratedResource(
 		return nil, false, fmt.Errorf("interactive session is required")
 	}
 	if value != "" {
-		if descriptor.PreserveExplicitID {
-			return &NamedItem{ID: value}, true, nil
-		}
 		if descriptor.AllowMAC {
 			_, parseErr := net.ParseMAC(value)
 			if parseErr == nil {
@@ -158,24 +155,21 @@ func (s *Session) ResolveGeneratedResource(
 	}
 	items, supported, err := s.GeneratedResourceItems(ctx, descriptor, resolvedValues)
 	if err != nil || !supported {
+		if value != "" && descriptor.AllowUnlistedID && ctx.Err() == nil {
+			return &NamedItem{ID: value}, true, nil
+		}
 		return nil, supported, err
 	}
 
-	// Configured routing profile names are exact map keys, including whitespace.
-	if descriptor.ResourceType != "site-routing-profile-definition" {
-		value = strings.TrimSpace(value)
-	}
-	if value == "" {
+	matches := matchingGeneratedResourceItems(descriptor, items, value)
+	if value == "" || (len(matches) == 0 && !descriptor.AllowUnlistedID &&
+		descriptor.ResourceType != "site-routing-profile-definition" && strings.TrimSpace(value) == "") {
 		if s.Resolver == nil {
-			return nil, true, fmt.Errorf(
-				"interactive resolver is required to select %s",
-				descriptor.ResourceType,
-			)
+			return nil, true, fmt.Errorf("interactive resolver is required to select %s", descriptor.ResourceType)
 		}
 		item, err = s.Resolver.SelectFromItems(label, items)
 		return item, true, err
 	}
-	matches := matchingGeneratedResourceItems(descriptor, items, value)
 	if len(matches) > 1 {
 		return nil, true, fmt.Errorf(
 			"ambiguous %s %q matches %d resources; use an exact ID",
@@ -185,35 +179,73 @@ func (s *Session) ResolveGeneratedResource(
 		)
 	}
 	if len(matches) == 1 {
-		fmt.Printf("%s %s %s\n", Bold(label+":"), Green(matches[0].Name), Dim("(matched)"))
+		if descriptor.ResourceType != "rack" {
+			fmt.Printf("%s %s %s\n", Bold(label+":"), Green(matches[0].Name), Dim("(matched)"))
+		}
 		return &matches[0], true, nil
+	}
+	if descriptor.AllowUnlistedID {
+		return &NamedItem{ID: value}, true, nil
 	}
 	return nil, true, fmt.Errorf("no %s matching %q found", descriptor.ResourceType, value)
 }
 
 // matchingGeneratedResourceItems matches value against item IDs, then names.
-// NVLink domain IDs and configured routing profile names are case-sensitive;
-// other resources match case-insensitively.
+// Rack IDs take precedence with their original spelling. The firmware read also
+// accepts unlisted IDs, so a case-insensitive ID match could select another rack.
+// NVLink domains and configured routing profiles use case-sensitive keys.
 func matchingGeneratedResourceItems(
 	descriptor GeneratedResourceDescriptor,
 	items []NamedItem,
 	value string,
 ) []NamedItem {
+	if value == "" {
+		return nil
+	}
 	equal := strings.EqualFold
 	if descriptor.ResourceType == "domain" || descriptor.ResourceType == "site-routing-profile-definition" {
 		equal = func(a, b string) bool { return a == b }
 	}
+	lookup := value
+	if !descriptor.AllowUnlistedID && descriptor.ResourceType != "site-routing-profile-definition" {
+		lookup = strings.TrimSpace(value)
+	}
 	var idMatches []NamedItem
 	var nameMatches []NamedItem
 	for i := range items {
-		if equal(items[i].ID, value) {
-			idMatches = append(idMatches, items[i])
-		} else if equal(items[i].Name, value) {
-			nameMatches = append(nameMatches, items[i])
+		item := items[i]
+		if descriptor.ResourceType == "rack" {
+			if item.ID == "" {
+				continue
+			}
+			if item.ID == value {
+				return items[i : i+1]
+			}
+		}
+		if lookup == "" {
+			continue
+		}
+		if !descriptor.AllowUnlistedID && equal(item.ID, lookup) {
+			idMatches = append(idMatches, item)
+		} else if equal(item.Name, lookup) {
+			nameMatches = append(nameMatches, item)
+		}
+	}
+	if descriptor.ResourceType == "rack" && value != lookup {
+		for _, item := range idMatches {
+			if item.ID == lookup {
+				return []NamedItem{item}
+			}
 		}
 	}
 	if len(idMatches) > 0 {
 		return idMatches
+	}
+	// Count all matching names before applying the literal-ID fallback.
+	// A single rack can repeat its ID as its name, while two matching names
+	// are ambiguous even when one of them is also its rack's ID.
+	if descriptor.AllowUnlistedID && len(nameMatches) == 1 && nameMatches[0].Name == nameMatches[0].ID {
+		return nil
 	}
 	return nameMatches
 }
@@ -320,6 +352,10 @@ func (s *Session) GeneratedResourceItems(
 			return nil, false, nil
 		}
 		items, err := s.Resolver.Fetch(ctx, descriptor.ResourceType)
+		if descriptor.ResourceType == "rack" {
+			// Legacy inventory rows without external IDs have no rack URL.
+			items = slices.DeleteFunc(slices.Clone(items), func(item NamedItem) bool { return item.ID == "" })
+		}
 		return items, true, err
 	}
 }
