@@ -61,8 +61,50 @@ pub(crate) struct Site {
     /// The external name of the Core API; must resolve to the API VIP.
     pub(crate) api_hostname: String,
     pub(crate) uuid_source: UuidSource,
+    /// The Kubernetes namespace NICo is deployed in; `nico-system` when omitted.
+    #[serde(default)]
+    pub(crate) namespace: Namespace,
     #[serde(default)]
     pub(crate) description: Option<String>,
+}
+
+/// The Kubernetes namespace NICo is deployed in. The checks write it unquoted into the `kubectl`
+/// commands they run and print, so only a namespace name is accepted: an RFC 1123 label, 1 to 63
+/// lowercase letters, digits and `-`, starting and ending with a letter or digit.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub(crate) struct Namespace(String);
+
+impl Default for Namespace {
+    fn default() -> Self {
+        Namespace("nico-system".to_string())
+    }
+}
+
+impl TryFrom<String> for Namespace {
+    type Error = String;
+
+    fn try_from(value: String) -> std::result::Result<Self, Self::Error> {
+        let label = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+        let valid = (1..=63).contains(&value.len())
+            && value.chars().all(|c| label(c) || c == '-')
+            && value.starts_with(label)
+            && value.ends_with(label);
+        if valid {
+            Ok(Namespace(value))
+        } else {
+            Err(format!(
+                "namespace must be a Kubernetes namespace name (1 to 63 lowercase letters, digits \
+                 and `-`, starting and ending with a letter or digit), got `{value}`"
+            ))
+        }
+    }
+}
+
+impl std::fmt::Display for Namespace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 /// A decision's stated value: one option name, or a list for a multi-select.
@@ -779,6 +821,39 @@ mod tests {
     use super::*;
 
     pub(crate) const SAMPLE: &str = include_str!("../examples/site-def.yaml");
+
+    /// `site.namespace` is `nico-system` when omitted, and otherwise a Kubernetes namespace
+    /// name: it reaches the `kubectl -n` commands unquoted, so nothing else is read.
+    #[test]
+    fn the_namespace_is_a_kubernetes_namespace_name() {
+        let line = "  uuidSource: setup";
+        let namespace = |value: &str| -> Result<String> {
+            let text = SAMPLE.replacen(line, &format!("{line}\n  namespace: {value}"), 1);
+            Ok(parse(&text)?.site.namespace.to_string())
+        };
+        assert_eq!(
+            parse(SAMPLE).unwrap().site.namespace.to_string(),
+            "nico-system"
+        );
+        for good in ["tenant-nico", "nico2", "a", &"n".repeat(63)] {
+            assert_eq!(namespace(good).unwrap(), good);
+        }
+        for bad in [
+            "\"\"",
+            "Nico",
+            "nico_system",
+            "-nico",
+            "nico-",
+            "nico.system",
+            "\"nico system\"",
+            "\"nico;id\"",
+            "\"$(id)\"",
+            &"n".repeat(64),
+        ] {
+            let err = format!("{:#}", namespace(bad).unwrap_err());
+            assert!(err.contains("Kubernetes namespace name"), "{bad}: {err}");
+        }
+    }
 
     /// `controlPlaneOob` is a list of segments, one or several; the single mapping it used to
     /// be, a scalar and a misspelt key in an entry are refused.

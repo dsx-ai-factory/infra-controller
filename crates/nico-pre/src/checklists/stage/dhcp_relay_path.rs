@@ -40,12 +40,12 @@ use std::net::{IpAddr, Ipv4Addr};
 use eyre::eyre;
 
 use crate::checklists::fabric::dhcp_api_path::{
-    NAMESPACE, REACH_LINE, REACH_WINDOW, Since, random_macs, random_markers, reach_count,
-    reach_script, reach_since, read_logs,
+    REACH_LINE, REACH_WINDOW, Since, random_macs, random_markers, reach_count, reach_script,
+    reach_since, read_logs,
 };
 use crate::harness::{Ctx, Outcome};
 use crate::probe::{self, Runner, Target};
-use crate::sitedef::SiteDef;
+use crate::sitedef::{Namespace, SiteDef};
 
 /// The DHCP server port.
 const PORT: &str = "67";
@@ -126,6 +126,7 @@ fn check(sd: &SiteDef, runner: &Runner, sender: &Target) -> eyre::Result<Outcome
     if controllers.is_empty() {
         return Ok(Outcome::Skip("no site controller stated".to_string()));
     }
+    let namespace = &sd.site.namespace;
     let gateways: Vec<Gateway> = sd
         .network
         .segments
@@ -151,12 +152,12 @@ fn check(sd: &SiteDef, runner: &Runner, sender: &Target) -> eyre::Result<Outcome
     let (from, first) = read_logs(
         runner,
         controllers,
-        &reach_script(false, &Since::Ago(REACH_WINDOW), 0),
+        &reach_script(namespace, false, &Since::Ago(REACH_WINDOW), 0),
     )
     .map_err(|e| eyre!(e))?;
     let (_, pods) = reach_count(&first);
     if pods == 0 {
-        return Ok(no_dhcp_pod(from));
+        return Ok(no_dhcp_pod(namespace, from));
     }
     let mut forwarded = Vec::new();
     let mut silent = Vec::new();
@@ -166,7 +167,7 @@ fn check(sd: &SiteDef, runner: &Runner, sender: &Target) -> eyre::Result<Outcome
         let (_, before) = read_logs(
             runner,
             controllers,
-            &reach_script(false, &Since::Ago(REACH_WINDOW), *marker),
+            &reach_script(namespace, false, &Since::Ago(REACH_WINDOW), *marker),
         )
         .map_err(|e| eyre!(e))?;
         let (seen, pods) = reach_count(&before);
@@ -179,7 +180,7 @@ fn check(sd: &SiteDef, runner: &Runner, sender: &Target) -> eyre::Result<Outcome
         // The pods can go while the gateways are probed: a packet sent to a server that is not
         // there says nothing about the gateway, and is not a silent gateway.
         if pods == 0 {
-            return Ok(no_dhcp_pod(from));
+            return Ok(no_dhcp_pod(namespace, from));
         }
         let mac = random_macs(1).remove(0);
         send(runner, sender, gateway.address, *marker, &mac)
@@ -187,12 +188,12 @@ fn check(sd: &SiteDef, runner: &Runner, sender: &Target) -> eyre::Result<Outcome
         let (_, after) = read_logs(
             runner,
             controllers,
-            &reach_script(true, &Since::At(since), *marker),
+            &reach_script(namespace, true, &Since::At(since), *marker),
         )
         .map_err(|e| eyre!(e))?;
         let (count, pods) = reach_count(&after);
         if pods == 0 {
-            return Ok(no_dhcp_pod(from));
+            return Ok(no_dhcp_pod(namespace, from));
         }
         if count > seen {
             forwarded.push(gateway);
@@ -203,10 +204,10 @@ fn check(sd: &SiteDef, runner: &Runner, sender: &Target) -> eyre::Result<Outcome
     Ok(judge(&forwarded, &silent, vip, from))
 }
 
-/// The result when no `nico-dhcp` pod exists, at the first read or later.
-fn no_dhcp_pod(from: &str) -> Outcome {
+/// The result when no `nico-dhcp` pod exists in `namespace`, at the first read or later.
+fn no_dhcp_pod(namespace: &Namespace, from: &str) -> Outcome {
     Outcome::Fail {
-        observed: format!("no nico-dhcp pod in {NAMESPACE} (read from {from})"),
+        observed: format!("no nico-dhcp pod in {namespace} (read from {from})"),
         fix: "deploy Core (`setup.sh` phase 6) and run this again with the DHCP server up"
             .to_string(),
     }
@@ -522,6 +523,32 @@ mod tests {
             assert_eq!(sent.len(), 2, "{sent:?}");
             assert_ne!(sent[0], sent[1]);
             assert_eq!(sent, counted);
+        });
+    }
+
+    /// A site definition that names another namespace: the check reads the DHCP pods there, and a
+    /// missing pod is reported in it.
+    #[test]
+    fn another_namespace_is_read() {
+        let example = Example::new();
+        crate::fixture::with_namespace(&example, "tenant-nico");
+        example.with_ctx(|ctx| {
+            let dir = tempfile::tempdir().unwrap();
+            let (runner, commands) = crate::fixture::recording_ssh(dir.path(), "@@nico-pre:pods@@\nstatus=0\n@@nico-pre:since@@\n2026-12-16T09:59:00Z\n@@nico-pre:reach@@\n0\n@@nico-pre:logs@@\n\nstatus=0");
+            let sender = Target::Ssh("sender".to_string());
+            let Outcome::Fail { observed, .. } = check(ctx.sd, &runner, &sender).unwrap() else {
+                panic!("not a failure")
+            };
+            assert!(
+                observed.starts_with("no nico-dhcp pod in tenant-nico "),
+                "{observed}"
+            );
+            let scripts = std::fs::read_to_string(commands).unwrap();
+            let namespaces = crate::fixture::kubectl_namespaces(&scripts);
+            assert!(
+                !namespaces.is_empty() && namespaces.iter().all(|n| *n == "tenant-nico"),
+                "{namespaces:?}: {scripts}"
+            );
         });
     }
 }
