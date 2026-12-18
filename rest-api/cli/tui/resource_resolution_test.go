@@ -607,14 +607,30 @@ func testResolveGeneratedPathParameters_ExplicitDiscoveryValues(t *testing.T) {
 			defer server.Close()
 			session := NewSession(appcli.NewClient(server.URL, "acme", "token", nil, false), "acme", "")
 			session.Cache.Set("machine", []NamedItem{{Name: "host", ID: "machine-1"}})
-			got, _, err := resolveGeneratedPathParameters(session, requireGeneratedInfo(t, test.command), test.args)
+			got, _, err := resolveGeneratedPathParameters(session, requireGeneratedInfo(t, test.command), test.args, commandSuggestion{})
 			require.NoError(t, err)
 			assert.Equal(t, test.args, got)
 		})
 	}
 }
 
+// TestSession_ResolveGeneratedResource checks how an operator's selection
+// maps to an inventory ID before the TUI sends a request.
 func TestSession_ResolveGeneratedResource(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  func(*testing.T)
+	}{
+		{name: "routing profile", run: testResolveGeneratedResourceRoutingProfile},
+		{name: "missing interactive resolver", run: testResolveGeneratedResourceMissingResolver},
+		{name: "ambiguous names", run: testResolveGeneratedResourceAmbiguousNames},
+		{name: "case matching", run: testResolveGeneratedResourceCaseMatching},
+	} {
+		t.Run(tc.name, tc.run)
+	}
+}
+
+func testResolveGeneratedResourceRoutingProfile(t *testing.T) {
 	for _, test := range []struct {
 		name      string
 		scope     string

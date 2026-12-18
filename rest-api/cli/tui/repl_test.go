@@ -20,6 +20,7 @@ import (
 
 func TestQuoteCommandArgumentRoundTripsEscapedCharacters(t *testing.T) {
 	for _, value := range []string{
+		"", // Quoted empty flag values still occupy an argument slot.
 		"two words",
 		"tab\tseparated",
 		"line\nseparated",
@@ -32,6 +33,15 @@ func TestQuoteCommandArgumentRoundTripsEscapedCharacters(t *testing.T) {
 			assert.Equal(t, []string{value}, args)
 		})
 	}
+}
+
+// suggestionLines returns the text an operator sees for each choice.
+func suggestionLines(suggestions []commandSuggestion) []string {
+	var lines []string
+	for _, suggestion := range suggestions {
+		lines = append(lines, suggestion.line)
+	}
+	return lines
 }
 
 func TestGeneratedResourceSuggestionsBoundFetcherContext(t *testing.T) {
@@ -125,7 +135,14 @@ func testGetAllSuggestions_GeneratedResourcesUseCanonicalFetchers(t *testing.T) 
 			item:         NamedItem{Name: "boot-template", ID: "ipxe-1"},
 		},
 		{
-			// The firmware selector policy must not change sibling rack completion.
+			// The handwritten command accepts the rack name directly, even when
+			// its first character is a dash.
+			name: "manual rack firmware command", command: "rack firmware",
+			input: "rack firmware friend", resourceType: "rack",
+			item: NamedItem{Name: "--friendly", ID: "rack-a"},
+		},
+		{
+			// The generated rack commands complete ordinary display names.
 			name:         "rack power keeps display names",
 			command:      "rack power-state get",
 			input:        "rack power-state get friendly",
@@ -140,11 +157,17 @@ func testGetAllSuggestions_GeneratedResourcesUseCanonicalFetchers(t *testing.T) 
 			resolver := NewResolver(cache)
 			resolver.RegisterFetcher(
 				test.resourceType,
-				func(context.Context) ([]NamedItem, error) {
+				func(ctx context.Context) ([]NamedItem, error) {
+					// Handwritten and generated rack suggestions both bound a cold inventory fetch.
+					if test.resourceType == "rack" {
+						deadline, ok := ctx.Deadline()
+						require.True(t, ok)
+						assert.LessOrEqual(t, time.Until(deadline), 2*time.Second)
+					}
 					return []NamedItem{test.item}, nil
 				},
 			)
-			session := &Session{Cache: cache, Resolver: resolver}
+			session := &Session{Cache: cache, Resolver: resolver, Scope: Scope{SiteID: "site-1"}}
 
 			suggestions := getAllSuggestions(
 				session,
@@ -152,7 +175,7 @@ func testGetAllSuggestions_GeneratedResourcesUseCanonicalFetchers(t *testing.T) 
 				[]string{test.command},
 			)
 
-			assert.Equal(t, []string{test.command + " " + test.item.Name}, suggestions)
+			assert.Equal(t, []string{test.command + " " + test.item.Name}, suggestionLines(suggestions))
 		})
 	}
 }
@@ -197,10 +220,10 @@ func testGetAllSuggestions_GeneratedDependentSecondPathUsesResolvedParent(t *tes
 	require.Equal(
 		t,
 		[]string{`allocation constraint update workload-a "InstanceType / gpu.large"`},
-		suggestions,
+		suggestionLines(suggestions),
 	)
 	args, err := splitCommandArguments(
-		suggestions[0][len("allocation constraint update "):],
+		suggestions[0].line[len("allocation constraint update "):],
 	)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"workload-a", "InstanceType / gpu.large"}, args)
@@ -246,7 +269,7 @@ func testGetAllSuggestions_GeneratedAssociationUsesParentScopedMachineNames(t *t
 	assert.Equal(
 		t,
 		[]string{"instance-type machine-association delete gpu.large host-one"},
-		suggestions,
+		suggestionLines(suggestions),
 	)
 }
 
@@ -266,7 +289,7 @@ func testGetAllSuggestions_PreservesManualAliasCompletion(t *testing.T) {
 		[]string{"machine dpu get"},
 	)
 
-	assert.Equal(t, []string{"machine dpu get host-one"}, suggestions)
+	assert.Equal(t, []string{"machine dpu get host-one"}, suggestionLines(suggestions))
 }
 
 // testGetAllSuggestions_GeneratedResourceAfterValueFlag retains complete options
@@ -316,11 +339,11 @@ func testGetAllSuggestions_GeneratedResourceAfterValueFlag(t *testing.T) {
 			assert.Equal(
 				t,
 				test.want,
-				getAllSuggestions(
+				suggestionLines(getAllSuggestions(
 					session,
 					test.input,
 					[]string{"machine status-history"},
-				),
+				)),
 			)
 		})
 	}

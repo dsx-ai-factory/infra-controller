@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -120,7 +121,7 @@ func RunREPL(s *Session) error {
 		Bold("help"), Bold("Ctrl+C"), Bold("Esc"), Bold("Ctrl+D"))
 
 	for {
-		line, err := readLineWithSuggestions(s, cmdNames)
+		input, err := readLineWithSuggestions(s, cmdNames)
 		if err != nil {
 			if err == io.EOF {
 				fmt.Println("\nGoodbye.")
@@ -129,7 +130,7 @@ func RunREPL(s *Session) error {
 			return err
 		}
 
-		line = strings.TrimSpace(line)
+		line := strings.TrimSpace(input.line)
 		if line == "" {
 			continue
 		}
@@ -241,7 +242,7 @@ func RunREPL(s *Session) error {
 			fmt.Fprintf(os.Stderr, "%s %v\n\n", Red("Error:"), parseErr)
 			continue
 		}
-		err = command.Run(s, args)
+		err = input.run(s, command, args)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "%s %v\n", Red("Error:"), err)
 		}
@@ -351,10 +352,31 @@ func splitCommandArguments(input string) ([]string, error) {
 	return args, nil
 }
 
-func readLineWithSuggestions(s *Session, cmdNames []string) (_ string, err error) {
+// commandSuggestion keeps a generated rack command's visible name with the
+// external ID and site the operator chose. Typed commands carry only the line.
+type commandSuggestion struct {
+	line   string
+	rackID string
+	siteID string
+}
+
+// run preserves the identity of a rack accepted in the REPL. Ordinary input
+// goes through the registered command's normal argument resolution.
+func (input commandSuggestion) run(s *Session, command Command, args []string) error {
+	if input.rackID == "" {
+		return command.Run(s, args)
+	}
+	info, ok := generatedAutocompleteInfo(command.Name)
+	if !ok {
+		return fmt.Errorf("no generated rack command for %q", command.Name)
+	}
+	return runGeneratedTUICommandWithSelection(s, info, args, input)
+}
+
+func readLineWithSuggestions(s *Session, cmdNames []string) (_ commandSuggestion, err error) {
 	restore, err := RawMode()
 	if err != nil {
-		return "", err
+		return commandSuggestion{}, err
 	}
 	defer func() {
 		if restore != nil {
@@ -375,14 +397,20 @@ func readLineWithSuggestions(s *Session, cmdNames []string) (_ string, err error
 	selectedSuggestion := -1
 	prevSuggestionCount := 0
 
-	allSuggestions := func() []string {
-		return getAllSuggestions(s, line, cmdNames)
-	}
+	var accepted commandSuggestion
+	var suggestions []commandSuggestion
+	var renderedLine string
 
 	renderInput := func() {
-		suggestions := allSuggestions()
-		if len(suggestions) > maxSuggestions {
-			suggestions = suggestions[:maxSuggestions]
+		// Navigate and accept the same rows that were drawn for this input.
+		if renderedLine != line {
+			renderedLine = line
+			suggestions = nil
+			if line != accepted.line {
+				accepted = commandSuggestion{}
+				suggestions = getAllSuggestions(s, line, cmdNames)
+				suggestions = suggestions[:min(len(suggestions), maxSuggestions)]
+			}
 		}
 		clearSuggestionLines(prevSuggestionCount)
 		ClearLine()
@@ -395,9 +423,9 @@ func readLineWithSuggestions(s *Session, cmdNames []string) (_ string, err error
 				fmt.Print("\r\n")
 				ClearLine()
 				if i == selectedSuggestion {
-					fmt.Print("  " + Reverse(" "+sg+" "))
+					fmt.Print("  " + Reverse(" "+sg.line+" "))
 				} else {
-					fmt.Print("  " + Dim(sg))
+					fmt.Print("  " + Dim(sg.line))
 				}
 			}
 			MoveUp(len(suggestions))
@@ -415,7 +443,7 @@ func readLineWithSuggestions(s *Session, cmdNames []string) (_ string, err error
 	for {
 		key, err := ReadKey()
 		if err != nil {
-			return "", err
+			return commandSuggestion{}, err
 		}
 
 		switch {
@@ -428,15 +456,12 @@ func readLineWithSuggestions(s *Session, cmdNames []string) (_ string, err error
 
 		case key.Char == KeyCtrlD:
 			clearSuggestionLines(prevSuggestionCount)
-			return "", io.EOF
+			return commandSuggestion{}, io.EOF
 
 		case key.Char == KeyEnter || key.Char == KeyNewline:
-			suggestions := allSuggestions()
-			if len(suggestions) > maxSuggestions {
-				suggestions = suggestions[:maxSuggestions]
-			}
 			if selectedSuggestion >= 0 && selectedSuggestion < len(suggestions) {
-				line = suggestions[selectedSuggestion]
+				accepted = suggestions[selectedSuggestion]
+				line = accepted.line
 				selectedSuggestion = -1
 				clearSuggestionLines(prevSuggestionCount)
 				prevSuggestionCount = 0
@@ -446,27 +471,26 @@ func readLineWithSuggestions(s *Session, cmdNames []string) (_ string, err error
 			clearSuggestionLines(prevSuggestionCount)
 			ClearLine()
 			fmt.Print("\r" + prompt + line + "\r\n")
-			return line, nil
+			if accepted.rackID != "" && accepted.line == line {
+				return accepted, nil
+			}
+			return commandSuggestion{line: line}, nil
 
 		case key.Char == '\t':
-			suggestions := allSuggestions()
 			if len(suggestions) > 0 {
 				idx := selectedSuggestion
 				if idx < 0 {
 					idx = 0
 				}
 				if idx < len(suggestions) {
-					line = suggestions[idx]
+					accepted = suggestions[idx]
+					line = accepted.line
 					selectedSuggestion = -1
 				}
 			}
 			renderInput()
 
 		case key.Special == KeyUp:
-			suggestions := allSuggestions()
-			if len(suggestions) > maxSuggestions {
-				suggestions = suggestions[:maxSuggestions]
-			}
 			// If suggestions are visible, navigate them.
 			if len(line) > 0 && len(suggestions) > 0 {
 				selectedSuggestion--
@@ -486,15 +510,15 @@ func readLineWithSuggestions(s *Session, cmdNames []string) (_ string, err error
 				restoreErr := restore()
 				restore = nil
 				if restoreErr != nil {
-					return "", restoreErr
+					return commandSuggestion{}, restoreErr
 				}
 				chosen, historyErr := selectFromHistory()
 				if historyErr != nil {
-					return "", historyErr
+					return commandSuggestion{}, historyErr
 				}
 				restore, err = RawMode()
 				if err != nil {
-					return "", err
+					return commandSuggestion{}, err
 				}
 				if chosen != "" {
 					line = chosen
@@ -504,10 +528,6 @@ func readLineWithSuggestions(s *Session, cmdNames []string) (_ string, err error
 			renderInput()
 
 		case key.Special == KeyDown:
-			suggestions := allSuggestions()
-			if len(suggestions) > maxSuggestions {
-				suggestions = suggestions[:maxSuggestions]
-			}
 			if len(line) > 0 && len(suggestions) > 0 {
 				selectedSuggestion++
 				if selectedSuggestion >= len(suggestions) {
@@ -536,7 +556,7 @@ func readLineWithSuggestions(s *Session, cmdNames []string) (_ string, err error
 	}
 }
 
-func getAllSuggestions(s *Session, input string, cmdNames []string) []string {
+func getAllSuggestions(s *Session, input string, cmdNames []string) []commandSuggestion {
 	if input == "" {
 		return nil
 	}
@@ -544,6 +564,19 @@ func getAllSuggestions(s *Session, input string, cmdNames []string) []string {
 	commandName, argPart, matched := matchAutocompleteCommand(input, cmdNames)
 	if !matched {
 		return getCommandSuggestions(input, cmdNames)
+	}
+	// The handwritten task command takes a task ID, despite sharing a name
+	// with a generated rack operation.
+	if commandName == "rack task get" {
+		return nil
+	}
+	// Handwritten rack aliases accept a positional name, including one starting with a dash.
+	if argResourceMap[commandName] == "rack" {
+		args, err := splitCommandArguments(argPart)
+		if err != nil {
+			return nil
+		}
+		return getResourceSuggestions(s, commandName, "rack", strings.Join(args, " "))
 	}
 	if info, ok := generatedAutocompleteInfo(commandName); ok && len(info.PathParameters) > 0 {
 		return getGeneratedResourceSuggestions(s, info, argPart)
@@ -582,13 +615,18 @@ func getGeneratedResourceSuggestions(
 	s *Session,
 	info appcli.GeneratedCommandInfo,
 	argPart string,
-) []string {
+) []commandSuggestion {
 	prefixArgs, completedPaths, argFilter, ok := generatedAutocompleteArguments(info, argPart)
 	if !ok || len(completedPaths) >= len(info.PathParameters) ||
-		strings.HasPrefix(argFilter, "-") {
+		(strings.HasPrefix(argFilter, "-") && !slices.Contains(prefixArgs, "--")) {
 		return nil
 	}
 
+	parameter := info.PathParameters[len(completedPaths)]
+	descriptor := GeneratedPathResourceDescriptor(info.Name, parameter)
+	if descriptor.FreeFormReason != "" {
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), autocompleteFetchTimeout)
 	defer cancel()
 
@@ -618,17 +656,25 @@ func getGeneratedResourceSuggestions(
 		resolvedValues[parameter] = item.ID
 	}
 
-	parameter := info.PathParameters[len(completedPaths)]
-	descriptor := GeneratedPathResourceDescriptor(info.Name, parameter)
 	var (
 		items     []NamedItem
 		supported bool
 		err       error
 	)
-	siteID, _ := generatedOptionValue(info, prefixArgs, "site-id")
-	if descriptor.ResourceType == "rack" && descriptor.PreserveExplicitID &&
-		siteID != "" && siteID != resolvedValues["siteId"] {
-		// Exact rack IDs belong to the requested Site. This fetch helper bypasses
+	// A request body can select a different site. Reading a body file or stdin
+	// during completion would consume input before the operator runs the command.
+	if descriptor.ResourceType == "rack" && hasGeneratedOption(info, prefixArgs, "data", "data-file") {
+		return nil
+	}
+	siteID, explicitSite := generatedOptionValue(info, prefixArgs, "site-id")
+	if descriptor.ResourceType == "rack" && explicitSite && siteID == "" {
+		return nil
+	}
+	if descriptor.ResourceType == "rack" && siteID == "" && resolvedValues["siteId"] == "" {
+		return nil
+	}
+	if descriptor.ResourceType == "rack" && siteID != "" && siteID != resolvedValues["siteId"] {
+		// Rack names and IDs belong to the requested Site. This fetch helper bypasses
 		// the active Site's cache and restores the session scope before returning.
 		resolvedValues["siteId"] = siteID
 		items, supported, err = generatedBodyResourceItems(ctx, s, descriptor, resolvedValues)
@@ -638,7 +684,7 @@ func getGeneratedResourceSuggestions(
 	if err != nil || !supported {
 		return nil
 	}
-	return resourceItemSuggestions(info.Name, prefixArgs, items, argFilter, descriptor.PreserveExplicitID)
+	return resourceItemSuggestions(info.Name, prefixArgs, items, argFilter, descriptor, resolvedValues["siteId"])
 }
 
 // generatedAutocompleteArguments separates generated command flags from
@@ -667,6 +713,11 @@ func generatedAutocompleteArguments(
 	positionalStarted := false
 	for i := 0; i < len(completed); i++ {
 		token := completed[i]
+		if token == "--" {
+			prefixArgs = append(prefixArgs, completed[i:]...)
+			pathArgs = append(pathArgs, completed[i+1:]...)
+			break
+		}
 		if isGeneratedFlagToken(token) {
 			if positionalStarted {
 				return nil, nil, "", false
@@ -681,6 +732,10 @@ func generatedAutocompleteArguments(
 				if i+1 >= len(completed) {
 					// The current partial token is this flag's value, not a
 					// resource path filter.
+					return nil, nil, "", false
+				}
+				nextName, _ := generatedFlagName(completed[i+1])
+				if _, isOption := flagTakesValue[nextName]; completed[i+1] == "--" || (isGeneratedFlagToken(completed[i+1]) && isOption) {
 					return nil, nil, "", false
 				}
 				i++
@@ -720,27 +775,29 @@ func matchGeneratedAutocompleteItem(
 	return NamedItem{}, false
 }
 
-func getResourceSuggestions(s *Session, cmdPrefix, resourceType, argFilter string) []string {
-	items := s.Cache.Get(resourceType)
-	if items == nil {
-		fetched, err := s.Resolver.Fetch(context.Background(), resourceType)
-		if err != nil {
-			return nil
-		}
-		items = fetched
+func getResourceSuggestions(s *Session, cmdPrefix, resourceType, argFilter string) []commandSuggestion {
+	if s.Resolver == nil {
+		return nil
 	}
-	return resourceItemSuggestions(cmdPrefix, nil, items, argFilter, false)
+	ctx, cancel := context.WithTimeout(context.Background(), autocompleteFetchTimeout)
+	defer cancel()
+	items, err := s.Resolver.Fetch(ctx, resourceType)
+	if err != nil {
+		return nil
+	}
+	return resourceItemSuggestions(cmdPrefix, nil, items, argFilter, GeneratedResourceDescriptor{}, "")
 }
 
-// resourceItemSuggestions matches display names and IDs, but inserts an exact ID
-// when the command bypasses name resolution. Other commands retain names.
+// resourceItemSuggestions completes display names and falls back to the rack ID
+// when entering a name would select a different rack or match several racks.
 func resourceItemSuggestions(
 	cmdPrefix string,
 	completed []string,
 	items []NamedItem,
 	argFilter string,
-	preserveExplicitID bool,
-) []string {
+	descriptor GeneratedResourceDescriptor,
+	siteID string,
+) []commandSuggestion {
 	lowerFilter := strings.ToLower(strings.TrimSpace(argFilter))
 	prefixParts := []string{cmdPrefix}
 	for _, argument := range completed {
@@ -748,40 +805,57 @@ func resourceItemSuggestions(
 	}
 	prefix := strings.Join(prefixParts, " ") + " "
 
-	var matches []string
+	var matches []commandSuggestion
 	for _, item := range items {
-		value := item.Name
-		if value == "" || preserveExplicitID {
-			value = item.ID
+		if descriptor.ResourceType == "rack" && item.ID == "" {
+			continue
 		}
-		if lowerFilter == "" ||
-			strings.Contains(strings.ToLower(item.Name), lowerFilter) ||
-			strings.Contains(strings.ToLower(item.ID), lowerFilter) {
-			argument := quoteCommandArgument(value)
-			if preserveExplicitID && isGeneratedFlagToken(value) {
-				// Completion is parsed by the TUI before the generated CLI sees it.
-				argument = "-- " + argument
+		if lowerFilter != "" && !strings.Contains(strings.ToLower(item.Name), lowerFilter) &&
+			!strings.Contains(strings.ToLower(item.ID), lowerFilter) {
+			continue
+		}
+		value := item.Name
+		if value == "" {
+			value = item.ID
+		} else if descriptor.ResourceType == "rack" && value != item.ID {
+			match, unique := matchGeneratedAutocompleteItem(descriptor, items, value)
+			if !unique || match.ID != item.ID {
+				value = item.ID
 			}
-			matches = append(matches, prefix+argument)
+		}
+		argument := quoteCommandArgument(value)
+		if descriptor.ResourceType == "rack" && isGeneratedFlagToken(value) && !slices.Contains(completed, "--") {
+			// Completion is parsed by the TUI before the generated CLI sees it.
+			argument = "-- " + argument
+		}
+		suggestion := commandSuggestion{line: prefix + argument}
+		if descriptor.ResourceType == "rack" && siteID != "" {
+			suggestion.rackID = item.ID
+			suggestion.siteID = siteID
+		}
+		matches = append(matches, suggestion)
+		if len(matches) == maxSuggestions {
+			// Only visible suggestions need to be checked against the inventory.
+			break
 		}
 	}
 	return matches
 }
 
 func quoteCommandArgument(value string) string {
-	if !strings.ContainsAny(value, " \t\r\n'\"\\") &&
+	if value != "" && !strings.ContainsAny(value, " \t\r\n'\"\\") &&
 		strings.IndexFunc(value, func(char rune) bool { return !strconv.IsPrint(char) }) == -1 {
 		return value
 	}
 	return strconv.Quote(value)
 }
 
-func getCommandSuggestions(input string, cmdNames []string) []string {
+func getCommandSuggestions(input string, cmdNames []string) []commandSuggestion {
 	lower := strings.ToLower(input)
-	var matches []string
+	var matches []commandSuggestion
 	for _, name := range cmdNames {
 		if strings.HasPrefix(strings.ToLower(name), lower) {
-			matches = append(matches, name)
+			matches = append(matches, commandSuggestion{line: name})
 		}
 	}
 	return matches
