@@ -219,9 +219,20 @@ impl PreingestionManagerStatic {
             )))
         });
 
-        // A submission error may be intermittent, so it leaves the switch in
-        // `CheckFirmware` and the next iteration resubmits.
-        let job = submission?;
+        // An intermittent error leaves the switch in `CheckFirmware` and the
+        // next iteration resubmits.
+        let job = match submission {
+            Ok(job) => job,
+            Err(error) if is_retryable_submission_error(&error) => return Err(error.into()),
+            Err(error) => {
+                return self
+                    .fail_switch_firmware(
+                        bmc,
+                        format!("switch firmware-object submission failed: {error}"),
+                    )
+                    .await;
+            }
+        };
         // RMS reports a switch it gave no job, including one it rejected, as
         // failed without a job ID. An accepted request without a job for this
         // switch leaves nothing to poll, so it is returned like a submission
@@ -378,9 +389,17 @@ impl PreingestionManagerStatic {
             )))
         });
 
-        // A submission error may be intermittent, so it leaves the state
-        // unchanged and the next iteration resubmits.
-        let job = submission?;
+        // An intermittent error leaves the state unchanged and the next
+        // iteration resubmits.
+        let job = match submission {
+            Ok(job) => job,
+            Err(error) if is_retryable_submission_error(&error) => return Err(error.into()),
+            Err(error) => {
+                return self
+                    .fail_switch_firmware(bmc, format!("switch NVOS submission failed: {error}"))
+                    .await;
+            }
+        };
         // An accepted request without a job for this switch is unexpected and
         // leaves nothing to poll, so it is returned like a submission error.
         let Some(job_id) = job
@@ -731,6 +750,20 @@ impl PreingestionManagerStatic {
         self.set_preingestion_state(bmc.ip, PreingestionState::Failed { reason })
             .await
     }
+}
+
+/// Whether a firmware-object or NVOS submission error may be intermittent.
+/// Like rack compute-tray preingestion and switch reprovisioning, only an
+/// internal error or a rejection before dispatch is retried; so is the
+/// submission deadline, after which the next iteration resubmits. Any other
+/// error, such as an invalid request, would fail every resubmission.
+fn is_retryable_submission_error(error: &ComponentManagerError) -> bool {
+    matches!(
+        error,
+        ComponentManagerError::Internal(_)
+            | ComponentManagerError::RejectedBeforeDispatch(_)
+            | ComponentManagerError::OperationOutcomeUnknown(_)
+    )
 }
 
 /// Describes a pre-ingestion switch to RMS. Its BMC MAC is the RMS node ID
