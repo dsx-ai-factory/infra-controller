@@ -118,4 +118,4 @@ helm unittest helm/charts/nico-dhcp
 
 Deployment validation must still exercise the site's API, certificates, storage, relay topology, and any additional hooks. See the [Kea 3.0.0 release notes](https://downloads.isc.org/isc/kea/3.0.0/Kea-3.0.0-ReleaseNotes.txt) and [ISC package documentation](https://kb.isc.org/docs/isc-kea-packages) for upstream compatibility details.
 
-The migration is tracked in [issue #8084](https://github.com/dsx-ai-factory/infra-controller/issues/8084). See [ISC downloads](https://www.isc.org/download/#Kea) for LTS maintenance dates.
+The migration is tracked in [issue #8084](https://github.com/dsx-ai-factory/infra-controller/issues/8084). The DHCPv6 boot-stage handoff in [#9107](https://github.com/dsx-ai-factory/infra-controller/pull/9107) requires the patched Kea 3 runtime. Refer to [Kea Runtime Compatibility](dhcpv6-deployment.md#kea-runtime-compatibility). See [ISC downloads](https://www.isc.org/download/#Kea) for LTS maintenance dates.

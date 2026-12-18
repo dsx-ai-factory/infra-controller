@@ -303,11 +303,12 @@ version alone is insufficient. No chart value or lease-file schema change is
 required. DHCPv4 does not require this DHCPv6 contract.
 
 Allocation-time handoff preserves Core's assignment, including an expired or
-released firmware lease. With `dhcp_lease_expiry_handling` enabled, background
-expiry removes only a dynamic DHCP allocation matching the IPv6 address and MAC.
+released firmware lease. Core disables `dhcp_lease_expiry_handling` by default.
+When enabled, background expiry removes only a dynamic DHCP allocation matching
+the IPv6 address and MAC.
 Static assignments survive. The DHCPv6 chart's `emptyDir` retains lease files
 when the container restarts in the same Pod. Retaining leases across Pod
 replacement requires durable storage and a single writer.
 
-See [Lease Handoff and Refusal](../../docs/provisioning/dhcpv6-deployment.md#lease-handoff-and-refusal)
+Refer to [Lease Handoff and Refusal](../../docs/provisioning/dhcpv6-deployment.md#lease-handoff-and-refusal)
 for ownership, concurrency, recovery, and custom native D2 constraints.

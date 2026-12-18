@@ -763,7 +763,7 @@ DHCPv6 firmware-to-OS handoff also requires the NICo hook and repository-patched
 Kea runtime from the same revision. Stock Kea and older NICo patches fail DHCPv6
 startup with `NICo DHCPv6 requires patched Kea`; the package version alone does
 not establish compatibility. Rebuild external images with the matching runtime.
-DHCPv4 does not require this DHCPv6 capability. See
+DHCPv4 does not require this DHCPv6 capability. Refer to
 [Kea Runtime Compatibility](../provisioning/dhcpv6-deployment.md#kea-runtime-compatibility)
 for installation and recovery requirements.
 
