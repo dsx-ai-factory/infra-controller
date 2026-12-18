@@ -437,9 +437,9 @@ async fn assert_error_keeps_state(
     Ok(())
 }
 
-/// Errors that show RMS did not take a submission, and responses without a
-/// job for the switch, restore the state saved before submission, so the
-/// next iteration resubmits.
+/// A missing access token, or an internal error such as RMS being
+/// unreachable, restores the state saved before submission, so the next
+/// iteration resubmits.
 #[sqlx_test]
 async fn submission_errors_keep_the_state_and_resubmit(pool: PgPool) -> TestResult {
     let firmware_submit = PreingestionState::CheckFirmware;
@@ -468,21 +468,6 @@ async fn submission_errors_keep_the_state_and_resubmit(pool: PgPool) -> TestResu
         "component manager operation failed: internal error: failed to submit firmware object JSON apply to RMS: ",
     )
     .await?;
-    // RMS accepts the request but returns no job to poll for the switch.
-    fixture
-        .rms
-        .enqueue_apply_firmware_object(Ok(rms::ApplyFirmwareObjectResponse {
-            jobs: Vec::new(),
-            ..MockRmsApi::firmware_object_apply_ok(&node_id, "unused")
-        }))
-        .await;
-    assert_error_keeps_state(
-        &fixture,
-        &pool,
-        &firmware_submit,
-        "RMS accepted the switch firmware-object update but returned no job for the switch: RMS did not return a child firmware job for this device",
-    )
-    .await?;
     fixture
         .rms
         .enqueue_apply_firmware_object(Ok(MockRmsApi::firmware_object_apply_ok(&node_id, "fw-job")))
@@ -491,7 +476,7 @@ async fn submission_errors_keep_the_state_and_resubmit(pool: PgPool) -> TestResu
         step(&fixture, &pool).await?,
         firmware_object_state(Some("fw-job"))
     );
-    assert_eq!(fixture.rms.apply_firmware_object_calls().await.len(), 3);
+    assert_eq!(fixture.rms.apply_firmware_object_calls().await.len(), 2);
 
     let nvos_submit = nvos_state(None, false);
     set_state(&fixture, &pool, nvos_submit.clone()).await?;
@@ -506,21 +491,6 @@ async fn submission_errors_keep_the_state_and_resubmit(pool: PgPool) -> TestResu
         "component manager operation failed: internal error: failed to submit NVOS update to RMS: ",
     )
     .await?;
-    // RMS accepts the request but returns no job to poll for the switch.
-    fixture
-        .rms
-        .enqueue_apply_switch_system_image(Ok(rms::ApplySwitchSystemImageResponse {
-            jobs: Vec::new(),
-            ..MockRmsApi::switch_system_image_apply_ok(&node_id, "unused")
-        }))
-        .await;
-    assert_error_keeps_state(
-        &fixture,
-        &pool,
-        &nvos_submit,
-        "RMS accepted the switch NVOS update but returned no job for the switch",
-    )
-    .await?;
     fixture
         .rms
         .enqueue_apply_switch_system_image(Ok(MockRmsApi::switch_system_image_apply_ok(
@@ -531,49 +501,123 @@ async fn submission_errors_keep_the_state_and_resubmit(pool: PgPool) -> TestResu
         step(&fixture, &pool).await?,
         nvos_state(Some("nvos-job"), true)
     );
-    assert_eq!(fixture.rms.apply_switch_system_image_calls().await.len(), 3);
+    assert_eq!(fixture.rms.apply_switch_system_image_calls().await.len(), 2);
     Ok(())
 }
 
-/// RMS rejecting a submission as invalid fails preingestion, since every
-/// resubmission would be rejected too.
+/// RMS answering a submission without a job for the switch may have accepted
+/// work that cannot be polled, so preingestion fails instead of submitting an
+/// overlapping update.
 #[sqlx_test]
-async fn invalid_submissions_fail(pool: PgPool) -> TestResult {
+async fn submissions_without_a_switch_job_fail(pool: PgPool) -> TestResult {
     let fixture = fixture_at(&pool, PreingestionState::CheckFirmware).await?;
     fixture.store_firmware_access_token(TOKEN_NAME, TOKEN).await;
+    let node_id = fixture.bmc_mac.to_string();
+    let prefix = bmc_prefix(&fixture);
 
+    // A parent job without a child job for the switch.
+    let mut firmware_response = MockRmsApi::firmware_object_apply_ok(&node_id, "unused");
+    firmware_response.jobs.clear();
+    if let Some(batch) = firmware_response.response.as_mut() {
+        batch.job_id = "parent-job".to_string();
+    }
     fixture
         .rms
-        .enqueue_apply_firmware_object(Err(tonic::Status::invalid_argument(
-            "unknown hardware type",
-        )
-        .into()))
+        .enqueue_apply_firmware_object(Ok(firmware_response))
         .await;
-    assert_failed_starting_with(
-        &step(&fixture, &pool).await?,
-        &format!(
-            "{}switch firmware-object submission failed: invalid argument: failed to submit firmware object JSON apply to RMS: ",
-            bmc_prefix(&fixture)
+    let firmware_failed = PreingestionState::Failed {
+        reason: format!(
+            "{prefix}RMS returned no job for the switch firmware-object update: RMS did not return a child firmware job for this device; RMS returned parent job parent-job; reconcile the RMS job before retrying pre-ingestion"
         ),
-    );
+    };
+    assert_eq!(step(&fixture, &pool).await?, firmware_failed);
+    assert_eq!(step(&fixture, &pool).await?, firmware_failed);
+    assert_eq!(fixture.rms.apply_firmware_object_calls().await.len(), 1);
 
     set_state(&fixture, &pool, nvos_state(None, false)).await?;
     fixture
         .rms
-        .enqueue_apply_switch_system_image(Err(tonic::Status::invalid_argument(
-            "unknown hardware type",
-        )
-        .into()))
+        .enqueue_apply_switch_system_image(Ok(rms::ApplySwitchSystemImageResponse {
+            jobs: Vec::new(),
+            ..MockRmsApi::switch_system_image_apply_ok(&node_id, "unused")
+        }))
         .await;
-    assert_failed_starting_with(
-        &step(&fixture, &pool).await?,
-        &format!(
-            "{}switch NVOS submission failed: invalid argument: failed to submit NVOS update to RMS: ",
-            bmc_prefix(&fixture)
+    let nvos_failed = PreingestionState::Failed {
+        reason: format!(
+            "{prefix}RMS returned no job for the switch NVOS update: RMS did not return a switch system image job for this switch; reconcile the RMS job before retrying pre-ingestion"
         ),
-    );
-    assert_eq!(fixture.rms.apply_firmware_object_calls().await.len(), 1);
+    };
+    assert_eq!(step(&fixture, &pool).await?, nvos_failed);
+    assert_eq!(step(&fixture, &pool).await?, nvos_failed);
     assert_eq!(fixture.rms.apply_switch_system_image_calls().await.len(), 1);
+    Ok(())
+}
+
+/// RMS rejecting a submission, or refusing it as invalid, fails preingestion
+/// without resubmitting. RMS does not say whether a rejection, such as an
+/// unknown inventory profile, is permanent, and an invalid request fails every
+/// resubmission.
+#[sqlx_test]
+async fn rejected_and_invalid_submissions_fail(pool: PgPool) -> TestResult {
+    let fixture = fixture_at(&pool, PreingestionState::CheckFirmware).await?;
+    fixture.store_firmware_access_token(TOKEN_NAME, TOKEN).await;
+    let node_id = fixture.bmc_mac.to_string();
+    let prefix = bmc_prefix(&fixture);
+
+    let firmware_cases = [
+        (
+            Ok(MockRmsApi::firmware_object_apply_fail(
+                &node_id,
+                "unknown inventory profile",
+            )),
+            "switch firmware-object submission failed: operation rejected before dispatch: RMS returned failure for ApplyFirmwareObject",
+        ),
+        (
+            Err(tonic::Status::invalid_argument("unknown hardware type").into()),
+            "switch firmware-object submission failed: invalid argument: failed to submit firmware object JSON apply to RMS: ",
+        ),
+    ];
+    for (response, expected) in firmware_cases {
+        set_state(&fixture, &pool, PreingestionState::CheckFirmware).await?;
+        let calls = fixture.rms.apply_firmware_object_calls().await.len();
+        fixture.rms.enqueue_apply_firmware_object(response).await;
+        let failed = step(&fixture, &pool).await?;
+        assert_failed_starting_with(&failed, &format!("{prefix}{expected}"));
+        assert_eq!(step(&fixture, &pool).await?, failed);
+        assert_eq!(
+            fixture.rms.apply_firmware_object_calls().await.len(),
+            calls + 1
+        );
+    }
+
+    let nvos_cases = [
+        (
+            Ok(MockRmsApi::switch_system_image_apply_fail(
+                &node_id,
+                "unknown inventory profile",
+            )),
+            "switch NVOS submission failed: operation rejected before dispatch: RMS returned failure for ApplySwitchSystemImage",
+        ),
+        (
+            Err(tonic::Status::invalid_argument("unknown hardware type").into()),
+            "switch NVOS submission failed: invalid argument: failed to submit NVOS update to RMS: ",
+        ),
+    ];
+    for (response, expected) in nvos_cases {
+        set_state(&fixture, &pool, nvos_state(None, false)).await?;
+        let calls = fixture.rms.apply_switch_system_image_calls().await.len();
+        fixture
+            .rms
+            .enqueue_apply_switch_system_image(response)
+            .await;
+        let failed = step(&fixture, &pool).await?;
+        assert_failed_starting_with(&failed, &format!("{prefix}{expected}"));
+        assert_eq!(step(&fixture, &pool).await?, failed);
+        assert_eq!(
+            fixture.rms.apply_switch_system_image_calls().await.len(),
+            calls + 1
+        );
+    }
     Ok(())
 }
 

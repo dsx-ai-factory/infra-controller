@@ -249,7 +249,7 @@ impl PreingestionManagerStatic {
 
         let job = match submission {
             Ok(job) => job,
-            Err(error) if rms_did_not_take_submission(&error) => {
+            Err(error) if should_resubmit(&error) => {
                 return self
                     .resubmit_switch_update(bmc, PreingestionState::CheckFirmware, error.into())
                     .await;
@@ -263,21 +263,25 @@ impl PreingestionManagerStatic {
                     .await;
             }
         };
-        // RMS reports a switch it gave no job, including one it rejected, as
-        // failed without a job ID. Nothing runs on the switch, so the update is
-        // resubmitted.
+        // RMS answered without a job for the switch: it rejected the switch,
+        // or accepted work that cannot be polled. A resubmission could overlap
+        // that work, so preingestion fails for the operator to reconcile, as
+        // rack compute-tray preingestion does for a failed RMS result.
+        let parent_job = job
+            .job_id
+            .map(|job_id| format!("; RMS returned parent job {job_id}"))
+            .unwrap_or_default();
         let switch = job.switches.into_iter().next();
         let Some(job_id) = switch.as_ref().and_then(|switch| switch.job_id.clone()) else {
             let detail = switch
                 .and_then(|switch| switch.error_message)
                 .unwrap_or_else(|| "RMS omitted the switch from its response".to_string());
             return self
-                .resubmit_switch_update(
+                .fail_switch_firmware(
                     bmc,
-                    PreingestionState::CheckFirmware,
-                    PreingestionManagerError::internal(format!(
-                        "RMS accepted the switch firmware-object update but returned no job for the switch: {detail}"
-                    )),
+                    format!(
+                        "RMS returned no job for the switch firmware-object update: {detail}{parent_job}; reconcile the RMS job before retrying pre-ingestion"
+                    ),
                 )
                 .await;
         };
@@ -447,7 +451,7 @@ impl PreingestionManagerStatic {
         };
         let job = match submission {
             Ok(job) => job,
-            Err(error) if rms_did_not_take_submission(&error) => {
+            Err(error) if should_resubmit(&error) => {
                 return self
                     .resubmit_switch_update(bmc, unsubmitted, error.into())
                     .await;
@@ -458,21 +462,19 @@ impl PreingestionManagerStatic {
                     .await;
             }
         };
-        // RMS reports a switch it gave no job as failed. Nothing runs on the
-        // switch, so the update is resubmitted.
-        let Some(job_id) = job
-            .switches
-            .into_iter()
-            .next()
-            .and_then(|switch| switch.job_id)
-        else {
+        // RMS answered without a job for the switch, including its parent job,
+        // so preingestion fails for the operator to reconcile rather than
+        // resubmit over work RMS may have accepted.
+        let switch = job.switches.into_iter().next();
+        let Some(job_id) = switch.as_ref().and_then(|switch| switch.job_id.clone()) else {
+            let detail = switch
+                .and_then(|switch| switch.error_message)
+                .unwrap_or_else(|| "RMS omitted the switch from its response".to_string());
             return self
-                .resubmit_switch_update(
+                .fail_switch_firmware(
                     bmc,
-                    unsubmitted,
-                    PreingestionManagerError::internal(
-                        "RMS accepted the switch NVOS update but returned no job for the switch"
-                            .to_string(),
+                    format!(
+                        "RMS returned no job for the switch NVOS update: {detail}; reconcile the RMS job before retrying pre-ingestion"
                     ),
                 )
                 .await;
@@ -811,7 +813,7 @@ impl PreingestionManagerStatic {
     }
 
     /// Restores the state saved before submission and returns `error`, so the
-    /// next iteration resubmits an update RMS did not take.
+    /// next iteration resubmits.
     async fn resubmit_switch_update(
         &self,
         bmc: SwitchBmc,
@@ -856,16 +858,21 @@ impl PreingestionManagerStatic {
     }
 }
 
-/// Whether a firmware-object or NVOS submission error shows that RMS did not
-/// take the request, so it can be resubmitted. Rack compute-tray preingestion
-/// and switch reprovisioning retry the same errors. Any other error fails
-/// preingestion: an invalid request would fail every resubmission, and after
-/// the submission deadline RMS may already be running the update.
-fn rms_did_not_take_submission(error: &ComponentManagerError) -> bool {
-    matches!(
-        error,
-        ComponentManagerError::Internal(_) | ComponentManagerError::RejectedBeforeDispatch(_)
-    )
+/// Whether the next iteration resubmits after a firmware-object or NVOS
+/// submission error. Only an internal error, such as RMS being unreachable,
+/// is resubmitted. Any other error fails preingestion:
+/// - RMS rejected the request. RMS does not say whether a rejection, such as
+///   an unknown inventory profile, is permanent, so the same request would
+///   likely be rejected on every iteration.
+/// - The request is invalid, so every resubmission would fail.
+/// - The submission passed its deadline, so RMS may already be running it.
+///
+/// Switch reprovisioning instead fails every firmware-object submission error
+/// and retries NVOS rejections. Preingestion runs unattended for each
+/// discovered switch, so it rides out an RMS outage rather than failing every
+/// switch submitted during it.
+fn should_resubmit(error: &ComponentManagerError) -> bool {
+    matches!(error, ComponentManagerError::Internal(_))
 }
 
 /// Describes a pre-ingestion switch to RMS. Its BMC MAC is the RMS node ID
