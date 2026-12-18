@@ -24,9 +24,11 @@ func GetSpectrumXCapabilitiesForMachines(ctx context.Context, tx *cdb.Tx, dbSess
 	if len(machineIDs) == 0 {
 		return byMachineID, nil
 	}
-	capabilities, _, err := cdbm.NewMachineCapabilityDAO(dbSession).GetAll(ctx, tx, machineIDs, nil,
-		cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeNetwork), nil, nil, nil, nil, nil,
-		cdb.GetTypedStrPtr(cdbm.MachineCapabilityDeviceTypeSpectrumX), nil, nil, nil, cutil.GetPtr(cdbp.TotalLimit), nil)
+	capabilities, _, err := cdbm.NewMachineCapabilityDAO(dbSession).GetAll(ctx, tx, cdbm.MachineCapabilityFilterInput{
+		MachineIDs:     machineIDs,
+		CapabilityType: cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeNetwork),
+		DeviceType:     cdb.GetTypedStrPtr(cdbm.MachineCapabilityDeviceTypeSpectrumX),
+	}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
 	if err != nil {
 		return nil, err
 	}
