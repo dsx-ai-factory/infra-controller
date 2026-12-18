@@ -3422,7 +3422,7 @@ async fn provider_grant_preserves_tenant_managed_prefix_ownership(
     let site = seed_tenant_managed_site_prefix(
         &env,
         tenant,
-        "10.123.0.0/24",
+        "10.123.0.0/23",
         SitePrefixLifecycleState::Ready,
     )
     .await;
@@ -3485,7 +3485,7 @@ async fn provider_grant_preserves_tenant_managed_prefix_ownership(
             after,
             vpc,
             Some(site),
-            "10.123.0.64/26",
+            "10.123.1.0/26",
         )))
         .await?;
 
@@ -3548,9 +3548,97 @@ async fn provider_grant_preserves_tenant_managed_prefix_ownership(
         ),
     )
     .await?;
-    assert_eq!(free, "10.123.0.128/26".parse::<IpNetwork>()?);
+    assert_eq!(free, "10.123.0.64/26".parse::<IpNetwork>()?);
     db::provider_ip_block::delete_allocation(&mut txn, allocation, provider_tenant).await?;
     txn.commit().await?;
+    Ok(())
+}
+
+#[crate::sqlx_test]
+async fn tenant_managed_vpc_prefix_cannot_consume_a_provider_grant(
+    pool: PgPool,
+) -> eyre::Result<()> {
+    use rpc::forge;
+
+    let env = create_test_env_with_overrides(pool, tenant_prefix_overlap_overrides(true)).await;
+    let mut txn = env.pool.txn_begin().await?;
+    db::site_prefix::reconcile_configured(&mut txn, &env.config.site_fabric_prefixes).await?;
+    txn.commit().await?;
+    let owner = "provider-owner";
+    let other = "byo-owner";
+    for tenant in [owner, other] {
+        create_overlap_tenant(&env, tenant).await?;
+    }
+    let provider_vpc = create_fnn_vpc_for_tenant(&env, owner, "provider", Some("OVERLAP")).await;
+    let byo_vpc = create_fnn_vpc_for_tenant(&env, other, "BYO", Some("OVERLAP")).await;
+    let cidr = "10.123.0.0/24";
+    let id = || rpc::common::Uuid {
+        value: uuid::Uuid::new_v4().to_string(),
+    };
+    let source = id();
+    let grant = id();
+    let selection = forge::ProviderPrefixSelection {
+        value: Some(forge::provider_prefix_selection::Value::PrefixLength(24)),
+    };
+    env.api
+        .register_provider_ip_source(Request::new(forge::RegisterProviderIpSourceRequest {
+            id: Some(source.clone()),
+            prefix: cidr.into(),
+            routing_type: forge::ProviderIpRoutingType::DatacenterOnly as i32,
+            site_prefix_id: None,
+        }))
+        .await?;
+    env.api
+        .create_provider_ip_allocation(Request::new(forge::CreateProviderIpAllocationRequest {
+            allocation_id: Some(id()),
+            tenant_organization_id: owner.into(),
+            grants: vec![forge::ProviderIpGrantRequest {
+                id: Some(grant.clone()),
+                source_id: Some(source),
+                constraint_id: Some(id()),
+                selection: Some(selection.clone()),
+                ..Default::default()
+            }],
+        }))
+        .await?;
+    for (tenant, vpc) in [(other, byo_vpc), (owner, provider_vpc)] {
+        let site =
+            seed_tenant_managed_site_prefix(&env, tenant, cidr, SitePrefixLifecycleState::Ready)
+                .await;
+        let err = env
+            .api
+            .create_vpc_prefix(Request::new(site_prefix_child_request(
+                VpcPrefixId::new(),
+                vpc,
+                Some(site),
+                "10.123.0.64/26",
+            )))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code(),
+            tonic::Code::FailedPrecondition,
+            "{tenant}: {err}"
+        );
+        assert!(
+            err.message().contains("overlaps a provider grant"),
+            "{tenant}: {err}"
+        );
+    }
+
+    let allocated = env
+        .api
+        .create_vpc_prefix_from_ip_block(Request::new(forge::CreateVpcPrefixFromIpBlockRequest {
+            vpc_prefix: Some(VpcPrefixCreationRequest {
+                vpc_id: Some(provider_vpc),
+                ..Default::default()
+            }),
+            grant_id: Some(grant),
+            selection: Some(selection),
+        }))
+        .await?
+        .into_inner();
+    assert_eq!(allocated.config.unwrap().prefix, cidr);
     Ok(())
 }
 

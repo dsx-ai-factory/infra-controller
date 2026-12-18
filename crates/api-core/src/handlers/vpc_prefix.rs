@@ -533,17 +533,16 @@ async fn create_prefix(
 
     let grant_id = match grant {
         Some(id) => Some(id),
-        None if selected_site_prefix
-            .as_ref()
-            .is_some_and(|sp| sp.status.authority == SitePrefixAuthority::TenantManaged) =>
-        {
-            None
-        }
         None => {
+            // A tenant-managed prefix keeps its own lineage and cannot use reserved grant space.
+            let eligible_vpc = selected_site_prefix
+                .as_ref()
+                .is_none_or(|sp| sp.status.authority == SitePrefixAuthority::OperatorManaged)
+                .then_some(vpc.id);
             let adopted: Vec<_> = segment_prefixes.iter().map(|prefix| prefix.id).collect();
             let inferred = ::db::provider_ip_block::grant_for_prefix(
                 &mut txn,
-                Some(vpc.id),
+                eligible_vpc,
                 new_prefix.config.prefix,
                 &adopted,
             )

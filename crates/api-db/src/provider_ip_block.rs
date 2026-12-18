@@ -898,18 +898,19 @@ async fn grants_for_explicit_prefix(
 }
 
 /// Legacy explicit-CIDR writers participate once a grant covers their space.
+/// Without an eligible VPC, any overlap with a grant is rejected.
 /// A wrapping VPC prefix may retain direct Subnets accepted by its own adoption checks.
 pub async fn grant_for_prefix(
     conn: &mut PgConnection,
-    vpc: Option<VpcId>,
+    eligible_vpc: Option<VpcId>,
     prefix: IpNetwork,
     adopted: &[NetworkPrefixId],
 ) -> DatabaseResult<Option<(Uuid, Option<SitePrefixId>)>> {
     let ids = grants_for_explicit_prefix(&mut *conn, prefix).await?;
-    match (ids.as_slice(), vpc) {
+    match (ids.as_slice(), eligible_vpc) {
         ([], _) => Ok(None),
         (_, None) => Err(DatabaseError::FailedPrecondition(format!(
-            "prefix {prefix} overlaps a provider grant reserved for tenant VPCs"
+            "prefix {prefix} overlaps a provider grant"
         ))),
         ([id], Some(vpc)) => {
             let (_, site_prefix) = select_for_vpc_with_adoption(
