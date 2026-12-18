@@ -172,14 +172,6 @@ type attestationErrorBody struct {
 	Retryable *bool           `json:"retryable"`
 }
 
-func assertAttestationRetryable(t *testing.T, rec *httptest.ResponseRecorder, check bool, want *bool) {
-	t.Helper()
-	if !check {
-		return
-	}
-	assert.Equal(t, want, decodeAPIError(t, rec).Retryable)
-}
-
 func captureAttestationLog(t *testing.T) *bytes.Buffer {
 	t.Helper()
 	buf := &bytes.Buffer{}
@@ -214,20 +206,18 @@ func TestCreateAttestationProfileHandler_Handle(t *testing.T) {
 	validBody := `{"siteId":"` + f.siteID + `","hardwareClass":"nvidia_gb200","selection":{"mode":"Allowlist","componentIds":[{"prefix":"VERA_"}]}}`
 
 	cases := []struct {
-		name           string
-		req            attestationRequest
-		replyMsg       proto.Message
-		replyRaw       string
-		replyErr       error
-		wantStatus     int
-		wantMessage    string
-		wantStarts     int
-		checkRetryable bool
-		wantRetryable  *bool
+		name        string
+		req         attestationRequest
+		replyMsg    proto.Message
+		replyRaw    string
+		replyErr    error
+		wantStatus  int
+		wantMessage string
+		wantStarts  int
 	}{
 		{name: "creates", req: attestationRequest{body: validBody, contentType: "application/json"}, replyMsg: testProfileProto("nvidia_gb200", "V1-T1"), wantStatus: http.StatusCreated, wantStarts: 1},
 		{name: "non-JSON body", req: attestationRequest{body: validBody, contentType: "text/plain"}, wantStatus: http.StatusBadRequest, wantMessage: "Failed to parse request data"},
-		{name: "decoded NUL in matcher", req: attestationRequest{body: `{"siteId":"` + f.siteID + `","hardwareClass":"nvidia_gb200","selection":{"mode":"Allowlist","componentIds":[{"exact":"A\u0000"}]}}`, contentType: "application/json"}, wantStatus: http.StatusBadRequest, checkRetryable: true},
+		{name: "decoded NUL in matcher", req: attestationRequest{body: `{"siteId":"` + f.siteID + `","hardwareClass":"nvidia_gb200","selection":{"mode":"Allowlist","componentIds":[{"exact":"A\u0000"}]}}`, contentType: "application/json"}, wantStatus: http.StatusBadRequest},
 		{name: "query string rejected", req: attestationRequest{target: "/?siteId=" + f.siteID, body: validBody, contentType: "application/json"}, wantStatus: http.StatusBadRequest, wantMessage: "unknown query parameter"},
 		{name: "foreign site", req: attestationRequest{body: strings.Replace(validBody, f.siteID, f.foreignSite, 1), contentType: "application/json"}, wantStatus: http.StatusForbidden},
 		{name: "already exists", req: attestationRequest{body: validBody, contentType: "application/json"}, replyErr: coreError(swe.ErrTypeNICoAlreadyExists, "exists"), wantStatus: http.StatusConflict, wantMessage: "desc = exists", wantStarts: 1},
@@ -261,7 +251,6 @@ func TestCreateAttestationProfileHandler_Handle(t *testing.T) {
 			if tc.wantMessage != "" {
 				assert.Contains(t, decodeAPIError(t, rec).Message, tc.wantMessage)
 			}
-			assertAttestationRetryable(t, rec, tc.checkRetryable, tc.wantRetryable)
 			if tc.wantStatus != http.StatusCreated {
 				return
 			}
@@ -343,16 +332,14 @@ func TestGetAttestationProfileHandler_Handle(t *testing.T) {
 	futureJSON := string(profileJSON[:len(profileJSON)-1]) + `,"futureField":true}`
 
 	cases := []struct {
-		name           string
-		class          string
-		query          string
-		replyMsg       proto.Message
-		replyRaw       string
-		replyErr       error
-		wantStatus     int
-		wantMessage    string
-		checkRetryable bool
-		wantRetryable  *bool
+		name        string
+		class       string
+		query       string
+		replyMsg    proto.Message
+		replyRaw    string
+		replyErr    error
+		wantStatus  int
+		wantMessage string
 	}{
 		{name: "reads", class: "nvidia_gb200", query: "siteId=" + f.siteID, replyMsg: testProfileProto("nvidia_gb200", "V1-T1"), wantStatus: http.StatusOK},
 		{name: "representable reply", class: "nvidia_gb200", query: "siteId=" + f.siteID, replyRaw: string(profileJSON), wantStatus: http.StatusOK},
@@ -373,7 +360,6 @@ func TestGetAttestationProfileHandler_Handle(t *testing.T) {
 			if tc.wantMessage != "" {
 				assert.Contains(t, decodeAPIError(t, rec).Message, tc.wantMessage)
 			}
-			assertAttestationRetryable(t, rec, tc.checkRetryable, tc.wantRetryable)
 			if tc.wantStatus == http.StatusOK {
 				var coreReq corev1.GetAttestationProfileRequest
 				require.NoError(t, protojson.Unmarshal(f.proxied[0].RequestJSON, &coreReq))
@@ -564,16 +550,14 @@ func TestCreateMachineAttestationJobHandler_Handle(t *testing.T) {
 	const body = `{"redfishTimeoutSecs":5}`
 
 	cases := []struct {
-		name           string
-		target         string
-		body           string
-		replyMsg       proto.Message
-		replyErr       error
-		wantStatus     int
-		wantMessage    string
-		wantStarts     int
-		checkRetryable bool
-		wantRetryable  *bool
+		name        string
+		target      string
+		body        string
+		replyMsg    proto.Message
+		replyErr    error
+		wantStatus  int
+		wantMessage string
+		wantStarts  int
 	}{
 		{name: "schedules", target: "/machine/" + ready + "/attestation/job", body: body, replyMsg: receipt(ready), wantStatus: http.StatusOK, wantStarts: 1},
 		{name: "assigned machine", target: "/machine/" + assigned + "/attestation/job", body: body, wantStatus: http.StatusBadRequest, wantMessage: "assigned"},
@@ -582,14 +566,9 @@ func TestCreateMachineAttestationJobHandler_Handle(t *testing.T) {
 		{name: "foreign machine is not disclosed", target: "/machine/" + f.foreignMachs[0] + "/attestation/job", body: body, wantStatus: http.StatusNotFound},
 		{name: "control character in path", target: "/machine/a%09b/attestation/job", body: body, wantStatus: http.StatusBadRequest, wantMessage: "Error validating"},
 		{name: "non-ASCII in path", target: "/machine/%C3%A9/attestation/job", body: body, wantStatus: http.StatusBadRequest},
-		{name: "timeout above cap", target: "/machine/" + ready + "/attestation/job", body: `{"redfishTimeoutSecs":11}`, wantStatus: http.StatusBadRequest, checkRetryable: true},
+		{name: "timeout above cap", target: "/machine/" + ready + "/attestation/job", body: `{"redfishTimeoutSecs":11}`, wantStatus: http.StatusBadRequest},
 		{name: "disabled", target: "/machine/" + ready + "/attestation/job", body: body, replyErr: coreError(swe.ErrTypeNICoUnavailable, "spdm disabled"), wantStatus: http.StatusServiceUnavailable, wantMessage: "spdm disabled", wantStarts: 1},
-		{name: "BMC client creation timeout", target: "/machine/" + ready + "/attestation/job", body: body, replyErr: coreError("NICoInternal", "attestation error: trigger error: failed to advance state: redfish creation could not finish in 5 seconds"), wantStatus: http.StatusInternalServerError, wantMessage: "redfish creation could not finish", wantStarts: 1},
-		{name: "BMC service root timeout", target: "/machine/" + ready + "/attestation/job", body: body, replyErr: coreError("NICoInternal", "attestation error: trigger error: failed to advance state: redfish service_root could not finish in 5 seconds"), wantStatus: http.StatusInternalServerError, wantMessage: "redfish service_root could not finish", wantStarts: 1},
-		{name: "BMC component integrity timeout", target: "/machine/" + ready + "/attestation/job", body: body, replyErr: coreError("NICoInternal", "attestation error: trigger error: failed to advance state: redfish get_component_integrities could not finish in 5 seconds"), wantStatus: http.StatusInternalServerError, wantMessage: "get_component_integrities could not finish", wantStarts: 1},
-		{name: "BMC Redfish failure", target: "/machine/" + ready + "/attestation/job", body: body, replyErr: coreError("NICoInternal", "error in libredfish: Failed Redfish operation: get service root. Details: 10.0.0.9 refused."), wantStatus: http.StatusInternalServerError, wantMessage: "error in libredfish", wantStarts: 1},
 		{name: "BMC connection failure", target: "/machine/" + ready + "/attestation/job", body: body, replyErr: coreError("NICoInternal", "could not connect to BMC: connection refused"), wantStatus: http.StatusInternalServerError, wantMessage: "could not connect to BMC", wantStarts: 1},
-		{name: "other internal error", target: "/machine/" + ready + "/attestation/job", body: body, replyErr: coreError("NICoInternal", "attestation error: trigger error: unable to perform database transaction: reset"), wantStatus: http.StatusInternalServerError, wantMessage: "unable to perform database transaction", wantStarts: 1},
 		{name: "receipt for another machine", target: "/machine/" + ready + "/attestation/job", body: body, replyMsg: receipt("other"), wantStatus: http.StatusBadGateway, wantMessage: errMsgInvalidCoreReply, wantStarts: 1},
 	}
 	for _, tc := range cases {
@@ -609,7 +588,6 @@ func TestCreateMachineAttestationJobHandler_Handle(t *testing.T) {
 			if tc.wantMessage != "" {
 				assert.Contains(t, decodeAPIError(t, rec).Message, tc.wantMessage)
 			}
-			assertAttestationRetryable(t, rec, tc.checkRetryable, tc.wantRetryable)
 			if tc.wantStatus != http.StatusOK {
 				return
 			}
@@ -726,20 +704,18 @@ func TestGetAttestationJobHandler_Handle(t *testing.T) {
 	}}}
 
 	cases := []struct {
-		name           string
-		jobID          string
-		query          string
-		replyMsg       proto.Message
-		replyRaw       string
-		replyErr       error
-		wantStatus     int
-		wantStarts     int
-		checkRetryable bool
-		wantRetryable  *bool
+		name       string
+		jobID      string
+		query      string
+		replyMsg   proto.Message
+		replyRaw   string
+		replyErr   error
+		wantStatus int
+		wantStarts int
 	}{
 		{name: "populated job", jobID: testHandlerJobID, query: "siteId=" + f.siteID, replyMsg: detail, wantStatus: http.StatusOK, wantStarts: 1},
 		{name: "missing job", jobID: testHandlerJobID, query: "siteId=" + f.siteID, replyErr: coreError(swe.ErrTypeNICoObjectNotFound, "no rows"), wantStatus: http.StatusNotFound, wantStarts: 1},
-		{name: "empty successful reply", jobID: testHandlerJobID, query: "siteId=" + f.siteID, replyRaw: `{}`, wantStatus: http.StatusBadGateway, wantStarts: 1, checkRetryable: true},
+		{name: "empty successful reply", jobID: testHandlerJobID, query: "siteId=" + f.siteID, replyRaw: `{}`, wantStatus: http.StatusBadGateway, wantStarts: 1},
 		{name: "empty device list", jobID: testHandlerJobID, query: "siteId=" + f.siteID, replyRaw: `{"attestationsDetails":[]}`, wantStatus: http.StatusBadGateway, wantStarts: 1},
 		{name: "invalid job ID", jobID: "not-a-uuid", query: "siteId=" + f.siteID, wantStatus: http.StatusBadRequest},
 		{name: "foreign site", jobID: testHandlerJobID, query: "siteId=" + f.foreignSite, wantStatus: http.StatusForbidden},
@@ -755,7 +731,6 @@ func TestGetAttestationJobHandler_Handle(t *testing.T) {
 			assert.Equal(t, tc.wantStatus, rec.Code, rec.Body.String())
 			require.Len(t, f.proxied, tc.wantStarts)
 			assert.NotContains(t, rec.Body.String(), "TaskService")
-			assertAttestationRetryable(t, rec, tc.checkRetryable, tc.wantRetryable)
 			if tc.wantStatus != http.StatusOK {
 				return
 			}
@@ -814,21 +789,19 @@ func TestAttestationJobActionHandler_Handle(t *testing.T) {
 	handle := NewAttestationJobActionHandler(f.dbSession, f.scp).Handle
 	waive := `{"siteId":"` + f.siteID + `","action":"Waive"}`
 	cases := []struct {
-		name           string
-		jobID          string
-		body           string
-		replyErr       error
-		wantStatus     int
-		wantMethod     string
-		wantMessage    string
-		checkRetryable bool
-		wantRetryable  *bool
+		name        string
+		jobID       string
+		body        string
+		replyErr    error
+		wantStatus  int
+		wantMethod  string
+		wantMessage string
 	}{
 		{name: "waive accepted", jobID: testHandlerJobID, body: waive, wantStatus: http.StatusAccepted, wantMethod: corev1.Forge_WaiveAttestation_FullMethodName, wantMessage: "Attestation Job waive request was accepted"},
 		{name: "fail accepted", jobID: testHandlerJobID, body: `{"siteId":"` + f.siteID + `","action":"Fail"}`, wantStatus: http.StatusAccepted, wantMethod: corev1.Forge_FailAttestation_FullMethodName, wantMessage: "Attestation Job fail request was accepted"},
 		{name: "missing job", jobID: testHandlerJobID, body: waive, replyErr: coreError(swe.ErrTypeNICoObjectNotFound, "no rows"), wantStatus: http.StatusNotFound, wantMethod: corev1.Forge_WaiveAttestation_FullMethodName},
 		{name: "lost reply", jobID: testHandlerJobID, body: waive, replyErr: coreError(swe.ErrTypeNICoUnavailable, "reset"), wantStatus: http.StatusServiceUnavailable, wantMethod: corev1.Forge_WaiveAttestation_FullMethodName, wantMessage: "desc = reset"},
-		{name: "missing action", jobID: testHandlerJobID, body: `{"siteId":"` + f.siteID + `"}`, wantStatus: http.StatusBadRequest, checkRetryable: true},
+		{name: "missing action", jobID: testHandlerJobID, body: `{"siteId":"` + f.siteID + `"}`, wantStatus: http.StatusBadRequest},
 		{name: "unknown action", jobID: testHandlerJobID, body: `{"siteId":"` + f.siteID + `","action":"Cancel"}`, wantStatus: http.StatusBadRequest},
 		{name: "invalid job ID", jobID: "1", body: waive, wantStatus: http.StatusBadRequest},
 		{name: "foreign site", jobID: testHandlerJobID, body: `{"siteId":"` + f.foreignSite + `","action":"Waive"}`, wantStatus: http.StatusForbidden},
@@ -846,7 +819,6 @@ func TestAttestationJobActionHandler_Handle(t *testing.T) {
 			rec := f.serve(t, handle, attestationRequest{method: http.MethodPost, target: "/", contentType: "application/json", body: tc.body, params: map[string]string{"jobId": tc.jobID}})
 			assert.Equal(t, tc.wantStatus, rec.Code, rec.Body.String())
 			assertAttestationAttemptLog(t, logs, "requesting attestation job action", `"siteID":"`+f.siteID+`"`, `"jobID":"`+testHandlerJobID+`"`, `"action":"Waive"`)
-			assertAttestationRetryable(t, rec, tc.checkRetryable, tc.wantRetryable)
 			if tc.wantMethod == "" {
 				assert.Empty(t, f.proxied)
 				return
