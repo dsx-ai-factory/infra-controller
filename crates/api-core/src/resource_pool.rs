@@ -55,6 +55,39 @@ const MAX_CONCURRENT_POOL_OBSERVATIONS: usize = 8;
 // use the shared client's ten-second deadline.
 const DEFINITION_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Prefer an ordinary seed for first registration. Also check configured fabric
+/// ranges before provider discovery because PKey initialization will apply them as growth.
+pub(crate) fn initial_eligibility(
+    name: &str,
+    seed: Option<&ResourcePoolDef>,
+    fabric: Option<&ResourcePoolDef>,
+) -> eyre::Result<ResourcePoolEligibility> {
+    let definition = seed
+        .or(fabric)
+        .ok_or_else(|| eyre::eyre!("resource pool {name:?} has no seed definition"))?;
+    let eligibility = ResourcePoolEligibility::try_from(definition.clone())
+        .wrap_err_with(|| format!("checking resource pool {name:?} seed"))?;
+    if seed.is_some()
+        && let Some(fabric) = fabric
+    {
+        ResourcePoolEligibility::try_from(fabric.clone())
+            .wrap_err_with(|| format!("checking resource pool {name:?} fabric ranges"))?;
+    }
+    Ok(eligibility)
+}
+
+/// A pool without a binding belongs to Integrated if it has stored values or a seed.
+pub(crate) async fn has_integrated_inventory(database: &PgPool, name: &str) -> eyre::Result<bool> {
+    let context = || format!("checking Integrated inventory for resource pool {name:?}");
+    tokio::time::timeout(
+        DEFINITION_READ_TIMEOUT,
+        db::resource_pool::has_values_or_definition(database, name),
+    )
+    .await
+    .wrap_err_with(context)?
+    .wrap_err_with(context)
+}
+
 /// `ResourcePoolMonitor` resolves the registry, registers remote pools, and
 /// starts recovery and cleanup sampling. It also reads local inventory and
 /// remote statistics for admin inspection and metrics, reusing the same
@@ -265,25 +298,10 @@ impl ResourcePoolMonitor {
             .await?;
             return Ok(());
         };
-        let definition =
-            registration::resume(&self.database, backend, binding, latest.revision).await?;
-        // A saved acknowledgement does not contact the provider running now.
-        // Its alias must still identify the saved authority, pool ID, and value domain.
-        let description = Box::pin(backend.describe(v1::DescribeRequest {
-            pool_alias: binding.remote_pool.clone(),
-        }))
-        .await?;
-        let pool = definition
-            .pool
-            .as_ref()
-            .ok_or_else(|| eyre::eyre!("resource pool definition has no provider identity"))?;
-        eyre::ensure!(
-            description.authority_id == pool.authority_id
-                && description.pool_id == pool.pool_id
-                && description.value_domain == definition.value_domain,
-            "resource pool `{}` provider differs from its accepted definition",
-            binding.pool_name,
-        );
+        // A pending Define can still cause a write. Verify its destination before
+        // replay, even if the configured endpoint now serves a different provider.
+        registration::verify_provider_identity(backend, binding, Some(&latest)).await?;
+        registration::resume(&self.database, backend, binding, latest.revision).await?;
         Ok(())
     }
 

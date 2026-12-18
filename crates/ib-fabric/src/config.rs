@@ -167,12 +167,14 @@ pub struct IbFabricDefinition {
     /// Note that editing the pkey ranges will never shrink the currently defined
     /// ranges. It can only be used to expand the range
     pub pkeys: Vec<model::resource_pool::define::Range>,
-    /// Name from `resource_pool_backends` for this fabric's PKeys. Omission
-    /// uses Integrated; v2.4 rejects a selected gRPC backend at startup.
+    /// Name from `resource_pool_backends` for this fabric's PKeys. When enabled,
+    /// the fabric inherits both omitted selectors from its ordinary PKey pool
+    /// if declared. Otherwise the default backend is Integrated. Explicit
+    /// selectors must agree with that pool only when the fabric is enabled.
     #[serde(default)]
     pub backend: Option<String>,
-    /// Provider lookup name. Omission uses `ib_fabrics.<fabric>.pkey`;
-    /// Integrated also requires that logical name when supplied explicitly.
+    /// Provider lookup name. Defaults to `ib_fabrics.<fabric>.pkey` unless
+    /// inherited from the ordinary pool. Integrated requires that logical name.
     #[serde(default)]
     pub remote_pool: Option<String>,
 }
