@@ -444,6 +444,35 @@ func TestBatchCreateInstanceHandler_Handle(t *testing.T) {
 	mcNvlType := common.TestBuildMachineCapability(t, dbSession, nil, &ist1.ID, cdbm.MachineCapabilityTypeGPU, "NVIDIA GB200", nil, nil, cutil.GetPtr("NVIDIA"), cutil.GetPtr(4), (*cdbm.MachineCapabilityDeviceType)(cdb.GetTypedStrPtr(cdbm.MachineCapabilityDeviceTypeNVLink)), nil)
 	assert.NotNil(t, mcNvlType)
 
+	// VPC with a default NVLink Logical Partition, and dedicated inventory for each way an Instance Type
+	// GPU Capability can describe NVLink GPUs
+	nvllpDefault := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-default", cutil.GetPtr("Test default NVLink Logical Partition"), nil, tnOrg, st1, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
+	vpcNvlDefault := testInstanceBuildVPC(t, dbSession, "test-vpc-nvlink-default", ip, tn1, st1, cutil.GetPtr(uuid.New()), nil, cutil.GetPtr(cdbm.VpcEthernetVirtualizer), &nvllpDefault.ID, cdbm.VpcStatusReady, tnu1)
+	subnetNvlDefault := testInstanceBuildSubnet(t, dbSession, "test-subnet-nvlink-default", tn1, vpcNvlDefault, cutil.GetPtr(uuid.New()), cdbm.SubnetStatusReady, tnu1)
+	nvlDeviceType := cutil.GetPtr(cdbm.MachineCapabilityDeviceTypeNVLink)
+	nonNvlDeviceType := cutil.GetPtr(cdbm.MachineCapabilityDeviceType(""))
+	// Binds this test's fixtures, and keeps each Instance Type's Machines on their own NVLink domain
+	buildNvlDefaultInstanceType := func(name string, gpuCount *int, gpuDeviceType *cdbm.MachineCapabilityDeviceType, machineGPUDeviceTypes ...*cdbm.MachineCapabilityDeviceType) (*cdbm.InstanceType, map[string]int) {
+		buildMachine := func() *cdbm.Machine {
+			return testBatchBuildMachineWithNVLinkDomain(t, dbSession, ip.ID, st1.ID, "nvlink-domain-"+name)
+		}
+		return testInstanceBuildNVLinkInstanceType(t, dbSession, ip, st1, al1, ipu, name, gpuCount, gpuDeviceType, buildMachine, machineGPUDeviceTypes...)
+	}
+	istNvlTyped, nvlTypedGPUs := buildNvlDefaultInstanceType("test-instance-type-nvlink-typed", cutil.GetPtr(4), nvlDeviceType, nvlDeviceType, nvlDeviceType)
+	istNvlUncounted, nvlUncountedGPUs := buildNvlDefaultInstanceType("test-instance-type-nvlink-uncounted", nil, nvlDeviceType, nvlDeviceType, nvlDeviceType)
+	istGpuUntyped, gpuUntypedGPUs := buildNvlDefaultInstanceType("test-instance-type-gpu-untyped", cutil.GetPtr(4), nil, nvlDeviceType, nonNvlDeviceType)
+	// Instance Type that only counts 2 of each Machine's 4 NVLink GPUs
+	istNvlUndercounted, nvlUndercountedGPUs := buildNvlDefaultInstanceType("test-instance-type-nvlink-undercounted", cutil.GetPtr(2), nvlDeviceType, nvlDeviceType, nvlDeviceType)
+	// Dedicated inventory for explicit NVLink Interfaces, so rejected requests always have Machines available
+	istNvlUncountedExplicit, _ := buildNvlDefaultInstanceType("test-instance-type-nvlink-uncounted-explicit", nil, nvlDeviceType, nvlDeviceType, nvlDeviceType)
+	istGpuUntypedExplicit, _ := buildNvlDefaultInstanceType("test-instance-type-gpu-untyped-explicit", cutil.GetPtr(4), nil, nvlDeviceType, nvlDeviceType)
+	// Instance Type whose 4 NVLink GPUs are split across two Capabilities
+	istNvlMultiCap, _ := buildNvlDefaultInstanceType("test-instance-type-nvlink-multicap", cutil.GetPtr(2), nvlDeviceType, nvlDeviceType, nvlDeviceType)
+	common.TestBuildMachineCapability(t, dbSession, nil, &istNvlMultiCap.ID, cdbm.MachineCapabilityTypeGPU, "NVIDIA GB300", nil, nil, cutil.GetPtr("NVIDIA"), cutil.GetPtr(2), nvlDeviceType, nil)
+	// Keep the out-of-range index within the request-level range of 0 through 3.
+	istNvlMultiCapOutOfRange, _ := buildNvlDefaultInstanceType("test-instance-type-nvlink-multicap-out-of-range", cutil.GetPtr(1), nvlDeviceType, nvlDeviceType, nvlDeviceType)
+	common.TestBuildMachineCapability(t, dbSession, nil, &istNvlMultiCapOutOfRange.ID, cdbm.MachineCapabilityTypeGPU, "NVIDIA GB300", nil, nil, cutil.GetPtr("NVIDIA"), cutil.GetPtr(1), nvlDeviceType, nil)
+
 	// DPU Extension Service for testing DPU Extension Service Deployments
 	desVersion1 := "V1-T1761856992374052"
 	desVersion2 := "V2-T1761856992374052"
@@ -594,6 +623,55 @@ func TestBatchCreateInstanceHandler_Handle(t *testing.T) {
 	require.NoError(t, baselineErr)
 
 	dhcpOptionSet := testBuildDhcpOptionSet(t, &dhcpOptionSetFixture{dbSession: dbSession, site: st1, user: tnu1}, "instance-boot", tn1)
+
+	// Each "<partition>/<deviceInstance>" binding for the Instance's Machine must appear in the response,
+	// the database, and the Core request
+	checkVpcDefaultNVLinkInterfaces := func(machineNvlGPUs map[string]int) func(t *testing.T, response []model.APIInstance) {
+		return func(t *testing.T, response []model.APIInstance) {
+			coreReqs := map[string]*corev1.InstanceAllocationRequest{}
+			for _, call := range tsc.Calls {
+				if call.Method == "ExecuteWorkflow" && call.Arguments[2] == "CreateInstances" {
+					for _, instReq := range call.Arguments[3].(*corev1.BatchInstanceAllocationRequest).InstanceRequests {
+						coreReqs[instReq.InstanceId.GetValue()] = instReq
+					}
+				}
+			}
+
+			require.Len(t, response, len(machineNvlGPUs))
+			for _, inst := range response {
+				require.NotNil(t, inst.MachineID)
+				nvlGPUs, ok := machineNvlGPUs[*inst.MachineID]
+				require.True(t, ok, "Instance %s is on unexpected Machine %s", inst.ID, *inst.MachineID)
+				want := []string{}
+				for deviceInstance := range nvlGPUs {
+					want = append(want, fmt.Sprintf("%s/%d", nvllpDefault.ID, deviceInstance))
+				}
+
+				got := []string{}
+				for _, nvlifc := range inst.NVLinkInterfaces {
+					got = append(got, fmt.Sprintf("%s/%d", nvlifc.NVLinkLogicalPartitionID, nvlifc.DeviceInstance))
+				}
+				assert.ElementsMatch(t, want, got, "response NVLink Interfaces for Instance %s", inst.ID)
+
+				rows, _, err := cdbm.NewNVLinkInterfaceDAO(dbSession).GetAll(ctx, nil, cdbm.NVLinkInterfaceFilterInput{InstanceIDs: []uuid.UUID{uuid.MustParse(inst.ID)}}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
+				require.NoError(t, err)
+				got = []string{}
+				for _, row := range rows {
+					got = append(got, fmt.Sprintf("%s/%d", row.NVLinkLogicalPartitionID, row.DeviceInstance))
+					assert.Equal(t, cutil.GetPtr("NVIDIA GB200"), row.Device, "stored NVLink Interface device for Instance %s", inst.ID)
+				}
+				assert.ElementsMatch(t, want, got, "stored NVLink Interfaces for Instance %s", inst.ID)
+
+				instReq, ok := coreReqs[inst.ID]
+				require.True(t, ok, "no Core request for Instance %s", inst.ID)
+				got = []string{}
+				for _, gpuConfig := range instReq.Config.GetNvlink().GetGpuConfigs() {
+					got = append(got, fmt.Sprintf("%s/%d", gpuConfig.GetLogicalPartitionId().GetValue(), gpuConfig.GetDeviceInstance()))
+				}
+				assert.ElementsMatch(t, want, got, "Core NVLink GPU configs for Instance %s", inst.ID)
+			}
+		}
+	}
 
 	tests := []batchCase{
 		{
@@ -1653,6 +1731,223 @@ func TestBatchCreateInstanceHandler_Handle(t *testing.T) {
 				respCode: http.StatusCreated,
 			},
 			wantErr: false,
+		},
+		{
+			name: "test batch instance create API endpoint assigns Instance Type NVLink GPUs to the VPC default NVLink Logical Partition",
+			fields: fields{
+				dbSession: dbSession,
+				tc:        tc,
+				scp:       scp,
+				cfg:       cfg,
+			},
+			args: args{
+				reqData: &model.APIBatchInstanceCreateRequest{
+					NamePrefix:     "test-batch-nvlink-typed-default",
+					Count:          2,
+					TenantID:       tn1.ID.String(),
+					InstanceTypeID: istNvlTyped.ID.String(),
+					VpcID:          vpcNvlDefault.ID.String(),
+					Interfaces:     createInterfacesForCount(2, subnetNvlDefault.ID.String()),
+					IpxeScript:     cutil.GetPtr("test script"),
+				},
+				reqOrg:   tnOrg,
+				reqUser:  tnu1,
+				respCode: http.StatusCreated,
+			},
+			checkResponse: checkVpcDefaultNVLinkInterfaces(nvlTypedGPUs),
+		},
+		{
+			name: "test batch instance create API endpoint assigns all of each Machine's NVLink GPUs to the VPC default NVLink Logical Partition when Instance Type counts fewer NVLink GPUs",
+			fields: fields{
+				dbSession: dbSession,
+				tc:        tc,
+				scp:       scp,
+				cfg:       cfg,
+			},
+			args: args{
+				reqData: &model.APIBatchInstanceCreateRequest{
+					NamePrefix:     "test-batch-nvlink-undercounted-default",
+					Count:          2,
+					TenantID:       tn1.ID.String(),
+					InstanceTypeID: istNvlUndercounted.ID.String(),
+					VpcID:          vpcNvlDefault.ID.String(),
+					Interfaces:     createInterfacesForCount(2, subnetNvlDefault.ID.String()),
+					IpxeScript:     cutil.GetPtr("test script"),
+				},
+				reqOrg:   tnOrg,
+				reqUser:  tnu1,
+				respCode: http.StatusCreated,
+			},
+			checkResponse: checkVpcDefaultNVLinkInterfaces(nvlUndercountedGPUs),
+		},
+		{
+			name: "test batch instance create API endpoint assigns Machine NVLink GPUs to the VPC default NVLink Logical Partition when Instance Type NVLink GPU has no count",
+			fields: fields{
+				dbSession: dbSession,
+				tc:        tc,
+				scp:       scp,
+				cfg:       cfg,
+			},
+			args: args{
+				reqData: &model.APIBatchInstanceCreateRequest{
+					NamePrefix:     "test-batch-nvlink-uncounted-default",
+					Count:          2,
+					TenantID:       tn1.ID.String(),
+					InstanceTypeID: istNvlUncounted.ID.String(),
+					VpcID:          vpcNvlDefault.ID.String(),
+					Interfaces:     createInterfacesForCount(2, subnetNvlDefault.ID.String()),
+					IpxeScript:     cutil.GetPtr("test script"),
+				},
+				reqOrg:   tnOrg,
+				reqUser:  tnu1,
+				respCode: http.StatusCreated,
+			},
+			checkResponse: checkVpcDefaultNVLinkInterfaces(nvlUncountedGPUs),
+		},
+		{
+			name: "test batch instance create API endpoint assigns each Machine's NVLink GPUs to the VPC default NVLink Logical Partition when Instance Type GPU has no device type",
+			fields: fields{
+				dbSession: dbSession,
+				tc:        tc,
+				scp:       scp,
+				cfg:       cfg,
+			},
+			args: args{
+				reqData: &model.APIBatchInstanceCreateRequest{
+					NamePrefix:     "test-batch-gpu-untyped-default",
+					Count:          2,
+					TenantID:       tn1.ID.String(),
+					InstanceTypeID: istGpuUntyped.ID.String(),
+					VpcID:          vpcNvlDefault.ID.String(),
+					Interfaces:     createInterfacesForCount(2, subnetNvlDefault.ID.String()),
+					IpxeScript:     cutil.GetPtr("test script"),
+				},
+				reqOrg:   tnOrg,
+				reqUser:  tnu1,
+				respCode: http.StatusCreated,
+			},
+			checkResponse: checkVpcDefaultNVLinkInterfaces(gpuUntypedGPUs),
+		},
+		{
+			name: "test batch instance create API endpoint rejects explicit NVLink Interfaces when Instance Type NVLink GPU has no count",
+			fields: fields{
+				dbSession: dbSession,
+				tc:        tc,
+				scp:       scp,
+				cfg:       cfg,
+			},
+			args: args{
+				reqData: &model.APIBatchInstanceCreateRequest{
+					NamePrefix:     "test-batch-nvlink-uncounted-explicit",
+					Count:          2,
+					TenantID:       tn1.ID.String(),
+					InstanceTypeID: istNvlUncountedExplicit.ID.String(),
+					VpcID:          vpcNvlDefault.ID.String(),
+					Interfaces:     createInterfacesForCount(2, subnetNvlDefault.ID.String()),
+					IpxeScript:     cutil.GetPtr("test script"),
+					NVLinkInterfaces: []model.APINVLinkInterfaceCreateOrUpdateRequest{
+						{DeviceInstance: 0, NVLinkLogicalPartitionID: nvllpDefault.ID.String()},
+					},
+				},
+				reqOrg:   tnOrg,
+				reqUser:  tnu1,
+				respCode: http.StatusBadRequest,
+				respMsg:  "NVLink Interfaces can only be specified if Instance Type has a non-zero count of NVLink GPUs",
+			},
+		},
+		{
+			name: "test batch instance create API endpoint rejects explicit NVLink Interfaces when Instance Type GPU has no device type",
+			fields: fields{
+				dbSession: dbSession,
+				tc:        tc,
+				scp:       scp,
+				cfg:       cfg,
+			},
+			args: args{
+				reqData: &model.APIBatchInstanceCreateRequest{
+					NamePrefix:     "test-batch-gpu-untyped-explicit",
+					Count:          2,
+					TenantID:       tn1.ID.String(),
+					InstanceTypeID: istGpuUntypedExplicit.ID.String(),
+					VpcID:          vpcNvlDefault.ID.String(),
+					Interfaces:     createInterfacesForCount(2, subnetNvlDefault.ID.String()),
+					IpxeScript:     cutil.GetPtr("test script"),
+					NVLinkInterfaces: []model.APINVLinkInterfaceCreateOrUpdateRequest{
+						{DeviceInstance: 0, NVLinkLogicalPartitionID: nvllpDefault.ID.String()},
+					},
+				},
+				reqOrg:   tnOrg,
+				reqUser:  tnu1,
+				respCode: http.StatusBadRequest,
+				respMsg:  "NVLink Interfaces can only be specified if Instance Type has a non-zero count of NVLink GPUs",
+			},
+		},
+		{
+			name: "test batch instance create API endpoint rejects explicit NVLink Interfaces beyond the Instance Type's total NVLink GPU count",
+			fields: fields{
+				dbSession: dbSession,
+				tc:        tc,
+				scp:       scp,
+				cfg:       cfg,
+			},
+			args: args{
+				reqData: &model.APIBatchInstanceCreateRequest{
+					NamePrefix:     "test-batch-nvlink-multicap-out-of-range",
+					Count:          2,
+					TenantID:       tn1.ID.String(),
+					InstanceTypeID: istNvlMultiCapOutOfRange.ID.String(),
+					VpcID:          vpcNvlDefault.ID.String(),
+					Interfaces:     createInterfacesForCount(2, subnetNvlDefault.ID.String()),
+					IpxeScript:     cutil.GetPtr("test script"),
+					NVLinkInterfaces: []model.APINVLinkInterfaceCreateOrUpdateRequest{
+						{DeviceInstance: 2, NVLinkLogicalPartitionID: nvllpDefault.ID.String()},
+					},
+				},
+				reqOrg:   tnOrg,
+				reqUser:  tnu1,
+				respCode: http.StatusBadRequest,
+				respMsg:  "deviceInstance: 2 is out of available range [0, 1]",
+			},
+		},
+		{
+			name: "test batch instance create API endpoint accepts explicit NVLink Interfaces numbered across the Instance Type's NVLink GPU Capabilities",
+			fields: fields{
+				dbSession: dbSession,
+				tc:        tc,
+				scp:       scp,
+				cfg:       cfg,
+			},
+			args: args{
+				reqData: &model.APIBatchInstanceCreateRequest{
+					NamePrefix:     "test-batch-nvlink-multicap-explicit",
+					Count:          2,
+					TenantID:       tn1.ID.String(),
+					InstanceTypeID: istNvlMultiCap.ID.String(),
+					VpcID:          vpcNvlDefault.ID.String(),
+					Interfaces:     createInterfacesForCount(2, subnetNvlDefault.ID.String()),
+					IpxeScript:     cutil.GetPtr("test script"),
+					NVLinkInterfaces: []model.APINVLinkInterfaceCreateOrUpdateRequest{
+						{DeviceInstance: 0, NVLinkLogicalPartitionID: nvllpDefault.ID.String()},
+						{DeviceInstance: 1, NVLinkLogicalPartitionID: nvllpDefault.ID.String()},
+						{DeviceInstance: 2, NVLinkLogicalPartitionID: nvllpDefault.ID.String()},
+						{DeviceInstance: 3, NVLinkLogicalPartitionID: nvllpDefault.ID.String()},
+					},
+				},
+				reqOrg:   tnOrg,
+				reqUser:  tnu1,
+				respCode: http.StatusCreated,
+			},
+			checkResponse: func(t *testing.T, response []model.APIInstance) {
+				require.Len(t, response, 2)
+				for _, inst := range response {
+					got := []int{}
+					for _, nvlifc := range inst.NVLinkInterfaces {
+						assert.Equal(t, nvllpDefault.ID.String(), nvlifc.NVLinkLogicalPartitionID)
+						got = append(got, nvlifc.DeviceInstance)
+					}
+					assert.ElementsMatch(t, []int{0, 1, 2, 3}, got, "response NVLink Interfaces for Instance %s", inst.ID)
+				}
+			},
 		},
 		// InfiniBand Interfaces test - covering InfiniBand interface creation branch
 		{
