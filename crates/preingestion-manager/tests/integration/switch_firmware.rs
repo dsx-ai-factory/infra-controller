@@ -54,9 +54,10 @@ fn nvos_state(job_id: Option<&str>, backend_job_submitted: bool) -> Preingestion
     })
 }
 
-fn recovery_state(job_id: Option<&str>) -> PreingestionState {
+fn recovery_state(job_id: Option<&str>, nvos_failure: Option<&str>) -> PreingestionState {
     firmware_update_state(SwitchFirmwareUpdateState::PasswordRecovery {
         job_id: job_id.map(str::to_owned),
+        nvos_failure: nvos_failure.map(str::to_owned),
     })
 }
 
@@ -180,12 +181,12 @@ async fn updates_firmware_then_nvos_then_recovers_password(pool: PgPool) -> Test
             MockRmsApi::switch_system_image_job_status_ok("completed"),
         ))
         .await;
-    assert_eq!(step(&fixture, &pool).await?, recovery_state(None));
+    assert_eq!(step(&fixture, &pool).await?, recovery_state(None, None));
 
     enqueue_password_recovery(&fixture, "recovery-job").await;
     assert_eq!(
         step(&fixture, &pool).await?,
-        recovery_state(Some("recovery-job"))
+        recovery_state(Some("recovery-job"), None)
     );
     let calls = fixture.rms.update_switch_system_password_calls().await;
     assert_eq!(calls.len(), 1);
@@ -205,11 +206,11 @@ async fn updates_firmware_then_nvos_then_recovers_password(pool: PgPool) -> Test
         .rms
         .enqueue_get_job_status(Err(tonic::Status::not_found("lost recovery job").into()))
         .await;
-    assert_eq!(step(&fixture, &pool).await?, recovery_state(None));
+    assert_eq!(step(&fixture, &pool).await?, recovery_state(None, None));
     enqueue_password_recovery(&fixture, "recovery-job-2").await;
     assert_eq!(
         step(&fixture, &pool).await?,
-        recovery_state(Some("recovery-job-2"))
+        recovery_state(Some("recovery-job-2"), None)
     );
     let calls = fixture.rms.update_switch_system_password_calls().await;
     assert_eq!(calls.len(), 2);
@@ -286,36 +287,77 @@ async fn firmware_object_failure_fails_before_nvos(pool: PgPool) -> TestResult {
     Ok(())
 }
 
+/// RMS reports a job it lost as failed although the install may have reset
+/// the password, so the desired password is recovered before the NVOS failure
+/// fails preingestion.
 #[sqlx_test]
-async fn nvos_failure_fails_without_password_recovery(pool: PgPool) -> TestResult {
+async fn nvos_failure_recovers_password_then_fails(pool: PgPool) -> TestResult {
     let fixture = fixture_at(&pool, nvos_state(Some("nvos-job"), true)).await?;
+    // RMS answers a status request for a lost job with a failure response.
     fixture
         .rms
         .enqueue_get_switch_system_image_job_status(Ok(
             rms::GetSwitchSystemImageJobStatusResponse {
-                status: rms::ReturnCode::Success as i32,
-                state: "failed".to_string(),
-                error_message: "image install failed".to_string(),
+                message: "job nvos-job not found".to_string(),
                 ..Default::default()
             },
         ))
         .await;
+    let nvos_failure = "switch NVOS job nvos-job failed: job nvos-job not found";
     assert_eq!(
         step(&fixture, &pool).await?,
-        PreingestionState::Failed {
-            reason: format!(
-                "{}switch NVOS job nvos-job failed: image install failed",
-                bmc_prefix(&fixture)
-            )
-        }
+        recovery_state(None, Some(nvos_failure))
     );
-    assert!(
+    enqueue_password_recovery(&fixture, "recovery-job").await;
+    assert_eq!(
+        step(&fixture, &pool).await?,
+        recovery_state(Some("recovery-job"), Some(nvos_failure))
+    );
+    assert_eq!(
         fixture
             .rms
             .update_switch_system_password_calls()
             .await
-            .is_empty()
+            .len(),
+        1
     );
+    // Resubmitting a recovery job the backend lost keeps the NVOS failure.
+    fixture
+        .rms
+        .enqueue_get_job_status(Err(tonic::Status::not_found("lost recovery job").into()))
+        .await;
+    assert_eq!(
+        step(&fixture, &pool).await?,
+        recovery_state(None, Some(nvos_failure))
+    );
+
+    let prefix = bmc_prefix(&fixture);
+    for (recovery, reason) in [
+        (
+            rms::JobExecutionState::Completed,
+            format!("{prefix}{nvos_failure}"),
+        ),
+        (
+            rms::JobExecutionState::Failed,
+            format!("{prefix}NVOS password recovery job recovery-job failed after {nvos_failure}"),
+        ),
+    ] {
+        set_state(
+            &fixture,
+            &pool,
+            recovery_state(Some("recovery-job"), Some(nvos_failure)),
+        )
+        .await?;
+        fixture
+            .rms
+            .enqueue_get_job_status(Ok(MockRmsApi::job_status_ok("recovery-job", recovery)))
+            .await;
+        assert_eq!(
+            step(&fixture, &pool).await?,
+            PreingestionState::Failed { reason },
+            "{recovery:?}"
+        );
+    }
     Ok(())
 }
 

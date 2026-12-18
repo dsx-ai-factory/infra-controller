@@ -897,10 +897,16 @@ pub enum SwitchFirmwareUpdateState {
         job_id: Option<String>,
         backend_job_submitted: bool,
     },
-    /// Verify, or restore, the rotated NVOS password after the NVOS image
-    /// installs, since the install can reset it. `None` submits; resubmitting
-    /// the same password is safe.
-    PasswordRecovery { job_id: Option<String> },
+    /// Verify, or restore, the rotated NVOS password once the NVOS image job
+    /// ends. An install can reset the password even when RMS reports the job
+    /// as failed, including a job RMS lost, so recovery runs either way.
+    /// `nvos_failure` holds the image job's failure, which fails preingestion
+    /// once recovery finishes. `job_id: None` submits; resubmitting the same
+    /// password is safe.
+    PasswordRecovery {
+        job_id: Option<String>,
+        nvos_failure: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

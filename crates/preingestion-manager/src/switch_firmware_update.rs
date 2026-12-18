@@ -139,12 +139,20 @@ impl PreingestionManagerStatic {
                     job_id: None,
                     backend_job_submitted: true,
                 } => self.fail_unsaved_switch_job(bmc, "NVOS").await,
-                PasswordRecovery { job_id: None } => {
-                    self.submit_switch_password_recovery(bmc).await
+                PasswordRecovery {
+                    job_id: None,
+                    nvos_failure,
+                } => {
+                    self.submit_switch_password_recovery(bmc, nvos_failure.as_deref())
+                        .await
                 }
                 PasswordRecovery {
                     job_id: Some(job_id),
-                } => self.poll_switch_password_recovery(bmc, job_id).await,
+                    nvos_failure,
+                } => {
+                    self.poll_switch_password_recovery(bmc, job_id, nvos_failure.as_deref())
+                        .await
+                }
             }
         }
         .await
@@ -522,22 +530,20 @@ impl PreingestionManagerStatic {
             )));
         };
 
-        match switch.status.as_str() {
-            "completed" => {}
-            "failed" => {
-                return self
-                    .fail_switch_firmware(
-                        bmc,
-                        format!(
-                            "switch NVOS job {job_id} failed: {}",
-                            switch
-                                .error_message
-                                .as_deref()
-                                .unwrap_or("RMS supplied no error detail")
-                        ),
-                    )
-                    .await;
-            }
+        // An install can reset the password rotated before it, and RMS also
+        // reports a job it lost as failed although the install may have
+        // finished. The desired password is therefore verified, or restored,
+        // after either outcome, as switch reprovisioning does; a failed job
+        // then fails preingestion once recovery finishes.
+        let nvos_failure = match switch.status.as_str() {
+            "completed" => None,
+            "failed" => Some(format!(
+                "switch NVOS job {job_id} failed: {}",
+                switch
+                    .error_message
+                    .as_deref()
+                    .unwrap_or("RMS supplied no error detail")
+            )),
             state => {
                 tracing::info!(
                     bmc_mac_address = %bmc.mac,
@@ -549,18 +555,20 @@ impl PreingestionManagerStatic {
                 );
                 return Ok(());
             }
-        }
-        // An image install can reset the password rotated before it, so the
-        // desired password is verified, or restored, before ingestion.
+        };
         tracing::info!(
             bmc_mac_address = %bmc.mac,
             bmc_ip_address = %bmc.ip,
             backend_job_id = %job_id,
-            "Switch NVOS update completed; recovering the desired NVOS password"
+            nvos_failure = nvos_failure.as_deref(),
+            "Switch NVOS update ended; recovering the desired NVOS password"
         );
         self.set_switch_firmware_update_state(
             bmc.ip,
-            SwitchFirmwareUpdateState::PasswordRecovery { job_id: None },
+            SwitchFirmwareUpdateState::PasswordRecovery {
+                job_id: None,
+                nvos_failure,
+            },
         )
         .await
     }
@@ -570,6 +578,7 @@ impl PreingestionManagerStatic {
     async fn submit_switch_password_recovery(
         &self,
         bmc: SwitchBmc,
+        nvos_failure: Option<&str>,
     ) -> PreingestionManagerResult<()> {
         let switch_manager = self.switch_component_manager()?;
         let Some(credentials) = switch_manager
@@ -610,6 +619,7 @@ impl PreingestionManagerStatic {
             bmc.ip,
             SwitchFirmwareUpdateState::PasswordRecovery {
                 job_id: Some(job_id),
+                nvos_failure: nvos_failure.map(str::to_owned),
             },
         )
         .await
@@ -619,6 +629,7 @@ impl PreingestionManagerStatic {
         &self,
         bmc: SwitchBmc,
         job_id: &str,
+        nvos_failure: Option<&str>,
     ) -> PreingestionManagerResult<()> {
         let switch_manager = self.switch_component_manager()?;
         let status = tokio::time::timeout(
@@ -641,6 +652,11 @@ impl PreingestionManagerStatic {
                 Ok(())
             }
             SwitchPasswordRotationState::Completed => {
+                if let Some(nvos_failure) = nvos_failure {
+                    return self
+                        .fail_switch_firmware(bmc, nvos_failure.to_string())
+                        .await;
+                }
                 tracing::info!(
                     bmc_mac_address = %bmc.mac,
                     bmc_ip_address = %bmc.ip,
@@ -650,11 +666,11 @@ impl PreingestionManagerStatic {
                     .await
             }
             SwitchPasswordRotationState::Failed => {
-                self.fail_switch_firmware(
-                    bmc,
-                    format!("NVOS password recovery job {job_id} failed"),
-                )
-                .await
+                let mut reason = format!("NVOS password recovery job {job_id} failed");
+                if let Some(nvos_failure) = nvos_failure {
+                    reason = format!("{reason} after {nvos_failure}");
+                }
+                self.fail_switch_firmware(bmc, reason).await
             }
             // The backend lost the job; resubmit the same password.
             SwitchPasswordRotationState::NotFound | SwitchPasswordRotationState::Unknown => {
@@ -667,7 +683,10 @@ impl PreingestionManagerStatic {
                 );
                 self.set_switch_firmware_update_state(
                     bmc.ip,
-                    SwitchFirmwareUpdateState::PasswordRecovery { job_id: None },
+                    SwitchFirmwareUpdateState::PasswordRecovery {
+                        job_id: None,
+                        nvos_failure: nvos_failure.map(str::to_owned),
+                    },
                 )
                 .await
             }
