@@ -40,15 +40,8 @@ func (v *AttestationCancellationTarget) UnmarshalJSON(src []byte) error {
 	if err != nil {
 		return err
 	}
-	enumTypeValue := AttestationCancellationTarget(value)
-	for _, existing := range AllowedAttestationCancellationTargetEnumValues {
-		if existing == enumTypeValue {
-			*v = enumTypeValue
-			return nil
-		}
-	}
-
-	return fmt.Errorf("%+v is not a valid AttestationCancellationTarget", value)
+	*v = AttestationCancellationTarget(value)
+	return nil
 }
 
 // NewAttestationCancellationTargetFromValue returns a pointer to a valid AttestationCancellationTarget

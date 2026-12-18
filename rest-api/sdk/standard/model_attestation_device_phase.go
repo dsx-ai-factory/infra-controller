@@ -58,15 +58,8 @@ func (v *AttestationDevicePhase) UnmarshalJSON(src []byte) error {
 	if err != nil {
 		return err
 	}
-	enumTypeValue := AttestationDevicePhase(value)
-	for _, existing := range AllowedAttestationDevicePhaseEnumValues {
-		if existing == enumTypeValue {
-			*v = enumTypeValue
-			return nil
-		}
-	}
-
-	return fmt.Errorf("%+v is not a valid AttestationDevicePhase", value)
+	*v = AttestationDevicePhase(value)
+	return nil
 }
 
 // NewAttestationDevicePhaseFromValue returns a pointer to a valid AttestationDevicePhase

@@ -46,15 +46,8 @@ func (v *AttestationCoverageReason) UnmarshalJSON(src []byte) error {
 	if err != nil {
 		return err
 	}
-	enumTypeValue := AttestationCoverageReason(value)
-	for _, existing := range AllowedAttestationCoverageReasonEnumValues {
-		if existing == enumTypeValue {
-			*v = enumTypeValue
-			return nil
-		}
-	}
-
-	return fmt.Errorf("%+v is not a valid AttestationCoverageReason", value)
+	*v = AttestationCoverageReason(value)
+	return nil
 }
 
 // NewAttestationCoverageReasonFromValue returns a pointer to a valid AttestationCoverageReason

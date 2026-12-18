@@ -29,7 +29,7 @@ type AttestationProfileUpdateRequest struct {
 	Selection AttesterSelectionRequest `json:"selection"`
 	// Opaque version of the profile as last read.
 	Version string `json:"version" validate:"regexp=^[^\\x00]+$"`
-	// Must be `true` to set the `any` profile's mode to `None`. Must not be null.
+	// Must be `true` to set the `any` profile's mode to `None`.
 	AcknowledgeFallbackImpact *bool `json:"acknowledgeFallbackImpact,omitempty"`
 }
 
@@ -183,29 +183,6 @@ func (o AttestationProfileUpdateRequest) ToMap() (map[string]interface{}, error)
 }
 
 func (o *AttestationProfileUpdateRequest) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"siteId",
-		"selection",
-		"version",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varAttestationProfileUpdateRequest := _AttestationProfileUpdateRequest{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -218,6 +195,38 @@ func (o *AttestationProfileUpdateRequest) UnmarshalJSON(data []byte) (err error)
 	*o = AttestationProfileUpdateRequest(varAttestationProfileUpdateRequest)
 
 	return err
+}
+
+func (o *AttestationProfileUpdateRequest) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"siteId",
+		"selection",
+		"version",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into AttestationProfileUpdateRequest")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varAttestationProfileUpdateRequest := _AttestationProfileUpdateRequest{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varAttestationProfileUpdateRequest)
+	if err != nil {
+		return err
+	}
+
+	*o = AttestationProfileUpdateRequest(varAttestationProfileUpdateRequest)
+	return nil
 }
 
 type NullableAttestationProfileUpdateRequest struct {

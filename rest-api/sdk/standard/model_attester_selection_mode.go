@@ -45,15 +45,8 @@ func (v *AttesterSelectionMode) UnmarshalJSON(src []byte) error {
 	if err != nil {
 		return err
 	}
-	enumTypeValue := AttesterSelectionMode(value)
-	for _, existing := range AllowedAttesterSelectionModeEnumValues {
-		if existing == enumTypeValue {
-			*v = enumTypeValue
-			return nil
-		}
-	}
-
-	return fmt.Errorf("%+v is not a valid AttesterSelectionMode", value)
+	*v = AttesterSelectionMode(value)
+	return nil
 }
 
 // NewAttesterSelectionModeFromValue returns a pointer to a valid AttesterSelectionMode

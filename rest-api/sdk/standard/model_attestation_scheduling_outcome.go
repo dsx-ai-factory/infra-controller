@@ -51,15 +51,8 @@ func (v *AttestationSchedulingOutcome) UnmarshalJSON(src []byte) error {
 	if err != nil {
 		return err
 	}
-	enumTypeValue := AttestationSchedulingOutcome(value)
-	for _, existing := range AllowedAttestationSchedulingOutcomeEnumValues {
-		if existing == enumTypeValue {
-			*v = enumTypeValue
-			return nil
-		}
-	}
-
-	return fmt.Errorf("%+v is not a valid AttestationSchedulingOutcome", value)
+	*v = AttestationSchedulingOutcome(value)
+	return nil
 }
 
 // NewAttestationSchedulingOutcomeFromValue returns a pointer to a valid AttestationSchedulingOutcome

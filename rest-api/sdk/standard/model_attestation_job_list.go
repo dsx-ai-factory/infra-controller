@@ -115,28 +115,6 @@ func (o AttestationJobList) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *AttestationJobList) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"jobs",
-		"nextPageToken",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varAttestationJobList := _AttestationJobList{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -149,6 +127,37 @@ func (o *AttestationJobList) UnmarshalJSON(data []byte) (err error) {
 	*o = AttestationJobList(varAttestationJobList)
 
 	return err
+}
+
+func (o *AttestationJobList) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"jobs",
+		"nextPageToken",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into AttestationJobList")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varAttestationJobList := _AttestationJobList{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varAttestationJobList)
+	if err != nil {
+		return err
+	}
+
+	*o = AttestationJobList(varAttestationJobList)
+	return nil
 }
 
 type NullableAttestationJobList struct {

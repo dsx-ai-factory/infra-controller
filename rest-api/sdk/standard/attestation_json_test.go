@@ -96,24 +96,24 @@ func TestAttestationResponses_UnmarshalJSON(t *testing.T) {
 				missingFields = append([]string{tt.requiredNonNull}, missingFields...)
 			}
 			for _, field := range missingFields {
-				t.Run("rejects missing "+field, func(t *testing.T) {
+				t.Run("accepts missing "+field+" from older servers", func(t *testing.T) {
 					var fields map[string]any
 					require.NoError(t, json.Unmarshal([]byte(tt.payload), &fields))
 					delete(fields, field)
 					encoded, err := json.Marshal(fields)
 					require.NoError(t, err)
-					require.ErrorContains(t, json.Unmarshal(encoded, tt.newResponse()), "required property "+field)
+					require.NoError(t, json.Unmarshal(encoded, tt.newResponse()))
 				})
 			}
 
 			if tt.requiredNonNull != "" {
-				t.Run("rejects null "+tt.requiredNonNull, func(t *testing.T) {
+				t.Run("accepts null "+tt.requiredNonNull, func(t *testing.T) {
 					var fields map[string]any
 					require.NoError(t, json.Unmarshal([]byte(tt.payload), &fields))
 					fields[tt.requiredNonNull] = nil
 					encoded, err := json.Marshal(fields)
 					require.NoError(t, err)
-					require.ErrorContains(t, json.Unmarshal(encoded, tt.newResponse()), "required property "+tt.requiredNonNull)
+					require.NoError(t, json.Unmarshal(encoded, tt.newResponse()))
 				})
 			}
 		})
