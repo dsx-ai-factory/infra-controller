@@ -85,6 +85,37 @@ tests:
               path: /custom/cert/dir
               type: DirectoryOrCreate
 
+  - it: should use hostNetwork and mount host OFED tools for uplink RoCE QoS
+    set:
+      image:
+        repository: test
+        tag: test
+    asserts:
+      - equal:
+          path: spec.template.spec.hostNetwork
+          value: true
+      - equal:
+          path: spec.template.spec.dnsPolicy
+          value: ClusterFirstWithHostNet
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: host-usr-sbin
+            mountPath: /usr/sbin
+            readOnly: true
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: host-lib
+            mountPath: /lib
+            readOnly: true
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: sys
+            mountPath: /sys
+            readOnly: true
+
   - it: should run the LLDP snapshot sidecar with read-only host runtime access
     set:
       image:

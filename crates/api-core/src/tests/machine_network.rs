@@ -5473,6 +5473,7 @@ async fn test_managed_host_network_status(pool: sqlx::PgPool) {
             ip_address: None,
             ipv6_interface_config: None,
             routing_profile: None,
+            roce_config: None,
         }],
         #[allow(deprecated)]
         auto: false,
@@ -5583,6 +5584,7 @@ async fn test_managed_host_network_config_with_extension_services(pool: sqlx::Pg
             ip_address: None,
             ipv6_interface_config: None,
             routing_profile: None,
+            roce_config: None,
         }],
         #[allow(deprecated)]
         auto: false,

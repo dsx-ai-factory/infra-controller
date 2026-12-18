@@ -85,6 +85,14 @@ pub trait AgentPlatform: Send {
 
     async fn ensure_mtu(&mut self) {}
 
+    /// Applies port-scoped RoCE trust/PFC on physical uplinks (`p0`/`p1`).
+    async fn ensure_roce_qos(
+        &mut self,
+        _conf: &ManagedHostNetworkConfigResponse,
+    ) -> eyre::Result<()> {
+        Ok(())
+    }
+
     /// Returns whether the required OVS restart has completed.
     async fn restart_ovs(
         &mut self,
@@ -245,7 +253,10 @@ pub(super) async fn reconcile_network(
             if version_recorded {
                 update.applied = true;
                 platform.ensure_mtu().await;
-                if platform.restart_ovs(conf, status).await {
+                if let Err(err) = platform.ensure_roce_qos(conf).await {
+                    tracing::error!(error = format!("{err:#}"), "Applying RoCE uplink QoS");
+                    status.network_config_error = Some(err.to_string());
+                } else if platform.restart_ovs(conf, status).await {
                     ack_network_config_update(
                         conf,
                         instance_data,

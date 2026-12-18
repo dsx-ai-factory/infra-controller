@@ -88,7 +88,6 @@ spec:
           {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
-      dnsPolicy: ClusterFirst
       {{- /* No container in this pod calls the Kubernetes API, so the default
              service-account token is not mounted. The token's mount point,
              /var/run/secrets/kubernetes.io/serviceaccount, would land inside
@@ -105,6 +104,9 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      # Host network so the agent can program RoCE QoS on physical uplinks (p0/p1).
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       initContainers:
@@ -246,6 +248,16 @@ spec:
               readOnly: true
             - name: host-grpc-socket-dir
               mountPath: /var/run/dpf/weave/grpc
+              readOnly: true
+            {{- /* Host OFED tools (mlnx_qos) and netdev sysfs for uplink RoCE QoS. */}}
+            - name: host-usr-sbin
+              mountPath: /usr/sbin
+              readOnly: true
+            - name: host-lib
+              mountPath: /lib
+              readOnly: true
+            - name: sys
+              mountPath: /sys
               readOnly: true
             {{- if .Values.xplaneMaintenance.enabled }}
             - name: xplane-socket-dir

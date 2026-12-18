@@ -532,6 +532,7 @@ pub(super) async fn setup_and_run(
         fmds_instance_config_version: FmdsInstanceConfigVersion::default(),
         last_ovs_restart_version: None,
         ovs_restart_retry_backoff: None,
+        last_applied_roce_qos: Default::default(),
         background_tasks,
         cancel_token: &cancel_token,
         fmds_ipv6_gateway: None,
@@ -616,6 +617,8 @@ struct LinuxAgentPlatform<'a> {
     fmds_instance_config_version: FmdsInstanceConfigVersion,
     last_ovs_restart_version: Option<String>,
     ovs_restart_retry_backoff: Option<OvsRestartRetryBackoff>,
+    /// Last successfully applied RoCE QoS per physical uplink (`p0`/`p1`).
+    last_applied_roce_qos: std::collections::BTreeMap<String, crate::roce_qos::DesiredRoceQos>,
     background_tasks: &'a mut JoinSet<()>,
     cancel_token: &'a CancellationToken,
     fmds_ipv6_gateway: Option<Ipv6Network>,
@@ -1709,6 +1712,13 @@ impl AgentPlatform for LinuxAgentPlatform<'_> {
         {
             tracing::error!(error = %err, "Error reading/setting MTU for p0 or p1");
         }
+    }
+
+    async fn ensure_roce_qos(
+        &mut self,
+        conf: &ManagedHostNetworkConfigResponse,
+    ) -> eyre::Result<()> {
+        crate::roce_qos::ensure_for_network_config(conf, &mut self.last_applied_roce_qos).await
     }
 
     async fn interfaces(

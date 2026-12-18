@@ -264,6 +264,7 @@ impl InstanceNetworkConfig {
                     requested_ip_addr: None,
                     ipv6_interface_config: None,
                     routing_profile: None,
+                    roce_config: None,
                     interface_prefixes: HashMap::default(),
                     network_segment_gateways: HashMap::default(),
                     host_inband_mac_address: None,
@@ -291,6 +292,7 @@ impl InstanceNetworkConfig {
                         requested_ip_addr: None,
                         ipv6_interface_config: None,
                         routing_profile: None,
+                        roce_config: None,
                         interface_prefixes: HashMap::default(),
                         network_segment_gateways: HashMap::default(),
                         host_inband_mac_address: None,
@@ -318,6 +320,7 @@ impl InstanceNetworkConfig {
                 requested_ip_addr: None,
                 ipv6_interface_config: None,
                 routing_profile: None,
+                roce_config: None,
                 interface_prefixes: HashMap::default(),
                 network_segment_gateways: HashMap::default(),
                 host_inband_mac_address: None,
@@ -505,7 +508,13 @@ impl InstanceNetworkConfig {
             {
                 return Err(ConfigValidationError::NetworkPrefixAllocationMismatch);
             }
+
+            if let Some(roce_config) = iface.roce_config.as_ref() {
+                roce_config.validate()?;
+            }
         }
+
+        validate_roce_config_port_consistency(&self.interfaces)?;
 
         Ok(())
     }
@@ -845,6 +854,113 @@ pub struct InstanceInterfaceRoutingProfile {
     pub allowed_anycast_prefixes: Vec<IpNetwork>,
 }
 
+
+/// IEEE 802.1Q priority range accepted for PFC enablement.
+const ROCE_PFC_PRIORITY_MIN: u8 = 0;
+/// Inclusive upper bound for PFC priorities (0..=7).
+const ROCE_PFC_PRIORITY_MAX: u8 = 7;
+
+/// Trust mode for RoCE runtime QoS classification on a DPU physical uplink.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstanceInterfaceRoceTrustMode {
+    /// Differentiated Services Code Point trust (`dscp`).
+    Dscp,
+    /// Priority Code Point trust (`pcp`).
+    Pcp,
+}
+
+/// RoCE runtime QoS parameters for an instance interface.
+///
+/// Trust and PFC are physical-port settings applied on the DPU uplink (`p0` /
+/// `p1`). Interfaces that share an uplink must agree. Distinct from firmware
+/// nvconfig.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstanceInterfaceRoceConfig {
+    /// QoS trust mode. Apply default is DSCP when omitted but config is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_mode: Option<InstanceInterfaceRoceTrustMode>,
+    /// IEEE 802.1Q priorities (0-7) with PFC enabled.
+    #[serde(default)]
+    pub pfc_priorities: Vec<u8>,
+}
+
+impl InstanceInterfaceRoceConfig {
+    /// Validates PFC priorities (0-7, unique).
+    pub fn validate(&self) -> Result<(), ConfigValidationError> {
+        let mut seen = [false; (ROCE_PFC_PRIORITY_MAX as usize) + 1];
+        for &priority in &self.pfc_priorities {
+            if priority > ROCE_PFC_PRIORITY_MAX {
+                return Err(ConfigValidationError::InvalidValue(format!(
+                    "roce_config.pfc_priorities entry `{priority}` is outside {ROCE_PFC_PRIORITY_MIN}..={ROCE_PFC_PRIORITY_MAX}"
+                )));
+            }
+            let index = priority as usize;
+            if seen[index] {
+                return Err(ConfigValidationError::InvalidValue(format!(
+                    "roce_config.pfc_priorities entry `{priority}` is duplicated"
+                )));
+            }
+            seen[index] = true;
+        }
+        Ok(())
+    }
+
+    /// Effective trust used when applying or comparing port-scoped configs.
+    pub fn effective_trust_mode(&self) -> InstanceInterfaceRoceTrustMode {
+        self.trust_mode
+            .unwrap_or(InstanceInterfaceRoceTrustMode::Dscp)
+    }
+
+    /// Sorted unique PFC mask for equality across interfaces on one uplink.
+    pub fn pfc_mask(&self) -> [u8; 8] {
+        let mut mask = [0u8; 8];
+        for &priority in &self.pfc_priorities {
+            if priority <= ROCE_PFC_PRIORITY_MAX {
+                mask[priority as usize] = 1;
+            }
+        }
+        mask
+    }
+
+    fn port_key(&self) -> (InstanceInterfaceRoceTrustMode, [u8; 8]) {
+        (self.effective_trust_mode(), self.pfc_mask())
+    }
+}
+
+/// Uplink key for port-scoped RoCE QoS: device locator, or a single default
+/// uplink when locators are absent (typical single-port DPU).
+fn roce_uplink_key(device_locator: Option<&DeviceLocator>) -> String {
+    match device_locator {
+        Some(locator) => locator.to_string(),
+        None => "p0".to_string(),
+    }
+}
+
+/// Rejects Interfaces that share an uplink but disagree on trust or PFC.
+fn validate_roce_config_port_consistency(
+    interfaces: &[InstanceInterfaceConfig],
+) -> Result<(), ConfigValidationError> {
+    let mut by_uplink: HashMap<String, (InstanceInterfaceRoceTrustMode, [u8; 8])> = HashMap::new();
+    for iface in interfaces {
+        let Some(roce) = iface.roce_config.as_ref() else {
+            continue;
+        };
+        let key = roce_uplink_key(iface.device_locator.as_ref());
+        let desired = roce.port_key();
+        if let Some(existing) = by_uplink.get(&key) {
+            if *existing != desired {
+                return Err(ConfigValidationError::InvalidValue(format!(
+                    "roce_config conflict on uplink `{key}`: Interfaces that share a DPU physical port must use the same trustMode and pfcPriorities"
+                )));
+            }
+        } else {
+            by_uplink.insert(key, desired);
+        }
+    }
+    Ok(())
+}
+
 /// The configuration that a customer desires for an instances network interface
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstanceInterfaceConfig {
@@ -884,6 +1000,10 @@ pub struct InstanceInterfaceConfig {
     /// Optional routing-profile settings that narrow the owning VPC profile for this interface.
     #[serde(default)]
     pub routing_profile: Option<InstanceInterfaceRoutingProfile>,
+
+    /// Optional RoCE runtime QoS settings. Applied on the DPU physical uplink.
+    #[serde(default)]
+    pub roce_config: Option<InstanceInterfaceRoceConfig>,
 
     /// The interface-specific prefix allocation we carved out from each
     /// network prefix for this interface (e.g. in FNN we might carve out
@@ -1105,6 +1225,116 @@ mod tests {
 
     /// Verifies durable service interfaces require canonical point-to-point prefixes matching their
     /// registered family so malformed stored links cannot reach allocation or networking.
+    // Distinct regression: PFC priority bounds and uniqueness are enforced at
+    // the model boundary before persistence.
+    #[test]
+    fn roce_config_validate_rejects_invalid_pfc_priorities() {
+        value_scenarios!(
+            run = |config: InstanceInterfaceRoceConfig| config.validate().map_err(|_| ());
+            "priority above 7" {
+                InstanceInterfaceRoceConfig {
+                    trust_mode: Some(InstanceInterfaceRoceTrustMode::Dscp),
+                    pfc_priorities: vec![8],
+                } => Err(())
+            }
+            "duplicate priority" {
+                InstanceInterfaceRoceConfig {
+                    trust_mode: None,
+                    pfc_priorities: vec![3, 3],
+                } => Err(())
+            }
+            "valid operator default shape" {
+                InstanceInterfaceRoceConfig {
+                    trust_mode: None,
+                    pfc_priorities: vec![3],
+                } => Ok(())
+            }
+        );
+    }
+
+    #[test]
+    fn roce_config_port_consistency_rejects_conflicting_uplink_values() {
+        let segment_a = NetworkSegmentId::from(uuid::Uuid::new_v4());
+        let segment_b = NetworkSegmentId::from(uuid::Uuid::new_v4());
+        let mk = |function_id, segment, roce| InstanceInterfaceConfig {
+            function_id,
+            network_details: Some(NetworkDetails::NetworkSegment(segment)),
+            vpc_selection: None,
+            network_segment_id: Some(segment),
+            ip_addrs: Default::default(),
+            requested_ip_addr: None,
+            ipv6_interface_config: None,
+            routing_profile: None,
+            roce_config: roce,
+            interface_prefixes: Default::default(),
+            network_segment_gateways: Default::default(),
+            host_inband_mac_address: None,
+            device_locator: None,
+            internal_uuid: uuid::Uuid::new_v4(),
+            vpc_id: None,
+        };
+        let conflict = InstanceNetworkConfig {
+            auto_config: None,
+            interfaces: vec![
+                mk(
+                    InterfaceFunctionId::Physical {},
+                    segment_a,
+                    Some(InstanceInterfaceRoceConfig {
+                        trust_mode: Some(InstanceInterfaceRoceTrustMode::Dscp),
+                        pfc_priorities: vec![3],
+                    }),
+                ),
+                mk(
+                    InterfaceFunctionId::Virtual { id: 1 },
+                    segment_b,
+                    Some(InstanceInterfaceRoceConfig {
+                        trust_mode: Some(InstanceInterfaceRoceTrustMode::Pcp),
+                        pfc_priorities: vec![3],
+                    }),
+                ),
+            ],
+            service_interfaces: vec![],
+            vpc_local_interfaces: vec![],
+        };
+        let err = conflict.validate(true).unwrap_err();
+        assert!(
+            err.to_string().contains("roce_config conflict"),
+            "unexpected error: {err}"
+        );
+
+        let agree = InstanceNetworkConfig {
+            auto_config: None,
+            interfaces: vec![
+                mk(
+                    InterfaceFunctionId::Physical {},
+                    segment_a,
+                    Some(InstanceInterfaceRoceConfig {
+                        trust_mode: Some(InstanceInterfaceRoceTrustMode::Dscp),
+                        pfc_priorities: vec![3],
+                    }),
+                ),
+                mk(
+                    InterfaceFunctionId::Virtual { id: 1 },
+                    segment_b,
+                    Some(InstanceInterfaceRoceConfig {
+                        trust_mode: None,
+                        pfc_priorities: vec![3],
+                    }),
+                ),
+            ],
+            service_interfaces: vec![],
+            vpc_local_interfaces: vec![],
+        };
+        // May still fail on missing IP prefixes etc.; only assert conflict is gone.
+        match agree.validate(true) {
+            Ok(()) => {}
+            Err(e) => assert!(
+                !e.to_string().contains("roce_config conflict"),
+                "unexpected roce conflict: {e}"
+            ),
+        }
+    }
+
     #[test]
     fn service_vpc_interface_validates_canonical_link_prefixes() {
         let service_interface = |link_prefix: &str| InstanceServiceInterfaceConfig {
@@ -1298,6 +1528,7 @@ mod tests {
             requested_ip_addr,
             ipv6_interface_config: None,
             routing_profile: None,
+            roce_config: None,
             interface_prefixes,
             network_segment_gateways,
             host_inband_mac_address: None,
@@ -1310,7 +1541,7 @@ mod tests {
         let serialized = serde_json::to_string(&interface).unwrap();
         assert_eq!(
             serialized,
-            r#"{"function_id":{"type":"physical"},"network_details":null,"network_segment_id":"91609f10-c91d-470d-a260-6293ea0c1200","ip_addrs":{"91609f10-c91d-470d-a260-6293ea0c1201":"192.168.1.2"},"requested_ip_addr":"192.168.1.2","ipv6":null,"routing_profile":null,"interface_prefixes":{"91609f10-c91d-470d-a260-6293ea0c1201":"192.168.1.2/32"},"network_segment_gateways":{},"host_inband_mac_address":null,"device_locator":null,"internal_uuid":"37c3dc65-9aef-4439-b7ca-d532a0a41d7f","vpc_id":null}"#
+            r#"{"function_id":{"type":"physical"},"network_details":null,"network_segment_id":"91609f10-c91d-470d-a260-6293ea0c1200","ip_addrs":{"91609f10-c91d-470d-a260-6293ea0c1201":"192.168.1.2"},"requested_ip_addr":"192.168.1.2","ipv6":null,"routing_profile":null,"roce_config":null,"interface_prefixes":{"91609f10-c91d-470d-a260-6293ea0c1201":"192.168.1.2/32"},"network_segment_gateways":{},"host_inband_mac_address":null,"device_locator":null,"internal_uuid":"37c3dc65-9aef-4439-b7ca-d532a0a41d7f","vpc_id":null}"#
         );
 
         assert_eq!(
@@ -1338,6 +1569,7 @@ mod tests {
                     requested_ip_addr: None,
                     ipv6_interface_config: None,
                     routing_profile: None,
+                    roce_config: None,
                     interface_prefixes: HashMap::default(),
                     network_segment_gateways: HashMap::default(),
                     host_inband_mac_address: None,
@@ -1962,6 +2194,7 @@ mod tests {
                     requested_ip_addr: None,
                     ipv6_interface_config: None,
                     routing_profile: None,
+                    roce_config: None,
                     interface_prefixes: HashMap::default(),
                     network_segment_gateways: HashMap::default(),
                     host_inband_mac_address: None,
