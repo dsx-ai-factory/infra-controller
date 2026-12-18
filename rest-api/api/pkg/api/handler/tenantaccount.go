@@ -726,8 +726,8 @@ func (utah UpdateTenantAccountHandler) Handle(c echo.Context) error {
 
 // tenantAccountIssuedToTenant reports whether tn may accept the invitation ta. A linked
 // invitation belongs to the Tenant it names. An unlinked one belongs to the Tenant of the
-// org it was issued to: GET /service-account/current creates a Tenant without linking
-// earlier invitations, so a missing TenantID does not mean the invitation is foreign.
+// org it was issued to, covering invitations created concurrently with Tenant creation or
+// before Tenant creation started linking earlier invitations.
 func tenantAccountIssuedToTenant(ta *cdbm.TenantAccount, tn *cdbm.Tenant) bool {
 	if ta.TenantID == nil {
 		return ta.TenantOrg == tn.Org
@@ -1275,7 +1275,7 @@ func (dtah DeleteTenantAccountHandler) Handle(c echo.Context) error {
 
 	err = cdb.WithTx(ctx, dtah.dbSession, func(tx *cdb.Tx) error {
 		if ta.TenantID != nil {
-			// Serialize cleanup with ensurePrivilegedTenantSites.
+			// Serialize cleanup with middleware.EnsurePrivilegedTenantSites.
 			lockKey := fmt.Sprintf("tenant-account-capabilities-%s-%s", *ta.TenantID, ta.InfrastructureProviderID)
 			err := tx.TryAcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString(lockKey), nil)
 			if err != nil {

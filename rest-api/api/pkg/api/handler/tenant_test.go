@@ -19,7 +19,6 @@ import (
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 	"github.com/google/uuid"
 	"github.com/labstack/echo/v4"
-	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -281,15 +280,16 @@ func TestGetCurrentTenantHandler_Handle(t *testing.T) {
 			ec.Set("user", tt.args.user)
 
 			ec.SetRequest(ec.Request().WithContext(ctx))
-			if !tt.skipOrgEntity {
-				middleware.TestResolveOrgEntity(t, ec, tt.fields.dbSession, scp)
-			}
 
 			gctnh := NewGetCurrentTenantHandler(tt.fields.dbSession, scp, tt.fields.tc, tt.fields.cfg)
+			handle := gctnh.Handle
+			if !tt.skipOrgEntity {
+				handle = middleware.OrgEntityMiddleware(tt.fields.dbSession, scp)(handle)
+			}
 			if tt.contendSiteLock {
 				lockKey := fmt.Sprintf("%s-%s-%s", ip.ID, site.ID, tt.wantTenant.ID)
 				testWithAdvisoryLocks(t, ctx, dbSession, []string{lockKey}, func(_ *cdb.Tx) error {
-					assert.NoError(t, gctnh.Handle(ec))
+					assert.NoError(t, handle(ec))
 					assert.Equal(t, http.StatusOK, rec.Code)
 					_, serr := cdbm.NewTenantSiteDAO(dbSession).GetByTenantIDAndSiteID(ctx, nil, tt.wantTenant.ID, site.ID, nil)
 					assert.ErrorIs(t, serr, cdb.ErrDoesNotExist)
@@ -298,7 +298,7 @@ func TestGetCurrentTenantHandler_Handle(t *testing.T) {
 				rec = httptest.NewRecorder()
 				ec.SetResponse(echo.NewResponse(rec, e))
 			}
-			err := gctnh.Handle(ec)
+			err := handle(ec)
 			assert.NoError(t, err)
 
 			require.Equal(t, rec.Code, tt.wantStatusCode)
@@ -337,40 +337,6 @@ func TestGetCurrentTenantHandler_Handle(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestEnsurePrivilegedTenantSites(t *testing.T) {
-	ctx := context.Background()
-	dbSession := common.TestInitDB(t)
-	defer dbSession.Close()
-	common.TestSetupSchema(t, dbSession)
-
-	user := common.TestBuildUser(t, dbSession, uuid.NewString(), "privileged-org", []string{authz.TenantAdminRole})
-	provider := common.TestBuildInfrastructureProvider(t, dbSession, "provider", "privileged-org", user)
-	tenant := common.TestBuildTenant(t, dbSession, "tenant", "privileged-org", user)
-	common.TestBuildTenantAccountWithTargetedInstanceCreation(t, dbSession, provider, &tenant.ID, tenant.Org, cdbm.TenantAccountStatusReady, user)
-	registered := testIPBlockBuildSite(t, dbSession, provider, "registered-site", cdbm.SiteStatusRegistered, false, user)
-	pending := testIPBlockBuildSite(t, dbSession, provider, "pending-site", cdbm.SiteStatusPending, false, user)
-	granted := testIPBlockBuildSite(t, dbSession, provider, "granted-site", cdbm.SiteStatusRegistered, false, user)
-	existing := cdbm.TestBuildTenantSite(t, dbSession, tenant, granted, &cdbm.TenantSiteConfig{TargetedInstanceCreation: cutil.GetPtr(true)}, user)
-
-	scp := sc.NewClientPool(nil)
-	stc := &tmocks.Client{}
-	scp.IDClientMap[registered.ID.String()] = stc
-	stc.On("ExecuteWorkflow", mock.Anything, mock.Anything, "CreateTenant", tenant.ToCreateRequestProto()).Return(&tmocks.WorkflowRun{}, nil).Once()
-
-	require.NoError(t, ensurePrivilegedTenantSites(ctx, dbSession, scp, zerolog.Nop(), tenant, user.ID))
-	stc.AssertExpectations(t)
-
-	tsDAO := cdbm.NewTenantSiteDAO(dbSession)
-	created, err := tsDAO.GetByTenantIDAndSiteID(ctx, nil, tenant.ID, registered.ID, nil)
-	require.NoError(t, err)
-	assert.Equal(t, user.ID, created.CreatedBy)
-	_, err = tsDAO.GetByTenantIDAndSiteID(ctx, nil, tenant.ID, pending.ID, nil)
-	assert.ErrorIs(t, err, cdb.ErrDoesNotExist, "only Registered Sites get associations")
-	unchanged, err := tsDAO.GetByID(ctx, nil, existing.ID, nil)
-	require.NoError(t, err)
-	assert.Equal(t, existing.Config, unchanged.Config, "existing associations keep their settings")
 }
 
 func TestGetCurrentTenantStatsHandler_Handle(t *testing.T) {

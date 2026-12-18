@@ -117,18 +117,12 @@ func TestServiceAccountHandler_GetCurrent(t *testing.T) {
 			site := sites[test.org]
 			scp := sc.NewClientPool(nil)
 			tsc := &tmocks.Client{}
-			// OrgEntityMiddleware also starts Tenant creation when it repairs the service account
-			// Tenant Account. TestOrgEntityMiddleware covers that, so it gets its own client here.
-			resolverScp := sc.NewClientPool(nil)
-			rtsc := &tmocks.Client{}
 			if site != nil && !test.skipOrgEntity {
 				scp.IDClientMap[site.ID.String()] = tsc
 				// OrgEntityMiddleware syncs the Tenant's org display name from the token, which TestBuildUser sets to the org.
 				tsc.On("ExecuteWorkflow", mock.Anything, mock.Anything, "CreateTenant", &corev1.CreateTenantRequest{
 					OrganizationId: test.org, Metadata: &corev1.Metadata{Name: test.org},
 				}).Return(&tmocks.WorkflowRun{}, nil).Once()
-				resolverScp.IDClientMap[site.ID.String()] = rtsc
-				rtsc.On("ExecuteWorkflow", mock.Anything, mock.Anything, "CreateTenant", mock.Anything).Return(&tmocks.WorkflowRun{}, nil).Maybe()
 			}
 			defer tsc.AssertExpectations(t)
 
@@ -149,15 +143,16 @@ func TestServiceAccountHandler_GetCurrent(t *testing.T) {
 			// context based on the type of issuer/Origin/claimMappings, but in this test we
 			// set it manually for testing purposes.
 			cauth.SetIsServiceAccountInContext(ec, test.serviceAccountEnabled)
-			if !test.skipOrgEntity {
-				middleware.TestResolveOrgEntity(t, ec, dbSession, resolverScp)
-			}
 
 			handler := NewGetCurrentServiceAccountHandler(dbSession, scp)
+			handle := handler.Handle
+			if !test.skipOrgEntity {
+				handle = middleware.OrgEntityMiddleware(dbSession, scp)(handle)
+			}
 			if test.org == org2 {
 				lockKey := fmt.Sprintf("%s-%s-%s", ip2.ID, site.ID, tn2.ID)
 				testWithAdvisoryLocks(t, ctx, dbSession, []string{lockKey}, func(_ *cdb.Tx) error {
-					err := handler.Handle(ec)
+					err := handle(ec)
 					assert.Equal(t, http.StatusOK, rec.Code)
 					assert.JSONEq(t, fmt.Sprintf(`{"enabled":true,"infrastructureProviderId":%q,"tenantId":%q}`, ip2.ID.String(), tn2.ID.String()), rec.Body.String())
 					tsc.AssertNumberOfCalls(t, "ExecuteWorkflow", 0)
@@ -169,7 +164,7 @@ func TestServiceAccountHandler_GetCurrent(t *testing.T) {
 				ec.SetResponse(echo.NewResponse(rec, e))
 			}
 
-			err := handler.Handle(ec)
+			err := handle(ec)
 			require.NoError(t, err)
 			require.Equal(t, test.wantStatusCode, rec.Code)
 			if test.wantStatusCode != http.StatusOK {
