@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use api_test_helper::mock_rms::MockRmsApi;
-use carbide_preingestion_manager::PreingestionManager;
+use carbide_preingestion_manager::{PreingestionManager, SwitchFirmwareDependencies};
 use carbide_preingestion_manager::test_support::set_switch_certificate_request_timeout;
 use carbide_rack_controller::firmware_object::FirmwareObjectFetcher;
 use carbide_redfish::libredfish::test_support::RedfishSim;
@@ -171,32 +171,43 @@ impl Fixture {
     }
 
     fn manager(&self, pool: &PgPool) -> PreingestionManager {
-        self.manager_with_component_manager(pool, Some(self.component_manager(pool)))
+        self.manager_with_switch_firmware(pool, None)
     }
 
-    /// Adds switch firmware support through the rack-level RMS managers. The
-    /// profile has a firmware object only when `firmware_object` is set.
+    /// Builds a manager whose switch firmware updates go through the rack-level
+    /// RMS managers. The profile has a firmware object only when
+    /// `firmware_object` is set.
     pub(crate) fn manager_with_switch_firmware(
         &self,
         pool: &PgPool,
         firmware_object: Option<RackFirmwareObjectConfig>,
     ) -> PreingestionManager {
+        self.manager_with_component_manager(
+            pool,
+            Some(self.component_manager(pool)),
+            firmware_object,
+        )
+    }
+
+    fn switch_firmware(
+        &self,
+        firmware_object: Option<RackFirmwareObjectConfig>,
+    ) -> SwitchFirmwareDependencies {
         let instrumentation = carbide_instrument::Instrumentation::noop();
-        self.manager_with_component_manager(pool, Some(self.component_manager(pool)))
-            .with_switch_firmware(
-                Self::profiles(firmware_object),
-                Arc::new(StaticFirmwareObjectFetcher),
-                Some(Arc::new(
-                    component_manager::rms::rms_rack_firmware_update_manager(
-                        self.rms.clone(),
-                        instrumentation.clone(),
-                    ),
-                )),
-                Some(Arc::new(component_manager::rms::rms_nvos_update_manager(
+        SwitchFirmwareDependencies {
+            rack_profiles: Self::profiles(firmware_object),
+            firmware_object_fetcher: Arc::new(StaticFirmwareObjectFetcher),
+            rack_firmware_update_manager: Some(Arc::new(
+                component_manager::rms::rms_rack_firmware_update_manager(
                     self.rms.clone(),
-                    instrumentation,
-                ))),
-            )
+                    instrumentation.clone(),
+                ),
+            )),
+            nvos_update_manager: Some(Arc::new(component_manager::rms::rms_nvos_update_manager(
+                self.rms.clone(),
+                instrumentation,
+            ))),
+        }
     }
 
     fn component_manager(&self, pool: &PgPool) -> Arc<ComponentManager> {
@@ -245,6 +256,7 @@ impl Fixture {
         &self,
         pool: &PgPool,
         component_manager: Option<Arc<ComponentManager>>,
+        firmware_object: Option<RackFirmwareObjectConfig>,
     ) -> PreingestionManager {
         let config = default_config::get();
         config
@@ -273,6 +285,7 @@ impl Fixture {
                 component_manager,
                 self.env.api().credential_manager().clone(),
                 self.switch_mtls_services.clone(),
+                self.switch_firmware(firmware_object),
             ),
             None => manager,
         }
@@ -1609,7 +1622,7 @@ async fn unavailable_rotation_backend_enters_check_then_reports_error(pool: PgPo
         )
         .await?;
         txn.commit().await?;
-        let manager = fixture.manager_with_component_manager(&pool, component_manager);
+        let manager = fixture.manager_with_component_manager(&pool, component_manager, None);
         manager.run_single_iteration().await?;
         assert_eq!(fixture.state(&pool).await?, check_state(), "{label}");
 

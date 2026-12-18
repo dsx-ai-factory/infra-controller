@@ -137,7 +137,6 @@ struct PreingestionManagerStatic {
     ntp_servers: Vec<IpAddr>,
     rack_firmware: Option<RackFirmwareDependencies>,
     component_manager: Option<ComponentManager>,
-    switch_firmware: Option<SwitchFirmwareDependencies>,
 
     // Bound individual requests; firmware jobs may outlive these deadlines.
     rack_firmware_submission_timeout: Duration,
@@ -161,14 +160,16 @@ struct RackFirmwareDependencies {
     firmware_object_fetcher: Arc<dyn FirmwareObjectFetcher>,
 }
 
-/// The rack-level RMS managers that switch reprovisioning uses, and the rack
-/// profiles that select each switch's firmware object.
+/// Switch firmware and NVOS update dependencies: the rack-level RMS managers
+/// that switch reprovisioning uses, and the rack profiles that select each
+/// switch's firmware object. A `None` manager fails a switch whose rack profile
+/// has a firmware object, as switch reprovisioning does.
 #[derive(Clone)]
-struct SwitchFirmwareDependencies {
-    rack_profiles: RackProfileConfig,
-    firmware_object_fetcher: Arc<dyn FirmwareObjectFetcher>,
-    rack_firmware_update_manager: Option<Arc<dyn RackFirmwareUpdateManager>>,
-    nvos_update_manager: Option<Arc<dyn NvosUpdateManager>>,
+pub struct SwitchFirmwareDependencies {
+    pub rack_profiles: RackProfileConfig,
+    pub firmware_object_fetcher: Arc<dyn FirmwareObjectFetcher>,
+    pub rack_firmware_update_manager: Option<Arc<dyn RackFirmwareUpdateManager>>,
+    pub nvos_update_manager: Option<Arc<dyn NvosUpdateManager>>,
 }
 
 #[derive(Clone)]
@@ -176,6 +177,7 @@ struct ComponentManager {
     component_manager: Arc<BackendComponentManager>,
     credential_manager: Arc<dyn CredentialManager>,
     switch_mtls_services: Vec<i32>,
+    switch_firmware: SwitchFirmwareDependencies,
 }
 
 impl db::TransactionVending for PreingestionManagerStatic {
@@ -233,7 +235,6 @@ impl PreingestionManager {
                 ntp_servers,
                 rack_firmware: None,
                 component_manager: None,
-                switch_firmware: None,
                 rack_firmware_submission_timeout: Duration::from_secs(60),
                 rack_firmware_status_timeout: Duration::from_secs(30),
                 switch_certificate_submission_timeout: Duration::from_secs(60),
@@ -271,33 +272,16 @@ impl PreingestionManager {
         self
     }
 
-    /// Enable switch firmware and NVOS updates with the rack-level RMS managers.
-    /// A `None` manager fails a switch whose rack profile has a firmware object,
-    /// as switch reprovisioning does.
-    pub fn with_switch_firmware(
-        mut self,
-        rack_profiles: RackProfileConfig,
-        firmware_object_fetcher: Arc<dyn FirmwareObjectFetcher>,
-        rack_firmware_update_manager: Option<Arc<dyn RackFirmwareUpdateManager>>,
-        nvos_update_manager: Option<Arc<dyn NvosUpdateManager>>,
-    ) -> Self {
-        Arc::make_mut(&mut self.static_info).switch_firmware = Some(SwitchFirmwareDependencies {
-            rack_profiles,
-            firmware_object_fetcher,
-            rack_firmware_update_manager,
-            nvos_update_manager,
-        });
-        self
-    }
-
-    /// Configure the component backend, credential store, and effective switch
-    /// mTLS service list for preingestion work. Primary-only services are deferred
-    /// until a primary switch has been selected after ingestion.
+    /// Configure the component backend, credential store, effective switch mTLS
+    /// service list, and switch firmware dependencies for preingestion work.
+    /// Primary-only services are deferred until a primary switch has been
+    /// selected after ingestion.
     pub fn with_component_manager(
         mut self,
         component_manager: Arc<BackendComponentManager>,
         credential_manager: Arc<dyn CredentialManager>,
         switch_mtls_services: Vec<i32>,
+        switch_firmware: SwitchFirmwareDependencies,
     ) -> Self {
         Arc::make_mut(&mut self.static_info).component_manager = Some(ComponentManager {
             component_manager,
@@ -306,6 +290,7 @@ impl PreingestionManager {
                 &switch_mtls_services,
                 false,
             ),
+            switch_firmware,
         });
         self
     }

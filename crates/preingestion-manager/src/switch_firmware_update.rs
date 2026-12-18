@@ -68,7 +68,7 @@ impl PreingestionManagerStatic {
     /// Starts a switch's firmware-object update from `CheckFirmware`, as
     /// `start_rack_firmware` does for a rack compute tray. Returns `false`, so
     /// the standard firmware check decides, for any other endpoint or state and
-    /// for a switch without switch firmware updates.
+    /// for a switch without a firmware source.
     pub(super) async fn start_switch_firmware(
         &self,
         endpoint: &ExploredEndpoint,
@@ -86,14 +86,6 @@ impl PreingestionManagerStatic {
         let bmc = self.switch_bmc(endpoint).await?;
 
         async {
-            if self.switch_firmware.is_none() {
-                tracing::info!(
-                    bmc_mac_address = %bmc.mac,
-                    bmc_ip_address = %bmc.ip,
-                    "Switch firmware updates are not configured; continuing with the firmware check"
-                );
-                return Ok(false);
-            }
             // Without a firmware source the switch skips firmware and NVOS, as
             // switch reprovisioning does for a rack whose profile has no
             // firmware object.
@@ -126,16 +118,6 @@ impl PreingestionManagerStatic {
                 return Err(PreingestionManagerError::internal(
                     "switch firmware preingestion requires a switch endpoint".to_string(),
                 ));
-            }
-            if self.switch_firmware.is_none() {
-                tracing::info!(
-                    bmc_mac_address = %bmc.mac,
-                    bmc_ip_address = %bmc.ip,
-                    "Switch firmware updates are not configured; continuing with the firmware check"
-                );
-                return self
-                    .set_preingestion_state(bmc.ip, PreingestionState::CheckFirmware)
-                    .await;
             }
 
             match update_state {
@@ -718,11 +700,7 @@ impl PreingestionManagerStatic {
     fn switch_firmware_dependencies(
         &self,
     ) -> PreingestionManagerResult<&SwitchFirmwareDependencies> {
-        self.switch_firmware.as_ref().ok_or_else(|| {
-            PreingestionManagerError::internal(
-                "switch firmware update dependencies are unavailable".to_string(),
-            )
-        })
+        Ok(&self.switch_component_manager()?.switch_firmware)
     }
 
     async fn set_switch_firmware_update_state(
