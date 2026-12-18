@@ -26,7 +26,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   iproute2 \
   iputils-ping \
   libudev1 \
-  tpm2-tools \
   && rm -rf /var/lib/apt/lists/*
 
 RUN mkdir -p /opt/carbide /mnt/persistence
