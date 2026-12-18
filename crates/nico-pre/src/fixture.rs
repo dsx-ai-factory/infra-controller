@@ -108,3 +108,42 @@ pub(crate) fn observed(o: &Outcome) -> &str {
         Outcome::Warn { observed, .. } | Outcome::Fail { observed, .. } => observed.as_str(),
     }
 }
+
+/// Splices `site.namespace: <namespace>` into the example's site definition.
+pub(crate) fn with_namespace(example: &Example, namespace: &str) {
+    example.splice(
+        "site-def.yaml",
+        "  description: ",
+        &format!("  namespace: {namespace}\n  description: "),
+    );
+}
+
+/// A stand-in `ssh` under `dir` that appends every command it is given to the returned file and
+/// prints `output`, for tests of what a check runs.
+pub(crate) fn recording_ssh(dir: &Path, output: &str) -> (crate::probe::Runner, PathBuf) {
+    let commands = dir.join("commands");
+    let path = dir.join("ssh");
+    crate::probe::write_script(
+        &path,
+        &format!(
+            "printf '%s\\n' \"$*\" >> '{}'\ncat <<'NICO_EOF'\n{output}\nNICO_EOF\nprintf '\\n@nico-pre-exit=0@\\n' >&2",
+            commands.display()
+        ),
+    );
+    (
+        crate::probe::Runner::default().with_ssh_program(path),
+        commands,
+    )
+}
+
+/// The namespace after each `kubectl -n` in `text`, in order.
+pub(crate) fn kubectl_namespaces(text: &str) -> Vec<&str> {
+    text.match_indices("kubectl -n ")
+        .map(|(at, flag)| {
+            text[at + flag.len()..]
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+                .next()
+                .unwrap_or("")
+        })
+        .collect()
+}

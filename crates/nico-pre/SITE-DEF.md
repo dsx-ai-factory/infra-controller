@@ -88,6 +88,7 @@ end.
 | `dnsZone` | yes | DNS name | The site's DNS zone: dot-separated labels of letters, digits and hyphens, 1 to 63 characters each, none starting or ending with a hyphen, 253 characters in all at most. |
 | `apiHostname` | yes | DNS name | External name of the Core API, a DNS name under the same rules as `dnsZone`; must resolve to the API VIP. |
 | `uuidSource` | yes | `setup` or a UUID | Who mints the site UUID: `setup` lets setup.sh mint and seed it; a UUID is the fixed value a site already has (REST records it). The older `"fixed: <uuid>"` spelling, quoted, is still read. |
+| `namespace` | no | Kubernetes namespace name | The namespace NICo is deployed in, `nico-system` when omitted. Set it when the `nico-api` chart is installed in another namespace: `fabric.dhcp.api-path`, `fabric.dhcp.api-placement` and `stage.dhcp.relay-path` read the pods there and print `kubectl -n` commands for it. A namespace name is 1 to 63 lowercase letters, digits and `-`, starting and ending with a letter or digit; anything else is refused when the file is read. |
 | `description` | no | string | Free text, never checked. |
 
 ## `collaterals`
