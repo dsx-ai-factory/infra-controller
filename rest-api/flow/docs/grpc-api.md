@@ -61,6 +61,10 @@
   - [DisassociateRuleFromRackRequest](#v1-DisassociateRuleFromRackRequest)
   - [EnableEventRuleRequest](#v1-EnableEventRuleRequest)
   - [EqualOperationRunPhases](#v1-EqualOperationRunPhases)
+  - [EventHandling](#v1-EventHandling)
+  - [EventHandlingFilter](#v1-EventHandlingFilter)
+  - [EventHandlingSourceFilter](#v1-EventHandlingSourceFilter)
+  - [EventHandlingTask](#v1-EventHandlingTask)
   - [EventRule](#v1-EventRule)
   - [EventRuleAction](#v1-EventRuleAction)
   - [EventRuleActionCondition](#v1-EventRuleActionCondition)
@@ -68,9 +72,11 @@
   - [EventRuleBinding](#v1-EventRuleBinding)
   - [EventRuleMetadataUpdate](#v1-EventRuleMetadataUpdate)
   - [EventRuleNoopAction](#v1-EventRuleNoopAction)
+  - [EventRulePolicy](#v1-EventRulePolicy)
   - [EventRuleScope](#v1-EventRuleScope)
   - [EventRuleSendAlertAction](#v1-EventRuleSendAlertAction)
   - [EventRuleSubmitTaskAction](#v1-EventRuleSubmitTaskAction)
+  - [EventTaskFilter](#v1-EventTaskFilter)
   - [ExternalRef](#v1-ExternalRef)
   - [FactoryResetSwitchesRequest](#v1-FactoryResetSwitchesRequest)
   - [FieldDiff](#v1-FieldDiff)
@@ -132,6 +138,10 @@
   - [HealthReport](#v1-HealthReport)
   - [Identifier](#v1-Identifier)
   - [IngestRackRequest](#v1-IngestRackRequest)
+  - [ListEventHandlingsRequest](#v1-ListEventHandlingsRequest)
+  - [ListEventHandlingsResponse](#v1-ListEventHandlingsResponse)
+  - [ListEventRuleBindingsRequest](#v1-ListEventRuleBindingsRequest)
+  - [ListEventRuleBindingsResponse](#v1-ListEventRuleBindingsResponse)
   - [ListEventRulesRequest](#v1-ListEventRulesRequest)
   - [ListEventRulesResponse](#v1-ListEventRulesResponse)
   - [ListOperationRulesRequest](#v1-ListOperationRulesRequest)
@@ -234,6 +244,7 @@
   - [RackTrayPowerDetails](#v1-RackTrayPowerDetails)
   - [RackTrayPowerOperations](#v1-RackTrayPowerOperations)
   - [RemoveTaskScheduleScopeRequest](#v1-RemoveTaskScheduleScopeRequest)
+  - [ReplaceEventRuleBindingRequest](#v1-ReplaceEventRuleBindingRequest)
   - [ResumeOperationRunRequest](#v1-ResumeOperationRunRequest)
   - [ResumeTaskScheduleRequest](#v1-ResumeTaskScheduleRequest)
   - [ScheduleConfig](#v1-ScheduleConfig)
@@ -244,6 +255,7 @@
   - [SubmitTaskResponse](#v1-SubmitTaskResponse)
   - [Task](#v1-Task)
   - [TaskBrief](#v1-TaskBrief)
+  - [TaskListAppliedFilters](#v1-TaskListAppliedFilters)
   - [TaskOperation](#v1-TaskOperation)
   - [TaskSchedule](#v1-TaskSchedule)
   - [TaskScheduleScope](#v1-TaskScheduleScope)
@@ -271,6 +283,9 @@
   - [ComponentType](#v1-ComponentType)
   - [ConflictStrategy](#v1-ConflictStrategy)
   - [DiffType](#v1-DiffType)
+  - [EventHandlingReason](#v1-EventHandlingReason)
+  - [EventHandlingStatus](#v1-EventHandlingStatus)
+  - [EventResourceType](#v1-EventResourceType)
   - [EventRuleConflictStrategy](#v1-EventRuleConflictStrategy)
   - [EventRuleScopeType](#v1-EventRuleScopeType)
   - [EventRuleSeverity](#v1-EventRuleSeverity)
@@ -621,8 +636,9 @@ ComponentsForType contains resolved component UUIDs of one component type.
 
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
-| rule_id | [UUID](#v1-UUID) |  |  |
-| scope | [EventRuleScope](#v1-EventRuleScope) |  | Required. A rack scope ID must identify an existing inventory rack. |
+| rule_id | [UUID](#v1-UUID) |  | Required. Identifies an existing persisted policy; a missing policy returns InvalidArgument. Creation never modifies the policy or an occupied scope. |
+| scope | [EventRuleScope](#v1-EventRuleScope) |  | Required. A Rack scope must resolve to an existing inventory Rack. |
+| event_type | [string](#string) | optional | Optional verification of the intended resolution slot. When supplied, must be nonempty, valid, and match the destination policy&#39;s event type; otherwise creation returns InvalidArgument without mutation. Omission derives the type from the policy, preserving existing callers. Older servers ignore this field; upgrade Flow before relying on the check. |
 
 <a name="v1-CreateEventRuleRequest"></a>
 
@@ -630,10 +646,11 @@ ComponentsForType contains resolved component UUIDs of one component type.
 
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
-| name | [string](#string) |  |  |
-| description | [string](#string) |  |  |
+| name | [string](#string) |  | Required name, unique among persisted policies in this Site, across event types and enabled states. Case-sensitive, at most 128 UTF-8 bytes, without NUL bytes or leading or trailing Unicode whitespace. After request and policy-definition validation succeeds, an existing name returns AlreadyExists even when the definition matches, without mutation. Deletion releases the name; a later POST can create a new policy. |
+| description | [string](#string) |  | Optional. Nonempty text must not have leading or trailing Unicode whitespace. The v1 RPC does not impose a description-specific length limit. |
 | event_type | [string](#string) |  | Required. Must be registered by Flow. Supported value: &#34;hardware.leak.detected&#34;. |
 | actions | [EventRuleAction](#v1-EventRuleAction) | repeated |  |
+| enabled | [bool](#bool) | optional | Optional initial state, persisted atomically. Omission defaults to disabled. Older servers can ignore this field; upgrade Flow before callers depend on it. |
 
 <a name="v1-CreateExpectedRackRequest"></a>
 
@@ -759,11 +776,19 @@ DeleteComponent - soft-delete a single component by UUID
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
 | event_type | [string](#string) |  | Required. Identifies the event-family resolution slot to clear. Must be registered by Flow. Supported value: &#34;hardware.leak.detected&#34;. |
-| scope | [EventRuleScope](#v1-EventRuleScope) |  | Required. Must exactly match the site or rack scope of the binding. |
+| scope | [EventRuleScope](#v1-EventRuleScope) |  | Required. Must exactly match the Site or Rack scope of the binding. |
+| expected_rule_id | [UUID](#v1-UUID) |  | Optional additional policy precondition. When provided, must be a valid nonzero UUID; the matching binding revision must still reference that policy. A different policy returns AlreadyExists without mutation. Omission skips only this policy check; expected_revision remains required. |
+| expected_revision | [int64](#int64) | optional | Required. Positive revision from GetEventRuleBinding or ListEventRuleBindings. Missing, zero, or negative values return InvalidArgument before deletion. A different stored revision returns AlreadyExists without mutation; an absent binding returns NotFound after request and scope validation succeeds. Older servers can ignore these preconditions. Upgrade every serving Flow instance before deploying callers that depend on revision-checked deletion. |
 
 <a name="v1-DeleteEventRuleRequest"></a>
 
 ### DeleteEventRuleRequest
+
+DeleteEventRuleRequest identifies a persisted rule to delete. All bindings
+must first be removed or replaced, even for a disabled rule. A bound rule
+returns AlreadyExists without mutation. The unbound check is atomic with deletion.
+Older servers perform cascading deletion; upgrade Flow before deploying callers
+that depend on the unbound-only contract.
 
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
@@ -867,6 +892,8 @@ DeviceLogin contains a nonempty username and password for device access.
 
 ### DisableEventRuleRequest
 
+Disables selection without changing bindings or already-triggered work.
+
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
 | rule_id | [UUID](#v1-UUID) |  |  |
@@ -885,6 +912,8 @@ DeviceLogin contains a nonempty username and password for device access.
 
 ### EnableEventRuleRequest
 
+Enables a persisted rule after runtime compatibility validation.
+
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
 | rule_id | [UUID](#v1-UUID) |  |  |
@@ -896,6 +925,63 @@ DeviceLogin contains a nonempty username and password for device access.
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
 | phase_count | [int32](#int32) |  | Required. Example: 10 means ten roughly equal phases. |
+
+<a name="v1-EventHandling"></a>
+
+### EventHandling
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| id | [UUID](#v1-UUID) |  | Stable UUID for the source event that caused this handling decision. |
+| event_type | [string](#string) |  | Registered event type handled by the rule. |
+| resource_id | [string](#string) |  | Current public identifier of the event source, resolved from inventory at read time. Empty when the public identifier is unavailable, for example after a Rack is purged, even if the event is retained. An empty ID cannot be used as source.id; omit EventHandlingFilter.source to include these records, subject to the other filters. |
+| resource_type | [EventResourceType](#v1-EventResourceType) |  | Kind of inventory resource that emitted the event, retained even when resource_id is empty. |
+| tasks | [EventHandlingTask](#v1-EventHandlingTask) | repeated | Tasks created by event-rule actions, ordered by creation time then UUID ascending. Empty when handling created no Tasks. |
+| handled_at | [google.protobuf.Timestamp](https://protobuf.dev/reference/protobuf/google.protobuf/) |  | Time Flow first applied an event rule for this source event. |
+| event_summary | [string](#string) |  | Summary captured when Flow first handled the source event. |
+| applied_policy | [EventRulePolicy](#v1-EventRulePolicy) |  | Required. Immutable effective policy captured for this event, including only actions whose conditions matched. Never resolved from the current rule. |
+| event_first_observed_at | [google.protobuf.Timestamp](https://protobuf.dev/reference/protobuf/google.protobuf/) |  | Source observation timestamp captured when the event was first accepted. Absent for older records or sources without an observation timestamp. Duplicate observations do not change this time. This is not the actual beginning of the underlying condition and can differ from handled_at. |
+| handling_status | [EventHandlingStatus](#v1-EventHandlingStatus) |  | Authoritative aggregate of the captured actions, executions, and Tasks. Failed &gt; Retrying &gt; Starting &gt; Unspecified &gt; Running &gt; Skipped &gt; Completed &gt; NoAction. Missing execution/task information is Unspecified. |
+| reason | [EventHandlingReason](#v1-EventHandlingReason) |  | Bounded diagnostic for the aggregate result; unspecified when unnecessary. |
+| message | [string](#string) |  | Curated handling summary. Never contains raw backend error messages. |
+| applied_rule_id | [UUID](#v1-UUID) |  | Original event-policy UUID; independent of Task operation-rule UUIDs. |
+
+<a name="v1-EventHandlingFilter"></a>
+
+### EventHandlingFilter
+
+EventHandlingFilter fields combine with AND. Omitted fields impose no constraint.
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| event_type | [string](#string) | optional |  |
+| policy_id | [UUID](#v1-UUID) |  |  |
+| rack_id | [string](#string) | optional | External inventory Rack ID; matches captured source Rack context. UUID-shaped values remain external IDs; NUL bytes are invalid. Resolves the ID in live inventory before querying retained handling rows. Missing or retired Racks cause a resolution error even when history remains. Records without captured Rack context, including events retained from before Rack context capture was introduced, cannot match this filter. Omit this filter to include those records or when the Rack no longer resolves. |
+| source | [EventHandlingSourceFilter](#v1-EventHandlingSourceFilter) |  | Exact source selector. Omit to query retained history without resolving a source in inventory; other filters still apply. An empty selector is invalid. |
+
+<a name="v1-EventHandlingSourceFilter"></a>
+
+### EventHandlingSourceFilter
+
+EventHandlingSourceFilter selects one source in live inventory.
+When supplied, both a supported type and a nonempty ID are required.
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| type | [EventResourceType](#v1-EventResourceType) |  | Exact source kind; must be COMPONENT or RACK. |
+| id | [string](#string) |  | Exact source identifier. COMPONENT accepts an external component ID or BMC MAC that resolves uniquely across all component types in inventory; ambiguity returns FailedPrecondition. EventHandlingFilter.rack_id filters captured rows and does not narrow this lookup. RACK accepts an external Rack ID, including UUID-shaped external IDs. Resolves the source in live inventory before querying retained rows. A source absent from inventory returns NotFound even when history remains. Retired Racks cannot be selected even if retained rows still report their ID. IDs must be nonempty and must not contain NUL bytes. |
+
+<a name="v1-EventHandlingTask"></a>
+
+### EventHandlingTask
+
+EventHandlingTask summarizes a Task created by one event-rule action.
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| id | [UUID](#v1-UUID) |  | Stable Flow Task UUID. |
+| status | [TaskStatus](#v1-TaskStatus) |  | Current Task lifecycle status. |
+| created_at | [google.protobuf.Timestamp](https://protobuf.dev/reference/protobuf/google.protobuf/) |  | Time Flow created the Task. |
 
 <a name="v1-EventRule"></a>
 
@@ -931,12 +1017,16 @@ DeviceLogin contains a nonempty username and password for device access.
 
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
+| resource_kinds | [EventResourceType](#v1-EventResourceType) | repeated | Optional source-resource kinds (OR), combined with the other fields using AND. Omission or an empty list imposes no resource-kind constraint. A Rack source never matches component_types; a Rack-only condition combined with component_types is invalid. Supported on creation through CreateEventRule. Older servers can silently ignore this field; upgrade every serving Flow instance before deploying callers that require it. New conditions are persisted using action schema v2. |
 | severities | [EventRuleSeverity](#v1-EventRuleSeverity) | repeated | Optional. Matches when the event severity equals any listed value (OR). Omitted or empty imposes no severity constraint. When component_types is also non-empty, both field conditions must match (AND). |
 | component_types | [ComponentType](#v1-ComponentType) | repeated | Optional. Matches a component resource whose type equals any listed value (OR). Omitted or empty imposes no component-type constraint. When severities is also non-empty, both field conditions must match (AND). |
 
 <a name="v1-EventRuleActionsUpdate"></a>
 
 ### EventRuleActionsUpdate
+
+Retained for decoding earlier v1 requests. All action updates are rejected;
+create a replacement policy and update its bindings instead.
 
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
@@ -948,19 +1038,24 @@ DeviceLogin contains a nonempty username and password for device access.
 
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
+| revision | [int64](#int64) |  | Positive revision allocated from one Site-wide sequence. Changes on every policy replacement and recreation; a no-op assignment preserves it. |
 | id | [UUID](#v1-UUID) |  |  |
 | rule_id | [UUID](#v1-UUID) |  |  |
 | event_type | [string](#string) |  |  |
 | scope | [EventRuleScope](#v1-EventRuleScope) |  |  |
+| rack_external_id | [string](#string) | optional | Public Rack ID when inventory is available; otherwise use scope.id. |
 
 <a name="v1-EventRuleMetadataUpdate"></a>
 
 ### EventRuleMetadataUpdate
 
+Description update. The earlier v1 metadata shape remains decodable, but
+attempting to rename a rule is rejected.
+
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
-| name | [string](#string) |  |  |
-| description | [string](#string) |  |  |
+| name | [string](#string) |  | Optional legacy field. Omit it or supply the existing name exactly. A different nonempty name returns InvalidArgument; names are immutable. |
+| description | [string](#string) |  | Replaces the description. Omitted or empty text clears it. Must be valid UTF-8 without NUL bytes or leading/trailing whitespace. Empty text is valid. No description-specific length limit is imposed by Flow. |
 
 <a name="v1-EventRuleNoopAction"></a>
 
@@ -970,14 +1065,30 @@ DeviceLogin contains a nonempty username and password for device access.
 | ----- | ---- | ----- | ----------- |
 | reason | [string](#string) |  |  |
 
+<a name="v1-EventRulePolicy"></a>
+
+### EventRulePolicy
+
+EventRulePolicy contains the actions selected when an event was handled.
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| actions | [EventRuleAction](#v1-EventRuleAction) | repeated | Historical action snapshot, independent of subsequent rule edits or deletion. Empty when none of the selected rule&#39;s actions applied to the event. |
+
 <a name="v1-EventRuleScope"></a>
 
 ### EventRuleScope
 
+EventRuleScope identifies a Site or Rack scope.
+Site scopes omit both identifiers; Rack scopes specify exactly one of id or rack_external_id.
+Flow resolves external IDs before invoking the event-rule manager.
+Responses use the canonical Rack UUID in id and omit rack_external_id.
+
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
-| type | [EventRuleScopeType](#v1-EventRuleScopeType) |  |  |
-| id | [UUID](#v1-UUID) |  | Required for rack scope and omitted for site scope. |
+| type | [EventRuleScopeType](#v1-EventRuleScopeType) |  | Required. SITE or RACK. |
+| id | [UUID](#v1-UUID) |  | Canonical Flow Rack UUID. Mutually exclusive with rack_external_id. Omitted for Site scope. |
+| rack_external_id | [string](#string) | optional | External inventory Rack ID. When provided, must be nonempty and the scope must be RACK. UUID-shaped values remain external IDs. Must be nonempty and contain no NUL bytes. Literal percent escapes are preserved. |
 
 <a name="v1-EventRuleSendAlertAction"></a>
 
@@ -998,6 +1109,18 @@ DeviceLogin contains a nonempty username and password for device access.
 | conflict_strategy | [EventRuleConflictStrategy](#v1-EventRuleConflictStrategy) |  |  |
 | description | [string](#string) |  |  |
 | operation | [TaskOperation](#v1-TaskOperation) |  | Required. The action must specify exactly one typed operation. Targets are derived from the event and target_strategy rather than embedded in this operation. |
+
+<a name="v1-EventTaskFilter"></a>
+
+### EventTaskFilter
+
+EventTaskFilter selects immutable event provenance, independently of current
+policy existence, enabled state, or bindings. It does not select operation rules.
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| event_type | [string](#string) | optional | Registered event type. When present, must be nonempty and supported. |
+| policy_id | [UUID](#v1-UUID) |  | Nonzero event-policy UUID captured on the event. Unknown UUIDs match nothing. |
 
 <a name="v1-ExternalRef"></a>
 
@@ -1093,8 +1216,8 @@ or values scoped to supported firmware tray types.
 | ----- | ---- | ----- | ----------- |
 | operation | [FirmwareControlOperation](#v1-FirmwareControlOperation) |  | Required. UNSPECIFIED and unknown values are rejected. |
 | target_version | [string](#string) | optional | Optional target firmware version. Omission leaves version selection to the firmware operation implementation. |
-| start_time | [google.protobuf.Timestamp](https://protobuf.dev/reference/protobuf/google.protobuf/) | optional | Optional execution window. Supplied values are converted to whole Unix seconds. A value that converts to Unix second zero is rejected because zero represents omission. When both are set, end_time must be after start_time after conversion. |
-| end_time | [google.protobuf.Timestamp](https://protobuf.dev/reference/protobuf/google.protobuf/) | optional |  |
+| start_time | [google.protobuf.Timestamp](https://protobuf.dev/reference/protobuf/google.protobuf/) | optional | Optional execution-window start. New policy requests must supply both start_time and end_time or omit both. Supplied values are converted to whole Unix seconds; values converting to zero are rejected because zero represents omission. end_time must follow start_time after conversion. Responses for stored policies and handling snapshots can retain a legacy partial window; reads and description or enabled-state changes do not rewrite that window. |
+| end_time | [google.protobuf.Timestamp](https://protobuf.dev/reference/protobuf/google.protobuf/) | optional | Optional execution-window end; required with start_time in new policies. |
 | sub_targets | [string](#string) | repeated | Optional firmware sub-parts partitioned by tray type within the resolved rule, inventory and version scope. Unmatched types skip all their steps; each requested name must match in scope. Empty retains backend defaults. |
 | override_readiness_check | [bool](#bool) |  | Bypasses the component readiness gate when the task executes. |
 | override_version_check | [bool](#bool) |  | Overrides firmware version-based checks when the selected component backend applies the update. |
@@ -1324,7 +1447,7 @@ GetComponents - retrieves components from local database
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
 | event_type | [string](#string) |  | Required. Must be registered by Flow. Supported value: &#34;hardware.leak.detected&#34;. |
-| scope | [EventRuleScope](#v1-EventRuleScope) |  |  |
+| scope | [EventRuleScope](#v1-EventRuleScope) |  | Required. Identifies the Site or Rack scope of the binding. |
 
 <a name="v1-GetEventRuleRequest"></a>
 
@@ -1680,15 +1803,63 @@ HealthReport is Flow&#39;s latest synchronized snapshot of Core aggregate health
 | rule_id | [UUID](#v1-UUID) | optional | optional: override rule resolution with a specific rule |
 | execution_mode | [ExecutionMode](#v1-ExecutionMode) |  | Strict (default) stops on failure. BestEffort excludes missing targets and failed/unknown targets from later steps while continuing other targets. Cross-type stage ordering remains a dependency barrier; failed predecessor types skip later dependent types. Group checks retain the complete group. All exclusions and failures remain in the task report. Tenant readiness and task conflict checks remain enforced. Omitted means Strict. |
 
+<a name="v1-ListEventHandlingsRequest"></a>
+
+### ListEventHandlingsRequest
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| filter | [EventHandlingFilter](#v1-EventHandlingFilter) |  |  |
+| pagination | [Pagination](#v1-Pagination) |  | Limits rows, not bytes. Large snapshots may exceed the client&#39;s receive limit; retry a size-related ResourceExhausted with a smaller limit and the same offset and filters. After success, advance by the returned count. |
+
+<a name="v1-ListEventHandlingsResponse"></a>
+
+### ListEventHandlingsResponse
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| handlings | [EventHandling](#v1-EventHandling) | repeated | Handling records in descending handled_at and event UUID order. |
+| total_count | [int64](#int64) |  | Number of matching records before pagination, including when the page is empty. |
+
+<a name="v1-ListEventRuleBindingsRequest"></a>
+
+### ListEventRuleBindingsRequest
+
+ListEventRuleBindingsRequest filters combine with AND before pagination.
+Omitted filters include all explicit assignments, including disabled policies.
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| rule_id | [UUID](#v1-UUID) |  |  |
+| pagination | [Pagination](#v1-Pagination) |  |  |
+| event_type | [string](#string) | optional |  |
+| scope_type | [EventRuleScopeType](#v1-EventRuleScopeType) |  |  |
+| rack_id | [string](#string) | optional | External inventory Rack ID. UUID-shaped values remain external IDs. Cannot be combined with Site scope. NUL bytes are invalid. |
+
+<a name="v1-ListEventRuleBindingsResponse"></a>
+
+### ListEventRuleBindingsResponse
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| bindings | [EventRuleBinding](#v1-EventRuleBinding) | repeated |  |
+| total | [int64](#int64) |  |  |
+
 <a name="v1-ListEventRulesRequest"></a>
 
 ### ListEventRulesRequest
+
+Policy-list filters combine with AND before pagination. The original v1 fields
+keep their numbers; older servers can ignore the added name and bound filters.
+Upgrade Flow before deploying callers that depend on those filters.
 
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
 | event_type | [string](#string) | optional | Optional. When set, must be registered by Flow. Supported value: &#34;hardware.leak.detected&#34;. Omit to return every supported event type. |
 | enabled | [bool](#bool) | optional |  |
-| pagination | [Pagination](#v1-Pagination) | optional | Optional. Omit for offset 0 and limit 100. When present, offset must be non-negative and limit must be greater than zero. Results are ordered by UUID ascending. |
+| pagination | [Pagination](#v1-Pagination) | optional | Optional. Omit for offset 0 and limit 100. When present, offset must be non-negative and limit must be greater than zero. Matching persisted rules precede built-ins, with each group ordered by ascending UUID. |
+| bound | [bool](#bool) | optional | Explicit binding presence, independent of enabled state. Built-ins are unbound. |
+| name | [string](#string) | optional | Optional exact, case-sensitive name filter, applied before pagination. When supplied, follows CreateEventRuleRequest.name validation. |
 
 <a name="v1-ListEventRulesResponse"></a>
 
@@ -1835,11 +2006,12 @@ every Task is returned subject to pagination.
 
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
-| rack_id | [UUID](#v1-UUID) | optional | Restrict by rack identifier. |
+| rack_id | [UUID](#v1-UUID) | optional | External inventory ID of the Task target Rack, including UUID-shaped external IDs. The Rack must remain resolvable in live inventory. This selects the Task target, independently of the event source Rack. When present, must contain a nonempty ID. |
 | active_only | [bool](#bool) |  | Restrict to non-terminal Tasks (Waiting, Pending, Running). |
 | pagination | [Pagination](#v1-Pagination) | optional | Results are ordered by creation time descending, then UUID descending. |
-| component_id | [UUID](#v1-UUID) | optional | Restrict to Tasks that target this component identifier, regardless of component type. A rack_id plus component_id combination that references a component not on the given rack is not an error; it yields an empty result. |
+| component_id | [UUID](#v1-UUID) | optional | Restrict to Tasks that target this component identifier, regardless of component type. A rack_id plus component_id combination that references a component not on the given rack is not an error; it yields an empty result. When present, must contain a nonempty ID. |
 | with_report | [bool](#bool) |  | When true, populate Task.report on each returned task. Defaults to false because report bodies can be several KB and would otherwise be persisted in every Temporal activity / workflow result payload along the caller&#39;s path even when the caller never reads them. GetTasksByIDs and CancelTask always return the report and do not accept this flag. |
+| event_filter | [EventTaskFilter](#v1-EventTaskFilter) |  | Omission includes ordinary and event-triggered Tasks. An empty filter restricts results to event-triggered Tasks; populated fields combine with AND. |
 
 <a name="v1-ListTasksResponse"></a>
 
@@ -1849,6 +2021,7 @@ every Task is returned subject to pagination.
 | ----- | ---- | ----- | ----------- |
 | tasks | [Task](#v1-Task) | repeated |  |
 | total | [int32](#int32) |  |  |
+| applied_filters | [TaskListAppliedFilters](#v1-TaskListAppliedFilters) |  | Present after all requested Rack, component, and event selectors have been applied. |
 
 <a name="v1-Location"></a>
 
@@ -2876,6 +3049,20 @@ In-flight tasks for that rack are not cancelled.
 | ----- | ---- | ----- | ----------- |
 | scope_id | [UUID](#v1-UUID) |  |  |
 
+<a name="v1-ReplaceEventRuleBindingRequest"></a>
+
+### ReplaceEventRuleBindingRequest
+
+ReplaceEventRuleBindingRequest replaces an existing assignment without changing
+the destination policy&#39;s definition or enabled state. It cannot create a binding.
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| expected_revision | [int64](#int64) | optional | Required positive revision from the binding being replaced. Omitted, zero, or negative values return InvalidArgument before mutation. After request, scope, and destination-policy validation succeeds, a changed revision or absent binding returns AlreadyExists without mutation. A matching same-policy assignment is a no-op and preserves its revision. A missing destination policy or policy event-type mismatch returns InvalidArgument before the binding precondition is checked. External Rack resolution can also fail before this check. |
+| event_type | [string](#string) |  |  |
+| rule_id | [UUID](#v1-UUID) |  |  |
+| scope | [EventRuleScope](#v1-EventRuleScope) |  |  |
+
 <a name="v1-ResumeOperationRunRequest"></a>
 
 ### ResumeOperationRunRequest
@@ -3002,6 +3189,20 @@ A task reference without its operation payload, report, or description.
 | kind | [TaskKind](#v1-TaskKind) |  | Unspecified when the stored task type has no known API kind. |
 | status | [TaskStatus](#v1-TaskStatus) |  | Pending or Running in active_conflicts; Waiting in earlier_waiting. |
 
+<a name="v1-TaskListAppliedFilters"></a>
+
+### TaskListAppliedFilters
+
+TaskListAppliedFilters acknowledges selectors supported and applied by Flow.
+Proxy clients can reject a response from an older Agent or Flow that ignored
+selectors. Identifiers retain the request representation, before normalization.
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| rack_id | [UUID](#v1-UUID) |  |  |
+| event_filter | [EventTaskFilter](#v1-EventTaskFilter) |  |  |
+| component_id | [UUID](#v1-UUID) |  |  |
+
 <a name="v1-TaskOperation"></a>
 
 ### TaskOperation
@@ -3013,6 +3214,7 @@ new APIs. Existing operation APIs retain their established request messages.
 | ----- | ---- | ----- | ----------- |
 | power_control | [PowerControlTaskOperation](#v1-PowerControlTaskOperation) |  |  |
 | firmware_control | [FirmwareControlTaskOperation](#v1-FirmwareControlTaskOperation) |  |  |
+| rule_id | [UUID](#v1-UUID) |  | Optional Operation Rule override. Omission uses normal rule resolution. A supplied ID must be a valid non-zero UUID. The rule is checked when Tasks are submitted; an unavailable explicit rule never falls back. Before relying on this override in policies, follow the all-instances upgrade requirement on CreateEventRule; older servers can silently ignore it. |
 
 <a name="v1-TaskSchedule"></a>
 
@@ -3178,11 +3380,14 @@ schedule that has already fired.
 
 ### UpdateEventRuleRequest
 
+Updates a persisted rule&#39;s description. Exactly one metadata update is required.
+Earlier v1 rename and action-replacement requests are intentionally rejected.
+
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
-| rule_id | [UUID](#v1-UUID) |  |  |
+| rule_id | [UUID](#v1-UUID) |  | Required nonzero persisted policy UUID. Built-in policies cannot be updated. |
 | metadata | [EventRuleMetadataUpdate](#v1-EventRuleMetadataUpdate) |  |  |
-| actions | [EventRuleActionsUpdate](#v1-EventRuleActionsUpdate) |  |  |
+| actions | [EventRuleActionsUpdate](#v1-EventRuleActionsUpdate) |  | Unsupported legacy alternative; always returns InvalidArgument. |
 
 <a name="v1-UpdateOperationRuleRequest"></a>
 
@@ -3402,6 +3607,54 @@ ConflictStrategy controls how a task behaves when a conflict is detected.
 | DIFF_TYPE_UNEXPECTED | 2 | Found in the component manager service but not expected by Flow |
 | DIFF_TYPE_MISMATCH | 3 | In both but with field differences |
 
+<a name="v1-EventHandlingReason"></a>
+
+### EventHandlingReason
+
+EventHandlingReason explains the aggregate handling result.
+
+| Name | Number | Description |
+| ---- | ------ | ----------- |
+| EVENT_HANDLING_REASON_UNSPECIFIED | 0 |  |
+| EVENT_HANDLING_REASON_NO_TARGETS | 1 |  |
+| EVENT_HANDLING_REASON_ATTEMPT_FAILED | 2 |  |
+| EVENT_HANDLING_REASON_ATTEMPT_INTERRUPTED | 3 |  |
+| EVENT_HANDLING_REASON_RETRY_SCHEDULED | 4 |  |
+| EVENT_HANDLING_REASON_ACTION_FAILED | 5 |  |
+| EVENT_HANDLING_REASON_TASK_FAILED | 6 |  |
+| EVENT_HANDLING_REASON_INCOMPLETE_STATE | 7 |  |
+
+<a name="v1-EventHandlingStatus"></a>
+
+### EventHandlingStatus
+
+EventHandlingStatus reports progress across all applicable actions and Tasks.
+Completed includes Task completion, not only successful dispatch. NoAction
+means no actions applied or all applicable actions completed as no-ops.
+
+| Name | Number | Description |
+| ---- | ------ | ----------- |
+| EVENT_HANDLING_STATUS_UNSPECIFIED | 0 |  |
+| EVENT_HANDLING_STATUS_NO_ACTION | 1 |  |
+| EVENT_HANDLING_STATUS_STARTING | 2 |  |
+| EVENT_HANDLING_STATUS_RETRYING | 3 |  |
+| EVENT_HANDLING_STATUS_RUNNING | 4 |  |
+| EVENT_HANDLING_STATUS_COMPLETED | 5 |  |
+| EVENT_HANDLING_STATUS_SKIPPED | 6 |  |
+| EVENT_HANDLING_STATUS_FAILED | 7 |  |
+
+<a name="v1-EventResourceType"></a>
+
+### EventResourceType
+
+EventResourceType identifies the inventory resource that emitted an event.
+
+| Name | Number | Description |
+| ---- | ------ | ----------- |
+| EVENT_RESOURCE_TYPE_UNSPECIFIED | 0 |  |
+| EVENT_RESOURCE_TYPE_COMPONENT | 1 |  |
+| EVENT_RESOURCE_TYPE_RACK | 2 |  |
+
 <a name="v1-EventRuleConflictStrategy"></a>
 
 ### EventRuleConflictStrategy
@@ -3440,9 +3693,10 @@ ConflictStrategy controls how a task behaves when a conflict is detected.
 | Name | Number | Description |
 | ---- | ------ | ----------- |
 | EVENT_RULE_TARGET_STRATEGY_UNSPECIFIED | 0 |  |
-| EVENT_RULE_TARGET_STRATEGY_COMPONENT | 1 |  |
-| EVENT_RULE_TARGET_STRATEGY_RACK | 2 |  |
-| EVENT_RULE_TARGET_STRATEGY_AFFECTED_COMPONENTS | 3 |  |
+| EVENT_RULE_TARGET_STRATEGY_COMPONENT | 1 | The component that produced the event. Rack sources fail target resolution; use a Component resource-kind condition to exclude them before resolution. Supported for both existing and new policies; retains its original value. |
+| EVENT_RULE_TARGET_STRATEGY_RACK | 2 | All components in the event rack or the event component&#39;s owning rack. |
+| EVENT_RULE_TARGET_STRATEGY_AFFECTED_COMPONENTS | 3 | Event-type-specific impact selection. |
+| EVENT_RULE_TARGET_STRATEGY_SOURCE | 4 | The resource that produced the event: one component for a component event, or the event rack (expanded to its components) for a rack event. Distinct from COMPONENT in binary protobuf and ProtoJSON. Upgrade every serving Flow instance before creating policies that use SOURCE; older servers do not support this strategy. |
 
 <a name="v1-ExecutionMode"></a>
 
@@ -3881,17 +4135,20 @@ Task kinds include rack lifecycle work not represented by OperationType.
 | GetOperationRule | [GetOperationRuleRequest](#v1-GetOperationRuleRequest) | [OperationRule](#v1-OperationRule) |  |
 | ListOperationRules | [ListOperationRulesRequest](#v1-ListOperationRulesRequest) | [ListOperationRulesResponse](#v1-ListOperationRulesResponse) |  |
 | SetRuleAsDefault | [SetRuleAsDefaultRequest](#v1-SetRuleAsDefaultRequest) | [.google.protobuf.Empty](https://protobuf.dev/reference/protobuf/google.protobuf/) |  |
-| CreateEventRule | [CreateEventRuleRequest](#v1-CreateEventRuleRequest) | [EventRule](#v1-EventRule) | Creates a persisted event rule in the disabled state. The returned rule always has enabled set to false and does not participate in effective-rule selection. Callers may create its bindings while it is disabled, but must call EnableEventRule before it can override a site or built-in rule. |
+| CreateEventRule | [CreateEventRuleRequest](#v1-CreateEventRuleRequest) | [EventRule](#v1-EventRule) | Creates a policy atomically with its initial enabled state and complete action conditions. Omission of enabled defaults to disabled. After request and policy validation succeeds, an occupied name returns AlreadyExists without mutation, with google.rpc.ResourceInfo: resource_type=&#34;event_rule&#34;, resource_name=&lt;existing policy UUID&gt;. New firmware actions must supply both window endpoints or neither, even when initially disabled. Stored policies with partial windows remain readable. Deploy upgraded Flow on every serving instance before deploying callers that rely on initial-state, resource-kind, or operation-rule override support. Older servers implement this method but can silently ignore enabled, resource_kinds, and TaskOperation.rule_id; method availability does not prove that these fields are enforced. An ignored override uses normal rule resolution. SOURCE also requires upgraded Flow on every serving instance; older servers reject that unsupported target strategy. COMPONENT retains its original behavior. |
 | GetEventRule | [GetEventRuleRequest](#v1-GetEventRuleRequest) | [EventRule](#v1-EventRule) |  |
 | GetEffectiveEventRule | [GetEffectiveEventRuleRequest](#v1-GetEffectiveEventRuleRequest) | [EventRule](#v1-EventRule) |  |
-| ListEventRules | [ListEventRulesRequest](#v1-ListEventRulesRequest) | [ListEventRulesResponse](#v1-ListEventRulesResponse) | Returns matching persisted rules followed by built-in rules, with each group ordered by ascending rule ID. Filters are applied before pagination. When pagination is omitted, offset defaults to 0 and limit defaults to 100. |
-| UpdateEventRule | [UpdateEventRuleRequest](#v1-UpdateEventRuleRequest) | [EventRule](#v1-EventRule) |  |
-| EnableEventRule | [EnableEventRuleRequest](#v1-EnableEventRuleRequest) | [EventRule](#v1-EventRule) |  |
-| DisableEventRule | [DisableEventRuleRequest](#v1-DisableEventRuleRequest) | [EventRule](#v1-EventRule) |  |
-| DeleteEventRule | [DeleteEventRuleRequest](#v1-DeleteEventRuleRequest) | [.google.protobuf.Empty](https://protobuf.dev/reference/protobuf/google.protobuf/) |  |
-| CreateEventRuleBinding | [CreateEventRuleBindingRequest](#v1-CreateEventRuleBindingRequest) | [EventRuleBinding](#v1-EventRuleBinding) | Event-rule bindings |
+| ListEventRules | [ListEventRulesRequest](#v1-ListEventRulesRequest) | [ListEventRulesResponse](#v1-ListEventRulesResponse) | Lists persisted and built-in policies. Optional event type, enabled state, exact name, and explicit binding presence filters combine with AND before pagination. Persisted matches precede built-ins; each group is ordered by ascending rule ID. Omitted pagination defaults to offset 0 and limit 100. Deploy upgraded Flow on every serving instance before callers rely on name or bound filters. Older servers implement this RPC but can silently ignore those fields and return a broader page and total. |
+| UpdateEventRule | [UpdateEventRuleRequest](#v1-UpdateEventRuleRequest) | [EventRule](#v1-EventRule) | Updates only a persisted rule&#39;s description, including for a bound rule. The name, event type, actions, UUID, enabled state, and bindings are preserved. Renames and action-list replacement return InvalidArgument. This intentionally narrows the earlier v1 update contract; create a replacement policy for action changes. Repeating the description preserves updated_at. Returns this update&#39;s snapshot. |
+| EnableEventRule | [EnableEventRuleRequest](#v1-EnableEventRuleRequest) | [EventRule](#v1-EventRule) | Enables selection after validating the persisted rule&#39;s runtime compatibility. Repeating the enabled state preserves updated_at. Built-in rules are read-only. |
+| DisableEventRule | [DisableEventRuleRequest](#v1-DisableEventRuleRequest) | [EventRule](#v1-EventRule) | Disables selection without changing bindings, captured history, or existing Tasks. Repeating the disabled state preserves updated_at. Built-in rules are read-only. |
+| DeleteEventRule | [DeleteEventRuleRequest](#v1-DeleteEventRuleRequest) | [.google.protobuf.Empty](https://protobuf.dev/reference/protobuf/google.protobuf/) | Deletes a persisted policy only when it has no bindings. A bound policy returns AlreadyExists without changing the policy or its bindings, including when disabled. The check and deletion are atomic with binding writes. This intentionally replaces the earlier v1 cascading-delete behavior. Deploy upgraded Flow on every serving instance before deploying callers that depend on this guarantee; older servers still cascade-delete bindings. |
+| CreateEventRuleBinding | [CreateEventRuleBindingRequest](#v1-CreateEventRuleBindingRequest) | [EventRuleBinding](#v1-EventRuleBinding) | Event-rule bindings Creates an assignment only when the scope is empty. A rule may be shared across Site and Rack scopes; an occupied scope returns AlreadyExists, including when it already references the requested rule. A missing policy returns InvalidArgument. When event_type is provided, it must match the policy; omission preserves policy-derived event-type selection. |
+| ReplaceEventRuleBinding | [ReplaceEventRuleBindingRequest](#v1-ReplaceEventRuleBindingRequest) | [EventRuleBinding](#v1-EventRuleBinding) | Replaces an existing assignment only when expected_revision is positive and matches the observed binding. Missing or nonpositive revisions return InvalidArgument; changed or absent bindings return AlreadyExists after request, scope, and destination-policy validation. Assigning the same policy with the matching revision is a no-op that preserves the revision. |
 | GetEventRuleBinding | [GetEventRuleBindingRequest](#v1-GetEventRuleBindingRequest) | [EventRuleBinding](#v1-EventRuleBinding) |  |
-| DeleteEventRuleBinding | [DeleteEventRuleBindingRequest](#v1-DeleteEventRuleBindingRequest) | [.google.protobuf.Empty](https://protobuf.dev/reference/protobuf/google.protobuf/) |  |
+| DeleteEventRuleBinding | [DeleteEventRuleBindingRequest](#v1-DeleteEventRuleBindingRequest) | [.google.protobuf.Empty](https://protobuf.dev/reference/protobuf/google.protobuf/) | Deletes only the binding revision read by the caller. expected_revision is required and positive; omission or a nonpositive value is InvalidArgument. A changed revision or optional expected_rule_id mismatch returns AlreadyExists; an absent binding returns NotFound after request and scope validation succeeds. This intentionally removes earlier v1 unconditional and policy-only deletion. Upgrade every serving Flow instance before callers rely on these preconditions; older servers implement the same RPC but can silently ignore them. |
+| ListEventRuleBindings | [ListEventRuleBindingsRequest](#v1-ListEventRuleBindingsRequest) | [ListEventRuleBindingsResponse](#v1-ListEventRuleBindingsResponse) |  |
+| ListEventHandlings | [ListEventHandlingsRequest](#v1-ListEventHandlingsRequest) | [ListEventHandlingsResponse](#v1-ListEventHandlingsResponse) | Operational reads over captured event context. Filters apply before pagination. Row limits do not bound response bytes: complete snapshots and Task lists can exceed the client&#39;s receive limit (grpc-go defaults to 4 MiB). A size-related ResourceExhausted delivers neither the page nor its total. Retry with a smaller pagination.limit and unchanged filters and offset. If one record exceeds the receive limit, increase the client&#39;s limit; reducing the requested row count cannot resolve that case. |
 | AssociateRuleWithRack | [AssociateRuleWithRackRequest](#v1-AssociateRuleWithRackRequest) | [.google.protobuf.Empty](https://protobuf.dev/reference/protobuf/google.protobuf/) | Rack-rule associations |
 | DisassociateRuleFromRack | [DisassociateRuleFromRackRequest](#v1-DisassociateRuleFromRackRequest) | [.google.protobuf.Empty](https://protobuf.dev/reference/protobuf/google.protobuf/) |  |
 | GetRackRuleAssociation | [GetRackRuleAssociationRequest](#v1-GetRackRuleAssociationRequest) | [GetRackRuleAssociationResponse](#v1-GetRackRuleAssociationResponse) |  |
