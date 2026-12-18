@@ -35,7 +35,7 @@ change something, you are touching one of these:
 | Layer | Where it lives | Owns |
 |-------|---------------|------|
 | **1. Umbrella + subchart Helm values** | `helm/values.yaml` and `helm/charts/<chart>/values.yaml`, overridden by `helm-prereqs/values/nico-core.yaml` | Which subcharts are enabled, image references, replica counts, per-service LoadBalancer VIPs, ServiceMonitor toggles, certificate parameters. |
-| **2. `nico-api` siteConfig (TOML)** | `nico-api.siteConfig.nicoApiSiteConfig` block inside `helm-prereqs/values/nico-core.yaml`. Mounted into the `nico-api` pod as `nico-api-config.toml`. | All site-policy decisions: identity, pools, networks, tenant isolation, IB, NvLink, firmware updates, host health thresholds, state-controller timing, optional features (DSX, DPA, FNN, SPDM, attestation, ...). |
+| **2. `nico-api` siteConfig (TOML)** | `nico-api.siteConfig.nicoApiSiteConfig` block inside `helm-prereqs/values/nico-core.yaml`. Mounted into the `nico-api` pod as `nico-api-config.toml`. | All site-policy decisions: identity, pool backend selection and the `initial_objects_file` path, networks, tenant isolation, IB, NvLink, firmware updates, host health thresholds, state-controller timing, optional features (DSX, DPA, FNN, SPDM, attestation, ...). |
 | **3. Environment variables + secrets** | Container env in chart templates, Kubernetes Secrets, ConfigMaps. Injected by `setup.sh` (`NICO_IMAGE_REGISTRY`, `NICO_CORE_IMAGE_TAG`, `REGISTRY_PULL_SECRET`, ...) or ESO-synced across namespaces. | Image registry/tag, registry pull credentials, database credentials, Vault tokens, SPIFFE trust domain overrides. |
 | **4. External-system config** | Vault PKI roles, Postgres-operator `postgresql` CRDs, MetalLB `IPAddressPool` / `BGPPeer` / `BGPAdvertisement` CRDs, MQTT brokers, Loki endpoints. | Anything outside NICo's own charts that NICo depends on. Wired by `helm-prereqs`, owned by the operator. |
 
@@ -157,6 +157,11 @@ The `mixed` value for either VPC peering policy is deprecated. NICo logs a start
 `[pools.lo-ip]`, `[pools.vlan-id]`, `[pools.vni]`, `[pools.vpc-vni]`.
 Each entry has `type` (`ipv4` or `integer`) and `ranges = [{ start, end }]`.
 The API allocates from these pools when creating instances, VPCs, etc.
+
+Prefer defining the pools in the file selected by `initial_objects_file`.
+Legacy `[pools.<name>]` tables in site TOML remain accepted with deprecation
+warnings. See [Resource Pool Backends](../../../docs/configuration/resource-pool-backends.md)
+for configuration sources and Helm mounts.
 
 ### Networks
 

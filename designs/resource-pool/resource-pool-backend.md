@@ -2,23 +2,17 @@
 
 ## Status and Scope
 
-This design specifies the implementation contract for [P01: execution, ownership, and recovery](https://github.com/dsx-ai-factory/infra-controller/issues/7130), part of [ResourcePoolBackend foundations](https://github.com/dsx-ai-factory/infra-controller/issues/7129). It addresses the external VNI and route target requirements in [issue #6249](https://github.com/dsx-ai-factory/infra-controller/issues/6249).
+This design specifies the implementation contract for [P01: execution, ownership, and recovery](https://github.com/dsx-ai-factory/infra-controller/issues/7130), part of [ResourcePoolBackend foundations](https://github.com/dsx-ai-factory/infra-controller/issues/7129). Its scope is the generic allocator interface, existing pool consumers, and Integrated, gRPC, and standalone PostgreSQL backends. Provider-controlled routing, new VPC semantics, HTTP allocation, and REST workflow redesign are outside this effort.
 
-The contracts below guide the implementation across the planned PRs. The Existing Boundaries section records the baseline at revision `b4075867e725d272e41710adac394bce0e469e35`; later sections identify the work that implements each contract. Adding allocation records does not move allocations between backends or enable remote pool selection.
+The contracts below describe the allocation lifecycle. The Existing Boundaries section records the baseline at revision `b4075867e725d272e41710adac394bce0e469e35`; later sections identify the work that implements each contract. Adding allocation records does not move allocations between backends or enable remote pool selection.
 
-The [shared operations and startup prerequisite](https://github.com/dsx-ai-factory/infra-controller/issues/8297) provides typed allocation, ownership lookup, cleanup, registration, and API-owned recovery tasks. [VPC adoption](https://github.com/dsx-ai-factory/infra-controller/issues/7140) uses them for VPC creation and deletion through the API, and [SPX partition VNIs](https://github.com/dsx-ai-factory/infra-controller/issues/8522) uses them for Spectrum-X (SPX) partition creation and deletion. [Configured VPC creation](https://github.com/dsx-ai-factory/infra-controller/issues/8432) also uses the shared operations, committing one VPC at a time so startup can resume after partial failure. Refer to the crate README for [VPC routing adoption and public activation status](../../crates/resource-pool-api/README.md#conformance-and-implementation-boundaries), including the [activation boundary](https://github.com/dsx-ai-factory/infra-controller/issues/8566).
+The [shared operations and startup prerequisite](https://github.com/dsx-ai-factory/infra-controller/issues/8297) provides typed allocation, ownership lookup, cleanup, registration, and API-owned recovery tasks. [VPC adoption](https://github.com/dsx-ai-factory/infra-controller/issues/7140) uses them for VPC creation and deletion through the API, and [SPX partition VNIs](https://github.com/dsx-ai-factory/infra-controller/issues/8522) uses them for Spectrum-X (SPX) partition creation and deletion. [Configured VPC creation](https://github.com/dsx-ai-factory/infra-controller/issues/8432) also uses the shared operations, committing one VPC at a time so startup can resume after partial failure. Refer to the crate README for [consumer adoption](../../crates/resource-pool-api/README.md#conformance-and-implementation-boundaries).
 
-The release boundaries are:
+The [configuration field reference](../../crates/api-core/src/cfg/README.md#resourcepoolbackendconfig) owns the schema. The [operator guide](../../docs/configuration/resource-pool-backends.md#support-boundary) covers backend availability, setup, growth, inspection, and recovery limits.
 
-| Milestone | Deliverable | Activation |
-| --- | --- | --- |
-| v2.4 | Integrated adapter, shared protocol, durable recovery, and a tested VPC path | Reject remote pool selection before provider calls or binding, seed, and growth writes |
-| v2.5 | Complete gRPC lifecycle support for every existing pool, caller recovery, and external route targets | Explicit per-pool opt-in after qualification |
-| v2.6 | Standalone PostgreSQL and REST backends | The same lifecycle and conformance contract |
+Protocol v1 cannot replace or cancel a pending `Define` request. The [provider API registration contract](../../crates/resource-pool-api/README.md#rejected-definitions) describes same-request recovery and its limits.
 
-The planned v2.5 P25 activation task must provide a safe, tested recovery procedure for an invalid saved `Define` request. Protocol v1 cannot replace or cancel that pending definition. The [provider API's registration contract](../../crates/resource-pool-api/README.md#rejected-definitions) describes this unresolved activation requirement.
-
-Every release preserves Integrated behavior for unchanged deployments. No new configuration, credentials, required API field, or manual allocation conversion is needed. Merely defining a named backend does not move any pool.
+Integrated behavior is preserved for unchanged deployments. No new configuration, credentials, required API field, or manual allocation conversion is needed. Merely defining a named backend does not move any pool.
 
 Live allocation migration between authorities, expiring reservations, vendor-specific provisioning, and a public asynchronous creation API are separate work. Synchronous creation retains existing later resource and fabric readiness stages.
 
@@ -31,7 +25,7 @@ The following source paths establish the compatibility baseline:
 | Typed pool descriptor | [Model](../../crates/api-model/src/resource_pool/mod.rs) | `ResourcePool<T>` holds a name and runtime value type; it does not own a connection |
 | Allocation and release | [Database allocator](../../crates/api-db/src/resource_pool.rs) | Writes borrow `PgConnection`; Integrated success does not need a separate connection or commit |
 | Seed definitions | [Definition model](../../crates/api-model/src/resource_pool/define.rs) | Stored definitions record the seed or backfill declaration; they are not a complete history of growth |
-| InfiniBand PKeys | [Startup](../../crates/api-core/src/setup.rs), [fabric configuration](../../crates/ib-fabric/src/config.rs) | Fabric `pkeys` ranges add missing values on every startup; they bypass ordinary pool snapshot reconciliation |
+| InfiniBand PKeys | [Startup](../../crates/api-core/src/setup.rs), [fabric configuration](../../crates/ib-fabric/src/config.rs) | When InfiniBand is enabled, authoritative startup adds missing values from fabric `pkeys` ranges; it bypasses ordinary pool snapshot reconciliation |
 | VPC creation | [VPC handler](../../crates/api-core/src/handlers/vpc.rs) | VNI allocation and entity insertion share one transaction |
 | Multiple allocations per owner | [VPC-DPU loopbacks](../../crates/api-db/src/vpc_dpu_loopback.rs) | One DPU owns distinct loopbacks for different VPCs in the same pool; interfaces share each pair |
 | Controller cleanup | [Network segment controller](../../crates/network-segment-controller/src/handler.rs) | Drain precedes local release and deletion |
@@ -60,7 +54,7 @@ Existing composite database helpers cannot call the new service without creating
 
 ### ResourcePoolBackend
 
-Use `ResourcePoolBackend` as an explicit execution choice with `Integrated` and `Grpc` variants. Its Integrated adapter provides transaction-only `allocate`, `allocate_exact`, and `release` methods that forward to the existing SQL functions. The shared `ResourcePoolWithBackend` interface separates allocation preparation from entity writes for either backend. Its foreground `prepare_exact_allocation` selects a value from either assignment partition without changing that value's mode; controllers use `prepare_request` for automatic or requested manual values. Remote execution uses a provider client, initially gRPC. Standalone PostgreSQL and REST use the same execution contract because they commit independently of the entity transaction.
+`ResourcePoolBackend` has two execution variants, `Integrated` and `Provider`. Its Integrated adapter provides transaction-only `allocate`, `allocate_exact`, and `release` methods that forward to the existing SQL functions. The shared `ResourcePoolWithBackend` interface separates allocation preparation from entity writes for either backend. Its foreground `prepare_exact_allocation` selects a value from either assignment partition without changing that value's mode. Controllers use `prepare_request` for automatic or requested manual values. The gRPC and standalone Postgres backends both use `Provider` because they commit independently of the entity transaction.
 
 [P02: library foundation](https://github.com/dsx-ai-factory/infra-controller/issues/7131) introduces the Integrated adapter and `ResourcePoolWithBackend<T>`, a borrowed association between a typed pool and its selected backend. It changes no production caller. The association does not resolve configuration or establish persisted authority; [P03](https://github.com/dsx-ai-factory/infra-controller/issues/7132) owns those responsibilities. [P04](https://github.com/dsx-ai-factory/infra-controller/issues/7133) supplies the provider's gRPC schema, generated bindings, and reusable checks. [P05](https://github.com/dsx-ai-factory/infra-controller/issues/7134) adds NICo's client adapter; [the conversion library](https://github.com/dsx-ai-factory/infra-controller/issues/7634) connects provider values to its existing pool models.
 
@@ -87,13 +81,13 @@ Before removing creation IDs, reacquire the creation lock and recheck the consum
 
 Keep generic conversion at the typed pool boundary. The provider interface handles a closed value enum, so one client supports every pool without a VNI-specific transport. Validate the response against the authoritative configured or persisted pool value kind and the Rust consumer type. The legacy `IpAddr` handles for `lo-ip` and `vpc-dpu-lo` have an `Ipv4` descriptor tag but accept either address family; that tag must not reject a valid IPv6 pool. An `Ipv6Addr` consumer remains IPv6-only. Apply narrower domain checks, such as VNI width or ASN validity, at the consumer boundary.
 
-The v2.4 gate rejects remote selection during configuration resolution. Startup also rejects saved gRPC bindings, even when their pools no longer appear in configuration. Both checks run before the first ordinary seed reconciliation in `setup.rs`, registry construction, or the separate PKey seeding path, preventing provider calls and binding, seed, or growth writes. Administrative growth validates the complete request against the same activation boundary before mutation.
+Administrative growth resolves the entire batch against saved bindings before mutation and fails when a required backend is unavailable.
 
 Startup constructs one registry and the clients it owns, then injects shared handles into API services and controllers. A caller does not construct a connection or credential loader for each allocation.
 
 Authoritative startup (`listen_only = false`) defines remote pools from saved seed definitions or resumes their saved registration requests. It preserves the original provider pool ID and revision across retries. Listen-only startup requires an accepted revision and leaves pending definitions unchanged; pending growth does not hide an older accepted revision. Both modes check the provider protocol, identity, and value domain before startup completes. Registration failure aborts startup. `Stats` does not establish readiness.
 
-Authoritative startup starts provider recovery and one cleanup sampler before configured consumers initialize. Startup does not wait for a successful recovery pass. Reconciliation failures are logged, and unfinished work remains available for later rounds; recovery does not create entities. Listen-only startup starts neither task. The API owns cancellation and waits for tasks until its shutdown deadline, then stops any remaining tasks. The production remote-selection gate still applies before registration; tests exercise remote startup below that gate.
+Authoritative startup starts provider recovery and one cleanup sampler before configured consumers initialize. Startup does not wait for a successful recovery pass. Reconciliation failures are logged, and unfinished work remains available for later rounds; recovery does not create entities. Listen-only startup starts neither task. The API owns cancellation and waits for tasks until its shutdown deadline, then stops any remaining tasks.
 
 ### Integrated Preservation
 
@@ -163,7 +157,7 @@ For ordinary `pools` declarations, the existing lifecycle remains:
 | Remove a declaration | Warn; do not implicitly release or delete its values |
 | Explicitly grow | Add missing eligible values; preserve ownership and assignment mode of existing entries |
 
-PKey pools are an existing exception: each startup additively applies the fabric's `pkeys` ranges without ordinary snapshot drift handling. Removing values does not shrink the pool. Integrated keeps this behavior. Remote PKey startup adds missing eligibility through the revision growth procedure below before serving allocations; replay reuses the prepared revision. P03 propagates the selectors through this path, P08 implements eligibility growth, and the v2.5 PKey task preserves the consumer lifecycle.
+PKey pools are an existing exception: when InfiniBand is enabled, authoritative startup additively applies the fabric's `pkeys` ranges without ordinary snapshot drift handling. Removing values does not shrink the pool. Integrated keeps this behavior. Remote PKey startup adds missing eligibility through the revision growth procedure below before serving allocations; replay reuses the prepared revision.
 
 Growth does not rewrite the original seed snapshot. Therefore, effective eligibility cannot be reconstructed from that snapshot alone. Integrated persisted value rows are authoritative for upgrading an existing pool, including values added by growth and their assignment modes.
 
@@ -174,7 +168,7 @@ The shared contract preserves these value domains and expansion rules:
 | Value Kind | Required Representation and Semantics |
 | --- | --- |
 | Integer | Signed `i64`; explicit range start included and end excluded |
-| IPv4 address | Typed IPv4 address; explicit address ranges exclude the end; prefix expansion includes the network address and excludes broadcast |
+| IPv4 address | Typed IPv4 address; explicit address ranges exclude the end; prefix expansion runs from network address to before broadcast, so `/32` contributes no addresses |
 | IPv6 address | Typed IPv6 address; explicit address ranges exclude the end; prefix expansion includes all addresses |
 | IPv6 delegated prefix | Typed network and prefix length; distinct from a single IPv6 address; preserve existing prefix enumeration |
 
@@ -218,10 +212,10 @@ The existing gates need explicit backend-aware equivalents:
 
 | Existing Gate | Remote Contract | Owner |
 | --- | --- | --- |
-| Mandatory pool startup checks | Integrated and unbound pools require free local inventory. A saved remote binding requires an accepted definition; pending growth does not hide an earlier accepted revision. Shared remote registration also checks provider protocol, identity, and value domain. Consumer-specific remote readiness follows with caller adoption | [Shared startup](https://github.com/dsx-ai-factory/infra-controller/issues/8297), P11, v2.5 pool enablement |
-| Optional IPv6 allocation and backfill | Integrated needs stored inventory. Remote needs a saved binding and acknowledged definition, including definitions with no eligible values. A configured exhausted pool returns an allocation error | v2.5 loopback enablement |
+| Mandatory pool startup checks | Integrated and unbound pools require free local inventory. A saved remote binding requires an accepted definition; pending growth does not hide an earlier accepted revision. Shared remote registration also checks provider protocol, identity, and value domain. Consumer-specific remote readiness follows with caller adoption | [Shared startup](https://github.com/dsx-ai-factory/infra-controller/issues/8297) and [gRPC startup](https://github.com/dsx-ai-factory/infra-controller/issues/8566) |
+| Optional IPv6 allocation and backfill | Integrated needs stored inventory. Remote needs a saved binding and acknowledged definition, including definitions with no eligible values. A configured exhausted pool returns an allocation error | [IPv6 loopback adoption](https://github.com/dsx-ai-factory/infra-controller/issues/8561) |
 | ASN backfill | Integrated retains its absent/full inventory gate and batch. Remote attempts use the saved binding and accepted definition; classified slot and provider failures allow later rows, while database and corrupt ownership failures stop the pass. Stats is not an admission gate | [ASN adoption](https://github.com/dsx-ai-factory/infra-controller/issues/8562) |
-| VPC routing-profile transition | Shared `has_values` checks destination presence; `find_integer_overlap` compares complete internal/external VNI membership, including manual, allocated, and grown values | [Shared operations](https://github.com/dsx-ai-factory/infra-controller/issues/8901), P12 |
+| VPC routing-profile transition | Shared `has_values` checks destination presence; `find_integer_overlap` compares complete internal/external VNI membership, including manual, allocated, and grown values | [Shared operations](https://github.com/dsx-ai-factory/infra-controller/issues/8901) and [VPC routing adoption](https://github.com/dsx-ai-factory/infra-controller/issues/8555) |
 | Metrics, list, and IP finder | Inspect the selected backend or durable assignment records appropriate to the query; preserve unknown and unavailable states | P09, P10 |
 
 The [common-pool constructor](../../crates/api-db/src/resource_pool.rs), [native machine allocation helpers](../../crates/api-db/src/machine.rs), [IPv6 backend preparation and backfill](../../crates/site-explorer/src/dpu_loopback.rs), [ASN backend dispatcher](../../crates/site-explorer/src/dpu_asn.rs), and [VPC transition handler](../../crates/api-core/src/handlers/vpc.rs) contain these gates. Remote overlap checks use full effective eligibility, including any retained assignments, rather than only allocations observed locally. A provider's inventory outside NICo's eligibility does not make those values NICo pool members.
@@ -312,11 +306,9 @@ The provider can compact terminal records to the complete binding and operation 
 
 A future retirement protocol can permit garbage collection only after blocking old requests to the issuing authority, including requests from restored clients using old credentials. Provider disaster recovery must preserve reservation and tombstone durability or stop allocation until reconciliation establishes it.
 
-Ordinary process restart uses the current database. Restoring an older database requires a separate offline recovery procedure. P06 preserves the operation identities, and [P07: execution and recovery](https://github.com/dsx-ai-factory/infra-controller/issues/7136) resumes work against that current database. [P11: Exercise VPC allocation through the remote backend coordinator](https://github.com/dsx-ai-factory/infra-controller/issues/7140) must save the selected binding and allocation request before dispatch. The v2.5 P25 activation task owns the offline restore procedure and its end-to-end proof; activation remains blocked until that work is complete. Stop and fence every original writer, invalidate its provider access, and establish that accepted in-flight requests can no longer change the reconciled state. A provider that cannot establish that boundary keeps the deployment offline. Starting a live clone with the original binding and request IDs and credentials is unsupported; database-local IDs cannot distinguish that clone from a legitimate replica.
+Ordinary process restart uses the current database. [Execution and recovery](https://github.com/dsx-ai-factory/infra-controller/issues/7136) resumes its saved identities. Restoring an older database is a different operation: the provider can retain reservations and terminal history that are absent from that backup.
 
-Before resuming provider dispatch, entity use, or DPU configuration publication, reconcile all Pending, Attached, retained, and cleanup records with their original provider identities. Matching handles can resume; missing, released, reissued, or conflicting handles quarantine their consumers until repaired and drained as needed. Never render a stale Attached VNI merely because the backup contains it. Provider reservations absent from the backup require an authoritative ownership audit before adoption or cleanup; absence from restored Core state is not cancellation authority. P25 must prove this fence and reconciliation procedure against the integrated Core/REST consumers before enabling remote pools.
-
-A clone used as a new deployment needs new bindings and request IDs and may not replay or claim the original deployment's operations or handles. The library provides no automatic ID rotation or restore mechanism; existing records keep their original identities for recovery.
+No generic offline restore or writer-fencing procedure is implemented or qualified here. A future offline restore procedure must prove that original writers lose provider access and already accepted requests cannot change reconciled state. It must audit Pending, Attached, retained, cleanup, and provider-only reservations using their issuing identities. Reconciliation must finish before provider dispatch, entity use, or DPU configuration publication resumes. Quarantine conflicting consumers rather than render a stale Attached value from the backup. Absence from restored Core state does not authorize releasing a provider reservation; cleanup requires positive ownership evidence. These are requirements for a future tested procedure, not instructions to repair rows manually. A live clone using the original identities and credentials is unsupported. The library provides no automatic ID rotation or restore mechanism. Refer to the [operator recovery limits](../../docs/configuration/resource-pool-backends.md#recovery-and-limits).
 
 Handles identify allocation instances, not values. If value 101 is released and reissued under a new handle, releasing the old handle is an idempotent terminal result or an explicit ownership conflict. It must never release the new reservation, even if the owner string is identical.
 
@@ -361,7 +353,7 @@ The first render runs to completion under the caller’s deadline. If it needs a
 
 The single-DPU network-config proxy has a 40-second on-site activity deadline, including admission and transport, within a 45-second workflow timeout. The host DPU-list activity shares its 40 seconds across several serial GETs. Either activity can time out before receiving a Core response.
 
-When `fnn.admin_vpc.enabled` is true and VPC loopbacks are enabled, count one Admin pair per participating DPU, including those on hosts without an Instance. Tenant and active service interfaces on the same DPU share a pair when they select the same VPC; active service membership can retain it after host membership ends. A new provider IPv6 grant must be publishable by a rendered interface. If Admin has no complete IPv6 configuration and no tenant or service port on that pair uses the value, Core reports `FailedPrecondition` and cancels that request instead of attaching an invisible grant. Existing Integrated and saved-address projection remains unchanged. Supported provider address-family/device combinations, aggregate REST timing, contention rates, and remote failure metrics require qualification before [activation](https://github.com/dsx-ai-factory/infra-controller/issues/8566).
+When `fnn.admin_vpc.enabled` is true and VPC loopbacks are enabled, count one Admin pair per participating DPU, including those on hosts without an Instance. Tenant and active service interfaces on the same DPU share a pair when they select the same VPC; active service membership can retain it after host membership ends. A new provider IPv6 grant must be publishable by a rendered interface. If Admin has no complete IPv6 configuration and no tenant or service port on that pair uses the value, Core reports `FailedPrecondition` and cancels that request instead of attaching an invisible grant. Existing Integrated and saved-address projection remains unchanged. Deployment QA can exercise provider address-family and device combinations, aggregate REST timing, contention rates, and remote failure metrics.
 
 During force deletion, a DPU may still owe an acknowledgement for its host's Admin configuration. With explicit permission to orphan DPF resources, that configuration can still include a live service port on a secondary DPU. Core can attach the loopback for that port. Final force-delete cleanup releases it along with the DPU's other VPC loopbacks.
 
@@ -379,41 +371,13 @@ REST subnet creation reserves an IPAM prefix inside its database transaction acr
 
 The [REST workflow bounds](../../rest-api/common/pkg/util/workflow.go) are 40 seconds for an activity, 45 seconds for workflow execution and 50 seconds for the handler wait. Fit provider attempts, any caller wait or backoff, local attachment and response handling inside the remaining activity budget. P05 bounds one attempt to 10 seconds, including at most 5 seconds for connection setup, returning `Busy` immediately when all 32 call slots are occupied. Recovery does not keep a timed-out HTTP request alive or introduce a new REST status. Existing REST `Pending` and `Provisioning` states retain their meanings.
 
+[Caller qualification #8556](https://github.com/dsx-ai-factory/infra-controller/issues/8556) tracks lost-reply checks for the corrected flows. For a Site-committed subnet after REST rollback, qualification must exercise a competing same-prefix create and exact child-prefix or full-grant recovery from inventory. Inventory import can fail to reclaim that prefix; its eventual success must be proved, not assumed. This preserves the recovery obligation without prescribing the discarded REST tracking design.
+
 ## VNI and Route Target Assignment
 
-A VPC reservation returns one immutable assignment containing its VNI and optional route target (RT) policy. `Recover` returns the same pair. Persist and attach them together; a later lookup must not silently replace policy for an existing reservation.
+A VPC allocation supplies its VNI through the generic integer pool contract. The protocol still carries optional route-target policy and preserves it during assignment replay. Core rejects assignments containing that policy. Wire compatibility and conformance coverage do not establish support for applying provider routing policy.
 
-The generic value remains an integer. RT policy is associated assignment metadata, not another integer pool or a globally unique allocation. Shared RTs are valid. Non-VPC consumers reject unexpected VPC policy metadata.
-
-### Presence and Generated Policy
-
-Preserve existing per-VPC override precedence: an omitted direction inherits its named-profile list, while a present empty override suppresses that inherited list.
-
-Use an optional policy message with independently present import and export collections. A present collection can be empty; a repeated field alone cannot preserve that distinction. Keep presence through protobuf, Rust, persistence, and DPU configuration.
-
-The composition rules are:
-
-| Provider Policy | Generated RTs | Configured Profile and Site RTs | Provider Lists |
-| --- | --- | --- | --- |
-| Absent | Preserve existing behavior | Preserve existing resolution | No addition |
-| Present, preserve mode | Preserve existing behavior | Preserve existing resolution | Add each present list; an empty list adds nothing |
-| Present, replace mode with explicit operator opt-in | Suppress generated own import and export RTs, including automatic template generation | Preserve explicitly configured profile and site additions | Both lists required; an empty list deliberately contributes none |
-
-Omitted mode means preserve. Replace without the operator's explicit opt-in is an error. An absent direction in preserve mode leaves that direction unchanged; an absent direction in replace mode is invalid. Explicit empty replacement does not erase separately configured site or profile policy. The effective own import and export sets must share at least one RT so DPUs in the same VPC can exchange routes. Empty provider lists are valid when configured policy supplies that common RT; otherwise reject replacement during admission.
-
-Do not interpret the mere presence of provider RTs as replacement. A separate future policy update cannot mutate an active reservation implicitly; it needs an explicit versioned entity operation and the same admission checks.
-
-### Peering and Admission
-
-Resolve effective own and peer routing policy once in Core and use that result for tenant prefix-overlap admission and DPU configuration. Do not independently reconstruct a peer's import identity from its VNI when the peer replaces generated RTs.
-
-The provider must identify which export RTs safely identify this VPC for explicit peering. Require those peer identity RTs to be a subset of the VPC's effective exports, reserved for that VPC within the routing domain. Importing every shared export tag could accidentally connect unrelated VPCs. If a replaced VPC lacks a safe peer identity, reject a peering operation that needs it. Ordinary shared policy RTs remain valid for intentional shared routing.
-
-The [FNN template](../../crates/agent/templates/nvue_startup_fnn.conf), [peer VNI construction](../../crates/api-core/src/ethernet_virtualization.rs), and [prefix-overlap admission](../../crates/api-core/src/handlers/tenant_prefix_overlap.rs) are the existing consumers to align.
-
-Replacement suppresses both the explicit `<ASN>:<VNI>` emission and any `auto` entry that would recreate the removed routing membership. Preserve the existing renderer output when policy is absent. P14 and P15 own central resolution, wire presence, own/peer rendering, and device qualification.
-
-An older DPU can ignore newly added protobuf fields. Require an explicit capability and placement check before accepting replacement or placing that VPC on a DPU. Unknown capability is unsupported. This admission requirement does not add an all-DPU acknowledgement barrier to create success.
+Existing configured routing profiles, site additions, generated route targets, peering, and admission remain consumer responsibilities. Selecting an allocator does not replace those rules. Provider-controlled peer identity and new DPU capability negotiation are outside this work. Retirement of unused policy fields is separate cleanup. The [operator support boundary](../../docs/configuration/resource-pool-backends.md#support-boundary) describes backend selection.
 
 ## Failure and Recovery Table
 
@@ -436,19 +400,18 @@ These cases are required conformance and production-path proofs. Local transacti
 | Core commits, client loses reply | Preserve attachment; reconcile durable caller identity | Releasing a live reservation based on client timeout |
 | Foreground disappears before attachment | Expire completion authority and cancel | Background creation of an unrequested new entity |
 | One of several required allocations fails | Cancel unattached reservations by original identities | Partial entity success or leaked first reservation |
-| REST rolls back after Core commits | Reconcile local entity and retain dependent IPAM hold | Reuse of a prefix still attached in Core |
 
 ## Compatibility and Activation
 
-Production startup rejects remote selection before provider calls. Clients and providers must adopt the binding and request identity contract together before remote activation. Removed protobuf field numbers and names remain reserved, but this does not make a provider that requires a site ID compatible with the updated API.
+Clients and providers must agree on binding and request identity. Removed protobuf field numbers and names remain reserved. A provider that requires a site ID is incompatible with the updated API.
 
 Integrated deployments retain their configuration, inventory values, owner checks, caller rollback, generated RTs, API fields, and metric contracts. The allocation-record schema is additive. Older binaries do not maintain these records; a release by an older binary can leave a record that prevents later reallocation. Running or rolling back to those binaries after this migration requires separate record repair and is outside this feature's supported upgrade path. No compatibility triggers or catch-up process are included.
 
-Before remote activation, every participating API, controller, and startup writer must understand binding and operation records. An old writer that ignores a remote binding can allocate Integrated values incorrectly. Therefore remote activation requires excluding incompatible writers, not merely deploying one new replica. P03 must implement and test the deployment admission boundary; a failed check leaves selection unavailable.
+Every writer must understand binding and operation records. An older writer that ignores a remote binding can allocate Integrated values incorrectly. Use a coordinated forward upgrade before selecting a provider-backed pool.
 
-After remote activation, rollback is supported only to a binary that understands the active binding, recovery, and policy schema. Returning to an older Integrated-only binary requires a separately verified drain and configuration rollback procedure. Do not claim that additive protobuf or schema changes alone make remote downgrade safe.
+This implementation provides no qualified downgrade or backend-migration procedure. Additive protobuf or schema changes alone do not make an older binary safe with active remote bindings and saved recovery work.
 
-[P11: Exercise VPC allocation through the remote backend coordinator](https://github.com/dsx-ai-factory/infra-controller/issues/7140) owns VPC caller adoption and remote-service tests below the v2.4 startup gate. There is no operator-facing bypass. The v2.5 P25 activation task remains blocked until allocation, lookup, recovery, retained ownership, and cleanup work for every pool and caller, plus RT and deployment qualification and [recovery for invalid saved definitions](#status-and-scope).
+[VPC caller adoption](https://github.com/dsx-ai-factory/infra-controller/issues/7140) exercises remote allocation and release. Provider durability and site deployment testing depend on the operator’s provider. The [operator recovery limits](../../docs/configuration/resource-pool-backends.md#recovery-and-limits) cover invalid saved definitions and offline restores.
 
 Pool statistics distinguish known capacity, unsupported capacity, unavailable provider, and stale observation. P09 and P10 track observation age in Core's statistics collection and inspection; `PoolStats` reports one observation without a wire timestamp. Do not encode unknown as zero. Integrated metric names and meaning remain unchanged. Legacy numeric-only inspection must return an explicit unsupported or unavailable result when it cannot represent a remote answer; new status-aware fields can report partial information deliberately.
 
@@ -461,27 +424,14 @@ The minimum evidence and later implementation owners are:
 | Proof | P01 Boundary | Implementation Follow-Up |
 | --- | --- | --- |
 | Integrated call through shared service | Compile actual model, allocator, and transaction types without `api-core`; caller retains commit | [P02](https://github.com/dsx-ai-factory/infra-controller/issues/7131) proves the library association and borrowed transaction; [P27](https://github.com/dsx-ai-factory/infra-controller/issues/7180) proves production VPC selection and entity rollback after P03 |
-| Delayed allocation after `unknown` and `Cancel` | Exercise both provider orderings and retained tombstone | [P04](https://github.com/dsx-ai-factory/infra-controller/issues/7133) supplies reusable checks and a local provider; P05 proves delayed allocation and lost replies over local gRPC, including concurrent allocation/cancellation in [`terminal_cancel_prevents_an_allocation_already_in_flight`](../../crates/resource-pool/src/grpc/tests.rs); P07 adds PostgreSQL recovery and simulated provisioning through `pending` cleanup. P25 must qualify real provider provisioning, durability, and offline restore before remote activation |
+| Delayed allocation after `unknown` and `Cancel` | Exercise both provider orderings and retained tombstone | [P04](https://github.com/dsx-ai-factory/infra-controller/issues/7133) supplies reusable checks and a local provider; P05 proves delayed allocation and lost replies over local gRPC, including concurrent allocation/cancellation in [`terminal_cancel_prevents_an_allocation_already_in_flight`](../../crates/resource-pool/src/grpc/tests.rs); P07 adds PostgreSQL recovery and simulated provisioning through `pending` cleanup. Real provider durability and offline restoration require testing against that provider |
 | Attachment versus cancellation | Assert Attached with an entity when attachment wins, and CancelRequested without an entity when cancellation wins | [P06](https://github.com/dsx-ai-factory/infra-controller/issues/7135) proves SQL races and persistence |
 | Stale release after reuse | Preserve the new allocation under an old handle | [P07](https://github.com/dsx-ai-factory/infra-controller/issues/7136) proves restart and lost replies |
 | All-pool policy and compatibility | Trace existing seed, growth, typed values, and consumers | [P08](https://github.com/dsx-ai-factory/infra-controller/issues/7137) proves predecessor-data reconstruction |
-| Synchronous caller completion | Trace VPC and REST ownership boundaries | P11 and v2.5 P12, P13, and P26 prove real cross-service failures |
-| Effective RT policy | Identify default emission, peer imports, and admission | v2.5 P14 and P15 prove rendered output, old-DPU rejection, and device behavior |
+| Synchronous caller completion | Trace existing Core and REST ownership boundaries | [#8556](https://github.com/dsx-ai-factory/infra-controller/issues/8556) and [#8566](https://github.com/dsx-ai-factory/infra-controller/issues/8566) qualify caller outcomes without REST workflow redesign |
 
 Later PRs must inventory retained tests before adding cases. Put each proof at the narrowest layer that exercises its distinct failure boundary. An in-memory protocol probe does not substitute for SQL fencing, restart persistence, caller rollback, or a real gRPC provider.
 
-[P02](https://github.com/dsx-ai-factory/infra-controller/issues/7131) establishes the standalone library. P03, P04, and P06 implement configuration, protocol, and persistence against this contract. [P27](https://github.com/dsx-ai-factory/infra-controller/issues/7180) then routes Integrated VPC allocation and release through P03's resolved per-pool dependencies. The [shared operations prerequisite](https://github.com/dsx-ai-factory/infra-controller/issues/8297) supplies the allocation interface and API startup lifecycle. P11 adopts them in API VPC creation and deletion for the gated Remote integration; [configured VPC creation](https://github.com/dsx-ai-factory/infra-controller/issues/8432) uses the same operations with per-VPC commits. Revisit estimates after the P07 and P11 production-path proofs, before parallel consumer work depends on untested assumptions.
+[P02](https://github.com/dsx-ai-factory/infra-controller/issues/7131) establishes the standalone library. P03, P04, and P06 implement configuration, protocol, and persistence against this contract. [P27](https://github.com/dsx-ai-factory/infra-controller/issues/7180) then routes Integrated VPC allocation and release through P03's resolved per-pool dependencies. The [shared operations prerequisite](https://github.com/dsx-ai-factory/infra-controller/issues/8297) supplies the allocation interface and API startup lifecycle. P11 adopts them in API VPC creation and deletion for provider-backed pools; [configured VPC creation](https://github.com/dsx-ai-factory/infra-controller/issues/8432) uses the same operations with per-VPC commits. Revisit estimates after the P07 and P11 production-path proofs, before parallel consumer work depends on untested assumptions.
 
-The v2.5 task identifiers used here are planning identifiers, not GitHub issue numbers:
-
-| Plan ID | Required Consumer Work |
-| --- | --- |
-| P12 | Complete VPC VNI lifecycle, retained assignments, and admission |
-| P13 | Core and REST create identity, lost-reply recovery, and synchronous completion |
-| P14 | Central effective RT resolution with unchanged Integrated behavior |
-| P15 | Provider RT replacement, peer imports, DPU compatibility, and device qualification |
-| [P21](https://github.com/dsx-ai-factory/infra-controller/issues/7141) | Allocate missing VPC-DPU loopbacks during network rendering and release them when their associations are removed. Includes the preparation work originally planned as P20. |
-| P25 | Establish safe recovery for invalid saved definitions, qualify real provider provisioning and durability, and prove offline restore fencing and reconciliation before enabling remote pools |
-| P26 | REST subnet IPAM retention across uncertain Core creation |
-
-These tasks belong to the later enablement epic; the published v2.4 epic does not claim customer-ready remote allocation.
+Historical planning identifiers in this document are not release commitments. The operator guide is tracked in [#8564](https://github.com/dsx-ai-factory/infra-controller/issues/8564), gRPC configuration support in [#8566](https://github.com/dsx-ai-factory/infra-controller/issues/8566), and standalone Postgres storage in [#8567](https://github.com/dsx-ai-factory/infra-controller/issues/8567). [VPC-DPU loopback adoption #7141](https://github.com/dsx-ai-factory/infra-controller/issues/7141) covers existing allocation and release behavior. Provider-controlled routing and further REST creation tracking are outside the remaining allocator plan. REST transaction and inventory recovery from [#10167](https://github.com/dsx-ai-factory/infra-controller/pull/10167) are described under [REST Ownership](#rest-ownership).
