@@ -92,6 +92,8 @@ const (
 	Forge_DecommissionSwitch_FullMethodName                                 = "/forge.Forge/DecommissionSwitch"
 	Forge_AdminForceDeleteSwitch_FullMethodName                             = "/forge.Forge/AdminForceDeleteSwitch"
 	Forge_FindIBFabricIds_FullMethodName                                    = "/forge.Forge/FindIBFabricIds"
+	Forge_FindIBFabricsByIds_FullMethodName                                 = "/forge.Forge/FindIBFabricsByIds"
+	Forge_UpdateIBFabric_FullMethodName                                     = "/forge.Forge/UpdateIBFabric"
 	Forge_AllocateInstance_FullMethodName                                   = "/forge.Forge/AllocateInstance"
 	Forge_AllocateInstances_FullMethodName                                  = "/forge.Forge/AllocateInstances"
 	Forge_ReleaseInstance_FullMethodName                                    = "/forge.Forge/ReleaseInstance"
@@ -756,6 +758,10 @@ type ForgeClient interface {
 	// InfiniBand Fabrics
 	// Returns the list of all InfiniBand fabrics available within the site
 	FindIBFabricIds(ctx context.Context, in *IBFabricSearchFilter, opts ...grpc.CallOption) (*IBFabricIdList, error)
+	// Returns the requested InfiniBand fabrics with their PKey ranges and usage
+	FindIBFabricsByIds(ctx context.Context, in *IBFabricsByIdsRequest, opts ...grpc.CallOption) (*IBFabricList, error)
+	// Replaces the configuration of an InfiniBand fabric. PKeys can be added but not removed
+	UpdateIBFabric(ctx context.Context, in *IBFabricUpdateRequest, opts ...grpc.CallOption) (*IBFabric, error)
 	// Manage instances on machines
 	// Allocates a Machine as Instance for tenant, with the given configuration
 	AllocateInstance(ctx context.Context, in *InstanceAllocationRequest, opts ...grpc.CallOption) (*Instance, error)
@@ -2651,6 +2657,26 @@ func (c *forgeClient) FindIBFabricIds(ctx context.Context, in *IBFabricSearchFil
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(IBFabricIdList)
 	err := c.cc.Invoke(ctx, Forge_FindIBFabricIds_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) FindIBFabricsByIds(ctx context.Context, in *IBFabricsByIdsRequest, opts ...grpc.CallOption) (*IBFabricList, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(IBFabricList)
+	err := c.cc.Invoke(ctx, Forge_FindIBFabricsByIds_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) UpdateIBFabric(ctx context.Context, in *IBFabricUpdateRequest, opts ...grpc.CallOption) (*IBFabric, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(IBFabric)
+	err := c.cc.Invoke(ctx, Forge_UpdateIBFabric_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -7888,6 +7914,10 @@ type ForgeServer interface {
 	// InfiniBand Fabrics
 	// Returns the list of all InfiniBand fabrics available within the site
 	FindIBFabricIds(context.Context, *IBFabricSearchFilter) (*IBFabricIdList, error)
+	// Returns the requested InfiniBand fabrics with their PKey ranges and usage
+	FindIBFabricsByIds(context.Context, *IBFabricsByIdsRequest) (*IBFabricList, error)
+	// Replaces the configuration of an InfiniBand fabric. PKeys can be added but not removed
+	UpdateIBFabric(context.Context, *IBFabricUpdateRequest) (*IBFabric, error)
 	// Manage instances on machines
 	// Allocates a Machine as Instance for tenant, with the given configuration
 	AllocateInstance(context.Context, *InstanceAllocationRequest) (*Instance, error)
@@ -9290,6 +9320,12 @@ func (UnimplementedForgeServer) AdminForceDeleteSwitch(context.Context, *AdminFo
 }
 func (UnimplementedForgeServer) FindIBFabricIds(context.Context, *IBFabricSearchFilter) (*IBFabricIdList, error) {
 	return nil, status.Error(codes.Unimplemented, "method FindIBFabricIds not implemented")
+}
+func (UnimplementedForgeServer) FindIBFabricsByIds(context.Context, *IBFabricsByIdsRequest) (*IBFabricList, error) {
+	return nil, status.Error(codes.Unimplemented, "method FindIBFabricsByIds not implemented")
+}
+func (UnimplementedForgeServer) UpdateIBFabric(context.Context, *IBFabricUpdateRequest) (*IBFabric, error) {
+	return nil, status.Error(codes.Unimplemented, "method UpdateIBFabric not implemented")
 }
 func (UnimplementedForgeServer) AllocateInstance(context.Context, *InstanceAllocationRequest) (*Instance, error) {
 	return nil, status.Error(codes.Unimplemented, "method AllocateInstance not implemented")
@@ -12063,6 +12099,42 @@ func _Forge_FindIBFabricIds_Handler(srv interface{}, ctx context.Context, dec fu
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(ForgeServer).FindIBFabricIds(ctx, req.(*IBFabricSearchFilter))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_FindIBFabricsByIds_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(IBFabricsByIdsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).FindIBFabricsByIds(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_FindIBFabricsByIds_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).FindIBFabricsByIds(ctx, req.(*IBFabricsByIdsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_UpdateIBFabric_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(IBFabricUpdateRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).UpdateIBFabric(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_UpdateIBFabric_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).UpdateIBFabric(ctx, req.(*IBFabricUpdateRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -21460,6 +21532,14 @@ var Forge_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "FindIBFabricIds",
 			Handler:    _Forge_FindIBFabricIds_Handler,
+		},
+		{
+			MethodName: "FindIBFabricsByIds",
+			Handler:    _Forge_FindIBFabricsByIds_Handler,
+		},
+		{
+			MethodName: "UpdateIBFabric",
+			Handler:    _Forge_UpdateIBFabric_Handler,
 		},
 		{
 			MethodName: "AllocateInstance",

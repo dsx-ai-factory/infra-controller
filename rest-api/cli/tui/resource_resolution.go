@@ -57,6 +57,8 @@ func CanonicalGeneratedResourceType(commandName, parameter string) string {
 		return "audit"
 	case "infini-band-partition":
 		return "infiniband-partition"
+	case "infini-band-fabric":
+		return "infiniband-fabric"
 	case "nv-link-logical-partition":
 		return "nvlink-logical-partition"
 	case "spectrum-x-partition":
@@ -110,7 +112,8 @@ func GeneratedPathResourceDescriptor(commandName, parameter string) GeneratedRes
 		descriptor.ParentParameter = "machineId"
 	}
 
-	if descriptor.ResourceType == "rule" || descriptor.ResourceType == "task-run" || descriptor.ResourceType == "domain" || descriptor.ResourceType == "dpu-machine" {
+	switch descriptor.ResourceType {
+	case "rule", "task-run", "domain", "dpu-machine", "infiniband-fabric":
 		descriptor.ScopeParameter = "siteId"
 	}
 	if descriptor.ResourceType == "task" {
@@ -315,6 +318,16 @@ func (s *Session) GeneratedResourceItems(
 		}
 		items, err := s.fetchDPUMachinesForSite(ctx, siteID)
 		return items, true, err
+	case "infiniband-fabric":
+		siteID := strings.TrimSpace(resolvedValues[descriptor.ScopeParameter])
+		if siteID == "" {
+			siteID = strings.TrimSpace(s.Scope.SiteID)
+		}
+		if siteID == "" {
+			return nil, true, fmt.Errorf("siteId must be resolved before InfiniBand Fabrics")
+		}
+		items, err := s.fetchInfiniBandFabricsForSite(ctx, siteID)
+		return items, true, err
 	default:
 		if s.Resolver == nil || !s.Resolver.HasFetcher(descriptor.ResourceType) {
 			return nil, false, nil
@@ -396,6 +409,33 @@ func (s *Session) fetchSiteRoutingProfileDefinitionsForSite(ctx context.Context,
 			ID:    name,
 			Extra: map[string]string{"siteId": siteID},
 			Raw:   profile,
+		}
+	}
+	return items, nil
+}
+
+func (s *Session) fetchInfiniBandFabrics(ctx context.Context) ([]NamedItem, error) {
+	siteID := strings.TrimSpace(s.Scope.SiteID)
+	if siteID == "" {
+		return nil, fmt.Errorf("siteId must be resolved before InfiniBand Fabrics")
+	}
+	return s.fetchInfiniBandFabricsForSite(ctx, siteID)
+}
+
+// fetchInfiniBandFabricsForSite lists the Fabrics of one Site. A Fabric has
+// no name of its own, so its ID is also what a selector shows.
+func (s *Session) fetchInfiniBandFabricsForSite(ctx context.Context, siteID string) ([]NamedItem, error) {
+	fabrics, err := s.fetchAll(ctx, apiPath(s, "infiniband-fabric"), map[string]string{"siteId": siteID})
+	if err != nil {
+		return nil, err
+	}
+	items := make([]NamedItem, len(fabrics))
+	for i, fabric := range fabrics {
+		id := str(fabric, "id")
+		items[i] = NamedItem{
+			Name: id, ID: id,
+			Extra: map[string]string{"siteId": siteID},
+			Raw:   fabric,
 		}
 	}
 	return items, nil

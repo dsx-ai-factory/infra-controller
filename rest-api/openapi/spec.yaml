@@ -217,6 +217,12 @@ tags:
     description: |-
       InfiniBand (IB) is a high-performance, low-latency networking standard designed for interconnecting servers and storage in HPC (High-Performance Computing) and AI systems,
       utilizing RDMA (Remote Direct Memory Access) to reduce CPU overhead. InfiniBand Partitions are used to group Machines into logical partitions for network isolation and load distribution.
+  - name: InfiniBand Fabric
+    x-displayName: InfiniBand Fabric
+    description: |-
+      An InfiniBand Fabric is an InfiniBand network on a Site that NICo assigns PKeys on. Each InfiniBand Partition takes one PKey from the PKey ranges of its Fabric.
+
+      Provider Admins can view the PKey ranges of a Fabric and how many PKeys are assigned. They can also add PKeys. PKeys are never removed.
   - name: SpectrumX Partition
     x-displayName: SpectrumX Partition
     description: |-
@@ -8440,6 +8446,262 @@ paths:
                     team: devops
       tags:
         - InfiniBand Partition
+  '/v2/org/{org}/nico/infiniband-fabric':
+    parameters:
+      - name: org
+        in: path
+        required: true
+        description: Name of the Org
+        schema:
+          type: string
+    get:
+      summary: Retrieve All InfiniBand Fabrics
+      operationId: get-all-infiniband-fabric
+      description: |-
+        Retrieve the InfiniBand Fabrics on a Site with their PKey ranges and PKey usage. NICo Core owns InfiniBand Fabrics, so no copy is kept outside Core.
+
+        Fabrics are ordered by ID. Use `ID_ASC` or `ID_DESC` in `orderBy`. The default is `ID_ASC`.
+
+        Org must have an Infrastructure Provider entity that owns the Site. User must have authorization role with `PROVIDER_ADMIN` suffix.
+      tags:
+        - InfiniBand Fabric
+      parameters:
+        - name: siteId
+          in: query
+          required: true
+          description: ID of the Site
+          schema:
+            type: string
+            format: uuid
+        - name: pageNumber
+          in: query
+          description: Page number
+          schema:
+            $ref: '#/components/schemas/PageNumber'
+        - name: pageSize
+          in: query
+          description: Number of results per page
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+        - name: orderBy
+          in: query
+          description: Order by InfiniBand Fabric ID
+          schema:
+            type: string
+            enum: [ID_ASC, ID_DESC]
+            default: ID_ASC
+      responses:
+        '200':
+          description: OK
+          headers:
+            X-Pagination:
+              schema:
+                type: string
+              description: JSON-encoded pagination metadata
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/InfiniBandFabric'
+              examples:
+                One InfiniBand Fabric:
+                  value:
+                    - id: default
+                      siteId: 0b7c1d1e-6a52-4c53-9d6b-2f1c7f0a1b11
+                      pkeyRanges:
+                        - first: '0x100'
+                          last: '0x3ff'
+                          autoAssign: true
+                        - first: '0x500'
+                          last: '0x500'
+                          autoAssign: false
+                      pkeyStats:
+                        size: 769
+                        used: 12
+                        free: 757
+                        autoAssignUsed: 11
+                        autoAssignFree: 757
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+        '501':
+          description: The NICo version on the Site doesn't support InfiniBand Fabric PKey ranges
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+              examples:
+                Unsupported Site:
+                  value:
+                    source: nico
+                    message: InfiniBand Fabric PKey ranges are not supported by the NICo version on this Site
+                    data: null
+  '/v2/org/{org}/nico/infiniband-fabric/{infiniBandFabricId}':
+    parameters:
+      - name: org
+        in: path
+        required: true
+        description: Name of the Org
+        schema:
+          type: string
+      - name: infiniBandFabricId
+        in: path
+        required: true
+        description: ID of the InfiniBand Fabric
+        schema:
+          type: string
+    get:
+      summary: Retrieve InfiniBand Fabric
+      operationId: get-infiniband-fabric
+      description: |-
+        Retrieve an InfiniBand Fabric on a Site with its PKey ranges and PKey usage.
+
+        Org must have an Infrastructure Provider entity that owns the Site. User must have authorization role with `PROVIDER_ADMIN` suffix.
+      tags:
+        - InfiniBand Fabric
+      parameters:
+        - name: siteId
+          in: query
+          required: true
+          description: ID of the Site
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InfiniBandFabric'
+              examples:
+                InfiniBand Fabric:
+                  value:
+                    id: default
+                    siteId: 0b7c1d1e-6a52-4c53-9d6b-2f1c7f0a1b11
+                    pkeyRanges:
+                      - first: '0x100'
+                        last: '0x3ff'
+                        autoAssign: true
+                      - first: '0x500'
+                        last: '0x500'
+                        autoAssign: false
+                    pkeyStats:
+                      size: 769
+                      used: 12
+                      free: 757
+                      autoAssignUsed: 11
+                      autoAssignFree: 757
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+        '501':
+          description: The NICo version on the Site doesn't support InfiniBand Fabric PKey ranges
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+              examples:
+                Unsupported Site:
+                  value:
+                    source: nico
+                    message: InfiniBand Fabric PKey ranges are not supported by the NICo version on this Site
+                    data: null
+    patch:
+      summary: Update InfiniBand Fabric
+      operationId: update-infiniband-fabric
+      description: |-
+        Set the complete list of PKey ranges of an InfiniBand Fabric on a Site. PKeys in the list that the Fabric lacks are added and can be assigned at once.
+
+        PKeys are never removed. A list that leaves out a PKey the Fabric already has is rejected. So is a list that changes the `autoAssign` value of one. To add PKeys, retrieve the Fabric and send its `pkeyRanges` with the new ranges added.
+
+        An added PKey must not be a partition in UFM already. NICo did not create such a partition, so its ports are not tracked.
+
+        Org must have an Infrastructure Provider entity that owns the Site. User must have authorization role with `PROVIDER_ADMIN` suffix.
+      tags:
+        - InfiniBand Fabric
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InfiniBandFabricUpdateRequest'
+            examples:
+              Add PKeys 0x400 to 0x4ff:
+                value:
+                  siteId: 0b7c1d1e-6a52-4c53-9d6b-2f1c7f0a1b11
+                  pkeyRanges:
+                    - first: '0x100'
+                      last: '0x4ff'
+                      autoAssign: true
+                    - first: '0x500'
+                      last: '0x500'
+                      autoAssign: false
+      responses:
+        '200':
+          description: InfiniBand Fabric was updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InfiniBandFabric'
+              examples:
+                Updated InfiniBand Fabric:
+                  value:
+                    id: default
+                    siteId: 0b7c1d1e-6a52-4c53-9d6b-2f1c7f0a1b11
+                    pkeyRanges:
+                      - first: '0x100'
+                        last: '0x4ff'
+                        autoAssign: true
+                      - first: '0x500'
+                        last: '0x500'
+                        autoAssign: false
+                    pkeyStats:
+                      size: 1025
+                      used: 12
+                      free: 1013
+                      autoAssignUsed: 11
+                      autoAssignFree: 1013
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '412':
+          description: The list leaves out a PKey the InfiniBand Fabric already has, changes its `autoAssign` value, or adds a PKey that is already a partition in UFM.
+          $ref: '#/components/responses/GenericHttpError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+        '501':
+          description: The NICo version on the Site doesn't support InfiniBand Fabric PKey ranges
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+              examples:
+                Unsupported Site:
+                  value:
+                    source: nico
+                    message: InfiniBand Fabric PKey ranges are not supported by the NICo version on this Site
+                    data: null
+        '503':
+          description: UFM or Core did not answer. The request can be retried with the same list, since PKeys the Fabric already has are not added again.
+          $ref: '#/components/responses/GenericHttpError'
   '/v2/org/{org}/nico/spectrumx-partition':
     parameters:
       - schema:
@@ -27618,6 +27880,155 @@ components:
             - $ref: '#/components/schemas/Labels'
             - type: 'null'
           description: Omitting `labels` or sending `null` preserves existing labels. A supplied object replaces all existing labels; an empty object clears them.
+    InfiniBandFabric:
+      title: InfiniBandFabric
+      type: object
+      description: An InfiniBand Fabric on a Site with the PKeys NICo can assign on it
+      examples:
+        - id: default
+          siteId: 0b7c1d1e-6a52-4c53-9d6b-2f1c7f0a1b11
+          pkeyRanges:
+            - first: '0x100'
+              last: '0x3ff'
+              autoAssign: true
+            - first: '0x500'
+              last: '0x500'
+              autoAssign: false
+          pkeyStats:
+            size: 769
+            used: 12
+            free: 757
+            autoAssignUsed: 11
+            autoAssignFree: 757
+      properties:
+        id:
+          type: string
+          description: ID of the InfiniBand Fabric. It is unique within a Site.
+        siteId:
+          type: string
+          format: uuid
+          description: ID of the Site the InfiniBand Fabric belongs to
+        pkeyRanges:
+          type: array
+          description: |-
+            Every PKey NICo can assign on the InfiniBand Fabric, whether it is assigned or free. The ranges are in ascending order and don't overlap.
+
+            Adjacent PKeys with the same `autoAssign` value are returned as one range, so the ranges can differ from the ranges that were set.
+          items:
+            $ref: '#/components/schemas/InfiniBandFabricPkeyRange'
+        pkeyStats:
+          $ref: '#/components/schemas/InfiniBandFabricPkeyStats'
+      required:
+        - id
+        - siteId
+        - pkeyRanges
+        - pkeyStats
+    InfiniBandFabricPkeyRange:
+      title: InfiniBandFabricPkeyRange
+      type: object
+      description: A run of consecutive PKeys with the same assignment mode
+      examples:
+        - first: '0x100'
+          last: '0x3ff'
+          autoAssign: true
+      properties:
+        first:
+          type: string
+          description: First PKey of the range, in `0x` hexadecimal
+        last:
+          type: string
+          description: Last PKey of the range, in `0x` hexadecimal. The range includes it.
+        autoAssign:
+          type: boolean
+          description: '`true` when NICo picks PKeys from this range for InfiniBand Partitions that request none. `false` keeps the range for Partitions that request a specific PKey.'
+      required:
+        - first
+        - last
+        - autoAssign
+    InfiniBandFabricPkeyStats:
+      title: InfiniBandFabricPkeyStats
+      type: object
+      description: Number of assigned and free PKeys in the PKey ranges of an InfiniBand Fabric
+      examples:
+        - size: 769
+          used: 12
+          free: 757
+          autoAssignUsed: 11
+          autoAssignFree: 757
+      properties:
+        size:
+          type: integer
+          description: Number of PKeys in the PKey ranges. It is the sum of `used` and `free`.
+        used:
+          type: integer
+          description: Number of assigned PKeys
+        free:
+          type: integer
+          description: Number of PKeys that can still be assigned
+        autoAssignUsed:
+          type: integer
+          description: Number of assigned PKeys in the ranges with `autoAssign` set to `true`
+        autoAssignFree:
+          type: integer
+          description: Number of PKeys that can still be assigned in the ranges with `autoAssign` set to `true`
+      required:
+        - size
+        - used
+        - free
+        - autoAssignUsed
+        - autoAssignFree
+    InfiniBandFabricUpdateRequest:
+      title: InfiniBandFabricUpdateRequest
+      type: object
+      description: Request data to set the PKey ranges of an InfiniBand Fabric
+      examples:
+        - siteId: 0b7c1d1e-6a52-4c53-9d6b-2f1c7f0a1b11
+          pkeyRanges:
+            - first: '0x100'
+              last: '0x4ff'
+              autoAssign: true
+            - first: '0x500'
+              last: '0x500'
+              autoAssign: false
+      properties:
+        siteId:
+          type: string
+          format: uuid
+          description: ID of the Site the InfiniBand Fabric belongs to
+        pkeyRanges:
+          type: array
+          minItems: 1
+          description: |-
+            Complete list of PKey ranges of the InfiniBand Fabric. Ranges must not overlap.
+
+            The list must include every PKey the Fabric already has with an unchanged `autoAssign` value, since PKeys are never removed.
+          items:
+            $ref: '#/components/schemas/InfiniBandFabricPkeyRangeUpdateRequest'
+      required:
+        - siteId
+        - pkeyRanges
+    InfiniBandFabricPkeyRangeUpdateRequest:
+      title: InfiniBandFabricPkeyRangeUpdateRequest
+      type: object
+      description: A run of consecutive PKeys to set on an InfiniBand Fabric
+      examples:
+        - first: '0x400'
+          last: '0x4ff'
+          autoAssign: true
+      properties:
+        first:
+          type: string
+          description: First PKey of the range, in `0x` hexadecimal or decimal. A PKey the Fabric lacks must be between `0x1` and `0x7ffe`.
+        last:
+          type: string
+          description: Last PKey of the range, in `0x` hexadecimal or decimal. The range includes it, so it can't be below `first`.
+        autoAssign:
+          type: boolean
+          default: true
+          description: '`true` lets NICo pick PKeys from this range for InfiniBand Partitions that request none. `false` keeps the range for Partitions that request a specific PKey.'
+      required:
+        - first
+        - last
     SpectrumXPartition:
       title: SpectrumXPartition
       type: object

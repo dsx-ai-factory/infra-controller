@@ -140,6 +140,8 @@ impl InternalRBACRules {
         x.perm("DeleteIBPartition", vec![SiteAgent]);
         x.perm("IBPartitionsForTenant", vec![]);
         x.perm("FindIBFabricIds", vec![ForgeAdminCLI, SiteAgent]);
+        x.perm("FindIBFabricsByIds", vec![ForgeAdminCLI, SiteAgent]);
+        x.perm("UpdateIBFabric", vec![ForgeAdminCLI, SiteAgent]);
         x.perm(
             "AllocateInstance",
             vec![ForgeAdminCLI, Machineatron, SiteAgent],

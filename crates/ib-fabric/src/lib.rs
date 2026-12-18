@@ -49,6 +49,8 @@ use model::machine::machine_search_config::MachineSearchConfig;
 use model::machine::{
     HostHealthConfig, LoadSnapshotOptions, ManagedHostState, ManagedHostStateSnapshot,
 };
+use model::resource_pool::IntegerRange;
+use model::resource_pool::common::ib_pkey_pool_name;
 use sqlx::PgPool;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -273,6 +275,8 @@ impl IbFabricMonitor {
                 }
             };
 
+        let managed_pkey_ranges = self.load_managed_pkey_ranges().await?;
+
         // Create a reverse mapping from pkeys to partition IDs
         // That makes the lookup of which partition ID is associated with GUIDs
         // more efficient
@@ -365,6 +369,7 @@ impl IbFabricMonitor {
                 &memberships_in_ufm,
                 &machine_ids_by_guid,
                 &current_fabrics_by_guid,
+                &managed_pkey_ranges,
                 retired_memberships,
                 &mut reports,
             )
@@ -372,7 +377,7 @@ impl IbFabricMonitor {
         let membership_changes = apply_guid_pkey_changes(
             self.fabric_manager.as_ref(),
             &mut fabric_clients,
-            &self.fabrics,
+            &managed_pkey_ranges,
             &tenant_partitions,
             &partition_ids_by_pkey,
             reports,
@@ -386,12 +391,14 @@ impl IbFabricMonitor {
     /// `reconcile_retired_memberships` removes memberships that should stay
     /// retired and suppresses changes from stale `Machine` snapshots. A locked
     /// reread leaves exact live reuse alone for this pass.
+    #[allow(clippy::too_many_arguments)] // Each argument is a separate snapshot of this pass.
     async fn reconcile_retired_memberships(
         &self,
         fabric_clients: &mut HashMap<String, Arc<dyn IBFabric>>,
         memberships_in_ufm: &HashSet<IbMembership>,
         machine_ids_by_guid: &HashMap<String, Option<HostMachineId>>,
         current_fabrics_by_guid: &HashMap<String, Option<String>>,
+        managed_pkey_ranges: &HashMap<String, Vec<IntegerRange>>,
         retired_memberships: Vec<IbMembership>,
         reports: &mut [MachineIbStatusEvaluation],
     ) -> IbResult<usize> {
@@ -400,7 +407,7 @@ impl IbFabricMonitor {
         let mut live_memberships = Vec::new();
 
         for retired_membership in retired_memberships {
-            let Some(fabric_definition) = self.fabrics.get(&retired_membership.fabric) else {
+            let Some(pkey_ranges) = managed_pkey_ranges.get(&retired_membership.fabric) else {
                 tracing::debug!(
                     fabric = %retired_membership.fabric,
                     guid = %retired_membership.guid,
@@ -410,7 +417,7 @@ impl IbFabricMonitor {
                 memberships_to_suppress.push(retired_membership);
                 continue;
             };
-            if !is_pkey_in_managed_range(retired_membership.pkey, fabric_definition) {
+            if !is_pkey_in_managed_range(retired_membership.pkey, pkey_ranges) {
                 tracing::debug!(
                     fabric = %retired_membership.fabric,
                     guid = %retired_membership.guid,
@@ -644,6 +651,20 @@ impl IbFabricMonitor {
         txn.commit().await?;
 
         Ok(still_live)
+    }
+
+    /// `load_managed_pkey_ranges` reads the PKeys NICo manages on each fabric
+    /// from the fabric's PKey pool. The pool holds the configured ranges and
+    /// every PKey added after startup.
+    async fn load_managed_pkey_ranges(&self) -> IbResult<HashMap<String, Vec<IntegerRange>>> {
+        let mut managed_pkey_ranges = HashMap::with_capacity(self.fabrics.len());
+        for fabric in self.fabrics.keys() {
+            let pkey_ranges =
+                db::resource_pool::integer_ranges(&self.db_pool, &ib_pkey_pool_name(fabric))
+                    .await?;
+            managed_pkey_ranges.insert(fabric.clone(), pkey_ranges);
+        }
+        Ok(managed_pkey_ranges)
     }
 
     async fn get_all_snapshots(
@@ -1069,7 +1090,7 @@ async fn client_for_fabric(
 async fn apply_guid_pkey_changes(
     fabric_manager: &dyn IBFabricManager,
     fabric_clients: &mut HashMap<String, Arc<dyn IBFabric>>,
-    fabrics: &HashMap<String, IbFabricDefinition>,
+    managed_pkey_ranges: &HashMap<String, Vec<IntegerRange>>,
     tenant_partitions: &HashMap<IBPartitionId, IBPartition>,
     partition_ids_by_pkey: &HashMap<PartitionKey, IBPartitionId>,
     reports: Vec<MachineIbStatusEvaluation>,
@@ -1111,13 +1132,12 @@ async fn apply_guid_pkey_changes(
 
         for (fabric, guid, pkey) in report.unexpected_guid_pkeys {
             // Only unbind pkeys that are within this Carbide's managed range.
-            // Pkeys outside the configured range should be left alone.
+            // Pkeys outside the fabric's PKey pool should be left alone.
             // Note: We only enforce expected pkeys for GUIDs configured on the instance.
             // Unconfigured GUIDs with out-of-range pkeys will be ignored.
-            let managed_pkey = fabrics
+            let managed_pkey = managed_pkey_ranges
                 .get(&fabric)
-                .map(|f| is_pkey_in_managed_range(pkey, f))
-                .unwrap_or(false);
+                .is_some_and(|ranges| is_pkey_in_managed_range(pkey, ranges));
 
             if !managed_pkey {
                 tracing::debug!(
@@ -1790,14 +1810,11 @@ fn parse_num(input: &str) -> Option<u64> {
 }
 
 /// Checks if a pkey is within the managed pkey ranges for a fabric.
-/// Returns true if the pkey falls within any of the configured ranges.
-fn is_pkey_in_managed_range(pkey: PartitionKey, fabric_definition: &IbFabricDefinition) -> bool {
-    let pkey_value = u16::from(pkey) as u64;
-    fabric_definition
-        .pkeys
+fn is_pkey_in_managed_range(pkey: PartitionKey, pkey_ranges: &[IntegerRange]) -> bool {
+    let pkey = i64::from(u16::from(pkey));
+    pkey_ranges
         .iter()
-        .filter_map(|r| Some(parse_num(&r.start)?..parse_num(&r.end)?))
-        .any(|range| range.contains(&pkey_value))
+        .any(|range| (range.first..=range.last).contains(&pkey))
 }
 
 #[cfg(test)]
@@ -2190,36 +2207,33 @@ mod tests {
     #[test]
     fn checks_managed_pkey_ranges() {
         value_scenarios!(
-            run = |(pkey, ranges): (u16, Vec<(&str, &str)>)| {
-                let fabric = make_fabric_definition(ranges);
-                let pkey = PartitionKey::try_from(pkey).unwrap();
-                is_pkey_in_managed_range(pkey, &fabric)
+            run = |(pkey, ranges): (u16, Vec<(i64, i64)>)| {
+                let ranges: Vec<_> = ranges
+                    .into_iter()
+                    .map(|(first, last)| IntegerRange {
+                        first,
+                        last,
+                        auto_assign: true,
+                    })
+                    .collect();
+                is_pkey_in_managed_range(PartitionKey::try_from(pkey).unwrap(), &ranges)
             };
-            "decimal range" {
-                (256, vec![("256", "2303")]) => true,
-                (2302, vec![("256", "2303")]) => true,
-                (1280, vec![("256", "2303")]) => true,
-                (255, vec![("256", "2303")]) => false,
-                (2303, vec![("256", "2303")]) => false,
-                (0x5000, vec![("256", "2303")]) => false,
-            }
-
-            "hex range" {
-                (0x100, vec![("0x100", "0x8FF")]) => true,
-                (0x8FE, vec![("0x100", "0x8FF")]) => true,
-                (0x8FF, vec![("0x100", "0x8FF")]) => false,
+            "single range" {
+                (0x100, vec![(0x100, 0x8fe)]) => true,
+                (0x500, vec![(0x100, 0x8fe)]) => true,
+                (0x8fe, vec![(0x100, 0x8fe)]) => true,
+                (0xff, vec![(0x100, 0x8fe)]) => false,
+                (0x8ff, vec![(0x100, 0x8fe)]) => false,
             }
 
             "multiple ranges" {
-                (150, vec![("100", "200"), ("500", "600")]) => true,
-                (550, vec![("100", "200"), ("500", "600")]) => true,
-                (300, vec![("100", "200"), ("500", "600")]) => false,
+                (150, vec![(100, 199), (500, 599)]) => true,
+                (550, vec![(100, 199), (500, 599)]) => true,
+                (300, vec![(100, 199), (500, 599)]) => false,
             }
 
-            "empty or invalid ranges" {
+            "no ranges" {
                 (256, vec![]) => false,
-                (256, vec![("not-a-number", "300")]) => false,
-                (256, vec![("100", "not-a-number")]) => false,
             }
         );
     }
@@ -2624,6 +2638,15 @@ mod tests {
         use super::*;
         use crate::ib::fakes::{CountingFabricManager, make_partition};
 
+        /// The PKeys the stub fabric's pool holds.
+        fn managed_pkey_ranges() -> Vec<IntegerRange> {
+            vec![IntegerRange {
+                first: 0x100,
+                last: 0x8fe,
+                auto_assign: true,
+            }]
+        }
+
         /// One fabric's worth of pending changes: three binds + two unbinds
         /// against pkey 0x101 on `fabric`.
         fn five_pending_changes(
@@ -2661,10 +2684,7 @@ mod tests {
             let partition_id = partition.id;
             let tenant_partitions = HashMap::from([(partition_id, partition)]);
             let partition_ids_by_pkey = HashMap::from([(pkey, partition_id)]);
-            let fabrics = HashMap::from([(
-                FABRIC.to_string(),
-                make_fabric_definition(vec![("0x100", "0x8FF")]),
-            )]);
+            let managed_pkey_ranges = HashMap::from([(FABRIC.to_string(), managed_pkey_ranges())]);
             let mut fabric_clients = HashMap::new();
             let test_meter = carbide_utils::test_support::test_meter::TestMeter::default();
             let instrumentation = Instrumentation::new(test_meter.meter());
@@ -2673,7 +2693,7 @@ mod tests {
             let num_changes = apply_guid_pkey_changes(
                 &manager,
                 &mut fabric_clients,
-                &fabrics,
+                &managed_pkey_ranges,
                 &tenant_partitions,
                 &partition_ids_by_pkey,
                 five_pending_changes(FABRIC, pkey),
@@ -2728,7 +2748,7 @@ mod tests {
             let partition_id = partition.id;
             let tenant_partitions = HashMap::from([(partition_id, partition)]);
             let partition_ids_by_pkey = HashMap::from([(pkey, partition_id)]);
-            let fabrics = HashMap::from([(FABRIC.to_string(), definition.clone())]);
+            let managed_pkey_ranges = HashMap::from([(FABRIC.to_string(), managed_pkey_ranges())]);
             let mut fabric_data = FabricData::default();
             let mut fabric_metrics = FabricMetrics::default();
             let mut fabric_clients = HashMap::new();
@@ -2758,7 +2778,7 @@ mod tests {
             let num_changes = apply_guid_pkey_changes(
                 &manager,
                 &mut fabric_clients,
-                &fabrics,
+                &managed_pkey_ranges,
                 &tenant_partitions,
                 &partition_ids_by_pkey,
                 five_pending_changes(FABRIC, pkey),

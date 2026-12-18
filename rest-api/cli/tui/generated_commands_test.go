@@ -769,6 +769,10 @@ func TestCanonicalGeneratedResourceType_NormalizesSelectorKeys(t *testing.T) {
 			command: "infiniband-partition delete", parameter: "infiniBandPartitionId",
 			want: "infiniband-partition",
 		},
+		"infiniband fabric": {
+			command: "infiniband-fabric get", parameter: "infiniBandFabricId",
+			want: "infiniband-fabric",
+		},
 		"nvlink acronym": {
 			command: "nvlink-logical-partition delete", parameter: "nvLinkLogicalPartitionId",
 			want: "nvlink-logical-partition",
@@ -979,6 +983,51 @@ func testGeneratedRuleGet_ResolvesSiteBeforeRule(t *testing.T) {
 	assert.Contains(t, ruleListRequest.query, "siteId=site-1")
 	assert.Equal(t, "/v2/org/acme/nico/task/rule/rule-1", ruleGetRequest.path)
 	assert.Contains(t, ruleGetRequest.query, "siteId=site-1")
+}
+
+func testGeneratedInfiniBandFabricGet_ResolvesSiteBeforeFabric(t *testing.T) {
+	t.Helper()
+	type request struct {
+		path  string
+		query string
+	}
+	requests := make(chan request, 3)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests <- request{path: r.URL.Path, query: r.URL.RawQuery}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v2/org/acme/nico/site":
+			_, _ = io.WriteString(w, `[{"id":"site-1","name":"Site One"}]`)
+		case "/v2/org/acme/nico/infiniband-fabric":
+			_, _ = io.WriteString(w, `[{"id":"default","pkeyRanges":[]}]`)
+		case "/v2/org/acme/nico/infiniband-fabric/default":
+			_, _ = io.WriteString(w, `{"id":"default","pkeyRanges":[]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	session := NewSession(
+		appcli.NewClient(server.URL, "acme", "token", nil, false),
+		"acme",
+		"",
+	)
+	var runErr error
+	_ = captureStdout(func() {
+		runErr = requireTUICommand(t, "infiniband-fabric get").Run(session, nil)
+	})
+	require.NoError(t, runErr)
+	assert.Equal(t, "site-1", session.Scope.SiteID)
+
+	siteRequest := <-requests
+	fabricListRequest := <-requests
+	fabricGetRequest := <-requests
+	assert.Equal(t, "/v2/org/acme/nico/site", siteRequest.path)
+	assert.Equal(t, "/v2/org/acme/nico/infiniband-fabric", fabricListRequest.path)
+	assert.Contains(t, fabricListRequest.query, "siteId=site-1")
+	assert.Equal(t, "/v2/org/acme/nico/infiniband-fabric/default", fabricGetRequest.path)
+	assert.Contains(t, fabricGetRequest.query, "siteId=site-1")
 }
 
 func testGeneratedRuleCreate_OpaqueJSONPreservesAuthoredSite(t *testing.T) {
@@ -1372,6 +1421,7 @@ func TestRunGeneratedTUICommand(t *testing.T) {
 		{name: "resource names and API errors", run: testGeneratedCommand_ResolvesNamesAndReturnsAPIErrors},
 		{name: "rule Site selection", run: testGeneratedRuleGet_ResolvesSiteBeforeRule},
 		{name: "rule JSON input", run: testGeneratedRuleCreate_OpaqueJSONPreservesAuthoredSite},
+		{name: "InfiniBand Fabric Site selection", run: testGeneratedInfiniBandFabricGet_ResolvesSiteBeforeFabric},
 		{name: "rack and tray Site selection", run: testGeneratedRackAndTrayPaths_SelectSiteBeforeResource},
 		{name: "tray state selectors", run: testGeneratedTrayState_Selectors},
 		{name: "rack firmware state selectors", run: testGeneratedRackFirmwareState_Selectors},

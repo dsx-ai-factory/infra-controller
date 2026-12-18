@@ -59,7 +59,7 @@ func (c *Cache) InvalidateFiltered() {
 		"ssh-key-group", "network-security-group", "dhcp-option-set",
 		"vpc-prefix", "rack", "expected-machine",
 		"expected-rack", "expected-rack-group", "expected-switch", "expected-power-shelf", "tray", "sku", "domain",
-		"dpu-extension-service", "infiniband-partition", "nvlink-logical-partition",
+		"dpu-extension-service", "infiniband-partition", "infiniband-fabric", "nvlink-logical-partition",
 		"dpu-machine", "machine-label-key", "expected-machine-label-key", "spectrumx-partition",
 		"ipxe-template", "rule", "task-run", "vpc-peering", "tray-component", "site-routing-profile-definition"} {
 		delete(c.items, rt)

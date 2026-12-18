@@ -708,6 +708,20 @@ impl Forge for Api {
         crate::handlers::ib_fabric::find_ids(self, request)
     }
 
+    async fn find_ib_fabrics_by_ids(
+        &self,
+        request: Request<rpc::IbFabricsByIdsRequest>,
+    ) -> Result<Response<rpc::IbFabricList>, Status> {
+        crate::handlers::ib_fabric::find_by_ids(self, request).await
+    }
+
+    async fn update_ib_fabric(
+        &self,
+        request: Request<rpc::IbFabricUpdateRequest>,
+    ) -> Result<Response<rpc::IbFabric>, Status> {
+        crate::handlers::ib_fabric::update(self, request).await
+    }
+
     async fn find_network_segment_ids(
         &self,
         request: Request<rpc::NetworkSegmentSearchFilter>,

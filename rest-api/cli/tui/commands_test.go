@@ -526,7 +526,7 @@ func TestInvalidateFiltered_MatchesScopeFilteredFetchers(t *testing.T) {
 		"ssh-key-group", "network-security-group",
 		"vpc-prefix", "rack", "expected-machine",
 		"expected-rack", "expected-rack-group", "expected-switch", "expected-power-shelf", "tray", "sku", "domain",
-		"dpu-extension-service", "infiniband-partition", "nvlink-logical-partition",
+		"dpu-extension-service", "infiniband-partition", "infiniband-fabric", "nvlink-logical-partition",
 	}
 
 	c := NewCache()

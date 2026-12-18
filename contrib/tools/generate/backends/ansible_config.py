@@ -258,6 +258,7 @@ TAG_TO_MODULE = {
     'SSH Key': 'ssh_key',
     'IP Block': 'ip_block',
     'DPU Extension Service': 'dpu_extension_service',
+    'InfiniBand Fabric': 'infiniband_fabric',
     'InfiniBand Partition': 'infiniband_partition',
     'NVLink Logical Partition': 'nvlink_logical_partition',
     'Instance Type': 'instance_type',
