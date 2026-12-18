@@ -173,6 +173,9 @@ pub struct MachineConfig {
     /// to config.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_fake_dpu: bool,
+    /// Collects live BF4 host PF facts before registration when the site explicitly opts in.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bf4_host_pf_alignment_enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1276,5 +1279,21 @@ interface-id = \"91609f10-c91d-470d-a260-6293ea0c1200\"
         let expected_output =
             fs::read_to_string(format!("{TEST_DATA_DIR}/min_agent_config/output.toml")).unwrap();
         assert_eq!(observed_output, expected_output);
+    }
+
+    /// Reads the agent's pre-registration opt-in from chart-compatible TOML and keeps omitted
+    /// configuration disabled so legacy agent starts do not depend on live PF sysfs.
+    #[test]
+    fn bf4_host_pf_agent_configuration_is_explicit() {
+        carbide_test_support::value_scenarios!(
+            run = |text: &str| toml::from_str::<super::AgentConfig>(text)
+                .expect("agent configuration").machine.bf4_host_pf_alignment_enabled;
+            "pre-registration configuration" {
+                // Existing configuration files omit this new setting.
+                "" => false,
+                // DPF supplies the same machine key before starting the enabled agent.
+                "[machine]\nbf4-host-pf-alignment-enabled = true\n" => true,
+            }
+        );
     }
 }

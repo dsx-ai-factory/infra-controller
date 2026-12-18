@@ -1179,6 +1179,7 @@ fn build_dpf_interfaces_and_services(
         &carbide_config.node_auth,
         carbide_config.ewethers_config.as_ref(),
         carbide_config.dpf.multi_cluster_support,
+        carbide_config.bf4_host_pf_alignment_enabled,
     );
     (interfaces, mandatory_services)
 }
@@ -1202,6 +1203,22 @@ fn build_dpf_init_config(
     service_vpc_slots: ServiceVpcSlots,
     intercept_bridging: Option<&DpfInterceptBridging>,
 ) -> eyre::Result<carbide_dpf::InitDpfResourcesConfig> {
+    // The boot PF lookup and explicit BF4 forwarding topology must name the same hardware PF.
+    if carbide_config.bf4_host_pf_alignment_enabled
+        && matches!(
+            deployment_type,
+            DpuDeploymentType::Bf4Generic | DpuDeploymentType::Bf4Astra
+        )
+        && intercept_bridging.is_some_and(|topology| {
+            !topology.uses_host_pf(carbide_config.dpu_host_pf_pci_controller_id, 0)
+        })
+    {
+        eyre::bail!(
+            "BF4 intercept topology must select controller {} and PF 0",
+            carbide_config.dpu_host_pf_pci_controller_id,
+        );
+    }
+
     let (interfaces, services) = build_dpf_interfaces_and_services(
         carbide_config,
         deployment,
@@ -1233,7 +1250,20 @@ fn build_dpf_init_config(
         .enable_delay_host_init(deployment.enable_delay_host_init)
         .enable_pci_switch_emulation(carbide_config.dpf.enable_pci_switch_emulation)
         .partial_multiplane_disabled(!carbide_config.is_partial_multiplane_enabled())
-        .deployment_type(deployment_type);
+        .deployment_type(deployment_type)
+        .dpu_host_pf_pci_controller_id(match deployment_type {
+            DpuDeploymentType::Bf4Generic | DpuDeploymentType::Bf4Astra => {
+                if carbide_config.bf4_host_pf_alignment_enabled {
+                    carbide_config.dpu_host_pf_pci_controller_id
+                } else {
+                    carbide_dpf::DEFAULT_DPU_HOST_PF_PCI_CONTROLLER_ID
+                }
+            }
+            // BF2/BF3 forwarding keeps its established controller policy.
+            DpuDeploymentType::Bf3 | DpuDeploymentType::Bf3Gb200 => {
+                carbide_dpf::DEFAULT_DPU_HOST_PF_PCI_CONTROLLER_ID
+            }
+        });
     if let Some(bluefield_software) = bluefield_software {
         builder = builder.bluefield_software(bluefield_software);
     }
@@ -1269,6 +1299,7 @@ async fn initialize_dpf_sdk(
     // Reject unsafe global ServiceInterfaces even when DPF is disabled so a dormant Astra
     // configuration cannot become unsafe merely by enabling DPF later.
     carbide_config.dpf.validate_service_interface_scoping()?;
+    carbide_config.validate_dpu_host_pf_controller()?;
     // Reject incompatible service-VPC topology even when DPF is disabled.
     carbide_config.validate_service_vpc_slots()?;
 
@@ -2927,6 +2958,7 @@ async fn initialize_and_start_controllers<'a>(
         // only way the value gets in, sparing a constructor parameter
         // through `SiteExplorer::new` and every test fixture.
         config.retained_boot_interface_window = carbide_config.retained_boot_interface_window;
+        config.bf4_host_pf_alignment_enabled = carbide_config.bf4_host_pf_alignment_enabled;
         config.admin_fnn_enabled = carbide_config
             .fnn
             .as_ref()
@@ -4040,13 +4072,20 @@ mod tests {
         );
     }
 
-    /// Verifies startup forwards the operator ceiling rather than accepting the SDK default.
-    /// The complete pool fits managed demand in the ceiling cases, so only the declared ceiling distinguishes them.
-    /// Endpoint overcommit also verifies startup forwards service-interface reservations.
+    /// Verifies startup forwards the operator ceiling rather than accepting the SDK default. The
+    /// complete pool fits managed demand in the ceiling cases, so only the declared ceiling
+    /// distinguishes them. Endpoint overcommit also verifies startup forwards service-interface
+    /// reservations. BF3 must still build with a BF4 controller override, which SDK validation
+    /// rejects if forwarded to BF3.
     #[test]
     fn dpf_init_config_preserves_the_deployment_sf_ceiling() {
         // The ceiling cases use one slot and one endpoint (30 SFs); the 31-SF pool isolates ceiling forwarding.
         let mut config = minimal_carbide_config();
+        config.bf4_host_pf_alignment_enabled = true;
+        // Use a scoped BF4 controller override to detect any leakage into BF3's validated
+        // configuration.
+        config.dpf.deployment_scoped_service_interfaces = true;
+        config.dpu_host_pf_pci_controller_id = 7;
         config.dpu_config.service_vpc_slot_count = 1;
         config.dpf.pf_total_sf_reserved = 31;
         let slots = carbide_dpf::ServiceVpcSlots::new(1).expect("bounded test slot count");
@@ -5246,6 +5285,135 @@ ranges = [{ start = "1000", end = "1002", auto_assign = false }]"#,
         assert!(
             err.to_string().contains("required"),
             "the error should name the missing address, got: {err}"
+        );
+    }
+
+    /// Verifies Core admits controller overrides only with disabled or scoped DPF when PF alignment
+    /// is enabled, keeping boot PF lookup consistent with legacy unscoped forwarding. Startup
+    /// rejects an enabled unscoped override without polling the DPF resource initialization future.
+    /// Disabled alignment retains legacy override admission.
+    #[tokio::test]
+    async fn dpu_host_pf_controller_admission_requires_scoped_dpf_overrides() {
+        use carbide_test_support::Outcome::{Fails, Yields};
+        use carbide_test_support::scenarios;
+
+        scenarios!(
+            run = |(alignment_enabled, dpf_enabled, scoped, controller)| {
+                // Keep unrelated API defaults fixed while varying the controller-admission inputs.
+                let mut config = minimal_carbide_config();
+                config.bf4_host_pf_alignment_enabled = alignment_enabled;
+                config.dpf.enabled = dpf_enabled;
+                config.dpf.deployment_scoped_service_interfaces = scoped;
+                config.dpu_host_pf_pci_controller_id = controller;
+
+                // Exercise the admission check shared by configuration loading and DPF startup.
+                config.validate_dpu_host_pf_controller().map_err(drop)
+            };
+            "supported controller policies" {
+                // Disabled alignment leaves the unused override outside the new admission policy.
+                (false, true, false, 7) => Yields(()),
+                // Disabled DPF publishes no forwarding resources that could conflict with an
+                // override.
+                (true, false, false, 7) => Yields(()),
+                // Existing unscoped resources remain supported with their established controller.
+                (true, true, false, 1) => Yields(()),
+                // Deployment scoping permits BF4 forwarding to use the configured controller.
+                (true, true, true, 7) => Yields(()),
+            }
+            "unsupported controller policy" {
+                // Enabled unscoped forwarding cannot represent a controller override safely.
+                (true, true, false, 7) => Fails,
+            }
+        );
+
+        // Set an enabled unscoped override while keeping unrelated startup inputs at their
+        // defaults.
+        let mut config = minimal_carbide_config();
+        config.bf4_host_pf_alignment_enabled = true;
+        config.dpf.enabled = true;
+        config.dpf.deployment_scoped_service_interfaces = false;
+        config.dpu_host_pf_pci_controller_id = 7;
+
+        // Expose premature resource initialization through a distinct sentinel error.
+        let resources_polled = std::cell::Cell::new(false);
+        let resource_initialization = async {
+            resources_polled.set(true);
+            Err::<Arc<dyn DpfOperations>, eyre::Report>(eyre::eyre!(
+                "DPF resource construction sentinel"
+            ))
+        };
+
+        // Exercise the startup coordinator that validates configuration before resource
+        // initialization.
+        let error = initialize_dpf_sdk(&config, "test-platform-version", resource_initialization)
+            .await
+            .expect_err("an unscoped controller override must stop DPF initialization");
+
+        // Require the controller diagnostic so failure in the resource future cannot pass this
+        // check.
+        let message = error.to_string();
+        assert!(
+            message.contains("dpu_host_pf_pci_controller_id overrides require dpf.deployment_scoped_service_interfaces=true"),
+            "{message}"
+        );
+        // Reject even a discarded initialization result because polling can already perform
+        // Kubernetes I/O.
+        assert!(!resources_polled.get());
+    }
+
+    /// Verifies Core startup rejects BF4 topology that disagrees with the configured host PF when
+    /// alignment is enabled. Matching controller/PF inputs must still reach the ordinary SDK
+    /// validation path. Disabled alignment retains valid explicit controller/PF topologies.
+    #[test]
+    fn bf4_intercept_topology_requires_the_configured_controller_and_pf_zero() {
+        use carbide_test_support::value_scenarios;
+
+        value_scenarios!(
+            run = |(alignment_enabled, controller, pf)| {
+                // Keep Astra's required scoping and software source fixed while varying alignment
+                // and hardware identity.
+                let mut config = crate::test_support::default_config::with_dpf_intercept_topology(&[]);
+                config.bf4_host_pf_alignment_enabled = alignment_enabled;
+                config.dpf.deployment_scoped_service_interfaces = true;
+                config.dpu_host_pf_pci_controller_id = 7;
+                for interface in config.vmaas_config.as_mut().expect("VMaaS config")
+                    .bridging.as_mut().expect("bridging").host_representor_intercept_bridging.values_mut()
+                {
+                    let identity = interface.dpf_interface.as_mut().expect("typed DPF identity");
+                    identity.controller_id = controller;
+                    identity.pf_id = pf;
+                }
+                let topology = normalize_dpf_intercept_bridging(
+                    config.vmaas_config.as_ref(), config.dpu_config.num_of_vfs,
+                ).expect("valid shared topology").expect("configured topology");
+                let deployment = crate::cfg::file::DpfDeploymentConfig {
+                    bfb_url: None, ..Default::default()
+                };
+                // Build the real startup configuration to prove the check runs before resource
+                // publication.
+                build_dpf_init_config(
+                    &config, &deployment, DpuDeploymentType::Bf4Astra,
+                    Some(carbide_dpf::BlueFieldSoftwareParams {
+                        os_iso: "http://example.com/astra.iso".to_string(),
+                        pldm_fw_bundle: Some(BTreeMap::from([(
+                            "psid".to_string(), "http://example.com/astra.pldm".to_string(),
+                        )])),
+                    }),
+                    ServiceVpcSlots::default(), Some(&topology),
+                ).is_ok()
+            };
+            "supported host PF policies" {
+                // An explicit nondefault controller remains usable when both configurations agree.
+                (true, 7, 0) => true,
+                // Disabled alignment leaves a nonzero PF on another controller valid in the SDK.
+                (false, 1, 1) => true,
+            }
+            "conflicting host PF" {
+                // A different controller would send forwarding to another hardware function.
+                (true, 1, 0) => false,
+                // A matching controller does not make a nonzero PF the configured boot PF.
+                (true, 7, 1) => false,
+            }
         );
     }
 }

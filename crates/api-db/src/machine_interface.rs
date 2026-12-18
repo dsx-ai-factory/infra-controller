@@ -22,7 +22,7 @@ use carbide_network::ip::{IdentifyAddressFamily, IpAddressFamily};
 use carbide_utils::redfish::BmcAccessInfo;
 use carbide_uuid::domain::DomainId;
 use carbide_uuid::machine::{
-    AsMachineId, DpuMachineId, MachineId, MachineIdSubtypeTrait, MachineInterfaceId,
+    AsMachineId, DpuMachineId, HostMachineId, MachineId, MachineIdSubtypeTrait, MachineInterfaceId,
 };
 use carbide_uuid::network::NetworkSegmentId;
 use carbide_uuid::power_shelf::PowerShelfId;
@@ -37,6 +37,7 @@ use model::allocation_type::AllocationType;
 use model::expected_machine::{ExpectedInterface, ExpectedInterfaceIpAllocation};
 use model::hardware_info::HardwareInfo;
 use model::machine::MachineInterfaceSnapshot;
+use model::machine_boot_interface::{InterfaceSelectionSource, MachineBootInterface};
 use model::machine_interface::InterfaceType;
 use model::machine_interface_address::{InterfaceAssociationType, MachineInterfaceAssociation};
 use model::network_prefix::NetworkPrefix;
@@ -50,6 +51,11 @@ use crate::host_naming::{self, NamingContext};
 use crate::ip_allocator::UsedIpResolver;
 use crate::machine_interface_address::{AddressAlreadyInUseError, MachineInterfaceAddressWithType};
 use crate::{DatabaseError, DatabaseResult, Transaction, network_segment as db_network_segment};
+
+mod host_pfs;
+pub use host_pfs::{
+    HostPfInterfacePlan, RegisteredHostPf, lock_host_pf_initialization, repair_host_pf_interfaces,
+};
 
 const SQL_VIOLATION_DUPLICATE_MAC: &str = "machine_interfaces_segment_id_mac_address_key";
 const SQL_VIOLATION_ONE_PRIMARY_INTERFACE: &str = "one_primary_interface_per_machine";
@@ -271,13 +277,55 @@ pub(crate) async fn record_allocation_removal(
         .map_err(|error| DatabaseError::query(query, error))
 }
 
+/// Records networking-primary provenance without changing boot intent, preserving decision time for
+/// an unchanged primary and source.
+///
+/// Callers must serialize primary-interface changes and write their final primary flags in the same
+/// transaction. Set `primary_changed` when the selected NIC or DPU changes. Callers replacing the
+/// PF row for the same selected DPU must transfer its original source and time themselves.
+///
+/// # Arguments
+///
+/// * `txn` - Transaction that serializes the final primary flags and their selection attribution.
+/// * `machine_id` - Machine whose owned non-BMC primary receives the networking selection metadata.
+/// * `source` - Mechanism selecting the networking primary, independently of desired boot intent.
+/// * `primary_changed` - Whether a different NIC or DPU requires a new decision time even with the
+///   same source.
+pub async fn set_primary_interface_selection(
+    txn: &mut PgConnection,
+    machine_id: &impl MachineIdSubtypeTrait,
+    source: InterfaceSelectionSource,
+    primary_changed: bool,
+) -> DatabaseResult<bool> {
+    // Attribute only the final owned primary after its flag and association have been settled.
+    let query = "UPDATE machine_interfaces SET primary_selection_source = $2,
+                     primary_selection_updated_at = clock_timestamp()
+                 WHERE machine_id = $1 AND primary_interface AND interface_type != 'Bmc'
+                   AND ($3 OR primary_selection_source IS DISTINCT FROM $2)";
+    Ok(sqlx::query(query)
+        .bind(machine_id.as_machine_id())
+        .bind(source)
+        .bind(primary_changed)
+        .execute(txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?
+        .rows_affected()
+        != 0)
+}
+
 /// Sets current machine interface primary attribute to provided value.
 pub async fn set_primary_interface(
     interface_id: &MachineInterfaceId,
     primary: bool,
     txn: &mut PgConnection,
 ) -> Result<MachineInterfaceId, DatabaseError> {
-    let query = "UPDATE machine_interfaces SET primary_interface=$1 WHERE id=$2::uuid RETURNING id";
+    // Clear attribution on flag transitions so later promotions cannot revive the previous
+    // selection authority.
+    let query = "UPDATE machine_interfaces
+                 SET primary_selection_source = CASE WHEN $1 AND primary_interface THEN primary_selection_source END,
+                     primary_selection_updated_at = CASE WHEN $1 AND primary_interface THEN primary_selection_updated_at END,
+                     primary_interface=$1 WHERE id=$2::uuid
+                 RETURNING id";
     sqlx::query_as(query)
         .bind(primary)
         .bind(*interface_id)
@@ -286,7 +334,7 @@ pub async fn set_primary_interface(
         .map_err(|e| DatabaseError::query(query, e))
 }
 
-/// Updates a group of primary flags.
+/// Updates a group of primary flags and clears selection metadata for changed rows.
 pub async fn set_primary_interfaces(
     interface_ids: &[MachineInterfaceId],
     primary: bool,
@@ -295,7 +343,8 @@ pub async fn set_primary_interfaces(
     if interface_ids.is_empty() {
         return Ok(());
     }
-    let query = "UPDATE machine_interfaces SET primary_interface=$1 \
+    let query = "UPDATE machine_interfaces SET primary_interface=$1, \
+                 primary_selection_source=NULL, primary_selection_updated_at=NULL \
                  WHERE id=ANY($2) AND primary_interface IS DISTINCT FROM $1";
     sqlx::query(query)
         .bind(primary)
@@ -306,7 +355,8 @@ pub async fn set_primary_interfaces(
         .map_err(|error| DatabaseError::query(query, error))
 }
 
-/// Associates a group of interfaces after their primary flags have been settled.
+/// Associates a group of interfaces after their primary flags have been settled, clearing selection
+/// decisions when ownership changes.
 pub async fn associate_interfaces_with_machine(
     interface_ids: &[MachineInterfaceId],
     machine_id: &MachineId,
@@ -315,7 +365,10 @@ pub async fn associate_interfaces_with_machine(
     if interface_ids.is_empty() {
         return Ok(());
     }
-    let query = "UPDATE machine_interfaces SET machine_id=$1, association_type='Machine'::association_type WHERE id=ANY($2)";
+    let query = "UPDATE machine_interfaces
+                 SET primary_selection_source = CASE WHEN machine_id = $1 THEN primary_selection_source END,
+                     primary_selection_updated_at = CASE WHEN machine_id = $1 THEN primary_selection_updated_at END,
+                     machine_id=$1, association_type='Machine'::association_type WHERE id=ANY($2)";
     sqlx::query(query)
         .bind(machine_id)
         .bind(interface_ids)
@@ -340,7 +393,8 @@ pub async fn associate_interfaces_with_machine(
     Ok(())
 }
 
-/// Clears `primary_interface` on every interface a machine currently owns.
+/// Clears `primary_interface` and its selection metadata on every primary interface a machine
+/// currently owns.
 ///
 /// Used when a new interface takes over as the machine's sole primary -- e.g. a
 /// declared integrated host NIC promoted ahead of the DPU admin link it replaces
@@ -350,7 +404,9 @@ pub async fn demote_primary_interfaces_for_machine(
     machine_id: &MachineId,
     txn: &mut PgConnection,
 ) -> Result<(), DatabaseError> {
-    let query = "UPDATE machine_interfaces SET primary_interface=false WHERE machine_id=$1 AND primary_interface=true";
+    let query = "UPDATE machine_interfaces SET primary_interface=false,
+                     primary_selection_source=NULL, primary_selection_updated_at=NULL
+                 WHERE machine_id=$1 AND primary_interface=true";
     sqlx::query(query)
         .bind(machine_id)
         .execute(txn)
@@ -414,6 +470,149 @@ pub async fn set_boot_interface_id(
         .map_err(|e| DatabaseError::query(query, e))
 }
 
+/// Refreshes reported NIC IDs under the current BMC association so callers can publish matching
+/// desired boot intent in the same transaction.
+///
+/// Anonymous reports update only unattached data interfaces. Predictions require
+/// the BMC's current host owner. Nonwaiting row locks keep one busy host from
+/// delaying other reports. Callers must roll back errors and retain this
+/// transaction through any desired boot-interface update and machine-group lock.
+/// Callers must use READ COMMITTED isolation so the post-lock address read sees committed moves.
+/// Callers must supply the BMC interface ID selected by the underlay lookup, its
+/// report address, and one complete, canonical pair per reported MAC. A missing
+/// or ineligible BMC interface or a report address no longer assigned to it
+/// returns `FailedPrecondition`; callers must retry from current evidence.
+///
+/// # Arguments
+///
+/// * `txn` - Transaction retaining BMC, interface and prediction locks through desired-intent
+///   publication.
+/// * `bmc_interface_id` - Interface selected by the Underlay lookup and rechecked for BMC
+///   eligibility.
+/// * `bmc_address` - Report address that must still belong to `bmc_interface_id` after it is
+///   locked.
+/// * `boot_interfaces` - Report MAC/Redfish-ID pairs, with one complete canonical pair per MAC.
+///   Empty still locks and validates the BMC interface and checks its address.
+pub async fn refresh_boot_interface_ids(
+    txn: &mut PgConnection,
+    bmc_interface_id: MachineInterfaceId,
+    bmc_address: IpAddr,
+    boot_interfaces: &[MachineBootInterface],
+) -> DatabaseResult<Option<HostMachineId>> {
+    // Re-read the BMC's association after creation and retain it while publishing its NIC IDs.
+    let query = r#"
+        SELECT machine_id
+        FROM machine_interfaces
+        WHERE id = $1
+          AND switch_id IS NULL
+          AND power_shelf_id IS NULL
+          AND attached_dpu_machine_id IS NULL
+          AND (interface_type = 'Bmc' OR (interface_type = 'Data' AND machine_id IS NULL))
+        FOR UPDATE NOWAIT
+    "#;
+    let machine_id: Option<Option<MachineId>> = sqlx::query_scalar(query)
+        .bind(bmc_interface_id)
+        .fetch_optional(&mut *txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    let machine_id = machine_id.ok_or_else(|| {
+        DatabaseError::FailedPrecondition(format!(
+            "BMC interface {bmc_interface_id} is missing or has changed; retry",
+        ))
+    })?;
+    // Read addresses after the interface lock so this statement sees committed moves
+    // and address writers cannot retire the report's source before publication commits.
+    let query = "SELECT EXISTS(SELECT 1 FROM machine_interface_addresses WHERE interface_id = $1 AND address = $2::inet)";
+    let source_is_current: bool = sqlx::query_scalar(query)
+        .bind(bmc_interface_id)
+        .bind(bmc_address)
+        .fetch_one(&mut *txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    if !source_is_current {
+        return Err(DatabaseError::FailedPrecondition(format!(
+            "BMC address {bmc_address} is no longer assigned to interface {bmc_interface_id}; retry",
+        )));
+    }
+    let machine_id = machine_id
+        .map(HostMachineId::try_from)
+        .transpose()
+        .map_err(|error| DatabaseError::FailedPrecondition(error.to_string()))?;
+    let mac_addresses = boot_interfaces
+        .iter()
+        .map(|interface| interface.mac_address)
+        .collect::<Vec<_>>();
+    let interface_ids = boot_interfaces
+        .iter()
+        .map(|interface| interface.interface_id.as_str())
+        .collect::<Vec<_>>();
+
+    // Lock reported interface rows without waiting, excluding every foreign association from
+    // anonymous capture.
+    let query = r#"
+        WITH reported AS (
+            SELECT * FROM UNNEST($1::macaddr[], $2::text[])
+                AS report(mac_address, interface_id)
+        ), locked AS MATERIALIZED (
+            SELECT mi.id, reported.interface_id
+            FROM machine_interfaces mi
+            JOIN reported ON reported.mac_address = mi.mac_address
+            WHERE (
+                mi.machine_id = $3
+                OR (
+                    mi.machine_id IS NULL
+                    AND mi.switch_id IS NULL
+                    AND mi.power_shelf_id IS NULL
+                    AND mi.attached_dpu_machine_id IS NULL
+                    AND mi.interface_type != 'Bmc'
+                )
+            )
+            ORDER BY mi.id
+            FOR UPDATE OF mi NOWAIT
+        )
+        UPDATE machine_interfaces mi
+        SET boot_interface_id = locked.interface_id
+        FROM locked
+        WHERE mi.id = locked.id
+          AND mi.boot_interface_id IS DISTINCT FROM locked.interface_id
+    "#;
+    sqlx::query(query)
+        .bind(&mac_addresses)
+        .bind(&interface_ids)
+        .bind(machine_id)
+        .execute(&mut *txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+
+    // Keep prediction refresh scoped to the verified host before acquiring its machine-group locks.
+    let query = r#"
+        WITH reported AS (
+            SELECT * FROM UNNEST($1::macaddr[], $2::text[])
+                AS report(mac_address, interface_id)
+        ), locked AS MATERIALIZED (
+            SELECT prediction.id, reported.interface_id
+            FROM predicted_machine_interfaces prediction
+            JOIN reported ON reported.mac_address = prediction.mac_address
+            WHERE prediction.machine_id = $3
+            ORDER BY prediction.id
+            FOR UPDATE OF prediction NOWAIT
+        )
+        UPDATE predicted_machine_interfaces prediction
+        SET boot_interface_id = locked.interface_id
+        FROM locked
+        WHERE prediction.id = locked.id
+          AND prediction.boot_interface_id IS DISTINCT FROM locked.interface_id
+    "#;
+    sqlx::query(query)
+        .bind(&mac_addresses)
+        .bind(&interface_ids)
+        .bind(machine_id)
+        .execute(txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    Ok(machine_id)
+}
+
 /// Set an interface's attached DPU within the caller's open transaction.
 /// Keep that transaction through the row lock, host-state check and update.
 /// Repeating the same association is allowed. Changing a host data interface's
@@ -468,7 +667,7 @@ pub async fn associate_interface_with_dpu_machine(
 /// interface, never the primary data interface).
 ///
 /// Mirrors [`associate_interface_with_machine`] but additionally forces
-/// `interface_type='Bmc'` and `primary_interface=false`.
+/// `interface_type='Bmc'` and `primary_interface=false`, and clears networking-selection metadata.
 pub async fn associate_bmc_interface(
     interface_id: &MachineInterfaceId,
     association: MachineInterfaceAssociation,
@@ -477,19 +676,22 @@ pub async fn associate_bmc_interface(
     let (query, statement) = match association {
         MachineInterfaceAssociation::Machine(id) => {
             let query = "UPDATE machine_interfaces SET machine_id=$1, association_type=$2::association_type, \
-             interface_type='Bmc'::interface_type, primary_interface=false \
+             interface_type='Bmc'::interface_type, primary_interface=false, \
+             primary_selection_source=NULL, primary_selection_updated_at=NULL \
              WHERE id=$3::uuid RETURNING id";
             (query, sqlx::query_as(query).bind(id).bind("Machine"))
         }
         MachineInterfaceAssociation::Switch(id) => {
             let query = "UPDATE machine_interfaces SET switch_id=$1, association_type=$2::association_type, \
-             interface_type='Bmc'::interface_type, primary_interface=false \
+             interface_type='Bmc'::interface_type, primary_interface=false, \
+             primary_selection_source=NULL, primary_selection_updated_at=NULL \
              WHERE id=$3::uuid RETURNING id";
             (query, sqlx::query_as(query).bind(id).bind("Switch"))
         }
         MachineInterfaceAssociation::PowerShelf(id) => {
             let query = "UPDATE machine_interfaces SET power_shelf_id=$1, association_type=$2::association_type, \
-             interface_type='Bmc'::interface_type, primary_interface=false \
+             interface_type='Bmc'::interface_type, primary_interface=false, \
+             primary_selection_source=NULL, primary_selection_updated_at=NULL \
              WHERE id=$3::uuid RETURNING id";
             (query, sqlx::query_as(query).bind(id).bind("PowerShelf"))
         }
@@ -510,12 +712,18 @@ pub async fn associate_bmc_interface(
         })
 }
 
+/// Sets the interface type and clears networking-selection metadata for BMC interfaces to prevent
+/// reuse of data-interface authority.
 pub async fn set_interface_type(
     interface_id: &MachineInterfaceId,
     interface_type: InterfaceType,
     txn: &mut PgConnection,
 ) -> DatabaseResult<MachineInterfaceId> {
-    let query = "UPDATE machine_interfaces SET interface_type=$1 WHERE id=$2::uuid RETURNING id";
+    let query = "UPDATE machine_interfaces
+                 SET primary_selection_source = CASE WHEN $1 != 'Bmc' THEN primary_selection_source END,
+                     primary_selection_updated_at = CASE WHEN $1 != 'Bmc' THEN primary_selection_updated_at END,
+                     interface_type=$1 WHERE id=$2::uuid
+                 RETURNING id";
     sqlx::query_as(query)
         .bind(interface_type)
         .bind(*interface_id)
@@ -524,6 +732,8 @@ pub async fn set_interface_type(
         .map_err(|e| DatabaseError::query(query, e))
 }
 
+/// Associates an interface and preserves its primary decision only for unchanged ownership,
+/// preventing authority from following a reassigned row.
 pub async fn associate_interface_with_machine(
     interface_id: &MachineInterfaceId,
     association: MachineInterfaceAssociation,
@@ -531,15 +741,24 @@ pub async fn associate_interface_with_machine(
 ) -> DatabaseResult<MachineInterfaceId> {
     let (query, statement) = match association {
         MachineInterfaceAssociation::Machine(id) => {
-            let query = "UPDATE machine_interfaces SET machine_id=$1, association_type=$2::association_type where id=$3::uuid RETURNING id";
+            let query = "UPDATE machine_interfaces
+             SET primary_selection_source = CASE WHEN machine_id = $1 THEN primary_selection_source END,
+                 primary_selection_updated_at = CASE WHEN machine_id = $1 THEN primary_selection_updated_at END,
+                 machine_id=$1, association_type=$2::association_type WHERE id=$3::uuid RETURNING id";
             (query, sqlx::query_as(query).bind(id).bind("Machine"))
         }
         MachineInterfaceAssociation::Switch(id) => {
-            let query = "UPDATE machine_interfaces SET switch_id=$1, association_type=$2::association_type where id=$3::uuid RETURNING id";
+            let query = "UPDATE machine_interfaces
+             SET primary_selection_source = CASE WHEN switch_id = $1 THEN primary_selection_source END,
+                 primary_selection_updated_at = CASE WHEN switch_id = $1 THEN primary_selection_updated_at END,
+                 switch_id=$1, association_type=$2::association_type WHERE id=$3::uuid RETURNING id";
             (query, sqlx::query_as(query).bind(id).bind("Switch"))
         }
         MachineInterfaceAssociation::PowerShelf(id) => {
-            let query = "UPDATE machine_interfaces SET power_shelf_id=$1, association_type=$2::association_type where id=$3::uuid RETURNING id";
+            let query = "UPDATE machine_interfaces
+             SET primary_selection_source = CASE WHEN power_shelf_id = $1 THEN primary_selection_source END,
+                 primary_selection_updated_at = CASE WHEN power_shelf_id = $1 THEN primary_selection_updated_at END,
+                 power_shelf_id=$1, association_type=$2::association_type WHERE id=$3::uuid RETURNING id";
             (query, sqlx::query_as(query).bind(id).bind("PowerShelf"))
         }
     };
@@ -1288,7 +1507,9 @@ pub async fn update_unassociated_expected_interface_settings(
     let query = r#"
 UPDATE machine_interfaces
 SET interface_type = COALESCE($1::interface_type, interface_type),
-    primary_interface = COALESCE($2::boolean, primary_interface)
+    primary_interface = COALESCE($2::boolean, primary_interface),
+    primary_selection_source = NULL,
+    primary_selection_updated_at = NULL
 WHERE id = $3::uuid
   AND association_type = 'None'::association_type
   AND machine_id IS NULL
@@ -2051,6 +2272,15 @@ async fn reconcile_existing_preallocation(
             && iface.primary_interface != primary_interface
         {
             set_primary_interface(&iface.id, primary_interface, txn).await?;
+            if let Some(machine_id) = iface.machine_id.filter(|id| id.machine_type().is_host()) {
+                set_primary_interface_selection(
+                    txn,
+                    &machine_id,
+                    model::machine_boot_interface::InterfaceSelectionSource::LegacyUnknown,
+                    true,
+                )
+                .await?;
+            }
         }
     }
     Ok(true)
@@ -3188,12 +3418,16 @@ pub async fn get_machine_interface_primary(
 /// The caller must acquire `locked_segment_ids` exclusively, including every
 /// admin segment, before updating interface rows. Reject a relay segment that
 /// appeared after that lookup so later DHCP allocation cannot lock it out of order.
+/// When `bf4_host_pf_alignment_enabled` is true, preserve the matching owned interface's current
+/// primary flag and networking selection metadata after prediction consumption so delayed DHCP
+/// cannot undo a later choice.
 pub async fn move_predicted_machine_interface_to_machine(
     txn: &mut PgConnection,
     predicted_machine_interface: &PredictedMachineInterface,
     relay_ip: IpAddr,
     retained_window: Option<chrono::Duration>,
     locked_segment_ids: &[NetworkSegmentId],
+    bf4_host_pf_alignment_enabled: bool,
 ) -> Result<(), DatabaseError> {
     tracing::info!(
         machine_id=%predicted_machine_interface.machine_id,
@@ -3245,17 +3479,69 @@ pub async fn move_predicted_machine_interface_to_machine(
                 predicted_machine_interface.mac_address,
             ));
         }
-        // To even get here, the interface must have been attached to the
-        // machine through some path that didn't clean up the prediction --
-        // think a concurrent DHCP for the same MAC, or an attach flow that
-        // doesn't know predictions exist. There's nothing left to migrate,
-        // so just finish the bookkeeping below and remove the prediction.
+        // A concurrent DHCP request may already have consumed the prediction, or an attach flow
+        // may have associated the row without removing it. Ownership already matches. Finish the
+        // primary-flag and boot-ID reconciliation below, preserving an owned primary when
+        // `bf4_host_pf_alignment_enabled` is true.
         tracing::warn!(
             %machine_id,
             "Bug: trying to move predicted_machine_interface to machine_interface, but it's already a part of this machine? Will proceed anyway."
         );
     }
 
+    // Read current prediction facts under the caller's segment locks so cached DHCP cannot replay a
+    // superseded primary flag.
+    // Disabled sites retain cached-prediction behavior without another database read.
+    let current_prediction = if bf4_host_pf_alignment_enabled {
+        crate::predicted_machine_interface::find_by_mac_address(
+            &mut *txn,
+            predicted_machine_interface.mac_address,
+        )
+        .await?
+    } else {
+        None
+    };
+    // Refuse a replacement prediction so an older request cannot consume a different interface
+    // decision.
+    if current_prediction.as_ref().is_some_and(|prediction| {
+        prediction.id != predicted_machine_interface.id
+            || prediction.machine_id != predicted_machine_interface.machine_id
+            || prediction.expected_network_segment_type
+                != predicted_machine_interface.expected_network_segment_type
+    }) {
+        return Err(DatabaseError::FailedPrecondition(format!(
+            "prediction for MAC {} changed before interface promotion; retry",
+            predicted_machine_interface.mac_address,
+        )));
+    }
+
+    // When `bf4_host_pf_alignment_enabled` is true, preserve an owned primary against a delayed
+    // secondary prediction, and either owned flag once the prediction was consumed.
+    let preserved_primary = existing_row
+        .as_ref()
+        .filter(|row| {
+            bf4_host_pf_alignment_enabled
+                && row.machine_id == Some(predicted_machine_interface.machine_id)
+                && (row.primary_interface || current_prediction.is_none())
+        })
+        .map(|row| row.primary_interface);
+    // BF4 HostInband boot intent must never select a new networking primary.
+    let primary_interface = if let Some(primary) = preserved_primary {
+        primary
+    } else if bf4_host_pf_alignment_enabled
+        && predicted_machine_interface.expected_network_segment_type
+            == NetworkSegmentType::HostInband
+        && let Ok(host_id) = HostMachineId::try_from(predicted_machine_interface.machine_id)
+        && crate::machine::host_has_bf4_dpu(txn, &host_id).await?
+    {
+        false
+    } else {
+        current_prediction
+            .as_ref()
+            .unwrap_or(predicted_machine_interface)
+            .primary_interface
+    };
+    let primary_unchanged = !primary_interface || preserved_primary == Some(true);
     let (machine_interface_id, current_boot_interface_id, current_primary, row_created_here) =
         match existing_row {
             // This host has already DHCP'd once and created a machine_interface;
@@ -3274,7 +3560,7 @@ pub async fn move_predicted_machine_interface_to_machine(
                     txn,
                     &network_segment,
                     &predicted_machine_interface.mac_address,
-                    predicted_machine_interface.primary_interface,
+                    primary_interface,
                     InterfaceType::Data,
                     retained_window,
                 )
@@ -3288,25 +3574,24 @@ pub async fn move_predicted_machine_interface_to_machine(
             }
         };
 
-    // Land the declared boot interface as we promote: the prediction holds the
-    // host's declared `ExpectedInterface.primary`, so a promoted interface is primary
-    // exactly when it was declared. (An anonymous row found here keeps whatever
-    // flag DHCP set, so reconcile it to the declaration.) Done before association
-    // so a row reaches its machine already carrying the right flag.
-    if current_primary != predicted_machine_interface.primary_interface {
-        set_primary_interface(
-            &machine_interface_id,
-            predicted_machine_interface.primary_interface,
-            &mut *txn,
-        )
-        .await?;
-    }
-
     // A primary prediction takes over as the host's sole primary: demote any
-    // current primary (e.g. the DPU admin link on a managed-DPU host that boots from
+    // current primary (e.g. the DPU admin link on a legacy managed-DPU host that boots from
     // a declared integrated NIC) before this row joins the machine, so the two
     // never collide on `one_primary_interface_per_machine`.
-    if predicted_machine_interface.primary_interface {
+    if bf4_host_pf_alignment_enabled && primary_interface && !primary_unchanged {
+        demote_primary_interfaces_for_machine(&predicted_machine_interface.machine_id, txn).await?;
+    }
+
+    // Land the networking flag before association: predictions ordinarily carry
+    // `ExpectedInterface.primary`, while BF4 HostInband boot NICs keep DPU networking selected.
+    // (An anonymous row found here keeps whatever
+    // flag DHCP set, so reconcile it to the declaration.) Done before association
+    // so a row reaches its machine already carrying the right flag.
+    if current_primary != primary_interface {
+        set_primary_interface(&machine_interface_id, primary_interface, &mut *txn).await?;
+    }
+    // Preserve the disabled path's promotion order so existing primary conflicts still roll back.
+    if !bf4_host_pf_alignment_enabled && primary_interface {
         demote_primary_interfaces_for_machine(&predicted_machine_interface.machine_id, txn).await?;
     }
 
@@ -3318,6 +3603,23 @@ pub async fn move_predicted_machine_interface_to_machine(
         txn,
     )
     .await?;
+
+    // Predictions do not retain their selection mechanism, so a different promoted NIC cannot
+    // inherit the previous primary's authority.
+    if !primary_unchanged
+        && predicted_machine_interface
+            .machine_id
+            .machine_type()
+            .is_host()
+    {
+        set_primary_interface_selection(
+            txn,
+            &predicted_machine_interface.machine_id,
+            model::machine_boot_interface::InterfaceSelectionSource::LegacyUnknown,
+            true,
+        )
+        .await?;
+    }
 
     if predicted_machine_interface
         .machine_id
@@ -3374,7 +3676,8 @@ pub async fn move_predicted_machine_interface_to_machine(
     Ok(())
 }
 
-/// Finds or creates the host admin interface from the DPU's topology MAC.
+/// Reuses a BF4 host link when requested or finds or creates an Admin interface from the DPU's
+/// factory MAC. Callers must request reuse for previously protected PF associations.
 ///
 /// IPv6-only segments are eligible only when admin FNN is enabled. Segments with an IPv4
 /// prefix must have an IPv4 gateway. Existing candidate ownership and static addresses are
@@ -3393,6 +3696,7 @@ pub async fn create_host_machine_dpu_interface_proactively(
     dpu_id: &MachineId,
     admin_fnn_enabled: bool,
     retained_window: Option<chrono::Duration>,
+    preserve_host_pf_link: bool,
 ) -> Result<MachineInterfaceSnapshot, DatabaseError> {
     let mut admin_networks = crate::network_segment::admin(&mut *txn).await?;
     // IPv6 FNN admin prefixes omit a gateway because the DPU provides the SVI and router
@@ -3411,6 +3715,42 @@ pub async fn create_host_machine_dpu_interface_proactively(
     });
     if admin_networks.is_empty() {
         return Err(DatabaseError::AdminNetworkNotConfigured);
+    }
+
+    if preserve_host_pf_link {
+        // Reuse a BF4's existing host link so later registrations cannot reattach its retired factory
+        // MAC.
+        let topologies =
+            crate::machine_topology::find_latest_by_machine_ids(&mut *txn, &[*dpu_id]).await?;
+        let is_bf4 = hardware_info.is_some_and(HardwareInfo::is_bf4_dpu)
+            || topologies.get(dpu_id).is_some_and(|topology| {
+                topology.topology.discovery_data.info.is_bf4_dpu()
+                    || topology
+                        .dpu_host_pf_inventory
+                        .as_ref()
+                        .is_some_and(|inventory| inventory.is_bf4)
+            });
+        if is_bf4 {
+            let query = "SELECT id FROM machine_interfaces WHERE attached_dpu_machine_id = $1
+                         AND machine_id IS NOT NULL AND machine_id != $1
+                         AND interface_type != 'Bmc' ORDER BY id";
+            let links: Vec<MachineInterfaceId> = sqlx::query_scalar(query)
+                .bind(dpu_id)
+                .fetch_all(&mut *txn)
+                .await
+                .map_err(|error| DatabaseError::query(query, error))?;
+            if links.len() > 1 {
+                return Err(DatabaseError::FailedPrecondition(format!(
+                    "DPU {dpu_id} has multiple host links; reconcile ownership"
+                )));
+            }
+            if let Some(id) = links.first() {
+                let mut interface = find_one(&mut *txn, *id).await?;
+                reconcile_interface_segment_candidates(txn, &mut interface, &admin_networks)
+                    .await?;
+                return Ok(interface);
+            }
+        }
     }
 
     // Host mac is stored at DPU topology data.
@@ -3688,14 +4028,13 @@ async fn reconcile_admin_addresses_and_network_config(
 /// Attempts of the read-then-swap that republishes a host's network config.
 const NETWORK_CONFIG_BUMP_ATTEMPTS: usize = 3;
 
-/// Republishes the host's current network config under a new version. The
-/// version is read without a lock, so a concurrent writer can advance it
-/// between the read and the swap; the repaired rows stay locked in this
-/// transaction, so the read and swap are simply repeated instead of rolling
-/// the repair back. Losing every attempt is transient
-/// (`NetworkConfigVersionChanged`): the caller retries the reconcile or flags
-/// the host for exploration.
-async fn bump_network_config_version(
+/// Republishes the host's current network config under a new version. The version is read without a
+/// lock, so a concurrent writer can advance it between the read and the swap; the repaired rows
+/// stay locked in this transaction, so the read and swap are simply repeated instead of rolling the
+/// repair back. Losing every attempt is transient (`NetworkConfigVersionChanged`): the caller
+/// retries the reconcile or flags the host for exploration. Callers republishing address changes
+/// must retain the relevant interface and address locks until commit.
+pub async fn bump_network_config_version(
     txn: &mut PgConnection,
     host_machine_id: &MachineId,
 ) -> DatabaseResult<()> {

@@ -1,7 +1,7 @@
 {{- $supplementalCmName := default "" (get (default (dict) .Values.supplementalNetworkConfig) "name") -}}
 {{- $prometheusDisabled := eq (toString .Values.prometheusEnabled) "false" -}}
 {{- $fmdsNetworkingConfigured := ne .Values.fmds.networkingAddresses nil -}}
-{{- if or .Values.fmds.sign_proxy_url $supplementalCmName .Values.metricsPort $prometheusDisabled $fmdsNetworkingConfigured }}
+{{- if or .Values.fmds.sign_proxy_url $supplementalCmName .Values.metricsPort $prometheusDisabled $fmdsNetworkingConfigured .Values.bf4HostPfAlignmentEnabled }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -10,6 +10,10 @@ metadata:
     {{- include "nico-dpu-agent.labels" . | nindent 4 }}
 data:
   config.toml: |
+    {{- if .Values.bf4HostPfAlignmentEnabled }}
+    [machine]
+    bf4-host-pf-alignment-enabled = true
+    {{- end }}
     {{- if $fmdsNetworkingConfigured }}
     [fmds-armos-networking.config]
     addresses = {{ .Values.fmds.networkingAddresses | toJson }}

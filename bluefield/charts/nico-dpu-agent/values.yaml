@@ -20,8 +20,13 @@ exposedPorts:
   ports: {}
 
 ### Cert directory on the host (also used as the container mountPath).
+### With bf4HostPfAlignmentEnabled=true and bootstrapCa.source=legacy_download, /host-sys and its
+### subdirectories are rejected after lexical path cleanup for all DPU generations.
 ### /host-cni-bin is reserved for the init container's host CNI directory mount.
 certsDir: /opt/forge
+
+### Collect live BF4 PF identities before registration; Core supplies the site opt-in.
+bf4HostPfAlignmentEnabled: false
 
 ### Host CNI executable directory; match the DPF OVS CNI installer configuration.
 ### The privileged init container atomically installs nico-service-vpc-ipam here.
