@@ -15,7 +15,6 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"gopkg.in/yaml.v3"
 
-	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/pagination"
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 	"github.com/NVIDIA/infra-controller/rest-api/openapi"
 	corev1 "github.com/NVIDIA/infra-controller/rest-api/proto/core/gen/v1"
@@ -161,47 +160,6 @@ func TestAPIAttesterSelection_OpenAPISchema(t *testing.T) {
 	assert.NoError(t, response.Validate(allowlist))
 	assert.Error(t, request.Validate(map[string]any{"mode": "Some"}))
 	assert.Error(t, response.Validate(map[string]any{"mode": "Allowlist"}))
-}
-
-func TestAPIAttestationProfileListRequest_ValidatePage(t *testing.T) {
-	one := 1
-	zero := 0
-	order := AttestationProfileOrderByHardwareClassAsc
-	created := "CREATED_ASC"
-	cases := []struct {
-		name     string
-		page     pagination.PageRequest
-		wantErr  string
-		wantNum  int
-		wantSize int
-	}{
-		{name: "omitted values use defaults", page: pagination.PageRequest{}, wantNum: 1, wantSize: 20},
-		{name: "explicit page", page: pagination.PageRequest{PageNumber: &one, PageSize: &one, OrderByStr: &order}, wantNum: 1, wantSize: 1},
-		{name: "zero page number", page: pagination.PageRequest{PageNumber: &zero}, wantErr: "pageNumber"},
-		{name: "zero page size", page: pagination.PageRequest{PageSize: &zero}, wantErr: "pageSize"},
-		{name: "unsupported order", page: pagination.PageRequest{OrderByStr: &created}, wantErr: "orderBy"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			req := APIAttestationProfileListRequest{Page: tc.page}
-			err := req.ValidatePage()
-			if tc.wantErr != "" {
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), tc.wantErr)
-				if tc.wantErr == "orderBy" {
-					var fields validation.Errors
-					require.ErrorAs(t, err, &fields)
-					require.Error(t, fields["orderBy"])
-				}
-				return
-			}
-			require.NoError(t, err)
-			require.NotNil(t, req.Page.PageNumber)
-			require.NotNil(t, req.Page.PageSize)
-			assert.Equal(t, tc.wantNum, *req.Page.PageNumber)
-			assert.Equal(t, tc.wantSize, *req.Page.PageSize)
-		})
-	}
 }
 
 func TestAPIAttestationProfileCreateRequest_ToProto(t *testing.T) {
@@ -422,7 +380,6 @@ const testAttestationJobID = "4f0c6f0e-7f1d-4a43-9a52-6a1f6f4c0b11"
 
 func TestAPIAttestationJobListRequest_ToProto(t *testing.T) {
 	status := func(s AttestationStatus) *AttestationStatus { return &s }
-	strPtr := func(s string) *string { return &s }
 	cases := []struct {
 		name         string
 		req          APIAttestationJobListRequest
@@ -436,8 +393,6 @@ func TestAPIAttestationJobListRequest_ToProto(t *testing.T) {
 		{name: "unknown status", req: APIAttestationJobListRequest{SiteID: testAttestationSiteID, Status: status("Cancelled")}, wantErr: "status"},
 		{name: "empty status", req: APIAttestationJobListRequest{SiteID: testAttestationSiteID, Status: status("")}, wantErr: "status"},
 		{name: "invalid site", req: APIAttestationJobListRequest{SiteID: "x"}, wantErr: "siteId"},
-		{name: "other order", req: APIAttestationJobListRequest{SiteID: testAttestationSiteID, OrderBy: strPtr("JOB_ID_DESC")}, wantErr: "orderBy"},
-		{name: "empty order", req: APIAttestationJobListRequest{SiteID: testAttestationSiteID, OrderBy: strPtr("")}, wantErr: "orderBy"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -448,7 +403,36 @@ func TestAPIAttestationJobListRequest_ToProto(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			assert.Equal(t, tc.wantSelector, tc.req.ToProto().GetSelector())
+			assert.Equal(t, tc.wantSelector, tc.req.ToProto(APIAttestationListPage{}).GetSelector())
+		})
+	}
+}
+
+func TestAPIAttestationListPage_Validate(t *testing.T) {
+	strPtr := func(s string) *string { return &s }
+	cases := []struct {
+		name    string
+		page    APIAttestationListPage
+		order   string
+		wantErr string
+	}{
+		{name: "omitted page", order: AttestationJobOrderByJobIDAsc},
+		{name: "job order", page: APIAttestationListPage{PageSize: cutil.GetPtr(uint32(10)), PageToken: "tok", OrderBy: strPtr(AttestationJobOrderByJobIDAsc)}, order: AttestationJobOrderByJobIDAsc},
+		{name: "other job order", page: APIAttestationListPage{OrderBy: strPtr("JOB_ID_DESC")}, order: AttestationJobOrderByJobIDAsc, wantErr: "orderBy"},
+		{name: "empty order", page: APIAttestationListPage{OrderBy: strPtr("")}, order: AttestationJobOrderByJobIDAsc, wantErr: "orderBy"},
+		{name: "zero page size", page: APIAttestationListPage{PageSize: cutil.GetPtr(uint32(0))}, order: AttestationStatusOrderByMachineIDAsc, wantErr: "pageSize"},
+		{name: "page size above cap", page: APIAttestationListPage{PageSize: cutil.GetPtr(uint32(101))}, order: AttestationStatusOrderByMachineIDAsc, wantErr: "pageSize"},
+		{name: "other fleet order", page: APIAttestationListPage{OrderBy: cutil.GetPtr("MACHINE_ID_DESC")}, order: AttestationStatusOrderByMachineIDAsc, wantErr: "orderBy"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.page.Validate(tc.order)
+			if tc.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
 		})
 	}
 }
@@ -846,27 +830,24 @@ func TestAPIAttestationFleetRequest_ToProto(t *testing.T) {
 	passed := AttestationStatusPassed
 	dpu := AttestationMachineTypeDpu
 	cases := []struct {
-		name        string
-		req         APIAttestationFleetRequest
-		wantErr     string
-		wantStatus  *corev1.SpdmAttestationStatus
-		wantType    *corev1.MachineType
-		wantSize    uint32
-		wantToken   string
-		statusIsSet bool
+		name       string
+		req        APIAttestationFleetRequest
+		page       APIAttestationListPage
+		wantErr    string
+		wantStatus *corev1.SpdmAttestationStatus
+		wantType   *corev1.MachineType
+		wantSize   uint32
+		wantToken  string
 	}{
 		{name: "defaults", req: APIAttestationFleetRequest{SiteID: testAttestationSiteID}},
-		{name: "filters and cursor", req: APIAttestationFleetRequest{SiteID: testAttestationSiteID, Status: &failed, MachineType: &dpu, PageSize: cutil.GetPtr(uint32(5)), PageToken: "tok", OrderBy: cutil.GetPtr(AttestationStatusOrderByMachineIDAsc)},
+		{name: "filters and cursor", req: APIAttestationFleetRequest{SiteID: testAttestationSiteID, Status: &failed, MachineType: &dpu},
+			page:       APIAttestationListPage{PageSize: cutil.GetPtr(uint32(5)), PageToken: "tok", OrderBy: cutil.GetPtr(AttestationStatusOrderByMachineIDAsc)},
 			wantStatus: cutil.GetPtr(corev1.SpdmAttestationStatus_SPDM_ATT_FAILED), wantType: cutil.GetPtr(corev1.MachineType_DPU), wantSize: 5, wantToken: "tok"},
 		{name: "passed keeps its own number", req: APIAttestationFleetRequest{SiteID: testAttestationSiteID, Status: &passed},
 			wantStatus: cutil.GetPtr(corev1.SpdmAttestationStatus_SPDM_ATT_PASSED)},
 		{name: "empty status", req: APIAttestationFleetRequest{SiteID: testAttestationSiteID, Status: (*AttestationStatus)(cutil.GetPtr(""))}, wantErr: "status"},
 		{name: "unknown machine type", req: APIAttestationFleetRequest{SiteID: testAttestationSiteID, MachineType: (*AttestationMachineType)(cutil.GetPtr("PowerShelf"))}, wantErr: "machineType"},
 		{name: "empty machine type", req: APIAttestationFleetRequest{SiteID: testAttestationSiteID, MachineType: (*AttestationMachineType)(cutil.GetPtr(""))}, wantErr: "machineType"},
-		{name: "zero page size", req: APIAttestationFleetRequest{SiteID: testAttestationSiteID, PageSize: cutil.GetPtr(uint32(0))}, wantErr: "pageSize"},
-		{name: "page size above cap", req: APIAttestationFleetRequest{SiteID: testAttestationSiteID, PageSize: cutil.GetPtr(uint32(101))}, wantErr: "pageSize"},
-		{name: "other order", req: APIAttestationFleetRequest{SiteID: testAttestationSiteID, OrderBy: cutil.GetPtr("MACHINE_ID_DESC")}, wantErr: "orderBy"},
-		{name: "empty order", req: APIAttestationFleetRequest{SiteID: testAttestationSiteID, OrderBy: cutil.GetPtr("")}, wantErr: "orderBy"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -877,7 +858,8 @@ func TestAPIAttestationFleetRequest_ToProto(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			fleet := tc.req.ToProto().GetFleet()
+			require.NoError(t, tc.page.Validate(AttestationStatusOrderByMachineIDAsc))
+			fleet := tc.req.ToProto(tc.page).GetFleet()
 			require.NotNil(t, fleet)
 			assert.Equal(t, tc.wantStatus, fleet.AttestationStatus)
 			assert.Equal(t, tc.wantType, fleet.MachineType)

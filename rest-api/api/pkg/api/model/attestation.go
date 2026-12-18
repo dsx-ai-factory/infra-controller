@@ -163,12 +163,16 @@ func (m *AttesterSelectionMode) FromProto(p corev1.AttesterSelectionMode) error 
 // to every hardware class without a profile of its own.
 const AttestationAnyHardwareClass = "any"
 
-// AttestationProfileOrderByHardwareClassAsc is the only supported, and the
-// default, order for listing attestation profiles.
+// AttestationProfileOrderByHardwareClassAsc is the default order for listing
+// attestation profiles.
 const AttestationProfileOrderByHardwareClassAsc = "HARDWARE_CLASS_ASC"
 
+// AttestationProfileOrderByHardwareClassDesc lists profiles in reverse
+// hardware-class order.
+const AttestationProfileOrderByHardwareClassDesc = "HARDWARE_CLASS_DESC"
+
 // AttestationProfileOrderByFields lists the orderBy fields accepted by the
-// profile list.
+// profile list. pagination.PageRequest accepts either direction.
 var AttestationProfileOrderByFields = []string{"hardware_class"}
 
 // attestationHardwareClassRegex matches <manufacturer>_<model>, mirroring
@@ -372,8 +376,8 @@ func (r *APIAttestationProfileUpdateRequest) ToProto() *corev1.UpdateAttestation
 	}
 }
 
-// APIAttestationProfileDeleteRequest deletes the profile for one hardware
-// class. A class does not keep multiple versions, so deletion does
+// APIAttestationProfileDeleteRequest deletes the one profile stored for a
+// hardware class. A class does not keep multiple versions, so deletion does
 // not take the version the caller read. Update still does.
 type APIAttestationProfileDeleteRequest struct {
 	// SiteID is the Site holding the profile
@@ -406,39 +410,19 @@ func (r *APIAttestationProfileDeleteRequest) ToProto() *corev1.DeleteAttestation
 	return &corev1.DeleteAttestationProfileRequest{HardwareClass: r.HardwareClass}
 }
 
-// APIAttestationProfileListRequest lists a Site's profiles one numbered page
-// at a time.
+// APIAttestationProfileListRequest selects the Site whose profiles to list.
+// Paging stays on pagination.PageRequest, the same way other list handlers
+// bind it.
 type APIAttestationProfileListRequest struct {
-	// Site selects the Site to read from
-	Site APIAttestationSiteQuery
-	// Page selects the page; orderBy accepts only HARDWARE_CLASS_ASC
-	Page pagination.PageRequest
+	// SiteID is the Site to read from
+	SiteID string `query:"siteId"`
 }
 
 // Validate checks the Site selection.
 func (r *APIAttestationProfileListRequest) Validate() error {
-	return r.Site.Validate()
-}
-
-// ValidatePage defaults orderBy to HARDWARE_CLASS_ASC, the only supported
-// order, and validates paging. A present page number or size below 1 is
-// rejected here because PageRequest.Validate treats 0 as omitted and
-// substitutes the default.
-func (r *APIAttestationProfileListRequest) ValidatePage() error {
-	if r.Page.OrderByStr != nil && *r.Page.OrderByStr != AttestationProfileOrderByHardwareClassAsc {
-		return validation.Errors{"orderBy": fmt.Errorf("only %s is supported", AttestationProfileOrderByHardwareClassAsc)}
-	}
-	if r.Page.PageNumber != nil && *r.Page.PageNumber < 1 {
-		return validation.Errors{"pageNumber": errors.New("must be greater than 0")}
-	}
-	if r.Page.PageSize != nil && *r.Page.PageSize < 1 {
-		return validation.Errors{"pageSize": errors.New("must be greater than 0")}
-	}
-	if r.Page.OrderByStr == nil {
-		orderBy := AttestationProfileOrderByHardwareClassAsc
-		r.Page.OrderByStr = &orderBy
-	}
-	return r.Page.Validate(AttestationProfileOrderByFields)
+	return validation.Errors{
+		"siteId": validation.Validate(r.SiteID, requiredUUIDRules...),
+	}.Filter()
 }
 
 // APIAttestationProfileGetRequest reads one profile.
@@ -646,6 +630,26 @@ func (m *APIAttestationCoverage) FromProto(p *corev1.GetAttestationCoverageRespo
 // for listing attestation jobs.
 const AttestationJobOrderByJobIDAsc = "JOB_ID_ASC"
 
+// APIAttestationListPage is the cursor page for attestation job and fleet
+// listings. Handlers bind it separately from the list filters, the same way
+// other list handlers bind pagination.PageRequest.
+type APIAttestationListPage struct {
+	// PageSize caps the page. Omitted uses the Site's limit.
+	PageSize *uint32 `query:"pageSize"`
+	// PageToken continues from a previous page's nextPageToken.
+	PageToken string `query:"pageToken"`
+	// OrderBy is the listing order. Each list accepts one value.
+	OrderBy *string `query:"orderBy"`
+}
+
+// Validate checks the cursor page. order is the only accepted orderBy value.
+func (p *APIAttestationListPage) Validate(order string) error {
+	return validation.Errors{
+		"pageSize": validation.Validate(p.PageSize, validation.By(util.Uint32PtrRange(1, pagination.MaxPageSize))),
+		"orderBy":  validation.Validate(p.OrderBy, validation.NilOrNotEmpty.Error(util.ValidationErrorNotEmpty), validation.In(order).Error(fmt.Sprintf("must be %s", order))),
+	}.Filter()
+}
+
 // APIAttestationJobListRequest lists a Site's retained attestation jobs by
 // aggregate status, one cursor page at a time.
 type APIAttestationJobListRequest struct {
@@ -653,26 +657,18 @@ type APIAttestationJobListRequest struct {
 	SiteID string `query:"siteId" json:"siteId"`
 	// Status selects jobs by aggregate status; InProgress when omitted
 	Status *AttestationStatus `query:"status" json:"status"`
-	// PageSize caps the page; the Site's limit (default 100) when omitted
-	PageSize *uint32 `query:"pageSize" json:"pageSize"`
-	// PageToken continues from a previous page's nextPageToken
-	PageToken string `query:"pageToken" json:"pageToken"`
-	// OrderBy accepts only JOB_ID_ASC, the default
-	OrderBy *string `query:"orderBy" json:"orderBy"`
 }
 
-// Validate checks the request before any lookup.
+// Validate checks the filters before any lookup.
 func (r *APIAttestationJobListRequest) Validate() error {
 	return validation.Errors{
-		"siteId":   validation.Validate(r.SiteID, requiredUUIDRules...),
-		"status":   validation.Validate(r.Status, validation.NilOrNotEmpty.Error(util.ValidationErrorNotEmpty), util.OneOfStrings(attestationStatuses...)),
-		"pageSize": validation.Validate(r.PageSize, validation.By(util.Uint32PtrRange(1, pagination.MaxPageSize))),
-		"orderBy":  validation.Validate(r.OrderBy, validation.NilOrNotEmpty.Error(util.ValidationErrorNotEmpty), validation.In(AttestationJobOrderByJobIDAsc).Error(fmt.Sprintf("must be %s", AttestationJobOrderByJobIDAsc))),
+		"siteId": validation.Validate(r.SiteID, requiredUUIDRules...),
+		"status": validation.Validate(r.Status, validation.NilOrNotEmpty.Error(util.ValidationErrorNotEmpty), util.OneOfStrings(attestationStatuses...)),
 	}.Filter()
 }
 
-// ToProto converts a validated request.
-func (r *APIAttestationJobListRequest) ToProto() *corev1.SpdmListAttestationRequest {
+// ToProto converts a validated request and its cursor page.
+func (r *APIAttestationJobListRequest) ToProto(page APIAttestationListPage) *corev1.SpdmListAttestationRequest {
 	selector := corev1.SpdmListAttestationRequestSelector_SPDM_LIST_IN_PROGRESS
 	if r.Status != nil {
 		switch *r.Status {
@@ -684,9 +680,9 @@ func (r *APIAttestationJobListRequest) ToProto() *corev1.SpdmListAttestationRequ
 			selector = corev1.SpdmListAttestationRequestSelector_SPDM_LIST_PASSED
 		}
 	}
-	out := &corev1.SpdmListAttestationRequest{Selector: selector, PageToken: r.PageToken}
-	if r.PageSize != nil {
-		out.PageSize = *r.PageSize
+	out := &corev1.SpdmListAttestationRequest{Selector: selector, PageToken: page.PageToken}
+	if page.PageSize != nil {
+		out.PageSize = *page.PageSize
 	}
 	return out
 }
@@ -941,30 +937,22 @@ type APIAttestationFleetRequest struct {
 	Status *AttestationStatus `query:"status" json:"status"`
 	// MachineType keeps hosts or DPUs; every type when omitted
 	MachineType *AttestationMachineType `query:"machineType" json:"machineType"`
-	// PageSize caps the page; the Site's limit (default 100) when omitted
-	PageSize *uint32 `query:"pageSize" json:"pageSize"`
-	// PageToken continues from a previous page's nextPageToken
-	PageToken string `query:"pageToken" json:"pageToken"`
-	// OrderBy accepts only MACHINE_ID_ASC, the default
-	OrderBy *string `query:"orderBy" json:"orderBy"`
 }
 
-// Validate checks the request before any lookup.
+// Validate checks the filters before any lookup.
 func (r *APIAttestationFleetRequest) Validate() error {
 	return validation.Errors{
 		"siteId":      validation.Validate(r.SiteID, requiredUUIDRules...),
 		"status":      validation.Validate(r.Status, validation.NilOrNotEmpty.Error(util.ValidationErrorNotEmpty), util.OneOfStrings(attestationStatuses...)),
 		"machineType": validation.Validate(r.MachineType, validation.NilOrNotEmpty.Error(util.ValidationErrorNotEmpty), util.OneOfStrings(attestationMachineTypes...)),
-		"pageSize":    validation.Validate(r.PageSize, validation.By(util.Uint32PtrRange(1, pagination.MaxPageSize))),
-		"orderBy":     validation.Validate(r.OrderBy, validation.NilOrNotEmpty.Error(util.ValidationErrorNotEmpty), validation.In(AttestationStatusOrderByMachineIDAsc).Error(fmt.Sprintf("must be %s", AttestationStatusOrderByMachineIDAsc))),
 	}.Filter()
 }
 
-// ToProto converts a validated request.
-func (r *APIAttestationFleetRequest) ToProto() *corev1.ListMachineAttestationStatusesRequest {
-	fleet := &corev1.SpdmMachineAttestationFleetRequest{PageToken: r.PageToken}
-	if r.PageSize != nil {
-		fleet.PageSize = *r.PageSize
+// ToProto converts a validated request and its cursor page.
+func (r *APIAttestationFleetRequest) ToProto(page APIAttestationListPage) *corev1.ListMachineAttestationStatusesRequest {
+	fleet := &corev1.SpdmMachineAttestationFleetRequest{PageToken: page.PageToken}
+	if page.PageSize != nil {
+		fleet.PageSize = *page.PageSize
 	}
 	if r.Status != nil {
 		status := r.Status.ToProto()

@@ -429,6 +429,7 @@ func (a *AttestationAPIService) DeleteAttestationProfileExecute(r ApiDeleteAttes
 	if r.siteId == nil {
 		return nil, reportError("siteId is required and must be specified")
 	}
+
 	parameterAddToHeaderOrQuery(localVarQueryParams, "siteId", r.siteId, "form", "")
 	if r.acknowledgeFallbackImpact != nil {
 		parameterAddToHeaderOrQuery(localVarQueryParams, "acknowledgeFallbackImpact", r.acknowledgeFallbackImpact, "form", "")
@@ -763,7 +764,7 @@ func (r ApiGetAllAttestationProfileRequest) PageSize(pageSize int32) ApiGetAllAt
 	return r
 }
 
-// Ordering for pagination query. Only &#x60;HARDWARE_CLASS_ASC&#x60; is supported.
+// Ordering for pagination query
 func (r ApiGetAllAttestationProfileRequest) OrderBy(orderBy string) ApiGetAllAttestationProfileRequest {
 	r.orderBy = &orderBy
 	return r
@@ -824,10 +825,6 @@ func (a *AttestationAPIService) GetAllAttestationProfileExecute(r ApiGetAllAttes
 	}
 	if r.pageSize != nil {
 		parameterAddToHeaderOrQuery(localVarQueryParams, "pageSize", r.pageSize, "form", "")
-	} else {
-		var defaultValue int32 = 20
-		parameterAddToHeaderOrQuery(localVarQueryParams, "pageSize", defaultValue, "form", "")
-		r.pageSize = &defaultValue
 	}
 	if r.orderBy != nil {
 		parameterAddToHeaderOrQuery(localVarQueryParams, "orderBy", r.orderBy, "form", "")

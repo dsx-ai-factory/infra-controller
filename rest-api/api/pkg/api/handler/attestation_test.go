@@ -290,16 +290,18 @@ func TestGetAllAttestationProfileHandler_Handle(t *testing.T) {
 		replyMsg    proto.Message
 		wantStatus  int
 		wantClasses []string
+		wantOrder   string
 		wantTotal   int
 		wantStarts  int
 	}{
 		{name: "sorted first page", query: "siteId=" + f.siteID, replyMsg: listReply, wantStatus: http.StatusOK, wantClasses: []string{"any", "dell_r760", "nvidia_gb300"}, wantTotal: 3, wantStarts: 1},
 		{name: "second page", query: "siteId=" + f.siteID + "&pageSize=2&pageNumber=2&orderBy=HARDWARE_CLASS_ASC", replyMsg: listReply, wantStatus: http.StatusOK, wantClasses: []string{"nvidia_gb300"}, wantTotal: 3, wantStarts: 1},
+		{name: "descending order", query: "siteId=" + f.siteID + "&orderBy=HARDWARE_CLASS_DESC", replyMsg: listReply, wantStatus: http.StatusOK, wantClasses: []string{"nvidia_gb300", "dell_r760", "any"}, wantOrder: model.AttestationProfileOrderByHardwareClassDesc, wantTotal: 3, wantStarts: 1},
 		{name: "page past the end", query: "siteId=" + f.siteID + "&pageNumber=5", replyMsg: listReply, wantStatus: http.StatusOK, wantClasses: []string{}, wantTotal: 3, wantStarts: 1},
 		{name: "empty list", query: "siteId=" + f.siteID, replyMsg: &corev1.ListAttestationProfilesResponse{}, wantStatus: http.StatusOK, wantClasses: []string{}, wantTotal: 0, wantStarts: 1},
-		{name: "descending order unsupported", query: "siteId=" + f.siteID + "&orderBy=HARDWARE_CLASS_DESC", wantStatus: http.StatusBadRequest},
-		{name: "zero page number", query: "siteId=" + f.siteID + "&pageNumber=0", wantStatus: http.StatusBadRequest},
-		{name: "zero page size", query: "siteId=" + f.siteID + "&pageSize=0", wantStatus: http.StatusBadRequest},
+		{name: "unknown order field", query: "siteId=" + f.siteID + "&orderBy=CREATED_ASC", wantStatus: http.StatusBadRequest},
+		{name: "zero page number uses the default", query: "siteId=" + f.siteID + "&pageNumber=0", replyMsg: listReply, wantStatus: http.StatusOK, wantClasses: []string{"any", "dell_r760", "nvidia_gb300"}, wantTotal: 3, wantStarts: 1},
+		{name: "zero page size uses the default", query: "siteId=" + f.siteID + "&pageSize=0", replyMsg: listReply, wantStatus: http.StatusOK, wantClasses: []string{"any", "dell_r760", "nvidia_gb300"}, wantTotal: 3, wantStarts: 1},
 		{name: "missing site", query: "", wantStatus: http.StatusBadRequest},
 		{name: "invalid profile in list", query: "siteId=" + f.siteID, replyMsg: &corev1.ListAttestationProfilesResponse{Profiles: []*corev1.AttestationProfile{{HardwareClass: "a_b"}}}, wantStatus: http.StatusBadGateway, wantStarts: 1},
 	}
@@ -322,7 +324,11 @@ func TestGetAllAttestationProfileHandler_Handle(t *testing.T) {
 			var page pagination.PageResponse
 			require.NoError(t, json.Unmarshal([]byte(rec.Header().Get(pagination.ResponseHeaderName)), &page))
 			assert.Equal(t, tc.wantTotal, page.Total)
-			assert.Equal(t, model.AttestationProfileOrderByHardwareClassAsc, *page.OrderBy)
+			wantOrder := tc.wantOrder
+			if wantOrder == "" {
+				wantOrder = model.AttestationProfileOrderByHardwareClassAsc
+			}
+			assert.Equal(t, wantOrder, *page.OrderBy)
 		})
 	}
 }
