@@ -163,6 +163,14 @@ The profiles are deliberately fixed to the capabilities each peer needs:
 `spiffe://<global.spiffe.trustDomain>/<release namespace>/sa/nico-nmxc`, for
 example `spiffe://nico.local/nico-system/sa/nico-nmxc`.
 
+`nico-api.managedDomain` (default `true`, the same as the binary default)
+renders the top-level `managed_domain` into the base configuration; a value in
+the site configuration takes precedence. nico-api then creates a default NVLink
+Domain for each expected rack group without one once every Compute and Switch
+member has a position. Set it to `false` before replacing a default Domain with
+custom ones. See
+[Managed Domain creation](../crates/api-core/src/cfg/README.md#managed-domain-creation).
+
 NVLink partitioning is off by default. Set `nico-api.nvlink.enabled` to render
 `nvlink_config.enabled` into the base configuration; a value in the site
 configuration takes precedence. On a rack with running instances, enabling it

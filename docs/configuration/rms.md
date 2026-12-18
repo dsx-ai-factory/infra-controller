@@ -176,7 +176,7 @@ accepted the string at startup.
 | `rack_capabilities.<role>.count` | Non-negative integer | Always, for all three roles |
 
 `count` is independent of RMS and describes expected inventory for missing-component health
-alerts. Only the switch count gates ingestion: `Created` waits for at least that many
+alerts. Only the switch count gates rack state transitions: `Created` waits for at least that many
 registered switches, and `Discovering` waits for at least that many switches in `Ready`.
 Compute and power shelf counts and readiness do not gate these transitions. See the
 [rack state machine](../architecture/state_machines/rackstatemachine.md#discovering-r_discovering)

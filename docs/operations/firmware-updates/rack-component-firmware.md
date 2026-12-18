@@ -593,13 +593,13 @@ firmware stage before any shelf request is posted, so it neither updates the
 shelf nor records a skip, regardless of the flag below. Direct-backend dispatch
 does not use rack reprovisioning requests.
 
-When the rack controller posts a shelf request, the shelf acts on it only when
+When NVLink Domain maintenance posts a shelf request, the shelf acts on it only when
 `power_shelf_state_controller.rack_firmware_reprovisioning_enabled` is `true`
 (Helm value `powerShelfStateController.rackFirmwareReprovisioningEnabled`).
 The default is `false`: the shelf skips the rack request, and `FindPowerShelves`
-reports the skip in `status.rack_firmware_reprovisioning_skip`. Refer to the
-[rack state machine](../../architecture/state_machines/rackstatemachine.md) for
-how the skip is recorded and cleared.
+reports the skip in `status.rack_firmware_reprovisioning_skip`. Refer to
+[power shelf participation](../../architecture/state_machines/nvlink_domain.md#power-shelf-participation)
+for how the skip is recorded and cleared.
 
 ## Monitor and cancel tasks
 
@@ -713,8 +713,8 @@ nico-admin-cli component-manager update-firmware power-shelf \
 
 Run `nico-admin-cli component-manager update-firmware --help` for the complete
 command options. Refer to the
-[rack state machine](../../architecture/state_machines/rackstatemachine.md) for
-lower-level execution details.
+[NVLink Domain state machine](../../architecture/state_machines/nvlink_domain.md)
+for lower-level execution details.
 
 ## Troubleshooting
 
