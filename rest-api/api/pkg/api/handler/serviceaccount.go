@@ -66,7 +66,7 @@ func (gcsah GetCurrentServiceAccountHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve current Service Account", nil)
 	}
 
-	err := ensurePrivilegedTenantSites(ctx, gcsah.dbSession, gcsah.scp, logger, oe.Tenant, dbUser.ID)
+	err := middleware.EnsurePrivilegedTenantSites(ctx, gcsah.dbSession, gcsah.scp, logger, oe.Tenant, dbUser.ID)
 	if err != nil {
 		logger.Warn().Err(err).Msg("failed to ensure privileged Tenant/Site associations")
 	}

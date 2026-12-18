@@ -23,6 +23,7 @@ import (
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/model"
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/pagination"
 	sc "github.com/NVIDIA/infra-controller/rest-api/api/pkg/client/site"
+	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/middleware"
 	cotel "github.com/NVIDIA/infra-controller/rest-api/common/pkg/otel"
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 	cdb "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
@@ -117,7 +118,7 @@ func (cdosh CreateDhcpOptionSetHandler) Handle(c echo.Context) error {
 	}
 
 	// Core rejects a DHCP Option Set until the Tenant exists on the Site.
-	err = ensurePrivilegedTenantSites(ctx, cdosh.dbSession, cdosh.scp, logger, orgTenant, dbUser.ID, site.ID)
+	err = middleware.EnsurePrivilegedTenantSites(ctx, cdosh.dbSession, cdosh.scp, logger, orgTenant, dbUser.ID, site.ID)
 	if err != nil {
 		logger.Error().Err(err).Msg("error provisioning Tenant on Site")
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to provision Tenant on Site", nil)

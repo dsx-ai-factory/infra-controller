@@ -5,6 +5,7 @@ package middleware
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -110,7 +111,7 @@ func OrgEntityMiddleware(dbSession *cdb.Session, scp *sc.ClientPool) echo.Middle
 				(!isServiceAccount || cached.IsServiceAccount)
 
 			if !cacheHit {
-				key := fmt.Sprintf("%s/%t/%t/%t", org, wantProvider, wantTenant, isServiceAccount)
+				key := fmt.Sprintf("%s/%t/%t/%t/%s", org, wantProvider, wantTenant, isServiceAccount, displayName)
 				v, err, _ := inits.Do(key, func() (any, error) {
 					// Runs without the caller's cancellation, so one caller disconnecting doesn't fail the others waiting on it.
 					ictx, cancel := context.WithTimeout(context.WithoutCancel(c.Request().Context()), orgEntityInitTimeout)
@@ -184,9 +185,10 @@ func syncOrgEntities(
 	serviceAccountRepaired := false
 
 	err := cdb.WithTx(ctx, dbSession, func(tx *cdb.Tx) error {
+		// Lock on bare org so rolling upgrades serialize with outgoing replicas' GetCurrentTenantHandler.
 		// Retry until ictx (orgEntityInitTimeout) expires so a burst of replicas starting together does not
 		// exhaust the default three-attempt cap.
-		derr := tx.TryAcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString("org-entities-"+org), &cdb.LockRetryOptions{
+		derr := tx.TryAcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString(org), &cdb.LockRetryOptions{
 			Retries: cutil.GetPtr(0),
 		})
 		if derr != nil {
@@ -296,7 +298,10 @@ func syncOrgEntities(
 		logger.Info().Bool("Service Account", isServiceAccount).Msg("created or updated org's Infrastructure Provider/Tenant")
 	}
 	if serviceAccountRepaired {
-		initiateServiceAccountTenantCreation(ctx, logger, dbSession, scp, resolved.Tenant)
+		err = EnsurePrivilegedTenantSites(ctx, dbSession, scp, logger, resolved.Tenant, createdBy)
+		if err != nil {
+			logger.Warn().Err(err).Msg("failed to ensure privileged Tenant/Site associations")
+		}
 	}
 
 	return resolved, nil
@@ -376,51 +381,74 @@ func ensureServiceAccountTenantAccount(
 	return true, nil
 }
 
-// initiateServiceAccountTenantCreation triggers Tenant creation on the service account's Registered privileged Sites.
-// A Site with a TenantSite is skipped, since creating the TenantSite already triggered it. Failures are logged,
-// inventory reconciliation retries them.
-func initiateServiceAccountTenantCreation(ctx context.Context, logger zerolog.Logger, dbSession *cdb.Session, scp *sc.ClientPool, tenant *cdbm.Tenant) {
-	if scp == nil {
-		return
-	}
-
+// EnsurePrivilegedTenantSites creates missing TenantSite entries on Registered privileged Sites without changing
+// existing Site settings, then starts CreateTenant for each newly associated Site. When onlySiteIDs are given, only
+// those Sites are provisioned and Tenant creation on them is awaited.
+func EnsurePrivilegedTenantSites(ctx context.Context, dbSession *cdb.Session, scp *sc.ClientPool, logger zerolog.Logger, tenant *cdbm.Tenant, createdBy uuid.UUID, onlySiteIDs ...uuid.UUID) error {
 	siteIDs, err := cdbm.GetPrivilegedAccessSiteIDsForTenant(ctx, nil, dbSession, tenant)
-	if err != nil {
-		logger.Warn().Err(err).Msg("failed to retrieve privileged Sites for service account Tenant creation")
-		return
+	if err == nil && len(onlySiteIDs) > 0 {
+		siteIDs = mapset.NewSet(siteIDs...).Intersect(mapset.NewSet(onlySiteIDs...)).ToSlice()
 	}
-	if len(siteIDs) == 0 {
-		return
+	if err != nil || len(siteIDs) == 0 {
+		return err
 	}
-
-	tss, _, err := cdbm.NewTenantSiteDAO(dbSession).GetAll(ctx, nil, cdbm.TenantSiteFilterInput{
-		TenantIDs: []uuid.UUID{tenant.ID},
-		SiteIDs:   siteIDs,
+	tsDAO := cdbm.NewTenantSiteDAO(dbSession)
+	tenantSites, _, err := tsDAO.GetAll(ctx, nil, cdbm.TenantSiteFilterInput{
+		TenantIDs: []uuid.UUID{tenant.ID}, SiteIDs: siteIDs,
 	}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
 	if err != nil {
-		logger.Warn().Err(err).Msg("failed to retrieve Tenant Sites for service account Tenant creation")
-		return
+		return err
 	}
 	missingSiteIDs := mapset.NewSet(siteIDs...)
-	for _, ts := range tss {
+	for _, ts := range tenantSites {
 		missingSiteIDs.Remove(ts.SiteID)
 	}
 	if missingSiteIDs.IsEmpty() {
-		return
+		return nil
 	}
-
 	sites, _, err := cdbm.NewSiteDAO(dbSession).GetAll(ctx, nil, cdbm.SiteFilterInput{
-		SiteIDs:  missingSiteIDs.ToSlice(),
-		Statuses: []string{cdbm.SiteStatusRegistered},
+		SiteIDs: missingSiteIDs.ToSlice(), Statuses: []string{cdbm.SiteStatusRegistered},
 	}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
 	if err != nil {
-		logger.Warn().Err(err).Msg("failed to retrieve Registered Sites for service account Tenant creation")
-		return
+		return err
 	}
+	var errs []error
 	for _, site := range sites {
+		created, err := cdb.WithTxResult(ctx, dbSession, func(tx *cdb.Tx) (*cdbm.TenantSite, error) {
+			// Serialize missing associations with capability updates before taking the allocation lock.
+			for _, lockID := range []string{
+				fmt.Sprintf("tenant-account-capabilities-%s-%s", tenant.ID, site.InfrastructureProviderID),
+				fmt.Sprintf("%s-%s-%s", site.InfrastructureProviderID, site.ID, tenant.ID),
+			} {
+				derr := tx.TryAcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString(lockID), nil)
+				if derr != nil {
+					return nil, derr
+				}
+			}
+			_, derr := tsDAO.GetByTenantIDAndSiteID(ctx, tx, tenant.ID, site.ID, nil)
+			if !errors.Is(derr, cdb.ErrDoesNotExist) {
+				return nil, derr
+			}
+			// Recheck privilege after locking, a Provider may have revoked it since discovery.
+			enabled, derr := cdbm.TenantHasTargetedInstanceCreation(ctx, tx, dbSession, tenant, &cdbm.TenantPrivilegeScope{SiteID: &site.ID})
+			if derr != nil || !enabled {
+				return nil, derr
+			}
+			return tsDAO.Create(ctx, tx, cdbm.TenantSiteCreateInput{
+				TenantID: tenant.ID, TenantOrg: tenant.Org, SiteID: site.ID, CreatedBy: createdBy,
+			})
+		})
+		if err != nil {
+			errs = append(errs, fmt.Errorf("site %s: %w", site.ID, err))
+			continue
+		}
+		if created == nil {
+			continue
+		}
+		var we temporalClient.WorkflowRun
 		stc, err := scp.GetClientByID(site.ID)
 		if err == nil {
-			_, err = stc.ExecuteWorkflow(ctx, temporalClient.StartWorkflowOptions{
+			we, err = stc.ExecuteWorkflow(ctx, temporalClient.StartWorkflowOptions{
 				ID:        "tenant-create-" + tenant.Org,
 				TaskQueue: queue.SiteTaskQueue,
 			}, "CreateTenant", tenant.ToCreateRequestProto())
@@ -428,7 +456,14 @@ func initiateServiceAccountTenantCreation(ctx context.Context, logger zerolog.Lo
 		if err != nil {
 			logger.Error().Err(err).Str("Site ID", site.ID.String()).Str("Tenant ID", tenant.ID.String()).Msg("failed to trigger Tenant creation; inventory reconciliation will retry")
 		}
+		if we != nil && len(onlySiteIDs) > 0 {
+			wctx, cancel := context.WithTimeout(ctx, cutil.WorkflowContextTimeout)
+			// Core reports a Tenant that is still missing, waiting only avoids racing its creation.
+			_ = we.Get(wctx, nil)
+			cancel()
+		}
 	}
+	return errors.Join(errs...)
 }
 
 // orgDisplayNameStale reports whether the token carries an org display name the entity doesn't have yet.

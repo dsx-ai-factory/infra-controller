@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/labstack/echo/v4"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -243,7 +244,7 @@ func TestOrgEntityMiddleware(t *testing.T) {
 			},
 		},
 		{
-			name:             "service account repairs its Tenant Account and starts Tenant creation on Registered Sites without a Tenant Site",
+			name:             "service account repairs its Tenant Account, creates missing Tenant Sites and starts Tenant creation on Registered Sites",
 			org:              "repaired-service-account-org",
 			roles:            []string{authz.ProviderAdminRole, authz.TenantAdminRole},
 			isServiceAccount: true,
@@ -278,6 +279,16 @@ func TestOrgEntityMiddleware(t *testing.T) {
 				assert.True(t, tas[0].Config.TargetedInstanceCreation)
 				assert.True(t, tas[0].Config.CrossTenantInterfaceCreation, "repair keeps the account's other capabilities")
 				assertReadyStatusDetail(t, tas[0])
+				tss, _, err := cdbm.NewTenantSiteDAO(dbSession).GetAll(ctx, nil, cdbm.TenantSiteFilterInput{
+					TenantIDs: []uuid.UUID{oe.Tenant.ID},
+				}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, []string{"Site"})
+				require.NoError(t, err)
+				var siteNames []string
+				for _, ts := range tss {
+					require.NotNil(t, ts.Site)
+					siteNames = append(siteNames, ts.Site.Name)
+				}
+				assert.ElementsMatch(t, []string{"associated-site", "registered-site"}, siteNames)
 			},
 		},
 		{
@@ -399,6 +410,93 @@ func TestOrgEntityMiddleware(t *testing.T) {
 			if tt.check != nil {
 				tt.check(t, tt.org, oe)
 			}
+		})
+	}
+}
+
+func TestEnsurePrivilegedTenantSites(t *testing.T) {
+	ctx := context.Background()
+	dbSession := cdbu.TestInitDB(t)
+	defer dbSession.Close()
+	cdbm.TestSetupSchema(t, dbSession)
+
+	tsDAO := cdbm.NewTenantSiteDAO(dbSession)
+
+	tests := []struct {
+		name      string
+		onlyFirst bool
+	}{
+		{
+			name: "creates missing associations on Registered Sites without altering existing ones",
+		},
+		{
+			name:      "provisions only requested Sites and awaits CreateTenant when onlySiteIDs are given",
+			onlyFirst: true,
+		},
+	}
+
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			org := uuid.NewString()
+			user := testOrgEntityBuildUser(t, dbSession, org, "", authz.TenantAdminRole)
+			provider := cdbm.TestBuildInfrastructureProvider(t, dbSession, "provider", org, user)
+			tenant := cdbm.TestBuildTenant(t, dbSession, "tenant", org, user)
+			_, err := cdbm.NewTenantAccountDAO(dbSession).Create(ctx, nil, cdbm.TenantAccountCreateInput{
+				AccountNumber:            cdbm.GenerateAccountNumber(),
+				TenantID:                 &tenant.ID,
+				TenantOrg:                tenant.Org,
+				InfrastructureProviderID: provider.ID,
+				Status:                   cdbm.TenantAccountStatusReady,
+				Config:                   &cdbm.TenantAccountConfig{TargetedInstanceCreation: true},
+				CreatedBy:                user.ID,
+			})
+			require.NoError(t, err)
+
+			registered := testOrgEntityBuildSite(t, dbSession, provider, "registered-site", cdbm.SiteStatusRegistered, user)
+			otherRegistered := testOrgEntityBuildSite(t, dbSession, provider, "other-registered-site", cdbm.SiteStatusRegistered, user)
+			pending := testOrgEntityBuildSite(t, dbSession, provider, "pending-site", cdbm.SiteStatusPending, user)
+			granted := testOrgEntityBuildSite(t, dbSession, provider, "granted-site", cdbm.SiteStatusRegistered, user)
+			existing := cdbm.TestBuildTenantSite(t, dbSession, tenant, granted, &cdbm.TenantSiteConfig{TargetedInstanceCreation: cutil.GetPtr(true)}, user)
+
+			scp := sc.NewClientPool(nil)
+			stc := &tmocks.Client{}
+			otherStc := &tmocks.Client{}
+			scp.IDClientMap[registered.ID.String()] = stc
+			scp.IDClientMap[otherRegistered.ID.String()] = otherStc
+
+			wrun := &tmocks.WorkflowRun{}
+			if tt.onlyFirst {
+				wrun.On("Get", mock.Anything, nil).Return(nil).Once()
+			} else {
+				otherStc.On("ExecuteWorkflow", mock.Anything, mock.Anything, "CreateTenant", tenant.ToCreateRequestProto()).Return(&tmocks.WorkflowRun{}, nil).Once()
+			}
+			stc.On("ExecuteWorkflow", mock.Anything, mock.Anything, "CreateTenant", tenant.ToCreateRequestProto()).Return(wrun, nil).Once()
+
+			var onlySiteIDs []uuid.UUID
+			if tt.onlyFirst {
+				onlySiteIDs = []uuid.UUID{registered.ID}
+			}
+			require.NoError(t, EnsurePrivilegedTenantSites(ctx, dbSession, scp, zerolog.Nop(), tenant, user.ID, onlySiteIDs...), "case %d", i)
+			stc.AssertExpectations(t)
+			otherStc.AssertExpectations(t)
+			wrun.AssertExpectations(t)
+
+			created, err := tsDAO.GetByTenantIDAndSiteID(ctx, nil, tenant.ID, registered.ID, nil)
+			require.NoError(t, err)
+			assert.Equal(t, user.ID, created.CreatedBy)
+
+			_, err = tsDAO.GetByTenantIDAndSiteID(ctx, nil, tenant.ID, otherRegistered.ID, nil)
+			if tt.onlyFirst {
+				assert.ErrorIs(t, err, cdb.ErrDoesNotExist, "unlisted Sites stay unassociated when onlySiteIDs are given")
+			} else {
+				require.NoError(t, err)
+			}
+
+			_, err = tsDAO.GetByTenantIDAndSiteID(ctx, nil, tenant.ID, pending.ID, nil)
+			assert.ErrorIs(t, err, cdb.ErrDoesNotExist, "only Registered Sites get associations")
+			unchanged, err := tsDAO.GetByID(ctx, nil, existing.ID, nil)
+			require.NoError(t, err)
+			assert.Equal(t, existing.Config, unchanged.Config, "existing associations keep their settings")
 		})
 	}
 }

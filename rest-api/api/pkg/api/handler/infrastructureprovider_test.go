@@ -285,11 +285,12 @@ func TestGetCurrentInfrastructureProviderHandler_Handle(t *testing.T) {
 			ec.Set("user", tt.args.user)
 
 			ec.SetRequest(ec.Request().WithContext(ctx))
+			handle := gciph.Handle
 			if !tt.skipOrgEntity {
-				middleware.TestResolveOrgEntity(t, ec, tt.fields.dbSession, nil)
+				handle = middleware.OrgEntityMiddleware(tt.fields.dbSession, nil)(handle)
 			}
 
-			err := gciph.Handle(ec)
+			err := handle(ec)
 			assert.NoError(t, err)
 
 			require.Equal(t, tt.wantStatusCode, rec.Code)

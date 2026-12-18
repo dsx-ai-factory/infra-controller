@@ -112,8 +112,7 @@ var (
 	}
 )
 
-// GenerateAccountNumber will generate a unique account number
-// this will be deprecated - for now, use a uuid
+// GenerateAccountNumber returns a new UUID-backed account number with the "nico-" prefix.
 func GenerateAccountNumber() string {
 	return fmt.Sprintf("nico-%s", strings.ReplaceAll(uuid.New().String(), "-", ""))
 }
