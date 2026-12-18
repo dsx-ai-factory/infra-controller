@@ -59,7 +59,7 @@ type Interface struct {
 	RequestedIpAddress NullableString `json:"requestedIpAddress"`
 	// Inline interface-local routing profile options. Only valid for VPC-backed interfaces.
 	InlineRoutingProfile NullableInterfaceInlineRoutingProfile `json:"inlineRoutingProfile"`
-	// Optional RoCE runtime QoS settings for this interface (trust mode, PFC priorities, and ToS). Values are stored and returned on read; they are not applied to the NIC in this release. Valid on Subnet, VPC Prefix, and VPC selection interfaces.
+	// Optional RoCE runtime QoS settings for this interface (trust mode and PFC priorities). These are physical-port settings applied on the DPU uplink; Interfaces that share an uplink must use the same values. Valid on Subnet, VPC Prefix, and VPC selection interfaces.
 	RoceConfig NullableInterfaceRoceConfig `json:"roceConfig,omitempty"`
 	// Status of the Interface
 	Status InterfaceStatus `json:"status"`
