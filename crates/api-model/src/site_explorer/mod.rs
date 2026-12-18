@@ -879,19 +879,27 @@ pub enum SwitchCertificateRotationState {
 
 /// Durable progress of switch firmware and NVOS updates before ingestion.
 ///
-/// `CheckFirmware` submits the firmware object, so `FirmwareObject` always has
-/// a job. The later states submit when `job_id` is `None` and poll the saved
-/// RMS job when it is `Some`. A restart before a job ID is saved submits that work
-/// again.
+/// Each state polls its saved RMS job when `job_id` is `Some`. The firmware
+/// object and NVOS image are saved as submitted before dispatch, so finding
+/// one submitted without a job ID means RMS may have accepted a job that was
+/// never saved; preingestion fails rather than risk a duplicate update.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum SwitchFirmwareUpdateState {
     /// Apply the rack profile's firmware object (BMC, CPLD and BIOS).
-    FirmwareObject { job_id: String },
+    /// `CheckFirmware` saves this state with `job_id: None` just before it
+    /// submits.
+    FirmwareObject { job_id: Option<String> },
     /// Install the NVOS system image selected from the same firmware object.
-    Nvos { job_id: Option<String> },
+    /// `backend_job_submitted` is saved just before submission; without it,
+    /// `job_id: None` means the image has not been submitted.
+    Nvos {
+        job_id: Option<String>,
+        backend_job_submitted: bool,
+    },
     /// Verify, or restore, the rotated NVOS password after the NVOS image
-    /// installs, since the install can reset it.
+    /// installs, since the install can reset it. `None` submits; resubmitting
+    /// the same password is safe.
     PasswordRecovery { job_id: Option<String> },
 }
 

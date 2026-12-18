@@ -6,6 +6,7 @@
 use std::time::Duration;
 
 use api_test_helper::mock_rms::MockRmsApi;
+use carbide_preingestion_manager::test_support::set_switch_firmware_request_timeout;
 use carbide_secrets::credentials::Credentials;
 use carbide_test_harness::prelude::*;
 use db::TransactionVending as _;
@@ -40,6 +41,19 @@ fn bmc_prefix(fixture: &Fixture) -> String {
     format!("switch BMC {} at {}: ", fixture.bmc_mac, fixture.bmc_ip)
 }
 
+fn firmware_object_state(job_id: Option<&str>) -> PreingestionState {
+    firmware_update_state(SwitchFirmwareUpdateState::FirmwareObject {
+        job_id: job_id.map(str::to_owned),
+    })
+}
+
+fn nvos_state(job_id: Option<&str>, backend_job_submitted: bool) -> PreingestionState {
+    firmware_update_state(SwitchFirmwareUpdateState::Nvos {
+        job_id: job_id.map(str::to_owned),
+        backend_job_submitted,
+    })
+}
+
 fn recovery_state(job_id: Option<&str>) -> PreingestionState {
     firmware_update_state(SwitchFirmwareUpdateState::PasswordRecovery {
         job_id: job_id.map(str::to_owned),
@@ -52,11 +66,16 @@ async fn fixture_at(pool: &PgPool, state: PreingestionState) -> TestResult<Fixtu
     fixture
         .store_credentials(&Credentials::new("admin", ROTATED_PASSWORD))
         .await;
+    set_state(&fixture, pool, state).await?;
+    Ok(fixture)
+}
+
+async fn set_state(fixture: &Fixture, pool: &PgPool, state: PreingestionState) -> TestResult {
     let mut txn = pool.txn_begin().await?;
     db::explored_endpoints::set_preingestion_for_addresses(&[fixture.bmc_ip], state, txn.as_mut())
         .await?;
     txn.commit().await?;
-    Ok(fixture)
+    Ok(())
 }
 
 /// Runs one iteration on a fresh manager, so every phase resumes from the
@@ -92,9 +111,7 @@ async fn updates_firmware_then_nvos_then_recovers_password(pool: PgPool) -> Test
         .rms
         .enqueue_apply_firmware_object(Ok(MockRmsApi::firmware_object_apply_ok(&node_id, "fw-job")))
         .await;
-    let firmware_wait = firmware_update_state(SwitchFirmwareUpdateState::FirmwareObject {
-        job_id: "fw-job".to_string(),
-    });
+    let firmware_wait = firmware_object_state(Some("fw-job"));
     assert_eq!(step(&fixture, &pool).await?, firmware_wait);
     let calls = fixture.rms.apply_firmware_object_calls().await;
     assert_eq!(calls.len(), 1);
@@ -130,10 +147,7 @@ async fn updates_firmware_then_nvos_then_recovers_password(pool: PgPool) -> Test
             rms::JobExecutionState::Completed,
         )))
         .await;
-    assert_eq!(
-        step(&fixture, &pool).await?,
-        firmware_update_state(SwitchFirmwareUpdateState::Nvos { job_id: None })
-    );
+    assert_eq!(step(&fixture, &pool).await?, nvos_state(None, false));
 
     fixture
         .rms
@@ -141,9 +155,7 @@ async fn updates_firmware_then_nvos_then_recovers_password(pool: PgPool) -> Test
             &node_id, "nvos-job",
         )))
         .await;
-    let nvos_wait = firmware_update_state(SwitchFirmwareUpdateState::Nvos {
-        job_id: Some("nvos-job".to_string()),
-    });
+    let nvos_wait = nvos_state(Some("nvos-job"), true);
     assert_eq!(step(&fixture, &pool).await?, nvos_wait);
     let calls = fixture.rms.apply_switch_system_image_calls().await;
     assert_eq!(calls.len(), 1);
@@ -237,13 +249,7 @@ async fn skips_updates_without_a_firmware_object(pool: PgPool) -> TestResult {
 
 #[sqlx_test]
 async fn firmware_object_failure_fails_before_nvos(pool: PgPool) -> TestResult {
-    let fixture = fixture_at(
-        &pool,
-        firmware_update_state(SwitchFirmwareUpdateState::FirmwareObject {
-            job_id: "fw-job".to_string(),
-        }),
-    )
-    .await?;
+    let fixture = fixture_at(&pool, firmware_object_state(Some("fw-job"))).await?;
     fixture
         .rms
         .enqueue_get_job_status(Ok(MockRmsApi::job_status_ok(
@@ -282,13 +288,7 @@ async fn firmware_object_failure_fails_before_nvos(pool: PgPool) -> TestResult {
 
 #[sqlx_test]
 async fn nvos_failure_fails_without_password_recovery(pool: PgPool) -> TestResult {
-    let fixture = fixture_at(
-        &pool,
-        firmware_update_state(SwitchFirmwareUpdateState::Nvos {
-            job_id: Some("nvos-job".to_string()),
-        }),
-    )
-    .await?;
+    let fixture = fixture_at(&pool, nvos_state(Some("nvos-job"), true)).await?;
     fixture
         .rms
         .enqueue_get_switch_system_image_job_status(Ok(
@@ -395,6 +395,9 @@ async fn assert_error_keeps_state(
     Ok(())
 }
 
+/// Errors that show RMS did not take a submission, and responses without a
+/// job for the switch, restore the state saved before submission, so the
+/// next iteration resubmits.
 #[sqlx_test]
 async fn submission_errors_keep_the_state_and_resubmit(pool: PgPool) -> TestResult {
     let firmware_submit = PreingestionState::CheckFirmware;
@@ -444,21 +447,12 @@ async fn submission_errors_keep_the_state_and_resubmit(pool: PgPool) -> TestResu
         .await;
     assert_eq!(
         step(&fixture, &pool).await?,
-        firmware_update_state(SwitchFirmwareUpdateState::FirmwareObject {
-            job_id: "fw-job".to_string(),
-        })
+        firmware_object_state(Some("fw-job"))
     );
     assert_eq!(fixture.rms.apply_firmware_object_calls().await.len(), 3);
 
-    let nvos_submit = firmware_update_state(SwitchFirmwareUpdateState::Nvos { job_id: None });
-    let mut txn = pool.txn_begin().await?;
-    db::explored_endpoints::set_preingestion_for_addresses(
-        &[fixture.bmc_ip],
-        nvos_submit.clone(),
-        txn.as_mut(),
-    )
-    .await?;
-    txn.commit().await?;
+    let nvos_submit = nvos_state(None, false);
+    set_state(&fixture, &pool, nvos_submit.clone()).await?;
     fixture
         .rms
         .enqueue_apply_switch_system_image(Err(tonic::Status::unavailable("RMS restarting").into()))
@@ -493,12 +487,123 @@ async fn submission_errors_keep_the_state_and_resubmit(pool: PgPool) -> TestResu
         .await;
     assert_eq!(
         step(&fixture, &pool).await?,
-        firmware_update_state(SwitchFirmwareUpdateState::Nvos {
-            job_id: Some("nvos-job".to_string()),
-        })
+        nvos_state(Some("nvos-job"), true)
     );
     assert_eq!(fixture.rms.apply_switch_system_image_calls().await.len(), 3);
     Ok(())
+}
+
+/// RMS rejecting a submission as invalid fails preingestion, since every
+/// resubmission would be rejected too.
+#[sqlx_test]
+async fn invalid_submissions_fail(pool: PgPool) -> TestResult {
+    let fixture = fixture_at(&pool, PreingestionState::CheckFirmware).await?;
+    fixture.store_firmware_access_token(TOKEN_NAME, TOKEN).await;
+
+    fixture
+        .rms
+        .enqueue_apply_firmware_object(Err(tonic::Status::invalid_argument(
+            "unknown hardware type",
+        )
+        .into()))
+        .await;
+    assert_failed_starting_with(
+        &step(&fixture, &pool).await?,
+        &format!(
+            "{}switch firmware-object submission failed: invalid argument: failed to submit firmware object JSON apply to RMS: ",
+            bmc_prefix(&fixture)
+        ),
+    );
+
+    set_state(&fixture, &pool, nvos_state(None, false)).await?;
+    fixture
+        .rms
+        .enqueue_apply_switch_system_image(Err(tonic::Status::invalid_argument(
+            "unknown hardware type",
+        )
+        .into()))
+        .await;
+    assert_failed_starting_with(
+        &step(&fixture, &pool).await?,
+        &format!(
+            "{}switch NVOS submission failed: invalid argument: failed to submit NVOS update to RMS: ",
+            bmc_prefix(&fixture)
+        ),
+    );
+    assert_eq!(fixture.rms.apply_firmware_object_calls().await.len(), 1);
+    assert_eq!(fixture.rms.apply_switch_system_image_calls().await.len(), 1);
+    Ok(())
+}
+
+/// The firmware object is saved as submitted before RMS receives it, and a
+/// submission that outlives its deadline fails, since RMS may still accept it.
+#[sqlx_test]
+async fn submission_past_its_deadline_fails(pool: PgPool) -> TestResult {
+    let fixture = fixture_at(&pool, PreingestionState::CheckFirmware).await?;
+    fixture.store_firmware_access_token(TOKEN_NAME, TOKEN).await;
+    let (arrived, release) = fixture.rms.block_next_apply_firmware_object().await;
+    let mut manager = fixture.manager_with_switch_firmware(&pool, firmware_object());
+    set_switch_firmware_request_timeout(&mut manager, Duration::from_secs(1));
+    let iteration = tokio::spawn(async move { manager.run_single_iteration().await });
+
+    // RMS now holds the request; a restart here would find the marker.
+    tokio::time::timeout(Duration::from_secs(10), arrived).await??;
+    assert_eq!(fixture.state(&pool).await?, firmware_object_state(None));
+
+    tokio::time::timeout(Duration::from_secs(10), iteration).await???;
+    assert!(
+        release.is_closed(),
+        "the timed-out submission must be cancelled"
+    );
+    let failed = PreingestionState::Failed {
+        reason: format!(
+            "{}switch firmware-object submission failed: operation outcome unknown: RMS switch firmware-object submission exceeded the 1-second deadline; reconcile the RMS job before retrying pre-ingestion",
+            bmc_prefix(&fixture)
+        ),
+    };
+    assert_eq!(fixture.state(&pool).await?, failed);
+    assert_eq!(step(&fixture, &pool).await?, failed);
+    assert_eq!(fixture.rms.apply_firmware_object_calls().await.len(), 1);
+    Ok(())
+}
+
+/// A restart that finds an update saved as submitted without a job ID fails
+/// preingestion instead of resubmitting an update RMS may be running.
+#[sqlx_test]
+async fn unsaved_submissions_fail_without_resubmitting(pool: PgPool) -> TestResult {
+    let fixture = fixture_at(&pool, PreingestionState::CheckFirmware).await?;
+    for (state, update) in [
+        (firmware_object_state(None), "firmware-object"),
+        (nvos_state(None, true), "NVOS"),
+    ] {
+        set_state(&fixture, &pool, state).await?;
+        assert_eq!(
+            step(&fixture, &pool).await?,
+            PreingestionState::Failed {
+                reason: format!(
+                    "{}switch {update} submission outcome is ambiguous because no job ID was persisted; reconcile the RMS job before retrying pre-ingestion",
+                    bmc_prefix(&fixture)
+                ),
+            },
+            "{update}"
+        );
+    }
+    assert!(fixture.rms.apply_firmware_object_calls().await.is_empty());
+    assert!(
+        fixture
+            .rms
+            .apply_switch_system_image_calls()
+            .await
+            .is_empty()
+    );
+    Ok(())
+}
+
+fn assert_failed_starting_with(state: &PreingestionState, expected: &str) {
+    assert!(
+        matches!(state, PreingestionState::Failed { reason } if reason.starts_with(expected)),
+        "expected a failure starting with {expected:?}, got {state:?}"
+    );
 }
 
 #[sqlx_test]

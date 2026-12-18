@@ -7,8 +7,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use api_test_helper::mock_rms::MockRmsApi;
-use carbide_preingestion_manager::{PreingestionManager, SwitchFirmwareDependencies};
 use carbide_preingestion_manager::test_support::set_switch_certificate_request_timeout;
+use carbide_preingestion_manager::{PreingestionManager, SwitchFirmwareDependencies};
 use carbide_rack_controller::firmware_object::FirmwareObjectFetcher;
 use carbide_redfish::libredfish::test_support::RedfishSim;
 use carbide_secrets::credentials::{CredentialKey, Credentials};

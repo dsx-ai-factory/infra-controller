@@ -121,11 +121,24 @@ impl PreingestionManagerStatic {
             }
 
             match update_state {
-                FirmwareObject { job_id } => self.poll_switch_firmware_object(bmc, job_id).await,
-                Nvos { job_id: None } => self.submit_switch_nvos(bmc).await,
+                FirmwareObject {
+                    job_id: Some(job_id),
+                } => self.poll_switch_firmware_object(bmc, job_id).await,
+                FirmwareObject { job_id: None } => {
+                    self.fail_unsaved_switch_job(bmc, "firmware-object").await
+                }
                 Nvos {
                     job_id: Some(job_id),
+                    ..
                 } => self.poll_switch_nvos(bmc, job_id).await,
+                Nvos {
+                    job_id: None,
+                    backend_job_submitted: false,
+                } => self.submit_switch_nvos(bmc).await,
+                Nvos {
+                    job_id: None,
+                    backend_job_submitted: true,
+                } => self.fail_unsaved_switch_job(bmc, "NVOS").await,
                 PasswordRecovery { job_id: None } => {
                     self.submit_switch_password_recovery(bmc).await
                 }
@@ -197,6 +210,13 @@ impl PreingestionManagerStatic {
             rack_id = %source.identity.rack_id,
             "Submitting switch firmware-object update during preingestion"
         );
+        // Saved as submitted first, so a restart or failed save after RMS
+        // accepts the update fails preingestion instead of submitting it twice.
+        self.set_switch_firmware_update_state(
+            bmc.ip,
+            SwitchFirmwareUpdateState::FirmwareObject { job_id: None },
+        )
+        .await?;
         let submission = tokio::time::timeout(
             self.switch_firmware_submission_timeout,
             manager.start_firmware_update(RackFirmwareUpdateRequest {
@@ -214,16 +234,18 @@ impl PreingestionManagerStatic {
         .await
         .unwrap_or_else(|_| {
             Err(ComponentManagerError::OperationOutcomeUnknown(format!(
-                "RMS switch firmware-object submission exceeded the {}-second deadline; its outcome is unknown and the next iteration resubmits it",
+                "RMS switch firmware-object submission exceeded the {}-second deadline; reconcile the RMS job before retrying pre-ingestion",
                 self.switch_firmware_submission_timeout.as_secs(),
             )))
         });
 
-        // An intermittent error leaves the switch in `CheckFirmware` and the
-        // next iteration resubmits.
         let job = match submission {
             Ok(job) => job,
-            Err(error) if is_retryable_submission_error(&error) => return Err(error.into()),
+            Err(error) if rms_did_not_take_submission(&error) => {
+                return self
+                    .resubmit_switch_update(bmc, PreingestionState::CheckFirmware, error.into())
+                    .await;
+            }
             Err(error) => {
                 return self
                     .fail_switch_firmware(
@@ -234,17 +256,22 @@ impl PreingestionManagerStatic {
             }
         };
         // RMS reports a switch it gave no job, including one it rejected, as
-        // failed without a job ID. An accepted request without a job for this
-        // switch leaves nothing to poll, so it is returned like a submission
-        // error.
+        // failed without a job ID. Nothing runs on the switch, so the update is
+        // resubmitted.
         let switch = job.switches.into_iter().next();
         let Some(job_id) = switch.as_ref().and_then(|switch| switch.job_id.clone()) else {
             let detail = switch
                 .and_then(|switch| switch.error_message)
                 .unwrap_or_else(|| "RMS omitted the switch from its response".to_string());
-            return Err(PreingestionManagerError::internal(format!(
-                "RMS accepted the switch firmware-object update but returned no job for the switch: {detail}"
-            )));
+            return self
+                .resubmit_switch_update(
+                    bmc,
+                    PreingestionState::CheckFirmware,
+                    PreingestionManagerError::internal(format!(
+                        "RMS accepted the switch firmware-object update but returned no job for the switch: {detail}"
+                    )),
+                )
+                .await;
         };
         tracing::info!(
             bmc_mac_address = %bmc.mac,
@@ -254,7 +281,9 @@ impl PreingestionManagerStatic {
         );
         self.set_switch_firmware_update_state(
             bmc.ip,
-            SwitchFirmwareUpdateState::FirmwareObject { job_id },
+            SwitchFirmwareUpdateState::FirmwareObject {
+                job_id: Some(job_id),
+            },
         )
         .await
     }
@@ -310,7 +339,10 @@ impl PreingestionManagerStatic {
                 );
                 self.set_switch_firmware_update_state(
                     bmc.ip,
-                    SwitchFirmwareUpdateState::Nvos { job_id: None },
+                    SwitchFirmwareUpdateState::Nvos {
+                        job_id: None,
+                        backend_job_submitted: false,
+                    },
                 )
                 .await
             }
@@ -370,6 +402,16 @@ impl PreingestionManagerStatic {
             rack_id = %source.identity.rack_id,
             "Submitting switch NVOS update during preingestion"
         );
+        // Saved as submitted first, so a restart or failed save after RMS
+        // accepts the update fails preingestion instead of submitting it twice.
+        self.set_switch_firmware_update_state(
+            bmc.ip,
+            SwitchFirmwareUpdateState::Nvos {
+                job_id: None,
+                backend_job_submitted: true,
+            },
+        )
+        .await?;
         let submission = tokio::time::timeout(
             self.switch_firmware_submission_timeout,
             manager.start_nvos_update(NvosUpdateRequest {
@@ -384,34 +426,48 @@ impl PreingestionManagerStatic {
         .await
         .unwrap_or_else(|_| {
             Err(ComponentManagerError::OperationOutcomeUnknown(format!(
-                "RMS switch NVOS submission exceeded the {}-second deadline; its outcome is unknown and the next iteration resubmits it",
+                "RMS switch NVOS submission exceeded the {}-second deadline; reconcile the RMS job before retrying pre-ingestion",
                 self.switch_firmware_submission_timeout.as_secs(),
             )))
         });
 
-        // An intermittent error leaves the state unchanged and the next
-        // iteration resubmits.
+        let unsubmitted = PreingestionState::SwitchFirmwareUpdate {
+            update_state: SwitchFirmwareUpdateState::Nvos {
+                job_id: None,
+                backend_job_submitted: false,
+            },
+        };
         let job = match submission {
             Ok(job) => job,
-            Err(error) if is_retryable_submission_error(&error) => return Err(error.into()),
+            Err(error) if rms_did_not_take_submission(&error) => {
+                return self
+                    .resubmit_switch_update(bmc, unsubmitted, error.into())
+                    .await;
+            }
             Err(error) => {
                 return self
                     .fail_switch_firmware(bmc, format!("switch NVOS submission failed: {error}"))
                     .await;
             }
         };
-        // An accepted request without a job for this switch is unexpected and
-        // leaves nothing to poll, so it is returned like a submission error.
+        // RMS reports a switch it gave no job as failed. Nothing runs on the
+        // switch, so the update is resubmitted.
         let Some(job_id) = job
             .switches
             .into_iter()
             .next()
             .and_then(|switch| switch.job_id)
         else {
-            return Err(PreingestionManagerError::internal(
-                "RMS accepted the switch NVOS update but returned no job for the switch"
-                    .to_string(),
-            ));
+            return self
+                .resubmit_switch_update(
+                    bmc,
+                    unsubmitted,
+                    PreingestionManagerError::internal(
+                        "RMS accepted the switch NVOS update but returned no job for the switch"
+                            .to_string(),
+                    ),
+                )
+                .await;
         };
         tracing::info!(
             bmc_mac_address = %bmc.mac,
@@ -423,6 +479,7 @@ impl PreingestionManagerStatic {
             bmc.ip,
             SwitchFirmwareUpdateState::Nvos {
                 job_id: Some(job_id),
+                backend_job_submitted: true,
             },
         )
         .await
@@ -734,6 +791,34 @@ impl PreingestionManagerStatic {
         .await
     }
 
+    /// Restores the state saved before submission and returns `error`, so the
+    /// next iteration resubmits an update RMS did not take.
+    async fn resubmit_switch_update(
+        &self,
+        bmc: SwitchBmc,
+        unsubmitted: PreingestionState,
+        error: PreingestionManagerError,
+    ) -> PreingestionManagerResult<()> {
+        self.set_preingestion_state(bmc.ip, unsubmitted).await?;
+        Err(error)
+    }
+
+    /// Fails an update that was saved as submitted but has no saved job ID:
+    /// RMS may be running a job that a resubmission would duplicate.
+    async fn fail_unsaved_switch_job(
+        &self,
+        bmc: SwitchBmc,
+        update: &str,
+    ) -> PreingestionManagerResult<()> {
+        self.fail_switch_firmware(
+            bmc,
+            format!(
+                "switch {update} submission outcome is ambiguous because no job ID was persisted; reconcile the RMS job before retrying pre-ingestion"
+            ),
+        )
+        .await
+    }
+
     /// Fails preingestion with a reason that names the BMC.
     async fn fail_switch_firmware(
         &self,
@@ -752,17 +837,15 @@ impl PreingestionManagerStatic {
     }
 }
 
-/// Whether a firmware-object or NVOS submission error may be intermittent.
-/// Like rack compute-tray preingestion and switch reprovisioning, only an
-/// internal error or a rejection before dispatch is retried; so is the
-/// submission deadline, after which the next iteration resubmits. Any other
-/// error, such as an invalid request, would fail every resubmission.
-fn is_retryable_submission_error(error: &ComponentManagerError) -> bool {
+/// Whether a firmware-object or NVOS submission error shows that RMS did not
+/// take the request, so it can be resubmitted. Rack compute-tray preingestion
+/// and switch reprovisioning retry the same errors. Any other error fails
+/// preingestion: an invalid request would fail every resubmission, and after
+/// the submission deadline RMS may already be running the update.
+fn rms_did_not_take_submission(error: &ComponentManagerError) -> bool {
     matches!(
         error,
-        ComponentManagerError::Internal(_)
-            | ComponentManagerError::RejectedBeforeDispatch(_)
-            | ComponentManagerError::OperationOutcomeUnknown(_)
+        ComponentManagerError::Internal(_) | ComponentManagerError::RejectedBeforeDispatch(_)
     )
 }
 
