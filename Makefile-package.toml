@@ -101,5 +101,7 @@ Maintainer: Forge team <swngc-forge-dev@nvidia.com>
 Description: Forge scout for performaing hardware discovery
 ' > ${WORKING_DIR}/DEBIAN/control
     mkdir -p ${REPO_ROOT}/target/debs/
+    # Package modes must be independent of the checkout and build umask.
+    chmod -R u=rwX,go=rX "${WORKING_DIR}"
     dpkg-deb --build --root-owner-group ${WORKING_DIR} ${REPO_ROOT}/target/debs/${PACKAGE_BIN}_${PKG_VERSION}_${DEB_ARCH}.deb
 '''
