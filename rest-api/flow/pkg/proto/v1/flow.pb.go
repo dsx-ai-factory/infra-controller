@@ -2160,7 +2160,7 @@ func (x OperationRunPhysicalLocationOrdering_Strategy) Number() protoreflect.Enu
 
 // Deprecated: Use OperationRunPhysicalLocationOrdering_Strategy.Descriptor instead.
 func (OperationRunPhysicalLocationOrdering_Strategy) EnumDescriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{184, 0}
+	return file_flow_proto_rawDescGZIP(), []int{174, 0}
 }
 
 type UUID struct {
@@ -2668,7 +2668,6 @@ type Component struct {
 	PowerState          string                    `protobuf:"bytes,8,opt,name=power_state,json=powerState,proto3" json:"power_state,omitempty"` // Current power state (synced from external system by inventory loop)
 	Status              *ComponentOperationStatus `protobuf:"bytes,9,opt,name=status,proto3" json:"status,omitempty"`
 	LeakStatus          LeakStatus                `protobuf:"varint,10,opt,name=leak_status,json=leakStatus,proto3,enum=v1.LeakStatus" json:"leak_status,omitempty"` // Coolant leak detection status (set by the leak-detection loop)
-	NvlDomainId         *UUID                     `protobuf:"bytes,11,opt,name=nvl_domain_id,json=nvlDomainId,proto3" json:"nvl_domain_id,omitempty"`                // Not set on responses: Core NVLink Domain IDs are strings, see nvl_domain_external_id
 	TaskStats           *TaskStats                `protobuf:"bytes,12,opt,name=task_stats,json=taskStats,proto3" json:"task_stats,omitempty"`                        // Active Tasks that explicitly target this component.
 	RackExternalId      string                    `protobuf:"bytes,13,opt,name=rack_external_id,json=rackExternalId,proto3" json:"rack_external_id,omitempty"`
 	LeakHandlingStatus  LeakHandlingStatus        `protobuf:"varint,14,opt,name=leak_handling_status,json=leakHandlingStatus,proto3,enum=v1.LeakHandlingStatus" json:"leak_handling_status,omitempty"` // Flow's leakage-handling status for this component.
@@ -2778,13 +2777,6 @@ func (x *Component) GetLeakStatus() LeakStatus {
 	return LeakStatus_LEAK_STATUS_UNKNOWN
 }
 
-func (x *Component) GetNvlDomainId() *UUID {
-	if x != nil {
-		return x.NvlDomainId
-	}
-	return nil
-}
-
 func (x *Component) GetTaskStats() *TaskStats {
 	if x != nil {
 		return x.TaskStats
@@ -2821,13 +2813,12 @@ func (x *Component) GetNvlDomainExternalId() string {
 }
 
 type Rack struct {
-	state        protoimpl.MessageState `protogen:"open.v1"`
-	Info         *DeviceInfo            `protobuf:"bytes,1,opt,name=info,proto3" json:"info,omitempty"`
-	Location     *Location              `protobuf:"bytes,2,opt,name=location,proto3" json:"location,omitempty"`
-	Components   []*Component           `protobuf:"bytes,3,rep,name=components,proto3" json:"components,omitempty"`
-	NvlDomainIds []*UUID                `protobuf:"bytes,4,rep,name=nvl_domain_ids,json=nvlDomainIds,proto3" json:"nvl_domain_ids,omitempty"` // Not set on responses: Core NVLink Domain IDs are strings, see nvl_domain_external_ids
-	TaskStats    *TaskStats             `protobuf:"bytes,5,opt,name=task_stats,json=taskStats,proto3" json:"task_stats,omitempty"`            // All active Tasks on this rack, including component-scoped Tasks.
-	ExternalId   string                 `protobuf:"bytes,6,opt,name=external_id,json=externalId,proto3" json:"external_id,omitempty"`
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	Info       *DeviceInfo            `protobuf:"bytes,1,opt,name=info,proto3" json:"info,omitempty"`
+	Location   *Location              `protobuf:"bytes,2,opt,name=location,proto3" json:"location,omitempty"`
+	Components []*Component           `protobuf:"bytes,3,rep,name=components,proto3" json:"components,omitempty"`
+	TaskStats  *TaskStats             `protobuf:"bytes,5,opt,name=task_stats,json=taskStats,proto3" json:"task_stats,omitempty"` // All active Tasks on this rack, including component-scoped Tasks.
+	ExternalId string                 `protobuf:"bytes,6,opt,name=external_id,json=externalId,proto3" json:"external_id,omitempty"`
 	// Operability phase aggregated from component phases.
 	OperationStatus      Phase         `protobuf:"varint,7,opt,name=operation_status,json=operationStatus,proto3,enum=v1.Phase" json:"operation_status,omitempty"`
 	Health               *HealthReport `protobuf:"bytes,8,opt,name=health,proto3" json:"health,omitempty"`                                                              // Latest Core aggregate health snapshot mirrored by inventory sync.
@@ -2890,13 +2881,6 @@ func (x *Rack) GetComponents() []*Component {
 	return nil
 }
 
-func (x *Rack) GetNvlDomainIds() []*UUID {
-	if x != nil {
-		return x.NvlDomainIds
-	}
-	return nil
-}
-
 func (x *Rack) GetTaskStats() *TaskStats {
 	if x != nil {
 		return x.TaskStats
@@ -2946,58 +2930,6 @@ func (x *Rack) GetOperationStatusDetails() *RackOperationStatusDetails {
 	return nil
 }
 
-type Identifier struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Id            *UUID                  `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
-	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *Identifier) Reset() {
-	*x = Identifier{}
-	mi := &file_flow_proto_msgTypes[10]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *Identifier) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*Identifier) ProtoMessage() {}
-
-func (x *Identifier) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[10]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use Identifier.ProtoReflect.Descriptor instead.
-func (*Identifier) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{10}
-}
-
-func (x *Identifier) GetId() *UUID {
-	if x != nil {
-		return x.Id
-	}
-	return nil
-}
-
-func (x *Identifier) GetName() string {
-	if x != nil {
-		return x.Name
-	}
-	return ""
-}
-
 // OperationTargetSpec contains targets for an operation.
 // Supports rack-level or NVLink-domain targeting (with optional type filtering),
 // or component-level targeting (by UUID or external reference), but not more
@@ -3016,7 +2948,7 @@ type OperationTargetSpec struct {
 
 func (x *OperationTargetSpec) Reset() {
 	*x = OperationTargetSpec{}
-	mi := &file_flow_proto_msgTypes[11]
+	mi := &file_flow_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3028,7 +2960,7 @@ func (x *OperationTargetSpec) String() string {
 func (*OperationTargetSpec) ProtoMessage() {}
 
 func (x *OperationTargetSpec) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[11]
+	mi := &file_flow_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3041,7 +2973,7 @@ func (x *OperationTargetSpec) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OperationTargetSpec.ProtoReflect.Descriptor instead.
 func (*OperationTargetSpec) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{11}
+	return file_flow_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *OperationTargetSpec) GetTargets() isOperationTargetSpec_Targets {
@@ -3110,7 +3042,7 @@ type RackTargets struct {
 
 func (x *RackTargets) Reset() {
 	*x = RackTargets{}
-	mi := &file_flow_proto_msgTypes[12]
+	mi := &file_flow_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3122,7 +3054,7 @@ func (x *RackTargets) String() string {
 func (*RackTargets) ProtoMessage() {}
 
 func (x *RackTargets) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[12]
+	mi := &file_flow_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3135,7 +3067,7 @@ func (x *RackTargets) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RackTargets.ProtoReflect.Descriptor instead.
 func (*RackTargets) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{12}
+	return file_flow_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *RackTargets) GetTargets() []*RackTarget {
@@ -3155,7 +3087,7 @@ type ComponentTargets struct {
 
 func (x *ComponentTargets) Reset() {
 	*x = ComponentTargets{}
-	mi := &file_flow_proto_msgTypes[13]
+	mi := &file_flow_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3167,7 +3099,7 @@ func (x *ComponentTargets) String() string {
 func (*ComponentTargets) ProtoMessage() {}
 
 func (x *ComponentTargets) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[13]
+	mi := &file_flow_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3180,7 +3112,7 @@ func (x *ComponentTargets) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ComponentTargets.ProtoReflect.Descriptor instead.
 func (*ComponentTargets) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{13}
+	return file_flow_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *ComponentTargets) GetTargets() []*ComponentTarget {
@@ -3200,7 +3132,7 @@ type ComponentTypes struct {
 
 func (x *ComponentTypes) Reset() {
 	*x = ComponentTypes{}
-	mi := &file_flow_proto_msgTypes[14]
+	mi := &file_flow_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3212,7 +3144,7 @@ func (x *ComponentTypes) String() string {
 func (*ComponentTypes) ProtoMessage() {}
 
 func (x *ComponentTypes) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[14]
+	mi := &file_flow_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3225,7 +3157,7 @@ func (x *ComponentTypes) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ComponentTypes.ProtoReflect.Descriptor instead.
 func (*ComponentTypes) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{14}
+	return file_flow_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *ComponentTypes) GetTypes() []ComponentType {
@@ -3250,7 +3182,7 @@ type ComponentFilter struct {
 
 func (x *ComponentFilter) Reset() {
 	*x = ComponentFilter{}
-	mi := &file_flow_proto_msgTypes[15]
+	mi := &file_flow_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3262,7 +3194,7 @@ func (x *ComponentFilter) String() string {
 func (*ComponentFilter) ProtoMessage() {}
 
 func (x *ComponentFilter) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[15]
+	mi := &file_flow_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3275,7 +3207,7 @@ func (x *ComponentFilter) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ComponentFilter.ProtoReflect.Descriptor instead.
 func (*ComponentFilter) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{15}
+	return file_flow_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *ComponentFilter) GetFilter() isComponentFilter_Filter {
@@ -3329,7 +3261,7 @@ type ComponentsByType struct {
 
 func (x *ComponentsByType) Reset() {
 	*x = ComponentsByType{}
-	mi := &file_flow_proto_msgTypes[16]
+	mi := &file_flow_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3341,7 +3273,7 @@ func (x *ComponentsByType) String() string {
 func (*ComponentsByType) ProtoMessage() {}
 
 func (x *ComponentsByType) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[16]
+	mi := &file_flow_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3354,7 +3286,7 @@ func (x *ComponentsByType) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ComponentsByType.ProtoReflect.Descriptor instead.
 func (*ComponentsByType) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{16}
+	return file_flow_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *ComponentsByType) GetGroups() []*ComponentsForType {
@@ -3375,7 +3307,7 @@ type ComponentsForType struct {
 
 func (x *ComponentsForType) Reset() {
 	*x = ComponentsForType{}
-	mi := &file_flow_proto_msgTypes[17]
+	mi := &file_flow_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3387,7 +3319,7 @@ func (x *ComponentsForType) String() string {
 func (*ComponentsForType) ProtoMessage() {}
 
 func (x *ComponentsForType) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[17]
+	mi := &file_flow_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3400,7 +3332,7 @@ func (x *ComponentsForType) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ComponentsForType.ProtoReflect.Descriptor instead.
 func (*ComponentsForType) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{17}
+	return file_flow_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *ComponentsForType) GetType() ComponentType {
@@ -3435,7 +3367,7 @@ type RackTarget struct {
 
 func (x *RackTarget) Reset() {
 	*x = RackTarget{}
-	mi := &file_flow_proto_msgTypes[18]
+	mi := &file_flow_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3447,7 +3379,7 @@ func (x *RackTarget) String() string {
 func (*RackTarget) ProtoMessage() {}
 
 func (x *RackTarget) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[18]
+	mi := &file_flow_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3460,7 +3392,7 @@ func (x *RackTarget) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RackTarget.ProtoReflect.Descriptor instead.
 func (*RackTarget) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{18}
+	return file_flow_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *RackTarget) GetIdentifier() isRackTarget_Identifier {
@@ -3540,7 +3472,7 @@ type ComponentTarget struct {
 
 func (x *ComponentTarget) Reset() {
 	*x = ComponentTarget{}
-	mi := &file_flow_proto_msgTypes[19]
+	mi := &file_flow_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3552,7 +3484,7 @@ func (x *ComponentTarget) String() string {
 func (*ComponentTarget) ProtoMessage() {}
 
 func (x *ComponentTarget) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[19]
+	mi := &file_flow_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3565,7 +3497,7 @@ func (x *ComponentTarget) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ComponentTarget.ProtoReflect.Descriptor instead.
 func (*ComponentTarget) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{19}
+	return file_flow_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *ComponentTarget) GetIdentifier() isComponentTarget_Identifier {
@@ -3620,7 +3552,7 @@ type ExternalRef struct {
 
 func (x *ExternalRef) Reset() {
 	*x = ExternalRef{}
-	mi := &file_flow_proto_msgTypes[20]
+	mi := &file_flow_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3632,7 +3564,7 @@ func (x *ExternalRef) String() string {
 func (*ExternalRef) ProtoMessage() {}
 
 func (x *ExternalRef) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[20]
+	mi := &file_flow_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3645,7 +3577,7 @@ func (x *ExternalRef) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExternalRef.ProtoReflect.Descriptor instead.
 func (*ExternalRef) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{20}
+	return file_flow_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *ExternalRef) GetType() ComponentType {
@@ -3662,66 +3594,6 @@ func (x *ExternalRef) GetId() string {
 	return ""
 }
 
-type NVLDomain struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Identifier    *Identifier            `protobuf:"bytes,1,opt,name=identifier,proto3" json:"identifier,omitempty"`
-	ExternalId    *string                `protobuf:"bytes,2,opt,name=external_id,json=externalId,proto3,oneof" json:"external_id,omitempty"`
-	NmxcClusterId *string                `protobuf:"bytes,3,opt,name=nmxc_cluster_id,json=nmxcClusterId,proto3,oneof" json:"nmxc_cluster_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *NVLDomain) Reset() {
-	*x = NVLDomain{}
-	mi := &file_flow_proto_msgTypes[21]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *NVLDomain) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*NVLDomain) ProtoMessage() {}
-
-func (x *NVLDomain) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[21]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use NVLDomain.ProtoReflect.Descriptor instead.
-func (*NVLDomain) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{21}
-}
-
-func (x *NVLDomain) GetIdentifier() *Identifier {
-	if x != nil {
-		return x.Identifier
-	}
-	return nil
-}
-
-func (x *NVLDomain) GetExternalId() string {
-	if x != nil && x.ExternalId != nil {
-		return *x.ExternalId
-	}
-	return ""
-}
-
-func (x *NVLDomain) GetNmxcClusterId() string {
-	if x != nil && x.NmxcClusterId != nil {
-		return *x.NmxcClusterId
-	}
-	return ""
-}
-
 type Pagination struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Offset        int32                  `protobuf:"varint,1,opt,name=offset,proto3" json:"offset,omitempty"`
@@ -3732,7 +3604,7 @@ type Pagination struct {
 
 func (x *Pagination) Reset() {
 	*x = Pagination{}
-	mi := &file_flow_proto_msgTypes[22]
+	mi := &file_flow_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3744,7 +3616,7 @@ func (x *Pagination) String() string {
 func (*Pagination) ProtoMessage() {}
 
 func (x *Pagination) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[22]
+	mi := &file_flow_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3757,7 +3629,7 @@ func (x *Pagination) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Pagination.ProtoReflect.Descriptor instead.
 func (*Pagination) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{22}
+	return file_flow_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *Pagination) GetOffset() int32 {
@@ -3785,7 +3657,7 @@ type StringQueryInfo struct {
 
 func (x *StringQueryInfo) Reset() {
 	*x = StringQueryInfo{}
-	mi := &file_flow_proto_msgTypes[23]
+	mi := &file_flow_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3797,7 +3669,7 @@ func (x *StringQueryInfo) String() string {
 func (*StringQueryInfo) ProtoMessage() {}
 
 func (x *StringQueryInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[23]
+	mi := &file_flow_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3810,7 +3682,7 @@ func (x *StringQueryInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StringQueryInfo.ProtoReflect.Descriptor instead.
 func (*StringQueryInfo) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{23}
+	return file_flow_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *StringQueryInfo) GetPatterns() []string {
@@ -3849,7 +3721,7 @@ type Filter struct {
 
 func (x *Filter) Reset() {
 	*x = Filter{}
-	mi := &file_flow_proto_msgTypes[24]
+	mi := &file_flow_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3861,7 +3733,7 @@ func (x *Filter) String() string {
 func (*Filter) ProtoMessage() {}
 
 func (x *Filter) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[24]
+	mi := &file_flow_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3874,7 +3746,7 @@ func (x *Filter) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Filter.ProtoReflect.Descriptor instead.
 func (*Filter) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{24}
+	return file_flow_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *Filter) GetField() isFilter_Field {
@@ -3940,7 +3812,7 @@ type OrderBy struct {
 
 func (x *OrderBy) Reset() {
 	*x = OrderBy{}
-	mi := &file_flow_proto_msgTypes[25]
+	mi := &file_flow_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3952,7 +3824,7 @@ func (x *OrderBy) String() string {
 func (*OrderBy) ProtoMessage() {}
 
 func (x *OrderBy) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[25]
+	mi := &file_flow_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3965,7 +3837,7 @@ func (x *OrderBy) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OrderBy.ProtoReflect.Descriptor instead.
 func (*OrderBy) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{25}
+	return file_flow_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *OrderBy) GetField() isOrderBy_Field {
@@ -4044,7 +3916,7 @@ type Task struct {
 
 func (x *Task) Reset() {
 	*x = Task{}
-	mi := &file_flow_proto_msgTypes[26]
+	mi := &file_flow_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4056,7 +3928,7 @@ func (x *Task) String() string {
 func (*Task) ProtoMessage() {}
 
 func (x *Task) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[26]
+	mi := &file_flow_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4069,7 +3941,7 @@ func (x *Task) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Task.ProtoReflect.Descriptor instead.
 func (*Task) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{26}
+	return file_flow_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *Task) GetId() *UUID {
@@ -4193,7 +4065,7 @@ type CreateExpectedRackRequest struct {
 
 func (x *CreateExpectedRackRequest) Reset() {
 	*x = CreateExpectedRackRequest{}
-	mi := &file_flow_proto_msgTypes[27]
+	mi := &file_flow_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4205,7 +4077,7 @@ func (x *CreateExpectedRackRequest) String() string {
 func (*CreateExpectedRackRequest) ProtoMessage() {}
 
 func (x *CreateExpectedRackRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[27]
+	mi := &file_flow_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4218,7 +4090,7 @@ func (x *CreateExpectedRackRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateExpectedRackRequest.ProtoReflect.Descriptor instead.
 func (*CreateExpectedRackRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{27}
+	return file_flow_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *CreateExpectedRackRequest) GetRack() *Rack {
@@ -4237,7 +4109,7 @@ type CreateExpectedRackResponse struct {
 
 func (x *CreateExpectedRackResponse) Reset() {
 	*x = CreateExpectedRackResponse{}
-	mi := &file_flow_proto_msgTypes[28]
+	mi := &file_flow_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4249,7 +4121,7 @@ func (x *CreateExpectedRackResponse) String() string {
 func (*CreateExpectedRackResponse) ProtoMessage() {}
 
 func (x *CreateExpectedRackResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[28]
+	mi := &file_flow_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4262,7 +4134,7 @@ func (x *CreateExpectedRackResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateExpectedRackResponse.ProtoReflect.Descriptor instead.
 func (*CreateExpectedRackResponse) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{28}
+	return file_flow_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *CreateExpectedRackResponse) GetId() *UUID {
@@ -4282,7 +4154,7 @@ type GetRackInfoByIDRequest struct {
 
 func (x *GetRackInfoByIDRequest) Reset() {
 	*x = GetRackInfoByIDRequest{}
-	mi := &file_flow_proto_msgTypes[29]
+	mi := &file_flow_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4294,7 +4166,7 @@ func (x *GetRackInfoByIDRequest) String() string {
 func (*GetRackInfoByIDRequest) ProtoMessage() {}
 
 func (x *GetRackInfoByIDRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[29]
+	mi := &file_flow_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4307,7 +4179,7 @@ func (x *GetRackInfoByIDRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetRackInfoByIDRequest.ProtoReflect.Descriptor instead.
 func (*GetRackInfoByIDRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{29}
+	return file_flow_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *GetRackInfoByIDRequest) GetId() *UUID {
@@ -4334,7 +4206,7 @@ type GetRackInfoBySerialRequest struct {
 
 func (x *GetRackInfoBySerialRequest) Reset() {
 	*x = GetRackInfoBySerialRequest{}
-	mi := &file_flow_proto_msgTypes[30]
+	mi := &file_flow_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4346,7 +4218,7 @@ func (x *GetRackInfoBySerialRequest) String() string {
 func (*GetRackInfoBySerialRequest) ProtoMessage() {}
 
 func (x *GetRackInfoBySerialRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[30]
+	mi := &file_flow_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4359,7 +4231,7 @@ func (x *GetRackInfoBySerialRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetRackInfoBySerialRequest.ProtoReflect.Descriptor instead.
 func (*GetRackInfoBySerialRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{30}
+	return file_flow_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *GetRackInfoBySerialRequest) GetSerialInfo() *DeviceSerialInfo {
@@ -4385,7 +4257,7 @@ type GetRackInfoResponse struct {
 
 func (x *GetRackInfoResponse) Reset() {
 	*x = GetRackInfoResponse{}
-	mi := &file_flow_proto_msgTypes[31]
+	mi := &file_flow_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4397,7 +4269,7 @@ func (x *GetRackInfoResponse) String() string {
 func (*GetRackInfoResponse) ProtoMessage() {}
 
 func (x *GetRackInfoResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[31]
+	mi := &file_flow_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4410,7 +4282,7 @@ func (x *GetRackInfoResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetRackInfoResponse.ProtoReflect.Descriptor instead.
 func (*GetRackInfoResponse) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{31}
+	return file_flow_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *GetRackInfoResponse) GetRack() *Rack {
@@ -4429,7 +4301,7 @@ type PatchRackRequest struct {
 
 func (x *PatchRackRequest) Reset() {
 	*x = PatchRackRequest{}
-	mi := &file_flow_proto_msgTypes[32]
+	mi := &file_flow_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4441,7 +4313,7 @@ func (x *PatchRackRequest) String() string {
 func (*PatchRackRequest) ProtoMessage() {}
 
 func (x *PatchRackRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[32]
+	mi := &file_flow_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4454,7 +4326,7 @@ func (x *PatchRackRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PatchRackRequest.ProtoReflect.Descriptor instead.
 func (*PatchRackRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{32}
+	return file_flow_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *PatchRackRequest) GetRack() *Rack {
@@ -4473,7 +4345,7 @@ type PatchRackResponse struct {
 
 func (x *PatchRackResponse) Reset() {
 	*x = PatchRackResponse{}
-	mi := &file_flow_proto_msgTypes[33]
+	mi := &file_flow_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4485,7 +4357,7 @@ func (x *PatchRackResponse) String() string {
 func (*PatchRackResponse) ProtoMessage() {}
 
 func (x *PatchRackResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[33]
+	mi := &file_flow_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4498,7 +4370,7 @@ func (x *PatchRackResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PatchRackResponse.ProtoReflect.Descriptor instead.
 func (*PatchRackResponse) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{33}
+	return file_flow_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *PatchRackResponse) GetReport() string {
@@ -4518,7 +4390,7 @@ type GetComponentInfoByIDRequest struct {
 
 func (x *GetComponentInfoByIDRequest) Reset() {
 	*x = GetComponentInfoByIDRequest{}
-	mi := &file_flow_proto_msgTypes[34]
+	mi := &file_flow_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4530,7 +4402,7 @@ func (x *GetComponentInfoByIDRequest) String() string {
 func (*GetComponentInfoByIDRequest) ProtoMessage() {}
 
 func (x *GetComponentInfoByIDRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[34]
+	mi := &file_flow_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4543,7 +4415,7 @@ func (x *GetComponentInfoByIDRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetComponentInfoByIDRequest.ProtoReflect.Descriptor instead.
 func (*GetComponentInfoByIDRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{34}
+	return file_flow_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *GetComponentInfoByIDRequest) GetId() *UUID {
@@ -4570,7 +4442,7 @@ type GetComponentInfoBySerialRequest struct {
 
 func (x *GetComponentInfoBySerialRequest) Reset() {
 	*x = GetComponentInfoBySerialRequest{}
-	mi := &file_flow_proto_msgTypes[35]
+	mi := &file_flow_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4582,7 +4454,7 @@ func (x *GetComponentInfoBySerialRequest) String() string {
 func (*GetComponentInfoBySerialRequest) ProtoMessage() {}
 
 func (x *GetComponentInfoBySerialRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[35]
+	mi := &file_flow_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4595,7 +4467,7 @@ func (x *GetComponentInfoBySerialRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetComponentInfoBySerialRequest.ProtoReflect.Descriptor instead.
 func (*GetComponentInfoBySerialRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{35}
+	return file_flow_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *GetComponentInfoBySerialRequest) GetSerialInfo() *DeviceSerialInfo {
@@ -4622,7 +4494,7 @@ type GetComponentInfoResponse struct {
 
 func (x *GetComponentInfoResponse) Reset() {
 	*x = GetComponentInfoResponse{}
-	mi := &file_flow_proto_msgTypes[36]
+	mi := &file_flow_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4634,7 +4506,7 @@ func (x *GetComponentInfoResponse) String() string {
 func (*GetComponentInfoResponse) ProtoMessage() {}
 
 func (x *GetComponentInfoResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[36]
+	mi := &file_flow_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4647,7 +4519,7 @@ func (x *GetComponentInfoResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetComponentInfoResponse.ProtoReflect.Descriptor instead.
 func (*GetComponentInfoResponse) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{36}
+	return file_flow_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *GetComponentInfoResponse) GetComponent() *Component {
@@ -4678,7 +4550,7 @@ type GetListOfRacksRequest struct {
 
 func (x *GetListOfRacksRequest) Reset() {
 	*x = GetListOfRacksRequest{}
-	mi := &file_flow_proto_msgTypes[37]
+	mi := &file_flow_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4690,7 +4562,7 @@ func (x *GetListOfRacksRequest) String() string {
 func (*GetListOfRacksRequest) ProtoMessage() {}
 
 func (x *GetListOfRacksRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[37]
+	mi := &file_flow_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4703,7 +4575,7 @@ func (x *GetListOfRacksRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetListOfRacksRequest.ProtoReflect.Descriptor instead.
 func (*GetListOfRacksRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{37}
+	return file_flow_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *GetListOfRacksRequest) GetFilters() []*Filter {
@@ -4751,7 +4623,7 @@ type GetListOfRacksResponse struct {
 
 func (x *GetListOfRacksResponse) Reset() {
 	*x = GetListOfRacksResponse{}
-	mi := &file_flow_proto_msgTypes[38]
+	mi := &file_flow_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4763,7 +4635,7 @@ func (x *GetListOfRacksResponse) String() string {
 func (*GetListOfRacksResponse) ProtoMessage() {}
 
 func (x *GetListOfRacksResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[38]
+	mi := &file_flow_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4776,7 +4648,7 @@ func (x *GetListOfRacksResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetListOfRacksResponse.ProtoReflect.Descriptor instead.
 func (*GetListOfRacksResponse) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{38}
+	return file_flow_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *GetListOfRacksResponse) GetRacks() []*Rack {
@@ -4793,295 +4665,6 @@ func (x *GetListOfRacksResponse) GetTotal() int32 {
 	return 0
 }
 
-type CreateNVLDomainRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	NvlDomain     *NVLDomain             `protobuf:"bytes,1,opt,name=nvl_domain,json=nvlDomain,proto3" json:"nvl_domain,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *CreateNVLDomainRequest) Reset() {
-	*x = CreateNVLDomainRequest{}
-	mi := &file_flow_proto_msgTypes[39]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *CreateNVLDomainRequest) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*CreateNVLDomainRequest) ProtoMessage() {}
-
-func (x *CreateNVLDomainRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[39]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use CreateNVLDomainRequest.ProtoReflect.Descriptor instead.
-func (*CreateNVLDomainRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{39}
-}
-
-func (x *CreateNVLDomainRequest) GetNvlDomain() *NVLDomain {
-	if x != nil {
-		return x.NvlDomain
-	}
-	return nil
-}
-
-type CreateNVLDomainResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Id            *UUID                  `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *CreateNVLDomainResponse) Reset() {
-	*x = CreateNVLDomainResponse{}
-	mi := &file_flow_proto_msgTypes[40]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *CreateNVLDomainResponse) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*CreateNVLDomainResponse) ProtoMessage() {}
-
-func (x *CreateNVLDomainResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[40]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use CreateNVLDomainResponse.ProtoReflect.Descriptor instead.
-func (*CreateNVLDomainResponse) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{40}
-}
-
-func (x *CreateNVLDomainResponse) GetId() *UUID {
-	if x != nil {
-		return x.Id
-	}
-	return nil
-}
-
-type AttachRacksToNVLDomainRequest struct {
-	state               protoimpl.MessageState `protogen:"open.v1"`
-	NvlDomainIdentifier *Identifier            `protobuf:"bytes,1,opt,name=nvl_domain_identifier,json=nvlDomainIdentifier,proto3" json:"nvl_domain_identifier,omitempty"`
-	RackIdentifiers     []*Identifier          `protobuf:"bytes,2,rep,name=rack_identifiers,json=rackIdentifiers,proto3" json:"rack_identifiers,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
-}
-
-func (x *AttachRacksToNVLDomainRequest) Reset() {
-	*x = AttachRacksToNVLDomainRequest{}
-	mi := &file_flow_proto_msgTypes[41]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *AttachRacksToNVLDomainRequest) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*AttachRacksToNVLDomainRequest) ProtoMessage() {}
-
-func (x *AttachRacksToNVLDomainRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[41]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use AttachRacksToNVLDomainRequest.ProtoReflect.Descriptor instead.
-func (*AttachRacksToNVLDomainRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{41}
-}
-
-func (x *AttachRacksToNVLDomainRequest) GetNvlDomainIdentifier() *Identifier {
-	if x != nil {
-		return x.NvlDomainIdentifier
-	}
-	return nil
-}
-
-func (x *AttachRacksToNVLDomainRequest) GetRackIdentifiers() []*Identifier {
-	if x != nil {
-		return x.RackIdentifiers
-	}
-	return nil
-}
-
-type DetachRacksFromNVLDomainRequest struct {
-	state           protoimpl.MessageState `protogen:"open.v1"`
-	RackIdentifiers []*Identifier          `protobuf:"bytes,1,rep,name=rack_identifiers,json=rackIdentifiers,proto3" json:"rack_identifiers,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
-}
-
-func (x *DetachRacksFromNVLDomainRequest) Reset() {
-	*x = DetachRacksFromNVLDomainRequest{}
-	mi := &file_flow_proto_msgTypes[42]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *DetachRacksFromNVLDomainRequest) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*DetachRacksFromNVLDomainRequest) ProtoMessage() {}
-
-func (x *DetachRacksFromNVLDomainRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[42]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use DetachRacksFromNVLDomainRequest.ProtoReflect.Descriptor instead.
-func (*DetachRacksFromNVLDomainRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{42}
-}
-
-func (x *DetachRacksFromNVLDomainRequest) GetRackIdentifiers() []*Identifier {
-	if x != nil {
-		return x.RackIdentifiers
-	}
-	return nil
-}
-
-type GetListOfNVLDomainsRequest struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	Info  *StringQueryInfo       `protobuf:"bytes,1,opt,name=info,proto3" json:"info,omitempty"`
-	// Results are ordered by name ascending, then UUID ascending.
-	Pagination    *Pagination `protobuf:"bytes,2,opt,name=pagination,proto3,oneof" json:"pagination,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *GetListOfNVLDomainsRequest) Reset() {
-	*x = GetListOfNVLDomainsRequest{}
-	mi := &file_flow_proto_msgTypes[43]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *GetListOfNVLDomainsRequest) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*GetListOfNVLDomainsRequest) ProtoMessage() {}
-
-func (x *GetListOfNVLDomainsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[43]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use GetListOfNVLDomainsRequest.ProtoReflect.Descriptor instead.
-func (*GetListOfNVLDomainsRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{43}
-}
-
-func (x *GetListOfNVLDomainsRequest) GetInfo() *StringQueryInfo {
-	if x != nil {
-		return x.Info
-	}
-	return nil
-}
-
-func (x *GetListOfNVLDomainsRequest) GetPagination() *Pagination {
-	if x != nil {
-		return x.Pagination
-	}
-	return nil
-}
-
-type GetListOfNVLDomainsResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	NvlDomains    []*NVLDomain           `protobuf:"bytes,1,rep,name=nvl_domains,json=nvlDomains,proto3" json:"nvl_domains,omitempty"`
-	Total         int32                  `protobuf:"varint,2,opt,name=total,proto3" json:"total,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *GetListOfNVLDomainsResponse) Reset() {
-	*x = GetListOfNVLDomainsResponse{}
-	mi := &file_flow_proto_msgTypes[44]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *GetListOfNVLDomainsResponse) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*GetListOfNVLDomainsResponse) ProtoMessage() {}
-
-func (x *GetListOfNVLDomainsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[44]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use GetListOfNVLDomainsResponse.ProtoReflect.Descriptor instead.
-func (*GetListOfNVLDomainsResponse) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{44}
-}
-
-func (x *GetListOfNVLDomainsResponse) GetNvlDomains() []*NVLDomain {
-	if x != nil {
-		return x.NvlDomains
-	}
-	return nil
-}
-
-func (x *GetListOfNVLDomainsResponse) GetTotal() int32 {
-	if x != nil {
-		return x.Total
-	}
-	return 0
-}
-
 type GetNVLinkDomainRequest struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
 	Id             string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
@@ -5092,7 +4675,7 @@ type GetNVLinkDomainRequest struct {
 
 func (x *GetNVLinkDomainRequest) Reset() {
 	*x = GetNVLinkDomainRequest{}
-	mi := &file_flow_proto_msgTypes[45]
+	mi := &file_flow_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5104,7 +4687,7 @@ func (x *GetNVLinkDomainRequest) String() string {
 func (*GetNVLinkDomainRequest) ProtoMessage() {}
 
 func (x *GetNVLinkDomainRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[45]
+	mi := &file_flow_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5117,7 +4700,7 @@ func (x *GetNVLinkDomainRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetNVLinkDomainRequest.ProtoReflect.Descriptor instead.
 func (*GetNVLinkDomainRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{45}
+	return file_flow_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *GetNVLinkDomainRequest) GetId() string {
@@ -5165,7 +4748,7 @@ type NVLinkDomain struct {
 
 func (x *NVLinkDomain) Reset() {
 	*x = NVLinkDomain{}
-	mi := &file_flow_proto_msgTypes[46]
+	mi := &file_flow_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5177,7 +4760,7 @@ func (x *NVLinkDomain) String() string {
 func (*NVLinkDomain) ProtoMessage() {}
 
 func (x *NVLinkDomain) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[46]
+	mi := &file_flow_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5190,7 +4773,7 @@ func (x *NVLinkDomain) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NVLinkDomain.ProtoReflect.Descriptor instead.
 func (*NVLinkDomain) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{46}
+	return file_flow_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *NVLinkDomain) GetId() string {
@@ -5285,7 +4868,7 @@ type NVLinkDomainMember struct {
 
 func (x *NVLinkDomainMember) Reset() {
 	*x = NVLinkDomainMember{}
-	mi := &file_flow_proto_msgTypes[47]
+	mi := &file_flow_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5297,7 +4880,7 @@ func (x *NVLinkDomainMember) String() string {
 func (*NVLinkDomainMember) ProtoMessage() {}
 
 func (x *NVLinkDomainMember) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[47]
+	mi := &file_flow_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5310,7 +4893,7 @@ func (x *NVLinkDomainMember) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NVLinkDomainMember.ProtoReflect.Descriptor instead.
 func (*NVLinkDomainMember) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{47}
+	return file_flow_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *NVLinkDomainMember) GetRackIndex() uint32 {
@@ -5350,7 +4933,7 @@ type DeleteNVLinkDomainRequest struct {
 
 func (x *DeleteNVLinkDomainRequest) Reset() {
 	*x = DeleteNVLinkDomainRequest{}
-	mi := &file_flow_proto_msgTypes[48]
+	mi := &file_flow_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5362,7 +4945,7 @@ func (x *DeleteNVLinkDomainRequest) String() string {
 func (*DeleteNVLinkDomainRequest) ProtoMessage() {}
 
 func (x *DeleteNVLinkDomainRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[48]
+	mi := &file_flow_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5375,7 +4958,7 @@ func (x *DeleteNVLinkDomainRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteNVLinkDomainRequest.ProtoReflect.Descriptor instead.
 func (*DeleteNVLinkDomainRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{48}
+	return file_flow_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *DeleteNVLinkDomainRequest) GetId() string {
@@ -5394,7 +4977,7 @@ type GetNVLinkDomainResponse struct {
 
 func (x *GetNVLinkDomainResponse) Reset() {
 	*x = GetNVLinkDomainResponse{}
-	mi := &file_flow_proto_msgTypes[49]
+	mi := &file_flow_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5406,7 +4989,7 @@ func (x *GetNVLinkDomainResponse) String() string {
 func (*GetNVLinkDomainResponse) ProtoMessage() {}
 
 func (x *GetNVLinkDomainResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[49]
+	mi := &file_flow_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5419,7 +5002,7 @@ func (x *GetNVLinkDomainResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetNVLinkDomainResponse.ProtoReflect.Descriptor instead.
 func (*GetNVLinkDomainResponse) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{49}
+	return file_flow_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *GetNVLinkDomainResponse) GetDomain() *NVLinkDomain {
@@ -5442,7 +5025,7 @@ type GetListOfNVLinkDomainsRequest struct {
 
 func (x *GetListOfNVLinkDomainsRequest) Reset() {
 	*x = GetListOfNVLinkDomainsRequest{}
-	mi := &file_flow_proto_msgTypes[50]
+	mi := &file_flow_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5454,7 +5037,7 @@ func (x *GetListOfNVLinkDomainsRequest) String() string {
 func (*GetListOfNVLinkDomainsRequest) ProtoMessage() {}
 
 func (x *GetListOfNVLinkDomainsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[50]
+	mi := &file_flow_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5467,7 +5050,7 @@ func (x *GetListOfNVLinkDomainsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetListOfNVLinkDomainsRequest.ProtoReflect.Descriptor instead.
 func (*GetListOfNVLinkDomainsRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{50}
+	return file_flow_proto_rawDescGZIP(), []int{42}
 }
 
 func (x *GetListOfNVLinkDomainsRequest) GetInfo() *StringQueryInfo {
@@ -5508,7 +5091,7 @@ type GetListOfNVLinkDomainsResponse struct {
 
 func (x *GetListOfNVLinkDomainsResponse) Reset() {
 	*x = GetListOfNVLinkDomainsResponse{}
-	mi := &file_flow_proto_msgTypes[51]
+	mi := &file_flow_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5520,7 +5103,7 @@ func (x *GetListOfNVLinkDomainsResponse) String() string {
 func (*GetListOfNVLinkDomainsResponse) ProtoMessage() {}
 
 func (x *GetListOfNVLinkDomainsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[51]
+	mi := &file_flow_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5533,7 +5116,7 @@ func (x *GetListOfNVLinkDomainsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetListOfNVLinkDomainsResponse.ProtoReflect.Descriptor instead.
 func (*GetListOfNVLinkDomainsResponse) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{51}
+	return file_flow_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *GetListOfNVLinkDomainsResponse) GetDomains() []*NVLinkDomain {
@@ -5548,94 +5131,6 @@ func (x *GetListOfNVLinkDomainsResponse) GetTotal() int32 {
 		return x.Total
 	}
 	return 0
-}
-
-type GetRacksForNVLDomainRequest struct {
-	state               protoimpl.MessageState `protogen:"open.v1"`
-	NvlDomainIdentifier *Identifier            `protobuf:"bytes,1,opt,name=nvl_domain_identifier,json=nvlDomainIdentifier,proto3" json:"nvl_domain_identifier,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
-}
-
-func (x *GetRacksForNVLDomainRequest) Reset() {
-	*x = GetRacksForNVLDomainRequest{}
-	mi := &file_flow_proto_msgTypes[52]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *GetRacksForNVLDomainRequest) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*GetRacksForNVLDomainRequest) ProtoMessage() {}
-
-func (x *GetRacksForNVLDomainRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[52]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use GetRacksForNVLDomainRequest.ProtoReflect.Descriptor instead.
-func (*GetRacksForNVLDomainRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{52}
-}
-
-func (x *GetRacksForNVLDomainRequest) GetNvlDomainIdentifier() *Identifier {
-	if x != nil {
-		return x.NvlDomainIdentifier
-	}
-	return nil
-}
-
-type GetRacksForNVLDomainResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Racks         []*Rack                `protobuf:"bytes,1,rep,name=racks,proto3" json:"racks,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *GetRacksForNVLDomainResponse) Reset() {
-	*x = GetRacksForNVLDomainResponse{}
-	mi := &file_flow_proto_msgTypes[53]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *GetRacksForNVLDomainResponse) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*GetRacksForNVLDomainResponse) ProtoMessage() {}
-
-func (x *GetRacksForNVLDomainResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[53]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use GetRacksForNVLDomainResponse.ProtoReflect.Descriptor instead.
-func (*GetRacksForNVLDomainResponse) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{53}
-}
-
-func (x *GetRacksForNVLDomainResponse) GetRacks() []*Rack {
-	if x != nil {
-		return x.Racks
-	}
-	return nil
 }
 
 type UpgradeFirmwareRequest struct {
@@ -5693,7 +5188,7 @@ type UpgradeFirmwareRequest struct {
 
 func (x *UpgradeFirmwareRequest) Reset() {
 	*x = UpgradeFirmwareRequest{}
-	mi := &file_flow_proto_msgTypes[54]
+	mi := &file_flow_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5705,7 +5200,7 @@ func (x *UpgradeFirmwareRequest) String() string {
 func (*UpgradeFirmwareRequest) ProtoMessage() {}
 
 func (x *UpgradeFirmwareRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[54]
+	mi := &file_flow_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5718,7 +5213,7 @@ func (x *UpgradeFirmwareRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpgradeFirmwareRequest.ProtoReflect.Descriptor instead.
 func (*UpgradeFirmwareRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{54}
+	return file_flow_proto_rawDescGZIP(), []int{44}
 }
 
 func (x *UpgradeFirmwareRequest) GetTargetSpec() *OperationTargetSpec {
@@ -5834,7 +5329,7 @@ type FirmwareAuthenticationData struct {
 
 func (x *FirmwareAuthenticationData) Reset() {
 	*x = FirmwareAuthenticationData{}
-	mi := &file_flow_proto_msgTypes[55]
+	mi := &file_flow_proto_msgTypes[45]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5846,7 +5341,7 @@ func (x *FirmwareAuthenticationData) String() string {
 func (*FirmwareAuthenticationData) ProtoMessage() {}
 
 func (x *FirmwareAuthenticationData) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[55]
+	mi := &file_flow_proto_msgTypes[45]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5859,7 +5354,7 @@ func (x *FirmwareAuthenticationData) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FirmwareAuthenticationData.ProtoReflect.Descriptor instead.
 func (*FirmwareAuthenticationData) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{55}
+	return file_flow_proto_rawDescGZIP(), []int{45}
 }
 
 func (x *FirmwareAuthenticationData) GetValue() isFirmwareAuthenticationData_Value {
@@ -5917,7 +5412,7 @@ type PerComponentFirmwareAuthenticationData struct {
 
 func (x *PerComponentFirmwareAuthenticationData) Reset() {
 	*x = PerComponentFirmwareAuthenticationData{}
-	mi := &file_flow_proto_msgTypes[56]
+	mi := &file_flow_proto_msgTypes[46]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5929,7 +5424,7 @@ func (x *PerComponentFirmwareAuthenticationData) String() string {
 func (*PerComponentFirmwareAuthenticationData) ProtoMessage() {}
 
 func (x *PerComponentFirmwareAuthenticationData) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[56]
+	mi := &file_flow_proto_msgTypes[46]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5942,7 +5437,7 @@ func (x *PerComponentFirmwareAuthenticationData) ProtoReflect() protoreflect.Mes
 
 // Deprecated: Use PerComponentFirmwareAuthenticationData.ProtoReflect.Descriptor instead.
 func (*PerComponentFirmwareAuthenticationData) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{56}
+	return file_flow_proto_rawDescGZIP(), []int{46}
 }
 
 func (x *PerComponentFirmwareAuthenticationData) GetCompute() string {
@@ -5980,7 +5475,7 @@ type GetComponentsRequest struct {
 
 func (x *GetComponentsRequest) Reset() {
 	*x = GetComponentsRequest{}
-	mi := &file_flow_proto_msgTypes[57]
+	mi := &file_flow_proto_msgTypes[47]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5992,7 +5487,7 @@ func (x *GetComponentsRequest) String() string {
 func (*GetComponentsRequest) ProtoMessage() {}
 
 func (x *GetComponentsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[57]
+	mi := &file_flow_proto_msgTypes[47]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6005,7 +5500,7 @@ func (x *GetComponentsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetComponentsRequest.ProtoReflect.Descriptor instead.
 func (*GetComponentsRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{57}
+	return file_flow_proto_rawDescGZIP(), []int{47}
 }
 
 func (x *GetComponentsRequest) GetTargetSpec() *OperationTargetSpec {
@@ -6046,7 +5541,7 @@ type GetComponentsResponse struct {
 
 func (x *GetComponentsResponse) Reset() {
 	*x = GetComponentsResponse{}
-	mi := &file_flow_proto_msgTypes[58]
+	mi := &file_flow_proto_msgTypes[48]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6058,7 +5553,7 @@ func (x *GetComponentsResponse) String() string {
 func (*GetComponentsResponse) ProtoMessage() {}
 
 func (x *GetComponentsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[58]
+	mi := &file_flow_proto_msgTypes[48]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6071,7 +5566,7 @@ func (x *GetComponentsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetComponentsResponse.ProtoReflect.Descriptor instead.
 func (*GetComponentsResponse) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{58}
+	return file_flow_proto_rawDescGZIP(), []int{48}
 }
 
 func (x *GetComponentsResponse) GetComponents() []*Component {
@@ -6102,7 +5597,7 @@ type ValidateComponentsRequest struct {
 
 func (x *ValidateComponentsRequest) Reset() {
 	*x = ValidateComponentsRequest{}
-	mi := &file_flow_proto_msgTypes[59]
+	mi := &file_flow_proto_msgTypes[49]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6114,7 +5609,7 @@ func (x *ValidateComponentsRequest) String() string {
 func (*ValidateComponentsRequest) ProtoMessage() {}
 
 func (x *ValidateComponentsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[59]
+	mi := &file_flow_proto_msgTypes[49]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6127,7 +5622,7 @@ func (x *ValidateComponentsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ValidateComponentsRequest.ProtoReflect.Descriptor instead.
 func (*ValidateComponentsRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{59}
+	return file_flow_proto_rawDescGZIP(), []int{49}
 }
 
 func (x *ValidateComponentsRequest) GetTargetSpec() *OperationTargetSpec {
@@ -6173,7 +5668,7 @@ type ValidateComponentsResponse struct {
 
 func (x *ValidateComponentsResponse) Reset() {
 	*x = ValidateComponentsResponse{}
-	mi := &file_flow_proto_msgTypes[60]
+	mi := &file_flow_proto_msgTypes[50]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6185,7 +5680,7 @@ func (x *ValidateComponentsResponse) String() string {
 func (*ValidateComponentsResponse) ProtoMessage() {}
 
 func (x *ValidateComponentsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[60]
+	mi := &file_flow_proto_msgTypes[50]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6198,7 +5693,7 @@ func (x *ValidateComponentsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ValidateComponentsResponse.ProtoReflect.Descriptor instead.
 func (*ValidateComponentsResponse) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{60}
+	return file_flow_proto_rawDescGZIP(), []int{50}
 }
 
 func (x *ValidateComponentsResponse) GetDiffs() []*ComponentDiff {
@@ -6258,7 +5753,7 @@ type ComponentDiff struct {
 
 func (x *ComponentDiff) Reset() {
 	*x = ComponentDiff{}
-	mi := &file_flow_proto_msgTypes[61]
+	mi := &file_flow_proto_msgTypes[51]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6270,7 +5765,7 @@ func (x *ComponentDiff) String() string {
 func (*ComponentDiff) ProtoMessage() {}
 
 func (x *ComponentDiff) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[61]
+	mi := &file_flow_proto_msgTypes[51]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6283,7 +5778,7 @@ func (x *ComponentDiff) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ComponentDiff.ProtoReflect.Descriptor instead.
 func (*ComponentDiff) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{61}
+	return file_flow_proto_rawDescGZIP(), []int{51}
 }
 
 func (x *ComponentDiff) GetType() DiffType {
@@ -6346,7 +5841,7 @@ type FieldDiff struct {
 
 func (x *FieldDiff) Reset() {
 	*x = FieldDiff{}
-	mi := &file_flow_proto_msgTypes[62]
+	mi := &file_flow_proto_msgTypes[52]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6358,7 +5853,7 @@ func (x *FieldDiff) String() string {
 func (*FieldDiff) ProtoMessage() {}
 
 func (x *FieldDiff) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[62]
+	mi := &file_flow_proto_msgTypes[52]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6371,7 +5866,7 @@ func (x *FieldDiff) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FieldDiff.ProtoReflect.Descriptor instead.
 func (*FieldDiff) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{62}
+	return file_flow_proto_rawDescGZIP(), []int{52}
 }
 
 func (x *FieldDiff) GetFieldName() string {
@@ -6408,7 +5903,7 @@ type AddComponentRequest struct {
 
 func (x *AddComponentRequest) Reset() {
 	*x = AddComponentRequest{}
-	mi := &file_flow_proto_msgTypes[63]
+	mi := &file_flow_proto_msgTypes[53]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6420,7 +5915,7 @@ func (x *AddComponentRequest) String() string {
 func (*AddComponentRequest) ProtoMessage() {}
 
 func (x *AddComponentRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[63]
+	mi := &file_flow_proto_msgTypes[53]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6433,7 +5928,7 @@ func (x *AddComponentRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AddComponentRequest.ProtoReflect.Descriptor instead.
 func (*AddComponentRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{63}
+	return file_flow_proto_rawDescGZIP(), []int{53}
 }
 
 func (x *AddComponentRequest) GetComponent() *Component {
@@ -6452,7 +5947,7 @@ type AddComponentResponse struct {
 
 func (x *AddComponentResponse) Reset() {
 	*x = AddComponentResponse{}
-	mi := &file_flow_proto_msgTypes[64]
+	mi := &file_flow_proto_msgTypes[54]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6464,7 +5959,7 @@ func (x *AddComponentResponse) String() string {
 func (*AddComponentResponse) ProtoMessage() {}
 
 func (x *AddComponentResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[64]
+	mi := &file_flow_proto_msgTypes[54]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6477,7 +5972,7 @@ func (x *AddComponentResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AddComponentResponse.ProtoReflect.Descriptor instead.
 func (*AddComponentResponse) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{64}
+	return file_flow_proto_rawDescGZIP(), []int{54}
 }
 
 func (x *AddComponentResponse) GetComponent() *Component {
@@ -6497,7 +5992,7 @@ type DeleteComponentRequest struct {
 
 func (x *DeleteComponentRequest) Reset() {
 	*x = DeleteComponentRequest{}
-	mi := &file_flow_proto_msgTypes[65]
+	mi := &file_flow_proto_msgTypes[55]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6509,7 +6004,7 @@ func (x *DeleteComponentRequest) String() string {
 func (*DeleteComponentRequest) ProtoMessage() {}
 
 func (x *DeleteComponentRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[65]
+	mi := &file_flow_proto_msgTypes[55]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6522,7 +6017,7 @@ func (x *DeleteComponentRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteComponentRequest.ProtoReflect.Descriptor instead.
 func (*DeleteComponentRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{65}
+	return file_flow_proto_rawDescGZIP(), []int{55}
 }
 
 func (x *DeleteComponentRequest) GetId() *UUID {
@@ -6540,7 +6035,7 @@ type DeleteComponentResponse struct {
 
 func (x *DeleteComponentResponse) Reset() {
 	*x = DeleteComponentResponse{}
-	mi := &file_flow_proto_msgTypes[66]
+	mi := &file_flow_proto_msgTypes[56]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6552,7 +6047,7 @@ func (x *DeleteComponentResponse) String() string {
 func (*DeleteComponentResponse) ProtoMessage() {}
 
 func (x *DeleteComponentResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[66]
+	mi := &file_flow_proto_msgTypes[56]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6565,7 +6060,7 @@ func (x *DeleteComponentResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteComponentResponse.ProtoReflect.Descriptor instead.
 func (*DeleteComponentResponse) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{66}
+	return file_flow_proto_rawDescGZIP(), []int{56}
 }
 
 // DeleteRack - soft-delete a rack and cascade to its components
@@ -6578,7 +6073,7 @@ type DeleteRackRequest struct {
 
 func (x *DeleteRackRequest) Reset() {
 	*x = DeleteRackRequest{}
-	mi := &file_flow_proto_msgTypes[67]
+	mi := &file_flow_proto_msgTypes[57]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6590,7 +6085,7 @@ func (x *DeleteRackRequest) String() string {
 func (*DeleteRackRequest) ProtoMessage() {}
 
 func (x *DeleteRackRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[67]
+	mi := &file_flow_proto_msgTypes[57]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6603,7 +6098,7 @@ func (x *DeleteRackRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteRackRequest.ProtoReflect.Descriptor instead.
 func (*DeleteRackRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{67}
+	return file_flow_proto_rawDescGZIP(), []int{57}
 }
 
 func (x *DeleteRackRequest) GetId() *UUID {
@@ -6621,7 +6116,7 @@ type DeleteRackResponse struct {
 
 func (x *DeleteRackResponse) Reset() {
 	*x = DeleteRackResponse{}
-	mi := &file_flow_proto_msgTypes[68]
+	mi := &file_flow_proto_msgTypes[58]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6633,7 +6128,7 @@ func (x *DeleteRackResponse) String() string {
 func (*DeleteRackResponse) ProtoMessage() {}
 
 func (x *DeleteRackResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[68]
+	mi := &file_flow_proto_msgTypes[58]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6646,7 +6141,7 @@ func (x *DeleteRackResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteRackResponse.ProtoReflect.Descriptor instead.
 func (*DeleteRackResponse) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{68}
+	return file_flow_proto_rawDescGZIP(), []int{58}
 }
 
 // PurgeRack - permanently remove a soft-deleted rack and its components
@@ -6659,7 +6154,7 @@ type PurgeRackRequest struct {
 
 func (x *PurgeRackRequest) Reset() {
 	*x = PurgeRackRequest{}
-	mi := &file_flow_proto_msgTypes[69]
+	mi := &file_flow_proto_msgTypes[59]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6671,7 +6166,7 @@ func (x *PurgeRackRequest) String() string {
 func (*PurgeRackRequest) ProtoMessage() {}
 
 func (x *PurgeRackRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[69]
+	mi := &file_flow_proto_msgTypes[59]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6684,7 +6179,7 @@ func (x *PurgeRackRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PurgeRackRequest.ProtoReflect.Descriptor instead.
 func (*PurgeRackRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{69}
+	return file_flow_proto_rawDescGZIP(), []int{59}
 }
 
 func (x *PurgeRackRequest) GetId() *UUID {
@@ -6702,7 +6197,7 @@ type PurgeRackResponse struct {
 
 func (x *PurgeRackResponse) Reset() {
 	*x = PurgeRackResponse{}
-	mi := &file_flow_proto_msgTypes[70]
+	mi := &file_flow_proto_msgTypes[60]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6714,7 +6209,7 @@ func (x *PurgeRackResponse) String() string {
 func (*PurgeRackResponse) ProtoMessage() {}
 
 func (x *PurgeRackResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[70]
+	mi := &file_flow_proto_msgTypes[60]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6727,7 +6222,7 @@ func (x *PurgeRackResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PurgeRackResponse.ProtoReflect.Descriptor instead.
 func (*PurgeRackResponse) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{70}
+	return file_flow_proto_rawDescGZIP(), []int{60}
 }
 
 // PurgeComponent - permanently remove a soft-deleted component
@@ -6740,7 +6235,7 @@ type PurgeComponentRequest struct {
 
 func (x *PurgeComponentRequest) Reset() {
 	*x = PurgeComponentRequest{}
-	mi := &file_flow_proto_msgTypes[71]
+	mi := &file_flow_proto_msgTypes[61]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6752,7 +6247,7 @@ func (x *PurgeComponentRequest) String() string {
 func (*PurgeComponentRequest) ProtoMessage() {}
 
 func (x *PurgeComponentRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[71]
+	mi := &file_flow_proto_msgTypes[61]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6765,7 +6260,7 @@ func (x *PurgeComponentRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PurgeComponentRequest.ProtoReflect.Descriptor instead.
 func (*PurgeComponentRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{71}
+	return file_flow_proto_rawDescGZIP(), []int{61}
 }
 
 func (x *PurgeComponentRequest) GetId() *UUID {
@@ -6783,7 +6278,7 @@ type PurgeComponentResponse struct {
 
 func (x *PurgeComponentResponse) Reset() {
 	*x = PurgeComponentResponse{}
-	mi := &file_flow_proto_msgTypes[72]
+	mi := &file_flow_proto_msgTypes[62]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6795,7 +6290,7 @@ func (x *PurgeComponentResponse) String() string {
 func (*PurgeComponentResponse) ProtoMessage() {}
 
 func (x *PurgeComponentResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[72]
+	mi := &file_flow_proto_msgTypes[62]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6808,7 +6303,7 @@ func (x *PurgeComponentResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PurgeComponentResponse.ProtoReflect.Descriptor instead.
 func (*PurgeComponentResponse) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{72}
+	return file_flow_proto_rawDescGZIP(), []int{62}
 }
 
 // PatchComponent - update a single component's fields
@@ -6830,7 +6325,7 @@ type PatchComponentRequest struct {
 
 func (x *PatchComponentRequest) Reset() {
 	*x = PatchComponentRequest{}
-	mi := &file_flow_proto_msgTypes[73]
+	mi := &file_flow_proto_msgTypes[63]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6842,7 +6337,7 @@ func (x *PatchComponentRequest) String() string {
 func (*PatchComponentRequest) ProtoMessage() {}
 
 func (x *PatchComponentRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[73]
+	mi := &file_flow_proto_msgTypes[63]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6855,7 +6350,7 @@ func (x *PatchComponentRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PatchComponentRequest.ProtoReflect.Descriptor instead.
 func (*PatchComponentRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{73}
+	return file_flow_proto_rawDescGZIP(), []int{63}
 }
 
 func (x *PatchComponentRequest) GetId() *UUID {
@@ -6916,7 +6411,7 @@ type PatchComponentResponse struct {
 
 func (x *PatchComponentResponse) Reset() {
 	*x = PatchComponentResponse{}
-	mi := &file_flow_proto_msgTypes[74]
+	mi := &file_flow_proto_msgTypes[64]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6928,7 +6423,7 @@ func (x *PatchComponentResponse) String() string {
 func (*PatchComponentResponse) ProtoMessage() {}
 
 func (x *PatchComponentResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[74]
+	mi := &file_flow_proto_msgTypes[64]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6941,7 +6436,7 @@ func (x *PatchComponentResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PatchComponentResponse.ProtoReflect.Descriptor instead.
 func (*PatchComponentResponse) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{74}
+	return file_flow_proto_rawDescGZIP(), []int{64}
 }
 
 func (x *PatchComponentResponse) GetComponent() *Component {
@@ -6960,7 +6455,7 @@ type SubmitTaskResponse struct {
 
 func (x *SubmitTaskResponse) Reset() {
 	*x = SubmitTaskResponse{}
-	mi := &file_flow_proto_msgTypes[75]
+	mi := &file_flow_proto_msgTypes[65]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6972,7 +6467,7 @@ func (x *SubmitTaskResponse) String() string {
 func (*SubmitTaskResponse) ProtoMessage() {}
 
 func (x *SubmitTaskResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[75]
+	mi := &file_flow_proto_msgTypes[65]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6985,7 +6480,7 @@ func (x *SubmitTaskResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SubmitTaskResponse.ProtoReflect.Descriptor instead.
 func (*SubmitTaskResponse) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{75}
+	return file_flow_proto_rawDescGZIP(), []int{65}
 }
 
 func (x *SubmitTaskResponse) GetTaskIds() []*UUID {
@@ -7007,7 +6502,7 @@ type PreviewTaskResponse struct {
 
 func (x *PreviewTaskResponse) Reset() {
 	*x = PreviewTaskResponse{}
-	mi := &file_flow_proto_msgTypes[76]
+	mi := &file_flow_proto_msgTypes[66]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7019,7 +6514,7 @@ func (x *PreviewTaskResponse) String() string {
 func (*PreviewTaskResponse) ProtoMessage() {}
 
 func (x *PreviewTaskResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[76]
+	mi := &file_flow_proto_msgTypes[66]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7032,7 +6527,7 @@ func (x *PreviewTaskResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PreviewTaskResponse.ProtoReflect.Descriptor instead.
 func (*PreviewTaskResponse) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{76}
+	return file_flow_proto_rawDescGZIP(), []int{66}
 }
 
 func (x *PreviewTaskResponse) GetWouldBeTasks() []*WouldBeTask {
@@ -7055,7 +6550,7 @@ type WouldBeTaskComponent struct {
 
 func (x *WouldBeTaskComponent) Reset() {
 	*x = WouldBeTaskComponent{}
-	mi := &file_flow_proto_msgTypes[77]
+	mi := &file_flow_proto_msgTypes[67]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7067,7 +6562,7 @@ func (x *WouldBeTaskComponent) String() string {
 func (*WouldBeTaskComponent) ProtoMessage() {}
 
 func (x *WouldBeTaskComponent) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[77]
+	mi := &file_flow_proto_msgTypes[67]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7080,7 +6575,7 @@ func (x *WouldBeTaskComponent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WouldBeTaskComponent.ProtoReflect.Descriptor instead.
 func (*WouldBeTaskComponent) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{77}
+	return file_flow_proto_rawDescGZIP(), []int{67}
 }
 
 func (x *WouldBeTaskComponent) GetType() ComponentType {
@@ -7131,7 +6626,7 @@ type WouldBeTask struct {
 
 func (x *WouldBeTask) Reset() {
 	*x = WouldBeTask{}
-	mi := &file_flow_proto_msgTypes[78]
+	mi := &file_flow_proto_msgTypes[68]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7143,7 +6638,7 @@ func (x *WouldBeTask) String() string {
 func (*WouldBeTask) ProtoMessage() {}
 
 func (x *WouldBeTask) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[78]
+	mi := &file_flow_proto_msgTypes[68]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7156,7 +6651,7 @@ func (x *WouldBeTask) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WouldBeTask.ProtoReflect.Descriptor instead.
 func (*WouldBeTask) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{78}
+	return file_flow_proto_rawDescGZIP(), []int{68}
 }
 
 func (x *WouldBeTask) GetRackId() *UUID {
@@ -7231,7 +6726,7 @@ type QueueOptions struct {
 
 func (x *QueueOptions) Reset() {
 	*x = QueueOptions{}
-	mi := &file_flow_proto_msgTypes[79]
+	mi := &file_flow_proto_msgTypes[69]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7243,7 +6738,7 @@ func (x *QueueOptions) String() string {
 func (*QueueOptions) ProtoMessage() {}
 
 func (x *QueueOptions) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[79]
+	mi := &file_flow_proto_msgTypes[69]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7256,7 +6751,7 @@ func (x *QueueOptions) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QueueOptions.ProtoReflect.Descriptor instead.
 func (*QueueOptions) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{79}
+	return file_flow_proto_rawDescGZIP(), []int{69}
 }
 
 func (x *QueueOptions) GetConflictStrategy() ConflictStrategy {
@@ -7302,7 +6797,7 @@ type PowerOnRackRequest struct {
 
 func (x *PowerOnRackRequest) Reset() {
 	*x = PowerOnRackRequest{}
-	mi := &file_flow_proto_msgTypes[80]
+	mi := &file_flow_proto_msgTypes[70]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7314,7 +6809,7 @@ func (x *PowerOnRackRequest) String() string {
 func (*PowerOnRackRequest) ProtoMessage() {}
 
 func (x *PowerOnRackRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[80]
+	mi := &file_flow_proto_msgTypes[70]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7327,7 +6822,7 @@ func (x *PowerOnRackRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PowerOnRackRequest.ProtoReflect.Descriptor instead.
 func (*PowerOnRackRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{80}
+	return file_flow_proto_rawDescGZIP(), []int{70}
 }
 
 func (x *PowerOnRackRequest) GetTargetSpec() *OperationTargetSpec {
@@ -7393,7 +6888,7 @@ type FactoryResetSwitchesRequest struct {
 
 func (x *FactoryResetSwitchesRequest) Reset() {
 	*x = FactoryResetSwitchesRequest{}
-	mi := &file_flow_proto_msgTypes[81]
+	mi := &file_flow_proto_msgTypes[71]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7405,7 +6900,7 @@ func (x *FactoryResetSwitchesRequest) String() string {
 func (*FactoryResetSwitchesRequest) ProtoMessage() {}
 
 func (x *FactoryResetSwitchesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[81]
+	mi := &file_flow_proto_msgTypes[71]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7418,7 +6913,7 @@ func (x *FactoryResetSwitchesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FactoryResetSwitchesRequest.ProtoReflect.Descriptor instead.
 func (*FactoryResetSwitchesRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{81}
+	return file_flow_proto_rawDescGZIP(), []int{71}
 }
 
 func (x *FactoryResetSwitchesRequest) GetTargetSpec() *OperationTargetSpec {
@@ -7472,7 +6967,7 @@ type PowerOffRackRequest struct {
 
 func (x *PowerOffRackRequest) Reset() {
 	*x = PowerOffRackRequest{}
-	mi := &file_flow_proto_msgTypes[82]
+	mi := &file_flow_proto_msgTypes[72]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7484,7 +6979,7 @@ func (x *PowerOffRackRequest) String() string {
 func (*PowerOffRackRequest) ProtoMessage() {}
 
 func (x *PowerOffRackRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[82]
+	mi := &file_flow_proto_msgTypes[72]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7497,7 +6992,7 @@ func (x *PowerOffRackRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PowerOffRackRequest.ProtoReflect.Descriptor instead.
 func (*PowerOffRackRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{82}
+	return file_flow_proto_rawDescGZIP(), []int{72}
 }
 
 func (x *PowerOffRackRequest) GetTargetSpec() *OperationTargetSpec {
@@ -7586,7 +7081,7 @@ type PowerResetRackRequest struct {
 
 func (x *PowerResetRackRequest) Reset() {
 	*x = PowerResetRackRequest{}
-	mi := &file_flow_proto_msgTypes[83]
+	mi := &file_flow_proto_msgTypes[73]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7598,7 +7093,7 @@ func (x *PowerResetRackRequest) String() string {
 func (*PowerResetRackRequest) ProtoMessage() {}
 
 func (x *PowerResetRackRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[83]
+	mi := &file_flow_proto_msgTypes[73]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7611,7 +7106,7 @@ func (x *PowerResetRackRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PowerResetRackRequest.ProtoReflect.Descriptor instead.
 func (*PowerResetRackRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{83}
+	return file_flow_proto_rawDescGZIP(), []int{73}
 }
 
 func (x *PowerResetRackRequest) GetTargetSpec() *OperationTargetSpec {
@@ -7699,7 +7194,7 @@ type ACPowerCycleRackRequest struct {
 
 func (x *ACPowerCycleRackRequest) Reset() {
 	*x = ACPowerCycleRackRequest{}
-	mi := &file_flow_proto_msgTypes[84]
+	mi := &file_flow_proto_msgTypes[74]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7711,7 +7206,7 @@ func (x *ACPowerCycleRackRequest) String() string {
 func (*ACPowerCycleRackRequest) ProtoMessage() {}
 
 func (x *ACPowerCycleRackRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[84]
+	mi := &file_flow_proto_msgTypes[74]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7724,7 +7219,7 @@ func (x *ACPowerCycleRackRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ACPowerCycleRackRequest.ProtoReflect.Descriptor instead.
 func (*ACPowerCycleRackRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{84}
+	return file_flow_proto_rawDescGZIP(), []int{74}
 }
 
 func (x *ACPowerCycleRackRequest) GetTargetSpec() *OperationTargetSpec {
@@ -7801,7 +7296,7 @@ type BringUpRackRequest struct {
 
 func (x *BringUpRackRequest) Reset() {
 	*x = BringUpRackRequest{}
-	mi := &file_flow_proto_msgTypes[85]
+	mi := &file_flow_proto_msgTypes[75]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7813,7 +7308,7 @@ func (x *BringUpRackRequest) String() string {
 func (*BringUpRackRequest) ProtoMessage() {}
 
 func (x *BringUpRackRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[85]
+	mi := &file_flow_proto_msgTypes[75]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7826,7 +7321,7 @@ func (x *BringUpRackRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BringUpRackRequest.ProtoReflect.Descriptor instead.
 func (*BringUpRackRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{85}
+	return file_flow_proto_rawDescGZIP(), []int{75}
 }
 
 func (x *BringUpRackRequest) GetTargetSpec() *OperationTargetSpec {
@@ -7883,7 +7378,7 @@ type IngestRackRequest struct {
 
 func (x *IngestRackRequest) Reset() {
 	*x = IngestRackRequest{}
-	mi := &file_flow_proto_msgTypes[86]
+	mi := &file_flow_proto_msgTypes[76]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7895,7 +7390,7 @@ func (x *IngestRackRequest) String() string {
 func (*IngestRackRequest) ProtoMessage() {}
 
 func (x *IngestRackRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[86]
+	mi := &file_flow_proto_msgTypes[76]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7908,7 +7403,7 @@ func (x *IngestRackRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use IngestRackRequest.ProtoReflect.Descriptor instead.
 func (*IngestRackRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{86}
+	return file_flow_proto_rawDescGZIP(), []int{76}
 }
 
 func (x *IngestRackRequest) GetTargetSpec() *OperationTargetSpec {
@@ -7965,7 +7460,7 @@ type DecommissionRackRequest struct {
 
 func (x *DecommissionRackRequest) Reset() {
 	*x = DecommissionRackRequest{}
-	mi := &file_flow_proto_msgTypes[87]
+	mi := &file_flow_proto_msgTypes[77]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7977,7 +7472,7 @@ func (x *DecommissionRackRequest) String() string {
 func (*DecommissionRackRequest) ProtoMessage() {}
 
 func (x *DecommissionRackRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[87]
+	mi := &file_flow_proto_msgTypes[77]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7990,7 +7485,7 @@ func (x *DecommissionRackRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DecommissionRackRequest.ProtoReflect.Descriptor instead.
 func (*DecommissionRackRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{87}
+	return file_flow_proto_rawDescGZIP(), []int{77}
 }
 
 func (x *DecommissionRackRequest) GetTargetSpec() *OperationTargetSpec {
@@ -8057,7 +7552,7 @@ type ListTasksRequest struct {
 
 func (x *ListTasksRequest) Reset() {
 	*x = ListTasksRequest{}
-	mi := &file_flow_proto_msgTypes[88]
+	mi := &file_flow_proto_msgTypes[78]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8069,7 +7564,7 @@ func (x *ListTasksRequest) String() string {
 func (*ListTasksRequest) ProtoMessage() {}
 
 func (x *ListTasksRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[88]
+	mi := &file_flow_proto_msgTypes[78]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8082,7 +7577,7 @@ func (x *ListTasksRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListTasksRequest.ProtoReflect.Descriptor instead.
 func (*ListTasksRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{88}
+	return file_flow_proto_rawDescGZIP(), []int{78}
 }
 
 func (x *ListTasksRequest) GetRackId() *UUID {
@@ -8130,7 +7625,7 @@ type ListTasksResponse struct {
 
 func (x *ListTasksResponse) Reset() {
 	*x = ListTasksResponse{}
-	mi := &file_flow_proto_msgTypes[89]
+	mi := &file_flow_proto_msgTypes[79]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8142,7 +7637,7 @@ func (x *ListTasksResponse) String() string {
 func (*ListTasksResponse) ProtoMessage() {}
 
 func (x *ListTasksResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[89]
+	mi := &file_flow_proto_msgTypes[79]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8155,7 +7650,7 @@ func (x *ListTasksResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListTasksResponse.ProtoReflect.Descriptor instead.
 func (*ListTasksResponse) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{89}
+	return file_flow_proto_rawDescGZIP(), []int{79}
 }
 
 func (x *ListTasksResponse) GetTasks() []*Task {
@@ -8181,7 +7676,7 @@ type GetTasksByIDsRequest struct {
 
 func (x *GetTasksByIDsRequest) Reset() {
 	*x = GetTasksByIDsRequest{}
-	mi := &file_flow_proto_msgTypes[90]
+	mi := &file_flow_proto_msgTypes[80]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8193,7 +7688,7 @@ func (x *GetTasksByIDsRequest) String() string {
 func (*GetTasksByIDsRequest) ProtoMessage() {}
 
 func (x *GetTasksByIDsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[90]
+	mi := &file_flow_proto_msgTypes[80]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8206,7 +7701,7 @@ func (x *GetTasksByIDsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetTasksByIDsRequest.ProtoReflect.Descriptor instead.
 func (*GetTasksByIDsRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{90}
+	return file_flow_proto_rawDescGZIP(), []int{80}
 }
 
 func (x *GetTasksByIDsRequest) GetTaskIds() []*UUID {
@@ -8225,7 +7720,7 @@ type GetTasksByIDsResponse struct {
 
 func (x *GetTasksByIDsResponse) Reset() {
 	*x = GetTasksByIDsResponse{}
-	mi := &file_flow_proto_msgTypes[91]
+	mi := &file_flow_proto_msgTypes[81]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8237,7 +7732,7 @@ func (x *GetTasksByIDsResponse) String() string {
 func (*GetTasksByIDsResponse) ProtoMessage() {}
 
 func (x *GetTasksByIDsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[91]
+	mi := &file_flow_proto_msgTypes[81]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8250,7 +7745,7 @@ func (x *GetTasksByIDsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetTasksByIDsResponse.ProtoReflect.Descriptor instead.
 func (*GetTasksByIDsResponse) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{91}
+	return file_flow_proto_rawDescGZIP(), []int{81}
 }
 
 func (x *GetTasksByIDsResponse) GetTasks() []*Task {
@@ -8269,7 +7764,7 @@ type CancelTaskRequest struct {
 
 func (x *CancelTaskRequest) Reset() {
 	*x = CancelTaskRequest{}
-	mi := &file_flow_proto_msgTypes[92]
+	mi := &file_flow_proto_msgTypes[82]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8281,7 +7776,7 @@ func (x *CancelTaskRequest) String() string {
 func (*CancelTaskRequest) ProtoMessage() {}
 
 func (x *CancelTaskRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[92]
+	mi := &file_flow_proto_msgTypes[82]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8294,7 +7789,7 @@ func (x *CancelTaskRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CancelTaskRequest.ProtoReflect.Descriptor instead.
 func (*CancelTaskRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{92}
+	return file_flow_proto_rawDescGZIP(), []int{82}
 }
 
 func (x *CancelTaskRequest) GetTaskId() *UUID {
@@ -8313,7 +7808,7 @@ type CancelTaskResponse struct {
 
 func (x *CancelTaskResponse) Reset() {
 	*x = CancelTaskResponse{}
-	mi := &file_flow_proto_msgTypes[93]
+	mi := &file_flow_proto_msgTypes[83]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8325,7 +7820,7 @@ func (x *CancelTaskResponse) String() string {
 func (*CancelTaskResponse) ProtoMessage() {}
 
 func (x *CancelTaskResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[93]
+	mi := &file_flow_proto_msgTypes[83]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8338,7 +7833,7 @@ func (x *CancelTaskResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CancelTaskResponse.ProtoReflect.Descriptor instead.
 func (*CancelTaskResponse) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{93}
+	return file_flow_proto_rawDescGZIP(), []int{83}
 }
 
 func (x *CancelTaskResponse) GetTask() *Task {
@@ -8357,7 +7852,7 @@ type VersionRequest struct {
 
 func (x *VersionRequest) Reset() {
 	*x = VersionRequest{}
-	mi := &file_flow_proto_msgTypes[94]
+	mi := &file_flow_proto_msgTypes[84]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8369,7 +7864,7 @@ func (x *VersionRequest) String() string {
 func (*VersionRequest) ProtoMessage() {}
 
 func (x *VersionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[94]
+	mi := &file_flow_proto_msgTypes[84]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8382,7 +7877,7 @@ func (x *VersionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VersionRequest.ProtoReflect.Descriptor instead.
 func (*VersionRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{94}
+	return file_flow_proto_rawDescGZIP(), []int{84}
 }
 
 type BuildInfo struct {
@@ -8396,7 +7891,7 @@ type BuildInfo struct {
 
 func (x *BuildInfo) Reset() {
 	*x = BuildInfo{}
-	mi := &file_flow_proto_msgTypes[95]
+	mi := &file_flow_proto_msgTypes[85]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8408,7 +7903,7 @@ func (x *BuildInfo) String() string {
 func (*BuildInfo) ProtoMessage() {}
 
 func (x *BuildInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[95]
+	mi := &file_flow_proto_msgTypes[85]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8421,7 +7916,7 @@ func (x *BuildInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BuildInfo.ProtoReflect.Descriptor instead.
 func (*BuildInfo) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{95}
+	return file_flow_proto_rawDescGZIP(), []int{85}
 }
 
 func (x *BuildInfo) GetVersion() string {
@@ -8462,7 +7957,7 @@ type TaskOperation struct {
 
 func (x *TaskOperation) Reset() {
 	*x = TaskOperation{}
-	mi := &file_flow_proto_msgTypes[96]
+	mi := &file_flow_proto_msgTypes[86]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8474,7 +7969,7 @@ func (x *TaskOperation) String() string {
 func (*TaskOperation) ProtoMessage() {}
 
 func (x *TaskOperation) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[96]
+	mi := &file_flow_proto_msgTypes[86]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8487,7 +7982,7 @@ func (x *TaskOperation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TaskOperation.ProtoReflect.Descriptor instead.
 func (*TaskOperation) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{96}
+	return file_flow_proto_rawDescGZIP(), []int{86}
 }
 
 func (x *TaskOperation) GetOperation() isTaskOperation_Operation {
@@ -8543,7 +8038,7 @@ type PowerControlTaskOperation struct {
 
 func (x *PowerControlTaskOperation) Reset() {
 	*x = PowerControlTaskOperation{}
-	mi := &file_flow_proto_msgTypes[97]
+	mi := &file_flow_proto_msgTypes[87]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8555,7 +8050,7 @@ func (x *PowerControlTaskOperation) String() string {
 func (*PowerControlTaskOperation) ProtoMessage() {}
 
 func (x *PowerControlTaskOperation) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[97]
+	mi := &file_flow_proto_msgTypes[87]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8568,7 +8063,7 @@ func (x *PowerControlTaskOperation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PowerControlTaskOperation.ProtoReflect.Descriptor instead.
 func (*PowerControlTaskOperation) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{97}
+	return file_flow_proto_rawDescGZIP(), []int{87}
 }
 
 func (x *PowerControlTaskOperation) GetOperation() PowerControlOperation {
@@ -8613,7 +8108,7 @@ type FirmwareControlTaskOperation struct {
 
 func (x *FirmwareControlTaskOperation) Reset() {
 	*x = FirmwareControlTaskOperation{}
-	mi := &file_flow_proto_msgTypes[98]
+	mi := &file_flow_proto_msgTypes[88]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8625,7 +8120,7 @@ func (x *FirmwareControlTaskOperation) String() string {
 func (*FirmwareControlTaskOperation) ProtoMessage() {}
 
 func (x *FirmwareControlTaskOperation) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[98]
+	mi := &file_flow_proto_msgTypes[88]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8638,7 +8133,7 @@ func (x *FirmwareControlTaskOperation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FirmwareControlTaskOperation.ProtoReflect.Descriptor instead.
 func (*FirmwareControlTaskOperation) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{98}
+	return file_flow_proto_rawDescGZIP(), []int{88}
 }
 
 func (x *FirmwareControlTaskOperation) GetOperation() FirmwareControlOperation {
@@ -8707,7 +8202,7 @@ type OperationRule struct {
 
 func (x *OperationRule) Reset() {
 	*x = OperationRule{}
-	mi := &file_flow_proto_msgTypes[99]
+	mi := &file_flow_proto_msgTypes[89]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8719,7 +8214,7 @@ func (x *OperationRule) String() string {
 func (*OperationRule) ProtoMessage() {}
 
 func (x *OperationRule) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[99]
+	mi := &file_flow_proto_msgTypes[89]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8732,7 +8227,7 @@ func (x *OperationRule) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OperationRule.ProtoReflect.Descriptor instead.
 func (*OperationRule) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{99}
+	return file_flow_proto_rawDescGZIP(), []int{89}
 }
 
 func (x *OperationRule) GetId() *UUID {
@@ -8812,7 +8307,7 @@ type CreateOperationRuleRequest struct {
 
 func (x *CreateOperationRuleRequest) Reset() {
 	*x = CreateOperationRuleRequest{}
-	mi := &file_flow_proto_msgTypes[100]
+	mi := &file_flow_proto_msgTypes[90]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8824,7 +8319,7 @@ func (x *CreateOperationRuleRequest) String() string {
 func (*CreateOperationRuleRequest) ProtoMessage() {}
 
 func (x *CreateOperationRuleRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[100]
+	mi := &file_flow_proto_msgTypes[90]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8837,7 +8332,7 @@ func (x *CreateOperationRuleRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateOperationRuleRequest.ProtoReflect.Descriptor instead.
 func (*CreateOperationRuleRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{100}
+	return file_flow_proto_rawDescGZIP(), []int{90}
 }
 
 func (x *CreateOperationRuleRequest) GetName() string {
@@ -8891,7 +8386,7 @@ type CreateOperationRuleResponse struct {
 
 func (x *CreateOperationRuleResponse) Reset() {
 	*x = CreateOperationRuleResponse{}
-	mi := &file_flow_proto_msgTypes[101]
+	mi := &file_flow_proto_msgTypes[91]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8903,7 +8398,7 @@ func (x *CreateOperationRuleResponse) String() string {
 func (*CreateOperationRuleResponse) ProtoMessage() {}
 
 func (x *CreateOperationRuleResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[101]
+	mi := &file_flow_proto_msgTypes[91]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8916,7 +8411,7 @@ func (x *CreateOperationRuleResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateOperationRuleResponse.ProtoReflect.Descriptor instead.
 func (*CreateOperationRuleResponse) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{101}
+	return file_flow_proto_rawDescGZIP(), []int{91}
 }
 
 func (x *CreateOperationRuleResponse) GetId() *UUID {
@@ -8938,7 +8433,7 @@ type UpdateOperationRuleRequest struct {
 
 func (x *UpdateOperationRuleRequest) Reset() {
 	*x = UpdateOperationRuleRequest{}
-	mi := &file_flow_proto_msgTypes[102]
+	mi := &file_flow_proto_msgTypes[92]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8950,7 +8445,7 @@ func (x *UpdateOperationRuleRequest) String() string {
 func (*UpdateOperationRuleRequest) ProtoMessage() {}
 
 func (x *UpdateOperationRuleRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[102]
+	mi := &file_flow_proto_msgTypes[92]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8963,7 +8458,7 @@ func (x *UpdateOperationRuleRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateOperationRuleRequest.ProtoReflect.Descriptor instead.
 func (*UpdateOperationRuleRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{102}
+	return file_flow_proto_rawDescGZIP(), []int{92}
 }
 
 func (x *UpdateOperationRuleRequest) GetRuleId() *UUID {
@@ -9003,7 +8498,7 @@ type DeleteOperationRuleRequest struct {
 
 func (x *DeleteOperationRuleRequest) Reset() {
 	*x = DeleteOperationRuleRequest{}
-	mi := &file_flow_proto_msgTypes[103]
+	mi := &file_flow_proto_msgTypes[93]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9015,7 +8510,7 @@ func (x *DeleteOperationRuleRequest) String() string {
 func (*DeleteOperationRuleRequest) ProtoMessage() {}
 
 func (x *DeleteOperationRuleRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[103]
+	mi := &file_flow_proto_msgTypes[93]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9028,7 +8523,7 @@ func (x *DeleteOperationRuleRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteOperationRuleRequest.ProtoReflect.Descriptor instead.
 func (*DeleteOperationRuleRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{103}
+	return file_flow_proto_rawDescGZIP(), []int{93}
 }
 
 func (x *DeleteOperationRuleRequest) GetRuleId() *UUID {
@@ -9047,7 +8542,7 @@ type SetRuleAsDefaultRequest struct {
 
 func (x *SetRuleAsDefaultRequest) Reset() {
 	*x = SetRuleAsDefaultRequest{}
-	mi := &file_flow_proto_msgTypes[104]
+	mi := &file_flow_proto_msgTypes[94]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9059,7 +8554,7 @@ func (x *SetRuleAsDefaultRequest) String() string {
 func (*SetRuleAsDefaultRequest) ProtoMessage() {}
 
 func (x *SetRuleAsDefaultRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[104]
+	mi := &file_flow_proto_msgTypes[94]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9072,7 +8567,7 @@ func (x *SetRuleAsDefaultRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetRuleAsDefaultRequest.ProtoReflect.Descriptor instead.
 func (*SetRuleAsDefaultRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{104}
+	return file_flow_proto_rawDescGZIP(), []int{94}
 }
 
 func (x *SetRuleAsDefaultRequest) GetRuleId() *UUID {
@@ -9091,7 +8586,7 @@ type GetOperationRuleRequest struct {
 
 func (x *GetOperationRuleRequest) Reset() {
 	*x = GetOperationRuleRequest{}
-	mi := &file_flow_proto_msgTypes[105]
+	mi := &file_flow_proto_msgTypes[95]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9103,7 +8598,7 @@ func (x *GetOperationRuleRequest) String() string {
 func (*GetOperationRuleRequest) ProtoMessage() {}
 
 func (x *GetOperationRuleRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[105]
+	mi := &file_flow_proto_msgTypes[95]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9116,7 +8611,7 @@ func (x *GetOperationRuleRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetOperationRuleRequest.ProtoReflect.Descriptor instead.
 func (*GetOperationRuleRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{105}
+	return file_flow_proto_rawDescGZIP(), []int{95}
 }
 
 func (x *GetOperationRuleRequest) GetRuleId() *UUID {
@@ -9139,7 +8634,7 @@ type ListOperationRulesRequest struct {
 
 func (x *ListOperationRulesRequest) Reset() {
 	*x = ListOperationRulesRequest{}
-	mi := &file_flow_proto_msgTypes[106]
+	mi := &file_flow_proto_msgTypes[96]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9151,7 +8646,7 @@ func (x *ListOperationRulesRequest) String() string {
 func (*ListOperationRulesRequest) ProtoMessage() {}
 
 func (x *ListOperationRulesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[106]
+	mi := &file_flow_proto_msgTypes[96]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9164,7 +8659,7 @@ func (x *ListOperationRulesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListOperationRulesRequest.ProtoReflect.Descriptor instead.
 func (*ListOperationRulesRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{106}
+	return file_flow_proto_rawDescGZIP(), []int{96}
 }
 
 func (x *ListOperationRulesRequest) GetOperationType() OperationType {
@@ -9205,7 +8700,7 @@ type ListOperationRulesResponse struct {
 
 func (x *ListOperationRulesResponse) Reset() {
 	*x = ListOperationRulesResponse{}
-	mi := &file_flow_proto_msgTypes[107]
+	mi := &file_flow_proto_msgTypes[97]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9217,7 +8712,7 @@ func (x *ListOperationRulesResponse) String() string {
 func (*ListOperationRulesResponse) ProtoMessage() {}
 
 func (x *ListOperationRulesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[107]
+	mi := &file_flow_proto_msgTypes[97]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9230,7 +8725,7 @@ func (x *ListOperationRulesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListOperationRulesResponse.ProtoReflect.Descriptor instead.
 func (*ListOperationRulesResponse) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{107}
+	return file_flow_proto_rawDescGZIP(), []int{97}
 }
 
 func (x *ListOperationRulesResponse) GetRules() []*OperationRule {
@@ -9263,7 +8758,7 @@ type EventRuleActionCondition struct {
 
 func (x *EventRuleActionCondition) Reset() {
 	*x = EventRuleActionCondition{}
-	mi := &file_flow_proto_msgTypes[108]
+	mi := &file_flow_proto_msgTypes[98]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9275,7 +8770,7 @@ func (x *EventRuleActionCondition) String() string {
 func (*EventRuleActionCondition) ProtoMessage() {}
 
 func (x *EventRuleActionCondition) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[108]
+	mi := &file_flow_proto_msgTypes[98]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9288,7 +8783,7 @@ func (x *EventRuleActionCondition) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EventRuleActionCondition.ProtoReflect.Descriptor instead.
 func (*EventRuleActionCondition) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{108}
+	return file_flow_proto_rawDescGZIP(), []int{98}
 }
 
 func (x *EventRuleActionCondition) GetSeverities() []EventRuleSeverity {
@@ -9320,7 +8815,7 @@ type EventRuleSubmitTaskAction struct {
 
 func (x *EventRuleSubmitTaskAction) Reset() {
 	*x = EventRuleSubmitTaskAction{}
-	mi := &file_flow_proto_msgTypes[109]
+	mi := &file_flow_proto_msgTypes[99]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9332,7 +8827,7 @@ func (x *EventRuleSubmitTaskAction) String() string {
 func (*EventRuleSubmitTaskAction) ProtoMessage() {}
 
 func (x *EventRuleSubmitTaskAction) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[109]
+	mi := &file_flow_proto_msgTypes[99]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9345,7 +8840,7 @@ func (x *EventRuleSubmitTaskAction) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EventRuleSubmitTaskAction.ProtoReflect.Descriptor instead.
 func (*EventRuleSubmitTaskAction) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{109}
+	return file_flow_proto_rawDescGZIP(), []int{99}
 }
 
 func (x *EventRuleSubmitTaskAction) GetTargetStrategy() EventRuleTargetStrategy {
@@ -9386,7 +8881,7 @@ type EventRuleSendAlertAction struct {
 
 func (x *EventRuleSendAlertAction) Reset() {
 	*x = EventRuleSendAlertAction{}
-	mi := &file_flow_proto_msgTypes[110]
+	mi := &file_flow_proto_msgTypes[100]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9398,7 +8893,7 @@ func (x *EventRuleSendAlertAction) String() string {
 func (*EventRuleSendAlertAction) ProtoMessage() {}
 
 func (x *EventRuleSendAlertAction) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[110]
+	mi := &file_flow_proto_msgTypes[100]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9411,7 +8906,7 @@ func (x *EventRuleSendAlertAction) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EventRuleSendAlertAction.ProtoReflect.Descriptor instead.
 func (*EventRuleSendAlertAction) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{110}
+	return file_flow_proto_rawDescGZIP(), []int{100}
 }
 
 func (x *EventRuleSendAlertAction) GetSeverity() EventRuleSeverity {
@@ -9437,7 +8932,7 @@ type EventRuleNoopAction struct {
 
 func (x *EventRuleNoopAction) Reset() {
 	*x = EventRuleNoopAction{}
-	mi := &file_flow_proto_msgTypes[111]
+	mi := &file_flow_proto_msgTypes[101]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9449,7 +8944,7 @@ func (x *EventRuleNoopAction) String() string {
 func (*EventRuleNoopAction) ProtoMessage() {}
 
 func (x *EventRuleNoopAction) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[111]
+	mi := &file_flow_proto_msgTypes[101]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9462,7 +8957,7 @@ func (x *EventRuleNoopAction) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EventRuleNoopAction.ProtoReflect.Descriptor instead.
 func (*EventRuleNoopAction) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{111}
+	return file_flow_proto_rawDescGZIP(), []int{101}
 }
 
 func (x *EventRuleNoopAction) GetReason() string {
@@ -9488,7 +8983,7 @@ type EventRuleAction struct {
 
 func (x *EventRuleAction) Reset() {
 	*x = EventRuleAction{}
-	mi := &file_flow_proto_msgTypes[112]
+	mi := &file_flow_proto_msgTypes[102]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9500,7 +8995,7 @@ func (x *EventRuleAction) String() string {
 func (*EventRuleAction) ProtoMessage() {}
 
 func (x *EventRuleAction) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[112]
+	mi := &file_flow_proto_msgTypes[102]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9513,7 +9008,7 @@ func (x *EventRuleAction) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EventRuleAction.ProtoReflect.Descriptor instead.
 func (*EventRuleAction) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{112}
+	return file_flow_proto_rawDescGZIP(), []int{102}
 }
 
 func (x *EventRuleAction) GetName() string {
@@ -9603,7 +9098,7 @@ type EventRule struct {
 
 func (x *EventRule) Reset() {
 	*x = EventRule{}
-	mi := &file_flow_proto_msgTypes[113]
+	mi := &file_flow_proto_msgTypes[103]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9615,7 +9110,7 @@ func (x *EventRule) String() string {
 func (*EventRule) ProtoMessage() {}
 
 func (x *EventRule) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[113]
+	mi := &file_flow_proto_msgTypes[103]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9628,7 +9123,7 @@ func (x *EventRule) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EventRule.ProtoReflect.Descriptor instead.
 func (*EventRule) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{113}
+	return file_flow_proto_rawDescGZIP(), []int{103}
 }
 
 func (x *EventRule) GetId() *UUID {
@@ -9708,7 +9203,7 @@ type CreateEventRuleRequest struct {
 
 func (x *CreateEventRuleRequest) Reset() {
 	*x = CreateEventRuleRequest{}
-	mi := &file_flow_proto_msgTypes[114]
+	mi := &file_flow_proto_msgTypes[104]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9720,7 +9215,7 @@ func (x *CreateEventRuleRequest) String() string {
 func (*CreateEventRuleRequest) ProtoMessage() {}
 
 func (x *CreateEventRuleRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[114]
+	mi := &file_flow_proto_msgTypes[104]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9733,7 +9228,7 @@ func (x *CreateEventRuleRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateEventRuleRequest.ProtoReflect.Descriptor instead.
 func (*CreateEventRuleRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{114}
+	return file_flow_proto_rawDescGZIP(), []int{104}
 }
 
 func (x *CreateEventRuleRequest) GetName() string {
@@ -9773,7 +9268,7 @@ type GetEventRuleRequest struct {
 
 func (x *GetEventRuleRequest) Reset() {
 	*x = GetEventRuleRequest{}
-	mi := &file_flow_proto_msgTypes[115]
+	mi := &file_flow_proto_msgTypes[105]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9785,7 +9280,7 @@ func (x *GetEventRuleRequest) String() string {
 func (*GetEventRuleRequest) ProtoMessage() {}
 
 func (x *GetEventRuleRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[115]
+	mi := &file_flow_proto_msgTypes[105]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9798,7 +9293,7 @@ func (x *GetEventRuleRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetEventRuleRequest.ProtoReflect.Descriptor instead.
 func (*GetEventRuleRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{115}
+	return file_flow_proto_rawDescGZIP(), []int{105}
 }
 
 func (x *GetEventRuleRequest) GetRuleId() *UUID {
@@ -9824,7 +9319,7 @@ type GetEffectiveEventRuleRequest struct {
 
 func (x *GetEffectiveEventRuleRequest) Reset() {
 	*x = GetEffectiveEventRuleRequest{}
-	mi := &file_flow_proto_msgTypes[116]
+	mi := &file_flow_proto_msgTypes[106]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9836,7 +9331,7 @@ func (x *GetEffectiveEventRuleRequest) String() string {
 func (*GetEffectiveEventRuleRequest) ProtoMessage() {}
 
 func (x *GetEffectiveEventRuleRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[116]
+	mi := &file_flow_proto_msgTypes[106]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9849,7 +9344,7 @@ func (x *GetEffectiveEventRuleRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetEffectiveEventRuleRequest.ProtoReflect.Descriptor instead.
 func (*GetEffectiveEventRuleRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{116}
+	return file_flow_proto_rawDescGZIP(), []int{106}
 }
 
 func (x *GetEffectiveEventRuleRequest) GetEventType() string {
@@ -9916,7 +9411,7 @@ type ListEventRulesRequest struct {
 
 func (x *ListEventRulesRequest) Reset() {
 	*x = ListEventRulesRequest{}
-	mi := &file_flow_proto_msgTypes[117]
+	mi := &file_flow_proto_msgTypes[107]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9928,7 +9423,7 @@ func (x *ListEventRulesRequest) String() string {
 func (*ListEventRulesRequest) ProtoMessage() {}
 
 func (x *ListEventRulesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[117]
+	mi := &file_flow_proto_msgTypes[107]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9941,7 +9436,7 @@ func (x *ListEventRulesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListEventRulesRequest.ProtoReflect.Descriptor instead.
 func (*ListEventRulesRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{117}
+	return file_flow_proto_rawDescGZIP(), []int{107}
 }
 
 func (x *ListEventRulesRequest) GetEventType() string {
@@ -9976,7 +9471,7 @@ type ListEventRulesResponse struct {
 
 func (x *ListEventRulesResponse) Reset() {
 	*x = ListEventRulesResponse{}
-	mi := &file_flow_proto_msgTypes[118]
+	mi := &file_flow_proto_msgTypes[108]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9988,7 +9483,7 @@ func (x *ListEventRulesResponse) String() string {
 func (*ListEventRulesResponse) ProtoMessage() {}
 
 func (x *ListEventRulesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[118]
+	mi := &file_flow_proto_msgTypes[108]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10001,7 +9496,7 @@ func (x *ListEventRulesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListEventRulesResponse.ProtoReflect.Descriptor instead.
 func (*ListEventRulesResponse) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{118}
+	return file_flow_proto_rawDescGZIP(), []int{108}
 }
 
 func (x *ListEventRulesResponse) GetRules() []*EventRule {
@@ -10028,7 +9523,7 @@ type EventRuleMetadataUpdate struct {
 
 func (x *EventRuleMetadataUpdate) Reset() {
 	*x = EventRuleMetadataUpdate{}
-	mi := &file_flow_proto_msgTypes[119]
+	mi := &file_flow_proto_msgTypes[109]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10040,7 +9535,7 @@ func (x *EventRuleMetadataUpdate) String() string {
 func (*EventRuleMetadataUpdate) ProtoMessage() {}
 
 func (x *EventRuleMetadataUpdate) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[119]
+	mi := &file_flow_proto_msgTypes[109]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10053,7 +9548,7 @@ func (x *EventRuleMetadataUpdate) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EventRuleMetadataUpdate.ProtoReflect.Descriptor instead.
 func (*EventRuleMetadataUpdate) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{119}
+	return file_flow_proto_rawDescGZIP(), []int{109}
 }
 
 func (x *EventRuleMetadataUpdate) GetName() string {
@@ -10079,7 +9574,7 @@ type EventRuleActionsUpdate struct {
 
 func (x *EventRuleActionsUpdate) Reset() {
 	*x = EventRuleActionsUpdate{}
-	mi := &file_flow_proto_msgTypes[120]
+	mi := &file_flow_proto_msgTypes[110]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10091,7 +9586,7 @@ func (x *EventRuleActionsUpdate) String() string {
 func (*EventRuleActionsUpdate) ProtoMessage() {}
 
 func (x *EventRuleActionsUpdate) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[120]
+	mi := &file_flow_proto_msgTypes[110]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10104,7 +9599,7 @@ func (x *EventRuleActionsUpdate) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EventRuleActionsUpdate.ProtoReflect.Descriptor instead.
 func (*EventRuleActionsUpdate) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{120}
+	return file_flow_proto_rawDescGZIP(), []int{110}
 }
 
 func (x *EventRuleActionsUpdate) GetActions() []*EventRuleAction {
@@ -10128,7 +9623,7 @@ type UpdateEventRuleRequest struct {
 
 func (x *UpdateEventRuleRequest) Reset() {
 	*x = UpdateEventRuleRequest{}
-	mi := &file_flow_proto_msgTypes[121]
+	mi := &file_flow_proto_msgTypes[111]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10140,7 +9635,7 @@ func (x *UpdateEventRuleRequest) String() string {
 func (*UpdateEventRuleRequest) ProtoMessage() {}
 
 func (x *UpdateEventRuleRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[121]
+	mi := &file_flow_proto_msgTypes[111]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10153,7 +9648,7 @@ func (x *UpdateEventRuleRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateEventRuleRequest.ProtoReflect.Descriptor instead.
 func (*UpdateEventRuleRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{121}
+	return file_flow_proto_rawDescGZIP(), []int{111}
 }
 
 func (x *UpdateEventRuleRequest) GetRuleId() *UUID {
@@ -10213,7 +9708,7 @@ type EnableEventRuleRequest struct {
 
 func (x *EnableEventRuleRequest) Reset() {
 	*x = EnableEventRuleRequest{}
-	mi := &file_flow_proto_msgTypes[122]
+	mi := &file_flow_proto_msgTypes[112]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10225,7 +9720,7 @@ func (x *EnableEventRuleRequest) String() string {
 func (*EnableEventRuleRequest) ProtoMessage() {}
 
 func (x *EnableEventRuleRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[122]
+	mi := &file_flow_proto_msgTypes[112]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10238,7 +9733,7 @@ func (x *EnableEventRuleRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnableEventRuleRequest.ProtoReflect.Descriptor instead.
 func (*EnableEventRuleRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{122}
+	return file_flow_proto_rawDescGZIP(), []int{112}
 }
 
 func (x *EnableEventRuleRequest) GetRuleId() *UUID {
@@ -10257,7 +9752,7 @@ type DisableEventRuleRequest struct {
 
 func (x *DisableEventRuleRequest) Reset() {
 	*x = DisableEventRuleRequest{}
-	mi := &file_flow_proto_msgTypes[123]
+	mi := &file_flow_proto_msgTypes[113]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10269,7 +9764,7 @@ func (x *DisableEventRuleRequest) String() string {
 func (*DisableEventRuleRequest) ProtoMessage() {}
 
 func (x *DisableEventRuleRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[123]
+	mi := &file_flow_proto_msgTypes[113]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10282,7 +9777,7 @@ func (x *DisableEventRuleRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DisableEventRuleRequest.ProtoReflect.Descriptor instead.
 func (*DisableEventRuleRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{123}
+	return file_flow_proto_rawDescGZIP(), []int{113}
 }
 
 func (x *DisableEventRuleRequest) GetRuleId() *UUID {
@@ -10301,7 +9796,7 @@ type DeleteEventRuleRequest struct {
 
 func (x *DeleteEventRuleRequest) Reset() {
 	*x = DeleteEventRuleRequest{}
-	mi := &file_flow_proto_msgTypes[124]
+	mi := &file_flow_proto_msgTypes[114]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10313,7 +9808,7 @@ func (x *DeleteEventRuleRequest) String() string {
 func (*DeleteEventRuleRequest) ProtoMessage() {}
 
 func (x *DeleteEventRuleRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[124]
+	mi := &file_flow_proto_msgTypes[114]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10326,7 +9821,7 @@ func (x *DeleteEventRuleRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteEventRuleRequest.ProtoReflect.Descriptor instead.
 func (*DeleteEventRuleRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{124}
+	return file_flow_proto_rawDescGZIP(), []int{114}
 }
 
 func (x *DeleteEventRuleRequest) GetRuleId() *UUID {
@@ -10347,7 +9842,7 @@ type EventRuleScope struct {
 
 func (x *EventRuleScope) Reset() {
 	*x = EventRuleScope{}
-	mi := &file_flow_proto_msgTypes[125]
+	mi := &file_flow_proto_msgTypes[115]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10359,7 +9854,7 @@ func (x *EventRuleScope) String() string {
 func (*EventRuleScope) ProtoMessage() {}
 
 func (x *EventRuleScope) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[125]
+	mi := &file_flow_proto_msgTypes[115]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10372,7 +9867,7 @@ func (x *EventRuleScope) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EventRuleScope.ProtoReflect.Descriptor instead.
 func (*EventRuleScope) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{125}
+	return file_flow_proto_rawDescGZIP(), []int{115}
 }
 
 func (x *EventRuleScope) GetType() EventRuleScopeType {
@@ -10401,7 +9896,7 @@ type EventRuleBinding struct {
 
 func (x *EventRuleBinding) Reset() {
 	*x = EventRuleBinding{}
-	mi := &file_flow_proto_msgTypes[126]
+	mi := &file_flow_proto_msgTypes[116]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10413,7 +9908,7 @@ func (x *EventRuleBinding) String() string {
 func (*EventRuleBinding) ProtoMessage() {}
 
 func (x *EventRuleBinding) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[126]
+	mi := &file_flow_proto_msgTypes[116]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10426,7 +9921,7 @@ func (x *EventRuleBinding) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EventRuleBinding.ProtoReflect.Descriptor instead.
 func (*EventRuleBinding) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{126}
+	return file_flow_proto_rawDescGZIP(), []int{116}
 }
 
 func (x *EventRuleBinding) GetId() *UUID {
@@ -10468,7 +9963,7 @@ type CreateEventRuleBindingRequest struct {
 
 func (x *CreateEventRuleBindingRequest) Reset() {
 	*x = CreateEventRuleBindingRequest{}
-	mi := &file_flow_proto_msgTypes[127]
+	mi := &file_flow_proto_msgTypes[117]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10480,7 +9975,7 @@ func (x *CreateEventRuleBindingRequest) String() string {
 func (*CreateEventRuleBindingRequest) ProtoMessage() {}
 
 func (x *CreateEventRuleBindingRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[127]
+	mi := &file_flow_proto_msgTypes[117]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10493,7 +9988,7 @@ func (x *CreateEventRuleBindingRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateEventRuleBindingRequest.ProtoReflect.Descriptor instead.
 func (*CreateEventRuleBindingRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{127}
+	return file_flow_proto_rawDescGZIP(), []int{117}
 }
 
 func (x *CreateEventRuleBindingRequest) GetRuleId() *UUID {
@@ -10522,7 +10017,7 @@ type GetEventRuleBindingRequest struct {
 
 func (x *GetEventRuleBindingRequest) Reset() {
 	*x = GetEventRuleBindingRequest{}
-	mi := &file_flow_proto_msgTypes[128]
+	mi := &file_flow_proto_msgTypes[118]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10534,7 +10029,7 @@ func (x *GetEventRuleBindingRequest) String() string {
 func (*GetEventRuleBindingRequest) ProtoMessage() {}
 
 func (x *GetEventRuleBindingRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[128]
+	mi := &file_flow_proto_msgTypes[118]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10547,7 +10042,7 @@ func (x *GetEventRuleBindingRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetEventRuleBindingRequest.ProtoReflect.Descriptor instead.
 func (*GetEventRuleBindingRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{128}
+	return file_flow_proto_rawDescGZIP(), []int{118}
 }
 
 func (x *GetEventRuleBindingRequest) GetEventType() string {
@@ -10577,7 +10072,7 @@ type DeleteEventRuleBindingRequest struct {
 
 func (x *DeleteEventRuleBindingRequest) Reset() {
 	*x = DeleteEventRuleBindingRequest{}
-	mi := &file_flow_proto_msgTypes[129]
+	mi := &file_flow_proto_msgTypes[119]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10589,7 +10084,7 @@ func (x *DeleteEventRuleBindingRequest) String() string {
 func (*DeleteEventRuleBindingRequest) ProtoMessage() {}
 
 func (x *DeleteEventRuleBindingRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[129]
+	mi := &file_flow_proto_msgTypes[119]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10602,7 +10097,7 @@ func (x *DeleteEventRuleBindingRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteEventRuleBindingRequest.ProtoReflect.Descriptor instead.
 func (*DeleteEventRuleBindingRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{129}
+	return file_flow_proto_rawDescGZIP(), []int{119}
 }
 
 func (x *DeleteEventRuleBindingRequest) GetEventType() string {
@@ -10629,7 +10124,7 @@ type AssociateRuleWithRackRequest struct {
 
 func (x *AssociateRuleWithRackRequest) Reset() {
 	*x = AssociateRuleWithRackRequest{}
-	mi := &file_flow_proto_msgTypes[130]
+	mi := &file_flow_proto_msgTypes[120]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10641,7 +10136,7 @@ func (x *AssociateRuleWithRackRequest) String() string {
 func (*AssociateRuleWithRackRequest) ProtoMessage() {}
 
 func (x *AssociateRuleWithRackRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[130]
+	mi := &file_flow_proto_msgTypes[120]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10654,7 +10149,7 @@ func (x *AssociateRuleWithRackRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AssociateRuleWithRackRequest.ProtoReflect.Descriptor instead.
 func (*AssociateRuleWithRackRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{130}
+	return file_flow_proto_rawDescGZIP(), []int{120}
 }
 
 func (x *AssociateRuleWithRackRequest) GetRackId() *UUID {
@@ -10682,7 +10177,7 @@ type DisassociateRuleFromRackRequest struct {
 
 func (x *DisassociateRuleFromRackRequest) Reset() {
 	*x = DisassociateRuleFromRackRequest{}
-	mi := &file_flow_proto_msgTypes[131]
+	mi := &file_flow_proto_msgTypes[121]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10694,7 +10189,7 @@ func (x *DisassociateRuleFromRackRequest) String() string {
 func (*DisassociateRuleFromRackRequest) ProtoMessage() {}
 
 func (x *DisassociateRuleFromRackRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[131]
+	mi := &file_flow_proto_msgTypes[121]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10707,7 +10202,7 @@ func (x *DisassociateRuleFromRackRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DisassociateRuleFromRackRequest.ProtoReflect.Descriptor instead.
 func (*DisassociateRuleFromRackRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{131}
+	return file_flow_proto_rawDescGZIP(), []int{121}
 }
 
 func (x *DisassociateRuleFromRackRequest) GetRackId() *UUID {
@@ -10742,7 +10237,7 @@ type GetRackRuleAssociationRequest struct {
 
 func (x *GetRackRuleAssociationRequest) Reset() {
 	*x = GetRackRuleAssociationRequest{}
-	mi := &file_flow_proto_msgTypes[132]
+	mi := &file_flow_proto_msgTypes[122]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10754,7 +10249,7 @@ func (x *GetRackRuleAssociationRequest) String() string {
 func (*GetRackRuleAssociationRequest) ProtoMessage() {}
 
 func (x *GetRackRuleAssociationRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[132]
+	mi := &file_flow_proto_msgTypes[122]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10767,7 +10262,7 @@ func (x *GetRackRuleAssociationRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetRackRuleAssociationRequest.ProtoReflect.Descriptor instead.
 func (*GetRackRuleAssociationRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{132}
+	return file_flow_proto_rawDescGZIP(), []int{122}
 }
 
 func (x *GetRackRuleAssociationRequest) GetRackId() *UUID {
@@ -10800,7 +10295,7 @@ type GetRackRuleAssociationResponse struct {
 
 func (x *GetRackRuleAssociationResponse) Reset() {
 	*x = GetRackRuleAssociationResponse{}
-	mi := &file_flow_proto_msgTypes[133]
+	mi := &file_flow_proto_msgTypes[123]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10812,7 +10307,7 @@ func (x *GetRackRuleAssociationResponse) String() string {
 func (*GetRackRuleAssociationResponse) ProtoMessage() {}
 
 func (x *GetRackRuleAssociationResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[133]
+	mi := &file_flow_proto_msgTypes[123]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10825,7 +10320,7 @@ func (x *GetRackRuleAssociationResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetRackRuleAssociationResponse.ProtoReflect.Descriptor instead.
 func (*GetRackRuleAssociationResponse) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{133}
+	return file_flow_proto_rawDescGZIP(), []int{123}
 }
 
 func (x *GetRackRuleAssociationResponse) GetRuleId() *UUID {
@@ -10844,7 +10339,7 @@ type ListRackRuleAssociationsRequest struct {
 
 func (x *ListRackRuleAssociationsRequest) Reset() {
 	*x = ListRackRuleAssociationsRequest{}
-	mi := &file_flow_proto_msgTypes[134]
+	mi := &file_flow_proto_msgTypes[124]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10856,7 +10351,7 @@ func (x *ListRackRuleAssociationsRequest) String() string {
 func (*ListRackRuleAssociationsRequest) ProtoMessage() {}
 
 func (x *ListRackRuleAssociationsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[134]
+	mi := &file_flow_proto_msgTypes[124]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10869,7 +10364,7 @@ func (x *ListRackRuleAssociationsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListRackRuleAssociationsRequest.ProtoReflect.Descriptor instead.
 func (*ListRackRuleAssociationsRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{134}
+	return file_flow_proto_rawDescGZIP(), []int{124}
 }
 
 func (x *ListRackRuleAssociationsRequest) GetRackId() *UUID {
@@ -10893,7 +10388,7 @@ type RackRuleAssociation struct {
 
 func (x *RackRuleAssociation) Reset() {
 	*x = RackRuleAssociation{}
-	mi := &file_flow_proto_msgTypes[135]
+	mi := &file_flow_proto_msgTypes[125]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10905,7 +10400,7 @@ func (x *RackRuleAssociation) String() string {
 func (*RackRuleAssociation) ProtoMessage() {}
 
 func (x *RackRuleAssociation) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[135]
+	mi := &file_flow_proto_msgTypes[125]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10918,7 +10413,7 @@ func (x *RackRuleAssociation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RackRuleAssociation.ProtoReflect.Descriptor instead.
 func (*RackRuleAssociation) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{135}
+	return file_flow_proto_rawDescGZIP(), []int{125}
 }
 
 func (x *RackRuleAssociation) GetRackId() *UUID {
@@ -10972,7 +10467,7 @@ type ListRackRuleAssociationsResponse struct {
 
 func (x *ListRackRuleAssociationsResponse) Reset() {
 	*x = ListRackRuleAssociationsResponse{}
-	mi := &file_flow_proto_msgTypes[136]
+	mi := &file_flow_proto_msgTypes[126]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10984,7 +10479,7 @@ func (x *ListRackRuleAssociationsResponse) String() string {
 func (*ListRackRuleAssociationsResponse) ProtoMessage() {}
 
 func (x *ListRackRuleAssociationsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[136]
+	mi := &file_flow_proto_msgTypes[126]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10997,7 +10492,7 @@ func (x *ListRackRuleAssociationsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListRackRuleAssociationsResponse.ProtoReflect.Descriptor instead.
 func (*ListRackRuleAssociationsResponse) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{136}
+	return file_flow_proto_rawDescGZIP(), []int{126}
 }
 
 func (x *ListRackRuleAssociationsResponse) GetAssociations() []*RackRuleAssociation {
@@ -11020,7 +10515,7 @@ type ScheduleSpec struct {
 
 func (x *ScheduleSpec) Reset() {
 	*x = ScheduleSpec{}
-	mi := &file_flow_proto_msgTypes[137]
+	mi := &file_flow_proto_msgTypes[127]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11032,7 +10527,7 @@ func (x *ScheduleSpec) String() string {
 func (*ScheduleSpec) ProtoMessage() {}
 
 func (x *ScheduleSpec) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[137]
+	mi := &file_flow_proto_msgTypes[127]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11045,7 +10540,7 @@ func (x *ScheduleSpec) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ScheduleSpec.ProtoReflect.Descriptor instead.
 func (*ScheduleSpec) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{137}
+	return file_flow_proto_rawDescGZIP(), []int{127}
 }
 
 func (x *ScheduleSpec) GetType() ScheduleSpecType {
@@ -11081,7 +10576,7 @@ type ScheduleConfig struct {
 
 func (x *ScheduleConfig) Reset() {
 	*x = ScheduleConfig{}
-	mi := &file_flow_proto_msgTypes[138]
+	mi := &file_flow_proto_msgTypes[128]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11093,7 +10588,7 @@ func (x *ScheduleConfig) String() string {
 func (*ScheduleConfig) ProtoMessage() {}
 
 func (x *ScheduleConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[138]
+	mi := &file_flow_proto_msgTypes[128]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11106,7 +10601,7 @@ func (x *ScheduleConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ScheduleConfig.ProtoReflect.Descriptor instead.
 func (*ScheduleConfig) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{138}
+	return file_flow_proto_rawDescGZIP(), []int{128}
 }
 
 func (x *ScheduleConfig) GetName() string {
@@ -11158,7 +10653,7 @@ type TaskSchedule struct {
 
 func (x *TaskSchedule) Reset() {
 	*x = TaskSchedule{}
-	mi := &file_flow_proto_msgTypes[139]
+	mi := &file_flow_proto_msgTypes[129]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11170,7 +10665,7 @@ func (x *TaskSchedule) String() string {
 func (*TaskSchedule) ProtoMessage() {}
 
 func (x *TaskSchedule) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[139]
+	mi := &file_flow_proto_msgTypes[129]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11183,7 +10678,7 @@ func (x *TaskSchedule) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TaskSchedule.ProtoReflect.Descriptor instead.
 func (*TaskSchedule) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{139}
+	return file_flow_proto_rawDescGZIP(), []int{129}
 }
 
 func (x *TaskSchedule) GetId() *UUID {
@@ -11289,7 +10784,7 @@ type ScheduledOperation struct {
 
 func (x *ScheduledOperation) Reset() {
 	*x = ScheduledOperation{}
-	mi := &file_flow_proto_msgTypes[140]
+	mi := &file_flow_proto_msgTypes[130]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11301,7 +10796,7 @@ func (x *ScheduledOperation) String() string {
 func (*ScheduledOperation) ProtoMessage() {}
 
 func (x *ScheduledOperation) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[140]
+	mi := &file_flow_proto_msgTypes[130]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11314,7 +10809,7 @@ func (x *ScheduledOperation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ScheduledOperation.ProtoReflect.Descriptor instead.
 func (*ScheduledOperation) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{140}
+	return file_flow_proto_rawDescGZIP(), []int{130}
 }
 
 func (x *ScheduledOperation) GetOperation() isScheduledOperation_Operation {
@@ -11432,7 +10927,7 @@ type CreateTaskScheduleRequest struct {
 
 func (x *CreateTaskScheduleRequest) Reset() {
 	*x = CreateTaskScheduleRequest{}
-	mi := &file_flow_proto_msgTypes[141]
+	mi := &file_flow_proto_msgTypes[131]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11444,7 +10939,7 @@ func (x *CreateTaskScheduleRequest) String() string {
 func (*CreateTaskScheduleRequest) ProtoMessage() {}
 
 func (x *CreateTaskScheduleRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[141]
+	mi := &file_flow_proto_msgTypes[131]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11457,7 +10952,7 @@ func (x *CreateTaskScheduleRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateTaskScheduleRequest.ProtoReflect.Descriptor instead.
 func (*CreateTaskScheduleRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{141}
+	return file_flow_proto_rawDescGZIP(), []int{131}
 }
 
 func (x *CreateTaskScheduleRequest) GetSchedule() *ScheduleConfig {
@@ -11483,7 +10978,7 @@ type GetTaskScheduleRequest struct {
 
 func (x *GetTaskScheduleRequest) Reset() {
 	*x = GetTaskScheduleRequest{}
-	mi := &file_flow_proto_msgTypes[142]
+	mi := &file_flow_proto_msgTypes[132]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11495,7 +10990,7 @@ func (x *GetTaskScheduleRequest) String() string {
 func (*GetTaskScheduleRequest) ProtoMessage() {}
 
 func (x *GetTaskScheduleRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[142]
+	mi := &file_flow_proto_msgTypes[132]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11508,7 +11003,7 @@ func (x *GetTaskScheduleRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetTaskScheduleRequest.ProtoReflect.Descriptor instead.
 func (*GetTaskScheduleRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{142}
+	return file_flow_proto_rawDescGZIP(), []int{132}
 }
 
 func (x *GetTaskScheduleRequest) GetId() *UUID {
@@ -11531,7 +11026,7 @@ type ListTaskSchedulesRequest struct {
 
 func (x *ListTaskSchedulesRequest) Reset() {
 	*x = ListTaskSchedulesRequest{}
-	mi := &file_flow_proto_msgTypes[143]
+	mi := &file_flow_proto_msgTypes[133]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11543,7 +11038,7 @@ func (x *ListTaskSchedulesRequest) String() string {
 func (*ListTaskSchedulesRequest) ProtoMessage() {}
 
 func (x *ListTaskSchedulesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[143]
+	mi := &file_flow_proto_msgTypes[133]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11556,7 +11051,7 @@ func (x *ListTaskSchedulesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListTaskSchedulesRequest.ProtoReflect.Descriptor instead.
 func (*ListTaskSchedulesRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{143}
+	return file_flow_proto_rawDescGZIP(), []int{133}
 }
 
 func (x *ListTaskSchedulesRequest) GetRackId() *UUID {
@@ -11590,7 +11085,7 @@ type ListTaskSchedulesResponse struct {
 
 func (x *ListTaskSchedulesResponse) Reset() {
 	*x = ListTaskSchedulesResponse{}
-	mi := &file_flow_proto_msgTypes[144]
+	mi := &file_flow_proto_msgTypes[134]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11602,7 +11097,7 @@ func (x *ListTaskSchedulesResponse) String() string {
 func (*ListTaskSchedulesResponse) ProtoMessage() {}
 
 func (x *ListTaskSchedulesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[144]
+	mi := &file_flow_proto_msgTypes[134]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11615,7 +11110,7 @@ func (x *ListTaskSchedulesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListTaskSchedulesResponse.ProtoReflect.Descriptor instead.
 func (*ListTaskSchedulesResponse) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{144}
+	return file_flow_proto_rawDescGZIP(), []int{134}
 }
 
 func (x *ListTaskSchedulesResponse) GetTaskSchedules() []*TaskSchedule {
@@ -11653,7 +11148,7 @@ type UpdateTaskScheduleRequest struct {
 
 func (x *UpdateTaskScheduleRequest) Reset() {
 	*x = UpdateTaskScheduleRequest{}
-	mi := &file_flow_proto_msgTypes[145]
+	mi := &file_flow_proto_msgTypes[135]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11665,7 +11160,7 @@ func (x *UpdateTaskScheduleRequest) String() string {
 func (*UpdateTaskScheduleRequest) ProtoMessage() {}
 
 func (x *UpdateTaskScheduleRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[145]
+	mi := &file_flow_proto_msgTypes[135]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11678,7 +11173,7 @@ func (x *UpdateTaskScheduleRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateTaskScheduleRequest.ProtoReflect.Descriptor instead.
 func (*UpdateTaskScheduleRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{145}
+	return file_flow_proto_rawDescGZIP(), []int{135}
 }
 
 func (x *UpdateTaskScheduleRequest) GetId() *UUID {
@@ -11714,7 +11209,7 @@ type PauseTaskScheduleRequest struct {
 
 func (x *PauseTaskScheduleRequest) Reset() {
 	*x = PauseTaskScheduleRequest{}
-	mi := &file_flow_proto_msgTypes[146]
+	mi := &file_flow_proto_msgTypes[136]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11726,7 +11221,7 @@ func (x *PauseTaskScheduleRequest) String() string {
 func (*PauseTaskScheduleRequest) ProtoMessage() {}
 
 func (x *PauseTaskScheduleRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[146]
+	mi := &file_flow_proto_msgTypes[136]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11739,7 +11234,7 @@ func (x *PauseTaskScheduleRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PauseTaskScheduleRequest.ProtoReflect.Descriptor instead.
 func (*PauseTaskScheduleRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{146}
+	return file_flow_proto_rawDescGZIP(), []int{136}
 }
 
 func (x *PauseTaskScheduleRequest) GetId() *UUID {
@@ -11761,7 +11256,7 @@ type ResumeTaskScheduleRequest struct {
 
 func (x *ResumeTaskScheduleRequest) Reset() {
 	*x = ResumeTaskScheduleRequest{}
-	mi := &file_flow_proto_msgTypes[147]
+	mi := &file_flow_proto_msgTypes[137]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11773,7 +11268,7 @@ func (x *ResumeTaskScheduleRequest) String() string {
 func (*ResumeTaskScheduleRequest) ProtoMessage() {}
 
 func (x *ResumeTaskScheduleRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[147]
+	mi := &file_flow_proto_msgTypes[137]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11786,7 +11281,7 @@ func (x *ResumeTaskScheduleRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResumeTaskScheduleRequest.ProtoReflect.Descriptor instead.
 func (*ResumeTaskScheduleRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{147}
+	return file_flow_proto_rawDescGZIP(), []int{137}
 }
 
 func (x *ResumeTaskScheduleRequest) GetId() *UUID {
@@ -11807,7 +11302,7 @@ type DeleteTaskScheduleRequest struct {
 
 func (x *DeleteTaskScheduleRequest) Reset() {
 	*x = DeleteTaskScheduleRequest{}
-	mi := &file_flow_proto_msgTypes[148]
+	mi := &file_flow_proto_msgTypes[138]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11819,7 +11314,7 @@ func (x *DeleteTaskScheduleRequest) String() string {
 func (*DeleteTaskScheduleRequest) ProtoMessage() {}
 
 func (x *DeleteTaskScheduleRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[148]
+	mi := &file_flow_proto_msgTypes[138]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11832,7 +11327,7 @@ func (x *DeleteTaskScheduleRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteTaskScheduleRequest.ProtoReflect.Descriptor instead.
 func (*DeleteTaskScheduleRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{148}
+	return file_flow_proto_rawDescGZIP(), []int{138}
 }
 
 func (x *DeleteTaskScheduleRequest) GetId() *UUID {
@@ -11855,7 +11350,7 @@ type TriggerTaskScheduleRequest struct {
 
 func (x *TriggerTaskScheduleRequest) Reset() {
 	*x = TriggerTaskScheduleRequest{}
-	mi := &file_flow_proto_msgTypes[149]
+	mi := &file_flow_proto_msgTypes[139]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11867,7 +11362,7 @@ func (x *TriggerTaskScheduleRequest) String() string {
 func (*TriggerTaskScheduleRequest) ProtoMessage() {}
 
 func (x *TriggerTaskScheduleRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[149]
+	mi := &file_flow_proto_msgTypes[139]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11880,7 +11375,7 @@ func (x *TriggerTaskScheduleRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TriggerTaskScheduleRequest.ProtoReflect.Descriptor instead.
 func (*TriggerTaskScheduleRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{149}
+	return file_flow_proto_rawDescGZIP(), []int{139}
 }
 
 func (x *TriggerTaskScheduleRequest) GetId() *UUID {
@@ -11916,7 +11411,7 @@ type TaskScheduleScope struct {
 
 func (x *TaskScheduleScope) Reset() {
 	*x = TaskScheduleScope{}
-	mi := &file_flow_proto_msgTypes[150]
+	mi := &file_flow_proto_msgTypes[140]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11928,7 +11423,7 @@ func (x *TaskScheduleScope) String() string {
 func (*TaskScheduleScope) ProtoMessage() {}
 
 func (x *TaskScheduleScope) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[150]
+	mi := &file_flow_proto_msgTypes[140]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11941,7 +11436,7 @@ func (x *TaskScheduleScope) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TaskScheduleScope.ProtoReflect.Descriptor instead.
 func (*TaskScheduleScope) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{150}
+	return file_flow_proto_rawDescGZIP(), []int{140}
 }
 
 func (x *TaskScheduleScope) GetId() *UUID {
@@ -12041,7 +11536,7 @@ type AddTaskScheduleScopeRequest struct {
 
 func (x *AddTaskScheduleScopeRequest) Reset() {
 	*x = AddTaskScheduleScopeRequest{}
-	mi := &file_flow_proto_msgTypes[151]
+	mi := &file_flow_proto_msgTypes[141]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12053,7 +11548,7 @@ func (x *AddTaskScheduleScopeRequest) String() string {
 func (*AddTaskScheduleScopeRequest) ProtoMessage() {}
 
 func (x *AddTaskScheduleScopeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[151]
+	mi := &file_flow_proto_msgTypes[141]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12066,7 +11561,7 @@ func (x *AddTaskScheduleScopeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AddTaskScheduleScopeRequest.ProtoReflect.Descriptor instead.
 func (*AddTaskScheduleScopeRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{151}
+	return file_flow_proto_rawDescGZIP(), []int{141}
 }
 
 func (x *AddTaskScheduleScopeRequest) GetScheduleId() *UUID {
@@ -12093,7 +11588,7 @@ type AddTaskScheduleScopeResponse struct {
 
 func (x *AddTaskScheduleScopeResponse) Reset() {
 	*x = AddTaskScheduleScopeResponse{}
-	mi := &file_flow_proto_msgTypes[152]
+	mi := &file_flow_proto_msgTypes[142]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12105,7 +11600,7 @@ func (x *AddTaskScheduleScopeResponse) String() string {
 func (*AddTaskScheduleScopeResponse) ProtoMessage() {}
 
 func (x *AddTaskScheduleScopeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[152]
+	mi := &file_flow_proto_msgTypes[142]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12118,7 +11613,7 @@ func (x *AddTaskScheduleScopeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AddTaskScheduleScopeResponse.ProtoReflect.Descriptor instead.
 func (*AddTaskScheduleScopeResponse) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{152}
+	return file_flow_proto_rawDescGZIP(), []int{142}
 }
 
 func (x *AddTaskScheduleScopeResponse) GetScopes() []*TaskScheduleScope {
@@ -12139,7 +11634,7 @@ type RemoveTaskScheduleScopeRequest struct {
 
 func (x *RemoveTaskScheduleScopeRequest) Reset() {
 	*x = RemoveTaskScheduleScopeRequest{}
-	mi := &file_flow_proto_msgTypes[153]
+	mi := &file_flow_proto_msgTypes[143]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12151,7 +11646,7 @@ func (x *RemoveTaskScheduleScopeRequest) String() string {
 func (*RemoveTaskScheduleScopeRequest) ProtoMessage() {}
 
 func (x *RemoveTaskScheduleScopeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[153]
+	mi := &file_flow_proto_msgTypes[143]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12164,7 +11659,7 @@ func (x *RemoveTaskScheduleScopeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoveTaskScheduleScopeRequest.ProtoReflect.Descriptor instead.
 func (*RemoveTaskScheduleScopeRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{153}
+	return file_flow_proto_rawDescGZIP(), []int{143}
 }
 
 func (x *RemoveTaskScheduleScopeRequest) GetScopeId() *UUID {
@@ -12189,7 +11684,7 @@ type UpdateTaskScheduleScopeRequest struct {
 
 func (x *UpdateTaskScheduleScopeRequest) Reset() {
 	*x = UpdateTaskScheduleScopeRequest{}
-	mi := &file_flow_proto_msgTypes[154]
+	mi := &file_flow_proto_msgTypes[144]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12201,7 +11696,7 @@ func (x *UpdateTaskScheduleScopeRequest) String() string {
 func (*UpdateTaskScheduleScopeRequest) ProtoMessage() {}
 
 func (x *UpdateTaskScheduleScopeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[154]
+	mi := &file_flow_proto_msgTypes[144]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12214,7 +11709,7 @@ func (x *UpdateTaskScheduleScopeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateTaskScheduleScopeRequest.ProtoReflect.Descriptor instead.
 func (*UpdateTaskScheduleScopeRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{154}
+	return file_flow_proto_rawDescGZIP(), []int{144}
 }
 
 func (x *UpdateTaskScheduleScopeRequest) GetScheduleId() *UUID {
@@ -12244,7 +11739,7 @@ type UpdateTaskScheduleScopeResponse struct {
 
 func (x *UpdateTaskScheduleScopeResponse) Reset() {
 	*x = UpdateTaskScheduleScopeResponse{}
-	mi := &file_flow_proto_msgTypes[155]
+	mi := &file_flow_proto_msgTypes[145]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12256,7 +11751,7 @@ func (x *UpdateTaskScheduleScopeResponse) String() string {
 func (*UpdateTaskScheduleScopeResponse) ProtoMessage() {}
 
 func (x *UpdateTaskScheduleScopeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[155]
+	mi := &file_flow_proto_msgTypes[145]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12269,7 +11764,7 @@ func (x *UpdateTaskScheduleScopeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateTaskScheduleScopeResponse.ProtoReflect.Descriptor instead.
 func (*UpdateTaskScheduleScopeResponse) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{155}
+	return file_flow_proto_rawDescGZIP(), []int{145}
 }
 
 func (x *UpdateTaskScheduleScopeResponse) GetScopes() []*TaskScheduleScope {
@@ -12310,7 +11805,7 @@ type ListTaskScheduleScopesRequest struct {
 
 func (x *ListTaskScheduleScopesRequest) Reset() {
 	*x = ListTaskScheduleScopesRequest{}
-	mi := &file_flow_proto_msgTypes[156]
+	mi := &file_flow_proto_msgTypes[146]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12322,7 +11817,7 @@ func (x *ListTaskScheduleScopesRequest) String() string {
 func (*ListTaskScheduleScopesRequest) ProtoMessage() {}
 
 func (x *ListTaskScheduleScopesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[156]
+	mi := &file_flow_proto_msgTypes[146]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12335,7 +11830,7 @@ func (x *ListTaskScheduleScopesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListTaskScheduleScopesRequest.ProtoReflect.Descriptor instead.
 func (*ListTaskScheduleScopesRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{156}
+	return file_flow_proto_rawDescGZIP(), []int{146}
 }
 
 func (x *ListTaskScheduleScopesRequest) GetScheduleId() *UUID {
@@ -12354,7 +11849,7 @@ type ListTaskScheduleScopesResponse struct {
 
 func (x *ListTaskScheduleScopesResponse) Reset() {
 	*x = ListTaskScheduleScopesResponse{}
-	mi := &file_flow_proto_msgTypes[157]
+	mi := &file_flow_proto_msgTypes[147]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12366,7 +11861,7 @@ func (x *ListTaskScheduleScopesResponse) String() string {
 func (*ListTaskScheduleScopesResponse) ProtoMessage() {}
 
 func (x *ListTaskScheduleScopesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[157]
+	mi := &file_flow_proto_msgTypes[147]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12379,7 +11874,7 @@ func (x *ListTaskScheduleScopesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListTaskScheduleScopesResponse.ProtoReflect.Descriptor instead.
 func (*ListTaskScheduleScopesResponse) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{157}
+	return file_flow_proto_rawDescGZIP(), []int{147}
 }
 
 func (x *ListTaskScheduleScopesResponse) GetScopes() []*TaskScheduleScope {
@@ -12415,7 +11910,7 @@ type CheckScheduleConflictsRequest struct {
 
 func (x *CheckScheduleConflictsRequest) Reset() {
 	*x = CheckScheduleConflictsRequest{}
-	mi := &file_flow_proto_msgTypes[158]
+	mi := &file_flow_proto_msgTypes[148]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12427,7 +11922,7 @@ func (x *CheckScheduleConflictsRequest) String() string {
 func (*CheckScheduleConflictsRequest) ProtoMessage() {}
 
 func (x *CheckScheduleConflictsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[158]
+	mi := &file_flow_proto_msgTypes[148]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12440,7 +11935,7 @@ func (x *CheckScheduleConflictsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CheckScheduleConflictsRequest.ProtoReflect.Descriptor instead.
 func (*CheckScheduleConflictsRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{158}
+	return file_flow_proto_rawDescGZIP(), []int{148}
 }
 
 func (x *CheckScheduleConflictsRequest) GetOperation() *ScheduledOperation {
@@ -12469,7 +11964,7 @@ type CheckScheduleConflictsResponse struct {
 
 func (x *CheckScheduleConflictsResponse) Reset() {
 	*x = CheckScheduleConflictsResponse{}
-	mi := &file_flow_proto_msgTypes[159]
+	mi := &file_flow_proto_msgTypes[149]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12481,7 +11976,7 @@ func (x *CheckScheduleConflictsResponse) String() string {
 func (*CheckScheduleConflictsResponse) ProtoMessage() {}
 
 func (x *CheckScheduleConflictsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[159]
+	mi := &file_flow_proto_msgTypes[149]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12494,7 +11989,7 @@ func (x *CheckScheduleConflictsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CheckScheduleConflictsResponse.ProtoReflect.Descriptor instead.
 func (*CheckScheduleConflictsResponse) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{159}
+	return file_flow_proto_rawDescGZIP(), []int{149}
 }
 
 func (x *CheckScheduleConflictsResponse) GetConflicts() []*TaskSchedule {
@@ -12522,7 +12017,7 @@ type CreateOperationRunRequest struct {
 
 func (x *CreateOperationRunRequest) Reset() {
 	*x = CreateOperationRunRequest{}
-	mi := &file_flow_proto_msgTypes[160]
+	mi := &file_flow_proto_msgTypes[150]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12534,7 +12029,7 @@ func (x *CreateOperationRunRequest) String() string {
 func (*CreateOperationRunRequest) ProtoMessage() {}
 
 func (x *CreateOperationRunRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[160]
+	mi := &file_flow_proto_msgTypes[150]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12547,7 +12042,7 @@ func (x *CreateOperationRunRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateOperationRunRequest.ProtoReflect.Descriptor instead.
 func (*CreateOperationRunRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{160}
+	return file_flow_proto_rawDescGZIP(), []int{150}
 }
 
 func (x *CreateOperationRunRequest) GetName() string {
@@ -12580,7 +12075,7 @@ type CreateOperationRunResponse struct {
 
 func (x *CreateOperationRunResponse) Reset() {
 	*x = CreateOperationRunResponse{}
-	mi := &file_flow_proto_msgTypes[161]
+	mi := &file_flow_proto_msgTypes[151]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12592,7 +12087,7 @@ func (x *CreateOperationRunResponse) String() string {
 func (*CreateOperationRunResponse) ProtoMessage() {}
 
 func (x *CreateOperationRunResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[161]
+	mi := &file_flow_proto_msgTypes[151]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12605,7 +12100,7 @@ func (x *CreateOperationRunResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateOperationRunResponse.ProtoReflect.Descriptor instead.
 func (*CreateOperationRunResponse) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{161}
+	return file_flow_proto_rawDescGZIP(), []int{151}
 }
 
 func (x *CreateOperationRunResponse) GetId() *UUID {
@@ -12628,7 +12123,7 @@ type OperationRunConfiguration struct {
 
 func (x *OperationRunConfiguration) Reset() {
 	*x = OperationRunConfiguration{}
-	mi := &file_flow_proto_msgTypes[162]
+	mi := &file_flow_proto_msgTypes[152]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12640,7 +12135,7 @@ func (x *OperationRunConfiguration) String() string {
 func (*OperationRunConfiguration) ProtoMessage() {}
 
 func (x *OperationRunConfiguration) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[162]
+	mi := &file_flow_proto_msgTypes[152]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12653,7 +12148,7 @@ func (x *OperationRunConfiguration) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OperationRunConfiguration.ProtoReflect.Descriptor instead.
 func (*OperationRunConfiguration) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{162}
+	return file_flow_proto_rawDescGZIP(), []int{152}
 }
 
 func (x *OperationRunConfiguration) GetSelector() *OperationRunSelector {
@@ -12689,7 +12184,7 @@ type GetOperationRunRequest struct {
 
 func (x *GetOperationRunRequest) Reset() {
 	*x = GetOperationRunRequest{}
-	mi := &file_flow_proto_msgTypes[163]
+	mi := &file_flow_proto_msgTypes[153]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12701,7 +12196,7 @@ func (x *GetOperationRunRequest) String() string {
 func (*GetOperationRunRequest) ProtoMessage() {}
 
 func (x *GetOperationRunRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[163]
+	mi := &file_flow_proto_msgTypes[153]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12714,7 +12209,7 @@ func (x *GetOperationRunRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetOperationRunRequest.ProtoReflect.Descriptor instead.
 func (*GetOperationRunRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{163}
+	return file_flow_proto_rawDescGZIP(), []int{153}
 }
 
 func (x *GetOperationRunRequest) GetId() *UUID {
@@ -12740,7 +12235,7 @@ type GetOperationRunResponse struct {
 
 func (x *GetOperationRunResponse) Reset() {
 	*x = GetOperationRunResponse{}
-	mi := &file_flow_proto_msgTypes[164]
+	mi := &file_flow_proto_msgTypes[154]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12752,7 +12247,7 @@ func (x *GetOperationRunResponse) String() string {
 func (*GetOperationRunResponse) ProtoMessage() {}
 
 func (x *GetOperationRunResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[164]
+	mi := &file_flow_proto_msgTypes[154]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12765,7 +12260,7 @@ func (x *GetOperationRunResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetOperationRunResponse.ProtoReflect.Descriptor instead.
 func (*GetOperationRunResponse) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{164}
+	return file_flow_proto_rawDescGZIP(), []int{154}
 }
 
 func (x *GetOperationRunResponse) GetOperationRun() *OperationRun {
@@ -12787,7 +12282,7 @@ type ListOperationRunsRequest struct {
 
 func (x *ListOperationRunsRequest) Reset() {
 	*x = ListOperationRunsRequest{}
-	mi := &file_flow_proto_msgTypes[165]
+	mi := &file_flow_proto_msgTypes[155]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12799,7 +12294,7 @@ func (x *ListOperationRunsRequest) String() string {
 func (*ListOperationRunsRequest) ProtoMessage() {}
 
 func (x *ListOperationRunsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[165]
+	mi := &file_flow_proto_msgTypes[155]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12812,7 +12307,7 @@ func (x *ListOperationRunsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListOperationRunsRequest.ProtoReflect.Descriptor instead.
 func (*ListOperationRunsRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{165}
+	return file_flow_proto_rawDescGZIP(), []int{155}
 }
 
 func (x *ListOperationRunsRequest) GetFilter() *OperationRunFilter {
@@ -12839,7 +12334,7 @@ type ListOperationRunsResponse struct {
 
 func (x *ListOperationRunsResponse) Reset() {
 	*x = ListOperationRunsResponse{}
-	mi := &file_flow_proto_msgTypes[166]
+	mi := &file_flow_proto_msgTypes[156]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12851,7 +12346,7 @@ func (x *ListOperationRunsResponse) String() string {
 func (*ListOperationRunsResponse) ProtoMessage() {}
 
 func (x *ListOperationRunsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[166]
+	mi := &file_flow_proto_msgTypes[156]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12864,7 +12359,7 @@ func (x *ListOperationRunsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListOperationRunsResponse.ProtoReflect.Descriptor instead.
 func (*ListOperationRunsResponse) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{166}
+	return file_flow_proto_rawDescGZIP(), []int{156}
 }
 
 func (x *ListOperationRunsResponse) GetOperationRuns() []*OperationRunSummary {
@@ -12897,7 +12392,7 @@ type OperationRunFilter struct {
 
 func (x *OperationRunFilter) Reset() {
 	*x = OperationRunFilter{}
-	mi := &file_flow_proto_msgTypes[167]
+	mi := &file_flow_proto_msgTypes[157]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12909,7 +12404,7 @@ func (x *OperationRunFilter) String() string {
 func (*OperationRunFilter) ProtoMessage() {}
 
 func (x *OperationRunFilter) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[167]
+	mi := &file_flow_proto_msgTypes[157]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12922,7 +12417,7 @@ func (x *OperationRunFilter) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OperationRunFilter.ProtoReflect.Descriptor instead.
 func (*OperationRunFilter) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{167}
+	return file_flow_proto_rawDescGZIP(), []int{157}
 }
 
 func (x *OperationRunFilter) GetName() *StringQueryInfo {
@@ -12956,7 +12451,7 @@ type OperationRunStateFilter struct {
 
 func (x *OperationRunStateFilter) Reset() {
 	*x = OperationRunStateFilter{}
-	mi := &file_flow_proto_msgTypes[168]
+	mi := &file_flow_proto_msgTypes[158]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12968,7 +12463,7 @@ func (x *OperationRunStateFilter) String() string {
 func (*OperationRunStateFilter) ProtoMessage() {}
 
 func (x *OperationRunStateFilter) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[168]
+	mi := &file_flow_proto_msgTypes[158]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12981,7 +12476,7 @@ func (x *OperationRunStateFilter) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OperationRunStateFilter.ProtoReflect.Descriptor instead.
 func (*OperationRunStateFilter) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{168}
+	return file_flow_proto_rawDescGZIP(), []int{158}
 }
 
 func (x *OperationRunStateFilter) GetStatus() OperationRunStatus {
@@ -13014,7 +12509,7 @@ type ListOperationRunTargetsRequest struct {
 
 func (x *ListOperationRunTargetsRequest) Reset() {
 	*x = ListOperationRunTargetsRequest{}
-	mi := &file_flow_proto_msgTypes[169]
+	mi := &file_flow_proto_msgTypes[159]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13026,7 +12521,7 @@ func (x *ListOperationRunTargetsRequest) String() string {
 func (*ListOperationRunTargetsRequest) ProtoMessage() {}
 
 func (x *ListOperationRunTargetsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[169]
+	mi := &file_flow_proto_msgTypes[159]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13039,7 +12534,7 @@ func (x *ListOperationRunTargetsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListOperationRunTargetsRequest.ProtoReflect.Descriptor instead.
 func (*ListOperationRunTargetsRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{169}
+	return file_flow_proto_rawDescGZIP(), []int{159}
 }
 
 func (x *ListOperationRunTargetsRequest) GetOperationRunId() *UUID {
@@ -13080,7 +12575,7 @@ type ListOperationRunTargetsResponse struct {
 
 func (x *ListOperationRunTargetsResponse) Reset() {
 	*x = ListOperationRunTargetsResponse{}
-	mi := &file_flow_proto_msgTypes[170]
+	mi := &file_flow_proto_msgTypes[160]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13092,7 +12587,7 @@ func (x *ListOperationRunTargetsResponse) String() string {
 func (*ListOperationRunTargetsResponse) ProtoMessage() {}
 
 func (x *ListOperationRunTargetsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[170]
+	mi := &file_flow_proto_msgTypes[160]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13105,7 +12600,7 @@ func (x *ListOperationRunTargetsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListOperationRunTargetsResponse.ProtoReflect.Descriptor instead.
 func (*ListOperationRunTargetsResponse) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{170}
+	return file_flow_proto_rawDescGZIP(), []int{160}
 }
 
 func (x *ListOperationRunTargetsResponse) GetTargets() []*OperationRunTarget {
@@ -13131,7 +12626,7 @@ type PauseOperationRunRequest struct {
 
 func (x *PauseOperationRunRequest) Reset() {
 	*x = PauseOperationRunRequest{}
-	mi := &file_flow_proto_msgTypes[171]
+	mi := &file_flow_proto_msgTypes[161]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13143,7 +12638,7 @@ func (x *PauseOperationRunRequest) String() string {
 func (*PauseOperationRunRequest) ProtoMessage() {}
 
 func (x *PauseOperationRunRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[171]
+	mi := &file_flow_proto_msgTypes[161]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13156,7 +12651,7 @@ func (x *PauseOperationRunRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PauseOperationRunRequest.ProtoReflect.Descriptor instead.
 func (*PauseOperationRunRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{171}
+	return file_flow_proto_rawDescGZIP(), []int{161}
 }
 
 func (x *PauseOperationRunRequest) GetId() *UUID {
@@ -13175,7 +12670,7 @@ type ResumeOperationRunRequest struct {
 
 func (x *ResumeOperationRunRequest) Reset() {
 	*x = ResumeOperationRunRequest{}
-	mi := &file_flow_proto_msgTypes[172]
+	mi := &file_flow_proto_msgTypes[162]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13187,7 +12682,7 @@ func (x *ResumeOperationRunRequest) String() string {
 func (*ResumeOperationRunRequest) ProtoMessage() {}
 
 func (x *ResumeOperationRunRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[172]
+	mi := &file_flow_proto_msgTypes[162]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13200,7 +12695,7 @@ func (x *ResumeOperationRunRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResumeOperationRunRequest.ProtoReflect.Descriptor instead.
 func (*ResumeOperationRunRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{172}
+	return file_flow_proto_rawDescGZIP(), []int{162}
 }
 
 func (x *ResumeOperationRunRequest) GetId() *UUID {
@@ -13221,7 +12716,7 @@ type AdvanceOperationRunPhaseRequest struct {
 
 func (x *AdvanceOperationRunPhaseRequest) Reset() {
 	*x = AdvanceOperationRunPhaseRequest{}
-	mi := &file_flow_proto_msgTypes[173]
+	mi := &file_flow_proto_msgTypes[163]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13233,7 +12728,7 @@ func (x *AdvanceOperationRunPhaseRequest) String() string {
 func (*AdvanceOperationRunPhaseRequest) ProtoMessage() {}
 
 func (x *AdvanceOperationRunPhaseRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[173]
+	mi := &file_flow_proto_msgTypes[163]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13246,7 +12741,7 @@ func (x *AdvanceOperationRunPhaseRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AdvanceOperationRunPhaseRequest.ProtoReflect.Descriptor instead.
 func (*AdvanceOperationRunPhaseRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{173}
+	return file_flow_proto_rawDescGZIP(), []int{163}
 }
 
 func (x *AdvanceOperationRunPhaseRequest) GetId() *UUID {
@@ -13273,7 +12768,7 @@ type CancelOperationRunRequest struct {
 
 func (x *CancelOperationRunRequest) Reset() {
 	*x = CancelOperationRunRequest{}
-	mi := &file_flow_proto_msgTypes[174]
+	mi := &file_flow_proto_msgTypes[164]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13285,7 +12780,7 @@ func (x *CancelOperationRunRequest) String() string {
 func (*CancelOperationRunRequest) ProtoMessage() {}
 
 func (x *CancelOperationRunRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[174]
+	mi := &file_flow_proto_msgTypes[164]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13298,7 +12793,7 @@ func (x *CancelOperationRunRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CancelOperationRunRequest.ProtoReflect.Descriptor instead.
 func (*CancelOperationRunRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{174}
+	return file_flow_proto_rawDescGZIP(), []int{164}
 }
 
 func (x *CancelOperationRunRequest) GetId() *UUID {
@@ -13327,7 +12822,7 @@ type OperationRunSelector struct {
 
 func (x *OperationRunSelector) Reset() {
 	*x = OperationRunSelector{}
-	mi := &file_flow_proto_msgTypes[175]
+	mi := &file_flow_proto_msgTypes[165]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13339,7 +12834,7 @@ func (x *OperationRunSelector) String() string {
 func (*OperationRunSelector) ProtoMessage() {}
 
 func (x *OperationRunSelector) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[175]
+	mi := &file_flow_proto_msgTypes[165]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13352,7 +12847,7 @@ func (x *OperationRunSelector) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OperationRunSelector.ProtoReflect.Descriptor instead.
 func (*OperationRunSelector) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{175}
+	return file_flow_proto_rawDescGZIP(), []int{165}
 }
 
 func (x *OperationRunSelector) GetSelector() isOperationRunSelector_Selector {
@@ -13394,7 +12889,7 @@ type PercentageSelector struct {
 
 func (x *PercentageSelector) Reset() {
 	*x = PercentageSelector{}
-	mi := &file_flow_proto_msgTypes[176]
+	mi := &file_flow_proto_msgTypes[166]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13406,7 +12901,7 @@ func (x *PercentageSelector) String() string {
 func (*PercentageSelector) ProtoMessage() {}
 
 func (x *PercentageSelector) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[176]
+	mi := &file_flow_proto_msgTypes[166]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13419,7 +12914,7 @@ func (x *PercentageSelector) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PercentageSelector.ProtoReflect.Descriptor instead.
 func (*PercentageSelector) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{176}
+	return file_flow_proto_rawDescGZIP(), []int{166}
 }
 
 func (x *PercentageSelector) GetPercentage() int32 {
@@ -13458,7 +12953,7 @@ type OperationRunOptions struct {
 
 func (x *OperationRunOptions) Reset() {
 	*x = OperationRunOptions{}
-	mi := &file_flow_proto_msgTypes[177]
+	mi := &file_flow_proto_msgTypes[167]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13470,7 +12965,7 @@ func (x *OperationRunOptions) String() string {
 func (*OperationRunOptions) ProtoMessage() {}
 
 func (x *OperationRunOptions) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[177]
+	mi := &file_flow_proto_msgTypes[167]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13483,7 +12978,7 @@ func (x *OperationRunOptions) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OperationRunOptions.ProtoReflect.Descriptor instead.
 func (*OperationRunOptions) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{177}
+	return file_flow_proto_rawDescGZIP(), []int{167}
 }
 
 func (x *OperationRunOptions) GetMaxConcurrentTargets() int32 {
@@ -13532,7 +13027,7 @@ type OperationRunSafetyPolicy struct {
 
 func (x *OperationRunSafetyPolicy) Reset() {
 	*x = OperationRunSafetyPolicy{}
-	mi := &file_flow_proto_msgTypes[178]
+	mi := &file_flow_proto_msgTypes[168]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13544,7 +13039,7 @@ func (x *OperationRunSafetyPolicy) String() string {
 func (*OperationRunSafetyPolicy) ProtoMessage() {}
 
 func (x *OperationRunSafetyPolicy) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[178]
+	mi := &file_flow_proto_msgTypes[168]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13557,7 +13052,7 @@ func (x *OperationRunSafetyPolicy) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OperationRunSafetyPolicy.ProtoReflect.Descriptor instead.
 func (*OperationRunSafetyPolicy) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{178}
+	return file_flow_proto_rawDescGZIP(), []int{168}
 }
 
 func (x *OperationRunSafetyPolicy) GetGates() []*OperationRunSafetyGate {
@@ -13580,7 +13075,7 @@ type OperationRunSafetyGate struct {
 
 func (x *OperationRunSafetyGate) Reset() {
 	*x = OperationRunSafetyGate{}
-	mi := &file_flow_proto_msgTypes[179]
+	mi := &file_flow_proto_msgTypes[169]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13592,7 +13087,7 @@ func (x *OperationRunSafetyGate) String() string {
 func (*OperationRunSafetyGate) ProtoMessage() {}
 
 func (x *OperationRunSafetyGate) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[179]
+	mi := &file_flow_proto_msgTypes[169]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13605,7 +13100,7 @@ func (x *OperationRunSafetyGate) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OperationRunSafetyGate.ProtoReflect.Descriptor instead.
 func (*OperationRunSafetyGate) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{179}
+	return file_flow_proto_rawDescGZIP(), []int{169}
 }
 
 func (x *OperationRunSafetyGate) GetGate() isOperationRunSafetyGate_Gate {
@@ -13662,7 +13157,7 @@ type OperationRunFailureRateGate struct {
 
 func (x *OperationRunFailureRateGate) Reset() {
 	*x = OperationRunFailureRateGate{}
-	mi := &file_flow_proto_msgTypes[180]
+	mi := &file_flow_proto_msgTypes[170]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13674,7 +13169,7 @@ func (x *OperationRunFailureRateGate) String() string {
 func (*OperationRunFailureRateGate) ProtoMessage() {}
 
 func (x *OperationRunFailureRateGate) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[180]
+	mi := &file_flow_proto_msgTypes[170]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13687,7 +13182,7 @@ func (x *OperationRunFailureRateGate) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OperationRunFailureRateGate.ProtoReflect.Descriptor instead.
 func (*OperationRunFailureRateGate) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{180}
+	return file_flow_proto_rawDescGZIP(), []int{170}
 }
 
 func (x *OperationRunFailureRateGate) GetScope() OperationRunSafetyGateScope {
@@ -13717,7 +13212,7 @@ type OperationRunFailureCountGate struct {
 
 func (x *OperationRunFailureCountGate) Reset() {
 	*x = OperationRunFailureCountGate{}
-	mi := &file_flow_proto_msgTypes[181]
+	mi := &file_flow_proto_msgTypes[171]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13729,7 +13224,7 @@ func (x *OperationRunFailureCountGate) String() string {
 func (*OperationRunFailureCountGate) ProtoMessage() {}
 
 func (x *OperationRunFailureCountGate) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[181]
+	mi := &file_flow_proto_msgTypes[171]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13742,7 +13237,7 @@ func (x *OperationRunFailureCountGate) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OperationRunFailureCountGate.ProtoReflect.Descriptor instead.
 func (*OperationRunFailureCountGate) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{181}
+	return file_flow_proto_rawDescGZIP(), []int{171}
 }
 
 func (x *OperationRunFailureCountGate) GetScope() OperationRunSafetyGateScope {
@@ -13772,7 +13267,7 @@ type OperationRunOrderingPolicy struct {
 
 func (x *OperationRunOrderingPolicy) Reset() {
 	*x = OperationRunOrderingPolicy{}
-	mi := &file_flow_proto_msgTypes[182]
+	mi := &file_flow_proto_msgTypes[172]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13784,7 +13279,7 @@ func (x *OperationRunOrderingPolicy) String() string {
 func (*OperationRunOrderingPolicy) ProtoMessage() {}
 
 func (x *OperationRunOrderingPolicy) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[182]
+	mi := &file_flow_proto_msgTypes[172]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13797,7 +13292,7 @@ func (x *OperationRunOrderingPolicy) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OperationRunOrderingPolicy.ProtoReflect.Descriptor instead.
 func (*OperationRunOrderingPolicy) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{182}
+	return file_flow_proto_rawDescGZIP(), []int{172}
 }
 
 func (x *OperationRunOrderingPolicy) GetOrdering() isOperationRunOrderingPolicy_Ordering {
@@ -13853,7 +13348,7 @@ type OperationRunRandomOrdering struct {
 
 func (x *OperationRunRandomOrdering) Reset() {
 	*x = OperationRunRandomOrdering{}
-	mi := &file_flow_proto_msgTypes[183]
+	mi := &file_flow_proto_msgTypes[173]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13865,7 +13360,7 @@ func (x *OperationRunRandomOrdering) String() string {
 func (*OperationRunRandomOrdering) ProtoMessage() {}
 
 func (x *OperationRunRandomOrdering) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[183]
+	mi := &file_flow_proto_msgTypes[173]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13878,7 +13373,7 @@ func (x *OperationRunRandomOrdering) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OperationRunRandomOrdering.ProtoReflect.Descriptor instead.
 func (*OperationRunRandomOrdering) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{183}
+	return file_flow_proto_rawDescGZIP(), []int{173}
 }
 
 func (x *OperationRunRandomOrdering) GetSeed() string {
@@ -13897,7 +13392,7 @@ type OperationRunPhysicalLocationOrdering struct {
 
 func (x *OperationRunPhysicalLocationOrdering) Reset() {
 	*x = OperationRunPhysicalLocationOrdering{}
-	mi := &file_flow_proto_msgTypes[184]
+	mi := &file_flow_proto_msgTypes[174]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13909,7 +13404,7 @@ func (x *OperationRunPhysicalLocationOrdering) String() string {
 func (*OperationRunPhysicalLocationOrdering) ProtoMessage() {}
 
 func (x *OperationRunPhysicalLocationOrdering) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[184]
+	mi := &file_flow_proto_msgTypes[174]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13922,7 +13417,7 @@ func (x *OperationRunPhysicalLocationOrdering) ProtoReflect() protoreflect.Messa
 
 // Deprecated: Use OperationRunPhysicalLocationOrdering.ProtoReflect.Descriptor instead.
 func (*OperationRunPhysicalLocationOrdering) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{184}
+	return file_flow_proto_rawDescGZIP(), []int{174}
 }
 
 func (x *OperationRunPhysicalLocationOrdering) GetStrategy() OperationRunPhysicalLocationOrdering_Strategy {
@@ -13948,7 +13443,7 @@ type OperationRunPhasePolicy struct {
 
 func (x *OperationRunPhasePolicy) Reset() {
 	*x = OperationRunPhasePolicy{}
-	mi := &file_flow_proto_msgTypes[185]
+	mi := &file_flow_proto_msgTypes[175]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13960,7 +13455,7 @@ func (x *OperationRunPhasePolicy) String() string {
 func (*OperationRunPhasePolicy) ProtoMessage() {}
 
 func (x *OperationRunPhasePolicy) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[185]
+	mi := &file_flow_proto_msgTypes[175]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13973,7 +13468,7 @@ func (x *OperationRunPhasePolicy) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OperationRunPhasePolicy.ProtoReflect.Descriptor instead.
 func (*OperationRunPhasePolicy) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{185}
+	return file_flow_proto_rawDescGZIP(), []int{175}
 }
 
 func (x *OperationRunPhasePolicy) GetPlan() isOperationRunPhasePolicy_Plan {
@@ -14049,7 +13544,7 @@ type EqualOperationRunPhases struct {
 
 func (x *EqualOperationRunPhases) Reset() {
 	*x = EqualOperationRunPhases{}
-	mi := &file_flow_proto_msgTypes[186]
+	mi := &file_flow_proto_msgTypes[176]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14061,7 +13556,7 @@ func (x *EqualOperationRunPhases) String() string {
 func (*EqualOperationRunPhases) ProtoMessage() {}
 
 func (x *EqualOperationRunPhases) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[186]
+	mi := &file_flow_proto_msgTypes[176]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14074,7 +13569,7 @@ func (x *EqualOperationRunPhases) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EqualOperationRunPhases.ProtoReflect.Descriptor instead.
 func (*EqualOperationRunPhases) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{186}
+	return file_flow_proto_rawDescGZIP(), []int{176}
 }
 
 func (x *EqualOperationRunPhases) GetPhaseCount() int32 {
@@ -14093,7 +13588,7 @@ type PercentageOperationRunPhases struct {
 
 func (x *PercentageOperationRunPhases) Reset() {
 	*x = PercentageOperationRunPhases{}
-	mi := &file_flow_proto_msgTypes[187]
+	mi := &file_flow_proto_msgTypes[177]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14105,7 +13600,7 @@ func (x *PercentageOperationRunPhases) String() string {
 func (*PercentageOperationRunPhases) ProtoMessage() {}
 
 func (x *PercentageOperationRunPhases) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[187]
+	mi := &file_flow_proto_msgTypes[177]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14118,7 +13613,7 @@ func (x *PercentageOperationRunPhases) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PercentageOperationRunPhases.ProtoReflect.Descriptor instead.
 func (*PercentageOperationRunPhases) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{187}
+	return file_flow_proto_rawDescGZIP(), []int{177}
 }
 
 func (x *PercentageOperationRunPhases) GetPhases() []*OperationRunPercentagePhase {
@@ -14138,7 +13633,7 @@ type OperationRunPercentagePhase struct {
 
 func (x *OperationRunPercentagePhase) Reset() {
 	*x = OperationRunPercentagePhase{}
-	mi := &file_flow_proto_msgTypes[188]
+	mi := &file_flow_proto_msgTypes[178]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14150,7 +13645,7 @@ func (x *OperationRunPercentagePhase) String() string {
 func (*OperationRunPercentagePhase) ProtoMessage() {}
 
 func (x *OperationRunPercentagePhase) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[188]
+	mi := &file_flow_proto_msgTypes[178]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14163,7 +13658,7 @@ func (x *OperationRunPercentagePhase) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OperationRunPercentagePhase.ProtoReflect.Descriptor instead.
 func (*OperationRunPercentagePhase) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{188}
+	return file_flow_proto_rawDescGZIP(), []int{178}
 }
 
 func (x *OperationRunPercentagePhase) GetPercentage() int32 {
@@ -14185,7 +13680,7 @@ type CountOperationRunPhases struct {
 
 func (x *CountOperationRunPhases) Reset() {
 	*x = CountOperationRunPhases{}
-	mi := &file_flow_proto_msgTypes[189]
+	mi := &file_flow_proto_msgTypes[179]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14197,7 +13692,7 @@ func (x *CountOperationRunPhases) String() string {
 func (*CountOperationRunPhases) ProtoMessage() {}
 
 func (x *CountOperationRunPhases) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[189]
+	mi := &file_flow_proto_msgTypes[179]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14210,7 +13705,7 @@ func (x *CountOperationRunPhases) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CountOperationRunPhases.ProtoReflect.Descriptor instead.
 func (*CountOperationRunPhases) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{189}
+	return file_flow_proto_rawDescGZIP(), []int{179}
 }
 
 func (x *CountOperationRunPhases) GetPhases() []*OperationRunCountPhase {
@@ -14230,7 +13725,7 @@ type OperationRunCountPhase struct {
 
 func (x *OperationRunCountPhase) Reset() {
 	*x = OperationRunCountPhase{}
-	mi := &file_flow_proto_msgTypes[190]
+	mi := &file_flow_proto_msgTypes[180]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14242,7 +13737,7 @@ func (x *OperationRunCountPhase) String() string {
 func (*OperationRunCountPhase) ProtoMessage() {}
 
 func (x *OperationRunCountPhase) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[190]
+	mi := &file_flow_proto_msgTypes[180]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14255,7 +13750,7 @@ func (x *OperationRunCountPhase) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OperationRunCountPhase.ProtoReflect.Descriptor instead.
 func (*OperationRunCountPhase) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{190}
+	return file_flow_proto_rawDescGZIP(), []int{180}
 }
 
 func (x *OperationRunCountPhase) GetCount() int32 {
@@ -14277,7 +13772,7 @@ type OperationRunPhaseAdvancePolicy struct {
 
 func (x *OperationRunPhaseAdvancePolicy) Reset() {
 	*x = OperationRunPhaseAdvancePolicy{}
-	mi := &file_flow_proto_msgTypes[191]
+	mi := &file_flow_proto_msgTypes[181]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14289,7 +13784,7 @@ func (x *OperationRunPhaseAdvancePolicy) String() string {
 func (*OperationRunPhaseAdvancePolicy) ProtoMessage() {}
 
 func (x *OperationRunPhaseAdvancePolicy) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[191]
+	mi := &file_flow_proto_msgTypes[181]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14302,7 +13797,7 @@ func (x *OperationRunPhaseAdvancePolicy) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OperationRunPhaseAdvancePolicy.ProtoReflect.Descriptor instead.
 func (*OperationRunPhaseAdvancePolicy) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{191}
+	return file_flow_proto_rawDescGZIP(), []int{181}
 }
 
 func (x *OperationRunPhaseAdvancePolicy) GetAutoAdvance() bool {
@@ -14324,7 +13819,7 @@ type OperationRunConflictPolicy struct {
 
 func (x *OperationRunConflictPolicy) Reset() {
 	*x = OperationRunConflictPolicy{}
-	mi := &file_flow_proto_msgTypes[192]
+	mi := &file_flow_proto_msgTypes[182]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14336,7 +13831,7 @@ func (x *OperationRunConflictPolicy) String() string {
 func (*OperationRunConflictPolicy) ProtoMessage() {}
 
 func (x *OperationRunConflictPolicy) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[192]
+	mi := &file_flow_proto_msgTypes[182]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14349,7 +13844,7 @@ func (x *OperationRunConflictPolicy) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OperationRunConflictPolicy.ProtoReflect.Descriptor instead.
 func (*OperationRunConflictPolicy) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{192}
+	return file_flow_proto_rawDescGZIP(), []int{182}
 }
 
 func (x *OperationRunConflictPolicy) GetStrategy() isOperationRunConflictPolicy_Strategy {
@@ -14390,7 +13885,7 @@ type OperationRunConflictRetryPolicy struct {
 
 func (x *OperationRunConflictRetryPolicy) Reset() {
 	*x = OperationRunConflictRetryPolicy{}
-	mi := &file_flow_proto_msgTypes[193]
+	mi := &file_flow_proto_msgTypes[183]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14402,7 +13897,7 @@ func (x *OperationRunConflictRetryPolicy) String() string {
 func (*OperationRunConflictRetryPolicy) ProtoMessage() {}
 
 func (x *OperationRunConflictRetryPolicy) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[193]
+	mi := &file_flow_proto_msgTypes[183]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14415,7 +13910,7 @@ func (x *OperationRunConflictRetryPolicy) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OperationRunConflictRetryPolicy.ProtoReflect.Descriptor instead.
 func (*OperationRunConflictRetryPolicy) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{193}
+	return file_flow_proto_rawDescGZIP(), []int{183}
 }
 
 func (x *OperationRunConflictRetryPolicy) GetRetryTimeout() *durationpb.Duration {
@@ -14457,7 +13952,7 @@ type OperationRunTargetScope struct {
 
 func (x *OperationRunTargetScope) Reset() {
 	*x = OperationRunTargetScope{}
-	mi := &file_flow_proto_msgTypes[194]
+	mi := &file_flow_proto_msgTypes[184]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14469,7 +13964,7 @@ func (x *OperationRunTargetScope) String() string {
 func (*OperationRunTargetScope) ProtoMessage() {}
 
 func (x *OperationRunTargetScope) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[194]
+	mi := &file_flow_proto_msgTypes[184]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14482,7 +13977,7 @@ func (x *OperationRunTargetScope) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OperationRunTargetScope.ProtoReflect.Descriptor instead.
 func (*OperationRunTargetScope) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{194}
+	return file_flow_proto_rawDescGZIP(), []int{184}
 }
 
 func (x *OperationRunTargetScope) GetExcludeOperationRunIds() []*UUID {
@@ -14514,7 +14009,7 @@ type OperationRunOperation struct {
 
 func (x *OperationRunOperation) Reset() {
 	*x = OperationRunOperation{}
-	mi := &file_flow_proto_msgTypes[195]
+	mi := &file_flow_proto_msgTypes[185]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14526,7 +14021,7 @@ func (x *OperationRunOperation) String() string {
 func (*OperationRunOperation) ProtoMessage() {}
 
 func (x *OperationRunOperation) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[195]
+	mi := &file_flow_proto_msgTypes[185]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14539,7 +14034,7 @@ func (x *OperationRunOperation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OperationRunOperation.ProtoReflect.Descriptor instead.
 func (*OperationRunOperation) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{195}
+	return file_flow_proto_rawDescGZIP(), []int{185}
 }
 
 func (x *OperationRunOperation) GetOperation() isOperationRunOperation_Operation {
@@ -14588,7 +14083,7 @@ type OperationRunState struct {
 
 func (x *OperationRunState) Reset() {
 	*x = OperationRunState{}
-	mi := &file_flow_proto_msgTypes[196]
+	mi := &file_flow_proto_msgTypes[186]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14600,7 +14095,7 @@ func (x *OperationRunState) String() string {
 func (*OperationRunState) ProtoMessage() {}
 
 func (x *OperationRunState) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[196]
+	mi := &file_flow_proto_msgTypes[186]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14613,7 +14108,7 @@ func (x *OperationRunState) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OperationRunState.ProtoReflect.Descriptor instead.
 func (*OperationRunState) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{196}
+	return file_flow_proto_rawDescGZIP(), []int{186}
 }
 
 func (x *OperationRunState) GetStatus() OperationRunStatus {
@@ -14640,7 +14135,7 @@ type OperationKind struct {
 
 func (x *OperationKind) Reset() {
 	*x = OperationKind{}
-	mi := &file_flow_proto_msgTypes[197]
+	mi := &file_flow_proto_msgTypes[187]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14652,7 +14147,7 @@ func (x *OperationKind) String() string {
 func (*OperationKind) ProtoMessage() {}
 
 func (x *OperationKind) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[197]
+	mi := &file_flow_proto_msgTypes[187]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14665,7 +14160,7 @@ func (x *OperationKind) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OperationKind.ProtoReflect.Descriptor instead.
 func (*OperationKind) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{197}
+	return file_flow_proto_rawDescGZIP(), []int{187}
 }
 
 func (x *OperationKind) GetType() OperationType {
@@ -14694,7 +14189,7 @@ type OperationRun struct {
 
 func (x *OperationRun) Reset() {
 	*x = OperationRun{}
-	mi := &file_flow_proto_msgTypes[198]
+	mi := &file_flow_proto_msgTypes[188]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14706,7 +14201,7 @@ func (x *OperationRun) String() string {
 func (*OperationRun) ProtoMessage() {}
 
 func (x *OperationRun) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[198]
+	mi := &file_flow_proto_msgTypes[188]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14719,7 +14214,7 @@ func (x *OperationRun) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OperationRun.ProtoReflect.Descriptor instead.
 func (*OperationRun) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{198}
+	return file_flow_proto_rawDescGZIP(), []int{188}
 }
 
 func (x *OperationRun) GetSummary() *OperationRunSummary {
@@ -14765,7 +14260,7 @@ type OperationRunSummary struct {
 
 func (x *OperationRunSummary) Reset() {
 	*x = OperationRunSummary{}
-	mi := &file_flow_proto_msgTypes[199]
+	mi := &file_flow_proto_msgTypes[189]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14777,7 +14272,7 @@ func (x *OperationRunSummary) String() string {
 func (*OperationRunSummary) ProtoMessage() {}
 
 func (x *OperationRunSummary) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[199]
+	mi := &file_flow_proto_msgTypes[189]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14790,7 +14285,7 @@ func (x *OperationRunSummary) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OperationRunSummary.ProtoReflect.Descriptor instead.
 func (*OperationRunSummary) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{199}
+	return file_flow_proto_rawDescGZIP(), []int{189}
 }
 
 func (x *OperationRunSummary) GetId() *UUID {
@@ -14880,7 +14375,7 @@ type OperationRunStats struct {
 
 func (x *OperationRunStats) Reset() {
 	*x = OperationRunStats{}
-	mi := &file_flow_proto_msgTypes[200]
+	mi := &file_flow_proto_msgTypes[190]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14892,7 +14387,7 @@ func (x *OperationRunStats) String() string {
 func (*OperationRunStats) ProtoMessage() {}
 
 func (x *OperationRunStats) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[200]
+	mi := &file_flow_proto_msgTypes[190]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14905,7 +14400,7 @@ func (x *OperationRunStats) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OperationRunStats.ProtoReflect.Descriptor instead.
 func (*OperationRunStats) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{200}
+	return file_flow_proto_rawDescGZIP(), []int{190}
 }
 
 func (x *OperationRunStats) GetCurrentPhaseStats() *OperationRunPhaseStats {
@@ -14935,7 +14430,7 @@ type OperationRunPhaseStats struct {
 
 func (x *OperationRunPhaseStats) Reset() {
 	*x = OperationRunPhaseStats{}
-	mi := &file_flow_proto_msgTypes[201]
+	mi := &file_flow_proto_msgTypes[191]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14947,7 +14442,7 @@ func (x *OperationRunPhaseStats) String() string {
 func (*OperationRunPhaseStats) ProtoMessage() {}
 
 func (x *OperationRunPhaseStats) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[201]
+	mi := &file_flow_proto_msgTypes[191]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14960,7 +14455,7 @@ func (x *OperationRunPhaseStats) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OperationRunPhaseStats.ProtoReflect.Descriptor instead.
 func (*OperationRunPhaseStats) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{201}
+	return file_flow_proto_rawDescGZIP(), []int{191}
 }
 
 func (x *OperationRunPhaseStats) GetPhaseIndex() int32 {
@@ -14996,7 +14491,7 @@ type OperationRunTargetOutcomeCounts struct {
 
 func (x *OperationRunTargetOutcomeCounts) Reset() {
 	*x = OperationRunTargetOutcomeCounts{}
-	mi := &file_flow_proto_msgTypes[202]
+	mi := &file_flow_proto_msgTypes[192]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15008,7 +14503,7 @@ func (x *OperationRunTargetOutcomeCounts) String() string {
 func (*OperationRunTargetOutcomeCounts) ProtoMessage() {}
 
 func (x *OperationRunTargetOutcomeCounts) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[202]
+	mi := &file_flow_proto_msgTypes[192]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15021,7 +14516,7 @@ func (x *OperationRunTargetOutcomeCounts) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OperationRunTargetOutcomeCounts.ProtoReflect.Descriptor instead.
 func (*OperationRunTargetOutcomeCounts) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{202}
+	return file_flow_proto_rawDescGZIP(), []int{192}
 }
 
 func (x *OperationRunTargetOutcomeCounts) GetCompleted() int32 {
@@ -15072,7 +14567,7 @@ type OperationRunTarget struct {
 
 func (x *OperationRunTarget) Reset() {
 	*x = OperationRunTarget{}
-	mi := &file_flow_proto_msgTypes[203]
+	mi := &file_flow_proto_msgTypes[193]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15084,7 +14579,7 @@ func (x *OperationRunTarget) String() string {
 func (*OperationRunTarget) ProtoMessage() {}
 
 func (x *OperationRunTarget) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[203]
+	mi := &file_flow_proto_msgTypes[193]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15097,7 +14592,7 @@ func (x *OperationRunTarget) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OperationRunTarget.ProtoReflect.Descriptor instead.
 func (*OperationRunTarget) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{203}
+	return file_flow_proto_rawDescGZIP(), []int{193}
 }
 
 func (x *OperationRunTarget) GetId() *UUID {
@@ -15194,7 +14689,7 @@ type NVLDomainTargets struct {
 
 func (x *NVLDomainTargets) Reset() {
 	*x = NVLDomainTargets{}
-	mi := &file_flow_proto_msgTypes[204]
+	mi := &file_flow_proto_msgTypes[194]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15206,7 +14701,7 @@ func (x *NVLDomainTargets) String() string {
 func (*NVLDomainTargets) ProtoMessage() {}
 
 func (x *NVLDomainTargets) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[204]
+	mi := &file_flow_proto_msgTypes[194]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15219,7 +14714,7 @@ func (x *NVLDomainTargets) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NVLDomainTargets.ProtoReflect.Descriptor instead.
 func (*NVLDomainTargets) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{204}
+	return file_flow_proto_rawDescGZIP(), []int{194}
 }
 
 func (x *NVLDomainTargets) GetTargets() []*NVLDomainTarget {
@@ -15247,7 +14742,7 @@ type NVLDomainTarget struct {
 
 func (x *NVLDomainTarget) Reset() {
 	*x = NVLDomainTarget{}
-	mi := &file_flow_proto_msgTypes[205]
+	mi := &file_flow_proto_msgTypes[195]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15259,7 +14754,7 @@ func (x *NVLDomainTarget) String() string {
 func (*NVLDomainTarget) ProtoMessage() {}
 
 func (x *NVLDomainTarget) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[205]
+	mi := &file_flow_proto_msgTypes[195]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15272,7 +14767,7 @@ func (x *NVLDomainTarget) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NVLDomainTarget.ProtoReflect.Descriptor instead.
 func (*NVLDomainTarget) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{205}
+	return file_flow_proto_rawDescGZIP(), []int{195}
 }
 
 func (x *NVLDomainTarget) GetIdentifier() isNVLDomainTarget_Identifier {
@@ -15352,7 +14847,7 @@ type HealthReport struct {
 
 func (x *HealthReport) Reset() {
 	*x = HealthReport{}
-	mi := &file_flow_proto_msgTypes[206]
+	mi := &file_flow_proto_msgTypes[196]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15364,7 +14859,7 @@ func (x *HealthReport) String() string {
 func (*HealthReport) ProtoMessage() {}
 
 func (x *HealthReport) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[206]
+	mi := &file_flow_proto_msgTypes[196]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15377,7 +14872,7 @@ func (x *HealthReport) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HealthReport.ProtoReflect.Descriptor instead.
 func (*HealthReport) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{206}
+	return file_flow_proto_rawDescGZIP(), []int{196}
 }
 
 func (x *HealthReport) GetSource() string {
@@ -15425,7 +14920,7 @@ type HealthProbeSuccess struct {
 
 func (x *HealthProbeSuccess) Reset() {
 	*x = HealthProbeSuccess{}
-	mi := &file_flow_proto_msgTypes[207]
+	mi := &file_flow_proto_msgTypes[197]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15437,7 +14932,7 @@ func (x *HealthProbeSuccess) String() string {
 func (*HealthProbeSuccess) ProtoMessage() {}
 
 func (x *HealthProbeSuccess) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[207]
+	mi := &file_flow_proto_msgTypes[197]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15450,7 +14945,7 @@ func (x *HealthProbeSuccess) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HealthProbeSuccess.ProtoReflect.Descriptor instead.
 func (*HealthProbeSuccess) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{207}
+	return file_flow_proto_rawDescGZIP(), []int{197}
 }
 
 func (x *HealthProbeSuccess) GetId() string {
@@ -15481,7 +14976,7 @@ type HealthProbeAlert struct {
 
 func (x *HealthProbeAlert) Reset() {
 	*x = HealthProbeAlert{}
-	mi := &file_flow_proto_msgTypes[208]
+	mi := &file_flow_proto_msgTypes[198]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15493,7 +14988,7 @@ func (x *HealthProbeAlert) String() string {
 func (*HealthProbeAlert) ProtoMessage() {}
 
 func (x *HealthProbeAlert) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[208]
+	mi := &file_flow_proto_msgTypes[198]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15506,7 +15001,7 @@ func (x *HealthProbeAlert) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HealthProbeAlert.ProtoReflect.Descriptor instead.
 func (*HealthProbeAlert) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{208}
+	return file_flow_proto_rawDescGZIP(), []int{198}
 }
 
 func (x *HealthProbeAlert) GetId() string {
@@ -15564,7 +15059,7 @@ type GetTrayPowerDetailsRequest struct {
 
 func (x *GetTrayPowerDetailsRequest) Reset() {
 	*x = GetTrayPowerDetailsRequest{}
-	mi := &file_flow_proto_msgTypes[209]
+	mi := &file_flow_proto_msgTypes[199]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15576,7 +15071,7 @@ func (x *GetTrayPowerDetailsRequest) String() string {
 func (*GetTrayPowerDetailsRequest) ProtoMessage() {}
 
 func (x *GetTrayPowerDetailsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[209]
+	mi := &file_flow_proto_msgTypes[199]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15589,7 +15084,7 @@ func (x *GetTrayPowerDetailsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetTrayPowerDetailsRequest.ProtoReflect.Descriptor instead.
 func (*GetTrayPowerDetailsRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{209}
+	return file_flow_proto_rawDescGZIP(), []int{199}
 }
 
 func (x *GetTrayPowerDetailsRequest) GetId() string {
@@ -15609,7 +15104,7 @@ type GetTrayPowerDetailsResponse struct {
 
 func (x *GetTrayPowerDetailsResponse) Reset() {
 	*x = GetTrayPowerDetailsResponse{}
-	mi := &file_flow_proto_msgTypes[210]
+	mi := &file_flow_proto_msgTypes[200]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15621,7 +15116,7 @@ func (x *GetTrayPowerDetailsResponse) String() string {
 func (*GetTrayPowerDetailsResponse) ProtoMessage() {}
 
 func (x *GetTrayPowerDetailsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[210]
+	mi := &file_flow_proto_msgTypes[200]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15634,7 +15129,7 @@ func (x *GetTrayPowerDetailsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetTrayPowerDetailsResponse.ProtoReflect.Descriptor instead.
 func (*GetTrayPowerDetailsResponse) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{210}
+	return file_flow_proto_rawDescGZIP(), []int{200}
 }
 
 func (x *GetTrayPowerDetailsResponse) GetDetails() *TrayPowerDetails {
@@ -15677,7 +15172,7 @@ type TrayPowerDetails struct {
 
 func (x *TrayPowerDetails) Reset() {
 	*x = TrayPowerDetails{}
-	mi := &file_flow_proto_msgTypes[211]
+	mi := &file_flow_proto_msgTypes[201]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15689,7 +15184,7 @@ func (x *TrayPowerDetails) String() string {
 func (*TrayPowerDetails) ProtoMessage() {}
 
 func (x *TrayPowerDetails) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[211]
+	mi := &file_flow_proto_msgTypes[201]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15702,7 +15197,7 @@ func (x *TrayPowerDetails) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TrayPowerDetails.ProtoReflect.Descriptor instead.
 func (*TrayPowerDetails) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{211}
+	return file_flow_proto_rawDescGZIP(), []int{201}
 }
 
 func (x *TrayPowerDetails) GetComponentId() string {
@@ -15768,7 +15263,7 @@ type PowerActualDetails struct {
 
 func (x *PowerActualDetails) Reset() {
 	*x = PowerActualDetails{}
-	mi := &file_flow_proto_msgTypes[212]
+	mi := &file_flow_proto_msgTypes[202]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15780,7 +15275,7 @@ func (x *PowerActualDetails) String() string {
 func (*PowerActualDetails) ProtoMessage() {}
 
 func (x *PowerActualDetails) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[212]
+	mi := &file_flow_proto_msgTypes[202]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15793,7 +15288,7 @@ func (x *PowerActualDetails) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PowerActualDetails.ProtoReflect.Descriptor instead.
 func (*PowerActualDetails) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{212}
+	return file_flow_proto_rawDescGZIP(), []int{202}
 }
 
 func (x *PowerActualDetails) GetResult() isPowerActualDetails_Result {
@@ -15851,7 +15346,7 @@ type PowerDesiredDetails struct {
 
 func (x *PowerDesiredDetails) Reset() {
 	*x = PowerDesiredDetails{}
-	mi := &file_flow_proto_msgTypes[213]
+	mi := &file_flow_proto_msgTypes[203]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15863,7 +15358,7 @@ func (x *PowerDesiredDetails) String() string {
 func (*PowerDesiredDetails) ProtoMessage() {}
 
 func (x *PowerDesiredDetails) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[213]
+	mi := &file_flow_proto_msgTypes[203]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15876,7 +15371,7 @@ func (x *PowerDesiredDetails) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PowerDesiredDetails.ProtoReflect.Descriptor instead.
 func (*PowerDesiredDetails) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{213}
+	return file_flow_proto_rawDescGZIP(), []int{203}
 }
 
 func (x *PowerDesiredDetails) GetResult() isPowerDesiredDetails_Result {
@@ -15931,7 +15426,7 @@ type PowerOperations struct {
 
 func (x *PowerOperations) Reset() {
 	*x = PowerOperations{}
-	mi := &file_flow_proto_msgTypes[214]
+	mi := &file_flow_proto_msgTypes[204]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15943,7 +15438,7 @@ func (x *PowerOperations) String() string {
 func (*PowerOperations) ProtoMessage() {}
 
 func (x *PowerOperations) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[214]
+	mi := &file_flow_proto_msgTypes[204]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15956,7 +15451,7 @@ func (x *PowerOperations) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PowerOperations.ProtoReflect.Descriptor instead.
 func (*PowerOperations) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{214}
+	return file_flow_proto_rawDescGZIP(), []int{204}
 }
 
 func (x *PowerOperations) GetActions() *PowerActionDetails {
@@ -15990,7 +15485,7 @@ type PowerActionDetails struct {
 
 func (x *PowerActionDetails) Reset() {
 	*x = PowerActionDetails{}
-	mi := &file_flow_proto_msgTypes[215]
+	mi := &file_flow_proto_msgTypes[205]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16002,7 +15497,7 @@ func (x *PowerActionDetails) String() string {
 func (*PowerActionDetails) ProtoMessage() {}
 
 func (x *PowerActionDetails) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[215]
+	mi := &file_flow_proto_msgTypes[205]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16015,7 +15510,7 @@ func (x *PowerActionDetails) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PowerActionDetails.ProtoReflect.Descriptor instead.
 func (*PowerActionDetails) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{215}
+	return file_flow_proto_rawDescGZIP(), []int{205}
 }
 
 func (x *PowerActionDetails) GetResult() isPowerActionDetails_Result {
@@ -16079,7 +15574,7 @@ type PowerTaskDetailsList struct {
 
 func (x *PowerTaskDetailsList) Reset() {
 	*x = PowerTaskDetailsList{}
-	mi := &file_flow_proto_msgTypes[216]
+	mi := &file_flow_proto_msgTypes[206]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16091,7 +15586,7 @@ func (x *PowerTaskDetailsList) String() string {
 func (*PowerTaskDetailsList) ProtoMessage() {}
 
 func (x *PowerTaskDetailsList) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[216]
+	mi := &file_flow_proto_msgTypes[206]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16104,7 +15599,7 @@ func (x *PowerTaskDetailsList) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PowerTaskDetailsList.ProtoReflect.Descriptor instead.
 func (*PowerTaskDetailsList) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{216}
+	return file_flow_proto_rawDescGZIP(), []int{206}
 }
 
 func (x *PowerTaskDetailsList) GetEntries() []*PowerTaskDetails {
@@ -16150,7 +15645,7 @@ type PowerTaskDetails struct {
 
 func (x *PowerTaskDetails) Reset() {
 	*x = PowerTaskDetails{}
-	mi := &file_flow_proto_msgTypes[217]
+	mi := &file_flow_proto_msgTypes[207]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16162,7 +15657,7 @@ func (x *PowerTaskDetails) String() string {
 func (*PowerTaskDetails) ProtoMessage() {}
 
 func (x *PowerTaskDetails) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[217]
+	mi := &file_flow_proto_msgTypes[207]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16175,7 +15670,7 @@ func (x *PowerTaskDetails) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PowerTaskDetails.ProtoReflect.Descriptor instead.
 func (*PowerTaskDetails) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{217}
+	return file_flow_proto_rawDescGZIP(), []int{207}
 }
 
 func (x *PowerTaskDetails) GetId() *UUID {
@@ -16283,7 +15778,7 @@ type PowerTaskExternalTargets struct {
 
 func (x *PowerTaskExternalTargets) Reset() {
 	*x = PowerTaskExternalTargets{}
-	mi := &file_flow_proto_msgTypes[218]
+	mi := &file_flow_proto_msgTypes[208]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16295,7 +15790,7 @@ func (x *PowerTaskExternalTargets) String() string {
 func (*PowerTaskExternalTargets) ProtoMessage() {}
 
 func (x *PowerTaskExternalTargets) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[218]
+	mi := &file_flow_proto_msgTypes[208]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16308,7 +15803,7 @@ func (x *PowerTaskExternalTargets) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PowerTaskExternalTargets.ProtoReflect.Descriptor instead.
 func (*PowerTaskExternalTargets) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{218}
+	return file_flow_proto_rawDescGZIP(), []int{208}
 }
 
 func (x *PowerTaskExternalTargets) GetRackId() string {
@@ -16361,7 +15856,7 @@ type PowerTaskWaitingContext struct {
 
 func (x *PowerTaskWaitingContext) Reset() {
 	*x = PowerTaskWaitingContext{}
-	mi := &file_flow_proto_msgTypes[219]
+	mi := &file_flow_proto_msgTypes[209]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16373,7 +15868,7 @@ func (x *PowerTaskWaitingContext) String() string {
 func (*PowerTaskWaitingContext) ProtoMessage() {}
 
 func (x *PowerTaskWaitingContext) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[219]
+	mi := &file_flow_proto_msgTypes[209]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16386,7 +15881,7 @@ func (x *PowerTaskWaitingContext) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PowerTaskWaitingContext.ProtoReflect.Descriptor instead.
 func (*PowerTaskWaitingContext) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{219}
+	return file_flow_proto_rawDescGZIP(), []int{209}
 }
 
 func (x *PowerTaskWaitingContext) GetActiveConflicts() []*TaskBrief {
@@ -16425,7 +15920,7 @@ type TaskBrief struct {
 
 func (x *TaskBrief) Reset() {
 	*x = TaskBrief{}
-	mi := &file_flow_proto_msgTypes[220]
+	mi := &file_flow_proto_msgTypes[210]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16437,7 +15932,7 @@ func (x *TaskBrief) String() string {
 func (*TaskBrief) ProtoMessage() {}
 
 func (x *TaskBrief) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[220]
+	mi := &file_flow_proto_msgTypes[210]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16450,7 +15945,7 @@ func (x *TaskBrief) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TaskBrief.ProtoReflect.Descriptor instead.
 func (*TaskBrief) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{220}
+	return file_flow_proto_rawDescGZIP(), []int{210}
 }
 
 func (x *TaskBrief) GetId() *UUID {
@@ -16490,7 +15985,7 @@ type GetRackPowerDetailsRequest struct {
 
 func (x *GetRackPowerDetailsRequest) Reset() {
 	*x = GetRackPowerDetailsRequest{}
-	mi := &file_flow_proto_msgTypes[221]
+	mi := &file_flow_proto_msgTypes[211]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16502,7 +15997,7 @@ func (x *GetRackPowerDetailsRequest) String() string {
 func (*GetRackPowerDetailsRequest) ProtoMessage() {}
 
 func (x *GetRackPowerDetailsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[221]
+	mi := &file_flow_proto_msgTypes[211]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16515,7 +16010,7 @@ func (x *GetRackPowerDetailsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetRackPowerDetailsRequest.ProtoReflect.Descriptor instead.
 func (*GetRackPowerDetailsRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{221}
+	return file_flow_proto_rawDescGZIP(), []int{211}
 }
 
 func (x *GetRackPowerDetailsRequest) GetId() string {
@@ -16539,7 +16034,7 @@ type GetRackPowerDetailsResponse struct {
 
 func (x *GetRackPowerDetailsResponse) Reset() {
 	*x = GetRackPowerDetailsResponse{}
-	mi := &file_flow_proto_msgTypes[222]
+	mi := &file_flow_proto_msgTypes[212]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16551,7 +16046,7 @@ func (x *GetRackPowerDetailsResponse) String() string {
 func (*GetRackPowerDetailsResponse) ProtoMessage() {}
 
 func (x *GetRackPowerDetailsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[222]
+	mi := &file_flow_proto_msgTypes[212]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16564,7 +16059,7 @@ func (x *GetRackPowerDetailsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetRackPowerDetailsResponse.ProtoReflect.Descriptor instead.
 func (*GetRackPowerDetailsResponse) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{222}
+	return file_flow_proto_rawDescGZIP(), []int{212}
 }
 
 func (x *GetRackPowerDetailsResponse) GetDetails() *RackPowerDetails {
@@ -16601,7 +16096,7 @@ type RackPowerDetails struct {
 
 func (x *RackPowerDetails) Reset() {
 	*x = RackPowerDetails{}
-	mi := &file_flow_proto_msgTypes[223]
+	mi := &file_flow_proto_msgTypes[213]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16613,7 +16108,7 @@ func (x *RackPowerDetails) String() string {
 func (*RackPowerDetails) ProtoMessage() {}
 
 func (x *RackPowerDetails) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[223]
+	mi := &file_flow_proto_msgTypes[213]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16626,7 +16121,7 @@ func (x *RackPowerDetails) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RackPowerDetails.ProtoReflect.Descriptor instead.
 func (*RackPowerDetails) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{223}
+	return file_flow_proto_rawDescGZIP(), []int{213}
 }
 
 func (x *RackPowerDetails) GetRackId() *UUID {
@@ -16689,7 +16184,7 @@ type RackPowerSummary struct {
 
 func (x *RackPowerSummary) Reset() {
 	*x = RackPowerSummary{}
-	mi := &file_flow_proto_msgTypes[224]
+	mi := &file_flow_proto_msgTypes[214]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16701,7 +16196,7 @@ func (x *RackPowerSummary) String() string {
 func (*RackPowerSummary) ProtoMessage() {}
 
 func (x *RackPowerSummary) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[224]
+	mi := &file_flow_proto_msgTypes[214]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16714,7 +16209,7 @@ func (x *RackPowerSummary) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RackPowerSummary.ProtoReflect.Descriptor instead.
 func (*RackPowerSummary) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{224}
+	return file_flow_proto_rawDescGZIP(), []int{214}
 }
 
 func (x *RackPowerSummary) GetState() RackPowerState {
@@ -16766,7 +16261,7 @@ type RackPowerCoverage struct {
 
 func (x *RackPowerCoverage) Reset() {
 	*x = RackPowerCoverage{}
-	mi := &file_flow_proto_msgTypes[225]
+	mi := &file_flow_proto_msgTypes[215]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16778,7 +16273,7 @@ func (x *RackPowerCoverage) String() string {
 func (*RackPowerCoverage) ProtoMessage() {}
 
 func (x *RackPowerCoverage) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[225]
+	mi := &file_flow_proto_msgTypes[215]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16791,7 +16286,7 @@ func (x *RackPowerCoverage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RackPowerCoverage.ProtoReflect.Descriptor instead.
 func (*RackPowerCoverage) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{225}
+	return file_flow_proto_rawDescGZIP(), []int{215}
 }
 
 func (x *RackPowerCoverage) GetTotal() uint32 {
@@ -16872,7 +16367,7 @@ type RackTrayPowerDetails struct {
 
 func (x *RackTrayPowerDetails) Reset() {
 	*x = RackTrayPowerDetails{}
-	mi := &file_flow_proto_msgTypes[226]
+	mi := &file_flow_proto_msgTypes[216]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16884,7 +16379,7 @@ func (x *RackTrayPowerDetails) String() string {
 func (*RackTrayPowerDetails) ProtoMessage() {}
 
 func (x *RackTrayPowerDetails) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[226]
+	mi := &file_flow_proto_msgTypes[216]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16897,7 +16392,7 @@ func (x *RackTrayPowerDetails) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RackTrayPowerDetails.ProtoReflect.Descriptor instead.
 func (*RackTrayPowerDetails) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{226}
+	return file_flow_proto_rawDescGZIP(), []int{216}
 }
 
 func (x *RackTrayPowerDetails) GetInternalComponentId() *UUID {
@@ -16959,7 +16454,7 @@ type RackPowerOperations struct {
 
 func (x *RackPowerOperations) Reset() {
 	*x = RackPowerOperations{}
-	mi := &file_flow_proto_msgTypes[227]
+	mi := &file_flow_proto_msgTypes[217]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16971,7 +16466,7 @@ func (x *RackPowerOperations) String() string {
 func (*RackPowerOperations) ProtoMessage() {}
 
 func (x *RackPowerOperations) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[227]
+	mi := &file_flow_proto_msgTypes[217]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16984,7 +16479,7 @@ func (x *RackPowerOperations) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RackPowerOperations.ProtoReflect.Descriptor instead.
 func (*RackPowerOperations) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{227}
+	return file_flow_proto_rawDescGZIP(), []int{217}
 }
 
 func (x *RackPowerOperations) GetActions() []*RackMemberPowerActions {
@@ -17019,7 +16514,7 @@ type RackMemberPowerActions struct {
 
 func (x *RackMemberPowerActions) Reset() {
 	*x = RackMemberPowerActions{}
-	mi := &file_flow_proto_msgTypes[228]
+	mi := &file_flow_proto_msgTypes[218]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17031,7 +16526,7 @@ func (x *RackMemberPowerActions) String() string {
 func (*RackMemberPowerActions) ProtoMessage() {}
 
 func (x *RackMemberPowerActions) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[228]
+	mi := &file_flow_proto_msgTypes[218]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17044,7 +16539,7 @@ func (x *RackMemberPowerActions) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RackMemberPowerActions.ProtoReflect.Descriptor instead.
 func (*RackMemberPowerActions) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{228}
+	return file_flow_proto_rawDescGZIP(), []int{218}
 }
 
 func (x *RackMemberPowerActions) GetInternalComponentId() *UUID {
@@ -17086,7 +16581,7 @@ type RackTrayPowerOperations struct {
 
 func (x *RackTrayPowerOperations) Reset() {
 	*x = RackTrayPowerOperations{}
-	mi := &file_flow_proto_msgTypes[229]
+	mi := &file_flow_proto_msgTypes[219]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17098,7 +16593,7 @@ func (x *RackTrayPowerOperations) String() string {
 func (*RackTrayPowerOperations) ProtoMessage() {}
 
 func (x *RackTrayPowerOperations) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[229]
+	mi := &file_flow_proto_msgTypes[219]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17111,7 +16606,7 @@ func (x *RackTrayPowerOperations) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RackTrayPowerOperations.ProtoReflect.Descriptor instead.
 func (*RackTrayPowerOperations) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{229}
+	return file_flow_proto_rawDescGZIP(), []int{219}
 }
 
 func (x *RackTrayPowerOperations) GetActions() *PowerActionDetails {
@@ -17141,7 +16636,7 @@ type PowerTaskReferenceList struct {
 
 func (x *PowerTaskReferenceList) Reset() {
 	*x = PowerTaskReferenceList{}
-	mi := &file_flow_proto_msgTypes[230]
+	mi := &file_flow_proto_msgTypes[220]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17153,7 +16648,7 @@ func (x *PowerTaskReferenceList) String() string {
 func (*PowerTaskReferenceList) ProtoMessage() {}
 
 func (x *PowerTaskReferenceList) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[230]
+	mi := &file_flow_proto_msgTypes[220]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17166,7 +16661,7 @@ func (x *PowerTaskReferenceList) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PowerTaskReferenceList.ProtoReflect.Descriptor instead.
 func (*PowerTaskReferenceList) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{230}
+	return file_flow_proto_rawDescGZIP(), []int{220}
 }
 
 func (x *PowerTaskReferenceList) GetEntries() []*PowerTaskReference {
@@ -17194,7 +16689,7 @@ type PowerTaskReference struct {
 
 func (x *PowerTaskReference) Reset() {
 	*x = PowerTaskReference{}
-	mi := &file_flow_proto_msgTypes[231]
+	mi := &file_flow_proto_msgTypes[221]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17206,7 +16701,7 @@ func (x *PowerTaskReference) String() string {
 func (*PowerTaskReference) ProtoMessage() {}
 
 func (x *PowerTaskReference) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[231]
+	mi := &file_flow_proto_msgTypes[221]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17219,7 +16714,7 @@ func (x *PowerTaskReference) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PowerTaskReference.ProtoReflect.Descriptor instead.
 func (*PowerTaskReference) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{231}
+	return file_flow_proto_rawDescGZIP(), []int{221}
 }
 
 func (x *PowerTaskReference) GetId() *UUID {
@@ -17250,7 +16745,7 @@ type RackOperationStatusDetails struct {
 
 func (x *RackOperationStatusDetails) Reset() {
 	*x = RackOperationStatusDetails{}
-	mi := &file_flow_proto_msgTypes[232]
+	mi := &file_flow_proto_msgTypes[222]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17262,7 +16757,7 @@ func (x *RackOperationStatusDetails) String() string {
 func (*RackOperationStatusDetails) ProtoMessage() {}
 
 func (x *RackOperationStatusDetails) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[232]
+	mi := &file_flow_proto_msgTypes[222]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17275,7 +16770,7 @@ func (x *RackOperationStatusDetails) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RackOperationStatusDetails.ProtoReflect.Descriptor instead.
 func (*RackOperationStatusDetails) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{232}
+	return file_flow_proto_rawDescGZIP(), []int{222}
 }
 
 func (x *RackOperationStatusDetails) GetTrayCountsByType() *TrayStatusCountsByType {
@@ -17298,7 +16793,7 @@ type TrayStatusCountsByType struct {
 
 func (x *TrayStatusCountsByType) Reset() {
 	*x = TrayStatusCountsByType{}
-	mi := &file_flow_proto_msgTypes[233]
+	mi := &file_flow_proto_msgTypes[223]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17310,7 +16805,7 @@ func (x *TrayStatusCountsByType) String() string {
 func (*TrayStatusCountsByType) ProtoMessage() {}
 
 func (x *TrayStatusCountsByType) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[233]
+	mi := &file_flow_proto_msgTypes[223]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17323,7 +16818,7 @@ func (x *TrayStatusCountsByType) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TrayStatusCountsByType.ProtoReflect.Descriptor instead.
 func (*TrayStatusCountsByType) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{233}
+	return file_flow_proto_rawDescGZIP(), []int{223}
 }
 
 func (x *TrayStatusCountsByType) GetCompute() *TrayStatusCounts {
@@ -17364,7 +16859,7 @@ type TrayStatusCounts struct {
 
 func (x *TrayStatusCounts) Reset() {
 	*x = TrayStatusCounts{}
-	mi := &file_flow_proto_msgTypes[234]
+	mi := &file_flow_proto_msgTypes[224]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17376,7 +16871,7 @@ func (x *TrayStatusCounts) String() string {
 func (*TrayStatusCounts) ProtoMessage() {}
 
 func (x *TrayStatusCounts) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[234]
+	mi := &file_flow_proto_msgTypes[224]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17389,7 +16884,7 @@ func (x *TrayStatusCounts) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TrayStatusCounts.ProtoReflect.Descriptor instead.
 func (*TrayStatusCounts) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{234}
+	return file_flow_proto_rawDescGZIP(), []int{224}
 }
 
 func (x *TrayStatusCounts) GetReady() uint32 {
@@ -17446,7 +16941,7 @@ type DeviceCredentialOverrides struct {
 
 func (x *DeviceCredentialOverrides) Reset() {
 	*x = DeviceCredentialOverrides{}
-	mi := &file_flow_proto_msgTypes[235]
+	mi := &file_flow_proto_msgTypes[225]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17458,7 +16953,7 @@ func (x *DeviceCredentialOverrides) String() string {
 func (*DeviceCredentialOverrides) ProtoMessage() {}
 
 func (x *DeviceCredentialOverrides) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[235]
+	mi := &file_flow_proto_msgTypes[225]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17471,7 +16966,7 @@ func (x *DeviceCredentialOverrides) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeviceCredentialOverrides.ProtoReflect.Descriptor instead.
 func (*DeviceCredentialOverrides) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{235}
+	return file_flow_proto_rawDescGZIP(), []int{225}
 }
 
 func (x *DeviceCredentialOverrides) GetBmc() *DeviceLogin {
@@ -17499,7 +16994,7 @@ type DeviceLogin struct {
 
 func (x *DeviceLogin) Reset() {
 	*x = DeviceLogin{}
-	mi := &file_flow_proto_msgTypes[236]
+	mi := &file_flow_proto_msgTypes[226]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17511,7 +17006,7 @@ func (x *DeviceLogin) String() string {
 func (*DeviceLogin) ProtoMessage() {}
 
 func (x *DeviceLogin) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[236]
+	mi := &file_flow_proto_msgTypes[226]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17524,7 +17019,7 @@ func (x *DeviceLogin) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeviceLogin.ProtoReflect.Descriptor instead.
 func (*DeviceLogin) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{236}
+	return file_flow_proto_rawDescGZIP(), []int{226}
 }
 
 func (x *DeviceLogin) GetUsername() string {
@@ -17555,7 +17050,7 @@ type GetTrayFirmwareDetailsRequest struct {
 
 func (x *GetTrayFirmwareDetailsRequest) Reset() {
 	*x = GetTrayFirmwareDetailsRequest{}
-	mi := &file_flow_proto_msgTypes[237]
+	mi := &file_flow_proto_msgTypes[227]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17567,7 +17062,7 @@ func (x *GetTrayFirmwareDetailsRequest) String() string {
 func (*GetTrayFirmwareDetailsRequest) ProtoMessage() {}
 
 func (x *GetTrayFirmwareDetailsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[237]
+	mi := &file_flow_proto_msgTypes[227]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17580,7 +17075,7 @@ func (x *GetTrayFirmwareDetailsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetTrayFirmwareDetailsRequest.ProtoReflect.Descriptor instead.
 func (*GetTrayFirmwareDetailsRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{237}
+	return file_flow_proto_rawDescGZIP(), []int{227}
 }
 
 func (x *GetTrayFirmwareDetailsRequest) GetId() string {
@@ -17600,7 +17095,7 @@ type GetTrayFirmwareDetailsResponse struct {
 
 func (x *GetTrayFirmwareDetailsResponse) Reset() {
 	*x = GetTrayFirmwareDetailsResponse{}
-	mi := &file_flow_proto_msgTypes[238]
+	mi := &file_flow_proto_msgTypes[228]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17612,7 +17107,7 @@ func (x *GetTrayFirmwareDetailsResponse) String() string {
 func (*GetTrayFirmwareDetailsResponse) ProtoMessage() {}
 
 func (x *GetTrayFirmwareDetailsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[238]
+	mi := &file_flow_proto_msgTypes[228]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17625,7 +17120,7 @@ func (x *GetTrayFirmwareDetailsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetTrayFirmwareDetailsResponse.ProtoReflect.Descriptor instead.
 func (*GetTrayFirmwareDetailsResponse) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{238}
+	return file_flow_proto_rawDescGZIP(), []int{228}
 }
 
 func (x *GetTrayFirmwareDetailsResponse) GetDetails() *TrayFirmwareDetails {
@@ -17667,7 +17162,7 @@ type TrayFirmwareDetails struct {
 
 func (x *TrayFirmwareDetails) Reset() {
 	*x = TrayFirmwareDetails{}
-	mi := &file_flow_proto_msgTypes[239]
+	mi := &file_flow_proto_msgTypes[229]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17679,7 +17174,7 @@ func (x *TrayFirmwareDetails) String() string {
 func (*TrayFirmwareDetails) ProtoMessage() {}
 
 func (x *TrayFirmwareDetails) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[239]
+	mi := &file_flow_proto_msgTypes[229]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17692,7 +17187,7 @@ func (x *TrayFirmwareDetails) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TrayFirmwareDetails.ProtoReflect.Descriptor instead.
 func (*TrayFirmwareDetails) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{239}
+	return file_flow_proto_rawDescGZIP(), []int{229}
 }
 
 func (x *TrayFirmwareDetails) GetComponentId() string {
@@ -17760,7 +17255,7 @@ type FirmwareActualDetails struct {
 
 func (x *FirmwareActualDetails) Reset() {
 	*x = FirmwareActualDetails{}
-	mi := &file_flow_proto_msgTypes[240]
+	mi := &file_flow_proto_msgTypes[230]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17772,7 +17267,7 @@ func (x *FirmwareActualDetails) String() string {
 func (*FirmwareActualDetails) ProtoMessage() {}
 
 func (x *FirmwareActualDetails) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[240]
+	mi := &file_flow_proto_msgTypes[230]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17785,7 +17280,7 @@ func (x *FirmwareActualDetails) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FirmwareActualDetails.ProtoReflect.Descriptor instead.
 func (*FirmwareActualDetails) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{240}
+	return file_flow_proto_rawDescGZIP(), []int{230}
 }
 
 func (x *FirmwareActualDetails) GetResult() isFirmwareActualDetails_Result {
@@ -17843,7 +17338,7 @@ type FirmwareDesiredDetails struct {
 
 func (x *FirmwareDesiredDetails) Reset() {
 	*x = FirmwareDesiredDetails{}
-	mi := &file_flow_proto_msgTypes[241]
+	mi := &file_flow_proto_msgTypes[231]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17855,7 +17350,7 @@ func (x *FirmwareDesiredDetails) String() string {
 func (*FirmwareDesiredDetails) ProtoMessage() {}
 
 func (x *FirmwareDesiredDetails) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[241]
+	mi := &file_flow_proto_msgTypes[231]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17868,7 +17363,7 @@ func (x *FirmwareDesiredDetails) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FirmwareDesiredDetails.ProtoReflect.Descriptor instead.
 func (*FirmwareDesiredDetails) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{241}
+	return file_flow_proto_rawDescGZIP(), []int{231}
 }
 
 func (x *FirmwareDesiredDetails) GetResult() isFirmwareDesiredDetails_Result {
@@ -17924,7 +17419,7 @@ type FirmwareOperations struct {
 
 func (x *FirmwareOperations) Reset() {
 	*x = FirmwareOperations{}
-	mi := &file_flow_proto_msgTypes[242]
+	mi := &file_flow_proto_msgTypes[232]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17936,7 +17431,7 @@ func (x *FirmwareOperations) String() string {
 func (*FirmwareOperations) ProtoMessage() {}
 
 func (x *FirmwareOperations) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[242]
+	mi := &file_flow_proto_msgTypes[232]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17949,7 +17444,7 @@ func (x *FirmwareOperations) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FirmwareOperations.ProtoReflect.Descriptor instead.
 func (*FirmwareOperations) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{242}
+	return file_flow_proto_rawDescGZIP(), []int{232}
 }
 
 func (x *FirmwareOperations) GetActions() *FirmwareActionDetails {
@@ -17984,7 +17479,7 @@ type FirmwareActionDetails struct {
 
 func (x *FirmwareActionDetails) Reset() {
 	*x = FirmwareActionDetails{}
-	mi := &file_flow_proto_msgTypes[243]
+	mi := &file_flow_proto_msgTypes[233]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17996,7 +17491,7 @@ func (x *FirmwareActionDetails) String() string {
 func (*FirmwareActionDetails) ProtoMessage() {}
 
 func (x *FirmwareActionDetails) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[243]
+	mi := &file_flow_proto_msgTypes[233]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -18009,7 +17504,7 @@ func (x *FirmwareActionDetails) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FirmwareActionDetails.ProtoReflect.Descriptor instead.
 func (*FirmwareActionDetails) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{243}
+	return file_flow_proto_rawDescGZIP(), []int{233}
 }
 
 func (x *FirmwareActionDetails) GetResult() isFirmwareActionDetails_Result {
@@ -18072,7 +17567,7 @@ type FirmwareTaskDetailsList struct {
 
 func (x *FirmwareTaskDetailsList) Reset() {
 	*x = FirmwareTaskDetailsList{}
-	mi := &file_flow_proto_msgTypes[244]
+	mi := &file_flow_proto_msgTypes[234]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -18084,7 +17579,7 @@ func (x *FirmwareTaskDetailsList) String() string {
 func (*FirmwareTaskDetailsList) ProtoMessage() {}
 
 func (x *FirmwareTaskDetailsList) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[244]
+	mi := &file_flow_proto_msgTypes[234]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -18097,7 +17592,7 @@ func (x *FirmwareTaskDetailsList) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FirmwareTaskDetailsList.ProtoReflect.Descriptor instead.
 func (*FirmwareTaskDetailsList) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{244}
+	return file_flow_proto_rawDescGZIP(), []int{234}
 }
 
 func (x *FirmwareTaskDetailsList) GetEntries() []*FirmwareTaskDetails {
@@ -18149,7 +17644,7 @@ type FirmwareTaskDetails struct {
 
 func (x *FirmwareTaskDetails) Reset() {
 	*x = FirmwareTaskDetails{}
-	mi := &file_flow_proto_msgTypes[245]
+	mi := &file_flow_proto_msgTypes[235]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -18161,7 +17656,7 @@ func (x *FirmwareTaskDetails) String() string {
 func (*FirmwareTaskDetails) ProtoMessage() {}
 
 func (x *FirmwareTaskDetails) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[245]
+	mi := &file_flow_proto_msgTypes[235]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -18174,7 +17669,7 @@ func (x *FirmwareTaskDetails) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FirmwareTaskDetails.ProtoReflect.Descriptor instead.
 func (*FirmwareTaskDetails) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{245}
+	return file_flow_proto_rawDescGZIP(), []int{235}
 }
 
 func (x *FirmwareTaskDetails) GetId() *UUID {
@@ -18305,7 +17800,7 @@ type FirmwareRequestedTargets struct {
 
 func (x *FirmwareRequestedTargets) Reset() {
 	*x = FirmwareRequestedTargets{}
-	mi := &file_flow_proto_msgTypes[246]
+	mi := &file_flow_proto_msgTypes[236]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -18317,7 +17812,7 @@ func (x *FirmwareRequestedTargets) String() string {
 func (*FirmwareRequestedTargets) ProtoMessage() {}
 
 func (x *FirmwareRequestedTargets) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[246]
+	mi := &file_flow_proto_msgTypes[236]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -18330,7 +17825,7 @@ func (x *FirmwareRequestedTargets) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FirmwareRequestedTargets.ProtoReflect.Descriptor instead.
 func (*FirmwareRequestedTargets) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{246}
+	return file_flow_proto_rawDescGZIP(), []int{236}
 }
 
 func (x *FirmwareRequestedTargets) GetSelection() isFirmwareRequestedTargets_Selection {
@@ -18384,7 +17879,7 @@ type FirmwareTargetsByType struct {
 
 func (x *FirmwareTargetsByType) Reset() {
 	*x = FirmwareTargetsByType{}
-	mi := &file_flow_proto_msgTypes[247]
+	mi := &file_flow_proto_msgTypes[237]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -18396,7 +17891,7 @@ func (x *FirmwareTargetsByType) String() string {
 func (*FirmwareTargetsByType) ProtoMessage() {}
 
 func (x *FirmwareTargetsByType) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[247]
+	mi := &file_flow_proto_msgTypes[237]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -18409,7 +17904,7 @@ func (x *FirmwareTargetsByType) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FirmwareTargetsByType.ProtoReflect.Descriptor instead.
 func (*FirmwareTargetsByType) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{247}
+	return file_flow_proto_rawDescGZIP(), []int{237}
 }
 
 func (x *FirmwareTargetsByType) GetEntries() []*FirmwareTargetForType {
@@ -18430,7 +17925,7 @@ type FirmwareTargetForType struct {
 
 func (x *FirmwareTargetForType) Reset() {
 	*x = FirmwareTargetForType{}
-	mi := &file_flow_proto_msgTypes[248]
+	mi := &file_flow_proto_msgTypes[238]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -18442,7 +17937,7 @@ func (x *FirmwareTargetForType) String() string {
 func (*FirmwareTargetForType) ProtoMessage() {}
 
 func (x *FirmwareTargetForType) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[248]
+	mi := &file_flow_proto_msgTypes[238]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -18455,7 +17950,7 @@ func (x *FirmwareTargetForType) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FirmwareTargetForType.ProtoReflect.Descriptor instead.
 func (*FirmwareTargetForType) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{248}
+	return file_flow_proto_rawDescGZIP(), []int{238}
 }
 
 func (x *FirmwareTargetForType) GetComponentType() ComponentType {
@@ -18484,7 +17979,7 @@ type FirmwareTargetMetadata struct {
 
 func (x *FirmwareTargetMetadata) Reset() {
 	*x = FirmwareTargetMetadata{}
-	mi := &file_flow_proto_msgTypes[249]
+	mi := &file_flow_proto_msgTypes[239]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -18496,7 +17991,7 @@ func (x *FirmwareTargetMetadata) String() string {
 func (*FirmwareTargetMetadata) ProtoMessage() {}
 
 func (x *FirmwareTargetMetadata) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[249]
+	mi := &file_flow_proto_msgTypes[239]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -18509,7 +18004,7 @@ func (x *FirmwareTargetMetadata) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FirmwareTargetMetadata.ProtoReflect.Descriptor instead.
 func (*FirmwareTargetMetadata) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{249}
+	return file_flow_proto_rawDescGZIP(), []int{239}
 }
 
 func (x *FirmwareTargetMetadata) GetKind() FirmwareTargetKind {
@@ -18542,7 +18037,7 @@ type FirmwareTaskWaitingContext struct {
 
 func (x *FirmwareTaskWaitingContext) Reset() {
 	*x = FirmwareTaskWaitingContext{}
-	mi := &file_flow_proto_msgTypes[250]
+	mi := &file_flow_proto_msgTypes[240]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -18554,7 +18049,7 @@ func (x *FirmwareTaskWaitingContext) String() string {
 func (*FirmwareTaskWaitingContext) ProtoMessage() {}
 
 func (x *FirmwareTaskWaitingContext) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[250]
+	mi := &file_flow_proto_msgTypes[240]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -18567,7 +18062,7 @@ func (x *FirmwareTaskWaitingContext) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FirmwareTaskWaitingContext.ProtoReflect.Descriptor instead.
 func (*FirmwareTaskWaitingContext) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{250}
+	return file_flow_proto_rawDescGZIP(), []int{240}
 }
 
 func (x *FirmwareTaskWaitingContext) GetActiveConflicts() []*TaskBrief {
@@ -18608,7 +18103,7 @@ type FirmwareTaskExternalTargets struct {
 
 func (x *FirmwareTaskExternalTargets) Reset() {
 	*x = FirmwareTaskExternalTargets{}
-	mi := &file_flow_proto_msgTypes[251]
+	mi := &file_flow_proto_msgTypes[241]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -18620,7 +18115,7 @@ func (x *FirmwareTaskExternalTargets) String() string {
 func (*FirmwareTaskExternalTargets) ProtoMessage() {}
 
 func (x *FirmwareTaskExternalTargets) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[251]
+	mi := &file_flow_proto_msgTypes[241]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -18633,7 +18128,7 @@ func (x *FirmwareTaskExternalTargets) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FirmwareTaskExternalTargets.ProtoReflect.Descriptor instead.
 func (*FirmwareTaskExternalTargets) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{251}
+	return file_flow_proto_rawDescGZIP(), []int{241}
 }
 
 func (x *FirmwareTaskExternalTargets) GetRackId() string {
@@ -18672,7 +18167,7 @@ type GetRackFirmwareDetailsRequest struct {
 
 func (x *GetRackFirmwareDetailsRequest) Reset() {
 	*x = GetRackFirmwareDetailsRequest{}
-	mi := &file_flow_proto_msgTypes[252]
+	mi := &file_flow_proto_msgTypes[242]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -18684,7 +18179,7 @@ func (x *GetRackFirmwareDetailsRequest) String() string {
 func (*GetRackFirmwareDetailsRequest) ProtoMessage() {}
 
 func (x *GetRackFirmwareDetailsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[252]
+	mi := &file_flow_proto_msgTypes[242]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -18697,7 +18192,7 @@ func (x *GetRackFirmwareDetailsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetRackFirmwareDetailsRequest.ProtoReflect.Descriptor instead.
 func (*GetRackFirmwareDetailsRequest) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{252}
+	return file_flow_proto_rawDescGZIP(), []int{242}
 }
 
 func (x *GetRackFirmwareDetailsRequest) GetId() string {
@@ -18721,7 +18216,7 @@ type GetRackFirmwareDetailsResponse struct {
 
 func (x *GetRackFirmwareDetailsResponse) Reset() {
 	*x = GetRackFirmwareDetailsResponse{}
-	mi := &file_flow_proto_msgTypes[253]
+	mi := &file_flow_proto_msgTypes[243]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -18733,7 +18228,7 @@ func (x *GetRackFirmwareDetailsResponse) String() string {
 func (*GetRackFirmwareDetailsResponse) ProtoMessage() {}
 
 func (x *GetRackFirmwareDetailsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[253]
+	mi := &file_flow_proto_msgTypes[243]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -18746,7 +18241,7 @@ func (x *GetRackFirmwareDetailsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetRackFirmwareDetailsResponse.ProtoReflect.Descriptor instead.
 func (*GetRackFirmwareDetailsResponse) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{253}
+	return file_flow_proto_rawDescGZIP(), []int{243}
 }
 
 func (x *GetRackFirmwareDetailsResponse) GetDetails() *RackFirmwareDetails {
@@ -18782,7 +18277,7 @@ type RackFirmwareDetails struct {
 
 func (x *RackFirmwareDetails) Reset() {
 	*x = RackFirmwareDetails{}
-	mi := &file_flow_proto_msgTypes[254]
+	mi := &file_flow_proto_msgTypes[244]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -18794,7 +18289,7 @@ func (x *RackFirmwareDetails) String() string {
 func (*RackFirmwareDetails) ProtoMessage() {}
 
 func (x *RackFirmwareDetails) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[254]
+	mi := &file_flow_proto_msgTypes[244]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -18807,7 +18302,7 @@ func (x *RackFirmwareDetails) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RackFirmwareDetails.ProtoReflect.Descriptor instead.
 func (*RackFirmwareDetails) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{254}
+	return file_flow_proto_rawDescGZIP(), []int{244}
 }
 
 func (x *RackFirmwareDetails) GetRackId() *UUID {
@@ -18871,7 +18366,7 @@ type RackFirmwareCoverage struct {
 
 func (x *RackFirmwareCoverage) Reset() {
 	*x = RackFirmwareCoverage{}
-	mi := &file_flow_proto_msgTypes[255]
+	mi := &file_flow_proto_msgTypes[245]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -18883,7 +18378,7 @@ func (x *RackFirmwareCoverage) String() string {
 func (*RackFirmwareCoverage) ProtoMessage() {}
 
 func (x *RackFirmwareCoverage) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[255]
+	mi := &file_flow_proto_msgTypes[245]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -18896,7 +18391,7 @@ func (x *RackFirmwareCoverage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RackFirmwareCoverage.ProtoReflect.Descriptor instead.
 func (*RackFirmwareCoverage) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{255}
+	return file_flow_proto_rawDescGZIP(), []int{245}
 }
 
 func (x *RackFirmwareCoverage) GetTotal() uint64 {
@@ -18938,7 +18433,7 @@ type RackFirmwareOperations struct {
 
 func (x *RackFirmwareOperations) Reset() {
 	*x = RackFirmwareOperations{}
-	mi := &file_flow_proto_msgTypes[256]
+	mi := &file_flow_proto_msgTypes[246]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -18950,7 +18445,7 @@ func (x *RackFirmwareOperations) String() string {
 func (*RackFirmwareOperations) ProtoMessage() {}
 
 func (x *RackFirmwareOperations) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[256]
+	mi := &file_flow_proto_msgTypes[246]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -18963,7 +18458,7 @@ func (x *RackFirmwareOperations) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RackFirmwareOperations.ProtoReflect.Descriptor instead.
 func (*RackFirmwareOperations) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{256}
+	return file_flow_proto_rawDescGZIP(), []int{246}
 }
 
 func (x *RackFirmwareOperations) GetTasks() *FirmwareTaskDetailsList {
@@ -18992,7 +18487,7 @@ type RackComponentFirmwareDetails struct {
 
 func (x *RackComponentFirmwareDetails) Reset() {
 	*x = RackComponentFirmwareDetails{}
-	mi := &file_flow_proto_msgTypes[257]
+	mi := &file_flow_proto_msgTypes[247]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -19004,7 +18499,7 @@ func (x *RackComponentFirmwareDetails) String() string {
 func (*RackComponentFirmwareDetails) ProtoMessage() {}
 
 func (x *RackComponentFirmwareDetails) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[257]
+	mi := &file_flow_proto_msgTypes[247]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -19017,7 +18512,7 @@ func (x *RackComponentFirmwareDetails) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RackComponentFirmwareDetails.ProtoReflect.Descriptor instead.
 func (*RackComponentFirmwareDetails) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{257}
+	return file_flow_proto_rawDescGZIP(), []int{247}
 }
 
 func (x *RackComponentFirmwareDetails) GetInternalComponentId() *UUID {
@@ -19073,7 +18568,7 @@ type RackComponentFirmwareOperations struct {
 
 func (x *RackComponentFirmwareOperations) Reset() {
 	*x = RackComponentFirmwareOperations{}
-	mi := &file_flow_proto_msgTypes[258]
+	mi := &file_flow_proto_msgTypes[248]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -19085,7 +18580,7 @@ func (x *RackComponentFirmwareOperations) String() string {
 func (*RackComponentFirmwareOperations) ProtoMessage() {}
 
 func (x *RackComponentFirmwareOperations) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[258]
+	mi := &file_flow_proto_msgTypes[248]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -19098,7 +18593,7 @@ func (x *RackComponentFirmwareOperations) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RackComponentFirmwareOperations.ProtoReflect.Descriptor instead.
 func (*RackComponentFirmwareOperations) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{258}
+	return file_flow_proto_rawDescGZIP(), []int{248}
 }
 
 func (x *RackComponentFirmwareOperations) GetActions() *FirmwareActionDetails {
@@ -19129,7 +18624,7 @@ type FirmwareTaskReferenceList struct {
 
 func (x *FirmwareTaskReferenceList) Reset() {
 	*x = FirmwareTaskReferenceList{}
-	mi := &file_flow_proto_msgTypes[259]
+	mi := &file_flow_proto_msgTypes[249]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -19141,7 +18636,7 @@ func (x *FirmwareTaskReferenceList) String() string {
 func (*FirmwareTaskReferenceList) ProtoMessage() {}
 
 func (x *FirmwareTaskReferenceList) ProtoReflect() protoreflect.Message {
-	mi := &file_flow_proto_msgTypes[259]
+	mi := &file_flow_proto_msgTypes[249]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -19154,7 +18649,7 @@ func (x *FirmwareTaskReferenceList) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FirmwareTaskReferenceList.ProtoReflect.Descriptor instead.
 func (*FirmwareTaskReferenceList) Descriptor() ([]byte, []int) {
-	return file_flow_proto_rawDescGZIP(), []int{259}
+	return file_flow_proto_rawDescGZIP(), []int{249}
 }
 
 func (x *FirmwareTaskReferenceList) GetIds() []*UUID {
@@ -19217,7 +18712,7 @@ const file_flow_proto_rawDesc = "" +
 	"\tTaskStats\x12,\n" +
 	"\x12waiting_task_count\x18\x01 \x01(\rR\x10waitingTaskCount\x12,\n" +
 	"\x12pending_task_count\x18\x02 \x01(\rR\x10pendingTaskCount\x12,\n" +
-	"\x12running_task_count\x18\x03 \x01(\rR\x10runningTaskCount\"\xed\x05\n" +
+	"\x12running_task_count\x18\x03 \x01(\rR\x10runningTaskCount\"\xd4\x05\n" +
 	"\tComponent\x12%\n" +
 	"\x04type\x18\x01 \x01(\x0e2\x11.v1.ComponentTypeR\x04type\x12\"\n" +
 	"\x04info\x18\x02 \x01(\v2\x0e.v1.DeviceInfoR\x04info\x12)\n" +
@@ -19232,21 +18727,19 @@ const file_flow_proto_rawDesc = "" +
 	"\vleak_status\x18\n" +
 	" \x01(\x0e2\x0e.v1.LeakStatusR\n" +
 	"leakStatus\x12,\n" +
-	"\rnvl_domain_id\x18\v \x01(\v2\b.v1.UUIDR\vnvlDomainId\x12,\n" +
 	"\n" +
 	"task_stats\x18\f \x01(\v2\r.v1.TaskStatsR\ttaskStats\x12(\n" +
 	"\x10rack_external_id\x18\r \x01(\tR\x0erackExternalId\x12H\n" +
 	"\x14leak_handling_status\x18\x0e \x01(\x0e2\x16.v1.LeakHandlingStatusR\x12leakHandlingStatus\x12(\n" +
 	"\x06health\x18\x0f \x01(\v2\x10.v1.HealthReportR\x06health\x128\n" +
 	"\x16nvl_domain_external_id\x18\x10 \x01(\tH\x00R\x13nvlDomainExternalId\x88\x01\x01B\x19\n" +
-	"\x17_nvl_domain_external_id\"\xb4\x04\n" +
+	"\x17_nvl_domain_external_idJ\x04\b\v\x10\fR\rnvl_domain_id\"\x9a\x04\n" +
 	"\x04Rack\x12\"\n" +
 	"\x04info\x18\x01 \x01(\v2\x0e.v1.DeviceInfoR\x04info\x12(\n" +
 	"\blocation\x18\x02 \x01(\v2\f.v1.LocationR\blocation\x12-\n" +
 	"\n" +
 	"components\x18\x03 \x03(\v2\r.v1.ComponentR\n" +
-	"components\x12.\n" +
-	"\x0envl_domain_ids\x18\x04 \x03(\v2\b.v1.UUIDR\fnvlDomainIds\x12,\n" +
+	"components\x12,\n" +
 	"\n" +
 	"task_stats\x18\x05 \x01(\v2\r.v1.TaskStatsR\ttaskStats\x12\x1f\n" +
 	"\vexternal_id\x18\x06 \x01(\tR\n" +
@@ -19257,11 +18750,7 @@ const file_flow_proto_rawDesc = "" +
 	"\x17nvl_domain_external_ids\x18\n" +
 	" \x03(\tR\x14nvlDomainExternalIds\x12X\n" +
 	"\x18operation_status_details\x18\v \x01(\v2\x1e.v1.RackOperationStatusDetailsR\x16operationStatusDetailsB\x12\n" +
-	"\x10_rack_profile_id\":\n" +
-	"\n" +
-	"Identifier\x12\x18\n" +
-	"\x02id\x18\x01 \x01(\v2\b.v1.UUIDR\x02id\x12\x12\n" +
-	"\x04name\x18\x02 \x01(\tR\x04name\"\xba\x01\n" +
+	"\x10_rack_profile_idJ\x04\b\x04\x10\x05R\x0envl_domain_ids\"\xba\x01\n" +
 	"\x13OperationTargetSpec\x12'\n" +
 	"\x05racks\x18\x01 \x01(\v2\x0f.v1.RackTargetsH\x00R\x05racks\x126\n" +
 	"\n" +
@@ -19303,16 +18792,7 @@ const file_flow_proto_rawDesc = "" +
 	"identifier\"D\n" +
 	"\vExternalRef\x12%\n" +
 	"\x04type\x18\x01 \x01(\x0e2\x11.v1.ComponentTypeR\x04type\x12\x0e\n" +
-	"\x02id\x18\x02 \x01(\tR\x02id\"\xb2\x01\n" +
-	"\tNVLDomain\x12.\n" +
-	"\n" +
-	"identifier\x18\x01 \x01(\v2\x0e.v1.IdentifierR\n" +
-	"identifier\x12$\n" +
-	"\vexternal_id\x18\x02 \x01(\tH\x00R\n" +
-	"externalId\x88\x01\x01\x12+\n" +
-	"\x0fnmxc_cluster_id\x18\x03 \x01(\tH\x01R\rnmxcClusterId\x88\x01\x01B\x0e\n" +
-	"\f_external_idB\x12\n" +
-	"\x10_nmxc_cluster_id\":\n" +
+	"\x02id\x18\x02 \x01(\tR\x02id\":\n" +
 	"\n" +
 	"Pagination\x12\x16\n" +
 	"\x06offset\x18\x01 \x01(\x05R\x06offset\x12\x14\n" +
@@ -19401,26 +18881,6 @@ const file_flow_proto_rawDesc = "" +
 	"\t_order_by\"N\n" +
 	"\x16GetListOfRacksResponse\x12\x1e\n" +
 	"\x05racks\x18\x01 \x03(\v2\b.v1.RackR\x05racks\x12\x14\n" +
-	"\x05total\x18\x02 \x01(\x05R\x05total\"F\n" +
-	"\x16CreateNVLDomainRequest\x12,\n" +
-	"\n" +
-	"nvl_domain\x18\x01 \x01(\v2\r.v1.NVLDomainR\tnvlDomain\"3\n" +
-	"\x17CreateNVLDomainResponse\x12\x18\n" +
-	"\x02id\x18\x01 \x01(\v2\b.v1.UUIDR\x02id\"\x9e\x01\n" +
-	"\x1dAttachRacksToNVLDomainRequest\x12B\n" +
-	"\x15nvl_domain_identifier\x18\x01 \x01(\v2\x0e.v1.IdentifierR\x13nvlDomainIdentifier\x129\n" +
-	"\x10rack_identifiers\x18\x02 \x03(\v2\x0e.v1.IdentifierR\x0frackIdentifiers\"\\\n" +
-	"\x1fDetachRacksFromNVLDomainRequest\x129\n" +
-	"\x10rack_identifiers\x18\x01 \x03(\v2\x0e.v1.IdentifierR\x0frackIdentifiers\"\x89\x01\n" +
-	"\x1aGetListOfNVLDomainsRequest\x12'\n" +
-	"\x04info\x18\x01 \x01(\v2\x13.v1.StringQueryInfoR\x04info\x123\n" +
-	"\n" +
-	"pagination\x18\x02 \x01(\v2\x0e.v1.PaginationH\x00R\n" +
-	"pagination\x88\x01\x01B\r\n" +
-	"\v_pagination\"c\n" +
-	"\x1bGetListOfNVLDomainsResponse\x12.\n" +
-	"\vnvl_domains\x18\x01 \x03(\v2\r.v1.NVLDomainR\n" +
-	"nvlDomains\x12\x14\n" +
 	"\x05total\x18\x02 \x01(\x05R\x05total\"Q\n" +
 	"\x16GetNVLinkDomainRequest\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12'\n" +
@@ -19467,11 +18927,7 @@ const file_flow_proto_rawDesc = "" +
 	"\v_pagination\"b\n" +
 	"\x1eGetListOfNVLinkDomainsResponse\x12*\n" +
 	"\adomains\x18\x01 \x03(\v2\x10.v1.NVLinkDomainR\adomains\x12\x14\n" +
-	"\x05total\x18\x02 \x01(\x05R\x05total\"a\n" +
-	"\x1bGetRacksForNVLDomainRequest\x12B\n" +
-	"\x15nvl_domain_identifier\x18\x01 \x01(\v2\x0e.v1.IdentifierR\x13nvlDomainIdentifier\">\n" +
-	"\x1cGetRacksForNVLDomainResponse\x12\x1e\n" +
-	"\x05racks\x18\x01 \x03(\v2\b.v1.RackR\x05racks\"\x94\a\n" +
+	"\x05total\x18\x02 \x01(\x05R\x05total\"\x94\a\n" +
 	"\x16UpgradeFirmwareRequest\x128\n" +
 	"\vtarget_spec\x18\x01 \x01(\v2\x17.v1.OperationTargetSpecR\n" +
 	"targetSpec\x12*\n" +
@@ -20752,7 +20208,7 @@ const file_flow_proto_rawDesc = "" +
 	" FIRMWARE_TARGET_KIND_UNAVAILABLE\x10\x01\x12+\n" +
 	"'FIRMWARE_TARGET_KIND_CONFIGURED_DEFAULT\x10\x02\x12 \n" +
 	"\x1cFIRMWARE_TARGET_KIND_VERSION\x10\x03\x12!\n" +
-	"\x1dFIRMWARE_TARGET_KIND_MANIFEST\x10\x042\xe73\n" +
+	"\x1dFIRMWARE_TARGET_KIND_MANIFEST\x10\x042\xba0\n" +
 	"\x04Flow\x12,\n" +
 	"\aVersion\x12\x12.v1.VersionRequest\x1a\r.v1.BuildInfo\x12E\n" +
 	"\x12CreateTaskSchedule\x12\x1d.v1.CreateTaskScheduleRequest\x1a\x10.v1.TaskSchedule\x12?\n" +
@@ -20798,11 +20254,6 @@ const file_flow_proto_rawDesc = "" +
 	"\x0ePatchComponent\x12\x19.v1.PatchComponentRequest\x1a\x1a.v1.PatchComponentResponse\x12J\n" +
 	"\x0fDeleteComponent\x12\x1a.v1.DeleteComponentRequest\x1a\x1b.v1.DeleteComponentResponse\x12G\n" +
 	"\x0ePurgeComponent\x12\x19.v1.PurgeComponentRequest\x1a\x1a.v1.PurgeComponentResponse\x12J\n" +
-	"\x0fCreateNVLDomain\x12\x1a.v1.CreateNVLDomainRequest\x1a\x1b.v1.CreateNVLDomainResponse\x12S\n" +
-	"\x16AttachRacksToNVLDomain\x12!.v1.AttachRacksToNVLDomainRequest\x1a\x16.google.protobuf.Empty\x12W\n" +
-	"\x18DetachRacksFromNVLDomain\x12#.v1.DetachRacksFromNVLDomainRequest\x1a\x16.google.protobuf.Empty\x12V\n" +
-	"\x13GetListOfNVLDomains\x12\x1e.v1.GetListOfNVLDomainsRequest\x1a\x1f.v1.GetListOfNVLDomainsResponse\x12Y\n" +
-	"\x14GetRacksForNVLDomain\x12\x1f.v1.GetRacksForNVLDomainRequest\x1a .v1.GetRacksForNVLDomainResponse\x12J\n" +
 	"\x0fGetNVLinkDomain\x12\x1a.v1.GetNVLinkDomainRequest\x1a\x1b.v1.GetNVLinkDomainResponse\x12_\n" +
 	"\x16GetListOfNVLinkDomains\x12!.v1.GetListOfNVLinkDomainsRequest\x1a\".v1.GetListOfNVLinkDomainsResponse\x12K\n" +
 	"\x12DeleteNVLinkDomain\x12\x1d.v1.DeleteNVLinkDomainRequest\x1a\x16.google.protobuf.Empty\x128\n" +
@@ -20857,7 +20308,7 @@ func file_flow_proto_rawDescGZIP() []byte {
 }
 
 var file_flow_proto_enumTypes = make([]protoimpl.EnumInfo, 37)
-var file_flow_proto_msgTypes = make([]protoimpl.MessageInfo, 260)
+var file_flow_proto_msgTypes = make([]protoimpl.MessageInfo, 250)
 var file_flow_proto_goTypes = []any{
 	(BMCType)(0),                                       // 0: v1.BMCType
 	(ComponentType)(0),                                 // 1: v1.ComponentType
@@ -20906,266 +20357,256 @@ var file_flow_proto_goTypes = []any{
 	(*TaskStats)(nil),                                  // 44: v1.TaskStats
 	(*Component)(nil),                                  // 45: v1.Component
 	(*Rack)(nil),                                       // 46: v1.Rack
-	(*Identifier)(nil),                                 // 47: v1.Identifier
-	(*OperationTargetSpec)(nil),                        // 48: v1.OperationTargetSpec
-	(*RackTargets)(nil),                                // 49: v1.RackTargets
-	(*ComponentTargets)(nil),                           // 50: v1.ComponentTargets
-	(*ComponentTypes)(nil),                             // 51: v1.ComponentTypes
-	(*ComponentFilter)(nil),                            // 52: v1.ComponentFilter
-	(*ComponentsByType)(nil),                           // 53: v1.ComponentsByType
-	(*ComponentsForType)(nil),                          // 54: v1.ComponentsForType
-	(*RackTarget)(nil),                                 // 55: v1.RackTarget
-	(*ComponentTarget)(nil),                            // 56: v1.ComponentTarget
-	(*ExternalRef)(nil),                                // 57: v1.ExternalRef
-	(*NVLDomain)(nil),                                  // 58: v1.NVLDomain
-	(*Pagination)(nil),                                 // 59: v1.Pagination
-	(*StringQueryInfo)(nil),                            // 60: v1.StringQueryInfo
-	(*Filter)(nil),                                     // 61: v1.Filter
-	(*OrderBy)(nil),                                    // 62: v1.OrderBy
-	(*Task)(nil),                                       // 63: v1.Task
-	(*CreateExpectedRackRequest)(nil),                  // 64: v1.CreateExpectedRackRequest
-	(*CreateExpectedRackResponse)(nil),                 // 65: v1.CreateExpectedRackResponse
-	(*GetRackInfoByIDRequest)(nil),                     // 66: v1.GetRackInfoByIDRequest
-	(*GetRackInfoBySerialRequest)(nil),                 // 67: v1.GetRackInfoBySerialRequest
-	(*GetRackInfoResponse)(nil),                        // 68: v1.GetRackInfoResponse
-	(*PatchRackRequest)(nil),                           // 69: v1.PatchRackRequest
-	(*PatchRackResponse)(nil),                          // 70: v1.PatchRackResponse
-	(*GetComponentInfoByIDRequest)(nil),                // 71: v1.GetComponentInfoByIDRequest
-	(*GetComponentInfoBySerialRequest)(nil),            // 72: v1.GetComponentInfoBySerialRequest
-	(*GetComponentInfoResponse)(nil),                   // 73: v1.GetComponentInfoResponse
-	(*GetListOfRacksRequest)(nil),                      // 74: v1.GetListOfRacksRequest
-	(*GetListOfRacksResponse)(nil),                     // 75: v1.GetListOfRacksResponse
-	(*CreateNVLDomainRequest)(nil),                     // 76: v1.CreateNVLDomainRequest
-	(*CreateNVLDomainResponse)(nil),                    // 77: v1.CreateNVLDomainResponse
-	(*AttachRacksToNVLDomainRequest)(nil),              // 78: v1.AttachRacksToNVLDomainRequest
-	(*DetachRacksFromNVLDomainRequest)(nil),            // 79: v1.DetachRacksFromNVLDomainRequest
-	(*GetListOfNVLDomainsRequest)(nil),                 // 80: v1.GetListOfNVLDomainsRequest
-	(*GetListOfNVLDomainsResponse)(nil),                // 81: v1.GetListOfNVLDomainsResponse
-	(*GetNVLinkDomainRequest)(nil),                     // 82: v1.GetNVLinkDomainRequest
-	(*NVLinkDomain)(nil),                               // 83: v1.NVLinkDomain
-	(*NVLinkDomainMember)(nil),                         // 84: v1.NVLinkDomainMember
-	(*DeleteNVLinkDomainRequest)(nil),                  // 85: v1.DeleteNVLinkDomainRequest
-	(*GetNVLinkDomainResponse)(nil),                    // 86: v1.GetNVLinkDomainResponse
-	(*GetListOfNVLinkDomainsRequest)(nil),              // 87: v1.GetListOfNVLinkDomainsRequest
-	(*GetListOfNVLinkDomainsResponse)(nil),             // 88: v1.GetListOfNVLinkDomainsResponse
-	(*GetRacksForNVLDomainRequest)(nil),                // 89: v1.GetRacksForNVLDomainRequest
-	(*GetRacksForNVLDomainResponse)(nil),               // 90: v1.GetRacksForNVLDomainResponse
-	(*UpgradeFirmwareRequest)(nil),                     // 91: v1.UpgradeFirmwareRequest
-	(*FirmwareAuthenticationData)(nil),                 // 92: v1.FirmwareAuthenticationData
-	(*PerComponentFirmwareAuthenticationData)(nil),     // 93: v1.PerComponentFirmwareAuthenticationData
-	(*GetComponentsRequest)(nil),                       // 94: v1.GetComponentsRequest
-	(*GetComponentsResponse)(nil),                      // 95: v1.GetComponentsResponse
-	(*ValidateComponentsRequest)(nil),                  // 96: v1.ValidateComponentsRequest
-	(*ValidateComponentsResponse)(nil),                 // 97: v1.ValidateComponentsResponse
-	(*ComponentDiff)(nil),                              // 98: v1.ComponentDiff
-	(*FieldDiff)(nil),                                  // 99: v1.FieldDiff
-	(*AddComponentRequest)(nil),                        // 100: v1.AddComponentRequest
-	(*AddComponentResponse)(nil),                       // 101: v1.AddComponentResponse
-	(*DeleteComponentRequest)(nil),                     // 102: v1.DeleteComponentRequest
-	(*DeleteComponentResponse)(nil),                    // 103: v1.DeleteComponentResponse
-	(*DeleteRackRequest)(nil),                          // 104: v1.DeleteRackRequest
-	(*DeleteRackResponse)(nil),                         // 105: v1.DeleteRackResponse
-	(*PurgeRackRequest)(nil),                           // 106: v1.PurgeRackRequest
-	(*PurgeRackResponse)(nil),                          // 107: v1.PurgeRackResponse
-	(*PurgeComponentRequest)(nil),                      // 108: v1.PurgeComponentRequest
-	(*PurgeComponentResponse)(nil),                     // 109: v1.PurgeComponentResponse
-	(*PatchComponentRequest)(nil),                      // 110: v1.PatchComponentRequest
-	(*PatchComponentResponse)(nil),                     // 111: v1.PatchComponentResponse
-	(*SubmitTaskResponse)(nil),                         // 112: v1.SubmitTaskResponse
-	(*PreviewTaskResponse)(nil),                        // 113: v1.PreviewTaskResponse
-	(*WouldBeTaskComponent)(nil),                       // 114: v1.WouldBeTaskComponent
-	(*WouldBeTask)(nil),                                // 115: v1.WouldBeTask
-	(*QueueOptions)(nil),                               // 116: v1.QueueOptions
-	(*PowerOnRackRequest)(nil),                         // 117: v1.PowerOnRackRequest
-	(*FactoryResetSwitchesRequest)(nil),                // 118: v1.FactoryResetSwitchesRequest
-	(*PowerOffRackRequest)(nil),                        // 119: v1.PowerOffRackRequest
-	(*PowerResetRackRequest)(nil),                      // 120: v1.PowerResetRackRequest
-	(*ACPowerCycleRackRequest)(nil),                    // 121: v1.ACPowerCycleRackRequest
-	(*BringUpRackRequest)(nil),                         // 122: v1.BringUpRackRequest
-	(*IngestRackRequest)(nil),                          // 123: v1.IngestRackRequest
-	(*DecommissionRackRequest)(nil),                    // 124: v1.DecommissionRackRequest
-	(*ListTasksRequest)(nil),                           // 125: v1.ListTasksRequest
-	(*ListTasksResponse)(nil),                          // 126: v1.ListTasksResponse
-	(*GetTasksByIDsRequest)(nil),                       // 127: v1.GetTasksByIDsRequest
-	(*GetTasksByIDsResponse)(nil),                      // 128: v1.GetTasksByIDsResponse
-	(*CancelTaskRequest)(nil),                          // 129: v1.CancelTaskRequest
-	(*CancelTaskResponse)(nil),                         // 130: v1.CancelTaskResponse
-	(*VersionRequest)(nil),                             // 131: v1.VersionRequest
-	(*BuildInfo)(nil),                                  // 132: v1.BuildInfo
-	(*TaskOperation)(nil),                              // 133: v1.TaskOperation
-	(*PowerControlTaskOperation)(nil),                  // 134: v1.PowerControlTaskOperation
-	(*FirmwareControlTaskOperation)(nil),               // 135: v1.FirmwareControlTaskOperation
-	(*OperationRule)(nil),                              // 136: v1.OperationRule
-	(*CreateOperationRuleRequest)(nil),                 // 137: v1.CreateOperationRuleRequest
-	(*CreateOperationRuleResponse)(nil),                // 138: v1.CreateOperationRuleResponse
-	(*UpdateOperationRuleRequest)(nil),                 // 139: v1.UpdateOperationRuleRequest
-	(*DeleteOperationRuleRequest)(nil),                 // 140: v1.DeleteOperationRuleRequest
-	(*SetRuleAsDefaultRequest)(nil),                    // 141: v1.SetRuleAsDefaultRequest
-	(*GetOperationRuleRequest)(nil),                    // 142: v1.GetOperationRuleRequest
-	(*ListOperationRulesRequest)(nil),                  // 143: v1.ListOperationRulesRequest
-	(*ListOperationRulesResponse)(nil),                 // 144: v1.ListOperationRulesResponse
-	(*EventRuleActionCondition)(nil),                   // 145: v1.EventRuleActionCondition
-	(*EventRuleSubmitTaskAction)(nil),                  // 146: v1.EventRuleSubmitTaskAction
-	(*EventRuleSendAlertAction)(nil),                   // 147: v1.EventRuleSendAlertAction
-	(*EventRuleNoopAction)(nil),                        // 148: v1.EventRuleNoopAction
-	(*EventRuleAction)(nil),                            // 149: v1.EventRuleAction
-	(*EventRule)(nil),                                  // 150: v1.EventRule
-	(*CreateEventRuleRequest)(nil),                     // 151: v1.CreateEventRuleRequest
-	(*GetEventRuleRequest)(nil),                        // 152: v1.GetEventRuleRequest
-	(*GetEffectiveEventRuleRequest)(nil),               // 153: v1.GetEffectiveEventRuleRequest
-	(*ListEventRulesRequest)(nil),                      // 154: v1.ListEventRulesRequest
-	(*ListEventRulesResponse)(nil),                     // 155: v1.ListEventRulesResponse
-	(*EventRuleMetadataUpdate)(nil),                    // 156: v1.EventRuleMetadataUpdate
-	(*EventRuleActionsUpdate)(nil),                     // 157: v1.EventRuleActionsUpdate
-	(*UpdateEventRuleRequest)(nil),                     // 158: v1.UpdateEventRuleRequest
-	(*EnableEventRuleRequest)(nil),                     // 159: v1.EnableEventRuleRequest
-	(*DisableEventRuleRequest)(nil),                    // 160: v1.DisableEventRuleRequest
-	(*DeleteEventRuleRequest)(nil),                     // 161: v1.DeleteEventRuleRequest
-	(*EventRuleScope)(nil),                             // 162: v1.EventRuleScope
-	(*EventRuleBinding)(nil),                           // 163: v1.EventRuleBinding
-	(*CreateEventRuleBindingRequest)(nil),              // 164: v1.CreateEventRuleBindingRequest
-	(*GetEventRuleBindingRequest)(nil),                 // 165: v1.GetEventRuleBindingRequest
-	(*DeleteEventRuleBindingRequest)(nil),              // 166: v1.DeleteEventRuleBindingRequest
-	(*AssociateRuleWithRackRequest)(nil),               // 167: v1.AssociateRuleWithRackRequest
-	(*DisassociateRuleFromRackRequest)(nil),            // 168: v1.DisassociateRuleFromRackRequest
-	(*GetRackRuleAssociationRequest)(nil),              // 169: v1.GetRackRuleAssociationRequest
-	(*GetRackRuleAssociationResponse)(nil),             // 170: v1.GetRackRuleAssociationResponse
-	(*ListRackRuleAssociationsRequest)(nil),            // 171: v1.ListRackRuleAssociationsRequest
-	(*RackRuleAssociation)(nil),                        // 172: v1.RackRuleAssociation
-	(*ListRackRuleAssociationsResponse)(nil),           // 173: v1.ListRackRuleAssociationsResponse
-	(*ScheduleSpec)(nil),                               // 174: v1.ScheduleSpec
-	(*ScheduleConfig)(nil),                             // 175: v1.ScheduleConfig
-	(*TaskSchedule)(nil),                               // 176: v1.TaskSchedule
-	(*ScheduledOperation)(nil),                         // 177: v1.ScheduledOperation
-	(*CreateTaskScheduleRequest)(nil),                  // 178: v1.CreateTaskScheduleRequest
-	(*GetTaskScheduleRequest)(nil),                     // 179: v1.GetTaskScheduleRequest
-	(*ListTaskSchedulesRequest)(nil),                   // 180: v1.ListTaskSchedulesRequest
-	(*ListTaskSchedulesResponse)(nil),                  // 181: v1.ListTaskSchedulesResponse
-	(*UpdateTaskScheduleRequest)(nil),                  // 182: v1.UpdateTaskScheduleRequest
-	(*PauseTaskScheduleRequest)(nil),                   // 183: v1.PauseTaskScheduleRequest
-	(*ResumeTaskScheduleRequest)(nil),                  // 184: v1.ResumeTaskScheduleRequest
-	(*DeleteTaskScheduleRequest)(nil),                  // 185: v1.DeleteTaskScheduleRequest
-	(*TriggerTaskScheduleRequest)(nil),                 // 186: v1.TriggerTaskScheduleRequest
-	(*TaskScheduleScope)(nil),                          // 187: v1.TaskScheduleScope
-	(*AddTaskScheduleScopeRequest)(nil),                // 188: v1.AddTaskScheduleScopeRequest
-	(*AddTaskScheduleScopeResponse)(nil),               // 189: v1.AddTaskScheduleScopeResponse
-	(*RemoveTaskScheduleScopeRequest)(nil),             // 190: v1.RemoveTaskScheduleScopeRequest
-	(*UpdateTaskScheduleScopeRequest)(nil),             // 191: v1.UpdateTaskScheduleScopeRequest
-	(*UpdateTaskScheduleScopeResponse)(nil),            // 192: v1.UpdateTaskScheduleScopeResponse
-	(*ListTaskScheduleScopesRequest)(nil),              // 193: v1.ListTaskScheduleScopesRequest
-	(*ListTaskScheduleScopesResponse)(nil),             // 194: v1.ListTaskScheduleScopesResponse
-	(*CheckScheduleConflictsRequest)(nil),              // 195: v1.CheckScheduleConflictsRequest
-	(*CheckScheduleConflictsResponse)(nil),             // 196: v1.CheckScheduleConflictsResponse
-	(*CreateOperationRunRequest)(nil),                  // 197: v1.CreateOperationRunRequest
-	(*CreateOperationRunResponse)(nil),                 // 198: v1.CreateOperationRunResponse
-	(*OperationRunConfiguration)(nil),                  // 199: v1.OperationRunConfiguration
-	(*GetOperationRunRequest)(nil),                     // 200: v1.GetOperationRunRequest
-	(*GetOperationRunResponse)(nil),                    // 201: v1.GetOperationRunResponse
-	(*ListOperationRunsRequest)(nil),                   // 202: v1.ListOperationRunsRequest
-	(*ListOperationRunsResponse)(nil),                  // 203: v1.ListOperationRunsResponse
-	(*OperationRunFilter)(nil),                         // 204: v1.OperationRunFilter
-	(*OperationRunStateFilter)(nil),                    // 205: v1.OperationRunStateFilter
-	(*ListOperationRunTargetsRequest)(nil),             // 206: v1.ListOperationRunTargetsRequest
-	(*ListOperationRunTargetsResponse)(nil),            // 207: v1.ListOperationRunTargetsResponse
-	(*PauseOperationRunRequest)(nil),                   // 208: v1.PauseOperationRunRequest
-	(*ResumeOperationRunRequest)(nil),                  // 209: v1.ResumeOperationRunRequest
-	(*AdvanceOperationRunPhaseRequest)(nil),            // 210: v1.AdvanceOperationRunPhaseRequest
-	(*CancelOperationRunRequest)(nil),                  // 211: v1.CancelOperationRunRequest
-	(*OperationRunSelector)(nil),                       // 212: v1.OperationRunSelector
-	(*PercentageSelector)(nil),                         // 213: v1.PercentageSelector
-	(*OperationRunOptions)(nil),                        // 214: v1.OperationRunOptions
-	(*OperationRunSafetyPolicy)(nil),                   // 215: v1.OperationRunSafetyPolicy
-	(*OperationRunSafetyGate)(nil),                     // 216: v1.OperationRunSafetyGate
-	(*OperationRunFailureRateGate)(nil),                // 217: v1.OperationRunFailureRateGate
-	(*OperationRunFailureCountGate)(nil),               // 218: v1.OperationRunFailureCountGate
-	(*OperationRunOrderingPolicy)(nil),                 // 219: v1.OperationRunOrderingPolicy
-	(*OperationRunRandomOrdering)(nil),                 // 220: v1.OperationRunRandomOrdering
-	(*OperationRunPhysicalLocationOrdering)(nil),       // 221: v1.OperationRunPhysicalLocationOrdering
-	(*OperationRunPhasePolicy)(nil),                    // 222: v1.OperationRunPhasePolicy
-	(*EqualOperationRunPhases)(nil),                    // 223: v1.EqualOperationRunPhases
-	(*PercentageOperationRunPhases)(nil),               // 224: v1.PercentageOperationRunPhases
-	(*OperationRunPercentagePhase)(nil),                // 225: v1.OperationRunPercentagePhase
-	(*CountOperationRunPhases)(nil),                    // 226: v1.CountOperationRunPhases
-	(*OperationRunCountPhase)(nil),                     // 227: v1.OperationRunCountPhase
-	(*OperationRunPhaseAdvancePolicy)(nil),             // 228: v1.OperationRunPhaseAdvancePolicy
-	(*OperationRunConflictPolicy)(nil),                 // 229: v1.OperationRunConflictPolicy
-	(*OperationRunConflictRetryPolicy)(nil),            // 230: v1.OperationRunConflictRetryPolicy
-	(*OperationRunTargetScope)(nil),                    // 231: v1.OperationRunTargetScope
-	(*OperationRunOperation)(nil),                      // 232: v1.OperationRunOperation
-	(*OperationRunState)(nil),                          // 233: v1.OperationRunState
-	(*OperationKind)(nil),                              // 234: v1.OperationKind
-	(*OperationRun)(nil),                               // 235: v1.OperationRun
-	(*OperationRunSummary)(nil),                        // 236: v1.OperationRunSummary
-	(*OperationRunStats)(nil),                          // 237: v1.OperationRunStats
-	(*OperationRunPhaseStats)(nil),                     // 238: v1.OperationRunPhaseStats
-	(*OperationRunTargetOutcomeCounts)(nil),            // 239: v1.OperationRunTargetOutcomeCounts
-	(*OperationRunTarget)(nil),                         // 240: v1.OperationRunTarget
-	(*NVLDomainTargets)(nil),                           // 241: v1.NVLDomainTargets
-	(*NVLDomainTarget)(nil),                            // 242: v1.NVLDomainTarget
-	(*HealthReport)(nil),                               // 243: v1.HealthReport
-	(*HealthProbeSuccess)(nil),                         // 244: v1.HealthProbeSuccess
-	(*HealthProbeAlert)(nil),                           // 245: v1.HealthProbeAlert
-	(*GetTrayPowerDetailsRequest)(nil),                 // 246: v1.GetTrayPowerDetailsRequest
-	(*GetTrayPowerDetailsResponse)(nil),                // 247: v1.GetTrayPowerDetailsResponse
-	(*TrayPowerDetails)(nil),                           // 248: v1.TrayPowerDetails
-	(*PowerActualDetails)(nil),                         // 249: v1.PowerActualDetails
-	(*PowerDesiredDetails)(nil),                        // 250: v1.PowerDesiredDetails
-	(*PowerOperations)(nil),                            // 251: v1.PowerOperations
-	(*PowerActionDetails)(nil),                         // 252: v1.PowerActionDetails
-	(*PowerTaskDetailsList)(nil),                       // 253: v1.PowerTaskDetailsList
-	(*PowerTaskDetails)(nil),                           // 254: v1.PowerTaskDetails
-	(*PowerTaskExternalTargets)(nil),                   // 255: v1.PowerTaskExternalTargets
-	(*PowerTaskWaitingContext)(nil),                    // 256: v1.PowerTaskWaitingContext
-	(*TaskBrief)(nil),                                  // 257: v1.TaskBrief
-	(*GetRackPowerDetailsRequest)(nil),                 // 258: v1.GetRackPowerDetailsRequest
-	(*GetRackPowerDetailsResponse)(nil),                // 259: v1.GetRackPowerDetailsResponse
-	(*RackPowerDetails)(nil),                           // 260: v1.RackPowerDetails
-	(*RackPowerSummary)(nil),                           // 261: v1.RackPowerSummary
-	(*RackPowerCoverage)(nil),                          // 262: v1.RackPowerCoverage
-	(*RackTrayPowerDetails)(nil),                       // 263: v1.RackTrayPowerDetails
-	(*RackPowerOperations)(nil),                        // 264: v1.RackPowerOperations
-	(*RackMemberPowerActions)(nil),                     // 265: v1.RackMemberPowerActions
-	(*RackTrayPowerOperations)(nil),                    // 266: v1.RackTrayPowerOperations
-	(*PowerTaskReferenceList)(nil),                     // 267: v1.PowerTaskReferenceList
-	(*PowerTaskReference)(nil),                         // 268: v1.PowerTaskReference
-	(*RackOperationStatusDetails)(nil),                 // 269: v1.RackOperationStatusDetails
-	(*TrayStatusCountsByType)(nil),                     // 270: v1.TrayStatusCountsByType
-	(*TrayStatusCounts)(nil),                           // 271: v1.TrayStatusCounts
-	(*DeviceCredentialOverrides)(nil),                  // 272: v1.DeviceCredentialOverrides
-	(*DeviceLogin)(nil),                                // 273: v1.DeviceLogin
-	(*GetTrayFirmwareDetailsRequest)(nil),              // 274: v1.GetTrayFirmwareDetailsRequest
-	(*GetTrayFirmwareDetailsResponse)(nil),             // 275: v1.GetTrayFirmwareDetailsResponse
-	(*TrayFirmwareDetails)(nil),                        // 276: v1.TrayFirmwareDetails
-	(*FirmwareActualDetails)(nil),                      // 277: v1.FirmwareActualDetails
-	(*FirmwareDesiredDetails)(nil),                     // 278: v1.FirmwareDesiredDetails
-	(*FirmwareOperations)(nil),                         // 279: v1.FirmwareOperations
-	(*FirmwareActionDetails)(nil),                      // 280: v1.FirmwareActionDetails
-	(*FirmwareTaskDetailsList)(nil),                    // 281: v1.FirmwareTaskDetailsList
-	(*FirmwareTaskDetails)(nil),                        // 282: v1.FirmwareTaskDetails
-	(*FirmwareRequestedTargets)(nil),                   // 283: v1.FirmwareRequestedTargets
-	(*FirmwareTargetsByType)(nil),                      // 284: v1.FirmwareTargetsByType
-	(*FirmwareTargetForType)(nil),                      // 285: v1.FirmwareTargetForType
-	(*FirmwareTargetMetadata)(nil),                     // 286: v1.FirmwareTargetMetadata
-	(*FirmwareTaskWaitingContext)(nil),                 // 287: v1.FirmwareTaskWaitingContext
-	(*FirmwareTaskExternalTargets)(nil),                // 288: v1.FirmwareTaskExternalTargets
-	(*GetRackFirmwareDetailsRequest)(nil),              // 289: v1.GetRackFirmwareDetailsRequest
-	(*GetRackFirmwareDetailsResponse)(nil),             // 290: v1.GetRackFirmwareDetailsResponse
-	(*RackFirmwareDetails)(nil),                        // 291: v1.RackFirmwareDetails
-	(*RackFirmwareCoverage)(nil),                       // 292: v1.RackFirmwareCoverage
-	(*RackFirmwareOperations)(nil),                     // 293: v1.RackFirmwareOperations
-	(*RackComponentFirmwareDetails)(nil),               // 294: v1.RackComponentFirmwareDetails
-	(*RackComponentFirmwareOperations)(nil),            // 295: v1.RackComponentFirmwareOperations
-	(*FirmwareTaskReferenceList)(nil),                  // 296: v1.FirmwareTaskReferenceList
-	(*timestamppb.Timestamp)(nil),                      // 297: google.protobuf.Timestamp
-	(*fieldmaskpb.FieldMask)(nil),                      // 298: google.protobuf.FieldMask
-	(*durationpb.Duration)(nil),                        // 299: google.protobuf.Duration
-	(*v1.ComponentPowerObservation)(nil),               // 300: forge.ComponentPowerObservation
-	(*v1.ComponentPowerPolicy)(nil),                    // 301: forge.ComponentPowerPolicy
-	(*v1.ComponentPowerActionDetails)(nil),             // 302: forge.ComponentPowerActionDetails
-	(*v1.ComponentFirmwareInstalled)(nil),              // 303: forge.ComponentFirmwareInstalled
-	(*v1.ComponentFirmwareExpected)(nil),               // 304: forge.ComponentFirmwareExpected
-	(*v1.ComponentFirmwareActions)(nil),                // 305: forge.ComponentFirmwareActions
-	(*emptypb.Empty)(nil),                              // 306: google.protobuf.Empty
+	(*OperationTargetSpec)(nil),                        // 47: v1.OperationTargetSpec
+	(*RackTargets)(nil),                                // 48: v1.RackTargets
+	(*ComponentTargets)(nil),                           // 49: v1.ComponentTargets
+	(*ComponentTypes)(nil),                             // 50: v1.ComponentTypes
+	(*ComponentFilter)(nil),                            // 51: v1.ComponentFilter
+	(*ComponentsByType)(nil),                           // 52: v1.ComponentsByType
+	(*ComponentsForType)(nil),                          // 53: v1.ComponentsForType
+	(*RackTarget)(nil),                                 // 54: v1.RackTarget
+	(*ComponentTarget)(nil),                            // 55: v1.ComponentTarget
+	(*ExternalRef)(nil),                                // 56: v1.ExternalRef
+	(*Pagination)(nil),                                 // 57: v1.Pagination
+	(*StringQueryInfo)(nil),                            // 58: v1.StringQueryInfo
+	(*Filter)(nil),                                     // 59: v1.Filter
+	(*OrderBy)(nil),                                    // 60: v1.OrderBy
+	(*Task)(nil),                                       // 61: v1.Task
+	(*CreateExpectedRackRequest)(nil),                  // 62: v1.CreateExpectedRackRequest
+	(*CreateExpectedRackResponse)(nil),                 // 63: v1.CreateExpectedRackResponse
+	(*GetRackInfoByIDRequest)(nil),                     // 64: v1.GetRackInfoByIDRequest
+	(*GetRackInfoBySerialRequest)(nil),                 // 65: v1.GetRackInfoBySerialRequest
+	(*GetRackInfoResponse)(nil),                        // 66: v1.GetRackInfoResponse
+	(*PatchRackRequest)(nil),                           // 67: v1.PatchRackRequest
+	(*PatchRackResponse)(nil),                          // 68: v1.PatchRackResponse
+	(*GetComponentInfoByIDRequest)(nil),                // 69: v1.GetComponentInfoByIDRequest
+	(*GetComponentInfoBySerialRequest)(nil),            // 70: v1.GetComponentInfoBySerialRequest
+	(*GetComponentInfoResponse)(nil),                   // 71: v1.GetComponentInfoResponse
+	(*GetListOfRacksRequest)(nil),                      // 72: v1.GetListOfRacksRequest
+	(*GetListOfRacksResponse)(nil),                     // 73: v1.GetListOfRacksResponse
+	(*GetNVLinkDomainRequest)(nil),                     // 74: v1.GetNVLinkDomainRequest
+	(*NVLinkDomain)(nil),                               // 75: v1.NVLinkDomain
+	(*NVLinkDomainMember)(nil),                         // 76: v1.NVLinkDomainMember
+	(*DeleteNVLinkDomainRequest)(nil),                  // 77: v1.DeleteNVLinkDomainRequest
+	(*GetNVLinkDomainResponse)(nil),                    // 78: v1.GetNVLinkDomainResponse
+	(*GetListOfNVLinkDomainsRequest)(nil),              // 79: v1.GetListOfNVLinkDomainsRequest
+	(*GetListOfNVLinkDomainsResponse)(nil),             // 80: v1.GetListOfNVLinkDomainsResponse
+	(*UpgradeFirmwareRequest)(nil),                     // 81: v1.UpgradeFirmwareRequest
+	(*FirmwareAuthenticationData)(nil),                 // 82: v1.FirmwareAuthenticationData
+	(*PerComponentFirmwareAuthenticationData)(nil),     // 83: v1.PerComponentFirmwareAuthenticationData
+	(*GetComponentsRequest)(nil),                       // 84: v1.GetComponentsRequest
+	(*GetComponentsResponse)(nil),                      // 85: v1.GetComponentsResponse
+	(*ValidateComponentsRequest)(nil),                  // 86: v1.ValidateComponentsRequest
+	(*ValidateComponentsResponse)(nil),                 // 87: v1.ValidateComponentsResponse
+	(*ComponentDiff)(nil),                              // 88: v1.ComponentDiff
+	(*FieldDiff)(nil),                                  // 89: v1.FieldDiff
+	(*AddComponentRequest)(nil),                        // 90: v1.AddComponentRequest
+	(*AddComponentResponse)(nil),                       // 91: v1.AddComponentResponse
+	(*DeleteComponentRequest)(nil),                     // 92: v1.DeleteComponentRequest
+	(*DeleteComponentResponse)(nil),                    // 93: v1.DeleteComponentResponse
+	(*DeleteRackRequest)(nil),                          // 94: v1.DeleteRackRequest
+	(*DeleteRackResponse)(nil),                         // 95: v1.DeleteRackResponse
+	(*PurgeRackRequest)(nil),                           // 96: v1.PurgeRackRequest
+	(*PurgeRackResponse)(nil),                          // 97: v1.PurgeRackResponse
+	(*PurgeComponentRequest)(nil),                      // 98: v1.PurgeComponentRequest
+	(*PurgeComponentResponse)(nil),                     // 99: v1.PurgeComponentResponse
+	(*PatchComponentRequest)(nil),                      // 100: v1.PatchComponentRequest
+	(*PatchComponentResponse)(nil),                     // 101: v1.PatchComponentResponse
+	(*SubmitTaskResponse)(nil),                         // 102: v1.SubmitTaskResponse
+	(*PreviewTaskResponse)(nil),                        // 103: v1.PreviewTaskResponse
+	(*WouldBeTaskComponent)(nil),                       // 104: v1.WouldBeTaskComponent
+	(*WouldBeTask)(nil),                                // 105: v1.WouldBeTask
+	(*QueueOptions)(nil),                               // 106: v1.QueueOptions
+	(*PowerOnRackRequest)(nil),                         // 107: v1.PowerOnRackRequest
+	(*FactoryResetSwitchesRequest)(nil),                // 108: v1.FactoryResetSwitchesRequest
+	(*PowerOffRackRequest)(nil),                        // 109: v1.PowerOffRackRequest
+	(*PowerResetRackRequest)(nil),                      // 110: v1.PowerResetRackRequest
+	(*ACPowerCycleRackRequest)(nil),                    // 111: v1.ACPowerCycleRackRequest
+	(*BringUpRackRequest)(nil),                         // 112: v1.BringUpRackRequest
+	(*IngestRackRequest)(nil),                          // 113: v1.IngestRackRequest
+	(*DecommissionRackRequest)(nil),                    // 114: v1.DecommissionRackRequest
+	(*ListTasksRequest)(nil),                           // 115: v1.ListTasksRequest
+	(*ListTasksResponse)(nil),                          // 116: v1.ListTasksResponse
+	(*GetTasksByIDsRequest)(nil),                       // 117: v1.GetTasksByIDsRequest
+	(*GetTasksByIDsResponse)(nil),                      // 118: v1.GetTasksByIDsResponse
+	(*CancelTaskRequest)(nil),                          // 119: v1.CancelTaskRequest
+	(*CancelTaskResponse)(nil),                         // 120: v1.CancelTaskResponse
+	(*VersionRequest)(nil),                             // 121: v1.VersionRequest
+	(*BuildInfo)(nil),                                  // 122: v1.BuildInfo
+	(*TaskOperation)(nil),                              // 123: v1.TaskOperation
+	(*PowerControlTaskOperation)(nil),                  // 124: v1.PowerControlTaskOperation
+	(*FirmwareControlTaskOperation)(nil),               // 125: v1.FirmwareControlTaskOperation
+	(*OperationRule)(nil),                              // 126: v1.OperationRule
+	(*CreateOperationRuleRequest)(nil),                 // 127: v1.CreateOperationRuleRequest
+	(*CreateOperationRuleResponse)(nil),                // 128: v1.CreateOperationRuleResponse
+	(*UpdateOperationRuleRequest)(nil),                 // 129: v1.UpdateOperationRuleRequest
+	(*DeleteOperationRuleRequest)(nil),                 // 130: v1.DeleteOperationRuleRequest
+	(*SetRuleAsDefaultRequest)(nil),                    // 131: v1.SetRuleAsDefaultRequest
+	(*GetOperationRuleRequest)(nil),                    // 132: v1.GetOperationRuleRequest
+	(*ListOperationRulesRequest)(nil),                  // 133: v1.ListOperationRulesRequest
+	(*ListOperationRulesResponse)(nil),                 // 134: v1.ListOperationRulesResponse
+	(*EventRuleActionCondition)(nil),                   // 135: v1.EventRuleActionCondition
+	(*EventRuleSubmitTaskAction)(nil),                  // 136: v1.EventRuleSubmitTaskAction
+	(*EventRuleSendAlertAction)(nil),                   // 137: v1.EventRuleSendAlertAction
+	(*EventRuleNoopAction)(nil),                        // 138: v1.EventRuleNoopAction
+	(*EventRuleAction)(nil),                            // 139: v1.EventRuleAction
+	(*EventRule)(nil),                                  // 140: v1.EventRule
+	(*CreateEventRuleRequest)(nil),                     // 141: v1.CreateEventRuleRequest
+	(*GetEventRuleRequest)(nil),                        // 142: v1.GetEventRuleRequest
+	(*GetEffectiveEventRuleRequest)(nil),               // 143: v1.GetEffectiveEventRuleRequest
+	(*ListEventRulesRequest)(nil),                      // 144: v1.ListEventRulesRequest
+	(*ListEventRulesResponse)(nil),                     // 145: v1.ListEventRulesResponse
+	(*EventRuleMetadataUpdate)(nil),                    // 146: v1.EventRuleMetadataUpdate
+	(*EventRuleActionsUpdate)(nil),                     // 147: v1.EventRuleActionsUpdate
+	(*UpdateEventRuleRequest)(nil),                     // 148: v1.UpdateEventRuleRequest
+	(*EnableEventRuleRequest)(nil),                     // 149: v1.EnableEventRuleRequest
+	(*DisableEventRuleRequest)(nil),                    // 150: v1.DisableEventRuleRequest
+	(*DeleteEventRuleRequest)(nil),                     // 151: v1.DeleteEventRuleRequest
+	(*EventRuleScope)(nil),                             // 152: v1.EventRuleScope
+	(*EventRuleBinding)(nil),                           // 153: v1.EventRuleBinding
+	(*CreateEventRuleBindingRequest)(nil),              // 154: v1.CreateEventRuleBindingRequest
+	(*GetEventRuleBindingRequest)(nil),                 // 155: v1.GetEventRuleBindingRequest
+	(*DeleteEventRuleBindingRequest)(nil),              // 156: v1.DeleteEventRuleBindingRequest
+	(*AssociateRuleWithRackRequest)(nil),               // 157: v1.AssociateRuleWithRackRequest
+	(*DisassociateRuleFromRackRequest)(nil),            // 158: v1.DisassociateRuleFromRackRequest
+	(*GetRackRuleAssociationRequest)(nil),              // 159: v1.GetRackRuleAssociationRequest
+	(*GetRackRuleAssociationResponse)(nil),             // 160: v1.GetRackRuleAssociationResponse
+	(*ListRackRuleAssociationsRequest)(nil),            // 161: v1.ListRackRuleAssociationsRequest
+	(*RackRuleAssociation)(nil),                        // 162: v1.RackRuleAssociation
+	(*ListRackRuleAssociationsResponse)(nil),           // 163: v1.ListRackRuleAssociationsResponse
+	(*ScheduleSpec)(nil),                               // 164: v1.ScheduleSpec
+	(*ScheduleConfig)(nil),                             // 165: v1.ScheduleConfig
+	(*TaskSchedule)(nil),                               // 166: v1.TaskSchedule
+	(*ScheduledOperation)(nil),                         // 167: v1.ScheduledOperation
+	(*CreateTaskScheduleRequest)(nil),                  // 168: v1.CreateTaskScheduleRequest
+	(*GetTaskScheduleRequest)(nil),                     // 169: v1.GetTaskScheduleRequest
+	(*ListTaskSchedulesRequest)(nil),                   // 170: v1.ListTaskSchedulesRequest
+	(*ListTaskSchedulesResponse)(nil),                  // 171: v1.ListTaskSchedulesResponse
+	(*UpdateTaskScheduleRequest)(nil),                  // 172: v1.UpdateTaskScheduleRequest
+	(*PauseTaskScheduleRequest)(nil),                   // 173: v1.PauseTaskScheduleRequest
+	(*ResumeTaskScheduleRequest)(nil),                  // 174: v1.ResumeTaskScheduleRequest
+	(*DeleteTaskScheduleRequest)(nil),                  // 175: v1.DeleteTaskScheduleRequest
+	(*TriggerTaskScheduleRequest)(nil),                 // 176: v1.TriggerTaskScheduleRequest
+	(*TaskScheduleScope)(nil),                          // 177: v1.TaskScheduleScope
+	(*AddTaskScheduleScopeRequest)(nil),                // 178: v1.AddTaskScheduleScopeRequest
+	(*AddTaskScheduleScopeResponse)(nil),               // 179: v1.AddTaskScheduleScopeResponse
+	(*RemoveTaskScheduleScopeRequest)(nil),             // 180: v1.RemoveTaskScheduleScopeRequest
+	(*UpdateTaskScheduleScopeRequest)(nil),             // 181: v1.UpdateTaskScheduleScopeRequest
+	(*UpdateTaskScheduleScopeResponse)(nil),            // 182: v1.UpdateTaskScheduleScopeResponse
+	(*ListTaskScheduleScopesRequest)(nil),              // 183: v1.ListTaskScheduleScopesRequest
+	(*ListTaskScheduleScopesResponse)(nil),             // 184: v1.ListTaskScheduleScopesResponse
+	(*CheckScheduleConflictsRequest)(nil),              // 185: v1.CheckScheduleConflictsRequest
+	(*CheckScheduleConflictsResponse)(nil),             // 186: v1.CheckScheduleConflictsResponse
+	(*CreateOperationRunRequest)(nil),                  // 187: v1.CreateOperationRunRequest
+	(*CreateOperationRunResponse)(nil),                 // 188: v1.CreateOperationRunResponse
+	(*OperationRunConfiguration)(nil),                  // 189: v1.OperationRunConfiguration
+	(*GetOperationRunRequest)(nil),                     // 190: v1.GetOperationRunRequest
+	(*GetOperationRunResponse)(nil),                    // 191: v1.GetOperationRunResponse
+	(*ListOperationRunsRequest)(nil),                   // 192: v1.ListOperationRunsRequest
+	(*ListOperationRunsResponse)(nil),                  // 193: v1.ListOperationRunsResponse
+	(*OperationRunFilter)(nil),                         // 194: v1.OperationRunFilter
+	(*OperationRunStateFilter)(nil),                    // 195: v1.OperationRunStateFilter
+	(*ListOperationRunTargetsRequest)(nil),             // 196: v1.ListOperationRunTargetsRequest
+	(*ListOperationRunTargetsResponse)(nil),            // 197: v1.ListOperationRunTargetsResponse
+	(*PauseOperationRunRequest)(nil),                   // 198: v1.PauseOperationRunRequest
+	(*ResumeOperationRunRequest)(nil),                  // 199: v1.ResumeOperationRunRequest
+	(*AdvanceOperationRunPhaseRequest)(nil),            // 200: v1.AdvanceOperationRunPhaseRequest
+	(*CancelOperationRunRequest)(nil),                  // 201: v1.CancelOperationRunRequest
+	(*OperationRunSelector)(nil),                       // 202: v1.OperationRunSelector
+	(*PercentageSelector)(nil),                         // 203: v1.PercentageSelector
+	(*OperationRunOptions)(nil),                        // 204: v1.OperationRunOptions
+	(*OperationRunSafetyPolicy)(nil),                   // 205: v1.OperationRunSafetyPolicy
+	(*OperationRunSafetyGate)(nil),                     // 206: v1.OperationRunSafetyGate
+	(*OperationRunFailureRateGate)(nil),                // 207: v1.OperationRunFailureRateGate
+	(*OperationRunFailureCountGate)(nil),               // 208: v1.OperationRunFailureCountGate
+	(*OperationRunOrderingPolicy)(nil),                 // 209: v1.OperationRunOrderingPolicy
+	(*OperationRunRandomOrdering)(nil),                 // 210: v1.OperationRunRandomOrdering
+	(*OperationRunPhysicalLocationOrdering)(nil),       // 211: v1.OperationRunPhysicalLocationOrdering
+	(*OperationRunPhasePolicy)(nil),                    // 212: v1.OperationRunPhasePolicy
+	(*EqualOperationRunPhases)(nil),                    // 213: v1.EqualOperationRunPhases
+	(*PercentageOperationRunPhases)(nil),               // 214: v1.PercentageOperationRunPhases
+	(*OperationRunPercentagePhase)(nil),                // 215: v1.OperationRunPercentagePhase
+	(*CountOperationRunPhases)(nil),                    // 216: v1.CountOperationRunPhases
+	(*OperationRunCountPhase)(nil),                     // 217: v1.OperationRunCountPhase
+	(*OperationRunPhaseAdvancePolicy)(nil),             // 218: v1.OperationRunPhaseAdvancePolicy
+	(*OperationRunConflictPolicy)(nil),                 // 219: v1.OperationRunConflictPolicy
+	(*OperationRunConflictRetryPolicy)(nil),            // 220: v1.OperationRunConflictRetryPolicy
+	(*OperationRunTargetScope)(nil),                    // 221: v1.OperationRunTargetScope
+	(*OperationRunOperation)(nil),                      // 222: v1.OperationRunOperation
+	(*OperationRunState)(nil),                          // 223: v1.OperationRunState
+	(*OperationKind)(nil),                              // 224: v1.OperationKind
+	(*OperationRun)(nil),                               // 225: v1.OperationRun
+	(*OperationRunSummary)(nil),                        // 226: v1.OperationRunSummary
+	(*OperationRunStats)(nil),                          // 227: v1.OperationRunStats
+	(*OperationRunPhaseStats)(nil),                     // 228: v1.OperationRunPhaseStats
+	(*OperationRunTargetOutcomeCounts)(nil),            // 229: v1.OperationRunTargetOutcomeCounts
+	(*OperationRunTarget)(nil),                         // 230: v1.OperationRunTarget
+	(*NVLDomainTargets)(nil),                           // 231: v1.NVLDomainTargets
+	(*NVLDomainTarget)(nil),                            // 232: v1.NVLDomainTarget
+	(*HealthReport)(nil),                               // 233: v1.HealthReport
+	(*HealthProbeSuccess)(nil),                         // 234: v1.HealthProbeSuccess
+	(*HealthProbeAlert)(nil),                           // 235: v1.HealthProbeAlert
+	(*GetTrayPowerDetailsRequest)(nil),                 // 236: v1.GetTrayPowerDetailsRequest
+	(*GetTrayPowerDetailsResponse)(nil),                // 237: v1.GetTrayPowerDetailsResponse
+	(*TrayPowerDetails)(nil),                           // 238: v1.TrayPowerDetails
+	(*PowerActualDetails)(nil),                         // 239: v1.PowerActualDetails
+	(*PowerDesiredDetails)(nil),                        // 240: v1.PowerDesiredDetails
+	(*PowerOperations)(nil),                            // 241: v1.PowerOperations
+	(*PowerActionDetails)(nil),                         // 242: v1.PowerActionDetails
+	(*PowerTaskDetailsList)(nil),                       // 243: v1.PowerTaskDetailsList
+	(*PowerTaskDetails)(nil),                           // 244: v1.PowerTaskDetails
+	(*PowerTaskExternalTargets)(nil),                   // 245: v1.PowerTaskExternalTargets
+	(*PowerTaskWaitingContext)(nil),                    // 246: v1.PowerTaskWaitingContext
+	(*TaskBrief)(nil),                                  // 247: v1.TaskBrief
+	(*GetRackPowerDetailsRequest)(nil),                 // 248: v1.GetRackPowerDetailsRequest
+	(*GetRackPowerDetailsResponse)(nil),                // 249: v1.GetRackPowerDetailsResponse
+	(*RackPowerDetails)(nil),                           // 250: v1.RackPowerDetails
+	(*RackPowerSummary)(nil),                           // 251: v1.RackPowerSummary
+	(*RackPowerCoverage)(nil),                          // 252: v1.RackPowerCoverage
+	(*RackTrayPowerDetails)(nil),                       // 253: v1.RackTrayPowerDetails
+	(*RackPowerOperations)(nil),                        // 254: v1.RackPowerOperations
+	(*RackMemberPowerActions)(nil),                     // 255: v1.RackMemberPowerActions
+	(*RackTrayPowerOperations)(nil),                    // 256: v1.RackTrayPowerOperations
+	(*PowerTaskReferenceList)(nil),                     // 257: v1.PowerTaskReferenceList
+	(*PowerTaskReference)(nil),                         // 258: v1.PowerTaskReference
+	(*RackOperationStatusDetails)(nil),                 // 259: v1.RackOperationStatusDetails
+	(*TrayStatusCountsByType)(nil),                     // 260: v1.TrayStatusCountsByType
+	(*TrayStatusCounts)(nil),                           // 261: v1.TrayStatusCounts
+	(*DeviceCredentialOverrides)(nil),                  // 262: v1.DeviceCredentialOverrides
+	(*DeviceLogin)(nil),                                // 263: v1.DeviceLogin
+	(*GetTrayFirmwareDetailsRequest)(nil),              // 264: v1.GetTrayFirmwareDetailsRequest
+	(*GetTrayFirmwareDetailsResponse)(nil),             // 265: v1.GetTrayFirmwareDetailsResponse
+	(*TrayFirmwareDetails)(nil),                        // 266: v1.TrayFirmwareDetails
+	(*FirmwareActualDetails)(nil),                      // 267: v1.FirmwareActualDetails
+	(*FirmwareDesiredDetails)(nil),                     // 268: v1.FirmwareDesiredDetails
+	(*FirmwareOperations)(nil),                         // 269: v1.FirmwareOperations
+	(*FirmwareActionDetails)(nil),                      // 270: v1.FirmwareActionDetails
+	(*FirmwareTaskDetailsList)(nil),                    // 271: v1.FirmwareTaskDetailsList
+	(*FirmwareTaskDetails)(nil),                        // 272: v1.FirmwareTaskDetails
+	(*FirmwareRequestedTargets)(nil),                   // 273: v1.FirmwareRequestedTargets
+	(*FirmwareTargetsByType)(nil),                      // 274: v1.FirmwareTargetsByType
+	(*FirmwareTargetForType)(nil),                      // 275: v1.FirmwareTargetForType
+	(*FirmwareTargetMetadata)(nil),                     // 276: v1.FirmwareTargetMetadata
+	(*FirmwareTaskWaitingContext)(nil),                 // 277: v1.FirmwareTaskWaitingContext
+	(*FirmwareTaskExternalTargets)(nil),                // 278: v1.FirmwareTaskExternalTargets
+	(*GetRackFirmwareDetailsRequest)(nil),              // 279: v1.GetRackFirmwareDetailsRequest
+	(*GetRackFirmwareDetailsResponse)(nil),             // 280: v1.GetRackFirmwareDetailsResponse
+	(*RackFirmwareDetails)(nil),                        // 281: v1.RackFirmwareDetails
+	(*RackFirmwareCoverage)(nil),                       // 282: v1.RackFirmwareCoverage
+	(*RackFirmwareOperations)(nil),                     // 283: v1.RackFirmwareOperations
+	(*RackComponentFirmwareDetails)(nil),               // 284: v1.RackComponentFirmwareDetails
+	(*RackComponentFirmwareOperations)(nil),            // 285: v1.RackComponentFirmwareOperations
+	(*FirmwareTaskReferenceList)(nil),                  // 286: v1.FirmwareTaskReferenceList
+	(*timestamppb.Timestamp)(nil),                      // 287: google.protobuf.Timestamp
+	(*fieldmaskpb.FieldMask)(nil),                      // 288: google.protobuf.FieldMask
+	(*durationpb.Duration)(nil),                        // 289: google.protobuf.Duration
+	(*v1.ComponentPowerObservation)(nil),               // 290: forge.ComponentPowerObservation
+	(*v1.ComponentPowerPolicy)(nil),                    // 291: forge.ComponentPowerPolicy
+	(*v1.ComponentPowerActionDetails)(nil),             // 292: forge.ComponentPowerActionDetails
+	(*v1.ComponentFirmwareInstalled)(nil),              // 293: forge.ComponentFirmwareInstalled
+	(*v1.ComponentFirmwareExpected)(nil),               // 294: forge.ComponentFirmwareExpected
+	(*v1.ComponentFirmwareActions)(nil),                // 295: forge.ComponentFirmwareActions
+	(*emptypb.Empty)(nil),                              // 296: google.protobuf.Empty
 }
 var file_flow_proto_depIdxs = []int32{
 	37,  // 0: v1.DeviceInfo.id:type_name -> v1.UUID
@@ -21179,664 +20620,640 @@ var file_flow_proto_depIdxs = []int32{
 	37,  // 8: v1.Component.rack_id:type_name -> v1.UUID
 	43,  // 9: v1.Component.status:type_name -> v1.ComponentOperationStatus
 	10,  // 10: v1.Component.leak_status:type_name -> v1.LeakStatus
-	37,  // 11: v1.Component.nvl_domain_id:type_name -> v1.UUID
-	44,  // 12: v1.Component.task_stats:type_name -> v1.TaskStats
-	11,  // 13: v1.Component.leak_handling_status:type_name -> v1.LeakHandlingStatus
-	243, // 14: v1.Component.health:type_name -> v1.HealthReport
-	38,  // 15: v1.Rack.info:type_name -> v1.DeviceInfo
-	39,  // 16: v1.Rack.location:type_name -> v1.Location
-	45,  // 17: v1.Rack.components:type_name -> v1.Component
-	37,  // 18: v1.Rack.nvl_domain_ids:type_name -> v1.UUID
-	44,  // 19: v1.Rack.task_stats:type_name -> v1.TaskStats
-	9,   // 20: v1.Rack.operation_status:type_name -> v1.Phase
-	243, // 21: v1.Rack.health:type_name -> v1.HealthReport
-	269, // 22: v1.Rack.operation_status_details:type_name -> v1.RackOperationStatusDetails
-	37,  // 23: v1.Identifier.id:type_name -> v1.UUID
-	49,  // 24: v1.OperationTargetSpec.racks:type_name -> v1.RackTargets
-	50,  // 25: v1.OperationTargetSpec.components:type_name -> v1.ComponentTargets
-	241, // 26: v1.OperationTargetSpec.nvl_domains:type_name -> v1.NVLDomainTargets
-	55,  // 27: v1.RackTargets.targets:type_name -> v1.RackTarget
-	56,  // 28: v1.ComponentTargets.targets:type_name -> v1.ComponentTarget
-	1,   // 29: v1.ComponentTypes.types:type_name -> v1.ComponentType
-	51,  // 30: v1.ComponentFilter.types:type_name -> v1.ComponentTypes
-	50,  // 31: v1.ComponentFilter.components:type_name -> v1.ComponentTargets
-	54,  // 32: v1.ComponentsByType.groups:type_name -> v1.ComponentsForType
-	1,   // 33: v1.ComponentsForType.type:type_name -> v1.ComponentType
-	37,  // 34: v1.ComponentsForType.component_ids:type_name -> v1.UUID
-	37,  // 35: v1.RackTarget.id:type_name -> v1.UUID
-	1,   // 36: v1.RackTarget.component_types:type_name -> v1.ComponentType
-	37,  // 37: v1.ComponentTarget.id:type_name -> v1.UUID
-	57,  // 38: v1.ComponentTarget.external:type_name -> v1.ExternalRef
-	1,   // 39: v1.ExternalRef.type:type_name -> v1.ComponentType
-	47,  // 40: v1.NVLDomain.identifier:type_name -> v1.Identifier
-	2,   // 41: v1.Filter.rack_field:type_name -> v1.RackFilterField
-	3,   // 42: v1.Filter.component_field:type_name -> v1.ComponentFilterField
-	60,  // 43: v1.Filter.query_info:type_name -> v1.StringQueryInfo
-	5,   // 44: v1.OrderBy.rack_field:type_name -> v1.RackOrderByField
-	4,   // 45: v1.OrderBy.component_field:type_name -> v1.ComponentOrderByField
-	37,  // 46: v1.Task.id:type_name -> v1.UUID
-	37,  // 47: v1.Task.rack_id:type_name -> v1.UUID
-	37,  // 48: v1.Task.component_uuids:type_name -> v1.UUID
-	8,   // 49: v1.Task.executor_type:type_name -> v1.TaskExecutorType
-	7,   // 50: v1.Task.status:type_name -> v1.TaskStatus
-	297, // 51: v1.Task.queue_expires_at:type_name -> google.protobuf.Timestamp
-	297, // 52: v1.Task.created_at:type_name -> google.protobuf.Timestamp
-	297, // 53: v1.Task.finished_at:type_name -> google.protobuf.Timestamp
-	37,  // 54: v1.Task.applied_rule_id:type_name -> v1.UUID
-	297, // 55: v1.Task.updated_at:type_name -> google.protobuf.Timestamp
-	297, // 56: v1.Task.started_at:type_name -> google.protobuf.Timestamp
-	46,  // 57: v1.CreateExpectedRackRequest.rack:type_name -> v1.Rack
-	37,  // 58: v1.CreateExpectedRackResponse.id:type_name -> v1.UUID
-	37,  // 59: v1.GetRackInfoByIDRequest.id:type_name -> v1.UUID
-	40,  // 60: v1.GetRackInfoBySerialRequest.serial_info:type_name -> v1.DeviceSerialInfo
-	46,  // 61: v1.GetRackInfoResponse.rack:type_name -> v1.Rack
-	46,  // 62: v1.PatchRackRequest.rack:type_name -> v1.Rack
-	37,  // 63: v1.GetComponentInfoByIDRequest.id:type_name -> v1.UUID
-	40,  // 64: v1.GetComponentInfoBySerialRequest.serial_info:type_name -> v1.DeviceSerialInfo
-	45,  // 65: v1.GetComponentInfoResponse.component:type_name -> v1.Component
-	46,  // 66: v1.GetComponentInfoResponse.rack:type_name -> v1.Rack
-	61,  // 67: v1.GetListOfRacksRequest.filters:type_name -> v1.Filter
-	59,  // 68: v1.GetListOfRacksRequest.pagination:type_name -> v1.Pagination
-	62,  // 69: v1.GetListOfRacksRequest.order_by:type_name -> v1.OrderBy
-	46,  // 70: v1.GetListOfRacksResponse.racks:type_name -> v1.Rack
-	58,  // 71: v1.CreateNVLDomainRequest.nvl_domain:type_name -> v1.NVLDomain
-	37,  // 72: v1.CreateNVLDomainResponse.id:type_name -> v1.UUID
-	47,  // 73: v1.AttachRacksToNVLDomainRequest.nvl_domain_identifier:type_name -> v1.Identifier
-	47,  // 74: v1.AttachRacksToNVLDomainRequest.rack_identifiers:type_name -> v1.Identifier
-	47,  // 75: v1.DetachRacksFromNVLDomainRequest.rack_identifiers:type_name -> v1.Identifier
-	60,  // 76: v1.GetListOfNVLDomainsRequest.info:type_name -> v1.StringQueryInfo
-	59,  // 77: v1.GetListOfNVLDomainsRequest.pagination:type_name -> v1.Pagination
-	58,  // 78: v1.GetListOfNVLDomainsResponse.nvl_domains:type_name -> v1.NVLDomain
-	9,   // 79: v1.NVLinkDomain.operation_status:type_name -> v1.Phase
-	45,  // 80: v1.NVLinkDomain.components:type_name -> v1.Component
-	84,  // 81: v1.NVLinkDomain.members:type_name -> v1.NVLinkDomainMember
-	297, // 82: v1.NVLinkDomain.deletion_requested_at:type_name -> google.protobuf.Timestamp
-	83,  // 83: v1.GetNVLinkDomainResponse.domain:type_name -> v1.NVLinkDomain
-	60,  // 84: v1.GetListOfNVLinkDomainsRequest.info:type_name -> v1.StringQueryInfo
-	59,  // 85: v1.GetListOfNVLinkDomainsRequest.pagination:type_name -> v1.Pagination
-	83,  // 86: v1.GetListOfNVLinkDomainsResponse.domains:type_name -> v1.NVLinkDomain
-	47,  // 87: v1.GetRacksForNVLDomainRequest.nvl_domain_identifier:type_name -> v1.Identifier
-	46,  // 88: v1.GetRacksForNVLDomainResponse.racks:type_name -> v1.Rack
-	48,  // 89: v1.UpgradeFirmwareRequest.target_spec:type_name -> v1.OperationTargetSpec
-	297, // 90: v1.UpgradeFirmwareRequest.start_time:type_name -> google.protobuf.Timestamp
-	297, // 91: v1.UpgradeFirmwareRequest.end_time:type_name -> google.protobuf.Timestamp
-	116, // 92: v1.UpgradeFirmwareRequest.queue_options:type_name -> v1.QueueOptions
-	37,  // 93: v1.UpgradeFirmwareRequest.rule_id:type_name -> v1.UUID
-	92,  // 94: v1.UpgradeFirmwareRequest.authentication_data:type_name -> v1.FirmwareAuthenticationData
-	272, // 95: v1.UpgradeFirmwareRequest.device_credential_overrides:type_name -> v1.DeviceCredentialOverrides
-	14,  // 96: v1.UpgradeFirmwareRequest.execution_mode:type_name -> v1.ExecutionMode
-	93,  // 97: v1.FirmwareAuthenticationData.per_component:type_name -> v1.PerComponentFirmwareAuthenticationData
-	48,  // 98: v1.GetComponentsRequest.target_spec:type_name -> v1.OperationTargetSpec
-	61,  // 99: v1.GetComponentsRequest.filters:type_name -> v1.Filter
-	59,  // 100: v1.GetComponentsRequest.pagination:type_name -> v1.Pagination
-	62,  // 101: v1.GetComponentsRequest.order_by:type_name -> v1.OrderBy
-	45,  // 102: v1.GetComponentsResponse.components:type_name -> v1.Component
-	48,  // 103: v1.ValidateComponentsRequest.target_spec:type_name -> v1.OperationTargetSpec
-	61,  // 104: v1.ValidateComponentsRequest.filters:type_name -> v1.Filter
-	59,  // 105: v1.ValidateComponentsRequest.pagination:type_name -> v1.Pagination
-	62,  // 106: v1.ValidateComponentsRequest.order_by:type_name -> v1.OrderBy
-	98,  // 107: v1.ValidateComponentsResponse.diffs:type_name -> v1.ComponentDiff
-	12,  // 108: v1.ComponentDiff.type:type_name -> v1.DiffType
-	45,  // 109: v1.ComponentDiff.expected:type_name -> v1.Component
-	45,  // 110: v1.ComponentDiff.actual:type_name -> v1.Component
-	99,  // 111: v1.ComponentDiff.field_diffs:type_name -> v1.FieldDiff
-	37,  // 112: v1.ComponentDiff.id:type_name -> v1.UUID
-	45,  // 113: v1.AddComponentRequest.component:type_name -> v1.Component
-	45,  // 114: v1.AddComponentResponse.component:type_name -> v1.Component
-	37,  // 115: v1.DeleteComponentRequest.id:type_name -> v1.UUID
-	37,  // 116: v1.DeleteRackRequest.id:type_name -> v1.UUID
-	37,  // 117: v1.PurgeRackRequest.id:type_name -> v1.UUID
-	37,  // 118: v1.PurgeComponentRequest.id:type_name -> v1.UUID
-	37,  // 119: v1.PatchComponentRequest.id:type_name -> v1.UUID
-	42,  // 120: v1.PatchComponentRequest.position:type_name -> v1.RackPosition
-	37,  // 121: v1.PatchComponentRequest.rack_id:type_name -> v1.UUID
-	41,  // 122: v1.PatchComponentRequest.bmcs:type_name -> v1.BMCInfo
-	298, // 123: v1.PatchComponentRequest.update_mask:type_name -> google.protobuf.FieldMask
-	45,  // 124: v1.PatchComponentResponse.component:type_name -> v1.Component
-	37,  // 125: v1.SubmitTaskResponse.task_ids:type_name -> v1.UUID
-	115, // 126: v1.PreviewTaskResponse.would_be_tasks:type_name -> v1.WouldBeTask
-	1,   // 127: v1.WouldBeTaskComponent.type:type_name -> v1.ComponentType
-	37,  // 128: v1.WouldBeTaskComponent.id:type_name -> v1.UUID
-	37,  // 129: v1.WouldBeTask.rack_id:type_name -> v1.UUID
-	114, // 130: v1.WouldBeTask.components:type_name -> v1.WouldBeTaskComponent
-	114, // 131: v1.WouldBeTask.skipped_components:type_name -> v1.WouldBeTaskComponent
-	37,  // 132: v1.WouldBeTask.rule_id:type_name -> v1.UUID
-	13,  // 133: v1.WouldBeTask.admission:type_name -> v1.TaskAdmission
-	15,  // 134: v1.QueueOptions.conflict_strategy:type_name -> v1.ConflictStrategy
-	48,  // 135: v1.PowerOnRackRequest.target_spec:type_name -> v1.OperationTargetSpec
-	116, // 136: v1.PowerOnRackRequest.queue_options:type_name -> v1.QueueOptions
-	37,  // 137: v1.PowerOnRackRequest.rule_id:type_name -> v1.UUID
-	14,  // 138: v1.PowerOnRackRequest.execution_mode:type_name -> v1.ExecutionMode
-	272, // 139: v1.PowerOnRackRequest.device_credential_overrides:type_name -> v1.DeviceCredentialOverrides
-	48,  // 140: v1.FactoryResetSwitchesRequest.target_spec:type_name -> v1.OperationTargetSpec
-	48,  // 141: v1.PowerOffRackRequest.target_spec:type_name -> v1.OperationTargetSpec
-	116, // 142: v1.PowerOffRackRequest.queue_options:type_name -> v1.QueueOptions
-	37,  // 143: v1.PowerOffRackRequest.rule_id:type_name -> v1.UUID
-	14,  // 144: v1.PowerOffRackRequest.execution_mode:type_name -> v1.ExecutionMode
-	272, // 145: v1.PowerOffRackRequest.device_credential_overrides:type_name -> v1.DeviceCredentialOverrides
-	48,  // 146: v1.PowerResetRackRequest.target_spec:type_name -> v1.OperationTargetSpec
-	116, // 147: v1.PowerResetRackRequest.queue_options:type_name -> v1.QueueOptions
-	37,  // 148: v1.PowerResetRackRequest.rule_id:type_name -> v1.UUID
-	14,  // 149: v1.PowerResetRackRequest.execution_mode:type_name -> v1.ExecutionMode
-	272, // 150: v1.PowerResetRackRequest.device_credential_overrides:type_name -> v1.DeviceCredentialOverrides
-	48,  // 151: v1.ACPowerCycleRackRequest.target_spec:type_name -> v1.OperationTargetSpec
-	116, // 152: v1.ACPowerCycleRackRequest.queue_options:type_name -> v1.QueueOptions
-	37,  // 153: v1.ACPowerCycleRackRequest.rule_id:type_name -> v1.UUID
-	14,  // 154: v1.ACPowerCycleRackRequest.execution_mode:type_name -> v1.ExecutionMode
-	272, // 155: v1.ACPowerCycleRackRequest.device_credential_overrides:type_name -> v1.DeviceCredentialOverrides
-	48,  // 156: v1.BringUpRackRequest.target_spec:type_name -> v1.OperationTargetSpec
-	37,  // 157: v1.BringUpRackRequest.rule_id:type_name -> v1.UUID
-	14,  // 158: v1.BringUpRackRequest.execution_mode:type_name -> v1.ExecutionMode
-	48,  // 159: v1.IngestRackRequest.target_spec:type_name -> v1.OperationTargetSpec
-	61,  // 160: v1.IngestRackRequest.filters:type_name -> v1.Filter
-	37,  // 161: v1.IngestRackRequest.rule_id:type_name -> v1.UUID
-	14,  // 162: v1.IngestRackRequest.execution_mode:type_name -> v1.ExecutionMode
-	48,  // 163: v1.DecommissionRackRequest.target_spec:type_name -> v1.OperationTargetSpec
-	116, // 164: v1.DecommissionRackRequest.queue_options:type_name -> v1.QueueOptions
-	37,  // 165: v1.DecommissionRackRequest.rule_id:type_name -> v1.UUID
-	14,  // 166: v1.DecommissionRackRequest.execution_mode:type_name -> v1.ExecutionMode
-	37,  // 167: v1.ListTasksRequest.rack_id:type_name -> v1.UUID
-	59,  // 168: v1.ListTasksRequest.pagination:type_name -> v1.Pagination
-	37,  // 169: v1.ListTasksRequest.component_id:type_name -> v1.UUID
-	63,  // 170: v1.ListTasksResponse.tasks:type_name -> v1.Task
-	37,  // 171: v1.GetTasksByIDsRequest.task_ids:type_name -> v1.UUID
-	63,  // 172: v1.GetTasksByIDsResponse.tasks:type_name -> v1.Task
-	37,  // 173: v1.CancelTaskRequest.task_id:type_name -> v1.UUID
-	63,  // 174: v1.CancelTaskResponse.task:type_name -> v1.Task
-	134, // 175: v1.TaskOperation.power_control:type_name -> v1.PowerControlTaskOperation
-	135, // 176: v1.TaskOperation.firmware_control:type_name -> v1.FirmwareControlTaskOperation
-	17,  // 177: v1.PowerControlTaskOperation.operation:type_name -> v1.PowerControlOperation
-	18,  // 178: v1.FirmwareControlTaskOperation.operation:type_name -> v1.FirmwareControlOperation
-	297, // 179: v1.FirmwareControlTaskOperation.start_time:type_name -> google.protobuf.Timestamp
-	297, // 180: v1.FirmwareControlTaskOperation.end_time:type_name -> google.protobuf.Timestamp
-	37,  // 181: v1.OperationRule.id:type_name -> v1.UUID
-	16,  // 182: v1.OperationRule.operation_type:type_name -> v1.OperationType
-	297, // 183: v1.OperationRule.created_at:type_name -> google.protobuf.Timestamp
-	297, // 184: v1.OperationRule.updated_at:type_name -> google.protobuf.Timestamp
-	16,  // 185: v1.CreateOperationRuleRequest.operation_type:type_name -> v1.OperationType
-	37,  // 186: v1.CreateOperationRuleResponse.id:type_name -> v1.UUID
-	37,  // 187: v1.UpdateOperationRuleRequest.rule_id:type_name -> v1.UUID
-	37,  // 188: v1.DeleteOperationRuleRequest.rule_id:type_name -> v1.UUID
-	37,  // 189: v1.SetRuleAsDefaultRequest.rule_id:type_name -> v1.UUID
-	37,  // 190: v1.GetOperationRuleRequest.rule_id:type_name -> v1.UUID
-	16,  // 191: v1.ListOperationRulesRequest.operation_type:type_name -> v1.OperationType
-	136, // 192: v1.ListOperationRulesResponse.rules:type_name -> v1.OperationRule
-	19,  // 193: v1.EventRuleActionCondition.severities:type_name -> v1.EventRuleSeverity
-	1,   // 194: v1.EventRuleActionCondition.component_types:type_name -> v1.ComponentType
-	20,  // 195: v1.EventRuleSubmitTaskAction.target_strategy:type_name -> v1.EventRuleTargetStrategy
-	21,  // 196: v1.EventRuleSubmitTaskAction.conflict_strategy:type_name -> v1.EventRuleConflictStrategy
-	133, // 197: v1.EventRuleSubmitTaskAction.operation:type_name -> v1.TaskOperation
-	19,  // 198: v1.EventRuleSendAlertAction.severity:type_name -> v1.EventRuleSeverity
-	145, // 199: v1.EventRuleAction.condition:type_name -> v1.EventRuleActionCondition
-	146, // 200: v1.EventRuleAction.submit_task:type_name -> v1.EventRuleSubmitTaskAction
-	147, // 201: v1.EventRuleAction.send_alert:type_name -> v1.EventRuleSendAlertAction
-	148, // 202: v1.EventRuleAction.noop:type_name -> v1.EventRuleNoopAction
-	37,  // 203: v1.EventRule.id:type_name -> v1.UUID
-	149, // 204: v1.EventRule.actions:type_name -> v1.EventRuleAction
-	297, // 205: v1.EventRule.created_at:type_name -> google.protobuf.Timestamp
-	297, // 206: v1.EventRule.updated_at:type_name -> google.protobuf.Timestamp
-	149, // 207: v1.CreateEventRuleRequest.actions:type_name -> v1.EventRuleAction
-	37,  // 208: v1.GetEventRuleRequest.rule_id:type_name -> v1.UUID
-	37,  // 209: v1.GetEffectiveEventRuleRequest.rack_id:type_name -> v1.UUID
-	37,  // 210: v1.GetEffectiveEventRuleRequest.component_id:type_name -> v1.UUID
-	59,  // 211: v1.ListEventRulesRequest.pagination:type_name -> v1.Pagination
-	150, // 212: v1.ListEventRulesResponse.rules:type_name -> v1.EventRule
-	149, // 213: v1.EventRuleActionsUpdate.actions:type_name -> v1.EventRuleAction
-	37,  // 214: v1.UpdateEventRuleRequest.rule_id:type_name -> v1.UUID
-	156, // 215: v1.UpdateEventRuleRequest.metadata:type_name -> v1.EventRuleMetadataUpdate
-	157, // 216: v1.UpdateEventRuleRequest.actions:type_name -> v1.EventRuleActionsUpdate
-	37,  // 217: v1.EnableEventRuleRequest.rule_id:type_name -> v1.UUID
-	37,  // 218: v1.DisableEventRuleRequest.rule_id:type_name -> v1.UUID
-	37,  // 219: v1.DeleteEventRuleRequest.rule_id:type_name -> v1.UUID
-	22,  // 220: v1.EventRuleScope.type:type_name -> v1.EventRuleScopeType
-	37,  // 221: v1.EventRuleScope.id:type_name -> v1.UUID
-	37,  // 222: v1.EventRuleBinding.id:type_name -> v1.UUID
-	37,  // 223: v1.EventRuleBinding.rule_id:type_name -> v1.UUID
-	162, // 224: v1.EventRuleBinding.scope:type_name -> v1.EventRuleScope
-	37,  // 225: v1.CreateEventRuleBindingRequest.rule_id:type_name -> v1.UUID
-	162, // 226: v1.CreateEventRuleBindingRequest.scope:type_name -> v1.EventRuleScope
-	162, // 227: v1.GetEventRuleBindingRequest.scope:type_name -> v1.EventRuleScope
-	162, // 228: v1.DeleteEventRuleBindingRequest.scope:type_name -> v1.EventRuleScope
-	37,  // 229: v1.AssociateRuleWithRackRequest.rack_id:type_name -> v1.UUID
-	37,  // 230: v1.AssociateRuleWithRackRequest.rule_id:type_name -> v1.UUID
-	37,  // 231: v1.DisassociateRuleFromRackRequest.rack_id:type_name -> v1.UUID
-	16,  // 232: v1.DisassociateRuleFromRackRequest.operation_type:type_name -> v1.OperationType
-	37,  // 233: v1.GetRackRuleAssociationRequest.rack_id:type_name -> v1.UUID
-	16,  // 234: v1.GetRackRuleAssociationRequest.operation_type:type_name -> v1.OperationType
-	37,  // 235: v1.GetRackRuleAssociationResponse.rule_id:type_name -> v1.UUID
-	37,  // 236: v1.ListRackRuleAssociationsRequest.rack_id:type_name -> v1.UUID
-	37,  // 237: v1.RackRuleAssociation.rack_id:type_name -> v1.UUID
-	16,  // 238: v1.RackRuleAssociation.operation_type:type_name -> v1.OperationType
-	37,  // 239: v1.RackRuleAssociation.rule_id:type_name -> v1.UUID
-	297, // 240: v1.RackRuleAssociation.created_at:type_name -> google.protobuf.Timestamp
-	297, // 241: v1.RackRuleAssociation.updated_at:type_name -> google.protobuf.Timestamp
-	172, // 242: v1.ListRackRuleAssociationsResponse.associations:type_name -> v1.RackRuleAssociation
-	23,  // 243: v1.ScheduleSpec.type:type_name -> v1.ScheduleSpecType
-	174, // 244: v1.ScheduleConfig.spec:type_name -> v1.ScheduleSpec
-	24,  // 245: v1.ScheduleConfig.overlap_policy:type_name -> v1.OverlapPolicy
-	37,  // 246: v1.TaskSchedule.id:type_name -> v1.UUID
-	174, // 247: v1.TaskSchedule.spec:type_name -> v1.ScheduleSpec
-	24,  // 248: v1.TaskSchedule.overlap_policy:type_name -> v1.OverlapPolicy
-	297, // 249: v1.TaskSchedule.next_run_at:type_name -> google.protobuf.Timestamp
-	297, // 250: v1.TaskSchedule.last_run_at:type_name -> google.protobuf.Timestamp
-	297, // 251: v1.TaskSchedule.created_at:type_name -> google.protobuf.Timestamp
-	297, // 252: v1.TaskSchedule.updated_at:type_name -> google.protobuf.Timestamp
-	117, // 253: v1.ScheduledOperation.power_on:type_name -> v1.PowerOnRackRequest
-	119, // 254: v1.ScheduledOperation.power_off:type_name -> v1.PowerOffRackRequest
-	120, // 255: v1.ScheduledOperation.power_reset:type_name -> v1.PowerResetRackRequest
-	122, // 256: v1.ScheduledOperation.bring_up:type_name -> v1.BringUpRackRequest
-	91,  // 257: v1.ScheduledOperation.upgrade_firmware:type_name -> v1.UpgradeFirmwareRequest
-	123, // 258: v1.ScheduledOperation.ingest:type_name -> v1.IngestRackRequest
-	175, // 259: v1.CreateTaskScheduleRequest.schedule:type_name -> v1.ScheduleConfig
-	177, // 260: v1.CreateTaskScheduleRequest.operation:type_name -> v1.ScheduledOperation
-	37,  // 261: v1.GetTaskScheduleRequest.id:type_name -> v1.UUID
-	37,  // 262: v1.ListTaskSchedulesRequest.rack_id:type_name -> v1.UUID
-	59,  // 263: v1.ListTaskSchedulesRequest.pagination:type_name -> v1.Pagination
-	176, // 264: v1.ListTaskSchedulesResponse.task_schedules:type_name -> v1.TaskSchedule
-	37,  // 265: v1.UpdateTaskScheduleRequest.id:type_name -> v1.UUID
-	175, // 266: v1.UpdateTaskScheduleRequest.schedule:type_name -> v1.ScheduleConfig
-	298, // 267: v1.UpdateTaskScheduleRequest.update_mask:type_name -> google.protobuf.FieldMask
-	37,  // 268: v1.PauseTaskScheduleRequest.id:type_name -> v1.UUID
-	37,  // 269: v1.ResumeTaskScheduleRequest.id:type_name -> v1.UUID
-	37,  // 270: v1.DeleteTaskScheduleRequest.id:type_name -> v1.UUID
-	37,  // 271: v1.TriggerTaskScheduleRequest.id:type_name -> v1.UUID
-	37,  // 272: v1.TaskScheduleScope.id:type_name -> v1.UUID
-	37,  // 273: v1.TaskScheduleScope.schedule_id:type_name -> v1.UUID
-	37,  // 274: v1.TaskScheduleScope.rack_id:type_name -> v1.UUID
-	51,  // 275: v1.TaskScheduleScope.types:type_name -> v1.ComponentTypes
-	50,  // 276: v1.TaskScheduleScope.components:type_name -> v1.ComponentTargets
-	37,  // 277: v1.TaskScheduleScope.last_task_id:type_name -> v1.UUID
-	297, // 278: v1.TaskScheduleScope.created_at:type_name -> google.protobuf.Timestamp
-	37,  // 279: v1.AddTaskScheduleScopeRequest.schedule_id:type_name -> v1.UUID
-	48,  // 280: v1.AddTaskScheduleScopeRequest.target_spec:type_name -> v1.OperationTargetSpec
-	187, // 281: v1.AddTaskScheduleScopeResponse.scopes:type_name -> v1.TaskScheduleScope
-	37,  // 282: v1.RemoveTaskScheduleScopeRequest.scope_id:type_name -> v1.UUID
-	37,  // 283: v1.UpdateTaskScheduleScopeRequest.schedule_id:type_name -> v1.UUID
-	48,  // 284: v1.UpdateTaskScheduleScopeRequest.desired_scope:type_name -> v1.OperationTargetSpec
-	187, // 285: v1.UpdateTaskScheduleScopeResponse.scopes:type_name -> v1.TaskScheduleScope
-	37,  // 286: v1.ListTaskScheduleScopesRequest.schedule_id:type_name -> v1.UUID
-	187, // 287: v1.ListTaskScheduleScopesResponse.scopes:type_name -> v1.TaskScheduleScope
-	177, // 288: v1.CheckScheduleConflictsRequest.operation:type_name -> v1.ScheduledOperation
-	37,  // 289: v1.CheckScheduleConflictsRequest.exclude_schedule_id:type_name -> v1.UUID
-	176, // 290: v1.CheckScheduleConflictsResponse.conflicts:type_name -> v1.TaskSchedule
-	199, // 291: v1.CreateOperationRunRequest.configuration:type_name -> v1.OperationRunConfiguration
-	37,  // 292: v1.CreateOperationRunResponse.id:type_name -> v1.UUID
-	212, // 293: v1.OperationRunConfiguration.selector:type_name -> v1.OperationRunSelector
-	214, // 294: v1.OperationRunConfiguration.options:type_name -> v1.OperationRunOptions
-	232, // 295: v1.OperationRunConfiguration.operation:type_name -> v1.OperationRunOperation
-	37,  // 296: v1.GetOperationRunRequest.id:type_name -> v1.UUID
-	235, // 297: v1.GetOperationRunResponse.operation_run:type_name -> v1.OperationRun
-	204, // 298: v1.ListOperationRunsRequest.filter:type_name -> v1.OperationRunFilter
-	59,  // 299: v1.ListOperationRunsRequest.pagination:type_name -> v1.Pagination
-	236, // 300: v1.ListOperationRunsResponse.operation_runs:type_name -> v1.OperationRunSummary
-	60,  // 301: v1.OperationRunFilter.name:type_name -> v1.StringQueryInfo
-	205, // 302: v1.OperationRunFilter.states:type_name -> v1.OperationRunStateFilter
-	234, // 303: v1.OperationRunFilter.operation_kinds:type_name -> v1.OperationKind
-	27,  // 304: v1.OperationRunStateFilter.status:type_name -> v1.OperationRunStatus
-	28,  // 305: v1.OperationRunStateFilter.reason:type_name -> v1.OperationRunStatusReason
-	37,  // 306: v1.ListOperationRunTargetsRequest.operation_run_id:type_name -> v1.UUID
-	29,  // 307: v1.ListOperationRunTargetsRequest.status:type_name -> v1.OperationRunTargetStatus
-	59,  // 308: v1.ListOperationRunTargetsRequest.pagination:type_name -> v1.Pagination
-	25,  // 309: v1.ListOperationRunTargetsRequest.phase_scope:type_name -> v1.OperationRunTargetPhaseScope
-	240, // 310: v1.ListOperationRunTargetsResponse.targets:type_name -> v1.OperationRunTarget
-	37,  // 311: v1.PauseOperationRunRequest.id:type_name -> v1.UUID
-	37,  // 312: v1.ResumeOperationRunRequest.id:type_name -> v1.UUID
-	37,  // 313: v1.AdvanceOperationRunPhaseRequest.id:type_name -> v1.UUID
-	37,  // 314: v1.CancelOperationRunRequest.id:type_name -> v1.UUID
-	213, // 315: v1.OperationRunSelector.percentage:type_name -> v1.PercentageSelector
-	215, // 316: v1.OperationRunOptions.safety_policy:type_name -> v1.OperationRunSafetyPolicy
-	229, // 317: v1.OperationRunOptions.conflict_policy:type_name -> v1.OperationRunConflictPolicy
-	219, // 318: v1.OperationRunOptions.ordering_policy:type_name -> v1.OperationRunOrderingPolicy
-	222, // 319: v1.OperationRunOptions.phase_policy:type_name -> v1.OperationRunPhasePolicy
-	216, // 320: v1.OperationRunSafetyPolicy.gates:type_name -> v1.OperationRunSafetyGate
-	217, // 321: v1.OperationRunSafetyGate.failure_rate:type_name -> v1.OperationRunFailureRateGate
-	218, // 322: v1.OperationRunSafetyGate.failure_count:type_name -> v1.OperationRunFailureCountGate
-	26,  // 323: v1.OperationRunFailureRateGate.scope:type_name -> v1.OperationRunSafetyGateScope
-	26,  // 324: v1.OperationRunFailureCountGate.scope:type_name -> v1.OperationRunSafetyGateScope
-	220, // 325: v1.OperationRunOrderingPolicy.random:type_name -> v1.OperationRunRandomOrdering
-	221, // 326: v1.OperationRunOrderingPolicy.physical_location:type_name -> v1.OperationRunPhysicalLocationOrdering
-	36,  // 327: v1.OperationRunPhysicalLocationOrdering.strategy:type_name -> v1.OperationRunPhysicalLocationOrdering.Strategy
-	223, // 328: v1.OperationRunPhasePolicy.equal:type_name -> v1.EqualOperationRunPhases
-	224, // 329: v1.OperationRunPhasePolicy.percentage:type_name -> v1.PercentageOperationRunPhases
-	226, // 330: v1.OperationRunPhasePolicy.count:type_name -> v1.CountOperationRunPhases
-	228, // 331: v1.OperationRunPhasePolicy.advance_policy:type_name -> v1.OperationRunPhaseAdvancePolicy
-	225, // 332: v1.PercentageOperationRunPhases.phases:type_name -> v1.OperationRunPercentagePhase
-	227, // 333: v1.CountOperationRunPhases.phases:type_name -> v1.OperationRunCountPhase
-	230, // 334: v1.OperationRunConflictPolicy.retry:type_name -> v1.OperationRunConflictRetryPolicy
-	299, // 335: v1.OperationRunConflictRetryPolicy.retry_timeout:type_name -> google.protobuf.Duration
-	299, // 336: v1.OperationRunConflictRetryPolicy.initial_retry_delay:type_name -> google.protobuf.Duration
-	299, // 337: v1.OperationRunConflictRetryPolicy.max_retry_delay:type_name -> google.protobuf.Duration
-	37,  // 338: v1.OperationRunTargetScope.exclude_operation_run_ids:type_name -> v1.UUID
-	52,  // 339: v1.OperationRunTargetScope.default_scope_component_filter:type_name -> v1.ComponentFilter
-	91,  // 340: v1.OperationRunOperation.upgrade_firmware:type_name -> v1.UpgradeFirmwareRequest
-	231, // 341: v1.OperationRunOperation.target_scope:type_name -> v1.OperationRunTargetScope
-	27,  // 342: v1.OperationRunState.status:type_name -> v1.OperationRunStatus
-	28,  // 343: v1.OperationRunState.reason:type_name -> v1.OperationRunStatusReason
-	16,  // 344: v1.OperationKind.type:type_name -> v1.OperationType
-	236, // 345: v1.OperationRun.summary:type_name -> v1.OperationRunSummary
-	199, // 346: v1.OperationRun.configuration:type_name -> v1.OperationRunConfiguration
-	237, // 347: v1.OperationRun.stats:type_name -> v1.OperationRunStats
-	37,  // 348: v1.OperationRunSummary.id:type_name -> v1.UUID
-	234, // 349: v1.OperationRunSummary.operation_kind:type_name -> v1.OperationKind
-	233, // 350: v1.OperationRunSummary.state:type_name -> v1.OperationRunState
-	297, // 351: v1.OperationRunSummary.created_at:type_name -> google.protobuf.Timestamp
-	297, // 352: v1.OperationRunSummary.updated_at:type_name -> google.protobuf.Timestamp
-	297, // 353: v1.OperationRunSummary.started_at:type_name -> google.protobuf.Timestamp
-	297, // 354: v1.OperationRunSummary.finished_at:type_name -> google.protobuf.Timestamp
-	238, // 355: v1.OperationRunStats.current_phase_stats:type_name -> v1.OperationRunPhaseStats
-	238, // 356: v1.OperationRunStats.cumulative_phase_stats:type_name -> v1.OperationRunPhaseStats
-	239, // 357: v1.OperationRunPhaseStats.outcome_counts:type_name -> v1.OperationRunTargetOutcomeCounts
-	37,  // 358: v1.OperationRunTarget.id:type_name -> v1.UUID
-	37,  // 359: v1.OperationRunTarget.operation_run_id:type_name -> v1.UUID
-	37,  // 360: v1.OperationRunTarget.rack_id:type_name -> v1.UUID
-	37,  // 361: v1.OperationRunTarget.task_id:type_name -> v1.UUID
-	29,  // 362: v1.OperationRunTarget.status:type_name -> v1.OperationRunTargetStatus
-	53,  // 363: v1.OperationRunTarget.components_by_type:type_name -> v1.ComponentsByType
-	297, // 364: v1.OperationRunTarget.created_at:type_name -> google.protobuf.Timestamp
-	297, // 365: v1.OperationRunTarget.updated_at:type_name -> google.protobuf.Timestamp
-	242, // 366: v1.NVLDomainTargets.targets:type_name -> v1.NVLDomainTarget
-	37,  // 367: v1.NVLDomainTarget.id:type_name -> v1.UUID
-	1,   // 368: v1.NVLDomainTarget.component_types:type_name -> v1.ComponentType
-	297, // 369: v1.HealthReport.observed_at:type_name -> google.protobuf.Timestamp
-	244, // 370: v1.HealthReport.successes:type_name -> v1.HealthProbeSuccess
-	245, // 371: v1.HealthReport.alerts:type_name -> v1.HealthProbeAlert
-	297, // 372: v1.HealthProbeAlert.in_alert_since:type_name -> google.protobuf.Timestamp
-	248, // 373: v1.GetTrayPowerDetailsResponse.details:type_name -> v1.TrayPowerDetails
-	1,   // 374: v1.TrayPowerDetails.component_type:type_name -> v1.ComponentType
-	37,  // 375: v1.TrayPowerDetails.rack_id:type_name -> v1.UUID
-	249, // 376: v1.TrayPowerDetails.actual:type_name -> v1.PowerActualDetails
-	250, // 377: v1.TrayPowerDetails.desired:type_name -> v1.PowerDesiredDetails
-	251, // 378: v1.TrayPowerDetails.operations:type_name -> v1.PowerOperations
-	300, // 379: v1.PowerActualDetails.value:type_name -> forge.ComponentPowerObservation
-	30,  // 380: v1.PowerActualDetails.error:type_name -> v1.PowerDetailsReadError
-	301, // 381: v1.PowerDesiredDetails.value:type_name -> forge.ComponentPowerPolicy
-	30,  // 382: v1.PowerDesiredDetails.error:type_name -> v1.PowerDetailsReadError
-	252, // 383: v1.PowerOperations.actions:type_name -> v1.PowerActionDetails
-	253, // 384: v1.PowerOperations.tasks:type_name -> v1.PowerTaskDetailsList
-	302, // 385: v1.PowerActionDetails.value:type_name -> forge.ComponentPowerActionDetails
-	30,  // 386: v1.PowerActionDetails.error:type_name -> v1.PowerDetailsReadError
-	254, // 387: v1.PowerTaskDetailsList.entries:type_name -> v1.PowerTaskDetails
-	30,  // 388: v1.PowerTaskDetailsList.error:type_name -> v1.PowerDetailsReadError
-	37,  // 389: v1.PowerTaskDetails.id:type_name -> v1.UUID
-	37,  // 390: v1.PowerTaskDetails.rack_id:type_name -> v1.UUID
-	133, // 391: v1.PowerTaskDetails.operation:type_name -> v1.TaskOperation
-	53,  // 392: v1.PowerTaskDetails.targets:type_name -> v1.ComponentsByType
-	7,   // 393: v1.PowerTaskDetails.status:type_name -> v1.TaskStatus
-	297, // 394: v1.PowerTaskDetails.created_at:type_name -> google.protobuf.Timestamp
-	297, // 395: v1.PowerTaskDetails.updated_at:type_name -> google.protobuf.Timestamp
-	297, // 396: v1.PowerTaskDetails.started_at:type_name -> google.protobuf.Timestamp
-	31,  // 397: v1.PowerTaskDetails.relevance:type_name -> v1.PowerTaskRelevance
-	256, // 398: v1.PowerTaskDetails.waiting_context:type_name -> v1.PowerTaskWaitingContext
-	255, // 399: v1.PowerTaskDetails.external_targets:type_name -> v1.PowerTaskExternalTargets
-	57,  // 400: v1.PowerTaskExternalTargets.targets:type_name -> v1.ExternalRef
-	30,  // 401: v1.PowerTaskExternalTargets.error:type_name -> v1.PowerDetailsReadError
-	257, // 402: v1.PowerTaskWaitingContext.active_conflicts:type_name -> v1.TaskBrief
-	257, // 403: v1.PowerTaskWaitingContext.earlier_waiting:type_name -> v1.TaskBrief
-	30,  // 404: v1.PowerTaskWaitingContext.error:type_name -> v1.PowerDetailsReadError
-	37,  // 405: v1.TaskBrief.id:type_name -> v1.UUID
-	32,  // 406: v1.TaskBrief.kind:type_name -> v1.TaskKind
-	7,   // 407: v1.TaskBrief.status:type_name -> v1.TaskStatus
-	260, // 408: v1.GetRackPowerDetailsResponse.details:type_name -> v1.RackPowerDetails
-	37,  // 409: v1.RackPowerDetails.rack_id:type_name -> v1.UUID
-	261, // 410: v1.RackPowerDetails.actual:type_name -> v1.RackPowerSummary
-	261, // 411: v1.RackPowerDetails.desired:type_name -> v1.RackPowerSummary
-	264, // 412: v1.RackPowerDetails.operations:type_name -> v1.RackPowerOperations
-	263, // 413: v1.RackPowerDetails.trays:type_name -> v1.RackTrayPowerDetails
-	33,  // 414: v1.RackPowerSummary.state:type_name -> v1.RackPowerState
-	262, // 415: v1.RackPowerSummary.coverage:type_name -> v1.RackPowerCoverage
-	37,  // 416: v1.RackTrayPowerDetails.internal_component_id:type_name -> v1.UUID
-	1,   // 417: v1.RackTrayPowerDetails.component_type:type_name -> v1.ComponentType
-	249, // 418: v1.RackTrayPowerDetails.actual:type_name -> v1.PowerActualDetails
-	250, // 419: v1.RackTrayPowerDetails.desired:type_name -> v1.PowerDesiredDetails
-	266, // 420: v1.RackTrayPowerDetails.operations:type_name -> v1.RackTrayPowerOperations
-	265, // 421: v1.RackPowerOperations.actions:type_name -> v1.RackMemberPowerActions
-	253, // 422: v1.RackPowerOperations.tasks:type_name -> v1.PowerTaskDetailsList
-	37,  // 423: v1.RackMemberPowerActions.internal_component_id:type_name -> v1.UUID
-	1,   // 424: v1.RackMemberPowerActions.component_type:type_name -> v1.ComponentType
-	252, // 425: v1.RackMemberPowerActions.details:type_name -> v1.PowerActionDetails
-	252, // 426: v1.RackTrayPowerOperations.actions:type_name -> v1.PowerActionDetails
-	267, // 427: v1.RackTrayPowerOperations.tasks:type_name -> v1.PowerTaskReferenceList
-	268, // 428: v1.PowerTaskReferenceList.entries:type_name -> v1.PowerTaskReference
-	30,  // 429: v1.PowerTaskReferenceList.error:type_name -> v1.PowerDetailsReadError
-	37,  // 430: v1.PowerTaskReference.id:type_name -> v1.UUID
-	31,  // 431: v1.PowerTaskReference.relevance:type_name -> v1.PowerTaskRelevance
-	270, // 432: v1.RackOperationStatusDetails.tray_counts_by_type:type_name -> v1.TrayStatusCountsByType
-	271, // 433: v1.TrayStatusCountsByType.compute:type_name -> v1.TrayStatusCounts
-	271, // 434: v1.TrayStatusCountsByType.nv_switch:type_name -> v1.TrayStatusCounts
-	271, // 435: v1.TrayStatusCountsByType.power_shelf:type_name -> v1.TrayStatusCounts
-	273, // 436: v1.DeviceCredentialOverrides.bmc:type_name -> v1.DeviceLogin
-	273, // 437: v1.DeviceCredentialOverrides.nvos:type_name -> v1.DeviceLogin
-	276, // 438: v1.GetTrayFirmwareDetailsResponse.details:type_name -> v1.TrayFirmwareDetails
-	1,   // 439: v1.TrayFirmwareDetails.component_type:type_name -> v1.ComponentType
-	37,  // 440: v1.TrayFirmwareDetails.rack_id:type_name -> v1.UUID
-	277, // 441: v1.TrayFirmwareDetails.actual:type_name -> v1.FirmwareActualDetails
-	278, // 442: v1.TrayFirmwareDetails.desired:type_name -> v1.FirmwareDesiredDetails
-	279, // 443: v1.TrayFirmwareDetails.operations:type_name -> v1.FirmwareOperations
-	303, // 444: v1.FirmwareActualDetails.value:type_name -> forge.ComponentFirmwareInstalled
-	34,  // 445: v1.FirmwareActualDetails.error:type_name -> v1.FirmwareDetailsReadError
-	304, // 446: v1.FirmwareDesiredDetails.value:type_name -> forge.ComponentFirmwareExpected
-	34,  // 447: v1.FirmwareDesiredDetails.error:type_name -> v1.FirmwareDetailsReadError
-	280, // 448: v1.FirmwareOperations.actions:type_name -> v1.FirmwareActionDetails
-	281, // 449: v1.FirmwareOperations.tasks:type_name -> v1.FirmwareTaskDetailsList
-	305, // 450: v1.FirmwareActionDetails.value:type_name -> forge.ComponentFirmwareActions
-	34,  // 451: v1.FirmwareActionDetails.error:type_name -> v1.FirmwareDetailsReadError
-	282, // 452: v1.FirmwareTaskDetailsList.entries:type_name -> v1.FirmwareTaskDetails
-	34,  // 453: v1.FirmwareTaskDetailsList.error:type_name -> v1.FirmwareDetailsReadError
-	37,  // 454: v1.FirmwareTaskDetails.id:type_name -> v1.UUID
-	37,  // 455: v1.FirmwareTaskDetails.rack_id:type_name -> v1.UUID
-	18,  // 456: v1.FirmwareTaskDetails.operation:type_name -> v1.FirmwareControlOperation
-	53,  // 457: v1.FirmwareTaskDetails.targets:type_name -> v1.ComponentsByType
-	7,   // 458: v1.FirmwareTaskDetails.status:type_name -> v1.TaskStatus
-	297, // 459: v1.FirmwareTaskDetails.created_at:type_name -> google.protobuf.Timestamp
-	297, // 460: v1.FirmwareTaskDetails.updated_at:type_name -> google.protobuf.Timestamp
-	297, // 461: v1.FirmwareTaskDetails.started_at:type_name -> google.protobuf.Timestamp
-	283, // 462: v1.FirmwareTaskDetails.requested_targets:type_name -> v1.FirmwareRequestedTargets
-	287, // 463: v1.FirmwareTaskDetails.waiting_context:type_name -> v1.FirmwareTaskWaitingContext
-	288, // 464: v1.FirmwareTaskDetails.external_targets:type_name -> v1.FirmwareTaskExternalTargets
-	286, // 465: v1.FirmwareRequestedTargets.shared:type_name -> v1.FirmwareTargetMetadata
-	284, // 466: v1.FirmwareRequestedTargets.by_type:type_name -> v1.FirmwareTargetsByType
-	285, // 467: v1.FirmwareTargetsByType.entries:type_name -> v1.FirmwareTargetForType
-	1,   // 468: v1.FirmwareTargetForType.component_type:type_name -> v1.ComponentType
-	286, // 469: v1.FirmwareTargetForType.target:type_name -> v1.FirmwareTargetMetadata
-	35,  // 470: v1.FirmwareTargetMetadata.kind:type_name -> v1.FirmwareTargetKind
-	257, // 471: v1.FirmwareTaskWaitingContext.active_conflicts:type_name -> v1.TaskBrief
-	257, // 472: v1.FirmwareTaskWaitingContext.earlier_waiting:type_name -> v1.TaskBrief
-	34,  // 473: v1.FirmwareTaskWaitingContext.error:type_name -> v1.FirmwareDetailsReadError
-	57,  // 474: v1.FirmwareTaskExternalTargets.targets:type_name -> v1.ExternalRef
-	34,  // 475: v1.FirmwareTaskExternalTargets.error:type_name -> v1.FirmwareDetailsReadError
-	291, // 476: v1.GetRackFirmwareDetailsResponse.details:type_name -> v1.RackFirmwareDetails
-	37,  // 477: v1.RackFirmwareDetails.rack_id:type_name -> v1.UUID
-	292, // 478: v1.RackFirmwareDetails.actual:type_name -> v1.RackFirmwareCoverage
-	292, // 479: v1.RackFirmwareDetails.desired:type_name -> v1.RackFirmwareCoverage
-	293, // 480: v1.RackFirmwareDetails.operations:type_name -> v1.RackFirmwareOperations
-	294, // 481: v1.RackFirmwareDetails.components:type_name -> v1.RackComponentFirmwareDetails
-	281, // 482: v1.RackFirmwareOperations.tasks:type_name -> v1.FirmwareTaskDetailsList
-	37,  // 483: v1.RackComponentFirmwareDetails.internal_component_id:type_name -> v1.UUID
-	1,   // 484: v1.RackComponentFirmwareDetails.component_type:type_name -> v1.ComponentType
-	277, // 485: v1.RackComponentFirmwareDetails.actual:type_name -> v1.FirmwareActualDetails
-	278, // 486: v1.RackComponentFirmwareDetails.desired:type_name -> v1.FirmwareDesiredDetails
-	295, // 487: v1.RackComponentFirmwareDetails.operations:type_name -> v1.RackComponentFirmwareOperations
-	280, // 488: v1.RackComponentFirmwareOperations.actions:type_name -> v1.FirmwareActionDetails
-	296, // 489: v1.RackComponentFirmwareOperations.tasks:type_name -> v1.FirmwareTaskReferenceList
-	37,  // 490: v1.FirmwareTaskReferenceList.ids:type_name -> v1.UUID
-	34,  // 491: v1.FirmwareTaskReferenceList.error:type_name -> v1.FirmwareDetailsReadError
-	131, // 492: v1.Flow.Version:input_type -> v1.VersionRequest
-	178, // 493: v1.Flow.CreateTaskSchedule:input_type -> v1.CreateTaskScheduleRequest
-	179, // 494: v1.Flow.GetTaskSchedule:input_type -> v1.GetTaskScheduleRequest
-	180, // 495: v1.Flow.ListTaskSchedules:input_type -> v1.ListTaskSchedulesRequest
-	182, // 496: v1.Flow.UpdateTaskSchedule:input_type -> v1.UpdateTaskScheduleRequest
-	183, // 497: v1.Flow.PauseTaskSchedule:input_type -> v1.PauseTaskScheduleRequest
-	184, // 498: v1.Flow.ResumeTaskSchedule:input_type -> v1.ResumeTaskScheduleRequest
-	185, // 499: v1.Flow.DeleteTaskSchedule:input_type -> v1.DeleteTaskScheduleRequest
-	186, // 500: v1.Flow.TriggerTaskSchedule:input_type -> v1.TriggerTaskScheduleRequest
-	188, // 501: v1.Flow.AddTaskScheduleScope:input_type -> v1.AddTaskScheduleScopeRequest
-	190, // 502: v1.Flow.RemoveTaskScheduleScope:input_type -> v1.RemoveTaskScheduleScopeRequest
-	191, // 503: v1.Flow.UpdateTaskScheduleScope:input_type -> v1.UpdateTaskScheduleScopeRequest
-	193, // 504: v1.Flow.ListTaskScheduleScopes:input_type -> v1.ListTaskScheduleScopesRequest
-	195, // 505: v1.Flow.CheckScheduleConflicts:input_type -> v1.CheckScheduleConflictsRequest
-	64,  // 506: v1.Flow.CreateExpectedRack:input_type -> v1.CreateExpectedRackRequest
-	66,  // 507: v1.Flow.GetRackInfoByID:input_type -> v1.GetRackInfoByIDRequest
-	67,  // 508: v1.Flow.GetRackInfoBySerial:input_type -> v1.GetRackInfoBySerialRequest
-	74,  // 509: v1.Flow.GetListOfRacks:input_type -> v1.GetListOfRacksRequest
-	69,  // 510: v1.Flow.PatchRack:input_type -> v1.PatchRackRequest
-	104, // 511: v1.Flow.DeleteRack:input_type -> v1.DeleteRackRequest
-	106, // 512: v1.Flow.PurgeRack:input_type -> v1.PurgeRackRequest
-	91,  // 513: v1.Flow.UpgradeFirmware:input_type -> v1.UpgradeFirmwareRequest
-	122, // 514: v1.Flow.BringUpRack:input_type -> v1.BringUpRackRequest
-	123, // 515: v1.Flow.IngestRack:input_type -> v1.IngestRackRequest
-	124, // 516: v1.Flow.DecommissionRack:input_type -> v1.DecommissionRackRequest
-	117, // 517: v1.Flow.PowerOnRack:input_type -> v1.PowerOnRackRequest
-	119, // 518: v1.Flow.PowerOffRack:input_type -> v1.PowerOffRackRequest
-	120, // 519: v1.Flow.PowerResetRack:input_type -> v1.PowerResetRackRequest
-	121, // 520: v1.Flow.ACPowerCycleRack:input_type -> v1.ACPowerCycleRackRequest
-	117, // 521: v1.Flow.PreviewPowerOnRack:input_type -> v1.PowerOnRackRequest
-	119, // 522: v1.Flow.PreviewPowerOffRack:input_type -> v1.PowerOffRackRequest
-	120, // 523: v1.Flow.PreviewPowerResetRack:input_type -> v1.PowerResetRackRequest
-	121, // 524: v1.Flow.PreviewACPowerCycleRack:input_type -> v1.ACPowerCycleRackRequest
-	118, // 525: v1.Flow.FactoryResetSwitches:input_type -> v1.FactoryResetSwitchesRequest
-	71,  // 526: v1.Flow.GetComponentInfoByID:input_type -> v1.GetComponentInfoByIDRequest
-	72,  // 527: v1.Flow.GetComponentInfoBySerial:input_type -> v1.GetComponentInfoBySerialRequest
-	94,  // 528: v1.Flow.GetComponents:input_type -> v1.GetComponentsRequest
-	96,  // 529: v1.Flow.ValidateComponents:input_type -> v1.ValidateComponentsRequest
-	100, // 530: v1.Flow.AddComponent:input_type -> v1.AddComponentRequest
-	110, // 531: v1.Flow.PatchComponent:input_type -> v1.PatchComponentRequest
-	102, // 532: v1.Flow.DeleteComponent:input_type -> v1.DeleteComponentRequest
-	108, // 533: v1.Flow.PurgeComponent:input_type -> v1.PurgeComponentRequest
-	76,  // 534: v1.Flow.CreateNVLDomain:input_type -> v1.CreateNVLDomainRequest
-	78,  // 535: v1.Flow.AttachRacksToNVLDomain:input_type -> v1.AttachRacksToNVLDomainRequest
-	79,  // 536: v1.Flow.DetachRacksFromNVLDomain:input_type -> v1.DetachRacksFromNVLDomainRequest
-	80,  // 537: v1.Flow.GetListOfNVLDomains:input_type -> v1.GetListOfNVLDomainsRequest
-	89,  // 538: v1.Flow.GetRacksForNVLDomain:input_type -> v1.GetRacksForNVLDomainRequest
-	82,  // 539: v1.Flow.GetNVLinkDomain:input_type -> v1.GetNVLinkDomainRequest
-	87,  // 540: v1.Flow.GetListOfNVLinkDomains:input_type -> v1.GetListOfNVLinkDomainsRequest
-	85,  // 541: v1.Flow.DeleteNVLinkDomain:input_type -> v1.DeleteNVLinkDomainRequest
-	125, // 542: v1.Flow.ListTasks:input_type -> v1.ListTasksRequest
-	127, // 543: v1.Flow.GetTasksByIDs:input_type -> v1.GetTasksByIDsRequest
-	129, // 544: v1.Flow.CancelTask:input_type -> v1.CancelTaskRequest
-	137, // 545: v1.Flow.CreateOperationRule:input_type -> v1.CreateOperationRuleRequest
-	139, // 546: v1.Flow.UpdateOperationRule:input_type -> v1.UpdateOperationRuleRequest
-	140, // 547: v1.Flow.DeleteOperationRule:input_type -> v1.DeleteOperationRuleRequest
-	142, // 548: v1.Flow.GetOperationRule:input_type -> v1.GetOperationRuleRequest
-	143, // 549: v1.Flow.ListOperationRules:input_type -> v1.ListOperationRulesRequest
-	141, // 550: v1.Flow.SetRuleAsDefault:input_type -> v1.SetRuleAsDefaultRequest
-	151, // 551: v1.Flow.CreateEventRule:input_type -> v1.CreateEventRuleRequest
-	152, // 552: v1.Flow.GetEventRule:input_type -> v1.GetEventRuleRequest
-	153, // 553: v1.Flow.GetEffectiveEventRule:input_type -> v1.GetEffectiveEventRuleRequest
-	154, // 554: v1.Flow.ListEventRules:input_type -> v1.ListEventRulesRequest
-	158, // 555: v1.Flow.UpdateEventRule:input_type -> v1.UpdateEventRuleRequest
-	159, // 556: v1.Flow.EnableEventRule:input_type -> v1.EnableEventRuleRequest
-	160, // 557: v1.Flow.DisableEventRule:input_type -> v1.DisableEventRuleRequest
-	161, // 558: v1.Flow.DeleteEventRule:input_type -> v1.DeleteEventRuleRequest
-	164, // 559: v1.Flow.CreateEventRuleBinding:input_type -> v1.CreateEventRuleBindingRequest
-	165, // 560: v1.Flow.GetEventRuleBinding:input_type -> v1.GetEventRuleBindingRequest
-	166, // 561: v1.Flow.DeleteEventRuleBinding:input_type -> v1.DeleteEventRuleBindingRequest
-	167, // 562: v1.Flow.AssociateRuleWithRack:input_type -> v1.AssociateRuleWithRackRequest
-	168, // 563: v1.Flow.DisassociateRuleFromRack:input_type -> v1.DisassociateRuleFromRackRequest
-	169, // 564: v1.Flow.GetRackRuleAssociation:input_type -> v1.GetRackRuleAssociationRequest
-	171, // 565: v1.Flow.ListRackRuleAssociations:input_type -> v1.ListRackRuleAssociationsRequest
-	197, // 566: v1.Flow.CreateOperationRun:input_type -> v1.CreateOperationRunRequest
-	200, // 567: v1.Flow.GetOperationRun:input_type -> v1.GetOperationRunRequest
-	202, // 568: v1.Flow.ListOperationRuns:input_type -> v1.ListOperationRunsRequest
-	206, // 569: v1.Flow.ListOperationRunTargets:input_type -> v1.ListOperationRunTargetsRequest
-	208, // 570: v1.Flow.PauseOperationRun:input_type -> v1.PauseOperationRunRequest
-	209, // 571: v1.Flow.ResumeOperationRun:input_type -> v1.ResumeOperationRunRequest
-	210, // 572: v1.Flow.AdvanceOperationRunPhase:input_type -> v1.AdvanceOperationRunPhaseRequest
-	211, // 573: v1.Flow.CancelOperationRun:input_type -> v1.CancelOperationRunRequest
-	246, // 574: v1.Flow.GetTrayPowerDetails:input_type -> v1.GetTrayPowerDetailsRequest
-	274, // 575: v1.Flow.GetTrayFirmwareDetails:input_type -> v1.GetTrayFirmwareDetailsRequest
-	258, // 576: v1.Flow.GetRackPowerDetails:input_type -> v1.GetRackPowerDetailsRequest
-	289, // 577: v1.Flow.GetRackFirmwareDetails:input_type -> v1.GetRackFirmwareDetailsRequest
-	132, // 578: v1.Flow.Version:output_type -> v1.BuildInfo
-	176, // 579: v1.Flow.CreateTaskSchedule:output_type -> v1.TaskSchedule
-	176, // 580: v1.Flow.GetTaskSchedule:output_type -> v1.TaskSchedule
-	181, // 581: v1.Flow.ListTaskSchedules:output_type -> v1.ListTaskSchedulesResponse
-	176, // 582: v1.Flow.UpdateTaskSchedule:output_type -> v1.TaskSchedule
-	176, // 583: v1.Flow.PauseTaskSchedule:output_type -> v1.TaskSchedule
-	176, // 584: v1.Flow.ResumeTaskSchedule:output_type -> v1.TaskSchedule
-	306, // 585: v1.Flow.DeleteTaskSchedule:output_type -> google.protobuf.Empty
-	112, // 586: v1.Flow.TriggerTaskSchedule:output_type -> v1.SubmitTaskResponse
-	189, // 587: v1.Flow.AddTaskScheduleScope:output_type -> v1.AddTaskScheduleScopeResponse
-	306, // 588: v1.Flow.RemoveTaskScheduleScope:output_type -> google.protobuf.Empty
-	192, // 589: v1.Flow.UpdateTaskScheduleScope:output_type -> v1.UpdateTaskScheduleScopeResponse
-	194, // 590: v1.Flow.ListTaskScheduleScopes:output_type -> v1.ListTaskScheduleScopesResponse
-	196, // 591: v1.Flow.CheckScheduleConflicts:output_type -> v1.CheckScheduleConflictsResponse
-	65,  // 592: v1.Flow.CreateExpectedRack:output_type -> v1.CreateExpectedRackResponse
-	68,  // 593: v1.Flow.GetRackInfoByID:output_type -> v1.GetRackInfoResponse
-	68,  // 594: v1.Flow.GetRackInfoBySerial:output_type -> v1.GetRackInfoResponse
-	75,  // 595: v1.Flow.GetListOfRacks:output_type -> v1.GetListOfRacksResponse
-	70,  // 596: v1.Flow.PatchRack:output_type -> v1.PatchRackResponse
-	105, // 597: v1.Flow.DeleteRack:output_type -> v1.DeleteRackResponse
-	107, // 598: v1.Flow.PurgeRack:output_type -> v1.PurgeRackResponse
-	112, // 599: v1.Flow.UpgradeFirmware:output_type -> v1.SubmitTaskResponse
-	112, // 600: v1.Flow.BringUpRack:output_type -> v1.SubmitTaskResponse
-	112, // 601: v1.Flow.IngestRack:output_type -> v1.SubmitTaskResponse
-	112, // 602: v1.Flow.DecommissionRack:output_type -> v1.SubmitTaskResponse
-	112, // 603: v1.Flow.PowerOnRack:output_type -> v1.SubmitTaskResponse
-	112, // 604: v1.Flow.PowerOffRack:output_type -> v1.SubmitTaskResponse
-	112, // 605: v1.Flow.PowerResetRack:output_type -> v1.SubmitTaskResponse
-	112, // 606: v1.Flow.ACPowerCycleRack:output_type -> v1.SubmitTaskResponse
-	113, // 607: v1.Flow.PreviewPowerOnRack:output_type -> v1.PreviewTaskResponse
-	113, // 608: v1.Flow.PreviewPowerOffRack:output_type -> v1.PreviewTaskResponse
-	113, // 609: v1.Flow.PreviewPowerResetRack:output_type -> v1.PreviewTaskResponse
-	113, // 610: v1.Flow.PreviewACPowerCycleRack:output_type -> v1.PreviewTaskResponse
-	112, // 611: v1.Flow.FactoryResetSwitches:output_type -> v1.SubmitTaskResponse
-	73,  // 612: v1.Flow.GetComponentInfoByID:output_type -> v1.GetComponentInfoResponse
-	73,  // 613: v1.Flow.GetComponentInfoBySerial:output_type -> v1.GetComponentInfoResponse
-	95,  // 614: v1.Flow.GetComponents:output_type -> v1.GetComponentsResponse
-	97,  // 615: v1.Flow.ValidateComponents:output_type -> v1.ValidateComponentsResponse
-	101, // 616: v1.Flow.AddComponent:output_type -> v1.AddComponentResponse
-	111, // 617: v1.Flow.PatchComponent:output_type -> v1.PatchComponentResponse
-	103, // 618: v1.Flow.DeleteComponent:output_type -> v1.DeleteComponentResponse
-	109, // 619: v1.Flow.PurgeComponent:output_type -> v1.PurgeComponentResponse
-	77,  // 620: v1.Flow.CreateNVLDomain:output_type -> v1.CreateNVLDomainResponse
-	306, // 621: v1.Flow.AttachRacksToNVLDomain:output_type -> google.protobuf.Empty
-	306, // 622: v1.Flow.DetachRacksFromNVLDomain:output_type -> google.protobuf.Empty
-	81,  // 623: v1.Flow.GetListOfNVLDomains:output_type -> v1.GetListOfNVLDomainsResponse
-	90,  // 624: v1.Flow.GetRacksForNVLDomain:output_type -> v1.GetRacksForNVLDomainResponse
-	86,  // 625: v1.Flow.GetNVLinkDomain:output_type -> v1.GetNVLinkDomainResponse
-	88,  // 626: v1.Flow.GetListOfNVLinkDomains:output_type -> v1.GetListOfNVLinkDomainsResponse
-	306, // 627: v1.Flow.DeleteNVLinkDomain:output_type -> google.protobuf.Empty
-	126, // 628: v1.Flow.ListTasks:output_type -> v1.ListTasksResponse
-	128, // 629: v1.Flow.GetTasksByIDs:output_type -> v1.GetTasksByIDsResponse
-	130, // 630: v1.Flow.CancelTask:output_type -> v1.CancelTaskResponse
-	138, // 631: v1.Flow.CreateOperationRule:output_type -> v1.CreateOperationRuleResponse
-	306, // 632: v1.Flow.UpdateOperationRule:output_type -> google.protobuf.Empty
-	306, // 633: v1.Flow.DeleteOperationRule:output_type -> google.protobuf.Empty
-	136, // 634: v1.Flow.GetOperationRule:output_type -> v1.OperationRule
-	144, // 635: v1.Flow.ListOperationRules:output_type -> v1.ListOperationRulesResponse
-	306, // 636: v1.Flow.SetRuleAsDefault:output_type -> google.protobuf.Empty
-	150, // 637: v1.Flow.CreateEventRule:output_type -> v1.EventRule
-	150, // 638: v1.Flow.GetEventRule:output_type -> v1.EventRule
-	150, // 639: v1.Flow.GetEffectiveEventRule:output_type -> v1.EventRule
-	155, // 640: v1.Flow.ListEventRules:output_type -> v1.ListEventRulesResponse
-	150, // 641: v1.Flow.UpdateEventRule:output_type -> v1.EventRule
-	150, // 642: v1.Flow.EnableEventRule:output_type -> v1.EventRule
-	150, // 643: v1.Flow.DisableEventRule:output_type -> v1.EventRule
-	306, // 644: v1.Flow.DeleteEventRule:output_type -> google.protobuf.Empty
-	163, // 645: v1.Flow.CreateEventRuleBinding:output_type -> v1.EventRuleBinding
-	163, // 646: v1.Flow.GetEventRuleBinding:output_type -> v1.EventRuleBinding
-	306, // 647: v1.Flow.DeleteEventRuleBinding:output_type -> google.protobuf.Empty
-	306, // 648: v1.Flow.AssociateRuleWithRack:output_type -> google.protobuf.Empty
-	306, // 649: v1.Flow.DisassociateRuleFromRack:output_type -> google.protobuf.Empty
-	170, // 650: v1.Flow.GetRackRuleAssociation:output_type -> v1.GetRackRuleAssociationResponse
-	173, // 651: v1.Flow.ListRackRuleAssociations:output_type -> v1.ListRackRuleAssociationsResponse
-	198, // 652: v1.Flow.CreateOperationRun:output_type -> v1.CreateOperationRunResponse
-	201, // 653: v1.Flow.GetOperationRun:output_type -> v1.GetOperationRunResponse
-	203, // 654: v1.Flow.ListOperationRuns:output_type -> v1.ListOperationRunsResponse
-	207, // 655: v1.Flow.ListOperationRunTargets:output_type -> v1.ListOperationRunTargetsResponse
-	235, // 656: v1.Flow.PauseOperationRun:output_type -> v1.OperationRun
-	235, // 657: v1.Flow.ResumeOperationRun:output_type -> v1.OperationRun
-	235, // 658: v1.Flow.AdvanceOperationRunPhase:output_type -> v1.OperationRun
-	235, // 659: v1.Flow.CancelOperationRun:output_type -> v1.OperationRun
-	247, // 660: v1.Flow.GetTrayPowerDetails:output_type -> v1.GetTrayPowerDetailsResponse
-	275, // 661: v1.Flow.GetTrayFirmwareDetails:output_type -> v1.GetTrayFirmwareDetailsResponse
-	259, // 662: v1.Flow.GetRackPowerDetails:output_type -> v1.GetRackPowerDetailsResponse
-	290, // 663: v1.Flow.GetRackFirmwareDetails:output_type -> v1.GetRackFirmwareDetailsResponse
-	578, // [578:664] is the sub-list for method output_type
-	492, // [492:578] is the sub-list for method input_type
-	492, // [492:492] is the sub-list for extension type_name
-	492, // [492:492] is the sub-list for extension extendee
-	0,   // [0:492] is the sub-list for field type_name
+	44,  // 11: v1.Component.task_stats:type_name -> v1.TaskStats
+	11,  // 12: v1.Component.leak_handling_status:type_name -> v1.LeakHandlingStatus
+	233, // 13: v1.Component.health:type_name -> v1.HealthReport
+	38,  // 14: v1.Rack.info:type_name -> v1.DeviceInfo
+	39,  // 15: v1.Rack.location:type_name -> v1.Location
+	45,  // 16: v1.Rack.components:type_name -> v1.Component
+	44,  // 17: v1.Rack.task_stats:type_name -> v1.TaskStats
+	9,   // 18: v1.Rack.operation_status:type_name -> v1.Phase
+	233, // 19: v1.Rack.health:type_name -> v1.HealthReport
+	259, // 20: v1.Rack.operation_status_details:type_name -> v1.RackOperationStatusDetails
+	48,  // 21: v1.OperationTargetSpec.racks:type_name -> v1.RackTargets
+	49,  // 22: v1.OperationTargetSpec.components:type_name -> v1.ComponentTargets
+	231, // 23: v1.OperationTargetSpec.nvl_domains:type_name -> v1.NVLDomainTargets
+	54,  // 24: v1.RackTargets.targets:type_name -> v1.RackTarget
+	55,  // 25: v1.ComponentTargets.targets:type_name -> v1.ComponentTarget
+	1,   // 26: v1.ComponentTypes.types:type_name -> v1.ComponentType
+	50,  // 27: v1.ComponentFilter.types:type_name -> v1.ComponentTypes
+	49,  // 28: v1.ComponentFilter.components:type_name -> v1.ComponentTargets
+	53,  // 29: v1.ComponentsByType.groups:type_name -> v1.ComponentsForType
+	1,   // 30: v1.ComponentsForType.type:type_name -> v1.ComponentType
+	37,  // 31: v1.ComponentsForType.component_ids:type_name -> v1.UUID
+	37,  // 32: v1.RackTarget.id:type_name -> v1.UUID
+	1,   // 33: v1.RackTarget.component_types:type_name -> v1.ComponentType
+	37,  // 34: v1.ComponentTarget.id:type_name -> v1.UUID
+	56,  // 35: v1.ComponentTarget.external:type_name -> v1.ExternalRef
+	1,   // 36: v1.ExternalRef.type:type_name -> v1.ComponentType
+	2,   // 37: v1.Filter.rack_field:type_name -> v1.RackFilterField
+	3,   // 38: v1.Filter.component_field:type_name -> v1.ComponentFilterField
+	58,  // 39: v1.Filter.query_info:type_name -> v1.StringQueryInfo
+	5,   // 40: v1.OrderBy.rack_field:type_name -> v1.RackOrderByField
+	4,   // 41: v1.OrderBy.component_field:type_name -> v1.ComponentOrderByField
+	37,  // 42: v1.Task.id:type_name -> v1.UUID
+	37,  // 43: v1.Task.rack_id:type_name -> v1.UUID
+	37,  // 44: v1.Task.component_uuids:type_name -> v1.UUID
+	8,   // 45: v1.Task.executor_type:type_name -> v1.TaskExecutorType
+	7,   // 46: v1.Task.status:type_name -> v1.TaskStatus
+	287, // 47: v1.Task.queue_expires_at:type_name -> google.protobuf.Timestamp
+	287, // 48: v1.Task.created_at:type_name -> google.protobuf.Timestamp
+	287, // 49: v1.Task.finished_at:type_name -> google.protobuf.Timestamp
+	37,  // 50: v1.Task.applied_rule_id:type_name -> v1.UUID
+	287, // 51: v1.Task.updated_at:type_name -> google.protobuf.Timestamp
+	287, // 52: v1.Task.started_at:type_name -> google.protobuf.Timestamp
+	46,  // 53: v1.CreateExpectedRackRequest.rack:type_name -> v1.Rack
+	37,  // 54: v1.CreateExpectedRackResponse.id:type_name -> v1.UUID
+	37,  // 55: v1.GetRackInfoByIDRequest.id:type_name -> v1.UUID
+	40,  // 56: v1.GetRackInfoBySerialRequest.serial_info:type_name -> v1.DeviceSerialInfo
+	46,  // 57: v1.GetRackInfoResponse.rack:type_name -> v1.Rack
+	46,  // 58: v1.PatchRackRequest.rack:type_name -> v1.Rack
+	37,  // 59: v1.GetComponentInfoByIDRequest.id:type_name -> v1.UUID
+	40,  // 60: v1.GetComponentInfoBySerialRequest.serial_info:type_name -> v1.DeviceSerialInfo
+	45,  // 61: v1.GetComponentInfoResponse.component:type_name -> v1.Component
+	46,  // 62: v1.GetComponentInfoResponse.rack:type_name -> v1.Rack
+	59,  // 63: v1.GetListOfRacksRequest.filters:type_name -> v1.Filter
+	57,  // 64: v1.GetListOfRacksRequest.pagination:type_name -> v1.Pagination
+	60,  // 65: v1.GetListOfRacksRequest.order_by:type_name -> v1.OrderBy
+	46,  // 66: v1.GetListOfRacksResponse.racks:type_name -> v1.Rack
+	9,   // 67: v1.NVLinkDomain.operation_status:type_name -> v1.Phase
+	45,  // 68: v1.NVLinkDomain.components:type_name -> v1.Component
+	76,  // 69: v1.NVLinkDomain.members:type_name -> v1.NVLinkDomainMember
+	287, // 70: v1.NVLinkDomain.deletion_requested_at:type_name -> google.protobuf.Timestamp
+	75,  // 71: v1.GetNVLinkDomainResponse.domain:type_name -> v1.NVLinkDomain
+	58,  // 72: v1.GetListOfNVLinkDomainsRequest.info:type_name -> v1.StringQueryInfo
+	57,  // 73: v1.GetListOfNVLinkDomainsRequest.pagination:type_name -> v1.Pagination
+	75,  // 74: v1.GetListOfNVLinkDomainsResponse.domains:type_name -> v1.NVLinkDomain
+	47,  // 75: v1.UpgradeFirmwareRequest.target_spec:type_name -> v1.OperationTargetSpec
+	287, // 76: v1.UpgradeFirmwareRequest.start_time:type_name -> google.protobuf.Timestamp
+	287, // 77: v1.UpgradeFirmwareRequest.end_time:type_name -> google.protobuf.Timestamp
+	106, // 78: v1.UpgradeFirmwareRequest.queue_options:type_name -> v1.QueueOptions
+	37,  // 79: v1.UpgradeFirmwareRequest.rule_id:type_name -> v1.UUID
+	82,  // 80: v1.UpgradeFirmwareRequest.authentication_data:type_name -> v1.FirmwareAuthenticationData
+	262, // 81: v1.UpgradeFirmwareRequest.device_credential_overrides:type_name -> v1.DeviceCredentialOverrides
+	14,  // 82: v1.UpgradeFirmwareRequest.execution_mode:type_name -> v1.ExecutionMode
+	83,  // 83: v1.FirmwareAuthenticationData.per_component:type_name -> v1.PerComponentFirmwareAuthenticationData
+	47,  // 84: v1.GetComponentsRequest.target_spec:type_name -> v1.OperationTargetSpec
+	59,  // 85: v1.GetComponentsRequest.filters:type_name -> v1.Filter
+	57,  // 86: v1.GetComponentsRequest.pagination:type_name -> v1.Pagination
+	60,  // 87: v1.GetComponentsRequest.order_by:type_name -> v1.OrderBy
+	45,  // 88: v1.GetComponentsResponse.components:type_name -> v1.Component
+	47,  // 89: v1.ValidateComponentsRequest.target_spec:type_name -> v1.OperationTargetSpec
+	59,  // 90: v1.ValidateComponentsRequest.filters:type_name -> v1.Filter
+	57,  // 91: v1.ValidateComponentsRequest.pagination:type_name -> v1.Pagination
+	60,  // 92: v1.ValidateComponentsRequest.order_by:type_name -> v1.OrderBy
+	88,  // 93: v1.ValidateComponentsResponse.diffs:type_name -> v1.ComponentDiff
+	12,  // 94: v1.ComponentDiff.type:type_name -> v1.DiffType
+	45,  // 95: v1.ComponentDiff.expected:type_name -> v1.Component
+	45,  // 96: v1.ComponentDiff.actual:type_name -> v1.Component
+	89,  // 97: v1.ComponentDiff.field_diffs:type_name -> v1.FieldDiff
+	37,  // 98: v1.ComponentDiff.id:type_name -> v1.UUID
+	45,  // 99: v1.AddComponentRequest.component:type_name -> v1.Component
+	45,  // 100: v1.AddComponentResponse.component:type_name -> v1.Component
+	37,  // 101: v1.DeleteComponentRequest.id:type_name -> v1.UUID
+	37,  // 102: v1.DeleteRackRequest.id:type_name -> v1.UUID
+	37,  // 103: v1.PurgeRackRequest.id:type_name -> v1.UUID
+	37,  // 104: v1.PurgeComponentRequest.id:type_name -> v1.UUID
+	37,  // 105: v1.PatchComponentRequest.id:type_name -> v1.UUID
+	42,  // 106: v1.PatchComponentRequest.position:type_name -> v1.RackPosition
+	37,  // 107: v1.PatchComponentRequest.rack_id:type_name -> v1.UUID
+	41,  // 108: v1.PatchComponentRequest.bmcs:type_name -> v1.BMCInfo
+	288, // 109: v1.PatchComponentRequest.update_mask:type_name -> google.protobuf.FieldMask
+	45,  // 110: v1.PatchComponentResponse.component:type_name -> v1.Component
+	37,  // 111: v1.SubmitTaskResponse.task_ids:type_name -> v1.UUID
+	105, // 112: v1.PreviewTaskResponse.would_be_tasks:type_name -> v1.WouldBeTask
+	1,   // 113: v1.WouldBeTaskComponent.type:type_name -> v1.ComponentType
+	37,  // 114: v1.WouldBeTaskComponent.id:type_name -> v1.UUID
+	37,  // 115: v1.WouldBeTask.rack_id:type_name -> v1.UUID
+	104, // 116: v1.WouldBeTask.components:type_name -> v1.WouldBeTaskComponent
+	104, // 117: v1.WouldBeTask.skipped_components:type_name -> v1.WouldBeTaskComponent
+	37,  // 118: v1.WouldBeTask.rule_id:type_name -> v1.UUID
+	13,  // 119: v1.WouldBeTask.admission:type_name -> v1.TaskAdmission
+	15,  // 120: v1.QueueOptions.conflict_strategy:type_name -> v1.ConflictStrategy
+	47,  // 121: v1.PowerOnRackRequest.target_spec:type_name -> v1.OperationTargetSpec
+	106, // 122: v1.PowerOnRackRequest.queue_options:type_name -> v1.QueueOptions
+	37,  // 123: v1.PowerOnRackRequest.rule_id:type_name -> v1.UUID
+	14,  // 124: v1.PowerOnRackRequest.execution_mode:type_name -> v1.ExecutionMode
+	262, // 125: v1.PowerOnRackRequest.device_credential_overrides:type_name -> v1.DeviceCredentialOverrides
+	47,  // 126: v1.FactoryResetSwitchesRequest.target_spec:type_name -> v1.OperationTargetSpec
+	47,  // 127: v1.PowerOffRackRequest.target_spec:type_name -> v1.OperationTargetSpec
+	106, // 128: v1.PowerOffRackRequest.queue_options:type_name -> v1.QueueOptions
+	37,  // 129: v1.PowerOffRackRequest.rule_id:type_name -> v1.UUID
+	14,  // 130: v1.PowerOffRackRequest.execution_mode:type_name -> v1.ExecutionMode
+	262, // 131: v1.PowerOffRackRequest.device_credential_overrides:type_name -> v1.DeviceCredentialOverrides
+	47,  // 132: v1.PowerResetRackRequest.target_spec:type_name -> v1.OperationTargetSpec
+	106, // 133: v1.PowerResetRackRequest.queue_options:type_name -> v1.QueueOptions
+	37,  // 134: v1.PowerResetRackRequest.rule_id:type_name -> v1.UUID
+	14,  // 135: v1.PowerResetRackRequest.execution_mode:type_name -> v1.ExecutionMode
+	262, // 136: v1.PowerResetRackRequest.device_credential_overrides:type_name -> v1.DeviceCredentialOverrides
+	47,  // 137: v1.ACPowerCycleRackRequest.target_spec:type_name -> v1.OperationTargetSpec
+	106, // 138: v1.ACPowerCycleRackRequest.queue_options:type_name -> v1.QueueOptions
+	37,  // 139: v1.ACPowerCycleRackRequest.rule_id:type_name -> v1.UUID
+	14,  // 140: v1.ACPowerCycleRackRequest.execution_mode:type_name -> v1.ExecutionMode
+	262, // 141: v1.ACPowerCycleRackRequest.device_credential_overrides:type_name -> v1.DeviceCredentialOverrides
+	47,  // 142: v1.BringUpRackRequest.target_spec:type_name -> v1.OperationTargetSpec
+	37,  // 143: v1.BringUpRackRequest.rule_id:type_name -> v1.UUID
+	14,  // 144: v1.BringUpRackRequest.execution_mode:type_name -> v1.ExecutionMode
+	47,  // 145: v1.IngestRackRequest.target_spec:type_name -> v1.OperationTargetSpec
+	59,  // 146: v1.IngestRackRequest.filters:type_name -> v1.Filter
+	37,  // 147: v1.IngestRackRequest.rule_id:type_name -> v1.UUID
+	14,  // 148: v1.IngestRackRequest.execution_mode:type_name -> v1.ExecutionMode
+	47,  // 149: v1.DecommissionRackRequest.target_spec:type_name -> v1.OperationTargetSpec
+	106, // 150: v1.DecommissionRackRequest.queue_options:type_name -> v1.QueueOptions
+	37,  // 151: v1.DecommissionRackRequest.rule_id:type_name -> v1.UUID
+	14,  // 152: v1.DecommissionRackRequest.execution_mode:type_name -> v1.ExecutionMode
+	37,  // 153: v1.ListTasksRequest.rack_id:type_name -> v1.UUID
+	57,  // 154: v1.ListTasksRequest.pagination:type_name -> v1.Pagination
+	37,  // 155: v1.ListTasksRequest.component_id:type_name -> v1.UUID
+	61,  // 156: v1.ListTasksResponse.tasks:type_name -> v1.Task
+	37,  // 157: v1.GetTasksByIDsRequest.task_ids:type_name -> v1.UUID
+	61,  // 158: v1.GetTasksByIDsResponse.tasks:type_name -> v1.Task
+	37,  // 159: v1.CancelTaskRequest.task_id:type_name -> v1.UUID
+	61,  // 160: v1.CancelTaskResponse.task:type_name -> v1.Task
+	124, // 161: v1.TaskOperation.power_control:type_name -> v1.PowerControlTaskOperation
+	125, // 162: v1.TaskOperation.firmware_control:type_name -> v1.FirmwareControlTaskOperation
+	17,  // 163: v1.PowerControlTaskOperation.operation:type_name -> v1.PowerControlOperation
+	18,  // 164: v1.FirmwareControlTaskOperation.operation:type_name -> v1.FirmwareControlOperation
+	287, // 165: v1.FirmwareControlTaskOperation.start_time:type_name -> google.protobuf.Timestamp
+	287, // 166: v1.FirmwareControlTaskOperation.end_time:type_name -> google.protobuf.Timestamp
+	37,  // 167: v1.OperationRule.id:type_name -> v1.UUID
+	16,  // 168: v1.OperationRule.operation_type:type_name -> v1.OperationType
+	287, // 169: v1.OperationRule.created_at:type_name -> google.protobuf.Timestamp
+	287, // 170: v1.OperationRule.updated_at:type_name -> google.protobuf.Timestamp
+	16,  // 171: v1.CreateOperationRuleRequest.operation_type:type_name -> v1.OperationType
+	37,  // 172: v1.CreateOperationRuleResponse.id:type_name -> v1.UUID
+	37,  // 173: v1.UpdateOperationRuleRequest.rule_id:type_name -> v1.UUID
+	37,  // 174: v1.DeleteOperationRuleRequest.rule_id:type_name -> v1.UUID
+	37,  // 175: v1.SetRuleAsDefaultRequest.rule_id:type_name -> v1.UUID
+	37,  // 176: v1.GetOperationRuleRequest.rule_id:type_name -> v1.UUID
+	16,  // 177: v1.ListOperationRulesRequest.operation_type:type_name -> v1.OperationType
+	126, // 178: v1.ListOperationRulesResponse.rules:type_name -> v1.OperationRule
+	19,  // 179: v1.EventRuleActionCondition.severities:type_name -> v1.EventRuleSeverity
+	1,   // 180: v1.EventRuleActionCondition.component_types:type_name -> v1.ComponentType
+	20,  // 181: v1.EventRuleSubmitTaskAction.target_strategy:type_name -> v1.EventRuleTargetStrategy
+	21,  // 182: v1.EventRuleSubmitTaskAction.conflict_strategy:type_name -> v1.EventRuleConflictStrategy
+	123, // 183: v1.EventRuleSubmitTaskAction.operation:type_name -> v1.TaskOperation
+	19,  // 184: v1.EventRuleSendAlertAction.severity:type_name -> v1.EventRuleSeverity
+	135, // 185: v1.EventRuleAction.condition:type_name -> v1.EventRuleActionCondition
+	136, // 186: v1.EventRuleAction.submit_task:type_name -> v1.EventRuleSubmitTaskAction
+	137, // 187: v1.EventRuleAction.send_alert:type_name -> v1.EventRuleSendAlertAction
+	138, // 188: v1.EventRuleAction.noop:type_name -> v1.EventRuleNoopAction
+	37,  // 189: v1.EventRule.id:type_name -> v1.UUID
+	139, // 190: v1.EventRule.actions:type_name -> v1.EventRuleAction
+	287, // 191: v1.EventRule.created_at:type_name -> google.protobuf.Timestamp
+	287, // 192: v1.EventRule.updated_at:type_name -> google.protobuf.Timestamp
+	139, // 193: v1.CreateEventRuleRequest.actions:type_name -> v1.EventRuleAction
+	37,  // 194: v1.GetEventRuleRequest.rule_id:type_name -> v1.UUID
+	37,  // 195: v1.GetEffectiveEventRuleRequest.rack_id:type_name -> v1.UUID
+	37,  // 196: v1.GetEffectiveEventRuleRequest.component_id:type_name -> v1.UUID
+	57,  // 197: v1.ListEventRulesRequest.pagination:type_name -> v1.Pagination
+	140, // 198: v1.ListEventRulesResponse.rules:type_name -> v1.EventRule
+	139, // 199: v1.EventRuleActionsUpdate.actions:type_name -> v1.EventRuleAction
+	37,  // 200: v1.UpdateEventRuleRequest.rule_id:type_name -> v1.UUID
+	146, // 201: v1.UpdateEventRuleRequest.metadata:type_name -> v1.EventRuleMetadataUpdate
+	147, // 202: v1.UpdateEventRuleRequest.actions:type_name -> v1.EventRuleActionsUpdate
+	37,  // 203: v1.EnableEventRuleRequest.rule_id:type_name -> v1.UUID
+	37,  // 204: v1.DisableEventRuleRequest.rule_id:type_name -> v1.UUID
+	37,  // 205: v1.DeleteEventRuleRequest.rule_id:type_name -> v1.UUID
+	22,  // 206: v1.EventRuleScope.type:type_name -> v1.EventRuleScopeType
+	37,  // 207: v1.EventRuleScope.id:type_name -> v1.UUID
+	37,  // 208: v1.EventRuleBinding.id:type_name -> v1.UUID
+	37,  // 209: v1.EventRuleBinding.rule_id:type_name -> v1.UUID
+	152, // 210: v1.EventRuleBinding.scope:type_name -> v1.EventRuleScope
+	37,  // 211: v1.CreateEventRuleBindingRequest.rule_id:type_name -> v1.UUID
+	152, // 212: v1.CreateEventRuleBindingRequest.scope:type_name -> v1.EventRuleScope
+	152, // 213: v1.GetEventRuleBindingRequest.scope:type_name -> v1.EventRuleScope
+	152, // 214: v1.DeleteEventRuleBindingRequest.scope:type_name -> v1.EventRuleScope
+	37,  // 215: v1.AssociateRuleWithRackRequest.rack_id:type_name -> v1.UUID
+	37,  // 216: v1.AssociateRuleWithRackRequest.rule_id:type_name -> v1.UUID
+	37,  // 217: v1.DisassociateRuleFromRackRequest.rack_id:type_name -> v1.UUID
+	16,  // 218: v1.DisassociateRuleFromRackRequest.operation_type:type_name -> v1.OperationType
+	37,  // 219: v1.GetRackRuleAssociationRequest.rack_id:type_name -> v1.UUID
+	16,  // 220: v1.GetRackRuleAssociationRequest.operation_type:type_name -> v1.OperationType
+	37,  // 221: v1.GetRackRuleAssociationResponse.rule_id:type_name -> v1.UUID
+	37,  // 222: v1.ListRackRuleAssociationsRequest.rack_id:type_name -> v1.UUID
+	37,  // 223: v1.RackRuleAssociation.rack_id:type_name -> v1.UUID
+	16,  // 224: v1.RackRuleAssociation.operation_type:type_name -> v1.OperationType
+	37,  // 225: v1.RackRuleAssociation.rule_id:type_name -> v1.UUID
+	287, // 226: v1.RackRuleAssociation.created_at:type_name -> google.protobuf.Timestamp
+	287, // 227: v1.RackRuleAssociation.updated_at:type_name -> google.protobuf.Timestamp
+	162, // 228: v1.ListRackRuleAssociationsResponse.associations:type_name -> v1.RackRuleAssociation
+	23,  // 229: v1.ScheduleSpec.type:type_name -> v1.ScheduleSpecType
+	164, // 230: v1.ScheduleConfig.spec:type_name -> v1.ScheduleSpec
+	24,  // 231: v1.ScheduleConfig.overlap_policy:type_name -> v1.OverlapPolicy
+	37,  // 232: v1.TaskSchedule.id:type_name -> v1.UUID
+	164, // 233: v1.TaskSchedule.spec:type_name -> v1.ScheduleSpec
+	24,  // 234: v1.TaskSchedule.overlap_policy:type_name -> v1.OverlapPolicy
+	287, // 235: v1.TaskSchedule.next_run_at:type_name -> google.protobuf.Timestamp
+	287, // 236: v1.TaskSchedule.last_run_at:type_name -> google.protobuf.Timestamp
+	287, // 237: v1.TaskSchedule.created_at:type_name -> google.protobuf.Timestamp
+	287, // 238: v1.TaskSchedule.updated_at:type_name -> google.protobuf.Timestamp
+	107, // 239: v1.ScheduledOperation.power_on:type_name -> v1.PowerOnRackRequest
+	109, // 240: v1.ScheduledOperation.power_off:type_name -> v1.PowerOffRackRequest
+	110, // 241: v1.ScheduledOperation.power_reset:type_name -> v1.PowerResetRackRequest
+	112, // 242: v1.ScheduledOperation.bring_up:type_name -> v1.BringUpRackRequest
+	81,  // 243: v1.ScheduledOperation.upgrade_firmware:type_name -> v1.UpgradeFirmwareRequest
+	113, // 244: v1.ScheduledOperation.ingest:type_name -> v1.IngestRackRequest
+	165, // 245: v1.CreateTaskScheduleRequest.schedule:type_name -> v1.ScheduleConfig
+	167, // 246: v1.CreateTaskScheduleRequest.operation:type_name -> v1.ScheduledOperation
+	37,  // 247: v1.GetTaskScheduleRequest.id:type_name -> v1.UUID
+	37,  // 248: v1.ListTaskSchedulesRequest.rack_id:type_name -> v1.UUID
+	57,  // 249: v1.ListTaskSchedulesRequest.pagination:type_name -> v1.Pagination
+	166, // 250: v1.ListTaskSchedulesResponse.task_schedules:type_name -> v1.TaskSchedule
+	37,  // 251: v1.UpdateTaskScheduleRequest.id:type_name -> v1.UUID
+	165, // 252: v1.UpdateTaskScheduleRequest.schedule:type_name -> v1.ScheduleConfig
+	288, // 253: v1.UpdateTaskScheduleRequest.update_mask:type_name -> google.protobuf.FieldMask
+	37,  // 254: v1.PauseTaskScheduleRequest.id:type_name -> v1.UUID
+	37,  // 255: v1.ResumeTaskScheduleRequest.id:type_name -> v1.UUID
+	37,  // 256: v1.DeleteTaskScheduleRequest.id:type_name -> v1.UUID
+	37,  // 257: v1.TriggerTaskScheduleRequest.id:type_name -> v1.UUID
+	37,  // 258: v1.TaskScheduleScope.id:type_name -> v1.UUID
+	37,  // 259: v1.TaskScheduleScope.schedule_id:type_name -> v1.UUID
+	37,  // 260: v1.TaskScheduleScope.rack_id:type_name -> v1.UUID
+	50,  // 261: v1.TaskScheduleScope.types:type_name -> v1.ComponentTypes
+	49,  // 262: v1.TaskScheduleScope.components:type_name -> v1.ComponentTargets
+	37,  // 263: v1.TaskScheduleScope.last_task_id:type_name -> v1.UUID
+	287, // 264: v1.TaskScheduleScope.created_at:type_name -> google.protobuf.Timestamp
+	37,  // 265: v1.AddTaskScheduleScopeRequest.schedule_id:type_name -> v1.UUID
+	47,  // 266: v1.AddTaskScheduleScopeRequest.target_spec:type_name -> v1.OperationTargetSpec
+	177, // 267: v1.AddTaskScheduleScopeResponse.scopes:type_name -> v1.TaskScheduleScope
+	37,  // 268: v1.RemoveTaskScheduleScopeRequest.scope_id:type_name -> v1.UUID
+	37,  // 269: v1.UpdateTaskScheduleScopeRequest.schedule_id:type_name -> v1.UUID
+	47,  // 270: v1.UpdateTaskScheduleScopeRequest.desired_scope:type_name -> v1.OperationTargetSpec
+	177, // 271: v1.UpdateTaskScheduleScopeResponse.scopes:type_name -> v1.TaskScheduleScope
+	37,  // 272: v1.ListTaskScheduleScopesRequest.schedule_id:type_name -> v1.UUID
+	177, // 273: v1.ListTaskScheduleScopesResponse.scopes:type_name -> v1.TaskScheduleScope
+	167, // 274: v1.CheckScheduleConflictsRequest.operation:type_name -> v1.ScheduledOperation
+	37,  // 275: v1.CheckScheduleConflictsRequest.exclude_schedule_id:type_name -> v1.UUID
+	166, // 276: v1.CheckScheduleConflictsResponse.conflicts:type_name -> v1.TaskSchedule
+	189, // 277: v1.CreateOperationRunRequest.configuration:type_name -> v1.OperationRunConfiguration
+	37,  // 278: v1.CreateOperationRunResponse.id:type_name -> v1.UUID
+	202, // 279: v1.OperationRunConfiguration.selector:type_name -> v1.OperationRunSelector
+	204, // 280: v1.OperationRunConfiguration.options:type_name -> v1.OperationRunOptions
+	222, // 281: v1.OperationRunConfiguration.operation:type_name -> v1.OperationRunOperation
+	37,  // 282: v1.GetOperationRunRequest.id:type_name -> v1.UUID
+	225, // 283: v1.GetOperationRunResponse.operation_run:type_name -> v1.OperationRun
+	194, // 284: v1.ListOperationRunsRequest.filter:type_name -> v1.OperationRunFilter
+	57,  // 285: v1.ListOperationRunsRequest.pagination:type_name -> v1.Pagination
+	226, // 286: v1.ListOperationRunsResponse.operation_runs:type_name -> v1.OperationRunSummary
+	58,  // 287: v1.OperationRunFilter.name:type_name -> v1.StringQueryInfo
+	195, // 288: v1.OperationRunFilter.states:type_name -> v1.OperationRunStateFilter
+	224, // 289: v1.OperationRunFilter.operation_kinds:type_name -> v1.OperationKind
+	27,  // 290: v1.OperationRunStateFilter.status:type_name -> v1.OperationRunStatus
+	28,  // 291: v1.OperationRunStateFilter.reason:type_name -> v1.OperationRunStatusReason
+	37,  // 292: v1.ListOperationRunTargetsRequest.operation_run_id:type_name -> v1.UUID
+	29,  // 293: v1.ListOperationRunTargetsRequest.status:type_name -> v1.OperationRunTargetStatus
+	57,  // 294: v1.ListOperationRunTargetsRequest.pagination:type_name -> v1.Pagination
+	25,  // 295: v1.ListOperationRunTargetsRequest.phase_scope:type_name -> v1.OperationRunTargetPhaseScope
+	230, // 296: v1.ListOperationRunTargetsResponse.targets:type_name -> v1.OperationRunTarget
+	37,  // 297: v1.PauseOperationRunRequest.id:type_name -> v1.UUID
+	37,  // 298: v1.ResumeOperationRunRequest.id:type_name -> v1.UUID
+	37,  // 299: v1.AdvanceOperationRunPhaseRequest.id:type_name -> v1.UUID
+	37,  // 300: v1.CancelOperationRunRequest.id:type_name -> v1.UUID
+	203, // 301: v1.OperationRunSelector.percentage:type_name -> v1.PercentageSelector
+	205, // 302: v1.OperationRunOptions.safety_policy:type_name -> v1.OperationRunSafetyPolicy
+	219, // 303: v1.OperationRunOptions.conflict_policy:type_name -> v1.OperationRunConflictPolicy
+	209, // 304: v1.OperationRunOptions.ordering_policy:type_name -> v1.OperationRunOrderingPolicy
+	212, // 305: v1.OperationRunOptions.phase_policy:type_name -> v1.OperationRunPhasePolicy
+	206, // 306: v1.OperationRunSafetyPolicy.gates:type_name -> v1.OperationRunSafetyGate
+	207, // 307: v1.OperationRunSafetyGate.failure_rate:type_name -> v1.OperationRunFailureRateGate
+	208, // 308: v1.OperationRunSafetyGate.failure_count:type_name -> v1.OperationRunFailureCountGate
+	26,  // 309: v1.OperationRunFailureRateGate.scope:type_name -> v1.OperationRunSafetyGateScope
+	26,  // 310: v1.OperationRunFailureCountGate.scope:type_name -> v1.OperationRunSafetyGateScope
+	210, // 311: v1.OperationRunOrderingPolicy.random:type_name -> v1.OperationRunRandomOrdering
+	211, // 312: v1.OperationRunOrderingPolicy.physical_location:type_name -> v1.OperationRunPhysicalLocationOrdering
+	36,  // 313: v1.OperationRunPhysicalLocationOrdering.strategy:type_name -> v1.OperationRunPhysicalLocationOrdering.Strategy
+	213, // 314: v1.OperationRunPhasePolicy.equal:type_name -> v1.EqualOperationRunPhases
+	214, // 315: v1.OperationRunPhasePolicy.percentage:type_name -> v1.PercentageOperationRunPhases
+	216, // 316: v1.OperationRunPhasePolicy.count:type_name -> v1.CountOperationRunPhases
+	218, // 317: v1.OperationRunPhasePolicy.advance_policy:type_name -> v1.OperationRunPhaseAdvancePolicy
+	215, // 318: v1.PercentageOperationRunPhases.phases:type_name -> v1.OperationRunPercentagePhase
+	217, // 319: v1.CountOperationRunPhases.phases:type_name -> v1.OperationRunCountPhase
+	220, // 320: v1.OperationRunConflictPolicy.retry:type_name -> v1.OperationRunConflictRetryPolicy
+	289, // 321: v1.OperationRunConflictRetryPolicy.retry_timeout:type_name -> google.protobuf.Duration
+	289, // 322: v1.OperationRunConflictRetryPolicy.initial_retry_delay:type_name -> google.protobuf.Duration
+	289, // 323: v1.OperationRunConflictRetryPolicy.max_retry_delay:type_name -> google.protobuf.Duration
+	37,  // 324: v1.OperationRunTargetScope.exclude_operation_run_ids:type_name -> v1.UUID
+	51,  // 325: v1.OperationRunTargetScope.default_scope_component_filter:type_name -> v1.ComponentFilter
+	81,  // 326: v1.OperationRunOperation.upgrade_firmware:type_name -> v1.UpgradeFirmwareRequest
+	221, // 327: v1.OperationRunOperation.target_scope:type_name -> v1.OperationRunTargetScope
+	27,  // 328: v1.OperationRunState.status:type_name -> v1.OperationRunStatus
+	28,  // 329: v1.OperationRunState.reason:type_name -> v1.OperationRunStatusReason
+	16,  // 330: v1.OperationKind.type:type_name -> v1.OperationType
+	226, // 331: v1.OperationRun.summary:type_name -> v1.OperationRunSummary
+	189, // 332: v1.OperationRun.configuration:type_name -> v1.OperationRunConfiguration
+	227, // 333: v1.OperationRun.stats:type_name -> v1.OperationRunStats
+	37,  // 334: v1.OperationRunSummary.id:type_name -> v1.UUID
+	224, // 335: v1.OperationRunSummary.operation_kind:type_name -> v1.OperationKind
+	223, // 336: v1.OperationRunSummary.state:type_name -> v1.OperationRunState
+	287, // 337: v1.OperationRunSummary.created_at:type_name -> google.protobuf.Timestamp
+	287, // 338: v1.OperationRunSummary.updated_at:type_name -> google.protobuf.Timestamp
+	287, // 339: v1.OperationRunSummary.started_at:type_name -> google.protobuf.Timestamp
+	287, // 340: v1.OperationRunSummary.finished_at:type_name -> google.protobuf.Timestamp
+	228, // 341: v1.OperationRunStats.current_phase_stats:type_name -> v1.OperationRunPhaseStats
+	228, // 342: v1.OperationRunStats.cumulative_phase_stats:type_name -> v1.OperationRunPhaseStats
+	229, // 343: v1.OperationRunPhaseStats.outcome_counts:type_name -> v1.OperationRunTargetOutcomeCounts
+	37,  // 344: v1.OperationRunTarget.id:type_name -> v1.UUID
+	37,  // 345: v1.OperationRunTarget.operation_run_id:type_name -> v1.UUID
+	37,  // 346: v1.OperationRunTarget.rack_id:type_name -> v1.UUID
+	37,  // 347: v1.OperationRunTarget.task_id:type_name -> v1.UUID
+	29,  // 348: v1.OperationRunTarget.status:type_name -> v1.OperationRunTargetStatus
+	52,  // 349: v1.OperationRunTarget.components_by_type:type_name -> v1.ComponentsByType
+	287, // 350: v1.OperationRunTarget.created_at:type_name -> google.protobuf.Timestamp
+	287, // 351: v1.OperationRunTarget.updated_at:type_name -> google.protobuf.Timestamp
+	232, // 352: v1.NVLDomainTargets.targets:type_name -> v1.NVLDomainTarget
+	37,  // 353: v1.NVLDomainTarget.id:type_name -> v1.UUID
+	1,   // 354: v1.NVLDomainTarget.component_types:type_name -> v1.ComponentType
+	287, // 355: v1.HealthReport.observed_at:type_name -> google.protobuf.Timestamp
+	234, // 356: v1.HealthReport.successes:type_name -> v1.HealthProbeSuccess
+	235, // 357: v1.HealthReport.alerts:type_name -> v1.HealthProbeAlert
+	287, // 358: v1.HealthProbeAlert.in_alert_since:type_name -> google.protobuf.Timestamp
+	238, // 359: v1.GetTrayPowerDetailsResponse.details:type_name -> v1.TrayPowerDetails
+	1,   // 360: v1.TrayPowerDetails.component_type:type_name -> v1.ComponentType
+	37,  // 361: v1.TrayPowerDetails.rack_id:type_name -> v1.UUID
+	239, // 362: v1.TrayPowerDetails.actual:type_name -> v1.PowerActualDetails
+	240, // 363: v1.TrayPowerDetails.desired:type_name -> v1.PowerDesiredDetails
+	241, // 364: v1.TrayPowerDetails.operations:type_name -> v1.PowerOperations
+	290, // 365: v1.PowerActualDetails.value:type_name -> forge.ComponentPowerObservation
+	30,  // 366: v1.PowerActualDetails.error:type_name -> v1.PowerDetailsReadError
+	291, // 367: v1.PowerDesiredDetails.value:type_name -> forge.ComponentPowerPolicy
+	30,  // 368: v1.PowerDesiredDetails.error:type_name -> v1.PowerDetailsReadError
+	242, // 369: v1.PowerOperations.actions:type_name -> v1.PowerActionDetails
+	243, // 370: v1.PowerOperations.tasks:type_name -> v1.PowerTaskDetailsList
+	292, // 371: v1.PowerActionDetails.value:type_name -> forge.ComponentPowerActionDetails
+	30,  // 372: v1.PowerActionDetails.error:type_name -> v1.PowerDetailsReadError
+	244, // 373: v1.PowerTaskDetailsList.entries:type_name -> v1.PowerTaskDetails
+	30,  // 374: v1.PowerTaskDetailsList.error:type_name -> v1.PowerDetailsReadError
+	37,  // 375: v1.PowerTaskDetails.id:type_name -> v1.UUID
+	37,  // 376: v1.PowerTaskDetails.rack_id:type_name -> v1.UUID
+	123, // 377: v1.PowerTaskDetails.operation:type_name -> v1.TaskOperation
+	52,  // 378: v1.PowerTaskDetails.targets:type_name -> v1.ComponentsByType
+	7,   // 379: v1.PowerTaskDetails.status:type_name -> v1.TaskStatus
+	287, // 380: v1.PowerTaskDetails.created_at:type_name -> google.protobuf.Timestamp
+	287, // 381: v1.PowerTaskDetails.updated_at:type_name -> google.protobuf.Timestamp
+	287, // 382: v1.PowerTaskDetails.started_at:type_name -> google.protobuf.Timestamp
+	31,  // 383: v1.PowerTaskDetails.relevance:type_name -> v1.PowerTaskRelevance
+	246, // 384: v1.PowerTaskDetails.waiting_context:type_name -> v1.PowerTaskWaitingContext
+	245, // 385: v1.PowerTaskDetails.external_targets:type_name -> v1.PowerTaskExternalTargets
+	56,  // 386: v1.PowerTaskExternalTargets.targets:type_name -> v1.ExternalRef
+	30,  // 387: v1.PowerTaskExternalTargets.error:type_name -> v1.PowerDetailsReadError
+	247, // 388: v1.PowerTaskWaitingContext.active_conflicts:type_name -> v1.TaskBrief
+	247, // 389: v1.PowerTaskWaitingContext.earlier_waiting:type_name -> v1.TaskBrief
+	30,  // 390: v1.PowerTaskWaitingContext.error:type_name -> v1.PowerDetailsReadError
+	37,  // 391: v1.TaskBrief.id:type_name -> v1.UUID
+	32,  // 392: v1.TaskBrief.kind:type_name -> v1.TaskKind
+	7,   // 393: v1.TaskBrief.status:type_name -> v1.TaskStatus
+	250, // 394: v1.GetRackPowerDetailsResponse.details:type_name -> v1.RackPowerDetails
+	37,  // 395: v1.RackPowerDetails.rack_id:type_name -> v1.UUID
+	251, // 396: v1.RackPowerDetails.actual:type_name -> v1.RackPowerSummary
+	251, // 397: v1.RackPowerDetails.desired:type_name -> v1.RackPowerSummary
+	254, // 398: v1.RackPowerDetails.operations:type_name -> v1.RackPowerOperations
+	253, // 399: v1.RackPowerDetails.trays:type_name -> v1.RackTrayPowerDetails
+	33,  // 400: v1.RackPowerSummary.state:type_name -> v1.RackPowerState
+	252, // 401: v1.RackPowerSummary.coverage:type_name -> v1.RackPowerCoverage
+	37,  // 402: v1.RackTrayPowerDetails.internal_component_id:type_name -> v1.UUID
+	1,   // 403: v1.RackTrayPowerDetails.component_type:type_name -> v1.ComponentType
+	239, // 404: v1.RackTrayPowerDetails.actual:type_name -> v1.PowerActualDetails
+	240, // 405: v1.RackTrayPowerDetails.desired:type_name -> v1.PowerDesiredDetails
+	256, // 406: v1.RackTrayPowerDetails.operations:type_name -> v1.RackTrayPowerOperations
+	255, // 407: v1.RackPowerOperations.actions:type_name -> v1.RackMemberPowerActions
+	243, // 408: v1.RackPowerOperations.tasks:type_name -> v1.PowerTaskDetailsList
+	37,  // 409: v1.RackMemberPowerActions.internal_component_id:type_name -> v1.UUID
+	1,   // 410: v1.RackMemberPowerActions.component_type:type_name -> v1.ComponentType
+	242, // 411: v1.RackMemberPowerActions.details:type_name -> v1.PowerActionDetails
+	242, // 412: v1.RackTrayPowerOperations.actions:type_name -> v1.PowerActionDetails
+	257, // 413: v1.RackTrayPowerOperations.tasks:type_name -> v1.PowerTaskReferenceList
+	258, // 414: v1.PowerTaskReferenceList.entries:type_name -> v1.PowerTaskReference
+	30,  // 415: v1.PowerTaskReferenceList.error:type_name -> v1.PowerDetailsReadError
+	37,  // 416: v1.PowerTaskReference.id:type_name -> v1.UUID
+	31,  // 417: v1.PowerTaskReference.relevance:type_name -> v1.PowerTaskRelevance
+	260, // 418: v1.RackOperationStatusDetails.tray_counts_by_type:type_name -> v1.TrayStatusCountsByType
+	261, // 419: v1.TrayStatusCountsByType.compute:type_name -> v1.TrayStatusCounts
+	261, // 420: v1.TrayStatusCountsByType.nv_switch:type_name -> v1.TrayStatusCounts
+	261, // 421: v1.TrayStatusCountsByType.power_shelf:type_name -> v1.TrayStatusCounts
+	263, // 422: v1.DeviceCredentialOverrides.bmc:type_name -> v1.DeviceLogin
+	263, // 423: v1.DeviceCredentialOverrides.nvos:type_name -> v1.DeviceLogin
+	266, // 424: v1.GetTrayFirmwareDetailsResponse.details:type_name -> v1.TrayFirmwareDetails
+	1,   // 425: v1.TrayFirmwareDetails.component_type:type_name -> v1.ComponentType
+	37,  // 426: v1.TrayFirmwareDetails.rack_id:type_name -> v1.UUID
+	267, // 427: v1.TrayFirmwareDetails.actual:type_name -> v1.FirmwareActualDetails
+	268, // 428: v1.TrayFirmwareDetails.desired:type_name -> v1.FirmwareDesiredDetails
+	269, // 429: v1.TrayFirmwareDetails.operations:type_name -> v1.FirmwareOperations
+	293, // 430: v1.FirmwareActualDetails.value:type_name -> forge.ComponentFirmwareInstalled
+	34,  // 431: v1.FirmwareActualDetails.error:type_name -> v1.FirmwareDetailsReadError
+	294, // 432: v1.FirmwareDesiredDetails.value:type_name -> forge.ComponentFirmwareExpected
+	34,  // 433: v1.FirmwareDesiredDetails.error:type_name -> v1.FirmwareDetailsReadError
+	270, // 434: v1.FirmwareOperations.actions:type_name -> v1.FirmwareActionDetails
+	271, // 435: v1.FirmwareOperations.tasks:type_name -> v1.FirmwareTaskDetailsList
+	295, // 436: v1.FirmwareActionDetails.value:type_name -> forge.ComponentFirmwareActions
+	34,  // 437: v1.FirmwareActionDetails.error:type_name -> v1.FirmwareDetailsReadError
+	272, // 438: v1.FirmwareTaskDetailsList.entries:type_name -> v1.FirmwareTaskDetails
+	34,  // 439: v1.FirmwareTaskDetailsList.error:type_name -> v1.FirmwareDetailsReadError
+	37,  // 440: v1.FirmwareTaskDetails.id:type_name -> v1.UUID
+	37,  // 441: v1.FirmwareTaskDetails.rack_id:type_name -> v1.UUID
+	18,  // 442: v1.FirmwareTaskDetails.operation:type_name -> v1.FirmwareControlOperation
+	52,  // 443: v1.FirmwareTaskDetails.targets:type_name -> v1.ComponentsByType
+	7,   // 444: v1.FirmwareTaskDetails.status:type_name -> v1.TaskStatus
+	287, // 445: v1.FirmwareTaskDetails.created_at:type_name -> google.protobuf.Timestamp
+	287, // 446: v1.FirmwareTaskDetails.updated_at:type_name -> google.protobuf.Timestamp
+	287, // 447: v1.FirmwareTaskDetails.started_at:type_name -> google.protobuf.Timestamp
+	273, // 448: v1.FirmwareTaskDetails.requested_targets:type_name -> v1.FirmwareRequestedTargets
+	277, // 449: v1.FirmwareTaskDetails.waiting_context:type_name -> v1.FirmwareTaskWaitingContext
+	278, // 450: v1.FirmwareTaskDetails.external_targets:type_name -> v1.FirmwareTaskExternalTargets
+	276, // 451: v1.FirmwareRequestedTargets.shared:type_name -> v1.FirmwareTargetMetadata
+	274, // 452: v1.FirmwareRequestedTargets.by_type:type_name -> v1.FirmwareTargetsByType
+	275, // 453: v1.FirmwareTargetsByType.entries:type_name -> v1.FirmwareTargetForType
+	1,   // 454: v1.FirmwareTargetForType.component_type:type_name -> v1.ComponentType
+	276, // 455: v1.FirmwareTargetForType.target:type_name -> v1.FirmwareTargetMetadata
+	35,  // 456: v1.FirmwareTargetMetadata.kind:type_name -> v1.FirmwareTargetKind
+	247, // 457: v1.FirmwareTaskWaitingContext.active_conflicts:type_name -> v1.TaskBrief
+	247, // 458: v1.FirmwareTaskWaitingContext.earlier_waiting:type_name -> v1.TaskBrief
+	34,  // 459: v1.FirmwareTaskWaitingContext.error:type_name -> v1.FirmwareDetailsReadError
+	56,  // 460: v1.FirmwareTaskExternalTargets.targets:type_name -> v1.ExternalRef
+	34,  // 461: v1.FirmwareTaskExternalTargets.error:type_name -> v1.FirmwareDetailsReadError
+	281, // 462: v1.GetRackFirmwareDetailsResponse.details:type_name -> v1.RackFirmwareDetails
+	37,  // 463: v1.RackFirmwareDetails.rack_id:type_name -> v1.UUID
+	282, // 464: v1.RackFirmwareDetails.actual:type_name -> v1.RackFirmwareCoverage
+	282, // 465: v1.RackFirmwareDetails.desired:type_name -> v1.RackFirmwareCoverage
+	283, // 466: v1.RackFirmwareDetails.operations:type_name -> v1.RackFirmwareOperations
+	284, // 467: v1.RackFirmwareDetails.components:type_name -> v1.RackComponentFirmwareDetails
+	271, // 468: v1.RackFirmwareOperations.tasks:type_name -> v1.FirmwareTaskDetailsList
+	37,  // 469: v1.RackComponentFirmwareDetails.internal_component_id:type_name -> v1.UUID
+	1,   // 470: v1.RackComponentFirmwareDetails.component_type:type_name -> v1.ComponentType
+	267, // 471: v1.RackComponentFirmwareDetails.actual:type_name -> v1.FirmwareActualDetails
+	268, // 472: v1.RackComponentFirmwareDetails.desired:type_name -> v1.FirmwareDesiredDetails
+	285, // 473: v1.RackComponentFirmwareDetails.operations:type_name -> v1.RackComponentFirmwareOperations
+	270, // 474: v1.RackComponentFirmwareOperations.actions:type_name -> v1.FirmwareActionDetails
+	286, // 475: v1.RackComponentFirmwareOperations.tasks:type_name -> v1.FirmwareTaskReferenceList
+	37,  // 476: v1.FirmwareTaskReferenceList.ids:type_name -> v1.UUID
+	34,  // 477: v1.FirmwareTaskReferenceList.error:type_name -> v1.FirmwareDetailsReadError
+	121, // 478: v1.Flow.Version:input_type -> v1.VersionRequest
+	168, // 479: v1.Flow.CreateTaskSchedule:input_type -> v1.CreateTaskScheduleRequest
+	169, // 480: v1.Flow.GetTaskSchedule:input_type -> v1.GetTaskScheduleRequest
+	170, // 481: v1.Flow.ListTaskSchedules:input_type -> v1.ListTaskSchedulesRequest
+	172, // 482: v1.Flow.UpdateTaskSchedule:input_type -> v1.UpdateTaskScheduleRequest
+	173, // 483: v1.Flow.PauseTaskSchedule:input_type -> v1.PauseTaskScheduleRequest
+	174, // 484: v1.Flow.ResumeTaskSchedule:input_type -> v1.ResumeTaskScheduleRequest
+	175, // 485: v1.Flow.DeleteTaskSchedule:input_type -> v1.DeleteTaskScheduleRequest
+	176, // 486: v1.Flow.TriggerTaskSchedule:input_type -> v1.TriggerTaskScheduleRequest
+	178, // 487: v1.Flow.AddTaskScheduleScope:input_type -> v1.AddTaskScheduleScopeRequest
+	180, // 488: v1.Flow.RemoveTaskScheduleScope:input_type -> v1.RemoveTaskScheduleScopeRequest
+	181, // 489: v1.Flow.UpdateTaskScheduleScope:input_type -> v1.UpdateTaskScheduleScopeRequest
+	183, // 490: v1.Flow.ListTaskScheduleScopes:input_type -> v1.ListTaskScheduleScopesRequest
+	185, // 491: v1.Flow.CheckScheduleConflicts:input_type -> v1.CheckScheduleConflictsRequest
+	62,  // 492: v1.Flow.CreateExpectedRack:input_type -> v1.CreateExpectedRackRequest
+	64,  // 493: v1.Flow.GetRackInfoByID:input_type -> v1.GetRackInfoByIDRequest
+	65,  // 494: v1.Flow.GetRackInfoBySerial:input_type -> v1.GetRackInfoBySerialRequest
+	72,  // 495: v1.Flow.GetListOfRacks:input_type -> v1.GetListOfRacksRequest
+	67,  // 496: v1.Flow.PatchRack:input_type -> v1.PatchRackRequest
+	94,  // 497: v1.Flow.DeleteRack:input_type -> v1.DeleteRackRequest
+	96,  // 498: v1.Flow.PurgeRack:input_type -> v1.PurgeRackRequest
+	81,  // 499: v1.Flow.UpgradeFirmware:input_type -> v1.UpgradeFirmwareRequest
+	112, // 500: v1.Flow.BringUpRack:input_type -> v1.BringUpRackRequest
+	113, // 501: v1.Flow.IngestRack:input_type -> v1.IngestRackRequest
+	114, // 502: v1.Flow.DecommissionRack:input_type -> v1.DecommissionRackRequest
+	107, // 503: v1.Flow.PowerOnRack:input_type -> v1.PowerOnRackRequest
+	109, // 504: v1.Flow.PowerOffRack:input_type -> v1.PowerOffRackRequest
+	110, // 505: v1.Flow.PowerResetRack:input_type -> v1.PowerResetRackRequest
+	111, // 506: v1.Flow.ACPowerCycleRack:input_type -> v1.ACPowerCycleRackRequest
+	107, // 507: v1.Flow.PreviewPowerOnRack:input_type -> v1.PowerOnRackRequest
+	109, // 508: v1.Flow.PreviewPowerOffRack:input_type -> v1.PowerOffRackRequest
+	110, // 509: v1.Flow.PreviewPowerResetRack:input_type -> v1.PowerResetRackRequest
+	111, // 510: v1.Flow.PreviewACPowerCycleRack:input_type -> v1.ACPowerCycleRackRequest
+	108, // 511: v1.Flow.FactoryResetSwitches:input_type -> v1.FactoryResetSwitchesRequest
+	69,  // 512: v1.Flow.GetComponentInfoByID:input_type -> v1.GetComponentInfoByIDRequest
+	70,  // 513: v1.Flow.GetComponentInfoBySerial:input_type -> v1.GetComponentInfoBySerialRequest
+	84,  // 514: v1.Flow.GetComponents:input_type -> v1.GetComponentsRequest
+	86,  // 515: v1.Flow.ValidateComponents:input_type -> v1.ValidateComponentsRequest
+	90,  // 516: v1.Flow.AddComponent:input_type -> v1.AddComponentRequest
+	100, // 517: v1.Flow.PatchComponent:input_type -> v1.PatchComponentRequest
+	92,  // 518: v1.Flow.DeleteComponent:input_type -> v1.DeleteComponentRequest
+	98,  // 519: v1.Flow.PurgeComponent:input_type -> v1.PurgeComponentRequest
+	74,  // 520: v1.Flow.GetNVLinkDomain:input_type -> v1.GetNVLinkDomainRequest
+	79,  // 521: v1.Flow.GetListOfNVLinkDomains:input_type -> v1.GetListOfNVLinkDomainsRequest
+	77,  // 522: v1.Flow.DeleteNVLinkDomain:input_type -> v1.DeleteNVLinkDomainRequest
+	115, // 523: v1.Flow.ListTasks:input_type -> v1.ListTasksRequest
+	117, // 524: v1.Flow.GetTasksByIDs:input_type -> v1.GetTasksByIDsRequest
+	119, // 525: v1.Flow.CancelTask:input_type -> v1.CancelTaskRequest
+	127, // 526: v1.Flow.CreateOperationRule:input_type -> v1.CreateOperationRuleRequest
+	129, // 527: v1.Flow.UpdateOperationRule:input_type -> v1.UpdateOperationRuleRequest
+	130, // 528: v1.Flow.DeleteOperationRule:input_type -> v1.DeleteOperationRuleRequest
+	132, // 529: v1.Flow.GetOperationRule:input_type -> v1.GetOperationRuleRequest
+	133, // 530: v1.Flow.ListOperationRules:input_type -> v1.ListOperationRulesRequest
+	131, // 531: v1.Flow.SetRuleAsDefault:input_type -> v1.SetRuleAsDefaultRequest
+	141, // 532: v1.Flow.CreateEventRule:input_type -> v1.CreateEventRuleRequest
+	142, // 533: v1.Flow.GetEventRule:input_type -> v1.GetEventRuleRequest
+	143, // 534: v1.Flow.GetEffectiveEventRule:input_type -> v1.GetEffectiveEventRuleRequest
+	144, // 535: v1.Flow.ListEventRules:input_type -> v1.ListEventRulesRequest
+	148, // 536: v1.Flow.UpdateEventRule:input_type -> v1.UpdateEventRuleRequest
+	149, // 537: v1.Flow.EnableEventRule:input_type -> v1.EnableEventRuleRequest
+	150, // 538: v1.Flow.DisableEventRule:input_type -> v1.DisableEventRuleRequest
+	151, // 539: v1.Flow.DeleteEventRule:input_type -> v1.DeleteEventRuleRequest
+	154, // 540: v1.Flow.CreateEventRuleBinding:input_type -> v1.CreateEventRuleBindingRequest
+	155, // 541: v1.Flow.GetEventRuleBinding:input_type -> v1.GetEventRuleBindingRequest
+	156, // 542: v1.Flow.DeleteEventRuleBinding:input_type -> v1.DeleteEventRuleBindingRequest
+	157, // 543: v1.Flow.AssociateRuleWithRack:input_type -> v1.AssociateRuleWithRackRequest
+	158, // 544: v1.Flow.DisassociateRuleFromRack:input_type -> v1.DisassociateRuleFromRackRequest
+	159, // 545: v1.Flow.GetRackRuleAssociation:input_type -> v1.GetRackRuleAssociationRequest
+	161, // 546: v1.Flow.ListRackRuleAssociations:input_type -> v1.ListRackRuleAssociationsRequest
+	187, // 547: v1.Flow.CreateOperationRun:input_type -> v1.CreateOperationRunRequest
+	190, // 548: v1.Flow.GetOperationRun:input_type -> v1.GetOperationRunRequest
+	192, // 549: v1.Flow.ListOperationRuns:input_type -> v1.ListOperationRunsRequest
+	196, // 550: v1.Flow.ListOperationRunTargets:input_type -> v1.ListOperationRunTargetsRequest
+	198, // 551: v1.Flow.PauseOperationRun:input_type -> v1.PauseOperationRunRequest
+	199, // 552: v1.Flow.ResumeOperationRun:input_type -> v1.ResumeOperationRunRequest
+	200, // 553: v1.Flow.AdvanceOperationRunPhase:input_type -> v1.AdvanceOperationRunPhaseRequest
+	201, // 554: v1.Flow.CancelOperationRun:input_type -> v1.CancelOperationRunRequest
+	236, // 555: v1.Flow.GetTrayPowerDetails:input_type -> v1.GetTrayPowerDetailsRequest
+	264, // 556: v1.Flow.GetTrayFirmwareDetails:input_type -> v1.GetTrayFirmwareDetailsRequest
+	248, // 557: v1.Flow.GetRackPowerDetails:input_type -> v1.GetRackPowerDetailsRequest
+	279, // 558: v1.Flow.GetRackFirmwareDetails:input_type -> v1.GetRackFirmwareDetailsRequest
+	122, // 559: v1.Flow.Version:output_type -> v1.BuildInfo
+	166, // 560: v1.Flow.CreateTaskSchedule:output_type -> v1.TaskSchedule
+	166, // 561: v1.Flow.GetTaskSchedule:output_type -> v1.TaskSchedule
+	171, // 562: v1.Flow.ListTaskSchedules:output_type -> v1.ListTaskSchedulesResponse
+	166, // 563: v1.Flow.UpdateTaskSchedule:output_type -> v1.TaskSchedule
+	166, // 564: v1.Flow.PauseTaskSchedule:output_type -> v1.TaskSchedule
+	166, // 565: v1.Flow.ResumeTaskSchedule:output_type -> v1.TaskSchedule
+	296, // 566: v1.Flow.DeleteTaskSchedule:output_type -> google.protobuf.Empty
+	102, // 567: v1.Flow.TriggerTaskSchedule:output_type -> v1.SubmitTaskResponse
+	179, // 568: v1.Flow.AddTaskScheduleScope:output_type -> v1.AddTaskScheduleScopeResponse
+	296, // 569: v1.Flow.RemoveTaskScheduleScope:output_type -> google.protobuf.Empty
+	182, // 570: v1.Flow.UpdateTaskScheduleScope:output_type -> v1.UpdateTaskScheduleScopeResponse
+	184, // 571: v1.Flow.ListTaskScheduleScopes:output_type -> v1.ListTaskScheduleScopesResponse
+	186, // 572: v1.Flow.CheckScheduleConflicts:output_type -> v1.CheckScheduleConflictsResponse
+	63,  // 573: v1.Flow.CreateExpectedRack:output_type -> v1.CreateExpectedRackResponse
+	66,  // 574: v1.Flow.GetRackInfoByID:output_type -> v1.GetRackInfoResponse
+	66,  // 575: v1.Flow.GetRackInfoBySerial:output_type -> v1.GetRackInfoResponse
+	73,  // 576: v1.Flow.GetListOfRacks:output_type -> v1.GetListOfRacksResponse
+	68,  // 577: v1.Flow.PatchRack:output_type -> v1.PatchRackResponse
+	95,  // 578: v1.Flow.DeleteRack:output_type -> v1.DeleteRackResponse
+	97,  // 579: v1.Flow.PurgeRack:output_type -> v1.PurgeRackResponse
+	102, // 580: v1.Flow.UpgradeFirmware:output_type -> v1.SubmitTaskResponse
+	102, // 581: v1.Flow.BringUpRack:output_type -> v1.SubmitTaskResponse
+	102, // 582: v1.Flow.IngestRack:output_type -> v1.SubmitTaskResponse
+	102, // 583: v1.Flow.DecommissionRack:output_type -> v1.SubmitTaskResponse
+	102, // 584: v1.Flow.PowerOnRack:output_type -> v1.SubmitTaskResponse
+	102, // 585: v1.Flow.PowerOffRack:output_type -> v1.SubmitTaskResponse
+	102, // 586: v1.Flow.PowerResetRack:output_type -> v1.SubmitTaskResponse
+	102, // 587: v1.Flow.ACPowerCycleRack:output_type -> v1.SubmitTaskResponse
+	103, // 588: v1.Flow.PreviewPowerOnRack:output_type -> v1.PreviewTaskResponse
+	103, // 589: v1.Flow.PreviewPowerOffRack:output_type -> v1.PreviewTaskResponse
+	103, // 590: v1.Flow.PreviewPowerResetRack:output_type -> v1.PreviewTaskResponse
+	103, // 591: v1.Flow.PreviewACPowerCycleRack:output_type -> v1.PreviewTaskResponse
+	102, // 592: v1.Flow.FactoryResetSwitches:output_type -> v1.SubmitTaskResponse
+	71,  // 593: v1.Flow.GetComponentInfoByID:output_type -> v1.GetComponentInfoResponse
+	71,  // 594: v1.Flow.GetComponentInfoBySerial:output_type -> v1.GetComponentInfoResponse
+	85,  // 595: v1.Flow.GetComponents:output_type -> v1.GetComponentsResponse
+	87,  // 596: v1.Flow.ValidateComponents:output_type -> v1.ValidateComponentsResponse
+	91,  // 597: v1.Flow.AddComponent:output_type -> v1.AddComponentResponse
+	101, // 598: v1.Flow.PatchComponent:output_type -> v1.PatchComponentResponse
+	93,  // 599: v1.Flow.DeleteComponent:output_type -> v1.DeleteComponentResponse
+	99,  // 600: v1.Flow.PurgeComponent:output_type -> v1.PurgeComponentResponse
+	78,  // 601: v1.Flow.GetNVLinkDomain:output_type -> v1.GetNVLinkDomainResponse
+	80,  // 602: v1.Flow.GetListOfNVLinkDomains:output_type -> v1.GetListOfNVLinkDomainsResponse
+	296, // 603: v1.Flow.DeleteNVLinkDomain:output_type -> google.protobuf.Empty
+	116, // 604: v1.Flow.ListTasks:output_type -> v1.ListTasksResponse
+	118, // 605: v1.Flow.GetTasksByIDs:output_type -> v1.GetTasksByIDsResponse
+	120, // 606: v1.Flow.CancelTask:output_type -> v1.CancelTaskResponse
+	128, // 607: v1.Flow.CreateOperationRule:output_type -> v1.CreateOperationRuleResponse
+	296, // 608: v1.Flow.UpdateOperationRule:output_type -> google.protobuf.Empty
+	296, // 609: v1.Flow.DeleteOperationRule:output_type -> google.protobuf.Empty
+	126, // 610: v1.Flow.GetOperationRule:output_type -> v1.OperationRule
+	134, // 611: v1.Flow.ListOperationRules:output_type -> v1.ListOperationRulesResponse
+	296, // 612: v1.Flow.SetRuleAsDefault:output_type -> google.protobuf.Empty
+	140, // 613: v1.Flow.CreateEventRule:output_type -> v1.EventRule
+	140, // 614: v1.Flow.GetEventRule:output_type -> v1.EventRule
+	140, // 615: v1.Flow.GetEffectiveEventRule:output_type -> v1.EventRule
+	145, // 616: v1.Flow.ListEventRules:output_type -> v1.ListEventRulesResponse
+	140, // 617: v1.Flow.UpdateEventRule:output_type -> v1.EventRule
+	140, // 618: v1.Flow.EnableEventRule:output_type -> v1.EventRule
+	140, // 619: v1.Flow.DisableEventRule:output_type -> v1.EventRule
+	296, // 620: v1.Flow.DeleteEventRule:output_type -> google.protobuf.Empty
+	153, // 621: v1.Flow.CreateEventRuleBinding:output_type -> v1.EventRuleBinding
+	153, // 622: v1.Flow.GetEventRuleBinding:output_type -> v1.EventRuleBinding
+	296, // 623: v1.Flow.DeleteEventRuleBinding:output_type -> google.protobuf.Empty
+	296, // 624: v1.Flow.AssociateRuleWithRack:output_type -> google.protobuf.Empty
+	296, // 625: v1.Flow.DisassociateRuleFromRack:output_type -> google.protobuf.Empty
+	160, // 626: v1.Flow.GetRackRuleAssociation:output_type -> v1.GetRackRuleAssociationResponse
+	163, // 627: v1.Flow.ListRackRuleAssociations:output_type -> v1.ListRackRuleAssociationsResponse
+	188, // 628: v1.Flow.CreateOperationRun:output_type -> v1.CreateOperationRunResponse
+	191, // 629: v1.Flow.GetOperationRun:output_type -> v1.GetOperationRunResponse
+	193, // 630: v1.Flow.ListOperationRuns:output_type -> v1.ListOperationRunsResponse
+	197, // 631: v1.Flow.ListOperationRunTargets:output_type -> v1.ListOperationRunTargetsResponse
+	225, // 632: v1.Flow.PauseOperationRun:output_type -> v1.OperationRun
+	225, // 633: v1.Flow.ResumeOperationRun:output_type -> v1.OperationRun
+	225, // 634: v1.Flow.AdvanceOperationRunPhase:output_type -> v1.OperationRun
+	225, // 635: v1.Flow.CancelOperationRun:output_type -> v1.OperationRun
+	237, // 636: v1.Flow.GetTrayPowerDetails:output_type -> v1.GetTrayPowerDetailsResponse
+	265, // 637: v1.Flow.GetTrayFirmwareDetails:output_type -> v1.GetTrayFirmwareDetailsResponse
+	249, // 638: v1.Flow.GetRackPowerDetails:output_type -> v1.GetRackPowerDetailsResponse
+	280, // 639: v1.Flow.GetRackFirmwareDetails:output_type -> v1.GetRackFirmwareDetailsResponse
+	559, // [559:640] is the sub-list for method output_type
+	478, // [478:559] is the sub-list for method input_type
+	478, // [478:478] is the sub-list for extension type_name
+	478, // [478:478] is the sub-list for extension extendee
+	0,   // [0:478] is the sub-list for field type_name
 }
 
 func init() { file_flow_proto_init() }
@@ -21848,80 +21265,78 @@ func file_flow_proto_init() {
 	file_flow_proto_msgTypes[4].OneofWrappers = []any{}
 	file_flow_proto_msgTypes[8].OneofWrappers = []any{}
 	file_flow_proto_msgTypes[9].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[11].OneofWrappers = []any{
+	file_flow_proto_msgTypes[10].OneofWrappers = []any{
 		(*OperationTargetSpec_Racks)(nil),
 		(*OperationTargetSpec_Components)(nil),
 		(*OperationTargetSpec_NvlDomains)(nil),
 	}
-	file_flow_proto_msgTypes[15].OneofWrappers = []any{
+	file_flow_proto_msgTypes[14].OneofWrappers = []any{
 		(*ComponentFilter_Types)(nil),
 		(*ComponentFilter_Components)(nil),
 	}
-	file_flow_proto_msgTypes[18].OneofWrappers = []any{
+	file_flow_proto_msgTypes[17].OneofWrappers = []any{
 		(*RackTarget_Id)(nil),
 		(*RackTarget_Name)(nil),
 		(*RackTarget_ExternalId)(nil),
 	}
-	file_flow_proto_msgTypes[19].OneofWrappers = []any{
+	file_flow_proto_msgTypes[18].OneofWrappers = []any{
 		(*ComponentTarget_Id)(nil),
 		(*ComponentTarget_External)(nil),
 	}
-	file_flow_proto_msgTypes[21].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[24].OneofWrappers = []any{
+	file_flow_proto_msgTypes[22].OneofWrappers = []any{
 		(*Filter_RackField)(nil),
 		(*Filter_ComponentField)(nil),
 	}
-	file_flow_proto_msgTypes[25].OneofWrappers = []any{
+	file_flow_proto_msgTypes[23].OneofWrappers = []any{
 		(*OrderBy_RackField)(nil),
 		(*OrderBy_ComponentField)(nil),
 	}
-	file_flow_proto_msgTypes[26].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[37].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[43].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[46].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[47].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[50].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[54].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[55].OneofWrappers = []any{
+	file_flow_proto_msgTypes[24].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[35].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[38].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[39].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[42].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[44].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[45].OneofWrappers = []any{
 		(*FirmwareAuthenticationData_Shared)(nil),
 		(*FirmwareAuthenticationData_PerComponent)(nil),
 	}
-	file_flow_proto_msgTypes[56].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[57].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[59].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[46].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[47].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[49].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[63].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[68].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[70].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[72].OneofWrappers = []any{}
 	file_flow_proto_msgTypes[73].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[74].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[75].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[76].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[77].OneofWrappers = []any{}
 	file_flow_proto_msgTypes[78].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[80].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[82].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[83].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[84].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[85].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[86].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[87].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[88].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[96].OneofWrappers = []any{
+	file_flow_proto_msgTypes[86].OneofWrappers = []any{
 		(*TaskOperation_PowerControl)(nil),
 		(*TaskOperation_FirmwareControl)(nil),
 	}
-	file_flow_proto_msgTypes[98].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[102].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[106].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[112].OneofWrappers = []any{
+	file_flow_proto_msgTypes[88].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[92].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[96].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[102].OneofWrappers = []any{
 		(*EventRuleAction_SubmitTask)(nil),
 		(*EventRuleAction_SendAlert)(nil),
 		(*EventRuleAction_Noop)(nil),
 	}
-	file_flow_proto_msgTypes[116].OneofWrappers = []any{
+	file_flow_proto_msgTypes[106].OneofWrappers = []any{
 		(*GetEffectiveEventRuleRequest_RackId)(nil),
 		(*GetEffectiveEventRuleRequest_ComponentId)(nil),
 	}
-	file_flow_proto_msgTypes[117].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[121].OneofWrappers = []any{
+	file_flow_proto_msgTypes[107].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[111].OneofWrappers = []any{
 		(*UpdateEventRuleRequest_Metadata)(nil),
 		(*UpdateEventRuleRequest_Actions)(nil),
 	}
-	file_flow_proto_msgTypes[139].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[140].OneofWrappers = []any{
+	file_flow_proto_msgTypes[129].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[130].OneofWrappers = []any{
 		(*ScheduledOperation_PowerOn)(nil),
 		(*ScheduledOperation_PowerOff)(nil),
 		(*ScheduledOperation_PowerReset)(nil),
@@ -21929,97 +21344,97 @@ func file_flow_proto_init() {
 		(*ScheduledOperation_UpgradeFirmware)(nil),
 		(*ScheduledOperation_Ingest)(nil),
 	}
-	file_flow_proto_msgTypes[143].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[150].OneofWrappers = []any{
+	file_flow_proto_msgTypes[133].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[140].OneofWrappers = []any{
 		(*TaskScheduleScope_Types)(nil),
 		(*TaskScheduleScope_Components)(nil),
 	}
+	file_flow_proto_msgTypes[148].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[155].OneofWrappers = []any{}
 	file_flow_proto_msgTypes[158].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[165].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[168].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[169].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[173].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[175].OneofWrappers = []any{
+	file_flow_proto_msgTypes[159].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[163].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[165].OneofWrappers = []any{
 		(*OperationRunSelector_Percentage)(nil),
 	}
-	file_flow_proto_msgTypes[179].OneofWrappers = []any{
+	file_flow_proto_msgTypes[169].OneofWrappers = []any{
 		(*OperationRunSafetyGate_FailureRate)(nil),
 		(*OperationRunSafetyGate_FailureCount)(nil),
 	}
-	file_flow_proto_msgTypes[182].OneofWrappers = []any{
+	file_flow_proto_msgTypes[172].OneofWrappers = []any{
 		(*OperationRunOrderingPolicy_Random)(nil),
 		(*OperationRunOrderingPolicy_PhysicalLocation)(nil),
 	}
-	file_flow_proto_msgTypes[185].OneofWrappers = []any{
+	file_flow_proto_msgTypes[175].OneofWrappers = []any{
 		(*OperationRunPhasePolicy_Equal)(nil),
 		(*OperationRunPhasePolicy_Percentage)(nil),
 		(*OperationRunPhasePolicy_Count)(nil),
 	}
-	file_flow_proto_msgTypes[192].OneofWrappers = []any{
+	file_flow_proto_msgTypes[182].OneofWrappers = []any{
 		(*OperationRunConflictPolicy_Retry)(nil),
 	}
-	file_flow_proto_msgTypes[195].OneofWrappers = []any{
+	file_flow_proto_msgTypes[185].OneofWrappers = []any{
 		(*OperationRunOperation_UpgradeFirmware)(nil),
 	}
-	file_flow_proto_msgTypes[197].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[199].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[205].OneofWrappers = []any{
+	file_flow_proto_msgTypes[187].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[189].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[195].OneofWrappers = []any{
 		(*NVLDomainTarget_Id)(nil),
 		(*NVLDomainTarget_Name)(nil),
 		(*NVLDomainTarget_ExternalId)(nil),
 	}
-	file_flow_proto_msgTypes[206].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[207].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[208].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[211].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[212].OneofWrappers = []any{
+	file_flow_proto_msgTypes[196].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[197].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[198].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[201].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[202].OneofWrappers = []any{
 		(*PowerActualDetails_Value)(nil),
 		(*PowerActualDetails_Error)(nil),
 	}
-	file_flow_proto_msgTypes[213].OneofWrappers = []any{
+	file_flow_proto_msgTypes[203].OneofWrappers = []any{
 		(*PowerDesiredDetails_Value)(nil),
 		(*PowerDesiredDetails_Error)(nil),
 	}
-	file_flow_proto_msgTypes[215].OneofWrappers = []any{
+	file_flow_proto_msgTypes[205].OneofWrappers = []any{
 		(*PowerActionDetails_Value)(nil),
 		(*PowerActionDetails_Error)(nil),
 	}
+	file_flow_proto_msgTypes[206].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[208].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[209].OneofWrappers = []any{}
 	file_flow_proto_msgTypes[216].OneofWrappers = []any{}
 	file_flow_proto_msgTypes[218].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[219].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[226].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[228].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[230].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[239].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[240].OneofWrappers = []any{
+	file_flow_proto_msgTypes[220].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[229].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[230].OneofWrappers = []any{
 		(*FirmwareActualDetails_Value)(nil),
 		(*FirmwareActualDetails_Error)(nil),
 	}
-	file_flow_proto_msgTypes[241].OneofWrappers = []any{
+	file_flow_proto_msgTypes[231].OneofWrappers = []any{
 		(*FirmwareDesiredDetails_Value)(nil),
 		(*FirmwareDesiredDetails_Error)(nil),
 	}
-	file_flow_proto_msgTypes[243].OneofWrappers = []any{
+	file_flow_proto_msgTypes[233].OneofWrappers = []any{
 		(*FirmwareActionDetails_Value)(nil),
 		(*FirmwareActionDetails_Error)(nil),
 	}
-	file_flow_proto_msgTypes[244].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[245].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[246].OneofWrappers = []any{
+	file_flow_proto_msgTypes[234].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[235].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[236].OneofWrappers = []any{
 		(*FirmwareRequestedTargets_Shared)(nil),
 		(*FirmwareRequestedTargets_ByType)(nil),
 	}
-	file_flow_proto_msgTypes[250].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[251].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[257].OneofWrappers = []any{}
-	file_flow_proto_msgTypes[259].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[240].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[241].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[247].OneofWrappers = []any{}
+	file_flow_proto_msgTypes[249].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_flow_proto_rawDesc), len(file_flow_proto_rawDesc)),
 			NumEnums:      37,
-			NumMessages:   260,
+			NumMessages:   250,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

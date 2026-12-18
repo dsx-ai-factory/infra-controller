@@ -17,7 +17,6 @@ import (
 	identifier "github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/Identifier"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/devicetypes"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/inventoryobjects/component"
-	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/inventoryobjects/nvldomain"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/inventoryobjects/rack"
 )
 
@@ -65,12 +64,6 @@ type Manager interface {
 	GetAllDrifts(ctx context.Context) ([]inventorystore.ComponentDrift, error)
 
 	// NVL Domain operations
-	GetNVLDomain(ctx context.Context, id identifier.Identifier) (*nvldomain.NVLDomain, error)
-	CreateNVLDomain(ctx context.Context, nvlDomain *nvldomain.NVLDomain) (uuid.UUID, error)
-	AttachRacksToNVLDomain(ctx context.Context, nvlDomainID identifier.Identifier, rackIDs []identifier.Identifier) error
-	DetachRacksFromNVLDomain(ctx context.Context, rackIDs []identifier.Identifier) error
-	GetListOfNVLDomains(ctx context.Context, info dbquery.StringQueryInfo, pagination *dbquery.Pagination, options ...nvldomain.ListOptions) ([]*nvldomain.NVLDomain, int32, error)
-	GetRacksForNVLDomain(ctx context.Context, nvlDomainID identifier.Identifier, withComponents bool) ([]*rack.Rack, error)
 }
 
 // ManagerImpl implements the Manager interface.
@@ -183,36 +176,6 @@ func (m *ManagerImpl) GetComponentsByExternalIDs(ctx context.Context, externalID
 // deletion so task details can still name their recorded inventory targets.
 func (m *ManagerImpl) GetComponentIdentitiesByIDsIncludingDeleted(ctx context.Context, ids []uuid.UUID) ([]component.Identity, error) {
 	return m.store.GetComponentIdentitiesByIDsIncludingDeleted(ctx, ids)
-}
-
-// CreateNVLDomain creates a new NVL domain.
-func (m *ManagerImpl) CreateNVLDomain(ctx context.Context, nvlDomain *nvldomain.NVLDomain) (uuid.UUID, error) {
-	return m.store.CreateNVLDomain(ctx, nvlDomain)
-}
-
-// AttachRacksToNVLDomain attaches racks to an NVL domain.
-func (m *ManagerImpl) AttachRacksToNVLDomain(ctx context.Context, nvlDomainID identifier.Identifier, rackIDs []identifier.Identifier) error {
-	return m.store.AttachRacksToNVLDomain(ctx, nvlDomainID, rackIDs)
-}
-
-// DetachRacksFromNVLDomain detaches racks from their NVL domain.
-func (m *ManagerImpl) DetachRacksFromNVLDomain(ctx context.Context, rackIDs []identifier.Identifier) error {
-	return m.store.DetachRacksFromNVLDomain(ctx, rackIDs)
-}
-
-// GetNVLDomain resolves a domain by its typed identity.
-func (m *ManagerImpl) GetNVLDomain(ctx context.Context, id identifier.Identifier) (*nvldomain.NVLDomain, error) {
-	return m.store.GetNVLDomain(ctx, id)
-}
-
-// GetListOfNVLDomains lists NVL domains matching the given criteria.
-func (m *ManagerImpl) GetListOfNVLDomains(ctx context.Context, info dbquery.StringQueryInfo, pagination *dbquery.Pagination, options ...nvldomain.ListOptions) ([]*nvldomain.NVLDomain, int32, error) {
-	return m.store.GetListOfNVLDomains(ctx, info, pagination, options...)
-}
-
-// GetRacksForNVLDomain retrieves all racks belonging to an NVL domain.
-func (m *ManagerImpl) GetRacksForNVLDomain(ctx context.Context, nvlDomainID identifier.Identifier, withComponents bool) ([]*rack.Rack, error) {
-	return m.store.GetRacksForNVLDomain(ctx, nvlDomainID, withComponents)
 }
 
 // AddComponent creates a single component in the database and returns its UUID.

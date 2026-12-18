@@ -563,7 +563,6 @@ func TestBMCFrom(t *testing.T) {
 }
 
 func TestComponentConverter(t *testing.T) {
-	domainID := uuid.New()
 	observedAt := time.Date(2026, time.September, 28, 12, 0, 0, 0, time.UTC)
 	health := &types.HealthReport{
 		Source:     "aggregate-host-health",
@@ -582,9 +581,8 @@ func TestComponentConverter(t *testing.T) {
 			TrayIndex: 12,
 			HostID:    0,
 		},
-		BmcsByType:  make(map[devicetypes.BMCType][]bmc.BMC),
-		NVLDomainID: domainID,
-		Health:      health,
+		BmcsByType: make(map[devicetypes.BMCType][]bmc.BMC),
+		Health:     health,
 	}
 
 	sharedP := pb.Component{
@@ -614,9 +612,6 @@ func TestComponentConverter(t *testing.T) {
 		},
 	}
 
-	// Flow reports a component's Domain from Core membership, not its rack.
-	fromProto := shared
-	fromProto.NVLDomainID = uuid.Nil
 	testCases := map[string]struct {
 		source     *component.Component
 		sourceP    *pb.Component
@@ -627,7 +622,7 @@ func TestComponentConverter(t *testing.T) {
 		"valid": {
 			source:     &shared,
 			sourceP:    &sharedP,
-			converted:  &fromProto,
+			converted:  &shared,
 			convertedP: &sharedP,
 		},
 		"nil": {
@@ -641,12 +636,6 @@ func TestComponentConverter(t *testing.T) {
 				Info: &pb.DeviceInfo{Id: &pb.UUID{Id: "not-a-uuid"}},
 			},
 			wantErr: "component info.id",
-		},
-		"malformed domain ID": {
-			sourceP: &pb.Component{
-				NvlDomainId: &pb.UUID{Id: "not-a-uuid"},
-			},
-			wantErr: "component nvl_domain_id",
 		},
 	}
 
@@ -781,7 +770,6 @@ func TestRackTopology(t *testing.T) {
 }
 
 func TestRackConverter(t *testing.T) {
-	domainID := uuid.New()
 	observedAt := time.Date(2026, time.September, 28, 12, 0, 0, 0, time.UTC)
 	health := &types.HealthReport{
 		Source:     "rack-aggregate-health",
@@ -799,7 +787,6 @@ func TestRackConverter(t *testing.T) {
 			Position:   "Row 12",
 		},
 		Components:      make([]component.Component, 0),
-		NVLDomainID:     domainID,
 		OperationStatus: types.PhaseError,
 		Health:          health,
 	}
@@ -831,8 +818,6 @@ func TestRackConverter(t *testing.T) {
 	}
 	fromProto := shared
 	fromProto.OperationStatus = types.PhaseUnknown
-	// Flow reports a rack's Domains from Core membership, not the rack row.
-	fromProto.NVLDomainID = uuid.Nil
 	testCases := map[string]struct {
 		source     *rack.Rack
 		sourceP    *pb.Rack
@@ -858,15 +843,6 @@ func TestRackConverter(t *testing.T) {
 			},
 			wantErr: "rack info.id",
 		},
-		"mixed valid and malformed domain IDs": {
-			sourceP: &pb.Rack{
-				NvlDomainIds: []*pb.UUID{
-					{Id: domainID.String()},
-					{Id: "not-a-uuid"},
-				},
-			},
-			wantErr: "rack nvl_domain_ids entry 1",
-		},
 		"malformed nested component ID": {
 			sourceP: &pb.Rack{
 				Components: []*pb.Component{
@@ -890,31 +866,6 @@ func TestRackConverter(t *testing.T) {
 			assert.Equal(t, testCase.convertedP, RackTo(testCase.source))
 		})
 	}
-}
-
-func TestRackFrom(t *testing.T) {
-	t.Run("propagates Domain to nested components", func(t *testing.T) {
-		domainID := uuid.New()
-		explicitComponentDomainID := uuid.New()
-		componentID := uuid.New()
-
-		fromProto, err := RackFrom(&pb.Rack{
-			Info:         &pb.DeviceInfo{Id: UUIDTo(uuid.New())},
-			NvlDomainIds: UUIDsTo([]uuid.UUID{domainID, uuid.New()}),
-			Components: []*pb.Component{
-				{Info: &pb.DeviceInfo{Id: UUIDTo(componentID)}},
-				{
-					Info:        &pb.DeviceInfo{Id: UUIDTo(uuid.New())},
-					NvlDomainId: UUIDTo(explicitComponentDomainID),
-				},
-			},
-		})
-		require.NoError(t, err)
-		require.Len(t, fromProto.Components, 2)
-		assert.Equal(t, domainID, fromProto.NVLDomainID)
-		assert.Equal(t, domainID, fromProto.Components[0].NVLDomainID)
-		assert.Equal(t, explicitComponentDomainID, fromProto.Components[1].NVLDomainID)
-	})
 }
 
 func TestOrderByTo(t *testing.T) {

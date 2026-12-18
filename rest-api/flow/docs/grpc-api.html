@@ -207,10 +207,6 @@
                 </li>
 
                 <li>
-                  <a href="#v1.AttachRacksToNVLDomainRequest"><span class="badge">M</span>AttachRacksToNVLDomainRequest</a>
-                </li>
-
-                <li>
                   <a href="#v1.BMCInfo"><span class="badge">M</span>BMCInfo</a>
                 </li>
 
@@ -299,14 +295,6 @@
                 </li>
 
                 <li>
-                  <a href="#v1.CreateNVLDomainRequest"><span class="badge">M</span>CreateNVLDomainRequest</a>
-                </li>
-
-                <li>
-                  <a href="#v1.CreateNVLDomainResponse"><span class="badge">M</span>CreateNVLDomainResponse</a>
-                </li>
-
-                <li>
                   <a href="#v1.CreateOperationRuleRequest"><span class="badge">M</span>CreateOperationRuleRequest</a>
                 </li>
 
@@ -364,10 +352,6 @@
 
                 <li>
                   <a href="#v1.DeleteTaskScheduleRequest"><span class="badge">M</span>DeleteTaskScheduleRequest</a>
-                </li>
-
-                <li>
-                  <a href="#v1.DetachRacksFromNVLDomainRequest"><span class="badge">M</span>DetachRacksFromNVLDomainRequest</a>
                 </li>
 
                 <li>
@@ -551,14 +535,6 @@
                 </li>
 
                 <li>
-                  <a href="#v1.GetListOfNVLDomainsRequest"><span class="badge">M</span>GetListOfNVLDomainsRequest</a>
-                </li>
-
-                <li>
-                  <a href="#v1.GetListOfNVLDomainsResponse"><span class="badge">M</span>GetListOfNVLDomainsResponse</a>
-                </li>
-
-                <li>
                   <a href="#v1.GetListOfNVLinkDomainsRequest"><span class="badge">M</span>GetListOfNVLinkDomainsRequest</a>
                 </li>
 
@@ -631,14 +607,6 @@
                 </li>
 
                 <li>
-                  <a href="#v1.GetRacksForNVLDomainRequest"><span class="badge">M</span>GetRacksForNVLDomainRequest</a>
-                </li>
-
-                <li>
-                  <a href="#v1.GetRacksForNVLDomainResponse"><span class="badge">M</span>GetRacksForNVLDomainResponse</a>
-                </li>
-
-                <li>
                   <a href="#v1.GetTaskScheduleRequest"><span class="badge">M</span>GetTaskScheduleRequest</a>
                 </li>
 
@@ -676,10 +644,6 @@
 
                 <li>
                   <a href="#v1.HealthReport"><span class="badge">M</span>HealthReport</a>
-                </li>
-
-                <li>
-                  <a href="#v1.Identifier"><span class="badge">M</span>Identifier</a>
                 </li>
 
                 <li>
@@ -752,10 +716,6 @@
 
                 <li>
                   <a href="#v1.Location"><span class="badge">M</span>Location</a>
-                </li>
-
-                <li>
-                  <a href="#v1.NVLDomain"><span class="badge">M</span>NVLDomain</a>
                 </li>
 
                 <li>
@@ -1630,37 +1590,6 @@ Omitted pairs retain configured credential lookup. </p></td>
 
 
 
-        <h3 id="v1.AttachRacksToNVLDomainRequest">AttachRacksToNVLDomainRequest</h3>
-        <p></p>
-
-
-          <table class="field-table">
-            <thead>
-              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
-            </thead>
-            <tbody>
-
-                <tr>
-                  <td>nvl_domain_identifier</td>
-                  <td><a href="#v1.Identifier">Identifier</a></td>
-                  <td></td>
-                  <td><p> </p></td>
-                </tr>
-
-                <tr>
-                  <td>rack_identifiers</td>
-                  <td><a href="#v1.Identifier">Identifier</a></td>
-                  <td>repeated</td>
-                  <td><p> </p></td>
-                </tr>
-
-            </tbody>
-          </table>
-
-
-
-
-
         <h3 id="v1.BMCInfo">BMCInfo</h3>
         <p></p>
 
@@ -2013,13 +1942,6 @@ not returned as a conflict against the proposed replacement operation. </p></td>
                   <td><a href="#v1.LeakStatus">LeakStatus</a></td>
                   <td></td>
                   <td><p>Coolant leak detection status (set by the leak-detection loop) </p></td>
-                </tr>
-
-                <tr>
-                  <td>nvl_domain_id</td>
-                  <td><a href="#v1.UUID">UUID</a></td>
-                  <td></td>
-                  <td><p>Not set on responses: Core NVLink Domain IDs are strings, see nvl_domain_external_id </p></td>
                 </tr>
 
                 <tr>
@@ -2485,54 +2407,6 @@ these defined count phases. </p></td>
 
 
 
-        <h3 id="v1.CreateNVLDomainRequest">CreateNVLDomainRequest</h3>
-        <p></p>
-
-
-          <table class="field-table">
-            <thead>
-              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
-            </thead>
-            <tbody>
-
-                <tr>
-                  <td>nvl_domain</td>
-                  <td><a href="#v1.NVLDomain">NVLDomain</a></td>
-                  <td></td>
-                  <td><p> </p></td>
-                </tr>
-
-            </tbody>
-          </table>
-
-
-
-
-
-        <h3 id="v1.CreateNVLDomainResponse">CreateNVLDomainResponse</h3>
-        <p></p>
-
-
-          <table class="field-table">
-            <thead>
-              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
-            </thead>
-            <tbody>
-
-                <tr>
-                  <td>id</td>
-                  <td><a href="#v1.UUID">UUID</a></td>
-                  <td></td>
-                  <td><p> </p></td>
-                </tr>
-
-            </tbody>
-          </table>
-
-
-
-
-
         <h3 id="v1.CreateOperationRuleRequest">CreateOperationRuleRequest</h3>
         <p></p>
 
@@ -2947,30 +2821,6 @@ registered by Flow. Supported value: &#34;hardware.leak.detected&#34;. </p></td>
                   <td>id</td>
                   <td><a href="#v1.UUID">UUID</a></td>
                   <td></td>
-                  <td><p> </p></td>
-                </tr>
-
-            </tbody>
-          </table>
-
-
-
-
-
-        <h3 id="v1.DetachRacksFromNVLDomainRequest">DetachRacksFromNVLDomainRequest</h3>
-        <p></p>
-
-
-          <table class="field-table">
-            <thead>
-              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
-            </thead>
-            <tbody>
-
-                <tr>
-                  <td>rack_identifiers</td>
-                  <td><a href="#v1.Identifier">Identifier</a></td>
-                  <td>repeated</td>
                   <td><p> </p></td>
                 </tr>
 
@@ -4664,68 +4514,6 @@ backend applies the update. </p></td>
 
 
 
-        <h3 id="v1.GetListOfNVLDomainsRequest">GetListOfNVLDomainsRequest</h3>
-        <p></p>
-
-
-          <table class="field-table">
-            <thead>
-              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
-            </thead>
-            <tbody>
-
-                <tr>
-                  <td>info</td>
-                  <td><a href="#v1.StringQueryInfo">StringQueryInfo</a></td>
-                  <td></td>
-                  <td><p> </p></td>
-                </tr>
-
-                <tr>
-                  <td>pagination</td>
-                  <td><a href="#v1.Pagination">Pagination</a></td>
-                  <td>optional</td>
-                  <td><p>Results are ordered by name ascending, then UUID ascending. </p></td>
-                </tr>
-
-            </tbody>
-          </table>
-
-
-
-
-
-        <h3 id="v1.GetListOfNVLDomainsResponse">GetListOfNVLDomainsResponse</h3>
-        <p></p>
-
-
-          <table class="field-table">
-            <thead>
-              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
-            </thead>
-            <tbody>
-
-                <tr>
-                  <td>nvl_domains</td>
-                  <td><a href="#v1.NVLDomain">NVLDomain</a></td>
-                  <td>repeated</td>
-                  <td><p> </p></td>
-                </tr>
-
-                <tr>
-                  <td>total</td>
-                  <td><a href="#int32">int32</a></td>
-                  <td></td>
-                  <td><p> </p></td>
-                </tr>
-
-            </tbody>
-          </table>
-
-
-
-
-
         <h3 id="v1.GetListOfNVLinkDomainsRequest">GetListOfNVLinkDomainsRequest</h3>
         <p></p>
 
@@ -5264,54 +5052,6 @@ and returns OperationRun.stats. </p></td>
 
 
 
-        <h3 id="v1.GetRacksForNVLDomainRequest">GetRacksForNVLDomainRequest</h3>
-        <p></p>
-
-
-          <table class="field-table">
-            <thead>
-              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
-            </thead>
-            <tbody>
-
-                <tr>
-                  <td>nvl_domain_identifier</td>
-                  <td><a href="#v1.Identifier">Identifier</a></td>
-                  <td></td>
-                  <td><p> </p></td>
-                </tr>
-
-            </tbody>
-          </table>
-
-
-
-
-
-        <h3 id="v1.GetRacksForNVLDomainResponse">GetRacksForNVLDomainResponse</h3>
-        <p></p>
-
-
-          <table class="field-table">
-            <thead>
-              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
-            </thead>
-            <tbody>
-
-                <tr>
-                  <td>racks</td>
-                  <td><a href="#v1.Rack">Rack</a></td>
-                  <td>repeated</td>
-                  <td><p> </p></td>
-                </tr>
-
-            </tbody>
-          </table>
-
-
-
-
-
         <h3 id="v1.GetTaskScheduleRequest">GetTaskScheduleRequest</h3>
         <p></p>
 
@@ -5612,37 +5352,6 @@ and returns OperationRun.stats. </p></td>
                   <td>alerts</td>
                   <td><a href="#v1.HealthProbeAlert">HealthProbeAlert</a></td>
                   <td>repeated</td>
-                  <td><p> </p></td>
-                </tr>
-
-            </tbody>
-          </table>
-
-
-
-
-
-        <h3 id="v1.Identifier">Identifier</h3>
-        <p></p>
-
-
-          <table class="field-table">
-            <thead>
-              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
-            </thead>
-            <tbody>
-
-                <tr>
-                  <td>id</td>
-                  <td><a href="#v1.UUID">UUID</a></td>
-                  <td></td>
-                  <td><p> </p></td>
-                </tr>
-
-                <tr>
-                  <td>name</td>
-                  <td><a href="#string">string</a></td>
-                  <td></td>
                   <td><p> </p></td>
                 </tr>
 
@@ -6287,44 +5996,6 @@ accept this flag. </p></td>
                   <td>position</td>
                   <td><a href="#string">string</a></td>
                   <td></td>
-                  <td><p> </p></td>
-                </tr>
-
-            </tbody>
-          </table>
-
-
-
-
-
-        <h3 id="v1.NVLDomain">NVLDomain</h3>
-        <p></p>
-
-
-          <table class="field-table">
-            <thead>
-              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
-            </thead>
-            <tbody>
-
-                <tr>
-                  <td>identifier</td>
-                  <td><a href="#v1.Identifier">Identifier</a></td>
-                  <td></td>
-                  <td><p> </p></td>
-                </tr>
-
-                <tr>
-                  <td>external_id</td>
-                  <td><a href="#string">string</a></td>
-                  <td>optional</td>
-                  <td><p> </p></td>
-                </tr>
-
-                <tr>
-                  <td>nmxc_cluster_id</td>
-                  <td><a href="#string">string</a></td>
-                  <td>optional</td>
                   <td><p> </p></td>
                 </tr>
 
@@ -8895,13 +8566,6 @@ conflict_strategy is CONFLICT_STRATEGY_QUEUE. </p></td>
                   <td><a href="#v1.Component">Component</a></td>
                   <td>repeated</td>
                   <td><p> </p></td>
-                </tr>
-
-                <tr>
-                  <td>nvl_domain_ids</td>
-                  <td><a href="#v1.UUID">UUID</a></td>
-                  <td>repeated</td>
-                  <td><p>Not set on responses: Core NVLink Domain IDs are strings, see nvl_domain_external_ids </p></td>
                 </tr>
 
                 <tr>
@@ -13109,45 +12773,10 @@ uncertain submissions are never automatically repeated. No reprovisioning.</p></
               </tr>
 
               <tr>
-                <td>CreateNVLDomain</td>
-                <td><a href="#v1.CreateNVLDomainRequest">CreateNVLDomainRequest</a></td>
-                <td><a href="#v1.CreateNVLDomainResponse">CreateNVLDomainResponse</a></td>
-                <td><p>NVL Domain</p></td>
-              </tr>
-
-              <tr>
-                <td>AttachRacksToNVLDomain</td>
-                <td><a href="#v1.AttachRacksToNVLDomainRequest">AttachRacksToNVLDomainRequest</a></td>
-                <td><a href="https://protobuf.dev/reference/protobuf/google.protobuf/">.google.protobuf.Empty</a></td>
-                <td><p></p></td>
-              </tr>
-
-              <tr>
-                <td>DetachRacksFromNVLDomain</td>
-                <td><a href="#v1.DetachRacksFromNVLDomainRequest">DetachRacksFromNVLDomainRequest</a></td>
-                <td><a href="https://protobuf.dev/reference/protobuf/google.protobuf/">.google.protobuf.Empty</a></td>
-                <td><p></p></td>
-              </tr>
-
-              <tr>
-                <td>GetListOfNVLDomains</td>
-                <td><a href="#v1.GetListOfNVLDomainsRequest">GetListOfNVLDomainsRequest</a></td>
-                <td><a href="#v1.GetListOfNVLDomainsResponse">GetListOfNVLDomainsResponse</a></td>
-                <td><p></p></td>
-              </tr>
-
-              <tr>
-                <td>GetRacksForNVLDomain</td>
-                <td><a href="#v1.GetRacksForNVLDomainRequest">GetRacksForNVLDomainRequest</a></td>
-                <td><a href="#v1.GetRacksForNVLDomainResponse">GetRacksForNVLDomainResponse</a></td>
-                <td><p></p></td>
-              </tr>
-
-              <tr>
                 <td>GetNVLinkDomain</td>
                 <td><a href="#v1.GetNVLinkDomainRequest">GetNVLinkDomainRequest</a></td>
                 <td><a href="#v1.GetNVLinkDomainResponse">GetNVLinkDomainResponse</a></td>
-                <td><p></p></td>
+                <td><p>NVL Domain</p></td>
               </tr>
 
               <tr>

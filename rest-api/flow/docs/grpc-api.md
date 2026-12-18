@@ -12,7 +12,6 @@
   - [AddTaskScheduleScopeResponse](#v1-AddTaskScheduleScopeResponse)
   - [AdvanceOperationRunPhaseRequest](#v1-AdvanceOperationRunPhaseRequest)
   - [AssociateRuleWithRackRequest](#v1-AssociateRuleWithRackRequest)
-  - [AttachRacksToNVLDomainRequest](#v1-AttachRacksToNVLDomainRequest)
   - [BMCInfo](#v1-BMCInfo)
   - [BringUpRackRequest](#v1-BringUpRackRequest)
   - [BuildInfo](#v1-BuildInfo)
@@ -35,8 +34,6 @@
   - [CreateEventRuleRequest](#v1-CreateEventRuleRequest)
   - [CreateExpectedRackRequest](#v1-CreateExpectedRackRequest)
   - [CreateExpectedRackResponse](#v1-CreateExpectedRackResponse)
-  - [CreateNVLDomainRequest](#v1-CreateNVLDomainRequest)
-  - [CreateNVLDomainResponse](#v1-CreateNVLDomainResponse)
   - [CreateOperationRuleRequest](#v1-CreateOperationRuleRequest)
   - [CreateOperationRuleResponse](#v1-CreateOperationRuleResponse)
   - [CreateOperationRunRequest](#v1-CreateOperationRunRequest)
@@ -52,7 +49,6 @@
   - [DeleteRackRequest](#v1-DeleteRackRequest)
   - [DeleteRackResponse](#v1-DeleteRackResponse)
   - [DeleteTaskScheduleRequest](#v1-DeleteTaskScheduleRequest)
-  - [DetachRacksFromNVLDomainRequest](#v1-DetachRacksFromNVLDomainRequest)
   - [DeviceCredentialOverrides](#v1-DeviceCredentialOverrides)
   - [DeviceInfo](#v1-DeviceInfo)
   - [DeviceLogin](#v1-DeviceLogin)
@@ -98,8 +94,6 @@
   - [GetEffectiveEventRuleRequest](#v1-GetEffectiveEventRuleRequest)
   - [GetEventRuleBindingRequest](#v1-GetEventRuleBindingRequest)
   - [GetEventRuleRequest](#v1-GetEventRuleRequest)
-  - [GetListOfNVLDomainsRequest](#v1-GetListOfNVLDomainsRequest)
-  - [GetListOfNVLDomainsResponse](#v1-GetListOfNVLDomainsResponse)
   - [GetListOfNVLinkDomainsRequest](#v1-GetListOfNVLinkDomainsRequest)
   - [GetListOfNVLinkDomainsResponse](#v1-GetListOfNVLinkDomainsResponse)
   - [GetListOfRacksRequest](#v1-GetListOfRacksRequest)
@@ -118,8 +112,6 @@
   - [GetRackPowerDetailsResponse](#v1-GetRackPowerDetailsResponse)
   - [GetRackRuleAssociationRequest](#v1-GetRackRuleAssociationRequest)
   - [GetRackRuleAssociationResponse](#v1-GetRackRuleAssociationResponse)
-  - [GetRacksForNVLDomainRequest](#v1-GetRacksForNVLDomainRequest)
-  - [GetRacksForNVLDomainResponse](#v1-GetRacksForNVLDomainResponse)
   - [GetTaskScheduleRequest](#v1-GetTaskScheduleRequest)
   - [GetTasksByIDsRequest](#v1-GetTasksByIDsRequest)
   - [GetTasksByIDsResponse](#v1-GetTasksByIDsResponse)
@@ -130,7 +122,6 @@
   - [HealthProbeAlert](#v1-HealthProbeAlert)
   - [HealthProbeSuccess](#v1-HealthProbeSuccess)
   - [HealthReport](#v1-HealthReport)
-  - [Identifier](#v1-Identifier)
   - [IngestRackRequest](#v1-IngestRackRequest)
   - [ListEventRulesRequest](#v1-ListEventRulesRequest)
   - [ListEventRulesResponse](#v1-ListEventRulesResponse)
@@ -149,7 +140,6 @@
   - [ListTasksRequest](#v1-ListTasksRequest)
   - [ListTasksResponse](#v1-ListTasksResponse)
   - [Location](#v1-Location)
-  - [NVLDomain](#v1-NVLDomain)
   - [NVLDomainTarget](#v1-NVLDomainTarget)
   - [NVLDomainTargets](#v1-NVLDomainTargets)
   - [NVLinkDomain](#v1-NVLinkDomain)
@@ -393,15 +383,6 @@ AddTaskScheduleScopeResponse returns the newly created scope entries.
 | rack_id | [UUID](#v1-UUID) |  |  |
 | rule_id | [UUID](#v1-UUID) |  |  |
 
-<a name="v1-AttachRacksToNVLDomainRequest"></a>
-
-### AttachRacksToNVLDomainRequest
-
-| Field | Type | Label | Description |
-| ----- | ---- | ----- | ----------- |
-| nvl_domain_identifier | [Identifier](#v1-Identifier) |  |  |
-| rack_identifiers | [Identifier](#v1-Identifier) | repeated |  |
-
 <a name="v1-BMCInfo"></a>
 
 ### BMCInfo
@@ -510,7 +491,6 @@ An empty list means no conflicts were detected.
 | power_state | [string](#string) |  | Current power state (synced from external system by inventory loop) |
 | status | [ComponentOperationStatus](#v1-ComponentOperationStatus) |  |  |
 | leak_status | [LeakStatus](#v1-LeakStatus) |  | Coolant leak detection status (set by the leak-detection loop) |
-| nvl_domain_id | [UUID](#v1-UUID) |  | Not set on responses: Core NVLink Domain IDs are strings, see nvl_domain_external_id |
 | task_stats | [TaskStats](#v1-TaskStats) |  | Active Tasks that explicitly target this component. |
 | rack_external_id | [string](#string) |  |  |
 | leak_handling_status | [LeakHandlingStatus](#v1-LeakHandlingStatus) |  | Flow&#39;s leakage-handling status for this component. |
@@ -646,22 +626,6 @@ ComponentsForType contains resolved component UUIDs of one component type.
 <a name="v1-CreateExpectedRackResponse"></a>
 
 ### CreateExpectedRackResponse
-
-| Field | Type | Label | Description |
-| ----- | ---- | ----- | ----------- |
-| id | [UUID](#v1-UUID) |  |  |
-
-<a name="v1-CreateNVLDomainRequest"></a>
-
-### CreateNVLDomainRequest
-
-| Field | Type | Label | Description |
-| ----- | ---- | ----- | ----------- |
-| nvl_domain | [NVLDomain](#v1-NVLDomain) |  |  |
-
-<a name="v1-CreateNVLDomainResponse"></a>
-
-### CreateNVLDomainResponse
 
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
@@ -809,14 +773,6 @@ scope entries. In-flight tasks are not cancelled.
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
 | id | [UUID](#v1-UUID) |  |  |
-
-<a name="v1-DetachRacksFromNVLDomainRequest"></a>
-
-### DetachRacksFromNVLDomainRequest
-
-| Field | Type | Label | Description |
-| ----- | ---- | ----- | ----------- |
-| rack_identifiers | [Identifier](#v1-Identifier) | repeated |  |
 
 <a name="v1-DeviceCredentialOverrides"></a>
 
@@ -1334,24 +1290,6 @@ GetComponents - retrieves components from local database
 | ----- | ---- | ----- | ----------- |
 | rule_id | [UUID](#v1-UUID) |  |  |
 
-<a name="v1-GetListOfNVLDomainsRequest"></a>
-
-### GetListOfNVLDomainsRequest
-
-| Field | Type | Label | Description |
-| ----- | ---- | ----- | ----------- |
-| info | [StringQueryInfo](#v1-StringQueryInfo) |  |  |
-| pagination | [Pagination](#v1-Pagination) | optional | Results are ordered by name ascending, then UUID ascending. |
-
-<a name="v1-GetListOfNVLDomainsResponse"></a>
-
-### GetListOfNVLDomainsResponse
-
-| Field | Type | Label | Description |
-| ----- | ---- | ----- | ----------- |
-| nvl_domains | [NVLDomain](#v1-NVLDomain) | repeated |  |
-| total | [int32](#int32) |  |  |
-
 <a name="v1-GetListOfNVLinkDomainsRequest"></a>
 
 ### GetListOfNVLinkDomainsRequest
@@ -1536,22 +1474,6 @@ members, tasks, recorded target selections or actions.
 | ----- | ---- | ----- | ----------- |
 | rule_id | [UUID](#v1-UUID) |  | Empty if no association exists |
 
-<a name="v1-GetRacksForNVLDomainRequest"></a>
-
-### GetRacksForNVLDomainRequest
-
-| Field | Type | Label | Description |
-| ----- | ---- | ----- | ----------- |
-| nvl_domain_identifier | [Identifier](#v1-Identifier) |  |  |
-
-<a name="v1-GetRacksForNVLDomainResponse"></a>
-
-### GetRacksForNVLDomainResponse
-
-| Field | Type | Label | Description |
-| ----- | ---- | ----- | ----------- |
-| racks | [Rack](#v1-Rack) | repeated |  |
-
 <a name="v1-GetTaskScheduleRequest"></a>
 
 ### GetTaskScheduleRequest
@@ -1658,15 +1580,6 @@ HealthReport is Flow&#39;s latest synchronized snapshot of Core aggregate health
 | observed_at | [google.protobuf.Timestamp](https://protobuf.dev/reference/protobuf/google.protobuf/) | optional |  |
 | successes | [HealthProbeSuccess](#v1-HealthProbeSuccess) | repeated |  |
 | alerts | [HealthProbeAlert](#v1-HealthProbeAlert) | repeated |  |
-
-<a name="v1-Identifier"></a>
-
-### Identifier
-
-| Field | Type | Label | Description |
-| ----- | ---- | ----- | ----------- |
-| id | [UUID](#v1-UUID) |  |  |
-| name | [string](#string) |  |  |
 
 <a name="v1-IngestRackRequest"></a>
 
@@ -1860,16 +1773,6 @@ every Task is returned subject to pagination.
 | datacenter | [string](#string) |  |  |
 | room | [string](#string) |  |  |
 | position | [string](#string) |  |  |
-
-<a name="v1-NVLDomain"></a>
-
-### NVLDomain
-
-| Field | Type | Label | Description |
-| ----- | ---- | ----- | ----------- |
-| identifier | [Identifier](#v1-Identifier) |  |  |
-| external_id | [string](#string) | optional |  |
-| nmxc_cluster_id | [string](#string) | optional |  |
 
 <a name="v1-NVLDomainTarget"></a>
 
@@ -2615,7 +2518,6 @@ QueueOptions controls how a task behaves when a conflict is detected.
 | info | [DeviceInfo](#v1-DeviceInfo) |  |  |
 | location | [Location](#v1-Location) |  |  |
 | components | [Component](#v1-Component) | repeated |  |
-| nvl_domain_ids | [UUID](#v1-UUID) | repeated | Not set on responses: Core NVLink Domain IDs are strings, see nvl_domain_external_ids |
 | task_stats | [TaskStats](#v1-TaskStats) |  | All active Tasks on this rack, including component-scoped Tasks. |
 | external_id | [string](#string) |  |  |
 | operation_status | [Phase](#v1-Phase) |  | Operability phase aggregated from component phases. |
@@ -3864,12 +3766,7 @@ Task kinds include rack lifecycle work not represented by OperationType.
 | PatchComponent | [PatchComponentRequest](#v1-PatchComponentRequest) | [PatchComponentResponse](#v1-PatchComponentResponse) |  |
 | DeleteComponent | [DeleteComponentRequest](#v1-DeleteComponentRequest) | [DeleteComponentResponse](#v1-DeleteComponentResponse) |  |
 | PurgeComponent | [PurgeComponentRequest](#v1-PurgeComponentRequest) | [PurgeComponentResponse](#v1-PurgeComponentResponse) |  |
-| CreateNVLDomain | [CreateNVLDomainRequest](#v1-CreateNVLDomainRequest) | [CreateNVLDomainResponse](#v1-CreateNVLDomainResponse) | NVL Domain |
-| AttachRacksToNVLDomain | [AttachRacksToNVLDomainRequest](#v1-AttachRacksToNVLDomainRequest) | [.google.protobuf.Empty](https://protobuf.dev/reference/protobuf/google.protobuf/) |  |
-| DetachRacksFromNVLDomain | [DetachRacksFromNVLDomainRequest](#v1-DetachRacksFromNVLDomainRequest) | [.google.protobuf.Empty](https://protobuf.dev/reference/protobuf/google.protobuf/) |  |
-| GetListOfNVLDomains | [GetListOfNVLDomainsRequest](#v1-GetListOfNVLDomainsRequest) | [GetListOfNVLDomainsResponse](#v1-GetListOfNVLDomainsResponse) |  |
-| GetRacksForNVLDomain | [GetRacksForNVLDomainRequest](#v1-GetRacksForNVLDomainRequest) | [GetRacksForNVLDomainResponse](#v1-GetRacksForNVLDomainResponse) |  |
-| GetNVLinkDomain | [GetNVLinkDomainRequest](#v1-GetNVLinkDomainRequest) | [GetNVLinkDomainResponse](#v1-GetNVLinkDomainResponse) |  |
+| GetNVLinkDomain | [GetNVLinkDomainRequest](#v1-GetNVLinkDomainRequest) | [GetNVLinkDomainResponse](#v1-GetNVLinkDomainResponse) | NVL Domain |
 | GetListOfNVLinkDomains | [GetListOfNVLinkDomainsRequest](#v1-GetListOfNVLinkDomainsRequest) | [GetListOfNVLinkDomainsResponse](#v1-GetListOfNVLinkDomainsResponse) |  |
 | DeleteNVLinkDomain | [DeleteNVLinkDomainRequest](#v1-DeleteNVLinkDomainRequest) | [.google.protobuf.Empty](https://protobuf.dev/reference/protobuf/google.protobuf/) | Requests deletion of a Core-owned domain from Core. The domain stays listed, with deletion_requested_at set, until Core completes removal. |
 | ListTasks | [ListTasksRequest](#v1-ListTasksRequest) | [ListTasksResponse](#v1-ListTasksResponse) | Tasks |
