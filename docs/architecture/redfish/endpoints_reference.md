@@ -13,9 +13,9 @@ Field importance levels:
 
 <Warning title="libredfish deprecation">
 
-NICo v2.5 deprecates the `libredfish` backend. It remains the supported default during the migration to the BMC Driver Platform. Once the migration is complete, NICo will remove `libredfish` and the temporary `bmc_backend` configuration key.
+NICo v2.5 deprecates the `libredfish` backend. Starting with NICo v2.6, `bmc_backend` defaults to `"drivers"`. NICo v2.5 defaults to `"libredfish"`. A site can set `bmc_backend = "libredfish"` to keep the deprecated backend during the migration to the BMC Driver Platform. Once the migration is complete, NICo will remove `libredfish` and the temporary `bmc_backend` configuration key.
 
-Preview driver selection, then verify BMC connectivity with `bmc_backend = "drivers"` in a test deployment before rolling it out to production. For hardware qualification, refer to [Adding Support for New Hardware](../../development/new_hardware_support.md).
+Before a site that does not set `bmc_backend` upgrades to NICo v2.6, preview driver selection, then verify BMC connectivity with `bmc_backend = "drivers"` in a test deployment. For hardware qualification, refer to [Adding Support for New Hardware](../../development/new_hardware_support.md).
 
 </Warning>
 
