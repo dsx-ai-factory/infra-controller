@@ -201,7 +201,7 @@ This handoff does not expire Core's assignment for the target address.
 Reclamation of another expired allocation
 candidate is a separate operation and can succeed before the target write fails.
 Firmware RELEASE ends the local Kea lease without expiring Core's assignment.
-Once Kea considers the released lease expired, the OS can reuse it without
+After Kea considers the released lease expired, the OS can reuse it without
 waiting for a background reclamation pass. Hinted reuse validates the stored subnet
 and MAC before changing the selected expired or released target. It defers retirement
 until the replacement write succeeds. Successful rollback of a failed append
@@ -241,8 +241,9 @@ The identity check also applies to expired, released, and reclaimed rows.
 A new boot stage must use SOLICIT/REQUEST or Rapid Commit to acquire ownership.
 The receive-side drop sends no reply; a client that only retries RENEW/REBIND
 recovers when it restarts discovery, according to its fallback policy and
-remaining valid lifetime (the chart default is 7200 seconds). Refusal in the
-native existing-lease path can return an IA-scoped failure. Inspect the `reason` label on
+remaining valid lifetime. The generated IPv6 configuration sets that lifetime
+to 7200 seconds. Refusal in the native existing-lease path can return an
+IA-scoped failure. Inspect the `reason` label on
 `carbide_dhcp_v6_requests_dropped_total` when diagnosing retries across boot stages.
 
 After a failed append, the IPv6 memfile writer closes the file and attempts to
