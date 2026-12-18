@@ -1013,12 +1013,10 @@ to match and compares every packaged `libkea*.so*` regular file with the runtime
 copy. It copies the client-side package into a disposable container with networking
 disabled, so an SSH Docker context does not need shared client paths. For Tilt,
 use the exact resolved `build-container-localdev` image and deployed DHCP image
-from that build. CI extracts the package from its selected build image and runs
-this comparison when supplied; when the checkout contains the Kea package
-producer (`dev/docker/build-kea.sh`), a missing package fails CI. A compiler
-image from a lagging registry can therefore fail even if it starts normally:
-rebuild or publish the matching compiler image before retrying. This prevents
-a source checkout that requires the fix from silently testing stock libraries.
+from that build. CI always extracts the package from the selected compiler image
+and compares its libraries with the DHCP runtime. A missing package fails the
+job. If the registry serves an older compiler image, rebuild or publish the
+matching compiler image before retrying.
 This packaging check does not replace the real instance lifecycle.
 
 ### IPv6 boot profile
