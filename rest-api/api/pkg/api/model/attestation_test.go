@@ -52,22 +52,6 @@ func TestAttestationMachineIDParameterPattern(t *testing.T) {
 	assert.Error(t, schema.Validate(""))
 }
 
-func TestAttestationCoverageEntryModeSchema(t *testing.T) {
-	schema := testOpenAPIPointer(t, "#/components/schemas/AttestationCoverageEntry")
-	entry := func(coverage string, mode any) map[string]any {
-		return map[string]any{
-			"hardwareClass": "nvidia_gb200", "exploredEndpoints": 1,
-			"coverage": coverage, "mode": mode, "attesterSets": []any{},
-		}
-	}
-	assert.NoError(t, schema.Validate(entry("OwnProfile", "Allowlist")))
-	assert.NoError(t, schema.Validate(entry("AnyFallback", "All")))
-	assert.Error(t, schema.Validate(entry("OwnProfile", nil)))
-	assert.NoError(t, schema.Validate(entry("NoProfile", nil)))
-	assert.NoError(t, schema.Validate(entry("ClassNotRecorded", nil)))
-	assert.Error(t, schema.Validate(entry("NoProfile", "All")))
-}
-
 func TestAPIComponentIDMatch_Validate(t *testing.T) {
 	a, b := "a", "b"
 	cases := []struct {

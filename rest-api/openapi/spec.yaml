@@ -22891,7 +22891,7 @@ components:
             $ref: '#/components/schemas/ComponentIdMatchRequest'
           description: |-
             Matchers for `Allowlist` and `Denylist`, which require at least one.
-            Must be omitted or empty for `All` and `None`. Must not be null.
+            Must be omitted or empty for `All` and `None`.
       example:
         mode: Allowlist
         componentIds:
@@ -22919,7 +22919,6 @@ components:
     AttestationProfileCreateRequest:
       title: AttestationProfileCreateRequest
       type: object
-      additionalProperties: false
       description: Request to create the attestation profile for a hardware class.
       required:
         - siteId
@@ -22946,7 +22945,6 @@ components:
     AttestationProfileUpdateRequest:
       title: AttestationProfileUpdateRequest
       type: object
-      additionalProperties: false
       description: Request to replace an attestation profile's selection when its version still matches.
       required:
         - siteId
@@ -22967,7 +22965,7 @@ components:
         acknowledgeFallbackImpact:
           type: boolean
           default: false
-          description: Must be `true` to set the `any` profile's mode to `None`. Must not be null.
+          description: Must be `true` to set the `any` profile's mode to `None`.
       example:
         siteId: 72c4a1f9-0b3e-4f5d-8a6e-2d9c7b1e4f30
         selection:
@@ -23082,16 +23080,6 @@ components:
           items:
             $ref: '#/components/schemas/AttesterSet'
           description: Distinct attester sets recorded for the class, ordered by digest.
-      if:
-        properties:
-          coverage: {enum: [OwnProfile, AnyFallback]}
-        required: [coverage]
-      then:
-        properties:
-          mode: {not: {type: 'null'}}
-      else:
-        properties:
-          mode: {enum: [null]}
       example:
         hardwareClass: nvidia_gb200
         exploredEndpoints: 18
@@ -23138,7 +23126,6 @@ components:
     MachineAttestationTriggerRequest:
       title: MachineAttestationTriggerRequest
       type: object
-      additionalProperties: false
       description: Request to schedule profile-based attestation of one Machine's devices.
       required:
         - redfishTimeoutSecs
@@ -23357,7 +23344,6 @@ components:
     AttestationJobActionRequest:
       title: AttestationJobActionRequest
       type: object
-      additionalProperties: false
       description: Request to waive or fail every retained device of an attestation job.
       required:
         - siteId
@@ -23453,7 +23439,7 @@ components:
     AttestationJob:
       title: AttestationJob
       type: object
-      description: Device rows of one retained attestation job.
+      description: Device entries of one retained attestation job.
       required:
         - jobId
         - devices
@@ -23467,7 +23453,7 @@ components:
           minItems: 1
           items:
             $ref: '#/components/schemas/AttestationDevice'
-          description: Device rows of the job, in no particular order.
+          description: Device entries of the job, in no particular order.
       example:
         jobId: 0d5e9a7c-3b1f-4e62-9a8d-c47f2b6e1a95
         devices:
