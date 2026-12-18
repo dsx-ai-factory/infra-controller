@@ -1840,6 +1840,16 @@ _wait_for_dpf_operator_version() {
     return 1
 }
 
+_recheck_dpf_cluster_mode() {
+    BLOCKING_ERRORS=()
+    _check_dpf_cluster_mode
+    if [[ ${#BLOCKING_ERRORS[@]} -gt 0 ]]; then
+        printf 'ERROR: %s\n' "${BLOCKING_ERRORS[@]}" >&2
+        echo "  setup.sh stopped before changing DPF." >&2
+        exit 1
+    fi
+}
+
 _create_dpf_existing_cluster_secret() {
     local _restore_xtrace=false
     local _create_rc=0
@@ -1945,6 +1955,7 @@ if "${INSTALL_DPF}"; then
         echo "Error: no resolver for the DPU cluster CoreDNS. Set nico-dhcp.config.kea.hookParameters.nameservers in the core values file or export NICO_DPF_COREDNS_UPSTREAM." >&2
         exit 1
     fi
+    _recheck_dpf_cluster_mode
 
     # 5b.1 Resolve the doca-platform source before anything touches the cluster,
     #      so a missing or unfetchable pin cannot leave a partial install: an

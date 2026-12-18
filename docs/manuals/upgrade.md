@@ -217,7 +217,7 @@ For an [existing DPU cluster](dpf.md#33b-existing-cluster):
 export NICO_DPF_EXISTING_CLUSTER_KUBECONFIG=<admin kubeconfig of the same DPU cluster>
 ```
 
-Keep the mode and the values used at initial install, because `setup.sh` does not persist them. Setup stops if the installed `DPUCluster` uses the other mode.
+Keep the mode and the values used at initial install, because `setup.sh` does not persist them. Setup stops if the installed `DPUCluster` uses the other mode or cannot be read.
 
 `setup.sh` also needs a resolver for the DPU cluster CoreDNS. It reads `nico-dhcp.config.kea.hookParameters.nameservers` from the core values file in every DPF run that does not set `NICO_DPF_COREDNS_UPSTREAM`, including with `--skip-core`. Reading the file needs `python3` with PyYAML. A site that passed `--core-values` at initial install passes the same file again. Export `NICO_DPF_COREDNS_UPSTREAM` only to use other resolvers or when that file is not available. Preflight reports an error when neither gives a value.
 

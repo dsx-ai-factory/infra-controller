@@ -665,7 +665,7 @@ _check_dpf_cluster_mode() {
             --ignore-not-found -o name 2>/dev/null)" && [[ -z "${_crd}" ]]; then
             return 0
         fi
-        ERRORS+=("Could not read DPUCluster dpf-operator-system/carbide-dpf-cluster to check which DPU cluster it uses - check access to this cluster and rerun preflight")
+        BLOCKING_ERRORS+=("Could not read DPUCluster dpf-operator-system/carbide-dpf-cluster to check which DPU cluster it uses, and setup.sh changes the DPF configuration for one mode - check access to this cluster and rerun")
         return 0
     fi
     [[ -n "${_installed}" ]] || return 0

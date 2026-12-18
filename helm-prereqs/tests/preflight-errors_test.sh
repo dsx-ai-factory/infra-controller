@@ -231,6 +231,55 @@ for row in \
     fi
 done
 
+for row in \
+    "absent-crd|ok|0" \
+    "unreadable-dpucluster|crd|1" \
+    "unreachable-cluster|fail|1"; do
+    IFS='|' read -r name crd_lookup expected_blocking <<< "${row}"
+    dpf_mode_result="$(TEST_CRD="${crd_lookup}" "${TEST_BASH}" -c '
+        set -eu
+        ERRORS=() BLOCKING_ERRORS=()
+        kubectl() {
+            case "$*" in
+                "get dpuclusters.provisioning.dpu.nvidia.com "*) return 1 ;;
+                "get crd dpuclusters.provisioning.dpu.nvidia.com "*)
+                    case "${TEST_CRD}" in
+                        crd) echo customresourcedefinition.apiextensions.k8s.io/dpuclusters.provisioning.dpu.nvidia.com ;;
+                        fail) return 1 ;;
+                    esac ;;
+            esac
+        }
+        eval "$1"
+        _check_dpf_cluster_mode
+        printf "%s|%s" "${#BLOCKING_ERRORS[@]}" "${#ERRORS[@]}"
+    ' _ "${dpf_mode_check}" 2>&1)" || true
+    if [[ "${dpf_mode_result}" != "${expected_blocking}|0" ]]; then
+        echo "FAIL DPU cluster mode ${name}: got '${dpf_mode_result}', expected '${expected_blocking}|0'" >&2
+        failures=$((failures + 1))
+    fi
+done
+
+dpf_recheck="$(sed -n '/^_recheck_dpf_cluster_mode() {$/,/^}$/p' "${SETUP_SH}")"
+recheck_status=0
+"${TEST_BASH}" -c '
+    set -eu
+    kubectl() { return 1; }
+    eval "$1"; eval "$2"
+    _recheck_dpf_cluster_mode
+' _ "${dpf_mode_check}" "${dpf_recheck}" > /dev/null 2>&1 || recheck_status=$?
+if [[ "${recheck_status}" == 0 ]]; then
+    echo "FAIL DPU cluster mode recheck: setup.sh must stop when it cannot read the DPUCluster" >&2
+    failures=$((failures + 1))
+fi
+first_dpf_change="$(awk '
+    /^if "\$\{INSTALL_DPF\}"; then$/ { in_dpf = 1 }
+    in_dpf && /^    (_recheck_dpf_cluster_mode|helmfile |kubectl )/ { print $1; exit }
+' "${SETUP_SH}")"
+if [[ "${first_dpf_change}" != "_recheck_dpf_cluster_mode" ]]; then
+    echo "FAIL DPU cluster mode recheck: setup.sh must recheck the mode before its first DPF change, found '${first_dpf_change}' first" >&2
+    failures=$((failures + 1))
+fi
+
 dpf_vip_check="$(sed -n '/^# DPF DPU-cluster keepalived VIP must be a valid IPv4/,/^fi$/p' "${PREFLIGHT_SH}")"
 for row in "kamaji-malformed-vip||not-an-ip|1" "kamaji-valid-vip||192.0.2.10|0" \
     "existing-cluster-leftover-vip|/tmp/dpu.kubeconfig|not-an-ip|0"; do
