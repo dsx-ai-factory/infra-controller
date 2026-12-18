@@ -1,42 +1,22 @@
-{{/*
-Allow the release namespace to be overridden for multi-namespace deployments.
-*/}}
 {{- define "nico-hardware-health.namespace" -}}
-{{- default .Release.Namespace .Values.namespaceOverride | trunc 63 | trimSuffix "-" -}}
+{{- include "nico-helm-common.namespace" . -}}
 {{- end -}}
 
-{{/*
-Expand the name of the chart.
-*/}}
 {{- define "nico-hardware-health.name" -}}
-{{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" }}
-{{- end }}
+{{- include "nico-helm-common.name" . -}}
+{{- end -}}
 
-{{/*
-Create chart name and version as used by the chart label.
-*/}}
 {{- define "nico-hardware-health.chart" -}}
-{{- printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
-{{- end }}
+{{- include "nico-helm-common.chart" . -}}
+{{- end -}}
 
-{{/*
-Common labels
-*/}}
 {{- define "nico-hardware-health.labels" -}}
-helm.sh/chart: {{ include "nico-hardware-health.chart" . }}
-app.kubernetes.io/managed-by: {{ .Release.Service }}
-app.kubernetes.io/part-of: site-controller
-app.kubernetes.io/name: {{ include "nico-hardware-health.name" . }}
-app.kubernetes.io/component: hardware-health
-{{- end }}
+{{- include "nico-helm-common.labels" (dict "context" . "component" "hardware-health") -}}
+{{- end -}}
 
-{{/*
-Selector labels
-*/}}
 {{- define "nico-hardware-health.selectorLabels" -}}
-app.kubernetes.io/name: {{ include "nico-hardware-health.name" . }}
-app.kubernetes.io/component: hardware-health
-{{- end }}
+{{- include "nico-helm-common.selectorLabels" (dict "context" . "component" "hardware-health") -}}
+{{- end -}}
 
 {{/*
 Global image reference
