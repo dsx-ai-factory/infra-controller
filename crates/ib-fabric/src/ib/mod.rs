@@ -80,17 +80,23 @@ enum FabricClientAuth {
 }
 
 /// Fingerprint of everything a REST client is built from by value: the
-/// resolved endpoint and the resolved authentication input. Changed credentials
-/// (secret rotation) produce a new fingerprint and therefore a rebuilt client. A
-/// manager's endpoints are fixed for its lifetime, but the endpoint is hashed
-/// too so the fingerprint covers every by-value input. The SPIFFE certificate
+/// resolved endpoint, the resolved authentication input and the request
+/// timeout. Changed credentials (secret rotation) produce a new fingerprint and
+/// therefore a rebuilt client. A manager's endpoints and timeouts are fixed for
+/// its lifetime, but they are hashed too so the fingerprint covers every
+/// by-value input. The SPIFFE certificate
 /// directory is a fixed path, not an input, so it is not hashed.
 /// Certificate material lives on disk rather than in the fingerprint, so the
 /// client cache tracks its rotation separately by modification time.
-fn fabric_client_fingerprint(endpoint: &str, auth: &FabricClientAuth) -> u64 {
+fn fabric_client_fingerprint(
+    endpoint: &str,
+    auth: &FabricClientAuth,
+    request_timeout: std::time::Duration,
+) -> u64 {
     let mut hasher = DefaultHasher::new();
     endpoint.hash(&mut hasher);
     auth.hash(&mut hasher);
+    request_timeout.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -310,7 +316,8 @@ impl IBFabricManager for IBFabricManagerImpl {
                 // this call watches for rotation. Authentication selection
                 // and the fingerprint come from the same policy decision.
                 let (auth_method, fingerprint_auth) = self.resolve_auth_method(fabric_name).await?;
-                let fingerprint = fabric_client_fingerprint(endpoint, &fingerprint_auth);
+                let fingerprint =
+                    fabric_client_fingerprint(endpoint, &fingerprint_auth, request_timeout);
                 let tls_material: Vec<&Path> = match &auth_method {
                     rest::AuthMethod::Cert(cert) => vec![
                         Path::new(&cert.ca_crt),
@@ -1006,10 +1013,26 @@ mod tests {
     fn fingerprint_covers_the_endpoint() {
         let auth = FabricClientAuth::Credentials(SwappableCredentialReader::credentials("token-a"));
 
+        let timeout = config::IbFabricDefinition::default_request_timeout();
+
         assert_ne!(
-            fabric_client_fingerprint("https://127.0.0.1:443", &auth),
-            fabric_client_fingerprint("https://127.0.0.2:443", &auth),
+            fabric_client_fingerprint("https://127.0.0.1:443", &auth, timeout),
+            fabric_client_fingerprint("https://127.0.0.2:443", &auth, timeout),
             "the same credentials at another endpoint need another client"
+        );
+    }
+
+    /// Verifies the request timeout is part of the cache identity, since the client is built
+    /// with it.
+    #[test]
+    fn fingerprint_covers_the_request_timeout() {
+        let auth = FabricClientAuth::Credentials(SwappableCredentialReader::credentials("token-a"));
+        let endpoint = "https://ufm.example";
+
+        assert_ne!(
+            fabric_client_fingerprint(endpoint, &auth, std::time::Duration::from_secs(10)),
+            fabric_client_fingerprint(endpoint, &auth, std::time::Duration::from_secs(45)),
+            "another timeout needs another client"
         );
     }
 
@@ -1022,10 +1045,12 @@ mod tests {
         let token =
             FabricClientAuth::Credentials(SwappableCredentialReader::credentials("token-a"));
 
+        let timeout = config::IbFabricDefinition::default_request_timeout();
+
         // Explicit certificate policy must never reuse a token-authenticated client.
         assert_ne!(
-            fabric_client_fingerprint(endpoint, &certificate),
-            fabric_client_fingerprint(endpoint, &token),
+            fabric_client_fingerprint(endpoint, &certificate, timeout),
+            fabric_client_fingerprint(endpoint, &token, timeout),
         );
     }
 

@@ -175,11 +175,24 @@ pub struct IbFabricDefinition {
     /// Integrated also requires that logical name when supplied explicitly.
     #[serde(default)]
     pub remote_pool: Option<String>,
-    /// Limit for each connect, read, and write of a request to this fabric's
-    /// UFM, such as `"30s"`. Omission uses 10 seconds. Raise it for a UFM that
-    /// answers slowly, for example during its periodic fabric analysis. Zero
-    /// is rejected at startup. Core reads this value only at startup, so a
-    /// change takes effect after Core restarts.
+    /// Timeout for each I/O step of a request to this fabric's UFM, such as
+    /// `"30s"`; 10 seconds when omitted. It applies separately to opening a
+    /// connection (the TCP connect and, for HTTPS, the TLS handshake), to each
+    /// read and to each write. A read or write timer starts when that step
+    /// starts waiting and resets once data moves, so the value bounds how long
+    /// UFM may stay silent, not how long a request takes: a response that keeps
+    /// sending data can take longer, and no deadline covers a whole request.
+    ///
+    /// It must be from [`MIN_REQUEST_TIMEOUT`] to [`MAX_REQUEST_TIMEOUT`]; a
+    /// value outside that range is rejected at startup. A monitor pass makes
+    /// several UFM requests per fabric one after another, and one more for each
+    /// partition, so a UFM that stalls each of them holds a pass for that many
+    /// times this value. Passes do not overlap: one that runs past
+    /// `fabric_monitor_run_interval` delays the next. Partition operations and
+    /// API handlers use the same client and timeout. Raise it for a UFM that
+    /// answers slowly, for example during its periodic fabric analysis. Core
+    /// reads this value only at startup, so a change takes effect after Core
+    /// restarts.
     #[serde(
         default = "IbFabricDefinition::default_request_timeout",
         deserialize_with = "IbFabricDefinition::deserialize_request_timeout",
@@ -188,21 +201,37 @@ pub struct IbFabricDefinition {
     pub request_timeout: std::time::Duration,
 }
 
+/// Smallest accepted `request_timeout`. A shorter value would fail requests to
+/// a healthy UFM, and the configuration writes durations in whole seconds, so
+/// a sub-second value would read back as `0s`.
+pub const MIN_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Largest accepted `request_timeout`; a larger value is a configuration error.
+/// It covers the 8 to 31 second answers of a UFM during its fabric analysis
+/// (#10532) with room to spare, and keeps one stalled I/O step within one
+/// default `fabric_monitor_run_interval`.
+pub const MAX_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 impl IbFabricDefinition {
+    /// The `request_timeout` of a fabric definition that omits it: 10 seconds,
+    /// the limit the UFM client used before the setting existed.
     pub const fn default_request_timeout() -> std::time::Duration {
         std::time::Duration::from_secs(10)
     }
 
-    /// Rejects a zero timeout, which would fail every UFM request.
+    /// Rejects a timeout outside [`MIN_REQUEST_TIMEOUT`] to
+    /// [`MAX_REQUEST_TIMEOUT`] before it becomes active.
     fn deserialize_request_timeout<'de, D>(deserializer: D) -> Result<std::time::Duration, D::Error>
     where
         D: Deserializer<'de>,
     {
         let timeout: std::time::Duration = deserialize_duration(deserializer)?;
-        if timeout.is_zero() {
-            return Err(serde::de::Error::custom(
-                "request_timeout must be greater than zero",
-            ));
+        if !(MIN_REQUEST_TIMEOUT..=MAX_REQUEST_TIMEOUT).contains(&timeout) {
+            return Err(serde::de::Error::custom(format!(
+                "request_timeout must be from {}s to {}s, got {timeout:?}",
+                MIN_REQUEST_TIMEOUT.as_secs(),
+                MAX_REQUEST_TIMEOUT.as_secs()
+            )));
         }
         Ok(timeout)
     }
@@ -287,9 +316,16 @@ mod test {
             "configured" {
                 "request_timeout = \"45s\"" => Yields(std::time::Duration::from_secs(45)),
             }
-            // A zero limit would fail every request, so it is rejected at startup.
-            "zero" {
+            // Both bounds are accepted.
+            "bounds" {
+                "request_timeout = \"1s\"" => Yields(MIN_REQUEST_TIMEOUT),
+                "request_timeout = \"60s\"" => Yields(MAX_REQUEST_TIMEOUT),
+            }
+            // Zero, a sub-second value and one above the maximum are rejected at startup.
+            "out of range" {
                 "request_timeout = \"0s\"" => Fails,
+                "request_timeout = \"500ms\"" => Fails,
+                "request_timeout = \"61s\"" => Fails,
             }
         );
     }
