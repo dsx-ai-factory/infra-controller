@@ -22,6 +22,7 @@ mod metrics;
 mod nvos_password_rotation;
 mod rack_firmware;
 mod switch_certificate_rotation;
+mod switch_firmware_update;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
@@ -57,6 +58,7 @@ use carbide_utils::periodic_timer::PeriodicTimer;
 use chrono::{DateTime, Utc};
 use component_manager::component_manager::ComponentManager as BackendComponentManager;
 use component_manager::compute_tray_manager::ComputeTrayManager;
+use component_manager::{NvosUpdateManager, RackFirmwareUpdateManager};
 pub use config::PreingestionManagerConfig;
 use db::ConditionalWrite::{Applied, NotApplied};
 use db::explored_endpoints::EndpointReportNotCurrent;
@@ -135,6 +137,7 @@ struct PreingestionManagerStatic {
     ntp_servers: Vec<IpAddr>,
     rack_firmware: Option<RackFirmwareDependencies>,
     component_manager: Option<ComponentManager>,
+    switch_firmware: Option<SwitchFirmwareDependencies>,
 
     // Bound individual requests; firmware jobs may outlive these deadlines.
     rack_firmware_submission_timeout: Duration,
@@ -144,6 +147,11 @@ struct PreingestionManagerStatic {
     // and retries per call. Remote TLS jobs may outlive these request deadlines.
     switch_certificate_submission_timeout: Duration,
     switch_certificate_status_timeout: Duration,
+
+    // Like rack firmware: 60s to submit, 30s to poll. Switch firmware and NVOS
+    // jobs may outlive these request deadlines.
+    switch_firmware_submission_timeout: Duration,
+    switch_firmware_status_timeout: Duration,
 }
 
 #[derive(Clone)]
@@ -151,6 +159,16 @@ struct RackFirmwareDependencies {
     rack_profiles: RackProfileConfig,
     compute_tray: Arc<dyn ComputeTrayManager>,
     firmware_object_fetcher: Arc<dyn FirmwareObjectFetcher>,
+}
+
+/// The rack-level RMS managers that switch reprovisioning uses, and the rack
+/// profiles that select each switch's firmware object.
+#[derive(Clone)]
+struct SwitchFirmwareDependencies {
+    rack_profiles: RackProfileConfig,
+    firmware_object_fetcher: Arc<dyn FirmwareObjectFetcher>,
+    rack_firmware_update_manager: Option<Arc<dyn RackFirmwareUpdateManager>>,
+    nvos_update_manager: Option<Arc<dyn NvosUpdateManager>>,
 }
 
 #[derive(Clone)]
@@ -215,10 +233,13 @@ impl PreingestionManager {
                 ntp_servers,
                 rack_firmware: None,
                 component_manager: None,
+                switch_firmware: None,
                 rack_firmware_submission_timeout: Duration::from_secs(60),
                 rack_firmware_status_timeout: Duration::from_secs(30),
                 switch_certificate_submission_timeout: Duration::from_secs(60),
                 switch_certificate_status_timeout: Duration::from_secs(30),
+                switch_firmware_submission_timeout: Duration::from_secs(60),
+                switch_firmware_status_timeout: Duration::from_secs(30),
                 config,
             }),
             metric_holder,
@@ -247,6 +268,25 @@ impl PreingestionManager {
             firmware_object_fetcher,
         });
 
+        self
+    }
+
+    /// Enable switch firmware and NVOS updates with the rack-level RMS managers.
+    /// A `None` manager fails a switch whose rack profile has a firmware object,
+    /// as switch reprovisioning does.
+    pub fn with_switch_firmware(
+        mut self,
+        rack_profiles: RackProfileConfig,
+        firmware_object_fetcher: Arc<dyn FirmwareObjectFetcher>,
+        rack_firmware_update_manager: Option<Arc<dyn RackFirmwareUpdateManager>>,
+        nvos_update_manager: Option<Arc<dyn NvosUpdateManager>>,
+    ) -> Self {
+        Arc::make_mut(&mut self.static_info).switch_firmware = Some(SwitchFirmwareDependencies {
+            rack_profiles,
+            firmware_object_fetcher,
+            rack_firmware_update_manager,
+            nvos_update_manager,
+        });
         self
     }
 
@@ -538,6 +578,12 @@ async fn one_endpoint(
                 .await?;
             false
         }
+        PreingestionState::SwitchFirmwareUpdate { update_state } => {
+            static_info
+                .update_switch_firmware(endpoint, update_state)
+                .await?;
+            false
+        }
         PreingestionState::UpgradeFirmwareWait {
             task_id,
             final_version,
@@ -642,6 +688,22 @@ async fn one_endpoint(
 }
 
 impl PreingestionManagerStatic {
+    /// Persists `state` as the preingestion state of the endpoint at `address`.
+    async fn set_preingestion_state(
+        &self,
+        address: IpAddr,
+        state: PreingestionState,
+    ) -> PreingestionManagerResult<()> {
+        self.with_txn(|txn| {
+            async move {
+                db::explored_endpoints::set_preingestion_for_addresses(&[address], state, txn).await
+            }
+            .boxed()
+        })
+        .await??;
+        Ok(())
+    }
+
     /// Whether the BMC at `address` answers an anonymous service-root read on
     /// the port its machine interface records; the error says why it does not.
     /// The read spends no login attempt, so it is safe to repeat while a BMC
@@ -784,7 +846,8 @@ impl PreingestionManagerStatic {
         endpoint: &ExploredEndpoint,
         repeat: bool,
     ) -> PreingestionManagerResult<bool> {
-        if self.start_rack_firmware(endpoint).await? {
+        if self.start_switch_firmware(endpoint).await? || self.start_rack_firmware(endpoint).await?
+        {
             return Ok(false);
         }
         let repeat = repeat && self.config.autoupdate;

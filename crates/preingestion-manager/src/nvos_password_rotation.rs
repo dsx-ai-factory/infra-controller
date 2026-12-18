@@ -32,7 +32,7 @@ impl PreingestionManagerStatic {
         repeat_firmware_check: bool,
     ) -> PreingestionManagerResult<bool> {
         if endpoint.report.is_switch() {
-            self.set_nvos_state(
+            self.set_preingestion_state(
                 endpoint.address,
                 PreingestionState::NvosPasswordRotation {
                     rotation_state: NvosPasswordRotationState::Check,
@@ -202,7 +202,7 @@ impl PreingestionManagerStatic {
         target_version: u32,
         job_id: Option<String>,
     ) -> PreingestionManagerResult<()> {
-        self.set_nvos_state(
+        self.set_preingestion_state(
             address,
             PreingestionState::NvosPasswordRotation {
                 rotation_state: NvosPasswordRotationState::Rotate {
@@ -212,17 +212,6 @@ impl PreingestionManagerStatic {
             },
         )
         .await
-    }
-
-    async fn set_nvos_state(
-        &self,
-        address: IpAddr,
-        state: PreingestionState,
-    ) -> PreingestionManagerResult<()> {
-        let mut txn = self.txn_begin().await?;
-        db::explored_endpoints::set_preingestion_for_addresses(&[address], state, &mut txn).await?;
-        txn.commit().await?;
-        Ok(())
     }
 
     /// Capture the target version while rechecking the persisted endpoint state.

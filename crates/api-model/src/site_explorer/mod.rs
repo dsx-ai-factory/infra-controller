@@ -662,7 +662,8 @@ pub struct HostPrimaryInterfaceSelection {
 #[serde(tag = "state", rename_all = "lowercase")]
 pub enum PreingestionState {
     Initial,
-    /// Check firmware prerequisites after switch password and TLS setup.
+    /// Check firmware prerequisites after switch password and TLS setup. A
+    /// switch whose rack profile has a firmware object starts its updates here.
     CheckFirmware,
     RecheckVersions,
     ScriptRunning,
@@ -755,6 +756,11 @@ pub enum PreingestionState {
     /// Replace switch TLS certificates after NVOS password rotation and before firmware work.
     SwitchCertificateRotation {
         rotation_state: SwitchCertificateRotationState,
+    },
+    /// Update switch firmware and NVOS after `CheckFirmware` submits the
+    /// firmware object, in the order switch reprovisioning applies them.
+    SwitchFirmwareUpdate {
+        update_state: SwitchFirmwareUpdateState,
     },
     UpgradeFirmwareWait {
         task_id: String,
@@ -869,6 +875,24 @@ pub enum SwitchCertificateRotationState {
     /// Install new certificates after mTLS removal completes.
     /// `None` submits the operation; `Some` polls the saved job.
     ConfigureCertificate { job_id: Option<String> },
+}
+
+/// Durable progress of switch firmware and NVOS updates before ingestion.
+///
+/// `CheckFirmware` submits the firmware object, so `FirmwareObject` always has
+/// a job. The later states submit when `job_id` is `None` and poll the saved
+/// RMS job when it is `Some`. A restart before a job ID is saved submits that work
+/// again.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SwitchFirmwareUpdateState {
+    /// Apply the rack profile's firmware object (BMC, CPLD and BIOS).
+    FirmwareObject { job_id: String },
+    /// Install the NVOS system image selected from the same firmware object.
+    Nvos { job_id: Option<String> },
+    /// Verify, or restore, the rotated NVOS password after the NVOS image
+    /// installs, since the install can reset it.
+    PasswordRecovery { job_id: Option<String> },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

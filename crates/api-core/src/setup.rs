@@ -2983,13 +2983,20 @@ async fn initialize_and_start_controllers<'a>(
     .with_driver_connector(driver_connector.clone());
 
     let preingestion_manager = match component_manager.as_ref() {
-        Some(manager) => preingestion_manager.with_component_manager(
-            Arc::new(manager.clone()),
-            credential_manager.clone(),
-            carbide_config
-                .switch_state_controller
-                .effective_switch_mtls_services_as_i32(),
-        ),
+        Some(manager) => preingestion_manager
+            .with_component_manager(
+                Arc::new(manager.clone()),
+                credential_manager.clone(),
+                carbide_config
+                    .switch_state_controller
+                    .effective_switch_mtls_services_as_i32(),
+            )
+            .with_switch_firmware(
+                carbide_config.rack_profiles.clone(),
+                firmware_object_fetcher.clone(),
+                rack_firmware_update_manager.clone(),
+                nvos_update_manager.clone(),
+            ),
         None => preingestion_manager,
     };
 

@@ -3,12 +3,9 @@
 
 //! Switch TLS setup after password rotation, before firmware work and ingestion.
 
-use std::net::IpAddr;
-
 use component_manager::error::ComponentManagerError;
 use component_manager::nv_switch_manager::SwitchMtlsDisableState;
 use component_manager::switch_endpoint::resolve_pre_ingestion_switch_endpoints;
-use db::TransactionVending;
 use model::component_manager::ConfigureSwitchCertificateState;
 use model::site_explorer::{ExploredEndpoint, PreingestionState, SwitchCertificateRotationState};
 
@@ -131,7 +128,7 @@ impl PreingestionManagerStatic {
                                 job_id: Some(job_id),
                             },
                         };
-                        self.set_switch_certificate_state(
+                        self.set_preingestion_state(
                             endpoint.address,
                             PreingestionState::SwitchCertificateRotation { rotation_state },
                         )
@@ -144,7 +141,7 @@ impl PreingestionManagerStatic {
                             ),
                             Err(error) => error,
                         };
-                        self.set_switch_certificate_state(
+                        self.set_preingestion_state(
                             endpoint.address,
                             PreingestionState::Failed {
                                 reason: format!("switch TLS submission failed: {error}"),
@@ -178,7 +175,7 @@ impl PreingestionManagerStatic {
                         Ok(())
                     }
                     SwitchMtlsDisableState::Completed => {
-                        self.set_switch_certificate_state(
+                        self.set_preingestion_state(
                             endpoint.address,
                             PreingestionState::SwitchCertificateRotation {
                                 rotation_state: ConfigureCertificate { job_id: None },
@@ -187,7 +184,7 @@ impl PreingestionManagerStatic {
                         .await
                     }
                     SwitchMtlsDisableState::Failed => {
-                        self.set_switch_certificate_state(
+                        self.set_preingestion_state(
                             endpoint.address,
                             PreingestionState::Failed {
                                 reason: format!(
@@ -227,14 +224,14 @@ impl PreingestionManagerStatic {
                         Ok(())
                     }
                     ConfigureSwitchCertificateState::Completed => {
-                        self.set_switch_certificate_state(
+                        self.set_preingestion_state(
                             endpoint.address,
                             PreingestionState::CheckFirmware,
                         )
                         .await
                     }
                     ConfigureSwitchCertificateState::Failed => {
-                        self.set_switch_certificate_state(
+                        self.set_preingestion_state(
                             endpoint.address,
                             PreingestionState::Failed {
                                 reason: format!(
@@ -248,16 +245,5 @@ impl PreingestionManagerStatic {
                 }
             }
         }
-    }
-
-    async fn set_switch_certificate_state(
-        &self,
-        address: IpAddr,
-        state: PreingestionState,
-    ) -> PreingestionManagerResult<()> {
-        let mut txn = self.txn_begin().await?;
-        db::explored_endpoints::set_preingestion_for_addresses(&[address], state, &mut txn).await?;
-        txn.commit().await?;
-        Ok(())
     }
 }
