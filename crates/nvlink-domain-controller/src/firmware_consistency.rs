@@ -21,17 +21,18 @@ use std::fmt::Write;
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use carbide_rack::firmware_update::load_rack_switch_firmware_inventory;
+use carbide_rack::firmware_update::load_switch_firmware_device_info;
 use carbide_uuid::nvlink::NvLinkDomainId;
 use carbide_uuid::rack::RackId;
 use carbide_uuid::switch::SwitchId;
 use component_manager::firmware_inventory::{FirmwareInventoryEntry, FirmwareReadError};
-use db::db_read::PgPoolReader;
-use db::nvlink_domain::members::{self, NvLinkDomainTray};
+use component_manager::nv_switch_manager::SwitchEndpoint;
+use db::nvlink_domain::members::{self, NvLinkDomainTray, ResolvedNvLinkDomainMember};
 use health_report::{
     HealthAlertClassification, HealthProbeAlert, HealthProbeId, HealthReport, HealthReportApplyMode,
 };
-use model::nvlink_domain::NvLinkDomainSnapshot;
+use model::nvlink_domain::{NvLinkDomainMemberType, NvLinkDomainSnapshot};
+use sqlx::PgConnection;
 
 use crate::NvLinkDomainStateHandlerServices;
 use crate::fabric_manager::switch_endpoint_from_firmware_device;
@@ -78,6 +79,36 @@ enum Decision {
     Clear,
     /// The evidence neither shows a mismatch nor proves recovery.
     Keep,
+}
+
+/// The discovered switches of each member rack, and a label for every declared
+/// switch position that has no tray.
+fn declared_switches(
+    resolved: Vec<ResolvedNvLinkDomainMember>,
+) -> (BTreeMap<RackId, BTreeSet<SwitchId>>, Vec<String>) {
+    let mut switches = BTreeMap::<RackId, BTreeSet<SwitchId>>::new();
+    let mut undiscovered = Vec::new();
+    for member in resolved {
+        match member.tray {
+            Some(NvLinkDomainTray::Switch { switch_id, .. }) => {
+                switches
+                    .entry(member.rack_id)
+                    .or_default()
+                    .insert(switch_id);
+            }
+            None if member.member.component_type == NvLinkDomainMemberType::Switch => {
+                undiscovered.push(format!(
+                    "{}/slot-{} (no switch)",
+                    member.rack_id, member.member.slot_index
+                ));
+                switches.entry(member.rack_id).or_default();
+            }
+            _ => {
+                switches.entry(member.rack_id).or_default();
+            }
+        }
+    }
+    (switches, undiscovered)
 }
 
 fn alert_target(domain_id: &NvLinkDomainId) -> String {
@@ -244,6 +275,37 @@ pub(crate) async fn observe(
     }
 }
 
+/// Endpoints of the given member switches, each loaded on its own. A switch
+/// whose endpoint or credentials cannot be loaded is left out and stays
+/// unverified; it never stops the others from being read.
+async fn member_endpoints<'a>(
+    services: &NvLinkDomainStateHandlerServices,
+    domain_id: &NvLinkDomainId,
+    switch_ids: impl IntoIterator<Item = &'a SwitchId>,
+) -> Vec<(String, SwitchEndpoint)> {
+    let mut endpoints = Vec::new();
+    for switch_id in switch_ids {
+        let endpoint = load_switch_firmware_device_info(
+            &services.db_pool,
+            services.credential_manager.as_ref(),
+            switch_id,
+        )
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|device| switch_endpoint_from_firmware_device(&device));
+        match endpoint {
+            Ok(endpoint) => endpoints.push((switch_id.to_string(), endpoint)),
+            Err(cause) => tracing::warn!(
+                %domain_id,
+                %switch_id,
+                %cause,
+                "Switch cannot be read for NVLink domain firmware consistency",
+            ),
+        }
+    }
+    endpoints
+}
+
 async fn check(
     state: &NvLinkDomainSnapshot,
     services: &NvLinkDomainStateHandlerServices,
@@ -268,53 +330,23 @@ async fn check(
         .await
         .map_err(|e| format!("failed to resolve domain members: {e}"))?;
     drop(conn);
-    let mut switches = BTreeMap::<RackId, BTreeSet<SwitchId>>::new();
-    for member in resolved {
-        let rack = switches.entry(member.rack_id).or_default();
-        if let Some(NvLinkDomainTray::Switch { switch_id, .. }) = member.tray {
-            rack.insert(switch_id);
-        }
-    }
+    let (switches, undiscovered) = declared_switches(resolved);
 
-    // A switch that cannot be addressed stays unreadable.
+    // A switch that cannot be addressed stays unreadable, and so does a
+    // declared position with no switch, so that removing a mismatching switch
+    // cannot make the rest look consistent.
     let mut evidence = BTreeMap::<String, Evidence>::new();
-    let mut endpoints = Vec::new();
-    let mut endpoint_switches = Vec::new();
-    for (rack_id, switch_ids) in &switches {
-        for switch_id in switch_ids {
-            evidence.insert(switch_id.to_string(), Evidence::Unreadable);
-        }
-        if switch_ids.is_empty() {
-            continue;
-        }
-        let inventory = load_rack_switch_firmware_inventory(
-            &services.db_pool,
-            services.credential_manager.as_ref(),
-            rack_id,
-        )
-        .await
-        .map_err(|e| format!("failed to load switch inventory of rack {rack_id}: {e}"))?;
-        for device in inventory
-            .switches
-            .iter()
-            .filter(|device| evidence.contains_key(&device.node_id))
-        {
-            match switch_endpoint_from_firmware_device(device) {
-                Ok(endpoint) => {
-                    endpoints.push(endpoint);
-                    endpoint_switches.push(device.node_id.clone());
-                }
-                Err(cause) => {
-                    tracing::warn!(
-                        domain_id = %state.domain.id,
-                        switch_id = %device.node_id,
-                        %cause,
-                        "Switch cannot be read for NVLink domain firmware consistency",
-                    );
-                }
-            }
-        }
+    for position in undiscovered {
+        evidence.insert(position, Evidence::Unreadable);
     }
+    for switch_id in switches.values().flatten() {
+        evidence.insert(switch_id.to_string(), Evidence::Unreadable);
+    }
+    let (endpoint_switches, endpoints): (Vec<_>, Vec<_>) =
+        member_endpoints(services, &state.domain.id, switches.values().flatten())
+            .await
+            .into_iter()
+            .unzip();
 
     if !endpoints.is_empty() {
         match component_manager
@@ -358,8 +390,7 @@ async fn check(
     .await
 }
 
-/// Writes the Domain's alert to each member rack, leaving other Domains' alerts
-/// in the same report untouched.
+/// Applies a check's decision to the member racks in one transaction.
 async fn apply(
     services: &NvLinkDomainStateHandlerServices,
     domain_id: &NvLinkDomainId,
@@ -371,18 +402,64 @@ async fn apply(
         Decision::Alert(alert) => Some(alert),
         Decision::Clear => None,
     };
-    let target = alert_target(domain_id);
-    let mut reader = PgPoolReader::from(services.db_pool.clone());
-    let racks = db::rack::find_by(
-        &mut reader,
-        db::ObjectColumnFilter::List(db::rack::IdColumn, &rack_ids),
-    )
-    .await
-    .map_err(|e| format!("failed to load member racks: {e}"))?;
     let mut txn = db::Transaction::begin(&services.db_pool)
         .await
         .map_err(|e| format!("failed to begin transaction: {e}"))?;
-    for rack in racks.iter().filter(|rack| rack.deleted.is_none()) {
+    write_alert(&mut txn, domain_id, &rack_ids, desired).await?;
+    txn.commit()
+        .await
+        .map_err(|e| format!("failed to commit rack health: {e}"))
+}
+
+/// Removes every alert of a deleted Domain from the racks that carry it.
+pub(crate) async fn clear(
+    txn: &mut PgConnection,
+    domain_id: &NvLinkDomainId,
+) -> Result<(), String> {
+    write_alert(txn, domain_id, &[], None).await
+}
+
+/// Sets the Domain's alert on `member_racks` and removes it from every other
+/// rack that still carries it, such as one dropped from the Domain. Alerts of
+/// other Domains in the same report are kept.
+///
+/// Every affected rack is locked, in a fixed order, before its report is read.
+/// Two Domains sharing a rack therefore apply one after the other, each on the
+/// report the other left, and cannot overwrite each other's alert.
+async fn write_alert(
+    txn: &mut PgConnection,
+    domain_id: &NvLinkDomainId,
+    member_racks: &[RackId],
+    desired: Option<HealthProbeAlert>,
+) -> Result<(), String> {
+    let target = alert_target(domain_id);
+    let holders = db::rack::find_ids_with_health_report_merge_source(&mut *txn, SOURCE)
+        .await
+        .map_err(|e| format!("failed to find racks carrying the alert: {e}"))?;
+    let affected = member_racks
+        .iter()
+        .chain(&holders)
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let mut live = Vec::with_capacity(affected.len());
+    for rack_id in affected {
+        if db::rack::lock_for_update(txn, &rack_id)
+            .await
+            .map_err(|e| format!("failed to lock rack {rack_id}: {e}"))?
+        {
+            live.push(rack_id);
+        }
+    }
+    let racks = db::rack::find_by(
+        &mut *txn,
+        db::ObjectColumnFilter::List(db::rack::IdColumn, &live),
+    )
+    .await
+    .map_err(|e| format!("failed to load racks: {e}"))?;
+    for rack in &racks {
+        let is_member = member_racks.contains(&rack.id);
         let previous = rack.health_reports.merges.get(SOURCE);
         let mut alerts = previous
             .into_iter()
@@ -390,12 +467,14 @@ async fn apply(
             .filter(|alert| alert.target.as_deref() != Some(target.as_str()))
             .cloned()
             .collect::<Vec<_>>();
-        alerts.extend(desired.clone());
+        if is_member {
+            alerts.extend(desired.clone());
+        }
         let write = if alerts.is_empty() {
             if previous.is_none() {
                 continue;
             }
-            db::rack::remove_health_report(&mut txn, &rack.id, HealthReportApplyMode::Merge, SOURCE)
+            db::rack::remove_health_report(txn, &rack.id, HealthReportApplyMode::Merge, SOURCE)
                 .await
         } else {
             let mut report = HealthReport {
@@ -409,25 +488,20 @@ async fn apply(
             if previous.is_some_and(|previous| previous.alerts == report.alerts) {
                 continue;
             }
-            db::rack::insert_health_report(
-                &mut txn,
-                &rack.id,
-                HealthReportApplyMode::Merge,
-                &report,
-            )
-            .await
+            db::rack::insert_health_report(txn, &rack.id, HealthReportApplyMode::Merge, &report)
+                .await
         };
         write.map_err(|e| format!("failed to update health of rack {}: {e}", rack.id))?;
     }
-    txn.commit()
-        .await
-        .map_err(|e| format!("failed to commit rack health: {e}"))
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use carbide_test_support::{Check, check_values};
     use component_manager::firmware_inventory::FirmwareComponent;
+    use db::db_read::PgPoolReader;
+    use model::nvlink_domain::NvLinkDomainMember;
 
     use super::*;
 
@@ -739,6 +813,139 @@ mod tests {
             Some(vec![target(&second)])
         );
         assert_eq!(stored_targets(&pool, "rack-b").await, None);
+    }
+
+    #[carbide_macros::sqlx_test]
+    async fn rack_leaving_the_domain_loses_its_alert(pool: sqlx::PgPool) {
+        sqlx::query("INSERT INTO racks (id) VALUES ('rack-a'), ('rack-b')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let services = crate::tests::test_services(pool.clone());
+        let domain = NvLinkDomainId::new("domain-1".to_string());
+        let racks = |ids: &[&str]| ids.iter().map(|id| id.parse().unwrap()).collect::<Vec<_>>();
+
+        apply(
+            &services,
+            &domain,
+            racks(&["rack-a", "rack-b"]),
+            Decision::Alert(domain_alert(&domain)),
+        )
+        .await
+        .unwrap();
+        // rack-b is no longer a member; the next check must drop its alert.
+        apply(
+            &services,
+            &domain,
+            racks(&["rack-a"]),
+            Decision::Alert(domain_alert(&domain)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            stored_targets(&pool, "rack-a").await,
+            Some(vec![alert_target(&domain)])
+        );
+        assert_eq!(stored_targets(&pool, "rack-b").await, None);
+    }
+
+    #[carbide_macros::sqlx_test]
+    async fn deleting_a_domain_removes_only_its_alerts(pool: sqlx::PgPool) {
+        sqlx::query("INSERT INTO racks (id) VALUES ('rack-a'), ('rack-b')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let services = crate::tests::test_services(pool.clone());
+        let deleted = NvLinkDomainId::new("domain-1".to_string());
+        let other = NvLinkDomainId::new("domain-2".to_string());
+        let racks = |ids: &[&str]| ids.iter().map(|id| id.parse().unwrap()).collect::<Vec<_>>();
+        apply(
+            &services,
+            &deleted,
+            racks(&["rack-a", "rack-b"]),
+            Decision::Alert(domain_alert(&deleted)),
+        )
+        .await
+        .unwrap();
+        apply(
+            &services,
+            &other,
+            racks(&["rack-a"]),
+            Decision::Alert(domain_alert(&other)),
+        )
+        .await
+        .unwrap();
+
+        let mut txn = db::Transaction::begin(&pool).await.unwrap();
+        clear(&mut txn, &deleted).await.unwrap();
+        txn.commit().await.unwrap();
+
+        assert_eq!(
+            stored_targets(&pool, "rack-a").await,
+            Some(vec![alert_target(&other)])
+        );
+        assert_eq!(stored_targets(&pool, "rack-b").await, None);
+    }
+
+    fn position(
+        rack: &str,
+        slot_index: u32,
+        component_type: NvLinkDomainMemberType,
+    ) -> ResolvedNvLinkDomainMember {
+        ResolvedNvLinkDomainMember {
+            member: NvLinkDomainMember {
+                rack_index: 0,
+                slot_index,
+                component_type,
+            },
+            rack_id: rack.parse().unwrap(),
+            tray: None,
+        }
+    }
+
+    #[test]
+    fn declared_switch_positions_without_a_tray_stay_unverified() {
+        let (switches, undiscovered) = declared_switches(vec![
+            position("rack-a", 3, NvLinkDomainMemberType::Switch),
+            position("rack-a", 4, NvLinkDomainMemberType::Compute),
+            position("rack-b", 1, NvLinkDomainMemberType::Switch),
+        ]);
+        assert_eq!(
+            undiscovered,
+            ["rack-a/slot-3 (no switch)", "rack-b/slot-1 (no switch)"],
+            "an undiscovered compute position is not a switch"
+        );
+        assert_eq!(
+            switches.keys().map(ToString::to_string).collect::<Vec<_>>(),
+            ["rack-a", "rack-b"],
+            "every member rack is kept so its alert can be written"
+        );
+        assert!(switches.values().all(BTreeSet::is_empty));
+
+        // One remaining verified switch plus the missing position cannot clear.
+        let remaining = SwitchEvidence {
+            switch_id: "a".to_string(),
+            evidence: versions(&[("NVOS", "1")]),
+        };
+        let missing = SwitchEvidence {
+            switch_id: undiscovered[0].clone(),
+            evidence: Evidence::Unreadable,
+        };
+        assert_eq!(decide(&domain(), &[remaining, missing]), Decision::Keep);
+    }
+
+    #[carbide_macros::sqlx_test]
+    async fn unloadable_member_switches_do_not_stop_the_others(pool: sqlx::PgPool) {
+        let services = crate::tests::test_services(pool);
+        let switch_ids = [
+            SwitchId::from(uuid::Uuid::new_v4()),
+            SwitchId::from(uuid::Uuid::new_v4()),
+        ];
+        let endpoints = member_endpoints(&services, &domain(), &switch_ids).await;
+        assert!(
+            endpoints.is_empty(),
+            "switches without endpoint info are left out, not an error"
+        );
     }
 
     #[test]
