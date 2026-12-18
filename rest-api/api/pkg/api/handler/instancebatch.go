@@ -1085,8 +1085,8 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 	// (capabilities, partitions, logical partitions) — they do not gate any
 	// write decisions made under the in-tx advisory lock, so they live above
 	// the transaction to avoid pinning a connection while doing validation.
-	// Default NVLink Interfaces that depend on which Machines are selected
-	// read those Machines' capabilities inside the transaction instead.
+	// Default NVLink Interfaces depend on which Machines are selected, so
+	// they read those Machines' capabilities inside the transaction instead.
 
 	// Get Machine Capabilities for the InstanceType (shared across all instances)
 	mcDAO := cdbm.NewMachineCapabilityDAO(bcih.dbSession)
@@ -1094,7 +1094,6 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 	nvllpDAO := cdbm.NewNVLinkLogicalPartitionDAO(bcih.dbSession)
 	var dbibic []cdbm.InfiniBandInterface
 	var dbnvlic []cdbm.NVLinkInterface
-	var useMachineNvlCaps bool
 
 	// Validate InfiniBand interfaces (shared across all instances)
 	if len(apiRequest.InfiniBandInterfaces) > 0 {
@@ -1213,18 +1212,18 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 	}
 
 	// Validate NVLink interfaces (shared across all instances)
-	// Get GPU (NVLink) capabilities
-	itNvlCaps, _, err := mcDAO.GetAll(ctx, nil, cdbm.MachineCapabilityFilterInput{
-		InstanceTypeIDs: []uuid.UUID{apiInstanceTypeID},
-		CapabilityType:  cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeGPU),
-		DeviceType:      cdb.GetTypedStrPtr(cdbm.MachineCapabilityDeviceTypeNVLink),
-	}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
-	if err != nil {
-		logger.Error().Err(err).Msg("error retrieving GPU (NVLink) Machine Capabilities from DB for Instance Type")
-		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve GPU Capabilities for Instance Type, DB error", nil)
-	}
-
 	if len(apiRequest.NVLinkInterfaces) > 0 {
+		// Get GPU (NVLink) capabilities
+		itNvlCaps, _, derr := mcDAO.GetAll(ctx, nil, cdbm.MachineCapabilityFilterInput{
+			InstanceTypeIDs: []uuid.UUID{apiInstanceTypeID},
+			CapabilityType:  cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeGPU),
+			DeviceType:      cdb.GetTypedStrPtr(cdbm.MachineCapabilityDeviceTypeNVLink),
+		}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
+		if derr != nil {
+			logger.Error().Err(derr).Msg("error retrieving GPU (NVLink) Machine Capabilities from DB for Instance Type")
+			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve GPU Capabilities for Instance Type, DB error", nil)
+		}
+
 		// Explicit Interfaces are only permitted if the Instance Type guarantees a non-zero count of NVLink GPUs
 		if !hasNVLinkGPUCount(itNvlCaps) {
 			logger.Warn().Msg("NVLink interfaces specified but Instance Type doesn't guarantee a non-zero count of NVLink GPUs")
@@ -1317,18 +1316,12 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 			})
 		}
 		logger.Info().Int("nvlinkInterfaceCount", len(dbnvlic)).Msg("validated NVLink interfaces (shared across all instances)")
-	} else if defaultNvllpID != nil {
-		if hasNVLinkGPUCount(itNvlCaps) {
-			// Generate Interfaces for the default NVLink Logical Partition
-			// For a given Machine, all the GPUs should be connected to the same NVLink Logical Partition
-			dbnvlic = defaultNVLinkInterfaces(itNvlCaps, *defaultNvllpID)
-			logger.Info().Int("nvlinkInterfaceCount", len(dbnvlic)).Msg("generated default NVLink interfaces (shared across all instances)")
-		} else {
-			// A GPU Capability without a device type or count also matches Machines with NVLink GPUs,
-			// so the default Interfaces come from each selected Machine's capabilities
-			useMachineNvlCaps = true
-		}
 	}
+
+	// Without explicit Interfaces, each Instance's GPUs attach to the VPC's default NVLink Logical Partition.
+	// Instance Type capabilities don't always cover every NVLink GPU on a Machine, so the default
+	// Interfaces come from each selected Machine's capabilities inside the transaction
+	applyDefaultNvllp := len(apiRequest.NVLinkInterfaces) == 0 && defaultNvllpID != nil
 
 	logger.Info().Msg("completed machine capability validation pre-transaction")
 
@@ -1484,9 +1477,9 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 		var machineIDs []string
 		var assignments []powerutil.MachinePowerAssignment
 		// loop through machines only once and handle any collection logic
-		if useMachineNvlCaps || provisionDPSPower {
+		if applyDefaultNvllp || provisionDPSPower {
 			for _, machine := range machines {
-				if useMachineNvlCaps {
+				if applyDefaultNvllp {
 					machineIDs = append(machineIDs, machine.ID)
 				}
 				if provisionDPSPower {
@@ -1500,7 +1493,7 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 		}
 
 		var machineNvlCaps map[string][]cdbm.MachineCapability
-		if useMachineNvlCaps {
+		if applyDefaultNvllp {
 			nvlCaps, _, merr := mcDAO.GetAll(ctx, tx, cdbm.MachineCapabilityFilterInput{
 				MachineIDs:     machineIDs,
 				CapabilityType: cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeGPU),
@@ -1684,7 +1677,7 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 		var machineIDsWithoutNvlGPUs []string
 		for _, inst := range updatedInstances {
 			instNvlic := dbnvlic
-			if useMachineNvlCaps {
+			if applyDefaultNvllp {
 				instNvlic = defaultNVLinkInterfaces(machineNvlCaps[*inst.MachineID], *defaultNvllpID)
 				if len(instNvlic) == 0 {
 					machineIDsWithoutNvlGPUs = append(machineIDsWithoutNvlGPUs, *inst.MachineID)
@@ -1702,7 +1695,7 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 				})
 			}
 		}
-		if useMachineNvlCaps {
+		if applyDefaultNvllp {
 			logger.Info().Int("nvlinkInterfaceCount", len(nvlifcInputs)).Msg("generated default NVLink interfaces from selected Machines' GPU Capabilities")
 			if len(machineIDsWithoutNvlGPUs) > 0 && len(machineIDsWithoutNvlGPUs) < len(updatedInstances) {
 				logger.Warn().Strs("machineIDs", machineIDsWithoutNvlGPUs).Msg("selected Machines without NVLink GPU Capabilities get no default NVLink interfaces")

@@ -4217,7 +4217,7 @@ func TestValidateNVLinkInterfaces(t *testing.T) {
 			name:    "negative index",
 			nvlCaps: []cdbm.MachineCapability{gb200},
 			nvlifcs: nvlifcs(-1),
-			wantErr: "deviceInstance: -1 cannot be negative",
+			wantErr: "deviceInstance: -1 is out of available range [0, 1]",
 		},
 		{
 			name:    "capability with a zero count permits no interfaces",
@@ -4225,17 +4225,11 @@ func TestValidateNVLinkInterfaces(t *testing.T) {
 			nvlifcs: nvlifcs(0),
 			wantErr: "number of NVLink Interfaces (1) exceeds the number of available GPU indexes (0)",
 		},
-		{name: "no counted capability skips the range check", nvlCaps: []cdbm.MachineCapability{uncounted}, nvlifcs: nvlifcs(0, 7)},
 		{
-			name:    "no counted capability still rejects duplicates",
+			name:    "capability without a count permits no interfaces",
 			nvlCaps: []cdbm.MachineCapability{uncounted},
-			nvlifcs: nvlifcs(1, 1),
-			wantErr: "duplicate deviceInstance: 1 specified in NVLink Interfaces",
-		},
-		{
-			name:    "no counted capability still rejects negative indexes",
-			nvlifcs: nvlifcs(-1),
-			wantErr: "deviceInstance: -1 cannot be negative",
+			nvlifcs: nvlifcs(0),
+			wantErr: "number of NVLink Interfaces (1) exceeds the number of available GPU indexes (0)",
 		},
 	}
 	for _, tt := range tests {

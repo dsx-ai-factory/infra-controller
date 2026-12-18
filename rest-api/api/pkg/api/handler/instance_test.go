@@ -2095,6 +2095,47 @@ func TestCreateInstanceHandler_Handle(t *testing.T) {
 			},
 		},
 		{
+			name:   "test Instance create API endpoint assigns all Machine NVLink GPUs to the VPC default NVLink Logical Partition when Instance Type counts fewer NVLink GPUs",
+			fields: fields{dbSession: dbSession, tc: tc, cfg: cfg},
+			args: args{
+				reqData: &model.APIInstanceCreateRequest{
+					Name:              "test-instance-nvlink-undercounted-default",
+					TenantID:          tn1.ID.String(),
+					VpcID:             vpc1.ID.String(),
+					OperatingSystemID: cutil.GetPtr(os1.ID.String()),
+					IpxeScript:        cutil.GetPtr(common.DefaultIpxeScript),
+					Interfaces:        []model.APIInterfaceCreateOrUpdateRequest{{SubnetID: cutil.GetPtr(subnet1.ID.String())}},
+				},
+				prepareReq: func(t *testing.T, req *model.APIInstanceCreateRequest) {
+					// The Instance Type only counts 2 of the Machine's 4 NVLink GPUs
+					nvlDeviceType := cutil.GetPtr(cdbm.MachineCapabilityDeviceTypeNVLink)
+					al := testInstanceSiteBuildAllocation(t, dbSession, st1, tn1, "test-allocation-nvlink-undercounted", ipu)
+					buildMachine := func() *cdbm.Machine {
+						return testInstanceBuildMachine(t, dbSession, ip.ID, st1.ID, cutil.GetPtr(false), nil)
+					}
+					ist, machineNvlGPUs := testInstanceBuildNVLinkInstanceType(t, dbSession, ip, st1, al, ipu, "ist-nvlink-undercounted", cutil.GetPtr(2), nvlDeviceType, buildMachine, nvlDeviceType)
+					for machineID := range machineNvlGPUs {
+						testInstanceBuildMachineInterface(t, dbSession, subnet1.ID, machineID)
+					}
+					req.InstanceTypeID = cutil.GetPtr(ist.ID.String())
+				},
+				reqOrg:   tnOrg,
+				reqUser:  tnu1,
+				respCode: http.StatusCreated,
+			},
+			checkResponse: func(t *testing.T, response *model.APIInstance) {
+				want := []string{}
+				for deviceInstance := range 4 {
+					want = append(want, fmt.Sprintf("%s/%d", nvllpDefault.ID, deviceInstance))
+				}
+				got := []string{}
+				for _, nvlifc := range response.NVLinkInterfaces {
+					got = append(got, fmt.Sprintf("%s/%d", nvlifc.NVLinkLogicalPartitionID, nvlifc.DeviceInstance))
+				}
+				assert.ElementsMatch(t, want, got)
+			},
+		},
+		{
 			name:   "test Instance create API endpoint rejects explicit NVLink Interfaces when Instance Type NVLink GPU has no count and no Machine is targeted",
 			fields: fields{dbSession: dbSession, tc: tc, cfg: cfg},
 			args: args{

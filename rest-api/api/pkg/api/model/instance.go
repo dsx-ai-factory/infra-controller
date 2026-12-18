@@ -443,20 +443,18 @@ func ValidateSpectrumXAttachments(sacs []APISpectrumXAttachmentCreateOrUpdateReq
 // A subset of GPUs may be specified; specifying more interfaces than GPUs is not allowed.
 // Each DeviceInstance (GPU index) must be unique and within the valid range for the machine.
 // Core identifies a GPU by its index across the whole Machine, so the valid range is the total
-// GPU count across all capabilities. Capabilities without a count don't contribute to the range;
-// if no capability has a count, only uniqueness and non-negative indexes are enforced.
+// GPU count across all capabilities. Capabilities without a count don't contribute to the range,
+// so no interfaces are valid unless a capability has a positive count.
 func ValidateNVLinkInterfaces(itNvlCaps []cdbm.MachineCapability, nvlifcs []APINVLinkInterfaceCreateOrUpdateRequest) error {
 	gpuCount := 0
-	gpuCountKnown := false
 	for _, itNvlCap := range itNvlCaps {
 		if itNvlCap.Count == nil {
 			continue
 		}
-		gpuCountKnown = true
 		gpuCount += *itNvlCap.Count
 	}
 
-	if gpuCountKnown && len(nvlifcs) > gpuCount {
+	if len(nvlifcs) > gpuCount {
 		return validation.Errors{
 			"nvLinkInterfaces": fmt.Errorf("number of NVLink Interfaces (%d) exceeds the number of available GPU indexes (%d)", len(nvlifcs), gpuCount),
 		}
@@ -465,12 +463,7 @@ func ValidateNVLinkInterfaces(itNvlCaps []cdbm.MachineCapability, nvlifcs []APIN
 	// Validate each DeviceInstance is within range and unique
 	seen := make(map[int]bool, len(nvlifcs))
 	for _, nvlifc := range nvlifcs {
-		if nvlifc.DeviceInstance < 0 {
-			return validation.Errors{
-				"nvLinkInterfaces": fmt.Errorf("deviceInstance: %d cannot be negative", nvlifc.DeviceInstance),
-			}
-		}
-		if gpuCountKnown && nvlifc.DeviceInstance >= gpuCount {
+		if nvlifc.DeviceInstance < 0 || nvlifc.DeviceInstance >= gpuCount {
 			return validation.Errors{
 				"nvLinkInterfaces": fmt.Errorf("deviceInstance: %d is out of available range [0, %d]", nvlifc.DeviceInstance, gpuCount-1),
 			}

@@ -1763,49 +1763,32 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 			}
 		}
 
-		var itNvlCaps []cdbm.MachineCapability
-
-		// Fetch GPU Capabilities from Instance Type
-		if instanceTypeID != nil {
-			itNvlCaps, _, err = mcDAO.GetAll(ctx, nil, cdbm.MachineCapabilityFilterInput{
-				InstanceTypeIDs: []uuid.UUID{*instanceTypeID},
-				CapabilityType:  cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeGPU),
-				DeviceType:      cdb.GetTypedStrPtr(cdbm.MachineCapabilityDeviceTypeNVLink),
-			}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
-			if err != nil {
-				logger.Error().Err(err).Msg("error retrieving GPU Machine Capabilities from DB for Instance Type")
-				return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve GPU Capabilities for Instance Type, DB error", nil)
-			}
-		}
-
-		effectiveNvlCaps := itNvlCaps
-
-		// If Instance Type does not guarantee at least one NVLink GPU Capability, get NVLink GPU capabilities from Machine
-		if !hasNVLinkGPUCount(itNvlCaps) {
-			effectiveNvlCaps, _, err = mcDAO.GetAll(ctx, nil, cdbm.MachineCapabilityFilterInput{
-				MachineIDs:     []string{machine.ID},
-				CapabilityType: cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeGPU),
-				DeviceType:     cdb.GetTypedStrPtr(cdbm.MachineCapabilityDeviceTypeNVLink),
-			}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
-			if err != nil {
-				logger.Error().Err(err).Msg("error retrieving GPU Machine Capabilities from DB for Machine")
-				return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve GPU Capabilities for Machine, DB error", nil)
-			}
+		nvlCapFilter := cdbm.MachineCapabilityFilterInput{
+			CapabilityType: cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeGPU),
+			DeviceType:     cdb.GetTypedStrPtr(cdbm.MachineCapabilityDeviceTypeNVLink),
 		}
 
 		var dbnvlic []cdbm.NVLinkInterface
 
 		if len(apiRequest.NVLinkInterfaces) > 0 {
-			// Explicit Interfaces are only permitted if the Instance Type guarantees a non-zero count of NVLink GPUs,
-			// or the request targets a specific Machine that has a non-zero count of NVLink GPUs
-			nvlCaps := itNvlCaps
-			if !hasNVLinkGPUCount(itNvlCaps) {
-				// effectiveNvlCaps holds the Machine's capabilities here
-				if apiRequest.MachineID == nil || !hasNVLinkGPUCount(effectiveNvlCaps) {
-					logger.Warn().Msg("NVLink interfaces specified but neither Instance Type nor targeted Machine guarantees NVLink GPUs")
-					return cutil.NewAPIError(http.StatusBadRequest, "NVLink Interfaces can only be specified if Instance Type or targeted Machine has a non-zero count of NVLink GPUs", nil)
-				}
-				nvlCaps = effectiveNvlCaps
+			// Explicit Interfaces are only permitted if the Instance Type specified in the request guarantees a non-zero
+			// count of NVLink GPUs, or the request targets a specific Machine that has a non-zero count of NVLink GPUs
+			if apiRequest.InstanceTypeID != nil {
+				nvlCapFilter.InstanceTypeIDs = []uuid.UUID{*instanceTypeID}
+			} else {
+				nvlCapFilter.MachineIDs = []string{machine.ID}
+			}
+
+			var nvlCaps []cdbm.MachineCapability
+			nvlCaps, _, err = mcDAO.GetAll(ctx, tx, nvlCapFilter, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
+			if err != nil {
+				logger.Error().Err(err).Msg("error retrieving GPU Machine Capabilities from DB for Instance Type or targeted Machine")
+				return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve GPU Capabilities for Instance Type or Machine, DB error", nil)
+			}
+
+			if !hasNVLinkGPUCount(nvlCaps) {
+				logger.Warn().Msg("NVLink interfaces specified but neither Instance Type nor targeted Machine guarantees NVLink GPUs")
+				return cutil.NewAPIError(http.StatusBadRequest, "NVLink Interfaces can only be specified if Instance Type or targeted Machine has a non-zero count of NVLink GPUs", nil)
 			}
 
 			// Validate NVLink interfaces against the NVLink GPU capabilities guaranteed by the Instance Type or targeted Machine
@@ -1848,9 +1831,19 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 				dbnvlic = append(dbnvlic, cdbm.NVLinkInterface{NVLinkLogicalPartitionID: nvllp.ID, DeviceInstance: nvlifc.DeviceInstance})
 			}
 		} else if defaultNvllpID != nil {
-			// Generate Interfaces for the default NVLink Logical Partition
-			// For a given Machine, all the GPUs should be connected to the same NVLink Logical Partition
-			dbnvlic = defaultNVLinkInterfaces(effectiveNvlCaps, *defaultNvllpID)
+			// Generate Interfaces for the default NVLink Logical Partition from the selected Machine's capabilities.
+			// Instance Type capabilities don't always cover every NVLink GPU on the Machine, and for a given
+			// Machine, all the GPUs should be connected to the same NVLink Logical Partition
+			nvlCapFilter.MachineIDs = []string{machine.ID}
+
+			var machineNvlCaps []cdbm.MachineCapability
+			machineNvlCaps, _, err = mcDAO.GetAll(ctx, tx, nvlCapFilter, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
+			if err != nil {
+				logger.Error().Err(err).Msg("error retrieving GPU Machine Capabilities from DB for Machine")
+				return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve GPU Capabilities for Machine, DB error", nil)
+			}
+
+			dbnvlic = defaultNVLinkInterfaces(machineNvlCaps, *defaultNvllpID)
 		}
 
 		if cih.cfg.GetDPSEnabled() && vpc.PowerResourceGroup != nil {

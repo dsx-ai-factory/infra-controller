@@ -461,6 +461,8 @@ func TestBatchCreateInstanceHandler_Handle(t *testing.T) {
 	istNvlTyped, nvlTypedGPUs := buildNvlDefaultInstanceType("test-instance-type-nvlink-typed", cutil.GetPtr(4), nvlDeviceType, nvlDeviceType, nvlDeviceType)
 	istNvlUncounted, nvlUncountedGPUs := buildNvlDefaultInstanceType("test-instance-type-nvlink-uncounted", nil, nvlDeviceType, nvlDeviceType, nvlDeviceType)
 	istGpuUntyped, gpuUntypedGPUs := buildNvlDefaultInstanceType("test-instance-type-gpu-untyped", cutil.GetPtr(4), nil, nvlDeviceType, nonNvlDeviceType)
+	// Instance Type that only counts 2 of each Machine's 4 NVLink GPUs
+	istNvlUndercounted, nvlUndercountedGPUs := buildNvlDefaultInstanceType("test-instance-type-nvlink-undercounted", cutil.GetPtr(2), nvlDeviceType, nvlDeviceType, nvlDeviceType)
 	// Dedicated inventory for explicit NVLink Interfaces, so rejected requests always have Machines available
 	istNvlUncountedExplicit, _ := buildNvlDefaultInstanceType("test-instance-type-nvlink-uncounted-explicit", nil, nvlDeviceType, nvlDeviceType, nvlDeviceType)
 	istGpuUntypedExplicit, _ := buildNvlDefaultInstanceType("test-instance-type-gpu-untyped-explicit", cutil.GetPtr(4), nil, nvlDeviceType, nvlDeviceType)
@@ -1753,6 +1755,30 @@ func TestBatchCreateInstanceHandler_Handle(t *testing.T) {
 				respCode: http.StatusCreated,
 			},
 			checkResponse: checkVpcDefaultNVLinkInterfaces(nvlTypedGPUs),
+		},
+		{
+			name: "test batch instance create API endpoint assigns all of each Machine's NVLink GPUs to the VPC default NVLink Logical Partition when Instance Type counts fewer NVLink GPUs",
+			fields: fields{
+				dbSession: dbSession,
+				tc:        tc,
+				scp:       scp,
+				cfg:       cfg,
+			},
+			args: args{
+				reqData: &model.APIBatchInstanceCreateRequest{
+					NamePrefix:     "test-batch-nvlink-undercounted-default",
+					Count:          2,
+					TenantID:       tn1.ID.String(),
+					InstanceTypeID: istNvlUndercounted.ID.String(),
+					VpcID:          vpcNvlDefault.ID.String(),
+					Interfaces:     createInterfacesForCount(2, subnetNvlDefault.ID.String()),
+					IpxeScript:     cutil.GetPtr("test script"),
+				},
+				reqOrg:   tnOrg,
+				reqUser:  tnu1,
+				respCode: http.StatusCreated,
+			},
+			checkResponse: checkVpcDefaultNVLinkInterfaces(nvlUndercountedGPUs),
 		},
 		{
 			name: "test batch instance create API endpoint assigns Machine NVLink GPUs to the VPC default NVLink Logical Partition when Instance Type NVLink GPU has no count",
