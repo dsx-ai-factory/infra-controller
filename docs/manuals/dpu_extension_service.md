@@ -26,7 +26,7 @@ remaining sections apply to `KubernetesPod` services.
 
 The [`extension-service create`](https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/extension-service/extension-service-create.md) and [`extension-service update`](https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/extension-service/extension-service-update.md) references describe demand-driven DPF Helm chart registration and revision.
 
-For service-facing VPC interfaces, follow [Service VPCs](#service-vpcs) for platform preparation, registration, attachment selection, readiness checks, and observed cleanup.
+For service-facing VPC interfaces, follow [Service VPCs](#service-vpcs) for platform preparation, registration, attachment selection, readiness checks, and observed cleanup. For failures during enablement or use, refer to [Troubleshooting Service VPCs](../playbooks/service_vpcs.md).
 
 ## DPF Helm Chart Services
 
@@ -157,6 +157,68 @@ Family admission, capacity, overlap policy, and synchronization settings load at
 With `allow_service_vpc_tenant_overlap` omitted or `false`, a new conflict between the VPCs of tenant OS interfaces and Service VPC interfaces fails atomically with `FAILED_PRECONDITION` across the complete Instance, including interfaces on different DPUs. Retained current and pending host references and active or terminating Service VPC interfaces count toward conflicts. Setting `allow_service_vpc_tenant_overlap=true` relaxes only this check. Service SFs stay hidden, but a tenant PF or VF separately placed in that VPC gives the OS connectivity. The check applies within one Instance. Tenant interfaces on a different Instance can use the same VPC.
 
 Returning the setting to `false` blocks new conflicts while preserving accepted bindings, unchanged retries, unrelated edits, and removal. To restore complete separation, remove existing conflicting bindings and observe their cleanup.
+
+### Minimal IPv4 and IPv6 Configuration for BF3 and Generic BF4
+
+For an existing FNN site with BF3 and generic BF4 deployments, this example reserves one shared VPC slot and two Service VPC interfaces per DPU. It permits one IPv4 registration and one IPv6 registration to select the same VPC simultaneously. Each registration declares one family.
+
+Merge the settings into the site's existing tables. Keep the site's existing `flavor_name`, `deployment_name`, and `node_label_key` values, and substitute the site's qualified BF3 BFB URL, BF4 OS ISO URL, and PSID-to-PLDM firmware map. The capacity example assumes the default 16-VF inventory, no intercept topology, `dpf.dhcp_on_all_static_vfs = false`, and `dpu_config.additional_managed_sf = 0`. Retain a larger SF pool if the existing inventory requires it.
+
+During initial rollout, leave both `service_vpc_enabled_address_families` lists at `[]` until the [component upgrade](#upgrade-site-components-before-admission) and the pre-admission checks in the [IPv4 runtime](#install-and-verify-the-ipv4-runtime) and [IPv6 runtime](#install-and-verify-the-ipv6-runtime) procedures are complete. Those procedures then enable each family on canary deployments before the attachment checks. Restart every Core replica consistently when changing these settings. The following example shows the final enabled configuration:
+
+```toml
+tenant_prefix_overlap_enabled = false
+
+[dpu_config]
+service_vpc_slot_count = 1
+max_active_service_vpc_interfaces_per_dpu = 2
+allow_service_vpc_tenant_overlap = false
+
+[dpf]
+enabled = true
+pf_total_sf_reserved = 32
+
+[dpf.deployments.bf3]
+flavor_name = "carbide-dpu-flavor"
+deployment_name = "nico-deployment-v2"
+node_label_key = "carbide.nvidia.com/controlled.node.v2"
+bfb_url = "https://artifacts.example.com/site-qualified-bf3.bfb"
+service_vpc_enabled_address_families = ["ipv4", "ipv6"]
+
+[dpf.deployments.bf4_generic]
+flavor_name = "dpu-flavor-bf4"
+deployment_name = "dpu-deployment-bf4"
+node_label_key = "carbide.nvidia.com/controlled.node.bf4"
+service_vpc_enabled_address_families = ["ipv4", "ipv6"]
+
+[dpf.deployments.bf4_generic.bluefield_software]
+os_iso = "https://artifacts.example.com/site-qualified-bf4.iso"
+
+[dpf.deployments.bf4_generic.bluefield_software.pldm_fw_bundle]
+"MT_000000xxxx" = "https://artifacts.example.com/site-qualified-bf4.pldm"
+
+[dpf.services.dhcp_server.extra_helm_values.serviceVpcNetworks.ipv4]
+enabled = true
+
+[dpf.services.dhcp_server.extra_helm_values.serviceVpcNetworks.ipv6]
+enabled = true
+```
+
+With these assumptions, generic BF4 requires 32 SFs: 28 base SFs, two for the slot, and one for each of the two Service VPC interfaces. BF3 has 27 base SFs and requires 31. If the two registrations select different VPCs on the same DPU, use two slots and an SF pool of at least 34. Changes to slots or Service VPC interface capacity require DPU reprovisioning. Apply the [capacity rules](https://github.com/dsx-ai-factory/infra-controller/blob/main/crates/api-core/src/cfg/README.md#dpuconfig) for other inventories. Astra has its own deployment, SF calculation, and qualification requirements.
+
+Keep `site_global_vpc_vni` unset at the TOML root. Reuse the site's FNN routing profiles and resource pools, with a named routing profile assigned to each tenant that owns a participating VPC. The participating host VPCs and selected Service VPC must use FNN. For this shared-VPC example, give the selected VPC eligible IPv4 and IPv6 prefixes with capacity for one `/31` and one `/127` per participating DPU. The IPv6 parent prefix must be shorter than `/127`. Each DPU carrying IPv4 service reservations also needs an IPv4 DPU loopback.
+
+The following umbrella chart values enable Service VPC observer credentials. Merge them into the site's Helm values and list each participating DPUCluster once by name:
+
+```yaml
+nico-api:
+  dpf:
+    rbacCreate: true
+    serviceVpcObserverClusters:
+      - carbide-dpf-cluster
+```
+
+For the standalone Core chart, omit the `nico-api` key and use `dpf` as the top-level key. Complete the [observer credential checks](#install-and-verify-the-ipv4-runtime) before canary admission. For startup, attachment, traffic, or cleanup failures, refer to [Troubleshooting Service VPCs](../playbooks/service_vpcs.md).
 
 ### Upgrade Site Components Before Admission
 

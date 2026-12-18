@@ -2827,8 +2827,8 @@ pub struct DpfDeploymentConfig {
     /// Address families whose CNI runtime and raw NAD have been installed
     /// and qualified for this deployment. The BF3 declaration also applies to
     /// BF3 GB200. A nonempty declaration requires `dpu_config.service_vpc_slot_count > 0`.
-    /// Registration is enabled globally when any supported deployment enables an
-    /// implemented family (IPv4 only). IPv6 registrations remain deferred.
+    /// Registration of a family (IPv4 or IPv6) is enabled globally when any supported
+    /// deployment enables it. Activation still checks each target DPU's own deployment.
     /// Omission retains this deployment and any derivative in the map with no enabled family.
     #[serde(default)]
     pub service_vpc_enabled_address_families: ServiceVpcEnabledAddressFamilies,
