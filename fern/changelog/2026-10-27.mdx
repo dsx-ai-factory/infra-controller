@@ -52,6 +52,18 @@ The Site capability `nvLinkPartition` is now owned by Site configuration invento
 Enabling NVLink partitioning on a rack with running instances removes the NMX-C default partition on the first monitor pass, so those instances lose NVLink connectivity until tenants configure NVLink partitions through NICo.
 </Note>
 
+### NVLink Domains served from NICo Core
+
+Builds containing [PR #10393](https://github.com/dsx-ai-factory/infra-controller/pull/10393) serve the REST NVLink Domain API from NICo Core NVLink Domain declarations. Flow no longer creates one Domain per Expected Rack Group.
+
+- A Domain `id` is the Core Domain ID that the [`nvlink-domain` Admin CLI](https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/nvlink-domain/nvlink-domain.md) returns. A default Domain that Core manages for a rack group uses the rack group ID, so stored rack group IDs keep naming that Domain. A Domain declared through the Admin CLI gets a generated UUID as its ID. `rackGroupId` names the group that holds the declaration, and several Domains can share one group.
+- A Domain lists its declared `members`. Each member has the `componentId` of the tray that Core discovered at that position, or `null` until it is discovered. `members` replaces `components` and the `includeComponents` parameter.
+- `nmxcClusterId` is the NMX-C domain UUID that Core observed on the Domain's member switches. `topology` is the topology named by the rack profiles of the racks holding the discovered members. Each is `null` when unknown or when its sources disagree.
+- Rack `nvLinkDomainIds` lists the Domains with a discovered member in the Rack. Tray `nvLinkDomainId` is the Domain whose discovered members include the Tray, or `null`.
+- [Delete an NVLink Domain](api:DELETE/v2/org/:org/nico/domain/nvlink/:id) asks Core to delete it and returns HTTP `202`.
+- Power, firmware, and factory-reset operations on a Domain act on its discovered members. They are rejected while the Domain is being deleted or while a member has not been discovered or ingested.
+- Upgrading Flow removes the Domains it derived from rack groups. Instead, Core creates a default Domain for each rack group once every Compute and Switch member has a `position`. `managed_domain` defaults to `true`; set it to `false` to keep managing Domains yourself. For groups declared without positions, `scripts/backfill-rack-group-positions.py` derives them from the discovered trays' slot numbers.
+
 ### Service VPC interfaces for DPU Extension Services
 
 Builds containing [PR #10084](https://github.com/dsx-ai-factory/infra-controller/pull/10084) let tenants set one IPv4 or IPv6 `serviceVpcInterfaces` requirement when creating or updating a demand-driven DPF Helm extension service. The field is also returned in service details and summaries. Use Site Agent and Core versions that support service VPCs at the target Site.

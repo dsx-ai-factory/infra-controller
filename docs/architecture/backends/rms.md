@@ -244,7 +244,7 @@ therefore be reachable from the RMS namespace.
 ## Related
 
 - [RMS Configuration](../../configuration/rms.md) — the NICo settings that enable and tune this integration
-- [Rack state machine](../state_machines/rackstatemachine.md) — where rack maintenance calls into RMS
+- [NVLink Domain state machine](../state_machines/nvlink_domain.md) — where rack maintenance calls into RMS
 - [Switch certificate configuration](../state_machines/switch_configure_certificate.md) — the switch mTLS workflow
 - [RMS external architecture](https://docs.nvidia.com/rms/documentation/architecture/external-view) — RMS northbound and southbound interfaces
 - [RMS documentation home](https://docs.nvidia.com/rms/documentation/home) — deployment, operations, and hardware compatibility
