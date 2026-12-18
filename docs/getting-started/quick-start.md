@@ -97,10 +97,14 @@ export NICO_REST_IMAGE_TAG=<nico-rest-image-tag>         # e.g. v2.0.0
 # export REGISTRY_PULL_USERNAME='$oauthtoken'            # default for NGC API-key auth
 # export REGISTRY_PULL_SECRET=<pull-secret-or-api-key>   # registry password or API key
 
-# DPF DPU provisioning is installed by default. Set these two, or pass
-# --skip-dpf to setup.sh (sites with no DPUs / still on iPXE):
+# DPF DPU provisioning is installed by default. Pick one DPU cluster mode: set
+# these two for a Kamaji DPU cluster, set only the kubeconfig below for an
+# existing DPU cluster, or pass --skip-dpf to setup.sh (sites with no DPUs /
+# still on iPXE):
 export NICO_DPF_DPU_INTERFACE=<control-plane-nic>     # NIC facing the DPUs
 export NICO_DPF_DPU_CLUSTER_VIP=<free-routable-ip>    # DPU cluster control-plane VIP
+# For an existing DPU cluster, use this export in place of the two above:
+# export NICO_DPF_EXISTING_CLUSTER_KUBECONFIG=/path/to/dpu-cluster-admin.kubeconfig
 # Optional: setup creates and mounts a persistent watched version-0 Secret.
 # export NICO_DPF_BMC_ROOT_PASSWORD=<existing-site-wide-password>
 # Otherwise configure it through the API after installation. DPU provisioning

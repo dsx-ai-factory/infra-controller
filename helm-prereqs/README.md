@@ -8,9 +8,13 @@ export NICO_CORE_IMAGE_TAG=<nico-core-image-tag>      # unless using --skip-core
 export NICO_REST_IMAGE_TAG=<nico-rest-image-tag>      # unless using --skip-rest
 # export REGISTRY_PULL_SECRET=<registry-pull-secret> # optional; authenticated registries only
 
-# DPF DPU provisioning installs by DEFAULT — set these two, or pass --skip-dpf:
+# DPF DPU provisioning installs by DEFAULT. Pick one DPU cluster mode: set these
+# two for a Kamaji DPU cluster, set only the kubeconfig below for an existing
+# DPU cluster, or pass --skip-dpf:
 export NICO_DPF_DPU_INTERFACE=<control-plane-nic>     # NIC facing the DPUs
 export NICO_DPF_DPU_CLUSTER_VIP=<free-routable-ip>    # DPU cluster control-plane VIP
+# For an existing DPU cluster, use this export in place of the two above:
+# export NICO_DPF_EXISTING_CLUSTER_KUBECONFIG=/path/to/dpu-cluster-admin.kubeconfig
 # Optional: seed the watched version-0 credential Secret before Core starts.
 # export NICO_DPF_BMC_ROOT_PASSWORD=<existing-site-wide-password>
 # Optional: KMIP KEK provider client material (ca.pem, client.pem, client.key).
