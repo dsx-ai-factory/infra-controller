@@ -12,7 +12,7 @@ server
 ```text
 nico-admin-cli browse nmxc [--chassis-serial]
 [--rack-id] <--operation> [--gpu-uid]
-[--extended] [--sort-by] [-h|--help]
+[-h|--help]
 ```
 
 ## DESCRIPTION
@@ -55,24 +55,6 @@ NMX-C browse operation to run
 `--gpu-uid <GPU_UID> [default: 0]`
 
 GPU UID (used by the gpu-info operation)
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

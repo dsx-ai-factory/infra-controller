@@ -343,7 +343,7 @@ pub mod tests {
                         let Ok(session) = run_stream(config, socket, handler).await else {
                             return;
                         };
-                        let _ = session.await;
+                        session.await.ok();
                     }
                     _ = &mut shutdown_rx => {}
                 }
@@ -380,7 +380,7 @@ pub mod tests {
     impl Drop for TestSshServerHandle {
         fn drop(&mut self) {
             if let Some(shutdown_tx) = self.shutdown_tx.take() {
-                let _ = shutdown_tx.send(());
+                shutdown_tx.send(()).ok();
             }
             self.join_handle.abort();
         }

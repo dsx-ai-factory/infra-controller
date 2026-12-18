@@ -788,12 +788,12 @@ impl Collector {
     }
 
     pub(crate) async fn finished(&mut self) {
-        let _ = (&mut self.handle).await;
+        (&mut self.handle).await.ok();
     }
 
     pub async fn stop(self) {
         self.cancel_token.cancel();
-        let _ = self.handle.await;
+        self.handle.await.ok();
     }
 
     pub fn is_finished(&self) -> bool {
@@ -1026,7 +1026,7 @@ mod tests {
             },
             move |result| {
                 if let Some(tx) = callback_tx.take() {
-                    let _ = tx.send(result.is_ok());
+                    tx.send(result.is_ok()).ok();
                 }
 
                 false

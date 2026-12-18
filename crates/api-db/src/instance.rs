@@ -41,9 +41,10 @@ use model::network_segment::NetworkSegmentSearchConfig;
 use model::os::{InlineIpxe, OperatingSystem, OperatingSystemVariant};
 use model::tenant::TenantOrganizationId;
 use sqlx::PgConnection;
+use sqlx::postgres::PgBindIterExt;
 use sqlx::types::Json;
 
-use crate::db_read::DbReader;
+use crate::db_read::{AsDbReader, DbReader};
 use crate::operating_system::{self, OperatingSystem as OsRow};
 use crate::{
     BIND_LIMIT, ColumnInfo, ConditionalWrite, DatabaseError, DatabaseResult,
@@ -555,6 +556,50 @@ pub async fn lock_service_vpc_dpus(
     Ok(())
 }
 
+/// Tries the same attached and retained DPU rows used by service termination.
+/// The caller must retain the Instance, host, and host interfaces to keep the
+/// endpoint configuration and group membership stable. A rejected row can be
+/// busy or removed; roll back all acquired locks before waiting and reselecting.
+async fn try_lock_service_vpc_dpus(
+    txn: &mut PgConnection,
+    host_id: HostMachineId,
+    endpoint_dpu_ids: &[DpuMachineId],
+) -> DatabaseResult<Option<MachineId>> {
+    let query = r#"
+        SELECT m.id FROM machines AS m
+        WHERE m.id != $1
+          AND (m.id IN (SELECT id FROM machine_group_member_ids($1)) OR m.id = ANY($2))
+        ORDER BY m.id COLLATE "C"
+    "#;
+    let ids: Vec<MachineId> = sqlx::query_scalar(query)
+        .bind(host_id)
+        .bind(endpoint_dpu_ids)
+        .fetch_all(&mut *txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    for id in ids {
+        if !crate::machine::try_lock_by_id_for_update(&mut *txn, &id).await? {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
+/// Tries the Instance lock needed by graceful force deletion before its Machine lock.
+/// False means missing or busy; release the entire attempt before waiting or reselecting.
+pub async fn try_lock_force_delete_instance(
+    txn: &mut PgConnection,
+    instance_id: InstanceId,
+) -> Result<bool, DatabaseError> {
+    let query = "SELECT id FROM instances WHERE id = $1 FOR UPDATE SKIP LOCKED";
+    sqlx::query_scalar::<_, InstanceId>(query)
+        .bind(instance_id)
+        .fetch_optional(txn)
+        .await
+        .map(|id| id.is_some())
+        .map_err(|error| DatabaseError::query(query, error))
+}
+
 pub async fn find_id_by_machine_id(
     db: impl DbReader<'_>,
     machine_id: &MachineId,
@@ -567,17 +612,47 @@ pub async fn find_id_by_machine_id(
         .map_err(|e| DatabaseError::query(query, e))
 }
 
-pub async fn find_by_machine_id<DB>(
+/// Finds the assigned instance, including one marked for deletion. Returns `None`
+/// if there is no assignment or the instance disappears before its snapshot is read.
+/// For a write that requires a live assignment, use [`find_live_by_machine_id_for_update`].
+///
+/// # Examples
+///
+/// A caller can reuse one reader for lookups by host, by a group of hosts, or by
+/// extension service. Borrowing the reader does not start a transaction or give
+/// separate queries a shared snapshot.
+///
+/// ```rust,no_run
+/// use carbide_uuid::extension_service::ExtensionServiceId;
+/// use carbide_uuid::instance::InstanceId;
+/// use carbide_uuid::machine::HostMachineId;
+/// use db::db_read::AsDbReader;
+/// use db::{DatabaseResult, instance};
+///
+/// async fn assignment_summary(
+///     db: &mut impl AsDbReader,
+///     host: &HostMachineId,
+///     hosts: &[HostMachineId],
+///     service: ExtensionServiceId,
+/// ) -> DatabaseResult<(Option<InstanceId>, usize, usize)> {
+///     let assigned = instance::find_by_machine_id(db, host.as_machine_id()).await?;
+///     let on_hosts = instance::find_by_machine_ids(db, hosts).await?;
+///     let using_service = instance::find_by_extension_service(db, service, None).await?;
+///     Ok((
+///         assigned.map(|instance| instance.id),
+///         on_hosts.len(),
+///         using_service.len(),
+///     ))
+/// }
+/// ```
+pub async fn find_by_machine_id<DB: AsDbReader>(
     conn: &mut DB,
     machine_id: &MachineId,
-) -> Result<Option<InstanceSnapshot>, DatabaseError>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
-    let Some(instance_id) = find_id_by_machine_id(&mut *conn, machine_id).await? else {
+) -> Result<Option<InstanceSnapshot>, DatabaseError> {
+    let Some(instance_id) = find_id_by_machine_id(conn.as_db_reader(), machine_id).await? else {
         return Ok(None);
     };
-    find_by_id(conn, instance_id).await
+    find_by_id(conn.as_db_reader(), instance_id).await
 }
 
 /// Locks and returns the live `Instance` assigned to one `Machine`.
@@ -614,23 +689,41 @@ pub async fn find_live_by_machine_id_for_update(
     Ok(Some(instance))
 }
 
-pub async fn find_by_machine_ids<DB>(
+/// Finds instances on the supplied machines, including instances marked for deletion.
+/// Unmatched IDs are omitted, repeated IDs return each instance once, and result order
+/// is unspecified. Input ends at the first `None`; empty input returns without querying.
+/// Exact-size inputs exceeding PostgreSQL's `i32::MAX` array length are rejected before
+/// iteration; database acquisition errors retain precedence over the encoding error.
+/// See [`find_by_machine_id`] for how the caller's reader is reused across queries.
+pub async fn find_by_machine_ids<'a, DB: AsDbReader>(
     conn: &mut DB,
-    machine_ids: &[&HostMachineId],
-) -> Result<Vec<InstanceSnapshot>, DatabaseError>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
-    if machine_ids.is_empty() {
-        return Ok(Vec::new());
-    }
+    machine_ids: impl IntoIterator<Item = &'a HostMachineId, IntoIter: ExactSizeIterator>,
+) -> Result<Vec<InstanceSnapshot>, DatabaseError> {
     let query = "SELECT row_to_json(i.*) from instances i WHERE machine_id = ANY($1)";
-    let rows: Vec<(Json<InstanceSnapshotPgJson>,)> = sqlx::query_as(query)
-        .bind(machine_ids)
-        .fetch_all(&mut *conn)
+    let machine_ids = machine_ids.into_iter().fuse();
+    let len = machine_ids.len();
+    let query_with_args = if len > i32::MAX as usize {
+        // Keep the bind error on the query so SQLx preserves acquisition error precedence.
+        sqlx::__query_with_result(
+            query,
+            Err(format!(
+                "Encoding argument $1 failed: encoded array length is too large for Postgres: {len}"
+            )
+            .into()),
+        )
+    } else {
+        let mut machine_ids = machine_ids.peekable();
+        if machine_ids.peek().is_none() {
+            return Ok(Vec::new());
+        }
+        sqlx::query(query).bind(machine_ids.bind_iter())
+    };
+    let rows: Vec<(Json<InstanceSnapshotPgJson>,)> = query_with_args
+        .try_map(|row| sqlx::FromRow::from_row(&row))
+        .fetch_all(conn.as_db_reader())
         .await
         .map_err(|e| DatabaseError::query(query, e))?;
-    resolve_snapshots_from_json_rows(&mut *conn, rows).await
+    resolve_snapshots_from_json_rows(conn.as_db_reader(), rows).await
 }
 
 /// Returns the current DPU/VPC memberships owned by service-interface records.
@@ -732,14 +825,12 @@ pub async fn highest_retained_service_vpc_slot(
 ///
 /// Soft-deleted instances remain results because their attachment cleanup is
 /// still outstanding until physical instance deletion completes.
-pub async fn find_by_extension_service<DB>(
+/// See [`find_by_machine_id`] for how the caller's reader is reused across queries.
+pub async fn find_by_extension_service<DB: AsDbReader>(
     conn: &mut DB,
     service_id: ExtensionServiceId,
     version: Option<ConfigVersion>,
-) -> Result<Vec<InstanceSnapshot>, DatabaseError>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> Result<Vec<InstanceSnapshot>, DatabaseError> {
     let mut builder = sqlx::QueryBuilder::new(
         r#"SELECT row_to_json(i.*) FROM instances i
             WHERE EXISTS (
@@ -758,10 +849,10 @@ where
 
     let rows: Vec<(Json<InstanceSnapshotPgJson>,)> = builder
         .build_query_as()
-        .fetch_all(&mut *conn)
+        .fetch_all(conn.as_db_reader())
         .await
         .map_err(|e| DatabaseError::query(builder.sql().as_str(), e))?;
-    resolve_snapshots_from_json_rows(conn, rows).await
+    resolve_snapshots_from_json_rows(conn.as_db_reader(), rows).await
 }
 
 /// Returns true if any non-deleted instance has this logical partition ID in
@@ -1252,8 +1343,16 @@ pub async fn update_service_network_config(
         new_network_config,
         increment_versions,
         true,
+        ServiceVpcMachineLocks::Acquire,
     )
     .await
+}
+
+// Only the termination owner can bypass blocking Machine acquisition, after
+// admitting its current and retained DPU set without waiting in this transaction.
+enum ServiceVpcMachineLocks {
+    Acquire,
+    Held,
 }
 
 /// Conditionally writes both configurations while allowing observed cleanup to finish on a
@@ -1270,6 +1369,7 @@ async fn update_service_network_config_inner(
     new_network_config: &InstanceNetworkConfig,
     increment_versions: bool,
     require_live: bool,
+    machine_locks: ServiceVpcMachineLocks,
 ) -> Result<
     ConditionalWrite<InstanceServiceNetworkVersions, InstanceServiceNetworkNotCurrent>,
     DatabaseError,
@@ -1415,13 +1515,15 @@ async fn update_service_network_config_inner(
         if !exclusions.is_empty() {
             // Host-group writes may follow this combined write, so acquire the host and all
             // attached or retained endpoint DPUs before touching shared selector rows.
-            crate::machine::lock_by_id_for_update(&mut *txn, &machine_id.into()).await?;
-            let endpoint_dpu_ids = new_network_config
-                .service_interfaces
-                .iter()
-                .map(|endpoint| endpoint.dpu_id)
-                .collect::<Vec<_>>();
-            lock_service_vpc_dpus(txn, machine_id, &endpoint_dpu_ids).await?;
+            if matches!(machine_locks, ServiceVpcMachineLocks::Acquire) {
+                crate::machine::lock_by_id_for_update(&mut *txn, &machine_id.into()).await?;
+                let endpoint_dpu_ids = new_network_config
+                    .service_interfaces
+                    .iter()
+                    .map(|endpoint| endpoint.dpu_id)
+                    .collect::<Vec<_>>();
+                lock_service_vpc_dpus(txn, machine_id, &endpoint_dpu_ids).await?;
+            }
             let service_ids = exclusions
                 .iter()
                 .map(|(service_id, _, _, _)| *service_id)
@@ -1496,10 +1598,66 @@ pub async fn terminate_service_vpc_attachments(
     instance_id: InstanceId,
     removed_at: DateTime<Utc>,
 ) -> Result<bool, DatabaseError> {
-    // Termination changes only Instance configurations and selectors; address rows remain owned
-    // until final reclamation, so release may already hold the Instance lock here.
-    let Some(current) = find_by_id_for_update(&mut *txn, instance_id).await? else {
+    let Some((current, terminating)) =
+        prepare_service_vpc_termination(txn, instance_id, removed_at).await?
+    else {
         return Ok(false);
+    };
+    write_service_vpc_termination(
+        txn,
+        instance_id,
+        &current,
+        &terminating,
+        ServiceVpcMachineLocks::Acquire,
+    )
+    .await
+}
+
+/// Tries the Machine locks for termination without waiting. The caller must
+/// already hold the Instance, host and host-interface locks. A busy or removed
+/// Machine returns `Break(id)`; roll back the whole attempt before waiting.
+/// `Continue` has the same changed/unchanged meaning as blocking termination.
+/// No second Machine scan can acquire an unadmitted row later in this write.
+/// Roll back the whole transaction on `Err` as well as `Break`: a selector
+/// error can follow configuration writes. `Break` also covers a Machine that
+/// disappeared after the scan; retained endpoint DPUs absent at the scan are skipped.
+pub async fn try_terminate_service_vpc_attachments(
+    txn: &mut PgConnection,
+    instance_id: InstanceId,
+    removed_at: DateTime<Utc>,
+) -> Result<std::ops::ControlFlow<MachineId, bool>, DatabaseError> {
+    let Some((current, terminating)) =
+        prepare_service_vpc_termination(txn, instance_id, removed_at).await?
+    else {
+        return Ok(std::ops::ControlFlow::Continue(false));
+    };
+    let endpoint_dpu_ids = current
+        .network_config
+        .service_interfaces
+        .iter()
+        .map(|endpoint| endpoint.dpu_id)
+        .collect::<Vec<_>>();
+    if let Some(id) = try_lock_service_vpc_dpus(txn, current.machine_id, &endpoint_dpu_ids).await? {
+        return Ok(std::ops::ControlFlow::Break(id));
+    }
+    write_service_vpc_termination(
+        txn,
+        instance_id,
+        &current,
+        &terminating,
+        ServiceVpcMachineLocks::Held,
+    )
+    .await
+    .map(std::ops::ControlFlow::Continue)
+}
+
+async fn prepare_service_vpc_termination(
+    txn: &mut PgConnection,
+    instance_id: InstanceId,
+    removed_at: DateTime<Utc>,
+) -> Result<Option<(InstanceForUpdate, InstanceExtensionServicesConfig)>, DatabaseError> {
+    let Some(current) = find_by_id_for_update(txn, instance_id).await? else {
+        return Ok(None);
     };
     let Some(terminating) =
         model::instance::config::extension_services::terminate_networked_attachments(
@@ -1508,21 +1666,31 @@ pub async fn terminate_service_vpc_attachments(
             removed_at,
         )
     else {
-        return Ok(false);
+        return Ok(None);
     };
+    Ok(Some((current, terminating)))
+}
 
+async fn write_service_vpc_termination(
+    txn: &mut PgConnection,
+    instance_id: InstanceId,
+    current: &InstanceForUpdate,
+    terminating: &InstanceExtensionServicesConfig,
+    machine_locks: ServiceVpcMachineLocks,
+) -> Result<bool, DatabaseError> {
     // Allow recovery after soft deletion while keeping user-requested writes live-only.
     match update_service_network_config_inner(
         txn,
         instance_id,
         current.extension_services_config_version,
         &current.extension_services_config,
-        &terminating,
+        terminating,
         current.network_config_version,
         &current.network_config,
         &current.network_config,
         true,
         false,
+        machine_locks,
     )
     .await?
     {
@@ -1654,6 +1822,7 @@ pub async fn reclaim_service_vpc_attachment(
         &new_network_config,
         true,
         false,
+        ServiceVpcMachineLocks::Acquire,
     )
     .await?
     {
@@ -2355,6 +2524,7 @@ mod tests {
     use crate::test_support::postgres::wait_for_blocked_query;
 
     const INSTANCE_IPXE_SCRIPT: &str = "#!ipxe boot-from-instance-columns";
+    const OS_IPXE_SCRIPT: &str = "#!ipxe boot-from-os-row";
 
     /// Creates the common pools required to prove service reclamation updates loopback rows and
     /// pool allocation state atomically rather than validating only the membership predicate.
@@ -2604,6 +2774,31 @@ mod tests {
         }
     }
 
+    async fn seed_ipxe_os(conn: &mut PgConnection, name: &str) -> OsRow {
+        operating_system::create(
+            conn,
+            &operating_system::CreateOperatingSystem {
+                id: None,
+                name: name.to_string(),
+                description: None,
+                org: Some("test-org".to_string()),
+                type_: model::operating_system_definition::OS_TYPE_IPXE.to_string(),
+                status: operating_system::OS_STATUS_READY.to_string(),
+                is_active: true,
+                allow_override: true,
+                phone_home_enabled: false,
+                user_data: None,
+                ipxe_script: Some(OS_IPXE_SCRIPT.to_string()),
+                ipxe_template_id: None,
+                ipxe_parameters: None,
+                ipxe_artifacts: None,
+                ipxe_definition_hash: None,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
     /// Seeds a machine plus an instance on it with the given OS reference and
     /// an inline iPXE script in the instance columns, returning the instance id.
     async fn seed_instance(
@@ -2708,6 +2903,135 @@ mod tests {
         }
     }
 
+    // Both batch lookups must resolve the OS definition through the caller's transaction.
+    #[crate::sqlx_test]
+    async fn find_by_machine_ids_returns_each_matching_instance_once(pool: sqlx::PgPool) {
+        let mut txn = pool.txn_begin().await.unwrap();
+        let machine_ids = seed_machines(&mut txn, 3).await;
+        let os = seed_ipxe_os(&mut txn, "assigned-os").await;
+        let mut config = minimal_instance_config();
+        config.os.variant = OperatingSystemVariant::OperatingSystemId(os.id);
+        let service_id = ExtensionServiceId::new();
+        let mut with_service = config.clone();
+        with_service
+            .extension_services
+            .service_configs
+            .push(InstanceExtensionServiceConfig {
+                id: Some(uuid::Uuid::new_v4()),
+                service_id,
+                version: ConfigVersion::initial(),
+                dpu_target: Some(DpuTarget::All),
+                removed: None,
+            });
+        let instances = batch_persist(
+            vec![
+                new_instance(machine_ids[0], &with_service),
+                new_instance(machine_ids[1], &config),
+                new_instance(machine_ids[2], &config),
+            ],
+            &mut txn,
+        )
+        .await
+        .unwrap();
+
+        // Keep the first ID, deduplicate the second and exclude the unrequested third.
+        let found = find_by_machine_ids(
+            &mut txn,
+            [&machine_ids[0], &machine_ids[1], &machine_ids[1]],
+        )
+        .await
+        .unwrap();
+
+        let using_service = find_by_extension_service(&mut txn, service_id, None)
+            .await
+            .unwrap();
+        assert_eq!(using_service.len(), 1);
+        assert_eq!(using_service[0].machine_id, machine_ids[0]);
+        let expected_os = OperatingSystemVariant::Ipxe(InlineIpxe {
+            ipxe_script: OS_IPXE_SCRIPT.to_string(),
+        });
+        for instance in found.iter().chain(&using_service) {
+            assert_eq!(instance.config.os.variant, expected_os);
+        }
+
+        let mut expected_ids = instances
+            .into_iter()
+            .filter(|instance| machine_ids[..2].contains(&instance.machine_id))
+            .map(|instance| instance.id)
+            .collect::<Vec<_>>();
+        let mut found_ids = found
+            .into_iter()
+            .map(|instance| instance.id)
+            .collect::<Vec<_>>();
+        expected_ids.sort_unstable();
+        found_ids.sort_unstable();
+        assert_eq!(found_ids, expected_ids);
+    }
+
+    #[tokio::test]
+    async fn find_by_machine_ids_does_not_query_for_an_empty_iterator() {
+        let pool = sqlx::PgPool::connect_lazy("postgresql://localhost/unused").unwrap();
+        // A query on the closed pool fails immediately, without opening a connection.
+        pool.close().await;
+        let mut reader = PgPoolReader::from(pool);
+
+        let found = find_by_machine_ids(&mut reader, std::iter::empty())
+            .await
+            .unwrap();
+
+        assert!(found.is_empty());
+
+        let machine_id: HostMachineId = MachineId::new(
+            MachineIdSource::ProductBoardChassisSerial,
+            [0x67; 32],
+            MachineType::Host,
+        )
+        .try_into()
+        .unwrap();
+        for (case, count) in [("one ID", 1), ("oversized input", i32::MAX as usize + 1)] {
+            let machine_ids = std::iter::repeat_n(&machine_id, count)
+                .inspect(|_| assert_eq!(count, 1, "oversized input must not be consumed"));
+            let DatabaseError::Sqlx(error) = find_by_machine_ids(&mut reader, machine_ids)
+                .await
+                .unwrap_err()
+            else {
+                panic!("{case}: expected an annotated database error");
+            };
+            assert!(matches!(error.source, sqlx::Error::PoolClosed), "{case}");
+            assert_eq!(
+                error.query, "SELECT row_to_json(i.*) from instances i WHERE machine_id = ANY($1)",
+                "{case}"
+            );
+        }
+    }
+
+    #[crate::sqlx_test]
+    async fn find_by_machine_ids_rejects_known_oversized_input_before_consuming_it(
+        pool: sqlx::PgPool,
+    ) {
+        let mut reader = PgPoolReader::from(pool);
+        let machine_id: HostMachineId = MachineId::new(
+            MachineIdSource::ProductBoardChassisSerial,
+            [0x67; 32],
+            MachineType::Host,
+        )
+        .try_into()
+        .unwrap();
+        let machine_ids = std::iter::repeat_n(&machine_id, i32::MAX as usize + 1)
+            .inspect(|_| panic!("oversized input must be rejected before consumption"));
+        let DatabaseError::Sqlx(error) = find_by_machine_ids(&mut reader, machine_ids)
+            .await
+            .unwrap_err()
+        else {
+            panic!("expected an annotated encoding error");
+        };
+        assert!(matches!(error.source, sqlx::Error::Encode(_)));
+        assert_eq!(
+            error.query,
+            "SELECT row_to_json(i.*) from instances i WHERE machine_id = ANY($1)"
+        );
+    }
+
     /// `batch_persist` chunks its INSERT at `BIND_LIMIT / BATCH_PERSIST_BINDS_PER_ROW`
     /// rows to stay under Postgres's bind-parameter ceiling (see the constant's
     /// doc comment). This is the regression guard for that chunking: a batch
@@ -2768,28 +3092,7 @@ mod tests {
 
         let no_os_ref = seed_instance(&mut txn, 0x42, None).await;
 
-        let os = operating_system::create(
-            &mut txn,
-            &operating_system::CreateOperatingSystem {
-                id: None,
-                name: "soft-deleted-os".to_string(),
-                description: None,
-                org: Some("test-org".to_string()),
-                type_: model::operating_system_definition::OS_TYPE_IPXE.to_string(),
-                status: operating_system::OS_STATUS_READY.to_string(),
-                is_active: true,
-                allow_override: true,
-                phone_home_enabled: false,
-                user_data: None,
-                ipxe_script: Some("#!ipxe boot-from-os-row".to_string()),
-                ipxe_template_id: None,
-                ipxe_parameters: None,
-                ipxe_artifacts: None,
-                ipxe_definition_hash: None,
-            },
-        )
-        .await
-        .unwrap();
+        let os = seed_ipxe_os(&mut txn, "soft-deleted-os").await;
         operating_system::delete(&mut txn, os.id).await.unwrap();
         let deleted_os_ref = seed_instance(&mut txn, 0x43, Some(os.id)).await;
 

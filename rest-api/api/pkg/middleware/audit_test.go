@@ -4,10 +4,99 @@
 package middleware
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
+	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
+	cdbm "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/model"
+	"github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/paginator"
+	cdbu "github.com/NVIDIA/infra-controller/rest-api/db/pkg/util"
+	"github.com/labstack/echo/v4"
+	echomiddleware "github.com/labstack/echo/v4/middleware"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+func TestAuditBody(t *testing.T) {
+	dbSession := cdbu.GetTestDBSession(t, true)
+	defer dbSession.Close()
+	err := dbSession.DB.ResetModel(context.Background(), (*cdbm.User)(nil), (*cdbm.AuditEntry)(nil))
+	require.NoError(t, err)
+
+	tests := []struct {
+		name       string
+		value      string
+		password   string
+		message    string
+		structured bool
+	}{
+		{
+			name:       "captures a large structured error and replays the full request",
+			value:      strings.Repeat("a", 10_000_000-len(`{"name":""}`)),
+			message:    strings.Repeat("error", (6<<20)/5),
+			structured: true,
+		},
+		{
+			name:     "captures an error sent directly as JSON",
+			value:    "small request",
+			password: "synthetic-secret",
+			message:  "bad request",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.NoError(t, dbSession.DB.ResetModel(context.Background(), (*cdbm.AuditEntry)(nil)))
+			e := echo.New()
+			e.Use(echomiddleware.BodyLimit("10000000"), AuditBody(dbSession), AuditLog(dbSession))
+			requestBody := map[string]string{"name": tt.value}
+			if tt.password != "" {
+				requestBody["password"] = tt.password
+			}
+			body, err := json.Marshal(requestBody)
+			require.NoError(t, err)
+			e.POST("/", func(c echo.Context) error {
+				got, err := io.ReadAll(c.Request().Body)
+				require.NoError(t, err)
+				assert.Equal(t, len(body), len(got))
+				assert.True(t, bytes.Equal(body, got), "handler must receive the original request bytes")
+				if tt.structured {
+					return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, tt.message, nil)
+				}
+				return c.JSON(http.StatusBadRequest, ResponseError{Message: tt.message})
+			})
+			req := httptest.NewRequest(http.MethodPost, "/", io.MultiReader(bytes.NewReader(body)))
+			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, req)
+			require.Equal(t, http.StatusBadRequest, rec.Code)
+			var response ResponseError
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
+			assert.Equal(t, len(tt.message), len(response.Message))
+			assert.True(t, tt.message == response.Message, "response must preserve the full error message")
+
+			entries, _, err := cdbm.NewAuditEntryDAO(dbSession).GetAll(context.Background(), nil, cdbm.AuditEntryFilterInput{}, paginator.PageInput{})
+			require.NoError(t, err)
+			require.Equal(t, 1, len(entries))
+			assert.Equal(t, http.StatusBadRequest, entries[0].StatusCode)
+			assert.Equal(t, len(tt.message), len(entries[0].StatusMessage))
+			assert.True(t, tt.message == entries[0].StatusMessage, "audit entry must preserve the full error message")
+			require.Equal(t, len(requestBody), len(entries[0].Body))
+			storedName, ok := entries[0].Body["name"].(string)
+			require.True(t, ok, "audit entry must retain the name as a string")
+			assert.Equal(t, len(tt.value), len(storedName))
+			assert.True(t, tt.value == storedName, "audit entry must preserve the ordinary field")
+			if tt.password != "" {
+				assert.Equal(t, auditObfuscatedValue, entries[0].Body["password"])
+			}
+		})
+	}
+}
 
 func TestObfuscateRequestBody(t *testing.T) {
 	tests := []struct {

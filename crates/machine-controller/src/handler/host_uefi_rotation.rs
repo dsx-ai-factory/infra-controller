@@ -472,25 +472,19 @@ async fn finish_rotating_host_uefi(
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use arc_swap::ArcSwap;
     use axum::http::StatusCode;
     use axum::routing::{get, post};
     use axum::{Json, Router};
-    use bmc_backend::BackendBmc;
-    use bmc_mock::test_support::serve_https;
     use bmc_platform::{DriverOutcome, OperationReference, VendorJobId};
-    use bmc_runtime::{DriverConnector, DriverPools};
-    use carbide_redfish::nv_redfish::new_pool;
     use carbide_secrets::MemoryCredentialStore;
     use carbide_secrets::credentials::CredentialWriter;
-    use carbide_utils::redfish::BmcAccessInfo;
-    use mac_address::MacAddress;
     use model::site_explorer::{
         ComputerSystem, EndpointExplorationReport, Manager, ServiceRoot as ModelServiceRoot,
     };
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::test_support::connect_drivers_mock;
 
     /// Seed a versioned host UEFI secret into an in-memory reader.
     async fn seed(store: &MemoryCredentialStore, version: u32, password: &str) {
@@ -555,50 +549,6 @@ mod tests {
             .expect("resolving candidates should succeed");
 
         assert_eq!(candidates, vec!["v3".to_string(), String::new()]);
-    }
-
-    async fn connect_drivers_mock(
-        name: &str,
-        router: Router,
-        report: EndpointExplorationReport,
-    ) -> (bmc_mock::CombinedServer, BackendBmc) {
-        let (server, base_url) = serve_https(name, router);
-        let pool = new_pool(Arc::new(ArcSwap::from_pointee(None)));
-        let store = Arc::new(MemoryCredentialStore::default());
-        let mac = MacAddress::new([2, 0, 0, 0, 0, 42]);
-        store
-            .set_credentials(
-                &CredentialKey::BmcCredentials {
-                    credential_type: carbide_secrets::credentials::BmcCredentialType::BmcRoot {
-                        bmc_mac_address: mac,
-                    },
-                },
-                &Credentials::new("root", "bmc-secret"),
-            )
-            .await
-            .expect("seed bmc root");
-        let drivers = DriverConnector::new(
-            DriverPools {
-                routed: pool.clone(),
-                direct: pool,
-            },
-            store,
-            "uefi-rotation-test",
-            bmc_drivers::built_in_rules(),
-            carbide_ipmi::test_support(),
-            carbide_instrument::Instrumentation::noop(),
-        )
-        .expect("driver connector builds");
-        let access = BmcAccessInfo {
-            host: "127.0.0.1".to_string(),
-            port: base_url.port(),
-            mac_address: mac,
-        };
-        let connected = drivers
-            .connect(&access, &report)
-            .await
-            .expect("drivers backend connects");
-        (server, BackendBmc::from(connected))
     }
 
     /// Host UEFI rotation through `Bios::change_uefi_password` walks

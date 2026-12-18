@@ -126,7 +126,7 @@ async fn checked_update_stages_owned_inputs_and_publishes_correlated_receipts() 
         // Observation reads the receipt without querying the card mid-burn.
         let queries = fs::read_to_string(fixture.join("queries")).unwrap();
         assert_eq!(
-            observe(&task, &config).await,
+            observe(&task, &config, false).await,
             FirmwareUpdateResult::Receipt(running.clone().into())
         );
         assert_eq!(
@@ -188,7 +188,8 @@ async fn checked_update_stages_owned_inputs_and_publishes_correlated_receipts() 
         conflicting.phase_id = "different-dispatch-phase".into();
         // Reading must compare the saved request too; otherwise Scout could
         // attach this different phase to the original burn's receipt.
-        let FirmwareUpdateResult::Error(conflict) = observe(&conflicting, &config).await else {
+        let FirmwareUpdateResult::Error(conflict) = observe(&conflicting, &config, false).await
+        else {
             panic!("changed immutable context must conflict on observation");
         };
         assert_eq!(
@@ -288,7 +289,7 @@ async fn checked_update_stages_owned_inputs_and_publishes_correlated_receipts() 
         assert_ne!(observe_missing(&unknown, &config).await, original_instance);
         let queries = fs::read_to_string(fixture.join("queries")).unwrap();
         assert_eq!(
-            observe(&task, &config).await,
+            observe(&task, &config, false).await,
             FirmwareUpdateResult::Receipt(complete.clone().into())
         );
         let repeated = deliver(&task, &config)
@@ -330,6 +331,7 @@ async fn checked_update_stages_owned_inputs_and_publishes_correlated_receipts() 
                 fac::mlx_device_action::Command::UpdateFirmware(task.clone()),
                 &config,
                 None,
+                true,
             )
             .await,
             FirmwareUpdateResult::MissingReceipt(pb::FirmwareOperationMissingReceipt {
@@ -787,6 +789,7 @@ async fn deliver_with_core_options(
         fac::mlx_device_action::Command::UpdateFirmware(task.clone()),
         config,
         core_options,
+        false,
     )
     .await
     {
@@ -807,6 +810,7 @@ async fn deliver_with_core_options(
 async fn observe(
     task: &fac::MlxDeviceUpdateFirmware,
     config: &SupervisorConfig,
+    expect_inventory_refresh: bool,
 ) -> FirmwareUpdateResult {
     deliver_command(
         &task.operation_id,
@@ -823,13 +827,14 @@ async fn observe(
         ),
         config,
         None,
+        expect_inventory_refresh,
     )
     .await
 }
 
 /// Observe work the serving supervisor has never seen and return its instance.
 async fn observe_missing(task: &fac::MlxDeviceUpdateFirmware, config: &SupervisorConfig) -> String {
-    let FirmwareUpdateResult::MissingReceipt(missing) = observe(task, config).await else {
+    let FirmwareUpdateResult::MissingReceipt(missing) = observe(task, config, true).await else {
         panic!("unadmitted work must report the serving supervisor instance");
     };
     assert!(!missing.supervisor_instance_id.is_empty());
@@ -843,12 +848,13 @@ async fn deliver_command(
     command: fac::mlx_device_action::Command,
     config: &SupervisorConfig,
     core_options: Option<&Options>,
+    expect_inventory_refresh: bool,
 ) -> FirmwareUpdateResult {
     let machine_id = "fm100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg"
         .parse()
         .unwrap();
     let mut publication = None;
-    crate::collect_and_publish_mlx_observations(
+    let refresh_inventory = crate::collect_and_publish_mlx_observations(
         &machine_id,
         vec![fac::MlxDeviceAction {
             pci_name: DEVICE.into(),
@@ -864,6 +870,12 @@ async fn deliver_command(
         &carbide_instrument::Instrumentation::noop(),
     )
     .await;
+    // The caller's scenario sets this expectation independently of the returned
+    // report: only missing work rearms inventory after a completed startup scan.
+    assert_eq!(
+        refresh_inventory, expect_inventory_refresh,
+        "{operation_id}: inventory refresh"
+    );
     let report = publication
         .expect("Scout published the generic firmware result")
         .report

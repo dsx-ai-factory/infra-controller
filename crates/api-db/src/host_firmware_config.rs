@@ -203,6 +203,7 @@ mod tests {
                 FirmwareComponent {
                     current_version_reported_as: Some(Regex::new("^CX7_[0-9]+$").unwrap()),
                     preingest_upgrade_when_below: None,
+                    version_format: None,
                     known_firmware: vec![FirmwareEntry {
                         version: version.to_string(),
                         default: true,

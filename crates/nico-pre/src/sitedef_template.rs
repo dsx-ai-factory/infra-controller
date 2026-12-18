@@ -195,19 +195,6 @@ const TEMPLATE: &[Entry] = &[
         body: "url: REQUIRED\n# caSource: file:./certs/registry-ca.pem",
         sample: "url: registry.site1.dc1.example.net\ncaSource: file:./certs/registry-ca.pem",
     },
-    Leaf {
-        path: &["hosts", "bmcProbeHost"],
-        comment: "a host in the BMC segment that can run the probe container",
-        required: false,
-        sample: "10.10.250.20",
-    },
-    Block {
-        path: &["hosts", "probeHosts"],
-        comment: "vantage points for the fabric checks before the controllers are up",
-        required: false,
-        body: "# admin: REQUIRED   # optional: a host on the admin segment\n# hostInband:   # optional: one per hostInband segment, by its name\n#   - { name: REQUIRED, address: REQUIRED }",
-        sample: "admin: 10.10.60.250\nhostInband:\n  - { name: rack1, address: 10.10.72.250 }",
-    },
     Block {
         path: &["hosts", "siteControllers"],
         comment: "one entry per site controller; `model` selects the HCL firmware pins",
@@ -558,7 +545,7 @@ fn render(
                 if line.is_empty() && out.ends_with("\n\n") {
                     continue;
                 }
-                let _ = writeln!(out, "{line}");
+                writeln!(out, "{line}").ok();
             }
             Leaf {
                 path,
@@ -570,16 +557,16 @@ fn render(
                 let key = path[path.len() - 1];
                 match existing.and_then(|v| at(v, path)) {
                     Some(v) => {
-                        let _ = writeln!(out, "{indent}{key}: {}   # {comment}", scalar(v));
+                        writeln!(out, "{indent}{key}: {}   # {comment}", scalar(v)).ok();
                     }
                     None if samples => {
-                        let _ = writeln!(out, "{indent}{key}: {sample}   # {comment}");
+                        writeln!(out, "{indent}{key}: {sample}   # {comment}").ok();
                     }
                     None if *required => {
-                        let _ = writeln!(out, "{indent}{key}: {REQUIRED}   # {comment}");
+                        writeln!(out, "{indent}{key}: {REQUIRED}   # {comment}").ok();
                     }
                     None => {
-                        let _ = writeln!(out, "{indent}# {key}: {sample}   # optional: {comment}");
+                        writeln!(out, "{indent}# {key}: {sample}   # optional: {comment}").ok();
                     }
                 }
                 out.push('\n');
@@ -594,7 +581,7 @@ fn render(
                 let shown = existing
                     .and_then(|v| at(v, path))
                     .map_or_else(|| (*value).to_string(), scalar);
-                let _ = writeln!(out, "{indent}{key}: {shown}   # {comment}");
+                writeln!(out, "{indent}{key}: {shown}   # {comment}").ok();
                 out.push('\n');
                 // The decisions section follows `results`, as the example lays the file out.
                 if *path == ["results"] && !decisions_written {
@@ -607,12 +594,13 @@ fn render(
                     {
                         // The id as a YAML key: quoted when plain text would read otherwise
                         // (`# resolver` unquoted is a comment).
-                        let _ = writeln!(
+                        writeln!(
                             out,
                             "  {}: {}   # not an entry of the register",
                             scalar(&Value::String(id.clone())),
                             v.render()
-                        );
+                        )
+                        .ok();
                     }
                     decisions_written = true;
                 }
@@ -695,10 +683,10 @@ fn render(
                     // An explicitly empty list stays one: a key with no items under it
                     // reads back as null, which the next refresh takes as an absent block.
                     Some(v) if v.as_sequence().is_some_and(Vec::is_empty) => {
-                        let _ = writeln!(out, "{indent}{key}: []   # {comment}");
+                        writeln!(out, "{indent}{key}: []   # {comment}").ok();
                     }
                     Some(v) => {
-                        let _ = writeln!(out, "{indent}{key}:   # {comment}");
+                        writeln!(out, "{indent}{key}:   # {comment}").ok();
                         // An older file's `dns0`/`dns1` are carried as today's `dns` list.
                         let migrated = (*path == ["network", "serviceVips"])
                             .then(|| dns_list_migrated(v))
@@ -740,7 +728,7 @@ fn render(
                                 lines.extend(added);
                                 for (j, line) in lines.iter().enumerate() {
                                     let marker = if j == 0 { "- " } else { "  " };
-                                    let _ = writeln!(out, "{indent}  {marker}{line}");
+                                    writeln!(out, "{indent}  {marker}{line}").ok();
                                 }
                             }
                         } else {
@@ -768,18 +756,18 @@ fn render(
                             // Comments alone give the mapping no member: `{}` then stays.
                             if !(empty && live(&added)) {
                                 for line in block(v).lines() {
-                                    let _ = writeln!(out, "{indent}  {line}");
+                                    writeln!(out, "{indent}  {line}").ok();
                                 }
                             }
                             for line in added {
-                                let _ = writeln!(out, "{indent}  {line}");
+                                writeln!(out, "{indent}  {line}").ok();
                             }
                         }
                     }
                     None if samples => {
-                        let _ = writeln!(out, "{indent}{key}:   # {comment}");
+                        writeln!(out, "{indent}{key}:   # {comment}").ok();
                         for line in sample.lines() {
-                            let _ = writeln!(out, "{indent}  {line}");
+                            writeln!(out, "{indent}  {line}").ok();
                         }
                     }
                     None if *required && !(matches!(*path, ["setup", "env"]) && other_deployer) => {
@@ -787,18 +775,18 @@ fn render(
                         // DNS; a block left with comments alone is an empty mapping.
                         let lines = missing_lines(&body_lines, &serde_yaml::Mapping::new());
                         if live(&lines) {
-                            let _ = writeln!(out, "{indent}{key}:   # {comment}");
+                            writeln!(out, "{indent}{key}:   # {comment}").ok();
                         } else {
-                            let _ = writeln!(out, "{indent}{key}: {{}}   # {comment}");
+                            writeln!(out, "{indent}{key}: {{}}   # {comment}").ok();
                         }
                         for line in lines {
-                            let _ = writeln!(out, "{indent}  {line}");
+                            writeln!(out, "{indent}  {line}").ok();
                         }
                     }
                     None => {
-                        let _ = writeln!(out, "{indent}# {key}:   # optional: {comment}");
+                        writeln!(out, "{indent}# {key}:   # optional: {comment}").ok();
                         for line in body.lines() {
-                            let _ = writeln!(out, "{indent}#   {line}");
+                            writeln!(out, "{indent}#   {line}").ok();
                         }
                     }
                 }
@@ -944,9 +932,9 @@ impl Assumed {
             if items.is_empty() {
                 return;
             }
-            let _ = writeln!(out, "\n  {head} ({}):", items.len());
+            writeln!(out, "\n  {head} ({}):", items.len()).ok();
             for l in crate::report::wrap(&items.join(", "), width.saturating_sub(4).max(20)) {
-                let _ = writeln!(out, "    {l}");
+                writeln!(out, "    {l}").ok();
             }
         };
         section(
@@ -1535,7 +1523,7 @@ fn flow_path(mut base: Vec<String>, open: &[Open]) -> Vec<String> {
                 let i = if *begun { items - 1 } else { *items };
                 match base.last_mut() {
                     Some(last) => {
-                        let _ = write!(last, "[{i}]");
+                        write!(last, "[{i}]").ok();
                     }
                     None => base.push(format!("[{i}]")),
                 }
@@ -2673,30 +2661,23 @@ mod tests {
         assert!(!asked(&text), "{text}");
     }
 
-    /// Optional members of an optional block (`probeHosts`, `fleet.dpu`) are carried as
-    /// comments: a refresh of a file without them adds no live `REQUIRED`.
+    /// Optional members of an optional block (`fleet.dpu`) are carried as comments: a refresh of
+    /// a file without them adds no live `REQUIRED`.
     #[test]
     fn optional_block_members_are_not_added_live() {
         let mut existing: Value = serde_yaml::from_str(SAMPLE).expect("sample is yaml");
-        existing["hosts"]["probeHosts"] = serde_yaml::from_str("admin: 10.10.60.250").unwrap();
         existing["fleet"] =
             serde_yaml::from_str("hosts: [{ model: X, gpu: H100, count: 4 }]").unwrap();
         let sd = parse(SAMPLE).expect("sample parses");
         let text = site_def(Some(&existing), &sd.decisions, Register::builtin());
         let found = unfilled(&text);
         assert!(
-            !found
-                .iter()
-                .any(|(_, k)| k.starts_with("hosts.probeHosts") || k.starts_with("fleet.")),
+            !found.iter().any(|(_, k)| k.starts_with("fleet.")),
             "{found:?}\n{text}"
         );
-        assert!(text.contains("# hostInband:   # optional"), "{text}");
         assert!(text.contains("# dpu: { model: REQUIRED"), "{text}");
         let reread: Value = serde_yaml::from_str(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
-        assert_eq!(
-            reread["hosts"]["probeHosts"]["admin"],
-            existing["hosts"]["probeHosts"]["admin"]
-        );
+        assert_eq!(reread["fleet"]["hosts"], existing["fleet"]["hosts"]);
     }
 
     /// A list written at its key's own indentation (`siteControllers:` then `- hostName:`)

@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
+use carbide_network::ip::IpAddressFamily;
 use carbide_redfish::boot_interface::BootInterfaceTarget;
 use carbide_redfish::nv_redfish::NvRedfishClientPool;
 use carbide_secrets::credentials::Credentials;
@@ -124,6 +125,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     bmc_ip_address,
                     carbide_site_explorer::BmcAccess::Direct(fallback_credentials.clone()),
                     boot_interface.as_ref(),
+                    IpAddressFamily::Ipv4,
                 )
                 .await?;
         }
@@ -138,6 +140,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         bmc_ip_address,
                         carbide_site_explorer::BmcAccess::Direct(fallback_credentials),
                         boot_interface.as_ref(),
+                        IpAddressFamily::Ipv4,
                     )
                     .await?,
             )

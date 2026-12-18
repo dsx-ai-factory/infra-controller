@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 carbide-instrument = { path = "../instrument" }
 carbide-ipmi = { path = "../ipmi" }
+carbide-network = { path = "../network", default-features = false }
 carbide-redfish = { path = "../redfish" }
 carbide-secrets = { path = "../secrets", features = ["test-support"] }
 carbide-site-explorer = { path = "../site-explorer" }

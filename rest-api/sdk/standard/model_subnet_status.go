@@ -45,15 +45,8 @@ func (v *SubnetStatus) UnmarshalJSON(src []byte) error {
 	if err != nil {
 		return err
 	}
-	enumTypeValue := SubnetStatus(value)
-	for _, existing := range AllowedSubnetStatusEnumValues {
-		if existing == enumTypeValue {
-			*v = enumTypeValue
-			return nil
-		}
-	}
-
-	return fmt.Errorf("%+v is not a valid SubnetStatus", value)
+	*v = SubnetStatus(value)
+	return nil
 }
 
 // NewSubnetStatusFromValue returns a pointer to a valid SubnetStatus

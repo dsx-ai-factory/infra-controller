@@ -257,9 +257,19 @@ impl ResourcePoolRegistry {
         configured: &HashMap<String, ResourcePoolSelection>,
         remotes: &HashMap<String, RemoteResourcePool>,
     ) -> Result<Self, ResourcePoolRegistryError> {
+        let bindings: BTreeMap<_, _> = binding::all(&mut *txn)
+            .await?
+            .into_iter()
+            .map(|binding| (binding.pool_name.clone(), binding))
+            .collect();
         for (name, selection) in configured {
             if *name != selection.pool_name {
                 return Err(ResourcePoolRegistryError::NameMismatch { name: name.clone() });
+            }
+            // A listener defers unbound declarations until inventory is known.
+            // Saved authorities still fail before legacy inventory classification.
+            if matches!(source, PoolDefinitionSource::ListenOnly) && !bindings.contains_key(name) {
+                continue;
             }
             resolve_backend(
                 name,
@@ -270,11 +280,6 @@ impl ResourcePoolRegistry {
             )?;
         }
 
-        let bindings: BTreeMap<_, _> = binding::all(&mut *txn)
-            .await?
-            .into_iter()
-            .map(|binding| (binding.pool_name.clone(), binding))
-            .collect();
         for stored in bindings.values() {
             resolve_backend(
                 &stored.pool_name,
@@ -286,6 +291,21 @@ impl ResourcePoolRegistry {
         }
 
         let existing_domains = binding::existing_pool_domains(&mut *txn).await?;
+        if matches!(source, PoolDefinitionSource::ListenOnly) {
+            for (name, selection) in configured {
+                // Existing native inventory cannot bypass provider validation just
+                // because it predates binding persistence. Absent pools stay lazy.
+                if !bindings.contains_key(name) && existing_domains.contains_key(name) {
+                    resolve_backend(
+                        name,
+                        selection.backend_kind,
+                        &selection.authority_id,
+                        &selection.remote_pool,
+                        remotes,
+                    )?;
+                }
+            }
+        }
         let mut selections = configured.clone();
         for (name, &value_domain) in &existing_domains {
             if let Some(selection) = selections.get_mut(name) {
@@ -388,21 +408,20 @@ fn resolve_backend(
     remote_pool: &str,
     remotes: &HashMap<String, RemoteResourcePool>,
 ) -> Result<ResourcePoolBackend, ResourcePoolRegistryError> {
-    match backend_kind {
-        ResourcePoolBackendKind::Integrated => {
-            validate_integrated(name, backend_kind, authority_id, remote_pool)?;
-            Ok(ResourcePoolBackend::Integrated(
-                IntegratedResourcePoolBackend,
-            ))
-        }
-        ResourcePoolBackendKind::Grpc => remotes
+    if backend_kind.uses_provider() {
+        remotes
             .get(authority_id)
-            .filter(|remote| remote.authority_id() == authority_id)
+            .filter(|remote| remote.serves(backend_kind, authority_id))
             .cloned()
-            .map(ResourcePoolBackend::Grpc)
+            .map(ResourcePoolBackend::Provider)
             .ok_or_else(|| ResourcePoolRegistryError::UnsupportedAuthority {
                 name: name.to_owned(),
-            }),
+            })
+    } else {
+        validate_integrated(name, backend_kind, authority_id, remote_pool)?;
+        Ok(ResourcePoolBackend::Integrated(
+            IntegratedResourcePoolBackend,
+        ))
     }
 }
 

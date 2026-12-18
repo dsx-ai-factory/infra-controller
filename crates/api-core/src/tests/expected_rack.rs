@@ -129,12 +129,17 @@ async fn expected_rack_derived_profile(pool: sqlx::PgPool) {
         .add_expected_rack(Request::new(request.clone()))
         .await
         .unwrap();
-    let mut duplicate = group.clone();
-    duplicate.rack_group_id = Some(RackGroupId::new("group-02"));
-    env.api
-        .add_expected_rack_group(Request::new(duplicate))
+    // Reproduce ambiguous inventory persisted before cross-group ownership checks.
+    sqlx::query("INSERT INTO expected_rack_groups (rack_group_id, topology, racks) SELECT 'group-02', topology, racks FROM expected_rack_groups WHERE rack_group_id='group-01'")
+        .execute(&pool)
         .await
         .unwrap();
+    let duplicate = env
+        .api
+        .add_expected_rack_group(Request::new(group.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(duplicate.code(), Code::AlreadyExists);
     let err = env
         .api
         .replace_all_expected_racks(Request::new(forge::ExpectedRackList {

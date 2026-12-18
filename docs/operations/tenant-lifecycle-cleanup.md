@@ -4,8 +4,8 @@ Use this workflow to release an instance, track NICo cleanup progress, and
 verify that the host is ready for reuse.
 
 When an instance is released, NICo removes the host from tenant service and
-returns networking to the admin side. NICo then runs cleanup and sanitization
-workflows, performs the configured trust checks, and validates the host. When
+clears the instance's tenant network configuration. It then runs cleanup and
+sanitization workflows, performs the configured trust checks, and validates the host. When
 the host is eligible for allocation again, NICo returns it to `Ready`.
 
 Tenant cleanup keeps the hardware owned by the same NICo installation. To
@@ -86,7 +86,7 @@ If attestation is disabled, NICo moves from
 During the flow, NICo:
 
 1. Reboots the host into the discovery image used by Scout.
-1. Switches DPU and DPA networking back to the admin network.
+1. Removes tenant attachments from the host's managed DPU and DPA interfaces.
 1. Waits for network configuration, extension services, and cleanup-related
    health reports to converge.
 1. Deletes the instance record and releases tenant network resources.
@@ -98,17 +98,22 @@ During the flow, NICo:
 
 ## Network Cleanup (Between Tenants)
 
-Before a released host re-enters the available pool, NICo removes all tenant
-networking from the host path and returns the host to a tenant-free state. This
-runs in the `Assigned/SwitchToAdminNetwork` and
-`Assigned/WaitingForNetworkReconfig` states, ahead of storage and platform
-sanitization.
+During `Assigned/SwitchToAdminNetwork` and `Assigned/WaitingForNetworkReconfig`,
+NICo removes the instance's network configuration. What changes on the fabric
+depends on the VPC's network mode.
 
-NICo drives DPU networking declaratively. By default, the DPU agent polls NICo
-roughly every 30 seconds for the managed host's desired network configuration and
-applies it to HBN through NVUE. As part of the same update, the agent
-reconfigures the DPU-side DHCP server. The agent then reports the applied
-configuration version and health to NICo.
+- **FNN** uses a Layer 3 overlay. For a routed interface, the DPU removes
+  the port's tenant address, VRF membership, and any network security group
+  attachment. It withdraws the routes for that interface.
+- **Ethernet Virtualizer (ETV)** uses a Layer 2 overlay. The DPU removes the
+  host's attachment to the tenant segment.
+- **Flat** uses an operator-managed fabric. The operator controls reachability
+  and isolation on the physical or SDN fabric. See [Flat VPCs and Zero-DPU Hosts](../manuals/vpc/flat_vpcs_zero_dpu.md).
+
+By default, each managed DPU polls NICo roughly every 30 seconds for the
+host's desired network configuration. The agent applies the HBN configuration through
+NVUE, reconfigures the DPU-side DHCP server, and reports the applied version
+and health to NICo.
 To adjust the polling interval, set `network-config-fetch-secs` in the `[period]`
 section of the DPU agent configuration.
 
@@ -116,59 +121,69 @@ On release, NICo sets `use_admin_network` on the managed-host configuration and
 increments its version. On its next poll, the DPU re-renders without the tenant
 configuration. NICo waits for each managed DPU to report the new version.
 
-Operators can rely on and verify the following network cleanup behaviors:
-
-**Remove prior tenant configuration from the DPU/host path.** NICo sets
-`use_admin_network` and bumps the managed-host config version. On its next
-poll, the DPU agent re-renders HBN/NVUE without the tenant interface
-configuration. The removed configuration includes VPC VRF membership, SVI,
-VNI, tenant prefixes, and any Network Security Group ACLs. The agent also
-reconfigures the DPU-side DHCP server.
-
 **Detach the host from the tenant overlay.** NICo removes the host's tenant
 interface configuration and returns the instance's tenant IPs to their pools.
+A Flat instance on a zero-DPU host uses the host NIC's `HostInband` address.
+During release, NICo deletes the instance's row in `instance_addresses`.
+The address stays assigned to the host NIC.
+
+NICo marks network segments generated for the instance from VPC prefixes for
+deletion. The segment controller starts a drain timer when the segment enters
+deletion, even if the segment is already empty. The
+`network_segment_drain_time` setting in `[network_segment_state_controller]`
+defaults to five minutes. Each time the controller finds allocated IPs, it
+restarts the timer. The controller deletes the segment and releases its VNI,
+if it has one, only after all IP allocations are gone and the timer expires.
+The VPC keeps its active VNI when the instance is released.
+
 NICo retains the per-VPC DPU loopback while an Admin segment references that
-VPC or another host or service interface on the same DPU uses it. Refer to
+VPC or another host or Service VPC interface on the same DPU uses it. Refer to
 [IP Resource Pools](../manuals/networking/ip_resource_pools.md#vpc-dpu-lo--vpc-dpu-loopback-ips)
-for allocation and retention rules.
+for the FNN setting that enables these loopbacks and their retention rules.
 
-**Revert the host to the admin or isolated network state.** With
-`use_admin_network` set, the DPU places all host interfaces on the admin
-overlay. This overlay is a NICo-owned VPC/VRF that is separate from every
-tenant VPC, so the host cannot exchange traffic with any tenant instance. If
-NICo has no configuration for the DPU, the DPU enters isolated mode and
-detaches every interface from any overlay (fail-closed). This can occur when
-the host is unknown and the lookup returns `NOT_FOUND`. On transient errors,
-the DPU keeps its last-known configuration.
+**Check the interface role during release.** With `use_admin_network` set,
+only the primary DPU configures a host-facing admin port. Secondary DPUs omit
+that port. For DPA/Spectrum-X interfaces, NICo sets `use_admin_network` on
+the interface. With East-West Ethernet and Astra enabled, the
+[Astra configuration handler][astra-admin] returns VNI `0` with no tenant
+attachment for the released Astra interface. On SVPC, the
+[DPA manager][svpc-release] sends `SetVNI` with VNI `0` when reconciliation
+requires clearing the old attachment.
 
-**Reconfigure DHCP behavior on the DPU.** As part of the same configuration
-update, the DPU agent reconfigures the DPU-side DHCP server. The server provides
-the admin interface's DHCP parameters instead of the tenant's parameters. These
-parameters include the server address, NTP, nameservers, and MTU. The released
-host—now booting the discovery image—receives an admin/discovery lease. Because
-the instance is no longer assigned, NICo also serves the host's discovery
-cloud-init rather than the prior tenant's instance metadata.
+[astra-admin]: https://github.com/dsx-ai-factory/infra-controller/blob/1f6a60bd61b0413532ffa2944bc972a64ac2f1ab/crates/api-core/src/handlers/astra.rs#L234-L246
+[svpc-release]: https://github.com/dsx-ai-factory/infra-controller/blob/1f6a60bd61b0413532ffa2944bc972a64ac2f1ab/crates/dpa-manager/src/card_handler/svpc.rs#L230-L256
 
-**Withdraw old routes and BGP configuration.** With the tenant VRF removed,
-the DPU stops advertising the tenant's host routes as BGP EVPN type-5 prefixes.
-These prefixes are tagged with the VPC's route-target. The fabric withdraws the
-prefixes, and every other DPU that imports the route-target drops them from its
-copy of the VPC VRF. The DPU also removes the host-to-DPU BGP session in the
-tenant VRF, per-interface routing policy, and any routes previously leaked to
-the underlay.
+**Failed DPU configuration lookup.** The DPU agent keeps any previously
+accepted configuration when a lookup fails, including when NICo returns
+`NOT_FOUND`. Verify the applied configuration version before relying on
+tenant network cleanup. Refer to [Host isolation](../dpu-management/dpu_configuration.md#host-isolation).
+
+**Check the discovery boot interface.** When the host boots through the primary
+DPU, its DHCP server supplies the admin lease, including NTP, nameservers, and
+MTU. When the host boots through a plain NIC on `HostInband`, central NICo DHCP
+supplies the lease. See [Boot Interfaces and DPU Modes](../provisioning/boot-interfaces-and-dpu-modes.md).
+NICo serves discovery cloud-init after the instance is unassigned.
+
+**Withdraw routed FNN prefixes.** When the DPU removes a routed FNN interface,
+it stops advertising that interface's BGP EVPN type-5 prefixes. Peer DPUs
+that imported those routes through the VPC's route-target receive the withdrawals.
+The DPU also removes any BGP session and routing policy specific to that interface.
 
 **Prevent unknown or released hosts from using network resources.** An accepted
-release request marks the instance for deletion; cleanup continues in the
-background. Before releasing network allocations and deleting the instance
-record, the controller waits for the DPUs to confirm the switch to the admin
-network. After the version check, an alert classified as `PreventHostStateChanges`
-in the host's aggregate health report blocks the release from advancing.
+release request marks the instance for deletion, and cleanup continues in the
+background. Before releasing host-network allocations and deleting the instance
+record, the controller waits for each managed DPU to report the desired
+configuration version. If Service VPC interfaces remain after the version check,
+the host stays in `Assigned/WaitingForNetworkReconfig` until cleanup removes them.
+An alert classified as `PreventHostStateChanges` in the host's aggregate health
+report blocks release from advancing after these checks.
 
-Force deletion is different. It requests external fabric cleanup, but a new
-deletion does not wait for DPU acknowledgement by default. Deleting the records
-does not prove that the DPU has stopped forwarding tenant traffic. Refer to the
-[optional DPU acknowledgement wait](../playbooks/force_delete.md#optional-dpu-acknowledgement-wait)
-for when to use the wait and what it confirms.
+Service VPC interface cleanup can reclaim an attachment and its service-network
+allocations while the host still uses tenant networking. Reclamation requires
+current evidence of placement withdrawal, the required DPU network
+acknowledgements, and DPF chain isolation.
+
+Force deletion waits for retained Service VPC interface cleanup by default. Unless Service VPC interfaces remain or a force-delete request saved a `--wait-for-instance-dpu` wait, force deletion requests external fabric cleanup without waiting for DPU acknowledgement. Deleting the records does not independently prove that the DPU has stopped forwarding tenant traffic. The [Force Delete playbook](../playbooks/force_delete.md#default-service-vpc-cleanup) describes default Service VPC interface cleanup, the explicit orphan override, and the separate optional Admin-network wait.
 
 **Understand what release confirms.** Release does not wait for confirmation
 from every fabric. InfiniBand permits deferred cleanup for missing or incomplete
@@ -202,7 +217,7 @@ The status table also lists DPU health alerts. Verify InfiniBand and NVLink
 removal separately when you need confirmation from those fabrics.
 
 If the versions match and the host stays in `Assigned/WaitingForNetworkReconfig`,
-check whether the instance still has any service VPC memberships. NICo waits for
+check whether the instance still has any Service VPC interfaces. NICo waits for
 all of them to clear even when no health alerts block release. Also check DPA
 status, extension services, InfiniBand cleanup, and host health alerts.
 Refer to
@@ -386,8 +401,15 @@ nico-admin-cli -a <core-api-url> att mb machine show <machine-id>
 A released host is ready for reuse when all required gates pass:
 
 - The prior instance is released and no longer active.
-- Tenant VPC prefix segments and DPU loopback IP allocations are released.
-- DPU and DPA networking have returned to the admin network.
+- NICo has removed the prior instance's address records.
+- For each managed DPU, `Use Admin Network` is `true` in the desired
+  configuration and the reported version matches the desired version. See
+  [Network Cleanup](#network-cleanup-between-tenants) for the fields to compare.
+- If East-West Ethernet is enabled, check the host's
+  [state history](#track-progress) for a transition past
+  `Assigned/WaitingForNetworkReconfig`. Before advancing, NICo checks that
+  each DPA outside `Provisioning` has reported its expected configuration
+  revision.
 - Extension services from the prior tenant have terminated.
 - Scout cleanup has completed.
 - NVMe and HDD/SAS cleanup have succeeded, or an approved exception exists.
@@ -426,7 +448,7 @@ nico-admin-cli -a <core-api-url> machine health-report show <machine-id>
 |---|---|---|
 | `Assigned/BootingWithDiscoveryImage` | The host is rebooting into the discovery image. | Check BMC reachability, host power state, boot order, and repeated reboot metrics. |
 | `Assigned/SwitchToAdminNetwork` | NICo is moving the host out of tenant networking. | Check DPU agent status, DPA status, and admin-network config generation. |
-| `Assigned/WaitingForNetworkReconfig` | NICo is waiting for network cleanup to finish. | Check DPU and DPA sync, remaining service VPC memberships on the instance, extension-service termination, and cleanup-related health reports. |
+| `Assigned/WaitingForNetworkReconfig` | NICo is waiting for network cleanup to finish. | Check DPU and DPA sync, remaining Service VPC interfaces on the instance, extension-service termination, and cleanup-related health reports. |
 | `PostAssignedMeasuring/WaitingForMeasurements` | Attestation is enabled and NICo is waiting for measurements. | Check measured boot machine state, trusted profile or bundle status, and site policy for permissive mode. |
 | `WaitingForCleanup/SecureEraseBoss` | NICo is decommissioning Dell BOSS storage, or skipping the erase because the controller reports zero drives. | Check iDRAC lockdown state, Redfish job status, and BOSS controller reachability. |
 | `WaitingForCleanup/HostCleanup` | NICo is waiting for Scout cleanup completion. | Check Scout logs, cleanup report submission, NVMe/HDD cleanup, memory-overwrite result, and InfiniBand cleanup result. |

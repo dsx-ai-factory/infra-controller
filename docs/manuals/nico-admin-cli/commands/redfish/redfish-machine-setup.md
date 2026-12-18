@@ -10,8 +10,8 @@ nico-admin-cli-redfish-machine-setup - Setup host for use
 
 ```text
 nico-admin-cli redfish machine-setup [--boot-interface-mac]
-[--bios-profiles] [--selected-profile] [--extended]
-[--sort-by] [-h|--help]
+[--bios-profiles] [--selected-profile]
+[-h|--help]
 ```
 
 ## DESCRIPTION
@@ -37,24 +37,6 @@ BIOS profile to use
 > - performance
 >
 > - power-efficiency
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

@@ -73,6 +73,7 @@ carbide-rack-controller = { path = "../rack-controller" }
 carbide-redfish = { path = "../redfish" }
 carbide-resource-pool = { path = "../resource-pool" }
 carbide-resource-pool-api = { path = "../resource-pool-api" }
+carbide-resource-pool-postgres = { path = "../resource-pool-postgres" }
 carbide-rpc = { path = "../rpc", features = ["sqlx", "model"] }
 carbide-secrets = { path = "../secrets" }
 carbide-site-explorer = { path = "../site-explorer" }
@@ -118,6 +119,7 @@ http = { workspace = true }
 hyper = { workspace = true, features = ["full"] }
 hyper-util = { workspace = true, features = ["server-graceful"] }
 ipnetwork = { workspace = true, features = ["serde"] }
+libc = { workspace = true }
 itertools = { workspace = true }
 jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
 lazy_static = { workspace = true }
@@ -134,7 +136,6 @@ opentelemetry_sdk = { workspace = true, features = [
   "spec_unstable_metrics_views",
   "testing",
 ] }
-pkcs1 = { workspace = true }
 p256 = { workspace = true }
 prometheus = { workspace = true }
 rand = { workspace = true }

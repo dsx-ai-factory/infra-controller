@@ -27,16 +27,9 @@ use sqlx::PgConnection;
 
 use crate::errors::SiteExplorerResult;
 
-/// ManagedHost wraps an ExploredManagedHost along with a machine id.
-/// This helper structure is used by the create_managed_host to create a managed host
-/// using the explored managed host structure that the site explorer retrieves from the
-/// explored_managed_host table.
-/// The create_managed_host function creates a ManagedHost with the machine ID set to None initially.
-/// It sets the machine_id when attaching the first DPU to a given host.
-/// It will use the machine_id from this structure when attaching all other DPUs to a host.
+/// Tracks the host machine ID as Site Explorer attaches the identified DPUs.
 #[derive(Debug, Clone)]
 pub(super) struct ManagedHost<'a> {
-    /// Retrieved from the explored_managed_host table
     pub(super) explored_host: &'a ExploredManagedHost,
     /// The site explorer uses the machine_id as the host's machine ID when attaching a DPU to a host.
     /// The site explorer sets this field as part of attaching the first DPU to a host in the create_managed_host function.
@@ -54,8 +47,7 @@ impl<'a> ManagedHost<'a> {
 
 /// Checks if an ingested machine (host or DPU) exists with the given BMC IP address.
 ///
-/// This checks BMC interface/address rows for a machine owner, rather than the
-/// `explored_managed_hosts` staging table rebuilt on every site explorer update.
+/// This checks BMC interface/address rows for a machine owner.
 /// Switch and power-shelf ownership alone does not satisfy this predicate.
 ///
 /// This prevents site explorer from triggering unintended actions (like power cycles

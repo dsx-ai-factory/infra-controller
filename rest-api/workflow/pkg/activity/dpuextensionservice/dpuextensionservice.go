@@ -191,6 +191,14 @@ func (mde ManageDpuExtensionService) UpdateDpuExtensionServicesInDB(ctx context.
 			activeVersions = controllerDpuExtensionService.ActiveVersions
 		}
 
+		var serviceVpcInterfaces *cdbm.ServiceVpcInterfaceRequirements
+		var reportedInterfaces cdbm.ServiceVpcInterfaceRequirements
+		reportedInterfaces.FromProto(controllerDpuExtensionService.ServiceVpcInterfaces)
+		// Replace NULL with the observed list even when Core reports no interfaces.
+		if dpuExtensionService.ServiceVpcInterfaces == nil || !slices.Equal(dpuExtensionService.ServiceVpcInterfaces, reportedInterfaces) {
+			serviceVpcInterfaces = &reportedInterfaces
+		}
+
 		var dpuTarget *string
 		if dpuExtensionService.ServiceType == cdbm.DpuExtensionServiceServiceTypeDpfHelmChart {
 			controllerDpuTarget, targetErr := cdbm.DpuExtensionServiceDpuTargetFromProto(controllerDpuExtensionService.DpuTarget)
@@ -221,6 +229,7 @@ func (mde ManageDpuExtensionService) UpdateDpuExtensionServicesInDB(ctx context.
 		needsUpdate := status != nil ||
 			isMissingOnSite != nil ||
 			dpuTarget != nil ||
+			serviceVpcInterfaces != nil ||
 			version != nil ||
 			versionInfo != nil ||
 			activeVersions != nil
@@ -237,7 +246,9 @@ func (mde ManageDpuExtensionService) UpdateDpuExtensionServicesInDB(ctx context.
 		if needsUpdate {
 			_, err := dpuExtensionServiceDAO.Update(ctx, nil, cdbm.DpuExtensionServiceUpdateInput{
 				DpuExtensionServiceID: dpuExtensionService.ID,
+				ExpectedUpdated:       &dpuExtensionService.Updated,
 				DpuTarget:             dpuTarget,
+				ServiceVpcInterfaces:  serviceVpcInterfaces,
 				Version:               version,
 				VersionInfo:           versionInfo,
 				ActiveVersions:        activeVersions,
@@ -245,6 +256,10 @@ func (mde ManageDpuExtensionService) UpdateDpuExtensionServicesInDB(ctx context.
 				IsMissingOnSite:       isMissingOnSite,
 			})
 			if err != nil {
+				// A concurrent write or deletion superseded the row read for this page.
+				if errors.Is(err, cdb.ErrDoesNotExist) {
+					continue
+				}
 				slogger.Error().Err(err).Msg("failed to update DPU Extension Service in DB")
 				continue
 			}
@@ -409,6 +424,8 @@ func (mde ManageDpuExtensionService) createOrUpdateDpuExtensionServiceFromSite(
 		versionInfo.FromProto(latestVersionInfo, time.Now().UTC())
 	}
 	activeVersions := append([]string{}, controllerDpuExtensionService.GetActiveVersions()...)
+	var serviceVpcInterfaces cdbm.ServiceVpcInterfaceRequirements
+	serviceVpcInterfaces.FromProto(controllerDpuExtensionService.ServiceVpcInterfaces)
 
 	dpuExtensionService, err := cdb.WithTxResult(ctx, mde.dbSession, func(transaction *cdb.Tx) (*cdbm.DpuExtensionService, error) {
 		dpuExtensionServiceDAO := cdbm.NewDpuExtensionServiceDAO(mde.dbSession)
@@ -575,6 +592,7 @@ func (mde ManageDpuExtensionService) createOrUpdateDpuExtensionServiceFromSite(
 					Name:                  &recoveredName,
 					Description:           description,
 					DpuTarget:             dpuTarget,
+					ServiceVpcInterfaces:  &serviceVpcInterfaces,
 					Version:               version,
 					VersionInfo:           versionInfo,
 					ActiveVersions:        activeVersions,
@@ -612,6 +630,7 @@ func (mde ManageDpuExtensionService) createOrUpdateDpuExtensionServiceFromSite(
 				ServiceType:           serviceType,
 				DeploymentType:        deploymentType,
 				DpuTarget:             dpuTarget,
+				ServiceVpcInterfaces:  serviceVpcInterfaces,
 				SiteID:                site.ID,
 				TenantID:              tenant.ID,
 				Version:               version,

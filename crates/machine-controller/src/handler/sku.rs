@@ -205,15 +205,7 @@ fn should_ignore_unassigned_machine(host_handler_params: &HostHandlerParams) -> 
 }
 
 pub(super) fn is_sku_verification_requested(mh_snapshot: &ManagedHostStateSnapshot) -> bool {
-    mh_snapshot
-        .host_snapshot
-        .status
-        .hw_sku
-        .as_ref()
-        .and_then(|ss| ss.verify_request_time)
-        .is_some_and(|request_time| {
-            request_time > mh_snapshot.host_snapshot.state.version.timestamp()
-        })
+    mh_snapshot.host_snapshot.is_sku_verification_requested()
 }
 
 pub(crate) async fn handle_bom_validation_requested(

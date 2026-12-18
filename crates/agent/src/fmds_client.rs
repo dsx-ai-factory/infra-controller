@@ -261,7 +261,7 @@ pub(crate) mod test {
                 .into_inner()
                 .config_update
                 .ok_or_else(|| Status::invalid_argument("missing config_update"))?;
-            let _ = self.updates.send(update);
+            self.updates.send(update).ok();
             Ok(Response::new(UpdateConfigResponse {}))
         }
     }

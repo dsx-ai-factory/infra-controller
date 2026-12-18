@@ -57,15 +57,31 @@ pub(crate) enum CmdProfile {
         about = "Create a new profile with a given config.",
         visible_alias = "c"
     )]
+    #[command(
+        long_about = "Create a measurement system profile. In JSON and YAML, --extended adds attribute_id, profile_id, and the creation timestamp (ts) to each profile attribute.",
+        defer = crate::cfg::cli_options::show_extended
+    )]
     Create(Create),
 
     #[clap(about = "Delete a profile by ID or name.", visible_alias = "d")]
+    #[command(
+        long_about = "Delete a profile by ID or name. In JSON and YAML, --extended adds attribute_id, profile_id, and the creation timestamp (ts) to each profile attribute.",
+        defer = crate::cfg::cli_options::show_extended
+    )]
     Delete(Delete),
 
     #[clap(about = "Rename a profile.", visible_alias = "r")]
+    #[command(
+        long_about = "Rename a profile. In JSON and YAML, --extended adds attribute_id, profile_id, and the creation timestamp (ts) to each profile attribute.",
+        defer = crate::cfg::cli_options::show_extended
+    )]
     Rename(Rename),
 
     #[clap(about = "Show profiles in different ways.", visible_alias = "s")]
+    #[command(
+        long_about = "Show one or all profiles. In JSON and YAML, --extended adds attribute_id, profile_id, and the creation timestamp (ts) to each profile attribute.",
+        defer = crate::cfg::cli_options::show_extended
+    )]
     Show(Show),
 
     #[clap(

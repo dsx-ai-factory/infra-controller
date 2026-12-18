@@ -317,16 +317,20 @@ func TestManageInstance_UpdateInstancesInDBVpcSelectionInventory(t *testing.T) {
 	nilConfigInstance := buildInstance("nil-config-vpc-selection")
 	reportedPowerProfile := "reported-power-profile"
 	existingPowerProfile := "existing-power-profile"
+	reportedNetworkSecurityGroupID := util.TestBuildNetworkSecurityGroup(t, dbSession, "reported-network-security-group", site, tenant, cdbm.NetworkSecurityGroupStatusReady, tnu).ID
+	existingNetworkSecurityGroupID := util.TestBuildNetworkSecurityGroup(t, dbSession, "existing-network-security-group", site, tenant, cdbm.NetworkSecurityGroupStatusReady, tnu).ID
 	_, err = dbSession.DB.Exec(
-		"UPDATE instance SET power_profile = ?, updated = ? WHERE id = ?",
+		"UPDATE instance SET power_profile = ?, always_boot_with_custom_ipxe = true, network_security_group_id = ?, updated = ? WHERE id = ?",
 		existingPowerProfile,
+		existingNetworkSecurityGroupID,
 		time.Now().Add(-time.Duration(cutil.DefaultInventoryReceiptInterval)*2),
 		deviceInstance.ID,
 	)
 	require.NoError(t, err)
 	_, err = dbSession.DB.Exec(
-		"UPDATE instance SET power_profile = ?, is_missing_on_site = true, updated = ? WHERE id = ?",
+		"UPDATE instance SET power_profile = ?, always_boot_with_custom_ipxe = true, network_security_group_id = ?, is_missing_on_site = true, updated = ? WHERE id = ?",
 		existingPowerProfile,
+		existingNetworkSecurityGroupID,
 		time.Now().Add(-time.Duration(cutil.DefaultInventoryReceiptInterval)*2),
 		nilConfigInstance.ID,
 	)
@@ -393,6 +397,9 @@ func TestManageInstance_UpdateInstancesInDBVpcSelectionInventory(t *testing.T) {
 			Id: &corev1.InstanceId{Value: deviceLessInstance.ControllerInstanceID.String()},
 			Config: &corev1.InstanceConfig{
 				PowerProfile: &reportedPowerProfile,
+				Os:           &corev1.InstanceOperatingSystemConfig{RunProvisioningInstructionsOnEveryBoot: true},
+				// Network Security Group inventory has not created a record for this one yet.
+				NetworkSecurityGroupId: cutil.GetPtr(uuid.NewString()),
 				Network: &corev1.InstanceNetworkConfig{Interfaces: []*corev1.InstanceInterfaceConfig{
 					{
 						FunctionType: corev1.InterfaceFunctionType_PHYSICAL_FUNCTION,
@@ -412,17 +419,20 @@ func TestManageInstance_UpdateInstancesInDBVpcSelectionInventory(t *testing.T) {
 		},
 		{
 			Id: &corev1.InstanceId{Value: deviceInstance.ControllerInstanceID.String()},
-			Config: &corev1.InstanceConfig{Network: &corev1.InstanceNetworkConfig{Interfaces: []*corev1.InstanceInterfaceConfig{
-				{
-					FunctionType: corev1.InterfaceFunctionType_VIRTUAL_FUNCTION,
-					NetworkDetails: selection(
-						corev1.InstanceInterfaceIpFamilyMode_INSTANCE_INTERFACE_IP_FAMILY_MODE_IPV4_ONLY,
-					),
-					Device:            &device,
-					DeviceInstance:    uint32(deviceInstanceID),
-					VirtualFunctionId: cutil.GetPtr(uint32(virtualFunctionID)),
-				},
-			}}},
+			Config: &corev1.InstanceConfig{
+				Os: &corev1.InstanceOperatingSystemConfig{RunProvisioningInstructionsOnEveryBoot: false},
+				Network: &corev1.InstanceNetworkConfig{Interfaces: []*corev1.InstanceInterfaceConfig{
+					{
+						FunctionType: corev1.InterfaceFunctionType_VIRTUAL_FUNCTION,
+						NetworkDetails: selection(
+							corev1.InstanceInterfaceIpFamilyMode_INSTANCE_INTERFACE_IP_FAMILY_MODE_IPV4_ONLY,
+						),
+						Device:            &device,
+						DeviceInstance:    uint32(deviceInstanceID),
+						VirtualFunctionId: cutil.GetPtr(uint32(virtualFunctionID)),
+					},
+				}},
+			},
 			Status: &corev1.InstanceStatus{
 				Tenant: &corev1.InstanceTenantStatus{State: corev1.TenantState_READY},
 				Network: &corev1.InstanceNetworkStatus{
@@ -433,14 +443,17 @@ func TestManageInstance_UpdateInstancesInDBVpcSelectionInventory(t *testing.T) {
 		},
 		{
 			Id: &corev1.InstanceId{Value: shortStatusInstance.ControllerInstanceID.String()},
-			Config: &corev1.InstanceConfig{Network: &corev1.InstanceNetworkConfig{Interfaces: []*corev1.InstanceInterfaceConfig{
-				{
-					FunctionType: corev1.InterfaceFunctionType_PHYSICAL_FUNCTION,
-					NetworkDetails: selection(
-						corev1.InstanceInterfaceIpFamilyMode_INSTANCE_INTERFACE_IP_FAMILY_MODE_IPV4_ONLY,
-					),
-				},
-			}}},
+			Config: &corev1.InstanceConfig{
+				NetworkSecurityGroupId: &reportedNetworkSecurityGroupID,
+				Network: &corev1.InstanceNetworkConfig{Interfaces: []*corev1.InstanceInterfaceConfig{
+					{
+						FunctionType: corev1.InterfaceFunctionType_PHYSICAL_FUNCTION,
+						NetworkDetails: selection(
+							corev1.InstanceInterfaceIpFamilyMode_INSTANCE_INTERFACE_IP_FAMILY_MODE_IPV4_ONLY,
+						),
+					},
+				}},
+			},
 			Status: &corev1.InstanceStatus{
 				Tenant: &corev1.InstanceTenantStatus{State: corev1.TenantState_READY},
 				Network: &corev1.InstanceNetworkStatus{
@@ -510,10 +523,23 @@ func TestManageInstance_UpdateInstancesInDBVpcSelectionInventory(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, reportedProfilePersisted.PowerProfile)
 	assert.Equal(t, reportedPowerProfile, *reportedProfilePersisted.PowerProfile)
+	// An Instance update sends the stored boot flag to the Site, so it must follow the Site's.
+	assert.True(t, reportedProfilePersisted.AlwaysBootWithCustomIpxe)
+	// A Network Security Group without a record yet is deferred without losing the rest of the update.
+	assert.Nil(t, reportedProfilePersisted.NetworkSecurityGroupID)
 
 	existingProfileCleared, err := instanceDAO.GetByID(ctx, nil, deviceInstance.ID, nil, false)
 	require.NoError(t, err)
 	assert.Nil(t, existingProfileCleared.PowerProfile)
+	assert.False(t, existingProfileCleared.AlwaysBootWithCustomIpxe)
+	// A Network Security Group detached on the Site must not be attached again by the next update.
+	assert.Nil(t, existingProfileCleared.NetworkSecurityGroupID)
+
+	// The Network Security Group is the only difference the Site reports for this Instance.
+	reportedGroupPersisted, err := instanceDAO.GetByID(ctx, nil, shortStatusInstance.ID, nil, false)
+	require.NoError(t, err)
+	require.NotNil(t, reportedGroupPersisted.NetworkSecurityGroupID)
+	assert.Equal(t, reportedNetworkSecurityGroupID, *reportedGroupPersisted.NetworkSecurityGroupID)
 
 	// A config without an aligned status entry must leave its Interface untouched.
 	shortStatusUnchanged, err := interfaceDAO.GetByID(ctx, nil, shortStatusIfc.ID, nil)
@@ -530,6 +556,9 @@ func TestManageInstance_UpdateInstancesInDBVpcSelectionInventory(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, nilConfigUnchanged.PowerProfile)
 	assert.Equal(t, existingPowerProfile, *nilConfigUnchanged.PowerProfile)
+	assert.True(t, nilConfigUnchanged.AlwaysBootWithCustomIpxe)
+	require.NotNil(t, nilConfigUnchanged.NetworkSecurityGroupID)
+	assert.Equal(t, existingNetworkSecurityGroupID, *nilConfigUnchanged.NetworkSecurityGroupID)
 	assert.True(t, nilConfigUnchanged.IsMissingOnSite)
 
 	// Pending inventory is not authoritative enough to clear either resolution.
@@ -890,6 +919,7 @@ func TestManageInstance_clearMachineIsAssigned(t *testing.T) {
 	}
 }
 
+// TestManageInstance_UpdateInstancesInDB verifies reported resource state persists, including recent deployment writes and service VPC selections during cleanup.
 func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 	ctx := context.Background()
 
@@ -1658,10 +1688,12 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 	dpuExtServiceDeployment2 := util.TestBuildDpuExtensionServiceDeployment(t, dbSession, dpuExtensionService2.ID, site.ID, tenant.ID, instance1.ID, "1.0.0", cdbm.DpuExtensionServiceDeploymentStatusRunning, ipu)
 	assert.NotNil(t, dpuExtServiceDeployment2)
 
-	// Set updated earlier than the inventory receipt interval for dpuExtServiceDeployment2 so it can be deleted
-	_, err = dbSession.DB.Exec("UPDATE dpu_extension_service_deployment SET updated = ? WHERE id = ?", time.Now().Add(-time.Duration(cutil.DefaultInventoryReceiptInterval)*2), dpuExtServiceDeployment2.ID.String())
+	// Age both deployments so inventory can update the first and delete the second.
+	_, err = dbSession.DB.Exec("UPDATE dpu_extension_service_deployment SET updated = ? WHERE id IN (?, ?)", time.Now().Add(-time.Duration(cutil.DefaultInventoryReceiptInterval)*2), dpuExtServiceDeployment1.ID.String(), dpuExtServiceDeployment2.ID.String())
 	assert.NoError(t, err)
 
+	// Distinguish the recovered deployment's selection to catch joins between different services.
+	recoveredServiceVpcID := uuid.NewString()
 	instanceInventory := &corev1.InstanceInventory{
 		NetworkSecurityGroupPropagations: []*corev1.NetworkSecurityGroupPropagationObjectStatus{
 			&corev1.NetworkSecurityGroupPropagationObjectStatus{
@@ -1708,12 +1740,14 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 					DpuExtensionServices: &corev1.InstanceDpuExtensionServicesConfig{
 						ServiceConfigs: []*corev1.InstanceDpuExtensionServiceConfig{
 							{
-								ServiceId: dpuExtensionService1.ID.String(),
-								Version:   "1.0.0",
+								ServiceId:     dpuExtensionService1.ID.String(),
+								Version:       "1.0.0",
+								ServiceVpcIds: []*corev1.VpcId{{Value: vpc.ID.String()}},
 							},
 							{
-								ServiceId: dpuExtensionService3.ID.String(),
-								Version:   "1.0.0",
+								ServiceId:     dpuExtensionService3.ID.String(),
+								Version:       "1.0.0",
+								ServiceVpcIds: []*corev1.VpcId{{Value: recoveredServiceVpcID}}, // Keep this identity's selection distinct.
 							},
 						},
 					},
@@ -2388,7 +2422,7 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 	_, err = dbSession.DB.Exec("UPDATE nvlink_interface SET updated = ? WHERE id = ?", time.Now().Add(-time.Duration(cutil.DefaultInventoryReceiptInterval)*2), nvlifcDelG1.ID.String())
 	require.NoError(t, err)
 
-	// Instance H: the Site reports only NVLink config and no status at all.
+	// Instance H: the Site reports NVLink config without NVLink status.
 	machineNvlH := util.TestBuildMachine(t, dbSession, ip.ID, site4.ID, nil, cutil.GetPtr(true), cdbm.MachineStatusReady)
 	nvlinkDelInstH, err := instanceDAO.Create(ctx, nil, cdbm.InstanceCreateInput{
 		Name: "test-instance-nvlink-H", TenantID: tenant.ID, InfrastructureProviderID: ip.ID, SiteID: site4.ID,
@@ -2570,6 +2604,7 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 						},
 					},
 				},
+				Status: &corev1.InstanceStatus{},
 			},
 		},
 	}
@@ -2748,11 +2783,81 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 		gpuGUID        *string
 	}
 
+	// Use a separate Site so these focused inventory cases cannot alter the earlier fixtures.
+	serviceVpcSite := util.TestBuildSite(t, dbSession, ip, "service-vpc-site", cdbm.SiteStatusRegistered, nil, ipu)
+	serviceVpc := util.TestBuildVpc(t, dbSession, ip, serviceVpcSite, tenant, "service-vpc")
+	serviceVpcService := util.TestBuildDpuExtensionService(t, dbSession, "service-vpc-service", serviceVpcSite, tenant, cdbm.DpuExtensionServiceServiceTypeDpfHelmChart, cutil.GetPtr("1.0.0"), nil, []string{"1.0.0"}, cdbm.DpuExtensionServiceStatusReady, ipu)
+	var serviceVpcReports []*corev1.InstanceInventory
+	var serviceVpcDeployments []*cdbm.DpuExtensionServiceDeployment
+	for _, deploymentCase := range []struct {
+		terminating bool
+		recent      bool
+	}{
+		// A Running report must replace a different selection without a status change.
+		{},
+		// An older deployment remains eligible for a reported termination update.
+		{terminating: true},
+		// A recent Pending write models accepted reattachment before this terminating report is processed.
+		{terminating: true, recent: true},
+	} {
+		// Keep ordinary cases Running so active inventory must update the selection alone.
+		instance, createErr := instanceDAO.Create(ctx, nil, cdbm.InstanceCreateInput{
+			Name: uuid.NewString(), TenantID: tenant.ID, InfrastructureProviderID: ip.ID,
+			SiteID: serviceVpcSite.ID, VpcID: serviceVpc.ID, Status: cdbm.InstanceStatusReady, CreatedBy: tnu.ID,
+		})
+		require.NoError(t, createErr)
+		storedSelection := cdbm.DpuExtensionServiceVpcIDs{uuid.NewString()}
+		storedStatus := cdbm.DpuExtensionServiceDeploymentStatusRunning
+		reportedConfig := &corev1.InstanceDpuExtensionServicesConfig{ServiceConfigs: []*corev1.InstanceDpuExtensionServiceConfig{{
+			ServiceId: serviceVpcService.ID.String(), Version: "1.0.0", ServiceVpcIds: []*corev1.VpcId{{Value: serviceVpc.ID.String()}},
+		}}}
+		reportedStatus := corev1.DpuExtensionServiceDeploymentStatus_DPU_EXTENSION_SERVICE_RUNNING
+		if deploymentCase.terminating {
+			// Core retains status during cleanup after removing the active config entry.
+			storedSelection = cdbm.DpuExtensionServiceVpcIDs{serviceVpc.ID.String()}
+			reportedConfig = nil
+			reportedStatus = corev1.DpuExtensionServiceDeploymentStatus_DPU_EXTENSION_SERVICE_TERMINATING
+		}
+		if deploymentCase.recent {
+			// Preserve Pending as the local reattachment intent that stale termination must not replace.
+			storedStatus = cdbm.DpuExtensionServiceDeploymentStatusPending
+		}
+		deployment, createErr := cdbm.NewDpuExtensionServiceDeploymentDAO(dbSession).Create(ctx, nil, cdbm.DpuExtensionServiceDeploymentCreateInput{
+			SiteID: serviceVpcSite.ID, TenantID: tenant.ID, InstanceID: instance.ID,
+			DpuExtensionServiceID: serviceVpcService.ID, Version: "1.0.0", ServiceVpcIDs: storedSelection,
+			Status: storedStatus, CreatedBy: tnu.ID,
+		})
+		require.NoError(t, createErr)
+		// Age the Instance so its freshness check cannot hide deployment-specific protection.
+		oldTimestamp := time.Now().Add(-time.Duration(cutil.DefaultInventoryReceiptInterval) * 2)
+		_, ageErr := dbSession.DB.Exec("UPDATE instance SET updated = ? WHERE id = ?", oldTimestamp, instance.ID)
+		require.NoError(t, ageErr)
+		if !deploymentCase.recent {
+			// Older writes remain eligible for inventory reconciliation.
+			_, ageErr = dbSession.DB.Exec("UPDATE dpu_extension_service_deployment SET updated = ? WHERE id = ?", oldTimestamp, deployment.ID)
+			require.NoError(t, ageErr)
+		}
+		serviceVpcDeployments = append(serviceVpcDeployments, deployment)
+		serviceVpcReports = append(serviceVpcReports, &corev1.InstanceInventory{
+			Instances: []*corev1.Instance{{
+				Id:     &corev1.InstanceId{Value: instance.ID.String()},
+				Config: &corev1.InstanceConfig{DpuExtensionServices: reportedConfig},
+				Status: &corev1.InstanceStatus{DpuExtensionServices: &corev1.InstanceDpuExtensionServicesStatus{DpuExtensionServices: []*corev1.InstanceDpuExtensionServiceStatus{{
+					ServiceId: serviceVpcService.ID.String(), Version: "1.0.0", DeploymentStatus: reportedStatus,
+				}}}},
+			}},
+			// An incomplete inventory page does not declare the other Instance missing.
+			InventoryPage: &corev1.InventoryPage{CurrentPage: 1, TotalPages: 2, PageSize: 25},
+			Timestamp:     timestamppb.Now(), InventoryStatus: corev1.InventoryStatus_INVENTORY_STATUS_SUCCESS,
+		})
+	}
+
 	type recoveredDpuExtensionServiceDeployment struct {
-		instanceID uuid.UUID
-		serviceID  uuid.UUID
-		version    string
-		status     string
+		instanceID    uuid.UUID
+		serviceID     uuid.UUID
+		version       string
+		status        string
+		serviceVpcIDs cdbm.DpuExtensionServiceVpcIDs
 	}
 
 	tests := []struct {
@@ -2786,6 +2891,8 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 		deviceLessFNNVirtualInterface         *cdbm.Interface
 		deletedInfiniBandInterfaces           []*cdbm.InfiniBandInterface
 		readyInfiniBandInterfaces             []*cdbm.InfiniBandInterface
+		serviceVpcDeployment                  *cdbm.DpuExtensionServiceDeployment
+		serviceVpcDeploymentStatus            string
 		updatedDpuExtServiceDeployments       []*cdbm.DpuExtensionServiceDeployment
 		deletedDpuExtServiceDeployments       []*cdbm.DpuExtensionServiceDeployment
 		recoveredDpuExtServiceDeployments     []recoveredDpuExtensionServiceDeployment
@@ -2835,10 +2942,11 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 			updatedDpuExtServiceDeployments:       []*cdbm.DpuExtensionServiceDeployment{dpuExtServiceDeployment1},
 			deletedDpuExtServiceDeployments:       []*cdbm.DpuExtensionServiceDeployment{dpuExtServiceDeployment2},
 			recoveredDpuExtServiceDeployments: []recoveredDpuExtensionServiceDeployment{{
-				instanceID: instance1.ID,
-				serviceID:  dpuExtensionService3.ID,
-				version:    "1.0.0",
-				status:     cdbm.DpuExtensionServiceDeploymentStatusRunning,
+				instanceID:    instance1.ID,
+				serviceID:     dpuExtensionService3.ID,
+				version:       "1.0.0",
+				status:        cdbm.DpuExtensionServiceDeploymentStatusRunning,
+				serviceVpcIDs: cdbm.DpuExtensionServiceVpcIDs{recoveredServiceVpcID},
 			}},
 			readyNVLinkInterfaces:         []*cdbm.NVLinkInterface{nvlinkInterface1, nvlinkInterface2},
 			deletingNVLinkInterfaces:      []*cdbm.NVLinkInterface{nvlinkInterface3},
@@ -2975,6 +3083,27 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 				{instanceID: nvlinkDelInstG.ID, deviceInstance: 0, status: cdbm.NVLinkInterfaceStatusPending},
 				{instanceID: nvlinkDelInstH.ID, deviceInstance: 0, status: cdbm.NVLinkInterfaceStatusPending},
 			},
+		},
+		// Selection changes must persist even when deployment status is unchanged.
+		{
+			name:   "updates service VPC selection without a status change",
+			siteID: serviceVpcSite.ID, clientPoolSiteID: serviceVpcSite.ID.String(), clientPoolClient: mtc1,
+			instanceInventory: serviceVpcReports[0], serviceVpcDeployment: serviceVpcDeployments[0],
+			serviceVpcDeploymentStatus: cdbm.DpuExtensionServiceDeploymentStatusRunning,
+		},
+		// A missing active config cannot erase a deployment that still reports termination.
+		{
+			name:   "preserves terminating deployment without active config",
+			siteID: serviceVpcSite.ID, clientPoolSiteID: serviceVpcSite.ID.String(), clientPoolClient: mtc1,
+			instanceInventory: serviceVpcReports[1], serviceVpcDeployment: serviceVpcDeployments[1],
+			serviceVpcDeploymentStatus: cdbm.DpuExtensionServiceDeploymentStatusTerminating,
+		},
+		// A stale termination report must not overwrite recent Pending intent on the same deployment row.
+		{
+			name:   "preserves recent reattachment against a terminating report",
+			siteID: serviceVpcSite.ID, clientPoolSiteID: serviceVpcSite.ID.String(), clientPoolClient: mtc1,
+			instanceInventory: serviceVpcReports[2], serviceVpcDeployment: serviceVpcDeployments[2],
+			serviceVpcDeploymentStatus: cdbm.DpuExtensionServiceDeploymentStatusPending,
 		},
 		{
 			name:              "test Interface recovery and matching from Site inventory",
@@ -3358,6 +3487,15 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 				}
 			}
 
+			// Reload to prove active selections update and terminating selections survive config omission.
+			// Recent deployment writes must also survive stale termination reports.
+			if tc.serviceVpcDeployment != nil {
+				persisted, readErr := cdbm.NewDpuExtensionServiceDeploymentDAO(dbSession).GetByID(ctx, nil, tc.serviceVpcDeployment.ID, nil)
+				require.NoError(t, readErr)
+				assert.Equal(t, tc.serviceVpcDeploymentStatus, persisted.Status)
+				assert.Equal(t, cdbm.DpuExtensionServiceVpcIDs{serviceVpc.ID.String()}, persisted.ServiceVpcIDs)
+			}
+
 			// Verify DPU Extension Service Deployment updates
 			if tc.updatedDpuExtServiceDeployments != nil {
 				desdDAO := cdbm.NewDpuExtensionServiceDeploymentDAO(dbSession)
@@ -3365,6 +3503,7 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 					updatedDesd, err := desdDAO.GetByID(ctx, nil, desd.ID, nil)
 					assert.Nil(t, err)
 					assert.Equal(t, cdbm.DpuExtensionServiceDeploymentStatusRunning, updatedDesd.Status)
+					assert.Equal(t, cdbm.DpuExtensionServiceVpcIDs{vpc.ID.String()}, updatedDesd.ServiceVpcIDs)
 				}
 			}
 
@@ -3388,6 +3527,7 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 				require.Equal(t, 1, count)
 				require.Len(t, deployments, 1)
 				assert.Equal(t, expected.status, deployments[0].Status)
+				assert.Equal(t, expected.serviceVpcIDs, deployments[0].ServiceVpcIDs)
 			}
 
 			for instanceID, check := range tc.reconciledInterfaces {
@@ -3432,6 +3572,7 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 	}
 }
 
+// TestManageInstance_createOrUpdateDpuExtensionServiceDeploymentFromSite checks recovery restores selections so later PATCH requests retain service connectivity.
 func TestManageInstance_createOrUpdateDpuExtensionServiceDeploymentFromSite(t *testing.T) {
 	const version = "1.0.0"
 
@@ -3571,6 +3712,7 @@ func TestManageInstance_createOrUpdateDpuExtensionServiceDeploymentFromSite(t *t
 				instance,
 				reported,
 				cdbm.DpuExtensionServiceDeploymentStatusRunning,
+				cdbm.DpuExtensionServiceVpcIDs{vpc.ID.String()},
 			)
 			require.NoError(t, err)
 
@@ -3588,6 +3730,7 @@ func TestManageInstance_createOrUpdateDpuExtensionServiceDeploymentFromSite(t *t
 						instance,
 						reported,
 						cdbm.DpuExtensionServiceDeploymentStatusRunning,
+						cdbm.DpuExtensionServiceVpcIDs{vpc.ID.String()},
 					)
 					require.NoError(t, repeatErr)
 					require.NotNil(t, repeated)
@@ -3615,6 +3758,7 @@ func TestManageInstance_createOrUpdateDpuExtensionServiceDeploymentFromSite(t *t
 				require.Equal(t, 1, count)
 				require.Len(t, deployments, 1)
 				if tc.wantActive {
+					assert.Equal(t, cdbm.DpuExtensionServiceVpcIDs{vpc.ID.String()}, deployments[0].ServiceVpcIDs)
 					assert.Nil(t, deployments[0].Deleted)
 				} else {
 					assert.NotNil(t, deployments[0].Deleted)
@@ -4423,16 +4567,6 @@ func TestManageInstance_createOrUpdateInterfaceFromSite(t *testing.T) {
 			},
 			want: func(t *testing.T, f *interfaceRecoveryFixture, ifc *cdbm.Interface) {
 				assert.Equal(t, &f.vpc.ID, ifc.VpcID)
-			},
-		},
-		{
-			name:   "skips VPC whose creation is pending",
-			config: vpcConfig,
-			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *interfaceRecoveryFixture) *cdbm.Interface {
-				f.vpc.Status = cdbm.VpcStatusPending
-				_, err := dbSession.DB.NewUpdate().Model(f.vpc).Column("status").WherePK().Exec(ctx)
-				require.NoError(t, err)
-				return nil
 			},
 		},
 		{

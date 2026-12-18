@@ -7,6 +7,7 @@ pub(crate) mod bluefield;
 pub(crate) mod bluefield4;
 pub(crate) mod gbx00;
 pub(crate) mod gh200;
+pub(crate) mod lpx;
 pub(crate) mod switch;
 pub(crate) mod vera_rubin;
 pub(crate) mod viking;

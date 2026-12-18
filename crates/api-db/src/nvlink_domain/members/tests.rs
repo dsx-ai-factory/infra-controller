@@ -6,7 +6,6 @@
 use carbide_uuid::machine::{MachineIdSource, MachineType};
 use carbide_uuid::rack::RackGroupId;
 use carbide_uuid::switch::{SwitchIdSource, SwitchType};
-use uuid::Uuid;
 
 use super::*;
 use crate::TransactionVending as _;
@@ -26,7 +25,7 @@ async fn fixture(pool: &sqlx::PgPool) -> NvLinkDomain {
         INSERT INTO racks (id) VALUES ('rack-a'), ('rack-b');"#)
         .execute(pool).await.unwrap();
     let domain = NvLinkDomain {
-        id: Uuid::new_v4(),
+        id: NvLinkDomainId::new(uuid::Uuid::new_v4().to_string()),
         rack_group_id: RackGroupId::new("group"),
         name: None,
         members: vec![
@@ -197,7 +196,7 @@ async fn rejects_ambiguous_inventory_and_invalid_rack_indexes(pool: sqlx::PgPool
 async fn resolves_every_live_declaration_in_one_pass(pool: sqlx::PgPool) {
     let resolvable = fixture(&pool).await;
     let declare = |members: Vec<NvLinkDomainMember>| NvLinkDomain {
-        id: Uuid::new_v4(),
+        id: NvLinkDomainId::new(uuid::Uuid::new_v4().to_string()),
         rack_group_id: RackGroupId::new("group"),
         name: None,
         members,
@@ -224,7 +223,7 @@ async fn resolves_every_live_declaration_in_one_pass(pool: sqlx::PgPool) {
             .unwrap();
     }
     sqlx::query("UPDATE nvlink_domain_members SET rack_index = 99 WHERE domain_id = $1")
-        .bind(bad_index.id)
+        .bind(bad_index.id.clone())
         .execute(&mut *txn)
         .await
         .unwrap();
@@ -237,8 +236,12 @@ async fn resolves_every_live_declaration_in_one_pass(pool: sqlx::PgPool) {
 
     let mut reader = PgPoolReader::from(pool.clone());
     let all = resolve_all_domain_members(&mut reader).await.unwrap();
-    let resolved_ids: Vec<Uuid> = all.resolved.iter().map(|domain| domain.id).collect();
-    let mut expected_ids = vec![resolvable.id, undiscovered.id];
+    let resolved_ids: Vec<NvLinkDomainId> = all
+        .resolved
+        .iter()
+        .map(|domain| domain.id.clone())
+        .collect();
+    let mut expected_ids = vec![resolvable.id.clone(), undiscovered.id.clone()];
     expected_ids.sort();
     assert_eq!(resolved_ids, expected_ids, "resolved in UUID order");
     let first = all
@@ -290,14 +293,14 @@ async fn resolves_every_live_declaration_in_one_pass(pool: sqlx::PgPool) {
     assert_eq!(
         all.resolved
             .iter()
-            .map(|domain| domain.id)
+            .map(|domain| domain.id.clone())
             .collect::<Vec<_>>(),
         vec![undiscovered.id]
     );
     let mut unresolved: Vec<_> = all
         .unresolved
         .iter()
-        .map(|domain| (domain.id, domain.reason.as_str()))
+        .map(|domain| (domain.id.clone(), domain.reason.as_str()))
         .collect();
     unresolved.sort();
     assert_eq!(unresolved.len(), 2);
@@ -313,4 +316,82 @@ async fn resolves_every_live_declaration_in_one_pass(pool: sqlx::PgPool) {
             .any(|(id, reason)| *id == bad_index.id && reason.contains("rack index 99")),
         "{unresolved:?}"
     );
+}
+
+#[crate::sqlx_test]
+async fn rack_ownership_follows_declared_positions(pool: sqlx::PgPool) {
+    let spans_both = fixture(&pool).await;
+    let declare = |members: Vec<(u32, u32)>| NvLinkDomain {
+        id: NvLinkDomainId::new(uuid::Uuid::new_v4().to_string()),
+        rack_group_id: RackGroupId::new("group"),
+        name: None,
+        members: members
+            .into_iter()
+            .map(|(rack_index, slot_index)| NvLinkDomainMember {
+                rack_index,
+                slot_index,
+                component_type: NvLinkDomainMemberType::Compute,
+            })
+            .collect(),
+    };
+    let partly_placed = declare(vec![(1, 9), (1, 10)]);
+    let deleting = declare(vec![(0, 9)]);
+    let mut txn = pool.txn_begin().await.unwrap();
+    for domain in [&partly_placed, &deleting] {
+        crate::nvlink_domain::create(&mut txn, domain)
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "UPDATE nvlink_domain_members SET rack_index = 99 WHERE domain_id = $1 AND slot_index = 10",
+    )
+    .bind(partly_placed.id.clone())
+    .execute(&mut *txn)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE nvlink_domains SET deleted = now() WHERE id = $1")
+        .bind(deleting.id.clone())
+        .execute(&mut *txn)
+        .await
+        .unwrap();
+    // Ambiguous inventory does not hide the declaration holding the position.
+    sqlx::query(
+        "INSERT INTO machines (id, dpf, rack_id, slot_number, controller_state)
+        VALUES ($1, '{}', 'rack-a', 5, '{\"state\":\"ready\"}')",
+    )
+    .bind(machine(5, MachineType::Host))
+    .execute(&mut *txn)
+    .await
+    .unwrap();
+
+    let sorted = |mut ids: Vec<NvLinkDomainId>| {
+        ids.sort();
+        ids
+    };
+    let owners = domain_ids_by_rack(&mut txn).await.unwrap();
+    assert_eq!(
+        owners[&RackId::new("rack-a")],
+        sorted(vec![spans_both.id.clone(), deleting.id.clone()]),
+        "a Domain pending deletion still owns its racks"
+    );
+    assert_eq!(
+        owners[&RackId::new("rack-b")],
+        sorted(vec![spans_both.id.clone(), partly_placed.id.clone()]),
+        "a position outside the rack group does not hide the Domain's other positions"
+    );
+    assert_eq!(
+        declared_rack_ids(&mut txn, &spans_both).await.unwrap(),
+        vec![RackId::new("rack-a"), RackId::new("rack-b")]
+    );
+    let partly_placed = crate::nvlink_domain::find_all(&mut *txn)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|domain| domain.id == partly_placed.id)
+        .unwrap();
+    assert_eq!(
+        declared_rack_ids(&mut txn, &partly_placed).await.unwrap(),
+        vec![RackId::new("rack-b")]
+    );
+    txn.rollback().await.unwrap();
 }

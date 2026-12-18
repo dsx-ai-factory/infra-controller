@@ -6,6 +6,7 @@ package nicoapi
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -34,11 +35,12 @@ type mockClient struct {
 	// Topology lookups exercised by the rack-assignment safety check. Tests
 	// populate these via Set...RackId / Set...HostMachineIds helpers.
 	switchRackIDs              map[string]string // switch ID → rack ID
+	switchNVLinkDomainUUIDs    map[string]string // switch ID → NMX-C domain UUID
 	powerShelfRackIDs          map[string]string // power shelf ID → rack ID
 	switchControllerStates     map[string]string // switch ID → raw core controller_state
 	switchHealth               map[string]*types.HealthReport
 	switchNvosPorts            map[string][]SwitchNvosPort
-	nvLinkDomainMemberships    []NVLinkDomainMembership
+	nvLinkDomains              []NVLinkDomain
 	powerShelfControllerStates map[string]string // shelf ID → raw core controller_state
 	powerShelfHealth           map[string]*types.HealthReport
 	rackHealth                 map[string]*types.HealthReport
@@ -110,6 +112,7 @@ func NewMockClient() MockClient {
 		machineInterfaces:             map[string]MachineInterface{},
 		expectedSwitches:              map[string]ExpectedSwitchInfo{},
 		switchRackIDs:                 map[string]string{},
+		switchNVLinkDomainUUIDs:       map[string]string{},
 		powerShelfRackIDs:             map[string]string{},
 		switchControllerStates:        map[string]string{},
 		switchHealth:                  map[string]*types.HealthReport{},
@@ -252,6 +255,20 @@ func (c *mockClient) FindSwitchRackIDs(_ context.Context, switchIds []string) (m
 	return out, nil
 }
 
+func (c *mockClient) FindSwitchNVLinkDomainUUIDs(_ context.Context, switchIds []string) (map[string]string, error) {
+	if len(switchIds) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]string, len(switchIds))
+	for _, id := range switchIds {
+		domainUUID, ok := c.switchNVLinkDomainUUIDs[id]
+		if ok && domainUUID != "" {
+			out[id] = domainUUID
+		}
+	}
+	return out, nil
+}
+
 func (c *mockClient) FindPowerShelfRackIDs(_ context.Context, shelfIds []string) (map[string]string, error) {
 	if len(shelfIds) == 0 {
 		return nil, nil
@@ -268,6 +285,12 @@ func (c *mockClient) FindPowerShelfRackIDs(_ context.Context, shelfIds []string)
 // SetSwitchRackID records the rack assignment for a switch (mock only).
 func (c *mockClient) SetSwitchRackID(switchID, rackID string) {
 	c.switchRackIDs[switchID] = rackID
+}
+
+// SetSwitchNVLinkDomainUUID records the NMX-C domain UUID Core observed on a
+// switch (mock only).
+func (c *mockClient) SetSwitchNVLinkDomainUUID(switchID, domainUUID string) {
+	c.switchNVLinkDomainUUIDs[switchID] = domainUUID
 }
 
 // SetPowerShelfRackID records the rack assignment for a power shelf (mock only).
@@ -314,17 +337,35 @@ func (c *mockClient) FindSwitchNvosPorts(_ context.Context, switchIds []string) 
 	return out, nil
 }
 
-func (c *mockClient) GetObservedNVLinkDomainMemberships(_ context.Context) ([]NVLinkDomainMembership, error) {
-	out := make([]NVLinkDomainMembership, len(c.nvLinkDomainMemberships))
-	copy(out, c.nvLinkDomainMemberships)
-	return out, nil
+func (c *mockClient) GetNVLinkDomains(_ context.Context) ([]NVLinkDomain, error) {
+	return slices.Clone(c.nvLinkDomains), nil
 }
 
-// SetObservedNVLinkDomainMemberships replaces the Core domain observations
-// returned by the mock client.
-func (c *mockClient) SetObservedNVLinkDomainMemberships(memberships []NVLinkDomainMembership) {
-	c.nvLinkDomainMemberships = make([]NVLinkDomainMembership, len(memberships))
-	copy(c.nvLinkDomainMemberships, memberships)
+func (c *mockClient) GetNVLinkDomain(_ context.Context, id string) (*NVLinkDomain, error) {
+	for i := range c.nvLinkDomains {
+		if c.nvLinkDomains[i].ID == id {
+			domain := c.nvLinkDomains[i]
+			return &domain, nil
+		}
+	}
+	return nil, status.Errorf(codes.NotFound, "nvlink_domain %s not found", id)
+}
+
+// DeleteNVLinkDomain marks a mock Domain's deletion as requested, as Core does.
+func (c *mockClient) DeleteNVLinkDomain(_ context.Context, id string) error {
+	for i := range c.nvLinkDomains {
+		if c.nvLinkDomains[i].ID == id {
+			now := time.Now()
+			c.nvLinkDomains[i].DeletionRequestedAt = &now
+			return nil
+		}
+	}
+	return status.Errorf(codes.NotFound, "nvlink_domain %s not found", id)
+}
+
+// SetNVLinkDomains replaces the Core Domain snapshot returned by the mock client.
+func (c *mockClient) SetNVLinkDomains(domains []NVLinkDomain) {
+	c.nvLinkDomains = slices.Clone(domains)
 }
 
 func (c *mockClient) FindPowerShelfControllerStates(_ context.Context, shelfIds []string) (map[string]string, error) {
@@ -350,22 +391,6 @@ func (c *mockClient) FindPowerShelfRuntimeStatuses(_ context.Context, shelfIds [
 		}
 	}
 	return out, nil
-}
-
-func (c *mockClient) FindRackGroupIDs(ctx context.Context, rackIDs []string) (map[string]string, error) {
-	details, err := c.GetAllExpectedRackDetails(ctx)
-	if err != nil {
-		return nil, err
-	}
-	groups := make(map[string]string)
-	for _, detail := range details {
-		for _, id := range rackIDs {
-			if id == detail.RackID {
-				groups[id] = detail.RackGroupID
-			}
-		}
-	}
-	return groups, nil
 }
 
 func (c *mockClient) FindRackHealthReports(_ context.Context, rackIds []string) (map[string]*types.HealthReport, error) {

@@ -317,6 +317,66 @@ async fn test_lookup_by_mac(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error
 }
 
 #[crate::sqlx_test]
+async fn find_for_update_locks_only_the_switch_selected_by_id(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut seed = pool.txn_begin().await?;
+    let first = create_expected_switch(&mut seed, 0).await;
+    let second = create_expected_switch(&mut seed, 1).await;
+    seed.commit().await?;
+
+    let mut empty_txn = pool.txn_begin().await?;
+    let empty = ExpectedSwitchRequest {
+        expected_switch_id: None,
+        bmc_mac_address: None,
+    };
+    assert!(matches!(
+        find_for_update(&mut empty_txn, &empty).await,
+        Err(DatabaseError::InvalidArgument(_))
+    ));
+    let lock_available: bool = sqlx::query_scalar(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended('expected_switches:write', 0))",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert!(
+        !lock_available,
+        "empty selectors also take the expected-switch write lock"
+    );
+    empty_txn.rollback().await?;
+
+    let mut txn = pool.txn_begin().await?;
+    let mut request = ExpectedSwitchRequest {
+        expected_switch_id: first.expected_switch_id,
+        bmc_mac_address: Some(second.bmc_mac_address),
+    };
+    let found = find_for_update(&mut txn, &request)
+        .await?
+        .expect("the switch selected by UUID exists");
+    assert_switch(&found, &first);
+
+    // KEY SHARE conflicts only with FOR UPDATE. A separate connection can lock
+    // the second switch while the transaction holds the first switch's row.
+    let unlocked: Vec<MacAddress> = sqlx::query_scalar(
+        "SELECT bmc_mac_address FROM expected_switches WHERE bmc_mac_address IN ($1, $2)
+         FOR KEY SHARE SKIP LOCKED",
+    )
+    .bind(first.bmc_mac_address)
+    .bind(second.bmc_mac_address)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(unlocked, [second.bmc_mac_address]);
+
+    request.expected_switch_id = Some(Uuid::nil());
+    assert!(
+        find_for_update(&mut txn, &request).await?.is_none(),
+        "the live MAC must not substitute for a missing UUID"
+    );
+    txn.rollback().await?;
+    Ok(())
+}
+
+#[crate::sqlx_test]
 async fn expected_switch_lookup_rejects_non_host_prefixes(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -339,23 +399,33 @@ async fn expected_switch_lookup_rejects_non_host_prefixes(
         // PostgreSQL accepts this prefix, but SQLx decodes `IpAddr` only with
         // a /32 (IPv4) or /128 (IPv6) prefix.
         sqlx::query(query).bind(id).execute(&mut *txn).await?;
-        let error = find_by_id(&mut txn, id).await.map(|_| ()).expect_err(
-            "a non-host prefix must fail decoding rather than become an absent address",
-        );
-        let DatabaseError::Sqlx(annotated) = &error else {
-            panic!("{column}: expected Sqlx, got {error:?}");
+        let request = ExpectedSwitchRequest {
+            expected_switch_id: Some(id),
+            bmc_mac_address: None,
         };
-        let sqlx::Error::ColumnDecode { index, source } = &annotated.source else {
-            panic!("{column}: expected ColumnDecode, got {error:?}");
-        };
-        assert_eq!(index, &format!("{column:?}"));
-        assert_eq!(source.to_string(), "lossy decode from inet/cidr");
-        assert!(
-            annotated
-                .query
-                .contains("FROM expected_switches WHERE expected_switch_id=$1"),
-            "{error:?}"
-        );
+        for (locked, result) in [
+            (false, find_by_id(&mut txn, id).await),
+            (true, find_for_update(&mut txn, &request).await),
+        ] {
+            let error = result
+                .map(|_| ())
+                .expect_err("a non-host prefix must fail decoding");
+            let DatabaseError::Sqlx(annotated) = &error else {
+                panic!("{column}: expected Sqlx, got {error:?}");
+            };
+            let sqlx::Error::ColumnDecode { index, source } = &annotated.source else {
+                panic!("{column}: expected ColumnDecode, got {error:?}");
+            };
+            assert_eq!(index, &format!("{column:?}"));
+            assert_eq!(source.to_string(), "lossy decode from inet/cidr");
+            assert!(
+                annotated
+                    .query
+                    .contains("FROM expected_switches WHERE expected_switch_id=$1"),
+                "{error:?}"
+            );
+            assert_eq!(annotated.query.contains("FOR UPDATE"), locked, "{error:?}");
+        }
         txn.rollback().await?;
     }
     Ok(())
@@ -466,18 +536,47 @@ async fn test_update_nvos_mac_conflicts_exclude_own_switch(
 async fn test_update_missing_switch_reports_not_found(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut txn = pool.txn_begin().await.unwrap();
-    let switches = create_expected_switches(&mut txn).await;
+    let mut txn = pool.txn_begin().await?;
+    let mut ghost = create_expected_switch(&mut txn, 0).await;
 
     // A target that doesn't exist reports NotFound even when the payload's
     // NVOS MACs are claimed by some existing switch.
-    let mut ghost = switches[0].clone();
+    let existing_mac = ghost.bmc_mac_address;
+    let missing_mac = expected_switch_bmc_mac_address(201);
+    let missing_id = Uuid::nil();
+    for (id, mac, expected_key) in [
+        (None, missing_mac, missing_mac.to_string()),
+        (Some(missing_id), existing_mac, missing_id.to_string()),
+    ] {
+        ghost.expected_switch_id = id;
+        ghost.bmc_mac_address = mac;
+        let error = update(&mut txn, &ghost)
+            .await
+            .expect_err("the selected switch is missing");
+        let DatabaseError::NotFoundError { kind, id } = error else {
+            panic!("expected a missing switch with key {expected_key}, got {error:?}");
+        };
+        assert_eq!(kind, "expected_switch");
+        assert_eq!(id, expected_key);
+    }
+
+    // Suppress the parent write after a successful lookup to exercise the zero-row result.
+    sqlx::query(
+        "CREATE RULE skip_switch_update AS ON UPDATE TO expected_switches DO INSTEAD NOTHING",
+    )
+    .execute(&mut *txn)
+    .await?;
     ghost.expected_switch_id = None;
-    ghost.bmc_mac_address = expected_switch_bmc_mac_address(201);
-    let result = db::expected_switch::update(&mut txn, &ghost).await;
+    ghost.bmc_mac_address = existing_mac;
+    let error = update(&mut txn, &ghost)
+        .await
+        .expect_err("the write affected no rows");
+    assert!(
+        matches!(&error, DatabaseError::NotFoundError { kind: "expected_switch", id } if id == &existing_mac.to_string()),
+        "expected the selected switch MAC {existing_mac}, got {error}"
+    );
 
-    assert!(matches!(result, Err(DatabaseError::NotFoundError { .. })));
-
+    txn.rollback().await?;
     Ok(())
 }
 
@@ -794,6 +893,7 @@ async fn update_by_id_uses_the_stored_bmc_mac_for_nvos_ports(
     let replacement: MacAddress = "55:55:55:55:55:30".parse()?;
     let mut mismatched = first.clone();
     mismatched.bmc_mac_address = second.bmc_mac_address;
+    mismatched.bmc_username = "updated-user".into();
     mismatched.nvos_interfaces = vec![ExpectedNvosInterface {
         mac_address: replacement,
         is_primary: true,
@@ -804,10 +904,12 @@ async fn update_by_id_uses_the_stored_bmc_mac_for_nvos_ports(
     let first_reloaded = find_by_bmc_mac_address(&mut txn, first.bmc_mac_address)
         .await?
         .expect("first switch exists");
+    assert_eq!(first_reloaded.bmc_username, mismatched.bmc_username);
     assert_eq!(first_reloaded.nvos_interfaces, mismatched.nvos_interfaces);
     let second_reloaded = find_by_bmc_mac_address(&mut txn, second.bmc_mac_address)
         .await?
         .expect("second switch exists");
+    assert_eq!(second_reloaded.bmc_username, second.bmc_username);
     assert_eq!(second_reloaded.nvos_interfaces, second.nvos_interfaces);
 
     txn.rollback().await?;

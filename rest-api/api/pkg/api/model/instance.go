@@ -1731,7 +1731,11 @@ func (iur *APIInstanceUpdateRequest) ValidateAndSetOperatingSystemData(cfg *conf
 				}
 			}
 
-			if *mergedAlwaysBootWithCustomIpxe {
+			// A flag set directly on the Site reaches the Instance through inventory. Only a
+			// request that sets the flag or changes the Operating System is rejected for it, so
+			// an unrelated update keeps the flag instead of having to clear it on the Site.
+			requestChangesBoot := iur.AlwaysBootWithCustomIpxe != nil || iur.OperatingSystemID != nil
+			if requestChangesBoot && *mergedAlwaysBootWithCustomIpxe {
 				return validation.Errors{
 					"alwaysBootWithCustomIpxe": fmt.Errorf("cannot be set if Operating System is of type `%s`", os.Type),
 				}

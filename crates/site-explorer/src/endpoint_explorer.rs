@@ -17,17 +17,17 @@
 
 use std::net::SocketAddr;
 
-use bmc_platform::{LockdownDesiredState, PowerState, ResetType};
+use bmc_platform::{IpAddressFamily, LockdownDesiredState, PowerState, ResetType};
 use carbide_redfish::boot_interface::BootInterfaceTarget;
-use libredfish::RoleId;
-use libredfish::model::service_root::RedfishVendor;
+use carbide_secrets::credentials::Credentials;
+use mac_address::MacAddress;
 use model::expected_entity::ExpectedEntity;
 use model::machine::MachineInterfaceSnapshot;
 use model::site_explorer::{
     BlueFieldOperatingMode, EndpointExplorationError, EndpointExplorationReport, LockdownStatus,
 };
 
-use super::{SiteWideBmcPassword, SiteWideBmcPasswordLoader};
+use super::{EndpointCredentials, SiteWideBmcPassword};
 
 /// This trait defines how the `SiteExplorer` will query information about endpoints
 #[async_trait::async_trait]
@@ -37,14 +37,27 @@ pub trait EndpointExplorer: Send + Sync + 'static {
         &self,
     ) -> Result<SiteWideBmcPassword, EndpointExplorationError>;
 
-    /// Query an endpoint for information
+    /// Loads a BMC's existing per-device root credential for a periodic plan.
+    async fn load_bmc_root_credentials(
+        &self,
+        mac_address: MacAddress,
+    ) -> Result<Credentials, EndpointExplorationError>;
+
+    /// Queries an endpoint using the interface learned from DHCP, or one
+    /// synthesized from the supplied MAC for an ad hoc probe. The previous
+    /// exploration error informs credential retries to avoid account lockout.
     ///
-    /// The query carries the information `MachineInterface` information that is derived
-    /// from DHCP requests as well as the information that might have been fetched in
-    /// a previous exploration.
+    /// The boot family is the host's HTTP boot expectation, not the BMC address
+    /// family. It applies even when the boot NIC is unknown. If the required
+    /// reads succeed, unsupported IPv6 verification returns inventory with a
+    /// not-ready setup status.
     ///
     /// The loader is called only when ingestion needs the site-wide password;
     /// stored or retained BMC credentials do not require it for manual exploration.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the endpoint and credential loader are separate probe inputs; the boot family applies even without a NIC"
+    )]
     async fn explore_endpoint(
         &self,
         address: SocketAddr,
@@ -52,7 +65,8 @@ pub trait EndpointExplorer: Send + Sync + 'static {
         expected: Option<&ExpectedEntity>,
         last_exploration_error: Option<&EndpointExplorationError>,
         boot_interface: Option<&BootInterfaceTarget>,
-        load_sitewide_bmc_password: SiteWideBmcPasswordLoader<'_>,
+        boot_address_family: IpAddressFamily,
+        credentials: EndpointCredentials<'_>,
     ) -> Result<EndpointExplorationReport, EndpointExplorationError>;
 }
 
@@ -181,20 +195,29 @@ pub trait AuthenticatedBmc: Send + Sync + 'static {
         report: Option<&EndpointExplorationReport>,
     ) -> Result<LockdownStatus, EndpointExplorationError>;
 
+    /// Stages infinite boot for the next reset. `report` selects the drivers;
+    /// without one that identifies the BMC the drivers backend fails.
     async fn enable_infinite_boot(
         &self,
         address: SocketAddr,
         interface: &MachineInterfaceSnapshot,
+        report: Option<&EndpointExplorationReport>,
     ) -> Result<(), EndpointExplorationError>;
 
+    /// Whether the BIOS retries booting indefinitely, `None` on a platform
+    /// without the setting. `report` selects the drivers; without one that
+    /// identifies the BMC the drivers backend fails.
     async fn is_infinite_boot_enabled(
         &self,
         address: SocketAddr,
         interface: &MachineInterfaceSnapshot,
+        report: Option<&EndpointExplorationReport>,
     ) -> Result<Option<bool>, EndpointExplorationError>;
 
-    /// Runs libredfish's `machine_setup`, or under the drivers stages only the
-    /// BIOS settings.
+    /// Runs IPv4 host setup through libredfish, or stages only the BIOS settings
+    /// with the drivers backend. Lenovo ingestion and direct libredfish admin
+    /// setup use this helper. Managed admin requests can queue reconciliation;
+    /// direct native admin setup applies the full platform settings.
     async fn machine_setup(
         &self,
         address: SocketAddr,
@@ -233,6 +256,8 @@ pub trait AuthenticatedBmc: Send + Sync + 'static {
         report: Option<&EndpointExplorationReport>,
     ) -> Result<(), EndpointExplorationError>;
 
+    /// Creates a BMC account with the Redfish `role_id`, such as
+    /// `Administrator`.
     async fn create_bmc_user(
         &self,
         address: SocketAddr,
@@ -240,7 +265,7 @@ pub trait AuthenticatedBmc: Send + Sync + 'static {
         report: Option<&EndpointExplorationReport>,
         username: &str,
         password: &str,
-        role_id: RoleId,
+        role_id: &str,
     ) -> Result<(), EndpointExplorationError>;
 
     async fn delete_bmc_user(
@@ -264,11 +289,12 @@ pub trait AuthenticatedBmc: Send + Sync + 'static {
         new_password: &str,
     ) -> Result<(), EndpointExplorationError>;
 
-    // probe_bmc_vendor resolves the endpoint's Redfish vendor using its stored
-    // BMC root credentials.
+    /// The vendor the BMC names in its service root, or else the manufacturer
+    /// of its first chassis that reports one, read with its stored BMC root
+    /// credentials.
     async fn probe_bmc_vendor(
         &self,
         address: SocketAddr,
         interface: &MachineInterfaceSnapshot,
-    ) -> Result<RedfishVendor, EndpointExplorationError>;
+    ) -> Result<String, EndpointExplorationError>;
 }

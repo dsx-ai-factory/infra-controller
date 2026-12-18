@@ -15,8 +15,6 @@
  * limitations under the License.
  */
 
-use carbide_utils::config::as_std_duration;
-use duration_str::deserialize_duration;
 use model::rack_type::RackProfileConfig;
 use serde::{Deserialize, Serialize};
 
@@ -34,38 +32,7 @@ pub enum ScaleUpFabricManagerApiVersion {
 
 pub struct RackConfig {
     pub rms: RmsConfig,
-    pub rack_validation_config: RackValidationConfig,
     pub rack_profiles: RackProfileConfig,
-}
-
-/// Configuration for rack-level validation (partition-based
-/// multi-node tests run after firmware upgrade / maintenance).
-///
-/// Example:
-/// ```toml
-/// [rack_validation_config]
-/// enabled = true
-/// run_interval = "60s"
-/// ```
-#[derive(Default, Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct RackValidationConfig {
-    /// Enables rack validation testing.
-    #[serde(default)]
-    pub enabled: bool,
-
-    #[serde(
-        default = "RackValidationConfig::default_run_interval",
-        deserialize_with = "deserialize_duration",
-        serialize_with = "as_std_duration"
-    )]
-    pub run_interval: std::time::Duration,
-}
-
-impl RackValidationConfig {
-    const fn default_run_interval() -> std::time::Duration {
-        std::time::Duration::from_secs(60)
-    }
 }
 
 /// Rack Manager Service (RMS) configuration for API connectivity and mTLS.

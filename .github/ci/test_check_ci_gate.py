@@ -14,6 +14,7 @@ import json
 import os
 import re
 import textwrap
+import tomllib
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -238,20 +239,66 @@ class InventoryTests(unittest.TestCase):
                     ["github.event_name == 'workflow_dispatch'"],
                 )
 
-    def test_ci_workflow_edits_select_lint_police(self) -> None:
-        # A `ci.yaml` change must select lint through `source_files`. A match
-        # elsewhere, such as `machine_lifecycle`, does not protect this path.
+    def test_source_and_lint_edits_select_lint_police(self) -> None:
+        # Lint changes must run `lint-police` without selecting the image
+        # builds and Go tests that share `source_files`.
         prepare = _read_job_yaml("core", "prepare")
-        source_filter = re.search(
-            r"^            source_files:\n(?P<paths>(?: {14}[^\n]*\n)+)",
-            prepare,
-            re.MULTILINE,
+        filters = dict(
+            re.findall(
+                r"^            (source_files|lint_sources):\n((?: {14}[^\n]*\n)+)",
+                prepare,
+                re.MULTILINE,
+            )
         )
-        self.assertIsNotNone(source_filter)
+        for filter_name, path in (
+            ("source_files", "crates/**"),
+            ("source_files", ".github/workflows/ci.yaml"),
+            ("lint_sources", "lints/**"),
+        ):
+            with self.subTest(filter=filter_name, path=path):
+                self.assertIn(filter_name, filters)
+                self.assertIn(
+                    f"              - '{path}'",
+                    filters[filter_name].splitlines(),
+                )
+        self.assertNotIn("'lints/**'", filters["source_files"])
         self.assertIn(
-            "              - '.github/workflows/ci.yaml'",
-            source_filter.group("paths").splitlines(),
+            "          SOURCE_FILES_CHANGED: ${{ "
+            "steps.build-container-changes.outputs.source_files }}",
+            prepare.splitlines(),
         )
+        # Keep ordinary source changes eligible too, even if no lint file changed.
+        self.assertIn(
+            "      lint_sources_changed: ${{ "
+            "steps.base-container-gate.outputs.source_files_changed == 'true' || "
+            "steps.build-container-changes.outputs.lint_sources == 'true' }}",
+            prepare.splitlines(),
+        )
+        self.assertEqual(
+            CORE_JOBS_BY_PREPARE_OUTPUT["lint_sources_changed"], {"lint-police"}
+        )
+        self.assertEqual(
+            _read_job_condition("core", "lint-police"),
+            "${{ !failure() && !cancelled() && "
+            "needs.prepare.outputs.lint_sources_changed == 'true' && "
+            "(contains(github.ref, 'pull-request/') || "
+            "github.event_name == 'merge_group') }}",
+        )
+
+    def test_lint_police_runs_the_diagnostic_fixture(self) -> None:
+        job = _read_job_yaml("core", "lint-police")
+        step = job.split("      - name: Test carbide lint diagnostics\n", 1)[1]
+        self.assertEqual(
+            step.split("\n      - ", 1)[0].strip(),
+            "run: cargo make test-carbide-lints",
+        )
+        tasks = tomllib.loads((ROOT / "Makefile.toml").read_text(encoding="utf-8"))["tasks"]
+        for aggregate in (
+            "pre-commit-verify-workspace",
+            "pre-commit-verify-workspace-docker",
+        ):
+            with self.subTest(aggregate=aggregate):
+                self.assertIn("test-carbide-lints", tasks[aggregate]["dependencies"])
 
     def test_inventory_classification(self) -> None:
         cases = (

@@ -25,17 +25,18 @@ repository.workspace = true
 
 [dependencies]
 async-trait = { workspace = true }
+carbide-network = { path = "../network", default-features = false }
 mac_address = { features = ["serde"], workspace = true }
 nv-redfish = { features = [
-    "accounts",
-    "bmc-http",
-    "boot-options",
-    "component-integrity",
-    "computer-systems",
-    "managers",
-    "secure-boot",
-    "task-service",
-    "update-service",
+  "accounts",
+  "bmc-http",
+  "boot-options",
+  "component-integrity",
+  "computer-systems",
+  "managers",
+  "secure-boot",
+  "task-service",
+  "update-service",
 ], workspace = true }
 serde = { features = ["derive"], workspace = true }
 serde_json = { workspace = true }
