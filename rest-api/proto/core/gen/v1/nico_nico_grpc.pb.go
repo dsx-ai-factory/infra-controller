@@ -698,8 +698,8 @@ type ForgeClient interface {
 	CreateSitePrefix(ctx context.Context, in *SitePrefixCreationRequest, opts ...grpc.CallOption) (*SitePrefix, error)
 	UpdateSitePrefix(ctx context.Context, in *SitePrefixUpdateRequest, opts ...grpc.CallOption) (*SitePrefix, error)
 	DeleteSitePrefix(ctx context.Context, in *SitePrefixDeletionRequest, opts ...grpc.CallOption) (*SitePrefixDeletionResult, error)
-	// Register a manual source or attach its stable ID to a Ready operator SitePrefix.
-	// For a draining SitePrefix, supply the source together with its retained allocations in import.
+	// Register a manual source or attach its stable ID to an operator SitePrefix.
+	// A draining root requires an existing grant. Import the source and its first grants together.
 	RegisterProviderIpSource(ctx context.Context, in *RegisterProviderIpSourceRequest, opts ...grpc.CallOption) (*ProviderIpBlock, error)
 	// Release an unused manual source. Repeating a successful delete succeeds.
 	DeleteProviderIpSource(ctx context.Context, in *DeleteProviderIpSourceRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
@@ -7952,8 +7952,8 @@ type ForgeServer interface {
 	CreateSitePrefix(context.Context, *SitePrefixCreationRequest) (*SitePrefix, error)
 	UpdateSitePrefix(context.Context, *SitePrefixUpdateRequest) (*SitePrefix, error)
 	DeleteSitePrefix(context.Context, *SitePrefixDeletionRequest) (*SitePrefixDeletionResult, error)
-	// Register a manual source or attach its stable ID to a Ready operator SitePrefix.
-	// For a draining SitePrefix, supply the source together with its retained allocations in import.
+	// Register a manual source or attach its stable ID to an operator SitePrefix.
+	// A draining root requires an existing grant. Import the source and its first grants together.
 	RegisterProviderIpSource(context.Context, *RegisterProviderIpSourceRequest) (*ProviderIpBlock, error)
 	// Release an unused manual source. Repeating a successful delete succeeds.
 	DeleteProviderIpSource(context.Context, *DeleteProviderIpSourceRequest) (*emptypb.Empty, error)

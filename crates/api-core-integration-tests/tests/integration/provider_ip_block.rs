@@ -1453,7 +1453,7 @@ async fn import_registers_a_draining_root_with_its_first_retained_grant(pool: Pg
             .is_empty()
     );
     assert_eq!(
-        api.register_provider_ip_source(Request::new(registration))
+        api.register_provider_ip_source(Request::new(registration.clone()))
             .await
             .unwrap_err()
             .code(),
@@ -1464,7 +1464,14 @@ async fn import_registers_a_draining_root_with_its_first_retained_grant(pool: Pg
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(imported.blocks[0].parent_id, Some(root));
+    assert_eq!(imported.blocks[0].parent_id, Some(root.clone()));
+    let replay = api
+        .register_provider_ip_source(Request::new(registration))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(replay.id, Some(root));
+    assert_eq!(replay.site_prefix_id, Some(site));
     assert_eq!(
         api.import_provider_ip_allocations(Request::new(batch))
             .await

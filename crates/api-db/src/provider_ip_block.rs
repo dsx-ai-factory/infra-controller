@@ -131,13 +131,30 @@ fn write_error(sql: &str, id: Uuid, prefix: IpNetwork, error: sqlx::Error) -> Da
     DatabaseError::FailedPrecondition(reason)
 }
 
-/// Register a manual source or link it to a Ready operator SitePrefix.
-/// Use import to register a draining root with its retained grants.
+/// Register a manual source or link it to an operator SitePrefix. A draining
+/// root requires a grant already holding the source, or an atomic import.
 pub async fn register_source(
     conn: &mut PgConnection,
     source: &SourceRegistration,
 ) -> DatabaseResult<ProviderIpBlock> {
-    persist_source(conn, source, Admission::New).await
+    // A source with grants already satisfies the controller's retention check
+    // as soon as its link commits. An empty source needs an atomic first import.
+    let admission = if source.site_prefix_id.is_some() {
+        let sql = "SELECT EXISTS (SELECT 1 FROM provider_ip_blocks WHERE parent_id = $1)";
+        let has_grants: bool = sqlx::query_scalar(sql)
+            .bind(source.id)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|e| DatabaseError::query(sql, e))?;
+        if has_grants {
+            Admission::Retained
+        } else {
+            Admission::New
+        }
+    } else {
+        Admission::New
+    };
+    persist_source(conn, source, admission).await
 }
 
 async fn persist_source(

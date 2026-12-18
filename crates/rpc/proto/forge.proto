@@ -130,8 +130,8 @@ service Forge {
   rpc CreateSitePrefix(SitePrefixCreationRequest) returns (SitePrefix);
   rpc UpdateSitePrefix(SitePrefixUpdateRequest) returns (SitePrefix);
   rpc DeleteSitePrefix(SitePrefixDeletionRequest) returns (SitePrefixDeletionResult);
-  // Register a manual source or attach its stable ID to a Ready operator SitePrefix.
-  // For a draining SitePrefix, supply the source together with its retained allocations in import.
+  // Register a manual source or attach its stable ID to an operator SitePrefix.
+  // A draining root requires an existing grant. Import the source and its first grants together.
   rpc RegisterProviderIpSource(RegisterProviderIpSourceRequest) returns (ProviderIpBlock);
   // Release an unused manual source. Repeating a successful delete succeeds.
   rpc DeleteProviderIpSource(DeleteProviderIpSourceRequest) returns (google.protobuf.Empty);
