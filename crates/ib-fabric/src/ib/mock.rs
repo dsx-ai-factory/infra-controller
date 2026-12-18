@@ -42,6 +42,8 @@ struct State {
     next_lid: i32,
     /// Whether unbind requests fail without changing fabric state.
     fail_unbind: bool,
+    /// Whether fabric health checks fail without changing fabric state.
+    fail_health_check: bool,
 }
 
 #[async_trait]
@@ -269,6 +271,14 @@ impl IBFabric for MockIBFabric {
 
     /// Returns IB fabric related versions
     async fn versions(&self) -> Result<IBFabricVersions, IbError> {
+        if self
+            .state
+            .lock()
+            .map_err(|_| IbError::IBFabricError("state lock".to_string()))?
+            .fail_health_check
+        {
+            return Err(IbError::IBFabricError("HTTP error code 503".to_string()));
+        }
         let ufm_version = "mock_ufm_1.0".to_string();
 
         Ok(IBFabricVersions { ufm_version })
@@ -303,6 +313,7 @@ impl MockIBFabric {
                 subnets_to_ports: HashMap::new(),
                 next_lid: 1,
                 fail_unbind: false,
+                fail_health_check: false,
             })),
         }
     }
@@ -349,6 +360,12 @@ impl MockIBFabric {
         let mut state: std::sync::MutexGuard<'_, State> = self.state.lock().unwrap();
         let partition = state.subnets.get_mut(&DEFAULT_PARTITION_KEY).unwrap();
         partition.membership = Some(membership);
+    }
+
+    /// Configures whether fabric health checks fail without changing fabric
+    /// state, as when UFM answers HTTP 503.
+    pub fn set_health_check_failure(&self, fail: bool) {
+        self.state.lock().unwrap().fail_health_check = fail;
     }
 
     /// Configures whether unbind requests fail without changing fabric state.

@@ -1194,7 +1194,47 @@ struct MachineIbStatusEvaluation {
     unexpected_guid_pkeys: Vec<(String, String, PartitionKey)>,
     unknown_guid_pkeys: Vec<(String, String, PartitionKey)>,
     down_port_guids: Vec<String>,
+    /// GUIDs that no fabric reported while another fabric's port data was
+    /// unavailable and that the port-down policy tracks. Their port state is
+    /// unknown, not Down.
+    unobserved_tracked_port_guids: Vec<String>,
+    /// GUIDs whose PKey membership could not be determined this pass, because
+    /// the port was unobserved or the fabric's partition data was unavailable.
+    membership_unknown_guids: Vec<String>,
     needed_memberships: Vec<IbMembership>,
+}
+
+impl MachineIbStatusEvaluation {
+    /// Whether every GUID of an `IbCleanupPending` alert is confirmed free of
+    /// stale UFM memberships. A GUID with unknown membership is not confirmed.
+    fn cleanup_cleared(&self, guids: &[String]) -> bool {
+        guids.iter().all(|guid| {
+            !self.membership_unknown_guids.contains(guid)
+                && !self.missing_guid_pkeys.iter().any(|(_, g, _)| g == guid)
+                && !self.unexpected_guid_pkeys.iter().any(|(_, g, _)| g == guid)
+                && !self.unknown_guid_pkeys.iter().any(|(_, g, _)| g == guid)
+        })
+    }
+}
+
+/// GUIDs for the `IbPortDown` alert: the confirmed Down ports, plus ports the
+/// existing alert already names that could not be observed this pass, so an
+/// unavailable fabric does not silently drop them from the alert.
+fn port_down_alert_guids(
+    down: &[String],
+    unobserved_tracked: &[String],
+    existing_alert_message: Option<&str>,
+) -> Vec<String> {
+    let mut guids = down.to_vec();
+    if let Some(message) = existing_alert_message {
+        guids.extend(
+            unobserved_tracked
+                .iter()
+                .filter(|guid| message.contains(guid.as_str()))
+                .cloned(),
+        );
+    }
+    guids
 }
 
 async fn record_machine_infiniband_status_observation(
@@ -1317,6 +1357,11 @@ async fn record_machine_infiniband_status_observation(
     let mut active_ports = 0;
     let mut ports_with_partitions = 0;
 
+    // A fabric whose port query failed cannot confirm or deny any GUID.
+    let any_fabric_ports_unavailable = data_by_fabric
+        .values()
+        .any(|fabric_data| fabric_data.ports_by_guid.is_none());
+
     for guid in guids.iter() {
         // Search for the GUID in all fabrics. Record the fabric where we found it, plus the actual data
         // Note: This only works since GUIDs are globally unique
@@ -1423,6 +1468,7 @@ async fn record_machine_infiniband_status_observation(
                     None => {
                         // We don't know what is associated, therefore we can't make
                         // a great decision about whether pkeys are missing or unexpected
+                        result.membership_unknown_guids.push(guid.clone());
                         None
                     }
                 };
@@ -1458,19 +1504,26 @@ async fn record_machine_infiniband_status_observation(
             None => {
                 // The port was not found on UFM. In this case we don't even try
                 // to look up associated pkeys
-                // Check if we should track it as down
                 let should_track = should_track_port_as_down(
                     guid,
                     &guid_to_index,
                     expected_inactive_devices.as_ref(),
                     instance_guids.as_ref(),
                 );
-                if should_track {
+                if any_fabric_ports_unavailable {
+                    // The GUID may live on the fabric we could not query, so
+                    // its state is unknown rather than Down. It is stored with
+                    // the "no status" placeholder below, which fails closed
+                    // for allocation. This is decided before, and
+                    // independently of, the port-down policy.
+                    result.membership_unknown_guids.push(guid.clone());
+                    if should_track {
+                        result.unobserved_tracked_port_guids.push(guid.clone());
+                    }
+                } else if should_track {
                     result.down_port_guids.push(guid.clone());
                 }
 
-                // TODO: We should differentiate between "Can not communicate with fabric"
-                // and "UFM definitely did not know about this GUID".
                 (&String::new(), 0xffff_u16, None, None)
             }
         };
@@ -1531,8 +1584,18 @@ async fn record_machine_infiniband_status_observation(
             total_port_count = guids.len(),
             "IB port(s) detected as down - setting PreventAllocations alert"
         );
-        set_ib_port_down_alert(db_pool, machine_id, &result.down_port_guids, guids.len()).await?;
-    } else if has_existing_ib_port_down_alert {
+        let alert_guids = port_down_alert_guids(
+            &result.down_port_guids,
+            &result.unobserved_tracked_port_guids,
+            mh_snapshot
+                .aggregate_health
+                .alerts
+                .iter()
+                .find(|alert| alert.id.as_str() == "IbPortDown")
+                .map(|alert| alert.message.as_str()),
+        );
+        set_ib_port_down_alert(db_pool, machine_id, &alert_guids, guids.len()).await?;
+    } else if has_existing_ib_port_down_alert && result.unobserved_tracked_port_guids.is_empty() {
         tracing::info!(
             machine_id = %machine_id,
             "All IB ports are now active - clearing IbPortDown alert"
@@ -1560,18 +1623,7 @@ async fn record_machine_infiniband_status_observation(
             guids = ?guids,
             "Processing IbCleanupPending alert - checking if GUIDs are cleared from UFM"
         );
-        let mut all_cleared = true;
-        for guid in &guids {
-            if result.missing_guid_pkeys.iter().any(|(_, g, _)| g == guid)
-                || result
-                    .unexpected_guid_pkeys
-                    .iter()
-                    .any(|(_, g, _)| g == guid)
-                || result.unknown_guid_pkeys.iter().any(|(_, g, _)| g == guid)
-            {
-                all_cleared = false;
-            }
-        }
+        let all_cleared = result.cleanup_cleared(&guids);
         if all_cleared {
             tracing::info!(
                 machine_id = %machine_id,
@@ -1889,6 +1941,55 @@ mod tests {
                         ..Default::default()
                     },
                 )]) => None,
+            }
+        );
+    }
+
+    /// `port_down_alert_guids` covers an unavailable fabric not dropping a
+    /// previously alerted port from a rewritten alert.
+    #[test]
+    fn port_down_alert_keeps_unobserved_ports_it_already_named() {
+        let guids = |g: &[&str]| g.iter().map(|g| g.to_string()).collect::<Vec<_>>();
+        value_scenarios!(
+            run = |(down, unobserved, existing): (Vec<String>, Vec<String>, Option<&str>)| {
+                port_down_alert_guids(&down, &unobserved, existing)
+            };
+            "previously alerted unobserved port is kept" {
+                (guids(&["a"]), guids(&["b", "c"]), Some("Down GUIDs: b"))
+                    => guids(&["a", "b"]),
+            }
+
+            "unobserved port is not newly alerted" {
+                (guids(&["a"]), guids(&["b"]), None) => guids(&["a"]),
+            }
+        );
+    }
+
+    /// `cleanup_cleared` covers `IbCleanupPending` staying set while membership
+    /// is unknown, and clearing only on confirmed absence.
+    #[test]
+    fn cleanup_alert_clears_only_with_confirmed_membership() {
+        let pkey = PartitionKey::try_from(50).unwrap();
+        value_scenarios!(
+            run = |evaluation: MachineIbStatusEvaluation| {
+                evaluation.cleanup_cleared(&["a".to_string()])
+            };
+            "GUID confirmed absent from UFM" {
+                MachineIbStatusEvaluation::default() => true,
+            }
+
+            "membership unknown" {
+                MachineIbStatusEvaluation {
+                    membership_unknown_guids: vec!["a".to_string()],
+                    ..Default::default()
+                } => false,
+            }
+
+            "stale membership remains" {
+                MachineIbStatusEvaluation {
+                    unexpected_guid_pkeys: vec![("f".to_string(), "a".to_string(), pkey)],
+                    ..Default::default()
+                } => false,
             }
         );
     }
@@ -2642,6 +2743,8 @@ mod tests {
                 ],
                 unknown_guid_pkeys: vec![],
                 down_port_guids: vec![],
+                unobserved_tracked_port_guids: vec![],
+                membership_unknown_guids: vec![],
                 needed_memberships: vec![],
             }]
         }
