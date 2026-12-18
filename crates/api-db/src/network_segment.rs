@@ -2639,6 +2639,51 @@ mod tests {
         Ok(())
     }
 
+    #[crate::sqlx_test]
+    async fn physical_svi_can_claim_the_last_address_after_duid_expiry(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let link = "2001:db8:1::1";
+        persist_test_segment(&pool, "duid-svi", "2001:db8::/127", None, Some(link)).await?;
+        let mut txn = pool.txn_begin().await?;
+        let relay = link.parse()?;
+        let segment = for_relay(&mut txn, relay).await?.expect("configured relay");
+        let prefix = lock_duid_allocation_prefix(&mut txn, &segment, relay)
+            .await?
+            .expect("relay belongs to the segment");
+        let address = crate::machine_interface::acquire_duid_address(
+            &mut txn,
+            &segment,
+            &prefix,
+            relay,
+            b"\x00\x02\x00\x00\x00\x09client",
+            1,
+            600,
+        )
+        .await?;
+        assert!(matches!(
+            allocate_svi_ip(&segment, &mut txn).await,
+            Err(DatabaseError::DhcpError(
+                crate::ip_allocator::DhcpError::PrefixExhausted(_)
+            ))
+        ));
+        sqlx::query(
+            "UPDATE machine_interface_addresses SET duid_expires_at = now() WHERE address = $1",
+        )
+        .bind(address)
+        .execute(txn.as_mut())
+        .await?;
+        assert_eq!(allocate_svi_ip(&segment, &mut txn).await?, address);
+        assert_eq!(
+            crate::network_prefix::find(txn.as_mut(), prefix.id)
+                .await?
+                .svi_ip,
+            Some(address)
+        );
+        txn.rollback().await?;
+        Ok(())
+    }
+
     /// The last pool candidate can be temporarily busy or permanently owned.
     /// A retry is useful only in the former case.
     #[crate::sqlx_test]

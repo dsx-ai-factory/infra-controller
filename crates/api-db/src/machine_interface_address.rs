@@ -612,13 +612,14 @@ pub async fn find_reserved(
         .map_err(|e| DatabaseError::query(query, e))
 }
 
-/// An interface address row still owns its IP after teardown parks it for a MAC.
+/// Interface addresses and parked MAC reservations own their IP until release.
+/// A DUID lease owns it only until expiry, even if its row awaits cleanup.
 pub(crate) async fn is_owned(
     conn: impl DbReader<'_>,
     address: IpAddr,
 ) -> Result<bool, DatabaseError> {
-    let query =
-        "SELECT EXISTS (SELECT 1 FROM machine_interface_addresses WHERE address = $1::inet)";
+    let query = "SELECT EXISTS (SELECT 1 FROM machine_interface_addresses
+        WHERE address = $1::inet AND (duid_expires_at IS NULL OR duid_expires_at > statement_timestamp()))";
     sqlx::query_scalar(query)
         .bind(address)
         .fetch_one(conn)
