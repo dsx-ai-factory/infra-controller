@@ -1329,6 +1329,7 @@ async fn startup_joins_shared_recovery_and_cleanup_sampler(database: PgPool) -> 
     fixture.env.test_meter = TestMeter::default();
     let cancel = CancellationToken::new();
     let mut tasks = JoinSet::new();
+    let restart_started = tokio::time::Instant::now();
     fixture.env.api.resource_pool_monitor.start_recovery(
         &fixture.env.api.resource_pool_registry,
         fixture.env.test_meter.meter(),
@@ -1358,13 +1359,30 @@ async fn startup_joins_shared_recovery_and_cleanup_sampler(database: PgPool) -> 
             .local
             .is_provisioned(&assignment.allocation_id)
     );
-    // The sampler must report the completed database state on its own cadence.
+    let cleanup_metric = "carbide_resource_pool_cleanup_pending";
+    // Before `start_cleanup_metrics`' five-second interval, a published count
+    // proves its initial query finished and no periodic query has started.
+    // Late runs keep running time so we cannot expire an in-flight query.
+    if fixture
+        .env
+        .test_meter
+        .formatted_metric(cleanup_metric)
+        .as_deref()
+        == Some("{fresh=\"true\"} 1")
+        && restart_started.elapsed() < Duration::from_secs(5)
+    {
+        tokio::time::pause();
+        // Resume immediately after crossing the timer boundary.
+        tokio::time::advance(Duration::from_secs(5) + Duration::from_millis(1)).await;
+        tokio::time::resume();
+    }
+    // The spawned sampler must publish the completed database state itself.
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if fixture
                 .env
                 .test_meter
-                .formatted_metric("carbide_resource_pool_cleanup_pending")
+                .formatted_metric(cleanup_metric)
                 .as_deref()
                 == Some("{fresh=\"true\"} 0")
             {

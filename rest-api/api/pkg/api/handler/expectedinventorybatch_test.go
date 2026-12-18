@@ -751,9 +751,9 @@ func TestReplaceAllExpectedMachinesHandler_Handle(t *testing.T) {
 	}
 }
 
-// Exercise the real inventory converter and persistence before exporting the
-// REST list back through replacement. Unknown policy values otherwise become
-// empty strings that REST rejects when the exported list is submitted again.
+// Export the reconciled Cloud inventory and submit its JSON unchanged. The
+// BMC policy is independent of the Host and DPU policies, including a Host that
+// shares the BMC's MAC. Check both Cloud readback and the request sent to Core.
 func testReplaceAllExpectedMachinesInventoryRoundTrip(t *testing.T) {
 	t.Helper()
 	dbSession := testExpectedMachineInitDB(t)
@@ -793,16 +793,40 @@ func testReplaceAllExpectedMachinesInventoryRoundTrip(t *testing.T) {
 			IpAllocation: corev1.ExpectedInterfaceIpAllocation_EXPECTED_INTERFACE_IP_ALLOCATION_PRESERVED.Enum(),
 		},
 	}
+	const primaryMAC = "02:00:00:00:00:11"
+	const namedMAC = "02:00:00:00:00:12"
+	preserved := corev1.BmcIpAllocationType_BMC_IP_ALLOCATION_TYPE_PRESERVED.Enum()
+	reported := []*corev1.ExpectedMachine{
+		{ChassisSerialNumber: "nested-host-bmc", BmcMacAddress: "00:11:22:33:AA:BB", BmcIpAllocation: preserved, HostNics: interfaces, ServerName: cutil.GetPtr(serverName)},
+		{ChassisSerialNumber: "scalar-with-dpu", BmcMacAddress: "02:00:00:00:00:10", BmcIpAllocation: preserved, HostNics: []*corev1.ExpectedHostNic{{
+			MacAddress: cutil.GetPtr("02:00:00:00:00:20"), Role: corev1.ExpectedInterfaceRole_EXPECTED_INTERFACE_ROLE_DPU_OS.Enum(),
+			IpAllocation: corev1.ExpectedInterfaceIpAllocation_EXPECTED_INTERFACE_IP_ALLOCATION_PRESERVED.Enum(),
+		}}},
+		// These two older Hosts have policies of their own. Neither is a HostBmc.
+		{ChassisSerialNumber: "shared-primary", BmcMacAddress: primaryMAC, BmcIpAllocation: preserved, HostNics: []*corev1.ExpectedHostNic{{
+			MacAddress: cutil.GetPtr(primaryMAC), Primary: cutil.GetPtr(true),
+			FixedIp: cutil.GetPtr("192.0.2.11"), IpAllocation: corev1.ExpectedInterfaceIpAllocation_EXPECTED_INTERFACE_IP_ALLOCATION_FIXED.Enum(),
+		}}},
+		{ChassisSerialNumber: "shared-named", BmcMacAddress: namedMAC, BmcIpAllocation: preserved, HostNics: []*corev1.ExpectedHostNic{{
+			MacAddress: cutil.GetPtr(namedMAC), PhysicalIfname: cutil.GetPtr("C1-1-L1"), LogicalIfname: cutil.GetPtr("eth_r0_p0"),
+			NicType: cutil.GetPtr("CX9"), IpAllocation: corev1.ExpectedInterfaceIpAllocation_EXPECTED_INTERFACE_IP_ALLOCATION_DYNAMIC.Enum(),
+		}}},
+		// A distinct BMC can use a configured address while DPU OS learns one.
+		{ChassisSerialNumber: "fixed-with-dpu", BmcMacAddress: "02:00:00:00:00:13",
+			BmcIpAddress: cutil.GetPtr("192.0.2.13"), BmcIpAllocation: corev1.BmcIpAllocationType_BMC_IP_ALLOCATION_TYPE_FIXED.Enum(),
+			HostNics: []*corev1.ExpectedHostNic{{
+				MacAddress: cutil.GetPtr("02:00:00:00:00:23"), Role: corev1.ExpectedInterfaceRole_EXPECTED_INTERFACE_ROLE_DPU_OS.Enum(),
+				IpAllocation: corev1.ExpectedInterfaceIpAllocation_EXPECTED_INTERFACE_IP_ALLOCATION_PRESERVED.Enum(),
+			}}},
+		{ChassisSerialNumber: "inferred", BmcMacAddress: "02:00:00:00:00:14"},
+	}
+	bySerial := make(map[string]*corev1.ExpectedMachine, len(reported))
+	for _, machine := range reported {
+		machine.Id = &corev1.UUID{Value: uuid.NewString()}
+		bySerial[machine.ChassisSerialNumber] = machine
+	}
 	err = manager.UpdateExpectedMachinesInDB(ctx, site.ID, &corev1.ExpectedMachineInventory{
-		InventoryStatus: corev1.InventoryStatus_INVENTORY_STATUS_SUCCESS,
-		ExpectedMachines: []*corev1.ExpectedMachine{{
-			Id:                  &corev1.UUID{Value: uuid.NewString()},
-			BmcMacAddress:       "00:11:22:33:AA:BB",
-			ChassisSerialNumber: "SN-CORE",
-			ServerName:          cutil.GetPtr(serverName),
-			HostNics:            interfaces,
-			BmcIpAllocation:     corev1.BmcIpAllocationType_BMC_IP_ALLOCATION_TYPE_PRESERVED.Enum(),
-		}},
+		InventoryStatus: corev1.InventoryStatus_INVENTORY_STATUS_SUCCESS, ExpectedMachines: reported,
 	})
 	require.NoError(t, err)
 
@@ -810,15 +834,41 @@ func testReplaceAllExpectedMachinesInventoryRoundTrip(t *testing.T) {
 	getHandler := NewGetAllExpectedMachineHandler(dbSession, cfg)
 	list := invokeExpectedInventoryBatchHandler(t, user, org, http.MethodGet, path, nil, site.ID.String(), getHandler.Handle)
 	require.Equal(t, http.StatusOK, list.Code, list.Body.String())
-	var listed []model.APIExpectedMachine
-	require.NoError(t, json.Unmarshal(list.Body.Bytes(), &listed))
-	require.Len(t, listed, 1)
-	require.Equal(t, cutil.GetPtr(serverName), listed[0].ServerName)
-	require.Len(t, listed[0].Interfaces, len(interfaces))
-	for index, expected := range interfaces {
-		require.Equal(t, cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationPreserved), listed[0].Interfaces[index].IPAllocation)
-		require.True(t, proto.Equal(expected, listed[0].Interfaces[index].ToDBModel().ToProto()), "GET must preserve MAC, role presence, and policy")
+	// Decoding into the REST model alone cannot distinguish an omitted
+	// response key from an explicit JSON null.
+	decodeResponse := func(body []byte) []model.APIExpectedMachine {
+		var fields []struct {
+			Policy json.RawMessage `json:"bmcIpAllocation"`
+		}
+		require.NoError(t, json.Unmarshal(body, &fields))
+		for _, machine := range fields {
+			require.NotEmpty(t, machine.Policy, "bmcIpAllocation must be present even when null")
+		}
+		var machines []model.APIExpectedMachine
+		require.NoError(t, json.Unmarshal(body, &machines))
+		return machines
 	}
+	listed := decodeResponse(list.Body.Bytes())
+	require.Len(t, listed, len(reported))
+	listedBySerial := make(map[string]model.APIExpectedMachine, len(listed))
+	for _, machine := range listed {
+		expected := bySerial[machine.ChassisSerialNumber]
+		require.NotNil(t, expected)
+		require.Equal(t, expected.Id.Value, machine.ID.String())
+		require.Equal(t, expected.ServerName, machine.ServerName)
+		require.Equal(t, expected.BmcIpAddress, machine.BmcIpAddress)
+		if expected.BmcIpAllocation == nil {
+			require.Nil(t, machine.BmcIpAllocation)
+		} else {
+			require.Equal(t, expected.BmcIpAllocation, machine.BmcIpAllocation.ToProto())
+		}
+		require.Len(t, machine.Interfaces, len(expected.HostNics))
+		for index, nic := range expected.HostNics {
+			require.True(t, proto.Equal(nic, machine.Interfaces[index].ToDBModel().ToProto()), "%s: GET changed interface %d", machine.ChassisSerialNumber, index)
+		}
+		listedBySerial[machine.ChassisSerialNumber] = machine
+	}
+	require.Len(t, listedBySerial, len(reported))
 
 	client := &tmocks.Client{}
 	run := &tmocks.WorkflowRun{}
@@ -826,14 +876,21 @@ func testReplaceAllExpectedMachinesInventoryRoundTrip(t *testing.T) {
 		Run(func(args mock.Arguments) {
 			var captured corev1.ExpectedMachineList
 			testDecodeExpectedComponentPatch(t, args.Get(3), site.ID.String(), &captured)
-			require.Len(t, captured.ExpectedMachines, 1)
-			require.Equal(t, serverName, captured.ExpectedMachines[0].GetServerName())
-			// The nested HostBmc carries the policy without a scalar override.
-			require.Nil(t, captured.ExpectedMachines[0].BmcIpAllocation)
-			require.Len(t, captured.ExpectedMachines[0].HostNics, len(interfaces))
-			for index, expected := range interfaces {
-				require.True(t, proto.Equal(expected, captured.ExpectedMachines[0].HostNics[index]), "replacement must forward the complete declaration")
+			require.Len(t, captured.ExpectedMachines, len(reported))
+			for _, machine := range captured.ExpectedMachines {
+				expected := bySerial[machine.ChassisSerialNumber]
+				require.NotNil(t, expected)
+				require.Equal(t, expected.ServerName, machine.ServerName)
+				require.Equal(t, expected.BmcMacAddress, machine.BmcMacAddress)
+				require.Equal(t, expected.BmcIpAddress, machine.BmcIpAddress)
+				require.Equal(t, expected.BmcIpAllocation, machine.BmcIpAllocation)
+				require.Len(t, machine.HostNics, len(expected.HostNics))
+				for index, nic := range expected.HostNics {
+					require.True(t, proto.Equal(nic, machine.HostNics[index]), "%s: ReplaceAll changed interface %d", machine.ChassisSerialNumber, index)
+				}
+				delete(bySerial, machine.ChassisSerialNumber)
 			}
+			require.Empty(t, bySerial)
 		}).Return(run, nil).Once()
 	run.On("Get", mock.Anything, mock.Anything).Return(nil).Once()
 	pool := sc.NewClientPool(nil)
@@ -844,17 +901,24 @@ func testReplaceAllExpectedMachinesInventoryRoundTrip(t *testing.T) {
 	require.Equal(t, http.StatusOK, result.Code, result.Body.String())
 	// Replacement writes Cloud rows separately from constructing the Core RPC.
 	// Check both the response and the new row, not just the outgoing declarations.
-	var replaced []model.APIExpectedMachine
-	require.NoError(t, json.Unmarshal(result.Body.Bytes(), &replaced))
-	require.Len(t, replaced, 1)
-	require.NotEqual(t, listed[0].ID, replaced[0].ID)
-	require.Equal(t, listed[0].Interfaces, replaced[0].Interfaces)
-	stored, err := cdbm.NewExpectedMachineDAO(dbSession).Get(ctx, nil, replaced[0].ID, nil, false)
-	require.NoError(t, err)
-	require.Len(t, stored.Interfaces, len(interfaces))
-	for index, expected := range interfaces {
-		require.True(t, proto.Equal(expected, stored.Interfaces[index].ToProto()), "replacement must persist the complete declaration")
+	replaced := decodeResponse(result.Body.Bytes())
+	require.Len(t, replaced, len(listed))
+	dao := cdbm.NewExpectedMachineDAO(dbSession)
+	for _, machine := range replaced {
+		before, ok := listedBySerial[machine.ChassisSerialNumber]
+		require.True(t, ok)
+		require.NotEqual(t, before.ID, machine.ID)
+		require.Equal(t, before.Interfaces, machine.Interfaces)
+		require.Equal(t, before.BmcIpAddress, machine.BmcIpAddress)
+		require.Equal(t, before.BmcIpAllocation, machine.BmcIpAllocation)
+		stored, err := dao.Get(ctx, nil, machine.ID, nil, false)
+		require.NoError(t, err)
+		require.Equal(t, before.BmcIpAddress, stored.BmcIpAddress)
+		require.Equal(t, before.BmcIpAllocation, stored.BmcIpAllocation)
+		require.Equal(t, before.Interfaces, model.NewAPIExpectedMachine(stored).Interfaces)
+		delete(listedBySerial, machine.ChassisSerialNumber)
 	}
+	require.Empty(t, listedBySerial)
 	client.AssertExpectations(t)
 	run.AssertExpectations(t)
 }

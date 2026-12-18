@@ -52,13 +52,11 @@ use tonic::{Code, Request};
 
 use crate::test_support::builder::TestApiBuilder;
 use crate::test_support::fixture_config::{FixtureDefault, ManagedHostConfigExt as _};
+use crate::test_support::tpm::TEST_TPM;
 use crate::tests::common;
 use crate::tests::common::api_fixtures::instance::{
     default_os_config, default_tenant_config, interface_network_config_with_devices,
     single_interface_network_config,
-};
-use crate::tests::common::api_fixtures::tpm_attestation::{
-    AK_NAME_SERIALIZED, AK_PUB_SERIALIZED, EK_PUB_SERIALIZED,
 };
 use crate::tests::common::api_fixtures::{TestEnvOverrides, create_test_env_with_overrides};
 use crate::tests::common::postgres::wait_for_blocked_query;
@@ -387,11 +385,7 @@ async fn submit_scout_pci_report(
     hardware_info: HardwareInfo,
 ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     let mut discovery_info = rpc::DiscoveryInfo::try_from(hardware_info)?;
-    discovery_info.attest_key_info = Some(rpc::machine_discovery::AttestKeyInfo {
-        ek_pub: EK_PUB_SERIALIZED.to_vec(),
-        ak_pub: AK_PUB_SERIALIZED.to_vec(),
-        ak_name: AK_NAME_SERIALIZED.to_vec(),
-    });
+    discovery_info.attest_key_info = Some(TEST_TPM.key_info());
 
     let (response, logs) = carbide_instrument::testing::capture_logs_async(api.discover_machine(
         Request::new(rpc::MachineDiscoveryInfo {

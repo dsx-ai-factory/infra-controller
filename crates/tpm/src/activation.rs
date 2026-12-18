@@ -39,11 +39,18 @@ impl CredentialChallenge {
     /// The TPM recovers the seed with its private EK. It uses the loaded AK's Name
     /// twice, first to verify the HMAC over the ciphertext and Name, then to derive
     /// the storage key that decrypts the credential.
-    pub(super) fn activate(
+    ///
+    /// # Errors
+    /// Returns an error if the EK is not RSA-2048, the seed cannot be recovered,
+    /// or the credential does not authenticate for the AK Name.
+    pub fn activate(
         self,
         ek: &OaepPrivateDecryptingKey,
         ak_name: &TpmName,
     ) -> Result<Credential, Error> {
+        if ek.key_size_bytes() != Rsa2048Block::size() {
+            return Err(Error::Activation);
+        }
         let seed = CredentialSeed::decrypt(ek, &self.encrypted_seed)?;
         self.verify_integrity(&seed.integrity_key()?, ak_name)?;
         self.decrypt_credential(seed.storage_key(ak_name)?)
