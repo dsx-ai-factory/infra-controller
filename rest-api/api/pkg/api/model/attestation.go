@@ -14,35 +14,21 @@ import (
 	validation "github.com/go-ozzo/ozzo-validation/v4"
 	validationis "github.com/go-ozzo/ozzo-validation/v4/is"
 	"github.com/google/uuid"
-	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/model/util"
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/pagination"
 	corev1 "github.com/NVIDIA/infra-controller/rest-api/proto/core/gen/v1"
 )
 
-// Attestation validation messages shared by several rules.
-const (
-	validationErrorPrintableASCII = "must be nonempty printable ASCII"
-	validationErrorNotEmpty       = "must not be empty"
-	validationErrorNoNUL          = "must not contain U+0000"
-)
+// validationErrorPrintableASCII is the machineId validation message.
+const validationErrorPrintableASCII = "must be nonempty printable ASCII"
 
 // Rule sets shared by the attestation request DTOs.
 var (
 	requiredUUIDRules          = []validation.Rule{validation.Required.Error(validationErrorValueRequired), validationis.UUID.Error(validationErrorInvalidUUID)}
 	requiredHardwareClassRules = []validation.Rule{validation.Required.Error(validationErrorValueRequired), validation.By(validateHardwareClass)}
-	requiredVersionRules       = []validation.Rule{validation.Required.Error(validationErrorValueRequired), validation.By(validateNoNUL)}
+	requiredVersionRules       = []validation.Rule{validation.Required.Error(validationErrorValueRequired), validation.By(util.ValidateNoNUL)}
 )
-
-// oneOf returns an In rule whose message lists the accepted values.
-func oneOf[T ~string](values ...T) validation.InRule {
-	in := make([]interface{}, len(values))
-	names := make([]string, len(values))
-	for i, v := range values {
-		in[i], names[i] = v, string(v)
-	}
-	return validation.In(in...).Error("must be one of " + strings.Join(names, ", "))
-}
 
 // errAttestationMachineID is the machineId validation failure.
 var errAttestationMachineID = errors.New(validationErrorPrintableASCII)
@@ -61,47 +47,6 @@ func validateAttestationMachineID(value interface{}) error {
 		}
 	}
 	return nil
-}
-
-// validateNoNUL rejects strings containing U+0000, which Core cannot store in
-// JSONB and the audit log cannot distinguish from a literal "\u0000".
-func validateNoNUL(value interface{}) error {
-	v, _ := validation.Indirect(value)
-	s, _ := v.(string)
-	if strings.ContainsRune(s, 0) {
-		return errors.New(validationErrorNoNUL)
-	}
-	return nil
-}
-
-// uint32PtrRange bounds a present value inclusively. ozzo's Min skips zero as
-// empty, so an explicit zero needs this rule to be rejected.
-func uint32PtrRange(lo, hi uint32) validation.RuleFunc {
-	return func(value interface{}) error {
-		v, _ := validation.Indirect(value)
-		n, ok := v.(uint32)
-		if ok && (n < lo || n > hi) {
-			return fmt.Errorf("must be between %d and %d", lo, hi)
-		}
-		return nil
-	}
-}
-
-// requiredTime converts a Core timestamp that must be present and valid.
-func requiredTime(ts *timestamppb.Timestamp) (time.Time, bool) {
-	if ts.CheckValid() != nil { // a nil timestamp is invalid
-		return time.Time{}, false
-	}
-	return ts.AsTime().UTC(), true
-}
-
-// optionalTime converts a Core timestamp that may be absent.
-func optionalTime(ts *timestamppb.Timestamp) (*time.Time, bool) {
-	if ts == nil {
-		return nil, true
-	}
-	t, ok := requiredTime(ts)
-	return &t, ok
 }
 
 // APIAttestationSiteQuery selects the Site for a site-scoped read.
@@ -257,8 +202,8 @@ func (m APIComponentIDMatch) Validate() error {
 		}
 	}
 	return validation.Errors{
-		"exact":  validation.Validate(m.Exact, validation.NilOrNotEmpty.Error(validationErrorNotEmpty), validation.By(validateNoNUL)),
-		"prefix": validation.Validate(m.Prefix, validation.NilOrNotEmpty.Error(validationErrorNotEmpty), validation.By(validateNoNUL)),
+		"exact":  validation.Validate(m.Exact, validation.NilOrNotEmpty.Error(util.ValidationErrorNotEmpty), validation.By(util.ValidateNoNUL)),
+		"prefix": validation.Validate(m.Prefix, validation.NilOrNotEmpty.Error(util.ValidationErrorNotEmpty), validation.By(util.ValidateNoNUL)),
 	}.Filter()
 }
 
@@ -302,7 +247,7 @@ type APIAttesterSelection struct {
 // when the mode needs them.
 func (s APIAttesterSelection) Validate() error {
 	return validation.Errors{
-		"mode":         validation.Validate(s.Mode, validation.Required.Error(validationErrorValueRequired), oneOf(attesterSelectionModes...)),
+		"mode":         validation.Validate(s.Mode, validation.Required.Error(validationErrorValueRequired), util.OneOfStrings(attesterSelectionModes...)),
 		"componentIds": validation.Validate(s.ComponentIDs, validation.By(s.validateComponentIDCount)),
 	}.Filter()
 }
@@ -546,7 +491,7 @@ func (m *APIAttestationProfile) FromProto(p *corev1.AttestationProfile) error {
 	if p.GetVersion() == "" {
 		return errors.New("attestation profile has no version")
 	}
-	updatedAt, ok := requiredTime(p.GetUpdatedAt())
+	updatedAt, ok := util.RequiredTimestamp(p.GetUpdatedAt())
 	if !ok {
 		return errors.New("attestation profile has no valid update time")
 	}
@@ -722,9 +667,9 @@ type APIAttestationJobListRequest struct {
 func (r *APIAttestationJobListRequest) Validate() error {
 	return validation.Errors{
 		"siteId":   validation.Validate(r.SiteID, requiredUUIDRules...),
-		"status":   validation.Validate(r.Status, validation.NilOrNotEmpty.Error(validationErrorNotEmpty), oneOf(attestationStatuses...)),
-		"pageSize": validation.Validate(r.PageSize, validation.By(uint32PtrRange(1, pagination.MaxPageSize))),
-		"orderBy":  validation.Validate(r.OrderBy, validation.NilOrNotEmpty.Error(validationErrorNotEmpty), validation.In(AttestationJobOrderByJobIDAsc).Error(fmt.Sprintf("must be %s", AttestationJobOrderByJobIDAsc))),
+		"status":   validation.Validate(r.Status, validation.NilOrNotEmpty.Error(util.ValidationErrorNotEmpty), util.OneOfStrings(attestationStatuses...)),
+		"pageSize": validation.Validate(r.PageSize, validation.By(util.Uint32PtrRange(1, pagination.MaxPageSize))),
+		"orderBy":  validation.Validate(r.OrderBy, validation.NilOrNotEmpty.Error(util.ValidationErrorNotEmpty), validation.In(AttestationJobOrderByJobIDAsc).Error(fmt.Sprintf("must be %s", AttestationJobOrderByJobIDAsc))),
 	}.Filter()
 }
 
@@ -909,7 +854,7 @@ func (m *APIAttestationJob) FromProto(jobID string, p *corev1.SpdmGetAttestation
 		if pd.GetMachineId().GetId() == "" || pd.GetDeviceId() == "" {
 			return errors.New("attestation device has no machine or device ID")
 		}
-		startedAt, ok := requiredTime(pd.GetStartedAt())
+		startedAt, ok := util.RequiredTimestamp(pd.GetStartedAt())
 		if !ok {
 			return errors.New("attestation device has no valid start time")
 		}
@@ -919,11 +864,11 @@ func (m *APIAttestationJob) FromProto(jobID string, p *corev1.SpdmGetAttestation
 			StartedAt: startedAt,
 		}
 		device.Phase.FromCoreState(pd.GetState())
-		device.CompletedAt, ok = optionalTime(pd.GetCompletedAt())
+		device.CompletedAt, ok = util.OptionalTimestamp(pd.GetCompletedAt())
 		if !ok {
 			return errors.New("attestation device has an invalid completion time")
 		}
-		device.CancellationRequestedAt, ok = optionalTime(pd.GetCancelledAt())
+		device.CancellationRequestedAt, ok = util.OptionalTimestamp(pd.GetCancelledAt())
 		if !ok {
 			return errors.New("attestation device has an invalid cancellation time")
 		}
@@ -963,7 +908,7 @@ type APIAttestationJobActionRequest struct {
 func (r *APIAttestationJobActionRequest) Validate() error {
 	return validation.Errors{
 		"siteId": validation.Validate(r.SiteID, requiredUUIDRules...),
-		"action": validation.Validate(r.Action, validation.Required.Error(validationErrorValueRequired), oneOf(attestationCancellationTargets...)),
+		"action": validation.Validate(r.Action, validation.Required.Error(validationErrorValueRequired), util.OneOfStrings(attestationCancellationTargets...)),
 		"jobId":  validation.Validate(r.JobID, requiredUUIDRules...),
 	}.Filter()
 }
@@ -1010,10 +955,10 @@ type APIAttestationFleetRequest struct {
 func (r *APIAttestationFleetRequest) Validate() error {
 	return validation.Errors{
 		"siteId":      validation.Validate(r.SiteID, requiredUUIDRules...),
-		"status":      validation.Validate(r.Status, validation.NilOrNotEmpty.Error(validationErrorNotEmpty), oneOf(attestationStatuses...)),
-		"machineType": validation.Validate(r.MachineType, validation.NilOrNotEmpty.Error(validationErrorNotEmpty), oneOf(attestationMachineTypes...)),
-		"pageSize":    validation.Validate(r.PageSize, validation.By(uint32PtrRange(1, pagination.MaxPageSize))),
-		"orderBy":     validation.Validate(r.OrderBy, validation.NilOrNotEmpty.Error(validationErrorNotEmpty), validation.In(AttestationStatusOrderByMachineIDAsc).Error(fmt.Sprintf("must be %s", AttestationStatusOrderByMachineIDAsc))),
+		"status":      validation.Validate(r.Status, validation.NilOrNotEmpty.Error(util.ValidationErrorNotEmpty), util.OneOfStrings(attestationStatuses...)),
+		"machineType": validation.Validate(r.MachineType, validation.NilOrNotEmpty.Error(util.ValidationErrorNotEmpty), util.OneOfStrings(attestationMachineTypes...)),
+		"pageSize":    validation.Validate(r.PageSize, validation.By(util.Uint32PtrRange(1, pagination.MaxPageSize))),
+		"orderBy":     validation.Validate(r.OrderBy, validation.NilOrNotEmpty.Error(util.ValidationErrorNotEmpty), validation.In(AttestationStatusOrderByMachineIDAsc).Error(fmt.Sprintf("must be %s", AttestationStatusOrderByMachineIDAsc))),
 	}.Filter()
 }
 
@@ -1104,7 +1049,7 @@ func (r *APIMachineAttestationTriggerRequest) Validate() error {
 		"machineId": validation.Validate(r.MachineID, validation.By(validateAttestationMachineID)),
 		"redfishTimeoutSecs": validation.Validate(r.RedfishTimeoutSecs,
 			validation.NotNil.Error(validationErrorValueRequired),
-			validation.By(uint32PtrRange(1, MachineAttestationTriggerMaxRedfishTimeoutSecs)),
+			validation.By(util.Uint32PtrRange(1, MachineAttestationTriggerMaxRedfishTimeoutSecs)),
 		),
 	}.Filter()
 }
@@ -1206,7 +1151,7 @@ func (m *APIMachineAttestationTrigger) FromProto(machineID string, p *corev1.Spd
 	if !slices.IsSorted(out.AttesterIDs) || slices.Contains(out.AttesterIDs, "") {
 		return errors.New("trigger receipt attesters are not sorted nonempty IDs")
 	}
-	startedAt, ok := requiredTime(p.GetStartedAt())
+	startedAt, ok := util.RequiredTimestamp(p.GetStartedAt())
 	if !ok {
 		return errors.New("trigger receipt has no valid start time")
 	}
@@ -1273,7 +1218,7 @@ func (r *APIMachineAttestationStatusRequest) Validate() error {
 	return validation.Errors{
 		"machineId": validation.Validate(r.MachineID, validation.By(validateAttestationMachineID)),
 		"redfishTimeoutSecs": validation.Validate(r.RedfishTimeoutSecs,
-			validation.By(uint32PtrRange(1, MachineAttestationStatusMaxRedfishTimeoutSecs)),
+			validation.By(util.Uint32PtrRange(1, MachineAttestationStatusMaxRedfishTimeoutSecs)),
 		),
 	}.Filter()
 }
