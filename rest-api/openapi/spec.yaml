@@ -27032,16 +27032,8 @@ components:
             `L3` (default) creates a per-interface FNN linknet. `L2` provisions one
             stretchable Tenant segment (VLAN and L2VNI) at prefix create so multiple
             VFs can share that L2 domain. Immutable after create. `L2` is valid only
-            on FNN VPCs.
-        l2NetworkSegmentId:
-          type:
-            - string
-            - 'null'
-          format: uuid
-          readOnly: true
-          description: |-
-            Stretchable network segment owned by an `attachment=L2` prefix. Null for
-            `L3` prefixes.
+            on FNN VPCs. The Core-owned stretchable segment ID is stored internally
+            and is not returned on this resource.
         status:
           $ref: '#/components/schemas/VpcPrefixStatus'
           readOnly: true
@@ -27136,12 +27128,14 @@ components:
           maximum: 126
           description: Prefix length for automatic allocation. IPv4 accepts 8 through 31. IPv6 accepts 8 through 63 when the FNN VPC has `slaacEnabled=true`, or 8 through 126 otherwise. The selected IP Block must contain a prefix of the requested length. Mutually exclusive with `prefix`.
         attachment:
-          $ref: '#/components/schemas/VpcPrefixAttachment'
+          oneOf:
+            - $ref: '#/components/schemas/VpcPrefixAttachment'
+            - type: 'null'
           description: |-
-            Optional. Omit or set `L3` for per-interface FNN linknets. Set `L2` on an
-            FNN VPC to create one stretchable VLAN/L2VNI segment at prefix create for
-            shared VF L2. Immutable after create. `/31` and `/32` (IPv6 `/127`/`/128`)
-            are rejected for `L2`.
+            Optional. Omit, null, or set `L3` for per-interface FNN linknets. Set `L2`
+            on an FNN VPC to create one stretchable VLAN/L2VNI segment at prefix create
+            for shared VF L2. Immutable after create. IPv4 `/31` and longer, and IPv6
+            `/127` and longer, are rejected for `L2`.
       oneOf:
         - title: VpcPrefixAutomaticCreateRequest
           required:
@@ -27169,7 +27163,9 @@ components:
               minimum: 8
               maximum: 126
             attachment:
-              $ref: '#/components/schemas/VpcPrefixAttachment'
+              oneOf:
+                - $ref: '#/components/schemas/VpcPrefixAttachment'
+                - type: 'null'
           not:
             required:
               - prefix
@@ -27202,7 +27198,9 @@ components:
               minLength: 1
               description: Exact network-aligned IPv4 or IPv6 CIDR to reserve. Accepted IPv6 text is canonicalized before persistence and response. IPv4 accepts `/8` through `/31`. IPv6 accepts `/8` through `/63` when the FNN VPC has `slaacEnabled=true`, or `/8` through `/126` otherwise.
             attachment:
-              $ref: '#/components/schemas/VpcPrefixAttachment'
+              oneOf:
+                - $ref: '#/components/schemas/VpcPrefixAttachment'
+                - type: 'null'
           not:
             required:
               - prefixLength

@@ -66,8 +66,13 @@ impl TryFrom<rpc::forge::VpcPrefixCreationRequest> for NewVpcPrefix {
         let attachment = match rpc::forge::VpcPrefixAttachment::try_from(attachment) {
             Ok(rpc::forge::VpcPrefixAttachment::L2) => VpcPrefixAttachment::L2,
             Ok(rpc::forge::VpcPrefixAttachment::L3)
-            | Ok(rpc::forge::VpcPrefixAttachment::Unspecified)
-            | Err(_) => VpcPrefixAttachment::L3,
+            | Ok(rpc::forge::VpcPrefixAttachment::Unspecified) => VpcPrefixAttachment::L3,
+            Err(_) => {
+                return Err(RpcDataConversionError::InvalidValue(
+                    "attachment".to_string(),
+                    attachment.to_string(),
+                ));
+            }
         };
 
         Ok(Self {
@@ -321,6 +326,26 @@ mod tests {
 
         assert_eq!(new_vpc_prefix.site_prefix_id, Some(site_prefix_id));
         assert_eq!(new_vpc_prefix.attachment, VpcPrefixAttachment::L3);
+    }
+
+    #[test]
+    fn vpc_prefix_creation_rejects_unknown_attachment() {
+        let request = rpc::forge::VpcPrefixCreationRequest {
+            id: None,
+            prefix: "10.0.0.0/24".to_owned(),
+            vpc_id: Some(VpcId::new()),
+            config: None,
+            metadata: None,
+            site_prefix_id: None,
+            attachment: 99,
+        };
+
+        let err = NewVpcPrefix::try_from(request).unwrap_err();
+        assert!(matches!(
+            err,
+            RpcDataConversionError::InvalidValue(field, value)
+                if field == "attachment" && value == "99"
+        ));
     }
 
     #[test]

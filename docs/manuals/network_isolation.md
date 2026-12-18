@@ -8,7 +8,7 @@ configuration guides linked below.
 
 | Fabric | Operator-facing primitive | Isolation enforced by |
 |:-------|:--------------------------|:----------------------|
-| Ethernet | VPC + VpcPrefix (+ optional Network Security Group) | FNN routed overlay, ETV Layer 2 overlay, or operator-managed Flat fabric |
+| Ethernet | VPC + VpcPrefix (+ optional Network Security Group) | FNN routed overlay (`attachment=L3` type-5 EVPN by default; optional `attachment=L2` shared VLAN/L2VNI), ETV Layer 2 overlay, or operator-managed Flat fabric |
 | InfiniBand | InfiniBand partition | UFM P_Key partition membership; `IbFabricMonitor` reconciler |
 | NVLink | NVLink logical partition | NMX-C partition lifecycle; `NvlPartitionMonitor` reconciler |
 

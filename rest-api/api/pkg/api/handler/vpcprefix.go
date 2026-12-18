@@ -224,7 +224,7 @@ func (csh CreateVpcPrefixHandler) Handle(c echo.Context) error {
 			return cutil.NewAPIError(http.StatusInternalServerError, "Could not determine VPC Prefix length limit", nil)
 		}
 
-		verr = apiRequest.ValidatePrefixLength(maxPrefixLength)
+		verr = apiRequest.ValidatePrefixLength(maxPrefixLength, family == vpcprefix.IPFamilyIPv4)
 		if verr != nil {
 			logger.Warn().Err(verr).Msg("error validating VPC prefix length for IP Block and VPC")
 			return cutil.NewAPIError(http.StatusBadRequest, "Error validating VPC prefix creation request data", verr)

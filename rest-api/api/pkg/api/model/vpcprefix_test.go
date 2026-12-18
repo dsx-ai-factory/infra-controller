@@ -159,6 +159,66 @@ func TestAPIVpcPrefixCreateRequest_Validate(t *testing.T) {
 			obj:       APIVpcPrefixCreateRequest{Name: "ab", VpcID: vpcID, IPBlockID: &ipBlockID, PrefixLength: &prefixAtMaximum},
 			expectErr: false,
 		},
+		{
+			desc: "omitted attachment resolves to L3",
+			obj:  APIVpcPrefixCreateRequest{Name: "ab", VpcID: vpcID, IPBlockID: &ipBlockID, PrefixLength: &validPrefixLength},
+		},
+		{
+			desc: "explicit L3 attachment is accepted",
+			obj: APIVpcPrefixCreateRequest{
+				Name:         "ab",
+				VpcID:        vpcID,
+				IPBlockID:    &ipBlockID,
+				PrefixLength: &validPrefixLength,
+				Attachment:   cutil.GetPtr(VpcPrefixAttachmentL3),
+			},
+		},
+		{
+			desc: "L2 with IPv4 /24 is accepted",
+			obj: APIVpcPrefixCreateRequest{
+				Name:       "ab",
+				VpcID:      vpcID,
+				IPBlockID:  &ipBlockID,
+				Prefix:     cutil.GetPtr("10.20.0.0/24"),
+				Attachment: cutil.GetPtr(VpcPrefixAttachmentL2),
+			},
+			expectedCanonicalPrefix: "10.20.0.0/24",
+		},
+		{
+			desc: "L2 with IPv6 /64 is accepted",
+			obj: APIVpcPrefixCreateRequest{
+				Name:       "ab",
+				VpcID:      vpcID,
+				IPBlockID:  &ipBlockID,
+				Prefix:     cutil.GetPtr("2001:db8::/64"),
+				Attachment: cutil.GetPtr(VpcPrefixAttachmentL2),
+			},
+			expectedCanonicalPrefix: "2001:db8::/64",
+		},
+		{
+			desc: "unknown attachment is rejected",
+			obj: APIVpcPrefixCreateRequest{
+				Name:         "ab",
+				VpcID:        vpcID,
+				IPBlockID:    &ipBlockID,
+				PrefixLength: &validPrefixLength,
+				Attachment:   cutil.GetPtr("L4"),
+			},
+			expectErr:     true,
+			expectedError: validationErrorVpcPrefixAttachment,
+		},
+		{
+			desc: "L2 with IPv4 /31 is rejected",
+			obj: APIVpcPrefixCreateRequest{
+				Name:       "ab",
+				VpcID:      vpcID,
+				IPBlockID:  &ipBlockID,
+				Prefix:     cutil.GetPtr("10.20.0.0/31"),
+				Attachment: cutil.GetPtr(VpcPrefixAttachmentL2),
+			},
+			expectErr:     true,
+			expectedError: validationErrorVpcPrefixL2PrefixLen,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.desc, func(t *testing.T) {
@@ -173,6 +233,9 @@ func TestAPIVpcPrefixCreateRequest_Validate(t *testing.T) {
 			if tc.expectedCanonicalPrefix != "" {
 				require.NotNil(t, tc.obj.Prefix)
 				assert.Equal(t, tc.expectedCanonicalPrefix, *tc.obj.Prefix)
+			}
+			if !tc.expectErr && tc.obj.Attachment == nil {
+				assert.Equal(t, VpcPrefixAttachmentL3, tc.obj.ResolvedAttachment())
 			}
 		})
 	}
@@ -213,7 +276,9 @@ func TestAPIVpcPrefixCreateRequest_ValidatePrefixLength(t *testing.T) {
 		name          string
 		prefixLength  *int
 		prefix        *string
+		attachment    *string
 		maximumLength int
+		isIPv4        bool
 		expectErr     bool
 		errorField    string
 	}{
@@ -221,11 +286,13 @@ func TestAPIVpcPrefixCreateRequest_ValidatePrefixLength(t *testing.T) {
 			name:          "stateful IPv6 accepts /126",
 			prefixLength:  cutil.GetPtr(vpcprefix.PrefixLengthMaximum),
 			maximumLength: vpcprefix.IPv6StatefulPrefixLengthMaximum,
+			isIPv4:        false,
 		},
 		{
 			name:          "SLAAC IPv6 rejects /64",
 			prefixLength:  cutil.GetPtr(vpcprefix.IPv6SLAACPrefixLengthMaximum + 1),
 			maximumLength: vpcprefix.IPv6SLAACPrefixLengthMaximum,
+			isIPv4:        false,
 			expectErr:     true,
 			errorField:    "prefixLength",
 		},
@@ -233,20 +300,42 @@ func TestAPIVpcPrefixCreateRequest_ValidatePrefixLength(t *testing.T) {
 			name:          "SLAAC IPv6 accepts explicit /63",
 			prefix:        cutil.GetPtr("2001:db8::/63"),
 			maximumLength: vpcprefix.IPv6SLAACPrefixLengthMaximum,
+			isIPv4:        false,
 		},
 		{
 			name:          "SLAAC IPv6 rejects explicit /64",
 			prefix:        cutil.GetPtr("2001:db8::/64"),
 			maximumLength: vpcprefix.IPv6SLAACPrefixLengthMaximum,
+			isIPv4:        false,
 			expectErr:     true,
 			errorField:    "prefix",
+		},
+		{
+			name:          "L2 IPv4 rejects prefixLength 31",
+			prefixLength:  cutil.GetPtr(31),
+			attachment:    cutil.GetPtr(VpcPrefixAttachmentL2),
+			maximumLength: 31,
+			isIPv4:        true,
+			expectErr:     true,
+			errorField:    "prefixLength",
+		},
+		{
+			name:          "L2 IPv6 accepts prefixLength 64",
+			prefixLength:  cutil.GetPtr(64),
+			attachment:    cutil.GetPtr(VpcPrefixAttachmentL2),
+			maximumLength: vpcprefix.IPv6StatefulPrefixLengthMaximum,
+			isIPv4:        false,
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			req := APIVpcPrefixCreateRequest{Prefix: tc.prefix, PrefixLength: tc.prefixLength}
-			err := req.ValidatePrefixLength(tc.maximumLength)
+			req := APIVpcPrefixCreateRequest{
+				Prefix:       tc.prefix,
+				PrefixLength: tc.prefixLength,
+				Attachment:   tc.attachment,
+			}
+			err := req.ValidatePrefixLength(tc.maximumLength, tc.isIPv4)
 			assert.Equal(t, tc.expectErr, err != nil)
 			if !tc.expectErr {
 				return
@@ -337,6 +426,7 @@ func TestAPIVpcPrefixNew(t *testing.T) {
 		Created:                  cdb.GetCurTime(),
 		Updated:                  cdb.GetCurTime(),
 	}
+	segID := uuid.New()
 	dbObj1 := &cdbm.VpcPrefix{
 		ID:           uuid.New(),
 		Name:         "test",
@@ -349,6 +439,19 @@ func TestAPIVpcPrefixNew(t *testing.T) {
 		Created:      cdb.GetCurTime(),
 		Updated:      cdb.GetCurTime(),
 	}
+	dbObjL2 := &cdbm.VpcPrefix{
+		ID:                 uuid.New(),
+		Name:               "l2-prefix",
+		SiteID:             uuid.New(),
+		VpcID:              uuid.New(),
+		IPBlockID:          &ipBlock.ID,
+		Prefix:             "10.10.0.0",
+		PrefixLength:       24,
+		Attachment:         VpcPrefixAttachmentL2,
+		L2NetworkSegmentID: &segID,
+		Created:            cdb.GetCurTime(),
+		Updated:            cdb.GetCurTime(),
+	}
 	dbsds := []cdbm.StatusDetail{
 		{
 			ID:       uuid.New(),
@@ -359,16 +462,24 @@ func TestAPIVpcPrefixNew(t *testing.T) {
 		},
 	}
 	tests := []struct {
-		desc   string
-		dbObj  *cdbm.VpcPrefix
-		prefix *string
-		sdObj  []cdbm.StatusDetail
+		desc               string
+		dbObj              *cdbm.VpcPrefix
+		prefix             *string
+		sdObj              []cdbm.StatusDetail
+		expectedAttachment string
 	}{
 		{
-			desc:   "test creating API VpcPrefix only IPv4",
-			dbObj:  dbObj1,
-			prefix: cutil.GetPtr("192.168.0.0"),
-			sdObj:  dbsds,
+			desc:               "test creating API VpcPrefix only IPv4",
+			dbObj:              dbObj1,
+			prefix:             cutil.GetPtr("192.168.0.0"),
+			sdObj:              dbsds,
+			expectedAttachment: VpcPrefixAttachmentL3,
+		},
+		{
+			desc:               "L2 DB row exposes attachment but not internal segment ID",
+			dbObj:              dbObjL2,
+			prefix:             cutil.GetPtr("10.10.0.0"),
+			expectedAttachment: VpcPrefixAttachmentL2,
 		},
 	}
 
@@ -381,6 +492,7 @@ func TestAPIVpcPrefixNew(t *testing.T) {
 			assert.Equal(t, tc.dbObj.Prefix, *got.Prefix)
 			assert.Equal(t, tc.dbObj.PrefixLength, got.PrefixLength)
 			assert.Equal(t, APILabels(tc.dbObj.Labels), got.Labels)
+			assert.Equal(t, tc.expectedAttachment, got.Attachment)
 			assert.Nil(t, got.UsageStats)
 		})
 	}

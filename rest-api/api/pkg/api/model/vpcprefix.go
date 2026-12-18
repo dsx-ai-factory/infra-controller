@@ -27,7 +27,7 @@ const (
 
 	validationErrorIPBlockIDRequired    = "IPBlockID is required in request"
 	validationErrorVpcPrefixAttachment  = "attachment must be L2 or L3"
-	validationErrorVpcPrefixL2PrefixLen = "attachment=L2 rejects prefixLength 31 (and IPv6 /127 equivalents)"
+	validationErrorVpcPrefixL2PrefixLen = "attachment=L2 rejects IPv4 prefix lengths of 31 or greater and IPv6 prefix lengths of 127 or greater"
 )
 
 // APIVpcPrefixCreateRequest is the data structure to capture user request to create a new VpcPrefix
@@ -68,7 +68,8 @@ func (vpcr *APIVpcPrefixCreateRequest) GetPrefixLength() (int, error) {
 // ValidatePrefixLength checks the effective prefix length against the maximum
 // resolved from the IP Block family and VPC address mode. Callers run Validate
 // first because those values are not part of the request body.
-func (vpcr *APIVpcPrefixCreateRequest) ValidatePrefixLength(maxPrefixLength int) error {
+// isIPv4 is the resolved IP Block address family (true for IPv4, false for IPv6).
+func (vpcr *APIVpcPrefixCreateRequest) ValidatePrefixLength(maxPrefixLength int, isIPv4 bool) error {
 	prefixLength, err := vpcr.GetPrefixLength()
 	if err != nil {
 		return validation.Errors{
@@ -84,6 +85,18 @@ func (vpcr *APIVpcPrefixCreateRequest) ValidatePrefixLength(maxPrefixLength int)
 		}
 		return validation.Errors{
 			field: errors.New(message),
+		}
+	}
+
+	if vpcr.ResolvedAttachment() == VpcPrefixAttachmentL2 {
+		if (isIPv4 && prefixLength >= 31) || (!isIPv4 && prefixLength >= 127) {
+			field := "prefixLength"
+			if vpcr.Prefix != nil {
+				field = "prefix"
+			}
+			return validation.Errors{
+				field: errors.New(validationErrorVpcPrefixL2PrefixLen),
+			}
 		}
 	}
 
@@ -176,19 +189,52 @@ func (vpcr *APIVpcPrefixCreateRequest) Validate() error {
 	}
 
 	if attachment == VpcPrefixAttachmentL2 {
-		prefixLength, perr := vpcr.GetPrefixLength()
-		if perr != nil {
-			return validation.Errors{
-				validationCommonErrorField: perr,
-			}
-		}
-		if prefixLength >= 31 {
-			return validation.Errors{
-				"prefixLength": errors.New(validationErrorVpcPrefixL2PrefixLen),
-			}
+		if err := vpcr.validateL2PrefixLength(); err != nil {
+			return err
 		}
 	}
 
+	return nil
+}
+
+// validateL2PrefixLength rejects link-sized L2 allocations. When only
+// prefixLength is supplied, family is unknown until the IP Block is resolved,
+// so only lengths that are invalid for every family (>= 127) are rejected
+// here; IPv4 /31 is rejected when an explicit IPv4 prefix is present or later
+// in ValidatePrefixLength once the block family is known.
+func (vpcr *APIVpcPrefixCreateRequest) validateL2PrefixLength() error {
+	if vpcr.Prefix != nil {
+		prefix, err := netip.ParsePrefix(*vpcr.Prefix)
+		if err != nil {
+			return validation.Errors{
+				"prefix": fmt.Errorf("prefix %q must be a valid CIDR", *vpcr.Prefix),
+			}
+		}
+		bits := prefix.Bits()
+		if prefix.Addr().Is4() && bits >= 31 {
+			return validation.Errors{
+				"prefix": errors.New(validationErrorVpcPrefixL2PrefixLen),
+			}
+		}
+		if prefix.Addr().Is6() && bits >= 127 {
+			return validation.Errors{
+				"prefix": errors.New(validationErrorVpcPrefixL2PrefixLen),
+			}
+		}
+		return nil
+	}
+
+	prefixLength, err := vpcr.GetPrefixLength()
+	if err != nil {
+		return validation.Errors{
+			validationCommonErrorField: err,
+		}
+	}
+	if prefixLength >= 127 {
+		return validation.Errors{
+			"prefixLength": errors.New(validationErrorVpcPrefixL2PrefixLen),
+		}
+	}
 	return nil
 }
 
@@ -313,8 +359,6 @@ type APIVpcPrefix struct {
 	PrefixLength int `json:"prefixLength"`
 	// Attachment is L3 or L2 (always present).
 	Attachment string `json:"attachment"`
-	// L2NetworkSegmentID is the stretchable segment for attachment=L2.
-	L2NetworkSegmentID *string `json:"l2NetworkSegmentId"`
 	// Status is the status of the VpcPrefix
 	Status string `json:"status"`
 	// StatusHistory is the history of statuses for the VpcPrefix
@@ -346,10 +390,6 @@ func NewAPIVpcPrefix(dbvp *cdbm.VpcPrefix, dbsds []cdbm.StatusDetail, dbpu *ipam
 		Status:       dbvp.Status,
 		Created:      dbvp.Created,
 		Updated:      dbvp.Updated,
-	}
-	if dbvp.L2NetworkSegmentID != nil {
-		id := dbvp.L2NetworkSegmentID.String()
-		apiVpcPrefix.L2NetworkSegmentID = &id
 	}
 
 	if dbpu != nil {
