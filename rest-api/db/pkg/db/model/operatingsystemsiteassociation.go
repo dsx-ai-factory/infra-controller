@@ -109,6 +109,10 @@ type OperatingSystemSiteAssociationUpdateInput struct {
 	Status                           *string
 	ControllerState                  *string
 	IsMissingOnSite                  *bool
+	// ExpectedStatus and ExpectedIsMissingOnSite constrain writes when non-nil.
+	// No-field calls ignore these preconditions.
+	ExpectedStatus          *string
+	ExpectedIsMissingOnSite *bool
 }
 
 // OperatingSystemSiteAssociationClearInput identifies nullable fields to clear.
@@ -160,7 +164,8 @@ type OperatingSystemSiteAssociationDAO interface {
 	GetAll(ctx context.Context, tx *db.Tx, filter OperatingSystemSiteAssociationFilterInput, page paginator.PageInput, includeRelations []string) ([]OperatingSystemSiteAssociation, int, error)
 	//
 	GenerateAndUpdateVersion(ctx context.Context, tx *db.Tx, ID uuid.UUID) (*OperatingSystemSiteAssociation, error)
-	//
+	// Update applies supplied fields and optional preconditions. No match returns
+	// db.ErrDoesNotExist. Without fields it returns the row without checking preconditions.
 	Update(ctx context.Context, tx *db.Tx, input OperatingSystemSiteAssociationUpdateInput) (*OperatingSystemSiteAssociation, error)
 	//
 	Clear(ctx context.Context, tx *db.Tx, input OperatingSystemSiteAssociationClearInput) (*OperatingSystemSiteAssociation, error)
@@ -372,7 +377,9 @@ func (ossasd OperatingSystemSiteAssociationSQLDAO) GenerateAndUpdateVersion(ctx 
 	return uossa, nil
 }
 
-// Update updates specified fields of an existing OperatingSystemSiteAssociation
+// Update updates supplied fields, returning db.ErrDoesNotExist when the row is
+// absent, soft-deleted, or does not match the supplied preconditions.
+// Without fields it returns the stored row without checking preconditions.
 func (ossasd OperatingSystemSiteAssociationSQLDAO) Update(
 	ctx context.Context, tx *db.Tx, input OperatingSystemSiteAssociationUpdateInput,
 ) (_ *OperatingSystemSiteAssociation, retErr error) {
@@ -420,9 +427,23 @@ func (ossasd OperatingSystemSiteAssociationSQLDAO) Update(
 	if len(updatedFields) > 0 {
 		updatedFields = append(updatedFields, "updated")
 
-		_, err := db.GetIDB(tx, ossasd.dbSession).NewUpdate().Model(ossa).Column(updatedFields...).Where("ossa.id = ?", input.OperatingSystemSiteAssociationID).Exec(ctx)
+		query := db.GetIDB(tx, ossasd.dbSession).NewUpdate().Model(ossa).Column(updatedFields...).Where("ossa.id = ?", input.OperatingSystemSiteAssociationID)
+		if input.ExpectedStatus != nil {
+			query = query.Where("ossa.status = ?", *input.ExpectedStatus)
+		}
+		if input.ExpectedIsMissingOnSite != nil {
+			query = query.Where("ossa.is_missing_on_site = ?", *input.ExpectedIsMissingOnSite)
+		}
+		result, err := query.Exec(ctx)
 		if err != nil {
 			return nil, err
+		}
+		count, err := result.RowsAffected()
+		if err != nil {
+			return nil, err
+		}
+		if count == 0 {
+			return nil, db.ErrDoesNotExist
 		}
 	}
 

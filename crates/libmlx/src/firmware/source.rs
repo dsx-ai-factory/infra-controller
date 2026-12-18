@@ -793,61 +793,117 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolve_ssh_fetches_firmware_from_russh_server()
+    async fn resolve_ssh_verifies_host_key_before_fetching_firmware()
     -> Result<(), Box<dyn std::error::Error>> {
-        let temp_dir = tempdir()?;
-        let work_dir = temp_dir.path().join("work");
-        tokio::fs::create_dir(&work_dir).await?;
+        enum KnownHostEntry {
+            Matching,
+            Mismatched,
+            Absent,
+        }
 
-        let mut rng = SysRng;
-        let client_key = russh::keys::PrivateKey::random(
-            &mut UnwrapErr(&mut rng),
-            russh::keys::Algorithm::Ed25519,
-        )?;
-        let client_key_path = temp_dir.path().join("id_ed25519");
-        client_key.write_openssh_file(&client_key_path, LineEnding::LF)?;
+        for (scenario, known_host_entry) in [
+            ("matching trusted host key", KnownHostEntry::Matching),
+            ("wrong trusted host key", KnownHostEntry::Mismatched),
+            ("unknown host", KnownHostEntry::Absent),
+        ] {
+            let temp_dir = tempdir()?;
+            let work_dir = temp_dir.path().join("work");
+            tokio::fs::create_dir(&work_dir).await?;
 
-        let remote_path = "/firmware/mlx-fw.bin".to_string();
-        let firmware = b"firmware bytes\0with binary data\n".to_vec();
-        let firmware_encoded = base64::engine::general_purpose::STANDARD.encode(&firmware);
-        let server = TestSshServer::spawn(
-            "firmware-user".to_string(),
-            client_key.public_key().clone(),
-            HashMap::from([(
-                format!("cat {} | base64", shell_escape(&remote_path)),
-                firmware_encoded,
-            )]),
-        )
-        .await?;
+            let mut rng = SysRng;
+            let client_key = russh::keys::PrivateKey::random(
+                &mut UnwrapErr(&mut rng),
+                russh::keys::Algorithm::Ed25519,
+            )?;
+            let client_key_path = temp_dir.path().join("id_ed25519");
+            client_key.write_openssh_file(&client_key_path, LineEnding::LF)?;
 
-        let known_hosts_path = temp_dir.path().join(".ssh").join("known_hosts");
-        learn_known_hosts_path(
-            "127.0.0.1",
-            server.port,
-            &server.host_public_key,
-            &known_hosts_path,
-        )?;
+            let remote_path = "/firmware/mlx-fw.bin".to_string();
+            let firmware = b"firmware bytes\0with binary data\n".to_vec();
+            let firmware_encoded = base64::engine::general_purpose::STANDARD.encode(&firmware);
+            let server = TestSshServer::spawn(
+                "firmware-user".to_string(),
+                client_key.public_key().clone(),
+                HashMap::from([(
+                    format!("cat {} | base64", shell_escape(&remote_path)),
+                    firmware_encoded,
+                )]),
+            )
+            .await?;
 
-        let ssh_source = SshSource {
-            host: "127.0.0.1".into(),
-            port: server.port,
-            username: "firmware-user".into(),
-            remote_path,
-            credentials: Some(Credentials::ssh_key(
-                client_key_path.to_string_lossy().into_owned(),
-            )),
-        };
+            let known_hosts_path = temp_dir.path().join(".ssh").join("known_hosts");
+            // A different key of the same algorithm selects the KeyChanged path.
+            assert_ne!(client_key.public_key(), &server.host_public_key);
+            match known_host_entry {
+                KnownHostEntry::Matching => learn_known_hosts_path(
+                    "127.0.0.1",
+                    server.port,
+                    &server.host_public_key,
+                    &known_hosts_path,
+                )?,
+                KnownHostEntry::Mismatched => learn_known_hosts_path(
+                    "127.0.0.1",
+                    server.port,
+                    client_key.public_key(),
+                    &known_hosts_path,
+                )?,
+                KnownHostEntry::Absent => {}
+            }
 
-        let resolved_path = resolve_ssh(
-            &ssh_source,
-            &work_dir,
-            Some(known_hosts_path.as_path()),
-            SOURCE_TRANSFER_TIMEOUT,
-        )
-        .await?;
+            let ssh_source = SshSource {
+                host: "127.0.0.1".into(),
+                port: server.port,
+                username: "firmware-user".into(),
+                remote_path,
+                credentials: Some(Credentials::ssh_key(
+                    client_key_path.to_string_lossy().into_owned(),
+                )),
+            };
 
-        assert_eq!(resolved_path, work_dir.join("mlx-fw.bin"));
-        assert_eq!(tokio::fs::read(resolved_path).await?, firmware);
+            let result = resolve_ssh(
+                &ssh_source,
+                &work_dir,
+                Some(known_hosts_path.as_path()),
+                Duration::from_secs(10),
+            )
+            .await;
+
+            match known_host_entry {
+                KnownHostEntry::Matching => {
+                    let resolved_path = result?;
+                    assert_eq!(resolved_path, work_dir.join("mlx-fw.bin"), "{scenario}");
+                    assert_eq!(
+                        tokio::fs::read(resolved_path).await?,
+                        firmware,
+                        "{scenario}"
+                    );
+                }
+                KnownHostEntry::Mismatched => {
+                    assert!(
+                        matches!(
+                            result,
+                            Err(FirmwareError::SshError(carbide_ssh::SshError::Russh(
+                                russh::Error::Keys(russh::keys::Error::KeyChanged { .. })
+                            )))
+                        ),
+                        "{scenario}: expected KeyChanged during connection setup, got {result:?}"
+                    );
+                    assert!(!work_dir.join("mlx-fw.bin").exists(), "{scenario}");
+                }
+                KnownHostEntry::Absent => {
+                    assert!(
+                        matches!(
+                            result,
+                            Err(FirmwareError::SshError(carbide_ssh::SshError::Russh(
+                                russh::Error::UnknownKey
+                            )))
+                        ),
+                        "{scenario}: expected UnknownKey during connection setup, got {result:?}"
+                    );
+                    assert!(!work_dir.join("mlx-fw.bin").exists(), "{scenario}");
+                }
+            }
+        }
 
         Ok(())
     }

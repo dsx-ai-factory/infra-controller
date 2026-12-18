@@ -255,33 +255,6 @@ func (o SiteSummary) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *SiteSummary) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"id",
-		"name",
-		"infrastructureProviderId",
-		"isSerialConsoleEnabled",
-		"isOnline",
-		"capabilities",
-		"status",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varSiteSummary := _SiteSummary{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -294,6 +267,42 @@ func (o *SiteSummary) UnmarshalJSON(data []byte) (err error) {
 	*o = SiteSummary(varSiteSummary)
 
 	return err
+}
+
+func (o *SiteSummary) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"id",
+		"name",
+		"infrastructureProviderId",
+		"isSerialConsoleEnabled",
+		"isOnline",
+		"capabilities",
+		"status",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into SiteSummary")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varSiteSummary := _SiteSummary{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varSiteSummary)
+	if err != nil {
+		return err
+	}
+
+	*o = SiteSummary(varSiteSummary)
+	return nil
 }
 
 type NullableSiteSummary struct {

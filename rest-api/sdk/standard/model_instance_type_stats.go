@@ -227,32 +227,6 @@ func (o InstanceTypeStats) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *InstanceTypeStats) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"id",
-		"name",
-		"allocated",
-		"usedMachineStats",
-		"maxAllocatable",
-		"allocations",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varInstanceTypeStats := _InstanceTypeStats{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -265,6 +239,41 @@ func (o *InstanceTypeStats) UnmarshalJSON(data []byte) (err error) {
 	*o = InstanceTypeStats(varInstanceTypeStats)
 
 	return err
+}
+
+func (o *InstanceTypeStats) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"id",
+		"name",
+		"allocated",
+		"usedMachineStats",
+		"maxAllocatable",
+		"allocations",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into InstanceTypeStats")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varInstanceTypeStats := _InstanceTypeStats{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varInstanceTypeStats)
+	if err != nil {
+		return err
+	}
+
+	*o = InstanceTypeStats(varInstanceTypeStats)
+	return nil
 }
 
 type NullableInstanceTypeStats struct {

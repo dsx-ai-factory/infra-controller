@@ -24,13 +24,13 @@ var _ MappedNullable = &FirmwareOperations{}
 
 // FirmwareOperations Recorded controller work and outstanding firmware tasks. These lists are independent; task status does not establish hardware dispatch. Empty lists do not establish update completion.
 type FirmwareOperations struct {
-	// Current work, requests, backend jobs, unresolved references, then a local stage. Service order is preserved within each category. Usable rows remain visible beside independent read failures.
+	// Current work, requests, jobs, then unresolved references. Service order is preserved within each category. Usable rows remain visible beside independent read failures.
 	Actions []FirmwareAction `json:"actions"`
 	// Independent action read failures, or null when all action sections were available, including successful empty reads.
 	ActionsError NullableFirmwareActionReadErrors `json:"actionsError"`
 	// Outstanding firmware tasks in creation-time then ID order. Empty when tasksError is set. Tray views search the current rack and include recorded membership only; firmware shelf work does not imply work on other rack members.
 	Tasks []FirmwareTask `json:"tasks"`
-	// Task-list read failure, or null on success. `Unsupported` means the list was not supplied; `NotLinked` means the tray has no linked rack; `LimitExceeded` means the list exceeded a service bound. Other read failures retain their reported category. This does not describe the result of executing a task.
+	// Task-list read failure, or null on success. `Unsupported` means the list was not supplied; `NotLinked` means the tray has no linked rack. `LimitExceeded` means more than 256 outstanding firmware tasks exist across the rack (before tray filtering), or the encoded Flow response still exceeds its size allowance after optional data is removed. Other read failures retain their reported category. This does not describe the result of executing a task.
 	TasksError NullableFirmwareReadError `json:"tasksError"`
 }
 
@@ -175,20 +175,33 @@ func (o FirmwareOperations) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *FirmwareOperations) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varFirmwareOperations := _FirmwareOperations{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varFirmwareOperations)
+
+	if err != nil {
+		return err
+	}
+
+	*o = FirmwareOperations(varFirmwareOperations)
+
+	return err
+}
+
+func (o *FirmwareOperations) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"actions",
 		"tasks",
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into FirmwareOperations")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -204,17 +217,13 @@ func (o *FirmwareOperations) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	varFirmwareOperations := _FirmwareOperations{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varFirmwareOperations)
-
+	err = newOneOfVariantDecoder(data, strict).Decode(&varFirmwareOperations)
 	if err != nil {
 		return err
 	}
 
 	*o = FirmwareOperations(varFirmwareOperations)
-
-	return err
+	return nil
 }
 
 type NullableFirmwareOperations struct {

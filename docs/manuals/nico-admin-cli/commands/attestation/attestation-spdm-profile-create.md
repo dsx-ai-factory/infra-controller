@@ -11,8 +11,8 @@ profile for a hardware class
 
 ```text
 nico-admin-cli attestation spdm profile create <--mode>
-[--exact] [--prefix] [--sort-by]
-[-h|--help] <HARDWARE_CLASS>
+[--exact] [--prefix] [-h|--help]
+<HARDWARE_CLASS>
 ```
 
 ## DESCRIPTION
@@ -44,16 +44,6 @@ Match one ComponentIntegrity ID in full. Repeatable
 `--prefix <PREFIX>`
 
 Match every ComponentIntegrity ID starting with this. Repeatable
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

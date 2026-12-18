@@ -6,14 +6,16 @@
 //! Firmware mechanics shared by several vendor drivers.
 
 use std::pin::Pin;
+use std::sync::Arc;
 
 use bmc_platform::{DriverOutcome, FirmwareUpload, OpCx, OperationReference, PlatformError};
 use nv_redfish::core::upload::HttpPushUriUpdateRequest;
 use nv_redfish::core::{
-    Action, Bmc, EntityTypeRef, ModificationResponse, MultipartUpdateRequest, ODataId,
-    OemMultipartPart, UploadReader, UploadStream,
+    Action, Bmc, EdmDateTimeOffset, EntityTypeRef, ModificationResponse, MultipartUpdateRequest,
+    ODataId, OemMultipartPart, Repair, RepairError, UploadReader, UploadStream,
 };
 use nv_redfish::schema::message::Message;
+use nv_redfish::schema::software_inventory::SoftwareInventory;
 use nv_redfish::schema::update_service::{TransferProtocolType, UpdateServiceSimpleUpdateAction};
 use nv_redfish::update_service::UpdateService;
 use serde::{Deserialize, Serialize};
@@ -28,6 +30,15 @@ pub(super) trait RedfishFirmwareExt<B: Bmc> {
 
     /// The `@odata.id` of the chassis `id`, for update targets.
     async fn firmware_chassis_target(&self, id: &str) -> Result<String, PlatformError>;
+
+    /// The firmware inventory entry at `member`, with the platform's repairs
+    /// and then `repair` applied before it is decoded. A `ReleaseDate` that is
+    /// not a `DateTimeOffset` reads as absent.
+    async fn firmware_inventory_member<R: Repair>(
+        &self,
+        member: &str,
+        repair: &R,
+    ) -> Result<Arc<SoftwareInventory>, PlatformError>;
 
     /// The service root's update service.
     async fn update_service(&self) -> Result<UpdateService<B>, PlatformError>;
@@ -100,6 +111,23 @@ impl<B: Bmc> RedfishFirmwareExt<B> for OpCx<'_, B> {
             .await?
             .map(|chassis| chassis.raw().odata_id().to_string())
             .ok_or(PlatformError::Unsupported)
+    }
+
+    async fn firmware_inventory_member<R: Repair>(
+        &self,
+        member: &str,
+        repair: &R,
+    ) -> Result<Arc<SoftwareInventory>, PlatformError> {
+        self.service_root()
+            .compat()
+            .get_repaired(&ODataId::from(member.to_string()), &MemberRepair(repair))
+            .await
+            .map_err(|error| match error {
+                RepairError::Transport(error) => self.map_redfish_error(error.into()),
+                RepairError::Decode(error) => PlatformError::InvalidResponse {
+                    message: format!("firmware inventory {member}: {error}"),
+                },
+            })
     }
 
     async fn update_service(&self) -> Result<UpdateService<B>, PlatformError> {
@@ -190,6 +218,36 @@ impl<B: Bmc> RedfishFirmwareExt<B> for OpCx<'_, B> {
         self.action_response(&action, &request)
             .await
             .map(update_outcome)
+    }
+}
+
+/// Rewrites a firmware inventory entry's `Version` with the function it
+/// holds. The rewrite happens before decoding because `SoftwareInventory` is
+/// not `Clone`, so a driver cannot change a decoded entry it shares.
+pub(super) struct VersionRepair(pub(super) fn(&str) -> &str);
+
+impl Repair for VersionRepair {
+    fn repair(&self, document: &mut serde_json::Value) {
+        if let Some(serde_json::Value::String(version)) = document.get_mut("Version") {
+            *version = (self.0)(version).to_string();
+        }
+    }
+}
+
+/// Applies a driver's repair, then drops a `ReleaseDate` that is not a
+/// `DateTimeOffset`. nv-redfish repairs only Dell's placeholders, and any
+/// other unparseable date would fail the whole entry.
+struct MemberRepair<'a, R>(&'a R);
+
+impl<R: Repair> Repair for MemberRepair<'_, R> {
+    fn repair(&self, document: &mut serde_json::Value) {
+        self.0.repair(document);
+        if let Some(entry) = document.as_object_mut()
+            && let Some(serde_json::Value::String(date)) = entry.get("ReleaseDate")
+            && date.parse::<EdmDateTimeOffset>().is_err()
+        {
+            entry.remove("ReleaseDate");
+        }
     }
 }
 

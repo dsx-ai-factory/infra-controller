@@ -1282,6 +1282,7 @@ func frozenFixture(t *testing.T) (*fixtureRun, *fixtureSite) {
 	}
 	return f, site
 }
+
 func TestFixtureCurrentWriteEvidence(t *testing.T) {
 	for _, mode := range []string{"valid", "rest-error", "foreign-type", "foreign-label", "expected-unlinked", "association", "quota-race", "teardown-orphan", "teardown-foreign-type", "teardown-replacement", "teardown-late-replacement", "teardown-resume", "cleanup-valid", "cleanup-earlier-run", "cleanup-rest-error", "cleanup-dpu-error", "cleanup-foreign-label", "cleanup-rest-id"} {
 		t.Run(mode, func(t *testing.T) {
@@ -1717,4 +1718,54 @@ func TestFixtureFinalHealthContention(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPollMachinesWaitsOutFailedSweep(t *testing.T) {
+	for _, tc := range []string{"recovers", "deadline"} {
+		t.Run(tc, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f, s, _ := fixtureRig(t)
+				f.end, f.epoch = time.Now().Add(2*time.Minute+5*time.Second), s.process
+				s.instanceSite.mode = "sweep-failed"
+				if tc == "recovers" {
+					time.AfterFunc(45*time.Second, func() {
+						s.mu.Lock()
+						s.instanceSite.mode = ""
+						s.mu.Unlock()
+					})
+				}
+				start := time.Now()
+				rows, err := f.pollMachines(start.Add(-time.Hour), func(map[string]probeapi.Unit, probeapi.SweepInfo) (bool, error) { return true, nil })
+				switch {
+				case tc == "recovers" && (err != nil || len(rows) == 0 || time.Since(start) < 45*time.Second):
+					t.Fatalf("machine poll did not wait for recovery: %v after %s", err, time.Since(start))
+				case tc == "deadline" && (err == nil || !strings.Contains(err.Error(), "total changed during paging") || time.Now().After(f.end.Add(time.Second))):
+					t.Fatalf("deadline lost the probe error: %v", err)
+				}
+			})
+		})
+	}
+}
+
+// A create waits for a failed read. The resource appears during the wait, so
+// the runner must look it up again and reuse it instead of creating a second one.
+func TestFixtureCreateLooksUpAgainAfterFailedSweep(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f, s, _ := fixtureRig(t)
+		f.end = time.Now().Add(10 * time.Minute)
+		f.in.t.s.restEpoch, f.in.epoch = s.process, s.process
+		row := map[string]any{"id": instanceUUID(810), "siteId": f.in.t.s.Fixture.SiteID, "tenantId": f.tenant, "name": "fixture-vpc", "status": "Ready"}
+		s.publish = row
+		f.in.health.Store(&instanceHealth{at: time.Now().Add(-time.Minute)})
+		s.instanceSite.mode = "sweep-failed"
+		time.AfterFunc(45*time.Second, func() {
+			s.mu.Lock()
+			s.instanceSite.mode = ""
+			s.rows["vpc"] = []map[string]any{row}
+			s.mu.Unlock()
+		})
+		if _, err := f.ensure("vpc", map[string]any{"name": "fixture-vpc", "siteId": f.in.t.s.Fixture.SiteID}, "Ready"); err != nil || s.writes != 0 {
+			t.Fatalf("create after a failed read: writes=%d err=%v", s.writes, err)
+		}
+	})
 }

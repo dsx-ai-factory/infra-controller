@@ -476,13 +476,39 @@ type ExpectedRackDetail struct {
 	Labels        map[string]string
 }
 
-// NVLinkDomainMembership is one valid rack-scoped NVLink domain observation
-// from Core's actual switch inventory. Core stores the last valid observation
-// on every active switch in a rack, so a snapshot may contain duplicate rows
-// for the same domain and rack.
-type NVLinkDomainMembership struct {
-	DomainID string
-	RackID   string
+// NVLinkDomain is Core's administrator-declared NVLink Domain with its
+// observed lifecycle. Lifecycle fields are nil until Core's controller has
+// initialized the Domain.
+type NVLinkDomain struct {
+	// ID is Core's Domain ID: a Core-managed Domain uses its rack group ID.
+	ID          string
+	RackGroupID string
+	// Name is absent when none was supplied. Names are not unique.
+	Name *string
+	// Members are declared tray positions in the rack group.
+	Members []NVLinkDomainMember
+	// ComputeMachineIDs and SwitchIDs are the Core IDs discovered at the
+	// declared positions, in declaration order. Empty until discovered.
+	ComputeMachineIDs []string
+	SwitchIDs         []string
+	// LifecycleState is the snake_case controller state, such as "ready".
+	LifecycleState *string
+	// LifecycleError is the Error state's cause, or else the last controller
+	// outcome message when that outcome was an error.
+	LifecycleError *string
+	// DeletionRequestedAt is when Core accepted deletion. Core keeps returning
+	// the Domain until removal completes.
+	DeletionRequestedAt *time.Time
+}
+
+// NVLinkDomainMember is one declared tray position of an NVLink Domain.
+type NVLinkDomainMember struct {
+	RackIndex     uint32
+	SlotIndex     uint32
+	ComponentType string
+	// ComponentID is the Core ID of the tray discovered at this position: a
+	// machine ID for Compute, a switch ID for Switch. Nil until discovered.
+	ComponentID *string
 }
 
 // ExpectedMachineDetail is the canonical expected-machine representation

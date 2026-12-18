@@ -21,6 +21,7 @@ import (
 
 	"github.com/rs/zerolog/log"
 
+	"github.com/NVIDIA/infra-controller/rest-api/site-manager/internal/authz"
 	"github.com/NVIDIA/infra-controller/rest-api/site-manager/internal/certmanager"
 	fakecrdclient "github.com/NVIDIA/infra-controller/rest-api/site-manager/pkg/client/clientset/versioned/fake"
 	"github.com/NVIDIA/infra-controller/rest-api/site-manager/pkg/types"
@@ -255,6 +256,7 @@ func TestManagerCreateSite() (*Suite, error) {
 		listenPort:     "0",
 		namespace:      "site-manager",
 		otpDuration:    defOTPDuration * time.Hour,
+		authorization:  authz.Config{Mode: authz.ModeDisabled},
 	}
 
 	runCtx, cancel := context.WithCancel(context.Background())

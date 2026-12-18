@@ -282,18 +282,18 @@ fn install_snapshot(
 
     std::fs::create_dir(&temporary_dir).wrap_err("cannot create temporary output directory")?;
     if let Err(error) = std::fs::write(temporary_dir.join(filename), content) {
-        let _ = std::fs::remove_dir_all(&temporary_dir);
+        std::fs::remove_dir_all(&temporary_dir).ok();
         return Err(error).wrap_err("cannot write squash migration");
     }
 
     if let Err(error) = std::fs::rename(migrations_dir, archive_dir) {
-        let _ = std::fs::remove_dir_all(&temporary_dir);
+        std::fs::remove_dir_all(&temporary_dir).ok();
         return Err(error).wrap_err("cannot archive migrations directory");
     }
 
     if let Err(error) = std::fs::rename(&temporary_dir, migrations_dir) {
         let restore = std::fs::rename(archive_dir, migrations_dir);
-        let _ = std::fs::remove_dir_all(&temporary_dir);
+        std::fs::remove_dir_all(&temporary_dir).ok();
         return match restore {
             Ok(()) => {
                 Err(error).wrap_err("cannot install squash migration; original directory restored")

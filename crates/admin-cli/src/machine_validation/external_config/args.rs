@@ -34,6 +34,7 @@ Remove an external config:
 ")]
 pub(crate) enum Args {
     #[clap(about = "Show External config")]
+    #[command(defer = crate::cfg::cli_options::show_extended)]
     Show(ExternalConfigShowOptions),
 
     #[clap(about = "Update External config")]

@@ -1850,14 +1850,16 @@ mod tests {
                 .sse::<Value>(base.join(SSE).unwrap(), &token, &headers)
                 .await
                 .unwrap();
-            let _ = client
-                .delete::<Value>(
-                    base.join(&session.location.to_string()).unwrap(),
-                    &credentials,
-                    &headers,
-                )
-                .await
-                .unwrap();
+            assert!(
+                client
+                    .delete::<Value>(
+                        base.join(&session.location.to_string()).unwrap(),
+                        &credentials,
+                        &headers,
+                    )
+                    .await
+                    .is_ok()
+            );
             assert!(
                 client
                     .sse::<Value>(base.join(SSE).unwrap(), &token, &headers)
@@ -2234,15 +2236,17 @@ mod tests {
                 .sse::<Value>(base.join(SSE).unwrap(), &credentials, &headers_b)
                 .await
                 .unwrap();
-            let _ = client
-                .post::<_, Value>(
-                    base.join("/Mock/EventService/events").unwrap(),
-                    &event(),
-                    &credentials,
-                    &headers_a,
-                )
-                .await
-                .unwrap();
+            assert!(
+                client
+                    .post::<_, Value>(
+                        base.join("/Mock/EventService/events").unwrap(),
+                        &event(),
+                        &credentials,
+                        &headers_a,
+                    )
+                    .await
+                    .is_ok()
+            );
             assert_eq!(stream_a.next().await.unwrap().unwrap(), event());
             let stats_b: Value = client
                 .get(
@@ -2261,15 +2265,17 @@ mod tests {
             assert_eq!(b.event_service.as_ref().unwrap().stats().subscribers, 1);
             b.event_service.as_ref().unwrap().publish(metric()).unwrap();
             assert_eq!(stream_b.next().await.unwrap().unwrap(), metric());
-            let _ = client
-                .post::<_, Value>(
-                    base.join("/Mock/EventService/close").unwrap(),
-                    &json!({}),
-                    &credentials,
-                    &headers_b,
-                )
-                .await
-                .unwrap();
+            assert!(
+                client
+                    .post::<_, Value>(
+                        base.join("/Mock/EventService/close").unwrap(),
+                        &json!({}),
+                        &credentials,
+                        &headers_b,
+                    )
+                    .await
+                    .is_ok()
+            );
             assert!(stream_b.next().await.is_none());
             server.stop().await.unwrap();
         })

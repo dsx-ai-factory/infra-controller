@@ -5,6 +5,7 @@
 
 use carbide_uuid::machine::{HostMachineId, MachineId};
 use model::hardware_dispatch::{HardwareDispatch, HardwareDispatchOwner};
+use model::machine::nic_firmware::initial::InitialNicFirmwareStage;
 use sqlx::PgConnection;
 use sqlx::types::Json;
 
@@ -77,6 +78,8 @@ pub async fn check_admin_power(db: impl DbReader<'_>, host: HostMachineId) -> Da
 /// serializes with NIC ownership and other command reservations; typed loading
 /// prevents malformed saved evidence from being overwritten as completed.
 /// Missing hosts, unresolved commands and admitted NIC work reject the command.
+/// MLX mutations also wait through the post-flash checks so they cannot change
+/// the restored lockdown policy before the host becomes Ready.
 /// Unattached DPUs proceed without a host reservation.
 pub async fn begin(
     txn: &mut PgConnection,
@@ -106,6 +109,23 @@ pub async fn begin(
     if state == NIC_FIRMWARE_UPDATING {
         return Err(DatabaseError::FailedPrecondition(
             "NIC firmware work already owns this host".into(),
+        ));
+    }
+    if matches!(owner, HardwareDispatchOwner::MlxAdmin { .. })
+        && crate::nic_firmware::baseline::find(&mut *txn, host)
+            .await?
+            .is_some_and(|baseline| {
+                matches!(
+                    baseline.initial_preparation,
+                    Some(
+                        InitialNicFirmwareStage::Requalifying { .. }
+                            | InitialNicFirmwareStage::Checked { .. }
+                    )
+                )
+            })
+    {
+        return Err(DatabaseError::FailedPrecondition(
+            "initial NIC firmware checks must finish before an MLX mutation".into(),
         ));
     }
     if let Some(previous) = previous.as_ref().filter(|dispatch| dispatch.is_pending()) {
@@ -590,6 +610,58 @@ mod tests {
             ManagedHostState::NicFirmwareUpdating { .. }
         ));
         Ok(())
+    }
+
+    /// Restored NIC lockdown must survive rediscovery and boot configuration.
+    /// Clearing that saved work permits the same administrator command again.
+    #[crate::sqlx_test]
+    async fn mlx_dispatch_waits_for_initial_nic_firmware_checks(pool: PgPool) {
+        let host = *model::test_support::machine_snapshot::host_machine_id();
+        seed_host(&pool, host).await;
+        let cards = vec![model::test_support::nic_firmware::target().selector];
+        for (scenario, stage) in [
+            (
+                "rediscovery after a flash",
+                Some(InitialNicFirmwareStage::Requalifying {
+                    cards: cards.clone(),
+                    submitted: Vec::new(),
+                }),
+            ),
+            (
+                "final boot configuration",
+                Some(InitialNicFirmwareStage::Checked { cards }),
+            ),
+            ("initial checks completed", None),
+        ] {
+            let mut txn = pool.txn_begin().await.unwrap();
+            crate::nic_firmware::baseline::update(&mut txn, host, |baseline| {
+                baseline.initial_preparation = stage.clone();
+            })
+            .await
+            .unwrap();
+            txn.commit().await.unwrap();
+            let mut txn = pool.txn_begin().await.unwrap();
+            let result = begin(txn.as_mut(), uuid::Uuid::new_v4(), &owner(host.into())).await;
+            if stage.is_some() {
+                assert!(
+                    matches!(result,
+                    Err(DatabaseError::FailedPrecondition(message)) if message.contains("initial NIC firmware checks")),
+                    "{scenario}"
+                );
+            } else {
+                assert_eq!(result.unwrap(), Some(host), "{scenario}");
+            }
+            txn.rollback().await.unwrap();
+            assert_eq!(
+                crate::nic_firmware::baseline::find(&pool, host)
+                    .await
+                    .unwrap()
+                    .and_then(|baseline| baseline.initial_preparation),
+                stage,
+                "{scenario}"
+            );
+            assert!(!has_pending(&pool, host).await.unwrap(), "{scenario}");
+        }
     }
 
     /// A waiter must read the first committed reservation after acquiring the

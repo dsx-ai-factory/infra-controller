@@ -1,0 +1,15 @@
+@@get 0
+[{"dst":"10.20.0.5","from":"10.99.99.99","gateway":"172.17.0.1","dev":"eth0","flags":[],"cache":[],"iif":"lo"}]
+@@get 1
+[{"dst":"10.20.0.5","from":"10.99.99.98","gateway":"10.244.0.2","dev":"v0","table":"100","flags":[],"cache":[],"iif":"lo"}]
+@@get 2
+Cannot find device "nonexistent"
+@@rules
+[{"priority":0,"src":"all","table":"local"},{"priority":100,"src":"10.99.99.98","table":"100"},{"priority":32766,"src":"all","table":"main"},{"priority":32767,"src":"all","table":"default"}]
+@@rpfilter
+/proc/sys/net/ipv4/conf/all/rp_filter 2
+/proc/sys/net/ipv4/conf/default/rp_filter 2
+/proc/sys/net/ipv4/conf/eth0/rp_filter 2
+/proc/sys/net/ipv4/conf/lo/rp_filter 2
+/proc/sys/net/ipv4/conf/v0/rp_filter 2
+/proc/sys/net/ipv4/conf/v1/rp_filter 2

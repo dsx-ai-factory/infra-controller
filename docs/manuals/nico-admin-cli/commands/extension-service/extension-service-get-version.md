@@ -12,7 +12,7 @@ version information
 ```text
 nico-admin-cli extension-service get-version
 <-i|--service-id> [-v|--versions]
-[--extended] [--sort-by] [-h|--help]
+[-h|--help]
 ```
 
 ## DESCRIPTION
@@ -27,25 +27,8 @@ The extension service ID
 
 `-v, --versions <VERSIONS>`
 
-Version strings to get (optional, leave empty to get all versions)
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
+Version strings to get (optional, omit --versions to get all non-deleted
+versions)
 
 `-h, --help`
 
@@ -55,7 +38,7 @@ Print help (see a summary with '-h')
 
 ```sh
 nico-admin-cli extension-service get-version --service-id 12345678-1234-5678-90ab-cdef01234567
-nico-admin-cli extension-service get-version --service-id 12345678-1234-5678-90ab-cdef01234567 --versions 1.0,1.1
+nico-admin-cli extension-service get-version --service-id 12345678-1234-5678-90ab-cdef01234567 --versions V1-T1761856992374052,V2-T1761856992374053
 ```
 
 ---

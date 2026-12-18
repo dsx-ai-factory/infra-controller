@@ -2971,6 +2971,12 @@ func TestAPIInstanceUpdateRequest_ValidateAndSetOperatingSystemData(t *testing.T
 		AlwaysBootWithCustomIpxe: true,
 	}
 
+	// Instance whose boot flag was set directly on the Site.
+	instanceBootFlagFromSite := &cdbm.Instance{
+		ID:                       uuid.New(),
+		AlwaysBootWithCustomIpxe: true,
+	}
+
 	tests := []struct {
 		name                         string
 		request                      *APIInstanceUpdateRequest
@@ -3094,6 +3100,13 @@ func TestAPIInstanceUpdateRequest_ValidateAndSetOperatingSystemData(t *testing.T
 			os:       osImage,
 			instance: instanceWithVals,
 			wantErr:  true,
+		},
+		{
+			name:     "os image, no boot change, always boot ipxe set in instance, expect success",
+			request:  &APIInstanceUpdateRequest{Name: cutil.GetPtr("test-name")},
+			cfg:      cfg1,
+			os:       osImage,
+			instance: instanceBootFlagFromSite,
 		},
 		{
 			name: "os image, no ipxe set, phone home set in req, expect no error",

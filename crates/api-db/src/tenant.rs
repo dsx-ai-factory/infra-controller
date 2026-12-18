@@ -24,7 +24,7 @@ use model::tenant::{
 use sqlx::PgConnection;
 
 use super::ObjectFilter;
-use crate::db_read::DbReader;
+use crate::db_read::{AsDbReader, DbReader};
 use crate::{DatabaseError, DatabaseResult};
 
 type OrganizationID = String;
@@ -65,23 +65,20 @@ pub async fn find<S: AsRef<str>>(
     for_update: bool,
     txn: &mut PgConnection,
 ) -> Result<Option<Tenant>, DatabaseError> {
-    let mut query = sqlx::QueryBuilder::new(
+    const FIND_TENANT: &str =
         "SELECT organization_id, organization_name, version, routing_profile_type
-         FROM tenants WHERE organization_id = $1",
-    );
+         FROM tenants WHERE organization_id = $1";
+    let sql = if for_update {
+        const_format::concatcp!(FIND_TENANT, " FOR UPDATE ")
+    } else {
+        FIND_TENANT
+    };
 
-    if for_update {
-        query.push(" FOR UPDATE ");
-    }
-
-    let results = query
-        .build_query_as()
+    sqlx::query_as(sql)
         .bind(organization_id.as_ref())
         .fetch_optional(txn)
         .await
-        .map_err(|e| DatabaseError::query(query.sql(), e))?;
-
-    Ok(results)
+        .map_err(|error| DatabaseError::query(sql, error))
 }
 
 /// `find_nic_firmware_config` reads the selection and shared tenant version
@@ -252,14 +249,19 @@ pub async fn find_tenant_organization_ids(
     Ok(tenant_organization_ids)
 }
 
-pub async fn validate_public_key<DB>(
+/// Validate a key against the instance's selected keysets within its tenant.
+///
+/// A missing instance returns `NotFoundError`; an unmatched key returns
+/// `TenantError::PublickeyValidationFailed`. Database errors propagate.
+/// `request.public_key` is the stored key blob, not a full SSH public-key line.
+///
+/// Both queries borrow the supplied [`AsDbReader`]; no transaction is started
+/// here. A shared snapshot depends on the caller's handle and isolation level.
+pub async fn validate_public_key<DB: AsDbReader>(
     request: &TenantPublicKeyValidationRequest,
     conn: &mut DB,
-) -> Result<(), DatabaseError>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
-    let instance = crate::instance::find_by_id(&mut *conn, request.instance_id)
+) -> Result<(), DatabaseError> {
+    let instance = crate::instance::find_by_id(conn.as_db_reader(), request.instance_id)
         .await?
         .ok_or_else(|| DatabaseError::NotFoundError {
             kind: "instance",
@@ -267,10 +269,10 @@ where
         })?;
 
     let keysets = crate::tenant_keyset::find(
-        Some(instance.config.tenant.tenant_organization_id.to_string()),
+        Some(&instance.config.tenant.tenant_organization_id),
         ObjectFilter::List(&instance.config.tenant.tenant_keyset_ids),
         true,
-        conn,
+        conn.as_db_reader(),
     )
     .await?;
 
@@ -369,6 +371,38 @@ mod tests {
         // Roll back the fixture so both passes decode an inserted row.
         // The connection retains its prepared statements after the rollback.
         txn.rollback().await?;
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn find_locks_the_tenant_only_when_requested(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut seed = pool.txn_begin().await?;
+        let tenant =
+            create_and_persist("lookup".into(), Metadata::default(), None, &mut seed).await?;
+        seed.commit().await?;
+
+        let id = tenant.organization_id.as_str();
+        for for_update in [false, true] {
+            let mut txn = pool.txn_begin().await?;
+            assert_eq!(
+                find(id, for_update, &mut txn).await?.as_ref(),
+                Some(&tenant)
+            );
+            let available: Option<String> = sqlx::query_scalar(
+                "SELECT organization_id FROM tenants WHERE organization_id = $1 FOR KEY SHARE SKIP LOCKED",
+            )
+            .bind(id)
+            .fetch_optional(&pool)
+            .await?;
+            assert_eq!(
+                available.as_deref(),
+                (!for_update).then_some(id),
+                "for_update={for_update}"
+            );
+            txn.rollback().await?;
+        }
         Ok(())
     }
 

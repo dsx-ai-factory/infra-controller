@@ -168,7 +168,7 @@ fn built_ins() -> Vec<Rule> {
         Rule::new("nvidia-gbx00-wiwynn", [Match::vendor("Wiwynn")])
             .drivers([
                 NvidiaGbx00BootOrder,
-                NvidiaOpenBmcPower,
+                NvidiaGbx00Power,
                 NvidiaOpenBmcFirmware,
                 NvidiaOpenBmcAccounts,
                 NvidiaHgxAttestation,
@@ -198,6 +198,14 @@ fn built_ins() -> Vec<Rule> {
 
     // ---- Product rules: ServiceRoot product or Manager model ----
 
+    rules.push(
+        Rule::new(
+            "nvidia-lpx",
+            [Match::vendor("NVIDIA"), Match::product(&["LP30"])],
+        )
+        .drivers([NvidiaLpxBios, NvidiaLpxBootOrder]),
+    );
+
     // Supermicro's GB NVL trays also match the Supermicro vendor rule,
     // whose OEM factory reset and console do not apply to OpenBMC.
     rules.push(
@@ -207,7 +215,7 @@ fn built_ins() -> Vec<Rule> {
         )
         .drivers([
             NvidiaGbx00BootOrder,
-            NvidiaOpenBmcPower,
+            NvidiaGbx00Power,
             NvidiaOpenBmcFirmware,
             NvidiaOpenBmcAccounts,
             NvidiaHgxAttestation,
@@ -232,6 +240,27 @@ fn built_ins() -> Vec<Rule> {
                 NvidiaVeraRubinSuperNic,
             ])
             .unsupported([Capability::Lockdown]),
+    );
+
+    // Ingrasys Vera Rubin trays take the Vera Rubin drivers, but their AMI
+    // BIOS names its settings and boot options differently from NVIDIA's.
+    rules.push(
+        Rule::new(
+            "ingrasys-vera-rubin",
+            [Match::vendor("Ingrasys"), Match::product(&["IGS-VR-NVL72"])],
+        )
+        .drivers([
+            AmiIngrasysVeraRubinBootOrder,
+            NvidiaVeraRubinBmcControl,
+            NvidiaOpenBmcPower,
+            NvidiaOpenBmcFirmware,
+            NvidiaOpenBmcAccounts,
+            NvidiaHgxAttestation,
+            AmiIngrasysVeraRubinBios,
+            NvidiaOpenBmcConsole,
+            NvidiaVeraRubinSuperNic,
+        ])
+        .unsupported([Capability::Lockdown]),
     );
 
     // GH200 firmware updates take the caller's parameters unchanged.

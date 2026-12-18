@@ -478,7 +478,7 @@ mod tests {
     use std::str::FromStr;
 
     use carbide_instrument::testing::{MetricsCapture, capture_logs};
-    use carbide_uuid::nvlink::NvLinkDomainId;
+    use carbide_uuid::nvlink::NvLinkFabricId;
     use carbide_uuid::power_shelf::{PowerShelfId, PowerShelfIdSource, PowerShelfType};
     use carbide_uuid::rack::RackId;
     use carbide_uuid::switch::{SwitchId, SwitchIdSource, SwitchType};
@@ -520,7 +520,7 @@ mod tests {
                 serial: Some(format!("switch-serial-{switch_seed}")),
                 slot_number: Some(9),
                 tray_index: Some(3),
-                nvlink_domain_uuid: Some(NvLinkDomainId::from_str(nvl_domain).unwrap()),
+                nvlink_domain_uuid: Some(NvLinkFabricId::from_str(nvl_domain).unwrap()),
                 endpoint_role: role,
                 is_primary: role == SwitchEndpointRole::Host,
                 nmxc_enabled: role == SwitchEndpointRole::Host,
@@ -622,7 +622,7 @@ mod tests {
 
     #[test]
     fn power_shelf_inventory_preserves_nvlink_domain() {
-        let domain = NvLinkDomainId::from_str("77777777-7777-7777-7777-777777777777").unwrap();
+        let domain = NvLinkFabricId::from_str("77777777-7777-7777-7777-777777777777").unwrap();
         let component = ComponentInventory {
             rack_id: RackId::new("D09"),
             bmc_mac: None,

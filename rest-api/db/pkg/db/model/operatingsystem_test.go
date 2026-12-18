@@ -7,12 +7,15 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	otrace "go.opentelemetry.io/otel/trace"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/rs/zerolog/log"
 	"github.com/uptrace/bun/extra/bundebug"
 
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
@@ -463,6 +466,86 @@ func TestOperatingSystemSQLDAO_GetByID(t *testing.T) {
 				span := otrace.SpanFromContext(ctx)
 				assert.True(t, span.SpanContext().IsValid())
 			}
+		})
+	}
+}
+
+func TestOperatingSystemSQLDAO_GetByIDForUpdate(t *testing.T) {
+	dbSession := testOperatingSystemInitDB(t)
+	defer dbSession.Close()
+	testOperatingSystemSetupSchema(t, dbSession)
+	ip := testOperatingSystemBuildInfrastructureProvider(t, dbSession, "locking-provider")
+	tenant := testOperatingSystemBuildTenant(t, dbSession, "locking-tenant")
+	user := testOperatingSystemBuildUser(t, dbSession, "locking-user")
+	os := testBuildImageOperatingSystem(t, dbSession, "locking-image", nil, "locking-org", &ip.ID, &tenant.ID, nil, false, OperatingSystemStatusDeleting, user.ID)
+	deleted := testBuildImageOperatingSystem(t, dbSession, "deleted-image", nil, "locking-org", &ip.ID, &tenant.ID, nil, false, OperatingSystemStatusDeleting, user.ID)
+	dao := NewOperatingSystemDAO(dbSession)
+	require.NoError(t, dao.Delete(t.Context(), nil, deleted.ID))
+	storedDeleted := &OperatingSystem{}
+	require.NoError(t, dbSession.DB.NewSelect().Model(storedDeleted).
+		Where("os.id = ?", deleted.ID).WhereAllWithDeleted().Scan(t.Context()))
+	require.NotNil(t, storedDeleted.Deleted)
+
+	tests := []struct {
+		name      string
+		id        uuid.UUID
+		withoutTx bool
+		wantErr   error
+	}{
+		{name: "transaction required", id: os.ID, withoutTx: true, wantErr: db.ErrInvalidParams},
+		{name: "absent image", id: uuid.New(), wantErr: db.ErrDoesNotExist},
+		{name: "soft-deleted image", id: deleted.ID, wantErr: db.ErrDoesNotExist},
+		{name: "competing lock fails without waiting and key share remains compatible", id: os.ID},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			var tx *db.Tx
+			if !tc.withoutTx {
+				var err error
+				tx, err = db.BeginTx(ctx, dbSession, nil)
+				require.NoError(t, err)
+				defer tx.RollbackWithLog(ctx, log.Logger)
+			}
+
+			got, err := dao.GetByIDForUpdate(ctx, tx, tc.id, OperatingSystemStatusDeleting)
+
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				assert.Nil(t, got)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			assert.Equal(t, os.ID, got.ID)
+			assert.Equal(t, os.Status, got.Status)
+
+			// NO KEY UPDATE permits foreign-key checks that take KEY SHARE locks.
+			err = db.WithTx(ctx, dbSession, func(otherTx *db.Tx) error {
+				_, keyShareErr := otherTx.GetBunTx().ExecContext(ctx,
+					"SELECT id FROM operating_system WHERE id = ? FOR KEY SHARE NOWAIT", os.ID)
+				return keyShareErr
+			})
+			require.NoError(t, err)
+
+			// The status predicate excludes an ineligible row before locking it.
+			err = db.WithTx(ctx, dbSession, func(otherTx *db.Tx) error {
+				_, statusErr := dao.GetByIDForUpdate(ctx, otherTx, os.ID, OperatingSystemStatusReady)
+				require.ErrorIs(t, statusErr, db.ErrDoesNotExist)
+				return nil
+			})
+			require.NoError(t, err)
+
+			// A second matching lock must fail immediately while tx holds the row.
+			err = db.WithTx(ctx, dbSession, func(otherTx *db.Tx) error {
+				_, lockErr := dao.GetByIDForUpdate(ctx, otherTx, os.ID, OperatingSystemStatusDeleting)
+				return lockErr
+			})
+			var lockErr *pgconn.PgError
+			require.ErrorAs(t, err, &lockErr)
+			assert.Equal(t, "55P03", lockErr.Code)
+			require.NoError(t, ctx.Err())
 		})
 	}
 }

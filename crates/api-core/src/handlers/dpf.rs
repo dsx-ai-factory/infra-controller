@@ -127,7 +127,7 @@ pub(crate) async fn get_dpf_host_snapshot(
     let node_name = dpu_node_cr_name(&host_dpf_id);
 
     let snapshot = ops
-        .snapshot_host(&node_name)
+        .snapshot_host_overview(&node_name)
         .await
         .map_err(CarbideError::DpfError)?;
 

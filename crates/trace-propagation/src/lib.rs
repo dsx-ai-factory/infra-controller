@@ -147,7 +147,7 @@ pub fn set_span_parent_from_headers(span: &tracing::Span, headers: &http::Header
         // layer is active, when the span has already been started, or when the span is filtered
         // out by a tracing filter. In each case there is nothing to link the remote context to,
         // so the error is intentionally ignored.
-        let _ = span.set_parent(parent_cx);
+        span.set_parent(parent_cx).ok();
     }
 }
 

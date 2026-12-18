@@ -71,7 +71,6 @@ type Manager interface {
 	DetachRacksFromNVLDomain(ctx context.Context, rackIDs []identifier.Identifier) error
 	GetListOfNVLDomains(ctx context.Context, info dbquery.StringQueryInfo, pagination *dbquery.Pagination, options ...nvldomain.ListOptions) ([]*nvldomain.NVLDomain, int32, error)
 	GetRacksForNVLDomain(ctx context.Context, nvlDomainID identifier.Identifier, withComponents bool) ([]*rack.Rack, error)
-	GetRacksForNVLDomains(ctx context.Context, domainIDs []uuid.UUID, withComponents bool) (map[uuid.UUID][]*rack.Rack, error)
 }
 
 // ManagerImpl implements the Manager interface.
@@ -214,11 +213,6 @@ func (m *ManagerImpl) GetListOfNVLDomains(ctx context.Context, info dbquery.Stri
 // GetRacksForNVLDomain retrieves all racks belonging to an NVL domain.
 func (m *ManagerImpl) GetRacksForNVLDomain(ctx context.Context, nvlDomainID identifier.Identifier, withComponents bool) ([]*rack.Rack, error) {
 	return m.store.GetRacksForNVLDomain(ctx, nvlDomainID, withComponents)
-}
-
-// GetRacksForNVLDomains reads member racks for a domain page in one batch.
-func (m *ManagerImpl) GetRacksForNVLDomains(ctx context.Context, domainIDs []uuid.UUID, withComponents bool) (map[uuid.UUID][]*rack.Rack, error) {
-	return m.store.GetRacksForNVLDomains(ctx, domainIDs, withComponents)
 }
 
 // AddComponent creates a single component in the database and returns its UUID.

@@ -104,6 +104,27 @@ pub async fn get_by_ids(
     Ok(all_options)
 }
 
+/// Hold the power policy and observations stable for the caller's eligibility
+/// snapshot. A concurrent writer returns false. A host without power options
+/// returns true because the caller's host lock prevents a new attachment.
+///
+/// # Arguments
+/// * `host_id` - Ready host whose power options the caller will read.
+/// * `txn` - Transaction already holding the host row for update.
+pub async fn try_lock_for_read(
+    host_id: &HostMachineId,
+    txn: &mut crate::Transaction<'_>,
+) -> Result<bool, DatabaseError> {
+    let query =
+        "SELECT EXISTS (SELECT 1 FROM power_options WHERE host_id = $1 FOR SHARE SKIP LOCKED)
+                     OR NOT EXISTS (SELECT 1 FROM power_options WHERE host_id = $1)";
+    sqlx::query_scalar(query)
+        .bind(host_id)
+        .fetch_one(txn.as_mut())
+        .await
+        .map_err(|error| DatabaseError::query(query, error))
+}
+
 pub async fn persist(options: &PowerOptions, txn: &mut PgConnection) -> Result<(), DatabaseError> {
     let query = "UPDATE power_options SET 
                                     last_fetched_updated_at=$1, last_fetched_next_try_at=$2,

@@ -88,13 +88,11 @@ binary for a provider host.
 
 ## How nico-pre uses SSH
 
-A check that has to look at another host (a site controller, a control-plane DPU, a probe host,
-a cluster node) runs a command there through the system `ssh`. The tool does not reach hosts
+A check that has to look at another host (a site controller, a control-plane DPU, a cluster node) runs a command there through the system `ssh`. The tool does not reach hosts
 itself: how a host is reached is the business of your `ssh` configuration.
 
-This section describes the runner that such checks use. In this revision no checklist runs a command
-on another host, so the checklist subcommands accept `--ssh-config` and `--ssh-timeout` but do not
-use them; `nico-pre run` is the command that does.
+This section describes the runner that such checks use. The checklist subcommands take `--ssh-config`
+and `--ssh-timeout` for it, and `nico-pre run` runs one command through it.
 
 **What the tool does.** For each command it adds these options to the `ssh` command line, so a
 check never waits for a person: `-o BatchMode=yes`, `-o ConnectTimeout=10` (by default),
@@ -104,7 +102,9 @@ from OpenSSH 8.7, so the tool reads the version from `ssh -V` first and adds it 
 later; an older `ssh` cannot have it in a config file, and nothing is passed to it. The tool passes
 no `IgnoreUnknown`, so the one in your own `ssh_config` applies. It puts `--` before the
 destination.
-It never reads, writes or changes `ssh_config` or `known_hosts`, and it returns the exact command
+The exceptions are a host that wants a password and a host whose key is not known, which the tool
+asks about (below). It never reads or changes `ssh_config`, changes `known_hosts` only to add a
+key you said to trust, and it returns the exact command
 line it ran, which holds no secret sent on stdin (the command's own arguments are printed as given, so
 do not pass a secret as an argument), so a check can show it. A command that ran and failed is
 reported with its status. `ssh` ending with status 255 (no route, refused, authentication, an untrusted
@@ -124,14 +124,15 @@ and drops the variable that held it from the environment of `ssh`. What the remo
 is passed on as it is, so use commands that do not print their input.
 `{from: vault}` is not read by the tool.
 
-**What you prepare.** Because nothing may prompt, three things must already work when you run
-a checklist, from the host you run it on:
+**What you prepare.** Because nothing waits for a person except a password (below), three things
+must already work when you run a checklist, from the host you run it on:
 
-1. **Authentication without typing.** A key in `ssh-agent`, an unencrypted key file, or a
-   current Teleport login. A password or a key passphrase cannot be entered.
-2. **Known host keys.** An unknown host key fails with "Host key verification failed". Connect
-   to each host once by hand, or set `StrictHostKeyChecking accept-new` for those hosts in your
-   own `ssh_config`. The tool does not weaken host key checking.
+1. **Authentication without typing**, except a password. A key in `ssh-agent`, an unencrypted key
+   file, or a current Teleport login. A key passphrase cannot be entered.
+2. **Known host keys**, or someone to ask. The tool asks you to trust a host key it does not know
+   (below); with no terminal and no `--accept-new-host-keys` it fails with the host's fingerprint
+   and what to do. Connecting to the host once by hand also works. The tool does not weaken host
+   key checking.
 3. **No interactive step on a jump host**, such as a one-time code asked on every connection.
 
 The account you log in as on each host the command runs on (the destination and every `--via`
@@ -158,9 +159,103 @@ mentions a permission or a certificate gets a hint to log in again.
 one host faster. Without a `ControlPath` there is no socket to reuse. The tool does not set any of
 them, so your own choice stands.
 
+**A host that accepts only a password** (a control-plane node, a controller that allows no keys, a
+DPU's OOB address). The tool tries the host without a password first, as above. When the host
+answers that it wants one (`Permission denied (publickey,password)`, or `keyboard-interactive`),
+the tool asks for it and connects once more with it. Nothing goes in the site definition or in
+`ssh_config`: the host is named as for any other, usually a `Host` alias with a `ProxyJump`.
+The password comes from, in this order:
+
+1. **What this run already has for the host.** A password is asked for once per host and kept in
+   memory until the run ends. It is written to disk only for the one `ssh` that needs it, as
+   described under the prompt rules below: a file only you can read, in a private directory, for
+   the length of that connection.
+2. **The host's variable**, for a run nobody attends. The name is `NICO_PRE_SSH_PASSWORD_` and the
+   host exactly as the tool gives it to `ssh` (the value in the site definition), upper-cased, with
+   every character that is not a letter or a digit written as `_`: `control22` is
+   `NICO_PRE_SSH_PASSWORD_CONTROL22`, `7.243.86.129` is `NICO_PRE_SSH_PASSWORD_7_243_86_129`, and
+   `nicouser@bmc-a.site1` is `NICO_PRE_SSH_PASSWORD_NICOUSER_BMC_A_SITE1`. Set it for the one command
+   (`env NICO_PRE_SSH_PASSWORD_CONTROL22=... nico-pre ...` puts the password in your shell history,
+   so read it from a file or a password manager instead). The tool removes these variables from the
+   environment of every program it starts.
+3. **A prompt on the terminal**, `Password for control22:`, with what you type hidden. It is
+   written to the terminal, not to standard output, so a JSON report is not touched. When the user
+   of the host is the same as for a host typed before, pressing Enter takes that password. With no
+   terminal and no variable the check reports that the host wants a password and names the variable
+   that would serve.
+
+A password the host refuses is dropped and asked for once more at once, for a typing mistake
+(`Password for control22 (the last one was not accepted):`). A second refusal is reported on the
+terminal ("was not accepted") and the host is not asked about again in the run: its checks report
+that the password was not accepted. A value from the host's variable that the host refuses is not
+retried. A BMC or an OOB controller may lock the account after a few failures, so a run tries a
+password for a host twice at most. A host that stops offering a
+password after one was accepted (it takes keys now) refuses at authentication, so no command ran:
+the password is dropped without counting as refused, and the command goes on as for a host never
+tried, with your own key first.
+
+It needs OpenSSH 8.4 or later on the host you run the tool on (older versions ask on the terminal
+whatever they are told, and the check reports why it did not ask). It answers only the password
+prompt of the host the tool connects to, and only once: a key passphrase, a one-time code, a
+password to change and the prompt of a jump host are not answered, so those still fail as in "What
+you prepare" (an unknown host key is asked about before the password, as below). Once a refusal has
+said which methods the host offers, the connection is held to one (`password` when it is listed,
+else `keyboard-interactive`), so a host that offers both gets one submission of a wrong password,
+not two, and no empty second answer that an account could count as a failure. The password is given to `ssh` in a plain-text file only you can read (mode 0600, in a
+private directory of the system's temporary directory made for that one `ssh`), which the helper
+`ssh` starts deletes as it reads it and the tool removes after the connection. If the tool is
+killed (`kill -9`, a power loss) before either happens, that file can stay in the temporary
+directory until it is cleaned; remove any `nico-pre-askpass-*` directory you find there. It is
+never in an argument, so not in the process list, and not in the environment of `ssh`, which holds
+only the file's path, so a `SendEnv` in your configuration cannot forward it. It applies to the host
+the tool connects to: a password for a jump host in `ProxyJump`, and for the later hops of a command
+that goes through several hosts, is not handled; a refusal or a host key that names another host
+than the first one is reported as it is, and neither the first host's password nor trust for its
+key is asked for it. A host reached through a `ProxyJump` is answered only for its own login
+(`user@host` in the prompt): with OpenSSH 8.4 a keyboard-interactive prompt names no login, so
+that case needs 8.5 or later, and a jump host with the same login as the destination (the same
+host and user on another port, which the prompt cannot tell apart) is refused. So is a
+`ProxyCommand` that is `ssh` and logs in as the destination's login: the tool asks `ssh -G` about the
+command's own arguments (without `-W`), so OpenSSH decides the user and the host, and refuses when
+they cannot be told, which includes a command written with shell syntax (a variable, quotes, a
+substitution, a glob, `~`) that a shell would read differently. A `ProxyCommand` that is a proxy
+program known to ask no password of its own (`tsh`, `nc`, `ncat`, `netcat`, `socat`, `corkscrew`,
+`connect`) is passed; any other program, and any wrapper such as `env ssh` or `sudo ssh`, is
+refused, since it may run `ssh` itself. Two
+hosts whose names make the same `NICO_PRE_SSH_PASSWORD_` variable do not share its password: the
+first gets it, and the second is told and asked.
+
+**A host whose key is not known.** The first connection fails with "Host key verification failed".
+The tool then reads the host's key with a connection that authenticates nothing and runs nothing
+(`ssh -N`, with checking off and the key written to a private file, using the same `--ssh-config`
+so a jump host applies), shows its fingerprint and asks:
+
+```text
+The host key of control22 is not known (ED25519 SHA256:...).
+Trust it and add it to known_hosts? [y/N, a = yes for every host left in this run]
+```
+
+`y` adds exactly the key that was shown to the first file of `UserKnownHostsFile` (what `ssh -G`
+reports; `~/.ssh/known_hosts` by default), created private if it does not exist, so later runs and
+plain `ssh` trust it too, and the command then runs. A key recorded for the host in the meantime in
+that file or in `known_hosts2` is kept: the same key needs no append, and a different one stops
+the run with an error, as does a host name `ssh -G` cannot give. The look and the write are under
+a lock file beside `known_hosts` (`known_hosts.nico-pre.lock`) that other `nico-pre` runs honour;
+plain `ssh` does not. `a` does the same and trusts every host left in
+this run without asking, printing each fingerprint as it goes. Anything else refuses the host: its
+checks fail, and it is not asked about again in the run. The question is written to the terminal,
+not to standard output. Compare the fingerprint with one you trust before you answer where you can;
+trusting a key on first sight protects you only if the network was clean at that moment.
+
+`--accept-new-host-keys` answers yes without asking, for a run nobody attends: each new key is added
+to `known_hosts` and its fingerprint printed on standard error. With no terminal and no flag, nothing
+is trusted. A key that has *changed* is never offered, with or without the flag: the check fails,
+and you look into why before changing `known_hosts` yourself.
+
 **Options.** `--ssh-config <FILE>` runs the command with that `ssh` config (`ssh -F`) instead of
 your own, so a site's jump-host entries can live in a file of their own. `--ssh-timeout <SECS>`
-sets `ConnectTimeout` (default 10). The tool only passes them on; it does not read the file.
+sets `ConnectTimeout` (default 10). `--accept-new-host-keys` is described above. The tool only
+passes the first two on; it does not read the file.
 
 **Trying it by hand.** `nico-pre run` runs one command on a host through the same runner, so you
 can check that your `ssh` setup works before a checklist depends on it:
@@ -185,7 +280,7 @@ within it.
 variable in the last example holds a configuration, for example the one line
 `user = "admin:<password>"`. `-k` turns off certificate checking, which BMC certificates often
 need; combined with a password it sends the credential to whatever answers at that address, so use
-it from a probe host on a trusted management network.
+it from a host on a trusted management network.
 
 Each of stdout and stderr is kept up to 4 MiB. Past that the output is cut, a note goes to
 stderr, and the exit status is still the command's own: a script that needs the whole output
@@ -195,7 +290,7 @@ should check stderr for the note. Commands run without a terminal (`ssh -T`), wh
 **Hosts behind other hosts.** Prefer `ProxyJump` in `ssh_config` where the tool's own host can
 reach the target through the jump host: one connection, your keys, no extra quoting. When a
 command has to run from the intermediate host itself (a controller that holds the keys to its
-DPUs, a probe host that alone can reach the BMC network), a check names the hops in order and the
+DPUs, a host that alone can reach the BMC network), a check names the hops in order and the
 tool nests one `ssh` inside the other, quoting the command once per hop. The intermediate host uses
 its own `ssh` configuration and keys, so `--ssh-config` applies to the first hop only, and the
 three prerequisites above must hold on each host for the next. With `--via`, a secret sent on
@@ -207,6 +302,173 @@ tool as the first `ssh` ending with 255, or without the command's report if the 
 with the failing host named in its message. A BMC is
 not an `ssh` target: a check reaches its Redfish service by running `curl` on the host that can
 reach it, with the credentials on standard input.
+
+## The fabric checklist by stage of the bring-up
+
+`nico-pre fabric` is the control-plane fabric: its checks run from the site controllers, their DPUs
+and `kubectl`, over SSH to each controller's `hostName` and each DPU's `dpuSsh`. `--scope` runs the
+checks of one stage and reports the rest as deferred:
+
+```bash
+nico-pre fabric --site-def site.yaml --scope dpf-installed  # the DPF registry and cluster endpoint
+nico-pre fabric --site-def site.yaml --scope core-installed # the DHCP server, its hook and the pods' nodes
+nico-pre fabric --site-def site.yaml --scope all            # the whole table, the staged checks included
+```
+
+A run without a scope runs the checks of no stage. The checks that need a host inside a segment
+NICo manages are not in `fabric`; they are `ingest` checks (see below).
+
+- `dpf-installed` is for the window after `setup.sh` phase 5b (the DPF operator installed) and
+  before Core (phase 6), for a site where the `dpf` decision is `Install`: `fabric.dpf.bfb-registry`
+  (the BFB registry answers over HTTP) and `fabric.dpf.cluster-vip` (the endpoint the DPU cluster is
+  joined at answers), both from the first site controller, which also reads the cluster with
+  `kubectl`. Before phase 5b nothing holds the VIP and there is no `bfb-registry`, so these two
+  cannot pass; a run without a scope leaves them out and reports
+  `deferred: needs --scope dpf-installed (after setup.sh phase 5b, before Core)`.
+- `core-installed` is for after `setup.sh` phase 6, with Core deployed: `fabric.dhcp.api-path`
+  and `fabric.dhcp.api-placement`. For the first, the first site controller
+  sends relayed DHCPDISCOVERs to `serviceVips.dhcp` with `python3`, in two steps. First one packet
+  whose vendor class is not valid UTF-8: the NICo DHCP hook rejects it at once, before it calls the
+  API, and a new log line in the `nico-dhcp` pod (read with `kubectl` on a site controller) shows it
+  reached the server; a packet that leaves no line is reported and goes no further. Then two packets
+  with a relay address no NICo segment has (`192.0.2.1`): the NICo API refuses them and nothing is
+  allocated. A gRPC status from the API in the log means the hook reached it; a transport, TLS or
+  timeout error, or no line within the hook's own timeouts, means it did not. The two steps tell a
+  packet that never reached the DHCP server from a hook that cannot reach the API. The check does
+  not show that a segment's own relay is configured (that needs a packet from inside the segment,
+  or the switch), and a controller that holds the VIP, or runs the DHCP pod, may send the packet
+  without it leaving the node. The controller needs `python3` and a kubeconfig.
+
+  `fabric.dhcp.api-placement` reads, with `kubectl` on a controller, the node of each `nico-dhcp`
+  pod and each `nico-api` pod. A DHCP pod reaches the API through the `nico-api` Service; when
+  every API pod runs on the node of the DHCP pod, that path never leaves the node, so
+  `fabric.dhcp.api-path` cannot show a fault in the pod network between nodes. The check warns and
+  prints the steps that put the pods on different nodes, with the real node and pod names: cordon
+  the node, delete the API pod, wait for the new one, run both checks again, uncordon. It only
+  reads; it never moves a pod, and the API restarts briefly when the operator follows the steps.
+
+  A run without a scope reports the checks as
+  `deferred: needs --scope core-installed (after setup.sh phase 6, with Core deployed)`.
+- `all` runs every check, the `dpf-installed` and `core-installed` ones included, whatever the stage
+  of the bring-up; a check that cannot pass yet fails or errors in its own result.
+- Every check outside the scope is reported as `deferred: outside --scope <name>`. A check
+  named with `--only` that the scope leaves out is an error that says so; run without `--scope`
+  to include it (the `dpf-installed` and `core-installed` checks need their scope, or `--scope all`).
+- `--only` runs the checks it names. The site definition's own checks run first, as for every run,
+  and their results are shown only when they block the run.
+- A check that runs from a site controller needs its tool there: `dig` for DNS, `python3` for NTP
+  and the DHCP sender, `ping` for the MTU and `curl` for the registry checks. A check from a
+  controller is the control plane's view: for DNS, NTP, the MTU and the registry it says what the
+  controller sees, not what a host in a managed segment sees; those are `ingest` checks.
+
+The checks that read a control-plane DPU (`fabric.default-route`, `fabric.bgp.sessions`,
+`fabric.bgp.leaf-password`, `fabric.evpn.peering`, `fabric.evpn.route-targets`,
+`fabric.bmc-segments.routes` and `fabric.uplinks.lldp`) need the DPU on the fabric.
+`fabric.bmc-segments.gateway` and `fabric.vip.return-path` read each site controller over SSH to its
+`hostName`; they need nothing placed in a segment. They read the DPU's OS over
+`siteControllers[].dpuSsh`, as a user that can `sudo` `crictl` (FRR runs in the `doca-hbn`
+container) and `lldpcli`, and a controller without `dpuSsh` is reported as deferred, not passed.
+`fabric.dpu.hostname` runs first and reports a machine whose own hostname does not resolve, which
+makes every `sudo` on it wait. With `no DPU` the FRR checks skip, since MetalLB peers with the ToRs,
+and the LLDP check reads the controller itself over its `hostName`.
+
+## Managed-host ingestion: what is validated
+
+The BMC of a managed host and its DPU OOB port ask NICo's DHCP server for an address through the
+relay on the gateway of their segment. Before any host is powered on, `nico-pre` checks the parts of
+that path it can reach without a host in the segment, from the staging host, the site controllers
+and their DPUs.
+
+Checked:
+
+- The NICo DHCP server answers on its VIP and its hook reaches the NICo API: `fabric.dhcp.api-path`
+  (`--scope core-installed`).
+- A DHCP request sent from the staging host to the gateway of each managed-host segment is
+  forwarded to the DHCP server: `stage.dhcp.relay-path` (`--scope core-installed`), the forward
+  leg of the path, provided the gateway forwards a request that arrives as a routed packet.
+- The prefix of each managed-host BMC segment is aligned and disjoint from every other prefix
+  (`config.consistency.prefixes`), and NICo's `deny_prefixes` covers it (`config.toml.rules`).
+- Routing to and from the segments: every site controller reaches the gateway of each segment
+  (`fabric.bmc-segments.gateway`), every control-plane DPU has a route covering each segment
+  (`fabric.bmc-segments.routes`), and the reply from each service VIP, the DHCP VIP included,
+  leaves each controller toward each segment by the planned next hop (`fabric.vip.return-path`).
+
+Not checked:
+
+- That each managed-host BMC segment is configured in NICo. The checks above compare the prefixes
+  they find, but nothing requires a `[networks.*]` table in NICo's configuration for each segment.
+- That a segment's DHCP relay is configured (helper address, Option 82, interfaces). A relay can be
+  seen only from inside the segment or on the switch; the `ingest` checks `ingest.admin-data.dhcp-relay`
+  and `ingest.mh-dpu-oob.dhcp-relay`, which would send a discover from a host in the segment and
+  from a DPU's OOB network, are planned for v2.7.
+- The path from the DHCP server back to a segment's gateway: `stage.dhcp.relay-path` sends
+  nothing back to its sender. It also needs the gateway to forward a request that arrives as a
+  routed packet; a relay configured per VLAN listens on its VLAN interface, not on the interfaces
+  where routed traffic arrives, and then the result is not validated. That path can be checked only
+  from a host in the segment.
+
+## The stage checklist: checks from the staging host
+
+`nico-pre stage` runs from the host `nico-pre` runs on, usually the staging host: that it can run
+`setup.sh` and reach what the deployment needs. `--scope core-installed` selects the checks that
+need Core deployed (after `setup.sh` phase 6); a run without it reports them as
+`deferred: needs --scope core-installed (after setup.sh phase 6, with Core deployed)`, and
+`--scope all` runs the whole table. `stage.reach.mh-oob-gateways` needs no Core: a run without a
+scope runs it, and `--scope core-installed` includes it with the two checks that need Core.
+
+`stage.dhcp.relay-path` sends from this host one client-style DHCPDISCOVER to the gateway of each
+`managedHostBmc` segment, with a vendor class that is not valid UTF-8 so that nothing is
+allocated; a new log line in the `nico-dhcp` pod shows that the gateway forwarded it to the DHCP
+server. It tests a contract: the gateway of each managed-host segment is reachable from the host
+`nico-pre` runs on and forwards a DHCP request that arrives as a routed packet to the DHCP
+server. A gateway whose packet leaves no line is reported as not validated, a warning: a gateway
+that does not forward routed requests and a broken path from it to the server look the same.
+Nothing is sent back, so the check does not show the path from the server to the gateway. This
+host needs `python3`, and a controller a kubeconfig.
+
+## The ingest checklist: checks from a vantage point
+
+`fabric` is the control-plane fabric: its checks run from the site controllers, their DPUs and
+`kubectl`. A check that needs a host inside a segment NICo manages is an `ingest` check, named
+`ingest.<vantage>.<name>`, where the vantage is the scope that selects it. The staging host, the
+control-plane hosts and the probes that send a packet to a gateway are not vantage points.
+
+A run of `nico-pre ingest` without a scope runs the checks that need no host: the expected
+machines, the credential sources and the BMC reach. The scoped checks are made on demand for a host
+that is stuck during ingestion; a run without their scope reports each as `deferred: needs --scope
+<name>`:
+
+| Scope | Runs from | Priority |
+| --- | --- | --- |
+| `admin-data` | a managed host in the admin network, the network a host is in until a tenant has it | high |
+| `admin-dpu-data` | the DPU of such a host | high |
+| `mh-dpu-oob` | the DPU of a managed host, over its OOB network | medium |
+| `mh-dpu-data` | the DPU of a managed host in a tenant network | low |
+| `mh-data` | a managed host in a tenant network | not a priority: the tenant's OS may not allow it |
+
+The checks of these scopes are registered in [`CHECKS.md`](CHECKS.md) and are planned for v2.7; none
+is implemented. The host to test will be given on the command line, with `--host` (planned, below), as the address
+the scope reaches: the host's own address for `admin-data` and `mh-data`, the DPU's OOB address for
+the three DPU scopes.
+
+### Planned: `--host`
+
+The scoped checks of `ingest` test one host at a time, on demand, so the host is given on the command
+line and not in the site definition (which describes the site, not an investigation). Not
+implemented; the design:
+
+- `nico-pre ingest --scope <vantage> --host <[user@]address> [--host ...]`. `--host` is repeatable
+  and required with a scope; without a scope it is refused. Every check of the scope runs once per
+  host.
+- The address is what the scope reaches over SSH: the host's own address for `admin-data` and
+  `mh-data`, the DPU's OOB address for `admin-dpu-data`, `mh-dpu-oob` and `mh-dpu-data`. A `user@`
+  is optional and otherwise the `ssh` configuration's user applies, as for `nico-pre run`.
+- A check keeps one result; its observed text names each host, as the `fabric` checks name each
+  controller. A host that cannot be reached is an error for that host and does not stop the others.
+- Passwords and host keys work as for the other checks: `NICO_PRE_SSH_PASSWORD_<DESTINATION>`, the
+  prompt, `--accept-new-host-keys`. The host must be one SSH hop from where `nico-pre` runs.
+- The inputs the checks compare with (segments, VIPs, ports) come from the site definition as they
+  do now; no per-host value is stored in it.
 
 ## Writing a check
 

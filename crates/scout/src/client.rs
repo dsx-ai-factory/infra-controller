@@ -39,6 +39,9 @@ pub(super) fn carbide_client_config(config: &Options) -> CarbideClientConfig {
 pub(super) async fn create_forge_client(
     config: &Options,
 ) -> CarbideClientResult<carbide_tls_client::CarbideClientT> {
+    if let Some(core) = &config.core_client {
+        return Ok(core.connection().await?);
+    }
     let client_config = carbide_client_config(config);
     let api_config = ApiConfig::new(&config.api, &client_config);
 

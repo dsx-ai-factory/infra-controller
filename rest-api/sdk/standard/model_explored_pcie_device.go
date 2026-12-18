@@ -320,17 +320,30 @@ func (o ExploredPCIeDevice) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *ExploredPCIeDevice) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{}
+	varExploredPCIeDevice := _ExploredPCIeDevice{}
 
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varExploredPCIeDevice)
 
 	if err != nil {
 		return err
+	}
+
+	*o = ExploredPCIeDevice(varExploredPCIeDevice)
+
+	return err
+}
+
+func (o *ExploredPCIeDevice) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into ExploredPCIeDevice")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -367,17 +380,13 @@ func (o *ExploredPCIeDevice) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	varExploredPCIeDevice := _ExploredPCIeDevice{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varExploredPCIeDevice)
-
+	err = newOneOfVariantDecoder(data, strict).Decode(&varExploredPCIeDevice)
 	if err != nil {
 		return err
 	}
 
 	*o = ExploredPCIeDevice(varExploredPCIeDevice)
-
-	return err
+	return nil
 }
 
 type NullableExploredPCIeDevice struct {

@@ -161,7 +161,7 @@ func (mv ManageInstanceType) UpdateInstanceTypeInCloud(ctx context.Context, site
 	// that the properties (metadata and capabilities) match and update cloud if not.
 
 	// Build some maps we'll need before we start a new transaction.
-	cloudCaps, _, err := macCapDAO.GetAll(ctx, nil, nil, []uuid.UUID{instanceType.ID}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, cwutil.GetPtr(cdbp.TotalLimit), nil)
+	cloudCaps, _, err := macCapDAO.GetAll(ctx, nil, cdbm.MachineCapabilityFilterInput{InstanceTypeIDs: []uuid.UUID{instanceType.ID}}, cdbp.PageInput{Limit: cwutil.GetPtr(cdbp.TotalLimit)}, nil)
 	if err != nil {
 		return fmt.Errorf("failed to get capabilitites for InstanceType in DB: %w", err)
 	}
