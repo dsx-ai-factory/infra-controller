@@ -594,22 +594,22 @@ struct SegmentRef {
 
 fn segments(sd: &SiteDef) -> Vec<(String, SegmentRef)> {
     let s = &sd.network.segments;
-    let mut out = vec![
-        (
-            "network.segments.admin".to_string(),
+    let mut out = vec![(
+        "network.segments.admin".to_string(),
+        SegmentRef {
+            prefix: s.admin.prefix,
+            gateway: s.admin.gateway,
+        },
+    )];
+    for (suffix, seg) in s.control_plane_oob_labelled() {
+        out.push((
+            format!("network.segments.controlPlaneOob{suffix}"),
             SegmentRef {
-                prefix: s.admin.prefix,
-                gateway: s.admin.gateway,
+                prefix: seg.prefix,
+                gateway: seg.gateway,
             },
-        ),
-        (
-            "network.segments.controlPlaneOob".to_string(),
-            SegmentRef {
-                prefix: s.control_plane_oob.prefix,
-                gateway: s.control_plane_oob.gateway,
-            },
-        ),
-    ];
+        ));
+    }
     for seg in &s.managed_host_bmc {
         out.push((
             format!("network.segments.managedHostBmc[{}]", seg.switch_name),
@@ -1331,47 +1331,6 @@ fn hosts(sd: &SiteDef, rows: &mut Vec<Row>) {
             .with_fix("correct the MAC or leave p0Mac out until post-power-cycle.sh fills it in"),
         );
     }
-
-    // Optional vantage points: when stated, every hostInband probe names a segment.
-    if let Some(probes) = &sd.hosts.probe_hosts {
-        let segments: HashSet<&str> = sd
-            .network
-            .segments
-            .host_inband
-            .iter()
-            .map(|s| s.name.as_str())
-            .collect();
-        let unknown: Vec<&str> = probes
-            .host_inband
-            .iter()
-            .map(|p| p.name.as_str())
-            .filter(|n| !segments.contains(n))
-            .collect();
-        if unknown.is_empty() {
-            rows.push(Row::pass(
-                "sitedef.hosts.probe-hosts",
-                "every hostInband probe names a hostInband segment",
-                format!(
-                    "{} hostInband probes{}",
-                    probes.host_inband.len(),
-                    if probes.admin.is_some() {
-                        ", one admin probe"
-                    } else {
-                        ""
-                    }
-                ),
-            ));
-        } else {
-            rows.push(
-                Row::fail(
-                    "sitedef.hosts.probe-hosts",
-                    "every hostInband probe names a hostInband segment",
-                    format!("no segment named {}", unknown.join(", ")),
-                )
-                .with_fix("use the segment's `name` from network.segments.hostInband"),
-            );
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1664,7 +1623,7 @@ mod tests {
         let rows = run(&sd, Register::builtin());
         let failures: Vec<_> = rows.iter().filter(|r| r.status != Status::Pass).collect();
         assert!(failures.is_empty(), "{failures:#?}");
-        assert_eq!(rows.len(), 17, "one pass row per invariant: {rows:#?}");
+        assert_eq!(rows.len(), 16, "one pass row per invariant: {rows:#?}");
     }
 
     /// Combinations the register supports must pass the gate: a reviewer found the
@@ -1974,12 +1933,60 @@ mod tests {
         );
     }
 
+    /// Several control-plane OOB segments join the gate's rows each under its own name: one
+    /// that overlaps another, or whose gateway is outside its prefix, is named by its prefix,
+    /// and two disjoint ones pass.
+    #[test]
+    fn several_control_plane_oob_segments_are_each_checked() {
+        let rows = |to: &str| {
+            let text = SAMPLE.replacen(
+                "controlPlaneOob: [{ prefix: 10.10.248.48/28, gateway: 10.10.248.62, mtu: 1500 }]",
+                to,
+                1,
+            );
+            assert_ne!(text, SAMPLE, "splice target missing");
+            let sd = parse(&text).expect("parses");
+            run(&sd, Register::builtin())
+        };
+        let fails = |rows: &[Row], id: &str| {
+            rows.iter()
+                .filter(|r| r.id == id && r.status == Status::Fail)
+                .map(|r| r.observed.clone())
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+        let ok = rows(
+            "controlPlaneOob: [{ prefix: 10.10.248.48/28, gateway: 10.10.248.62, mtu: 1500 }, { prefix: 10.10.249.48/28, gateway: 10.10.249.62, mtu: 1500 }]",
+        );
+        assert_eq!(fails(&ok, "sitedef.network.no-overlap"), "");
+        assert_eq!(fails(&ok, "sitedef.network.gateway-inside"), "");
+
+        let overlap = rows(
+            "controlPlaneOob: [{ prefix: 10.10.248.48/28, gateway: 10.10.248.62, mtu: 1500 }, { prefix: 10.10.248.48/29, gateway: 10.10.248.54, mtu: 1500 }]",
+        );
+        let said = fails(&overlap, "sitedef.network.no-overlap");
+        assert!(
+            said.contains("controlPlaneOob[10.10.248.48/28]")
+                && said.contains("controlPlaneOob[10.10.248.48/29]"),
+            "{said}"
+        );
+
+        let outside = rows(
+            "controlPlaneOob: [{ prefix: 10.10.248.48/28, gateway: 10.10.248.62, mtu: 1500 }, { prefix: 10.10.249.48/28, gateway: 10.10.250.1, mtu: 1500 }]",
+        );
+        let said = fails(&outside, "sitedef.network.gateway-inside");
+        assert!(
+            said.contains("network.segments.controlPlaneOob[10.10.249.48/28].gateway"),
+            "{said}"
+        );
+    }
+
     #[test]
     fn an_ipv6_gateway_on_the_last_or_zero_address_is_accepted() {
         for gateway in ["fd00:1::3", "fd00:1::"] {
             let text = SAMPLE.replacen(
-                "controlPlaneOob: { prefix: 10.10.248.48/28, gateway: 10.10.248.62, mtu: 1500 }",
-                &format!("controlPlaneOob: {{ prefix: \"fd00:1::/126\", gateway: \"{gateway}\", mtu: 1500 }}"),
+                "controlPlaneOob: [{ prefix: 10.10.248.48/28, gateway: 10.10.248.62, mtu: 1500 }]",
+                &format!("controlPlaneOob: [{{ prefix: \"fd00:1::/126\", gateway: \"{gateway}\", mtu: 1500 }}]"),
                 1,
             );
             assert_ne!(text, SAMPLE, "splice target missing");
@@ -2052,24 +2059,6 @@ mod tests {
             });
             assert!(hit, "{name}: {rows:#?}");
         }
-    }
-
-    #[test]
-    fn a_probe_on_an_unknown_segment_fails_the_gate() {
-        let text = SAMPLE.replacen(
-            "{ name: rack1, address: 10.10.72.250 }",
-            "{ name: rack9, address: 10.10.72.250 }",
-            1,
-        );
-        assert_ne!(text, SAMPLE, "splice target missing");
-        let sd = parse(&text).expect("parses");
-        let rows = run(&sd, Register::builtin());
-        let row = rows
-            .iter()
-            .find(|r| r.id == "sitedef.hosts.probe-hosts")
-            .expect("row");
-        assert_eq!(row.status, Status::Fail);
-        assert!(row.observed.contains("rack9"), "{}", row.observed);
     }
 
     #[test]

@@ -28,7 +28,7 @@ use carbide_uuid::machine::{
     HostMachineId, MachineId, MachineIdSource, MachineIdSubtype, MachineInterfaceId,
     PredictedHostMachineId, StableHostMachineId,
 };
-use carbide_uuid::nvlink::NvLinkDomainId;
+use carbide_uuid::nvlink::NvLinkFabricId;
 use db::WithTransaction;
 use futures_util::FutureExt;
 use model::hardware_info::{GpuPlatformInfo, HardwareInfo, MachineNvLinkInfo, NvLinkGpu};
@@ -755,8 +755,8 @@ pub(crate) async fn discover_machine(
 
         // The reconcile runs in a transaction of its own after this one has
         // committed, so its segment locks never follow a row lock held here. A
-        // host's first discovery runs it under the stable id, which a DPU
-        // discovery overlapping the rename could not see. Failures are counted and
+        // host's first discovery runs it under the stable id; overlapping DPU
+        // discovery reloads that identity after acquiring the Host link. Failures are counted and
         // never reject the committed discovery; a transient one flags the host's
         // BMC endpoint so the next Site Explorer iteration retries.
         let reconciled_host_machine_id = match (dpu_host_machine_id, &predicted_host_id) {
@@ -1127,7 +1127,7 @@ fn nvlink_info_from_gpu_platform_infos(
         .collect();
 
     Some(MachineNvLinkInfo {
-        domain_uuid: NvLinkDomainId::nil(),
+        domain_uuid: NvLinkFabricId::nil(),
         chassis_serial,
         gpus,
     })

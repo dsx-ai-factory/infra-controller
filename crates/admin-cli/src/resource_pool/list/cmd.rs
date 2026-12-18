@@ -84,6 +84,7 @@ fn inspection_row(pool: ResourcePoolInspection) -> Row {
     let backend_kind = match pool.backend_kind() {
         ResourcePoolBackendKind::Integrated => "Integrated",
         ResourcePoolBackendKind::Grpc => "gRPC",
+        ResourcePoolBackendKind::Postgres => "PostgreSQL",
         ResourcePoolBackendKind::Unspecified => "Unknown",
     };
     let backend = pool

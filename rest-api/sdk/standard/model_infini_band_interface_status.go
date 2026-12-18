@@ -45,15 +45,8 @@ func (v *InfiniBandInterfaceStatus) UnmarshalJSON(src []byte) error {
 	if err != nil {
 		return err
 	}
-	enumTypeValue := InfiniBandInterfaceStatus(value)
-	for _, existing := range AllowedInfiniBandInterfaceStatusEnumValues {
-		if existing == enumTypeValue {
-			*v = enumTypeValue
-			return nil
-		}
-	}
-
-	return fmt.Errorf("%+v is not a valid InfiniBandInterfaceStatus", value)
+	*v = InfiniBandInterfaceStatus(value)
+	return nil
 }
 
 // NewInfiniBandInterfaceStatusFromValue returns a pointer to a valid InfiniBandInterfaceStatus

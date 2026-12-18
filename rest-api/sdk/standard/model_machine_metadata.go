@@ -14,9 +14,7 @@ API version: 2.0.0
 package standard
 
 import (
-	"bytes"
 	"encoding/json"
-	"fmt"
 )
 
 // checks if the MachineMetadata type satisfies the MappedNullable interface at compile time
@@ -25,39 +23,31 @@ var _ MappedNullable = &MachineMetadata{}
 // MachineMetadata Describes metadata for various Machine components. Every field is present; unavailable DMI, BMC, and lifecycle data is null, while unavailable inventory and LLDP collections are empty arrays.
 type MachineMetadata struct {
 	// DMI data of the machine
-	DmiData NullableMachineDMIData `json:"dmiData"`
+	DmiData NullableMachineDMIData `json:"dmiData,omitempty"`
 	// BMC Info of the machine
-	BmcInfo NullableMachineBMCInfo `json:"bmcInfo"`
+	BmcInfo NullableMachineBMCInfo `json:"bmcInfo,omitempty"`
 	// GPU inventory reported for the Machine
-	Gpus []MachineGPUInfo `json:"gpus"`
+	Gpus []MachineGPUInfo `json:"gpus,omitempty"`
+	// Distinct SKU IDs of the Machine's GPUs, sorted, exactly as the host BMC reports them on its Redfish GPU chassis, for example `0x6C070000`. A GPU chassis has an ID that starts with `HGX_GPU_` and a model; chassis without a model are not GPUs. A blank SKU or `NA` is not listed. Lists SKUs without attributing them to GPUs, so it reports GB200 and GB300 boards, whose two GPUs share a serial number but report different SKUs. A GPU whose chassis reports no SKU adds no value, so a non-empty list does not show that every GPU reported one. Empty when the GPU SKUs are unknown: the host BMC has not been explored, or none of its GPU chassis reports a SKU.
+	GpuSkus []string `json:"gpuSkus,omitempty"`
 	// Disks reported by the Machine. Use model and serial to pick the disk for imageDisk when creating an image-based Operating System
-	Disks []MachineDisk `json:"disks"`
+	Disks []MachineDisk `json:"disks,omitempty"`
 	// List of Ethernet interfaces of the machine
-	NetworkInterfaces []MachineNetworkInterface `json:"networkInterfaces"`
+	NetworkInterfaces []MachineNetworkInterface `json:"networkInterfaces,omitempty"`
 	// List of InfiniBand interfaces of the machine
-	InfinibandInterfaces []MachineInfiniBandInterface `json:"infinibandInterfaces"`
+	InfinibandInterfaces []MachineInfiniBandInterface `json:"infinibandInterfaces,omitempty"`
 	// Lifecycle state details for the Machine
-	LifecycleState NullableMachineLifecycleState `json:"lifecycleState"`
+	LifecycleState NullableMachineLifecycleState `json:"lifecycleState,omitempty"`
 	// LLDP neighbors observed on the machine NICs, as last reported by the machine (scout or DPU agent). Empty when the machine has not reported any neighbors.
-	LldpNeighbors []MachineLldpNeighbor `json:"lldpNeighbors"`
+	LldpNeighbors []MachineLldpNeighbor `json:"lldpNeighbors,omitempty"`
 }
-
-type _MachineMetadata MachineMetadata
 
 // NewMachineMetadata instantiates a new MachineMetadata object
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewMachineMetadata(dmiData NullableMachineDMIData, bmcInfo NullableMachineBMCInfo, gpus []MachineGPUInfo, disks []MachineDisk, networkInterfaces []MachineNetworkInterface, infinibandInterfaces []MachineInfiniBandInterface, lifecycleState NullableMachineLifecycleState, lldpNeighbors []MachineLldpNeighbor) *MachineMetadata {
+func NewMachineMetadata() *MachineMetadata {
 	this := MachineMetadata{}
-	this.DmiData = dmiData
-	this.BmcInfo = bmcInfo
-	this.Gpus = gpus
-	this.Disks = disks
-	this.NetworkInterfaces = networkInterfaces
-	this.InfinibandInterfaces = infinibandInterfaces
-	this.LifecycleState = lifecycleState
-	this.LldpNeighbors = lldpNeighbors
 	return &this
 }
 
@@ -69,18 +59,16 @@ func NewMachineMetadataWithDefaults() *MachineMetadata {
 	return &this
 }
 
-// GetDmiData returns the DmiData field value
-// If the value is explicit nil, the zero value for MachineDMIData will be returned
+// GetDmiData returns the DmiData field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *MachineMetadata) GetDmiData() MachineDMIData {
-	if o == nil || o.DmiData.Get() == nil {
+	if o == nil || IsNil(o.DmiData.Get()) {
 		var ret MachineDMIData
 		return ret
 	}
-
 	return *o.DmiData.Get()
 }
 
-// GetDmiDataOk returns a tuple with the DmiData field value
+// GetDmiDataOk returns a tuple with the DmiData field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineMetadata) GetDmiDataOk() (*MachineDMIData, bool) {
@@ -90,23 +78,40 @@ func (o *MachineMetadata) GetDmiDataOk() (*MachineDMIData, bool) {
 	return o.DmiData.Get(), o.DmiData.IsSet()
 }
 
-// SetDmiData sets field value
+// HasDmiData returns a boolean if a field has been set.
+func (o *MachineMetadata) HasDmiData() bool {
+	if o != nil && o.DmiData.IsSet() {
+		return true
+	}
+
+	return false
+}
+
+// SetDmiData gets a reference to the given NullableMachineDMIData and assigns it to the DmiData field.
 func (o *MachineMetadata) SetDmiData(v MachineDMIData) {
 	o.DmiData.Set(&v)
 }
 
-// GetBmcInfo returns the BmcInfo field value
-// If the value is explicit nil, the zero value for MachineBMCInfo will be returned
+// SetDmiDataNil sets the value for DmiData to be an explicit nil
+func (o *MachineMetadata) SetDmiDataNil() {
+	o.DmiData.Set(nil)
+}
+
+// UnsetDmiData ensures that no value is present for DmiData, not even an explicit nil
+func (o *MachineMetadata) UnsetDmiData() {
+	o.DmiData.Unset()
+}
+
+// GetBmcInfo returns the BmcInfo field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *MachineMetadata) GetBmcInfo() MachineBMCInfo {
-	if o == nil || o.BmcInfo.Get() == nil {
+	if o == nil || IsNil(o.BmcInfo.Get()) {
 		var ret MachineBMCInfo
 		return ret
 	}
-
 	return *o.BmcInfo.Get()
 }
 
-// GetBmcInfoOk returns a tuple with the BmcInfo field value
+// GetBmcInfoOk returns a tuple with the BmcInfo field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineMetadata) GetBmcInfoOk() (*MachineBMCInfo, bool) {
@@ -116,119 +121,200 @@ func (o *MachineMetadata) GetBmcInfoOk() (*MachineBMCInfo, bool) {
 	return o.BmcInfo.Get(), o.BmcInfo.IsSet()
 }
 
-// SetBmcInfo sets field value
+// HasBmcInfo returns a boolean if a field has been set.
+func (o *MachineMetadata) HasBmcInfo() bool {
+	if o != nil && o.BmcInfo.IsSet() {
+		return true
+	}
+
+	return false
+}
+
+// SetBmcInfo gets a reference to the given NullableMachineBMCInfo and assigns it to the BmcInfo field.
 func (o *MachineMetadata) SetBmcInfo(v MachineBMCInfo) {
 	o.BmcInfo.Set(&v)
 }
 
-// GetGpus returns the Gpus field value
+// SetBmcInfoNil sets the value for BmcInfo to be an explicit nil
+func (o *MachineMetadata) SetBmcInfoNil() {
+	o.BmcInfo.Set(nil)
+}
+
+// UnsetBmcInfo ensures that no value is present for BmcInfo, not even an explicit nil
+func (o *MachineMetadata) UnsetBmcInfo() {
+	o.BmcInfo.Unset()
+}
+
+// GetGpus returns the Gpus field value if set, zero value otherwise.
 func (o *MachineMetadata) GetGpus() []MachineGPUInfo {
-	if o == nil {
+	if o == nil || IsNil(o.Gpus) {
 		var ret []MachineGPUInfo
 		return ret
 	}
-
 	return o.Gpus
 }
 
-// GetGpusOk returns a tuple with the Gpus field value
+// GetGpusOk returns a tuple with the Gpus field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 func (o *MachineMetadata) GetGpusOk() ([]MachineGPUInfo, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.Gpus) {
 		return nil, false
 	}
 	return o.Gpus, true
 }
 
-// SetGpus sets field value
+// HasGpus returns a boolean if a field has been set.
+func (o *MachineMetadata) HasGpus() bool {
+	if o != nil && !IsNil(o.Gpus) {
+		return true
+	}
+
+	return false
+}
+
+// SetGpus gets a reference to the given []MachineGPUInfo and assigns it to the Gpus field.
 func (o *MachineMetadata) SetGpus(v []MachineGPUInfo) {
 	o.Gpus = v
 }
 
-// GetDisks returns the Disks field value
+// GetGpuSkus returns the GpuSkus field value if set, zero value otherwise.
+func (o *MachineMetadata) GetGpuSkus() []string {
+	if o == nil || IsNil(o.GpuSkus) {
+		var ret []string
+		return ret
+	}
+	return o.GpuSkus
+}
+
+// GetGpuSkusOk returns a tuple with the GpuSkus field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+func (o *MachineMetadata) GetGpuSkusOk() ([]string, bool) {
+	if o == nil || IsNil(o.GpuSkus) {
+		return nil, false
+	}
+	return o.GpuSkus, true
+}
+
+// HasGpuSkus returns a boolean if a field has been set.
+func (o *MachineMetadata) HasGpuSkus() bool {
+	if o != nil && !IsNil(o.GpuSkus) {
+		return true
+	}
+
+	return false
+}
+
+// SetGpuSkus gets a reference to the given []string and assigns it to the GpuSkus field.
+func (o *MachineMetadata) SetGpuSkus(v []string) {
+	o.GpuSkus = v
+}
+
+// GetDisks returns the Disks field value if set, zero value otherwise.
 func (o *MachineMetadata) GetDisks() []MachineDisk {
-	if o == nil {
+	if o == nil || IsNil(o.Disks) {
 		var ret []MachineDisk
 		return ret
 	}
-
 	return o.Disks
 }
 
-// GetDisksOk returns a tuple with the Disks field value
+// GetDisksOk returns a tuple with the Disks field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 func (o *MachineMetadata) GetDisksOk() ([]MachineDisk, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.Disks) {
 		return nil, false
 	}
 	return o.Disks, true
 }
 
-// SetDisks sets field value
+// HasDisks returns a boolean if a field has been set.
+func (o *MachineMetadata) HasDisks() bool {
+	if o != nil && !IsNil(o.Disks) {
+		return true
+	}
+
+	return false
+}
+
+// SetDisks gets a reference to the given []MachineDisk and assigns it to the Disks field.
 func (o *MachineMetadata) SetDisks(v []MachineDisk) {
 	o.Disks = v
 }
 
-// GetNetworkInterfaces returns the NetworkInterfaces field value
+// GetNetworkInterfaces returns the NetworkInterfaces field value if set, zero value otherwise.
 func (o *MachineMetadata) GetNetworkInterfaces() []MachineNetworkInterface {
-	if o == nil {
+	if o == nil || IsNil(o.NetworkInterfaces) {
 		var ret []MachineNetworkInterface
 		return ret
 	}
-
 	return o.NetworkInterfaces
 }
 
-// GetNetworkInterfacesOk returns a tuple with the NetworkInterfaces field value
+// GetNetworkInterfacesOk returns a tuple with the NetworkInterfaces field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 func (o *MachineMetadata) GetNetworkInterfacesOk() ([]MachineNetworkInterface, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.NetworkInterfaces) {
 		return nil, false
 	}
 	return o.NetworkInterfaces, true
 }
 
-// SetNetworkInterfaces sets field value
+// HasNetworkInterfaces returns a boolean if a field has been set.
+func (o *MachineMetadata) HasNetworkInterfaces() bool {
+	if o != nil && !IsNil(o.NetworkInterfaces) {
+		return true
+	}
+
+	return false
+}
+
+// SetNetworkInterfaces gets a reference to the given []MachineNetworkInterface and assigns it to the NetworkInterfaces field.
 func (o *MachineMetadata) SetNetworkInterfaces(v []MachineNetworkInterface) {
 	o.NetworkInterfaces = v
 }
 
-// GetInfinibandInterfaces returns the InfinibandInterfaces field value
+// GetInfinibandInterfaces returns the InfinibandInterfaces field value if set, zero value otherwise.
 func (o *MachineMetadata) GetInfinibandInterfaces() []MachineInfiniBandInterface {
-	if o == nil {
+	if o == nil || IsNil(o.InfinibandInterfaces) {
 		var ret []MachineInfiniBandInterface
 		return ret
 	}
-
 	return o.InfinibandInterfaces
 }
 
-// GetInfinibandInterfacesOk returns a tuple with the InfinibandInterfaces field value
+// GetInfinibandInterfacesOk returns a tuple with the InfinibandInterfaces field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 func (o *MachineMetadata) GetInfinibandInterfacesOk() ([]MachineInfiniBandInterface, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.InfinibandInterfaces) {
 		return nil, false
 	}
 	return o.InfinibandInterfaces, true
 }
 
-// SetInfinibandInterfaces sets field value
+// HasInfinibandInterfaces returns a boolean if a field has been set.
+func (o *MachineMetadata) HasInfinibandInterfaces() bool {
+	if o != nil && !IsNil(o.InfinibandInterfaces) {
+		return true
+	}
+
+	return false
+}
+
+// SetInfinibandInterfaces gets a reference to the given []MachineInfiniBandInterface and assigns it to the InfinibandInterfaces field.
 func (o *MachineMetadata) SetInfinibandInterfaces(v []MachineInfiniBandInterface) {
 	o.InfinibandInterfaces = v
 }
 
-// GetLifecycleState returns the LifecycleState field value
-// If the value is explicit nil, the zero value for MachineLifecycleState will be returned
+// GetLifecycleState returns the LifecycleState field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *MachineMetadata) GetLifecycleState() MachineLifecycleState {
-	if o == nil || o.LifecycleState.Get() == nil {
+	if o == nil || IsNil(o.LifecycleState.Get()) {
 		var ret MachineLifecycleState
 		return ret
 	}
-
 	return *o.LifecycleState.Get()
 }
 
-// GetLifecycleStateOk returns a tuple with the LifecycleState field value
+// GetLifecycleStateOk returns a tuple with the LifecycleState field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineMetadata) GetLifecycleStateOk() (*MachineLifecycleState, bool) {
@@ -238,31 +324,58 @@ func (o *MachineMetadata) GetLifecycleStateOk() (*MachineLifecycleState, bool) {
 	return o.LifecycleState.Get(), o.LifecycleState.IsSet()
 }
 
-// SetLifecycleState sets field value
+// HasLifecycleState returns a boolean if a field has been set.
+func (o *MachineMetadata) HasLifecycleState() bool {
+	if o != nil && o.LifecycleState.IsSet() {
+		return true
+	}
+
+	return false
+}
+
+// SetLifecycleState gets a reference to the given NullableMachineLifecycleState and assigns it to the LifecycleState field.
 func (o *MachineMetadata) SetLifecycleState(v MachineLifecycleState) {
 	o.LifecycleState.Set(&v)
 }
 
-// GetLldpNeighbors returns the LldpNeighbors field value
+// SetLifecycleStateNil sets the value for LifecycleState to be an explicit nil
+func (o *MachineMetadata) SetLifecycleStateNil() {
+	o.LifecycleState.Set(nil)
+}
+
+// UnsetLifecycleState ensures that no value is present for LifecycleState, not even an explicit nil
+func (o *MachineMetadata) UnsetLifecycleState() {
+	o.LifecycleState.Unset()
+}
+
+// GetLldpNeighbors returns the LldpNeighbors field value if set, zero value otherwise.
 func (o *MachineMetadata) GetLldpNeighbors() []MachineLldpNeighbor {
-	if o == nil {
+	if o == nil || IsNil(o.LldpNeighbors) {
 		var ret []MachineLldpNeighbor
 		return ret
 	}
-
 	return o.LldpNeighbors
 }
 
-// GetLldpNeighborsOk returns a tuple with the LldpNeighbors field value
+// GetLldpNeighborsOk returns a tuple with the LldpNeighbors field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 func (o *MachineMetadata) GetLldpNeighborsOk() ([]MachineLldpNeighbor, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.LldpNeighbors) {
 		return nil, false
 	}
 	return o.LldpNeighbors, true
 }
 
-// SetLldpNeighbors sets field value
+// HasLldpNeighbors returns a boolean if a field has been set.
+func (o *MachineMetadata) HasLldpNeighbors() bool {
+	if o != nil && !IsNil(o.LldpNeighbors) {
+		return true
+	}
+
+	return false
+}
+
+// SetLldpNeighbors gets a reference to the given []MachineLldpNeighbor and assigns it to the LldpNeighbors field.
 func (o *MachineMetadata) SetLldpNeighbors(v []MachineLldpNeighbor) {
 	o.LldpNeighbors = v
 }
@@ -277,64 +390,34 @@ func (o MachineMetadata) MarshalJSON() ([]byte, error) {
 
 func (o MachineMetadata) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
-	toSerialize["dmiData"] = o.DmiData.Get()
-	toSerialize["bmcInfo"] = o.BmcInfo.Get()
-	toSerialize["gpus"] = o.Gpus
-	toSerialize["disks"] = o.Disks
-	toSerialize["networkInterfaces"] = o.NetworkInterfaces
-	toSerialize["infinibandInterfaces"] = o.InfinibandInterfaces
-	toSerialize["lifecycleState"] = o.LifecycleState.Get()
-	toSerialize["lldpNeighbors"] = o.LldpNeighbors
+	if o.DmiData.IsSet() {
+		toSerialize["dmiData"] = o.DmiData.Get()
+	}
+	if o.BmcInfo.IsSet() {
+		toSerialize["bmcInfo"] = o.BmcInfo.Get()
+	}
+	if !IsNil(o.Gpus) {
+		toSerialize["gpus"] = o.Gpus
+	}
+	if !IsNil(o.GpuSkus) {
+		toSerialize["gpuSkus"] = o.GpuSkus
+	}
+	if !IsNil(o.Disks) {
+		toSerialize["disks"] = o.Disks
+	}
+	if !IsNil(o.NetworkInterfaces) {
+		toSerialize["networkInterfaces"] = o.NetworkInterfaces
+	}
+	if !IsNil(o.InfinibandInterfaces) {
+		toSerialize["infinibandInterfaces"] = o.InfinibandInterfaces
+	}
+	if o.LifecycleState.IsSet() {
+		toSerialize["lifecycleState"] = o.LifecycleState.Get()
+	}
+	if !IsNil(o.LldpNeighbors) {
+		toSerialize["lldpNeighbors"] = o.LldpNeighbors
+	}
 	return toSerialize, nil
-}
-
-func (o *MachineMetadata) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"dmiData",
-		"bmcInfo",
-		"gpus",
-		"disks",
-		"networkInterfaces",
-		"infinibandInterfaces",
-		"lifecycleState",
-		"lldpNeighbors",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	nullableRequiredProperties := map[string]struct{}{
-		"dmiData":        {},
-		"bmcInfo":        {},
-		"lifecycleState": {},
-	}
-	for _, requiredProperty := range requiredProperties {
-		_, nullable := nullableRequiredProperties[requiredProperty]
-		if value, exists := allProperties[requiredProperty]; !exists || (value == nil && !nullable) {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
-	varMachineMetadata := _MachineMetadata{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varMachineMetadata)
-
-	if err != nil {
-		return err
-	}
-
-	*o = MachineMetadata(varMachineMetadata)
-
-	return err
 }
 
 type NullableMachineMetadata struct {

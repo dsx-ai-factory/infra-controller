@@ -382,9 +382,10 @@ async fn send_all_to_response(
     let history = match history_result {
         Ok(lines) => lines,
         Err(error) => {
-            let _ = response_tx
+            response_tx
                 .send(Err(Status::internal(error.to_string())))
-                .await;
+                .await
+                .ok();
             return;
         }
     };
@@ -486,12 +487,12 @@ pub(crate) async fn spawn(
                             carbide_authn::validate_x509_certificate(leaf.as_ref()).ok()
                         })
                         .map(|id| Arc::<str>::from(id.to_string()));
-                    let _ = tx
-                        .send(Ok(AuthorizedTlsStream {
-                            inner,
-                            identity: PeerIdentity(identity),
-                        }))
-                        .await;
+                    tx.send(Ok(AuthorizedTlsStream {
+                        inner,
+                        identity: PeerIdentity(identity),
+                    }))
+                    .await
+                    .ok();
                 });
             }
         }
@@ -541,8 +542,8 @@ pub(crate) async fn spawn(
             {
                 tracing::error!(%error, "private console-log API stopped");
             }
-            let _ = accept_task.await;
-            let _ = reload_task.await;
+            accept_task.await.ok();
+            reload_task.await.ok();
         }
     });
     Ok(Handle {

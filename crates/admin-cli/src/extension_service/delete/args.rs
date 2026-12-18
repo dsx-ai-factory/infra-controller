@@ -18,15 +18,18 @@
 use clap::Parser;
 
 #[derive(Parser, Debug)]
+#[command(
+    long_about = "Delete an extension service or selected Kubernetes Pod versions. The initial request fails while an instance retains an active or terminating attachment to the service or, for Kubernetes Pod services, to one of the selected versions. For a Kubernetes Pod service, Core commits the version or service deletion before the command returns, then attempts to delete stored registry credentials for the deleted versions. The command still succeeds if credential cleanup fails. For a DPF Helm chart service, \"Delete successful\" confirms that Core accepted the request. Cleanup continues asynchronously, and the service remains visible until cleanup completes. Use extension-service show to monitor deletion."
+)]
 #[command(after_long_help = "\
 EXAMPLES:
 
 Delete an entire extension service (all versions):
     $ nico-admin-cli extension-service delete --id 12345678-1234-5678-90ab-cdef01234567
 
-Delete only specific versions, keeping the rest:
+Delete selected KubernetesPod versions (substitute returned version strings):
     $ nico-admin-cli extension-service delete --id 12345678-1234-5678-90ab-cdef01234567 \
-    --versions 1.0,1.1
+    --versions V1-T1761856992374052,V2-T1761856992374053
 
 ")]
 pub(crate) struct Args {
@@ -36,7 +39,7 @@ pub(crate) struct Args {
     #[clap(
         short = 'v',
         long,
-        help = "Version strings to delete (optional, leave empty to keep all versions)",
+        help = "Version strings to delete (omit to delete all versions). For a Kubernetes Pod service, a well-formed version string that does not exactly match an existing version deletes nothing, and the command still succeeds. For a DPF Helm chart service, supply at most one full `V1-T<timestamp>` string. Core ignores its timestamp.",
         value_delimiter = ','
     )]
     versions: Vec<String>,

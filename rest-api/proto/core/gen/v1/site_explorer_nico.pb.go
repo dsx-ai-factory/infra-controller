@@ -1159,9 +1159,11 @@ func (x *ExploredEndpointList) GetEndpoints() []*ExploredEndpoint {
 }
 
 type ExploredManagedHostSearchFilter struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Include the compact host/DPU associations with the IDs.
+	IncludeManagedHosts bool `protobuf:"varint,1,opt,name=include_managed_hosts,json=includeManagedHosts,proto3" json:"include_managed_hosts,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *ExploredManagedHostSearchFilter) Reset() {
@@ -1194,12 +1196,21 @@ func (*ExploredManagedHostSearchFilter) Descriptor() ([]byte, []int) {
 	return file_site_explorer_nico_proto_rawDescGZIP(), []int{12}
 }
 
+func (x *ExploredManagedHostSearchFilter) GetIncludeManagedHosts() bool {
+	if x != nil {
+		return x.IncludeManagedHosts
+	}
+	return false
+}
+
 type ExploredManagedHostIdList struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// host bmc IP address is used as an ID
-	HostIds       []string `protobuf:"bytes,1,rep,name=host_ids,json=hostIds,proto3" json:"host_ids,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	HostIds []string `protobuf:"bytes,1,rep,name=host_ids,json=hostIds,proto3" json:"host_ids,omitempty"`
+	// Present when include_managed_hosts was requested, including for an empty result.
+	ManagedHostList *ExploredManagedHostList `protobuf:"bytes,2,opt,name=managed_host_list,json=managedHostList,proto3,oneof" json:"managed_host_list,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *ExploredManagedHostIdList) Reset() {
@@ -1235,6 +1246,13 @@ func (*ExploredManagedHostIdList) Descriptor() ([]byte, []int) {
 func (x *ExploredManagedHostIdList) GetHostIds() []string {
 	if x != nil {
 		return x.HostIds
+	}
+	return nil
+}
+
+func (x *ExploredManagedHostIdList) GetManagedHostList() *ExploredManagedHostList {
+	if x != nil {
+		return x.ManagedHostList
 	}
 	return nil
 }
@@ -2959,10 +2977,13 @@ const file_site_explorer_nico_proto_rawDesc = "" +
 	"\x1dExploredEndpointsByIdsRequest\x12!\n" +
 	"\fendpoint_ids\x18\x01 \x03(\tR\vendpointIds\"U\n" +
 	"\x14ExploredEndpointList\x12=\n" +
-	"\tendpoints\x18\x01 \x03(\v2\x1f.site_explorer.ExploredEndpointR\tendpoints\"!\n" +
-	"\x1fExploredManagedHostSearchFilter\"6\n" +
+	"\tendpoints\x18\x01 \x03(\v2\x1f.site_explorer.ExploredEndpointR\tendpoints\"U\n" +
+	"\x1fExploredManagedHostSearchFilter\x122\n" +
+	"\x15include_managed_hosts\x18\x01 \x01(\bR\x13includeManagedHosts\"\xa5\x01\n" +
 	"\x19ExploredManagedHostIdList\x12\x19\n" +
-	"\bhost_ids\x18\x01 \x03(\tR\ahostIds\"=\n" +
+	"\bhost_ids\x18\x01 \x03(\tR\ahostIds\x12W\n" +
+	"\x11managed_host_list\x18\x02 \x01(\v2&.site_explorer.ExploredManagedHostListH\x00R\x0fmanagedHostList\x88\x01\x01B\x14\n" +
+	"\x12_managed_host_list\"=\n" +
 	" ExploredManagedHostsByIdsRequest\x12\x19\n" +
 	"\bhost_ids\x18\x01 \x03(\tR\ahostIds\"b\n" +
 	"\x17ExploredManagedHostList\x12G\n" +
@@ -3239,30 +3260,31 @@ var file_site_explorer_nico_proto_depIdxs = []int32{
 	11, // 14: site_explorer.SiteExplorationReport.last_run:type_name -> site_explorer.SiteExplorerLastRun
 	11, // 15: site_explorer.SiteExplorerLastRunResponse.last_run:type_name -> site_explorer.SiteExplorerLastRun
 	6,  // 16: site_explorer.ExploredEndpointList.endpoints:type_name -> site_explorer.ExploredEndpoint
-	8,  // 17: site_explorer.ExploredManagedHostList.managed_hosts:type_name -> site_explorer.ExploredManagedHost
-	0,  // 18: site_explorer.ExploredMlxDevice.device_kind:type_name -> site_explorer.MlxDeviceKind
-	1,  // 19: site_explorer.ExploredMlxDevice.nic_mode:type_name -> site_explorer.NicMode
-	20, // 20: site_explorer.ExploredMlxDeviceList.devices:type_name -> site_explorer.ExploredMlxDevice
-	1,  // 21: site_explorer.ComputerSystemAttributes.nic_mode:type_name -> site_explorer.NicMode
-	25, // 22: site_explorer.ComputerSystem.attributes:type_name -> site_explorer.ComputerSystemAttributes
-	28, // 23: site_explorer.ComputerSystem.ethernet_interfaces:type_name -> site_explorer.EthernetInterface
-	37, // 24: site_explorer.ComputerSystem.pcie_devices:type_name -> site_explorer.PCIeDevice
-	2,  // 25: site_explorer.ComputerSystem.power_state:type_name -> site_explorer.ComputerSystemPowerState
-	39, // 26: site_explorer.ComputerSystem.boot_order:type_name -> site_explorer.BootOrder
-	28, // 27: site_explorer.Manager.ethernet_interfaces:type_name -> site_explorer.EthernetInterface
-	30, // 28: site_explorer.Chassis.network_adapters:type_name -> site_explorer.NetworkAdapter
-	32, // 29: site_explorer.Service.inventories:type_name -> site_explorer.Inventory
-	36, // 30: site_explorer.MachineSetupStatus.diffs:type_name -> site_explorer.MachineSetupDiff
-	34, // 31: site_explorer.MachineSetupStatus.evaluated_boot_interface:type_name -> site_explorer.MachineBootInterfaceTarget
-	35, // 32: site_explorer.MachineBootInterfaceTarget.pair:type_name -> site_explorer.MachineBootInterfacePair
-	38, // 33: site_explorer.PCIeDevice.status:type_name -> site_explorer.SystemStatus
-	40, // 34: site_explorer.BootOrder.boot_order:type_name -> site_explorer.BootOption
-	3,  // 35: site_explorer.LockdownStatus.status:type_name -> site_explorer.InternalLockdownStatus
-	36, // [36:36] is the sub-list for method output_type
-	36, // [36:36] is the sub-list for method input_type
-	36, // [36:36] is the sub-list for extension type_name
-	36, // [36:36] is the sub-list for extension extendee
-	0,  // [0:36] is the sub-list for field type_name
+	19, // 17: site_explorer.ExploredManagedHostIdList.managed_host_list:type_name -> site_explorer.ExploredManagedHostList
+	8,  // 18: site_explorer.ExploredManagedHostList.managed_hosts:type_name -> site_explorer.ExploredManagedHost
+	0,  // 19: site_explorer.ExploredMlxDevice.device_kind:type_name -> site_explorer.MlxDeviceKind
+	1,  // 20: site_explorer.ExploredMlxDevice.nic_mode:type_name -> site_explorer.NicMode
+	20, // 21: site_explorer.ExploredMlxDeviceList.devices:type_name -> site_explorer.ExploredMlxDevice
+	1,  // 22: site_explorer.ComputerSystemAttributes.nic_mode:type_name -> site_explorer.NicMode
+	25, // 23: site_explorer.ComputerSystem.attributes:type_name -> site_explorer.ComputerSystemAttributes
+	28, // 24: site_explorer.ComputerSystem.ethernet_interfaces:type_name -> site_explorer.EthernetInterface
+	37, // 25: site_explorer.ComputerSystem.pcie_devices:type_name -> site_explorer.PCIeDevice
+	2,  // 26: site_explorer.ComputerSystem.power_state:type_name -> site_explorer.ComputerSystemPowerState
+	39, // 27: site_explorer.ComputerSystem.boot_order:type_name -> site_explorer.BootOrder
+	28, // 28: site_explorer.Manager.ethernet_interfaces:type_name -> site_explorer.EthernetInterface
+	30, // 29: site_explorer.Chassis.network_adapters:type_name -> site_explorer.NetworkAdapter
+	32, // 30: site_explorer.Service.inventories:type_name -> site_explorer.Inventory
+	36, // 31: site_explorer.MachineSetupStatus.diffs:type_name -> site_explorer.MachineSetupDiff
+	34, // 32: site_explorer.MachineSetupStatus.evaluated_boot_interface:type_name -> site_explorer.MachineBootInterfaceTarget
+	35, // 33: site_explorer.MachineBootInterfaceTarget.pair:type_name -> site_explorer.MachineBootInterfacePair
+	38, // 34: site_explorer.PCIeDevice.status:type_name -> site_explorer.SystemStatus
+	40, // 35: site_explorer.BootOrder.boot_order:type_name -> site_explorer.BootOption
+	3,  // 36: site_explorer.LockdownStatus.status:type_name -> site_explorer.InternalLockdownStatus
+	37, // [37:37] is the sub-list for method output_type
+	37, // [37:37] is the sub-list for method input_type
+	37, // [37:37] is the sub-list for extension type_name
+	37, // [37:37] is the sub-list for extension extendee
+	0,  // [0:37] is the sub-list for field type_name
 }
 
 func init() { file_site_explorer_nico_proto_init() }
@@ -3278,6 +3300,7 @@ func file_site_explorer_nico_proto_init() {
 	file_site_explorer_nico_proto_msgTypes[6].OneofWrappers = []any{}
 	file_site_explorer_nico_proto_msgTypes[7].OneofWrappers = []any{}
 	file_site_explorer_nico_proto_msgTypes[8].OneofWrappers = []any{}
+	file_site_explorer_nico_proto_msgTypes[13].OneofWrappers = []any{}
 	file_site_explorer_nico_proto_msgTypes[16].OneofWrappers = []any{}
 	file_site_explorer_nico_proto_msgTypes[21].OneofWrappers = []any{}
 	file_site_explorer_nico_proto_msgTypes[22].OneofWrappers = []any{}

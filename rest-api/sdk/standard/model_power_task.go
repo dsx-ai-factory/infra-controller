@@ -409,48 +409,6 @@ func (o PowerTask) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *PowerTask) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"id",
-		"rackId",
-		"operation",
-		"overrideReadinessCheck",
-		"targets",
-		"targetsError",
-		"status",
-		"created",
-		"updated",
-		"started",
-		"relevance",
-		"waitingContext",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	nullableRequiredProperties := map[string]struct{}{
-		"rackId":         {},
-		"targets":        {},
-		"targetsError":   {},
-		"created":        {},
-		"updated":        {},
-		"started":        {},
-		"waitingContext": {},
-	}
-	for _, requiredProperty := range requiredProperties {
-		_, nullable := nullableRequiredProperties[requiredProperty]
-		if value, exists := allProperties[requiredProperty]; !exists || (value == nil && !nullable) {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varPowerTask := _PowerTask{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -463,6 +421,61 @@ func (o *PowerTask) UnmarshalJSON(data []byte) (err error) {
 	*o = PowerTask(varPowerTask)
 
 	return err
+}
+
+func (o *PowerTask) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"id",
+		"operation",
+		"overrideReadinessCheck",
+		"status",
+		"relevance",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into PowerTask")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["rackId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "rackId")
+	}
+	if _, exists := allProperties["targets"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "targets")
+	}
+	if _, exists := allProperties["targetsError"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "targetsError")
+	}
+	if _, exists := allProperties["created"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "created")
+	}
+	if _, exists := allProperties["updated"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "updated")
+	}
+	if _, exists := allProperties["started"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "started")
+	}
+	if _, exists := allProperties["waitingContext"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "waitingContext")
+	}
+
+	varPowerTask := _PowerTask{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varPowerTask)
+	if err != nil {
+		return err
+	}
+
+	*o = PowerTask(varPowerTask)
+	return nil
 }
 
 type NullablePowerTask struct {

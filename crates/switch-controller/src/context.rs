@@ -15,8 +15,11 @@
  * limitations under the License.
  */
 
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
+use async_trait::async_trait;
 use bmc_backend::{BackendBmc, BmcConnectError, BmcConnector};
 use carbide_credential_rotation::RotationGate;
 use carbide_health_metrics::PerObjectMetricsRegistry;
@@ -32,6 +35,45 @@ use state_controller::state_handler::{
 use crate::metrics::SwitchMetrics;
 
 pub struct SwitchStateHandlerContextObjects {}
+
+/// Checks that a switch's NVOS answers on the network.
+#[async_trait]
+pub trait NvosProber: Send + Sync {
+    /// Returns `Err(reason)` when `ip` is not reachable.
+    async fn probe(&self, ip: IpAddr) -> Result<(), String>;
+}
+
+/// TCP connect to the NVOS management port. A listening port does not prove the
+/// services behind it are ready.
+pub struct TcpNvosProber {
+    pub port: u16,
+    pub timeout: Duration,
+}
+
+#[async_trait]
+impl NvosProber for TcpNvosProber {
+    async fn probe(&self, ip: IpAddr) -> Result<(), String> {
+        let addr = SocketAddr::new(ip, self.port);
+        match tokio::time::timeout(self.timeout, tokio::net::TcpStream::connect(addr)).await {
+            Ok(Ok(_stream)) => Ok(()),
+            Ok(Err(error)) => Err(format!("connect to {addr} failed: {error}")),
+            Err(_) => Err(format!(
+                "connect to {addr} timed out after {:?}",
+                self.timeout
+            )),
+        }
+    }
+}
+
+/// Treats every NVOS as reachable, for sites with reachability checks disabled.
+pub struct SkipNvosProbe;
+
+#[async_trait]
+impl NvosProber for SkipNvosProbe {
+    async fn probe(&self, _ip: IpAddr) -> Result<(), String> {
+        Ok(())
+    }
+}
 
 #[derive(Clone)]
 pub struct SwitchStateHandlerServices {
@@ -54,6 +96,8 @@ pub struct SwitchStateHandlerServices {
     /// a Ready switch never enters `RotatingBmc` on its own; the operator
     /// force-converge escape hatch still works regardless.
     pub bmc_rotation_enabled: bool,
+    /// Gates certificate bring-up on NVOS being reachable.
+    pub nvos_prober: Arc<dyn NvosProber>,
 }
 
 impl SwitchStateHandlerServices {

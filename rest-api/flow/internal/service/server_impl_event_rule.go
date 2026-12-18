@@ -419,6 +419,8 @@ func eventRuleStatusError(defaultCode codes.Code, err error) error {
 
 	code := defaultCode
 	switch {
+	case errors.Is(err, eventrule.ErrRuleNameConflict):
+		return status.Error(codes.AlreadyExists, eventrule.ErrRuleNameConflict.Error())
 	case errors.Is(err, eventrule.ErrInvalidRuleInput):
 		code = codes.InvalidArgument
 	case errors.Is(err, eventrule.ErrRuleTargetNotFound):

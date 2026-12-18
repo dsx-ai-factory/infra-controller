@@ -24,6 +24,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 use tracing::Instrument;
 
+use super::mlx_device_report;
 use crate::CarbideError;
 use crate::api::{Api, ScoutStreamType, log_request_data};
 use crate::handlers::utils::convert_and_log_machine_id;
@@ -112,15 +113,25 @@ pub(crate) async fn scout_stream(
                         },
                     ),
                 ) = message.payload.as_ref()
-                && let Err(error) =
-                    super::mlx_device_report::persist(&pool, authenticated, report).await
             {
-                tracing::warn!(
-                    machine_id = %authenticated,
-                    observed_at = ?report.timestamp,
-                    error = %error,
-                    "Failed to retain MLX observation; forwarding Scout response"
-                );
+                let Some(result) = cancel_token
+                    .run_until_cancelled(mlx_device_report::retain_admin_snapshot(
+                        &pool,
+                        authenticated,
+                        report,
+                    ))
+                    .await
+                else {
+                    break;
+                };
+                if let Err(error) = result {
+                    tracing::warn!(
+                        machine_id = %authenticated,
+                        observed_at = ?report.timestamp,
+                        error = %error,
+                        "Failed to retain MLX observation; forwarding Scout response"
+                    );
+                }
             }
             // A matching completed command may outlive its original API caller.
             if let Some(authenticated) = authenticated_machine_id {

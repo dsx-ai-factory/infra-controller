@@ -3,15 +3,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use bmc_platform::{DriverOutcome, Firmware, FirmwareUpload, OpCx, PlatformError};
 use nv_redfish::core::Bmc;
+use nv_redfish::schema::software_inventory::SoftwareInventory;
 use nv_redfish::update_service::{
     MultipartUpdateParameters, MultipartUpdateParametersWithApplyTime, OperationApplyTime,
 };
 
 use crate::firmware::standard::StandardFirmware;
-use crate::firmware::support::{RedfishFirmwareExt as _, require_multipart_push};
+use crate::firmware::support::{RedfishFirmwareExt as _, VersionRepair};
 
 /// Lenovo XCC: the image picks its own target, and the update is forced and
 /// applies at once.
@@ -28,8 +31,7 @@ impl<B: Bmc> Firmware<B> for XccFirmware {
         cx: &OpCx<'_, B>,
         upload: FirmwareUpload,
     ) -> Result<DriverOutcome, PlatformError> {
-        let service = cx.update_service().await?;
-        require_multipart_push(&service)?;
+        let service = cx.multipart_update_service().await?;
         let parameters = MultipartUpdateParametersWithApplyTime {
             parameters: MultipartUpdateParameters::builder()
                 .with_targets(Vec::new())
@@ -39,5 +41,20 @@ impl<B: Bmc> Firmware<B> for XccFirmware {
         };
         cx.multipart_upload(&service, upload, &parameters, Vec::new())
             .await
+    }
+
+    /// XCC prefixes most versions with the last two characters of the build
+    /// ID and a dash; the version is what follows the last dash.
+    async fn inventory_member(
+        &self,
+        cx: &OpCx<'_, B>,
+        member: &str,
+    ) -> Result<Arc<SoftwareInventory>, PlatformError> {
+        let version = VersionRepair(|version| {
+            version
+                .rsplit_once('-')
+                .map_or(version, |(_, version)| version)
+        });
+        cx.firmware_inventory_member(member, &version).await
     }
 }

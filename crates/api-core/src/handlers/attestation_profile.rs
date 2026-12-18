@@ -69,13 +69,13 @@ struct AttestationProfileChanged {
     policy_document: Option<String>,
 }
 
-/// The identity recorded against a profile edit.
+/// The identity recorded against a profile edit or a standing waiver.
 ///
 /// Authentication appends `TrustedCertificate` alongside whichever principal
 /// the credential minted, so the first principal that is not that marker is the
 /// caller. A chain that minted nothing but was itself trusted leaves the marker
 /// as the only honest answer.
-fn updated_by(auth_context: Option<&AuthContext>) -> String {
+pub(crate) fn updated_by(auth_context: Option<&AuthContext>) -> String {
     auth_context
         .and_then(|context| {
             context

@@ -17,54 +17,18 @@
 name: Ansible Collection CI
 
 on:
+  # Called by rest-ci.yml (which gates on the ansible_ci path filter and
+  # feeds rest-ci-pass, so the full suite runs on PRs and in the merge
+  # queue); workflow_dispatch keeps manual runs possible.
+  workflow_call:
   workflow_dispatch:
-  # Same-repository pull requests run directly; fork PRs are vetted and
-  # mirrored by copy-pr-bot to pull-request/<number>, which the push trigger
-  # below covers.
-  pull_request:
-    paths:
-      - '.github/workflows/ansible-ci.yml'
-      - '.github/workflows/ansible-publish.yml'
-      - 'Makefile'
-      - 'rest-api/openapi/spec.yaml'
-      - 'contrib/tools/generate/**'
-      - 'contrib/ansible/**'
-      - '!contrib/contrib/ansible/plugins/modules/**'
-      - 'docs/automation/ansible/**'
-      - 'docs/index.yml'
-  push:
-    branches:
-      - main
-      - "pull-request/[0-9]+"
-    paths:
-      - '.github/workflows/ansible-ci.yml'
-      - '.github/workflows/ansible-publish.yml'
-      - 'Makefile'
-      - 'rest-api/openapi/spec.yaml'
-      - 'contrib/tools/generate/**'
-      - 'contrib/ansible/**'
-      - '!contrib/contrib/ansible/plugins/modules/**'
-      - 'docs/automation/ansible/**'
-      - 'docs/index.yml'
 
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ (github.event_name == 'push' && github.run_attempt == '1' && startsWith(github.ref, 'refs/heads/pull-request/') && format('ansible-pr-{0}', github.ref_name)) || (github.event_name == 'pull_request' && format('ansible-pr-{0}', github.event.pull_request.number)) || format('ansible-run-{0}-{1}', github.run_id, github.run_attempt) }}
-  cancel-in-progress: ${{ (github.event_name == 'push' && github.run_attempt == '1' && startsWith(github.ref, 'refs/heads/pull-request/')) || github.event_name == 'pull_request' }}
-
 jobs:
   ansible-generate-check:
     name: Generate and validate Ansible collection
-    # Fork pull_request heads are untrusted: without this guard the job would
-    # check out and run the fork's Makefile, generator, and tests on the
-    # self-hosted runner before copy-pr-bot vetting. Fork PRs reach the
-    # pull-request/<number> mirror branches via the push trigger.
-    if: >-
-      github.event_name == 'workflow_dispatch'
-      || github.event_name == 'push'
-      || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: linux-amd64-cpu4
     steps:
       - name: Checkout code
@@ -110,18 +74,16 @@ jobs:
 
       - name: Verify committed generated metadata is in sync
         run: |
-          # Module docs are build artifacts (gitignored); only the small
-          # committed metadata is drift-checked: the docs/index.yml Module
-          # Reference navigation, collection metadata, and sanity ignores.
-          git add -A docs/index.yml \
-            contrib/ansible/galaxy.yml contrib/ansible/meta/runtime.yml contrib/ansible/tests/sanity
-          git diff --cached --exit-code -- \
-            docs/index.yml \
-            contrib/ansible/galaxy.yml \
-            contrib/ansible/meta/runtime.yml \
-            contrib/ansible/tests/sanity \
-            || { echo "ERROR: generated Ansible metadata is out of sync with rest-api/openapi/spec.yaml."; \
-                 echo "Run 'make ansible' and commit the regenerated files."; exit 1; }
+          # Collection metadata (galaxy.yml, runtime.yml, sanity ignores) and
+          # module docs are untracked build artifacts; the only committed
+          # generated surface is the docs/index.yml Module Reference
+          # navigation. The REST lane enforces the same check in
+          # rest-lint-and-test.yml so spec changes cannot merge over a stale
+          # navigation.
+          git add -A docs/index.yml
+          git diff --cached --exit-code -- docs/index.yml \
+            || { echo "ERROR: the docs/index.yml Module Reference navigation is out of sync with rest-api/openapi/spec.yaml."; \
+                 echo "Run 'make ansible' and commit the regenerated docs/index.yml."; exit 1; }
 
       - name: Verify module doc pages were generated
         run: |

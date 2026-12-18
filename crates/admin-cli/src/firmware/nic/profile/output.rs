@@ -170,6 +170,7 @@ mod tests {
         let (writer, reader) = tokio::io::duplex(64);
         drop(reader);
         let mut ctx = RuntimeContext {
+            color_output: false,
             api_client: ApiClient(CarbideApiClient::new(
                 &ApiConfig::new("http://127.0.0.1:1", &CarbideClientConfig::default()),
                 carbide_instrument::Instrumentation::noop(),

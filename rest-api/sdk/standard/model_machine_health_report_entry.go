@@ -28,13 +28,13 @@ type MachineHealthReportEntry struct {
 	// Health report source.
 	Source string `json:"source"`
 	// Person or system that triggered this health report.
-	TriggeredBy *string `json:"triggeredBy,omitempty"`
+	TriggeredBy NullableString `json:"triggeredBy"`
 	// Date/time when the health report was observed.
-	ObservedAt *time.Time `json:"observedAt,omitempty"`
+	ObservedAt NullableTime `json:"observedAt"`
 	// Results from successful health probes for the Machine.
-	Successes []MachineHealthProbeSuccess `json:"successes,omitempty"`
+	Successes []MachineHealthProbeSuccess `json:"successes"`
 	// Results from failed health probes for the Machine.
-	Alerts []MachineHealthProbeAlert `json:"alerts,omitempty"`
+	Alerts []MachineHealthProbeAlert `json:"alerts"`
 	// How this health report was updated
 	Mode string `json:"mode"`
 }
@@ -45,9 +45,13 @@ type _MachineHealthReportEntry MachineHealthReportEntry
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewMachineHealthReportEntry(source string, mode string) *MachineHealthReportEntry {
+func NewMachineHealthReportEntry(source string, triggeredBy NullableString, observedAt NullableTime, successes []MachineHealthProbeSuccess, alerts []MachineHealthProbeAlert, mode string) *MachineHealthReportEntry {
 	this := MachineHealthReportEntry{}
 	this.Source = source
+	this.TriggeredBy = triggeredBy
+	this.ObservedAt = observedAt
+	this.Successes = successes
+	this.Alerts = alerts
 	this.Mode = mode
 	return &this
 }
@@ -84,81 +88,71 @@ func (o *MachineHealthReportEntry) SetSource(v string) {
 	o.Source = v
 }
 
-// GetTriggeredBy returns the TriggeredBy field value if set, zero value otherwise.
+// GetTriggeredBy returns the TriggeredBy field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineHealthReportEntry) GetTriggeredBy() string {
-	if o == nil || IsNil(o.TriggeredBy) {
+	if o == nil || o.TriggeredBy.Get() == nil {
 		var ret string
 		return ret
 	}
-	return *o.TriggeredBy
+
+	return *o.TriggeredBy.Get()
 }
 
-// GetTriggeredByOk returns a tuple with the TriggeredBy field value if set, nil otherwise
+// GetTriggeredByOk returns a tuple with the TriggeredBy field value
 // and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineHealthReportEntry) GetTriggeredByOk() (*string, bool) {
-	if o == nil || IsNil(o.TriggeredBy) {
+	if o == nil {
 		return nil, false
 	}
-	return o.TriggeredBy, true
+	return o.TriggeredBy.Get(), o.TriggeredBy.IsSet()
 }
 
-// HasTriggeredBy returns a boolean if a field has been set.
-func (o *MachineHealthReportEntry) HasTriggeredBy() bool {
-	if o != nil && !IsNil(o.TriggeredBy) {
-		return true
-	}
-
-	return false
-}
-
-// SetTriggeredBy gets a reference to the given string and assigns it to the TriggeredBy field.
+// SetTriggeredBy sets field value
 func (o *MachineHealthReportEntry) SetTriggeredBy(v string) {
-	o.TriggeredBy = &v
+	o.TriggeredBy.Set(&v)
 }
 
-// GetObservedAt returns the ObservedAt field value if set, zero value otherwise.
+// GetObservedAt returns the ObservedAt field value
+// If the value is explicit nil, the zero value for time.Time will be returned
 func (o *MachineHealthReportEntry) GetObservedAt() time.Time {
-	if o == nil || IsNil(o.ObservedAt) {
+	if o == nil || o.ObservedAt.Get() == nil {
 		var ret time.Time
 		return ret
 	}
-	return *o.ObservedAt
+
+	return *o.ObservedAt.Get()
 }
 
-// GetObservedAtOk returns a tuple with the ObservedAt field value if set, nil otherwise
+// GetObservedAtOk returns a tuple with the ObservedAt field value
 // and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineHealthReportEntry) GetObservedAtOk() (*time.Time, bool) {
-	if o == nil || IsNil(o.ObservedAt) {
+	if o == nil {
 		return nil, false
 	}
-	return o.ObservedAt, true
+	return o.ObservedAt.Get(), o.ObservedAt.IsSet()
 }
 
-// HasObservedAt returns a boolean if a field has been set.
-func (o *MachineHealthReportEntry) HasObservedAt() bool {
-	if o != nil && !IsNil(o.ObservedAt) {
-		return true
-	}
-
-	return false
-}
-
-// SetObservedAt gets a reference to the given time.Time and assigns it to the ObservedAt field.
+// SetObservedAt sets field value
 func (o *MachineHealthReportEntry) SetObservedAt(v time.Time) {
-	o.ObservedAt = &v
+	o.ObservedAt.Set(&v)
 }
 
-// GetSuccesses returns the Successes field value if set, zero value otherwise.
+// GetSuccesses returns the Successes field value
+// If the value is explicit nil, the zero value for []MachineHealthProbeSuccess will be returned
 func (o *MachineHealthReportEntry) GetSuccesses() []MachineHealthProbeSuccess {
-	if o == nil || IsNil(o.Successes) {
+	if o == nil {
 		var ret []MachineHealthProbeSuccess
 		return ret
 	}
+
 	return o.Successes
 }
 
-// GetSuccessesOk returns a tuple with the Successes field value if set, nil otherwise
-// and a boolean to check if the value has been set.
+// GetSuccessesOk returns a tuple with the Successes field value
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *MachineHealthReportEntry) GetSuccessesOk() ([]MachineHealthProbeSuccess, bool) {
 	if o == nil || IsNil(o.Successes) {
 		return nil, false
@@ -166,31 +160,24 @@ func (o *MachineHealthReportEntry) GetSuccessesOk() ([]MachineHealthProbeSuccess
 	return o.Successes, true
 }
 
-// HasSuccesses returns a boolean if a field has been set.
-func (o *MachineHealthReportEntry) HasSuccesses() bool {
-	if o != nil && !IsNil(o.Successes) {
-		return true
-	}
-
-	return false
-}
-
-// SetSuccesses gets a reference to the given []MachineHealthProbeSuccess and assigns it to the Successes field.
+// SetSuccesses sets field value
 func (o *MachineHealthReportEntry) SetSuccesses(v []MachineHealthProbeSuccess) {
 	o.Successes = v
 }
 
-// GetAlerts returns the Alerts field value if set, zero value otherwise.
+// GetAlerts returns the Alerts field value
+// If the value is explicit nil, the zero value for []MachineHealthProbeAlert will be returned
 func (o *MachineHealthReportEntry) GetAlerts() []MachineHealthProbeAlert {
-	if o == nil || IsNil(o.Alerts) {
+	if o == nil {
 		var ret []MachineHealthProbeAlert
 		return ret
 	}
+
 	return o.Alerts
 }
 
-// GetAlertsOk returns a tuple with the Alerts field value if set, nil otherwise
-// and a boolean to check if the value has been set.
+// GetAlertsOk returns a tuple with the Alerts field value
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *MachineHealthReportEntry) GetAlertsOk() ([]MachineHealthProbeAlert, bool) {
 	if o == nil || IsNil(o.Alerts) {
 		return nil, false
@@ -198,16 +185,7 @@ func (o *MachineHealthReportEntry) GetAlertsOk() ([]MachineHealthProbeAlert, boo
 	return o.Alerts, true
 }
 
-// HasAlerts returns a boolean if a field has been set.
-func (o *MachineHealthReportEntry) HasAlerts() bool {
-	if o != nil && !IsNil(o.Alerts) {
-		return true
-	}
-
-	return false
-}
-
-// SetAlerts gets a reference to the given []MachineHealthProbeAlert and assigns it to the Alerts field.
+// SetAlerts sets field value
 func (o *MachineHealthReportEntry) SetAlerts(v []MachineHealthProbeAlert) {
 	o.Alerts = v
 }
@@ -247,45 +225,15 @@ func (o MachineHealthReportEntry) MarshalJSON() ([]byte, error) {
 func (o MachineHealthReportEntry) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
 	toSerialize["source"] = o.Source
-	if !IsNil(o.TriggeredBy) {
-		toSerialize["triggeredBy"] = o.TriggeredBy
-	}
-	if !IsNil(o.ObservedAt) {
-		toSerialize["observedAt"] = o.ObservedAt
-	}
-	if !IsNil(o.Successes) {
-		toSerialize["successes"] = o.Successes
-	}
-	if !IsNil(o.Alerts) {
-		toSerialize["alerts"] = o.Alerts
-	}
+	toSerialize["triggeredBy"] = o.TriggeredBy.Get()
+	toSerialize["observedAt"] = o.ObservedAt.Get()
+	toSerialize["successes"] = o.Successes
+	toSerialize["alerts"] = o.Alerts
 	toSerialize["mode"] = o.Mode
 	return toSerialize, nil
 }
 
 func (o *MachineHealthReportEntry) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"source",
-		"mode",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varMachineHealthReportEntry := _MachineHealthReportEntry{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -298,6 +246,49 @@ func (o *MachineHealthReportEntry) UnmarshalJSON(data []byte) (err error) {
 	*o = MachineHealthReportEntry(varMachineHealthReportEntry)
 
 	return err
+}
+
+func (o *MachineHealthReportEntry) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"source",
+		"mode",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into MachineHealthReportEntry")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["triggeredBy"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "triggeredBy")
+	}
+	if _, exists := allProperties["observedAt"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "observedAt")
+	}
+	if _, exists := allProperties["successes"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "successes")
+	}
+	if _, exists := allProperties["alerts"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "alerts")
+	}
+
+	varMachineHealthReportEntry := _MachineHealthReportEntry{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMachineHealthReportEntry)
+	if err != nil {
+		return err
+	}
+
+	*o = MachineHealthReportEntry(varMachineHealthReportEntry)
+	return nil
 }
 
 type NullableMachineHealthReportEntry struct {

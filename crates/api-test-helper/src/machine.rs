@@ -20,8 +20,10 @@ use std::time;
 
 use carbide_uuid::machine::MachineId;
 use eyre::ContextCompat;
+use rpc::forge::admin_power_control_request::SystemPowerControl;
 use rpc::forge::{
-    AdminForceDeleteMachineRequest, AdminForceDeleteMachineResponse, Machine, MachinesByIdsRequest,
+    AdminForceDeleteMachineRequest, AdminForceDeleteMachineResponse, AdminPowerControlRequest,
+    Machine, MachinesByIdsRequest,
 };
 
 use crate::api_client;
@@ -38,6 +40,21 @@ pub async fn force_delete(
         client.admin_force_delete_machine(request).await
     })
     .await
+}
+
+/// Force-restarts a machine through Core and its configured BMC.
+pub async fn restart(addrs: &[SocketAddr], machine_id: MachineId) -> eyre::Result<()> {
+    api_client::call(addrs, "AdminPowerControl", |mut client| async move {
+        client
+            .admin_power_control(AdminPowerControlRequest {
+                machine_id: Some(machine_id.to_string()),
+                action: SystemPowerControl::ForceRestart as i32,
+                ..Default::default()
+            })
+            .await
+    })
+    .await?;
+    Ok(())
 }
 
 pub async fn get_by_id(addrs: &[SocketAddr], machine_id: &MachineId) -> eyre::Result<Box<Machine>> {

@@ -247,15 +247,17 @@ config:
       ## install path it can be set to e.g. `carbide-api`). DPUs reach
       ## this URL via the nameservers IP below.
       nicoApiUrl: ""
-      ## Optional PXE service URL for Kea hooks, separate from the firmware
-      ## boot-image URL. Empty or omitted leaves nico-pxe-service-url unset.
-      ## Passed unchanged; the hook rejects values longer than 245 bytes.
-      ## _NOTE_ Kea advertises this URL over DHCPv4 and, when requested, DHCPv6.
-      ## IPv4 client adoption is tracked in:
-      ## iPXE: https://github.com/dsx-ai-factory/infra-controller/issues/9290
-      ## Scout: https://github.com/dsx-ai-factory/infra-controller/issues/9292
-      ## qcow-imager: https://github.com/dsx-ai-factory/infra-controller/issues/9293
-      ## Ubuntu/DGX OS: https://github.com/dsx-ai-factory/infra-controller/issues/9294
+      ## Optional base URL for the PXE service used by Kea hooks
+      ## (e.g. "http://pxe.example:8080"). If empty or omitted,
+      ## nico-pxe-service-url is left unset. Passed unchanged; the hook
+      ## rejects values longer than 245 bytes.
+      ## When set, this value overrides:
+      ##   - The default DHCPv4 HTTP boot base URL derived from
+      ##     provisioningServer; per-host booturl redirects still take precedence.
+      ## Kea also advertises this URL over DHCPv4 and, when requested, DHCPv6.
+      ## It does not override numeric DHCPv4 next-server (still
+      ## provisioningServer) or the DHCPv6 firmware boot URL (still
+      ## dhcp.v6ProvisioningServer or per-host booturl).
       nicoPxeServiceUrl: ""
       ## DHCPv4 hook metrics bind address and port; match metrics.port for Service scraping.
       nicoMetricsEndpoint: "[::]:1089"
@@ -272,8 +274,13 @@ config:
       ## externalService LoadBalancer IPs (or a site-local NTP service
       ## if you're disabling the bundled nico-ntp subchart).
       ntpServer: "REPLACE_WITH_NICO_NTP_VIPS"
-      ## PXE / boot-artifact server IP. Operators MUST override in
-      ## site values. Set to nico-pxe externalService LoadBalancer IP.
+      ## PXE / boot-artifact server IPv4 address. Operators MUST override in
+      ## site values. Set to the nico-pxe externalService LoadBalancer IP.
+      ## Used for numeric DHCPv4 next-server (siaddr) and, when nicoPxeServiceUrl
+      ## is empty or omitted, to build the default DHCPv4 HTTP boot URL
+      ## (http://<provisioningServer>:8080/public/blobs/internal/<arch>/ipxe.efi).
+      ## Setting nicoPxeServiceUrl overrides that HTTP boot base URL while
+      ## keeping provisioningServer as next-server.
       provisioningServer: "REPLACE_WITH_NICO_PXE_VIP"
 
     ## DHCPv4 subnets. IDs must match the existing Kea lease associations.

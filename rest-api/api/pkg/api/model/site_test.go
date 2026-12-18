@@ -28,7 +28,7 @@ func TestAPISite_OpenAPISchema(t *testing.T) {
 	schema, err := compiler.Compile("site-response.json#/components/schemas/Site")
 	require.NoError(t, err)
 
-	unset := NewAPISite(cdbm.Site{Name: "test-site", Status: cdbm.SiteStatusPending}, nil, nil)
+	unset := NewAPISite(cdbm.Site{Name: "test-site", Status: cdbm.SiteStatusPending}, nil, nil, false)
 	populated := unset
 	populated.Location = &APISiteLocation{City: "San Jose", State: "CA", Country: "USA"}
 	populated.Contact = &APISiteContact{Email: "contact@example.com"}
@@ -58,9 +58,10 @@ func TestAPISite_OpenAPISchema(t *testing.T) {
 
 func TestNewAPISite(t *testing.T) {
 	type args struct {
-		dbs   cdbm.Site
-		dbsds []cdbm.StatusDetail
-		ts    *cdbm.TenantSite
+		dbs                       cdbm.Site
+		dbsds                     []cdbm.StatusDetail
+		ts                        *cdbm.TenantSite
+		includeProviderSiteFields bool
 	}
 
 	ip := cdbm.InfrastructureProvider{
@@ -128,8 +129,9 @@ func TestNewAPISite(t *testing.T) {
 		{
 			name: "get new APISite by Provider",
 			args: args{
-				dbs:   dbs,
-				dbsds: dbsds,
+				includeProviderSiteFields: true,
+				dbs:                       dbs,
+				dbsds:                     dbsds,
 			},
 			want: APISite{
 				ID:                       dbs.ID.String(),
@@ -188,8 +190,6 @@ func TestNewAPISite(t *testing.T) {
 				},
 				SiteControllerVersion:         dbs.SiteControllerVersion,
 				SiteAgentVersion:              dbs.SiteAgentVersion,
-				RegistrationToken:             dbs.RegistrationToken,
-				RegistrationTokenExpiration:   dbs.RegistrationTokenExpiration,
 				SerialConsoleHostname:         dbs.SerialConsoleHostname,
 				IsSerialConsoleEnabled:        dbs.IsSerialConsoleEnabled,
 				SerialConsoleIdleTimeout:      dbs.SerialConsoleIdleTimeout,
@@ -213,10 +213,52 @@ func TestNewAPISite(t *testing.T) {
 				},
 			},
 		},
+		{
+			name: "get new APISite by Provider that is also a Tenant of the Site",
+			args: args{
+				includeProviderSiteFields: true,
+				dbs:                       dbs,
+				dbsds:                     dbsds,
+				ts:                        &ts,
+			},
+			want: APISite{
+				ID:                       dbs.ID.String(),
+				Name:                     dbs.Name,
+				Description:              dbs.Description,
+				Org:                      dbs.Org,
+				InfrastructureProviderID: dbs.InfrastructureProviderID.String(),
+				InfrastructureProvider: &APIInfrastructureProviderSummary{
+					Org:            ip.Org,
+					OrgDisplayName: ip.OrgDisplayName,
+				},
+				SiteControllerVersion:         dbs.SiteControllerVersion,
+				SiteAgentVersion:              dbs.SiteAgentVersion,
+				RegistrationToken:             dbs.RegistrationToken,
+				RegistrationTokenExpiration:   dbs.RegistrationTokenExpiration,
+				SerialConsoleHostname:         dbs.SerialConsoleHostname,
+				IsSerialConsoleEnabled:        dbs.IsSerialConsoleEnabled,
+				SerialConsoleIdleTimeout:      dbs.SerialConsoleIdleTimeout,
+				SerialConsoleMaxSessionLength: dbs.SerialConsoleMaxSessionLength,
+				IsSerialConsoleSSHKeysEnabled: cutil.GetPtr(ts.EnableSerialConsole),
+				Capabilities:                  siteConfigToAPISiteCapabilities(dbs.Config),
+				IsOnline:                      true,
+				Status:                        dbs.Status,
+				StatusHistory: []APIStatusDetail{
+					{
+						Status:  dbsds[0].Status,
+						Message: dbsds[0].Message,
+						Created: dbsds[0].Created,
+						Updated: dbsds[0].Updated,
+					},
+				},
+				Created: dbs.Created,
+				Updated: dbs.Updated,
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := NewAPISite(tt.args.dbs, tt.args.dbsds, tt.args.ts)
+			got := NewAPISite(tt.args.dbs, tt.args.dbsds, tt.args.ts, tt.args.includeProviderSiteFields)
 			assert.Equal(t, tt.want.ID, got.ID)
 			assert.Equal(t, tt.want.Name, got.Name)
 			assert.Equal(t, tt.want.Description, got.Description)
@@ -225,10 +267,8 @@ func TestNewAPISite(t *testing.T) {
 			assert.Equal(t, tt.want.InfrastructureProvider, got.InfrastructureProvider)
 			assert.Equal(t, tt.want.SiteControllerVersion, got.SiteControllerVersion)
 			assert.Equal(t, tt.want.SiteAgentVersion, got.SiteAgentVersion)
-			if tt.args.ts == nil {
-				assert.Equal(t, tt.want.RegistrationToken, got.RegistrationToken)
-				assert.Equal(t, tt.want.RegistrationTokenExpiration, got.RegistrationTokenExpiration)
-			}
+			assert.Equal(t, tt.want.RegistrationToken, got.RegistrationToken)
+			assert.Equal(t, tt.want.RegistrationTokenExpiration, got.RegistrationTokenExpiration)
 			assert.Equal(t, *tt.want.SerialConsoleHostname, *got.SerialConsoleHostname)
 			assert.Equal(t, tt.want.IsSerialConsoleEnabled, got.IsSerialConsoleEnabled)
 			assert.Equal(t, *tt.want.SerialConsoleIdleTimeout, *got.SerialConsoleIdleTimeout)
@@ -330,11 +370,9 @@ func TestAPISiteUpdateRequest_Validate(t *testing.T) {
 		Capabilities                  *APISiteCapabilitiesUpdateRequest
 	}
 	tests := []struct {
-		name       string
-		fields     fields
-		isProvider bool
-		isTenant   bool
-		wantErr    bool
+		name    string
+		fields  fields
+		wantErr bool
 	}{
 		{
 			name: "validate update request success when requested by Provider",
@@ -344,8 +382,7 @@ func TestAPISiteUpdateRequest_Validate(t *testing.T) {
 				SerialConsoleHostname:  cutil.GetPtr("nico.acme.com"),
 				RenewRegistrationToken: cutil.GetPtr(true),
 			},
-			isProvider: true,
-			wantErr:    false,
+			wantErr: false,
 		},
 		{
 			name:    "validate update request success, no changes",
@@ -360,8 +397,7 @@ func TestAPISiteUpdateRequest_Validate(t *testing.T) {
 				SerialConsoleIdleTimeout:      cutil.GetPtr(10),
 				SerialConsoleMaxSessionLength: cutil.GetPtr(20),
 			},
-			isProvider: true,
-			wantErr:    false,
+			wantErr: false,
 		},
 		{
 			name: "validate update request failure, invalid serial console params specified",
@@ -369,54 +405,21 @@ func TestAPISiteUpdateRequest_Validate(t *testing.T) {
 				SerialConsoleIdleTimeout:      cutil.GetPtr(-1),
 				SerialConsoleMaxSessionLength: cutil.GetPtr(0),
 			},
-			isProvider: true,
-			wantErr:    true,
+			wantErr: true,
 		},
 		{
 			name: "validate update request failure, Tenant serial console param specified by Provider",
 			fields: fields{
 				IsSerialConsoleSSHKeysEnabled: cutil.GetPtr(true),
 			},
-			isProvider: true,
-			wantErr:    true,
+			wantErr: true,
 		},
 		{
 			name: "validate update request success, serial console host name can be cleared",
 			fields: fields{
 				SerialConsoleHostname: cutil.GetPtr(""),
 			},
-			isProvider: true,
-			wantErr:    false,
-		},
-		{
-			name: "validate update request failure, Tenant configuring this value is no longer supported",
-			fields: fields{
-				IsSerialConsoleSSHKeysEnabled: cutil.GetPtr(true),
-			},
-			isTenant: true,
-			wantErr:  true,
-		},
-		{
-			name: "validate update request failure, Tenant changing Provider specific attributes not allowed",
-			fields: fields{
-				Name:                   cutil.GetPtr("test-site"),
-				Description:            cutil.GetPtr("Test Site Description"),
-				SerialConsoleHostname:  cutil.GetPtr("nico.acme.com"),
-				IsSerialConsoleEnabled: cutil.GetPtr(true),
-				RenewRegistrationToken: cutil.GetPtr(true),
-			},
-			isTenant: true,
-			wantErr:  true,
-		},
-		{
-			name: "validate update request failure, Tenant configuring capabilities not allowed",
-			fields: fields{
-				Capabilities: &APISiteCapabilitiesUpdateRequest{
-					NativeNetworking: cutil.GetPtr(true),
-				},
-			},
-			isTenant: true,
-			wantErr:  true,
+			wantErr: false,
 		},
 		{
 			name: "validate update request success, Provider configuring capabilities",
@@ -425,8 +428,7 @@ func TestAPISiteUpdateRequest_Validate(t *testing.T) {
 					NativeNetworking: cutil.GetPtr(false),
 				},
 			},
-			isProvider: true,
-			wantErr:    false,
+			wantErr: false,
 		},
 		{
 			name: "validate update request success, Provider enabling DPS power management",
@@ -435,8 +437,7 @@ func TestAPISiteUpdateRequest_Validate(t *testing.T) {
 					DPSPowerManagement: cutil.GetPtr(true),
 				},
 			},
-			isProvider: true,
-			wantErr:    false,
+			wantErr: false,
 		},
 		{
 			name: "validate update request success, Provider disabling DPS power management",
@@ -445,8 +446,7 @@ func TestAPISiteUpdateRequest_Validate(t *testing.T) {
 					DPSPowerManagement: cutil.GetPtr(false),
 				},
 			},
-			isProvider: true,
-			wantErr:    false,
+			wantErr: false,
 		},
 		{
 			name: "validate update request failure, Provider disabling inventory-managed Flow",
@@ -455,8 +455,7 @@ func TestAPISiteUpdateRequest_Validate(t *testing.T) {
 					Flow: cutil.GetPtr(false),
 				},
 			},
-			isProvider: true,
-			wantErr:    true,
+			wantErr: true,
 		},
 		{
 			name: "validate update request failure, Provider enabling inventory-managed Flow",
@@ -465,8 +464,7 @@ func TestAPISiteUpdateRequest_Validate(t *testing.T) {
 					Flow: cutil.GetPtr(true),
 				},
 			},
-			isProvider: true,
-			wantErr:    true,
+			wantErr: true,
 		},
 		{
 			name: "validate update request failure, Provider disabling inventory capability",
@@ -475,8 +473,7 @@ func TestAPISiteUpdateRequest_Validate(t *testing.T) {
 					VpcSlaac: cutil.GetPtr(false),
 				},
 			},
-			isProvider: true,
-			wantErr:    true,
+			wantErr: true,
 		},
 		{
 			name: "validate update request failure, Provider enabling inventory capability",
@@ -485,8 +482,7 @@ func TestAPISiteUpdateRequest_Validate(t *testing.T) {
 					VpcSlaac: cutil.GetPtr(true),
 				},
 			},
-			isProvider: true,
-			wantErr:    true,
+			wantErr: true,
 		},
 		{
 			name: "validate update request failure, Provider disabling inventory-managed NVLink partition",
@@ -495,8 +491,7 @@ func TestAPISiteUpdateRequest_Validate(t *testing.T) {
 					NVLinkPartition: cutil.GetPtr(false),
 				},
 			},
-			isProvider: true,
-			wantErr:    true,
+			wantErr: true,
 		},
 		{
 			name: "validate update request failure, Provider enabling inventory-managed NVLink partition",
@@ -505,8 +500,7 @@ func TestAPISiteUpdateRequest_Validate(t *testing.T) {
 					NVLinkPartition: cutil.GetPtr(true),
 				},
 			},
-			isProvider: true,
-			wantErr:    true,
+			wantErr: true,
 		},
 	}
 	for _, tt := range tests {
@@ -522,7 +516,7 @@ func TestAPISiteUpdateRequest_Validate(t *testing.T) {
 				IsSerialConsoleSSHKeysEnabled: tt.fields.IsSerialConsoleSSHKeysEnabled,
 				Capabilities:                  tt.fields.Capabilities,
 			}
-			err := asur.Validate(tt.isProvider, tt.isTenant)
+			err := asur.Validate()
 
 			if tt.wantErr {
 				require.Error(t, err)

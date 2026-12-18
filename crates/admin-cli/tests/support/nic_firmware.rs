@@ -58,8 +58,10 @@ pub(super) struct ConcurrentStatePages {
 pub(super) struct CommandOptions {
     pub(super) max_find_by_ids: u32,
     pub(super) request_timeout_secs: Option<u64>,
-    // Version stalls only the runtime-config read, leaving connection setup usable.
-    pub(super) pending_body_method: Option<&'static str>,
+    // Stall the final scripted call. For Version, stall the runtime-config read only.
+    pub(super) pending_final_body_method: Option<&'static str>,
+    // Deliver the scripted message for this method, then withhold the terminal status.
+    pub(super) pending_trailers_method: Option<&'static str>,
     pub(super) runtime_config_error: Option<tonic::Code>,
     pub(super) unordered_state_pages: bool,
     pub(super) concurrent_state_pages: Option<ConcurrentStatePages>,
@@ -70,7 +72,8 @@ impl Default for CommandOptions {
         Self {
             max_find_by_ids: 1,
             request_timeout_secs: None,
-            pending_body_method: None,
+            pending_final_body_method: None,
+            pending_trailers_method: None,
             runtime_config_error: None,
             unordered_state_pages: false,
             concurrent_state_pages: None,
@@ -123,7 +126,8 @@ pub(super) async fn run_command_with_options(
                     let compact_page_barrier = compact_page_barrier.clone();
                     async move {
                         let method = request.uri().path().to_string();
-                        let mut pending_body = options.pending_body_method == Some(method.as_str());
+                        let mut pending_body =
+                            options.pending_final_body_method == Some(method.as_str());
                         let body = request
                             .into_body()
                             .collect()
@@ -171,6 +175,7 @@ pub(super) async fn run_command_with_options(
                             } else {
                                 pending.pop_front()
                             };
+                            pending_body &= pending.is_empty();
                             exchange
                                 .map(|exchange| exchange.response)
                                 .unwrap_or_else(|| Err(Status::internal("unexpected RPC")))
@@ -203,7 +208,9 @@ pub(super) async fn run_command_with_options(
                                 )
                                 .expect("valid pending gRPC response")
                         } else {
-                            grpc_response(response).map(BodyExt::boxed)
+                            let pending_trailers =
+                                options.pending_trailers_method == Some(method.as_str());
+                            grpc_response(response, pending_trailers).map(BodyExt::boxed)
                         };
                         Ok::<_, Infallible>(response)
                     }
@@ -282,7 +289,10 @@ pub(super) async fn run_command_with_options(
 /// `grpc_response` builds success and failure trailers for the real transport.
 fn grpc_response(
     reply: Result<Vec<u8>, Status>,
+    pending_trailers: bool,
 ) -> Response<impl hyper::body::Body<Data = Bytes, Error = Infallible>> {
+    use futures::StreamExt;
+
     let mut trailers = hyper::HeaderMap::new();
     let mut frames = Vec::new();
     match reply {
@@ -302,10 +312,15 @@ fn grpc_response(
             );
         }
     }
-    frames.push(Ok(Frame::trailers(trailers)));
+    let trailers = stream::once(async move {
+        if pending_trailers {
+            std::future::pending::<()>().await;
+        }
+        Ok(Frame::trailers(trailers))
+    });
     Response::builder()
         .header(header::CONTENT_TYPE, "application/grpc+tonic")
-        .body(StreamBody::new(stream::iter(frames)))
+        .body(StreamBody::new(stream::iter(frames).chain(trailers)))
         .expect("valid gRPC response")
 }
 

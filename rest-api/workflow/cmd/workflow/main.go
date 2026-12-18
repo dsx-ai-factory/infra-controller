@@ -27,6 +27,7 @@ import (
 	cotel "github.com/NVIDIA/infra-controller/rest-api/common/pkg/otel"
 	ctemporal "github.com/NVIDIA/infra-controller/rest-api/common/pkg/temporal"
 	cdb "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
+	csm "github.com/NVIDIA/infra-controller/rest-api/site-manager/pkg/sites"
 
 	"github.com/NVIDIA/infra-controller/rest-api/workflow/internal/config"
 
@@ -207,6 +208,21 @@ func run(ctx context.Context) error {
 	tcfg, err := cfg.GetTemporalConfig()
 	if err != nil {
 		return fmt.Errorf("failed to get Temporal config: %w", err)
+	}
+
+	// Both workers run this binary, but only the cloud one calls Site Manager,
+	// so only it is given an identity to present. Configured here rather than
+	// at startup because which worker this is only becomes known once the
+	// Temporal namespace is read.
+	if tcfg.Namespace == cwfn.CloudNamespace && cfg.GetSiteManagerEndpoint() != "" {
+		// Site Manager authorizes its callers by the SPIFFE identity in their
+		// client certificate, so the identity is configured before anything
+		// calls it.
+		releaseSiteManager, serr := csm.ConfigureClient(cfg.GetSiteManagerClientOptions())
+		if serr != nil {
+			return fmt.Errorf("failed to configure the Site Manager client: %w", serr)
+		}
+		defer releaseSiteManager()
 	}
 
 	// Shared options carry the payload converter every binary agrees on and,

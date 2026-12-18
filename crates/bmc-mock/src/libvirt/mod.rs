@@ -38,7 +38,7 @@ use crate::redfish::computer_system::{SingleSystemState, SystemState};
 use crate::state::boot::source_override::BootSourceOverride;
 use crate::{
     ActionError, BmcEvent, BmcResetUpdate, BmcState, BootOptionKind, Callbacks, DeviceEffect,
-    ResourceResetType, VirtualMediaUpdate, validate_power_reset,
+    ResourceResetType, VirtualMediaContents, VirtualMediaUpdate, validate_power_reset,
 };
 
 mod commands;
@@ -98,6 +98,7 @@ impl LibvirtActor {
         }));
         let (actor, mailbox) = Actor::new();
         let (initialized, initialization) = watch::channel(false);
+        let virtual_media_returns_when_queued = config.virtual_media_returns_when_queued;
         (
             LibvirtActor {
                 actor,
@@ -113,6 +114,7 @@ impl LibvirtActor {
                 power_state,
                 initialized: initialization,
                 tray_power: None,
+                virtual_media_returns_when_queued,
                 _stop: guard,
             },
         )
@@ -178,6 +180,30 @@ pub struct Config {
     /// Native libvirt keeps the running configuration across a restart; leave this
     /// unset for it.
     pub restart_loads_persistent_definition: bool,
+    /// Deadline for a command that changes virtual media, in place of the 30-second
+    /// deadline of other commands. A connection that imports the image when it is
+    /// inserted, instead of opening it in place, can need longer for a large image.
+    /// `None` keeps the 30-second deadline.
+    pub virtual_media_timeout: Option<Duration>,
+    /// Answer `InsertMedia` and `EjectMedia` once the change is queued, as a BMC that attaches
+    /// a remote image at once, instead of once the backend has applied it. The drive reports
+    /// the requested contents at once; the actor applies the change in order, so a later
+    /// power command runs after it. A failed insert triggers an eject. If an eject fails,
+    /// the drive reports its last confirmed contents. Use this for a connection that imports
+    /// the whole image and can take longer than a Redfish client waits.
+    pub virtual_media_returns_when_queued: bool,
+    /// Fetch inserted HTTP(S) media from their URLs again whenever a power command starts the
+    /// guest, as a BMC that streams remote media while its host boots. Before each `start`,
+    /// `reset` or `reboot` of a power command that applies the BMC's boot order (every Redfish
+    /// `ComputerSystem.Reset`), the backend applies each inserted URL medium again, in drive
+    /// order, with the same media change and deadline as `InsertMedia`; a power cycle does so
+    /// after it has stopped the guest. A restart keeps the guest running meanwhile: its media
+    /// change runs before the restart, never during it. The Reset response does not wait for
+    /// it. If a medium cannot be applied again, the backend ejects it and reports the drive
+    /// empty, so the guest cannot boot a stale copy unreported, and runs the power command; if
+    /// the eject fails too, the power command fails. For a connection that imports the whole
+    /// image when it is inserted.
+    pub reinsert_virtual_media_on_start: bool,
 }
 
 /// Backend handle that sends operations to one sequential libvirt actor.
@@ -186,7 +212,8 @@ pub struct Config {
 /// Power observations are published to Redfish, initially Off, updated at actor startup,
 /// after power commands and refresh notifications, and by polling with a five-second
 /// delay after each attempt. Actor work can delay polling; each virsh attempt has a 30-second
-/// deadline and up to five seconds of cleanup. Failed or unrecognized observations retain the last state.
+/// deadline, or the configured virtual media deadline for a media change, and up to five
+/// seconds of cleanup. Failed or unrecognized observations retain the last state.
 /// Power commands wait up to 40 seconds for the first recognized domain observation
 /// before validation, then return once enqueued. Expiry returns an internal error
 /// without enqueueing. Backend exit closes the readiness channel, and the caller
@@ -203,6 +230,7 @@ pub struct LibvirtCallbacks {
     power_state: Arc<RwLock<PowerObservation>>,
     initialized: watch::Receiver<bool>,
     tray_power: Option<TrayPower>,
+    virtual_media_returns_when_queued: bool,
     _stop: DropGuard,
 }
 
@@ -421,6 +449,10 @@ impl LibvirtBackend {
             path: &self.config.virsh_path,
             uri: &self.config.uri,
             domain: &self.config.domain,
+            media_timeout: self
+                .config
+                .virtual_media_timeout
+                .unwrap_or(VIRSH_COMMAND_TIMEOUT),
         }
     }
 
@@ -490,20 +522,8 @@ impl LibvirtBackend {
         &mut self,
         boot_source_override: &BootSourceOverride,
     ) -> Result<(), ActionError> {
-        let devices = match (
-            boot_source_override.duration,
-            boot_source_override.target.as_deref(),
-        ) {
-            (Some(BootSourceOverrideEnabled::Disabled), _) | (_, Some("None")) => &["hd"][..],
-            (_, Some("Cd")) => &["cdrom", "hd"][..],
-            (_, Some("Hdd")) => &["hd"][..],
-            (_, Some("Pxe" | "UefiHttp")) => &["network", "hd"][..],
-            (_, Some(target)) => {
-                return Err(ActionError::BadRequest(eyre::eyre!(
-                    "unsupported boot source override target: {target}"
-                )));
-            }
-            (_, None) => return Ok(()),
+        let Some(devices) = override_boot_devices(boot_source_override)? else {
+            return Ok(());
         };
         self.apply_boot_devices(devices)
             .await
@@ -542,6 +562,42 @@ impl<C: Callbacks> From<&SingleSystemState<C>> for AppliedState {
             persistent_boot_selection: system.resolve_persistent_boot_selection(),
             boot_source_override: system.boot_source_override(),
         }
+    }
+}
+
+/// The libvirt boot devices an override selects, or None when it names no target.
+///
+/// `UsbCd` is the virtual CD of BMCs that attach it over USB, such as Supermicro's; the domain's
+/// virtual media CD-ROM stands in for it, as for `Cd`.
+fn override_boot_devices(
+    boot_source_override: &BootSourceOverride,
+) -> Result<Option<&'static [&'static str]>, ActionError> {
+    Ok(Some(
+        match (
+            boot_source_override.duration,
+            boot_source_override.target.as_deref(),
+        ) {
+            (Some(BootSourceOverrideEnabled::Disabled), _) | (_, Some("None")) => &["hd"][..],
+            (_, Some("Cd" | "UsbCd")) => &["cdrom", "hd"][..],
+            (_, Some("Hdd")) => &["hd"][..],
+            (_, Some("Pxe" | "UefiHttp")) => &["network", "hd"][..],
+            (_, Some(target)) => {
+                return Err(ActionError::BadRequest(eyre::eyre!(
+                    "unsupported boot source override target: {target}"
+                )));
+            }
+            (_, None) => return Ok(None),
+        },
+    ))
+}
+
+/// Whether the drive holds a medium read from an HTTP(S) URL.
+fn is_url_medium(contents: &VirtualMediaContents) -> bool {
+    match contents {
+        VirtualMediaContents::Inserted { image, .. } => {
+            url::Url::parse(image).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+        }
+        VirtualMediaContents::Empty => false,
     }
 }
 
@@ -649,6 +705,12 @@ impl LibvirtBackend {
                 VirshCommand::Reset | VirshCommand::Reboot => Some(BootKind::Warm),
                 _ => None,
             };
+            if boot.is_some()
+                && boot_order == SessionBootOrder::Apply
+                && self.config.reinsert_virtual_media_on_start
+            {
+                self.reinsert_virtual_media().await?;
+            }
             self.virsh()
                 .execute(command)
                 .await
@@ -658,6 +720,42 @@ impl LibvirtBackend {
             if boot.is_some() {
                 self.boot_pending = boot;
             }
+        }
+        Ok(())
+    }
+
+    /// Applies each inserted HTTP(S) medium again, in drive order, so the connection fetches it
+    /// from its URL for the boot that follows; see [`Config::reinsert_virtual_media_on_start`].
+    async fn reinsert_virtual_media(&self) -> Result<(), ActionError> {
+        let Some(state) = self.system_state.as_ref().and_then(Weak::upgrade) else {
+            return Ok(());
+        };
+        let Some(media) = state
+            .controlled_system()
+            .and_then(SingleSystemState::virtual_media)
+        else {
+            return Ok(());
+        };
+        let lifecycle = MediaLifecycle::new(self.virsh(), &self.config.virtual_media_targets);
+        for device_id in media.device_ids() {
+            // A drive that is locked has a change queued behind this command, which applies
+            // its own contents.
+            let Some(guard) = media.drive(device_id).and_then(|drive| drive.try_lock()) else {
+                continue;
+            };
+            let contents = guard.contents();
+            if !is_url_medium(&contents) {
+                continue;
+            }
+            let Err(error) = lifecycle.apply(device_id, &contents).await else {
+                continue;
+            };
+            tracing::warn!(domain = %self.config.domain, device = device_id, %error, "could not fetch virtual media again; ejecting it");
+            // The connection may still hold the copy it fetched before.
+            lifecycle
+                .apply(device_id, &VirtualMediaContents::Empty)
+                .await?;
+            guard.clear();
         }
         Ok(())
     }
@@ -753,8 +851,27 @@ impl ActorCallbacks<LibvirtMessage> for LibvirtBackend {
             LibvirtMessage::SetVirtualMedia { update, reply } => {
                 let media = MediaLifecycle::new(self.virsh(), &self.config.virtual_media_targets);
                 let result = media.apply(&update.device_id, &update.contents).await;
-                if result.is_ok() {
-                    update.commit();
+                match &result {
+                    Ok(()) => update.commit(),
+                    // The drive reported the contents when the change was queued.
+                    Err(error) if self.config.virtual_media_returns_when_queued => {
+                        tracing::warn!(device = %update.device_id, %error, "queued virtual media change failed");
+                        // A failed insert can leave the previous image attached. Do not
+                        // report an empty drive until the backend confirms the eject.
+                        if matches!(update.contents, VirtualMediaContents::Inserted { .. }) {
+                            match media
+                                .apply(&update.device_id, &VirtualMediaContents::Empty)
+                                .await
+                            {
+                                Ok(()) => update.fail(),
+                                Err(error) => tracing::warn!(
+                                    device = %update.device_id, %error,
+                                    "could not eject previous virtual media after failed insert"
+                                ),
+                            }
+                        }
+                    }
+                    Err(_) => {}
                 }
                 // Publication belongs to the actor even if the HTTP caller has gone away.
                 reply.send(result).ok();
@@ -874,6 +991,14 @@ impl LibvirtCallbacks {
 impl Callbacks for LibvirtCallbacks {
     async fn set_virtual_media(&self, update: VirtualMediaUpdate) -> Result<(), ActionError> {
         let (reply, response) = oneshot::channel();
+        if self.virtual_media_returns_when_queued {
+            update.publish_pending();
+            self.mailbox
+                .send(LibvirtMessage::SetVirtualMedia { update, reply })
+                .map_err(|error| ActionError::Internal(error.into()))?;
+            drop(response);
+            return Ok(());
+        }
         self.mailbox
             .send(LibvirtMessage::SetVirtualMedia { update, reply })
             .map_err(|error| ActionError::Internal(error.into()))?;

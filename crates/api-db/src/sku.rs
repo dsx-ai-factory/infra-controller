@@ -404,7 +404,30 @@ fn validate_replacement(
     validate_storage_for_create(components, schema_version)
 }
 
+/// Acquire the SKU read lock for a machine snapshot without waiting
+/// behind a replacement that also locks its assigned machines.
+///
+/// # Arguments
+/// * `txn` - Snapshot transaction. A `false` result means PostgreSQL
+///   rejected the lock and the caller must roll back the transaction.
+pub async fn try_lock_for_machine_snapshot(
+    txn: &mut Transaction<'_>,
+) -> Result<bool, DatabaseError> {
+    let query = "LOCK TABLE machine_skus IN ACCESS SHARE MODE NOWAIT";
+    match sqlx::query(query)
+        .execute(txn.as_mut())
+        .await
+        .map_err(|error| DatabaseError::query(query, error))
+    {
+        Ok(_) => Ok(true),
+        Err(error) if error.is_lock_not_available() => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 async fn lock_for_replacement(txn: &mut PgConnection) -> Result<(), DatabaseError> {
+    // A running BOM transaction can accept a match using only an ordinary SELECT.
+    // Wait for its decision before changing the definition and finding its machines.
     let query = "LOCK TABLE machine_skus IN ACCESS EXCLUSIVE MODE";
     sqlx::query(query)
         .execute(txn)

@@ -7,7 +7,8 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU16;
 
 use bmc_platform::{
-    ConsoleSpec, ConsoleState, ConsoleStatus, DriverOutcome, EscapeSeq, OpCx, PlatformError,
+    BiosAttributePattern, ConsoleSpec, ConsoleState, ConsoleStatus, DriverOutcome, EscapeSeq,
+    FixedBiosSettings, OpCx, PlatformError,
 };
 use nv_redfish::core::Bmc;
 use serde_json::Value;
@@ -73,6 +74,14 @@ pub(super) const fn write_only(
         optional: false,
         checked: false,
     }
+}
+
+pub(super) fn fixed_settings(attrs: &[AttrExpectation]) -> FixedBiosSettings {
+    FixedBiosSettings::new(
+        attrs
+            .iter()
+            .map(|attr| BiosAttributePattern::Exact(attr.key)),
+    )
 }
 
 fn attr_value(text: &str) -> Value {
@@ -166,9 +175,72 @@ impl<B: Bmc> RedfishConsoleExt<B> for OpCx<'_, B> {
 
 #[cfg(test)]
 mod tests {
+    use bmc_mock::test_support::TestBmc;
+    use bmc_platform::Console;
     use serde_json::json;
 
     use super::*;
+    use crate::console::ami::megarac::MegaRacConsole;
+    use crate::console::giga_computing::ami::GigaComputingAmiConsole;
+    use crate::console::hpe::ilo::IloConsole;
+    use crate::console::lenovo::ami::LenovoAmiConsole;
+    use crate::console::lenovo::gb300::Gb300Console;
+    use crate::console::lenovo::xcc::XccConsole;
+    use crate::console::nvidia::viking::VikingConsole;
+    use crate::test_support::{Fixture, assert_bios_writes_covered};
+
+    #[tokio::test]
+    async fn setup_writes_only_the_consoles_bios_attributes() {
+        let unrelated = json!({"Unrelated": "x"});
+        let cases: [(&str, &dyn Console<TestBmc>, Value); 7] = [
+            ("AMI MegaRAC", &MegaRacConsole, unrelated.clone()),
+            (
+                "Giga Computing AMI",
+                &GigaComputingAmiConsole,
+                unrelated.clone(),
+            ),
+            ("HPE iLO", &IloConsole, unrelated.clone()),
+            ("Lenovo AMI", &LenovoAmiConsole, unrelated.clone()),
+            ("Lenovo GB300", &Gb300Console, unrelated),
+            (
+                "Lenovo XCC",
+                &XccConsole,
+                json!({
+                    "DevicesandIOPorts_SPRedirection": "Disabled",
+                    "DevicesandIOPorts_COMPortActiveAfterBoot": "Disabled",
+                    "Unrelated": "x",
+                }),
+            ),
+            (
+                "NVIDIA Viking",
+                &VikingConsole,
+                json!({
+                    "AcpiSpcrConsoleRedirectionEnable": false,
+                    "ConsoleRedirectionEnable0": false,
+                    "AcpiSpcrPort": "COM1",
+                    "AcpiSpcrFlowControl": "Hardware",
+                    "AcpiSpcrBaudRate": "9600",
+                    "BaudRate0": "9600",
+                    "AcpiSpcrTerminalType": "ANSI",
+                    "TerminalType0": "VT100",
+                    "Unrelated": "x",
+                }),
+            ),
+        ];
+        for (scenario, driver, current) in cases {
+            let bmc = Fixture::new("Vendor", "", "1", "1")
+                .bios("1", current, json!({}))
+                .build()
+                .await;
+            let cx = bmc.cx().await;
+
+            driver
+                .setup(&cx)
+                .await
+                .unwrap_or_else(|error| panic!("{scenario}: {error}"));
+            assert_bios_writes_covered(&bmc, &driver.reserved_bios_attributes(), scenario);
+        }
+    }
 
     fn attrs(values: &[(&str, &str)]) -> BTreeMap<String, Value> {
         values

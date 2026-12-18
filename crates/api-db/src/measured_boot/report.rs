@@ -38,7 +38,7 @@ use measured_boot::records::{
 use measured_boot::report::MeasurementReport;
 use sqlx::PgConnection;
 
-use crate::db_read::DbReader;
+use crate::db_read::AsDbReader;
 use crate::measured_boot::interface::common;
 use crate::measured_boot::interface::common::pcr_register_values_to_map;
 use crate::measured_boot::interface::report::{
@@ -61,13 +61,29 @@ pub async fn new(
     create_measurement_report(txn, machine_id, values).await
 }
 
-pub async fn from_id<DB>(
+/// Loads a report and its PCR values, or returns
+/// [`DatabaseError::NotFoundError`] with kind `"MeasurementReport"` for an unknown ID.
+/// Like [`get_all_for_machine_id`] and [`get_all`], this borrows the caller's reader
+/// for each query. It does not open a transaction or guarantee a shared snapshot.
+///
+/// ```rust,no_run
+/// use carbide_uuid::measured_boot::MeasurementReportId;
+/// use db::db_read::AsDbReader;
+/// use db::measured_boot::report::{from_id, get_all, get_all_for_machine_id};
+///
+/// async fn compare_counts(
+///     db: &mut impl AsDbReader,
+///     report_id: MeasurementReportId,
+/// ) -> db::DatabaseResult<(usize, usize)> {
+///     let report = from_id(db, report_id).await?;
+///     let machine_reports = get_all_for_machine_id(db, report.machine_id).await?;
+///     Ok((machine_reports.len(), get_all(db).await?.len()))
+/// }
+/// ```
+pub async fn from_id<DB: AsDbReader>(
     conn: &mut DB,
     report_id: MeasurementReportId,
-) -> DatabaseResult<MeasurementReport>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> DatabaseResult<MeasurementReport> {
     get_measurement_report_by_id(conn, report_id).await
 }
 
@@ -93,21 +109,17 @@ pub async fn delete_for_id(
     }
 }
 
-pub async fn get_all_for_machine_id<DB>(
+/// Loads the reports for this machine with their PCR values; returns an empty list if none exist.
+pub async fn get_all_for_machine_id<DB: AsDbReader>(
     conn: &mut DB,
     machine_id: MachineId,
-) -> DatabaseResult<Vec<MeasurementReport>>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> DatabaseResult<Vec<MeasurementReport>> {
     get_measurement_reports_for_machine_id(conn, machine_id).await
 }
 
-pub async fn get_all<DB>(txn: &mut DB) -> DatabaseResult<Vec<MeasurementReport>>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
-    get_all_measurement_reports(txn).await
+/// Loads every report with its own PCR values, regardless of machine.
+pub async fn get_all<DB: AsDbReader>(conn: &mut DB) -> DatabaseResult<Vec<MeasurementReport>> {
+    get_all_measurement_reports(conn).await
 }
 
 pub async fn create_active_bundle(
@@ -208,15 +220,14 @@ pub async fn create_measurement_report(
     Ok(report)
 }
 
-/// get_measurement_reports returns all MeasurementReport
-/// instances in the database. This leverages the generic get_all_objects
-/// function since its a simple/common pattern.
-pub async fn get_all_measurement_reports<DB>(txn: &mut DB) -> DatabaseResult<Vec<MeasurementReport>>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
-    let report_records: Vec<MeasurementReportRecord> = common::get_all_objects(&mut *txn).await?;
-    let mut report_values: Vec<MeasurementReportValueRecord> = common::get_all_objects(txn).await?;
+/// Implements [`get_all`] by grouping PCR values by report ID.
+pub async fn get_all_measurement_reports<DB: AsDbReader>(
+    conn: &mut DB,
+) -> DatabaseResult<Vec<MeasurementReport>> {
+    let report_records: Vec<MeasurementReportRecord> =
+        common::get_all_objects(conn.as_db_reader()).await?;
+    let mut report_values: Vec<MeasurementReportValueRecord> =
+        common::get_all_objects(conn.as_db_reader()).await?;
 
     let mut values_by_report_id: HashMap<MeasurementReportId, Vec<MeasurementReportValueRecord>> =
         HashMap::new();
@@ -243,18 +254,16 @@ where
     Ok(res)
 }
 
-/// get_measurement_report_by_id does the work of populating a full
-/// MeasurementReport instance, with values and all.
-pub async fn get_measurement_report_by_id<DB>(
+/// Implements [`from_id`], loading values only when the report exists.
+pub async fn get_measurement_report_by_id<DB: AsDbReader>(
     conn: &mut DB,
     report_id: MeasurementReportId,
-) -> DatabaseResult<MeasurementReport>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
-    match get_measurement_report_record_by_id(&mut *conn, report_id).await? {
+) -> DatabaseResult<MeasurementReport> {
+    match get_measurement_report_record_by_id(conn.as_db_reader(), report_id).await? {
         Some(info) => {
-            let values = get_measurement_report_values_for_report_id(conn, info.report_id).await?;
+            let values =
+                get_measurement_report_values_for_report_id(conn.as_db_reader(), info.report_id)
+                    .await?;
             Ok(MeasurementReport {
                 report_id: info.report_id,
                 machine_id: info.machine_id,
@@ -269,23 +278,20 @@ where
     }
 }
 
-/// get_measurement_reports_for_machine_id returns all fully populated
-/// report instances for a given machine ID, which is used by the
-/// `report show` CLI option.
-pub async fn get_measurement_reports_for_machine_id<DB>(
+/// Implements [`get_all_for_machine_id`], loading PCR values for each selected report.
+pub async fn get_measurement_reports_for_machine_id<DB: AsDbReader>(
     conn: &mut DB,
     machine_id: MachineId,
-) -> DatabaseResult<Vec<MeasurementReport>>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> DatabaseResult<Vec<MeasurementReport>> {
     let report_records: Vec<MeasurementReportRecord> =
-        common::get_objects_where_id(&mut *conn, machine_id).await?;
+        common::get_objects_where_id(conn.as_db_reader(), machine_id).await?;
     let mut res = Vec::<MeasurementReport>::new();
     for report_record in report_records.iter() {
-        let values =
-            get_measurement_report_values_for_report_id(&mut *conn, report_record.report_id)
-                .await?;
+        let values = get_measurement_report_values_for_report_id(
+            conn.as_db_reader(),
+            report_record.report_id,
+        )
+        .await?;
         res.push(MeasurementReport {
             report_id: report_record.report_id,
             machine_id: report_record.machine_id,
