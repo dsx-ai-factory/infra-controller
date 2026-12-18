@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
 	"github.com/uptrace/bun"
 
@@ -100,7 +101,7 @@ func syncMachines(
 	}
 
 	// Step 3: Direct-write external_id by BMC MAC matching
-	syncMachineIDs(ctx, pool, hostMachineDetails, components)
+	linkOK := syncMachineIDs(ctx, pool, hostMachineDetails, components)
 
 	// Re-read components to pick up any external_id updates
 	allComponents, err := model.GetAllComponents(ctx, pool.DB)
@@ -120,10 +121,16 @@ func syncMachines(
 	// the DPU BMC MAC as the durable identity. Validation and all DB mutations
 	// happen transactionally, so an incomplete association cannot apply a
 	// partial DPU inventory snapshot.
-	dpuSyncOK := true
-	if err := reconcileDpuBMCs(ctx, pool, allMachineDetails, components); err != nil {
-		log.Error().Err(err).Msg("Unable to reconcile Core DPU inventory")
-		dpuSyncOK = false
+	//
+	// A failed host link leaves stale machine IDs in the persisted rows, so
+	// DPU ownership derived from them would be wrong; skip it this cycle.
+	dpuSyncOK := linkOK
+	if linkOK {
+		err := reconcileDpuBMCs(ctx, pool, allMachineDetails, components)
+		if err != nil {
+			log.Error().Err(err).Msg("Unable to reconcile Core DPU inventory")
+			dpuSyncOK = false
+		}
 	}
 
 	// Build lookup maps for matched components
@@ -298,12 +305,15 @@ func buildDriftsForUnmatchedComponents(
 // the Core response to HOST records first. BMC MAC is the stable identity Core
 // populates on the discovered machine (Machine.bmc_info.mac, surfaced as
 // MachineDetail.BmcMac), so linking no longer depends on serial number.
+//
+// Components may exchange machine IDs, and a conflict on one component does not
+// roll back the others. It returns false if any link could not be written.
 func syncMachineIDs(
 	ctx context.Context,
 	pool *cdb.Session,
 	hostMachineDetails []nicoapi.MachineDetail,
 	components []model.Component,
-) {
+) bool {
 	// Index discovered host machines by normalized BMC MAC → Core MachineId.
 	// A compute component can also own an auxiliary DPU BMC. Keeping DPU machine
 	// details out of this index prevents that BMC from replacing the component's
@@ -350,21 +360,72 @@ func syncMachineIDs(
 		}
 	}
 
-	if len(toUpdate) > 0 {
-		if err := pool.RunInTx(ctx, func(ctx context.Context, tx bun.Tx) error {
-			for _, cur := range toUpdate {
-				if err := cur.Patch(ctx, tx); err != nil {
-					return fmt.Errorf("unable to update machine ID: %w", err)
-				}
-			}
-			return nil
-		}); err != nil {
-			log.Error().Msgf("Unable to update components with BMC MAC: %v", err)
-			return
-		}
-
-		log.Info().Msgf("Updated %d machine ID(s)", len(toUpdate))
+	if len(toUpdate) == 0 {
+		return true
 	}
+
+	// Release every changing ID first so components can exchange machine IDs,
+	// then assign each one in its own savepoint so a conflict on one component
+	// does not roll back the others.
+	ids := make([]uuid.UUID, 0, len(toUpdate))
+	for _, cur := range toUpdate {
+		ids = append(ids, cur.ID)
+	}
+	updated := 0
+	err := pool.RunInTx(ctx, func(ctx context.Context, tx bun.Tx) error {
+		_, err := tx.NewUpdate().
+			Model((*model.Component)(nil)).
+			Set("external_id = NULL").
+			Where("id IN (?)", bun.In(ids)).
+			Exec(ctx)
+		if err != nil {
+			return fmt.Errorf("release machine IDs: %w", err)
+		}
+		for _, cur := range toUpdate {
+			err := tx.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+				return setComponentExternalID(ctx, tx, cur.ID, *cur.ComponentID)
+			})
+			if err != nil {
+				log.Error().
+					Err(err).
+					Str("component_id", cur.ID.String()).
+					Str("machine_id", *cur.ComponentID).
+					Msg("Unable to update component machine ID")
+				continue
+			}
+			updated++
+		}
+		return nil
+	})
+	if err != nil {
+		log.Error().Err(err).Msg("Unable to update components with BMC MAC")
+		return false
+	}
+	if updated > 0 {
+		log.Info().Msgf("Updated %d machine ID(s)", updated)
+	}
+	return updated == len(toUpdate)
+}
+
+// setComponentExternalID writes only external_id, so concurrent updates to
+// other columns are not overwritten, and requires the row to still be live.
+func setComponentExternalID(ctx context.Context, idb bun.IDB, id uuid.UUID, externalID string) error {
+	result, err := idb.NewUpdate().
+		Model((*model.Component)(nil)).
+		Set("external_id = ?", externalID).
+		Where("id = ?", id).
+		Exec(ctx)
+	if err != nil {
+		return err
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rows != 1 {
+		return fmt.Errorf("affected %d rows, expected 1", rows)
+	}
+	return nil
 }
 
 // syncPowerStates fetches power states from NICo and direct-writes to component table.
