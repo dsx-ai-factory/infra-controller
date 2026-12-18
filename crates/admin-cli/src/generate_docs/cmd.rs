@@ -314,6 +314,10 @@ fn format_markdown_links(md: &str) -> String {
         "[UFM Ownership Policy](../../../../configuration/credential-sources.md#ufm-ownership-policy)",
     )
     .replace(
+        "https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/operations/firmware-updates/rack-component-firmware.md#sot-firmware-object-json",
+        "[SOT firmware-object JSON](../../../../operations/firmware-updates/rack-component-firmware.md#sot-firmware-object-json)",
+    )
+    .replace(
         "https://github.com/dsx-ai-factory/infra-controller/pull/3706",
         "[PR #3706](https://github.com/dsx-ai-factory/infra-controller/pull/3706)",
     )
@@ -432,7 +436,7 @@ fn uses_clap_synopsis(path: &[String]) -> bool {
                 Some("allocate" | "update-extension-services")
             )
             | (Some("nvlink-domain"), Some("create" | "show"))
-            | (Some("firmware"), Some("nic"))
+            | (Some("firmware"), Some("nic" | "baseline"))
             | (Some("spx-maintenance"), _)
             | (
                 Some("component-manager"),

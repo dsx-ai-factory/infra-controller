@@ -67,7 +67,7 @@ pub struct MockDiscoveryData {
     pub machine_interface_id: MachineInterfaceId,
     /// Legacy certificate used by hosts when TPM simulation is disabled.
     pub tpm_ek_certificate: Option<EkCertificate>,
-    /// Host-only simulated TPM. DPUs ignore this option.
+    /// Scout attestation for this discovery attempt. DPUs ignore this option.
     pub tpm: Option<BootTpm>,
 }
 
@@ -954,7 +954,7 @@ mod tpm_enrollment_tests {
     use bmc_mock::mac_address_pool::{MacAddressPool, PoolConfig};
     use bmc_mock::{HardwareType, HostMachineInfo};
     use rpc::carbide_tls_client::CarbideClientT;
-    use tpm_mock::LabCa;
+    use tpm_mock::{LabCa, Tpm};
 
     use super::*;
     use crate::MachineATronContext;
@@ -998,7 +998,7 @@ mod tpm_enrollment_tests {
             pool_config,
         );
         let ca = LabCa::generate()?;
-        let ek = ca.issue_ek(&host.bmc_mac_address.to_string())?;
+        let host_tpm = Tpm::new(ca.issue_ek(&host.bmc_mac_address.to_string())?);
         let started = tokio::time::Instant::now();
         let result = tokio::time::timeout(
             request_timeout * 2,
@@ -1007,7 +1007,7 @@ mod tpm_enrollment_tests {
                 MockDiscoveryData {
                     machine_interface_id: MachineInterfaceId::new(),
                     tpm_ek_certificate: None,
-                    tpm: Some(BootTpm::new(Arc::new(ek), "firmware1")?),
+                    tpm: Some(BootTpm::new(&host_tpm, "firmware1")?),
                 },
             ),
         )

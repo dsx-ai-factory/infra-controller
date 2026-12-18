@@ -41,7 +41,6 @@ use common::api_fixtures::network_segment::{
     FIXTURE_ADMIN_NETWORK_SEGMENT_GATEWAY, FIXTURE_HOST_INBAND_NETWORK_SEGMENT_GATEWAY,
     create_host_inband_network_segment,
 };
-use common::api_fixtures::tpm_attestation::{CA_CERT_SERIALIZED, EK_CERT_SERIALIZED};
 use common::api_fixtures::{
     TestEnv, TestManagedHost, create_managed_host, create_managed_host_with_config,
     create_test_env, create_test_env_with_overrides, get_config, network_configured_with_health,
@@ -84,7 +83,6 @@ use rpc::forge::{
     TpmCaCertId,
 };
 use rpc::forge_agent_control_response::{Action, LegacyAction};
-use rpc::machine_discovery::AttestKeyInfo;
 use rpc::{DiscoveryData, DiscoveryInfo};
 use state_controller::db_write_batch::DbWriteBatch;
 use state_controller::state_handler::{StateHandler, StateHandlerContext, StateHandlerError};
@@ -95,6 +93,7 @@ use crate::measured_boot::convert_vec;
 use crate::test_support::fixture_config::{
     DpuConfigExt as _, FixtureDefault as _, ManagedHostConfigExt as _,
 };
+use crate::test_support::tpm::TEST_TPM;
 use crate::tests::common;
 use crate::tests::common::api_fixtures::dpu::{
     TEST_DOCA_HBN_VERSION, TEST_DOCA_TELEMETRY_VERSION, TEST_DPU_AGENT_VERSION,
@@ -3237,7 +3236,7 @@ async fn test_measurement_failed_state_transition(pool: sqlx::PgPool) {
 
     // add CA cert to pass attestation process
     let add_ca_request = tonic::Request::new(TpmCaCert {
-        ca_cert: CA_CERT_SERIALIZED.to_vec(),
+        ca_cert: TEST_TPM.ca_cert().to_vec(),
     });
 
     env.api
@@ -3245,7 +3244,7 @@ async fn test_measurement_failed_state_transition(pool: sqlx::PgPool) {
         .await
         .expect("Failed to add CA cert");
 
-    let mh = create_managed_host_with_ek(&env, &EK_CERT_SERIALIZED).await;
+    let mh = create_managed_host_with_ek(&env, TEST_TPM.ek_cert()).await;
 
     env.run_machine_state_controller_iteration().await;
 
@@ -3330,7 +3329,7 @@ async fn test_measurement_ready_to_retired_to_ca_fail_to_revoked_to_ready(pool: 
 
     // add CA cert to pass attestation process
     let add_ca_request = tonic::Request::new(TpmCaCert {
-        ca_cert: CA_CERT_SERIALIZED.to_vec(),
+        ca_cert: TEST_TPM.ca_cert().to_vec(),
     });
 
     let inserted_cert = env
@@ -3340,7 +3339,7 @@ async fn test_measurement_ready_to_retired_to_ca_fail_to_revoked_to_ready(pool: 
         .expect("Failed to add CA cert")
         .into_inner();
 
-    let mh = create_managed_host_with_ek(&env, &EK_CERT_SERIALIZED).await;
+    let mh = create_managed_host_with_ek(&env, TEST_TPM.ek_cert()).await;
 
     env.run_machine_state_controller_iteration().await;
 
@@ -3436,7 +3435,7 @@ async fn test_measurement_ready_to_retired_to_ca_fail_to_revoked_to_ready(pool: 
 
     // ... and now re-insert the ca cert
     let add_ca_request = tonic::Request::new(TpmCaCert {
-        ca_cert: CA_CERT_SERIALIZED.to_vec(),
+        ca_cert: TEST_TPM.ca_cert().to_vec(),
     });
 
     env.api
@@ -3515,7 +3514,7 @@ async fn test_measurement_host_init_failed_to_waiting_for_measurements_to_pendin
     // 3. add ca certificate - we should recover from failure and go into Ready state
 
     let host_config = ManagedHostConfig {
-        tpm_ek_cert: TpmEkCertificate::from(EK_CERT_SERIALIZED.to_vec()),
+        tpm_ek_cert: TpmEkCertificate::from(TEST_TPM.ek_cert().to_vec()),
         ..ManagedHostConfig::default()
     };
 
@@ -3555,7 +3554,7 @@ async fn test_measurement_host_init_failed_to_waiting_for_measurements_to_pendin
     // ----------
     // now add the CA cert, we should transition to waiting for measurements
     let add_ca_request = tonic::Request::new(TpmCaCert {
-        ca_cert: CA_CERT_SERIALIZED.to_vec(),
+        ca_cert: TEST_TPM.ca_cert().to_vec(),
     });
 
     let _inserted_cert = env
@@ -8751,13 +8750,8 @@ async fn test_tpm_logging(pool: sqlx::PgPool) {
 
     let mut discovery_info =
         DiscoveryInfo::try_from(model::hardware_info::HardwareInfo::from(&host_config)).unwrap();
-    discovery_info.tpm_ek_certificate =
-        Some(BASE64_STANDARD.encode(common::api_fixtures::tpm_attestation::EK_CERT_SERIALIZED));
-    discovery_info.attest_key_info = Some(AttestKeyInfo {
-        ek_pub: common::api_fixtures::tpm_attestation::EK_PUB_SERIALIZED.to_vec(),
-        ak_pub: common::api_fixtures::tpm_attestation::AK_PUB_SERIALIZED.to_vec(),
-        ak_name: common::api_fixtures::tpm_attestation::AK_NAME_SERIALIZED.to_vec(),
-    });
+    discovery_info.tpm_ek_certificate = Some(BASE64_STANDARD.encode(TEST_TPM.ek_cert()));
+    discovery_info.attest_key_info = Some(TEST_TPM.key_info());
     let result = env
         .api
         .discover_machine(Request::new(MachineDiscoveryInfo {

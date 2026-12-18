@@ -1687,6 +1687,7 @@ func testIngestOperation(t *testing.T, ruleID *uuid.UUID) operation.Wrapper {
 }
 
 type managerTaskStore struct {
+	taskstore.Store
 	waitingByRack   map[uuid.UUID]int
 	statusUpdateErr error
 

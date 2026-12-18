@@ -34,10 +34,17 @@ type Manager interface {
 	Stop(ctx context.Context) error
 
 	// Rack operations
+	// ResolveRackID resolves exactly one canonical ID or exact ExternalID to an
+	// active Rack UUID, without reading status or relations. Name is unsupported.
+	ResolveRackID(ctx context.Context, ref identifier.Identifier) (uuid.UUID, error)
 	CreateExpectedRack(ctx context.Context, rack *rack.Rack) (uuid.UUID, error)
 	GetRackByID(ctx context.Context, id uuid.UUID, withComponents bool) (*rack.Rack, error)
 	GetRackByExternalID(ctx context.Context, externalID string, withComponents bool) (*rack.Rack, error)
 	GetRacksByIDs(ctx context.Context, ids []uuid.UUID, withComponents bool) ([]*rack.Rack, error)
+	// GetRackExternalIDs accepts duplicate canonical UUIDs and rejects zero UUIDs.
+	// Missing or retired Racks and empty external IDs are omitted. Empty input
+	// returns an empty map without querying; database and cancellation errors are returned.
+	GetRackExternalIDs(ctx context.Context, rackIDs []uuid.UUID) (map[uuid.UUID]string, error)
 	GetRacksByIDsIncludingDeleted(ctx context.Context, ids []uuid.UUID, withComponents bool) ([]*rack.Rack, error)
 	GetRackBySerial(ctx context.Context, manufacturer string, serial string, withComponents bool) (*rack.Rack, error)
 	GetRackByIdentifier(ctx context.Context, identifier identifier.Identifier, withComponents bool) (*rack.Rack, error)
@@ -113,6 +120,11 @@ func (m *ManagerImpl) CreateExpectedRack(ctx context.Context, rack *rack.Rack) (
 	return m.store.CreateExpectedRack(ctx, rack)
 }
 
+// ResolveRackID reads only the active Rack identity selected by ref.
+func (m *ManagerImpl) ResolveRackID(ctx context.Context, ref identifier.Identifier) (uuid.UUID, error) {
+	return m.store.ResolveRackID(ctx, ref)
+}
+
 // GetRackByID retrieves a rack by its UUID.
 func (m *ManagerImpl) GetRackByID(ctx context.Context, id uuid.UUID, withComponents bool) (*rack.Rack, error) {
 	return m.store.GetRackByID(ctx, id, withComponents)
@@ -126,6 +138,13 @@ func (m *ManagerImpl) GetRackByExternalID(ctx context.Context, externalID string
 // GetRacksByIDs retrieves multiple racks by their UUIDs.
 func (m *ManagerImpl) GetRacksByIDs(ctx context.Context, ids []uuid.UUID, withComponents bool) ([]*rack.Rack, error) {
 	return m.store.GetRacksByIDs(ctx, ids, withComponents)
+}
+
+// GetRackExternalIDs returns available public IDs for active Racks without enrichment.
+// Duplicate canonical UUIDs are accepted, zero UUIDs are rejected, and empty input
+// returns an empty map. Missing Racks and absent external IDs are omitted.
+func (m *ManagerImpl) GetRackExternalIDs(ctx context.Context, rackIDs []uuid.UUID) (map[uuid.UUID]string, error) {
+	return m.store.GetRackExternalIDs(ctx, rackIDs)
 }
 
 // GetRacksByIDsIncludingDeleted retrieves multiple racks by UUID, including

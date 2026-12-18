@@ -16,19 +16,21 @@ import (
 	eventscheduler "github.com/NVIDIA/infra-controller/rest-api/flow/internal/eventrule/scheduler"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/eventrule/target"
 	inventoryresolver "github.com/NVIDIA/infra-controller/rest-api/flow/internal/inventory/resolver"
+	identifier "github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/Identifier"
 	"github.com/google/uuid"
 )
 
 // Manager is the event-rule subsystem facade. It owns rule management and the
 // internally assembled event-processing runtime.
 type Manager struct {
-	builtIns  *builtInRegistry
-	store     eventrule.Store
-	targets   *target.Registry
-	executors *eventexecutor.Registry
-	processor *eventprocessor.Processor
-	scheduler *eventscheduler.Scheduler
-	inventory *inventoryresolver.Resolver
+	builtIns       *builtInRegistry
+	store          eventrule.Store
+	targets        *target.Registry
+	executors      *eventexecutor.Registry
+	processor      *eventprocessor.Processor
+	scheduler      *eventscheduler.Scheduler
+	inventory      *inventoryresolver.Resolver
+	handlingReader HandlingReader
 }
 
 // New constructs a fully assembled event-rule manager.
@@ -77,13 +79,14 @@ func New(config Config) (*Manager, error) {
 	}
 
 	return &Manager{
-		builtIns:  builtIns,
-		store:     config.Store,
-		targets:   targets,
-		executors: executors,
-		processor: processor,
-		scheduler: executionScheduler,
-		inventory: inventoryresolver.New(config.Inventory),
+		builtIns:       builtIns,
+		store:          config.Store,
+		targets:        targets,
+		executors:      executors,
+		processor:      processor,
+		scheduler:      executionScheduler,
+		inventory:      inventoryresolver.New(config.Inventory),
+		handlingReader: config.HandlingReader,
 	}, nil
 }
 
@@ -226,12 +229,12 @@ func (m *Manager) resolveTargetRackID(
 ) (uuid.UUID, error) {
 	switch target.Kind {
 	case eventrule.ResourceKindRack:
-		resolved, err := m.inventory.RackByID(ctx, target.ID, false)
+		id, err := m.inventory.ResolveRackID(ctx, identifier.Identifier{ID: target.ID})
 		if err != nil {
 			return uuid.Nil, effectiveRuleTargetError(err)
 		}
 
-		return resolved.Info.ID, nil
+		return id, nil
 	case eventrule.ResourceKindComponent:
 		resolved, err := m.inventory.ComponentByID(ctx, target.ID)
 		if err != nil {
@@ -304,9 +307,7 @@ func (m *Manager) List(
 	}, nil
 }
 
-// Create constructs and stores a disabled persisted rule. New rules remain
-// disabled so callers can finish configuring and binding them before an
-// explicit SetEnabled call makes them effective.
+// Create validates and atomically stores a policy with its requested initial state.
 func (m *Manager) Create(
 	ctx context.Context,
 	input eventrule.RuleCreate,
@@ -317,6 +318,7 @@ func (m *Manager) Create(
 
 	rule := eventrule.Rule{
 		ID:          uuid.New(),
+		Enabled:     input.Enabled,
 		Origin:      eventrule.RuleOriginPersisted,
 		Name:        input.Metadata.Name,
 		Description: input.Metadata.Description,
@@ -335,106 +337,57 @@ func (m *Manager) Create(
 	return m.store.Create(ctx, &rule)
 }
 
-// UpdateMetadata updates a persisted rule's descriptive fields.
-func (m *Manager) UpdateMetadata(
-	ctx context.Context,
-	id uuid.UUID,
-	metadata eventrule.RuleMetadata,
-) error {
-	if err := validateRuleID(id); err != nil {
-		return invalidRuleInput(err)
-	}
-
-	if err := metadata.Validate(); err != nil {
-		return invalidRuleInput(err)
-	}
-
-	if err := m.rejectBuiltInID(ctx, id); err != nil {
-		return err
-	}
-
-	return m.store.UpdateMetadata(ctx, id, metadata)
-}
-
-// ReplaceActions replaces all actions belonging to a persisted rule.
-func (m *Manager) ReplaceActions(
-	ctx context.Context,
-	id uuid.UUID,
-	actions []eventrule.Action,
-) error {
-	if err := validateRuleID(id); err != nil {
-		return invalidRuleInput(err)
-	}
-
-	if err := m.rejectBuiltInID(ctx, id); err != nil {
-		return err
-	}
-
-	rule, err := m.store.GetByID(ctx, id)
+// Update validates and applies mutable fields without changing the rule definition.
+// Enabling validates runtime compatibility; description-only updates and disabling
+// do not require runtime validation. The store returns this mutation's snapshot.
+func (m *Manager) Update(ctx context.Context, id uuid.UUID, update eventrule.RuleUpdate) (*eventrule.Rule, error) {
+	err := validateRuleID(id)
 	if err != nil {
-		return err
+		return nil, invalidRuleInput(err)
 	}
-
-	candidate := rule.Clone()
-	candidate.Actions = eventrule.CloneActions(actions)
-
-	if err := m.validateRuntimeRule(&candidate); err != nil {
-		return invalidRuleInput(err)
+	err = update.Validate()
+	if err != nil {
+		return nil, invalidRuleInput(err)
 	}
-
-	return m.store.ReplaceActions(ctx, id, candidate.Actions)
+	err = m.rejectBuiltInID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if update.Enabled != nil && *update.Enabled {
+		rule, err := m.store.GetByID(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		err = m.validateRuntimeRule(rule)
+		if err != nil {
+			return nil, invalidRuleInput(err)
+		}
+	}
+	return m.store.Update(ctx, id, update)
 }
 
-// Delete delegates deletion to the persisted store, which atomically deletes
-// the rule and all of its bindings in one transaction.
+// Delete removes a persisted rule only when it has no bindings. The store
+// atomically checks assignments and preserves bound policies regardless of state.
 func (m *Manager) Delete(ctx context.Context, id uuid.UUID) error {
-	if err := validateRuleID(id); err != nil {
+	err := validateRuleID(id)
+	if err != nil {
 		return invalidRuleInput(err)
 	}
 
-	if err := m.rejectBuiltInID(ctx, id); err != nil {
+	err = m.rejectBuiltInID(ctx, id)
+	if err != nil {
 		return err
 	}
 
 	return m.store.Delete(ctx, id)
 }
 
-// SetEnabled changes whether a persisted rule is enabled.
-//
-// Flow mutations use last-write-wins semantics until a service-wide
-// etag/revision contract is introduced. Enabling validates the rule snapshot
-// loaded here, while the store atomically applies the desired state to the
-// latest row. Concurrent rule-definition mutations made through Manager are
-// independently runtime-validated, but the enabled definition is not
-// guaranteed to be the same snapshot validated by this call.
-func (m *Manager) SetEnabled(ctx context.Context, id uuid.UUID, enabled bool) error {
-	if err := validateRuleID(id); err != nil {
-		return invalidRuleInput(err)
-	}
-
-	if err := m.rejectBuiltInID(ctx, id); err != nil {
-		return err
-	}
-
-	if enabled {
-		rule, err := m.store.GetByID(ctx, id)
-		if err != nil {
-			return err
-		}
-
-		if err := m.validateRuntimeRule(rule); err != nil {
-			return invalidRuleInput(err)
-		}
-	}
-
-	return m.store.SetEnabled(ctx, id, enabled)
-}
-
-// Bind associates a persisted rule with a scope and returns the new binding.
+// Bind creates an assignment in an empty scope, optionally verifying its event type.
 func (m *Manager) Bind(
 	ctx context.Context,
 	ruleID uuid.UUID,
 	scope eventrule.Scope,
+	expectedEventType *eventrule.Type,
 ) (*eventrule.Binding, error) {
 	if err := validateRuleID(ruleID); err != nil {
 		return nil, invalidRuleInput(err)
@@ -448,12 +401,22 @@ func (m *Manager) Bind(
 		return nil, err
 	}
 
+	if expectedEventType != nil {
+		err := expectedEventType.Validate()
+		if err != nil {
+			return nil, invalidRuleInput(err)
+		}
+	}
+
 	rule, err := m.store.GetByID(ctx, ruleID)
 	if err != nil {
 		return nil, err
 	}
 	if err := m.validateSupportedEventType(rule.EventType); err != nil {
 		return nil, invalidRuleInput(err)
+	}
+	if expectedEventType != nil && *expectedEventType != rule.EventType {
+		return nil, invalidRuleInput(fmt.Errorf("policy event type does not match binding"))
 	}
 	if err := m.validateBindingScope(ctx, scope); err != nil {
 		return nil, err
@@ -470,11 +433,15 @@ func (m *Manager) Bind(
 		return nil, invalidRuleInput(err)
 	}
 
-	if err := m.store.Bind(ctx, binding); err != nil {
+	result, _, err := m.store.Bind(ctx, binding, 0)
+	if errors.Is(err, eventrule.ErrBindingRevisionMismatch) {
+		// Translate the shared store precondition into the create-only scope conflict.
+		return nil, fmt.Errorf("%w: event type %q already has a binding for scope %q", eventrule.ErrBindingConflict, binding.EventType, scope.Type)
+	}
+	if err != nil {
 		return nil, err
 	}
-
-	return &binding, nil
+	return result, nil
 }
 
 func (m *Manager) validateBindingScope(ctx context.Context, scope eventrule.Scope) error {
@@ -482,7 +449,8 @@ func (m *Manager) validateBindingScope(ctx context.Context, scope eventrule.Scop
 		return nil
 	}
 
-	if _, err := m.inventory.RackByID(ctx, scope.ID, false); err != nil {
+	_, err := m.inventory.ResolveRackID(ctx, identifier.Identifier{ID: scope.ID})
+	if err != nil {
 		if errors.Is(err, inventoryresolver.ErrUnresolvable) {
 			return invalidRuleInput(fmt.Errorf(
 				"rack scope id %s does not identify an existing rack: %w",
@@ -497,11 +465,15 @@ func (m *Manager) validateBindingScope(ctx context.Context, scope eventrule.Scop
 	return nil
 }
 
-// Unbind removes the persisted rule binding occupying an event type and scope.
+// Unbind removes the scope assignment. A non-zero expectedRuleID requires that
+// the assignment still reference that policy; uuid.Nil leaves only that check unset.
+// A positive expectedRevision must match the stored binding revision.
 func (m *Manager) Unbind(
 	ctx context.Context,
 	eventType eventrule.Type,
 	scope eventrule.Scope,
+	expectedRuleID uuid.UUID,
+	expectedRevision int64,
 ) error {
 	if err := m.validateSupportedEventType(eventType); err != nil {
 		return invalidRuleInput(err)
@@ -510,7 +482,7 @@ func (m *Manager) Unbind(
 		return invalidRuleInput(err)
 	}
 
-	return m.store.Unbind(ctx, eventType, scope)
+	return m.store.Unbind(ctx, eventType, scope, expectedRuleID, expectedRevision)
 }
 
 // GetBindingForScope returns the persisted binding occupying an event type and
@@ -584,4 +556,72 @@ func validateRuleID(id uuid.UUID) error {
 
 func invalidRuleInput(err error) error {
 	return fmt.Errorf("%w: %w", eventrule.ErrInvalidRuleInput, err)
+}
+
+// ReplaceBinding changes an existing assignment only at its observed revision.
+// A matching same-policy assignment preserves the binding and its revision.
+func (m *Manager) ReplaceBinding(ctx context.Context, eventType eventrule.Type, id uuid.UUID, scope eventrule.Scope, expectedRevision int64) (*eventrule.Binding, error) {
+	if expectedRevision <= 0 {
+		return nil, invalidRuleInput(fmt.Errorf("expected revision is required and must be positive"))
+	}
+	err := m.validateSupportedEventType(eventType)
+	if err != nil {
+		return nil, invalidRuleInput(err)
+	}
+	err = scope.Validate()
+	if err != nil {
+		return nil, invalidRuleInput(err)
+	}
+	err = m.rejectBuiltInID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	rule, err := m.GetByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if rule.EventType != eventType {
+		return nil, invalidRuleInput(fmt.Errorf("policy event type does not match binding"))
+	}
+	err = m.validateBindingScope(ctx, scope)
+	if err != nil {
+		return nil, err
+	}
+	binding, _, err := m.store.Bind(ctx, eventrule.Binding{ID: uuid.New(), RuleID: id, EventType: eventType, Scope: scope}, expectedRevision)
+	return binding, err
+}
+
+// ListBindings returns explicit policy references, including disabled assignments.
+func (m *Manager) ListBindings(ctx context.Context, query eventrule.BindingListRequest) ([]eventrule.Binding, int, error) {
+	err := query.Validate()
+	if err != nil {
+		return nil, 0, invalidRuleInput(err)
+	}
+	if query.EventType != "" {
+		err = m.validateSupportedEventType(query.EventType)
+		if err != nil {
+			return nil, 0, invalidRuleInput(err)
+		}
+	}
+	return m.store.ListBindings(ctx, query)
+}
+
+// ValidateEventType checks a registered type at query boundaries.
+func (m *Manager) ValidateEventType(eventType eventrule.Type) error {
+	err := m.validateSupportedEventType(eventType)
+	if err != nil {
+		return invalidRuleInput(err)
+	}
+	return nil
+}
+
+// ListEventHandlings reports operational state using captured associations.
+func (m *Manager) ListEventHandlings(ctx context.Context, query eventrule.HandlingQuery) ([]eventrule.Handling, int, error) {
+	if query.EventType != "" {
+		err := m.ValidateEventType(query.EventType)
+		if err != nil {
+			return nil, 0, err
+		}
+	}
+	return m.handlingReader.ListEventHandlings(ctx, query)
 }
