@@ -767,6 +767,12 @@ impl HealthProbeId {
         HealthProbeId("RackFirmwareMismatch".to_string())
     }
 
+    /// The ID used when the switches of an NVLink domain report different NVOS or
+    /// firmware versions.
+    pub fn nvlink_domain_firmware_mismatch() -> Self {
+        HealthProbeId("NvlinkDomainFirmwareMismatch".to_string())
+    }
+
     /// The ID used while a new HBN configuration waits for a later health sample.
     pub fn post_config_check_wait() -> Self {
         HealthProbeId("PostConfigCheckWait".to_string())

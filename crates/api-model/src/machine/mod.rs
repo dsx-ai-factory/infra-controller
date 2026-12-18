@@ -71,10 +71,11 @@ use crate::predicted_machine_interface::PredictedMachineInterface;
 use crate::state_history::StateHistoryRecord;
 
 // Rack-scoped probes excluded from host health aggregation.
-static RACK_ONLY_PROBES: LazyLock<[health_report::HealthProbeId; 2]> = LazyLock::new(|| {
+static RACK_ONLY_PROBES: LazyLock<[health_report::HealthProbeId; 3]> = LazyLock::new(|| {
     [
         health_report::HealthProbeId::missing_rack_component(),
         health_report::HealthProbeId::rack_firmware_mismatch(),
+        health_report::HealthProbeId::nvlink_domain_firmware_mismatch(),
     ]
 });
 
@@ -6117,6 +6118,11 @@ mod tests {
                 target: Some("switch".to_string()),
                 ..alert_with_classifications(vec![HealthAlertClassification::hardware()])
             };
+            let domain_firmware = health_report::HealthProbeAlert {
+                id: HealthProbeId::nvlink_domain_firmware_mismatch(),
+                target: Some("nvlink-domain/domain-a".to_string()),
+                ..alert_with_classifications(vec![HealthAlertClassification::hardware()])
+            };
             let other = health_report::HealthProbeAlert {
                 id: "RackLeak".parse().unwrap(),
                 ..alert_with_classifications(vec![HealthAlertClassification::prevent_allocations()])
@@ -6126,8 +6132,12 @@ mod tests {
                 target: Some("compute/BMC".to_string()),
                 ..alert_with_classifications(vec![HealthAlertClassification::hardware()])
             };
-            let mut report =
-                health_report_with_alerts(vec![missing.clone(), firmware.clone(), other.clone()]);
+            let mut report = health_report_with_alerts(vec![
+                missing.clone(),
+                firmware.clone(),
+                domain_firmware.clone(),
+                other.clone(),
+            ]);
             report.successes.push(HealthProbeSuccess {
                 id: "RackProbe".parse().unwrap(),
                 target: None,
@@ -6146,6 +6156,10 @@ mod tests {
             assert!(!host.aggregate_health.alerts.contains(&missing), "{mode:?}");
             assert!(
                 !host.aggregate_health.alerts.contains(&firmware),
+                "{mode:?}"
+            );
+            assert!(
+                !host.aggregate_health.alerts.contains(&domain_firmware),
                 "{mode:?}"
             );
             assert!(host.aggregate_health.alerts.contains(&other), "{mode:?}");

@@ -8,7 +8,7 @@
 //! The switches of a Domain are expected to run the same NVOS and firmware.
 //! Each check reads every member switch's inventory from the backend in one
 //! call and groups the switches by their exact name-to-version map. More than
-//! one group raises a `RackFirmwareMismatch` alert on every member rack.
+//! one group raises an `NvlinkDomainFirmwareMismatch` alert on every member rack.
 //!
 //! A switch whose inventory could not be read, or that reports no `NVOS`
 //! entry, is unverified: it is never counted as matching and never raises an
@@ -200,7 +200,7 @@ fn decide(domain_id: &NvLinkDomainId, switches: &[SwitchEvidence]) -> Decision {
         .expect("writing to a String cannot fail");
     }
     Decision::Alert(HealthProbeAlert {
-        id: HealthProbeId::rack_firmware_mismatch(),
+        id: HealthProbeId::nvlink_domain_firmware_mismatch(),
         target: Some(alert_target(domain_id)),
         in_alert_since: None,
         message,
@@ -641,7 +641,7 @@ mod tests {
 
     fn domain_alert(domain_id: &NvLinkDomainId) -> HealthProbeAlert {
         HealthProbeAlert {
-            id: HealthProbeId::rack_firmware_mismatch(),
+            id: HealthProbeId::nvlink_domain_firmware_mismatch(),
             target: Some(alert_target(domain_id)),
             in_alert_since: None,
             message: "mismatch".to_string(),
