@@ -537,9 +537,9 @@ func (f *attestationFixture) serveRouted(t *testing.T, method, route, target, co
 	return rec
 }
 
-func TestTriggerMachineAttestationHandler_Handle(t *testing.T) {
+func TestCreateMachineAttestationJobHandler_Handle(t *testing.T) {
 	f := newAttestationFixture(t)
-	handler := NewTriggerMachineAttestationHandler(f.dbSession, f.scp)
+	handler := NewCreateMachineAttestationJobHandler(f.dbSession, f.scp)
 	ready := f.buildAttestationMachine(t, cdbm.MachineUpdateInput{})
 	assigned := f.buildAttestationMachine(t, cdbm.MachineUpdateInput{IsAssigned: cutil.GetPtr(true)})
 	missing := f.buildAttestationMachine(t, cdbm.MachineUpdateInput{IsMissingOnSite: cutil.GetPtr(true)})
@@ -818,8 +818,8 @@ func TestAttestationJobActionHandler_Handle(t *testing.T) {
 		checkRetryable bool
 		wantRetryable  *bool
 	}{
-		{name: "waive accepted", jobID: testHandlerJobID, body: waive, wantStatus: http.StatusAccepted, wantMethod: corev1.Forge_WaiveAttestation_FullMethodName, wantMessage: opWaiveAttestationJob.accepted},
-		{name: "fail accepted", jobID: testHandlerJobID, body: `{"siteId":"` + f.siteID + `","action":"Fail"}`, wantStatus: http.StatusAccepted, wantMethod: corev1.Forge_FailAttestation_FullMethodName, wantMessage: opFailAttestationJob.accepted},
+		{name: "waive accepted", jobID: testHandlerJobID, body: waive, wantStatus: http.StatusAccepted, wantMethod: corev1.Forge_WaiveAttestation_FullMethodName, wantMessage: "Attestation Job waive request was accepted"},
+		{name: "fail accepted", jobID: testHandlerJobID, body: `{"siteId":"` + f.siteID + `","action":"Fail"}`, wantStatus: http.StatusAccepted, wantMethod: corev1.Forge_FailAttestation_FullMethodName, wantMessage: "Attestation Job fail request was accepted"},
 		{name: "missing job", jobID: testHandlerJobID, body: waive, replyErr: coreError(swe.ErrTypeNICoObjectNotFound, "no rows"), wantStatus: http.StatusNotFound, wantMethod: corev1.Forge_WaiveAttestation_FullMethodName},
 		{name: "lost reply", jobID: testHandlerJobID, body: waive, replyErr: coreError(swe.ErrTypeNICoUnavailable, "reset"), wantStatus: http.StatusServiceUnavailable, wantMethod: corev1.Forge_WaiveAttestation_FullMethodName, wantMessage: "desc = reset"},
 		{name: "missing action", jobID: testHandlerJobID, body: `{"siteId":"` + f.siteID + `"}`, wantStatus: http.StatusBadRequest, checkRetryable: true},
