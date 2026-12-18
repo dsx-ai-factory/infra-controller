@@ -448,7 +448,7 @@ func (cah CreateAllocationHandler) Handle(c echo.Context) error {
 
 			// Trigger creation of Tenant on Site
 			workflowOptions := temporalClient.StartWorkflowOptions{
-				ID:        "site-tenant-create-" + tenant.Org,
+				ID:        "tenant-create-" + tenant.Org,
 				TaskQueue: queue.SiteTaskQueue,
 			}
 
