@@ -51,12 +51,8 @@ func invokeGRPCProxy(
 
 	// No automatic retries: a proxied call may be a non-idempotent mutation, so
 	// the activity runs exactly once and the caller decides whether to retry.
-	timeout := grpcproxy.ActivityStartToCloseTimeout
-	if req.ActivityTimeout > 0 {
-		timeout = min(timeout, req.ActivityTimeout)
-	}
 	options := workflow.ActivityOptions{
-		StartToCloseTimeout: timeout,
+		StartToCloseTimeout: grpcproxy.ActivityStartToCloseTimeout,
 		RetryPolicy: &temporal.RetryPolicy{
 			MaximumAttempts: 1,
 		},
