@@ -65,6 +65,8 @@ enum StatsBackend {
     Integrated,
     /// One pool selected through a gRPC backend.
     Grpc,
+    /// One pool selected through an independent PostgreSQL backend.
+    Postgres,
 }
 
 /// Bounded reasons for a failed database snapshot or individual observation.
@@ -74,7 +76,7 @@ enum StatsFailure {
     Database,
     /// The local snapshot exceeded its total read budget.
     Timeout,
-    /// The provider does not implement statistics.
+    /// The gRPC provider does not implement statistics.
     Unknown,
     /// A pool returned no usable statistics, including provider/read timeouts.
     Unavailable,
@@ -89,7 +91,7 @@ enum StatsFailure {
     log = warn,
     metric = counter,
     message = "Could not read resource pool statistics",
-    describe = "Number of failed resource pool observations: one per unavailable or unsupported pool, or per failed database snapshot. Labels: backend (integrated for the local snapshot, grpc for a remote pool), failure (database or timeout for snapshots, unknown for unsupported statistics, unavailable for other pool failures)"
+    describe = "Number of failed resource pool observations: one per unavailable pool or failed database snapshot, plus unsupported gRPC statistics responses. PostgreSQL's unsupported statistics are not counted. Labels: backend (integrated for the local snapshot, grpc or postgres for a provider pool), failure (database or timeout for snapshots, unknown for unsupported gRPC statistics, unavailable for other pool failures)"
 )]
 struct StatsPollFailed {
     #[label]
@@ -177,7 +179,7 @@ pub async fn poll_resource_pool_stats(
     database: sqlx::PgPool,
     instrumentation: &Instrumentation,
 ) -> eyre::Result<()> {
-    let monitor = ResourcePoolMonitor::new(database, &Default::default())?;
+    let monitor = ResourcePoolMonitor::new(database, Default::default(), Default::default());
     poll(instrumentation, &monitor, &Default::default(), &[]).await;
     Ok(())
 }
@@ -214,6 +216,11 @@ async fn poll(
     while let Some(sample) = observations.next().await {
         let failure = match sample.stats_status() {
             rpc::ResourcePoolStatsStatus::Known => None,
+            rpc::ResourcePoolStatsStatus::Unknown
+                if sample.backend_kind() == rpc::ResourcePoolBackendKind::Postgres =>
+            {
+                None
+            }
             rpc::ResourcePoolStatsStatus::Unknown => Some(StatsFailure::Unknown),
             rpc::ResourcePoolStatsStatus::Unavailable
             | rpc::ResourcePoolStatsStatus::Unspecified => Some(StatsFailure::Unavailable),
@@ -222,6 +229,7 @@ async fn poll(
             instrumentation.emit(StatsPollFailed {
                 backend: match sample.backend_kind() {
                     rpc::ResourcePoolBackendKind::Grpc => StatsBackend::Grpc,
+                    rpc::ResourcePoolBackendKind::Postgres => StatsBackend::Postgres,
                     rpc::ResourcePoolBackendKind::Integrated
                     | rpc::ResourcePoolBackendKind::Unspecified => StatsBackend::Integrated,
                 },

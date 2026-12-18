@@ -14,13 +14,72 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/firmwareauth"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/operation"
+	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/secret"
 	taskcommon "github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/common"
 	taskmanager "github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/manager"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/operations"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/devicetypes"
 	pb "github.com/NVIDIA/infra-controller/rest-api/flow/pkg/proto/v1"
 )
+
+func TestFlowServerImpl_PowerOnRack(t *testing.T) {
+	cipher := newServiceTestCipher(t)
+	credentials := &pb.DeviceCredentialOverrides{Bmc: &pb.DeviceLogin{Username: "operator", Password: "device-secret"}}
+	for _, tc := range []struct {
+		name     string
+		direct   bool
+		key      *secret.Cipher
+		wantCode codes.Code
+	}{
+		{"encrypts before submitting", true, cipher, codes.OK},
+		{"direct dispatch required", false, cipher, codes.InvalidArgument},
+		{"missing key rejects before submission", true, nil, codes.FailedPrecondition},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manager := &powerControlTaskManager{}
+			server := &FlowServerImpl{taskManager: manager, dataCipher: tc.key}
+			request := &pb.PowerOnRackRequest{
+				TargetSpec: &pb.OperationTargetSpec{
+					Targets: &pb.OperationTargetSpec_Components{Components: &pb.ComponentTargets{
+						Targets: []*pb.ComponentTarget{{Identifier: &pb.ComponentTarget_Id{Id: &pb.UUID{Id: uuid.NewString()}}}},
+					}},
+				},
+				OverrideReadinessCheck:    tc.direct,
+				DeviceCredentialOverrides: credentials,
+			}
+			_, err := server.PreviewPowerOnRack(context.Background(), request)
+			require.Equal(t, tc.wantCode, status.Code(err))
+			require.Nil(t, manager.request, "preview must not submit")
+			if tc.wantCode == codes.OK {
+				require.NotNil(t, manager.previewRequest)
+				var preview operations.PowerControlTaskInfo
+				require.NoError(t, preview.Unmarshal(manager.previewRequest.Operation.Info))
+				login, err := firmwareauth.DecryptPowerDeviceCredentials(cipher, preview.DeviceCredentials)
+				require.NoError(t, err)
+				require.Equal(t, "device-secret", login.GetBmc().GetPassword())
+			} else {
+				require.Nil(t, manager.previewRequest)
+			}
+
+			_, err = server.PowerOnRack(context.Background(), request)
+			require.Equal(t, tc.wantCode, status.Code(err))
+			if tc.wantCode != codes.OK {
+				require.Nil(t, manager.request)
+				return
+			}
+			require.NotContains(t, string(manager.request.Operation.Info), "device-secret")
+			var info operations.PowerControlTaskInfo
+			require.NoError(t, info.Unmarshal(manager.request.Operation.Info))
+			opened, err := firmwareauth.DecryptPowerDeviceCredentials(cipher, info.DeviceCredentials)
+			require.NoError(t, err)
+			require.Equal(t, "device-secret", opened.GetBmc().GetPassword())
+			_, err = firmwareauth.DecryptDeviceCredentials(cipher, info.DeviceCredentials)
+			require.Error(t, err, "power ciphertext cannot be used for firmware")
+		})
+	}
+}
 
 func TestFlowServerImpl_ACPowerCycleRack(t *testing.T) {
 	manager := &powerControlTaskManager{}

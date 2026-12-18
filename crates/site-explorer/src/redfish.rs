@@ -28,6 +28,7 @@ use bmc_platform::{
 };
 use bmc_runtime::DriverConnector;
 use carbide_credential_rotation::bmc_accounts;
+use carbide_network::ip::IpAddressFamily;
 use carbide_redfish::boot_interface::BootInterfaceTarget;
 use carbide_redfish::libredfish::{
     DirectRedfishPool, RedfishAuth, RedfishClientCreationError, RedfishClientPool,
@@ -407,6 +408,7 @@ impl RedfishClient {
         bmc_ip_address: SocketAddr,
         access: BmcAccess,
         boot_interface: Option<&BootInterfaceTarget>,
+        boot_address_family: IpAddressFamily,
         explore_drive_firmware: bool,
         collect_chassis_assembly: bmc_explorer::ChassisAssemblyFilter<'_>,
     ) -> Result<EndpointExplorationReport, EndpointExplorationError> {
@@ -433,6 +435,7 @@ impl RedfishClient {
             service_root,
             &nv_bmc_explore_config(
                 boot_interface,
+                boot_address_family,
                 explore_drive_firmware,
                 collect_chassis_assembly,
             ),
@@ -440,7 +443,10 @@ impl RedfishClient {
         .await
         .map_err(map_nv_redfish_explore_error)?;
 
-        record_evaluated_boot_interface(report.machine_setup_status.as_mut(), boot_interface);
+        // An IPv6 probe can check NIC settings, but it cannot verify the NIC's boot order.
+        if boot_address_family == IpAddressFamily::Ipv4 {
+            record_evaluated_boot_interface(report.machine_setup_status.as_mut(), boot_interface);
+        }
 
         Ok(report)
     }
@@ -741,39 +747,31 @@ impl RedfishClient {
                 let boot_interface = boot_interface.map(BootInterfaceSelector::from);
                 bmc.bios()
                     .map_err(|error| map_platform_error(error.into()))?
-                    .apply(&BiosSettings::default(), boot_interface.as_ref())
+                    .apply_for_family(
+                        &BiosSettings::default(),
+                        boot_interface.as_ref(),
+                        IpAddressFamily::Ipv4,
+                    )
                     .await
                     .map_err(map_platform_error)?;
                 return Ok(());
             }
         };
 
-        // We will be redoing machine_setup later and can worry about getting the profile right then.
-        // Keep `empty_profiles` outside the closure so the returned future can borrow it.
+        // Neither the admin RPC nor the Lenovo ingestion check supplies site profiles.
         let empty_profiles: libredfish::BiosProfileVendor = HashMap::default();
+        let setup = |target| {
+            client.machine_setup_for_http_boot(
+                target,
+                &empty_profiles,
+                libredfish::BiosProfileType::Performance,
+                &empty_profiles,
+                libredfish::HttpBootFamily::Ipv4,
+            )
+        };
         let result = match boot_interface {
-            Some(target) => {
-                target
-                    .run(|bi| {
-                        client.machine_setup(
-                            Some(bi),
-                            &empty_profiles,
-                            libredfish::BiosProfileType::Performance,
-                            &empty_profiles,
-                        )
-                    })
-                    .await
-            }
-            None => {
-                client
-                    .machine_setup(
-                        None,
-                        &empty_profiles,
-                        libredfish::BiosProfileType::Performance,
-                        &empty_profiles,
-                    )
-                    .await
-            }
+            Some(target) => target.run(|bi| setup(Some(bi))).await,
+            None => setup(None).await,
         };
         result.map_err(map_redfish_error)?;
 
@@ -792,7 +790,7 @@ impl RedfishClient {
             .map_err(map_redfish_client_creation_error)?;
 
         boot_interface
-            .run(|bi| client.set_boot_order_dpu_first(bi))
+            .run(|bi| client.set_http_boot_first(bi, libredfish::HttpBootFamily::Ipv4))
             .await
             .map_err(map_redfish_error)?;
 
@@ -1251,11 +1249,13 @@ pub(crate) fn map_redfish_error(error: RedfishError) -> EndpointExplorationError
 
 fn nv_bmc_explore_config<'a>(
     boot_interface: Option<&BootInterfaceTarget>,
+    boot_address_family: IpAddressFamily,
     explore_drive_firmware: bool,
     collect_chassis_assembly: bmc_explorer::ChassisAssemblyFilter<'a>,
 ) -> bmc_explorer::Config<'a, carbide_redfish::nv_redfish::RedfishBmc> {
     bmc_explorer::Config {
         boot_interface_mac: boot_interface.map(BootInterfaceTarget::mac_address),
+        boot_address_family,
         error_classifier: &bmc_explorer::nv_redfish_error_class,
         collect_chassis_assembly,
         // Chosen arbitrarily: we want to wait a bit between tries,
@@ -1387,6 +1387,7 @@ mod tests {
         HardwareType,
     };
     use bmc_runtime::DriverPools;
+    use carbide_network::ip::IpAddressFamily;
     use carbide_redfish::libredfish::test_support::RedfishSim;
     use carbide_redfish::nv_redfish::NvRedfishClientPool;
     use carbide_secrets::credentials::Credentials;
@@ -1516,7 +1517,7 @@ mod tests {
         };
 
         value_scenarios!(run = |target: Option<BootInterfaceTarget>| {
-            let config = nv_bmc_explore_config(target.as_ref(), false, &|_| false);
+            let config = nv_bmc_explore_config(target.as_ref(), IpAddressFamily::Ipv4, false, &|_| false);
             let mut status = MachineSetupStatus::default();
             record_evaluated_boot_interface(Some(&mut status), target.as_ref());
             (

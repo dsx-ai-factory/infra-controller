@@ -9,13 +9,23 @@ Field importance levels:
 - **Recommended** — Used when available, with graceful fallback if absent.
 - **Optional** — Informational or used only in specific configurations.
 
-> For the manually-maintained tracker with full vendor coverage and response payload examples, see the [DSX OEM Redfish APIs spreadsheet](https://docs.google.com/spreadsheets/d/1iUz1mDv3pcylVgiawx8VBx9G-9vVKAzkMyeQAeGbc0U/edit?gid=0#gid=0).
+> For vendor coverage and response payload examples, refer to the [DSX OEM Redfish APIs spreadsheet](https://docs.google.com/spreadsheets/d/1iUz1mDv3pcylVgiawx8VBx9G-9vVKAzkMyeQAeGbc0U/edit?gid=0#gid=0).
+
+<Warning title="libredfish deprecation">
+
+NICo v2.5 deprecates the `libredfish` backend. It remains the supported default during the migration to the BMC Driver Platform. Once the migration is complete, NICo will remove `libredfish` and the temporary `bmc_backend` configuration key.
+
+Preview driver selection, then verify BMC connectivity with `bmc_backend = "drivers"` in a test deployment before rolling it out to production. For hardware qualification, refer to [Adding Support for New Hardware](../../development/new_hardware_support.md).
+
+</Warning>
+
+For new hardware, use the [BMC Driver Platform](bmc_driver_platform.md). For migration steps, refer to [Configuring BMC Drivers](../../configuration/bmc-drivers.md).
 
 ---
 
 ## Service Root
 
-**Code**: `get_service_root()` in libredfish; `get_redfish_vendor()` in `site_explorer/redfish.rs`
+**Code**: `get_service_root()` in `libredfish`; `anonymous_service_root()` in `crates/site-explorer/src/redfish.rs` and `resolve_redfish_vendor()` in `crates/site-explorer/src/bmc_endpoint_explorer.rs` for automatic discovery; `probe_bmc_vendor()` for the standalone authenticated admin call
 
 | Endpoint | Method | Purpose |
 |----------|--------|---------|
@@ -23,9 +33,13 @@ Field importance levels:
 
 ### Key Response Fields
 
+Site Explorer needs enough information in a successful Service Root response to recognize the vendor for ordinary discovery. If the probe cannot identify the vendor, Site Explorer can use the chassis manufacturer as a fallback for expected Lite-On and Delta power shelves.
+
 | Field | Importance | NICo Usage |
-|-------|-----------|---------------|
-| `Vendor` | Required | Vendor detection — determines all vendor-specific behavior |
+| :---- | :--------- | :--------- |
+| `Vendor` | Optional | Vendor detection and rule matching when present |
+| `Product` | Optional | Platform and product identification (for example, BlueField and NVIDIA OpenBMC systems) |
+| `Oem` | Optional | Recognized OEM keys (for example, `Ami`, `Dell`, `Nvidia`) used for vendor detection and driver selection |
 | `Systems` | Required | Link to systems collection |
 | `Managers` | Required | Link to managers collection |
 | `Chassis` | Required | Link to chassis collection |
@@ -48,7 +62,7 @@ Field importance levels:
 
 | Field | Importance | NICo Usage |
 |-------|-----------|---------------|
-| `SerialNumber` | **Critical** | Machine ID generation via DMI hash. Pairing fails without it. |
+| `SerialNumber` | **Critical** when there is no alternate serial | Used for machine identity and DPU-host pairing when present. NICo can use a recognized DPU product chassis serial when the system serial is unavailable. |
 | `Id` | Required | DPU detection (checks for "bluefield" substring) |
 | `PowerState` | Required | Health reporting, preingestion state validation. Values: On, Off, PoweringOn, PoweringOff, Paused, Reset |
 | `Boot.BootOrder` | Required | Boot order reporting and verification |
@@ -99,7 +113,7 @@ Field importance levels:
 | Field | Importance | NICo Usage |
 |-------|-----------|---------------|
 | `MACAddress` (or `MacAddress`) | **Critical** | DPU-host pairing, interface identification. Accepts both field name variants. |
-| `UefiDevicePath` | Required | Primary interface detection via PCI path ordering (parsed to format "2.1.0.0.0") |
+| `UefiDevicePath` | Required | Primary interface detection by PCI path order (for example, `2.1.0.0.0`) |
 | `Id` | Required | Interface identification |
 | `InterfaceEnabled` | Optional | Error handling — disabled interfaces may have invalid MAC values |
 
@@ -121,8 +135,8 @@ Field importance levels:
 | Field | Importance | NICo Usage |
 |-------|-----------|---------------|
 | `Id` | **Critical** | System classification: "Card1"=DPU, "powershelf"=power shelf, "mgx_nvswitch_0"=NVSwitch, "Chassis_0"=GB200 |
-| `SerialNumber` | **Critical** | Fallback for system serial (DPU uses Chassis/Card1 serial). Power shelf/switch IDs. Whitespace trimmed. |
-| `PartNumber` | Required | BlueField DPU identification via part number matching (900-9d3b6, SN37B36732, etc.) |
+| `SerialNumber` | **Critical** | DPU fallback when the primary system serial is unavailable (`Card1` and recognized BlueField-4 product chassis serials); primary identifier for power shelves and switches. Whitespace trimmed. |
+| `PartNumber` | Required | BlueField DPU identification by part number (for example, `900-9d3b6` or `SN37B36732`) |
 | `NetworkAdapters` | Required | Link to network adapters collection for DPU identification |
 | `Model` | Recommended | Model identification. GB200: Assembly checked for "GB200 NVL" model. |
 | `Manufacturer` | Recommended | Power shelf vendor identification. Has fallback defaults. |
@@ -162,7 +176,7 @@ Field importance levels:
 | Field | Importance | NICo Usage |
 |-------|-----------|---------------|
 | `SerialNumber` | **Critical** | DPU-host pairing fallback path. **Must be visible to Host BMC.** Whitespace trimmed. |
-| `PartNumber` | **Critical** | BlueField/SuperNIC identification via `is_bluefield_model()` |
+| `PartNumber` | **Critical** | BlueField and SuperNIC identification by part number |
 | `Id` | Required | Adapter tracking |
 
 **Sample response** (`GET /redfish/v1/Chassis/{id}/NetworkAdapters/{id}`):
@@ -198,7 +212,7 @@ Field importance levels:
 | Field | Importance | NICo Usage |
 |-------|-----------|---------------|
 | `SerialNumber` | **Critical** | **Primary DPU-host pairing** — matched against DPU system serial numbers |
-| `PartNumber` | **Critical** | BlueField identification via `is_bluefield_model()` (BF2, BF3, BF3 SuperNIC) |
+| `PartNumber` | **Critical** | BlueField identification by part number (BF2, BF3, BF3 SuperNIC) |
 | `Id` | Required | Device tracking |
 
 **Vendor-specific note**: Supermicro uses `Chassis/{id}/PCIeDevices`; others embed PCIeDevices links in `Systems/{id}` response.
@@ -271,7 +285,7 @@ Field importance levels:
 | Field | Importance | NICo Usage |
 |-------|-----------|---------------|
 | `DisplayName` | Required | OOB interface detection (checks for "OOB" string) |
-| `UefiDevicePath` | Required | MAC extraction via regex `MAC\((?<mac>[[:alnum:]]+)\,` — e.g. extracts `B83FD2909582` to `B8:3F:D2:90:95:82` |
+| `UefiDevicePath` | Required | Boot interface MAC extraction (for example, `B83FD2909582` becomes `B8:3F:D2:90:95:82`) |
 | `BootOptionEnabled` | Optional | Boot option state |
 | `BootOptionReference` | Required | Boot option ordering |
 
@@ -359,7 +373,7 @@ Field importance levels:
 
 ## Firmware Inventory
 
-**Code**: `get_software_inventories()`, `get_firmware()` in libredfish; `FirmwareCollector` in health crate via nv-redfish
+**Code**: `get_software_inventories()`, `get_firmware()` in `libredfish`; `FirmwareCollector` in `crates/health/src/collectors/firmware.rs` uses `nv-redfish`
 
 | Endpoint | Method | Purpose |
 |----------|--------|---------|

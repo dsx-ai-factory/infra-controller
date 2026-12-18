@@ -31,6 +31,7 @@ use libmlx::device::cmd::device::cmds::handle as handle_mlx_device;
 use libmlx::device::discovery::{DeviceDiscoveryError, discover_device_with_settlement};
 use libmlx::firmware::operation::{SupervisorConfig, SupervisorLaunchError};
 use libmlx::lockdown::cmd::cmds::handle_lockdown as handle_mlx_lockdown;
+use rpc::carbide_tls_client::CarbideClientConfig;
 use rpc::forge::ForgeAgentControlResponse;
 use rpc::forge_agent_control_response::Action;
 use rpc::protos::mlx_device::{
@@ -46,6 +47,7 @@ use x509_parser::pem::parse_x509_pem;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
 use crate::cfg::{AutoDetect, Command, MlxAction, Mode, Options};
+use crate::deprovision::NicOptionRom;
 use crate::platform::{LinuxScout, ScoutPlatform};
 use crate::{
     CarbideClientError, CarbideClientResult, IN_QEMU_VM, MAX_FIRMWARE_UPGRADE_STATUS_FIELD_SIZE,
@@ -61,10 +63,12 @@ pub(super) const POLL_INTERVAL: Duration = Duration::from_secs(60);
 // A blocked filesystem lookup can outlive the Core offer that started it.
 static SCRIPT_RECEIPT_LOOKUP: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 #[derive(Clone, Copy)]
-struct ScoutTimings {
-    poll_interval: Duration,
-    stream_reconnect_interval: Duration,
-    action_retry_interval: Duration,
+pub struct ScoutTimings {
+    pub poll_interval: Duration,
+    pub stream_reconnect_interval: Duration,
+    /// When supplied, retry startup after the normal registration attempt fails.
+    pub startup_retry_interval: Option<Duration>,
+    pub action_retry_interval: Duration,
 }
 
 impl Default for ScoutTimings {
@@ -72,6 +76,7 @@ impl Default for ScoutTimings {
         Self {
             poll_interval: POLL_INTERVAL,
             stream_reconnect_interval: Duration::from_secs(10),
+            startup_retry_interval: None,
             action_retry_interval: Duration::from_secs(30),
         }
     }
@@ -152,14 +157,7 @@ async fn initial_setup(
     };
 
     let (machine_id, interface_id) = match register::Registration::Initial
-        .run(
-            platform,
-            &config.api,
-            &config.root_ca,
-            config.machine_interface_id,
-            &retry,
-            &config.tpm_path,
-        )
+        .run(config, platform, config.machine_interface_id, &retry)
         .await
     {
         Ok(machine_id) => machine_id,
@@ -248,6 +246,7 @@ pub(super) async fn run_as_service(config: &Options) -> Result<(), eyre::Report>
         instrumentation,
         control.clone(),
         ScoutTimings::default(),
+        None,
     );
     tokio::pin!(service);
     tokio::select! {
@@ -259,12 +258,13 @@ pub(super) async fn run_as_service(config: &Options) -> Result<(), eyre::Report>
     }
 }
 
-async fn run_service(
+pub(super) async fn run_service(
     config: &Options,
     platform: Arc<dyn ScoutPlatform>,
     instrumentation: Instrumentation,
     control: RunControl,
     timings: ScoutTimings,
+    stream_config: Option<CarbideClientConfig>,
 ) -> eyre::Result<()> {
     let control = control.child();
     let mut background_tasks = JoinSet::new();
@@ -274,6 +274,7 @@ async fn run_service(
         instrumentation,
         &control,
         timings,
+        stream_config,
         &mut background_tasks,
     )
     .await;
@@ -288,6 +289,7 @@ async fn service_loop(
     instrumentation: Instrumentation,
     control: &RunControl,
     timings: ScoutTimings,
+    stream_config: Option<CarbideClientConfig>,
     background_tasks: &mut JoinSet<()>,
 ) -> eyre::Result<()> {
     // Blocks: scout must not describe a machine that is still being set up.
@@ -295,22 +297,35 @@ async fn service_loop(
     // registration is still reported; that is why ReportForgeScoutError permits
     // the Anonymous principal, since the client cert arrives in the
     // DiscoverMachine response.
-    let (machine_interface_id, machine_id) = {
-        let Some(_active) = control.enter().await else {
+    let (machine_interface_id, machine_id) = loop {
+        let Some(active) = control.enter().await else {
             return Ok(());
         };
-        let Some(identity) = control
+        let initialized = control
             .cancellation()
             .run_until_cancelled(async {
                 report_cloud_init_outcome(config, platform.as_ref()).await;
                 initial_setup(config, platform.as_ref()).await
             })
-            .await
-        else {
-            return Ok(());
-        };
-        identity?
+            .await;
+        drop(active);
+        match initialized {
+            Some(Ok(identity)) => break identity,
+            Some(Err(error)) => {
+                let removed = error
+                    .downcast_ref::<CarbideClientError>()
+                    .and_then(crate::runtime::status_code)
+                    == Some(tonic::Code::NotFound);
+                let Some(delay) = timings.startup_retry_interval.filter(|_| !removed) else {
+                    return Err(error);
+                };
+                tracing::debug!(%error, "Scout startup pending");
+                control.sleep(delay).await;
+            }
+            None => return Ok(()),
+        }
     };
+    platform.registered(machine_id);
 
     // set up a task to check once a day if certs are less than two days from expiry
     let client_cert = config.client_cert.clone();
@@ -320,7 +335,8 @@ async fn service_loop(
     // Registration must finish before inventory is published. Keep the report
     // pending if an operation from an earlier Scout process still owns hardware.
     let mut device_report_pending = true;
-    {
+    let publish_mlx = platform.mlx_unavailable().is_none();
+    if publish_mlx {
         let Some(_active) = control.enter().await else {
             return Ok(());
         };
@@ -335,34 +351,40 @@ async fn service_loop(
 
     // Report LLDP neighbors on each poll, re-sending only when the snapshot
     // changes. The reporter's cache must live across loop iterations.
-    let mut lldp_reporter = lldp_report::LldpReporter::new(
-        machine_id,
-        config.api.clone(),
-        client::carbide_client_config(config),
-    );
-
-    let latest_lldp = carbide_host_support::lldp_collector_task::start_lldp_collector(
-        {
-            let platform = platform.clone();
+    let mut lldp = if platform.reports_lldp() {
+        let reporter = lldp_report::LldpReporter::new(
+            machine_id,
+            config.api.clone(),
+            client::carbide_client_config(config),
+        );
+        let platform = platform.clone();
+        let latest = carbide_host_support::lldp_collector_task::start_lldp_collector(
             move || {
                 let platform = platform.clone();
                 async move { platform.lldp_neighbors().await }
-            }
-        },
-        LLDP_COLLECTION_INTERVAL,
-        background_tasks,
-        control.cancellation().clone(),
-    );
+            },
+            LLDP_COLLECTION_INTERVAL,
+            background_tasks,
+            control.cancellation().clone(),
+        );
+        Some((reporter, latest))
+    } else {
+        None
+    };
 
     let mut discovery_action = discovery::DiscoveryAction::default();
     let mut scout_stream_started = false;
-    let mut firmware_lookup = FirmwareScriptLookup::default();
+    let mut firmware_lookup = FirmwareScriptLookup {
+        skip_receipts: !publish_mlx,
+        ..Default::default()
+    };
     loop {
         {
             let Some(_active) = control.enter().await else {
                 return Ok(());
             };
-            if is_time_to_check_certs_expiry(next_certs_check_time) {
+            if config.core_client.is_none() && is_time_to_check_certs_expiry(next_certs_check_time)
+            {
                 next_certs_check_time = get_next_certs_check_datetime()?;
                 tracing::info!(
                     %next_certs_check_time,
@@ -373,8 +395,10 @@ async fn service_loop(
                     initial_setup(config, platform.as_ref()).await?;
                 }
             }
-            if let Some(collected) = latest_lldp.latest() {
-                lldp_report::report_lldp_neighbors(&mut lldp_reporter, collected).await;
+            if let Some((reporter, latest)) = &mut lldp
+                && let Some(collected) = latest.latest()
+            {
+                lldp_report::report_lldp_neighbors(reporter, collected).await;
             }
         }
 
@@ -399,6 +423,13 @@ async fn service_loop(
             };
             let polled = match result {
                 Ok(action) => action,
+                Err(error) if config.core_client.is_some() => {
+                    if crate::runtime::status_code(&error) == Some(tonic::Code::NotFound) {
+                        return Err(error.into());
+                    }
+                    tracing::warn!(%machine_id, %error, "Scout control request failed");
+                    None
+                }
                 Err(error) if discovery_action.awaiting_quote() => {
                     tracing::warn!(%error, "Control poll failed while waiting for a fresh quote");
                     if let Err(error) =
@@ -438,6 +469,12 @@ async fn service_loop(
                         &mut device_report_pending,
                     )
                     .await;
+                    if config.core_client.is_some()
+                        && result.as_ref().err().and_then(crate::runtime::status_code)
+                            == Some(tonic::Code::NotFound)
+                    {
+                        return result.map_err(Into::into);
+                    }
                     instrumentation.emit(match result {
                         Ok(()) => metrics::ScoutActionHandled::Ok {
                             action: scout_action,
@@ -452,15 +489,17 @@ async fn service_loop(
                 }
             }
 
-            // Retry a deferred scan, including inventory requested by a missing
-            // firmware receipt. Receipt polling continues while hardware is busy.
-            mlx_device::publish_device_report_if_pending(
-                config,
-                machine_id,
-                &mut device_report_pending,
-                &instrumentation,
-            )
-            .await;
+            if publish_mlx {
+                // Retry a deferred scan, including inventory requested by a missing
+                // firmware receipt. Receipt polling continues while hardware is busy.
+                mlx_device::publish_device_report_if_pending(
+                    config,
+                    machine_id,
+                    &mut device_report_pending,
+                    &instrumentation,
+                )
+                .await;
+            }
 
             // Keep the stream behind the first control exchange.
             if !scout_stream_started {
@@ -468,6 +507,8 @@ async fn service_loop(
                 background_tasks.spawn(stream::run(
                     machine_id,
                     config.clone(),
+                    stream_config.clone(),
+                    platform.mlx_unavailable(),
                     timings.stream_reconnect_interval,
                     instrumentation.clone(),
                     control.cancellation().clone(),
@@ -594,15 +635,16 @@ pub(super) async fn run_standalone(config: &Options) -> Result<(), eyre::Report>
     Ok(())
 }
 
-type FirmwareScriptPoll = CarbideClientResult<(SupervisorConfig, firmware_upgrade::ScriptPoll)>;
+pub(super) type FirmwareScriptPoll =
+    CarbideClientResult<(SupervisorConfig, firmware_upgrade::ScriptPoll)>;
 
-struct ActionContext<'a> {
-    config: &'a Options,
-    platform: &'a dyn ScoutPlatform,
-    instrumentation: &'a Instrumentation,
+pub(super) struct ActionContext<'a> {
+    pub(super) config: &'a Options,
+    pub(super) platform: &'a dyn ScoutPlatform,
+    pub(super) instrumentation: &'a Instrumentation,
 }
 
-async fn handle_action(
+pub(super) async fn handle_action(
     action: Action,
     machine_id: &MachineId,
     machine_interface_id: uuid::Uuid,
@@ -616,7 +658,7 @@ async fn handle_action(
     device_report_pending: &mut bool,
 ) -> Result<(), CarbideClientError> {
     match action {
-        fac::Action::Discovery(_) | fac::Action::Rediscovery(_) => {
+        fac::Action::Discovery(ref request) | fac::Action::Rediscovery(ref request) => {
             // Discovery prep must not scrub storage. NVMe/HDD cleanup is owned by RESET so
             // cleanup status is reported to the API and retried through the cleanup state.
             let registration = if service_discovery.is_some() {
@@ -646,24 +688,24 @@ async fn handle_action(
             service_discovery
                 .unwrap_or(&mut standalone)
                 .run(
-                    platform.prepare_discovery(&config.tpm_path, kind),
-                    registration.run(
-                        platform,
-                        &config.api,
-                        &config.root_ca,
-                        Some(machine_interface_id),
-                        &retry,
+                    platform.prepare_discovery(
                         &config.tpm_path,
+                        kind,
+                        NicOptionRom::requested(request.disable_host_nic_option_rom),
                     ),
+                    registration.run(config, platform, Some(machine_interface_id), &retry),
                     discovery::completed(config, machine_id),
                 )
                 .await?;
         }
-        fac::Action::Reset(_) => {
+        fac::Action::Reset(request) => {
             tracing::info!("full deprovision starts.");
             if platform.is_host() {
                 tracing::info!("Machine cleanup starting, we are running on a host.");
-                let info = platform.cleanup(machine_id, instrumentation).await?;
+                let option_rom = NicOptionRom::requested(request.disable_host_nic_option_rom);
+                let info = platform
+                    .cleanup(machine_id, option_rom, instrumentation)
+                    .await?;
                 client::create_forge_client(config)
                     .await?
                     .cleanup_machine_completed(tonic::Request::new(info))
@@ -723,13 +765,30 @@ async fn handle_action(
                 .await?;
             return ret;
         }
+        fac::Action::MlxAction(_)
+        | fac::Action::MlxDeviceInfoReport(_)
+        | fac::Action::FirmwareUpgrade(_)
+            if platform.mlx_unavailable().is_some() =>
+        {
+            return Err(CarbideClientError::GenericError(
+                "Mellanox hardware is unavailable on this platform".to_string(),
+            ));
+        }
         fac::Action::MlxAction(mlx_action) => {
             *device_report_pending |=
                 handle_mlxreport_action(config, machine_id, mlx_action, instrumentation).await;
             return Ok(());
         }
         fac::Action::MlxDeviceInfoReport(_) => {
-            mlx_device::publish_requested_device_report(config, *machine_id, device_report_pending)
+            mlx_device::publish_requested_device_report(
+                config,
+                Some(*machine_id),
+                device_report_pending,
+            )
+            .await?;
+        }
+        fac::Action::IdleMlxDeviceInfoReport(_) => {
+            mlx_device::publish_requested_device_report(config, None, device_report_pending)
                 .await?;
         }
         fac::Action::FirmwareUpgrade(firmware_upgrade) => {
@@ -770,6 +829,7 @@ fn begin_firmware_script_poll() -> FirmwareScriptPoll {
 /// never dispatches hardware and can outlive withdrawal of the offer.
 #[derive(Default)]
 struct FirmwareScriptLookup {
+    skip_receipts: bool,
     pending: Option<tokio::sync::oneshot::Receiver<FirmwareScriptPoll>>,
 }
 
@@ -860,7 +920,10 @@ impl FirmwareScriptLookup {
         };
         let use_core_action =
             config.mode == Mode::Service || matches!(config.subcmd, Some(Command::AutoDetect(_)));
-        if !use_core_action || !matches!(offer.action, Some(Action::FirmwareUpgrade(_))) {
+        if self.skip_receipts
+            || !use_core_action
+            || !matches!(offer.action, Some(Action::FirmwareUpgrade(_)))
+        {
             self.pending = None;
             return Ok(Some((offer, None)));
         }
@@ -1411,7 +1474,7 @@ pub(super) fn get_log_str(max_bytes: usize) -> String {
 /// different owners: a bad site snippet, an image missing cloud-init, and a
 /// wedged cloud-init are not diagnosed the same way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum CloudInitOutcome {
+pub enum CloudInitOutcome {
     Clean,
     NotClean,
     /// `cloud-init` could not be run at all.
@@ -1614,7 +1677,7 @@ async fn query_api(
     );
     let query = rpc_forge::ForgeAgentControlRequest {
         machine_id: Some(*machine_id),
-        nic_firmware_site_cache_supported: true,
+        nic_firmware_site_cache_supported: config.core_client.is_none(),
     };
     let request = tonic::Request::new(query);
     let mut client = client::create_forge_client(config).await?;
@@ -1634,7 +1697,7 @@ async fn query_api(
     Ok(response)
 }
 
-async fn query_api_with_retries(
+pub(super) async fn query_api_with_retries(
     config: &Options,
     machine_id: &MachineId,
     timings: ScoutTimings,
@@ -1772,7 +1835,8 @@ mod tests {
 
     use super::*;
 
-    /// Scout's action dispatcher passes the discovery kind through the platform seam.
+    /// Scout's action dispatcher passes the discovery kind and Core's option ROM
+    /// choice through the platform seam.
     /// Stop after preparation so this wiring proof needs neither hardware nor a Core server.
     #[tokio::test]
     async fn discovery_dispatch_preserves_the_requested_preparation() {
@@ -1781,7 +1845,7 @@ mod tests {
         use carbide_host_support::lldp_collector::{LldpCollectorResult, LldpNeighbor};
         use carbide_uuid::machine_validation::MachineValidationId;
 
-        struct DiscoveryPlatform(Mutex<Vec<discovery::DiscoveryKind>>);
+        struct DiscoveryPlatform(Mutex<Vec<(discovery::DiscoveryKind, NicOptionRom)>>);
 
         #[async_trait::async_trait]
         impl ScoutPlatform for DiscoveryPlatform {
@@ -1821,8 +1885,9 @@ mod tests {
                 &self,
                 _: &str,
                 kind: discovery::DiscoveryKind,
+                option_rom: NicOptionRom,
             ) -> CarbideClientResult<()> {
-                self.0.lock().unwrap().push(kind);
+                self.0.lock().unwrap().push((kind, option_rom));
                 Err(CarbideClientError::GenericError(
                     "preparation test stop".into(),
                 ))
@@ -1831,6 +1896,7 @@ mod tests {
             async fn cleanup(
                 &self,
                 _: &MachineId,
+                _: NicOptionRom,
                 _: &Instrumentation,
             ) -> CarbideClientResult<rpc_forge::MachineCleanupInfo> {
                 unreachable!("discovery must not run RESET cleanup")
@@ -1854,11 +1920,24 @@ mod tests {
             .unwrap();
         for (action, expected) in [
             // Ordinary discovery must retain the original platform preparation.
-            (Action::discovery(), discovery::DiscoveryKind::Initial),
+            (
+                Action::discovery(),
+                (discovery::DiscoveryKind::Initial, NicOptionRom::Keep),
+            ),
+            // Core's request to disable the option ROM must reach preparation.
+            (
+                Action::Discovery(fac::Discovery {
+                    disable_host_nic_option_rom: true,
+                }),
+                (discovery::DiscoveryKind::Initial, NicOptionRom::Disable),
+            ),
             // Post-flash discovery must reach the parameter-preserving preparation.
             (
-                Action::Rediscovery(fac::Discovery {}),
-                discovery::DiscoveryKind::AfterFirmwareUpdate,
+                Action::Rediscovery(fac::Discovery::default()),
+                (
+                    discovery::DiscoveryKind::AfterFirmwareUpdate,
+                    NicOptionRom::Keep,
+                ),
             ),
         ] {
             let platform = DiscoveryPlatform(Mutex::default());

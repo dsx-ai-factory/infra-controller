@@ -299,7 +299,6 @@ fn services(
         db_pool: pool.clone(),
         site_config: ControllerConfig {
             rms: config.rms.clone(),
-            rack_validation_config: config.rack_validation_config.clone(),
             rack_profiles: config.rack_profiles.clone(),
         }
         .into(),

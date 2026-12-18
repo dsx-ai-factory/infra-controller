@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	tClient "go.temporal.io/sdk/client"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -389,6 +390,24 @@ func assertItemIDsOnFinalPageOnly(t *testing.T, calls []mock.Call, wantTotalItem
 			continue
 		}
 		assert.Empty(t, page.GetItemIds(), "page %d of %d", page.GetCurrentPage(), page.GetTotalPages())
+	}
+}
+
+// assertPublishTargets checks where each page was sent: the publish task queue, and a workflow
+// ID numbered by page for inventory pages and left unnumbered for a status-only page.
+func assertPublishTargets(t *testing.T, calls []mock.Call, workflowID, taskQueue string, statusOnly bool) {
+	t.Helper()
+	for index, call := range calls {
+		options, ok := call.Arguments[1].(tClient.StartWorkflowOptions)
+		if !assert.True(t, ok, "publish call %d carries no workflow options", index+1) {
+			continue
+		}
+		wantID := fmt.Sprintf("%s-%d", workflowID, index+1)
+		if statusOnly {
+			wantID = workflowID
+		}
+		assert.Equal(t, wantID, options.ID, "page %d workflow ID", index+1)
+		assert.Equal(t, taskQueue, options.TaskQueue, "page %d task queue", index+1)
 	}
 }
 

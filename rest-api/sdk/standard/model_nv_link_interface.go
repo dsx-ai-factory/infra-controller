@@ -31,7 +31,7 @@ type NVLinkInterface struct {
 	InstanceId string `json:"instanceId"`
 	// ID of the NVLink Logical Partition associated with this interface
 	NvLinkLogicalPartitionId string `json:"nvLinkLogicalPartitionId"`
-	// Core-reported NVLink domain UUID associated with this Interface, not the rack group ID returned by the Domain API.
+	// Core-reported NVLink domain UUID associated with this Interface. This is the NMX-C domain UUID that the Domain API reports as nmxcClusterId, not the Domain id.
 	NvLinkDomainId NullableString `json:"nvLinkDomainId"`
 	// Index of the device, used to identify the GPU associated with this Interface
 	DeviceInstance int32 `json:"deviceInstance"`

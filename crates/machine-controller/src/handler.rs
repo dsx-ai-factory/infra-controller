@@ -29,7 +29,7 @@ use attestation::{
 use bmc_backend::{BackendBmc, idrac_job, redfish_task};
 use bmc_platform::{
     BootController, FirmwareComponent, FirmwareFile, HostPrivilegeLevel, ImageUpdate,
-    LockdownDesiredState, LockdownScope, LockdownState as PlatformLockdownState,
+    IpAddressFamily, LockdownDesiredState, LockdownScope, LockdownState as PlatformLockdownState,
     OperationReference, OperationStatus, PlatformError, PowerState, ResetType, RshimState,
     SecureBootStatus, VendorJobId,
 };
@@ -100,6 +100,7 @@ use model::machine::{
 };
 use model::machine_boot_interface::MachineBootInterfaceTarget;
 use model::machine_update_module::AutomaticFirmwareUpdateReference;
+use model::nvlink_domain::is_rack_firmware_initiator;
 use model::power_manager::PowerHandlingOutcome;
 use model::predicted_machine_interface::PredictedMachineInterface;
 use model::resource_pool::common::CommonPools;
@@ -959,6 +960,12 @@ impl MachineStateHandler {
                 .await
                 .map_err(StateHandlerError::from_transaction)?;
             db::machine::clear_decommission_requested(&mut txn, *host_machine_id).await?;
+            // Decommission owns the host from this transition onward. Release
+            // idle scheduling capacity without discarding firmware recovery evidence.
+            db::nic_firmware::baseline::update(&mut txn, *host_machine_id, |baseline| {
+                baseline.idle_update = None;
+            })
+            .await?;
             // Takeover replaces an active reset. A queued reset can still interrupt cleanup.
             if mh_snapshot
                 .host_snapshot
@@ -3295,13 +3302,19 @@ fn need_host_fw_upgrade(
     endpoint: &ExploredEndpoint,
     fw_info: &Firmware,
     firmware_type: FirmwareComponentType,
+    upgrading: bool,
 ) -> Option<FirmwareEntry> {
     // Determining if we've disabled upgrades for this host is determined in machine_update_manager, not here; if it was disabled, nothing kicks it out of Ready.
 
     // First, find all current versions for this component. Some component types,
     // such as CX7, have several firmware inventory entries.
     let current_versions = endpoint.find_all_versions(fw_info, firmware_type);
-    if current_versions.is_empty() {
+    // A blank version is unknown, not wrong. But on the component this
+    // reprovision is upgrading it means the new firmware was never confirmed,
+    // so it still needs the upgrade.
+    let unconfirmed =
+        upgrading && endpoint.matching_inventories_without_version(fw_info, firmware_type) > 0;
+    if current_versions.is_empty() && !unconfirmed {
         // Not listed, so we couldn't do an upgrade
         return None;
     }
@@ -3314,9 +3327,10 @@ fn need_host_fw_upgrade(
         .iter()
         .find(|firmware| {
             firmware.default
-                && current_versions
-                    .iter()
-                    .any(|v| v.as_str() != firmware.version)
+                && (unconfirmed
+                    || current_versions
+                        .iter()
+                        .any(|v| v.as_str() != firmware.version))
         })
         .cloned()
 }
@@ -5332,7 +5346,7 @@ fn is_rack_level_reprovisioning(state: &ManagedHostStateSnapshot) -> bool {
         .host_snapshot
         .host_reprovision_requested
         .as_ref()
-        .is_some_and(|req| req.initiator.starts_with("rack-"))
+        .is_some_and(|req| is_rack_firmware_initiator(&req.initiator))
 }
 
 /// This function waits for DPU to finish discovery and reboots it.
@@ -5838,6 +5852,25 @@ impl DpuMachineStateHandler {
                     firmware_update_enabled = self.dpu_nic_firmware_initial_update_enabled,
                     "ManagedHostState::DPUNotReady::Init"
                 );
+
+                // A later peer can block the group after an earlier peer has already been reset.
+                // Error outcomes discard the queued reboot timestamps, so check all peers first.
+                if state.dpu_snapshots.len() > 1 {
+                    for dpu in &state.dpu_snapshots {
+                        let check = async {
+                            let bmc = ctx.services.connect_bmc(dpu).await?;
+                            dpu_restart_power_action(dpu, dpu_restart_power_state(&bmc).await?)
+                        };
+                        check.await.inspect_err(|error| {
+                            tracing::error!(
+                                dpu_machine_id = %dpu.id,
+                                trigger_location = %std::panic::Location::caller(),
+                                %error,
+                                "DPU restart blocked"
+                            );
+                        })?;
+                    }
+                }
 
                 // All DPUs are discovered. Reboot them to proceed.
                 for dpu_snapshot in &state.dpu_snapshots {
@@ -11889,8 +11922,8 @@ impl std::fmt::Debug for HostUpgradeState {
     }
 }
 
-/// If the machine's parent rack is in `RackState::Error`, clear
-/// `host_reprovisioning_requested` and short-circuit back to the machine's
+/// If the rack or NVLink Domain maintenance that requested this update has
+/// failed, clear `host_reprovisioning_requested` and short-circuit back to the machine's
 /// pre-reprovisioning steady state (`Ready`, or `Assigned { instance_state:
 /// Ready }` if currently assigned). The rack will never advance the
 /// remaining `HostReprovision` sub-states once it has bailed out.
@@ -11902,26 +11935,21 @@ async fn rack_failed_abort_host_reprovision_outcome(
     ctx: &mut StateHandlerContext<'_, MachineStateHandlerContextObjects>,
     machine_id: &HostMachineId,
 ) -> Result<Option<StateHandlerOutcome<ManagedHostState>>, StateHandlerError> {
-    if !is_rack_level_reprovisioning(state) {
-        return Ok(None);
-    }
-
-    let Some(rack_id) = state.host_snapshot.rack_id.as_ref() else {
+    let Some(request) = state
+        .host_snapshot
+        .host_reprovision_requested
+        .as_ref()
+        .filter(|request| is_rack_firmware_initiator(&request.initiator))
+    else {
         return Ok(None);
     };
-
-    let racks = db::rack::find_by(
-        &ctx.services.db_pool,
-        db::ObjectColumnFilter::One(db::rack::IdColumn, rack_id),
+    if !db::nvlink_domain::lifecycle::maintenance_initiator_failed(
+        &mut db::db_read::PgPoolReader::from(ctx.services.db_pool.clone()),
+        &request.initiator,
+        state.host_snapshot.rack_id.as_ref(),
     )
-    .await?;
-    let Some(rack) = racks.into_iter().next() else {
-        return Ok(None);
-    };
-    if !matches!(
-        rack.controller_state.value,
-        model::rack::RackState::Error { .. }
-    ) {
+    .await?
+    {
         return Ok(None);
     }
 
@@ -11936,10 +11964,10 @@ async fn rack_failed_abort_host_reprovision_outcome(
 
     tracing::info!(
         machine_id = %machine_id,
-        rack_id = %rack_id,
+        initiator = %request.initiator,
         previous_state = ?state.managed_state,
         next_state = ?target_state,
-        "Rack is in Error; aborting machine HostReprovision and returning to Ready",
+        "Requesting maintenance failed or no longer runs; aborting machine HostReprovision and returning to Ready",
     );
 
     let mut txn = ctx
@@ -12505,6 +12533,12 @@ impl HostUpgradeState {
             return Self::relock_and_complete(state, ctx, machine_id, scenario).await;
         };
 
+        // Only the repeat check comes after an upgrade of `current_firmware_type`.
+        let upgraded_type = match details {
+            HostReprovisionState::CheckingFirmwareRepeatV2 { .. } => current_firmware_type,
+            _ => None,
+        };
+
         for firmware_type in fw_info.ordering() {
             // ordering() will give a list of firmware types in the order they should be installed.
             // So, `firmware_type` may not be equal to `current_firmware_type` inside this loop.
@@ -12518,9 +12552,12 @@ impl HostUpgradeState {
                 0
             };
 
-            if let Some(to_install) =
-                need_host_fw_upgrade(&explored_endpoint, &fw_info, firmware_type)
-            {
+            if let Some(to_install) = need_host_fw_upgrade(
+                &explored_endpoint,
+                &fw_info,
+                firmware_type,
+                upgraded_type == Some(firmware_type),
+            ) {
                 let scout_script = crate::scout_firmware_scripts::find_scout_script(
                     &ctx.services.site_config.pxe_public_base_url,
                     fw_info.vendor,
@@ -13805,7 +13842,12 @@ impl HostUpgradeState {
         };
 
         let current_versions = endpoint.find_all_versions(&fw_info, *firmware_type);
-        if current_versions.is_empty() {
+        // Entries the BMC lists without a version have not reported the new
+        // firmware yet (some BMCs blank them for a while after an upgrade), so
+        // they keep the host waiting like a version that does not match.
+        let unreported_versions =
+            endpoint.matching_inventories_without_version(&fw_info, *firmware_type);
+        if current_versions.is_empty() && unreported_versions == 0 {
             tracing::error!(%machine_id, "Could no longer find current versions");
             return Ok(StateHandlerOutcome::transition(scenario.actual_new_state(
                 HostReprovisionState::CheckingFirmwareRepeatV2 {
@@ -13816,13 +13858,15 @@ impl HostUpgradeState {
             )));
         };
 
-        let versions_match_final_version = current_versions.iter().all(|v| *v == final_version);
+        let versions_match_final_version =
+            unreported_versions == 0 && current_versions.iter().all(|v| *v == final_version);
         if !versions_match_final_version {
             tracing::warn!(
                 %machine_id,
                 bmc_ip_address = %endpoint.address,
                 %final_version,
                 current_versions = ?current_versions,
+                unreported_versions,
                 "Not all firmware versions match"
             );
         }
@@ -13844,7 +13888,12 @@ impl HostUpgradeState {
             {
                 if *reset_retry_count >= MAX_NEW_FIRMWARE_REPORTED_RESET_RETRIES {
                     let reason = format!(
-                        "firmware version did not converge after completed update for {firmware_type}: expected {final_version}, found {current_versions:?} after {reset_retry_count} reset retries"
+                        "firmware version did not converge after completed update for {firmware_type}: expected {final_version}, found {current_versions:?}{} after {reset_retry_count} reset retries",
+                        if unreported_versions > 0 {
+                            format!(" and {unreported_versions} without a version")
+                        } else {
+                            String::new()
+                        }
                     );
                     tracing::warn!(
                         %machine_id,
@@ -14895,7 +14944,7 @@ async fn handler_host_power_control_with_bmc(
 }
 
 async fn restart_dpu(
-    machine: &Machine<impl MachineIdSubtypeTrait>,
+    machine: &DpuMachine,
     services: &MachineStateHandlerServices,
     dpf_used_for_ingestion: bool,
 ) -> Result<(), StateHandlerError> {
@@ -14919,10 +14968,8 @@ async fn restart_dpu(
         }
     }
 
-    let power_state = power_state(&bmc)
-        .await
-        .map_err(|e| platform_error("get_power_state", e))?;
-    let power_action = dpu_restart_power_action(power_state)?;
+    let power_state = dpu_restart_power_state(&bmc).await?;
+    let power_action = dpu_restart_power_action(machine, power_state)?;
     if power_action == ResetType::On {
         tracing::warn!(
             machine_id = %machine.id,
@@ -14938,13 +14985,49 @@ async fn restart_dpu(
     Ok(())
 }
 
+async fn dpu_restart_power_state(
+    bmc: &BackendBmc,
+) -> Result<Option<PowerState>, StateHandlerError> {
+    power_state(bmc)
+        .await
+        .map_err(|e| platform_error("get_power_state", e))
+}
+
 fn dpu_restart_power_action(
+    machine: &DpuMachine,
     power_state: Option<PowerState>,
 ) -> Result<ResetType, StateHandlerError> {
     match power_state {
         Some(PowerState::Off) => Ok(ResetType::On),
         // A Paused system requires an explicit restart to begin a new boot sequence.
         Some(PowerState::On | PowerState::Paused) => Ok(ResetType::ForceRestart),
+        Some(PowerState::PoweringOn)
+            if let ManagedHostState::DPUInit { dpu_states } = &machine.state.value =>
+        {
+            let discovery = if dpu_states.states.get(&machine.id) == Some(&DpuInitState::Init) {
+                let version = machine.state.version;
+                match machine.status.last_discovery_time {
+                    Some(time) if discovered_after_state_transition(version, Some(time)) => {
+                        format!(", discovery completed at {time}")
+                    }
+                    _ => format!(
+                        ", no discovery since last host state transition at {}",
+                        version.timestamp()
+                    ),
+                }
+            } else {
+                String::new()
+            };
+            let last_request = machine
+                .status
+                .last_reboot_requested
+                .map(|r| format!(", last power request {} at {}", r.mode, r.time))
+                .unwrap_or_default();
+            Err(StateHandlerError::GenericError(eyre!(
+                "DPU {} restart deferred (controller power state PoweringOn){discovery}{last_request}; retrying",
+                machine.id
+            )))
+        }
         Some(
             PowerState::PoweringOff
             | PowerState::PoweringOn
@@ -14953,7 +15036,8 @@ fn dpu_restart_power_action(
             | PowerState::UnsupportedValue,
         )
         | None => Err(StateHandlerError::GenericError(eyre!(
-            "cannot restart DPU while its power state is {}; retrying",
+            "cannot restart DPU {} while its power state is {}; retrying",
+            machine.id,
             power_state_name(power_state)
         ))),
     }
@@ -15770,9 +15854,10 @@ async fn set_host_boot_order(
             // re-applied this pass -- no pending BIOS job for the boot-order set
             // to collide with. If the boot order is already set too, there's
             // nothing to re-apply: go straight to verification.
-            let is_boot_order_setup = platform_config::boot_order_in_effect(bmc, &boot_interface)
-                .await
-                .map_err(|e| platform_error("is_boot_order_setup", e))?;
+            let is_boot_order_setup =
+                platform_config::boot_order_in_effect(bmc, &boot_interface, IpAddressFamily::Ipv4)
+                    .await
+                    .map_err(|e| platform_error("is_boot_order_setup", e))?;
 
             if is_boot_order_setup {
                 tracing::info!(
@@ -15791,6 +15876,7 @@ async fn set_host_boot_order(
                 bmc,
                 &boot_interface,
                 expected_dpu_count,
+                IpAddressFamily::Ipv4,
             )
             .await
             {
@@ -16203,9 +16289,10 @@ async fn set_host_boot_order(
                 return Ok(SetBootOrderOutcome::Done);
             }
 
-            let boot_order_configured = platform_config::boot_order_in_effect(bmc, &boot_interface)
-                .await
-                .map_err(|e| platform_error("is_boot_order_setup", e))?;
+            let boot_order_configured =
+                platform_config::boot_order_in_effect(bmc, &boot_interface, IpAddressFamily::Ipv4)
+                    .await
+                    .map_err(|e| platform_error("is_boot_order_setup", e))?;
 
             if boot_order_configured {
                 tracing::info!(
@@ -16839,6 +16926,13 @@ mod tests {
 
     #[test]
     fn dpu_restart_requires_a_stable_power_state() {
+        let machine = model::test_support::machine_snapshot::dpu_machine(0);
+        let retry_error = |state: &str| {
+            Err(format!(
+                "failed to advance state: cannot restart DPU {} while its power state is {state}; retrying",
+                machine.id
+            ))
+        };
         check_values(
             [
                 Check {
@@ -16854,12 +16948,17 @@ mod tests {
                 Check {
                     scenario: "DPU that is powering off is retried",
                     input: Some(PowerState::PoweringOff),
-                    expect: Err(()),
+                    expect: retry_error("PoweringOff"),
+                },
+                Check {
+                    scenario: "sleeping DPU is retried",
+                    input: Some(PowerState::Sleeping),
+                    expect: retry_error("Sleeping"),
                 },
                 Check {
                     scenario: "DPU that is powering on is retried",
                     input: Some(PowerState::PoweringOn),
-                    expect: Err(()),
+                    expect: retry_error("PoweringOn"),
                 },
                 Check {
                     scenario: "paused DPU is restarted",
@@ -16869,10 +16968,37 @@ mod tests {
                 Check {
                     scenario: "DPU with an unclassified power state is retried",
                     input: None,
-                    expect: Err(()),
+                    expect: retry_error("Unknown"),
                 },
             ],
-            |power_state| dpu_restart_power_action(power_state).map_err(|_| ()),
+            |power_state| {
+                dpu_restart_power_action(&machine, power_state).map_err(|e| e.to_string())
+            },
+        );
+    }
+
+    #[test]
+    fn dpu_restart_after_init_omits_discovery_diagnostic() {
+        let mut dpu = model::test_support::machine_snapshot::dpu_machine(0);
+        dpu.state.value = ManagedHostState::DPUInit {
+            dpu_states: model::machine::DpuInitStates {
+                states: HashMap::from([(dpu.id, DpuInitState::WaitingForNetworkConfig)]),
+            },
+        };
+        dpu.status.last_discovery_time = Some(dpu.state.version.timestamp() - Duration::minutes(1));
+        let request = dpu.status.last_reboot_requested.unwrap();
+
+        let Err(StateHandlerError::GenericError(error)) =
+            dpu_restart_power_action(&dpu, Some(PowerState::PoweringOn))
+        else {
+            panic!("expected the restart to be deferred");
+        };
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "DPU {} restart deferred (controller power state PoweringOn), last power request {} at {}; retrying",
+                dpu.id, request.mode, request.time,
+            )
         );
     }
 
@@ -17198,7 +17324,7 @@ mod tests {
             boot_interface_id: None,
         };
 
-        let to_install = need_host_fw_upgrade(&endpoint, &fw_info, firmware_type)
+        let to_install = need_host_fw_upgrade(&endpoint, &fw_info, firmware_type, false)
             .expect("stale CX7 inventory should require upgrade");
 
         assert_eq!(to_install.version, target_version);

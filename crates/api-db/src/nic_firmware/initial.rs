@@ -17,7 +17,7 @@ use model::nic_firmware::{
     NicFirmwareSelections, resolve_nic_firmware,
 };
 
-use crate::db_read::DbReader;
+use crate::db_read::{AsDbReader, DbReader};
 use crate::{DatabaseError, DatabaseResult};
 
 /// A selected physical card in the supplied whole-host inventory.
@@ -44,6 +44,85 @@ enum Plan {
 }
 
 type SiteSelection = (String, String, NicFirmwareProfileId);
+
+/// Protect the artifact set and acquire the catalog read locks before locking a host.
+/// An exclusive catalog lock defers the pass immediately. Ordinary profile edits
+/// can still commit before the assessment reads the selected revision.
+///
+/// # Arguments
+/// * `txn` - Admission transaction that retains both locks until commit or rollback.
+pub async fn lock_for_admission(txn: &mut crate::Transaction<'_>) -> DatabaseResult<()> {
+    crate::nic_firmware_artifact::lock_retention_for_update(txn.as_mut()).await?;
+    lock_catalog_for_read(txn).await
+}
+
+/// Defer before locking a host if catalog DDL or a SKU replacement would block
+/// the firmware assessment or its enriched machine snapshot.
+///
+/// # Arguments
+/// * `txn` - Preparation or admission transaction, before it locks a machine.
+pub async fn lock_catalog_for_read(txn: &mut crate::Transaction<'_>) -> DatabaseResult<()> {
+    let query = "LOCK TABLE nic_firmware_site_defaults, nic_firmware_profiles, machine_skus
+                 IN ACCESS SHARE MODE NOWAIT";
+    sqlx::query(query)
+        .execute(txn.as_mut())
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    Ok(())
+}
+
+/// Check retained whole-host inventory for work worth preparing on an idle host.
+/// Missing inventory requests a fresh collection only if a firmware policy could
+/// apply. Incomplete evidence for a selected card also needs a fresh collection.
+/// Current cards without a saved approval need one fresh check so later image
+/// changes are visible.
+/// Approved current cards and hosts without a selection need no request. This does not
+/// qualify an update or approve firmware: admission still requires a new
+/// collection and a locked assessment of the current policy and hardware.
+/// An invalid selection returns true so preparation can record its diagnostic.
+///
+/// # Arguments
+/// * `db` - Caller’s handle for the policy and retained-approval queries. This
+///   function does not start a transaction; pool-backed reads can see different snapshots.
+/// * `host` - Host snapshot supplying configured selections and retained inventory.
+///
+/// # Examples
+///
+/// Forward a handle to the candidate check without requiring a transaction:
+///
+/// ```rust,no_run
+/// use db::db_read::AsDbReader;
+/// use db::nic_firmware::initial::needs_update;
+/// use model::machine::HostMachine;
+///
+/// async fn check_candidate(
+///     db: &mut impl AsDbReader,
+///     host: &HostMachine,
+/// ) -> db::DatabaseResult<bool> {
+///     needs_update(db, host).await
+/// }
+/// ```
+pub async fn needs_update<DB: AsDbReader>(db: &mut DB, host: &HostMachine) -> DatabaseResult<bool> {
+    let inventory = current_inventory(host).map(|(report, _)| report);
+    let Plan::Selected(cards) = plan(db.as_db_reader(), host, inventory).await? else {
+        return Ok(true);
+    };
+    if cards.is_empty() {
+        return Ok(false);
+    }
+    let baseline = super::baseline::find(db.as_db_reader(), host.id)
+        .await?
+        .unwrap_or_default();
+    Ok(inventory.is_none_or(|report| {
+        cards.iter().any(|card| {
+            let device = &report.devices[card.device_index];
+            assessment::applicable_approvals(&baseline, device, &card.selector)
+                .next()
+                .is_none()
+                || !assessment::firmware_is_current(card, device, &baseline)
+        })
+    }))
+}
 
 #[derive(sqlx::FromRow)]
 struct Catalog {
@@ -347,6 +426,93 @@ mod tests {
             targets: Vec::new(),
             observed_dispatch: None,
         }
+    }
+
+    /// The idle candidate filter reuses current observations without another
+    /// scan, but neither a previous boot nor missing inventory proves no work.
+    #[crate::sqlx_test]
+    async fn idle_candidates_use_only_current_retained_inventory(
+        pool: sqlx::PgPool,
+    ) -> DatabaseResult<()> {
+        use model::machine::{CURRENT_STATE_MODEL_VERSION, ManagedHostState};
+
+        use crate::TransactionVending as _;
+
+        let mut txn = pool.txn_begin().await?;
+        let mut host: HostMachine = crate::machine::create(
+            &mut txn,
+            None,
+            &machine_snapshot::host_machine_id().into(),
+            ManagedHostState::Ready,
+            None,
+            CURRENT_STATE_MODEL_VERSION,
+        )
+        .await?
+        .try_into_subtype()
+        .unwrap();
+        // No policy must remain a no-op even when this host has no NIC report.
+        assert!(!needs_update(&mut txn, &host).await?);
+        let profile = site_catalog().profiles.remove(0);
+        crate::nic_firmware::create(&mut txn, &profile.id, &profile.config).await?;
+        host.config.nic_firmware_profile_id = Some(profile.id);
+        let now = chrono::Utc::now();
+        let current = MlxDeviceObservation {
+            observed_at: now,
+            received_at: Some(now),
+            devices: vec![card(1)],
+        };
+        let mut older_version = current.clone();
+        older_version.devices[0].fw_version_running = Some("older".into());
+        let mut replacement = current.clone();
+        replacement.devices[0].part_number = Some("incompatible-replacement".into());
+        let mut second_card = current.clone();
+        second_card.devices.push(card(2));
+        // Even a matching report needs preparation until the first approval exists.
+        host.status.mlx_device_observation = Some(current.clone());
+        assert!(needs_update(&mut txn, &host).await?);
+        assert!(
+            crate::nic_firmware::baseline::find(&mut txn, host.id)
+                .await?
+                .is_none()
+        );
+        // The filter only identifies work. Existing assessment records the first
+        // current image, after which the same report no longer needs preparation.
+        let mut pending = preparation(now - chrono::Duration::seconds(1));
+        let Check::Current(approvals) = assess(
+            &mut txn,
+            &host,
+            &mut pending,
+            FirmwareDeliveryMode::Direct,
+            |_, _| Ok(None),
+        )
+        .await?
+        else {
+            panic!("matching first inventory should establish an approval without flashing");
+        };
+        crate::nic_firmware::baseline::update(&mut txn, host.id, |baseline| {
+            baseline.remember_current(approvals);
+        })
+        .await?;
+        for (scenario, report, last_reboot, expected) in [
+            // The saved approval and current running image agree.
+            ("approved and current", Some(current.clone()), None, false),
+            // A replacement incompatible with the saved policy still needs preparation.
+            ("incompatible replacement", Some(replacement), None, true),
+            // The first card's approval does not cover a newly discovered second card.
+            ("second card unapproved", Some(second_card), None, true),
+            // An accepted reboot invalidates the previous boot's current version.
+            ("previous boot", Some(current), Some(now), true),
+            // Installed firmware alone cannot prove the running image changed.
+            ("older running image", Some(older_version), None, true),
+            // An existing approval does not replace a missing collection.
+            ("missing inventory", None, None, true),
+        ] {
+            host.status.mlx_device_observation = report;
+            host.status.last_reboot_time = last_reboot;
+            assert_eq!(needs_update(&mut txn, &host).await?, expected, "{scenario}");
+        }
+        txn.commit().await?;
+        Ok(())
     }
 
     /// A legacy CX7 write survives initial discovery on a host without policy.

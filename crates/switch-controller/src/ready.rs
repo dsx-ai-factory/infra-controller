@@ -19,6 +19,7 @@
 
 use carbide_uuid::switch::SwitchId;
 use db::{TransactionVending as _, switch as db_switch};
+use model::nvlink_domain::is_rack_firmware_initiator;
 use model::switch::{ConfiguringState, Switch, SwitchControllerState, SwitchDecommissioningState};
 use state_controller::state_handler::{
     StateHandlerContext, StateHandlerError, StateHandlerOutcome,
@@ -75,7 +76,7 @@ pub async fn handle_ready(
     }
 
     if let Some(req) = &state.switch_reprovisioning_requested {
-        if !req.initiator.starts_with("rack-") {
+        if !is_rack_firmware_initiator(&req.initiator) {
             tracing::warn!(
                 initiator = %req.initiator,
                 "Unknown initiator for switch reprovisioning request",

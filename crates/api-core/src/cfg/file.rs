@@ -42,7 +42,7 @@ use carbide_network::ip::prefix::{IpNet, aggregate};
 use carbide_network::virtualization::RouteTargetContributions;
 use carbide_nvlink_manager::config::NvLinkConfig;
 use carbide_preingestion_manager::PreingestionManagerConfig;
-use carbide_rack_controller::config::{RackValidationConfig, RmsConfig};
+use carbide_rack_controller::config::RmsConfig;
 use carbide_site_explorer::config::SiteExplorerConfig;
 use carbide_state_controller_common::config::StateControllerConfig;
 use carbide_utils::config::{as_duration, as_option_duration, as_std_duration};
@@ -501,6 +501,14 @@ pub struct CarbideConfig {
     #[serde(default)]
     pub maintenance_end_boot_config_recheck_enabled: bool,
 
+    /// When `true`, Scout disables the UEFI expansion ROM on a host's non-DPU
+    /// InfiniBand cards each time discovery or cleanup resets them, so the cards
+    /// stop offering network boot ahead of the DPU. Supermicro and Lenovo GB300
+    /// trays, and hosts whose platform site exploration has not identified, are
+    /// left unchanged. Defaults to `false`.
+    #[serde(default)]
+    pub disable_host_nic_option_rom: bool,
+
     /// `ib_fabrics` defines the InfiniBand fabrics managed by the site.
     /// When `ib_config.enabled` is true, v2.4 accepts at most one fabric,
     /// named `default`. Each fabric accepts `backend` and `remote_pool`
@@ -662,7 +670,7 @@ pub struct CarbideConfig {
     pub rack_state_controller: RackStateControllerConfig,
 
     /// Create a default NVLink Domain for each expected rack group that has no Domain.
-    #[serde(default)]
+    #[serde(default = "default_to_true")]
     pub managed_domain: bool,
 
     /// NVLink Domain controller scheduling, independent of the Rack controller.
@@ -756,11 +764,13 @@ pub struct CarbideConfig {
     #[serde(default)]
     pub machine_validation_config: MachineValidationConfig,
 
-    /// Rack-level validation configuration. Runs
-    /// multi-node partition tests after firmware upgrade
-    /// and maintenance to verify rack health.
-    #[serde(default)]
-    pub rack_validation_config: RackValidationConfig,
+    /// Deprecated compatibility key. Rack validation was removed, so this
+    /// section no longer affects runtime behavior. It remains accepted so
+    /// strict unknown-field validation does not block upgrades from
+    /// configurations that still contain it.
+    #[doc(hidden)]
+    #[serde(default, rename = "rack_validation_config", skip_serializing)]
+    pub deprecated_rack_validation_config: Option<serde::de::IgnoredAny>,
 
     /// Machine identity (SPIFFE JWT-SVID) settings,
     /// used by `SignMachineIdentity` to issue short-lived
@@ -2203,17 +2213,22 @@ pub struct DpfConfig {
     /// endpoints plus fixed allocations.
     #[serde(default = "default_dpf_pf_total_sf_reserved")]
     pub pf_total_sf_reserved: u32,
-    /// Chains the DHCP server on every static VF (VF0 through VF13) for topology-free BF3,
-    /// BF3 GB200 and generic BF4 deployments, instead of only the legacy VF0 through VF7 subset.
+    /// Claims every static VF (VF0 through VF15) with HBN and DHCP for topology-free BF3, BF3
+    /// GB200 and generic BF4 deployments, instead of only the legacy VF0 through VF13 HBN
+    /// inventory with its VF0 through VF7 DHCP subset. VFs at or above `dpu_config.num_of_vfs`
+    /// are still omitted, and VF15 is the highest VF claimed, matching the intercept-bridging
+    /// bound.
     ///
     /// Defaults to false, which keeps existing ServiceInterfaces and SF use unchanged. When true,
-    /// each retained VF8 through VF13 gains one DHCP ServiceInterface and consumes one more SF,
-    /// so the managed endpoints must fit `pf_total_sf_reserved`. NICo counts 33 endpoints for
-    /// BF3 or 34 for generic BF4 with the default 16-VF inventory and rejects a smaller pool at
-    /// startup; DPF and DPU services can use a few SFs that NICo does not count, so use 40.
-    /// Enabling or disabling it on a site with ingested DPUs is an inventory transition that
-    /// requires controlled cleanup and DPU re-ingestion. Ignored when intercept bridging is
-    /// configured, which already chains DHCP on every selected VF, and for BF4 Astra.
+    /// each retained VF8 through VF13 gains one DHCP ServiceInterface and one SF, and VF14 and
+    /// VF15 each gain an HBN and a DHCP ServiceInterface and two SFs. NICo counts 37 endpoints
+    /// for BF3 or 38 for generic BF4 with the default 16-VF inventory and rejects a smaller
+    /// `pf_total_sf_reserved` at startup; use 48 to leave room for SFs that DPF and DPU services
+    /// use without NICo counting them. VF14 and VF15 also lower the number of service-VPC slots
+    /// that fit HBN's 32-interface limit by two. Enabling or disabling it on a site with ingested
+    /// DPUs is an inventory transition that requires controlled cleanup and DPU re-ingestion.
+    /// Ignored when intercept bridging is configured, which already chains DHCP on every selected
+    /// VF, and for BF4 Astra.
     #[serde(default)]
     pub dhcp_on_all_static_vfs: bool,
     /// Whether carbide automatically releases DPF maintenance holds for changed
@@ -4039,8 +4054,8 @@ impl CarbideConfig {
         Ok(())
     }
 
-    /// `validate_resource_pool_backends` checks backend names, endpoints, and
-    /// TLS options without connecting to providers or reading certificate files.
+    /// `validate_resource_pool_backends` checks backend names, identities, and
+    /// connection settings without contacting providers or reading credentials.
     /// Pool selection is checked separately; definitions need not be selected.
     pub(crate) fn validate_resource_pool_backends(&self) -> eyre::Result<()> {
         for (name, backend) in &self.resource_pool_backends {
@@ -4418,10 +4433,10 @@ pub struct SwitchStateControllerConfig {
     pub controller: StateControllerConfig,
 
     /// Switch services that receive installed mTLS certificates during RMS
-    /// `configure_switch_certificate` calls initiated by the switch state
-    /// machine or the direct `ComponentConfigureSwitchCertificate` RPC path.
-    /// The switch state machine omits primary-only cluster applications on
-    /// non-primary switches; the direct RPC is unchanged. Rack
+    /// `configure_switch_certificate` calls initiated by switch preingestion,
+    /// the switch state machine, or the direct `ComponentConfigureSwitchCertificate` RPC path.
+    /// Preingestion and non-primary switches omit primary-only cluster applications;
+    /// the direct RPC uses the full list. Rack
     /// `ConfigureNmxCluster` uses the effective list for the primary NMX-T
     /// binding, but applies gNMI only when explicitly listed.
     ///
@@ -5346,7 +5361,7 @@ impl From<CarbideConfig> for rpc::forge::RuntimeConfig {
             max_find_by_ids: value.max_find_by_ids,
             dpu_network_pinger_type: value.dpu_network_monitor_pinger_type,
             machine_validation_enabled: value.machine_validation_config.enabled,
-            rack_validation_enabled: value.rack_validation_config.enabled,
+            rack_validation_enabled: false,
             bom_validation_enabled: value.bom_validation.enabled,
             bom_validation_ignore_unassigned_machines: value
                 .bom_validation
@@ -7816,6 +7831,7 @@ path = "credentials.yaml"
         assert!(!config.allow_insecure_discovery);
         assert!(!config.scout_boot_interface_correction_enabled);
         assert!(!config.maintenance_end_boot_config_recheck_enabled);
+        assert!(!config.disable_host_nic_option_rom);
         assert!(config.route_servers.is_empty());
         assert!(config.tls.is_none());
         assert!(config.auth.is_none());
@@ -8164,6 +8180,7 @@ path = "credentials.yaml"
             ),
             ("{{ .Values.rms.enforceTls }}", "true"),
             ("{{ $nvlinkEnabled }}", "true"),
+            ("{{ .Values.managedDomain }}", "true"),
             (
                 r#"{{ .Values.bmcProxy.address | default (printf "nico-bmc-proxy.%s.svc.cluster.local:1079" (include "nico-api.namespace" .)) }}"#,
                 "nico-bmc-proxy.nico-system.svc.cluster.local:1079",

@@ -23,6 +23,7 @@ use carbide_uuid::instance::InstanceId;
 use carbide_uuid::network::NetworkPrefixId;
 use ipnetwork::{IpNetwork, Ipv4Network, Ipv6Network};
 use model::address_selection_strategy::AddressSelectionStrategy;
+use model::network_prefix::NetworkPrefix;
 use model::network_segment::NetworkSegment;
 
 use crate::db_read::DbReader;
@@ -58,6 +59,17 @@ pub struct Prefix {
     pub prefix: IpNetwork,
     pub gateway: Option<IpAddr>,
     pub num_reserved: i32,
+}
+
+impl From<&NetworkPrefix> for Prefix {
+    fn from(value: &NetworkPrefix) -> Self {
+        Self {
+            id: value.id,
+            prefix: value.prefix,
+            gateway: value.gateway,
+            num_reserved: value.num_reserved,
+        }
+    }
 }
 
 // NetworkDetails is a small struct used primarily
@@ -146,16 +158,7 @@ impl IpAllocator {
         let used_ips = used_ip_resolver.used_prefixes(conn).await?;
 
         Ok(IpAllocator {
-            prefixes: segment
-                .prefixes
-                .iter()
-                .map(|x| Prefix {
-                    id: x.id,
-                    prefix: x.prefix,
-                    gateway: x.gateway,
-                    num_reserved: x.num_reserved,
-                })
-                .collect(),
+            prefixes: segment.prefixes.iter().map(Prefix::from).collect(),
             used_ips,
             address_strategy,
         })
@@ -482,50 +485,81 @@ fn next_available_prefix(
     prefix_length: u8,
     allocated_networks: Vec<IpNetwork>,
 ) -> DatabaseResult<Option<IpNetwork>> {
-    // Allow an IPv6 /128 to allocate itself before requiring a longer prefix.
-    if network_segment.prefix() == 128 && prefix_length == 128 {
-        let is_allocated = allocated_networks
-            .iter()
-            .any(|allocated| allocated.contains(network_segment.network()));
-        return Ok((!is_allocated).then_some(network_segment));
-    }
-    if prefix_length <= network_segment.prefix() {
+    available_prefixes(network_segment, prefix_length, allocated_networks)?
+        .next()
+        .transpose()
+}
+
+/// Select SVI candidates using the reserved and occupied ranges from
+/// `IpAllocator`, without re-reading them when a candidate is busy.
+pub(crate) fn svi_candidates(
+    prefix: &NetworkPrefix,
+    used: &[IpNetwork],
+) -> DatabaseResult<impl Iterator<Item = DatabaseResult<IpNetwork>>> {
+    let occupied = build_allocated_networks(&Prefix::from(prefix), used)?;
+    available_prefixes(
+        prefix.prefix,
+        prefix.prefix.ip().address_family().interface_prefix_len(),
+        occupied,
+    )
+    .map_err(|error| {
+        DatabaseError::internal(format!(
+            "cannot select an SVI address for prefix {}: {error}",
+            prefix.prefix
+        ))
+    })
+}
+
+/// Walk free, aligned subnets in address order. Skip entire occupied CIDRs,
+/// including when a caller continues after losing a candidate to another writer.
+fn available_prefixes(
+    network_segment: IpNetwork,
+    prefix_length: u8,
+    mut allocated_networks: Vec<IpNetwork>,
+) -> DatabaseResult<impl Iterator<Item = DatabaseResult<IpNetwork>>> {
+    // An IPv6 /128 can allocate its only address; a wider subnet cannot
+    // otherwise allocate a prefix the same size as itself.
+    if prefix_length <= network_segment.prefix()
+        && !(network_segment.prefix() == 128 && prefix_length == 128)
+    {
         return Err(DatabaseError::internal(format!(
             "requested prefix length ({}) must be greater than the network segment prefix length ({})",
             prefix_length,
             network_segment.prefix()
         )));
     }
-
-    // Start at the segment's first address and skip occupied ranges while
-    // keeping each candidate aligned to the requested prefix length.
-    let network_details = get_network_details(&network_segment, prefix_length);
-    let mut current_ip = network_details.base_ip;
-    while current_ip <= network_details.broadcast_ip {
-        let candidate_subnet = build_candidate_subnet(network_segment, current_ip, prefix_length)?;
-        let overlap = allocated_networks.iter().find(|allocated_network| {
-            allocated_network.contains(candidate_subnet.network())
-                || candidate_subnet.contains(allocated_network.network())
-        });
-        let Some(allocated_network) = overlap else {
-            return Ok(Some(candidate_subnet));
-        };
-
-        let occupied_end = match allocated_network.broadcast() {
-            IpAddr::V4(address) => u128::from(u32::from(address)),
-            IpAddr::V6(address) => u128::from(address),
-        };
-        // A smaller occupied range still excludes its entire candidate subnet.
-        let aligned_end = occupied_end | (network_details.network_size - 1);
-
-        // Beyond `u128::MAX`, there is no representable next IPv6 subnet.
-        let Some(next_ip) = aligned_end.checked_add(1) else {
-            return Ok(None);
-        };
-        current_ip = next_ip;
-    }
-
-    Ok(None)
+    let details = get_network_details(&network_segment, prefix_length);
+    allocated_networks.sort_unstable_by_key(IpNetwork::network);
+    let mut occupied = allocated_networks.into_iter().peekable();
+    let mut cursor = Some(details.base_ip);
+    Ok(std::iter::from_fn(move || {
+        loop {
+            let start = cursor.take()?;
+            if start > details.broadcast_ip {
+                return None;
+            }
+            let candidate = match build_candidate_subnet(network_segment, start, prefix_length) {
+                Ok(candidate) => candidate,
+                Err(error) => return Some(Err(error)),
+            };
+            while occupied
+                .next_if(|range| range.broadcast() < candidate.network())
+                .is_some()
+            {}
+            if let Some(range) = occupied.next_if(|range| range.network() <= candidate.broadcast())
+            {
+                let end = match range.broadcast() {
+                    IpAddr::V4(ip) => u128::from(u32::from(ip)),
+                    IpAddr::V6(ip) => u128::from(ip),
+                };
+                // An occupied host inside a requested subnet excludes that whole subnet.
+                cursor = (end | (details.network_size - 1)).checked_add(1);
+                continue;
+            }
+            cursor = start.checked_add(details.network_size);
+            return Some(Ok(candidate));
+        }
+    }))
 }
 
 #[cfg(test)]
@@ -534,6 +568,31 @@ mod tests {
     use carbide_test_support::{Case, check_cases, value_scenarios};
 
     use super::*;
+
+    /// After a caller skips a busy IP, the next result must still skip a whole
+    /// occupied subnet. Include a nested range supplied out of order.
+    #[test]
+    fn available_prefixes_skips_occupied_ranges_after_yielding() -> DatabaseResult<()> {
+        let mut candidates = available_prefixes(
+            "192.0.2.0/28".parse()?,
+            32,
+            vec![
+                "192.0.2.5/32".parse()?,
+                "192.0.2.4/30".parse()?,
+                "192.0.2.0/31".parse()?,
+                "192.0.2.3/32".parse()?,
+            ],
+        )?;
+        assert_eq!(
+            candidates.next().transpose()?,
+            Some("192.0.2.2/32".parse()?)
+        );
+        assert_eq!(
+            candidates.next().transpose()?,
+            Some("192.0.2.8/32".parse()?)
+        );
+        Ok(())
+    }
 
     #[test]
     fn test_build_allocated_networks_rejects_negative_reservations() {

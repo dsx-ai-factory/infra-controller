@@ -305,8 +305,9 @@ func AcquireInstanceTypeQuotaLock(ctx context.Context, tx *cdb.Tx, tenantID uuid
 	return tx.TryAcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString(lockID), nil)
 }
 
-// GetUnallocatedMachineForInstanceType provides unallocatd machine based on instancetype
-func GetUnallocatedMachineForInstanceType(ctx context.Context, logger zerolog.Logger, tx *cdb.Tx, dbSession *cdb.Session, instanceType *cdbm.InstanceType, apiRequest *cam.APIInstanceCreateRequest) (*cdbm.Machine, error) {
+// GetUnallocatedMachineForInstanceType reserves an available machine for the instance type
+// and applies HostInband placement checks when an autoNetwork VPC is supplied.
+func GetUnallocatedMachineForInstanceType(ctx context.Context, logger zerolog.Logger, tx *cdb.Tx, dbSession *cdb.Session, instanceType *cdbm.InstanceType, apiRequest *cam.APIInstanceCreateRequest, autoNetworkVpc *cdbm.Vpc) (*cdbm.Machine, error) {
 	if instanceType == nil {
 		return nil, ErrInvalidFunctionParams
 	}
@@ -367,7 +368,10 @@ func GetUnallocatedMachineForInstanceType(ctx context.Context, logger zerolog.Lo
 		for i, mc := range machines {
 			machineIDs[i] = mc.ID
 		}
-		allIbCaps, _, capErr := mcCapDAO.GetAll(ctx, tx, machineIDs, nil, cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeInfiniBand), nil, nil, nil, nil, nil, nil, nil, nil, nil, cutil.GetPtr(cdbp.TotalLimit), nil)
+		allIbCaps, _, capErr := mcCapDAO.GetAll(ctx, tx, cdbm.MachineCapabilityFilterInput{
+			MachineIDs:     machineIDs,
+			CapabilityType: cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeInfiniBand),
+		}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
 		if capErr != nil {
 			logger.Error().Err(capErr).Msg("failed to retrieve Machine InfiniBand Capabilities from DB")
 			return nil, capErr
@@ -389,6 +393,24 @@ func GetUnallocatedMachineForInstanceType(ctx context.Context, logger zerolog.Lo
 		return nil, ErrSpectrumXMachineSelection
 	}
 	machines = compatible
+
+	if autoNetworkVpc != nil && len(machines) > 0 {
+		machines = FilterMachinesForAutoNetwork(autoNetworkVpc, machines)
+		if len(machines) == 0 {
+			return nil, cutil.NewAPIError(http.StatusBadRequest, "No available Machines for the specified Instance Type have usable HostInband interfaces for autoNetwork", nil)
+		}
+	}
+
+	event := logger.Debug()
+	if event.Enabled() {
+		candidateIDs := make([]string, len(machines))
+		for i, machine := range machines {
+			candidateIDs[i] = machine.ID
+		}
+		event.Str("instanceTypeID", instanceType.ID.String()).
+			Strs("candidateMachineIDs", candidateIDs).
+			Msg("ordered Machine candidates for Instance Type placement")
+	}
 
 	if len(machines) > 0 {
 		for _, mc := range machines {
@@ -1031,7 +1053,7 @@ func MatchInstanceTypeCapabilitiesForMachines(ctx context.Context, logger zerolo
 	mcDAO := cdbm.NewMachineCapabilityDAO(dbSession)
 
 	// Get existing Machine Capability records for this InstanceType
-	instmcs, total, err := mcDAO.GetAll(ctx, nil, nil, []uuid.UUID{instanceTypeID}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, cutil.GetPtr(cdbp.TotalLimit), nil)
+	instmcs, total, err := mcDAO.GetAll(ctx, nil, cdbm.MachineCapabilityFilterInput{InstanceTypeIDs: []uuid.UUID{instanceTypeID}}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
 	if err != nil {
 		logger.Error().Err(err).Msg("failed to retrieve Machine Capabilities for Instance Type from DB")
 		return false, nil, cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Machine Capabilities for Instance Type, DB error", nil)
@@ -1044,7 +1066,7 @@ func MatchInstanceTypeCapabilitiesForMachines(ctx context.Context, logger zerolo
 	}
 
 	// Get Machine Capabilities for Machines
-	mmcs, mtotal, serr := mcDAO.GetAll(ctx, nil, machineIds, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, cutil.GetPtr(cdbp.TotalLimit), nil)
+	mmcs, mtotal, serr := mcDAO.GetAll(ctx, nil, cdbm.MachineCapabilityFilterInput{MachineIDs: machineIds}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
 	if serr != nil {
 		logger.Error().Err(serr).Msg("failed to retrieve Machine Capabilities for Machine from DB")
 		return false, nil, cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Machine Capabilities for Machine, DB error", nil)
@@ -2108,6 +2130,8 @@ func ExecutePowerControlWorkflow(
 	workflowID string,
 	entityName string,
 	executionMode *string,
+	deviceCredentialOverrides *flowv1.DeviceCredentialOverrides,
+	siteID string,
 ) (*flowv1.SubmitTaskResponse, *cutil.APIError) {
 	if executionMode != nil && *executionMode == cam.ExecutionModeBestEffort {
 		workflowID += "-best-effort"
@@ -2121,70 +2145,80 @@ func ExecutePowerControlWorkflow(
 	case cam.PowerControlStateOn:
 		fullMethod = flowv1.Flow_PowerOnRack_FullMethodName
 		flowRequest = &flowv1.PowerOnRackRequest{
-			TargetSpec:             targetSpec,
-			Description:            fmt.Sprintf("API power on %s", entityName),
-			RuleId:                 ruleUUID,
-			OverrideReadinessCheck: overrideReadinessCheck,
-			ExecutionMode:          cam.ExecutionModeToProto(executionMode),
+			TargetSpec:                targetSpec,
+			Description:               fmt.Sprintf("API power on %s", entityName),
+			RuleId:                    ruleUUID,
+			OverrideReadinessCheck:    overrideReadinessCheck,
+			ExecutionMode:             cam.ExecutionModeToProto(executionMode),
+			DeviceCredentialOverrides: deviceCredentialOverrides,
 		}
 	case cam.PowerControlStateOff:
 		fullMethod = flowv1.Flow_PowerOffRack_FullMethodName
 		flowRequest = &flowv1.PowerOffRackRequest{
-			TargetSpec:             targetSpec,
-			Description:            fmt.Sprintf("API power off %s", entityName),
-			RuleId:                 ruleUUID,
-			OverrideReadinessCheck: overrideReadinessCheck,
-			ExecutionMode:          cam.ExecutionModeToProto(executionMode),
+			TargetSpec:                targetSpec,
+			Description:               fmt.Sprintf("API power off %s", entityName),
+			RuleId:                    ruleUUID,
+			OverrideReadinessCheck:    overrideReadinessCheck,
+			ExecutionMode:             cam.ExecutionModeToProto(executionMode),
+			DeviceCredentialOverrides: deviceCredentialOverrides,
 		}
 	case cam.PowerControlStateCycle:
 		fullMethod = flowv1.Flow_PowerResetRack_FullMethodName
 		flowRequest = &flowv1.PowerResetRackRequest{
-			TargetSpec:             targetSpec,
-			Description:            fmt.Sprintf("API power cycle %s", entityName),
-			RuleId:                 ruleUUID,
-			OverrideReadinessCheck: overrideReadinessCheck,
-			ExecutionMode:          cam.ExecutionModeToProto(executionMode),
+			TargetSpec:                targetSpec,
+			Description:               fmt.Sprintf("API power cycle %s", entityName),
+			RuleId:                    ruleUUID,
+			OverrideReadinessCheck:    overrideReadinessCheck,
+			ExecutionMode:             cam.ExecutionModeToProto(executionMode),
+			DeviceCredentialOverrides: deviceCredentialOverrides,
 		}
 	case cam.PowerControlStateForceOff:
 		fullMethod = flowv1.Flow_PowerOffRack_FullMethodName
 		flowRequest = &flowv1.PowerOffRackRequest{
-			TargetSpec:             targetSpec,
-			Forced:                 true,
-			Description:            fmt.Sprintf("API force power off %s", entityName),
-			RuleId:                 ruleUUID,
-			OverrideReadinessCheck: overrideReadinessCheck,
-			ExecutionMode:          cam.ExecutionModeToProto(executionMode),
+			TargetSpec:                targetSpec,
+			Forced:                    true,
+			Description:               fmt.Sprintf("API force power off %s", entityName),
+			RuleId:                    ruleUUID,
+			OverrideReadinessCheck:    overrideReadinessCheck,
+			ExecutionMode:             cam.ExecutionModeToProto(executionMode),
+			DeviceCredentialOverrides: deviceCredentialOverrides,
 		}
 	case cam.PowerControlStateForceCycle:
 		fullMethod = flowv1.Flow_PowerResetRack_FullMethodName
 		flowRequest = &flowv1.PowerResetRackRequest{
-			TargetSpec:             targetSpec,
-			Forced:                 true,
-			Description:            fmt.Sprintf("API force power cycle %s", entityName),
-			RuleId:                 ruleUUID,
-			OverrideReadinessCheck: overrideReadinessCheck,
-			ExecutionMode:          cam.ExecutionModeToProto(executionMode),
+			TargetSpec:                targetSpec,
+			Forced:                    true,
+			Description:               fmt.Sprintf("API force power cycle %s", entityName),
+			RuleId:                    ruleUUID,
+			OverrideReadinessCheck:    overrideReadinessCheck,
+			ExecutionMode:             cam.ExecutionModeToProto(executionMode),
+			DeviceCredentialOverrides: deviceCredentialOverrides,
 		}
 	case cam.PowerControlStateACCycle:
 		fullMethod = flowv1.Flow_ACPowerCycleRack_FullMethodName
 		flowRequest = &flowv1.ACPowerCycleRackRequest{
-			TargetSpec:             targetSpec,
-			Description:            fmt.Sprintf("API AC power cycle %s", entityName),
-			RuleId:                 ruleUUID,
-			OverrideReadinessCheck: overrideReadinessCheck,
-			ExecutionMode:          cam.ExecutionModeToProto(executionMode),
+			TargetSpec:                targetSpec,
+			Description:               fmt.Sprintf("API AC power cycle %s", entityName),
+			RuleId:                    ruleUUID,
+			OverrideReadinessCheck:    overrideReadinessCheck,
+			ExecutionMode:             cam.ExecutionModeToProto(executionMode),
+			DeviceCredentialOverrides: deviceCredentialOverrides,
 		}
 	default:
 		return nil, cutil.NewAPIError(http.StatusBadRequest, fmt.Sprintf("Invalid power control state: %s", state), nil)
 	}
 
 	var flowResponse flowv1.SubmitTaskResponse
-	proxyErr := ProxyFlowGRPC(
-		ctx, logger, stc,
-		fullMethod,
-		flowRequest, &flowResponse,
-		workflowID, temporalEnums.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING,
-	)
+	var proxyErr *cutil.APIError
+	if deviceCredentialOverrides == nil {
+		proxyErr = ProxyFlowGRPC(ctx, logger, stc, fullMethod, flowRequest, &flowResponse,
+			workflowID, temporalEnums.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING)
+	} else {
+		// A credential-bearing request must not attach to another request's execution.
+		proxyErr = ProxyFlowGRPCWithSecrets(ctx, logger, stc, fullMethod, flowRequest, &flowResponse,
+			workflowID+"-"+uuid.NewString(), temporalEnums.WORKFLOW_ID_CONFLICT_POLICY_UNSPECIFIED,
+			siteID, "deviceCredentialOverrides")
+	}
 	if proxyErr != nil {
 		return nil, proxyErr
 	}
@@ -2263,22 +2297,24 @@ func ExecuteFirmwareUpdateWorkflow(
 	workflowID string,
 	entityName string,
 	executionMode *string,
+	singleTray bool,
 ) (*flowv1.SubmitTaskResponse, *cutil.APIError) {
 	if executionMode != nil && *executionMode == cam.ExecutionModeBestEffort {
 		workflowID += "-best-effort"
 	}
 
 	flowRequest := &flowv1.UpgradeFirmwareRequest{
-		TargetSpec:                targetSpec,
-		TargetVersion:             version,
-		SubTargets:                targets,
-		Description:               fmt.Sprintf("API firmware update %s", entityName),
-		RuleId:                    GetFlowUUIDPtr(ruleID),
-		OverrideReadinessCheck:    overrideReadinessCheck,
-		OverrideVersionCheck:      overrideVersionCheck,
-		AuthenticationData:        authenticationData,
-		ExecutionMode:             cam.ExecutionModeToProto(executionMode),
-		DeviceCredentialOverrides: deviceCredentialOverrides,
+		TargetSpec:                     targetSpec,
+		TargetVersion:                  version,
+		SubTargets:                     targets,
+		Description:                    fmt.Sprintf("API firmware update %s", entityName),
+		RuleId:                         GetFlowUUIDPtr(ruleID),
+		OverrideReadinessCheck:         overrideReadinessCheck,
+		OverrideVersionCheck:           overrideVersionCheck,
+		AuthenticationData:             authenticationData,
+		ExecutionMode:                  cam.ExecutionModeToProto(executionMode),
+		DeviceCredentialOverrides:      deviceCredentialOverrides,
+		ReuseCredentialsForTargetPower: singleTray && deviceCredentialOverrides != nil,
 	}
 	if overrideVersionCheck {
 		workflowID += "-override-version-check"

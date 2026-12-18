@@ -85,6 +85,8 @@ navigation:
           contents:
             - page: Redfish Workflow
               path: architecture/redfish_workflow.md
+            - page: BMC Driver Platform
+              path: architecture/redfish/bmc_driver_platform.md
             - page: Redfish Endpoints Reference
               path: architecture/redfish/endpoints_reference.md
         - page: Reliable State Handling
@@ -119,6 +121,8 @@ navigation:
               path: architecture/state_machines/rackstatemachine.md
             - page: On-Demand Rack Maintenance
               path: architecture/state_machines/rack.md
+            - page: NVLink Domain
+              path: architecture/state_machines/nvlink_domain.md
         - page: SuperNIC Lockdown Key Management
           path: architecture/supernic_lockdown_key_management.md
 
@@ -194,6 +198,8 @@ navigation:
           slug: flow-component-managers
         - page: RMS Configuration
           path: configuration/rms.md
+        - page: BMC Drivers
+          path: configuration/bmc-drivers.md
 
     - section: Operations (Day 2)
       contents:
@@ -418,6 +424,8 @@ navigation:
                   path: automation/ansible/modules/domain_dns.md
                 - page: domain_dns_info
                   path: automation/ansible/modules/domain_dns_info.md
+                - page: domain_nvlink
+                  path: automation/ansible/modules/domain_nvlink.md
                 - page: domain_nvlink_factory_reset
                   path: automation/ansible/modules/domain_nvlink_factory_reset.md
                 - page: domain_nvlink_firmware
@@ -430,8 +438,12 @@ navigation:
                   path: automation/ansible/modules/dpu_extension_service.md
                 - page: dpu_extension_service_info
                   path: automation/ansible/modules/dpu_extension_service_info.md
+                - page: dpu_health_report_info
+                  path: automation/ansible/modules/dpu_health_report_info.md
                 - page: dpu_machine_info
                   path: automation/ansible/modules/dpu_machine_info.md
+                - page: dpu_power
+                  path: automation/ansible/modules/dpu_power.md
                 - page: expected_machine
                   path: automation/ansible/modules/expected_machine.md
                 - page: expected_machine_all

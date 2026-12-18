@@ -51,7 +51,8 @@ func (r *APIReplaceAllExpectedMachinesRequest) Validate() error {
 		if machine == nil {
 			return validation.Errors{"expectedMachines": errors.New("ExpectedMachine entry cannot be null")}
 		}
-		if err = machine.Validate(); err != nil {
+		// Core compares an echoed BMC policy with the existing machine before it requires an address.
+		if err = machine.validate(true); err != nil {
 			return validation.Errors{"expectedMachines": fmt.Errorf("entry %d: %w", i, err)}
 		}
 		if machine.SiteID != r.SiteID {

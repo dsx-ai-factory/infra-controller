@@ -36,12 +36,15 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct FirmwareGlobal {
-    /// Check selected NIC firmware during ingestion and ordinary instance release.
+    /// Check selected NIC firmware during ingestion, ordinary instance release
+    /// and automatic idle Ready maintenance.
     /// Defaults to false; changes require a Core restart. Already-admitted
     /// operations continue while disabled. Release retains unresolved writes
     /// and waits if resolving them needs a new flash while updates are disabled
-    /// or no profile is selected. Disabling does not make older Core compatible
-    /// with the persisted state.
+    /// or no profile is selected. Keep this disabled while upgrading all Core
+    /// replicas before enabling idle updates. Older builds reject persisted
+    /// idle requests, including unreserved ones; disabling does not remove them
+    /// or make rollback compatible.
     #[serde(default)]
     pub nic_firmware_updates_enabled: bool,
     /// Qualified host and NIC combinations for new flashes. An empty list

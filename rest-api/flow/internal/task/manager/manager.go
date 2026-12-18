@@ -21,6 +21,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/common/logcorrelation"
+	inventoryresolver "github.com/NVIDIA/infra-controller/rest-api/flow/internal/inventory/resolver"
 	inventorystore "github.com/NVIDIA/infra-controller/rest-api/flow/internal/inventory/store"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/operation"
 	taskcommon "github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/common"
@@ -66,6 +67,10 @@ type Config struct {
 	TaskStore      taskstore.Store      // For task persistence
 	ExecutorConfig executor.ExecutorConfig
 	// Note: RuleResolver is created internally from TaskStore
+
+	// NVLinkDomains reads Core NVLink Domains to resolve Domain targets. Nil
+	// rejects Domain targets as unavailable.
+	NVLinkDomains inventoryresolver.NVLinkDomainReader
 
 	// MaxWaitingTasksPerRack is the maximum number of queued tasks allowed per
 	// rack. Zero uses the default (5).
@@ -129,6 +134,7 @@ type ManagerImpl struct {
 	ruleResolver     *operationrules.Resolver // Resolves operation rules (created internally)
 	conflictResolver *conflict.Resolver
 	promoter         *conflict.Promoter
+	nvLinkDomains    inventoryresolver.NVLinkDomainReader
 
 	maxWaitingPerRack   int
 	defaultQueueTimeout time.Duration
@@ -150,6 +156,7 @@ func New(ctx context.Context, conf *Config) (*ManagerImpl, error) {
 	// Skeleton manager first — promoteTask is a bound method, m must exist.
 	m := &ManagerImpl{
 		inventoryStore:      conf.InventoryStore,
+		nvLinkDomains:       conf.NVLinkDomains,
 		maxWaitingPerRack:   conf.MaxWaitingTasksPerRack,
 		defaultQueueTimeout: conf.DefaultQueueTimeout,
 	}
@@ -395,7 +402,7 @@ func (m *ManagerImpl) validateTask(
 	}
 
 	// Resolve targets to racks with components.
-	rackMap, err := resolveTargetSpecToRacks(ctx, m.inventoryStore, &req.TargetSpec)
+	rackMap, err := resolveTargetSpecToRacks(ctx, m.inventoryStore, m.nvLinkDomains, &req.TargetSpec)
 	if err != nil {
 		return nil, err
 	}

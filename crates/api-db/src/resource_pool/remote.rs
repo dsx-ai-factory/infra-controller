@@ -105,7 +105,7 @@ pub async fn begin(
         SELECT $1, binding_id, pool_name, $3, $4, $5, 'pending'
         FROM resource_pool_binding
         WHERE binding_id = $2 AND authority_id = $6 AND pool_name = $7
-          AND backend_kind = 'grpc'
+          AND backend_kind IN ('grpc', 'postgres')
         ON CONFLICT (allocation_id) DO NOTHING";
     let inserted = sqlx::query(query)
         .bind(request.request_id)

@@ -72,6 +72,7 @@ const (
 	Flow_GetRacksForNVLDomain_FullMethodName     = "/v1.Flow/GetRacksForNVLDomain"
 	Flow_GetNVLinkDomain_FullMethodName          = "/v1.Flow/GetNVLinkDomain"
 	Flow_GetListOfNVLinkDomains_FullMethodName   = "/v1.Flow/GetListOfNVLinkDomains"
+	Flow_DeleteNVLinkDomain_FullMethodName       = "/v1.Flow/DeleteNVLinkDomain"
 	Flow_ListTasks_FullMethodName                = "/v1.Flow/ListTasks"
 	Flow_GetTasksByIDs_FullMethodName            = "/v1.Flow/GetTasksByIDs"
 	Flow_CancelTask_FullMethodName               = "/v1.Flow/CancelTask"
@@ -174,6 +175,9 @@ type FlowClient interface {
 	GetRacksForNVLDomain(ctx context.Context, in *GetRacksForNVLDomainRequest, opts ...grpc.CallOption) (*GetRacksForNVLDomainResponse, error)
 	GetNVLinkDomain(ctx context.Context, in *GetNVLinkDomainRequest, opts ...grpc.CallOption) (*GetNVLinkDomainResponse, error)
 	GetListOfNVLinkDomains(ctx context.Context, in *GetListOfNVLinkDomainsRequest, opts ...grpc.CallOption) (*GetListOfNVLinkDomainsResponse, error)
+	// Requests deletion of a Core-owned domain from Core. The domain stays
+	// listed, with deletion_requested_at set, until Core completes removal.
+	DeleteNVLinkDomain(ctx context.Context, in *DeleteNVLinkDomainRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// Tasks
 	ListTasks(ctx context.Context, in *ListTasksRequest, opts ...grpc.CallOption) (*ListTasksResponse, error)
 	GetTasksByIDs(ctx context.Context, in *GetTasksByIDsRequest, opts ...grpc.CallOption) (*GetTasksByIDsResponse, error)
@@ -733,6 +737,16 @@ func (c *flowClient) GetListOfNVLinkDomains(ctx context.Context, in *GetListOfNV
 	return out, nil
 }
 
+func (c *flowClient) DeleteNVLinkDomain(ctx context.Context, in *DeleteNVLinkDomainRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(emptypb.Empty)
+	err := c.cc.Invoke(ctx, Flow_DeleteNVLinkDomain_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *flowClient) ListTasks(ctx context.Context, in *ListTasksRequest, opts ...grpc.CallOption) (*ListTasksResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ListTasksResponse)
@@ -1157,6 +1171,9 @@ type FlowServer interface {
 	GetRacksForNVLDomain(context.Context, *GetRacksForNVLDomainRequest) (*GetRacksForNVLDomainResponse, error)
 	GetNVLinkDomain(context.Context, *GetNVLinkDomainRequest) (*GetNVLinkDomainResponse, error)
 	GetListOfNVLinkDomains(context.Context, *GetListOfNVLinkDomainsRequest) (*GetListOfNVLinkDomainsResponse, error)
+	// Requests deletion of a Core-owned domain from Core. The domain stays
+	// listed, with deletion_requested_at set, until Core completes removal.
+	DeleteNVLinkDomain(context.Context, *DeleteNVLinkDomainRequest) (*emptypb.Empty, error)
 	// Tasks
 	ListTasks(context.Context, *ListTasksRequest) (*ListTasksResponse, error)
 	GetTasksByIDs(context.Context, *GetTasksByIDsRequest) (*GetTasksByIDsResponse, error)
@@ -1372,6 +1389,9 @@ func (UnimplementedFlowServer) GetNVLinkDomain(context.Context, *GetNVLinkDomain
 }
 func (UnimplementedFlowServer) GetListOfNVLinkDomains(context.Context, *GetListOfNVLinkDomainsRequest) (*GetListOfNVLinkDomainsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetListOfNVLinkDomains not implemented")
+}
+func (UnimplementedFlowServer) DeleteNVLinkDomain(context.Context, *DeleteNVLinkDomainRequest) (*emptypb.Empty, error) {
+	return nil, status.Error(codes.Unimplemented, "method DeleteNVLinkDomain not implemented")
 }
 func (UnimplementedFlowServer) ListTasks(context.Context, *ListTasksRequest) (*ListTasksResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ListTasks not implemented")
@@ -2384,6 +2404,24 @@ func _Flow_GetListOfNVLinkDomains_Handler(srv interface{}, ctx context.Context, 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Flow_DeleteNVLinkDomain_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DeleteNVLinkDomainRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(FlowServer).DeleteNVLinkDomain(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Flow_DeleteNVLinkDomain_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(FlowServer).DeleteNVLinkDomain(ctx, req.(*DeleteNVLinkDomainRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _Flow_ListTasks_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(ListTasksRequest)
 	if err := dec(in); err != nil {
@@ -3234,6 +3272,10 @@ var Flow_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetListOfNVLinkDomains",
 			Handler:    _Flow_GetListOfNVLinkDomains_Handler,
+		},
+		{
+			MethodName: "DeleteNVLinkDomain",
+			Handler:    _Flow_DeleteNVLinkDomain_Handler,
 		},
 		{
 			MethodName: "ListTasks",

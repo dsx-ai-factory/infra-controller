@@ -20,7 +20,7 @@ use carbide_instrument::testing::MetricsCapture;
 use carbide_secrets::credentials::{
     BmcCredentialType, CredentialKey, CredentialWriter, Credentials,
 };
-use carbide_uuid::nvlink::{NvLinkDomainId, NvLinkPartitionId};
+use carbide_uuid::nvlink::{NvLinkFabricId, NvLinkPartitionId};
 use carbide_uuid::power_shelf::PowerShelfId;
 use carbide_uuid::rack::RackId;
 use carbide_uuid::switch::SwitchId;
@@ -32,20 +32,22 @@ use common::api_fixtures::network_segment::{
 };
 use common::api_fixtures::nvl_logical_partition::create_nvl_logical_partition;
 use common::api_fixtures::site_explorer::{
-    TestRackDbBuilder, new_host, register_expected_switch_exploration_results,
+    TestRackDbBuilder, create_nvlink_domain_for_racks, new_host,
+    register_expected_switch_exploration_results,
 };
 use common::api_fixtures::{
     TestEnv, TestManagedHost, create_managed_host_with_hardware_info_template,
     insert_nvlink_nmxc_endpoint_from_managed_host,
 };
-use db::{ObjectColumnFilter, TransactionVending as _, rack as db_rack, switch as db_switch};
+use db::{ObjectColumnFilter, TransactionVending as _, switch as db_switch};
 use ipnetwork::IpNetwork;
 use libnmxc::nmxc_model::{GetGpuInfoListRequest, GetPartitionInfoListRequest, GpuAttr};
 use model::expected_switch::ExpectedSwitch;
 use model::instance::config::nvlink::InstanceNvLinkConfig;
 use model::metadata::Metadata;
+use model::nvlink_domain::NvLinkDomainState;
 use model::power_shelf::{NewPowerShelf, PowerShelfConfig};
-use model::rack::{MaintenanceActivity, RackState};
+use model::rack::MaintenanceActivity;
 use model::switch::{
     CONTROL_PLANE_STATE_CONFIGURED, FabricManagerState, FabricManagerStatus, NewSwitch,
     SwitchConfig, SwitchControllerState,
@@ -458,7 +460,7 @@ async fn add_rack_power_shelf(pool: &sqlx::PgPool, rack_id: &RackId) -> PowerShe
 async fn switch_nvlink_domain_uuid(
     pool: &sqlx::PgPool,
     switch_id: &SwitchId,
-) -> Option<NvLinkDomainId> {
+) -> Option<NvLinkFabricId> {
     let switch = db_switch::find_by_id(pool, switch_id)
         .await
         .expect("load switch")
@@ -469,7 +471,7 @@ async fn switch_nvlink_domain_uuid(
 async fn power_shelf_nvlink_domain_uuid(
     pool: &sqlx::PgPool,
     shelf_id: &PowerShelfId,
-) -> Option<NvLinkDomainId> {
+) -> Option<NvLinkFabricId> {
     let shelf = db::power_shelf::find_by_id(pool, shelf_id)
         .await
         .expect("load power shelf")
@@ -1936,7 +1938,7 @@ async fn test_partition_monitor_removes_stale_physical_partition_rows(pool: sqlx
             name: model::nvl_partition::NvlPartitionName::try_from("old-domain".to_string())
                 .unwrap(),
             logical_partition_id,
-            domain_uuid: NvLinkDomainId::new(),
+            domain_uuid: NvLinkFabricId::new(),
             nmx_c_partition_id: 1,
             multicast_groups_limit: None,
         },
@@ -3489,28 +3491,14 @@ async fn assert_switch_cert_monitor_nmxc_simulator_probe(
         .persist(&mut txn)
         .await
         .expect("create rack");
-    let rack = db_rack::find_by(
-        txn.as_mut(),
-        ObjectColumnFilter::One(db_rack::IdColumn, &rack_id),
+    // NMX cluster maintenance runs in the rack's NVLink Domain.
+    let domain_id = create_nvlink_domain_for_racks(
+        &mut txn,
+        std::slice::from_ref(&rack_id),
+        NvLinkDomainState::Ready,
     )
     .await
-    .expect("load rack")
-    .pop()
-    .expect("rack");
-    let updated = db_rack::try_update_controller_state(
-        txn.as_mut(),
-        &rack_id,
-        rack.controller_state.version,
-        rack.controller_state.version.increment(),
-        &RackState::Ready,
-    )
-    .await
-    .expect("set rack ready");
-    assert_eq!(
-        updated,
-        db::ConditionalWrite::Applied(()),
-        "rack should transition to Ready for rotation"
-    );
+    .expect("create ready Domain");
     txn.commit().await.expect("commit rack");
 
     let switch_id = create_rack_switch_for_nmxc_simulator(&env, &rack_id).await;
@@ -3534,22 +3522,21 @@ async fn assert_switch_cert_monitor_nmxc_simulator_probe(
         .await
         .expect("load switch")
         .expect("switch");
-    let rack = db_rack::find_by(&pool, ObjectColumnFilter::One(db_rack::IdColumn, &rack_id))
+    let domain = db::nvlink_domain::lifecycle::find_snapshot(&pool, &domain_id)
         .await
-        .expect("load rack")
-        .pop()
-        .expect("rack");
+        .expect("load Domain")
+        .expect("Domain");
 
     if expected_certificates_needing_rotation > 0 {
         assert!(
             switch.switch_maintenance_requested.is_none(),
             "certificate rotation should not request per-switch maintenance"
         );
-        let scope = rack
+        let scope = domain
             .config
             .maintenance_requested
             .as_ref()
-            .expect("rack NMX cluster maintenance request");
+            .expect("Domain NMX cluster maintenance request");
         assert!(scope.is_full_rack());
         assert_eq!(
             scope.activities,
@@ -3561,8 +3548,8 @@ async fn assert_switch_cert_monitor_nmxc_simulator_probe(
             "certificate outside the rotation window should not request switch maintenance"
         );
         assert!(
-            rack.config.maintenance_requested.is_none(),
-            "certificate outside the rotation window should not request rack maintenance"
+            domain.config.maintenance_requested.is_none(),
+            "certificate outside the rotation window should not request Domain maintenance"
         );
     }
 
@@ -3573,7 +3560,7 @@ async fn assert_switch_cert_monitor_nmxc_simulator_probe(
     assert_eq!(
         rms_requests.len(),
         0,
-        "switch cert monitor should queue the rack state machine instead of calling RMS directly"
+        "switch cert monitor should queue the Domain state machine instead of calling RMS directly"
     );
 }
 

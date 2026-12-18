@@ -440,6 +440,8 @@ const (
 	Forge_GetTenantNicFirmwareConfig_FullMethodName                         = "/forge.Forge/GetTenantNicFirmwareConfig"
 	Forge_SetTenantNicFirmwareConfig_FullMethodName                         = "/forge.Forge/SetTenantNicFirmwareConfig"
 	Forge_GetDesiredNicFirmware_FullMethodName                              = "/forge.Forge/GetDesiredNicFirmware"
+	Forge_RequestNicFirmwareUpdate_FullMethodName                           = "/forge.Forge/RequestNicFirmwareUpdate"
+	Forge_GetNicFirmwareUpdateStatus_FullMethodName                         = "/forge.Forge/GetNicFirmwareUpdateStatus"
 	Forge_CreateSku_FullMethodName                                          = "/forge.Forge/CreateSku"
 	Forge_GenerateSkuFromMachine_FullMethodName                             = "/forge.Forge/GenerateSkuFromMachine"
 	Forge_VerifySkuForMachine_FullMethodName                                = "/forge.Forge/VerifySkuForMachine"
@@ -1031,12 +1033,17 @@ type ForgeClient interface {
 	// step. A new request from Failed starts again at SuppressingSiteExplorer.
 	DecommissionManagedHost(ctx context.Context, in *DecommissionManagedHostRequest, opts ...grpc.CallOption) (*DecommissionManagedHostResponse, error)
 	// Lists local inventory counts and bounds, including IPv6 prefixes with their lengths.
-	// Any saved gRPC binding makes the whole call fail with FailedPrecondition;
+	// Any saved provider binding makes the whole call fail with FailedPrecondition;
 	// use AdminInspectResourcePools to inspect every backend.
 	AdminListResourcePools(ctx context.Context, in *ListResourcePoolsRequest, opts ...grpc.CallOption) (*ResourcePools, error)
 	// Inspects local and remote pools without treating unknown capacity as zero.
 	AdminInspectResourcePools(ctx context.Context, in *InspectResourcePoolsRequest, opts ...grpc.CallOption) (*InspectResourcePoolsResponse, error)
-	// Add capacity to a resource pool.
+	// Integrated growth adds inventory. Provider growth extends eligibility without
+	// adding provider inventory; only eligible values present there can be allocated.
+	// PostgreSQL provider inventory is immutable after installation, so provision
+	// the full intended inventory up front. A request containing any provider pool
+	// must contain exactly one pool; otherwise it returns FailedPrecondition.
+	//
 	// Adding IPv6 loopback capacity commits the pool before DPU backfill.
 	// Backfill makes up to three fresh attempts per DPU. If the reported failure
 	// is lock contention, the call returns Unavailable. Exhausted capacity returns
@@ -1474,7 +1481,8 @@ type ForgeClient interface {
 	OnDemandMachineValidation(ctx context.Context, in *MachineValidationOnDemandRequest, opts ...grpc.CallOption) (*MachineValidationOnDemandResponse, error)
 	// On-demand rack maintenance (full rack or partial)
 	OnDemandRackMaintenance(ctx context.Context, in *RackMaintenanceOnDemandRequest, opts ...grpc.CallOption) (*RackMaintenanceOnDemandResponse, error)
-	// Terminate active rack maintenance and transition the rack to Error.
+	// Terminate active maintenance of the rack's NVLink Domain and transition the
+	// Domain to Error.
 	TerminateRackMaintenance(ctx context.Context, in *RackMaintenanceTerminateRequest, opts ...grpc.CallOption) (*RackMaintenanceTerminateResponse, error)
 	// TPM CA certs Management
 	//rpc TpmDeleteCaCert(TpmCaCertDetails) returns (google.protobuf.Empty);
@@ -1519,6 +1527,10 @@ type ForgeClient interface {
 	SetTenantNicFirmwareConfig(ctx context.Context, in *SetTenantNicFirmwareConfigRequest, opts ...grpc.CallOption) (*SetTenantNicFirmwareConfigResponse, error)
 	// Get desired firmware for each device using stored host observations.
 	GetDesiredNicFirmware(ctx context.Context, in *GetDesiredNicFirmwareRequest, opts ...grpc.CallOption) (*GetDesiredNicFirmwareResponse, error)
+	// Queue the configured NIC firmware for one idle host. Operator access is required.
+	RequestNicFirmwareUpdate(ctx context.Context, in *RequestNicFirmwareUpdateRequest, opts ...grpc.CallOption) (*NicFirmwareUpdateStatus, error)
+	// Read the saved request and host progress without contacting Scout. Operator access is required.
+	GetNicFirmwareUpdateStatus(ctx context.Context, in *GetNicFirmwareUpdateStatusRequest, opts ...grpc.CallOption) (*NicFirmwareUpdateStatus, error)
 	// Create A SKU to be assigned to a machine so the machine hardware can be validated.
 	CreateSku(ctx context.Context, in *SkuList, opts ...grpc.CallOption) (*SkuIdList, error)
 	// Generate a SKU from the hardware inventory of a machine.
@@ -1831,11 +1843,12 @@ type ForgeClient interface {
 	// Release the DPF maintenance hold for named machines and complete their
 	// pending DPU service sync.
 	//
-	// Bypasses the host-state requirement nico applies to itself -- that is
-	// what strands a host which can never reach Ready, and a site that has turned
-	// the automatic rollout off. It does not bypass the DPU currency check: new
-	// services must never land on a DPU whose OS is about to be replaced, and that
-	// holds however the release was asked for.
+	// Operators can release a hold outside Ready or with automatic rollout off.
+	// No outstanding request returns NOT_PENDING. Failure to claim the request
+	// or observe its hold returns FAILED. After observing the hold, Core checks
+	// DPU currency first. With current DPUs it rechecks the request, idle NIC
+	// reservation and tenant before releasing. An idle reservation keeps the
+	// hold pending and returns FAILED. Retry when the host returns to Ready.
 	ReleaseDPUServiceSyncHold(ctx context.Context, in *ReleaseDPUServiceSyncHoldRequest, opts ...grpc.CallOption) (*ReleaseDPUServiceSyncHoldResponse, error)
 	// --- Component management (unified switch + power shelf operations) ---
 	ComponentPowerControl(ctx context.Context, in *ComponentPowerControlRequest, opts ...grpc.CallOption) (*ComponentPowerControlResponse, error)
@@ -6128,6 +6141,26 @@ func (c *forgeClient) GetDesiredNicFirmware(ctx context.Context, in *GetDesiredN
 	return out, nil
 }
 
+func (c *forgeClient) RequestNicFirmwareUpdate(ctx context.Context, in *RequestNicFirmwareUpdateRequest, opts ...grpc.CallOption) (*NicFirmwareUpdateStatus, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(NicFirmwareUpdateStatus)
+	err := c.cc.Invoke(ctx, Forge_RequestNicFirmwareUpdate_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) GetNicFirmwareUpdateStatus(ctx context.Context, in *GetNicFirmwareUpdateStatusRequest, opts ...grpc.CallOption) (*NicFirmwareUpdateStatus, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(NicFirmwareUpdateStatus)
+	err := c.cc.Invoke(ctx, Forge_GetNicFirmwareUpdateStatus_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *forgeClient) CreateSku(ctx context.Context, in *SkuList, opts ...grpc.CallOption) (*SkuIdList, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(SkuIdList)
@@ -8133,12 +8166,17 @@ type ForgeServer interface {
 	// step. A new request from Failed starts again at SuppressingSiteExplorer.
 	DecommissionManagedHost(context.Context, *DecommissionManagedHostRequest) (*DecommissionManagedHostResponse, error)
 	// Lists local inventory counts and bounds, including IPv6 prefixes with their lengths.
-	// Any saved gRPC binding makes the whole call fail with FailedPrecondition;
+	// Any saved provider binding makes the whole call fail with FailedPrecondition;
 	// use AdminInspectResourcePools to inspect every backend.
 	AdminListResourcePools(context.Context, *ListResourcePoolsRequest) (*ResourcePools, error)
 	// Inspects local and remote pools without treating unknown capacity as zero.
 	AdminInspectResourcePools(context.Context, *InspectResourcePoolsRequest) (*InspectResourcePoolsResponse, error)
-	// Add capacity to a resource pool.
+	// Integrated growth adds inventory. Provider growth extends eligibility without
+	// adding provider inventory; only eligible values present there can be allocated.
+	// PostgreSQL provider inventory is immutable after installation, so provision
+	// the full intended inventory up front. A request containing any provider pool
+	// must contain exactly one pool; otherwise it returns FailedPrecondition.
+	//
 	// Adding IPv6 loopback capacity commits the pool before DPU backfill.
 	// Backfill makes up to three fresh attempts per DPU. If the reported failure
 	// is lock contention, the call returns Unavailable. Exhausted capacity returns
@@ -8576,7 +8614,8 @@ type ForgeServer interface {
 	OnDemandMachineValidation(context.Context, *MachineValidationOnDemandRequest) (*MachineValidationOnDemandResponse, error)
 	// On-demand rack maintenance (full rack or partial)
 	OnDemandRackMaintenance(context.Context, *RackMaintenanceOnDemandRequest) (*RackMaintenanceOnDemandResponse, error)
-	// Terminate active rack maintenance and transition the rack to Error.
+	// Terminate active maintenance of the rack's NVLink Domain and transition the
+	// Domain to Error.
 	TerminateRackMaintenance(context.Context, *RackMaintenanceTerminateRequest) (*RackMaintenanceTerminateResponse, error)
 	// TPM CA certs Management
 	//rpc TpmDeleteCaCert(TpmCaCertDetails) returns (google.protobuf.Empty);
@@ -8621,6 +8660,10 @@ type ForgeServer interface {
 	SetTenantNicFirmwareConfig(context.Context, *SetTenantNicFirmwareConfigRequest) (*SetTenantNicFirmwareConfigResponse, error)
 	// Get desired firmware for each device using stored host observations.
 	GetDesiredNicFirmware(context.Context, *GetDesiredNicFirmwareRequest) (*GetDesiredNicFirmwareResponse, error)
+	// Queue the configured NIC firmware for one idle host. Operator access is required.
+	RequestNicFirmwareUpdate(context.Context, *RequestNicFirmwareUpdateRequest) (*NicFirmwareUpdateStatus, error)
+	// Read the saved request and host progress without contacting Scout. Operator access is required.
+	GetNicFirmwareUpdateStatus(context.Context, *GetNicFirmwareUpdateStatusRequest) (*NicFirmwareUpdateStatus, error)
 	// Create A SKU to be assigned to a machine so the machine hardware can be validated.
 	CreateSku(context.Context, *SkuList) (*SkuIdList, error)
 	// Generate a SKU from the hardware inventory of a machine.
@@ -8933,11 +8976,12 @@ type ForgeServer interface {
 	// Release the DPF maintenance hold for named machines and complete their
 	// pending DPU service sync.
 	//
-	// Bypasses the host-state requirement nico applies to itself -- that is
-	// what strands a host which can never reach Ready, and a site that has turned
-	// the automatic rollout off. It does not bypass the DPU currency check: new
-	// services must never land on a DPU whose OS is about to be replaced, and that
-	// holds however the release was asked for.
+	// Operators can release a hold outside Ready or with automatic rollout off.
+	// No outstanding request returns NOT_PENDING. Failure to claim the request
+	// or observe its hold returns FAILED. After observing the hold, Core checks
+	// DPU currency first. With current DPUs it rechecks the request, idle NIC
+	// reservation and tenant before releasing. An idle reservation keeps the
+	// hold pending and returns FAILED. Retry when the host returns to Ready.
 	ReleaseDPUServiceSyncHold(context.Context, *ReleaseDPUServiceSyncHoldRequest) (*ReleaseDPUServiceSyncHoldResponse, error)
 	// --- Component management (unified switch + power shelf operations) ---
 	ComponentPowerControl(context.Context, *ComponentPowerControlRequest) (*ComponentPowerControlResponse, error)
@@ -10292,6 +10336,12 @@ func (UnimplementedForgeServer) SetTenantNicFirmwareConfig(context.Context, *Set
 }
 func (UnimplementedForgeServer) GetDesiredNicFirmware(context.Context, *GetDesiredNicFirmwareRequest) (*GetDesiredNicFirmwareResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetDesiredNicFirmware not implemented")
+}
+func (UnimplementedForgeServer) RequestNicFirmwareUpdate(context.Context, *RequestNicFirmwareUpdateRequest) (*NicFirmwareUpdateStatus, error) {
+	return nil, status.Error(codes.Unimplemented, "method RequestNicFirmwareUpdate not implemented")
+}
+func (UnimplementedForgeServer) GetNicFirmwareUpdateStatus(context.Context, *GetNicFirmwareUpdateStatusRequest) (*NicFirmwareUpdateStatus, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetNicFirmwareUpdateStatus not implemented")
 }
 func (UnimplementedForgeServer) CreateSku(context.Context, *SkuList) (*SkuIdList, error) {
 	return nil, status.Error(codes.Unimplemented, "method CreateSku not implemented")
@@ -18283,6 +18333,42 @@ func _Forge_GetDesiredNicFirmware_Handler(srv interface{}, ctx context.Context, 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Forge_RequestNicFirmwareUpdate_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RequestNicFirmwareUpdateRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).RequestNicFirmwareUpdate(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_RequestNicFirmwareUpdate_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).RequestNicFirmwareUpdate(ctx, req.(*RequestNicFirmwareUpdateRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_GetNicFirmwareUpdateStatus_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetNicFirmwareUpdateStatusRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).GetNicFirmwareUpdateStatus(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_GetNicFirmwareUpdateStatus_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).GetNicFirmwareUpdateStatus(ctx, req.(*GetNicFirmwareUpdateStatusRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _Forge_CreateSku_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(SkuList)
 	if err := dec(in); err != nil {
@@ -22768,6 +22854,14 @@ var Forge_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetDesiredNicFirmware",
 			Handler:    _Forge_GetDesiredNicFirmware_Handler,
+		},
+		{
+			MethodName: "RequestNicFirmwareUpdate",
+			Handler:    _Forge_RequestNicFirmwareUpdate_Handler,
+		},
+		{
+			MethodName: "GetNicFirmwareUpdateStatus",
+			Handler:    _Forge_GetNicFirmwareUpdateStatus_Handler,
 		},
 		{
 			MethodName: "CreateSku",

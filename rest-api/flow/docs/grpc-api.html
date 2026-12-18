@@ -347,6 +347,10 @@
                 </li>
 
                 <li>
+                  <a href="#v1.DeleteNVLinkDomainRequest"><span class="badge">M</span>DeleteNVLinkDomainRequest</a>
+                </li>
+
+                <li>
                   <a href="#v1.DeleteOperationRuleRequest"><span class="badge">M</span>DeleteOperationRuleRequest</a>
                 </li>
 
@@ -764,6 +768,10 @@
 
                 <li>
                   <a href="#v1.NVLinkDomain"><span class="badge">M</span>NVLinkDomain</a>
+                </li>
+
+                <li>
+                  <a href="#v1.NVLinkDomainMember"><span class="badge">M</span>NVLinkDomainMember</a>
                 </li>
 
                 <li>
@@ -1442,6 +1450,14 @@ All exclusions and failures remain in the task report. Tenant readiness
 and task conflict checks remain enforced. Omitted means Strict. </p></td>
                 </tr>
 
+                <tr>
+                  <td>device_credential_overrides</td>
+                  <td><a href="#v1.DeviceCredentialOverrides">DeviceCredentialOverrides</a></td>
+                  <td></td>
+                  <td><p>Optional device logins for direct dispatch. Requires override_readiness_check.
+Omitted pairs retain configured credential lookup. </p></td>
+                </tr>
+
             </tbody>
           </table>
 
@@ -2003,7 +2019,7 @@ not returned as a conflict against the proposed replacement operation. </p></td>
                   <td>nvl_domain_id</td>
                   <td><a href="#v1.UUID">UUID</a></td>
                   <td></td>
-                  <td><p>NVLink Domain containing this component&#39;s rack; omitted when unassigned </p></td>
+                  <td><p>Not set on responses: Core NVLink Domain IDs are strings, see nvl_domain_external_id </p></td>
                 </tr>
 
                 <tr>
@@ -2038,7 +2054,7 @@ not returned as a conflict against the proposed replacement operation. </p></td>
                   <td>nvl_domain_external_id</td>
                   <td><a href="#string">string</a></td>
                   <td>optional</td>
-                  <td><p>Owning rack&#39;s domain external ID (rack group ID). </p></td>
+                  <td><p>Core NVLink Domain whose discovered members include this component; omitted otherwise or when Domain membership is unavailable </p></td>
                 </tr>
 
             </tbody>
@@ -2829,6 +2845,30 @@ registered by Flow. Supported value: &#34;hardware.leak.detected&#34;. </p></td>
                   <td><a href="#v1.UUID">UUID</a></td>
                   <td></td>
                   <td><p> </p></td>
+                </tr>
+
+            </tbody>
+          </table>
+
+
+
+
+
+        <h3 id="v1.DeleteNVLinkDomainRequest">DeleteNVLinkDomainRequest</h3>
+        <p></p>
+
+
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+
+                <tr>
+                  <td>id</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p>Core domain ID. </p></td>
                 </tr>
 
             </tbody>
@@ -4721,7 +4761,7 @@ backend applies the update. </p></td>
                   <td>order_by</td>
                   <td><a href="#string">string</a></td>
                   <td></td>
-                  <td><p>NAME_ASC (default) or NAME_DESC. Equal names retain a stable inventory order. </p></td>
+                  <td><p>NAME_ASC (default) or NAME_DESC. Equal names are ordered by domain ID. </p></td>
                 </tr>
 
             </tbody>
@@ -6296,7 +6336,7 @@ accept this flag. </p></td>
 
 
         <h3 id="v1.NVLDomainTarget">NVLDomainTarget</h3>
-        <p>NVLDomainTarget identifies an NVLink domain and optionally filters the</p><p>components selected from every rack currently belonging to that domain.</p>
+        <p>NVLDomainTarget identifies a Core NVLink domain and optionally filters the</p><p>components at its discovered members.</p>
 
 
           <table class="field-table">
@@ -6309,21 +6349,21 @@ accept this flag. </p></td>
                   <td>id</td>
                   <td><a href="#v1.UUID">UUID</a></td>
                   <td></td>
-                  <td><p>NVLink domain UUID </p></td>
+                  <td><p>Names the Core NVLink domain whose ID is this UUID&#39;s text </p></td>
                 </tr>
 
                 <tr>
                   <td>name</td>
                   <td><a href="#string">string</a></td>
                   <td></td>
-                  <td><p>NVLink domain name </p></td>
+                  <td><p>Unsupported: Core domain names are not unique </p></td>
                 </tr>
 
                 <tr>
                   <td>external_id</td>
                   <td><a href="#string">string</a></td>
                   <td></td>
-                  <td><p> </p></td>
+                  <td><p>Core NVLink domain ID </p></td>
                 </tr>
 
                 <tr>
@@ -6365,7 +6405,7 @@ accept this flag. </p></td>
 
 
         <h3 id="v1.NVLinkDomain">NVLinkDomain</h3>
-        <p></p>
+        <p>NVLinkDomain is a Core-owned NVLink domain, read from Core on each request.</p>
 
 
           <table class="field-table">
@@ -6378,7 +6418,7 @@ accept this flag. </p></td>
                   <td>id</td>
                   <td><a href="#string">string</a></td>
                   <td></td>
-                  <td><p> </p></td>
+                  <td><p>Core domain ID; a Core-managed domain uses its rack group ID. </p></td>
                 </tr>
 
                 <tr>
@@ -6392,35 +6432,112 @@ accept this flag. </p></td>
                   <td>topology</td>
                   <td><a href="#string">string</a></td>
                   <td>optional</td>
-                  <td><p> </p></td>
+                  <td><p>Topology shared by the rack profiles of the racks holding the discovered
+members; absent when unknown or when the racks disagree. </p></td>
                 </tr>
 
                 <tr>
                   <td>operation_status</td>
                   <td><a href="#v1.Phase">Phase</a></td>
                   <td></td>
-                  <td><p> </p></td>
+                  <td><p>Aggregated from the member components&#39; phases. </p></td>
                 </tr>
 
                 <tr>
                   <td>components</td>
                   <td><a href="#v1.Component">Component</a></td>
                   <td>repeated</td>
-                  <td><p> </p></td>
+                  <td><p>Flow components at the discovered members; populated only when requested. </p></td>
                 </tr>
 
                 <tr>
                   <td>nmxc_cluster_id</td>
                   <td><a href="#string">string</a></td>
                   <td>optional</td>
-                  <td><p> </p></td>
+                  <td><p>NMX-C domain UUID Core observed on the member switches; absent when
+unobserved or when the observations disagree. </p></td>
                 </tr>
 
                 <tr>
                   <td>rack_group_id</td>
                   <td><a href="#string">string</a></td>
                   <td></td>
-                  <td><p>Same value as id: the domain&#39;s external ID. </p></td>
+                  <td><p> </p></td>
+                </tr>
+
+                <tr>
+                  <td>members</td>
+                  <td><a href="#v1.NVLinkDomainMember">NVLinkDomainMember</a></td>
+                  <td>repeated</td>
+                  <td><p>Declared tray positions, ordered by rack index, slot index and component type. </p></td>
+                </tr>
+
+                <tr>
+                  <td>lifecycle_state</td>
+                  <td><a href="#string">string</a></td>
+                  <td>optional</td>
+                  <td><p>Core lifecycle state, such as &#34;ready&#34;; absent before Core initializes it. </p></td>
+                </tr>
+
+                <tr>
+                  <td>lifecycle_error</td>
+                  <td><a href="#string">string</a></td>
+                  <td>optional</td>
+                  <td><p>Cause of Core&#39;s error state, or the latest controller run&#39;s error if it
+failed. Omitted when neither applies. </p></td>
+                </tr>
+
+                <tr>
+                  <td>deletion_requested_at</td>
+                  <td><a href="https://protobuf.dev/reference/protobuf/google.protobuf/">google.protobuf.Timestamp</a></td>
+                  <td>optional</td>
+                  <td><p>When Core accepted deletion; absent unless deletion is in progress. </p></td>
+                </tr>
+
+            </tbody>
+          </table>
+
+
+
+
+
+        <h3 id="v1.NVLinkDomainMember">NVLinkDomainMember</h3>
+        <p>NVLinkDomainMember is a declared tray position in the domain's rack group.</p>
+
+
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+
+                <tr>
+                  <td>rack_index</td>
+                  <td><a href="#uint32">uint32</a></td>
+                  <td></td>
+                  <td><p>Zero-based position in the rack group&#39;s racks. </p></td>
+                </tr>
+
+                <tr>
+                  <td>slot_index</td>
+                  <td><a href="#uint32">uint32</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+
+                <tr>
+                  <td>component_type</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p>Core component type: Compute or Switch. </p></td>
+                </tr>
+
+                <tr>
+                  <td>component_id</td>
+                  <td><a href="#string">string</a></td>
+                  <td>optional</td>
+                  <td><p>Core ID of the tray discovered at this position: a machine ID for Compute,
+a switch ID for Switch. Absent until Core discovers the tray. </p></td>
                 </tr>
 
             </tbody>
@@ -8143,6 +8260,14 @@ All exclusions and failures remain in the task report. Tenant readiness
 and task conflict checks remain enforced. Omitted means Strict. </p></td>
                 </tr>
 
+                <tr>
+                  <td>device_credential_overrides</td>
+                  <td><a href="#v1.DeviceCredentialOverrides">DeviceCredentialOverrides</a></td>
+                  <td></td>
+                  <td><p>Optional device logins for direct dispatch. Requires override_readiness_check.
+Omitted pairs retain configured credential lookup. </p></td>
+                </tr>
+
             </tbody>
           </table>
 
@@ -8210,6 +8335,14 @@ Cross-type stage ordering remains a dependency barrier; failed predecessor
 types skip later dependent types. Group checks retain the complete group.
 All exclusions and failures remain in the task report. Tenant readiness
 and task conflict checks remain enforced. Omitted means Strict. </p></td>
+                </tr>
+
+                <tr>
+                  <td>device_credential_overrides</td>
+                  <td><a href="#v1.DeviceCredentialOverrides">DeviceCredentialOverrides</a></td>
+                  <td></td>
+                  <td><p>Optional device logins for direct dispatch. Requires override_readiness_check.
+Omitted pairs retain configured credential lookup. </p></td>
                 </tr>
 
             </tbody>
@@ -8317,6 +8450,14 @@ Cross-type stage ordering remains a dependency barrier; failed predecessor
 types skip later dependent types. Group checks retain the complete group.
 All exclusions and failures remain in the task report. Tenant readiness
 and task conflict checks remain enforced. Omitted means Strict. </p></td>
+                </tr>
+
+                <tr>
+                  <td>device_credential_overrides</td>
+                  <td><a href="#v1.DeviceCredentialOverrides">DeviceCredentialOverrides</a></td>
+                  <td></td>
+                  <td><p>Optional device logins for direct dispatch. Requires override_readiness_check.
+Omitted pairs retain configured credential lookup. </p></td>
                 </tr>
 
             </tbody>
@@ -8760,7 +8901,7 @@ conflict_strategy is CONFLICT_STRATEGY_QUEUE. </p></td>
                   <td>nvl_domain_ids</td>
                   <td><a href="#v1.UUID">UUID</a></td>
                   <td>repeated</td>
-                  <td><p>NVLink Domains containing this rack; empty when unassigned </p></td>
+                  <td><p>Not set on responses: Core NVLink Domain IDs are strings, see nvl_domain_external_ids </p></td>
                 </tr>
 
                 <tr>
@@ -8802,7 +8943,7 @@ conflict_strategy is CONFLICT_STRATEGY_QUEUE. </p></td>
                   <td>nvl_domain_external_ids</td>
                   <td><a href="#string">string</a></td>
                   <td>repeated</td>
-                  <td><p>Public rack-group domain identities. </p></td>
+                  <td><p>Core NVLink Domains with a discovered member in this rack, ascending; empty when Domain membership is unavailable </p></td>
                 </tr>
 
                 <tr>
@@ -10880,6 +11021,14 @@ Cross-type stage ordering remains a dependency barrier; failed predecessor
 types skip later dependent types. Group checks retain the complete group.
 All exclusions and failures remain in the task report. Tenant readiness
 and task conflict checks remain enforced. Omitted means Strict. </p></td>
+                </tr>
+
+                <tr>
+                  <td>reuse_credentials_for_target_power</td>
+                  <td><a href="#bool">bool</a></td>
+                  <td></td>
+                  <td><p>Reuses supplied logins for later power actions on one explicit component.
+Requires device_credential_overrides and a single component selector. </p></td>
                 </tr>
 
             </tbody>
@@ -13006,6 +13155,14 @@ uncertain submissions are never automatically repeated. No reprovisioning.</p></
                 <td><a href="#v1.GetListOfNVLinkDomainsRequest">GetListOfNVLinkDomainsRequest</a></td>
                 <td><a href="#v1.GetListOfNVLinkDomainsResponse">GetListOfNVLinkDomainsResponse</a></td>
                 <td><p></p></td>
+              </tr>
+
+              <tr>
+                <td>DeleteNVLinkDomain</td>
+                <td><a href="#v1.DeleteNVLinkDomainRequest">DeleteNVLinkDomainRequest</a></td>
+                <td><a href="https://protobuf.dev/reference/protobuf/google.protobuf/">.google.protobuf.Empty</a></td>
+                <td><p>Requests deletion of a Core-owned domain from Core. The domain stays
+listed, with deletion_requested_at set, until Core completes removal.</p></td>
               </tr>
 
               <tr>

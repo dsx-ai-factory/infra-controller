@@ -33,6 +33,8 @@ Press Enter to bring up the login prompt. Use the DPU OOB credentials to log in.
 
 ## Restarting a DPU
 
+Through REST, see [Restart an attached DPU](../playbooks/machine_reboot.md#restart-an-attached-dpu).
+
 From the BMC, you can restart the DPU without power-cycling the host:
 
 ```bash

@@ -15,21 +15,21 @@
  * limitations under the License.
  */
 
-//! `fabric.ntp.sync`: from the probe hosts, each NTP server in `network.ntpServers` answers an SNTP
+//! `fabric.ntp.sync`: from a site controller, each NTP server in `network.ntpServers` answers an SNTP
 //! query with a synchronised stratum and a small offset.
 //!
-//! The query is a short `python3` program run on the vantage point over SSH (no NTP package has
+//! The query is a short `python3` program run on the site controller over SSH (no NTP package has
 //! to be installed there): it sends a client packet to UDP port 123 of each server and prints a
 //! JSON line with the stratum, the leap indicator, the mode and the offset it computes from the
-//! four timestamps. The offset is measured against the probe host's own clock, so a probe host
-//! whose clock is wrong shows every server as off.
+//! four timestamps. The offset is measured against the controller's own clock, so a controller whose
+//! clock is wrong shows every server as off.
 
 use std::time::Duration;
 
 use eyre::eyre;
 use serde::Deserialize;
 
-use super::vantage::probe_hosts;
+use super::vantage::vantages;
 use crate::harness::{Ctx, Outcome};
 use crate::probe::{self, Runner, Target};
 use crate::sitedef::SiteDef;
@@ -119,7 +119,7 @@ fn judge(r: &Reply) -> Verdict {
     }
     if offset.abs() >= OFFSET_LIMIT {
         return Verdict::Fail(format!(
-            "offset {offset:.1} s from the probe host's clock, over {OFFSET_LIMIT} s"
+            "offset {offset:.1} s from the site controller's clock, over {OFFSET_LIMIT} s"
         ));
     }
     Verdict::Ok { stratum, offset }
@@ -174,7 +174,7 @@ fn check(sd: &SiteDef, runner: &Runner) -> eyre::Result<Outcome> {
     if servers.is_empty() {
         return Ok(Outcome::Skip("no network.ntpServers stated".to_string()));
     }
-    let (vantages, deferred) = probe_hosts(sd);
+    let (vantages, deferred) = vantages(sd);
     if vantages.is_empty() {
         return Ok(Outcome::Skip(format!(
             "no vantage point stated: {}",
@@ -212,8 +212,8 @@ fn check(sd: &SiteDef, runner: &Runner) -> eyre::Result<Outcome> {
         return Ok(Outcome::Fail {
             observed: format!("{}{note}", fails.join("; ")),
             fix:
-                "the NTP source (it must be synchronised and reachable from the probe host on UDP \
-                  123), or the clock of the probe host"
+                "the NTP source (it must be synchronised and reachable from the site controller on \
+                  UDP 123), or the clock of the site controller"
                     .to_string(),
         });
     }
@@ -230,9 +230,10 @@ fn check(sd: &SiteDef, runner: &Runner) -> eyre::Result<Outcome> {
         format!("{low} to {high}")
     };
     Ok(Outcome::Pass(format!(
-        "{} servers from {} vantage points: stratum {stratum}, largest offset {:.0} ms{note}",
+        "{} servers from {} vantage point{}: stratum {stratum}, largest offset {:.0} ms{note}",
         servers.len(),
         vantages.len(),
+        if vantages.len() == 1 { "" } else { "s" },
         worst * 1000.0
     )))
 }
@@ -404,7 +405,7 @@ mod tests {
         );
     }
 
-    /// Fake `ssh` that is a probe host: it prints one JSON line per server, as the program does,
+    /// Fake `ssh` that is a site controller: it prints one JSON line per server, as the program does,
     /// from `lines`.
     fn probe_host(dir: &std::path::Path, lines: &str) -> Runner {
         let path = dir.join("ssh");
@@ -420,11 +421,10 @@ mod tests {
         )
     }
 
-    /// The whole check over the example: both probe hosts query both servers; an unsynchronised
-    /// one fails naming server and vantage point; a missing `python3` is an error; and a segment
-    /// without a probe host is deferred.
+    /// The whole check over the example: the site controller queries both servers; an
+    /// unsynchronised one fails naming server and vantage point; a missing `python3` is an error.
     #[test]
-    fn the_check_queries_every_server_from_each_probe_host() {
+    fn the_check_queries_every_server_from_the_site_controller() {
         let example = Example::new();
         example.with_ctx(|ctx| {
             let dir = tempfile::tempdir().unwrap();
@@ -437,7 +437,7 @@ mod tests {
             assert_eq!(
                 outcome,
                 Outcome::Pass(
-                    "2 servers from 2 vantage points: stratum 2 to 3, largest offset 10 ms"
+                    "2 servers from 1 vantage point: stratum 2 to 3, largest offset 10 ms"
                         .to_string()
                 )
             );
@@ -455,13 +455,12 @@ mod tests {
                 panic!("{outcome:?}")
             };
             assert!(
-                observed.contains(
-                    "10.10.0.21 from probeHosts.admin 10.10.60.250: unsynchronised (stratum 16"
-                ),
+                observed
+                    .contains("10.10.0.21 from site controller sc1: unsynchronised (stratum 16"),
                 "{observed}"
             );
             assert!(
-                observed.contains("10.10.0.22 from hosts.bmcProbeHost 10.10.250.20: offset 2.5 s"),
+                observed.contains("10.10.0.22 from site controller sc1: offset 2.5 s"),
                 "{observed}"
             );
 
@@ -474,34 +473,11 @@ mod tests {
             let err = check(ctx.sd, &runner).unwrap_err().to_string();
             assert!(err.contains("`python3` is not installed there"), "{err}");
         });
-        let example = Example::new();
-        example.splice(
-            "site-def.yaml",
-            "  bmcProbeHost: 10.10.250.20",
-            "  # no bmcProbeHost",
-        );
-        example.with_ctx(|ctx| {
-            let dir = tempfile::tempdir().unwrap();
-            let good = format!(
-                "{}\n{}",
-                json("10.10.0.21", 2, 0.0),
-                json("10.10.0.22", 2, 0.0)
-            );
-            let outcome = check(ctx.sd, &probe_host(dir.path(), &good)).unwrap();
-            let Outcome::Pass(text) = &outcome else {
-                panic!("{outcome:?}")
-            };
-            assert!(
-                text.contains("from 1 vantage points")
-                    && text.contains("deferred: the BMC segment"),
-                "{text}"
-            );
-        });
     }
 
-    /// No server stated, or no probe host at all, is a skip that says which.
+    /// No server stated is a skip that says which.
     #[test]
-    fn nothing_to_query_or_to_query_from_is_a_skip() {
+    fn nothing_to_query_is_a_skip() {
         let example = Example::new();
         example.splice(
             "site-def.yaml",
@@ -515,25 +491,8 @@ mod tests {
                 "{outcome:?}"
             );
         });
-        let example = Example::new();
-        example.splice(
-            "site-def.yaml",
-            "  bmcProbeHost: 10.10.250.20",
-            "  # no bmcProbeHost",
-        );
-        example.with_ctx(|ctx| {
-            let mut text = std::fs::read_to_string(ctx.site_def_path).unwrap();
-            let start = text.find("  probeHosts:").unwrap();
-            let end = start + text[start..].find("  siteControllers:").unwrap();
-            text.replace_range(start..end, "");
-            let sd = crate::sitedef::parse(&text).unwrap();
-            let outcome = check(&sd, &Runner::default()).unwrap();
-            assert!(
-                matches!(&outcome, Outcome::Skip(w) if w.contains("no hosts.probeHosts.admin")),
-                "{outcome:?}"
-            );
-        });
     }
+
     /// The deadline grows with the list: eight silent servers take 32 seconds, which the default
     /// 30 could not hold, and a short list keeps the default.
     #[test]

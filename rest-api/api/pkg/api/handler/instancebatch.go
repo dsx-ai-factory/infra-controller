@@ -1096,7 +1096,10 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 	// Validate InfiniBand interfaces (shared across all instances)
 	if len(apiRequest.InfiniBandInterfaces) > 0 {
 		// Get InfiniBand capabilities
-		itIbCaps, itIbCapCount, derr := mcDAO.GetAll(ctx, nil, nil, []uuid.UUID{apiInstanceTypeID}, cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeInfiniBand), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+		itIbCaps, itIbCapCount, derr := mcDAO.GetAll(ctx, nil, cdbm.MachineCapabilityFilterInput{
+			InstanceTypeIDs: []uuid.UUID{apiInstanceTypeID},
+			CapabilityType:  cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeInfiniBand),
+		}, cdbp.PageInput{}, nil)
 		if derr != nil {
 			logger.Error().Err(derr).Msg("error retrieving InfiniBand Machine Capabilities from DB for Instance Type")
 			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve InfiniBand Capabilities for Instance Type, DB error", nil)
@@ -1179,9 +1182,11 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 	// Validate DPU interfaces (shared across all instances)
 	if isDeviceInfoPresent {
 		// Get DPU capabilities for validation
-		itDpuCaps, itDpuCapCount, derr := mcDAO.GetAll(ctx, nil, nil, []uuid.UUID{apiInstanceTypeID},
-			cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeNetwork), nil, nil, nil, nil, nil,
-			cdb.GetTypedStrPtr(cdbm.MachineCapabilityDeviceTypeDPU), nil, nil, nil, nil, nil)
+		itDpuCaps, itDpuCapCount, derr := mcDAO.GetAll(ctx, nil, cdbm.MachineCapabilityFilterInput{
+			InstanceTypeIDs: []uuid.UUID{apiInstanceTypeID},
+			CapabilityType:  cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeNetwork),
+			DeviceType:      cdb.GetTypedStrPtr(cdbm.MachineCapabilityDeviceTypeDPU),
+		}, cdbp.PageInput{}, nil)
 		if derr != nil {
 			logger.Error().Err(derr).Msg("error retrieving DPU Machine Capabilities")
 			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError,
@@ -1206,7 +1211,11 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 
 	// Validate NVLink interfaces (shared across all instances)
 	// Get GPU (NVLink) capabilities
-	itNvlCaps, itNvlCapCount, err := mcDAO.GetAll(ctx, nil, nil, []uuid.UUID{apiInstanceTypeID}, cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeGPU), nil, nil, nil, nil, nil, cdb.GetTypedStrPtr(cdbm.MachineCapabilityDeviceTypeNVLink), nil, nil, nil, cutil.GetPtr(cdbp.TotalLimit), nil)
+	itNvlCaps, itNvlCapCount, err := mcDAO.GetAll(ctx, nil, cdbm.MachineCapabilityFilterInput{
+		InstanceTypeIDs: []uuid.UUID{apiInstanceTypeID},
+		CapabilityType:  cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeGPU),
+		DeviceType:      cdb.GetTypedStrPtr(cdbm.MachineCapabilityDeviceTypeNVLink),
+	}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
 	if err != nil {
 		logger.Error().Err(err).Msg("error retrieving GPU (NVLink) Machine Capabilities from DB for Instance Type")
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve GPU Capabilities for Instance Type, DB error", nil)
@@ -1463,7 +1472,11 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 		}
 
 		// Allocate machines with topology optimization
-		machines, apiErr := allocateMachinesForBatch(ctx, tx, bcih.dbSession, instancetype, apiRequest.Count, topologyOptimized, apiRequest.MachineLabelSelector, apiRequest.SpectrumXAttachments, logger)
+		var placementVpc *cdbm.Vpc
+		if apiRequest.AutoNetwork {
+			placementVpc = vpc
+		}
+		machines, apiErr := allocateMachinesForBatch(ctx, tx, bcih.dbSession, instancetype, apiRequest.Count, topologyOptimized, apiRequest.MachineLabelSelector, apiRequest.SpectrumXAttachments, placementVpc, logger)
 		if apiErr != nil {
 			return apiErr
 		}
@@ -2077,6 +2090,7 @@ func allocateMachinesForBatch(
 	topologyOptimized bool,
 	machineLabelSelector map[string]string,
 	spectrumXAttachments []model.APISpectrumXAttachmentCreateOrUpdateRequest,
+	autoNetworkVpc *cdbm.Vpc,
 	logger zerolog.Logger,
 ) ([]cdbm.Machine, *cutil.APIError) {
 	if instancetype == nil || count <= 0 {
@@ -2122,6 +2136,14 @@ func allocateMachinesForBatch(
 	}
 	spectrumXFiltered := len(compatible) < len(machines)
 	machines = compatible
+
+	if autoNetworkVpc != nil {
+		machines = common.FilterMachinesForAutoNetwork(autoNetworkVpc, machines)
+		if len(machines) < count {
+			return nil, cutil.NewAPIError(http.StatusConflict,
+				fmt.Sprintf("Insufficient Machines with usable HostInband interfaces for autoNetwork: requested %d, compatible %d", count, len(machines)), nil)
+		}
+	}
 
 	var candidateMachines []*cdbm.Machine
 

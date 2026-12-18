@@ -44,21 +44,20 @@ use crate::api::Api;
 // We figure out the DPA interface belonging to this message and update the observed
 // status of the DPA in the machine's spx_status_observation field.
 async fn handle_dpa_message(services: Arc<Api>, message: SetVni, topic: String) {
-    let tokens: Vec<&str> = topic.split("/").collect();
-    if tokens.len() < 3 {
+    let Some(mac_text) = topic.split('/').nth(2) else {
         tracing::error!(
-            token_count = tokens.len(),
+            token_count = topic.split('/').count(),
             topic = %topic,
             "DPA MQTT topic has too few path segments",
         );
         return;
-    }
+    };
 
-    let macaddr = match MacAddress::from_str(tokens[2]) {
+    let macaddr = match MacAddress::from_str(mac_text) {
         Ok(m) => m,
         Err(error) => {
             tracing::error!(
-                mac_address = tokens[2],
+                mac_address = mac_text,
                 error = %error,
                 "Failed to parse DPA MAC address from MQTT topic",
             );

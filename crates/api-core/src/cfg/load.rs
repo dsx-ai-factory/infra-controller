@@ -1593,7 +1593,7 @@ version_format = "vbios"
             assert!(warnings.iter().all(|line| {
                 line.level == "WARN"
                     && line.fields.get("config_source").map(String::as_str) == Some("config.toml")
-                    && !line.fields.contains_key("replacement")
+                    && line.fields.get("replacement").is_none()
             }));
             Ok(())
         })
@@ -1937,18 +1937,24 @@ version_format = "vbios"
                         .with(tracing_subscriber::filter::LevelFilter::TRACE)
                         .with(LogStreamLayer::new(stream.clone()));
                     let result = tracing::subscriber::with_default(subscriber, || {
-                        // Prove the capture includes the level used by the config dump.
-                        tracing::trace!("Capturing resource-pool configuration logs");
+                        // The config dump records a Debug field at TRACE.
+                        tracing::trace!(
+                            capture = ?true,
+                            "Capturing resource-pool configuration logs"
+                        );
                         parse_carbide_config(Path::new("config.toml"), None)
                     });
                     let logs = stream.latest(usize::MAX);
                     assert!(logs.iter().any(|line| {
                         line.level == "TRACE"
                             && line.message == "Capturing resource-pool configuration logs"
+                            && line.fields.iter().any(|(key, value)| {
+                                key == "capture" && value == "true"
+                            })
                     }));
                     assert!(logs.iter().all(|line| {
                         std::iter::once(&line.message)
-                            .chain(line.fields.values())
+                            .chain(line.fields.iter().map(|(_, value)| value))
                             .all(|value| !value.contains(FAKE_SECRET))
                     }));
 

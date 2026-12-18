@@ -1132,6 +1132,8 @@ impl SiteExplorer {
             "update_explored_endpoints",
             update_explored_endpoints_start.elapsed(),
         );
+        // Free the probe reports before ingestion loads the completed reports.
+        drop(explored_endpoints);
 
         // Create a list of DPUs and hosts that site explorer should try to ingest. Site explorer uses the following criteria to determine whether
         // to ingest a given endpoint (creating a managed host containing the endpoint and adding it to the state machine):
@@ -1265,6 +1267,8 @@ impl SiteExplorer {
                 declared_primary: candidate.declared_primary,
             });
         }
+        // The candidates own their DPU reports. Free the originals before host identification.
+        drop(explored_dpus);
 
         let (mut identified_hosts, boot_interfaces, unmatched_reports) =
             MachineCreator::identify_managed_hosts(
@@ -2214,6 +2218,18 @@ impl SiteExplorer {
                 %endpoint,
                 %error,
                 "Site explorer will not remediate error because remediation is paused for this endpoint"
+            );
+            return;
+        }
+
+        let primary_bmc_ip_address = endpoint.iface.primary_bmc_address();
+        if primary_bmc_ip_address != Some(endpoint.target.ip()) {
+            tracing::info!(
+                %endpoint,
+                bmc_mac_address = %endpoint.iface.mac_address,
+                ?primary_bmc_ip_address,
+                %error,
+                "Site explorer will not remediate error through a secondary BMC address",
             );
             return;
         }

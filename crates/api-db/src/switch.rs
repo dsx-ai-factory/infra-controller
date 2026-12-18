@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
 use carbide_uuid::device::DeviceId;
-use carbide_uuid::nvlink::NvLinkDomainId;
+use carbide_uuid::nvlink::NvLinkFabricId;
 use carbide_uuid::rack::{RackId, RackProfileId};
 use carbide_uuid::switch::SwitchId;
 use chrono::prelude::*;
@@ -642,7 +642,7 @@ pub async fn update_fabric_manager_status(
 pub async fn update_nvlink_domain_uuid_for_rack(
     txn: &mut PgConnection,
     rack_id: &RackId,
-    nvlink_domain_uuid: NvLinkDomainId,
+    nvlink_domain_uuid: NvLinkFabricId,
 ) -> DatabaseResult<Vec<SwitchId>> {
     sqlx::query_scalar(
         r#"
@@ -665,9 +665,9 @@ pub async fn update_nvlink_domain_uuid_for_rack(
 /// missing or differs from the expected one.
 pub async fn find_racks_with_stale_nvlink_domain_uuid(
     db: impl DbReader<'_>,
-    expected: &[(RackId, NvLinkDomainId)],
+    expected: &[(RackId, NvLinkFabricId)],
 ) -> DatabaseResult<Vec<RackId>> {
-    let (rack_ids, domain_uuids): (Vec<&RackId>, Vec<NvLinkDomainId>) = expected
+    let (rack_ids, domain_uuids): (Vec<&RackId>, Vec<NvLinkFabricId>) = expected
         .iter()
         .map(|(rack_id, domain_uuid)| (rack_id, *domain_uuid))
         .unzip();
@@ -1934,8 +1934,8 @@ mod tests {
             txn.commit().await?;
         }
 
-        let first_domain: NvLinkDomainId = "11111111-1111-1111-1111-111111111111".parse()?;
-        let replacement_domain: NvLinkDomainId = "33333333-3333-3333-3333-333333333333".parse()?;
+        let first_domain: NvLinkFabricId = "11111111-1111-1111-1111-111111111111".parse()?;
+        let replacement_domain: NvLinkFabricId = "33333333-3333-3333-3333-333333333333".parse()?;
         let mut txn = pool.txn_begin().await?;
 
         for (scenario, domain_uuid, expected_changes) in [
@@ -1982,8 +1982,8 @@ mod tests {
     async fn stale_rack_domain_lookup_flags_live_switches_missing_the_domain(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let expected_domain: NvLinkDomainId = "11111111-1111-1111-1111-111111111111".parse()?;
-        let other_domain: NvLinkDomainId = "22222222-2222-2222-2222-222222222222".parse()?;
+        let expected_domain: NvLinkFabricId = "11111111-1111-1111-1111-111111111111".parse()?;
+        let other_domain: NvLinkFabricId = "22222222-2222-2222-2222-222222222222".parse()?;
         let mut txn = pool.txn_begin().await?;
 
         for (rack, seed, stored_domain, deleted) in [
@@ -2005,7 +2005,7 @@ mod tests {
             }
         }
 
-        let expected: Vec<(RackId, NvLinkDomainId)> = [
+        let expected: Vec<(RackId, NvLinkFabricId)> = [
             "rack-missing",
             "rack-differing",
             "rack-matching",

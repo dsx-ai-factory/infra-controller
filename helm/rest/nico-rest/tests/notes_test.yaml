@@ -73,6 +73,8 @@ tests:
           pattern: '- spiffe://nico\.local/nico-rest/operator/site-roll'
       - matchRegexRaw:
           pattern: 'a nico-rest-site-agent in\n  another namespace'
+      - matchRegexRaw:
+          pattern: 'nico-rest-site-manager\.authorization\.mode=AUDIT'
 
   - it: says nothing about enforcement when authorization is disabled
     set:
@@ -82,3 +84,32 @@ tests:
           pattern: 'Site route authorization: DISABLED'
       - notMatchRegexRaw:
           pattern: 'additionalIdentities'
+
+  # Issuance enforcement arrives with the chart rather than being turned on, so
+  # the notes name who may issue and how an upgrade reaches it safely.
+  - it: lists who may request certificates and how to upgrade into enforcement
+    asserts:
+      - matchRegexRaw:
+          pattern: 'Certificate issuance authorization: ENFORCE'
+      - matchRegexRaw:
+          pattern: '- spiffe://nico\.local/nico-rest/sa/nico-rest-site-manager'
+      # Subchart-qualified, because an operator pastes this into a parent-chart
+      # upgrade where a bare authorization.mode would be silently ignored.
+      - matchRegexRaw:
+          pattern: 'nico-rest-cert-manager\.authorization\.mode=AUDIT'
+
+  - it: names no issuance identities while the rollout is still auditing
+    set:
+      nico-rest-cert-manager.authorization.mode: AUDIT
+    asserts:
+      - matchRegexRaw:
+          pattern: 'Certificate issuance authorization: AUDIT'
+      - notMatchRegexRaw:
+          pattern: 'issues certificates only to these identities'
+
+  - it: says nothing about issuance when cert-manager is deployed elsewhere
+    set:
+      nico-rest-cert-manager.enabled: false
+    asserts:
+      - notMatchRegexRaw:
+          pattern: 'Certificate issuance authorization'

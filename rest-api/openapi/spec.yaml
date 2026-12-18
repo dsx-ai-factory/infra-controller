@@ -258,13 +258,13 @@ tags:
     description: |-
       A DPU (Data Processing Unit) is a programmable network device installed in a Machine that runs its own operating system, so NICo tracks each DPU as a Machine of its own alongside the host Machine it is attached to. NICo provisions the DPU and uses it to enforce network isolation and Machine trust for the host, including when that host moves between Tenants.
 
-      These endpoints are read-only and Site-scoped, reporting the DPU Machines that NICo Core discovered at the Site. A host Machine lists the DPUs attached to it in `associatedDpuMachineIds`, and `dpuNetworkConfig` is only populated when retrieving a single DPU Machine with `includeNetworkConfig` set to `true`. To re-provision a Machine's DPUs, use the DPU reprovision operation under Machine.
+      These endpoints are Site-scoped and operate on the DPU Machines that NICo Core discovered at the Site. A host Machine lists the DPUs attached to it in `associatedDpuMachineIds`, and `dpuNetworkConfig` is only populated when retrieving a single DPU Machine with `includeNetworkConfig` set to `true`. DPU Machine health reports are read-only. Power control acts on the DPU itself and can interrupt the host Machine's network through this DPU. To re-provision a Machine's DPUs, use the DPU reprovision operation under Machine.
   - name: Rack
     description: |-
       Rack is a physical enclosure that contains a number of Machines. Racks are the physical building blocks of a Site.
   - name: Domain
     description: |-
-      Domain endpoints expose fabric inventory and operations by domain type. The `nvlink` subpath provides NVLink Domain detail and list reads, power control, and firmware updates.
+      Domain endpoints expose fabric inventory and operations by domain type. The `nvlink` subpath provides NVLink Domain detail and list reads, deletion, power control, and firmware updates. NICo Core owns NVLink Domains. A Domain operation targets the trays at the Domain's declared members and fails with 412 Precondition Failed when the Domain is being deleted, or when any member is not yet discovered by Core or ingested into Flow.
   - name: DNS Domain
     description: |-
       A DNS Domain is a DNS zone on a Site. NICo Core owns DNS Domains; these endpoints pass requests through to Core and keep no copy.
@@ -3416,7 +3416,7 @@ paths:
 
         The name and description of a Site fabric IP Block are preserved across Site updates. Renaming it does not prevent automatic deletion when its configured address range is removed.
 
-        A `TENANT_ADMIN` with effective Site access can update the name and description of its own private block at a Registered Site, including when tenant creation is disabled. Names require printable ASCII. Descriptions permit Unicode and newlines, exclude NUL, and allow up to 1024 UTF-8 bytes. Omitted or null JSON properties retain their values. An empty description clears it. The request rejects unknown properties in the JSON object, including owner, Site, prefix, protocol version, routing type, and managed value. Updates preserve labels and detect conflicting changes. A Deleting block returns 409 after admission checks. If the result is uncertain, GET can show earlier metadata. Retry the desired PATCH to bring the values up to date.
+        A `TENANT_ADMIN` with effective Site access can update the name, description and labels of its own private block at a Registered Site, including when tenant creation is disabled. Names require printable ASCII. Descriptions permit Unicode and newlines, exclude NUL, and allow up to 1024 UTF-8 bytes. Omitted or null JSON properties retain their values. An empty description clears it. A supplied `labels` object replaces all labels, and an empty object clears them. The request rejects unknown properties in the JSON object, including owner, Site, prefix, protocol version, routing type, and managed value. Updates detect conflicting changes. A Deleting block returns 409 after admission checks. If the result is uncertain, GET can show earlier metadata. Retry the desired PATCH to bring the values up to date.
 
         Allocated tenant blocks remain managed through Allocations. Unknown IDs, other tenants' blocks, and allocated blocks requested by a tenant return 404. Providers cannot update tenant-created blocks unless they also have the owning tenant's admin role.
       requestBody:
@@ -5704,6 +5704,12 @@ paths:
       operationId: replace-all-expected-machine
       description: |-
         Replace the complete Expected Machine set for one Site. On success, entries omitted from the request are deleted, and entries in the request are created with new REST IDs. The `expectedMachines` array may be empty to clear the Site's set.
+
+        To reuse Site inventory, wait for inventory synchronization after the last write and collect every page for the same `siteId`. Keep each machine's synchronized `bmcIpAllocation` and `bmcIpAddress`. An export cannot reproduce a Site policy that REST does not recognize.
+
+        GET omits `defaultBmcUsername` and `defaultBmcPassword`. Supply any BMC credential defaults you want to keep from a protected source. REST replacement resets Core's `default_pause_ingestion_and_poweron` to false. Use Core for replacement if any machine must keep that pause enabled.
+
+        Submit the complete set in one request of at most 100 machines. For larger sets, use incremental changes. Splitting the set across replacement requests deletes the machines omitted from each request.
 
         For a BMC MAC retained in the replacement set, stored DPU loopbacks are preserved unless its `interfaces` include a `DpuLoopback` declaration (including one whose omitted role is preserved), or its `replaceDpuLoopbacks` is true. Either case replaces the complete loopback subset. Physical interfaces are always replaced; omitted or empty `interfaces` clears the physical subset.
 
@@ -11909,7 +11915,7 @@ paths:
               type: string
           in: query
           name: nvLinkDomainId
-          description: Filter NVLink Interfaces by Core-reported NVLink domain UUID, not the rack group ID returned by the Domain API. Can be specified multiple times to filter on more than one UUID.
+          description: Filter NVLink Interfaces by Core-reported NVLink domain UUID. This is the NMX-C domain UUID that the Domain API reports as nmxcClusterId, not the Domain id. Can be specified multiple times to filter on more than one UUID.
           style: form
           explode: true
         - schema:
@@ -14502,6 +14508,10 @@ paths:
           $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+        '504':
+          $ref: '#/components/responses/GatewayTimeoutError'
   '/v2/org/{org}/nico/dpu/{dpuMachineId}':
     parameters:
       - schema:
@@ -14552,6 +14562,152 @@ paths:
           $ref: '#/components/responses/ForbiddenError'
         '404':
           $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+        '504':
+          $ref: '#/components/responses/GatewayTimeoutError'
+  '/v2/org/{org}/nico/dpu/{dpuMachineId}/health-report':
+    parameters:
+      - schema:
+          type: string
+        name: org
+        in: path
+        required: true
+        description: Name of the Org
+      - schema:
+          type: string
+        name: dpuMachineId
+        in: path
+        required: true
+        description: ID of the DPU Machine
+    get:
+      operationId: get-all-dpu-machine-health-report
+      summary: Retrieve all DPU Machine health reports
+      description: |
+        Retrieve the health reports of a DPU Machine, one entry per report source. The `health` attribute of the DPU Machine is built from these reports.
+
+        User must have authorization role with `PROVIDER_ADMIN` suffix on the org that owns the Site.
+      tags:
+        - DPU Machine
+      parameters:
+        - schema:
+            type: string
+            format: uuid
+          in: query
+          name: siteId
+          required: true
+          description: ID of the Site
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/MachineHealthReportEntry'
+              examples:
+                dpu-health-reports:
+                  value:
+                    - source: forge-dpu-agent
+                      triggeredBy: ''
+                      observedAt: '2026-06-24T12:00:00Z'
+                      successes:
+                        - id: DpuDiskUtilizationCheck
+                          target: null
+                      alerts:
+                        - id: BgpPeeringTor
+                          target: p0_if
+                          inAlertSince: '2026-06-24T11:58:30Z'
+                          message: 'Session p0_if is not Established, but in state Idle'
+                          tenantMessage: null
+                          classifications:
+                            - PreventAllocations
+                      mode: Merge
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+        '504':
+          $ref: '#/components/responses/GatewayTimeoutError'
+  '/v2/org/{org}/nico/dpu/{dpuMachineId}/power':
+    parameters:
+      - schema:
+          type: string
+        name: org
+        in: path
+        required: true
+        description: Name of the Org
+      - schema:
+          type: string
+        name: dpuMachineId
+        in: path
+        required: true
+        description: ID of the DPU Machine
+    patch:
+      operationId: update-dpu-machine-power
+      summary: DPU Machine power control
+      description: |
+        Execute a power control action on a DPU Machine. The action applies to the DPU only, but it can interrupt the host Machine's network through this DPU while the DPU is off or restarting.
+
+        When an Instance is attached to the DPU's host Machine, or that host Machine is not in the Site's Machine inventory, `acknowledgeAttachedInstance` must be `true`.
+
+        This operation does not return a task or expose live DPU power state. To check progress, poll `GET /v2/org/{org}/nico/dpu/{dpuMachineId}/health-report` and inspect `observedAt` on the `forge-dpu-agent` entry: it stops advancing while the DPU is off or restarting (apart from a single `HeartbeatTimeout` alert written after extended silence) and advances again once the DPU is running and reporting.
+
+        A `504` response means the request timed out before confirmation, so the power action may still take effect. Check the DPU's health reports before retrying.
+
+        User must have authorization role with `PROVIDER_ADMIN` suffix on the org that owns the Site.
+      tags:
+        - DPU Machine
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DpuMachinePowerUpdateRequest'
+            examples:
+              force-restart:
+                value:
+                  siteId: 550e8400-e29b-41d4-a716-446655440000
+                  action: ForceRestart
+              force-restart-with-attached-instance:
+                value:
+                  siteId: 550e8400-e29b-41d4-a716-446655440000
+                  action: ForceRestart
+                  acknowledgeAttachedInstance: true
+      responses:
+        '202':
+          description: |-
+            DPU Machine power control request was accepted. No task or completion status is tracked for this action. The message is empty unless a power-manager warning is returned.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageResponse'
+              examples:
+                example-1:
+                  value:
+                    message: ''
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '412':
+          description: |-
+            The power action is declined before sending if the DPU's BMC target changed, the DPU is attached to more than one host, a NIC firmware update is active on its host or a queued Instance reboot on its host is unfinished. The response message identifies the failed precondition.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+        '504':
+          $ref: '#/components/responses/GatewayTimeoutError'
   '/v2/org/{org}/nico/machine/{machineId}/dpu':
     parameters:
       - schema:
@@ -15224,16 +15380,10 @@ paths:
       summary: Retrieve all NVLink Domains
       operationId: get-all-nvlink-domain
       description: |-
-        Retrieve NVLink Domains for a Flow-enabled Site. Requires an Infrastructure Provider and the PROVIDER_ADMIN role. Set includeComponents=true to include components.
+        Retrieve NVLink Domains for a Flow-enabled Site. Requires an Infrastructure Provider and the PROVIDER_ADMIN role.
       tags:
         - Domain
       parameters:
-        - name: includeComponents
-          in: query
-          description: Include component details in the response.
-          schema:
-            type: boolean
-            default: false
         - name: siteId
           in: query
           required: true
@@ -15263,7 +15413,7 @@ paths:
             default: 20
         - name: orderBy
           in: query
-          description: Order by name; immutable Rack UUID ascending breaks ties.
+          description: Order by name. Domain names are not unique; Domain ID ascending breaks ties.
           schema:
             type: string
             enum: [NAME_ASC, NAME_DESC]
@@ -15302,7 +15452,7 @@ paths:
       - name: id
         in: path
         required: true
-        description: Case-sensitive NVLink Domain ID
+        description: NICo Core NVLink Domain ID. A Core-managed Domain uses its rack group ID.
         schema:
           type: string
           minLength: 1
@@ -15311,16 +15461,10 @@ paths:
       summary: Retrieve an NVLink Domain
       operationId: get-nvlink-domain
       description: |-
-        Retrieve an NVLink Domain for a Flow-enabled Site. Requires an Infrastructure Provider and the PROVIDER_ADMIN role. Set includeComponents=true to include components.
+        Retrieve an NVLink Domain for a Flow-enabled Site. Requires an Infrastructure Provider and the PROVIDER_ADMIN role.
       tags:
         - Domain
       parameters:
-        - name: includeComponents
-          in: query
-          description: Include component details in the response.
-          schema:
-            type: boolean
-            default: false
         - name: siteId
           in: query
           required: true
@@ -15343,6 +15487,43 @@ paths:
           $ref: '#/components/responses/NotFoundError'
         '412':
           description: Site does not have NICo Flow enabled.
+          $ref: '#/components/responses/GenericHttpError'
+        '504':
+          $ref: '#/components/responses/GatewayTimeoutError'
+    delete:
+      summary: Delete an NVLink Domain
+      operationId: delete-nvlink-domain
+      description: |-
+        Ask NICo Core to delete an NVLink Domain at a Flow-enabled Site. Requires an Infrastructure Provider and the PROVIDER_ADMIN role.
+
+        Deletion is asynchronous. Until it completes, the Domain is still returned with `deletionRequestedAt` set, and operations that target it fail.
+      tags:
+        - Domain
+      parameters:
+        - name: siteId
+          in: query
+          required: true
+          description: ID of the Site
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '202':
+          description: Deletion request was accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageResponse'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '412':
+          description: Site does not have NICo Flow enabled.
+          $ref: '#/components/responses/GenericHttpError'
+        '503':
           $ref: '#/components/responses/GenericHttpError'
         '504':
           $ref: '#/components/responses/GatewayTimeoutError'
@@ -15375,8 +15556,8 @@ paths:
                 value:
                   siteId: 550e8400-e29b-41d4-a716-446655440000
                   domainIds:
-                    - 650e8400-e29b-41d4-a716-446655440001
-                    - 750e8400-e29b-41d4-a716-446655440002
+                    - group-01
+                    - group-02
                   state: 'Off'
       responses:
         '200':
@@ -15392,8 +15573,11 @@ paths:
         '404':
           $ref: '#/components/responses/NotFoundError'
         '412':
-          description: Precondition failed, including active task conflicts that prevent every selected rack from accepting the request.
-          $ref: '#/components/responses/GenericHttpError'
+          description: The NVLink Domain is being deleted, a declared member is not yet discovered by Core or ingested into Flow, or an active task conflict prevents the request from being accepted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
         '500':
           $ref: '#/components/responses/GenericHttpError'
         '503':
@@ -15500,7 +15684,7 @@ paths:
                           nvSwitch: {ready: 0, inUse: 0, initializing: 0, error: 0, deleting: 0, unknown: 0}
                           powerShelf: {ready: 0, inUse: 0, initializing: 0, error: 0, deleting: 0, unknown: 0}
                       nvLinkDomainIds:
-                        - 59202b81-65fb-45ec-b3b8-91ab0ad3f34a
+                        - group-01
                       taskStats:
                         pendingTaskCount: 0
                         activeTaskCount: 0
@@ -15601,7 +15785,7 @@ paths:
                         nvSwitch: {ready: 0, inUse: 0, initializing: 0, error: 0, deleting: 0, unknown: 0}
                         powerShelf: {ready: 0, inUse: 0, initializing: 0, error: 0, deleting: 0, unknown: 0}
                     nvLinkDomainIds:
-                      - 59202b81-65fb-45ec-b3b8-91ab0ad3f34a
+                      - group-01
                     taskStats:
                       pendingTaskCount: 0
                       activeTaskCount: 0
@@ -16620,7 +16804,7 @@ paths:
                         trayIdx: 0
                         hostId: 1
                       rackId: rack-01
-                      nvLinkDomainId: 59202b81-65fb-45ec-b3b8-91ab0ad3f34a
+                      nvLinkDomainId: group-01
                       nvosPorts: null
                       taskStats:
                         pendingTaskCount: 0
@@ -16665,7 +16849,7 @@ paths:
                               address: 198.51.100.21
                           isPrimary: false
                       rackId: rack-01
-                      nvLinkDomainId: 59202b81-65fb-45ec-b3b8-91ab0ad3f34a
+                      nvLinkDomainId: group-01
                       taskStats:
                         pendingTaskCount: 0
                         activeTaskCount: 0
@@ -18124,8 +18308,11 @@ paths:
         '404':
           $ref: '#/components/responses/NotFoundError'
         '412':
-          description: Precondition failed, including active task conflicts that prevent every selected rack from accepting the request.
-          $ref: '#/components/responses/GenericHttpError'
+          description: The NVLink Domain is being deleted, a declared member is not yet discovered by Core or ingested into Flow, or an active task conflict prevents the request from being accepted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
         '500':
           $ref: '#/components/responses/GenericHttpError'
         '503':
@@ -18162,8 +18349,8 @@ paths:
                 value:
                   siteId: 550e8400-e29b-41d4-a716-446655440000
                   domainIds:
-                    - 650e8400-e29b-41d4-a716-446655440001
-                    - 750e8400-e29b-41d4-a716-446655440002
+                    - group-01
+                    - group-02
                   version: '24.11.0'
       responses:
         '200':
@@ -18179,8 +18366,11 @@ paths:
         '404':
           $ref: '#/components/responses/NotFoundError'
         '412':
-          description: Precondition failed, including active task conflicts that prevent every selected rack from accepting the request.
-          $ref: '#/components/responses/GenericHttpError'
+          description: The NVLink Domain is being deleted, a declared member is not yet discovered by Core or ingested into Flow, or an active task conflict prevents the request from being accepted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
         '500':
           $ref: '#/components/responses/GenericHttpError'
         '503':
@@ -18242,8 +18432,11 @@ paths:
         '404':
           $ref: '#/components/responses/NotFoundError'
         '412':
-          description: Precondition failed, including active task conflicts that prevent every selected rack from accepting the request.
-          $ref: '#/components/responses/GenericHttpError'
+          description: The NVLink Domain is being deleted, a declared member is not yet discovered by Core or ingested into Flow, or an active task conflict prevents the request from being accepted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
         '500':
           $ref: '#/components/responses/GenericHttpError'
         '503':
@@ -18311,7 +18504,7 @@ paths:
                       trayIdx: 0
                       hostId: 1
                     rackId: rack-01
-                    nvLinkDomainId: 59202b81-65fb-45ec-b3b8-91ab0ad3f34a
+                    nvLinkDomainId: group-01
                     nvosPorts: null
                     taskStats:
                       pendingTaskCount: 0
@@ -18357,7 +18550,7 @@ paths:
                             address: 198.51.100.21
                         isPrimary: false
                     rackId: rack-01
-                    nvLinkDomainId: 59202b81-65fb-45ec-b3b8-91ab0ad3f34a
+                    nvLinkDomainId: group-01
                     taskStats:
                       pendingTaskCount: 0
                       activeTaskCount: 0
@@ -18970,7 +19163,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/UpdatePowerStateRequest'
+              $ref: '#/components/schemas/UpdateTrayPowerStateRequest'
             examples:
               power-on:
                 value:
@@ -19159,6 +19352,8 @@ paths:
         Updating NVOS on a selected NVSwitch also schedules a graceful restart of compute trays in that switch's rack, including trays outside the firmware selection.
 
         Org must have an Infrastructure Provider entity. User must have authorization role with `PROVIDER_ADMIN` suffix.
+
+        When deviceCredentialOverrides are supplied, an existing power action after successful firmware work on the same tray also uses the supplied login pairs for direct dispatch. Related compute restarts use those compute trays' configured credentials.
       requestBody:
         required: true
         content:
@@ -21832,7 +22027,7 @@ paths:
         - name: id
           in: path
           required: true
-          description: Domain ID returned by GET /domain/nvlink, identifying the Flow inventory Domain. This is distinct from a Core nvlink-domain CLI declaration UUID.
+          description: NICo Core NVLink Domain ID, as returned by GET /domain/nvlink.
           schema: {type: string}
       requestBody:
         required: true
@@ -21865,7 +22060,7 @@ paths:
           description: A conflicting rack task prevents reset admission.
           $ref: '#/components/responses/ConflictError'
         '412':
-          description: Selected switches are not linked to actual inventory.
+          description: Selected switches are not linked to actual inventory, the NVLink Domain is being deleted, or a declared member is not yet discovered by Core or ingested into Flow.
           $ref: '#/components/responses/GenericHttpError'
         '500':
           description: Internal failure.
@@ -23933,6 +24128,35 @@ components:
           description: Acknowledges that an Instance is currently attached to the Machine and this action may disrupt Tenant workload on the Instance.
       examples:
         - action: ForceRestart
+          acknowledgeAttachedInstance: true
+    DpuMachinePowerUpdateRequest:
+      type: object
+      title: DpuMachinePowerUpdateRequest
+      description: Request to power control a DPU Machine
+      required:
+        - siteId
+        - action
+      properties:
+        siteId:
+          type: string
+          format: uuid
+          description: ID of the Site that the DPU Machine belongs to.
+        action:
+          type: string
+          description: Redfish power control action to apply to the DPU Machine.
+          enum:
+            - 'On'
+            - GracefulShutdown
+            - ForceOff
+            - GracefulRestart
+            - ForceRestart
+            - ACPowercycle
+        acknowledgeAttachedInstance:
+          type: boolean
+          description: Acknowledges that an Instance is, or may be, attached to the DPU's host Machine and this action may disrupt Tenant workload on the Instance.
+      examples:
+        - siteId: 550e8400-e29b-41d4-a716-446655440000
+          action: ForceRestart
           acknowledgeAttachedInstance: true
     MachineValidationRunCreateRequest:
       type: object
@@ -26205,8 +26429,10 @@ components:
           format: uuid
           description: ID of the default NVLink Logical Partition that GPUs for all Instances in the VPC will attach to
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: String key-value pairs describing VPC labels. Up to 10 key-value pairs can be specified
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: String key-value pairs describing VPC labels. Up to 10 key-value pairs can be specified. Omitting `labels` or sending `null` or an empty object creates the resource without labels.
       required:
         - name
         - siteId
@@ -26252,8 +26478,10 @@ components:
             - 'null'
           description: Power resource group to associate with the VPC. A non-empty value requires the Site's `dpsPowerManagement` capability to be `true`. Omission or `null` preserves the current association; an empty string clears it when DPS power management is disabled.
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: 'Update labels of the VPC. Up to 10 key-value pairs can be specified. The labels will be replaced with the labels sent in the request. Any labels not included in the request will be removed. To retain existing labels, fetch them first and include them in this request.'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: Omitting `labels` or sending `null` preserves existing labels. A supplied object replaces all existing labels; an empty object clears them.
     SiteRoutingProfileDefinition:
       title: SiteRoutingProfileDefinition
       type: object
@@ -26876,8 +27104,10 @@ components:
           maxLength: 256
           description: Human readable name for the VPC Prefix
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: String key-value pairs describing VPC Prefix labels. Up to 10 key-value pairs can be specified
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: Labels for the new VPC Prefix. Omission, `null`, or an empty object creates the prefix without labels.
         vpcId:
           type: string
           format: uuid
@@ -26908,7 +27138,9 @@ components:
               minLength: 2
               maxLength: 256
             labels:
-              $ref: '#/components/schemas/Labels'
+              oneOf:
+                - $ref: '#/components/schemas/Labels'
+                - type: 'null'
             vpcId:
               type: string
               format: uuid
@@ -26937,7 +27169,9 @@ components:
               minLength: 2
               maxLength: 256
             labels:
-              $ref: '#/components/schemas/Labels'
+              oneOf:
+                - $ref: '#/components/schemas/Labels'
+                - type: 'null'
             vpcId:
               type: string
               format: uuid
@@ -26966,7 +27200,8 @@ components:
           labels:
             environment: production
             owner: networking
-      description: Request data for updating a VPC Prefix. Omitting `name` or passing `null` preserves the stored name. The allocated `prefix`, `prefixLength`, and `ipBlockId` are immutable. Omitting `labels` preserves the stored labels.
+        - name: renamed-vpc-traffic-net
+      description: Request data for updating a VPC Prefix. Omitting `name` or passing `null` preserves the stored name. The allocated `prefix`, `prefixLength`, and `ipBlockId` are immutable.
       properties:
         name:
           type:
@@ -26976,8 +27211,10 @@ components:
           minLength: 2
           maxLength: 256
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: Update labels of the VPC Prefix. The supplied map replaces all stored labels; an empty object clears them, while omission preserves them
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: A supplied map replaces all stored labels. An empty object clears them. Omission or `null` preserves them without affecting other fields in the update.
     Subnet:
       title: Subnet
       type: object
@@ -27430,8 +27667,10 @@ components:
           format: uuid
           description: ID of the Site the Partition should belong to
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: String key-value pairs describing Partition labels. Up to 10 key-value pairs can be specified
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: String key-value pairs describing Partition labels. Up to 10 key-value pairs can be specified. Omitting `labels` or sending `null` or an empty object creates the resource without labels.
       required:
         - name
         - siteId
@@ -27454,8 +27693,10 @@ components:
             - 'null'
           description: 'Description of the InfiniBand Partition'
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: String key-value pairs describing Partition labels. Up to 10 key-value pairs can be specified
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: Omitting `labels` or sending `null` preserves existing labels. A supplied object replaces all existing labels; an empty object clears them.
     SpectrumXPartition:
       title: SpectrumXPartition
       type: object
@@ -27584,8 +27825,10 @@ components:
           maximum: 2147483647
           description: 'Requested VXLAN Network Identifier. Omit it to let the Site allocate one from its pool. A requested value that is already allocated or outside that pool is rejected by the Site'
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: String key-value pairs describing Partition labels. Up to 10 key-value pairs can be specified
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: String key-value pairs describing Partition labels. Up to 10 key-value pairs can be specified. Omitting `labels` or sending `null` or an empty object creates the resource without labels.
       required:
         - name
         - siteId
@@ -29025,8 +29268,10 @@ components:
           description: 'ID of the site'
           format: uuid
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: 'User-defined key-value labels for the Instance Type'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: User-defined key-value labels for the Instance Type. Omitting `labels` or sending `null` or an empty object creates the resource without labels.
         controllerMachineType:
           type:
             - string
@@ -29060,8 +29305,10 @@ components:
             - 'null'
           description: 'Description of the Instance Type'
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: 'User-defined key-value labels for the Instance Type'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: Omitting `labels` or sending `null` preserves existing labels. A supplied object replaces all existing labels; an empty object clears them.
         machineCapabilities:
           type: array
           items:
@@ -29839,8 +30086,10 @@ components:
           type: boolean
           description: 'When set to true, the Instance will be enabled with the Phone Home service.'
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: 'User-defined key-value labels'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: User-defined key-value labels. Omitting `labels` or sending `null` or an empty object creates the resource without labels.
         interfaces:
           type: array
           description: 'At least one interface must be specified unless `autoNetwork` is true. Interfaces must all be Subnet-backed or all be VPC-backed; VPC-backed interfaces may use an explicit `vpcPrefixId` or ask the Controller to select a prefix using `vpcId` and `ipFamilies`. A non-primary VPC-backed Interface may select a same-Site Ready FNN VPC or VPC Prefix owned by another Tenant only with effective `crossTenantInterfaceCreation`; cross-Tenant Subnets are never supported. The primary physical Interface must select the Instance Tenant-owned primary VPC. Only one network can be attached over a physical interface. If only one Subnet is specified, it will be attached over a physical interface regardless of `isPhysical`. Mutually exclusive with `autoNetwork`: when `autoNetwork` is true this list MUST be empty.'
@@ -30023,8 +30272,10 @@ components:
           type: boolean
           description: 'When set to true, the Instances will be enabled with the Phone Home service.'
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: 'Key-value objects to be applied to all instances (shared across all instances)'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: Labels applied to every Instance in the batch. Omitting `labels` or sending `null` or an empty object creates the Instances without labels.
         interfaces:
           type: array
           description: 'Interface configuration shared across all Instances. At least one interface must be specified unless `autoNetwork` is true. Interfaces must all be Subnet-backed or all be VPC-backed; VPC-backed interfaces may use an explicit `vpcPrefixId` or ask the Controller to select a prefix using `vpcId` and `ipFamilies`. A non-primary VPC-backed Interface may select a same-Site Ready FNN VPC or VPC Prefix owned by another Tenant only with effective `crossTenantInterfaceCreation`; cross-Tenant Subnets are never supported. Each batch member is resolved independently and may use a different prefix. The primary physical Interface must select the primary VPC. Only one network can be attached over a physical interface. Interface `ipAddress` is not supported for batch instance creation requests. Mutually exclusive with `autoNetwork`: when `autoNetwork` is true this list MUST be empty.'
@@ -30225,8 +30476,10 @@ components:
             - 'null'
           description: Indicates whether the Phone Home service should be enabled or disabled for the Instance
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: 'Update labels of the Instance. The labels will be replaced with the labels sent in the request. Any labels not included in the request will be removed. To retain existing labels, fetch them first and include them in this request.'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: Omitting `labels` or sending `null` preserves existing labels. A supplied object replaces all existing labels; an empty object clears them.
         secondaryVpcIds:
           type: array
           uniqueItems: true
@@ -30929,7 +31182,7 @@ components:
             - string
             - 'null'
           format: uuid
-          description: Core-reported NVLink domain UUID associated with this Interface, not the rack group ID returned by the Domain API.
+          description: Core-reported NVLink domain UUID associated with this Interface. This is the NMX-C domain UUID that the Domain API reports as nmxcClusterId, not the Domain id.
         deviceInstance:
           type: integer
           description: 'Index of the device, used to identify the GPU associated with this Interface'
@@ -31117,7 +31370,7 @@ components:
               nvSwitch: {ready: 0, inUse: 0, initializing: 0, error: 0, deleting: 0, unknown: 0}
               powerShelf: {ready: 0, inUse: 0, initializing: 0, error: 0, deleting: 0, unknown: 0}
           nvLinkDomainIds:
-            - 59202b81-65fb-45ec-b3b8-91ab0ad3f34a
+            - group-01
           taskStats:
             pendingTaskCount: 0
             activeTaskCount: 0
@@ -31199,7 +31452,7 @@ components:
             snapshot, not a guarantee that an operation is permitted.
         nvLinkDomainIds:
           type: array
-          description: Domain external IDs (rack group IDs) containing this Rack. Empty when no rack-group Domain is assigned.
+          description: IDs of the NVLink Domains with a discovered member in this Rack, in ascending order. Empty when no Domain has a discovered member here or when Domain membership is unavailable.
           items:
             type: string
         location:
@@ -31561,7 +31814,7 @@ components:
               macAddress: '00:11:22:33:44:55'
               ipAddress: 192.168.1.100
           rackId: rack-01
-          nvLinkDomainId: 59202b81-65fb-45ec-b3b8-91ab0ad3f34a
+          nvLinkDomainId: group-01
           nvosPorts: null
           taskStats:
             pendingTaskCount: 3
@@ -31607,7 +31860,7 @@ components:
                   address: 198.51.100.21
               isPrimary: false
           rackId: rack-01
-          nvLinkDomainId: 59202b81-65fb-45ec-b3b8-91ab0ad3f34a
+          nvLinkDomainId: group-01
           taskStats:
             pendingTaskCount: 0
             activeTaskCount: 0
@@ -31692,7 +31945,7 @@ components:
           type:
             - string
             - 'null'
-          description: Domain external ID (rack group ID) containing this Tray's Rack. Null when no rack-group Domain is assigned.
+          description: ID of the NVLink Domain whose discovered members include this Tray. Null when the Tray is not a discovered member of any Domain or when Domain membership is unavailable.
         taskStats:
           $ref: '#/components/schemas/TaskStats'
         health:
@@ -31825,7 +32078,7 @@ components:
     NVLinkDomain:
       title: NVLinkDomain
       type: object
-      description: NVLink Domain inventory and its components.
+      description: NVLink Domain declared in NICo Core, with the tray discovered at each declared member position.
       required:
         - id
         - rackGroupId
@@ -31833,40 +32086,89 @@ components:
         - name
         - topology
         - operationStatus
-        - components
+        - members
       properties:
         id:
           type: string
-          description: Case-sensitive Domain external ID, equal to its rack group ID.
+          description: NICo Core NVLink Domain ID. A Core-managed Domain uses its rack group ID.
         rackGroupId:
           type: string
-          description: Rack group ID, identical to id.
+          description: ID of the Expected Rack Group the Domain's members are declared in. Several Domains can share a rack group.
         nmxcClusterId:
           type: [string, 'null']
           format: uuid
-          description: NMX-C cluster UUID observed on the group's switches. Null when no valid observation is available. Conflicting observations are logged and preserve the last valid cluster without interrupting inventory sync.
+          description: NMX-C domain UUID that NICo Core observed on the Domain's member NVLink switches. Null when no member switch has an observation, or when the observations disagree.
         name:
           type: string
-          description: Domain display name. Empty for newly inventory-created Domains; inventory sync preserves existing names.
+          description: Domain name. Empty when none was given. Names are not unique.
         topology:
           type: [string, 'null']
-          description: Common member-rack profile ID without the qualified vendor and optional _NO_POWERSHELF suffix. Null when unavailable, unrecognized, or inconsistent across member racks.
+          description: Topology named by the rack profiles of the racks holding the Domain's discovered members, such as `GB200_NVL72R1_C2G4`. Null when there is no such rack, a rack has no profile or its profile names no topology, or the racks disagree.
         operationStatus:
           type: string
-          description: Operability phase aggregated across member racks, not the Core lifecycle state.
-        components:
-          type: [array, 'null']
+          description: Operability phase aggregated across the Flow components of the discovered members, not the Core lifecycle state.
+        lifecycleState:
+          type: [string, 'null']
+          description: Core lifecycle state in snake_case, such as `ready` or `error`. Null before Core initializes it.
+        lifecycleError:
+          type: [string, 'null']
+          description: Cause of the Core `error` state, or else the message of the last failed Core controller run. Null otherwise.
+        deletionRequestedAt:
+          type: [string, 'null']
+          format: date-time
+          description: When Core accepted deletion. Null unless deletion is in progress.
+        members:
+          type: array
           items:
-            $ref: '#/components/schemas/RackComponent'
-          description: Components belonging to this Domain. Null when includeComponents is false; an empty array when requested but none are known.
+            $ref: '#/components/schemas/NVLinkDomainMember'
+          description: Declared member positions, ordered by rack index, slot index, then component type.
       examples:
-        - id: group-01
+        - id: 6f1c2b3a-0d4e-4f5a-8b6c-7d8e9f0a1b2c
           rackGroupId: group-01
-          nmxcClusterId: 59202b81-65fb-45ec-b3b8-91ab0ad3f34a
-          name: ''
+          nmxcClusterId: 2d8f4c1e-7a3b-4e5d-9c6f-1b2a3c4d5e6f
+          name: nvl72-a
           topology: GB200_NVL72R1_C2G4
           operationStatus: Ready
-          components: []
+          lifecycleState: ready
+          lifecycleError: null
+          deletionRequestedAt: null
+          members:
+            - rackIndex: 0
+              slotIndex: 1
+              componentType: Compute
+              componentId: fm100ht4v4mce2qstjnl8970nnj3ie6ecek4mtjn27pea4kre5gsa49jg0g
+            - rackIndex: 0
+              slotIndex: 2
+              componentType: Compute
+              componentId: null
+    NVLinkDomainMember:
+      title: NVLinkDomainMember
+      type: object
+      description: A declared tray position of an NVLink Domain and the tray NICo Core discovered at it.
+      required:
+        - rackIndex
+        - slotIndex
+        - componentType
+        - componentId
+      properties:
+        rackIndex:
+          type: integer
+          format: uint32
+          minimum: 0
+          maximum: 4294967295
+          description: Zero-based position of the rack in the Expected Rack Group.
+        slotIndex:
+          type: integer
+          format: uint32
+          minimum: 0
+          maximum: 4294967295
+          description: Slot of the tray in the rack, matched against the slot the tray reports.
+        componentType:
+          type: string
+          description: NICo Core component type of the tray, such as `Compute` or `Switch`.
+        componentId:
+          type: [string, 'null']
+          description: ID of the tray NICo Core discovered at this position, the same ID the tray's component reports. A machine ID for a `Compute` position and a switch ID for a `Switch` position. Null until NICo Core discovers the tray.
     BatchUpdateNVLinkDomainPowerStateRequest:
       title: BatchUpdateNVLinkDomainPowerStateRequest
       type: object
@@ -31925,8 +32227,8 @@ components:
       examples:
         - siteId: 550e8400-e29b-41d4-a716-446655440000
           domainIds:
-            - 650e8400-e29b-41d4-a716-446655440001
-            - 750e8400-e29b-41d4-a716-446655440002
+            - group-01
+            - group-02
           state: Cycle
     NVLinkDomainFirmwareUpdateRequest:
       title: NVLinkDomainFirmwareUpdateRequest
@@ -31947,7 +32249,7 @@ components:
             - 'null'
           description: |-
             Target firmware input. NVLink Domain targets resolve to their member
-            racks. For rack-scale RMS components, an omitted, null, empty, or
+            trays. For rack-scale RMS components, an omitted, null, empty, or
             whitespace-only value uses the owning rack profile's configured
             firmware object. Resolution or fetch failures are reported by the
             asynchronous task.
@@ -32008,7 +32310,7 @@ components:
             - 'null'
           description: |-
             Target firmware input. NVLink Domain targets resolve to their member
-            racks. For rack-scale RMS components, an omitted, null, empty, or
+            trays. For rack-scale RMS components, an omitted, null, empty, or
             whitespace-only value uses the owning rack profile's configured
             firmware object. Resolution or fetch failures are reported by the
             asynchronous task.
@@ -32039,8 +32341,8 @@ components:
       examples:
         - siteId: 550e8400-e29b-41d4-a716-446655440000
           domainIds:
-            - 650e8400-e29b-41d4-a716-446655440001
-            - 750e8400-e29b-41d4-a716-446655440002
+            - group-01
+            - group-02
           version: '24.11.0'
     BatchUpdateRackPowerStateRequest:
       title: BatchUpdateRackPowerStateRequest
@@ -34326,6 +34628,19 @@ components:
             on the owning rack for rack-scoped components) are reported as not
             ready by their persisted status. Intended for operator-supervised
             maintenance.
+        deviceCredentialOverrides:
+          oneOf:
+            - $ref: '#/components/schemas/DeviceCredentialOverrides'
+            - type: 'null'
+          writeOnly: true
+          description: |-
+            Optional device logins for direct tray power dispatch. Power status
+            uses inventory. NVOS credentials require NVSwitch trays.
+            After a timeout, check existing tasks before retrying. Each retry
+            with credentials is independent and can repeat the operation.
+            Requires overrideReadinessCheck to be true. Omission or null uses
+            configured credentials. This field applies only to tray power
+            endpoints. The same supplied pairs apply to each tray that reaches dispatch.
     BatchRackFirmwareUpdateRequest:
       title: BatchRackFirmwareUpdateRequest
       type: object
@@ -35950,7 +36265,7 @@ components:
             - type: 'null'
           writeOnly: true
           description: |-
-            Optional device logins shared by all directly dispatched tray targets.
+            Supplied device logins apply to firmware dispatch and status polling.
             Requires overrideReadinessCheck=true. Omitted or null preserves
             configured credential lookup. Rack firmware endpoints ignore this field.
             Unsupported for
@@ -36049,6 +36364,79 @@ components:
           state: 'Off'
         - siteId: 550e8400-e29b-41d4-a716-446655440000
           state: Cycle
+    UpdateTrayPowerStateRequest:
+      title: UpdateTrayPowerStateRequest
+      type: object
+      description: Request body for single-tray power control operations
+      required:
+        - siteId
+        - state
+      properties:
+        executionMode:
+          $ref: '#/components/schemas/ExecutionMode'
+        siteId:
+          type: string
+          format: uuid
+          description: ID of the Site
+        state:
+          type: string
+          enum:
+            - 'On'
+            - 'Off'
+            - Cycle
+            - ForceOff
+            - ForceCycle
+            - ACPowerCycle
+            - 'on'
+            - 'off'
+            - cycle
+            - forceoff
+            - forcecycle
+            - acpowercycle
+          description: |-
+            Power control state to apply:
+            - `On`: Power on the target(s)
+            - `Off`: Graceful power off
+            - `Cycle`: Graceful power cycle (restart)
+            - `ForceOff`: Forced power off (immediate)
+            - `ForceCycle`: Forced power cycle (immediate restart)
+            - `ACPowerCycle`: Remove and restore AC power (unsupported on Viking systems)
+
+            Exact lowercase forms are also accepted for compatibility.
+        ruleId:
+          type: string
+          format: uuid
+          description: |-
+            Optional Operation Rule UUID. When set, pins this operation to the
+            named rule and overrides Flow's default rule resolution.
+        overrideReadinessCheck:
+          type: boolean
+          default: false
+          description: |-
+            When true, proceed even if one or more target components (or hosts
+            on the owning rack for rack-scoped components) are reported as not
+            ready by their persisted status. Intended for operator-supervised
+            maintenance.
+        deviceCredentialOverrides:
+          oneOf:
+            - $ref: '#/components/schemas/DeviceCredentialOverrides'
+            - type: 'null'
+          writeOnly: true
+          description: |-
+            Optional device logins for direct tray power dispatch. Power status
+            uses inventory. NVOS credentials require NVSwitch trays.
+            After a timeout, check existing tasks before retrying. Each retry
+            with credentials is independent and can repeat the operation.
+            Requires overrideReadinessCheck to be true. Omission or null uses
+            configured credentials.
+      example:
+        siteId: 550e8400-e29b-41d4-a716-446655440000
+        state: Cycle
+        overrideReadinessCheck: true
+        deviceCredentialOverrides:
+          nvos:
+            username: operator
+            password: example-nvos-password
     UpdatePowerStateResponse:
       title: UpdatePowerStateResponse
       type: object
@@ -36074,7 +36462,7 @@ components:
         Device login overrides, separate from firmware file-download authentication.
         At least one non-null pair is required. Supplied pairs take precedence over
         stored credentials; authentication failures do not fall back. Omitted pairs
-        retain configured lookup. Used for both dispatch and status polling.
+        retain configured lookup.
         Values are write-only and never returned by task reads.
       properties:
         bmc:
@@ -36288,7 +36676,7 @@ components:
             - type: 'null'
           writeOnly: true
           description: |-
-            Optional device logins shared by all directly dispatched tray targets.
+            Supplied device logins apply to firmware dispatch and status polling.
             Requires overrideReadinessCheck=true. Omitted or null preserves
             configured credential lookup. Rack firmware endpoints ignore this field.
             Unsupported for
@@ -36809,8 +37197,10 @@ components:
           maxLength: 256
           pattern: '[^ \t\n\f\r]'
         labels:
-          description: 'Machine labels will be overwritten, include existing labels to preserve them. Can be updated by Provider or privileged Tenant.'
-          $ref: '#/components/schemas/Labels'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: Omitting `labels` or sending `null` preserves existing labels. A supplied object replaces all existing labels; an empty object clears them. If labels are omitted or `null`, provide another non-null update field. Only a Provider or privileged Tenant can update Machine labels.
         onlineRepair:
           $ref: '#/components/schemas/MachineOnlineRepair'
           description: 'Request to enter/exit online repair'
@@ -37914,9 +38304,9 @@ components:
 
             An explicit `Fixed`, `Retained`, or `Dynamic` policy releases a family's reservation only with a successful new infrastructure allocation for that family. Omitting the policy, sending `Unspecified`, or allocating in a Tenant segment leaves the infrastructure reservation in place.
 
-            `Preserved` applies to `Host`, `DpuOs`, `DpuBmc`, and `HostBmc` on `Admin`, `Underlay`, or `HostInband` segments. A host admin link served by a DPU cannot use it, because the address can move to another MAC during DPU failover. Core checks the segment and topology. A MAC is needed to apply the policy; a declaration identified only by Astra names remains inventory until a MAC is supplied, except for the stricter `retainHbnConfigOnBoot` requirements. `HostBmc` uses `bmcMacAddress`.
+            `Preserved` applies to `Host`, `DpuOs`, `DpuBmc`, and `HostBmc` on `Admin`, `Underlay`, or `HostInband` segments. A host admin link served by a DPU cannot use it, because the address can move to another MAC during DPU failover. Core checks the segment and topology. A `HostBmc` identified only by Astra names uses the machine's `bmcMacAddress`; no MAC is needed on the interface itself. For other roles, an Astra-only declaration remains inventory until a MAC is supplied. The stricter `retainHbnConfigOnBoot` requirements still apply.
 
-            For `HostBmc`, a nonempty top-level `bmcIpAddress` selects automatic inference and overrides the nested policy. On full replacement, Core can ignore an unchanged scalar copied from its previous record. To select `Preserved`, omit `bmcIpAddress` on create or replacement; when changing an addressed BMC by PATCH, send `bmcIpAddress: ""` together with the nested policy so REST also clears its stored address.
+            To select `Preserved` through a `HostBmc` declaration on create or full replacement, omit both top-level fields, `bmcIpAddress` and `bmcIpAllocation`. For PATCH, send `bmcIpAddress: ""` with the nested policy when switching from a configured BMC address.
     ExpectedMachineInterfaceIdentifier:
       title: ExpectedMachineInterfaceIdentifier
       type: object
@@ -37973,6 +38363,7 @@ components:
           siteId: f97df110-f4de-492e-8849-4a6af68026b0
           bmcMacAddress: '00:1A:2B:3C:4D:5E'
           bmcIpAddress: '192.168.1.100'
+          bmcIpAllocation: Fixed
           chassisSerialNumber: CHASSIS-12345
           fallbackDPUSerialNumbers:
             - DPU-001
@@ -38094,6 +38485,13 @@ components:
             - string
             - 'null'
           description: Optional BMC IP address (IPv4 or IPv6). When set, pre-allocates a reserved IP for the BMC.
+        bmcIpAllocation:
+          type: [string, 'null']
+          enum: [Auto, Dynamic, Fixed, Retained, Preserved, null]
+          description: |-
+            Host BMC address policy stored by REST, including for machines without a `HostBmc` interface. Before inventory synchronization, this value can differ from the policy the Site selected.
+
+            If the Site omits the policy, REST returns null. The Site normally omits `Auto`, even when explicitly requested. REST returns `Auto` if the Site reports it explicitly. A policy name that REST does not recognize is treated as omitted. If REST receives an unknown numeric policy, it keeps the stored policy and address for an existing machine. A newly imported machine has no stored policy in that case.
         name:
           type:
             - string
@@ -38190,6 +38588,7 @@ components:
         - siteId: f97df110-f4de-492e-8849-4a6af68026b0
           bmcMacAddress: '00:1A:2B:3C:4D:5E'
           bmcIpAddress: '192.168.1.100'
+          bmcIpAllocation: Fixed
           defaultBmcUsername: admin
           defaultBmcPassword: password123
           chassisSerialNumber: CHASSIS-12345
@@ -38277,6 +38676,17 @@ components:
             - string
             - 'null'
           description: Optional BMC IP address (IPv4 or IPv6). When set, pre-allocates a reserved IP for the BMC. It must not be unspecified, multicast, or IPv4 limited broadcast.
+        bmcIpAllocation:
+          type: [string, 'null']
+          enum: [Auto, Dynamic, Fixed, Retained, Preserved, null]
+          description: |-
+            Sets the Host BMC policy on create or full replacement, even without a `HostBmc` interface. A top-level policy overrides the nested `HostBmc.ipAllocation`. With no top-level policy, a supplied `bmcIpAddress` selects `Auto`.
+
+            `Auto` uses the configured address or retains a DHCP address for the lifetime of the interface. `Fixed` requires `bmcIpAddress` or a nested `HostBmc.fixedIp`. `Dynamic`, `Retained`, and `Preserved` use DHCP. They discard a nested `fixedIp` and do not accept a nonempty `bmcIpAddress`. `Preserved` reserves the learned address for the BMC MAC after interface deletion.
+
+            Omission or null sends no top-level policy. On full replacement with a `HostBmc` declaration, Core ignores top-level BMC values copied from its previous record if neither supplied value changed. This lets you edit the nested address or policy. If either top-level value changes, the supplied top-level values take precedence. With no `HostBmc` declaration, omitting the policy resets it to `Auto`.
+
+            You can keep a `Host` that shares the BMC MAC only if the destination Site already has that same `Host` declaration and you leave it unchanged.
         name:
           type:
             - string
@@ -38350,8 +38760,10 @@ components:
             When true, Site Explorer skips BMC password rotation for this host and stores its factory-default credentials as-is.
             Optional. Omission or null stores false, which rotates BMC credentials.
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: User-defined key-value pairs for organizing and categorizing Expected Machines
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: User-defined key-value pairs for organizing and categorizing Expected Machines. Omitting `labels` or sending `null` or an empty object creates the resource without labels.
         hostLifecycleProfile:
           $ref: '#/components/schemas/HostLifecycleProfile'
           description: Optional per-host lifecycle profile
@@ -38362,7 +38774,7 @@ components:
     ExpectedMachineList:
       title: ExpectedMachineList
       type: object
-      description: Complete replacement set of Expected Machines for one Site. Every entry must use the top-level `siteId`. On success, omitted machines are deleted, and an empty array clears the set. For retained BMC MACs, each entry replaces physical interfaces while preserving stored loopbacks unless its interfaces list includes a DpuLoopback declaration (including one whose omitted role is preserved), or replaceDpuLoopbacks is true.
+      description: Complete replacement set of Expected Machines for one Site. Every entry must use the top-level `siteId`. On success, omitted machines are deleted, and an empty array clears the set. For retained BMC MACs, each entry replaces physical interfaces while preserving stored loopbacks unless its interfaces list includes a DpuLoopback declaration (including one whose omitted role is preserved), or replaceDpuLoopbacks is true. Each replacement entry uses only the labels supplied for it. Omitting `labels` or sending `null` or an empty object leaves that entry unlabeled.
       examples:
         - siteId: f97df110-f4de-492e-8849-4a6af68026b0
           expectedMachines:
@@ -38494,7 +38906,9 @@ components:
             - string
             - 'null'
           description: |-
-            Optional BMC IP address (IPv4 or IPv6). A non-empty address sets the value and pre-allocates a reserved IP for the BMC. It must not be unspecified, multicast, or IPv4 limited broadcast. An empty string clears the value. Omission or null preserves the current value.
+            A nonempty IPv4 or IPv6 address selects `Auto` and preallocates that address for the BMC. The address must not be unspecified, multicast, or IPv4 limited broadcast. An empty string clears the address only if the resulting policy allows DHCP. Omission or null leaves the top-level address out of the update.
+
+            Single and batch PATCH requests return HTTP 400 if a machine includes a top-level `bmcIpAllocation`, even if its value is null. To set the policy, use `ipAllocation` on the `HostBmc` entry in `interfaces`.
         name:
           type:
             - string
@@ -38570,8 +38984,10 @@ components:
             When BMC factory reset on instance termination is enabled, a later reset uses the current value, and true skips restoring the stored credentials.
             If NICo rotated the password before the value changed to true, NICo still holds the rotated password after the reset, so Site Explorer can no longer log in to the BMC and waits for an operator.
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: User-defined key-value pairs for organizing and categorizing Expected Machines
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: Omitting `labels` or sending `null` preserves existing labels. A supplied object replaces all existing labels; an empty object clears them. In a batch update, either every entry supplies an object, or every entry omits `labels` or sends `null`.
         hostLifecycleProfile:
           $ref: '#/components/schemas/HostLifecycleProfile'
           description: Optional per-host lifecycle profile
@@ -38797,8 +39213,10 @@ components:
           format: int32
           description: Host ID within the tray
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: User-defined key-value pairs for organizing and categorizing Expected Power Shelves
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: User-defined key-value pairs for organizing and categorizing Expected Power Shelves. Omitting `labels` or sending `null` or an empty object creates the resource without labels.
       required:
         - siteId
         - bmcMacAddress
@@ -38806,7 +39224,7 @@ components:
     ExpectedPowerShelfList:
       title: ExpectedPowerShelfList
       type: object
-      description: Complete replacement set of Expected Power Shelves for one Site. Every entry must use the top-level `siteId`; the array may be empty to clear the set.
+      description: Complete replacement set of Expected Power Shelves for one Site. Every entry must use the top-level `siteId`; the array may be empty to clear the set. Each replacement entry uses only the labels supplied for it. Omitting `labels` or sending `null` or an empty object leaves that entry unlabeled.
       examples:
         - siteId: f97df110-f4de-492e-8849-4a6af68026b0
           expectedPowerShelves:
@@ -38940,8 +39358,10 @@ components:
           format: int32
           description: Host ID within the tray
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: User-defined key-value pairs for organizing and categorizing Expected Power Shelves
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: Omitting `labels` or sending `null` preserves existing labels. A supplied object replaces all existing labels; an empty object clears them.
     ExpectedRack:
       title: ExpectedRack
       type: object
@@ -39075,9 +39495,11 @@ components:
           minLength: 1
           description: Human-readable description of the Expected Rack
         labels:
-          $ref: '#/components/schemas/Labels'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
           description: |-
-            User-defined key-value pairs for organizing and categorizing Expected Racks. Well-known keys (`chassis.*`, `location.*`) are used to convey chassis identity and physical location.
+            User-defined key-value pairs for organizing and categorizing Expected Racks. Well-known keys (`chassis.*`, `location.*`) are used to convey chassis identity and physical location. Omitting `labels` or sending `null` or an empty object creates the resource without labels.
       required:
         - siteId
         - rackId
@@ -39085,7 +39507,7 @@ components:
       title: ExpectedRackList
       type: object
       description: |-
-        Replace-all request body for Expected Racks. The `expectedRacks` array contains the full desired set of Expected Racks for the Site identified by `siteId`. All entries must reference the same `siteId` as the top-level field, and `rackId` values must be unique within the request. The array may be empty to clear all Expected Racks for the Site.
+        Replace-all request body for Expected Racks. The `expectedRacks` array contains the full desired set of Expected Racks for the Site identified by `siteId`. All entries must reference the same `siteId` as the top-level field, and `rackId` values must be unique within the request. The array may be empty to clear all Expected Racks for the Site. Each replacement entry uses only the labels supplied for it. Omitting `labels` or sending `null` or an empty object leaves that entry unlabeled.
       examples:
         - siteId: f97df110-f4de-492e-8849-4a6af68026b0
           expectedRacks:
@@ -39184,9 +39606,11 @@ components:
           minLength: 1
           description: Human-readable description of the Expected Rack
         labels:
-          $ref: '#/components/schemas/Labels'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
           description: |-
-            User-defined key-value pairs for organizing and categorizing Expected Racks. Well-known keys (`chassis.*`, `location.*`) are used to convey chassis identity and physical location.
+            Omitting `labels` or sending `null` preserves existing labels. A supplied object replaces all existing labels; an empty object clears them. Well-known keys (`chassis.*`, `location.*`) convey chassis identity and physical location. If labels are omitted or `null`, provide another non-null update field.
     ExpectedRackGroup:
       title: ExpectedRackGroup
       type: object
@@ -39364,11 +39788,13 @@ components:
           maxLength: 1024
           description: Human-readable description, at most 1024 UTF-8 bytes. An empty string is allowed.
         labels:
-          $ref: '#/components/schemas/Labels'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
           propertyNames:
             pattern: '^[\x00-\x7F]+$'
           description: |-
-            User-defined key-value pairs with ASCII keys and Unicode values, each at most 255 UTF-8 bytes. Well-known keys (`chassis.*`, `location.*`) are used to convey chassis identity and physical location.
+            User-defined key-value pairs with ASCII keys and Unicode values, each at most 255 UTF-8 bytes. Well-known keys (`chassis.*`, `location.*`) are used to convey chassis identity and physical location. Omitting `labels` or sending `null` or an empty object creates the resource without labels.
       required:
         - siteId
         - rackGroupId
@@ -39377,7 +39803,7 @@ components:
       title: ExpectedRackGroupList
       type: object
       description: |-
-        Replace-all request body for Expected Rack Groups. The `expectedRackGroups` array contains the full desired set of Expected Rack Groups for the Site identified by `siteId`. All entries must reference the same `siteId` as the top-level field, and `rackGroupId` values must be unique within the request. The array is required and must not be null; use an explicit empty array to clear all Expected Rack Groups for the Site.
+        Replace-all request body for Expected Rack Groups. The `expectedRackGroups` array contains the full desired set of Expected Rack Groups for the Site identified by `siteId`. All entries must reference the same `siteId` as the top-level field, and `rackGroupId` values must be unique within the request. The array is required and must not be null; use an explicit empty array to clear all Expected Rack Groups for the Site. Each replacement entry uses only the labels supplied for it. Omitting `labels` or sending `null` or an empty object leaves that entry unlabeled.
       examples:
         - siteId: f97df110-f4de-492e-8849-4a6af68026b0
           expectedRackGroups:
@@ -39916,8 +40342,10 @@ components:
           format: int32
           description: Host ID within the tray
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: User-defined key-value pairs for organizing and categorizing Expected Switches
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: User-defined key-value pairs for organizing and categorizing Expected Switches. Omitting `labels` or sending `null` or an empty object creates the resource without labels.
       required:
         - siteId
         - bmcMacAddress
@@ -39926,7 +40354,7 @@ components:
     ExpectedSwitchList:
       title: ExpectedSwitchList
       type: object
-      description: Complete replacement set of Expected Switches for one Site. Every entry must use the top-level `siteId`; the array may be empty to clear the set.
+      description: Complete replacement set of Expected Switches for one Site. Every entry must use the top-level `siteId`; the array may be empty to clear the set. Each replacement entry uses only the labels supplied for it. Omitting `labels` or sending `null` or an empty object leaves that entry unlabeled.
       examples:
         - siteId: f97df110-f4de-492e-8849-4a6af68026b0
           expectedSwitches:
@@ -40097,8 +40525,10 @@ components:
           format: int32
           description: Host ID within the tray
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: User-defined key-value pairs for organizing and categorizing Expected Switches
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: Omitting `labels` or sending `null` preserves existing labels. A supplied object replaces all existing labels; an empty object clears them.
     Sku:
       title: Sku
       type: object
@@ -40788,8 +41218,10 @@ components:
             - 'null'
           description: 'Description of the IP Block. Tenant requests accept at most 1024 UTF-8 bytes and reject NUL.'
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: String key-value pairs describing IP Block labels. Up to 10 key-value pairs can be specified. Tenant requests require ASCII label keys
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: String key-value pairs describing IP Block labels. Up to 10 key-value pairs can be specified. Tenant requests require ASCII label keys. Omitting `labels` or sending `null` or an empty object creates the resource without labels.
         siteId:
           type: string
           description: 'ID of the site'
@@ -40843,8 +41275,10 @@ components:
             - 'null'
           description: 'Description of the IP Block. Tenant requests accept at most 1024 UTF-8 bytes and reject NUL.'
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: Update labels of the IP Block. The supplied map replaces all stored labels; an empty object clears them, while omission preserves them. Tenant requests require ASCII label keys
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: Omitting `labels` or sending `null` preserves existing labels. A supplied object replaces all existing labels; an empty object clears them. Tenant requests require ASCII label keys.
     NetworkSecurityGroup:
       type: object
       examples:
@@ -41031,8 +41465,10 @@ components:
             $ref: '#/components/schemas/NetworkSecurityGroupRule'
           description: 'Rules that belong to the Network Security Group'
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: 'User-defined key-value labels for the Network Security Group'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: User-defined key-value labels for the Network Security Group. Omitting `labels` or sending `null` or an empty object creates the resource without labels.
       required:
         - name
         - siteId
@@ -41076,8 +41512,10 @@ components:
           items:
             $ref: '#/components/schemas/NetworkSecurityGroupRule'
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: 'User-defined key-value labels for the Network Security Group'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: Omitting `labels` or sending `null` preserves existing labels. A supplied object replaces all existing labels; an empty object clears them.
     NetworkSecurityGroupRule:
       title: NetworkSecurityGroupRule
       type: object
@@ -41362,8 +41800,10 @@ components:
           $ref: '#/components/schemas/DhcpOptions'
           description: 'DHCPv6 values'
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: 'User-defined key-value labels for the DHCP Option Set'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: User-defined key-value labels for the DHCP Option Set. Omitting `labels` or sending `null` or an empty object creates the resource without labels.
       required:
         - name
         - siteId
@@ -41396,8 +41836,10 @@ components:
           $ref: '#/components/schemas/DhcpOptions'
           description: 'DHCPv6 values to change; within it, an empty `bootUrl` or `dnsServers` clears that value'
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: 'User-defined key-value labels; replaces all existing labels'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: Omitting `labels` or sending `null` preserves existing labels. A supplied object replaces all existing labels; an empty object clears them.
     StatusDetail:
       title: StatusDetail
       type: object
