@@ -3,7 +3,7 @@
 NICo answers DNS for everything it manages. Records are never authored by hand: they derive from the machine, BMC, and instance inventory in the `nico-api` database, appear when an interface or instance gains an address, and disappear when it loses one. This page covers the names NICo serves, site zones and per-segment subdomains, reverse (PTR) resolution, and IPv6 Service configuration. For the overall DNS deployment, including the recursive resolver and fixed infrastructure service names, refer to [IP and Network Configuration](../provisioning/ip-and-network-configuration.md#3-dns-configuration).
 
 For the FNN and Flat support matrix, dual-stack workflow, and SLAAC tracking
-boundary, see the [IPv6 Customer Guide](../manuals/networking/ipv6.md).
+boundary, refer to the [IPv6 Customer Guide](../manuals/networking/ipv6.md).
 
 ## What Gets a Name
 
