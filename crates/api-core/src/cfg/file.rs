@@ -2791,16 +2791,12 @@ impl<'de> Deserialize<'de> for ServiceVpcEnabledAddressFamilies {
 
 /// Per-deployment DPF configuration for named entries under `[dpf.deployments]`.
 ///
-/// `flavor_name`, `deployment_name`, and `node_label_key` are required when a
-/// `[dpf.deployments.<name>]` block is written. A written BF3 block must also
-/// set `bfb_url`, while a written BF4 block must set `bluefield_software`.
+/// The Core config loader fills omitted BF3 fields from the BF3 defaults.
+/// BF4 blocks require `flavor_name`, `deployment_name`, `node_label_key`, and
+/// `bluefield_software`.
 /// `services` remains optional. When it is omitted, the deployment inherits
 /// the top-level `[dpf.services]` (see [`DpfConfig::resolved_services_for`]).
 /// Extra services are configured per deployment in `extra_services`.
-///
-/// The `Default` impl (BF3 values) is used when the entire
-/// `[dpf.deployments.bf3]` block is absent, via `#[serde(default)]` on the
-/// `bf3` field of [`DpfDeploymentsConfig`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DpfDeploymentConfig {
@@ -2960,9 +2956,7 @@ pub struct DpfBlueFieldSoftwareConfig {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DpfDeploymentsConfig {
-    /// BF3 deployment. The default applies only when the complete block is absent.
-    /// A written `[dpf.deployments.bf3]` block must include every required field
-    /// and a site-qualified `bfb_url`.
+    /// BF3 deployment. The Core config loader overlays configured fields on the defaults.
     #[serde(default)]
     pub bf3: DpfDeploymentConfig,
     /// BF4 generic deployment (NICo + BF4 via DPF).
