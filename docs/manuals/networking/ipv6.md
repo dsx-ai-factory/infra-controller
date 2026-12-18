@@ -264,11 +264,13 @@ neither assigns a BMC address nor switches Redfish to IPv6.
 ## Reverse DNS
 
 NICo publishes IPv6 PTR answers from recorded addresses with a single owner and
-a live forward domain. An overlay instance address whose segment has a DNS
-subdomain points to its instance name; physical host/BMC addresses point to the
-host naming strategy's name. A
-`host_inband` instance shares the host interface's ownership rather than
-publishing a second instance record. A segment without a subdomain supplies no
+a live forward domain. For an overlay instance address, the PTR target is the
+hostname derived from the IP address under the segment's DNS subdomain. For a
+physical host or BMC, the target follows the host naming strategy. A
+`host_inband` instance shares the host interface's ownership and does not
+publish a second instance record.
+
+A segment without a subdomain supplies no
 DNS domain for its machine interfaces or instances, and overlapping ownership
 suppresses PTR answers. The FNN
 VPC-prefix allocator creates tenant segments without a subdomain, including for
