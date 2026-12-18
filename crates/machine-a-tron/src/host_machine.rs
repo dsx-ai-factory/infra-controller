@@ -599,11 +599,9 @@ impl MachineHandle {
             .effect_snapshot()
     }
 
-    /// Drive power through the guard the BMC mock uses, so an RMS power
-    /// request obeys the same rules as a Redfish one.
+    /// Drive an RMS power request through the same backend as a Redfish request.
     pub(crate) fn set_system_power(&self, request: ResourceResetType) -> Result<(), ActionError> {
-        LiveStateCallbacks::new(self.0.live_state.clone(), self.0.bmc_control_tx.clone())
-            .set_power_state(request)
+        LiveStateCallbacks::new(self.0.bmc_control_tx.clone()).set_power_state(request)
     }
 
     pub(crate) fn power_state(&self) -> PowerState {

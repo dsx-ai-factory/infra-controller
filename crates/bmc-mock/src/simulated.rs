@@ -26,7 +26,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use crate::actor::{Actor, ActorCallbacks, ActorMailbox, ActorResult};
 use crate::{
     ActionError, BmcEvent, BmcResetUpdate, BmcState, Callbacks, DeviceEffect, POWER_CYCLE_DELAY,
-    ResourceResetType, validate_power_reset,
+    ResourceResetType,
 };
 
 /// Owns power transitions for a standalone generated BMC.
@@ -123,7 +123,6 @@ impl Backend {
                 "bmc-mock: cannot reset machine, it is in the middle of power cycling"
             )));
         }
-        validate_power_reset(self.power_state, reset_type)?;
         use ResourceResetType::*;
         match reset_type {
             On | ForceOn | PushPowerButton => {
@@ -288,16 +287,14 @@ mod tests {
             StatusCode::OK
         );
         assert_eq!(reset("ForceOff").await.unwrap().status(), StatusCode::OK);
-        // Rejected: the host is already off. A refused command is not logged.
-        assert_eq!(
-            reset("ForceOff").await.unwrap().status(),
-            StatusCode::BAD_REQUEST
-        );
+        // Repeating a power-off command is accepted even when the host is off.
+        assert_eq!(reset("ForceOff").await.unwrap().status(), StatusCode::OK);
         assert_eq!(reset("On").await.unwrap().status(), StatusCode::OK);
         assert_eq!(
             integrated_event_log_messages(&router).await,
             [
                 "Server reset.",
+                "Server power removed.",
                 "Server power removed.",
                 "Server power restored."
             ]
@@ -305,9 +302,9 @@ mod tests {
 
         // A power cycle is logged when it completes, not when it is accepted.
         assert_eq!(reset("PowerCycle").await.unwrap().status(), StatusCode::OK);
-        assert_eq!(integrated_event_log_messages(&router).await.len(), 3);
+        assert_eq!(integrated_event_log_messages(&router).await.len(), 4);
         tokio::time::timeout(POWER_CYCLE_DELAY * 2, async {
-            while integrated_event_log_messages(&router).await.len() < 4 {
+            while integrated_event_log_messages(&router).await.len() < 5 {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
         })

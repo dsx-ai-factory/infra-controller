@@ -203,19 +203,14 @@ pub(super) struct MachineStateMachine {
 
 #[derive(Debug, Clone)]
 pub(super) struct LiveStateCallbacks {
-    state: Arc<RwLock<LiveState>>,
     command_channel: mpsc::UnboundedSender<BmcCommand>,
     #[cfg(test)]
     reset_admission: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl LiveStateCallbacks {
-    pub(super) fn new(
-        state: Arc<RwLock<LiveState>>,
-        command_channel: mpsc::UnboundedSender<BmcCommand>,
-    ) -> Self {
+    pub(super) fn new(command_channel: mpsc::UnboundedSender<BmcCommand>) -> Self {
         Self {
-            state,
             command_channel,
             #[cfg(test)]
             reset_admission: None,
@@ -223,7 +218,6 @@ impl LiveStateCallbacks {
     }
 
     pub(crate) fn set_power_state(&self, reset_type: ResourceResetType) -> Result<(), ActionError> {
-        bmc_mock::validate_power_reset(self.state.read().unwrap().power_state, reset_type)?;
         self.command_channel
             .send(BmcCommand::SetSystemPower {
                 request: reset_type,
@@ -1698,10 +1692,7 @@ impl MachineStateMachine {
         let bmc_mock = BmcMockWrapper::new(
             &self.machine_info,
             self.app_context.clone(),
-            Arc::new(LiveStateCallbacks::new(
-                self.live_state.clone(),
-                self.bmc_command_channel.clone(),
-            )),
+            Arc::new(LiveStateCallbacks::new(self.bmc_command_channel.clone())),
             Arc::new(LiveStateHostnameQuery(self.live_state.clone())),
             self.mat_host_id,
             self.bmc_injection.clone(),
@@ -1954,22 +1945,11 @@ mod tests {
         assert!(live_state.read().unwrap().tenant_network_config.is_none());
     }
 
-    /// The BMC mock only queues a device effect. Unlike a Redfish `ForceOff`, it is
-    /// not rejected for an already-off machine, since the AC cycle drops power that a
-    /// controller's earlier `ForceOff` has already removed.
+    /// An AC power cycle is queued without waiting for a backend reply.
     #[tokio::test]
-    async fn device_effect_is_queued_whatever_the_power_state() {
+    async fn device_effect_is_queued_without_waiting_for_a_reply() {
         let (command_tx, mut command_rx) = mpsc::unbounded_channel();
-        let live_state = Arc::new(RwLock::new(LiveState::default()));
-        live_state.write().unwrap().power_state = PowerState::Off;
-        let callbacks = LiveStateCallbacks::new(live_state, command_tx);
-
-        assert!(
-            callbacks
-                .computer_system_reset(ResourceResetType::ForceOff)
-                .await
-                .is_err()
-        );
+        let callbacks = LiveStateCallbacks::new(command_tx);
         callbacks
             .device_effect(DeviceEffect::AuxPowerCycle)
             .await
@@ -2043,10 +2023,9 @@ mod tests {
             None,
             Uuid::new_v4(),
         );
-        // The BMC can only restart a running DPU.
+        // Start with the same published power state as a running DPU.
         state_machine.live_state.write().unwrap().power_state = PowerState::On;
-        let mut callbacks =
-            LiveStateCallbacks::new(state_machine.live_state.clone(), bmc_command_tx);
+        let mut callbacks = LiveStateCallbacks::new(bmc_command_tx);
         callbacks.reset_admission = gate;
         let (router, bmc_state) = bmc_mock::machine_router(
             &dpu_info,
@@ -2068,6 +2047,48 @@ mod tests {
         state_machine.set_installed_os(OsImage::DpuAgent);
 
         (router, bmc_state, state_machine, bmc_command_rx)
+    }
+
+    #[tokio::test]
+    async fn redfish_force_restart_boots_a_powered_off_dpu() {
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let (router, _, mut machine, mut commands) = dpu_with_bmc(None);
+        machine.fsm = MachineFsm::init(false, false)
+            .0
+            .event(Event::DhcpComplete)
+            .0;
+        machine
+            .set_system_power(ResourceResetType::ForceOff)
+            .unwrap();
+        assert_eq!(
+            machine.live_state.read().unwrap().power_state,
+            PowerState::Off
+        );
+
+        let response = router
+            .oneshot(
+                Request::post("/redfish/v1/Systems/Bluefield/Actions/ComputerSystem.Reset")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(r#"{"ResetType":"ForceRestart"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let BmcCommand::SetSystemPower { request, .. } = commands.try_recv().unwrap() else {
+            panic!("the BMC must forward the restart to the DPU");
+        };
+        assert_eq!(request, ResourceResetType::ForceRestart);
+        machine.set_system_power(request).unwrap();
+        machine.fsm_event(Event::TimerAlert(Timer::PowerCycle));
+        machine.fsm_event(Event::TimerAlert(Timer::MachineOn));
+        machine.update_live_state();
+        assert_eq!(
+            machine.live_state.read().unwrap().power_state,
+            PowerState::On
+        );
     }
 
     #[tokio::test]
@@ -2338,10 +2359,7 @@ mod tests {
             let info = bmc_mock::DpuMachineInfo::new(config.hw_type, &mut pool, Default::default());
             let (_, old_bmc) = bmc_mock::machine_router(
                 &MachineInfo::Dpu(info.clone()),
-                Arc::new(LiveStateCallbacks::new(
-                    Arc::new(RwLock::new(LiveState::default())),
-                    mpsc::unbounded_channel().0,
-                )),
+                Arc::new(LiveStateCallbacks::new(mpsc::unbounded_channel().0)),
                 "dpu-snapshot".into(),
                 false,
                 Default::default(),
@@ -2375,7 +2393,7 @@ mod tests {
             assert_eq!(machine.installed_os, OsImage::from_dpu_disk_image(image));
             let (_, fresh) = bmc_mock::machine_router(
                 &MachineInfo::Dpu(info),
-                Arc::new(LiveStateCallbacks::new(machine.live_state.clone(), sender)),
+                Arc::new(LiveStateCallbacks::new(sender)),
                 "restored".into(),
                 false,
                 Default::default(),
