@@ -1745,6 +1745,15 @@ func TestBuildCommands_RunnablePaths(t *testing.T) {
 		path                  []string
 		wantInventoryOverride bool
 	}{
+		{name: "attestation profile create", path: []string{"attestation", "profile", "create"}},
+		{name: "attestation profile get", path: []string{"attestation", "profile", "get"}},
+		{name: "attestation profile update", path: []string{"attestation", "profile", "update"}},
+		{name: "attestation profile delete", path: []string{"attestation", "profile", "delete"}},
+		{name: "attestation coverage get", path: []string{"attestation", "coverage", "get"}},
+		{name: "attestation job get", path: []string{"attestation", "job", "get"}},
+		{name: "attestation job action", path: []string{"attestation", "job", "action"}},
+		{name: "machine attestation status", path: []string{"machine", "attestation", "status"}},
+		{name: "machine attestation trigger", path: []string{"machine", "attestation", "trigger"}},
 		{name: "tray factory reset", path: []string{"tray", "factory-reset"}},
 		{name: "domain factory reset", path: []string{"domain", "nvlink", "factory-reset"}},
 		{name: "site routing profile definition detail", path: []string{"site", "routing-profile-definition", "get"}},
