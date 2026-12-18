@@ -253,7 +253,8 @@ pub struct VpcSpec {
     pub nico_vpc_id: String,
     /// The owning tenant organization, for the provider's naming and audit.
     pub tenant: String,
-    /// The VPC's name in NICo, for the provider's naming.
+    /// The VPC's name in NICo, for the provider's naming. Not a key: two VPCs can have the same
+    /// tenant and name.
     pub name: String,
     /// NICo ids of VPCs of this provider whose routes this VPC receives. Ensuring the VPC
     /// converges route import to exactly this set. Needs `peering` when not empty.

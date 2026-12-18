@@ -317,7 +317,7 @@ impl InMemoryNetworkProvider {
         self.call(|objects, fabric| {
             if generation == 0 {
                 return Err(NetworkProviderError::Invalid(format!(
-                    "generation 0 of {id}; generations start at 1"
+                    "generation 0 of {id}; 0 means nothing is realized yet"
                 )));
             }
             let key = (kind, id.to_owned());
@@ -1415,7 +1415,7 @@ mod tests {
     use mac_address::MacAddress;
 
     use super::*;
-    use crate::conformance::{Fixture, verify_provider};
+    use crate::conformance::{Fixture, verify_ownership, verify_provider};
 
     // Pools with room for the conformance suite's two /28 segments and two /28s to delegate, so
     // an attachment that is never released runs out. One object a page, so the suite's listings
@@ -1532,6 +1532,14 @@ mod tests {
             ..conformance_config(&fixture)
         });
         verify_provider(&provider, &fixture).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn passes_the_ownership_check() {
+        let fixture = Fixture::default();
+        let site_a = InMemoryNetworkProvider::new(conformance_config(&fixture));
+        let site_b = site_a.for_client("site-b");
+        verify_ownership(&site_a, &site_b, &fixture).await;
     }
 
     // Invariants 1 and 7: each change carries the request that caused it, and a converged call

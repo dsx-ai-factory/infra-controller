@@ -7,18 +7,22 @@
 //! panics and names the invariant or status code it violates.
 //!
 //! It checks that the provider is on the same major contract version, invariants 3 to 6, that a
-//! repeated call gets the same result, and the refusals a client can provoke: UNIMPLEMENTED for
-//! each capability the provider does not declare, NOT_FOUND, FAILED_PRECONDITION, INVALID_ARGUMENT,
-//! including generation 0 and a change to a fixed segment field, and ABORTED for a call older
-//! than one already accepted, also after a delete. It makes segments in each mode the provider
-//! declares and checks their addresses: on a bridged segment every attachment shares the
-//! segment's prefix and gateway, and on a routed one each gets a /31 or /127 link of its own from
-//! the segment's prefix, with the gateway on the lower address and the host on the upper.
+//! repeated call gets the same result, that two VPCs with the same tenant and name stay apart, and
+//! the refusals a client can provoke: UNIMPLEMENTED for each capability the provider does not
+//! declare, NOT_FOUND, FAILED_PRECONDITION, INVALID_ARGUMENT, including generation 0 and a change
+//! to a fixed segment field, and ABORTED for a call older than one already accepted, also after a
+//! delete. It makes segments in each mode the provider declares and checks their addresses: on a
+//! bridged segment every attachment shares the segment's prefix and gateway, and on a routed one
+//! each gets a /31 or /127 link of its own from the segment's prefix, with the gateway on the
+//! lower address and the host on the upper.
 //!
 //! The rest is left to each provider's own tests. That a converged call makes no downstream writes
 //! (invariant 1) and that each write carries its request id (invariant 7) can't be seen through the
-//! contract. Ownership (invariant 2) and PERMISSION_DENIED need a second client identity.
-//! RESOURCE_EXHAUSTED and UNAVAILABLE depend on the provider's capacity and health.
+//! contract. PERMISSION_DENIED depends on how the provider authorizes its clients, and
+//! RESOURCE_EXHAUSTED and UNAVAILABLE on its capacity and health.
+//!
+//! Ownership (invariant 2) needs a second client identity, so it has its own entry point,
+//! [`verify_ownership`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
@@ -106,30 +110,7 @@ impl Default for Fixture {
 /// Runs every check against `provider` and panics on the first violation. The suite starts and
 /// ends by deleting its objects, so a run after a failed one starts clean.
 pub async fn verify_provider(provider: &dyn NetworkProvider, fixture: &Fixture) {
-    let capabilities = provider
-        .get_capabilities()
-        .await
-        .expect("GetCapabilities failed");
-    assert_eq!(
-        major(&capabilities.contract_version),
-        major(CONTRACT_VERSION),
-        "contract version {} is not compatible with {CONTRACT_VERSION}",
-        capabilities.contract_version
-    );
-    // Generations start from the clock, so this run's calls are newer than any an earlier run
-    // left on the provider, deleted objects included.
-    let since_epoch = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("the clock is past 1970");
-    let start = u64::try_from(since_epoch.as_nanos()).expect("the clock is before 2554");
-    let mut run = Run {
-        provider,
-        fixture,
-        capabilities,
-        stale: start,
-        generation: start,
-        segments: Vec::new(),
-    };
+    let mut run = Run::start(provider, fixture).await;
     // On a clean provider these delete objects that do not exist, which must succeed.
     run.delete_all().await;
     run.vpcs().await;
@@ -137,6 +118,47 @@ pub async fn verify_provider(provider: &dyn NetworkProvider, fixture: &Fixture) 
     run.endpoints().await;
     run.attach_cycles().await;
     run.deletes().await;
+}
+
+/// Checks invariant 2. `provider` and `other` call the same provider as two client identities,
+/// like two NICo sites that share an agent. Panics when `other` can see or change a VPC that
+/// `provider` made, or when a generation `other` sent fences `provider`.
+pub async fn verify_ownership(
+    provider: &dyn NetworkProvider,
+    other: &dyn NetworkProvider,
+    fixture: &Fixture,
+) {
+    let mut run = Run::start(provider, fixture).await;
+    run.delete_all().await;
+    let spec = vpc(VPCS[0]);
+    let owned = run.ensure_vpc(&spec).await;
+
+    let seen = other.get_vpc(&reference(VPCS[0])).await;
+    assert_eq!(
+        seen.expect("GetVpc failed"),
+        None,
+        "invariant 2: another client identity can get {}",
+        VPCS[0]
+    );
+    let listed = all_pages("ListVpcs", async |token| other.list_vpcs(token).await).await;
+    assert!(
+        listed.iter().all(|vpc| vpc.nico_vpc_id != VPCS[0]),
+        "invariant 2: another client identity lists {}",
+        VPCS[0]
+    );
+    // To the other identity the VPC does not exist. Whatever the provider answers, the VPC must
+    // stay, and the next call of its owner, at a generation below this one, must go through.
+    let above = run.generation + 2;
+    let _ = other
+        .delete_vpc(&reference(VPCS[0]), above, &request_id(VPCS[0], above))
+        .await;
+    let kept = run.ensure_vpc(&spec).await;
+    assert_eq!(
+        kept.handle, owned.handle,
+        "invariant 2: another client identity replaced {}",
+        VPCS[0]
+    );
+    run.delete_all().await;
 }
 
 // The major version, which must match. `None` when it is not a semantic version.
@@ -174,7 +196,34 @@ struct Run<'a> {
     segments: Vec<Segment>,
 }
 
-impl Run<'_> {
+impl<'a> Run<'a> {
+    // Checks the contract version and starts the run's generations from the clock, so its calls
+    // are newer than any an earlier run left on the provider, deleted objects included.
+    async fn start(provider: &'a dyn NetworkProvider, fixture: &'a Fixture) -> Self {
+        let capabilities = provider
+            .get_capabilities()
+            .await
+            .expect("GetCapabilities failed");
+        assert_eq!(
+            major(&capabilities.contract_version),
+            major(CONTRACT_VERSION),
+            "contract version {} is not compatible with {CONTRACT_VERSION}",
+            capabilities.contract_version
+        );
+        let since_epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("the clock is past 1970");
+        let start = u64::try_from(since_epoch.as_nanos()).expect("the clock is before 2554");
+        Self {
+            provider,
+            fixture,
+            capabilities,
+            stale: start,
+            generation: start,
+            segments: Vec::new(),
+        }
+    }
+
     /// EnsureVpc, and peering or its refusal.
     async fn vpcs(&mut self) {
         let [a, b] = VPCS.map(vpc);
@@ -194,8 +243,17 @@ impl Run<'_> {
             .await;
         assert_refused(result, Code::InvalidArgument, "EnsureVpc at generation 0");
 
-        self.ensure_vpc(&a).await;
-        self.ensure_vpc(&b).await;
+        let first = self.ensure_vpc(&a).await;
+        let second = self.ensure_vpc(&b).await;
+        assert_ne!(
+            first.handle, second.handle,
+            "two VPCs with the same tenant and name got one handle"
+        );
+        let listed = self.all_vpcs().await;
+        assert!(
+            listed.contains(&first) && listed.contains(&second),
+            "the second VPC with the same tenant and name replaced the first"
+        );
         let import = |vpc: &VpcSpec, from: &VpcSpec| VpcSpec {
             import_from: BTreeSet::from([from.nico_vpc_id.clone()]),
             ..vpc.clone()
@@ -1133,11 +1191,12 @@ fn request_id(id: &str, generation: u64) -> String {
     format!("{id}:{generation}")
 }
 
+// The suite's VPCs share a tenant and a name. Only the id tells them apart.
 fn vpc(id: &str) -> VpcSpec {
     VpcSpec {
         nico_vpc_id: id.to_owned(),
         tenant: "conformance".to_owned(),
-        name: id.to_owned(),
+        name: "conformance-vpc".to_owned(),
         import_from: BTreeSet::new(),
     }
 }

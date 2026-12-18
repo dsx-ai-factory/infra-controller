@@ -16,11 +16,14 @@ package network_provider.v1alpha1;
 // Objects are addressed by NICo's id. The provider returns an opaque handle
 // for each object, which NICo stores and sends back on later calls.
 //
-// Every Ensure and Delete carries the object's generation, which starts at 1
-// and which NICo raises each time it changes the object's spec, and a request
-// id, `<nico id>:<generation>`, for audit. A retry sends both unchanged.
-// Generation 0 is refused with INVALID_ARGUMENT, since `observed_generation` 0
-// means nothing is realized yet.
+// Every Ensure and Delete carries the object's generation, which NICo raises
+// each time it changes the object's spec, and a request id,
+// `<nico id>:<generation>`, for audit. A retry sends both unchanged. For one
+// id the generation only goes up, also when NICo loses its record of the
+// object and makes it again under the same id, so providers compare
+// generations and never count them. Generation 0 is refused with
+// INVALID_ARGUMENT, since `observed_generation` 0 means nothing is realized
+// yet.
 //
 // The agent scopes what it holds to the client identity that created it, the
 // one NICo authenticates with over mTLS, so two NICo sites can share one
@@ -158,7 +161,9 @@ message VpcSpec {
   string nico_vpc_id = 1;
   // The owning tenant organization, for the provider's naming and audit.
   string tenant = 2;
-  // The VPC's name in NICo, for the provider's naming.
+  // The VPC's name in NICo, for the provider's naming. Only `nico_vpc_id`
+  // identifies the VPC. Two VPCs can have the same tenant and name, for
+  // example while a deleted one is still being removed.
   string name = 3;
   // NICo ids of VPCs of this provider whose routes this VPC receives. A
   // two-way peering lists each VPC in the other's set. EnsureVpc converges
