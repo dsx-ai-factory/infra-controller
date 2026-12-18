@@ -20,6 +20,11 @@ max_concurrent_machine_updates = 10
 dhcp_servers = []                                                                                                     # Added in per-site-configuration
 route_servers = []                                                                                                    # Required for FNN. Not yet used
 attestation_enabled = true
+{{- if not (kindIs "bool" .Values.managedDomain) }}
+{{- fail "nico-api.managedDomain must be true or false" }}
+{{- end }}
+# Create a default NVLink Domain per expected rack group; a site configuration value takes precedence.
+managed_domain = {{ .Values.managedDomain }}
 
 # The original behavior of the BYOIP feature allowed
 # any announcement, so this isn't changing anything.

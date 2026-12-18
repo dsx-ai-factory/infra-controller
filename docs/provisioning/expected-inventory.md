@@ -52,6 +52,23 @@ treats the declaration as the source of truth and does not check it against the
 hardware, so partial declarations can unexpectedly shift slot assignments. See
 [Managed Domain creation](https://github.com/dsx-ai-factory/infra-controller/blob/main/crates/api-core/src/cfg/README.md#managed-domain-creation).
 
+For groups declared without positions, run
+[`scripts/backfill-rack-group-positions.py`](https://github.com/dsx-ai-factory/infra-controller/blob/main/scripts/backfill-rack-group-positions.py)
+against the Core database. In each rack, it assigns the sorted slot numbers of
+the discovered compute trays and switches to the rack's Compute and Switch
+members by type, writing each position as the slot number plus `--base`
+(default `10`, the GB200 NVL72 layout). It skips and reports a rack whose
+member counts do not match its discovered trays, whose trays lack a slot
+number, whose trays of the same type share a slot number, whose lowest compute
+slot is not 1, whose planned positions Core could not turn into Domain members,
+or whose members are already partly positioned. It prints the plan and writes
+only with `--apply`. Run it with `--help` for the full options.
+
+With `managed_domain` enabled, applying positions can trigger default Domain
+creation and [automatic maintenance](../architecture/state_machines/nvlink_domain.md#maintenance),
+including firmware updates and compute reboots. Review the plan and schedule
+the apply step for your maintenance window.
+
 Component rack placement is optional, so non-rack hosts do not need a synthetic
 rack or group. For rack-managed equipment, keep the component's rack association
 and physical placement consistent with the group declaration. The REST record
@@ -62,9 +79,11 @@ a hardware serial number; use the identifier required by each endpoint.
 
 Core NVLink Domain declarations claim tray positions within a RackGroup. They
 are managed through the [NVLink Domain CLI](https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/nvlink-domain/nvlink-domain.md),
-separately from expected inventory. The CLI returns a declaration UUID. Use
-the `id` from the [REST Domain inventory](api:GET/v2/org/:org/nico/domain/nvlink)
-for REST Domain operations.
+separately from expected inventory. The CLI returns the Domain ID, which is
+also the `id` in the [REST Domain inventory](api:GET/v2/org/:org/nico/domain/nvlink)
+and identifies the Domain in REST Domain operations. A Domain declared through
+the CLI gets a generated UUID as its ID. A default Domain that Core manages for
+a rack group uses the rack group ID. Domain IDs are case-sensitive.
 
 A declaration requires an existing group and at least one distinct
 `rack_index:slot_index:component_type` position. Use a zero-based rack index and

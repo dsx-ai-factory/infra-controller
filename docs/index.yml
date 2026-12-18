@@ -121,6 +121,8 @@ navigation:
               path: architecture/state_machines/rackstatemachine.md
             - page: On-Demand Rack Maintenance
               path: architecture/state_machines/rack.md
+            - page: NVLink Domain
+              path: architecture/state_machines/nvlink_domain.md
         - page: SuperNIC Lockdown Key Management
           path: architecture/supernic_lockdown_key_management.md
 
