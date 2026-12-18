@@ -228,20 +228,62 @@ NICo ingests and configures NVSwitches through the `[component_manager]` NVSwitc
 only the `rms` backend supports those steps. NVLink partitioning calls NMX-C directly, but for
 hosts in a rack it needs the switch state that RMS reports.
 
-| Stage | Role of RMS | Without RMS |
-| --- | --- | --- |
-| NVSwitch ingestion | After BMC time sync, preingestion rotates the switch's NVOS password through the NVSwitch backend unless the switch already has a confirmed site NVOS version. The first rotation also needs a published site NVOS target; refer to [Start the Rotation](../../operations/nvos-password-rotation.md#start-the-rotation). NICo creates the switch only after preingestion completes. | A switch that still needs rotation stays in preingestion and NICo creates no switch. A switch with a confirmed site NVOS version continues to firmware checks. The `nsm` and `mock` backends do not support this rotation. |
-| Switch configuration for NMX-C | Rack maintenance `ConfigureNmxCluster` installs switch certificates and configures NMX-C through RMS. RMS selects the primary switch and reports when its NMX-C control plane is configured. The rack profile must define `rack_hardware_topology`; otherwise, the rack moves to `Error`. | During initial bring-up, a rack whose profile expects switches waits in `Created` until NICo has created them, so `ConfigureNmxCluster` does not run and no switch is marked primary or reports a configured NMX-C control plane. If RMS becomes unavailable later, NICo keeps the saved primary and control-plane status. |
-| NVLink partitioning | With `[nvlink_config] enabled = true`, the partition monitor calls NMX-C directly. For hosts with a rack, it reaches NMX-C through a Ready switch whose control plane RMS configured. A declared NVLink domain must include the rack's primary switch, and that switch must be Ready, have a configured control plane, and have an NVOS IP. | During initial bring-up, partitioning skips those hosts because no NMX-C endpoint resolves. After configuration, the monitor reads the saved switch state, so partitioning continues during an RMS outage while NMX-C is reachable. Hosts without a rack use per-chassis endpoints registered with `nico-admin-cli nvlink-nmxc-endpoints`, which do not need RMS. |
+### NVSwitch Ingestion
 
-Without RMS means that `[rms] api_url` is unset, as when the `nico-api` chart value
-`rms.enabled` is `false`, or that RMS is not reachable at that URL. `setup.sh --skip-rms`
-skips only the RMS installation. Core still uses its `[rms] api_url`: the `nico-api` chart
-renders `rms.apiUrl`, which defaults to the in-cluster RMS Service, and site TOML can also set
-the URL. RMS-backed steps fail until RMS is reachable at that URL. NICo retries a switch
-endpoint held in preingestion automatically, except while the endpoint waits for a Site
-Explorer refresh or has an exploration error. Core reads `[rms]` at startup, so adding it
-later requires restarting `nico-api`.
+After BMC time sync, preingestion checks that the NVSwitch backend is
+initialized and supports NVOS password rotation. The default `rms` backend
+supports rotation. The `nsm` and `mock` backends leave the switch at this step.
+
+With an initialized RMS backend, a confirmed NVOS password version lets the
+switch skip the rotation call and continue to switch certificate setup, which
+also uses RMS, and then to firmware checks. First-time rotation requires a
+reachable RMS service and a published site password version. Refer to
+[Start the Rotation](../../operations/nvos-password-rotation.md#start-the-rotation).
+NICo creates the switch after preingestion completes.
+
+### NMX-C Configuration
+
+The rack's NVLink Domain waits in `Discovering` until every declared position
+has a discovered tray and every declared switch is Ready. It then runs
+maintenance, whose `ConfigureNmxCluster` step installs switch certificates and
+configures NMX-C through RMS. RMS selects the primary switch, and NICo records
+it with each switch's Fabric Manager status. Without `rack_hardware_topology`
+in the rack profile, the Domain moves to `Error`.
+
+This step also moves the Domain to `Error` when the component manager is not
+configured or an RMS certificate or Fabric Manager job fails. The Domain stays
+in `Error` until a new maintenance request for the rack is accepted. Refer to
+[ConfigureNmxCluster sub-states](../state_machines/nvlink_domain.md#configurenmxcluster-sub-states).
+
+### NVLink Partitioning
+
+When `[nvlink_config] enabled = true`, the partition monitor calls NMX-C
+directly. It can continue during an RMS outage while NMX-C is reachable and
+the saved switch endpoint stays eligible. An eligible switch is in a rack, is
+Ready, and has an NVOS address, an OK Fabric Manager state, and a configured
+control plane.
+
+Rack lookup prefers the primary switch and can use another eligible switch in
+the rack. A resolved NVLink domain requires its own eligible primary switch.
+Without that endpoint, the monitor skips the domain. Unresolved domain
+membership falls back to rack grouping. Hosts with no rack and no resolved
+domain use per-chassis endpoints registered with
+`nico-admin-cli nvlink-nmxc-endpoints`, which do not need RMS. Refer to
+[Configuring NMX-C-based NVLink Partitioning](../../manuals/nvlink_partitioning.md#configuring-nmx-c-based-nvlink-partitioning).
+
+### RMS Endpoint
+
+An unset or empty `[rms] api_url` leaves Core without an RMS client. Refer to
+[RMS Configuration](../../configuration/rms.md#api_url) for the endpoint
+settings and backend requirements. `setup.sh --skip-rms` skips only the
+installation. Core uses the `nico-api` chart's `rms.apiUrl`, rendered while
+`rms.enabled` is `true` and defaulting to the in-cluster RMS Service. A site
+TOML value overrides it.
+
+Adding or changing the URL requires restarting `nico-api`. NICo retries a
+switch endpoint on each preingestion pass. An endpoint waiting for a Site
+Explorer refresh or with an exploration error is skipped until that condition
+clears.
 
 ## Key Insights
 
