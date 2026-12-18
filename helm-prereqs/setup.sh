@@ -1867,6 +1867,11 @@ _create_dpf_existing_cluster_secret_untraced() {
     local _reason=""
     local _kubeconfig=""
 
+    _reason="$(_dpf_existing_kubeconfig_error "${_file}")"
+    if [[ -n "${_reason}" ]]; then
+        echo "Error: ${_reason}" >&2
+        return 1
+    fi
     if ! _kubeconfig="$(kubectl config view --kubeconfig "${_file}" --minify --flatten --raw)"; then
         echo "Error: NICO_DPF_EXISTING_CLUSTER_KUBECONFIG='${_file}' is not a kubeconfig with a current context." >&2
         return 1

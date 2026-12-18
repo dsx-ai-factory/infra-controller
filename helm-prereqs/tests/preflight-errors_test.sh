@@ -249,6 +249,68 @@ for row in "kamaji-malformed-vip||not-an-ip|1" "kamaji-valid-vip||192.0.2.10|0" 
     fi
 done
 
+dpf_existing_check="$(awk '
+    /^_dpf_existing_kubeconfig_error\(\) \{$/ || /^_check_dpf_existing_cluster\(\) \{$/ { printing = 1 }
+    printing { print }
+    printing && /^}$/ { printing = 0 }
+' "${PREFLIGHT_SH}")"
+dpf_secret_write="$(sed -n '/^_create_dpf_existing_cluster_secret_untraced() {$/,/^}$/p' "${SETUP_SH}")"
+for row in \
+    'embedded-token|{"clusters":[{"cluster":{"server":"https://192.0.2.20:6443","certificate-authority-data":"Y2E="}}],"users":[{"user":{"token":"t"}}]}|0|0|1' \
+    'exec-plugin|{"clusters":[{"cluster":{"server":"https://192.0.2.20:6443","certificate-authority-data":"Y2E="}}],"users":[{"user":{"exec":{"command":"probe-me"}}}]}|1|0|0' \
+    'token-file|{"clusters":[{"cluster":{"server":"https://192.0.2.20:6443","certificate-authority-data":"Y2E="}}],"users":[{"user":{"tokenFile":"/tmp/t"}}]}|1|0|0' \
+    'not-a-kubeconfig|unreadable|1|0|0'; do
+    IFS='|' read -r name config expected_blocking expected_errors expected_probes <<< "${row}"
+    probe_log="${TEST_TMP_DIR}/${name}.probes"
+    : > "${probe_log}"
+    dpf_existing_result="$(TEST_CONFIG="${config}" TEST_PROBES="${probe_log}" "${TEST_BASH}" -c '
+        set -eu
+        ERRORS=() WARNINGS=() BLOCKING_ERRORS=()
+        kubectl() {
+            case "$*" in
+                "config view "*) [[ "${TEST_CONFIG}" != unreadable ]] || return 1; printf "%s" "${TEST_CONFIG}" ;;
+                *"auth can-i"*) echo probe >> "${TEST_PROBES}"; echo yes ;;
+            esac
+        }
+        eval "$1"
+        _check_dpf_existing_cluster /tmp/dpu.kubeconfig
+        printf "%s|%s" "${#BLOCKING_ERRORS[@]}" "${#ERRORS[@]}"
+    ' _ "${dpf_existing_check}" 2>&1)" || true
+    probes="$(wc -l < "${probe_log}" | tr -d ' ')"
+    if [[ "${dpf_existing_result}|${probes}" != "${expected_blocking}|${expected_errors}|${expected_probes}" ]]; then
+        echo "FAIL existing DPU cluster kubeconfig ${name}: got '${dpf_existing_result}|${probes}', expected '${expected_blocking}|${expected_errors}|${expected_probes}'" >&2
+        failures=$((failures + 1))
+    fi
+    write_log="${TEST_TMP_DIR}/${name}.writes"
+    : > "${write_log}"
+    secret_status=0
+    TEST_CONFIG="${config}" TEST_WRITES="${write_log}" "${TEST_BASH}" -c '
+        set -eu
+        kubectl() {
+            case "$*" in
+                "config view "*"-o json") [[ "${TEST_CONFIG}" != unreadable ]] || return 1; printf "%s" "${TEST_CONFIG}" ;;
+                "config view "*) printf "apiVersion: v1\n" ;;
+                "get secret "*) ;;
+                "create secret "*) echo "{}" ;;
+                *) echo "kubectl $*" >> "${TEST_WRITES}" ;;
+            esac
+        }
+        eval "$1"; eval "$2"
+        _create_dpf_existing_cluster_secret_untraced /tmp/dpu.kubeconfig
+    ' _ "${dpf_existing_check}" "${dpf_secret_write}" > /dev/null 2>&1 || secret_status=$?
+    writes="$(wc -l < "${write_log}" | tr -d ' ')"
+    expected_writes=1
+    expected_secret_status=0
+    if [[ "${expected_blocking}" == 1 ]]; then
+        expected_writes=0
+        expected_secret_status=1
+    fi
+    if [[ "${secret_status}|${writes}" != "${expected_secret_status}|${expected_writes}" ]]; then
+        echo "FAIL existing DPU cluster Secret write ${name}: got status|writes '${secret_status}|${writes}', expected '${expected_secret_status}|${expected_writes}'" >&2
+        failures=$((failures + 1))
+    fi
+done
+
 if (( failures > 0 )); then
     exit 1
 fi

@@ -739,7 +739,7 @@ Field-by-field:
 | `maxNodes: 1000` | Maximum number of DPUs that DPF assigns to this cluster. |
 | `kubeconfig` | Name of the Secret in `dpf-operator-system` that holds the admin kubeconfig under `super-admin.conf`. DPF does not let you change this name once you set it. |
 
-With `setup.sh`, preflight checks the kubeconfig and probes admin access to the DPU cluster when it can reach the host cluster. A denial is an error. If the probe gets no response, preflight issues a warning.
+With `setup.sh`, preflight checks the kubeconfig and probes admin access to the DPU cluster when it can reach the host cluster. A kubeconfig that fails the check stops setup before the probe, even with `--ignore-preflight-errors`, and setup checks it again before it stores it. A denial is an error. If the probe gets no response, preflight issues a warning.
 
 Setup creates the Secret, configures the cluster managers in `DPFOperatorConfig`, and applies the `DPUCluster`. DPF checks API server access from the host cluster. Verify separately that the DPUs can reach the API server. If the `DPUCluster` is still not `Ready` after 300 seconds, setup warns and continues. Run `kubectl describe dpucluster carbide-dpf-cluster -n dpf-operator-system` on the host cluster to inspect its status.
 

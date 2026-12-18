@@ -618,8 +618,8 @@ _check_dpf_upgrade_source() {
     return 0
 }
 
-_check_dpf_existing_cluster() {
-    local _file="$1" _summary _problems _can_i _tab=$'\t'
+_dpf_existing_kubeconfig_error() {
+    local _file="$1" _summary _problems _tab=$'\t'
     if ! _summary="$(kubectl config view --kubeconfig "${_file}" --minify --flatten --raw -o json 2>/dev/null \
         | jq -r '(.clusters[0].cluster // {}) as $c | (.users[0].user // {}) as $u
             | "ok\t" + ([
@@ -630,12 +630,21 @@ _check_dpf_existing_cluster() {
                 (if ($u.token // "") == "" and (($u["client-certificate-data"] // "") == "" or ($u["client-key-data"] // "") == "")
                     then "no embedded token or client certificate and key" else empty end)
               ] | join(", "))' 2>/dev/null)" || [[ "${_summary}" != "ok${_tab}"* ]]; then
-        ERRORS+=("NICO_DPF_EXISTING_CLUSTER_KUBECONFIG='${_file}' is not a kubeconfig with a current context - point it at the existing DPU cluster's admin kubeconfig")
+        echo "NICO_DPF_EXISTING_CLUSTER_KUBECONFIG='${_file}' is not a kubeconfig with a current context - point it at the existing DPU cluster's admin kubeconfig"
         return 0
     fi
     _problems="${_summary#ok"${_tab}"}"
-    if [[ -n "${_problems}" ]]; then
-        ERRORS+=("NICO_DPF_EXISTING_CLUSTER_KUBECONFIG='${_file}': its current context has ${_problems} - DPF needs the API server address, the cluster CA, and credentials embedded in the kubeconfig (docs/manuals/dpf.md §3.3)")
+    [[ -z "${_problems}" ]] || \
+        echo "NICO_DPF_EXISTING_CLUSTER_KUBECONFIG='${_file}': its current context has ${_problems} - DPF needs the API server address, the cluster CA, and credentials embedded in the kubeconfig (docs/manuals/dpf.md §3.3)"
+    return 0
+}
+
+_check_dpf_existing_cluster() {
+    local _file="$1" _error _can_i
+    _error="$(_dpf_existing_kubeconfig_error "${_file}")"
+    if [[ -n "${_error}" ]]; then
+        BLOCKING_ERRORS+=("${_error}")
+        return 0
     fi
     _can_i="$(kubectl --kubeconfig "${_file}" --request-timeout=20s \
         auth can-i '*' '*' --all-namespaces 2>/dev/null || true)"
