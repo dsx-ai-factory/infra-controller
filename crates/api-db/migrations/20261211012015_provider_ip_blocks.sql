@@ -34,8 +34,3 @@ ALTER TABLE network_vpc_prefixes ADD COLUMN provider_ip_block_id uuid
     REFERENCES provider_ip_blocks(id) ON DELETE RESTRICT;
 ALTER TABLE network_prefixes ADD COLUMN provider_ip_block_id uuid
     REFERENCES provider_ip_blocks(id) ON DELETE RESTRICT;
-
-CREATE INDEX network_vpc_prefixes_provider_ip_block ON network_vpc_prefixes (provider_ip_block_id)
-    WHERE provider_ip_block_id IS NOT NULL;
-CREATE INDEX network_prefixes_provider_ip_block ON network_prefixes (provider_ip_block_id)
-    WHERE provider_ip_block_id IS NOT NULL;
