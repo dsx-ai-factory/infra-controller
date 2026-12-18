@@ -37,6 +37,7 @@ import (
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/model"
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/pagination"
 	sc "github.com/NVIDIA/infra-controller/rest-api/api/pkg/client/site"
+	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/middleware"
 	auth "github.com/NVIDIA/infra-controller/rest-api/auth/pkg/authorization"
 	cotel "github.com/NVIDIA/infra-controller/rest-api/common/pkg/otel"
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
@@ -298,7 +299,7 @@ func (h CreateIPBlockHandler) handleTenantRequest(c echo.Context, ctx context.Co
 	if apiErr != nil {
 		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
 	}
-	err = ensurePrivilegedTenantSites(ctx, h.dbSession, h.sc, logger, tenant, user.ID, site.ID)
+	err = middleware.EnsurePrivilegedTenantSites(ctx, h.dbSession, h.sc, logger, tenant, user.ID, site.ID)
 	if err == nil {
 		err = ctx.Err()
 	}

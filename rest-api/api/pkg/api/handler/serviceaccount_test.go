@@ -14,6 +14,7 @@ import (
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/handler/util/common"
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/model"
 	sc "github.com/NVIDIA/infra-controller/rest-api/api/pkg/client/site"
+	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/middleware"
 	authz "github.com/NVIDIA/infra-controller/rest-api/auth/pkg/authorization"
 	cauth "github.com/NVIDIA/infra-controller/rest-api/auth/pkg/config"
 	cdb "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
@@ -70,30 +71,44 @@ func TestServiceAccountHandler_GetCurrent(t *testing.T) {
 		org                   string
 		user                  *cdbm.User
 		serviceAccountEnabled bool
+		skipOrgEntity         bool
+		wantStatusCode        int
 	}{
 		{
 			name:                  "test get current ServiceAccount when service account is enabled and org doesn't have Provider/Tenant/TenantAccount",
 			org:                   org1,
 			user:                  user1,
 			serviceAccountEnabled: true,
+			wantStatusCode:        http.StatusOK,
 		},
 		{
 			name:                  "test get current ServiceAccount tolerates association lock failure and retries",
 			org:                   org2,
 			user:                  user2,
 			serviceAccountEnabled: true,
+			wantStatusCode:        http.StatusOK,
 		},
 		{
 			name:                  "test get current ServiceAccount when service account is disabled",
 			org:                   org3,
 			user:                  user3,
 			serviceAccountEnabled: false,
+			wantStatusCode:        http.StatusOK,
 		},
 		{
 			name:                  "test get current ServiceAccount promotes existing capable TenantAccount to Ready",
 			org:                   org4,
 			user:                  user4,
 			serviceAccountEnabled: true,
+			wantStatusCode:        http.StatusOK,
+		},
+		{
+			name:                  "test get current ServiceAccount failure when org entities were not resolved",
+			org:                   org1,
+			user:                  user1,
+			serviceAccountEnabled: true,
+			skipOrgEntity:         true,
+			wantStatusCode:        http.StatusInternalServerError,
 		},
 	}
 
@@ -102,10 +117,11 @@ func TestServiceAccountHandler_GetCurrent(t *testing.T) {
 			site := sites[test.org]
 			scp := sc.NewClientPool(nil)
 			tsc := &tmocks.Client{}
-			if site != nil {
+			if site != nil && !test.skipOrgEntity {
 				scp.IDClientMap[site.ID.String()] = tsc
+				// OrgEntityMiddleware syncs the Tenant's org display name from the token, which TestBuildUser sets to the org.
 				tsc.On("ExecuteWorkflow", mock.Anything, mock.Anything, "CreateTenant", &corev1.CreateTenantRequest{
-					OrganizationId: test.org, Metadata: &corev1.Metadata{Name: "Test Tenant"},
+					OrganizationId: test.org, Metadata: &corev1.Metadata{Name: test.org},
 				}).Return(&tmocks.WorkflowRun{}, nil).Once()
 			}
 			defer tsc.AssertExpectations(t)
@@ -129,10 +145,14 @@ func TestServiceAccountHandler_GetCurrent(t *testing.T) {
 			cauth.SetIsServiceAccountInContext(ec, test.serviceAccountEnabled)
 
 			handler := NewGetCurrentServiceAccountHandler(dbSession, scp)
+			handle := handler.Handle
+			if !test.skipOrgEntity {
+				handle = middleware.OrgEntityMiddleware(dbSession, scp)(handle)
+			}
 			if test.org == org2 {
 				lockKey := fmt.Sprintf("%s-%s-%s", ip2.ID, site.ID, tn2.ID)
 				testWithAdvisoryLocks(t, ctx, dbSession, []string{lockKey}, func(_ *cdb.Tx) error {
-					err := handler.Handle(ec)
+					err := handle(ec)
 					assert.Equal(t, http.StatusOK, rec.Code)
 					assert.JSONEq(t, fmt.Sprintf(`{"enabled":true,"infrastructureProviderId":%q,"tenantId":%q}`, ip2.ID.String(), tn2.ID.String()), rec.Body.String())
 					tsc.AssertNumberOfCalls(t, "ExecuteWorkflow", 0)
@@ -144,9 +164,12 @@ func TestServiceAccountHandler_GetCurrent(t *testing.T) {
 				ec.SetResponse(echo.NewResponse(rec, e))
 			}
 
-			err := handler.Handle(ec)
+			err := handle(ec)
 			require.NoError(t, err)
-			require.Equal(t, http.StatusOK, rec.Code)
+			require.Equal(t, test.wantStatusCode, rec.Code)
+			if test.wantStatusCode != http.StatusOK {
+				return
+			}
 
 			sa := &model.APIServiceAccount{}
 			err = json.Unmarshal(rec.Body.Bytes(), sa)
