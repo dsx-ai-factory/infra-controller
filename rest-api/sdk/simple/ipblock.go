@@ -40,7 +40,6 @@ func ipBlockFromStandard(api standard.IpBlock) IpBlock {
 	name := api.Name
 	siteID := api.SiteId
 	protocolVersion := api.ProtocolVersion
-	managed := api.Managed
 	ib := IpBlock{
 		ID:              api.Id,
 		Name:            &name,
@@ -49,7 +48,7 @@ func ipBlockFromStandard(api standard.IpBlock) IpBlock {
 		Cidr:            fmt.Sprintf("%s/%d", api.Prefix, api.PrefixLength),
 		ProtocolVersion: &protocolVersion,
 		Status:          string(api.Status),
-		Managed:         &managed,
+		Managed:         api.Managed,
 		Created:         api.Created,
 		Updated:         api.Updated,
 	}

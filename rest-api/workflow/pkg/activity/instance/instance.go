@@ -277,6 +277,7 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 	}
 
 	sdDAO := cdbm.NewStatusDetailDAO(mi.dbSession)
+	nsgDAO := cdbm.NewNetworkSecurityGroupDAO(mi.dbSession)
 
 	ethernetInterfacesToDelete := []*cdbm.Interface{}
 	infiniBandInterfacesToDelete := []*cdbm.InfiniBandInterface{}
@@ -382,6 +383,31 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 			reportedPowerProfile = controllerInstance.Config.PowerProfile
 		}
 
+		// An Instance update sends the stored flag back to the Site, so a flag changed
+		// on the Site must be stored here or the next update reverts it.
+		var alwaysBootWithCustomIpxe *bool
+		reportedAlwaysBootWithCustomIpxe := controllerInstance.Config.GetOs().GetRunProvisioningInstructionsOnEveryBoot()
+		if instance.AlwaysBootWithCustomIpxe != reportedAlwaysBootWithCustomIpxe {
+			alwaysBootWithCustomIpxe = &reportedAlwaysBootWithCustomIpxe
+		}
+
+		// Likewise, the next update would attach again a Network Security Group
+		// that was detached on the Site.
+		reportedNetworkSecurityGroupID := controllerInstance.Config.NetworkSecurityGroupId
+		if reportedNetworkSecurityGroupID != nil && !util.PtrsEqual(instance.NetworkSecurityGroupID, reportedNetworkSecurityGroupID) {
+			// `instance.network_security_group_id` references `network_security_group.id`. A
+			// Network Security Group created directly on the Site has no record until Network
+			// Security Group inventory creates it, so its ID is stored on a later run.
+			_, serr := nsgDAO.GetByID(ctx, nil, *reportedNetworkSecurityGroupID, nil)
+			if serr == cdb.ErrDoesNotExist {
+				slogger.Warn().Str("Network Security Group ID", *reportedNetworkSecurityGroupID).Msg("Network Security Group does not have a record in DB yet, deferring its update for the Instance until Network Security Group inventory creates it")
+				reportedNetworkSecurityGroupID = instance.NetworkSecurityGroupID
+			} else if serr != nil {
+				slogger.Error().Err(serr).Msg("failed to retrieve Network Security Group from DB")
+				continue
+			}
+		}
+
 		// NOTE:  When adding new properties, make sure to explicitly check for changes between
 		// the DB instance and the site-reported instance here.
 		//
@@ -390,7 +416,9 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 			controllerInstanceID != nil ||
 			isUpdatePending != nil ||
 			tpmEkCertificateUpdated != nil ||
+			alwaysBootWithCustomIpxe != nil ||
 			!util.PtrsEqual(instance.PowerProfile, reportedPowerProfile) ||
+			!util.PtrsEqual(instance.NetworkSecurityGroupID, reportedNetworkSecurityGroupID) ||
 			!instance.NetworkSecurityGroupPropagationDetails.Equal(sitePropagationStatus)
 
 		if needsUpdate {
@@ -401,6 +429,17 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 				})
 				if err != nil {
 					slogger.Error().Err(err).Msg("failed to clear PowerProfile for Instance in DB")
+					continue
+				}
+			}
+
+			if instance.NetworkSecurityGroupID != nil && reportedNetworkSecurityGroupID == nil {
+				instance, err = instanceDAO.Clear(ctx, nil, cdbm.InstanceClearInput{
+					InstanceID:             instance.ID,
+					NetworkSecurityGroupID: true,
+				})
+				if err != nil {
+					slogger.Error().Err(err).Msg("failed to clear NetworkSecurityGroupID for Instance in DB")
 					continue
 				}
 			}
@@ -426,9 +465,10 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 			_, serr := instanceDAO.Update(ctx, nil, cdbm.InstanceUpdateInput{
 				InstanceID: instance.ID,
 				InstanceUpdateCommonInput: cdbm.InstanceUpdateCommonInput{
-					NetworkSecurityGroupID:                 controllerInstance.Config.NetworkSecurityGroupId,
+					NetworkSecurityGroupID:                 reportedNetworkSecurityGroupID,
 					NetworkSecurityGroupPropagationDetails: sitePropagationStatus,
 					ControllerInstanceID:                   controllerInstanceID,
+					AlwaysBootWithCustomIpxe:               alwaysBootWithCustomIpxe,
 					IsUpdatePending:                        isUpdatePending,
 					IsMissingOnSite:                        isMissingOnSite,
 					TpmEkCertificate:                       controllerInstance.TpmEkCertificate,
@@ -1111,14 +1151,15 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 			desdMap[desvID] = &curDesd
 		}
 
-		if controllerInstance.Config.DpuExtensionServices != nil && controllerInstance.Status.DpuExtensionServices != nil {
-			configuredDeployments := map[string]bool{}
-			for _, serviceConfig := range controllerInstance.Config.DpuExtensionServices.ServiceConfigs {
+		// Core omits active service config while terminating deployments still report status.
+		if controllerInstance.Status.DpuExtensionServices != nil {
+			configuredDeployments := map[string]*corev1.InstanceDpuExtensionServiceConfig{}
+			for _, serviceConfig := range controllerInstance.GetConfig().GetDpuExtensionServices().GetServiceConfigs() {
 				if serviceConfig == nil {
 					continue
 				}
 				key := fmt.Sprintf("%s-%s", serviceConfig.ServiceId, serviceConfig.Version)
-				configuredDeployments[key] = true
+				configuredDeployments[key] = serviceConfig
 			}
 
 			for _, desdStatus := range controllerInstance.Status.DpuExtensionServices.DpuExtensionServices {
@@ -1132,6 +1173,11 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 					// A reported deployment remains present even if a newer Core version
 					// introduces a status REST does not understand yet.
 					controllerDesdMap[desvID] = desd
+
+					// Preserve recent deployment writes until a later inventory cycle.
+					if site.IsTimeWithinStaleInventoryThreshold(desd.Updated) {
+						continue
+					}
 				}
 
 				reportedStatus, recoverable := dpuExtensionServiceDeploymentStatusFromSite(desdStatus.DeploymentStatus)
@@ -1142,8 +1188,17 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 					continue
 				}
 
+				serviceConfig := configuredDeployments[desvID]
+				var serviceVpcIDs cdbm.DpuExtensionServiceVpcIDs
+				if serviceConfig != nil {
+					serviceVpcIDs.FromProto(serviceConfig.ServiceVpcIds)
+				} else if exists {
+					// Keep the selection until cleanup removes the terminating deployment's status.
+					serviceVpcIDs = desd.ServiceVpcIDs
+				}
+
 				if !exists {
-					if !configuredDeployments[desvID] {
+					if serviceConfig == nil {
 						slogger.Warn().Str("DPU Extension Service Deployment ID", desvID).
 							Msg("DPU Extension Service Deployment is absent from desired Instance configuration, skipping recovery")
 						continue
@@ -1154,7 +1209,7 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 						continue
 					}
 
-					desd, serr = mi.createOrUpdateDpuExtensionServiceDeploymentFromSite(ctx, site, instance, desdStatus, reportedStatus)
+					desd, serr = mi.createOrUpdateDpuExtensionServiceDeploymentFromSite(ctx, site, instance, desdStatus, reportedStatus, serviceVpcIDs)
 					if serr != nil {
 						slogger.Error().Err(serr).Str("DPU Extension Service Deployment ID", desvID).
 							Msg("failed to recover DPU Extension Service Deployment from Site inventory")
@@ -1170,13 +1225,14 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 
 				controllerDesdMap[desvID] = desd
 
-				if reportedStatus == desd.Status {
+				if reportedStatus == desd.Status && slices.Equal(serviceVpcIDs, desd.ServiceVpcIDs) {
 					continue
 				}
 
 				_, serr := desdDAO.Update(ctx, nil, cdbm.DpuExtensionServiceDeploymentUpdateInput{
 					DpuExtensionServiceDeploymentID: desd.ID,
 					Status:                          &reportedStatus,
+					ServiceVpcIDs:                   &serviceVpcIDs,
 				})
 				if serr != nil {
 					logger.Error().Err(serr).Str("DPU Extension Service Deployment ID", desd.ID.String()).Msg("failed to update DPU Extension Service Deployment in DB")
@@ -1549,6 +1605,7 @@ func (mi ManageInstance) createOrUpdateDpuExtensionServiceDeploymentFromSite(
 	instance *cdbm.Instance,
 	reported *corev1.InstanceDpuExtensionServiceStatus,
 	status string,
+	serviceVpcIDs cdbm.DpuExtensionServiceVpcIDs,
 ) (*cdbm.DpuExtensionServiceDeployment, error) {
 	logger := log.With().
 		Str("Activity", "UpdateInstancesInDB").
@@ -1653,12 +1710,13 @@ func (mi ManageInstance) createOrUpdateDpuExtensionServiceDeploymentFromSite(
 			if clearErr != nil {
 				return nil, fmt.Errorf("unable to recover DPU Extension Service Deployment: failed to undelete deployment, DB error: %w", clearErr)
 			}
-			if restored.Status == status {
+			if restored.Status == status && slices.Equal(restored.ServiceVpcIDs, serviceVpcIDs) {
 				return restored, nil
 			}
 			updated, updateErr := deploymentDAO.Update(ctx, tx, cdbm.DpuExtensionServiceDeploymentUpdateInput{
 				DpuExtensionServiceDeploymentID: restored.ID,
 				Status:                          &status,
+				ServiceVpcIDs:                   &serviceVpcIDs,
 			})
 			if updateErr != nil {
 				return nil, fmt.Errorf("unable to recover DPU Extension Service Deployment: failed to refresh deployment status, DB error: %w", updateErr)
@@ -1672,6 +1730,7 @@ func (mi ManageInstance) createOrUpdateDpuExtensionServiceDeploymentFromSite(
 			InstanceID:            instance.ID,
 			DpuExtensionServiceID: serviceID,
 			Version:               version,
+			ServiceVpcIDs:         serviceVpcIDs,
 			Status:                status,
 			CreatedBy:             lockedInstance.CreatedBy,
 		})
@@ -1985,10 +2044,6 @@ func (mi ManageInstance) createOrUpdateInterfaceFromSite(
 			if len(vpcs) == 0 {
 				// The VPC inventory activity creates a missing VPC, so retry next inventory.
 				logger.Warn().Msgf("unable to recover Interface: no VPC was found for Controller ID: %s", controllerVpcID)
-				return nil, nil
-			}
-			if vpcs[0].IsCreationPendingOrRejected() {
-				logger.Warn().Msgf("unable to recover Interface: VPC creation for Controller ID %s does not establish ownership of the Site VPC", controllerVpcID)
 				return nil, nil
 			}
 			input.VpcID = &vpcs[0].ID

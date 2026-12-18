@@ -97,7 +97,7 @@ func getAPIMachines(ctx context.Context, ms []cdbm.Machine, logger zerolog.Logge
 	mcDAO := cdbm.NewMachineCapabilityDAO(dbSession)
 	miDAO := cdbm.NewMachineInterfaceDAO(dbSession)
 
-	mcs, _, err := mcDAO.GetAll(ctx, tx, mids, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, cutil.GetPtr(cdbp.TotalLimit), nil)
+	mcs, _, err := mcDAO.GetAll(ctx, tx, cdbm.MachineCapabilityFilterInput{MachineIDs: mids}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
 	if err != nil {
 		// Continue in spite of the error
 		logger.Error().Err(err).Msg("error retrieving Machine Capabilities for Machine from DB")
@@ -1718,7 +1718,7 @@ func deleteForceDeletedMachineRecords(ctx context.Context, tx *cdb.Tx, dbSession
 	}
 
 	mcDAO := cdbm.NewMachineCapabilityDAO(dbSession)
-	caps, _, err := mcDAO.GetAll(ctx, tx, []string{machineID}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, cutil.GetPtr(cdbp.TotalLimit), nil)
+	caps, _, err := mcDAO.GetAll(ctx, tx, cdbm.MachineCapabilityFilterInput{MachineIDs: []string{machineID}}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
 	if err != nil {
 		return fmt.Errorf("retrieve Machine Capabilities for local force-delete cleanup: %w", err)
 	}
@@ -2051,7 +2051,7 @@ func (dmh DeleteMachineHandler) Handle(c echo.Context) error {
 
 		// Clean up capabilities
 		mcDAO := cdbm.NewMachineCapabilityDAO(dmh.dbSession)
-		caps, _, derr := mcDAO.GetAll(ctx, tx, []string{machine.ID}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, cutil.GetPtr(cdbp.TotalLimit), nil)
+		caps, _, derr := mcDAO.GetAll(ctx, tx, cdbm.MachineCapabilityFilterInput{MachineIDs: []string{machine.ID}}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
 		if derr != nil {
 			logger.Error().Err(derr).Msg("error pulling machine capabilities for Machine in DB")
 			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Capabilities for Machine, DB error", nil)

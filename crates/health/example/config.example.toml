@@ -273,7 +273,8 @@ skip_empty_reports = true
 # Rate Limiting
 # ==============================================================================
 
-# Global token bucket that every collector iteration waits on before it runs.
+# Shared token bucket for polling iterations. TCP reachability probes use their
+# configured interval. SSE verification uses its idle timer.
 # Disabled unless this table is present; omitted fields use their defaults:
 # bucket_burst = 100, bucket_replenish = "30ms", max_jitter = "50ms".
 [rate_limit]
@@ -349,8 +350,8 @@ aggregate_detector_ids = ["leakage_aggr"]
 #  "auto": (default)
 #       - spawn SSE per endpoint
 #       - if SSE not supported, downgrade to periodic collection
-#       - if reconnect failures exceed both configured thresholds, downgrade
-#         to periodic collection
+#       - switch to periodic collection when a transient failure meets both
+#         the count and elapsed time thresholds
 #       - remain in periodic fallback unless SSE retry is enabled below
 #  "sse": always SSE; retry with exp. backoff on connect failure
 #  "periodic": always poll
@@ -366,7 +367,9 @@ mode = "auto"
 # Paginated periodic collections require a stable Members@odata.count matching
 # all returned members. Numeric IDs must be distinct; incomplete scans retry without advancing progress.
 sse_not_available_threshold = 1
-# Transient failures must reach this duration and the count threshold below.
+# On each transient failure, auto checks the count and the time since the
+# first failure in the window. When a stream lasts at least this long, its
+# closure starts a new window and counts as the first failure in that window.
 connect_failure_window = "5m"
 connect_failure_threshold = 5
 # Opt in to stopping periodic fallback after 30m and retrying SSE on the next
@@ -391,7 +394,7 @@ exclude_services = ["Journal"]
 # Disable this option when rolling back to the numeric-only checkpoint reader.
 # skip_initial_history = false
 
-# SSE reconnect backoff; read when mode = "sse" and during auto-mode SSE attempts.
+# Used in SSE mode and during auto-mode SSE attempts.
 [collectors.logs.sse]
 initial_backoff = "1s"
 max_backoff = "30s"
@@ -400,6 +403,13 @@ max_backoff = "30s"
 # close_timeout plus 5s must be less than shutdown_timeout. Must be greater than
 # zero. Default: 5s.
 close_timeout = "5s"
+# Time before checking an identified subscription. The timer restarts after a
+# payload or a check that leaves the stream open. Defaults to 5m.
+# Allowed range is 1s to 1h.
+subscription_idle_interval = "5m"
+# Deadline for one verification GET, including waits for a request slot and
+# the credential read lock. Defaults to 10s. Must be positive and at most 60s.
+subscription_verification_timeout = "10s"
 # Delete every SSE destination on a BMC at its cap. Enable only where hw-health
 # is the BMC's sole SSE consumer. Has no effect on BMCs that drop a capped SSE
 # open without an HTTP response (LiteOn). Each BMC is swept at most once per

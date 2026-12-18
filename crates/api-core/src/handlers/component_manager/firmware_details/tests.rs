@@ -1469,6 +1469,21 @@ fn nvos_member_progress_and_recovery_determine_current_work() {
                 },
                 expect: StoredFirmwareActions::default(),
             },
+            Check {
+                scenario: "failed recovery settles the switch while real peer remains",
+                input: Case {
+                    image_status: "completed",
+                    password: NvosPasswordUpdateState::Failed {
+                        job_id: Some("password-job".into()),
+                        cause: "recovery failed".into(),
+                    },
+                    image_job: Some("image-job"),
+                    aggregate_status: "in_progress",
+                    aggregate_completed: false,
+                    has_scope: true,
+                },
+                expect: StoredFirmwareActions::default(),
+            },
         ],
         |case| {
             let mut rack = rack.clone();

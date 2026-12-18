@@ -10,13 +10,14 @@ nico-admin-cli-instance-type-show - Show one or more instance types
 
 ```text
 nico-admin-cli instance-type show [-i|--id]
-[-s|--show-stats] [--extended] [--sort-by]
-[-h|--help]
+[-s|--show-stats] [--extended] [-h|--help]
 ```
 
 ## DESCRIPTION
 
-Show one or more instance types
+Show one or more instance types. In table output, --extended adds the
+Filters column when listing multiple instance types. A single result
+always includes Filters.
 
 ## OPTIONS
 
@@ -36,21 +37,7 @@ Optional, show counts for allocations of instance types
 
 `--extended`
 
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
+Include additional details in the output
 
 `-h, --help`
 

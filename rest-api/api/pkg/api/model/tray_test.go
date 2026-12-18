@@ -500,6 +500,7 @@ func TestAPITray_FromProto(t *testing.T) {
 			require.NoError(t, err)
 			var fields map[string]json.RawMessage
 			require.NoError(t, json.Unmarshal(data, &fields))
+			require.Contains(t, fields, "nvosPorts")
 			assert.JSONEq(t, tt.wantPorts, string(fields["nvosPorts"]))
 			var sdkTray standard.Tray
 			require.NoError(t, json.Unmarshal(data, &sdkTray))
@@ -507,8 +508,14 @@ func TestAPITray_FromProto(t *testing.T) {
 			require.NoError(t, err)
 			var sdkFields map[string]json.RawMessage
 			require.NoError(t, json.Unmarshal(sdkJSON, &sdkFields))
-			require.Contains(t, sdkFields, "nvosPorts")
-			assert.JSONEq(t, tt.wantPorts, string(sdkFields["nvosPorts"]))
+			if tt.wantPorts == "null" {
+				assert.Nil(t, sdkTray.NvosPorts)
+				assert.False(t, sdkTray.HasNvosPorts())
+				assert.NotContains(t, sdkFields, "nvosPorts")
+			} else {
+				require.Contains(t, sdkFields, "nvosPorts")
+				assert.JSONEq(t, tt.wantPorts, string(sdkFields["nvosPorts"]))
+			}
 			if tt.description != nil {
 				assert.Equal(t, *tt.description, comp.GetInfo().GetDescription())
 			}

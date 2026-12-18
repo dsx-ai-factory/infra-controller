@@ -11,8 +11,7 @@ host details.
 
 ```text
 nico-admin-cli site-explorer get-report managed-host
-[-v|--vendor] [--extended] [--sort-by]
-[-h|--help] [ADDRESS]
+[-v|--vendor] [-h|--help] [ADDRESS]
 ```
 
 ## DESCRIPTION
@@ -24,24 +23,6 @@ Get discovered host details.
 `-v, --vendor <VENDOR>`
 
 Filter based on vendor. Valid only for table view.
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

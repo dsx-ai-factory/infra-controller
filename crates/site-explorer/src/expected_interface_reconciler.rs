@@ -255,8 +255,9 @@ pub async fn try_preallocate_one(
 /// configured or compatibility-derived expected interface.
 ///
 /// Fixed reservations apply only before that family's first stateful
-/// allocation. Dynamic and Retained allocations are created by DHCP, so
-/// neither requires reconciliation here.
+/// allocation. Explicit Fixed may supersede this MAC's parked reservation in
+/// that same transaction. Dynamic, Retained and Preserved allocations are
+/// created by DHCP, so none requires reconciliation here.
 ///
 /// Each interface gets its own transaction so one invalid reservation cannot
 /// stop Site Explorer from processing the remaining expected inventory.
@@ -339,11 +340,28 @@ pub async fn try_apply_expected_interface(
         return;
     }
 
-    let result = db::machine_interface::preallocate_expected_machine_interface(
-        txn.as_pgconn(),
-        expected_interface,
-        retained_window,
-    )
+    let result = async {
+        if current.has_explicit_fixed_policy(expected_interface)
+            && let Some(address) = expected_interface.fixed_ip
+        {
+            db::expected_machine::validate_fixed_address_owner(
+                txn.as_pgconn(),
+                current.bmc_mac_address,
+                mac_address,
+                address,
+            )
+            .await?;
+        }
+        db::machine_interface::preallocate_expected_machine_interface(
+            txn.as_pgconn(),
+            expected_interface,
+            current
+                .has_explicit_fixed_policy(expected_interface)
+                .then_some(current.bmc_mac_address),
+            retained_window,
+        )
+        .await
+    }
     .await;
 
     match result {

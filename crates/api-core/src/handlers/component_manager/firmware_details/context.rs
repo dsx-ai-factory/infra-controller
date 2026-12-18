@@ -309,14 +309,17 @@ async fn load_snapshot(
         }
     }
     let rack_ids = rack_ids.into_iter().collect::<Vec<_>>();
-    context.racks = db::rack::find_by(
+    let racks = db::rack::find_by(
         txn.as_pgconn(),
         db::ObjectColumnFilter::List(db::rack::IdColumn, &rack_ids),
     )
-    .await?
-    .into_iter()
-    .map(|rack| (rack.id.clone(), rack))
-    .collect();
+    .await?;
+    context.racks =
+        crate::handlers::component_manager::with_domain_maintenance(txn.as_pgconn(), racks)
+            .await?
+            .into_iter()
+            .map(|rack| (rack.id.clone(), rack))
+            .collect();
     if matches!(targets, FirmwareTargets::Machines(_)) {
         overrides = db::host_firmware_config::list_configs(txn.as_pgconn()).await?;
     }

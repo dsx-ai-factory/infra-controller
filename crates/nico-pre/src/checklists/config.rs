@@ -2975,8 +2975,13 @@ fn not_setup_sh(cmd: &SetupCommand) -> Outcome {
     }
 }
 
-/// `setup.sh`'s defaults for the Argo CD helm repository URLs, when the variables are unset.
-const DPF_HELM_REPO_DEFAULTS: [(&str, &str); 3] = [
+/// `setup.sh`'s default for the DPF operator image repository (`${NICO_DPF_IMAGE_REPO:-...}`),
+/// used when the variable is unset or empty.
+pub(in crate::checklists) const DPF_IMAGE_REPO_DEFAULT: &str = "nvcr.io/nvidia/doca/dpf-system";
+
+/// `setup.sh`'s defaults for the Argo CD helm repository URLs, when the variables are unset or
+/// empty (`${VAR:-...}`).
+pub(in crate::checklists) const DPF_HELM_REPO_DEFAULTS: [(&str, &str); 3] = [
     (
         "NICO_DPF_HELM_REPO_CARBIDE",
         "https://helm.ngc.nvidia.com/0837451325059433/carbide-dev",
@@ -9256,13 +9261,14 @@ fn json_repeated_key(text: &str) -> Option<String> {
     }
     let (mut path, mut found) = (Vec::new(), None);
     let mut de = serde_json::Deserializer::from_str(text);
-    let _ = serde::de::DeserializeSeed::deserialize(
+    serde::de::DeserializeSeed::deserialize(
         Walk {
             path: &mut path,
             found: &mut found,
         },
         &mut de,
-    );
+    )
+    .ok();
     found
 }
 

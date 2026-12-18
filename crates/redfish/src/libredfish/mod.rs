@@ -344,7 +344,10 @@ pub fn redact_passwords(
         | RfError::NoDpu
         | RfError::ReqwestError(_)
         | RfError::TypeMismatch { .. }
-        | RfError::MissingBootOption(_) => err,
+        | RfError::MissingBootOption(_)
+        | RfError::BootOrderChanged
+        | RfError::BootOrderRevisionUnavailable
+        | RfError::BootOrderWriteDuringPost => err,
     }
 }
 

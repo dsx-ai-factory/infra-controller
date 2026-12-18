@@ -45,15 +45,8 @@ func (v *SshKeyGroupSiteAssociationStatus) UnmarshalJSON(src []byte) error {
 	if err != nil {
 		return err
 	}
-	enumTypeValue := SshKeyGroupSiteAssociationStatus(value)
-	for _, existing := range AllowedSshKeyGroupSiteAssociationStatusEnumValues {
-		if existing == enumTypeValue {
-			*v = enumTypeValue
-			return nil
-		}
-	}
-
-	return fmt.Errorf("%+v is not a valid SshKeyGroupSiteAssociationStatus", value)
+	*v = SshKeyGroupSiteAssociationStatus(value)
+	return nil
 }
 
 // NewSshKeyGroupSiteAssociationStatusFromValue returns a pointer to a valid SshKeyGroupSiteAssociationStatus

@@ -63,11 +63,15 @@ func TestExecutionPlanRoundTrip(t *testing.T) {
 	}
 }
 
-func TestExecutionPlanUnmarshalRejectsUnknownVersion(t *testing.T) {
+func TestUnmarshalExecutionPlan(t *testing.T) {
 	plan, err := codec.UnmarshalExecutionPlan([]byte(`{"version":2,"type":"noop","plan":{}}`))
 
-	require.ErrorContains(t, err, "unknown execution plan version 2")
+	require.ErrorContains(t, err, "unsupported execution plan version 2")
 	require.Nil(t, plan)
+	var unsupported *codec.UnsupportedVersionError
+	require.ErrorAs(t, err, &unsupported)
+	require.Equal(t, "execution plan", unsupported.Format)
+	require.Equal(t, 2, unsupported.Version)
 }
 
 func TestMarshalExecutionPlan(t *testing.T) {

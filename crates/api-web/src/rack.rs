@@ -23,6 +23,7 @@ use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State as AxumState};
 use axum::response::{Html, IntoResponse, Response};
 use carbide_api_core::Api;
+use carbide_uuid::machine::MachineId;
 use carbide_uuid::rack::RackId;
 use hyper::http::StatusCode;
 use rpc::forge::forge_server::Forge;
@@ -41,9 +42,33 @@ struct RackRecord {
     state_display: super::StateDisplay,
 }
 
+/// A tray's position in the rack; `None` when it has not been recorded.
+#[derive(Clone, Copy, Default)]
+struct TrayPlacement {
+    slot_number: Option<i32>,
+    tray_index: Option<i32>,
+}
+
+impl From<Option<&rpc::forge::PlacementInRack>> for TrayPlacement {
+    fn from(placement: Option<&rpc::forge::PlacementInRack>) -> Self {
+        Self {
+            slot_number: placement.and_then(|p| p.slot_number),
+            tray_index: placement.and_then(|p| p.tray_index),
+        }
+    }
+}
+
+struct RackMachineRecord {
+    id: String,
+    /// `None` when the placement lookup failed or did not return this machine,
+    /// which is different from a machine whose position was never recorded.
+    placement: Option<TrayPlacement>,
+}
+
 struct RackSwitchRecord {
     id: String,
     is_primary: bool,
+    placement: TrayPlacement,
 }
 
 impl From<rpc::forge::Rack> for RackRecord {
@@ -68,7 +93,7 @@ struct RackDetail {
     version: String,
     health_detail: super::HealthDetail,
     health_panel: Option<super::health::HealthPanel>,
-    associated_machines: Vec<String>,
+    associated_machines: Vec<RackMachineRecord>,
     associated_switches: Vec<RackSwitchRecord>,
     associated_power_shelves: Vec<String>,
     metadata_detail: super::MetadataDetail,
@@ -193,10 +218,10 @@ pub(super) async fn detail(
         return (StatusCode::OK, Json(rack)).into_response();
     };
 
-    let associated_machines = match fetch_machine_ids(api.clone(), rack_id.clone()).await {
+    let associated_machines = match fetch_machines(api.clone(), rack_id.clone()).await {
         Ok(m) => m,
         Err(err) => {
-            tracing::error!(error = %err, "fetch_machine_ids");
+            tracing::error!(error = %err, "fetch_machines");
             vec![]
         }
     };
@@ -268,21 +293,76 @@ pub(super) async fn detail(
     (StatusCode::OK, Html(display.render().unwrap())).into_response()
 }
 
-async fn fetch_machine_ids(api: Arc<Api>, rack_id: RackId) -> Result<Vec<String>, tonic::Status> {
+async fn fetch_machines(
+    api: Arc<Api>,
+    rack_id: RackId,
+) -> Result<Vec<RackMachineRecord>, tonic::Status> {
     let request = tonic::Request::new(rpc::forge::MachineSearchConfig {
         include_predicted_host: true,
         rack_id: Some(rack_id.clone()),
         ..Default::default()
     });
 
-    Ok(api
+    let machine_ids = api
         .find_machine_ids(request)
         .await?
         .into_inner()
-        .machine_ids
+        .machine_ids;
+
+    // find_machines_by_ids rejects a request with more IDs than the server's
+    // configured max_find_by_ids; a zero/unset cap means no limit is enforced.
+    let max_find_by_ids = api.runtime_config.max_find_by_ids as usize;
+    let chunk_size = if max_find_by_ids == 0 {
+        machine_ids.len().max(1)
+    } else {
+        max_find_by_ids
+    };
+
+    // Placement is enrichment. A failed lookup must not hide the machines the
+    // ID search found, so each chunk's outcome is kept and handled below.
+    let mut pages = Vec::new();
+    for chunk in machine_ids.chunks(chunk_size) {
+        pages.push(
+            api.find_machines_by_ids(tonic::Request::new(rpc::forge::MachinesByIdsRequest {
+                machine_ids: chunk.to_vec(),
+                include_history: false,
+            }))
+            .await
+            .map(|response| response.into_inner().machines),
+        );
+    }
+    let placements = placements_from_pages(pages);
+
+    Ok(machine_ids
         .into_iter()
-        .map(|id| id.to_string())
+        .map(|id| RackMachineRecord {
+            placement: placements.get(&id).copied(),
+            id: id.to_string(),
+        })
         .collect())
+}
+
+/// Collects placements from every chunk that succeeded. A failed chunk is
+/// logged and skipped, so its machines, and any machine a chunk did not
+/// return, have no entry and are shown as unavailable.
+fn placements_from_pages(
+    pages: Vec<Result<Vec<rpc::forge::Machine>, tonic::Status>>,
+) -> HashMap<MachineId, TrayPlacement> {
+    let mut placements = HashMap::new();
+    for page in pages {
+        match page {
+            Ok(machines) => {
+                for machine in machines {
+                    if let Some(id) = machine.id {
+                        placements
+                            .insert(id, TrayPlacement::from(machine.placement_in_rack.as_ref()));
+                    }
+                }
+            }
+            Err(err) => tracing::error!(error = %err, "find_machines_by_ids placement lookup"),
+        }
+    }
+    placements
 }
 
 async fn fetch_switches(
@@ -326,6 +406,7 @@ async fn fetch_switches(
         .map(|switch| RackSwitchRecord {
             id: switch.id.map(|id| id.to_string()).unwrap_or_default(),
             is_primary: switch.is_primary,
+            placement: TrayPlacement::from(switch.placement_in_rack.as_ref()),
         })
         .collect())
 }
@@ -348,3 +429,52 @@ async fn fetch_power_shelf_ids(api: &Api, rack_id: &RackId) -> Result<Vec<String
 
 impl super::Base for Racks {}
 impl super::Base for RackDetail {}
+
+#[cfg(test)]
+mod tests {
+    use carbide_uuid::machine::{MachineIdSource, MachineType};
+
+    use super::*;
+
+    fn machine_id(seed: u8) -> MachineId {
+        MachineId::new(MachineIdSource::Tpm, [seed; 32], MachineType::Host)
+    }
+
+    fn machine(seed: u8, placement: Option<(i32, i32)>) -> rpc::forge::Machine {
+        rpc::forge::Machine {
+            id: Some(machine_id(seed)),
+            placement_in_rack: placement.map(|(slot, tray)| rpc::forge::PlacementInRack {
+                slot_number: Some(slot),
+                tray_index: Some(tray),
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// A later chunk failing keeps the placements from earlier chunks, and a
+    /// machine whose position was never recorded is not treated as unavailable.
+    #[test]
+    fn failed_chunk_keeps_earlier_placements_and_marks_the_rest_unavailable() {
+        let placements = placements_from_pages(vec![
+            Ok(vec![machine(1, Some((3, 2))), machine(2, None)]),
+            Err(tonic::Status::unavailable("database busy")),
+        ]);
+
+        let first = placements[&machine_id(1)];
+        assert_eq!((first.slot_number, first.tray_index), (Some(3), Some(2)));
+        // Returned by the lookup but without a recorded position.
+        let unrecorded = placements[&machine_id(2)];
+        assert_eq!(
+            (unrecorded.slot_number, unrecorded.tray_index),
+            (None, None)
+        );
+        // In the failed chunk, so there is nothing to show for it.
+        assert!(!placements.contains_key(&machine_id(3)));
+    }
+
+    #[test]
+    fn all_chunks_failing_yields_no_placements() {
+        let placements = placements_from_pages(vec![Err(tonic::Status::internal("boom"))]);
+        assert!(placements.is_empty());
+    }
+}

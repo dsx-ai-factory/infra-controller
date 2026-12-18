@@ -126,7 +126,7 @@ similar = { workspace = true }
 surge-ping = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }
-tokio-util = { workspace = true }
+tokio-util = { workspace = true, features = ["rt"] }
 tokio-stream = { workspace = true }
 tonic = { workspace = true }
 tonic-prost = { workspace = true }

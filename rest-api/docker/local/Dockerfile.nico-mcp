@@ -4,7 +4,7 @@
 # Local development Dockerfile for nico-mcp
 
 # Build stage
-FROM --platform=$BUILDPLATFORM golang:1.27.4@sha256:6c84d962396dfb090cedb41e7ec9e9f979888641bb159a317a2bcb11c4f99bd5 AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27.5@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb AS builder
 
 # Docker automatically provides these args during multi-platform builds
 ARG TARGETOS
@@ -32,11 +32,12 @@ COPY sdk/standard/go.mod ./sdk/standard/
 RUN go mod download
 
 # nico-mcp only needs the mcp service, the CLI package it reuses for the REST
-# client + OpenAPI parser, the URL redaction the CLI imports, and the embedded
-# spec.
+# client + OpenAPI parser, the URL redaction the CLI imports, the shared
+# tracing bootstrap, and the embedded spec.
 COPY mcp/ ./mcp/
 COPY cli/ ./cli/
 COPY common/pkg/util/redact/ ./common/pkg/util/redact/
+COPY common/pkg/otel/ ./common/pkg/otel/
 COPY openapi/ ./openapi/
 
 # Build the application

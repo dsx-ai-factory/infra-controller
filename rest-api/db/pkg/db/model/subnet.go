@@ -368,6 +368,10 @@ type SubnetClearInput struct {
 	Mtu                        bool
 	// Deleted clears the soft-delete timestamp (undelete).
 	Deleted bool
+	// IfDeletedAt requires Deleted and must be a deletion timestamp read from the database.
+	// When set, every field in this update is cleared only if that timestamp still matches.
+	// A missing row, a different timestamp, or an already active row returns db.ErrDoesNotExist.
+	IfDeletedAt *time.Time
 }
 
 // SubnetFilterInput input parameters for GetAll method
@@ -757,15 +761,20 @@ func (ssd SubnetSQLDAO) Update(ctx context.Context, tx *db.Tx, input SubnetUpdat
 	return nv, nil
 }
 
-// Clear sets parameters of an existing Subnet to null values in db
-// parameters description, tenantID when true, the are set to null in db
-// since there are 2 operations (UPDATE, SELECT), it is required that
-// this must be within a transaction
+// Clear sets the selected Subnet fields to null. Callers must use a transaction
+// to keep the update and readback together. IfDeletedAt requires Deleted, or
+// Clear returns db.ErrInvalidParams without writing. A conditional restore that
+// does not match returns db.ErrDoesNotExist and leaves every field unchanged.
 func (ssd SubnetSQLDAO) Clear(ctx context.Context, tx *db.Tx, input SubnetClearInput) (_ *Subnet, retErr error) {
 	// Create a child span and set the attributes for current request
 	ctx, sbDAOSpan := cotel.StartSpan(ctx, "SubnetDAO.Clear")
 	defer func() { cotel.EndSpan(sbDAOSpan, retErr) }()
 	cotel.SetAttribute(sbDAOSpan, attribute.String("id", input.SubnetId.String()))
+
+	if input.IfDeletedAt != nil && !input.Deleted {
+		return nil, db.ErrInvalidParams
+	}
+	conditionalRestore := input.IfDeletedAt != nil
 
 	s := &Subnet{
 		ID: input.SubnetId,
@@ -821,10 +830,22 @@ func (ssd SubnetSQLDAO) Clear(ctx context.Context, tx *db.Tx, input SubnetClearI
 		// Soft-deleted rows are excluded by default; include them when undeleting.
 		if input.Deleted {
 			query = query.WhereAllWithDeleted()
+			if conditionalRestore {
+				query = query.Where("deleted = ?", input.IfDeletedAt)
+			}
 		}
-		_, err := query.Exec(ctx)
+		result, err := query.Exec(ctx)
 		if err != nil {
 			return nil, err
+		}
+		if conditionalRestore {
+			matched, rowsErr := result.RowsAffected()
+			if rowsErr != nil {
+				return nil, rowsErr
+			}
+			if matched == 0 {
+				return nil, db.ErrDoesNotExist
+			}
 		}
 	}
 

@@ -52,6 +52,7 @@ impl From<forgerpc::ResourcePoolInspection> for ResourcePoolRow {
         let backend = match pool.backend_kind() {
             forgerpc::ResourcePoolBackendKind::Integrated => "Integrated",
             forgerpc::ResourcePoolBackendKind::Grpc => "gRPC",
+            forgerpc::ResourcePoolBackendKind::Postgres => "PostgreSQL",
             forgerpc::ResourcePoolBackendKind::Unspecified => "Unknown",
         };
         let backend = match &pool.backend_name {

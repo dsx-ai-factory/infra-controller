@@ -120,6 +120,10 @@ where
             .get(INFINITE_BOOT.name)
             .map(|value| INFINITE_BOOT.value.matches(value)))
     }
+
+    async fn enable_infinite_boot(&self, cx: &OpCx<'_, B>) -> Result<DriverOutcome, PlatformError> {
+        cx.stage_bios_attributes(&INFINITE_BOOT.to_map()).await
+    }
 }
 
 #[cfg(test)]

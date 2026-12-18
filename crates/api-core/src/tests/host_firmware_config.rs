@@ -213,7 +213,7 @@ async fn upsert_host_firmware_config_requires_and_round_trips_drive_upgrade_scri
     let env = create_test_env(pool).await;
     let drive_ref = HostFirmwareComponentRef {
         r#type: HostFirmwareComponentType::Drive as i32,
-        drive_model: Some("ST24000NM005H".to_string()),
+        drive_model: Some("ST24000NM005H RevA".to_string()),
     };
     let upgrade_script = HostFirmwareUpgradeScript {
         url: "https://scripts.example.invalid/scsi_drive_upgrade.sh".to_string(),
@@ -294,12 +294,27 @@ async fn upsert_host_firmware_config_requires_and_round_trips_drive_upgrade_scri
     let legacy_ordering = &response.ordering;
     assert!(legacy_ordering.is_empty());
     let component = response_component(&response.components, HostFirmwareComponentType::Drive);
-    assert_eq!(component.drive_model.as_deref(), Some("ST24000NM005H"));
+    assert_eq!(component.drive_model.as_deref(), Some("ST24000NM005H RevA"));
     assert_eq!(
         component.current_version_reported_as.as_deref(),
-        Some("^Drive_ST24000NM005H_")
+        Some("^Drive_ST24000NM005H RevA_")
     );
     assert_eq!(component.firmware[0].upgrade_script, Some(upgrade_script));
+
+    let desired = env
+        .api
+        .get_desired_firmware_versions(Request::new(GetDesiredFirmwareVersionsRequest {}))
+        .await?
+        .into_inner();
+    let host = desired
+        .entries
+        .iter()
+        .find(|entry| entry.vendor == "lenovo" && entry.model == "ThinkSystem HS350X V3")
+        .expect("desired firmware for the configured Lenovo model");
+    assert_eq!(
+        host.component_versions,
+        [("drive-ST24000NM005H RevA".to_owned(), "ET07".to_owned())].into()
+    );
 
     let stored = db::host_firmware_config::get(&env.pool, "Lenovo", "ThinkSystem HS350X V3")
         .await?
@@ -307,7 +322,7 @@ async fn upsert_host_firmware_config_requires_and_round_trips_drive_upgrade_scri
         .into_config();
 
     let drive_type = FirmwareComponentType::Drive {
-        model: DriveModel::new("ST24000NM005H").unwrap(),
+        model: DriveModel::new("ST24000NM005H RevA").unwrap(),
     };
     assert_eq!(stored.ordering, vec![drive_type]);
     let stored_scout = stored.components[&drive_type].known_firmware[0]
@@ -384,12 +399,22 @@ async fn get_desired_firmware_versions_merges_runtime_config_with_static_catalog
         .upsert_host_firmware_config(Request::new(upsert_request_for(
             "Dell",
             "PowerEdge R750",
-            vec![component_config(
+            vec![
+                component_config(
+                    HostFirmwareComponentType::Bmc,
+                    vec![version_config("9.99.99.99", true)],
+                    None,
+                ),
+                component_config(
+                    HostFirmwareComponentType::CpldMb,
+                    vec![version_config("1.2.3", true)],
+                    None,
+                ),
+            ],
+            vec![
                 HostFirmwareComponentType::Bmc,
-                vec![version_config("9.99.99.99", true)],
-                None,
-            )],
-            vec![HostFirmwareComponentType::Bmc],
+                HostFirmwareComponentType::CpldMb,
+            ],
             Some(false),
         )))
         .await?;
@@ -414,6 +439,10 @@ async fn get_desired_firmware_versions_merges_runtime_config_with_static_catalog
     assert_eq!(
         dell.component_versions.get("bmc").map(String::as_str),
         Some("9.99.99.99")
+    );
+    assert_eq!(
+        dell.component_versions.get("cpldmb").map(String::as_str),
+        Some("1.2.3")
     );
     assert_eq!(
         dell.component_versions.get("uefi").map(String::as_str),

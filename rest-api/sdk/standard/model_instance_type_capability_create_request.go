@@ -392,28 +392,6 @@ func (o InstanceTypeCapabilityCreateRequest) ToMap() (map[string]interface{}, er
 }
 
 func (o *InstanceTypeCapabilityCreateRequest) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"type",
-		"name",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varInstanceTypeCapabilityCreateRequest := _InstanceTypeCapabilityCreateRequest{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -426,6 +404,37 @@ func (o *InstanceTypeCapabilityCreateRequest) UnmarshalJSON(data []byte) (err er
 	*o = InstanceTypeCapabilityCreateRequest(varInstanceTypeCapabilityCreateRequest)
 
 	return err
+}
+
+func (o *InstanceTypeCapabilityCreateRequest) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"type",
+		"name",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into InstanceTypeCapabilityCreateRequest")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varInstanceTypeCapabilityCreateRequest := _InstanceTypeCapabilityCreateRequest{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varInstanceTypeCapabilityCreateRequest)
+	if err != nil {
+		return err
+	}
+
+	*o = InstanceTypeCapabilityCreateRequest(varInstanceTypeCapabilityCreateRequest)
+	return nil
 }
 
 type NullableInstanceTypeCapabilityCreateRequest struct {

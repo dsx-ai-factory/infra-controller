@@ -38,13 +38,18 @@ mod mlx_lockdown;
 mod nic_firmware_preflight;
 mod platform;
 mod register;
+mod runtime;
 mod service;
 mod stream;
 mod tpm;
 
-use cfg::Options;
-pub use service::run_cli;
+pub use cfg::Options;
+pub use deprovision::NicOptionRom;
+pub use discovery::DiscoveryKind;
+pub use platform::ScoutPlatform;
+pub use runtime::ScoutRuntime;
 use service::truncate;
+pub use service::{CloudInitOutcome, ScoutTimings, run_cli};
 #[cfg(test)]
 use service::{
     collect_and_publish_mlx_observations, collect_mlx_observations, run_as_service, run_standalone,

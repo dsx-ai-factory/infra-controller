@@ -13,7 +13,6 @@ import (
 	cloudutils "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 	swe "github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/error"
 	"github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/grpc/client"
-	"github.com/rs/zerolog/log"
 )
 
 // jsonInvoker is the connected backend client the proxy activity calls. Both
@@ -26,13 +25,15 @@ type jsonInvoker interface {
 type ManageCoreProxy struct {
 	coreGrpcAtomicClient *client.CoreGrpcAtomicClient
 	// secretKey decrypts the redacted secret fields carried in
-	// grpcproxy.Request.EncryptedSecrets. It is the shared site key (the
-	// site/cluster ID), matching the key the cloud used to encrypt them.
+	// grpcproxy.Request.EncryptedSecrets and encrypts those returned under
+	// grpcproxy.EncryptedSecretsKey. It is the shared site key (the
+	// site/cluster ID), matching the key the cloud uses.
 	secretKey string
 }
 
 // NewManageCoreProxy returns a new ManageCoreProxy bound to the Core gRPC client
-// and the site secret key used to decrypt redacted request fields.
+// and the site secret key used to decrypt redacted request fields and encrypt
+// redacted response fields.
 func NewManageCoreProxy(coreGrpcClient *client.CoreGrpcAtomicClient, secretKey string) ManageCoreProxy {
 	return ManageCoreProxy{
 		coreGrpcAtomicClient: coreGrpcClient,
@@ -56,13 +57,15 @@ func (m *ManageCoreProxy) InvokeCoreGRPCOnSite(ctx context.Context, req grpcprox
 type ManageFlowProxy struct {
 	flowGrpcAtomicClient *client.FlowGrpcAtomicClient
 	// secretKey decrypts the redacted secret fields carried in
-	// grpcproxy.Request.EncryptedSecrets. It is the shared site key (the
-	// site/cluster ID), matching the key the cloud used to encrypt them.
+	// grpcproxy.Request.EncryptedSecrets and encrypts those returned under
+	// grpcproxy.EncryptedSecretsKey. It is the shared site key (the
+	// site/cluster ID), matching the key the cloud uses.
 	secretKey string
 }
 
 // NewManageFlowProxy returns a new ManageFlowProxy bound to the Flow gRPC
-// client and the site secret key used to decrypt redacted request fields.
+// client and the site secret key used to decrypt redacted request fields and
+// encrypt redacted response fields.
 func NewManageFlowProxy(flowGrpcClient *client.FlowGrpcAtomicClient, secretKey string) ManageFlowProxy {
 	return ManageFlowProxy{
 		flowGrpcAtomicClient: flowGrpcClient,
@@ -84,9 +87,10 @@ func (m *ManageFlowProxy) InvokeFlowGRPCOnSite(ctx context.Context, req grpcprox
 
 // invokeGRPCProxyOnSite performs one proxied call against an already-connected
 // backend. Any redacted secret fields are decrypted and merged back into the
-// request before it leaves the site agent. The request body is intentionally
-// never logged because it may contain secrets (e.g. BMC credential passwords);
-// only the method is.
+// request before it leaves the site agent, and the response fields the caller
+// named are redacted and encrypted before the response reaches Temporal. The
+// request and response bodies are intentionally never logged because they may
+// contain secrets (e.g. BMC credential passwords); only the method is.
 func invokeGRPCProxyOnSite(
 	ctx context.Context,
 	backend grpcproxy.Backend,
@@ -95,12 +99,16 @@ func invokeGRPCProxyOnSite(
 	secretKey string,
 	req grpcproxy.Request,
 ) (grpcproxy.Response, error) {
-	logger := log.With().Str("Activity", activityName).Str("Method", req.FullMethod).Logger()
+	logger := activityLogger(ctx, activityName).Str("Method", req.FullMethod).Logger()
 	logger.Info().Msg("Starting activity")
 
 	reqJSON := req.RequestJSON
 	if len(req.EncryptedSecrets) > 0 {
-		secretsJSON := cloudutils.DecryptData(req.EncryptedSecrets, secretKey)
+		secretsJSON, err := cloudutils.TryDecryptData(req.EncryptedSecrets, secretKey)
+		if err != nil {
+			logger.Warn().Err(err).Msg("Failed to decrypt request secrets")
+			return grpcproxy.Response{}, swe.WrapErr(err)
+		}
 		merged, err := grpcproxy.MergeSecrets(reqJSON, secretsJSON)
 		if err != nil {
 			logger.Warn().Err(err).Msg("Failed to merge request secrets")
@@ -120,6 +128,24 @@ func invokeGRPCProxyOnSite(
 		return grpcproxy.Response{}, swe.WrapErr(err)
 	}
 
+	resp := grpcproxy.Response{ResponseJSON: respJSON}
+	if len(req.ResponseSecretFields) > 0 {
+		redacted, secretsJSON, err := grpcproxy.RedactSecrets(respJSON, req.ResponseSecretFields)
+		if err != nil {
+			logger.Warn().Err(err).Msg("Failed to redact response secrets")
+			return grpcproxy.Response{}, swe.WrapErr(err)
+		}
+		resp.ResponseJSON = redacted
+		if len(secretsJSON) > 0 {
+			attached, err := grpcproxy.AttachEncryptedSecrets(redacted, cloudutils.EncryptData(secretsJSON, secretKey))
+			if err != nil {
+				logger.Warn().Err(err).Msg("Failed to attach response secrets")
+				return grpcproxy.Response{}, swe.WrapErr(err)
+			}
+			resp.ResponseJSON = attached
+		}
+	}
+
 	logger.Info().Msg("Completed activity")
-	return grpcproxy.Response{ResponseJSON: respJSON}, nil
+	return resp, nil
 }

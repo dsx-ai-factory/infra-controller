@@ -19,13 +19,15 @@ func (api *API) RegisterPublisher() error {
 	ManagerAccess.Data.EB.Log.Info().Msg("ExpectedMachine: Successfully registered DiscoverExpectedMachineInventory workflow")
 
 	// Register DiscoverExpectedMachineInventory activity
-	inventoryManager := swa.NewManageExpectedMachineInventory(
-		uuid.MustParse(ManagerAccess.Conf.EB.Temporal.ClusterID),
-		ManagerAccess.Data.EB.Managers.CoreGrpc.Client,
-		ManagerAccess.Data.EB.Managers.Workflow.Temporal.Publisher,
-		ManagerAccess.Conf.EB.Temporal.TemporalPublishQueue,
-		InventoryCarbidePageSize,
-	)
+	inventoryManager := swa.NewManageExpectedMachineInventory(swa.ManageInventoryConfig{
+		SiteID:                uuid.MustParse(ManagerAccess.Conf.EB.Temporal.ClusterID),
+		CoreGrpcAtomicClient:  ManagerAccess.Data.EB.Managers.CoreGrpc.Client,
+		TemporalPublishClient: ManagerAccess.Data.EB.Managers.Workflow.Temporal.Publisher,
+		TemporalPublishQueue:  ManagerAccess.Conf.EB.Temporal.TemporalPublishQueue,
+		SitePageSize:          InventoryCarbidePageSize,
+		// Expected Machine pages hold up to 100 items
+		CloudPageSize: InventoryCarbidePageSize,
+	})
 
 	ManagerAccess.Data.EB.Managers.Workflow.Temporal.Worker.RegisterActivity(inventoryManager.DiscoverExpectedMachineInventory)
 	ManagerAccess.Data.EB.Log.Info().Msg("ExpectedMachine: Successfully registered DiscoverExpectedMachineInventory activity")

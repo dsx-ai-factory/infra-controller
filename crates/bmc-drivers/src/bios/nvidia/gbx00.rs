@@ -25,6 +25,7 @@ const UEFI_PASSWORD_NAME: &str = "AdminPassword";
 
 const ATTRIBUTES: &[BiosAttribute] = &[
     BiosAttribute::string("TPM", "Enabled").required(),
+    BiosAttribute::integer("EGMHypervisorReservedMemory", 0).required(),
     INFINITE_BOOT,
 ];
 
@@ -117,6 +118,10 @@ where
             .attributes
             .get(INFINITE_BOOT.name)
             .map(|value| INFINITE_BOOT.value.matches(value)))
+    }
+
+    async fn enable_infinite_boot(&self, cx: &OpCx<'_, B>) -> Result<DriverOutcome, PlatformError> {
+        cx.stage_bios_attributes(&INFINITE_BOOT.to_map()).await
     }
 }
 

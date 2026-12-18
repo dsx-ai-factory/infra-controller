@@ -236,6 +236,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::bios::ami::ingrasys_vera_rubin::IngrasysVeraRubinBios;
     use crate::bios::ami::megarac::MegaRacBios;
     use crate::bios::dell::idrac::IdracBios;
     use crate::bios::giga_computing::ami::GigaComputingAmiBios;
@@ -245,6 +246,7 @@ mod tests {
     use crate::bios::nvidia::bluefield4::BlueField4Bios;
     use crate::bios::nvidia::gbx00::Gbx00Bios;
     use crate::bios::nvidia::gh200::Gh200Bios;
+    use crate::bios::nvidia::lpx::LpxBios;
     use crate::bios::nvidia::switch::SwitchBios;
     use crate::bios::nvidia::vera_rubin::VeraRubinBios;
     use crate::bios::nvidia::viking::VikingBios;
@@ -252,7 +254,7 @@ mod tests {
     use crate::bios::supermicro::smc::SmcBios;
     use crate::bios::{lenovo, supermicro};
     use crate::dell::idrac_with_job_service;
-    use crate::test_support::{Fixture, assert_bios_writes_covered};
+    use crate::test_support::{Fixture, assert_bios_writes_covered, body, path};
 
     fn host(current: Value) -> Fixture {
         Fixture::new("Vendor", "", "1", "1").bios("1", current, json!({}))
@@ -366,9 +368,21 @@ mod tests {
             ),
             ("NVIDIA GBx00", &Gbx00Bios, host(option_roms.clone())),
             (
+                "NVIDIA LP30",
+                &LpxBios,
+                host(
+                    json!({"OpRomRpDisMask_low": 4294902015u32, "OpRomRpDisMask_high": 4294967295u32}),
+                ),
+            ),
+            (
                 "NVIDIA Vera Rubin",
                 &VeraRubinBios,
                 host(json!({"OpRomDisabledDevices": "0x15B31023 0x15B3A2DF", "Unrelated": "x"})),
+            ),
+            (
+                "Ingrasys Vera Rubin",
+                &IngrasysVeraRubinBios,
+                host(json!({"TPMSecurityDeviceSupport": "Disabled", "Unrelated": "x"})),
             ),
             (
                 "NVIDIA Viking",
@@ -426,6 +440,7 @@ mod tests {
                 ("TPM clear", driver.clear_tpm(&cx).await),
                 ("reset", driver.reset(&cx).await),
                 ("NVRAM clear", driver.clear_nvram(&cx).await),
+                ("infinite boot", driver.enable_infinite_boot(&cx).await),
             ] {
                 match result {
                     Ok(_) | Err(PlatformError::Unsupported) => {}
@@ -433,6 +448,105 @@ mod tests {
                 }
             }
             assert_bios_writes_covered(&bmc, &driver.reserved_bios_attributes(), scenario);
+        }
+    }
+
+    /// Each platform with an infinite-boot setting stages that attribute
+    /// alone; the others have none to stage.
+    #[tokio::test]
+    async fn infinite_boot_stages_the_platform_attribute_alone() {
+        /// A driver, its BMC, and the attributes it stages, or `None` for
+        /// `Unsupported`.
+        type Row = (
+            &'static str,
+            &'static dyn Bios<TestBmc>,
+            Fixture,
+            Option<Value>,
+        );
+        let cases: Vec<Row> = vec![
+            (
+                "AMI MegaRAC",
+                &MegaRacBios,
+                host(json!({})),
+                Some(json!({"EndlessBoot": "Enabled"})),
+            ),
+            (
+                "Dell iDRAC",
+                &IdracBios,
+                idrac_with_job_service("Disabled").bios(
+                    "System.Embedded.1",
+                    json!({"BootSeqRetry": "Disabled"}),
+                    json!({}),
+                ),
+                Some(json!({"BootSeqRetry": "Enabled"})),
+            ),
+            (
+                "Giga Computing AMI",
+                &GigaComputingAmiBios,
+                host(json!({})),
+                Some(json!({"GBT0183": "Enabled"})),
+            ),
+            (
+                "Lenovo GB300",
+                &lenovo::gb300::Gb300Bios,
+                host(json!({})),
+                Some(json!({"LEM0003": 50})),
+            ),
+            (
+                "Lenovo XCC",
+                &lenovo::xcc::XccBios,
+                host(json!({})),
+                Some(json!({"BootModes_InfiniteBootRetry": "Enabled"})),
+            ),
+            (
+                "NVIDIA GBx00",
+                &Gbx00Bios,
+                host(json!({})),
+                Some(json!({"EmbeddedUefiShell": "Disabled"})),
+            ),
+            (
+                "NVIDIA Vera Rubin",
+                &VeraRubinBios,
+                host(json!({})),
+                Some(json!({"EmbeddedUefiShell": "Disabled"})),
+            ),
+            (
+                "Ingrasys Vera Rubin",
+                &IngrasysVeraRubinBios,
+                host(json!({})),
+                Some(json!({"EmbeddedUefiShell": "Disabled"})),
+            ),
+            (
+                "NVIDIA Viking",
+                &VikingBios,
+                host(json!({})),
+                Some(json!({"NvidiaInfiniteboot": "Enable"})),
+            ),
+            ("HPE iLO", &IloBios, host(json!({})), None),
+            ("standard Redfish", &StandardBios, host(json!({})), None),
+        ];
+        for (scenario, driver, fixture, expected) in cases {
+            let bmc = fixture.build().await;
+            let cx = bmc.cx().await;
+
+            let result = driver.enable_infinite_boot(&cx).await;
+
+            let staged: Vec<Value> = bmc
+                .writes()
+                .iter()
+                .filter(|write| path(write).ends_with("/Bios/Settings"))
+                .map(|write| body(write)["Attributes"].clone())
+                .collect();
+            match expected {
+                Some(attributes) => {
+                    result.unwrap_or_else(|error| panic!("{scenario}: {error}"));
+                    assert_eq!(staged, [attributes], "{scenario}");
+                }
+                None => {
+                    assert_eq!(result, Err(PlatformError::Unsupported), "{scenario}");
+                    assert!(staged.is_empty(), "{scenario}: {staged:?}");
+                }
+            }
         }
     }
 

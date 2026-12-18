@@ -56,6 +56,10 @@ type Client interface {
 	// result rather than reported as an empty string.
 	FindSwitchRackIDs(ctx context.Context, switchIds []string) (map[string]string, error)
 
+	// FindSwitchNVLinkDomainUUIDs returns the NMX-C domain UUID Core observed on
+	// each given switch. A switch without an observation is omitted.
+	FindSwitchNVLinkDomainUUIDs(ctx context.Context, switchIds []string) (map[string]string, error)
+
 	// FindPowerShelfRackIDs returns the mapping from power-shelf ID to rack ID
 	// for the given shelves. A shelf without a rack assignment is omitted from
 	// the result rather than reported as an empty string.
@@ -76,11 +80,14 @@ type Client interface {
 	// a missing status omits the switch.
 	FindSwitchNvosPorts(ctx context.Context, switchIds []string) (map[string][]SwitchNvosPort, error)
 
-	// GetObservedNVLinkDomainMemberships returns valid rack/domain observations
-	// from a complete snapshot of Core's active switch inventory. Switches without
-	// a valid observation are omitted, so callers may clear omitted rack
-	// memberships after a successful read.
-	GetObservedNVLinkDomainMemberships(ctx context.Context) ([]NVLinkDomainMembership, error)
+	// GetNVLinkDomains returns every Core NVLink Domain declaration, including
+	// those whose deletion is in progress.
+	GetNVLinkDomains(ctx context.Context) ([]NVLinkDomain, error)
+	// GetNVLinkDomain returns one Core Domain, preserving Core's NotFound.
+	GetNVLinkDomain(ctx context.Context, id string) (*NVLinkDomain, error)
+	// DeleteNVLinkDomain asks Core to delete a Domain. Core keeps the Domain,
+	// with its deletion time set, until its controller completes removal.
+	DeleteNVLinkDomain(ctx context.Context, id string) error
 
 	// FindPowerShelfControllerStates is the power-shelf equivalent of
 	// FindSwitchControllerStates.
@@ -91,8 +98,6 @@ type Client interface {
 
 	// FindRackHealthReports returns Core aggregate health keyed by rack ID.
 	FindRackHealthReports(ctx context.Context, rackIds []string) (map[string]*types.HealthReport, error)
-	// FindRackGroupIDs returns persisted group identities from actual Core racks.
-	FindRackGroupIDs(ctx context.Context, rackIDs []string) (map[string]string, error)
 
 	// GetSwitches returns a complete snapshot of active Core switches with the
 	// runtime ID and BMC MAC needed for actual-inventory reconciliation.
@@ -288,11 +293,12 @@ type Client interface {
 	SetLeakingMachineIds(ids []string)
 	SetLeakingSwitchIds([]string)
 	SetSwitchRackID(switchID, rackID string)
+	SetSwitchNVLinkDomainUUID(switchID, domainUUID string)
 	SetPowerShelfRackID(shelfID, rackID string)
 	SetSwitchControllerState(switchID, state string)
 	SetSwitchHealth(switchID string, health *types.HealthReport)
 	SetSwitchNvosPorts(switchID string, ports []SwitchNvosPort)
-	SetObservedNVLinkDomainMemberships(memberships []NVLinkDomainMembership)
+	SetNVLinkDomains(domains []NVLinkDomain)
 	SetPowerShelfControllerState(shelfID, state string)
 	SetPowerShelfHealth(shelfID string, health *types.HealthReport)
 	SetObservedSwitches(devices []ObservedControllerDevice)

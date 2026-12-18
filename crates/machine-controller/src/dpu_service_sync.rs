@@ -24,13 +24,15 @@
 //! which hosts they are willing to consider, not in what "safe to release" means
 //! -- so the decision lives here once and the gates stay with the callers.
 
+use carbide_dpf::DpfError;
 use carbide_dpf::sdk::{dpu_cr_name, dpu_node_cr_name};
 use carbide_uuid::instance::InstanceId;
-use carbide_uuid::machine::DpuMachineId;
+use carbide_uuid::machine::{DpuMachineId, HostMachineId};
+use eyre::{WrapErr, eyre};
 use model::machine::{DpuMachine, HostMachine};
-use model::machine_pending_action::MachinePendingActionActor;
-use model::machine_pending_action::MachinePendingActionKind::DpuServiceSync;
+use model::machine_pending_action::{MachinePendingActionActor, MachinePendingActionKind};
 use sqlx::PgPool;
+use uuid::Uuid;
 
 use crate::dpf::DpfOperations;
 
@@ -60,6 +62,8 @@ pub enum TenantPolicy {
 /// state handler logs off the same values.
 #[derive(Debug)]
 pub enum ReleaseOutcome {
+    /// No outstanding action remains to release.
+    NotPending,
     /// The hold was lifted and the pending action completed.
     Released,
     /// A DPU still differs from its DPUDeployment, so its OS is about to be
@@ -79,11 +83,11 @@ pub enum ReleaseOutcome {
 ///
 /// The caller is responsible for every gate that decides *whether* to call
 /// this at all: the site's `dpu_service_sync_enabled` switch, `used_for_ingestion`,
-/// reading the outstanding pending action, and any requirement on the host's
-/// [`ManagedHostState`]. This function does not check them, because the two
-/// callers disagree on that last one: the state handler only calls this from
+/// checking for pending work before loading a snapshot, and any requirement on
+/// the host's [`ManagedHostState`]. The state handler only calls this from
 /// the `Ready` arm, while the admin API calls it regardless of state, which is
 /// what lets an operator rescue a host that can never reach `Ready` on its own.
+/// Both must retain a hold while idle NIC maintenance has reserved its host.
 ///
 /// [`ManagedHostState`]: model::machine::ManagedHostState
 pub async fn release_hold_if_dpus_are_current(
@@ -94,32 +98,46 @@ pub async fn release_hold_if_dpus_are_current(
     tenant_policy: TenantPolicy,
     actor: MachinePendingActionActor,
 ) -> ReleaseOutcome {
-    let Some(node_id) = host.dpf_id() else {
-        return ReleaseOutcome::Failed {
-            reason: "host has no BMC MAC, so its DPF node cannot be identified".to_string(),
-        };
-    };
+    let result = try_release_hold(dpf_sdk, db_pool, host, dpus, tenant_policy, actor).await;
+    result.unwrap_or_else(|error| ReleaseOutcome::Failed {
+        reason: format!("{error:#}"),
+    })
+}
+
+/// Keep the hold observed before the currency checks and recheck host ownership
+/// after those Kubernetes reads. A rearmed hold requires a fresh decision.
+async fn try_release_hold(
+    dpf_sdk: &dyn DpfOperations,
+    db_pool: &PgPool,
+    host: &HostMachine,
+    dpus: &[DpuMachine],
+    tenant_policy: TenantPolicy,
+    actor: MachinePendingActionActor,
+) -> eyre::Result<ReleaseOutcome> {
+    let node_id = host
+        .dpf_id()
+        .ok_or_else(|| eyre!("host has no BMC MAC, so its DPF node cannot be identified"))?;
     let node_name = dpu_node_cr_name(&node_id);
+    eyre::ensure!(
+        !dpus.is_empty(),
+        "host has no DPU snapshots, so its DPUs cannot be checked for currency"
+    );
 
-    // "Every DPU is current" is only a reason to release when there was at least
-    // one DPU to check. An empty list means the host's DPUs could not be
-    // resolved, not that they are all up to date, and releasing on it would
-    // grant DPF permission having verified nothing.
-    if dpus.is_empty() {
-        return ReleaseOutcome::Failed {
-            reason: "host has no DPU snapshots, so its DPUs cannot be checked for currency"
-                .to_string(),
-        };
-    }
-
+    let Some(attempt) = claim_pending_sync(db_pool, &host.id).await? else {
+        return Ok(ReleaseOutcome::NotPending);
+    };
+    let held = dpf_sdk
+        .observe_maintenance_hold(&node_name)
+        .await
+        .wrap_err("could not observe the DPF maintenance hold")?;
     // The hold is per node, so every DPU on the host must be current before it is
     // safe to lift.
     for dpu in dpus {
         let Some(device_id) = dpu.dpf_id() else {
-            return ReleaseOutcome::DeferredUnknown {
+            return Ok(ReleaseOutcome::DeferredUnknown {
                 dpu: dpu.id,
                 reason: "DPU has no BMC MAC, so its DPU CR cannot be identified".to_string(),
-            };
+            });
         };
 
         // `is_dpu_outdated` folds a comparison it could not make into `true`, so
@@ -131,74 +149,108 @@ pub async fn release_hold_if_dpus_are_current(
             .await
         {
             Ok(false) => {}
-            Ok(true) => return ReleaseOutcome::DeferredDpuOutdated { dpu: dpu.id },
+            Ok(true) => return Ok(ReleaseOutcome::DeferredDpuOutdated { dpu: dpu.id }),
             Err(error) => {
-                return ReleaseOutcome::DeferredUnknown {
+                return Ok(ReleaseOutcome::DeferredUnknown {
                     dpu: dpu.id,
                     reason: error.to_string(),
-                };
+                });
             }
         }
     }
 
-    // The caller's tenant check ran against a snapshot, and the DPU checks since
-    // have cost a Kubernetes round trip each. Allocation commits under a row lock
-    // no caller here holds, so an instance can appear in that window.
-    //
-    // Other work in the `Ready` arm does not need this: it only proposes a state
-    // and loses harmlessly to the optimistic-concurrency version check. Releasing
-    // a hold is an external action that cannot be taken back, so it re-reads
-    // instead. That narrows the window to this query plus the patch rather than
-    // closing it; the pending action survives, so a host that slips through is
-    // caught once its instance is gone.
-    let assigned = match db::instance::find_id_by_machine_id(db_pool, &host.id).await {
-        Ok(assigned) => assigned,
-        Err(error) => {
-            return ReleaseOutcome::Failed {
-                reason: format!("could not confirm whether the host is assigned: {error}"),
-            };
-        }
+    let Some(ownership) =
+        db::machine_pending_action::dpu_service_sync_release(db_pool, &host.id, attempt).await?
+    else {
+        return changed_claim_outcome(db_pool, &host.id).await;
     };
-    if let Some(instance) = assigned {
-        let consented = match tenant_policy {
-            TenantPolicy::RefuseIfAssigned => false,
-            TenantPolicy::AllowNamedInstance(named) => named == instance,
-        };
-        if !consented {
-            return ReleaseOutcome::DeferredHostAssigned { instance };
-        }
-    }
-
-    if let Err(error) = dpf_sdk.release_maintenance_hold(&node_name).await {
-        return ReleaseOutcome::Failed {
-            reason: format!("failed to release the DPF maintenance hold: {error}"),
-        };
-    }
-
-    // Only now, after a release that actually succeeded. A DPU already sitting in
-    // NodeEffect does not re-enter it, so the watcher will not re-fire; an action
-    // completed on any other path is a signal lost until a watcher relist.
-    //
-    // Failing to record the completion is the safe direction: the action stays
-    // outstanding and a later pass releases an already-released hold, which is a
-    // no-op.
-    let mut conn = match db_pool.acquire().await {
-        Ok(conn) => conn,
-        Err(error) => {
-            return ReleaseOutcome::Failed {
-                reason: format!(
-                    "released the hold but could not acquire a database connection to record it: {error}"
-                ),
-            };
-        }
-    };
-    if let Err(error) =
-        db::machine_pending_action::complete(&mut conn, &host.id, DpuServiceSync, actor).await
+    eyre::ensure!(
+        !ownership.idle_nic_update_started,
+        "host reserved for an idle NIC firmware update, retry when the host becomes ready"
+    );
+    if let Some(instance) = ownership.instance
+        && !matches!(tenant_policy, TenantPolicy::AllowNamedInstance(named) if named == instance)
     {
-        return ReleaseOutcome::Failed {
-            reason: format!("released the hold but could not record it as completed: {error}"),
-        };
+        return Ok(ReleaseOutcome::DeferredHostAssigned { instance });
     }
+    if let Some(held) = held {
+        dpf_sdk
+            .release_observed_maintenance_hold(&node_name, &held)
+            .await
+            .wrap_err("failed to release the observed DPF maintenance hold")?;
+    }
+    if db::machine_pending_action::complete_dpu_service_sync(
+        &mut *db_pool.acquire().await?,
+        &host.id,
+        attempt,
+        actor,
+    )
+    .await
+    .wrap_err("could not record the DPF hold release as completed")?
+    {
+        Ok(ReleaseOutcome::Released)
+    } else {
+        changed_claim_outcome(db_pool, &host.id).await
+    }
+}
 
-    ReleaseOutcome::Released
+/// A concurrent release can finish before this caller receives its PATCH
+/// response. Only an outstanding replacement needs another attempt.
+async fn changed_claim_outcome(
+    db_pool: &PgPool,
+    host: &HostMachineId,
+) -> eyre::Result<ReleaseOutcome> {
+    let outstanding = db::machine_pending_action::is_outstanding(
+        db_pool,
+        host,
+        MachinePendingActionKind::DpuServiceSync,
+    )
+    .await?;
+    eyre::ensure!(
+        !outstanding,
+        "retry DPU service sync because the pending request changed"
+    );
+    Ok(ReleaseOutcome::NotPending)
+}
+
+/// Release the provisioning hold and retire any matching service notification.
+/// Without a pending action, provisioning still releases its own observed hold.
+///
+/// # Arguments
+/// * `dpf_sdk` - DPF client that reads and conditionally releases the maintenance object.
+/// * `db_pool` - Pool for short claim and completion statements.
+/// * `host` - Host under the provisioning controller's queue claim.
+/// * `node_name` - DPF node whose hold permits provisioning to continue.
+pub(crate) async fn release_provisioning_hold(
+    dpf_sdk: &dyn DpfOperations,
+    db_pool: &PgPool,
+    host: &HostMachineId,
+    node_name: &str,
+) -> Result<(), DpfError> {
+    // The controller queue claim authorizes provisioning to release its own
+    // hold, including during recovery from an idle NIC update. A notification
+    // claim only identifies which work this release can retire.
+    let attempt = match claim_pending_sync(db_pool, host).await {
+        Ok(attempt) => attempt,
+        Err(error) => {
+            tracing::warn!(machine_id = %host, error = %format_args!("{error:#}"), "Could not claim the pending DPU service sync before releasing the provisioning hold");
+            None
+        }
+    };
+    dpf_sdk.release_maintenance_hold(node_name).await?;
+    if let Some(attempt) = attempt
+        && let Err(error) =
+            db::machine_pending_action::try_complete_provisioning_sync(db_pool, host, attempt).await
+    {
+        tracing::warn!(machine_id = %host, error = %format_args!("{error:#}"), "Could not retire the pending DPU service sync after releasing the provisioning hold");
+    }
+    Ok(())
+}
+
+/// Commit the claim before observing Kubernetes. The pool connection is
+/// returned before either release path begins external work.
+async fn claim_pending_sync(db_pool: &PgPool, host: &HostMachineId) -> eyre::Result<Option<Uuid>> {
+    db::machine_pending_action::claim_dpu_service_sync(&mut *db_pool.acquire().await?, host)
+        .await
+        .wrap_err("could not claim the pending DPU service sync")
 }

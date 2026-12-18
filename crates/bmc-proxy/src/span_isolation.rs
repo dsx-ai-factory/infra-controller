@@ -85,11 +85,12 @@ mod tests {
         let _guard = tracing::subscriber::set_default(registry.clone());
         let caller = tracing::info_span!("caller");
         // Nothing listens on port 1; the transport failure is irrelevant here.
-        let _ = client
+        client
             .get("http://127.0.0.1:1/")
             .send()
             .instrument(caller.clone())
-            .await;
+            .await
+            .ok();
 
         let transport_span = captured
             .0

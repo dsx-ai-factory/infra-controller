@@ -6,6 +6,12 @@ tags: ["unreleased", "deployment", "dpu", "health", "networking", "nvlink", "pro
 
 These notes cover changes available in builds that contain the linked pull requests. For shipped changes, refer to the numbered release notes.
 
+### Device login overrides for tray power control
+
+[PR #10289](https://github.com/dsx-ai-factory/infra-controller/pull/10289)
+
+Provider admins can supply per-request device logins for direct power commands on supported trays through the single-tray and batch-tray REST APIs. Set `overrideReadinessCheck: true` with `deviceCredentialOverrides`. Single-tray firmware updates also reuse these logins for subsequent power actions on the same tray. See [tray power credential requirements](https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/architecture/flow.md#device-login-overrides-for-tray-power-control).
+
 ### NVLink partitioning configuration defaults
 
 [PR #7336](https://github.com/dsx-ai-factory/infra-controller/pull/7336)
@@ -46,6 +52,24 @@ The Site capability `nvLinkPartition` is now owned by Site configuration invento
 Enabling NVLink partitioning on a rack with running instances removes the NMX-C default partition on the first monitor pass, so those instances lose NVLink connectivity until tenants configure NVLink partitions through NICo.
 </Note>
 
+### NVLink Domains served from NICo Core
+
+Builds containing [PR #10393](https://github.com/dsx-ai-factory/infra-controller/pull/10393) serve the REST NVLink Domain API from NICo Core NVLink Domain declarations. Flow no longer creates one Domain per Expected Rack Group.
+
+- A Domain `id` is the Core Domain ID that the [`nvlink-domain` Admin CLI](https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/nvlink-domain/nvlink-domain.md) returns. A default Domain that Core manages for a rack group uses the rack group ID, so stored rack group IDs keep naming that Domain. A Domain declared through the Admin CLI gets a generated UUID as its ID. `rackGroupId` names the group that holds the declaration, and several Domains can share one group.
+- A Domain lists its declared `members`. Each member has the `componentId` of the tray that Core discovered at that position, or `null` until it is discovered. `members` replaces `components` and the `includeComponents` parameter.
+- `nmxcClusterId` is the NMX-C domain UUID that Core observed on the Domain's member switches. `topology` is the topology named by the rack profiles of the racks holding the discovered members. Each is `null` when unknown or when its sources disagree.
+- Rack `nvLinkDomainIds` lists the Domains with a discovered member in the Rack. Tray `nvLinkDomainId` is the Domain whose discovered members include the Tray, or `null`.
+- [Delete an NVLink Domain](api:DELETE/v2/org/:org/nico/domain/nvlink/:id) asks Core to delete it and returns HTTP `202`.
+- Power, firmware, and factory-reset operations on a Domain act on its discovered members. They are rejected while the Domain is being deleted or while a member has not been discovered or ingested.
+- Upgrading Flow removes the Domains it derived from rack groups. Instead, Core creates a default Domain for each rack group once every Compute and Switch member has a `position`. `managed_domain` defaults to `true`; set it to `false` to keep managing Domains yourself. For groups declared without positions, `scripts/backfill-rack-group-positions.py` derives them from the discovered trays' slot numbers.
+
+### Service VPC interfaces for DPU Extension Services
+
+Builds containing [PR #10084](https://github.com/dsx-ai-factory/infra-controller/pull/10084) let tenants set one IPv4 or IPv6 `serviceVpcInterfaces` requirement when creating or updating a demand-driven DPF Helm extension service. The field is also returned in service details and summaries. Use Site Agent and Core versions that support service VPCs at the target Site.
+
+To change the requirement, PATCH the `Ready` service with a complete valid Helm configuration in `data`. The configuration can match the current definition. Send `serviceVpcInterfaces: []` to remove the network or omit the field to keep the stored requirements. If a service with a requirement was registered before the REST API supported the field, omission returns HTTP `400` until Site inventory records the list. Until then, REST responses show the list as `[]`, and sending that value can remove the network, so wait for the inventory update or send the list that Core reports. An active or terminating instance attachment blocks the change with HTTP `412`. If PATCH returns HTTP `409` because another update is in progress, retry after it completes.
+
 ### KMIP installer integration
 
 On `main`, set `NICO_KMIP_CLIENT_DIR` to have `setup.sh` create the `nico-system/nico-kmip-client` Secret from `ca.pem`, `client.pem`, and `client.key` before deploying Core. Preflight verifies that the configured TLS files refer to a Secret that exists or to files mounted by the chart, such as the site CA. This check requires Python 3.11 or later, or the `tomli` package. [#8364](https://github.com/dsx-ai-factory/infra-controller/pull/8364)
@@ -54,9 +78,11 @@ On `main`, set `NICO_KMIP_CLIENT_DIR` to have `setup.sh` create the `nico-system
 
 [PR #8897](https://github.com/dsx-ai-factory/infra-controller/pull/8897), [PR #9326](https://github.com/dsx-ai-factory/infra-controller/pull/9326)
 
-Running `helm-prereqs/setup.sh --skip-vault`, or setting `NICO_SKIP_VAULT=true`, installs a site without HashiCorp Vault. Vault stays the default, and a site that installs it sees no change. The flag skips the Vault install and unseal phases, renders the `nico-prereqs` chart without its Vault resources, and deploys NICo Core, RMS, Flow, and the site-agent with certificates from the `site-issuer` ClusterIssuer, a cert-manager CA issuer backed by the same `site-root` CA that Vault PKI signs with.
+Running `helm-prereqs/setup.sh --skip-vault`, or setting `NICO_SKIP_VAULT=true`, installs a site without HashiCorp Vault. Vault stays the default. The flag skips the Vault install and unseal phases, renders the `nico-prereqs` chart without its Vault resources, and deploys NICo Core, RMS, Flow, and the site-agent with certificates from the `site-issuer` ClusterIssuer, a cert-manager CA issuer backed by the same `site-root` CA that Vault PKI signs with.
 
 For Core, setup pins `global.certificate.issuerRef` to name `site-issuer`, kind `ClusterIssuer`, and group `cert-manager.io`, so a values file that selected a namespaced Issuer cannot reference a non-existent `Issuer/site-issuer`, and sets `global.certificate.useCertManager=true`, `global.certificate.useCertManagerUfm=true`, and `nico-api.vault.enabled=false`, so `nico-api` requests machine and UFM certificates through cert-manager and starts without Vault connection settings. Flow, the site-agent, and RMS (under `certificates.issuerRef`) get the same pinned name, kind, and group.
+
+The reference installation now issues the RMS certificate from `site-issuer` ([PR #10165](https://github.com/dsx-ai-factory/infra-controller/pull/10165)). For an existing Vault site affected by repeated RMS certificate reissuance, follow the [RMS certificate upgrade procedure](https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/upgrade.md#upgrades-that-fix-the-rms-certificate-reissue-loop).
 
 The site config must keep credentials in Postgres: `[secrets]` with no `vault` backend, writer, or import source, and no Transit KEK provider; the `integrated` KEK provider requires separate production qualification, and no KMIP server product is qualified yet ([#8658](https://github.com/dsx-ai-factory/infra-controller/issues/8658)). Preflight checks the Core values against that contract, with the full list of rules in [Installing without Vault](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#installing-without-vault), and names the field in each error; it warns when a Vault StatefulSet is still running, and it reports an error while legacy PSM/NSM hook resources exist, because their cleanup needs Vault. These errors stop `setup.sh` even with `--ignore-preflight-errors`. The check needs Python 3.11 or later, or the `tomli` package.
 
@@ -215,3 +241,45 @@ Until FMDS accepts the current instance configuration, the instance reports `con
 A failed push does not hold back network configuration acknowledgements or instance release. Agents that use the embedded metadata service behave as before. The change needs no configuration and applies to a DPU after its agent runs such a build.
 
 Refer to [`Fmds`](../../docs/architecture/health/health_probe_ids.md#fmds) for each case, including why a `Ready` instance does not prove that FMDS holds its metadata.
+
+### Site Agent scaling
+
+[PR #10310](https://github.com/dsx-ai-factory/infra-controller/pull/10310)
+
+The Site Agent gets higher default resource limits, bounds on its Temporal worker, one page size setting for more inventory types, and adaptive page splitting for Expected inventory.
+
+#### Before upgrading
+
+Check the namespace quota against the configured limits for each Site Agent pod. The Helm chart defaults to `1000m` CPU and `1Gi` memory per pod.
+
+Upgrading an existing Helm release to this chart revision restarts its Site Agent pods because the pod template adds a `checksum/config` annotation. This includes releases with custom `resources.limits`. The derived `GOMEMLIMIT` takes effect when the pods restart. The StatefulSet does not replace a pod that is not Ready. Delete that pod to apply the upgrade. Later Helm upgrades that change the rendered Site Agent ConfigMap also restart the pods. Refer to [Site Agent resources and sizing](https://github.com/dsx-ai-factory/infra-controller/blob/main/rest-api/deploy/INSTALLATION.md#site-agent-resources-and-sizing).
+
+If you set `INVENTORY_CLOUD_PAGE_SIZE` for Machine or Instance inventory, it also applies to 18 more inventory types after the upgrade.
+
+#### Resource limits and GOMEMLIMIT
+
+The `nico-rest-site-agent` Helm chart now defaults each Site Agent pod to limits of `1000m` CPU and `1Gi` memory, where it set `500m` and `512Mi`. Requests stay at `100m` CPU and `128Mi` memory. The chart also sets `GOMEMLIMIT` in the Site Agent ConfigMap to 85 percent of `resources.limits.memory`, `870MiB` at the default, when that limit is a whole number of `Mi` or `Gi`. To replace the derived value, set `envConfig.GOMEMLIMIT` to a quoted string, such as `"1500MiB"`, or `"off"` for no limit. A value that is neither a string nor `null` fails the chart render. Refer to [Site Agent resources and sizing](https://github.com/dsx-ai-factory/infra-controller/blob/main/rest-api/deploy/INSTALLATION.md#site-agent-resources-and-sizing) for the full rule.
+
+#### Temporal worker bounds
+
+The Site Agent now sets the poller counts and the activity limit of its Temporal worker. Before this change it used the Temporal SDK defaults. Each Site Agent pod now holds up to 10 activity task and 10 workflow task long polls to Temporal, where it held 2 and 2, and runs at most 128 activities at once, where the limit was 1000. The activity limit caps concurrency and does not bound memory.
+
+Three environment variables change these values. The Site Agent parses them at startup, applies any command-line overrides, and checks the ranges of the resulting values. With the `nico-rest-site-agent` Helm chart, set the variables under `envConfig`. Refer to [Optional environment variables](https://github.com/dsx-ai-factory/infra-controller/blob/main/rest-api/deploy/INSTALLATION.md#optional-environment-variables).
+
+| Environment variable | Default | Range |
+| --- | --- | --- |
+| `TEMPORAL_WORKER_MAX_CONCURRENT_ACTIVITY_POLLERS` | `10` | `1` to `20` |
+| `TEMPORAL_WORKER_MAX_CONCURRENT_WORKFLOW_TASK_POLLERS` | `10` | `2` to `20` |
+| `TEMPORAL_WORKER_MAX_CONCURRENT_ACTIVITY_EXECUTION_SIZE` | `128` | `1` to `1000` |
+
+#### Inventory page size applies to more inventory types
+
+The Site Agent setting `INVENTORY_CLOUD_PAGE_SIZE` sets the starting page size for every paged inventory except five. Expected Machine, Expected Switch, and Expected Power Shelf start at up to 100 items per page. Expected Rack and Expected Rack Group stay at 25 items per page until their publishers can split over-budget pages. Previously, only Machine and Instance inventory read the setting. The other affected inventories used a fixed page size of 25. The default remains `25`, and the range remains `1` to `100`.
+
+A Site that changed the value for Machines and Instances changes the page size of the other types too on upgrade. A lower value means more page workflows per cycle. A higher value also applies to Instance Type and SSH Key Group, whose Cloud activity timeouts were sized for 25 objects per page in [`inventory/options.go`](https://github.com/dsx-ai-factory/infra-controller/blob/main/rest-api/workflow/internal/inventory/options.go) and [`sshkeygroup/update.go`](https://github.com/dsx-ai-factory/infra-controller/blob/main/rest-api/workflow/pkg/workflow/sshkeygroup/update.go). Cloud retries a page that runs past its timeout once. If the retry also times out, Cloud does not finish applying that page in that cycle. Refer to [Optional environment variables](https://github.com/dsx-ai-factory/infra-controller/blob/main/rest-api/deploy/INSTALLATION.md#optional-environment-variables) for the full contract.
+
+#### Adaptive paging for Expected inventory
+
+The Site Agent reduces Expected Machine, Expected Switch, and Expected Power Shelf page sizes to fit the Temporal payload budget when it can split the page. A single item or a page carrying the site-wide ID list can still exceed the budget.
+
+If a Core read fails before any data page is published, the Site Agent makes a best-effort attempt to send `FAILED` to Cloud and returns the Core error. Data-page publishing uses the two-minute activity deadline. The failure notification has a separate 30-second timeout. Pages start at up to 100 items, with no configuration required.

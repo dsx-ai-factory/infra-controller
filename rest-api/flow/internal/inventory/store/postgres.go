@@ -5,6 +5,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	stderrors "errors"
 	"fmt"
 
@@ -28,6 +29,7 @@ import (
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/inventoryobjects/nvldomain"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/inventoryobjects/rack"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/types"
+	flowvalidation "github.com/NVIDIA/infra-controller/rest-api/flow/pkg/validation"
 )
 
 // PostgresStore implements the Store interface using PostgreSQL.
@@ -163,6 +165,72 @@ func (s *PostgresStore) GetRacksByIDs(
 	return s.racksFromDAOs(ctx, s.pg.DB, rackDaos)
 }
 
+// ResolveRackID reads an active Rack UUID without loading status or relations.
+// Explicit ExternalID selectors never fall back to UUID or name matching.
+func (s *PostgresStore) ResolveRackID(ctx context.Context, ref identifier.Identifier) (uuid.UUID, error) {
+	if ref.Name != "" || (ref.ID != uuid.Nil) == (ref.ExternalID != "") {
+		return uuid.Nil, errors.GRPCErrorInvalidArgument("exactly one rack ID or external ID is required; name is unsupported")
+	}
+	if ref.ExternalID != "" {
+		err := flowvalidation.ValidateExternalID(ref.ExternalID)
+		if err != nil {
+			return uuid.Nil, errors.GRPCErrorInvalidArgument(err.Error())
+		}
+	}
+	query := s.pg.DB.NewSelect().Model((*model.Rack)(nil)).Column("r.id")
+	if ref.ID != uuid.Nil {
+		query = query.Where("r.id = ?", ref.ID)
+	} else {
+		query = query.Where("r.external_id = ?", ref.ExternalID)
+	}
+	var id uuid.UUID
+	err := query.Scan(ctx, &id)
+	if stderrors.Is(err, sql.ErrNoRows) {
+		return uuid.Nil, errors.GRPCErrorNotFound("rack not found")
+	}
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("resolve Rack identity: %w", err)
+	}
+	return id, nil
+}
+
+// GetRackExternalIDs reads only active Rack UUIDs and nonempty external IDs.
+// Duplicate inputs are queried once; zero UUIDs are invalid. Empty input performs
+// no query, and missing or retired Racks are omitted from the returned map.
+func (s *PostgresStore) GetRackExternalIDs(ctx context.Context, rackIDs []uuid.UUID) (map[uuid.UUID]string, error) {
+	externalIDs := make(map[uuid.UUID]string)
+	if len(rackIDs) == 0 {
+		return externalIDs, nil
+	}
+	uniqueIDs := make([]uuid.UUID, 0, len(rackIDs))
+	seen := make(map[uuid.UUID]struct{}, len(rackIDs))
+	for _, id := range rackIDs {
+		if id == uuid.Nil {
+			return nil, fmt.Errorf("rack ID must be a non-zero UUID")
+		}
+		_, exists := seen[id]
+		if !exists {
+			seen[id] = struct{}{}
+			uniqueIDs = append(uniqueIDs, id)
+		}
+	}
+	var rows []struct {
+		ID         uuid.UUID
+		ExternalID *string
+	}
+	err := s.pg.DB.NewSelect().Model((*model.Rack)(nil)).
+		Column("r.id", "r.external_id").Where("r.id IN (?)", bun.In(uniqueIDs)).Scan(ctx, &rows)
+	if err != nil {
+		return nil, fmt.Errorf("read Rack external IDs: %w", err)
+	}
+	for _, row := range rows {
+		if row.ExternalID != nil && *row.ExternalID != "" {
+			externalIDs[row.ID] = *row.ExternalID
+		}
+	}
+	return externalIDs, nil
+}
+
 // GetRacksByIDsIncludingDeleted retrieves multiple racks by UUID, including
 // soft-deleted rows.
 func (s *PostgresStore) GetRacksByIDsIncludingDeleted(
@@ -190,6 +258,11 @@ func (s *PostgresStore) GetRackByExternalID(
 ) (*rack.Rack, error) {
 	if externalID == "" {
 		return nil, errors.GRPCErrorInvalidArgument("rack external id is not specified")
+	}
+
+	err := flowvalidation.ValidateExternalID(externalID)
+	if err != nil {
+		return nil, errors.GRPCErrorInvalidArgument(err.Error())
 	}
 
 	var rackDAO model.Rack
@@ -792,37 +865,6 @@ func (s *PostgresStore) GetRacksForNVLDomain(
 	return results, nil
 }
 
-// GetRacksForNVLDomains bounds database round trips independently of page size.
-// Unknown or empty domains have no members; the caller owns domain existence.
-func (s *PostgresStore) GetRacksForNVLDomains(ctx context.Context, domainIDs []uuid.UUID, withComponents bool) (map[uuid.UUID][]*rack.Rack, error) {
-	results := make(map[uuid.UUID][]*rack.Rack)
-	if len(domainIDs) == 0 {
-		return results, nil
-	}
-	err := s.runInTx(ctx, func(ctx context.Context, tx bun.Tx) error {
-		var rows []model.Rack
-		query := tx.NewSelect().Model(&rows).Where("nvldomain_id IN (?)", bun.In(domainIDs)).Order("r.id ASC")
-		if withComponents {
-			query = query.Relation("Components").Relation("Components.BMCs")
-		}
-		if err := query.Scan(ctx); err != nil {
-			return err
-		}
-		racks, err := s.racksFromDAOs(ctx, tx, rows)
-		if err != nil {
-			return err
-		}
-		for _, rack := range racks {
-			results[rack.NVLDomainID] = append(results[rack.NVLDomainID], rack)
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return results, nil
-}
-
 // Helper methods
 
 func (s *PostgresStore) checkDBGetError(err error, info string) error {
@@ -1260,23 +1302,29 @@ func (s *PostgresStore) PatchComponent(ctx context.Context, patch ComponentPatch
 	return s.runInTx(ctx, operation)
 }
 
-// DeleteRack soft-deletes a rack and all its components in a single transaction.
+// DeleteRack soft-deletes a rack and its components and removes its event-rule
+// bindings in a single transaction.
 func (s *PostgresStore) DeleteRack(ctx context.Context, id uuid.UUID) error {
 	operation := func(ctx context.Context, tx bun.Tx) error {
 		rackDAO := &model.Rack{ID: id}
-		if _, err := rackDAO.Get(ctx, tx, false); err != nil {
+		_, err := rackDAO.Get(ctx, tx, false)
+		if err != nil {
 			return s.checkDBGetError(err, fmt.Sprintf("rack %s", id))
 		}
 
 		// Soft-delete all components belonging to this rack.
-		_, err := tx.NewDelete().Model((*model.Component)(nil)).
+		_, err = tx.NewDelete().Model((*model.Component)(nil)).
 			Where("rack_id = ?", id).
 			Exec(ctx)
 		if err != nil {
 			return err
 		}
 
-		return rackDAO.Delete(ctx, tx)
+		err = rackDAO.Delete(ctx, tx)
+		if err != nil {
+			return err
+		}
+		return model.DeleteEventRuleBindingsForRack(ctx, tx, id)
 	}
 	return s.runInTx(ctx, operation)
 }
@@ -1285,7 +1333,9 @@ func (s *PostgresStore) DeleteRack(ctx context.Context, id uuid.UUID) error {
 func (s *PostgresStore) PurgeRack(ctx context.Context, id uuid.UUID) error {
 	operation := func(ctx context.Context, tx bun.Tx) error {
 		rackDAO := &model.Rack{ID: id}
-		r, err := rackDAO.GetIncludingDeleted(ctx, tx)
+		var r model.Rack
+		err := tx.NewSelect().Model(&r).Where("r.id = ?", id).
+			WhereAllWithDeleted().For("UPDATE").Scan(ctx)
 		if err != nil {
 			return s.checkDBGetError(err, fmt.Sprintf("rack %s", id))
 		}
@@ -1303,6 +1353,10 @@ func (s *PostgresStore) PurgeRack(ctx context.Context, id uuid.UUID) error {
 			return err
 		}
 
+		err = model.DeleteEventRuleBindingsForRack(ctx, tx, id)
+		if err != nil {
+			return err
+		}
 		return rackDAO.ForceDelete(ctx, tx)
 	}
 	return s.runInTx(ctx, operation)

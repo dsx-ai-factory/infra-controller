@@ -40,6 +40,7 @@ use crate::cfg::file::{AuthConfig, CarbideConfig, ListenMode};
 use crate::cfg::resource_pool::{ResourcePoolBackendConfig, ResourcePoolTlsConfig};
 use crate::tests::common;
 
+mod postgres;
 mod startup;
 
 // Define an IPv4 pool from a range via the admin grpc
@@ -884,7 +885,7 @@ async fn startup_rejects_remote_selection_before_pool_effects(
         .unwrap_err()
         .to_string();
         assert!(
-            error.contains("v2.4 requires integrated"),
+            error.contains("gRPC allocation requires deployment qualification"),
             "{scenario}: {error}"
         );
         assert!(error.contains(&rejected_name), "{scenario}: {error}");
@@ -956,7 +957,10 @@ async fn startup_rejects_saved_remote_binding_before_pool_effects(
         .unwrap_err()
         .to_string();
     assert!(error.contains("removed-remote-pool"), "{error}");
-    assert!(error.contains("v2.4 requires integrated"), "{error}");
+    assert!(
+        error.contains("gRPC allocation requires deployment qualification"),
+        "{error}"
+    );
     assert_eq!(pool_database_snapshot(&db_pool).await?, original);
     assert_eq!(
         provider.accept().unwrap_err().kind(),

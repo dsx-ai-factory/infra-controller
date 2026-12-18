@@ -24,7 +24,6 @@ use bmc_platform::PlatformError;
 use carbide_instrument::{
     DynamicLog, DynamicMessage, Event, Instrumentation, LabelValue, LogAt, MetricFamily, Outcome,
 };
-use libredfish::SystemPowerControl;
 use model::firmware::FirmwareComponentType;
 use opentelemetry::StringValue;
 use opentelemetry::metrics::Meter;
@@ -326,34 +325,16 @@ pub(crate) enum FirmwareUpgradeTaskFinished {
         error: String,
     },
 }
-/// The Redfish power operation performed, as a bounded metric label. Host
-/// power controls mirror `SystemPowerControl` variant for variant; the BMC
-/// and chassis resets are the two reset calls preingestion also issues.
+/// The Redfish power operation performed, as a bounded metric label: the host
+/// power controls preingestion issues, and its BMC and chassis resets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, LabelValue)]
 pub(crate) enum PowerOperation {
     On,
-    GracefulShutdown,
     ForceOff,
-    GracefulRestart,
     ForceRestart,
     AcPowercycle,
-    PowerCycle,
     BmcReset,
     ChassisReset,
-}
-
-impl From<SystemPowerControl> for PowerOperation {
-    fn from(control: SystemPowerControl) -> Self {
-        match control {
-            SystemPowerControl::On => Self::On,
-            SystemPowerControl::GracefulShutdown => Self::GracefulShutdown,
-            SystemPowerControl::ForceOff => Self::ForceOff,
-            SystemPowerControl::GracefulRestart => Self::GracefulRestart,
-            SystemPowerControl::ForceRestart => Self::ForceRestart,
-            SystemPowerControl::ACPowercycle => Self::AcPowercycle,
-            SystemPowerControl::PowerCycle => Self::PowerCycle,
-        }
-    }
 }
 
 impl PowerOperation {
@@ -367,7 +348,7 @@ impl PowerOperation {
     /// and the BMC and chassis resets likewise, so for all of those it stays
     /// an error.
     fn treats_unnecessary_as_ok(self) -> bool {
-        matches!(self, Self::On | Self::GracefulShutdown | Self::ForceOff)
+        matches!(self, Self::On | Self::ForceOff)
     }
 }
 
@@ -768,24 +749,20 @@ mod tests {
         }
     }
 
-    /// The label vocabularies are the dashboard contract: every power
-    /// operation renders as its snake_case name, and the `From` mapping
-    /// covers `SystemPowerControl` variant for variant.
+    /// The label vocabulary is the dashboard contract: every power operation
+    /// renders as its snake_case name.
     #[test]
-    fn power_operation_label_covers_every_system_power_control() {
+    fn power_operation_labels_are_snake_case() {
         value_scenarios!(
             run = |operation: PowerOperation| operation.label_value().to_string();
-            "mapped from SystemPowerControl" {
-                PowerOperation::from(SystemPowerControl::On) => "on".to_string(),
-                PowerOperation::from(SystemPowerControl::GracefulShutdown) => "graceful_shutdown".to_string(),
-                PowerOperation::from(SystemPowerControl::ForceOff) => "force_off".to_string(),
-                PowerOperation::from(SystemPowerControl::GracefulRestart) => "graceful_restart".to_string(),
-                PowerOperation::from(SystemPowerControl::ForceRestart) => "force_restart".to_string(),
-                PowerOperation::from(SystemPowerControl::ACPowercycle) => "ac_powercycle".to_string(),
-                PowerOperation::from(SystemPowerControl::PowerCycle) => "power_cycle".to_string(),
+            "host power controls" {
+                PowerOperation::On => "on".to_string(),
+                PowerOperation::ForceOff => "force_off".to_string(),
+                PowerOperation::ForceRestart => "force_restart".to_string(),
+                PowerOperation::AcPowercycle => "ac_powercycle".to_string(),
             }
 
-            "not reachable from SystemPowerControl" {
+            "resets" {
                 PowerOperation::BmcReset => "bmc_reset".to_string(),
                 PowerOperation::ChassisReset => "chassis_reset".to_string(),
             }
@@ -1125,15 +1102,12 @@ mod tests {
         value_scenarios!(run = |operation| operation.treats_unnecessary_as_ok();
             "state targets" {
                 PowerOperation::On => true,
-                PowerOperation::GracefulShutdown => true,
                 PowerOperation::ForceOff => true,
             }
 
             "transitions and reset calls" {
-                PowerOperation::GracefulRestart => false,
                 PowerOperation::ForceRestart => false,
                 PowerOperation::AcPowercycle => false,
-                PowerOperation::PowerCycle => false,
                 PowerOperation::BmcReset => false,
                 PowerOperation::ChassisReset => false,
             }

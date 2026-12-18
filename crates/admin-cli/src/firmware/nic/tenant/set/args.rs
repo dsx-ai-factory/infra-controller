@@ -53,8 +53,7 @@ the firmware subcommand. The saved configuration includes the new tenant \
 version: JSON/YAML returns one object with tenant_org_id, profile_id, and \
 config_version; table/CSV returns Tenant Org ID, Tenant Version, and Profile ID. \
 Output defaults to stdout. --output requires a path that does not exist and \
-creates it before the write, even if the write fails. --sort-by and --extended \
-have no effect.",
+creates it before the write, even if the write fails.",
     after_long_help = "\
 EXAMPLES:
 

@@ -3,13 +3,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+use std::time::SystemTime;
+
 use async_trait::async_trait;
 use bmc_platform::{DriverOutcome, OpCx, PlatformError, Power};
 use nv_redfish::core::{ActionError, Bmc};
 use nv_redfish::resource::ResetType;
 
 use crate::power::standard::StandardPower;
-use crate::power::support::RedfishPowerExt as _;
+use crate::power::support::{RedfishPowerExt as _, RestartLog, restart_logged_since};
+
+/// The Integrated Event Log messages iLO writes when the server restarts or
+/// powers back on.
+const RESTART_MESSAGES: &[&str] = &["Server reset.", "Server power restored."];
 
 /// HPE iLO power behavior.
 ///
@@ -60,6 +66,14 @@ where
             }
             other => self.standard().set(cx, other).await,
         }
+    }
+
+    async fn restarted_since(
+        &self,
+        cx: &OpCx<'_, B>,
+        since: SystemTime,
+    ) -> Result<Option<SystemTime>, PlatformError> {
+        restart_logged_since(cx, RestartLog::Manager("IEL"), RESTART_MESSAGES, since).await
     }
 }
 

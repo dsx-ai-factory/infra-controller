@@ -1,0 +1,59 @@
+== version
+DiG 9.18.49
+== a (two addresses)
+;; Got answer:
+;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 8071
+;; flags: qr aa rd ra; QUERY: 1, ANSWER: 2, AUTHORITY: 0, ADDITIONAL: 1
+
+;; OPT PSEUDOSECTION:
+; EDNS: version: 0, flags:; udp: 1232
+;; ANSWER SECTION:
+api.site.test.		0	IN	A	10.1.1.1
+api.site.test.		0	IN	A	10.1.1.2
+
+status=0
+== refused (a name the server does not serve)
+;; Got answer:
+;; ->>HEADER<<- opcode: QUERY, status: REFUSED, id: 50659
+;; flags: qr rd ra; QUERY: 1, ANSWER: 0, AUTHORITY: 0, ADDITIONAL: 1
+
+;; OPT PSEUDOSECTION:
+; EDNS: version: 0, flags:; udp: 1232
+; EDE: 14 (Not Ready)
+status=0
+== ptr
+;; Got answer:
+;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 46368
+;; flags: qr aa rd ra; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 1
+
+;; OPT PSEUDOSECTION:
+; EDNS: version: 0, flags:; udp: 1232
+;; ANSWER SECTION:
+1.1.1.10.in-addr.arpa.	0	IN	PTR	api.site.test.
+
+status=0
+== ptr missing
+;; Got answer:
+;; ->>HEADER<<- opcode: QUERY, status: REFUSED, id: 36543
+;; flags: qr rd ra; QUERY: 1, ANSWER: 0, AUTHORITY: 0, ADDITIONAL: 1
+
+;; OPT PSEUDOSECTION:
+; EDNS: version: 0, flags:; udp: 1232
+; EDE: 14 (Not Ready)
+status=0
+== nxdomain (an authoritative answer)
+;; Got answer:
+;; ->>HEADER<<- opcode: QUERY, status: NXDOMAIN, id: 10672
+;; flags: qr aa rd ra; QUERY: 1, ANSWER: 0, AUTHORITY: 1, ADDITIONAL: 1
+
+;; OPT PSEUDOSECTION:
+; EDNS: version: 0, flags:; udp: 1232
+status=0
+== refused port
+;; communications error to 127.0.0.1#5399: connection refused
+
+; <<>> DiG 9.18.49 <<>> @127.0.0.1 -p 5399 api.site.test A +time=2 +tries=1 +noall +comments +answer
+; (1 server found)
+;; global options: +cmd
+;; no servers could be reached
+status=9

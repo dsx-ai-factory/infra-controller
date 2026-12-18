@@ -10,7 +10,7 @@ selection at its observed version
 ## SYNOPSIS
 
 ```text
-nico-admin-cli firmware nic site clear [OPTIONS] --part-number <PN> --psid <PSID> --if-version-match <VERSION>
+nico-admin-cli firmware nic site clear --part-number <PN> --psid <PSID> --if-version-match <VERSION>
 ```
 
 ## DESCRIPTION
@@ -34,8 +34,7 @@ the original token when repeating the same request.
 Success writes no bytes in any --format. Global --format and --output
 PATH must precede the firmware subcommand. Output defaults to stdout.
 --output requires a path that does not exist; the file is created before
-the operation and remains empty even if the clear fails. --sort-by and
---extended have no effect.
+the operation and remains empty even if the clear fails.
 
 ## OPTIONS
 
@@ -51,24 +50,6 @@ Literal firmware parameter-set identifier
 
 Original observed selection version, such as V1-T1789080000000000; keep
 unchanged when repeating this request
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

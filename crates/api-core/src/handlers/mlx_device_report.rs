@@ -18,11 +18,13 @@
 use carbide_uuid::machine::{HostMachineId, MachineId};
 use db::{ConditionalWrite, TransactionVending as _};
 use libmlx::device::report::MlxDeviceReport;
-use model::machine::ManagedHostState;
 use model::machine::status::MlxDeviceObservation;
+use model::machine::{MachineState, ManagedHostState};
 use rpc::protos::mlx_device::MlxDeviceReport as MlxDeviceReportPb;
 use sqlx::PgPool;
 
+use super::nic_firmware_operation::initial;
+use crate::api::Api;
 use crate::{CarbideError, CarbideResult};
 
 #[cfg(test)]
@@ -31,10 +33,15 @@ tokio::task_local! {
     pub(crate) static INVENTORY_LOCK_ORDER_TEST: ();
 }
 
-/// Publish an authenticated Scout inventory. An empty report requires a current
-/// Reobserving request and a collection made strictly after that request's cutoff.
+/// Publish authenticated whole-host inventory. Empty reports require a collection
+/// strictly after the cutoff for an eligible execution phase or inventory action.
+/// On Ready, idle updates must be enabled, the host must qualify for preflight,
+/// and its saved preparation must need inventory. The report has no handout
+/// token or capability field. SiteCache support gates polling and reservation.
+/// Missing-target recovery infers eligibility from the current target and Scout
+/// poll; reports are not correlated to an individual request.
 pub(super) async fn publish(
-    pool: &PgPool,
+    api: &Api,
     machine_id: MachineId,
     report: &MlxDeviceReportPb,
     is_partial: bool,
@@ -45,7 +52,7 @@ pub(super) async fn publish(
     if is_partial {
         return Ok(());
     }
-    let mut txn = pool.txn_begin().await?;
+    let mut txn = api.database_connection.txn_begin().await?;
     if observation.devices.is_empty() {
         // Hold the phase stable until this observation commits.
         db::limit_scout_lock_wait(&mut txn).await?;
@@ -58,22 +65,55 @@ pub(super) async fn publish(
                 .map_err(|error| db::DatabaseError::query(query, error))?;
         }
         let state = db::machine::lock_managed_host_state(&mut txn, &host).await?;
+        let idle_enabled = api
+            .runtime_config
+            .firmware_global
+            .nic_firmware_updates_enabled;
         let not_before = match state {
             Some(ManagedHostState::NicFirmwareUpdating { operation }) => {
-                super::nic_firmware_operation::inventory_requested_after(&operation)
+                match super::nic_firmware_operation::inventory_requested_after(&operation) {
+                    Some(after) => Some(after),
+                    None => initial::refresh_requested_after(&mut txn, host, &operation).await?,
+                }
             }
-            _ => None,
+            Some(ManagedHostState::Ready) if !idle_enabled => None,
+            Some(state) => {
+                // Both snapshots join machine_skus. A replacement can own that
+                // table while waiting to record verification on this host.
+                if let Some(preparation) = initial::preparation(&mut txn, host, &state).await? {
+                    initial::lock_for_empty_inventory(&mut txn).await?;
+                    // Maintenance can take priority after the handout while the
+                    // host stays Ready. Recheck it before replacing the device list.
+                    let current = if state == ManagedHostState::Ready {
+                        initial::idle_preflight_host(api, &mut txn, host).await?
+                    } else {
+                        db::machine::find_one(&mut txn, &host, Default::default()).await?
+                    };
+                    current
+                        .filter(|current| {
+                            matches!(
+                                initial::action(current, &preparation),
+                                rpc::forge_agent_control_response::Action::MlxDeviceInfoReport(_)
+                            )
+                        })
+                        .map(|current| preparation.inventory_not_before(&current.status))
+                } else {
+                    None
+                }
+            }
+            None => None,
         };
         if not_before.is_none_or(|boundary| observation.observed_at <= boundary) {
             return Err(CarbideError::InvalidArgument(
-                "empty MLX inventory requires a current firmware inventory request and collection after activation".into(),
+                "empty MLX inventory requires eligible firmware preparation or execution and a collection after its inventory cutoff".into(),
             ));
         }
     }
     store(txn, host, &observation).await
 }
 
-/// Retain a live admin diagnostic, skipping busy hosts and firmware operations.
+/// Retain a live admin diagnostic, skipping busy hosts, firmware operations and
+/// pending firmware preparation.
 /// The stream caller forwards the reply even if this optional snapshot write fails.
 pub(super) async fn retain_admin_snapshot(
     pool: &PgPool,
@@ -93,9 +133,16 @@ pub(super) async fn retain_admin_snapshot(
         }
         if matches!(
             db::machine::lookup_managed_host_state(txn.as_mut(), machine_id).await?,
-            Some(ManagedHostState::NicFirmwareUpdating { .. })
-        ) {
-            tracing::debug!(%machine_id, "Keeping Scout inventory during a NIC firmware operation");
+            Some(ManagedHostState::NicFirmwareUpdating { .. } | ManagedHostState::HostInit {
+                machine_state: MachineState::CheckingNicFirmware { .. }
+            })
+        ) || db::nic_firmware::baseline::find(&mut txn, host)
+            .await?
+            .is_some_and(|baseline| {
+                baseline.initial_preparation.is_some() || baseline.idle_update.is_some()
+            })
+        {
+            tracing::debug!(%machine_id, "Keeping Scout inventory during NIC firmware verification");
             return Ok(());
         }
         store(txn, host, &observation).await

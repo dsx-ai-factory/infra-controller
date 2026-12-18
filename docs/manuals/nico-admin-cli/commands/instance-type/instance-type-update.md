@@ -12,8 +12,7 @@ nico-admin-cli-instance-type-update - Update an instance type
 nico-admin-cli instance-type update <-i|--id>
 [-n|--name] [-d|--description]
 [-l|--labels] [-f|--desired-capabilities]
-[-v|--version] [--extended] [--sort-by]
-[-h|--help]
+[-v|--version] [-h|--help]
 ```
 
 ## DESCRIPTION
@@ -49,24 +48,6 @@ filters - will COMPLETELY overwrite any existing filters
 Optional, version to use for comparison when performing the update,
 which will be rejected if the actual version of the record does not
 match the value of this parameter
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 
