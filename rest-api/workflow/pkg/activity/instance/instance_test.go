@@ -3570,6 +3570,95 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("NVLink readiness follows loss and recovery of one GPU", func(t *testing.T) {
+		fx := newSpectrumXInventoryFixture(t)
+		ctx := t.Context()
+		partition := util.TestBuildNVLinkLogicalPartition(t, fx.dbSession, "nvlink-partition", nil, fx.site, fx.tenant, cdbm.NVLinkLogicalPartitionStatusReady, false)
+		partitionID := &corev1.NVLinkLogicalPartitionId{Value: partition.ID.String()}
+		domainID := uuid.New()
+		var configs []*corev1.InstanceNVLinkGpuConfig
+		var synced []*corev1.InstanceNVLinkGpuStatus
+		var bindings []*cdbm.NVLinkInterface
+		for gpu := range 4 {
+			guid := fmt.Sprintf("gpu-%d", gpu)
+			bindings = append(bindings, util.TestBuildNVLinkInterface(t, fx.dbSession, fx.instance.ID, fx.site.ID, partition.ID, nil, gpu, &guid, &domainID, cdbm.NVLinkInterfaceStatusReady))
+			configs = append(configs, &corev1.InstanceNVLinkGpuConfig{DeviceInstance: uint32(gpu), LogicalPartitionId: partitionID})
+			synced = append(synced, &corev1.InstanceNVLinkGpuStatus{
+				LogicalPartitionId: partitionID,
+				GpuGuid:            &guid,
+				DomainId:           &corev1.NVLinkDomainId{Value: domainID.String()},
+			})
+		}
+		// Keep Core's positional alignment: a missing GPU has a status entry but no partition.
+		missing := slices.Clone(synced)
+		missing[1] = &corev1.InstanceNVLinkGpuStatus{}
+		wrongPartition := slices.Clone(synced)
+		wrongPartition[1] = &corev1.InstanceNVLinkGpuStatus{
+			LogicalPartitionId: &corev1.NVLinkLogicalPartitionId{Value: uuid.NewString()},
+		}
+		tests := []struct {
+			name       string
+			status     *corev1.InstanceNVLinkStatus
+			wantStatus string
+		}{
+			{"absent status does not demote", nil, cdbm.NVLinkInterfaceStatusReady},
+			{"truncated status does not demote", &corev1.InstanceNVLinkStatus{GpuStatuses: missing[:3], ConfigsSynced: corev1.SyncState_PENDING}, cdbm.NVLinkInterfaceStatusReady},
+			{"missing GPU demotes only its binding", &corev1.InstanceNVLinkStatus{GpuStatuses: missing, ConfigsSynced: corev1.SyncState_PENDING}, cdbm.NVLinkInterfaceStatusProvisioning},
+			{"synced inventory restores the same binding", &corev1.InstanceNVLinkStatus{GpuStatuses: synced, ConfigsSynced: corev1.SyncState_SYNCED}, cdbm.NVLinkInterfaceStatusReady},
+			{"wrong partition demotes only its binding", &corev1.InstanceNVLinkStatus{GpuStatuses: wrongPartition, ConfigsSynced: corev1.SyncState_PENDING}, cdbm.NVLinkInterfaceStatusProvisioning},
+			{"next synced inventory restores the same binding", &corev1.InstanceNVLinkStatus{GpuStatuses: synced, ConfigsSynced: corev1.SyncState_SYNCED}, cdbm.NVLinkInterfaceStatusReady},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				// Simulate the next inventory interval after the preceding status write.
+				past := time.Now().Add(-2 * time.Duration(cutil.DefaultInventoryReceiptInterval))
+				_, err := fx.dbSession.DB.Exec("UPDATE instance SET updated = ? WHERE id = ?", past, fx.instance.ID)
+				require.NoError(t, err)
+
+				tenantState := corev1.TenantState_CONFIGURING
+				wantInstanceStatus := cdbm.InstanceStatusConfiguring
+				if tt.status != nil && tt.status.ConfigsSynced == corev1.SyncState_SYNCED {
+					tenantState = corev1.TenantState_READY
+					wantInstanceStatus = cdbm.InstanceStatusReady
+				}
+				controllerID := fx.instance.ControllerInstanceID.String()
+				_, err = fx.manager.UpdateInstancesInDB(t.Context(), fx.site.ID, &corev1.InstanceInventory{
+					InventoryStatus: corev1.InventoryStatus_INVENTORY_STATUS_SUCCESS,
+					Timestamp:       timestamppb.Now(),
+					Instances: []*corev1.Instance{{
+						Id:     &corev1.InstanceId{Value: controllerID},
+						Config: &corev1.InstanceConfig{Nvlink: &corev1.InstanceNVLinkConfig{GpuConfigs: configs}},
+						Status: &corev1.InstanceStatus{Nvlink: tt.status, Tenant: &corev1.InstanceTenantStatus{State: tenantState}},
+					}},
+					InventoryPage: &corev1.InventoryPage{
+						TotalPages: 1, CurrentPage: 1, PageSize: 1, TotalItems: 1,
+						ItemIds: []string{controllerID},
+					},
+				})
+				require.NoError(t, err)
+
+				instance, err := cdbm.NewInstanceDAO(fx.dbSession).GetByID(ctx, nil, fx.instance.ID, nil, false)
+				require.NoError(t, err)
+				assert.Equal(t, wantInstanceStatus, instance.Status)
+				rows, _, err := cdbm.NewNVLinkInterfaceDAO(fx.dbSession).GetAll(ctx, nil, cdbm.NVLinkInterfaceFilterInput{InstanceIDs: []uuid.UUID{fx.instance.ID}}, cdbp.PageInput{}, nil)
+				require.NoError(t, err)
+				require.Len(t, rows, len(bindings))
+				for _, row := range rows {
+					require.True(t, row.DeviceInstance >= 0 && row.DeviceInstance < len(bindings))
+					before := bindings[row.DeviceInstance]
+					assert.Equal(t, before.ID, row.ID)
+					assert.Equal(t, before.GpuGUID, row.GpuGUID)
+					assert.Equal(t, before.NVLinkDomainID, row.NVLinkDomainID)
+					want := cdbm.NVLinkInterfaceStatusReady
+					if row.DeviceInstance == 1 {
+						want = tt.wantStatus
+					}
+					assert.Equal(t, want, row.Status, "GPU %d", row.DeviceInstance)
+				}
+			})
+		}
+	})
 }
 
 // TestManageInstance_createOrUpdateDpuExtensionServiceDeploymentFromSite checks recovery restores selections so later PATCH requests retain service connectivity.

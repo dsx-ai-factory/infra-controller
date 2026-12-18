@@ -705,6 +705,46 @@ func TestNVLinkInterfaceSQLDAO_Update(t *testing.T) {
 			assert.True(t, otrace.SpanFromContext(ctx).SpanContext().IsValid())
 		})
 	}
+
+	conditionalTests := []struct {
+		name       string
+		status     string
+		softDelete bool
+		wantStatus string
+		wantErr    error
+	}{
+		{name: "returns the updated Ready binding", status: NVLinkInterfaceStatusReady, wantStatus: NVLinkInterfaceStatusProvisioning},
+		{name: "leaves a retiring binding unchanged", status: NVLinkInterfaceStatusDeleting, wantStatus: NVLinkInterfaceStatusDeleting, wantErr: db.ErrDoesNotExist},
+		{name: "leaves a soft-deleted Ready binding unchanged", status: NVLinkInterfaceStatusReady, softDelete: true, wantStatus: NVLinkInterfaceStatusReady, wantErr: db.ErrDoesNotExist},
+	}
+	for _, tt := range conditionalTests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			row := newBinding(t, tt.status)
+			if tt.softDelete {
+				require.NoError(t, dao.Delete(ctx, nil, row.ID))
+			}
+			got, err := dao.Update(ctx, nil, NVLinkInterfaceUpdateInput{
+				NVLinkInterfaceID: row.ID,
+				Status:            cutil.GetPtr(NVLinkInterfaceStatusProvisioning),
+				ExpectedStatus:    cutil.GetPtr(NVLinkInterfaceStatusReady),
+			})
+			if tt.wantErr == nil {
+				require.NoError(t, err)
+				require.NotNil(t, got)
+				assert.Equal(t, row.ID, got.ID)
+				assert.Equal(t, tt.wantStatus, got.Status)
+			} else {
+				require.ErrorIs(t, err, tt.wantErr)
+				assert.Nil(t, got)
+			}
+			rows, _, err := dao.GetAll(ctx, nil, NVLinkInterfaceFilterInput{NVLinkInterfaceIDs: []uuid.UUID{row.ID}, IncludeDeleted: true}, paginator.PageInput{}, nil)
+			require.NoError(t, err)
+			require.Len(t, rows, 1)
+			assert.Equal(t, tt.wantStatus, rows[0].Status)
+			assert.Equal(t, tt.softDelete, rows[0].Deleted != nil)
+		})
+	}
 }
 
 func TestNVLinkInterfaceSQLDAO_UpdateMultiple(t *testing.T) {

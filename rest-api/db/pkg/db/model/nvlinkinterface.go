@@ -105,6 +105,8 @@ type NVLinkInterfaceUpdateInput struct {
 	DeviceInstance    *int
 	GpuGUID           *string
 	Status            *string
+	// ExpectedStatus makes a single-row update conditional on the live row still having this status.
+	ExpectedStatus *string
 }
 
 // NVLinkInterfaceClearInput input parameters for Clear method
@@ -308,7 +310,8 @@ func (nvlisd NVLinkInterfaceSQLDAO) Update(ctx context.Context, tx *db.Tx, input
 }
 
 // UpdateMultiple updates multiple NVLinkInterfaces in a single batch operation.
-// Since there are 2 operations (UPDATE, SELECT), this method should be called within a transaction.
+// Unconditional updates use an UPDATE and a SELECT and should be called within a transaction.
+// A conditional single-row update returns ErrDoesNotExist when there is no matching live row.
 func (nvlisd NVLinkInterfaceSQLDAO) UpdateMultiple(ctx context.Context, tx *db.Tx, inputs []NVLinkInterfaceUpdateInput) (_ []NVLinkInterface, retErr error) {
 	if len(inputs) > db.MaxBatchItems {
 		return nil, fmt.Errorf("batch size %d exceeds maximum allowed %d", len(inputs), db.MaxBatchItems)
@@ -332,6 +335,9 @@ func (nvlisd NVLinkInterfaceSQLDAO) UpdateMultiple(ctx context.Context, tx *db.T
 	}
 
 	for idx, input := range inputs {
+		if input.ExpectedStatus != nil && len(inputs) != 1 {
+			return nil, fmt.Errorf("expected status is only supported for a single NVLink Interface update")
+		}
 		nvli := &NVLinkInterface{
 			ID: input.NVLinkInterfaceID,
 		}
@@ -385,11 +391,23 @@ func (nvlisd NVLinkInterfaceSQLDAO) UpdateMultiple(ctx context.Context, tx *db.T
 	}
 	columns = append(columns, "updated")
 
-	_, err := db.GetIDB(tx, nvlisd.dbSession).NewUpdate().
+	query := db.GetIDB(tx, nvlisd.dbSession).NewUpdate().
 		Model(&nvlIfcs).
 		Column(columns...).
-		Bulk().
-		Exec(ctx)
+		Bulk()
+	if expected := inputs[0].ExpectedStatus; expected != nil {
+		var result []NVLinkInterface
+		err := query.Where("nvli.status = ?", *expected).Returning("nvli.*").Scan(ctx, &result)
+		if err != nil {
+			return nil, err
+		}
+		if len(result) == 0 {
+			return nil, db.ErrDoesNotExist
+		}
+		return result, nil
+	}
+
+	_, err := query.Exec(ctx)
 	if err != nil {
 		return nil, err
 	}
