@@ -635,7 +635,7 @@ mod tests {
 
     use super::proto::subscribe_response::Response;
     use super::*;
-    use crate::bmc::CredentialProvider;
+    use crate::bmc::{CredentialProvider, FixedCredentialProvider};
     use crate::collectors::nvue::gnmi::extended_processor::EXTENDED_GNMI_STREAM_ID;
     use crate::collectors::nvue::gnmi::on_change_processor::ON_CHANGE_STREAM_ID_SYSTEM_EVENTS;
     use crate::collectors::nvue::gnmi::sample_processor::{
@@ -689,6 +689,7 @@ mod tests {
         samples: StdMutex<Vec<(EventContext, MetricSample)>>,
         pruned_keys: StdMutex<Vec<String>>,
         removed: StdMutex<Vec<&'static str>>,
+        credential_warnings: AtomicUsize,
     }
 
     impl DataSink for RecordingMetricSink {
@@ -720,6 +721,14 @@ mod tests {
 
             if matches!(event, CollectorEvent::CollectorRemoved) {
                 self.removed.lock().unwrap().push(context.collector_type);
+            }
+
+            if let CollectorEvent::Log(record) = event
+                && record.attributes.iter().any(|(key, value)| {
+                    key == "message_id" && value == "CarbideHealth.1.0.EndpointCredentialRejected"
+                })
+            {
+                self.credential_warnings.fetch_add(1, Ordering::SeqCst);
             }
 
             Ok(())
@@ -1724,6 +1733,18 @@ mod tests {
         }
 
         let mut snapshot = next_snapshot(subscriptions, live).await;
+
+        for warnings in [0, 1] {
+            snapshot.fail(tonic::Code::Unauthenticated).await;
+
+            snapshot = next_snapshot(subscriptions, live).await;
+
+            assert_eq!(
+                recording.credential_warnings.load(Ordering::SeqCst),
+                warnings
+            );
+        }
+
         assert_eq!(service.active_requests.load(Ordering::SeqCst), 2);
 
         assert!(
@@ -1824,7 +1845,12 @@ mod tests {
                 gnmi_config: &config,
                 initial_retry_delay: Duration::from_millis(10),
             },
-            Arc::new(DelayedRefreshProvider::default()),
+            Arc::new(FixedCredentialProvider::new(
+                BmcCredentials::UsernamePassword {
+                    username: "admin".into(),
+                    password: Some("password".into()),
+                },
+            )),
             registry,
             Some(sink),
             None,
@@ -1860,7 +1886,12 @@ mod tests {
                 .any(|key| key.ends_with(":repopulated-event"))
         );
 
+        let mut rejected = next_snapshot(&mut subscriptions, &live).await;
+        rejected.fail(tonic::Code::Unauthenticated).await;
+
         let mut interrupted = next_snapshot(&mut subscriptions, &live).await;
+
+        assert_eq!(recording.credential_warnings.load(Ordering::SeqCst), 1);
         live.fail(tonic::Code::Unavailable).await;
         wait_for_rpc_close(&mut interrupted.completed).await;
 

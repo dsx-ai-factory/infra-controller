@@ -794,11 +794,17 @@ mod tests {
     }
 
     #[test]
-    fn log_events_are_queued() {
+    fn credential_warnings_queue_separately_by_service() {
+        use crate::collectors::{ReachabilityService, endpoint_credential_rejected};
+
         let sink = test_sink();
-        let ctx = test_context();
-        sink.handle_event(&ctx, &log_event("OpenBMC.0.1.Test", r#"["sensor1"]"#));
-        assert!(sink.queue.pop().is_some());
+        let context = test_context();
+
+        for service in [ReachabilityService::NvueRest, ReachabilityService::Gnmi] {
+            sink.handle_event(&context, &endpoint_credential_rejected(service));
+        }
+
+        assert_eq!(sink.queue.len(), 2);
     }
 
     #[test]

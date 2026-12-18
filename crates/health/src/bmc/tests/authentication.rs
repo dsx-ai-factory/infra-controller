@@ -55,15 +55,24 @@ async fn failed_recoveries_escalate_cooldown_until_credentials_are_accepted() {
 
 #[tokio::test]
 async fn only_authenticated_protected_answers_close_authentication() {
+    use carbide_instrument::testing::capture_logs_async;
+
+    use crate::endpoint::test_support::test_endpoint;
+    use crate::sink::TracingSink;
+
+    let context = EventContext::from_endpoint(&test_endpoint(test_addr().mac.unwrap()), "redfish");
+    let sink: Arc<dyn DataSink> = Arc::new(TracingSink::new(&Default::default()));
+
     let cases = [
-        ("protected success", true, Ok("body"), true),
-        ("public root", false, Ok("body"), false),
-        ("credentials rejected", true, Err(auth_error()), false),
+        ("protected success", true, Ok("body"), true, 0),
+        ("public root", false, Ok("body"), false, 0),
+        ("credentials rejected", true, Err(auth_error()), false, 1),
         (
             "server error may precede authentication",
             true,
             Err(HealthError::HttpError("HTTP 500".into())),
             false,
+            0,
         ),
         (
             "unavailable BMC may precede authentication",
@@ -72,6 +81,7 @@ async fn only_authenticated_protected_answers_close_authentication() {
                 http::StatusCode::SERVICE_UNAVAILABLE,
             )))),
             false,
+            0,
         ),
         (
             "missing resource answers after authentication",
@@ -80,23 +90,37 @@ async fn only_authenticated_protected_answers_close_authentication() {
                 http::StatusCode::NOT_FOUND,
             )))),
             true,
+            0,
         ),
         (
             "forbidden resource answers without 401",
             true,
             Err(forbidden_error()),
             true,
+            0,
         ),
     ];
-    for (scenario, protected, outcome, closes) in cases {
+
+    for (scenario, protected, outcome, closes, expected_warnings) in cases {
         let client = test_client();
+        client.set_credential_rejection_sink(Some((sink.clone(), context.clone())));
+
         let (op, _) = scripted_op(vec![Err(auth_error()), outcome]);
-        client.read_with_auth_retry(protected, op).await.ok();
+        let (_, logs) = capture_logs_async(client.read_with_auth_retry(protected, op)).await;
+
+        let warnings = logs
+            .iter()
+            .filter(|log| log.field("body") == Some("Endpoint rejected refreshed credentials"))
+            .count();
+
+        assert_eq!(warnings, expected_warnings, "{scenario}");
+
         assert_eq!(
             client.check_authentication(None).is_ok(),
             closes,
             "{scenario}"
         );
+
         if !protected {
             let (op, attempts) = scripted_op(vec![]);
             client

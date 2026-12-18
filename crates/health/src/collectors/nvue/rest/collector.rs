@@ -22,14 +22,15 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use chrono_tz::Tz;
 
 use super::client::{
-    LeakageEnvironmentResponse, LeakageSensorData, LocalTime, OptionalNvueResponse,
-    RebootReasonResponse, RestClient, SystemResponse, TimezoneError, UsernamePassword,
+    AuthenticationOutcome, LeakageEnvironmentResponse, LeakageSensorData, LocalTime,
+    OptionalNvueResponse, RebootReasonResponse, RestClient, SystemResponse, TimezoneError,
+    UsernamePassword,
 };
 use crate::HealthError;
-use crate::bmc::{
-    CREDENTIAL_REFRESH_TIMEOUT, CredentialProvider, is_auth_error, is_credential_rejection,
+use crate::bmc::{CREDENTIAL_REFRESH_TIMEOUT, CredentialProvider};
+use crate::collectors::{
+    IterationResult, PeriodicCollector, ReachabilityService, endpoint_credential_rejected,
 };
-use crate::collectors::{IterationResult, PeriodicCollector};
 use crate::config::NvueRestConfig;
 use crate::endpoint::{BmcAddr, BmcCredentials, BmcEndpoint};
 use crate::sink::{
@@ -284,6 +285,9 @@ pub struct NvueRestCollector {
     addr: BmcAddr,
     provider: Arc<dyn CredentialProvider>,
 
+    /// Whether credential rejection prompted the current or next fetch.
+    check_refreshed_credentials: bool,
+
     /// The last reboot reason `gentime` the collector read, so the switch
     /// time zone is read once per reboot rather than on every poll.
     reboot_gentime: Option<RebootGentime>,
@@ -321,6 +325,7 @@ impl PeriodicCollector<crate::bmc::BmcClient> for NvueRestCollector {
             log_event_sink_enabled: config.log_event_sink_enabled,
             addr: endpoint.addr.clone(),
             provider: config.credential_provider,
+            check_refreshed_credentials: false,
             reboot_gentime: None,
         })
     }
@@ -347,7 +352,6 @@ impl PeriodicCollector<crate::bmc::BmcClient> for NvueRestCollector {
         self.emit_event(CollectorEvent::MetricCollectionStart);
         let mut entity_count = 0usize;
         let mut fetch_failures = 0usize;
-        let mut saw_auth_failure = false;
 
         match self.client.get_system_health().await {
             Ok(Some(health)) => {
@@ -358,7 +362,6 @@ impl PeriodicCollector<crate::bmc::BmcClient> for NvueRestCollector {
             Ok(None) => {}
             Err(e) => {
                 fetch_failures += 1;
-                saw_auth_failure |= is_auth_error(&e);
                 tracing::warn!(
                 error = ?e,
                 switch_id = %self.switch_id,
@@ -380,10 +383,7 @@ impl PeriodicCollector<crate::bmc::BmcClient> for NvueRestCollector {
                         Ok(instant) => rebooted_at = instant,
                         Err(e) => {
                             fetch_failures += 1;
-                            // `/nvue_v1/system` has no path flag, so a 403
-                            // there must not discard credentials the
-                            // monitored paths accept.
-                            saw_auth_failure |= is_credential_rejection(&e);
+
                             tracing::warn!(
                                 error = %e,
                                 switch_id = %self.switch_id,
@@ -402,7 +402,6 @@ impl PeriodicCollector<crate::bmc::BmcClient> for NvueRestCollector {
             Ok(OptionalNvueResponse::Null | OptionalNvueResponse::Disabled) => {}
             Err(e) => {
                 fetch_failures += 1;
-                saw_auth_failure |= is_auth_error(&e);
                 tracing::warn!(
                 error = ?e,
                 switch_id = %self.switch_id,
@@ -429,7 +428,6 @@ impl PeriodicCollector<crate::bmc::BmcClient> for NvueRestCollector {
             Ok(None) => {}
             Err(e) => {
                 fetch_failures += 1;
-                saw_auth_failure |= is_auth_error(&e);
                 tracing::warn!(
                 error = ?e,
                 switch_id = %self.switch_id,
@@ -470,7 +468,6 @@ impl PeriodicCollector<crate::bmc::BmcClient> for NvueRestCollector {
             Ok(None) => {}
             Err(e) => {
                 fetch_failures += 1;
-                saw_auth_failure |= is_auth_error(&e);
                 tracing::warn!(
                 error = ?e,
                 switch_id = %self.switch_id,
@@ -520,7 +517,6 @@ impl PeriodicCollector<crate::bmc::BmcClient> for NvueRestCollector {
             Ok(None) => {}
             Err(e) => {
                 fetch_failures += 1;
-                saw_auth_failure |= is_auth_error(&e);
                 tracing::warn!(
                 error = ?e,
                 switch_id = %self.switch_id,
@@ -554,7 +550,6 @@ impl PeriodicCollector<crate::bmc::BmcClient> for NvueRestCollector {
             Ok(None) => {}
             Err(e) => {
                 fetch_failures += 1;
-                saw_auth_failure |= is_auth_error(&e);
                 tracing::warn!(
                 error = ?e,
                 switch_id = %self.switch_id,
@@ -616,7 +611,6 @@ impl PeriodicCollector<crate::bmc::BmcClient> for NvueRestCollector {
             Ok(None) => {}
             Err(e) => {
                 fetch_failures += 1;
-                saw_auth_failure |= is_auth_error(&e);
                 tracing::warn!(
                 error = ?e,
                 switch_id = %self.switch_id,
@@ -636,7 +630,6 @@ impl PeriodicCollector<crate::bmc::BmcClient> for NvueRestCollector {
             Ok(OptionalNvueResponse::Disabled) => {}
             Err(e) => {
                 fetch_failures += 1;
-                saw_auth_failure |= is_auth_error(&e);
                 tracing::warn!(
                 error = ?e,
                 switch_id = %self.switch_id,
@@ -660,7 +653,6 @@ impl PeriodicCollector<crate::bmc::BmcClient> for NvueRestCollector {
             Ok(None) => {}
             Err(e) => {
                 fetch_failures += 1;
-                saw_auth_failure |= is_auth_error(&e);
                 tracing::warn!(
                 error = ?e,
                 switch_id = %self.switch_id,
@@ -670,7 +662,20 @@ impl PeriodicCollector<crate::bmc::BmcClient> for NvueRestCollector {
             }
         }
 
-        if saw_auth_failure {
+        let outcome = self.client.take_authentication_outcome();
+
+        if outcome == AuthenticationOutcome::Rejected && self.check_refreshed_credentials {
+            self.emit_event(endpoint_credential_rejected(ReachabilityService::NvueRest));
+        }
+
+        if outcome != AuthenticationOutcome::Inconclusive {
+            self.check_refreshed_credentials = outcome == AuthenticationOutcome::Rejected;
+        }
+
+        if matches!(
+            outcome,
+            AuthenticationOutcome::Rejected | AuthenticationOutcome::Refresh
+        ) {
             tracing::warn!(
                 switch_id = %self.switch_id,
                 rack_id = self.event_context.rack_id().map(tracing::field::display),
@@ -1577,6 +1582,7 @@ mod tests {
             log_event_sink_enabled: false,
             addr,
             provider,
+            check_refreshed_credentials: false,
             reboot_gentime: None,
         }
     }
@@ -2655,6 +2661,55 @@ mod tests {
                 )
             })
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn repeated_401_warns_once_per_poll_after_credentials_refresh() {
+        use std::sync::atomic::AtomicU16;
+
+        use axum::http::StatusCode;
+
+        let status = Arc::new(AtomicU16::new(401));
+        let response_status = status.clone();
+
+        let router = axum::Router::new().fallback(move || {
+            let status = StatusCode::from_u16(response_status.load(Ordering::SeqCst)).unwrap();
+            async move { (status, "body mentions HTTP 401") }
+        });
+
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+
+        let url = url::Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let mut paths = IterationEndpoint::SystemHealth.paths();
+        paths.platform_environment_status_enabled = true;
+        let (mut collector, sink) = collector_at(url, paths);
+
+        collector.provider = Arc::new(crate::bmc::FixedCredentialProvider::new(
+            BmcCredentials::UsernamePassword {
+                username: "admin".into(),
+                password: None,
+            },
+        ));
+
+        for (scenario, response, warnings) in [
+            ("permission denial", 403, 0),
+            ("first rejection after denial", 401, 0),
+            ("status text in an error body", 500, 0),
+            ("both paths reject refreshed credentials", 401, 1),
+            ("rotation succeeds", 200, 0),
+            ("first rejection after recovery", 401, 0),
+        ] {
+            status.store(response, Ordering::SeqCst);
+            collector.run_iteration().await.unwrap();
+            let logs = std::mem::take(&mut *sink.logs.lock().unwrap());
+            assert_eq!(logs.len(), warnings, "{scenario}");
+        }
+
         server.abort();
     }
 

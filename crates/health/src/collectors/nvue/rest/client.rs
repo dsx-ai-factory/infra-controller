@@ -18,15 +18,16 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use arc_swap::ArcSwapOption;
 use base64::Engine as _;
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use chrono_tz::Tz;
-use http::HeaderValue;
 use http::header::{ACCEPT, AUTHORIZATION};
-use reqwest::Client;
+use http::{HeaderValue, StatusCode};
+use reqwest::{Client, redirect};
 use serde::Deserialize;
 use serde::de::Error as _;
 use url::Url;
@@ -78,16 +79,43 @@ pub(super) enum OptionalNvueResponse<T> {
     Present(T),
 }
 
+/// The strongest authentication outcome observed during a poll.
+/// Only the original endpoint can accept or reject credentials it received.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum AuthenticationOutcome {
+    #[default]
+    Inconclusive,
+    Accepted,
+    Refresh,
+    Rejected,
+}
+
+impl AuthenticationOutcome {
+    fn observe_status(&mut self, status: StatusCode, sent_credentials: bool) {
+        let outcome = match status {
+            StatusCode::UNAUTHORIZED if sent_credentials => Self::Rejected,
+            status if status.is_success() && sent_credentials => Self::Accepted,
+            _ => return,
+        };
+
+        *self = (*self).max(outcome);
+    }
+}
+
 pub(super) struct RestClient {
     switch_id: String,
     base_url: Url,
     credentials: ArcSwapOption<UsernamePassword>,
+    authentication_outcome: AuthenticationOutcome,
     paths: NvueRestPaths,
     http_client: RestHttpClient,
 }
 
 enum RestHttpClient {
-    Legacy(Client),
+    Legacy {
+        client: Client,
+        same_origin_hop: Arc<AtomicBool>,
+    },
 
     // Share the mTLS HTTP client provider across switch targets. Hyper-rustls
     // applies `[tls.switch].tls_server_name` only to SNI and certificate
@@ -103,6 +131,44 @@ enum RestHttpClient {
 
         request_timeout: Duration,
     },
+}
+
+impl RestHttpClient {
+    fn legacy(
+        base_url: &Url,
+        request_timeout: Duration,
+        self_signed_tls: bool,
+    ) -> Result<Self, HealthError> {
+        let same_origin_hop = Arc::new(AtomicBool::new(true));
+        let observed_hop = same_origin_hop.clone();
+        let default_policy = redirect::Policy::default();
+
+        let policy = redirect::Policy::custom(move |attempt| {
+            // Reqwest rebuilds each redirect from the original headers and
+            // strips Authorization if that hop crosses origins.
+            let same_origin = attempt
+                .previous()
+                .last()
+                .is_some_and(|previous| previous.origin() == attempt.url().origin());
+
+            observed_hop.store(same_origin, Ordering::Relaxed);
+            default_policy.redirect(attempt)
+        });
+
+        let client = Client::builder()
+            .timeout(request_timeout)
+            .danger_accept_invalid_certs(self_signed_tls)
+            .redirect(policy)
+            .build()
+            .map_err(|e| {
+                HealthError::HttpError(format!("{base_url}: failed to create HTTP client: {e}"))
+            })?;
+
+        Ok(Self::Legacy {
+            client,
+            same_origin_hop,
+        })
+    }
 }
 
 impl RestClient {
@@ -137,26 +203,14 @@ impl RestClient {
                 current_client: ArcSwapOption::empty(),
                 request_timeout,
             },
-            None => {
-                let mut builder = Client::builder().timeout(request_timeout);
-
-                if self_signed_tls {
-                    // ! dangerously accept the self-signed certificate.
-                    builder = builder.danger_accept_invalid_certs(true);
-                }
-
-                let client = builder.build().map_err(|e| {
-                    HealthError::HttpError(format!("{base_url}: failed to create HTTP client: {e}"))
-                })?;
-
-                RestHttpClient::Legacy(client)
-            }
+            None => RestHttpClient::legacy(&base_url, request_timeout, self_signed_tls)?,
         };
 
         Ok(Self {
             switch_id,
             base_url,
             credentials: ArcSwapOption::empty(),
+            authentication_outcome: AuthenticationOutcome::default(),
             paths,
             http_client,
         })
@@ -169,19 +223,15 @@ impl RestClient {
         request_timeout: Duration,
         paths: NvueRestPaths,
     ) -> Result<Self, HealthError> {
-        let client = Client::builder()
-            .timeout(request_timeout)
-            .build()
-            .map_err(|e| {
-                HealthError::HttpError(format!("{base_url}: failed to create HTTP client: {e}"))
-            })?;
+        let http_client = RestHttpClient::legacy(&base_url, request_timeout, false)?;
 
         Ok(Self {
             switch_id,
             base_url,
             credentials: ArcSwapOption::empty(),
+            authentication_outcome: AuthenticationOutcome::default(),
             paths,
-            http_client: RestHttpClient::Legacy(client),
+            http_client,
         })
     }
 
@@ -222,8 +272,13 @@ impl RestClient {
         self.credentials.load().is_some()
     }
 
+    /// Takes the strongest authentication outcome and resets it for the next poll.
+    pub(super) fn take_authentication_outcome(&mut self) -> AuthenticationOutcome {
+        std::mem::take(&mut self.authentication_outcome)
+    }
+
     pub(super) async fn get_system_health(
-        &self,
+        &mut self,
     ) -> Result<Option<SystemHealthResponse>, HealthError> {
         if !self.paths.system_health_enabled {
             return Ok(None);
@@ -233,7 +288,7 @@ impl RestClient {
     }
 
     pub(super) async fn get_system_reboot_reason(
-        &self,
+        &mut self,
     ) -> Result<OptionalNvueResponse<RebootReasonResponse>, HealthError> {
         if !self.paths.system_reboot_reason_enabled {
             return Ok(OptionalNvueResponse::Disabled);
@@ -246,13 +301,13 @@ impl RestClient {
     /// Reads `/nvue_v1/system`, which reports the switch time zone. No path
     /// flag gates it: the collector requests it only to read the `gentime` of
     /// a reboot reason it has already collected.
-    pub(super) async fn get_system(&self) -> Result<SystemResponse, HealthError> {
+    pub(super) async fn get_system(&mut self) -> Result<SystemResponse, HealthError> {
         let url = self.join_path(NVUE_SYSTEM)?;
         self.do_get(url, &[]).await
     }
 
     pub(super) async fn get_cluster_apps(
-        &self,
+        &mut self,
     ) -> Result<Option<ClusterAppsResponse>, HealthError> {
         if !self.paths.cluster_apps_enabled {
             return Ok(None);
@@ -262,7 +317,7 @@ impl RestClient {
     }
 
     pub(super) async fn get_sdn_partitions(
-        &self,
+        &mut self,
     ) -> Result<Option<SdnPartitionsResponse>, HealthError> {
         if !self.paths.sdn_partitions_enabled {
             return Ok(None);
@@ -272,7 +327,7 @@ impl RestClient {
     }
 
     pub(super) async fn get_platform_environment_fan(
-        &self,
+        &mut self,
     ) -> Result<Option<FanEnvironmentResponse>, HealthError> {
         if !self.paths.platform_environment_fan_enabled {
             return Ok(None);
@@ -282,7 +337,7 @@ impl RestClient {
     }
 
     pub(super) async fn get_platform_environment_temperature(
-        &self,
+        &mut self,
     ) -> Result<Option<TemperatureEnvironmentResponse>, HealthError> {
         if !self.paths.platform_environment_temperature_enabled {
             return Ok(None);
@@ -292,7 +347,7 @@ impl RestClient {
     }
 
     pub(super) async fn get_platform_environment_leakage(
-        &self,
+        &mut self,
     ) -> Result<OptionalNvueResponse<LeakageEnvironmentResponse>, HealthError> {
         if !self.paths.platform_environment_leakage_enabled {
             return Ok(OptionalNvueResponse::Disabled);
@@ -303,7 +358,7 @@ impl RestClient {
     }
 
     pub(super) async fn get_platform_environment(
-        &self,
+        &mut self,
     ) -> Result<Option<PlatformEnvironmentResponse>, HealthError> {
         if !self.paths.platform_environment_status_enabled {
             return Ok(None);
@@ -312,7 +367,9 @@ impl RestClient {
         self.do_get(url, &[]).await.map(Some)
     }
 
-    pub(super) async fn get_interfaces(&self) -> Result<Option<InterfacesResponse>, HealthError> {
+    pub(super) async fn get_interfaces(
+        &mut self,
+    ) -> Result<Option<InterfacesResponse>, HealthError> {
         if !self.paths.interfaces_enabled {
             return Ok(None);
         }
@@ -340,7 +397,7 @@ impl RestClient {
     }
 
     async fn do_get<T: for<'de> Deserialize<'de>>(
-        &self,
+        &mut self,
         url: Url,
         extra_query: &[(&str, &str)],
     ) -> Result<T, HealthError> {
@@ -357,13 +414,21 @@ impl RestClient {
                 .extend_pairs(extra_query.iter().copied());
         }
 
+        let credentials = self.credentials.load_full();
+        let sent_credentials = credentials.is_some();
+
         let (status, body) = match &self.http_client {
-            RestHttpClient::Legacy(client) => {
+            RestHttpClient::Legacy {
+                client,
+                same_origin_hop,
+            } => {
+                same_origin_hop.store(true, Ordering::Relaxed);
+
                 let mut request = client
                     .get(url.as_str())
                     .header("accept", "application/json");
 
-                if let Some(creds) = self.credentials.load_full() {
+                if let Some(creds) = &credentials {
                     request = request.basic_auth(&creds.username, creds.password.as_ref());
                 }
 
@@ -375,6 +440,13 @@ impl RestClient {
                 })?;
 
                 let status = response.status();
+
+                let authenticated_request = sent_credentials
+                    && same_origin_hop.load(Ordering::Relaxed)
+                    && response.url().origin() == url.origin();
+
+                self.authentication_outcome
+                    .observe_status(status, authenticated_request);
 
                 let body = response.bytes().await.map_err(|e| {
                     HealthError::HttpError(format!(
@@ -397,7 +469,7 @@ impl RestClient {
 
                 let mut headers = vec![(ACCEPT, HeaderValue::from_static("application/json"))];
 
-                if let Some(creds) = self.credentials.load_full() {
+                if let Some(creds) = &credentials {
                     let password = creds.password.as_deref().unwrap_or_default();
                     let encoded = base64::engine::general_purpose::STANDARD
                         .encode(format!("{}:{password}", creds.username));
@@ -414,7 +486,10 @@ impl RestClient {
                 }
 
                 let response = client
-                    .get(&url, headers, *request_timeout)
+                    .get(&url, headers, *request_timeout, |status| {
+                        self.authentication_outcome
+                            .observe_status(status, sent_credentials);
+                    })
                     .await
                     .map_err(|e| {
                         HealthError::HttpError(format!(
@@ -428,6 +503,16 @@ impl RestClient {
         };
 
         if !status.is_success() {
+            // Only a complete response drives cache invalidation without a credential verdict.
+            // The incidental time zone lookup may return 403 with otherwise usable credentials.
+            if status == StatusCode::UNAUTHORIZED
+                || (status == StatusCode::FORBIDDEN && url.path() != NVUE_SYSTEM)
+            {
+                self.authentication_outcome = self
+                    .authentication_outcome
+                    .max(AuthenticationOutcome::Refresh);
+            }
+
             let body = String::from_utf8_lossy(&body);
 
             return Err(HealthError::HttpError(format!(
@@ -445,7 +530,7 @@ impl RestClient {
     }
 
     async fn do_get_nullable<T: for<'de> Deserialize<'de>>(
-        &self,
+        &mut self,
         url: Url,
         extra_query: &[(&str, &str)],
     ) -> Result<OptionalNvueResponse<T>, HealthError> {
