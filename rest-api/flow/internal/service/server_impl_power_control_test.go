@@ -159,7 +159,7 @@ func TestExecutionModeFromProto(t *testing.T) {
 	}
 }
 
-func TestFlowServerImpl_PowerOnRack(t *testing.T) {
+func TestFlowServerImpl_PowerOnRackSubmissionErrors(t *testing.T) {
 	tests := []struct {
 		name  string
 		cause error
