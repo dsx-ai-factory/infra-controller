@@ -918,12 +918,12 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 			Handler: apiHandler.NewResetMachineChassisHandler(dbSession, scp),
 		},
 		{
-			Path:    apiPathPrefix + "/machine/:id/attestation",
+			Path:    apiPathPrefix + "/machine/:id/attestation/job",
 			Method:  http.MethodPost,
 			Handler: apiHandler.NewCreateMachineAttestationJobHandler(dbSession, scp),
 		},
 		{
-			Path:    apiPathPrefix + "/machine/:id/attestation",
+			Path:    apiPathPrefix + "/machine/:id/attestation/status",
 			Method:  http.MethodGet,
 			Handler: apiHandler.NewGetMachineAttestationStatusHandler(dbSession, scp),
 		},

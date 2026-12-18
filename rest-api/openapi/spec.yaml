@@ -14712,7 +14712,7 @@ paths:
         For Infrastructure Providers: Org must have an Infrastructure Provider entity and own the Site that the Machine belongs to. User must have authorization role with `PROVIDER_ADMIN` suffix.
 
         For Tenants: Org must have a Tenant with `TargetedInstanceCreation` capability enabled and Tenant Account with Machine's Provider. User must have authorization role with `TENANT_ADMIN` suffix.
-  '/v2/org/{org}/nico/machine/{machineId}/attestation':
+  '/v2/org/{org}/nico/machine/{machineId}/attestation/job':
     parameters:
       - schema:
           type: string
@@ -14740,7 +14740,7 @@ paths:
       description: |-
         Schedule SPDM attestation of the devices that the Machine's attestation profile selects. The receipt reports the scheduled job, or the `outcome` explaining why nothing was scheduled. A Machine assigned to an Instance returns 400.
 
-        A trigger can contact the Machine's BMC during discovery. Limit concurrent fleet-wide triggers according to Site capacity. Fleet status covers controller jobs only. `GET /machine/{machineId}/attestation` reads the Machine live and can contact the BMC. `GET /attestation/job/{jobId}` follows one job and does not contact the BMC.
+        A trigger can contact the Machine's BMC during discovery. Limit concurrent fleet-wide triggers according to Site capacity. Fleet status covers controller jobs only. `GET /machine/{machineId}/attestation/status` reads the Machine and can contact the BMC. `GET /attestation/job/{jobId}` follows one job and does not contact the BMC.
 
         Org must have an Infrastructure Provider entity that owns the Machine. User must have authorization role with `PROVIDER_ADMIN` suffix.
       requestBody:
@@ -14771,6 +14771,23 @@ paths:
         '503':
           description: 'Attestation is disabled on the Site, or the Site is unavailable.'
           $ref: '#/components/responses/GenericHttpError'
+  '/v2/org/{org}/nico/machine/{machineId}/attestation/status':
+    parameters:
+      - schema:
+          type: string
+        name: org
+        in: path
+        required: true
+        description: Name of the Org
+      - schema:
+          type: string
+          minLength: 1
+          pattern: '^[\x20-\x7E]+$'
+          example: fm100htjtiaehv1n5vh67tbmqq4eabcjdmabc2sbrhuqcmo7gjmxgqfbab0
+        name: machineId
+        in: path
+        required: true
+        description: ID of the Machine. It must be nonempty printable ASCII (0x20-0x7E). An unknown Machine, or one the org's Infrastructure Provider does not own, returns 404.
     get:
       summary: Retrieve Machine Attestation Status
       tags:
@@ -14780,7 +14797,7 @@ paths:
         - machine
         - attestation
       description: |-
-        Assess the Machine's attestation live from its current attestation profile and BMC component inventory. The assessment is read-only and does not schedule attestation.
+        Choose attesters from the Machine's current profile and BMC inventory, then report each attester's latest retained result. `Passed` can come from an earlier job. `InProgress` includes a selected attester that has no retained result, including when no job is running. The assessment does not schedule attestation.
 
 
         Org must have an Infrastructure Provider entity that owns the Machine. User must have authorization role with `PROVIDER_ADMIN` suffix.

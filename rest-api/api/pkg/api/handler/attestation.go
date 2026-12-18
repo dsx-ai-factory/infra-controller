@@ -717,7 +717,7 @@ func NewCreateMachineAttestationJobHandler(dbSession *cdb.Session, scp *sc.Clien
 // @Param machineId path string true "ID of Machine"
 // @Param request body model.APIMachineAttestationTriggerRequest true "Trigger options"
 // @Success 200 {object} model.APIMachineAttestationTrigger
-// @Router /v2/org/{org}/nico/machine/{machineId}/attestation [post]
+// @Router /v2/org/{org}/nico/machine/{machineId}/attestation/job [post]
 func (cmajh CreateMachineAttestationJobHandler) Handle(c echo.Context) error {
 	org, dbUser, ctx, logger, handlerSpan := common.SetupHandler("MachineAttestation", "Trigger", c)
 	if handlerSpan != nil {
@@ -779,7 +779,7 @@ func NewGetMachineAttestationStatusHandler(dbSession *cdb.Session, scp *sc.Clien
 
 // Handle godoc
 // @Summary Retrieve Machine Attestation Status
-// @Description Assess the machine's attestation using its current profile and BMC component inventory. The assessment is read-only.
+// @Description Choose attesters from the machine's current profile and BMC inventory, then report each attester's latest retained result. Passed can come from an earlier job. InProgress includes a selected attester with no retained result, including when no job is running. The assessment is read-only.
 // @Tags attestation
 // @Produce json
 // @Security ApiKeyAuth
@@ -787,7 +787,7 @@ func NewGetMachineAttestationStatusHandler(dbSession *cdb.Session, scp *sc.Clien
 // @Param machineId path string true "ID of Machine"
 // @Param redfishTimeoutSecs query integer false "Bound on the whole assessment in seconds, 1-35; 30 when omitted"
 // @Success 200 {object} model.APIMachineAttestationStatus
-// @Router /v2/org/{org}/nico/machine/{machineId}/attestation [get]
+// @Router /v2/org/{org}/nico/machine/{machineId}/attestation/status [get]
 func (h GetMachineAttestationStatusHandler) Handle(c echo.Context) error {
 	org, dbUser, ctx, logger, handlerSpan := common.SetupHandler("MachineAttestation", "GetStatus", c)
 	if handlerSpan != nil {
