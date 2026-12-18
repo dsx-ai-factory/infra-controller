@@ -224,7 +224,7 @@ an API restart. The defaults and validation contract is:
 
 | Setting | Default and accepted values | Startup behavior |
 | --- | --- | --- |
-| `enabled` | `false` or `true`. | `false` installs no bearer validator. `true` requires a TLS listener and readable `[tls] root_cafile_path`; the API refuses startup rather than accepting bearer tokens over plaintext. |
+| `enabled` | `false` or `true`. | `false` installs no validator for node-auth tokens. `true` requires a TLS listener and readable `[tls] root_cafile_path`; the API refuses startup rather than accepting bearer tokens over plaintext. |
 | `max_token_ttl_sec` | `900` seconds; with bearer auth enabled, an integer from `300` (the node's fixed minted lifetime) through `86400`, inclusive. | `0`, `1`–`299`, and values greater than `86400` fail startup when `enabled = true`. When bearer auth is disabled, this inactive value is not otherwise validated. |
 | `mtls_enabled` | `true` or `false`; it controls only machine mTLS identities. | Setting both `enabled` and `mtls_enabled` to `false` always fails startup because no node credential would remain. Service and admin client certificates are unaffected. |
 | `fmds_use_node_tokens` | Unset; then follows `enabled`. An explicit boolean is a rollout override. | `true` with `enabled = false` always fails startup, because that deployment would make fmds present tokens to an API that rejects them. |
@@ -687,8 +687,12 @@ A nico-api build without this section ignores `[node_auth.dsx]`: it logs
 and accepts no DSX tokens. With top-level `deny_unknown_fields = true`, that
 build refuses to start instead, so remove the section before rolling back.
 Either way, that build cannot authenticate a DPU that presents only a DSX
-token. Roll back only while every DPU still holds a NICo-issued machine
-certificate, which that build accepts.
+token. Before rolling back, confirm that every DPU presents a credential that
+build accepts under its `[node_auth]` settings:
+
+- With `mtls_enabled = true`, the DPU's NICo-issued machine certificate,
+  presented as its mTLS client certificate.
+- With `enabled = true`, a bearer token signed with that certificate's key.
 
 With both kinds of bearer token enabled, the API sends a token that carries an
 `x5c` header to the node-auth validator and every other token to the DSX
@@ -893,6 +897,9 @@ accepts tokens, and only then stop accepting them:
    value, and leaving it costs nothing.
 4. **Verify** that node-auth is quiet: `RUST_LOG=node_auth=debug` should show
    no bearer validation, and `phone_home` should be succeeding from fmds.
+   With `[node_auth.dsx]` enabled, accepted DSX bearer tokens still appear
+   and do not count. A rejected one may be a node that still presents a
+   node-auth token: the DSX validator then receives every bearer token.
 
 To roll forward again, reverse it: turn `enabled` on and confirm the API
 accepts tokens, then clear `fmds_use_node_tokens` (or set it to `true`) to

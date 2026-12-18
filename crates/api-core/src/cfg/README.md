@@ -544,8 +544,12 @@ A nico-api build without this section ignores `[node_auth.dsx]`: it logs
 and accepts no DSX tokens. With top-level `deny_unknown_fields = true`, that
 build refuses to start instead, so remove the section before rolling back.
 Either way, that build cannot authenticate a DPU that presents only a DSX
-token. Roll back only while every DPU still holds a NICo-issued machine
-certificate, which that build accepts.
+token. Before rolling back, confirm that every DPU presents a credential that
+build accepts under its `[node_auth]` settings:
+
+- With `mtls_enabled = true`, the DPU's NICo-issued machine certificate,
+  presented as its mTLS client certificate.
+- With `enabled = true`, a bearer token signed with that certificate's key.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|

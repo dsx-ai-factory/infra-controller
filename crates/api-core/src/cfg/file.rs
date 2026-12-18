@@ -3249,8 +3249,9 @@ impl Default for MachineIdentityConfig {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeAuthConfig {
-    /// Master switch. When false, no bearer authenticator is installed and
-    /// nodes keep authenticating via mTLS client certs only.
+    /// Master switch for the bearer tokens nodes sign with their machine
+    /// certificate key. When false, the API installs no validator for them.
+    /// DSX workload tokens have their own switch, in [`dsx`](Self::dsx).
     #[serde(default = "node_auth_default_enabled")]
     pub enabled: bool,
     /// Maximum accepted token lifetime, in seconds. Nodes mint 5-minute
