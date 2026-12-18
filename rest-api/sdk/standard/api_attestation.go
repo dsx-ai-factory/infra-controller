@@ -364,7 +364,6 @@ type ApiDeleteAttestationProfileRequest struct {
 	ctx                       context.Context
 	ApiService                *AttestationAPIService
 	siteId                    *string
-	version                   *string
 	org                       string
 	hardwareClass             string
 	acknowledgeFallbackImpact *bool
@@ -373,12 +372,6 @@ type ApiDeleteAttestationProfileRequest struct {
 // ID of the Site
 func (r ApiDeleteAttestationProfileRequest) SiteId(siteId string) ApiDeleteAttestationProfileRequest {
 	r.siteId = &siteId
-	return r
-}
-
-// Opaque version of the profile as last read.
-func (r ApiDeleteAttestationProfileRequest) Version(version string) ApiDeleteAttestationProfileRequest {
-	r.version = &version
 	return r
 }
 
@@ -395,7 +388,7 @@ func (r ApiDeleteAttestationProfileRequest) Execute() (*http.Response, error) {
 /*
 DeleteAttestationProfile Delete Attestation Profile
 
-Delete an attestation profile when `version` is the profile's current version. Deleting the `any` profile removes the fallback for every hardware class without its own profile, so it requires `acknowledgeFallbackImpact=true`.
+Delete the attestation profile for a hardware class. A class has one profile, so this removes that profile rather than one version of it. Deleting the `any` profile removes the fallback for every hardware class without its own profile, so it requires `acknowledgeFallbackImpact=true`.
 
 Org must have an Infrastructure Provider entity that owns the Site. User must have authorization role with `PROVIDER_ADMIN` suffix.
 
@@ -436,15 +429,7 @@ func (a *AttestationAPIService) DeleteAttestationProfileExecute(r ApiDeleteAttes
 	if r.siteId == nil {
 		return nil, reportError("siteId is required and must be specified")
 	}
-	if r.version == nil {
-		return nil, reportError("version is required and must be specified")
-	}
-	if strlen(*r.version) < 1 {
-		return nil, reportError("version must have at least 1 elements")
-	}
-
 	parameterAddToHeaderOrQuery(localVarQueryParams, "siteId", r.siteId, "form", "")
-	parameterAddToHeaderOrQuery(localVarQueryParams, "version", r.version, "form", "")
 	if r.acknowledgeFallbackImpact != nil {
 		parameterAddToHeaderOrQuery(localVarQueryParams, "acknowledgeFallbackImpact", r.acknowledgeFallbackImpact, "form", "")
 	} else {
@@ -514,17 +499,6 @@ func (a *AttestationAPIService) DeleteAttestationProfileExecute(r ApiDeleteAttes
 			return localVarHTTPResponse, newErr
 		}
 		if localVarHTTPResponse.StatusCode == 404 {
-			var v NICoAPIError
-			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
-			if err != nil {
-				newErr.error = err.Error()
-				return localVarHTTPResponse, newErr
-			}
-			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
-			newErr.model = v
-			return localVarHTTPResponse, newErr
-		}
-		if localVarHTTPResponse.StatusCode == 412 {
 			var v NICoAPIError
 			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
 			if err != nil {
@@ -1520,7 +1494,7 @@ func (r ApiGetAttestationProfileRequest) Execute() (*AttestationProfile, *http.R
 /*
 GetAttestationProfile Retrieve Attestation Profile
 
-Retrieve the SPDM attestation profile for a hardware class, including the `version` to pass when updating or deleting it.
+Retrieve the SPDM attestation profile for a hardware class, including the `version` to pass when updating it.
 
 Org must have an Infrastructure Provider entity that owns the Site. User must have authorization role with `PROVIDER_ADMIN` suffix.
 

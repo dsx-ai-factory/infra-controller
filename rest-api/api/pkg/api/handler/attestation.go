@@ -198,7 +198,7 @@ func NewGetAttestationProfileHandler(dbSession *cdb.Session, scp *sc.ClientPool)
 
 // Handle godoc
 // @Summary Retrieve Attestation Profile
-// @Description Read the SPDM attestation profile for a hardware class, including the version to pass when changing it.
+// @Description Read the SPDM attestation profile for a hardware class, including the version to pass when updating it.
 // @Tags attestation
 // @Produce json
 // @Security ApiKeyAuth
@@ -331,13 +331,12 @@ func NewDeleteAttestationProfileHandler(dbSession *cdb.Session, scp *sc.ClientPo
 
 // Handle godoc
 // @Summary Delete Attestation Profile
-// @Description Delete an attestation profile when version is the profile's current version. Deleting the any profile requires acknowledgeFallbackImpact=true.
+// @Description Delete the attestation profile for a hardware class. A class has one profile, so this removes that profile. Deleting the any profile requires acknowledgeFallbackImpact=true.
 // @Tags attestation
 // @Security ApiKeyAuth
 // @Param org path string true "Name of NGC organization"
 // @Param hardwareClass path string true "Hardware class, or any"
 // @Param siteId query string true "ID of the Site"
-// @Param version query string true "Version the caller read"
 // @Param acknowledgeFallbackImpact query boolean false "Required to delete the any profile"
 // @Success 204
 // @Router /v2/org/{org}/nico/attestation/profile/{hardwareClass} [delete]
