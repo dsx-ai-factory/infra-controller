@@ -83,6 +83,14 @@ async fn provider_ip_allocation_recovers_identity_and_retries_atomically(pool: s
     let source = source(api, "10.22.0.0/24").await;
     let mut request = allocation(tenant, &source, Value::PrefixLength(25));
     request.grants[0].constraint_type = pb::ProviderIpConstraintType::OnDemand.into();
+    let mut self_grant = request.clone();
+    self_grant.grants[0].id = Some(source.clone());
+    let err = api
+        .create_provider_ip_allocation(Request::new(self_grant))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert!(err.message().contains("its own source"));
     let spec = request.grants[0].clone();
     let grant = spec.id.clone().unwrap();
     let constraint = spec.constraint_id.clone().unwrap();
@@ -438,6 +446,12 @@ async fn allocated_subnet_and_vpc_prefix_share_space_and_recover_the_grant(pool:
             }),
         })
     };
+    // A grant allocation requires free space even when the live Subnet is in the same VPC.
+    let occupied = api
+        .create_vpc_prefix_from_ip_block(reserve(Value::ExactPrefix("192.0.4.128/27".into())))
+        .await
+        .unwrap_err();
+    assert_eq!(occupied.code(), Code::ResourceExhausted);
     let exact = api
         .create_vpc_prefix_from_ip_block(reserve(Value::ExactPrefix("192.0.4.160/27".into())))
         .await
@@ -1376,19 +1390,17 @@ async fn duplicate_allocation_in_an_import_fails_before_persisting_either_copy(p
     );
 }
 
-#[sqlx_test]
-async fn import_registers_a_draining_root_with_its_first_retained_grant(pool: PgPool) {
-    let harness = TestHarness::builder(pool).build().await;
-    let api = harness.api();
-    let owner = "draining-owner";
-    tenant(api, owner).await;
-    let prefix = "10.36.0.0/24";
+async fn draining_operator_root(
+    harness: &TestHarness,
+    prefix: &str,
+) -> carbide_uuid::site_prefix::SitePrefixId {
     let mut txn = harness.db_txn().await;
     db::site_prefix::reconcile_configured(&mut txn, &[prefix.parse().unwrap()])
         .await
         .unwrap();
     txn.commit().await.unwrap();
-    let site = api
+    let site = harness
+        .api()
         .find_site_prefix_ids(Request::new(pb::SitePrefixSearchFilter {
             prefix_match: Some(prefix.into()),
             prefix_match_type: Some(pb::PrefixMatchType::PrefixExact as i32),
@@ -1403,6 +1415,17 @@ async fn import_registers_a_draining_root_with_its_first_retained_grant(pool: Pg
         .await
         .unwrap();
     txn.commit().await.unwrap();
+    site
+}
+
+#[sqlx_test]
+async fn import_registers_a_draining_root_with_its_first_retained_grant(pool: PgPool) {
+    let harness = TestHarness::builder(pool).build().await;
+    let api = harness.api();
+    let owner = "draining-owner";
+    tenant(api, owner).await;
+    let prefix = "10.36.0.0/24";
+    let site = draining_operator_root(&harness, prefix).await;
     let root = id();
     let registration = pb::RegisterProviderIpSourceRequest {
         id: Some(root.clone()),
@@ -1466,7 +1489,7 @@ async fn import_registers_a_draining_root_with_its_first_retained_grant(pool: Pg
         .into_inner();
     assert_eq!(imported.blocks[0].parent_id, Some(root.clone()));
     let replay = api
-        .register_provider_ip_source(Request::new(registration))
+        .register_provider_ip_source(Request::new(registration.clone()))
         .await
         .unwrap()
         .into_inner();
@@ -1499,6 +1522,11 @@ async fn import_registers_a_draining_root_with_its_first_retained_grant(pool: Pg
             .unwrap()
     );
     txn.commit().await.unwrap();
+    let retry = api
+        .register_provider_ip_source(Request::new(registration))
+        .await
+        .unwrap_err();
+    assert_eq!(retry.code(), Code::FailedPrecondition);
 }
 
 #[sqlx_test]
@@ -1529,4 +1557,43 @@ async fn overlapping_source_registration_reports_the_conflicting_prefix(pool: Pg
         .blocks
         .is_empty()
     );
+}
+
+#[sqlx_test]
+async fn first_link_of_granted_manual_source_retains_a_draining_root(pool: PgPool) {
+    let harness = TestHarness::builder(pool).build().await;
+    let api = harness.api();
+    let owner = "manual-source-owner";
+    tenant(api, owner).await;
+    let prefix = "10.36.0.0/24";
+    let root = source(api, prefix).await;
+    api.create_provider_ip_allocation(Request::new(allocation(
+        owner,
+        &root,
+        Value::PrefixLength(26),
+    )))
+    .await
+    .unwrap();
+    let site = draining_operator_root(&harness, prefix).await;
+    api.register_provider_ip_source(Request::new(pb::RegisterProviderIpSourceRequest {
+        id: Some(root.clone()),
+        prefix: prefix.into(),
+        routing_type: pb::ProviderIpRoutingType::DatacenterOnly.into(),
+        site_prefix_id: Some(site),
+    }))
+    .await
+    .unwrap();
+    let read = api
+        .find_provider_ip_blocks_by_ids(Request::new(pb::ProviderIpBlockIdList { ids: vec![root] }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(read.blocks[0].site_prefix_id, Some(site));
+    let mut txn = harness.db_txn().await;
+    assert!(
+        db::site_prefix::operator_managed_prefix_has_retained_children(&mut *txn, site)
+            .await
+            .unwrap()
+    );
+    txn.commit().await.unwrap();
 }

@@ -74832,7 +74832,8 @@ type CreateVpcPrefixFromIpBlockRequest struct {
 	GrantId   *UUID                     `protobuf:"bytes,2,opt,name=grant_id,json=grantId,proto3" json:"grant_id,omitempty"`
 	// Length selection uses the eligibility and exhaustion rules documented on
 	// CreateNetworkSegmentFromIpBlockRequest.prefix_length. An exact request
-	// requires the supplied CIDR to pass admission.
+	// requires a free CIDR that passes admission. Existing direct Subnets occupy space
+	// even when they belong to the same VPC.
 	Selection     *ProviderPrefixSelection `protobuf:"bytes,3,opt,name=selection,proto3" json:"selection,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

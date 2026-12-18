@@ -236,6 +236,12 @@ fn parse_allocation(r: rpc::CreateProviderIpAllocationRequest) -> CarbideResult<
     let mut grants = Vec::with_capacity(r.grants.len());
     for g in r.grants {
         let source_id = required_uuid(g.source_id, "source ID")?;
+        let grant_id = required_uuid(g.id, "grant ID")?;
+        if grant_id == source_id {
+            return Err(CarbideError::InvalidArgument(
+                "a grant cannot be its own source".into(),
+            ));
+        }
         if !sources.insert(source_id) {
             return Err(CarbideError::InvalidArgument(
                 "an allocation requires distinct sources".into(),
@@ -249,7 +255,7 @@ fn parse_allocation(r: rpc::CreateProviderIpAllocationRequest) -> CarbideResult<
             ));
         }
         grants.push(GrantRequest {
-            id: required_uuid(g.id, "grant ID")?,
+            id: grant_id,
             source_id,
             constraint_id: required_uuid(g.constraint_id, "constraint ID")?,
             constraint_type: match rpc::ProviderIpConstraintType::try_from(g.constraint_type) {

@@ -13233,7 +13233,8 @@ message CreateVpcPrefixFromIpBlockRequest {
   common.UUID grant_id = 2;
   // Length selection uses the eligibility and exhaustion rules documented on
   // CreateNetworkSegmentFromIpBlockRequest.prefix_length. An exact request
-  // requires the supplied CIDR to pass admission.
+  // requires a free CIDR that passes admission. Existing direct Subnets occupy space
+  // even when they belong to the same VPC.
   ProviderPrefixSelection selection = 3;
 }
 
