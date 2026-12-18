@@ -221,7 +221,7 @@ Keep the mode and the values used at initial install, because `setup.sh` does no
 
 `setup.sh` also needs a resolver for the DPU cluster CoreDNS. It reads `nico-dhcp.config.kea.hookParameters.nameservers` from the core values file in every DPF run that does not set `NICO_DPF_COREDNS_UPSTREAM`, including with `--skip-core`. Reading the file needs `python3` with PyYAML. A site that passed `--core-values` at initial install passes the same file again. Export `NICO_DPF_COREDNS_UPSTREAM` only to use other resolvers or when that file is not available. Preflight reports an error when neither gives a value.
 
-`setup.sh` sets `spec.coreDNS.upstreamNameservers` in the `DPFOperatorConfig` to that resolver. Since DPF v26.8.0, the CoreDNS that serves the DPU cluster runs in the host cluster and forwards names outside the cluster domain, such as the `.forge` names, to the resolvers in this field. An existing DPU cluster uses its own DNS instead, which must resolve the `.forge` names. A site installed without the field gets it when `setup.sh` runs phase 5b again. Upgrades performed outside `setup.sh` must set the field. Refer to [DPFOperatorConfig](dpf.md#32-dpfoperatorconfig).
+`setup.sh` sets `spec.coreDNS.upstreamNameservers` in the `DPFOperatorConfig` in both DPU cluster modes. For a Kamaji DPU cluster with a keepalived VIP, since DPF v26.8.0, CoreDNS runs on the host cluster and forwards names outside the cluster domain, such as `.forge` names, to the resolvers in this field. If you upgrade Kamaji outside `setup.sh`, set the field yourself. An existing DPU cluster uses its own DNS, which must resolve `.forge` names. Refer to [DPFOperatorConfig](dpf.md#32-dpfoperatorconfig).
 
 On a DPF site, check the installed DPF version and any pending target:
 
