@@ -279,9 +279,14 @@ const SOCAT_PROGRAM_ADDRESSES: &[&str] = &["exec", "system", "shell"];
 /// netcat-traditional has `-e` and `-c` too.
 const NETCAT_PROGRAM_OPTIONS: &[&str] = &["exec", "sh-exec", "lua-exec", "lua-exec-internal"];
 
-/// The long options of `ncat` that take a value (ncat 7.99), by their full name: without `=`, the
-/// next word is that value, whatever it starts with. One not named here takes no word.
+/// The long options of `ncat` that take a value (ncat 7.99, its unlisted ones included): without
+/// `=`, the next word is that value, whatever it starts with.
 const NETCAT_VALUE_OPTIONS: &[&str] = &[
+    "exec",
+    "sh-exec",
+    "lua-exec",
+    "lua-exec-internal",
+    "nsock-engine",
     "max-conns",
     "delay",
     "output",
@@ -306,6 +311,44 @@ const NETCAT_VALUE_OPTIONS: &[&str] = &[
     "ssl-alpn",
 ];
 
+/// The long options of `ncat` that take no value (ncat 7.99; `vsock` where it is built).
+const NETCAT_FLAG_OPTIONS: &[&str] = &[
+    "append-output",
+    "broker",
+    "chat",
+    "crlf",
+    "help",
+    "keep-open",
+    "listen",
+    "no-shutdown",
+    "nodns",
+    "recv-only",
+    "sctp",
+    "send-only",
+    "ssl",
+    "ssl-verify",
+    "talk",
+    "telnet",
+    "test",
+    "udp",
+    "unixsock",
+    "verbose",
+    "version",
+    "vsock",
+];
+
+/// Whether `ncat` reads the word after the long option `--name` as its value: `name` is a value
+/// option, or an abbreviation that only value options start with (ncat takes it as one of them, or
+/// refuses it as ambiguous and runs nothing). An exact flag (`--ssl`), an abbreviation a flag also
+/// starts with, and a name not known take no word, so the next word is still read.
+fn netcat_takes_value(name: &str) -> bool {
+    if NETCAT_FLAG_OPTIONS.contains(&name) {
+        return false;
+    }
+    let starts = |options: &[&str]| options.iter().any(|o| o.starts_with(name));
+    !name.is_empty() && starts(NETCAT_VALUE_OPTIONS) && !starts(NETCAT_FLAG_OPTIONS)
+}
+
 /// The short options of `ncat` that take a value (ncat 7.99; netcat-traditional's are the same
 /// letters where it has them): the rest of the word, or the next word when nothing follows.
 const NETCAT_VALUE_LETTERS: &str = "GgimopqswxX";
@@ -319,10 +362,11 @@ const NETCAT_FLAGS: &str = "46bCDdFhklNnrStUuvz";
 /// of a `!!` dual address) of a type that starts one, or an `ncat` exec option (`-e`, `-c`,
 /// `--exec`, `--sh-exec`, `--lua-exec`, `--lua-exec-internal`, with the value attached or not, a
 /// short one after flags that take no value, a long one by any prefix `getopt_long` accepts). The
-/// words are read as `getopt` reads them: the value of an option that takes one is skipped even
-/// when it starts with `-` (`-o -events.log`, `-o --`), and options end at a `--` that is not a
-/// value. A word is skipped only after an option known to take one, so an option not known
-/// leaves the next word to be read.
+/// words are read as `getopt` reads them: the value of an option that takes one, by its full
+/// name or an abbreviation, is skipped even when it starts with `-` (`-o -events.log`,
+/// `--out --`). A word is skipped only after an option known to take one, so an option not known
+/// leaves the next word to be read, and a `--` does not end the reading: a word after it is a
+/// host or a port, never an option that starts a program.
 fn proxy_starts_program(program: &str, command: &str) -> bool {
     let args = command.split_whitespace().skip(1);
     match program {
@@ -335,17 +379,16 @@ fn proxy_starts_program(program: &str, command: &str) -> bool {
         "ncat" | "nc" | "netcat" => {
             let mut words = args;
             while let Some(word) = words.next() {
-                if word == "--" {
-                    break;
-                }
                 if let Some(long) = word.strip_prefix("--") {
                     let (name, attached) = long
                         .split_once('=')
                         .map_or((long, false), |(n, _)| (n, true));
-                    if NETCAT_PROGRAM_OPTIONS.iter().any(|o| o.starts_with(name)) {
+                    if !name.is_empty()
+                        && NETCAT_PROGRAM_OPTIONS.iter().any(|o| o.starts_with(name))
+                    {
                         return true;
                     }
-                    if !attached && NETCAT_VALUE_OPTIONS.contains(&name) {
+                    if !attached && netcat_takes_value(name) {
                         words.next();
                     }
                 } else if let Some(cluster) = word.strip_prefix('-') {
@@ -3697,6 +3740,17 @@ exit 0; }}; exit 255"#
             ("ncat -x -cap.hex %h %p", false),
             ("ncat --hex-dump -cap.hex %h %p", false),
             ("ncat -- %h %p", false),
+            // An abbreviation of an option that takes a value takes it too; a flag, or one a flag
+            // also starts with, does not, and the next word is read.
+            ("ncat --out -- -e /tmp/proxy %h %p", true),
+            ("ncat --hex-d -- --exec /tmp/proxy %h %p", true),
+            ("nc --prox -- -c ssh %h %p", true),
+            ("ncat --ssl -e /usr/bin/ssh %h %p", true),
+            ("ncat --ssl-v -e /usr/bin/ssh %h %p", true),
+            ("ncat --unknown -e /usr/bin/ssh %h %p", true),
+            ("ncat --out -events.log %h %p", false),
+            ("ncat --prox proxy.example:3128 %h %p", false),
+            ("ncat --ssl %h %p", false),
             ("ncat %h %p", false),
             ("ncat -v -4 -w 5 %h %p", false),
             (
