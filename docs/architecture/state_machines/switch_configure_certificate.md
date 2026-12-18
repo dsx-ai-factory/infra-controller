@@ -180,9 +180,9 @@ binds NMX-C to the current NVUE material, and reconciles the fabric. NICo
 follows V2 with a primary-only `scale_up_fabric_telemetry` request when selected
 by the effective service list. Both NICo certificate requests pass `domain_name = None`.
 
-The complete rack skip, retry, restart, polling, success, and error transition
+The complete skip, retry, restart, polling, success, and error transition
 contract is defined under
-[ConfigureNmxCluster sub-states](rackstatemachine.md#configurenmxcluster-sub-states).
+[ConfigureNmxCluster sub-states](nvlink_domain.md#configurenmxcluster-sub-states).
 
 | Service value | RMS service description |
 |---------------|-------------------------|
