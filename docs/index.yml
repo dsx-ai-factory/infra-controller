@@ -832,6 +832,12 @@ navigation:
                   href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/firmware/firmware-nic-machine-set.md
                 - link: Show Desired Firmware
                   href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/firmware/firmware-nic-desired.md
+                - link: Update Overview
+                  href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/firmware/firmware-nic-update.md
+                - link: Request an Idle NIC Firmware Update
+                  href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/firmware/firmware-nic-update-request.md
+                - link: Check Idle NIC Firmware Update Status
+                  href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/firmware/firmware-nic-update-status.md
             - page: NICo mTLS and Authorization
               path: manuals/nico-api-auth.md
             - page: Re-creating Issuer/CA in Local Dev
