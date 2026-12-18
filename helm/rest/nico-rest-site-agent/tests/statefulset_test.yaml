@@ -36,6 +36,7 @@ tests:
           pattern: ^[0-9a-f]{64}$
 
   - it: reads both identity fields from the mounted registration Secret
+    template: statefulset.yaml
     set:
       siteIdentityFromRegistrationSecret: true
       secrets.siteRegistration: registered-site
@@ -59,6 +60,7 @@ tests:
                 name: registered-site
                 key: site-uuid
   - it: rejects simultaneous registration sources
+    template: statefulset.yaml
     set:
       siteIdentityFromRegistrationSecret: true
       bootstrap.enabled: true
@@ -66,6 +68,7 @@ tests:
       - failedTemplate:
           errorMessage: siteIdentityFromRegistrationSecret requires bootstrap.enabled=false
   - it: retains ConfigMap identity by default
+    template: statefulset.yaml
     asserts:
       - notExists:
           path: spec.template.spec.containers[0].env[?(@.name == "CLUSTER_ID")]
