@@ -25,6 +25,7 @@ pub mod machine;
 pub mod machine_a_tron;
 pub mod measured_boot;
 pub mod metrics;
+pub mod node_auth;
 pub use rms_mock::test_support as mock_rms;
 pub mod scout_stream;
 pub mod subnet;

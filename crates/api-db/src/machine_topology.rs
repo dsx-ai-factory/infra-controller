@@ -19,7 +19,9 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
 use carbide_uuid::DbTable;
-use carbide_uuid::machine::{AsMachineId, MachineId, MachineIdSubtypeTrait};
+use carbide_uuid::machine::{
+    AsMachineId, DpuMachineId, MachineId, MachineIdSubtypeTrait, MachineType,
+};
 use chrono::{TimeDelta, Utc};
 use itertools::Itertools;
 use model::bmc_info::BmcInfo;
@@ -445,6 +447,28 @@ pub async fn serial_for_machine(
         .map_err(|e| DatabaseError::query(query, e))
 }
 
+/// Returns every DPU's machine ID with the DMI product serial discovery
+/// recorded for it, verbatim. DPUs without a recorded product serial are
+/// omitted.
+///
+/// This is the serial NICo registers a DPU with in DPF, so it is also the
+/// serial DPF builds that DPU's workload identities from.
+pub async fn find_dpu_product_serials(
+    txn: impl DbReader<'_>,
+) -> DatabaseResult<Vec<(DpuMachineId, String)>> {
+    let query = r#"
+        SELECT machine_id, topology #>> '{discovery_data,Info,dmi_data,product_serial}'
+        FROM machine_topologies
+        WHERE starts_with(machine_id, $1)
+          AND NULLIF(topology #>> '{discovery_data,Info,dmi_data,product_serial}', '') IS NOT NULL
+    "#;
+    sqlx::query_as::<_, (DpuMachineId, String)>(query)
+        .bind(MachineType::Dpu.id_prefix())
+        .fetch_all(txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))
+}
+
 /// Search the topologyfor a string anywhere in the JSON.
 /// Used by the serial number finder for non-exact matches
 pub async fn find_freetext(
@@ -480,7 +504,7 @@ pub async fn set_topology_update_needed(
 mod tests {
     use std::net::IpAddr;
 
-    use carbide_uuid::machine::{MachineIdSource, MachineInterfaceId, MachineType};
+    use carbide_uuid::machine::{MachineIdSource, MachineInterfaceId};
     use carbide_uuid::network::NetworkSegmentId;
     use model::machine::ManagedHostState;
 
@@ -572,6 +596,75 @@ mod tests {
 
         // Guard against both sides agreeing only because both are empty.
         assert_eq!(batch.len(), 2);
+
+        txn.rollback().await?;
+        Ok(())
+    }
+
+    /// The DPU serial read must return what discovery recorded, untouched, for
+    /// DPUs only: its caller normalizes the serial itself and resolves the
+    /// result to a DPU identity.
+    #[crate::sqlx_test]
+    async fn dpu_product_serials_cover_only_dpus_with_a_recorded_serial(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut txn = pool.txn_begin().await?;
+
+        // (machine type, dmi_data as discovery stored it)
+        let rows = [
+            (
+                MachineType::Dpu,
+                Some(serde_json::json!({"product_serial": " MT2440600YYW "})),
+            ),
+            (
+                MachineType::Dpu,
+                Some(serde_json::json!({"product_serial": ""})),
+            ),
+            (
+                MachineType::Dpu,
+                Some(serde_json::json!({"board_serial": "B1"})),
+            ),
+            (MachineType::Dpu, None),
+            (
+                MachineType::Host,
+                Some(serde_json::json!({"product_serial": "HOST1"})),
+            ),
+        ];
+
+        let mut machine_ids = Vec::new();
+        for (index, (machine_type, dmi_data)) in rows.iter().enumerate() {
+            let mut hash = [0u8; 32];
+            hash[..8].copy_from_slice(&(index as u64).to_be_bytes());
+            let id = MachineId::new(
+                MachineIdSource::ProductBoardChassisSerial,
+                hash,
+                *machine_type,
+            );
+            crate::machine::create(txn.as_mut(), None, &id, ManagedHostState::Ready, None, 1)
+                .await?;
+            let mut info = serde_json::Map::new();
+            if let Some(dmi_data) = dmi_data {
+                info.insert("dmi_data".to_string(), dmi_data.clone());
+            }
+            sqlx::query("INSERT INTO machine_topologies (machine_id, topology) VALUES ($1, $2)")
+                .bind(id)
+                .bind(sqlx::types::Json(
+                    serde_json::json!({"discovery_data": {"Info": info}}),
+                ))
+                .execute(txn.as_mut())
+                .await?;
+            machine_ids.push(id);
+        }
+
+        let found = find_dpu_product_serials(txn.as_mut()).await?;
+
+        assert_eq!(
+            found,
+            vec![(
+                DpuMachineId::try_from(machine_ids[0])?,
+                " MT2440600YYW ".to_string()
+            )]
+        );
 
         txn.rollback().await?;
         Ok(())

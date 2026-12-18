@@ -15,6 +15,8 @@
  * limitations under the License.
  */
 
+/// `[node_auth.dsx]`: DSX workload-token authentication for DPF-deployed DPUs.
+pub mod dsx_node_auth;
 pub mod file;
 pub mod load;
 mod postgres;

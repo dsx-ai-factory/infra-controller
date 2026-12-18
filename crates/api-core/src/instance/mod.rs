@@ -4259,9 +4259,10 @@ mod tests {
     #[test]
     fn implicit_instance_vf_allocation_reports_effective_inventory_exhaustion() {
         // Each case pairs a complete site configuration with its persisted inventory
-        // classification.
+        // classification. Boxed: two whole configurations are too large to keep in one
+        // array on the stack.
         struct ExhaustionInput {
-            config: CarbideConfig,
+            config: Box<CarbideConfig>,
             inventory_source: InstanceVfInventorySource,
         }
 
@@ -4285,7 +4286,7 @@ mod tests {
                 Check {
                     scenario: "configured HBN inventory",
                     input: ExhaustionInput {
-                        config: hbn_config,
+                        config: Box::new(hbn_config),
                         inventory_source: InstanceVfInventorySource::HbnRepresentors,
                     },
                     expect: "invalid configuration: invalid value: cannot implicitly allocate 2 virtual functions for pf0/0; the configured instance VF inventory exposes only 1".to_string(),
@@ -4294,7 +4295,7 @@ mod tests {
                 Check {
                     scenario: "configured DPF intercept topology",
                     input: ExhaustionInput {
-                        config: topology_config,
+                        config: Box::new(topology_config),
                         inventory_source: InstanceVfInventorySource::DpfInterceptTopology,
                     },
                     expect: "invalid configuration: invalid value: cannot implicitly allocate 2 virtual functions for pf0/0; the configured DPF intercept-bridging topology exposes only 1".to_string(),
