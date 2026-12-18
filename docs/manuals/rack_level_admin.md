@@ -20,7 +20,9 @@ Rack-level administration does not require one fixed backend stack. NICo Core
 must be configured with a component-manager backend for each role being managed:
 
 - [RMS](../configuration/rms.md) can provide compute, switch,
-  and power-shelf management.
+  and power-shelf management. NVSwitch ingestion and NMX-C configuration need
+  the `rms` switch backend; refer to
+  [NVSwitch and NVLink Requirements](../architecture/backends/rms.md#nvswitch-and-nvlink-requirements).
 - An externally managed NSM is required only when the switch backend is set to
   `nsm`.
 - An externally managed PSM is required only when the power-shelf backend is
