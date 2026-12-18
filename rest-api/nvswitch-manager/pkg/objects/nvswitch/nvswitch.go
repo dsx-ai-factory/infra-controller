@@ -9,7 +9,7 @@ import (
 	"github.com/NVIDIA/infra-controller/rest-api/nvswitch-manager/pkg/objects/nvos"
 
 	"github.com/google/uuid"
-	gofish "github.com/stmcginnis/gofish/redfish"
+	gofish "github.com/stmcginnis/gofish/schemas"
 )
 
 // NVSwitchTray represents a complete NV-Switch tray with its two subsystems: BMC and NVOS.
