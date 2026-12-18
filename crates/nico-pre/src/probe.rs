@@ -274,9 +274,41 @@ const NON_AUTHENTICATING_PROXIES: &[&str] = &[
 /// The `socat` address types that start a program (socat 1.8; 1.7 has `EXEC` and `SYSTEM`).
 const SOCAT_PROGRAM_ADDRESSES: &[&str] = &["exec", "system", "shell"];
 
-/// The long options of `ncat` that start a program. `nc` and `netcat` are read the same way: on
-/// some distributions `nc` is `ncat`, and netcat-traditional has `-e` and `-c` too.
-const NETCAT_PROGRAM_OPTIONS: &[&str] = &["exec", "sh-exec", "lua-exec"];
+/// The long options of `ncat` that start a program, `--lua-exec-internal` (not in its help)
+/// included. `nc` and `netcat` are read the same way: on some distributions `nc` is `ncat`, and
+/// netcat-traditional has `-e` and `-c` too.
+const NETCAT_PROGRAM_OPTIONS: &[&str] = &["exec", "sh-exec", "lua-exec", "lua-exec-internal"];
+
+/// The long options of `ncat` that take a value (ncat 7.99), by their full name: without `=`, the
+/// next word is that value, whatever it starts with. One not named here takes no word.
+const NETCAT_VALUE_OPTIONS: &[&str] = &[
+    "max-conns",
+    "delay",
+    "output",
+    "hex-dump",
+    "idle-timeout",
+    "source-port",
+    "source",
+    "wait",
+    "proxy",
+    "proxy-type",
+    "proxy-auth",
+    "proxy-dns",
+    "allow",
+    "allowfile",
+    "deny",
+    "denyfile",
+    "ssl-cert",
+    "ssl-key",
+    "ssl-trustfile",
+    "ssl-ciphers",
+    "ssl-servername",
+    "ssl-alpn",
+];
+
+/// The short options of `ncat` that take a value (ncat 7.99; netcat-traditional's are the same
+/// letters where it has them): the rest of the word, or the next word when nothing follows.
+const NETCAT_VALUE_LETTERS: &str = "GgimopqswxX";
 
 /// The short options of `ncat`, netcat-traditional and OpenBSD `nc` that take no value, so a
 /// letter after them in one word (`-ve`) is an option of its own.
@@ -285,8 +317,12 @@ const NETCAT_FLAGS: &str = "46bCDdFhklNnrStUuvz";
 /// Whether the arguments of a `ProxyCommand` whose program is a known proxy make it start another
 /// program, which could be an `ssh` that asks for a password: a `socat` address (or either half
 /// of a `!!` dual address) of a type that starts one, or an `ncat` exec option (`-e`, `-c`,
-/// `--exec`, `--sh-exec`, `--lua-exec`, with the value attached or not, a short one after flags
-/// that take no value, a long one by any prefix `getopt_long` accepts).
+/// `--exec`, `--sh-exec`, `--lua-exec`, `--lua-exec-internal`, with the value attached or not, a
+/// short one after flags that take no value, a long one by any prefix `getopt_long` accepts). The
+/// words are read as `getopt` reads them: the value of an option that takes one is skipped even
+/// when it starts with `-` (`-o -events.log`, `-o --`), and options end at a `--` that is not a
+/// value. A word is skipped only after an option known to take one, so an option not known
+/// leaves the next word to be read.
 fn proxy_starts_program(program: &str, command: &str) -> bool {
     let args = command.split_whitespace().skip(1);
     match program {
@@ -296,19 +332,41 @@ fn proxy_starts_program(program: &str, command: &str) -> bool {
                 .iter()
                 .any(|t| t.eq_ignore_ascii_case(keyword))
         }),
-        "ncat" | "nc" | "netcat" => args.take_while(|word| *word != "--").any(|word| {
-            if let Some(long) = word.strip_prefix("--") {
-                let name = long.split('=').next().unwrap_or("");
-                !name.is_empty() && NETCAT_PROGRAM_OPTIONS.iter().any(|o| o.starts_with(name))
-            } else if let Some(cluster) = word.strip_prefix('-') {
-                cluster
-                    .chars()
-                    .take_while(|c| *c == 'e' || *c == 'c' || NETCAT_FLAGS.contains(*c))
-                    .any(|c| c == 'e' || c == 'c')
-            } else {
-                false
+        "ncat" | "nc" | "netcat" => {
+            let mut words = args;
+            while let Some(word) = words.next() {
+                if word == "--" {
+                    break;
+                }
+                if let Some(long) = word.strip_prefix("--") {
+                    let (name, attached) = long
+                        .split_once('=')
+                        .map_or((long, false), |(n, _)| (n, true));
+                    if NETCAT_PROGRAM_OPTIONS.iter().any(|o| o.starts_with(name)) {
+                        return true;
+                    }
+                    if !attached && NETCAT_VALUE_OPTIONS.contains(&name) {
+                        words.next();
+                    }
+                } else if let Some(cluster) = word.strip_prefix('-') {
+                    for (at, c) in cluster.char_indices() {
+                        if c == 'e' || c == 'c' {
+                            return true;
+                        }
+                        if NETCAT_FLAGS.contains(c) {
+                            continue;
+                        }
+                        // A value, attached or the next word; an option not known ends the
+                        // word, and the next one is still read.
+                        if NETCAT_VALUE_LETTERS.contains(c) && at + 1 == cluster.len() {
+                            words.next();
+                        }
+                        break;
+                    }
+                }
             }
-        }),
+            false
+        }
         _ => false,
     }
 }
@@ -3625,6 +3683,20 @@ exit 0; }}; exit 255"#
             ("ncat --sh-exec ssh %h %p", true),
             ("ncat --lua-exec /tmp/x.lua %h %p", true),
             ("ncat %h %p -e /usr/bin/ssh", true),
+            ("ncat --lua-exec-internal /tmp/x.lua %h %p", true),
+            ("nc --lua-exec-int /tmp/x.lua %h %p", true),
+            ("netcat --lua-exec-internal=/tmp/x.lua %h %p", true),
+            // A value is skipped whatever it starts with, and a `--` that is a value does not
+            // end the options.
+            ("ncat -o -- -e /usr/bin/ssh %h %p", true),
+            ("ncat --output -- -e /usr/bin/ssh %h %p", true),
+            ("ncat -x -- -c ssh %h %p", true),
+            ("ncat --hex-dump -- --exec /usr/bin/ssh %h %p", true),
+            ("ncat -o -events.log %h %p", false),
+            ("ncat --output -events.log %h %p", false),
+            ("ncat -x -cap.hex %h %p", false),
+            ("ncat --hex-dump -cap.hex %h %p", false),
+            ("ncat -- %h %p", false),
             ("ncat %h %p", false),
             ("ncat -v -4 -w 5 %h %p", false),
             (
