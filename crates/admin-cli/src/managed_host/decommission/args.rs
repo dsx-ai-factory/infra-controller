@@ -23,11 +23,11 @@ use clap::Parser;
 #[command(after_long_help = "\
 EXAMPLES:
 
-Start decommissioning a ready managed host:
+Start decommissioning an unassigned managed host:
     $ nico-admin-cli managed-host decommission fm100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg
 
 ")]
 pub(crate) struct Args {
-    #[clap(help = "ID of the managed host to decommission. It must be ready and have no instance")]
+    #[clap(help = "ID of the managed host to decommission. It must have no attached instance")]
     pub(crate) machine_id: StableHostMachineId,
 }

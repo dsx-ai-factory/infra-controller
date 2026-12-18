@@ -37,7 +37,7 @@ pub(crate) enum Cmd {
     #[clap(
         about = "Show or follow Machine Validation attempt logs",
         subcommand,
-        override_usage = "nico-admin-cli machine-validation logs [--extended] [--sort-by <SORT_BY>] [-h|--help] <subcommands>"
+        override_usage = "nico-admin-cli machine-validation logs [-h|--help] <subcommands>"
     )]
     Logs(logs::Args),
     #[clap(about = "Ondemand Validation", subcommand, visible_alias = "mvo")]

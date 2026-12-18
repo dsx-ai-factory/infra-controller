@@ -133,8 +133,11 @@ type testExistingIPBlock struct {
 	cidr        string
 	name        string
 	description string
+	labels      map[string]string
 	status      string
 	createdAgo  time.Duration
+	// updatedAgo moves the last write back, outside the stale inventory window.
+	updatedAgo time.Duration
 	// public gives the IP Block the Public routing type instead of DatacenterOnly.
 	public bool
 	// sitePrefixID links the IP Block to a Core SitePrefix. Empty leaves it unlinked.
@@ -157,11 +160,13 @@ type testIPBlockState struct {
 	sitePrefixID string
 	name         string
 	description  *string
-	status       string
-	public       bool
-	tenantOrg    string
-	otherSite    bool
-	deleted      bool
+	// labels is nil when the IP Block has no labels.
+	labels    map[string]string
+	status    string
+	public    bool
+	tenantOrg string
+	otherSite bool
+	deleted   bool
 	// existing means the IP Block existed before the call under test.
 	existing bool
 	// unchanged means the call under test did not write the IP Block.
@@ -183,6 +188,8 @@ const (
 	// testAllocationWaiting creates an Allocation's child IP Block while the
 	// inventory holds the Site row and waits for the Allocation's root.
 	testAllocationWaiting
+	// testForeignTenantMutation holds a tenant row from another Site.
+	testForeignTenantMutation
 )
 
 type testFixture struct {
@@ -263,6 +270,7 @@ func (f testFixture) createExistingIPBlocks(t *testing.T, blocks []testExistingI
 		created, err := dao.Create(ctx, nil, cdbm.IPBlockCreateInput{
 			Name:                     block.name,
 			Description:              description,
+			Labels:                   block.labels,
 			SiteID:                   site.ID,
 			InfrastructureProviderID: site.InfrastructureProviderID,
 			TenantID:                 tenantID,
@@ -293,6 +301,11 @@ func (f testFixture) createExistingIPBlocks(t *testing.T, blocks []testExistingI
 		if block.createdAgo > 0 {
 			_, err = f.session.DB.NewUpdate().Model(created).
 				Set("created = ?", time.Now().Add(-block.createdAgo)).WherePK().Exec(ctx)
+			require.NoError(t, err)
+		}
+		if block.updatedAgo > 0 {
+			_, err = f.session.DB.NewUpdate().Model(created).
+				Set("updated = ?", time.Now().Add(-block.updatedAgo)).WherePK().Exec(ctx)
 			require.NoError(t, err)
 		}
 		if !block.retired {
@@ -348,6 +361,9 @@ func (f testFixture) ipBlockStates(t *testing.T, before map[uuid.UUID]cdbm.IPBlo
 	for _, block := range f.blocks(t) {
 		require.Equal(t, block.SitePrefixID == nil || block.TenantID == nil, block.Managed, "managed flag of %s", block.Name)
 		previous, existing := before[block.ID]
+		if !existing && block.TenantID != nil && block.SitePrefixID != nil {
+			require.Equal(t, *block.SitePrefixID, block.ID, "new tenant roots reuse the Core SitePrefix ID")
+		}
 		state := testIPBlockState{
 			cidr:        fmt.Sprintf("%s/%d", block.Prefix, block.PrefixLength),
 			name:        block.Name,
@@ -364,6 +380,9 @@ func (f testFixture) ipBlockStates(t *testing.T, before map[uuid.UUID]cdbm.IPBlo
 		}
 		if block.TenantID != nil {
 			state.tenantOrg = orgs[*block.TenantID]
+		}
+		if len(block.Labels) > 0 {
+			state.labels = block.Labels
 		}
 		details, _, err := statusDetailDAO.GetAll(context.Background(), nil,
 			cdbm.StatusDetailFilterInput{EntityIDs: []string{block.ID.String()}}, paginator.PageInput{})
@@ -509,6 +528,29 @@ func (f testFixture) runWithSiteDeletionBetweenPrefixes(t *testing.T, inventory 
 	return err
 }
 
+// runWithForeignTenantMutation holds a foreign tenant row while the reporting
+// Site receives its ID. Ownership rejection must precede Site-wide locks.
+func (f testFixture) runWithForeignTenantMutation(t *testing.T, inventory *corev1.SitePrefixInventory) error {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	block := f.linkedBlock(t, inventory.SitePrefixes[0].GetId().GetValue())
+	tx, err := cdb.BeginTx(ctx, f.session, nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	require.NoError(t, tx.AcquireAdvisoryLock(ctx, cdbm.SitePrefixIPBlockLockID(*block.SitePrefixID), false))
+	_, err = cdbm.NewIPBlockDAO(f.session).GetByIDForUpdate(ctx, tx, block.ID)
+	require.NoError(t, err)
+	hook := &testLockAttemptHook{lockID: cdbm.SiteFabricIPBlockLockID(f.site.InfrastructureProviderID, f.site.ID)}
+	f.session.DB.AddQueryHook(hook)
+	err = f.manager.UpdateSitePrefixesInDB(ctx, f.site.ID, inventory)
+	if err != nil {
+		return err
+	}
+	require.Zero(t, hook.attempts, "foreign ownership must be rejected before Site fabric locking")
+	return nil
+}
+
 // runWithAllocationWaiting locks the first reported root for an Allocation and
 // waits for the inventory to queue behind it while holding the Site row. The
 // Allocation's child IP Block still has to pass its Site foreign key check.
@@ -592,7 +634,7 @@ type testLockAttemptHook struct {
 	failAfter int
 	attempts  int
 	// beforeFirstAttempt interleaves another inventory after the page snapshot,
-	// before the outer transaction acquires the Site fabric lock.
+	// before the outer transaction acquires the selected advisory lock.
 	beforeFirstAttempt func()
 }
 
@@ -1193,7 +1235,7 @@ func TestManageSitePrefix_UpdateSitePrefixesInDB(t *testing.T) {
 				},
 			},
 			wantIPAM:    []string{"10.0.0.0/24"},
-			wantLookups: 2,
+			wantLookups: 3,
 		},
 		{
 			name: "unnamed operator prefix is named after its CIDR",
@@ -1832,12 +1874,133 @@ func TestManageSitePrefix_UpdateSitePrefixesInDB(t *testing.T) {
 					cidr:          "10.0.0.0/24",
 					sitePrefixID:  idA,
 					name:          "tenant-prefix",
-					status:        cdbm.IPBlockStatusReady,
+					status:        cdbm.IPBlockStatusDeleting,
 					tenantOrg:     "tenant",
 					existing:      true,
-					statusDetails: 1,
+					statusDetails: 0,
 				},
 			},
+		},
+		{
+			name: "Tenant prefix creates an IP Block with the labels Core reports",
+			reported: []testSitePrefix{
+				{
+					id: idA, cidr: "10.0.0.0/24", name: "tenant-prefix", tenantManaged: true, tenantOrg: "tenant",
+					labels: []*corev1.Label{{Key: "owner", Value: cutil.GetPtr("networking")}},
+				},
+			},
+			wantIPBlocks: []testIPBlockState{
+				{
+					cidr: "10.0.0.0/24", sitePrefixID: idA, name: "tenant-prefix", labels: map[string]string{"owner": "networking"},
+					status: cdbm.IPBlockStatusReady, tenantOrg: "tenant", statusDetails: 1,
+				},
+			},
+		},
+		{
+			name: "Tenant prefix replaces existing IP Block labels with Core labels",
+			existingIPBlocks: []testExistingIPBlock{
+				{cidr: "10.0.0.0/24", name: "tenant-prefix", sitePrefixID: idA, tenantOrg: "tenant", labels: map[string]string{"owner": "old"}, updatedAgo: time.Hour},
+			},
+			reported: []testSitePrefix{
+				{
+					id: idA, cidr: "10.0.0.0/24", name: "tenant-prefix", tenantManaged: true, tenantOrg: "tenant",
+					labels: []*corev1.Label{{Key: "owner", Value: cutil.GetPtr("networking")}, {Key: "environment", Value: cutil.GetPtr("production")}},
+				},
+			},
+			wantIPBlocks: []testIPBlockState{
+				{
+					cidr: "10.0.0.0/24", sitePrefixID: idA, name: "tenant-prefix", labels: map[string]string{"owner": "networking", "environment": "production"},
+					status: cdbm.IPBlockStatusReady, tenantOrg: "tenant", existing: true,
+				},
+			},
+		},
+		{
+			name: "Tenant prefix without Core labels clears existing IP Block labels",
+			existingIPBlocks: []testExistingIPBlock{
+				{cidr: "10.0.0.0/24", name: "tenant-prefix", sitePrefixID: idA, tenantOrg: "tenant", labels: map[string]string{"owner": "old"}, updatedAgo: time.Hour},
+			},
+			reported: []testSitePrefix{
+				{id: idA, cidr: "10.0.0.0/24", name: "tenant-prefix", tenantManaged: true, tenantOrg: "tenant"},
+			},
+			wantIPBlocks: []testIPBlockState{
+				{cidr: "10.0.0.0/24", sitePrefixID: idA, name: "tenant-prefix", status: cdbm.IPBlockStatusReady, tenantOrg: "tenant", existing: true},
+			},
+		},
+		{
+			name: "Tenant IP Block updated within the stale inventory threshold keeps its labels",
+			existingIPBlocks: []testExistingIPBlock{
+				{cidr: "10.0.0.0/24", name: "tenant-prefix", sitePrefixID: idA, tenantOrg: "tenant", labels: map[string]string{"owner": "api"}},
+			},
+			reported: []testSitePrefix{
+				{
+					id: idA, cidr: "10.0.0.0/24", name: "tenant-prefix", tenantManaged: true, tenantOrg: "tenant",
+					labels: []*corev1.Label{{Key: "owner", Value: cutil.GetPtr("stale")}},
+				},
+			},
+			wantIPBlocks: []testIPBlockState{
+				{
+					cidr: "10.0.0.0/24", sitePrefixID: idA, name: "tenant-prefix", labels: map[string]string{"owner": "api"},
+					status: cdbm.IPBlockStatusReady, tenantOrg: "tenant", existing: true, unchanged: true,
+				},
+			},
+		},
+		{
+			name: "restored Tenant IP Block stays Deleting and takes the labels Core reports",
+			existingIPBlocks: []testExistingIPBlock{
+				{
+					cidr: "10.0.0.0/24", name: "tenant-prefix", sitePrefixID: idA, tenantOrg: "tenant", labels: map[string]string{"owner": "old"},
+					retired: true, deletedAgo: time.Hour,
+				},
+			},
+			reported: []testSitePrefix{
+				{
+					id: idA, cidr: "10.0.0.0/24", name: "tenant-prefix", tenantManaged: true, tenantOrg: "tenant",
+					labels: []*corev1.Label{{Key: "owner", Value: cutil.GetPtr("networking")}},
+				},
+			},
+			wantIPBlocks: []testIPBlockState{
+				{
+					cidr: "10.0.0.0/24", sitePrefixID: idA, name: "tenant-prefix", labels: map[string]string{"owner": "networking"},
+					status: cdbm.IPBlockStatusDeleting, tenantOrg: "tenant", existing: true,
+				},
+			},
+		},
+		{
+			name: "Deleting Tenant IP Block keeps its labels",
+			existingIPBlocks: []testExistingIPBlock{
+				{
+					cidr: "10.0.0.0/24", name: "tenant-prefix", sitePrefixID: idA, tenantOrg: "tenant", labels: map[string]string{"owner": "old"},
+					status: cdbm.IPBlockStatusDeleting,
+				},
+			},
+			reported: []testSitePrefix{
+				{
+					id: idA, cidr: "10.0.0.0/24", name: "tenant-prefix", tenantManaged: true, tenantOrg: "tenant",
+					labels: []*corev1.Label{{Key: "owner", Value: cutil.GetPtr("networking")}},
+				},
+			},
+			wantIPBlocks: []testIPBlockState{
+				{
+					cidr: "10.0.0.0/24", sitePrefixID: idA, name: "tenant-prefix", labels: map[string]string{"owner": "old"},
+					status: cdbm.IPBlockStatusDeleting, tenantOrg: "tenant", existing: true, unchanged: true,
+				},
+			},
+		},
+		{
+			name: "operator root keeps its REST labels",
+			existingIPBlocks: []testExistingIPBlock{
+				{cidr: "10.0.0.0/24", name: "rest-name", sitePrefixID: idA, labels: map[string]string{"owner": "rest"}},
+			},
+			reported: []testSitePrefix{
+				{id: idA, cidr: "10.0.0.0/24", name: "core-name", labels: []*corev1.Label{{Key: "owner", Value: cutil.GetPtr("core")}}},
+			},
+			wantIPBlocks: []testIPBlockState{
+				{
+					cidr: "10.0.0.0/24", sitePrefixID: idA, name: "rest-name", labels: map[string]string{"owner": "rest"},
+					status: cdbm.IPBlockStatusReady, existing: true, unchanged: true,
+				},
+			},
+			wantIPAM: []string{"10.0.0.0/24"},
 		},
 		{
 			name: "unreconcilable entries do not hold back the rest of the page",
@@ -2360,6 +2523,33 @@ func TestManageSitePrefix_UpdateSitePrefixesInDB(t *testing.T) {
 		check            func(*testing.T, testFixture)
 	}
 	concurrentTests := []concurrentTestCase{
+		{name: "uncommitted foreign tenant creation does not block misreported inventory", check: func(t *testing.T, f testFixture) {
+			id := uuid.New()
+			tx, err := cdb.BeginTx(ctx, f.session, nil)
+			require.NoError(t, err)
+			defer func() { _ = tx.Rollback() }()
+			require.NoError(t, tx.AcquireAdvisoryLock(ctx, cdbm.SitePrefixIPBlockLockID(id), false))
+			block, err := cdbm.NewIPBlockDAO(f.session).Create(ctx, tx, cdbm.IPBlockCreateInput{
+				IPBlockID: &id, SitePrefixID: &id, Managed: cutil.GetPtr(false), TenantID: &f.tenants["tenant"].ID,
+				Name: "tenant-prefix", SiteID: f.otherSite.ID, InfrastructureProviderID: f.otherSite.InfrastructureProviderID,
+				Prefix: "10.0.0.0", PrefixLength: 24, ProtocolVersion: cdbm.IPBlockProtocolVersionV4,
+				RoutingType: cdbm.IPBlockRoutingTypeDatacenterOnly, Status: cdbm.IPBlockStatusProvisioning, CreatedBy: &f.user.ID,
+			})
+			require.NoError(t, err)
+			hook := &testLockAttemptHook{lockID: cdbm.SiteFabricIPBlockLockID(f.site.InfrastructureProviderID, f.site.ID)}
+			f.session.DB.AddQueryHook(hook)
+			inventory := testSitePrefixInventory([]testSitePrefix{{
+				id: id.String(), cidr: "10.0.0.0/24", name: "misreported-prefix", tenantManaged: true, tenantOrg: "tenant",
+			}})
+			inventoryCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			require.NoError(t, f.manager.UpdateSitePrefixesInDB(inventoryCtx, f.site.ID, inventory))
+			require.Zero(t, hook.attempts, "an in-flight foreign creation must be skipped before Site fabric locking")
+			require.NoError(t, tx.Commit())
+			require.NoError(t, f.manager.UpdateSitePrefixesInDB(ctx, f.site.ID, inventory))
+			require.Zero(t, hook.attempts, "committed foreign ownership must still be rejected")
+			require.Equal(t, []cdbm.IPBlock{*block}, f.blocks(t))
+		}},
 		{name: "tenant-created IP Block deletion committed after the page snapshot survives delayed Ready", check: func(t *testing.T, f testFixture) {
 			ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			defer cancel()
@@ -2369,7 +2559,7 @@ func TestManageSitePrefix_UpdateSitePrefixesInDB(t *testing.T) {
 			}
 			inventory := testSitePrefixInventory([]testSitePrefix{prefix})
 			var deleting cdbm.IPBlock
-			f.session.DB.AddQueryHook(&testLockAttemptHook{lockID: cdbm.SiteFabricIPBlockLockID(f.site.InfrastructureProviderID, f.site.ID), beforeFirstAttempt: func() {
+			f.session.DB.AddQueryHook(&testLockAttemptHook{lockID: cdbm.SitePrefixIPBlockLockID(uuid.MustParse(prefix.id)), beforeFirstAttempt: func() {
 				prefix.state = corev1.SitePrefixLifecycleState_SITE_PREFIX_LIFECYCLE_STATE_DELETING
 				require.NoError(t, f.manager.UpdateSitePrefixesInDB(ctx, f.site.ID, testSitePrefixInventory([]testSitePrefix{prefix})))
 				deleting = f.blocks(t)[0]
@@ -2383,7 +2573,60 @@ func TestManageSitePrefix_UpdateSitePrefixesInDB(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, details, 1, "delayed Ready must not add a status detail")
 		}},
+		{name: "tenant-created IP Block written after the page snapshot keeps its labels", check: func(t *testing.T, f testFixture) {
+			ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			prefix := testSitePrefix{
+				id: uuid.NewString(), cidr: "10.0.0.0/24", name: "tenant-prefix", tenantManaged: true, tenantOrg: "tenant",
+				labels: []*corev1.Label{{Key: "owner", Value: cutil.GetPtr("stale")}},
+			}
+			inventory := testSitePrefixInventory([]testSitePrefix{prefix})
+			var written cdbm.IPBlock
+			f.session.DB.AddQueryHook(&testLockAttemptHook{lockID: cdbm.SitePrefixIPBlockLockID(uuid.MustParse(prefix.id)), beforeFirstAttempt: func() {
+				newer := prefix
+				newer.labels = []*corev1.Label{{Key: "owner", Value: cutil.GetPtr("api")}}
+				require.NoError(t, f.manager.UpdateSitePrefixesInDB(ctx, f.site.ID, testSitePrefixInventory([]testSitePrefix{newer})))
+				written = f.blocks(t)[0]
+				require.Equal(t, cdbm.Labels{"owner": "api"}, written.Labels)
+			}})
+			require.NoError(t, f.manager.UpdateSitePrefixesInDB(ctx, f.site.ID, inventory))
+			require.Equal(t, written, f.blocks(t)[0], "the older snapshot must not revert labels written after it")
+		}},
 
+		{
+			name: "foreign tenant mutation does not block misreported inventory",
+			existingIPBlocks: []testExistingIPBlock{
+				{
+					cidr:         "10.0.0.0/24",
+					name:         "tenant-root",
+					sitePrefixID: idA,
+					tenantOrg:    "tenant",
+					otherSite:    true,
+				},
+			},
+			reported: []testSitePrefix{
+				{
+					id:            idA,
+					cidr:          "10.0.0.0/24",
+					name:          "core-name",
+					tenantManaged: true,
+					tenantOrg:     "tenant",
+				},
+			},
+			writer: testForeignTenantMutation,
+			wantIPBlocks: []testIPBlockState{
+				{
+					cidr:         "10.0.0.0/24",
+					name:         "tenant-root",
+					sitePrefixID: idA,
+					tenantOrg:    "tenant",
+					otherSite:    true,
+					status:       cdbm.IPBlockStatusReady,
+					existing:     true,
+					unchanged:    true,
+				},
+			},
+		},
 		{
 			name: "Site deletion that commits while the inventory waits stops reconciliation",
 			reported: []testSitePrefix{
@@ -2511,7 +2754,7 @@ func TestManageSitePrefix_UpdateSitePrefixesInDB(t *testing.T) {
 			replacement := testPrefix()
 			var before *cdbm.IPBlock
 			var detailsBefore []cdbm.StatusDetail
-			f.session.DB.AddQueryHook(&testLockAttemptHook{lockID: cdbm.SiteFabricIPBlockLockID(f.site.InfrastructureProviderID, f.site.ID), beforeFirstAttempt: func() {
+			f.session.DB.AddQueryHook(&testLockAttemptHook{lockID: cdbm.SitePrefixIPBlockLockID(*root.SitePrefixID), beforeFirstAttempt: func() {
 				require.NoError(t, f.manager.UpdateSitePrefixesInDB(ctx, f.site.ID, testSitePrefixInventory(nil)))
 				if tc.adopt {
 					require.NoError(t, f.manager.UpdateSitePrefixesInDB(ctx, f.site.ID, testInventory(replacement)))
@@ -2574,6 +2817,8 @@ func TestManageSitePrefix_UpdateSitePrefixesInDB(t *testing.T) {
 				err = f.runWithSiteDeletionWaiting(t, inventory)
 			case testSiteDeletionBetweenPrefixes:
 				err = f.runWithSiteDeletionBetweenPrefixes(t, inventory)
+			case testForeignTenantMutation:
+				err = f.runWithForeignTenantMutation(t, inventory)
 			case testAllocationWaiting:
 				err = f.runWithAllocationWaiting(t, inventory)
 			}

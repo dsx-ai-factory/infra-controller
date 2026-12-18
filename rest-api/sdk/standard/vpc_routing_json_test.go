@@ -44,14 +44,14 @@ func TestVpcRoutingResponses_UnmarshalJSON(t *testing.T) {
 					require.Nil(t, fields[field])
 				}
 			})
-			for _, field := range append([]string{"vpcId"}, tt.nullableFields...) {
-				t.Run("rejects missing "+field, func(t *testing.T) {
+			for _, field := range append([]string{"vpcId", "version", "activeVni"}, tt.nullableFields...) {
+				t.Run("accepts missing "+field+" from older servers", func(t *testing.T) {
 					var fields map[string]any
 					require.NoError(t, json.Unmarshal([]byte(tt.payload), &fields))
 					delete(fields, field)
 					encoded, err := json.Marshal(fields)
 					require.NoError(t, err)
-					require.ErrorContains(t, json.Unmarshal(encoded, tt.newResponse()), "required property "+field)
+					require.NoError(t, json.Unmarshal(encoded, tt.newResponse()))
 				})
 			}
 		})

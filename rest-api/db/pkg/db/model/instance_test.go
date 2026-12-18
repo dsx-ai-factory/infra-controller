@@ -302,6 +302,7 @@ func TestInstanceSQLDAO_Create(t *testing.T) {
 					Status:                   InstanceStatusPending,
 					PowerStatus:              cutil.GetPtr(InstancePowerStatusBootCompleted),
 					IpxeScript:               cutil.GetPtr("ipxe"),
+					DhcpOptionSetID:          cutil.GetPtr(uuid.New()),
 					AlwaysBootWithCustomIpxe: true,
 					PhoneHomeEnabled:         true,
 					UserData:                 cutil.GetPtr("data"),
@@ -419,6 +420,7 @@ func TestInstanceSQLDAO_Create(t *testing.T) {
 						Hostname:                               i.Hostname,
 						OperatingSystemID:                      i.OperatingSystemID,
 						IpxeScript:                             i.IpxeScript,
+						DhcpOptionSetID:                        i.DhcpOptionSetID,
 						AlwaysBootWithCustomIpxe:               i.AlwaysBootWithCustomIpxe,
 						PhoneHomeEnabled:                       i.PhoneHomeEnabled,
 						UserData:                               i.UserData,
@@ -433,6 +435,7 @@ func TestInstanceSQLDAO_Create(t *testing.T) {
 				assert.Equal(t, tc.expectError, err != nil)
 				if !tc.expectError {
 					assert.NotNil(t, got)
+					assert.Equal(t, i.DhcpOptionSetID, got.DhcpOptionSetID)
 				}
 				if i.NetworkSecurityGroupPropagationDetails != nil {
 					assert.True(t, proto.Equal(i.NetworkSecurityGroupPropagationDetails, got.NetworkSecurityGroupPropagationDetails))
@@ -1907,6 +1910,7 @@ type InstanceWithAllocation struct {
 	OperatingSystemID                      *uuid.UUID                              `bun:"operating_system_id,type:uuid"`
 	OperatingSystem                        *OperatingSystem                        `bun:"rel:belongs-to,join:operating_system_id=id"`
 	IpxeScript                             *string                                 `bun:"ipxe_script"`
+	DhcpOptionSetID                        *uuid.UUID                              `bun:"dhcp_option_set_id,type:uuid"`
 	AlwaysBootWithCustomIpxe               bool                                    `bun:"always_boot_with_custom_ipxe,notnull"`
 	PhoneHomeEnabled                       bool                                    `bun:"phone_home_enabled,notnull"`
 	UserData                               *string                                 `bun:"user_data"`
@@ -2987,6 +2991,7 @@ func TestInstanceSQLDAO_Clear(t *testing.T) {
 	user := testInstanceBuildUser(t, dbSession, "testUser")
 	isd := NewInstanceDAO(dbSession)
 	dummyUUID := uuid.New()
+	dhcpOptionSetID := uuid.New()
 	i1, err := isd.Create(
 		ctx, nil,
 		InstanceCreateInput{
@@ -3003,6 +3008,7 @@ func TestInstanceSQLDAO_Clear(t *testing.T) {
 			Hostname:                 cutil.GetPtr("test.com"),
 			OperatingSystemID:        cutil.GetPtr(operatingSystem.ID),
 			IpxeScript:               cutil.GetPtr("ipxe"),
+			DhcpOptionSetID:          &dhcpOptionSetID,
 			AlwaysBootWithCustomIpxe: true,
 			UserData:                 cutil.GetPtr("userdata"),
 			Labels:                   map[string]string{"label1": "value1"},
@@ -3031,6 +3037,7 @@ func TestInstanceSQLDAO_Clear(t *testing.T) {
 			Hostname:                 cutil.GetPtr("test.com"),
 			OperatingSystemID:        cutil.GetPtr(operatingSystem.ID),
 			IpxeScript:               cutil.GetPtr("ipxe"),
+			DhcpOptionSetID:          &dhcpOptionSetID,
 			AlwaysBootWithCustomIpxe: true,
 			UserData:                 cutil.GetPtr("userdata"),
 			Labels:                   map[string]string{},
@@ -3054,6 +3061,7 @@ func TestInstanceSQLDAO_Clear(t *testing.T) {
 		paramHostname                               bool
 		paramOperatingSystemID                      bool
 		paramIpxeScript                             bool
+		paramDhcpOptionSetID                        bool
 		paramRebootWithCustomIpxe                   bool
 		paramUserData                               bool
 		paramLabels                                 bool
@@ -3077,6 +3085,7 @@ func TestInstanceSQLDAO_Clear(t *testing.T) {
 		expectedHostname                               *string
 		expectedOperatingSystemID                      *uuid.UUID
 		expectedIpxeScript                             *string
+		expectedDhcpOptionSetID                        *uuid.UUID
 		expectRebootWithCustomIpxe                     *bool
 		expectedUserData                               *string
 		expectedLabels                                 map[string]string
@@ -3093,6 +3102,7 @@ func TestInstanceSQLDAO_Clear(t *testing.T) {
 			paramControlledInstanceID:   true,
 			paramHostname:               true,
 			paramIpxeScript:             true,
+			paramDhcpOptionSetID:        true,
 			paramRebootWithCustomIpxe:   true,
 			paramUserData:               true,
 			paramLabels:                 true,
@@ -3155,6 +3165,7 @@ func TestInstanceSQLDAO_Clear(t *testing.T) {
 			expectedHostname:                 cutil.GetPtr("test.com"),
 			expectedOperatingSystemID:        cutil.GetPtr(operatingSystem.ID),
 			expectedIpxeScript:               cutil.GetPtr("ipxe"),
+			expectedDhcpOptionSetID:          &dhcpOptionSetID,
 			expectedUserData:                 cutil.GetPtr("userdata"),
 			expectedStatus:                   cutil.GetPtr(InstanceStatusPending),
 			expectedLabels:                   map[string]string{},
@@ -3172,6 +3183,7 @@ func TestInstanceSQLDAO_Clear(t *testing.T) {
 					Hostname:                               tc.paramHostname,
 					OperatingSystemID:                      tc.paramOperatingSystemID,
 					IpxeScript:                             tc.paramIpxeScript,
+					DhcpOptionSetID:                        tc.paramDhcpOptionSetID,
 					UserData:                               tc.paramUserData,
 					Labels:                                 tc.paramLabels,
 					NetworkSecurityGroupID:                 tc.paramNetworkSecurityGroupID,
@@ -3212,6 +3224,7 @@ func TestInstanceSQLDAO_Clear(t *testing.T) {
 				if tc.expectedIpxeScript != nil {
 					assert.Equal(t, *tc.expectedIpxeScript, *got.IpxeScript)
 				}
+				assert.Equal(t, tc.expectedDhcpOptionSetID, got.DhcpOptionSetID)
 				if tc.expectedUserData != nil {
 					assert.Equal(t, *tc.expectedUserData, *got.UserData)
 				}
@@ -3786,6 +3799,7 @@ func TestInstanceSQLDAO_UpdateMultiple_AllFields(t *testing.T) {
 
 	// Prepare new values for update
 	newControllerInstanceID := uuid.New()
+	newDhcpOptionSetID := uuid.New()
 
 	// Update with ALL fields set to new values, applied as a shared
 	// mask to a single-ID slice.
@@ -3808,6 +3822,7 @@ func TestInstanceSQLDAO_UpdateMultiple_AllFields(t *testing.T) {
 			Hostname:                 cutil.GetPtr("new-hostname.example.com"),
 			OperatingSystemID:        &operatingSystem.ID,
 			IpxeScript:               cutil.GetPtr("new-ipxe-script"),
+			DhcpOptionSetID:          &newDhcpOptionSetID,
 			AlwaysBootWithCustomIpxe: cutil.GetPtr(true),
 			PhoneHomeEnabled:         cutil.GetPtr(true),
 			UserData:                 cutil.GetPtr("new-userdata"),
@@ -3842,6 +3857,7 @@ func TestInstanceSQLDAO_UpdateMultiple_AllFields(t *testing.T) {
 	assert.Equal(t, "new-hostname.example.com", *updated.Hostname, "Hostname not updated")
 	assert.Equal(t, &operatingSystem.ID, updated.OperatingSystemID, "OperatingSystemID not updated")
 	assert.Equal(t, "new-ipxe-script", *updated.IpxeScript, "IpxeScript not updated")
+	assert.Equal(t, &newDhcpOptionSetID, updated.DhcpOptionSetID, "DhcpOptionSetID not updated")
 	assert.True(t, updated.AlwaysBootWithCustomIpxe, "AlwaysBootWithCustomIpxe not updated")
 	assert.True(t, updated.PhoneHomeEnabled, "PhoneHomeEnabled not updated")
 	assert.Equal(t, "new-userdata", *updated.UserData, "UserData not updated")

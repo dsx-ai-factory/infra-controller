@@ -13,6 +13,14 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+type omitStatusMessageKey struct{}
+
+// WithoutStatusMessage keeps the status code and timing but omits upstream
+// error text for calls carrying sensitive request data.
+func WithoutStatusMessage(ctx context.Context) context.Context {
+	return context.WithValue(ctx, omitStatusMessageKey{}, true)
+}
+
 // UnaryClientInterceptor returns a gRPC unary client interceptor that emits a
 // single structured log line per outgoing RPC on completion. Fields:
 //
@@ -55,7 +63,7 @@ func UnaryClientInterceptor(target string) grpc.UnaryClientInterceptor {
 			Str("grpc.code", st.Code().String()).
 			Int64("grpc.duration_ms", durMs)
 
-		if err != nil {
+		if err != nil && ctx.Value(omitStatusMessageKey{}) == nil {
 			ev = ev.Str("grpc.error", st.Message())
 		}
 		ev.Msg("grpc client call")

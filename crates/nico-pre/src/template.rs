@@ -41,12 +41,18 @@ pub(crate) fn decisions_section(
     let effective = crate::gate::effective_decisions_from(current, reg);
     for d in reg.stated() {
         let kind = if d.multiple { "any of" } else { "one of" };
+        writeln!(out, "  # {kind}: {}", d.option_names()).ok();
+        for o in &d.options {
+            if let Some(line) = o.coverage_line() {
+                writeln!(out, "  #   {}: {line}", o.name).ok();
+            }
+        }
         match (current.get(&d.id), effective.values.get(&d.id)) {
             (Some(v), _) => {
-                let _ = writeln!(out, "  {}: {}", d.id, v.render());
+                writeln!(out, "  {}: {}", d.id, v.render()).ok();
             }
             (None, Some(implied)) => {
-                let _ = writeln!(
+                writeln!(
                     out,
                     "  # {}: {}   # implied by {}; state it only to pin it",
                     d.id,
@@ -56,13 +62,14 @@ pub(crate) fn decisions_section(
                         .get(&d.id)
                         .map(String::as_str)
                         .unwrap_or("a rule")
-                );
+                )
+                .ok();
             }
             (None, None) => {
-                let _ = writeln!(out, "  {}: REQUIRED", d.id);
+                writeln!(out, "  {}: REQUIRED", d.id).ok();
             }
         }
-        let _ = writeln!(out, "  #   {kind}: {}", d.option_names());
+        out.push('\n');
     }
     out.push_str(
         "  # Derived: read from the collaterals and the setup section. Uncomment to pin.\n",
@@ -71,13 +78,23 @@ pub(crate) fn decisions_section(
     for d in reg.decisions.iter().filter(|d| !d.stated) {
         if d.section != section {
             section = &d.section;
-            let _ = writeln!(out, "  # -- {section}");
+            writeln!(out, "  # -- {section}").ok();
         }
+        // The commented value is what silence means when the code has a default, else the
+        // recommendation; the note says which.
+        let (shown, note) = match (&d.code_default, &d.recommended) {
+            (Some(def), _) => (
+                Some(def),
+                "   # the code's default when the files are silent",
+            ),
+            (None, Some(rec)) => (Some(rec), "   # recommended"),
+            (None, None) => (None, ""),
+        };
         let value = match current.get(&d.id) {
             Some(v) => v.render(),
-            None => match (&d.default, d.multiple) {
-                (Some(def), true) => format!("[{}]", def.replace(" ; ", ", ")),
-                (Some(def), false) => def.clone(),
+            None => match (shown, d.multiple) {
+                (Some(def), true) => format!("[{}]{note}", def.replace(" ; ", ", ")),
+                (Some(def), false) => format!("{def}{note}"),
                 (None, true) => "[]".to_string(),
                 (None, false) => String::new(),
             },
@@ -87,14 +104,21 @@ pub(crate) fn decisions_section(
         } else {
             "  # "
         };
-        let _ = writeln!(out, "{prefix}{}: {}", d.id, value);
         let kind = if d.multiple { "any of" } else { "one of" };
-        let _ = writeln!(
+        writeln!(
             out,
-            "  #   {kind}: {}; read from: {}",
+            "  # {kind}: {}; read from: {}",
             d.option_names(),
             brief(&d.source)
-        );
+        )
+        .ok();
+        for o in &d.options {
+            if let Some(line) = o.coverage_line() {
+                writeln!(out, "  #   {}: {line}", o.name).ok();
+            }
+        }
+        writeln!(out, "{prefix}{}: {}", d.id, value).ok();
+        out.push('\n');
     }
     out
 }
@@ -118,13 +142,16 @@ pub(crate) fn register_table(reg: &Register) -> String {
     for d in &reg.decisions {
         if d.section != section {
             section = &d.section;
-            let _ = writeln!(out, "\n{section}");
+            writeln!(out, "\n{section}").ok();
         }
         let kind = if d.stated { "stated " } else { "derived" };
         let shape = if d.multiple { " (any of)" } else { "" };
-        let _ = writeln!(out, "  {:width$}  {kind}  {}{shape}", d.id, d.title);
-        if let Some(default) = &d.default {
-            let _ = writeln!(out, "  {:width$}           default: {default}", "");
+        writeln!(out, "  {:width$}  {kind}  {}{shape}", d.id, d.title).ok();
+        if let Some(rec) = &d.recommended {
+            writeln!(out, "  {:width$}           recommended: {rec}", "").ok();
+        }
+        if let Some(def) = &d.code_default {
+            writeln!(out, "  {:width$}           code default: {def}", "").ok();
         }
         for o in &d.options {
             // The short name is what site-def.yaml states; show it even where the
@@ -134,10 +161,13 @@ pub(crate) fn register_table(reg: &Register) -> String {
             } else {
                 format!("{}: {}", o.name, o.text)
             };
-            let _ = writeln!(out, "  {:width$}           - {line}", "");
+            writeln!(out, "  {:width$}           - {line}", "").ok();
+            if let Some(cov) = o.coverage_line() {
+                writeln!(out, "  {:width$}             {cov}", "").ok();
+            }
         }
         if let Some(check) = &d.check {
-            let _ = writeln!(out, "  {:width$}           check: {check}", "");
+            writeln!(out, "  {:width$}           check: {check}", "").ok();
         }
     }
     out

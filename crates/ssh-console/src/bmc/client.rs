@@ -818,7 +818,7 @@ mod tests {
                 user: "test".to_string(),
                 password: "test".to_string(),
                 ssh_key_path: None,
-                bmc_vendor: SshBmcVendor::Dell,
+                shell: SshBmcVendor::Dell.ssh_shell_spec(),
             }))
         };
         let cancel_token = CancellationToken::new();
@@ -932,7 +932,7 @@ mod tests {
                 user: "test".to_string(),
                 password: "test".to_string(),
                 ssh_key_path: None,
-                bmc_vendor: SshBmcVendor::Dell,
+                shell: SshBmcVendor::Dell.ssh_shell_spec(),
             })),
             config,
             Arc::new(BmcPoolMetrics::for_test(
@@ -971,7 +971,7 @@ mod tests {
                 user: "test".to_string(),
                 password: "test".to_string(),
                 ssh_key_path: None,
-                bmc_vendor: SshBmcVendor::Dell,
+                shell: SshBmcVendor::Dell.ssh_shell_spec(),
             })),
             Arc::new(Config {
                 console_logging_enabled: false,

@@ -7,12 +7,27 @@
 
 use std::collections::HashSet;
 
-use model::nvlink_domain::{NvLinkDomain, NvLinkDomainMember, NvLinkDomainMemberType};
+use carbide_uuid::nvlink::NvLinkDomainId;
+use model::nvlink_domain::{
+    NvLinkDomain, NvLinkDomainMember, NvLinkDomainMemberType, NvLinkDomainRecord,
+};
 use uuid::Uuid;
 
 use crate::errors::RpcDataConversionError;
-use crate::forge;
 use crate::model::expected_rack_group::validate_rack_group_id;
+use crate::{common, forge};
+
+/// Validates a Domain ID received in `common.UUID`. Domain IDs travel in that
+/// message for wire compatibility, but the value is an opaque string such as a
+/// rack group ID.
+pub fn nvlink_domain_id(value: &common::Uuid) -> Result<NvLinkDomainId, RpcDataConversionError> {
+    if value.value.trim().is_empty() || value.value.chars().count() > 128 {
+        return Err(RpcDataConversionError::InvalidArgument(
+            "id must contain 1 to 128 characters and not be blank".to_string(),
+        ));
+    }
+    Ok(NvLinkDomainId::new(value.value.as_str()))
+}
 
 impl TryFrom<forge::CreateNvLinkDomainRequest> for NvLinkDomain {
     type Error = RpcDataConversionError;
@@ -55,9 +70,9 @@ impl TryFrom<forge::CreateNvLinkDomainRequest> for NvLinkDomain {
                 component_type,
             });
         }
-        members.sort_by_key(|m| (m.rack_index, m.slot_index, m.component_type.to_string()));
+        members.sort_by_key(|m| (m.rack_index, m.slot_index, m.component_type.as_str()));
         Ok(Self {
-            id: Uuid::new_v4(),
+            id: NvLinkDomainId::new(Uuid::new_v4().to_string()),
             rack_group_id,
             name: value.name,
             members,
@@ -68,6 +83,8 @@ impl TryFrom<forge::CreateNvLinkDomainRequest> for NvLinkDomain {
 impl From<NvLinkDomain> for forge::NvLinkDomain {
     fn from(domain: NvLinkDomain) -> Self {
         Self {
+            status: None,
+            deleted: None,
             id: Some(domain.id.into()),
             rack_group_id: Some(domain.rack_group_id),
             name: domain.name,
@@ -84,26 +101,45 @@ impl From<NvLinkDomain> for forge::NvLinkDomain {
     }
 }
 
+impl From<NvLinkDomainRecord> for forge::NvLinkDomain {
+    fn from(record: NvLinkDomainRecord) -> Self {
+        let mut domain = Self::from(record.domain);
+        domain.status = record
+            .controller_state
+            .zip(record.controller_state_version)
+            .map(|(state, version)| forge::NvLinkDomainStatus {
+                lifecycle: Some(forge::LifecycleStatus {
+                    state: serde_json::to_string(&state).unwrap_or_default(),
+                    version: version.version_string(),
+                    state_reason: record.controller_state_outcome.map(Into::into),
+                    sla: None,
+                }),
+                discovered_members: Vec::new(),
+            });
+        domain.deleted = record.deleted.map(Into::into);
+        domain
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn declaration_validation() {
+        let member = |rack, slot, kind: &str| forge::NvLinkDomainMember {
+            rack_index: Some(rack),
+            slot_index: Some(slot),
+            component_type: kind.into(),
+        };
         let request = forge::CreateNvLinkDomainRequest {
             rack_group_id: Some("group".parse().unwrap()),
             name: None,
             members: vec![
-                forge::NvLinkDomainMember {
-                    rack_index: Some(0),
-                    slot_index: Some(0),
-                    component_type: "Switch".into(),
-                },
-                forge::NvLinkDomainMember {
-                    rack_index: Some(0),
-                    slot_index: Some(0),
-                    component_type: "Compute".into(),
-                },
+                member(1, 0, "Compute"),
+                member(0, 1, "Compute"),
+                member(0, 0, "Switch"),
+                member(0, 0, "Compute"),
             ],
         };
         type Mutation = fn(&mut forge::CreateNvLinkDomainRequest);
@@ -130,14 +166,17 @@ mod tests {
             assert!(NvLinkDomain::try_from(input).is_err(), "{name}");
         }
         let domain = NvLinkDomain::try_from(request).unwrap();
-        assert!(!domain.id.is_nil());
+        assert!(Uuid::parse_str(domain.id.as_str()).is_ok());
         assert_eq!(domain.name, None);
-        assert_eq!(
-            domain.members[0].component_type,
-            NvLinkDomainMemberType::Compute
-        );
         let wire: forge::NvLinkDomain = domain.into();
-        assert_eq!(wire.members[0].rack_index, Some(0));
-        assert_eq!(wire.members[0].slot_index, Some(0));
+        assert_eq!(
+            wire.members,
+            [
+                member(0, 0, "Compute"),
+                member(0, 0, "Switch"),
+                member(0, 1, "Compute"),
+                member(1, 0, "Compute"),
+            ],
+        );
     }
 }

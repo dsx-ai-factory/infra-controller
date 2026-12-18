@@ -205,7 +205,7 @@ pub(crate) async fn delete_host_firmware_config(
 
     let request = request.into_inner();
     let vendor = parse_vendor(&request.vendor)?.to_pascalcase();
-    let model = parse_host_firmware_config_model(&request.model)?;
+    let model = parse_model(&request.model)?;
 
     let mut txn = api.txn_begin().await?;
 
@@ -262,6 +262,7 @@ impl FirmwareComponentPatch {
         FirmwareComponent {
             current_version_reported_as: Some(self.current_version_reported_as),
             preingest_upgrade_when_below: self.preingest_upgrade_when_below,
+            version_format: None,
             known_firmware: self
                 .known_firmware
                 .into_iter()
@@ -295,7 +296,7 @@ impl HostFirmwareConfigPatch {
 
     fn from_request(request: &rpc::UpsertHostFirmwareConfigRequest) -> Result<Self, CarbideError> {
         let vendor = parse_vendor(&request.vendor)?;
-        let model = parse_host_firmware_config_model(&request.model)?;
+        let model = parse_model(&request.model)?;
 
         // Clients without component_ordering send the type-only ordering.
         #[allow(deprecated)]
@@ -315,6 +316,14 @@ impl HostFirmwareConfigPatch {
                 .collect::<Result<Vec<_>, _>>()
         }
         .map_err(CarbideError::from)?;
+
+        // Cx8 has a wire identity for reads, but no supported catalog update.
+        // Reject its ordering before the caller opens a transaction or takes a lock.
+        if ordering.contains(&FirmwareComponentType::Cx8) {
+            return Err(CarbideError::InvalidArgument(
+                "cx8 host firmware configuration is not supported".into(),
+            ));
+        }
 
         let mut seen_components = HashSet::new();
         let mut components = HashMap::new();
@@ -576,7 +585,7 @@ fn validate_scout_installs(
     Ok(())
 }
 
-fn parse_host_firmware_config_model(model: &str) -> Result<String, CarbideError> {
+pub(super) fn parse_model(model: &str) -> Result<String, CarbideError> {
     let model = model.trim();
     if model.is_empty() {
         return Err(CarbideError::InvalidArgument(
@@ -586,7 +595,7 @@ fn parse_host_firmware_config_model(model: &str) -> Result<String, CarbideError>
     Ok(model.to_string())
 }
 
-fn parse_vendor(vendor: &str) -> Result<bmc_vendor::BMCVendor, CarbideError> {
+pub(super) fn parse_vendor(vendor: &str) -> Result<bmc_vendor::BMCVendor, CarbideError> {
     let vendor = vendor.trim();
     if vendor.is_empty() {
         return Err(CarbideError::InvalidArgument(
@@ -597,7 +606,7 @@ fn parse_vendor(vendor: &str) -> Result<bmc_vendor::BMCVendor, CarbideError> {
     let parsed = bmc_vendor::BMCVendor::from(vendor.to_ascii_lowercase().as_str());
     if parsed == bmc_vendor::BMCVendor::Unknown {
         return Err(CarbideError::InvalidArgument(format!(
-            "unknown host firmware vendor {vendor}"
+            "unknown BMC vendor {vendor}"
         )));
     }
     Ok(parsed)
@@ -1053,8 +1062,8 @@ mod tests {
     }
 
     #[test]
-    fn parse_host_firmware_config_model_trims_and_rejects_empty_values() {
-        scenarios!(run = |input| parse_host_firmware_config_model(input).map_err(drop);
+    fn parse_model_trims_and_rejects_empty_values() {
+        scenarios!(run = |input| parse_model(input).map_err(drop);
             "valid models" {
                 "DGXH100" => Yields("DGXH100".to_string()),
                 " dgxh100 " => Yields("dgxh100".to_string()),
@@ -1306,6 +1315,8 @@ mod tests {
         assert!(entry.pre_update_resets);
     }
 
+    /// Request parsing preserves ordering precedence and rejects unsupported
+    /// selectors before catalog writes can acquire a database connection.
     #[test]
     #[allow(deprecated)]
     fn patch_ordering_from_request() {
@@ -1343,15 +1354,21 @@ mod tests {
             "a drive without its model" {
                 (vec![], vec![component_ref(rpc::HostFirmwareComponentType::Drive, None)]) => Fails,
             }
+            // Both request formats must reject the read-only Cx8 identity before I/O.
+            "Cx8 ordering does not enable catalog updates" {
+                (vec![], vec![component_ref(rpc::HostFirmwareComponentType::Cx8, None)]) => Fails,
+                (vec![rpc::HostFirmwareComponentType::Cx8], vec![]) => Fails,
+            }
             "type-only ordering from a client without component_ordering" {
                 (
                     vec![rpc::HostFirmwareComponentType::Cx7, rpc::HostFirmwareComponentType::Bmc],
                     vec![],
                 ) => Yields(vec![FirmwareComponentType::Cx7, FirmwareComponentType::Bmc]),
             }
+            // Unsupported legacy values remain ignored when typed ordering is supplied.
             "component_ordering wins over the type-only ordering" {
                 (
-                    vec![rpc::HostFirmwareComponentType::Bmc],
+                    vec![rpc::HostFirmwareComponentType::Cx8],
                     vec![component_ref(rpc::HostFirmwareComponentType::Uefi, None)],
                 ) => Yields(vec![FirmwareComponentType::Uefi]),
             }
@@ -1892,6 +1909,7 @@ mod tests {
         FirmwareComponent {
             current_version_reported_as: Some(Regex::new(regex).unwrap()),
             preingest_upgrade_when_below: None,
+            version_format: None,
             known_firmware,
         }
     }

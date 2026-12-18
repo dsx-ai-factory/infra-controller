@@ -324,6 +324,35 @@ nav .nav-footer button.theme-toggle:hover:enabled {
   color: var(--text-primary);
 }
 
+/* Build version and its copy button, under the theme toggle */
+nav .nav-footer .nav-version {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  margin: 0.15rem 0.75rem 0;
+  padding: 0 0.65rem;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+nav .nav-footer .nav-version code {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: inherit;
+  color: inherit;
+  background: none;
+  padding: 0;
+  user-select: all;
+}
+
+nav .nav-footer .nav-version .icon-button {
+  flex-shrink: 0;
+  padding: 0.2rem;
+  border-color: transparent;
+}
+
 /* "Dark mode" with a moon in the light theme; "Light mode" with a sun in the dark */
 :root[data-theme="dark"] nav .theme-icon-moon,
 :root:not([data-theme="dark"]) nav .theme-icon-sun {
@@ -2392,6 +2421,8 @@ div#json a#refresh-endpoint:hover {
   display: inline-flex;
   align-items: center;
   gap: 0.6rem;
+  min-width: 0;
+  max-width: 100%;
   padding: 0 1.5rem;
   /* Darker than other borders so it shows against the gray status band */
   border-left: 1px solid color-mix(in srgb, var(--border-color) 70%, var(--text-muted));
@@ -2825,6 +2856,14 @@ table.data-table.key-table td:last-child {
   margin: 0;
   color: var(--text-primary);
   text-align: left;
+  overflow-wrap: anywhere;
+}
+
+/* Long status bubbles wrap inside their column instead of overflowing into adjacent groups */
+.entity-summary-group .bubble,
+.entity-summary-stat .bubble {
+  min-width: 0;
+  max-width: 100%;
   overflow-wrap: anywhere;
 }
 

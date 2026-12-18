@@ -2656,14 +2656,9 @@ func TestMachineHandler_Update(t *testing.T) {
 				beforeHandle: func(t *testing.T) {
 					t.Helper()
 					machineRepairResetReady(t)
-					health := map[string]interface{}{
-						"alerts": []map[string]interface{}{
-							{
-								"id":      model.MachineHealthAlertIDOnlineRepair,
-								"message": `{}`,
-							},
-						},
-					}
+					health := &cdbm.SiteControllerMachineHealth{HealthReport: &corev1.HealthReport{
+						Alerts: []*corev1.HealthProbeAlert{{Id: model.MachineHealthAlertIDOnlineRepair, Message: `{}`}},
+					}}
 					_, uerr := machineDAO.Update(ctx, nil, cdbm.MachineUpdateInput{
 						MachineID: mOnlineRepairReady.ID,
 						Health:    health,
@@ -3502,7 +3497,7 @@ func TestMachineHandler_Delete(t *testing.T) {
 				if linkedMachineInstanceTypeID != uuid.Nil {
 					_, err = cdbm.NewMachineInstanceTypeDAO(fixture.DBSession).GetByID(context.Background(), nil, linkedMachineInstanceTypeID, nil)
 					require.NoError(t, err)
-					caps, _, err := cdbm.NewMachineCapabilityDAO(fixture.DBSession).GetAll(context.Background(), nil, []string{fixture.MachineID}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, cutil.GetPtr(cdbp.TotalLimit), nil)
+					caps, _, err := cdbm.NewMachineCapabilityDAO(fixture.DBSession).GetAll(context.Background(), nil, cdbm.MachineCapabilityFilterInput{MachineIDs: []string{fixture.MachineID}}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
 					require.NoError(t, err)
 					require.NotEmpty(t, caps)
 					machineInterfaces, _, err := cdbm.NewMachineInterfaceDAO(fixture.DBSession).GetAll(context.Background(), nil, cdbm.MachineInterfaceFilterInput{MachineIDs: []string{fixture.MachineID}}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
@@ -3523,7 +3518,7 @@ func TestMachineHandler_Delete(t *testing.T) {
 			require.ErrorIs(t, err, cdb.ErrDoesNotExist)
 			_, err = cdbm.NewMachineInstanceTypeDAO(fixture.DBSession).GetByID(context.Background(), nil, linkedMachineInstanceTypeID, nil)
 			require.ErrorIs(t, err, cdb.ErrDoesNotExist)
-			caps, _, err := cdbm.NewMachineCapabilityDAO(fixture.DBSession).GetAll(context.Background(), nil, []string{fixture.MachineID}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, cutil.GetPtr(cdbp.TotalLimit), nil)
+			caps, _, err := cdbm.NewMachineCapabilityDAO(fixture.DBSession).GetAll(context.Background(), nil, cdbm.MachineCapabilityFilterInput{MachineIDs: []string{fixture.MachineID}}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
 			require.NoError(t, err)
 			require.Empty(t, caps)
 			machineInterfaces, _, err := cdbm.NewMachineInterfaceDAO(fixture.DBSession).GetAll(context.Background(), nil, cdbm.MachineInterfaceFilterInput{MachineIDs: []string{fixture.MachineID}}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
@@ -3570,14 +3565,14 @@ func TestMachineHandler_Delete(t *testing.T) {
 
 			tx, err := cdb.BeginTx(ctx, fixture.DBSession, nil)
 			require.NoError(t, err)
-			selected, selectionErr := common.GetUnallocatedMachineForInstanceType(ctx, zerolog.Nop(), tx, fixture.DBSession, machine.InstanceType, nil)
+			selected, selectionErr := common.GetUnallocatedMachineForInstanceType(ctx, zerolog.Nop(), tx, fixture.DBSession, machine.InstanceType, nil, nil)
 			require.Nil(t, selected)
 			require.ErrorIs(t, selectionErr, common.ErrInstanceTypeMachineNotFound)
 			require.NoError(t, tx.Rollback())
 
 			tx, err = cdb.BeginTx(ctx, fixture.DBSession, nil)
 			require.NoError(t, err)
-			selectedBatch, batchErr := allocateMachinesForBatch(ctx, tx, fixture.DBSession, machine.InstanceType, 1, false, nil, nil, zerolog.Nop())
+			selectedBatch, batchErr := allocateMachinesForBatch(ctx, tx, fixture.DBSession, machine.InstanceType, 1, false, nil, nil, nil, zerolog.Nop())
 			require.Empty(t, selectedBatch)
 			require.NotNil(t, batchErr)
 			assert.Equal(t, http.StatusConflict, batchErr.Code)
@@ -3810,7 +3805,7 @@ func TestMachineHandler_Delete(t *testing.T) {
 		require.NoError(t, err)
 		_, err = cdbm.NewMachineInstanceTypeDAO(fixture.DBSession).GetByID(context.Background(), nil, machineInstanceType.ID, nil)
 		require.NoError(t, err)
-		caps, _, err := cdbm.NewMachineCapabilityDAO(fixture.DBSession).GetAll(context.Background(), nil, []string{fixture.MachineID}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, cutil.GetPtr(cdbp.TotalLimit), nil)
+		caps, _, err := cdbm.NewMachineCapabilityDAO(fixture.DBSession).GetAll(context.Background(), nil, cdbm.MachineCapabilityFilterInput{MachineIDs: []string{fixture.MachineID}}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
 		require.NoError(t, err)
 		require.NotEmpty(t, caps)
 		machineInterfaces, _, err := cdbm.NewMachineInterfaceDAO(fixture.DBSession).GetAll(context.Background(), nil, cdbm.MachineInterfaceFilterInput{MachineIDs: []string{fixture.MachineID}}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
@@ -3829,7 +3824,7 @@ func TestMachineHandler_Delete(t *testing.T) {
 		require.ErrorIs(t, err, cdb.ErrDoesNotExist)
 		_, err = cdbm.NewMachineInstanceTypeDAO(fixture.DBSession).GetByID(context.Background(), nil, machineInstanceType.ID, nil)
 		require.ErrorIs(t, err, cdb.ErrDoesNotExist)
-		caps, _, err = cdbm.NewMachineCapabilityDAO(fixture.DBSession).GetAll(context.Background(), nil, []string{fixture.MachineID}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, cutil.GetPtr(cdbp.TotalLimit), nil)
+		caps, _, err = cdbm.NewMachineCapabilityDAO(fixture.DBSession).GetAll(context.Background(), nil, cdbm.MachineCapabilityFilterInput{MachineIDs: []string{fixture.MachineID}}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
 		require.NoError(t, err)
 		require.Empty(t, caps)
 		machineInterfaces, _, err = cdbm.NewMachineInterfaceDAO(fixture.DBSession).GetAll(context.Background(), nil, cdbm.MachineInterfaceFilterInput{MachineIDs: []string{fixture.MachineID}}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)

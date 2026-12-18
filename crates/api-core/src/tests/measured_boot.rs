@@ -171,6 +171,166 @@ pub(in crate::tests) mod tests {
     // TODO: test_bind_attest_key_get_insert_pubkey_fails_returns_error - not clear how to simulate db failure atm
 
     #[crate::sqlx_test(fixtures("create_cred_pub_key"))]
+    async fn approved_quote_receives_a_certificate(pool: sqlx::PgPool) -> eyre::Result<()> {
+        check_certificate_decision(pool, true, true).await
+    }
+
+    #[crate::sqlx_test(fixtures("create_cred_pub_key"))]
+    async fn unapproved_quote_is_denied(pool: sqlx::PgPool) -> eyre::Result<()> {
+        check_certificate_decision(pool, true, false).await
+    }
+
+    #[crate::sqlx_test(fixtures("create_cred_pub_key"))]
+    async fn disabled_attestation_accepts_a_valid_quote(pool: sqlx::PgPool) -> eyre::Result<()> {
+        check_certificate_decision(pool, false, false).await
+    }
+
+    async fn check_certificate_decision(
+        pool: sqlx::PgPool,
+        attestation_enabled: bool,
+        approve_report: bool,
+    ) -> eyre::Result<()> {
+        use measured_boot::pcr::PcrRegisterValue;
+        let mut config = get_config();
+        config.attestation_enabled = attestation_enabled;
+        let env = create_test_env_with_overrides(pool, TestEnvOverrides::with_config(config)).await;
+        let mut txn = env.db_txn().await;
+        let id = create_quote_machine(&mut txn, &env).await?;
+        if approve_report {
+            let values = [PcrRegisterValue {
+                pcr_register: 0,
+                sha_any: hex::encode(PCR_VALUES[0]),
+            }];
+            let report = db::measured_boot::report::new(&mut txn, id, &values).await?;
+            db::measured_boot::report::create_active_bundle(&mut txn, &report, &None).await?;
+        }
+        txn.commit().await?;
+        let response = env.api.attest_quote(valid_quote(id)).await?.into_inner();
+        let expect_certificate = !attestation_enabled || approve_report;
+        assert_eq!(response.success, expect_certificate);
+        assert_eq!(response.machine_certificate.is_some(), expect_certificate);
+        Ok(())
+    }
+
+    async fn create_quote_machine(
+        txn: &mut db::Transaction<'_>,
+        env: &common::api_fixtures::TestEnv,
+    ) -> eyre::Result<MachineId> {
+        use model::machine::{CURRENT_STATE_MODEL_VERSION, ManagedHostState};
+        let id =
+            MachineId::from_str("fm100hseddco33hvlofuqvg543p6p9aj60g76q5cq491g9m9tgtf2dk0530")?;
+        db::machine::create(
+            txn.as_mut(),
+            None,
+            &id,
+            ManagedHostState::Ready,
+            None,
+            CURRENT_STATE_MODEL_VERSION,
+        )
+        .await?;
+        db::machine_topology::create_or_update(
+            txn.as_mut(),
+            &id,
+            &HardwareInfo::from(&env.managed_host_config()),
+        )
+        .await?;
+        db::attestation::ek_cert_verification_status::insert(
+            txn.as_mut(),
+            &[0xaa; 32],
+            "test-ek",
+            true,
+            None,
+            b"test-ca",
+            "",
+            id,
+        )
+        .await?;
+        Ok(id)
+    }
+
+    fn valid_quote(id: MachineId) -> tonic::Request<AttestQuoteRequest> {
+        tonic::Request::new(AttestQuoteRequest {
+            attestation: ATTEST_SERIALIZED.to_vec(),
+            signature: SIGNATURE_SERIALIZED.to_vec(),
+            credential: CRED_SERIALIZED.to_vec(),
+            pcr_values: PCR_VALUES.iter().map(|pcr| pcr.to_vec()).collect(),
+            machine_id: Some(id),
+            event_log: None,
+        })
+    }
+
+    #[crate::sqlx_test(fixtures("create_cred_pub_key"))]
+    async fn discovery_update_aborts_quote_without_consuming_approval(
+        pool: sqlx::PgPool,
+    ) -> eyre::Result<()> {
+        use carbide_uuid::measured_boot::TrustedMachineId;
+        use db::measured_boot::interface::site::{
+            get_approval_for_machine_id, insert_into_approved_machines,
+        };
+        use measured_boot::records::MeasurementApprovedType;
+
+        let mut config = get_config();
+        config.attestation_enabled = true;
+        let env = create_test_env_with_overrides(pool, TestEnvOverrides::with_config(config)).await;
+        let mut setup = env.db_txn().await;
+        let id = create_quote_machine(&mut setup, &env).await?;
+        let trusted = TrustedMachineId::MachineId(id);
+        let approval = insert_into_approved_machines(
+            &mut setup,
+            trusted,
+            MeasurementApprovedType::Oneshot,
+            None,
+            None,
+        )
+        .await?;
+        setup.commit().await?;
+
+        let mut discovery = env.db_txn().await;
+        db::machine_topology::update_firmware_version_by_machine_id(
+            discovery.as_mut(),
+            &id,
+            "new-bmc",
+            "new-bios",
+        )
+        .await?;
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            env.api.attest_quote(valid_quote(id)),
+        )
+        .await
+        .expect("quote waited for the topology writer")
+        .unwrap_err();
+        assert_eq!(error.code(), Code::Aborted);
+        assert!(error.metadata().get("nico-error-code").is_some());
+        discovery.commit().await?;
+
+        let mut observer = env.db_txn().await;
+        assert!(
+            db::measured_boot::report::get_all_for_machine_id(&mut observer, id)
+                .await?
+                .is_empty()
+        );
+        assert!(
+            db::measured_boot::journal::get_latest_for_machine_id(&mut observer, id)
+                .await?
+                .is_none()
+        );
+        assert_eq!(
+            get_approval_for_machine_id(&mut *observer, trusted)
+                .await?
+                .unwrap()
+                .approval_id,
+            approval.approval_id
+        );
+        assert!(
+            db::measured_boot::bundle::get_all(&mut observer)
+                .await?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[crate::sqlx_test(fixtures("create_cred_pub_key"))]
     async fn test_verify_quote_no_secret_in_db_returns_error(pool: sqlx::PgPool) {
         let env = create_test_env(pool).await;
         let host_id =
@@ -441,7 +601,7 @@ pub(in crate::tests) mod tests {
 
     // carbide/api/attestation.rs tests
 
-    use rsa::RsaPublicKey;
+    use rsa::PublicKey as RsaPublicKey;
     use tonic::Request;
     use tss_esapi::structures::Signature::RsaPss;
     use tss_esapi::structures::{EccPoint, Public, Signature};
@@ -515,56 +675,39 @@ pub(in crate::tests) mod tests {
 
     #[test]
     fn test_compare_pub_key_against_cert_invalid_modulus_returns_error() {
-        use tss_esapi::structures::Public::Rsa;
+        use carbide_test_support::{Check, check_values};
         use tss_esapi::structures::PublicKeyRsa;
 
-        let ek_pub = get_ext_rsa_pub();
-
-        let (object_attributes, name_hashing_algo, auth_policy, params) = match ek_pub {
-            Rsa {
-                object_attributes,
-                name_hashing_algorithm,
-                auth_policy,
-                parameters,
-                ..
-            } => (
-                object_attributes,
-                name_hashing_algorithm,
-                auth_policy,
-                parameters,
-            ),
-            _ => panic!("Incorrect key type"),
-        };
-
-        let ek_pub_copy = Rsa {
-            object_attributes,
-            name_hashing_algorithm: name_hashing_algo,
-            auth_policy,
-            parameters: params,
-            unique: PublicKeyRsa::try_from([0, 34, 56].to_vec()).unwrap(), // injecting bad value
-        };
-
-        let ek_pub_serialized = ek_pub_copy.marshall().unwrap();
-
-        let res = do_compare_pub_key_against_cert(
-            &TpmEkCertificate::from(EK_CERT_SERIALIZED.to_vec()),
-            &ek_pub_serialized,
-        );
-
-        match res {
-            Ok(..) => {
-                panic!("Failed: should have returned error");
-            }
-            Err(e) => match e {
-                AttestBindKeyError(d) => {
-                    assert_eq!(
-                        d,
-                        "could not create RsaPublicKey from TPM's EK pub: invalid modulus"
-                    )
+        check_values(
+            [
+                Check {
+                    scenario: "a 2048-bit even modulus reaches the parity check",
+                    input: vec![0x80; 256],
+                    expect: "could not create RsaPublicKey from TPM's EK pub: invalid modulus"
+                        .to_string(),
+                },
+                Check {
+                    scenario: "an odd 512-bit modulus is too small",
+                    input: vec![0x81; 64],
+                    expect: "could not create RsaPublicKey from TPM's EK pub: modulus too small"
+                        .to_string(),
+                },
+            ],
+            |modulus| {
+                let mut public = get_ext_rsa_pub();
+                let Public::Rsa { unique, .. } = &mut public else {
+                    panic!("expected an RSA fixture");
+                };
+                *unique = PublicKeyRsa::try_from(modulus).unwrap();
+                match do_compare_pub_key_against_cert(
+                    &TpmEkCertificate::from(EK_CERT_SERIALIZED.to_vec()),
+                    &public.marshall().unwrap(),
+                ) {
+                    Err(AttestBindKeyError(detail)) => detail,
+                    result => panic!("unexpected key validation result: {result:?}"),
                 }
-                _another_error => panic!("Failed: incorrect error type: {_another_error:?}"),
             },
-        }
+        );
     }
 
     #[test]
@@ -634,21 +777,25 @@ pub(in crate::tests) mod tests {
         };
 
         // now, we construct the actual public key from the modulus and exponent
-        let modulus = rsa::BigUint::from_bytes_be(unique.value());
-        let exponent = rsa::BigUint::from(65537u32);
+        let modulus = rsa::BoxedUint::from_be_slice_vartime(unique.value());
+        let exponent = rsa::BoxedUint::from(65537u32);
 
         let pub_key_ek =
             RsaPublicKey::new(modulus, exponent).expect("ERROR: could not create RsaPublicKey");
 
-        let res = cli_make_cred(pub_key_ek, AK_NAME.to_vec().as_ref(), &SESSION_KEY);
+        use rsa::pkcs1::EncodeRsaPublicKey;
 
-        match res {
-            Ok((v1, v2)) => {
-                assert_eq!(v1.len(), 50);
-                assert_eq!(v2.len(), 256);
-            }
-            Err(_) => panic!("Failed: should have returned Ok"),
-        }
+        // PKCS#1 keeps the TPM modulus and default exponent in their DER integers.
+        let mut expected_der = vec![0x30, 0x82, 0x01, 0x0a, 0x02, 0x82, 0x01, 0x01, 0x00];
+        expected_der.extend_from_slice(unique.value());
+        expected_der.extend_from_slice(&[0x02, 0x03, 0x01, 0x00, 0x01]);
+        assert_eq!(pub_key_ek.to_pkcs1_der().unwrap().as_bytes(), expected_der);
+
+        let (credential, secret) =
+            cli_make_cred(pub_key_ek, AK_NAME.to_vec().as_ref(), &SESSION_KEY)
+                .expect("generate TPM credential");
+        assert_eq!(credential.len(), 50);
+        assert_eq!(secret.len(), 256);
     }
 
     use crate::CarbideError::AttestQuoteError;
@@ -715,52 +862,38 @@ pub(in crate::tests) mod tests {
 
     #[test]
     fn test_verify_signature_ak_pub_invalid_modulus_returns_error() {
-        use tss_esapi::structures::Public::Rsa;
+        use carbide_test_support::{Check, check_values};
         use tss_esapi::structures::PublicKeyRsa;
 
-        let ak_pub = get_ext_rsa_pub();
-
-        let (object_attributes, name_hashing_algo, auth_policy, params) = match ak_pub {
-            Rsa {
-                object_attributes,
-                name_hashing_algorithm,
-                auth_policy,
-                parameters,
-                ..
-            } => (
-                object_attributes,
-                name_hashing_algorithm,
-                auth_policy,
-                parameters,
-            ),
-            _ => panic!("Incorrect key type"),
-        };
-
-        let ak_pub_copy = Rsa {
-            object_attributes,
-            name_hashing_algorithm: name_hashing_algo,
-            auth_policy,
-            parameters: params,
-            unique: PublicKeyRsa::try_from([0, 34, 56].to_vec()).unwrap(), // injecting invalid value
-        };
-
-        let res = verify_signature(
-            &ak_pub_copy.marshall().unwrap(),
-            &ATTEST_SERIALIZED,
-            &SIGNATURE_SERIALIZED,
-        );
-
-        match res {
-            Ok(..) => {
-                panic!("Failed: should have returned error");
-            }
-            Err(e) => match e {
-                AttestQuoteError(d) => {
-                    assert_eq!(d, "could not create RsaPublicKey: invalid modulus")
+        check_values(
+            [
+                Check {
+                    scenario: "a 2048-bit even modulus reaches the parity check",
+                    input: vec![0x80; 256],
+                    expect: "could not create RsaPublicKey: invalid modulus".to_string(),
+                },
+                Check {
+                    scenario: "an odd 512-bit modulus is too small",
+                    input: vec![0x81; 64],
+                    expect: "could not create RsaPublicKey: modulus too small".to_string(),
+                },
+            ],
+            |modulus| {
+                let mut public = get_ext_rsa_pub();
+                let Public::Rsa { unique, .. } = &mut public else {
+                    panic!("expected an RSA fixture");
+                };
+                *unique = PublicKeyRsa::try_from(modulus).unwrap();
+                match verify_signature(
+                    &public.marshall().unwrap(),
+                    &ATTEST_SERIALIZED,
+                    &SIGNATURE_SERIALIZED,
+                ) {
+                    Err(AttestQuoteError(detail)) => detail,
+                    result => panic!("unexpected key validation result: {result:?}"),
                 }
-                _another_error => panic!("Failed: incorrect error type: {_another_error:?}"),
             },
-        }
+        );
     }
 
     #[test]
@@ -797,16 +930,9 @@ pub(in crate::tests) mod tests {
 
     #[test]
     fn test_verify_signature_invalid_attestation_returns_false() {
-        let bad_attest = [
-            255, 84, 67, 53, 10, 168, 230, 203, 59, 199, 64, 128, 150, 218, 164, 66, 52, 72, 227,
-            197, 0, 16, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-            255, 0, 0, 0, 1, 108, 44, 167, 86, 0, 0, 0, 63, 0, 0, 0, 0, 1, 0, 7, 0, 2, 0, 2, 0, 0,
-            0, 0, 0, 1, 0, 11, 3, 255, 15, 0, 0, 32, 69, 159, 141, 33, 201, 110, 233, 102, 224,
-            171, 155, 67, 115, 214, 128, 145, 55, 215, 242, 130, 251, 89, 92, 188, 251, 113, 20,
-            127, 251, 198, 74, 188,
-        ];
-
-        let res = verify_signature(&AK_PUB_SERIALIZED, &bad_attest, &SIGNATURE_SERIALIZED);
+        let mut bad_attest = ATTEST_SERIALIZED_2.to_vec();
+        *bad_attest.last_mut().unwrap() ^= 1;
+        let res = verify_signature(&AK_PUB_SERIALIZED_2, &bad_attest, &SIGNATURE_SERIALIZED_2);
 
         match res {
             Ok(value) => assert!(!value),

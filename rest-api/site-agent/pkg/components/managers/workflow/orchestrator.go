@@ -177,7 +177,7 @@ func workflowOrchestrator() (*workflowtypes.WorkerStatus, error) {
 	}
 	var err error
 	// Initialize client for publish namespace
-	tLogger := logur.LoggerToKV(zlogadapter.New(zerolog.New(os.Stderr)))
+	tLogger := logur.LoggerToKV(zlogadapter.New(zerolog.New(os.Stderr).With().Timestamp().Logger()))
 
 	host := ManagerAccess.Conf.EB.Temporal.Host
 	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
@@ -233,8 +233,13 @@ func workflowOrchestrator() (*workflowtypes.WorkerStatus, error) {
 	ManagerAccess.Data.EB.Managers.Workflow.Temporal.Worker = worker.New(
 		ManagerAccess.Data.EB.Managers.Workflow.Temporal.Subscriber,
 		ManagerAccess.Conf.EB.Temporal.TemporalSubscribeQueue,
+		// A zero option keeps the Temporal SDK default. The config loader rejects zero, so only
+		// a config built by hand has one.
 		worker.Options{
-			WorkflowPanicPolicy: worker.FailWorkflow,
+			WorkflowPanicPolicy:                worker.FailWorkflow,
+			MaxConcurrentActivityExecutionSize: ManagerAccess.Conf.EB.Temporal.WorkerMaxConcurrentActivityExecutionSize,
+			MaxConcurrentActivityTaskPollers:   ManagerAccess.Conf.EB.Temporal.WorkerMaxConcurrentActivityPollers,
+			MaxConcurrentWorkflowTaskPollers:   ManagerAccess.Conf.EB.Temporal.WorkerMaxConcurrentWorkflowTaskPollers,
 			OnFatalError: func(err error) {
 				stopWorker(eb, status, err)
 			},
@@ -282,6 +287,12 @@ func workflowOrchestrator() (*workflowtypes.WorkerStatus, error) {
 	err = ManagerAccess.API.SpectrumXPartition.RegisterPublisher()
 	if err != nil {
 		ManagerAccess.Data.EB.Log.Error().Err(err).Msg("SpectrumXPartition: failed to register inventory publisher")
+	}
+
+	// Inventory only: DhcpOptionSet CRUD goes through the generic Core gRPC proxy.
+	err = ManagerAccess.API.DhcpOptionSet.RegisterPublisher()
+	if err != nil {
+		ManagerAccess.Data.EB.Log.Error().Err(err).Msg("DhcpOptionSet: failed to register inventory publisher")
 	}
 
 	logRegistrationError("Subnet subscriber", ManagerAccess.API.Subnet.RegisterSubscriber())

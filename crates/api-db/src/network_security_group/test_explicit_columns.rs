@@ -133,14 +133,33 @@ async fn exercise_network_security_group_queries(
     );
     expected.version = updated.version;
     assert_eq!(updated, expected);
+    let group_ids = std::slice::from_ref(&expected.id);
+    let tenant = &expected.tenant_organization_id;
+    let other_tenant: TenantOrganizationId = "other-tenant".parse()?;
+    for (name, matching_ids) in [
+        (expected.metadata.name.as_str(), group_ids),
+        ("projection group", &[]),
+    ] {
+        assert_eq!(
+            find_ids(&mut txn, Some(name), None, false).await?,
+            matching_ids,
+            "name {name}"
+        );
+    }
+    for (ids, tenant_filter, matching_ids) in [
+        (None, tenant, group_ids),
+        (Some(group_ids), &other_tenant, &[]),
+        (Some(&[]), tenant, &[]),
+    ] {
+        let attachments = find_objects_with_attachments(&mut txn, ids, Some(tenant_filter)).await?;
+        let attached_group_ids: Vec<_> = attachments.into_iter().map(|group| group.id).collect();
+        assert_eq!(
+            attached_group_ids, matching_ids,
+            "IDs {ids:?}, tenant {tenant_filter}"
+        );
+    }
     assert_eq!(
-        find_by_ids(
-            &mut txn,
-            std::slice::from_ref(&expected.id),
-            Some(&expected.tenant_organization_id),
-            true,
-        )
-        .await?,
+        find_by_ids(&mut txn, group_ids, Some(tenant), true).await?,
         vec![expected]
     );
 

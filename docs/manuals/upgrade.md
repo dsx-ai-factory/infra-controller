@@ -1,4 +1,4 @@
-# Upgrading NICo <Badge intent="info">v2.1</Badge>
+# Upgrading NICo
 
 `setup.sh` is designed to be **idempotent** for supported deployment topologies: running it against an existing NICo installation upgrades each component in place. The same script and values files used for initial installation are the mechanism for upgrades — there is no separate upgrade script. For a predecessor Flow Deployment that bundles PSM or NSM, first choose whether to preserve it or follow the [manual Flow-only overwrite guidance](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#upgrading-deployments-that-bundled-psm-and-nsm).
 
@@ -17,9 +17,9 @@ After any required manual Flow overwrite, every installation phase is safe to re
 | **3 — Vault** | `helmfile sync` upgrades the release. The StatefulSet uses `updateStrategy: OnDelete`, so running Vault pods are left alone. A changed pod template, for example new probe settings, reaches a pod only when that pod is deleted, and `setup.sh` prints a warning naming such pods. Skipped on a site installed with `--skip-vault`. |
 | **4 — Vault unseal** | `unseal_vault.sh` checks whether Vault is already initialized. If it is, it skips `vault operator init` and only unseals any pods that were restarted and became sealed again. The Vault cluster keys (`vault-cluster-keys` Secret) and root token (`vaultroottoken`) are preserved. With `--skip-vault`, this step is skipped and `setup.sh` creates and labels the `nico-system` namespace itself. |
 | **4 (SSH host key)** | `bootstrap_ssh_host_key.sh` detects an existing SSH host key Secret and skips re-generation. The cluster's SSH identity is preserved across upgrades. |
-| **5 — external-secrets + nico-prereqs** | `helmfile sync` upgrades both releases. Existing `ClusterSecretStore` and `ExternalSecret` objects are reconciled to their new definitions. The ESO controller re-syncs all secrets on the next poll cycle. |
+| **5 — external-secrets + nico-prereqs** | When the `nico-prereqs` release still records `external-secrets.io/v1beta1` objects, `helmfile sync` first re-syncs `nico-prereqs` alone, which rewrites them as `v1` while ESO still serves both versions. `helmfile sync` then upgrades `external-secrets` and `nico-prereqs`. An `external-secrets` release older than 0.16.2 must be staged to 0.16.2 before the run; refer to [Upgrading from External Secrets Operator before 0.16.2](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#upgrading-from-external-secrets-operator-before-0162). Existing `ClusterSecretStore` and `ExternalSecret` objects are reconciled to their new definitions. The ESO controller re-syncs all secrets on the next poll cycle. |
 | **5b — DPF** | DPF components are upgraded through their Helm charts. The `DPFOperatorConfig`, `DPUCluster`, and `DPUService` objects are preserved. Refer to [DPF version update](#20--21-dpf-version-update). Setup waits for a reported operator version that matches the target and meets the applicable image-tag version floor. If the check times out, setup stops before deploying Core. Refer to [DPF Upgrade Source](#dpf-upgrade-source). |
-| **5c - [RMS](https://docs.nvidia.com/rms/documentation/home/)** | Unless `--skip-rms` is passed: the rack-manager release is upgraded using `helm upgrade --install` from the pinned `helm-prereqs/nv-rms` submodule. The RMS database on `nico-pg-cluster`, the ESO-synced credentials, and the operator-edited state are preserved. Seeding is create-if-absent; re-runs never overwrite. RMS does not reload its TLS material - after a certificate renewal, restart with `kubectl rollout restart deployment/rms-api-server -n rack-manager`. |
+| **5c - [RMS](https://docs.nvidia.com/rms/documentation/home/)** | Unless `--skip-rms` is passed: the rack-manager release is upgraded using `helm upgrade --install` from the pinned `helm-prereqs/nv-rms` submodule. The RMS database on `nico-pg-cluster`, the ESO-synced credentials, and the operator-edited state are preserved. Seeding is create-if-absent; re-runs never overwrite. The RMS certificate is issued by `site-issuer` for 1 year and is renewed after about 8 months. RMS does not reload its TLS material, so after a renewal, and before the previous certificate expires, restart it with `kubectl rollout restart deployment/rms-api-server -n rack-manager`. Refer to [Upgrades That Fix the RMS Certificate Reissue Loop](#upgrades-that-fix-the-rms-certificate-reissue-loop). |
 | **6 — NICo Core** | `helm upgrade --install nico` rolls out the new Core image tag. On DPF sites, the same deployment carries `[dpf].enabled = true`; there is no preliminary DPF-disabled deployment or second Core rollout. With `nico-api.siteConfig.enabled: true`, the chart hashes the site configuration inputs into the pod template, so changing `nico-api.siteConfig.nicoApiSiteConfig` also rolls `nico-api` when the image is unchanged; an unchanged rerun does not restart it. The PostgreSQL database schema is migrated by the pre-upgrade Job (uses the `imagepullsecret` Secret, which is upserted). NICo state (host records, machine state, firmware inventory) lives in PostgreSQL and is preserved. |
 | **7a–7g — NICo REST** | REST components are upgraded using `helm upgrade --install`. The `nico_rest` PostgreSQL database is migrated in-place by the REST migration Job. Temporal workflow state is preserved. The Keycloak realm and client credentials are preserved. |
 | **7h — NICo Flow** | The Flow-only release is upgraded in place. A predecessor Deployment or active Pod that still contains PSM or NSM is rejected before setup changes the cluster. |
@@ -37,7 +37,7 @@ After any required manual Flow overwrite, every installation phase is safe to re
 ### What changes during an upgrade
 
 - All Helm release images are updated to the new tags set in `NICO_CORE_IMAGE_TAG`, `NICO_REST_IMAGE_TAG`, and so on.
-- CRD schemas are updated to their new versions through server-side apply.
+- CRD schemas are updated to their new versions through server-side apply. To check the Kamaji CRDs of an upgraded site, refer to [Kamaji CRDs After an Upgrade](#kamaji-crds-after-an-upgrade).
 - ConfigMaps and Secrets produced by Helm are updated to reflect new chart values.
 - The NICo Core and REST database schemas are migrated forward by their respective pre-upgrade Jobs.
 - The DPF operator chart is reinstalled from the `helm-prereqs/doca-platform` commit the new `setup.sh` pins, with the operator image tag from `NICO_DPF_IMAGE_TAG` (default: the version in `helm-prereqs/dpf-versions.toml`). The DPUServices (`dts`, `doca_hbn`, and NICo's `dpu_agent`, `dhcp_server`, `fmds`, `otel`) are versioned independently by `[dpf.services.*]` in the NICo site config ([dpf.md §3.5](dpf.md#35-enable-dpf-in-the-nico-site-config)); the pin does not change them.
@@ -142,13 +142,16 @@ kubectl get svc -A -o jsonpath='{range .items[?(@.spec.type=="LoadBalancer")]}{.
     > pre-upgrade-vips.txt
 ```
 
-On a site with Vault, verify that it is fully unsealed — a sealed Vault blocks the upgrade at phase 4. Skip this check only when no `vault` release is installed:
+On a site with Vault, verify that every Vault pod is fully unsealed — a sealed Vault blocks the upgrade at phase 4. Check each pod, not only `vault-0`: after a failover, the active node can be any pod in the cluster, and `vault-0` may be a standby. Skip this check only when no `vault` release is installed:
 
 ```bash
-kubectl exec -n vault vault-0 -c vault -- vault status -tls-skip-verify | grep -E "Sealed|Initialized"
+for pod in vault-0 vault-1 vault-2; do
+    echo "${pod}:"
+    kubectl exec -n vault "${pod}" -c vault -- vault status -tls-skip-verify | grep -E "Sealed|Initialized|HA Mode"
+done
 ```
 
-Both should show `Initialized true` and `Sealed false`.
+Every pod should show `Initialized true` and `Sealed false`. Exactly one pod shows `HA Mode active`, and the others show `HA Mode standby`. Note which pod is active, because it is not necessarily `vault-0`.
 
 ### Pull the new release
 
@@ -167,6 +170,15 @@ Review the release changelog for breaking changes:
 ### Review values file changes
 
 Check whether the new release added required values fields or changed any default values. If so, update your site values files to include any new required fields before running `setup.sh`.
+
+DPF initialization now defaults to enabled. Before upgrading a site that runs without DPF, ensure the effective Core TOML explicitly disables DPF. For SRE-managed sites, the SRE team owns this configuration change, including updates to externally managed site ConfigMaps. Use this setting in the site TOML.
+
+```toml
+[dpf]
+enabled = false
+```
+
+Core initializes DPF at startup independently of host inventory, so sites without DPUs also need this setting. `setup.sh --skip-dpf` can supply the opt-out in Helm-managed configuration when the supplied configuration omits `dpf.enabled`. For direct Helm upgrades or externally managed site ConfigMaps, verify that the effective Core TOML sets `dpf.enabled` to `false` before deploying.
 
 ```bash
 git diff upstream/release/v2.0..upstream/release/v2.1 -- helm-prereqs/values.yaml \
@@ -273,12 +285,9 @@ If the rotation target is already version 1 or later, the local
 version 0 entry does not become current. If devices still use version 0, keep
 the copied local value unchanged after this ownership migration; later password
 changes must use coordinated BMC rotation so hardware and convergence records
-advance together. Do not stage that rotation while DPF manages any DPU. New
-DPUDevices use per-DPU credential Secrets, while existing DPUDevices can retain
-a reference to the shared Secret. Devices that still use the shared Secret can
-lose BMC access if that Secret changes before their passwords converge. Refer to
-[#6147](https://github.com/NVIDIA/infra-controller/issues/6147) for the status of
-DPF credential rotation support, and to
+advance together. On DPF sites, meet the
+[shared credential rotation prerequisites](dpf.md#rotate-a-dpu-that-uses-the-shared-secret)
+before staging a new target. See
 [Credential Sources](../configuration/credential-sources.md#site-wide-bmc-root-version-0-ownership-policy).
 NICo creates the shared Secret only when it is absent and does not change an
 existing one. During a rolling update, a Core replica older than NICo 2.5
@@ -299,7 +308,8 @@ cannot read.
 Under `--skip-vault`, the Vault-free Core values errors and the legacy
 PSM/NSM marker error described in
 [Installing without Vault](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#installing-without-vault)
-also stop setup with that override.
+also stop setup with that override. With `--skip-dpf`, invalid Core values
+rendering also stops setup before the deployment phases.
 </Warning>
 
 </Steps>
@@ -326,7 +336,7 @@ If a phase fails, `setup.sh` prints `SETUP FAILED` and offers: `Run clean.sh to 
 | `--skip-core` | Skip Phase 6 only. Prerequisites and the REST stack still upgrade; NICo Core is left on its current image. Useful when the Core image did not change. |
 | `--skip-rest` | Skip Phase 7 only. Prerequisites and NICo Core still upgrade; the REST stack is left untouched. |
 | `--skip-rms` | Skip the Rack Management Service upgrade (Phase 5c). RMS installs **by default** (like DPF); `NICO_RMS_IMAGE_TAG` is required unless this flag is passed. Skipping leaves an existing RMS release untouched. |
-| `--skip-dpf` | Use **only** if DPF is not enabled at this site. This is not a pure skip: it clears `INSTALL_DPF`, which drops phase 5b and redeploys NICo Core with the `[dpf]` block disabled — on a DPF-enabled site that is a config change, not a skip. |
+| `--skip-dpf` | Skips DPF operator installation. Use on sites without DPF or sites that manage the operator and Core's DPF permissions separately. Setup preserves an explicit `dpf.enabled` value in the supplied site or base configuration. If neither sets it, setup supplies `false` in Helm-managed Core configuration and retains other DPF settings. For an external site ConfigMap, verify the effective setting. |
 | `--skip-vault` | Use **only** on a site that was installed without Vault, or that has completed the migration off it. This is not a pure skip: it drops the Vault install and unseal phases, removes the Vault resources from the `nico-prereqs` release at the end of the run, after nothing references Vault, and redeploys Core, RMS, Flow, and the site-agent with `site-issuer` certificates and the Core Vault settings disabled — on a Vault site that is a config change that requires the credential migration first, and it never uninstalls Vault. Pass it on every upgrade of such a site, or keep `NICO_SKIP_VAULT=true` set; the choice is not stored. Refer to [Installing without Vault](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#installing-without-vault). |
 | `--install-vault` | Roll a `--skip-vault` site back to Vault, or override `NICO_SKIP_VAULT=true` left in the environment. |
 | `--core-values <file>` | Use a per-site NICo Core values file (same as initial install). |
@@ -436,6 +446,36 @@ In phase 5b, `setup.sh` polls `DPFOperatorConfig` for a nonempty `status.version
 
 A reported prerelease of the release in the image tag, such as `v30.0.0-rc.4` for the tag `v30.0.0`, meets the floor only if the tag carries the same prerelease. If the wait times out on such a version and the operator has recorded no other target, setup prints the remedy instead of the conditions. Use an operator image built with a plain release `TAG`, pushed under an image tag that the cluster has not run, and set `NICO_DPF_IMAGE_TAG` to that tag. Refer to [DPF images and registries](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#dpf-images-and-registries).
 
+### Kamaji CRDs After an Upgrade
+
+Helm installs the `crds/` directory of a chart on first install only. In phase 5b, the `kamaji` and `maintenance-operator` releases therefore have a helmfile `presync` hook. The hook pulls the chart and applies its `crds/` directory with server-side apply before the release syncs.
+
+In v2.4.0 and v2.4.1, the hook does not run. A site that moved from Kamaji chart 1.2.0 to chart 1.4.0 with one of those releases has the CRDs of chart 1.2.0. The DPF Kamaji cluster manager reports `.spec.writePermissions: field not declared in schema`.
+
+[PR #10112](https://github.com/dsx-ai-factory/infra-controller/pull/10112) made the hook run. That hook passed the output of `helm show crds` to `kubectl`. When that output has no `---` line between the CRDs, `kubectl` applies only `tenantcontrolplanes.kamaji.clastix.io`. On such a site, the Kamaji controller logs `cannot reconcile since DataStore is not ready`, and the DPU cluster `TenantControlPlane` stays at its earlier Kubernetes version.
+
+Kamaji chart 1.4.0 ships three CRDs. In both cases, the site is missing the `kubeconfiggenerators.kamaji.clastix.io` CRD. To check for it, run the following command:
+
+```bash
+kubectl get crd kubeconfiggenerators.kamaji.clastix.io
+```
+
+`helm list -n dpf-operator-system` shows the chart of the `kamaji` release. If that chart is `kamaji-1.4.0` and the command above reports `NotFound`, the site does not have all three CRDs. To apply them, pull and unpack the chart, and apply its `crds/` directory. Use the chart and version of the `kamaji` release in `helm-prereqs/helmfile.yaml`:
+
+```bash
+crd_dir="$(mktemp -d)"
+helm pull oci://ghcr.io/nvidia/charts/kamaji --version 1.4.0 --untar --destination "${crd_dir}" &&
+  kubectl apply --server-side --field-manager=helmfile --force-conflicts -f "${crd_dir}/kamaji/crds" &&
+  kubectl wait --for=condition=Established --timeout=60s -f "${crd_dir}/kamaji/crds" &&
+  kubectl diff --server-side --field-manager=helmfile --force-conflicts -f "${crd_dir}/kamaji/crds" &&
+  echo "Kamaji CRDs match the chart"
+rm -rf "${crd_dir}"
+```
+
+Each command runs only when the one before it succeeded. `kubectl diff` compares all three CRDs on the cluster with the chart and prints nothing when they match. The repair is complete only when the output ends with `Kamaji CRDs match the chart`. If that line is missing, correct the reported error and run the block again.
+
+Do not pipe the output of `helm show crds` to `kubectl`. `kubectl` can read that output as one document and apply only the last CRD.
+
 ### Upgrades That Introduce Automatic Site IP Block Reconciliation
 
 Before upgrading, re-add any removed fabric range whose IP Block you need to keep.
@@ -514,13 +554,13 @@ During your API maintenance window:
 1. Record the namespace, Deployment name, and desired replica count for every
    `nico-api` Deployment serving the site. Pause any automation that would
    restore the old replicas during the maintenance window.
-2. Scale those Deployments to zero. Wait for all old API pods and any API
+1. Scale those Deployments to zero. Wait for all old API pods and any API
    processes outside those Deployments to exit and their requests to drain.
-3. Run the normal upgrade with the new image and desired replica count. With
+1. Run the normal upgrade with the new image and desired replica count. With
    `setup.sh`, set `nico-api.replicas` in the Core values file to that count.
    Phase 6 runs the Core migration Job and starts the new API pods. Keep the
    old processes stopped.
-4. Check the API pods in each namespace before restoring automation:
+1. Check the API pods in each namespace before restoring automation:
 
    ```bash
    kubectl get pods -n <namespace> -l app.kubernetes.io/name=nico-api \
@@ -539,6 +579,175 @@ Do not roll back to an API that lacks this behavior. It deletes peerings without
 waiting for the DPUs, and restoring a database backup does not undo their network
 changes. For the network-version and migration details, refer to the
 [configuration reference](https://github.com/dsx-ai-factory/infra-controller/blob/main/crates/api-core/src/cfg/README.md#vpc-peering-deletion).
+
+### Upgrades That Fix the RMS Certificate Reissue Loop
+
+Follow these steps the first time you upgrade a Vault-backed site where an
+earlier version of `setup.sh` issued the RMS certificate from
+`vault-nico-issuer` with `renewBefore: 720h`.
+
+**Impact:** cert-manager reissues `rack-manager/rms-api-server-certificate`
+without pause. The Certificate revision grows by tens per minute, and one
+`CertificateRequest` stays in the `rack-manager` namespace for every revision.
+
+**Root cause:** The RMS values requested a 1-year certificate with
+`renewBefore: 720h` from `vault-nico-issuer`. The Vault PKI role caps every
+lifetime at 720 hours, so each certificate was due for renewal the moment it
+was issued.
+
+**How setup handles it:** Phase 5c now issues the RMS certificate from
+`site-issuer` for 1 year, with no fixed `renewBefore`. cert-manager reissues
+the certificate once, and the loop ends. `setup.sh` does not delete the old
+`CertificateRequest` resources and does not restart RMS. A run with
+`--skip-rms` skips phase 5c and leaves the loop running.
+
+Before the upgrade, confirm that Vault PKI and `site-issuer` use the same CA.
+Read `spec.ca.secretName` on `ClusterIssuer/site-issuer`, then compare that
+Secret's CA certificate with the certificate used by the Vault PKI role. For
+the reference `site-root` Secret, follow step 3 of
+[Moving an existing Vault site](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#moving-an-existing-vault-site).
+If the issuers do not use the same CA, run the upgrade with `--skip-rms` and
+handle the CA change as a separate migration.
+
+The following commands print the fingerprint of the CA certificate in the
+Secret that `site-issuer` names, and then the fingerprint of the certificate
+that the Vault PKI role signs with. They use the default names from step 3:
+the `cert-manager` and `vault` namespaces, the `nicoca` mount, and the
+`nico-cluster` role.
+
+```bash
+(
+  set -euo pipefail
+  ca_secret="$(kubectl get clusterissuer site-issuer -o jsonpath='{.spec.ca.secretName}')"
+  [ -n "${ca_secret}" ] || { echo "Error: site-issuer names no CA Secret." >&2; exit 1; }
+  echo "site-issuer CA Secret: ${ca_secret}"
+  kubectl get secret "${ca_secret}" -n cert-manager -o jsonpath='{.data.tls\.crt}' | base64 -d |
+    openssl x509 -noout -fingerprint -sha256
+  kubectl get secret vaultroottoken -n vault -o jsonpath='{.data.token}' | base64 -d |
+    kubectl exec -i -n vault vault-0 -c vault -- sh -c '
+      set -eu
+      export VAULT_TOKEN="$(cat)" VAULT_SKIP_VERIFY=1
+      issuer="$(vault read -field=issuer_ref nicoca/roles/nico-cluster)"
+      vault read -field=certificate "nicoca/issuer/${issuer}"' |
+    openssl x509 -noout -fingerprint -sha256
+)
+```
+
+The two fingerprints must be identical. `nico-api` keeps its certificate from
+`vault-nico-issuer`, so RMS and `nico-api` accept each other only when both
+issuers sign with the same CA. The subshell stops at the first failed command,
+so a failed read never prints two fingerprints. For a Secret other than
+`site-root`, also run the public-key and Ready commands from step 3 of that
+procedure, with the name of that Secret in place of `site-root`. They confirm
+that the Secret holds the matching private key and that `site-issuer` is Ready.
+
+After the upgrade:
+
+1. Confirm that the loop has ended. Run this command twice, one minute apart:
+
+   ```bash
+   kubectl -n rack-manager get certificate rms-api-server-certificate \
+     -o jsonpath='{.spec.issuerRef.name} {.status.revision} {.status.notBefore} {.status.notAfter} {.status.renewalTime} renewBefore={.spec.renewBefore}{"\n"}'
+   ```
+
+   Both runs must print `site-issuer` and the same revision. `notAfter` is
+   one year after `notBefore`, and `renewalTime` is about eight months after
+   `notBefore`. The line ends with `renewBefore=` and no value.
+
+   If the command prints `vault-nico-issuer`, update the site's copy of
+   `helm-prereqs/values/rms.yaml`. On a Vault site, `setup.sh` takes the RMS
+   issuer from that file. Copy the full `certificates.issuerRef` from the
+   shipped file (`name: site-issuer`, `kind: ClusterIssuer`, and
+   `group: cert-manager.io`), set `certificates.renewBefore` to `""`, and
+   rerun `setup.sh`.
+
+   If the renewal time differs from the expected time, check whether the live
+   Certificate still sets `spec.renewBefore`. A Helm 4 upgrade can preserve
+   a field owned by another field manager. If the field is present, remove it
+   and repeat the check:
+
+   ```bash
+   kubectl -n rack-manager patch certificate rms-api-server-certificate \
+     --type=merge -p '{"spec":{"renewBefore":null}}'
+   ```
+
+1. Restart RMS, which reads its TLS material only at startup:
+
+   ```bash
+   kubectl -n rack-manager rollout restart deployment/rms-api-server
+   kubectl -n rack-manager rollout status deployment/rms-api-server
+   ```
+
+   Restart RMS even if you did not observe the loop. The running process
+   serves the previous certificate until it restarts. Restart before that
+   certificate's `notAfter` time.
+
+   After the rollout, verify that `nico-api` can make an authenticated
+   request to RMS. For example, run
+   [`nico-admin-cli backend rms status`](https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/backend/backend-rms-status.md),
+   which sends a request to RMS through `nico-api`. The status must be
+   `connected`.
+
+1. Delete the old `CertificateRequest` resources of the RMS Certificate. This
+   program needs `jq`, which `setup.sh` already requires. It reads the
+   requests in the namespace 500 at a time. It deletes, by name, only the
+   requests that the Certificate owns, matched by its unique identifier (UID),
+   and that have a revision lower than the current revision. It keeps the
+   current request and the requests of every other Certificate.
+
+   ```bash
+   (
+     set -euo pipefail
+     ns=rack-manager
+     cert=rms-api-server-certificate
+     list="/apis/cert-manager.io/v1/namespaces/${ns}/certificaterequests?limit=500"
+     fail() { echo "Error: $1" >&2; exit 1; }
+     state="$(kubectl -n "${ns}" get certificate "${cert}" -o jsonpath='{.metadata.uid} {.status.revision}')" ||
+       fail "could not read Certificate ${cert}."
+     uid="${state%% *}"
+     revision="${state##* }"
+     [ "${revision:-0}" -gt 0 ] 2>/dev/null || fail "Certificate ${cert} has no issued revision."
+     deleted=0
+     token=""
+     while :; do
+       page="$(kubectl get --raw "${list}${token:+&continue=${token}}")" && [ -n "${page}" ] ||
+         fail "could not list the CertificateRequest resources."
+       names="$(jq -r --arg uid "${uid}" --argjson revision "${revision}" '
+         .items[]
+         | select(.metadata.deletionTimestamp == null)
+         | select(any(.metadata.ownerReferences[]?; .uid == $uid))
+         | select((.metadata.annotations["cert-manager.io/certificate-revision"] | tonumber? // $revision) < $revision)
+         | .metadata.name' <<< "${page}")" || fail "could not read the list of CertificateRequest resources."
+       token="$(jq -r '.metadata.continue // ""' <<< "${page}")"
+       if [ -n "${names}" ]; then
+         xargs kubectl -n "${ns}" delete certificaterequests.cert-manager.io --ignore-not-found --wait=false \
+           <<< "${names}" > /dev/null || fail "a delete failed."
+         deleted=$((deleted + $(grep -c . <<< "${names}")))
+         echo "Requested deletion of ${deleted} CertificateRequest resources so far."
+         token=""
+       elif [ -z "${token}" ]; then
+         break
+       fi
+     done
+     if [ "${deleted}" -eq 0 ]; then
+       echo "Nothing to delete: no CertificateRequest of ${cert} is older than revision ${revision}."
+     else
+       echo "Done: requested deletion of ${deleted} CertificateRequest resources older than revision ${revision}."
+     fi
+   )
+   ```
+
+   A successful run ends with a line that starts with `Done:` or, if no
+   request is eligible, `Nothing to delete:`. The count records deletion
+   requests. Resources with finalizers can remain until those finalizers are
+   removed. A failed read or delete prints a line that starts with `Error:`
+   and exits nonzero. Fix the cause, then rerun the program.
+
+   A site that ran the loop for several days holds hundreds of thousands of
+   these resources, so the cleanup can take a long time. A `continue` token
+   expires after a short time. The program starts a new list after each batch
+   that it deletes, so it never uses a token from before a delete. The deleted
+   resources free etcd space only after compaction and defragmentation.
 
 ### 2.4 → 2.5: Keycloak service account orgs are required
 
@@ -578,6 +787,10 @@ NICo 2.5 adds `Drive` components and the `upgradeScript` field to the Host Firmw
 - In a request without a `Drive` component, an `upgradeScript` is dropped without an error: the request succeeds, and the response shows the version without its script.
 
 Finish upgrading a Site's Core and Site Agent before configuring drive firmware or upgrade scripts for it. Refer to [Drive firmware through the API](../operations/firmware-updates/configuration.md#drive-firmware-through-the-api).
+
+### 2.4 → 2.5: Kea 3.0 LTS
+
+The DHCP runtime and NICo hook move to Kea 3.0 LTS in [issue #8084](https://github.com/dsx-ai-factory/infra-controller/issues/8084). Single IPv4 catch-all deployments whose retained leases use subnet ID `1` can upgrade directly, making that ID explicit; no preparation release or Core database change is required. Follow [Upgrade Kea to 3.0 LTS](../provisioning/kea-lts-upgrade.md) to preserve subnet IDs and replace obsolete hook-path and catch-all-pool overrides. Operator-owned IPv4 raw configurations and external ConfigMaps need those changes plus explicit cache and threading settings. Ship their GitOps source updates with the matching hook and daemon images; Kea 2.x hooks are incompatible. Preserve custom lease filenames where configured and the server identity. The stock IPv4 chart has no lease volume: release tooling must provide lease retention and writer coordination before applying the guide's retained-storage backup and rollback procedure. Exercise upgrade, renewal, and rollback before rollout. An image revert alone does not establish lease-format compatibility.
 
 ### 2.3 → 2.4: Standalone Temporal/Keycloak PostgreSQL deprecated
 
@@ -716,13 +929,15 @@ Downgrades are **not a supported version move**. The [release policy](../../RELE
 `setup.sh` does not have a built-in rollback mechanism. Rollback consists of:
 
 1. Checking out the prior release branch or tag.
-2. Re-running `setup.sh` with the prior image tags.
+1. Re-running `setup.sh` with the prior image tags.
 
 For NICo Core and REST, the Helm release is rolled back in-place, and the database migration Jobs for the prior version run on startup. NICo's database migrations are designed to be forward-compatible; rolling back does not guarantee schema compatibility if the new version added non-nullable columns. This is why a pre-upgrade database backup is essential.
 
 The database dumps from the [pre-upgrade checklist](#back-up-the-databases) are the rollback foundation: `nico-pg-cluster` holds `nico_system_nico` (NICo Core), `nico_rest` (NICo REST), `flow`, and any retained `psm` or `nsm` databases from a predecessor bundled-manager deployment. The `temporal`, `temporal_visibility`, and `keycloak` databases are there too, unless the Site still runs the standalone `postgres` StatefulSet. Restoring means replaying the SQL against a clean instance (`psql -f <dump>.sql`).
 
 Re-running `setup.sh` with the prior image tags alone is **not** a complete rollback if the new version's migrations already ran. Restore the database dumps first, then deploy the prior version.
+
+For persistent Kea lease storage, also follow the [Kea recovery procedure](../provisioning/kea-lts-upgrade.md#deployment-and-recovery) before restoring older DHCP images. Database dumps do not include memfiles, and allocations made since the lease backup must be reconciled before restoring it.
 
 If you have upgraded to
 [asynchronous peering deletion](#upgrades-that-introduce-asynchronous-peering-deletion),
@@ -748,12 +963,16 @@ You can narrow an upgrade to particular components with the `--skip-*` flags. `-
 
 The prerequisite phases therefore run on every invocation. That is by design and is cheap: each one is idempotent, and a phase whose inputs have not changed reconciles to the same state and exits quickly.
 
-To upgrade only the NICo Core release without running the prerequisite phases, use a chart and Core image built from the same repository revision, following the [image compatibility policy](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm/README.md#image-configuration). Update both together when moving to a new revision. Run from the **repository root**, matching what `setup.sh` itself executes:
+### Core-only Helm upgrade
+
+To upgrade only the NICo Core release without running the prerequisite phases, use a chart and Core image built from the same repository revision, following the [image compatibility policy](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm/README.md#image-configuration). Update both together when moving to a new revision. Ensure the namespaces for enabled API and PXE aliases exist before running Helm. See [Legacy alias namespaces](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm/README.md#legacy-alias-namespaces).
+
+Set `CORE_VALUES` to your site's complete Core values file and verify the effective DPF setting in the [pre-upgrade checklist](#review-values-file-changes). Run from the **repository root**:
 
 ```bash
 helm upgrade --install nico ./helm \
     -n nico-system \
-    -f helm-prereqs/values/nico-core.yaml \
+    -f "${CORE_VALUES:?Set CORE_VALUES to the site values file}" \
     --set-string global.image.repository="${NICO_IMAGE_REGISTRY}/${NICO_CORE_IMAGE_NAME:-nico}" \
     --set-string global.image.tag="${NICO_CORE_IMAGE_TAG}" \
     --timeout 600s --wait
@@ -762,8 +981,12 @@ helm upgrade --install nico ./helm \
 <Warning>
 This skips the MetalLB CRD handling, DPF management, the `imagepullsecret` upsert the migration Job depends on, and the other prereq phases. Only do this when you are certain those components do not need updating.
 
-**Do not use this command unchanged on a DPF-enabled site**. It omits the
-rendered `[dpf]` block and `nico-api.dpf.rbacCreate=true` values that `setup.sh`
-adds to the single Core deployment. From the repository root, use
-`helm-prereqs/setup.sh -y --skip-rest` instead.
+On a site without DPF, set `[dpf].enabled = false` in the effective Core TOML.
+
+For a separately managed DPF installation, preserve `[dpf].enabled = true`,
+the existing credential source settings and mounts, and
+`nico-api.dpf.rbacCreate=true` when the Core chart manages the DPF RBAC.
+This Helm upgrade leaves the installed DPF operator release in place.
+The `setup.sh -y --skip-rest` reference workflow still runs phase 5b and
+applies its pinned DPF chart and operator image.
 </Warning>

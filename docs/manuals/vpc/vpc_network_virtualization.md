@@ -22,8 +22,8 @@ explaining the system to a network team.
 
 ## The Full Picture
 
-The following diagram shows how the principal components relate. Each DPU maintains a separate VRF
-for every VPC hosted on its managed host. Routes flow between VRFs and the fabric via BGP EVPN.
+The following diagram shows the routed FNN data plane. Each DPU maintains a separate VRF
+for each FNN VPC used by its host or service interfaces. Routes flow between VRFs and the fabric via BGP EVPN.
 
 ```text maxLines={0}
 ┌─────────────────────────────────────────────────────────────────────────┐
@@ -31,7 +31,7 @@ for every VPC hosted on its managed host. Routes flow between VRFs and the fabri
 │                                                                         │
 │  API server config                                                      │
 │    asn              ──────────────────────────────► DPU BGP ASN pool    │
-│    datacenter_asn   ──────────────────────────────► route-target ASN    │
+│    datacenter_asn   ───────────────────► native VPC route-target ASN    │
 │                                                                         │
 │  fnn config                                                             │
 │    routing_profiles[EXTERNAL/INTERNAL/…]                                │
@@ -47,7 +47,7 @@ for every VPC hosted on its managed host. Routes flow between VRFs and the fabri
 │  DPU (BlueField, running HBN / Cumulus Linux)                           │
 │                                                                         │
 │  loopback (lo-ip pool)     ◄── VTEP for underlay BGP EVPN peering       │
-│  per-VPC loopback          ◄── VTEP used as EVPN next-hop in VPC VRF    │
+│  per-VPC loopback          ◄── Loopback address in the VPC VRF          │
 │    (vpc-dpu-lo pool)                                                    │
 │                                                                         │
 │  VPC VRF  ◄─── VPC VNI (vpc-vni or external-vpc-vni pool)               │
@@ -67,12 +67,12 @@ for every VPC hosted on its managed host. Routes flow between VRFs and the fabri
 | Component | Pool / Config field | Role |
 | --------- | ------------------- | ---- |
 | DPU loopback IP | `lo-ip` pool | VTEP address for underlay BGP peering and EVPN sessions with route servers or TOR switches |
-| Per-VPC DPU loopback IP | `vpc-dpu-lo` pool | Per-VPC VTEP; used as the EVPN next-hop for type-5 routes in that VPC's VRF |
+| Per-VPC DPU loopback IP | `vpc-dpu-lo` pool | Loopback address on this DPU in the VPC’s VRF |
 | VPC VNI | `vpc-vni` pool (internal VPCs) or `external-vpc-vni` pool (external VPCs) | Identifies the VXLAN L3 tunnel and forms the native route-target `<datacenter_asn>:<vpc_vni>` |
 | DPU BGP ASN | `fnn-asn` pool | Per-DPU ASN allocated from the pool; used in BGP session setup and route-target construction |
 | Site BGP ASN | `asn` in the API server config | Ethernet-virtualization ASN; still present in the config but superseded by per-DPU ASNs |
 | Datacenter ASN | `datacenter_asn` in the API server config | The ASN component used when forming route-targets from VNIs: `<datacenter_asn>:<vni>` |
-| Routing profile | `fnn.routing_profiles` in the API server config | Defines `route_target_imports`, `route_targets_on_exports`, and leak behavior for a VPC's VRF |
+| Routing profile | `fnn.routing_profiles` in the API server config | Defines `route_target_imports`, `route_targets_on_exports`, `route_targets_on_exports_by_prefix`, and leak behavior for a VPC's VRF |
 | Common export RT | `fnn.common_internal_route_target` | Optional site-wide tag added to tenant VRF exports independently of the routing profile |
 | Additional RT imports | `fnn.additional_route_target_imports` | Extra route-targets imported into every VPC VRF site-wide |
 | Deny-prefix ACL | `deny_prefixes` in the API server config | Prefixes tenant instances are not permitted to reach |
@@ -85,9 +85,8 @@ Pool definitions (ranges, prefix sizes) are configured in the API server `pools`
 
 ### Why `datacenter_asn` and `asn` are separate
 
-`datacenter_asn` is the ASN component embedded in route-targets (`<datacenter_asn>:<vni>`). It
-identifies the datacenter to the network fabric and must match the route-target values programmed
-on network devices.
+NICo uses `datacenter_asn` for native VPC route targets (`<datacenter_asn>:<vpc_vni>`).
+Configure the fabric to use that ASN for those targets.
 
 `asn` is a site-wide fallback ASN inherited from the earlier
 Ethernet Virtualizer model. Each DPU is now allocated a unique ASN from the `fnn-asn` pool for
@@ -107,15 +106,15 @@ the DPU needs to configure its VRFs, BGP sessions, and VTEPs.
 
 The handler proceeds as follows:
 
-1. **Load the managed host snapshot** from the database. If the DPU is unknown, a `NotFound`
-   error is returned and the DPU places itself into isolated mode.
+1. **Load the managed host snapshot** from the database. NICo can return
+   `NOT_FOUND` for an unknown DPU. Refer to [Failed configuration lookups](#failed-configuration-lookups).
 1. **Determine `use_admin_network`**. The DPU is placed on the admin network when no instance is
    allocated, when the instance has no interfaces configured for this DPU, or when the host is in
    specific transient lifecycle states.
 1. **Resolve the routing profile**. When an instance is allocated, the VPC's routing profile is
    looked up in `fnn.routing_profiles`. If the profile name is not defined there, the DPU
    configuration call fails.
-1. **Allocate or retrieve the per-VPC loopback IP** from the `vpc-dpu-lo` pool.
+1. **Allocate or retrieve the per-VPC loopback IP** from `vpc-dpu-lo` when `fnn.use_vpc_vrf_loopback` is enabled.
 1. **Build tenant interface configs**, including VLAN IDs, VNI, gateway, prefixes, and the FQDN
    derived from the instance hostname or its IP address.
 1. **Assemble the response**, including:
@@ -162,24 +161,26 @@ When the API server assembles `ManagedHostNetworkConfig` for a DPU, it sets
 - The host is in a transient lifecycle state (provisioning, repair, termination) in which tenant
   traffic must not flow.
 
-With `use_admin_network = true` the DPU agent places every host interface into the admin VRF
-instead of any tenant VPC's VRF. From the wire's perspective, the host is on the admin overlay
-and cannot exchange traffic with any tenant instance.
+With `use_admin_network = true`, only the primary DPU configures a host-facing admin port.
+Secondary DPUs omit that port. A secondary DPU can still have service interfaces in their own
+VRFs. See [Network Cleanup](../../operations/tenant-lifecycle-cleanup.md#network-cleanup-between-tenants)
+for the release behavior of each network mode and interface role.
 
-### Isolated mode (fail-closed)
+<a id="isolated-mode-fail-closed"></a>
 
-A DPU that cannot retrieve its configuration at all — for example, because the host is unknown to
-NICo and `GetManagedHostNetworkConfig` returns `NOT_FOUND` — places itself into **isolated
-mode**: every host interface is detached from any overlay until NICo issues an explicit
-configuration. This is the fail-closed default. Nothing in the data path silently falls back to a
-tenant network.
+### Failed configuration lookups
+
+The DPU agent retains any previously accepted configuration and retries a
+failed `GetManagedHostNetworkConfig` request, including after a `NOT_FOUND`
+response. Refer to [Host isolation](../../dpu-management/dpu_configuration.md#host-isolation)
+for details.
 
 ### Termination guard
 
-The instance state machine blocks the termination flow until the DPU confirms that all tenant
-interfaces have been moved off tenant VPCs and onto the admin overlay (or that the machine has
-been tagged with a health alert preventing reuse). This is what guarantees that a tenant whose
-instance has been released cannot remain on the wire as a "ghost instance" pending disk wipe.
+During normal release, each managed DPU must report the desired admin network configuration
+version. The controller checks for blocking host health alerts separately. For the release
+gates and verification commands, see
+[Network Cleanup (Between Tenants)](../../operations/tenant-lifecycle-cleanup.md#network-cleanup-between-tenants).
 
 For the per-fabric isolation story across Ethernet, InfiniBand, and NVLink, see
 [Network Isolation](../network_isolation.md).
@@ -222,10 +223,8 @@ The connected-prefix redistribution and route-target imports are rendered by the
 ### Site-wide additional route-target imports
 
 `fnn.additional_route_target_imports` injects extra route-targets into every VPC VRF across the
-entire site, regardless of the VPC's routing
-profile. This is appropriate for routes that all VPCs must be able to reach unconditionally,
-such as control-plane service VIPs. The standard import for site-controller VIPs uses route-target
-`:50100` (see [Network Prerequisites](../../getting-started/prerequisites/network.md)).
+entire site, regardless of the VPC routing profile. For the choice between site-wide and per-profile
+imports of control-plane service routes, refer to the [NICo service VIP reachability](vpc_routing_profiles.md#nico-service-vip-reachability) section.
 
 ---
 
@@ -349,6 +348,7 @@ When the DPU advertises routes from a VPC into the fabric, it tags them with:
 
 1. The VPC's native route-target: `<datacenter_asn>:<vpc_vni>`
 1. Any route-targets listed in `route_targets_on_exports` for the VPC's effective routing profile, including per-VPC overrides
+1. Targets from every matching `route_targets_on_exports_by_prefix` rule in that profile. These conditional targets apply only to already eligible type-5 exports. Refer to [conditional export route targets](vpc_routing_profiles.md#conditional-export-route-targets) for per-profile limits and final DPU configuration size checks.
 1. The optional site-wide `fnn.common_internal_route_target`, when configured
 
 The profile's export RTs can be shared by many VPCs. For example, an internal profile can tag all its tenant routes with `:50200`, while an external profile uses `:50500`. A storage or gateway VRF can import those common RTs to learn return routes without tracking each VPC's native RT. Exporting a common RT does not make tenant VPCs import it. Imports are configured separately.
@@ -359,7 +359,7 @@ The network device VRFs must import the route-targets present on VPC routes to s
 
 This is the most common cause of one-way connectivity: the instance can send packets out, but responses are dropped because the network cannot route back.
 
-**Diagnostic question to ask the network team**: Does the network VRF import at least one RT carried by the VPC's routes? Check the VPC's native RT, `route_targets_on_exports` from its effective profile (including per-VPC overrides), and `fnn.common_internal_route_target` when configured.
+**Diagnostic question to ask the network team**: Does the network VRF import at least one RT carried by the VPC's routes? Check the VPC's native RT, `route_targets_on_exports` from its effective profile (including per-VPC overrides), targets from matching `route_targets_on_exports_by_prefix` rules, and `fnn.common_internal_route_target` when configured.
 
 See [VPC Routing Profiles — Troubleshooting: No Internet Access](vpc_routing_profiles.md#troubleshooting-example-no-internet-access-in-a-vpc) for the full troubleshooting procedure.
 
@@ -398,7 +398,7 @@ with the network team before proceeding to the next.
 <Step title="Configure IP pools">
 
 - [ ] Define the `lo-ip` pool for DPU loopback IPs. One IP per DPU.
-- [ ] Define the `vpc-dpu-lo` pool for per-VPC DPU loopback IPs. One IP per DPU per VPC.
+- [ ] When `fnn.use_vpc_vrf_loopback` is enabled, size `vpc-dpu-lo` for one address per distinct (DPU, VPC) pair.
 - [ ] Define the `fnn-asn` pool for per-DPU BGP ASNs. One ASN per DPU.
 
 Refer to [IP Resource Pools](../networking/ip_resource_pools.md) for sizing guidance.
@@ -418,11 +418,11 @@ In the API server configuration file:
 
 ```toml
 asn = <site-asn>
-datacenter_asn = <datacenter-asn>        # must match network device route-target config
+datacenter_asn = <datacenter-asn>        # ASN for native VPC route targets
 
 [fnn]
 additional_route_target_imports = [
-    { asn = <datacenter_asn>, vni = 50100 },   # site-controller VIPs
+    { asn = <controller-routes-asn>, vni = 50100 },   # site-controller VIPs
 ]
 
 [fnn.routing_profiles.EXTERNAL]
@@ -448,9 +448,9 @@ leak_default_route_from_underlay = false
 leak_tenant_host_routes_to_underlay = false
 ```
 
-Replace placeholder values with site-specific values agreed with the network team. The route-target
-numbers `:50100`, `:50200`, and `:50500` are conventional; see
-[Network Prerequisites](../../getting-started/prerequisites/network.md) for the full standard route-target table.
+Replace placeholder values with site-specific values agreed with the network team. Use the ASN and number that the controller-side VRF exports
+for the service VIPs; the ASN can differ from `datacenter_asn`. The route-target numbers `:50100`, `:50200`, and `:50500` are conventional;
+refer to the [Network Prerequisites](../../getting-started/prerequisites/network.md#route-targets) section for the full route-target table.
 
 </Step>
 <Step title="Confirm network device configuration">
@@ -463,7 +463,8 @@ Have the network team confirm:
     access, or
   - `<datacenter_asn>:<vpc_vni>` for each external VPC (native route-target injection), or
   - a default route is reachable in the underlay (if using `leak_default_route_from_underlay`).
-- [ ] Network device VRFs import the site-controller VIP route-target (`:50100` or equivalent).
+- [ ] Network-device VRFs that need to reach the site-controller VIPs import the
+      full target used in the [service VIP export policy](vpc_routing_profiles.md#advertise-the-vip-routes).
 - [ ] DPU loopback prefixes from the `lo-ip` pool are reachable from all other DPUs (full mesh or
       aggregate).
 
@@ -503,4 +504,4 @@ For routing-profile-specific troubleshooting, see
 | Intra-VPC connectivity works but internet access fails | `route_target_imports` missing or network not advertising the expected route-target |
 | Internet access works but no return traffic | Network VRF has no matching import for the VPC's [export RTs](#export-route-targets-and-return-path-reachability) |
 | All connectivity fails after adding a second VPC | VNI pool exhausted; check pool capacity in [VNI Resource Pools](vni_resource_pools.md) |
-| `vpc-dpu-lo` allocation error | Per-VPC DPU loopback pool exhausted; check [IP Resource Pools](../networking/ip_resource_pools.md) |
+| `vpc-dpu-lo` allocation error | For Integrated `ResourceExhausted` (`pool vpc-dpu-lo-ip`), check eligible capacity in `vpc-dpu-lo`. For `FailedPrecondition`, read the details. A busy DPU or outstanding allocation can clear on a later poll. Refer to [IP Resource Pools](../networking/ip_resource_pools.md#vpc-dpu-lo--vpc-dpu-loopback-ips). |

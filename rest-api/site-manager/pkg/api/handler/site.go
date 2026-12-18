@@ -139,9 +139,9 @@ func (gsh GetSiteHandler) Handle(c echo.Context) error {
 		ControlPlaneStatus: siteObj.Status.ControlPlaneStatus,
 		OTP:                siteObj.Status.OTP.Passcode,
 	}
-	// A Site without a valid OTP expiry is returned without one.
+	// A Site without a valid OTP expiry is returned with a null expiry.
 	if exp, err := parseExpiry(&siteObj.Status.OTP); err == nil {
-		resp.OTPExpiry = exp.String()
+		resp.OTPExpiry = exp
 	}
 	return c.JSON(http.StatusOK, resp)
 }

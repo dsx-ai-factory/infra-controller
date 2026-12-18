@@ -40,6 +40,7 @@ struct SwitchShow {
 #[derive(Debug)]
 struct SwitchRecord {
     id: String,
+    rack_id: String,
     name: String,
     state_display: super::StateDisplay,
     slot_number: String,
@@ -67,6 +68,7 @@ pub(super) async fn show_html(state: AxumState<Arc<Api>>) -> Response {
             let config = switch.config.unwrap_or_default();
             SwitchRecord {
                 id: switch.id.map(|id| id.to_string()).unwrap_or_default(),
+                rack_id: switch.rack_id.map(|id| id.to_string()).unwrap_or_default(),
                 name: config.name,
                 state_display,
                 slot_number: switch
@@ -144,7 +146,6 @@ struct SwitchDetail {
     name: String,
     slot_number: String,
     tray_index: String,
-    enable_nmxc: bool,
     lifecycle_detail: super::LifecycleDetail,
     power_state: Option<String>,
     health_status: Option<String>,
@@ -268,7 +269,6 @@ impl SwitchDetail {
                 .and_then(|p| p.tray_index)
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| "N/A".to_string()),
-            enable_nmxc: config.enable_nmxc,
             lifecycle_detail: lifecycle.into(),
             power_state,
             health_status,

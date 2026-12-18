@@ -31,8 +31,8 @@ use carbide_uuid::machine::MachineId;
 use libmlx::firmware::operation::{FirmwareOperation, FirmwareOperationPhase};
 use rpc::forge_agent_control_response as fac;
 
-/// Which control-loop action scout handled, as a bounded metric label: one
-/// variant per [`fac::Action`] arm the service loop can dispatch.
+/// Bounded action label for Scout's control loop. Both kinds of registration
+/// count toward the discovery metric.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, LabelValue)]
 pub(super) enum ScoutAction {
     Noop,
@@ -53,14 +53,16 @@ impl From<&fac::Action> for ScoutAction {
         match action {
             fac::Action::Noop(_) => Self::Noop,
             fac::Action::Reset(_) => Self::Reset,
-            fac::Action::Discovery(_) => Self::Discovery,
+            fac::Action::Discovery(_) | fac::Action::Rediscovery(_) => Self::Discovery,
             fac::Action::Rebuild(_) => Self::Rebuild,
             fac::Action::Retry(_) => Self::Retry,
             fac::Action::Measure(_) => Self::Measure,
             fac::Action::LogError(_) => Self::LogError,
             fac::Action::MachineValidation(_) => Self::MachineValidation,
             fac::Action::MlxAction(_) => Self::MlxAction,
-            fac::Action::MlxDeviceInfoReport(_) => Self::MlxDeviceInfoReport,
+            fac::Action::MlxDeviceInfoReport(_) | fac::Action::IdleMlxDeviceInfoReport(_) => {
+                Self::MlxDeviceInfoReport
+            }
             fac::Action::FirmwareUpgrade(_) => Self::FirmwareUpgrade,
         }
     }
@@ -1505,12 +1507,18 @@ mod tests {
                 },
                 Check {
                     scenario: "reset",
-                    input: fac::Action::Reset(fac::Reset {}),
+                    input: fac::Action::Reset(fac::Reset::default()),
                     expect: ScoutAction::Reset,
                 },
                 Check {
                     scenario: "discovery",
-                    input: fac::Action::Discovery(fac::Discovery {}),
+                    input: fac::Action::Discovery(fac::Discovery::default()),
+                    expect: ScoutAction::Discovery,
+                },
+                // Registration after a flash contributes to the existing discovery count.
+                Check {
+                    scenario: "post-flash discovery",
+                    input: fac::Action::Rediscovery(fac::Discovery::default()),
                     expect: ScoutAction::Discovery,
                 },
                 Check {
@@ -1546,6 +1554,12 @@ mod tests {
                 Check {
                     scenario: "requested mlx inventory",
                     input: fac::Action::MlxDeviceInfoReport(fac::MlxDeviceInfoReport {}),
+                    expect: ScoutAction::MlxDeviceInfoReport,
+                },
+                // The authenticated snapshot also counts as an inventory collection.
+                Check {
+                    scenario: "idle mlx inventory",
+                    input: fac::Action::IdleMlxDeviceInfoReport(fac::MlxDeviceInfoReport {}),
                     expect: ScoutAction::MlxDeviceInfoReport,
                 },
                 Check {

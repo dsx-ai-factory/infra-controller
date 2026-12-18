@@ -847,7 +847,9 @@ func TestCLIRegression_RealTerminalAndNonInteractive(t *testing.T) {
 			case "GET /v2/org/acme/nico/tenant/account":
 				_, _ = io.WriteString(w, `[]`)
 			case "GET /v2/org/acme/nico/ipblock":
-				_, _ = io.WriteString(w, `[{"id":"ipv6-block","name":"provider-ipv6","siteId":"site-1","infrastructureProviderId":"provider-1","tenantId":null,"status":"Ready","prefix":"2001:db8::","prefixLength":48,"protocolVersion":"IPv6"}]`)
+				_, _ = io.WriteString(w, `[{"id":"private-root","name":"private-root","siteId":"site-1","tenantId":"tenant-1","managed":false,"status":"Ready","protocolVersion":"IPv4"},{"id":"ipv6-block","name":"provider-ipv6","siteId":"site-1","infrastructureProviderId":"provider-1","tenantId":null,"status":"Ready","prefix":"2001:db8::","prefixLength":48,"protocolVersion":"IPv6"}]`)
+			case "GET /v2/org/acme/nico/ipblock/private-root":
+				_, _ = io.WriteString(w, `{"id":"private-root","name":"private-root","prefix":"10.21.0.0","managed":false}`)
 			case "POST /v2/org/acme/nico/allocation":
 				w.WriteHeader(http.StatusCreated)
 				_, _ = io.WriteString(w, `{"id":"allocation-1","name":"ipv6-allocation"}`)
@@ -878,6 +880,8 @@ func TestCLIRegression_RealTerminalAndNonInteractive(t *testing.T) {
 		terminal.waitFor(t, "Constraint value (prefix length, e.g. 56)")
 		terminal.send(t, "64\r")
 		terminal.waitFor(t, "Allocation created: ipv6-allocation")
+		terminal.send(t, "ip-block get private-root\r")
+		terminal.waitFor(t, "10.21.0.0")
 		terminal.send(t, "exit\r")
 		terminal.waitForExit(t)
 
@@ -885,11 +889,13 @@ func TestCLIRegression_RealTerminalAndNonInteractive(t *testing.T) {
 		require.Len(t, requests, 1)
 		assert.JSONEq(t, `{"name":"ipv6-allocation","siteId":"site-1","tenantId":"tenant-1","allocationConstraints":[{"resourceType":"IPBlock","resourceTypeId":"ipv6-block","constraintType":"Reserved","constraintValue":64}]}`, requests[0].Body)
 		ipBlockRequests := recorder.matching(http.MethodGet, "/v2/org/acme/nico/ipblock")
-		require.Len(t, ipBlockRequests, 1)
+		require.Len(t, ipBlockRequests, 2)
 		assert.Contains(t, ipBlockRequests[0].Query, "siteId=site-1")
 		assert.Contains(t, ipBlockRequests[0].Query, "infrastructureProviderId=provider-1")
+		assert.NotContains(t, ipBlockRequests[1].Query, "siteId=", "management lookup restores the original scope")
+		require.Len(t, recorder.matching(http.MethodGet, "/v2/org/acme/nico/ipblock/private-root"), 1, "private roots remain selectable for management")
 		for _, request := range recorder.snapshot() {
-			assert.False(t, strings.HasPrefix(request.Path, "/v2/org/acme/nico/ipblock/"), "the picker already provides the protocol version")
+			assert.NotEqual(t, "/v2/org/acme/nico/ipblock/ipv6-block", request.Path, "the picker already provides the protocol version")
 		}
 	})
 
@@ -1712,4 +1718,58 @@ func sanitizeRegressionOutput(output string) string {
 		output = strings.ReplaceAll(output, secret, "<test-secret-redacted>")
 	}
 	return output
+}
+
+func TestRoutingProfileDefinitionSelector_RealTerminal(t *testing.T) {
+	binaryPath := buildRegressionCLI(t)
+	for _, cancel := range []bool{false, true} {
+		name := "select profile"
+		if cancel {
+			name = "cancel profile selection"
+		}
+		t.Run(name, func(t *testing.T) {
+			recorder := &cliRegressionRecorder{}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				recorder.append(cliRegressionRequest{Method: r.Method, Path: r.URL.Path, Query: r.URL.RawQuery})
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/v2/org/acme/nico/site":
+					_, _ = io.WriteString(w, `[{"id":"site-one","name":"Site One","status":"Registered"}]`)
+				case "/v2/org/acme/nico/site/routing-profile":
+					assert.Equal(t, "site-one", r.URL.Query().Get("siteId"))
+					_, _ = io.WriteString(w, `[{"name":"EXTERNAL","config":{}},{"name":"tenant-edge","config":{}}]`)
+				case "/v2/org/acme/nico/site/routing-profile/tenant-edge":
+					assert.Equal(t, "site-one", r.URL.Query().Get("siteId"))
+					_, _ = io.WriteString(w, `{"name":"tenant-edge","config":{"accessTier":3}}`)
+				default:
+					_, _ = io.WriteString(w, `{}`)
+				}
+			}))
+			defer server.Close()
+			command := exec.Command(binaryPath, "--config", writeRegressionConfig(t, server.URL), "tui")
+			command.Env = regressionEnvironment(map[string]string{"NICO_TOKEN": ptyAuthToken, "TERM": "xterm-256color"})
+			terminal := startRegressionPTY(t, command)
+			defer terminal.close()
+			terminal.waitFor(t, "Type a command or")
+			terminal.send(t, "site routing-profile-definition get\r")
+			terminal.waitFor(t, "tenant-edge")
+			if cancel {
+				terminal.sendBytes(t, []byte{KeyEscape})
+				terminal.waitFor(t, "selection cancelled")
+			} else {
+				terminal.send(t, "tenant-edge\r")
+				terminal.waitFor(t, `"accessTier": 3`)
+			}
+			terminal.send(t, "scope\r")
+			terminal.waitFor(t, "Site One")
+			terminal.send(t, "exit\r")
+			terminal.waitForExit(t)
+			gets := recorder.matching(http.MethodGet, "/v2/org/acme/nico/site/routing-profile/tenant-edge")
+			if cancel {
+				assert.Empty(t, gets)
+			} else {
+				require.Len(t, gets, 1)
+			}
+		})
+	}
 }

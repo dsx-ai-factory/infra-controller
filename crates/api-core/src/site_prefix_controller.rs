@@ -141,7 +141,7 @@ impl StateControllerIO for SitePrefixReadiness {
 
     async fn persist_controller_state(
         &self,
-        txn: &mut PgConnection,
+        txn: &mut db::Transaction<'_>,
         object_id: &SitePrefixId,
         old_version: ConfigVersion,
         new_version: ConfigVersion,

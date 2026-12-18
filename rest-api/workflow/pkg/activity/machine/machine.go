@@ -6,7 +6,6 @@ package machine
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -277,19 +276,9 @@ func (mm *ManageMachine) UpdateMachinesInDB(ctx context.Context, siteIDStr strin
 		machineStatus, statusMessage, isMachineUsableByTenant := getNICoMachineStatus(controllerMachine, slogger)
 
 		// Populate machine health information
-		var machineHealth map[string]interface{}
-
+		var machineHealth *cdbm.SiteControllerMachineHealth
 		if controllerMachineStatus.GetHealth() != nil {
-			// Populate machine health
-			machineHealthJSON, serr := json.Marshal(controllerMachineStatus.GetHealth())
-			if serr != nil {
-				slogger.Error().Err(serr).Msg("failed to marshal controller Machine Health data")
-			}
-
-			serr = json.Unmarshal(machineHealthJSON, &machineHealth)
-			if serr != nil {
-				slogger.Error().Err(serr).Msg("failed to unmarshal controller Machine Health data")
-			}
+			machineHealth = &cdbm.SiteControllerMachineHealth{HealthReport: controllerMachineStatus.GetHealth()}
 		}
 
 		// Extract information from discovery data
@@ -853,7 +842,7 @@ func processMachineCapabilities(ctx context.Context, logger zerolog.Logger, dbSe
 
 	// Get existing Machine Capability records for this Machine
 	mcDAO := cdbm.NewMachineCapabilityDAO(dbSession)
-	mcs, _, err := mcDAO.GetAll(ctx, nil, []string{machine.ID}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, cwutil.GetPtr(cdbp.TotalLimit), nil)
+	mcs, _, err := mcDAO.GetAll(ctx, nil, cdbm.MachineCapabilityFilterInput{MachineIDs: []string{machine.ID}}, cdbp.PageInput{Limit: cwutil.GetPtr(cdbp.TotalLimit)}, nil)
 	if err != nil {
 		slogger.Error().Err(err).Msg("failed to retrieve Machine Capabilities from DB")
 		return err

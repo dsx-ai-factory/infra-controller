@@ -45,6 +45,7 @@ use regex::Regex;
 use rpc::forge::forge_server::Forge;
 use rpc::model::instance::snapshot::instance_snapshot_derive_status;
 use temp_dir::TempDir;
+use tokio::io::AsyncWriteExt;
 use tokio::time::sleep;
 use tonic::Request;
 
@@ -679,7 +680,7 @@ known_firmware = [
     // And a directory that has no metadata, just to make sure we don't panic
     let mut dir = tmpdir.path().to_path_buf();
     dir.push("bad");
-    fs::create_dir_all(dir.clone())?;
+    fs::create_dir_all(dir)?;
 
     let mut cfg = api_fixtures::get_config();
     cfg.firmware_global.firmware_directory = tmpdir.path().to_path_buf();
@@ -732,8 +733,8 @@ fn test_merge_firmware_configs_write(
 ) -> Result<(), eyre::Report> {
     let mut dir = tmpdir.path().to_path_buf();
     dir.push(name);
-    fs::create_dir_all(dir.clone())?;
-    let mut file = dir.clone();
+    fs::create_dir_all(&dir)?;
+    let mut file = dir;
     file.push("metadata.toml");
     fs::write(file, contents)?;
 
@@ -1481,7 +1482,7 @@ async fn test_instance_upgrading_actual_part_3(
 
 #[crate::sqlx_test]
 async fn test_script_upgrade(pool: sqlx::PgPool) -> CarbideResult<()> {
-    let (_tmpdir, host_models) = script_setup();
+    let (script, host_models) = script_setup();
     let mut config = get_config();
     config.host_models = host_models;
 
@@ -1508,7 +1509,6 @@ async fn test_script_upgrade(pool: sqlx::PgPool) -> CarbideResult<()> {
     // Now we want a tick of the state machine
     env.run_machine_state_controller_iteration().await;
 
-    // It should have started the script
     let host = mh.host().db_machine(&env.pool).await;
 
     assert!(host.host_reprovision_requested.is_some());
@@ -1521,6 +1521,21 @@ async fn test_script_upgrade(pool: sqlx::PgPool) -> CarbideResult<()> {
     let HostReprovisionState::WaitingForScript { .. } = reprovision_state else {
         panic!("Not in WaitingForScript");
     };
+
+    let mut script_connection = script
+        .wait_until_started()
+        .await
+        .expect("wait for firmware script to validate its BMC IP and connect");
+
+    // A fresh DoNothing proves the pending branch ran, rather than a skipped pass.
+    let mut txn = env.pool.txn_begin().await?;
+    db::machine::update_controller_state_outcome(
+        &mut txn,
+        &mh.host().id.into(),
+        PersistentStateHandlerOutcome::Transition { source_ref: None },
+    )
+    .await?;
+    txn.commit().await?;
 
     // The script shouldn't have completed yet, so the state machine running shouldn't change anything
     env.run_machine_state_controller_iteration().await;
@@ -1536,10 +1551,21 @@ async fn test_script_upgrade(pool: sqlx::PgPool) -> CarbideResult<()> {
     let HostReprovisionState::WaitingForScript { .. } = reprovision_state else {
         panic!("Not in WaitingForScript");
     };
+    assert!(matches!(
+        host.controller_state_outcome,
+        Some(PersistentStateHandlerOutcome::DoNothing { .. })
+    ));
 
-    // Wait a few seconds for the sleep, now the script should complete and we go to CheckingFirmwareRetry
-    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-    env.run_machine_state_controller_iteration().await;
+    tokio::time::timeout(Duration::from_secs(30), script_connection.write_all(b"\n"))
+        .await
+        .expect("firmware script release timed out")
+        .expect("release firmware script");
+    run_until_reprovision_state(&env, &mh, "CheckingFirmwareRepeatV2", |state| match state {
+        HostReprovisionState::WaitingForScript { .. } => false,
+        HostReprovisionState::CheckingFirmwareRepeatV2 { .. } => true,
+        _ => panic!("unexpected state while waiting for script completion: {state:?}"),
+    })
+    .await;
     let host = mh.host().db_machine(&env.pool).await;
 
     assert!(host.host_reprovision_requested.is_some());
@@ -1572,6 +1598,7 @@ async fn test_script_upgrade_failure(pool: sqlx::PgPool) -> CarbideResult<()> {
                 FirmwareComponent {
                     current_version_reported_as: Some(Regex::new("^Installed-.*__iDRAC.").unwrap()),
                     preingest_upgrade_when_below: None,
+                    version_format: None,
                     known_firmware: vec![FirmwareEntry::standard_script("1234", "/bin/false")],
                 },
             )]),
@@ -1776,6 +1803,7 @@ async fn test_artifact_download_failure_fails_upgrade(pool: sqlx::PgPool) -> Car
                 FirmwareComponent {
                     current_version_reported_as: Some(Regex::new("^Installed-.*__iDRAC.").unwrap()),
                     preingest_upgrade_when_below: None,
+                    version_format: None,
                     known_firmware: vec![entry],
                 },
             )]),
@@ -2188,6 +2216,7 @@ async fn test_drive_without_scout_script_errors_instead_of_redfish_upload(
                 FirmwareComponent {
                     current_version_reported_as: Some(Regex::new("^Drive_KCD8DPUG15T3_").unwrap()),
                     preingest_upgrade_when_below: None,
+                    version_format: None,
                     known_firmware: vec![FirmwareEntry::standard("1XET7107")],
                 },
             )]),
@@ -2280,7 +2309,8 @@ async fn put_in_waiting_for_scout_upgrade(
             started_at: chrono::Utc::now(),
             deadline,
             delivered_at: Some(chrono::Utc::now()),
-            task_json: String::new(),
+            task_json:
+                r#"{"script":{"url":"https://images.example/private-script?signature=scout-test-only"}}"#.into(),
             result: result.map(Box::new),
         },
         retry_count: 0,
@@ -2400,7 +2430,8 @@ async fn test_waiting_for_scout_upgrade_success_transitions_to_reset_for_new_fir
             exit_code: 0,
             stdout: "ok".to_string(),
             stderr: String::new(),
-            error: String::new(),
+            // A staging cleanup diagnostic still describes a successful script.
+            error: "could not remove staged inputs".into(),
         }),
     )
     .await;
@@ -2561,6 +2592,26 @@ async fn test_waiting_for_scout_upgrade_before_deadline_waits(
     )
     .await;
 
+    // An unchanged pending state also survives a failed or skipped iteration.
+    let mut txn = env.pool.txn_begin().await?;
+    db::machine::update_controller_state_outcome(
+        &mut txn,
+        &mh.host().id.into(),
+        PersistentStateHandlerOutcome::Transition { source_ref: None },
+    )
+    .await?;
+    txn.commit().await?;
+
+    // Capture the same state field operators see on the machine handler's span.
+    let log = tempfile::NamedTempFile::new().unwrap();
+    carbide_instrument::testing::keep_callsites_enabled();
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter("carbide_machine_controller::handler=info")
+        .with_ansi(false)
+        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::NEW)
+        .with_writer(log.reopen().unwrap())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
     env.run_machine_state_controller_iteration().await;
 
     let host = mh.host().db_machine(&env.pool).await;
@@ -2570,13 +2621,27 @@ async fn test_waiting_for_scout_upgrade_before_deadline_waits(
     else {
         panic!("Not in HostReprovision");
     };
-    assert!(
-        matches!(
-            reprovision_state,
-            HostReprovisionState::WaitingForScoutUpgrade { result: None, .. }
-        ),
-        "expected to remain in WaitingForScoutUpgrade, got {reprovision_state:?}",
-    );
+    let HostReprovisionState::WaitingForScoutUpgrade {
+        task_json,
+        result: None,
+        ..
+    } = reprovision_state
+    else {
+        panic!("expected Scout task to remain pending, got {reprovision_state:?}");
+    };
+    assert!(matches!(
+        host.controller_state_outcome,
+        Some(PersistentStateHandlerOutcome::DoNothing { .. })
+    ));
+    assert!(task_json.contains("private-script?signature=scout-test-only"));
 
+    let spans = fs::read_to_string(log.path()).unwrap();
+    let waiting = spans
+        .lines()
+        .find(|line| line.contains("handle_object_state") && line.contains("scout-upgrade-task-id"))
+        .expect("machine handler span with the queued Scout task ID");
+    assert!(waiting.contains("WaitingForScoutUpgrade"));
+    assert!(!waiting.contains("private-script"));
+    assert!(!waiting.contains("scout-test-only"));
     Ok(())
 }

@@ -254,6 +254,13 @@ machineDefaults:
   scoutRunInterval: "60s"
   ## Delay after a failed DiscoverMachine call; the default matches the production DPU agent.
   discoveryRetryInterval: "60s"
+  ## Delay before a failed action is retried, a duration string such as "1s".
+  ## DHCP and DiscoverMachine failures use their own retry delays. A DPU network
+  ## observation that nico-api admission control rejects is not sent again
+  ## before networkStatusRunInterval (varied by up to 10 percent) or the
+  ## advertised pushback has passed, whichever is longer. With a long
+  ## networkStatusRunInterval one rejection delays the next status report by a
+  ## full interval.
   runIntervalWorking: "1s"
   runIntervalIdle: "10s"
   networkStatusRunInterval: "20s"

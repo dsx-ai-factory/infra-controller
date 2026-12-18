@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::extract::{Path, Request, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{any, get};
 use axum::{Json, Router};
@@ -57,6 +57,7 @@ pub fn append(router: Option<Router>, control_state: ControlState) -> Router {
         .route("/machines/tenant-networks", get(get_tenant_networks))
         .route("/racks/status", get(get_racks_status))
         .route("/racks/{rack_id}/status", get(get_rack_status))
+        .route("/tpm/ca", get(get_tpm_ca))
         .route(
             "/expected-inventory/status",
             get(get_expected_inventory_status),
@@ -255,12 +256,8 @@ impl ControlState {
 
 /// Report simulated hardware to the hosted RMS mock.
 ///
-/// Placement comes from the same `RackPlacement` the device's Redfish chassis
-/// is built from, so RMS and Redfish cannot disagree about where a node sits.
-/// Compute trays report their chassis slot and compute tray index; switch
-/// trays report the rack unit they occupy and their index among the rack's
-/// switch trays. Power shelves carry a placement too, but RMS does not
-/// report one for them and NICo does not ask.
+/// Tray locations come from the rack model's RMS slot and type-specific
+/// tray index. Power shelves have no RMS tray location.
 ///
 /// The snapshot handed out is rebuilt only when a device's BMC or host
 /// address has changed since the last request (see `RmsSnapshot`); nothing
@@ -375,20 +372,10 @@ impl ControlState {
             DeviceKind::Dpu => return None,
         };
         let info = handle.host_info();
-        let (slot_number, tray_index) = match info.rack_placement.and_then(RackPlacement::tray) {
-            Some(TrayPlacement::Compute {
-                tray_index,
-                chassis_physical_slot_number,
-            }) => (
-                Some(chassis_physical_slot_number),
-                Some(u32::from(tray_index)),
-            ),
-            Some(TrayPlacement::Switch {
-                tray_index,
-                slot_number,
-            }) => (Some(slot_number), Some(u32::from(tray_index))),
-            None => (None, None),
-        };
+        let (slot_number, tray_index) = info
+            .rack_placement
+            .and_then(RackPlacement::rms_location)
+            .unzip();
         Some(SimNode {
             kind: Some(kind),
             bmc_mac: Some(info.bmc_mac_address),
@@ -572,7 +559,7 @@ async fn get_tenant_networks(
         .flat_map(|simulator| simulator.handle().dpus())
         .filter_map(|dpu| dpu.tenant_network_config())
         .collect();
-    networks.sort_by_key(|network| network.dpu_id.to_string());
+    networks.sort_by_key(|network| network.dpu_id);
     Json(networks)
 }
 
@@ -596,6 +583,17 @@ async fn get_rack_status(
         .map(Json)
         .map(IntoResponse::into_response)
         .unwrap_or_else(|| (StatusCode::NOT_FOUND, "rack not found").into_response())
+}
+
+async fn get_tpm_ca(State(state): State<ControlRouter>) -> Response {
+    match state.control_state.simulators.tpm_ca_certificate() {
+        Some(certificate) => (
+            [(header::CONTENT_TYPE, "application/pkix-cert")],
+            certificate.as_ref().to_vec(),
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 async fn get_expected_inventory_status(
@@ -837,30 +835,33 @@ mod tests {
 
     #[tokio::test]
     async fn tenant_networks_route_reads_current_dpu_state() {
-        let dpu_id = "fm100dsq7h9eabr4qrfh88vipv7il5sbpfgfq6lhb30n36offacbmusfb50"
-            .parse()
-            .unwrap();
-        let active = DpuMachineHandle::for_control_test(Uuid::new_v4(), Some(dpu_id));
+        let lower = "fm100ds7blqjsadm2uuh3qqbf1h7k8pmf47um6v9uckrg7l03po8mhqgvng";
+        let higher = "fm100dsq7h9eabr4qrfh88vipv7il5sbpfgfq6lhb30n36offacbmusfb50";
+        let [high_dpu, low_dpu] = [higher, lower].map(|id| {
+            let id = id.parse().unwrap();
+            let dpu = DpuMachineHandle::for_control_test(Uuid::new_v4(), Some(id));
+            dpu.set_control_test_tenant_network(
+                crate::tenant_network::TenantNetworkConfig::from_response(
+                    id,
+                    &rpc::forge::ManagedHostNetworkConfigResponse {
+                        is_primary_dpu: true,
+                        instance_id: Some("00812118-8c3e-44cb-8dc5-fd9250ddc8f8".parse().unwrap()),
+                        tenant_interfaces: vec![rpc::forge::FlatInterfaceConfig::default()],
+                        ..Default::default()
+                    },
+                ),
+            );
+            dpu
+        });
         let inactive = DpuMachineHandle::for_control_test(Uuid::new_v4(), None);
-        active.set_control_test_tenant_network(
-            crate::tenant_network::TenantNetworkConfig::from_response(
-                dpu_id,
-                &rpc::forge::ManagedHostNetworkConfigResponse {
-                    is_primary_dpu: true,
-                    instance_id: Some("00812118-8c3e-44cb-8dc5-fd9250ddc8f8".parse().unwrap()),
-                    tenant_interfaces: vec![rpc::forge::FlatInterfaceConfig::default()],
-                    ..Default::default()
-                },
-            ),
-        );
         let router = append(
             None,
             control_state(vec![DeviceHandle::for_control_test(
-                vec![inactive, active.clone()],
+                vec![high_dpu.clone(), inactive, low_dpu],
                 None,
             )]),
         );
-        for expected_count in [1, 0] {
+        for expected_ids in [vec![lower, higher], vec![lower]] {
             let response = router
                 .clone()
                 .oneshot(
@@ -873,12 +874,13 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status(), StatusCode::OK);
             let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-            let networks: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(networks.as_array().unwrap().len(), expected_count);
-            if expected_count == 1 {
-                assert_eq!(networks[0]["dpu_id"], dpu_id.to_string());
-                active.set_control_test_tenant_network(None);
-            }
+            let networks: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+            let ids: Vec<_> = networks
+                .iter()
+                .map(|network| network["dpu_id"].as_str().unwrap())
+                .collect();
+            assert_eq!(ids, expected_ids);
+            high_dpu.set_control_test_tenant_network(None);
         }
     }
 
@@ -948,6 +950,56 @@ mod tests {
         assert!(!Arc::ptr_eq(&second, &third));
         assert_eq!(third[0].bmc_ip, Some(IpAddr::from([10, 0, 0, 7])));
         assert!(Arc::ptr_eq(&third, &state.nodes()));
+    }
+
+    #[test]
+    fn gb200_rms_inventory_matches_managed_domain_positions() {
+        use model::nvlink_domain::derive_managed_members;
+        let units = GB200_RACK.rack_elevation().unwrap().units;
+        let members = units
+            .iter()
+            .map(|unit| RackMemberRegistration {
+                placement: GB200_RACK.placement(unit.position),
+                hardware_type: unit.hardware_type,
+                machine_config_section: format!("unit-{}", unit.position),
+            })
+            .collect();
+        let registration = partial_rack_registration("rack-a", members);
+        let group = registration
+            .expected_rack_group()
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let declared = derive_managed_members(&group).unwrap();
+        let mut declared = declared.iter();
+        for unit in units {
+            let pos = unit.position;
+            let info = rack_member_info(unit.hardware_type, pos, pos);
+            let (handle, index) = match pos {
+                11..=18 => (
+                    DeviceHandle::for_control_test_host(info, "compute"),
+                    pos - 11,
+                ),
+                19..=27 => (
+                    DeviceHandle::for_control_test_switch(info, "switch", None),
+                    pos - 19,
+                ),
+                28..=37 => (
+                    DeviceHandle::for_control_test_host(info, "compute"),
+                    pos - 28 + 8,
+                ),
+                _ => continue,
+            };
+            let node = ControlState::sim_node(&handle, None, None).unwrap();
+            let member = declared.next().unwrap();
+            assert_eq!(node.slot_number, Some(member.slot_index), "U{pos}");
+            assert_eq!(
+                (node.slot_number, node.tray_index),
+                (Some(u32::from(pos - 10)), Some(u32::from(index))),
+                "U{pos}"
+            );
+        }
+        assert!(declared.next().is_none());
     }
 
     /// Domains carry the GPUs, compute nodes and switch NVOS addresses that the
@@ -1128,7 +1180,7 @@ mod tests {
                     topology: "gb200_nvl72r1_c2g4".to_string(),
                     protocol: "NVLINK_V5".to_string(),
                     members: vec![MemberIntent {
-                        cartridge_index: 0,
+                        position: 11,
                         r#type: "Compute".to_string(),
                         manufacturer: "WIWYNN".to_string(),
                         id: "rack-unit-11".to_string(),
@@ -1182,6 +1234,7 @@ mod tests {
         assert_eq!(body["devices"][0]["kind"], "machine");
         assert_eq!(body["dpus"][0]["parentBmcMac"], "02:00:00:00:00:01");
         assert_eq!(body["racks"][0]["group"]["members"][0]["type"], "Compute");
+        assert_eq!(body["racks"][0]["group"]["members"][0]["position"], 11);
         assert_eq!(
             serde_json::from_value::<ExpectedRecordsResponse>(body).unwrap(),
             records

@@ -161,7 +161,22 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 		{
 			Path:    apiPathPrefix + "/tenant/current/routing-profile",
 			Method:  http.MethodGet,
-			Handler: apiHandler.NewGetCurrentTenantRoutingProfileHandler(dbSession, scp),
+			Handler: apiHandler.NewGetTenantRoutingProfileHandler(dbSession, scp),
+		},
+		{
+			Path:    apiPathPrefix + "/tenant/current/routing-profile",
+			Method:  http.MethodPatch,
+			Handler: apiHandler.NewUpdateTenantRoutingProfileHandler(dbSession, scp),
+		},
+		{
+			Path:    apiPathPrefix + "/tenant/:id/routing-profile",
+			Method:  http.MethodGet,
+			Handler: apiHandler.NewGetTenantRoutingProfileHandler(dbSession, scp),
+		},
+		{
+			Path:    apiPathPrefix + "/tenant/:id/routing-profile",
+			Method:  http.MethodPatch,
+			Handler: apiHandler.NewUpdateTenantRoutingProfileHandler(dbSession, scp),
 		},
 		// Tenant Instance Type Stats endpoint
 		{
@@ -205,6 +220,16 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 			Path:    apiPathPrefix + "/site",
 			Method:  http.MethodGet,
 			Handler: apiHandler.NewGetAllSiteHandler(dbSession, tc, cfg),
+		},
+		{
+			Path:    apiPathPrefix + "/site/routing-profile",
+			Method:  http.MethodGet,
+			Handler: apiHandler.NewGetAllSiteRoutingProfileDefinitionHandler(dbSession, scp),
+		},
+		{
+			Path:    apiPathPrefix + "/site/routing-profile/:profileName",
+			Method:  http.MethodGet,
+			Handler: apiHandler.NewGetSiteRoutingProfileDefinitionHandler(dbSession, scp),
 		},
 		{
 			Path:    apiPathPrefix + "/site/:id",
@@ -326,7 +351,7 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 		{
 			Path:    apiPathPrefix + "/ipblock",
 			Method:  http.MethodPost,
-			Handler: apiHandler.NewCreateIPBlockHandler(dbSession, tc, cfg),
+			Handler: apiHandler.NewCreateIPBlockHandler(dbSession, tc, scp, cfg),
 		},
 		{
 			Path:    apiPathPrefix + "/ipblock",
@@ -346,12 +371,12 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 		{
 			Path:    apiPathPrefix + "/ipblock/:id",
 			Method:  http.MethodPatch,
-			Handler: apiHandler.NewUpdateIPBlockHandler(dbSession, tc, cfg),
+			Handler: apiHandler.NewUpdateIPBlockHandler(dbSession, tc, scp, cfg),
 		},
 		{
 			Path:    apiPathPrefix + "/ipblock/:id",
 			Method:  http.MethodDelete,
-			Handler: apiHandler.NewDeleteIPBlockHandler(dbSession, tc, cfg),
+			Handler: apiHandler.NewDeleteIPBlockHandler(dbSession, tc, scp, cfg),
 		},
 		// Instance endpoints
 		{
@@ -772,6 +797,16 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 			Path:    apiPathPrefix + "/dpu/:id",
 			Method:  http.MethodGet,
 			Handler: apiHandler.NewGetDpuMachineHandler(dbSession, scp),
+		},
+		{
+			Path:    apiPathPrefix + "/dpu/:id/health-report",
+			Method:  http.MethodGet,
+			Handler: apiHandler.NewGetAllDpuMachineHealthReportHandler(dbSession, scp),
+		},
+		{
+			Path:    apiPathPrefix + "/dpu/:id/power",
+			Method:  http.MethodPatch,
+			Handler: apiHandler.NewUpdateDpuMachinePowerHandler(dbSession, scp),
 		},
 		{
 			Path:    apiPathPrefix + "/machine",
@@ -1228,6 +1263,12 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 			Handler: apiHandler.NewDeleteSkuHandler(dbSession, scp),
 		},
 		{
+			// Rack ID `task` would otherwise match `/rack/task/:id`.
+			Path:    apiPathPrefix + "/rack/task/firmware",
+			Method:  http.MethodGet,
+			Handler: apiHandler.NewGetRackFirmwareStateHandler(dbSession, scp).ForRack("task"),
+		},
+		{
 			// `/rack/task/power` preserves the inventory rack ID `task` before
 			// `/rack/task/:id` and `/rack/:id/power` can capture it. `power`
 			// is not a task UUID, so valid task lookups still use their route.
@@ -1373,6 +1414,11 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 			Method:  http.MethodGet,
 			Handler: apiHandler.NewGetNVLinkDomainHandler(dbSession, tc, scp, cfg),
 		},
+		{
+			Path:    apiPathPrefix + "/domain/nvlink/:id",
+			Method:  http.MethodDelete,
+			Handler: apiHandler.NewDeleteNVLinkDomainHandler(dbSession, scp),
+		},
 		// DNS Domain (DNS zone) endpoints (Provider Admin).
 		{
 			Path:    apiPathPrefix + "/domain/dns",
@@ -1461,6 +1507,11 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 		},
 		{
 			Path:    apiPathPrefix + "/rack/:id/firmware",
+			Method:  http.MethodGet,
+			Handler: apiHandler.NewGetRackFirmwareStateHandler(dbSession, scp),
+		},
+		{
+			Path:    apiPathPrefix + "/rack/:id/firmware",
 			Method:  http.MethodPatch,
 			Handler: apiHandler.NewUpdateRackFirmwareHandler(dbSession, tc, scp, cfg),
 		},
@@ -1529,6 +1580,11 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 			Path:    apiPathPrefix + "/tray/:id/power",
 			Method:  http.MethodPatch,
 			Handler: apiHandler.NewUpdateTrayPowerStateHandler(dbSession, tc, scp, cfg),
+		},
+		{
+			Path:    apiPathPrefix + "/tray/:id/firmware",
+			Method:  http.MethodGet,
+			Handler: apiHandler.NewGetTrayFirmwareStateHandler(dbSession, scp),
 		},
 		{
 			Path:    apiPathPrefix + "/tray/:id/firmware",

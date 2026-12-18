@@ -126,10 +126,18 @@ func TestAllocateMachinesForBatch(t *testing.T) {
 	site := testInstanceBuildSite(t, dbSession, provider, "test-label-filter-site", cdbm.SiteStatusRegistered, true, providerUser)
 	instanceType := testInstanceBuildInstanceType(t, dbSession, provider, "test-label-filter-type", site, cdbm.InstanceStatusReady)
 
-	for i, failureDomain := range []string{"fd-a", "fd-a", "fd-b"} {
-		machine := testBatchBuildMachineWithNVLinkDomain(t, dbSession, provider.ID, site.ID, failureDomain)
+	autoNetworkVpcID := uuid.New()
+	for i, fixture := range []struct {
+		domain string
+		vpcID  uuid.UUID
+	}{
+		{"fd-a", uuid.New()},
+		{"fd-a", autoNetworkVpcID},
+		{"fd-b", uuid.Nil},
+	} {
+		machine := testBatchBuildMachineWithNVLinkDomain(t, dbSession, provider.ID, site.ID, fixture.domain)
 		machine.Labels = map[string]string{
-			"failure-domain": failureDomain,
+			"failure-domain": fixture.domain,
 			"power-domain":   fmt.Sprintf("pd-%d", i),
 		}
 		_, err := cdbm.NewMachineDAO(dbSession).Update(ctx, nil, cdbm.MachineUpdateInput{
@@ -141,6 +149,20 @@ func TestAllocateMachinesForBatch(t *testing.T) {
 		if i != 1 {
 			common.TestBuildMachineCapability(t, dbSession, &machine.ID, nil, cdbm.MachineCapabilityTypeNetwork, "ConnectX-8", nil, nil, nil, cutil.GetPtr(1), cutil.GetPtr(cdbm.MachineCapabilityDeviceTypeSpectrumX), nil)
 		}
+		status := machine.Metadata.Status
+		restrictions := &corev1.InstanceNetworkRestrictions{
+			NetworkSegmentMembershipType: corev1.InstanceNetworkSegmentMembershipType_STATIC,
+			VpcBinding:                   corev1.HostVpcBindingType_VPC_BINDING_ANY,
+		}
+		if fixture.vpcID != uuid.Nil {
+			restrictions.VpcBinding = corev1.HostVpcBindingType_VPC_BINDING_BOUND
+			restrictions.BoundVpcIds = []*corev1.VpcId{{Value: fixture.vpcID.String()}}
+		}
+		status.InstanceNetworkRestrictions = restrictions
+		_, err = cdbm.NewMachineDAO(dbSession).Update(ctx, nil, cdbm.MachineUpdateInput{
+			MachineID: machine.ID, Metadata: machine.Metadata,
+		})
+		require.NoError(t, err)
 	}
 
 	tests := []struct {
@@ -150,6 +172,7 @@ func TestAllocateMachinesForBatch(t *testing.T) {
 		wantFailureDomain    string
 		spectrumXAttachments []model.APISpectrumXAttachmentCreateOrUpdateRequest
 		wantMessage          string
+		autoNetwork          bool
 	}{
 		{
 			name:                 "insufficient matching capacity",
@@ -190,6 +213,12 @@ func TestAllocateMachinesForBatch(t *testing.T) {
 			wantStatus:  http.StatusConflict,
 			wantMessage: "Topology optimization requires all 2 machines with the requested SpectrumX capabilities on same NVLink domain, but best domain only has 1 compatible",
 		},
+		{
+			name:        "autoNetwork excludes incompatible hosts before choosing a topology domain",
+			autoNetwork: true,
+			wantStatus:  http.StatusConflict,
+			wantMessage: "Topology optimization requires all 2 machines on same NVLink domain, but best domain only has 1 available",
+		},
 	}
 
 	for _, test := range tests {
@@ -198,9 +227,14 @@ func TestAllocateMachinesForBatch(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = tx.Rollback() })
 
+			var placement *cdbm.Vpc
+			if test.autoNetwork {
+				placement = &cdbm.Vpc{SiteID: site.ID, ControllerVpcID: &autoNetworkVpcID}
+			}
+
 			machines, apiErr := allocateMachinesForBatch(
 				ctx, tx, dbSession, instanceType, 2, true,
-				test.machineLabelSelector, test.spectrumXAttachments, zerolog.Nop(),
+				test.machineLabelSelector, test.spectrumXAttachments, placement, zerolog.Nop(),
 			)
 			if test.wantStatus != 0 {
 				require.NotNil(t, apiErr)
@@ -252,7 +286,7 @@ func TestAllocateMachinesForBatch(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = tx.Rollback() })
 
-		machines, apiErr := allocateMachinesForBatch(ctx, tx, dbSession, lockedInstanceType, 1, false, nil, nil, zerolog.Nop())
+		machines, apiErr := allocateMachinesForBatch(ctx, tx, dbSession, lockedInstanceType, 1, false, nil, nil, nil, zerolog.Nop())
 		require.Nil(t, apiErr)
 		require.NoError(t, hook.err)
 		require.NotEmpty(t, hook.assigned, "batch never locked a candidate Machine")
@@ -353,6 +387,13 @@ func TestBatchCreateInstanceHandler_Handle(t *testing.T) {
 		testInstanceBuildMachineInstanceType(t, dbSession, mc, istVpcSelection)
 	}
 
+	istDhcpOptionSet := testInstanceBuildInstanceType(t, dbSession, ip, "test-instance-type-dhcp-option-set", st1, cdbm.InstanceStatusReady)
+	testInstanceSiteBuildAllocationContraints(t, dbSession, al1, cdbm.AllocationResourceTypeInstanceType, istDhcpOptionSet.ID, cdbm.AllocationConstraintTypeReserved, 2, ipu)
+	for range 2 {
+		mc := testBatchBuildMachineWithNVLinkDomain(t, dbSession, ip.ID, st1.ID, "nvlink-domain-dhcp-option-set")
+		testInstanceBuildMachineInstanceType(t, dbSession, mc, istDhcpOptionSet)
+	}
+
 	istCrossTenantVpc := testInstanceBuildInstanceType(t, dbSession, ip, "test-instance-type-cross-tenant-vpc", st1, cdbm.InstanceStatusReady)
 	assert.NotNil(t, istCrossTenantVpc)
 	alcCrossTenantVpc := testInstanceSiteBuildAllocationContraints(t, dbSession, al1, cdbm.AllocationResourceTypeInstanceType, istCrossTenantVpc.ID, cdbm.AllocationConstraintTypeReserved, 2, ipu)
@@ -396,7 +437,7 @@ func TestBatchCreateInstanceHandler_Handle(t *testing.T) {
 	assert.NotNil(t, ibp1)
 
 	// NVLink Logical Partition for testing NVLink Interfaces
-	nvllp1 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-1", cutil.GetPtr("Test NVLink Logical Partition"), tnOrg, st1, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
+	nvllp1 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-1", cutil.GetPtr("Test NVLink Logical Partition"), nil, tnOrg, st1, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
 	assert.NotNil(t, nvllp1)
 
 	// Add NVLink GPU capability to Instance Type 1 for NVLink interface tests
@@ -406,7 +447,8 @@ func TestBatchCreateInstanceHandler_Handle(t *testing.T) {
 	// DPU Extension Service for testing DPU Extension Service Deployments
 	desVersion1 := "V1-T1761856992374052"
 	desVersion2 := "V2-T1761856992374052"
-	des1 := common.TestBuildDpuExtensionService(t, dbSession, "test-dpu-extension-service-1", model.DpuExtensionServiceTypeKubernetesPod, tn1, st1, desVersion1, cdbm.DpuExtensionServiceStatusReady, tnu1)
+	// A separate FNN VPC keeps service networking independent of the batch's OS interfaces.
+	des1 := common.TestBuildDpuExtensionService(t, dbSession, "test-dpu-extension-service-1", model.DpuExtensionServiceTypeDpfHelmChart, tn1, st1, desVersion1, cdbm.DpuExtensionServiceStatusReady, tnu1)
 	assert.NotNil(t, des1)
 	// Allow multiple active versions for regression/positive tests.
 	des1.ActiveVersions = []string{desVersion1, desVersion2}
@@ -551,7 +593,48 @@ func TestBatchCreateInstanceHandler_Handle(t *testing.T) {
 	})
 	require.NoError(t, baselineErr)
 
+	dhcpOptionSet := testBuildDhcpOptionSet(t, &dhcpOptionSetFixture{dbSession: dbSession, site: st1, user: tnu1}, "instance-boot", tn1)
+
 	tests := []batchCase{
+		{
+			name: "test batch instance create API endpoint succeeds booting from a DHCP Option Set",
+			fields: fields{
+				dbSession: dbSession,
+				tc:        tc,
+				scp:       scp,
+				cfg:       cfg,
+			},
+			args: args{
+				reqData: &model.APIBatchInstanceCreateRequest{
+					NamePrefix:      "test-batch-dhcp-option-set",
+					Count:           2,
+					TenantID:        tn1.ID.String(),
+					InstanceTypeID:  istDhcpOptionSet.ID.String(),
+					VpcID:           vpc1.ID.String(),
+					Interfaces:      createInterfacesForCount(2, subnet1.ID.String()),
+					DhcpOptionSetID: cutil.GetPtr(dhcpOptionSet.ID.String()),
+				},
+				reqOrg:   tnOrg,
+				reqUser:  tnu1,
+				respCode: http.StatusCreated,
+			},
+			checkResponse: func(t *testing.T, response []model.APIInstance) {
+				for _, inst := range response {
+					assert.Equal(t, cutil.GetPtr(dhcpOptionSet.ID.String()), inst.DhcpOptionSetID)
+				}
+				var batchReq *corev1.BatchInstanceAllocationRequest
+				for i := len(tsc.Calls) - 1; i >= 0 && batchReq == nil; i-- {
+					if tsc.Calls[i].Method == "ExecuteWorkflow" && tsc.Calls[i].Arguments[2] == "CreateInstances" {
+						batchReq = tsc.Calls[i].Arguments[3].(*corev1.BatchInstanceAllocationRequest)
+					}
+				}
+				require.NotNil(t, batchReq)
+				for _, instReq := range batchReq.InstanceRequests {
+					assert.Equal(t, dhcpOptionSet.ID.String(), instReq.Config.Os.GetExternal().GetDhcpOptionSetId().GetValue())
+					assert.True(t, instReq.Config.Os.RunProvisioningInstructionsOnEveryBoot)
+				}
+			},
+		},
 		{
 			name: "test batch instance create API endpoint succeeds with valid request",
 			fields: fields{
@@ -1387,6 +1470,41 @@ func TestBatchCreateInstanceHandler_Handle(t *testing.T) {
 			},
 			wantErr: false,
 		},
+		// Batch creation has its own validation call and must reject inaccessible service VPCs before writing members.
+		{
+			name:   "rejects another Tenant's service VPC on batch create without crossTenantInterfaceCreation",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData: &model.APIBatchInstanceCreateRequest{
+					NamePrefix: "foreign-service-vpc", Count: 2, TenantID: tn1.ID.String(), InstanceTypeID: ist1.ID.String(),
+					VpcID: vpc1.ID.String(), Interfaces: createInterfacesForCount(2, subnet1.ID.String()), IpxeScript: cutil.GetPtr("test script"),
+					DpuExtensionServiceDeployments: []model.APIDpuExtensionServiceDeploymentRequest{{
+						DpuExtensionServiceID: des1.ID.String(), Version: desVersion1, ServiceVpcIDs: []string{crossTenantVpcFNN.ID.String()},
+					}},
+				},
+				reqOrg: tnOrg, reqUser: tnu1, respCode: http.StatusForbidden,
+				respMsg: "Tenant does not have crossTenantInterfaceCreation capability enabled",
+				prepareReq: func(t *testing.T, _ *model.APIBatchInstanceCreateRequest) {
+					disableCrossTenantInterfaceCreation(t)
+					// Snapshot resources and calls before the batch handler checks VPC access.
+					beforeCalls := len(tsc.Calls)
+					beforeInstances, err := cdbm.NewInstanceDAO(dbSession).GetCount(ctx, nil, cdbm.InstanceFilterInput{})
+					require.NoError(t, err)
+					_, beforeDeployments, err := cdbm.NewDpuExtensionServiceDeploymentDAO(dbSession).GetAll(ctx, nil, cdbm.DpuExtensionServiceDeploymentFilterInput{}, cdbp.PageInput{Limit: cutil.GetPtr(1)}, nil)
+					require.NoError(t, err)
+					t.Cleanup(func() {
+						// Neither a batch member nor its deployment may persist after rejection.
+						afterInstances, err := cdbm.NewInstanceDAO(dbSession).GetCount(ctx, nil, cdbm.InstanceFilterInput{})
+						require.NoError(t, err)
+						_, afterDeployments, err := cdbm.NewDpuExtensionServiceDeploymentDAO(dbSession).GetAll(ctx, nil, cdbm.DpuExtensionServiceDeploymentFilterInput{}, cdbp.PageInput{Limit: cutil.GetPtr(1)}, nil)
+						require.NoError(t, err)
+						assert.Equal(t, beforeInstances, afterInstances)
+						assert.Equal(t, beforeDeployments, afterDeployments)
+						assert.Len(t, tsc.Calls, beforeCalls)
+					})
+				},
+			},
+		},
 		// DPU Extension Service Deployments test - covering DPU deployment creation branch
 		{
 			name: "test batch instance create API endpoint succeeds with DPU Extension Service Deployments",
@@ -1409,6 +1527,7 @@ func TestBatchCreateInstanceHandler_Handle(t *testing.T) {
 						{
 							DpuExtensionServiceID: des1.ID.String(),
 							Version:               desVersion1,
+							ServiceVpcIDs:         []string{crossTenantVpcFNN.ID.String()}, // The Site grant permits this service-only foreign selection.
 						},
 					},
 				},
@@ -1971,6 +2090,23 @@ func TestBatchCreateInstanceHandler_Handle(t *testing.T) {
 						if reqIfc.InlineRoutingProfile != nil {
 							hasInlineRoutingProfile = true
 							break
+						}
+					}
+
+					if len(tt.args.reqData.DpuExtensionServiceDeployments) > 0 {
+						// Compare each batch member's response and persisted rows with its Core request.
+						var sentBatch *corev1.BatchInstanceAllocationRequest
+						for _, call := range tsc.Calls {
+							if call.Method == "ExecuteWorkflow" && call.Arguments[2] == "CreateInstances" {
+								sentBatch = call.Arguments[3].(*corev1.BatchInstanceAllocationRequest)
+							}
+						}
+						require.NotNil(t, sentBatch)
+						require.Len(t, sentBatch.InstanceRequests, len(response))
+						for i := range response {
+							assert.Equal(t, response[i].ID, sentBatch.InstanceRequests[i].InstanceId.GetValue())
+							require.Len(t, sentBatch.InstanceRequests[i].Config.GetNetwork().GetInterfaces(), len(tt.args.reqData.Interfaces))
+							assertInstanceServiceVpcs(t, dbSession, tt.args.reqData.DpuExtensionServiceDeployments, &response[i], sentBatch.InstanceRequests[i].Config)
 						}
 					}
 

@@ -18,6 +18,7 @@
 //! Operator-requested managed host reset, as reached through
 //! `managed-host reset set|clear|list`.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,8 +29,8 @@ use carbide_resource_pool::PoolDefinitionSource;
 use carbide_uuid::machine::{MachineId, MachineIdSource, MachineType, PredictedHostMachineId};
 use model::controller_outcome::PersistentStateHandlerOutcome;
 use model::machine::{
-    CleanupContext, CleanupState, DpuDiscoveringState, FailureCause, FailureDetails, FailureSource,
-    ManagedHostState, ResetState, StateMachineArea,
+    CleanupContext, CleanupState, DecommissioningState, DpuDiscoveringState, FailureCause,
+    FailureDetails, FailureSource, ManagedHostState, ResetState, StateMachineArea,
 };
 use model::resource_pool::allocation::AllocationState;
 use model::resource_pool::common::VPC_DPU_LOOPBACK;
@@ -146,8 +147,9 @@ fn provisioning_mock() -> MockDpfOperations {
     let mut mock = MockDpfOperations::new();
     mock.expect_register_dpu_device()
         .returning(|_, _, _| Ok(()));
+    mock.expect_set_dpu_node_host_machine_id()
+        .returning(|_, _| Ok(()));
     mock.expect_register_dpu_node().returning(|_| Ok(()));
-    mock.expect_release_maintenance_hold().returning(|_| Ok(()));
     mock.expect_is_reboot_required().returning(|_| Ok(false));
     mock.expect_get_dpu_phase_observation()
         .returning(|_, _| Ok(phase_observation(DpuPhase::Ready)));
@@ -175,6 +177,11 @@ enum DpfCrs {
 }
 
 async fn reset_controller_env(pool: sqlx::PgPool, crs: DpfCrs) -> TestEnv {
+    env_with_dpf_mock(pool, reset_controller_mock(crs)).await
+}
+
+/// DPF teardown and credential cleanup needed to re-enter provisioning.
+fn reset_controller_mock(crs: DpfCrs) -> MockDpfOperations {
     let mut mock = provisioning_mock();
     mock.expect_force_delete_host().returning(|_, _| Ok(()));
     mock.expect_delete_host_bmc_credential_secrets()
@@ -182,7 +189,7 @@ async fn reset_controller_env(pool: sqlx::PgPool, crs: DpfCrs) -> TestEnv {
     mock.expect_snapshot_host()
         .returning(move |_| Ok(host_dpf_snapshot(crs)));
 
-    env_with_dpf_mock(pool, mock).await
+    mock
 }
 
 /// A present CR set must match the fixture's DPU count. An incomplete set
@@ -221,7 +228,10 @@ fn host_dpf_snapshot(crs: DpfCrs) -> HostDpfSnapshot {
     }
 }
 
-async fn env_with_dpf_mock(pool: sqlx::PgPool, mock: MockDpfOperations) -> TestEnv {
+async fn env_with_dpf_mock(pool: sqlx::PgPool, mut mock: MockDpfOperations) -> TestEnv {
+    // Provisioning can release several times on its way to Ready. Tests that
+    // need to count those calls install their expectation before this default.
+    mock.expect_release_maintenance_hold().returning(|_| Ok(()));
     let dpf_sdk: Arc<dyn DpfOperations> = Arc::new(mock);
 
     let mut config = get_config();
@@ -1069,6 +1079,53 @@ async fn host_state(env: &TestEnv, managed_host: &TestManagedHost) -> ManagedHos
         .clone()
 }
 
+#[crate::sqlx_test]
+async fn decommission_clears_only_a_started_reset(pool: sqlx::PgPool) {
+    let env = reset_controller_env(pool, DpfCrs::Present { dpu_count: 1 }).await;
+    for reset_started in [false, true] {
+        let host = dpf_ingested_host(&env).await;
+        if reset_started {
+            enter_deleting_crs(&env, &host).await;
+        } else {
+            host.mark_machine_for_updates().await;
+            env.api
+                .trigger_managed_host_reset(reset_request(host.id.into(), Mode::Set))
+                .await
+                .unwrap();
+        }
+        let reset = host
+            .host()
+            .db_machine(&env.pool)
+            .await
+            .reset_requested
+            .unwrap();
+        assert_eq!(reset.started_at.is_some(), reset_started);
+
+        env.api
+            .decommission_managed_host(Request::new(rpc::forge::DecommissionManagedHostRequest {
+                machine_id: Some(host.id),
+            }))
+            .await
+            .unwrap();
+        env.run_machine_state_controller_iteration_without_requeue()
+            .await;
+
+        let after = host.host().db_machine(&env.pool).await;
+        assert_eq!(
+            after.state.value,
+            ManagedHostState::Decommissioning {
+                decommissioning_state: DecommissioningState::SuppressingSiteExplorer,
+            }
+        );
+        assert_eq!(
+            after
+                .reset_requested
+                .map(|request| (request.requested_at, request.started_at)),
+            (!reset_started).then_some((reset.requested_at, None))
+        );
+    }
+}
+
 /// Registration refuses a CR that still carries a `deletionTimestamp`, so `DeletingCrs`
 /// waits for the delete to drain rather than for it to be accepted. Re-ingesting early
 /// would recreate nothing and strand the host.
@@ -1162,6 +1219,121 @@ async fn reset_waits_for_bmc_credential_secrets_before_reingestion(pool: sqlx::P
     );
 }
 
+/// A reset accepted after a NIC flash must re-provision the DPU even when
+/// NodeEffect records a service notification and the host still owns its NIC slot.
+#[crate::sqlx_test]
+async fn reset_reingestion_releases_the_provisioning_hold_during_idle_nic_recovery(
+    pool: sqlx::PgPool,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use model::machine::nic_firmware::idle::NicFirmwareIdleUpdate;
+    use model::machine::nic_firmware::initial::InitialNicFirmwareStage;
+    use model::machine::{DpfState, DpuInitState, MachineState};
+    use model::machine_pending_action::{MachinePendingActionActor, MachinePendingActionKind};
+
+    let releases = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&releases);
+    let mut mock = reset_controller_mock(DpfCrs::Gone);
+    mock.expect_release_maintenance_hold().returning(move |_| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    });
+    let env = env_with_dpf_mock(pool, mock).await;
+    let host = dpf_ingested_host(&env).await;
+    let id = *host.id;
+    let dpu = host.dpu_ids[0];
+    host.mark_machine_for_updates().await;
+
+    // A completed flash has a verified card but still owes a fresh check after
+    // rediscovery. Reset may take over here without discarding that obligation.
+    let card = model::test_support::nic_firmware::verified_card("reset-card-guid", "ConnectX-7");
+    let mut txn = env.db_txn().await;
+    db::machine::update_state(
+        &mut txn,
+        &id,
+        &ManagedHostState::HostInit {
+            machine_state: MachineState::WaitingForDiscovery,
+        },
+    )
+    .await
+    .unwrap();
+    let retained = db::nic_firmware::baseline::update(&mut txn, id, |baseline| {
+        baseline.idle_update = Some(NicFirmwareIdleUpdate::Started);
+        baseline.initial_preparation = Some(InitialNicFirmwareStage::Requalifying {
+            cards: vec![card.identity.clone()],
+            submitted: vec![card.selector.clone()],
+        });
+        baseline.remember_current([card]);
+        baseline.clone()
+    })
+    .await
+    .unwrap();
+    txn.commit().await.unwrap();
+
+    env.api
+        .trigger_managed_host_reset(reset_request(id.into(), Mode::Set))
+        .await
+        .unwrap();
+    env.run_machine_state_controller_iteration_until_state_condition_with_requeue(
+        &id,
+        16,
+        false,
+        |machine| {
+            matches!(machine.current_state(), ManagedHostState::DPUInit { dpu_states }
+            if matches!(dpu_states.states.get(&dpu), Some(DpuInitState::DpfStates {
+                state: DpfState::WaitingForReady { .. }
+            })))
+        },
+    )
+    .await;
+    assert!(
+        host.host()
+            .db_machine(&env.pool)
+            .await
+            .reset_requested
+            .is_none()
+    );
+
+    // The watcher records this action for any NodeEffect, including the hold
+    // owned by provisioning. Its ordinary release must still run exactly once.
+    let before = releases.load(Ordering::SeqCst);
+    let action = db::machine_pending_action::request(
+        &mut env.pool.acquire().await.unwrap(),
+        &id,
+        MachinePendingActionKind::DpuServiceSync,
+    )
+    .await
+    .unwrap();
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    assert!(
+        matches!(host_state(&env, &host).await, ManagedHostState::DPUInit { dpu_states }
+        if matches!(dpu_states.states.get(&dpu), Some(DpuInitState::DpfStates {
+            state: DpfState::DeviceReady
+        })))
+    );
+    assert_eq!(releases.load(Ordering::SeqCst), before + 1);
+    let history = db::machine_pending_action::find_all_for_machine(&env.pool, &id)
+        .await
+        .unwrap();
+    let completed = history
+        .iter()
+        .find(|record| record.requested_at == action.requested_at)
+        .unwrap();
+    assert_eq!(
+        completed.completed_by,
+        Some(MachinePendingActionActor::Automatic)
+    );
+    assert!(completed.completed_at.is_some());
+    assert_eq!(
+        db::nic_firmware::baseline::find(&env.pool, id)
+            .await
+            .unwrap(),
+        Some(retained)
+    );
+}
+
 /// The controller parks any host carrying a failure record in `Failed` before it dispatches on
 /// state, and `Failed` refuses `Clear`, so a parked reset can neither finish nor be withdrawn.
 #[crate::sqlx_test]
@@ -1209,8 +1381,8 @@ async fn reset_completes_while_the_host_carries_a_failure_record(pool: sqlx::PgP
     );
 }
 
-/// Reset must use the controller's configured registry when a tenant and Admin
-/// share a DPU. Only the tenant grant can be returned after Admin acknowledgment.
+/// Targeted Instance cleanup preserves the DPU's Admin grant. A subsequent
+/// reset returns only the tenant grant through the configured provider.
 #[crate::sqlx_test]
 async fn reset_releases_only_the_tenant_vpc_loopback_through_its_provider(
     database: sqlx::PgPool,
@@ -1239,6 +1411,29 @@ async fn reset_releases_only_the_tenant_vpc_loopback_through_its_provider(
         .expect("Admin VPC");
     let (_, tenant_grant) = fixture.attach_vpc_loopback(dpu, tenant).await?;
     let (admin_ip, admin_grant) = fixture.attach_vpc_loopback(dpu, admin).await?;
+
+    // Present the Admin pair as a removed Instance membership to the shared
+    // cleanup path. Only the Admin segment still needs this grant.
+    let mut txn = env.db_txn().await;
+    db::instance::find_by_id_for_update(&mut txn, instance.id)
+        .await?
+        .expect("live loopback owner");
+    let removed = db::vpc_dpu_loopback::delete_unretained_instance_loopbacks(
+        &mut txn,
+        instance.id,
+        &HashSet::from([(dpu, admin)]),
+        &HashSet::new(),
+    )
+    .await?;
+    carbide_machine_controller::handler::release_removed_vpc_dpu_loopbacks(
+        &env.api.instrumentation,
+        &env.api.resource_pool_registry,
+        &env.common_pools,
+        &mut txn,
+        removed,
+    )
+    .await?;
+    txn.commit().await?;
 
     // Resume a saved reset. The first iteration switches to Admin networking.
     let reset = ManagedHostState::Reset {

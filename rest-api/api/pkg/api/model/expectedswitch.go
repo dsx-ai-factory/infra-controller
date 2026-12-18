@@ -364,7 +364,7 @@ type APIExpectedSwitch struct {
 	// SiteID is the ID of the site this switch belongs to
 	SiteID uuid.UUID `json:"siteId"`
 	// Site is the site information
-	Site *APISite `json:"site,omitempty"`
+	Site *APISiteSummary `json:"site,omitempty"`
 	// SwitchSerialNumber is the serial number of the expected switch
 	SwitchSerialNumber string `json:"switchSerialNumber"`
 	// NvosInterfaces lists the switch's NVOS ethernet ports with the primary
@@ -445,8 +445,7 @@ func NewAPIExpectedSwitch(dbModel *cdbm.ExpectedSwitch) *APIExpectedSwitch {
 
 	// Expand Site details if available
 	if dbModel.Site != nil {
-		site := NewAPISite(*dbModel.Site, []cdbm.StatusDetail{}, nil)
-		apies.Site = &site
+		apies.Site = NewAPISiteSummary(dbModel.Site)
 	}
 
 	return apies

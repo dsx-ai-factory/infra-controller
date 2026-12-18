@@ -66,6 +66,60 @@ func TestSession_fetchDPUMachines(t *testing.T) {
 	}
 }
 
+func TestSession_GeneratedResourceItems(t *testing.T) {
+	const siteID = "550e8400-e29b-41d4-a716-446655440000"
+	for _, test := range []struct {
+		name           string
+		command        string
+		parameter      string
+		resolvedValues map[string]string
+		wantPath       string
+		wantSiteID     string
+		wantError      string
+	}{
+		{
+			// The body's siteId is resolved before the DPU, without a selected scope.
+			name:           "DPU Machine lookup uses the resolved Site",
+			command:        "dpu-machine power",
+			parameter:      "dpuMachineId",
+			resolvedValues: map[string]string{"siteId": siteID},
+			wantPath:       "/v2/org/acme/nico/dpu",
+			wantSiteID:     siteID,
+		},
+		{
+			name:      "DPU Machine lookup without a resolved Site or scope",
+			command:   "dpu-machine power",
+			parameter: "dpuMachineId",
+			wantError: "siteId must be resolved before DPU machines",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var requests []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests = append(requests, r.URL.Path)
+				assert.Equal(t, test.wantSiteID, r.URL.Query().Get("siteId"))
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `[{"id":"dpu-1"}]`)
+			}))
+			defer server.Close()
+			session := NewSession(appcli.NewClient(server.URL, "acme", "token", nil, false), "acme", "")
+
+			descriptor := GeneratedPathResourceDescriptor(test.command, test.parameter)
+			items, handled, err := session.GeneratedResourceItems(context.Background(), descriptor, test.resolvedValues)
+			assert.True(t, handled)
+			if test.wantError != "" {
+				require.EqualError(t, err, test.wantError)
+				assert.Empty(t, requests)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, items, 1)
+			assert.Equal(t, "dpu-1", items[0].ID)
+			assert.Equal(t, []string{test.wantPath}, requests)
+		})
+	}
+}
+
 func TestSession_fetchNVLinkDomains(t *testing.T) {
 	for _, test := range []struct {
 		name      string
@@ -473,6 +527,68 @@ func testRunGeneratedTUICommand_DomainBodyScope(t *testing.T) {
 	}
 }
 
+func testRunGeneratedTUICommand_DPUMachineBodyScope(t *testing.T) {
+	t.Helper()
+	const siteID = "550e8400-e29b-41d4-a716-446655440000"
+	const body = `{"siteId":"550e8400-e29b-41d4-a716-446655440000","action":"ForceRestart"}`
+	for _, test := range []struct {
+		name  string
+		args  []string
+		scope string
+		sites []NamedItem
+	}{
+		{
+			name:  "missing scope prompts for site before DPU lookup",
+			args:  []string{"--action", "ForceRestart", "dpu-1"},
+			sites: []NamedItem{{ID: siteID}},
+		},
+		{
+			name:  "JSON site overrides selected scope for DPU lookup",
+			args:  []string{"--data", body, "dpu-1"},
+			scope: "old-site",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var requests []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests = append(requests, r.Method+" "+r.URL.Path)
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/v2/org/acme/nico/dpu":
+					assert.Equal(t, http.MethodGet, r.Method)
+					assert.Equal(t, siteID, r.URL.Query().Get("siteId"))
+					_, _ = io.WriteString(w, `[{"id":"dpu-1"}]`)
+				case "/v2/org/acme/nico/dpu/dpu-1/power":
+					assert.Equal(t, http.MethodPatch, r.Method)
+					gotBody, err := io.ReadAll(r.Body)
+					assert.NoError(t, err)
+					assert.JSONEq(t, body, string(gotBody))
+					_, _ = io.WriteString(w, `{}`)
+				default:
+					t.Errorf("unexpected request: %s", r.URL)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer server.Close()
+			session := NewSession(appcli.NewClient(server.URL, "acme", "token", nil, false), "acme", "")
+			session.Scope.SiteID = test.scope
+			sites := test.sites
+			if sites == nil {
+				sites = []NamedItem{{ID: siteID}, {ID: "old-site"}}
+			}
+			session.Cache.Set("site", sites)
+			_, err := runSpecializedCommandWithInput(t, "y\n", func() error {
+				return requireTUICommand(t, "dpu-machine power").Run(session, test.args)
+			})
+			require.NoError(t, err)
+			assert.Equal(t, []string{
+				"GET /v2/org/acme/nico/dpu",
+				"PATCH /v2/org/acme/nico/dpu/dpu-1/power",
+			}, requests)
+		})
+	}
+}
+
 func testResolveGeneratedPathParameters_ExplicitDiscoveryValues(t *testing.T) {
 	t.Helper()
 	for _, test := range []struct {
@@ -494,6 +610,103 @@ func testResolveGeneratedPathParameters_ExplicitDiscoveryValues(t *testing.T) {
 			got, _, err := resolveGeneratedPathParameters(session, requireGeneratedInfo(t, test.command), test.args)
 			require.NoError(t, err)
 			assert.Equal(t, test.args, got)
+		})
+	}
+}
+
+func TestSession_ResolveGeneratedResource(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		scope     string
+		args      []string
+		wantSite  string
+		profile   string
+		wantError string
+	}{
+		{
+			name:     "choose Site before discovering all profile pages",
+			args:     []string{"Edge+%/tenant"},
+			wantSite: "site-one",
+		},
+		{
+			name:     "inherit Site scope",
+			scope:    "site-two",
+			args:     []string{"Edge+%/tenant"},
+			wantSite: "site-two",
+		},
+		{
+			name:     "explicit Site overrides scope",
+			scope:    "site-one",
+			args:     []string{"--site-id", "site-two", "Edge+%/tenant"},
+			wantSite: "site-two",
+		},
+		{
+			name:      "profile names remain case sensitive",
+			scope:     "site-one",
+			args:      []string{"edge+%/tenant"},
+			wantSite:  "site-one",
+			wantError: "no site-routing-profile-definition matching",
+		},
+		{
+			name:     "profile whitespace distinguishes configured names",
+			scope:    "site-one",
+			args:     []string{" edge "},
+			wantSite: "site-one",
+			profile:  " edge ",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			profileName := test.profile
+			if profileName == "" {
+				profileName = "Edge+%/tenant"
+			}
+			var paths []string
+			var pages []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				paths = append(paths, r.URL.Path)
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/v2/org/acme/nico/site":
+					_, _ = io.WriteString(w, `[{"id":"site-one","name":"Site One","status":"Registered"}]`)
+				case "/v2/org/acme/nico/site/routing-profile":
+					assert.Equal(t, test.wantSite, r.URL.Query().Get("siteId"))
+					assert.Equal(t, "100", r.URL.Query().Get("pageSize"))
+					page := r.URL.Query().Get("pageNumber")
+					pages = append(pages, page)
+					w.Header().Set("X-Pagination", `{"total":101}`)
+					if page == "1" {
+						profiles := make([]map[string]string, 100)
+						for i := range profiles {
+							profiles[i] = map[string]string{"name": fmt.Sprintf("profile-%d", i)}
+						}
+						profiles[0] = map[string]string{"name": "edge"}
+						require.NoError(t, json.NewEncoder(w).Encode(profiles))
+					} else {
+						require.NoError(t, json.NewEncoder(w).Encode([]map[string]string{{"name": profileName}}))
+					}
+				case "/v2/org/acme/nico/site/routing-profile/" + profileName:
+					assert.Equal(t, test.wantSite, r.URL.Query().Get("siteId"))
+					_, _ = fmt.Fprintf(w, `{"name":%q,"config":{}}`, profileName)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			session := NewSession(appcli.NewClient(server.URL, "acme", "token", nil, false), "acme", "")
+			session.Scope.SiteID = test.scope
+			var runErr error
+			_ = captureStdout(func() {
+				runErr = requireTUICommand(t, "site routing-profile-definition get").Run(session, test.args)
+			})
+			assert.Equal(t, []string{"1", "2"}, pages)
+			if test.wantError != "" {
+				require.ErrorContains(t, runErr, test.wantError)
+				assert.NotContains(t, paths, "/v2/org/acme/nico/site/routing-profile/"+profileName)
+				return
+			}
+			require.NoError(t, runErr)
+			assert.Equal(t, "/v2/org/acme/nico/site/routing-profile/"+profileName, paths[len(paths)-1])
+			assert.Equal(t, test.wantSite, session.Scope.SiteID)
 		})
 	}
 }

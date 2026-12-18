@@ -192,3 +192,61 @@ async fn test_dpu_event_node_effect() {
     c.wait_for(1).await;
     assert_eq!(c.get(0).unwrap().phase, DpuPhase::NodeEffect);
 }
+
+/// Verifies that the event carries the resource's UID, DPF's own phase, which `phase` folds away,
+/// and the condition whose status changed last, since the callback has no other access to the
+/// resource.
+#[tokio::test]
+async fn test_dpu_event_carries_dpf_phase_and_latest_condition() {
+    let m = Arc::new(WatcherMock::new());
+    let c = Arc::new(Collector::<DpuEvent>::default());
+    let cc = c.clone();
+    let _h = DpuWatcherBuilder::new(m.clone(), TEST_NS)
+        .on_dpu_event(move |e| {
+            let cc = cc.clone();
+            async move {
+                cc.push(e);
+                Ok(())
+            }
+        })
+        .start()
+        .unwrap();
+    m.wait_for_watchers(1).await;
+    let mut dpu = make_dpu(
+        TEST_NS,
+        "d1",
+        "dev",
+        "n1",
+        DpuStatusPhase::NodeEffectRemoval,
+    );
+    // DPF lists conditions in the order it first set them, not by their last change.
+    dpu.status.as_mut().unwrap().conditions = Some(
+        serde_json::from_value(serde_json::json!([
+            {
+                "type": "DPUClusterReady",
+                "status": "False",
+                "lastTransitionTime": "2026-01-01T00:40:00Z",
+            },
+            {
+                "type": "Ready",
+                "status": "False",
+                "lastTransitionTime": "2026-01-01T00:05:00Z",
+            },
+        ]))
+        .unwrap(),
+    );
+    dpu.metadata.uid = Some("uid-1".to_string());
+    m.emit_dpu(dpu);
+    c.wait_for(1).await;
+    let event = c.get(0).unwrap();
+    assert_eq!(event.uid.as_deref(), Some("uid-1"));
+    assert_eq!(event.phase, DpuPhase::NodeEffect);
+    assert!(matches!(
+        event.status_phase,
+        DpuStatusPhase::NodeEffectRemoval
+    ));
+    assert_eq!(
+        event.latest_condition.as_ref().unwrap().type_,
+        "DPUClusterReady"
+    );
+}

@@ -46,7 +46,8 @@ fn for_dpu(dpu: &DpuMachineInfo) -> DiscoveryInfo {
         | HardwareType::NvidiaDgxH100
         | HardwareType::GenericAmi
         | HardwareType::HpeProliantDl380aGen11
-        | HardwareType::GenericSupermicro => bluefield3(dpu),
+        | HardwareType::GenericSupermicro
+        | HardwareType::SupermicroX13 => bluefield3(dpu),
         HardwareType::LiteOnPowerShelf
         | HardwareType::DeltaPowerShelf
         | HardwareType::NvidiaSwitchNd5200Ld
@@ -94,9 +95,10 @@ fn for_host(host: &HostMachineInfo) -> DiscoveryInfo {
         },
         HardwareType::NvidiaDgxH100 => nvidia_dgx_h100(host),
         HardwareType::HpeProliantDl380aGen11 => hpe_proliant(host),
-        HardwareType::GenericAmi | HardwareType::GenericSupermicro | HardwareType::NvidiaDgxVr => {
-            DiscoveryInfo::default()
-        }
+        HardwareType::GenericAmi
+        | HardwareType::GenericSupermicro
+        | HardwareType::SupermicroX13
+        | HardwareType::NvidiaDgxVr => DiscoveryInfo::default(),
         HardwareType::LiteOnPowerShelf
         | HardwareType::DeltaPowerShelf
         | HardwareType::NvidiaSwitchNd5200Ld
@@ -571,6 +573,7 @@ fn nvidia_dgx_h100(host: &HostMachineInfo) -> DiscoveryInfo {
                     .into(),
                 platform_info: None,
                 pci_device_id: String::new(),
+                sku: None,
             })
             .collect(),
         memory_device_groups: memory_device_groups(32, 65536, "DDR5"),
@@ -776,6 +779,7 @@ fn gb200_gpus(host: &HostMachineInfo) -> Vec<Gpu> {
                     (24, 14),
                 )),
                 pci_device_id: String::new(),
+                sku: None,
             })
         })
         .collect()
@@ -807,6 +811,7 @@ fn gb300_gpus(host: &HostMachineInfo) -> Vec<Gpu> {
                 .into(),
             platform_info: Some(gpu_platform_info(host, [2, 1, 4, 3][index], (4, 3))),
             pci_device_id: String::new(),
+            sku: None,
         })
         .collect()
 }
@@ -1202,6 +1207,7 @@ mod tests {
             HardwareType::GenericAmi,
             HardwareType::HpeProliantDl380aGen11,
             HardwareType::GenericSupermicro,
+            HardwareType::SupermicroX13,
         ];
 
         for platform in platforms {

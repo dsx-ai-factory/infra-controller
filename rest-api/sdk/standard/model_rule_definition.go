@@ -74,9 +74,9 @@ func (o *RuleDefinition) SetVersion(v string) {
 	o.Version = v
 }
 
-// GetSteps returns the Steps field value if set, zero value otherwise.
+// GetSteps returns the Steps field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *RuleDefinition) GetSteps() []SequenceStep {
-	if o == nil || IsNil(o.Steps) {
+	if o == nil {
 		var ret []SequenceStep
 		return ret
 	}
@@ -117,34 +117,13 @@ func (o RuleDefinition) MarshalJSON() ([]byte, error) {
 func (o RuleDefinition) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
 	toSerialize["version"] = o.Version
-	if !IsNil(o.Steps) {
+	if o.Steps != nil {
 		toSerialize["steps"] = o.Steps
 	}
 	return toSerialize, nil
 }
 
 func (o *RuleDefinition) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"version",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varRuleDefinition := _RuleDefinition{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -157,6 +136,36 @@ func (o *RuleDefinition) UnmarshalJSON(data []byte) (err error) {
 	*o = RuleDefinition(varRuleDefinition)
 
 	return err
+}
+
+func (o *RuleDefinition) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"version",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into RuleDefinition")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varRuleDefinition := _RuleDefinition{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varRuleDefinition)
+	if err != nil {
+		return err
+	}
+
+	*o = RuleDefinition(varRuleDefinition)
+	return nil
 }
 
 type NullableRuleDefinition struct {

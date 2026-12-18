@@ -79,5 +79,13 @@ tonic = { workspace = true }
 tracing = { workspace = true }
 #these are alphabetized
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Building this package on its own otherwise enables only test-support.
+# Linux attestation tests need the real EK certificate and TPM quote verification handlers.
+carbide-api-core = { path = "../api-core", default-features = false, features = [
+  "linux-build",
+] }
+tpm-mock = { path = "../tpm-mock" }
+
 [lints]
 workspace = true

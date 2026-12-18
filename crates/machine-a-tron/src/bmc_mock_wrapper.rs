@@ -1279,7 +1279,7 @@ mod recovery_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn api_renewal_does_not_park_the_shared_connection_lock() {
         use rpc::carbide_api_client::CarbideApiClient;
-        use rpc::carbide_tls_client::CarbideClientT;
+        use rpc::carbide_tls_client::{CarbideClientConfig, CarbideClientT};
 
         #[derive(Debug, Default)]
         struct Gate {
@@ -1310,10 +1310,13 @@ mod recovery_tests {
         }
 
         let gate = Arc::new(Gate::default());
-        let api = crate::api_client::ApiClient(CarbideApiClient::build(
-            Provider(gate.clone()),
-            carbide_instrument::Instrumentation::noop(),
-        ));
+        let api = crate::api_client::ApiClient::new(
+            CarbideApiClient::build(
+                Provider(gate.clone()),
+                carbide_instrument::Instrumentation::noop(),
+            ),
+            &CarbideClientConfig::default(),
+        );
         let blocker_client = api.0.clone();
         let blocker = tokio::spawn(async move { blocker_client.connection().await });
         tokio::time::timeout(Duration::from_secs(1), gate.entered.notified())

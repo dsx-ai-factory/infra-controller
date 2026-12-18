@@ -24,7 +24,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 use std::sync::Arc;
 
-use carbide_instrument::{Event, Instrumentation, LabelValue, MetricFamily, emit};
+use carbide_instrument::{Event, Instrumentation, LabelValue, MetricFamily};
 use config_version::ConfigVersion;
 use ipnetwork::Ipv6Network;
 use model::resource_pool;
@@ -34,8 +34,8 @@ use model::resource_pool::common::{
 };
 use model::resource_pool::define::{ResourcePoolDef, ResourcePoolType};
 use model::resource_pool::{
-    OwnerType, ResourcePool, ResourcePoolBackendKind, ResourcePoolBinding, ResourcePoolEntry,
-    ResourcePoolEntryState, ResourcePoolError, ResourcePoolSnapshot, ResourcePoolStats, ValueType,
+    OwnerType, ResourcePool, ResourcePoolEntry, ResourcePoolEntryState, ResourcePoolError,
+    ResourcePoolSnapshot, ResourcePoolStats, ValueType,
 };
 use sqlx::{PgConnection, Row};
 
@@ -601,6 +601,7 @@ pub struct ResourcePoolAllocationNotOwned;
 /// Ownership is not an allocation generation. Callers must separately prevent
 /// an old cleanup from reaching a new allocation for the same owner.
 pub async fn release<T>(
+    instrumentation: &Instrumentation,
     pool: &ResourcePool<T>,
     txn: &mut PgConnection,
     value: T,
@@ -622,7 +623,7 @@ where
             DatabaseError::Sqlx(error) => error.source.to_string(),
             _ => error.to_string(),
         };
-        emit(ResourcePoolReleaseFailed {
+        instrumentation.emit(ResourcePoolReleaseFailed {
             operation: ResourcePoolOperation::Release,
             failure: ResourcePoolFailure::Database,
             failure_policy: ResourcePoolFailurePolicy::Required,
@@ -643,6 +644,7 @@ where
 /// allocation record change through [`release`], preserving its diagnostics.
 /// Commit or roll back this operation together with the authorizing entity change.
 pub async fn release_by_recorded_owner<T>(
+    instrumentation: &Instrumentation,
     pool: &ResourcePool<T>,
     txn: &mut Transaction<'_>,
     value: T,
@@ -678,7 +680,7 @@ where
             return Ok(ConditionalWrite::NotApplied(ResourcePoolAllocationNotOwned));
         }
     };
-    match release(pool, txn, value, owner_type, &owner).await? {
+    match release(instrumentation, pool, txn, value, owner_type, &owner).await? {
         ConditionalWrite::Applied(()) => Ok(ConditionalWrite::Applied(())),
         ConditionalWrite::NotApplied(_) => Err(DatabaseError::FailedPrecondition(format!(
             "value `{value_text}` in pool `{}` did not match its locked reservation for owner `{owner}`",
@@ -1000,11 +1002,12 @@ pub fn is_requested_value_unavailable(error: &ResourcePoolDatabaseError) -> bool
 
 /// Emit `dpu_asn_allocation_failed` for a nonfatal Integrated ASN creation failure.
 pub fn emit_best_effort_dpu_asn_allocation_failure(
+    instrumentation: &Instrumentation,
     value_type: ValueType,
     stable_machine_id: &str,
     error: &ResourcePoolDatabaseError,
 ) {
-    emit(DpuAsnAllocationFailed {
+    instrumentation.emit(DpuAsnAllocationFailed {
         operation: ResourcePoolOperation::Allocate,
         failure: classify_resource_pool_failure(error),
         failure_policy: ResourcePoolFailurePolicy::BestEffort,
@@ -1183,7 +1186,7 @@ pub async fn pool_has_rows(conn: impl DbReader<'_>, name: &str) -> Result<bool, 
 
 /// Reconcile declared pool definitions against what was previously seeded.
 /// Each declared pool is classified by its saved snapshot and whether it has
-/// inventory rows or a remote gRPC binding. Either makes the pool present below.
+/// inventory rows or a provider binding. Either makes the pool present below.
 ///
 ///   1. **New** (no snapshot, pool absent): seed and snapshot.
 ///   2. **Backfill** (no snapshot, pool present): record the snapshot only.
@@ -1209,7 +1212,7 @@ pub async fn reconcile_pool_defs(
     let remote_pools: HashSet<_> = binding::all(&mut *txn)
         .await?
         .into_iter()
-        .filter(|pool| pool.backend_kind == ResourcePoolBackendKind::Grpc)
+        .filter(|pool| pool.backend_kind.uses_provider())
         .map(|pool| pool.pool_name)
         .collect();
 
@@ -1738,25 +1741,17 @@ where
     // accepted provider definition when remote.
     for name in &pool_names {
         match binding::load(&mut *conn, name).await? {
-            Some(ResourcePoolBinding {
-                backend_kind: ResourcePoolBackendKind::Grpc,
-                binding_id,
-                ..
-            }) => {
+            Some(binding) if binding.backend_kind.uses_provider() => {
                 // Local inventory cannot establish remote readiness. Provider
                 // capacity is checked when allocating.
-                if registration::latest_accepted(&mut *conn, binding_id)
+                if registration::latest_accepted(&mut *conn, binding.binding_id)
                     .await?
                     .is_none()
                 {
                     eyre::bail!("remote resource pool '{name}' has no accepted definition");
                 }
             }
-            None
-            | Some(ResourcePoolBinding {
-                backend_kind: ResourcePoolBackendKind::Integrated,
-                ..
-            }) => {
+            _ => {
                 if stats(&mut *conn, name).await?.free == 0 {
                     eyre::bail!(
                         "resource pool '{name}' missing or full. edit config file and restart"
@@ -2170,11 +2165,10 @@ mod tests {
                 },
             ],
             |input| {
-                // The production ASN fallback still emits through the global destination.
-                let metrics = MetricsCapture::start();
+                let metrics = MetricsCapture::owned();
                 let logs = capture_logs(|| match input {
                     PolicySpecificFailureInput::Release => {
-                        emit(ResourcePoolReleaseFailed {
+                        metrics.instrumentation().emit(ResourcePoolReleaseFailed {
                             operation: ResourcePoolOperation::Release,
                             failure: ResourcePoolFailure::Database,
                             failure_policy: ResourcePoolFailurePolicy::Required,
@@ -2188,6 +2182,7 @@ mod tests {
                     PolicySpecificFailureInput::BestEffortDpuAsn => {
                         let error: ResourcePoolDatabaseError = ResourcePoolError::Empty.into();
                         emit_best_effort_dpu_asn_allocation_failure(
+                            metrics.instrumentation(),
                             ValueType::Integer,
                             "dpu-1",
                             &error,
@@ -2235,6 +2230,7 @@ mod tests {
         let mut new_owner = pool.txn_begin().await?;
         assert_eq!(
             release(
+                &Instrumentation::noop(),
                 &resource_pool,
                 &mut new_owner,
                 value,
@@ -2277,6 +2273,7 @@ mod tests {
             .await?;
         let stale_release = async {
             let result = release(
+                &Instrumentation::noop(),
                 &resource_pool,
                 &mut stale_txn,
                 value,
@@ -2325,7 +2322,15 @@ mod tests {
 
         let mut txn = pool.txn_begin().await?;
         assert_eq!(
-            release(&resource_pool, &mut txn, value, OwnerType::Vpc, "B").await?,
+            release(
+                &Instrumentation::noop(),
+                &resource_pool,
+                &mut txn,
+                value,
+                OwnerType::Vpc,
+                "B"
+            )
+            .await?,
             ConditionalWrite::NotApplied(ResourcePoolAllocationNotOwned)
         );
         txn.commit().await?;
@@ -2365,9 +2370,16 @@ mod tests {
                 let resource_pool = &resource_pool;
                 async move {
                     let mut txn = pool.txn_begin().await.expect("begin release transaction");
-                    let result = release(resource_pool, &mut txn, value, OwnerType::Machine, "A")
-                        .await
-                        .expect("release query succeeds");
+                    let result = release(
+                        &Instrumentation::noop(),
+                        resource_pool,
+                        &mut txn,
+                        value,
+                        OwnerType::Machine,
+                        "A",
+                    )
+                    .await
+                    .expect("release query succeeds");
                     txn.commit().await.expect("commit release transaction");
                     Ok::<_, ()>(result)
                 }
@@ -2399,8 +2411,9 @@ mod tests {
         let resource_pool =
             ResourcePool::<IpAddr>::new("release-test".to_string(), ValueType::Ipv4);
         let value: IpAddr = "192.0.2.10".parse()?;
-        let metrics = MetricsCapture::start();
+        let metrics = MetricsCapture::owned();
         let (result, logs) = capture_logs_async(release(
+            metrics.instrumentation(),
             &resource_pool,
             connection.as_mut(),
             value,
@@ -2982,6 +2995,7 @@ mod tests {
         // Release the address.
         assert_eq!(
             release(
+                &Instrumentation::noop(),
                 &pool_handle,
                 &mut txn,
                 addr,
@@ -3263,6 +3277,7 @@ mod tests {
         // Release the sub-prefix.
         assert_eq!(
             release(
+                &Instrumentation::noop(),
                 &pool_handle,
                 &mut txn,
                 prefix,
@@ -3321,7 +3336,9 @@ mod tests {
     async fn common_pool_readiness_uses_the_saved_backend(pool: sqlx::PgPool) -> eyre::Result<()> {
         use model::resource_pool::binding::INTEGRATED_AUTHORITY_ID;
         use model::resource_pool::registration::ResourcePoolRegistration;
-        use model::resource_pool::{ResourcePoolSelection, ResourcePoolValueDomain};
+        use model::resource_pool::{
+            ResourcePoolBackendKind, ResourcePoolSelection, ResourcePoolValueDomain,
+        };
 
         let loopback = ResourcePool::<IpAddr>::new(LOOPBACK_IP.to_owned(), ValueType::Ipv4);
         let vlan = ResourcePool::<i16>::new(VLANID.to_owned(), ValueType::Integer);
@@ -3429,6 +3446,57 @@ mod tests {
                 .fetch_one(&pool)
                 .await?;
         assert_eq!(remote_rows, 0);
+
+        // PostgreSQL bindings use the same persisted acceptance gate. Reuse the
+        // provider lifecycle proof above and check only the new backend kind here.
+        let mut txn = pool.txn_begin().await?;
+        let postgres = binding::bind_or_verify(
+            &mut txn,
+            &ResourcePoolSelection {
+                pool_name: VPC_VNI.to_owned(),
+                value_domain: ResourcePoolValueDomain::Integer,
+                backend_name: Some("postgres".to_owned()),
+                backend_kind: ResourcePoolBackendKind::Postgres,
+                authority_id: "postgres-authority".to_owned(),
+                remote_pool: "tenant-vpc-vnis".to_owned(),
+            },
+        )
+        .await?;
+        txn.commit().await?;
+        assert_eq!(stats(&pool, VPC_VNI).await?.free, 1);
+        let with_local_vpc_vni = resource_pool_inventory(&pool).await?;
+        let Err(error) =
+            create_common_pools(&mut PgPoolReader::from(pool.clone()), HashSet::new()).await
+        else {
+            panic!("a PostgreSQL mandatory pool needs an accepted definition");
+        };
+        assert_eq!(
+            error.to_string(),
+            "remote resource pool 'vpc-vni' has no accepted definition"
+        );
+        assert_eq!(resource_pool_inventory(&pool).await?, with_local_vpc_vni);
+
+        let mut txn = pool.txn_begin().await?;
+        registration::lock_binding(&mut txn, postgres.binding_id).await?;
+        registration::insert(
+            &mut txn,
+            &ResourcePoolRegistration {
+                binding_id: postgres.binding_id,
+                revision: 1,
+                request: vec![1, 2, 3],
+                accepted: false,
+            },
+        )
+        .await?;
+        registration::acknowledge(&mut txn, postgres.binding_id, 1).await?;
+        sqlx::query("DELETE FROM resource_pool WHERE name = $1")
+            .bind(VPC_VNI)
+            .execute(txn.as_mut())
+            .await?;
+        txn.commit().await?;
+        let without_local_vpc_vni = resource_pool_inventory(&pool).await?;
+        create_common_pools(&mut PgPoolReader::from(pool.clone()), HashSet::new()).await?;
+        assert_eq!(resource_pool_inventory(&pool).await?, without_local_vpc_vni);
 
         // Acceptance does not bypass the retained Integrated capacity check.
         let mut txn = pool.txn_begin().await?;

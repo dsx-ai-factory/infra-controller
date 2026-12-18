@@ -22,6 +22,8 @@ use std::time::Duration;
 
 use arc_swap::ArcSwapOption;
 use base64::Engine as _;
+use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
+use chrono_tz::Tz;
 use http::HeaderValue;
 use http::header::{ACCEPT, AUTHORIZATION};
 use reqwest::Client;
@@ -33,6 +35,7 @@ use crate::HealthError;
 use crate::config::NvueRestPaths;
 use crate::tls::{MtlsHttpClient, MtlsHttpClientProvider};
 
+const NVUE_SYSTEM: &str = "/nvue_v1/system";
 const NVUE_SYSTEM_HEALTH: &str = "/nvue_v1/system/health";
 const NVUE_SYSTEM_REBOOT_REASON: &str = "/nvue_v1/system/reboot/reason";
 const NVUE_CLUSTER_APPS: &str = "/nvue_v1/cluster/apps";
@@ -238,6 +241,14 @@ impl RestClient {
 
         let url = self.join_path(NVUE_SYSTEM_REBOOT_REASON)?;
         self.do_get_nullable(url, &[]).await
+    }
+
+    /// Reads `/nvue_v1/system`, which reports the switch time zone. No path
+    /// flag gates it: the collector requests it only to read the `gentime` of
+    /// a reboot reason it has already collected.
+    pub(super) async fn get_system(&self) -> Result<SystemResponse, HealthError> {
+        let url = self.join_path(NVUE_SYSTEM)?;
+        self.do_get(url, &[]).await
     }
 
     pub(super) async fn get_cluster_apps(
@@ -474,11 +485,92 @@ pub(super) struct RebootReasonResponse {
     /// Reason reported by NVUE for the last or pending reboot action.
     pub(super) reason: Option<String>,
 
-    /// NVUE generation time for the reboot reason.
+    /// NVUE generation time for the reboot reason, written as a
+    /// [`LocalTime`]. Kept as reported so an unreadable value cannot fail the
+    /// response and still identifies the reboot.
     pub(super) gentime: Option<String>,
 
     /// User associated with the reboot reason when NVUE provides one.
     pub(super) user: Option<String>,
+}
+
+/// A wall-clock time as NVUE writes it: `YYYY-MM-DD HH:MM:SS` in the switch
+/// time zone, with no offset. Parsing rejects every other format, so a value
+/// of this type is never mistaken for a time in UTC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct LocalTime(NaiveDateTime);
+
+impl std::str::FromStr for LocalTime {
+    type Err = chrono::ParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").map(Self)
+    }
+}
+
+impl LocalTime {
+    /// The instant this time names in `zone`, or `None` when a
+    /// daylight-saving change there repeats or skips it: such a time names no
+    /// single instant, and none is guessed.
+    pub(super) fn in_zone(self, zone: Tz) -> Option<DateTime<Utc>> {
+        zone.from_local_datetime(&self.0)
+            .single()
+            .map(|instant| instant.to_utc())
+    }
+}
+
+/// `/nvue_v1/system` response, reduced to the time zone NVUE writes a
+/// [`LocalTime`] in. Convert it with [`Tz::try_from`].
+#[derive(Debug, Clone, Deserialize)]
+pub(super) struct SystemResponse {
+    /// IANA time zone name, on NVOS releases that set it with
+    /// `nv set system timezone`.
+    timezone: Option<String>,
+
+    /// Clock state. NVOS releases that set the time zone with
+    /// `nv set system date-time timezone` report it here.
+    #[serde(rename = "date-time")]
+    date_time: Option<SystemDateTime>,
+}
+
+/// `date-time` under `/nvue_v1/system`, whose shape depends on the NVOS
+/// release.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum SystemDateTime {
+    /// Clock object carrying `local-time` and `timezone`.
+    Clock { timezone: Option<String> },
+
+    /// Any other value, such as the local-time string releases with a
+    /// top-level `timezone` report.
+    Other(serde::de::IgnoredAny),
+}
+
+/// Why `/nvue_v1/system` yields no switch time zone.
+#[derive(thiserror::Error, Debug, PartialEq)]
+pub(super) enum TimezoneError {
+    #[error("switch reports no time zone")]
+    Unreported,
+
+    #[error("unrecognized switch time zone '{0}'")]
+    Unrecognized(String),
+}
+
+impl TryFrom<SystemResponse> for Tz {
+    type Error = TimezoneError;
+
+    /// The switch time zone, from wherever this NVOS release reports its
+    /// IANA name. The name under `date-time` wins when both are present.
+    fn try_from(system: SystemResponse) -> Result<Self, Self::Error> {
+        let name = match system.date_time {
+            Some(SystemDateTime::Clock {
+                timezone: Some(name),
+            }) => name,
+            _ => system.timezone.ok_or(TimezoneError::Unreported)?,
+        };
+
+        name.parse().map_err(|_| TimezoneError::Unrecognized(name))
+    }
 }
 
 type ClusterAppsResponse = HashMap<String, ClusterApp>;
@@ -669,6 +761,67 @@ mod tests {
         assert_eq!(resp.reason.as_deref(), Some("reboot command"));
         assert_eq!(resp.gentime.as_deref(), Some("2026-07-05 12:34:56"));
         assert_eq!(resp.user.as_deref(), Some("admin"));
+    }
+
+    #[test]
+    fn test_local_time_names_an_instant_in_the_switch_zone() {
+        use carbide_test_support::Outcome::{Fails, Yields};
+        use carbide_test_support::scenarios;
+
+        let utc = |rfc3339: &str| rfc3339.parse::<DateTime<Utc>>().ok();
+
+        scenarios!(run = |(local, zone): (&str, Tz)| {
+            local.parse::<LocalTime>().map(|local| local.in_zone(zone))
+        };
+            "read in the switch zone" {
+                ("2026-11-25 15:39:23", chrono_tz::Etc::UTC)
+                    => Yields(utc("2026-11-25T15:39:23Z")),
+                ("2026-07-05 12:34:56", chrono_tz::America::New_York)
+                    => Yields(utc("2026-07-05T16:34:56Z")),
+            }
+
+            "repeated or skipped by a daylight-saving change" {
+                ("2026-11-01 01:30:00", chrono_tz::America::New_York) => Yields(None),
+                ("2026-03-08 02:30:00", chrono_tz::America::New_York) => Yields(None),
+            }
+
+            "not NVUE's local time format" {
+                ("2026-11-25T15:39:23Z", chrono_tz::Etc::UTC) => Fails,
+            }
+        );
+    }
+
+    #[test]
+    fn test_system_timezone_follows_nvos_release_shape() {
+        use carbide_test_support::Outcome::{FailsWith, Yields};
+        use carbide_test_support::scenarios;
+
+        scenarios!(run = |json: &str| {
+            Tz::try_from(serde_json::from_str::<SystemResponse>(json).expect("system json parses"))
+        };
+            "top-level timezone beside a local-time string" {
+                r#"{"hostname":"switch","timezone":"Etc/UTC","date-time":"2026-11-27 14:42:34"}"#
+                    => Yields(chrono_tz::Etc::UTC),
+            }
+
+            "timezone nested in the date-time object" {
+                r#"{"date-time":{"local-time":"2026-11-27 14:42:34","timezone":"Asia/Tokyo"}}"#
+                    => Yields(chrono_tz::Asia::Tokyo),
+            }
+
+            "nested timezone takes precedence" {
+                r#"{"timezone":"Etc/UTC","date-time":{"timezone":"Asia/Tokyo"}}"#
+                    => Yields(chrono_tz::Asia::Tokyo),
+                r#"{"timezone":"Etc/UTC","date-time":{"local-time":"2026-11-27 14:42:34"}}"#
+                    => Yields(chrono_tz::Etc::UTC),
+            }
+
+            "no usable timezone" {
+                r#"{"hostname":"switch"}"# => FailsWith(TimezoneError::Unreported),
+                r#"{"timezone":"Mars/Phobos"}"#
+                    => FailsWith(TimezoneError::Unrecognized("Mars/Phobos".to_string())),
+            }
+        );
     }
 
     #[test]

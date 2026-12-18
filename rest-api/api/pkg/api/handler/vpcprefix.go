@@ -194,7 +194,7 @@ func (csh CreateVpcPrefixHandler) Handle(c echo.Context) error {
 	err = cdb.WithTx(ctx, csh.dbSession, func(tx *cdb.Tx) error {
 		// acquire an advisory lock on the parent IP block ID on which there could be contention
 		// this lock is released when the transaction commits or rollsback
-		derr := tx.TryAcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString(fmt.Sprintf("%s-%s", tenant.ID, ipBlockID)), nil)
+		derr := tx.TryAcquireAdvisoryLock(ctx, cdbm.TenantIPBlockLockID(tenant.ID, ipBlockID), nil)
 		if derr != nil {
 			// TODO add a retry here
 			logger.Error().Err(derr).Msg("Failed to acquire advisory lock on ipblock")
@@ -1176,7 +1176,7 @@ func (dsh DeleteVpcPrefixHandler) Handle(c echo.Context) error {
 	err = cdb.WithTx(ctx, dsh.dbSession, func(tx *cdb.Tx) error {
 		// acquire an advisory lock on the parent IP block ID on which there could be contention
 		// this lock is released when the transaction commits or rollsback
-		derr := tx.TryAcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString(vpcPrefix.IPBlockID.String()), nil)
+		derr := tx.TryAcquireAdvisoryLock(ctx, cdbm.TenantIPBlockLockID(vpcPrefix.TenantID, *vpcPrefix.IPBlockID), nil)
 		if derr != nil {
 			// TODO: Add a retry here
 			logger.Error().Err(derr).Msg("Failed to acquire advisory lock on ipblock")
@@ -1209,24 +1209,32 @@ func (dsh DeleteVpcPrefixHandler) Handle(c echo.Context) error {
 		deleteVpcPrefixRequest := vpcPrefix.ToDeletionRequestProto()
 
 		workflowOptions := temporalClient.StartWorkflowOptions{
-			ID:        "vpc-prefix-delete-" + vpcPrefix.ID.String(),
-			TaskQueue: queue.SiteTaskQueue,
+			ID:                       "vpc-prefix-delete-" + vpcPrefix.ID.String(),
+			WorkflowExecutionTimeout: cutil.WorkflowExecutionTimeout,
+			TaskQueue:                queue.SiteTaskQueue,
 		}
 
 		logger.Info().Msg("triggering VPC prefix delete workflow")
 
-		// Trigger Site workflow to delete VPC prefix VPC prefix
-		we, derr := stc.ExecuteWorkflow(ctx, workflowOptions, "DeleteVpcPrefix", deleteVpcPrefixRequest)
+		// Bound queued Site work while the transaction owns the tenant IP Block lock.
+		// Core may finish deletion before a timeout is reported. REST rolls back
+		// that failed wait; retrying the same ID accepts Core's NotFound as success.
+		workflowCtx, cancel := context.WithTimeout(ctx, cutil.WorkflowContextTimeout)
+		defer cancel()
+
+		// Trigger Site workflow to delete VPC prefix
+		we, derr := stc.ExecuteWorkflow(workflowCtx, workflowOptions, "DeleteVpcPrefix", deleteVpcPrefixRequest)
 		if derr != nil {
 			logger.Error().Err(derr).Msg("failed to synchronously start Temporal workflow to delete VPC prefix")
 			return cutil.NewAPIError(http.StatusInternalServerError, fmt.Sprintf("Failed to start sync workflow to delete VPC prefix on Site: %s", derr), nil)
 		}
 
 		wid := we.GetID()
+		runID := we.GetRunID()
 		logger.Info().Str("Workflow ID", wid).Msg("executed synchronous delete VPC prefix workflow")
 
 		// Execute the workflow synchronously
-		wferr := we.Get(ctx, nil)
+		wferr := we.Get(workflowCtx, nil)
 		// Handle skippable errors
 		if wferr != nil {
 			// If this was a 404 back from NICo, we can treat the object as already having been deleted and allow things to proceed.
@@ -1241,16 +1249,17 @@ func (dsh DeleteVpcPrefixHandler) Handle(c echo.Context) error {
 		// Check if wferr is still nil now that we've handled any skippable errors.
 		if wferr != nil {
 			var timeoutErr *tp.TimeoutError
-			if errors.As(wferr, &timeoutErr) || ctx.Err() != nil {
+			if errors.As(wferr, &timeoutErr) || errors.Is(wferr, context.DeadlineExceeded) || workflowCtx.Err() != nil {
 				logger.Error().Err(wferr).Msg("failed to delete VPC Prefix, timeout occurred executing workflow on Site.")
+				timeoutCause := wferr
 				timeoutResp = func() error {
-					return common.TerminateWorkflowOnTimeOut(c, logger, stc, wid, wferr, "VPCPrefix", "Delete")
+					return common.TerminateWorkflowOnTimeOut(c, logger, stc, wid, timeoutCause, "VPCPrefix", "DeleteVpcPrefix", runID)
 				}
 				return cutil.NewAPIError(http.StatusInternalServerError, "VPC Prefix delete workflow timed out", nil)
 			}
 
 			code, uerr := common.UnwrapWorkflowError(wferr)
-			logger.Error().Err(uerr).Msg("failed to delete VPC Prefix, timeout occurred executing workflow on Site.")
+			logger.Error().Err(uerr).Msg("failed to synchronously execute Temporal workflow to delete VPC Prefix")
 			return cutil.NewAPIError(code, fmt.Sprintf("Failed to execute sync workflow to delete VPC prefix on Site: %s", uerr), nil)
 		}
 

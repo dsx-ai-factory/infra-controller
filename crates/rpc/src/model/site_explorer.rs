@@ -20,11 +20,10 @@ use model::machine_boot_interface::MachineBootInterfaceTarget;
 use model::site_explorer::{
     BlueFieldOperatingMode, BootOption, BootOrder, Chassis, ComputerSystem,
     ComputerSystemAttributes, EndpointExplorationReport, EthernetInterface, ExploredDpu,
-    ExploredEndpoint, ExploredEndpointSearchFilter, ExploredManagedHost,
-    ExploredManagedHostSearchFilter, ExploredMlxDevice, InternalLockdownStatus, Inventory,
-    LockdownStatus, MachineSetupDiff, MachineSetupStatus, Manager, MlxDeviceKind, NetworkAdapter,
-    PCIeDevice, PowerState, SecureBootStatus, Service, SiteExplorationReport, SiteExplorerLastRun,
-    SystemStatus,
+    ExploredEndpoint, ExploredEndpointSearchFilter, ExploredManagedHost, ExploredMlxDevice,
+    InternalLockdownStatus, Inventory, LockdownStatus, MachineSetupDiff, MachineSetupStatus,
+    Manager, MlxDeviceKind, NetworkAdapter, PCIeDevice, PowerState, SecureBootStatus, Service,
+    SiteExplorationReport, SiteExplorerLastRun, SystemStatus,
 };
 
 use crate as rpc;
@@ -44,12 +43,6 @@ impl TryFrom<rpc::site_explorer::ExploredEndpointSearchFilter> for ExploredEndpo
                 .map(try_parse_machine_id)
                 .transpose()?,
         })
-    }
-}
-
-impl From<rpc::site_explorer::ExploredManagedHostSearchFilter> for ExploredManagedHostSearchFilter {
-    fn from(_filter: rpc::site_explorer::ExploredManagedHostSearchFilter) -> Self {
-        ExploredManagedHostSearchFilter {}
     }
 }
 
@@ -289,6 +282,7 @@ impl From<Chassis> for rpc::site_explorer::Chassis {
             model: chassis.model,
             part_number: chassis.part_number,
             serial_number,
+            sku: chassis.sku,
             network_adapters: chassis
                 .network_adapters
                 .into_iter()

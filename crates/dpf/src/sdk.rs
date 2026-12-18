@@ -18,6 +18,7 @@
 //! DPF SDK - High-level interface for DPF operations.
 
 mod bmc_credentials;
+mod host_snapshot;
 mod node_identity;
 mod service_vpc;
 mod version;
@@ -127,7 +128,7 @@ use crate::types::{
     HostDpfSnapshot, InitDpfResourcesConfig, MAX_BLUEFIELD_VFS_PER_PF, OTEL_COLLECTOR_SERVICE_NAME,
     PF_TOTAL_SF_BF4_ASTRA_FUDGE, SERVICE_VPC_CHAIN_REGISTRATION_UID_LABEL,
     SERVICE_VPC_CHAIN_SELECTOR_VERSION_ANNOTATION, ServiceConfigPortProtocol, ServiceDefinition,
-    ServiceNAD, ServiceNADResourceType, ServiceTemplateVersion,
+    ServiceNAD, ServiceNADResourceType, ServiceTemplateVersion, latest_condition,
 };
 #[cfg(test)]
 use crate::types::{DEFAULT_PF_TOTAL_SF_RESERVED, InitDpfResourcesConfigBuilder};
@@ -788,6 +789,7 @@ async fn create_dpu_flavor_template<R: DpuFlavorTemplateRepository>(
         resolved.pf_total_sf,
         config.intercept_bridging.as_ref(),
         dhcp_acl_interfaces,
+        config.service_vpc_slots,
         &config.extra_bfcfg_parameters,
         config.enable_delay_host_init,
         !config.partial_multiplane_disabled,
@@ -1543,6 +1545,93 @@ pub fn build_effective_dpu_interfaces(
     interfaces
 }
 
+/// Extends a topology-free static inventory so every retained static VF chains the DHCP server.
+///
+/// The legacy static inventory gives VF0 through VF7 both HBN and DHCP endpoints, while VF8
+/// through VF13 are HBN-only, so tenants on those VFs get no address unless they configure a
+/// static IP. This opt-in adds the missing `d_pf0vfN_if` DHCP endpoint to every static VF that
+/// already has an HBN endpoint. Each added endpoint consumes one SF from the legacy
+/// `dpf.pf_total_sf_reserved` pool and adds one DHCP ServiceInterface, so enabling it on an
+/// existing site is an inventory transition that requires DPU re-ingestion. The function is
+/// idempotent and leaves physical ports, PFs and intercept-topology inventories unchanged.
+pub fn with_dhcp_on_all_static_vfs(
+    mut interfaces: Vec<DpuServiceInterfaceTemplateDefinition>,
+) -> Vec<DpuServiceInterfaceTemplateDefinition> {
+    for interface in &mut interfaces {
+        if !matches!(interface.iface_type, DpuServiceInterfaceTemplateType::Vf) {
+            continue;
+        }
+        let Some(chains) = interface.chained_svc_if.as_mut() else {
+            continue;
+        };
+        let has_hbn = chains
+            .iter()
+            .any(|(service, _)| service == DOCA_HBN_SERVICE_NAME);
+        let has_dhcp = chains
+            .iter()
+            .any(|(service, _)| service == DHCP_SERVER_SERVICE_NAME);
+        if has_hbn && !has_dhcp {
+            chains.push((
+                DHCP_SERVER_SERVICE_NAME.to_string(),
+                format!("d_{}_if", interface.name),
+            ));
+        }
+    }
+    interfaces
+}
+
+/// Highest VF ID that the topology-free static inventory may claim with
+/// [`with_static_vfs_through_vf15`]. Matches the intercept-bridging `vf_id <= 15` bound.
+const STATIC_INVENTORY_MAX_VF_ID: u32 = 15;
+
+/// Extends a topology-free static inventory with `pf0vf14` and `pf0vf15`, each chaining HBN and
+/// the DHCP server.
+///
+/// The legacy static inventory claims VF0 through VF13 although BF3 and generic BF4 provision 16
+/// host VFs by default and the topology-free DHCP ACL already covers `pf0vf0_if` through
+/// `pf0vf15_if`. Instances admitted on VF14 or VF15 therefore get neither an HBN port nor a DHCP
+/// endpoint. This opt-in adds each missing VF directly after its predecessor, only while the
+/// VF ID is below `num_of_vfs` and not above VF15, using the same names intercept bridging uses
+/// (`pf0vfN_if`, `d_pf0vfN_if`). Each added VF consumes two SFs from the legacy
+/// `dpf.pf_total_sf_reserved` pool, adds one HBN interface, and adds two ServiceInterfaces, so
+/// enabling it on an existing site is an inventory transition that requires DPU re-ingestion.
+/// The function is idempotent and leaves inventories without the preceding static VF, such as
+/// intercept-topology inventories, unchanged.
+pub fn with_static_vfs_through_vf15(
+    mut interfaces: Vec<DpuServiceInterfaceTemplateDefinition>,
+    num_of_vfs: u32,
+) -> Vec<DpuServiceInterfaceTemplateDefinition> {
+    for vf_id in 14..=STATIC_INVENTORY_MAX_VF_ID.min(num_of_vfs.saturating_sub(1)) {
+        let name = format!("pf0vf{vf_id}");
+        if interfaces.iter().any(|interface| interface.name == name) {
+            continue;
+        }
+        // Insert after the preceding static VF so the inventory keeps its VF order. Without that
+        // VF this is not the static layout, so leave it unchanged.
+        let previous = format!("pf0vf{}", vf_id - 1);
+        let Some(position) = interfaces.iter().position(|interface| {
+            interface.name == previous
+                && matches!(interface.iface_type, DpuServiceInterfaceTemplateType::Vf)
+        }) else {
+            break;
+        };
+        interfaces.insert(
+            position + 1,
+            DpuServiceInterfaceTemplateDefinition {
+                iface_type: DpuServiceInterfaceTemplateType::Vf,
+                pf_id: 0,
+                vf_id: i64::from(vf_id),
+                chained_svc_if: Some(vec![
+                    (DOCA_HBN_SERVICE_NAME.to_string(), format!("{name}_if")),
+                    (DHCP_SERVER_SERVICE_NAME.to_string(), format!("d_{name}_if")),
+                ]),
+                name,
+            },
+        );
+    }
+    interfaces
+}
+
 /// Builds the interface inventory for a deployment's platform profile.
 ///
 /// Without intercept bridging, BF3 and generic BF4 derive their inventory from
@@ -1744,8 +1833,8 @@ fn calculate_pf_sf_capacity(
 pub(crate) fn calculate_astra_pf_total_sf(
     interfaces: &[DpuServiceInterfaceTemplateDefinition],
 ) -> Result<u32, DpfError> {
-    // Astra has a fixed Weave DHCP Agent allocation and capacity headroom, but no
-    // site-configurable reserve. Its capacity follows the actual NICo-managed endpoints.
+    // Astra has a fixed Weave DHCP Agent allocation and capacity headroom, but does not use
+    // pf_total_sf_reserved. Its base capacity follows the actual NICo-managed endpoints.
     let managed_endpoints = interfaces.iter().try_fold(0u32, |total, interface| {
         let interface_endpoints =
             u32::try_from(interface.chained_svc_if.as_ref().map_or(0, Vec::len)).map_err(|_| {
@@ -1830,20 +1919,6 @@ fn resolve_initialization_inventory<'a>(
     {
         return Err(DpfError::ConfigError(
             "BF4 Astra requires deployment_scoped_service_interfaces=true".to_string(),
-        ));
-    }
-    if matches!(config.deployment_type, DpuDeploymentType::Bf4Astra)
-        && config.additional_managed_sf != 0
-    {
-        return Err(DpfError::ConfigError(
-            "BF4 Astra does not support additional managed SFs".to_string(),
-        ));
-    }
-    if matches!(config.deployment_type, DpuDeploymentType::Bf4Astra)
-        && !config.service_vpc_slots.is_empty()
-    {
-        return Err(DpfError::ConfigError(
-            "BF4 Astra does not support service-VPC slots or endpoint reservations".to_string(),
         ));
     }
 
@@ -2004,30 +2079,25 @@ fn resolve_initialization_inventory<'a>(
         ),
         DpuDeploymentType::Bf3 => (config.max_sf_per_pf, 10),
         DpuDeploymentType::Bf4Generic => (config.max_sf_per_pf, 14),
-        // The fixed-xplane deployment derives capacity from its effective interface inventory
-        // rather than this generic ceiling.
-        DpuDeploymentType::Bf4Astra => {
-            // Astra's supported profile covers chained endpoints and the fixed Weave allocation;
-            // unchained SF consumers must not spend its fixed headroom.
-            if direct_sf_endpoints != 0 {
-                return Err(DpfError::ConfigError(
-                    "BF4 Astra does not support direct SF-NAD consumers outside service chains"
-                        .to_string(),
-                ));
-            }
-            let pf_total_sf = calculate_astra_pf_total_sf(interfaces.as_ref())?;
-            return Ok(ResolvedInitialization {
-                interfaces,
-                pf_total_sf,
-            });
-        }
+        DpuDeploymentType::Bf4Astra => (config.max_sf_per_pf, 14),
     };
-    let (managed_sf_count, pf_total_sf) = calculate_pf_sf_capacity(
-        interfaces.as_ref(),
-        config.intercept_bridging.as_ref(),
-        config.pf_total_sf_reserved,
-        additional_managed_sf,
-    )?;
+    let (managed_sf_count, pf_total_sf) = if config.deployment_type == DpuDeploymentType::Bf4Astra {
+        // HBN slot SFs are already chained; add direct SF consumers (including DHCP slot SFs),
+        // endpoint reservations, and independent headroom to the topology-derived Astra commitment.
+        let total = calculate_astra_pf_total_sf(interfaces.as_ref())?
+            .checked_add(additional_managed_sf)
+            .ok_or_else(|| {
+                DpfError::ConfigError("calculated Astra SF commitment exceeds u32".to_string())
+            })?;
+        (total, total)
+    } else {
+        calculate_pf_sf_capacity(
+            interfaces.as_ref(),
+            config.intercept_bridging.as_ref(),
+            config.pf_total_sf_reserved,
+            additional_managed_sf,
+        )?
+    };
 
     // GB200 must always fit managed SF commitment. Its historical fixed profile need not honor the
     // entire shared intercept reserve when slots, endpoint reservations, and extra headroom are zero.
@@ -2041,10 +2111,13 @@ fn resolve_initialization_inventory<'a>(
     } else {
         pf_total_sf
     };
-    // Preserve legacy BF3/BF4 pool overrides when service slots are disabled; GB200 is always fixed.
+    // Preserve Astra's legacy ceiling behavior without slots, headroom, or direct SF demand.
+    // BF3/BF4 legacy pool overrides remain valid without slots; GB200 is always fixed.
+    // Astra direct SF consumers and headroom change its pool without slots, so both must fit the ceiling.
     // The BAR calculations and GB200 profile context below only add detail to the error message.
     if (config.deployment_type == DpuDeploymentType::Bf3Gb200
-        || !config.service_vpc_slots.is_empty())
+        || !config.service_vpc_slots.is_empty()
+        || (config.deployment_type == DpuDeploymentType::Bf4Astra && additional_managed_sf != 0))
         && sf_requirement > sf_limit
     {
         // These platform-sized allocations fit in u64; the ceiling does not qualify physical BAR support.
@@ -3126,18 +3199,19 @@ impl<R: DpuServiceChainRepository, L> DpfSdk<R, L> {
 }
 
 impl<R: DpuServiceRepository, L> DpfSdk<R, L> {
-    /// Get any observed DPUService from this SDK's namespace.
+    /// Get any observed DPUService from the supplied namespace.
     pub async fn get_dpu_service(
         &self,
         service_name: &str,
+        namespace: &str,
     ) -> Result<Option<DpuServiceObservation>, DpfError> {
-        DpuServiceRepository::get(&*self.repo, service_name, &self.namespace)
+        DpuServiceRepository::get(&*self.repo, service_name, namespace)
             .await?
             .map(dpu_service_from_resource)
             .transpose()
     }
 
-    /// Create a direct, detached DPUService in this SDK's namespace.
+    /// Create a direct, detached DPUService in the definition's namespace.
     ///
     /// The caller decides how to handle an `AlreadyExists` response, because
     /// the object must be checked for its particular ownership contract.
@@ -3145,37 +3219,34 @@ impl<R: DpuServiceRepository, L> DpfSdk<R, L> {
         &self,
         service: &DetachedDpuServiceDefinition,
     ) -> Result<DpuServiceObservation, DpfError> {
-        let mut resource = dpu_service_to_resource(service);
-        resource.metadata.namespace = Some(self.namespace.clone());
+        // Kubernetes namespace admission rejects creation when the target namespace is absent.
+        let resource = dpu_service_to_resource(service);
         let created = DpuServiceRepository::create(&*self.repo, &resource).await?;
         dpu_service_from_resource(created)
     }
 
-    /// Apply an RFC 6902 JSON Patch to a detached DPUService in this SDK's namespace.
+    /// Apply an RFC 6902 JSON Patch in the target namespace.
     pub async fn patch_dpu_service(
         &self,
         service_name: &str,
+        namespace: &str,
         patch: serde_json::Value,
     ) -> Result<DpuServiceObservation, DpfError> {
         let patched =
-            DpuServiceRepository::patch(&*self.repo, service_name, &self.namespace, patch).await?;
+            DpuServiceRepository::patch(&*self.repo, service_name, namespace, patch).await?;
         dpu_service_from_resource(patched)
     }
 
-    /// Deletes the exact detached DPUService previously observed in this SDK's namespace.
+    /// Deletes the exact detached DPUService previously observed in the supplied namespace.
     /// Kubernetes preconditions prevent a same-name replacement from being removed after a race.
     pub async fn delete_dpu_service(
         &self,
         service_name: &str,
+        namespace: &str,
         preconditions: &DpfDeletePreconditions,
     ) -> Result<(), DpfError> {
-        DpuServiceRepository::delete_if_current(
-            &*self.repo,
-            service_name,
-            &self.namespace,
-            preconditions,
-        )
-        .await
+        DpuServiceRepository::delete_if_current(&*self.repo, service_name, namespace, preconditions)
+            .await
     }
 }
 
@@ -3863,6 +3934,17 @@ impl<R: DpuNodeRepository, L: ResourceLabeler> DpfSdk<R, L> {
         DpuNodeRepository::patch(&*self.repo, node_name, &self.namespace, patch).await
     }
 
+    /// Adds or replaces labels on an existing DPUNode; other labels are preserved.
+    /// A missing DPUNode returns a not-found error.
+    pub async fn merge_dpu_node_labels(
+        &self,
+        node_name: &str,
+        labels: BTreeMap<String, String>,
+    ) -> Result<(), DpfError> {
+        let patch = json!({ "metadata": { "labels": labels } });
+        DpuNodeRepository::patch(&*self.repo, node_name, &self.namespace, patch).await
+    }
+
     /// Check if reboot is required for a DPU node.
     pub async fn is_reboot_required(&self, node_name: &str) -> Result<bool, DpfError> {
         let node = DpuNodeRepository::get(&*self.repo, node_name, &self.namespace).await?;
@@ -3912,6 +3994,7 @@ impl DpuPhaseObservation {
         if dpu.metadata.deletion_timestamp.is_some() {
             return Ok(Self {
                 phase: DpuPhase::Deleting,
+                latest_condition: None,
                 failure: None,
             });
         }
@@ -3925,6 +4008,7 @@ impl DpuPhaseObservation {
             .clone()
             .ok_or_else(|| DpfError::InvalidState(format!("DPU {cr_name} has no status phase")))?;
         let phase = DpuPhase::from(phase);
+        let latest_condition = latest_condition(&status);
         let failure = (phase == DpuPhase::Error).then(|| DpuFailureObservation {
             name: dpu.metadata.name,
             namespace: dpu.metadata.namespace,
@@ -3942,7 +4026,11 @@ impl DpuPhaseObservation {
             blue_field_software: dpu.spec.blue_field_software,
             status,
         });
-        Ok(Self { phase, failure })
+        Ok(Self {
+            phase,
+            latest_condition,
+            failure,
+        })
     }
 }
 
@@ -4111,8 +4199,8 @@ impl<R: DpuRepository + DpuDeploymentRepository, L: ResourceLabeler> DpfSdk<R, L
                     DpuComparison::Match => {}
                     DpuComparison::Mismatch(mismatch) => {
                         return Err(DpfError::InvalidState(format!(
-                            "Ready DPU {} does not match DPUDeployment {deployment_name}; expected provisioning source {}",
-                            mismatch.dpu_cr_name, mismatch.target_source,
+                            "Ready DPU {} does not match DPUDeployment {deployment_name}; {mismatch}",
+                            mismatch.dpu_cr_name,
                         )));
                     }
                     DpuComparison::Inconclusive => {
@@ -4428,7 +4516,7 @@ fn dpu_comparison(namespace: &str, dpu: &DPU, deployment: &DPUDeployment) -> Dpu
     // instead: the DPUSet strategy is OnDelete, so an existing DPU keeps the
     // spec it was created with, and a spec mismatch means it predates the
     // current deployment.
-    let (source_matches, target_source) = match (
+    let (target_source, current_source) = match (
         deployment.spec.dpus.bfb.as_deref(),
         deployment.spec.dpus.blue_field_software.as_deref(),
     ) {
@@ -4439,13 +4527,12 @@ fn dpu_comparison(namespace: &str, dpu: &DPU, deployment: &DPUDeployment) -> Dpu
                 .as_ref()
                 .and_then(|s| s.bfb_file.as_deref())
                 .map(bfb_file_basename);
-            let matches = current_basename == Some(expected_filename.as_str());
-            (matches, expected_filename)
+            (expected_filename, current_basename)
         }
-        (None, Some(expected_software)) => {
-            let matches = dpu.spec.blue_field_software.as_deref() == Some(expected_software);
-            (matches, expected_software.to_string())
-        }
+        (None, Some(expected_software)) => (
+            expected_software.to_string(),
+            dpu.spec.blue_field_software.as_deref(),
+        ),
         // Neither or both set violates the DPU CRD's
         // `has(self.bfb) != has(self.blueFieldSoftware)` rule. Skip rather than
         // reprovision every DPU off a malformed deployment.
@@ -4458,13 +4545,16 @@ fn dpu_comparison(namespace: &str, dpu: &DPU, deployment: &DPUDeployment) -> Dpu
         }
     };
 
-    if source_matches && flavor_matches {
+    if current_source == Some(target_source.as_str()) && flavor_matches {
         return DpuComparison::Match;
     }
     DpuComparison::Mismatch(DpuMismatch {
         dpu_cr_name: cr_name,
         dpu_labels: dpu.metadata.labels.clone().unwrap_or_default(),
         target_source,
+        current_source: current_source.map(str::to_owned),
+        target_flavor: deployment.spec.dpus.flavor.clone(),
+        current_flavor: dpu.spec.dpu_flavor.clone(),
     })
 }
 
@@ -4526,36 +4616,98 @@ fn observed_generation_is_current(observed: Option<i64>, generation: Option<i64>
 }
 
 impl<R: DpuNodeMaintenanceRepository, L> DpfSdk<R, L> {
-    /// Release the hold on a DPU node maintenance.
-    /// If the DpuNodeMaintenance CR doesn't exist, this is a no-op
-    /// (the hold is effectively already released).
-    pub async fn release_maintenance_hold(&self, node_name: &str) -> Result<(), DpfError> {
-        let maintenance_name = format!("{}-hold", node_name);
-        let patch = json!({
-            "metadata": {
-                "annotations": {
-                    HOLD_ANNOTATION: "false"
-                }
-            }
-        });
-        match DpuNodeMaintenanceRepository::patch(
-            &*self.repo,
-            &maintenance_name,
-            &self.namespace,
-            patch,
+    /// Read the maintenance object for a DPUNode CR name. A missing object
+    /// or literal `false` annotation is already released. DPF sets an absent
+    /// annotation to `true` during reconciliation, so that object needs a release.
+    /// Its UID and resource version must be present to authorize a patch.
+    ///
+    /// # Arguments
+    /// * `node_name` - DPUNode CR name in the SDK namespace.
+    pub async fn observe_maintenance_hold(
+        &self,
+        node_name: &str,
+    ) -> Result<Option<DpfResourcePreconditions>, DpfError> {
+        let name = format!("{node_name}-hold");
+        let Some(hold) = bounded_management_request(
+            "observe DPUNodeMaintenance hold",
+            DpuNodeMaintenanceRepository::get(&*self.repo, &name, &self.namespace),
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        if hold
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|annotations| annotations.get(HOLD_ANNOTATION))
+            .is_some_and(|value| value == "false")
+        {
+            return Ok(None);
+        }
+        let observed = DpfResourcePreconditions {
+            uid: hold.metadata.uid.unwrap_or_default(),
+            resource_version: hold.metadata.resource_version.unwrap_or_default(),
+        };
+        Self::validate_hold_revision(node_name, &observed)?;
+        Ok(Some(observed))
+    }
+
+    /// Release only the maintenance object and revision observed for this
+    /// DPUNode CR name. Deletion settles the observed hold. A conflicting
+    /// write is returned to the caller for a fresh admission decision.
+    ///
+    /// # Arguments
+    /// * `node_name` - DPUNode CR name used when observing the hold.
+    /// * `observed` - UID and resource version returned by that observation.
+    pub async fn release_observed_maintenance_hold(
+        &self,
+        node_name: &str,
+        observed: &DpfResourcePreconditions,
+    ) -> Result<(), DpfError> {
+        Self::validate_hold_revision(node_name, observed)?;
+        let name = format!("{node_name}-hold");
+        let patch = json!({"metadata": {
+            "uid": observed.uid,
+            "resourceVersion": observed.resource_version,
+            "annotations": {HOLD_ANNOTATION: "false"},
+        }});
+        match bounded_management_request(
+            "release observed DPUNodeMaintenance hold",
+            DpuNodeMaintenanceRepository::patch(&*self.repo, &name, &self.namespace, patch),
         )
         .await
         {
-            Ok(()) => Ok(()),
-            Err(DpfError::KubeError(kube::Error::Api(ref err))) if err.code == 404 => {
-                tracing::debug!(
-                    maintenance = %maintenance_name,
-                    "DpuNodeMaintenance not found, hold already released"
-                );
+            Err(error) if error.is_not_found() => {
+                tracing::debug!(maintenance = %name, "DpuNodeMaintenance not found, hold already released");
                 Ok(())
             }
-            Err(e) => Err(e),
+            result => result,
         }
+    }
+
+    /// A missing UID or resource version cannot fence a write against a
+    /// replacement or rearmed hold with the same name.
+    fn validate_hold_revision(
+        node_name: &str,
+        observed: &DpfResourcePreconditions,
+    ) -> Result<(), DpfError> {
+        if observed.uid.is_empty() || observed.resource_version.is_empty() {
+            return Err(DpfError::InvalidState(format!(
+                "DPUNodeMaintenance {node_name}-hold requires metadata.uid and metadata.resourceVersion"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Release the maintenance hold observed on this DPUNode. A missing or
+    /// open hold is already settled. Concurrent changes require another attempt.
+    pub async fn release_maintenance_hold(&self, node_name: &str) -> Result<(), DpfError> {
+        let Some(observed) = self.observe_maintenance_hold(node_name).await? else {
+            return Ok(());
+        };
+        self.release_observed_maintenance_hold(node_name, &observed)
+            .await
     }
 }
 
@@ -4687,6 +4839,13 @@ impl<R: DpuRepository + DpuNodeRepository + DpuDeviceRepository, L: ResourceLabe
     }
 }
 
+struct HostSnapshotResources {
+    summary: HostDpfSnapshot,
+    node: Option<DPUNode>,
+    devices: BTreeMap<String, DPUDevice>,
+    dpus: Vec<DPU>,
+}
+
 impl<R: DpuNodeRepository + DpuDeviceRepository + DpuRepository, L> DpfSdk<R, L> {
     /// Read a curated snapshot of the DPUNode, DPUDevices, and DPUs for a
     /// single host. `node_name` is the full `DPUNode` CR name (e.g.
@@ -4697,6 +4856,10 @@ impl<R: DpuNodeRepository + DpuDeviceRepository + DpuRepository, L> DpfSdk<R, L>
     /// yet) are silently skipped — the resulting snapshot reflects what's
     /// currently in K8s.
     pub async fn snapshot_host(&self, node_name: &str) -> Result<HostDpfSnapshot, DpfError> {
+        Ok(self.read_host_snapshot(node_name).await?.summary)
+    }
+
+    async fn read_host_snapshot(&self, node_name: &str) -> Result<HostSnapshotResources, DpfError> {
         let node = DpuNodeRepository::get(&*self.repo, node_name, &self.namespace).await?;
 
         let device_refs: Vec<String> = node
@@ -4716,10 +4879,13 @@ impl<R: DpuNodeRepository + DpuDeviceRepository + DpuRepository, L> DpfSdk<R, L>
 
         let mut dpu_devices = Vec::with_capacity(device_refs.len());
         let mut dpus = Vec::with_capacity(device_refs.len());
+        let mut device_resources = BTreeMap::new();
+        let mut dpu_resources = Vec::with_capacity(device_refs.len());
         for device_ref in &device_refs {
             if let Some(dev) =
                 DpuDeviceRepository::get(&*self.repo, device_ref, &self.namespace).await?
             {
+                device_resources.insert(device_ref.clone(), dev.clone());
                 dpu_devices.push(DpuDeviceSummary {
                     name: dev.metadata.name.clone().unwrap_or_default(),
                     labels: dev.metadata.labels.clone().unwrap_or_default(),
@@ -4737,6 +4903,7 @@ impl<R: DpuNodeRepository + DpuDeviceRepository + DpuRepository, L> DpfSdk<R, L>
                 .unwrap_or(device_ref.as_str());
             let dpu_cr = dpu_cr_name(raw_device_id, dpf_id);
             if let Some(d) = DpuRepository::get(&*self.repo, &dpu_cr, &self.namespace).await? {
+                dpu_resources.push(d.clone());
                 dpus.push(DpuSummary {
                     name: d.metadata.name.clone().unwrap_or_default(),
                     labels: d.metadata.labels.clone().unwrap_or_default(),
@@ -4760,10 +4927,15 @@ impl<R: DpuNodeRepository + DpuDeviceRepository + DpuRepository, L> DpfSdk<R, L>
             }
         }
 
-        Ok(HostDpfSnapshot {
-            dpu_node,
-            dpu_devices,
-            dpus,
+        Ok(HostSnapshotResources {
+            summary: HostDpfSnapshot {
+                dpu_node,
+                dpu_devices,
+                dpus,
+            },
+            node,
+            devices: device_resources,
+            dpus: dpu_resources,
         })
     }
 }
@@ -4874,6 +5046,7 @@ impl<R: DpuRepository + DpuDeploymentRepository + DpuServiceTemplateRepository, 
                     dpu_name,
                     deployment = %deployment_name,
                     target_source = %mismatch.target_source,
+                    mismatch = %mismatch,
                     "DPU does not match its owning DPUDeployment"
                 );
                 Ok(true)
@@ -5347,6 +5520,195 @@ mod tests {
         );
     }
 
+    /// Verifies the opt-in chains DHCP on every retained static VF without touching other entries.
+    #[test]
+    fn dhcp_on_all_static_vfs_chains_every_retained_static_vf() {
+        let legacy = build_effective_dpu_interfaces(16, None);
+        let extended = with_dhcp_on_all_static_vfs(legacy.clone());
+
+        // VF8 through VF13 gain a DHCP endpoint: 9 legacy DHCP endpoints become 15.
+        assert_eq!(interface_counts(&legacy), (14, 18, 18, 9, 1));
+        assert_eq!(interface_counts(&extended), (14, 18, 18, 15, 1));
+        for vf_id in 0..=13 {
+            let name = format!("pf0vf{vf_id}");
+            let interface = extended
+                .iter()
+                .find(|interface| interface.name == name)
+                .expect("static VF should be present");
+            let chains = interface
+                .chained_svc_if
+                .as_ref()
+                .expect("VF should chain services");
+            assert!(chains.contains(&(DOCA_HBN_SERVICE_NAME.to_string(), format!("{name}_if"))));
+            assert!(
+                chains.contains(&(DHCP_SERVER_SERVICE_NAME.to_string(), format!("d_{name}_if"))),
+                "{name} should chain the DHCP server"
+            );
+        }
+
+        // Physical ports and PFs are unchanged, and applying the opt-in twice adds nothing.
+        for (before, after) in legacy.iter().zip(&extended) {
+            if !matches!(before.iface_type, DpuServiceInterfaceTemplateType::Vf) {
+                assert_eq!(before, after);
+            }
+        }
+        assert_eq!(with_dhcp_on_all_static_vfs(extended.clone()), extended);
+    }
+
+    /// Verifies the opt-in respects the provisioned VF count and leaves intercept inventories alone.
+    #[test]
+    fn dhcp_on_all_static_vfs_follows_inventory_it_is_given() {
+        // With eight hardware VFs, only VF0 through VF7 exist and already have DHCP.
+        let eight = build_effective_dpu_interfaces(8, None);
+        assert_eq!(with_dhcp_on_all_static_vfs(eight.clone()), eight);
+
+        // A configured intercept inventory already chains DHCP on every selected VF.
+        let topology = configured_topology();
+        let configured = build_effective_dpu_interfaces(16, Some(&topology));
+        assert_eq!(with_dhcp_on_all_static_vfs(configured.clone()), configured);
+    }
+
+    /// Verifies the extra DHCP endpoints must fit the legacy pool, so a too-small pool fails at
+    /// startup instead of leaving DHCP pods without SFs on the DPU.
+    #[test]
+    fn dhcp_on_all_static_vfs_must_fit_legacy_sf_pool() {
+        let interfaces = with_dhcp_on_all_static_vfs(build_deployment_dpu_interfaces(
+            DpuDeploymentType::Bf3,
+            16,
+            None,
+        ));
+        assert!(calculate_pf_total_sf(&interfaces, None, DEFAULT_PF_TOTAL_SF_RESERVED, 0).is_err());
+        assert_eq!(calculate_pf_total_sf(&interfaces, None, 40, 0).unwrap(), 40);
+    }
+
+    /// Verifies the VF14/VF15 opt-in claims each missing VF in order with HBN and DHCP, without
+    /// touching any other entry.
+    #[test]
+    fn static_vfs_through_vf15_claims_vf14_and_vf15_in_order() {
+        let legacy = with_dhcp_on_all_static_vfs(build_effective_dpu_interfaces(16, None));
+        let extended = with_static_vfs_through_vf15(legacy.clone(), 16);
+
+        // Two VFs gain one HBN and one DHCP endpoint each: 18 HBN become 20, 15 DHCP become 17.
+        assert_eq!(interface_counts(&legacy), (14, 18, 18, 15, 1));
+        assert_eq!(interface_counts(&extended), (16, 20, 20, 17, 1));
+
+        // VF14 and VF15 follow VF13 directly and use the intercept-bridging endpoint names.
+        let names: Vec<_> = extended
+            .iter()
+            .map(|interface| interface.name.as_str())
+            .collect();
+        let vf13 = names
+            .iter()
+            .position(|name| *name == "pf0vf13")
+            .expect("static VF13 should be present");
+        assert_eq!(&names[vf13..vf13 + 3], ["pf0vf13", "pf0vf14", "pf0vf15"]);
+        for vf_id in 14..=15 {
+            let name = format!("pf0vf{vf_id}");
+            let interface = extended
+                .iter()
+                .find(|interface| interface.name == name)
+                .expect("claimed VF should be present");
+            assert!(matches!(
+                interface.iface_type,
+                DpuServiceInterfaceTemplateType::Vf
+            ));
+            assert_eq!((interface.pf_id, interface.vf_id), (0, i64::from(vf_id)));
+            assert_eq!(
+                interface.chained_svc_if,
+                Some(vec![
+                    (DOCA_HBN_SERVICE_NAME.to_string(), format!("{name}_if")),
+                    (DHCP_SERVER_SERVICE_NAME.to_string(), format!("d_{name}_if")),
+                ])
+            );
+        }
+
+        // Every pre-existing entry is unchanged, and applying the opt-in twice adds nothing.
+        let without_claimed: Vec<_> = extended
+            .iter()
+            .filter(|interface| interface.name != "pf0vf14" && interface.name != "pf0vf15")
+            .cloned()
+            .collect();
+        assert_eq!(without_claimed, legacy);
+        assert_eq!(with_static_vfs_through_vf15(extended.clone(), 16), extended);
+    }
+
+    /// Verifies the VF14/VF15 opt-in follows the provisioned VF count, stops at VF15, and leaves
+    /// inventories without the static layout alone.
+    #[test]
+    fn static_vfs_through_vf15_follows_inventory_it_is_given() {
+        value_scenarios!(
+            run = |num_of_vfs| interface_counts(&with_static_vfs_through_vf15(
+                build_effective_dpu_interfaces(num_of_vfs, None),
+                num_of_vfs,
+            ));
+            "hardware without VF14" {
+                // VF14 does not exist, so nothing is claimed.
+                8 => (8, 12, 12, 9, 1),
+                14 => (14, 18, 18, 9, 1),
+            }
+
+            "hardware with VF14 only" {
+                15 => (15, 19, 19, 10, 1),
+            }
+
+            "default and maximum VF population" {
+                // VF15 is the highest claimed VF, matching the intercept-bridging bound.
+                16 => (16, 20, 20, 11, 1),
+                126 => (16, 20, 20, 11, 1),
+            }
+        );
+
+        // A configured intercept inventory has no static VF entries and stays unchanged.
+        let topology = configured_topology();
+        let configured = build_effective_dpu_interfaces(16, Some(&topology));
+        assert_eq!(
+            with_static_vfs_through_vf15(configured.clone(), 16),
+            configured
+        );
+    }
+
+    /// Verifies VF14 and VF15 stay below HBN's interface limit and must fit the legacy pool, so a
+    /// too-small pool fails at startup instead of leaving services without SFs on the DPU.
+    #[test]
+    fn static_vfs_through_vf15_fits_hbn_limit_and_must_fit_legacy_sf_pool() {
+        for (deployment_type, hbn, endpoints) in [
+            (DpuDeploymentType::Bf3, 19, 37),
+            (DpuDeploymentType::Bf4Generic, 20, 38),
+        ] {
+            let interfaces = with_static_vfs_through_vf15(
+                with_dhcp_on_all_static_vfs(build_deployment_dpu_interfaces(
+                    deployment_type,
+                    16,
+                    None,
+                )),
+                16,
+            );
+            let (_, _, hbn_count, dhcp_count, fmds_count) = interface_counts(&interfaces);
+            assert_eq!(hbn_count, hbn, "{deployment_type:?}");
+            assert!(
+                hbn_count <= MAX_HBN_SERVICE_INTERFACES,
+                "{deployment_type:?}"
+            );
+            assert_eq!(
+                hbn_count + dhcp_count + fmds_count,
+                endpoints,
+                "{deployment_type:?}"
+            );
+
+            let endpoints = u32::try_from(endpoints).unwrap();
+            assert!(
+                calculate_pf_total_sf(&interfaces, None, endpoints - 1, 0).is_err(),
+                "{deployment_type:?}"
+            );
+            assert_eq!(
+                calculate_pf_total_sf(&interfaces, None, endpoints, 0).unwrap(),
+                endpoints,
+                "{deployment_type:?}"
+            );
+            assert_eq!(calculate_pf_total_sf(&interfaces, None, 48, 0).unwrap(), 48);
+        }
+    }
+
     /// Verifies configured intercept bridging is the complete PF/VF inventory and service policy.
     #[test]
     fn effective_configured_inventory_replaces_static_pf_and_vf_entries() {
@@ -5476,8 +5838,8 @@ mod tests {
     /// Verifies complete slots and endpoint reservations obey independent HBN, SF and platform limits.
     /// Sharing a slot cannot hide endpoint SF demand. GB200 must reject excessive managed
     /// commitment while preserving disabled-service reserve compatibility.
-    /// Astra accepts chained SF consumers but rejects direct consumers to preserve its profile.
-    /// Namespace qualification cannot bypass local SF rejection or misclassify external attachments.
+    /// Astra counts chained SFs, fixed slot DHCP SFs, and additional direct local SF consumers once.
+    /// Namespace qualification must preserve local SF demand without misclassifying other NAD references.
     #[test]
     fn service_vpc_capacity_validates_complete_inventory() {
         // Keep one complete builder fixture for capacity rows and custom direct-SF consumers.
@@ -5557,13 +5919,14 @@ mod tests {
             };
             // Yields is the final PF_TOTAL_SF, after validation.
             // Managed demand is base SFs + 2 * slot_count + active_limit + extra.
-            // The base is 27 for BF3, 28 for generic BF4, or 7 for this intercept topology.
+            // BF3 and generic BF4 use bases of 27 and 28 SFs, or 7 with this intercept topology.
             // Each slot adds one HBN SF and one DHCP SF; active_limit reserves endpoint SFs.
-            // Without intercept bridging, demand must fit in pool, and Yields is pool.
-            // With intercept bridging, pool is spare capacity, so Yields is demand + pool.
+            // BF3 and generic BF4 return pool without intercept bridging (demand must fit inside it),
+            // or demand + pool with intercept bridging (pool is additional spare capacity).
             // Example: BF3 with intercept, five slots, five endpoint reservations, two extra
             // SFs, and pool 30 yields 7 + (2 * 5) + 5 + 2 + 30 = 54.
             // GB200 always yields 128 after its fixed-profile capacity checks pass.
+            // Astra ignores pool and uses a 40-SF topology-free base or 19-SF intercept base.
             "service capacity" {
                 // Disabled counts preserve the 30-SF flavor without recounting ordinary DHCP/FMDS SFs.
                 (DpuDeploymentType::Bf3, 0, 0, 0, 30, 126, false) => Yields(30),
@@ -5619,8 +5982,33 @@ mod tests {
                 (DpuDeploymentType::Bf3Gb200, 0, 0, 0, 122, 126, true) => Yields(128),
                 // Positive independent headroom disables that exception even with no service slots.
                 (DpuDeploymentType::Bf3Gb200, 0, 0, 1, 121, 126, true) => Fails,
-                // Astra remains excluded even with scoped selectors and ample reserve.
-                (DpuDeploymentType::Bf4Astra, 1, 1, 0, 126, 126, false) => Fails,
+            }
+
+            "Astra capacity" {
+                // Zero settings retain the 40-SF profile and ignore both generic reserve and ceiling.
+                (DpuDeploymentType::Bf4Astra, 0, 0, 0, u32::MAX, 0, false) => Yields(40),
+                // A dormant slot commits exactly one HBN and one DHCP SF.
+                (DpuDeploymentType::Bf4Astra, 1, 0, 0, 0, 42, false) => Yields(42),
+                // Multiple slots, endpoints, and independent headroom each contribute once.
+                (DpuDeploymentType::Bf4Astra, 5, 5, 2, 0, 57, false) => Yields(57),
+                // The same reservations extend the sparse topology's 19-SF Astra commitment.
+                (DpuDeploymentType::Bf4Astra, 5, 5, 2, u32::MAX, 36, true) => Yields(36),
+                // Fixed slot capacity must fit the declared per-PF SF and BAR envelope.
+                (DpuDeploymentType::Bf4Astra, 1, 0, 0, 0, 41, false) => FailsWith(
+                    "configuration error: Bf4Astra requires PF_TOTAL_SF=42 (688128 KiB SF BAR per PF), exceeding the SF ceiling 41 (671744 KiB per PF)".to_string()
+                ),
+                // Independent headroom is usable without slots when the enlarged pool fits.
+                (DpuDeploymentType::Bf4Astra, 0, 0, 1, 0, 41, false) => Yields(41),
+                // Headroom alone cannot bypass Astra's ceiling with slots disabled.
+                (DpuDeploymentType::Bf4Astra, 0, 0, 1, 0, 40, false) => Fails,
+                // Endpoint admission remains unusable without a provisioned VPC slot.
+                (DpuDeploymentType::Bf4Astra, 0, 1, 0, 0, 126, false) => Fails,
+                // Reservation overflow rejects before adding any topology commitment.
+                (DpuDeploymentType::Bf4Astra, 1, 1, u32::MAX, 0, 126, false) => FailsWith(
+                    "configuration error: DPF managed SF reservation exceeds u32".to_string()
+                ),
+                // A representable reservation must still reject overflow when Astra's base is added.
+                (DpuDeploymentType::Bf4Astra, 0, 0, u32::MAX, 0, 126, false) => Fails,
             }
         );
 
@@ -5670,32 +6058,74 @@ mod tests {
             }
         }
 
+        // Additional direct SF consumers remain supported beside fixed slot DHCP listeners.
+        for (deployment_type, expected_sf_total) in [
+            // Generic BF4 fits its 28 base SFs, two slot SFs, and one direct SF in the legacy pool.
+            (DpuDeploymentType::Bf4Generic, 31),
+            // Astra adds both slot SFs and the direct consumer to its 40-SF base instead of using the generic pool.
+            (DpuDeploymentType::Bf4Astra, 43),
+        ] {
+            let mut slot_config = capacity_config((deployment_type, 1, 0, 0, 31, 126, false))
+                .build()
+                .expect("one complete dormant slot");
+            slot_config
+                .services
+                .iter_mut()
+                .find(|service| service.name == DHCP_SERVER_SERVICE_NAME)
+                .expect("slot configuration contains DHCP")
+                .interfaces
+                .push(crate::ServiceInterface {
+                    name: "direct_dhcp_if".to_string(), // Distinct from the fixed slot listener.
+                    network: "mybrsfc-dhcp".to_string(), // Known local SF NAD without a service chain.
+                });
+
+            // Check each profile's accepted total after adding the direct consumer.
+            let resolved = resolve_initialization_inventory(&slot_config, None)
+                .expect("an additional direct listener must fit its declared SF capacity");
+            assert_eq!(
+                resolved.pf_total_sf, expected_sf_total,
+                "{deployment_type:?}"
+            );
+        }
+
         // Ordinary Astra DHCP/FMDS SF consumers are already committed by their service chains.
         let astra_input = (DpuDeploymentType::Bf4Astra, 0, 0, 0, 30, 126, false);
         let astra_config = capacity_config(astra_input)
             .build()
             .expect("Astra must accept already-chained DHCP and FMDS SF consumers");
 
-        for (network, veth_shadow, expected_network) in [
-            // Logical SF references must reject an endpoint absent from the service chains.
-            ("mybrsfc-dhcp", false, None),
-            // Literal rendered SF references must enforce the same direct SF-consumer boundary.
-            ("mybrsfc-dhcp-bf4astra", false, None),
+        for (network, veth_shadow, expected_network, expected_sf_total) in [
+            // A logical local SF reference adds one consumer outside the service chains.
+            ("mybrsfc-dhcp", false, "mybrsfc-dhcp-bf4astra", 41),
+            // A rendered local SF reference must reserve the same single SF.
+            ("mybrsfc-dhcp-bf4astra", false, "mybrsfc-dhcp-bf4astra", 41),
             // A local Veth logical name takes precedence over another NAD's rendered SF name.
             (
                 "mybrsfc-dhcp-bf4astra",
                 true,
-                Some("mybrsfc-dhcp-bf4astra-bf4astra"),
+                "mybrsfc-dhcp-bf4astra-bf4astra",
+                40,
             ),
-            // An explicit local namespace cannot bypass rejection of the rendered SF attachment.
-            ("test-namespace/mybrsfc-dhcp-bf4astra", false, None),
+            // A qualified local SF reference must reserve capacity in the target namespace.
+            (
+                "test-namespace/mybrsfc-dhcp-bf4astra",
+                false,
+                "test-namespace/mybrsfc-dhcp-bf4astra",
+                41,
+            ),
             // Qualified references stay literal even when a bare logical Veth name shadows the SF name.
-            ("test-namespace/mybrsfc-dhcp-bf4astra", true, None),
+            (
+                "test-namespace/mybrsfc-dhcp-bf4astra",
+                true,
+                "test-namespace/mybrsfc-dhcp-bf4astra",
+                41,
+            ),
             // Another namespace's attachment has no local NAD type and must retain its literal reference.
             (
                 "other-namespace/mybrsfc-dhcp-bf4astra",
                 false,
-                Some("other-namespace/mybrsfc-dhcp-bf4astra"),
+                "other-namespace/mybrsfc-dhcp-bf4astra",
+                40,
             ),
         ] {
             // Clone the complete inventory; the added listener's network is the variable under test.
@@ -5720,46 +6150,33 @@ mod tests {
                 });
             }
             // The builder lacks a namespace; use the same namespace-aware resolver as SDK initialization.
-            let result = capacity_config(astra_input)
+            let config = capacity_config(astra_input)
                 .services(services)
                 .build()
-                .and_then(|config| {
-                    resolve_initialization_inventory(&config, Some(TEST_NAMESPACE))?;
-                    Ok(config)
-                });
+                .expect("direct SF, Veth, and external references are supported");
+            let resolved = resolve_initialization_inventory(&config, Some(TEST_NAMESPACE))
+                .expect("the declared local SF demand must fit");
 
-            // Known local SF attachments reject; accepted Veth or external references keep their rendered network.
-            if let Some(expected_network) = expected_network {
-                let config = result.expect(
-                    "a Veth or external attachment must not consume declared local SF capacity",
-                );
+            // Local SF references add one SF; Veth and unclassified external references add none.
+            assert_eq!(resolved.pf_total_sf, expected_sf_total, "{network}");
 
-                // Accepted capacity must agree with the network actually rendered for this listener.
-                let suffix = deployment_cr_suffix(config.deployment_type);
-                let nad_rename = service_nad_renames(&config.services, suffix);
-                let dhcp = config
-                    .services
-                    .iter()
-                    .find(|service| service.name == DHCP_SERVER_SERVICE_NAME)
-                    .expect("complete fixture includes DHCP");
-                let rendered =
-                    build_service_configuration(dhcp, TEST_NAMESPACE, suffix, &nad_rename);
-                let listener = rendered
-                    .spec
-                    .interfaces
-                    .expect("DHCP interfaces exist")
-                    .into_iter()
-                    .find(|interface| interface.name == "direct_dhcp_if")
-                    .expect("direct listener is rendered");
-                assert_eq!(listener.network, expected_network);
-            } else {
-                assert!(matches!(
-                    result,
-                    Err(DpfError::ConfigError(message))
-                        if message
-                            == "BF4 Astra does not support direct SF-NAD consumers outside service chains"
-                ));
-            }
+            // Capacity must agree with the network actually rendered for this listener.
+            let suffix = deployment_cr_suffix(config.deployment_type);
+            let nad_rename = service_nad_renames(&config.services, suffix);
+            let dhcp = config
+                .services
+                .iter()
+                .find(|service| service.name == DHCP_SERVER_SERVICE_NAME)
+                .expect("complete fixture includes DHCP");
+            let rendered = build_service_configuration(dhcp, TEST_NAMESPACE, suffix, &nad_rename);
+            let listener = rendered
+                .spec
+                .interfaces
+                .expect("DHCP interfaces exist")
+                .into_iter()
+                .find(|interface| interface.name == "direct_dhcp_if")
+                .expect("direct listener is rendered");
+            assert_eq!(listener.network, expected_network, "{network}");
         }
     }
 
@@ -6472,6 +6889,18 @@ mod tests {
 
     #[async_trait]
     impl DpuServiceRepository for SdkMock {
+        async fn list_by_selector(
+            &self,
+            ns: &str,
+            selector: &str,
+        ) -> Result<Vec<DPUService>, DpfError> {
+            Ok(DpuServiceRepository::list(self, ns)
+                .await?
+                .into_iter()
+                .filter(|service| Self::matches_selector(service, Some(selector)))
+                .collect())
+        }
+
         async fn get(&self, name: &str, ns: &str) -> Result<Option<DPUService>, DpfError> {
             Ok(self
                 .services
@@ -8015,6 +8444,7 @@ mod tests {
         let info = DpuNodeInfo {
             node_id: "host-001".to_string(),
             host_bmc_ip: "10.0.0.1".parse().unwrap(),
+            host_machine_id: "host-machine-001".to_string(),
             device_ids: vec!["dpu-001".to_string(), "dpu-002".to_string()],
             deployment_type: DpuDeploymentType::Bf3,
         };
@@ -8072,6 +8502,7 @@ mod tests {
         let info = DpuNodeInfo {
             node_id: "host-001".to_string(),
             host_bmc_ip: "10.0.0.1".parse().unwrap(),
+            host_machine_id: "host-machine-001".to_string(),
             device_ids: vec!["dpu-001".to_string()],
             deployment_type: DpuDeploymentType::Bf3,
         };
@@ -8141,6 +8572,30 @@ mod tests {
                 (deployment_label.to_string(), "true".to_string()),
             ]))
         }
+    }
+
+    /// Merging DPUNode labels sends a merge patch naming only the given labels,
+    /// so Kubernetes keeps every other label on the node.
+    #[tokio::test]
+    async fn merge_dpu_node_labels_patches_only_given_labels() {
+        let mock = SdkMock::new();
+        let sdk = DpfSdkBuilder::new(mock.clone(), TEST_NAMESPACE, String::new())
+            .with_labeler(TestLabeler)
+            .build_without_resources()
+            .await
+            .unwrap();
+
+        sdk.merge_dpu_node_labels(
+            "node-host-001",
+            BTreeMap::from([("test/host".to_string(), "stable".to_string())]),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            *mock.node_patches.read().unwrap(),
+            vec![json!({ "metadata": { "labels": { "test/host": "stable" } } })]
+        );
     }
 
     /// Builds the existing DPUNode used to exercise a deployment label
@@ -8399,6 +8854,7 @@ mod tests {
         let info = DpuNodeInfo {
             node_id: "host-001".to_string(),
             host_bmc_ip: "10.0.0.1".parse().unwrap(),
+            host_machine_id: "host-machine-001".to_string(),
             device_ids: vec!["dpu-001".to_string()],
             deployment_type: DpuDeploymentType::Bf3,
         };
@@ -8425,6 +8881,7 @@ mod tests {
         let info = DpuNodeInfo {
             node_id: "host-001".to_string(),
             host_bmc_ip: "10.0.0.1".parse().unwrap(),
+            host_machine_id: "host-machine-001".to_string(),
             device_ids: vec!["dpu-001".to_string()],
             deployment_type: DpuDeploymentType::Bf3,
         };
@@ -9312,7 +9769,10 @@ mod tests {
             .services
             .read()
             .unwrap()
-            .get(&SdkMock::ns_key(TEST_NAMESPACE, "detached-service"))
+            .get(&SdkMock::ns_key(
+                &desired_service.namespace,
+                "detached-service",
+            ))
             .cloned()
             .expect("created service must be stored");
         let stored_document = serde_json::to_value(stored_service).unwrap();
@@ -9324,7 +9784,7 @@ mod tests {
 
         // Reread through the public SDK operation to prove persistence preserves both omissions.
         let persisted_service = sdk
-            .get_dpu_service("detached-service")
+            .get_dpu_service("detached-service", &desired_service.namespace)
             .await
             .unwrap()
             .expect("created service must be observable");
@@ -9378,17 +9838,20 @@ mod tests {
             .unwrap();
         let service = test_dpu_service("extension-service");
 
-        // Creation rewrites the caller's namespace and retains every detached contract field.
+        // Creation preserves the requested namespace even when the SDK uses another namespace.
         let created = sdk.create_dpu_service(&service).await.unwrap();
         assert_eq!(created.name.as_deref(), Some("extension-service"));
-        assert_eq!(created.namespace.as_deref(), Some(TEST_NAMESPACE));
+        assert_eq!(
+            created.namespace.as_deref(),
+            Some(service.namespace.as_str())
+        );
         assert_eq!(created.uid.as_deref(), Some("created-service-uid"));
         assert_eq!(created.resource_version.as_deref(), Some("1"));
         let resource = mock
             .services
             .read()
             .unwrap()
-            .get(&SdkMock::ns_key(TEST_NAMESPACE, "extension-service"))
+            .get(&SdkMock::ns_key(&service.namespace, "extension-service"))
             .cloned()
             .unwrap();
         assert_eq!(
@@ -9399,7 +9862,7 @@ mod tests {
                 "metadata": {
                     "labels": {"nico/extension-service-id": "id"},
                     "name": "extension-service",
-                    "namespace": TEST_NAMESPACE,
+                    "namespace": service.namespace,
                     "resourceVersion": "1",
                     "uid": "created-service-uid",
                 },
@@ -9431,9 +9894,17 @@ mod tests {
             })
         );
 
+        // A lookup in the SDK's default namespace must not observe the custom resource.
+        assert!(
+            sdk.get_dpu_service("extension-service", TEST_NAMESPACE)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
         // Derive deletion preconditions from the metadata returned by the repository.
         let observed = sdk
-            .get_dpu_service("extension-service")
+            .get_dpu_service("extension-service", &service.namespace)
             .await
             .unwrap()
             .expect("created service can be observed");
@@ -9448,12 +9919,12 @@ mod tests {
         mock.services
             .write()
             .unwrap()
-            .get_mut(&SdkMock::ns_key(TEST_NAMESPACE, "extension-service"))
+            .get_mut(&SdkMock::ns_key(&service.namespace, "extension-service"))
             .expect("created service is retained by the mock")
             .metadata
             .deletion_timestamp = Some(terminating_timestamp());
         assert!(
-            sdk.get_dpu_service("extension-service")
+            sdk.get_dpu_service("extension-service", &service.namespace)
                 .await
                 .unwrap()
                 .expect("finalizer-held service can be observed")
@@ -9466,7 +9937,7 @@ mod tests {
             {"op": "add", "path": "/spec/paused", "value": true},
         ]);
         let patched = sdk
-            .patch_dpu_service("extension-service", patch.clone())
+            .patch_dpu_service("extension-service", &service.namespace, patch.clone())
             .await
             .unwrap();
         assert_eq!(patched.paused, Some(true));
@@ -9476,26 +9947,26 @@ mod tests {
             *mock.service_patch.read().unwrap(),
             Some((
                 "extension-service".to_string(),
-                TEST_NAMESPACE.to_string(),
+                service.namespace.clone(),
                 patch,
             ))
         );
 
         // Conditional delete forwards both observed identities before removing the namespaced
         // object.
-        sdk.delete_dpu_service("extension-service", &preconditions)
+        sdk.delete_dpu_service("extension-service", &service.namespace, &preconditions)
             .await
             .unwrap();
         assert_eq!(
             *mock.service_delete_preconditions.read().unwrap(),
             Some((
                 "extension-service".to_string(),
-                TEST_NAMESPACE.to_string(),
+                service.namespace.clone(),
                 preconditions,
             ))
         );
         assert!(
-            sdk.get_dpu_service("extension-service")
+            sdk.get_dpu_service("extension-service", &service.namespace)
                 .await
                 .unwrap()
                 .is_none()
@@ -9659,6 +10130,7 @@ mod tests {
         let info = DpuNodeInfo {
             node_id: "host-001".to_string(),
             host_bmc_ip: "10.0.0.1".parse().unwrap(),
+            host_machine_id: "host-machine-001".to_string(),
             device_ids: vec!["dpu-001".to_string()],
             deployment_type: DpuDeploymentType::Bf3,
         };
@@ -9699,6 +10171,7 @@ mod tests {
         let info = DpuNodeInfo {
             node_id: "host-001".to_string(),
             host_bmc_ip: "10.0.0.1".parse().unwrap(),
+            host_machine_id: "host-machine-001".to_string(),
             device_ids: vec!["dpu-001".to_string()],
             deployment_type: DpuDeploymentType::Bf3,
         };
@@ -10124,6 +10597,7 @@ mod tests {
                 sdk.register_dpu_node(DpuNodeInfo {
                     node_id: "host-001".to_string(),
                     host_bmc_ip: "10.0.0.1".parse().unwrap(),
+                    host_machine_id: "host-machine-001".to_string(),
                     device_ids: vec!["dpu-001".to_string()],
                     deployment_type: DpuDeploymentType::Bf3,
                 })
@@ -10309,6 +10783,10 @@ mod tests {
 
         let mismatch = dpu_mismatch(TEST_NAMESPACE, &dpu, &deployment).expect("outdated");
         assert_eq!(mismatch.target_source, "bf-software-new");
+        assert_eq!(
+            mismatch.to_string(),
+            "expected provisioning source bf-software-new, found bf-software-old"
+        );
     }
 
     #[test]
@@ -10321,6 +10799,10 @@ mod tests {
 
         let mismatch = dpu_mismatch(TEST_NAMESPACE, &dpu, &deployment).expect("outdated");
         assert_eq!(mismatch.target_source, "bf-software-abc");
+        assert_eq!(
+            mismatch.to_string(),
+            "expected dpuFlavor new-flavor, found test-flavor"
+        );
     }
 
     /// The DPU CRD requires exactly one provisioning source. A deployment that

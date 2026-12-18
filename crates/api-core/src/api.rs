@@ -30,7 +30,7 @@ use ::rpc::protos::dns::{
 };
 use ::rpc::protos::{measured_boot as measured_boot_pb, mlx_device as mlx_device_pb};
 use bmc_backend::{BackendBmc, BmcConnectError, BmcConnector};
-use bmc_runtime::{ConnectedBmc, DriverConnector};
+use bmc_runtime::{ConnectedBmc, DriverConnector, ExploredConnectError};
 use carbide_ib_fabric::ib::IBFabricManager;
 use carbide_machine_controller::dpf::DpfOperations;
 use carbide_machine_controller::io::MachineStateControllerIO;
@@ -78,7 +78,8 @@ use crate::{CarbideError, CarbideResult};
 pub(crate) struct RequestReceivedAt(pub(crate) tokio::time::Instant);
 
 /// Records request arrival before authorization and business admission. The
-/// listener installs this outermost; firmware reads consume the extension.
+/// listener installs this outermost; firmware reads and force-delete preparation
+/// consume the extension.
 fn record_grpc_receipt<B>(mut request: axum::extract::Request<B>) -> axum::extract::Request<B> {
     request
         .extensions_mut()
@@ -87,7 +88,7 @@ fn record_grpc_receipt<B>(mut request: axum::extract::Request<B>) -> axum::extra
 }
 
 /// Builds the listener's receipt layer independently of admission configuration.
-/// Firmware reads consume its stamp even when admission is disabled.
+/// Opted-in handlers consume its stamp even when admission is disabled.
 pub(crate) fn grpc_receipt_layer<B>() -> tower::util::MapRequestLayer<
     impl Fn(axum::extract::Request<B>) -> axum::extract::Request<B> + Clone,
 > {
@@ -337,9 +338,11 @@ impl Forge for Api {
 
     async fn cancel_vpc_creation(
         &self,
-        request: Request<rpc::CancelVpcCreationRequest>,
+        _request: Request<rpc::CancelVpcCreationRequest>,
     ) -> Result<Response<rpc::CancelVpcCreationResponse>, Status> {
-        crate::handlers::vpc::cancel_creation(self, request).await
+        Err(Status::unimplemented(
+            "VPC creation cancellation is deprecated",
+        ))
     }
 
     async fn update_vpc(
@@ -3365,6 +3368,13 @@ impl Forge for Api {
         crate::handlers::firmware::delete_host_firmware_config(self, request).await
     }
 
+    async fn set_firmware_baseline(
+        &self,
+        request: Request<rpc::SetFirmwareBaselineRequest>,
+    ) -> Result<Response<rpc::SetFirmwareBaselineResponse>, Status> {
+        crate::handlers::firmware_baseline::set_firmware_baseline(self, request).await
+    }
+
     async fn create_nic_firmware_profile(
         &self,
         request: Request<rpc::CreateNicFirmwareProfileRequest>,
@@ -3426,6 +3436,20 @@ impl Forge for Api {
         request: Request<rpc::GetDesiredNicFirmwareRequest>,
     ) -> Result<Response<rpc::GetDesiredNicFirmwareResponse>, Status> {
         crate::handlers::nic_firmware::get_desired(self, request).await
+    }
+
+    async fn request_nic_firmware_update(
+        &self,
+        request: Request<rpc::RequestNicFirmwareUpdateRequest>,
+    ) -> Result<Response<rpc::NicFirmwareUpdateStatus>, Status> {
+        crate::handlers::nic_firmware::idle::request(self, request).await
+    }
+
+    async fn get_nic_firmware_update_status(
+        &self,
+        request: Request<rpc::GetNicFirmwareUpdateStatusRequest>,
+    ) -> Result<Response<rpc::NicFirmwareUpdateStatus>, Status> {
+        crate::handlers::nic_firmware::idle::status(self, request).await
     }
 
     async fn delete_nic_firmware_profile(
@@ -3909,6 +3933,20 @@ impl Forge for Api {
         crate::handlers::attestation::fail_attestation(self, request).await
     }
 
+    async fn set_attestation_standing_waiver(
+        &self,
+        request: tonic::Request<rpc::SetAttestationStandingWaiverRequest>,
+    ) -> Result<tonic::Response<rpc::AttestationStandingWaiver>, Status> {
+        crate::handlers::attestation::set_attestation_standing_waiver(self, request).await
+    }
+
+    async fn clear_attestation_standing_waiver(
+        &self,
+        request: tonic::Request<MachineId>,
+    ) -> Result<tonic::Response<()>, Status> {
+        crate::handlers::attestation::clear_attestation_standing_waiver(self, request).await
+    }
+
     async fn list_attestation(
         &self,
         request: tonic::Request<rpc::SpdmListAttestationRequest>,
@@ -3921,6 +3959,13 @@ impl Forge for Api {
         request: tonic::Request<rpc::ListMachineAttestationStatusesRequest>,
     ) -> Result<Response<rpc::ListMachineAttestationStatusesResponse>, Status> {
         crate::handlers::attestation::list_machine_attestation_statuses(self, request).await
+    }
+
+    async fn get_machine_attestation_state(
+        &self,
+        request: tonic::Request<MachineId>,
+    ) -> Result<Response<rpc::MachineAttestationState>, Status> {
+        crate::handlers::attestation::get_machine_attestation_state(self, request).await
     }
 
     async fn get_attestation(
@@ -4530,9 +4575,10 @@ pub(crate) fn truncate(mut s: String, len: usize) -> String {
     if s.len() < len || len < 3 {
         return s;
     }
-    s.truncate(len);
-    if s.is_char_boundary(len - 2) {
-        s.replace_range(len - 2..len, "..");
+    let end = s.floor_char_boundary(len);
+    s.truncate(end);
+    if end >= 2 && s.is_char_boundary(end - 2) {
+        s.replace_range(end - 2..end, "..");
     }
     s
 }
@@ -4600,8 +4646,15 @@ impl Api {
             .await
             .map_err(|error| match error {
                 BmcConnectError::Report(error) => error,
-                BmcConnectError::Libredfish(error) => CarbideError::internal(error.to_string()),
-                BmcConnectError::Drivers(error) => CarbideError::internal(error.to_string()),
+                BmcConnectError::Drivers(ExploredConnectError::Reference(error)) => {
+                    CarbideError::internal(error.to_string())
+                }
+                BmcConnectError::Libredfish(error) => {
+                    CarbideError::BmcConnection(error.to_string())
+                }
+                BmcConnectError::Drivers(ExploredConnectError::Connect(error)) => {
+                    CarbideError::BmcConnection(error.to_string())
+                }
             })
     }
 
@@ -4745,5 +4798,10 @@ mod tests {
         let s = "hello world".to_string();
         let len = 10;
         assert_eq!(truncate(s, len), "hello wo..");
+    }
+
+    #[test]
+    fn truncate_cuts_at_a_character_boundary() {
+        assert_eq!(truncate("aaaaaaaaaé".to_string(), 10), "aaaaaaa..");
     }
 }

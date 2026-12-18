@@ -18,7 +18,8 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
-use carbide_uuid::nvlink::NvLinkDomainId;
+use carbide_uuid::device::DeviceId;
+use carbide_uuid::nvlink::NvLinkFabricId;
 use carbide_uuid::rack::{RackId, RackProfileId};
 use carbide_uuid::switch::SwitchId;
 use chrono::prelude::*;
@@ -26,6 +27,7 @@ use config_version::{ConfigVersion, Versioned};
 use health_report::{HealthReport, HealthReportApplyMode};
 use mac_address::MacAddress;
 use model::controller_outcome::PersistentStateHandlerOutcome;
+use model::firmware_baseline::FirmwareBaselineScope;
 use model::metadata::Metadata;
 use model::rack::RackFirmwareUpgradeStatus;
 use model::switch::{
@@ -181,6 +183,17 @@ pub async fn find_by_name(conn: impl DbReader<'_>, name: &str) -> DatabaseResult
             ),
         ))
     }
+}
+
+/// Lock one active switch until the caller's transaction completes.
+pub async fn lock_for_update(txn: &mut PgConnection, switch_id: &SwitchId) -> DatabaseResult<bool> {
+    let query = "SELECT id FROM switches WHERE id = $1 AND deleted IS NULL FOR UPDATE";
+    sqlx::query_as::<_, (SwitchId,)>(query)
+        .bind(switch_id)
+        .fetch_optional(txn)
+        .await
+        .map_err(|e| DatabaseError::new(query, e))
+        .map(|row| row.is_some())
 }
 
 pub async fn find_by_id(conn: impl DbReader<'_>, id: &SwitchId) -> DatabaseResult<Option<Switch>> {
@@ -629,7 +642,7 @@ pub async fn update_fabric_manager_status(
 pub async fn update_nvlink_domain_uuid_for_rack(
     txn: &mut PgConnection,
     rack_id: &RackId,
-    nvlink_domain_uuid: NvLinkDomainId,
+    nvlink_domain_uuid: NvLinkFabricId,
 ) -> DatabaseResult<Vec<SwitchId>> {
     sqlx::query_scalar(
         r#"
@@ -652,9 +665,9 @@ pub async fn update_nvlink_domain_uuid_for_rack(
 /// missing or differs from the expected one.
 pub async fn find_racks_with_stale_nvlink_domain_uuid(
     db: impl DbReader<'_>,
-    expected: &[(RackId, NvLinkDomainId)],
+    expected: &[(RackId, NvLinkFabricId)],
 ) -> DatabaseResult<Vec<RackId>> {
-    let (rack_ids, domain_uuids): (Vec<&RackId>, Vec<NvLinkDomainId>) = expected
+    let (rack_ids, domain_uuids): (Vec<&RackId>, Vec<NvLinkFabricId>) = expected
         .iter()
         .map(|(rack_id, domain_uuid)| (rack_id, *domain_uuid))
         .unzip();
@@ -727,9 +740,14 @@ pub async fn final_delete(switch_id: SwitchId, txn: &mut PgConnection) -> Databa
 
     let switch: SwitchId = query
         .bind(switch_id)
-        .fetch_one(txn)
+        .fetch_one(&mut *txn)
         .await
         .map_err(|e| DatabaseError::new("final_delete", e))?;
+    crate::firmware_baseline::delete_assignments(
+        txn,
+        &FirmwareBaselineScope::Device(DeviceId::Switch(switch)),
+    )
+    .await?;
 
     Ok(switch)
 }
@@ -912,6 +930,8 @@ pub struct ReadyControlPlaneSwitchEndpointRow {
     pub switch_id: SwitchId,
     pub rack_id: RackId,
     pub rack_profile_id: Option<RackProfileId>,
+    /// Whether the rack controller recorded this switch as the rack's NMX-C host.
+    pub is_primary: bool,
     pub nvos_ip: IpAddr,
 }
 
@@ -1157,7 +1177,77 @@ pub async fn find_ready_control_plane_configured_switch_endpoints(
     // from hiding an addressed peer in the same rack.
     let sql = format!(
         r#"
-        WITH switch_endpoints AS (
+        WITH switch_endpoints AS ({candidates})
+        SELECT DISTINCT ON (rack_id)
+            switch_id, rack_id, rack_profile_id, is_primary, nvos_ip
+        FROM switch_endpoints
+        WHERE nvos_ip IS NOT NULL
+        ORDER BY rack_id, is_primary DESC, switch_id
+    "#,
+        candidates = ready_control_plane_switch_endpoint_candidates("s.rack_id IS NOT NULL"),
+    );
+
+    sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+        .bind(SWITCH_CONTROLLER_STATE_READY)
+        .bind(FabricManagerState::Ok.as_str())
+        .bind(CONTROL_PLANE_STATE_CONFIGURED)
+        .fetch_all(conn)
+        .await
+        .map_err(|err| {
+            DatabaseError::new(
+                "switch::find_ready_control_plane_configured_switch_endpoints",
+                err,
+            )
+        })
+}
+
+/// Every ready Fabric Manager control-plane switch endpoint among `switch_ids`.
+///
+/// Applies the readiness filter and primary-first NVOS port selection of
+/// [`find_ready_control_plane_configured_switch_endpoints`], but keeps each
+/// qualifying switch so a caller scoping an NVLink Domain can pick among its
+/// declared switches. Switches whose selected port has no address are excluded.
+/// Rows are ordered primary first, then by switch ID, so the first row within
+/// any subset is that subset's preferred endpoint.
+pub async fn find_ready_control_plane_configured_switch_endpoints_by_ids(
+    conn: impl DbReader<'_>,
+    switch_ids: &[SwitchId],
+) -> DatabaseResult<Vec<ReadyControlPlaneSwitchEndpointRow>> {
+    let sql = format!(
+        r#"
+        WITH switch_endpoints AS ({candidates})
+        SELECT switch_id, rack_id, rack_profile_id, is_primary, nvos_ip
+        FROM switch_endpoints
+        WHERE nvos_ip IS NOT NULL
+        ORDER BY is_primary DESC, switch_id
+    "#,
+        candidates = ready_control_plane_switch_endpoint_candidates(
+            "s.rack_id IS NOT NULL AND s.id = ANY($4)"
+        ),
+    );
+
+    sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+        .bind(SWITCH_CONTROLLER_STATE_READY)
+        .bind(FabricManagerState::Ok.as_str())
+        .bind(CONTROL_PLANE_STATE_CONFIGURED)
+        .bind(switch_ids)
+        .fetch_all(conn)
+        .await
+        .map_err(|err| {
+            DatabaseError::new(
+                "switch::find_ready_control_plane_configured_switch_endpoints_by_ids",
+                err,
+            )
+        })
+}
+
+/// One primary-first NVOS endpoint row per ready, control-plane-configured
+/// switch. Binds `$1` = controller state, `$2` = fabric manager state and
+/// `$3` = control-plane addition info; `extra_filter` is ANDed into the WHERE
+/// clause and may bind further parameters from `$4`.
+fn ready_control_plane_switch_endpoint_candidates(extra_filter: &str) -> String {
+    format!(
+        r#"
             SELECT DISTINCT ON (s.id)
                 s.id               AS switch_id,
                 s.rack_id          AS rack_id,
@@ -1175,33 +1265,14 @@ pub async fn find_ready_control_plane_configured_switch_endpoints(
                 ON nvos_mi.mac_address = nvos_esi.mac_address
             LEFT JOIN machine_interface_addresses nvos_mia
                 ON nvos_mia.interface_id = nvos_mi.id
-            WHERE s.rack_id IS NOT NULL
-              AND s.deleted IS NULL
+            WHERE s.deleted IS NULL
               AND s.controller_state->>'state' = $1
               AND s.fabric_manager_status->>'fabric_manager_state' = $2
               AND s.fabric_manager_status->>'addition_info' = $3
+              AND ({extra_filter})
             ORDER BY s.id, {NVOS_ENDPOINT_ORDER}
-        )
-        SELECT DISTINCT ON (rack_id)
-            switch_id, rack_id, rack_profile_id, nvos_ip
-        FROM switch_endpoints
-        WHERE nvos_ip IS NOT NULL
-        ORDER BY rack_id, is_primary DESC, switch_id
-    "#
-    );
-
-    sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
-        .bind(SWITCH_CONTROLLER_STATE_READY)
-        .bind(FabricManagerState::Ok.as_str())
-        .bind(CONTROL_PLANE_STATE_CONFIGURED)
-        .fetch_all(conn)
-        .await
-        .map_err(|err| {
-            DatabaseError::new(
-                "switch::find_ready_control_plane_configured_switch_endpoints",
-                err,
-            )
-        })
+        "#
+    )
 }
 
 pub async fn update_metadata(
@@ -1395,7 +1466,7 @@ mod tests {
     use crate::test_support::switch::create_seeded_discovered;
 
     async fn replace_expected_nvos_macs(
-        txn: &mut PgConnection,
+        txn: &mut crate::Transaction<'_>,
         bmc_mac: MacAddress,
         macs: &[MacAddress],
     ) -> DatabaseResult<()> {
@@ -1456,12 +1527,12 @@ mod tests {
 
         for (name, lower_addresses, higher_addressed, multiple_segments, expected) in cases {
             let mut txn = pool.txn_begin().await?;
-            let switch = create_seeded_discovered(txn.as_mut(), 1, "Switch1").await?;
+            let switch = create_seeded_discovered(&mut txn, 1, "Switch1").await?;
             let bmc_mac = switch.bmc_mac_address.expect("seeded BMC MAC");
 
             crate::rack::create(txn.as_mut(), &rack_id, None, &RackConfig::default(), None).await?;
 
-            replace_expected_nvos_macs(txn.as_mut(), bmc_mac, &[higher_mac, lower_mac]).await?;
+            replace_expected_nvos_macs(&mut txn, bmc_mac, &[higher_mac, lower_mac]).await?;
 
             sqlx::query(
                 "UPDATE switches SET rack_id = $1, controller_state = $2,
@@ -1573,7 +1644,7 @@ mod tests {
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let mut txn = pool.txn_begin().await?;
-        let switch = create_seeded_discovered(txn.as_mut(), 1, "Switch1").await?;
+        let switch = create_seeded_discovered(&mut txn, 1, "Switch1").await?;
         txn.commit().await?;
 
         let mut txn = pool.txn_begin().await?;
@@ -1587,7 +1658,7 @@ mod tests {
         let third_nvos_mac: MacAddress = "44:44:33:33:01:02".parse()?;
 
         replace_expected_nvos_macs(
-            txn.as_mut(),
+            &mut txn,
             bmc_mac,
             &[first_nvos_mac, second_nvos_mac, third_nvos_mac],
         )
@@ -1621,7 +1692,7 @@ mod tests {
         assert_eq!(rows[1].nvos_mac, second_nvos_mac);
         assert!(rows[1].nvos_ip.is_none());
 
-        replace_expected_nvos_macs(txn.as_mut(), bmc_mac, &[third_nvos_mac]).await?;
+        replace_expected_nvos_macs(&mut txn, bmc_mac, &[third_nvos_mac]).await?;
         assert!(
             find_switch_nvos_endpoints_by_ids(txn.as_mut(), &[switch.id])
                 .await?
@@ -1641,7 +1712,7 @@ mod tests {
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let mut txn = pool.txn_begin().await?;
-        let switch = create_seeded_discovered(txn.as_mut(), 1, "Switch1").await?;
+        let switch = create_seeded_discovered(&mut txn, 1, "Switch1").await?;
         let bmc_mac = switch.bmc_mac_address.expect("seeded BMC MAC");
 
         // The seeded NVOS port is already the primary and has a discovered
@@ -1659,7 +1730,7 @@ mod tests {
             lower_mac < primary_mac,
             "the second port must sort before the primary to make the test meaningful"
         );
-        replace_expected_nvos_macs(txn.as_mut(), bmc_mac, &[primary_mac, lower_mac]).await?;
+        replace_expected_nvos_macs(&mut txn, bmc_mac, &[primary_mac, lower_mac]).await?;
 
         // Give the lower port a discovered address so address/family tiebreaks
         // cannot explain the result -- only `is_primary` can.
@@ -1692,7 +1763,7 @@ mod tests {
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let mut txn = pool.txn_begin().await?;
-        let switch = create_seeded_discovered(txn.as_mut(), 1, "Switch1").await?;
+        let switch = create_seeded_discovered(&mut txn, 1, "Switch1").await?;
         let initial_rows = find_switch_nvos_endpoints_by_ids(txn.as_mut(), &[switch.id]).await?;
         let nvos_mac = initial_rows
             .first()
@@ -1849,7 +1920,7 @@ mod tests {
             (23, "deleted rack switch"),
         ] {
             let mut txn = pool.txn_begin().await?;
-            let mut switch = create_seeded_discovered(txn.as_mut(), seed, name).await?;
+            let mut switch = create_seeded_discovered(&mut txn, seed, name).await?;
             sqlx::query("UPDATE switches SET rack_id = $1 WHERE id = $2")
                 .bind(&rack_id)
                 .bind(switch.id)
@@ -1863,8 +1934,8 @@ mod tests {
             txn.commit().await?;
         }
 
-        let first_domain: NvLinkDomainId = "11111111-1111-1111-1111-111111111111".parse()?;
-        let replacement_domain: NvLinkDomainId = "33333333-3333-3333-3333-333333333333".parse()?;
+        let first_domain: NvLinkFabricId = "11111111-1111-1111-1111-111111111111".parse()?;
+        let replacement_domain: NvLinkFabricId = "33333333-3333-3333-3333-333333333333".parse()?;
         let mut txn = pool.txn_begin().await?;
 
         for (scenario, domain_uuid, expected_changes) in [
@@ -1911,8 +1982,8 @@ mod tests {
     async fn stale_rack_domain_lookup_flags_live_switches_missing_the_domain(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let expected_domain: NvLinkDomainId = "11111111-1111-1111-1111-111111111111".parse()?;
-        let other_domain: NvLinkDomainId = "22222222-2222-2222-2222-222222222222".parse()?;
+        let expected_domain: NvLinkFabricId = "11111111-1111-1111-1111-111111111111".parse()?;
+        let other_domain: NvLinkFabricId = "22222222-2222-2222-2222-222222222222".parse()?;
         let mut txn = pool.txn_begin().await?;
 
         for (rack, seed, stored_domain, deleted) in [
@@ -1922,7 +1993,7 @@ mod tests {
             ("rack-deleted", 34, None, true),
             ("rack-unlisted", 35, None, false),
         ] {
-            let mut switch = create_seeded_discovered(txn.as_mut(), seed, rack).await?;
+            let mut switch = create_seeded_discovered(&mut txn, seed, rack).await?;
             sqlx::query("UPDATE switches SET rack_id = $1, nvlink_domain_uuid = $2 WHERE id = $3")
                 .bind(RackId::new(rack))
                 .bind(stored_domain)
@@ -1934,7 +2005,7 @@ mod tests {
             }
         }
 
-        let expected: Vec<(RackId, NvLinkDomainId)> = [
+        let expected: Vec<(RackId, NvLinkFabricId)> = [
             "rack-missing",
             "rack-differing",
             "rack-matching",
@@ -1982,13 +2053,13 @@ mod tests {
         txn.commit().await?;
 
         let mut txn = pool.txn_begin().await?;
-        let matching_switch = create_seeded_discovered(txn.as_mut(), 1, "Switch1").await?;
+        let matching_switch = create_seeded_discovered(&mut txn, 1, "Switch1").await?;
         txn.commit().await?;
         let mut txn = pool.txn_begin().await?;
-        let wrong_fm_switch = create_seeded_discovered(txn.as_mut(), 2, "Switch2").await?;
+        let wrong_fm_switch = create_seeded_discovered(&mut txn, 2, "Switch2").await?;
         txn.commit().await?;
         let mut txn = pool.txn_begin().await?;
-        let other_rack_switch = create_seeded_discovered(txn.as_mut(), 4, "Switch4").await?;
+        let other_rack_switch = create_seeded_discovered(&mut txn, 4, "Switch4").await?;
         txn.commit().await?;
 
         let configured_status = FabricManagerStatus {
@@ -2069,10 +2140,10 @@ mod tests {
         txn.commit().await?;
 
         let mut txn = pool.txn_begin().await?;
-        let secondary_switch = create_seeded_discovered(txn.as_mut(), 1, "Switch1").await?;
+        let secondary_switch = create_seeded_discovered(&mut txn, 1, "Switch1").await?;
         txn.commit().await?;
         let mut txn = pool.txn_begin().await?;
-        let primary_switch = create_seeded_discovered(txn.as_mut(), 2, "Switch2").await?;
+        let primary_switch = create_seeded_discovered(&mut txn, 2, "Switch2").await?;
         txn.commit().await?;
 
         let configured_status = FabricManagerStatus {
@@ -2127,7 +2198,35 @@ mod tests {
         assert_eq!(rack_endpoints.len(), 1);
         assert_eq!(rack_endpoints[0].switch_id, primary_switch.id);
         assert_eq!(rack_endpoints[0].rack_id, rack_id);
+        assert!(rack_endpoints[0].is_primary);
         assert_eq!(rack_endpoints[0].nvos_ip, expected_nvos_ip);
+
+        // The by-ids form keeps every qualifying switch, primary first, and
+        // only among the requested IDs.
+        let candidates = find_ready_control_plane_configured_switch_endpoints_by_ids(
+            txn.as_mut(),
+            &[secondary_switch.id, primary_switch.id],
+        )
+        .await?;
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|row| (row.switch_id, row.is_primary))
+                .collect::<Vec<_>>(),
+            vec![(primary_switch.id, true), (secondary_switch.id, false)]
+        );
+        let only_secondary = find_ready_control_plane_configured_switch_endpoints_by_ids(
+            txn.as_mut(),
+            &[secondary_switch.id],
+        )
+        .await?;
+        assert_eq!(
+            only_secondary
+                .iter()
+                .map(|row| row.switch_id)
+                .collect::<Vec<_>>(),
+            vec![secondary_switch.id]
+        );
 
         let primary_nvos_mac = find_switch_endpoints_by_ids(txn.as_mut(), &[primary_switch.id])
             .await?
@@ -2152,6 +2251,19 @@ mod tests {
             rack_endpoints[0].switch_id, secondary_switch.id,
             "an unaddressed preferred switch must not hide an addressed peer"
         );
+        let candidates = find_ready_control_plane_configured_switch_endpoints_by_ids(
+            txn.as_mut(),
+            &[secondary_switch.id, primary_switch.id],
+        )
+        .await?;
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|row| row.switch_id)
+                .collect::<Vec<_>>(),
+            vec![secondary_switch.id],
+            "an unaddressed switch is excluded from the by-ids candidates"
+        );
         txn.rollback().await?;
 
         Ok(())
@@ -2165,7 +2277,7 @@ mod tests {
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let mut txn = pool.txn_begin().await?;
-        let switch = create_seeded_discovered(txn.as_mut(), 7, "Switch7").await?;
+        let switch = create_seeded_discovered(&mut txn, 7, "Switch7").await?;
         txn.commit().await?;
         let bmc_mac = switch.bmc_mac_address.expect("seeded switch has a BMC MAC");
 
@@ -2367,8 +2479,8 @@ mod tests {
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let mut txn = pool.txn_begin().await?;
-        let live = create_seeded_discovered(txn.as_mut(), 31, "live switch").await?;
-        let mut deleted = create_seeded_discovered(txn.as_mut(), 32, "deleted switch").await?;
+        let live = create_seeded_discovered(&mut txn, 31, "live switch").await?;
+        let mut deleted = create_seeded_discovered(&mut txn, 32, "deleted switch").await?;
         mark_as_deleted(&mut deleted, txn.as_mut()).await?;
         create(
             txn.as_mut(),

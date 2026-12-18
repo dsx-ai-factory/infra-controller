@@ -29,6 +29,7 @@ use std::fmt;
 use std::ops::{Deref, DerefMut};
 
 use carbide_hw_identification::bluefield_bmc::BlueFieldGeneration;
+use carbide_uuid::machine::MachineId;
 use carbide_uuid::network::NetworkSegmentId;
 use instance::config::network::InterfaceFunctionId;
 use mac_address::MacAddress;
@@ -37,6 +38,7 @@ use serde::{Deserialize, Serialize};
 pub mod address_selection_strategy;
 pub mod allocation_type;
 pub mod attestation;
+pub mod attestation_message;
 pub mod attestation_scheduling;
 pub mod bmc_info;
 pub mod bmc_redfish_session;
@@ -59,6 +61,7 @@ pub mod expected_rack_group;
 pub mod expected_switch;
 pub mod extension_service;
 pub mod firmware;
+pub mod firmware_baseline;
 pub mod hardware_dispatch;
 pub mod hardware_info;
 pub mod health;
@@ -168,8 +171,14 @@ pub enum ConfigValidationError {
     #[error("instance cannot connect to multiple storage clusters")]
     StorageClusterInvalid,
 
-    #[error("specified network is not available on the requested host")]
-    NetworkSegmentUnavailableOnHost,
+    /// The host has no address in any prefix of the HostInband segment.
+    #[error(
+        "machine {machine_id} has no interface address in any prefix of HostInband network segment {segment_id}"
+    )]
+    NetworkSegmentUnavailableOnHost {
+        machine_id: MachineId,
+        segment_id: NetworkSegmentId,
+    },
 
     #[error("another instance network config update is already in progress")]
     InstanceNetworkConfigUpdateAlreadyInProgress,

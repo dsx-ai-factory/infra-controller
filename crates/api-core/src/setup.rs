@@ -127,6 +127,9 @@ use crate::logging::service_health_metrics::{
 };
 use crate::machine_update_manager::MachineUpdateManager;
 use crate::measured_boot::metrics_collector::MeasuredBootMetricsCollector;
+use crate::mqtt_state_change_hook::attestation::{
+    AttestationPublisher, AttestationPublisherParams, MAX_PACKET_SIZE,
+};
 use crate::mqtt_state_change_hook::hook::MqttStateChangeHook;
 use crate::mqtt_state_change_hook::republisher::{
     ManagedHostStateRepublisher, ManagedHostStateRepublisherParams,
@@ -261,7 +264,7 @@ fn create_redfish_pool(
     let pool = libredfish::RedfishClientPool::builder()
         .danger_accept_invalid_certs()
         .build()
-        .map_err(CarbideError::from)?;
+        .wrap_err("failed to build the libredfish client pool")?;
 
     // Support deprecated configuration for site_explorer.override_target_ip and
     // override_target_port. Configuration should migrate to site_explorer.bmc_proxy.
@@ -452,31 +455,50 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
         true => carbide_config.ib_fabrics.keys().cloned().collect(),
     };
 
-    // Record which backend allocates each pool's values, or check its saved binding,
-    // before adding any pool values. This also checks pools already in the
-    // database that are no longer in the config. Listen-only replicas check
-    // these bindings and record any missing ones for existing pools, but do
-    // not create pools or add values from the config.
-    let mut txn = db_pool.txn_begin().await?;
     let pool_definition_source = if carbide_config.listen_only {
         PoolDefinitionSource::ListenOnly
     } else {
         PoolDefinitionSource::SeedConfiguration
     };
-    // Production selection remains Integrated-only, including bindings left
-    // behind after their pool disappears from configuration. The lower
-    // registry initialization is also exercised with remote providers in tests.
-    for binding in db::resource_pool::binding::all(txn.as_pgconn()).await? {
-        eyre::ensure!(
-            binding.backend_kind == ResourcePoolBackendKind::Integrated,
-            "resource pool `{}` has a saved gRPC binding; v2.4 requires integrated allocation",
-            binding.pool_name,
-        );
-    }
-    let mut resource_pool_monitor = crate::resource_pool::ResourcePoolMonitor::new(
-        db_pool.clone(),
-        &carbide_config.resource_pool_backends,
-    )?;
+    let fabric_definitions = if ib_config.enabled {
+        crate::resource_pool::ib_fabric_pool_definitions(&carbide_config.ib_fabrics)
+    } else {
+        HashMap::new()
+    };
+    // Resolve provider connections before opening the Core binding transaction.
+    let mut resource_pool_monitor = cancel_token
+        .run_until_cancelled(async {
+            let bindings = db::resource_pool::binding::all(&db_pool).await?;
+            for binding in &bindings {
+                eyre::ensure!(
+                    binding.backend_kind != ResourcePoolBackendKind::Grpc,
+                    "resource pool `{}` has a saved gRPC binding; gRPC allocation requires deployment qualification",
+                    binding.pool_name
+                );
+            }
+            let monitor = crate::resource_pool::ResourcePoolMonitor::prepare(
+                db_pool.clone(),
+                &carbide_config.resource_pool_backends,
+                &pool_config.selections,
+                pool_definition_source,
+                &bindings,
+            )
+            .await?;
+            if let Some(seed_data) = seed_data.as_ref() {
+                monitor
+                    .preflight_new(
+                        &pool_config.selections,
+                        &seed_data.initial_pools,
+                        &fabric_definitions,
+                        &bindings,
+                    )
+                    .await?;
+            }
+            Ok::<_, eyre::Report>(monitor)
+        })
+        .await
+        .ok_or_else(|| eyre::eyre!("resource pool preparation cancelled"))??;
+    let mut txn = db_pool.txn_begin().await?;
     let registry = resource_pool_monitor
         .resolve_registry(
             pool_definition_source,
@@ -559,11 +581,6 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
     }
     txn.commit().await?;
 
-    let fabric_definitions = if ib_config.enabled {
-        crate::resource_pool::ib_fabric_pool_definitions(&carbide_config.ib_fabrics)
-    } else {
-        HashMap::new()
-    };
     resource_pool_monitor
         .register_pools(
             &registry,
@@ -1097,6 +1114,15 @@ fn scoped_service_interface_names(
 ///
 /// Keeping both results behind this seam prevents API service endpoints from drifting from the
 /// interface inventory validated by the DPF SDK.
+/// Returns whether the deployment uses the topology-free static VF inventory, the only inventory
+/// `dhcp_on_all_static_vfs` changes.
+fn uses_static_vf_inventory(
+    deployment_type: DpuDeploymentType,
+    intercept_bridging: Option<&DpfInterceptBridging>,
+) -> bool {
+    intercept_bridging.is_none() && deployment_type != DpuDeploymentType::Bf4Astra
+}
+
 fn build_dpf_interfaces_and_services(
     carbide_config: &CarbideConfig,
     deployment: &DpfDeploymentConfig,
@@ -1112,6 +1138,19 @@ fn build_dpf_interfaces_and_services(
         carbide_config.dpu_config.num_of_vfs,
         intercept_bridging,
     );
+    // Opt-in: give every static VF a DHCP endpoint and claim VF14 and VF15 with HBN and DHCP.
+    // Intercept topologies already chain DHCP on every selected VF, and Astra keeps its own fixed
+    // inventory.
+    let interfaces = if carbide_config.dpf.dhcp_on_all_static_vfs
+        && uses_static_vf_inventory(deployment_type, intercept_bridging)
+    {
+        carbide_dpf::with_static_vfs_through_vf15(
+            carbide_dpf::with_dhcp_on_all_static_vfs(interfaces),
+            carbide_config.dpu_config.num_of_vfs,
+        )
+    } else {
+        interfaces
+    };
     let services = carbide_config
         .dpf
         .resolved_services_for(deployment, deployment_type);
@@ -1147,28 +1186,22 @@ fn build_dpf_interfaces_and_services(
 /// Builds the startup deployment from its effective inventory so operator limits and mandatory
 /// service attachments are validated together. BF4 uses a single `BlueFieldSoftware` source whose
 /// CR carries the complete PSID-to-PLDM mapping.
+///
+/// # Arguments
+/// * `carbide_config` supplies shared topology, service settings, and SF reservations.
+/// * `deployment` supplies provisioning identity and the operator-declared per-PF SF ceiling.
+/// * `deployment_type` selects the platform-specific interface inventory and capacity rules.
+/// * `bluefield_software` supplies BF4 provisioning sources; `None` retains the BF3 BFB path.
+/// * `service_vpc_slots` supplies the same validated slots to services and SDK validation.
+/// * `intercept_bridging` replaces the static PF/VF inventory when configured.
 fn build_dpf_init_config(
     carbide_config: &CarbideConfig,
     deployment: &DpfDeploymentConfig,
     deployment_type: DpuDeploymentType,
     bluefield_software: Option<carbide_dpf::BlueFieldSoftwareParams>,
-    configured_service_vpc_slots: ServiceVpcSlots,
+    service_vpc_slots: ServiceVpcSlots,
     intercept_bridging: Option<&DpfInterceptBridging>,
 ) -> eyre::Result<carbide_dpf::InitDpfResourcesConfig> {
-    // Astra consumes topology-derived endpoints but not generic service-VPC reservations.
-    let (service_vpc_slots, additional_managed_sf, max_active_service_vpc_interfaces_per_dpu) =
-        match deployment_type {
-            DpuDeploymentType::Bf4Astra => (ServiceVpcSlots::default(), 0, 0),
-            DpuDeploymentType::Bf3
-            | DpuDeploymentType::Bf3Gb200
-            | DpuDeploymentType::Bf4Generic => (
-                configured_service_vpc_slots,
-                carbide_config.dpu_config.additional_managed_sf,
-                carbide_config
-                    .dpu_config
-                    .max_active_service_vpc_interfaces_per_dpu,
-            ),
-        };
     let (interfaces, services) = build_dpf_interfaces_and_services(
         carbide_config,
         deployment,
@@ -1186,9 +1219,13 @@ fn build_dpf_init_config(
         .services(services)
         .num_of_vfs(carbide_config.dpu_config.num_of_vfs)
         .pf_total_sf_reserved(carbide_config.dpf.pf_total_sf_reserved)
-        .additional_managed_sf(additional_managed_sf)
+        .additional_managed_sf(carbide_config.dpu_config.additional_managed_sf)
         .service_vpc_slots(service_vpc_slots)
-        .max_active_service_vpc_interfaces_per_dpu(max_active_service_vpc_interfaces_per_dpu)
+        .max_active_service_vpc_interfaces_per_dpu(
+            carbide_config
+                .dpu_config
+                .max_active_service_vpc_interfaces_per_dpu,
+        )
         .max_sf_per_pf(deployment.max_sf_per_pf)
         .interfaces(interfaces)
         .registry_mirrors(carbide_config.dpf.registry_mirrors.clone())
@@ -1207,15 +1244,22 @@ fn build_dpf_init_config(
         builder = builder.proxy(proxy);
     }
     builder.build().map_err(|err| {
-        eyre::eyre!(
+        let context = format!(
             "invalid {} DPF initialization configuration: {err}",
             deployment.deployment_name
-        )
+        );
+        eyre::Report::new(err).wrap_err(context)
     })
 }
 
-/// Validates DPF startup before lazily constructing resources and reconciles the configured IPv4
-/// platform release before returning operations to callers.
+/// Validates DPF startup before lazily constructing resources and reconciles the configured
+/// service-VPC platform release before returning operations to callers.
+///
+/// # Arguments
+/// * `carbide_config` - Site configuration used for DPF validation and explicit family management.
+/// * `platform_helm_version` - Packaged DHCP chart version required for explicit family management.
+/// * `resource_initialization` - Future awaited after validation when DPF is enabled to create
+///   resources.
 async fn initialize_dpf_sdk(
     carbide_config: &CarbideConfig,
     platform_helm_version: &str,
@@ -1237,27 +1281,22 @@ async fn initialize_dpf_sdk(
         return Ok(None);
     }
 
-    let platform_service_vpc_ipv4 = crate::dpf_services::platform_service_vpc_ipv4(
+    let platform_service_vpc = crate::dpf_services::platform_service_vpc(
         &carbide_config.dpf.resolved_mandatory_services().dhcp_server,
         platform_helm_version,
     )
-    .map_err(|error| {
-        eyre::eyre!("invalid IPv4 service-VPC platform release configuration: {error}")
-    })?;
+    .map_err(|error| eyre::eyre!("invalid service-VPC platform release configuration: {error}"))?;
 
     let dpf_sdk = resource_initialization.await?;
 
     // Omission must leave a stable release from an earlier configuration untouched, while any
     // explicitly configured release must reconcile before callers receive DPF operations.
-    if let Some(platform_service) = platform_service_vpc_ipv4.as_ref() {
-        crate::dpf_services::reconcile_platform_service_vpc_ipv4(
-            dpf_sdk.as_ref(),
-            platform_service,
-        )
-        .await
-        .map_err(|error| {
-            eyre::eyre!("failed to reconcile the IPv4 service-VPC platform release: {error}")
-        })?;
+    if let Some(platform_service) = platform_service_vpc.as_ref() {
+        crate::dpf_services::reconcile_platform_service_vpc(dpf_sdk.as_ref(), platform_service)
+            .await
+            .map_err(|error| {
+                eyre::eyre!("failed to reconcile the service-VPC platform release: {error}")
+            })?;
     }
 
     Ok(Some(dpf_sdk))
@@ -1563,17 +1602,38 @@ fn resolve_resource_pool_config(
     let initial_pools = initial_objects.and_then(|objects| objects.pools.as_ref());
     let legacy_pools = carbide_config.pools.as_ref();
 
-    // Check both sources before merging. A duplicate in the other file must not
-    // hide an invalid backend reference or a remote selection.
+    // Aliases for a provider must agree on connection settings as well as identity.
+    let same_backend = |left: &ResourcePoolSelection, right: &ResourcePoolSelection| {
+        let settings = |selection: &ResourcePoolSelection| {
+            selection
+                .backend_name
+                .as_ref()
+                .and_then(|name| carbide_config.resource_pool_backends.get(name))
+        };
+        left.backend_kind == right.backend_kind
+            && left.authority_id == right.authority_id
+            && left.remote_pool == right.remote_pool
+            && (!left.backend_kind.uses_provider() || settings(left) == settings(right))
+    };
+
+    // Check both sources before merging. Duplicate definitions may use different
+    // aliases, but must still identify the same allocator and provider pool.
+    let mut selected_backends: HashMap<&str, ResourcePoolSelection> = HashMap::new();
     for source in [initial_pools, legacy_pools].into_iter().flatten() {
         for (name, pool) in source {
-            resolve_pool_selection(
+            let selection = resolve_pool_selection(
                 carbide_config,
                 name,
                 pool.definition.pool_type.into(),
                 pool.backend.as_deref(),
                 pool.remote_pool.as_deref(),
             )?;
+            if let Some(previous) = selected_backends.insert(name, selection.clone()) {
+                eyre::ensure!(
+                    same_backend(&previous, &selection),
+                    "resource pool {name:?} has conflicting backend selections in its configuration sources"
+                );
+            }
         }
     }
     let pools = SeedData::merge_objects(
@@ -1612,7 +1672,9 @@ fn resolve_resource_pool_config(
         }
         if let Some(ordinary) = selections.get(&name) {
             eyre::ensure!(
-                ordinary.value_domain == selection.value_domain,
+                ordinary.value_domain == selection.value_domain
+                    && (fabric.backend.is_none() && fabric.remote_pool.is_none()
+                        || same_backend(ordinary, &selection)),
                 "resource pool `{name}` conflicts with the PKey pool for IB fabric `{fabric_id}`",
             );
         } else {
@@ -1636,29 +1698,48 @@ fn resolve_pool_selection(
         !name.trim().is_empty(),
         "resource pool name must not be empty"
     );
-    if let Some(backend_name) = backend_name {
+    let (backend_kind, authority_id) = if let Some(backend_name) = backend_name {
         let backend = carbide_config
             .resource_pool_backends
             .get(backend_name)
             .ok_or_else(|| {
                 eyre::eyre!("resource pool `{name}` references unknown backend `{backend_name}`")
             })?;
-        eyre::ensure!(
-            matches!(backend, ResourcePoolBackendConfig::Integrated),
-            "resource pool `{name}` selects gRPC backend `{backend_name}`; v2.4 requires integrated allocation",
-        );
-    }
-    let remote_pool = remote_pool.unwrap_or(name);
+        match backend {
+            ResourcePoolBackendConfig::Integrated => {
+                (ResourcePoolBackendKind::Integrated, INTEGRATED_AUTHORITY_ID)
+            }
+            ResourcePoolBackendConfig::Grpc { .. } => {
+                eyre::bail!(
+                    "resource pool `{name}` selects gRPC backend `{backend_name}`; gRPC allocation requires deployment qualification",
+                );
+            }
+            ResourcePoolBackendConfig::Postgres { authority_id, .. } => {
+                (ResourcePoolBackendKind::Postgres, authority_id.as_str())
+            }
+        }
+    } else {
+        (ResourcePoolBackendKind::Integrated, INTEGRATED_AUTHORITY_ID)
+    };
     eyre::ensure!(
-        remote_pool == name,
-        "integrated resource pool `{name}` requires remote_pool to equal its logical name",
+        backend_kind == ResourcePoolBackendKind::Integrated || name != "pkey",
+        "pkey pool is deprecated; use ib_fabrics.default.pkeys as replacement"
     );
+    let remote_pool = remote_pool.unwrap_or(name);
+    if backend_kind == ResourcePoolBackendKind::Integrated {
+        eyre::ensure!(
+            remote_pool == name,
+            "integrated resource pool `{name}` requires remote_pool to equal its logical name",
+        );
+    } else {
+        carbide_resource_pool_api::validate_identifier(remote_pool, "remote_pool")?;
+    }
     Ok(ResourcePoolSelection {
         pool_name: name.to_owned(),
         value_domain: value_type.into(),
         backend_name: backend_name.map(str::to_owned),
-        backend_kind: ResourcePoolBackendKind::Integrated,
-        authority_id: INTEGRATED_AUTHORITY_ID.to_owned(),
+        backend_kind,
+        authority_id: authority_id.to_owned(),
         remote_pool: remote_pool.to_owned(),
     })
 }
@@ -1711,8 +1792,8 @@ impl SeedKind for VpcDefinition {
 impl SeedKind for ResourcePoolConfig {
     fn equivalent(&self, other: &Self) -> bool {
         // `resolve_resource_pool_config` checks both sources before this merge.
-        // They select the same Integrated allocator and pool name, so different
-        // backend configuration names do not change the pool.
+        // Their allocator and provider pool match, so different backend
+        // configuration names do not change the pool.
         self.definition == other.definition
     }
 
@@ -1930,6 +2011,31 @@ async fn initialize_and_start_controllers<'a>(
         txn.commit().await?;
     }
 
+    // A replica that writes attestation results, or a force-delete, can
+    // deadlock with this check. Postgres rolls it back, so it is retried with
+    // a 50, 100, 200, then 400 ms backoff.
+    const MAX_SPDM_STARTUP_ATTEMPTS: u32 = 5;
+    for attempt in 0..MAX_SPDM_STARTUP_ATTEMPTS {
+        match spdm_startup_check(db_pool, carbide_config.spdm.enabled).await {
+            Ok(()) => break,
+            Err(error)
+                if error.is_retryable_transaction_error()
+                    && attempt + 1 < MAX_SPDM_STARTUP_ATTEMPTS =>
+            {
+                let delay = Duration::from_millis(50u64 << attempt);
+                tracing::warn!(
+                    attempt_number = attempt + 1,
+                    retry_delay_milliseconds = delay.as_millis(),
+                    pg_sqlstate = error.pg_sqlstate().as_deref().unwrap_or("unknown"),
+                    error = %error,
+                    "SPDM startup check transaction conflict; retrying",
+                );
+                tokio::time::sleep(delay).await;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+
     if let Some(domain_name) = &carbide_config.initial_domain_name
         && db_init::create_initial_domain(db_pool.clone(), domain_name).await?
     {
@@ -2014,14 +2120,17 @@ async fn initialize_and_start_controllers<'a>(
         cancel_token.clone(),
     )?;
 
-    if let Some(seed_data) = seed_data {
+    let mut seeded_networks = None;
+    if let Some(seed_data) = &seed_data {
         if !seed_data.initial_vpcs.is_empty() {
             db_init::create_initial_vpcs(&api_service, &seed_data.initial_vpcs).await?;
         }
 
-        if !seed_data.initial_networks.is_empty() {
-            db_init::create_initial_networks(&api_service, db_pool, &seed_data.initial_networks)
-                .await?;
+        if !seed_data.initial_networks.is_empty()
+            && db_init::create_initial_networks(&api_service, db_pool, &seed_data.initial_networks)
+                .await?
+        {
+            seeded_networks = Some(seed_data.initial_networks.as_ref());
         }
     }
 
@@ -2029,7 +2138,7 @@ async fn initialize_and_start_controllers<'a>(
         && let Some(admin) = fnn_config.admin_vpc.as_ref()
         && admin.enabled
     {
-        db_init::create_admin_vpc(&api_service, admin.vpc_vni).await?;
+        db_init::create_configured_admin_vpc(&api_service, admin.vpc_vni, seeded_networks).await?;
     } else {
         crate::handlers::tenant_prefix_overlap::validate_retained_state(&api_service).await?;
     }
@@ -2081,8 +2190,9 @@ async fn initialize_and_start_controllers<'a>(
             && config.enabled
         {
             let options = {
-                let defaults =
-                    mqttea::client::ClientOptions::default().with_qos(mqttea::QoS::AtMostOnce);
+                let defaults = mqttea::client::ClientOptions::default()
+                    .with_qos(mqttea::QoS::AtMostOnce)
+                    .with_max_packet_size(MAX_PACKET_SIZE);
 
                 if let Some(provider) = crate::auth::mqtt_auth::build_credentials_provider(
                     &config.auth,
@@ -2155,6 +2265,19 @@ async fn initialize_and_start_controllers<'a>(
                     publish_timeout: config.publish_timeout,
                     config: config.periodic_state_republish.clone(),
                     host_health_config: carbide_config.host_health,
+                },
+            )
+            .start(join_set, cancel_token.clone())?;
+
+            AttestationPublisher::new(
+                client.clone(),
+                AttestationPublisherParams {
+                    instrumentation: api_service.instrumentation.clone(),
+                    db_pool: db_pool.clone(),
+                    work_lock_manager_handle: work_lock_manager_handle.clone(),
+                    topic_prefix: config.topic_prefix.clone(),
+                    publish_timeout: config.publish_timeout,
+                    republish: config.periodic_state_republish.clone(),
                 },
             )
             .start(join_set, cancel_token.clone())?;
@@ -2402,7 +2525,9 @@ async fn initialize_and_start_controllers<'a>(
         .processor_id(state_controller_id.clone())
         .services(
             NetworkSegmentStateHandlerServices {
+                instrumentation: api_service.instrumentation.clone(),
                 db_pool: db_pool.clone(),
+                resource_pool_registry: Arc::new(api_service.resource_pool_registry.clone()),
             }
             .into(),
         );
@@ -2512,7 +2637,6 @@ async fn initialize_and_start_controllers<'a>(
                 SpdmStateHandlerServices {
                     instrumentation: api_service.instrumentation.clone(),
                     db_pool: db_pool.clone(),
-                    redfish_client_pool: shared_redfish_pool.clone(),
                     bmc_connector: BmcConnector::new(
                         shared_redfish_pool.clone(),
                         driver_connector.clone(),
@@ -2608,7 +2732,6 @@ async fn initialize_and_start_controllers<'a>(
                 db_pool: db_pool.clone(),
                 site_config: RackConfig {
                     rms: carbide_config.rms.clone(),
-                    rack_validation_config: carbide_config.rack_validation_config.clone(),
                     rack_profiles: carbide_config.rack_profiles.clone(),
                 }
                 .into(),
@@ -2631,6 +2754,19 @@ async fn initialize_and_start_controllers<'a>(
         .build_and_spawn(join_set, cancel_token.clone())
         .expect("Unable to build RackStateController");
 
+    if carbide_config.managed_domain {
+        join_set
+            .build_task()
+            .name("nvlink_domain_default_reconciler")
+            .spawn(carbide_nvlink_domain_controller::reconcile_default_domains(
+                db_pool.clone(),
+                carbide_config
+                    .nvlink_domain_state_controller
+                    .controller
+                    .iteration_time,
+                cancel_token.clone(),
+            ))?;
+    }
     StateController::<NvLinkDomainStateControllerIO>::builder()
         .database(
             db_pool.clone(),
@@ -2641,6 +2777,16 @@ async fn initialize_and_start_controllers<'a>(
         .processor_id(state_controller_id.clone())
         .services(Arc::new(NvLinkDomainStateHandlerServices {
             db_pool: db_pool.clone(),
+            rack_profiles: Arc::new(carbide_config.rack_profiles.clone()),
+            firmware_object_fetcher: firmware_object_fetcher.clone(),
+            credential_manager: credential_manager.clone(),
+            rack_firmware_update_manager: rack_firmware_update_manager.clone(),
+            nvos_update_manager: nvos_update_manager.clone(),
+            component_manager: component_manager.clone().map(Arc::new),
+            switch_mtls_services: carbide_config
+                .switch_state_controller
+                .switch_mtls_services
+                .clone(),
         }))
         .per_object_state_metrics(per_object_state_recorder("nvlink_domain"))
         .iteration_config((&carbide_config.nvlink_domain_state_controller.controller).into())
@@ -2675,6 +2821,18 @@ async fn initialize_and_start_controllers<'a>(
                     db::credential_rotation::CredentialRotationType::Bmc,
                 ),
                 bmc_rotation_enabled: carbide_config.bmc_rotation_enabled,
+                // Probe only where the site enabled switch reachability checks.
+                nvos_prober: match carbide_config
+                    .nvlink_config
+                    .as_ref()
+                    .filter(|config| config.switch_reachability_enabled())
+                {
+                    Some(config) => Arc::new(carbide_switch_controller::context::TcpNvosProber {
+                        port: config.switch_reachability.nvos_port,
+                        timeout: config.switch_reachability.probe_timeout,
+                    }),
+                    None => Arc::new(carbide_switch_controller::context::SkipNvosProbe),
+                },
             }
             .into(),
         )
@@ -2825,8 +2983,13 @@ async fn initialize_and_start_controllers<'a>(
     .with_driver_connector(driver_connector.clone());
 
     let preingestion_manager = match component_manager.as_ref() {
-        Some(manager) => preingestion_manager
-            .with_component_manager(Arc::new(manager.clone()), credential_manager.clone()),
+        Some(manager) => preingestion_manager.with_component_manager(
+            Arc::new(manager.clone()),
+            credential_manager.clone(),
+            carbide_config
+                .switch_state_controller
+                .effective_switch_mtls_services_as_i32(),
+        ),
         None => preingestion_manager,
     };
 
@@ -2882,6 +3045,35 @@ async fn initialize_and_start_controllers<'a>(
     Ok(())
 }
 
+/// With SPDM off, clears the site's attestation state; with SPDM on, records
+/// `SpdmEnabled` for machines whose last message is `SpdmDisabled`.
+async fn spdm_startup_check(
+    db_pool: &sqlx::PgPool,
+    spdm_enabled: bool,
+) -> Result<(), CarbideError> {
+    let mut txn = db_pool.txn_begin().await?;
+    if !spdm_enabled {
+        let machine_ids = db::attestation::health::clear_when_spdm_disabled(&mut txn).await?;
+        txn.commit().await?;
+        if !machine_ids.is_empty() {
+            tracing::info!(
+                machine_count = machine_ids.len(),
+                "Cleared attestation results, standing waivers, scheduling decisions, and attestation health alerts because SPDM is disabled",
+            );
+        }
+    } else {
+        let machine_ids = db::attestation::message::record_when_spdm_enabled(&mut txn).await?;
+        txn.commit().await?;
+        if !machine_ids.is_empty() {
+            tracing::info!(
+                machine_count = machine_ids.len(),
+                "Recorded attestation messages because SPDM is enabled again",
+            );
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -2904,6 +3096,88 @@ mod tests {
         InitialObjectsConfig, VmaasConfig, default_hbn_bridge,
     };
     use crate::cfg::load::parse_carbide_config;
+
+    /// Verifies `dhcp_on_all_static_vfs` claims VF0-VF15 with HBN and DHCP only for opted-in
+    /// static BF3 and generic-BF4 inventories, and that the omitted setting keeps the established
+    /// VF0-VF13 HBN layout with its VF0-VF7 DHCP subset.
+    #[test]
+    fn dpf_dhcp_on_all_static_vfs_extends_only_opted_in_static_inventories() {
+        use carbide_dpf::types::{DHCP_SERVER_SERVICE_NAME, DOCA_HBN_SERVICE_NAME};
+
+        let vfs_with =
+            |interfaces: &[carbide_dpf::types::DpuServiceInterfaceTemplateDefinition],
+             service_name: &str| {
+                interfaces
+                    .iter()
+                    .filter(|interface| {
+                        interface.name.starts_with("pf0vf")
+                            && interface
+                                .chained_svc_if
+                                .iter()
+                                .flatten()
+                                .any(|(service, _)| service == service_name)
+                    })
+                    .count()
+            };
+
+        // (config, HBN VFs, DHCP VFs)
+        for (input, hbn_vfs, dhcp_vfs) in [
+            ("", 14, 8),
+            ("dhcp_on_all_static_vfs = false", 14, 8),
+            ("dhcp_on_all_static_vfs = true", 16, 16),
+        ] {
+            let mut config = crate::test_support::default_config::get();
+            config.dpf = toml::from_str(input).unwrap();
+            for deployment_type in [DpuDeploymentType::Bf3, DpuDeploymentType::Bf4Generic] {
+                let (interfaces, _) = build_dpf_interfaces_and_services(
+                    &config,
+                    &config.dpf.deployments.bf3,
+                    deployment_type,
+                    ServiceVpcSlots::default(),
+                    None,
+                );
+                assert_eq!(
+                    (
+                        vfs_with(&interfaces, DOCA_HBN_SERVICE_NAME),
+                        vfs_with(&interfaces, DHCP_SERVER_SERVICE_NAME),
+                    ),
+                    (hbn_vfs, dhcp_vfs),
+                    "{input:?} {deployment_type:?}"
+                );
+            }
+        }
+    }
+
+    /// Verifies startup rejects `dhcp_on_all_static_vfs` with a pool that cannot hold the claimed
+    /// endpoints, and accepts the documented configuration.
+    #[test]
+    fn dpf_dhcp_on_all_static_vfs_is_validated_at_startup() {
+        let build = |pool: u32| {
+            let mut config = minimal_carbide_config();
+            config.dpf.dhcp_on_all_static_vfs = true;
+            config.dpf.pf_total_sf_reserved = pool;
+            build_dpf_init_config(
+                &config,
+                &config.dpf.deployments.bf3,
+                DpuDeploymentType::Bf3,
+                None,
+                ServiceVpcSlots::default(),
+                None,
+            )
+        };
+
+        // BF3 chains 37 endpoints with the setting, so smaller pools fail before any write.
+        for pool in [30, 36] {
+            let error = build(pool).expect_err("a pool below BF3's 37 endpoints must fail");
+            assert!(
+                error
+                    .to_string()
+                    .contains("configured DPF managed SFs (37)"),
+                "{error}"
+            );
+        }
+        build(48).expect("the documented 48-SF pool must be accepted");
+    }
 
     #[test]
     fn dpf_multi_cluster_support_reaches_all_helm_templates() {
@@ -3122,8 +3396,10 @@ mod tests {
         .as_object()
         .cloned();
 
-        // Return an error if polled so the future exposes unwanted DPF resource construction.
+        // Record polling separately so an early return cannot hide unwanted resource construction.
+        let mut resources_polled = false;
         let resource_initialization = async {
+            resources_polled = true;
             Err::<Arc<dyn DpfOperations>, eyre::Report>(eyre::eyre!(
                 "DPF resource construction sentinel"
             ))
@@ -3136,6 +3412,7 @@ mod tests {
 
         // Disabled startup returns no operations without touching the resource future.
         assert!(initialized_dpf_sdk.is_none());
+        assert!(!resources_polled);
     }
 
     /// Verifies DPF startup validates platform management before resource initialization because
@@ -3155,8 +3432,10 @@ mod tests {
         .as_object()
         .cloned();
 
-        // Fail if startup polls resource construction before validating the platform control.
+        // Record polling so validation must stop startup before resource construction runs.
+        let mut resources_polled = false;
         let resource_initialization = async {
+            resources_polled = true;
             Err::<Arc<dyn DpfOperations>, eyre::Report>(eyre::eyre!(
                 "DPF resource construction sentinel"
             ))
@@ -3167,7 +3446,8 @@ mod tests {
             .await
             .expect_err("malformed platform management must stop DPF initialization");
 
-        // This diagnostic proves platform validation won before the sentinel future was polled.
+        // The diagnostic and untouched future prove validation stopped resource construction.
+        assert!(!resources_polled);
         let message = error.to_string();
         assert!(
             message.contains("serviceVpcNetworks.ipv4.enabled must be a Boolean"),
@@ -3225,8 +3505,8 @@ mod tests {
         dpf_sdk
             .expect_get_dpu_service()
             .times(1)
-            .withf(|name| name == crate::dpf_services::PLATFORM_SERVICE_VPC_NAME)
-            .returning(|_| Ok(None));
+            .withf(|name, _| name == crate::dpf_services::PLATFORM_SERVICE_VPC_NAME)
+            .returning(|_, _| Ok(None));
         dpf_sdk
             .expect_create_dpu_service()
             .times(1)
@@ -3277,7 +3557,7 @@ mod tests {
         .cloned();
 
         // Model an owned stable release whose IPv4 NAD remains enabled from an earlier startup.
-        let desired = crate::dpf_services::platform_service_vpc_ipv4(
+        let desired = crate::dpf_services::platform_service_vpc(
             &config.dpf.resolved_mandatory_services().dhcp_server,
             "test-platform-version",
         )
@@ -3302,14 +3582,14 @@ mod tests {
         dpf_sdk
             .expect_get_dpu_service()
             .times(1)
-            .withf(|name| name == crate::dpf_services::PLATFORM_SERVICE_VPC_NAME)
-            .return_once(move |_| Ok(Some(previously_enabled)));
+            .withf(|name, _| name == crate::dpf_services::PLATFORM_SERVICE_VPC_NAME)
+            .return_once(move |_, _| Ok(Some(previously_enabled)));
         dpf_sdk.expect_create_dpu_service().times(0);
         dpf_sdk
             .expect_patch_dpu_service()
             .times(1)
-            .withf(|name, _| name == crate::dpf_services::PLATFORM_SERVICE_VPC_NAME)
-            .return_once(move |_, _| Ok(reconciled));
+            .withf(|name, _, _| name == crate::dpf_services::PLATFORM_SERVICE_VPC_NAME)
+            .return_once(move |_, _, _| Ok(reconciled));
         dpf_sdk.expect_delete_dpu_service().times(0);
         let dpf_sdk = Arc::new(dpf_sdk) as Arc<dyn DpfOperations>;
 
@@ -3347,8 +3627,8 @@ mod tests {
         dpf_sdk
             .expect_get_dpu_service()
             .times(1)
-            .withf(|name| name == crate::dpf_services::PLATFORM_SERVICE_VPC_NAME)
-            .returning(|_| {
+            .withf(|name, _| name == crate::dpf_services::PLATFORM_SERVICE_VPC_NAME)
+            .returning(|_, _| {
                 Err(DpfError::InvalidState(
                     "injected platform reconciliation failure".to_string(),
                 ))
@@ -3367,7 +3647,7 @@ mod tests {
         // Preserve both startup reconciliation context and the injected DPF error in the diagnostic.
         let message = error.to_string();
         assert!(
-            message.contains("failed to reconcile the IPv4 service-VPC platform release"),
+            message.contains("failed to reconcile the service-VPC platform release"),
             "{message}"
         );
         assert!(
@@ -3490,15 +3770,16 @@ mod tests {
         );
     }
 
-    /// Verifies Astra startup wires one sparse topology into mandatory services and SDK validation,
-    /// because SDK-only tests bypass API-core forwarding.
+    /// Verifies Astra's configuration builder supplies topology and slots to mandatory services
+    /// and validates endpoint reservations and headroom through the SDK.
+    /// This checks API-core assembly that SDK-only tests cannot exercise.
     #[test]
     fn astra_init_config_wires_topology_into_services_and_sdk_validation() {
-        // Select one sparse VF, enable required interface scoping, and set non-default capacity
-        // knobs so Astra's three generic-reservation exclusions are observable.
+        // Select one sparse VF and distinct reservations so the exact Astra commitment is observable.
         let mut config = crate::test_support::default_config::with_dpf_intercept_topology(&[4]);
         config.dpf.deployment_scoped_service_interfaces = true;
         config.dpu_config.num_of_vfs = 16;
+        config.dpu_config.service_vpc_slot_count = 1;
         config.dpu_config.additional_managed_sf = 17;
         config.dpu_config.max_active_service_vpc_interfaces_per_dpu = 23;
         let topology = normalize_dpf_intercept_bridging(
@@ -3511,6 +3792,7 @@ mod tests {
         // Astra uses software provisioning; the remaining defaults provide ordinary services.
         let deployment = DpfDeploymentConfig {
             bfb_url: None,
+            max_sf_per_pf: 61, // 19 base SFs + 2 slot SFs + 23 endpoints + 17 headroom.
             ..Default::default()
         };
         let bluefield_software = carbide_dpf::BlueFieldSoftwareParams {
@@ -3520,16 +3802,15 @@ mod tests {
                 "http://example.com/astra.pldm".to_string(),
             )])),
         };
-        let service_vpc_slots =
-            ServiceVpcSlots::new(1).expect("the test service-VPC slot count must be valid");
+        let service_vpc_slots = ServiceVpcSlots::new(config.dpu_config.service_vpc_slot_count)
+            .expect("the test service-VPC slot count must be valid");
 
-        // Inspect production's shared startup seam so every mandatory endpoint and its order are
-        // pinned.
+        // Inspect the configuration builder's mandatory endpoints and their order.
         let (_, services) = build_dpf_interfaces_and_services(
             &config,
             &deployment,
             DpuDeploymentType::Bf4Astra,
-            ServiceVpcSlots::default(),
+            service_vpc_slots,
             Some(&topology),
         );
         let service_endpoints: BTreeMap<_, _> = services
@@ -3552,6 +3833,7 @@ mod tests {
                 ("p1_if", "mybrhbn"),
                 ("pf0hpf_if", "mybrhbn"),
                 ("pf0vf4_if", "mybrhbn"),
+                ("iface_svc_0", "mybrhbn"),
             ]
         );
         assert_eq!(
@@ -3559,6 +3841,7 @@ mod tests {
             vec![
                 ("d_pf0hpf_if", "mybrsfc-dhcp"),
                 ("d_pf0vf4_if", "mybrsfc-dhcp"),
+                ("d_iface_svc_0", "service-vpc-dhcp-slot0"),
             ]
         );
         assert_eq!(
@@ -3566,7 +3849,7 @@ mod tests {
             vec![("f_pf0hpf_if", "mybrsfc-fmds")]
         );
 
-        // The full builder must accept those endpoints while excluding every generic reservation.
+        // Accept the exact operator ceiling with every configured reservation counted once.
         let init_config = build_dpf_init_config(
             &config,
             &deployment,
@@ -3578,6 +3861,23 @@ mod tests {
         .expect("Astra startup must assemble one validated topology-backed configuration");
 
         assert_eq!(init_config.deployment_type(), DpuDeploymentType::Bf4Astra);
+
+        // Reducing only the ceiling verifies the builder counts endpoint reservations and headroom.
+        let mut insufficient_capacity = deployment.clone();
+        insufficient_capacity.max_sf_per_pf = 60;
+        let error = build_dpf_init_config(
+            &config,
+            &insufficient_capacity,
+            DpuDeploymentType::Bf4Astra,
+            Some(bluefield_software.clone()),
+            service_vpc_slots,
+            Some(&topology),
+        )
+        .expect_err("Astra startup must reject a one-SF shortfall");
+        assert!(
+            error.to_string().contains("requires PF_TOTAL_SF=61"),
+            "{error}"
+        );
 
         // Use a bridge accepted by shared topology validation but reserved by this deployment's
         // fixed OVS topology, so only forwarding into SDK validation can expose the conflict.
@@ -3742,7 +4042,7 @@ mod tests {
 
     /// Verifies startup forwards the operator ceiling rather than accepting the SDK default.
     /// The complete pool fits managed demand in the ceiling cases, so only the declared ceiling distinguishes them.
-    /// Endpoint overcommit and Astra assembly also verify startup preserves platform-specific reservations.
+    /// Endpoint overcommit also verifies startup forwards service-interface reservations.
     #[test]
     fn dpf_init_config_preserves_the_deployment_sf_ceiling() {
         // The ceiling cases use one slot and one endpoint (30 SFs); the 31-SF pool isolates ceiling forwarding.
@@ -3792,34 +4092,6 @@ mod tests {
                 result.expect("pool equal to the declared ceiling must be accepted");
             }
         }
-
-        // Global service reservations are reachable alongside Astra, which must clear them before SDK validation.
-        config.dpf.deployment_scoped_service_interfaces = true;
-        config.dpu_config.max_active_service_vpc_interfaces_per_dpu = 1;
-        config.dpu_config.additional_managed_sf = 1;
-
-        // Astra uses software provisioning; defaults provide the remaining deployment settings and ordinary services.
-        let deployment = crate::cfg::file::DpfDeploymentConfig {
-            bfb_url: None,
-            ..Default::default()
-        };
-
-        // Each leaked reservation is independently rejected by SDK validation, so success proves all three are cleared.
-        build_dpf_init_config(
-            &config,
-            &deployment,
-            DpuDeploymentType::Bf4Astra,
-            Some(carbide_dpf::BlueFieldSoftwareParams {
-                os_iso: "http://example.com/astra.iso".to_string(),
-                pldm_fw_bundle: Some(BTreeMap::from([(
-                    "psid".to_string(),
-                    "http://example.com/astra.pldm".to_string(),
-                )])),
-            }),
-            slots,
-            None,
-        )
-        .expect("Astra startup must omit global service-VPC and managed-SF reservations");
     }
 
     #[test]
@@ -4279,6 +4551,105 @@ mod tests {
     }
 
     #[test]
+    fn pool_sources_compare_postgres_identity() {
+        // Identical ranges must not conceal a different allocator or provider pool.
+        // Two configuration names for the same provider remain equivalent.
+        for (authority, remote_pool, path, expected) in [
+            ("site-pools", "provider-pool", "/unread/primary-url", true),
+            (
+                "other-provider",
+                "provider-pool",
+                "/unread/primary-url",
+                false,
+            ),
+            ("site-pools", "different-pool", "/unread/primary-url", false),
+            ("site-pools", "provider-pool", "/unread/other-url", false),
+        ] {
+            let mut config = minimal_carbide_config();
+            config.resource_pool_backends = HashMap::from([
+                (
+                    "primary".to_owned(),
+                    ResourcePoolBackendConfig::Postgres {
+                        authority_id: "site-pools".to_owned(),
+                        database_url_file: "/unread/primary-url".into(),
+                    },
+                ),
+                (
+                    "alias".to_owned(),
+                    ResourcePoolBackendConfig::Postgres {
+                        authority_id: authority.to_owned(),
+                        database_url_file: path.into(),
+                    },
+                ),
+            ]);
+            let pool = ResourcePoolConfig {
+                definition: ipv4_pool("192.0.2.0/24"),
+                backend: Some("primary".to_owned()),
+                remote_pool: Some("provider-pool".to_owned()),
+            };
+            let initial_objects = InitialObjectsConfig {
+                pools: Some(HashMap::from([("test-pool".to_owned(), pool.clone())])),
+                networks: None,
+                vpcs: None,
+            };
+            config.pools = Some(HashMap::from([(
+                "test-pool".to_owned(),
+                ResourcePoolConfig {
+                    backend: Some("alias".to_owned()),
+                    remote_pool: Some(remote_pool.to_owned()),
+                    ..pool
+                },
+            )]));
+
+            let result = resolve_resource_pool_config(&config, Some(&initial_objects));
+            if expected {
+                let resolved = result.expect("aliases select the same PostgreSQL provider");
+                assert_eq!(
+                    resolved.selections["test-pool"].backend_kind,
+                    ResourcePoolBackendKind::Postgres
+                );
+                assert_eq!(resolved.selections["test-pool"].authority_id, "site-pools");
+                assert_eq!(
+                    resolved.selections["test-pool"].backend_name.as_deref(),
+                    Some("primary")
+                );
+            } else {
+                let error = result
+                    .expect_err("conflicting provider selection")
+                    .to_string();
+                assert!(error.contains("conflicting backend selections"), "{error}");
+            }
+        }
+    }
+
+    /// Provider seeding preserves the obsolete name rejection from native seeding.
+    #[test]
+    fn pool_preflight_rejects_obsolete_provider_pkey_name() {
+        let mut config = minimal_carbide_config();
+        config.resource_pool_backends.insert(
+            "provider".into(),
+            ResourcePoolBackendConfig::Postgres {
+                authority_id: "fabric".into(),
+                database_url_file: "/unread/provider-url".into(),
+            },
+        );
+        config.pools = Some(HashMap::from([(
+            "pkey".into(),
+            ResourcePoolConfig {
+                definition: ipv4_pool("192.0.2.0/24"),
+                backend: Some("provider".into()),
+                remote_pool: None,
+            },
+        )]));
+        let error =
+            resolve_resource_pool_config(&config, None).expect_err("obsolete provider pkey name");
+        assert!(
+            error.to_string().contains("pkey pool is deprecated"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
     fn listen_only_accepts_no_configured_pools() {
         let mut config = minimal_carbide_config();
         config.listen_only = true;
@@ -4407,6 +4778,59 @@ ranges = [{ start = "1000", end = "1002", auto_assign = false }]"#,
         assert_eq!(resolved.definitions.get(&pool), Some(&seed));
         assert_eq!(resolved.selections[&pool].backend_name, None);
 
+        // An omitted fabric selector keeps the ordinary override. An explicit
+        // selector must identify that same backend authority and provider pool.
+        let mut providers = ordinary.clone();
+        for (alias, authority) in [
+            ("ordinary-provider", "fabric"),
+            ("same-provider", "fabric"),
+            ("other-provider", "other"),
+        ] {
+            providers.resource_pool_backends.insert(
+                alias.into(),
+                ResourcePoolBackendConfig::Postgres {
+                    authority_id: authority.into(),
+                    database_url_file: "/unread/provider-url".into(),
+                },
+            );
+        }
+        providers.pools = Some(HashMap::from([(
+            pool.clone(),
+            ResourcePoolConfig {
+                definition: seed,
+                backend: Some("ordinary-provider".into()),
+                remote_pool: Some("fabric-values".into()),
+            },
+        )]));
+        for (backend, remote_pool, accepted) in [
+            (None, None, true),
+            (Some("same-provider"), Some("fabric-values"), true),
+            (Some("other-provider"), Some("fabric-values"), false),
+            (Some("same-provider"), Some("other-values"), false),
+            (Some("fabric-local"), None, false),
+        ] {
+            let fabric = providers
+                .ib_fabrics
+                .get_mut(DEFAULT_IB_FABRIC_NAME)
+                .unwrap();
+            fabric.backend = backend.map(str::to_owned);
+            fabric.remote_pool = remote_pool.map(str::to_owned);
+            let result = resolve_resource_pool_config(&providers, None);
+            if accepted {
+                let selected = result.expect("compatible fabric selection");
+                assert_eq!(
+                    selected.selections[&pool].backend_name.as_deref(),
+                    Some("ordinary-provider")
+                );
+            } else {
+                let error = result.expect_err("explicit fabric identity conflicts");
+                assert!(
+                    error.to_string().contains("conflicts with the PKey pool"),
+                    "{error:#}"
+                );
+            }
+        }
+
         ordinary.pools = Some(HashMap::from([(pool, ipv4_pool("192.0.2.0/30").into())]));
         let error = resolve_resource_pool_config(&ordinary, None)
             .expect_err("a configured address pool cannot supply fabric PKeys")
@@ -4466,7 +4890,7 @@ ranges = [{ start = "1000", end = "1002", auto_assign = false }]"#,
             };
             "every explicit backend must name a supported definition" {
                 (Some("missing"), None, "unknown backend") => (),
-                (Some("remote"), None, "v2.4 requires integrated") => (),
+                (Some("remote"), None, "gRPC allocation requires deployment qualification") => (),
             }
             "Integrated SQL inventory requires the logical pool name" {
                 (Some("local"), Some("different"), "logical name") => (),

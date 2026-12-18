@@ -42,7 +42,9 @@ import (
 	"github.com/NVIDIA/infra-controller/rest-api/workflow/pkg/queue"
 )
 
-// ValidateProviderOrTenantSiteAccess validates if the provider or tenant has access to the site
+// ValidateProviderOrTenantSiteAccess checks whether the Provider owns the Site
+// or the Tenant has privileged access through effective TargetedInstanceCreation
+// for that Site.
 func ValidateProviderOrTenantSiteAccess(ctx context.Context, logger zerolog.Logger, dbSession *cdb.Session, site *cdbm.Site, infrastructureProvider *cdbm.InfrastructureProvider, tenant *cdbm.Tenant) (bool, *cutil.APIError) {
 	providerHasAccess := infrastructureProvider != nil && site.InfrastructureProviderID == infrastructureProvider.ID
 	tenantHasAccess := false
@@ -207,6 +209,7 @@ func (cemh CreateExpectedMachineHandler) Handle(c echo.Context) error {
 				SiteID:                   site.ID,
 				BmcMacAddress:            apiRequest.BmcMacAddress,
 				BmcIpAddress:             apiRequest.BmcIpAddress,
+				BmcIpAllocation:          apiRequest.BmcIpAllocation,
 				ChassisSerialNumber:      apiRequest.ChassisSerialNumber,
 				SkuID:                    apiRequest.SkuID,
 				FallbackDpuSerialNumbers: apiRequest.FallbackDPUSerialNumbers,
@@ -827,6 +830,15 @@ func NewDeleteExpectedMachineHandler(dbSession *cdb.Session, scp *sc.ClientPool,
 	}
 }
 
+func bindExpectedMachineRemovalOverride(c echo.Context) (bool, *cutil.APIError) {
+	var options model.APIExpectedMachineRemovalOptions
+	err := new(echo.DefaultBinder).BindQueryParams(c, &options)
+	if err != nil {
+		return false, cutil.NewAPIError(http.StatusBadRequest, "Invalid Expected Machine removal options", err)
+	}
+	return options.AllowDeleteWithActualInventory, nil
+}
+
 // Handle godoc
 // @Summary Delete an existing ExpectedMachine
 // @Description Delete an existing ExpectedMachine by ID
@@ -836,6 +848,7 @@ func NewDeleteExpectedMachineHandler(dbSession *cdb.Session, scp *sc.ClientPool,
 // @Security ApiKeyAuth
 // @Param org path string true "Name of NGC organization"
 // @Param id path string true "ID of Expected Machine"
+// @Param allowDeleteWithActualInventory query bool false "Bypass the removal guard; requires Provider Admin for the Site"
 // @Success 204
 // @Router /v2/org/{org}/nico/expected-machine/{id} [delete]
 func (demh DeleteExpectedMachineHandler) Handle(c echo.Context) error {
@@ -847,6 +860,11 @@ func (demh DeleteExpectedMachineHandler) Handle(c echo.Context) error {
 	if dbUser == nil {
 		logger.Error().Msg("invalid User object found in request context")
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve current user", nil)
+	}
+
+	allowDelete, apiError := bindExpectedMachineRemovalOverride(c)
+	if apiError != nil {
+		return cutil.NewAPIErrorResponse(c, apiError.Code, apiError.Message, apiError.Data)
 	}
 
 	// Get Expected Machine ID from URL param
@@ -876,8 +894,14 @@ func (demh DeleteExpectedMachineHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Site details for Expected Machine", nil)
 	}
 
-	// Scope tenant privilege to the Expected Machine's Site.
-	infrastructureProvider, tenant, apiError := common.IsProviderOrTenant(ctx, logger, demh.dbSession, org, dbUser, false, &common.TenantPrivilegeScope{SiteID: &site.ID})
+	var infrastructureProvider *cdbm.InfrastructureProvider
+	var tenant *cdbm.Tenant
+	if allowDelete {
+		infrastructureProvider, apiError = common.IsProvider(ctx, logger, demh.dbSession, org, dbUser, false)
+	} else {
+		// Scope tenant privilege to the Expected Machine's Site.
+		infrastructureProvider, tenant, apiError = common.IsProviderOrTenant(ctx, logger, demh.dbSession, org, dbUser, false, &common.TenantPrivilegeScope{SiteID: &site.ID})
+	}
 	if apiError != nil {
 		return cutil.NewAPIErrorResponse(c, apiError.Code, apiError.Message, apiError.Data)
 	}
@@ -906,7 +930,8 @@ func (demh DeleteExpectedMachineHandler) Handle(c echo.Context) error {
 		}
 
 		deleteExpectedMachineRequest := &corev1.ExpectedMachineRequest{
-			Id: &corev1.UUID{Value: expectedMachine.ID.String()},
+			Id:                             &corev1.UUID{Value: expectedMachine.ID.String()},
+			AllowDeleteWithActualInventory: allowDelete,
 		}
 
 		logger.Info().Msg("triggering ExpectedMachine delete workflow")
@@ -1103,6 +1128,7 @@ func (cemh CreateExpectedMachinesHandler) Handle(c echo.Context) error {
 			SiteID:                   site.ID,
 			BmcMacAddress:            machineReq.BmcMacAddress,
 			BmcIpAddress:             machineReq.BmcIpAddress,
+			BmcIpAllocation:          machineReq.BmcIpAllocation,
 			ChassisSerialNumber:      machineReq.ChassisSerialNumber,
 			SkuID:                    machineReq.SkuID,
 			FallbackDpuSerialNumbers: machineReq.FallbackDPUSerialNumbers,
@@ -1936,6 +1962,7 @@ func NewReplaceAllExpectedMachinesHandler(dbSession *cdb.Session, scp *sc.Client
 // @Security ApiKeyAuth
 // @Param org path string true "Name of NGC organization"
 // @Param message body model.APIReplaceAllExpectedMachinesRequest true "ExpectedMachine replace-all request"
+// @Param allowDeleteWithActualInventory query bool false "Bypass the removal guard; requires Provider Admin for the Site"
 // @Success 200 {object} []model.APIExpectedMachine
 // @Router /v2/org/{org}/nico/expected-machine/all [put]
 func (h ReplaceAllExpectedMachinesHandler) Handle(c echo.Context) error {
@@ -1945,6 +1972,11 @@ func (h ReplaceAllExpectedMachinesHandler) Handle(c echo.Context) error {
 	}
 	if dbUser == nil {
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve current user", nil)
+	}
+
+	allowDelete, apiErr := bindExpectedMachineRemovalOverride(c)
+	if apiErr != nil {
+		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, apiErr.Data)
 	}
 
 	request := model.APIReplaceAllExpectedMachinesRequest{}
@@ -1959,7 +1991,7 @@ func (h ReplaceAllExpectedMachinesHandler) Handle(c echo.Context) error {
 	logger = logger.With().Str("SiteID", request.SiteID).Int("MachineCount", len(request.ExpectedMachines)).Logger()
 	cotel.SetAttribute(span, attribute.String("site_id", request.SiteID))
 
-	site, apiErr := h.resolveSite(ctx, logger, org, dbUser, request.SiteID, true)
+	site, apiErr := h.resolveSiteForMutation(ctx, logger, org, dbUser, request.SiteID, true, allowDelete)
 	if apiErr != nil {
 		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, apiErr.Data)
 	}
@@ -1987,6 +2019,7 @@ func (h ReplaceAllExpectedMachinesHandler) Handle(c echo.Context) error {
 			Model: machine.Model, Description: machine.Description, ServerName: machine.ServerName, SlotID: machine.SlotID,
 			TrayIdx: machine.TrayIdx, HostID: machine.HostID, IsDpfEnabled: machine.IsDpfEnabled,
 			DpuPolicy:            machine.DpuPolicy,
+			BmcIpAllocation:      machine.BmcIpAllocation,
 			RetainBmcCredentials: machine.RetainBmcCredentials, Labels: machine.Labels,
 			HostLifecycleProfile: machine.HostLifecycleProfile.ToDBModel(), CreatedBy: dbUser.ID,
 		})
@@ -2068,7 +2101,10 @@ func (h ReplaceAllExpectedMachinesHandler) Handle(c echo.Context) error {
 			machine.ReplaceDpuLoopbacks = request.ReplaceDpuLoopbacks != nil && *request.ReplaceDpuLoopbacks
 			protos = append(protos, machine)
 		}
-		coreRequest := &corev1.ExpectedMachineList{ExpectedMachines: protos}
+		coreRequest := &corev1.ExpectedMachineList{
+			ExpectedMachines:               protos,
+			AllowDeleteWithActualInventory: allowDelete,
+		}
 		var secretFields []string
 		if slices.ContainsFunc(request.ExpectedMachines, func(machine *model.APIExpectedMachineCreateRequest) bool {
 			return machine.DefaultBmcUsername != nil || machine.DefaultBmcPassword != nil
@@ -2106,17 +2142,23 @@ func NewDeleteAllExpectedMachinesHandler(dbSession *cdb.Session, scp *sc.ClientP
 // @Security ApiKeyAuth
 // @Param org path string true "Name of NGC organization"
 // @Param siteId query string true "ID of Site whose ExpectedMachines should be deleted"
+// @Param allowDeleteWithActualInventory query bool false "Bypass the removal guard; requires Provider Admin for the Site"
 // @Success 204
 // @Router /v2/org/{org}/nico/expected-machine/all [delete]
 func (h DeleteAllExpectedMachinesHandler) Handle(c echo.Context) error {
-	return h.deleteAll(c, "ExpectedMachine", corev1.Forge_DeleteAllExpectedMachines_FullMethodName, func(ctx context.Context, tx *cdb.Tx, siteID uuid.UUID) error {
+	deleteDB := func(ctx context.Context, tx *cdb.Tx, siteID uuid.UUID) error {
 		logger := log.With().Str("Model", "ExpectedMachine").Str("Handler", "DeleteAll").Str("SiteID", siteID.String()).Logger()
 		apiErr := checkPendingExpectedMachineOverlap(ctx, logger, h.dbSession, tx, siteID, nil, nil, nil)
 		if apiErr != nil {
 			return apiErr
 		}
 		return cdbm.NewExpectedMachineDAO(h.dbSession).DeleteAll(ctx, tx, cdbm.ExpectedMachineFilterInput{SiteIDs: []uuid.UUID{siteID}})
-	})
+	}
+	override := &expectedInventoryDeleteAllOverride{
+		method:  corev1.Forge_ReplaceAllExpectedMachines_FullMethodName,
+		request: &corev1.ExpectedMachineList{AllowDeleteWithActualInventory: true},
+	}
+	return h.deleteAllWithOverride(c, "ExpectedMachine", corev1.Forge_DeleteAllExpectedMachines_FullMethodName, override, deleteDB)
 }
 
 func checkPendingExpectedMachineOverlap(ctx context.Context, logger zerolog.Logger, session *cdb.Session, tx *cdb.Tx, siteID uuid.UUID, ids []uuid.UUID, macs, serials []string) *cutil.APIError {

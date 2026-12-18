@@ -136,8 +136,14 @@ fn get_default_ovs_defaults_base() -> String {
         "_ovs-vsctl set bridge br-sfc datapath_type=netdev\n",
         "_ovs-vsctl set bridge br-sfc fail_mode=secure\n",
         // Configure p0 atomically to avoid initializing OVS-DOCA with the default MTU.
-        "_ovs-vsctl --may-exist add-port br-sfc p0 -- set Interface p0 type=dpdk mtu_request=9216\n",
+        // hbn_uplink names the HBN interface the port is chained to (build_dpu_interfaces_vec). HBN
+        // learns its uplinks from it; without it every port is a host port and HBN refuses NAT rules.
+        "_ovs-vsctl --may-exist add-port br-sfc p0 -- set Interface p0 type=dpdk mtu_request=9216 external_ids:hbn_uplink=p0_if\n",
         "_ovs-vsctl set Port p0 external_ids:dpf-type=physical\n",
+        // p1 is HBN's second uplink. DPF would add it later with the same type, MTU and dpf-type;
+        // adding it here lets it carry hbn_uplink too.
+        "_ovs-vsctl --may-exist add-port br-sfc p1 -- set Interface p1 type=dpdk mtu_request=9216 external_ids:hbn_uplink=p1_if\n",
+        "_ovs-vsctl set Port p1 external_ids:dpf-type=physical\n",
         "_ovs-vsctl --if-exists del-br br-hbn\n",
         "_ovs-vsctl --may-exist add-br br-hbn\n",
         "_ovs-vsctl set bridge br-hbn datapath_type=netdev\n",
@@ -183,8 +189,14 @@ fn get_bf4_ovs_defaults_base() -> String {
         "_ovs-vsctl set bridge br-sfc datapath_type=netdev\n",
         "_ovs-vsctl set bridge br-sfc fail_mode=secure\n",
         // Configure p0 atomically to avoid initializing OVS-DOCA with the default MTU.
-        "_ovs-vsctl --may-exist add-port br-sfc p0 -- set Interface p0 type=dpdk mtu_request=9216\n",
+        // hbn_uplink names the HBN interface the port is chained to (build_dpu_interfaces_vec). HBN
+        // learns its uplinks from it; without it every port is a host port and HBN refuses NAT rules.
+        "_ovs-vsctl --may-exist add-port br-sfc p0 -- set Interface p0 type=dpdk mtu_request=9216 external_ids:hbn_uplink=p0_if\n",
         "_ovs-vsctl set Port p0 external_ids:dpf-type=physical\n",
+        // p1 is HBN's second uplink. DPF would add it later with the same type, MTU and dpf-type;
+        // adding it here lets it carry hbn_uplink too.
+        "_ovs-vsctl --may-exist add-port br-sfc p1 -- set Interface p1 type=dpdk mtu_request=9216 external_ids:hbn_uplink=p1_if\n",
+        "_ovs-vsctl set Port p1 external_ids:dpf-type=physical\n",
 
         // br-hbn is absent on a fresh DPU, so a bare del-br would fail the run.
         "_ovs-vsctl --if-exists del-br br-hbn\n",
@@ -402,18 +414,24 @@ fn bf4_pf_variable(controller_id: u8, pf_id: u8) -> String {
 }
 
 /// Builds the Astra OVS bootstrap while preserving its fixed xplane configuration.
+///
+/// # Arguments
+/// * `topology` (optional) replaces the static PF/VF bridges with the configured inventory.
+/// * `service_vpc_slots` appends isolated slot bridges before the operator's post-OVS hook.
+/// * `partial_multiplane_enabled` enables maintenance initialization for Cerebro interfaces.
 // The OVS scripts have strict checks to exit on failure. DPF will retry the
 // entire OVS scripts operation on failure. This includes the
-// initialize-sox-maintenance script for the newer cerebro based implementation.
+// initialize-spx-maintenance.sh script for the newer cerebro based implementation.
 fn get_bf4_astra_ovs_defaults(
     topology: Option<&DpfInterceptBridging>,
+    service_vpc_slots: ServiceVpcSlots,
     partial_multiplane_enabled: bool,
 ) -> String {
-    // Preserve the topology-free prefix and fixed body byte-for-byte so existing template hashes
+    // Preserve the zero-slot topology-free prefix and fixed body byte-for-byte so existing template hashes
     // remain stable, while resolving configured PF identities before the fixed scripts mutate OVS.
     let mut script = String::from("#!/bin/bash\n");
-    if topology.is_some() {
-        // Stop after a required stage fails because later topology setup assumes it completed.
+    if topology.is_some() || !service_vpc_slots.is_empty() {
+        // Stop after a required stage fails because later topology or slot setup assumes it completed.
         script.push_str("set -e\n");
     }
     append_pre_ovs_hook(&mut script);
@@ -439,14 +457,15 @@ fn get_bf4_astra_ovs_defaults(
         "# Legacy MAC/IP inventory: configure networking without maintenance initialization.\n",
         "# 1. Configure OVS bridges and xplane ports\n",
     ));
-    if topology.is_some() {
+    if topology.is_some() || !service_vpc_slots.is_empty() {
         // A separately launched Bash child does not inherit the parent script's errexit option.
-        // Pass it explicitly because configured topology assumes the fixed setup completes.
+        // Pass it explicitly because configured topology and slots assume the fixed setup completes.
         script.push_str("bash -e /etc/mellanox/ovs-script.sh\n");
     } else {
         // Keep topology-free output byte-for-byte stable for immutable flavor hashing.
         script.push_str("/etc/mellanox/ovs-script.sh\n");
     }
+    // OVS telemetry is shared by Weave and xplane; each service still needs to register its counters.
     script.push_str(concat!(
         "\n",
         "# 2. Enable OVS metrics for xplane and Weave\n",
@@ -472,6 +491,7 @@ fn get_bf4_astra_ovs_defaults(
             }
         });
     }
+    service_vpc_slots.append_ovs_bridges(&mut script);
     append_post_ovs_hook(&mut script);
     script
 }
@@ -950,6 +970,7 @@ pub fn flavor_bf4_astra(
         pf_total_sf,
         None,
         None,
+        ServiceVpcSlots::default(),
         extra_bfcfg_parameters,
         enable_delay_host_init,
         true,
@@ -960,9 +981,22 @@ pub fn flavor_bf4_astra(
 /// Production Astra template builder called by the SDK with the resolved topology, interface
 /// inventory, and site-level partial-multiplane setting. Topology and inventory may be absent.
 ///
-/// Keeping both inputs here ensures the OVS bootstrap and DHCP ACL consume the same PF/VF
-/// projection as the generated ServiceInterfaces and service chains.
+/// Callers must supply SDK-resolved inputs so the OVS bootstrap and DHCP ACL consume the same
+/// PF/VF projection as the generated ServiceInterfaces and service chains.
 /// The DPF operator renders this template for each DPU and creates the resulting DPUFlavor.
+///
+/// # Arguments
+/// * `namespace` selects the namespace for the immutable template.
+/// * `proxy` configures image-download proxy settings; `None` omits them.
+/// * `registry_mirrors` configures containerd mirrors; an empty slice adds no mirrors.
+/// * `pf_total_sf` supplies the validated SF commitment for each parent PF.
+/// * `intercept_bridging` replaces static PF/VF bridges when configured.
+/// * `dhcp_acl_interfaces` supplies the effective ACL inventory; `None` retains the static ACL.
+/// * `service_vpc_slots` supplies fixed bridges shared with HBN, DHCP, and service chains.
+/// * `extra_bfcfg_parameters` appends operator parameters; an empty slice adds none.
+/// * `enable_delay_host_init` waits for critical DPU services before releasing host initialization.
+/// * `partial_multiplane_enabled` includes Cerebro maintenance initialization.
+/// * `enable_pci_switch_emulation` enables firmware PCI switch emulation when requested.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn flavor_bf4_astra_with_topology(
     namespace: &str,
@@ -971,6 +1005,7 @@ pub(crate) fn flavor_bf4_astra_with_topology(
     pf_total_sf: u32,
     intercept_bridging: Option<&DpfInterceptBridging>,
     dhcp_acl_interfaces: Option<&[DpuServiceInterfaceTemplateDefinition]>,
+    service_vpc_slots: ServiceVpcSlots,
     extra_bfcfg_parameters: &[String],
     enable_delay_host_init: bool,
     partial_multiplane_enabled: bool,
@@ -1005,6 +1040,7 @@ pub(crate) fn flavor_bf4_astra_with_topology(
         ovs: Some(DpuFlavorOvs {
             raw_config_script: Some(get_bf4_astra_ovs_defaults(
                 intercept_bridging,
+                service_vpc_slots,
                 partial_multiplane_enabled,
             )),
         }),
@@ -1596,7 +1632,14 @@ fn get_bf4_nvconfig(
 /// Returns Astra config files, deriving DHCP ACLs from a configured effective interface inventory.
 ///
 /// An absent inventory retains the legacy ACL verbatim, which keeps topology-free template hashes
-/// stable. A configured inventory limits the ACL to the PF/VFs selected for interception.
+/// stable. A configured inventory covers HBN-backed Patch endpoints, including fixed service slots.
+///
+/// # Arguments
+/// * `proxy` configures the containerd download proxy; `None` omits its drop-in.
+/// * `registry_mirrors` adds containerd mirror configuration; an empty slice adds none.
+/// * `dhcp_acl_interfaces` supplies the effective interface inventory; an empty slice adds no rules,
+///   while `None` retains the static ACL.
+/// * `partial_multiplane_enabled` includes the Spectrum-X maintenance script when enabled.
 fn get_bf4_astra_config_files(
     proxy: &Option<DpfProxyDetails>,
     registry_mirrors: &[DpfRegistryMirror],
@@ -1914,7 +1957,11 @@ fn get_bf4_astra_nvconfig(
     }
 }
 
-/// Renders DHCP broadcast drops for the host-facing interfaces in the effective inventory.
+/// Renders DHCP broadcast drops for HBN-backed Patch endpoints, retaining legacy rules without inventory.
+///
+/// # Arguments
+/// * `interfaces` supplies the effective inventory (including fixed service slots); an empty slice
+///   emits no rules, while `None` retains the legacy host-PF and VF0 through VF15 rules.
 fn dhcp_acl_rules(interfaces: Option<&[DpuServiceInterfaceTemplateDefinition]>) -> String {
     let mut rules = String::from("[iptables]\n");
     let mut append_rule = |interface_name: &str| {
@@ -1928,6 +1975,7 @@ fn dhcp_acl_rules(interfaces: Option<&[DpuServiceInterfaceTemplateDefinition]>) 
     if let Some(interfaces) = interfaces {
         // Configured PF/VF identities are represented as Patch interfaces. Read their HBN endpoint
         // names directly so sparse inventories receive rules for exactly their selected endpoints.
+        // Fixed service slots also supply HBN-backed Patch endpoints and receive the same rules.
         for interface_name in interfaces
             .iter()
             .filter(|interface| {
@@ -2007,6 +2055,7 @@ fn ovs_script_raw() -> String {
     .concat()
 }
 
+// This script configures shared OVS telemetry for Weave and xplane; each service still needs to registers its counters.
 fn ovs_cerebro_script_raw() -> &'static str {
     indoc::indoc! {r#"
         #!/bin/bash
@@ -2966,6 +3015,9 @@ run_stage fixed-complete
 "#,
         )
         .expect("synthetic fixed OVS script must be written");
+        // Keep direct invocation inside the fixture if the generated script omits Bash.
+        fs::set_permissions(&fixed_ovs, fs::Permissions::from_mode(0o755))
+            .expect("synthetic fixed OVS script must be executable");
         let xplane = fixture.join("xplane.sh");
         fs::write(
             &xplane,
@@ -2998,6 +3050,11 @@ ovs-vsctl() {
         run_stage injected:required-topology
         return 1
     fi
+    if [[ "$TEST_FAILURE" == required-slot
+        && "$*" == *"--may-exist add-br br-svc-0"* ]]; then
+        run_stage injected:required-slot
+        return 1
+    fi
     if [[ "$TEST_FAILURE" == tolerated-representor
         && "$*" == *"--may-exist add-port br-pf3"* ]]; then
         run_stage injected:tolerated-representor
@@ -3013,7 +3070,11 @@ export -f run_stage ovs-vsctl
         // `{{ if ...cerebro_ifname }}` branch that DPF renders per device. Render the legacy
         // (non-Cerebro) branch here so the staged bash below is executable while still exercising
         // the fixed OVS, telemetry, and xplane ordering around the topology commands.
-        let template = get_bf4_astra_ovs_defaults(Some(&intercept_bridging()), true);
+        let template = get_bf4_astra_ovs_defaults(
+            Some(&intercept_bridging()),
+            ServiceVpcSlots::new(2).expect("two-slot Astra bootstrap inventory must be valid"),
+            true,
+        );
         let (prefix, after_if) = template
             .split_once("{{ if ")
             .expect("astra script must contain the cerebro branch guard");
@@ -3028,10 +3089,7 @@ export -f run_stage ovs-vsctl
             .expect("astra legacy branch must close");
         let script = format!("{prefix}{legacy}{suffix}")
             .replace("/opt/dpf/extra-script-pre-ovs.sh", "\"$TEST_PRE_OVS\"")
-            .replace(
-                "bash -e /etc/mellanox/ovs-script.sh",
-                "bash -e \"$TEST_FIXED_OVS\"",
-            )
+            .replace("/etc/mellanox/ovs-script.sh", "\"$TEST_FIXED_OVS\"")
             .replace(
                 "/usr/local/sbin/configure-xplane-network.sh",
                 "bash \"$TEST_XPLANE\"",
@@ -3069,10 +3127,12 @@ export -f run_stage ovs-vsctl
 
     /// Verifies the topology-backed Astra bootstrap orders prerequisites before dependent setup and
     /// preserves strict versus best-effort failures, so required failures stop later stages without
-    /// making a tolerated representor attachment block completion.
+    /// making a tolerated representor attachment block completion. Fixed slots must finish after
+    /// intercept bridges and before the post hook can use their bridges.
     #[test]
     fn astra_topology_bootstrap_order_and_failure_boundaries() {
         // The successful execution proves hooks surround fixed OVS, telemetry, xplane, and topology.
+        // Both slots must complete after the last intercept command and before the post hook.
         let (output, stages) = run_astra_topology_bootstrap("");
         assert!(
             output.status.success(),
@@ -3098,6 +3158,13 @@ export -f run_stage ovs-vsctl
             exact_position("xplane-entered"),
             exact_position("xplane-complete"),
             containing_position("--may-exist add-br br-pf3"),
+            exact_position("ovs:--timeout 30 br-set-external-id br-vf4 bridge-uplink p-vf4"),
+            exact_position("ovs:--timeout 30 --may-exist add-br br-svc-0"),
+            exact_position("ovs:--timeout 30 set bridge br-svc-0 datapath_type=netdev"),
+            exact_position("ovs:--timeout 30 set bridge br-svc-0 fail_mode=standalone"),
+            exact_position("ovs:--timeout 30 --may-exist add-br br-svc-1"),
+            exact_position("ovs:--timeout 30 set bridge br-svc-1 datapath_type=netdev"),
+            exact_position("ovs:--timeout 30 set bridge br-svc-1 fail_mode=standalone"),
             exact_position("post"),
         ];
         assert!(
@@ -3186,6 +3253,17 @@ export -f run_stage ovs-vsctl
                 expected_success: false,
                 required: &["xplane-complete", "injected:required-topology"],
                 forbidden: &["post"],
+            },
+            // A failed first slot must stop its remaining configuration, later slots, and the post hook.
+            FailureCase {
+                name: "required slot failure",
+                failure: "required-slot",
+                expected_success: false,
+                required: &[
+                    "br-set-external-id br-vf4 bridge-uplink p-vf4",
+                    "injected:required-slot",
+                ],
+                forbidden: &["set bridge br-svc-0", "br-svc-1", "post"],
             },
             // Representor attachment is explicitly best-effort and must still reach the post hook.
             FailureCase {
@@ -4089,6 +4167,7 @@ done
                         40,
                         None,
                         None,
+                        ServiceVpcSlots::default(),
                         &[],
                         false,
                         true,
@@ -4630,12 +4709,16 @@ done
             ),
             // Topology-free Astra brackets its unchanged fixed OVS child.
             (
-                get_bf4_astra_ovs_defaults(None, true),
+                get_bf4_astra_ovs_defaults(None, ServiceVpcSlots::default(), true),
                 "/etc/mellanox/ovs-script.sh",
             ),
             // Topology-backed Astra must enable child errexit before creating topology state.
             (
-                get_bf4_astra_ovs_defaults(Some(&intercept_bridging()), true),
+                get_bf4_astra_ovs_defaults(
+                    Some(&intercept_bridging()),
+                    ServiceVpcSlots::default(),
+                    true,
+                ),
                 "bash -e /etc/mellanox/ovs-script.sh",
             ),
         ] {
@@ -4664,7 +4747,7 @@ done
 
     #[test]
     fn astra_bootstrap_stops_before_post_hook_when_network_setup_fails() {
-        let template = get_bf4_astra_ovs_defaults(None, true);
+        let template = get_bf4_astra_ovs_defaults(None, ServiceVpcSlots::default(), true);
         let (prefix, branches) = template.split_once("{{ if ").unwrap();
         let (_, branches) = branches.split_once(" }}\n").unwrap();
         let (cerebro, legacy) = branches.split_once("{{ else }}\n").unwrap();
@@ -5334,6 +5417,7 @@ done
                     128,
                     None,
                     None,
+                    ServiceVpcSlots::default(),
                     &[],
                     false,
                     true,
@@ -5502,6 +5586,138 @@ done
                 flavor.spec.containerd_config.is_none() => true,
             }
         );
+    }
+
+    /// Verifies zero-slot Astra retains predecessor template bytes and names with and without
+    /// intercept bridging so adding slot support alone cannot change immutable provisioning resources.
+    #[test]
+    fn astra_zero_slots_preserve_predecessor_template_identity() {
+        value_scenarios!(
+            run = |topology: Option<DpfInterceptBridging>| {
+                // Derive SF commitment from the same canonical inventories used by the predecessor.
+                let interfaces = crate::sdk::build_deployment_dpu_interfaces(
+                    DpuDeploymentType::Bf4Astra,
+                    DEFAULT_DPU_NUM_OF_VFS,
+                    topology.as_ref(),
+                );
+                let pf_total_sf = crate::sdk::calculate_astra_pf_total_sf(&interfaces)
+                    .expect("Astra inventory must have valid SF capacity");
+
+                // Preserve the static ACL when topology is absent and use effective interfaces otherwise.
+                let template = flavor_bf4_astra_with_topology(
+                    "astra-ns",
+                    &None,
+                    &[],
+                    pf_total_sf,
+                    topology.as_ref(),
+                    topology.as_ref().map(|_| interfaces.as_slice()),
+                    ServiceVpcSlots::default(),
+                    &[],
+                    false,
+                    true,
+                    false,
+                )
+                .expect("zero-slot Astra template must render");
+
+                // Compare full template bytes and naming against the independent predecessor capture.
+                (
+                    hex::encode(Sha256::digest(template.spec.template.as_bytes())),
+                    template.unique_name("astra").expect("Astra template name must render"),
+                )
+            };
+
+            "zero-setting compatibility captured at 4cf718f72af8b46fb066311bcf39c11728c04c88" {
+                // Static Astra must retain its complete template and name without an operator change.
+                None => (
+                    "8be5665bbe05eb6969a2befe4761d9363e7154ad985676b57c4bcf338b8be412".to_string(),
+                    "astra-8745ce3297adbaf1".to_string(),
+                ),
+                // Configured interception must independently retain its PF/VF bootstrap and DHCP ACL.
+                Some(intercept_bridging()) => (
+                    "1cf41f9131221b8d15ca5c41beb7502c3b3d14c717676f09928604e7aa343dc5".to_string(),
+                    "astra-80965100f6f6e003".to_string(),
+                ),
+            }
+        );
+    }
+
+    /// Verifies positive Astra slots change only slot bridges, PF_TOTAL_SF, and errexit in the
+    /// bootstrap and fixed OVS child, preserving unrelated provisioning configuration when enabled.
+    #[test]
+    fn astra_service_slots_preserve_unrelated_template_fields() {
+        // Use the static zero-slot profile to compare changes introduced by positive slots.
+        let baseline = flavor_bf4_astra("astra-ns", &None, 40, &[], false).unwrap();
+        let baseline_spec = flavor_spec_from_template(&baseline);
+        let baseline_ovs = baseline_spec
+            .ovs
+            .as_ref()
+            .unwrap()
+            .raw_config_script
+            .as_ref()
+            .unwrap();
+
+        for count in [
+            // One slot must append exactly one isolated bridge without changing fixed Astra services.
+            1,
+            // Multiple slots must use distinct canonical names and remain before the post-OVS hook.
+            3,
+        ] {
+            // Hold every other input fixed so only the slot inventory and its SF commitment vary.
+            let slots = ServiceVpcSlots::new(count).expect("bounded slot inventory");
+            let actual = flavor_bf4_astra_with_topology(
+                "astra-ns",
+                &None,
+                &[],
+                40 + 2 * count,
+                None,
+                None,
+                slots,
+                &[],
+                false,
+                true,
+                false,
+            )
+            .unwrap();
+            let mut expected_spec = baseline_spec.clone();
+            // Slot setup requires fixed OVS setup to succeed before creating its bridges.
+            let mut expected_ovs = baseline_ovs
+                .replacen("#!/bin/bash\n", "#!/bin/bash\nset -e\n", 1)
+                .replace(
+                    "/etc/mellanox/ovs-script.sh\n",
+                    "bash -e /etc/mellanox/ovs-script.sh\n",
+                );
+            let bridges = (0..count).map(|index| format!(
+                "_ovs-vsctl --may-exist add-br br-svc-{index}\n_ovs-vsctl set bridge br-svc-{index} datapath_type=netdev\n_ovs-vsctl set bridge br-svc-{index} fail_mode=standalone\n"
+            )).collect::<String>();
+            let post_hook = "if [ -x /opt/dpf/extra-script-post-ovs.sh ]; then /opt/dpf/extra-script-post-ovs.sh; fi\n";
+            expected_ovs = expected_ovs.replace(post_hook, &format!("{bridges}{post_hook}"));
+            expected_spec.ovs.as_mut().unwrap().raw_config_script = Some(expected_ovs);
+            // Match the caller-supplied pool increase (one HBN SF and one DHCP SF for each slot).
+            let total = expected_spec.nvconfig.as_mut().unwrap()[0]
+                .parameters
+                .as_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|value| value.starts_with("PF_TOTAL_SF="))
+                .unwrap();
+            *total = format!("PF_TOTAL_SF={}", 40 + 2 * count);
+            let expected = flavor_template_from_flavor(&DPUFlavor {
+                metadata: baseline.metadata.clone(),
+                spec: expected_spec,
+            })
+            .unwrap();
+
+            // Compare the serialized template and its public name so unrelated Astra fields cannot drift.
+            assert_eq!(
+                actual.spec.template, expected.spec.template,
+                "slot count {count}"
+            );
+            assert_eq!(
+                actual.unique_name("astra").unwrap(),
+                expected.unique_name("astra").unwrap(),
+                "slot count {count}"
+            );
+        }
     }
 
     #[test]
@@ -5787,7 +6003,7 @@ done
         value_scenarios!(
             run = |(p, enabled)| {
                 let template = flavor_bf4_astra_with_topology(
-                    "astra-ns", &p, &[], 128, None, None, &[], true, enabled, false,
+                    "astra-ns", &p, &[], 128, None, None, ServiceVpcSlots::default(), &[], true, enabled, false,
                 ).unwrap();
                 let spec = flavor_spec_from_template(&template);
                 assert_eq!(
@@ -6285,13 +6501,17 @@ done
         value_scenarios!(
             run = |script: String| {
                 // Reject separate creation or Interface updates that expose an intermediate p0 configuration.
-                script
+                // Further Interface keys may ride in the same transaction.
+                let p0_lines: Vec<&str> = script
                     .lines()
                     .map(str::trim)
                     .filter(|line| {
                         line.contains("add-port br-sfc p0") || line.contains("set Interface p0 ")
                     })
-                    .eq(["_ovs-vsctl --may-exist add-port br-sfc p0 -- set Interface p0 type=dpdk mtu_request=9216"])
+                    .collect();
+                matches!(p0_lines.as_slice(), [line] if line.starts_with(
+                    "_ovs-vsctl --may-exist add-port br-sfc p0 -- set Interface p0 type=dpdk mtu_request=9216"
+                ))
             };
 
             // BF3 and BF3Gb200 share this p0 initialization sequence.
@@ -6312,6 +6532,65 @@ done
             // Astra without Cerebro inventory selects the legacy embedded script.
             "Astra legacy" {
                 ovs_legacy_script_raw().to_string() => true,
+            }
+        );
+    }
+
+    #[test]
+    fn hbn_flavors_mark_every_physical_port_as_an_hbn_uplink() {
+        // HBN finds its uplinks by this key, and its value must be the HBN interface the port is
+        // chained to, or HBN treats the uplink as a host port and refuses NAT rules. Each port is
+        // created with its type, MTU and key in one transaction, then tagged as DPF tags it.
+        let uplinks: Vec<(String, String)> = crate::sdk::build_dpu_interfaces_vec()
+            .into_iter()
+            .filter(|interface| interface.iface_type == DpuServiceInterfaceTemplateType::Physical)
+            .map(|interface| {
+                let hbn_interface = interface
+                    .chained_svc_if
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|(service, _)| service == DOCA_HBN_SERVICE_NAME)
+                    .map(|(_, hbn_interface)| hbn_interface)
+                    .expect("every physical port is chained to HBN");
+                (interface.name, hbn_interface)
+            })
+            .collect();
+        assert_eq!(
+            uplinks
+                .iter()
+                .map(|(port, _)| port.as_str())
+                .collect::<Vec<_>>(),
+            ["p0", "p1"]
+        );
+        let marks_every_uplink = |script: String| {
+            uplinks.iter().all(|(port, hbn_interface)| {
+                let port_lines: Vec<&str> = script
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| {
+                        line.contains(&format!("add-port br-sfc {port}"))
+                            || line.contains(&format!("set Interface {port} "))
+                    })
+                    .collect();
+                port_lines
+                    == [format!(
+                        "_ovs-vsctl --may-exist add-port br-sfc {port} -- set Interface {port} \
+                         type=dpdk mtu_request=9216 external_ids:hbn_uplink={hbn_interface}"
+                    )]
+                    && script.contains(&format!(
+                        "_ovs-vsctl set Port {port} external_ids:dpf-type=physical\n"
+                    ))
+            })
+        };
+        value_scenarios!(
+            run = |script: String| marks_every_uplink(script);
+
+            "default BF3" {
+                get_default_ovs_defaults_base() => true,
+            }
+
+            "generic BF4" {
+                get_bf4_ovs_defaults_base() => true,
             }
         );
     }

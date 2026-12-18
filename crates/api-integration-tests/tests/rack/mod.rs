@@ -128,7 +128,7 @@ async fn run_machine_a_tron_racks_test(
         .into_iter()
         .flat_map(|(device_type, manufacturer, count)| {
             (0..count).map(move |index| ExpectedRackGroupMember {
-                cartridge_index: Some(0),
+                position: Some(0),
                 id: format!("{rack_id}-{device_type}-{index}"),
                 device_type: device_type.clone(),
                 manufacturer: manufacturer.into(),
@@ -261,6 +261,7 @@ async fn run_machine_a_tron_racks_test(
         bmc_mock_certs_dir: None,
         configure_carbide_bmc_proxy_host: None,
         persist_dir: None,
+        tpm: None,
         cleanup_on_quit: false,
         register_expected_machines: true,
         host_bmc_password: None,

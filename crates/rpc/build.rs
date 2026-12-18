@@ -181,6 +181,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "#[serde(skip_serializing)]",
         )
         .field_attribute(
+            "ExpectedMachineList.allow_delete_with_actual_inventory",
+            "#[serde(skip_serializing)]",
+        )
+        .field_attribute(
             "forge.NetworkSecurityGroupRuleAttributes.direction",
             "#[serde(deserialize_with = \"NetworkSecurityGroupRuleDirection::from_string\", serialize_with = \"NetworkSecurityGroupRuleDirection::serialize_from_enum_i32\")]",
         )
@@ -191,6 +195,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .field_attribute(
             "forge.NetworkSecurityGroupRuleAttributes.action",
             "#[serde(deserialize_with = \"NetworkSecurityGroupRuleAction::from_string\", serialize_with = \"NetworkSecurityGroupRuleAction::serialize_from_enum_i32\")]",
+        )
+        .field_attribute(
+            "forge.SpdmAttestationDetails.failure_category",
+            "#[serde(serialize_with = \"SpdmFailureCategory::serialize_optional\")]",
+        )
+        .field_attribute(
+            "forge.SpdmAttestationDetails.failure_reason",
+            "#[serde(serialize_with = \"SpdmFailureReason::serialize_optional\")]",
         )
         .type_attribute(
             "forge.NetworkSecurityGroupRuleAttributes.source_net",
@@ -210,6 +222,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .field_attribute("machine_discovery.BlockDevice.device_type", "#[serde(default)]")
         .field_attribute("machine_discovery.NvmeDevice.serial", "#[serde(default)]")
         .field_attribute("machine_discovery.Gpu.pci_device_id", "#[serde(default)]")
+        .field_attribute("machine_discovery.Gpu.sku", "#[serde(default)]")
         .field_attribute(
             "machine_discovery.LldpSwitchData.id",
             "#[serde(default, skip_serializing_if = \"String::is_empty\")]",

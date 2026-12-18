@@ -45,15 +45,8 @@ func (v *InterfaceStatus) UnmarshalJSON(src []byte) error {
 	if err != nil {
 		return err
 	}
-	enumTypeValue := InterfaceStatus(value)
-	for _, existing := range AllowedInterfaceStatusEnumValues {
-		if existing == enumTypeValue {
-			*v = enumTypeValue
-			return nil
-		}
-	}
-
-	return fmt.Errorf("%+v is not a valid InterfaceStatus", value)
+	*v = InterfaceStatus(value)
+	return nil
 }
 
 // NewInterfaceStatusFromValue returns a pointer to a valid InterfaceStatus

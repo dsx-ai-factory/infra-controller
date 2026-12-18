@@ -1,4 +1,4 @@
-# Machine-a-tron RMS Mock <Badge intent="info">v2.3</Badge> <Badge intent="launch" minimal>New</Badge>
+# Machine-a-tron RMS Mock <Badge intent="info">v2.3</Badge>
 
 machine-a-tron hosts a mock of the Rack Management Service (RMS) gRPC API, so
 the NICo rack workflows that call RMS run against a simulated fleet with no RMS
@@ -19,8 +19,11 @@ listener, on the same port (`service.bmcMock.port`, default `1266`) and with
 the same certificate as the Redfish, control, and UFM mock routes. It is
 always present, has no enable flag, and is called only when
 `nico-api.rms.apiUrl` points at it. Placement, addresses, and power state come
-from the same simulated devices that answer Redfish, so RMS and Redfish never
-disagree about a device.
+from the same simulated devices that answer Redfish. On the simulated GB200
+and GB300 NVL72 racks, RMS numbers compute and switch slots together from the
+first compute tray at U11 (slot 1). Tray indexes start at zero separately for
+compute and switch trays. Redfish continues to report the platform's chassis
+numbering.
 
 | Area | RPCs |
 | --- | --- |

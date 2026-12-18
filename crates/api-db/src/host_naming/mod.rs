@@ -72,7 +72,7 @@ use model::machine_interface::InterfaceType;
 use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
 
-use crate::db_read::DbReader;
+use crate::db_read::{AsDbReader, DbReader};
 use crate::{DatabaseError, DatabaseResult};
 
 /// The `machine_interfaces.hostname` column is `VARCHAR(63)` (the DNS label
@@ -175,13 +175,10 @@ pub async fn hostname_for(
 /// The hostname `hostname_for` would return for `ctx`, without the writes a
 /// strategy may make on the way to it. For deciding whether a stored name is
 /// current from a transaction that must not write or lock rows.
-pub(crate) async fn preview_hostname_for<DB>(
+pub(crate) async fn preview_hostname_for<DB: AsDbReader + Send>(
     conn: &mut DB,
     ctx: &NamingContext<'_>,
-) -> DatabaseResult<String>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> DatabaseResult<String> {
     let naming = match configured() {
         HostNamingStrategyKind::IpAddress => IpHostNamingStrategy.preview(conn, ctx).await?,
         HostNamingStrategyKind::SerialNumber => {
@@ -215,10 +212,13 @@ pub trait HostNamingStrategy: Send + Sync {
     /// The decision `name` would make for `ctx`, reading only. A strategy
     /// whose `name` writes rows on the way to its answer derives the same
     /// names without those writes.
-    async fn preview<DB>(&self, conn: &mut DB, ctx: &NamingContext<'_>) -> DatabaseResult<Naming>
+    async fn preview<DB: AsDbReader + Send>(
+        &self,
+        conn: &mut DB,
+        ctx: &NamingContext<'_>,
+    ) -> DatabaseResult<Naming>
     where
-        Self: Sized,
-        for<'db> &'db mut DB: DbReader<'db>;
+        Self: Sized;
 }
 
 /// Config-selectable naming strategy. Deserializes from snake_case (e.g.
@@ -290,10 +290,11 @@ impl HostNamingStrategy for IpHostNamingStrategy {
         Ok(Naming::Assign(ip_or_dormant(ctx)?))
     }
 
-    async fn preview<DB>(&self, _conn: &mut DB, ctx: &NamingContext<'_>) -> DatabaseResult<Naming>
-    where
-        for<'db> &'db mut DB: DbReader<'db>,
-    {
+    async fn preview<DB: AsDbReader + Send>(
+        &self,
+        _conn: &mut DB,
+        ctx: &NamingContext<'_>,
+    ) -> DatabaseResult<Naming> {
         Ok(Naming::Assign(ip_or_dormant(ctx)?))
     }
 }
@@ -312,10 +313,11 @@ impl HostNamingStrategy for FunHostNamingStrategy {
         self.preview(txn, ctx).await
     }
 
-    async fn preview<DB>(&self, conn: &mut DB, ctx: &NamingContext<'_>) -> DatabaseResult<Naming>
-    where
-        for<'db> &'db mut DB: DbReader<'db>,
-    {
+    async fn preview<DB: AsDbReader + Send>(
+        &self,
+        conn: &mut DB,
+        ctx: &NamingContext<'_>,
+    ) -> DatabaseResult<Naming> {
         match classify_stable(ctx) {
             StableDecision::Keep => {
                 // Self-heal a name duplicated within this domain. Two interfaces
@@ -325,7 +327,7 @@ impl HostNamingStrategy for FunHostNamingStrategy {
                 // The same name in two *different* domains is legal, settled
                 // data and is left alone.
                 let current = ctx.current_hostname.unwrap_or_default();
-                if hostname_duplicated(&mut *conn, current, ctx.domain_id).await? {
+                if hostname_duplicated(conn.as_db_reader(), current, ctx.domain_id).await? {
                     tracing::warn!(
                         hostname = %current,
                         "hostname is shared by multiple interfaces in this domain; generating a replacement"
@@ -377,11 +379,12 @@ impl HostNamingStrategy for SerialNumberHostNamingStrategy {
     /// The names `name` derives, without the holder checks and the rename of
     /// a demoted sibling that `claim_bare_serial_hostname` performs: those
     /// run once `name` is called under the row locks.
-    async fn preview<DB>(&self, conn: &mut DB, ctx: &NamingContext<'_>) -> DatabaseResult<Naming>
-    where
-        for<'db> &'db mut DB: DbReader<'db>,
-    {
-        match usable_serial(conn, ctx).await? {
+    async fn preview<DB: AsDbReader + Send>(
+        &self,
+        conn: &mut DB,
+        ctx: &NamingContext<'_>,
+    ) -> DatabaseResult<Naming> {
+        match usable_serial(conn.as_db_reader(), ctx).await? {
             Some(serial) if ctx.is_primary => Ok(Naming::Assign(serial_to_hostname(&serial)?)),
             Some(serial) => Ok(Naming::Assign(serial_with_mac_hostname(
                 &serial,
@@ -438,10 +441,11 @@ impl HostNamingStrategy for MacAddressHostNamingStrategy {
         Ok(Naming::Assign(mac_hostname(ctx.mac_address)))
     }
 
-    async fn preview<DB>(&self, _conn: &mut DB, ctx: &NamingContext<'_>) -> DatabaseResult<Naming>
-    where
-        for<'db> &'db mut DB: DbReader<'db>,
-    {
+    async fn preview<DB: AsDbReader + Send>(
+        &self,
+        _conn: &mut DB,
+        ctx: &NamingContext<'_>,
+    ) -> DatabaseResult<Naming> {
         Ok(Naming::Assign(mac_hostname(ctx.mac_address)))
     }
 }
@@ -617,10 +621,7 @@ fn validate_dns_name(hostname: String) -> DatabaseResult<String> {
 ///
 /// All candidate names are built before any database `await`, since the name
 /// generator can't be held across one.
-async fn generate_unique_hostname<DB>(conn: &mut DB) -> DatabaseResult<String>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+async fn generate_unique_hostname<DB: AsDbReader>(conn: &mut DB) -> DatabaseResult<String> {
     let candidates: Vec<String> = {
         let mut generator = names::Generator::default();
         (0..MAX_PLAIN_TRIES)
@@ -629,7 +630,7 @@ where
             .collect()
     };
     for candidate in candidates {
-        if !hostname_taken(&mut *conn, &candidate).await? {
+        if !hostname_taken(conn.as_db_reader(), &candidate).await? {
             return Ok(candidate);
         }
     }
@@ -639,12 +640,14 @@ where
     let base = names::Generator::default()
         .next()
         .ok_or_else(|| DatabaseError::internal("names generator produced no name".to_string()))?;
-    if base.len() <= MAX_HOSTNAME_LEN && !hostname_taken(&mut *conn, &base).await? {
+    if base.len() <= MAX_HOSTNAME_LEN && !hostname_taken(conn.as_db_reader(), &base).await? {
         return Ok(base);
     }
     for suffix in 1..=MAX_SUFFIX_PROBE {
         let candidate = format!("{base}-{suffix}");
-        if candidate.len() <= MAX_HOSTNAME_LEN && !hostname_taken(&mut *conn, &candidate).await? {
+        if candidate.len() <= MAX_HOSTNAME_LEN
+            && !hostname_taken(conn.as_db_reader(), &candidate).await?
+        {
             return Ok(candidate);
         }
     }
@@ -816,10 +819,10 @@ async fn update_interface_hostname(
     sqlx::query(query)
         .bind(hostname)
         .bind(interface_id)
-        .execute(&mut *txn)
+        .execute(txn)
         .await
-        .map_err(|e| DatabaseError::query(query, e))?;
-    crate::dns::domain::bump_serial_for_interface(txn, interface_id).await
+        .map(|_| ())
+        .map_err(|e| DatabaseError::query(query, e))
 }
 
 #[cfg(test)]

@@ -24,6 +24,7 @@ use model::resource_pool::{
 };
 use model::vpc::VpcDpuLoopback;
 use sqlx::PgPool;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tokio::net::TcpListener;
 use tokio::sync::{Barrier, Notify};
 use tokio::task::JoinSet;
@@ -48,10 +49,28 @@ pub(in crate::tests) const SECOND_REMOTE_POOL: &str = "test-remote-manual";
 const AUTHORITY: &str = "test-fabric";
 const PROVIDER_POOL: &str = "test-integers";
 
-/// Run deliberate IPv6 SQL stalls one at a time so their observers can acquire
-/// a connection even with the shared test budget set to five.
-pub(in crate::tests) static IPV6_BACKFILL_GATE: tokio::sync::Mutex<()> =
+/// Run deliberate resource pool SQL stalls one at a time across these fixtures.
+pub(in crate::tests) static RESOURCE_POOL_SQL_STALL_GATE: tokio::sync::Mutex<()> =
     tokio::sync::Mutex::const_new(());
+
+/// Wait before opening the harness pool so queued tests leave its connections
+/// available for fixture setup. TestEnv opens a separate pool for API queries.
+pub(in crate::tests) async fn with_sql_stall_pool<Fut: Future<Output = eyre::Result<()>>>(
+    pool_options: PgPoolOptions,
+    options: PgConnectOptions,
+    run: impl FnOnce(PgPool) -> Fut,
+) -> eyre::Result<()> {
+    let _gate = RESOURCE_POOL_SQL_STALL_GATE.lock().await;
+    let database = pool_options.connect_lazy_with(options);
+    let result = Box::pin(run(database.clone())).await;
+    match tokio::time::timeout(Duration::from_secs(10), database.close()).await {
+        Ok(()) => result,
+        Err(timeout) => Err(match result {
+            Err(error) => error.wrap_err("the test database also timed out during cleanup"),
+            Ok(()) => timeout.into(),
+        }),
+    }
+}
 
 /// `RemotePool` binds one logical pool to the provider. Integer fixtures seed
 /// `start` and `start + 1`; the IPv4 fixture seeds three consecutive addresses.
@@ -215,10 +234,18 @@ impl RemotePoolFixture {
     /// `start_ipv6` moves the optional DPU IPv6 loopback pool to the provider.
     /// The three provisioned values can be exposed incrementally by growth.
     pub(in crate::tests) async fn start_ipv6(database: PgPool) -> eyre::Result<Self> {
+        Self::start_ipv6_pool(database, model::resource_pool::common::LOOPBACK_IP_V6).await
+    }
+
+    /// Give the selected address pool an IPv6-only provider and a matching definition.
+    pub(in crate::tests) async fn start_ipv6_pool(
+        database: PgPool,
+        pool_name: &'static str,
+    ) -> eyre::Result<Self> {
         let mut fixture = Self::start_with_typed_values(
             database,
             &[RemotePool {
-                name: model::resource_pool::common::LOOPBACK_IP_V6,
+                name: pool_name,
                 start: 0xa,
                 auto_assign: true,
             }],
@@ -233,7 +260,7 @@ impl RemotePoolFixture {
         // Address fixtures are not registered until initialize; replace the
         // generic fixture's IPv4 declaration with this pool's actual family.
         fixture.definitions.insert(
-            model::resource_pool::common::LOOPBACK_IP_V6.to_owned(),
+            pool_name.to_owned(),
             ResourcePoolDef {
                 pool_type: ResourcePoolType::Ipv6,
                 prefix: None,
@@ -506,10 +533,44 @@ impl RemotePoolFixture {
         source: PoolDefinitionSource,
         initial_definitions: &HashMap<String, ResourcePoolDef>,
     ) -> eyre::Result<Vec<CapturedLog>> {
-        let mut monitor = ResourcePoolMonitor::new(
-            self.env.pool.clone(),
-            &self.env.config.resource_pool_backends,
-        )?;
+        let monitor = self
+            .cancel
+            .run_until_cancelled(async {
+                let bindings = db::resource_pool::binding::all(&self.env.pool).await?;
+                let monitor = ResourcePoolMonitor::prepare(
+                    self.env.pool.clone(),
+                    &self.env.config.resource_pool_backends,
+                    &self.selections,
+                    source,
+                    &bindings,
+                )
+                .await?;
+                if matches!(source, PoolDefinitionSource::SeedConfiguration) {
+                    monitor
+                        .preflight_new(
+                            &self.selections,
+                            &self.definitions,
+                            initial_definitions,
+                            &bindings,
+                        )
+                        .await?;
+                }
+                Ok::<_, eyre::Report>(monitor)
+            })
+            .await
+            .ok_or_else(|| eyre::eyre!("resource pool preparation cancelled"))??;
+        self.initialize_with_monitor(monitor, source, initial_definitions)
+            .await
+    }
+
+    /// `initialize_with_monitor` resolves bindings and registers pools using
+    /// supplied provider connections, without preparing configuration again.
+    pub(in crate::tests) async fn initialize_with_monitor(
+        &mut self,
+        mut monitor: ResourcePoolMonitor,
+        source: PoolDefinitionSource,
+        initial_definitions: &HashMap<String, ResourcePoolDef>,
+    ) -> eyre::Result<Vec<CapturedLog>> {
         let mut txn = self.env.pool.txn_begin().await?;
         let registry = monitor
             .resolve_registry(
@@ -526,7 +587,7 @@ impl RemotePoolFixture {
             let (result, logs) = capture_logs_async(db::resource_pool::reconcile_pool_defs(
                 &mut txn,
                 &self.definitions,
-                &carbide_instrument::Instrumentation::noop(),
+                &self.env.api.instrumentation,
             ))
             .await;
             result?;
@@ -545,6 +606,7 @@ impl RemotePoolFixture {
                 self.env.api.work_lock_manager_handle.clone(),
             )
             .with_resource_pool_registry(registry)
+            .with_instrumentation(self.env.api.instrumentation.clone())
             .with_endpoint_explorer(self.env.endpoint_explorer.clone())
             .with_runtime_config(self.env.config.clone())
             .build(),

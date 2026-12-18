@@ -37,7 +37,7 @@ func TestExpectedRackGroupMember_ToProto(t *testing.T) {
 			require.Equal(t, members, result)
 			stored, err := json.Marshal(result)
 			require.NoError(t, err)
-			require.JSONEq(t, `{"type":"`+string(tc.rest)+`","manufacturer":"NVIDIA","id":"device-01","cartridgeIndex":null}`, string(stored))
+			require.JSONEq(t, `{"type":"`+string(tc.rest)+`","manufacturer":"NVIDIA","id":"device-01","position":null}`, string(stored))
 		})
 	}
 }
@@ -55,9 +55,15 @@ func TestExpectedRackGroupMember_FromProto(t *testing.T) {
 }
 
 func TestExpectedRackGroupProtoConversion(t *testing.T) {
-	t.Run("preserves optional cartridge index", func(t *testing.T) {
+	t.Run("legacy cartridge index is not a rack U position", func(t *testing.T) {
+		var member ExpectedRackGroupMember
+		require.NoError(t, json.Unmarshal([]byte(`{"type":"Compute","manufacturer":"NVIDIA","id":"device-01","cartridgeIndex":7}`), &member))
+		require.Nil(t, member.Position)
+		require.Nil(t, member.ToProto().Position)
+	})
+	t.Run("preserves optional rack U position", func(t *testing.T) {
 		for _, index := range []*uint32{nil, cutil.GetPtr(uint32(0)), cutil.GetPtr(uint32(7)), cutil.GetPtr(^uint32(0))} {
-			member := ExpectedRackGroupMember{Type: ExpectedRackGroupMemberTypeCompute, Manufacturer: "NVIDIA", ID: "device-01", CartridgeIndex: index}
+			member := ExpectedRackGroupMember{Type: ExpectedRackGroupMemberTypeCompute, Manufacturer: "NVIDIA", ID: "device-01", Position: index}
 			stored, err := json.Marshal(member)
 			require.NoError(t, err)
 			var loaded, result ExpectedRackGroupMember

@@ -322,17 +322,12 @@ func TestMachine_NewAPIMachine(t *testing.T) {
 					},
 				},
 			},
-			BmcInfo: &corev1.BmcInfo{
+			Bmc: &corev1.BmcEndpoint{
 				Ip:  cutil.GetPtr("10.100.1.1"),
 				Mac: cutil.GetPtr("00-B0-D0-63-C2-26"),
 			},
 		},
 	}
-
-	// Convert Machine Health info data into health report interface
-	var machineHealth map[string]interface{}
-	machineHealthJSON, _ := json.Marshal(machineInfo1.Machine.GetStatus().GetHealth())
-	_ = json.Unmarshal(machineHealthJSON, &machineHealth)
 
 	dbm := &cdbm.Machine{
 		ID:                       mID,
@@ -346,7 +341,7 @@ func TestMachine_NewAPIMachine(t *testing.T) {
 		ProductName:              cutil.GetPtr("someProductName"),
 		SerialNumber:             cutil.GetPtr(uuid.NewString()),
 		Metadata:                 &cdbm.SiteControllerMachine{Machine: machineInfo1.Machine},
-		Health:                   machineHealth,
+		Health:                   &cdbm.SiteControllerMachineHealth{HealthReport: machineInfo1.Machine.GetStatus().GetHealth()},
 		DefaultMacAddress:        cutil.GetPtr("00:00:00:00:00:00"),
 		Hostname:                 cutil.GetPtr("test.com"),
 		IsInMaintenance:          true,
@@ -466,8 +461,8 @@ func TestMachine_NewAPIMachine(t *testing.T) {
 
 	if apimi.Metadata != nil {
 		if apimi.Metadata.BMCInfo != nil {
-			assert.Equal(t, *apimi.Metadata.BMCInfo.IP, *machineInfo1.Machine.BmcInfo.Ip)   //nolint:staticcheck // Verify the legacy Core response fixture.
-			assert.Equal(t, *apimi.Metadata.BMCInfo.Mac, *machineInfo1.Machine.BmcInfo.Mac) //nolint:staticcheck // Verify the legacy Core response fixture.
+			assert.Equal(t, *apimi.Metadata.BMCInfo.IP, *machineInfo1.Machine.Bmc.Ip)
+			assert.Equal(t, *apimi.Metadata.BMCInfo.Mac, *machineInfo1.Machine.Bmc.Mac)
 		}
 
 		if apimi.Metadata.DMIData != nil {
@@ -654,19 +649,48 @@ func TestAPIBMCInfo_FromProto(t *testing.T) {
 	}
 }
 
+func TestAPIMachineGPUInfo_FromProto(t *testing.T) {
+	cases := []struct {
+		name    string
+		sku     *string
+		wantSku string
+	}{
+		{name: "renders the SKU as reported by the host BMC", sku: cutil.GetPtr("0x6C070000"), wantSku: `"0x6C070000"`},
+		{name: "renders null when the SKU is not known", wantSku: `null`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gpu := APIMachineGPUInfo{}
+			gpu.FromProto(&corev1.Gpu{Name: "NVIDIA GB300", Sku: tc.sku})
+
+			response, err := json.Marshal(gpu)
+			require.NoError(t, err)
+
+			var fields map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(response, &fields))
+			sku, found := fields["sku"]
+			require.True(t, found)
+			assert.JSONEq(t, tc.wantSku, string(sku))
+		})
+	}
+}
+
 func TestAPIMachineMetadata_FromProto(t *testing.T) {
 	cases := []struct {
 		name               string
 		machine            *corev1.Machine
 		wantLifecycleState *APIMachineLifecycleState
+		wantGPUSkus        []string
 		wantJSON           string
 	}{
 		{
-			name: "missing machine clears metadata",
+			name:        "missing machine clears metadata",
+			wantGPUSkus: []string{},
 			wantJSON: `{
 				"dmiData": null,
 				"bmcInfo": null,
 				"gpus": [],
+				"gpuSkus": [],
 				"disks": [],
 				"networkInterfaces": [],
 				"infinibandInterfaces": [],
@@ -678,10 +702,36 @@ func TestAPIMachineMetadata_FromProto(t *testing.T) {
 			name:               "missing BMC data remains null",
 			machine:            &corev1.Machine{},
 			wantLifecycleState: &APIMachineLifecycleState{},
+			wantGPUSkus:        []string{},
 			wantJSON: `{
 				"dmiData": null,
 				"bmcInfo": null,
 				"gpus": [],
+				"gpuSkus": [],
+				"disks": [],
+				"networkInterfaces": [],
+				"infinibandInterfaces": [],
+				"lifecycleState": {
+					"value": "",
+					"isAboveSLA": false,
+					"updated": null,
+					"slaSeconds": 0
+				},
+				"lldpNeighbors": []
+			}`,
+		},
+		{
+			name: "GPU SKUs come from the Core status",
+			machine: &corev1.Machine{
+				Status: &corev1.MachineStatus{GpuSkus: []string{"0x6C070000", "0x6D070000"}},
+			},
+			wantLifecycleState: &APIMachineLifecycleState{},
+			wantGPUSkus:        []string{"0x6C070000", "0x6D070000"},
+			wantJSON: `{
+				"dmiData": null,
+				"bmcInfo": null,
+				"gpus": [],
+				"gpuSkus": ["0x6C070000", "0x6D070000"],
 				"disks": [],
 				"networkInterfaces": [],
 				"infinibandInterfaces": [],
@@ -701,6 +751,7 @@ func TestAPIMachineMetadata_FromProto(t *testing.T) {
 				DMIData:              &APIDMIData{},
 				BMCInfo:              &APIBMCInfo{},
 				GPUs:                 []APIMachineGPUInfo{{}},
+				GPUSkus:              []string{"stale"},
 				NetworkInterfaces:    []APIMachineNetworkInterface{{}},
 				InfiniBandInterfaces: []APIMachineInfiniBandInterface{{}},
 				LifecycleState:       &APIMachineLifecycleState{},
@@ -713,6 +764,7 @@ func TestAPIMachineMetadata_FromProto(t *testing.T) {
 			assert.Nil(t, metadata.BMCInfo)
 			assert.NotNil(t, metadata.GPUs)
 			assert.Empty(t, metadata.GPUs)
+			assert.Equal(t, tc.wantGPUSkus, metadata.GPUSkus)
 			assert.NotNil(t, metadata.NetworkInterfaces)
 			assert.Empty(t, metadata.NetworkInterfaces)
 			assert.NotNil(t, metadata.InfiniBandInterfaces)

@@ -16,6 +16,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/NVIDIA/infra-controller/rest-api/common/pkg/grpcproxy"
+	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/nicoapi"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/componentmanager/providerapi"
 	nicoprovider "github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/componentmanager/providers/nico"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/devicetypes"
@@ -52,15 +53,26 @@ type componentFirmwareReader interface {
 	GetComponentFirmwareDetails(context.Context, *corev1.GetComponentFirmwareDetailsRequest) (*corev1.GetComponentFirmwareDetailsResponse, error)
 }
 
-// componentDetailsReader binds both passive capabilities to the same provider client.
-type componentDetailsReader interface {
-	componentPowerReader
-	componentFirmwareReader
+// nvLinkDomainClient reads and deletes Core NVLink Domains. Flow keeps no
+// copy of them, so every Domain read goes to Core.
+type nvLinkDomainClient interface {
+	GetNVLinkDomains(context.Context) ([]nicoapi.NVLinkDomain, error)
+	GetNVLinkDomain(context.Context, string) (*nicoapi.NVLinkDomain, error)
+	DeleteNVLinkDomain(context.Context, string) error
+	FindSwitchNVLinkDomainUUIDs(context.Context, []string) (map[string]string, error)
 }
 
-// detailsReaderFromRegistry lends the configured client's passive capabilities.
+// coreClient binds the Core capabilities Flow serves directly to the same
+// provider client.
+type coreClient interface {
+	componentPowerReader
+	componentFirmwareReader
+	nvLinkDomainClient
+}
+
+// coreClientFromRegistry lends the configured client's Core capabilities.
 // An absent provider leaves Flow task reads available without inventing Core facts.
-func detailsReaderFromRegistry(registry *providerapi.ProviderRegistry) componentDetailsReader {
+func coreClientFromRegistry(registry *providerapi.ProviderRegistry) coreClient {
 	provider, ok := registry.Get(nicoprovider.ProviderName).(*nicoprovider.Provider)
 	if !ok || provider == nil {
 		return nil

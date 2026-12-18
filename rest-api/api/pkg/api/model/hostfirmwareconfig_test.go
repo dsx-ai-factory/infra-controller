@@ -5,12 +5,14 @@ package model
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
 
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 	corev1 "github.com/NVIDIA/infra-controller/rest-api/proto/core/gen/v1"
+	"github.com/NVIDIA/infra-controller/rest-api/sdk/standard"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -363,6 +365,115 @@ func TestAPIHostFirmwareConfigCreateOrUpdateRequest_Validate(t *testing.T) {
 	}
 }
 
+// TestHostFirmwareConfigCreateOrUpdateRequest_UnmarshalJSON checks the SDK wire
+// contract against REST validation and the embedded schema kept in this package.
+func TestHostFirmwareConfigCreateOrUpdateRequest_UnmarshalJSON(t *testing.T) {
+	const requestDriveModel = "St24000NM005h"
+	schema := testComponentSchema(t, "HostFirmwareConfigCreateOrUpdateRequest")
+	cases := []struct {
+		name, component, driveModel, ordering, errorText string
+	}{
+		// Existing clients can keep using bare ordering values.
+		{name: "bare writable ordering", component: "Cx7", ordering: `"Cx7"`},
+		// An explicit null drive model stays valid for a non-Drive ordering object.
+		{name: "object writable ordering", component: "Cx7", ordering: `{"type":"Cx7","driveModel":null}`},
+		// The shared reference must preserve the exact drive model in requests too.
+		{name: "drive ordering retains model", component: "Drive", driveModel: requestDriveModel, ordering: `{"type":"Drive","driveModel":"` + requestDriveModel + `"}`},
+		// Components and ordering are independently supplied fields.
+		{name: "Cx8 component rejected", component: "Cx8", ordering: `"Cx7"`, errorText: `invalid component type "Cx8"`},
+		// Both wire forms must reject Cx8 even with a valid component patch.
+		{name: "bare Cx8 ordering rejected", component: "Cx7", ordering: `"Cx8"`, errorText: `invalid component type "Cx8"`},
+		{name: "object Cx8 ordering rejected", component: "Cx7", ordering: `{"type":"Cx8"}`, errorText: `invalid component type "Cx8"`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			vendor, model := "Nvidia", "DGXH100"
+			driveField := ""
+			if tc.driveModel != "" {
+				vendor, model = "Lenovo", "ThinkSystem HS350X V3"
+				driveField = `,"driveModel":"` + tc.driveModel + `"`
+			}
+			payload := fmt.Sprintf(`{
+				"siteId":"00000000-0000-0000-0000-000000000001",
+				"vendor":%q,"model":%q,
+				"components":[{"type":%q%s,"firmware":[{
+					"version":"1.0","default":true,
+					"artifacts":[{"url":"https://firmware.example.invalid/image","sha256":%q}]
+				}]}],
+				"ordering":[%s]
+			}`, vendor, model, tc.component, driveField, testArtifactSHA, tc.ordering)
+			var request APIHostFirmwareConfigCreateOrUpdateRequest
+			require.NoError(t, json.Unmarshal([]byte(payload), &request))
+
+			var data any
+			require.NoError(t, json.Unmarshal([]byte(payload), &data))
+			var sdkRequest standard.HostFirmwareConfigCreateOrUpdateRequest
+			// Requests keep the published SDK types; the server enforces read-only Cx8.
+			require.NoError(t, schema.Validate(data))
+			require.NoError(t, json.Unmarshal([]byte(payload), &sdkRequest))
+			if tc.errorText != "" {
+				require.ErrorContains(t, request.Validate(), tc.errorText)
+				return
+			}
+
+			require.NoError(t, request.Validate())
+			// Decoding must preserve ordering and exact drive identity on the path to Core.
+			forwarded := request.ToProto()
+			wantRef := &corev1.HostFirmwareComponentRef{Type: corev1.HostFirmwareComponentType_HOST_FIRMWARE_COMPONENT_TYPE_CX7}
+			if tc.driveModel != "" {
+				wantRef = &corev1.HostFirmwareComponentRef{Type: corev1.HostFirmwareComponentType_HOST_FIRMWARE_COMPONENT_TYPE_DRIVE, DriveModel: cutil.GetPtr(tc.driveModel)}
+			}
+			assert.Equal(t, []*corev1.HostFirmwareComponentRef{wantRef}, forwarded.ComponentOrdering)
+			require.Len(t, forwarded.Components, 1)
+			assert.Equal(t, wantRef.Type, forwarded.Components[0].Type)
+			assert.Equal(t, wantRef.DriveModel, forwarded.Components[0].DriveModel)
+
+			encoded, err := json.Marshal(sdkRequest)
+			require.NoError(t, err)
+			assert.JSONEq(t, payload, string(encoded))
+			if tc.driveModel != "" {
+				// Existing SDK constructors and setters must keep accepting the shared types.
+				componentType := standard.HOSTFIRMWARECOMPONENTTYPE_DRIVE
+				component := standard.NewHostFirmwareComponentConfig(standard.HOSTFIRMWARECOMPONENTTYPE_BMC, sdkRequest.Components[0].Firmware)
+				component.SetType(componentType)
+				component.SetDriveModel(tc.driveModel)
+				// Explicit assignment types make SDK source compatibility part of compilation.
+				var (
+					fieldType standard.HostFirmwareComponentType
+					getType   func() standard.HostFirmwareComponentType
+					getTypeOk func() (*standard.HostFirmwareComponentType, bool)
+				)
+				fieldType, getType, getTypeOk = component.Type, component.GetType, component.GetTypeOk
+				assert.Equal(t, componentType, fieldType)
+				assert.Equal(t, componentType, getType())
+				gotType, present := getTypeOk()
+				require.True(t, present)
+				assert.Equal(t, &componentType, gotType)
+				sdkRequest.Components[0] = *component
+				ref := standard.NewHostFirmwareComponentRef(componentType)
+				ref.SetDriveModel(tc.driveModel)
+				ordering := []standard.HostFirmwareOrderingEntry{{HostFirmwareComponentRef: ref}}
+				sdkRequest.Ordering = nil // The setter must populate an empty field, not leave decoded input untouched.
+				sdkRequest.SetOrdering(ordering)
+				var (
+					orderingField []standard.HostFirmwareOrderingEntry
+					getOrdering   func() []standard.HostFirmwareOrderingEntry
+					getOrderingOk func() ([]standard.HostFirmwareOrderingEntry, bool)
+				)
+				orderingField, getOrdering, getOrderingOk = sdkRequest.Ordering, sdkRequest.GetOrdering, sdkRequest.GetOrderingOk
+				assert.Equal(t, ordering, orderingField)
+				assert.Equal(t, ordering, getOrdering())
+				gotOrdering, present := getOrderingOk()
+				require.True(t, present)
+				assert.Equal(t, ordering, gotOrdering)
+				encoded, err = json.Marshal(sdkRequest)
+				require.NoError(t, err)
+				assert.JSONEq(t, payload, string(encoded))
+			}
+		})
+	}
+}
+
 func TestAPIHostFirmwareConfigCreateOrUpdateRequest_ToProto(t *testing.T) {
 	proto := APIHostFirmwareConfigCreateOrUpdateRequest{
 		Vendor: "Lenovo",
@@ -389,6 +500,8 @@ func TestAPIHostFirmwareConfigCreateOrUpdateRequest_ToProto(t *testing.T) {
 
 func TestAPIHostFirmwareConfig_FromProto(t *testing.T) {
 	cx7 := corev1.HostFirmwareComponentType_HOST_FIRMWARE_COMPONENT_TYPE_CX7
+	cx8 := corev1.HostFirmwareComponentType_HOST_FIRMWARE_COMPONENT_TYPE_CX8
+	schema := testComponentSchema(t, "HostFirmwareConfig")
 	drive := corev1.HostFirmwareComponentType_HOST_FIRMWARE_COMPONENT_TYPE_DRIVE
 	bmc := corev1.HostFirmwareComponentType_HOST_FIRMWARE_COMPONENT_TYPE_BMC
 	preingest := "28.48.1000"
@@ -401,16 +514,17 @@ func TestAPIHostFirmwareConfig_FromProto(t *testing.T) {
 		check func(t *testing.T, resp *APIHostFirmwareConfig)
 	}{
 		{
+			// A reported Cx8 remains readable even though configuration requests reject it.
 			name: "component and version fields",
 			proto: &corev1.HostFirmwareConfigResponse{
 				Vendor:              "Nvidia",
 				Model:               "DGXH100",
 				ExplicitStartNeeded: true,
-				ComponentOrdering:   []*corev1.HostFirmwareComponentRef{{Type: cx7}},
+				ComponentOrdering:   []*corev1.HostFirmwareComponentRef{{Type: cx8}},
 				Components: []*corev1.HostFirmwareComponentConfigResponse{{
-					Type:                      cx7,
+					Type:                      cx8,
 					PreingestUpgradeWhenBelow: &preingest,
-					CurrentVersionReportedAs:  cutil.GetPtr("^CX7_[0-9]+$"),
+					CurrentVersionReportedAs:  cutil.GetPtr("^CX8_[0-9]+$"),
 					Firmware: []*corev1.HostFirmwareVersionConfig{{
 						Version:                     "28.47.2682",
 						Default:                     true,
@@ -425,15 +539,16 @@ func TestAPIHostFirmwareConfig_FromProto(t *testing.T) {
 			check: func(t *testing.T, resp *APIHostFirmwareConfig) {
 				require.Len(t, resp.Components, 1)
 				component := resp.Components[0]
+				assert.Equal(t, HostFirmwareComponentTypeCx8, component.Type)
 				assert.Nil(t, component.DriveModel)
-				assert.Equal(t, cutil.GetPtr("^CX7_[0-9]+$"), component.CurrentVersionDetectionRegEx)
+				assert.Equal(t, cutil.GetPtr("^CX8_[0-9]+$"), component.CurrentVersionDetectionRegEx)
 				assert.Equal(t, &preingest, component.PreingestUpgradeWhenBelow)
 				require.Len(t, component.Firmware, 1)
 				require.NotNil(t, component.Firmware[0].PreingestionExclusiveConfig)
 				assert.True(t, *component.Firmware[0].PreingestionExclusiveConfig)
 				assert.Equal(t, &powerDrainsNeeded, component.Firmware[0].PowerDrainsNeeded)
 				assert.Nil(t, component.Firmware[0].UpgradeScript)
-				assert.Equal(t, []APIHostFirmwareComponentRef{{Type: HostFirmwareComponentTypeCx7}}, resp.Ordering)
+				assert.Equal(t, []APIHostFirmwareComponentRef{{Type: HostFirmwareComponentTypeCx8}}, resp.Ordering)
 			},
 		},
 		{
@@ -451,6 +566,9 @@ func TestAPIHostFirmwareConfig_FromProto(t *testing.T) {
 					DriveModel: cutil.GetPtr(testDriveModel),
 					Firmware: []*corev1.HostFirmwareVersionConfig{{
 						Version: "ET07",
+						Default: true,
+						// Stored installable firmware includes its artifact, even when a script applies it.
+						Artifacts: []*corev1.HostFirmwareArtifact{{Url: "https://firmware.example.invalid/et07.lod", Sha256: cutil.GetPtr(testArtifactSHA)}},
 						UpgradeScript: &corev1.HostFirmwareUpgradeScript{
 							Url:                            "https://scripts.example.invalid/upgrade.sh",
 							Sha256:                         testScriptSHA,
@@ -468,6 +586,7 @@ func TestAPIHostFirmwareConfig_FromProto(t *testing.T) {
 				require.Len(t, resp.Components, 1)
 				assert.Equal(t, HostFirmwareComponentTypeDrive, resp.Components[0].Type)
 				assert.Equal(t, cutil.GetPtr(testDriveModel), resp.Components[0].DriveModel)
+				require.Len(t, resp.Components[0].Firmware, 1)
 				assert.Equal(t, testUpgradeScript(), resp.Components[0].Firmware[0].UpgradeScript)
 			},
 		},
@@ -476,13 +595,29 @@ func TestAPIHostFirmwareConfig_FromProto(t *testing.T) {
 			proto: &corev1.HostFirmwareConfigResponse{
 				Vendor:   "Nvidia",
 				Model:    "DGXH100",
-				Ordering: []corev1.HostFirmwareComponentType{cx7, bmc}, //nolint:staticcheck // Fallback for older Core.
+				Ordering: []corev1.HostFirmwareComponentType{cx7, cx8, bmc}, //nolint:staticcheck // Fallback for older Core.
 			},
 			check: func(t *testing.T, resp *APIHostFirmwareConfig) {
 				assert.Equal(t, []APIHostFirmwareComponentRef{
 					{Type: HostFirmwareComponentTypeCx7},
+					{Type: HostFirmwareComponentTypeCx8},
 					{Type: HostFirmwareComponentTypeBMC},
 				}, resp.Ordering)
+			},
+		},
+		{
+			name: "empty firmware list initializes to empty slice",
+			proto: &corev1.HostFirmwareConfigResponse{
+				Vendor: "Nvidia",
+				Model:  "DGXH100",
+				Components: []*corev1.HostFirmwareComponentConfigResponse{
+					{Type: corev1.HostFirmwareComponentType_HOST_FIRMWARE_COMPONENT_TYPE_UEFI},
+				},
+			},
+			check: func(t *testing.T, resp *APIHostFirmwareConfig) {
+				assert.Equal(t, []APIHostFirmwareComponentRef{}, resp.Ordering)
+				require.Len(t, resp.Components, 1)
+				assert.Equal(t, []APIHostFirmwareVersionConfig{}, resp.Components[0].Firmware)
 			},
 		},
 	}
@@ -491,6 +626,14 @@ func TestAPIHostFirmwareConfig_FromProto(t *testing.T) {
 			resp := &APIHostFirmwareConfig{}
 			resp.FromProto(tc.proto)
 			tc.check(t, resp)
+			// Response schemas and SDKs must accept the same reported component identities.
+			assertFirmwareSchemaAndSDK[standard.HostFirmwareConfig](t, schema, resp)
 		})
 	}
+
+	t.Run("defensive empty version artifacts initialize to empty slice", func(t *testing.T) {
+		var version APIHostFirmwareVersionConfig
+		version.FromProto(&corev1.HostFirmwareVersionConfig{Version: "1.0"})
+		assert.Equal(t, []APIHostFirmwareArtifact{}, version.Artifacts)
+	})
 }

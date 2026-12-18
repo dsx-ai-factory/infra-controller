@@ -696,9 +696,9 @@ pub(in crate::tests) async fn delete_instance(
             .is_empty()
     );
 
-    // Run network state machine handler here.
+    // Clean up generated segments; the default zero drain period avoids
+    // waiting between the draining and `DBDelete` transitions.
     env.run_network_segment_controller_iteration().await;
-    tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
     env.run_network_segment_controller_iteration().await;
     env.run_network_segment_controller_iteration().await;
 }

@@ -64,11 +64,6 @@ fn help_omits_unused_output_flags() {
     );
     // Hiding inherited options must not break parsing existing invocations.
     assert!(parse(&["show", "--extended", "--sort-by", "state"]).is_ok());
-    let other_help = CliOptions::try_parse_from(["nico-admin-cli", "machine", "show", "--help"])
-        .unwrap_err()
-        .to_string();
-    assert!(other_help.contains("--extended"));
-    assert!(other_help.contains("--sort-by"));
 }
 
 #[test]
@@ -76,7 +71,7 @@ fn invalid_invocations() {
     for args in [
         vec!["create", "group"],
         vec!["create", "group", "--member", "invalid"],
-        vec!["delete", "invalid"],
+        vec!["delete"],
         vec![
             "show",
             "12345678-1234-5678-90ab-cdef01234567",
@@ -91,9 +86,11 @@ fn invalid_invocations() {
 #[tokio::test]
 async fn public_commands_and_output() {
     let domain = forge::NvLinkDomain {
-        id: Some(Uuid::new_v4().into()),
+        id: Some(uuid::Uuid::new_v4().into()),
         rack_group_id: Some(RackGroupId::new("group")),
         name: Some("mini-a".into()),
+        status: None,
+        deleted: None,
         members: vec![
             parse_member("0:0:Compute").unwrap(),
             parse_member("0:0:Switch").unwrap(),
@@ -122,9 +119,32 @@ async fn public_commands_and_output() {
     assert!(output.contains(id));
 
     for format in [OutputFormat::AsciiTable, OutputFormat::Csv] {
-        for name in [Some("mini-a".into()), None] {
+        for (name, state_json, expected_state, deleted_at) in [
+            (
+                Some("mini-a"),
+                Some(
+                    r#"{"state":"maintenance","maintenance_state":{"FirmwareUpgrade":{"rack_firmware_upgrade":"Start"}}}"#,
+                ),
+                "Maintenance(FirmwareUpgrade(Start))",
+                Some("2026-11-25T12:34:56Z"),
+            ),
+            (None, None, "", None),
+        ] {
             let expected = forge::NvLinkDomain {
-                name: name.clone(),
+                status: state_json.map(|state| forge::NvLinkDomainStatus {
+                    lifecycle: Some(forge::LifecycleStatus {
+                        state: state.to_owned(),
+                        ..Default::default()
+                    }),
+                    discovered_members: Vec::new(),
+                }),
+                deleted: deleted_at.map(|value| {
+                    value
+                        .parse::<chrono::DateTime<chrono::Utc>>()
+                        .unwrap()
+                        .into()
+                }),
+                name: name.map(str::to_owned),
                 ..domain.clone()
             };
             let (output, _) = dispatch(&["show", id], format, expected).await;
@@ -133,6 +153,8 @@ async fn public_commands_and_output() {
                 "Rack Group ID",
                 "Name",
                 "Member Positions",
+                "State",
+                "Deletion Requested At",
                 id,
                 "group",
                 "0:0:Compute",
@@ -143,9 +165,16 @@ async fn public_commands_and_output() {
             if format == OutputFormat::Csv {
                 let mut reader = csv::Reader::from_reader(output.as_bytes());
                 let row = reader.records().next().unwrap().unwrap();
+                assert_eq!(&row[4], expected_state);
+                assert_eq!(&row[5], deleted_at.unwrap_or_default());
                 assert_eq!(&row[3], "0:0:Compute, 0:0:Switch");
             } else {
                 let row = output.lines().find(|line| line.contains(id)).unwrap();
+                assert_eq!(row.split('|').nth(5).unwrap().trim(), expected_state);
+                assert_eq!(
+                    row.split('|').nth(6).unwrap().trim(),
+                    deleted_at.unwrap_or_default()
+                );
                 assert_eq!(
                     row.split('|').nth(4).unwrap().trim(),
                     "0:0:Compute, 0:0:Switch"
@@ -181,14 +210,17 @@ async fn public_commands_and_output() {
         domain.rack_group_id
     );
     assert_eq!(calls[1].0, "/forge.Forge/FindNvLinkDomainsByIds");
-    let (_, calls) = dispatch(&["delete", id], OutputFormat::AsciiTable, domain.clone()).await;
-    assert_eq!(calls[0].0, "/forge.Forge/DeleteNvLinkDomain");
-    assert_eq!(
-        forge::NvLinkDomainRequest::decode(calls[0].1.as_slice())
-            .unwrap()
-            .id,
-        domain.id
-    );
+    for domain_id in [id, "rack-group-1"] {
+        let (_, calls) = dispatch(
+            &["delete", domain_id],
+            OutputFormat::AsciiTable,
+            domain.clone(),
+        )
+        .await;
+        assert_eq!(calls[0].0, "/forge.Forge/DeleteNvLinkDomain");
+        let request = forge::NvLinkDomainRequest::decode(calls[0].1.as_slice()).unwrap();
+        assert_eq!(request.id.unwrap().value, domain_id);
+    }
 }
 
 async fn dispatch(
@@ -264,6 +296,7 @@ async fn dispatch(
     };
     let mut captured = CapturedOutput::new();
     let context = RuntimeContext {
+        color_output: false,
         api_client: ApiClient(CarbideApiClient::new(
             &ApiConfig::new(&format!("http://{address}"), &config),
             carbide_instrument::Instrumentation::noop(),

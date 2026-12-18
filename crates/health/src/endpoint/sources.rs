@@ -20,7 +20,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use carbide_utils::none_if_empty::NoneIfEmpty;
-use carbide_uuid::nvlink::NvLinkDomainId;
+use carbide_uuid::nvlink::NvLinkFabricId;
 use carbide_uuid::rack::RackId;
 use mac_address::MacAddress;
 use nv_redfish::bmc_http::reqwest::Client as ReqwestClient;
@@ -32,15 +32,15 @@ use crate::config::{StaticBmcEndpoint, StaticSwitchEndpointRole};
 use crate::endpoint::{
     BmcAddr, BmcEndpoint, BoxFuture, EndpointMetadata, EndpointSnapshot, EndpointSource,
     InventorySnapshot, MachineData, PowerShelfData, SharedSystemUuid, SwitchData,
-    SwitchEndpointRole,
+    SwitchEndpointRole, SwitchLogCheckpointIdentity,
 };
 
 fn parse_static_nvlink_domain_uuid(
     value: Option<&str>,
     endpoint_kind: &str,
     rack_id: Option<&str>,
-) -> Option<NvLinkDomainId> {
-    value.and_then(|value| match NvLinkDomainId::from_str(value) {
+) -> Option<NvLinkFabricId> {
+    value.and_then(|value| match NvLinkFabricId::from_str(value) {
         Ok(domain_uuid) => Some(domain_uuid),
         Err(error) => {
             tracing::warn!(
@@ -131,7 +131,7 @@ impl StaticEndpointSource {
                     "power_shelf",
                     cfg.rack_id.as_deref(),
                 )
-                .filter(|domain_uuid| domain_uuid != &NvLinkDomainId::nil());
+                .filter(|domain_uuid| domain_uuid != &NvLinkFabricId::nil());
 
                 Some(EndpointMetadata::PowerShelf(PowerShelfData {
                     id,
@@ -162,7 +162,7 @@ impl StaticEndpointSource {
                     "switch",
                     cfg.rack_id.as_deref(),
                 )
-                .filter(|domain_uuid| domain_uuid != &NvLinkDomainId::nil());
+                .filter(|domain_uuid| domain_uuid != &NvLinkFabricId::nil());
 
                 let endpoint_role = match switch.endpoint_role {
                     StaticSwitchEndpointRole::Bmc => SwitchEndpointRole::Bmc,
@@ -173,7 +173,10 @@ impl StaticEndpointSource {
                 let nmxt_enabled = switch.nmxt_enabled.unwrap_or(switch.is_primary);
 
                 Some(EndpointMetadata::Switch(SwitchData {
-                    log_checkpoint_identity: None,
+                    log_checkpoint_identity: switch
+                        .serial
+                        .is_none()
+                        .then_some(SwitchLogCheckpointIdentity::StaticSerialFallback),
                     id,
                     serial: Some(serial),
                     slot_number: switch.slot_number,
@@ -350,6 +353,8 @@ impl EndpointSource for CompositeEndpointSource {
 mod tests {
     use carbide_uuid::power_shelf::{PowerShelfIdSource, PowerShelfType};
     use carbide_uuid::switch::{SwitchIdSource, SwitchType};
+    use figment::Figment;
+    use figment::providers::{Format, Toml};
     use nv_redfish::bmc_http::reqwest::ClientParams as ReqwestClientParams;
 
     use super::*;
@@ -358,6 +363,11 @@ mod tests {
         StaticSwitchEndpointRole,
     };
     use crate::endpoint::ComponentInventory;
+    use crate::metrics::MetricsManager;
+    use crate::sink::{
+        CollectorEvent, DataSink, EventContext, HealthReport, HealthReportSuccess,
+        HealthReportTarget, Probe, PrometheusSink, ReportSource,
+    };
 
     fn reqwest() -> ReqwestClient {
         ReqwestClient::with_params(ReqwestClientParams::new().accept_invalid_certs(true))
@@ -442,7 +452,7 @@ mod tests {
     #[tokio::test]
     async fn test_static_endpoint_with_switch_serial_sets_metadata() {
         let switch_id = test_switch_id("switch-a");
-        let nvlink_domain_uuid = NvLinkDomainId::new();
+        let nvlink_domain_uuid = NvLinkFabricId::new();
 
         let configs = vec![StaticBmcEndpoint {
             ip: ip("10.0.1.1"),
@@ -494,8 +504,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn component_health_requires_a_real_static_switch_identity() {
+        let switch_id = test_switch_id("switch-a").to_string();
+        let typed_id = format!("id = '{switch_id}'");
+
+        let cases = [
+            ("id = 'bad-id'", "bad-id", None),
+            ("id = 'bad-id', serial = 'SN-001'", "SN-001", Some("SN-001")),
+            (
+                typed_id.as_str(),
+                switch_id.as_str(),
+                Some(switch_id.as_str()),
+            ),
+        ];
+
+        let report = CollectorEvent::HealthReport(Arc::new(HealthReport {
+            source: ReportSource::BmcSensors,
+            target: Some(HealthReportTarget::Switch),
+            observed_at: chrono::DateTime::from_timestamp_secs(100),
+            successes: vec![HealthReportSuccess {
+                probe_id: Probe::Sensor,
+                target: None,
+                attribution: None,
+            }],
+            alerts: Vec::new(),
+        }));
+
+        for (switch, legacy_identity, expected_uid) in cases {
+            let input = format!(
+                "ip = '192.0.2.1'\nmac = '00:11:22:33:44:55'\nrack_id = 'rack-1'\n\
+                 switch = {{ endpoint_role = 'bmc', {switch} }}"
+            );
+
+            let config: StaticBmcEndpoint = Figment::new()
+                .merge(Toml::string(&input))
+                .extract()
+                .unwrap();
+
+            let source = StaticEndpointSource::from_config(
+                &[config],
+                &reqwest(),
+                None,
+                10,
+                crate::bmc::BmcInstrumentation::new(
+                    carbide_instrument::Instrumentation::noop(),
+                    None,
+                ),
+                test_credentials(),
+            );
+
+            let endpoints = source.fetch_bmc_hosts().await.unwrap();
+
+            let [endpoint] = endpoints.as_slice() else {
+                panic!("expected one static switch endpoint for {switch}");
+            };
+
+            let context = EventContext::from_endpoint(endpoint, "sensor_collector");
+            let manager = Arc::new(MetricsManager::new("test").unwrap());
+
+            let sink =
+                PrometheusSink::new_with_component_health_state(manager.clone(), "test", true)
+                    .unwrap();
+
+            sink.try_handle_event(&context, &report).unwrap();
+
+            let scrape = manager.export_metrics().unwrap();
+
+            let samples: Vec<_> = scrape
+                .lines()
+                .filter(|line| line.starts_with("test_component_health_"))
+                .collect();
+
+            assert_eq!(context.switch_serial(), Some(legacy_identity), "{switch}");
+            assert_eq!(endpoint.log_identity(), legacy_identity, "{switch}");
+
+            assert_eq!(
+                samples.len(),
+                2 * usize::from(expected_uid.is_some()),
+                "{switch}: {samples:?}"
+            );
+
+            if let Some(uid) = expected_uid {
+                let label = format!("component_uid=\"{uid}\"");
+
+                assert!(
+                    samples.iter().all(|sample| sample.contains(&label)),
+                    "{switch}: {samples:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn test_static_switch_endpoint_omits_invalid_or_nil_domain_uuid() {
-        let nil_domain_uuid = NvLinkDomainId::nil().to_string();
+        let nil_domain_uuid = NvLinkFabricId::nil().to_string();
 
         let cases = [
             ("10.0.1.2", "11:22:33:44:55:67", "not-a-uuid"),
@@ -550,7 +652,7 @@ mod tests {
     #[tokio::test]
     async fn test_static_endpoint_with_power_shelf_metadata() {
         let power_shelf_id = test_power_shelf_id("power-shelf-a");
-        let domain_uuid = NvLinkDomainId::new();
+        let domain_uuid = NvLinkFabricId::new();
         let configs = vec![StaticBmcEndpoint {
             ip: ip("10.0.2.1"),
             port: Some(443),
@@ -600,7 +702,7 @@ mod tests {
             power_shelf: Some(StaticPowerShelfEndpoint {
                 id: Some(power_shelf_id.to_string()),
                 serial: None,
-                nvlink_domain_uuid: Some(NvLinkDomainId::nil().to_string()),
+                nvlink_domain_uuid: Some(NvLinkFabricId::nil().to_string()),
             }),
             switch: None,
             rack_id: None,

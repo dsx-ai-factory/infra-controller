@@ -42,7 +42,7 @@ spec:
                 - ALL
           env:
             - name: CERT_AUTH_MODE
-              value: AUDIT
+              value: ENFORCE
             - name: CERT_AUTH_ALLOWED_IDENTITIES
               value: spiffe://nico.local/nico-rest/sa/nico-rest-site-manager
           args:

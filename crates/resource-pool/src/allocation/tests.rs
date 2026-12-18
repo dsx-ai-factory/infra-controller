@@ -298,11 +298,12 @@ async fn shared_integrated_release_accepts_free_and_missing_values(database: PgP
     for (scenario, value) in [("already free", 1), ("missing", 2)] {
         registry
             .release_value(
+                &carbide_instrument::Instrumentation::noop(),
                 &descriptor,
                 &mut txn,
                 value,
-                OwnerType::IBPartition,
                 AllocationOwnerIds {
+                    owner_type: OwnerType::IBPartition,
                     entity_id: "removed-partition",
                     integrated_owner: IntegratedAllocationOwner::Recorded,
                 },
@@ -351,6 +352,21 @@ async fn shared_remote_allocation_attaches_and_releases_in_the_entity_transactio
         )
         .await?
         .expect("selected remote pool");
+    // A caller that skipped preparation cannot start provider work while it
+    // holds the entity transaction. The usual prepare path can still proceed.
+    let mut txn = fixture.database.txn_begin().await?;
+    assert!(matches!(
+        selected
+            .allocate_in_transaction(&mut txn, OwnerType::Machine, "machine-1", None)
+            .await,
+        Err(ResourcePoolBackendError::Database(
+            db::DatabaseError::FailedPrecondition(_)
+        ))
+    ));
+    txn.commit().await?;
+    assert!(fixture.inspected(&fixture.descriptor).await?.is_empty());
+    assert_eq!(fixture.provider.allocation_calls.load(Ordering::SeqCst), 0);
+
     let allocation = selected
         .prepare_allocation(
             &fixture.database,
@@ -436,11 +452,12 @@ async fn shared_remote_allocation_attaches_and_releases_in_the_entity_transactio
         let error = fixture
             .registry
             .release_value(
+                &carbide_instrument::Instrumentation::noop(),
                 &fixture.descriptor,
                 &mut txn,
                 value,
-                OwnerType::Machine,
                 AllocationOwnerIds {
+                    owner_type: OwnerType::Machine,
                     entity_id,
                     integrated_owner: IntegratedAllocationOwner::Recorded,
                 },
@@ -491,11 +508,15 @@ async fn shared_remote_allocation_attaches_and_releases_in_the_entity_transactio
             .expect("second handle to the attached allocation");
         assert_eq!(*owned.value(), 1);
         assert_eq!(
-            owned.release(&mut txn).await?,
+            owned
+                .release(&carbide_instrument::Instrumentation::noop(), &mut txn)
+                .await?,
             ConditionalWrite::Applied(())
         );
         assert_eq!(
-            second.release(&mut txn).await?,
+            second
+                .release(&carbide_instrument::Instrumentation::noop(), &mut txn)
+                .await?,
             ConditionalWrite::NotApplied(ResourcePoolAllocationNotOwned)
         );
         if commit {
@@ -2379,7 +2400,9 @@ async fn retained_other_pool_cannot_hide_older_cleanup(database: PgPool) -> Test
         .expect("retained source");
     let cleanup = owned.cleanup();
     assert!(matches!(
-        owned.release(&mut txn).await?,
+        owned
+            .release(&carbide_instrument::Instrumentation::noop(), &mut txn)
+            .await?,
         ConditionalWrite::Applied(())
     ));
     txn.commit().await?;

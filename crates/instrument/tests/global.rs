@@ -42,6 +42,10 @@ struct Count;
 struct LogOnly;
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "exercises the global compatibility API"
+)]
 fn global_alias_resolves_lazily_and_shares_all_free_function_instruments() {
     let global = Instrumentation::global();
     let clone = global.clone();

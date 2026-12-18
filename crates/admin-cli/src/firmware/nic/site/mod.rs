@@ -27,7 +27,7 @@ the firmware subcommand. List and set return arrays of hardware, profile_id, \
 and version objects in JSON/YAML, or one row per selection in table/CSV. Clear \
 writes no bytes. Output defaults to stdout. --output requires a path that does \
 not exist and creates the file before the operation, even if the operation \
-later fails. --sort-by and --extended have no effect.",
+later fails.",
     after_long_help = "\
 EXAMPLES:
 

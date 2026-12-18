@@ -17,27 +17,34 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"time"
 )
 
 // checks if the NVLinkDomain type satisfies the MappedNullable interface at compile time
 var _ MappedNullable = &NVLinkDomain{}
 
-// NVLinkDomain NVLink Domain inventory and its components.
+// NVLinkDomain NVLink Domain declared in NICo Core, with the tray discovered at each declared member position.
 type NVLinkDomain struct {
-	// Case-sensitive Domain external ID, equal to its rack group ID.
+	// NICo Core NVLink Domain ID. A Core-managed Domain uses its rack group ID.
 	Id string `json:"id"`
-	// Rack group ID, identical to id.
+	// ID of the Expected Rack Group the Domain's members are declared in. Several Domains can share a rack group.
 	RackGroupId string `json:"rackGroupId"`
-	// NMX-C cluster UUID observed on the group's switches. Null when no valid observation is available. Conflicting observations are logged and preserve the last valid cluster without interrupting inventory sync.
+	// NMX-C domain UUID that NICo Core observed on the Domain's member NVLink switches. Null when no member switch has an observation, or when the observations disagree.
 	NmxcClusterId NullableString `json:"nmxcClusterId"`
-	// Domain display name. Empty for newly inventory-created Domains; inventory sync preserves existing names.
+	// Domain name. Empty when none was given. Names are not unique.
 	Name string `json:"name"`
-	// Common member-rack profile ID without the qualified vendor and optional _NO_POWERSHELF suffix. Null when unavailable, unrecognized, or inconsistent across member racks.
+	// Topology named by the rack profiles of the racks holding the Domain's discovered members, such as `GB200_NVL72R1_C2G4`. Null when there is no such rack, a rack has no profile or its profile names no topology, or the racks disagree.
 	Topology NullableString `json:"topology"`
-	// Operability phase aggregated across member racks, not the Core lifecycle state.
+	// Operability phase aggregated across the Flow components of the discovered members, not the Core lifecycle state.
 	OperationStatus string `json:"operationStatus"`
-	// Components belonging to this Domain. Null when includeComponents is false; an empty array when requested but none are known.
-	Components []RackComponent `json:"components"`
+	// Core lifecycle state in snake_case, such as `ready` or `error`. Null before Core initializes it.
+	LifecycleState NullableString `json:"lifecycleState,omitempty"`
+	// Cause of the Core `error` state, or else the message of the last failed Core controller run. Null otherwise.
+	LifecycleError NullableString `json:"lifecycleError,omitempty"`
+	// When Core accepted deletion. Null unless deletion is in progress.
+	DeletionRequestedAt NullableTime `json:"deletionRequestedAt,omitempty"`
+	// Declared member positions, ordered by rack index, slot index, then component type.
+	Members []NVLinkDomainMember `json:"members"`
 }
 
 type _NVLinkDomain NVLinkDomain
@@ -46,7 +53,7 @@ type _NVLinkDomain NVLinkDomain
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewNVLinkDomain(id string, rackGroupId string, nmxcClusterId NullableString, name string, topology NullableString, operationStatus string, components []RackComponent) *NVLinkDomain {
+func NewNVLinkDomain(id string, rackGroupId string, nmxcClusterId NullableString, name string, topology NullableString, operationStatus string, members []NVLinkDomainMember) *NVLinkDomain {
 	this := NVLinkDomain{}
 	this.Id = id
 	this.RackGroupId = rackGroupId
@@ -54,7 +61,7 @@ func NewNVLinkDomain(id string, rackGroupId string, nmxcClusterId NullableString
 	this.Name = name
 	this.Topology = topology
 	this.OperationStatus = operationStatus
-	this.Components = components
+	this.Members = members
 	return &this
 }
 
@@ -214,29 +221,157 @@ func (o *NVLinkDomain) SetOperationStatus(v string) {
 	o.OperationStatus = v
 }
 
-// GetComponents returns the Components field value
-// If the value is explicit nil, the zero value for []RackComponent will be returned
-func (o *NVLinkDomain) GetComponents() []RackComponent {
+// GetLifecycleState returns the LifecycleState field value if set, zero value otherwise (both if not set or set to explicit null).
+func (o *NVLinkDomain) GetLifecycleState() string {
+	if o == nil || IsNil(o.LifecycleState.Get()) {
+		var ret string
+		return ret
+	}
+	return *o.LifecycleState.Get()
+}
+
+// GetLifecycleStateOk returns a tuple with the LifecycleState field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
+func (o *NVLinkDomain) GetLifecycleStateOk() (*string, bool) {
 	if o == nil {
-		var ret []RackComponent
+		return nil, false
+	}
+	return o.LifecycleState.Get(), o.LifecycleState.IsSet()
+}
+
+// HasLifecycleState returns a boolean if a field has been set.
+func (o *NVLinkDomain) HasLifecycleState() bool {
+	if o != nil && o.LifecycleState.IsSet() {
+		return true
+	}
+
+	return false
+}
+
+// SetLifecycleState gets a reference to the given NullableString and assigns it to the LifecycleState field.
+func (o *NVLinkDomain) SetLifecycleState(v string) {
+	o.LifecycleState.Set(&v)
+}
+
+// SetLifecycleStateNil sets the value for LifecycleState to be an explicit nil
+func (o *NVLinkDomain) SetLifecycleStateNil() {
+	o.LifecycleState.Set(nil)
+}
+
+// UnsetLifecycleState ensures that no value is present for LifecycleState, not even an explicit nil
+func (o *NVLinkDomain) UnsetLifecycleState() {
+	o.LifecycleState.Unset()
+}
+
+// GetLifecycleError returns the LifecycleError field value if set, zero value otherwise (both if not set or set to explicit null).
+func (o *NVLinkDomain) GetLifecycleError() string {
+	if o == nil || IsNil(o.LifecycleError.Get()) {
+		var ret string
+		return ret
+	}
+	return *o.LifecycleError.Get()
+}
+
+// GetLifecycleErrorOk returns a tuple with the LifecycleError field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
+func (o *NVLinkDomain) GetLifecycleErrorOk() (*string, bool) {
+	if o == nil {
+		return nil, false
+	}
+	return o.LifecycleError.Get(), o.LifecycleError.IsSet()
+}
+
+// HasLifecycleError returns a boolean if a field has been set.
+func (o *NVLinkDomain) HasLifecycleError() bool {
+	if o != nil && o.LifecycleError.IsSet() {
+		return true
+	}
+
+	return false
+}
+
+// SetLifecycleError gets a reference to the given NullableString and assigns it to the LifecycleError field.
+func (o *NVLinkDomain) SetLifecycleError(v string) {
+	o.LifecycleError.Set(&v)
+}
+
+// SetLifecycleErrorNil sets the value for LifecycleError to be an explicit nil
+func (o *NVLinkDomain) SetLifecycleErrorNil() {
+	o.LifecycleError.Set(nil)
+}
+
+// UnsetLifecycleError ensures that no value is present for LifecycleError, not even an explicit nil
+func (o *NVLinkDomain) UnsetLifecycleError() {
+	o.LifecycleError.Unset()
+}
+
+// GetDeletionRequestedAt returns the DeletionRequestedAt field value if set, zero value otherwise (both if not set or set to explicit null).
+func (o *NVLinkDomain) GetDeletionRequestedAt() time.Time {
+	if o == nil || IsNil(o.DeletionRequestedAt.Get()) {
+		var ret time.Time
+		return ret
+	}
+	return *o.DeletionRequestedAt.Get()
+}
+
+// GetDeletionRequestedAtOk returns a tuple with the DeletionRequestedAt field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
+func (o *NVLinkDomain) GetDeletionRequestedAtOk() (*time.Time, bool) {
+	if o == nil {
+		return nil, false
+	}
+	return o.DeletionRequestedAt.Get(), o.DeletionRequestedAt.IsSet()
+}
+
+// HasDeletionRequestedAt returns a boolean if a field has been set.
+func (o *NVLinkDomain) HasDeletionRequestedAt() bool {
+	if o != nil && o.DeletionRequestedAt.IsSet() {
+		return true
+	}
+
+	return false
+}
+
+// SetDeletionRequestedAt gets a reference to the given NullableTime and assigns it to the DeletionRequestedAt field.
+func (o *NVLinkDomain) SetDeletionRequestedAt(v time.Time) {
+	o.DeletionRequestedAt.Set(&v)
+}
+
+// SetDeletionRequestedAtNil sets the value for DeletionRequestedAt to be an explicit nil
+func (o *NVLinkDomain) SetDeletionRequestedAtNil() {
+	o.DeletionRequestedAt.Set(nil)
+}
+
+// UnsetDeletionRequestedAt ensures that no value is present for DeletionRequestedAt, not even an explicit nil
+func (o *NVLinkDomain) UnsetDeletionRequestedAt() {
+	o.DeletionRequestedAt.Unset()
+}
+
+// GetMembers returns the Members field value
+func (o *NVLinkDomain) GetMembers() []NVLinkDomainMember {
+	if o == nil {
+		var ret []NVLinkDomainMember
 		return ret
 	}
 
-	return o.Components
+	return o.Members
 }
 
-// GetComponentsOk returns a tuple with the Components field value
+// GetMembersOk returns a tuple with the Members field value
 // and a boolean to check if the value has been set.
-func (o *NVLinkDomain) GetComponentsOk() ([]RackComponent, bool) {
-	if o == nil || IsNil(o.Components) {
+func (o *NVLinkDomain) GetMembersOk() ([]NVLinkDomainMember, bool) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Components, true
+	return o.Members, true
 }
 
-// SetComponents sets field value
-func (o *NVLinkDomain) SetComponents(v []RackComponent) {
-	o.Components = v
+// SetMembers sets field value
+func (o *NVLinkDomain) SetMembers(v []NVLinkDomainMember) {
+	o.Members = v
 }
 
 func (o NVLinkDomain) MarshalJSON() ([]byte, error) {
@@ -255,40 +390,20 @@ func (o NVLinkDomain) ToMap() (map[string]interface{}, error) {
 	toSerialize["name"] = o.Name
 	toSerialize["topology"] = o.Topology.Get()
 	toSerialize["operationStatus"] = o.OperationStatus
-	if o.Components != nil {
-		toSerialize["components"] = o.Components
+	if o.LifecycleState.IsSet() {
+		toSerialize["lifecycleState"] = o.LifecycleState.Get()
 	}
+	if o.LifecycleError.IsSet() {
+		toSerialize["lifecycleError"] = o.LifecycleError.Get()
+	}
+	if o.DeletionRequestedAt.IsSet() {
+		toSerialize["deletionRequestedAt"] = o.DeletionRequestedAt.Get()
+	}
+	toSerialize["members"] = o.Members
 	return toSerialize, nil
 }
 
 func (o *NVLinkDomain) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"id",
-		"rackGroupId",
-		"nmxcClusterId",
-		"name",
-		"topology",
-		"operationStatus",
-		"components",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varNVLinkDomain := _NVLinkDomain{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -301,6 +416,46 @@ func (o *NVLinkDomain) UnmarshalJSON(data []byte) (err error) {
 	*o = NVLinkDomain(varNVLinkDomain)
 
 	return err
+}
+
+func (o *NVLinkDomain) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"id",
+		"rackGroupId",
+		"name",
+		"operationStatus",
+		"members",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into NVLinkDomain")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["nmxcClusterId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "nmxcClusterId")
+	}
+	if _, exists := allProperties["topology"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "topology")
+	}
+
+	varNVLinkDomain := _NVLinkDomain{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varNVLinkDomain)
+	if err != nil {
+		return err
+	}
+
+	*o = NVLinkDomain(varNVLinkDomain)
+	return nil
 }
 
 type NullableNVLinkDomain struct {

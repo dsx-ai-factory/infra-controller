@@ -20,13 +20,37 @@ request fields, validation constraints, permissions, and responses.
 
 Rack groups describe membership; they do not create the individual machine,
 switch, power-shelf, or rack records. Each group member has a component type,
-manufacturer, opaque external device identifier, and required `cartridgeIndex`
-(an integer from 0 through 4294967295). Legacy records can return a null index;
-new create or replacement requests and PATCH requests supplying `racks` must
-provide it for every member. A PATCH omitting `racks` preserves membership.
+manufacturer, opaque external device identifier, and an optional rack-unit (U)
+`position`. Supply an integer from 0 through 4294967295 when known. If omitted
+or null, the member is returned with `position: null`.
+Upgrade both the REST API and the site's Core service before sending declarations
+that omit a member's position or set it to null.
+
+If your Go SDK client previously passed the position as a fourth argument to
+`NewExpectedRackGroupMemberRequest`, call the constructor with just the type,
+manufacturer, and ID. For a known position, call `SetPosition(u)` on the
+returned member request, including `SetPosition(0)` for U0.
+
+In an otherwise valid PATCH request, omit `racks` or set it to `null` to preserve
+membership. An array replaces the full list. An empty array clears the list when
+[NVLink Domain dependencies](#nvlink-domain-declarations) permit.
+
 Preserve the declared rack and member ordering and use consistent identities
 across DCIM records. A group cannot contain duplicate rack IDs or duplicate
 device identity tuples.
+
+A rack can belong to only one Expected Rack Group at a time. Core rejects a create
+or membership update that would assign the same rack to two groups. If a bulk
+replacement assigns a rack to more than one group, Core rejects the entire
+replacement and preserves the existing inventory. This rule applies even when
+`managed_domain` is disabled.
+
+With `managed_domain` enabled, Core derives NVLink Domain slots from the declared
+positions: in each rack, the lowest Compute `position` is slot 1. Declare the
+rack's full layout with a `position` on every Compute and Switch member. Core
+treats the declaration as the source of truth and does not check it against the
+hardware, so partial declarations can unexpectedly shift slot assignments. See
+[Managed Domain creation](https://github.com/dsx-ai-factory/infra-controller/blob/main/crates/api-core/src/cfg/README.md#managed-domain-creation).
 
 Component rack placement is optional, so non-rack hosts do not need a synthetic
 rack or group. For rack-managed equipment, keep the component's rack association
@@ -69,7 +93,123 @@ Wait for all declarations referencing the group to be removed before changing
 its `racks` or deleting the group. For site-wide RackGroup replacement or
 deletion, all Domain declarations for the Site must have been removed.
 
+## Rack profile selection
+
+A rack profile holds the per-rack settings Core needs for rack operations:
+product family, hardware topology, per-role vendor and expected component
+counts, and the optional firmware manifest. Profiles are defined in the
+`[rack_profiles]` table of Core's site configuration, not through the REST API.
+See [RMS Configuration](../configuration/rms.md#rack_profiles--node-descriptors-and-firmware-source)
+for the fields.
+
+**You cannot choose the profile in a REST request.** `rackProfileId` in the
+Expected Rack create request is deprecated and ignored. Core finds the one
+Expected Rack Group that lists the rack and derives the profile ID from that
+group's declaration:
+
+```text
+<TOPOLOGY>_<VENDOR>[_NO_POWERSHELF]
+```
+
+| Part | Source |
+| :--- | :----- |
+| `TOPOLOGY` | The group's `topology`, upper-cased. When `protocol` is exactly `NVLINK_V6`, a `gb<digits>_` or `GB<digits>_` prefix is rewritten to `vr_` first, and Core logs a warning. Omitted protocol and other spellings do not trigger this rewrite. |
+| `VENDOR` | `WIWYNN`, `LENOVO`, or `SMC` when any member of the rack has exactly that manufacturer name (case-insensitive, so `Lenovo Group` does not match; `Supermicro` counts as `SMC`), checked in that order. Otherwise `NVIDIA`. |
+| `_NO_POWERSHELF` | Appended when the rack declares no `PowerShelf` member. |
+
+For example, a `gb200_nvl72r1_c2g4` group whose `protocol` is omitted (or is
+anything other than exactly `NVLINK_V6`) and whose members are all NVIDIA and
+include power shelves yields `GB200_NVL72R1_C2G4_NVIDIA`. The same group without
+power shelves yields `GB200_NVL72R1_C2G4_NVIDIA_NO_POWERSHELF`. With protocol
+`NVLINK_V6`, the first ID becomes `VR_NVL72R1_C2G4_NVIDIA`.
+
+Because the profile comes from the rack group, check these before you declare it:
+
+- Any member with a Wiwynn, Lenovo, or Supermicro/SMC manufacturer makes the
+  whole rack derive that vendor's profile, even if the other members are NVIDIA.
+- `topology` and the presence of a `PowerShelf` member can change the ID.
+- Compute the ID from the table above and confirm it exists before creating
+  the group's racks.
+
+Core rejects the create request with `InvalidArgument` when:
+
+- no group, or more than one group, contains the rack;
+- the rack has no `Compute` member or no `NVSwitch` member, or a member's
+  manufacturer is blank;
+- the derived ID has no entry under `[rack_profiles]`
+  (`derived rack profile is not configured`).
+
+Core stores the derived profile and group with the Expected Rack. A later PATCH
+updates metadata only and keeps both. To select a different profile ID for an
+Expected Rack, correct the group declaration and recreate the Expected Rack.
+This procedure changes the declaration; it is not a hardware re-ingestion
+procedure. Observe the [Domain declaration restrictions](#nvlink-domain-declarations)
+before changing group membership.
+
+The Helm chart ships default profiles for the GB200, GB300, and VR NVL72 topologies
+(for example `GB300_NVL72R1_C2G4_LENOVO` and `GB200_NVL72R1_C2G4_WIWYNN`), most
+with a `_NO_POWERSHELF` form. The vendors shipped differ by topology, so check
+the list for your derived ID. List the profiles the running Core has loaded,
+and show the one assigned to a rack:
+
+```bash
+nico-admin-cli rack profile list
+nico-admin-cli rack profile show <RACK_ID>
+```
+
+`rack profile show` reads the operational rack record, which creating an
+Expected Rack does not create. If it returns `not found`, read `rackProfileId`
+from the Expected Rack REST response instead.
+
+### When no shipped profile matches
+
+Work from the derived ID, because that is the only name Core will look up:
+
+1. Declare the group, then compute the ID from the table above.
+1. If a profile with that ID exists, compare its per-role vendors and component
+   counts with the hardware. Core does not derive those settings from the
+   declared member counts. Reuse the profile if its settings match. If they
+   differ, override the fields that need to change in the site configuration.
+1. If the derived ID is absent, add a profile under `[rack_profiles."<DERIVED_ID>"]`
+   in the site configuration. Use the exact derived ID, including case and the
+   `_NO_POWERSHELF` suffix, with `product_family`, `rack_hardware_topology`,
+   and `rack_capabilities` for all three roles. Use the
+   [RMS configuration examples](../configuration/rms.md#examples) as a template.
+   Replace the example profile ID in every TOML table header with your exact
+   derived ID, quoted as a single key, for example
+   `[rack_profiles."RACK.V1_NVIDIA_NO_POWERSHELF".rack_capabilities.compute]`.
+   Set the vendors and component counts to match your hardware, including
+   `rack_capabilities.power_shelf.count = 0` when there are no power shelves.
+   Site configuration merges over the shipped profiles per key, so you
+   can also override a shipped profile's vendor or counts without copying the
+   rest.
+1. Roll out the configuration, then create the Expected Racks.
+
+An override changes the shared profile entry, not an individual rack's settings.
+Check other racks using the same profile ID before changing its vendors or counts.
+
+The vendor segment can only be `WIWYNN`, `LENOVO`, `SMC`, or `NVIDIA`. A rack
+from any other manufacturer derives the `NVIDIA` form of its topology. If its
+hardware differs from that profile, such as a different compute vendor for RMS,
+override `rack_capabilities.<role>.vendor` on that profile in site
+configuration; a new vendor segment requires a Core change. RMS validates the
+vendor and product-family combination when a request is made.
+
 ## Prepare and register inventory
+
+### Map DCIM identities to REST fields
+
+| DCIM value | REST field | Use |
+| :--------- | :--------- | :-- |
+| Target NICo Site UUID | `siteId` | Scope each request to the intended Site. |
+| External group identifier | `rackGroupId` | Identify the Expected Rack Group within the Site. |
+| External rack identifier | `racks[].rackId` in a group; `rackId` on a rack or component | Use the same external rack identity across declarations. |
+| Device role, manufacturer, and external identifier | Group member `type`, `manufacturer`, and `id` | Use REST role names `Compute`, `NVSwitch`, or `PowerShelf`; these members do not create component records. |
+| Rack-unit position | Group member `position` | Physical U position, not a Domain slot index; see the position requirements above. |
+| BMC MAC and device serial | `bmcMacAddress` and `chassisSerialNumber`, `switchSerialNumber`, or `shelfSerialNumber` | Create the corresponding Machine, Switch, or Power Shelf record using its own schema. |
+| REST response record UUID | `id` | Address individual REST GET, PATCH, and DELETE operations. Do not substitute the external rack or group ID. |
+
+### Registration sequence
 
 1. Select the Site and confirm API access and site connectivity. Individual
    creates and full replacements require a Registered Site. Prepare a
@@ -82,9 +222,10 @@ deletion, all Domain declarations for the Site must have been removed.
    Expected Racks. Each rack must belong to exactly one declared group and
    have at least one `Compute` and one `NVSwitch` member in that group. The
    [Expected Rack create request](api:POST/v2/org/:org/nico/expected-rack)
-   describes how Core derives the rack profile ID. Configure that profile in
-   Core before creating the rack. Then register its machines, switches, and
-   power shelves. Register standalone machines without rack placement.
+   does not let you select a profile. Core derives it from the group, so
+   [confirm that the derived profile exists](#rack-profile-selection) before
+   creating the rack. Then register its machines, switches, and power shelves.
+   Register standalone machines without rack placement.
 1. Read back the expected records and check their identities and associations
    against DCIM. A successful write confirms the inventory operation, not
    discovery or readiness of the hardware.
@@ -99,6 +240,28 @@ See [Ingesting Hosts (REST API)](ingesting-hosts-rest-api.md) for host onboardin
 credentials, and [Configure Expected Machine Interfaces](expected-machine-interfaces.md)
 for host interface declarations.
 
+### Expected Rack request example
+
+After declaring the complete group containing external rack `rack-01` and
+configuring its derived profile, send
+[`POST /v2/org/{org}/nico/expected-rack`](api:POST/v2/org/:org/nico/expected-rack)
+with the following body. Replace `{org}` and `siteId` with your target values.
+The Site must be Registered and the caller must have access to it.
+
+```json
+{
+  "siteId": "f97df110-f4de-492e-8849-4a6af68026b0",
+  "rackId": "rack-01",
+  "name": "Rack 01"
+}
+```
+
+Omit `rackProfileId`: it cannot select a profile. After a successful create,
+read the response's `id`, `rackGroupId`, and `rackProfileId`. Use the returned
+record UUID for `GET /v2/org/{org}/nico/expected-rack/{id}` and compare the
+selected group and profile with the DCIM declaration. Registration of the
+individual components is still required.
+
 ## Incremental changes and full replacement
 
 Use the resource's individual create, update, and delete endpoints for additions
@@ -111,8 +274,9 @@ distinct from full-site replacement.
 Use full replacement only when the submitted set is the complete desired
 inventory for one resource type in one Site. Each request supplies a required
 top-level `siteId` UUID and an array of create-request objects; every entry must
-carry the same `siteId`. Entries not included in that set are deleted, and an
-explicit empty array clears the resource's expected records for the Site.
+carry the same `siteId`. On success, entries not included in that set are
+deleted, and an explicit empty array clears the resource's expected records for
+the Site.
 
 Paths below are relative to `/v2/org/{org}/nico`:
 
@@ -130,14 +294,17 @@ Always supply the array explicitly. The rack endpoint also treats a missing or
 
 Machine, switch, and power-shelf replacements accept at most 100 entries per
 request. Do not split a complete set into successive replacement calls: each
-call removes entries absent from that call, including entries from earlier
-calls. Use incremental operations for sets larger than the replacement limit.
+successful call removes entries absent from that call, including entries from
+earlier calls. Use incremental operations for sets larger than the replacement
+limit.
 
 When [replacing Expected Machines](api:PUT/v2/org/:org/nico/expected-machine/all),
 include every physical interface declaration you want to retain. Omitting
 `interfaces` or setting it to `null` or `[]` clears the physical interface
 declarations, including nested Host BMC declarations. The API reference
-describes the separate rules for retaining DPU loopbacks.
+describes the separate rules for retaining DPU loopbacks. The whole replacement
+is rejected if it would remove an entry that the
+[removal guard](#removing-expected-machines) blocks.
 
 Resource types are updated through separate requests, not one cross-resource
 transaction. Apply group declarations before racks, verify each response, and
@@ -187,8 +354,8 @@ query parameter.
 - [Delete all Expected Racks](api:DELETE/v2/org/:org/nico/expected-rack/all)
 - [Delete all Expected Rack Groups](api:DELETE/v2/org/:org/nico/expected-rack-group/all)
 
-Full replacement also removes records. An incomplete source can remove valid
-expectations.
+Successful full replacement also removes records. An incomplete source can
+remove valid expectations.
 
 Expected-inventory deletion is not a hardware decommission, power-off, or wipe
 request. Flow reconciles removed expectations, but removal is not evidence that
@@ -201,3 +368,115 @@ the authoritative source, using incremental operations or a complete replacement
 set. Restore groups before dependent racks, then verify component records,
 discovery, and health again. Read back REST identifiers after recreation rather
 than assuming an old record UUID can be reused.
+
+### Removing expected machines
+
+By default, Core refuses to remove an Expected Machine if a machine owns an
+interface with its BMC MAC, or if an explored endpoint exists at an address
+assigned to an interface with that MAC. An explored endpoint at that address blocks removal
+even if Site Explorer recorded it after a failed exploration attempt. This
+applies to single deletion, site-wide deletion, and replacement that omits the
+MAC. A replacement can retain the same BMC MAC under a different Expected
+Machine ID. The check uses inventory recorded when Core checks the request.
+Site Explorer can finish work that was already in progress.
+
+When this guard refuses a REST request, REST returns `412 Precondition Failed`
+and leaves the expected inventory unchanged. The response lists up to 10
+blocking BMC MACs and gives the total count if there are more. If the list
+is truncated, retry after addressing the listed MACs to check for remaining
+blockers. A replacement or
+site-wide deletion is rejected as a whole.
+
+If a replacement omitted a machine you intend to keep, add its complete
+declaration, including its BMC MAC, to the replacement set and retry.
+
+For each machine you intend to remove, complete the applicable
+[machine decommissioning or removal](../decommissioning/index.md). Have a site
+administrator remove any remaining unowned explored endpoint before retrying.
+
+Use Core admin CLI credentials for these steps. If you only have REST access,
+ask a site administrator to run them. Refer to
+[Connecting to nico-api](../manuals/nico-admin-cli.md#connecting-to-nico-api).
+
+1. Find each blocking BMC MAC in the `MAC Address` column. Note the `Id` of
+   each matching interface.
+
+   ```bash
+   nico-admin-cli -a <api-url> machine-interfaces show
+   ```
+
+1. List the addresses for each matching interface.
+
+   ```bash
+   nico-admin-cli -a <api-url> machine-interfaces show-addresses <interface-id>
+   ```
+
+1. Before deleting an explored endpoint for a BMC that is not ingested,
+   confirm that no pre-ingestion firmware update or script is still running.
+   Deleting the endpoint discards its pre-ingestion state. Refer to
+   [Failures and retries](../operations/firmware-updates/pre-ingestion.md#failures-and-retries).
+   Run the following command for each value in the `Address` column.
+
+   ```bash
+   nico-admin-cli -a <api-url> site-explorer delete --address <bmc-ip>
+   ```
+
+If no explored endpoint exists at an address, the command prints
+`No explored endpoint found with IP <bmc-ip>` to stderr, exits successfully,
+and changes nothing.
+
+Core refuses to delete an endpoint if its address is assigned to a BMC
+interface owned by an ingested machine, switch, or power shelf.
+
+If Site Explorer still explores that BMC and records the endpoint
+at the assigned address before the retry, Core refuses removal again.
+
+#### Override the removal guard
+
+To skip the removal guard in REST, set the `allowDeleteWithActualInventory`
+query parameter to `true` on `DELETE /expected-machine/{expectedMachineId}`,
+`PUT /expected-machine/all`, or `DELETE /expected-machine/all`. The parameter
+defaults to `false`.
+
+To set it to `true`, you need the Provider Admin role in the organization
+named by `{org}`. That organization's Infrastructure Provider must own the
+Site. For otherwise valid requests, REST returns `403 Forbidden` if the
+caller lacks the Provider Admin role or the organization's Infrastructure
+Provider does not own the Site. REST returns `400 Bad Request` if the
+organization has no Infrastructure Provider configured, or if the
+parameter is not a valid boolean. Neither error starts a workflow.
+
+To intentionally skip the removal guard, pass `--allow-delete-with-actual-inventory`
+to `nico-admin-cli expected-machine delete`, `replace-all`, or `erase`.
+`DeleteExpectedMachine` and `ReplaceAllExpectedMachines` honor the flag for any
+caller allowed to invoke them. Internal RBAC allows the admin CLI and Site
+Agent roles to call either RPC. Erase with the override uses
+`ReplaceAllExpectedMachines` with an empty list. Erase without the override uses
+`DeleteAllExpectedMachines`, which always runs the guard. Refer to the
+[Helm authorization guidance](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm/PREREQUISITES.md#admin-client-certificates)
+for how internal RBAC, Casbin, and `bypass_rbac` determine access. The `erase`
+command still requires `--confirm`. The override does not delete a machine
+or explored endpoint.
+
+#### Version compatibility
+
+The removal check and the override require a Core build that contains
+[PR #10185](https://github.com/dsx-ai-factory/infra-controller/pull/10185).
+Check each Core server directly with `nico-admin-cli --api-url <core-server-url> version`.
+Confirm that the `git_sha` in the `carbide-api` result includes this change.
+Use a CLI build that includes `--allow-delete-with-actual-inventory` to request
+the override from the CLI.
+
+The REST override requires REST API, Site Agent, and Core builds that support
+it. An older REST API ignores `allowDeleteWithActualInventory` and sends the
+request without the override.
+
+If the Site Agent's schema predates the flag, its Temporal converter drops
+the field on `DELETE /expected-machine/{expectedMachineId}` when the
+converter accepts unknown fields. For `PUT /expected-machine/all` and
+`DELETE /expected-machine/all`, the Agent's Core proxy discards the unknown
+field. When Core receives a request without the override and the guard
+finds a blocker, REST returns `412 Precondition Failed`.
+
+Core builds that predate the guard remove expected entries without that check,
+whether or not the caller requests the override.

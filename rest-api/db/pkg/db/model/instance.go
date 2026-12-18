@@ -163,6 +163,7 @@ type Instance struct {
 	OperatingSystemID                      *uuid.UUID                              `bun:"operating_system_id,type:uuid"`
 	OperatingSystem                        *OperatingSystem                        `bun:"rel:belongs-to,join:operating_system_id=id"`
 	IpxeScript                             *string                                 `bun:"ipxe_script"`
+	DhcpOptionSetID                        *uuid.UUID                              `bun:"dhcp_option_set_id,type:uuid"`
 	AlwaysBootWithCustomIpxe               bool                                    `bun:"always_boot_with_custom_ipxe,notnull"`
 	PhoneHomeEnabled                       bool                                    `bun:"phone_home_enabled,notnull"`
 	UserData                               *string                                 `bun:"user_data"`
@@ -304,6 +305,7 @@ type InstanceCreateInput struct {
 	Hostname                               *string
 	OperatingSystemID                      *uuid.UUID
 	IpxeScript                             *string
+	DhcpOptionSetID                        *uuid.UUID
 	AlwaysBootWithCustomIpxe               bool
 	PhoneHomeEnabled                       bool
 	UserData                               *string
@@ -339,6 +341,7 @@ type InstanceUpdateCommonInput struct {
 	Hostname                               *string
 	OperatingSystemID                      *uuid.UUID
 	IpxeScript                             *string
+	DhcpOptionSetID                        *uuid.UUID
 	AlwaysBootWithCustomIpxe               *bool
 	PhoneHomeEnabled                       *bool
 	UserData                               *string
@@ -382,6 +385,7 @@ type InstanceClearInput struct {
 	Hostname                               bool
 	OperatingSystemID                      bool
 	IpxeScript                             bool
+	DhcpOptionSetID                        bool
 	UserData                               bool
 	Labels                                 bool
 	TpmEkCertificate                       bool
@@ -401,6 +405,7 @@ type InstanceFilterInput struct {
 	MachineIDs                []string
 	ControllerInstanceIDs     []uuid.UUID
 	OperatingSystemIDs        []uuid.UUID
+	DhcpOptionSetIDs          []uuid.UUID
 	Statuses                  []string
 	SearchQuery               *string
 }
@@ -625,6 +630,10 @@ func (isd InstanceSQLDAO) setQueryWithFilter(filter InstanceFilterInput, query *
 		query = query.Where("i.operating_system_id IN (?)", bun.In(filter.OperatingSystemIDs))
 	}
 
+	if filter.DhcpOptionSetIDs != nil {
+		query = query.Where("i.dhcp_option_set_id IN (?)", bun.In(filter.DhcpOptionSetIDs))
+	}
+
 	if filter.Statuses != nil {
 		query = query.Where("("+instanceAggregatedStatusQuery()+") IN (?)", bun.In(filter.Statuses))
 	}
@@ -646,7 +655,7 @@ func (isd InstanceSQLDAO) setQueryWithFilter(filter InstanceFilterInput, query *
 
 // GetAll returns all Instances filtered by the fields in InstanceFilterInput:
 // InstanceIDs, Names, TenantIDs, InfrastructureProviderIDs, SiteIDs, InstanceTypeIDs,
-// VpcIDs, MachineIDs, ControllerInstanceIDs, OperatingSystemIDs, IDsNotIn, SearchQuery,
+// VpcIDs, MachineIDs, ControllerInstanceIDs, OperatingSystemIDs, DhcpOptionSetIDs, IDsNotIn, SearchQuery,
 // Statuses, TenantOrgName, Labels, NetworkSecurityGroupIDs, and Hostnames.
 // Allocation-based filters are intentionally omitted because direct instance-allocation linkage was removed.
 // errors are returned only when there is a db related error
@@ -810,6 +819,10 @@ func (isd InstanceSQLDAO) Clear(ctx context.Context, tx *db.Tx, input InstanceCl
 		i.IpxeScript = nil
 		updatedFields = append(updatedFields, "ipxe_script")
 	}
+	if input.DhcpOptionSetID {
+		i.DhcpOptionSetID = nil
+		updatedFields = append(updatedFields, "dhcp_option_set_id")
+	}
 	if input.UserData {
 		i.UserData = nil
 		updatedFields = append(updatedFields, "user_data")
@@ -909,6 +922,7 @@ func (isd InstanceSQLDAO) CreateMultiple(ctx context.Context, tx *db.Tx, inputs 
 			Hostname:                               input.Hostname,
 			OperatingSystemID:                      input.OperatingSystemID,
 			IpxeScript:                             input.IpxeScript,
+			DhcpOptionSetID:                        input.DhcpOptionSetID,
 			AlwaysBootWithCustomIpxe:               input.AlwaysBootWithCustomIpxe,
 			PhoneHomeEnabled:                       input.PhoneHomeEnabled,
 			UserData:                               input.UserData,
@@ -1075,6 +1089,11 @@ func (isd InstanceSQLDAO) UpdateMultiple(ctx context.Context, tx *db.Tx, input I
 		proto.IpxeScript = c.IpxeScript
 		columns = append(columns, "ipxe_script")
 		tracePresence("ipxe_script")
+	}
+	if c.DhcpOptionSetID != nil {
+		proto.DhcpOptionSetID = c.DhcpOptionSetID
+		columns = append(columns, "dhcp_option_set_id")
+		trace("dhcp_option_set_id", c.DhcpOptionSetID.String())
 	}
 	if c.AlwaysBootWithCustomIpxe != nil {
 		proto.AlwaysBootWithCustomIpxe = *c.AlwaysBootWithCustomIpxe

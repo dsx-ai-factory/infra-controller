@@ -50,28 +50,19 @@ func NewOperatingSystemManager(client *Client) OperatingSystemManager {
 }
 
 func operatingSystemFromStandard(api standard.OperatingSystem) OperatingSystem {
-	os := OperatingSystem{}
-	if api.Id != nil {
-		os.ID = *api.Id
+	os := OperatingSystem{
+		ID:          api.Id,
+		Name:        api.Name,
+		Description: api.Description.Get(),
+		Status:      string(api.Status),
+		Created:     api.Created,
+		Updated:     api.Updated,
 	}
-	if api.Name != nil {
-		os.Name = *api.Name
-	}
-	os.Description = api.Description.Get()
 	if api.IpxeScript.IsSet() {
 		os.IpxeScript = api.IpxeScript.Get()
 	}
 	if api.UserData.IsSet() {
 		os.UserData = api.UserData.Get()
-	}
-	if api.Status != nil {
-		os.Status = string(*api.Status)
-	}
-	if api.Created != nil {
-		os.Created = *api.Created
-	}
-	if api.Updated != nil {
-		os.Updated = *api.Updated
 	}
 	return os
 }

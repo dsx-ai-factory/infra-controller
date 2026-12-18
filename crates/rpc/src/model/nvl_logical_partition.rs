@@ -16,13 +16,13 @@
  */
 
 use carbide_uuid::nvlink::NvLinkLogicalPartitionId;
+use model::metadata::Metadata;
 use model::nvl_logical_partition::{
     LogicalPartition, LogicalPartitionConfig, LogicalPartitionState, NewLogicalPartition,
     NvLinkLogicalPartitionSearchFilter, is_marked_as_deleted,
 };
 use model::tenant::TenantOrganizationId;
 
-use crate as rpc;
 use crate::errors::RpcDataConversionError;
 use crate::forge as rpc_forge;
 
@@ -70,6 +70,7 @@ impl TryFrom<rpc_forge::NvLinkLogicalPartitionConfig> for LogicalPartitionConfig
         Ok(LogicalPartitionConfig {
             metadata: conf.metadata.unwrap_or_default().try_into()?,
             tenant_organization_id,
+            scale_multicast_with_gpu_count: conf.scale_multicast_with_gpu_count.unwrap_or(false),
         })
     }
 }
@@ -80,6 +81,7 @@ impl TryFrom<LogicalPartitionConfig> for rpc_forge::NvLinkLogicalPartitionConfig
         Ok(rpc_forge::NvLinkLogicalPartitionConfig {
             metadata: Some(src.metadata.into()),
             tenant_organization_id: src.tenant_organization_id.to_string(),
+            scale_multicast_with_gpu_count: Some(src.scale_multicast_with_gpu_count),
         })
     }
 }
@@ -103,12 +105,16 @@ impl TryFrom<LogicalPartition> for rpc_forge::NvLinkLogicalPartition {
         });
 
         let config = rpc_forge::NvLinkLogicalPartitionConfig {
-            metadata: Some(rpc::Metadata {
-                name: src.name,
-                description: src.description,
-                ..Default::default()
-            }),
+            metadata: Some(
+                Metadata {
+                    name: src.name,
+                    description: src.description,
+                    labels: src.labels,
+                }
+                .into(),
+            ),
             tenant_organization_id: src.tenant_organization_id.to_string(),
+            scale_multicast_with_gpu_count: Some(src.scale_multicast_with_gpu_count),
         };
 
         Ok(rpc_forge::NvLinkLogicalPartition {

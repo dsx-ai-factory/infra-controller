@@ -20,7 +20,15 @@ exposedPorts:
   ports: {}
 
 ### Cert directory on the host (also used as the container mountPath).
+### /host-cni-bin is reserved for the init container's host CNI directory mount.
 certsDir: /opt/forge
+
+### Host CNI executable directory; match the DPF OVS CNI installer configuration.
+### The privileged init container atomically installs nico-service-vpc-ipam here.
+### The directory must remain writable on every init-container run, even with IPv6 disabled.
+### Installation failures prevent the main agent container from starting.
+serviceVpcIpam:
+  cniBinDir: /opt/cni/bin
 
 ### Internal container access for Spectrum-X maintenance, derived from [ewethers_config] partial-multiplane NICO site configuration.
 ### Mounts the host Xplane socket directory and provisioned netdev mapping
@@ -29,7 +37,7 @@ xplaneMaintenance:
   enabled: false
 
 ### Bootstrap CA source. The default preserves the legacy PXE download and
-### renders the historical bare `init-container` invocation.
+### leaves the bootstrap CA command-line options omitted.
 bootstrapCa:
   source: legacy_download
   # Empty uses the agent's historical built-in URL. Set only to override it in

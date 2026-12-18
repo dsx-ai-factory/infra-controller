@@ -17,9 +17,8 @@
 
 use ::rpc::carbide_tls_client::{self, ApiConfig, CarbideClientConfig};
 use carbide_tls::client_config::ClientCert;
-use scout::{CarbideClientError, CarbideClientResult};
 
-use crate::Options;
+use crate::{CarbideClientError, CarbideClientResult, Options};
 
 /// The client TLS config every scout connection to the API uses. Callers that
 /// hold a long-lived client of their own build it from here so none of them
@@ -40,6 +39,9 @@ pub(super) fn carbide_client_config(config: &Options) -> CarbideClientConfig {
 pub(super) async fn create_forge_client(
     config: &Options,
 ) -> CarbideClientResult<carbide_tls_client::CarbideClientT> {
+    if let Some(core) = &config.core_client {
+        return Ok(core.connection().await?);
+    }
     let client_config = carbide_client_config(config);
     let api_config = ApiConfig::new(&config.api, &client_config);
 

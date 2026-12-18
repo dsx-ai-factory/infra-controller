@@ -24,7 +24,10 @@
 //! result.
 //!
 //! Use [`ResourcePoolRegistry::select_for_allocation`] when the allocation is
-//! required and the caller wants Integrated's normal missing-range error.
+//! required and the caller wants Integrated's normal missing-range error. For
+//! pools that reserve in the entity transaction,
+//! [`ResourcePoolWithBackend::allocate_in_transaction`] selects the value there.
+//! It returns an error if the backend requires preparation before that transaction.
 //! [`ResourcePoolRegistry::release_value`] releases an entity's exact value
 //! in the transaction that removes it.
 //!
@@ -39,8 +42,8 @@
 //! consumer's current identity and desire and [`AllocationCleanup::is_complete`].
 //!
 //! [`ResourcePoolRegistry`] saves and checks backend selections. API startup owns
-//! remote recovery and cleanup metrics. Production configuration rejects
-//! remote selection; tests exercise the shared API below that gate.
+//! provider recovery and cleanup metrics. PostgreSQL selection is supported;
+//! gRPC selection retains its deployment qualification gate.
 //! Shared foreground allocation supports automatic, requested manual, and exact values.
 //! [`ResourcePoolRegistry::inspect_allocations`] reports typed ownership and
 //! unfinished cleanup without exposing provider records to consumers.
@@ -58,6 +61,7 @@ mod growth;
 pub mod grpc;
 mod membership;
 mod owned;
+pub mod provider;
 pub mod registration;
 mod registry;
 pub mod remote;
@@ -66,8 +70,9 @@ pub mod value;
 
 use std::str::FromStr;
 
-pub use allocation::{Allocation, PreparedAllocationRequest};
+pub use allocation::{Allocation, FOREGROUND_ATTACHMENT_TIMEOUT, PreparedAllocationRequest};
 pub use cleanup::AllocationCleanup;
+pub use db::resource_pool::remote::cleanup_may_free_capacity;
 use db::resource_pool::{ResourcePoolAllocationNotOwned, ResourcePoolDatabaseError};
 use db::{ConditionalWrite, DatabaseError};
 pub use growth::ResourcePoolGrowthError;
@@ -95,7 +100,7 @@ pub enum ResourcePoolBackend {
     /// Use the existing SQL allocator in the caller's entity transaction.
     Integrated(IntegratedResourcePoolBackend),
     /// Coordinate provider calls separately from the entity transaction.
-    Grpc(RemoteResourcePool),
+    Provider(RemoteResourcePool),
 }
 
 /// `ResourcePoolWithBackend` borrows a typed pool and its selected allocator.
@@ -121,12 +126,21 @@ where
 pub struct IntegratedResourcePoolBackend;
 
 impl ResourcePoolBackend {
+    /// Whether reserving a value requires work outside the caller's database
+    /// transaction. Callers can use this to decide when to prepare an allocation.
+    pub fn requires_external_preparation(&self) -> bool {
+        match self {
+            Self::Integrated(_) => false,
+            Self::Provider(_) => true,
+        }
+    }
+
     /// `remote` returns the coordinator for calls made outside an entity transaction.
     /// `None` means allocation and release belong in the Integrated transaction.
     pub fn remote(&self) -> Option<&RemoteResourcePool> {
         match self {
             Self::Integrated(_) => None,
-            Self::Grpc(remote) => Some(remote),
+            Self::Provider(remote) => Some(remote),
         }
     }
 
@@ -135,7 +149,7 @@ impl ResourcePoolBackend {
     pub fn require_integrated(&self) -> Result<&IntegratedResourcePoolBackend, DatabaseError> {
         match self {
             Self::Integrated(integrated) => Ok(integrated),
-            Self::Grpc(_) => Err(DatabaseError::FailedPrecondition(
+            Self::Provider(_) => Err(DatabaseError::FailedPrecondition(
                 "operation requires an integrated resource pool".to_owned(),
             )),
         }
@@ -185,6 +199,7 @@ impl IntegratedResourcePoolBackend {
     /// could reach a later allocation for the same owner.
     pub async fn release<T>(
         &self,
+        instrumentation: &carbide_instrument::Instrumentation,
         pool: &ResourcePool<T>,
         txn: &mut PgConnection,
         value: T,
@@ -195,7 +210,7 @@ impl IntegratedResourcePoolBackend {
         T: ToString + FromStr + Send + Sync + 'static,
         T::Err: std::error::Error,
     {
-        db::resource_pool::release(pool, txn, value, owner_type, owner_id).await
+        db::resource_pool::release(instrumentation, pool, txn, value, owner_type, owner_id).await
     }
 }
 

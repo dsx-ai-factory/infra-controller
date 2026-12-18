@@ -3,8 +3,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-use std::future::{Ready, ready};
-
 use model::nvlink_domain::{NvLinkDomainSnapshot, NvLinkDomainState};
 use sqlx::PgConnection;
 use state_controller::state_handler::{
@@ -13,12 +11,12 @@ use state_controller::state_handler::{
 
 use crate::NvLinkDomainStateHandlerContext;
 
-pub(crate) fn handle_deleting(
-    _txn: &mut PgConnection,
-    _state: &mut NvLinkDomainSnapshot,
+/// Removes the Domain once any maintenance it ran has been withdrawn.
+pub(crate) async fn handle_deleting(
+    txn: &mut PgConnection,
+    state: &mut NvLinkDomainSnapshot,
     _ctx: &mut StateHandlerContext<'_, NvLinkDomainStateHandlerContext>,
-) -> Ready<Result<StateHandlerOutcome<NvLinkDomainState>, StateHandlerError>> {
-    ready(Ok(StateHandlerOutcome::wait(
-        "domain is awaiting teardown".into(),
-    )))
+) -> Result<StateHandlerOutcome<NvLinkDomainState>, StateHandlerError> {
+    db::nvlink_domain::lifecycle::delete_marked(txn, &state.domain.id).await?;
+    Ok(StateHandlerOutcome::deleted())
 }

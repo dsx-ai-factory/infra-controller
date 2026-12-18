@@ -27,7 +27,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::db_read::DbReader;
-use crate::{DatabaseError, DatabaseResult};
+use crate::{DatabaseError, DatabaseResult, Transaction};
 
 const SQL_VIOLATION_DUPLICATE_MAC: &str = "expected_power_shelves_bmc_mac_address_key";
 
@@ -61,9 +61,18 @@ pub async fn find_by_id(
         .map_err(|err| DatabaseError::query(sql, err))
 }
 
-/// `find_by_id_for_update` holds the selected shelf until its patch commits.
+/// Locks the selected shelf row for a later update in the same transaction.
+/// Returns `None` if the shelf is missing. Committing a savepoint does not release the lock.
+///
+/// A connection alone does not guarantee an open transaction:
+///
+/// ```compile_fail
+/// async fn lock_shelf(connection: &mut sqlx::PgConnection, id: uuid::Uuid) {
+///     db::expected_power_shelf::find_by_id_for_update(connection, id).await.unwrap();
+/// }
+/// ```
 pub async fn find_by_id_for_update(
-    txn: &mut PgConnection,
+    txn: &mut Transaction<'_>,
     expected_power_shelf_id: Uuid,
 ) -> DatabaseResult<Option<ExpectedPowerShelf>> {
     let query = "SELECT expected_power_shelf_id, bmc_mac_address, bmc_username, bmc_password,
@@ -293,30 +302,26 @@ pub async fn update(
     power_shelf: &ExpectedPowerShelf,
 ) -> DatabaseResult<()> {
     macro_rules! update_expected_power_shelf_query {
-        ($where_clause:literal) => {
-            concat!(
+        ($column:literal, $key:expr) => {{
+            let sql = concat!(
                 "UPDATE expected_power_shelves \
-                 SET bmc_username=$1, bmc_password=$2, serial_number=$3, bmc_ip_address=$4, \
-                     metadata_name=$5, metadata_description=$6, metadata_labels=$7, rack_id=$8, \
-                     bmc_retain_credentials=COALESCE($9, bmc_retain_credentials) \
+                 SET bmc_username=$2, bmc_password=$3, serial_number=$4, bmc_ip_address=$5, \
+                     metadata_name=$6, metadata_description=$7, metadata_labels=$8, rack_id=$9, \
+                     bmc_retain_credentials=COALESCE($10, bmc_retain_credentials) \
                  WHERE ",
-                $where_clause,
-            )
-        };
+                $column,
+                "=$1",
+            );
+            (sql, sqlx::query(sql).bind($key))
+        }};
     }
 
-    let (query, target_id) = match power_shelf.expected_power_shelf_id {
-        Some(id) => (
-            update_expected_power_shelf_query!("expected_power_shelf_id=$10::uuid"),
-            id.to_string(),
-        ),
-        None => (
-            update_expected_power_shelf_query!("bmc_mac_address=$10::macaddr"),
-            power_shelf.bmc_mac_address.to_string(),
-        ),
+    let (sql, query) = match power_shelf.expected_power_shelf_id {
+        Some(id) => update_expected_power_shelf_query!("expected_power_shelf_id", id),
+        None => update_expected_power_shelf_query!("bmc_mac_address", power_shelf.bmc_mac_address),
     };
 
-    let result = sqlx::query(query)
+    let result = query
         .bind(&power_shelf.bmc_username)
         .bind(&power_shelf.bmc_password)
         .bind(&power_shelf.serial_number)
@@ -326,15 +331,17 @@ pub async fn update(
         .bind(sqlx::types::Json(&power_shelf.metadata.labels))
         .bind(&power_shelf.rack_id)
         .bind(power_shelf.bmc_retain_credentials)
-        .bind(&target_id)
         .execute(&mut *txn)
         .await
-        .map_err(|err| DatabaseError::query(query, err))?;
+        .map_err(|err| DatabaseError::query(sql, err))?;
 
     if result.rows_affected() == 0 {
         return Err(DatabaseError::NotFoundError {
             kind: "expected_power_shelf",
-            id: target_id,
+            id: match power_shelf.expected_power_shelf_id {
+                Some(id) => id.to_string(),
+                None => power_shelf.bmc_mac_address.to_string(),
+            },
         });
     }
     Ok(())

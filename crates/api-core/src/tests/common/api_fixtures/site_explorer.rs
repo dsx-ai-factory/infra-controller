@@ -413,8 +413,7 @@ impl<'a> MockExploredHost<'a> {
         self: Box<Self>,
         dpu_index: u8,
     ) -> Box<Self> {
-        let _ = self
-            .test_env
+        self.test_env
             .api
             .discover_dhcp(
                 DhcpDiscovery::builder(
@@ -424,7 +423,8 @@ impl<'a> MockExploredHost<'a> {
                 .vendor_string("SomeVendor")
                 .tonic_request(),
             )
-            .await;
+            .await
+            .ok();
 
         self
     }
@@ -563,8 +563,7 @@ impl<'a> MockExploredHost<'a> {
                 .iter()
                 .find(|interface| interface.primary_interface)
                 .unwrap();
-            let _ = self
-                .test_env
+            self.test_env
                 .api
                 .discover_machine(tonic::Request::new(rpc::MachineDiscoveryInfo {
                     machine_interface_id: Some(primary_interface.id),
@@ -574,7 +573,8 @@ impl<'a> MockExploredHost<'a> {
                     )),
                     ..Default::default()
                 }))
-                .await;
+                .await
+                .ok();
         }
 
         for machine_id in self.dpu_machine_ids.values() {
@@ -651,8 +651,7 @@ impl<'a> MockExploredHost<'a> {
                 .iter()
                 .find(|interface| interface.primary_interface)
                 .unwrap();
-            let _ = self
-                .test_env
+            self.test_env
                 .api
                 .discover_machine(tonic::Request::new(rpc::MachineDiscoveryInfo {
                     machine_interface_id: Some(primary_interface.id),
@@ -662,7 +661,8 @@ impl<'a> MockExploredHost<'a> {
                     )),
                     ..Default::default()
                 }))
-                .await;
+                .await
+                .ok();
         }
 
         for machine_id in self.dpu_machine_ids.values() {
@@ -756,8 +756,7 @@ impl<'a> MockExploredHost<'a> {
                 .iter()
                 .find(|interface| interface.primary_interface)
                 .unwrap();
-            let _ = self
-                .test_env
+            self.test_env
                 .api
                 .discover_machine(tonic::Request::new(rpc::MachineDiscoveryInfo {
                     machine_interface_id: Some(primary_interface.id),
@@ -767,7 +766,8 @@ impl<'a> MockExploredHost<'a> {
                     )),
                     ..Default::default()
                 }))
-                .await;
+                .await
+                .ok();
         }
 
         for machine_id in self.dpu_machine_ids.values() {
@@ -1561,6 +1561,7 @@ pub(in crate::tests) async fn register_expected_machine(
         .create_expected_machines(tonic::Request::new(
             rpc::forge::BatchExpectedMachineOperationRequest {
                 expected_machines: Some(rpc::forge::ExpectedMachineList {
+                    allow_delete_with_actual_inventory: false,
                     expected_machines: vec![em.into()],
                 }),
                 accept_partial_results: false,
@@ -1997,6 +1998,58 @@ impl TestRackDbBuilder {
     }
 }
 
+/// Creates a rack group of `rack_ids` and an NVLink Domain declaring a compute
+/// position in each, moved to `state`. Domain maintenance owns these racks.
+pub(in crate::tests) async fn create_nvlink_domain_for_racks(
+    txn: &mut PgConnection,
+    rack_ids: &[RackId],
+    state: model::nvlink_domain::NvLinkDomainState,
+) -> Result<carbide_uuid::nvlink::NvLinkDomainId, DatabaseError> {
+    let group_id = uuid::Uuid::new_v4().to_string();
+    let racks = rack_ids
+        .iter()
+        .map(|rack_id| serde_json::json!({"rack_id": rack_id, "members": []}))
+        .collect::<Vec<_>>();
+    let query = "INSERT INTO expected_rack_groups (rack_group_id, topology, racks) VALUES ($1, 'topology', $2)";
+    sqlx::query(query)
+        .bind(&group_id)
+        .bind(serde_json::Value::Array(racks))
+        .execute(&mut *txn)
+        .await
+        .map_err(|e| DatabaseError::new(query, e))?;
+    let domain = model::nvlink_domain::NvLinkDomain {
+        id: carbide_uuid::nvlink::NvLinkDomainId::new(group_id.clone()),
+        rack_group_id: group_id.parse().expect("a UUID is a valid rack group ID"),
+        name: None,
+        members: (0..rack_ids.len())
+            .map(|rack_index| model::nvlink_domain::NvLinkDomainMember {
+                rack_index: rack_index.try_into().expect("small rack index"),
+                slot_index: 1,
+                component_type: model::nvlink_domain::NvLinkDomainMemberType::Compute,
+            })
+            .collect(),
+    };
+    db::nvlink_domain::lifecycle::create(&mut *txn, &domain).await?;
+    let version = db::nvlink_domain::lifecycle::find_snapshot(&mut *txn, &domain.id)
+        .await?
+        .expect("created Domain")
+        .controller_state
+        .version;
+    assert_eq!(
+        db::nvlink_domain::lifecycle::try_update_controller_state(
+            txn,
+            &domain.id,
+            version,
+            version.increment(),
+            &state,
+        )
+        .await?,
+        db::ConditionalWrite::Applied(()),
+        "a new Domain accepts its first state",
+    );
+    Ok(domain.id)
+}
+
 /// Creates a new switch for testing purposes.
 ///
 /// When `bmc_mac_address` is provided, an `ExpectedSwitch` record is also
@@ -2177,7 +2230,7 @@ async fn new_mock_host_with_dpf_inner(
 
 /// Seeds one expected switch (plus BMC/NVOS machine interfaces) into the database.
 pub(in crate::tests) async fn create_expected_switch(
-    txn: &mut sqlx::PgConnection,
+    txn: &mut db::Transaction<'_>,
     index: u32,
 ) -> model::expected_switch::ExpectedSwitch {
     use model::expected_switch::{ExpectedNvosInterface, ExpectedSwitch};
@@ -2261,7 +2314,7 @@ pub(in crate::tests) async fn create_expected_switch(
 /// create_expected_switches seeds 6 expected switches into the database,
 /// replacing the create_expected_switch.sql fixture.
 pub(in crate::tests) async fn create_expected_switches(
-    txn: &mut sqlx::PgConnection,
+    txn: &mut db::Transaction<'_>,
 ) -> Vec<model::expected_switch::ExpectedSwitch> {
     let mut created = Vec::new();
     for i in 0..6 {

@@ -375,11 +375,12 @@ async fn delete_and_release_pkey(
     services
         .resource_pool_registry
         .release_value(
+            &services.instrumentation,
             pkey_pool,
             &mut inner_txn,
             u16::from(pkey),
-            model::resource_pool::OwnerType::IBPartition,
             AllocationOwnerIds {
+                owner_type: model::resource_pool::OwnerType::IBPartition,
                 entity_id: &entity_id,
                 integrated_owner: IntegratedAllocationOwner::Recorded,
             },

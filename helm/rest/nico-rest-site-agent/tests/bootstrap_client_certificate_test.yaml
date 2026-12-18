@@ -1,0 +1,161 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+suite: bootstrap hook client certificate and Site Manager authentication
+templates:
+  - bootstrap.yaml
+release:
+  namespace: nico-rest
+set:
+  bootstrap:
+    enabled: true
+  envConfig:
+    CLUSTER_ID: 11111111-2222-3333-4444-555555555555
+tests:
+  - it: issues a client-auth certificate carrying the derived SPIFFE identity
+    documentSelector:
+      path: metadata.name
+      value: nico-rest-site-agent-bootstrap-client-tls
+    asserts:
+      - isKind:
+          of: Certificate
+      - equal:
+          path: spec.usages
+          value:
+            - client auth
+      - equal:
+          path: spec.uris
+          value:
+            - spiffe://nico.local/nico-rest/sa/nico-rest-site-agent-bootstrap
+
+  # Site Manager reads its allowlist once at startup and checks no CRL, so the
+  # lifetime is what bounds a stolen copy. Overridable, but not by accident.
+  - it: lives for a week rather than the workload certificates' 90 days
+    documentSelector:
+      path: metadata.name
+      value: nico-rest-site-agent-bootstrap-client-tls
+    asserts:
+      - equal:
+          path: spec.duration
+          value: 168h
+      - equal:
+          path: spec.renewBefore
+          value: 48h
+
+  - it: accepts an overridden lifetime
+    set:
+      bootstrap:
+        clientCertificate:
+          duration: 24h
+          renewBefore: 8h
+    documentSelector:
+      path: metadata.name
+      value: nico-rest-site-agent-bootstrap-client-tls
+    asserts:
+      - equal:
+          path: spec.duration
+          value: 24h
+      - equal:
+          path: spec.renewBefore
+          value: 8h
+
+  - it: signs the certificate with the cloud-side issuer Site Manager verifies callers against
+    documentSelector:
+      path: metadata.name
+      value: nico-rest-site-agent-bootstrap-client-tls
+    asserts:
+      - equal:
+          path: spec.issuerRef
+          value:
+            name: nico-rest-ca-issuer
+            kind: ClusterIssuer
+            group: cert-manager.io
+
+  # The installer points global.certificate.issuerRef at a site-side issuer backed
+  # by an unrelated root. A bootstrap certificate from that root authenticates to
+  # nothing, so this one certificate must not follow the global issuer.
+  - it: keeps the cloud-side issuer when the site-side issuer overrides the global one
+    set:
+      global:
+        certificate:
+          issuerRef:
+            name: site-issuer
+            kind: ClusterIssuer
+            group: cert-manager.io
+    documentSelector:
+      path: metadata.name
+      value: nico-rest-site-agent-bootstrap-client-tls
+    asserts:
+      - equal:
+          path: spec.issuerRef.name
+          value: nico-rest-ca-issuer
+
+  - it: accepts an explicit SPIFFE identity
+    set:
+      bootstrap:
+        clientCertificate:
+          spiffeID: spiffe://example.org/sites/sa/bootstrap
+    documentSelector:
+      path: metadata.name
+      value: nico-rest-site-agent-bootstrap-client-tls
+    asserts:
+      - equal:
+          path: spec.uris
+          value:
+            - spiffe://example.org/sites/sa/bootstrap
+
+  - it: creates the certificate before the Job that uses it
+    documentSelector:
+      path: metadata.name
+      value: nico-rest-site-agent-bootstrap-client-tls
+    asserts:
+      - equal:
+          path: metadata.annotations["helm.sh/hook"]
+          value: pre-install,pre-upgrade
+      - equal:
+          path: metadata.annotations["helm.sh/hook-weight"]
+          value: "-5"
+
+  - it: presents the certificate on the Site Manager call
+    documentSelector:
+      path: kind
+      value: Job
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'CLIENT_AUTH="--cert /tmp/bootstrap-client\.crt --key /tmp/bootstrap-client\.key"'
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'curl .*\$CLIENT_AUTH -X POST "\$SITE_MANAGER_URL/v1/site"'
+
+  - it: waits for the certificate Secret, which Helm does not wait for
+    documentSelector:
+      path: kind
+      value: Job
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'kubectl get secret nico-rest-site-agent-bootstrap-client-tls'
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'Timed out waiting for secret nico-rest-site-agent-bootstrap-client-tls'
+
+  - it: adds the certificate to the hook's ServiceAccount, Role, RoleBinding and Job
+    asserts:
+      - hasDocuments:
+          count: 5
+
+  - it: drops the certificate and calls Site Manager unauthenticated when disabled
+    set:
+      bootstrap:
+        clientCertificate:
+          enabled: false
+    asserts:
+      - hasDocuments:
+          count: 4
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '--cert'
+        documentSelector:
+          path: kind
+          value: Job

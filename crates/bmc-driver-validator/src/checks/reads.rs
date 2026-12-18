@@ -19,7 +19,7 @@
 
 use std::time::{Duration, Instant};
 
-use bmc_platform::{Capability, ConsoleSpec, EvidenceProgress, PlatformError};
+use bmc_platform::{Capability, ConsoleSpec, EvidenceProgress, IpAddressFamily, PlatformError};
 
 use super::context::CheckCx;
 use super::errors::failed;
@@ -59,6 +59,10 @@ pub(super) fn checks() -> Vec<Check> {
             run!(boot_order_status),
         )
         .needs(&[Needs::BootInterface]),
+        Check::read(
+            CheckId::new(Capability::BootOrder, "current"),
+            run!(boot_order_current),
+        ),
         Check::read(
             CheckId::new(Capability::SecureBoot, "status"),
             run!(secure_boot_status),
@@ -150,9 +154,10 @@ async fn bios_status(cx: &CheckCx<'_>) -> Checked {
     let status = cx
         .bmc()
         .bios()?
-        .status(
+        .status_for_family(
             &cx.inputs().bios_profile,
             cx.inputs().boot_interface().as_ref(),
+            IpAddressFamily::Ipv4,
         )
         .await?;
     Ok(difference_detail(status.differences.iter().map(|diff| {
@@ -170,8 +175,34 @@ async fn infinite_boot(cx: &CheckCx<'_>) -> Step {
 
 async fn boot_order_status(cx: &CheckCx<'_>) -> Step {
     let selector = cx.inputs().required_boot_interface()?;
-    let status = cx.bmc().boot_order()?.status(&selector).await?;
+    let status = cx
+        .bmc()
+        .boot_order()?
+        .status_for_family(&selector, IpAddressFamily::Ipv4)
+        .await?;
     Ok(boot_order_summary(status))
+}
+
+/// Each boot order entry with the option it names, then the platform's OEM
+/// boot orders.
+async fn boot_order_current(cx: &CheckCx<'_>) -> Checked {
+    let current = cx.bmc().boot_order()?.current().await?;
+    let mut fields: Vec<(String, String)> = current
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| (format!("#{}", index + 1), entry.to_string()))
+        .collect();
+    fields.extend(
+        current
+            .oem
+            .iter()
+            .map(|order| (format!("OEM {}", order.name), order.entries.join(", "))),
+    );
+    Ok(Detail {
+        summary: counted(current.entries.len(), "entry", "entries"),
+        fields,
+    })
 }
 
 async fn secure_boot_status(cx: &CheckCx<'_>) -> Step {
@@ -234,7 +265,12 @@ async fn firmware_inventory(cx: &CheckCx<'_>) -> Checked {
 async fn boot_controller(cx: &CheckCx<'_>) -> Step {
     let controller = cx.bmc().storage()?.boot_controller().await?;
     Ok(match controller {
-        Some(id) => format!("boot controller {id}"),
+        Some(controller) => match controller.drive_count {
+            Some(drive_count) => {
+                format!("boot controller {} ({drive_count} drives)", controller.id)
+            }
+            None => format!("boot controller {}", controller.id),
+        },
         None => "no boot controller".to_string(),
     })
 }
@@ -265,8 +301,9 @@ async fn attestation_components(cx: &CheckCx<'_>) -> Step {
     })
 }
 
-/// Collects signed measurements from the first component, with its
-/// certificate and firmware.
+/// Collects signed measurements from the first component that reports a
+/// certificate, with that certificate and its firmware. A component that
+/// reports none is passed over.
 async fn attestation_evidence(cx: &CheckCx<'_>) -> Checked {
     let bmc = cx.bmc();
     let attestation = bmc.attestation()?;
@@ -274,16 +311,27 @@ async fn attestation_evidence(cx: &CheckCx<'_>) -> Checked {
         .components()
         .await
         .map_err(failed("components"))?;
-    let Some(component) = components.first() else {
+    if components.is_empty() {
         return Err(Outcome::Skipped(
             "the BMC lists no ComponentIntegrity resources".to_string(),
         ));
+    }
+    let mut found = None;
+    for component in &components {
+        match attestation.ca_certificate(&component.id).await {
+            Ok(certificate) => {
+                found = Some((component.id.as_str(), certificate));
+                break;
+            }
+            Err(PlatformError::Unsupported) => {}
+            Err(error) => return Err(failed("ca_certificate")(error)),
+        }
+    }
+    let Some((id, certificate)) = found else {
+        return Err(Outcome::Skipped(
+            "no ComponentIntegrity resource reports a certificate".to_string(),
+        ));
     };
-    let id = component.id.as_str();
-    let certificate = attestation
-        .ca_certificate(id)
-        .await
-        .map_err(failed("ca_certificate"))?;
     let firmware = match attestation.firmware_for_component(id).await {
         Ok(firmware) => firmware
             .version

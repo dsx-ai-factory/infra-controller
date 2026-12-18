@@ -163,6 +163,8 @@ fn invalidate_bmc(connector: &BmcConnector, access: &BmcAccessInfo) {
 
 #[cfg(test)]
 mod tests {
+    use bmc_platform::UnreachableCause;
+
     use super::*;
 
     #[test]
@@ -178,7 +180,16 @@ mod tests {
                 Ok(true)
             );
             assert_eq!(classify_probe_error(invalid(), allow_forbidden), Ok(false));
-            assert!(classify_probe_error(PlatformError::Unreachable, allow_forbidden).is_err());
+            assert!(
+                classify_probe_error(
+                    PlatformError::Unreachable {
+                        cause: UnreachableCause::Other,
+                        message: "connection reset".to_string(),
+                    },
+                    allow_forbidden
+                )
+                .is_err()
+            );
         }
         assert_eq!(classify_probe_error(forbidden(), false), Ok(false));
         assert_eq!(classify_probe_error(forbidden(), true), Ok(true));

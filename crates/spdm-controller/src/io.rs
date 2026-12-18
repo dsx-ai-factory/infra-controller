@@ -80,7 +80,7 @@ impl StateControllerIO for SpdmStateControllerIO {
     // Store AttestationState
     async fn persist_controller_state(
         &self,
-        txn: &mut PgConnection,
+        txn: &mut db::Transaction<'_>,
         object_id: &Self::ObjectId,
         old_version: ConfigVersion,
         new_version: ConfigVersion,
@@ -101,9 +101,8 @@ impl StateControllerIO for SpdmStateControllerIO {
         // This is the whole list rather than this device's part of it, so it
         // does not matter whether scheduling or another device wrote it last.
         if matches!(write, ConditionalWrite::Applied(())) && new_controller_state.is_terminal() {
-            let machine_id = &object_id.0;
-            let report = db::attestation::health::build_health_report(txn, machine_id).await?;
-            db::machine::update_attestation_health_report(txn, machine_id, &report).await?;
+            db::attestation::health::update_and_record_job_end(txn, &object_id.0, &object_id.2)
+                .await?;
         }
 
         Ok(write)
@@ -166,6 +165,7 @@ mod tests {
         AttestationPolicyDocument, AttesterSelection, AttesterSelectionMode, ComponentIdMatch,
         UnsatisfiedRequirement,
     };
+    use model::attestation::spdm::SpdmFailure;
     use model::attestation_scheduling::{
         AttestationScheduling, SchedulingDecision, SchedulingOutcome,
     };
@@ -251,10 +251,9 @@ mod tests {
         ))
     }
 
-    /// Writes `state` for the device the way the processor does, and returns
-    /// the alert IDs and targets the machine is left carrying.
+    /// Writes the device state and reads the machine's alerts in the supplied transaction.
     async fn settle(
-        txn: &mut PgConnection,
+        txn: &mut db::Transaction<'_>,
         object_id: &SpdmObjectId,
         version: ConfigVersion,
         state: SpdmAttestationState,
@@ -312,12 +311,14 @@ mod tests {
             "2026-01-01T00:00:00Z",
         )
         .await?;
+        txn.commit().await?;
 
+        let mut txn = pool.txn_begin().await?;
         let alerts = settle(
-            txn.as_mut(),
+            &mut txn,
             &failing,
             version,
-            SpdmAttestationState::Failed("bad GPU_0".to_string()),
+            SpdmAttestationState::Failed(SpdmFailure::unknown("bad GPU_0")),
         )
         .await?;
 
@@ -339,6 +340,24 @@ mod tests {
         );
 
         txn.rollback().await?;
+
+        // The failed state and its alert were both visible above. Neither
+        // should survive if the processor discards the transition.
+        let (stored_version, no_report): (ConfigVersion, bool) = sqlx::query_as(
+            "SELECT d.state_version, (m.health_reports->'merges'->'attestation') IS NULL
+             FROM spdm_machine_devices_attestation d JOIN machines m ON m.id = d.machine_id
+             WHERE d.machine_id = $1 AND d.device_id = $2 AND d.job_id = $3",
+        )
+        .bind(machine_id)
+        .bind(&failing.1)
+        .bind(job_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(stored_version, version);
+        assert!(
+            no_report,
+            "the discarded transition must not publish an attestation report"
+        );
         Ok(())
     }
 
@@ -362,7 +381,7 @@ mod tests {
         .await?;
 
         let alerts = settle(
-            txn.as_mut(),
+            &mut txn,
             &device,
             version,
             SpdmAttestationState::NrasVerification,
@@ -407,10 +426,10 @@ mod tests {
         .await?;
 
         let alerts = settle(
-            txn.as_mut(),
+            &mut txn,
             &older,
             version,
-            SpdmAttestationState::Failed("bad GPU_0".to_string()),
+            SpdmAttestationState::Failed(SpdmFailure::unknown("bad GPU_0")),
         )
         .await?;
 
@@ -453,10 +472,10 @@ mod tests {
         )
         .await?;
         settle(
-            txn.as_mut(),
+            &mut txn,
             &failing,
             failing_version,
-            SpdmAttestationState::Failed("bad GPU_0".to_string()),
+            SpdmAttestationState::Failed(SpdmFailure::unknown("bad GPU_0")),
         )
         .await?;
 
@@ -471,7 +490,7 @@ mod tests {
         )
         .await?;
         let alerts = settle(
-            txn.as_mut(),
+            &mut txn,
             &sibling,
             sibling_version,
             SpdmAttestationState::Passed,
@@ -487,7 +506,7 @@ mod tests {
         );
 
         let alerts = settle(
-            txn.as_mut(),
+            &mut txn,
             &retry,
             retry_version,
             SpdmAttestationState::Passed,

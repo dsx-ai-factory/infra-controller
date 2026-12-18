@@ -41,15 +41,8 @@ func (v *VpcPrefixAttachment) UnmarshalJSON(src []byte) error {
 	if err != nil {
 		return err
 	}
-	enumTypeValue := VpcPrefixAttachment(value)
-	for _, existing := range AllowedVpcPrefixAttachmentEnumValues {
-		if existing == enumTypeValue {
-			*v = enumTypeValue
-			return nil
-		}
-	}
-
-	return fmt.Errorf("%+v is not a valid VpcPrefixAttachment", value)
+	*v = VpcPrefixAttachment(value)
+	return nil
 }
 
 // NewVpcPrefixAttachmentFromValue returns a pointer to a valid VpcPrefixAttachment

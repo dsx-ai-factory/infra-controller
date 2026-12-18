@@ -28,7 +28,7 @@ use std::fmt;
 
 use base64::Engine;
 pub(crate) use crypto::{
-    MachineIdentityStoredSecretDecryptionFailed, ReencryptBlobOutcome,
+    MachineIdentityStoredSecretDecryptionFailed, ReencryptBlobOutcome, ReencryptTarget,
     StoredMachineIdentitySecretKind, decrypt_machine_identity_ciphertext,
     decrypt_token_delegation_encrypted_blob, machine_identity_encryption_secret,
     reencrypt_ciphertext_if_needed, token_delegation_credentials,
@@ -194,20 +194,43 @@ mod tests {
 
     #[test]
     fn sign_returns_jwt_svid_for_valid_object_payload_and_key() {
+        let now = jsonwebtoken::get_current_timestamp();
         let payload = serde_json::json!({
             "sub": "spiffe://example.org/machine/123",
             "iss": "https://carbide/v1/org/org-id",
             "aud": ["service-a"],
-            "exp": 1678886400,
-            "iat": 1678882800,
+            "exp": now + 60,
+            "iat": now,
         });
         let key = ec_p256_private_key_pem();
         let result = sign(&payload, &key);
         assert!(result.is_ok(), "sign should succeed: {:?}", result.err());
         let token = result.unwrap();
-        // JWT has three base64url parts separated by dots
-        let parts: Vec<&str> = token.split('.').collect();
-        assert_eq!(parts.len(), 3, "JWT-SVID must have 3 segments");
+        let private_pem = std::str::from_utf8(&key).expect("test key is PEM");
+        let public_pem = SecretKey::from_pkcs8_pem(private_pem)
+            .expect("parse test key")
+            .public_key()
+            .to_public_key_pem(p256::pkcs8::LineEnding::LF)
+            .expect("encode public key");
+        let jwk = public_pem_to_jwk_value(
+            &public_pem,
+            "default",
+            TENANT_IDENTITY_SIGNING_JWT_ALG,
+            JwkPublicKeyUse::SpiffeJwtSvid,
+        )
+        .expect("publish signing key");
+        let decoding_key = jsonwebtoken::DecodingKey::from_ec_components(
+            jwk["x"].as_str().expect("JWK x coordinate"),
+            jwk["y"].as_str().expect("JWK y coordinate"),
+        )
+        .expect("decode published key");
+        let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::ES256);
+        validation.set_audience(&["service-a"]);
+        let decoded = jsonwebtoken::decode::<Value>(&token, &decoding_key, &validation)
+            .expect("verify signed token with its published key");
+        assert_eq!(decoded.header.alg, jsonwebtoken::Algorithm::ES256);
+        assert_eq!(decoded.header.kid.as_deref(), jwk["kid"].as_str());
+        assert_eq!(decoded.claims, payload);
     }
 
     #[test]

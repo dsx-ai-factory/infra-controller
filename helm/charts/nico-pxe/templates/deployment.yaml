@@ -19,6 +19,11 @@
        tolerates a null podSecurityContext. */ -}}
 {{- $artifactFsGroup := dig "fsGroup" 10001 (default (dict) .Values.podSecurityContext) -}}
 {{- if kindIs "invalid" $artifactFsGroup -}}{{- $artifactFsGroup = 10001 -}}{{- end -}}
+{{- /* Absent fixPermissions (--reuse-values upgrade) defaults to true. */ -}}
+{{- $fixPermissions := true -}}
+{{- if hasKey (default (dict) .Values.bootArtifacts) "fixPermissions" -}}
+{{- $fixPermissions = .Values.bootArtifacts.fixPermissions -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -83,7 +88,7 @@ spec:
         {{- $_ := set $container "image" (include "nico.containerImage" (dict "container" $entry "path" (printf "%s.initContainers[%d]" $.Chart.Name $index))) }}
         {{- toYaml (list $container) | nindent 8 }}
         {{- end }}
-        {{- if .Values.bootArtifactContainers }}
+        {{- if and .Values.bootArtifactContainers $fixPermissions }}
         - name: boot-artifacts-permissions
           image: "{{ include "nico-pxe.image" . }}"
           imagePullPolicy: {{ include "nico-pxe.imagePullPolicy" . }}
@@ -91,7 +96,7 @@ spec:
             - /bin/sh
             - -ec
             - |
-              chgrp -R {{ $artifactFsGroup }} /forge-boot-artifacts/blobs/internal
+              chgrp -R {{ $artifactFsGroup | int64 }} /forge-boot-artifacts/blobs/internal
               chmod -R g+rX /forge-boot-artifacts/blobs/internal
           securityContext:
             runAsUser: 0

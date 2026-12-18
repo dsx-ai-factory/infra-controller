@@ -49,15 +49,8 @@ func (v *TaskReportV1Status) UnmarshalJSON(src []byte) error {
 	if err != nil {
 		return err
 	}
-	enumTypeValue := TaskReportV1Status(value)
-	for _, existing := range AllowedTaskReportV1StatusEnumValues {
-		if existing == enumTypeValue {
-			*v = enumTypeValue
-			return nil
-		}
-	}
-
-	return fmt.Errorf("%+v is not a valid TaskReportV1Status", value)
+	*v = TaskReportV1Status(value)
+	return nil
 }
 
 // NewTaskReportV1StatusFromValue returns a pointer to a valid TaskReportV1Status

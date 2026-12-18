@@ -741,6 +741,7 @@ async fn run_provisioning_flow(
     let node_info = DpuNodeInfo {
         node_id: node_id.to_string(),
         host_bmc_ip: host_bmc_ip_addr,
+        host_machine_id: String::new(),
         device_ids: dpus.iter().map(|d| d.device_name.clone()).collect(),
         deployment_type: DpuDeploymentType::Bf3,
     };
@@ -841,7 +842,7 @@ async fn wait_for_dpu_created_after(
                     "DPU created_after check"
                 );
                 if passes {
-                    let _ = tx_for_watch.send(dpu.spec.dpu_node_name.clone());
+                    tx_for_watch.send(dpu.spec.dpu_node_name.clone()).ok();
                 }
                 std::future::ready(Ok::<(), DpfError>(()))
             })

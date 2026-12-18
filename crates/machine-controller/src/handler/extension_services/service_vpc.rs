@@ -48,6 +48,7 @@ use crate::dpf::DpfOperations;
 /// these allocations are scheduling policy, not cleanup evidence. Database commits remain subject
 /// to the enclosing controller deadline rather than local I/O cancellation.
 pub(in crate::handler) async fn reconcile(
+    instrumentation: &carbide_instrument::Instrumentation,
     host: &mut ManagedHostStateSnapshot,
     pool: &sqlx::PgPool,
     sdk: Option<&dyn DpfOperations>,
@@ -181,7 +182,14 @@ pub(in crate::handler) async fn reconcile(
         return Ok(true);
     }
 
-    reclaim_retired_attachment(&reconciliation, host, common_pools, registry).await
+    reclaim_retired_attachment(
+        instrumentation,
+        &reconciliation,
+        host,
+        common_pools,
+        registry,
+    )
+    .await
 }
 
 /// Supplies the saved Instance and DPF inputs to each phase so they reconcile the same
@@ -1080,6 +1088,7 @@ async fn publish_observations(
 /// memberships. Keeps address-first locking through commit and returns true after reclamation or a
 /// stale snapshot requires reload.
 async fn reclaim_retired_attachment(
+    instrumentation: &carbide_instrument::Instrumentation,
     reconciliation: &Reconciliation<'_>,
     host: &ManagedHostStateSnapshot,
     common_pools: Option<&CommonPools>,
@@ -1223,6 +1232,7 @@ async fn reclaim_retired_attachment(
         if let ConditionalWrite::Applied(removed) = outcome {
             if let Some(common_pools) = common_pools {
                 super::super::release_removed_vpc_dpu_loopbacks(
+                    instrumentation,
                     registry,
                     common_pools,
                     &mut txn,

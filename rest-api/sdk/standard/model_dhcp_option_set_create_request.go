@@ -22,7 +22,7 @@ import (
 // checks if the DhcpOptionSetCreateRequest type satisfies the MappedNullable interface at compile time
 var _ MappedNullable = &DhcpOptionSetCreateRequest{}
 
-// DhcpOptionSetCreateRequest Request data to create a DHCP Option Set. At least one boot URL or DNS server must be specified
+// DhcpOptionSetCreateRequest Request data to create a DHCP Option Set. An IPv4 or IPv6 boot URL must be specified
 type DhcpOptionSetCreateRequest struct {
 	// Name of the DHCP Option Set, unique for the Tenant on the Site
 	Name string `json:"name"`
@@ -34,7 +34,7 @@ type DhcpOptionSetCreateRequest struct {
 	Ipv4 *DhcpOptions `json:"ipv4,omitempty"`
 	// DHCPv6 values
 	Ipv6 *DhcpOptions `json:"ipv6,omitempty"`
-	// User-defined key-value labels for the DHCP Option Set
+	// User-defined key-value labels for the DHCP Option Set. Omitting `labels` or sending `null` or an empty object creates the resource without labels.
 	Labels map[string]string `json:"labels,omitempty"`
 }
 
@@ -214,9 +214,9 @@ func (o *DhcpOptionSetCreateRequest) SetIpv6(v DhcpOptions) {
 	o.Ipv6 = &v
 }
 
-// GetLabels returns the Labels field value if set, zero value otherwise.
+// GetLabels returns the Labels field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *DhcpOptionSetCreateRequest) GetLabels() map[string]string {
-	if o == nil || IsNil(o.Labels) {
+	if o == nil {
 		var ret map[string]string
 		return ret
 	}
@@ -267,35 +267,13 @@ func (o DhcpOptionSetCreateRequest) ToMap() (map[string]interface{}, error) {
 	if !IsNil(o.Ipv6) {
 		toSerialize["ipv6"] = o.Ipv6
 	}
-	if !IsNil(o.Labels) {
+	if o.Labels != nil {
 		toSerialize["labels"] = o.Labels
 	}
 	return toSerialize, nil
 }
 
 func (o *DhcpOptionSetCreateRequest) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"name",
-		"siteId",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varDhcpOptionSetCreateRequest := _DhcpOptionSetCreateRequest{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -308,6 +286,37 @@ func (o *DhcpOptionSetCreateRequest) UnmarshalJSON(data []byte) (err error) {
 	*o = DhcpOptionSetCreateRequest(varDhcpOptionSetCreateRequest)
 
 	return err
+}
+
+func (o *DhcpOptionSetCreateRequest) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"name",
+		"siteId",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into DhcpOptionSetCreateRequest")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varDhcpOptionSetCreateRequest := _DhcpOptionSetCreateRequest{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varDhcpOptionSetCreateRequest)
+	if err != nil {
+		return err
+	}
+
+	*o = DhcpOptionSetCreateRequest(varDhcpOptionSetCreateRequest)
+	return nil
 }
 
 type NullableDhcpOptionSetCreateRequest struct {
