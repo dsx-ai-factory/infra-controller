@@ -45,7 +45,7 @@ func testOpenAPIPointer(t *testing.T, pointer string) *jsonschema.Schema {
 }
 
 func TestAttestationMachineIDParameterPattern(t *testing.T) {
-	schema := testOpenAPIPointer(t, "#/paths/~1v2~1org~1{org}~1nico~1machine~1{machineId}~1attestation/parameters/1/schema")
+	schema := testOpenAPIPointer(t, "#/paths/~1v2~1org~1{org}~1nico~1machine~1{machineId}~1attestation~1job/parameters/1/schema")
 	assert.NoError(t, schema.Validate("a b%~"))
 	assert.Error(t, schema.Validate("é"))
 	assert.Error(t, schema.Validate("a\tb"))
