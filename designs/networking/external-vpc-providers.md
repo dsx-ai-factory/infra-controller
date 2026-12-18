@@ -2,7 +2,7 @@
 
 ## Software Design Document
 
-Revision history: 0.1 (2026-11-30) and 0.2 (2026-12-01), delegated network provider with switch-port membership. 0.3 (2026-12-02), rewritten against [#9843](https://github.com/dsx-ai-factory/infra-controller/issues/9843): External VPCs, named providers, endpoints and provider-owned IPAM. 0.4 (2026-12-11), figures, a generation on every provider call, and fixes to release and garbage collection after another pass through `main`. 0.5 (2026-12-11), External VPCs refuse the FNN edge services, and a section reference fixed. 0.6 (2026-12-11), routed segments give each attachment its own /31 or /127 link, as FNN does behind a DPU. 0.7 (2026-12-14), an interface's endpoint moves between providers through a delete at the old one.
+Revision history: 0.1 (2026-11-30) and 0.2 (2026-12-01), delegated network provider with switch-port membership. 0.3 (2026-12-02), rewritten against [#9843](https://github.com/dsx-ai-factory/infra-controller/issues/9843): External VPCs, named providers, endpoints and provider-owned IPAM. 0.4 (2026-12-11), figures, a generation on every provider call, and fixes to release and garbage collection after another pass through `main`. 0.5 (2026-12-11), External VPCs refuse the FNN edge services, and a section reference fixed. 0.6 (2026-12-11), routed segments give each attachment its own /31 or /127 link, as FNN does behind a DPU. 0.7 (2026-12-14), an interface's endpoint moves between providers through a delete at the old one. 0.8 (2026-12-18), after review: a rule for what NICo does with provider data, a provider declared per interface, endpoints from ingestion with the provisioning network confirmed by the provider, generations that never restart, queued changes with a slower sweep, and the delete paths spelled out.
 
 Statements about current behavior describe `main` at commit `aafad9407ad230281441dbae6ccc7cea4067ecb6`.
 
@@ -27,12 +27,13 @@ Everything is additive. With no providers configured, External VPCs are refused 
 
 ### 1.2 Definitions
 
+- **External VPC.** A VPC of the `External` virtualization type. NICo's configuration also calls FNN routing profiles with `internal = false` external. That is a different thing (section 3.2).
 - **Provider.** An external system that realizes External VPCs on a fabric: a vendor fabric manager, an SDN controller, or an in-house tool.
 - **Provider agent.** The service that implements the contract for one provider. It is run by the network operator, next to the fabric, and holds all fabric credentials.
-- **Endpoint.** One network interface of one host, identified by a host reference and the interface's logical name. It exists from the first time the host is placed on an External VPC until the host leaves the site, and is attached to zero or more segments.
+- **Endpoint.** One network interface of one host, identified by a host reference and the interface's logical name. It exists from the time the host is ingested with a provider declared for that interface until the host leaves the site, and is attached to zero or more segments.
 - **Attachment.** One segment an endpoint is on. Each attachment carries the addresses the provider allocated for it, and optionally an 802.1q tag.
 - **Handle.** The provider's opaque identifier for an object or an allocation. NICo stores it and sends it back, and never parses it.
-- **Generation.** A number NICo raises each time it changes an object's desired spec. Every `Ensure` and `Delete` carries it, and the provider refuses a call older than one it already accepted.
+- **Generation.** A number NICo raises each time it changes an object's desired spec. Every `Ensure` and `Delete` carries it, and the provider refuses a call older than one it already accepted. It never goes back for an object id, even when NICo loses the object's row (section 3.9).
 - **Capability.** A feature the provider declares through `GetCapabilities`. NICo relies only on declared capabilities and refuses tenant requests that need anything else.
 
 ### 1.3 Scope
@@ -51,7 +52,9 @@ Two parts of [#9843](https://github.com/dsx-ai-factory/infra-controller/issues/9
 
 - NICo and the provider agree on how to name a host and its interfaces. NICo sends the machine id, the serial number, the interface's logical name and physical identifier from the expected machine, and its MAC. The provider maps those to its own ports.
 - The expected machine declares a logical name for every interface used on an External VPC. The field exists but is optional today, so NICo checks it when an instance is placed.
-- A port whose endpoint has no attachments is on the site's provisioning network, as the operator configured it. That's how a new host gets discovered, and how a released host gets back to NICo to be cleaned.
+- The expected machine also declares, for each of those interfaces, the provider whose fabric it is cabled to (section 3.4).
+- The operator configures the site's provisioning network at the provider. The provider puts a port whose endpoint has no attachments on it, and reports the endpoint `READY` only once the port is there. That's how a released host gets back to NICo to be cleaned. A port the provider has no endpoint for yet has to default to the provisioning network, or a new host is never discovered.
+- Where a provider's fabric shares an EVPN control plane with NICo's FNN overlay, the provider's VNIs and route targets stay outside NICo's VNI pools: `vpc-vni`, `external-vpc-vni`, and `interconnect-vni` if [#10320](https://github.com/dsx-ai-factory/infra-controller/pull/10320) adds it. The DPU agent renders an FNN VPC's route target as the site ASN and the VPC's VNI, so a provider VRF that reused such a VNI under the same ASN would exchange routes with that FNN VPC. External VPCs hold no VNI in NICo, so NICo can't check this and the operator has to.
 - NICo and the agent authenticate each other with mTLS. NICo uses its existing workload identity, and the agent accepts only listed client identities.
 - Hosts on External VPCs still install through NICo (DHCP, iPXE, Scout), so the provider must be able to relay DHCP to NICo and let hosts reach NICo's boot and metadata services. Section 3.7 covers what that implies for addressing.
 
@@ -114,7 +117,7 @@ The agent scopes what it holds to the client identity that created it, so two NI
 
 ### 3.2 External VPCs
 
-`VpcVirtualizationType` gains `External` (`external`, `EXTERNAL = 7` in `forge.proto`, after `FLAT = 6`). It comes with a new data plane kind, `ProviderManaged`, which maps to the `Nic` fabric interface type the way `OperatorManaged` does for `Flat`. Creating an External VPC requires a `network_provider` naming a configured provider. Other types refuse the field. The name comes from [#9843](https://github.com/dsx-ai-factory/infra-controller/issues/9843) and has nothing to do with the `external-vpc-vni` pool, which FNN VPCs on profiles with `internal = false` draw from today.
+`VpcVirtualizationType` gains `External` (`external`, `EXTERNAL = 7` in `forge.proto`, after `FLAT = 6`). It comes with a new data plane kind, `ProviderManaged`, which maps to the `Nic` fabric interface type the way `OperatorManaged` does for `Flat`. Creating an External VPC requires a `network_provider` naming a configured provider. Other types refuse the field. The name comes from [#9843](https://github.com/dsx-ai-factory/infra-controller/issues/9843). NICo already uses the word for other things. An FNN VPC on a routing profile with `internal = false` is on an external profile and takes its VNI from `external-vpc-vni`, and `default_tenant_routing_profile_type` defaults to `EXTERNAL`, so most tenant FNN VPCs are on one. `external_api_url` and `external_pxe_url` are the addresses NICo gives hosts that can't resolve its internal names. None of these makes a VPC an External VPC. Here and in the API docs, an External VPC is a VPC of this virtualization type and nothing else. Open question 9 asks whether the type should take a name of its own.
 
 - The provider is fixed for the VPC's life. Changing a VPC's type into or out of `External` is refused.
 - Every VPC takes a VNI from a pool today. External VPCs skip that, and the provider decides how the VPC is realized.
@@ -136,6 +139,8 @@ flowchart LR
 
 NICo's peering object is a symmetric pair today, so v1 sends each peering as imports in both directions, like `shared` and `prod` above. A one-way peering, like `dev` to `shared`, needs a direction on NICo's peering API. That's open question 5.
 
+Deleting a peering waits on the provider. For FNN, the peering controller holds a deleted peering in `WaitingForDpus` until the DPUs of every host that received routes through it acknowledge a config without it. Hosts on External VPCs have no DPU in DPU mode, so nothing would acknowledge. An External peering is gone once both VPCs are observed `READY` at a generation whose `import_from` no longer lists the other. Until then NICo shows it as deleting, and because VPC deletion is refused while peerings exist, neither VPC can be deleted first.
+
 ### 3.3 Segments
 
 The new segment type `External` is allowed only in External VPCs, and External VPCs allow only it. A tenant does not give prefixes at creation. The request says what to ask the provider for: bridged or routed, which address families, and an optional prefix length per family. NICo refuses families, modes or lengths the provider does not declare.
@@ -150,9 +155,11 @@ After creation, only the DHCP relay targets and service prefixes may change. Pre
 
 An endpoint is one host interface. It is identified by a host reference, the machine id and serial number, and an interface reference: the logical name the expected machine declares, the physical interface identifier when one is declared, and the MAC. The logical name is stable across reboots, reinstalls and NIC renumbering, and it is the name [#9843](https://github.com/dsx-ai-factory/infra-controller/issues/9843) asks NICo and the provider to agree on. The physical identifier is what cabling records use, so a provider can map from either.
 
+The expected machine also declares which provider's fabric each of these interfaces is cabled to: a provider name on `ExpectedInterface`, next to `physical_ifname` and `logical_ifname`. It's declared inventory like the cabling identifier, and NICo doesn't discover it. Allocation refuses an External segment of any other provider, with an error that names the interface and both providers, before anything is sent to a provider. The machine API shows the mapping, so a caller that picks machines can filter on it.
+
 Zero-DPU hosts accept only `auto` network configs today, attached to the host's own HostInband segments, and the instance address is the host's own. External adds a branch to both. An instance on an External VPC lists its interfaces explicitly, each naming an External segment and a logical interface of the expected machine, and its addresses come from the provider. NICo records each interface as pending, with no NICo-allocated addresses. In v1, an instance's interfaces are either all on External segments or none are, and the host must have no DPU in DPU mode.
 
-An endpoint can carry several attachments, one per segment, which is how one port carries several networks. At most one attachment is untagged. The others carry an 802.1q tag the provider returns, when the provider declares `tagged_attachments`. An example, one endpoint on two segments of the same VPC, with what the provider returned:
+An endpoint can carry several attachments, one per segment, which is how one port carries several networks. An instance interface binds to one segment in NICo's model, so one port on several segments is several instance interfaces with the same logical name, and the manager groups them into one endpoint. Whether an attachment is tagged is tenant intent, stored on each interface's config. Allocation refuses more than one untagged interface per logical name, and refuses a tagged one when the provider doesn't declare `tagged_attachments`. A tagged attachment carries an 802.1q tag the provider chooses and returns. An example, one endpoint on two segments of the same VPC, with what the provider returned:
 
 ```mermaid
 %%{init: {"flowchart": {"wrappingWidth": 300}}}%%
@@ -171,15 +178,17 @@ flowchart TB
     segb -->|"in"| vpc
 ```
 
-The endpoint id is stable per host interface, and the endpoint stays when the host moves to another tenant. Between tenants it has no attachments. An endpoint with no attachments reaches no tenant segment and leaves the port on the provisioning network, so isolating a host is an `EnsureEndpoint` with an empty list.
+The endpoint id is stable per host interface. The manager ensures the endpoint, with no attachments, when the host is ingested, and it stays when the host moves between tenants. An endpoint with no attachments is a request for the provisioning network: the provider maps it to the network the operator configured, relays DHCP to NICo there, and reports `READY` once the port is on it and on no tenant segment. So isolating a host is an `EnsureEndpoint` with an empty list, and NICo observes the result as it observes any attachment. NICo keeps serving DHCP, PXE and metadata on the provisioning network as it does today.
 
-An interface has an endpoint at one provider at a time. When a host is placed on an External VPC of a different provider, the manager of the provider holding the endpoint sends `DeleteEndpoint` at a new generation, above the one that isolated the host, and retries at that same generation. The new provider's manager doesn't ensure the endpoint until that delete is observed. Release already isolated the host, so the delete only removes an empty endpoint. Generations order calls within one provider, and the handoff orders the two: the new provider gets no call before the old one confirms the delete, and the old one keeps the deleted generation (invariant 3), so a late `EnsureEndpoint` from a stalled pass, which can only carry the isolation generation or an older one, is refused there. The generation belongs to the endpoint and keeps growing across providers. The new provider's first call is above the delete, so an endpoint that later returns to a provider is above anything that provider kept. Apart from this handoff, `DeleteEndpoint` is only for a host that leaves the site.
+An interface has an endpoint at one provider at a time, the one its expected machine declares. A switch port is cabled to one fabric, so an endpoint changes provider only when the interface is recabled, or when two providers manage the same ports and the operator moves it between them. Either way the operator changes the interface's provider in the expected machine, and NICo accepts that only while the endpoint has no attachments. The manager of the old provider then sends `DeleteEndpoint` at a new generation, above the one that isolated the host, and retries at that same generation. The new provider's manager doesn't ensure the endpoint until that delete is observed. Release already isolated the host, so the delete only removes an empty endpoint. Generations order calls within one provider, and the handoff orders the two: the new provider gets no call before the old one confirms the delete, and the old one keeps the deleted generation (invariant 3), so a late `EnsureEndpoint` from a stalled pass, which can only carry the isolation generation or an older one, is refused there. The generation belongs to the endpoint and keeps growing across providers. The new provider's first call is above the delete, so an endpoint that later returns to a provider is above anything that provider kept.
+
+Apart from this, `DeleteEndpoint` is for a host that leaves the site, which NICo has three ways to do. `DecommissionManagedHost` and `AdminForceDeleteMachine` make the host's endpoints unwanted when the host enters `Decommissioning` or `ForceDeletion`, and section 3.10 covers what force deletion waits for. `DeleteExpectedMachine` removes the declaration the endpoint rests on. It is refused while an endpoint of that machine has attachments, and otherwise the endpoints are deleted.
 
 ### 3.5 Provider Contract
 
 The contract is a gRPC service with an equivalent Rust trait. NICo calls the trait, and the gRPC client implements it, so the in-memory provider and a remote agent are interchangeable in tests.
 
-The calls are declarative. `Ensure` converges an object to the full spec NICo sends, `Delete` removes it, and `Get` and `List` report what is realized. Every `Ensure` and `Delete` carries the object's generation and a NICo request id. `List` calls are paged. The loop works from `List`. `Get` is for reading one object, for status and debugging. The manager calls `GetCapabilities` at startup and at the start of each pass, and won't talk to a provider on a different major contract version. The calls, and the capabilities a provider can declare:
+The calls are declarative. `Ensure` converges an object to the full spec NICo sends, `Delete` removes it, and `Get` and `List` report what is realized. Every `Ensure` and `Delete` carries the object's generation and a NICo request id. `List` calls are paged. The sweep works from `List`, and queued changes read single objects with `Get` (section 3.9). The manager calls `GetCapabilities` at startup and at the start of each sweep, and won't talk to a provider on a different major contract version. The calls, and the capabilities a provider can declare:
 
 ```mermaid
 classDiagram
@@ -266,7 +275,7 @@ classDiagram
     Segment *-- ObjectStatus
 ```
 
-`import_from` must be empty unless the provider declares `peering`, and `dhcp_relay` must be empty unless it declares `dhcp_relay`. A segment returns one prefix per allocated family once it is ready. On a bridged segment the prefix carries the segment's gateway. On a routed segment it is the pool the links come from and carries none. The endpoint NICo sends:
+`tenant` and `name` are for the provider's own naming and logs. They aren't a key: a deleted VPC can still be on its way out at the provider when the tenant creates another with the same name (section 3.10), so a provider keys its objects by `nico_vpc_id`. `import_from` must be empty unless the provider declares `peering`, and `dhcp_relay` must be empty unless it declares `dhcp_relay`. A segment returns one prefix per allocated family once it is ready. On a bridged segment the prefix carries the segment's gateway. On a routed segment it is the pool the links come from and carries none. The endpoint NICo sends:
 
 ```mermaid
 classDiagram
@@ -361,7 +370,7 @@ Push events are not part of v1. A provider that takes minutes to deploy reports 
 
 1. **Idempotent.** Every mutating call can be repeated with the same generation and gets the same result, and a call that finds the object converged makes no downstream writes.
 2. **Ownership.** The provider owns the objects it creates for one NICo client identity and nothing else, so listing and garbage collection never touch objects that other tools or other NICo sites created.
-3. **Ordered by generation.** Calls for one object take effect in generation order. A call older than one already accepted is refused with `ABORTED` and never takes effect, and a newer call supersedes an older one that has not finished. The provider keeps the last accepted generation of a deleted object, so a late, older `Ensure` can't bring it back. NICo never reuses ids, so remembering an id and a number is enough.
+3. **Ordered by generation.** Calls for one object take effect in generation order. A call older than one already accepted is refused with `ABORTED` and never takes effect, and a newer call supersedes an older one that has not finished. The provider keeps the last accepted generation of a deleted object, so a late, older `Ensure` can't bring it back. NICo never sends an id a lower generation than it sent before (section 3.9), so remembering an id and a number is enough.
 4. **Honest reporting.** `Get` and `List` report what is realized on the fabric. An object that was recorded but failed to deploy is reported as not ready. `READY` with `observed_generation` N means every field of spec N is realized, including route imports, relay targets and service prefixes. Many controllers write their own database first and deploy afterwards, and if the listing reported the database, NICo would never retry the failed deploy.
 5. **Stable allocations.** An attachment keeps its addresses and allocation handle from creation until it is removed. Repeating `EnsureEndpoint` never allocates again, and removing an attachment releases its allocations.
 6. **Removals first.** When one `EnsureEndpoint` removes some attachments and adds others, the removals take effect first, and removing attachments is never refused.
@@ -386,7 +395,7 @@ sequenceDiagram
     A-->>M1: ABORTED
 ```
 
-The conformance suite checks invariants 3 to 6 through the contract. Invariants 1, 2 and 7 are about downstream writes, which the contract can't see, so each provider has to test them itself.
+The conformance suite checks invariants 3 to 6 through the contract, and the part of invariant 2 the contract can see: with two client identities, `List`, `Get` and `Delete` called as the second never show or touch the first's objects. Invariants 1 and 7, and the rest of 2, are about downstream writes, which the contract can't see, so each provider has to test them itself.
 
 ### 3.7 Delegated IPAM
 
@@ -394,12 +403,28 @@ For External VPCs, the provider's allocations are authoritative. A segment's pre
 
 NICo records the allocations on the instance interface and serves them to the host. It never allocates from an External segment itself. Allocations are released through the provider when the attachment is removed, which is the only way they are released.
 
+NICo checks an allocation before recording it. On a bridged segment the address has to lie inside one of the segment's recorded prefixes. On a routed segment it has to be the upper address of a /31 or /127 inside the pool, with the gateway on the lower one. An instance interface stores each address against the `network_prefixes` row it belongs to, so an address outside every recorded prefix has nowhere to go. An allocation that fails the check is not recorded. The endpoint shows an error with the provider's values in the message, and the instance stays in `WaitingForNetworkConfig`.
+
 One constraint comes from installation. Hosts on External VPCs still boot from NICo, and NICo's boot and metadata services identify a host by its source address. Provider addresses must therefore be unique across the site. In v1, NICo refuses `overlapping_addresses` for External segments and records an error on a segment whose provider prefix overlaps an existing NICo prefix. [#9843](https://github.com/dsx-ai-factory/infra-controller/issues/9843) asks for overlap where the provider declares it, and v1 doesn't get there. Lifting this needs boot and metadata lookups keyed by more than the source address (open question 5).
+
+#### 3.7.1 What NICo Does With Provider Data
+
+The provider returns more than addresses. v1 keeps NICo in the install path of a host on a tenant segment: NICo answers its DHCP and its boot and metadata requests. That decides which provider values NICo has to hold itself. The rule goes by who reads a value:
+
+1. **Read by NICo's own subsystems.** Copied into NICo's tables, with the provider authoritative and the manager the only writer. Segment prefixes and gateways go to `network_prefixes`, where DHCP, DNS and the segment drain read them. An attachment's addresses go to the instance interface's `ip_addrs`. A routed attachment's link goes to `interface_prefixes`, which already records the slice of a segment prefix an interface uses, with FNN's /31 as its example. Object state and the observed generation feed readiness and release.
+2. **Needed by the tenant or the host's OS, and by nothing in NICo.** Passed through as the provider returned it, without a model. The provider-chosen tag of a tagged attachment and its delegated prefixes go on `InstanceInterfaceStatus`, next to the addresses, prefixes and gateways tenants already see there. For the OS, NICo serves the tenant's own cloud-init `network:` block and a `meta-data` with the instance id, cloud name, platform and hostname today, and neither carries an interface setting. v1 adds each interface's tag and delegated prefixes to the tenant `meta-data`, and a tenant can read them from the API before boot. NICo generates no `network-config`.
+3. **Internal to the provider.** Opaque or never returned. Handles stay in the provider object table. VNIs, the VLAN behind an untagged attachment and switch ports aren't in the contract.
+
+Tenant intent the provider needs is on `InstanceInterfaceConfig`: whether the attachment is tagged, and the delegated prefix length per family.
+
+A later feature lands in one of the three the same way. Security-group results would be class 2, and anything a provider adds for its own bookkeeping is class 3.
+
+The other consistent position is a fully external one: the provider also serves tenant DHCP, NICo installs over the provisioning network and then attaches tenant segments, and a host on a tenant network is identified by MAC and relay or by a token. NICo could then keep the provider's state as one document per object, and overlap would be possible. That changes boot and metadata for every External host, so v1 doesn't take it. Open question 5 asks whether a later version should.
 
 ### 3.8 Existing Networking Integration
 
 - **Overlay suppression.** External interfaces get no NICo tenant overlay programming, the same way `Flat` interfaces get none today. The data plane kind drives this. The instance code does gain the zero-DPU branch from section 3.4.
-- **Provisioning and administrative networking.** Hosts keep NICo's existing provisioning path. A port with no attachments is on the provisioning network. While a host is on tenant segments, each External segment carries the DHCP relay targets for NICo's DHCP servers, and service prefixes for NICo's boot and metadata services, so hosts on tenant segments still reach them.
+- **Provisioning and administrative networking.** Hosts keep NICo's existing provisioning path. A port whose endpoint has no attachments is on the provisioning network, and the provider confirms it (section 3.4). While a host is on tenant segments, each External segment carries the DHCP relay targets for NICo's DHCP servers, and service prefixes for NICo's boot and metadata services, so hosts on tenant segments still reach them.
 - **DHCP.** NICo's DHCP handling already identifies an interface by MAC and relay address. It gains one branch for External segments: it answers with the provider's allocation for that interface, and sends no offer while none is recorded. It never falls through to allocating from an External segment's prefix.
 - **ETV, FNN and Flat.** Unchanged. Each change in this design is gated on the External type.
 
@@ -425,18 +450,24 @@ flowchart TB
 
 ### 3.9 Reconcile Loop
 
-One loop per provider makes every provider call. Each pass:
+One loop per provider makes every provider call. It does two kinds of work: changes that are queued, and a sweep.
 
-1. In one transaction, reads desired state from the database: the provider's live External VPCs with their peer sets, their External segments, and the endpoints of hosts placed on them, each with the attachments of its current instance, or none. For every object whose desired spec changed since the last pass, it raises the generation and records the new spec hash in the same transaction. An object that is gone counts as changed once, so its `Delete` carries a generation above its last `Ensure` and keeps it across retries. So a higher generation always means newer intent.
+**Generations.** The transaction that changes an object's desired state also raises its generation: creating, changing or deleting a VPC, a segment or a peering, allocating, updating or releasing an instance, ingesting or removing a host, and changing an interface's provider. A deleted object is raised once, so its `Delete` carries a generation above its last `Ensure` and keeps it across retries. The new value is the larger of the previous value plus one and the current time in microseconds. Within a row that is a counter. It also holds in the two cases where NICo loses the row. A host that is force-deleted and ingested again gets a new row under the same endpoint id, and a database restore rolls rows back. In both, the provider still holds the old value, and the next one NICo sends is above it because it is taken from the clock. This relies on the clock not being set back past the object's last change. So a higher generation always means newer intent.
+
+**Queue.** Every `queue_interval` (default 5 s) the manager picks up the objects whose generation is ahead of the one observed `READY`, and the ones still `PENDING`. It sends the `Ensure` or `Delete`, or reads the object with `Get` when the call was already accepted. A child waits until its parent is observed `READY`, and after a provider change the new endpoint waits until the old provider's delete is observed.
+
+**Sweep.** Every `sweep_interval` (default 5 min) the manager runs a full pass for drift, leftovers and anything the queue missed:
+
+1. In one transaction, reads desired state from the database: the provider's live External VPCs with their peer sets, their External segments, and the endpoints of every ingested host interface that declares this provider, each with the attachments of its current instance, or none. An object whose spec hash differs from the recorded one without a raised generation is raised here, so a write path that forgot the bump is still caught.
 2. Reads observed state with `ListVpcs`, `ListSegments` and `ListEndpoints`.
-3. Converges in order: VPCs, then segments, then endpoints for `Ensure`, and the reverse for `Delete`. It deletes only objects that have a row in the provider object table and whose NICo object is gone: a deleted VPC or segment, a host that left the site, or an endpoint whose host is now placed on another provider's VPC (section 3.4). An object the provider lists with no row is reported and never deleted.
+3. Converges in order: VPCs, then segments, then endpoints for `Ensure`, and the reverse for `Delete`. It deletes only objects that have a row in the provider object table and whose NICo object is gone: a deleted VPC or segment, a host that left the site, or an endpoint whose interface now declares another provider (section 3.4). An object the provider lists with no row is reported and never deleted.
 4. Writes what the provider reported into the provider object table, keyed by provider, kind and NICo id: handle, state, message, generation, spec hash, the generation last observed `READY`, and the observed result. Segment prefixes and endpoint allocations are also written where the rest of NICo reads them.
 
 ```mermaid
 %%{init: {"flowchart": {"wrappingWidth": 360}}}%%
 flowchart TB
     lock["Take the work lock for provider fabric-a"]
-    desired["One transaction: read desired state<br/>live External VPCs and their peer sets, their segments,<br/>endpoints of hosts placed on them<br/>raise the generation of every changed spec"]
+    desired["One transaction: read desired state<br/>live External VPCs and their peer sets, their segments,<br/>endpoints of host interfaces that declare this provider<br/>raise the generation of a changed spec the queue missed"]
     observed["ListVpcs, ListSegments, ListEndpoints"]
     ensure["Ensure VPCs, then segments, then endpoints<br/>only those missing, behind their generation,<br/>failed last time, still PENDING or drifted"]
     delete["Delete endpoints, then segments, then VPCs<br/>only rows whose NICo object is gone<br/>unknown objects are reported, never deleted"]
@@ -446,13 +477,14 @@ flowchart TB
 
 Some properties of the loop:
 
-- **Generations and request ids.** An object's generation only grows. It survives tenancies, because the endpoint's row stays when the host moves to another tenant, and provider handoffs, because NICo keeps an endpoint's generation with the endpoint (section 3.4). Request ids are `<nico id>:<generation>`. A retry after a crash or a lost response sends the same id, and an id never repeats one from earlier intent. Two calls at the same generation are one request with one spec, so their order doesn't matter. The provider orders calls by generation and converges on the spec. Request ids are for audit.
+- **Latency.** Readiness, release and a provider change each take up to one `queue_interval` to send the call. A provider that answers `READY` in the response is done there. One that answers `PENDING` is read again every `queue_interval` until it finishes, so its own deploy time is the rest. Drift and leftovers are found within one `sweep_interval`.
+- **Generations and request ids.** An object's generation only grows. It survives tenancies, because the endpoint's row stays when the host moves to another tenant, provider changes, because NICo keeps an endpoint's generation with the endpoint (section 3.4), and a lost row, because the next value comes from the clock. Request ids are `<nico id>:<generation>`. A retry after a crash or a lost response sends the same id, and an id never repeats one from earlier intent. Two calls at the same generation are one request with one spec, so their order doesn't matter. The provider orders calls by generation and converges on the spec. Request ids are for audit.
 - **Ensure only when needed.** An object is ensured when it is missing from the listing, its generation is newer than the one observed `READY`, the last attempt failed, it is still `PENDING`, or the listing differs from the spec, such as an endpoint missing an attachment. A converged pass makes no writes.
 - **Failures stay local.** An error on one object is recorded on that object and the pass continues. Children of a VPC whose `Ensure` failed in this pass are skipped, except endpoint changes that only remove attachments, so one broken VPC never holds up a release. `UNAVAILABLE` and `RESOURCE_EXHAUSTED` keep the previous state and update the message.
-- **One pass at a time per provider.** The loop takes a work lock keyed by the provider's name, using the work lock manager the InfiniBand monitor uses with its single key. The lock is a lease, which is why calls also carry generations.
+- **One worker at a time per provider.** The loop takes a work lock keyed by the provider's name, using the work lock manager the InfiniBand monitor uses with its single key. The lock is a lease, which is why calls also carry generations.
 - **No transaction across a provider call.** Each step reads, calls, then writes, which the existing transaction lints enforce.
 
-Because desired state is recomputed from the database on every pass, creation, attachment, release, drift repair and garbage collection all go through one path, and an outage on either side delays convergence without losing intent. Creating a VPC and a segment looks like this:
+Because the queue reads generations from the database and the sweep recomputes desired state from it, creation, attachment, release, drift repair and garbage collection all go through one path, and an outage on either side delays convergence without losing intent. Creating a VPC and a segment looks like this:
 
 ```mermaid
 %%{init: {"sequence": {"actorMargin": 24, "width": 120}}}%%
@@ -468,7 +500,7 @@ sequenceDiagram
     A-->>M: handle, PENDING
     M->>A: EnsureSegment(spec,<br/>generation 1)
     A-->>M: handle, PENDING
-    Note over M,A: a later pass
+    Note over M,A: a later poll
     M->>A: ListVpcs, ListSegments
     A-->>M: READY at 1,<br/>prefix
     M->>C: handles, state,<br/>network_prefixes
@@ -491,7 +523,7 @@ sequenceDiagram
     Note over C: data0 checked against<br/>the expected machine,<br/>interface pending
     M->>A: EnsureEndpoint(data0,<br/>[app], generation 4)
     A-->>M: PENDING
-    Note over M,A: a later pass
+    Note over M,A: a later poll
     M->>A: ListEndpoints
     A-->>M: READY at 4: address,<br/>prefix length,<br/>gateway, handle
     M->>C: allocation recorded<br/>on the interface
@@ -505,7 +537,7 @@ A network update on a running instance goes through `NetworkConfigUpdate` the sa
 
 Release is where [#9843](https://github.com/dsx-ai-factory/infra-controller/issues/9843)'s requirement that the previous tenant's access is removed before reuse is enforced. It uses the existing release states:
 
-1. When the instance is marked deleted, its endpoints are wanted with no attachments. The next pass sends `EnsureEndpoint` with an empty list at a new generation, even if a listing already shows them isolated.
+1. When the instance is marked deleted, its endpoints are wanted with no attachments. The manager sends `EnsureEndpoint` with an empty list at the new generation, even if a listing already shows them isolated.
 2. `WaitingForNetworkReconfig` already waits for service VPC endpoints, extension services and InfiniBand cleanup before its reboot. It also waits until each External endpoint is `READY` at that generation with no attachments, so the host restarts on the provisioning network.
 3. The instance is then deleted as it is today, and its allocations go with it.
 
@@ -527,11 +559,13 @@ sequenceDiagram
     Note over H,A: the next tenant gets new attachments and allocations at generation 6
 ```
 
-Force-delete follows the rule it already applies to service VPC endpoints: it is refused while an External endpoint of the instance has not been observed isolated. With the operator's orphan consent it goes ahead, and the host gets a health alert that prevents allocation, as `IbCleanupPending` does for InfiniBand. The manager clears the alert once it observes the endpoint isolated.
+Instance termination has no bypass: `WaitingForNetworkReconfig` waits for isolation. Machine force deletion is different. `AdminForceDeleteMachine` removes the instance and the machine records, and today it is refused while Service VPC cleanup or DPF removal is unconfirmed unless the request sets `allow_delete_with_orphaned_dpf_crds`. That option's name and help text describe a DPF and Service VPC risk, and hosts on External VPCs have no DPU in DPU mode, so External endpoints get an option of their own: `allow_delete_with_attached_external_endpoints`, `--allow-delete-with-attached-external-endpoints` on `nico-admin-cli machine force-delete`. Like the existing option it applies to one request and has to be repeated on every poll until the deletion completes. Without it, force deletion is refused while an External endpoint of the host has not been observed `READY` with no attachments at its isolating generation. With it, the operator accepts that the host's switch port may still be on the previous tenant's segments, and the request is logged with the endpoints concerned.
+
+The obligation outlives the machine record. The endpoint's row in the provider object table is keyed by provider and endpoint id and doesn't reference the machine row, so it stays, still wanting no attachments, and the manager keeps sending the isolating call. If the host is ingested again while that row shows the endpoint not isolated, NICo puts the health alert `ExternalEndpointCleanupPending` on it, classified `prevent_allocations`, so it can't go to a tenant. The manager clears the alert when it observes the endpoint `READY` with no attachments at that generation. `IbCleanupPending` does the same for InfiniBand at instance termination, where the machine record stays and the alert can live on it throughout.
 
 A host given to the next tenant gets new attachments and new allocations at a higher generation. Nothing from the previous tenant is reused.
 
-A segment marked deleted waits in `Deleting` until the provider no longer lists it, after the existing `DrainAllocatedIps` step. A segment the provider never listed still gets a `DeleteSegment`, so an older `Ensure` still in flight can't create it afterwards. A VPC goes the same way once its segments are gone:
+A segment marked deleted waits in `Deleting` until the provider no longer lists it, after the existing `DrainAllocatedIps` step. A segment the provider never listed still gets a `DeleteSegment`, so an older `Ensure` still in flight can't create it afterwards. A VPC's provider object goes the same way once its segments are gone:
 
 ```mermaid
 %%{init: {"sequence": {"actorMargin": 24, "width": 120}}}%%
@@ -556,7 +590,13 @@ sequenceDiagram
     M->>C: row removed
 ```
 
-`DeleteVpc` is refused with `FAILED_PRECONDITION` while the VPC still has segments, and `DeleteSegment` while an endpoint is attached. The segment controller already waits in `DrainAllocatedIps` while addresses are allocated from a segment, and provider allocations recorded on instance interfaces count there too. So in practice these refusals only come from a race, and the next pass retries.
+The provider refuses its `DeleteVpc` with `FAILED_PRECONDITION` while the VPC still has segments, and `DeleteSegment` while an endpoint is attached. The segment controller already waits in `DrainAllocatedIps` while addresses are allocated from a segment, and provider allocations recorded on instance interfaces count there too. So in practice these refusals only come from a race, and the manager retries.
+
+NICo VPCs have no lifecycle state. Core's `DeleteVpc` sets the `deleted` timestamp in the request, and that stays so for External VPCs. To the tenant and the REST API the VPC is gone at once and its name can be used again. What remains is the provider object row, which the manager deletes at the provider and removes once the provider stops listing it. A provider that is slow to delete can therefore hold the old VPC when a new one with the same tenant and name arrives, which is why the name is not a key in the contract (section 3.5).
+
+Core's `DeleteVpc` doesn't check for segments today. Its database check refuses only while VPC prefixes, instance addresses or instance network configs reference the VPC, so a VPC whose segments have no instances can be deleted. For an External VPC that would strand the segments: they're no longer desired because their VPC isn't live, they can't be deleted because their NICo objects still exist, and the provider refuses `DeleteVpc` every time. So Core refuses to delete an External VPC that still has segments, which is the contract's precondition applied one step earlier.
+
+Three deletes can wait forever on a provider that never confirms: a segment in `Deleting`, a VPC's provider object behind it, and an endpoint at the old provider after an interface changed provider. For these an operator can abandon the provider object with `nico-admin-cli external-vpc object abandon`, which takes a reason and is audit logged. NICo then treats the object as gone for its own purposes: the segment finishes deleting, or the new provider's endpoint is ensured. The row stays, marked abandoned. The manager keeps retrying the delete at the same generation, and the object counts as left over (section 4.2) until the provider stops listing it. An endpoint that still owes isolation at its current provider can't be abandoned. That case is the force deletion option above.
 
 ### 3.11 Security Groups
 
@@ -564,11 +604,11 @@ v1 carries no security groups in the contract, matching [#9843](https://github.c
 
 ### 3.12 Conformance Suite and Reference Provider
 
-The `network-provider` crate ships an in-memory provider that models VPCs, segments, endpoints and allocations, and can delay realization, which is how the suite checks ordering and superseding. The conformance suite runs the same checks against the in-memory provider, against the gRPC client talking to the reference agent, and against any provider an adapter author points it at. It covers invariants 3 to 6, generation fencing, the status codes in section 3.5, the fixed-field rule for segments, and the addresses of each segment mode from section 3.3, including that no two attachments on a routed segment share a link. Lost responses, restarts and agent outages are covered by the manager's tests in milestones 7 and 8, which fail calls at the client and repeat them with the same generation.
+The `network-provider` crate ships an in-memory provider that models VPCs, segments, endpoints and allocations, and can delay realization, which is how the suite checks ordering and superseding. The conformance suite runs the same checks against the in-memory provider, against the gRPC client talking to the reference agent, and against any provider an adapter author points it at. It covers invariants 3 to 6, the two-identity check of invariant 2, two VPCs with the same tenant and name, generation fencing, the status codes in section 3.5, the fixed-field rule for segments, and the addresses of each segment mode from section 3.3, including that no two attachments on a routed segment share a link. Lost responses, restarts and agent outages are covered by the manager's tests in milestones 7 and 8, which fail calls at the client and repeat them with the same generation.
 
 ### 3.13 Compatibility and Migration
 
-The migrations add `external` to the VPC and segment type enums, the provider name on `vpcs`, and the provider spec on `network_segments`. A new table holds provider object state, with the generation and observed generation per object. The instance interface config gains an optional logical interface name, which existing rows don't carry. Existing VPCs and segments are not touched. Expected machines need no migration: the logical name is checked only for hosts placed on External VPCs. Converting an existing `Flat` VPC to `External` is refused in v1 (open question 7).
+The migrations add `external` to the VPC and segment type enums, the provider name on `vpcs`, and the provider spec on `network_segments`. A new table holds provider object state, with the generation and observed generation per object. The instance interface config gains an optional logical interface name, the tagged flag and the delegated prefix lengths, and the interface status gains the provider's tag and delegated prefixes. Existing rows carry none of them. The expected machine's interfaces gain an optional provider name. Existing VPCs and segments are not touched. Expected machines need no migration: the logical name and the provider are checked only for hosts placed on External VPCs. Converting an existing `Flat` VPC to `External` is refused in v1 (open question 7).
 
 ### 3.14 Implementation Milestones
 
@@ -579,9 +619,9 @@ Each step is its own pull request and leaves the tree working with no providers 
 3. The gRPC client and server, and the reference agent binary.
 4. The `External` VPC type and provider configuration.
 5. External segments, held in `Provisioning` until the provider reports prefixes.
-6. Endpoint naming at allocation, the zero-DPU External branch, and pending External interfaces.
-7. The reconcile loop for VPCs and segments, with the provider object table, generations and garbage collection.
-8. Endpoints and allocations in the loop, readiness, the release check and the force-delete rule.
+6. Endpoint naming and the provider declared per interface, their checks at allocation, the zero-DPU External branch, and pending External interfaces.
+7. The reconcile loop for VPCs and segments, with the provider object table, generations, the queue, the sweep and garbage collection.
+8. Endpoints from ingestion and allocations in the loop, with their validation, readiness, the release check, the force deletion option with its alert, and the abandon action.
 9. The DHCP branch, relay targets and service prefixes.
 10. REST: the External type, provider selection and status in the tenant API.
 
@@ -593,11 +633,11 @@ NICo authenticates to each agent with mTLS and its workload identity, and the ag
 
 ### 4.2 Observability
 
-The manager exports, per provider: pass duration, calls and writes per pass (zero writes at steady state), errors by status code, objects not ready, and objects the provider lists that NICo has no row for. Logs carry the request id, the generation and the NICo object id. VPC, segment and instance status show the provider's state and message.
+The manager exports, per provider: pass duration, calls and writes per pass (zero writes at steady state), errors by status code, objects not ready, objects the provider lists that NICo has no row for, and objects left over after a force deletion or an abandon. Logs carry the request id, the generation and the NICo object id. VPC, segment and instance status show the provider's state and message.
 
 ### 4.3 Scale
 
-A pass lists each object kind once per provider, a page at a time, and writes only differences. If that becomes the bottleneck, a later change can reconcile only objects whose generation changed, with a slower full sweep for drift.
+Routine work is the queue, which scales with what changed. The sweep lists each object kind once per provider, a page at a time, and writes only differences. Its interval can grow with the site without slowing readiness or release.
 
 ### 4.4 Acceptance Criteria
 
@@ -621,7 +661,7 @@ These are [#9843](https://github.com/dsx-ai-factory/infra-controller/issues/9843
 
 **State controllers call the provider directly.** The InfiniBand partition controller does this with UFM. One loop per provider keeps ordering, retries and failure scope in one place, and keeps provider latency out of the state controllers.
 
-**Event-driven calls only.** Lower latency, but events are lost across restarts and cannot repair drift or collect orphans. Events can be added later as a trigger for an early pass.
+**Event-driven calls only.** Lower latency, but events are lost across restarts and cannot repair drift or collect orphans. The queue reads generations from the database, so it gets the latency without depending on a delivered event, and the sweep repairs drift.
 
 **Ordering by arrival.** Simpler for providers, but NICo's work lock is a lease, so a stalled pass can deliver an old call after a newer one. Generations make the order explicit.
 
@@ -639,10 +679,11 @@ These are [#9843](https://github.com/dsx-ai-factory/infra-controller/issues/9843
 ## 7. Open Questions
 
 1. **Provider definition.** Configuration only for v1, or also an API object, as [#9843](https://github.com/dsx-ai-factory/infra-controller/issues/9843) allows?
-2. **Provisioning network.** v1 leaves an unattached port on the provisioning network the operator configured. Should the provider own that too, as an attachment NICo asks for?
+2. **Provisioning before ingestion.** NICo asks for the provisioning network with an empty endpoint once a host is ingested. Before that, a new host's port has to default to it at the provider. Should NICo ensure endpoints from the expected machine, before the host is discovered?
 3. **Identity evidence.** Should NICo pass what it observes (LLDP neighbors reported by Scout, learned MACs) with an endpoint so the provider can check cabling, or does identity rest on the agreed identifiers only?
 4. **IPAM gap notes.** [#9843](https://github.com/dsx-ai-factory/infra-controller/issues/9843) refers to gap notes for delegated IPAM. What do they cover beyond section 3.7?
-5. **Overlap, translation and direction.** v1 refuses overlapping addresses and sends peerings both ways. What does NICo need to model for one-way peerings, overlapping aggregates and address translation between peers, and what stays opaque in the provider?
+5. **How external, and overlap.** v1 keeps NICo in the install path of hosts on tenant segments, which is why it copies the provider's addresses and refuses overlap (section 3.7.1). Should a later version let the provider serve tenant DHCP, with hosts identified by MAC and relay or by a token? And for peerings: what does NICo need to model for one-way peerings, overlapping aggregates and address translation between peers, and what stays opaque in the provider?
 6. **Security groups.** Reuse NICo's network security groups as the intent, with applied state reported per target, or a provider-specific policy?
 7. **Flat to External.** Is an in-place change worth supporting for sites that already run `Flat` VPCs on hand-configured switches?
 8. **Packaging.** Contract, manager, in-memory provider, reference agent and conformance suite in this repository, adapters outside it. Is that the split maintainers want?
+9. **The type's name.** `External` is [#9843](https://github.com/dsx-ai-factory/infra-controller/issues/9843)'s name, and NICo's routing profiles already use the word for something else (section 3.2). Should the type be `ProviderManaged`, the data plane kind this document introduces, or `Delegated`?
