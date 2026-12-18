@@ -2148,7 +2148,6 @@ paths:
             type: integer
             minimum: 1
             maximum: 100
-            default: 20
           name: pageSize
           in: query
           required: false
@@ -2157,11 +2156,12 @@ paths:
             type: string
             enum:
               - HARDWARE_CLASS_ASC
+              - HARDWARE_CLASS_DESC
             default: HARDWARE_CLASS_ASC
           name: orderBy
           in: query
           required: false
-          description: Ordering for pagination query. Only `HARDWARE_CLASS_ASC` is supported.
+          description: Ordering for pagination query
       responses:
         '200':
           description: Attestation profiles for the Site

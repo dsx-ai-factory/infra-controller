@@ -115,7 +115,7 @@ func NewGetAllAttestationProfileHandler(dbSession *cdb.Session, scp *sc.ClientPo
 // @Param siteId query string true "ID of the Site"
 // @Param pageNumber query integer false "Page number of results returned"
 // @Param pageSize query integer false "Number of results per page"
-// @Param orderBy query string false "Order by field; only HARDWARE_CLASS_ASC is supported"
+// @Param orderBy query string false "HARDWARE_CLASS_ASC or HARDWARE_CLASS_DESC; HARDWARE_CLASS_ASC when omitted"
 // @Success 200 {array} model.APIAttestationProfile
 // @Router /v2/org/{org}/nico/attestation/profile [get]
 func (h GetAllAttestationProfileHandler) Handle(c echo.Context) error {
@@ -125,30 +125,34 @@ func (h GetAllAttestationProfileHandler) Handle(c echo.Context) error {
 	}
 
 	var apiReq model.APIAttestationProfileListRequest
-	err := common.ValidateKnownQueryParams(c.QueryParams(), apiReq.Site, apiReq.Page)
+	err := common.ValidateKnownQueryParams(c.QueryParams(), apiReq, pagination.PageRequest{})
 	if err != nil {
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, err.Error(), nil)
 	}
-	err = c.Bind(&apiReq.Site)
+	err = c.Bind(&apiReq)
 	if err != nil {
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Failed to parse request data, potentially invalid structure", nil)
-	}
-	err = c.Bind(&apiReq.Page)
-	if err != nil {
-		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Failed to parse request pagination data", nil)
 	}
 	err = apiReq.Validate()
 	if err != nil {
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Error validating Attestation Profile list request data", err)
 	}
-	err = apiReq.ValidatePage()
+
+	pageRequest := pagination.PageRequest{}
+	err = c.Bind(&pageRequest)
+	if err != nil {
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Failed to parse request pagination data", nil)
+	}
+	if pageRequest.OrderByStr == nil {
+		pageRequest.OrderByStr = cutil.GetPtr(model.AttestationProfileOrderByHardwareClassAsc)
+	}
+	err = pageRequest.Validate(model.AttestationProfileOrderByFields)
 	if err != nil {
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Failed to validate pagination request data", err)
 	}
-	page := apiReq.Page
 
 	stc, siteID, apiErr := common.AuthorizeProviderSiteForCore(common.AuthorizeProviderSiteForCoreInput{
-		Ctx: ctx, Logger: logger, DBSession: h.dbSession, SCP: h.scp, Org: org, User: dbUser, SiteID: apiReq.Site.SiteID,
+		Ctx: ctx, Logger: logger, DBSession: h.dbSession, SCP: h.scp, Org: org, User: dbUser, SiteID: apiReq.SiteID,
 	})
 	if apiErr != nil {
 		return apiErr.Send(c)
@@ -170,13 +174,19 @@ func (h GetAllAttestationProfileHandler) Handle(c echo.Context) error {
 		}
 		profiles = append(profiles, profile)
 	}
-	sort.Slice(profiles, func(i, j int) bool { return profiles[i].HardwareClass < profiles[j].HardwareClass })
+	descending := pageRequest.OrderByStr != nil && *pageRequest.OrderByStr == model.AttestationProfileOrderByHardwareClassDesc
+	sort.Slice(profiles, func(i, j int) bool {
+		if descending {
+			return profiles[i].HardwareClass > profiles[j].HardwareClass
+		}
+		return profiles[i].HardwareClass < profiles[j].HardwareClass
+	})
 
 	total := len(profiles)
-	start := min(*page.Offset, total)
-	end := min(start+*page.Limit, total)
+	start := min(*pageRequest.Offset, total)
+	end := min(start+*pageRequest.Limit, total)
 
-	pageHeader, err := json.Marshal(pagination.NewPageResponse(*page.PageNumber, *page.PageSize, total, page.OrderByStr))
+	pageHeader, err := json.Marshal(pagination.NewPageResponse(*pageRequest.PageNumber, *pageRequest.PageSize, total, pageRequest.OrderByStr))
 	if err != nil {
 		logger.Error().Err(err).Msg("error marshaling pagination response")
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to generate pagination response header", nil)
@@ -474,7 +484,8 @@ func (h GetAllAttestationJobHandler) Handle(c echo.Context) error {
 	}
 
 	var apiReq model.APIAttestationJobListRequest
-	err := common.ValidateKnownQueryParams(c.QueryParams(), apiReq)
+	page := model.APIAttestationListPage{}
+	err := common.ValidateKnownQueryParams(c.QueryParams(), apiReq, page)
 	if err != nil {
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, err.Error(), nil)
 	}
@@ -482,9 +493,17 @@ func (h GetAllAttestationJobHandler) Handle(c echo.Context) error {
 	if err != nil {
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Failed to parse request data, potentially invalid structure", nil)
 	}
+	err = c.Bind(&page)
+	if err != nil {
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Failed to parse request pagination data", nil)
+	}
 	err = apiReq.Validate()
 	if err != nil {
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Error validating Attestation Job list request data", err)
+	}
+	err = page.Validate(model.AttestationJobOrderByJobIDAsc)
+	if err != nil {
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Failed to validate pagination request data", err)
 	}
 
 	stc, siteID, apiErr := common.AuthorizeProviderSiteForCore(common.AuthorizeProviderSiteForCoreInput{
@@ -495,7 +514,7 @@ func (h GetAllAttestationJobHandler) Handle(c echo.Context) error {
 	}
 
 	coreResp := &corev1.SpdmListAttestationResponse{}
-	apiErr = common.ExecuteCoreGRPC(ctx, stc, corev1.Forge_ListAttestation_FullMethodName, apiReq.ToProto(), coreResp, siteID)
+	apiErr = common.ExecuteCoreGRPC(ctx, stc, corev1.Forge_ListAttestation_FullMethodName, apiReq.ToProto(page), coreResp, siteID)
 	if apiErr != nil {
 		logAPIError(logger, apiErr, "Failed to list Attestation Jobs")
 		return apiErr.Send(c)
@@ -862,7 +881,8 @@ func (h GetAllMachineAttestationStatusHandler) Handle(c echo.Context) error {
 	}
 
 	var apiReq model.APIAttestationFleetRequest
-	err := common.ValidateKnownQueryParams(c.QueryParams(), apiReq)
+	page := model.APIAttestationListPage{}
+	err := common.ValidateKnownQueryParams(c.QueryParams(), apiReq, page)
 	if err != nil {
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, err.Error(), nil)
 	}
@@ -870,9 +890,17 @@ func (h GetAllMachineAttestationStatusHandler) Handle(c echo.Context) error {
 	if err != nil {
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Failed to parse request data, potentially invalid structure", nil)
 	}
+	err = c.Bind(&page)
+	if err != nil {
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Failed to parse request pagination data", nil)
+	}
 	err = apiReq.Validate()
 	if err != nil {
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Error validating Machine Attestation status list request data", err)
+	}
+	err = page.Validate(model.AttestationStatusOrderByMachineIDAsc)
+	if err != nil {
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Failed to validate pagination request data", err)
 	}
 
 	stc, siteID, apiErr := common.AuthorizeProviderSiteForCore(common.AuthorizeProviderSiteForCoreInput{
@@ -883,7 +911,7 @@ func (h GetAllMachineAttestationStatusHandler) Handle(c echo.Context) error {
 	}
 
 	coreResp := &corev1.ListMachineAttestationStatusesResponse{}
-	apiErr = common.ExecuteCoreGRPC(ctx, stc, corev1.Forge_ListMachineAttestationStatuses_FullMethodName, apiReq.ToProto(), coreResp, siteID)
+	apiErr = common.ExecuteCoreGRPC(ctx, stc, corev1.Forge_ListMachineAttestationStatuses_FullMethodName, apiReq.ToProto(page), coreResp, siteID)
 	if apiErr != nil {
 		logAPIError(logger, apiErr, "Failed to list Machine Attestation statuses")
 		return apiErr.Send(c)
