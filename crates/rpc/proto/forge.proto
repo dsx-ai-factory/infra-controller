@@ -133,6 +133,12 @@ service Forge {
   rpc FindSitePrefixIds(SitePrefixSearchFilter) returns (SitePrefixIdList);
   rpc FindSitePrefixesByIds(SitePrefixesByIdsRequest) returns (SitePrefixList);
 
+  // PublicIps
+  rpc CreatePublicIp(PublicIpCreationRequest) returns (PublicIp);
+  rpc FindPublicIpIds(PublicIpSearchFilter) returns (PublicIpIdList);
+  rpc FindPublicIpsByIds(PublicIpsByIdsRequest) returns (PublicIpList);
+  rpc DeletePublicIp(PublicIpDeletionRequest) returns (PublicIpDeletionResult);
+
   // VPC peering
   rpc CreateVpcPeering(VpcPeeringCreationRequest) returns (VpcPeering);
   rpc FindVpcPeeringIds(VpcPeeringSearchFilter) returns (VpcPeeringIdList);
@@ -6492,6 +6498,42 @@ message ManagedHostNetworkConfigResponse {
   // Fingerprint of the last LLDP snapshot committed by Core. Agents send
   // UNCHANGED only when this matches their current snapshot.
   optional bytes accepted_lldp_snapshot_fingerprint = 123;
+
+  // Internet links of the receiving DPU: one per VPC in which its instance
+  // has a public IP. Empty on a site without internet links. An agent that
+  // does not know the field ignores it.
+  repeated InternetLinkConfig internet_links = 124;
+}
+
+// A VLAN sub-interface of a DPU uplink toward the leaf, in the VRF of one VPC.
+// The DPU peers with the leaf over eBGP on it and translates the listed public
+// IPs there. Nothing on the link is meant to reach EVPN.
+message InternetLinkConfig {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  common.VpcId vpc_id = 1;
+  // The VPC's L3 VNI, which names the VRF the sub-interface goes into.
+  uint32 vpc_vni = 2;
+  // HBN uplink the sub-interface is built on, for example "p0_if".
+  string uplink = 3;
+  uint32 vlan_id = 4;
+  // The DPU's address on the link, in CIDR notation. Always an IPv4 /31.
+  string local_address = 5;
+  // The leaf's address on the link, which is also the eBGP peer.
+  string peer_address = 6;
+  // ASN of the leaf on the link.
+  uint32 peer_asn = 7;
+  // One-to-one translations, ordered by public address.
+  repeated PublicIpTranslation public_ips = 8;
+}
+
+// One public IP translated one-to-one to a private address of the instance
+// behind the receiving DPU.
+message PublicIpTranslation {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  common.PublicIpId public_ip_id = 1;
+  // Both addresses are single hosts without a prefix length.
+  string public_address = 2;
+  string private_address = 3;
 }
 
 // Resolved network state for one service interface on the receiving DPU.
@@ -13446,6 +13488,82 @@ enum SitePrefixLifecycleState {
   SITE_PREFIX_LIFECYCLE_STATE_READY = 2;
   SITE_PREFIX_LIFECYCLE_STATE_DELETING = 3;
   SITE_PREFIX_LIFECYCLE_STATE_ERROR = 4;
+}
+
+// Propagation state of a public IP reservation.
+enum PublicIpState {
+  option (carbide.codegen.v1.enum_derive) = "serde::Serialize";
+  PUBLIC_IP_STATE_UNSPECIFIED = 0;
+  PUBLIC_IP_STATE_PENDING = 1;
+  PUBLIC_IP_STATE_READY = 2;
+  PUBLIC_IP_STATE_ERROR = 3;
+}
+
+message PublicIpConfig {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  common.VpcId vpc_id = 1;
+  // The externally routable host address (/32 or /128).
+  string address = 2;
+  // The private address this public IP translates to, if attached.
+  optional PublicIpTarget target = 3;
+}
+
+// One private address on one interface of an instance, in the public IP's VPC.
+message PublicIpTarget {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  common.InstanceId instance_id = 1;
+  // A single address the instance holds in the VPC, e.g. "10.0.1.5".
+  string private_address = 2;
+}
+
+message PublicIpStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  PublicIpState state = 1;
+}
+
+message PublicIp {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  common.PublicIpId id = 1;
+  PublicIpConfig config = 2;
+  PublicIpStatus status = 3;
+  Metadata metadata = 4;
+  string version = 5;
+  google.protobuf.Timestamp created_at = 6;
+  google.protobuf.Timestamp updated_at = 7;
+}
+
+message PublicIpCreationRequest {
+  optional common.PublicIpId id = 1;
+  common.VpcId vpc_id = 2;
+  string address = 3;
+  optional PublicIpTarget target = 4;
+  Metadata metadata = 5;
+}
+
+message PublicIpSearchFilter {
+  optional common.VpcId vpc_id = 1;
+  optional common.InstanceId target_instance_id = 2;
+  optional PublicIpState state = 3;
+}
+
+message PublicIpIdList {
+  repeated common.PublicIpId public_ip_ids = 1;
+}
+
+message PublicIpsByIdsRequest {
+  repeated common.PublicIpId public_ip_ids = 1;
+}
+
+message PublicIpList {
+  repeated PublicIp public_ips = 1;
+}
+
+message PublicIpDeletionRequest {
+  common.PublicIpId id = 1;
+}
+
+message PublicIpDeletionResult {
+  PublicIp public_ip = 1;
 }
 
 // A site-level prefix that may contain VPC address space.

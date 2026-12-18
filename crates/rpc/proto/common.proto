@@ -116,6 +116,10 @@ message SitePrefixId {
   option (carbide.codegen.v1.message_extern_path) = "::carbide_uuid::site_prefix::SitePrefixId";
   string value = 1;
 }
+message PublicIpId {
+  option (carbide.codegen.v1.message_extern_path) = "::carbide_uuid::public_ip::PublicIpId";
+  string value = 1;
+}
 message VpcPeeringId {
   option (carbide.codegen.v1.message_extern_path) = "::carbide_uuid::vpc_peering::VpcPeeringId";
   string value = 1;

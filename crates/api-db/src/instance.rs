@@ -2468,6 +2468,9 @@ async fn delete_instance_records(
     }
 
     instance_address::delete(&mut *txn, instance_id).await?;
+    // The links carry this instance's public IPs only, so the DPU must not
+    // keep them for the next instance.
+    crate::internet_link::release_for_instance(&mut *txn, instance_id).await?;
 
     let query = "DELETE FROM instances where id=$1::uuid RETURNING id";
     sqlx::query_as::<_, InstanceId>(query)
