@@ -5074,7 +5074,9 @@ paths:
 
         For a provider-allocated block (`managed: true`), supply either `prefixLength` for automatic allocation or `prefix` to reserve an exact, available CIDR. A prefix equal to the block reserves the whole block.
 
-        For a tenant-created block (`managed: false`), supply an exact, network-aligned RFC1918 IPv4 `prefix` contained by the block. The Tenant needs Site access and the Site must enable `tenantSitePrefix`. Identical CIDRs can be reused across distinct, isolated FNN VPCs when the Site enables overlap and both routing profiles permit it. The request returns 400 if routing or peerings make reuse unsafe, or if prefixes overlap within one VPC or nest. Tenant-created prefixes use per-VPC accounting outside cloud IPAM.
+        For a tenant-created block (`managed: false`), supply an exact, network-aligned RFC1918 IPv4 `prefix` contained by the block. The Tenant needs Site access and the Site must enable `tenantSitePrefix`. Tenant-created prefixes use per-VPC accounting outside cloud IPAM.
+
+        Only prefixes from tenant-created blocks can reuse an identical CIDR across distinct, isolated FNN VPCs. In addition to enabling `tenantSitePrefix`, the provider must set `tenant_prefix_overlap_enabled = true` in the Core configuration for the Site and `tenant_prefix_overlap_eligible = true` on the base routing profile of each VPC. Both Core settings default to `false`. If Core records a prefix as globally exclusive at creation, it continues to block reuse of its CIDR even after the configuration changes. The request returns 400 if routing or peerings make reuse unsafe, or if prefixes overlap within one VPC or nest. See [Tenant prefix overlap checks](https://github.com/dsx-ai-factory/infra-controller/blob/main/crates/api-core/src/cfg/README.md#tenant-prefix-overlap-checks) for the full isolation requirements.
       requestBody:
         content:
           application/json:
