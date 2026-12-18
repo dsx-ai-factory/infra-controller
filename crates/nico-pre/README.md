@@ -221,9 +221,10 @@ they cannot be told, which includes a command written with shell syntax (a varia
 substitution, a glob, `~`) that a shell would read differently. A `ProxyCommand` that is a proxy
 program known to ask no password of its own (`tsh`, `nc`, `ncat`, `netcat`, `socat`, `corkscrew`,
 `connect`) is passed, unless it is told to start a program: a `socat` address of type `EXEC`,
-`SYSTEM` or `SHELL`, or an `ncat`, `nc` or `netcat` option `-e`, `-c`, `--exec`, `--sh-exec` or
-`--lua-exec`. Such a command, any other program, and any wrapper such as `env ssh` or `sudo ssh`,
-is refused, since it may run `ssh` itself. Two
+`SYSTEM` or `SHELL`, or an `ncat` option `-e`, `-c`, `--exec`, `--sh-exec` or `--lua-exec`. `nc`
+and `netcat` may be any of several programs that read their options differently, so any option of
+theirs that holds `e` or `c` is refused. Such a command, any other program, and any wrapper such
+as `env ssh` or `sudo ssh`, is refused, since it may run `ssh` itself. Two
 hosts whose names make the same `NICO_PRE_SSH_PASSWORD_` variable do not share its password: the
 first gets it, and the second is told and asked.
 

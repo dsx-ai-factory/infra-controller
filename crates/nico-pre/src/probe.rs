@@ -281,8 +281,7 @@ const SOCAT_VALUE_OPTIONS: &[&str] =
     &["-lp", "-lf", "-r", "-R", "-L", "-W", "-b", "-t", "-T", "-S"];
 
 /// The long options of `ncat` that start a program, `--lua-exec-internal` (not in its help)
-/// included. `nc` and `netcat` are read the same way: on some distributions `nc` is `ncat`, and
-/// netcat-traditional has `-e` and `-c` too.
+/// included; GNU netcat's `--exec` is among them.
 const NETCAT_PROGRAM_OPTIONS: &[&str] = &["exec", "sh-exec", "lua-exec", "lua-exec-internal"];
 
 /// The long options of `ncat` that take a value (ncat 7.99, its unlisted ones included): without
@@ -374,7 +373,7 @@ const NETCAT_FLAGS: &str = "46bCDdFhklNnrStUuvz";
 /// leaves the next word to be read, and a `--` does not end the reading: a word after it is a
 /// host or a port, never an option that starts a program.
 fn proxy_starts_program(program: &str, command: &str) -> bool {
-    let args = command.split_whitespace().skip(1);
+    let mut args = command.split_whitespace().skip(1);
     match program {
         "socat" => {
             // The options come before the first address; the value of one that takes the next
@@ -401,7 +400,20 @@ fn proxy_starts_program(program: &str, command: &str) -> bool {
             }
             false
         }
-        "ncat" | "nc" | "netcat" => {
+        // `nc` and `netcat` may be any of ncat, netcat-traditional, GNU netcat and OpenBSD `nc`,
+        // which read their options differently (`-x` takes a value in one and not in another), so
+        // no word is taken for a value: every option word is read, and one that holds `e` or `c`
+        // anywhere is refused. OpenBSD `nc -c` (TLS) is refused with them.
+        "nc" | "netcat" => args.any(|word| {
+            if let Some(long) = word.strip_prefix("--") {
+                let name = long.split('=').next().unwrap_or("");
+                !name.is_empty() && NETCAT_PROGRAM_OPTIONS.iter().any(|o| o.starts_with(name))
+            } else {
+                word.strip_prefix('-')
+                    .is_some_and(|cluster| cluster.contains(['e', 'c']))
+            }
+        }),
+        "ncat" => {
             let mut words = args;
             while let Some(word) = words.next() {
                 if let Some(long) = word.strip_prefix("--") {
@@ -3793,8 +3805,15 @@ exit 0; }}; exit 255"#
                 "ncat --proxy-type=socks5 --proxy proxy.example %h %p",
                 false,
             ),
-            // nc and netcat may be ncat or netcat-traditional, which have the same options.
+            // nc and netcat may be ncat, netcat-traditional, GNU netcat or OpenBSD nc: an option
+            // word that holds `e` or `c` is refused, and no word is taken for a value.
             ("nc -e /usr/bin/ssh %h %p", true),
+            ("nc -x -e /tmp/proxy %h %p", true),
+            ("nc -xe/tmp/proxy %h %p", true),
+            ("nc -Te/tmp/proxy %h %p", true),
+            ("netcat -o -- --exec=/tmp/proxy %h %p", true),
+            ("nc -x proxy.example:3128 -X connect %h %p", false),
+            ("nc -w 5 -v %h %p", false),
             ("netcat -c ssh %h %p", true),
             ("nc %h %p", false),
             ("nc -X connect -x proxy.example:3128 %h %p", false),
