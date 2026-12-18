@@ -6,7 +6,7 @@ Preview the drivers NICo selects for each explored BMC, apply site-local overrid
 
 NICo v2.5 deprecates the `libredfish` backend. Starting with NICo v2.6, `bmc_backend` defaults to `"drivers"`. NICo v2.5 defaults to `"libredfish"`. A site can set `bmc_backend = "libredfish"` to keep the deprecated backend during the migration to the BMC Driver Platform. Once the migration is complete, NICo will remove `libredfish` and the temporary `bmc_backend` configuration key.
 
-An upgrade to NICo v2.6 switches a site to `"drivers"` only when no configuration layer sets `bmc_backend`. Preview driver selection before you switch to `"drivers"`, and verify BMC connectivity separately in a test deployment before you upgrade production. For hardware qualification, refer to [Adding Support for New Hardware](../development/new_hardware_support.md).
+An upgrade to NICo v2.6 switches a site to `"drivers"` only when no configuration layer sets `bmc_backend`. Preview driver selection before you switch to `"drivers"`. Before upgrading production, verify BMC connectivity and exercise affected operations, such as reading the host power state, in a test deployment with `bmc_backend = "drivers"`. For hardware qualification, refer to [Adding Support for New Hardware](../development/new_hardware_support.md).
 
 </Warning>
 
@@ -35,7 +35,7 @@ If a later layer defines `bmc_driver_rules`, that list replaces any `bmc_driver_
 
 ## Previewing Driver Selection Before Switching
 
-Preview driver selection before you switch to `"drivers"`. Apply proposed `[[bmc_driver_rules]]` entries while `bmc_backend` still resolves to `"libredfish"`, restart `nico-api`, and preview **every affected endpoint plus representative nonmatches**. The preview uses the latest stored report and the combined rules. Verify BMC connectivity separately in a test deployment before you upgrade production.
+Preview driver selection before you switch to `"drivers"`. Apply proposed `[[bmc_driver_rules]]` entries while `bmc_backend` still resolves to `"libredfish"`, restart `nico-api`, and preview **every affected endpoint plus representative nonmatches**. The preview uses the latest stored report and the combined rules. Before upgrading production, verify BMC connectivity and exercise affected operations, such as reading the host power state, in a test deployment with `bmc_backend = "drivers"`.
 
 Run [`nico-admin-cli site-explorer drivers`](https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/site-explorer/site-explorer-drivers.md) against an explored BMC IP address:
 
