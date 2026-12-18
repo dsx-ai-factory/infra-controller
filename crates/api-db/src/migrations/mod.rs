@@ -31,6 +31,8 @@ mod prefix_overlap_scope;
 #[cfg(test)]
 mod preserved_bmc_ip_allocation;
 #[cfg(test)]
+mod provider_ip_grants;
+#[cfg(test)]
 mod rack_id_length;
 #[cfg(test)]
 mod resource_pool_allocation;

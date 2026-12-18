@@ -3398,3 +3398,292 @@ async fn flat_vpc_accepts_ipv6_prefix(pool: PgPool) -> Result<(), Box<dyn std::e
 
     Ok(())
 }
+
+/// VPC Prefixes with tenant-managed SitePrefix lineage retain that ownership
+/// across grant import. Direct Subnets have no such lineage.
+#[crate::sqlx_test]
+async fn provider_grant_preserves_tenant_managed_prefix_ownership(
+    pool: PgPool,
+) -> eyre::Result<()> {
+    use model::provider_ip_block::{
+        AllocationRequest, GrantRequest, PrefixSelection, ProviderIpRoutingType, SourceRegistration,
+    };
+
+    let env = create_test_env_with_overrides(pool, tenant_prefix_overlap_overrides(true)).await;
+    let mut txn = env.pool.txn_begin().await?;
+    db::site_prefix::reconcile_configured(&mut txn, &env.config.site_fabric_prefixes).await?;
+    txn.commit().await?;
+    let tenant = "tenant-prefix-owner";
+    let provider_tenant = "provider-grant-owner";
+    create_overlap_tenant(&env, tenant).await?;
+    create_overlap_tenant(&env, provider_tenant).await?;
+    let vpc = create_fnn_vpc_for_tenant(&env, tenant, "BYO VPC", Some("OVERLAP")).await;
+    let prefix = "10.123.0.0/24".parse()?;
+    let site = seed_tenant_managed_site_prefix(
+        &env,
+        tenant,
+        "10.123.0.0/23",
+        SitePrefixLifecycleState::Ready,
+    )
+    .await;
+    let direct = NetworkSegmentId::new();
+    env.api
+        .create_network_segment(Request::new(attached_segment_request(
+            direct,
+            vpc,
+            "10.123.0.0/28",
+            "10.123.0.1",
+            rpc::forge::NetworkSegmentType::Tenant,
+        )))
+        .await?;
+    let before = VpcPrefixId::new();
+    let after = VpcPrefixId::new();
+    env.api
+        .create_vpc_prefix(Request::new(site_prefix_child_request(
+            before,
+            vpc,
+            Some(site),
+            "10.123.0.0/26",
+        )))
+        .await?;
+    let mut txn = env.pool.txn_begin().await?;
+    db::tenant_prefix_overlap::lock_checks(&mut txn).await?;
+    let source = uuid::Uuid::new_v4();
+    db::provider_ip_block::register_source(
+        &mut txn,
+        &SourceRegistration {
+            id: source,
+            prefix,
+            routing_type: ProviderIpRoutingType::DatacenterOnly,
+            site_prefix_id: None,
+        },
+    )
+    .await?;
+    let allocation = uuid::Uuid::new_v4();
+    let grant = uuid::Uuid::new_v4();
+    db::provider_ip_block::import_allocations(
+        &mut txn,
+        &[AllocationRequest {
+            id: allocation,
+            tenant: provider_tenant.into(),
+            grants: vec![GrantRequest {
+                id: grant,
+                source_id: source,
+                constraint_id: uuid::Uuid::new_v4(),
+                constraint_type: None,
+                selection: PrefixSelection::Exact(prefix),
+                existing_subnet_ids: Vec::new(),
+                existing_vpc_prefix_ids: Vec::new(),
+            }],
+        }],
+        &[],
+    )
+    .await?;
+    txn.commit().await?;
+    env.api
+        .create_vpc_prefix(Request::new(site_prefix_child_request(
+            after,
+            vpc,
+            Some(site),
+            "10.123.1.0/26",
+        )))
+        .await?;
+
+    let direct_error = env
+        .api
+        .create_network_segment(Request::new(attached_segment_request(
+            NetworkSegmentId::new(),
+            vpc,
+            "10.123.0.192/28",
+            "10.123.0.193",
+            rpc::forge::NetworkSegmentType::Tenant,
+        )))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        direct_error.code(),
+        tonic::Code::FailedPrecondition,
+        "{direct_error}"
+    );
+    assert!(
+        direct_error
+            .message()
+            .contains("VPC and grant must belong to the same tenant"),
+        "{direct_error}"
+    );
+
+    let provider_vpc =
+        create_fnn_vpc_for_tenant(&env, provider_tenant, "provider VPC", Some("OVERLAP")).await;
+    let mut txn = env.pool.txn_begin().await?;
+    db::tenant_prefix_overlap::lock_checks(&mut txn).await?;
+    assert!(
+        db::provider_ip_block::find_ids(&mut *txn, None, None, Some(direct), None)
+            .await?
+            .is_empty()
+    );
+    let retained = db::vpc_prefix::get_for_allocation_by_ids(&mut *txn, &[before, after]).await?;
+    assert_eq!(retained.len(), 2);
+    assert!(
+        retained
+            .iter()
+            .all(|prefix| prefix.site_prefix_id == Some(site))
+    );
+    for id in [before, after] {
+        assert!(
+            db::provider_ip_block::find_ids(&mut *txn, None, None, None, Some(id))
+                .await?
+                .is_empty()
+        );
+    }
+    let (free, _) = db::provider_ip_block::select_for_vpc(
+        &mut txn,
+        grant,
+        provider_vpc,
+        db::provider_ip_block::GrantPrefixSelection::VpcPrefix(
+            26,
+            db::provider_ip_block::AllocationFabric {
+                configured: &env.config.site_fabric_prefixes,
+                require_operator_root: true,
+            },
+        ),
+    )
+    .await?;
+    assert_eq!(free, "10.123.0.64/26".parse::<IpNetwork>()?);
+    db::provider_ip_block::delete_allocation(&mut txn, allocation, provider_tenant).await?;
+    txn.commit().await?;
+    Ok(())
+}
+
+#[crate::sqlx_test]
+async fn tenant_managed_vpc_prefix_cannot_consume_a_provider_grant(
+    pool: PgPool,
+) -> eyre::Result<()> {
+    use rpc::forge;
+
+    let env = create_test_env_with_overrides(pool, tenant_prefix_overlap_overrides(true)).await;
+    let mut txn = env.pool.txn_begin().await?;
+    db::site_prefix::reconcile_configured(&mut txn, &env.config.site_fabric_prefixes).await?;
+    txn.commit().await?;
+    let owner = "provider-owner";
+    let other = "byo-owner";
+    for tenant in [owner, other] {
+        create_overlap_tenant(&env, tenant).await?;
+    }
+    let provider_vpc = create_fnn_vpc_for_tenant(&env, owner, "provider", Some("OVERLAP")).await;
+    let byo_vpc = create_fnn_vpc_for_tenant(&env, other, "BYO", Some("OVERLAP")).await;
+    let cidr = "10.123.0.0/24";
+    let id = || rpc::common::Uuid {
+        value: uuid::Uuid::new_v4().to_string(),
+    };
+    let source = id();
+    let grant = id();
+    let selection = forge::ProviderPrefixSelection {
+        value: Some(forge::provider_prefix_selection::Value::PrefixLength(24)),
+    };
+    env.api
+        .register_provider_ip_source(Request::new(forge::RegisterProviderIpSourceRequest {
+            id: Some(source.clone()),
+            prefix: cidr.into(),
+            routing_type: forge::ProviderIpRoutingType::DatacenterOnly as i32,
+            site_prefix_id: None,
+        }))
+        .await?;
+    env.api
+        .create_provider_ip_allocation(Request::new(forge::CreateProviderIpAllocationRequest {
+            allocation_id: Some(id()),
+            tenant_organization_id: owner.into(),
+            grants: vec![forge::ProviderIpGrantRequest {
+                id: Some(grant.clone()),
+                source_id: Some(source),
+                constraint_id: Some(id()),
+                selection: Some(selection.clone()),
+                ..Default::default()
+            }],
+        }))
+        .await?;
+    for (tenant, vpc) in [(other, byo_vpc), (owner, provider_vpc)] {
+        let site =
+            seed_tenant_managed_site_prefix(&env, tenant, cidr, SitePrefixLifecycleState::Ready)
+                .await;
+        let err = env
+            .api
+            .create_vpc_prefix(Request::new(site_prefix_child_request(
+                VpcPrefixId::new(),
+                vpc,
+                Some(site),
+                "10.123.0.64/26",
+            )))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code(),
+            tonic::Code::FailedPrecondition,
+            "{tenant}: {err}"
+        );
+        assert!(
+            err.message().contains("overlaps a provider grant"),
+            "{tenant}: {err}"
+        );
+    }
+
+    let allocated = env
+        .api
+        .create_vpc_prefix_from_ip_block(Request::new(forge::CreateVpcPrefixFromIpBlockRequest {
+            vpc_prefix: Some(VpcPrefixCreationRequest {
+                vpc_id: Some(provider_vpc),
+                ..Default::default()
+            }),
+            grant_id: Some(grant),
+            selection: Some(selection),
+        }))
+        .await?
+        .into_inner();
+    assert_eq!(allocated.config.unwrap().prefix, cidr);
+    Ok(())
+}
+
+#[crate::sqlx_test]
+async fn invalid_prefix_creates_return_while_overlap_lock_is_held(
+    pool: PgPool,
+) -> eyre::Result<()> {
+    let env = create_test_env_with_overrides(pool, tenant_prefix_overlap_overrides(true)).await;
+    let mut blocker = env.pool.txn_begin().await?;
+    db::tenant_prefix_overlap::lock_checks(&mut blocker).await?;
+    let vpc = VpcId::new();
+    let segment = |prefix, gateway| {
+        env.api
+            .create_network_segment(Request::new(attached_segment_request(
+                NetworkSegmentId::new(),
+                vpc,
+                prefix,
+                gateway,
+                rpc::forge::NetworkSegmentType::Tenant,
+            )))
+    };
+    let prefix = env
+        .api
+        .create_vpc_prefix(Request::new(site_prefix_child_request(
+            VpcPrefixId::new(),
+            vpc,
+            None,
+            "10.0.0.1/26",
+        )));
+    let (fabric, gateway, prefix) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            segment("198.51.100.0/26", "198.51.100.1"),
+            segment("10.0.0.0/26", "10.0.0.64"),
+            prefix,
+        )
+    })
+    .await?;
+    blocker.commit().await?;
+    for (error, message) in [
+        (fabric.unwrap_err(), "configured site fabric prefixes"),
+        (gateway.unwrap_err(), "gateway within the prefix"),
+        (prefix.unwrap_err(), "canonical format"),
+    ] {
+        assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+        assert!(error.message().contains(message), "{error}");
+    }
+    Ok(())
+}
