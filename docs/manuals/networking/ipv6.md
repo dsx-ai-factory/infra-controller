@@ -1,7 +1,7 @@
 # IPv6 Customer Guide
 
 Use this guide to plan and verify IPv6 for FNN and Flat VPCs. FNN provides
-DPU-managed virtual networks; see the [FNN glossary entry](../../glossary.md#fnn).
+DPU-managed virtual networks; refer to the [FNN glossary entry](../../glossary.md#fnn).
 Ethernet Virtualizer (ETV) IPv6 is excluded. Start with dual-stack networking
 unless the individual IPv6-only path below meets your requirements.
 
