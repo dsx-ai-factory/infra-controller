@@ -1187,11 +1187,14 @@ applies the new chart's defaults and keeps the site-specific values of the
 existing release, such as image and registry settings; the explicit repository
 and tag select the target Flow image. Do not use `--reuse-values` here: it also
 reuses the previous chart's defaults, so values added by the new chart are
-missing and the render fails. On Helm 4, also add `--force-conflicts`: Helm 4
-applies server-side, and the `flow` Namespace and the Certificates that
+missing and the render fails. On Helm 4, also add `--force-conflicts` when
+`helm get metadata flow -n flow` reports server-side apply in the
+`APPLY_METHOD` line. Helm 4 keeps the apply method of the installed release.
+With server-side apply, the `flow` Namespace and the Certificates that
 `setup.sh` pre-applies are owned by other field managers, so the chart label
 change is otherwise rejected with `conflict occurred while applying object
-/flow /v1, Kind=Namespace`. This is a normal Helm rolling upgrade: do not use
+/flow /v1, Kind=Namespace`. Helm rejects the flag for a release that it
+applies client-side. This is a normal Helm rolling upgrade: do not use
 `--force` and do not patch the Deployment or upgrade `nico-prereqs` first.
 
 ```bash
@@ -1206,7 +1209,8 @@ helm upgrade flow ./helm/nico-flow \
 kubectl rollout status deployment/flow -n flow --timeout=300s
 ```
 
-On Helm 4, run the upgrade with the conflict flag instead:
+On Helm 4 with a release that Helm applies server-side, run the upgrade with
+the conflict flag instead:
 
 ```bash
 helm upgrade flow ./helm/nico-flow \
