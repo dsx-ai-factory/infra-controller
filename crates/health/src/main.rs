@@ -22,6 +22,13 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
+/// Collectors parse responses on one runtime thread and the exporters free
+/// them on another. glibc malloc keeps what each thread's arena has freed, so
+/// the process held several times its live data; mimalloc returns it to the
+/// system.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[tokio::main]
 async fn main() -> Result<(), HealthError> {
     let env_filter = EnvFilter::builder()

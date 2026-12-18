@@ -16,8 +16,8 @@
  */
 
 use std::net::IpAddr;
-use std::str::FromStr;
 
+use carbide_network::ip::IpAddressFamily;
 use ipnetwork::IpNetwork;
 use mac_address::MacAddress;
 use model::address_selection_strategy::AddressSelectionStrategy;
@@ -34,8 +34,11 @@ async fn init_dwrt1_domain(txn: &mut crate::Transaction<'_>) -> db::DatabaseResu
     db::dns::domain::persist(NewDomain::new("dwrt1.com"), txn.as_mut()).await
 }
 
+/// Active readers follow the address's interface, not the MAC that reserves it.
 #[crate::sqlx_test]
-async fn find_by_address_bmc(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
+async fn parked_address_is_absent_from_active_lookups(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut txn = pool.txn_begin().await?;
     let domain = init_dwrt1_domain(&mut txn).await?;
 
@@ -61,21 +64,73 @@ async fn find_by_address_bmc(pool: sqlx::PgPool) -> Result<(), Box<dyn std::erro
     let network_segment =
         db::network_segment::persist(new_ns, &mut txn, NetworkSegmentControllerState::Ready)
             .await?;
-    // An interface that isn't attached to a Machine. This is what BMC interfaces are.
+    // This standalone primary Data interface publishes a name without a Machine.
+    let mac: MacAddress = "ff:ff:ff:ff:ff:ff".parse()?;
     let interface = db::machine_interface::create(
         &mut txn,
         std::slice::from_ref(&network_segment),
-        &MacAddress::from_str("ff:ff:ff:ff:ff:ff").unwrap(),
+        &mac,
         true,
         AddressSelectionStrategy::NextAvailableIp,
         None,
     )
     .await?;
-    let bmc_ip = interface.addresses.iter().find(|x| x.is_ipv4()).copied();
-    assert!(bmc_ip.is_some());
-    let res = db::machine_interface_address::find_by_address(txn.as_mut(), bmc_ip.unwrap()).await?;
-    assert!(res.is_some());
-    assert_eq!(res.unwrap().id, interface.id);
+    let address = interface.addresses[0];
+    let address_text = address.to_string();
+    let name = format!("{}.dwrt1.com.", interface.hostname);
+    assert!(super::mark_reserved(txn.as_mut(), interface.id, IpAddressFamily::Ipv4).await?);
+    for attached in [true, false] {
+        if !attached {
+            // Keep the interface row: the readers must follow the address attachment, not just the MAC.
+            assert_eq!(
+                super::park_reserved(txn.as_mut(), interface.id).await?,
+                [address]
+            );
+            assert!(
+                db::machine_interface::find_one(txn.as_mut(), interface.id)
+                    .await?
+                    .addresses
+                    .is_empty()
+            );
+            let reservations = super::find_reserved(txn.as_mut(), Some(mac), Some(address)).await?;
+            assert_eq!(reservations.len(), 1);
+            assert_eq!(reservations[0].reserved_by_mac, mac);
+            assert_eq!(reservations[0].address, address);
+        }
+        let owner = super::find_by_address(txn.as_mut(), address).await?;
+        let preflight = db::machine_interface::find_by_ip(txn.as_mut(), address).await?;
+        let discovery =
+            db::machine_interface::find_optional_for_update_by_ip(txn.as_mut(), address).await?;
+        let lease = db::dhcp_record::find_by_mac_address(
+            txn.as_mut(),
+            &mac,
+            &network_segment.id,
+            IpAddressFamily::Ipv4,
+        )
+        .await?;
+        let forward = db::dns::resource_record::find_record(txn.as_mut(), &name).await?;
+        let ptr = db::dns::resource_record::find_ptr_record(txn.as_mut(), address).await?;
+        assert_eq!(ptr.len(), usize::from(attached));
+        assert_eq!(
+            ptr.first().map(|row| row.ptr_content.as_str()),
+            attached.then_some(name.as_str())
+        );
+        assert_eq!(owner.map(|row| row.id), attached.then_some(interface.id));
+        assert_eq!(
+            preflight.map(|row| row.id),
+            attached.then_some(interface.id)
+        );
+        assert_eq!(
+            discovery.map(|row| row.id),
+            attached.then_some(interface.id)
+        );
+        assert_eq!(lease.map(|row| row.address), attached.then_some(address));
+        assert_eq!(forward.len(), usize::from(attached));
+        assert_eq!(
+            forward.first().map(|row| row.record.as_str()),
+            attached.then_some(address_text.as_str())
+        );
+    }
 
     Ok(())
 }

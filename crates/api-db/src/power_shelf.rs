@@ -17,17 +17,19 @@
 
 use std::collections::HashMap;
 
-use carbide_uuid::nvlink::NvLinkDomainId;
+use carbide_uuid::device::DeviceId;
+use carbide_uuid::nvlink::NvLinkFabricId;
 use carbide_uuid::power_shelf::PowerShelfId;
 use carbide_uuid::rack::RackProfileId;
 use chrono::prelude::*;
 use config_version::{ConfigVersion, Versioned};
 use health_report::{HealthReport, HealthReportApplyMode};
 use model::controller_outcome::PersistentStateHandlerOutcome;
+use model::firmware_baseline::FirmwareBaselineScope;
 use model::metadata::Metadata;
 use model::power_shelf::{
     NewPowerShelf, PowerShelf, PowerShelfControllerState, PowerShelfMaintenanceOperation,
-    PowerShelfMaintenanceRequest, PowerShelfReprovisionRequest,
+    PowerShelfMaintenanceRequest, PowerShelfRackReprovisioningSkip, PowerShelfReprovisionRequest,
 };
 use model::rack::{MaintenanceActivity, RackFirmwareUpgradeStatus};
 use sqlx::PgConnection;
@@ -145,6 +147,7 @@ pub async fn create(
         power_shelf_maintenance_requested: None,
         power_shelf_reprovisioning_requested: None,
         firmware_upgrade_status: None,
+        rack_firmware_reprovisioning_skip: None,
         health_reports: Default::default(),
     })
 }
@@ -172,6 +175,20 @@ pub async fn find_by_name(
             ),
         ))
     }
+}
+
+/// Lock one active power shelf until the caller's transaction completes.
+pub async fn lock_for_update(
+    txn: &mut PgConnection,
+    power_shelf_id: &PowerShelfId,
+) -> DatabaseResult<bool> {
+    let query = "SELECT id FROM power_shelves WHERE id = $1 AND deleted IS NULL FOR UPDATE";
+    sqlx::query_as::<_, (PowerShelfId,)>(query)
+        .bind(power_shelf_id)
+        .fetch_optional(txn)
+        .await
+        .map_err(|e| DatabaseError::new(query, e))
+        .map(|row| row.is_some())
 }
 
 pub async fn find_by_id(
@@ -270,8 +287,8 @@ const POWER_SHELVES_WITH_BMC_INFO: &str = r#"SELECT
     bmc_credential_rotation_requested, decommission_requested,
     controller_state, controller_state_version, controller_state_outcome,
     power_shelf_maintenance_requested || jsonb_build_object('action_id', (SELECT id FROM cm_actions WHERE power_shelf_id = power_shelves.id AND request_key = power_shelves.power_shelf_maintenance_requested->>'requested_at')) AS power_shelf_maintenance_requested, power_shelf_reprovisioning_requested,
-    firmware_upgrade_status, nvlink_domain_uuid, name, description, labels,
-    version, rack_id, health_reports
+    firmware_upgrade_status, rack_firmware_reprovisioning_skip, nvlink_domain_uuid,
+    name, description, labels, version, rack_id, health_reports
 FROM (
     SELECT ps.*, bmc.json AS bmc_info
     FROM power_shelves ps
@@ -544,6 +561,78 @@ pub async fn clear_power_shelf_reprovisioning_requested(
     Ok(())
 }
 
+/// Consumes `request` and records it as skipped, only while the pending request
+/// still matches it. Returns whether the skip was recorded; a replaced or
+/// cleared request is left untouched. The caller must keep the locked read and
+/// update in the same transaction.
+pub async fn skip_power_shelf_reprovisioning_requested(
+    txn: &mut PgConnection,
+    power_shelf_id: PowerShelfId,
+    request: &PowerShelfReprovisionRequest,
+    skip: &PowerShelfRackReprovisioningSkip,
+) -> DatabaseResult<bool> {
+    if lock_power_shelf_reprovisioning_request(txn, power_shelf_id)
+        .await?
+        .as_ref()
+        != Some(request)
+    {
+        return Ok(false);
+    }
+
+    let query = "UPDATE power_shelves SET rack_firmware_reprovisioning_skip = $1, power_shelf_reprovisioning_requested = NULL WHERE id = $2 RETURNING id";
+    let _: PowerShelfId = sqlx::query_scalar(query)
+        .bind(sqlx::types::Json(skip))
+        .bind(power_shelf_id)
+        .fetch_one(txn)
+        .await
+        .map_err(|e| DatabaseError::new("skip_power_shelf_reprovisioning_requested", e))?;
+    Ok(true)
+}
+
+async fn lock_power_shelf_reprovisioning_request(
+    txn: &mut PgConnection,
+    power_shelf_id: PowerShelfId,
+) -> DatabaseResult<Option<PowerShelfReprovisionRequest>> {
+    let query =
+        "SELECT power_shelf_reprovisioning_requested FROM power_shelves WHERE id = $1 FOR UPDATE";
+    let current_request = sqlx::query_scalar::<
+        _,
+        Option<sqlx::types::Json<Option<PowerShelfReprovisionRequest>>>,
+    >(query)
+    .bind(power_shelf_id)
+    .fetch_optional(&mut *txn)
+    .await
+    .map_err(|e| DatabaseError::new("lock_power_shelf_reprovisioning_request", e))?
+    .flatten()
+    .and_then(|request| request.0);
+    Ok(current_request)
+}
+
+/// Clears the recorded rack reprovisioning skip once a later request is admitted.
+/// Returns false if the shelf is missing or its pending request no longer matches
+/// `request`. The caller must commit the request check, skip clear, and controller
+/// transition in the same transaction.
+pub async fn clear_rack_firmware_reprovisioning_skip(
+    txn: &mut PgConnection,
+    power_shelf_id: PowerShelfId,
+    request: &PowerShelfReprovisionRequest,
+) -> DatabaseResult<bool> {
+    if lock_power_shelf_reprovisioning_request(txn, power_shelf_id)
+        .await?
+        .as_ref()
+        != Some(request)
+    {
+        return Ok(false);
+    }
+    let query = "UPDATE power_shelves SET rack_firmware_reprovisioning_skip = NULL WHERE id = $1";
+    sqlx::query(query)
+        .bind(power_shelf_id)
+        .execute(txn)
+        .await
+        .map_err(|e| DatabaseError::new("clear_rack_firmware_reprovisioning_skip", e))?;
+    Ok(true)
+}
+
 /// Clears a rack-owned reprovisioning request before the power shelf leaves
 /// `Ready`.
 ///
@@ -594,7 +683,7 @@ pub async fn update_firmware_upgrade_status(
 pub async fn update_nvlink_domain_uuid_for_rack(
     txn: &mut PgConnection,
     rack_id: &RackId,
-    nvlink_domain_uuid: NvLinkDomainId,
+    nvlink_domain_uuid: NvLinkFabricId,
 ) -> DatabaseResult<Vec<PowerShelfId>> {
     sqlx::query_scalar(
         r#"
@@ -617,9 +706,9 @@ pub async fn update_nvlink_domain_uuid_for_rack(
 /// missing or differs from the expected one.
 pub async fn find_racks_with_stale_nvlink_domain_uuid(
     db: impl DbReader<'_>,
-    expected: &[(RackId, NvLinkDomainId)],
+    expected: &[(RackId, NvLinkFabricId)],
 ) -> DatabaseResult<Vec<RackId>> {
-    let (rack_ids, domain_uuids): (Vec<&RackId>, Vec<NvLinkDomainId>) = expected
+    let (rack_ids, domain_uuids): (Vec<&RackId>, Vec<NvLinkFabricId>) = expected
         .iter()
         .map(|(rack_id, domain_uuid)| (rack_id, *domain_uuid))
         .unzip();
@@ -666,9 +755,14 @@ pub async fn final_delete(
 
     let power_shelf: PowerShelfId = query
         .bind(power_shelf_id)
-        .fetch_one(txn)
+        .fetch_one(&mut *txn)
         .await
         .map_err(|e| DatabaseError::new("final_delete", e))?;
+    crate::firmware_baseline::delete_assignments(
+        txn,
+        &FirmwareBaselineScope::Device(DeviceId::PowerShelf(power_shelf)),
+    )
+    .await?;
 
     Ok(power_shelf)
 }
@@ -980,8 +1074,8 @@ mod tests {
             }
         }
 
-        let first_domain: NvLinkDomainId = "11111111-1111-1111-1111-111111111111".parse()?;
-        let replacement_domain: NvLinkDomainId = "33333333-3333-3333-3333-333333333333".parse()?;
+        let first_domain: NvLinkFabricId = "11111111-1111-1111-1111-111111111111".parse()?;
+        let replacement_domain: NvLinkFabricId = "33333333-3333-3333-3333-333333333333".parse()?;
 
         for (scenario, domain_uuid, expected_changes) in [
             ("initial observation", first_domain, 2),
@@ -1025,8 +1119,8 @@ mod tests {
     async fn stale_rack_domain_lookup_flags_live_shelves_missing_the_domain(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let expected_domain: NvLinkDomainId = "11111111-1111-1111-1111-111111111111".parse()?;
-        let other_domain: NvLinkDomainId = "22222222-2222-2222-2222-222222222222".parse()?;
+        let expected_domain: NvLinkFabricId = "11111111-1111-1111-1111-111111111111".parse()?;
+        let other_domain: NvLinkFabricId = "22222222-2222-2222-2222-222222222222".parse()?;
         let mut txn = pool.txn_begin().await?;
 
         for (rack, seed, stored_domain, deleted) in [
@@ -1050,7 +1144,7 @@ mod tests {
             }
         }
 
-        let expected: Vec<(RackId, NvLinkDomainId)> = [
+        let expected: Vec<(RackId, NvLinkFabricId)> = [
             "rack-missing",
             "rack-differing",
             "rack-matching",

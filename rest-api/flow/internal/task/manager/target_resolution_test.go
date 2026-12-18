@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -247,18 +248,44 @@ func TestManagerImpl_SubmitRackBatch(t *testing.T) {
 		require.Len(t, ready, 1)
 		require.Equal(t, rackIDs[1], ready[0].RackID)
 		requests := make(chan taskdef.ExecutionRequest, 1)
+		var checkedRecoveredExecution atomic.Bool
 		restarted := &ManagerImpl{taskStore: store, inventoryStore: &submitTaskInventory{rack: racks[rackIDs[1]]},
-			executor:     &managerExecutor{executionID: "recovered", onExecute: func(req *taskdef.ExecutionRequest) { requests <- *req }},
+			executor: &reconciliationExecutor{
+				Executor: &managerExecutor{executionID: "recovered", onExecute: func(req *taskdef.ExecutionRequest) {
+					select {
+					case requests <- *req:
+					default:
+						t.Errorf("unexpected extra dispatch for task %s", req.Info.TaskID)
+					}
+				}},
+				check: func(_ context.Context, id string) (*taskdef.ExecutionStatus, error) {
+					if id == "recovered" {
+						checkedRecoveredExecution.Store(true)
+					} else {
+						t.Errorf("unexpected execution ID %q", id)
+					}
+					return &taskdef.ExecutionStatus{Status: taskcommon.TaskStatusRunning}, nil
+				},
+			},
 			ruleResolver: operationrules.NewResolver(store), conflictResolver: conflict.NewResolver(store)}
 		restarted.promoter = conflict.NewPromoter(store, restarted.promoteTask, conflict.PromoterConfig{})
-		ctx, cancel := context.WithCancel(t.Context())
-		t.Cleanup(cancel)
-		require.NoError(t, restarted.Start(ctx))
+		require.NoError(t, restarted.Start(t.Context()))
+		t.Cleanup(func() { restarted.Stop(context.Background()) })
 		require.Eventually(t, func() bool {
 			saved, loadErr := store.GetTask(t.Context(), ready[0].ID)
 			return loadErr == nil && saved.ExecutionID == "recovered"
 		}, 5*time.Second, 10*time.Millisecond)
-		cancel()
+		restarted.Stop(t.Context())
+		// Startup reconciliation can run before recovery persists the execution.
+		// With recovery and reconciliation stopped, only this sweep can satisfy the check.
+		checkedRecoveredExecution.Store(false)
+		restarted.reconcileExecutions(t.Context())
+		require.True(t, checkedRecoveredExecution.Load())
+		saved, err := store.GetTask(t.Context(), ready[0].ID)
+		require.NoError(t, err)
+		require.Equal(t, "recovered", saved.ExecutionID)
+		require.Equal(t, taskcommon.TaskStatusPending, saved.Status)
+		require.Equal(t, resolutions[rackIDs[1]], saved.Attributes.TargetResolution)
 		require.Len(t, requests, 1)
 		req := <-requests
 		require.Equal(t, ready[0].ID, req.Info.TaskID)

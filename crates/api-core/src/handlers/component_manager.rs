@@ -238,6 +238,69 @@ fn not_found_component_result(
     )
 }
 
+/// Replaces each rack's maintenance records with those of the one NVLink Domain
+/// declaring positions in it, which runs that rack's maintenance. Ownership
+/// follows [`db::nvlink_domain::members::domain_ids_by_rack`], the rule rack
+/// maintenance requests use. A rack outside any Domain, or shared by several,
+/// has no pending request; its retained jobs remain as history.
+pub(crate) async fn with_domain_maintenance<DB: db::db_read::AsDbReader>(
+    db: &mut DB,
+    racks: Vec<model::rack::Rack>,
+) -> Result<Vec<model::rack::Rack>, db::DatabaseError> {
+    if racks.is_empty() {
+        return Ok(racks);
+    }
+    let owners = db::nvlink_domain::members::domain_ids_by_rack(db).await?;
+    let mut snapshots = HashMap::new();
+    let mut result = Vec::with_capacity(racks.len());
+    for mut rack in racks {
+        rack.config.maintenance_requested = None;
+        let Some([domain_id]) = owners.get(&rack.id).map(Vec::as_slice) else {
+            result.push(rack);
+            continue;
+        };
+        if !snapshots.contains_key(domain_id) {
+            let snapshot =
+                db::nvlink_domain::lifecycle::find_snapshot(db.as_db_reader(), domain_id).await?;
+            snapshots.insert(domain_id.clone(), snapshot);
+        }
+        let Some(Some(domain)) = snapshots.get(domain_id) else {
+            result.push(rack);
+            continue;
+        };
+        // Domain state covers every member rack; the request covers only the
+        // racks it selected.
+        rack.config.maintenance_requested = domain
+            .config
+            .maintenance_requested
+            .clone()
+            .filter(|scope| scope.applies_to_rack(&rack.id));
+        rack.firmware_upgrade_job = domain.firmware_upgrade_jobs.get(&rack.id).cloned();
+        rack.nvos_update_job = domain.nvos_update_jobs.get(&rack.id).cloned();
+        use model::nvlink_domain::NvLinkDomainState as Domain;
+        use model::rack::RackState;
+        rack.controller_state.value = match &domain.controller_state.value {
+            Domain::Created => RackState::Created,
+            Domain::Discovering => RackState::Discovering,
+            Domain::Validating { validating_state } => RackState::Validating {
+                validating_state: validating_state.clone(),
+            },
+            Domain::Ready => RackState::Ready,
+            Domain::Maintenance { maintenance_state } => RackState::Maintenance {
+                maintenance_state: maintenance_state.clone(),
+            },
+            Domain::Error { cause } => RackState::Error {
+                cause: cause.clone(),
+                certificate_failure: None,
+                recovery_policy: Default::default(),
+            },
+            Domain::Deleting => RackState::Deleting,
+        };
+        result.push(rack);
+    }
+    Ok(result)
+}
+
 fn safe_firmware_target_display(firmware_version: &str) -> String {
     let Ok(json) = serde_json::from_str::<serde_json::Value>(firmware_version) else {
         return firmware_version.to_string();
@@ -266,10 +329,15 @@ fn rack_requested_firmware_version(rack: &model::rack::Rack) -> Option<String> {
     requested_firmware_version(&rack.config.maintenance_requested.as_ref()?.activities)
 }
 
+/// A request selecting only power shelves runs no rack firmware job, since
+/// the backend updates compute trays and switches.
 fn rack_firmware_upgrade_requested(rack: &model::rack::Rack) -> bool {
     rack.config
         .maintenance_requested
         .as_ref()
+        .filter(|scope| {
+            scope.is_full_rack() || !scope.machine_ids.is_empty() || !scope.switch_ids.is_empty()
+        })
         .is_some_and(|scope| {
             scope.activities.is_empty()
                 || scope
@@ -408,7 +476,14 @@ fn rack_firmware_status(rack: &model::rack::Rack) -> rpc::FirmwareUpdateStatus {
         .unwrap_or_default();
     let updated_at = job
         .and_then(|job| job.completed_at.or(job.started_at))
-        .or_else(|| firmware_upgrade_requested.then_some(rack.updated))
+        .or_else(|| {
+            // A queued request reports when the Domain accepted it.
+            rack.config
+                .maintenance_requested
+                .as_ref()
+                .filter(|_| firmware_upgrade_requested)
+                .and_then(|scope| scope.requested_at)
+        })
         .map(Into::into);
 
     // A failed upgrade must carry why it failed: the rack controller already
@@ -703,7 +778,7 @@ fn is_retained_rack_firmware_child(
         return false;
     };
     request.switch_ids.contains(&switch.id)
-        && child.initiator == format!("rack-{}", rack.id)
+        && firmware_details::owning_maintenance_initiator(Some(&rack.id), &child.initiator)
         && child.requested_at >= request.requested_at
         && job.completed_at.is_some_and(|at| child.requested_at <= at)
 }
@@ -820,12 +895,18 @@ async fn switch_firmware_statuses(
     switch_ids: &[SwitchId],
     credentials: Option<&ComponentCredentials>,
 ) -> Result<Vec<rpc::FirmwareUpdateStatus>, Status> {
-    let switches = db::switch::find_by(
-        api.pg_pool(),
-        db::ObjectColumnFilter::List(db::switch::IdColumn, switch_ids),
-    )
-    .await
-    .map_err(|e| Status::internal(format!("failed to look up switches: {e}")))?;
+    // Explicit credentials always read from the backend, so persisted status is not
+    // looked up.
+    let switches = if credentials.is_some() {
+        Vec::new()
+    } else {
+        db::switch::find_by(
+            api.pg_pool(),
+            db::ObjectColumnFilter::List(db::switch::IdColumn, switch_ids),
+        )
+        .await
+        .map_err(|e| Status::internal(format!("failed to look up switches: {e}")))?
+    };
     let rack_ids: Vec<_> = switches
         .iter()
         .filter_map(|switch| switch.rack_id.clone())
@@ -836,12 +917,18 @@ async fn switch_firmware_statuses(
     let racks = if rack_ids.is_empty() {
         vec![]
     } else {
-        db::rack::find_by(
+        let racks = db::rack::find_by(
             api.pg_pool(),
             db::ObjectColumnFilter::List(db::rack::IdColumn, &rack_ids),
         )
         .await
-        .map_err(|e| Status::internal(format!("failed to look up switch racks: {e}")))?
+        .map_err(|e| Status::internal(format!("failed to look up switch racks: {e}")))?;
+        with_domain_maintenance(
+            &mut db::db_read::PgPoolReader::from(api.pg_pool().clone()),
+            racks,
+        )
+        .await
+        .map_err(|e| Status::internal(format!("failed to look up switch domains: {e}")))?
     };
 
     let switch_by_id: HashMap<_, _> = switches
@@ -5986,6 +6073,12 @@ async fn rack_firmware_statuses(
     )
     .await
     .map_err(|e| Status::internal(format!("failed to look up racks: {e}")))?;
+    let racks = with_domain_maintenance(
+        &mut db::db_read::PgPoolReader::from(api.pg_pool().clone()),
+        racks,
+    )
+    .await
+    .map_err(|e| Status::internal(format!("failed to look up rack domains: {e}")))?;
     let rack_by_id: HashMap<_, _> = racks
         .into_iter()
         .map(|rack| (rack.id.clone(), rack))
@@ -7285,7 +7378,9 @@ mod tests {
     #[test]
     fn rack_firmware_status_default_request_without_job_is_queued() {
         let mut rack = test_rack_with_job(None);
+        let requested_at = rack.updated + chrono::Duration::days(1);
         rack.config.maintenance_requested = Some(model::rack::MaintenanceScope {
+            requested_at: Some(requested_at),
             activities: vec![MaintenanceActivity::FirmwareUpgrade {
                 firmware_version: None,
                 components: vec![],
@@ -7298,7 +7393,28 @@ mod tests {
 
         assert_eq!(status.state, rpc::FirmwareUpdateState::FwStateQueued as i32);
         assert!(status.target_version.is_empty());
-        assert!(status.updated_at.is_some());
+        // The Domain request time, not the older rack row update.
+        assert_eq!(status.updated_at, Some(requested_at.into()));
+    }
+
+    #[test]
+    fn rack_firmware_status_power_shelf_only_request_is_not_queued() {
+        let mut rack = test_rack_with_job(None);
+        rack.config.maintenance_requested = Some(model::rack::MaintenanceScope {
+            power_shelf_ids: vec![carbide_uuid::power_shelf::PowerShelfId::new(
+                carbide_uuid::power_shelf::PowerShelfIdSource::Tpm,
+                [0; 32],
+                carbide_uuid::power_shelf::PowerShelfType::Rack,
+            )],
+            ..Default::default()
+        });
+
+        let status = rack_firmware_status(&rack);
+
+        assert_eq!(
+            status.state,
+            rpc::FirmwareUpdateState::FwStateUnknown as i32
+        );
     }
 
     /// Builds a failed device carrying the reason backend service reported for it.

@@ -29,6 +29,9 @@ fn unstarted() -> (TestDomain, LibvirtActor) {
             domain: "test-domain".into(),
             virtual_media_targets: Default::default(),
             restart_loads_persistent_definition: false,
+            virtual_media_timeout: None,
+            virtual_media_returns_when_queued: false,
+            reinsert_virtual_media_on_start: false,
         },
         stop.drop_guard(),
     );
@@ -241,6 +244,9 @@ async fn hpe_integrated_event_log_records_only_successful_backend_commands() {
                 domain: "test-domain".into(),
                 virtual_media_targets: Default::default(),
                 restart_loads_persistent_definition: false,
+                virtual_media_timeout: None,
+                virtual_media_returns_when_queued: false,
+                reinsert_virtual_media_on_start: false,
             },
             stop.clone().drop_guard(),
         );
@@ -329,6 +335,9 @@ impl StubDomain {
                 domain: "test-domain".into(),
                 virtual_media_targets: Default::default(),
                 restart_loads_persistent_definition,
+                virtual_media_timeout: None,
+                virtual_media_returns_when_queued: false,
+                reinsert_virtual_media_on_start: false,
             },
             stop.clone().drop_guard(),
         );
@@ -721,5 +730,403 @@ async fn aux_power_cycle_reports_a_failed_tray_power_cycle() {
             .await,
         Err(ActionError::Internal(_))
     ));
+    domain.stop().await;
+}
+
+#[test]
+fn a_usb_cd_override_boots_the_virtual_media_cd_like_cd() {
+    let devices = |duration, target: &str| {
+        override_boot_devices(&BootSourceOverride {
+            mode: Some("UEFI".to_owned()),
+            duration: Some(duration),
+            target: Some(target.to_owned()),
+        })
+        .map_err(|error| error.to_string())
+    };
+    for duration in [
+        BootSourceOverrideEnabled::Once,
+        BootSourceOverrideEnabled::Continuous,
+    ] {
+        assert_eq!(devices(duration, "UsbCd"), devices(duration, "Cd"));
+        assert_eq!(
+            devices(duration, "UsbCd"),
+            Ok(Some(&["cdrom", "hd"][..])),
+            "{duration:?}"
+        );
+    }
+    assert_eq!(
+        devices(BootSourceOverrideEnabled::Disabled, "UsbCd"),
+        Ok(Some(&["hd"][..]))
+    );
+    assert!(devices(BootSourceOverrideEnabled::Once, "Floppy").is_err());
+}
+
+#[tokio::test]
+async fn a_media_change_runs_under_the_virtual_media_deadline() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("hold-media"), "").unwrap();
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/libvirt/testdata/fake-virsh");
+    let uri = format!("test://{}", directory.path().display());
+    let virsh = Virsh {
+        path: &path,
+        uri: &uri,
+        domain: "test-domain",
+        media_timeout: Duration::from_millis(300),
+    };
+    let media = || VirshCommand::UpdateDevice {
+        xml: device_xml::DeviceXml::virtual_media("Cd", "sdb", &crate::VirtualMediaContents::Empty)
+            .unwrap(),
+        configuration: commands::DeviceConfiguration::LiveAndPersistent,
+    };
+    assert_eq!(virsh.deadline(&media()), Duration::from_millis(300));
+    assert_eq!(
+        virsh.deadline(&VirshCommand::DomainState),
+        VIRSH_COMMAND_TIMEOUT
+    );
+
+    let error = virsh.execute(media()).await.unwrap_err();
+    assert!(
+        error.to_string().contains("timed out after 300ms"),
+        "{error:#}"
+    );
+    std::fs::remove_file(directory.path().join("hold-media")).unwrap();
+    virsh.execute(media()).await.unwrap();
+}
+
+/// The drive reports the queued image while its import is held. A failed replacement
+/// must eject the old image before a later power command can boot from it.
+#[tokio::test]
+async fn a_queued_replacement_that_fails_ejects_the_previous_image_before_reset() {
+    let domain = StubDomain::start_with_media_options(true, false).await;
+    let hold = domain.directory.path().join("hold-media");
+    std::fs::write(&hold, "").unwrap();
+    let drive = domain.drive("Cd");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        domain.insert("Cd", "http://iso/os.iso"),
+    )
+    .await
+    .expect("InsertMedia waited for the queued import");
+    domain.commands_after(0, "media ").await;
+    let (_, body) = domain.request("GET", &drive, "").await;
+    assert_eq!(body["Inserted"], true);
+    assert_eq!(body["Image"], "http://iso/os.iso");
+    std::fs::remove_file(hold).unwrap();
+
+    domain.insert("Cd", "http://iso/fail.iso").await;
+    domain.reset("ForceRestart", "reset test-domain").await;
+    let log = domain.log();
+    assert_eq!(
+        media_changes(&log[..position(&log, "reset")]),
+        ["os.iso", "fail.iso", ""],
+    );
+    let (_, body) = domain.request("GET", &drive, "").await;
+    assert_eq!(body["Inserted"], false, "{body}");
+    domain.stop().await;
+}
+
+/// If the backend rejects an eject, a queued replacement or explicit eject must
+/// preserve the last confirmed image and its write policy.
+#[tokio::test]
+async fn a_failed_queued_eject_restores_the_last_confirmed_contents() {
+    let domain = StubDomain::start_with_media_options(true, false).await;
+    let drive = domain.drive("Cd");
+    let (status, _) = domain
+        .request(
+            "POST",
+            &format!("{drive}/Actions/VirtualMedia.InsertMedia"),
+            r#"{"Image":"http://iso/os.iso","WriteProtected":false}"#,
+        )
+        .await;
+    assert!(status.is_success(), "{status}");
+    drop(domain.callbacks.session().await.unwrap());
+    std::fs::write(domain.directory.path().join("fail-eject"), "").unwrap();
+
+    for (action, body, changes) in [
+        (
+            "InsertMedia",
+            r#"{"Image":"http://iso/fail.iso"}"#,
+            &["fail.iso", ""][..],
+        ),
+        ("EjectMedia", "{}", &[""][..]),
+    ] {
+        let before = domain.log().len();
+        let (status, _) = domain
+            .request(
+                "POST",
+                &format!("{drive}/Actions/VirtualMedia.{action}"),
+                body,
+            )
+            .await;
+        assert!(status.is_success(), "{status}");
+        drop(domain.callbacks.session().await.unwrap());
+        assert_eq!(media_changes(&domain.log()[before..]), changes, "{action}");
+        let (_, body) = domain.request("GET", &drive, "").await;
+        assert_eq!(body["Image"], "http://iso/os.iso", "{action}");
+        assert_eq!(body["WriteProtected"], false, "{action}");
+    }
+    domain.stop().await;
+}
+
+impl StubDomain {
+    /// A stub domain with the backend's two virtual media drives, `Cd` and `ConfigCd`.
+    async fn start_with_media(reinsert_virtual_media_on_start: bool) -> Self {
+        Self::start_with_media_options(false, reinsert_virtual_media_on_start).await
+    }
+
+    async fn start_with_media_options(
+        virtual_media_returns_when_queued: bool,
+        reinsert_virtual_media_on_start: bool,
+    ) -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        for (file, contents) in [("exit-code", "0"), ("release", ""), ("media-devices", "")] {
+            std::fs::write(directory.path().join(file), contents).unwrap();
+        }
+        let stop = CancellationToken::new();
+        let (actor, callbacks) = LibvirtActor::new(
+            Config {
+                state_file: None,
+                virsh_path: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("src/libvirt/testdata/fake-virsh"),
+                uri: format!("test://{}", directory.path().display()),
+                domain: "test-domain".into(),
+                virtual_media_targets: [
+                    ("Cd".to_owned(), "sdb".to_owned()),
+                    ("ConfigCd".to_owned(), "sdc".to_owned()),
+                ]
+                .into(),
+                restart_loads_persistent_definition: true,
+                virtual_media_timeout: None,
+                virtual_media_returns_when_queued,
+                reinsert_virtual_media_on_start,
+            },
+            stop.clone().drop_guard(),
+        );
+        let callbacks = Arc::new(callbacks);
+        let drive = |id: &'static str| crate::VirtualMediaDeviceConfig {
+            id: id.into(),
+            name: id.into(),
+            media_types: vec!["CD".into()],
+        };
+        let (router, state) = crate::machine_router(
+            &host_info(HardwareType::GenericAmi),
+            callbacks.clone(),
+            "test".into(),
+            false,
+            MachineRouterOptions {
+                virtual_media_devices: Some(vec![drive("Cd"), drive("ConfigCd")]),
+                ..Default::default()
+            },
+        );
+        let state = Arc::new(state);
+        let mut tasks = JoinSet::new();
+        actor.run(&state, &mut tasks, stop.clone()).await.unwrap();
+        Self {
+            directory,
+            router,
+            state,
+            callbacks,
+            stop,
+            tasks,
+        }
+    }
+
+    fn drive(&self, device_id: &str) -> String {
+        let system = self.state.system_state.primary_system_odata_id().unwrap();
+        format!("{system}/VirtualMedia/{device_id}")
+    }
+
+    async fn insert(&self, device_id: &str, image: &str) {
+        let (status, body) = self
+            .request(
+                "POST",
+                &format!("{}/Actions/VirtualMedia.InsertMedia", self.drive(device_id)),
+                &format!(r#"{{"Image": "{image}"}}"#),
+            )
+            .await;
+        assert!(status.is_success(), "{status}: {body}");
+    }
+
+    /// Sends a Redfish reset and returns the commands it ran, once `last` has run.
+    async fn reset(&self, reset_type: &str, last: &str) -> Vec<String> {
+        let before = self.log().len();
+        let system = self.state.system_state.primary_system_odata_id().unwrap();
+        let (status, _) = tokio::time::timeout(
+            Duration::from_secs(5),
+            self.request(
+                "POST",
+                &format!("{system}/Actions/ComputerSystem.Reset"),
+                &format!(r#"{{"ResetType":"{reset_type}"}}"#),
+            ),
+        )
+        .await
+        .expect("the reset answered once it was queued");
+        assert_eq!(status, StatusCode::OK);
+        self.commands_after(before, last).await
+    }
+
+    /// The commands run after the first `before`, once a command starting with `last` has run.
+    async fn commands_after(&self, before: usize, last: &str) -> Vec<String> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let commands = self.log()[before..].to_vec();
+                if commands.iter().any(|line| line.starts_with(last)) {
+                    return commands;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{last} did not run: {:?}", self.log()))
+    }
+}
+
+/// The media changes in `commands`, as the image each one inserts, or "" for an eject.
+fn media_changes(commands: &[String]) -> Vec<String> {
+    commands
+        .iter()
+        .filter_map(|line| line.strip_prefix("media "))
+        .map(|xml| {
+            ["os.iso", "config.iso", "fail.iso"]
+                .into_iter()
+                .find(|image| xml.contains(&format!("name=\"/{image}\"")))
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect()
+}
+
+fn position(commands: &[String], command: &str) -> usize {
+    commands
+        .iter()
+        .position(|line| line.starts_with(command))
+        .unwrap_or_else(|| panic!("{command} did not run: {commands:?}"))
+}
+
+/// With `reinsert_virtual_media_on_start`, a restart fetches each inserted URL medium again, in
+/// drive order, before it restarts the guest; without it, a restart changes no media.
+#[tokio::test]
+async fn a_restart_fetches_inserted_url_media_again_only_when_configured() {
+    for reinsert in [false, true] {
+        let domain = StubDomain::start_with_media(reinsert).await;
+        domain.insert("ConfigCd", "http://iso/config.iso").await;
+        domain.insert("Cd", "http://iso/os.iso").await;
+        let commands = domain.reset("ForceRestart", "reset test-domain").await;
+        if reinsert {
+            assert_eq!(
+                media_changes(&commands),
+                ["os.iso", "config.iso"],
+                "{commands:?}"
+            );
+            assert!(
+                commands.iter().rposition(|line| line.starts_with("media"))
+                    < Some(position(&commands, "reset")),
+                "the media are fetched before the restart: {commands:?}"
+            );
+        } else {
+            assert!(media_changes(&commands).is_empty(), "{commands:?}");
+        }
+        domain.stop().await;
+    }
+}
+
+/// Every command that starts the guest fetches the media again, after a power cycle has stopped
+/// it; a command that keeps the boot configuration its session prepared does not.
+#[tokio::test]
+async fn every_power_command_that_starts_the_guest_fetches_the_media_again() {
+    let domain = StubDomain::start_with_media(true).await;
+    domain.insert("Cd", "http://iso/os.iso").await;
+    let mut session = domain.callbacks.session().await.unwrap();
+    for (reset_type, order) in [
+        (
+            ResourceResetType::PowerCycle,
+            &["destroy", "media", "start"][..],
+        ),
+        (ResourceResetType::On, &["media", "start"][..]),
+        (ResourceResetType::GracefulRestart, &["media", "reboot"][..]),
+        (ResourceResetType::ForceRestart, &["media", "reset"][..]),
+    ] {
+        let before = domain.log().len();
+        session
+            .power(reset_type, SessionBootOrder::Apply)
+            .await
+            .unwrap();
+        let commands = domain.log()[before..].to_vec();
+        assert_eq!(
+            media_changes(&commands),
+            ["os.iso"],
+            "{reset_type:?}: {commands:?}"
+        );
+        let positions: Vec<_> = order
+            .iter()
+            .map(|command| position(&commands, command))
+            .collect();
+        assert!(positions.is_sorted(), "{reset_type:?}: {commands:?}");
+    }
+    let before = domain.log().len();
+    session
+        .power(ResourceResetType::ForceRestart, SessionBootOrder::Keep)
+        .await
+        .unwrap();
+    assert!(media_changes(&domain.log()[before..]).is_empty());
+    session
+        .power(ResourceResetType::ForceOff, SessionBootOrder::Apply)
+        .await
+        .unwrap();
+    assert!(media_changes(&domain.log()[before..]).is_empty());
+    drop(session);
+    domain.stop().await;
+}
+
+#[tokio::test]
+async fn a_restart_without_inserted_media_changes_no_media() {
+    let domain = StubDomain::start_with_media(true).await;
+    let commands = domain.reset("ForceRestart", "reset test-domain").await;
+    assert!(media_changes(&commands).is_empty(), "{commands:?}");
+    domain.stop().await;
+}
+
+/// The Reset response does not wait for the media to be fetched again.
+#[tokio::test]
+async fn a_reset_answers_before_the_media_are_fetched_again() {
+    let domain = StubDomain::start_with_media(true).await;
+    domain.insert("Cd", "http://iso/os.iso").await;
+    std::fs::write(domain.directory.path().join("hold-media"), "").unwrap();
+    let before = domain.log().len();
+    let system = domain.state.system_state.primary_system_odata_id().unwrap();
+    let (status, _) = tokio::time::timeout(
+        Duration::from_secs(5),
+        domain.request(
+            "POST",
+            &format!("{system}/Actions/ComputerSystem.Reset"),
+            r#"{"ResetType":"ForceRestart"}"#,
+        ),
+    )
+    .await
+    .expect("the reset waited for the media");
+    assert_eq!(status, StatusCode::OK);
+    domain.commands_after(before, "media").await;
+    assert!(!domain.log().iter().any(|line| line == "reset test-domain"));
+    std::fs::remove_file(domain.directory.path().join("hold-media")).unwrap();
+    domain.commands_after(before, "reset test-domain").await;
+    domain.stop().await;
+}
+
+/// A medium that cannot be fetched again is ejected and the drive reports empty, so the guest
+/// cannot boot a stale copy unreported; the restart still runs.
+#[tokio::test]
+async fn a_medium_that_cannot_be_fetched_again_is_ejected_before_the_restart() {
+    let domain = StubDomain::start_with_media(true).await;
+    domain.insert("Cd", "http://iso/os.iso").await;
+    std::fs::write(domain.directory.path().join("fail-media"), "").unwrap();
+    let commands = domain.reset("ForceRestart", "reset test-domain").await;
+    assert_eq!(media_changes(&commands), ["os.iso", ""], "{commands:?}");
+    assert!(
+        commands.iter().rposition(|line| line.starts_with("media"))
+            < Some(position(&commands, "reset")),
+        "{commands:?}"
+    );
+    let (_, body) = domain.request("GET", &domain.drive("Cd"), "").await;
+    assert_eq!(body["Inserted"], false, "{body}");
     domain.stop().await;
 }

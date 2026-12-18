@@ -86,6 +86,19 @@ func TestCreateTaskRuleHandler_Handle(t *testing.T) {
 	sample := testRuleSampleAPIRequest(site.ID.String())
 	emptyVersion := sample
 	emptyVersion.RuleDefinition.Version = ""
+	expectedSteps := []model.APITaskRuleSequenceStep{
+		{
+			ComponentType: "Compute",
+			Stage:         1,
+			MaxParallel:   4,
+			PreOperation:  []model.APITaskRuleActionConfig{},
+			MainOperation: model.APITaskRuleActionConfig{
+				Name:       "PowerControl",
+				Parameters: map[string]any{},
+			},
+			PostOperation: []model.APITaskRuleActionConfig{},
+		},
+	}
 	created := &flowv1.CreateOperationRuleResponse{Id: &flowv1.UUID{Id: uuid.New().String()}}
 
 	tests := []struct {
@@ -212,7 +225,7 @@ func TestCreateTaskRuleHandler_Handle(t *testing.T) {
 			assert.Equal(t, tt.mockResp.GetId().GetId(), got.ID)
 			assert.Equal(t, "rule-1", got.Name)
 			assert.Equal(t, "v1", got.RuleDefinition.Version)
-			assert.Equal(t, sample.RuleDefinition.Steps, got.RuleDefinition.Steps)
+			assert.Equal(t, expectedSteps, got.RuleDefinition.Steps)
 			assert.Equal(t, model.APIOperationTypePowerControl, got.OperationType)
 		})
 	}

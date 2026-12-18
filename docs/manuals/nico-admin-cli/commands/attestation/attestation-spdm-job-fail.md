@@ -10,8 +10,8 @@ attestation job
 ## SYNOPSIS
 
 ```text
-nico-admin-cli attestation spdm job fail [--sort-by]
-[-h|--help] <JOB_ID>
+nico-admin-cli attestation spdm job fail [-h|--help]
+<JOB_ID>
 ```
 
 ## DESCRIPTION
@@ -26,16 +26,6 @@ request does not undo a machine lifecycle transition that has already
 completed.
 
 ## OPTIONS
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

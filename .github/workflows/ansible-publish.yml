@@ -31,6 +31,25 @@ jobs:
     # NICo tags pre-release builds with suffixes (v2.4.0-rc.1, v2.5.0-pr).
     # Only final vX.Y.Z tags publish; pre-release tags skip this job.
     if: ${{ !contains(github.ref_name, '-') }}
+    # Serialize release publications: when two release tags are cut close
+    # together, the earlier release must finish publishing before the next
+    # release reads module history from Galaxy. Without this, a release can
+    # observe the previous release as not yet published and stamp its
+    # modules with the current version_added — a value Galaxy cannot
+    # correct later. Placed on the job (not the workflow) so pre-release
+    # tags — which match the trigger pattern but are skipped by the if
+    # above — never enter the group.
+    #
+    # Known limitation, accepted deliberately: a concurrency group retains
+    # only the single latest pending run, so a third tag pushed while one
+    # publication runs and another waits cancels the middle one, which
+    # must then be rerun manually (this workflow fully repairs reruns).
+    # GitHub's newer `queue: max` would keep every pending publication,
+    # but actionlint (v1.7.12, pinned in ansible-ci.yml) rejects the
+    # syntax; switch once a release supports it.
+    concurrency:
+      group: ansible-galaxy-publish
+      cancel-in-progress: false
     environment: ansible-galaxy-publish
     permissions:
       contents: write
@@ -46,9 +65,10 @@ jobs:
           python-version: '3.14'
 
       - name: Install dependencies
-        # Mirror ansible-ci.yml: the series matching the committed sanity
-        # ignores requires Python >= 3.12, and the published artifact must be
-        # built with the same ansible-core series CI validates.
+        # Mirror ansible-ci.yml: the series pinned by the generator's
+        # SANITY_IGNORE_ANSIBLE_VERSION requires Python >= 3.12, and the
+        # published artifact must be built with the same ansible-core series
+        # CI validates.
         run: |
           ANSIBLE_SERIES=$(sed -n "s/^SANITY_IGNORE_ANSIBLE_VERSION = '\([0-9][0-9.]*\)'.*/\1/p" contrib/tools/generate/backends/ansible.py)
           if [ -z "$ANSIBLE_SERIES" ]; then
@@ -71,6 +91,16 @@ jobs:
           echo "$VERSION" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' \
             || { echo "ERROR: tag must be strict semver (vX.Y.Z), got: $VERSION"; exit 1; }
 
+      - name: Generate collection scaffold
+        # galaxy.yml is an untracked build artifact: generate the scaffold
+        # first so the version stamp below has a file to stamp.
+        run: |
+          python3 contrib/tools/generate/generate.py \
+            --backend ansible \
+            --spec rest-api/openapi/spec.yaml \
+            --output contrib/ansible/plugins/modules \
+            --root .
+
       - name: Stamp release version in galaxy.yml and CHANGELOG.md
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -78,13 +108,36 @@ jobs:
           sed -i "s/^version:.*/version: $VERSION/" contrib/ansible/galaxy.yml
           sed -i "s/^## Unreleased.*/## v$VERSION/" contrib/ansible/CHANGELOG.md
 
+      - name: Collect released module history from Galaxy
+        # Module version_added must name only modules new since the
+        # previous release, and released modules must keep the version
+        # that first shipped them. Git history cannot answer either
+        # question: final release tags live on release/vX.Y branches that
+        # are never merged back into main. Galaxy is the publication
+        # record — release_history.py maps every module to the earliest
+        # published version that shipped it, excluding the version being
+        # built (so a repair rerun does not feed itself as history) and
+        # failing closed on any API error. The first collection release
+        # has no history and every module is new.
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          python3 contrib/tools/generate/release_history.py \
+            --collection nvidia/infra_controller \
+            --before "$VERSION" \
+            --output "${RUNNER_TEMP}/released-modules.json"
+
       - name: Generate Ansible collection modules
+        # Second run: galaxy.yml now carries the release version and the
+        # Galaxy history is in place, so version_added is correct for both
+        # new and previously released modules.
         run: |
           python3 contrib/tools/generate/generate.py \
             --backend ansible \
             --spec rest-api/openapi/spec.yaml \
             --output contrib/ansible/plugins/modules \
-            --root .
+            --root . \
+            --released-modules "${RUNNER_TEMP}/released-modules.json"
 
       - name: Build collection tarball
         working-directory: contrib/ansible

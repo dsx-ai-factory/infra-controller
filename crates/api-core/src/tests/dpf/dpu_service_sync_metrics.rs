@@ -23,7 +23,9 @@
 //! and what the cap on waiver checks does to a host beyond it.
 
 use carbide_instrument::testing::capture_logs_async;
-use carbide_uuid::machine::{MachineId, MachineIdSource, MachineType, PredictedHostMachineId};
+use carbide_uuid::machine::{
+    HostMachineId, MachineId, MachineIdSource, MachineType, PredictedHostMachineId,
+};
 use db::TransactionVending as _;
 use health_report::{
     HealthAlertClassification, HealthProbeAlert, HealthReport, HealthReportApplyMode,
@@ -31,7 +33,6 @@ use health_report::{
 use model::machine::slas::MachineSlaConfig;
 use model::machine::{InstanceState, MachineState, ManagedHostState, RetryInfo};
 use model::machine_pending_action::MachinePendingActionActor;
-use model::machine_pending_action::MachinePendingActionKind::DpuServiceSync;
 
 use super::dpu_service_sync::request_sync;
 use crate::dpu_service_sync_metrics::DpuServiceSyncHoldMonitor;
@@ -76,13 +77,17 @@ async fn backend_pid(pool: &sqlx::PgPool) -> i32 {
         .unwrap()
 }
 
-async fn complete_sync(pool: &sqlx::PgPool, host_id: &MachineId) {
+async fn complete_sync(pool: &sqlx::PgPool, host_id: &HostMachineId) {
     let mut conn = pool.acquire().await.unwrap();
+    let claim = db::machine_pending_action::claim_dpu_service_sync(&mut conn, host_id)
+        .await
+        .unwrap()
+        .expect("requested sync");
     assert!(
-        db::machine_pending_action::complete(
+        db::machine_pending_action::complete_dpu_service_sync(
             &mut conn,
             host_id,
-            DpuServiceSync,
+            claim,
             MachinePendingActionActor::AdminCli,
         )
         .await

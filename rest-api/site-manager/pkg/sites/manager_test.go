@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/NVIDIA/infra-controller/rest-api/site-manager/internal/authz"
 	"github.com/NVIDIA/infra-controller/rest-api/site-manager/internal/certmanager"
 	fakecrdclient "github.com/NVIDIA/infra-controller/rest-api/site-manager/pkg/client/clientset/versioned/fake"
 )
@@ -53,6 +54,7 @@ func TestNewSiteManager(t *testing.T) {
 				listenPort:     "0",
 				namespace:      "site-manager",
 				otpDuration:    time.Hour,
+				authorization:  authz.Config{Mode: authz.ModeDisabled},
 			}
 			done := make(chan error, 1)
 			go func() {
@@ -112,6 +114,7 @@ func TestNewSiteManager(t *testing.T) {
 				ingressHost:            "test-host",
 				namespace:              "site-manager",
 				otpDuration:            time.Hour,
+				authorization:          authz.Config{Mode: authz.ModeDisabled},
 			}, fakecrdclient.NewSimpleClientset())
 			require.NoError(t, err)
 			require.NotNil(t, manager)

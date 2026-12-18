@@ -267,8 +267,8 @@ fn render_candidates(report: &CandidatesReport) -> String {
         .machine_id
         .map(|id| id.to_string())
         .unwrap_or_default();
-    let _ = writeln!(out, "Boot-interface candidates for machine {machine_id}");
-    let _ = writeln!(out);
+    writeln!(out, "Boot-interface candidates for machine {machine_id}").ok();
+    writeln!(out).ok();
 
     let mut table = Table::new();
     table.set_titles(Row::new(
@@ -326,7 +326,7 @@ fn render_candidates(report: &CandidatesReport) -> String {
             ]));
         }
     }
-    let _ = write!(out, "{table}");
+    write!(out, "{table}").ok();
 
     // Summary: each pick on its own line, then divergence. Every pick renders
     // whatever halves of its boot pair are recorded -- the MAC plus the
@@ -344,7 +344,7 @@ fn render_candidates(report: &CandidatesReport) -> String {
         Some(CandidateSource::Predicted) => " (from a prediction -- not yet leased)",
         None => "",
     };
-    let _ = writeln!(
+    writeln!(
         out,
         "\n{:<summary_width$} {}{}",
         "Current boot interface:",
@@ -353,8 +353,9 @@ fn render_candidates(report: &CandidatesReport) -> String {
             report.current_boot_interface_id.as_deref(),
         ),
         current_source,
-    );
-    let _ = writeln!(
+    )
+    .ok();
+    writeln!(
         out,
         "{:<summary_width$} {}",
         "Default (auto) pick:",
@@ -362,7 +363,8 @@ fn render_candidates(report: &CandidatesReport) -> String {
             report.default_boot_interface_mac.as_deref(),
             report.default_boot_interface_id.as_deref(),
         ),
-    );
+    )
+    .ok();
     // The pre-first-lease story only matters while predictions exist.
     let predictions: Vec<_> = report
         .candidates
@@ -379,7 +381,7 @@ fn render_candidates(report: &CandidatesReport) -> String {
             && !predictions.iter().any(|p| p.primary_interface);
         match (&report.predicted_boot_interface_mac, refusal_visible) {
             (Some(_), _) => {
-                let _ = writeln!(
+                writeln!(
                     out,
                     "{:<summary_width$} {}",
                     "Predicted pick:",
@@ -387,23 +389,25 @@ fn render_candidates(report: &CandidatesReport) -> String {
                         report.predicted_boot_interface_mac.as_deref(),
                         report.predicted_boot_interface_id.as_deref(),
                     )
-                );
+                )
+                .ok();
             }
             (None, false) => {
-                let _ = writeln!(out, "{:<summary_width$} -", "Predicted pick:");
+                writeln!(out, "{:<summary_width$} -", "Predicted pick:").ok();
             }
             (None, true) => {
-                let _ = writeln!(
+                writeln!(
                     out,
                     "{:<summary_width$} none -- multiple predictions and none declared \
                      primary, so the system refuses to guess (declare one via the expected \
                      machine's `interfaces[].primary`)",
                     "Predicted pick:",
-                );
+                )
+                .ok();
             }
         }
     }
-    let _ = writeln!(
+    writeln!(
         out,
         "{:<summary_width$} {}",
         "Explored default(s):",
@@ -417,19 +421,22 @@ fn render_candidates(report: &CandidatesReport) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         },
-    );
-    let _ = writeln!(
+    )
+    .ok();
+    writeln!(
         out,
         "{:<summary_width$} {}",
         "Stores diverge on boot MAC:", report.divergent,
-    );
-    let _ = writeln!(
+    )
+    .ok();
+    writeln!(
         out,
         "{:<summary_width$} {}",
         "Desired selection source:",
         report.desired_selection_source.as_deref().unwrap_or("-"),
-    );
-    let _ = writeln!(
+    )
+    .ok();
+    writeln!(
         out,
         "{:<summary_width$} {}",
         "Selection updated at:",
@@ -437,7 +444,8 @@ fn render_candidates(report: &CandidatesReport) -> String {
             .desired_selection_updated_at
             .as_deref()
             .unwrap_or("-"),
-    );
+    )
+    .ok();
 
     out
 }

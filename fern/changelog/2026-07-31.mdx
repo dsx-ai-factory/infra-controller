@@ -9,13 +9,13 @@ NICo v2.0 expands bare-metal lifecycle management with built-in NTP, broader har
 Before upgrading an existing deployment, review the REST API database migration requirements below.
 
 <Warning title="Upgrade note: REST database consolidation">
-The NICo REST API database has moved from a standalone PostgreSQL instance to the shared Zalando-managed `nico-pg-cluster`. A new `nico_rest` database and `nico-rest.nico` user are provisioned automatically (gated on `rest.enabled: true`). Database credentials are now synced by External Secrets Operator as the `nico-rest-pg-creds` secret in the `nico-rest` namespace, replacing the former `db-creds` secret.
+The NICo REST API database has moved from a standalone PostgreSQL instance to the shared Zalando-managed `nico-pg-cluster`. A new `nico_rest` database and `nico-rest.nico` user are provisioned automatically (gated on `rest.enabled: true`). Database credentials are now synced by External Secrets Operator into the `nico-rest-pg-creds` Secret in the `nico-rest` namespace. Setup uses those credentials to populate the REST chart's `db-creds` Secret.
 
 To upgrade from v0.x, do the following:
 
-1. Back up the REST database from the old standalone PostgreSQL pod.
 1. Run `./setup.sh --skip-rest` to provision the prerequisites and External Secrets without starting the REST chart or its migration job.
-1. Quiesce all writes to the existing REST API.
+1. Quiesce all writes to the old REST database and keep them paused through cutover.
+1. Back up the quiesced REST database from the old standalone PostgreSQL pod.
 1. Restore the backup into `nico_rest` on `nico-pg-cluster`.
 1. Rerun `./setup.sh` without `--skip-rest`.
 
@@ -24,13 +24,13 @@ To upgrade from v0.x, do the following:
 
 ### NTP service
 
-NICo now ships a built-in NTP service. The `nico-ntp` subchart deploys a 3-replica [chrony](https://chrony-project.org/) StatefulSet, each replica exposed on its own MetalLB LoadBalancer VIP so DPUs have a stable, site-local clock source. The Kea DHCP hook advertises these VIPs to DPUs as DHCP option 42 NTP servers.
+NICo now ships a built-in NTP service. The `nico-ntp` subchart deploys a 3-replica [chrony](https://chrony-project.org/) StatefulSet. You can expose each replica on its own MetalLB LoadBalancer VIP for a stable, site-local clock source. The Kea DHCP hook advertises the configured VIPs to DPUs as DHCP option 42 NTP servers.
 
-Enable the service by setting `nico-ntp.externalService.enabled: true`, assigning three VIPs via `nico-ntp.externalService.perPodAnnotations`, and setting `nico-dhcp.config.kea.hookParameters.ntpServer` to the same VIPs (comma-separated). Enterprise NTP servers in `siteConfig.ntp_servers` continue to be used for BMC pre-ingestion time sync and can coexist with `nico-ntp`. Upstream NTP peers default to `time1.google.com` through `time4.google.com`; override via `nico-ntp.ntp.upstreamServers` for air-gapped environments.
+To expose the service to DPUs, set `nico-ntp.externalService.enabled: true`, assign three VIPs via `nico-ntp.externalService.perPodAnnotations`, and set `nico-dhcp.config.kea.hookParameters.ntpServer` to the same VIPs (comma-separated). Enterprise NTP servers in `siteConfig.ntp_servers` continue to be used for BMC pre-ingestion time sync and can coexist with `nico-ntp`. Upstream NTP peers default to `time1.google.com` through `time4.google.com`; override via `nico-ntp.ntp.upstreamServers` for air-gapped environments.
 
 ### NVSwitch credential rotation
 
-The Vault policy for the `nico-vault-policy` role now includes full access to the `switch_nvos` credential paths, enabling automated NVSwitch NVOS credential rotation. `secret/data/switch_nvos/*` gains create, read, patch, list, update, and delete; `secret/metadata/switch_nvos/*` gains list, read, and delete; `secret/destroy/switch_nvos/*` gains update (KV v2 destroys versions via update, not delete). No operator action is required — the policy is applied automatically by `setup.sh` on install or upgrade.
+`setup.sh` grants NICo access to `switch_nvos` data and metadata under the configured Vault KV mount (`secrets` by default). In v2.0.0, the shipped policy grants `delete` on the `destroy/switch_nvos/*` path. Vault KV v2 requires `update` there to destroy credential versions. [v2.0.0 policy](https://github.com/dsx-ai-factory/infra-controller/blob/v2.0.0/helm-prereqs/templates/vault-config-job.yaml#L257-L265)
 
 ### Networking & DNS
 

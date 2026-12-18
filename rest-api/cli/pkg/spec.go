@@ -92,6 +92,7 @@ func (t *SchemaType) UnmarshalYAML(value *yaml.Node) error {
 }
 
 type Schema struct {
+	OneOf      []*Schema          `yaml:"oneOf"`
 	Ref        string             `yaml:"$ref"`
 	Type       SchemaType         `yaml:"type"`
 	Format     string             `yaml:"format"`
@@ -138,6 +139,23 @@ func (s *Spec) ResolveSchema(schema *Schema) *Schema {
 		return s.ResolveRef(schema.Ref)
 	}
 	return schema
+}
+
+// isObjectBodyField includes OpenAPI's nullable object form (oneOf object and null).
+func (s *Spec) isObjectBodyField(schema *Schema) bool {
+	if schema.Type == "object" {
+		return true
+	}
+	if len(schema.OneOf) != 2 {
+		return false
+	}
+	first := s.ResolveSchema(schema.OneOf[0])
+	second := s.ResolveSchema(schema.OneOf[1])
+	if first == nil || second == nil {
+		return false
+	}
+	return (first.Type == "object" && second.Type == "null") ||
+		(first.Type == "null" && second.Type == "object")
 }
 
 func (s *Spec) RequestBodySchema(op *Operation) *Schema {

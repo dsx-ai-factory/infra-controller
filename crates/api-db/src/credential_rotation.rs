@@ -75,7 +75,7 @@ use chrono::{DateTime, Duration, Utc};
 use mac_address::MacAddress;
 use sqlx::PgConnection;
 
-use crate::db_read::DbReader;
+use crate::db_read::{AsDbReader, DbReader};
 use crate::{ConditionalWrite, DatabaseError};
 
 /// Backoff floor: the first failed rotation attempt quarantines the device for
@@ -222,6 +222,49 @@ pub async fn mark_device_rotating_to_version(
         .await
         .map(|_| ())
         .map_err(|e| DatabaseError::query(query, e))
+}
+
+/// Stage the prepared key in the handout transaction. A competing rotation may
+/// already hold the credential. Keep its stage and let Scout retry a stale batch.
+pub async fn try_stage_lockdown_ikm(
+    conn: &mut PgConnection,
+    mac: MacAddress,
+    version: i32,
+    allow_new_stage: impl FnOnce(Option<i32>) -> bool,
+) -> Result<bool, DatabaseError> {
+    let query = "SELECT current_version, rotating_to_version FROM device_credential_rotation
+                 WHERE device_mac=$1 AND credential_type='lockdown_ikm' FOR UPDATE NOWAIT";
+    let current: Option<(Option<i32>, Option<i32>)> = sqlx::query_as(query)
+        .bind(mac)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    match current {
+        Some((_, Some(staged))) => Ok(staged == version),
+        _ if !allow_new_stage(current.and_then(|(confirmed, _)| confirmed)) => Ok(false),
+        Some((_, None)) => {
+            mark_device_rotating_to_version(
+                conn,
+                mac,
+                CredentialRotationType::LockdownIkm,
+                version,
+            )
+            .await?;
+            Ok(true)
+        }
+        None => {
+            // First lock. If another writer just inserted a row, retry from its state.
+            let query = "INSERT INTO device_credential_rotation (device_mac, credential_type, rotating_to_version)
+                         VALUES ($1, 'lockdown_ikm', $2) ON CONFLICT (device_mac, credential_type) DO NOTHING";
+            let result = sqlx::query(query)
+                .bind(mac)
+                .bind(version)
+                .execute(conn)
+                .await
+                .map_err(|error| DatabaseError::query(query, error))?;
+            Ok(result.rows_affected() == 1)
+        }
+    }
 }
 
 /// `NoStagedCredentialRotation` means the device row is missing or has no
@@ -809,13 +852,10 @@ pub async fn nvos_credential_source_gaps(
 /// otherwise (including "not yet established", `current_version IS NULL`).
 /// Errors with [`DatabaseError::MissingSitewideRotationTarget`] when no target
 /// row exists.
-pub async fn rotation_status<DB>(
+pub async fn rotation_status<DB: AsDbReader>(
     conn: &mut DB,
     credential_type: CredentialRotationType,
-) -> Result<RotationStatus, DatabaseError>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> Result<RotationStatus, DatabaseError> {
     if credential_type == CredentialRotationType::Nvos {
         return nvos_rotation_status(conn).await;
     }
@@ -842,7 +882,7 @@ where
 
     let counts = sqlx::query_as::<_, RotationCounts>(counts_query)
         .bind(credential_type)
-        .fetch_optional(&mut *conn)
+        .fetch_optional(conn.as_db_reader())
         .await
         .map_err(|e| DatabaseError::query(counts_query, e))?
         .ok_or(DatabaseError::MissingSitewideRotationTarget(
@@ -854,7 +894,7 @@ where
                       ORDER BY device_mac";
     let quarantined_device_macs = sqlx::query_scalar::<_, String>(macs_query)
         .bind(credential_type)
-        .fetch_all(&mut *conn)
+        .fetch_all(conn.as_db_reader())
         .await
         .map_err(|e| DatabaseError::query(macs_query, e))?;
 
@@ -875,10 +915,9 @@ where
 /// convergence. Every live switch counts once; a switch without a BMC MAC or
 /// actionable credential remains pending until its inventory is corrected or it
 /// is removed from the live set.
-async fn nvos_rotation_status<DB>(conn: &mut DB) -> Result<RotationStatus, DatabaseError>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+async fn nvos_rotation_status<DB: AsDbReader>(
+    conn: &mut DB,
+) -> Result<RotationStatus, DatabaseError> {
     let counts_query = "WITH live_devices AS ( \
                             SELECT id AS switch_id, bmc_mac_address AS device_mac \
                             FROM switches \
@@ -905,7 +944,7 @@ where
 
     let counts = sqlx::query_as::<_, RotationCounts>(counts_query)
         .bind(CredentialRotationType::Nvos)
-        .fetch_optional(&mut *conn)
+        .fetch_optional(conn.as_db_reader())
         .await
         .map_err(|e| DatabaseError::query(counts_query, e))?
         .ok_or(DatabaseError::MissingSitewideRotationTarget(
@@ -923,7 +962,7 @@ where
 
     let quarantined_device_macs = sqlx::query_scalar::<_, String>(macs_query)
         .bind(CredentialRotationType::Nvos)
-        .fetch_all(&mut *conn)
+        .fetch_all(conn.as_db_reader())
         .await
         .map_err(|e| DatabaseError::query(macs_query, e))?;
 

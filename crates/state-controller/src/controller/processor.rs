@@ -864,7 +864,7 @@ async fn process_object<IO: StateControllerIO>(
                 .map_err(StateHandlerError::from_transaction)?;
         } else if !matches!(handler_outcome, Ok(StateHandlerOutcome::Deleted { .. })) {
             // Whatever is the reason, outcome must be stored in db.
-            let _ = txn.rollback().await;
+            txn.rollback().await.ok();
             let mut txn = database
                 .txn_begin()
                 .await

@@ -232,6 +232,9 @@ func (m *Manager) ensureRackOperable(
 	return m.readiness.WaitForRackHostsReady(ctx, rackIDs, op)
 }
 
+// SupportsPowerCredentialOverrides marks the manager's direct NICo power path.
+func (m *Manager) SupportsPowerCredentialOverrides() {}
+
 // PowerControl performs power operations on NVLink switches via NICo's
 // ComponentPowerControl RPC.
 func (m *Manager) PowerControl(
@@ -272,6 +275,7 @@ func (m *Manager) PowerControl(
 	req := &corev1.ComponentPowerControlRequest{
 		Action:                action,
 		BypassStateController: info.OverrideReadinessCheck,
+		CredentialOverrides:   info.CredentialOverrides,
 	}
 	if target.UsesMACAddresses() {
 		req.Target = &corev1.ComponentPowerControlRequest_SwitchBmcMacs{
@@ -287,14 +291,9 @@ func (m *Manager) PowerControl(
 		return err
 	}
 	resp, err := m.nicoClient.ComponentPowerControl(ctx, req)
+	err = nicoprovider.PowerControlResult(resp, err, target.UsesMACAddresses(), info.CredentialOverrides != nil)
 	if err != nil {
-		return fmt.Errorf("ComponentPowerControl failed: %w", err)
-	}
-
-	for _, r := range resp.GetResults() {
-		if r.GetStatus() != corev1.ComponentManagerStatusCode_COMPONENT_MANAGER_STATUS_CODE_SUCCESS {
-			return fmt.Errorf("power control failed for %s: %s", nicoprovider.ResultIdentifier(r, target.UsesMACAddresses()), r.GetError())
-		}
+		return err
 	}
 
 	log.Info().Msgf("NVSwitch power control %s on %s completed via NICo",

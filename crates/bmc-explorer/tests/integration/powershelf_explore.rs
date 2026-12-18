@@ -17,6 +17,7 @@
 use bmc_explorer::{Error, nv_generate_exploration_report};
 use bmc_mock::injection::{Action, Rule, Selector};
 use bmc_mock::test_support;
+use carbide_network::ip::IpAddressFamily;
 use model::site_explorer::{EndpointType, PowerState};
 use serde_json::json;
 use tokio::test;
@@ -148,9 +149,40 @@ async fn explore_delta_power_shelf() {
     assert!(
         report
             .machine_setup_status
-            .as_ref()
-            .is_some_and(|status| !status.diffs.is_empty() || status.is_done),
-        "machine setup status must be present and structurally valid"
+            .expect("shelf setup status")
+            .is_done
+    );
+}
+
+/// A successful shelf inventory must not satisfy an explicit host boot
+/// request. Even without a supplied NIC, IPv6 HTTP is not ready.
+#[test]
+async fn synthesized_shelf_cannot_verify_ipv6_boot() {
+    let h = test_support::delta_powershelf_bmc().await;
+    let config = bmc_explorer::Config {
+        boot_address_family: IpAddressFamily::Ipv6,
+        ..common::explorer_config()
+    };
+    let report = nv_generate_exploration_report(h.service_root, &config)
+        .await
+        .expect("shelf inventory");
+    assert_eq!(report.systems[0].id, "chassis");
+    let status = report.machine_setup_status.expect("shelf setup status");
+    assert!(!status.is_done);
+    let [diff] = status.diffs.as_slice() else {
+        panic!("unexpected shelf diffs: {:?}", status.diffs)
+    };
+    assert_eq!(
+        (
+            diff.key.as_str(),
+            diff.expected.as_str(),
+            diff.actual.as_str()
+        ),
+        (
+            "boot_first",
+            "IPv6 HTTP",
+            "IPv6 HTTP boot verification is not supported"
+        )
     );
 }
 

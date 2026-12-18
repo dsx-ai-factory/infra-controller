@@ -29,10 +29,11 @@ use super::args::Args;
 use crate::cfg::cli_options::SortField;
 use crate::errors::{CarbideCliError, CarbideCliResult};
 use crate::rpc::ApiClient;
-use crate::table_utils::ColumnWidths;
+use crate::table_utils::{ColumnWidths, wrap_line};
 use crate::{async_write_table_as_csv, async_writeln};
 
 const UNKNOWN: &str = "Unknown";
+const STATE_LINE_WIDTH: usize = 50;
 
 #[derive(Default, Serialize)]
 struct ManagedHostOutputWrapper {
@@ -52,6 +53,7 @@ struct ManagedHostOutputOptions {
     has_maintenance: bool,
     show_quarantine_reason: bool,
     single_host_detail_view: bool,
+    wrap_state: bool,
 }
 
 macro_rules! concat_host_and_dpu_props {
@@ -108,7 +110,22 @@ fn build_row(src: ManagedHostOutputWrapper, headers: &[&str], widths: &ColumnWid
         if index != 0 {
             state.push('\n');
         }
-        if let Some((name, details)) = observed_state.split_once(' ') {
+        if src.options.wrap_state {
+            const INDENT: &str = "  ";
+            let (name, details) = observed_state
+                .split_once(char::is_whitespace)
+                .unwrap_or((observed_state, ""));
+            state.push_str(&wrap_line(name, STATE_LINE_WIDTH));
+            if !details.is_empty() {
+                for line in details.split('\n') {
+                    for wrapped in wrap_line(line, STATE_LINE_WIDTH - INDENT.len()).split('\n') {
+                        state.push('\n');
+                        state.push_str(INDENT);
+                        state.push_str(wrapped);
+                    }
+                }
+            }
+        } else if let Some((name, details)) = observed_state.split_once(' ') {
             state.push_str(name);
             state.push('\n');
             for (detail_index, detail) in details.split(", ").enumerate() {
@@ -639,6 +656,9 @@ pub(super) async fn show(
         has_maintenance: args.fix,
         show_quarantine_reason: args.quarantine,
         single_host_detail_view: !show_all_machines,
+        wrap_state: args.machine.is_none()
+            && output_format == OutputFormat::AsciiTable
+            && args.width.max_width.is_empty(),
     };
     let widths = args.width.widths();
     if let Some(message) = widths.describe_unmatched_columns(&headers_for(&output_options)) {

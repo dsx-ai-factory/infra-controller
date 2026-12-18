@@ -28,6 +28,9 @@ pub(super) async fn decommission(api_client: &ApiClient, args: Args) -> CarbideC
             machine_id: Some(args.machine_id),
         })
         .await?;
-    println!("Started decommissioning managed host {}.", args.machine_id);
+    println!(
+        "Decommissioning request accepted for managed host {}.",
+        args.machine_id
+    );
     Ok(())
 }

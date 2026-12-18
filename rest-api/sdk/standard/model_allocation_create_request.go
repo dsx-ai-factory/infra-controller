@@ -33,7 +33,7 @@ type AllocationCreateRequest struct {
 	// ID of the Site where resources should be allocated
 	SiteId string `json:"siteId"`
 	// List of Allocation Constraint objects
-	AllocationConstraints []AllocationConstraintCreateRequest `json:"allocationConstraints,omitempty"`
+	AllocationConstraints []AllocationConstraintCreateRequest `json:"allocationConstraints"`
 }
 
 type _AllocationCreateRequest AllocationCreateRequest
@@ -42,11 +42,12 @@ type _AllocationCreateRequest AllocationCreateRequest
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewAllocationCreateRequest(name string, tenantId string, siteId string) *AllocationCreateRequest {
+func NewAllocationCreateRequest(name string, tenantId string, siteId string, allocationConstraints []AllocationConstraintCreateRequest) *AllocationCreateRequest {
 	this := AllocationCreateRequest{}
 	this.Name = name
 	this.TenantId = tenantId
 	this.SiteId = siteId
+	this.AllocationConstraints = allocationConstraints
 	return &this
 }
 
@@ -173,34 +174,26 @@ func (o *AllocationCreateRequest) SetSiteId(v string) {
 	o.SiteId = v
 }
 
-// GetAllocationConstraints returns the AllocationConstraints field value if set, zero value otherwise.
+// GetAllocationConstraints returns the AllocationConstraints field value
 func (o *AllocationCreateRequest) GetAllocationConstraints() []AllocationConstraintCreateRequest {
-	if o == nil || IsNil(o.AllocationConstraints) {
+	if o == nil {
 		var ret []AllocationConstraintCreateRequest
 		return ret
 	}
+
 	return o.AllocationConstraints
 }
 
-// GetAllocationConstraintsOk returns a tuple with the AllocationConstraints field value if set, nil otherwise
+// GetAllocationConstraintsOk returns a tuple with the AllocationConstraints field value
 // and a boolean to check if the value has been set.
 func (o *AllocationCreateRequest) GetAllocationConstraintsOk() ([]AllocationConstraintCreateRequest, bool) {
-	if o == nil || IsNil(o.AllocationConstraints) {
+	if o == nil {
 		return nil, false
 	}
 	return o.AllocationConstraints, true
 }
 
-// HasAllocationConstraints returns a boolean if a field has been set.
-func (o *AllocationCreateRequest) HasAllocationConstraints() bool {
-	if o != nil && !IsNil(o.AllocationConstraints) {
-		return true
-	}
-
-	return false
-}
-
-// SetAllocationConstraints gets a reference to the given []AllocationConstraintCreateRequest and assigns it to the AllocationConstraints field.
+// SetAllocationConstraints sets field value
 func (o *AllocationCreateRequest) SetAllocationConstraints(v []AllocationConstraintCreateRequest) {
 	o.AllocationConstraints = v
 }
@@ -221,36 +214,11 @@ func (o AllocationCreateRequest) ToMap() (map[string]interface{}, error) {
 	}
 	toSerialize["tenantId"] = o.TenantId
 	toSerialize["siteId"] = o.SiteId
-	if !IsNil(o.AllocationConstraints) {
-		toSerialize["allocationConstraints"] = o.AllocationConstraints
-	}
+	toSerialize["allocationConstraints"] = o.AllocationConstraints
 	return toSerialize, nil
 }
 
 func (o *AllocationCreateRequest) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"name",
-		"tenantId",
-		"siteId",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varAllocationCreateRequest := _AllocationCreateRequest{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -263,6 +231,39 @@ func (o *AllocationCreateRequest) UnmarshalJSON(data []byte) (err error) {
 	*o = AllocationCreateRequest(varAllocationCreateRequest)
 
 	return err
+}
+
+func (o *AllocationCreateRequest) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"name",
+		"tenantId",
+		"siteId",
+		"allocationConstraints",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into AllocationCreateRequest")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varAllocationCreateRequest := _AllocationCreateRequest{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varAllocationCreateRequest)
+	if err != nil {
+		return err
+	}
+
+	*o = AllocationCreateRequest(varAllocationCreateRequest)
+	return nil
 }
 
 type NullableAllocationCreateRequest struct {

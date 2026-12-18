@@ -10,6 +10,66 @@ use prost::Message as _;
 use rpc::forge::{self, ExpectedInterface, ExpectedInterfaceRole, ExpectedMachine};
 use support::{Exchange, assert_success, run_command};
 
+/// Runs the public removal commands against mock Core to verify operators see
+/// the blocking MACs through the RPC status and the CLI's error context.
+#[tokio::test]
+async fn expected_machine_removal_prints_core_blockers() {
+    let replacement = tempfile::NamedTempFile::new().expect("create replacement file");
+    std::fs::write(replacement.path(), r#"{"expected_machines":[]}"#)
+        .expect("write empty replacement");
+    let filename = replacement.path().to_str().expect("UTF-8 replacement path");
+    let mac = "00:11:22:33:44:55";
+    let diagnostic = "cannot remove expected machines: these BMC MACs still have a machine or explored endpoint: ";
+    for (args, method, request, context, blockers) in [
+        // Single deletion reports the one selected BMC MAC.
+        (
+            vec!["expected-machine", "delete", mac],
+            "/forge.Forge/DeleteExpectedMachine",
+            forge::ExpectedMachineRequest {
+                bmc_mac_address: mac.into(),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+            "delete expected machine",
+            mac,
+        ),
+        // Replacement wraps the RPC failure in an eyre report inside CarbideCliError.
+        (
+            vec!["expected-machine", "replace-all", "--filename", filename],
+            "/forge.Forge/ReplaceAllExpectedMachines",
+            forge::ExpectedMachineList::default().encode_to_vec(),
+            "replace expected machine inventory",
+            "00:11:22:33:44:55, 00:11:22:33:44:66",
+        ),
+        // Normal erase still calls the original Empty RPC and prints its refusal.
+        (
+            vec!["expected-machine", "erase", "--confirm"],
+            "/forge.Forge/DeleteAllExpectedMachines",
+            vec![],
+            "erase expected machines",
+            "00:11:22:33:44:55, 00:11:22:33:44:66",
+        ),
+    ] {
+        let core_message = format!("{diagnostic}{blockers}");
+        let output = run_command(
+            &args,
+            None,
+            vec![Exchange {
+                method,
+                request,
+                response: Err(tonic::Status::failed_precondition(core_message.clone())),
+            }],
+        )
+        .await;
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8(output.stderr).expect("UTF-8 CLI error");
+        // Check the displayed error chain, so a tracing warning alone cannot pass.
+        let (_, report) = stderr.split_once("Error:").expect(&stderr);
+        assert!(report.contains(context), "{stderr}");
+        assert!(report.contains(&core_message), "{stderr}");
+    }
+}
+
 /// List output exposes reservations for each DPU without displaying OS addresses
 /// as loopbacks, and leaves the cell empty for machines without reservations.
 #[tokio::test]
@@ -52,6 +112,7 @@ async fn loopback_show_displays_mac_and_reserved_addresses() {
                 method: "/forge.Forge/GetAllExpectedMachines",
                 request: vec![],
                 response: Ok(forge::ExpectedMachineList {
+                    allow_delete_with_actual_inventory: false,
                     expected_machines: vec![
                         ExpectedMachine {
                             bmc_mac_address: "00:11:22:33:44:55".to_string(),
@@ -115,6 +176,7 @@ async fn loopback_show_json_uses_interface_entries() {
             method: "/forge.Forge/GetAllExpectedMachines",
             request: vec![],
             response: Ok(forge::ExpectedMachineList {
+                allow_delete_with_actual_inventory: false,
                 expected_machines: vec![ExpectedMachine {
                     host_nics: vec![ExpectedInterface {
                         mac_address: Some("02:00:00:00:20:01".to_string()),
@@ -132,6 +194,8 @@ async fn loopback_show_json_uses_interface_entries() {
     assert_success(&output);
     let output: serde_json::Value =
         serde_json::from_slice(&output.stdout).expect("JSON CLI output");
+    // The override flag is request-only and must not appear in exports.
+    assert!(output.get("allow_delete_with_actual_inventory").is_none());
     let interfaces = output["expected_machines"][0]["interfaces"]
         .as_array()
         .expect("interface list");
@@ -199,6 +263,7 @@ async fn loopback_patch_examples_send_replacement_intent() {
                 Exchange {
                     method: "/forge.Forge/GetExpectedMachine",
                     request: forge::ExpectedMachineRequest {
+                        allow_delete_with_actual_inventory: false,
                         bmc_mac_address: mac.to_string(),
                         id: None,
                     }

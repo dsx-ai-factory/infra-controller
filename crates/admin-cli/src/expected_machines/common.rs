@@ -121,6 +121,31 @@ where
         .transpose()
 }
 
+/// Accept the named BMC policy in authored inventory and the numeric policy
+/// emitted by `nico-admin-cli --format json expected-machine show`.
+/// Unknown numbers must not become Auto.
+fn deserialize_bmc_allocation<'de, D>(
+    deserializer: D,
+) -> Result<Option<rpc::forge::BmcIpAllocationType>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum AllocationInput {
+        Name(rpc::forge::BmcIpAllocationType),
+        Number(i32),
+    }
+    Option::<AllocationInput>::deserialize(deserializer)?
+        .map(|value| match value {
+            AllocationInput::Name(policy) => Ok(policy),
+            AllocationInput::Number(policy) => {
+                rpc::forge::BmcIpAllocationType::try_from(policy).map_err(serde::de::Error::custom)
+            }
+        })
+        .transpose()
+}
+
 /// Admin-CLI JSON shape for `replace-all` and file-based `update`.
 #[derive(Debug, Deserialize)]
 pub(crate) struct ExpectedMachineJson {
@@ -163,7 +188,7 @@ pub(crate) struct ExpectedMachineJson {
     /// Per-host control over how this BMC's IP is assigned and retained. None ==
     /// the server default (`Auto`), which resolves to `fixed` when a
     /// `bmc_ip_address` is set and `retained` when it isn't.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_bmc_allocation")]
     pub(crate) bmc_ip_allocation: Option<rpc::forge::BmcIpAllocationType>,
     /// Per-host lifecycle profile for settings that affect state-machine progression.
     #[serde(default)]
@@ -191,8 +216,8 @@ pub(crate) struct HostLifecycleProfile {
     #[serde(default)]
     pub(crate) disable_lockdown: Option<bool>,
     /// If true, designates the machine to retain its HBN configuration on boot.
-    /// Requires that DPU BMC, DPU OS, and host DPU interfaces be marked
-    /// as retain or fixed.
+    /// Requires Fixed, Retained, or Preserved management addresses for the host
+    /// BMC and attached DPU OS/BMC. Learned addresses need initial DHCP first.
     #[serde(default)]
     pub(crate) retain_hbn_config_on_boot: Option<bool>,
 }
@@ -406,13 +431,14 @@ mod tests {
     }
 
     #[test]
-    fn expected_machine_json_round_trips_rpc_dpu_mode() {
+    fn expected_machine_json_round_trips_rpc_enum_numbers() {
         let output = rpc::forge::ExpectedMachine {
             bmc_mac_address: "AA:BB:CC:DD:EE:FF".to_string(),
             bmc_username: "root".to_string(),
             bmc_password: "pass".to_string(),
             chassis_serial_number: "SN-1".to_string(),
             dpu_mode: Some(rpc::forge::DpuMode::NicMode as i32),
+            bmc_ip_allocation: Some(rpc::forge::BmcIpAllocationType::Preserved as i32),
             ..Default::default()
         };
 
@@ -421,5 +447,12 @@ mod tests {
             .expect("RPC output should deserialize as file input");
 
         assert_eq!(input.dpu_policy(), Some(HostDpuPolicy::Nic));
+        assert_eq!(
+            input.bmc_ip_allocation,
+            Some(rpc::forge::BmcIpAllocationType::Preserved)
+        );
+        let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        value["bmc_ip_allocation"] = serde_json::json!(999);
+        assert!(serde_json::from_value::<ExpectedMachineJson>(value).is_err());
     }
 }

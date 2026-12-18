@@ -209,6 +209,10 @@ func TestFirmwareControlWorkflow(t *testing.T) {
 	nvosRule.Steps[0].PreOperation = []operationrules.ActionConfig{powerAction}
 	nvosRule.Steps[0].PostOperation = []operationrules.ActionConfig{powerAction}
 
+	missingOperation := baseReqInfo
+	missingOperation.RuleDefinition = createFirmwareTestRuleDef()
+	missingOperation.RuleDefinition.Steps[1].MainOperation.Parameters = nil
+
 	testCases := map[string]struct {
 		reqInfo         task.ExecutionInfo
 		info            *operations.FirmwareControlTaskInfo
@@ -232,6 +236,9 @@ func TestFirmwareControlWorkflow(t *testing.T) {
 		postFailure     bool
 		wantStepErrors  map[string]string
 	}{
+		"stored firmware rule missing a power operation fails before dispatch": {
+			reqInfo: missingOperation, info: baseInfo, expectError: true, noFirmware: true,
+		},
 		"bios skips powershelf including its power actions": {
 			reqInfo: selectionReqInfo, info: &operations.FirmwareControlTaskInfo{Operation: operations.FirmwareOperationUpgrade, SubTargets: []string{"bios"}},
 			versions:     map[devicetypes.ComponentType]string{devicetypes.ComponentTypeCompute: "", devicetypes.ComponentTypeNVSwitch: ""},

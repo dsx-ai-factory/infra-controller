@@ -47,8 +47,12 @@ pub enum PlatformError {
     /// A composed operation must not return this after an earlier mutation began.
     #[error("BMC operation was not sent: {source}")]
     NotSent { source: Box<PlatformError> },
-    #[error("BMC is unreachable")]
-    Unreachable,
+    /// `message` is the transport's own account of the failure.
+    #[error("BMC is unreachable: {cause}: {message}")]
+    Unreachable {
+        cause: UnreachableCause,
+        message: String,
+    },
     #[error("BMC operation is blocked by lockdown")]
     LockedDown,
     #[error("BMC user not found: {identifier}")]
@@ -85,6 +89,37 @@ pub enum PlatformError {
     /// asking again later can succeed.
     #[error("BMC is not ready: {message}")]
     NotReady { message: String },
+}
+
+/// How a request failed to reach the BMC.
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnreachableCause {
+    /// No connection could be made: refused, unresolvable, or failing TLS.
+    #[error("no connection could be made")]
+    ConnectFailed,
+    /// The connection or the response timed out.
+    #[error("the request timed out")]
+    TimedOut,
+    /// The transport failed after connecting.
+    #[error("the transport failed")]
+    Other,
+}
+
+impl UnreachableCause {
+    /// The cause an HTTP client reports for a failed request; a connection
+    /// that could not be made counts as that even when it also timed out.
+    /// Takes the client's own predicates because libredfish and nv-redfish
+    /// build on different `reqwest` versions.
+    pub const fn from_transport(is_connect: bool, is_timeout: bool) -> Self {
+        if is_connect {
+            Self::ConnectFailed
+        } else if is_timeout {
+            Self::TimedOut
+        } else {
+            Self::Other
+        }
+    }
 }
 
 /// ` (<MessageId>)` when the BMC named one.
@@ -155,8 +190,11 @@ impl PlatformError {
             Self::NotSent { source } => Self::NotSent {
                 source: Box::new(source.map_messages(f)),
             },
+            Self::Unreachable { cause, message } => Self::Unreachable {
+                cause,
+                message: f(&message),
+            },
             Self::Unsupported
-            | Self::Unreachable
             | Self::LockedDown
             | Self::TooManyUsers
             | Self::NoDpu
@@ -174,9 +212,15 @@ mod tests {
     fn platform_errors_round_trip_without_losing_typed_data() {
         let errors = [
             PlatformError::Unsupported,
-            PlatformError::Unreachable,
+            PlatformError::Unreachable {
+                cause: UnreachableCause::TimedOut,
+                message: "operation timed out".to_string(),
+            },
             PlatformError::NotSent {
-                source: Box::new(PlatformError::Unreachable),
+                source: Box::new(PlatformError::Unreachable {
+                    cause: UnreachableCause::ConnectFailed,
+                    message: "connection refused".to_string(),
+                }),
             },
             PlatformError::LockedDown,
             PlatformError::UserNotFound {
@@ -294,6 +338,39 @@ mod tests {
             assert_eq!(
                 input.map_messages(&mut |text| text.replace("alpha", "REDACTED")),
                 expected
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_connection_is_the_cause_even_when_it_also_timed_out() {
+        let cases = [
+            (
+                "could not connect",
+                (true, false),
+                UnreachableCause::ConnectFailed,
+            ),
+            (
+                "connect timed out",
+                (true, true),
+                UnreachableCause::ConnectFailed,
+            ),
+            (
+                "timed out after connecting",
+                (false, true),
+                UnreachableCause::TimedOut,
+            ),
+            (
+                "failed after connecting",
+                (false, false),
+                UnreachableCause::Other,
+            ),
+        ];
+        for (scenario, (is_connect, is_timeout), expected) in cases {
+            assert_eq!(
+                UnreachableCause::from_transport(is_connect, is_timeout),
+                expected,
+                "{scenario}"
             );
         }
     }

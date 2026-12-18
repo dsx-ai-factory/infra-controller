@@ -602,8 +602,14 @@ pub(in crate::collectors) fn gpu_identity_from_processor<B: Bmc>(
     }
 
     let raw = processor.raw();
+
     let identity = GpuIdentity {
-        uuid: raw.uuid.flatten().map(|uuid| uuid.to_string()),
+        uuid: raw
+            .uuid
+            .as_ref()
+            .and_then(Option::as_ref)
+            .and_then(|guid| guid.as_uuid())
+            .map(ToString::to_string),
         serial: raw.serial_number.clone().flatten(),
         model: raw.model.clone().flatten(),
         // A processor does not report its enclosure's serial, and resolving the
@@ -687,8 +693,14 @@ pub(in crate::collectors) fn gpu_identity_from_chassis<B: Bmc>(
 
     let raw = chassis.raw();
     let serial = raw.serial_number.clone().flatten();
+
     let identity = GpuIdentity {
-        uuid: raw.uuid.flatten().map(|uuid| uuid.to_string()),
+        uuid: raw
+            .uuid
+            .as_ref()
+            .and_then(Option::as_ref)
+            .and_then(|guid| guid.as_uuid())
+            .map(ToString::to_string),
         serial: serial.clone(),
         model: raw.model.clone().flatten(),
         // On SXM baseboards the enclosing chassis *is* the GPU module, so its

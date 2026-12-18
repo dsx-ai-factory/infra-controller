@@ -34,6 +34,7 @@ async-trait = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true }
+chrono-tz = { workspace = true }
 dashmap = { workspace = true }
 figment = { workspace = true, features = ["toml", "env"] }
 flate2 = { workspace = true }
@@ -53,6 +54,7 @@ hyper-util = { workspace = true, features = [
 ] }
 mac_address = { workspace = true }
 metrics-endpoint = { path = "../metrics-endpoint" }
+mimalloc = { workspace = true }
 opentelemetry = { workspace = true }
 opentelemetry-proto = { workspace = true, default-features = false, features = [
   "gen-tonic",

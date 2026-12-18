@@ -883,38 +883,6 @@ func TestGrpcClient_ByIDLookupsHonorCoreBatchLimit(t *testing.T) {
 	}
 }
 
-func TestGrpcClient_FindRackGroupIDs(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		ids     []string
-		omit    string
-		delay   time.Duration
-		want    map[string]string
-		wantErr bool
-	}{
-		{name: "empty"},
-		{name: "persisted group and undiscovered rack", ids: []string{"present", "missing"}, omit: "missing", want: map[string]string{"present": "group-present"}},
-		{name: "whole sequence budget prevents call starvation", ids: []string{"a", "b", "c"}, delay: 20 * time.Millisecond, wantErr: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			fake := &recordingForgeClient{omitID: tc.omit, rackDelay: tc.delay, runtimeConfig: &corev1.RuntimeConfig{MaxFindByIds: 1}}
-			client := newRecordingGRPCClient(fake)
-			if tc.delay > 0 {
-				client.grpcTimeout = 30 * time.Millisecond
-			}
-			got, err := client.FindRackGroupIDs(t.Context(), tc.ids)
-			if tc.wantErr {
-				require.ErrorIs(t, err, context.DeadlineExceeded)
-				assert.Nil(t, got)
-				assert.Less(t, len(fake.rackBatches), len(tc.ids))
-				return
-			}
-			require.NoError(t, err)
-			assert.Equal(t, tc.want, got)
-		})
-	}
-}
-
 func TestGrpcClient_RuntimeHealthReports(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -1443,4 +1411,19 @@ func TestGrpcClient_ByIDLookupsFailWithoutPartialResultWhenDeadlineStarvesLaterB
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Nil(t, result)
 	assert.Less(t, len(fake.switchBatches), 3, "the exhausted operation deadline must prevent all batches from completing")
+}
+
+func TestGrpcClient_FindSwitchNVLinkDomainUUIDs(t *testing.T) {
+	// A switch removed after its Domain was read has no observation instead of
+	// failing the Domain read.
+	t.Run("allows a removed switch", func(t *testing.T) {
+		fake := &recordingForgeClient{
+			runtimeConfig: &corev1.RuntimeConfig{MaxFindByIds: 2},
+			omitID:        "c",
+		}
+		result, err := newRecordingGRPCClient(fake).FindSwitchNVLinkDomainUUIDs(context.Background(), []string{"a", "b", "c", "d"})
+
+		require.NoError(t, err)
+		assert.NotContains(t, result, "c")
+	})
 }

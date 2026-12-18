@@ -9,8 +9,8 @@ nico-admin-cli-attestation-spdm - Perform SPDM attestation
 ## SYNOPSIS
 
 ```text
-nico-admin-cli attestation spdm [--sort-by]
-[-h|--help] <subcommands>
+nico-admin-cli attestation spdm [-h|--help]
+<subcommands>
 ```
 
 ## DESCRIPTION
@@ -19,19 +19,9 @@ Perform SPDM attestation
 
 ## OPTIONS
 
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
-
 `-h, --help`
 
-Print help (see a summary with '-h')
+Print help
 
 ## Subcommands
 
@@ -42,6 +32,7 @@ Print help (see a summary with '-h')
 | [`machines`](./attestation-spdm-machines.md) | Inspect predicted fleet statuses or assess one machine using current attesters |
 | [`profile`](./attestation-spdm-profile.md) | Manage the attestation policy stored for each hardware class |
 | [`trigger`](./attestation-spdm-trigger.md) | Trigger attestation for a given machine with id |
+| [`waiver`](./attestation-spdm-waiver.md) | Manage the standing waiver of a machine's attestation failures |
 
 ---
 

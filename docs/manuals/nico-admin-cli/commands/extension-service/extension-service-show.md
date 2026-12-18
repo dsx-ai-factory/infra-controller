@@ -12,13 +12,15 @@ information
 ```text
 nico-admin-cli extension-service show [-i|--id]
 [-t|--type] [-n|--name]
-[-o|--tenant-organization-id] [--extended]
-[--sort-by] [-h|--help]
+[-o|--tenant-organization-id] [-h|--help]
 ```
 
 ## DESCRIPTION
 
-Show extension service information
+Display extension service information, including the address families
+required by its service VPC interfaces and the registration lifecycle
+reason. An unavailable family can keep the registration in Creating. Use
+extension-service show-instances to inspect instance attachments.
 
 ## OPTIONS
 
@@ -43,24 +45,6 @@ Filter by service name (optional)
 `-o, --tenant-organization-id <TENANT_ORGANIZATION_ID>`
 
 Filter by tenant organization ID (optional)
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

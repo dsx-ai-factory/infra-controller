@@ -19,9 +19,9 @@ use std::net::Ipv6Addr;
 
 use sqlx::postgres::PgConnectOptions;
 
-/// `postgres_connect_options` parses a database URL with SQLx, then removes
+/// `postgres_connect_options` parses a Core database URL with SQLx, then removes
 /// brackets from the selected IPv6 host for SQLx's Tokio transport.
-/// Query `host` overrides keep SQLx's precedence; other options are unchanged.
+/// Query `host` overrides keep SQLx's precedence; unknown options remain ignored.
 /// SQLx parsing errors are returned unchanged.
 pub fn postgres_connect_options(database_url: &str) -> Result<PgConnectOptions, sqlx::Error> {
     let mut options = database_url.parse::<PgConnectOptions>()?;
@@ -63,6 +63,9 @@ mod tests {
                 "postgres://user:password@postgres.example:15432/nico?host=2001:db8::6" => Yields("2001:db8::6".to_string()),
                 "postgres://user:password@postgres.example:15432/nico?host=%5B2001:db8::6%5D" => Yields("2001:db8::6".to_string()),
             }
+            "SQLx ignores unknown options without losing supported overrides" {
+                "postgres://user:password@original.example:15432/nico?connect_timeout=10&host=postgres.example" => Yields("postgres.example".to_string()),
+            }
         );
     }
 
@@ -78,6 +81,14 @@ mod tests {
         };
         let options = postgres_connect_options(&database_url).expect("parse PostgreSQL test URL");
         let ipv6 = options.get_host().parse::<Ipv6Addr>().is_ok();
+        let expected_family = std::env::var("NICO_TEST_POSTGRES_FAMILY")
+            .ok()
+            .map(|value| match value.as_str() {
+                "4" => 4,
+                "6" => 6,
+                _ => panic!("NICO_TEST_POSTGRES_FAMILY must be 4 or 6"),
+            })
+            .or(ipv6.then_some(6));
 
         tokio::time::timeout(Duration::from_secs(10), async {
             let mut connection = PgConnection::connect_with(&options)
@@ -94,9 +105,14 @@ mod tests {
                 .expect("close PostgreSQL connection");
 
             assert_eq!(value, 1);
-            if ipv6 {
-                assert_eq!(family, Some(6), "expected an IPv6 PostgreSQL connection");
+            if let Some(expected) = expected_family {
+                assert_eq!(
+                    family,
+                    Some(expected),
+                    "PostgreSQL connection address family"
+                );
             }
+            eprintln!("PostgreSQL exchange succeeded over address family {family:?}");
         })
         .await
         .expect("PostgreSQL query deadline");

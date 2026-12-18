@@ -427,6 +427,7 @@ const FIRMWARE_OBJECT: &str = r#"{"Id":"desired-rack-firmware"}"#;
 const FIRMWARE_OBJECT_URL: &str = "https://firmware.example.test/rack.json";
 
 struct FirmwareObjectFixture {
+    domain_id: carbide_uuid::nvlink::NvLinkDomainId,
     env: TestEnv,
     fetcher: Arc<StaticFirmwareObjectFetcher>,
     compute_tray_manager: Arc<RecordingComputeTrayManager>,
@@ -568,6 +569,35 @@ async fn create_firmware_object_fixture_with_compute_backend(
     )
     .await?;
 
+    sqlx::query(
+        "INSERT INTO expected_rack_groups (rack_group_id, topology, racks) VALUES ($1, 'test', $2)",
+    )
+    .bind(format!("firmware-{rack_id}"))
+    .bind(serde_json::json!([{"rack_id": rack_id, "members": []}]))
+    .execute(&mut *txn)
+    .await?;
+    let domain_id = carbide_uuid::nvlink::NvLinkDomainId::new(uuid::Uuid::new_v4().to_string());
+    db::nvlink_domain::lifecycle::create(
+        &mut txn,
+        &model::nvlink_domain::NvLinkDomain {
+            id: domain_id.clone(),
+            rack_group_id: format!("firmware-{rack_id}").parse()?,
+            name: None,
+            members: vec![model::nvlink_domain::NvLinkDomainMember {
+                rack_index: 0,
+                slot_index: 1,
+                component_type: model::nvlink_domain::NvLinkDomainMemberType::Compute,
+            }],
+        },
+    )
+    .await?;
+    sqlx::query("UPDATE nvlink_domains SET controller_state = $2 WHERE id = $1")
+        .bind(&domain_id)
+        .bind(serde_json::to_value(
+            model::nvlink_domain::NvLinkDomainState::Ready,
+        )?)
+        .execute(&mut *txn)
+        .await?;
     txn.commit().await?;
 
     let managed_host = create_managed_host_with_hardware_info_template(
@@ -583,6 +613,7 @@ async fn create_firmware_object_fixture_with_compute_backend(
         .await?;
 
     Ok(FirmwareObjectFixture {
+        domain_id,
         env,
         fetcher,
         compute_tray_manager,
@@ -659,18 +690,14 @@ fn power_shelf_request(
 async fn assert_rack_activity_version(
     fixture: &FirmwareObjectFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut rack = db::rack::find_by(
-        fixture.env.api.pg_pool(),
-        db::ObjectColumnFilter::One(db::rack::IdColumn, &fixture.rack_id),
-    )
-    .await?
-    .pop()
-    .unwrap();
-
-    let activity = rack
+    let mut txn = fixture.env.api.txn_begin().await?;
+    let domain =
+        component_manager::component_manager::lock_nvlink_domain(&mut txn, &fixture.domain_id)
+            .await?;
+    let activity = domain
         .config
         .maintenance_requested
-        .take()
+        .clone()
         .unwrap()
         .activities
         .into_iter()
@@ -685,8 +712,9 @@ async fn assert_rack_activity_version(
         } if version == FIRMWARE_OBJECT
     ));
 
-    let mut txn = fixture.env.api.txn_begin().await?;
-    db::rack::update(txn.as_mut(), &fixture.rack_id, &rack.config).await?;
+    let mut config = (*domain.config).clone();
+    config.maintenance_requested = None;
+    db::nvlink_domain::lifecycle::update_config(&mut txn, &fixture.domain_id, &config).await?;
     txn.commit().await?;
 
     Ok(())

@@ -19,6 +19,7 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use carbide_dpa::rpc::{DpaMetadata, Pfvni, SetVni};
+use carbide_instrument::testing::capture_logs_async;
 use carbide_uuid::instance::InstanceId;
 use carbide_uuid::spx::NULL_SPX_PARTITION_ID;
 use db::ConditionalWrite;
@@ -569,6 +570,46 @@ async fn astra_report_preserves_svpc_committed_while_waiting_for_host(pool: sqlx
     );
 }
 
+#[crate::sqlx_test]
+async fn svpc_ack_distinguishes_missing_and_empty_mac_segments(pool: sqlx::PgPool) {
+    let env = create_test_env(pool).await;
+    let short_topic = "DPA MQTT topic has too few path segments";
+    for (topic, message, fields) in [
+        ("dpa", short_topic, [("topic", "dpa"), ("token_count", "1")]),
+        (
+            "dpa/ack",
+            short_topic,
+            [("topic", "dpa/ack"), ("token_count", "2")],
+        ),
+        (
+            "dpa/ack//SetVni",
+            "Failed to parse DPA MAC address from MQTT topic",
+            [("mac_address", ""), ("error", "invalid length")],
+        ),
+    ] {
+        let ((), logs) = capture_logs_async(crate::dpa::handler::handle_test_dpa_message(
+            env.api.clone(),
+            SetVni::default(),
+            topic.to_owned(),
+        ))
+        .await;
+        let mut errors = logs.iter().filter(|log| log.level == tracing::Level::ERROR);
+        let error = errors.next().expect("a rejected topic must log an error");
+        assert_eq!(error.message, message, "topic {topic:?}");
+        for (field, value) in fields {
+            assert_eq!(
+                error.field(field),
+                Some(value),
+                "{field} for topic {topic:?}"
+            );
+        }
+        assert!(
+            errors.next().is_none(),
+            "multiple errors for topic {topic:?}"
+        );
+    }
+}
+
 // An acknowledgment that began earlier must keep a newer committed value for
 // its own MAC, even when it acquires the host lock after that value was stored.
 #[crate::sqlx_test]
@@ -752,7 +793,7 @@ async fn svpc_report_does_not_restore_astra_cleared_while_waiting_for_host(pool:
             crate::dpa::handler::handle_test_dpa_message(
                 fixture.env.api.clone(),
                 message,
-                format!("dpa/ack/{svpc_mac}/SetVni"),
+                format!("dpa/ack/{}/status/SetVni", hex::encode(svpc_mac.bytes())),
             ),
             concurrent_retraction,
         )

@@ -333,6 +333,15 @@ configured credential lookup for that pair. A failed login with a supplied pair
 does not fall back to stored credentials. These device logins are separate from
 `downloadCredentials`, which authenticates firmware file downloads.
 
+In a firmware rule, each `PowerControl` action requires an explicit
+`parameters.operation`, such as `restart`.
+For a single-tray request, an existing power action that follows successful
+firmware work on the same tray also uses the supplied pairs for direct
+dispatch. Related compute restarts use those trays' configured credentials.
+Batch requests use their overrides for firmware and firmware status polling.
+A backend that registers devices during power dispatch can write the supplied
+credentials again for the reboot.
+
 Device overrides require `overrideReadinessCheck: true` and a supported direct
 tray firmware path. Rack REST endpoints ignore `deviceCredentialOverrides` and
 do not forward it to Flow. Standalone compute reprovisioning, DPU updates,
@@ -343,8 +352,9 @@ not support the requested options. Power shelves also require an operation rule
 that includes their firmware step.
 
 Flow encrypts device overrides before persisting tasks or passing them through
-Temporal, and decrypts them inside firmware dispatch and status activities. Task
-reads and audit logs do not return the values. Core does not write overrides to
+Temporal. Firmware dispatch, firmware status polling and eligible same-tray
+power dispatch decrypt the overrides inside their activities. Task reads and
+audit logs do not return the values. Core does not write overrides to
 its credential store; backend registration can persist them in its own store.
 The same Flow encryption key must remain available through retries and restarts.
 
@@ -352,7 +362,7 @@ This protection begins at Flow. For the earlier REST API-to-site hop, refer to
 [proxy confidentiality limitations](../../architecture/flow.md#persisted-firmware-authentication).
 The shared proxy correction is tracked in [#9433](https://github.com/dsx-ai-factory/infra-controller/issues/9433).
 
-Deploy matching Core, Flow and REST versions, replacing older Flow workers before
+Deploy matching Core, Flow, REST and Site Agent versions, replacing older Flow workers before
 accepting tasks with device overrides. Existing clients can continue using
 `authenticationData`; sending both download-authentication aliases with non-null
 values is rejected.
@@ -506,10 +516,10 @@ downgrade, and keep the ingestion target consistent with the recovery plan.
 
 When no site-specific rule or `ruleId` applies, Flow uses this built-in rule:
 
-| Stage | Component type | Status polling | Activity attempts |
+| Stage | Component type | Status polling | Maximum activity attempts |
 |---|---|---|---|
-| 1 | Compute | Every 2 minutes, with a 60-minute polling budget | 2 |
-| 2 | NVSwitch | Every 2 minutes, with a 60-minute polling budget | 2 |
+| 1 | Compute | Every 2 minutes, with a 2-hour polling budget | 5 |
+| 2 | NVSwitch | Every 2 minutes, with a 2-hour polling budget | 5 |
 
 The polling budget applies to each firmware action batch and starts after its
 update submission succeeds. Activity retries do not restart that clock. This is
@@ -575,6 +585,21 @@ Power shelves are not present in the built-in firmware rule, so a power-shelf
 tray request needs an operation rule that contains a `PowerShelf` firmware
 step. For RMS updates, Core resolves an omitted version from the owning rack
 profile before state-controller or direct-backend dispatch.
+
+With state-controller dispatch, a firmware request posts shelf reprovisioning
+requests only when its rack maintenance also targets at least one compute tray
+or switch, as full-rack maintenance does. A shelf-only request skips the rack
+firmware stage before any shelf request is posted, so it neither updates the
+shelf nor records a skip, regardless of the flag below. Direct-backend dispatch
+does not use rack reprovisioning requests.
+
+When NVLink Domain maintenance posts a shelf request, the shelf acts on it only when
+`power_shelf_state_controller.rack_firmware_reprovisioning_enabled` is `true`
+(Helm value `powerShelfStateController.rackFirmwareReprovisioningEnabled`).
+The default is `false`: the shelf skips the rack request, and `FindPowerShelves`
+reports the skip in `status.rack_firmware_reprovisioning_skip`. Refer to
+[power shelf participation](../../architecture/state_machines/nvlink_domain.md#power-shelf-participation)
+for how the skip is recorded and cleared.
 
 ## Monitor and cancel tasks
 
@@ -688,8 +713,8 @@ nico-admin-cli component-manager update-firmware power-shelf \
 
 Run `nico-admin-cli component-manager update-firmware --help` for the complete
 command options. Refer to the
-[rack state machine](../../architecture/state_machines/rackstatemachine.md) for
-lower-level execution details.
+[NVLink Domain state machine](../../architecture/state_machines/nvlink_domain.md)
+for lower-level execution details.
 
 ## Troubleshooting
 
@@ -697,10 +722,10 @@ lower-level execution details.
 |---|---|
 | No work starts after the REST response | Read the returned task. It may be waiting at the readiness gate or for an earlier rule stage. |
 | Task fails after about 30 minutes | Inspect the error for component IDs blocked by the readiness gate. Confirm tenant state and the persisted component operation status. |
-| Stage times out | Check Core and backend status. The built-in firmware rule has a 60-minute polling budget per firmware action batch, starting after update submission succeeds. Activity retries do not reset it. A backend job can still be running when Flow times out. |
+| Stage times out | Check Core and backend status. The built-in firmware rule has a 2-hour polling budget per firmware action batch, starting after update submission succeeds. Activity retries do not reset it. A task whose workflow started before an upgrade keeps the budget recorded with it, and a custom rule uses its own `poll_timeout`. A backend job can still be running when Flow times out. |
 | Rack-scale update fails before dispatch with an omitted or empty `version` | Confirm that the failed Core firmware request targets one rack. Verify that the rack profile has a configured, reachable `firmware_object.url` that returns a JSON object. |
 | Rack-scale update rejects an explicit `version` | Confirm that `version` contains a valid SOT JSON object, serialized as a string, and that the selected firmware-download credential can access the referenced artifacts. |
-| Power-shelf request succeeds without updating a shelf | Confirm that the resolved operation rule contains a `PowerShelf` step. The built-in rule excludes power shelves. |
+| Power-shelf request succeeds without updating a shelf | Confirm that the resolved operation rule contains a `PowerShelf` step. The built-in rule excludes power shelves. A shelf-only request through the state controller does not update shelves. If `FindPowerShelves` reports `status.rack_firmware_reprovisioning_skip`, enable `rack_firmware_reprovisioning_enabled`. Before submitting a new rack request, inspect the backend job and component inventory; a retry can resubmit compute or switch firmware work. |
 | Firmware was flashed but is not active | Determine whether the platform requires an AC cycle. The built-in firmware rule does not include one. |
 | Retry begins from an uncertain state | Inspect per-component status and inventory first. A Flow task failure or cancellation does not roll hardware back. |
 

@@ -22,7 +22,7 @@ import (
 // checks if the ExpectedSwitchList type satisfies the MappedNullable interface at compile time
 var _ MappedNullable = &ExpectedSwitchList{}
 
-// ExpectedSwitchList Complete replacement set of Expected Switches for one Site. Every entry must use the top-level `siteId`; the array may be empty to clear the set.
+// ExpectedSwitchList Complete replacement set of Expected Switches for one Site. Every entry must use the top-level `siteId`; the array may be empty to clear the set. Each replacement entry uses only the labels supplied for it. Omitting `labels` or sending `null` or an empty object leaves that entry unlabeled.
 type ExpectedSwitchList struct {
 	// ID of the Site whose Expected Switches should be replaced
 	SiteId string `json:"siteId"`
@@ -115,28 +115,6 @@ func (o ExpectedSwitchList) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *ExpectedSwitchList) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"siteId",
-		"expectedSwitches",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varExpectedSwitchList := _ExpectedSwitchList{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -149,6 +127,37 @@ func (o *ExpectedSwitchList) UnmarshalJSON(data []byte) (err error) {
 	*o = ExpectedSwitchList(varExpectedSwitchList)
 
 	return err
+}
+
+func (o *ExpectedSwitchList) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"siteId",
+		"expectedSwitches",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into ExpectedSwitchList")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varExpectedSwitchList := _ExpectedSwitchList{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varExpectedSwitchList)
+	if err != nil {
+		return err
+	}
+
+	*o = ExpectedSwitchList(varExpectedSwitchList)
+	return nil
 }
 
 type NullableExpectedSwitchList struct {
