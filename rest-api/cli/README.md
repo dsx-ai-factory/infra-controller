@@ -223,7 +223,8 @@ Output formatting and pagination flags live on individual commands, not on the r
 |------|-------|-------------|
 | `--output` | every command | Output format: `json`, `yaml`, or `table`. Defaults to `json`. `vpc-peering list` defaults to `table`. |
 | `--all` | numbered list commands | Fetch every page instead of just the first |
-| `--page-token`, `--page-size` | cursor list commands | Fetch one page; see below |
+| `--page-size` | list commands | Maximum number of results in one page |
+| `--page-token` | cursor list commands | Fetch the page after a previous response. See the cursor-paged list paragraph below. |
 | `--data` | create/update commands | Request body as inline JSON |
 | `--data-file` | create/update commands | Path to a JSON file (use `-` for stdin) |
 
