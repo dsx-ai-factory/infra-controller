@@ -1586,12 +1586,17 @@ with DPF enabled:
    it publishes `bmc-shared-password`. Authoritative `local` mode requires version 0 before
    startup when v0 is current or the current target cannot be resolved.
 
-Requirements when DPF is enabled: `envsubst` on the machine running setup,
-an NGC API key, `NICO_DPF_DPU_INTERFACE` / `NICO_DPF_DPU_CLUSTER_VIP` for
-the DPU cluster VIP, and a resolver for the DPU cluster CoreDNS: the Kea
-`nameservers` value in the core values file, or `NICO_DPF_COREDNS_UPSTREAM`.
-`setup.sh` writes that resolver into the `DPFOperatorConfig`, so run it again
-after changing the resolver. `NICO_DPF_BMC_ROOT_PASSWORD` is optional for a
+When DPF is enabled, install `envsubst` on the machine running setup and set
+`NICO_DPF_DPU_INTERFACE` and `NICO_DPF_DPU_CLUSTER_VIP`. Provide a resolver
+for the DPU cluster CoreDNS through the Kea `nameservers` setting in the Core
+values file or `NICO_DPF_COREDNS_UPSTREAM`. Setup writes the resolver into
+the `DPFOperatorConfig`. Run setup again after changing the resolver.
+
+Configure NGC authentication if you use the default private NICo DPUService
+charts. For credential and mirror options, refer to
+[DPF images and registries](#dpf-images-and-registries).
+
+`NICO_DPF_BMC_ROOT_PASSWORD` is optional for a
 DPF-enabled Core deployment. In `local_first` or `backend` mode, you can
 [set the credential after installation](../docs/manuals/dpf.md#36-set-the-site-wide-bmc-root-credential).
 Provisioning that uses the shared password waits for the credential. Leave the
