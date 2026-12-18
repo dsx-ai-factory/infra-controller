@@ -8187,6 +8187,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "nico-rest-site-manager"
+version = "0.0.1"
+dependencies = [
+ "axum",
+ "axum-server",
+ "base64",
+ "carbide-authn",
+ "carbide-instrument",
+ "carbide-test-support",
+ "carbide-version",
+ "clap",
+ "eyre",
+ "futures-util",
+ "http-body-util",
+ "hyper-util",
+ "k8s-openapi",
+ "kube",
+ "logfmt",
+ "prometheus",
+ "rand 0.10.1",
+ "rcgen",
+ "reqwest 0.13.4",
+ "rustls",
+ "rustls-pemfile",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tower",
+ "trace-propagation",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "nix"
 version = "0.29.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

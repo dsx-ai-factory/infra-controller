@@ -27,6 +27,16 @@ on:
         description: 'Path to Dockerfile'
         required: true
         type: string
+      context:
+        description: 'Docker build context. Go services build from ./rest-api; a Rust service builds from the repository root, where the cargo workspace lives.'
+        required: false
+        default: './rest-api'
+        type: string
+      go_module_cache:
+        description: 'Prime the Dockerfile''s gomodcache stage from the Actions cache. Only the Go service Dockerfiles have that stage.'
+        required: false
+        default: true
+        type: boolean
       semantic_version:
         description: 'Semantic version from VERSION file'
         required: true
@@ -171,6 +181,7 @@ jobs:
       # downloads whatever the restored entry lacks from the proxy, which is
       # everything on a miss.
       - name: Restore Go module downloads
+        if: ${{ inputs.go_module_cache }}
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/rest-go-mod-download
@@ -178,6 +189,7 @@ jobs:
           restore-keys: rest-go-mod-download-
 
       - name: Locate Go module downloads
+        if: ${{ inputs.go_module_cache }}
         id: go-mod-download
         run: |
           dir="${HOME}/.cache/rest-go-mod-download"
@@ -187,9 +199,9 @@ jobs:
       - name: Build ${{ inputs.service_name }} (${{ matrix.arch }})
         uses: docker/build-push-action@v5
         with:
-          context: ./rest-api
+          context: ${{ inputs.context }}
           # Replaces the empty `gomodcache` stage in the Dockerfile.
-          build-contexts: gomodcache=${{ steps.go-mod-download.outputs.dir }}
+          build-contexts: ${{ inputs.go_module_cache && format('gomodcache={0}', steps.go-mod-download.outputs.dir) || '' }}
           file: ${{ inputs.dockerfile }}
           platforms: ${{ matrix.platform }}
           push: false
@@ -203,6 +215,7 @@ jobs:
             TARGETARCH=${{ matrix.arch }}
             VERSION=${{ steps.docker-tags.outputs.primary_tag }}
             CARBIDE_BUILD_HELM_VERSION=${{ inputs.helm_version }}
+            CI_COMMIT_SHORT_SHA=${{ inputs.short_sha }}
           tags: ${{ steps.docker-tags.outputs.arch_tag }}
           # No layer cache. Ten services on two architectures exporting mode=max
           # dominated the Actions cache and held it at quota, which stopped

@@ -1,0 +1,65 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "nico-rest-site-manager"
+version = "0.0.1"
+description = "NICo REST Site Manager: Site lifecycle and bootstrap credentials"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "nico-rest-site-manager"
+path = "src/main.rs"
+
+[build-dependencies]
+carbide-version = { path = "../version" }
+
+[dependencies]
+axum = { workspace = true }
+axum-server = { workspace = true, features = ["tls-rustls"] }
+base64 = { workspace = true }
+carbide-authn = { path = "../authn" }
+carbide-instrument = { path = "../instrument", features = ["otlp-tracing"] }
+carbide-version = { path = "../version" }
+clap = { workspace = true, features = ["derive", "env"] }
+eyre = { workspace = true }
+futures-util = { workspace = true }
+hyper-util = { workspace = true, features = ["tokio"] }
+k8s-openapi = { workspace = true, features = ["latest"] }
+kube = { workspace = true, features = ["client", "rustls-tls", "aws-lc-rs"] }
+logfmt = { path = "../logfmt" }
+prometheus = { workspace = true }
+rand = { workspace = true }
+reqwest = { workspace = true, default-features = false, features = ["rustls"] }
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true, features = [
+  "formatting",
+  "parsing",
+  "macros",
+  "serde-well-known",
+] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
+tokio-rustls = { workspace = true }
+tokio-util = { workspace = true }
+tower = { workspace = true }
+trace-propagation = { path = "../trace-propagation" }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+
+[dev-dependencies]
+carbide-test-support = { path = "../test-support" }
+http-body-util = { workspace = true }
+rcgen = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+tower = { workspace = true, features = ["util"] }
+
+[lints]
+workspace = true

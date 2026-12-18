@@ -58,6 +58,10 @@ jobs:
           filters: |
             rest_api:
               - 'rest-api/**'
+              # Site Manager is a Rust crate, and this lane builds its image.
+              # Core CI covers the rest of the workspace, so a dependency bump
+              # elsewhere does not need to drag the whole REST suite along.
+              - 'crates/rest-api-site-manager/**'
               - '.github/ci/rest-command-*'
               - '.github/ci/rest_command_bundle.py'
               - '.github/ci/test_rest_command_bundle.py'
