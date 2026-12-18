@@ -38,7 +38,7 @@ use crate::redfish::computer_system::{SingleSystemState, SystemState};
 use crate::state::boot::source_override::BootSourceOverride;
 use crate::{
     ActionError, BmcEvent, BmcResetUpdate, BmcState, BootOptionKind, Callbacks, DeviceEffect,
-    ResourceResetType, VirtualMediaContents, VirtualMediaUpdate, validate_power_reset,
+    ResourceResetType, VirtualMediaContents, VirtualMediaUpdate,
 };
 
 mod commands;
@@ -1033,7 +1033,6 @@ impl Callbacks for LibvirtCallbacks {
                     "libvirt backend is in the middle of power cycling"
                 )));
             }
-            validate_power_reset(observation.state, reset_type)?;
         }
         self.mailbox
             .send(LibvirtMessage::SendPowerCommand { reset_type })
