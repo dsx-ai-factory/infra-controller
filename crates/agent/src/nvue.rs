@@ -3688,6 +3688,189 @@ type: ipv6
         assert_build_validates_with_schema(conf, NvueImplementation::Hbn4_0_0rc);
     }
 
+    #[test]
+    fn test_etv_nsg_hbn_4() {
+        const HOST_IPV4_PREFIX: &str = "10.0.1.0/24";
+        const REMOTE_IPV4_PREFIX: &str = "192.0.2.0/24";
+        const HOST_IPV6_PREFIX: &str = "2001:db8:1::/64";
+        const REMOTE_IPV6_PREFIX: &str = "2001:db8:2::/64";
+
+        let mut conf = minimal_nvue_config();
+        conf.hbn_version = Some("4.0.0".into());
+        conf.ct_port_configs = vec![PortConfig {
+            interface_name: "pf0vf0_if".into(),
+            vlan: 100,
+            host_ip: "10.0.1.2".into(),
+            host_route: HOST_IPV4_PREFIX.into(),
+            host_ipv6: None,
+            host_ipv6_route: None,
+            vni: Some(1000),
+            l3_vni: Some(100),
+            gateway_cidrs: vec!["10.0.1.1/24".into()],
+            vpc_prefixes: vec![],
+            vpc_peer_prefixes: vec![],
+            vpc_peer_vnis: vec![],
+            svi_ip: None,
+            tenant_vrf_loopback_ip: None,
+            is_l2_segment: true,
+            is_phy: false,
+            is_service: false,
+            network_security_group_id: Some("test-nsg".into()),
+            routing_profile: None,
+            interface_routing_profile: None,
+            ipv6_port_config: None,
+        }];
+        let base_rule = NetworkSecurityGroupRule {
+            id: String::new(),
+            ingress: true,
+            ipv6: false,
+            priority: 0,
+            src_port_start: None,
+            src_port_end: None,
+            dst_port_start: None,
+            dst_port_end: None,
+            can_match_any_protocol: false,
+            can_be_stateful: false,
+            protocol: String::new(),
+            action: "permit".into(),
+            src_prefixes: vec![],
+            dst_prefixes: vec![],
+        };
+        conf.network_security_groups = vec![NetworkSecurityGroup {
+            id: "test-nsg".into(),
+            stateful_egress: false,
+            rules: vec![
+                NetworkSecurityGroupRule {
+                    id: "https-ingress".into(),
+                    ingress: true,
+                    ipv6: false,
+                    priority: 0,
+                    protocol: "tcp".into(),
+                    src_prefixes: vec![REMOTE_IPV4_PREFIX.into()],
+                    dst_prefixes: vec![HOST_IPV4_PREFIX.into()],
+                    dst_port_start: Some(443),
+                    dst_port_end: Some(443),
+                    ..base_rule.clone()
+                },
+                NetworkSecurityGroupRule {
+                    id: "dns-egress".into(),
+                    ingress: false,
+                    ipv6: false,
+                    priority: 1,
+                    protocol: "udp".into(),
+                    src_prefixes: vec![HOST_IPV4_PREFIX.into()],
+                    dst_prefixes: vec![REMOTE_IPV4_PREFIX.into()],
+                    src_port_start: Some(53),
+                    src_port_end: Some(53),
+                    ..base_rule.clone()
+                },
+                NetworkSecurityGroupRule {
+                    id: "icmp-ingress".into(),
+                    ingress: true,
+                    ipv6: false,
+                    priority: 2,
+                    protocol: "icmp".into(),
+                    src_prefixes: vec![REMOTE_IPV4_PREFIX.into()],
+                    dst_prefixes: vec![HOST_IPV4_PREFIX.into()],
+                    ..base_rule.clone()
+                },
+                NetworkSecurityGroupRule {
+                    id: "any-egress".into(),
+                    ingress: false,
+                    ipv6: false,
+                    priority: 3,
+                    protocol: "any".into(),
+                    src_prefixes: vec![HOST_IPV4_PREFIX.into()],
+                    dst_prefixes: vec![REMOTE_IPV4_PREFIX.into()],
+                    can_match_any_protocol: true,
+                    ..base_rule.clone()
+                },
+                NetworkSecurityGroupRule {
+                    id: "https-ingress-v6".into(),
+                    ingress: true,
+                    ipv6: true,
+                    priority: 4,
+                    protocol: "tcp".into(),
+                    src_prefixes: vec![REMOTE_IPV6_PREFIX.into()],
+                    dst_prefixes: vec![HOST_IPV6_PREFIX.into()],
+                    dst_port_start: Some(443),
+                    dst_port_end: Some(443),
+                    ..base_rule.clone()
+                },
+                NetworkSecurityGroupRule {
+                    id: "dns-egress-v6".into(),
+                    ingress: false,
+                    ipv6: true,
+                    priority: 5,
+                    protocol: "udp".into(),
+                    src_prefixes: vec![HOST_IPV6_PREFIX.into()],
+                    dst_prefixes: vec![REMOTE_IPV6_PREFIX.into()],
+                    src_port_start: Some(53),
+                    src_port_end: Some(53),
+                    ..base_rule.clone()
+                },
+                NetworkSecurityGroupRule {
+                    id: "icmp-ingress-v6".into(),
+                    ingress: true,
+                    ipv6: true,
+                    priority: 6,
+                    protocol: "icmp6".into(),
+                    src_prefixes: vec![REMOTE_IPV6_PREFIX.into()],
+                    dst_prefixes: vec![HOST_IPV6_PREFIX.into()],
+                    ..base_rule.clone()
+                },
+                NetworkSecurityGroupRule {
+                    id: "any-egress-v6".into(),
+                    ingress: false,
+                    ipv6: true,
+                    priority: 7,
+                    protocol: "any".into(),
+                    src_prefixes: vec![HOST_IPV6_PREFIX.into()],
+                    dst_prefixes: vec![REMOTE_IPV6_PREFIX.into()],
+                    can_match_any_protocol: true,
+                    ..base_rule
+                },
+            ],
+        }];
+
+        let startup = build(conf).expect("HBN 4 ETV NSG config should render");
+        assert_matches_golden_contents(
+            &startup,
+            include_str!("../templates/tests/hbn-4/nvue_build_etv_with_nsg.yaml.expected"),
+        );
+        assert_nvue_startup_validates_schema(&startup, NvueImplementation::Hbn4_0_0rc);
+    }
+
+    fn assert_matches_golden_contents(actual: &str, expected: &str) {
+        let actual = actual.trim_end_matches('\n');
+        let expected = expected.trim_end_matches('\n');
+        let comparison = crate::util::compare_lines(actual, expected, None);
+        if !comparison.is_identical() {
+            eprintln!("diff against expected contents:\n{}", comparison.report());
+            panic!("output does not match expected contents");
+        }
+    }
+
+    fn assert_nvue_startup_validates_schema(startup: &str, implementation: NvueImplementation) {
+        let config = NvueConfigWithHeader::from_yaml(startup)
+            .expect("NVUE startup YAML should parse")
+            .into_nvue_config();
+        let payload = serde_json::to_value(config).expect("the NVUE config should serialize");
+
+        ConfigValidator::new(implementation)
+            .validate(&payload)
+            .map_err(|error| {
+                let violations = error
+                    .violations
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                format!("{implementation:?}: {error}\n{violations}")
+            })
+            .expect("schema must validate the NVUE config");
+    }
+
     fn assert_build_validates_with_schema(conf: NvueConfig, implementation: NvueImplementation) {
         let mode = conf.vpc_virtualization_type;
         let startup = build(conf).unwrap_or_else(|error| {
