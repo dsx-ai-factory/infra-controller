@@ -1379,101 +1379,147 @@ function add_testing_user() {
 	rm -f /mnt/test_user.sh 2>&1 | tee $log_output
 }
 
-function modify_grub_template() {
-	local cmdline_suffix_pattern='^([[:space:]]+#.*)?[[:space:]]*$'
-	local quoted_cmdline cmdline_end cmdline_suffix
+# Read one assignment without sourcing the image. Keep the words escaped for
+# a double-quoted shell assignment, splitting only outside kernel quotes.
+function parse_grub_assignment() {
+	local value=$1
+	local -n words=$2
+	local suffix='^([[:blank:]]+#.*)?[[:blank:]]*$'
+	local single="^'([^']*)'${suffix#^}"
+	local plain="^([[:alnum:]_.,:/@%+=-]*)${suffix#^}"
+	local append='^"(\$GRUB_CMDLINE_LINUX|\$\{GRUB_CMDLINE_LINUX\})([[:blank:]]|")'
+	local word="" quoted=0 i end char
 
-	if [ ! -f "/mnt/etc/default/grub" ]; then
-		return 0
+	if [[ $value =~ $single ]]; then
+		# A single-quoted dollar, backtick, quote or backslash stays literal.
+		value=$(printf '%s' "${BASH_REMATCH[1]}" | sed 's/[\\"$`]/\\&/g') || return 1
+		value="\"$value\""
+	elif [[ $value =~ $plain ]]; then
+		value="\"${BASH_REMATCH[1]}\""
 	fi
-	new_grub_template="/mnt/grub_default"
-	echo > $new_grub_template
-	cmdline_found=
-	serial_found=
-	terminal_found=
-	while read -r tmp; do
-		if [[ "$tmp" =~ ^\ *# ]]; then
-			echo "$tmp" >> $new_grub_template
-		else
-			if [[ "$tmp" =~ GRUB_CMDLINE_LINUX= ]]; then
-				first_console_set=
-				second_console_set=
-				if [ -z "$cmdline_found" ]; then
-					# ensure console is set
-					echo -n "GRUB_CMDLINE_LINUX=\"" >> $new_grub_template
-					# Strip the assignment prefix
-					cmdline_args=${tmp#*GRUB_CMDLINE_LINUX=}
-					quoted_cmdline=$cmdline_args
-					cmdline_args=${cmdline_args#\"}
-					cmdline_args=${cmdline_args%\"}
-					if [[ "$quoted_cmdline" == \"* ]]; then
-						for ((cmdline_end=1; cmdline_end<${#quoted_cmdline}; cmdline_end++)); do
-							[[ "${quoted_cmdline:cmdline_end:1}" == '"' ]] || continue
-							cmdline_suffix=${quoted_cmdline:cmdline_end+1}
-							[[ "$cmdline_suffix" =~ $cmdline_suffix_pattern ]] || continue
-							# Parse without executing: inner quotes in substitutions do not
-							# complete the assignment, even when followed by a hash.
-							if bash -n <<< "GRUB_CMDLINE_LINUX=${quoted_cmdline:0:cmdline_end+1}" 2>/dev/null; then
-								cmdline_args=${quoted_cmdline:1:cmdline_end-1}
-								break
-							fi
-						done
+	[[ $value == \"* ]] || return 1
+	if [[ $value =~ $append ]]; then
+		value=${value:1+${#BASH_REMATCH[1]}}
+	else
+		words=()
+		value=${value:1}
+	fi
+
+	for ((i=0; i<${#value}; i++)); do
+		char=${value:i:1}
+		case "$char" in
+			'"')
+				[[ $quoted == 0 && ${value:i+1} =~ $suffix ]] || return 1
+				[[ -z $word ]] || words+=("$word")
+				return 0
+				;;
+			'\')
+				[[ ${value:i+1:1} != '"' ]] || quoted=$((1 - quoted))
+				word+=${value:i:2}
+				((i++))
+				;;
+			'$')
+				# Keep command substitutions opaque, including any nested quotes.
+				[[ ${value:i+1:1} == '(' ]] || return 1
+				for ((end=i+2; end<${#value}; end++)); do
+					[[ ${value:end:1} == ')' ]] || continue
+					if sh -n <<< "x=${value:i:end-i+1}" 2>/dev/null; then
+						break
 					fi
-					for i in $(echo $cmdline_args); do
-						kernel_arg=$(echo $i|grep console)
-						if [ ! -z "$kernel_arg" ]; then
-							if [ -z "$first_console_set" ]; then
-								echo -n "console=tty0 " >> $new_grub_template
-								first_console_set=true
-							elif [ -z "$second_console_set" ]; then
-								echo -n "console=$serial_port " >> $new_grub_template
-								second_console_set=true
-							else
-								echo -n "$kernel_arg " >> $new_grub_template
-							fi
-						else
-							echo -n "$i " >> $new_grub_template
-						fi
-					done
-					# parsed grub cmdline for linux and didnt find any console specified, add it
-					if [ -z "$first_console_set" ]; then
-						echo -n "console=tty0 " >> $new_grub_template
-						first_console_set=true
-					fi
-					if [ -z "$second_console_set" ]; then
-						echo -n "console=$serial_port,115200" >> $new_grub_template
-						second_console_set=true
-					fi
-					echo "\"" >> $new_grub_template
-					cmdline_found="started"
+				done
+				word+=${value:i:end-i+1}
+				i=$end
+				;;
+			'`') return 1 ;;
+			[[:blank:]])
+				if ((quoted)); then
+					word+=$char
+				elif [[ -n $word ]]; then
+					words+=("$word")
+					word=
 				fi
-			elif [[ "$tmp" =~ GRUB_TERMINAL ]]; then
-				if [ -z "$terminal_found" ]; then
-					echo "GRUB_TERMINAL=serial" >> $new_grub_template
-					terminal_found=true
-				fi
-			elif [[ "$tmp" =~ GRUB_SERIAL_COMMAND ]]; then
-				if [ -z "$serial_found" ]; then
-					echo "GRUB_SERIAL_COMMAND=\"serial --speed=115200 --unit=$serial_port_num --word=8 --parity=no --stop=1\"" >> $new_grub_template
-					serial_found=true
-				fi
-			else
-				echo "$tmp" >> $new_grub_template
-			fi
-		fi
-	done < "/mnt/etc/default/grub"
-	# done parsing the file, didn't find the grub args
-	if [ -z "$cmdline_found" ]; then
-		echo "GRUB_CMDLINE_LINUX=\"console=tty0 console=$serial_port,115200\"" >> $new_grub_template
-	fi
-	if [ -z "$serial_found" ]; then
-		echo "GRUB_SERIAL_COMMAND=\"serial --speed=115200 --unit=$serial_port_num --word=8 --parity=no --stop=1\"" >> $new_grub_template
-	fi
-	if [ -z "$terminal_found" ]; then
-		echo "GRUB_TERMINAL=serial" >> $new_grub_template
-	fi
-	cat $new_grub_template > /mnt/etc/default/grub
+				;;
+			*) word+=$char ;;
+		esac
+	done
+	return 1
 }
+
+function modify_grub_template() (
+	local grub_file candidate line next name value arg i number=0
+	local -A position=()
+	local -a lines=() _ignored
+	local setting='(GRUB_CMDLINE_LINUX|GRUB_TERMINAL|GRUB_SERIAL_COMMAND)'
+	local assignment="^[[:blank:]]*(export[[:blank:]]+)?$setting=(.*)$"
+	local continuation='(^|[^\\])(\\\\)*\\$'
+	local -a args=() result=() consoles=(console=tty0 "console=$serial_port,115200")
+
+	grub_file=$(guest_realpath /etc/default/grub) || return 1
+	grub_file="/mnt$grub_file"
+	[[ -f "$grub_file" ]] || return 0
+	sh -n "$grub_file" || return 1
+
+	# Keep the last assignment at its original position so later settings
+	# can still refer to it. Never guess the result of conditional assignments.
+	while IFS= read -r line || [[ -n $line ]]; do
+		((number+=1))
+		if [[ $line =~ $assignment ]]; then
+			name=${BASH_REMATCH[2]}
+			value=${BASH_REMATCH[3]}
+			if ! printf '%s\n' "${lines[@]}" | sh -n 2>/dev/null; then
+				echo "Unsupported conditional $name in /etc/default/grub at line $number" >&2
+				return 1
+			fi
+			position[$name]=$number
+			while [[ $value == \"* && $value =~ $continuation ]] && ! sh -n <<< "x=$value" 2>/dev/null; do
+				IFS= read -r next || [[ -n $next ]] || return 1
+				value=${value%?}$next
+				((number+=1))
+			done
+			if [[ $name == GRUB_CMDLINE_LINUX ]]; then
+				parse_grub_assignment "$value" args && continue
+			else
+				# Only replace standalone assignments, never trailing commands.
+				parse_grub_assignment "$value" _ignored && continue
+			fi
+			echo "Unsupported $name assignment in /etc/default/grub at line $number" >&2
+			return 1
+		elif [[ ! $line =~ ^[[:blank:]]*# && $line =~ (^|[[:blank:]\;\&\|])$setting= ]]; then
+			echo "Unsupported GRUB assignment in /etc/default/grub at line $number" >&2
+			return 1
+		else
+			lines[number]=$line
+		fi
+	done < "$grub_file" || return 1
+
+	# Replace the first two consoles in place, drop extras and insert any
+	# missing consoles before the delimiter for init arguments.
+	for ((i=0; i<${#args[@]}; i++)); do
+		arg=${args[i]}
+		case "$arg" in
+			--) break ;;
+			console=*|'\"console='*)
+				((${#consoles[@]})) || continue
+				arg=${consoles[0]}
+				consoles=("${consoles[@]:1}")
+				;;
+		esac
+		result+=("$arg")
+	done
+	result+=("${consoles[@]}" "${args[@]:i}")
+
+	# Leave just one ordinary assignment per setting for grub-pc and tenant tools.
+	lines[${position[GRUB_CMDLINE_LINUX]:-number+1}]="GRUB_CMDLINE_LINUX=\"${result[*]}\""
+	lines[${position[GRUB_TERMINAL]:-number+2}]=GRUB_TERMINAL=serial
+	lines[${position[GRUB_SERIAL_COMMAND]:-number+3}]="GRUB_SERIAL_COMMAND=\"serial --speed=115200 --unit=$serial_port_num --word=8 --parity=no --stop=1\""
+
+	candidate=$(mktemp "$grub_file.XXXXXX") || return 1
+	trap 'rm -f -- "$candidate"' EXIT
+	printf '%s\n' "${lines[@]}" > "$candidate" || return 1
+	sh -n "$candidate" || return 1
+	cp --attributes-only --preserve=mode,ownership,xattr "$grub_file" "$candidate" || return 1
+	mv -f -- "$candidate" "$grub_file"
+)
 
 function parse_kernel_cmdline_argument() {
 	local argument=$1
@@ -1899,8 +1945,13 @@ function main() {
 				return 1
 			fi
 			if [ "${update_grub_template}" == "yes" ]; then
-				echo "Updating grub template" | tee $log_output
-				modify_grub_template
+				echo "Updating grub template" | tee "$log_output"
+				modify_grub_template 2>&1 | tee "$log_output" >&2
+				if [[ ${PIPESTATUS[0]} -ne 0 ]]; then
+					umount /mnt 2>&1 | tee "$log_output"
+					echo "Failed to update /etc/default/grub" | tee "$log_output" >&2
+					return 1
+				fi
 			fi
 			if [ "${update_grub_cfg}" == "yes" ]; then
 				echo "Updating grub cfg" | tee $log_output
@@ -1916,7 +1967,12 @@ function main() {
 				fi
 			fi
 			add_testing_user
-			umount /mnt 2>&1 | tee $log_output
+			umount /mnt 2>&1 | tee "$log_output"
+			status=${PIPESTATUS[0]}
+			if [[ "$status" -ne 0 ]]; then
+				echo "Failed to unmount root filesystem $root_dev from /mnt (umount exited $status)" | tee "$log_output"
+				return 1
+			fi
 			expand_root_fs
 		fi
 	fi

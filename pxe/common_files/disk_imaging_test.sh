@@ -1133,33 +1133,55 @@ run_partition_table_tests() (
 )
 run_partition_table_tests || exit $?
 
-echo "root filesystem mount failure stops imaging before the image is changed"
-run_root_mount_failure_test() (
-	local result
+echo "root mount, GRUB template and unmount failures stop imaging before expansion"
+run_root_mount_tests() (
+	local row scenario mount_status template_status umount_status expected_status expected_calls diagnostic result
 	local calls="$temp_dir/root-mount-calls"
+	local mounted="mount /dev/test1 /mnt"
+	local customized="$mounted,grub-template,test-user,umount /mnt"
 	stub_main_host_operations
+	# Preserve earlier serial diagnostics across cleanup and the final failure log.
+	tee() { command tee -a "$@"; }
 	read() {
 		kernel_arguments=(image_url=https://images.example/image.qcow2 image_disk=/dev/test
 			update_grub_template=yes update_grub_cfg=no)
 	}
-	mount() { echo "mount $*" >>"$calls"; return 32; }
-	modify_grub_template() { echo grub-template >>"$calls"; }
+	mount() { echo "mount $*" >>"$calls"; return "$mount_status"; }
+	modify_grub_template() {
+		echo grub-template >>"$calls"
+		if [[ "$template_status" -ne 0 ]]; then
+			echo "GRUB syntax error" >&2
+		fi
+		return "$template_status"
+	}
 	add_testing_user() { echo test-user >>"$calls"; }
-	umount() { echo "umount $*" >>"$calls"; }
+	umount() { echo "umount $*" >>"$calls"; return "$umount_status"; }
 	expand_root_fs() { echo expand >>"$calls"; }
 	image_sha=
 	image_auth_token=
 	distro_name=
 	cloud_init_url=
-	: >"$log_output"
-	: >"$calls"
-	(main) >/dev/null 2>&1
-	result=$?
-	assert_eq "root mount failure main status" 1 "$result"
-	assert_eq "root mount failure provisioning steps" "mount /dev/test1 /mnt" "$(paste -sd, "$calls")"
-	assert_log_contains "Failed to mount root filesystem /dev/test1 on /mnt (mount exited 32)"
+	for row in \
+		"mount|32|0|0|1|$mounted|Failed to mount root filesystem /dev/test1 on /mnt (mount exited 32)" \
+		"template|0|1|0|1|$mounted,grub-template,umount /mnt|Failed to update /etc/default/grub" \
+		"unmount|0|0|32|1|$customized|Failed to unmount root filesystem /dev/test1 from /mnt (umount exited 32)" \
+		"success|0|0|0|0|$customized,expand|"; do
+		IFS='|' builtin read -r scenario mount_status template_status umount_status expected_status expected_calls diagnostic <<<"$row"
+		: >"$log_output"
+		: >"$calls"
+		(main) >/dev/null 2>&1
+		result=$?
+		assert_eq "$scenario main status" "$expected_status" "$result"
+		assert_eq "$scenario provisioning steps" "$expected_calls" "$(paste -sd, "$calls")"
+		if [[ "$scenario" == template ]]; then
+			assert_log_contains "GRUB syntax error"
+		fi
+		if [[ -n "$diagnostic" ]]; then
+			assert_log_contains "$diagnostic"
+		fi
+	done
 )
-run_root_mount_failure_test || exit $?
+run_root_mount_tests || exit $?
 
 fstab="$temp_dir/fstab"
 stderr_file="$temp_dir/stderr"
@@ -1622,20 +1644,58 @@ echo "update-grub: mount the selected boot filesystem over a stale root director
 	assert_eq "last cleanup action" 'umount /boot' "$(tail -1 "$actions")"
 ) || exit $?
 
-echo "modify_grub_template: preserves kernel arguments and discards trailing comments"
+echo "modify_grub_template: preserve the guest shell's effective kernel arguments"
 (
 	grub_root="$temp_dir/grub-root"
 	mkdir -p "$grub_root/etc/default"
-	grub_function=$(declare -f modify_grub_template)
+	grub_function=$(declare -f modify_grub_template guest_realpath)
 	eval "${grub_function//\/mnt/$grub_root}"
 	serial_port=ttyS0
 	serial_port_num=0
+	grub_file="$grub_root/etc/default/grub"
+	consoles="console=tty0 console=ttyS0,115200"
+
+	read_grub_cmdline() {
+		sh -ec '. "$1"; printf "%s" "$GRUB_CMDLINE_LINUX"' sh "$grub_file"
+	}
+
+	check_grub_cmdline() {
+		local input=$1 expected=$2 actual
+		printf '%s' "$input" >"$grub_file"
+		modify_grub_template || fail "could not update [$input]"
+		actual=$(read_grub_cmdline) ||
+			fail "could not source rewritten [$input]"
+		assert_eq "effective command line for [$input]" "$expected" "$actual"
+	}
+
+	check_grub_cmdline 'GRUB_CMDLINE_LINUX_DEFAULT="quiet splash"
+GRUB_TERMINAL_OUTPUT=console' "$consoles"
+	assert_eq "other GRUB settings" "quiet splash|console" \
+		"$(sh -ec '. "$1"; echo "$GRUB_CMDLINE_LINUX_DEFAULT|$GRUB_TERMINAL_OUTPUT"' sh "$grub_file")"
+
+	# An unterminated last line, repeated assignments and shell continuations.
+	check_grub_cmdline 'GRUB_CMDLINE_LINUX="loglevel=3"' "loglevel=3 $consoles"
+	check_grub_cmdline 'GRUB_CMDLINE_LINUX="quiet"
+GRUB_CMDLINE_LINUX="loglevel=3"' "loglevel=3 $consoles"
+	check_grub_cmdline 'GRUB_CMDLINE_LINUX="quiet"
+GRUB_CMDLINE_LINUX="$GRUB_CMDLINE_LINUX loglevel=3"' "quiet loglevel=3 $consoles"
+
+	# grub-pc reads the effective value, then rewrites every matching line.
+	# A later tenant edit of the first assignment must still take effect.
+	effective=$(read_grub_cmdline) || fail "could not read GRUB defaults"
+	sed -i "s/^GRUB_CMDLINE_LINUX=.*/GRUB_CMDLINE_LINUX=\"$effective\"/" "$grub_file" || fail "package rewrite failed"
+	sed -i '0,/^GRUB_CMDLINE_LINUX=/s/^GRUB_CMDLINE_LINUX=.*/GRUB_CMDLINE_LINUX="loglevel=5"/' "$grub_file"
+	actual=$(read_grub_cmdline) || fail "line edit broke GRUB defaults"
+	assert_eq "tenant command line after package rewrite" "loglevel=5" "$actual"
+
+	check_grub_cmdline 'GRUB_CMDLINE_LINUX="quiet \
+loglevel=3"' "quiet loglevel=3 $consoles"
+
 	grub_marker="$grub_root/substitution-executed"
 	while IFS='|' read -r assignment expected_args; do
-		grub_file="$grub_root/etc/default/grub"
 		printf '%s\n' "$assignment" >"$grub_file"
 		bash -n "$grub_file" || fail "GRUB input is not valid shell"
-		modify_grub_template
+		modify_grub_template || fail "could not update [$assignment]"
 		bash -n "$grub_file" || fail "rewritten [$assignment] is not valid shell"
 		assert_eq "rewrite of [$assignment]" \
 			"GRUB_CMDLINE_LINUX=\"$expected_args console=tty0 console=ttyS0,115200\"" \
@@ -1655,6 +1715,39 @@ echo "modify_grub_template: preserves kernel arguments and discards trailing com
 	GRUB_CMDLINE_LINUX="$(printf " #tag"; touch "$grub_marker") quiet" # discard this comment|$(printf " #tag"; touch "$grub_marker") quiet
 	CASES
 	[ ! -e "$grub_marker" ] || fail "GRUB command substitution was executed"
+
+	while IFS='|' read -r assignment expected_args; do
+		check_grub_cmdline "$assignment"$'\n' "$expected_args $consoles"
+	done <<-'CASES'
+	GRUB_CMDLINE_LINUX='quiet loglevel=3'|quiet loglevel=3
+	GRUB_CMDLINE_LINUX='quiet' # note|quiet
+	GRUB_CMDLINE_LINUX="consoleblank=0 netconsole=@/eth0,@10.0.0.1/"|consoleblank=0 netconsole=@/eth0,@10.0.0.1/
+	GRUB_CMDLINE_LINUX='option="text console=keep  *" quiet'|option="text console=keep  *" quiet
+	CASES
+
+	check_grub_cmdline "GRUB_CMDLINE_LINUX='console=ttyS0,115200 quiet'" "console=tty0 quiet console=ttyS0,115200"
+	check_grub_cmdline 'GRUB_CMDLINE_LINUX="console=tty0 console=ttyS1,9600n8"' "$consoles"
+	check_grub_cmdline 'GRUB_CMDLINE_LINUX="console=a console=b console=c -- console=d"' "$consoles -- console=d"
+
+	# Repeat imaging with a different port. Only the new consoles should remain.
+	serial_port=ttyS1
+	serial_port_num=1
+	modify_grub_template || fail "second GRUB rewrite failed"
+	assert_eq "single GRUB assignment" 1 "$(grep -c '^GRUB_CMDLINE_LINUX=' "$grub_file")"
+	assert_eq "updated serial settings" \
+		"console=tty0 console=ttyS1,115200 -- console=d|serial|serial --speed=115200 --unit=1 --word=8 --parity=no --stop=1" \
+		"$(sh -ec '. "$1"; echo "$GRUB_CMDLINE_LINUX|$GRUB_TERMINAL|$GRUB_SERIAL_COMMAND"' sh "$grub_file")"
+
+	for invalid in 'GRUB_CMDLINE_LINUX="unfinished' 'GRUB_CMDLINE_LINUX="${GRUB_CMDLINE_LINUX:-quiet}"' \
+		'GRUB_TERMINAL=console; GRUB_CMDLINE_LINUX="quiet"' \
+		"GRUB_CMDLINE_LINUX='foo=\"bar quiet'"; do
+		printf '%s\n' "$invalid" >"$grub_file"
+		if modify_grub_template 2>"$stderr_file"; then
+			fail "accepted invalid or unsupported assignment [$invalid]"
+		fi
+		[[ -s "$stderr_file" ]] || fail "no diagnostic for [$invalid]"
+		assert_eq "failed rewrite leaves original intact" "$invalid" "$(<"$grub_file")"
+	done
 ) || fail "GRUB assignment rewrite failed"
 
 echo "verify_sha: accepts a matching digest for every supported length"
