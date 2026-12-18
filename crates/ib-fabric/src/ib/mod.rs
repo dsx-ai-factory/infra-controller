@@ -19,6 +19,8 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(feature = "test-support")]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use carbide_client_cache::{ClientCache, TlsMaterialEvent};
@@ -57,6 +59,10 @@ pub struct IBFabricManagerImpl {
     credential_reader: Arc<dyn CredentialReader>,
     #[cfg(feature = "test-support")]
     mock_fabric: Arc<mock::MockIBFabric>,
+    /// Whether the mock manager fails to build a client, as when the UFM
+    /// credentials cannot be read.
+    #[cfg(feature = "test-support")]
+    fail_new_client: AtomicBool,
     disable_fabric: Arc<dyn IBFabric>,
     /// Application-lifetime cache of built REST clients, one per fabric, keyed
     /// by fabric name and fingerprinted by [`fabric_client_fingerprint`].
@@ -114,6 +120,13 @@ impl IBFabricManagerImpl {
     #[cfg(feature = "test-support")]
     pub fn get_mock_manager(&self) -> Arc<mock::MockIBFabric> {
         self.mock_fabric.clone()
+    }
+
+    /// Configures whether the mocked manager fails to build a client, as when
+    /// the UFM credentials cannot be read.
+    #[cfg(feature = "test-support")]
+    pub fn set_new_client_failure(&self, fail: bool) {
+        self.fail_new_client.store(fail, Ordering::SeqCst);
     }
 
     /// Resolves one fabric's runtime authentication and matching cache input so explicit policy
@@ -245,6 +258,8 @@ pub fn create_ib_fabric_manager(
         config,
         #[cfg(feature = "test-support")]
         mock_fabric,
+        #[cfg(feature = "test-support")]
+        fail_new_client: AtomicBool::new(false),
         disable_fabric,
         rest_clients: ClientCache::new(log_tls_material_event),
         spiffe_cert_dir: PathBuf::from(rest::SPIFFE_CERT_DIR),
@@ -283,7 +298,14 @@ impl IBFabricManager for IBFabricManagerImpl {
         match self.config.manager_type {
             IBFabricManagerType::Disable => Ok(self.disable_fabric.clone()),
             #[cfg(feature = "test-support")]
-            IBFabricManagerType::Mock => Ok(self.mock_fabric.clone()),
+            IBFabricManagerType::Mock => {
+                if self.fail_new_client.load(Ordering::SeqCst) {
+                    return Err(IbError::CredentialConfigurationError(
+                        "simulated unreadable UFM credentials".to_string(),
+                    ));
+                }
+                Ok(self.mock_fabric.clone())
+            }
             IBFabricManagerType::Rest => {
                 let endpoint = self
                     .config
