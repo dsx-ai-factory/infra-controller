@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -223,8 +224,9 @@ func TestCLIRegression_RealTerminalAndNonInteractive(t *testing.T) {
 		terminal.send(t, "scope\r")
 		terminal.waitFor(t, "No scope set.")
 
-		// History selection must restore the REPL terminal before entering the
-		// nested selector, then return to raw mode for the selected command.
+		// Once Tab has filled in a command, Up opens history. Selecting an
+		// entry restores the REPL terminal and runs the recalled command.
+		terminal.send(t, "hel\t")
 		terminal.sendBytes(t, []byte{KeyEscape, '[', 'A'})
 		terminal.waitFor(t, "History")
 		terminal.send(t, "\r")
@@ -827,6 +829,123 @@ func TestCLIRegression_RealTerminalAndNonInteractive(t *testing.T) {
 		assert.Contains(t, strings.Join(vpcQueries, "\n"), "siteId=site-2")
 	})
 
+	t.Run("rack operations use the row accepted in the editor", func(t *testing.T) {
+		recorder := &cliRegressionRecorder{}
+		server := httptest.NewServer(newInteractiveRegressionHandler(recorder))
+		defer server.Close()
+
+		command := exec.Command(binaryPath, "--config", writeRegressionConfig(t, server.URL), "tui")
+		command.Env = regressionEnvironment(map[string]string{"NICO_TOKEN": ptyAuthToken, "TERM": "xterm-256color"})
+		terminal := startRegressionPTY(t, command)
+		defer terminal.close()
+		terminal.waitFor(t, "Type a command or")
+
+		// The inventory name moves to a new ID while the first command is
+		// cancelled. The next command must fetch the other site's racks again.
+		terminal.send(t, "scope site site-two\r")
+		terminal.waitFor(t, "Scope set: site =")
+		terminal.send(t, "rack firmware-state get --site-id=site-1 Disp")
+		terminal.waitFor(t, `rack firmware-state get --site-id=site-1 "Display Rack"`)
+		terminal.sendBytes(t, []byte{KeyCtrlC})
+
+		// Spell the site flag differently so only the new menu can satisfy
+		// the wait. A space after Tab submits the newly selected rack.
+		terminal.send(t, "rack firmware-state get --site-id site-1 Disp")
+		terminal.waitFor(t, `rack firmware-state get --site-id site-1 "Display Rack"`)
+		terminal.send(t, "\t \r")
+		terminal.waitFor(t, "firmware-for-selected-rack")
+
+		// Highlight the second row with Up, accept it with Enter, then add the
+		// source operand. Both the selected ID and the added source reach DELETE.
+		terminal.send(t, "scope site site-two\r")
+		terminal.waitFor(t, "Scope set: site =")
+		terminal.send(t, "rack health-report delete --site-id=site-1 ")
+		terminal.waitFor(t, `rack health-report delete --site-id=site-1 "Display Rack"`)
+		terminal.send(t, "\x1b[A\r thermal\r")
+		terminal.waitFor(t, "Run rack health-report delete (DELETE)?")
+		require.Empty(t, recorder.matching(http.MethodDelete, "/v2/org/acme/nico/rack/retained/health-report/thermal"))
+		terminal.send(t, "y\r")
+		terminal.waitFor(t, "nico:acme")
+
+		// Editing the rack name itself clears the selection, so this read
+		// uses the operator's new external ID.
+		terminal.send(t, "rack firmware-state get Disp")
+		terminal.waitFor(t, `rack firmware-state get "Display Rack"`)
+		terminal.send(t, "\t\x7f east\"\r")
+		terminal.waitFor(t, "firmware-for-edited-rack")
+		terminal.send(t, "exit\r")
+		terminal.waitForExit(t)
+
+		var rackRequests []string
+		for _, request := range recorder.snapshot() {
+			if strings.HasPrefix(request.Path, "/v2/org/acme/nico/rack") {
+				rackRequests = append(rackRequests, request.Method+" "+request.Path+"?"+request.Query)
+			}
+		}
+		// Before the explicit site flag is typed, completion legitimately lists
+		// the active site. Once the site is supplied, edits must reuse its list.
+		const list = "GET /v2/org/acme/nico/rack?pageNumber=1&pageSize=100&siteId="
+		assert.Equal(t, []string{
+			list + "site-2", list + "site-1", list + "site-1", "GET /v2/org/acme/nico/rack/chosen/firmware?siteId=site-1",
+			list + "site-2", list + "site-1", "DELETE /v2/org/acme/nico/rack/retained/health-report/thermal?siteId=site-1",
+			list + "site-1", "GET /v2/org/acme/nico/rack/Display Rack east/firmware?siteId=site-1",
+		}, rackRequests)
+	})
+
+	t.Run("rack firmware lookup distinguishes an ID from another rack's name", func(t *testing.T) {
+		recorder := &cliRegressionRecorder{}
+		server := httptest.NewServer(newInteractiveRegressionHandler(recorder))
+		defer server.Close()
+
+		command := exec.Command(binaryPath, "--config", writeRegressionConfig(t, server.URL), "tui")
+		command.Env = regressionEnvironment(map[string]string{"NICO_TOKEN": ptyAuthToken, "TERM": "xterm-256color"})
+		terminal := startRegressionPTY(t, command)
+		defer terminal.close()
+		terminal.waitFor(t, "Type a command or")
+		terminal.send(t, "scope site site-two\r")
+		terminal.waitFor(t, "Scope set: site =")
+
+		for _, test := range []struct {
+			input    string
+			namedIDs []string
+			keys     string
+			result   string
+		}{
+			// Even one matching name needs a choice: the typed value might be an unlisted ID.
+			{"Lab Rack", []string{"rack-b"}, "\x1b[B\r", `"id": "rack-b"`},
+			// The literal ID remains usable when two addressable racks also share that name.
+			{"Shared Rack", []string{"rack-c", "rack-d"}, "\r", `"id": "Shared Rack"`},
+			// Pick the second namesake by its external ID.
+			{"Shared Rack", []string{"rack-c", "rack-d"}, "rack-d\r", `"id": "rack-d"`},
+			// Ctrl+D cancels before requesting firmware from any rack.
+			{"Shared Rack", []string{"rack-c", "rack-d"}, "\x04", "selection cancelled"},
+		} {
+			terminal.send(t, fmt.Sprintf("rack firmware-state get %q\r", test.input))
+			terminal.waitFor(t, fmt.Sprintf("Use rack ID %q", test.input))
+			for _, id := range test.namedIDs {
+				terminal.waitFor(t, fmt.Sprintf("Use rack named %q (ID %q)", test.input, id))
+			}
+			terminal.send(t, test.keys)
+			terminal.waitFor(t, test.result)
+		}
+		terminal.send(t, "exit\r")
+		terminal.waitForExit(t)
+
+		var firmwarePaths []string
+		for _, request := range recorder.snapshot() {
+			if strings.HasSuffix(request.Path, "/firmware") {
+				assert.Equal(t, http.MethodGet, request.Method)
+				assert.Equal(t, "siteId=site-2", request.Query)
+				firmwarePaths = append(firmwarePaths, request.Path)
+			}
+		}
+		assert.Equal(t, []string{
+			"/v2/org/acme/nico/rack/rack-b/firmware",
+			"/v2/org/acme/nico/rack/Shared Rack/firmware",
+			"/v2/org/acme/nico/rack/rack-d/firmware",
+		}, firmwarePaths)
+	})
+
 	t.Run("interactive Allocation creation uses the selected IPv6 family", func(t *testing.T) {
 		recorder := &cliRegressionRecorder{}
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
@@ -1280,6 +1399,7 @@ func regressionEnvironment(overrides map[string]string) []string {
 }
 
 func newInteractiveRegressionHandler(recorder *cliRegressionRecorder) http.Handler {
+	var rackLists atomic.Int32
 	return http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		body, _ := io.ReadAll(request.Body)
 		recorder.append(cliRegressionRequest{
@@ -1294,6 +1414,38 @@ func newInteractiveRegressionHandler(recorder *cliRegressionRecorder) http.Handl
 		w.Header().Set("Content-Type", "application/json")
 
 		switch {
+		case request.Method == http.MethodGet && request.URL.Path == "/v2/org/acme/nico/rack" && request.URL.Query().Get("siteId") == "site-2":
+			// Legacy rows have no external ID, and two addressable racks can share a name.
+			_, _ = io.WriteString(w, `[{"name":"Lab Rack"},{"id":"rack-b","name":"Lab Rack"},
+				{"id":"rack-c","name":"Shared Rack"},{"id":"rack-d","name":"Shared Rack"}]`)
+		case request.Method == http.MethodGet && request.URL.Path == "/v2/org/acme/nico/rack/Shared Rack/firmware":
+			// This rack can be read by ID before it appears in the list.
+			_, _ = io.WriteString(w, `{"id":"Shared Rack","components":[]}`)
+		case request.Method == http.MethodGet && request.URL.Path == "/v2/org/acme/nico/rack/rack-b/firmware":
+			_, _ = io.WriteString(w, `{"id":"rack-b","components":[]}`)
+		case request.Method == http.MethodGet && request.URL.Path == "/v2/org/acme/nico/rack/rack-d/firmware":
+			_, _ = io.WriteString(w, `{"id":"rack-d","components":[]}`)
+		case request.Method == http.MethodGet && request.URL.Path == "/v2/org/acme/nico/rack":
+			if request.URL.Query().Get("siteId") != "site-1" {
+				_, _ = io.WriteString(w, `[]`)
+			} else {
+				switch rackLists.Add(1) {
+				case 1:
+					_, _ = io.WriteString(w, `[{"name":"Display Rack","id":"before-clear"}]`)
+				case 2:
+					_, _ = io.WriteString(w, `[{"name":"Display Rack","id":"chosen"}]`)
+				case 3:
+					_, _ = io.WriteString(w, `[{"name":"First Rack","id":"other"},{"name":"Display Rack","id":"retained"}]`)
+				default:
+					_, _ = io.WriteString(w, `[{"name":"Display Rack","id":"different"}]`)
+				}
+			}
+		case request.Method == http.MethodGet && request.URL.Path == "/v2/org/acme/nico/rack/chosen/firmware" && request.URL.Query().Get("siteId") == "site-1":
+			_, _ = io.WriteString(w, `{"id":"firmware-for-selected-rack","components":[]}`)
+		case request.Method == http.MethodGet && request.URL.Path == "/v2/org/acme/nico/rack/Display Rack east/firmware":
+			_, _ = io.WriteString(w, `{"id":"firmware-for-edited-rack","components":[]}`)
+		case request.Method == http.MethodDelete && request.URL.Path == "/v2/org/acme/nico/rack/retained/health-report/thermal":
+			w.WriteHeader(http.StatusNoContent)
 		case request.Method == http.MethodGet &&
 			request.URL.Path == "/v2/org/acme/nico/site":
 			_, _ = io.WriteString(w, `[
