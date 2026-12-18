@@ -581,26 +581,6 @@ nicocli allocation delete <allocation-id>
 
 Deletion is blocked if the tenant has active instances, VPC Prefixes, or Subnets consuming resources from the allocation. Terminate dependent resources first.
 
-In legacy or recovered data, the provider may already have retired the allocation's tenant IP Block (`derivedResourceId`). Inventory can then finish deleting its VPC Prefix once the Site stops reporting the prefix. A later allocation may have reused the same range. When IPAM cannot distinguish the owner, inventory retains the reservation and records it in the REST database. After the prefix is deleted, its status history is unavailable through the VPC Prefix API. Operators with read access to the REST database can find the recorded retention decisions with this query.
-
-```sql
-SELECT created, entity_id AS vpc_prefix_id, message
-FROM status_detail
-WHERE status = 'Deleted'
-  AND message LIKE 'IPAM reservation % was retained after provider IP Block %'
-ORDER BY created DESC;
-```
-
-To look up a known VPC Prefix, add `AND entity_id = '<vpc-prefix-uuid>'` to the `WHERE` clause. Each row records a past retention decision. To check whether IPAM still holds the CIDR, substitute the CIDR and namespace from the message into this read-only query.
-
-```sql
-SELECT cidr, namespace
-FROM prefixes
-WHERE cidr = '<cidr>' AND namespace = '<namespace>';
-```
-
-If the query returns a row, use the provider and Site IDs in the `routingType/providerID/siteID` namespace to check active allocations, Subnets, and VPC Prefixes for the range. A later allocation may own it. If the reservation appears orphaned, contact support with the VPC Prefix ID and recorded message.
-
 ### Multiple Allocations per Tenant
 
 A tenant can have multiple allocations at the same site with different resource types or instance types. The aggregate compute quota for a given instance type is the sum of all allocation constraints for that type across the tenant's allocations at that site.
