@@ -67,55 +67,6 @@ func TestMigrations(t *testing.T) {
 	}
 }
 
-func TestVpcSiteIdentityIndexMigration(t *testing.T) {
-	ctx := context.Background()
-	dbSession := util.GetTestDBSession(t, true)
-	defer dbSession.Close()
-	_, err := dbSession.DB.ExecContext(ctx, "CREATE TABLE vpc (site_id uuid, id uuid, controller_vpc_id uuid, deleted timestamptz)")
-	require.NoError(t, err)
-	_, err = dbSession.DB.ExecContext(ctx, "INSERT INTO vpc DEFAULT VALUES")
-	require.NoError(t, err)
-	_, err = dbSession.DB.ExecContext(ctx, "INSERT INTO vpc DEFAULT VALUES")
-	require.NoError(t, err)
-	// Like an interrupted concurrent build, a failed uniqueness check leaves an invalid index.
-	_, err = dbSession.DB.ExecContext(ctx, "CREATE UNIQUE INDEX CONCURRENTLY vpc_site_identity_idx ON vpc ((1))")
-	require.Error(t, err)
-	var valid bool
-	err = dbSession.DB.QueryRowContext(ctx, "SELECT indisvalid FROM pg_index WHERE indexrelid = 'vpc_site_identity_idx'::regclass").Scan(&valid)
-	require.NoError(t, err)
-	require.False(t, valid)
-
-	target := migrate.NewMigrations()
-	for _, migration := range Migrations.Sorted() {
-		if migration.Name == "20261210213000" {
-			target.Add(migration)
-		}
-	}
-	require.Len(t, target.Sorted(), 1)
-
-	migrator := migrate.NewMigrator(dbSession.DB, target, migrate.WithMarkAppliedOnSuccess(true))
-	require.NoError(t, migrator.Init(ctx))
-	_, err = migrator.Migrate(ctx)
-	require.NoError(t, err)
-	_, err = migrator.Rollback(ctx)
-	require.NoError(t, err)
-	var indexRemoved bool
-	err = dbSession.DB.QueryRowContext(ctx, `SELECT to_regclass('vpc_site_identity_idx') IS NULL`).Scan(&indexRemoved)
-	require.NoError(t, err)
-	require.True(t, indexRemoved)
-
-	group, err := migrator.Migrate(ctx)
-	require.NoError(t, err)
-	require.Len(t, group.Migrations, 1)
-
-	var definition string
-	err = dbSession.DB.QueryRowContext(ctx, `
-		SELECT pg_get_indexdef('vpc_site_identity_idx'::regclass)
-	`).Scan(&definition)
-	require.NoError(t, err)
-	require.Contains(t, definition, "(site_id, COALESCE(controller_vpc_id, id)) WHERE (deleted IS NULL)")
-}
-
 func TestLabelsMigrations(t *testing.T) {
 	tests := []struct {
 		table     string

@@ -311,7 +311,7 @@ func (mvp ManageVpcPrefix) findUnlinkedOperatorRoots(ctx context.Context, siteID
 	}
 	page := cdbp.PageInput{Limit: new(cdbp.TotalLimit)}
 	vpcs, _, err := cdbm.NewVpcDAO(mvp.dbSession).GetAll(ctx, nil, cdbm.VpcFilterInput{
-		SiteIDs: []uuid.UUID{siteID}, SiteVpcIDs: slices.Collect(maps.Keys(vpcIDs)),
+		SiteIDs: []uuid.UUID{siteID}, ControllerVpcIDs: slices.Collect(maps.Keys(vpcIDs)),
 	}, page, nil)
 	if err != nil || len(vpcs) == 0 {
 		return nil, err
@@ -319,7 +319,7 @@ func (mvp ManageVpcPrefix) findUnlinkedOperatorRoots(ctx context.Context, siteID
 	owners := make(map[uuid.UUID]uuid.UUID)
 	tenants := make(map[uuid.UUID]bool)
 	for _, vpc := range vpcs {
-		id := *vpc.GetSiteID()
+		id := *vpc.ControllerVpcID
 		if _, duplicate := owners[id]; duplicate {
 			owners[id] = uuid.Nil
 			continue
@@ -516,10 +516,10 @@ func (mvp ManageVpcPrefix) createOrUpdateVpcPrefixFromSite(
 		vpcDAO := cdbm.NewVpcDAO(mvp.dbSession)
 		sdDAO := cdbm.NewStatusDetailDAO(mvp.dbSession)
 
-		// Parent VPC must already exist in REST; inventory VpcId is the site-facing VPC ID.
+		// Match the Site's controller ID. VPC inventory fills it on legacy rows.
 		vpcMatches, _, vpcErr := vpcDAO.GetAll(ctx, tx, cdbm.VpcFilterInput{
-			SiteVpcIDs: []uuid.UUID{parentVpcID}, SiteIDs: []uuid.UUID{site.ID},
-		}, cdbp.PageInput{Limit: cwutil.GetPtr(cdbp.TotalLimit)}, nil)
+			ControllerVpcIDs: []uuid.UUID{parentVpcID}, SiteIDs: []uuid.UUID{site.ID},
+		}, cdbp.PageInput{Limit: new(2)}, nil)
 		if vpcErr != nil {
 			return nil, fmt.Errorf("unable to create VPC Prefix found on Site: failed to retrieve parent VPC by ID, DB error: %w", vpcErr)
 		}

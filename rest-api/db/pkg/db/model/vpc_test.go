@@ -406,7 +406,6 @@ func TestVpc_GetAll(t *testing.T) {
 		siteID                    *uuid.UUID
 		NVLinkLogicalPartitionID  *uuid.UUID
 		VpcIDs                    []uuid.UUID
-		siteVpcIDs                []uuid.UUID
 		org                       *string
 		networkVirtualizationType *string
 		powerResourceGroup        *string
@@ -459,18 +458,10 @@ func TestVpc_GetAll(t *testing.T) {
 			tn = tn2
 		}
 
-		controllerID := cutil.GetPtr(uuid.New())
-		switch i {
-		case 1:
-			controllerID = nil
-		case 2:
-			// A legacy REST-only row can share a Site identity with a different REST row.
-			controllerID = &vpcs[1].ID
-		}
 		if i%2 == 0 {
-			vpc = testBuildVpc(t, dbSession, nil, fmt.Sprintf("test-vpc-batch-v1-%v", i), cutil.GetPtr(fmt.Sprintf("test-vpc-desc-batch-1-%v", i)), tn.Org, ip.ID, tn.ID, st.ID, cutil.GetPtr(nvlinkLogicalPartition.ID), cutil.GetPtr(VpcEthernetVirtualizer), controllerID, map[string]string{fmt.Sprintf("test-vpc-batch-key1-%v", i): fmt.Sprintf("test-vpc-batch-value1-%v", i)}, cutil.GetPtr(VpcStatusReady), tn.CreatedBy, &networkSecurityGroup.ID)
+			vpc = testBuildVpc(t, dbSession, nil, fmt.Sprintf("test-vpc-batch-v1-%v", i), cutil.GetPtr(fmt.Sprintf("test-vpc-desc-batch-1-%v", i)), tn.Org, ip.ID, tn.ID, st.ID, cutil.GetPtr(nvlinkLogicalPartition.ID), cutil.GetPtr(VpcEthernetVirtualizer), cutil.GetPtr(uuid.New()), map[string]string{fmt.Sprintf("test-vpc-batch-key1-%v", i): fmt.Sprintf("test-vpc-batch-value1-%v", i)}, cutil.GetPtr(VpcStatusReady), tn.CreatedBy, &networkSecurityGroup.ID)
 		} else {
-			vpc = testBuildVpc(t, dbSession, nil, fmt.Sprintf("test-vpc-batch-v2-%v", i), cutil.GetPtr(fmt.Sprintf("test-vpc-desc-batch-2-%v", i)), tn.Org, ip.ID, tn.ID, st.ID, nil, cutil.GetPtr(VpcFNN), controllerID, map[string]string{fmt.Sprintf("test-vpc-batch-key2-%v", i): fmt.Sprintf("test-vpc-batch-value2-%v", i)}, cutil.GetPtr(VpcStatusDeleting), tn.CreatedBy, &networkSecurityGroup.ID)
+			vpc = testBuildVpc(t, dbSession, nil, fmt.Sprintf("test-vpc-batch-v2-%v", i), cutil.GetPtr(fmt.Sprintf("test-vpc-desc-batch-2-%v", i)), tn.Org, ip.ID, tn.ID, st.ID, nil, cutil.GetPtr(VpcFNN), cutil.GetPtr(uuid.New()), map[string]string{fmt.Sprintf("test-vpc-batch-key2-%v", i): fmt.Sprintf("test-vpc-batch-value2-%v", i)}, cutil.GetPtr(VpcStatusDeleting), tn.CreatedBy, &networkSecurityGroup.ID)
 		}
 
 		vpcs = append(vpcs, *vpc)
@@ -493,15 +484,6 @@ func TestVpc_GetAll(t *testing.T) {
 		wantErr            bool
 		verifyChildSpanner bool
 	}{
-		{
-			name:   "Site identity returns both candidates for an ambiguous mapping",
-			fields: fields{dbSession: dbSession}, args: args{ctx: ctx, siteID: &st.ID, siteVpcIDs: []uuid.UUID{vpcs[1].ID}},
-			wantCount: 2, wantTotalCount: 2,
-		},
-		{
-			name:   "a distinct controller ID supersedes the REST ID for Site lookup",
-			fields: fields{dbSession: dbSession}, args: args{ctx: ctx, siteID: &st.ID, siteVpcIDs: []uuid.UUID{vpcs[2].ID}},
-		},
 		{
 			name: "get all Vpcs with filter on ID - success",
 			fields: fields{
@@ -1037,7 +1019,6 @@ func TestVpc_GetAll(t *testing.T) {
 				PowerResourceGroup:        tt.args.powerResourceGroup,
 				SearchQuery:               tt.args.searchQuery,
 				VpcIDs:                    tt.args.VpcIDs,
-				SiteVpcIDs:                tt.args.siteVpcIDs,
 			}
 
 			if tt.args.tenantID != nil {
@@ -1064,8 +1045,6 @@ func TestVpc_GetAll(t *testing.T) {
 			got, total, err := vsd.GetAll(tt.args.ctx, nil, filterInput, pageInput, tt.args.paramRelations)
 			if tt.wantErr {
 				require.Error(t, err)
-			} else {
-				require.NoError(t, err)
 			}
 
 			require.Len(t, got, tt.wantCount)

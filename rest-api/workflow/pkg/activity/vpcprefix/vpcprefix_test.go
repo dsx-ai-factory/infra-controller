@@ -282,10 +282,11 @@ func testVPCSiteBuildAllocation(t *testing.T, dbSession *cdb.Session, st *cdbm.S
 }
 
 // testVPCBuildVPC Building VPC in DB
-func testVPCBuildVPC(t *testing.T, dbSession *cdb.Session, name string, ip *cdbm.InfrastructureProvider, tn *cdbm.Tenant, st *cdbm.Site, ct *uuid.UUID, lb map[string]string, user *cdbm.User, status string) *cdbm.Vpc {
+func testVPCBuildVPC(t *testing.T, dbSession *cdb.Session, name string, ip *cdbm.InfrastructureProvider, tn *cdbm.Tenant, st *cdbm.Site, controllerID *uuid.UUID, lb map[string]string, user *cdbm.User, status string) *cdbm.Vpc {
 	vpcDAO := cdbm.NewVpcDAO(dbSession)
 
 	input := cdbm.VpcCreateInput{
+		ID:                        controllerID,
 		Name:                      name,
 		Description:               cutil.GetPtr("Test VPC"),
 		Org:                       tn.Org,
@@ -293,7 +294,7 @@ func testVPCBuildVPC(t *testing.T, dbSession *cdb.Session, name string, ip *cdbm
 		TenantID:                  tn.ID,
 		SiteID:                    st.ID,
 		NetworkVirtualizationType: cutil.GetPtr(cdbm.VpcEthernetVirtualizer),
-		ControllerVpcID:           ct,
+		ControllerVpcID:           controllerID,
 		Labels:                    lb,
 		Status:                    status,
 		CreatedBy:                 *user,
@@ -718,6 +719,10 @@ func TestManageVpcPrefix_UpdateVpcPrefixesInDB(t *testing.T) {
 			run:  testManageVpcPrefixUpdateVpcPrefixesInDBAutoCreatesAndRestores,
 		},
 		{
+			name: "waits for one VPC to claim the reported controller ID",
+			run:  testVpcPrefixRecoveryWaitsForVpc,
+		},
+		{
 			name: "retries a mixed-parent page and recovers each child under its own root",
 			run:  testMixedParentVpcPrefixRecovery,
 		},
@@ -900,10 +905,65 @@ func testBatchedOperatorRootRecovery(t *testing.T) {
 	run.AssertExpectations(t)
 }
 
+func testVpcPrefixRecoveryWaitsForVpc(t *testing.T) {
+	ctx := context.Background()
+	f := newTenantVpcPrefixFixture(t)
+	root := f.publishRetiringRoot(t)
+	vpcs := cdbm.NewVpcDAO(f.session)
+	prefixes := cdbm.NewVpcPrefixDAO(f.session)
+	tc := &tmocks.Client{}
+	pool := testTemporalSiteClientPool(t)
+	pool.IDClientMap[f.vpc.SiteID.String()] = tc
+	manager := NewManageVpcPrefix(f.session, pool)
+	unlinked := &corev1.VpcPrefix{
+		Id: &corev1.VpcPrefixId{Value: uuid.NewString()}, VpcId: f.child.VpcId,
+		SitePrefixId: &corev1.SitePrefixId{Value: uuid.NewString()},
+		Config:       &corev1.VpcPrefixConfig{Prefix: "10.20.2.0/24"}, Status: f.child.Status,
+	}
+	requireDeferred := func() {
+		t.Helper()
+		page := &corev1.VpcPrefixInventory{VpcPrefixes: []*corev1.VpcPrefix{f.child, unlinked}}
+		require.NoError(t, manager.UpdateVpcPrefixesInDB(ctx, f.vpc.SiteID, page))
+		tc.AssertNumberOfCalls(t, "ExecuteWorkflow", 0)
+		_, err := prefixes.GetByID(ctx, nil, f.childID, nil)
+		require.ErrorIs(t, err, cdb.ErrDoesNotExist)
+	}
+
+	// The REST primary key alone does not confirm a Site-reported VPC.
+	_, err := vpcs.Clear(ctx, nil, cdbm.VpcClearInput{VpcID: f.vpc.ID, ControllerVpcID: true})
+	require.NoError(t, err)
+	requireDeferred()
+
+	_, err = vpcs.Update(ctx, nil, cdbm.VpcUpdateInput{VpcID: f.vpc.ID, ControllerVpcID: &f.vpc.ID})
+	require.NoError(t, err)
+	legacy, err := vpcs.Create(ctx, nil, cdbm.VpcCreateInput{
+		Name: "legacy", Org: f.vpc.Org, TenantID: f.vpc.TenantID, SiteID: f.vpc.SiteID,
+		InfrastructureProviderID: f.vpc.InfrastructureProviderID, CreatedBy: cdbm.User{ID: f.vpc.CreatedBy},
+		ControllerVpcID: &f.vpc.ID, Status: cdbm.VpcStatusReady,
+	})
+	require.NoError(t, err)
+	requireDeferred()
+
+	// Once only the historical VPC matches, persist its REST primary key.
+	_, err = vpcs.Clear(ctx, nil, cdbm.VpcClearInput{VpcID: f.vpc.ID, ControllerVpcID: true})
+	require.NoError(t, err)
+	inventory := &corev1.VpcPrefixInventory{VpcPrefixes: []*corev1.VpcPrefix{f.child}}
+	require.NoError(t, manager.UpdateVpcPrefixesInDB(ctx, f.vpc.SiteID, inventory))
+	child, err := prefixes.GetByID(ctx, nil, f.childID, nil)
+	require.NoError(t, err)
+	require.Equal(t, legacy.ID, child.VpcID)
+	require.Equal(t, &root.ID, child.IPBlockID)
+}
+
 func testMixedParentVpcPrefixRecovery(t *testing.T) {
 	ctx := context.Background()
 	f := newTenantVpcPrefixFixture(t)
+	// Both the reverse lookup and the recovery transaction receive the historical controller ID.
+	controllerID := uuid.New()
+	_, err := cdbm.NewVpcDAO(f.session).Update(ctx, nil, cdbm.VpcUpdateInput{VpcID: f.vpc.ID, ControllerVpcID: &controllerID})
+	require.NoError(t, err)
 	child := f.child
+	child.VpcId.Value = controllerID.String()
 	operatorID, providerChildID := uuid.New(), uuid.New()
 	providerChild := &corev1.VpcPrefix{
 		Id: &corev1.VpcPrefixId{Value: providerChildID.String()}, VpcId: child.VpcId,
@@ -1344,7 +1404,7 @@ func testManageVpcPrefixUpdateVpcPrefixesInDBAutoCreatesAndRestores(t *testing.T
 	site := testVPCBuildSite(t, dbSession, provider, "test-site", providerUser)
 
 	parentVpc := testVPCBuildVPC(
-		t, dbSession, "parent-vpc", provider, tenant, site, nil, nil, tenantUser, cdbm.VpcStatusReady,
+		t, dbSession, "parent-vpc", provider, tenant, site, cutil.GetPtr(uuid.New()), nil, tenantUser, cdbm.VpcStatusReady,
 	)
 	controllerVpcID := parentVpc.ID
 	ipBlock := testVPCPrefixBuildIPBlock(
@@ -1841,7 +1901,7 @@ func TestManageVpcPrefix_CreateOrUpdateVpcPrefixFromSite(t *testing.T) {
 	authorizedTenant := testVPCBuildTenant(t, dbSession, "test-authorized-tenant", authorizedTenantOrg, authorizedTenantUser)
 
 	parentVpc := testVPCBuildVPC(
-		t, dbSession, "parent-vpc", provider, authorizedTenant, site, nil, nil, authorizedTenantUser, cdbm.VpcStatusReady,
+		t, dbSession, "parent-vpc", provider, authorizedTenant, site, cutil.GetPtr(uuid.New()), nil, authorizedTenantUser, cdbm.VpcStatusReady,
 	)
 	controllerVpcID := parentVpc.ID
 	ipBlock := testVPCPrefixBuildIPBlock(
@@ -2128,7 +2188,7 @@ func TestManageVpcPrefix_CreateOrUpdateVpcPrefixFromSite(t *testing.T) {
 			testTenant := testVPCBuildTenant(t, testDBSession, "test-tenant", testTenantOrg, testTenantUser)
 			testSite := testVPCBuildSite(t, testDBSession, testProvider, "test-site", testProviderUser)
 			testParentVpc := testVPCBuildVPC(
-				t, testDBSession, "parent-vpc", testProvider, testTenant, testSite, nil, nil, testTenantUser, cdbm.VpcStatusReady,
+				t, testDBSession, "parent-vpc", testProvider, testTenant, testSite, cutil.GetPtr(uuid.New()), nil, testTenantUser, cdbm.VpcStatusReady,
 			)
 			storedIPBlock := testVPCPrefixBuildIPBlock(
 				t, testDBSession, "stored-ip-block", testSite, testProvider, &testTenant.ID,
@@ -2326,7 +2386,7 @@ func testCreateOrUpdateVpcPrefixRejectsHostBitsEqualLengthCIDR(t *testing.T) {
 	site := testVPCBuildSite(t, dbSession, provider, "test-site", providerUser)
 
 	parentVpc := testVPCBuildVPC(
-		t, dbSession, "parent-vpc", provider, tenant, site, nil, nil, tenantUser, cdbm.VpcStatusReady,
+		t, dbSession, "parent-vpc", provider, tenant, site, cutil.GetPtr(uuid.New()), nil, tenantUser, cdbm.VpcStatusReady,
 	)
 	ipBlock := testVPCPrefixBuildIPBlock(
 		t, dbSession, "test-full-grant-ip-block", site, provider, &tenant.ID,
@@ -2391,7 +2451,7 @@ func testCreateOrUpdateVpcPrefixSkipsFullGrantIPBlock(t *testing.T) {
 	site := testVPCBuildSite(t, dbSession, provider, "test-site", providerUser)
 
 	parentVpc := testVPCBuildVPC(
-		t, dbSession, "parent-vpc", provider, tenant, site, nil, nil, tenantUser, cdbm.VpcStatusReady,
+		t, dbSession, "parent-vpc", provider, tenant, site, cutil.GetPtr(uuid.New()), nil, tenantUser, cdbm.VpcStatusReady,
 	)
 	ipBlock := testVPCPrefixBuildIPBlock(
 		t, dbSession, "test-full-grant-ip-block", site, provider, &tenant.ID,
@@ -2460,7 +2520,7 @@ func testCreateOrUpdateVpcPrefixSkipsRestoreWhenPrefixDiffers(t *testing.T) {
 	site := testVPCBuildSite(t, dbSession, provider, "test-site", providerUser)
 
 	parentVpc := testVPCBuildVPC(
-		t, dbSession, "parent-vpc", provider, tenant, site, nil, nil, tenantUser, cdbm.VpcStatusReady,
+		t, dbSession, "parent-vpc", provider, tenant, site, cutil.GetPtr(uuid.New()), nil, tenantUser, cdbm.VpcStatusReady,
 	)
 	ipBlock := testVPCPrefixBuildIPBlock(
 		t, dbSession, "test-prefix-mismatch-ip-block", site, provider, &tenant.ID,
@@ -2778,7 +2838,7 @@ func testCreateOrUpdateVpcPrefixSkipsIDOwnedByDifferentSite(t *testing.T) {
 	siteB := testVPCBuildSite(t, dbSession, provider, "test-site-b", providerUser)
 
 	vpcA := testVPCBuildVPC(t, dbSession, "vpc-a", provider, tenant, siteA, nil, nil, tenantUser, cdbm.VpcStatusReady)
-	vpcB := testVPCBuildVPC(t, dbSession, "vpc-b", provider, tenant, siteB, nil, nil, tenantUser, cdbm.VpcStatusReady)
+	vpcB := testVPCBuildVPC(t, dbSession, "vpc-b", provider, tenant, siteB, cutil.GetPtr(uuid.New()), nil, tenantUser, cdbm.VpcStatusReady)
 
 	ipBlockA := testVPCPrefixBuildIPBlock(
 		t, dbSession, "ip-block-a", siteA, provider, &tenant.ID,
