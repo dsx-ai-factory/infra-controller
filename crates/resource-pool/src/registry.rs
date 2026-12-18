@@ -250,7 +250,6 @@ impl ResourcePoolRegistry {
     /// binding writes, and saved bindings cannot switch providers or value families.
     /// Unbound local inventory and saved definitions still belong to Integrated.
     /// The source and transaction rules are the same as [`Self::resolve`].
-    /// This lower-level entry point does not enable remote selection in configuration.
     pub async fn resolve_with_remotes(
         source: PoolDefinitionSource,
         txn: &mut PgConnection,
