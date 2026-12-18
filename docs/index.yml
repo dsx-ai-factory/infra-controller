@@ -187,6 +187,8 @@ navigation:
           path: configuration/kmip-kek-provider.md
         - page: Credential Sources
           path: configuration/credential-sources.md
+        - page: Configure a Postgres Resource Pool
+          path: configuration/postgres-resource-pools.md
         - page: Host Naming
           path: configuration/host-naming.md
         - page: DNS
