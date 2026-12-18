@@ -237,6 +237,13 @@ The `nico-dev` realm includes:
 
 ### Apply
 
+On a cluster whose `keycloak` database holds a realm created on Keycloak `24.0`, the command below starts `26.8.3`, which migrates that database one way. Before running it:
+
+- Dump the `keycloak` database. Keycloak does not support `24.0` on a migrated database, so the dump is the only way back.
+- Record the `kc.org.domain` of each identity provider in the realm, then set it again after the rollout. The upgrade removes that entry, and email login fails without it. [Identity Providers](../../docs/manuals/upgrade.md#identity-providers) has both commands. Pass `-r nico-dev` in place of `-r nico`.
+
+A new deployment needs neither step.
+
 ```bash
 kubectl apply -k deploy/kustomize/base/keycloak -n nico-rest
 ```
@@ -250,6 +257,8 @@ kubectl exec -n nico-rest deployment/keycloak -- \
 ```
 
 Without this step, the Keycloak Admin API answers `nico-rest-api` with `401`. Keycloak also leaves the `client_id` claim out of the token of a service account client that requested no token before the upgrade. A realm imported by `26.8.3` needs no extra step.
+
+The script logs in with `KC_BOOTSTRAP_ADMIN_PASSWORD` from the pod. If the `master` admin password no longer matches that value, the script fails at login and assigns no scope. In that case, assign the scopes with `kcadm.sh` as [Client Scopes in an Existing Realm](../../docs/manuals/upgrade.md#client-scopes-in-an-existing-realm) describes, using `nico-dev` and `nico-api` in place of `nico` and `nico-rest`.
 
 ---
 
