@@ -4,10 +4,13 @@
 package postgres
 
 import (
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/require"
 
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/eventrule"
@@ -78,6 +81,88 @@ func TestStore_Create(t *testing.T) {
 			}
 			// Reuse the same ID and values so the next Create uses the cached SQL.
 			require.NoError(t, store.Delete(ctx, rule.ID))
+		})
+	}
+
+	for _, test := range []struct {
+		name           string
+		reuseID        bool
+		wantConstraint string
+	}{
+		{name: "duplicate name is a conflict", wantConstraint: "event_rules_name_key"},
+		{name: "duplicate UUID is not a name conflict", reuseID: true, wantConstraint: "event_rules_pkey"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			store := newTestStore(t)
+			ctx := t.Context()
+			existing, err := store.Create(ctx, rule)
+			require.NoError(t, err)
+			input := rule.Clone()
+			input.Description = "must not overwrite the existing policy"
+			if test.reuseID {
+				input.Name = "another policy name"
+			} else {
+				input.ID = uuid.New()
+			}
+
+			created, err := store.Create(ctx, &input)
+			require.Nil(t, created)
+			require.Error(t, err)
+			require.Equal(t, !test.reuseID, errors.Is(err, eventrule.ErrRuleNameConflict))
+			var pgErr *pgconn.PgError
+			require.ErrorAs(t, err, &pgErr, "the original database cause must be retained")
+			require.Equal(t, test.wantConstraint, pgErr.ConstraintName)
+			stored, err := store.GetByID(ctx, rule.ID)
+			require.NoError(t, err)
+			require.Equal(t, existing, stored)
+			if !test.reuseID {
+				_, err = store.GetByID(ctx, input.ID)
+				require.ErrorIs(t, err, eventrule.ErrRuleNotFound)
+			}
+		})
+	}
+}
+
+func TestStore_UpdateMetadata(t *testing.T) {
+	store := newTestStore(t)
+	ctx := t.Context()
+	var rules []*eventrule.Rule
+	for _, name := range []string{"occupied name", "original name"} {
+		rule, err := store.Create(ctx, &eventrule.Rule{
+			ID: uuid.New(), Origin: eventrule.RuleOriginPersisted, Name: name, EventType: "test.event",
+			Description: "original description",
+			Policy:      eventrule.Policy{Actions: []eventrule.Action{{Name: "record", Spec: &eventrule.Noop{}}}},
+		})
+		require.NoError(t, err)
+		rules = append(rules, rule)
+	}
+
+	err := store.UpdateMetadata(ctx, rules[1].ID, eventrule.RuleMetadata{
+		Name: rules[0].Name, Description: "must not be applied",
+	})
+	require.ErrorIs(t, err, eventrule.ErrRuleNameConflict)
+	var pgErr *pgconn.PgError
+	require.ErrorAs(t, err, &pgErr)
+	require.Equal(t, "event_rules_name_key", pgErr.ConstraintName)
+	for _, expected := range rules {
+		stored, err := store.GetByID(ctx, expected.ID)
+		require.NoError(t, err)
+		require.Equal(t, expected, stored)
+	}
+}
+
+func TestClassifyRuleWriteError(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		err  error
+	}{
+		{name: "different SQLSTATE", err: &pgconn.PgError{Code: "23514", ConstraintName: "event_rules_name_key"}},
+		{name: "other database failure", err: fmt.Errorf("write failed: %w", errors.New("database unavailable"))},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			err := classifyRuleWriteError(test.err)
+			require.Same(t, test.err, err)
+			require.NotErrorIs(t, err, eventrule.ErrRuleNameConflict)
 		})
 	}
 }

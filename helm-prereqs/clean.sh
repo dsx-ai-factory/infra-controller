@@ -104,6 +104,10 @@ if kubectl get namespace dpf-operator-system &>/dev/null; then
     # the controllers can still finalize them.
     kubectl delete dpudeployments,dpuservicechains,dpuservices,dpusets \
         --all -n dpf-operator-system --timeout=120s 2>/dev/null || true
+    # Give NICo extension services in every namespace time to
+    # finalize workloads and SPIFFE entries while their DPU clusters are up.
+    kubectl delete dpuservices.svc.dpu.nvidia.com --all-namespaces -l nico/extension-service-id \
+        --timeout=120s 2>/dev/null || true
     kubectl delete dpuserviceinterfaces,dpuservicetemplates,dpuserviceconfigurations,dpuservicenads \
         --all -n dpf-operator-system --timeout=120s 2>/dev/null || true
     # NOTE: if DPUs are mid-provisioning (OSInstall / ConfigureFirmware state)

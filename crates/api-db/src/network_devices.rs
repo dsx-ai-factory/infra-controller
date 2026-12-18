@@ -26,7 +26,7 @@ use model::network_devices::{
 use sqlx::PgConnection;
 
 use super::{DatabaseError, ObjectFilter};
-use crate::db_read::DbReader;
+use crate::db_read::AsDbReader;
 
 #[cfg(test)]
 mod test_explicit_columns;
@@ -51,14 +51,17 @@ fn get_port_data<'a>(
         .ok_or_else(|| LldpError::MissingPort(port.to_owned()))
 }
 
-pub async fn find<DB>(
+/// `find` selects all network devices, one ID, or a list of IDs through
+/// `filter`, returning an empty list when none match.
+/// When `include_dpus` is enabled in `search_config`,
+/// it also reads each device's DPU associations; otherwise `dpus` is empty.
+/// Any device or association query failure returns a [`DatabaseError`].
+/// The caller supplies the [`AsDbReader`]; pool reads do not share a snapshot.
+pub async fn find<DB: AsDbReader>(
     txn: &mut DB,
     filter: ObjectFilter<'_, &str>,
     search_config: &NetworkDeviceSearchConfig,
-) -> Result<Vec<NetworkDevice>, DatabaseError>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> Result<Vec<NetworkDevice>, DatabaseError> {
     let mut query = sqlx::QueryBuilder::new(format!(
         "SELECT {} FROM {}",
         NetworkDevice::db_aliased_columns(),
@@ -68,7 +71,7 @@ where
     let mut devices: Vec<NetworkDevice> = match filter {
         ObjectFilter::All => query
             .build_query_as::<NetworkDevice>()
-            .fetch_all(&mut *txn)
+            .fetch_all(txn.as_db_reader())
             .await
             .map_err(|e| DatabaseError::new("network_devices All", e)),
         ObjectFilter::One(id) => {
@@ -76,7 +79,7 @@ where
             query.push_bind(id);
             query
                 .build_query_as::<NetworkDevice>()
-                .fetch_all(&mut *txn)
+                .fetch_all(txn.as_db_reader())
                 .await
                 .map_err(|e| DatabaseError::new("network_devices One", e))
         }
@@ -86,7 +89,7 @@ where
             query.push(")");
             query
                 .build_query_as::<NetworkDevice>()
-                .fetch_all(&mut *txn)
+                .fetch_all(txn.as_db_reader())
                 .await
                 .map_err(|e| DatabaseError::new("network_devices List", e))
         }
@@ -94,9 +97,11 @@ where
 
     if search_config.include_dpus {
         for device in &mut devices {
-            device.dpus =
-                dpu_to_network_device_map::find_by_network_device_id(&mut *txn, device.id())
-                    .await?;
+            device.dpus = dpu_to_network_device_map::find_by_network_device_id(
+                txn.as_db_reader(),
+                device.id(),
+            )
+            .await?;
         }
     }
 
@@ -181,13 +186,13 @@ pub async fn cleanup_unused_switches(
     Ok(())
 }
 
-pub async fn get_topology<DB>(
+/// `get_topology` returns the matching network devices with their DPU
+/// associations, using [`find`] with DPU lookups enabled. Query failures
+/// propagate, and no transaction is opened for the supplied [`AsDbReader`].
+pub async fn get_topology<DB: AsDbReader>(
     txn: &mut DB,
     filter: ObjectFilter<'_, &str>,
-) -> Result<NetworkTopologyData, DatabaseError>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> Result<NetworkTopologyData, DatabaseError> {
     Ok(NetworkTopologyData {
         network_devices: find(txn, filter, &NetworkDeviceSearchConfig::new(true)).await?,
     })

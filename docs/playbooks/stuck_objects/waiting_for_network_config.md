@@ -8,6 +8,8 @@ For a live network update, use it when the host waits in
 `NetworkConfigUpdate/WaitingForConfigSynced` or
 `NetworkConfigUpdate/ReleaseOldResources`.
 
+If instance creation returns HTTP 412 for a `Ready` host whose DPUs have yet to acknowledge the current configuration, refer to [Allocation Requires the Applied Configuration](#allocation-requires-the-applied-configuration).
+
 ## Readiness Checks
 
 `WaitingForNetworkConfig` evaluates these conditions before provisioning can
@@ -44,6 +46,27 @@ The following paths have different behavior:
 Refer to
 [DPU ToR Uplink Health](../../dpu-management/dpu_configuration.md#dpu-tor-uplink-health)
 for the uplink threshold, alert visibility, and classifications.
+
+## Allocation Requires the Applied Configuration
+
+Core rejects allocation on a `Ready` host until every associated DPU acknowledges the current managed host network configuration version. During normal provisioning on a host with DPUs, `WaitingForNetworkConfig` also waits for the DPUs to acknowledge the managed host configuration for the tenant.
+
+A DPU that has sent no report has not acknowledged the configuration. A host without associated DPUs always passes this check.
+
+Core evaluates the DPU version after the other host eligibility checks. If a `PreventAllocations` alert is the first blocker, a request without `allow_unhealthy_machine` gets the health error and `FindHostStatesByIds` reports `health_alert`.
+
+While this check is the one that fails:
+
+- `AllocateInstance` and `AllocateInstances` return `FAILED_PRECONDITION` with the message `machine <host-machine-id> has a DPU that has not applied the current network configuration; retry after it has been applied`. Neither `allow_unhealthy_machine` nor a health `Replace` override bypasses the check.
+- When Core rejects a selected host for this reason, NICo REST returns HTTP 412 and includes the Core error message. If Core rejects any selected host in a batch create, the entire batch fails. For a targeted create, retry after every associated DPU has acknowledged the current version. A create by instance type can select the same machine again on a retry, because the check does not change the machine status that REST shows. A batch create with `topologyOptimized` enabled, which is the default, selects from the NVLink domain that has the most available `Ready` machines, so its retries can keep failing while that domain has fewer hosts that pass the check than the batch needs.
+- `FindHostStatesByIds` reports `allocation.allocatable` as `false` with the `blocking_reason` `dpu_network_config_not_applied`.
+- The `carbide_hosts_usable_count` gauge excludes the host, and `carbide_gpus_usable_count` excludes its GPUs. Core excludes the host from the `unused_usable` allocation statistic of its instance type. NICo REST computes `allocationStats.unusedUsable` from unused machines whose REST status is `Ready` and caps the result at the unused allocation. This statistic can still include a host that fails the DPU configuration check.
+
+The check also fails when NICo publishes a new configuration version for a `Ready` host, such as when clearing quarantine, until every associated DPU reports the new version. The `network-config-fetch-secs` and `main-loop-idle-secs` settings in the `[period]` section of the DPU agent configuration each default to 30 seconds, with up to 10% jitter on each scheduled wait. Together those waits can add up to 66 seconds. Fetching, applying, and reporting the new configuration add to the elapsed time, as does a main-loop iteration that is already running when the new version arrives.
+
+After a DPU agent restarts, allocation can start failing when Core records a network status report without a configuration version. The check passes again when Core has recorded the current version for every associated DPU. When HBN is up and the configuration applies successfully, the next main-loop iteration can report the version. With the default settings, that iteration starts after the current iteration finishes and the agent waits up to 33 seconds.
+
+If the check keeps failing, use [Inspect the Wait Condition](#inspect-the-wait-condition) to find the attached DPU IDs and compare `Config Version` in `dpu network config` with `Network config version` in `dpu network status`. The status command lists up to 2,000 observations. On a larger site, an absent row can mean the DPU falls outside that limit. Refer to [Inspect DPU Logs](#inspect-dpu-logs) for configuration errors.
 
 ## Inspect the Wait Condition
 

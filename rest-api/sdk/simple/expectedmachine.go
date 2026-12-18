@@ -193,8 +193,8 @@ func expectedMachineFromStandard(api standard.ExpectedMachine) ExpectedMachine {
 		Labels:                   api.Labels,
 		Sku:                      api.Sku,
 		Machine:                  api.Machine,
-		DpuPolicy:                api.DpuPolicy,
-		RetainBmcCredentials:     api.RetainBmcCredentials,
+		DpuPolicy:                api.GetDpuPolicy(),
+		RetainBmcCredentials:     api.GetRetainBmcCredentials(),
 		Created:                  api.Created,
 		Updated:                  api.Updated,
 	}

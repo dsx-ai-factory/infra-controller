@@ -30,6 +30,9 @@
 			{% if !nvlink_config_synced.is_empty() %}
 			{% call ui::stat("NVLink") %}<span class="bubble{% if nvlink_config_synced == "Synced" %} success{% else %} warning{% endif %}">{{ nvlink_config_synced }}</span>{% endcall %}
 			{% endif %}
+			{% if !spx_config_synced.is_empty() %}
+			{% call ui::stat("SPX") %}<span class="bubble{% if spx_config_synced == "Synced" %} success{% else %} warning{% endif %}">{{ spx_config_synced }}</span>{% endcall %}
+			{% endif %}
 		</div>
 		<div class="entity-summary-groups">
 			<div class="entity-summary-group">
@@ -43,6 +46,8 @@
 					<dd>{{ ib_config_version|config_version|safe }}</dd>
 					<dt>NVLink</dt>
 					<dd>{{ nvlink_config_version|config_version|safe }}</dd>
+					<dt>SPX</dt>
+					<dd>{{ spx_config_version|config_version|safe }}</dd>
 				</dl>
 			</div>
 			<div class="entity-summary-group">

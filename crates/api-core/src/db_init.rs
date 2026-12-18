@@ -192,7 +192,15 @@ pub(crate) async fn create_initial_networks(
     // Each prepared pair reaches its entity transaction before we ask for the
     // next segment. Earlier commits survive a later provider or SQL failure.
     for (name, def) in networks.iter().sorted_by_key(|(name, _)| *name) {
-        create_initial_network_individually(api, name, def, domain_id, admin_networks).await?;
+        // Boxed: this future is large enough to overflow a 2 MiB test-thread stack.
+        Box::pin(create_initial_network_individually(
+            api,
+            name,
+            def,
+            domain_id,
+            admin_networks,
+        ))
+        .await?;
     }
     // Earlier segments are committed. Shutdown can stop this site-wide audit
     // without imposing a provider reservation deadline on normal SQL work.
@@ -719,6 +727,12 @@ async fn initial_network_transaction(
     admin_networks: Option<&HashMap<String, NetworkDefinition>>,
 ) -> Result<(db::Transaction<'static>, Option<ConfiguredAdminVpc>), CarbideError> {
     let mut txn = database_transaction(&api.database_connection).await?;
+    // The external Admin FNN seeder waits for DHCP on visible Admin segments
+    // before taking routing/VPC locks. A segment created after this read still
+    // uses the SVI try-lock; contention returns an error to the caller.
+    if admin_networks.is_some() {
+        db::machine_interface::lock_all_admin_segments(&mut txn).await?;
+    }
     db::tenant_prefix_overlap::lock_checks(&mut txn).await?;
     name_lock.fence_transaction(&mut txn).await?;
     let target = match admin_networks {
@@ -1249,6 +1263,7 @@ pub(crate) async fn create_initial_vpcs(
                 ..Default::default()
             },
             network_security_group_id: None,
+            default_nvlink_logical_partition_id: None,
             routing_profile_type: def.routing_profile_type.clone(),
             routing_profile_overrides: def.routing_profile_overrides.clone(),
             power_resource_group: None,
@@ -1373,19 +1388,51 @@ pub(crate) async fn update_network_segments_svi_ip(
             continue;
         }
 
-        let mut txn = db_pool.txn_begin().await?;
-
-        match db::network_segment::allocate_svi_ip(&segment, &mut txn).await {
-            Ok(_) => {
-                txn.commit().await?;
+        // A separate assignment can be finishing for each missing family.
+        // Allow one wait per missing SVI; repeated traffic must not keep
+        // startup retrying this segment indefinitely.
+        let mut waits_left = segment
+            .prefixes
+            .iter()
+            .filter(|p| p.svi_ip.is_none())
+            .count();
+        loop {
+            let mut txn = db_pool.txn_begin().await?;
+            let allocation = async {
+                if segment.config.segment_type != NetworkSegmentType::Tenant {
+                    db::machine_interface::lock_network_segments_exclusive(&mut txn, &[segment.id])
+                        .await?;
+                }
+                db::network_segment::allocate_svi_ip(&segment, &mut txn).await
             }
-            Err(err) => {
-                tracing::error!(
-                    network_segment_id = %segment.id,
-                    error = %err,
-                    "Failed to update SVI IP",
-                );
-                txn.rollback().await?;
+            .await;
+            match allocation {
+                Ok(_) => {
+                    txn.commit().await?;
+                    break;
+                }
+                Err(db::DatabaseError::SviAddressBusy(address)) if waits_left > 0 => {
+                    // A manual assignment can still roll back. Release the
+                    // segment and any prefix rows before waiting for it, then
+                    // let a fresh transaction check both owners again.
+                    txn.rollback().await?;
+                    waits_left -= 1;
+                    let mut waiter = db_pool.txn_begin().await?;
+                    let waited =
+                        db::network_segment::lock_static_assignment_address(&mut waiter, address)
+                            .await;
+                    waiter.rollback().await?;
+                    if let Err(error) = waited {
+                        tracing::error!(network_segment_id = %segment.id, %address, %error,
+                            "Failed to wait for a static assignment during SVI backfill");
+                        break;
+                    }
+                }
+                Err(error) => {
+                    tracing::error!(network_segment_id = %segment.id, %error, "Failed to update SVI IP");
+                    txn.rollback().await?;
+                    break;
+                }
             }
         }
     }
@@ -1752,6 +1799,7 @@ async fn reconcile_admin_vpc(
         power_resource_group: None,
         slaac_enabled: false,
         network_security_group_id: None,
+        default_nvlink_logical_partition_id: None,
         network_virtualization_type: carbide_network::virtualization::VpcVirtualizationType::Fnn,
         metadata: Metadata {
             name: "admin".to_string(),

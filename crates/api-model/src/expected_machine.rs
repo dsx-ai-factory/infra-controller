@@ -102,6 +102,8 @@ where
 /// - `Fixed`: the operator-specified `bmc_ip_address` (static).
 /// - `Retained`: an auto-allocated DHCP address that stays static for the
 ///   lifetime of its machine-interface record.
+/// - `Preserved`: a DHCP-learned address reserved for this MAC across interface
+///   deletion and re-ingestion.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, sqlx::Type, Serialize, Deserialize)]
 #[sqlx(type_name = "bmc_ip_allocation_t", rename_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
@@ -111,6 +113,8 @@ pub enum BmcIpAllocationType {
     Dynamic,
     Fixed,
     Retained,
+    /// Learn a Static DHCP address and reserve it for the BMC MAC across deletion.
+    Preserved,
 }
 
 impl BmcIpAllocationType {
@@ -126,6 +130,9 @@ impl BmcIpAllocationType {
             BmcIpAllocationType::Retained if has_address => {
                 Err("bmc_ip_allocation=retained cannot be combined with bmc_ip_address; use fixed")
             }
+            BmcIpAllocationType::Preserved if has_address => {
+                Err("bmc_ip_allocation=preserved cannot be combined with bmc_ip_address; use fixed")
+            }
             _ => Ok(()),
         }
     }
@@ -135,7 +142,7 @@ impl BmcIpAllocationType {
     pub fn retains_dynamic_ip(self, has_address: bool) -> bool {
         match self {
             BmcIpAllocationType::Auto => !has_address,
-            BmcIpAllocationType::Retained => true,
+            BmcIpAllocationType::Retained | BmcIpAllocationType::Preserved => true,
             BmcIpAllocationType::Dynamic | BmcIpAllocationType::Fixed => false,
         }
     }
@@ -152,6 +159,7 @@ impl BmcIpAllocationType {
             Self::Dynamic => ExpectedInterfaceIpAllocation::Dynamic,
             Self::Fixed => ExpectedInterfaceIpAllocation::Fixed,
             Self::Retained => ExpectedInterfaceIpAllocation::Retained,
+            Self::Preserved => ExpectedInterfaceIpAllocation::Preserved,
         }
     }
 }
@@ -164,6 +172,7 @@ impl From<ExpectedInterfaceIpAllocation> for BmcIpAllocationType {
             ExpectedInterfaceIpAllocation::Dynamic => Self::Dynamic,
             ExpectedInterfaceIpAllocation::Fixed => Self::Fixed,
             ExpectedInterfaceIpAllocation::Retained => Self::Retained,
+            ExpectedInterfaceIpAllocation::Preserved => Self::Preserved,
         }
     }
 }
@@ -308,13 +317,20 @@ pub enum ExpectedInterfaceIpAllocation {
     /// A configured segment-type guard must match the segment selected by the
     /// DHCP relay.
     Retained,
+    /// Learn this family's first stateful DHCP address as Static and reserve it
+    /// for the interface's MAC across deletion and re-ingestion. Only physical
+    /// infrastructure segments support preservation; DPU-served Host admin
+    /// links and DpuLoopback declarations do not. Existing active addresses and
+    /// SLAAC observations are never converted into reservations.
+    /// Name-only inventory needs a MAC before DHCP can apply this policy.
+    Preserved,
 }
 
 impl ExpectedInterfaceIpAllocation {
     /// Validate whether this explicit or resolved policy may be paired with
     /// the interface's `fixed_ip` declaration.
     ///
-    /// Only `Fixed` accepts a configured address. `Dynamic` and `Retained`
+    /// Only `Fixed` accepts a configured address. DHCP-learned policies
     /// require DHCP to select one.
     pub fn validate(self, has_fixed_ip: bool) -> Result<(), &'static str> {
         match self {
@@ -324,6 +340,9 @@ impl ExpectedInterfaceIpAllocation {
             }
             Self::Retained if has_fixed_ip => {
                 Err("ip_allocation=retained cannot be combined with fixed_ip; use fixed")
+            }
+            Self::Preserved if has_fixed_ip => {
+                Err("ip_allocation=preserved cannot be combined with fixed_ip; use fixed")
             }
             _ => Ok(()),
         }
@@ -360,7 +379,7 @@ pub struct ExpectedInterface {
     pub ip_allocation: Option<ExpectedInterfaceIpAllocation>,
     /// Optional guard for the interface's network segment type.
     ///
-    /// For an explicit allocation policy or DPU role, Dynamic and Retained use
+    /// For an explicit allocation policy or DPU role, Dynamic, Retained and Preserved use
     /// this as a guard on the segment selected by the DHCP relay, while Fixed
     /// uses it as a guard on the segment containing the configured address.
     ///
@@ -532,8 +551,13 @@ impl ExpectedInterface {
     }
 
     /// Validate the effective allocation policy against this interface's
-    /// fixed-IP declaration.
+    /// fixed-IP declaration, role, and segment-type guard.
     pub fn validate_ip_allocation(&self) -> Result<(), &'static str> {
+        if self.ip_allocation == Some(ExpectedInterfaceIpAllocation::Preserved)
+            && self.network_segment_type == Some(NetworkSegmentType::Tenant)
+        {
+            return Err("preserved allocation requires an Admin, Underlay or HostInband segment");
+        }
         if self.role.is_dpu_loopback() {
             if self.mac_address.is_none() {
                 return Err("dpu_loopback requires the DPU OS/admin mac_address");
@@ -577,6 +601,9 @@ impl ExpectedInterface {
             }
             ExpectedInterfaceIpAllocation::Retained => {
                 "expected interface does not use retained IP allocation"
+            }
+            ExpectedInterfaceIpAllocation::Preserved => {
+                "expected interface does not use preserved IP allocation"
             }
         })
     }
@@ -678,6 +705,7 @@ impl ExpectedMachine {
             BmcIpAllocationType::Dynamic => Some(ExpectedInterfaceIpAllocation::Dynamic),
             BmcIpAllocationType::Fixed => Some(ExpectedInterfaceIpAllocation::Fixed),
             BmcIpAllocationType::Retained => Some(ExpectedInterfaceIpAllocation::Retained),
+            BmcIpAllocationType::Preserved => Some(ExpectedInterfaceIpAllocation::Preserved),
         };
 
         ExpectedInterface {
@@ -779,6 +807,15 @@ impl ExpectedMachine {
                 (self.data.bmc_ip_allocation != BmcIpAllocationType::Auto)
                     .then_some(self.data.bmc_ip_allocation)
             })
+    }
+
+    /// Whether this declaration explicitly selects Fixed, including the legacy
+    /// Host BMC scalar. Its nested policy can be absent to preserve the existing
+    /// external-address fallback, so the resolved policy alone is insufficient.
+    pub fn has_explicit_fixed_policy(&self, interface: &ExpectedInterface) -> bool {
+        interface.ip_allocation == Some(ExpectedInterfaceIpAllocation::Fixed)
+            || (interface.role.is_host_bmc()
+                && self.data.bmc_ip_allocation == BmcIpAllocationType::Fixed)
     }
 
     /// Normalize one Host BMC declaration and its compatibility columns.
@@ -926,20 +963,16 @@ impl ExpectedMachine {
             compatibility_allocation = ip_allocation;
             host_bmc.ip_allocation = match ip_allocation {
                 BmcIpAllocationType::Auto => None,
-                BmcIpAllocationType::Dynamic => {
+                BmcIpAllocationType::Dynamic
+                | BmcIpAllocationType::Retained
+                | BmcIpAllocationType::Preserved => {
                     if !matches!(overrides.ip_address, Some(Some(_))) {
                         host_bmc.fixed_ip = None;
                     }
-                    Some(ExpectedInterfaceIpAllocation::Dynamic)
+                    Some(ip_allocation.resolved(host_bmc.fixed_ip.is_some()))
                 }
                 BmcIpAllocationType::Fixed if host_bmc.fixed_ip.is_some() => None,
                 BmcIpAllocationType::Fixed => Some(ExpectedInterfaceIpAllocation::Fixed),
-                BmcIpAllocationType::Retained => {
-                    if !matches!(overrides.ip_address, Some(Some(_))) {
-                        host_bmc.fixed_ip = None;
-                    }
-                    Some(ExpectedInterfaceIpAllocation::Retained)
-                }
             };
         }
 
@@ -950,7 +983,7 @@ impl ExpectedMachine {
             if overrides.ip_address.is_some() || overrides.ip_allocation.is_some() {
                 let legacy_allocation: BmcIpAllocationType =
                     host_bmc.resolved_ip_allocation().into();
-                return legacy_allocation.validate(host_bmc.fixed_ip.is_some());
+                legacy_allocation.validate(host_bmc.fixed_ip.is_some())?;
             }
             return Err(message);
         }
@@ -1786,6 +1819,25 @@ mod tests {
                     expect: (ExpectedInterfaceIpAllocation::Retained, None),
                 },
                 Check {
+                    scenario: "preserved learns its address",
+                    input: Declaration {
+                        policy: Some(ExpectedInterfaceIpAllocation::Preserved),
+                        fixed_ip: None,
+                    },
+                    expect: (ExpectedInterfaceIpAllocation::Preserved, None),
+                },
+                Check {
+                    scenario: "preserved cannot also request a fixed address",
+                    input: Declaration {
+                        policy: Some(ExpectedInterfaceIpAllocation::Preserved),
+                        fixed_ip,
+                    },
+                    expect: (
+                        ExpectedInterfaceIpAllocation::Preserved,
+                        Some("ip_allocation=preserved cannot be combined with fixed_ip; use fixed"),
+                    ),
+                },
+                Check {
                     scenario: "explicit retained with fixed IP is rejected",
                     input: Declaration {
                         policy: Some(ExpectedInterfaceIpAllocation::Retained),
@@ -1818,6 +1870,37 @@ mod tests {
         assert_eq!(
             host_bmc.resolved_ip_allocation(),
             ExpectedInterfaceIpAllocation::Retained,
+        );
+    }
+
+    /// Preserved belongs to the physical address space. An explicit Tenant
+    /// guard must fail before allocation; an infrastructure guard remains valid.
+    #[test]
+    fn preserved_rejects_a_tenant_segment_guard() {
+        check_values(
+            [
+                Check {
+                    scenario: "infrastructure segment",
+                    input: NetworkSegmentType::HostInband,
+                    expect: None,
+                },
+                Check {
+                    scenario: "independent tenant address space",
+                    input: NetworkSegmentType::Tenant,
+                    expect: Some(
+                        "preserved allocation requires an Admin, Underlay or HostInband segment",
+                    ),
+                },
+            ],
+            |segment_type| {
+                ExpectedInterface {
+                    ip_allocation: Some(ExpectedInterfaceIpAllocation::Preserved),
+                    network_segment_type: Some(segment_type),
+                    ..Default::default()
+                }
+                .validate_ip_allocation()
+                .err()
+            },
         );
     }
 
@@ -1883,6 +1966,11 @@ mod tests {
                     input: ExpectedInterfaceIpAllocation::Retained,
                     expect: r#""retained""#.to_string(),
                 },
+                Check {
+                    scenario: "preserved",
+                    input: ExpectedInterfaceIpAllocation::Preserved,
+                    expect: r#""preserved""#.to_string(),
+                },
             ],
             |policy| serde_json::to_string(&policy).unwrap(),
         );
@@ -1921,9 +2009,8 @@ mod tests {
     }
 
     /// `BmcIpAllocationType::validate` against whether a `bmc_ip_address` is
-    /// configured, exhaustively over the four variants x has_address. Only three
-    /// combinations are errors: `Fixed` without an address, and `Dynamic` /
-    /// `Retained` with an address. `Auto` is always valid.
+    /// configured. Fixed requires an address; policies that learn an address
+    /// reject one. Auto keeps its compatibility behavior in either case.
     #[test]
     fn bmc_ip_allocation_validate_covers_all_combinations() {
         struct Case {
@@ -1982,6 +2069,18 @@ mod tests {
                 has_address: true,
                 ok: false,
             },
+            Case {
+                name: "preserved without address is valid",
+                mode: BmcIpAllocationType::Preserved,
+                has_address: false,
+                ok: true,
+            },
+            Case {
+                name: "preserved with address is rejected",
+                mode: BmcIpAllocationType::Preserved,
+                has_address: true,
+                ok: false,
+            },
         ];
 
         for case in cases {
@@ -1994,8 +2093,8 @@ mod tests {
         }
     }
 
-    /// `BmcIpAllocationType::retains_dynamic_ip` exhaustively over the four
-    /// variants x has_address. `Retained` always retains; `Auto` retains only
+    /// `BmcIpAllocationType::retains_dynamic_ip` keeps learned management
+    /// addresses non-expiring. Retained and Preserved retain; Auto retains only
     /// when there's no configured address; `Dynamic` and `Fixed` never retain.
     #[test]
     fn bmc_ip_allocation_retains_dynamic_ip_covers_all_combinations() {
@@ -2046,6 +2145,12 @@ mod tests {
             Case {
                 name: "retained without address retains",
                 mode: BmcIpAllocationType::Retained,
+                has_address: false,
+                retains: true,
+            },
+            Case {
+                name: "preserved without address retains",
+                mode: BmcIpAllocationType::Preserved,
                 has_address: false,
                 retains: true,
             },
@@ -2258,6 +2363,45 @@ mod tests {
         let effective = replacement.effective_host_bmc();
         assert_eq!(effective.fixed_ip, Some(fixed_ip));
         assert_eq!(effective.network_segment_type, None);
+    }
+
+    /// A valid scalar policy must not swallow a failure of its merged nested
+    /// declaration. Otherwise PATCH can report success without applying the edit.
+    #[test]
+    fn normalize_host_bmc_rejects_preserved_on_a_stored_tenant_guard() {
+        let previous = ExpectedMachine {
+            id: None,
+            bmc_mac_address: "02:00:00:00:00:01".parse().unwrap(),
+            data: ExpectedMachineData {
+                interfaces: vec![ExpectedInterface {
+                    role: ExpectedInterfaceRole::HostBmc,
+                    ip_allocation: Some(ExpectedInterfaceIpAllocation::Dynamic),
+                    network_segment_type: Some(NetworkSegmentType::Tenant),
+                    ..Default::default()
+                }],
+                bmc_ip_allocation: BmcIpAllocationType::Dynamic,
+                ..Default::default()
+            },
+        };
+        let mut replacement = previous.clone();
+        let error = replacement
+            .normalize_host_bmc_patch(
+                &previous,
+                LegacyHostBmcOverrides {
+                    ip_allocation: Some(BmcIpAllocationType::Preserved),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "preserved allocation requires an Admin, Underlay or HostInband segment"
+        );
+        assert_eq!(replacement.data.interfaces, previous.data.interfaces);
+        assert_eq!(
+            replacement.data.bmc_ip_allocation,
+            previous.data.bmc_ip_allocation
+        );
     }
 
     /// `declared_primary_mac` returns the MAC of the one NIC flagged
@@ -2644,6 +2788,15 @@ mod tests {
                 "retained",
                 ExpectedInterface {
                     ip_allocation: Some(ExpectedInterfaceIpAllocation::Retained),
+                    ..declaration.clone()
+                },
+                false,
+            ),
+            (
+                "preserved does not apply to loopbacks",
+                ExpectedInterface {
+                    ip_allocation: Some(ExpectedInterfaceIpAllocation::Preserved),
+                    fixed_ip: None,
                     ..declaration.clone()
                 },
                 false,

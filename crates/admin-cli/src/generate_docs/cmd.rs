@@ -65,7 +65,7 @@ pub(super) fn generate(out_dir: &Path) -> CarbideCliResult<()> {
     // names each file by the full command path joined with '-' (e.g.
     // `nico-admin-cli-vpc-show.1`), which we reconstruct per node below.
     let man_dir = std::env::temp_dir().join("nico-admin-cli-cli-docs-man");
-    let _ = std::fs::remove_dir_all(&man_dir);
+    std::fs::remove_dir_all(&man_dir).ok();
     std::fs::create_dir_all(&man_dir)?;
     clap_mangen::generate_to(root.clone(), &man_dir)?;
 
@@ -73,7 +73,7 @@ pub(super) fn generate(out_dir: &Path) -> CarbideCliResult<()> {
     // page for each (flattened) descendant. Rebuilt from scratch so a renamed or
     // removed command can't leave a stale page behind.
     let commands_dir = out_dir.join("commands");
-    let _ = std::fs::remove_dir_all(&commands_dir);
+    std::fs::remove_dir_all(&commands_dir).ok();
     std::fs::create_dir_all(&commands_dir)?;
 
     // (name, one-line description, domain) for every visible top-level command,
@@ -117,7 +117,7 @@ pub(super) fn generate(out_dir: &Path) -> CarbideCliResult<()> {
         )?;
     }
 
-    let _ = std::fs::remove_dir_all(&man_dir);
+    std::fs::remove_dir_all(&man_dir).ok();
     Ok(())
 }
 
@@ -172,55 +172,52 @@ fn render_command_page(
     children: &[&Command],
 ) -> String {
     let mut s = String::new();
-    let _ = writeln!(s, "# `{}`\n", path.join(" "));
-    let _ = writeln!(s, "{}\n", breadcrumb(path, domain));
+    writeln!(s, "# `{}`\n", path.join(" ")).ok();
+    writeln!(s, "{}\n", breadcrumb(path, domain)).ok();
 
     // SYNOPSIS / DESCRIPTION / OPTIONS lifted from the man page.
-    let _ = writeln!(s, "{}\n", body.trim_end());
+    writeln!(s, "{}\n", body.trim_end()).ok();
 
-    if let Some(examples) = example_commands(cmd) {
-        let _ = writeln!(s, "## Examples\n");
-        let _ = writeln!(s, "```sh\n{examples}\n```\n");
+    if let Some(examples) = render_examples(cmd, path) {
+        writeln!(s, "## Examples\n\n{examples}\n").ok();
     }
 
     if !children.is_empty() {
-        let _ = writeln!(s, "## Subcommands\n");
-        let _ = writeln!(s, "| Subcommand | Description |");
-        let _ = writeln!(s, "|---|---|");
+        s.push_str("## Subcommands\n\n| Subcommand | Description |\n|---|---|\n");
         // Children live beside this page; their stem extends this command's.
         let prefix = stem(path);
         for child in children {
             let child_name = child.get_name();
-            let _ = writeln!(
+            writeln!(
                 s,
                 "| [`{child_name}`](./{prefix}-{child_name}.md) | {} |",
                 first_line(&styled(child.get_about()))
-            );
+            )
+            .ok();
         }
-        let _ = writeln!(s);
+        s.push('\n');
     }
 
-    let _ = writeln!(s, "---\n");
-    let _ = writeln!(
+    s.push_str("---\n\n");
+    writeln!(
         s,
         "**Related:** [{} commands](../../{}.md) · [CLI reference index](../../README.md)",
         domain.title(),
         slug(domain),
-    );
+    )
+    .ok();
     s
 }
 
 fn render_domain_index(domain: CliDomain, rows: &[&(String, String, CliDomain)]) -> String {
     let mut s = String::new();
-    let _ = writeln!(s, "# CLI reference — {}\n", domain.title());
-    let _ = writeln!(s, "{}\n", intro(domain));
-    let _ = writeln!(
-        s,
+    writeln!(s, "# CLI reference — {}\n", domain.title()).ok();
+    writeln!(s, "{}\n", intro(domain)).ok();
+    s.push_str(
         "For build and connection setup, refer to the [NICo Admin CLI guide](../nico-admin-cli.md). \
-         Browse all command groups in the [CLI reference index](./README.md).\n"
+         Browse all command groups in the [CLI reference index](./README.md).\n\n\
+         | Command | Description |\n|---|---|\n",
     );
-    let _ = writeln!(s, "| Command | Description |");
-    let _ = writeln!(s, "|---|---|");
     for (name, about, _) in rows {
         let about = if about.is_empty() {
             String::new()
@@ -229,7 +226,7 @@ fn render_domain_index(domain: CliDomain, rows: &[&(String, String, CliDomain)])
         } else {
             format!("{about}.")
         };
-        let _ = writeln!(s, "| [`{name}`](./commands/{name}/{name}.md) | {about} |");
+        writeln!(s, "| [`{name}`](./commands/{name}/{name}.md) | {about} |").ok();
     }
     s
 }
@@ -317,6 +314,10 @@ fn format_markdown_links(md: &str) -> String {
         "[UFM Ownership Policy](../../../../configuration/credential-sources.md#ufm-ownership-policy)",
     )
     .replace(
+        "https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/operations/firmware-updates/rack-component-firmware.md#sot-firmware-object-json",
+        "[SOT firmware-object JSON](../../../../operations/firmware-updates/rack-component-firmware.md#sot-firmware-object-json)",
+    )
+    .replace(
         "https://github.com/dsx-ai-factory/infra-controller/pull/3706",
         "[PR #3706](https://github.com/dsx-ai-factory/infra-controller/pull/3706)",
     )
@@ -375,7 +376,7 @@ fn clean_pandoc_markdown(md: &str) -> String {
         if section.eq_ignore_ascii_case("OPTIONS") && line.starts_with("**") && line.ends_with("  ")
         {
             let signature = plain_cli_syntax(line.trim_end());
-            let _ = writeln!(out, "`{signature}`\n");
+            writeln!(out, "`{signature}`\n").ok();
             continue;
         }
 
@@ -425,13 +426,17 @@ fn uses_clap_synopsis(path: &[String]) -> bool {
         (Some("machine-validation"), Some("logs"))
             | (Some("redfish"), Some("simple-update"))
             | (Some("machine"), Some("states"))
+            | (
+                Some("machine" | "instance" | "managed-host" | "switch"),
+                Some("show")
+            )
             | (Some("network-segment"), Some("add-prefix"))
             | (
                 Some("instance"),
                 Some("allocate" | "update-extension-services")
             )
             | (Some("nvlink-domain"), Some("create" | "show"))
-            | (Some("firmware"), Some("nic"))
+            | (Some("firmware"), Some("nic" | "baseline"))
             | (Some("spx-maintenance"), _)
             | (
                 Some("component-manager"),
@@ -480,9 +485,9 @@ fn clean_pandoc_prose(line: &str, in_inline_code: &mut bool) -> String {
             if let Some(end) = after.find("\\>") {
                 let value = after[..end].trim_matches('*').replace("\\|", "|");
                 if *in_inline_code {
-                    let _ = write!(out, "<{value}>");
+                    write!(out, "<{value}>").ok();
                 } else {
-                    let _ = write!(out, "`<{value}>`");
+                    write!(out, "`<{value}>`").ok();
                 }
                 rest = &after[end + 2..];
             } else if *in_inline_code {
@@ -564,17 +569,26 @@ fn first_line(s: &str) -> String {
     s.lines().next().unwrap_or("").trim().to_string()
 }
 
-// The example command lines from a command's `after_long_help` EXAMPLES block:
-// the lines beginning with the `$ ` shell prompt, with the prompt stripped.
-fn example_commands(cmd: &Command) -> Option<String> {
+fn render_examples(cmd: &Command, path: &[String]) -> Option<String> {
     let help = cmd.get_after_long_help()?.to_string();
-    let cmds: Vec<String> = help
+    // Copying all three replacements would detach the services added by the
+    // first two. Give each alternative its own caption and shell block.
+    if path == [BIN, "instance", "update-extension-services"] {
+        let examples: Vec<_> = help
+            .split("\n\n")
+            .filter_map(|example| {
+                let (caption, command) = example.trim().split_once("\n    $ ")?;
+                Some(format!("{caption}\n\n```sh\n{command}\n```"))
+            })
+            .collect();
+        return (!examples.is_empty()).then(|| examples.join("\n\n"));
+    }
+
+    let commands: Vec<_> = help
         .lines()
-        .map(str::trim)
-        .filter_map(|l| l.strip_prefix("$ "))
-        .map(str::to_string)
+        .filter_map(|line| line.trim().strip_prefix("$ "))
         .collect();
-    (!cmds.is_empty()).then(|| cmds.join("\n"))
+    (!commands.is_empty()).then(|| format!("```sh\n{}\n```", commands.join("\n")))
 }
 
 fn slug(d: CliDomain) -> &'static str {
@@ -624,6 +638,34 @@ mod tests {
                 .unwrap_or_else(|| panic!("`{}` exists in the CLI tree", path.join(" ")))
         });
         command.clone().render_usage().to_string()
+    }
+
+    #[test]
+    fn extension_service_replacement_examples_are_separately_copyable() {
+        let root = command_tree();
+        let path = [BIN, "instance", "update-extension-services"].map(String::from);
+        let cmd = root
+            .find_subcommand("instance")
+            .unwrap()
+            .find_subcommand("update-extension-services")
+            .unwrap();
+        let examples = super::render_examples(cmd, &path).expect("replacement examples");
+        let blocks: Vec<_> = examples.split("\n\n").collect();
+        let (alternatives, remainder) = blocks.as_chunks::<2>();
+        assert!(remainder.is_empty());
+        assert_eq!(alternatives.len(), 3);
+        let help = cmd.get_after_long_help().unwrap().to_string();
+        for [caption, block] in alternatives {
+            let command = block
+                .strip_prefix("```sh\n")
+                .unwrap()
+                .strip_suffix("\n```")
+                .unwrap();
+            assert_eq!(command.lines().count(), 1);
+            assert!(command.starts_with("nico-admin-cli "));
+            assert!(help.contains(&format!("{caption}\n    $ {command}")));
+        }
+        assert!(alternatives[2][1].ends_with("--detach-all\n```"));
     }
 
     #[test]
@@ -794,7 +836,7 @@ An inline `HostInband` value and `mac=<mac>` selector.
         assert!(uses_clap_synopsis(&path));
         assert_eq!(
             clap_usage(&path),
-            "Usage: nico-admin-cli redfish --address <ADDRESS> simple-update [OPTIONS] \
+            "Usage: nico-admin-cli redfish --address <ADDRESS> simple-update \
              --image-uri <IMAGE_URI> --target <TARGET>"
         );
     }
@@ -837,10 +879,10 @@ An inline `HostInband` value and `mac=<mac>` selector.
         };
             "required action precedes switch and exactly one selector is required" {
                 "component-reset" => "Usage: nico-admin-cli component-manager component-reset \
-                    --action <ACTION> switch [OPTIONS] \
+                    --action <ACTION> switch \
                     <--switch-id <SWITCH_IDS>...|--mac-address <MAC_ADDRESSES>...>".to_owned(),
                 "get-reset-status" => "Usage: nico-admin-cli component-manager get-reset-status \
-                    --action <ACTION> switch [OPTIONS] \
+                    --action <ACTION> switch \
                     <--switch-id <SWITCH_IDS>...|--mac-address <MAC_ADDRESSES>...>".to_owned(),
             }
         );

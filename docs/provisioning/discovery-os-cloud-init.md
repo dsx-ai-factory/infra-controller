@@ -161,11 +161,16 @@ resolution rather than caller identity.
 | Datasource | `/api/v0/cloud-init/scout/` |
 | User-data | `/api/v0/cloud-init/scout/user-data` |
 | Meta-data | `/api/v0/cloud-init/scout/meta-data` |
+| Vendor-data | `/api/v0/cloud-init/scout/vendor-data` (empty) |
+| Network-config | `/api/v0/cloud-init/scout/network-config` (empty) |
 | Snippet directory | `<PXE static directory>/blobs/internal/cloud-init.d/scout` |
 | Served snippets | `/public/blobs/internal/cloud-init.d/scout/` |
 
-The datasource provides `user-data` and `meta-data`. It does not provide
-`vendor-data`.
+The datasource serves `user-data` and `meta-data`. `vendor-data` and
+`network-config` return HTTP 200 with an empty body to every caller.
+Cloud-init treats an empty document as not provided. A missing endpoint
+returns HTTP 404, which cloud-init retries before it continues, so each
+discovery boot would wait on those retries.
 
 PXE renders `user-data` as a cloud-init `#include` document containing the
 snippet URLs. Cloud-init fetches and processes each included document in

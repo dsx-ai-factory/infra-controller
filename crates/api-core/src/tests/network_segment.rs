@@ -87,13 +87,12 @@ async fn create_stretchable_segment_for_svi_test(
     .await
 }
 
-async fn create_stretchable_segment_for_svi_test_with_vpc_type(
+/// Seed the VPC separately when the segment must be created through the public RPC.
+async fn create_vpc_for_svi_test(
     txn: &mut db::Transaction<'_>,
     name: &str,
     network_virtualization_type: VpcVirtualizationType,
-    prefixes: Vec<NewNetworkPrefix>,
-) -> Result<(VpcId, NetworkSegmentId), db::DatabaseError> {
-    // Seed a VPC that can be updated through the same DB path used by handlers.
+) -> Result<VpcId, db::DatabaseError> {
     let vpc_id = uuid::Uuid::new_v4().into();
     db::vpc::persist(
         NewVpc {
@@ -105,6 +104,7 @@ async fn create_stretchable_segment_for_svi_test_with_vpc_type(
                 ..Default::default()
             },
             network_security_group_id: None,
+            default_nvlink_logical_partition_id: None,
             routing_profile_type: None,
             routing_profile_overrides: None,
             power_resource_group: None,
@@ -115,8 +115,16 @@ async fn create_stretchable_segment_for_svi_test_with_vpc_type(
         txn.as_mut(),
     )
     .await?;
+    Ok(vpc_id)
+}
 
-    // Attach a stretchable segment whose prefixes should receive SVI IPs.
+async fn create_stretchable_segment_for_svi_test_with_vpc_type(
+    txn: &mut db::Transaction<'_>,
+    name: &str,
+    network_virtualization_type: VpcVirtualizationType,
+    prefixes: Vec<NewNetworkPrefix>,
+) -> Result<(VpcId, NetworkSegmentId), db::DatabaseError> {
+    let vpc_id = create_vpc_for_svi_test(txn, name, network_virtualization_type).await?;
     let segment = db::network_segment::persist(
         NewNetworkSegment {
             id: uuid::Uuid::new_v4().into(),
@@ -1877,6 +1885,334 @@ async fn test_update_svi_ip_dual_stack_segment(
     Ok(())
 }
 
+/// Seed an external interface before the competing transaction creates its
+/// prefix, so the writers cannot initially agree on a segment ID.
+async fn external_interface_for_svi_test(
+    env: &common::api_fixtures::TestEnv,
+    old_address: IpAddr,
+) -> Result<model::machine::MachineInterfaceSnapshot, Box<dyn std::error::Error>> {
+    let mut setup = env.db_txn().await;
+    let anchor =
+        db_init::ensure_static_assignments_segment(&env.api, &mut setup, Some(env.domain.into()))
+            .await?;
+    let interface = db::machine_interface::create(
+        setup.as_mut(),
+        &[anchor],
+        &"02:00:00:00:98:92".parse()?,
+        true,
+        AddressSelectionStrategy::StaticAddress(old_address),
+        None,
+    )
+    .await?;
+    setup.commit().await?;
+    Ok(interface)
+}
+
+/// The caller controls when this physical prefix and its SVI become visible.
+async fn new_physical_segment_for_svi_test(
+    creation: &mut db::Transaction<'_>,
+) -> Result<NetworkSegment, db::DatabaseError> {
+    let name = "new-physical-svi";
+    create_stretchable_segment_for_svi_test_with_vpc_type(
+        creation,
+        name,
+        VpcVirtualizationType::Fnn,
+        vec![NewNetworkPrefix {
+            prefix: "198.18.42.0/29".parse()?,
+            gateway: None,
+            dhcpv6_link_address: None,
+            num_reserved: 3,
+        }],
+    )
+    .await?;
+    db::network_segment::find_by_name(creation.as_mut(), name).await
+}
+
+/// A newly created physical prefix is invisible to another transaction until
+/// commit. Static assignment must still honor the SVI, even though the
+/// candidate previously belonged on the external static-assignments segment.
+#[crate::sqlx_test]
+async fn static_assignment_waits_for_a_new_physical_svi(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env =
+        create_test_env_with_overrides(pool.clone(), TestEnvOverrides::no_network_segments()).await;
+    let old_address = "203.0.113.40".parse()?;
+    let interface = external_interface_for_svi_test(&env, old_address).await?;
+    let mut creation = env.db_txn().await;
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(creation.as_mut())
+        .await?;
+    let segment = new_physical_segment_for_svi_test(&mut creation).await?;
+    let disputed = db::network_segment::allocate_svi_ip(&segment, &mut creation).await?;
+    assert_eq!(disputed, "198.18.42.2".parse::<IpAddr>()?);
+    // Commit only after PostgreSQL confirms that the RPC has reached the
+    // uncommitted owner's lock.
+    let concurrent =
+        env.api
+            .assign_static_address(Request::new(rpc::forge::AssignStaticAddressRequest {
+                interface_id: Some(interface.id),
+                ip_address: disputed.to_string(),
+            }));
+    tokio::pin!(concurrent);
+    common::postgres::pending_at(concurrent.as_mut(), &pool, blocker, "pg_advisory_xact_lock")
+        .await;
+    creation.commit().await?;
+    let error = tokio::time::timeout(std::time::Duration::from_secs(10), concurrent)
+        .await?
+        .expect_err("the physical gateway already owns this address");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert!(error.message().contains(&disputed.to_string()), "{error}");
+
+    let prefix = db::network_prefix::find(&pool, segment.prefixes[0].id).await?;
+    assert_eq!(prefix.svi_ip, Some(disputed));
+    let unchanged = db::machine_interface::find_one(&pool, interface.id).await?;
+    assert_eq!(unchanged.segment_id, interface.segment_id);
+    assert_eq!(unchanged.addresses, [old_address]);
+    Ok(())
+}
+
+/// If manual assignment owns the IP first, a designated gateway cannot move
+/// elsewhere. It must reject the still-uncommitted assignment without waiting.
+#[crate::sqlx_test]
+async fn designated_physical_svi_rejects_pending_static_assignment(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env =
+        create_test_env_with_overrides(pool.clone(), TestEnvOverrides::no_network_segments()).await;
+    let interface = external_interface_for_svi_test(&env, "203.0.113.40".parse()?).await?;
+    let disputed: IpAddr = "198.18.42.2".parse()?;
+    let name = "new-physical-svi";
+    let mut setup = env.db_txn().await;
+    let vpc_id = create_vpc_for_svi_test(&mut setup, name, VpcVirtualizationType::Fnn).await?;
+    setup.commit().await?;
+
+    // Hold only the interface row. The RPC acquires its IP key before it
+    // reaches this row, but it cannot have replaced the old address yet.
+    let mut gate = env.db_txn().await;
+    db::machine_interface::lock_for_address_assignment(gate.as_mut(), interface.id).await?;
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(gate.as_mut())
+        .await?;
+    let assignment =
+        env.api
+            .assign_static_address(Request::new(rpc::forge::AssignStaticAddressRequest {
+                interface_id: Some(interface.id),
+                ip_address: disputed.to_string(),
+            }));
+    tokio::pin!(assignment);
+    common::postgres::pending_at(
+        assignment.as_mut(),
+        &pool,
+        blocker,
+        "SELECT segment_id FROM machine_interfaces",
+    )
+    .await;
+
+    // The create handler owns its transaction. A rejected SVI must also roll
+    // back the segment and prefix that were inserted earlier in that request.
+    let deadline = std::time::Duration::from_secs(10);
+    let creation =
+        env.api
+            .create_network_segment(Request::new(rpc::forge::NetworkSegmentCreationRequest {
+                name: name.to_owned(),
+                vpc_id: Some(vpc_id),
+                segment_type: rpc::forge::NetworkSegmentType::Admin as i32,
+                prefixes: vec![rpc::forge::NetworkPrefix {
+                    prefix: "198.18.42.0/29".to_owned(),
+                    reserve_first: 3,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }));
+    let error = tokio::time::timeout(deadline, creation)
+        .await?
+        .expect_err("segment creation must reject the pending assignment");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert!(error.message().contains(&disputed.to_string()), "{error}");
+
+    gate.rollback().await?;
+    tokio::time::timeout(deadline, assignment).await??;
+    let owner = db::machine_interface::find_one(&pool, interface.id).await?;
+    assert_eq!(owner.addresses, [disputed]);
+    assert_eq!(owner.segment_id, interface.segment_id);
+    assert!(
+        db::network_segment::find_by_name(&pool, name)
+            .await
+            .unwrap_err()
+            .is_not_found()
+    );
+    assert!(
+        db::network_segment::for_prefix_containing_address(&pool, disputed)
+            .await?
+            .is_none()
+    );
+    Ok(())
+}
+
+/// A startup SVI repair must release its segment lock while waiting for a
+/// manual assignment. If that assignment commits, the interface keeps the IP.
+#[crate::sqlx_test]
+async fn startup_svi_backfill_preserves_assignment_committed_during_wait(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut setup = pool.txn_begin().await?;
+    let segment = new_physical_segment_for_svi_test(&mut setup).await?;
+    setup.commit().await?;
+
+    // Hold the designated IP before startup can allocate the missing SVI.
+    let disputed = "198.18.42.2".parse()?;
+    let mut manual = pool.txn_begin().await?;
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(manual.as_mut())
+        .await?;
+    db::network_segment::lock_static_assignment_address(&mut manual, disputed).await?;
+    let backfill = capture_logs_async(db_init::update_network_segments_svi_ip(&pool));
+    tokio::pin!(backfill);
+    let waiter =
+        common::postgres::pending_at(backfill.as_mut(), &pool, blocker, "pg_advisory_xact_lock")
+            .await;
+
+    // An independent allocator can take the segment key while the same
+    // backfill backend is still blocked on the IP key.
+    let mut allocator = pool.txn_begin().await?;
+    let deadline = std::time::Duration::from_secs(5);
+    tokio::time::timeout(
+        deadline,
+        db::machine_interface::lock_network_segments_exclusive(&mut allocator, &[segment.id]),
+    )
+    .await??;
+    let still_waiting: bool = sqlx::query_scalar("SELECT $1 = ANY(pg_blocking_pids($2))")
+        .bind(blocker)
+        .bind(waiter)
+        .fetch_one(allocator.as_mut())
+        .await?;
+    assert!(still_waiting);
+    allocator.rollback().await?;
+
+    let owner = db::machine_interface::create(
+        manual.as_mut(),
+        std::slice::from_ref(&segment),
+        &"02:00:00:00:98:92".parse()?,
+        true,
+        AddressSelectionStrategy::StaticAddress(disputed),
+        None,
+    )
+    .await?;
+    manual.commit().await?;
+    let (result, logs) = tokio::time::timeout(deadline, backfill).await?;
+    result?;
+    // An early return would also leave the SVI unset. The ownership error
+    // shows that this backfill actually retried after the interface committed.
+    let conflict = format!(
+        "SVI address {disputed} in prefix {}",
+        segment.prefixes[0].prefix
+    );
+    assert!(
+        logs.iter().any(|log| log
+            .field("error")
+            .is_some_and(|error| error.contains(&conflict))),
+        "missing committed-owner conflict: {logs:?}"
+    );
+    assert_eq!(
+        db::machine_interface::find_one(&pool, owner.id)
+            .await?
+            .addresses,
+        [disputed]
+    );
+    assert_eq!(
+        db::network_prefix::find(&pool, segment.prefixes[0].id)
+            .await?
+            .svi_ip,
+        None
+    );
+    Ok(())
+}
+
+/// Integrated startup retains the configured segment when best-effort SVI
+/// backfill fails. A second-prefix conflict must roll back the first prefix's
+/// SVI too; releasing only the conflicting park makes the next backfill succeed.
+#[crate::sqlx_test]
+async fn startup_svi_backfill_retries_after_parked_second_prefix_is_released(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut txn = pool.txn_begin().await?;
+    let name = "parked-dual-stack-svi";
+    create_stretchable_segment_for_svi_test_with_vpc_type(
+        &mut txn,
+        name,
+        VpcVirtualizationType::Fnn,
+        vec![
+            NewNetworkPrefix {
+                prefix: "198.18.43.0/24".parse()?,
+                gateway: Some("198.18.43.1".parse()?),
+                dhcpv6_link_address: None,
+                num_reserved: 3,
+            },
+            NewNetworkPrefix {
+                prefix: "2001:db8:4043::/64".parse()?,
+                gateway: None,
+                dhcpv6_link_address: None,
+                num_reserved: 3,
+            },
+        ],
+    )
+    .await?;
+    let address = "2001:db8:4043::2".parse()?;
+    let mac = "02:00:00:00:99:71".parse()?;
+    db::machine_interface_address::insert_reserved(
+        txn.as_mut(),
+        mac,
+        address,
+        model::allocation_type::AllocationType::Static,
+    )
+    .await?;
+    txn.commit().await?;
+    let reservations =
+        db::machine_interface_address::find_reserved(&pool, Some(mac), Some(address)).await?;
+    let segment = db::network_segment::find_by_name(&pool, name).await?;
+    assert_eq!(segment.prefixes.len(), 2);
+    assert!(segment.prefixes[0].prefix.is_ipv4());
+
+    // The real startup backfill logs this per-segment error and continues.
+    // Reload both prefixes: an error alone would not prove the first write rolled back.
+    db_init::update_network_segments_svi_ip(&pool).await?;
+    let failed = db::network_segment::find_by_name(&pool, name).await?;
+    assert_eq!(failed.id, segment.id);
+    assert_eq!(failed.prefixes.len(), 2);
+    assert!(failed.prefixes.iter().all(|prefix| prefix.svi_ip.is_none()));
+    assert_eq!(
+        db::machine_interface_address::find_reserved(&pool, Some(mac), Some(address),).await?,
+        reservations
+    );
+
+    // A committed, explicitly scoped operator release permits an unchanged retry.
+    let mut txn = pool.txn_begin().await?;
+    assert_eq!(
+        db::machine_interface_address::release_reserved(txn.as_mut(), Some(mac), Some(address),)
+            .await?,
+        [address]
+    );
+    txn.commit().await?;
+    db_init::update_network_segments_svi_ip(&pool).await?;
+    let recovered = db::network_segment::find_by_name(&pool, name).await?;
+    assert_eq!(recovered.id, segment.id);
+    assert_eq!(
+        recovered
+            .prefixes
+            .iter()
+            .map(|prefix| prefix.svi_ip)
+            .collect::<Vec<_>>(),
+        [Some("198.18.43.2".parse()?), Some(address)]
+    );
+    assert!(
+        db::machine_interface_address::find_reserved(&pool, Some(mac), Some(address),)
+            .await?
+            .is_empty()
+    );
+    Ok(())
+}
+
 /// Verifies that startup SVI backfill repairs partially populated dual-stack
 /// segments instead of skipping them when one prefix already has an SVI IP.
 #[crate::sqlx_test]
@@ -1921,13 +2257,41 @@ async fn test_update_network_segments_svi_ip_backfills_partial_dual_stack_segmen
         .unwrap();
     // Seed the partial state produced by older dual-stack behavior: IPv4 has
     // an SVI, while the IPv6 prefix still needs to be backfilled on startup.
-    let ipv4_svi_ip = "198.18.42.2".parse().unwrap();
+    let ipv4_svi_ip = "198.18.42.4".parse().unwrap();
     db::network_prefix::set_svi_ip(txn.as_mut(), ipv4_prefix.id, &ipv4_svi_ip).await?;
     txn.commit().await?;
 
-    // This used to skip the segment because any prefix already had an SVI.
-    // The desired behavior is to allocate SVI addresses for missing prefixes.
-    db_init::update_network_segments_svi_ip(&pool).await?;
+    // Ordinary DHCP contention must delay this one-shot repair, not make it
+    // return success with the IPv6 SVI still missing until another restart.
+    let mut allocator = pool.txn_begin().await?;
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *allocator)
+        .await?;
+    db::machine_interface::lock_network_segments_shared(&mut allocator, &[segment_id]).await?;
+    let ipv6_svi_ip = "2001:db8:4042::2".parse()?;
+    let mut manual = pool.txn_begin().await?;
+    let manual_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(manual.as_mut())
+        .await?;
+    db::network_segment::lock_static_assignment_address(&mut manual, ipv6_svi_ip).await?;
+    let backfill = db_init::update_network_segments_svi_ip(&pool);
+    tokio::pin!(backfill);
+    tokio::select! {
+        result = &mut backfill => panic!("startup did not wait for DHCP allocation: {result:?}"),
+        _ = common::postgres::wait_for_blocked_query(&pool, blocker_pid, "pg_advisory_xact_lock") => {}
+    }
+    allocator.commit().await?;
+    // The manual writer rolls back before publishing an address. This same
+    // startup invocation must finish its repair after the IP lock is released.
+    common::postgres::pending_at(
+        backfill.as_mut(),
+        &pool,
+        manual_pid,
+        "pg_advisory_xact_lock",
+    )
+    .await;
+    manual.rollback().await?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), &mut backfill).await??;
 
     let mut segments = db::network_segment::find_by(
         &mut PgPoolReader::from(pool.clone()),
@@ -1950,7 +2314,7 @@ async fn test_update_network_segments_svi_ip_backfills_partial_dual_stack_segmen
     assert_eq!(ipv4_prefix.svi_ip, Some(ipv4_svi_ip));
     // The IPv6 SVI is the third address in the IPv6 prefix, matching the
     // normal SVI allocation rule used for both address families.
-    assert_eq!(ipv6_prefix.svi_ip.unwrap().to_string(), "2001:db8:4042::2");
+    assert_eq!(ipv6_prefix.svi_ip, Some(ipv6_svi_ip));
 
     Ok(())
 }
@@ -2073,8 +2437,17 @@ async fn test_update_svi_ip_post_instance_allocation(
     )
     .await?;
 
-    // Leave 192.0.4.2 available for the first instance, so SVI allocation
-    // must use 192.0.4.3.
+    // A physical MAC reserves .2, but the first tenant instance may use the
+    // same number. The tenant SVI must skip that instance's allocation.
+    let parked = "192.0.4.2".parse::<IpAddr>()?;
+    let mac = "02:00:00:00:99:71".parse()?;
+    db::machine_interface_address::insert_reserved(
+        txn.as_mut(),
+        mac,
+        parked,
+        model::allocation_type::AllocationType::Static,
+    )
+    .await?;
     sqlx::query(query)
         .bind(segments[0].prefixes[0].id)
         .execute(&mut *txn)
@@ -2100,6 +2473,12 @@ async fn test_update_svi_ip_post_instance_allocation(
 
     // The first instance has committed 192.0.4.2 before SVI allocation.
     let mut txn = env.pool.txn_begin().await?;
+    assert_eq!(
+        db::machine_interface_address::find_reserved(txn.as_mut(), Some(mac), Some(parked))
+            .await?
+            .len(),
+        1
+    );
     let addresses = db::instance_address::find_by_segment_id(txn.as_mut(), &segment_id).await?;
     assert_eq!(addresses.len(), 1);
     assert_eq!(addresses[0].instance_id, first_instance.id);
@@ -2183,6 +2562,11 @@ async fn test_update_svi_ip_post_instance_allocation(
         addresses[2].prefix,
         "2001:db8::3/128".parse::<ipnetwork::IpNetwork>()?
     );
+    let reservations =
+        db::machine_interface_address::find_reserved(&env.pool, Some(mac), Some(parked)).await?;
+    assert_eq!(reservations.len(), 1);
+    assert_eq!(reservations[0].address, parked);
+    assert_eq!(reservations[0].reserved_by_mac, mac);
 
     let mut segments = db::network_segment::find_by(
         &mut env.db_reader(),

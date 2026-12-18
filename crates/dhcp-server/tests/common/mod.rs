@@ -375,7 +375,7 @@ impl MockDiscoverDhcpApi {
     /// inspect the captured API contract.
     pub(super) async fn shutdown(mut self) -> Vec<DhcpDiscovery> {
         if let Some(shutdown) = self.shutdown.take() {
-            let _ = shutdown.send(());
+            shutdown.send(()).ok();
         }
         self.server
             .take()

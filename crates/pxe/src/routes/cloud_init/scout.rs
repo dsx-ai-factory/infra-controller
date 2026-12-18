@@ -292,8 +292,8 @@ async fn meta_data(machine: Machine, state: State<AppState>) -> impl IntoRespons
 }
 
 /// Builds the route table for the Scout discovery datasource served under
-/// `path_prefix`: `user-data` and `meta-data`. `vendor-data` is absent because
-/// NoCloud treats it as optional and this path has nothing to put in it.
+/// `path_prefix`. Return empty optional documents to avoid NoCloud retries
+/// on missing `vendor-data` and `network-config` endpoints.
 pub(crate) fn get_router(path_prefix: &str) -> Router<AppState> {
     Router::new()
         .route(
@@ -303,6 +303,14 @@ pub(crate) fn get_router(path_prefix: &str) -> Router<AppState> {
         .route(
             format!("{}/{}", path_prefix, "meta-data").as_str(),
             get(meta_data),
+        )
+        .route(
+            format!("{}/{}", path_prefix, "vendor-data").as_str(),
+            get(|| async {}),
+        )
+        .route(
+            format!("{}/{}", path_prefix, "network-config").as_str(),
+            get(|| async {}),
         )
 }
 
@@ -451,7 +459,7 @@ mod tests {
     #[test]
     fn snippet_base_url_prefers_the_machines_override() {
         let mut state = test_app_state();
-        state.runtime_config.static_pxe_url = "http://nginx-cache.forge".to_string();
+        state.runtime_config.static_pxe_url = Some("http://nginx-cache.forge".to_string());
 
         let mut machine = machine_with_interface(None);
         assert_eq!(
@@ -576,33 +584,44 @@ mod tests {
         let mut state = test_app_state_with_templates();
         state.static_dir = root.path().to_str().unwrap().to_string();
 
-        let response = user_data(machine_with_interface(None), State(state))
-            .await
-            .into_response();
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let body = String::from_utf8(body.to_vec()).unwrap();
+        for (pxe_url_override, expected_base) in [
+            (None, "http://carbide-pxe.forge"),
+            (
+                Some("http://boot.example:8080/"),
+                "http://boot.example:8080",
+            ),
+        ] {
+            let mut machine = machine_with_interface(None);
+            machine.instructions.pxe_url_override = pxe_url_override.map(str::to_owned);
 
-        assert!(
-            body.starts_with("#include\n"),
-            "a configured site must get an #include document, got:\n{body}"
-        );
+            let response = user_data(machine, State(state.clone()))
+                .await
+                .into_response();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body = String::from_utf8(body.to_vec()).unwrap();
 
-        let first =
-            format!("http://carbide-pxe.forge{STATIC_URL_PREFIX}/{SNIPPET_SUBDIR}/10-first.yaml");
-        let second =
-            format!("http://carbide-pxe.forge{STATIC_URL_PREFIX}/{SNIPPET_SUBDIR}/20-second.yaml");
-        assert!(body.contains(&first), "missing {first} in:\n{body}");
-        assert!(body.contains(&second), "missing {second} in:\n{body}");
-        assert!(
-            body.find(&first).unwrap() < body.find(&second).unwrap(),
-            "snippets must be listed in filename order, got:\n{body}"
-        );
+            assert!(
+                body.starts_with("#include\n"),
+                "a configured site must get an #include document, got:\n{body}"
+            );
 
-        // Operator documentation ships with the list, not only the no-op form.
-        assert!(body.contains("DO NOT REBOOT FROM A SNIPPET."));
-        assert!(body.contains("NO SECRETS."));
+            let first =
+                format!("{expected_base}{STATIC_URL_PREFIX}/{SNIPPET_SUBDIR}/10-first.yaml");
+            let second =
+                format!("{expected_base}{STATIC_URL_PREFIX}/{SNIPPET_SUBDIR}/20-second.yaml");
+            assert!(body.contains(&first), "missing {first} in:\n{body}");
+            assert!(body.contains(&second), "missing {second} in:\n{body}");
+            assert!(
+                body.find(&first).unwrap() < body.find(&second).unwrap(),
+                "snippets must be listed in filename order, got:\n{body}"
+            );
+
+            // Operator documentation ships with the list, not only the no-op form.
+            assert!(body.contains("DO NOT REBOOT FROM A SNIPPET."));
+            assert!(body.contains("NO SECRETS."));
+        }
     }
 
     /// A discovery host is told its own name, so console and log lines can be

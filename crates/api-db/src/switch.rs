@@ -18,7 +18,8 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
-use carbide_uuid::nvlink::NvLinkDomainId;
+use carbide_uuid::device::DeviceId;
+use carbide_uuid::nvlink::NvLinkFabricId;
 use carbide_uuid::rack::{RackId, RackProfileId};
 use carbide_uuid::switch::SwitchId;
 use chrono::prelude::*;
@@ -26,6 +27,7 @@ use config_version::{ConfigVersion, Versioned};
 use health_report::{HealthReport, HealthReportApplyMode};
 use mac_address::MacAddress;
 use model::controller_outcome::PersistentStateHandlerOutcome;
+use model::firmware_baseline::FirmwareBaselineScope;
 use model::metadata::Metadata;
 use model::rack::RackFirmwareUpgradeStatus;
 use model::switch::{
@@ -181,6 +183,17 @@ pub async fn find_by_name(conn: impl DbReader<'_>, name: &str) -> DatabaseResult
             ),
         ))
     }
+}
+
+/// Lock one active switch until the caller's transaction completes.
+pub async fn lock_for_update(txn: &mut PgConnection, switch_id: &SwitchId) -> DatabaseResult<bool> {
+    let query = "SELECT id FROM switches WHERE id = $1 AND deleted IS NULL FOR UPDATE";
+    sqlx::query_as::<_, (SwitchId,)>(query)
+        .bind(switch_id)
+        .fetch_optional(txn)
+        .await
+        .map_err(|e| DatabaseError::new(query, e))
+        .map(|row| row.is_some())
 }
 
 pub async fn find_by_id(conn: impl DbReader<'_>, id: &SwitchId) -> DatabaseResult<Option<Switch>> {
@@ -629,7 +642,7 @@ pub async fn update_fabric_manager_status(
 pub async fn update_nvlink_domain_uuid_for_rack(
     txn: &mut PgConnection,
     rack_id: &RackId,
-    nvlink_domain_uuid: NvLinkDomainId,
+    nvlink_domain_uuid: NvLinkFabricId,
 ) -> DatabaseResult<Vec<SwitchId>> {
     sqlx::query_scalar(
         r#"
@@ -652,9 +665,9 @@ pub async fn update_nvlink_domain_uuid_for_rack(
 /// missing or differs from the expected one.
 pub async fn find_racks_with_stale_nvlink_domain_uuid(
     db: impl DbReader<'_>,
-    expected: &[(RackId, NvLinkDomainId)],
+    expected: &[(RackId, NvLinkFabricId)],
 ) -> DatabaseResult<Vec<RackId>> {
-    let (rack_ids, domain_uuids): (Vec<&RackId>, Vec<NvLinkDomainId>) = expected
+    let (rack_ids, domain_uuids): (Vec<&RackId>, Vec<NvLinkFabricId>) = expected
         .iter()
         .map(|(rack_id, domain_uuid)| (rack_id, *domain_uuid))
         .unzip();
@@ -727,9 +740,14 @@ pub async fn final_delete(switch_id: SwitchId, txn: &mut PgConnection) -> Databa
 
     let switch: SwitchId = query
         .bind(switch_id)
-        .fetch_one(txn)
+        .fetch_one(&mut *txn)
         .await
         .map_err(|e| DatabaseError::new("final_delete", e))?;
+    crate::firmware_baseline::delete_assignments(
+        txn,
+        &FirmwareBaselineScope::Device(DeviceId::Switch(switch)),
+    )
+    .await?;
 
     Ok(switch)
 }
@@ -1916,8 +1934,8 @@ mod tests {
             txn.commit().await?;
         }
 
-        let first_domain: NvLinkDomainId = "11111111-1111-1111-1111-111111111111".parse()?;
-        let replacement_domain: NvLinkDomainId = "33333333-3333-3333-3333-333333333333".parse()?;
+        let first_domain: NvLinkFabricId = "11111111-1111-1111-1111-111111111111".parse()?;
+        let replacement_domain: NvLinkFabricId = "33333333-3333-3333-3333-333333333333".parse()?;
         let mut txn = pool.txn_begin().await?;
 
         for (scenario, domain_uuid, expected_changes) in [
@@ -1964,8 +1982,8 @@ mod tests {
     async fn stale_rack_domain_lookup_flags_live_switches_missing_the_domain(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let expected_domain: NvLinkDomainId = "11111111-1111-1111-1111-111111111111".parse()?;
-        let other_domain: NvLinkDomainId = "22222222-2222-2222-2222-222222222222".parse()?;
+        let expected_domain: NvLinkFabricId = "11111111-1111-1111-1111-111111111111".parse()?;
+        let other_domain: NvLinkFabricId = "22222222-2222-2222-2222-222222222222".parse()?;
         let mut txn = pool.txn_begin().await?;
 
         for (rack, seed, stored_domain, deleted) in [
@@ -1987,7 +2005,7 @@ mod tests {
             }
         }
 
-        let expected: Vec<(RackId, NvLinkDomainId)> = [
+        let expected: Vec<(RackId, NvLinkFabricId)> = [
             "rack-missing",
             "rack-differing",
             "rack-matching",

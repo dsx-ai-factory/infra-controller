@@ -175,20 +175,33 @@ func (o PowerOperations) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *PowerOperations) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varPowerOperations := _PowerOperations{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varPowerOperations)
+
+	if err != nil {
+		return err
+	}
+
+	*o = PowerOperations(varPowerOperations)
+
+	return err
+}
+
+func (o *PowerOperations) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"actions",
 		"tasks",
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into PowerOperations")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -204,17 +217,13 @@ func (o *PowerOperations) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	varPowerOperations := _PowerOperations{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varPowerOperations)
-
+	err = newOneOfVariantDecoder(data, strict).Decode(&varPowerOperations)
 	if err != nil {
 		return err
 	}
 
 	*o = PowerOperations(varPowerOperations)
-
-	return err
+	return nil
 }
 
 type NullablePowerOperations struct {

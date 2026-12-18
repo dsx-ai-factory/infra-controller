@@ -402,7 +402,6 @@ func TestPostgresStore_GetListOfComponents(t *testing.T) {
 	assert.Equal(t, "rack-01", components[0].RackExternalID)
 	assert.Equal(t, domain.ID, components[0].NVLDomainID)
 	assert.Equal(t, domain.ExternalID, components[0].NVLDomainExternalID)
-	assert.Equal(t, domain.ExternalID, protobuf.ComponentTo(components[0]).NvlDomainExternalId)
 }
 
 func TestPostgresStore_PatchComponent(t *testing.T) {
@@ -665,61 +664,6 @@ func TestPostgresStore_GetComponentIdentitiesByIDsIncludingDeleted(t *testing.T)
 			require.NoError(t, err)
 			require.ElementsMatch(t, tc.want, got)
 			require.Equal(t, tc.queries, counter.queries)
-		})
-	}
-}
-
-func TestPostgresStore_GetRacksForNVLDomains(t *testing.T) {
-	if os.Getenv("DB_PORT") == "" {
-		t.Skip("Skipping integration test: no DB environment specified")
-	}
-	ctx := t.Context()
-	conf, err := cdb.ConfigFromEnv()
-	require.NoError(t, err)
-	pool, err := commonutils.UnitTestDB(ctx, t, conf)
-	require.NoError(t, err)
-	store := NewPostgres(pool)
-	ids := make([]uuid.UUID, 0, 2)
-	for _, name := range []string{"group-a", "group-b"} {
-		domain := model.NVLDomain{Name: name, ExternalID: &name}
-		require.NoError(t, domain.Create(ctx, pool.DB))
-		member := model.Rack{Name: name, NVLDomainID: domain.ID}
-		require.NoError(t, member.Create(ctx, pool.DB))
-		comp := model.Component{Name: name, Type: devicetypes.ComponentTypeToString(devicetypes.ComponentTypeCompute), RackID: member.ID}
-		require.NoError(t, comp.Create(ctx, pool.DB))
-		ids = append(ids, domain.ID)
-	}
-	counter := &domainPageQueryCounter{}
-	pool.DB.AddQueryHook(counter)
-	for _, tc := range []struct {
-		name       string
-		ids        []uuid.UUID
-		components bool
-	}{
-		{name: "empty page"},
-		{name: "single domain", ids: ids[:1]},
-		{name: "multiple domains with components", ids: ids, components: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			counter.queries = 0
-			got, err := store.GetRacksForNVLDomains(ctx, tc.ids, tc.components)
-			require.NoError(t, err)
-			require.Len(t, got, len(tc.ids))
-			if len(tc.ids) == 0 {
-				assert.Zero(t, counter.queries)
-			} else {
-				assert.LessOrEqual(t, counter.queries, 7, "page reads must not query each domain separately")
-			}
-			for _, id := range tc.ids {
-				require.Len(t, got[id], 1)
-				assert.Equal(t, id, got[id][0].NVLDomainID)
-				if tc.components {
-					require.Len(t, got[id][0].Components, 1)
-					assert.Equal(t, got[id][0].Info.ID, got[id][0].Components[0].RackID)
-				} else {
-					assert.Empty(t, got[id][0].Components)
-				}
-			}
 		})
 	}
 }

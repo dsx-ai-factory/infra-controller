@@ -626,7 +626,14 @@ func (s *PostgresStore) UpdateRule(
 				columns = append(columns, "description")
 			}
 		case "rule_definition":
-			if ruleDef, ok := value.(operationrules.RuleDefinition); ok {
+			ruleDef, ok := value.(operationrules.RuleDefinition)
+			if ok {
+				if taskcommon.TaskTypeFromString(dbModel.OperationType) == taskcommon.TaskTypeFirmwareControl {
+					err := ruleDef.ValidateFirmwarePowerActions()
+					if err != nil {
+						return errors.GRPCErrorInvalidArgument(err.Error())
+					}
+				}
 				ruleDefJSON, err := operationrules.MarshalRuleDefinition(ruleDef)
 				if err != nil {
 					return errors.GRPCErrorInvalidArgument(fmt.Sprintf("invalid rule definition: %v", err))

@@ -49,7 +49,34 @@ struct Origin {
     fail_body: Arc<Notify>,
     response_waiting: Arc<Notify>,
     release_response: Arc<Notify>,
+    poll_response_discarded: Arc<Notify>,
     stop: CancellationToken,
+}
+
+/// Signal destruction of the server's unfinished response body.
+struct NotifyOnDrop(Arc<Notify>);
+
+impl Drop for NotifyOnDrop {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
+impl Origin {
+    /// Keep the poll body open until the client drops its stream or connection.
+    fn pending_body(&self) -> Body {
+        // A finite body can finish before the consumer reads its headers.
+        // This tail stays pending so server-side disposal follows the client.
+        let diagnostic =
+            tokio_stream::iter([Ok::<_, Infallible>(Bytes::from_static(b"not firmware"))]);
+        let discarded = NotifyOnDrop(self.poll_response_discarded.clone());
+        let tail = tokio_stream::once(discarded).then(|discarded| async move {
+            // Keep the guard in the future until the stream is dropped.
+            let _discarded = discarded;
+            std::future::pending::<Result<Bytes, Infallible>>().await
+        });
+        Body::from_stream(tokio_stream::StreamExt::chain(diagnostic, tail))
+    }
 }
 
 /// Signal a held response phase, then await release or cancellation for at most eight seconds.
@@ -96,7 +123,7 @@ async fn reply(State(origin): State<Origin>, request: Request<Body>) -> Response
             if call == 0 =>
         {
             response = response.status(202).header(header::RETRY_AFTER, "3");
-            Body::from("not firmware")
+            origin.pending_body()
         }
         Reply::PendingThenStalledHeaders => {
             hold_response(&origin).await;
@@ -111,7 +138,10 @@ async fn reply(State(origin): State<Origin>, request: Request<Body>) -> Response
             let frames = tokio_stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(
                 b"stale partial bytes",
             ))]);
-            let wait_for_prefix = matches!(origin.reply, Reply::PartialThenReady);
+            let wait_for_prefix = matches!(
+                origin.reply,
+                Reply::PartialThenReady | Reply::PendingThenBroken
+            );
             let failure = tokio_stream::once(origin.fail_body).then(move |fail_body| async move {
                 if wait_for_prefix {
                     // Wait until the test independently sees the staged prefix.
@@ -157,6 +187,7 @@ struct Fixture {
     fail_body: Arc<Notify>,
     response_waiting: Arc<Notify>,
     release_response: Arc<Notify>,
+    poll_response_discarded: Arc<Notify>,
     stop: CancellationToken,
     _stop_on_drop: DropGuard,
     server: tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
@@ -193,6 +224,7 @@ impl Fixture {
         let fail_body = Arc::new(Notify::new());
         let response_waiting = Arc::new(Notify::new());
         let release_response = Arc::new(Notify::new());
+        let poll_response_discarded = Arc::new(Notify::new());
         let stop = CancellationToken::new();
         let origin = Origin {
             reply: response,
@@ -202,6 +234,7 @@ impl Fixture {
             fail_body: fail_body.clone(),
             response_waiting: response_waiting.clone(),
             release_response: release_response.clone(),
+            poll_response_discarded: poll_response_discarded.clone(),
             stop: stop.clone(),
         };
         let routes = Router::new().fallback(get(reply)).with_state(origin);
@@ -237,6 +270,7 @@ impl Fixture {
             fail_body,
             response_waiting,
             release_response,
+            poll_response_discarded,
             _stop_on_drop: stop.clone().drop_guard(),
             stop,
             server,
@@ -254,6 +288,32 @@ impl Fixture {
             },
         )
         .unwrap()
+    }
+
+    /// Advance Tokio time toward an absolute point after the first request.
+    async fn advance_cache_poll_to(&self, elapsed: Duration) {
+        struct ResumeClock;
+        impl Drop for ResumeClock {
+            fn drop(&mut self) {
+                tokio::time::resume();
+            }
+        }
+        tokio::time::timeout(
+            Duration::from_secs(6),
+            self.poll_response_discarded.notified(),
+        )
+        .await
+        .expect("server drops the unfinished poll response");
+
+        // On this current-thread runtime, the consumer constructs its retry
+        // deadline before server-side disposal can notify us. Advancing before
+        // then would shift the sleep's start and spend the artifact budget.
+        // Anchor the target to the request so a delayed signal is charged once.
+        let target = self.request_times.lock().unwrap()[0] + elapsed;
+        tokio::time::pause();
+        // `advance` yields; cancellation must also resume before real I/O.
+        let _resume_clock = ResumeClock;
+        tokio::time::advance(target.saturating_duration_since(Instant::now())).await;
     }
 
     /// Release held responses, then join the listener before disposing of identity files.
@@ -326,18 +386,51 @@ async fn assert_original_deadline(response: Reply) -> Fixture {
         delivery.limits.retry_delay = Duration::from_secs(4);
         delivery.config.request_timeout = Some(Duration::from_secs(10));
         let started = Instant::now();
-        let error = delivery
-            .resolve(
+        let result = {
+            let resolution = delivery.resolve(
                 "http://127.0.0.1:9/image.bin",
                 fixture.directory.path(),
                 CoreArtifactRole::Image,
-            )
-            .await
-            .unwrap_err();
+            );
+            tokio::pin!(resolution);
+            tokio::select! {
+                result = &mut resolution => result,
+                () = async {
+                    // Leave at least a second of the advertised poll on real time:
+                    // a client ignoring Retry-After must fail the request-gap check.
+                    fixture.advance_cache_poll_to(Duration::from_secs(2)).await;
+                    if matches!(response, Reply::PendingThenBroken) {
+                        loop {
+                            if tokio::fs::read(fixture.directory.path().join("image.bin"))
+                                .await
+                                .is_ok_and(|bytes| bytes == b"stale partial bytes")
+                            {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        fixture.fail_body.notify_one();
+                    }
+                } => (&mut resolution).await,
+            }
+        };
+        let error = result.unwrap_err();
+        if matches!(response, Reply::PendingThenBroken) {
+            assert!(
+                delivery
+                    .retry_started_before_deadline
+                    .load(Ordering::SeqCst),
+                "the body failure must enter retry backoff before the artifact deadline"
+            );
+        }
         assert!(matches!(
             error,
             FirmwareError::SourceTransferTimeout { timeout } if timeout == delivery.limits.timeout
         ));
+        assert!(
+            started.elapsed() >= delivery.limits.timeout,
+            "the artifact deadline must not expire early"
+        );
         // Polling spends three seconds before the held request, body or retry.
         // A renewed four-second deadline would return at seven seconds or later;
         // six seconds leaves scheduling margin around the original budget.
@@ -368,10 +461,12 @@ async fn assert_original_deadline(response: Reply) -> Fixture {
 /// extend the network time beyond the original artifact deadline.
 #[tokio::test]
 async fn cache_polling_and_transport_retries_share_one_artifact_deadline() {
-    assert_original_deadline(Reply::PendingThenBroken)
-        .await
-        .finish()
-        .await;
+    let fixture = assert_original_deadline(Reply::PendingThenBroken).await;
+    assert_eq!(
+        std::fs::read(fixture.directory.path().join("image.bin")).unwrap(),
+        b"stale partial bytes"
+    );
+    fixture.finish().await;
 }
 
 /// Waiting for the second authenticated response's headers must not renew the budget.

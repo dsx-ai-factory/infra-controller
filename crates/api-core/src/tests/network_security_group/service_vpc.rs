@@ -386,6 +386,7 @@ async fn service_only_vpc_propagation_tracks_policy_and_membership(pool: sqlx::P
             ),
             // A service interface must not leak into another requested VPC.
             ("other VPC", None, None, vec![VpcId::new()]),
+            ("empty VPC filter", None, None, vec![]),
         ] {
             let (vpcs, _) = db::network_security_group::get_propagation_status(
                 &mut fixture.env.db_reader(),
@@ -400,11 +401,12 @@ async fn service_only_vpc_propagation_tracks_policy_and_membership(pool: sqlx::P
         }
 
         // Select both real VPCs while the reports contain applied service policy and no host evidence.
+        let owner = "Tenant1".parse().expect("fixture tenant ID");
         let mut txn = fixture.env.db_txn().await;
         let (vpcs, instances) = db::network_security_group::get_propagation_status(
             txn.as_mut(),
             None,
-            None,
+            Some(&owner),
             Some(&[fixture.vpc_id, fixture.host_vpc_id]),
             Some(&[]),
         )
@@ -1057,26 +1059,7 @@ async fn service_vpc_propagation_preserves_instance_nsg_precedence(pool: sqlx::P
         // Verify both DPU reports complete service propagation despite the instance NSG override.
         fixture.assert_status(3, 3).await;
 
-        // Service reports must not satisfy the instance NSG's host-interface count.
-        let (_, instances) = db::network_security_group::get_propagation_status(
-            &mut fixture.env.db_reader(),
-            None,
-            None,
-            Some(&[fixture.vpc_id]),
-            Some(&[fixture.instance_id]),
-        )
-        .await
-        .expect("query instance propagation");
-        assert_eq!(instances.len(), 1);
-        assert_eq!(
-            (
-                instances[0].interfaces_expected,
-                instances[0].interfaces_applied
-            ),
-            (1, 0)
-        );
-
-        // Read the configured host UUID and instance NSG before acknowledging host policy independently.
+        // The host and service interfaces have different NSGs.
         let stored = db::instance::find_by_id(&fixture.env.pool, fixture.instance_id)
             .await
             .expect("find host interface")
@@ -1085,6 +1068,54 @@ async fn service_vpc_propagation_preserves_instance_nsg_precedence(pool: sqlx::P
             .config
             .network_security_group_id
             .expect("instance NSG");
+        let tenant = "Tenant1".parse().expect("fixture tenant ID");
+        let instance_groups = std::slice::from_ref(&instance_group_id);
+        let instance_ids = std::slice::from_ref(&fixture.instance_id);
+
+        // Service reports must not satisfy the instance NSG's host-interface count.
+        let (vpcs, instances) = db::network_security_group::get_propagation_status(
+            &mut fixture.env.db_reader(),
+            Some(instance_groups),
+            Some(&tenant),
+            Some(&[]),
+            Some(instance_ids),
+        )
+        .await
+        .expect("query instance propagation");
+        assert!(vpcs.is_empty());
+        assert_eq!(instances.len(), 1);
+        assert_eq!(instances[0].id, fixture.instance_id.to_string());
+        assert_eq!(
+            (
+                instances[0].interfaces_expected,
+                instances[0].interfaces_applied
+            ),
+            (1, 0)
+        );
+
+        let vpc_group_id = fixture.group.id.parse().expect("VPC NSG ID");
+        let other_tenant = "Tenant2".parse().expect("other tenant ID");
+        for (groups, owner, ids) in [
+            (std::slice::from_ref(&vpc_group_id), &tenant, instance_ids),
+            (&[], &tenant, instance_ids),
+            (instance_groups, &other_tenant, instance_ids),
+            (instance_groups, &tenant, &[]),
+        ] {
+            let (_, instances) = db::network_security_group::get_propagation_status(
+                &mut fixture.env.db_reader(),
+                Some(groups),
+                Some(owner),
+                Some(&[]),
+                Some(ids),
+            )
+            .await
+            .expect("query filtered instance propagation");
+            assert!(
+                instances.is_empty(),
+                "groups={groups:?}, tenant={owner}, ids={ids:?}"
+            );
+        }
+
         let host_group = fixture
             .env
             .api

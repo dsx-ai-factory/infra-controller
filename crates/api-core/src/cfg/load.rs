@@ -23,14 +23,15 @@ use carbide_nvlink_manager::config::{
     DefaultNmxCCa, DefaultNmxCClientTls, DefaultNmxCTls, NvLinkConfig,
 };
 use eyre::WrapErr;
-use figment::providers::{Env, Format, Toml};
+use figment::providers::{Env, Format, Serialized, Toml};
 use figment::value::{Dict, Map, Value};
 use figment::{Figment, Metadata, Profile, Provider};
 use itertools::Itertools;
 use serde::de::DeserializeOwned;
 
 use super::file::{
-    CarbideConfig, InitialObjectsConfig, SupernicFirmwareProfileDiagnostic, VpcPeeringPolicy,
+    CarbideConfig, DpfDeploymentConfig, InitialObjectsConfig, SupernicFirmwareProfileDiagnostic,
+    VpcPeeringPolicy,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -329,7 +330,12 @@ fn merge_carbide_config_providers(
     site: Option<impl Provider>,
     environment: impl Provider,
 ) -> Figment {
-    let mut figment = Figment::new().merge(NormalizeLegacyKeys(global));
+    // Apply defaults only to BF3, below all operator-supplied configuration sources.
+    let mut figment = Figment::from(Serialized::default(
+        "dpf.deployments.bf3",
+        DpfDeploymentConfig::default(),
+    ))
+    .merge(NormalizeLegacyKeys(global));
     if let Some(site) = site {
         figment = figment.merge(NormalizeLegacyKeys(site));
     }
@@ -488,6 +494,10 @@ pub fn parse_carbide_config_with_deferred_diagnostics(
         config.firmware_global.downloads.max_download_bytes,
     )
     .wrap_err("invalid firmware_global.nic_firmware_cache_capacity_bytes configuration")?;
+    for (name, firmware) in &config.host_models {
+        carbide_firmware::config::validate_preingest_minimums(name, &firmware.components)
+            .wrap_err_with(|| format!("invalid host_models.{name} configuration"))?;
+    }
 
     if let Some(config) = &config.dsx_exchange_event_bus {
         config.periodic_state_republish.validate()?;
@@ -640,6 +650,64 @@ mod tests {
     use super::*;
     use crate::cfg::file::BmcBackend;
     use crate::logging::stream::{LogStream, LogStreamLayer};
+
+    #[test]
+    #[allow(clippy::result_large_err)] // Figment controls the error representation.
+    fn bf3_boot_hold_inherits_deployment_defaults() {
+        figment::Jail::expect_with(|jail| {
+            let defaults = DpfDeploymentConfig::default();
+            let gb200_defaults = defaults.bf3_gb200();
+            let boot_hold = "[dpf.deployments.bf3]\nenable_delay_host_init = true";
+            let site_bfb = "https://example.com/site.bfb";
+            for (site, custom_bfb, enabled) in [
+                ("", None, false),
+                (boot_hold, None, true),
+                (boot_hold, Some(site_bfb), true),
+            ] {
+                let mut base = include_str!("test_data/min_config.toml").to_string();
+                if let Some(bfb) = custom_bfb {
+                    base += &format!("\n[dpf.deployments.bf3]\nbfb_url = '{bfb}'\n");
+                }
+                jail.create_file("base.toml", &base)?;
+                jail.create_file("site.toml", site)?;
+                let config =
+                    parse_carbide_config(Path::new("base.toml"), Some(Path::new("site.toml")))
+                        .expect("a partial BF3 deployment must load");
+                let deployments = &config.dpf.deployments;
+                deployments.validate_provisioning_sources().unwrap();
+                deployments.validate_unique_identifiers().unwrap();
+                for (deployment, expected) in [
+                    (&deployments.bf3, &defaults),
+                    (&deployments.bf3.bf3_gb200(), &gb200_defaults),
+                ] {
+                    assert_eq!(deployment.enable_delay_host_init, enabled);
+                    assert_eq!(
+                        deployment.bfb_url.as_deref(),
+                        custom_bfb.or(expected.bfb_url.as_deref())
+                    );
+                    assert_eq!(deployment.flavor_name, expected.flavor_name);
+                    assert_eq!(deployment.deployment_name, expected.deployment_name);
+                    assert_eq!(deployment.node_label_key, expected.node_label_key);
+                }
+            }
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn bf3_defaults_do_not_supply_bf4_identifiers() {
+        for name in ["bf4_generic", "bf4_astra"] {
+            let partial = format!("[dpf.deployments.{name}]\nenable_delay_host_init = true");
+            let error = merge_carbide_config_providers(
+                Toml::string(include_str!("test_data/min_config.toml")),
+                Some(Toml::string(&partial)),
+                Toml::string(""),
+            )
+            .extract::<CarbideConfig>()
+            .expect_err("BF4 deployment identifiers are required");
+            assert!(error.to_string().contains("missing field `flavor_name`"));
+        }
+    }
 
     #[test]
     fn web_ui_settings_use_the_right_source() {
@@ -914,6 +982,33 @@ request_timeout_seconds = 5"#
         })
     }
 
+    /// Verifies site NTP configuration accepts IPv6 and mixed-family lists.
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn ntp_servers_configuration_accepts_ipv6_and_mixed() {
+        figment::Jail::expect_with(|jail| {
+            scenarios!(
+                run = |settings| {
+                    jail.create_file(
+                        "config.toml",
+                        &format!("{}\n{settings}\n", include_str!("test_data/min_config.toml")),
+                    ).unwrap();
+                    parse_carbide_config(Path::new("config.toml"), None)
+                        .map(|config| config.ntp_servers.clone())
+                        .map_err(|error| format!("{error:#}"))
+                };
+                "ntp_servers configuration" {
+                    r#"ntp_servers = ["2001:db8::123"]"# => Yields(vec!["2001:db8::123".parse().unwrap()]),
+                    r#"ntp_servers = ["192.0.2.1", "2001:db8::123"]"# => Yields(vec![
+                        "192.0.2.1".parse().unwrap(),
+                        "2001:db8::123".parse().unwrap(),
+                    ]),
+                }
+            );
+            Ok(())
+        })
+    }
+
     /// A present firmware settings table defaults omitted delivery controls.
     #[test]
     #[allow(clippy::result_large_err)]
@@ -932,6 +1027,8 @@ request_timeout_seconds = 5"#
             let config = parse_carbide_config(Path::new("config.toml"), None)
                 .expect("existing firmware settings accept omitted delivery controls");
             assert_eq!(config.firmware_global.max_uploads, 1);
+            assert!(!config.firmware_global.nic_firmware_updates_enabled);
+            assert!(config.firmware_global.nic_firmware_platforms.is_empty());
             assert_eq!(
                 config.firmware_global.downloads,
                 FirmwareDownloadConfig::default()
@@ -944,6 +1041,55 @@ request_timeout_seconds = 5"#
                 config.firmware_global.nic_firmware_delivery_mode,
                 FirmwareDeliveryMode::SiteCache
             );
+            Ok(())
+        })
+    }
+
+    /// Core startup loads the qualification table and rejects invalid entries.
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn nic_firmware_platforms_load_through_core_startup() {
+        let entry = r#"[[firmware_global.nic_firmware_platforms]]
+sys_vendor = "vendor"
+product_name = "host"
+part_number = "card"
+psid = "first"
+[firmware_global.nic_firmware_platforms.options]
+verify_image = false
+verify_version = true
+[firmware_global.nic_firmware_platforms.options.activation.CardReset]
+reset_level = 3
+"#;
+        figment::Jail::expect_with(|jail| {
+            let load = |entries: &str| {
+                jail.create_file(
+                    "config.toml",
+                    &format!(
+                        "{}\n[firmware_global]\nnic_firmware_updates_enabled = true\n{entries}",
+                        include_str!("test_data/min_config.toml")
+                    ),
+                )
+                .unwrap();
+                parse_carbide_config(Path::new("config.toml"), None)
+            };
+            let config = load(entry).expect("qualified site policy");
+            let global = &config.firmware_global;
+            assert!(global.nic_firmware_updates_enabled);
+            assert_eq!(global.nic_firmware_platforms.len(), 1);
+            assert_eq!(global.nic_firmware_platforms[0].psid, "first");
+
+            for (entries, error) in [
+                // Duplicate identities would make execution depend on list order.
+                (entry.repeat(2), "duplicate NIC firmware platform identity"),
+                // The startup check uses the same timing limits as a saved operation.
+                (
+                    format!("{entry}post_reset_verify_timeout_seconds = 0"),
+                    "1..=1800",
+                ),
+            ] {
+                let diagnostic = format!("{:#}", load(&entries).expect_err("invalid site policy"));
+                assert!(diagnostic.contains(error), "{diagnostic}");
+            }
             Ok(())
         })
     }
@@ -1422,6 +1568,50 @@ route_targets_on_exports_by_prefix = [{ prefix = "::/0", route_targets = [] }]"#
         })
     }
 
+    /// A `host_models` minimum that does not match the component's version format stops
+    /// configuration loading; a matching minimum loads.
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn host_models_preingest_minimum_must_match_version_format() {
+        for (minimum, loads) in [("97.10.7E.00.03", true), ("97.10.7E.00.3", false)] {
+            figment::Jail::expect_with(|jail| {
+                let config_text = format!(
+                    r#"{}
+[host_models.sr680a]
+vendor = "Lenovo"
+model = "ThinkSystem SR680a V4"
+
+[host_models.sr680a.components.gpu]
+current_version_reported_as = "^ExpBoard_1$"
+preingest_upgrade_when_below = "{minimum}"
+version_format = "vbios"
+"#,
+                    include_str!("test_data/min_config.toml")
+                );
+                jail.create_file("config.toml", &config_text)?;
+
+                let result = parse_carbide_config(Path::new("config.toml"), None);
+                if loads {
+                    let config = result.expect("a minimum that matches the format must load");
+                    let gpu = &config.host_models["sr680a"].components
+                        [&model::firmware::FirmwareComponentType::Gpu];
+                    assert_eq!(gpu.preingest_upgrade_when_below.as_deref(), Some(minimum));
+                } else {
+                    let error = result.expect_err("a mismatched minimum must be rejected");
+                    let message = format!("{error:#}");
+                    assert!(
+                        message.contains("invalid host_models.sr680a configuration")
+                            && message.contains(
+                                "preingest_upgrade_when_below does not match version_format"
+                            ),
+                        "{message}"
+                    );
+                }
+                Ok(())
+            });
+        }
+    }
+
     #[test]
     #[allow(clippy::result_large_err)]
     fn legacy_keys_without_a_replacement_are_accepted_warned_and_omitted() {
@@ -1467,7 +1657,7 @@ route_targets_on_exports_by_prefix = [{ prefix = "::/0", route_targets = [] }]"#
             assert!(warnings.iter().all(|line| {
                 line.level == "WARN"
                     && line.fields.get("config_source").map(String::as_str) == Some("config.toml")
-                    && !line.fields.contains_key("replacement")
+                    && line.fields.get("replacement").is_none()
             }));
             Ok(())
         })
@@ -1811,18 +2001,24 @@ route_targets_on_exports_by_prefix = [{ prefix = "::/0", route_targets = [] }]"#
                         .with(tracing_subscriber::filter::LevelFilter::TRACE)
                         .with(LogStreamLayer::new(stream.clone()));
                     let result = tracing::subscriber::with_default(subscriber, || {
-                        // Prove the capture includes the level used by the config dump.
-                        tracing::trace!("Capturing resource-pool configuration logs");
+                        // The config dump records a Debug field at TRACE.
+                        tracing::trace!(
+                            capture = ?true,
+                            "Capturing resource-pool configuration logs"
+                        );
                         parse_carbide_config(Path::new("config.toml"), None)
                     });
                     let logs = stream.latest(usize::MAX);
                     assert!(logs.iter().any(|line| {
                         line.level == "TRACE"
                             && line.message == "Capturing resource-pool configuration logs"
+                            && line.fields.iter().any(|(key, value)| {
+                                key == "capture" && value == "true"
+                            })
                     }));
                     assert!(logs.iter().all(|line| {
                         std::iter::once(&line.message)
-                            .chain(line.fields.values())
+                            .chain(line.fields.iter().map(|(_, value)| value))
                             .all(|value| !value.contains(FAKE_SECRET))
                     }));
 

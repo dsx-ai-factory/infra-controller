@@ -1248,6 +1248,7 @@ async fn test_gb200_deployment_migration_requires_every_dpu(pool: sqlx::PgPool) 
                             let observation = if index == 1 {
                                 DpuPhaseObservation {
                                     phase: DpuPhase::Error,
+                                    latest_condition: None,
                                     failure: Some(failure.as_ref().clone()),
                                 }
                             } else {

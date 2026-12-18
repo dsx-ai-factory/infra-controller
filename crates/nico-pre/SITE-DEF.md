@@ -132,8 +132,6 @@ commented out with its default.
 | `stagingHost` | yes | `{address, sshUser?}` | Where setup.sh runs. |
 | `buildHost` | no | `{address}` | Where the ISO and the images are built; outside the site when air-gapped. |
 | `registryHost` | no | `{url, caSource?}` | The provider registry; `caSource` names where its CA is read from (`file:`, never the key). |
-| `bmcProbeHost` | no | IP address | A host in the BMC segment that runs the probe container. |
-| `probeHosts` | no | `{admin?, hostInband?}` | Vantage points for the `fabric` checks on segments no utility host sits on, before the controllers are up: `admin` (IP on the admin segment), `hostInband` (list of `{name, address}`, one per `network.segments.hostInband` entry, by its `name`). Without them the DNS, NTP, MTU and DHCP checks for those segments are deferred. |
 | `siteControllers` | yes | list | One entry per site controller, see below. |
 
 Each site controller: `hostName` (unique), `hostSerial` (unique), `model` (selects the HCL
@@ -141,7 +139,7 @@ firmware pins), `nodeId` (from 1, no gaps), `bmc` (IP), `dpuBmc` (IP, with a DPU
 (parsable MAC, with a DPU), `torPeers` (`[{address, asn}]`, plain-NIC controllers only, since
 MetalLB then peers with the ToRs directly), `dpuSsh` (`{address, user?}`, optional: the
 control-plane DPU's OS over its OOB address, so the `fabric` checks can read FRR and LLDP on it;
-without it those checks run only from media on the controller), `uplinks` (optional list of
+without it those checks report that DPU as deferred), `uplinks` (optional list of
 `{port, tor, torPort?}`: the local port, the ToR's LLDP system name and port id, what
 `fabric.uplinks.lldp` compares with; without it the check only counts neighbours).
 
@@ -158,7 +156,7 @@ without it those checks run only from media on the controller), `uplinks` (optio
 | `forgeServiceVipPrefixV6` | no | prefix | The IPv6 service VIP pool, stated only when a Service takes an IPv6 VIP (`serviceVips.dhcpV6`, an IPv6 MetalLB pool). The control-plane DPU yaml has no counterpart; `config.consistency.pools` sizes it for the relay VIP and `config.consistency.prefixes` puts it in the overlap matrix. |
 | `forgeDpuLoopbackPrefix` | yes | prefix | DPU loopbacks. |
 | `forgeOverlayPrefixes` | yes | list of prefixes | Tenant overlay space. |
-| `segments` | yes | table | `admin` and `controlPlaneOob` (each `{prefix, gateway, mtu}`), `managedHostBmc` (list, each with `switchName`), `hostInband` (list, each with `name`). Gateways must lie inside their prefix. |
+| `segments` | yes | table | `admin` (`{prefix, gateway, mtu}`) and `controlPlaneOob` (a list of them: one when the site controllers and their DPUs share a prefix, else one per controller, or separate prefixes for the host BMCs, the DPU BMCs and the DPU OOB addresses; a row names each by its prefix, `controlPlaneOob[10.10.249.48/28]`, when there are several), `managedHostBmc` (list, each with `switchName`), `hostInband` (list, each with `name`). Gateways must lie inside their prefix. |
 | `kubernetes` | yes | `{podCidr, serviceCidr, apiVip}` | The cluster's CIDRs and API VIP. |
 | `nameServer` | yes | IP | Upstream resolver. |
 | `unboundForwardAddresses` | no | list of IPs | Forwarders of the built-in unbound. |

@@ -31,6 +31,11 @@ use crate::sitedef::SecretSource;
 pub(crate) struct Secret(String);
 
 impl Secret {
+    /// A value the tool was given at run time (typed at a prompt), not read from a source.
+    pub(crate) fn new(value: String) -> Self {
+        Self(value)
+    }
+
     /// The value, for the one place that passes it on.
     pub(crate) fn expose(&self) -> &str {
         &self.0

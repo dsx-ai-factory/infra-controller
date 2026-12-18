@@ -106,10 +106,10 @@ The expected inventory often contains the following information:
 After NICo imports the expected inventory, it goes through the following workflow to discover and ingest the trays and bring up the rack and NVLink domain.
 
 1. NICo discovers compute, switch, and powershelf trays via DHCP requests.
-2. NICo explores these trays and ingest them for management.
-3. The site administrator tells NICo to start the rack bringup.
-4. NICo starts rack ingestion when the discovered and ready switch counts meet the rack profile minimum. Missing compute or powershelf trays remain visible in rack health without blocking ingestion. NICo then updates firmware and performs the configured bringup operations. See the [rack state machine](../architecture/state_machines/rackstatemachine.md#discovering-r_discovering) for the transition contract.
-5. After maintenance and rack validation complete, the rack is considered *ready*. Missing trays continue to raise rack health alerts.
+1. NICo explores these trays and ingest them for management.
+1. The site administrator tells NICo to start the rack bringup.
+1. The rack becomes *ready* when its discovered and ready switch counts meet the rack profile minimum. Missing compute or powershelf trays remain visible in rack health without blocking this. See the [rack state machine](../architecture/state_machines/rackstatemachine.md#discovering-r_discovering) for the transition contract.
+1. The rack's NVLink Domain starts ingestion when every declared Domain tray is discovered and every declared switch is ready. It then updates firmware and performs the configured bringup operations, and becomes *ready*. See the [NVLink Domain state machine](../architecture/state_machines/nvlink_domain.md#discovering). Missing trays continue to raise rack health alerts.
 
 </Step>
 
@@ -136,16 +136,16 @@ for supported states, AC power-cycle limitations, and task monitoring.
 **Sample Rack Power On Sequence:**
 
 1. Power on power shelves.
-2. Wait for all compute and switch trays to show up in NICo (via DHCP and BMC exploration).
-3. [Future, **Configurable**] Perform leakage detections on all trays in the rack which are liquid cooled. If any leakage is detected, pause (or cancel) the operation.
-4. Power on the switch tray hosts.
-5. Power on the compute tray hosts.
+1. Wait for all compute and switch trays to show up in NICo (via DHCP and BMC exploration).
+1. [Future, **Configurable**] Perform leakage detections on all trays in the rack which are liquid cooled. If any leakage is detected, pause (or cancel) the operation.
+1. Power on the switch tray hosts.
+1. Power on the compute tray hosts.
 
 **Sample Rack Power Off Sequence**
 
 1. Power off the compute tray hosts and wait for all to be off.
-2. Power off the switch tray hosts and wait for all to be off.
-3. Power off the power shelves and wait for all to be off.
+1. Power off the switch tray hosts and wait for all to be off.
+1. Power off the power shelves and wait for all to be off.
 
 </Step>
 
@@ -206,7 +206,7 @@ To operate on every rack in a Site, list every intended rack name.
 
 For task status, interruption, and retry guidance, see
 [task completion and recovery](../operations/flow/overview.md#task-completion-and-recovery).
-Core rack maintenance has a separate [persisted compute reboot barrier](../architecture/state_machines/rackstatemachine.md#maintenance-r_maintenance);
+Core rack maintenance has a separate [persisted compute reboot barrier](../architecture/state_machines/nvlink_domain.md#powersequence);
 an on-demand Core NVOS activity alone does not select that barrier.
 
 ### Tray (Rack Component) Endpoints
@@ -225,10 +225,37 @@ an on-demand Core NVOS activity alone does not select that barrier.
 
 - [GET /v2/org/{org}/nico/domain/nvlink](api:GET/v2/org/:org/nico/domain/nvlink): Retrieve NVLink Domains in the specified Site.
 - [GET /v2/org/{org}/nico/domain/nvlink/{id}](api:GET/v2/org/:org/nico/domain/nvlink/:id): Retrieve an NVLink Domain by its ID.
+- [DELETE /v2/org/{org}/nico/domain/nvlink/{id}](api:DELETE/v2/org/:org/nico/domain/nvlink/:id): Ask NICo Core to delete an NVLink Domain.
 - [PATCH /v2/org/{org}/nico/domain/nvlink/power](api:PATCH/v2/org/:org/nico/domain/nvlink/power): Control power for explicitly selected NVLink Domains.
 - [PATCH /v2/org/{org}/nico/domain/nvlink/{id}/power](api:PATCH/v2/org/:org/nico/domain/nvlink/:id/power): Control power for one NVLink Domain.
 - [PATCH /v2/org/{org}/nico/domain/nvlink/firmware](api:PATCH/v2/org/:org/nico/domain/nvlink/firmware): Update firmware for explicitly selected NVLink Domains.
 - [PATCH /v2/org/{org}/nico/domain/nvlink/{id}/firmware](api:PATCH/v2/org/:org/nico/domain/nvlink/:id/firmware): Update firmware for one NVLink Domain.
+
+Deleting a Domain releases its member trays. A Domain in maintenance first
+withdraws the device requests that have not started. Core does not cancel
+submitted backend jobs or wait for them to finish, and a replacement Domain can
+submit new jobs to the same racks while they run. Before any replacement
+Domain, default or declared, can start on those racks, let the running backend
+jobs finish. Disabling `managed_domain` only stops Core from creating the
+default Domain. When `managed_domain` is enabled, which the
+`nico-api` Helm chart sets by default, Core then creates a new default Domain
+for an eligible rack group: every Compute and Switch member has a `position`,
+every rack with a Switch also has a Compute member, and no rack belongs to
+another group. See
+[Managed Domain creation](https://github.com/dsx-ai-factory/infra-controller/blob/main/crates/api-core/src/cfg/README.md#managed-domain-creation)
+for the full conditions.
+
+Core rejects removing a rack group while any Domain references it, including
+its default Domain. To remove a rack group:
+
+1. Set the effective `managed_domain` value to `false` and restart Core.
+   If you use `managedDomain: false` in the `nico-api` chart, also update or
+   remove any site configuration or `CARBIDE_API_MANAGED_DOMAIN` environment
+   override that enables it. Existing Domains remain until you delete them.
+1. Delete the rack group's Domains and wait until their deletion completes.
+1. Remove the rack group.
+1. Restore the previous `managed_domain` value and restart Core, so other
+   eligible rack groups keep receiving default Domains.
 
 ### Switch Factory Reset
 
@@ -236,10 +263,10 @@ Provider Admins can submit a switch reset through
 [POST /tray/{id}/factory-reset](api:POST/v2/org/:org/nico/tray/:id/factory-reset)
 or reset an NVLink Domain's switches through
 [POST /domain/nvlink/{id}/factory-reset](api:POST/v2/org/:org/nico/domain/nvlink/:id/factory-reset).
-For a Domain reset, get the `id` from the
-[REST Domain inventory](api:GET/v2/org/:org/nico/domain/nvlink). Set
-`includeComponents=true` to verify the switch membership. The UUID returned by
-the Core `nvlink-domain` CLI identifies a separate declaration record.
+For a Domain reset, use the Domain ID that the Core `nvlink-domain` CLI or the
+[REST Domain inventory](api:GET/v2/org/:org/nico/domain/nvlink) returns. To
+verify the switch membership, check the `componentId` of each `Switch` entry in
+the Domain's `members`.
 
 Both endpoints require `siteId`, a Registered Site that belongs to the provider,
 and ingested switches. The case-sensitive `target` is required and has no default.

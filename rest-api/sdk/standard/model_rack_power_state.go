@@ -198,33 +198,6 @@ func (o RackPowerState) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *RackPowerState) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"actual",
-		"desired",
-		"operations",
-		"components",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-	if _, exists := allProperties["id"]; !exists {
-		return fmt.Errorf("no value given for required property %v", "id")
-	}
-
 	varRackPowerState := _RackPowerState{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -237,6 +210,42 @@ func (o *RackPowerState) UnmarshalJSON(data []byte) (err error) {
 	*o = RackPowerState(varRackPowerState)
 
 	return err
+}
+
+func (o *RackPowerState) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"actual",
+		"desired",
+		"operations",
+		"components",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into RackPowerState")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["id"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "id")
+	}
+
+	varRackPowerState := _RackPowerState{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varRackPowerState)
+	if err != nil {
+		return err
+	}
+
+	*o = RackPowerState(varRackPowerState)
+	return nil
 }
 
 type NullableRackPowerState struct {

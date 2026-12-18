@@ -4,6 +4,7 @@
 package model
 
 import (
+	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
@@ -12,8 +13,10 @@ import (
 	cdbm "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/model"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
+// TestAPIDpuExtensionServiceDeploymentRequest_Validate checks optional VPC selections so invalid attachments fail before side effects.
 func TestAPIDpuExtensionServiceDeploymentRequest_Validate(t *testing.T) {
 	validUUID := uuid.New().String()
 
@@ -29,6 +32,29 @@ func TestAPIDpuExtensionServiceDeploymentRequest_Validate(t *testing.T) {
 				Version:               "V1-T1761856992374052",
 			},
 			expectErr: false,
+		},
+		// A valid selection reaches the handler for VPC authorization.
+		{
+			desc: "accepts a service VPC",
+			obj:  APIDpuExtensionServiceDeploymentRequest{DpuExtensionServiceID: validUUID, Version: "v1", ServiceVpcIDs: []string{validUUID}},
+		},
+		// Invalid IDs must be rejected before a deployment is persisted.
+		{
+			desc:      "rejects an invalid service VPC ID",
+			obj:       APIDpuExtensionServiceDeploymentRequest{DpuExtensionServiceID: validUUID, Version: "v1", ServiceVpcIDs: []string{"invalid-vpc"}},
+			expectErr: true,
+		},
+		// UUID validation skips empty strings, so individual selections must also be required.
+		{
+			desc:      "rejects an empty service VPC ID",
+			obj:       APIDpuExtensionServiceDeploymentRequest{DpuExtensionServiceID: validUUID, Version: "v1", ServiceVpcIDs: []string{""}},
+			expectErr: true,
+		},
+		// The supported interface count cannot be exceeded with otherwise valid IDs.
+		{
+			desc:      "rejects multiple service VPCs",
+			obj:       APIDpuExtensionServiceDeploymentRequest{DpuExtensionServiceID: validUUID, Version: "v1", ServiceVpcIDs: []string{validUUID, uuid.NewString()}},
+			expectErr: true,
 		},
 		{
 			desc: "error when dpuExtensionServiceId is missing",
@@ -85,6 +111,7 @@ func TestAPIDpuExtensionServiceDeploymentRequest_Validate(t *testing.T) {
 	}
 }
 
+// TestNewAPIDpuExtensionServiceDeployment checks selected VPCs remain visible in deployment responses.
 func TestNewAPIDpuExtensionServiceDeployment(t *testing.T) {
 	dbdes := &cdbm.DpuExtensionService{
 		ID:          uuid.New(),
@@ -106,18 +133,28 @@ func TestNewAPIDpuExtensionServiceDeployment(t *testing.T) {
 		ID:                  uuid.New(),
 		DpuExtensionService: dbdes,
 		Version:             *dbdes.Version,
+		ServiceVpcIDs:       cdbm.DpuExtensionServiceVpcIDs{uuid.NewString()},
 		Status:              cdbm.DpuExtensionServiceDeploymentStatusRunning,
 		Created:             time.Now(),
 		Updated:             time.Now(),
 	}
 
+	// Leave the selection absent to exercise the response's empty-array contract.
+	withoutServiceVpc := *dbdesd
+	withoutServiceVpc.ServiceVpcIDs = nil
 	tests := []struct {
 		desc   string
 		dbdesd *cdbm.DpuExtensionServiceDeployment
 	}{
+		// A populated selection must remain visible in the response.
 		{
 			desc:   "ok when all required fields are provided",
 			dbdesd: dbdesd,
+		},
+		// An omitted selection must be exposed as an empty array rather than null.
+		{
+			desc:   "ok without service networking",
+			dbdesd: &withoutServiceVpc,
 		},
 	}
 	for _, tc := range tests {
@@ -130,6 +167,13 @@ func TestNewAPIDpuExtensionServiceDeployment(t *testing.T) {
 			assert.Equal(t, tc.dbdesd.DpuExtensionService.Version, adesd.DpuExtensionService.LatestVersion)
 			assert.Equal(t, tc.dbdesd.DpuExtensionService.Status, adesd.DpuExtensionService.Status)
 			assert.Equal(t, tc.dbdesd.Version, adesd.Version)
+			assert.Equal(t, append([]string{}, tc.dbdesd.ServiceVpcIDs...), adesd.ServiceVpcIDs)
+			if len(tc.dbdesd.ServiceVpcIDs) == 0 {
+				// Verify the required property survives JSON encoding even for an empty selection.
+				encoded, err := json.Marshal(adesd)
+				require.NoError(t, err)
+				assert.Contains(t, string(encoded), `"serviceVpcIds":[]`)
+			}
 			assert.Equal(t, tc.dbdesd.Status, adesd.Status)
 			assert.Equal(t, tc.dbdesd.Created, adesd.Created)
 			assert.Equal(t, tc.dbdesd.Updated, adesd.Updated)

@@ -39,6 +39,7 @@ func TestExpectedInterfaceIPAllocation_ToProto(t *testing.T) {
 		{ExpectedInterfaceIPAllocationDynamic, corev1.ExpectedInterfaceIpAllocation_EXPECTED_INTERFACE_IP_ALLOCATION_DYNAMIC},
 		{ExpectedInterfaceIPAllocationFixed, corev1.ExpectedInterfaceIpAllocation_EXPECTED_INTERFACE_IP_ALLOCATION_FIXED},
 		{ExpectedInterfaceIPAllocationRetained, corev1.ExpectedInterfaceIpAllocation_EXPECTED_INTERFACE_IP_ALLOCATION_RETAINED},
+		{ExpectedInterfaceIPAllocationPreserved, corev1.ExpectedInterfaceIpAllocation_EXPECTED_INTERFACE_IP_ALLOCATION_PRESERVED},
 	} {
 		t.Run(string(tc.value), func(t *testing.T) {
 			assert.Equal(t, tc.wire, tc.value.ToProto())

@@ -143,29 +143,6 @@ func (o TenantInstanceTypeAllocationStats) ToMap() (map[string]interface{}, erro
 }
 
 func (o *TenantInstanceTypeAllocationStats) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"id",
-		"name",
-		"total",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varTenantInstanceTypeAllocationStats := _TenantInstanceTypeAllocationStats{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -178,6 +155,38 @@ func (o *TenantInstanceTypeAllocationStats) UnmarshalJSON(data []byte) (err erro
 	*o = TenantInstanceTypeAllocationStats(varTenantInstanceTypeAllocationStats)
 
 	return err
+}
+
+func (o *TenantInstanceTypeAllocationStats) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"id",
+		"name",
+		"total",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into TenantInstanceTypeAllocationStats")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varTenantInstanceTypeAllocationStats := _TenantInstanceTypeAllocationStats{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varTenantInstanceTypeAllocationStats)
+	if err != nil {
+		return err
+	}
+
+	*o = TenantInstanceTypeAllocationStats(varTenantInstanceTypeAllocationStats)
+	return nil
 }
 
 type NullableTenantInstanceTypeAllocationStats struct {

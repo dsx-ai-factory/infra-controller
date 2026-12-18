@@ -17,13 +17,16 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use ::rpc::carbide_tls_client::CarbideClientConfig;
+use ::rpc::protos::carbide_api_client::CarbideApiClient;
 use ::rpc::{Instance, forge as rpc};
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use carbide_dpu_agent_utils::utils::create_forge_client;
+use carbide_host_support::run_control::RunControl;
 use carbide_network::ip::{IdentifyAddressFamily, IpAddressFamily};
 use carbide_uuid::infiniband::IBPartitionId;
 use carbide_uuid::instance::InstanceId;
@@ -31,7 +34,7 @@ use carbide_uuid::machine::{DpuMachineId, MachineId, MachineInterfaceId};
 use config_version::ConfigVersion;
 use eyre::Context;
 use ipnetwork::IpNetwork;
-use tokio_util::sync::CancellationToken;
+use tokio::task::JoinSet;
 use tracing::{trace, warn};
 
 use crate::instrumentation::ConfigFetch;
@@ -42,16 +45,17 @@ struct PeriodicFetcherState {
     instrumentation: carbide_instrument::Instrumentation,
     config: PeriodicConfigFetcherConfig,
     instmeta: ArcSwapOption<InstanceMetadata>,
-    cancel_token: CancellationToken,
+    control: RunControl,
+    machine_removed: AtomicBool,
     sitename: Option<String>,
 }
 
 /// Fetches the desired network configuration for a managed host with jittered waits.
 pub(super) struct PeriodicConfigFetcher {
     state: Arc<PeriodicFetcherState>,
-    join_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
+#[derive(Clone)]
 pub(super) struct PeriodicConfigFetcherReader {
     state: Arc<PeriodicFetcherState>,
 }
@@ -113,6 +117,10 @@ impl PeriodicConfigFetcherReader {
         self.state.config.network_config.load_full()
     }
 
+    pub(super) fn machine_removed(&self) -> bool {
+        self.state.machine_removed.load(Ordering::Acquire)
+    }
+
     pub(super) fn meta_data_conf_reader(&self) -> Option<Arc<InstanceMetadata>> {
         self.state.instmeta.load_full()
     }
@@ -120,13 +128,7 @@ impl PeriodicConfigFetcherReader {
 
 impl Drop for PeriodicConfigFetcher {
     fn drop(&mut self) {
-        // Interrupt the wait; any fetch already in progress may finish before joining.
-        self.state.cancel_token.cancel();
-        if let Some(jh) = self.join_handle.take() {
-            tokio::spawn(async move {
-                jh.await.unwrap();
-            });
-        }
+        self.state.control.cancellation().cancel();
     }
 }
 
@@ -134,46 +136,43 @@ impl PeriodicConfigFetcher {
     pub(super) async fn new(
         config: PeriodicConfigFetcherConfig,
         instrumentation: carbide_instrument::Instrumentation,
+        control: &RunControl,
+        tasks: &mut JoinSet<()>,
     ) -> Self {
-        // Fetch the sitename from Carbide at the start and keep it in State
-        // so that it can be made available as instance metadata.
-        let sitename = match config.source.fetch_sitename().await {
-            Ok(sn) => sn,
-            Err(e) => {
-                warn!(error = %e, "Unable to fetch sitename");
+        let control = control.child();
+        // Keep the site name with the metadata snapshots for the local FMDS.
+        let sitename = match control
+            .cancellation()
+            .run_until_cancelled(config.source.fetch_sitename())
+            .await
+        {
+            Some(Ok(sitename)) => sitename,
+            Some(Err(error)) => {
+                warn!(%error, "Unable to fetch sitename");
                 None
             }
+            None => None,
         };
-
         let state = Arc::new(PeriodicFetcherState {
             instrumentation,
             instmeta: ArcSwapOption::default(),
             sitename,
             config,
-            cancel_token: CancellationToken::new(),
+            control,
+            machine_removed: AtomicBool::new(false),
         });
 
-        // Do an initial synchronous fetch so that caller has data to use
-        // This gets a DPU on the network immediately
-        let next_fetch_delay = single_fetch(&state, true).await;
-
+        // Fetch initially before the startup consumers read the cache.
+        let mut next_fetch_delay = single_fetch(&state, true).await;
         let task_state = state.clone();
-        let join_handle = tokio::spawn(async move {
-            let mut next_fetch_delay = next_fetch_delay;
+        tasks.spawn(async move {
             while let Some(delay) = next_fetch_delay {
-                tokio::select! {
-                    biased;
-                    () = task_state.cancel_token.cancelled() => break,
-                    () = tokio::time::sleep(delay) => {}
-                }
+                task_state.control.sleep(delay).await;
                 next_fetch_delay = single_fetch(&task_state, false).await;
             }
         });
 
-        Self {
-            state,
-            join_handle: Some(join_handle),
-        }
+        Self { state }
     }
 
     pub(super) fn reader(&self) -> Box<PeriodicConfigFetcherReader> {
@@ -235,12 +234,23 @@ impl ConfigSource for LinuxConfigSource {
     }
 }
 
+#[async_trait]
+impl ConfigSource for CarbideApiClient {
+    async fn fetch_sitename(&self) -> eyre::Result<Option<String>> {
+        Ok(None)
+    }
+
+    async fn fetch_network_config(
+        &self,
+        machine_id: DpuMachineId,
+    ) -> eyre::Result<rpc::ManagedHostNetworkConfigResponse> {
+        Ok(self.get_managed_host_network_config(machine_id).await?)
+    }
+}
+
 /// Returns the next fetch delay, or `None` when the fetcher was dropped.
 async fn single_fetch(state: &PeriodicFetcherState, initial_fetch: bool) -> Option<Duration> {
-    if state.cancel_token.is_cancelled() {
-        trace!("Periodic fetcher was dropped. Stopping config reading");
-        return None;
-    }
+    let _active = state.control.enter().await?;
 
     trace!(
         machine_id = %state.config.machine_id,
@@ -249,10 +259,15 @@ async fn single_fetch(state: &PeriodicFetcherState, initial_fetch: bool) -> Opti
 
     let accepted = state.config.network_config.load_full();
     let result = state
-        .config
-        .source
-        .fetch_network_config(state.config.machine_id)
-        .await
+        .control
+        .cancellation()
+        .run_until_cancelled(
+            state
+                .config
+                .source
+                .fetch_network_config(state.config.machine_id),
+        )
+        .await?
         .and_then(|mut response| {
             normalize_network_config_addresses(&mut response)?;
             validate_service_network_config(&response, accepted.as_deref())?;
@@ -266,6 +281,7 @@ async fn single_fetch(state: &PeriodicFetcherState, initial_fetch: bool) -> Opti
                 .config
                 .network_config
                 .store(Some(Arc::new(resp.clone())));
+            state.machine_removed.store(false, Ordering::Release);
             instance_metadata_from_instance(resp.instance, state.sitename.clone())
         }
         Err(err) => Err(err),
@@ -284,6 +300,9 @@ async fn single_fetch(state: &PeriodicFetcherState, initial_fetch: bool) -> Opti
         }
         Err(err) => match err.downcast_ref::<tonic::Status>() {
             Some(grpc_status) if grpc_status.code() == tonic::Code::NotFound => {
+                if accepted.is_some() {
+                    state.machine_removed.store(true, Ordering::Release);
+                }
                 state.config.network_config.store(None);
                 state.instmeta.store(None);
                 ConfigFetch::NotFound {

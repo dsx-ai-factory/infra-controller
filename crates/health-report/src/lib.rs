@@ -388,8 +388,7 @@ impl HealthProbeAlert {
         self.target.hash(hasher);
         self.message.hash(hasher);
         self.tenant_message.hash(hasher);
-        let sorted_classifications: BTreeSet<_> = self.classifications.iter().collect();
-        sorted_classifications.hash(hasher);
+        BTreeSet::from_iter(&self.classifications).hash(hasher);
     }
 
     /// Creates a HeartbeatTimeout alert
@@ -541,9 +540,9 @@ impl HealthProbeAlert {
         }
     }
 
-    /// Creates a NmxtUnreachable alert for a primary switch whose NMX-T telemetry listener did
-    /// not accept a connection for several consecutive checks. `target` is the probed
-    /// `address:port`, and `reason` is the last connection error. Carries `hardware` only.
+    /// Builds the `NmxtUnreachable` alert for a failed TCP probe to the configured
+    /// NMX-T endpoint on a primary switch. `target` is the probed `address:port`,
+    /// and `reason` is the connection error. Carries `hardware` only.
     pub fn nmxt_unreachable(
         target: String,
         reason: &str,
@@ -786,8 +785,8 @@ impl HealthProbeId {
         HealthProbeId("SwitchUnreachable".to_string())
     }
 
-    /// The ID used when the switch reachability monitor cannot connect to the NMX-T telemetry
-    /// listener on a primary switch.
+    /// The ID used when the switch reachability monitor cannot open a TCP
+    /// connection to the configured NMX-T endpoint on a primary switch.
     pub fn nmxt_unreachable() -> Self {
         HealthProbeId("NmxtUnreachable".to_string())
     }

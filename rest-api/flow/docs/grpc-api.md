@@ -47,6 +47,7 @@
   - [DeleteComponentResponse](#v1-DeleteComponentResponse)
   - [DeleteEventRuleBindingRequest](#v1-DeleteEventRuleBindingRequest)
   - [DeleteEventRuleRequest](#v1-DeleteEventRuleRequest)
+  - [DeleteNVLinkDomainRequest](#v1-DeleteNVLinkDomainRequest)
   - [DeleteOperationRuleRequest](#v1-DeleteOperationRuleRequest)
   - [DeleteRackRequest](#v1-DeleteRackRequest)
   - [DeleteRackResponse](#v1-DeleteRackResponse)
@@ -152,6 +153,7 @@
   - [NVLDomainTarget](#v1-NVLDomainTarget)
   - [NVLDomainTargets](#v1-NVLDomainTargets)
   - [NVLinkDomain](#v1-NVLinkDomain)
+  - [NVLinkDomainMember](#v1-NVLinkDomainMember)
   - [OperationKind](#v1-OperationKind)
   - [OperationRule](#v1-OperationRule)
   - [OperationRun](#v1-OperationRun)
@@ -207,6 +209,7 @@
   - [PowerTaskReference](#v1-PowerTaskReference)
   - [PowerTaskReferenceList](#v1-PowerTaskReferenceList)
   - [PowerTaskWaitingContext](#v1-PowerTaskWaitingContext)
+  - [PreviewTaskResponse](#v1-PreviewTaskResponse)
   - [PurgeComponentRequest](#v1-PurgeComponentRequest)
   - [PurgeComponentResponse](#v1-PurgeComponentResponse)
   - [PurgeRackRequest](#v1-PurgeRackRequest)
@@ -260,6 +263,8 @@
   - [ValidateComponentsRequest](#v1-ValidateComponentsRequest)
   - [ValidateComponentsResponse](#v1-ValidateComponentsResponse)
   - [VersionRequest](#v1-VersionRequest)
+  - [WouldBeTask](#v1-WouldBeTask)
+  - [WouldBeTaskComponent](#v1-WouldBeTaskComponent)
   - [BMCType](#v1-BMCType)
   - [ComponentFilterField](#v1-ComponentFilterField)
   - [ComponentOrderByField](#v1-ComponentOrderByField)
@@ -293,6 +298,7 @@
   - [RackOrderByField](#v1-RackOrderByField)
   - [RackPowerState](#v1-RackPowerState)
   - [ScheduleSpecType](#v1-ScheduleSpecType)
+  - [TaskAdmission](#v1-TaskAdmission)
   - [TaskExecutorType](#v1-TaskExecutorType)
   - [TaskKind](#v1-TaskKind)
   - [TaskStatus](#v1-TaskStatus)
@@ -317,6 +323,7 @@
 | rule_id | [UUID](#v1-UUID) | optional | optional: override rule resolution with a specific rule |
 | override_readiness_check | [bool](#bool) |  | When true, proceed with the AC power cycle even if one or more target components (or, for rack-scoped components, any host on the owning rack) are reported as not ready for the operation by their persisted ComponentOperationStatus. Intended for operator-supervised maintenance where tenant impact has been acknowledged out-of-band; the bypass is recorded in the server log. |
 | execution_mode | [ExecutionMode](#v1-ExecutionMode) |  | Strict (default) stops on failure. BestEffort excludes missing targets and failed/unknown targets from later steps while continuing other targets. Cross-type stage ordering remains a dependency barrier; failed predecessor types skip later dependent types. Group checks retain the complete group. All exclusions and failures remain in the task report. Tenant readiness and task conflict checks remain enforced. Omitted means Strict. |
+| device_credential_overrides | [DeviceCredentialOverrides](#v1-DeviceCredentialOverrides) |  | Optional device logins for direct dispatch. Requires override_readiness_check. Omitted pairs retain configured credential lookup. |
 
 <a name="v1-AddComponentRequest"></a>
 
@@ -503,12 +510,12 @@ An empty list means no conflicts were detected.
 | power_state | [string](#string) |  | Current power state (synced from external system by inventory loop) |
 | status | [ComponentOperationStatus](#v1-ComponentOperationStatus) |  |  |
 | leak_status | [LeakStatus](#v1-LeakStatus) |  | Coolant leak detection status (set by the leak-detection loop) |
-| nvl_domain_id | [UUID](#v1-UUID) |  | NVLink Domain containing this component&#39;s rack; omitted when unassigned |
+| nvl_domain_id | [UUID](#v1-UUID) |  | Not set on responses: Core NVLink Domain IDs are strings, see nvl_domain_external_id |
 | task_stats | [TaskStats](#v1-TaskStats) |  | Active Tasks that explicitly target this component. |
 | rack_external_id | [string](#string) |  |  |
 | leak_handling_status | [LeakHandlingStatus](#v1-LeakHandlingStatus) |  | Flow&#39;s leakage-handling status for this component. |
 | health | [HealthReport](#v1-HealthReport) |  | Latest Core aggregate health snapshot mirrored by inventory sync. |
-| nvl_domain_external_id | [string](#string) | optional | Owning rack&#39;s domain external ID (rack group ID). |
+| nvl_domain_external_id | [string](#string) | optional | Core NVLink Domain whose discovered members include this component; omitted otherwise or when Domain membership is unavailable |
 
 <a name="v1-ComponentDiff"></a>
 
@@ -761,6 +768,14 @@ DeleteComponent - soft-delete a single component by UUID
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
 | rule_id | [UUID](#v1-UUID) |  |  |
+
+<a name="v1-DeleteNVLinkDomainRequest"></a>
+
+### DeleteNVLinkDomainRequest
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| id | [string](#string) |  | Core domain ID. |
 
 <a name="v1-DeleteOperationRuleRequest"></a>
 
@@ -1035,8 +1050,10 @@ Filter represents a single filter condition
 ### FirmwareActionDetails
 
 Core stored and backend work, preserving their separate availability.
-Nested Core targets/results are forwarded unchanged; consumers must treat
-their absence as unsupported evidence, not completed or empty work.
+Nested Core targets/results retain their recorded metadata, except unsafe or
+malformed action object IDs are withheld for display. Their target kind and
+other metadata remain available. Missing nested evidence is unsupported,
+not completed or empty work.
 
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
@@ -1344,7 +1361,7 @@ GetComponents - retrieves components from local database
 | info | [StringQueryInfo](#v1-StringQueryInfo) |  |  |
 | with_components | [bool](#bool) |  |  |
 | pagination | [Pagination](#v1-Pagination) | optional |  |
-| order_by | [string](#string) |  | NAME_ASC (default) or NAME_DESC. Equal names retain a stable inventory order. |
+| order_by | [string](#string) |  | NAME_ASC (default) or NAME_DESC. Equal names are ordered by domain ID. |
 
 <a name="v1-GetListOfNVLinkDomainsResponse"></a>
 
@@ -1858,14 +1875,14 @@ every Task is returned subject to pagination.
 
 ### NVLDomainTarget
 
-NVLDomainTarget identifies an NVLink domain and optionally filters the
-components selected from every rack currently belonging to that domain.
+NVLDomainTarget identifies a Core NVLink domain and optionally filters the
+components at its discovered members.
 
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
-| id | [UUID](#v1-UUID) |  | NVLink domain UUID |
-| name | [string](#string) |  | NVLink domain name |
-| external_id | [string](#string) |  |  |
+| id | [UUID](#v1-UUID) |  | Names the Core NVLink domain whose ID is this UUID&#39;s text |
+| name | [string](#string) |  | Unsupported: Core domain names are not unique |
+| external_id | [string](#string) |  | Core NVLink domain ID |
 | component_types | [ComponentType](#v1-ComponentType) | repeated | Optional: filter by component type. Omit (or send an empty list) to include all component types in the domain. |
 
 <a name="v1-NVLDomainTargets"></a>
@@ -1882,15 +1899,34 @@ NVLDomainTargets contains one or more NVLink domain targets.
 
 ### NVLinkDomain
 
+NVLinkDomain is a Core-owned NVLink domain, read from Core on each request.
+
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
-| id | [string](#string) |  |  |
+| id | [string](#string) |  | Core domain ID; a Core-managed domain uses its rack group ID. |
 | name | [string](#string) |  |  |
-| topology | [string](#string) | optional |  |
-| operation_status | [Phase](#v1-Phase) |  |  |
-| components | [Component](#v1-Component) | repeated |  |
-| nmxc_cluster_id | [string](#string) | optional |  |
-| rack_group_id | [string](#string) |  | Same value as id: the domain&#39;s external ID. |
+| topology | [string](#string) | optional | Topology shared by the rack profiles of the racks holding the discovered members; absent when unknown or when the racks disagree. |
+| operation_status | [Phase](#v1-Phase) |  | Aggregated from the member components&#39; phases. |
+| components | [Component](#v1-Component) | repeated | Flow components at the discovered members; populated only when requested. |
+| nmxc_cluster_id | [string](#string) | optional | NMX-C domain UUID Core observed on the member switches; absent when unobserved or when the observations disagree. |
+| rack_group_id | [string](#string) |  |  |
+| members | [NVLinkDomainMember](#v1-NVLinkDomainMember) | repeated | Declared tray positions, ordered by rack index, slot index and component type. |
+| lifecycle_state | [string](#string) | optional | Core lifecycle state, such as &#34;ready&#34;; absent before Core initializes it. |
+| lifecycle_error | [string](#string) | optional | Cause of Core&#39;s error state, or the latest controller run&#39;s error if it failed. Omitted when neither applies. |
+| deletion_requested_at | [google.protobuf.Timestamp](https://protobuf.dev/reference/protobuf/google.protobuf/) | optional | When Core accepted deletion; absent unless deletion is in progress. |
+
+<a name="v1-NVLinkDomainMember"></a>
+
+### NVLinkDomainMember
+
+NVLinkDomainMember is a declared tray position in the domain&#39;s rack group.
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| rack_index | [uint32](#uint32) |  | Zero-based position in the rack group&#39;s racks. |
+| slot_index | [uint32](#uint32) |  |  |
+| component_type | [string](#string) |  | Core component type: Compute or Switch. |
+| component_id | [string](#string) | optional | Core ID of the tray discovered at this position: a machine ID for Compute, a switch ID for Switch. Absent until Core discovers the tray. |
 
 <a name="v1-OperationKind"></a>
 
@@ -2375,6 +2411,7 @@ Stored Core policy, including NotApplicable/Unavailable, or a Flow read failure.
 | rule_id | [UUID](#v1-UUID) | optional | optional: override rule resolution with a specific rule |
 | override_readiness_check | [bool](#bool) |  | When true, proceed with the power-off even if one or more target components (or, for rack-scoped components, any host on the owning rack) are reported as not ready for the operation by their persisted ComponentOperationStatus. Intended for operator-supervised maintenance where tenant impact has been acknowledged out-of-band; the bypass is recorded in the server log. |
 | execution_mode | [ExecutionMode](#v1-ExecutionMode) |  | Strict (default) stops on failure. BestEffort excludes missing targets and failed/unknown targets from later steps while continuing other targets. Cross-type stage ordering remains a dependency barrier; failed predecessor types skip later dependent types. Group checks retain the complete group. All exclusions and failures remain in the task report. Tenant readiness and task conflict checks remain enforced. Omitted means Strict. |
+| device_credential_overrides | [DeviceCredentialOverrides](#v1-DeviceCredentialOverrides) |  | Optional device logins for direct dispatch. Requires override_readiness_check. Omitted pairs retain configured credential lookup. |
 
 <a name="v1-PowerOnRackRequest"></a>
 
@@ -2388,6 +2425,7 @@ Stored Core policy, including NotApplicable/Unavailable, or a Flow read failure.
 | rule_id | [UUID](#v1-UUID) | optional | optional: override rule resolution with a specific rule |
 | override_readiness_check | [bool](#bool) |  | When true, proceed with the power-on even if one or more target components (or, for rack-scoped components, any host on the owning rack) are reported as not ready for the operation by their persisted ComponentOperationStatus. Intended for operator-supervised maintenance where tenant impact has been acknowledged out-of-band; the bypass is recorded in the server log. |
 | execution_mode | [ExecutionMode](#v1-ExecutionMode) |  | Strict (default) stops on failure. BestEffort excludes missing targets and failed/unknown targets from later steps while continuing other targets. Cross-type stage ordering remains a dependency barrier; failed predecessor types skip later dependent types. Group checks retain the complete group. All exclusions and failures remain in the task report. Tenant readiness and task conflict checks remain enforced. Omitted means Strict. |
+| device_credential_overrides | [DeviceCredentialOverrides](#v1-DeviceCredentialOverrides) |  | Optional device logins for direct dispatch. Requires override_readiness_check. Omitted pairs retain configured credential lookup. |
 
 <a name="v1-PowerOperations"></a>
 
@@ -2413,6 +2451,7 @@ Core maintenance and Flow tasks are separate records without a correlation ID.
 | rule_id | [UUID](#v1-UUID) | optional | optional: override rule resolution with a specific rule |
 | override_readiness_check | [bool](#bool) |  | When true, proceed with the reset even if one or more target components (or, for rack-scoped components, any host on the owning rack) are reported as not ready for the operation by their persisted ComponentOperationStatus. Intended for operator-supervised maintenance where tenant impact has been acknowledged out-of-band; the bypass is recorded in the server log. |
 | execution_mode | [ExecutionMode](#v1-ExecutionMode) |  | Strict (default) stops on failure. BestEffort excludes missing targets and failed/unknown targets from later steps while continuing other targets. Cross-type stage ordering remains a dependency barrier; failed predecessor types skip later dependent types. Group checks retain the complete group. All exclusions and failures remain in the task report. Tenant readiness and task conflict checks remain enforced. Omitted means Strict. |
+| device_credential_overrides | [DeviceCredentialOverrides](#v1-DeviceCredentialOverrides) |  | Optional device logins for direct dispatch. Requires override_readiness_check. Omitted pairs retain configured credential lookup. |
 
 <a name="v1-PowerTaskDetails"></a>
 
@@ -2517,6 +2556,17 @@ A task can also wait for linked inventory; this context is not a readiness check
 | earlier_waiting | [TaskBrief](#v1-TaskBrief) | repeated | Waiting tasks of any kind in the same rack with strictly earlier creation times. Equal timestamps are excluded. These references do not establish exact blockers, queue position, historical causes, or execution order. |
 | error | [PowerDetailsReadError](#v1-PowerDetailsReadError) | optional | Absent on success. LimitExceeded means the metadata row limit was exceeded or context references were removed to fit the response byte limit. DeadlineExceeded or ReadFailed means the metadata could not be read. |
 
+<a name="v1-PreviewTaskResponse"></a>
+
+### PreviewTaskResponse
+
+PreviewTaskResponse describes what a real submission of the same request
+would do. Nothing is persisted, locked, or dispatched.
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| would_be_tasks | [WouldBeTask](#v1-WouldBeTask) | repeated | One entry per rack, ordered by rack ID. |
+
 <a name="v1-PurgeComponentRequest"></a>
 
 ### PurgeComponentRequest
@@ -2565,13 +2615,13 @@ QueueOptions controls how a task behaves when a conflict is detected.
 | info | [DeviceInfo](#v1-DeviceInfo) |  |  |
 | location | [Location](#v1-Location) |  |  |
 | components | [Component](#v1-Component) | repeated |  |
-| nvl_domain_ids | [UUID](#v1-UUID) | repeated | NVLink Domains containing this rack; empty when unassigned |
+| nvl_domain_ids | [UUID](#v1-UUID) | repeated | Not set on responses: Core NVLink Domain IDs are strings, see nvl_domain_external_ids |
 | task_stats | [TaskStats](#v1-TaskStats) |  | All active Tasks on this rack, including component-scoped Tasks. |
 | external_id | [string](#string) |  |  |
 | operation_status | [Phase](#v1-Phase) |  | Operability phase aggregated from component phases. |
 | health | [HealthReport](#v1-HealthReport) |  | Latest Core aggregate health snapshot mirrored by inventory sync. |
 | rack_profile_id | [string](#string) | optional | Core rack profile mirrored by expected inventory sync. |
-| nvl_domain_external_ids | [string](#string) | repeated | Public rack-group domain identities. |
+| nvl_domain_external_ids | [string](#string) | repeated | Core NVLink Domains with a discovered member in this rack, ascending; empty when Domain membership is unavailable |
 | operation_status_details | [RackOperationStatusDetails](#v1-RackOperationStatusDetails) |  | Output only. Absent on older servers; ignored on inventory writes. |
 
 <a name="v1-RackComponentFirmwareDetails"></a>
@@ -3213,6 +3263,7 @@ UpdateTaskScheduleScopeResponse returns the complete scope after reconciliation.
 | override_version_check | [bool](#bool) |  | Overrides firmware version-based checks when deciding whether to apply the update. This allows same-version reapplication and downgrade when the selected component backend supports those operations. It does not bypass readiness checks or state-controller routing. |
 | device_credential_overrides | [DeviceCredentialOverrides](#v1-DeviceCredentialOverrides) |  | Write-only device login overrides for direct firmware dispatch. Requires override_readiness_check. Unsupported for DPU updates and legacy compute controllers. Omitted pairs retain configured lookup. |
 | execution_mode | [ExecutionMode](#v1-ExecutionMode) |  | Strict (default) stops on failure. BestEffort excludes missing targets and failed/unknown targets from later steps while continuing other targets. Cross-type stage ordering remains a dependency barrier; failed predecessor types skip later dependent types. Group checks retain the complete group. All exclusions and failures remain in the task report. Tenant readiness and task conflict checks remain enforced. Omitted means Strict. |
+| reuse_credentials_for_target_power | [bool](#bool) |  | Reuses supplied logins for later power actions on one explicit component. Requires device_credential_overrides and a single component selector. |
 
 <a name="v1-ValidateComponentsRequest"></a>
 
@@ -3243,6 +3294,38 @@ UpdateTaskScheduleScopeResponse returns the complete scope after reconciliation.
 ### VersionRequest
 
 Version API messages
+
+<a name="v1-WouldBeTask"></a>
+
+### WouldBeTask
+
+WouldBeTask describes the task a real submission would create for one rack.
+It is a point-in-time snapshot: a later real submission can still be
+rejected or queued if rack state changes in between. Checks that run at
+execution time, such as component readiness, are not evaluated.
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| rack_id | [UUID](#v1-UUID) |  |  |
+| rack_name | [string](#string) |  |  |
+| components | [WouldBeTaskComponent](#v1-WouldBeTaskComponent) | repeated | Components the operation rule would operate on. |
+| skipped_components | [WouldBeTaskComponent](#v1-WouldBeTaskComponent) | repeated | Components selected by the request but not operated on: excluded before execution (EXECUTION_MODE_BEST_EFFORT), or of a type the operation rule has no step for. |
+| rule_id | [UUID](#v1-UUID) | optional | The operation rule that would be applied. rule_id is unset when the built-in default rule applies. |
+| rule_name | [string](#string) |  |  |
+| admission | [TaskAdmission](#v1-TaskAdmission) |  |  |
+| admission_reason | [string](#string) |  | Human-readable explanation when admission is REJECT or QUEUE. |
+
+<a name="v1-WouldBeTaskComponent"></a>
+
+### WouldBeTaskComponent
+
+WouldBeTaskComponent identifies a component a would-be task targets or skips.
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| type | [ComponentType](#v1-ComponentType) |  |  |
+| id | [UUID](#v1-UUID) |  |  |
+| reason | [string](#string) |  | Why the component is excluded. Set only on skipped components. |
 
 <a name="v1-BMCType"></a>
 
@@ -3681,6 +3764,19 @@ Unknown or Mixed; disabled management is coverage, never a desired Off vote.
 | SCHEDULE_SPEC_TYPE_CRON | 2 | spec is a 5-field cron expression |
 | SCHEDULE_SPEC_TYPE_ONE_TIME | 3 | spec is an RFC3339 timestamp |
 
+<a name="v1-TaskAdmission"></a>
+
+### TaskAdmission
+
+TaskAdmission is the conflict outcome a task would have if it were submitted.
+
+| Name | Number | Description |
+| ---- | ------ | ----------- |
+| TASK_ADMISSION_UNSPECIFIED | 0 |  |
+| TASK_ADMISSION_RUN | 1 | No conflicting active task, so admission would neither queue nor reject. |
+| TASK_ADMISSION_QUEUE | 2 | A conflicting task is active and the request chose CONFLICT_STRATEGY_QUEUE; the task would wait until the rack is available. |
+| TASK_ADMISSION_REJECT | 3 | The task would not be admitted (conflicting task with CONFLICT_STRATEGY_REJECT, or the rack&#39;s waiting queue is full). A real submission of the same request fails as a whole. |
+
 <a name="v1-TaskExecutorType"></a>
 
 ### TaskExecutorType
@@ -3755,6 +3851,10 @@ Task kinds include rack lifecycle work not represented by OperationType.
 | PowerOffRack | [PowerOffRackRequest](#v1-PowerOffRackRequest) | [SubmitTaskResponse](#v1-SubmitTaskResponse) |  |
 | PowerResetRack | [PowerResetRackRequest](#v1-PowerResetRackRequest) | [SubmitTaskResponse](#v1-SubmitTaskResponse) |  |
 | ACPowerCycleRack | [ACPowerCycleRackRequest](#v1-ACPowerCycleRackRequest) | [SubmitTaskResponse](#v1-SubmitTaskResponse) |  |
+| PreviewPowerOnRack | [PowerOnRackRequest](#v1-PowerOnRackRequest) | [PreviewTaskResponse](#v1-PreviewTaskResponse) | Preview RPCs take the same request as their submit counterpart and report the tasks a real submission would create, without creating, locking, or dispatching anything. |
+| PreviewPowerOffRack | [PowerOffRackRequest](#v1-PowerOffRackRequest) | [PreviewTaskResponse](#v1-PreviewTaskResponse) |  |
+| PreviewPowerResetRack | [PowerResetRackRequest](#v1-PowerResetRackRequest) | [PreviewTaskResponse](#v1-PreviewTaskResponse) |  |
+| PreviewACPowerCycleRack | [ACPowerCycleRackRequest](#v1-ACPowerCycleRackRequest) | [PreviewTaskResponse](#v1-PreviewTaskResponse) |  |
 | FactoryResetSwitches | [FactoryResetSwitchesRequest](#v1-FactoryResetSwitchesRequest) | [SubmitTaskResponse](#v1-SubmitTaskResponse) | Restores NVOS or SDN configuration defaults on switches. Accepted work is polled; uncertain submissions are never automatically repeated. No reprovisioning. |
 | GetComponentInfoByID | [GetComponentInfoByIDRequest](#v1-GetComponentInfoByIDRequest) | [GetComponentInfoResponse](#v1-GetComponentInfoResponse) | Component CRUD |
 | GetComponentInfoBySerial | [GetComponentInfoBySerialRequest](#v1-GetComponentInfoBySerialRequest) | [GetComponentInfoResponse](#v1-GetComponentInfoResponse) |  |
@@ -3771,6 +3871,7 @@ Task kinds include rack lifecycle work not represented by OperationType.
 | GetRacksForNVLDomain | [GetRacksForNVLDomainRequest](#v1-GetRacksForNVLDomainRequest) | [GetRacksForNVLDomainResponse](#v1-GetRacksForNVLDomainResponse) |  |
 | GetNVLinkDomain | [GetNVLinkDomainRequest](#v1-GetNVLinkDomainRequest) | [GetNVLinkDomainResponse](#v1-GetNVLinkDomainResponse) |  |
 | GetListOfNVLinkDomains | [GetListOfNVLinkDomainsRequest](#v1-GetListOfNVLinkDomainsRequest) | [GetListOfNVLinkDomainsResponse](#v1-GetListOfNVLinkDomainsResponse) |  |
+| DeleteNVLinkDomain | [DeleteNVLinkDomainRequest](#v1-DeleteNVLinkDomainRequest) | [.google.protobuf.Empty](https://protobuf.dev/reference/protobuf/google.protobuf/) | Requests deletion of a Core-owned domain from Core. The domain stays listed, with deletion_requested_at set, until Core completes removal. |
 | ListTasks | [ListTasksRequest](#v1-ListTasksRequest) | [ListTasksResponse](#v1-ListTasksResponse) | Tasks |
 | GetTasksByIDs | [GetTasksByIDsRequest](#v1-GetTasksByIDsRequest) | [GetTasksByIDsResponse](#v1-GetTasksByIDsResponse) |  |
 | CancelTask | [CancelTaskRequest](#v1-CancelTaskRequest) | [CancelTaskResponse](#v1-CancelTaskResponse) |  |

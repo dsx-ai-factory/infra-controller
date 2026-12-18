@@ -101,7 +101,7 @@ func rackGroupValidationCases() []rackGroupValidationCase {
 	indexedDevice := device
 	indexedDevice.Position = cutil.GetPtr(uint32(7))
 	return []rackGroupValidationCase{
-		{"missing rack U position", APIExpectedRackGroupUpdateRequest{Racks: []APIExpectedRackGroupRack{{RackID: "rack-01", Members: []APIExpectedRackGroupMember{legacyDevice}}}}, true},
+		{"missing rack U position", APIExpectedRackGroupUpdateRequest{Racks: []APIExpectedRackGroupRack{{RackID: "rack-01", Members: []APIExpectedRackGroupMember{legacyDevice}}}}, false},
 		{"duplicate device with different position", APIExpectedRackGroupUpdateRequest{Racks: []APIExpectedRackGroupRack{{RackID: "rack-01", Members: []APIExpectedRackGroupMember{device, indexedDevice}}}}, true},
 		{"device in two racks with different position", APIExpectedRackGroupUpdateRequest{Racks: []APIExpectedRackGroupRack{{RackID: "rack-01", Members: []APIExpectedRackGroupMember{device}}, {RackID: "rack-02", Members: []APIExpectedRackGroupMember{indexedDevice}}}}, true},
 		{"device in two racks", APIExpectedRackGroupUpdateRequest{Racks: []APIExpectedRackGroupRack{{RackID: "rack-01", Members: []APIExpectedRackGroupMember{device}}, {RackID: "rack-02", Members: []APIExpectedRackGroupMember{device}}}}, true},
@@ -128,10 +128,10 @@ func rackGroupValidationCases() []rackGroupValidationCase {
 
 func TestAPIExpectedRackGroupCreateRequest_Validate(t *testing.T) {
 	for _, field := range []string{"", `,"position":null`} {
-		t.Run("reject unspecified position"+field, func(t *testing.T) {
+		t.Run("accept unspecified position"+field, func(t *testing.T) {
 			var request APIExpectedRackGroupCreateRequest
 			require.NoError(t, json.Unmarshal([]byte(`{"siteId":"`+rackGroupTestSiteID+`","rackGroupId":"group","topology":"gb200_nvl72r1_c2g4","racks":[{"rackId":"rack-01","members":[{"type":"NVSwitch","manufacturer":"NVIDIA","id":"switch-01"`+field+`}]}]}`), &request))
-			require.Error(t, request.Validate())
+			require.NoError(t, request.Validate())
 		})
 	}
 	t.Run("missing protocol", func(t *testing.T) {

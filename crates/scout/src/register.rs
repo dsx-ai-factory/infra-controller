@@ -23,6 +23,7 @@ use tracing::info;
 use tss_esapi::Context;
 use tss_esapi::handles::KeyHandle;
 
+use crate::cfg::Options;
 use crate::platform::ScoutPlatform;
 use crate::{CarbideClientError, attestation as attest, tpm};
 
@@ -59,23 +60,14 @@ pub(super) enum Registration {
 impl Registration {
     pub(super) async fn run(
         self,
+        config: &Options,
         platform: &dyn ScoutPlatform,
-        forge_api: &str,
-        root_ca: &str,
         machine_interface_id: Option<uuid::Uuid>,
         retry: &registration::DiscoveryRetry,
-        tpm_path: &str,
     ) -> Result<(MachineId, Option<uuid::Uuid>), CarbideClientError> {
         self.with_retries(retry, || {
             info!("Trying to register the machine");
-            register_once(
-                platform,
-                forge_api,
-                root_ca.to_owned(),
-                machine_interface_id,
-                retry,
-                tpm_path,
-            )
+            register_once(config, platform, machine_interface_id, retry)
         })
         .await
     }
@@ -122,13 +114,14 @@ fn quote_error(error: RegistrationError) -> CarbideClientError {
 }
 
 async fn register_once(
+    config: &Options,
     platform: &dyn ScoutPlatform,
-    forge_api: &str,
-    root_ca: String,
     machine_interface_id: Option<uuid::Uuid>,
     retry: &registration::DiscoveryRetry,
-    tpm_path: &str,
 ) -> Result<(MachineId, Option<uuid::Uuid>), CarbideClientError> {
+    let forge_api = &config.api;
+    let root_ca = config.root_ca.clone();
+    let tpm_path = &config.tpm_path;
     let mut hardware_info = platform.inventory()?;
     hardware_info
         .network_interfaces
@@ -144,6 +137,21 @@ async fn register_once(
             "--machine-interface-id=<uuid> is required for this subcommand.".to_string(),
         ));
     };
+
+    if let Some(client) = &config.core_client {
+        let registration = registration::register_with_client(
+            client,
+            registration::DiscoveryRequest {
+                machine_interface_id,
+                hardware_info,
+                create_machine: true,
+                discovery_reporter: MachineDiscoveryReporter::Scout,
+                reporter_version: Some(carbide_version::v!(build_version).to_string()),
+            },
+        )
+        .await?;
+        return Ok((registration.machine_id, machine_interface_id));
+    }
 
     // if we are not on dpu, obtain attestation key (AK) and send it to carbide
     let mut endorsement_key_handle_opt: Option<KeyHandle> = None;

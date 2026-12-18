@@ -21,10 +21,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bmc_platform::{LockdownDesiredState, PowerState, ResetType};
+use bmc_platform::{IpAddressFamily, LockdownDesiredState, PowerState, ResetType};
 use carbide_redfish::boot_interface::BootInterfaceTarget;
-use libredfish::RoleId;
-use libredfish::model::service_root::RedfishVendor;
+use carbide_secrets::credentials::Credentials;
+use futures_util::future::BoxFuture;
+use mac_address::MacAddress;
 use model::expected_entity::ExpectedEntity;
 use model::machine::MachineInterfaceSnapshot;
 use model::site_explorer::{
@@ -33,14 +34,21 @@ use model::site_explorer::{
 };
 use tokio::sync::Notify;
 
-use crate::{AuthenticatedBmc, EndpointExplorer, SiteWideBmcPassword, SiteWideBmcPasswordLoader};
+use crate::{AuthenticatedBmc, EndpointCredentials, EndpointExplorer, SiteWideBmcPassword};
+
+type BmcRootCredentialLoader = dyn Fn(MacAddress) -> BoxFuture<'static, Result<Credentials, EndpointExplorationError>>
+    + Send
+    + Sync;
 
 /// One recorded endpoint exploration and its boot-interface target.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EndpointExplorationCall {
     pub ip_address: IpAddr,
     pub boot_interface: Option<BootInterfaceTarget>,
+    /// HTTP boot family requested for the host, independent of the BMC address.
+    pub boot_address_family: IpAddressFamily,
     pub sitewide_bmc_password_version: Option<u32>,
+    pub planned_root: Option<Result<(), EndpointExplorationError>>,
 }
 
 #[derive(Clone)]
@@ -78,6 +86,7 @@ pub struct MockEndpointExplorer {
     pub sitewide_bmc_password_result:
         Arc<Mutex<Result<SiteWideBmcPassword, EndpointExplorationError>>>,
     pub sitewide_bmc_password_loads: Arc<AtomicUsize>,
+    bmc_root_credential_loader: Arc<Mutex<Option<Arc<BmcRootCredentialLoader>>>>,
     pub power_states: Arc<Mutex<HashMap<IpAddr, PowerState>>>,
     /// Addresses whose power state was read live, in call order.
     pub redfish_get_power_state_calls: Arc<Mutex<Vec<SocketAddr>>>,
@@ -112,6 +121,7 @@ impl Default for MockEndpointExplorer {
                 password: "test-sitewide-bmc-password".to_string(),
             }))),
             sitewide_bmc_password_loads: Arc::default(),
+            bmc_root_credential_loader: Arc::default(),
             power_states: Arc::default(),
             redfish_get_power_state_calls: Arc::default(),
             redfish_power_control_calls: Arc::default(),
@@ -127,6 +137,16 @@ impl Default for MockEndpointExplorer {
 }
 
 impl MockEndpointExplorer {
+    pub fn set_bmc_root_credential_loader(
+        &self,
+        loader: impl Fn(MacAddress) -> BoxFuture<'static, Result<Credentials, EndpointExplorationError>>
+        + Send
+        + Sync
+        + 'static,
+    ) {
+        *self.bmc_root_credential_loader.lock().unwrap() = Some(Arc::new(loader));
+    }
+
     /// Reject the next mode-setting request with the supplied transient error.
     pub fn fail_next_set_nic_mode(&self, error: EndpointExplorationError) {
         *self.next_set_nic_mode_error.lock().unwrap() = Some(error);
@@ -207,6 +227,17 @@ impl EndpointExplorer for MockEndpointExplorer {
         self.sitewide_bmc_password_result.lock().unwrap().clone()
     }
 
+    async fn load_bmc_root_credentials(
+        &self,
+        mac: MacAddress,
+    ) -> Result<Credentials, EndpointExplorationError> {
+        let loader = self.bmc_root_credential_loader.lock().unwrap().clone();
+        match loader {
+            Some(loader) => loader(mac).await,
+            None => Ok(Credentials::new("root", "test-bmc-root-password")),
+        }
+    }
+
     async fn explore_endpoint(
         &self,
         bmc_ip_address: SocketAddr,
@@ -214,19 +245,29 @@ impl EndpointExplorer for MockEndpointExplorer {
         _expected: Option<&ExpectedEntity>,
         _last_error: Option<&EndpointExplorationError>,
         boot_interface: Option<&BootInterfaceTarget>,
-        load_sitewide_bmc_password: SiteWideBmcPasswordLoader<'_>,
+        boot_address_family: IpAddressFamily,
+        credentials: EndpointCredentials<'_>,
     ) -> Result<EndpointExplorationReport, EndpointExplorationError> {
         tracing::info!(%bmc_ip_address, "Endpoint is getting explored");
-        let sitewide_bmc_password = load_sitewide_bmc_password().await;
+        let sitewide_bmc_password = (credentials.load_sitewide)().await;
         self.explore_endpoint_calls
             .lock()
             .unwrap()
             .push(EndpointExplorationCall {
                 ip_address: bmc_ip_address.ip(),
                 boot_interface: boot_interface.cloned(),
+                boot_address_family,
                 sitewide_bmc_password_version: sitewide_bmc_password
                     .ok()
                     .map(|password| password.version),
+                planned_root: credentials.planned_root.map(|lookup| {
+                    lookup
+                        .load_full()
+                        .as_ref()
+                        .as_ref()
+                        .map(|_| ())
+                        .map_err(Clone::clone)
+                }),
             });
         let blocker = self.next_exploration_blocker.lock().unwrap().take();
         if let Some(blocker) = blocker {
@@ -433,7 +474,7 @@ impl AuthenticatedBmc for MockEndpointExplorer {
         _report: Option<&EndpointExplorationReport>,
         _username: &str,
         _password: &str,
-        _role_id: RoleId,
+        _role_id: &str,
     ) -> Result<(), EndpointExplorationError> {
         Ok(())
     }
@@ -462,14 +503,15 @@ impl AuthenticatedBmc for MockEndpointExplorer {
         &self,
         _address: SocketAddr,
         _interface: &MachineInterfaceSnapshot,
-    ) -> Result<RedfishVendor, EndpointExplorationError> {
-        Ok(RedfishVendor::Unknown)
+    ) -> Result<String, EndpointExplorationError> {
+        Ok("Unknown".to_string())
     }
 
     async fn enable_infinite_boot(
         &self,
         _address: SocketAddr,
         _interface: &MachineInterfaceSnapshot,
+        _report: Option<&EndpointExplorationReport>,
     ) -> Result<(), EndpointExplorationError> {
         Ok(())
     }
@@ -478,6 +520,7 @@ impl AuthenticatedBmc for MockEndpointExplorer {
         &self,
         _address: SocketAddr,
         _interface: &MachineInterfaceSnapshot,
+        _report: Option<&EndpointExplorationReport>,
     ) -> Result<Option<bool>, EndpointExplorationError> {
         Ok(None)
     }

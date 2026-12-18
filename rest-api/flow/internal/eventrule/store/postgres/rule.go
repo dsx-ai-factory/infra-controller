@@ -14,6 +14,7 @@ import (
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/eventrule"
 	eventrulecodec "github.com/NVIDIA/infra-controller/rest-api/flow/internal/eventrule/codec"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/uptrace/bun"
 )
 
@@ -113,7 +114,7 @@ func (s *Store) Create(
 		Returning("?Columns").
 		Scan(ctx)
 	if err != nil {
-		return nil, err
+		return nil, classifyRuleWriteError(err)
 	}
 
 	return converterdao.EventRuleFrom(record)
@@ -125,17 +126,28 @@ func (s *Store) UpdateMetadata(
 	id uuid.UUID,
 	metadata eventrule.RuleMetadata,
 ) error {
-	if err := metadata.Validate(); err != nil {
+	err := metadata.Validate()
+	if err != nil {
 		return err
 	}
 
-	return s.updateRule(
+	err = s.updateRule(
 		ctx,
 		id,
 		"name = ?, description = ?",
 		metadata.Name,
 		metadata.Description,
 	)
+	return classifyRuleWriteError(err)
+}
+
+// classifyRuleWriteError preserves database causes while identifying name conflicts.
+func classifyRuleWriteError(err error) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "event_rules_name_key" {
+		return fmt.Errorf("%w: %w", eventrule.ErrRuleNameConflict, err)
+	}
+	return err
 }
 
 // ReplaceActions replaces all actions belonging to one persisted rule.

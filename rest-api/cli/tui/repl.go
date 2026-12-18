@@ -620,15 +620,25 @@ func getGeneratedResourceSuggestions(
 
 	parameter := info.PathParameters[len(completedPaths)]
 	descriptor := GeneratedPathResourceDescriptor(info.Name, parameter)
-	items, supported, err := s.GeneratedResourceItems(
-		ctx,
-		descriptor,
-		resolvedValues,
+	var (
+		items     []NamedItem
+		supported bool
+		err       error
 	)
+	siteID, _ := generatedOptionValue(info, prefixArgs, "site-id")
+	if descriptor.ResourceType == "rack" && descriptor.PreserveExplicitID &&
+		siteID != "" && siteID != resolvedValues["siteId"] {
+		// Exact rack IDs belong to the requested Site. This fetch helper bypasses
+		// the active Site's cache and restores the session scope before returning.
+		resolvedValues["siteId"] = siteID
+		items, supported, err = generatedBodyResourceItems(ctx, s, descriptor, resolvedValues)
+	} else {
+		items, supported, err = s.GeneratedResourceItems(ctx, descriptor, resolvedValues)
+	}
 	if err != nil || !supported {
 		return nil
 	}
-	return resourceItemSuggestions(info.Name, prefixArgs, items, argFilter)
+	return resourceItemSuggestions(info.Name, prefixArgs, items, argFilter, descriptor.PreserveExplicitID)
 }
 
 // generatedAutocompleteArguments separates generated command flags from
@@ -719,14 +729,17 @@ func getResourceSuggestions(s *Session, cmdPrefix, resourceType, argFilter strin
 		}
 		items = fetched
 	}
-	return resourceItemSuggestions(cmdPrefix, nil, items, argFilter)
+	return resourceItemSuggestions(cmdPrefix, nil, items, argFilter, false)
 }
 
+// resourceItemSuggestions matches display names and IDs, but inserts an exact ID
+// when the command bypasses name resolution. Other commands retain names.
 func resourceItemSuggestions(
 	cmdPrefix string,
 	completed []string,
 	items []NamedItem,
 	argFilter string,
+	preserveExplicitID bool,
 ) []string {
 	lowerFilter := strings.ToLower(strings.TrimSpace(argFilter))
 	prefixParts := []string{cmdPrefix}
@@ -737,14 +750,19 @@ func resourceItemSuggestions(
 
 	var matches []string
 	for _, item := range items {
-		name := item.Name
-		if name == "" {
-			name = item.ID
+		value := item.Name
+		if value == "" || preserveExplicitID {
+			value = item.ID
 		}
 		if lowerFilter == "" ||
-			strings.Contains(strings.ToLower(name), lowerFilter) ||
+			strings.Contains(strings.ToLower(item.Name), lowerFilter) ||
 			strings.Contains(strings.ToLower(item.ID), lowerFilter) {
-			matches = append(matches, prefix+quoteCommandArgument(name))
+			argument := quoteCommandArgument(value)
+			if preserveExplicitID && isGeneratedFlagToken(value) {
+				// Completion is parsed by the TUI before the generated CLI sees it.
+				argument = "-- " + argument
+			}
+			matches = append(matches, prefix+argument)
 		}
 	}
 	return matches

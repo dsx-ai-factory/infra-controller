@@ -10,7 +10,7 @@ selection and shared version
 ## SYNOPSIS
 
 ```text
-nico-admin-cli firmware nic tenant show [OPTIONS] --tenant-org-id <ID>
+nico-admin-cli firmware nic tenant show --tenant-org-id <ID>
 ```
 
 ## DESCRIPTION
@@ -31,7 +31,7 @@ tenant_org_id, profile_id, and config_version; an unset profile is null.
 Table/CSV returns Tenant Org ID, Tenant Version, and Profile ID, with an
 empty profile cell when unset. Output defaults to stdout. --output
 requires a path that does not exist and creates it before the read, even
-if the read fails. --sort-by and --extended have no effect.
+if the read fails.
 
 ## OPTIONS
 
@@ -39,24 +39,6 @@ if the read fails. --sort-by and --extended have no effect.
 
 Case-sensitive tenant organization ID; nonempty ASCII letters, digits,
 underscores, or hyphens
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

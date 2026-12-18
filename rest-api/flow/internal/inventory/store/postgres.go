@@ -792,37 +792,6 @@ func (s *PostgresStore) GetRacksForNVLDomain(
 	return results, nil
 }
 
-// GetRacksForNVLDomains bounds database round trips independently of page size.
-// Unknown or empty domains have no members; the caller owns domain existence.
-func (s *PostgresStore) GetRacksForNVLDomains(ctx context.Context, domainIDs []uuid.UUID, withComponents bool) (map[uuid.UUID][]*rack.Rack, error) {
-	results := make(map[uuid.UUID][]*rack.Rack)
-	if len(domainIDs) == 0 {
-		return results, nil
-	}
-	err := s.runInTx(ctx, func(ctx context.Context, tx bun.Tx) error {
-		var rows []model.Rack
-		query := tx.NewSelect().Model(&rows).Where("nvldomain_id IN (?)", bun.In(domainIDs)).Order("r.id ASC")
-		if withComponents {
-			query = query.Relation("Components").Relation("Components.BMCs")
-		}
-		if err := query.Scan(ctx); err != nil {
-			return err
-		}
-		racks, err := s.racksFromDAOs(ctx, tx, rows)
-		if err != nil {
-			return err
-		}
-		for _, rack := range racks {
-			results[rack.NVLDomainID] = append(results[rack.NVLDomainID], rack)
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return results, nil
-}
-
 // Helper methods
 
 func (s *PostgresStore) checkDBGetError(err error, info string) error {

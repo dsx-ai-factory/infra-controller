@@ -59,7 +59,7 @@ fn notes() -> IndexMap<&'static str, String> {
 fn para(out: &mut String, indent: usize, text: &str, width: usize) {
     let pad = " ".repeat(indent);
     for line in crate::report::wrap(text, width.saturating_sub(indent).max(20)) {
-        let _ = writeln!(out, "{pad}{line}");
+        writeln!(out, "{pad}{line}").ok();
     }
 }
 
@@ -191,31 +191,32 @@ fn prompt_for<'a>(text: &str, line: usize, path: String, reg: &'a Register) -> P
 /// options with the recommendation and what each is checked by.
 fn render(p: &Prompt, current: Option<&str>, width: usize) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "\n{} (line {})", p.path, p.line);
+    writeln!(out, "\n{} (line {})", p.path, p.line).ok();
     if let Some(v) = current {
-        let _ = writeln!(out, "  current answer: {v}   (Enter keeps it)");
+        writeln!(out, "  current answer: {v}   (Enter keeps it)").ok();
     }
     match p.decision {
         Some(d) => {
-            let _ = writeln!(out, "  {}", d.title);
+            writeln!(out, "  {}", d.title).ok();
             let kind = if d.multiple {
                 "any of (comma-separated numbers or names; `none` for an empty list)"
             } else {
                 "one of (a number or a name)"
             };
-            let _ = writeln!(out, "  {kind}:");
+            writeln!(out, "  {kind}:").ok();
             for (i, o) in d.options.iter().enumerate() {
                 let recommended = d
                     .recommended
                     .as_deref()
                     .is_some_and(|r| r.split(" ; ").any(|r| r == o.name));
-                let _ = writeln!(
+                writeln!(
                     out,
                     "  {:>2}) {}{}",
                     i + 1,
                     o.name,
                     if recommended { "   (recommended)" } else { "" }
-                );
+                )
+                .ok();
                 para(&mut out, 6, &o.text, width);
                 if let Some(line) = o.coverage_line() {
                     para(&mut out, 6, &line, width);
@@ -271,7 +272,7 @@ fn help(p: &Prompt, notes: &IndexMap<&str, String>, width: usize) -> String {
                         .lines()
                         .filter(|l| !l.trim_start().starts_with("```"))
                     {
-                        let _ = writeln!(out, "    {line}");
+                        writeln!(out, "    {line}").ok();
                     }
                 } else {
                     para(&mut out, 2, paragraph, width);
@@ -491,7 +492,7 @@ fn pin_line(text: &str, line: usize, value: &str) -> eyre::Result<String> {
             .and_then(|b| b.split_once(':'))
             .map(|(k, _)| k.trim())
             .ok_or_else(|| eyre!("line {line} is not a commented decision"))?;
-        let _ = write!(out, "  {key}: {value}{}", line_end(l));
+        write!(out, "  {key}: {value}{}", line_end(l)).ok();
         done = true;
     }
     if !done {
@@ -641,7 +642,7 @@ fn set_value(text: &str, line: usize, value: &str) -> eyre::Result<String> {
         let (key, _) = code
             .split_once(':')
             .ok_or_else(|| eyre!("line {line} is not a key: value line"))?;
-        let _ = write!(out, "{key}: {value}{comment}{end}");
+        write!(out, "{key}: {value}{comment}{end}").ok();
         done = true;
     }
     if !done {
@@ -877,7 +878,7 @@ fn keep_original(path: &Path, text: &str) -> eyre::Result<std::path::PathBuf> {
                     Ok(())
                 })();
                 if let Err(e) = saved {
-                    let _ = std::fs::remove_file(&copy);
+                    std::fs::remove_file(&copy).ok();
                     return Err(e).wrap_err_with(|| format!("keeping {}", copy.display()));
                 }
                 return Ok(copy);
@@ -920,7 +921,7 @@ fn write_atomically(path: &Path, text: &str) -> eyre::Result<()> {
         std::fs::rename(&tmp, path)
     })();
     if written.is_err() && created {
-        let _ = std::fs::remove_file(&tmp);
+        std::fs::remove_file(&tmp).ok();
     }
     written.wrap_err_with(|| format!("writing {}", path.display()))
 }
@@ -1939,6 +1940,49 @@ mod tests {
                 "{expected}"
             );
         }
+    }
+
+    /// A file whose `controlPlaneOob` is a list of several segments is refreshed with its
+    /// entries intact, and the fresh template it is carried into keeps them too.
+    #[test]
+    fn a_control_plane_oob_list_survives_a_refresh_and_a_carry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("site-def.yaml");
+        let example = include_str!("../examples/site-def.yaml");
+        let listed = example.replacen(
+            "controlPlaneOob: [{ prefix: 10.10.248.48/28, gateway: 10.10.248.62, mtu: 1500 }]",
+            "controlPlaneOob: [{ prefix: 10.10.248.48/28, gateway: 10.10.248.62, mtu: 1500 }, { prefix: 10.10.249.48/28, gateway: 10.10.249.62, mtu: 1500 }]",
+            1,
+        );
+        assert_ne!(listed, example, "splice target missing");
+        std::fs::write(&path, &listed).unwrap();
+        // Everything is answered already: the refresh asks nothing and leaves the list as written.
+        let mut out = Vec::new();
+        let code = run(
+            &path,
+            Register::builtin(),
+            100,
+            &mut Cursor::new("q\n"),
+            &mut out,
+        )
+        .unwrap();
+        let printed = String::from_utf8(out).unwrap();
+        assert_eq!(code, ExitCode::Pass, "{printed}");
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            saved.contains("10.10.248.48/28") && saved.contains("10.10.249.48/28"),
+            "{saved}"
+        );
+        let sd = crate::sitedef::parse(&saved).expect("the refreshed file still parses");
+        assert_eq!(sd.network.segments.control_plane_oob.len(), 2);
+
+        // Carried into a fresh template, the list stays a list.
+        let existing: serde_yaml::Value = serde_yaml::from_str(&listed).expect("yaml");
+        let decisions = crate::sitedef::parse(&listed).expect("parses").decisions;
+        let carried =
+            crate::sitedef_template::site_def(Some(&existing), &decisions, Register::builtin());
+        let sd = crate::sitedef::parse(&carried).expect("the carried template parses");
+        assert_eq!(sd.network.segments.control_plane_oob.len(), 2);
     }
 
     /// A whole pass on a fresh file: the template is written, the answers land, the file
