@@ -240,17 +240,29 @@ fn decide(domain_id: &NvLinkDomainId, switches: &[SwitchEvidence]) -> Decision {
     })
 }
 
-/// Whether this replica should check the Domain now; records the attempt.
+/// Whether this replica should check the Domain now.
 fn due(domain_id: &NvLinkDomainId) -> bool {
-    let now = Instant::now();
-    let mut last_checked = LAST_CHECKED.lock().unwrap_or_else(PoisonError::into_inner);
-    match last_checked.get(domain_id) {
-        Some(at) if now.duration_since(*at) < CHECK_INTERVAL => false,
-        _ => {
-            last_checked.insert(domain_id.clone(), now);
-            true
-        }
-    }
+    let last_checked = LAST_CHECKED.lock().unwrap_or_else(PoisonError::into_inner);
+    !matches!(
+        last_checked.get(domain_id),
+        Some(at) if at.elapsed() < CHECK_INTERVAL
+    )
+}
+
+/// Records a completed check, so a failed one is retried on the next iteration.
+fn mark_checked(domain_id: &NvLinkDomainId) {
+    LAST_CHECKED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(domain_id.clone(), Instant::now());
+}
+
+/// Forgets a deleted Domain's throttle entry.
+fn forget(domain_id: &NvLinkDomainId) {
+    LAST_CHECKED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(domain_id);
 }
 
 /// Checks a Ready Domain's switches and updates its alert on the member racks.
@@ -266,12 +278,16 @@ pub(crate) async fn observe(
     if !due(domain_id) {
         return;
     }
-    if let Err(error) = check(state, services).await {
-        tracing::warn!(
+    match check(state, services).await {
+        // A check that ran but could not read some switches, such as a failed
+        // inventory call, still counts as completed and waits for the next
+        // interval. Only an outright error is retried on the next iteration.
+        Ok(()) => mark_checked(domain_id),
+        Err(error) => tracing::warn!(
             domain_id = %domain_id,
             %error,
             "NVLink domain firmware consistency check failed",
-        );
+        ),
     }
 }
 
@@ -331,6 +347,14 @@ async fn check(
         .map_err(|e| format!("failed to resolve domain members: {e}"))?;
     drop(conn);
     let (switches, undiscovered) = declared_switches(resolved);
+    if switches.is_empty() && undiscovered.is_empty() {
+        // No members is not evidence of consistency; leave the alerts alone.
+        tracing::warn!(
+            domain_id = %state.domain.id,
+            "NVLink domain resolved no members; firmware consistency not evaluated",
+        );
+        return Ok(());
+    }
 
     // A switch that cannot be addressed stays unreadable, and so does a
     // declared position with no switch, so that removing a mismatching switch
@@ -416,7 +440,9 @@ pub(crate) async fn clear(
     txn: &mut PgConnection,
     domain_id: &NvLinkDomainId,
 ) -> Result<(), String> {
-    write_alert(txn, domain_id, &[], None).await
+    write_alert(txn, domain_id, &[], None).await?;
+    forget(domain_id);
+    Ok(())
 }
 
 /// Sets the Domain's alert on `member_racks` and removes it from every other
@@ -952,7 +978,14 @@ mod tests {
     fn checks_each_domain_once_per_interval() {
         let id = NvLinkDomainId::new(uuid::Uuid::new_v4().to_string());
         assert!(due(&id), "first check runs");
-        assert!(!due(&id), "second check within the interval is skipped");
+        assert!(due(&id), "an attempt that did not complete is retried");
+        mark_checked(&id);
+        assert!(
+            !due(&id),
+            "a completed check within the interval is skipped"
+        );
+        forget(&id);
+        assert!(due(&id), "a forgotten Domain is checked again");
         assert!(due(&NvLinkDomainId::new(uuid::Uuid::new_v4().to_string())));
     }
 }
