@@ -27,6 +27,7 @@ pub mod network;
 pub mod network_segment;
 pub mod redfish;
 pub mod switch;
+pub mod tpm;
 
 use std::sync::Arc;
 use std::time::Duration;
