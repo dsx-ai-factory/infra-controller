@@ -3629,6 +3629,20 @@ impl Forge for Api {
         crate::handlers::logical_partition::update(self, request).await
     }
 
+    async fn set_nv_link_logical_partition_multicast_groups_limit(
+        &self,
+        request: Request<rpc::SetNvLinkLogicalPartitionMulticastGroupsLimitRequest>,
+    ) -> Result<Response<rpc::NvLinkLogicalPartition>, Status> {
+        crate::handlers::logical_partition::set_multicast_groups_limit(self, request).await
+    }
+
+    async fn recreate_nv_link_partition(
+        &self,
+        request: Request<rpc::RecreateNvLinkPartitionRequest>,
+    ) -> Result<Response<()>, Status> {
+        crate::handlers::nvl_partition::recreate(self, request).await
+    }
+
     async fn nmxc_browse(
         &self,
         request: Request<rpc::NmxcBrowseRequest>,

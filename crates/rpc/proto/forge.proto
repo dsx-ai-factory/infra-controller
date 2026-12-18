@@ -1434,6 +1434,15 @@ service Forge {
   rpc DeleteNVLinkLogicalPartition(NVLinkLogicalPartitionDeletionRequest) returns (NVLinkLogicalPartitionDeletionResult);
   // Find all Logical partitions under a specified tenant
   rpc NVLinkLogicalPartitionsForTenant(TenantSearchQuery) returns (NVLinkLogicalPartitionList);
+  // Set or clear a logical partition's multicast groups limit override on one
+  // rack, or for hosts without a rack, one GPU chassis. Admin only. Applies when
+  // each physical partition is next created; running NMX-C partitions keep their
+  // limit, including when hosts from another rack or chassis join them later.
+  rpc SetNVLinkLogicalPartitionMulticastGroupsLimit(SetNVLinkLogicalPartitionMulticastGroupsLimitRequest) returns (NVLinkLogicalPartition);
+  // Delete a physical partition's record so the partition monitor recreates its
+  // NMX-C partition with the logical partition's current settings. Admin only.
+  // NVLink traffic for the partition's GPUs stops until it is recreated.
+  rpc RecreateNVLinkPartition(RecreateNVLinkPartitionRequest) returns (google.protobuf.Empty);
   // Get position related information for machines
   rpc GetMachinePositionInfo(MachinePositionQuery) returns (MachinePositionInfoList);
 
@@ -11083,6 +11092,9 @@ message NVLinkPartition {
   string nmx_m_id = 3;
   common.NVLinkDomainId domain_uuid = 4;
   common.NVLinkLogicalPartitionId logical_partition_id = 5;
+  // The multicast groups limit the NMX-C partition was created with. Unset when
+  // it was created before NICo recorded the limit.
+  optional uint32 multicast_groups_limit = 6;
 }
 
 message NVLinkPartitionList {
@@ -11122,10 +11134,9 @@ message NVLinkLogicalPartitionConfig {
   Metadata metadata = 1;
   // The ID of tenant that NVLPartition belong to
   string tenant_organization_id = 2;
-  // When true, each physical partition of this logical partition is created with a
-  // multicast groups limit proportional to the number of GPUs assigned to it in that
-  // NVLink domain, instead of the flat default. Unset on create means false; unset on
-  // update leaves the stored value unchanged.
+  // No longer supported: scaling the multicast groups limit with the GPU count was
+  // replaced by admin-set limits (SetNVLinkLogicalPartitionMulticastGroupsLimit).
+  // Create and update reject true with INVALID_ARGUMENT; unset or false is ignored.
   optional bool scale_multicast_with_gpu_count = 3;
 }
 
@@ -11147,6 +11158,26 @@ message NVLinkLogicalPartition {
   NVLinkLogicalPartitionStatus status = 4;
 
   google.protobuf.Timestamp created = 5;
+
+  // Multicast groups limit overrides an admin set for this logical partition's
+  // physical partitions on single racks, sorted by rack ID. Set only through
+  // SetNVLinkLogicalPartitionMulticastGroupsLimit, which describes how a new
+  // physical partition picks among them.
+  repeated RackMulticastGroupsLimit rack_multicast_groups_limits = 6;
+
+  // Like rack_multicast_groups_limits, for hosts without a rack, keyed by GPU
+  // chassis serial and sorted by it.
+  repeated ChassisMulticastGroupsLimit chassis_multicast_groups_limits = 7;
+
+  message RackMulticastGroupsLimit {
+    common.RackId rack_id = 1;
+    uint32 multicast_groups_limit = 2;
+  }
+
+  message ChassisMulticastGroupsLimit {
+    string chassis_serial = 1;
+    uint32 multicast_groups_limit = 2;
+  }
 }
 
 message NVLinkLogicalPartitionList {
@@ -15743,4 +15774,32 @@ message NicFirmwareUpdateStatus {
   optional string operation_id = 9;
   // Human-readable phase of that operation, when present.
   optional string phase = 10;
+}
+
+message SetNVLinkLogicalPartitionMulticastGroupsLimitRequest {
+  common.NVLinkLogicalPartitionId id = 1;
+  // The override: a multiple of 4, at most 1024. 0 is an explicit override.
+  // Unset clears this scope's override. Another participating scope's override
+  // can still apply; with none, a new physical partition requests the default of
+  // 56 and retries with 0 if the NVLink domain lacks resources.
+  optional uint32 multicast_groups_limit = 2;
+  // Where the override applies. Required. A host contributes its rack ID when it
+  // has one, else its GPU chassis serial. When creating a physical partition, the
+  // monitor considers the eligible hosts assigned to the logical partition whose
+  // NVLink domain it knows at that time. It uses the first participating rack ID
+  // with an override in ascending string order. If no participating rack has an
+  // override, it uses the first participating chassis serial with an override in
+  // ascending string order. The physical partition keeps its limit as hosts join
+  // and overrides change. Setting an override requires a rack or chassis NICo
+  // knows. Clearing an override also works if NICo no longer knows the scope.
+  oneof scope {
+    // A rack with an active rack record or a machine with that rack ID.
+    common.RackId rack_id = 3;
+    // A GPU chassis serial with an NMX-C endpoint (nvlink_nmxc_endpoints).
+    string chassis_serial = 4;
+  }
+}
+
+message RecreateNVLinkPartitionRequest {
+  common.NVLinkPartitionId id = 1;
 }
