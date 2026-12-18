@@ -13,7 +13,6 @@ import (
 	"github.com/labstack/echo/v4"
 	"github.com/rs/zerolog"
 	tclient "go.temporal.io/sdk/client"
-	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/handler/util/common"
@@ -26,100 +25,7 @@ import (
 	corev1 "github.com/NVIDIA/infra-controller/rest-api/proto/core/gen/v1"
 )
 
-// attestationOperation describes one attestation endpoint's Core call.
-type attestationOperation struct {
-	// fullMethod is the Core method the endpoint calls
-	fullMethod string
-	// failure is the log message when the Core call fails
-	failure string
-	// accepted is the 202 message of a fire-and-forget action
-	accepted string
-}
-
-// Core operations behind the attestation endpoints.
-var (
-	opCreateAttestationProfile = attestationOperation{
-		fullMethod: corev1.Forge_CreateAttestationProfile_FullMethodName,
-		failure:    "Failed to create Attestation Profile",
-	}
-	opListAttestationProfiles = attestationOperation{
-		fullMethod: corev1.Forge_ListAttestationProfiles_FullMethodName,
-		failure:    "Failed to list Attestation Profiles",
-	}
-	opGetAttestationProfile = attestationOperation{
-		fullMethod: corev1.Forge_GetAttestationProfile_FullMethodName,
-		failure:    "Failed to retrieve Attestation Profile",
-	}
-	opUpdateAttestationProfile = attestationOperation{
-		fullMethod: corev1.Forge_UpdateAttestationProfile_FullMethodName,
-		failure:    "Failed to update Attestation Profile",
-	}
-	opDeleteAttestationProfile = attestationOperation{
-		fullMethod: corev1.Forge_DeleteAttestationProfile_FullMethodName,
-		failure:    "Failed to delete Attestation Profile",
-	}
-	opGetAttestationCoverage = attestationOperation{
-		fullMethod: corev1.Forge_GetAttestationCoverage_FullMethodName,
-		failure:    "Failed to retrieve Attestation Coverage",
-	}
-	opListAttestationJobs = attestationOperation{
-		fullMethod: corev1.Forge_ListAttestation_FullMethodName,
-		failure:    "Failed to list Attestation Jobs",
-	}
-	opGetAttestationJob = attestationOperation{
-		fullMethod: corev1.Forge_GetAttestation_FullMethodName,
-		failure:    "Failed to retrieve Attestation Job",
-	}
-	opWaiveAttestationJob = attestationOperation{
-		fullMethod: corev1.Forge_WaiveAttestation_FullMethodName,
-		failure:    "Failed to waive Attestation Job",
-		accepted:   "Attestation Job waive request was accepted",
-	}
-	opFailAttestationJob = attestationOperation{
-		fullMethod: corev1.Forge_FailAttestation_FullMethodName,
-		failure:    "Failed to fail Attestation Job",
-		accepted:   "Attestation Job fail request was accepted",
-	}
-	opListMachineAttestationStatuses = attestationOperation{
-		fullMethod: corev1.Forge_ListMachineAttestationStatuses_FullMethodName,
-		failure:    "Failed to list Machine Attestation statuses",
-	}
-	opTriggerMachineAttestation = attestationOperation{
-		fullMethod: corev1.Forge_TriggerMachineAttestation_FullMethodName,
-		failure:    "Failed to trigger Machine Attestation",
-	}
-	opGetMachineAttestationStatus = attestationOperation{
-		fullMethod: corev1.Forge_ListMachineAttestationStatuses_FullMethodName,
-		failure:    "Failed to retrieve Machine Attestation status",
-	}
-)
-
 const errMsgInvalidCoreReply = "Received an invalid Core proxy response"
-
-// invalidReplyError reports a Core reply that decoded but broke the endpoint's
-// contract. The message stays short; the cause is logged.
-func (op attestationOperation) invalidReplyError(logger zerolog.Logger, cause error) *cutil.APIError {
-	logger.Error().Err(cause).Str("method", op.fullMethod).Msg("invalid Core reply")
-	return cutil.NewAPIError(http.StatusBadGateway, errMsgInvalidCoreReply, nil).WithCause(cause)
-}
-
-// call runs the operation's Core method and returns the proxy error unchanged.
-func (op attestationOperation) call(ctx context.Context, logger zerolog.Logger, stc tclient.Client, siteID string, req, resp proto.Message) *cutil.APIError {
-	apiErr := common.ExecuteCoreGRPC(ctx, stc, op.fullMethod, req, resp, siteID)
-	if apiErr != nil {
-		logAPIError(logger, apiErr, op.failure)
-		return apiErr
-	}
-	return nil
-}
-
-// authorizeAttestationSite requires a Provider Admin of the org's provider and
-// returns the client of the provider's Registered Site.
-func authorizeAttestationSite(ctx context.Context, logger zerolog.Logger, dbSession *cdb.Session, scp *sc.ClientPool, org string, user *cdbm.User, siteID string) (tclient.Client, string, *cutil.APIError) {
-	return common.AuthorizeProviderSiteForCore(common.AuthorizeProviderSiteForCoreInput{
-		Ctx: ctx, Logger: logger, DBSession: dbSession, SCP: scp, Org: org, User: user, SiteID: siteID,
-	})
-}
 
 // CreateAttestationProfileHandler creates the attestation profile for a
 // hardware class.
@@ -164,7 +70,9 @@ func (h CreateAttestationProfileHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Error validating Attestation Profile creation request data", err)
 	}
 
-	stc, siteID, apiErr := authorizeAttestationSite(ctx, logger, h.dbSession, h.scp, org, dbUser, apiReq.SiteID)
+	stc, siteID, apiErr := common.AuthorizeProviderSiteForCore(common.AuthorizeProviderSiteForCoreInput{
+		Ctx: ctx, Logger: logger, DBSession: h.dbSession, SCP: h.scp, Org: org, User: dbUser, SiteID: apiReq.SiteID,
+	})
 	if apiErr != nil {
 		return apiErr.Send(c)
 	}
@@ -172,14 +80,16 @@ func (h CreateAttestationProfileHandler) Handle(c echo.Context) error {
 	logger.Info().Msg("creating attestation profile")
 
 	coreResp := &corev1.AttestationProfile{}
-	apiErr = opCreateAttestationProfile.call(ctx, logger, stc, siteID, apiReq.ToProto(), coreResp)
+	apiErr = common.ExecuteCoreGRPC(ctx, stc, corev1.Forge_CreateAttestationProfile_FullMethodName, apiReq.ToProto(), coreResp, siteID)
 	if apiErr != nil {
+		logAPIError(logger, apiErr, "Failed to create Attestation Profile")
 		return apiErr.Send(c)
 	}
 	var resp model.APIAttestationProfile
 	err = resp.FromProtoForClass(apiReq.HardwareClass, coreResp)
 	if err != nil {
-		return opCreateAttestationProfile.invalidReplyError(logger, err).Send(c)
+		logger.Error().Err(err).Str("method", corev1.Forge_CreateAttestationProfile_FullMethodName).Msg("invalid Core reply")
+		return cutil.NewAPIError(http.StatusBadGateway, errMsgInvalidCoreReply, nil).WithCause(err).Send(c)
 	}
 	return c.JSON(http.StatusCreated, resp)
 }
@@ -237,14 +147,17 @@ func (h GetAllAttestationProfileHandler) Handle(c echo.Context) error {
 	}
 	page := apiReq.Page
 
-	stc, siteID, apiErr := authorizeAttestationSite(ctx, logger, h.dbSession, h.scp, org, dbUser, apiReq.Site.SiteID)
+	stc, siteID, apiErr := common.AuthorizeProviderSiteForCore(common.AuthorizeProviderSiteForCoreInput{
+		Ctx: ctx, Logger: logger, DBSession: h.dbSession, SCP: h.scp, Org: org, User: dbUser, SiteID: apiReq.Site.SiteID,
+	})
 	if apiErr != nil {
 		return apiErr.Send(c)
 	}
 
 	coreResp := &corev1.ListAttestationProfilesResponse{}
-	apiErr = opListAttestationProfiles.call(ctx, logger, stc, siteID, &emptypb.Empty{}, coreResp)
+	apiErr = common.ExecuteCoreGRPC(ctx, stc, corev1.Forge_ListAttestationProfiles_FullMethodName, &emptypb.Empty{}, coreResp, siteID)
 	if apiErr != nil {
+		logAPIError(logger, apiErr, "Failed to list Attestation Profiles")
 		return apiErr.Send(c)
 	}
 	profiles := make([]model.APIAttestationProfile, 0, len(coreResp.GetProfiles()))
@@ -252,7 +165,8 @@ func (h GetAllAttestationProfileHandler) Handle(c echo.Context) error {
 		var profile model.APIAttestationProfile
 		err = profile.FromProto(p)
 		if err != nil {
-			return opListAttestationProfiles.invalidReplyError(logger, err).Send(c)
+			logger.Error().Err(err).Str("method", corev1.Forge_ListAttestationProfiles_FullMethodName).Msg("invalid Core reply")
+			return cutil.NewAPIError(http.StatusBadGateway, errMsgInvalidCoreReply, nil).WithCause(err).Send(c)
 		}
 		profiles = append(profiles, profile)
 	}
@@ -314,20 +228,24 @@ func (h GetAttestationProfileHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Error validating Attestation Profile request data", err)
 	}
 
-	stc, siteID, apiErr := authorizeAttestationSite(ctx, logger, h.dbSession, h.scp, org, dbUser, apiReq.SiteID)
+	stc, siteID, apiErr := common.AuthorizeProviderSiteForCore(common.AuthorizeProviderSiteForCoreInput{
+		Ctx: ctx, Logger: logger, DBSession: h.dbSession, SCP: h.scp, Org: org, User: dbUser, SiteID: apiReq.SiteID,
+	})
 	if apiErr != nil {
 		return apiErr.Send(c)
 	}
 
 	coreResp := &corev1.AttestationProfile{}
-	apiErr = opGetAttestationProfile.call(ctx, logger, stc, siteID, apiReq.ToProto(), coreResp)
+	apiErr = common.ExecuteCoreGRPC(ctx, stc, corev1.Forge_GetAttestationProfile_FullMethodName, apiReq.ToProto(), coreResp, siteID)
 	if apiErr != nil {
+		logAPIError(logger, apiErr, "Failed to retrieve Attestation Profile")
 		return apiErr.Send(c)
 	}
 	var resp model.APIAttestationProfile
 	err = resp.FromProtoForClass(apiReq.HardwareClass, coreResp)
 	if err != nil {
-		return opGetAttestationProfile.invalidReplyError(logger, err).Send(c)
+		logger.Error().Err(err).Str("method", corev1.Forge_GetAttestationProfile_FullMethodName).Msg("invalid Core reply")
+		return cutil.NewAPIError(http.StatusBadGateway, errMsgInvalidCoreReply, nil).WithCause(err).Send(c)
 	}
 	return c.JSON(http.StatusOK, resp)
 }
@@ -376,7 +294,9 @@ func (h UpdateAttestationProfileHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Error validating Attestation Profile update request data", err)
 	}
 
-	stc, siteID, apiErr := authorizeAttestationSite(ctx, logger, h.dbSession, h.scp, org, dbUser, apiReq.SiteID)
+	stc, siteID, apiErr := common.AuthorizeProviderSiteForCore(common.AuthorizeProviderSiteForCoreInput{
+		Ctx: ctx, Logger: logger, DBSession: h.dbSession, SCP: h.scp, Org: org, User: dbUser, SiteID: apiReq.SiteID,
+	})
 	if apiErr != nil {
 		return apiErr.Send(c)
 	}
@@ -384,14 +304,16 @@ func (h UpdateAttestationProfileHandler) Handle(c echo.Context) error {
 	logger.Info().Msg("updating attestation profile")
 
 	coreResp := &corev1.AttestationProfile{}
-	apiErr = opUpdateAttestationProfile.call(ctx, logger, stc, siteID, apiReq.ToProto(), coreResp)
+	apiErr = common.ExecuteCoreGRPC(ctx, stc, corev1.Forge_UpdateAttestationProfile_FullMethodName, apiReq.ToProto(), coreResp, siteID)
 	if apiErr != nil {
+		logAPIError(logger, apiErr, "Failed to update Attestation Profile")
 		return apiErr.Send(c)
 	}
 	var resp model.APIAttestationProfile
 	err = resp.FromProtoForClass(apiReq.HardwareClass, coreResp)
 	if err != nil {
-		return opUpdateAttestationProfile.invalidReplyError(logger, err).Send(c)
+		logger.Error().Err(err).Str("method", corev1.Forge_UpdateAttestationProfile_FullMethodName).Msg("invalid Core reply")
+		return cutil.NewAPIError(http.StatusBadGateway, errMsgInvalidCoreReply, nil).WithCause(err).Send(c)
 	}
 	return c.JSON(http.StatusOK, resp)
 }
@@ -440,15 +362,18 @@ func (h DeleteAttestationProfileHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Error validating Attestation Profile deletion request data", err)
 	}
 
-	stc, siteID, apiErr := authorizeAttestationSite(ctx, logger, h.dbSession, h.scp, org, dbUser, apiReq.SiteID)
+	stc, siteID, apiErr := common.AuthorizeProviderSiteForCore(common.AuthorizeProviderSiteForCoreInput{
+		Ctx: ctx, Logger: logger, DBSession: h.dbSession, SCP: h.scp, Org: org, User: dbUser, SiteID: apiReq.SiteID,
+	})
 	if apiErr != nil {
 		return apiErr.Send(c)
 	}
 	logger = logger.With().Str("siteID", siteID).Str("hardwareClass", apiReq.HardwareClass).Logger()
 	logger.Info().Msg("deleting attestation profile")
 
-	apiErr = opDeleteAttestationProfile.call(ctx, logger, stc, siteID, apiReq.ToProto(), &corev1.DeleteAttestationProfileResponse{})
+	apiErr = common.ExecuteCoreGRPC(ctx, stc, corev1.Forge_DeleteAttestationProfile_FullMethodName, apiReq.ToProto(), &corev1.DeleteAttestationProfileResponse{}, siteID)
 	if apiErr != nil {
+		logAPIError(logger, apiErr, "Failed to delete Attestation Profile")
 		return apiErr.Send(c)
 	}
 	return c.NoContent(http.StatusNoContent)
@@ -496,20 +421,24 @@ func (h GetAttestationCoverageHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Error validating Attestation Coverage request data", err)
 	}
 
-	stc, siteID, apiErr := authorizeAttestationSite(ctx, logger, h.dbSession, h.scp, org, dbUser, siteQuery.SiteID)
+	stc, siteID, apiErr := common.AuthorizeProviderSiteForCore(common.AuthorizeProviderSiteForCoreInput{
+		Ctx: ctx, Logger: logger, DBSession: h.dbSession, SCP: h.scp, Org: org, User: dbUser, SiteID: siteQuery.SiteID,
+	})
 	if apiErr != nil {
 		return apiErr.Send(c)
 	}
 
 	coreResp := &corev1.GetAttestationCoverageResponse{}
-	apiErr = opGetAttestationCoverage.call(ctx, logger, stc, siteID, &emptypb.Empty{}, coreResp)
+	apiErr = common.ExecuteCoreGRPC(ctx, stc, corev1.Forge_GetAttestationCoverage_FullMethodName, &emptypb.Empty{}, coreResp, siteID)
 	if apiErr != nil {
+		logAPIError(logger, apiErr, "Failed to retrieve Attestation Coverage")
 		return apiErr.Send(c)
 	}
 	var resp model.APIAttestationCoverage
 	err = resp.FromProto(coreResp)
 	if err != nil {
-		return opGetAttestationCoverage.invalidReplyError(logger, err).Send(c)
+		logger.Error().Err(err).Str("method", corev1.Forge_GetAttestationCoverage_FullMethodName).Msg("invalid Core reply")
+		return cutil.NewAPIError(http.StatusBadGateway, errMsgInvalidCoreReply, nil).WithCause(err).Send(c)
 	}
 	return c.JSON(http.StatusOK, resp)
 }
@@ -559,20 +488,24 @@ func (h GetAllAttestationJobHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Error validating Attestation Job list request data", err)
 	}
 
-	stc, siteID, apiErr := authorizeAttestationSite(ctx, logger, h.dbSession, h.scp, org, dbUser, apiReq.SiteID)
+	stc, siteID, apiErr := common.AuthorizeProviderSiteForCore(common.AuthorizeProviderSiteForCoreInput{
+		Ctx: ctx, Logger: logger, DBSession: h.dbSession, SCP: h.scp, Org: org, User: dbUser, SiteID: apiReq.SiteID,
+	})
 	if apiErr != nil {
 		return apiErr.Send(c)
 	}
 
 	coreResp := &corev1.SpdmListAttestationResponse{}
-	apiErr = opListAttestationJobs.call(ctx, logger, stc, siteID, apiReq.ToProto(), coreResp)
+	apiErr = common.ExecuteCoreGRPC(ctx, stc, corev1.Forge_ListAttestation_FullMethodName, apiReq.ToProto(), coreResp, siteID)
 	if apiErr != nil {
+		logAPIError(logger, apiErr, "Failed to list Attestation Jobs")
 		return apiErr.Send(c)
 	}
 	var resp model.APIAttestationJobList
 	err = resp.FromProto(coreResp)
 	if err != nil {
-		return opListAttestationJobs.invalidReplyError(logger, err).Send(c)
+		logger.Error().Err(err).Str("method", corev1.Forge_ListAttestation_FullMethodName).Msg("invalid Core reply")
+		return cutil.NewAPIError(http.StatusBadGateway, errMsgInvalidCoreReply, nil).WithCause(err).Send(c)
 	}
 	return c.JSON(http.StatusOK, resp)
 }
@@ -620,20 +553,24 @@ func (h GetAttestationJobHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Error validating Attestation Job request data", err)
 	}
 
-	stc, siteID, apiErr := authorizeAttestationSite(ctx, logger, h.dbSession, h.scp, org, dbUser, apiReq.SiteID)
+	stc, siteID, apiErr := common.AuthorizeProviderSiteForCore(common.AuthorizeProviderSiteForCoreInput{
+		Ctx: ctx, Logger: logger, DBSession: h.dbSession, SCP: h.scp, Org: org, User: dbUser, SiteID: apiReq.SiteID,
+	})
 	if apiErr != nil {
 		return apiErr.Send(c)
 	}
 
 	coreResp := &corev1.SpdmGetAttestationResponse{}
-	apiErr = opGetAttestationJob.call(ctx, logger, stc, siteID, apiReq.ToProto(), coreResp)
+	apiErr = common.ExecuteCoreGRPC(ctx, stc, corev1.Forge_GetAttestation_FullMethodName, apiReq.ToProto(), coreResp, siteID)
 	if apiErr != nil {
+		logAPIError(logger, apiErr, "Failed to retrieve Attestation Job")
 		return apiErr.Send(c)
 	}
 	var resp model.APIAttestationJob
 	err = resp.FromProto(apiReq.JobID, coreResp)
 	if err != nil {
-		return opGetAttestationJob.invalidReplyError(logger, err).Send(c)
+		logger.Error().Err(err).Str("method", corev1.Forge_GetAttestation_FullMethodName).Msg("invalid Core reply")
+		return cutil.NewAPIError(http.StatusBadGateway, errMsgInvalidCoreReply, nil).WithCause(err).Send(c)
 	}
 	return c.JSON(http.StatusOK, resp)
 }
@@ -684,88 +621,89 @@ func (h AttestationJobActionHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Error validating Attestation Job action request data", err)
 	}
 
-	stc, siteID, apiErr := authorizeAttestationSite(ctx, logger, h.dbSession, h.scp, org, dbUser, apiReq.SiteID)
+	stc, siteID, apiErr := common.AuthorizeProviderSiteForCore(common.AuthorizeProviderSiteForCoreInput{
+		Ctx: ctx, Logger: logger, DBSession: h.dbSession, SCP: h.scp, Org: org, User: dbUser, SiteID: apiReq.SiteID,
+	})
 	if apiErr != nil {
 		return apiErr.Send(c)
 	}
 
-	var op attestationOperation
+	var fullMethod, failure, accepted string
 	switch apiReq.Action {
 	case model.AttestationCancellationTargetWaive:
-		op = opWaiveAttestationJob
+		fullMethod = corev1.Forge_WaiveAttestation_FullMethodName
+		failure = "Failed to waive Attestation Job"
+		accepted = "Attestation Job waive request was accepted"
 	case model.AttestationCancellationTargetFail:
-		op = opFailAttestationJob
+		fullMethod = corev1.Forge_FailAttestation_FullMethodName
+		failure = "Failed to fail Attestation Job"
+		accepted = "Attestation Job fail request was accepted"
 	}
 	logger = logger.With().Str("siteID", siteID).Str("jobID", apiReq.JobID).Str("action", string(apiReq.Action)).Logger()
 	logger.Info().Msg("requesting attestation job action")
-	apiErr = op.call(ctx, logger, stc, siteID, apiReq.ToProto(), &emptypb.Empty{})
+	apiErr = common.ExecuteCoreGRPC(ctx, stc, fullMethod, apiReq.ToProto(), &emptypb.Empty{}, siteID)
 	if apiErr != nil {
+		logAPIError(logger, apiErr, failure)
 		return apiErr.Send(c)
 	}
-	return c.JSON(http.StatusAccepted, model.APIMessageResponse{Message: op.accepted})
-}
-
-// attestationMachine is an owned machine on a Registered Site.
-type attestationMachine struct {
-	machine *cdbm.Machine
-	stc     tclient.Client
-	siteID  string
+	return c.JSON(http.StatusAccepted, model.APIMessageResponse{Message: accepted})
 }
 
 // resolveAttestationMachine requires a Provider Admin whose provider owns the
 // machine, which must be present on a Registered Site. A missing or foreign
 // machine is 404 so ownership is not disclosed. checkMachine runs before the
-// Site client is acquired.
-func resolveAttestationMachine(ctx context.Context, logger zerolog.Logger, dbSession *cdb.Session, scp *sc.ClientPool, org string, user *cdbm.User, machineID string, checkMachine func(*cdbm.Machine) *cutil.APIError) (*attestationMachine, *cutil.APIError) {
+// Site client is acquired. The returned client and Site ID are what the
+// handler sends to Core.
+func resolveAttestationMachine(ctx context.Context, logger zerolog.Logger, dbSession *cdb.Session, scp *sc.ClientPool, org string, user *cdbm.User, machineID string, checkMachine func(*cdbm.Machine) *cutil.APIError) (tclient.Client, string, *cutil.APIError) {
 	if user == nil {
 		logger.Error().Msg("invalid User object found in request context")
-		return nil, cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve current user", nil)
+		return nil, "", cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve current user", nil)
 	}
 	provider, apiErr := common.IsProvider(ctx, logger, dbSession, org, user, false)
 	if apiErr != nil {
-		return nil, apiErr
+		return nil, "", apiErr
 	}
 	machine, err := cdbm.NewMachineDAO(dbSession).GetByID(ctx, nil, machineID, []string{cdbm.SiteRelationName}, false)
 	if err != nil {
 		if errors.Is(err, cdb.ErrDoesNotExist) {
-			return nil, cutil.NewAPIError(http.StatusNotFound, "Could not find Machine with specified ID", nil)
+			return nil, "", cutil.NewAPIError(http.StatusNotFound, "Could not find Machine with specified ID", nil)
 		}
 		logger.Error().Err(err).Msg("failed to retrieve Machine for attestation")
-		return nil, cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Machine details, DB error", nil)
+		return nil, "", cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Machine details, DB error", nil)
 	}
 	if machine.InfrastructureProviderID != provider.ID {
-		return nil, cutil.NewAPIError(http.StatusNotFound, "Could not find Machine with specified ID", nil)
+		return nil, "", cutil.NewAPIError(http.StatusNotFound, "Could not find Machine with specified ID", nil)
 	}
 	if machine.Site == nil || machine.Site.ID != machine.SiteID {
 		logger.Error().Msg("Machine has no consistent Site relation")
-		return nil, cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Site details for Machine, DB error", nil)
+		return nil, "", cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Site details for Machine, DB error", nil)
 	}
 	if machine.IsMissingOnSite {
-		return nil, cutil.NewAPIError(http.StatusBadRequest, "Machine is missing on Site", nil)
+		return nil, "", cutil.NewAPIError(http.StatusBadRequest, "Machine is missing on Site", nil)
 	}
 	if checkMachine != nil {
 		apiErr = checkMachine(machine)
 		if apiErr != nil {
-			return nil, apiErr
+			return nil, "", apiErr
 		}
 	}
 	stc, apiErr := common.GetRegisteredSiteClient(logger, scp, machine.Site)
 	if apiErr != nil {
-		return nil, apiErr
+		return nil, "", apiErr
 	}
-	return &attestationMachine{machine: machine, stc: stc, siteID: machine.Site.ID.String()}, nil
+	return stc, machine.Site.ID.String(), nil
 }
 
-// TriggerMachineAttestationHandler schedules attestation of a machine's
+// CreateMachineAttestationJobHandler schedules attestation of a machine's
 // devices selected by its profile.
-type TriggerMachineAttestationHandler struct {
+type CreateMachineAttestationJobHandler struct {
 	dbSession *cdb.Session
 	scp       *sc.ClientPool
 }
 
-// NewTriggerMachineAttestationHandler returns a machine attestation trigger handler.
-func NewTriggerMachineAttestationHandler(dbSession *cdb.Session, scp *sc.ClientPool) TriggerMachineAttestationHandler {
-	return TriggerMachineAttestationHandler{dbSession: dbSession, scp: scp}
+// NewCreateMachineAttestationJobHandler returns a machine attestation trigger handler.
+func NewCreateMachineAttestationJobHandler(dbSession *cdb.Session, scp *sc.ClientPool) CreateMachineAttestationJobHandler {
+	return CreateMachineAttestationJobHandler{dbSession: dbSession, scp: scp}
 }
 
 // Handle godoc
@@ -780,7 +718,7 @@ func NewTriggerMachineAttestationHandler(dbSession *cdb.Session, scp *sc.ClientP
 // @Param request body model.APIMachineAttestationTriggerRequest true "Trigger options"
 // @Success 200 {object} model.APIMachineAttestationTrigger
 // @Router /v2/org/{org}/nico/machine/{machineId}/attestation [post]
-func (h TriggerMachineAttestationHandler) Handle(c echo.Context) error {
+func (cmajh CreateMachineAttestationJobHandler) Handle(c echo.Context) error {
 	org, dbUser, ctx, logger, handlerSpan := common.SetupHandler("MachineAttestation", "Trigger", c)
 	if handlerSpan != nil {
 		defer handlerSpan.End()
@@ -801,7 +739,7 @@ func (h TriggerMachineAttestationHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Error validating Machine Attestation trigger request data", err)
 	}
 
-	target, apiErr := resolveAttestationMachine(ctx, logger, h.dbSession, h.scp, org, dbUser, apiReq.MachineID, func(m *cdbm.Machine) *cutil.APIError {
+	stc, siteID, apiErr := resolveAttestationMachine(ctx, logger, cmajh.dbSession, cmajh.scp, org, dbUser, apiReq.MachineID, func(m *cdbm.Machine) *cutil.APIError {
 		if m.IsAssigned {
 			return cutil.NewAPIError(http.StatusBadRequest, "Machine is assigned to an Instance and cannot be attested on demand", nil)
 		}
@@ -810,18 +748,20 @@ func (h TriggerMachineAttestationHandler) Handle(c echo.Context) error {
 	if apiErr != nil {
 		return apiErr.Send(c)
 	}
-	logger = logger.With().Str("siteID", target.siteID).Str("machineID", apiReq.MachineID).Logger()
+	logger = logger.With().Str("siteID", siteID).Str("machineID", apiReq.MachineID).Logger()
 	logger.Info().Msg("requesting machine attestation")
 
 	coreResp := &corev1.SpdmMachineAttestationTriggerResponse{}
-	apiErr = opTriggerMachineAttestation.call(ctx, logger, target.stc, target.siteID, apiReq.ToProto(), coreResp)
+	apiErr = common.ExecuteCoreGRPC(ctx, stc, corev1.Forge_TriggerMachineAttestation_FullMethodName, apiReq.ToProto(), coreResp, siteID)
 	if apiErr != nil {
+		logAPIError(logger, apiErr, "Failed to trigger Machine Attestation")
 		return apiErr.Send(c)
 	}
 	var resp model.APIMachineAttestationTrigger
 	err = resp.FromProto(apiReq.MachineID, coreResp)
 	if err != nil {
-		return opTriggerMachineAttestation.invalidReplyError(logger, err).Send(c)
+		logger.Error().Err(err).Str("method", corev1.Forge_TriggerMachineAttestation_FullMethodName).Msg("invalid Core reply")
+		return cutil.NewAPIError(http.StatusBadGateway, errMsgInvalidCoreReply, nil).WithCause(err).Send(c)
 	}
 	return c.JSON(http.StatusOK, resp)
 }
@@ -869,20 +809,22 @@ func (h GetMachineAttestationStatusHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Error validating Machine Attestation status request data", err)
 	}
 
-	target, apiErr := resolveAttestationMachine(ctx, logger, h.dbSession, h.scp, org, dbUser, apiReq.MachineID, nil)
+	stc, siteID, apiErr := resolveAttestationMachine(ctx, logger, h.dbSession, h.scp, org, dbUser, apiReq.MachineID, nil)
 	if apiErr != nil {
 		return apiErr.Send(c)
 	}
 
 	coreResp := &corev1.ListMachineAttestationStatusesResponse{}
-	apiErr = opGetMachineAttestationStatus.call(ctx, logger, target.stc, target.siteID, apiReq.ToProto(), coreResp)
+	apiErr = common.ExecuteCoreGRPC(ctx, stc, corev1.Forge_ListMachineAttestationStatuses_FullMethodName, apiReq.ToProto(), coreResp, siteID)
 	if apiErr != nil {
+		logAPIError(logger, apiErr, "Failed to retrieve Machine Attestation status")
 		return apiErr.Send(c)
 	}
 	var resp model.APIMachineAttestationStatus
 	err = resp.FromProto(apiReq.MachineID, coreResp)
 	if err != nil {
-		return opGetMachineAttestationStatus.invalidReplyError(logger, err).Send(c)
+		logger.Error().Err(err).Str("method", corev1.Forge_ListMachineAttestationStatuses_FullMethodName).Msg("invalid Core reply")
+		return cutil.NewAPIError(http.StatusBadGateway, errMsgInvalidCoreReply, nil).WithCause(err).Send(c)
 	}
 	return c.JSON(http.StatusOK, resp)
 }
@@ -934,20 +876,24 @@ func (h GetAllMachineAttestationStatusHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Error validating Machine Attestation status list request data", err)
 	}
 
-	stc, siteID, apiErr := authorizeAttestationSite(ctx, logger, h.dbSession, h.scp, org, dbUser, apiReq.SiteID)
+	stc, siteID, apiErr := common.AuthorizeProviderSiteForCore(common.AuthorizeProviderSiteForCoreInput{
+		Ctx: ctx, Logger: logger, DBSession: h.dbSession, SCP: h.scp, Org: org, User: dbUser, SiteID: apiReq.SiteID,
+	})
 	if apiErr != nil {
 		return apiErr.Send(c)
 	}
 
 	coreResp := &corev1.ListMachineAttestationStatusesResponse{}
-	apiErr = opListMachineAttestationStatuses.call(ctx, logger, stc, siteID, apiReq.ToProto(), coreResp)
+	apiErr = common.ExecuteCoreGRPC(ctx, stc, corev1.Forge_ListMachineAttestationStatuses_FullMethodName, apiReq.ToProto(), coreResp, siteID)
 	if apiErr != nil {
+		logAPIError(logger, apiErr, "Failed to list Machine Attestation statuses")
 		return apiErr.Send(c)
 	}
 	var resp model.APIAttestationFleetPage
 	err = resp.FromProto(coreResp)
 	if err != nil {
-		return opListMachineAttestationStatuses.invalidReplyError(logger, err).Send(c)
+		logger.Error().Err(err).Str("method", corev1.Forge_ListMachineAttestationStatuses_FullMethodName).Msg("invalid Core reply")
+		return cutil.NewAPIError(http.StatusBadGateway, errMsgInvalidCoreReply, nil).WithCause(err).Send(c)
 	}
 	return c.JSON(http.StatusOK, resp)
 }

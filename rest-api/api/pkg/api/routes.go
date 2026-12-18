@@ -920,7 +920,7 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 		{
 			Path:    apiPathPrefix + "/machine/:id/attestation",
 			Method:  http.MethodPost,
-			Handler: apiHandler.NewTriggerMachineAttestationHandler(dbSession, scp),
+			Handler: apiHandler.NewCreateMachineAttestationJobHandler(dbSession, scp),
 		},
 		{
 			Path:    apiPathPrefix + "/machine/:id/attestation",
