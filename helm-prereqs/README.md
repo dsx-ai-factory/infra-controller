@@ -2051,7 +2051,8 @@ Kamaji is the other exception: `clean.sh` removes it only when the installed
 `DPUCluster` is of type `kamaji`, or when `dpf-operator-system` carries the
 `nico.nvidia.com/kamaji: helm-prereqs` label that `setup.sh` sets when it
 installs Kamaji. If neither holds and `dpf-operator-system` has a `kamaji`
-release, that release and its namespace stay.
+release, that release and its namespace stay. The namespace also stays when
+`clean.sh` cannot list the Helm releases in it.
 
 The final step reclaims the on-disk PV data under `/opt/local-path-provisioner`
 on every node. `local-path-persistent` PVs use `reclaimPolicy: Retain`, so their

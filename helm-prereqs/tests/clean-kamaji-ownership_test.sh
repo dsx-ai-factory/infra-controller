@@ -33,7 +33,13 @@ KUBECTL_STUB
 cat > "${TEST_TMP_DIR}/bin/helm" <<'HELM_STUB'
 #!/usr/bin/env bash
 echo "helm $*" >> "${TEST_LOG}"
-[[ "$*" != "status kamaji "* || "${TEST_KAMAJI_RELEASE}" == "true" ]]
+case "$*" in
+    "list -n dpf-operator-system "*)
+        case "${TEST_KAMAJI_RELEASE}" in
+            true) echo kamaji ;;
+            unreadable) exit 1 ;;
+        esac ;;
+esac
 HELM_STUB
 cat > "${TEST_TMP_DIR}/bin/helmfile" <<'HELMFILE_STUB'
 #!/usr/bin/env bash
@@ -73,6 +79,8 @@ for row in \
     "unrelated-release||||true|false|true" \
     "existing-cluster||static|helm-prereqs|false|false|false" \
     "existing-cluster-unrelated-release||static||true|false|true" \
+    "inconclusive-release-lookup||||unreadable|false|true" \
+    "existing-cluster-inconclusive-release-lookup||static||unreadable|false|true" \
     "kubeconfig-set|/tmp/dpu.kubeconfig|kamaji|helm-prereqs|false|false|false"; do
     IFS='|' read -r name kubeconfig dpu_cluster label release owned keeps_namespace <<< "${row}"
     not_owned=true

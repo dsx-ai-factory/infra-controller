@@ -114,11 +114,16 @@ fi
 echo "Kamaji owned by this install: ${_KAMAJI_OWNED}"
 
 _KEEP_DPF_NS=false
-if [[ "${_KAMAJI_OWNED}" != "true" ]] && \
-    helm status kamaji -n dpf-operator-system &>/dev/null; then
-    _KEEP_DPF_NS=true
-    echo "Leaving the kamaji release and namespace dpf-operator-system in place: this install is not confirmed to own them."
-    echo "  If NICo installed it, run 'helm uninstall kamaji -n dpf-operator-system' and rerun clean.sh."
+if [[ "${_KAMAJI_OWNED}" != "true" ]]; then
+    if ! _kamaji_release="$(helm list -n dpf-operator-system --all --filter '^kamaji$' -q 2>/dev/null)"; then
+        _KEEP_DPF_NS=true
+        echo "Leaving namespace dpf-operator-system in place: the kamaji release lookup failed, so it may hold a kamaji release this install does not own."
+        echo "  Fix access to the Helm releases in dpf-operator-system and rerun clean.sh."
+    elif [[ -n "${_kamaji_release}" ]]; then
+        _KEEP_DPF_NS=true
+        echo "Leaving the kamaji release and namespace dpf-operator-system in place: this install is not confirmed to own them."
+        echo "  If NICo installed it, run 'helm uninstall kamaji -n dpf-operator-system' and rerun clean.sh."
+    fi
 fi
 if kubectl get namespace dpf-operator-system &>/dev/null; then
     echo "=== [1b] Removing DPF stack ==="
@@ -396,7 +401,8 @@ echo "=== [5/8] Deleting namespaces ==="
 # projectcontour is appended only when we installed Contour. It is upstream
 # Contour's default namespace and may hold a controller this install never
 # created. dpf-operator-system stays when it holds a kamaji release that is not
-# ours. Every other namespace here is ours by construction.
+# ours, or when the kamaji release lookup fails. Every other namespace here is
+# ours by construction.
 _DELETE_NS=(nico-system cert-manager vault external-secrets postgres metallb-system)
 [[ "${_KEEP_DPF_NS}" == "true" ]] || _DELETE_NS+=(dpf-operator-system)
 [[ "${_CONTOUR_OWNED}" == "true" ]] && _DELETE_NS+=(projectcontour)
