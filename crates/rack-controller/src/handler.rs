@@ -168,7 +168,7 @@ impl RackStateHandler {
             RackState::Maintenance { .. } | RackState::Validating { .. } => {
                 leave_retired_workflow(id, state, controller_state, ctx).await
             }
-            RackState::Ready => handle_ready(id, state, &config, ctx).await,
+            RackState::Ready => handle_ready(id, ctx).await,
             RackState::Error {
                 cause,
                 recovery_policy,

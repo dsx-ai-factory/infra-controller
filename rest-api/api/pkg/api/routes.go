@@ -1414,6 +1414,11 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 			Method:  http.MethodGet,
 			Handler: apiHandler.NewGetNVLinkDomainHandler(dbSession, tc, scp, cfg),
 		},
+		{
+			Path:    apiPathPrefix + "/domain/nvlink/:id",
+			Method:  http.MethodDelete,
+			Handler: apiHandler.NewDeleteNVLinkDomainHandler(dbSession, scp),
+		},
 		// DNS Domain (DNS zone) endpoints (Provider Admin).
 		{
 			Path:    apiPathPrefix + "/domain/dns",

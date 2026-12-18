@@ -302,9 +302,19 @@ async fn place_domains<DB: AsDbReader>(
 pub async fn resolve_all_domain_members<DB: AsDbReader>(
     db: &mut DB,
 ) -> DatabaseResult<ResolvedNvLinkDomains> {
+    let domains = super::find_not_deleted(db.as_db_reader()).await?;
+    resolve_domains_members(db, domains).await
+}
+
+/// Resolve the given Domains in one inventory pass, as
+/// [`resolve_all_domain_members`] does for every Domain without a pending
+/// deletion. The query count does not depend on how many Domains are given.
+pub async fn resolve_domains_members<DB: AsDbReader>(
+    db: &mut DB,
+    domains: Vec<NvLinkDomain>,
+) -> DatabaseResult<ResolvedNvLinkDomains> {
     let mut result = ResolvedNvLinkDomains::default();
     let mut pending: Vec<(ResolvedNvLinkDomain, Vec<TrayPosition>)> = Vec::new();
-    let domains = super::find_not_deleted(db.as_db_reader()).await?;
     for (domain, placed) in place_domains(db, domains).await? {
         match placed {
             Ok(members) => {
@@ -401,6 +411,24 @@ pub async fn declared_rack_ids<DB: AsDbReader>(
 ) -> DatabaseResult<Vec<RackId>> {
     let groups = rack_groups(db, std::slice::from_ref(domain)).await?;
     Ok(declared_racks(domain, &groups))
+}
+
+/// The member rack at the lowest rack group index, if any position places.
+pub async fn first_declared_rack_id<DB: AsDbReader>(
+    db: &mut DB,
+    domain: &NvLinkDomain,
+) -> DatabaseResult<Option<RackId>> {
+    let groups = rack_groups(db, std::slice::from_ref(domain)).await?;
+    let Some(group) = groups.get(&domain.rack_group_id) else {
+        return Ok(None);
+    };
+    Ok(domain
+        .members
+        .iter()
+        .filter_map(|member| usize::try_from(member.rack_index).ok())
+        .filter(|index| *index < group.racks.len())
+        .min()
+        .map(|index| group.racks[index].rack_id.clone()))
 }
 
 /// Every rack a Domain declares a position in, mapped to those Domains sorted

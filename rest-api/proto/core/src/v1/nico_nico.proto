@@ -1041,7 +1041,8 @@ service Forge {
   // On-demand rack maintenance (full rack or partial)
   rpc OnDemandRackMaintenance(RackMaintenanceOnDemandRequest) returns (RackMaintenanceOnDemandResponse);
 
-  // Terminate active rack maintenance and transition the rack to Error.
+  // Terminate active maintenance of the rack's NVLink Domain and transition the
+  // Domain to Error.
   rpc TerminateRackMaintenance(RackMaintenanceTerminateRequest) returns (RackMaintenanceTerminateResponse);
 
   // TPM CA certs Management
@@ -8892,7 +8893,8 @@ message ConfigureNmxClusterActivity {
 }
 
 message PowerSequenceActivity {
-  // Explicitly gracefully reboot all rack compute hosts before NMX-C configuration.
+  // Explicitly gracefully reboot every declared compute member of the NVLink
+  // Domain before NMX-C configuration.
   // Pending maintenance, instances, or ineligible hosts block the entire batch.
 }
 
@@ -14055,6 +14057,20 @@ message NvLinkDomain {
 message NvLinkDomainStatus {
   // State JSON, state version and last controller outcome, as in RackStatus.
   LifecycleStatus lifecycle = 1;
+  // Declared positions with a discovered tray, in declaration order. Positions
+  // without one are omitted. Empty when the positions cannot be resolved.
+  repeated NvLinkDomainDiscoveredMember discovered_members = 2;
+}
+
+// A declared Domain position and the tray discovered at it.
+message NvLinkDomainDiscoveredMember {
+  NvLinkDomainMember member = 1;
+  oneof tray {
+    // Host discovered at a Compute position.
+    common.MachineId machine_id = 2;
+    // Switch discovered at a Switch position.
+    common.SwitchId switch_id = 3;
+  }
 }
 
 message NvLinkDomainMember {

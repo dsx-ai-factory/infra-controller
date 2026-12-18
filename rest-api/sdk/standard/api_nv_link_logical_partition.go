@@ -331,7 +331,7 @@ func (r ApiGetAllNvlinkInterfaceRequest) NvLinkLogicalPartitionId(nvLinkLogicalP
 	return r
 }
 
-// Filter NVLink Interfaces by Core-reported NVLink domain UUID, not the rack group ID returned by the Domain API. Can be specified multiple times to filter on more than one UUID.
+// Filter NVLink Interfaces by Core-reported NVLink domain UUID. This is the NMX-C domain UUID that the Domain API reports as nmxcClusterId, not the Domain id. Can be specified multiple times to filter on more than one UUID.
 func (r ApiGetAllNvlinkInterfaceRequest) NvLinkDomainId(nvLinkDomainId []string) ApiGetAllNvlinkInterfaceRequest {
 	r.nvLinkDomainId = &nvLinkDomainId
 	return r

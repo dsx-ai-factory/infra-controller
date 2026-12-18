@@ -19,6 +19,7 @@ import (
 	dbquery "github.com/NVIDIA/infra-controller/rest-api/flow/internal/db/query"
 	inventorymanager "github.com/NVIDIA/infra-controller/rest-api/flow/internal/inventory/manager"
 	inventorystore "github.com/NVIDIA/infra-controller/rest-api/flow/internal/inventory/store"
+	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/nicoapi"
 	identifier "github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/Identifier"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/deviceinfo"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/devicetypes"
@@ -37,7 +38,6 @@ type mockManager struct {
 	components      map[uuid.UUID]*component.Component
 	componentsByMAC map[string]*component.Component
 	racks           map[uuid.UUID]*rack.Rack
-	domainRacks     map[uuid.UUID][]*rack.Rack
 	drifts          []inventorystore.ComponentDrift
 	componentPatch  inventorymanager.ComponentPatch
 }
@@ -47,7 +47,6 @@ func newMockManager() *mockManager {
 		components:      make(map[uuid.UUID]*component.Component),
 		componentsByMAC: make(map[string]*component.Component),
 		racks:           make(map[uuid.UUID]*rack.Rack),
-		domainRacks:     make(map[uuid.UUID][]*rack.Rack),
 	}
 }
 
@@ -65,14 +64,6 @@ func (m *mockManager) GetRackByIdentifier(
 		return nil, status.Error(codes.NotFound, "rack not found")
 	}
 	return m.GetRackByID(context.Background(), id.ID, true)
-}
-
-func (m *mockManager) GetRacksForNVLDomain(
-	_ context.Context,
-	id identifier.Identifier,
-	_ bool,
-) ([]*rack.Rack, error) {
-	return m.domainRacks[id.ID], nil
 }
 
 func (m *mockManager) GetDriftsByComponentIDs(_ context.Context, componentIDs []uuid.UUID) ([]inventorystore.ComponentDrift, error) {
@@ -921,9 +912,24 @@ func TestFlowServerImpl_sortComponents(t *testing.T) {
 func TestGetComponents_NVLinkDomainTarget(t *testing.T) {
 	mgr := newMockManager()
 	rackID, _ := setupValidateTestData(mgr)
-	domainID := uuid.New()
-	mgr.domainRacks[domainID] = []*rack.Rack{mgr.racks[rackID]}
-	server := &FlowServerImpl{inventoryManager: mgr}
+	domain := nicoapi.NVLinkDomain{ID: "group-01"}
+	for i := range mgr.racks[rackID].Components {
+		comp := &mgr.racks[rackID].Components[i]
+		comp.ComponentID = comp.Info.Name
+		memberType := "Compute"
+		if comp.Type == devicetypes.ComponentTypeNVSwitch {
+			memberType = "Switch"
+			domain.SwitchIDs = append(domain.SwitchIDs, comp.ComponentID)
+		} else {
+			domain.ComputeMachineIDs = append(domain.ComputeMachineIDs, comp.ComponentID)
+		}
+		domain.Members = append(domain.Members, nicoapi.NVLinkDomainMember{SlotIndex: uint32(i), ComponentType: memberType})
+	}
+	domainID := domain.ID
+	server := &FlowServerImpl{
+		inventoryManager: mgr,
+		nvLinkDomains:    &fakeNVLinkDomainClient{domains: []nicoapi.NVLinkDomain{domain}},
+	}
 
 	resp, err := server.GetComponents(context.Background(), &pb.GetComponentsRequest{
 		TargetSpec: &pb.OperationTargetSpec{
@@ -931,16 +937,16 @@ func TestGetComponents_NVLinkDomainTarget(t *testing.T) {
 				NvlDomains: &pb.NVLDomainTargets{
 					Targets: []*pb.NVLDomainTarget{
 						{
-							Identifier: &pb.NVLDomainTarget_Id{
-								Id: &pb.UUID{Id: domainID.String()},
+							Identifier: &pb.NVLDomainTarget_ExternalId{
+								ExternalId: domainID,
 							},
 							ComponentTypes: []pb.ComponentType{
 								pb.ComponentType_COMPONENT_TYPE_COMPUTE,
 							},
 						},
 						{
-							Identifier: &pb.NVLDomainTarget_Id{
-								Id: &pb.UUID{Id: domainID.String()},
+							Identifier: &pb.NVLDomainTarget_ExternalId{
+								ExternalId: domainID,
 							},
 							ComponentTypes: []pb.ComponentType{
 								pb.ComponentType_COMPONENT_TYPE_COMPUTE,
@@ -1411,4 +1417,42 @@ func TestFlowServerImpl_matchesStringQuery(t *testing.T) {
 			assert.Equal(t, tc.want, got)
 		})
 	}
+}
+
+// newDomainMemberServer serves one compute component that is a member of
+// Domain group-01.
+func newDomainMemberServer() (*FlowServerImpl, uuid.UUID, *fakeNVLinkDomainClient) {
+	compID, rackID := uuid.New(), uuid.New()
+	mgr := newMockManager()
+	mgr.racks[rackID] = &rack.Rack{Info: deviceinfo.DeviceInfo{ID: rackID}}
+	mgr.components[compID] = &component.Component{
+		Type: devicetypes.ComponentTypeCompute, Info: deviceinfo.DeviceInfo{ID: compID},
+		ComponentID: "machine-1", RackID: rackID,
+	}
+	core := &fakeNVLinkDomainClient{domains: []nicoapi.NVLinkDomain{
+		{ID: "group-01", ComputeMachineIDs: []string{"machine-1"}},
+	}}
+	return &FlowServerImpl{inventoryManager: mgr, nvLinkDomains: core}, compID, core
+}
+
+// A component read with its rack reports one Core Domain snapshot for both.
+func TestGetComponentInfoByID_ReportsDomainMembership(t *testing.T) {
+	server, _, core := newDomainMemberServer()
+	resp, err := server.GetComponentInfoByID(context.Background(), &pb.GetComponentInfoByIDRequest{
+		Id: &pb.UUID{Id: "machine-1"}, WithRack: true,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 1, core.listCalls)
+	assert.Equal(t, "group-01", resp.GetComponent().GetNvlDomainExternalId())
+	assert.Equal(t, []string{"group-01"}, resp.GetRack().GetNvlDomainExternalIds())
+}
+
+func TestPatchComponent_ReportsDomainMembership(t *testing.T) {
+	server, compID, _ := newDomainMemberServer()
+	firmware := "2.0.0"
+	resp, err := server.PatchComponent(context.Background(), &pb.PatchComponentRequest{
+		Id: &pb.UUID{Id: compID.String()}, FirmwareVersion: &firmware,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "group-01", resp.GetComponent().GetNvlDomainExternalId())
 }

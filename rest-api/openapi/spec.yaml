@@ -264,7 +264,7 @@ tags:
       Rack is a physical enclosure that contains a number of Machines. Racks are the physical building blocks of a Site.
   - name: Domain
     description: |-
-      Domain endpoints expose fabric inventory and operations by domain type. The `nvlink` subpath provides NVLink Domain detail and list reads, power control, and firmware updates.
+      Domain endpoints expose fabric inventory and operations by domain type. The `nvlink` subpath provides NVLink Domain detail and list reads, deletion, power control, and firmware updates. NICo Core owns NVLink Domains. A Domain operation targets the trays at the Domain's declared members and fails with 412 Precondition Failed when the Domain is being deleted, or when any member is not yet discovered by Core or ingested into Flow.
   - name: DNS Domain
     description: |-
       A DNS Domain is a DNS zone on a Site. NICo Core owns DNS Domains; these endpoints pass requests through to Core and keep no copy.
@@ -11909,7 +11909,7 @@ paths:
               type: string
           in: query
           name: nvLinkDomainId
-          description: Filter NVLink Interfaces by Core-reported NVLink domain UUID, not the rack group ID returned by the Domain API. Can be specified multiple times to filter on more than one UUID.
+          description: Filter NVLink Interfaces by Core-reported NVLink domain UUID. This is the NMX-C domain UUID that the Domain API reports as nmxcClusterId, not the Domain id. Can be specified multiple times to filter on more than one UUID.
           style: form
           explode: true
         - schema:
@@ -15374,16 +15374,10 @@ paths:
       summary: Retrieve all NVLink Domains
       operationId: get-all-nvlink-domain
       description: |-
-        Retrieve NVLink Domains for a Flow-enabled Site. Requires an Infrastructure Provider and the PROVIDER_ADMIN role. Set includeComponents=true to include components.
+        Retrieve NVLink Domains for a Flow-enabled Site. Requires an Infrastructure Provider and the PROVIDER_ADMIN role.
       tags:
         - Domain
       parameters:
-        - name: includeComponents
-          in: query
-          description: Include component details in the response.
-          schema:
-            type: boolean
-            default: false
         - name: siteId
           in: query
           required: true
@@ -15413,7 +15407,7 @@ paths:
             default: 20
         - name: orderBy
           in: query
-          description: Order by name; immutable Rack UUID ascending breaks ties.
+          description: Order by name. Domain names are not unique; Domain ID ascending breaks ties.
           schema:
             type: string
             enum: [NAME_ASC, NAME_DESC]
@@ -15452,7 +15446,7 @@ paths:
       - name: id
         in: path
         required: true
-        description: Case-sensitive NVLink Domain ID
+        description: NICo Core NVLink Domain ID. A Core-managed Domain uses its rack group ID.
         schema:
           type: string
           minLength: 1
@@ -15461,16 +15455,10 @@ paths:
       summary: Retrieve an NVLink Domain
       operationId: get-nvlink-domain
       description: |-
-        Retrieve an NVLink Domain for a Flow-enabled Site. Requires an Infrastructure Provider and the PROVIDER_ADMIN role. Set includeComponents=true to include components.
+        Retrieve an NVLink Domain for a Flow-enabled Site. Requires an Infrastructure Provider and the PROVIDER_ADMIN role.
       tags:
         - Domain
       parameters:
-        - name: includeComponents
-          in: query
-          description: Include component details in the response.
-          schema:
-            type: boolean
-            default: false
         - name: siteId
           in: query
           required: true
@@ -15493,6 +15481,43 @@ paths:
           $ref: '#/components/responses/NotFoundError'
         '412':
           description: Site does not have NICo Flow enabled.
+          $ref: '#/components/responses/GenericHttpError'
+        '504':
+          $ref: '#/components/responses/GatewayTimeoutError'
+    delete:
+      summary: Delete an NVLink Domain
+      operationId: delete-nvlink-domain
+      description: |-
+        Ask NICo Core to delete an NVLink Domain at a Flow-enabled Site. Requires an Infrastructure Provider and the PROVIDER_ADMIN role.
+
+        Deletion is asynchronous. Until it completes, the Domain is still returned with `deletionRequestedAt` set, and operations that target it fail.
+      tags:
+        - Domain
+      parameters:
+        - name: siteId
+          in: query
+          required: true
+          description: ID of the Site
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '202':
+          description: Deletion request was accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageResponse'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '412':
+          description: Site does not have NICo Flow enabled.
+          $ref: '#/components/responses/GenericHttpError'
+        '503':
           $ref: '#/components/responses/GenericHttpError'
         '504':
           $ref: '#/components/responses/GatewayTimeoutError'
@@ -15525,8 +15550,8 @@ paths:
                 value:
                   siteId: 550e8400-e29b-41d4-a716-446655440000
                   domainIds:
-                    - 650e8400-e29b-41d4-a716-446655440001
-                    - 750e8400-e29b-41d4-a716-446655440002
+                    - group-01
+                    - group-02
                   state: 'Off'
       responses:
         '200':
@@ -15541,6 +15566,12 @@ paths:
           $ref: '#/components/responses/ForbiddenError'
         '404':
           $ref: '#/components/responses/NotFoundError'
+        '412':
+          description: The NVLink Domain is being deleted, or a declared member is not yet discovered by Core or ingested into Flow.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
         '500':
           $ref: '#/components/responses/GenericHttpError'
         '503':
@@ -15647,7 +15678,7 @@ paths:
                           nvSwitch: {ready: 0, inUse: 0, initializing: 0, error: 0, deleting: 0, unknown: 0}
                           powerShelf: {ready: 0, inUse: 0, initializing: 0, error: 0, deleting: 0, unknown: 0}
                       nvLinkDomainIds:
-                        - 59202b81-65fb-45ec-b3b8-91ab0ad3f34a
+                        - group-01
                       taskStats:
                         pendingTaskCount: 0
                         activeTaskCount: 0
@@ -15748,7 +15779,7 @@ paths:
                         nvSwitch: {ready: 0, inUse: 0, initializing: 0, error: 0, deleting: 0, unknown: 0}
                         powerShelf: {ready: 0, inUse: 0, initializing: 0, error: 0, deleting: 0, unknown: 0}
                     nvLinkDomainIds:
-                      - 59202b81-65fb-45ec-b3b8-91ab0ad3f34a
+                      - group-01
                     taskStats:
                       pendingTaskCount: 0
                       activeTaskCount: 0
@@ -16749,7 +16780,7 @@ paths:
                         trayIdx: 0
                         hostId: 1
                       rackId: rack-01
-                      nvLinkDomainId: 59202b81-65fb-45ec-b3b8-91ab0ad3f34a
+                      nvLinkDomainId: group-01
                       nvosPorts: null
                       taskStats:
                         pendingTaskCount: 0
@@ -16794,7 +16825,7 @@ paths:
                               address: 198.51.100.21
                           isPrimary: false
                       rackId: rack-01
-                      nvLinkDomainId: 59202b81-65fb-45ec-b3b8-91ab0ad3f34a
+                      nvLinkDomainId: group-01
                       taskStats:
                         pendingTaskCount: 0
                         activeTaskCount: 0
@@ -18252,6 +18283,12 @@ paths:
           $ref: '#/components/responses/ForbiddenError'
         '404':
           $ref: '#/components/responses/NotFoundError'
+        '412':
+          description: The NVLink Domain is being deleted, or a declared member is not yet discovered by Core or ingested into Flow.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
         '500':
           $ref: '#/components/responses/GenericHttpError'
         '503':
@@ -18288,8 +18325,8 @@ paths:
                 value:
                   siteId: 550e8400-e29b-41d4-a716-446655440000
                   domainIds:
-                    - 650e8400-e29b-41d4-a716-446655440001
-                    - 750e8400-e29b-41d4-a716-446655440002
+                    - group-01
+                    - group-02
                   version: '24.11.0'
       responses:
         '200':
@@ -18304,6 +18341,12 @@ paths:
           $ref: '#/components/responses/ForbiddenError'
         '404':
           $ref: '#/components/responses/NotFoundError'
+        '412':
+          description: The NVLink Domain is being deleted, or a declared member is not yet discovered by Core or ingested into Flow.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
         '500':
           $ref: '#/components/responses/GenericHttpError'
         '503':
@@ -18364,6 +18407,12 @@ paths:
           $ref: '#/components/responses/ForbiddenError'
         '404':
           $ref: '#/components/responses/NotFoundError'
+        '412':
+          description: The NVLink Domain is being deleted, or a declared member is not yet discovered by Core or ingested into Flow.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
         '500':
           $ref: '#/components/responses/GenericHttpError'
         '503':
@@ -18431,7 +18480,7 @@ paths:
                       trayIdx: 0
                       hostId: 1
                     rackId: rack-01
-                    nvLinkDomainId: 59202b81-65fb-45ec-b3b8-91ab0ad3f34a
+                    nvLinkDomainId: group-01
                     nvosPorts: null
                     taskStats:
                       pendingTaskCount: 0
@@ -18477,7 +18526,7 @@ paths:
                             address: 198.51.100.21
                         isPrimary: false
                     rackId: rack-01
-                    nvLinkDomainId: 59202b81-65fb-45ec-b3b8-91ab0ad3f34a
+                    nvLinkDomainId: group-01
                     taskStats:
                       pendingTaskCount: 0
                       activeTaskCount: 0
@@ -21948,7 +21997,7 @@ paths:
         - name: id
           in: path
           required: true
-          description: Domain ID returned by GET /domain/nvlink, identifying the Flow inventory Domain. This is distinct from a Core nvlink-domain CLI declaration UUID.
+          description: NICo Core NVLink Domain ID, as returned by GET /domain/nvlink.
           schema: {type: string}
       requestBody:
         required: true
@@ -21981,7 +22030,7 @@ paths:
           description: A conflicting rack task prevents reset admission.
           $ref: '#/components/responses/ConflictError'
         '412':
-          description: Selected switches are not linked to actual inventory.
+          description: Selected switches are not linked to actual inventory, the NVLink Domain is being deleted, or a declared member is not yet discovered by Core or ingested into Flow.
           $ref: '#/components/responses/GenericHttpError'
         '500':
           description: Internal failure.
@@ -31103,7 +31152,7 @@ components:
             - string
             - 'null'
           format: uuid
-          description: Core-reported NVLink domain UUID associated with this Interface, not the rack group ID returned by the Domain API.
+          description: Core-reported NVLink domain UUID associated with this Interface. This is the NMX-C domain UUID that the Domain API reports as nmxcClusterId, not the Domain id.
         deviceInstance:
           type: integer
           description: 'Index of the device, used to identify the GPU associated with this Interface'
@@ -31291,7 +31340,7 @@ components:
               nvSwitch: {ready: 0, inUse: 0, initializing: 0, error: 0, deleting: 0, unknown: 0}
               powerShelf: {ready: 0, inUse: 0, initializing: 0, error: 0, deleting: 0, unknown: 0}
           nvLinkDomainIds:
-            - 59202b81-65fb-45ec-b3b8-91ab0ad3f34a
+            - group-01
           taskStats:
             pendingTaskCount: 0
             activeTaskCount: 0
@@ -31373,7 +31422,7 @@ components:
             snapshot, not a guarantee that an operation is permitted.
         nvLinkDomainIds:
           type: array
-          description: Domain external IDs (rack group IDs) containing this Rack. Empty when no rack-group Domain is assigned.
+          description: IDs of the NVLink Domains with a discovered member in this Rack, in ascending order. Empty when no Domain has a discovered member here or when Domain membership is unavailable.
           items:
             type: string
         location:
@@ -31735,7 +31784,7 @@ components:
               macAddress: '00:11:22:33:44:55'
               ipAddress: 192.168.1.100
           rackId: rack-01
-          nvLinkDomainId: 59202b81-65fb-45ec-b3b8-91ab0ad3f34a
+          nvLinkDomainId: group-01
           nvosPorts: null
           taskStats:
             pendingTaskCount: 3
@@ -31781,7 +31830,7 @@ components:
                   address: 198.51.100.21
               isPrimary: false
           rackId: rack-01
-          nvLinkDomainId: 59202b81-65fb-45ec-b3b8-91ab0ad3f34a
+          nvLinkDomainId: group-01
           taskStats:
             pendingTaskCount: 0
             activeTaskCount: 0
@@ -31866,7 +31915,7 @@ components:
           type:
             - string
             - 'null'
-          description: Domain external ID (rack group ID) containing this Tray's Rack. Null when no rack-group Domain is assigned.
+          description: ID of the NVLink Domain whose discovered members include this Tray. Null when the Tray is not a discovered member of any Domain or when Domain membership is unavailable.
         taskStats:
           $ref: '#/components/schemas/TaskStats'
         health:
@@ -31999,7 +32048,7 @@ components:
     NVLinkDomain:
       title: NVLinkDomain
       type: object
-      description: NVLink Domain inventory and its components.
+      description: NVLink Domain declared in NICo Core, with the tray discovered at each declared member position.
       required:
         - id
         - rackGroupId
@@ -32007,40 +32056,89 @@ components:
         - name
         - topology
         - operationStatus
-        - components
+        - members
       properties:
         id:
           type: string
-          description: Case-sensitive Domain external ID, equal to its rack group ID.
+          description: NICo Core NVLink Domain ID. A Core-managed Domain uses its rack group ID.
         rackGroupId:
           type: string
-          description: Rack group ID, identical to id.
+          description: ID of the Expected Rack Group the Domain's members are declared in. Several Domains can share a rack group.
         nmxcClusterId:
           type: [string, 'null']
           format: uuid
-          description: NMX-C cluster UUID observed on the group's switches. Null when no valid observation is available. Conflicting observations are logged and preserve the last valid cluster without interrupting inventory sync.
+          description: NMX-C domain UUID that NICo Core observed on the Domain's member NVLink switches. Null when no member switch has an observation, or when the observations disagree.
         name:
           type: string
-          description: Domain display name. Empty for newly inventory-created Domains; inventory sync preserves existing names.
+          description: Domain name. Empty when none was given. Names are not unique.
         topology:
           type: [string, 'null']
-          description: Common member-rack profile ID without the qualified vendor and optional _NO_POWERSHELF suffix. Null when unavailable, unrecognized, or inconsistent across member racks.
+          description: Topology named by the rack profiles of the racks holding the Domain's discovered members, such as `GB200_NVL72R1_C2G4`. Null when there is no such rack, a rack has no profile or its profile names no topology, or the racks disagree.
         operationStatus:
           type: string
-          description: Operability phase aggregated across member racks, not the Core lifecycle state.
-        components:
-          type: [array, 'null']
+          description: Operability phase aggregated across the Flow components of the discovered members, not the Core lifecycle state.
+        lifecycleState:
+          type: [string, 'null']
+          description: Core lifecycle state in snake_case, such as `ready` or `error`. Null before Core initializes it.
+        lifecycleError:
+          type: [string, 'null']
+          description: Cause of the Core `error` state, or else the message of the last failed Core controller run. Null otherwise.
+        deletionRequestedAt:
+          type: [string, 'null']
+          format: date-time
+          description: When Core accepted deletion. Null unless deletion is in progress.
+        members:
+          type: array
           items:
-            $ref: '#/components/schemas/RackComponent'
-          description: Components belonging to this Domain. Null when includeComponents is false; an empty array when requested but none are known.
+            $ref: '#/components/schemas/NVLinkDomainMember'
+          description: Declared member positions, ordered by rack index, slot index, then component type.
       examples:
-        - id: group-01
+        - id: 6f1c2b3a-0d4e-4f5a-8b6c-7d8e9f0a1b2c
           rackGroupId: group-01
-          nmxcClusterId: 59202b81-65fb-45ec-b3b8-91ab0ad3f34a
-          name: ''
+          nmxcClusterId: 2d8f4c1e-7a3b-4e5d-9c6f-1b2a3c4d5e6f
+          name: nvl72-a
           topology: GB200_NVL72R1_C2G4
           operationStatus: Ready
-          components: []
+          lifecycleState: ready
+          lifecycleError: null
+          deletionRequestedAt: null
+          members:
+            - rackIndex: 0
+              slotIndex: 1
+              componentType: Compute
+              componentId: fm100ht4v4mce2qstjnl8970nnj3ie6ecek4mtjn27pea4kre5gsa49jg0g
+            - rackIndex: 0
+              slotIndex: 2
+              componentType: Compute
+              componentId: null
+    NVLinkDomainMember:
+      title: NVLinkDomainMember
+      type: object
+      description: A declared tray position of an NVLink Domain and the tray NICo Core discovered at it.
+      required:
+        - rackIndex
+        - slotIndex
+        - componentType
+        - componentId
+      properties:
+        rackIndex:
+          type: integer
+          format: uint32
+          minimum: 0
+          maximum: 4294967295
+          description: Zero-based position of the rack in the Expected Rack Group.
+        slotIndex:
+          type: integer
+          format: uint32
+          minimum: 0
+          maximum: 4294967295
+          description: Slot of the tray in the rack, matched against the slot the tray reports.
+        componentType:
+          type: string
+          description: NICo Core component type of the tray, such as `Compute` or `Switch`.
+        componentId:
+          type: [string, 'null']
+          description: ID of the tray NICo Core discovered at this position, the same ID the tray's component reports. A machine ID for a `Compute` position and a switch ID for a `Switch` position. Null until NICo Core discovers the tray.
     BatchUpdateNVLinkDomainPowerStateRequest:
       title: BatchUpdateNVLinkDomainPowerStateRequest
       type: object
@@ -32099,8 +32197,8 @@ components:
       examples:
         - siteId: 550e8400-e29b-41d4-a716-446655440000
           domainIds:
-            - 650e8400-e29b-41d4-a716-446655440001
-            - 750e8400-e29b-41d4-a716-446655440002
+            - group-01
+            - group-02
           state: Cycle
     NVLinkDomainFirmwareUpdateRequest:
       title: NVLinkDomainFirmwareUpdateRequest
@@ -32121,7 +32219,7 @@ components:
             - 'null'
           description: |-
             Target firmware input. NVLink Domain targets resolve to their member
-            racks. For rack-scale RMS components, an omitted, null, empty, or
+            trays. For rack-scale RMS components, an omitted, null, empty, or
             whitespace-only value uses the owning rack profile's configured
             firmware object. Resolution or fetch failures are reported by the
             asynchronous task.
@@ -32182,7 +32280,7 @@ components:
             - 'null'
           description: |-
             Target firmware input. NVLink Domain targets resolve to their member
-            racks. For rack-scale RMS components, an omitted, null, empty, or
+            trays. For rack-scale RMS components, an omitted, null, empty, or
             whitespace-only value uses the owning rack profile's configured
             firmware object. Resolution or fetch failures are reported by the
             asynchronous task.
@@ -32213,8 +32311,8 @@ components:
       examples:
         - siteId: 550e8400-e29b-41d4-a716-446655440000
           domainIds:
-            - 650e8400-e29b-41d4-a716-446655440001
-            - 750e8400-e29b-41d4-a716-446655440002
+            - group-01
+            - group-02
           version: '24.11.0'
     BatchUpdateRackPowerStateRequest:
       title: BatchUpdateRackPowerStateRequest

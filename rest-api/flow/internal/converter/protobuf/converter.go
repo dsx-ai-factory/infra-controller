@@ -16,6 +16,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	dbquery "github.com/NVIDIA/infra-controller/rest-api/flow/internal/db/query"
+	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/nicoapi"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/operation"
 	taskcommon "github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/common"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/operationrules"
@@ -682,20 +683,18 @@ func ComponentTo(c *component.Component) *pb.Component {
 	}
 
 	return &pb.Component{
-		Type:                ComponentTypeTo(c.Type),
-		Info:                DeviceInfoTo(&c.Info),
-		FirmwareVersion:     c.FirmwareVersion,
-		Position:            RackPositionTo(&c.Position),
-		Bmcs:                bmcInfos,
-		ComponentId:         c.ComponentID,
-		RackId:              UUIDTo(c.RackID),
-		NvlDomainId:         UUIDTo(c.NVLDomainID),
-		NvlDomainExternalId: c.NVLDomainExternalID,
-		PowerState:          c.PowerState,
-		Status:              ComponentOperationStatusTo(c.Status),
-		Health:              HealthReportTo(c.Health),
-		LeakStatus:          LeakStatusTo(c.LeakStatus),
-		RackExternalId:      c.RackExternalID,
+		Type:            ComponentTypeTo(c.Type),
+		Info:            DeviceInfoTo(&c.Info),
+		FirmwareVersion: c.FirmwareVersion,
+		Position:        RackPositionTo(&c.Position),
+		Bmcs:            bmcInfos,
+		ComponentId:     c.ComponentID,
+		RackId:          UUIDTo(c.RackID),
+		PowerState:      c.PowerState,
+		Status:          ComponentOperationStatusTo(c.Status),
+		Health:          HealthReportTo(c.Health),
+		LeakStatus:      LeakStatusTo(c.LeakStatus),
+		RackExternalId:  c.RackExternalID,
 	}
 }
 
@@ -849,29 +848,90 @@ func ComponentOperationStatusTo(s *types.ComponentOperationStatus) *pb.Component
 	}
 }
 
-// NVLinkDomainFromInventory exposes group identity while aggregating its member racks.
-func NVLinkDomainFromInventory(domain *nvldomain.NVLDomain, racks []*rack.Rack) *pb.NVLinkDomain {
-	d := &pb.NVLinkDomain{Id: domain.Identifier.ExternalID, RackGroupId: domain.Identifier.ExternalID, Name: domain.Name()}
-	if domain.NMXCClusterID != nil {
-		clusterID := domain.NMXCClusterID.String()
-		d.NmxcClusterId = &clusterID
+// NVLinkDomainTo converts a Core NVLink Domain and the Flow components of its
+// discovered members. The operation status aggregates those components'
+// phases; the components themselves are returned only when requested.
+func NVLinkDomainTo(domain *nicoapi.NVLinkDomain, components []*component.Component, withComponents bool) *pb.NVLinkDomain {
+	d := &pb.NVLinkDomain{
+		Id:             domain.ID,
+		RackGroupId:    domain.RackGroupID,
+		Members:        make([]*pb.NVLinkDomainMember, 0, len(domain.Members)),
+		LifecycleState: domain.LifecycleState,
+		LifecycleError: domain.LifecycleError,
 	}
-	statuses := make([]*types.ComponentOperationStatus, 0, len(racks))
-	for i, rack := range racks {
-		projected := RackTo(rack)
-		topology := rackTopology(projected.GetRackProfileId())
-		if i == 0 {
-			d.Topology = topology
-		} else if topology == nil || d.GetTopology() != *topology {
-			d.Topology = nil
+	if domain.Name != nil {
+		d.Name = *domain.Name
+	}
+	for _, member := range domain.Members {
+		d.Members = append(d.Members, &pb.NVLinkDomainMember{
+			RackIndex:     member.RackIndex,
+			SlotIndex:     member.SlotIndex,
+			ComponentType: member.ComponentType,
+			ComponentId:   member.ComponentID,
+		})
+	}
+	if domain.DeletionRequestedAt != nil {
+		d.DeletionRequestedAt = timestamppb.New(*domain.DeletionRequestedAt)
+	}
+	statuses := make([]*types.ComponentOperationStatus, 0, len(components))
+	for _, comp := range components {
+		statuses = append(statuses, comp.Status)
+		if withComponents {
+			d.Components = append(d.Components, ComponentTo(comp))
 		}
-		d.Components = append(d.Components, projected.Components...)
-		statuses = append(statuses, &types.ComponentOperationStatus{Phase: rack.OperationStatus})
 	}
 	d.OperationStatus = PhaseTo(types.AggregateComponentOperationStatus(statuses))
 	return d
 }
 
+// NVLinkDomainClusterID returns the NMX-C domain UUID observed on a Domain's
+// member switches when every observation agrees. It is nil without an
+// observation, or when an observation is invalid or they disagree; the last
+// two are logged, since member switches of one Domain share one NMX-C domain.
+func NVLinkDomainClusterID(domainID string, switchIDs []string, observed map[string]string) *string {
+	var cluster uuid.UUID
+	for _, id := range switchIDs {
+		value, ok := observed[id]
+		if !ok {
+			continue
+		}
+		parsed, err := uuid.Parse(value)
+		if err != nil || parsed == uuid.Nil {
+			log.Warn().Str("nvlink_domain_id", domainID).Str("switch_id", id).Str("nmxc_cluster_id", value).
+				Msg("NVLink Domain member switch reports an invalid NMX-C cluster ID; reporting none")
+			return nil
+		}
+		if cluster != uuid.Nil && cluster != parsed {
+			log.Warn().Str("nvlink_domain_id", domainID).Str("switch_id", id).
+				Str("nmxc_cluster_id", parsed.String()).Str("other_nmxc_cluster_id", cluster.String()).
+				Msg("NVLink Domain member switches report different NMX-C cluster IDs; reporting none")
+			return nil
+		}
+		cluster = parsed
+	}
+	if cluster == uuid.Nil {
+		return nil
+	}
+	clusterID := cluster.String()
+	return &clusterID
+}
+
+// NVLinkDomainTopology returns the topology shared by the rack profiles of a
+// Domain's member racks. It is nil without a member rack, or when a profile
+// names no topology or the profiles disagree.
+func NVLinkDomainTopology(rackProfileIDs []string) *string {
+	var topology *string
+	for _, profile := range rackProfileIDs {
+		current := rackTopology(profile)
+		if current == nil || (topology != nil && *topology != *current) {
+			return nil
+		}
+		topology = current
+	}
+	return topology
+}
+
+// rackTopology strips the vendor suffix from a rack profile ID.
 func rackTopology(profile string) *string {
 	profile = strings.TrimSuffix(profile, "_NO_POWERSHELF")
 	for _, suffix := range []string{"_WIWYNN", "_LENOVO", "_SMC", "_NVIDIA"} {
@@ -894,10 +954,6 @@ func RackTo(r *rack.Rack) *pb.Rack {
 
 	components := make([]*pb.Component, 0, len(r.Components))
 	for _, c := range r.Components {
-		if c.NVLDomainID == uuid.Nil {
-			c.NVLDomainID = r.NVLDomainID
-		}
-		c.NVLDomainExternalID = r.NVLDomainExternalID
 		components = append(components, ComponentTo(&c))
 	}
 
@@ -910,12 +966,6 @@ func RackTo(r *rack.Rack) *pb.Rack {
 		OperationStatus:        PhaseTo(r.OperationStatus),
 		OperationStatusDetails: r.OperationStatusDetails.ToProto(),
 		Health:                 HealthReportTo(r.Health),
-	}
-	if r.NVLDomainID != uuid.Nil {
-		result.NvlDomainIds = UUIDsTo([]uuid.UUID{r.NVLDomainID})
-	}
-	if r.NVLDomainExternalID != nil {
-		result.NvlDomainExternalIds = []string{*r.NVLDomainExternalID}
 	}
 
 	return result
