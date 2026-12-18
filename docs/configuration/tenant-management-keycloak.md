@@ -155,8 +155,8 @@ KC_CLI_PASSWORD="$KC_BOOTSTRAP_ADMIN_PASSWORD" /opt/keycloak/bin/kcadm.sh config
   --server http://localhost:8080 --realm master --user admin
 ```
 
-`kcadm` reads a password from the prompt or from `KC_CLI_PASSWORD` only. A heredoc or a
-pipe on stdin fails with `Console is not active, but password is required`. Do not export
+`kcadm` does not read a password from stdin, so a heredoc or a pipe fails with
+`Console is not active, but password is required`. Use the prompt or `KC_CLI_PASSWORD`. Do not export
 `KC_CLI_PASSWORD` in the pod shell, because `kcadm.sh set-password` reads the same variable
 as the new password and then sets it without prompting.
 

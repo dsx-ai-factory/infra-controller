@@ -241,6 +241,16 @@ The `nico-dev` realm includes:
 kubectl apply -k deploy/kustomize/base/keycloak -n nico-rest
 ```
 
+`--import-realm` skips a realm that already exists. If the `keycloak` database holds a `nico-dev` realm created on Keycloak `24.0`, assign the client scopes that `26.8.3` reads once the rollout finishes:
+
+```bash
+kubectl rollout status deployment/keycloak -n nico-rest
+kubectl exec -n nico-rest deployment/keycloak -- \
+  bash -c "$(<../helm-prereqs/keycloak/reconcile-client-scopes.sh)" reconcile-client-scopes nico-dev nico-api
+```
+
+Without this step, the Keycloak Admin API answers `nico-rest-api` with `401`. Keycloak also leaves the `client_id` claim out of the token of a service account client that requested no token before the upgrade. A realm imported by `26.8.3` needs no extra step.
+
 ---
 
 ## Step 5 — Deploy `nico-rest-cert-manager`

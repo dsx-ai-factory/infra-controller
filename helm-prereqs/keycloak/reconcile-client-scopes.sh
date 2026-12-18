@@ -68,7 +68,8 @@ service_account_scope="$(scope_id service_account)"
 admin_api_scope="$(scope_id kc-admin-api)"
 
 rest_client_found=0
-while IFS=, read -r id client_id service_accounts_enabled; do
+# clientId is the last field, so a comma inside it stays in client_id.
+while IFS=, read -r id service_accounts_enabled client_id; do
     if [[ "${service_accounts_enabled}" == "true" ]]; then
         kcadm update "clients/${id}/default-client-scopes/${service_account_scope}" -r "${REALM}"
         echo "    ${client_id}: service_account"
@@ -78,7 +79,7 @@ while IFS=, read -r id client_id service_accounts_enabled; do
         echo "    ${client_id}: kc-admin-api"
         rest_client_found=1
     fi
-done < <(kcadm get clients -r "${REALM}" --fields id,clientId,serviceAccountsEnabled \
+done < <(kcadm get clients -r "${REALM}" --fields id,serviceAccountsEnabled,clientId \
     --format csv --noquotes)
 
 if (( rest_client_found == 0 )); then
