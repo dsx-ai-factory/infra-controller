@@ -56,7 +56,7 @@ The end-to-end service path for NICo rack-level administration goes in the follo
 - **Backend**: Previously, NICo Core accessed machines directly via BMC. With rack-scale systems, we now have more types of component HW (compute, switch, and powershelf), as well as more ways to access these components (BMC and NVUE). The complexity of these HW access and management operations are now moved out of NICo Core into the backend for NICo. NICo backend is an extensible interface for different types of hardware to be plugged into and managed by NICo.
 
 NICo Core supports NVSwitch Manager (NSM) and PowerShelf Manager (PSM)
-backends for switch and power-shelf access. NVIDIA Rack Manager Service (RMS)
+backends for switch and power-shelf access. NVIDIA Rack Management Service (RMS)
 can serve compute, switch, and power-shelf roles and provides rack-level power
 and firmware operations. Refer to
 [RMS Configuration](../configuration/rms.md)
@@ -183,6 +183,106 @@ not prove inventory freshness or expected-inventory completeness; use
 validation to investigate missing hardware. Details do not require
 `includeComponents=true`.
 
+### Read Installed and Expected Firmware
+
+Use the tray read to check a compute tray, NVLink switch, or power shelf.
+Use the rack read to see which members reported firmware and which trays an
+outstanding firmware task selected. Both reads are passive.
+
+Configure `nicocli` with the owning Infrastructure Provider organization in
+`api.org` and use Provider Admin credentials for that organization. The site
+must have Flow enabled. See [CLI configuration](nicocli-reference.md#configuration)
+and [authentication](nicocli-reference.md#authentication).
+
+Set the following variables from inventory before running the commands.
+
+- `SITE_ID` is the site's UUID, the `id` in the [site list](api:GET/v2/org/:org/nico/site).
+- `TRAY_ID` is the component's `id` or its BMC or PMC MAC address from
+  `bmcs[].macAddress` in the [tray list](api:GET/v2/org/:org/nico/tray).
+  The selector must identify one tray. You can use its MAC before it has a managed ID.
+- `RACK_ID` is the external `id` in the [rack list](api:GET/v2/org/:org/nico/rack).
+  Preserve its exact spelling and capitalization.
+
+```bash
+nicocli tray firmware-state get --site-id "$SITE_ID" -- "$TRAY_ID"
+nicocli rack firmware-state get --site-id "$SITE_ID" -- "$RACK_ID"
+```
+
+#### Read a Tray's Firmware and Update Status
+
+Look in `actual.entries` for the live inventory. Each entry contains the
+installed `component.version` when the reader supplies one. The Core compute
+backend reads through Redfish, including for standalone compute. RMS can
+read compute trays, NVLink switches, and power shelves.
+
+On a successful expectation read, `desired.host.entries` gives the effective
+defaults for the host model, including overrides, or `desired.comparisons`
+gives the results for selectors in the rack profile's firmware object.
+A comparison can describe several devices. It cannot identify one physical
+inventory entry or confirm which image is active.
+
+Core reports current work, saved requests, and observed backend jobs in
+`operations.actions`. Flow lists outstanding tasks that selected the tray in
+its current rack in `operations.tasks`. A task's `requestedTargets` records
+the firmware the caller requested. For example, `ConfiguredDefault` means
+the caller selected the configured default without supplying a version.
+
+NICo reads actions and tasks independently. A `Running` task can still be
+waiting for a prerequisite, and a job listed beside it can belong to other
+work. Look up the task ID in the same site for its report and final status,
+including after a `Succeeded`, `Failed`, or `Terminated` task leaves this list.
+See [Monitor and Cancel Tasks](../operations/firmware-updates/rack-component-firmware.md#monitor-and-cancel-tasks).
+
+#### Read Rack Coverage and Task Selections
+
+At rack level, `actual` and `desired` each count collection availability.
+`reporting` counts returned collections, including empty inventories and
+inventories with failed entries. `unsupported` counts unsupported component
+types or backend reads. Other missing collections count as `unavailable`.
+These three counts add up to `total`. In a rack containing only two switches,
+both can report installed inventory while just one reports expectations.
+
+Each current member in `components` has the same `actual`, `desired`, and
+`operations.actions` fields as a tray, even when its managed ID is missing.
+Its `operations.tasks` entries contain just the task IDs. The rack lists
+each task once in `operations.tasks`.
+A task's `targets` can include a member that has since moved or been removed.
+Check `targetsError` when NICo cannot resolve the selection to external IDs.
+
+A compute tray can restart after an NVOS update even when the firmware task
+selected only a switch. Check the task report for restart steps.
+See [Compute Restart After NVOS Updates](../operations/firmware-updates/rack-component-firmware.md#compute-restart-after-nvos-updates).
+
+#### Interpret Missing Results
+
+Check the error next to the data you need, even on HTTP 200.
+
+- A tray read by MAC before Core linkage can return `id: null` and
+  `NotLinked` in `actual.error`, `desired.error`, and
+  `operations.actionsError.read`. Tasks can still appear if the tray belongs
+  to a rack. A tray without a rack reports
+  `operations.tasksError: NotLinked`.
+- `ManifestUnavailable` in `desired.error` can leave installed versions
+  readable. An error on an individual `actual.entries` item leaves healthy
+  entries available. An empty inventory with `actual.error: null` is a
+  successful read. A missing reader or Core result can report `Unsupported`
+  for one section. HTTP 501 means Flow or the site proxy explicitly reports
+  that the method is unavailable.
+- More than 256 outstanding firmware tasks across the rack gives
+  `operations.tasksError: LimitExceeded`, even for one tray. For a task
+  waiting for admission, more than 256 nonterminal tasks of any type can
+  give `waitingContext.error: LimitExceeded`. The firmware task is still listed.
+- An oversized reply can also lose waiting context. A tray reply can then lose
+  target IDs or its task list, with `LimitExceeded` on the affected field.
+  HTTP 429 can mean throttling or that the reply is still too large. Back off
+  for throttling. For an oversized rack, read the supported trays individually.
+- A section can report `DeadlineExceeded` while others succeed. HTTP 504
+  means the request itself timed out. If a tray lookup returns HTTP 412,
+  check that Flow is enabled and that the ID or MAC identifies just one tray.
+
+See the rack and tray endpoint references below for backend availability,
+field definitions, and the full set of HTTP responses.
+
 ### Rack Endpoints
 
 - [GET /v2/org/{org}/nico/rack](api:GET/v2/org/:org/nico/rack): Retrieve all racks in the specified site.
@@ -191,6 +291,7 @@ validation to investigate missing hardware. Details do not require
 - [GET /v2/org/{org}/nico/rack/{id}/validation](api:GET/v2/org/:org/nico/rack/:id/validation): Validate components of the specified rack by comparing the expected inventory data to the actual inventory data.
 - [PATCH /v2/org/{org}/nico/rack/power](api:PATCH/v2/org/:org/nico/rack/power): Control power of explicitly named racks in the site.
 - [PATCH /v2/org/{org}/nico/rack/{id}/power](api:PATCH/v2/org/:org/nico/rack/:id/power): Control power of the specified rack.
+- [GET /v2/org/{org}/nico/rack/{id}/firmware](api:GET/v2/org/:org/nico/rack/:id/firmware): Retrieve firmware details for current rack members and outstanding firmware tasks for the rack.
 - [PATCH /v2/org/{org}/nico/rack/firmware](api:PATCH/v2/org/:org/nico/rack/firmware): Update firmware on explicitly named racks in the site.
 - [PATCH /v2/org/{org}/nico/rack/{id}/firmware](api:PATCH/v2/org/:org/nico/rack/:id/firmware): Update firmware on the specified rack.
 - [POST /v2/org/{org}/nico/rack/bringup](api:POST/v2/org/:org/nico/rack/bringup): Bring up explicitly named racks in the site.
@@ -217,6 +318,7 @@ an on-demand Core NVOS activity alone does not select that barrier.
 - [GET /v2/org/{org}/nico/tray/{id}/power](api:GET/v2/org/:org/nico/tray/:id/power): Retrieve the actual power state, stored desired power policy, tracked power actions, and outstanding power tasks for the specified tray.
 - [PATCH /v2/org/{org}/nico/tray/power](api:PATCH/v2/org/:org/nico/tray/power): Control the power of all or selected trays in the site.
 - [PATCH /v2/org/{org}/nico/tray/{id}/power](api:PATCH/v2/org/:org/nico/tray/:id/power): Control the power of the specified tray.
+- [GET /v2/org/{org}/nico/tray/{id}/firmware](api:GET/v2/org/:org/nico/tray/:id/firmware): Retrieve installed and expected firmware, actions, and outstanding firmware tasks for the specified tray.
 - [PATCH /v2/org/{org}/nico/tray/firmware](api:PATCH/v2/org/:org/nico/tray/firmware): Update the firmware on all or selected trays in the site.
 - [PATCH /v2/org/{org}/nico/tray/{id}/firmware](api:PATCH/v2/org/:org/nico/tray/:id/firmware): Update the firmware on the specified tray.
 
