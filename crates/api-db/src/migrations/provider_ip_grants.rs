@@ -36,8 +36,8 @@ async fn provider_ip_grants_survive_operator_source_adoption(pool: PgPool) -> ey
     .fetch_one(&pool)
     .await?;
     const GRANT: &str = "INSERT INTO provider_ip_blocks
-        (id, parent_id, parent_prefix, prefix, allocation_id, allocation_constraint_id, tenant_organization_id)
-        VALUES (gen_random_uuid(), $1, '192.0.2.0/24', $2, gen_random_uuid(), gen_random_uuid(), $3)
+        (id, parent_id, parent_prefix, prefix, initial_prefix, allocation_id, allocation_constraint_id, tenant_organization_id)
+        VALUES (gen_random_uuid(), $1, '192.0.2.0/24', $2, $2, gen_random_uuid(), gen_random_uuid(), $3)
         RETURNING id, allocation_id, allocation_constraint_id";
     let (grant, allocation, constraint): (Uuid, Uuid, Uuid) = sqlx::query_as(GRANT)
         .bind(source)

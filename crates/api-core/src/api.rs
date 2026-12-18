@@ -419,56 +419,72 @@ impl Forge for Api {
         &self,
         request: Request<rpc::RegisterProviderIpSourceRequest>,
     ) -> Result<Response<rpc::ProviderIpBlock>, Status> {
-        crate::handlers::provider_ip_block::register_source(self, request).await
+        crate::handlers::provider_ip_block::register_source(self, request)
+            .await
+            .map_err(Into::into)
     }
 
     async fn delete_provider_ip_source(
         &self,
         request: Request<rpc::DeleteProviderIpSourceRequest>,
     ) -> Result<Response<()>, Status> {
-        crate::handlers::provider_ip_block::delete_source(self, request).await
+        crate::handlers::provider_ip_block::delete_source(self, request)
+            .await
+            .map_err(Into::into)
     }
 
     async fn create_provider_ip_allocation(
         &self,
         request: Request<rpc::CreateProviderIpAllocationRequest>,
     ) -> Result<Response<rpc::ProviderIpBlockList>, Status> {
-        crate::handlers::provider_ip_block::create_allocation(self, request).await
+        crate::handlers::provider_ip_block::create_allocation(self, request)
+            .await
+            .map_err(Into::into)
     }
 
     async fn import_provider_ip_allocations(
         &self,
         request: Request<rpc::ImportProviderIpAllocationsRequest>,
     ) -> Result<Response<rpc::ProviderIpBlockList>, Status> {
-        crate::handlers::provider_ip_block::import_allocations(self, request).await
+        crate::handlers::provider_ip_block::import_allocations(self, request)
+            .await
+            .map_err(Into::into)
     }
 
     async fn resize_provider_ip_grant(
         &self,
         request: Request<rpc::ResizeProviderIpGrantRequest>,
     ) -> Result<Response<rpc::ProviderIpBlock>, Status> {
-        crate::handlers::provider_ip_block::resize(self, request).await
+        crate::handlers::provider_ip_block::resize(self, request)
+            .await
+            .map_err(Into::into)
     }
 
     async fn delete_provider_ip_allocation(
         &self,
         request: Request<rpc::DeleteProviderIpAllocationRequest>,
     ) -> Result<Response<()>, Status> {
-        crate::handlers::provider_ip_block::delete_allocation(self, request).await
+        crate::handlers::provider_ip_block::delete_allocation(self, request)
+            .await
+            .map_err(Into::into)
     }
 
     async fn find_provider_ip_block_ids(
         &self,
         request: Request<rpc::ProviderIpBlockSearchFilter>,
     ) -> Result<Response<rpc::ProviderIpBlockIdList>, Status> {
-        crate::handlers::provider_ip_block::find_ids(self, request).await
+        crate::handlers::provider_ip_block::find_ids(self, request)
+            .await
+            .map_err(Into::into)
     }
 
     async fn find_provider_ip_blocks_by_ids(
         &self,
         request: Request<rpc::ProviderIpBlockIdList>,
     ) -> Result<Response<rpc::ProviderIpBlockList>, Status> {
-        crate::handlers::provider_ip_block::find_by_ids(self, request).await
+        crate::handlers::provider_ip_block::find_by_ids(self, request)
+            .await
+            .map_err(Into::into)
     }
 
     async fn create_network_segment_from_ip_block(

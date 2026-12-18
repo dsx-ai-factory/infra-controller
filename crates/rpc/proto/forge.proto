@@ -130,7 +130,8 @@ service Forge {
   rpc CreateSitePrefix(SitePrefixCreationRequest) returns (SitePrefix);
   rpc UpdateSitePrefix(SitePrefixUpdateRequest) returns (SitePrefix);
   rpc DeleteSitePrefix(SitePrefixDeletionRequest) returns (SitePrefixDeletionResult);
-  // Register a manual source or attach its stable ID to the matching operator SitePrefix.
+  // Register a manual source or attach its stable ID to a Ready operator SitePrefix.
+  // For a draining SitePrefix, supply the source together with its retained allocations in import.
   rpc RegisterProviderIpSource(RegisterProviderIpSourceRequest) returns (ProviderIpBlock);
   // Release an unused manual source. Repeating a successful delete succeeds.
   rpc DeleteProviderIpSource(DeleteProviderIpSourceRequest) returns (google.protobuf.Empty);
@@ -13618,7 +13619,7 @@ message CreateProviderIpAllocationRequest {
   common.UUID allocation_id = 1;
   string tenant_organization_id = 2;
   // Complete, non-empty set of IP constraints, one per source. All succeed or
-  // fail together. Replaying an identical request returns the persisted grants.
+  // fail together. Replaying the original selection after resize returns the current grants.
   repeated ProviderIpGrantRequest grants = 3;
 }
 
@@ -13627,7 +13628,12 @@ message CreateProviderIpAllocationRequest {
 // Only explicitly listed Subnets and VPC Prefixes acquire a grant association.
 // Other retained prefixes still occupy space. An operator root may be draining.
 message ImportProviderIpAllocationsRequest {
+  // Allocation IDs must be distinct within this batch.
   repeated CreateProviderIpAllocationRequest allocations = 1;
+  // Optional, distinct source registrations for grants in this batch. Register these in the
+  // import transaction when restoring a draining operator root. If any source,
+  // grant, or child cannot be restored, the entire request rolls back.
+  repeated RegisterProviderIpSourceRequest sources = 2;
 }
 
 message ResizeProviderIpGrantRequest {
@@ -13635,6 +13641,7 @@ message ResizeProviderIpGrantRequest {
   string tenant_organization_id = 2;
   // Compare against the current CIDR before changing an unused grant.
   string expected_prefix = 3;
+  // Required. Omission returns INVALID_ARGUMENT.
   optional uint32 prefix_length = 4;
 }
 

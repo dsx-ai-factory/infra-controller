@@ -13,6 +13,7 @@ use carbide_uuid::vpc::{VpcId, VpcPrefixId};
 use ipnetwork::IpNetwork;
 use model::provider_ip_block::{
     AllocationRequest, GrantRequest, PrefixSelection, ProviderIpBlock, ProviderIpRoutingType,
+    SourceRegistration,
 };
 use model::site_prefix::{SitePrefixAuthority, SitePrefixLifecycleState};
 use sqlx::PgConnection;
@@ -52,7 +53,7 @@ pub async fn find_by_ids(
     conn: impl DbReader<'_>,
     ids: &[Uuid],
 ) -> DatabaseResult<Vec<ProviderIpBlock>> {
-    let sql = "SELECT b.id, b.prefix, root.routing_type, root.prefix AS root_prefix, root.site_prefix_id AS root_site_prefix_id,
+    let sql = "SELECT b.id, b.prefix, b.initial_prefix, b.selected_by_length, root.routing_type, root.prefix AS root_prefix, root.site_prefix_id AS root_site_prefix_id,
         b.site_prefix_id, b.parent_id, b.tenant_organization_id, b.allocation_id, b.allocation_constraint_id, b.constraint_type
         FROM provider_ip_blocks b JOIN provider_ip_blocks root ON root.parent_id IS NULL AND b.prefix <<= root.prefix
         WHERE b.id = ANY($1) ORDER BY b.id";
@@ -108,31 +109,48 @@ async fn check_site_prefix(
     Ok(())
 }
 
-fn conflict(id: Uuid) -> DatabaseError {
-    DatabaseError::AlreadyFoundError {
-        kind: "provider IP block",
-        id: id.to_string(),
-    }
+fn write_error(sql: &str, id: Uuid, prefix: IpNetwork, error: sqlx::Error) -> DatabaseError {
+    let reason = match error.as_database_error().and_then(|e| e.constraint()) {
+        Some("provider_ip_blocks_root_overlap" | "provider_ip_blocks_sibling_overlap") => {
+            format!("provider prefix {prefix} overlaps an existing block")
+        }
+        Some("provider_ip_blocks_allocation_constraint_id_key") => format!(
+            "allocation constraint for provider IP block {id} already belongs to another grant"
+        ),
+        Some("provider_ip_blocks_site_prefix_id_key") => {
+            "operator SitePrefix already belongs to another provider source".into()
+        }
+        Some("provider_ip_blocks_pkey" | "provider_ip_blocks_id_prefix_key") => {
+            format!("provider IP block {id} already exists")
+        }
+        Some("provider_ip_blocks_allocation_id_parent_id_key") => {
+            "allocation already has a grant from this source".into()
+        }
+        _ => return DatabaseError::query(sql, error),
+    };
+    DatabaseError::FailedPrecondition(reason)
 }
 
-fn write_error(sql: &str, id: Uuid, error: sqlx::Error) -> DatabaseError {
-    if let Some(e) = error.as_database_error()
-        && (e.is_unique_violation() || e.code().as_deref() == Some("23P01"))
-    {
-        return conflict(id);
-    }
-    DatabaseError::query(sql, error)
-}
-
-/// Register a provider root or link an existing manual source to its matching operator SitePrefix.
-/// Replaying the same registration preserves the source ID and its grants.
+/// Register a manual source or link it to a Ready operator SitePrefix.
+/// Use import to register a draining root with its retained grants.
 pub async fn register_source(
     conn: &mut PgConnection,
-    id: Uuid,
-    prefix: IpNetwork,
-    routing: ProviderIpRoutingType,
-    site_prefix: Option<SitePrefixId>,
+    source: &SourceRegistration,
 ) -> DatabaseResult<ProviderIpBlock> {
+    persist_source(conn, source, Admission::New).await
+}
+
+async fn persist_source(
+    conn: &mut PgConnection,
+    source: &SourceRegistration,
+    admission: Admission,
+) -> DatabaseResult<ProviderIpBlock> {
+    let SourceRegistration {
+        id,
+        prefix,
+        routing_type: routing,
+        site_prefix_id: site_prefix,
+    } = *source;
     if site_prefix.is_some() {
         // REST derives operator routing from containment of the whole CIDR in
         // RFC 1918 or RFC 4193 space when rebuilding its SitePrefix inventory.
@@ -151,6 +169,7 @@ pub async fn register_source(
             )));
         }
     }
+    check_site_prefix(conn, site_prefix, prefix, admission).await?;
     if let Some(existing) = find_by_ids(&mut *conn, &[id]).await?.pop() {
         if existing.parent_id.is_some()
             || existing.prefix != prefix
@@ -159,21 +178,21 @@ pub async fn register_source(
                 && existing.site_prefix_id.is_some()
                 && site_prefix != existing.site_prefix_id)
         {
-            return Err(conflict(id));
+            return Err(DatabaseError::FailedPrecondition(format!(
+                "provider IP block {id} conflicts with the registered source"
+            )));
         }
         if site_prefix.is_none() || existing.site_prefix_id == site_prefix {
             return Ok(existing);
         }
-        check_site_prefix(conn, site_prefix, prefix, Admission::Retained).await?;
         let sql = "UPDATE provider_ip_blocks SET site_prefix_id = $2 WHERE id = $1";
         sqlx::query(sql)
             .bind(id)
             .bind(site_prefix)
             .execute(&mut *conn)
             .await
-            .map_err(|e| write_error(sql, id, e))?;
+            .map_err(|e| write_error(sql, id, prefix, e))?;
     } else {
-        check_site_prefix(conn, site_prefix, prefix, Admission::Retained).await?;
         let sql = "INSERT INTO provider_ip_blocks (id, prefix, routing_type, site_prefix_id) VALUES ($1,$2,$3,$4)";
         sqlx::query(sql)
             .bind(id)
@@ -182,7 +201,7 @@ pub async fn register_source(
             .bind(site_prefix)
             .execute(&mut *conn)
             .await
-            .map_err(|e| write_error(sql, id, e))?;
+            .map_err(|e| write_error(sql, id, prefix, e))?;
     }
     block(&mut *conn, id).await
 }
@@ -360,8 +379,8 @@ async fn create_grant(
     let mut used = child_prefixes(&mut *conn, source.id, None).await?;
     used.extend(occupied_prefixes(&mut *conn, source.prefix, admission, &[]).await?);
     let prefix = select(source.prefix, request.selection, used)?;
-    let sql = "INSERT INTO provider_ip_blocks (id, parent_id, parent_prefix, prefix, allocation_id, allocation_constraint_id, tenant_organization_id, constraint_type)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8)";
+    let sql = "INSERT INTO provider_ip_blocks (id, parent_id, parent_prefix, prefix, allocation_id, allocation_constraint_id, tenant_organization_id, constraint_type, initial_prefix, selected_by_length)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$4,$9)";
     sqlx::query(sql)
         .bind(request.id)
         .bind(source.id)
@@ -371,9 +390,13 @@ async fn create_grant(
         .bind(request.constraint_id)
         .bind(tenant)
         .bind(request.constraint_type)
+        .bind(
+            (admission == Admission::New)
+                .then_some(matches!(request.selection, PrefixSelection::Length(_))),
+        )
         .execute(&mut *conn)
         .await
-        .map_err(|e| write_error(sql, request.id, e))?;
+        .map_err(|e| write_error(sql, request.id, prefix, e))?;
     Ok(())
 }
 
@@ -438,6 +461,29 @@ async fn adopt_consumers(conn: &mut PgConnection, grant: &GrantRequest) -> Datab
     Ok(())
 }
 
+// Import describes the current retained CIDR. Create replays the original request,
+// including its selector kind when Core saw the original create.
+fn selection_matches(
+    block: &ProviderIpBlock,
+    selection: PrefixSelection,
+    admission: Admission,
+) -> bool {
+    if admission == Admission::Retained {
+        return matches!(selection, PrefixSelection::Exact(prefix) if prefix == block.prefix);
+    }
+    let Some(initial) = block.initial_prefix else {
+        return false;
+    };
+    match selection {
+        PrefixSelection::Length(length) => {
+            block.selected_by_length != Some(false) && initial.prefix() == length
+        }
+        PrefixSelection::Exact(prefix) => {
+            block.selected_by_length != Some(true) && initial == prefix
+        }
+    }
+}
+
 async fn persist_allocation(
     conn: &mut PgConnection,
     request: &AllocationRequest,
@@ -459,17 +505,13 @@ async fn persist_allocation(
                             || b.constraint_type == r.constraint_type
                             || b.constraint_type.is_none())
                         && b.tenant_organization_id.as_deref() == Some(tenant)
-                        && match r.selection {
-                            PrefixSelection::Length(n) => n == b.prefix.prefix(),
-                            PrefixSelection::Exact(p) => p == b.prefix,
-                        }
+                        && selection_matches(b, r.selection, admission)
                 })
             })
         {
-            return Err(DatabaseError::AlreadyFoundError {
-                kind: "provider IP allocation",
-                id: allocation.to_string(),
-            });
+            return Err(DatabaseError::FailedPrecondition(format!(
+                "provider IP allocation {allocation} conflicts with the persisted grants"
+            )));
         }
         // A retry can reach a newer Core replica after an older writer omitted the type.
         for row in &mut existing {
@@ -505,7 +547,7 @@ async fn persist_allocation(
 }
 
 /// Reserve unoccupied space for every requested grant in the caller's transaction.
-/// A retry with the same Allocation and grants returns their original identities and CIDRs.
+/// A retry with the same Allocation and grants returns their stable identities and current CIDRs.
 pub async fn create_allocation(
     conn: &mut PgConnection,
     request: &AllocationRequest,
@@ -514,12 +556,17 @@ pub async fn create_allocation(
 }
 
 /// Restore complete Allocations in parent-before-child order in the caller's transaction.
+/// Register supplied sources before their grants under the same lock.
 /// Supply exact CIDRs and original REST child IDs. Binding fails if a listed child
 /// belongs to another tenant or falls outside the grant's undelegated space.
 pub async fn import_allocations(
     conn: &mut PgConnection,
     requests: &[AllocationRequest],
+    sources: &[SourceRegistration],
 ) -> DatabaseResult<Vec<ProviderIpBlock>> {
+    for source in sources {
+        persist_source(conn, source, Admission::Retained).await?;
+    }
     let mut rows = Vec::new();
     for r in requests {
         rows.extend(persist_allocation(conn, r, Admission::Retained).await?);
@@ -591,7 +638,7 @@ pub async fn resize(
         .bind(prefix)
         .execute(&mut *conn)
         .await
-        .map_err(|e| write_error(sql, id, e))?;
+        .map_err(|e| write_error(sql, id, prefix, e))?;
     block(&mut *conn, id).await
 }
 

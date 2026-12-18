@@ -3406,7 +3406,7 @@ async fn provider_grant_preserves_tenant_managed_prefix_ownership(
     pool: PgPool,
 ) -> eyre::Result<()> {
     use model::provider_ip_block::{
-        AllocationRequest, GrantRequest, PrefixSelection, ProviderIpRoutingType,
+        AllocationRequest, GrantRequest, PrefixSelection, ProviderIpRoutingType, SourceRegistration,
     };
 
     let env = create_test_env_with_overrides(pool, tenant_prefix_overlap_overrides(true)).await;
@@ -3451,10 +3451,12 @@ async fn provider_grant_preserves_tenant_managed_prefix_ownership(
     let source = uuid::Uuid::new_v4();
     db::provider_ip_block::register_source(
         &mut txn,
-        source,
-        prefix,
-        ProviderIpRoutingType::DatacenterOnly,
-        None,
+        &SourceRegistration {
+            id: source,
+            prefix,
+            routing_type: ProviderIpRoutingType::DatacenterOnly,
+            site_prefix_id: None,
+        },
     )
     .await?;
     let allocation = uuid::Uuid::new_v4();
@@ -3474,6 +3476,7 @@ async fn provider_grant_preserves_tenant_managed_prefix_ownership(
                 existing_vpc_prefix_ids: Vec::new(),
             }],
         }],
+        &[],
     )
     .await?;
     txn.commit().await?;
@@ -3517,6 +3520,13 @@ async fn provider_grant_preserves_tenant_managed_prefix_ownership(
         db::provider_ip_block::find_ids(&mut *txn, None, None, Some(direct), None)
             .await?
             .is_empty()
+    );
+    let retained = db::vpc_prefix::get_for_allocation_by_ids(&mut *txn, &[before, after]).await?;
+    assert_eq!(retained.len(), 2);
+    assert!(
+        retained
+            .iter()
+            .all(|prefix| prefix.site_prefix_id == Some(site))
     );
     for id in [before, after] {
         assert!(

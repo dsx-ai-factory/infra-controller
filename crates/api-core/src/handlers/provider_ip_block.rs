@@ -9,7 +9,7 @@ use ipnetwork::IpNetwork;
 use itertools::Itertools;
 use model::provider_ip_block::{
     AllocationRequest, GrantRequest, PrefixSelection, ProviderIpBlock, ProviderIpConstraintType,
-    ProviderIpRoutingType,
+    ProviderIpRoutingType, SourceRegistration,
 };
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
@@ -110,12 +110,7 @@ fn list(rows: Vec<ProviderIpBlock>) -> rpc::ProviderIpBlockList {
     }
 }
 
-pub(crate) async fn register_source(
-    api: &Api,
-    request: Request<rpc::RegisterProviderIpSourceRequest>,
-) -> Result<Response<rpc::ProviderIpBlock>, Status> {
-    log_request_data(&request);
-    let r = request.into_inner();
+fn parse_source(r: rpc::RegisterProviderIpSourceRequest) -> CarbideResult<SourceRegistration> {
     let id = required_uuid(r.id, "source ID")?;
     let prefix = cidr(&r.prefix)?;
     let routing = match rpc::ProviderIpRoutingType::try_from(r.routing_type) {
@@ -124,12 +119,26 @@ pub(crate) async fn register_source(
         _ => {
             return Err(CarbideError::InvalidArgument(
                 "provider IP routing type is required".into(),
-            )
-            .into());
+            ));
         }
     };
+    Ok(SourceRegistration {
+        id,
+        prefix,
+        routing_type: routing,
+        site_prefix_id: r.site_prefix_id,
+    })
+}
+
+pub(crate) async fn register_source(
+    api: &Api,
+    request: Request<rpc::RegisterProviderIpSourceRequest>,
+) -> CarbideResult<Response<rpc::ProviderIpBlock>> {
+    log_request_data(&request);
+    let r = request.into_inner();
+    let source = parse_source(r)?;
     let mut txn = super::tenant_prefix_overlap::begin_locked(api).await?;
-    let source = blocks::register_source(&mut txn, id, prefix, routing, r.site_prefix_id).await?;
+    let source = blocks::register_source(&mut txn, &source).await?;
     txn.commit().await?;
     Ok(Response::new(to_rpc(source)))
 }
@@ -137,7 +146,7 @@ pub(crate) async fn register_source(
 pub(crate) async fn delete_source(
     api: &Api,
     request: Request<rpc::DeleteProviderIpSourceRequest>,
-) -> Result<Response<()>, Status> {
+) -> CarbideResult<Response<()>> {
     log_request_data(&request);
     let id = required_uuid(request.into_inner().id, "source ID")?;
     let mut txn = super::tenant_prefix_overlap::begin_locked(api).await?;
@@ -149,7 +158,7 @@ pub(crate) async fn delete_source(
 pub(crate) async fn create_allocation(
     api: &Api,
     request: Request<rpc::CreateProviderIpAllocationRequest>,
-) -> Result<Response<rpc::ProviderIpBlockList>, Status> {
+) -> CarbideResult<Response<rpc::ProviderIpBlockList>> {
     log_request_data(&request);
     let r = parse_allocation(request.into_inner())?;
     if r.grants
@@ -158,8 +167,7 @@ pub(crate) async fn create_allocation(
     {
         return Err(CarbideError::InvalidArgument(
             "existing child IDs are only accepted during import".into(),
-        )
-        .into());
+        ));
     }
     let mut txn = super::tenant_prefix_overlap::begin_locked(api).await?;
     let rows = blocks::create_allocation(&mut txn, &r).await?;
@@ -170,10 +178,10 @@ pub(crate) async fn create_allocation(
 pub(crate) async fn import_allocations(
     api: &Api,
     request: Request<rpc::ImportProviderIpAllocationsRequest>,
-) -> Result<Response<rpc::ProviderIpBlockList>, Status> {
+) -> CarbideResult<Response<rpc::ProviderIpBlockList>> {
     log_request_data(&request);
-    let requests = request
-        .into_inner()
+    let batch = request.into_inner();
+    let requests = batch
         .allocations
         .into_iter()
         .map(parse_allocation)
@@ -186,11 +194,33 @@ pub(crate) async fn import_allocations(
     {
         return Err(CarbideError::InvalidArgument(
             "import requires existing allocations with exact CIDRs".into(),
-        )
-        .into());
+        ));
+    }
+    if !requests.iter().map(|r| r.id).all_unique() {
+        return Err(CarbideError::InvalidArgument(
+            "duplicate allocation ID in import".into(),
+        ));
+    }
+    let sources = batch
+        .sources
+        .into_iter()
+        .map(parse_source)
+        .collect::<Result<Vec<_>, _>>()?;
+    if !sources.is_empty() {
+        let grant_sources: HashSet<_> = requests
+            .iter()
+            .flat_map(|r| r.grants.iter().map(|g| g.source_id))
+            .collect();
+        if !sources.iter().map(|s| s.id).all_unique()
+            || sources.iter().any(|s| !grant_sources.contains(&s.id))
+        {
+            return Err(CarbideError::InvalidArgument(
+                "import sources must be distinct and fund grants in this batch".into(),
+            ));
+        }
     }
     let mut txn = super::tenant_prefix_overlap::begin_locked(api).await?;
-    let rows = blocks::import_allocations(&mut txn, &requests).await?;
+    let rows = blocks::import_allocations(&mut txn, &requests, &sources).await?;
     txn.commit().await?;
     Ok(Response::new(list(rows)))
 }
@@ -255,7 +285,7 @@ fn parse_allocation(r: rpc::CreateProviderIpAllocationRequest) -> CarbideResult<
 pub(crate) async fn resize(
     api: &Api,
     request: Request<rpc::ResizeProviderIpGrantRequest>,
-) -> Result<Response<rpc::ProviderIpBlock>, Status> {
+) -> CarbideResult<Response<rpc::ProviderIpBlock>> {
     log_request_data(&request);
     let r = request.into_inner();
     let id = required_uuid(r.id, "grant ID")?;
@@ -273,7 +303,7 @@ pub(crate) async fn resize(
 pub(crate) async fn delete_allocation(
     api: &Api,
     request: Request<rpc::DeleteProviderIpAllocationRequest>,
-) -> Result<Response<()>, Status> {
+) -> CarbideResult<Response<()>> {
     log_request_data(&request);
     let r = request.into_inner();
     let id = required_uuid(r.allocation_id, "allocation ID")?;
@@ -286,7 +316,7 @@ pub(crate) async fn delete_allocation(
 pub(crate) async fn find_ids(
     api: &Api,
     request: Request<rpc::ProviderIpBlockSearchFilter>,
-) -> Result<Response<rpc::ProviderIpBlockIdList>, Status> {
+) -> CarbideResult<Response<rpc::ProviderIpBlockIdList>> {
     log_request_data(&request);
     let r = request.into_inner();
     let allocation = r
@@ -309,20 +339,19 @@ pub(crate) async fn find_ids(
 pub(crate) async fn find_by_ids(
     api: &Api,
     request: Request<rpc::ProviderIpBlockIdList>,
-) -> Result<Response<rpc::ProviderIpBlockList>, Status> {
+) -> CarbideResult<Response<rpc::ProviderIpBlockList>> {
     log_request_data(&request);
     let ids = request.into_inner().ids;
     let limit = api.runtime_config.max_find_by_ids as usize;
     if ids.is_empty() {
-        return Err(
-            CarbideError::InvalidArgument("at least one ID must be provided".into()).into(),
-        );
+        return Err(CarbideError::InvalidArgument(
+            "at least one ID must be provided".into(),
+        ));
     }
     if ids.len() > limit {
         return Err(CarbideError::InvalidArgument(format!(
             "no more than {limit} IDs can be accepted"
-        ))
-        .into());
+        )));
     }
     let ids = ids
         .into_iter()

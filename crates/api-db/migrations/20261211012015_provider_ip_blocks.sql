@@ -10,11 +10,13 @@ CREATE TABLE provider_ip_blocks (
     parent_id uuid,
     parent_prefix cidr,
     tenant_organization_id text REFERENCES tenants(organization_id) ON DELETE RESTRICT,
+    initial_prefix cidr,
+    selected_by_length boolean,
     allocation_id uuid,
     allocation_constraint_id uuid UNIQUE,
     CHECK (
-        (parent_id IS NULL AND routing_type IS NOT NULL AND num_nonnulls(tenant_organization_id, allocation_id, allocation_constraint_id) = 0)
-        OR (parent_id IS NOT NULL AND site_prefix_id IS NULL AND routing_type IS NULL
+        (parent_id IS NULL AND routing_type IS NOT NULL AND num_nonnulls(tenant_organization_id, allocation_id, allocation_constraint_id, initial_prefix, selected_by_length) = 0)
+        OR (parent_id IS NOT NULL AND initial_prefix IS NOT NULL AND site_prefix_id IS NULL AND routing_type IS NULL
             AND num_nonnulls(tenant_organization_id, allocation_id, allocation_constraint_id) = 3)
     ),
     UNIQUE (allocation_id, parent_id),

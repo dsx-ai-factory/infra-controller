@@ -2171,8 +2171,8 @@ mod tests {
         let grant_id = uuid::Uuid::new_v4();
         sqlx::query(
             "INSERT INTO provider_ip_blocks
-             (id, allocation_id, allocation_constraint_id, parent_id, parent_prefix, tenant_organization_id, prefix)
-             VALUES ($1, gen_random_uuid(), gen_random_uuid(), $2, $3, 'grant-tenant', $3)",
+             (id, allocation_id, allocation_constraint_id, parent_id, parent_prefix, tenant_organization_id, prefix, initial_prefix)
+             VALUES ($1, gen_random_uuid(), gen_random_uuid(), $2, $3, 'grant-tenant', $3, $3)",
         )
         .bind(grant_id)
         .bind(source)

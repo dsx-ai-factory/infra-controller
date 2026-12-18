@@ -94,9 +94,12 @@ async fn provider_ip_allocation_recovers_identity_and_retries_atomically(pool: s
         constraint_id: Some(id()),
         ..spec
     });
-    api.create_provider_ip_allocation(Request::new(invalid))
+    let missing = api
+        .create_provider_ip_allocation(Request::new(invalid))
         .await
         .unwrap_err();
+    assert_eq!(missing.code(), Code::NotFound);
+    assert!(missing.metadata().contains_key("nico-error-code"));
     let filter = pb::ProviderIpBlockSearchFilter {
         allocation_id: Some(allocation.clone()),
         ..Default::default()
@@ -478,6 +481,21 @@ async fn allocated_subnet_and_vpc_prefix_share_space_and_recover_the_grant(pool:
         .await
         .unwrap_err();
     assert_eq!(error.code(), Code::ResourceExhausted);
+    // Fill the remaining admissible /30s before checking duplicate-ID precedence.
+    for cidr in ["192.0.4.132/30", "192.0.4.136/29", "192.0.4.144/28"] {
+        api.create_vpc_prefix_from_ip_block(reserve(Value::ExactPrefix(cidr.into())))
+            .await
+            .unwrap();
+    }
+    let mut fresh = create_segment.clone();
+    fresh.segment.as_mut().unwrap().id = Some(carbide_uuid::network::NetworkSegmentId::new());
+    assert_eq!(
+        api.create_network_segment_from_ip_block(Request::new(fresh))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::ResourceExhausted
+    );
     // Even after the segment is soft-deleted, a lost create reply must be
     // distinguishable from a new request for an exhausted prefix.
     assert_eq!(
@@ -903,6 +921,7 @@ async fn import_adopts_a_legacy_vpc_prefix_only_for_its_owner(pool: PgPool) {
     let wrong = api
         .import_provider_ip_allocations(Request::new(pb::ImportProviderIpAllocationsRequest {
             allocations: vec![wrong_owner],
+            ..Default::default()
         }))
         .await
         .unwrap_err();
@@ -921,6 +940,7 @@ async fn import_adopts_a_legacy_vpc_prefix_only_for_its_owner(pool: PgPool) {
         let err = api
             .import_provider_ip_allocations(Request::new(pb::ImportProviderIpAllocationsRequest {
                 allocations: vec![duplicate],
+                ..Default::default()
             }))
             .await
             .unwrap_err();
@@ -937,7 +957,41 @@ async fn import_adopts_a_legacy_vpc_prefix_only_for_its_owner(pool: PgPool) {
     leaf.grants[0].existing_subnet_ids = vec![direct.id.unwrap()];
     let batch = pb::ImportProviderIpAllocationsRequest {
         allocations: vec![parent, leaf.clone()],
+        ..Default::default()
     };
+    let missing = carbide_uuid::vpc::VpcPrefixId::new();
+    let mut invalid = batch.clone();
+    invalid.allocations[1].grants[0]
+        .existing_vpc_prefix_ids
+        .push(missing);
+    let err = api
+        .import_provider_ip_allocations(Request::new(invalid))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    assert!(err.message().contains(&missing.to_string()));
+    let leaf_id = leaf.grants[0].id.clone().unwrap();
+    let missing_grants = api
+        .find_provider_ip_blocks_by_ids(Request::new(pb::ProviderIpBlockIdList {
+            ids: vec![parent_id.clone(), leaf_id.clone()],
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(missing_grants.blocks.is_empty());
+    let subnet_filter = pb::ProviderIpBlockSearchFilter {
+        network_segment_id: direct.id,
+        ..Default::default()
+    };
+    assert!(
+        api.find_provider_ip_block_ids(Request::new(subnet_filter.clone()))
+            .await
+            .unwrap()
+            .into_inner()
+            .ids
+            .is_empty()
+    );
+
     let restored = api
         .import_provider_ip_allocations(Request::new(batch.clone()))
         .await
@@ -950,11 +1004,63 @@ async fn import_adopts_a_legacy_vpc_prefix_only_for_its_owner(pool: PgPool) {
             .into_inner(),
         restored
     );
+    // Imported snapshots have an exact CIDR but no record of REST's create selector.
+    let mut create = leaf.clone();
+    create.grants[0].selection.as_mut().unwrap().value = Some(Value::PrefixLength(25));
+    create.grants[0].existing_vpc_prefix_ids.clear();
+    create.grants[0].existing_subnet_ids.clear();
+    assert_eq!(
+        api.create_provider_ip_allocation(Request::new(create))
+            .await
+            .unwrap()
+            .into_inner()
+            .blocks[0]
+            .id,
+        Some(leaf_id.clone())
+    );
     let mut typed = pb::ImportProviderIpAllocationsRequest {
         allocations: vec![leaf.clone()],
+        ..Default::default()
     };
     typed.allocations[0].grants[0].constraint_type =
         pb::ProviderIpConstraintType::Preemptible.into();
+    let mut invalid = typed.clone();
+    invalid.allocations[0].grants[0]
+        .existing_vpc_prefix_ids
+        .push(missing);
+    let err = api
+        .import_provider_ip_allocations(Request::new(invalid))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    assert!(err.message().contains(&missing.to_string()));
+    let unchanged = api
+        .find_provider_ip_blocks_by_ids(Request::new(pb::ProviderIpBlockIdList {
+            ids: vec![leaf_id.clone()],
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        unchanged.blocks[0].constraint_type(),
+        pb::ProviderIpConstraintType::Unspecified
+    );
+    for filter in [
+        subnet_filter,
+        pb::ProviderIpBlockSearchFilter {
+            vpc_prefix_id: legacy.id,
+            ..Default::default()
+        },
+    ] {
+        assert_eq!(
+            api.find_provider_ip_block_ids(Request::new(filter))
+                .await
+                .unwrap()
+                .into_inner()
+                .ids,
+            vec![leaf_id.clone()]
+        );
+    }
     let completed = api
         .import_provider_ip_allocations(Request::new(typed.clone()))
         .await
@@ -1144,9 +1250,276 @@ async fn operator_adoption_preserves_grants_and_retirement_stops_new_allocations
     let imported = api
         .import_provider_ip_allocations(Request::new(pb::ImportProviderIpAllocationsRequest {
             allocations: vec![retained],
+            ..Default::default()
         }))
         .await
         .unwrap()
         .into_inner();
     assert_eq!(imported.blocks[0].prefix, "10.36.0.128/26");
+}
+
+#[sqlx_test]
+async fn create_replay_uses_the_original_selection_after_resize(pool: PgPool) {
+    let harness = TestHarness::builder(pool).build().await;
+    let api = harness.api();
+    let owner = "resize-owner";
+    tenant(api, owner).await;
+    let root = source(api, "10.22.0.0/24").await;
+    for (original, changed) in [
+        (Value::PrefixLength(25), Value::PrefixLength(26)),
+        (
+            Value::ExactPrefix("10.22.0.128/25".into()),
+            Value::ExactPrefix("10.22.0.64/26".into()),
+        ),
+    ] {
+        let request = allocation(owner, &root, original);
+        let grant = api
+            .create_provider_ip_allocation(Request::new(request.clone()))
+            .await
+            .unwrap()
+            .into_inner()
+            .blocks
+            .remove(0);
+        let changed_kind = match request.grants[0]
+            .selection
+            .as_ref()
+            .unwrap()
+            .value
+            .as_ref()
+            .unwrap()
+        {
+            Value::PrefixLength(_) => Value::ExactPrefix(grant.prefix.clone()),
+            Value::ExactPrefix(_) => Value::PrefixLength(25),
+        };
+        let mut altered = request.clone();
+        altered.grants[0].selection.as_mut().unwrap().value = Some(changed_kind);
+        assert_eq!(
+            api.create_provider_ip_allocation(Request::new(altered))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::FailedPrecondition
+        );
+        let resized = api
+            .resize_provider_ip_grant(Request::new(pb::ResizeProviderIpGrantRequest {
+                id: grant.id,
+                tenant_organization_id: owner.into(),
+                expected_prefix: grant.prefix,
+                prefix_length: Some(26),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            api.create_provider_ip_allocation(Request::new(request.clone()))
+                .await
+                .unwrap()
+                .into_inner()
+                .blocks,
+            std::slice::from_ref(&resized)
+        );
+        let mut snapshot = request.clone();
+        snapshot.grants[0].selection.as_mut().unwrap().value =
+            Some(Value::ExactPrefix(resized.prefix.clone()));
+        assert_eq!(
+            api.import_provider_ip_allocations(Request::new(
+                pb::ImportProviderIpAllocationsRequest {
+                    allocations: vec![snapshot],
+                    ..Default::default()
+                }
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .blocks,
+            [resized]
+        );
+        let mut altered = request;
+        altered.grants[0].selection.as_mut().unwrap().value = Some(changed);
+        let error = api
+            .create_provider_ip_allocation(Request::new(altered))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::FailedPrecondition);
+        assert!(error.metadata().contains_key("nico-error-code"));
+    }
+}
+
+#[sqlx_test]
+async fn duplicate_allocation_in_an_import_fails_before_persisting_either_copy(pool: PgPool) {
+    let harness = TestHarness::builder(pool).build().await;
+    let api = harness.api();
+    let owner = "duplicate-owner";
+    tenant(api, owner).await;
+    let root = source(api, "10.22.0.0/24").await;
+    let original = allocation(owner, &root, Value::ExactPrefix("10.22.0.0/25".into()));
+    let id = original.grants[0].id.clone().unwrap();
+    let mut typed = original.clone();
+    typed.grants[0].constraint_type = pb::ProviderIpConstraintType::Reserved.into();
+    let err = api
+        .import_provider_ip_allocations(Request::new(pb::ImportProviderIpAllocationsRequest {
+            allocations: vec![original, typed],
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert!(
+        api.find_provider_ip_blocks_by_ids(Request::new(pb::ProviderIpBlockIdList {
+            ids: vec![id]
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .blocks
+        .is_empty()
+    );
+}
+
+#[sqlx_test]
+async fn import_registers_a_draining_root_with_its_first_retained_grant(pool: PgPool) {
+    let harness = TestHarness::builder(pool).build().await;
+    let api = harness.api();
+    let owner = "draining-owner";
+    tenant(api, owner).await;
+    let prefix = "10.36.0.0/24";
+    let mut txn = harness.db_txn().await;
+    db::site_prefix::reconcile_configured(&mut txn, &[prefix.parse().unwrap()])
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    let site = api
+        .find_site_prefix_ids(Request::new(pb::SitePrefixSearchFilter {
+            prefix_match: Some(prefix.into()),
+            prefix_match_type: Some(pb::PrefixMatchType::PrefixExact as i32),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .site_prefix_ids[0];
+    let mut txn = harness.db_txn().await;
+    db::site_prefix::reconcile_configured(&mut txn, &[])
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    let root = id();
+    let registration = pb::RegisterProviderIpSourceRequest {
+        id: Some(root.clone()),
+        prefix: prefix.into(),
+        routing_type: pb::ProviderIpRoutingType::DatacenterOnly.into(),
+        site_prefix_id: Some(site),
+    };
+    let req = allocation(owner, &root, Value::ExactPrefix("10.36.0.0/26".into()));
+    let batch = pb::ImportProviderIpAllocationsRequest {
+        sources: vec![registration.clone()],
+        allocations: vec![req.clone()],
+    };
+    for invalid_sources in [
+        vec![registration.clone(), registration.clone()],
+        vec![pb::RegisterProviderIpSourceRequest {
+            id: Some(id()),
+            ..registration.clone()
+        }],
+    ] {
+        let invalid = pb::ImportProviderIpAllocationsRequest {
+            sources: invalid_sources,
+            ..batch.clone()
+        };
+        let err = api
+            .import_provider_ip_allocations(Request::new(invalid))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+    }
+    let mut invalid = batch.clone();
+    invalid.allocations[0].grants[0]
+        .existing_vpc_prefix_ids
+        .push(carbide_uuid::vpc::VpcPrefixId::new());
+    let error = api
+        .import_provider_ip_allocations(Request::new(invalid))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::FailedPrecondition);
+    let read = pb::ProviderIpBlockIdList {
+        ids: vec![root.clone(), req.grants[0].id.clone().unwrap()],
+    };
+    assert!(
+        api.find_provider_ip_blocks_by_ids(Request::new(read))
+            .await
+            .unwrap()
+            .into_inner()
+            .blocks
+            .is_empty()
+    );
+    assert_eq!(
+        api.register_provider_ip_source(Request::new(registration))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+    let imported = api
+        .import_provider_ip_allocations(Request::new(batch.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(imported.blocks[0].parent_id, Some(root));
+    assert_eq!(
+        api.import_provider_ip_allocations(Request::new(batch))
+            .await
+            .unwrap()
+            .into_inner(),
+        imported
+    );
+    let mut txn = harness.db_txn().await;
+    assert!(
+        db::site_prefix::operator_managed_prefix_has_retained_children(&mut *txn, site)
+            .await
+            .unwrap()
+    );
+    txn.commit().await.unwrap();
+    api.delete_provider_ip_allocation(Request::new(pb::DeleteProviderIpAllocationRequest {
+        allocation_id: req.allocation_id,
+        tenant_organization_id: owner.into(),
+    }))
+    .await
+    .unwrap();
+    let mut txn = harness.db_txn().await;
+    assert!(
+        !db::site_prefix::operator_managed_prefix_has_retained_children(&mut *txn, site)
+            .await
+            .unwrap()
+    );
+    txn.commit().await.unwrap();
+}
+
+#[sqlx_test]
+async fn overlapping_source_registration_reports_the_conflicting_prefix(pool: PgPool) {
+    let harness = TestHarness::builder(pool).build().await;
+    let api = harness.api();
+    source(api, "10.22.0.0/24").await;
+    let attempted = id();
+    let error = api
+        .register_provider_ip_source(Request::new(pb::RegisterProviderIpSourceRequest {
+            id: Some(attempted.clone()),
+            prefix: "10.22.0.0/25".into(),
+            routing_type: pb::ProviderIpRoutingType::DatacenterOnly.into(),
+            site_prefix_id: None,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::FailedPrecondition);
+    assert!(error.message().contains("10.22.0.0/25"), "{error}");
+    assert!(error.metadata().contains_key("nico-error-code"));
+    assert!(
+        api.find_provider_ip_blocks_by_ids(Request::new(pb::ProviderIpBlockIdList {
+            ids: vec![attempted]
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .blocks
+        .is_empty()
+    );
 }

@@ -307,7 +307,8 @@ pub(super) async fn create_with_grant(
     let mut txn = super::tenant_prefix_overlap::begin_locked(api).await?;
     if let Some(id) = request.id
         && !db::get_for_allocation_by_ids(&mut *txn, &[id])
-            .await?
+            .await
+            .map_err(CarbideError::from)?
             .is_empty()
     {
         return Err(CarbideError::AlreadyFoundError {
@@ -327,7 +328,9 @@ pub(super) async fn create_with_grant(
         ),
     };
     let (prefix, site_prefix) =
-        ::db::provider_ip_block::select_for_vpc(&mut txn, grant_id, vpc, selection).await?;
+        ::db::provider_ip_block::select_for_vpc(&mut txn, grant_id, vpc, selection)
+            .await
+            .map_err(CarbideError::from)?;
     request.config = Some(rpc::VpcPrefixConfig {
         prefix: prefix.to_string(),
     });
@@ -544,7 +547,8 @@ async fn create_prefix(
                 new_prefix.config.prefix,
                 &adopted,
             )
-            .await?;
+            .await
+            .map_err(CarbideError::from)?;
             if let Some((_, Some(expected))) = inferred
                 && Some(expected) != new_prefix.site_prefix_id
             {
@@ -558,7 +562,9 @@ async fn create_prefix(
     };
     let vpc_prefix = db::persist(new_prefix, expected_vpc_version, &mut txn).await?;
     if let Some(id) = grant_id {
-        ::db::provider_ip_block::bind_vpc_prefix(&mut txn, vpc_prefix.id, id).await?;
+        ::db::provider_ip_block::bind_vpc_prefix(&mut txn, vpc_prefix.id, id)
+            .await
+            .map_err(CarbideError::from)?;
     }
     let vpc_prefix_id = vpc_prefix.id;
     let vpc_prefix_network = vpc_prefix.config.prefix;

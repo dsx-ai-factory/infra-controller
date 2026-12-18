@@ -38,6 +38,10 @@ pub struct ProviderIpBlock {
     pub id: Uuid,
     /// Canonical CIDR reserved by this block.
     pub prefix: IpNetwork,
+    /// Grant CIDR at first creation or import. Resize only updates `prefix`.
+    pub initial_prefix: Option<IpNetwork>,
+    /// Original create selector. REST imports know the CIDR but not how it was selected.
+    pub selected_by_length: Option<bool>,
     /// Routing class inherited from the root source.
     pub routing_type: ProviderIpRoutingType,
     /// Operator SitePrefix linked directly to this source, when present.
@@ -94,4 +98,16 @@ pub struct AllocationRequest {
     pub tenant: String,
     /// One requested grant for each distinct source.
     pub grants: Vec<GrantRequest>,
+}
+
+/// Stable identity and routing of a provider source to register or recover.
+pub struct SourceRegistration {
+    /// Provider IP Block identity shared with REST.
+    pub id: Uuid,
+    /// Canonical CIDR of the root.
+    pub prefix: IpNetwork,
+    /// Routing class inherited by grants.
+    pub routing_type: ProviderIpRoutingType,
+    /// Matching operator SitePrefix, absent for manual sources.
+    pub site_prefix_id: Option<SitePrefixId>,
 }
