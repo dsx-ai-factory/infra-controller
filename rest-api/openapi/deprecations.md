@@ -113,7 +113,7 @@ For single and batch rack/tray firmware updates, use `downloadCredentials` inste
 
 ### Instance
 
-- `infrastructureProviderId` query parameter on the list Instances endpoint was deprecated. Its removal was scheduled for **October 10th, 2026 0:00 UTC**; that date has passed and the parameter is still accepted and still filters by Infrastructure Provider. Use the `siteId` parameter to scope results to a specific Infrastructure Provider's Sites.
+- `infrastructureProviderId` query parameter on the list Instances endpoint was deprecated. Its removal was scheduled for **October 10th, 2026 0:00 UTC**. That date has passed, and the parameter is still accepted and still filters by Infrastructure Provider. Use the `siteId` parameter to scope results to a specific Infrastructure Provider's Sites.
 
 ### Expected Machine
 
@@ -129,19 +129,19 @@ Following deprecations were removed from the API in the recent past:
 
 ### Allocation
 
-- `ResourceTypeID` attribute on Allocation Constraint was deprecated in favor of `resourceTypeId` and was removed on **September 10th, 2026 0:00 UTC**. Please use `resourceTypeId` instead.
+- `ResourceTypeID` attribute on Allocation Constraint was deprecated in favor of `resourceTypeId` and was removed on **September 10th, 2026 0:00 UTC**. Use `resourceTypeId` instead.
 
 ### Instance Type
 
-- `id` attribute on Machine Instance Type association was deprecated in favor of `machineId` and was removed on **August 9th, 2026 0:00 UTC**. Please use `machineId` instead.
+- `id` attribute on Machine Instance Type association was deprecated in favor of `machineId` and was removed on **August 9th, 2026 0:00 UTC**. Use `machineId` instead.
 
 ### NVLink Logical Partition
 
-- `nvLinklogicalPartitionId` attribute on NVLink Interface was deprecated in favor of `nvLinkLogicalPartitionId` and was removed on **September 10th, 2026 0:00 UTC**. Please use `nvLinkLogicalPartitionId` instead.
+- `nvLinklogicalPartitionId` attribute on NVLink Interface was deprecated in favor of `nvLinkLogicalPartitionId` and was removed on **September 10th, 2026 0:00 UTC**. Use `nvLinkLogicalPartitionId` instead.
 
 ### Network Security Group
 
-- `object_id` attribute on Network Security Group propagation details was deprecated in favor of `objectId` and was removed on **September 10th, 2026 0:00 UTC**. Please use `objectId` instead.
+- `object_id` attribute on Network Security Group propagation details was deprecated in favor of `objectId` and was removed on **September 10th, 2026 0:00 UTC**. Use `objectId` instead.
 
 ### Machine
 
