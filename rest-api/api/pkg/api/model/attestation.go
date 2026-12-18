@@ -372,15 +372,14 @@ func (r *APIAttestationProfileUpdateRequest) ToProto() *corev1.UpdateAttestation
 	}
 }
 
-// APIAttestationProfileDeleteRequest deletes a profile when its version still
-// matches.
+// APIAttestationProfileDeleteRequest deletes the profile for one hardware
+// class. A class does not keep multiple versions, so deletion does
+// not take the version the caller read. Update still does.
 type APIAttestationProfileDeleteRequest struct {
 	// SiteID is the Site holding the profile
 	SiteID string `query:"siteId" json:"-"`
 	// HardwareClass comes from the request path
 	HardwareClass string `json:"-"`
-	// Version is the profile version the caller read, forwarded verbatim
-	Version *string `query:"version" json:"-"`
 	// AcknowledgeFallbackImpact must be true to delete the "any" profile
 	AcknowledgeFallbackImpact bool `query:"acknowledgeFallbackImpact" json:"-"`
 }
@@ -390,7 +389,6 @@ func (r *APIAttestationProfileDeleteRequest) Validate() error {
 	return validation.Errors{
 		"siteId":                    validation.Validate(r.SiteID, requiredUUIDRules...),
 		"hardwareClass":             validation.Validate(r.HardwareClass, requiredHardwareClassRules...),
-		"version":                   validation.Validate(r.Version, requiredVersionRules...),
 		"acknowledgeFallbackImpact": r.fallbackAcknowledgementError(),
 	}.Filter()
 }
@@ -405,7 +403,7 @@ func (r *APIAttestationProfileDeleteRequest) fallbackAcknowledgementError() erro
 
 // ToProto converts a validated request.
 func (r *APIAttestationProfileDeleteRequest) ToProto() *corev1.DeleteAttestationProfileRequest {
-	return &corev1.DeleteAttestationProfileRequest{HardwareClass: r.HardwareClass, IfVersionMatch: r.Version}
+	return &corev1.DeleteAttestationProfileRequest{HardwareClass: r.HardwareClass}
 }
 
 // APIAttestationProfileListRequest lists a Site's profiles one numbered page
@@ -468,7 +466,7 @@ func (r *APIAttestationProfileGetRequest) ToProto() *corev1.GetAttestationProfil
 type APIAttestationProfile struct {
 	// HardwareClass is the class the profile applies to
 	HardwareClass string `json:"hardwareClass"`
-	// Version identifies this revision; pass it back to update or delete the profile
+	// Version identifies this revision; pass it back when updating the profile
 	Version string `json:"version"`
 	// Selection is the attester policy
 	Selection APIAttesterSelection `json:"selection"`

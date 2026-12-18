@@ -168,43 +168,6 @@ func TestAPIAttestationProfileUpdateRequest_OpenAPISchema(t *testing.T) {
 	assert.Error(t, update.Validate(body))
 }
 
-func TestAPIAttestationProfileDeleteRequest_OpenAPISchema(t *testing.T) {
-	deleted := attestationQuerySchema(t, "delete-attestation-profile", "version")
-	assert.NoError(t, deleted.Validate("V1"))
-	assert.Error(t, deleted.Validate("V\x001"))
-	assert.Error(t, deleted.Validate(""))
-}
-
-// attestationQuerySchema compiles one query-parameter schema from the published contract.
-func attestationQuerySchema(t *testing.T, operationID, name string) *jsonschema.Schema {
-	t.Helper()
-	var document map[string]any
-	require.NoError(t, yaml.Unmarshal(openapi.Spec, &document))
-	var paramSchema any
-	for _, item := range document["paths"].(map[string]any) {
-		for _, method := range []string{"get", "post", "patch", "delete"} {
-			operation, ok := item.(map[string]any)[method].(map[string]any)
-			if !ok || operation["operationId"] != operationID {
-				continue
-			}
-			for _, param := range operation["parameters"].([]any) {
-				fields := param.(map[string]any)
-				if fields["name"] == name {
-					paramSchema = fields["schema"]
-				}
-			}
-		}
-	}
-	require.NotNil(t, paramSchema)
-	compiler := jsonschema.NewCompiler()
-	compiler.DefaultDraft(jsonschema.Draft2020)
-	const loc = "file:///attestation-query.json"
-	require.NoError(t, compiler.AddResource(loc, paramSchema))
-	schema, err := compiler.Compile(loc)
-	require.NoError(t, err)
-	return schema
-}
-
 func TestAPIAttesterSelection_OpenAPISchema(t *testing.T) {
 	request := testComponentSchema(t, "AttesterSelectionRequest")
 	response := testComponentSchema(t, "AttesterSelection")
@@ -305,11 +268,9 @@ func TestAPIAttestationProfileDeleteRequest_Validate(t *testing.T) {
 		req     APIAttestationProfileDeleteRequest
 		wantErr string
 	}{
-		{name: "valid", req: APIAttestationProfileDeleteRequest{SiteID: testAttestationSiteID, HardwareClass: "nvidia_gb200", Version: cutil.GetPtr("V1")}},
-		{name: "missing version", req: APIAttestationProfileDeleteRequest{SiteID: testAttestationSiteID, HardwareClass: "nvidia_gb200"}, wantErr: "version"},
-		{name: "decoded NUL in version", req: APIAttestationProfileDeleteRequest{SiteID: testAttestationSiteID, HardwareClass: "nvidia_gb200", Version: cutil.GetPtr("\x00")}, wantErr: "U+0000"},
-		{name: "any without acknowledgement", req: APIAttestationProfileDeleteRequest{SiteID: testAttestationSiteID, HardwareClass: AttestationAnyHardwareClass, Version: cutil.GetPtr("V1")}, wantErr: "acknowledgeFallbackImpact"},
-		{name: "any acknowledged", req: APIAttestationProfileDeleteRequest{SiteID: testAttestationSiteID, HardwareClass: AttestationAnyHardwareClass, Version: cutil.GetPtr("V1"), AcknowledgeFallbackImpact: true}},
+		{name: "valid", req: APIAttestationProfileDeleteRequest{SiteID: testAttestationSiteID, HardwareClass: "nvidia_gb200"}},
+		{name: "any without acknowledgement", req: APIAttestationProfileDeleteRequest{SiteID: testAttestationSiteID, HardwareClass: AttestationAnyHardwareClass}, wantErr: "acknowledgeFallbackImpact"},
+		{name: "any acknowledged", req: APIAttestationProfileDeleteRequest{SiteID: testAttestationSiteID, HardwareClass: AttestationAnyHardwareClass, AcknowledgeFallbackImpact: true}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

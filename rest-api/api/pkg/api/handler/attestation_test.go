@@ -441,11 +441,11 @@ func TestDeleteAttestationProfileHandler_Handle(t *testing.T) {
 		wantStatus int
 		wantStarts int
 	}{
-		{name: "deletes", class: "nvidia_gb200", query: "siteId=" + f.siteID + "&version=V1", wantStatus: http.StatusNoContent, wantStarts: 1},
-		{name: "decoded NUL version", class: "nvidia_gb200", query: "siteId=" + f.siteID + "&version=%00", wantStatus: http.StatusBadRequest},
-		{name: "any without acknowledgement", class: "any", query: "siteId=" + f.siteID + "&version=V1", wantStatus: http.StatusBadRequest},
-		{name: "any acknowledged", class: "any", query: "siteId=" + f.siteID + "&version=V1&acknowledgeFallbackImpact=true", wantStatus: http.StatusNoContent, wantStarts: 1},
-		{name: "absent profile", class: "nvidia_gb200", query: "siteId=" + f.siteID + "&version=V1", replyErr: coreError(swe.ErrTypeNICoObjectNotFound, "gone"), wantStatus: http.StatusNotFound, wantStarts: 1},
+		{name: "deletes", class: "nvidia_gb200", query: "siteId=" + f.siteID, wantStatus: http.StatusNoContent, wantStarts: 1},
+		{name: "version is not a delete parameter", class: "nvidia_gb200", query: "siteId=" + f.siteID + "&version=V1", wantStatus: http.StatusBadRequest},
+		{name: "any without acknowledgement", class: "any", query: "siteId=" + f.siteID, wantStatus: http.StatusBadRequest},
+		{name: "any acknowledged", class: "any", query: "siteId=" + f.siteID + "&acknowledgeFallbackImpact=true", wantStatus: http.StatusNoContent, wantStarts: 1},
+		{name: "absent profile", class: "nvidia_gb200", query: "siteId=" + f.siteID, replyErr: coreError(swe.ErrTypeNICoObjectNotFound, "gone"), wantStatus: http.StatusNotFound, wantStarts: 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -468,7 +468,7 @@ func TestDeleteAttestationProfileHandler_Handle(t *testing.T) {
 				assert.Empty(t, rec.Body.String())
 				var coreReq corev1.DeleteAttestationProfileRequest
 				require.NoError(t, protojson.Unmarshal(f.proxied[0].RequestJSON, &coreReq))
-				assert.Equal(t, "V1", coreReq.GetIfVersionMatch())
+				assert.Empty(t, coreReq.GetIfVersionMatch())
 			}
 		})
 	}

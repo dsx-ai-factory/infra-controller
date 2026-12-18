@@ -2211,7 +2211,7 @@ paths:
         - Attestation
       operationId: get-attestation-profile
       description: |-
-        Retrieve the SPDM attestation profile for a hardware class, including the `version` to pass when updating or deleting it.
+        Retrieve the SPDM attestation profile for a hardware class, including the `version` to pass when updating it.
 
 
         Org must have an Infrastructure Provider entity that owns the Site. User must have authorization role with `PROVIDER_ADMIN` suffix.
@@ -2285,7 +2285,7 @@ paths:
         - Attestation
       operationId: delete-attestation-profile
       description: |-
-        Delete an attestation profile when `version` is the profile's current version. Deleting the `any` profile removes the fallback for every hardware class without its own profile, so it requires `acknowledgeFallbackImpact=true`.
+        Delete the attestation profile for a hardware class. A class has one profile, so this removes that profile rather than one version of it. Deleting the `any` profile removes the fallback for every hardware class without its own profile, so it requires `acknowledgeFallbackImpact=true`.
 
         Org must have an Infrastructure Provider entity that owns the Site. User must have authorization role with `PROVIDER_ADMIN` suffix.
       parameters:
@@ -2296,15 +2296,6 @@ paths:
           in: query
           required: true
           description: ID of the Site
-        - schema:
-            type: string
-            minLength: 1
-            pattern: '^[^\x00]+$'
-            example: V1-T1763661852000000
-          name: version
-          in: query
-          required: true
-          description: Opaque version of the profile as last read.
         - schema:
             type: boolean
             default: false
@@ -2324,9 +2315,6 @@ paths:
         '404':
           description: 'No attestation profile exists for this hardware class, or the org has no Infrastructure Provider.'
           $ref: '#/components/responses/NotFoundError'
-        '412':
-          description: '`version` does not match the profile''s current version. Read the profile again before retrying.'
-          $ref: '#/components/responses/GenericHttpError'
         '500':
           description: 'Unexpected failure.'
           $ref: '#/components/responses/GenericHttpError'
@@ -23002,7 +22990,7 @@ components:
           description: Hardware class the profile applies to, or `any` for the fallback profile.
         version:
           type: string
-          description: Opaque identifier of this revision. Pass it as `version` to update or delete the profile.
+          description: Opaque identifier of this revision. Pass it as `version` when updating the profile.
         selection:
           $ref: '#/components/schemas/AttesterSelection'
         updatedAt:
