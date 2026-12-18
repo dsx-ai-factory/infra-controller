@@ -1,4 +1,4 @@
-# BMC Driver Platform
+# BMC Driver Platform <Badge intent="info">v2.5</Badge> <Badge intent="launch" minimal>New</Badge>
 
 NVIDIA Infra Controller (NICo) is replacing the deprecated `libredfish` backend with the BMC Driver Platform, built on `nv-redfish`. All new hardware support belongs on this platform.
 

@@ -1,4 +1,4 @@
-# Sizing and Scale Guidance <Badge intent="info">v2.4</Badge> <Badge intent="launch" minimal>New</Badge>
+# Sizing and Scale Guidance <Badge intent="info">v2.4</Badge>
 
 This page is the canonical statement of how large a fleet one NVIDIA Infra
 Controller (NICo) site controller has managed, how each figure was validated,
