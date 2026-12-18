@@ -22,10 +22,9 @@
 use librms::protos::rack_manager::rack_manager_client::RackManagerClient;
 use librms::protos::rack_manager::{
     ApplyFirmwareObjectRequest, ApplySwitchSystemImageRequest, BatchGetPowerStateRequest,
-    BatchResetSwitchFactoryDefaultRequest, BatchSetPowerStateRequest, FirmwareJobState,
-    GetFirmwareJobStatusRequest, GetJobStatusRequest, GetSwitchSystemImageJobStatusRequest,
-    JobError, JobExecutionState, ListFirmwareObjectsRequest, NodeInfo, PowerOperation, ReturnCode,
-    UpdateSwitchSystemPasswordRequest,
+    BatchResetSwitchFactoryDefaultRequest, BatchSetPowerStateRequest, GetJobStatusRequest,
+    GetSwitchSystemImageJobStatusRequest, JobError, JobExecutionState, ListFirmwareObjectsRequest,
+    NodeInfo, PowerOperation, ReturnCode, UpdateSwitchSystemPasswordRequest,
 };
 use mat_protocol_gateway::ExitReason;
 use rms_mock::{FaultConfig, RmsMockConfig};
@@ -242,8 +241,8 @@ async fn power_and_lifecycle_batches_are_split_by_rack_and_their_parents_poll_th
 
 /// The firmware catalogue is the union over the instances, each id once; a firmware apply on
 /// one rack hands out gateway ids for the parent and every node, and a node's job polls to
-/// completion through `GetFirmwareJobStatus` with the gateway id echoed; a switch image apply
-/// does the same through its own status RPC.
+/// completion through `GetJobStatus` with the gateway id echoed; a switch image apply does the
+/// same through its own status RPC, which answers an unknown or forgotten id with the gateway id.
 #[tokio::test]
 async fn firmware_and_switch_image_applies_hand_out_gateway_jobs_and_the_catalogue_is_the_union() {
     let catalogue = |ids: &[&str]| RmsMockConfig {
@@ -325,65 +324,24 @@ async fn firmware_and_switch_image_applies_hand_out_gateway_jobs_and_the_catalog
         "every node job is a gateway id of its own: {jobs:?}"
     );
     let node_job = jobs[0].1.to_string();
-    for expected in [FirmwareJobState::Running, FirmwareJobState::Completed] {
-        let status = rms
-            .get_firmware_job_status(GetFirmwareJobStatusRequest {
+    for expected in [JobExecutionState::Running, JobExecutionState::Completed] {
+        let states = rms
+            .get_job_status(GetJobStatusRequest {
                 job_id: node_job.clone(),
+                include_child_job_states: false,
             })
             .await
             .unwrap()
-            .into_inner();
-        assert_eq!(status.status, ReturnCode::Success as i32, "{status:?}");
-        assert_eq!(status.job_id, node_job, "the gateway id is echoed");
-        assert_eq!(status.job_state, expected as i32, "{status:?}");
+            .into_inner()
+            .job_states;
+        assert_eq!(states.len(), 1, "{states:?}");
+        assert_eq!(states[0].job_id, node_job, "the gateway id is echoed");
+        assert_eq!(states[0].execution_state, expected as i32, "{states:?}");
         assert_eq!(
-            (status.rack_id.as_str(), status.node_id.as_str()),
-            ("rack-001", "t1")
+            (states[0].rack_id.as_deref(), states[0].node_id.as_deref()),
+            (Some("rack-001"), Some("t1"))
         );
     }
-    let status = rms
-        .get_firmware_job_status(GetFirmwareJobStatusRequest {
-            job_id: "gw-0-999".to_string(),
-        })
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(
-        (
-            status.status,
-            status.job_id.as_str(),
-            status.error_message.as_str()
-        ),
-        (
-            ReturnCode::Failure as i32,
-            "gw-0-999",
-            "job gw-0-999 not found"
-        ),
-        "an id from before a restart is answered as the mock answers an id it never issued"
-    );
-    // The instance restarts and forgets the job; the gateway still knows the id and answers the
-    // instance's not-found with the gateway id, never the instance's.
-    mat_a.restart(&[GUID_A]);
-    let status = rms
-        .get_firmware_job_status(GetFirmwareJobStatusRequest {
-            job_id: node_job.clone(),
-        })
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(
-        (
-            status.status,
-            status.job_id.as_str(),
-            status.error_message.as_str()
-        ),
-        (
-            ReturnCode::Failure as i32,
-            node_job.as_str(),
-            format!("job {node_job} not found").as_str()
-        ),
-        "{status:?}"
-    );
 
     // A switch image apply on rack-002, whose object the document names.
     let response = rms
@@ -422,6 +380,49 @@ async fn firmware_and_switch_image_applies_hand_out_gateway_jobs_and_the_catalog
     assert_eq!(
         (status.state.as_str(), status.node_id.as_str()),
         ("running", "s2"),
+        "{status:?}"
+    );
+    let status = rms
+        .get_switch_system_image_job_status(GetSwitchSystemImageJobStatusRequest {
+            job_id: "gw-0-999".to_string(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        (
+            status.status,
+            status.job_id.as_str(),
+            status.error_message.as_str()
+        ),
+        (
+            ReturnCode::Failure as i32,
+            "gw-0-999",
+            "job gw-0-999 not found"
+        ),
+        "an id from before a restart is answered as the mock answers an id it never issued"
+    );
+    // The instance restarts and forgets the job; the gateway still knows the id and answers the
+    // instance's not-found with the gateway id, never the instance's.
+    mat_b.restart(&[GUID_B]);
+    let status = rms
+        .get_switch_system_image_job_status(GetSwitchSystemImageJobStatusRequest {
+            job_id: switch_job.job_id.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        (
+            status.status,
+            status.job_id.as_str(),
+            status.error_message.as_str()
+        ),
+        (
+            ReturnCode::Failure as i32,
+            switch_job.job_id.as_str(),
+            format!("job {} not found", switch_job.job_id).as_str()
+        ),
         "{status:?}"
     );
 

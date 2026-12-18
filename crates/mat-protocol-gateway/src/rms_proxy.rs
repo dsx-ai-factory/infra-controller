@@ -37,8 +37,7 @@
 //!   aggregate parent whose status is the worst, least advanced of the per-instance parents,
 //!   with no rack or node of its own. An id the map does not know is answered locally:
 //!   `NOT_FOUND` by `GetJobStatus`, `RETURN_CODE_FAILURE` with `job <id> not found`
-//!   by `GetConfigureSwitchCertificateJobStatus`, `GetFirmwareJobStatus` and
-//!   `GetSwitchSystemImageJobStatus`.
+//!   by `GetConfigureSwitchCertificateJobStatus` and `GetSwitchSystemImageJobStatus`.
 //! - `GetVersion` is answered locally. Every RPC the RMS mock does not implement is
 //!   `UNIMPLEMENTED` here as well.
 //!
@@ -1163,66 +1162,6 @@ rack_manager_impl! {
             }))
         }
 
-        /// Resolves the gateway job id like [`RackManager::get_job_status`]. An unknown id is
-        /// `RETURN_CODE_FAILURE` with `job <id> not found`, as the RMS mock answers this RPC for
-        /// an id it never issued.
-        async fn get_firmware_job_status(
-            &self,
-            request: Request<rms::GetFirmwareJobStatusRequest>,
-        ) -> Result<Response<rms::GetFirmwareJobStatusResponse>, Status> {
-            let gateway_job_id = request.into_inner().job_id;
-            let poll = |mut backend: Backend, job_id: String| async move {
-                backend
-                    .v1
-                    .get_firmware_job_status(rms::GetFirmwareJobStatusRequest { job_id })
-                    .await
-                    .map(Response::into_inner)
-            };
-            match self.resolve_job(&gateway_job_id)? {
-                None => Ok(Response::new(rms::GetFirmwareJobStatusResponse {
-                    status: return_code(false),
-                    error_message: job_not_found(&gateway_job_id),
-                    job_id: gateway_job_id,
-                    ..rms::GetFirmwareJobStatusResponse::default()
-                })),
-                Some(JobRecord::Single(job)) => {
-                    let backend = self.backend(&job.source)?;
-                    let mut response = self
-                        .bounded(poll(backend, job.job_id.clone()))
-                        .await
-                        .map_err(|status| backend_error(&job.source, status))?;
-                    response.error_message = self.rewrite_not_found(&job, &response.error_message);
-                    response.job_id = gateway_job_id;
-                    Ok(Response::new(response))
-                }
-                Some(JobRecord::Aggregate(parts)) => {
-                    let responses = self.poll_parts(&parts, poll).await?;
-                    let phases: Vec<JobPhase> = responses
-                        .iter()
-                        .map(|response| JobPhase::from_firmware_job_state(response.job_state))
-                        .collect();
-                    let deciding = &responses[JobPhase::deciding_index(&phases).unwrap_or_default()];
-                    Ok(Response::new(rms::GetFirmwareJobStatusResponse {
-                        status: return_code(all_success(responses.iter().map(|r| r.status))),
-                        job_id: gateway_job_id,
-                        job_state: deciding.job_state,
-                        state_description: deciding.state_description.clone(),
-                        rack_id: String::new(),
-                        node_id: String::new(),
-                        error_code: deciding.error_code,
-                        error_message: join_errors(parts.iter().zip(&responses).map(
-                            |(part, response)| {
-                                (&part.source, self.rewrite_not_found(part, &response.error_message))
-                            },
-                        )),
-                        result_json: String::new(),
-                        created_at: None,
-                        updated_at: None,
-                    }))
-                }
-            }
-        }
-
         /// Node batch like [`RackManager::apply_firmware_object`], with the image name from the
         /// same first instance.
         async fn apply_switch_system_image(
@@ -1263,8 +1202,9 @@ rack_manager_impl! {
             }))
         }
 
-        /// Resolves the gateway job id like [`RackManager::get_firmware_job_status`], with the
-        /// state spelled as a string.
+        /// Resolves the gateway job id like [`RackManager::get_job_status`], with the state spelled
+        /// as a string. An unknown id is `RETURN_CODE_FAILURE` with `job <id> not found`, as the
+        /// RMS mock answers this RPC for an id it never issued.
         async fn get_switch_system_image_job_status(
             &self,
             request: Request<rms::GetSwitchSystemImageJobStatusRequest>,
@@ -1494,23 +1434,11 @@ rack_manager_impl! {
         execute_cold_reboot(ExecuteColdRebootRequest) -> ExecuteColdRebootResponse,
         batch_get_firmware_inventory(BatchGetFirmwareInventoryRequest) -> BatchGetFirmwareInventoryResponse,
         compare_firmware_object(CompareFirmwareObjectRequest) -> CompareFirmwareObjectResponse,
+        compare_firmware_object_by_pldm(CompareFirmwareObjectByPldmRequest) -> CompareFirmwareObjectByPldmResponse,
         inspect_scale_up_fabrics(InspectScaleUpFabricsRequest) -> InspectScaleUpFabricsResponse,
         batch_collect_switch_spdm_attestation_evidence(BatchCollectSwitchSpdmAttestationEvidenceRequest) -> BatchCollectSwitchSpdmAttestationEvidenceResponse,
-        set_power_state(SetPowerStateRequest) -> SetPowerStateResponse,
-        get_power_state(GetPowerStateRequest) -> GetPowerStateResponse,
-        list_node_inventory(ListNodeInventoryRequest) -> ListNodeInventoryResponse,
-        create_nodes(CreateNodesRequest) -> CreateNodesResponse,
-        update_node(UpdateNodeRequest) -> UpdateNodeResponse,
-        delete_node(DeleteNodeRequest) -> DeleteNodeResponse,
-        list_racks(ListRacksRequest) -> ListRacksResponse,
-        get_node_device_info(GetNodeDeviceInfoRequest) -> GetNodeDeviceInfoResponse,
-        list_node_device_info_by_node_type(ListNodeDeviceInfoByNodeTypeRequest) -> ListNodeDeviceInfoByNodeTypeResponse,
-        get_node_firmware_inventory(GetNodeFirmwareInventoryRequest) -> GetNodeFirmwareInventoryResponse,
-        update_firmware(UpdateFirmwareRequest) -> UpdateFirmwareResponse,
-        batch_update_firmware_by_node_type(BatchUpdateFirmwareByNodeTypeRequest) -> BatchUpdateFirmwareByNodeTypeResponse,
         batch_update_firmware(BatchUpdateFirmwareRequest) -> BatchUpdateFirmwareResponse,
         update_switch_system_image(UpdateSwitchSystemImageRequest) -> UpdateSwitchSystemImageResponse,
-        get_rack_firmware_inventory(GetRackFirmwareInventoryRequest) -> GetRackFirmwareInventoryResponse,
         add_firmware_object(AddFirmwareObjectRequest) -> AddFirmwareObjectResponse,
         get_firmware_object(GetFirmwareObjectRequest) -> GetFirmwareObjectResponse,
         delete_firmware_object(DeleteFirmwareObjectRequest) -> DeleteFirmwareObjectResponse,
@@ -1524,9 +1452,13 @@ rack_manager_impl! {
         batch_reset_switch_sdn_factory_default(BatchResetSwitchSdnFactoryDefaultRequest) -> BatchResetSwitchSdnFactoryDefaultResponse,
         get_scale_up_fabric_state(GetScaleUpFabricStateRequest) -> GetScaleUpFabricStateResponse,
         batch_set_scale_up_fabric_state(BatchSetScaleUpFabricStateRequest) -> BatchSetScaleUpFabricStateResponse,
+        batch_set_scale_up_fabric_link_config(BatchSetScaleUpFabricLinkConfigRequest) -> BatchSetScaleUpFabricLinkConfigResponse,
+        batch_get_scale_up_fabric_link_config(BatchGetScaleUpFabricLinkConfigRequest) -> BatchGetScaleUpFabricLinkConfigResponse,
         set_scale_up_fabric_telemetry_interface_state(SetScaleUpFabricTelemetryInterfaceStateRequest) -> SetScaleUpFabricTelemetryInterfaceStateResponse,
         batch_disable_switch_mtls(BatchDisableSwitchMtlsRequest) -> BatchDisableSwitchMtlsResponse,
         list_switch_system_images(ListSwitchSystemImagesRequest) -> ListSwitchSystemImagesResponse,
+        list_active_jobs(ListJobsRequest) -> ListJobsResponse,
+        list_job_history(ListJobsRequest) -> ListJobsResponse,
     }
 }
 

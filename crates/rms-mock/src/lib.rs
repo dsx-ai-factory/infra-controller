@@ -178,6 +178,9 @@ impl RmsInventory for StaticInventory {
             (PowerOperation::Unspecified, _) => {
                 eyre::bail!("power operation is unspecified");
             }
+            (PowerOperation::AuxPowerCycle, _) => {
+                eyre::bail!("auxiliary power cycle is not supported by the RMS mock");
+            }
             (PowerOperation::On | PowerOperation::ForceOn, SimPowerState::On) => {
                 eyre::bail!("cannot power on machine, it is already on");
             }

@@ -237,8 +237,6 @@ async fn protocol_evidence_is_attributed_and_diagnostics_are_private() {
                 .all(|call| !call.include_child_job_states)
         );
 
-        assert!(mock.get_firmware_job_status_calls().await.is_empty());
-
         assert!(
             if kind == Firmware {
                 image_calls.is_empty()
