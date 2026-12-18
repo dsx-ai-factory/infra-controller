@@ -10,9 +10,9 @@ import (
 
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/eventrule"
 	inventoryresolver "github.com/NVIDIA/infra-controller/rest-api/flow/internal/inventory/resolver"
+	identifier "github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/Identifier"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/devicetypes"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/inventoryobjects/component"
-	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/inventoryobjects/rack"
 	"github.com/google/uuid"
 )
 
@@ -39,15 +39,19 @@ func (p *Processor) enrichRackResource(
 	ctx context.Context,
 	resource eventrule.Resource,
 ) (eventrule.ResolvedResource, error) {
-	resolved, err := p.resolveRack(ctx, resource)
+	ref := identifier.Identifier{ID: resource.ID}
+	if resource.ID == uuid.Nil {
+		ref.ExternalID = resource.ExternalID
+	}
+	id, err := p.inventory.ResolveRackID(ctx, ref)
 	if err != nil {
 		return eventrule.ResolvedResource{}, classifyInventoryError(err)
 	}
 
 	return eventrule.ResolvedResource{
 		Kind:   eventrule.ResourceKindRack,
-		ID:     resolved.Info.ID,
-		RackID: resolved.Info.ID,
+		ID:     id,
+		RackID: id,
 	}, nil
 }
 
@@ -82,17 +86,6 @@ func (p *Processor) enrichComponentResource(
 		RackID:        resolved.RackID,
 		ComponentType: resolvedType,
 	}, nil
-}
-
-func (p *Processor) resolveRack(
-	ctx context.Context,
-	resource eventrule.Resource,
-) (*rack.Rack, error) {
-	if resource.ID != uuid.Nil {
-		return p.inventory.RackByID(ctx, resource.ID, false)
-	}
-
-	return p.inventory.RackByExternalID(ctx, resource.ExternalID, false)
 }
 
 func (p *Processor) resolveComponent(
