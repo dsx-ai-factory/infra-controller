@@ -90,7 +90,7 @@ if name == "kubectl":
         print(json.dumps({"spec": {"clusterIP": "fd00::10"}}))
     elif args[0] == "exec":
         assert args[-1] == "https://[fd00::10]:1266/machines/status", args
-        if mode == "stalled":
+        if mode == "stalled" and Path(os.environ["TEST_CALLS"] + ".retry").exists():
             time.sleep(30)
         print(json.dumps({"machines": [{"device_kind": "machine", "machine_id": "host-a"},
                                       {"device_kind": "switch", "machine_id": "switch-a"}]}))
@@ -124,9 +124,11 @@ elif name == "bash":
     assert os.environ["FORGE_CLIENT_REQUEST_TIMEOUT_SECS"] == "15"
     if args[1:] == ["-f", "json", "machine", "show"]:
         marker = Path(os.environ["TEST_CALLS"] + ".retry")
-        fail = mode == "retry" and not marker.exists()
+        first_attempt = not marker.exists()
         marker.touch()
-        if fail:
+        if mode == "probe-timeout-retry" and first_attempt:
+            time.sleep(30)
+        if mode in ("retry", "stalled") and first_attempt:
             sys.exit(1)
         print(json.dumps({"machines": [{"machine_type": 2, "id": "host-a",
             "state": "Assigned/Ready" if mode == "assigned" else "Ready"}]}))
@@ -161,10 +163,12 @@ else:
                 (root / command).symlink_to(fake)
             calls = root / "calls"
             driver = root / "verify.py"
-            driver.write_text(r'''import importlib.util, sys, types
+            driver.write_text(r'''import importlib.util, os, sys, types
 spec = importlib.util.spec_from_file_location("verify_stack", sys.argv.pop(1))
 verify = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(verify)
+if os.environ["TEST_MODE"] == "probe-timeout-retry":
+    verify.COMMAND_TIMEOUT = 1
 # Advance only the verifier's retry clock. Real subprocess deadlines remain
 # active, including the stalled-command case.
 clock = [0.0]
@@ -176,7 +180,7 @@ sys.exit(verify.main())
             entrypoint = [str(driver), str(VERIFY.__file__)]
             result = subprocess.run(
                 [sys.executable, "-B", *entrypoint, "--core-namespace", "core-test",
-                 "--rest-namespace", "rest-test", "--timeout", "15" if mode in ("retry", "rest-retry", "scout-retry", "healthy", "assigned") else "3",
+                 "--rest-namespace", "rest-test", "--timeout", "15" if mode in ("retry", "rest-retry", "scout-retry", "probe-timeout-retry", "healthy", "assigned") else "3",
                  *(["--rest"] if rest else []), *extra],
                 env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}",
                      "TEST_MODE": mode, "TEST_CALLS": str(calls),
@@ -219,22 +223,29 @@ sys.exit(verify.main())
                              ("offline", "Registered"),
                              ("wrong-rest", "exact usable"), ("unusable", "exact usable"),
                              ("truncated", "inventory total"),
-                             ("wrong-registration", "disagree"), ("scout-down", "scout-stream"),
-                             ("stalled", "timed out")):
+                             ("wrong-registration", "disagree"), ("scout-down", "scout-stream")):
             with self.subTest(mode=mode):
                 result, _ = self.invoke(mode, rest=True)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn(reason, result.stdout + result.stderr)
                 self.assertNotIn("Stack ready:", result.stdout)
 
+    def test_deadline_during_retry_reports_probe_and_last_observation(self):
+        result, _ = self.invoke("stalled", False, "--timeout", "6")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Kubernetes exec timed out", result.stderr)
+        self.assertIn("Core machine show failed (exit 1)", result.stderr)
+
     def test_core_rest_and_scout_recover_before_readiness(self):
-        for mode in ("retry", "rest-retry", "scout-retry"):
+        for mode in ("retry", "rest-retry", "scout-retry", "probe-timeout-retry"):
             with self.subTest(mode=mode):
                 result, calls = self.invoke(mode, rest=True)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(sum("show" in args for _, args in calls), 2)
                 if mode == "retry":
                     self.assertIn("Core machine show failed (exit 1)", result.stdout)
+                if mode == "probe-timeout-retry":
+                    self.assertIn("Core machine show timed out", result.stdout)
                 if mode == "scout-retry":
                     self.assertEqual(sum("scout-stream" in args for _, args in calls), 2)
 

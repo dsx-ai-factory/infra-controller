@@ -17,8 +17,15 @@ import sys
 import time
 
 
+COMMAND_TIMEOUT = 45
+
+
 class NotReady(Exception):
     """An observation that must be retried before the deadline."""
+
+
+class VerificationDeadline(Exception):
+    """The overall deadline prevented a probe from starting or finishing."""
 
 
 def mat_host_ids(status):
@@ -74,19 +81,22 @@ class Verification:
     def run(self, command, description, env=None, input=None):
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
-            raise NotReady("verification deadline reached")
+            raise VerificationDeadline(f"verification deadline reached before {description}")
         # Bound exec/log streams too; kubectl's HTTP timeout alone does not bound
         # a remote process. Kill the process group so a CLI timeout cannot orphan it.
+        timeout = min(COMMAND_TIMEOUT, remaining)
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, text=True, env=env,
                               start_new_session=True) as process:
             try:
-                stdout, _ = process.communicate(input, timeout=min(45, remaining))
+                stdout, _ = process.communicate(input, timeout=timeout)
             except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
                 os.killpg(process.pid, signal.SIGKILL)
                 process.communicate()
                 if isinstance(error, KeyboardInterrupt):
                     raise
+                if timeout == remaining:
+                    raise VerificationDeadline(f"{description} timed out at the verification deadline") from error
                 raise NotReady(f"{description} timed out") from error
             if process.returncode:
                 # Command output may contain authentication data; do not log it.
@@ -216,13 +226,12 @@ def main():
     parser.add_argument("--timeout", type=positive_seconds, default=900,
                         help="overall deadline in seconds, 1–3600 (default: 900)")
     args = parser.parse_args()
+    previous = None
     try:
         verification = Verification(args)
-        previous = None
         while True:
             if time.monotonic() >= verification.deadline:
-                print("Stack verification failed: " + (previous or "deadline reached"), file=sys.stderr)
-                return 1
+                raise VerificationDeadline("verification deadline reached")
             try:
                 count = verification.check()
                 print(f"Stack ready: {count} matching MAT/Core hosts; idle Scout pings passed" +
@@ -238,6 +247,10 @@ def main():
                     print("Waiting: " + reason, flush=True)
                     previous = reason
                 time.sleep(min(5, remaining))
+    except VerificationDeadline as error:
+        detail = f" (last observed: {previous})" if previous else ""
+        print(f"Stack verification failed: {error}{detail}", file=sys.stderr)
+        return 1
     except KeyboardInterrupt:
         return 130
     except (NotReady, OSError) as error:

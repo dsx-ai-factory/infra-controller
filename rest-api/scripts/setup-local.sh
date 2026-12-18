@@ -198,8 +198,11 @@ create_site() {
         PROVIDER_ID=$(echo "$PROVIDER_RESP" | jq -r '.id')
     fi
 
-    EXISTING_RESP=$(curl -sf "$API_URL/v2/org/$ORG/nico/site?infrastructureProviderId=$PROVIDER_ID&pageSize=100" \
-        -H "Authorization: Bearer $token") || return 1
+    if ! EXISTING_RESP=$(curl -sf "$API_URL/v2/org/$ORG/nico/site?infrastructureProviderId=$PROVIDER_ID&pageSize=100" \
+        -H "Authorization: Bearer $token"); then
+        echo "ERROR: Failed to list sites for the infrastructure provider" >&2
+        return 1
+    fi
     EXISTING_SITE=$(echo "$EXISTING_RESP" | jq -er --arg provider "$PROVIDER_ID" '
         if type != "array" then error("invalid site list") else
           [.[] | select(.name == "local-dev-site" and .infrastructureProviderId == $provider)] as $matches |
@@ -335,6 +338,8 @@ save_site_registration() {
         if [ "${ALLOW_PLACEHOLDER_REGISTRATION:-0}" != 1 ] || \
            [ "$current_site_id" != "00000000-0000-4000-8000-000000000001" ]; then
             echo "ERROR: Existing site registration belongs to a different site" >&2
+            echo "If the old site was discarded and a fresh registration token is available for the new site," >&2
+            echo "remove the stale site-registration Secret in namespace $NAMESPACE (kubectl context: ${LOCAL_DEV_KUBE_CONTEXT:-current context}) and rerun registration." >&2
             return 1
         fi
     fi

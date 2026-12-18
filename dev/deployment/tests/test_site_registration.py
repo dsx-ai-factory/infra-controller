@@ -21,8 +21,9 @@ class RegistrationTest(unittest.TestCase):
         fixture_id = re.search(r'site-uuid: "([^"]+)"', fixture).group(1)
         cases = {
             "new": None, "existing": None, "existing-token": None, "legacy-placeholder": None,
+            "legacy-mismatch": "stale site-registration Secret in namespace selected-rest",
             "mismatch": "belongs to a different site", "placeholder": "complete its legacy site-agent setup",
-            "lookup-error": "fixture registration lookup failed", "site-list-error": "fixture site lookup failed",
+            "lookup-error": "fixture registration lookup failed", "site-list-error": "Failed to list sites for the infrastructure provider",
             "incomplete": "credentials are incomplete", "ambiguous": "ambiguous local site",
             "full-page": "lookup exceeds one page", "invalid-list": "invalid site list",
         }
@@ -51,7 +52,7 @@ if name == "curl":
         print("{}")
     elif "site?" in url:
         if mode == "site-list-error":
-            sys.exit("fixture site lookup failed")
+            sys.exit(22)
         site = {"id": "site-a", "name": "local-dev-site", "infrastructureProviderId": "provider-a",
                 "registrationToken": None if mode == "existing" else "fixture-otp"}
         sites = [site]
@@ -72,7 +73,7 @@ elif name == "kubectl":
         if mode == "lookup-error": sys.exit("fixture registration lookup failed")
         if mode != "new":
             print(json.dumps({"metadata": {"name": "site-registration"}, "data": {
-                "site-uuid": base64.b64encode(("other-site" if mode == "mismatch" else os.environ["FIXTURE_ID"] if mode in ("legacy-placeholder", "placeholder") else "site-a").encode()).decode(),
+                "site-uuid": base64.b64encode(("other-site" if mode in ("mismatch", "legacy-mismatch") else os.environ["FIXTURE_ID"] if mode in ("legacy-placeholder", "placeholder") else "site-a").encode()).decode(),
                 "otp": "" if mode == "incomplete" else "cm90YXRlZC1vdHA=",
                 "creds-url": "aHR0cHM6Ly9leGFtcGxlLmNvbQ==", "cacert": "Y2VydA=="}}))
     elif "get" in args and "site-manager-tls" in args:
@@ -98,15 +99,17 @@ elif name == "kubectl":
                 for name in ("kubectl", "curl", "sleep"):
                     (root / name).symlink_to(command)
                 result = subprocess.run(
-                    ["bash", str(ROOT / "rest-api/scripts/setup-local.sh"), "site-agent" if mode == "legacy-placeholder" else "register-site"],
+                    ["bash", str(ROOT / "rest-api/scripts/setup-local.sh"), "site-agent" if mode.startswith("legacy-") else "register-site"],
                     env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "MODE": mode,
                          "CALLS": str(root / "calls"), "CREATED": str(root / "created"),
-                         "RESTART_API": "0", "FIXTURE_ID": fixture_id,
-                         "LOCAL_DEV_KUBE_CONTEXT": "kind-selected" if mode in ("new", "existing") else ""}, capture_output=True, text=True, timeout=15)
+                         "RESTART_API": "0", "FIXTURE_ID": fixture_id, "NAMESPACE": "selected-rest",
+                         "LOCAL_DEV_KUBE_CONTEXT": "kind-selected" if mode in ("new", "existing", "mismatch") else ""}, capture_output=True, text=True, timeout=15)
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertEqual(result.returncode == 0, error is None, result.stdout + result.stderr)
                 if error:
-                    self.assertIn(error, result.stdout + result.stderr)
+                    self.assertIn(error, result.stderr)
+                if mode == "mismatch":
+                    self.assertIn("kubectl context: kind-selected", result.stderr)
                 if mode in ("new", "legacy-placeholder"):
                     obj = json.loads((root / "created").read_text())
                     self.assertEqual(obj["stringData"]["site-uuid"], "site-a")
@@ -117,7 +120,7 @@ elif name == "kubectl":
                     calls = (root / "calls").read_text()
                     for name, arguments in map(json.loads, calls.splitlines()):
                         if name == "kubectl":
-                            if mode in ("new", "existing"):
+                            if mode in ("new", "existing", "mismatch"):
                                 self.assertEqual(arguments[:2], ["--context", "kind-selected"])
                             else:
                                 self.assertNotIn("--context", arguments)
