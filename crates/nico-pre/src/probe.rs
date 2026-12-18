@@ -274,6 +274,12 @@ const NON_AUTHENTICATING_PROXIES: &[&str] = &[
 /// The `socat` address types that start a program (socat 1.8; 1.7 has `EXEC` and `SYSTEM`).
 const SOCAT_PROGRAM_ADDRESSES: &[&str] = &["exec", "system", "shell"];
 
+/// The `socat` options whose value is the next word when nothing is attached (socat 1.8.1.3): a
+/// log name, a log or record file, a lock file, a size, a timeout or a signal set, never an
+/// address.
+const SOCAT_VALUE_OPTIONS: &[&str] =
+    &["-lp", "-lf", "-r", "-R", "-L", "-W", "-b", "-t", "-T", "-S"];
+
 /// The long options of `ncat` that start a program, `--lua-exec-internal` (not in its help)
 /// included. `nc` and `netcat` are read the same way: on some distributions `nc` is `ncat`, and
 /// netcat-traditional has `-e` and `-c` too.
@@ -370,12 +376,31 @@ const NETCAT_FLAGS: &str = "46bCDdFhklNnrStUuvz";
 fn proxy_starts_program(program: &str, command: &str) -> bool {
     let args = command.split_whitespace().skip(1);
     match program {
-        "socat" => args.flat_map(|word| word.split("!!")).any(|address| {
-            let keyword = address.split([':', ',']).next().unwrap_or("");
-            SOCAT_PROGRAM_ADDRESSES
-                .iter()
-                .any(|t| t.eq_ignore_ascii_case(keyword))
-        }),
+        "socat" => {
+            // The options come before the first address; the value of one that takes the next
+            // word (`-lp system`) is not an address. Every other word is read as one.
+            let mut words = args;
+            let mut options = true;
+            while let Some(word) = words.next() {
+                if options && SOCAT_VALUE_OPTIONS.contains(&word) {
+                    words.next();
+                    continue;
+                }
+                if word == "-" || !word.starts_with('-') {
+                    options = false;
+                }
+                let starts_program = word.split("!!").any(|address| {
+                    let keyword = address.split([':', ',']).next().unwrap_or("");
+                    SOCAT_PROGRAM_ADDRESSES
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case(keyword))
+                });
+                if starts_program {
+                    return true;
+                }
+            }
+            false
+        }
         "ncat" | "nc" | "netcat" => {
             let mut words = args;
             while let Some(word) = words.next() {
@@ -3713,6 +3738,11 @@ exit 0; }}; exit 255"#
             ("socat STDIO TCP4:%h:%p,connect-timeout=5", false),
             ("socat - PROXY:proxy.example:%h:%p,proxyport=3128", false),
             ("socat -d -d - OPENSSL:%h:%p,verify=1", false),
+            // The value of a socat option is not an address, and does not hide one after it.
+            ("socat -lp system - TCP:%h:%p", false),
+            ("socat -r shell -R exec - TCP:%h:%p", false),
+            ("socat -lp system - SYSTEM:ssh", true),
+            ("socat -t 5 - EXEC:/usr/bin/ssh", true),
             // ncat: each exec option, short with its value apart or attached, after flags that
             // take none, and long with its value apart, after `=`, or by a prefix.
             ("ncat -e /usr/bin/ssh %h %p", true),
