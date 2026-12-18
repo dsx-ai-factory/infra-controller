@@ -166,7 +166,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   && rm -rf /var/lib/apt/lists/*
 
 COPY --from=source /opt/kea/isc-kea-common.deb /tmp/isc-kea-common.deb
-RUN dpkg -i /tmp/isc-kea-common.deb && rm /tmp/isc-kea-common.deb
+RUN test "$(dpkg-deb -f /tmp/isc-kea-common.deb Package)" = isc-kea-common && \
+    test "$(dpkg-deb -f /tmp/isc-kea-common.deb Version)" = "${KEA_VERSION}" && \
+    test "$(dpkg-deb -f /tmp/isc-kea-common.deb Architecture)" = "$(dpkg --print-architecture)" && \
+    dpkg -i /tmp/isc-kea-common.deb && rm /tmp/isc-kea-common.deb
 
 RUN sh /tmp/kea-repository/configure-kea-runtime.sh && rm -rf /tmp/kea-repository
 

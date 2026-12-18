@@ -1701,7 +1701,11 @@ jobs:
             --build-arg KEA_VERSION="$KEA_VERSION" \
             --tag "$service_image" .
           test "$(docker image inspect --format '{{.Architecture}}' "$service_image")" = "$ARCH"
-          bash dev/docker/tests/smoke_dhcp_image.sh "$service_image"
+          package_dir=$(mktemp -d)
+          trap 'rm -rf "$package_dir"' EXIT
+          docker run --rm --entrypoint cat "$compiler_image" /opt/kea/isc-kea-common.deb \
+            > "$package_dir/isc-kea-common.deb"
+          bash dev/docker/tests/smoke_dhcp_image.sh "$service_image" "$package_dir/isc-kea-common.deb"
 
       - name: Remove development DHCP job images
         if: always() && steps.dev-build.outputs.compiler_image != ''

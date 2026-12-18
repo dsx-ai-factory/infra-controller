@@ -60,6 +60,25 @@ class DevImagesTest(unittest.TestCase):
             calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
             return result, calls
 
+    def test_failed_smoke_package_copy_removes_the_created_container(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            removed = directory / 'removed'
+            docker = directory / 'docker'
+            docker.write_text('#!/bin/sh\ncase "$1" in\n'
+                              'create) echo test-container;;\n'
+                              'cp) exit 7;;\n'
+                              'rm) test "$3" = test-container && : > "$DOCKER_TEST_REMOVED";;\nesac\n')
+            docker.chmod(0o755)
+            package = directory / 'isc-kea-common.deb'
+            package.touch()
+            result = subprocess.run(['/bin/bash', str(ROOT / 'dev/docker/tests/smoke_dhcp_image.sh'),
+                                     'test-image', str(package)], capture_output=True, text=True,
+                                    env=dict(os.environ, PATH=str(directory) + os.pathsep + os.environ['PATH'],
+                                             DOCKER_TEST_REMOVED=str(removed)))
+            self.assertEqual(result.returncode, 7, result.stderr)
+            self.assertTrue(removed.exists())
+
     @patch.dict(os.environ, {
         "IMAGE_TAG": "exported-tag",
         "KEA_VERSION": "exported-version",
