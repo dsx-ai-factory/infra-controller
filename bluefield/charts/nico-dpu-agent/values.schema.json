@@ -5,6 +5,11 @@
   "type": "object",
   "required": ["serviceDaemonSet", "lldpSidecar"],
   "properties": {
+    "bf4HostPfAlignmentEnabled": {
+      "type": "boolean",
+      "default": false,
+      "description": "Collect live BF4 host PF identities before registration and mount host sysfs in the agent container. Core derives this value from bf4_host_pf_alignment_enabled."
+    },
     "multiClusterSupport": {
       "type": "boolean",
       "default": false

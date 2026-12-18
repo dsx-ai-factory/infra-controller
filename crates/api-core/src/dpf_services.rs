@@ -1213,6 +1213,7 @@ pub(crate) fn doca_xplane_service(cfg: &DpfServiceConfig) -> ServiceDefinition {
 ///
 /// `node_auth` mirrors the API's `[node_auth]` section: fmds token mode follows
 /// `enabled` unless `fmds_use_node_tokens` overrides it (issue #355).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn mandatory_services(
     resolved: &DpfResolvedMandatoryServicesConfig,
     bootstrap_ca: &DpfDpuAgentBootstrapCa,
@@ -1221,6 +1222,7 @@ pub(crate) fn mandatory_services(
     node_auth: &NodeAuthConfig,
     ewethers_config: Option<&EwEthersConfig>,
     multi_cluster_support: bool,
+    bf4_host_pf_alignment_enabled: bool,
 ) -> Vec<ServiceDefinition> {
     // Slot listeners attach directly to their own bridge, so each needs its own NAD.
     let mut dhcp = dhcp_server_service(&resolved.base.dhcp_server, interfaces);
@@ -1230,6 +1232,18 @@ pub(crate) fn mandatory_services(
     // agent can mount socket and other paths associated with xplane.
     // Apply this after extra_helm_values so an override cannot remove those mounts.
     let mut agent = dpu_agent_service(&resolved.base.dpu_agent, bootstrap_ca);
+    // Keep the agent and Core on the same startup-resolved opt-in, including with Helm overrides.
+    if let Some(serde_json::Value::Object(values)) = agent.helm_values.as_mut() {
+        if bf4_host_pf_alignment_enabled {
+            values.insert(
+                "bf4HostPfAlignmentEnabled".to_string(),
+                serde_json::Value::Bool(true),
+            );
+        } else {
+            // Omit the disabled default so unchanged deployments retain their service values.
+            values.remove("bf4HostPfAlignmentEnabled");
+        }
+    }
     if resolved.extra.contains_key(&DpfExtraService::DocaXplane) {
         agent
             .helm_values
@@ -2370,6 +2384,7 @@ mod tests {
                 &NodeAuthConfig::default(),
                 None,
                 config.multi_cluster_support,
+                false,
             );
             carbide_dpf::InitDpfResourcesConfigBuilder::default()
                 .deployment_type(DpuDeploymentType::Bf3)
@@ -2782,6 +2797,36 @@ mod tests {
         assert_eq!(values["image"]["tag"], "configured-tag");
     }
 
+    /// Propagates the site opt-in after service overrides so agent acquisition cannot disagree
+    /// with Core admission, while disabled deployments retain their existing generated values.
+    #[test]
+    fn agent_pf_discovery_follows_the_site_opt_in() {
+        carbide_test_support::value_scenarios!(
+            run = |(enabled, service_override): (bool, Option<bool>)| {
+                let config = crate::cfg::file::DpfConfig::default();
+                let mut resolved = config.resolved_services_for(&config.deployments.bf3, DpuDeploymentType::Bf3);
+                resolved.base.dpu_agent.extra_helm_values = service_override.map(|value| {
+                    serde_json::json!({ "bf4HostPfAlignmentEnabled": value }).as_object().expect("object override").clone()
+                });
+
+                // Build the production service set so the assertion covers the final template values.
+                let agent = mandatory_services(&resolved, &config.dpu_agent_bootstrap_ca, &[],
+                    ServiceVpcSlots::default(), &NodeAuthConfig::default(), None, false, enabled)
+                    .into_iter().find(|service| service.name == resolved.base.dpu_agent.name)
+                    .expect("mandatory agent service");
+                agent.helm_values.expect("agent values").get("bf4HostPfAlignmentEnabled").cloned()
+            };
+            "site opt-in controls agent acquisition" {
+                // Omission must leave existing DPUService templates unchanged.
+                (false, None) => None,
+                // A service override cannot disable acquisition while Core requires PF facts.
+                (true, Some(false)) => Some(serde_json::Value::Bool(true)),
+                // A service override cannot activate acquisition on a site that has not opted in.
+                (false, Some(true)) => None,
+            }
+        );
+    }
+
     #[test]
     fn xplane_agent_mounts_remain_enabled_when_partial_multiplane_initialization_is_disabled() {
         let mut resolved = DpfResolvedMandatoryServicesConfig {
@@ -2807,6 +2852,7 @@ mod tests {
             ServiceVpcSlots::default(),
             &NodeAuthConfig::default(),
             Some(&ewethers_config),
+            false,
             false,
         )
         .into_iter()
@@ -3008,6 +3054,7 @@ mod tests {
             ServiceVpcSlots::default(),
             &NodeAuthConfig::default(),
             Some(&ewethers_config),
+            false,
             false,
         )
         .into_iter()
@@ -3329,6 +3376,7 @@ mod tests {
                 ServiceVpcSlots::default(),
                 node_auth,
                 None,
+                false,
                 false,
             )
             .into_iter()

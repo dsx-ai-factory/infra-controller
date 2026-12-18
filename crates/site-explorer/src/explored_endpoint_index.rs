@@ -205,6 +205,16 @@ impl ExploredEndpointIndex {
         ExploredEndpointIndexBuilder::new(explored_underlay_interfaces)
     }
 
+    /// Builds an index from BMC snapshots so tests can retain rows that change after indexing.
+    ///
+    /// # Arguments
+    ///
+    /// * `interfaces` - BMC interfaces and addresses to index without expected inventory.
+    #[cfg(test)]
+    pub(super) fn from_interfaces_for_test(interfaces: Vec<MachineInterfaceSnapshot>) -> Self {
+        Self::builder(interfaces).build()
+    }
+
     /// Get a HashMap of expected entities, indexed by their MAC address
     pub fn expected(&self) -> &HashMap<MacAddress, ExpectedEntity> {
         &self.expected

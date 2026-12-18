@@ -83,10 +83,9 @@ pub use bmc_endpoint_explorer::{
 };
 pub use redfish::{BmcAccess, EstablishedBmc, ProxiedPools, lockdown_report};
 mod boot_interfaces;
+mod host_dpu_matches;
 mod host_interfaces;
 mod machine_interfaces;
-use boot_interfaces::NicBootInterfaces;
-mod host_dpu_matches;
 use host_dpu_matches::{HostDpuMatches, MatchedDpu};
 mod host_reconciler;
 use host_reconciler::HostReconciler;
@@ -101,7 +100,6 @@ pub use inventory_creator::{
 use inventory_creator::{ConfiguredIngestionCandidate, InventoryCreator};
 mod machine_location_reconciler;
 pub use machine_location_reconciler::MachineLocationReconciler;
-mod endpoint_exploration_report_ext;
 mod explored_endpoint_ext;
 use explored_endpoint_ext::ExploredEndpointExt;
 pub use explored_endpoint_ext::get_sys_image_version;
@@ -493,6 +491,7 @@ impl SiteExplorer {
             host_reconciler: HostReconciler::new(
                 database_connection.clone(),
                 explorer_config.retained_boot_interface_window,
+                explorer_config.bf4_host_pf_alignment_enabled,
                 explorer_config.machine_creation_timeout,
                 resource_pool_registry.clone(),
                 common_pools.clone(),
@@ -1186,7 +1185,6 @@ impl SiteExplorer {
         // However since host information rarely changes (we never reassign MachineInterfaces),
         // this should be ok. The most noticeable effect is that ManagedHost population might be delayed a bit.
         let identify_managed_hosts_start = Instant::now();
-        let nic_boot_interfaces = NicBootInterfaces::new(&explored_hosts);
         // Per-host DPU policy resolution. Precedence:
         //   1. Per-host `ExpectedMachine.dpu_policy` (`Nic` / `Ignore` wins).
         //   2. Site-wide `SiteExplorerConfig.dpu_policy` setting.
@@ -1198,6 +1196,20 @@ impl SiteExplorer {
         // rather than reading `systems[0].serial_number` directly.
         let dpu_sn_to_endpoint = HostDpuMatches::index_dpus(explored_dpus.values());
 
+        // Keep MAC-wide ID publication before creation until the site opts in to BMC-scoped publication.
+        let legacy_nic_interfaces = (!self.config.bf4_host_pf_alignment_enabled).then(|| {
+            explored_hosts
+                .values()
+                .flat_map(|endpoint| &endpoint.report.systems)
+                .flat_map(|system| &system.ethernet_interfaces)
+                .filter_map(|interface| {
+                    model::machine_boot_interface::MachineBootInterface::from_parts(
+                        interface.mac_address,
+                        interface.id.clone(),
+                    )
+                })
+                .collect_vec()
+        });
         let mut candidates = Vec::with_capacity(explored_hosts.len());
         for (_, ep) in explored_hosts {
             let expected_machine = expected_endpoint_index.matched_expected_machine(&ep.address);
@@ -1273,15 +1285,32 @@ impl SiteExplorer {
         let (mut identified_hosts, boot_interfaces, unmatched_reports) =
             MachineCreator::identify_managed_hosts(
                 configured_candidates,
+                &self.config.host_bluefield_rules,
                 metrics,
                 &self.instrumentation,
+                self.config.bf4_host_pf_alignment_enabled,
             );
 
         unmatched_host_reports.extend(unmatched_reports);
 
         let mut txn = self.txn_begin().await?;
         boot_interfaces.persist(&mut txn).await?;
-        nic_boot_interfaces.persist(&mut txn).await?;
+        if let Some(interfaces) = legacy_nic_interfaces {
+            for interface in interfaces {
+                db::machine_interface::set_boot_interface_id(
+                    interface.mac_address,
+                    &interface.interface_id,
+                    &mut txn,
+                )
+                .await?;
+                db::predicted_machine_interface::set_boot_interface_id(
+                    &mut txn,
+                    interface.mac_address,
+                    &interface.interface_id,
+                )
+                .await?;
+            }
+        }
         txn.commit().await?;
 
         metrics.record_phase_latency(
@@ -1316,6 +1345,7 @@ impl SiteExplorer {
                 &expected_endpoint_index,
                 &already_ingested_bmc_ips,
                 &explored_this_run,
+                &refreshed_this_run,
             )
             .await;
         metrics.record_phase_latency("reconcile_hosts", reconcile_hosts_start.elapsed());

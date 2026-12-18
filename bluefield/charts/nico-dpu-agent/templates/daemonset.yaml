@@ -16,7 +16,7 @@
 {{- /* The agent's config.toml is needed by any section that sets a key in it. */ -}}
 {{- $prometheusDisabled := eq (toString .Values.prometheusEnabled) "false" -}}
 {{- $fmdsNetworkingConfigured := ne .Values.fmds.networkingAddresses nil -}}
-{{- $agentConfigEnabled := or .Values.fmds.sign_proxy_url $supplementalCmName .Values.metricsPort $prometheusDisabled $fmdsNetworkingConfigured -}}
+{{- $agentConfigEnabled := or .Values.fmds.sign_proxy_url $supplementalCmName .Values.metricsPort $prometheusDisabled $fmdsNetworkingConfigured .Values.bf4HostPfAlignmentEnabled -}}
 {{- $podAnnotations := .Values.serviceDaemonSet.annotations -}}
 {{- if $agentConfigEnabled -}}
 {{- $podAnnotations = omit $podAnnotations "checksum/machine-identity-config" -}}
@@ -27,6 +27,12 @@
 {{- if eq $bootstrapCaSource "legacy_download" -}}
   {{- if not (empty $bootstrapCaObject) -}}
   {{- fail "bootstrapCa.object is only valid when bootstrapCa.source is mounted" -}}
+  {{- end -}}
+  {{- /* Keep certificate mounts distinct from live host sysfs so Kubernetes can admit the agent pod.
+         Check cleaned paths so trailing separators or dot components cannot bypass the reserved sysfs subtree. */ -}}
+  {{- $normalizedCertsDir := clean $certsDir -}}
+  {{- if and .Values.bf4HostPfAlignmentEnabled (or (eq $normalizedCertsDir "/host-sys") (hasPrefix "/host-sys/" $normalizedCertsDir)) -}}
+  {{- fail (printf "certsDir=%s conflicts with the agent's host sysfs mount" $certsDir) -}}
   {{- end -}}
 {{- else -}}
   {{- if not (empty $bootstrapCaUrl) -}}
@@ -144,7 +150,7 @@ spec:
             - name: proc-mem-info
               mountPath: /host-mem-info
             - name: nico-certs
-              mountPath: {{ .Values.certsDir | default "/opt/forge" }}
+              mountPath: {{ $certsDir | quote }}
             - name: host-resolv-conf
               mountPath: /host-resolv.conf
               readOnly: true
@@ -240,10 +246,15 @@ spec:
               readOnly: true
             {{- end }}
             - name: nico-certs
-              mountPath: {{ .Values.certsDir | default "/opt/forge" }}
+              mountPath: {{ $certsDir | quote }}
             - name: hw-cache
               mountPath: /data
               readOnly: true
+            {{- if .Values.bf4HostPfAlignmentEnabled }}
+            - name: sys
+              mountPath: /host-sys
+              readOnly: true
+            {{- end }}
             - name: host-grpc-socket-dir
               mountPath: /var/run/dpf/weave/grpc
               readOnly: true
@@ -311,7 +322,7 @@ spec:
         {{- end }}
         - name: nico-certs
           hostPath:
-            path: {{ .Values.certsDir | default "/opt/forge" }}
+            path: {{ $certsDir | quote }}
             type: DirectoryOrCreate
         - name: host-cni-bin
           hostPath:

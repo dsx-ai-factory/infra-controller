@@ -1,8 +1,10 @@
 suite: cert directory overrides
 templates:
   - daemonset.yaml
+  - configmap.yaml
 tests:
   - it: should mount certs at /opt/forge in init container by default
+    template: daemonset.yaml
     set:
       image:
         repository: test
@@ -15,6 +17,7 @@ tests:
             mountPath: /opt/forge
 
   - it: should mount certs at /opt/forge in main container by default
+    template: daemonset.yaml
     set:
       image:
         repository: test
@@ -27,6 +30,7 @@ tests:
             mountPath: /opt/forge
 
   - it: should hostPath-mount /opt/forge by default
+    template: daemonset.yaml
     set:
       image:
         repository: test
@@ -41,6 +45,7 @@ tests:
               type: DirectoryOrCreate
 
   - it: should fall back to /opt/forge when certsDir is cleared
+    template: daemonset.yaml
     set:
       image:
         repository: test
@@ -65,28 +70,112 @@ tests:
               path: /opt/forge
               type: DirectoryOrCreate
 
-  - it: should accept a custom certsDir value
+  # Preserve custom certificate mounts when a shared prefix is outside the reserved sysfs subtree.
+  - it: accepts a custom certificate directory with a disjoint sysfs prefix
+    template: daemonset.yaml
     set:
+      bf4HostPfAlignmentEnabled: true
       image:
         repository: test
         tag: test
-      certsDir: /custom/cert/dir
+      certsDir: /host-sys-certs # Share the name prefix without entering /host-sys/.
+    # Preserve the requested host and container paths after validation accepts the value.
     asserts:
       - contains:
           path: spec.template.spec.initContainers[0].volumeMounts
           content:
             name: nico-certs
-            mountPath: /custom/cert/dir
+            mountPath: /host-sys-certs
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: nico-certs
+            mountPath: /host-sys-certs
       - contains:
           path: spec.template.spec.volumes
           content:
             name: nico-certs
             hostPath:
-              path: /custom/cert/dir
+              path: /host-sys-certs
               type: DirectoryOrCreate
 
-  - it: should run the LLDP snapshot sidecar with read-only host runtime access
+  # Preserve a trailing space so an accepted certificate path cannot decode as the reserved sysfs
+  # mount.
+  - it: preserves a trailing space in certificate mount paths
+    template: daemonset.yaml
+    # Select legacy mode because mounted mode requires the exact default certificate directory.
     set:
+      bf4HostPfAlignmentEnabled: true
+      image:
+        repository: test
+        tag: test
+      certsDir: "/host-sys " # Keep this literal distinct from /host-sys.
+      bootstrapCa:
+        source: legacy_download
+    # Compare decoded YAML values so unquoted interpolation cannot silently discard the space.
+    asserts:
+      - contains:
+          path: spec.template.spec.initContainers[0].volumeMounts
+          content:
+            name: nico-certs
+            mountPath: "/host-sys "
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: nico-certs
+            mountPath: "/host-sys "
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: nico-certs
+            hostPath:
+              path: "/host-sys "
+              type: DirectoryOrCreate
+
+  # Reject the reserved sysfs path before rendering duplicate mounts in the agent container.
+  - it: rejects a certificate directory that overlaps the agent's host sysfs mount
+    template: daemonset.yaml
+    set:
+      bf4HostPfAlignmentEnabled: true
+      certsDir: /host-sys
+      bootstrapCa:
+        source: legacy_download
+    asserts:
+      - failedTemplate:
+          errorMessage: certsDir=/host-sys conflicts with the agent's host sysfs mount
+
+  # Reject a child certificate directory to keep its mount outside the live sysfs subtree.
+  - it: rejects a certificate directory under the host sysfs mount
+    template: daemonset.yaml
+    # Select legacy download because mounted mode already requires /opt/forge.
+    set:
+      bf4HostPfAlignmentEnabled: true
+      certsDir: /host-sys/class/net
+      bootstrapCa:
+        source: legacy_download
+    # Report the supplied path before overlapping mount destinations can be emitted.
+    asserts:
+      - failedTemplate:
+          errorMessage: certsDir=/host-sys/class/net conflicts with the agent's host sysfs mount
+
+  # Reject lexical aliases of the reserved root so dot components cannot bypass validation.
+  - it: rejects a certificate directory that normalizes to the host sysfs mount
+    template: daemonset.yaml
+    # Use a leading dot component that does not match the uncleaned /host-sys prefix.
+    set:
+      bf4HostPfAlignmentEnabled: true
+      certsDir: /./host-sys/
+      bootstrapCa:
+        source: legacy_download
+    # Keep the original spelling in the diagnostic while comparing the cleaned path.
+    asserts:
+      - failedTemplate:
+          errorMessage: certsDir=/./host-sys/ conflicts with the agent's host sysfs mount
+
+  - it: should run the LLDP snapshot sidecar with read-only host runtime access
+    template: daemonset.yaml
+    set:
+      bf4HostPfAlignmentEnabled: true
       image:
         repository: test
         tag: test
@@ -168,10 +257,17 @@ tests:
           content:
             name: host-lib
           any: true
-      - notContains:
+      # Live PF acquisition uses host sysfs without replacing the pod's own sysfs.
+      - contains:
           path: spec.template.spec.containers[0].volumeMounts
           content:
             name: sys
+            mountPath: /host-sys
+            readOnly: true
+      - notContains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            mountPath: /sys
           any: true
       - contains:
           path: spec.template.spec.containers[0].env
@@ -180,6 +276,7 @@ tests:
             value: containerized
 
   - it: should hostPath-mount the host runtime directory read-only in the sidecar
+    template: daemonset.yaml
     set:
       image:
         repository: test
@@ -214,6 +311,7 @@ tests:
               path: /sys
 
   - it: should not mount the service-account token over the sidecar's read-only host /run
+    template: daemonset.yaml
     set:
       image:
         repository: test
@@ -222,3 +320,32 @@ tests:
       - equal:
           path: spec.template.spec.automountServiceAccountToken
           value: false
+
+  # The new host sysfs mount must be absent until an operator opts in.
+  - it: omits the agent host sysfs mount by default
+    template: daemonset.yaml
+    set:
+      image:
+        repository: test
+        tag: test
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            mountPath: /host-sys
+          any: true
+
+  # A disabled agent does not reserve the PF collector's mount destination.
+  - it: accepts the former certificate path while PF discovery is disabled
+    template: daemonset.yaml
+    set:
+      image:
+        repository: test
+        tag: test
+      certsDir: /host-sys/class/net
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: nico-certs
+            mountPath: /host-sys/class/net

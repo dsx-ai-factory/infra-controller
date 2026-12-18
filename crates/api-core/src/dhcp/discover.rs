@@ -867,6 +867,7 @@ pub(crate) async fn discover_dhcp(
                 parsed_relay,
                 api.runtime_config.retained_boot_interface_window,
                 &locked_segment_ids,
+                api.runtime_config.bf4_host_pf_alignment_enabled,
             )
             .await?;
             existing_machine_id = Some(predicted_interface.machine_id);
@@ -1015,6 +1016,7 @@ pub(crate) async fn discover_dhcp(
                 parsed_relay,
                 api.runtime_config.retained_boot_interface_window,
                 &locked_segment_ids,
+                api.runtime_config.bf4_host_pf_alignment_enabled,
             )
             .await?;
         }
@@ -1076,6 +1078,7 @@ pub(crate) async fn discover_dhcp(
             parsed_relay,
             api.runtime_config.retained_boot_interface_window,
             &locked_segment_ids,
+            api.runtime_config.bf4_host_pf_alignment_enabled,
         )
         .await?;
         machine_interface = db::machine_interface::find_one(&mut txn, machine_interface.id).await?;
