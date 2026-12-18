@@ -50,9 +50,9 @@ func mergeParameters(item *openapi3.PathItem, op *openapi3.Operation) []*openapi
 
 // buildInput populates the handler's schema from the operation's path and
 // query parameters merged with the four common config fields (org,
-// base_url, api_name, token) and returns it. Path parameters are required;
-// OpenAPI-required query parameters are required; the config fields are
-// always optional.
+// base_url, api_name, token) and returns it. Path arguments are required. A
+// string path argument needs at least one character or the larger minimum
+// from OpenAPI. Config arguments are optional, including the org override.
 func (h *NicoOpenApiHandler) buildInput(item *openapi3.PathItem, op *openapi3.Operation) *jsonschema.Schema {
 	props := map[string]*jsonschema.Schema{}
 	requiredSet := map[string]struct{}{}
@@ -66,7 +66,16 @@ func (h *NicoOpenApiHandler) buildInput(item *openapi3.PathItem, op *openapi3.Op
 		if p.In != "path" && p.In != "query" {
 			continue
 		}
-		props[p.Name] = h.fromParam(p)
+		property := h.fromParam(p)
+		if p.In == "path" && property.Type == "string" && property.MinLength == nil {
+			// splitArgs omits an empty value, leaving the placeholder in the REST URL.
+			property.MinLength = new(1)
+			if string(property.Default) == `""` {
+				// The MCP SDK checks defaults when it registers each tool.
+				property.Default = nil
+			}
+		}
+		props[p.Name] = property
 		if p.In == "path" || p.Required {
 			requiredSet[p.Name] = struct{}{}
 		}
