@@ -50,7 +50,8 @@ pub(super) struct RelayContext {
 /// DHCPv6 discovery data selected by the hook before calling Carbide.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct V6Discovery {
-    pub(super) selected_mac: MacAddress,
+    pub(super) selected_mac: Option<MacAddress>,
+    pub(super) iaid: Option<u32>,
     pub(super) duid_mac: Option<MacAddress>,
     pub(super) duid: Vec<u8>,
     pub(super) message_type: MessageType,
@@ -232,12 +233,16 @@ fn select_identity(decoded: DecodedV6) -> Result<V6Discovery, V6DecodeError> {
                     "DHCPv6 option 79 MAC disagrees with DUID MAC client_mac={client_mac} duid_mac={duid_mac}"
                 );
             }
-            client_mac
+            Some(client_mac)
         }
-        (Some(client_mac), None) => client_mac,
-        (None, Some(duid_mac)) => duid_mac,
-        (None, None) => return Err(V6DecodeError::NoMacNoOption79),
+        (Some(client_mac), None) => Some(client_mac),
+        (None, Some(duid_mac)) => Some(duid_mac),
+        (None, None) => None,
     };
+
+    if selected_mac.is_none() && !crate::hook_get_config_duid_leases_v6() {
+        return Err(V6DecodeError::NoMacNoOption79);
+    }
 
     let options = decoded.message.opts();
     let ia_na_count = ia_na_count(options);
@@ -265,8 +270,37 @@ fn select_identity(decoded: DecodedV6) -> Result<V6Discovery, V6DecodeError> {
         return Err(V6DecodeError::UnsupportedMessage(message_type));
     }
 
+    let iaid = match options.get(OptionCode::IANA) {
+        Some(DhcpOption::IANA(ia)) => Some(ia.id),
+        _ => None,
+    };
+    if selected_mac.is_none()
+        && !(decoded
+            .relay_link
+            .is_some_and(|link| !link.is_unspecified() && !link.is_multicast())
+            && decoded.client_link_layer.is_none()
+            && options.get(OptionCode::ClientLinklayerAddr).is_none()
+            && ia_na_count == 1
+            && ia_addrs.len() <= 1
+            && !has_unsupported_ia
+            && (!lease_end_message
+                || (ia_addrs.len() == 1 && options.get(OptionCode::IAPD).is_none()))
+            && matches!(
+                message_type,
+                MessageType::Solicit
+                    | MessageType::Request
+                    | MessageType::Renew
+                    | MessageType::Rebind
+                    | MessageType::Release
+                    | MessageType::Decline
+            ))
+    {
+        return Err(V6DecodeError::NoMacNoOption79);
+    }
+
     Ok(V6Discovery {
         selected_mac,
+        iaid,
         duid_mac,
         duid,
         message_type,
@@ -500,7 +534,10 @@ mod tests {
         let packet = encode_message(client_message(MessageType::Solicit, true, DUID_LL));
         let decoded = decode(&packet).unwrap();
 
-        assert_eq!(decoded.selected_mac, "02:00:00:00:00:01".parse().unwrap());
+        assert_eq!(
+            decoded.selected_mac,
+            Some("02:00:00:00:00:01".parse().unwrap())
+        );
         assert_eq!(decoded.desired_addr, Some("2001:db8::42".parse().unwrap()));
         assert_eq!(
             message_kind_for(decoded.message_type, decoded.has_ia_na),
@@ -515,7 +552,10 @@ mod tests {
         let inner = encode_message(client_message(MessageType::Solicit, true, DUID_LL));
         let decoded = decode(&relay_forward(&inner, 0)).unwrap();
 
-        assert_eq!(decoded.selected_mac, "02:aa:bb:cc:dd:ee".parse().unwrap());
+        assert_eq!(
+            decoded.selected_mac,
+            Some("02:aa:bb:cc:dd:ee".parse().unwrap())
+        );
         assert_eq!(
             decoded.client_link_layer,
             Some("02:aa:bb:cc:dd:ee".parse().unwrap())
@@ -620,7 +660,7 @@ mod tests {
 
         assert_eq!(
             decode(&relay_forward(&inner, 0)).unwrap().selected_mac,
-            "02:aa:bb:cc:dd:ee".parse().unwrap()
+            Some("02:aa:bb:cc:dd:ee".parse().unwrap())
         );
     }
 

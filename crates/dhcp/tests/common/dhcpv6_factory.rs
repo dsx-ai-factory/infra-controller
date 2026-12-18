@@ -229,6 +229,13 @@ impl DHCPv6Factory {
         )
     }
 
+    /// Supply the relay option verbatim, including an empty or unsupported value.
+    pub(crate) fn solicit_with_relay_option79(idx: u8, duid: Vec<u8>, payload: &[u8]) -> Vec<u8> {
+        let mut packet = Self::solicit_with_duid(idx, duid, false);
+        packet.extend(Self::raw_option(OptionCode::ClientLinklayerAddr, payload));
+        packet
+    }
+
     /// Build a SOLICIT with a spoofed client-supplied option 79 only.
     pub(crate) fn solicit_with_inner_option79(idx: u8, duid: Vec<u8>) -> Vec<u8> {
         let mut message = Self::client_message(idx, MessageType::Solicit, duid, None, true, false);
@@ -510,6 +517,29 @@ impl DHCPv6Factory {
             Self::client_message_with_address(idx, MessageType::Rebind, address, None),
             true,
         )
+    }
+
+    /// Build a DUID-only RELEASE or DECLINE with an optional companion prefix request.
+    pub(crate) fn duid_only_lease_end(
+        idx: u8,
+        message_type: MessageType,
+        server_id: Vec<u8>,
+        address: Ipv6Addr,
+        duid: Vec<u8>,
+        include_ia_pd: bool,
+    ) -> Vec<u8> {
+        let mut message = Self::client_message(
+            idx,
+            message_type,
+            duid,
+            Some((server_id, address)),
+            true,
+            false,
+        );
+        if include_ia_pd {
+            Self::add_ia_pd(&mut message, idx);
+        }
+        Self::relay_wrap(message, false)
     }
 
     /// Build a RELEASE with a caller-supplied relay hop count.

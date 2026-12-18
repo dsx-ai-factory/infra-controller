@@ -460,3 +460,228 @@ async fn test_dhcp_v6_info_request_ignores_adversarial_ipv6_address(
 
     Ok(())
 }
+
+/// Exercise independent owners and retransmissions through the Core RPC and real allocator.
+#[crate::sqlx_test]
+async fn test_duid_lease_allocation(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
+    use rpc::forge::dhcpv6_duid_lease_request::Operation;
+
+    use crate::tests::common::api_fixtures::{
+        TestEnvOverrides, create_test_env_with_overrides, get_config,
+    };
+    let mut config = get_config();
+    assert!(config.dhcpv6_duid_lease_segments.is_empty());
+    config.dhcpv6_duid_lease_segments.push("ADMIN".into());
+    let env =
+        create_test_env_with_overrides(pool.clone(), TestEnvOverrides::with_config(config)).await;
+    let link = "2001:db8:ffff::1";
+    add_ipv6_prefix(&pool, env.admin_segment(), "2001:db8:2::/120", Some(link)).await?;
+    let client = |id, iaid| rpc::forge::Dhcpv6DuidLeaseRequest {
+        duid: vec![0, 2, 0, 0, 0, 1, id],
+        link_address: link.into(),
+        iaid: Some(iaid),
+        operation: Operation::Commit.into(),
+    };
+
+    let a = client(1, u32::MAX);
+    let hold_expiry =
+        || {
+            sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
+        "SELECT duid_expires_at FROM machine_interface_addresses WHERE duid = $1 AND iaid = $2"
+    ).bind(a.duid.clone()).bind(i64::from(u32::MAX)).fetch_one(&pool)
+        };
+    let with_operation = |operation: Operation| rpc::forge::Dhcpv6DuidLeaseRequest {
+        operation: operation.into(),
+        ..a.clone()
+    };
+    let before: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&pool)
+        .await?;
+    let lookup = with_operation(Operation::Lookup);
+    assert!(
+        env.api
+            .acquire_dhcpv6_duid_lease(tonic::Request::new(lookup.clone()))
+            .await
+            .is_err()
+    );
+    let offer = with_operation(Operation::Offer);
+    env.api
+        .acquire_dhcpv6_duid_lease(tonic::Request::new(offer.clone()))
+        .await?;
+    let offered = hold_expiry().await?;
+    let after: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&pool)
+        .await?;
+    let offer_hold = chrono::Duration::seconds(120);
+    assert!((before + offer_hold..=after + offer_hold).contains(&offered));
+    let (first, retry, second) = tokio::join!(
+        env.api
+            .acquire_dhcpv6_duid_lease(tonic::Request::new(a.clone())),
+        env.api
+            .acquire_dhcpv6_duid_lease(tonic::Request::new(a.clone())),
+        env.api
+            .acquire_dhcpv6_duid_lease(tonic::Request::new(client(2, u32::MAX)))
+    );
+    let first = first?.into_inner();
+    let committed = hold_expiry().await?;
+    let after: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&pool)
+        .await?;
+    let commit_hold = chrono::Duration::seconds(7320);
+    assert!((before + commit_hold..=after + commit_hold).contains(&committed));
+    for request in [offer, lookup] {
+        let existing = env
+            .api
+            .acquire_dhcpv6_duid_lease(tonic::Request::new(request))
+            .await?
+            .into_inner();
+        assert_eq!(existing.address, first.address);
+        assert_eq!(hold_expiry().await?, committed);
+    }
+    let second = second?.into_inner();
+    assert_eq!(first.address, retry?.into_inner().address);
+    assert_ne!(first.address, second.address);
+    assert_eq!(first.prefix, "2001:db8:2::/120");
+    assert!(first.machine_interface_id.is_none() && first.mac_address.is_empty());
+    let other_ia = env
+        .api
+        .acquire_dhcpv6_duid_lease(tonic::Request::new(client(1, 0)))
+        .await?
+        .into_inner();
+    assert_ne!(other_ia.address, first.address);
+
+    assert!(db::instance_address::segment_has_allocations(&pool, &env.admin_segment()).await?);
+    let disallowed = create_network_segment(
+        &env.api,
+        "OTHER",
+        "192.0.40.0/24",
+        "192.0.40.1",
+        rpc::forge::NetworkSegmentType::Underlay,
+        None,
+        true,
+    )
+    .await;
+    add_ipv6_prefix(&pool, disallowed, "2001:db8:40::/64", None).await?;
+    let mut wrong_link = a.clone();
+    wrong_link.link_address = "2001:db8:40::1".into();
+    assert_eq!(
+        env.api
+            .acquire_dhcpv6_duid_lease(tonic::Request::new(wrong_link))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+
+    let known = env
+        .api
+        .discover_dhcp(dhcpv6_discovery(
+            "02:00:00:00:00:50".parse()?,
+            link,
+            RPC_MESSAGE_KIND_V6_SOLICIT,
+        ))
+        .await?
+        .into_inner();
+    assert!(known.machine_interface_id.is_some());
+    assert!(![&first.address, &second.address, &other_ia.address].contains(&&known.address));
+
+    // The next allocation can reclaim an abandoned client's hold. The live
+    // clients and the machine-interface allocation remain reserved.
+    sqlx::query("UPDATE machine_interface_addresses SET duid_expires_at = now() WHERE duid = $1")
+        .bind(&client(2, u32::MAX).duid)
+        .execute(&pool)
+        .await?;
+    let next = env
+        .api
+        .acquire_dhcpv6_duid_lease(tonic::Request::new(client(3, 0)))
+        .await?
+        .into_inner();
+    assert_eq!(next.address, second.address);
+    // If the address becomes an SVI after the hold expires, the returning
+    // client must pass allocation policy again, even with the same identity.
+    sqlx::query("UPDATE machine_interface_addresses SET duid_expires_at = now() WHERE duid = $1")
+        .bind(&client(3, 0).duid)
+        .execute(&pool)
+        .await?;
+    sqlx::query(
+        "UPDATE network_prefixes SET svi_ip = $1 WHERE segment_id = $2 AND family(prefix) = 6",
+    )
+    .bind(next.address.parse::<std::net::IpAddr>()?)
+    .bind(env.admin_segment())
+    .execute(&pool)
+    .await?;
+    let returning = env
+        .api
+        .acquire_dhcpv6_duid_lease(tonic::Request::new(client(3, 0)))
+        .await?
+        .into_inner();
+    assert_ne!(returning.address, next.address);
+    sqlx::query("UPDATE network_segments SET allocation_strategy = 'reserved' WHERE id = $1")
+        .bind(env.admin_segment())
+        .execute(&pool)
+        .await?;
+    let refused = env
+        .api
+        .acquire_dhcpv6_duid_lease(tonic::Request::new(a))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+    sqlx::query("UPDATE network_segments SET allocation_strategy = 'dynamic', network_segment_type = 'host_inband' WHERE id = $1")
+        .bind(env.admin_segment()).execute(&pool).await?;
+    assert_eq!(
+        env.api
+            .acquire_dhcpv6_duid_lease(tonic::Request::new(client(4, 0)))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    Ok(())
+}
+
+#[crate::sqlx_test]
+async fn test_duid_lease_preserves_the_relay_address(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::tests::common::api_fixtures::{
+        TestEnvOverrides, create_test_env_with_overrides, get_config,
+    };
+    let mut config = get_config();
+    config.dhcpv6_duid_lease_segments.push("ADMIN".into());
+    let env =
+        create_test_env_with_overrides(pool.clone(), TestEnvOverrides::with_config(config)).await;
+    add_ipv6_prefix(&pool, env.admin_segment(), "2001:db8:2::/127", None).await?;
+    let request = |relay: &str, iaid| {
+        tonic::Request::new(rpc::forge::Dhcpv6DuidLeaseRequest {
+            duid: vec![0, 2, 0, 0, 0, 1, 1],
+            iaid: Some(iaid),
+            link_address: relay.into(),
+            operation: rpc::forge::dhcpv6_duid_lease_request::Operation::Commit.into(),
+        })
+    };
+    let relay = "2001:db8:2::";
+    let client = env
+        .api
+        .acquire_dhcpv6_duid_lease(request(relay, 0))
+        .await?
+        .into_inner()
+        .address;
+    assert_eq!(client, "2001:db8:2::1");
+    assert_eq!(
+        env.api
+            .acquire_dhcpv6_duid_lease(request(relay, 1))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::ResourceExhausted
+    );
+    assert_eq!(
+        env.api
+            .acquire_dhcpv6_duid_lease(request(&client, 0))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    Ok(())
+}

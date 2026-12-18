@@ -17,6 +17,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 
+use carbide_uuid::DbTable;
 use carbide_uuid::machine::HostMachineId;
 use carbide_uuid::network::NetworkSegmentId;
 use carbide_uuid::vpc::VpcId;
@@ -236,6 +237,41 @@ pub async fn for_relay(
                 })
         }
     }
+}
+
+/// Pin the resolved provisioning segment and its prefix configuration through allocation.
+pub async fn lock_duid_allocation_prefix(
+    txn: &mut crate::Transaction<'_>,
+    segment: &NetworkSegment,
+    link: IpAddr,
+) -> DatabaseResult<Option<NetworkPrefix>> {
+    crate::machine_interface::lock_network_segments_exclusive(txn.as_mut(), &[segment.id]).await?;
+    let query = format!(
+        "SELECT {} FROM {} JOIN network_segments ns ON ns.id = np.segment_id
+         WHERE ns.id = $1 AND ns.version = $2 AND ns.name = $3 AND ns.deleted IS NULL
+           AND ns.network_segment_type = $5 AND ns.allocation_strategy = 'dynamic'
+           AND (np.dhcpv6_link_address = $4 OR $4::inet <<= np.prefix) AND family(np.prefix) = 6
+         FOR SHARE OF ns, np",
+        NetworkPrefix::db_aliased_columns(),
+        NetworkPrefix::db_aliased_table()
+    );
+    let mut prefixes: Vec<NetworkPrefix> = sqlx::query_as(sqlx::AssertSqlSafe(query.as_str()))
+        .bind(segment.id)
+        .bind(segment.version)
+        .bind(&segment.config.name)
+        .bind(link)
+        .bind(segment.config.segment_type)
+        .fetch_all(txn.as_mut())
+        .await
+        .map_err(|error| DatabaseError::query(&query, error))?;
+    if prefixes.iter().any(|p| p.dhcpv6_link_address == Some(link)) {
+        prefixes.retain(|p| p.dhcpv6_link_address == Some(link));
+    }
+    Ok(if prefixes.len() == 1 {
+        prefixes.pop()
+    } else {
+        None
+    })
 }
 
 /// Returns the segment whose managed prefix contains `address`.
@@ -1352,6 +1388,9 @@ pub async fn final_delete(
         ));
     }
 
+    // The FK keeps live DUID leases reserved until clients may safely lose the
+    // segment. Physical deletion can complete even if the site disabled DHCPv6.
+    crate::machine_interface::clear_expired_duid_leases(txn.as_mut(), segment_id).await?;
     crate::network_prefix::delete_for_segment(segment_id, txn.as_mut()).await?;
 
     let query = "DELETE FROM network_segments WHERE id=$1::uuid RETURNING id";
@@ -2374,6 +2413,32 @@ mod tests {
         Ok(())
     }
 
+    #[crate::sqlx_test]
+    async fn final_delete_waits_for_duid_lease_expiration(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let segment = minimum_segment_data(&pool, "duid-drain").await?;
+        let mut txn = pool.txn_begin().await?;
+        sqlx::query(
+            "INSERT INTO machine_interface_addresses
+            (address, duid_segment_id, duid, iaid, duid_expires_at)
+            VALUES ('2001:db8::1', $1, decode('000400000000000000000000000000000001','hex'),
+                    1, now() + interval '1 hour')",
+        )
+        .bind(segment)
+        .execute(&mut *txn)
+        .await?;
+        assert!(matches!(
+            final_delete(segment, &mut txn).await,
+            Err(DatabaseError::NetworkSegmentDelete(_))
+        ));
+        sqlx::query("UPDATE machine_interface_addresses SET duid_expires_at = now() WHERE duid_segment_id = $1")
+            .bind(segment).execute(&mut *txn).await?;
+        assert_eq!(final_delete(segment, &mut txn).await?, segment);
+        txn.commit().await?;
+        Ok(())
+    }
+
     // Deleting a segment via `final_delete` must cascade-delete its
     // `network_def` snapshot.
     #[crate::sqlx_test]
@@ -2571,6 +2636,51 @@ mod tests {
             txn.rollback().await?;
         }
         pending.rollback().await?;
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn physical_svi_can_claim_the_last_address_after_duid_expiry(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let link = "2001:db8:1::1";
+        persist_test_segment(&pool, "duid-svi", "2001:db8::/127", None, Some(link)).await?;
+        let mut txn = pool.txn_begin().await?;
+        let relay = link.parse()?;
+        let segment = for_relay(&mut txn, relay).await?.expect("configured relay");
+        let prefix = lock_duid_allocation_prefix(&mut txn, &segment, relay)
+            .await?
+            .expect("relay belongs to the segment");
+        let address = crate::machine_interface::acquire_duid_address(
+            &mut txn,
+            &segment,
+            &prefix,
+            relay,
+            b"\x00\x02\x00\x00\x00\x09client",
+            1,
+            600,
+        )
+        .await?;
+        assert!(matches!(
+            allocate_svi_ip(&segment, &mut txn).await,
+            Err(DatabaseError::DhcpError(
+                crate::ip_allocator::DhcpError::PrefixExhausted(_)
+            ))
+        ));
+        sqlx::query(
+            "UPDATE machine_interface_addresses SET duid_expires_at = now() WHERE address = $1",
+        )
+        .bind(address)
+        .execute(txn.as_mut())
+        .await?;
+        assert_eq!(allocate_svi_ip(&segment, &mut txn).await?, address);
+        assert_eq!(
+            crate::network_prefix::find(txn.as_mut(), prefix.id)
+                .await?
+                .svi_ip,
+            Some(address)
+        );
+        txn.rollback().await?;
         Ok(())
     }
 

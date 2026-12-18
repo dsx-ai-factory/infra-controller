@@ -52,6 +52,9 @@ data:
               "hook-dns-servers-ipv6": {{ default "" $dhcp.v6DnsServers | quote }},
               "hook-ntp-servers-ipv6": {{ default "" $dhcp.v6NtpServers | quote }},
               "hook-provisioning-server-ipv6": {{ default "" $dhcp.v6ProvisioningServer | quote }},
+{{- if $dhcp.v6DuidLeases }}
+              "hook-duid-leases-v6": true,
+{{- end }}
               "hook-rapid-commit-v6": {{ default false $dhcp.v6RapidCommit | toJson }}
             }
           }

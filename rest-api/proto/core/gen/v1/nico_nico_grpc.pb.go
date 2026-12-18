@@ -134,6 +134,7 @@ const (
 	Forge_CleanupMachineCompleted_FullMethodName                            = "/forge.Forge/CleanupMachineCompleted"
 	Forge_ReportForgeScoutError_FullMethodName                              = "/forge.Forge/ReportForgeScoutError"
 	Forge_DiscoverDhcp_FullMethodName                                       = "/forge.Forge/DiscoverDhcp"
+	Forge_AcquireDhcpv6DuidLease_FullMethodName                             = "/forge.Forge/AcquireDhcpv6DuidLease"
 	Forge_ExpireDhcpLease_FullMethodName                                    = "/forge.Forge/ExpireDhcpLease"
 	Forge_AssignStaticAddress_FullMethodName                                = "/forge.Forge/AssignStaticAddress"
 	Forge_RemoveStaticAddress_FullMethodName                                = "/forge.Forge/RemoveStaticAddress"
@@ -856,6 +857,7 @@ type ForgeClient interface {
 	// Invoked by nico-scout whenever a certain Machine can not be properly acted on
 	ReportForgeScoutError(ctx context.Context, in *ForgeScoutErrorReport, opts ...grpc.CallOption) (*ForgeScoutErrorReportResult, error)
 	DiscoverDhcp(ctx context.Context, in *DhcpDiscovery, opts ...grpc.CallOption) (*DhcpRecord, error)
+	AcquireDhcpv6DuidLease(ctx context.Context, in *Dhcpv6DuidLeaseRequest, opts ...grpc.CallOption) (*DhcpRecord, error)
 	ExpireDhcpLease(ctx context.Context, in *ExpireDhcpLeaseRequest, opts ...grpc.CallOption) (*ExpireDhcpLeaseResponse, error)
 	AssignStaticAddress(ctx context.Context, in *AssignStaticAddressRequest, opts ...grpc.CallOption) (*AssignStaticAddressResponse, error)
 	RemoveStaticAddress(ctx context.Context, in *RemoveStaticAddressRequest, opts ...grpc.CallOption) (*RemoveStaticAddressResponse, error)
@@ -3075,6 +3077,16 @@ func (c *forgeClient) DiscoverDhcp(ctx context.Context, in *DhcpDiscovery, opts 
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(DhcpRecord)
 	err := c.cc.Invoke(ctx, Forge_DiscoverDhcp_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) AcquireDhcpv6DuidLease(ctx context.Context, in *Dhcpv6DuidLeaseRequest, opts ...grpc.CallOption) (*DhcpRecord, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(DhcpRecord)
+	err := c.cc.Invoke(ctx, Forge_AcquireDhcpv6DuidLease_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -7989,6 +8001,7 @@ type ForgeServer interface {
 	// Invoked by nico-scout whenever a certain Machine can not be properly acted on
 	ReportForgeScoutError(context.Context, *ForgeScoutErrorReport) (*ForgeScoutErrorReportResult, error)
 	DiscoverDhcp(context.Context, *DhcpDiscovery) (*DhcpRecord, error)
+	AcquireDhcpv6DuidLease(context.Context, *Dhcpv6DuidLeaseRequest) (*DhcpRecord, error)
 	ExpireDhcpLease(context.Context, *ExpireDhcpLeaseRequest) (*ExpireDhcpLeaseResponse, error)
 	AssignStaticAddress(context.Context, *AssignStaticAddressRequest) (*AssignStaticAddressResponse, error)
 	RemoveStaticAddress(context.Context, *RemoveStaticAddressRequest) (*RemoveStaticAddressResponse, error)
@@ -9418,6 +9431,9 @@ func (UnimplementedForgeServer) ReportForgeScoutError(context.Context, *ForgeSco
 }
 func (UnimplementedForgeServer) DiscoverDhcp(context.Context, *DhcpDiscovery) (*DhcpRecord, error) {
 	return nil, status.Error(codes.Unimplemented, "method DiscoverDhcp not implemented")
+}
+func (UnimplementedForgeServer) AcquireDhcpv6DuidLease(context.Context, *Dhcpv6DuidLeaseRequest) (*DhcpRecord, error) {
+	return nil, status.Error(codes.Unimplemented, "method AcquireDhcpv6DuidLease not implemented")
 }
 func (UnimplementedForgeServer) ExpireDhcpLease(context.Context, *ExpireDhcpLeaseRequest) (*ExpireDhcpLeaseResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ExpireDhcpLease not implemented")
@@ -12821,6 +12837,24 @@ func _Forge_DiscoverDhcp_Handler(srv interface{}, ctx context.Context, dec func(
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(ForgeServer).DiscoverDhcp(ctx, req.(*DhcpDiscovery))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_AcquireDhcpv6DuidLease_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(Dhcpv6DuidLeaseRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).AcquireDhcpv6DuidLease(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_AcquireDhcpv6DuidLease_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).AcquireDhcpv6DuidLease(ctx, req.(*Dhcpv6DuidLeaseRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -21630,6 +21664,10 @@ var Forge_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "DiscoverDhcp",
 			Handler:    _Forge_DiscoverDhcp_Handler,
+		},
+		{
+			MethodName: "AcquireDhcpv6DuidLease",
+			Handler:    _Forge_AcquireDhcpv6DuidLease_Handler,
 		},
 		{
 			MethodName: "ExpireDhcpLease",

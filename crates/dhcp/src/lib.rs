@@ -92,6 +92,7 @@ struct CarbideDhcpContext {
     ntp_servers_ipv6: Vec<Ipv6Addr>,
     provisioning_server_ipv4: Option<Ipv4Addr>,
     provisioning_server_ipv6: Option<Ipv6Addr>,
+    duid_leases_v6: bool,
     rapid_commit_v6: bool,
     forge_root_ca_path: String,
     forge_client_cert_path: String,
@@ -179,6 +180,7 @@ impl Default for CarbideDhcpContext {
             nico_pxe_service_url: None,
             provisioning_server_ipv4: None,
             provisioning_server_ipv6: None,
+            duid_leases_v6: false,
             rapid_commit_v6: false,
             metrics_endpoint: None,
             metrics: None,
@@ -451,6 +453,20 @@ pub unsafe extern "C" fn hook_set_config_provisioning_server_ipv6(
             }
         }
     }
+}
+
+/// Permit DUID-only discovery to reach Core's per-segment allocation policy.
+#[unsafe(no_mangle)]
+pub extern "C" fn hook_set_config_duid_leases_v6(enabled: bool) {
+    match CONFIG.write() {
+        Ok(mut config) => config.duid_leases_v6 = enabled,
+        Err(error) => log::error!("failed to set DHCPv6 DUID lease configuration: {error}"),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hook_get_config_duid_leases_v6() -> bool {
+    CONFIG.read().is_ok_and(|config| config.duid_leases_v6)
 }
 
 /// Set whether DHCPv6 rapid commit is enabled.

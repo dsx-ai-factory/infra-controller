@@ -18,6 +18,7 @@
 #include "callouts.h"
 #include "carbide_rust.h"
 #include <algorithm>
+#include <chrono>
 #include <dhcp/libdhcp++.h>
 #include <dhcp/option6_ia.h>
 #include <dhcp/option6_iaaddr.h>
@@ -111,6 +112,32 @@ std::string canonical_mac(std::string mac) {
     }
   }
   return mac;
+}
+
+// The marker survives memfile reloads. Kea can infer an unrelated hwaddr from
+// its configured mac-sources, so an absent hwaddr alone cannot establish ownership.
+const char DUID_LEASE_SEGMENT[] = "nico-duid-lease-segment";
+const char DUID_EXCHANGE_START[] = "nico-duid-exchange-start";
+std::string duid_lease_segment(const Lease6Ptr &lease) {
+  const auto context = lease->getContext();
+  const auto segment = context ? context->get(DUID_LEASE_SEGMENT) : isc::data::ConstElementPtr();
+  return segment ? segment->stringValue() : "";
+}
+
+std::string duid_query_segment(CalloutHandle &handle) {
+  std::string segment;
+  try {
+    handle.getContext(DUID_LEASE_SEGMENT, segment);
+  } catch (const isc::hooks::NoSuchCalloutContext &) {
+  }
+  return segment;
+}
+
+bool same_duid_lease(const Lease6Ptr &lease, const Pkt6Ptr &query, const std::string &segment) {
+  const auto client = query->getOption(D6O_CLIENTID);
+  const auto ia = boost::dynamic_pointer_cast<Option6IA>(query->getOption(D6O_IA_NA));
+  return !segment.empty() && duid_lease_segment(lease) == segment && client && ia &&
+         lease->duid_ && lease->duid_->getDuid() == client->getData() && lease->iaid_ == ia->getIAID();
 }
 
 std::string lease6_mac(const Lease6Ptr &lease) {
@@ -749,6 +776,22 @@ int set_lease6_selected_hwaddr(CalloutHandle &handle, Lease6Ptr lease6,
         .arg(hook_name + ": Missing machine object from handle context");
     handle.setStatus(CalloutHandle::NEXT_STEP_SKIP);
     return 1;
+  }
+
+  const auto segment = duid_query_segment(handle);
+  if (!segment.empty()) {
+    auto ctx = lease6->getContext() ? isc::data::copy(lease6->getContext()) : isc::data::Element::createMap();
+    ctx->set(DUID_LEASE_SEGMENT, isc::data::Element::create(segment));
+    lease6->setContext(ctx);
+    lease6->hwaddr_.reset();
+    lease6->valid_lft_ = std::min(lease6->valid_lft_, DUID_LEASE_VALID_SECONDS);
+    lease6->preferred_lft_ = std::min(lease6->preferred_lft_, lease6->valid_lft_);
+    return 0;
+  }
+  if (!duid_lease_segment(lease6).empty()) {
+    auto ctx = isc::data::copy(lease6->getContext());
+    ctx->remove(DUID_LEASE_SEGMENT);
+    lease6->setContext(ctx);
   }
 
   if (machine_is_invalidated_v6_lease(machine.get())) {
@@ -1460,6 +1503,24 @@ int pkt6_receive(CalloutHandle &handle) {
   }
   handle.setStatus(CalloutHandle::NEXT_STEP_CONTINUE);
 
+  const auto exchange_start = std::chrono::steady_clock::now();
+  // Native existing-lease lookup is keyed by DUID and IAID across the catch-all
+  // subnet. Serialize those lookups even if the relay link changes.
+  if (mac.empty() && hook_get_config_duid_leases_v6()) {
+    const auto client = query6_ptr->getOption(D6O_CLIENTID);
+    const auto ia = boost::dynamic_pointer_cast<Option6IA>(query6_ptr->getOption(D6O_IA_NA));
+    if (client && ia && !own_lease6_transaction(handle, "duid:" + client->toHexString() + ":" + std::to_string(ia->getIAID()))) {
+      handle.setStatus(CalloutHandle::NEXT_STEP_DROP);
+      record_dropped_v6_request(LEASE_TRANSACTION_BUSY);
+      return 0;
+    }
+    // Preserve presence of an empty (malformed) relay option through the FFI.
+    if (relay.options_.count(D6O_CLIENT_LINKLAYER_ADDR) && client_link_layer.empty()) {
+      handle.setStatus(CalloutHandle::NEXT_STEP_DROP);
+      record_dropped_v6_request("invalid_packet");
+      return 0;
+    }
+  }
   Machine *machine = nullptr;
   V6HookResult result = carbide_pkt6_receive(
       nullable_data(query6_ptr->data_), query6_ptr->data_.size(), relay_count,
@@ -1468,11 +1529,23 @@ int pkt6_receive(CalloutHandle &handle) {
       remote_id.size(), nullable_data(client_link_layer),
       client_link_layer.size(), &machine);
 
-  if (result == V6HookResult::Success && machine != nullptr) {
-    boost::shared_ptr<Machine> machinePtr(machine, [](Machine *ptr) {
-      machine_free(ptr);
-    });
-    handle.setContext("machine", machinePtr);
+  boost::shared_ptr<Machine> machine_ptr(machine, machine_free);
+  const bool duid_end = result == V6HookResult::DuidLeaseEnd;
+  const bool duid_lease = result == V6HookResult::DuidLease;
+  if (duid_lease || duid_end) {
+    handle.setStatus(CalloutHandle::NEXT_STEP_DROP);
+    DhcpByteBufferGuard segment(machine_get_duid_segment(machine));
+    if (segment.empty()) {
+      record_dropped_v6_request("invalid_machine_pointer");
+      return 1;
+    }
+    const auto bytes = segment.optionBuffer();
+    handle.setContext(DUID_LEASE_SEGMENT, std::string(bytes.begin(), bytes.end()));
+    handle.setContext(DUID_EXCHANGE_START, exchange_start);
+    handle.setStatus(CalloutHandle::NEXT_STEP_CONTINUE);
+  }
+  if ((result == V6HookResult::Success || duid_lease) && machine != nullptr) {
+    handle.setContext("machine", machine_ptr);
     isc::asiolink::IOAddress selected_address("::");
     if ((machine_ipv6_address(machine, selected_address) &&
          !own_lease6_address(handle, selected_address)) ||
@@ -1513,7 +1586,9 @@ int pkt6_receive(CalloutHandle &handle) {
         if (current && (!current->duid_ || !client_id ||
                         current->duid_->getDuid() != client_id->getData() ||
                         !ia || current->iaid_ != ia->getIAID() ||
-                        (current->stateExpiredReclaimed() && lease6_mac(current) != mac))) {
+                        (current->stateExpiredReclaimed() &&
+                         (lease6_mac(current) != mac ||
+                          duid_lease_segment(current) != duid_query_segment(handle))))) {
           record_dropped_v6_request("stale_lease_identity");
           return 0;
         }
@@ -1527,12 +1602,41 @@ int pkt6_receive(CalloutHandle &handle) {
     return 0;
   }
 
-  if (result == V6HookResult::Ignore) {
+  if (result == V6HookResult::Ignore || duid_end) {
+    handle.setStatus(CalloutHandle::NEXT_STEP_DROP);
     if (!own_lease6_hints(handle, query6_ptr)) {
       handle.setStatus(CalloutHandle::NEXT_STEP_DROP);
       record_dropped_v6_request(LEASE_TRANSACTION_BUSY);
       return 0;
     }
+    isc::asiolink::IOAddress authorized("::");
+    if (duid_end && !machine_ipv6_address(machine, authorized)) {
+      record_dropped_v6_request("fetch_machine_error");
+      return 1;
+    }
+    const auto segment = duid_query_segment(handle);
+    bool matched = false;
+    for (const auto &entry : query6_ptr->getOptions(D6O_IA_NA)) {
+      for (const auto &nested : entry.second->getOptions()) {
+        auto addr = boost::dynamic_pointer_cast<Option6IAAddr>(nested.second);
+        if (!addr) continue;
+        auto row = LeaseMgrFactory::instance().getLease6(Lease::TYPE_NA, addr->getAddress());
+        if (duid_end || (row && !duid_lease_segment(row).empty())) {
+          if (!duid_end || !row || row->addr_ != authorized || !same_duid_lease(row, query6_ptr, segment)) {
+            record_dropped_v6_request("stale_lease_identity");
+            handle.setStatus(CalloutHandle::NEXT_STEP_DROP);
+            return 0;
+          }
+          matched = true;
+        }
+      }
+    }
+    if (duid_end && !matched) {
+      record_dropped_v6_request("stale_lease_identity");
+      handle.setStatus(CalloutHandle::NEXT_STEP_DROP);
+      return 0;
+    }
+    handle.setStatus(CalloutHandle::NEXT_STEP_CONTINUE);
     handle.setContext("lease_end_message_validated", true);
     return 0;
   }
@@ -1550,9 +1654,6 @@ int pkt6_receive(CalloutHandle &handle) {
             "LOG_CARBIDE_PKT6_RECEIVE: Error while executing DHCPv6 discovery: %1, machine_ptr=%2")
       .arg(carbide_v6_hook_result_as_str(result))
       .arg(machine);
-  if (machine != nullptr) {
-    machine_free(machine);
-  }
   handle.setStatus(CalloutHandle::NEXT_STEP_DROP);
   record_dropped_v6_request(carbide_v6_hook_result_as_str(result));
   return 1;
@@ -1576,6 +1677,9 @@ int lease6_existing(CalloutHandle &handle) {
   if (mac) {
     machine_free_discovery_mac(mac);
   }
+  Pkt6Ptr query;
+  handle.getArgument("query6", query);
+  const auto segment = duid_query_segment(handle);
   for (const auto &lease : leases) {
     if (!own_lease6_address(handle, lease->addr_)) {
       record_dropped_v6_request(LEASE_TRANSACTION_BUSY);
@@ -1583,7 +1687,8 @@ int lease6_existing(CalloutHandle &handle) {
     }
     const auto current = LeaseMgrFactory::instance().getLease6(lease->type_, lease->addr_);
     if (lease->type_ != Lease::TYPE_NA || lease->addr_ != selected ||
-        owner.empty() || lease6_mac(lease) != owner ||
+        !(segment.empty() ? (!owner.empty() && duid_lease_segment(lease).empty() && lease6_mac(lease) == owner)
+                       : same_duid_lease(lease, query, segment)) ||
         !current || *current != *lease) {
       record_dropped_v6_request("stale_lease_identity");
       return 1;
@@ -1632,12 +1737,17 @@ int lease6_select(CalloutHandle &handle) try {
   const bool previous_assigned = previous && previous->state_ == Lease::STATE_DEFAULT;
   if (previous) {
     const auto previous_mac = lease6_mac(previous);
-    const bool same_nic_handoff =
-        (previous_assigned || previous->state_ == Lease::STATE_RELEASED) &&
-        previous_mac == lease6_mac(lease6);
+    const bool marked = !duid_lease_segment(previous).empty();
+    Pkt6Ptr query;
+    handle.getArgument("query6", query);
+    const bool eligible_owner = marked
+        ? (previous->expired() || same_duid_lease(previous, query, duid_query_segment(handle)))
+        : (!previous_mac.empty() && previous_mac == lease6_mac(lease6));
     // A retained reclaimed row no longer owns the address Core selected.
-    if (previous->subnet_id_ != lease6->subnet_id_ || previous_mac.empty() ||
-        !(previous->stateExpiredReclaimed() || same_nic_handoff)) {
+    const bool eligible = previous->stateExpiredReclaimed()
+        ? (marked || !previous_mac.empty())
+        : ((previous_assigned || previous->state_ == Lease::STATE_RELEASED) && eligible_owner);
+    if (previous->subnet_id_ != lease6->subnet_id_ || !eligible) {
       LOG_WARN(logger, "LOG_CARBIDE_LEASE6_OVERRIDE: %1")
           .arg("lease6_select: refusing replacement of ineligible lease at " + previous->addr_.toText());
       return 1;
@@ -1823,6 +1933,18 @@ int pkt6_send(CalloutHandle &handle) {
     return 1;
   }
 
+  if (!duid_query_segment(handle).empty()) {
+    std::chrono::steady_clock::time_point started;
+    handle.getContext(DUID_EXCHANGE_START, started);
+    const auto ia = response6_ptr->getOption(D6O_IA_NA);
+    const auto addr = ia ? boost::dynamic_pointer_cast<Option6IAAddr>(ia->getOption(D6O_IAADDR)) : Option6IAAddrPtr();
+    if (std::chrono::steady_clock::now() - started >= std::chrono::seconds(DUID_LEASE_EXCHANGE_SECONDS) ||
+        (addr && addr->getValid() > DUID_LEASE_VALID_SECONDS)) {
+      handle.setStatus(CalloutHandle::NEXT_STEP_DROP);
+      return 0;
+    }
+  }
+
   // If Kea reuses a lease address after we refused renewal migration, fail
   // closed instead of sending an address the API no longer owns.
   isc::asiolink::IOAddress carbide_addr("::");
@@ -1880,7 +2002,8 @@ int lease6_expire(CalloutHandle &handle) {
       !own_lease6_address(handle, lease->addr_)) {
     return 0;
   }
-  const bool retire_owned = lease->type_ == Lease::TYPE_NA && !mac.empty() &&
+  const auto old_segment = duid_lease_segment(lease);
+  const bool retire_owned = lease->type_ == Lease::TYPE_NA && (!mac.empty() || !old_segment.empty()) &&
       (lease->state_ == Lease::STATE_DEFAULT || lease->state_ == Lease::STATE_RELEASED);
   boost::shared_ptr<Machine> machine;
   try {
@@ -1895,7 +2018,8 @@ int lease6_expire(CalloutHandle &handle) {
   handle.getArgument("subnet6", allocation_subnet);
   if (retire_owned && selected_target) {
     char *selected_mac = machine_get_discovery_mac(machine.get());
-    selected_handoff = selected_mac && mac == canonical_mac(selected_mac) &&
+    selected_handoff = ((!old_segment.empty() && lease->expired()) ||
+                         (old_segment.empty() && selected_mac && mac == canonical_mac(selected_mac))) &&
         (!allocation_subnet || allocation_subnet->getID() == lease->subnet_id_);
     if (selected_mac) {
       machine_free_discovery_mac(selected_mac);
@@ -1946,7 +2070,11 @@ int lease6_expire(CalloutHandle &handle) {
         reclaimed->fqdn_fwd_ = false;
         reclaimed->fqdn_rev_ = false;
         reclaimed->state_ = Lease::STATE_EXPIRED_RECLAIMED;
-        if (reclaimed->getContext()) {
+        if (!old_segment.empty()) {
+          auto ctx = isc::data::Element::createMap();
+          ctx->set(DUID_LEASE_SEGMENT, isc::data::Element::create(old_segment));
+          reclaimed->setContext(ctx);
+        } else if (reclaimed->getContext()) {
           reclaimed->extended_info_action_ = Lease6::ACTION_DELETE;
           reclaimed->setContext(isc::data::ElementPtr());
         }
@@ -1972,6 +2100,6 @@ int lease6_expire(CalloutHandle &handle) {
   }
   // Renewal-time retirement of the existing identity preserves Core ownership.
   // Background sweeps have no selection.
-  return selected_handoff ? 0 : handle_carbide_lease6_end(handle, "lease6_expire");
+  return (selected_handoff || !old_segment.empty()) ? 0 : handle_carbide_lease6_end(handle, "lease6_expire");
 }
 }
