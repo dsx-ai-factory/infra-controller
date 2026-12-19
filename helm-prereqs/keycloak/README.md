@@ -11,6 +11,11 @@ Uses `quay.io/keycloak/keycloak:26.8.3` with `--import-realm` to seed the
 ./keycloak/clean.sh    # tear down
 ```
 
+`setup.sh` logs in to Keycloak as the admin user from `deployment.yaml` to assign client
+scopes in a realm that already exists, and exits with a nonzero status when that fails.
+After changing the admin password, name a file that holds the current one in
+`KEYCLOAK_ADMIN_PASSWORD_FILE`. Set `KEYCLOAK_ADMIN_USERNAME` as well for another admin user.
+
 ## Realm: `nico`
 
 | Setting | Value |

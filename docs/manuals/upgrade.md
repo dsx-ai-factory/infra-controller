@@ -767,6 +767,7 @@ The bundled `nico` realm has no identity provider, so it does not meet the condi
 - The Keycloak Deployment uses the `Recreate` strategy, so the `24.0` pod stops before the `26.8.3` pod starts. Keycloak issues no tokens until the new pod is Ready.
 - Keycloak serves `/health/ready` and `/health/live` on the management port `9000`. A request to them on port `8080` gets `404`. The Deployment's probes use port `9000`. Update any monitor of your own that reads those paths on port `8080`.
 - The Deployment sets the admin user with `KC_BOOTSTRAP_ADMIN_USERNAME` and `KC_BOOTSTRAP_ADMIN_PASSWORD`, which replace `KEYCLOAK_ADMIN` and `KEYCLOAK_ADMIN_PASSWORD`. The admin user of an existing realm keeps its password.
+- `setup.sh` stops in phase 7d with a nonzero exit status when it cannot assign the client scopes in the existing realm. A Site that changed the Keycloak admin password, or replaced the admin user, must pass the current ones to `setup.sh`. Refer to [Client Scopes in an Existing Realm](#client-scopes-in-an-existing-realm).
 
 #### Client Scopes in an Existing Realm
 
@@ -777,14 +778,37 @@ Keycloak `26.8.3` reads two client scopes that the clients of a realm created on
 | `service_account` | Every client with service accounts enabled, as a default scope | Keycloak leaves the `client_id` claim out of the token of a client that requested no token before the upgrade, so `nico-rest-api` does not treat that client as a service account |
 | `kc-admin-api` | `nico-rest`, as an optional scope | `nico-rest-api` cannot get a token that the Keycloak Admin API accepts. The Admin API answers `401`, so email login through an identity provider fails |
 
-The script reads each assignment back and exits with a nonzero status if one is missing. Running it again changes nothing. Keycloak ignores a default assignment of a scope that a client holds as optional, so the script moves `service_account` from a client's optional scopes to its default scopes. A client that holds `kc-admin-api` as a default scope keeps it that way. The script logs in with `KC_BOOTSTRAP_ADMIN_PASSWORD` from the pod. If it fails, `setup.sh` prints a warning and continues, because Keycloak itself is running. To run it again:
+The script reads each assignment back and exits with a nonzero status if one is missing. Running it again changes nothing. Keycloak ignores a default assignment of a scope that a client holds as optional, so the script moves `service_account` from a client's optional scopes to its default scopes. A client that holds `kc-admin-api` as a default scope keeps it that way. If the script fails, `setup.sh` prints an error and exits with the script's status, before the phases that follow 7d. Keycloak itself is running at that point. Fix the cause and run `setup.sh` again.
+
+The script logs in to the `master` realm as the admin user that the Deployment sets, with `KC_BOOTSTRAP_ADMIN_PASSWORD` from the pod. That login fails on a Site that changed the admin password or replaced the admin user. On such a Site, set these variables for every `setup.sh` run:
+
+| Variable | Value |
+| --- | --- |
+| `KEYCLOAK_ADMIN_PASSWORD_FILE` | Path of a file that holds the current admin password on its first line. Keep the file readable by your user only. `setup.sh` sends its content to the script on stdin, so the password appears in no argument list |
+| `KEYCLOAK_ADMIN_USERNAME` | The admin's user name, when it is not the one in the Deployment |
+
+```bash
+export KEYCLOAK_ADMIN_PASSWORD_FILE=/path/to/keycloak-admin-password
+```
+
+To run only the script, from the repository root:
 
 ```bash
 kubectl exec -n nico-rest deployment/keycloak -- \
   bash -c "$(<helm-prereqs/keycloak/reconcile-client-scopes.sh)" reconcile-client-scopes nico nico-rest
 ```
 
-The script cannot log in after an operator changed the admin password. In that case, [open an admin session](../configuration/tenant-management-keycloak.md#opening-an-admin-session) and assign the scopes with `kcadm`. List the clients that need `service_account`:
+With the current admin password:
+
+```bash
+kubectl exec -i -n nico-rest deployment/keycloak -- \
+  bash -c "$(<helm-prereqs/keycloak/reconcile-client-scopes.sh)" reconcile-client-scopes nico nico-rest \
+  --password-stdin < /path/to/keycloak-admin-password
+```
+
+Add `--admin-user <name>` before `--password-stdin` for another admin user.
+
+To assign the scopes by hand instead, [open an admin session](../configuration/tenant-management-keycloak.md#opening-an-admin-session) and use `kcadm`. List the clients that need `service_account`:
 
 ```bash
 /opt/keycloak/bin/kcadm.sh get clients -r nico \

@@ -17,7 +17,14 @@ cat > "${WORK}/kcadm.sh" <<'STUB'
 set -euo pipefail
 printf '%s %s\n' "$1" "$2" >> "${STATE}/calls"
 case "$1 $2" in
-    'config credentials') ;;
+    'config credentials')
+        # Record who logged in, so the cases can tell which credentials the script used.
+        printf '%s\n' "${KC_CLI_PASSWORD:-}" > "${STATE}/login.password"
+        while (( $# > 1 )); do
+            [[ "$1" != --user ]] || printf '%s\n' "$2" > "${STATE}/login.user"
+            shift
+        done
+        ;;
     'get client-scopes') cat "${STATE}/scopes" ;;
     'get clients')
         cat "${STATE}/clients"
@@ -56,14 +63,17 @@ new_realm() {
     printf '%s\n' "$@" > "${STATE}/clients"
 }
 
-# reconcile [TEST_FAIL value] runs the script the way setup.sh does and records its exit
-# status in STATUS and its output in OUTPUT.
+# reconcile [TEST_FAIL value [script argument...]] runs the script the way setup.sh does,
+# with STDIN as its stdin, and records its exit status in STATUS and its output in OUTPUT.
+STDIN=/dev/null
 reconcile() {
+    local test_fail="${1:-}"
+    shift || true
     : > "${STATE}/calls"
     STATUS=0
-    OUTPUT="$(TEST_FAIL="${1:-}" KCADM="${WORK}/kcadm.sh" \
+    OUTPUT="$(TEST_FAIL="${test_fail}" KCADM="${WORK}/kcadm.sh" \
         KC_BOOTSTRAP_ADMIN_USERNAME=admin KC_BOOTSTRAP_ADMIN_PASSWORD=synthetic \
-        bash -c "$(<"${SCRIPT}")" reconcile-client-scopes nico nico-rest 2>&1)" || STATUS=$?
+        bash -c "$(<"${SCRIPT}")" reconcile-client-scopes nico nico-rest "$@" 2>&1 < "${STDIN}")" || STATUS=$?
 }
 
 fail() {
@@ -76,6 +86,12 @@ expect_scopes() {
     local actual
     actual="$({ sort "${STATE}/$1.$2" 2>/dev/null || true; } | tr '\n' ' ')"
     [[ "${actual% }" == "$3" ]] || fail "client $1 $2 scopes: expected '$3', got '${actual% }'"
+}
+
+# expect_login <user> <password>
+expect_login() {
+    [[ "$(<"${STATE}/login.user")" == "$1" ]] || fail "expected a login as $1"
+    [[ "$(<"${STATE}/login.password")" == "$2" ]] || fail "expected a login with the password $2"
 }
 
 expect_status() {
@@ -95,6 +111,7 @@ CASE='clients that hold neither scope'
 new_realm "${REST}" "${SERVICE}" "${PUBLIC}"
 reconcile
 expect_status 0
+expect_login admin synthetic
 expect_scopes rest-uuid default 'sa-id'
 expect_scopes rest-uuid optional 'admin-id'
 # The comma in this client ID must not shift its service account flag.
@@ -151,5 +168,22 @@ new_realm "${REST}"
 printf 'sa-id,service_account\n' > "${STATE}/scopes"
 reconcile
 expect_failure 'client scope kc-admin-api not found in realm nico'
+
+CASE='current admin credentials from the arguments and stdin'
+new_realm "${REST}"
+# No trailing newline, as a file written with printf or echo -n has.
+printf 'rotated-synthetic' > "${WORK}/password"
+STDIN="${WORK}/password"
+reconcile '' --admin-user ops --password-stdin
+expect_status 0
+expect_login ops rotated-synthetic
+expect_scopes rest-uuid optional 'admin-id'
+
+CASE='no password on stdin'
+new_realm "${REST}"
+STDIN=/dev/null
+reconcile '' --password-stdin
+expect_failure '--password-stdin: no password on stdin'
+[[ ! -e "${STATE}/login.user" ]] || fail 'logged in without a password from stdin'
 
 echo "reconcile-client-scopes tests passed"

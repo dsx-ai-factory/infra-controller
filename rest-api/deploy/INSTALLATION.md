@@ -260,7 +260,15 @@ Without this step, the Keycloak Admin API answers `nico-rest-api` with `401`. Ke
 
 A realm file of your own must list the client scopes that file lists, because a client that sets `defaultClientScopes` gets only those. The script does not assign `basic`. A token without it has no `sub` claim, so `nico-rest-api` answers `401`. [A Realm File of Your Own](../../docs/manuals/upgrade.md#a-realm-file-of-your-own) says which client needs which scope.
 
-The script logs in with `KC_BOOTSTRAP_ADMIN_PASSWORD` from the pod. If the `master` admin password no longer matches that value, the script fails at login and assigns no scope. In that case, assign the scopes with `kcadm.sh` as [Client Scopes in an Existing Realm](../../docs/manuals/upgrade.md#client-scopes-in-an-existing-realm) describes, using `nico-dev` and `nico-api` in place of `nico` and `nico-rest`.
+The script logs in with `KC_BOOTSTRAP_ADMIN_PASSWORD` from the pod. If the `master` admin password no longer matches that value, the script fails at login and assigns no scope. In that case, send the current password on stdin from a file that only your user can read:
+
+```bash
+kubectl exec -i -n nico-rest deployment/keycloak -- \
+  bash -c "$(<../helm-prereqs/keycloak/reconcile-client-scopes.sh)" reconcile-client-scopes nico-dev nico-api \
+  --password-stdin < /path/to/keycloak-admin-password
+```
+
+Add `--admin-user <name>` before `--password-stdin` when the admin user is not the one in the Deployment. To assign the scopes with `kcadm.sh` instead, follow [Client Scopes in an Existing Realm](../../docs/manuals/upgrade.md#client-scopes-in-an-existing-realm), using `nico-dev` and `nico-api` in place of `nico` and `nico-rest`.
 
 ---
 

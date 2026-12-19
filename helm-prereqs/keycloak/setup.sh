@@ -98,17 +98,54 @@ kubectl rollout status deployment/keycloak -n "${NS}" --timeout=180s
 
 # --import-realm skips a realm that already exists, so a realm created by an earlier
 # Keycloak never receives the client scopes realm-configmap.yaml now assigns; see the
-# script for which ones NICo depends on. Keycloak itself is up at this point, so a
-# failure here (an operator changed the admin password, say) does not fail the install.
+# script for which ones NICo depends on. The script logs in as the admin user from the
+# Deployment. A Site that changed that user's password, or replaced the user, passes the
+# current ones:
+#
+#   KEYCLOAK_ADMIN_PASSWORD_FILE  file holding the password of the master realm admin
+#                                 on its first line. Its content reaches the pod on
+#                                 stdin, so it appears in no argument list.
+#   KEYCLOAK_ADMIN_USERNAME       that admin's user name, when it is not the one in the
+#                                 Deployment.
+_RECONCILE_ARGS=(nico nico-rest)
+if [[ -n "${KEYCLOAK_ADMIN_USERNAME:-}" ]]; then
+    _RECONCILE_ARGS+=(--admin-user "${KEYCLOAK_ADMIN_USERNAME}")
+fi
+
 echo "  Reconciling client scopes in realm nico..."
-if ! kubectl exec -n "${NS}" deployment/keycloak -- \
-    bash -c "$(<"${SCRIPT_DIR}/reconcile-client-scopes.sh")" reconcile-client-scopes nico nico-rest; then
-    echo "  WARNING: could not reconcile client scopes in realm nico. Until they are assigned:"
-    echo "           - a service account client without the service_account scope gets tokens"
-    echo "             with no client_id claim, which nico-rest-api does not accept as a"
-    echo "             service account"
-    echo "           - email login through an identity provider fails, because the Keycloak"
-    echo "             Admin API answers 401 to nico-rest without the kc-admin-api scope"
+_RECONCILE_STATUS=0
+if [[ -n "${KEYCLOAK_ADMIN_PASSWORD_FILE:-}" ]]; then
+    if [[ ! -r "${KEYCLOAK_ADMIN_PASSWORD_FILE}" ]]; then
+        echo "ERROR: cannot read KEYCLOAK_ADMIN_PASSWORD_FILE (${KEYCLOAK_ADMIN_PASSWORD_FILE})" >&2
+        exit 1
+    fi
+    kubectl exec -i -n "${NS}" deployment/keycloak -- \
+        bash -c "$(<"${SCRIPT_DIR}/reconcile-client-scopes.sh")" reconcile-client-scopes \
+        "${_RECONCILE_ARGS[@]}" --password-stdin \
+        < "${KEYCLOAK_ADMIN_PASSWORD_FILE}" || _RECONCILE_STATUS=$?
+else
+    kubectl exec -n "${NS}" deployment/keycloak -- \
+        bash -c "$(<"${SCRIPT_DIR}/reconcile-client-scopes.sh")" reconcile-client-scopes \
+        "${_RECONCILE_ARGS[@]}" || _RECONCILE_STATUS=$?
+fi
+
+# Keycloak is up at this point, but the install is not done: without these scopes the
+# tokens NICo depends on are wrong. Return the script's status so that whatever runs
+# this installer sees the failure.
+if (( _RECONCILE_STATUS != 0 )); then
+    {
+        echo "ERROR: Keycloak is running, but client scope reconciliation in realm nico failed"
+        echo "       (exit status ${_RECONCILE_STATUS}). Until the scopes are assigned:"
+        echo "       - a service account client without the service_account scope gets tokens"
+        echo "         with no client_id claim, which nico-rest-api does not accept as a"
+        echo "         service account"
+        echo "       - email login through an identity provider fails, because the Keycloak"
+        echo "         Admin API answers 401 to nico-rest without the kc-admin-api scope"
+        echo "       If the Keycloak admin password was changed, write the current one to a"
+        echo "       file only you can read and run setup.sh again with"
+        echo "       KEYCLOAK_ADMIN_PASSWORD_FILE set to its path."
+    } >&2
+    exit "${_RECONCILE_STATUS}"
 fi
 
 echo "  Keycloak ready (realm: nico, client: nico-rest)"

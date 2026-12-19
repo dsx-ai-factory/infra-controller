@@ -17,6 +17,12 @@
 # Runs inside the Keycloak container; setup.sh passes it to `kubectl exec` as an argument.
 #
 # Usage: reconcile-client-scopes.sh <realm> <rest-api-client-id>
+#            [--admin-user <name>] [--password-stdin]
+#
+# The script logs in to the master realm as KC_BOOTSTRAP_ADMIN_USERNAME with
+# KC_BOOTSTRAP_ADMIN_PASSWORD, which the Deployment sets. A Site that changed them
+# names the current admin with --admin-user and sends the current password as the
+# first line of stdin with --password-stdin.
 #
 # realm-configmap.yaml assigns these client scopes on a first import, but --import-realm
 # skips a realm that already exists. A realm created by Keycloak 24.0 therefore needs
@@ -40,6 +46,38 @@ set -euo pipefail
 
 REALM="${1:?realm is required}"
 REST_CLIENT="${2:?REST API client ID is required}"
+shift 2
+
+ADMIN_USER="${KC_BOOTSTRAP_ADMIN_USERNAME:-}"
+ADMIN_PASSWORD="${KC_BOOTSTRAP_ADMIN_PASSWORD:-}"
+while (( $# > 0 )); do
+    case "$1" in
+        --admin-user)
+            ADMIN_USER="${2:?--admin-user needs a user name}"
+            shift
+            ;;
+        --password-stdin)
+            # A last line without a newline makes read fail after it filled the variable.
+            IFS= read -r ADMIN_PASSWORD || true
+            if [[ -z "${ADMIN_PASSWORD}" ]]; then
+                echo "--password-stdin: no password on stdin" >&2
+                exit 1
+            fi
+            ;;
+        *)
+            echo "unknown argument: $1" >&2
+            exit 1
+            ;;
+    esac
+    shift
+done
+# Nothing below reads stdin, so do not leave the rest of it open to kcadm.
+exec < /dev/null
+
+if [[ -z "${ADMIN_USER}" || -z "${ADMIN_PASSWORD}" ]]; then
+    echo "no admin user or password: KC_BOOTSTRAP_ADMIN_USERNAME and KC_BOOTSTRAP_ADMIN_PASSWORD are unset" >&2
+    exit 1
+fi
 
 KCADM="${KCADM:-/opt/keycloak/bin/kcadm.sh}"
 CONFIG="$(mktemp)"
@@ -50,9 +88,9 @@ kcadm() {
 }
 
 # kcadm reads the password from KC_CLI_PASSWORD, which keeps it out of the process list.
-KC_CLI_PASSWORD="${KC_BOOTSTRAP_ADMIN_PASSWORD}" kcadm config credentials \
+KC_CLI_PASSWORD="${ADMIN_PASSWORD}" kcadm config credentials \
     --server http://localhost:8080 --realm master \
-    --user "${KC_BOOTSTRAP_ADMIN_USERNAME}" >/dev/null
+    --user "${ADMIN_USER}" >/dev/null
 
 # Prints a listing as CSV. Callers capture it in a variable before reading it, because a
 # loop that reads from a process substitution does not see the listing fail.
