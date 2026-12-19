@@ -1201,6 +1201,9 @@ pub struct CollectorsConfig {
     /// GPU inventory collector: compares OOB GPU count vs the assigned SKU.
     pub gpu_inventory: Configurable<GpuInventoryConfig>,
 
+    /// Drive health collector: flags failed drives from discovered Redfish storage.
+    pub drive_health: Configurable<DriveHealthConfig>,
+
     /// Direct TCP probes for ports used by enabled collectors.
     ///
     /// The probes report transport reachability only. They do not check TLS,
@@ -1223,6 +1226,7 @@ impl Default for CollectorsConfig {
             nmxc: Configurable::Disabled,
             nvue: Configurable::Disabled,
             gpu_inventory: Configurable::Disabled,
+            drive_health: Configurable::Disabled,
             reachability: Configurable::Disabled,
         }
     }
@@ -1449,6 +1453,23 @@ impl Default for GpuInventoryConfig {
     fn default() -> Self {
         Self {
             interval: Duration::from_secs(3600),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DriveHealthConfig {
+    /// How often to evaluate drives in the shared entity inventory. Defaults to
+    /// 5m to match the entity discovery refresh cadence.
+    #[serde(with = "humantime_serde")]
+    pub interval: Duration,
+}
+
+impl Default for DriveHealthConfig {
+    fn default() -> Self {
+        Self {
+            interval: Duration::from_secs(300),
         }
     }
 }
@@ -3201,6 +3222,19 @@ impl Config {
             }
         }
 
+        if let Configurable::Enabled(drive_health) = &self.collectors.drive_health {
+            if !self.sinks.health_report.is_enabled() {
+                return Err(
+                    "collectors.drive_health requires sinks.health_report to be enabled \
+                     (drive health alerts are delivered through the health-report sink)"
+                        .to_string(),
+                );
+            }
+            if drive_health.interval.is_zero() {
+                return Err("collectors.drive_health.interval must be greater than 0".to_string());
+            }
+        }
+
         if let Configurable::Enabled(ref otlp) = self.sinks.otlp {
             if otlp.targets.is_empty() {
                 return Err("sinks.otlp.targets must not be empty".to_string());
@@ -4277,6 +4311,25 @@ mac = "00:11:22:33:44:55"
                         });
                 }) => FailsWith(
                     "collectors.gpu_inventory.interval must be greater than 0".to_string()
+                ),
+            }
+
+            "Drive health" {
+                config_with(|config| {
+                    config.collectors.drive_health =
+                        Configurable::Enabled(DriveHealthConfig::default());
+                    config.sinks.health_report = Configurable::Disabled;
+                }) => FailsWith(
+                    "collectors.drive_health requires sinks.health_report to be enabled (drive health alerts are delivered through the health-report sink)"
+                        .to_string()
+                ),
+
+                config_with(|config| {
+                    config.collectors.drive_health = Configurable::Enabled(DriveHealthConfig {
+                        interval: Duration::ZERO,
+                    });
+                }) => FailsWith(
+                    "collectors.drive_health.interval must be greater than 0".to_string()
                 ),
             }
 

@@ -27,15 +27,16 @@ use crate::HealthError;
 use crate::bmc::BmcClient;
 use crate::collectors::{
     AutoFailureBudget, BackoffConfig, BudgetDecision, Collector, CollectorStartContext,
-    EntityDiscoveryCollector, EntityDiscoveryCollectorConfig, FailureKind, FirmwareCollector,
-    FirmwareCollectorConfig, GpuInventoryCollector, GpuInventoryCollectorConfig,
-    LeakDetectorCollector, LeakDetectorCollectorConfig, LogsCollector, LogsCollectorConfig,
-    ManagerCollector, ManagerCollectorConfig, MetricsCollector, MetricsCollectorConfig,
-    NmxcCollector, NmxcCollectorConfig, NmxcSchemaOverrideCollector,
-    NmxcSchemaOverrideCollectorConfig, NmxtCollector, NmxtCollectorConfig, NvueRestCollector,
-    NvueRestCollectorConfig, SensorCollector, SensorCollectorConfig, SseCursorSink,
-    SseLogCollector, SseLogCollectorConfig, StreamingCollectorStartContext, TelemetryCollector,
-    TelemetryCollectorConfig, spawn_gnmi_collector,
+    DriveHealthCollector, DriveHealthCollectorConfig, EntityDiscoveryCollector,
+    EntityDiscoveryCollectorConfig, FailureKind, FirmwareCollector, FirmwareCollectorConfig,
+    GpuInventoryCollector, GpuInventoryCollectorConfig, LeakDetectorCollector,
+    LeakDetectorCollectorConfig, LogsCollector, LogsCollectorConfig, ManagerCollector,
+    ManagerCollectorConfig, MetricsCollector, MetricsCollectorConfig, NmxcCollector,
+    NmxcCollectorConfig, NmxcSchemaOverrideCollector, NmxcSchemaOverrideCollectorConfig,
+    NmxtCollector, NmxtCollectorConfig, NvueRestCollector, NvueRestCollectorConfig,
+    SensorCollector, SensorCollectorConfig, SseCursorSink, SseLogCollector, SseLogCollectorConfig,
+    StreamingCollectorStartContext, TelemetryCollector, TelemetryCollectorConfig,
+    spawn_gnmi_collector,
 };
 use crate::config::{
     Configurable, LogCollectionMode, NmxcCollectorConfig as NmxcCollectorOptions, PeriodicLogConfig,
@@ -140,6 +141,8 @@ pub(super) fn collector_eligibility(
         let gpu_inventory = ctx.gpu_inventory_config.is_enabled()
             && ctx.api_client.is_some()
             && matches!(endpoint.metadata, Some(EndpointMetadata::Machine(_)));
+        let drive_health = ctx.drive_health_config.is_enabled()
+            && matches!(endpoint.metadata, Some(EndpointMetadata::Machine(_)));
 
         // Generic collectors share the discovered BMC socket, so one target
         // represents every enabled Redfish-backed collector on this endpoint.
@@ -153,7 +156,8 @@ pub(super) fn collector_eligibility(
                 || (ctx.manager_config.is_enabled()
                     && matches!(endpoint.metadata, Some(EndpointMetadata::PowerShelf(_))))
                 || ctx.leak_detector_config.is_enabled()
-                || gpu_inventory,
+                || gpu_inventory
+                || drive_health,
             ..Default::default()
         };
     }
@@ -214,6 +218,8 @@ fn spawn_generic_redfish_collectors(
     let gpu_inventory_enabled = matches!(ctx.gpu_inventory_config, Configurable::Enabled(_))
         && ctx.api_client.is_some()
         && matches!(endpoint.metadata, Some(EndpointMetadata::Machine(_)));
+    let drive_health_enabled = matches!(ctx.drive_health_config, Configurable::Enabled(_))
+        && matches!(endpoint.metadata, Some(EndpointMetadata::Machine(_)));
     // Chassis power evidence and Manager (PMC) status are collected for
     // power-shelf endpoints only.
     let power_shelf = matches!(endpoint.metadata, Some(EndpointMetadata::PowerShelf(_)));
@@ -224,6 +230,7 @@ fn spawn_generic_redfish_collectors(
     if (sensors_enabled
         || metrics_enabled
         || gpu_inventory_enabled
+        || drive_health_enabled
         || gpu_identity_enabled
         || ctx.resource_status_processor_enabled)
         && !ctx.collectors.contains(CollectorKind::Discovery, &key)
@@ -715,6 +722,45 @@ fn spawn_generic_redfish_collectors(
                     endpoint = ?endpoint.addr,
                     rack_id = endpoint.rack_id.as_ref().map(tracing::field::display),
                     "Could not start GPU inventory collector"
+                );
+            }
+        }
+    }
+
+    if let Configurable::Enabled(drive_cfg) = &ctx.drive_health_config
+        && matches!(endpoint.metadata, Some(EndpointMetadata::Machine(_)))
+        && !ctx.collectors.contains(CollectorKind::DriveHealth, &key)
+    {
+        let collector_registry =
+            Arc::new(ctx.metrics_manager.create_collector_registry(
+                format!("drive_health_{registry_key}"),
+                metrics_prefix,
+            )?);
+        let shared = ctx.collectors.inventory_for(&key);
+        match Collector::start::<DriveHealthCollector<BmcClient>>(
+            endpoint_arc.clone(),
+            bmc.clone(),
+            DriveHealthCollectorConfig {
+                data_sink: data_sink.clone(),
+                shared,
+            },
+            CollectorStartContext {
+                limiter: ctx.limiter.clone(),
+                iteration_interval: drive_cfg.interval,
+                collector_registry,
+                metrics_manager: ctx.metrics_manager.clone(),
+            },
+        ) {
+            Ok(monitor) => {
+                ctx.collectors
+                    .insert(CollectorKind::DriveHealth, key.clone().into(), monitor);
+            }
+            Err(error) => {
+                tracing::error!(
+                    ?error,
+                    endpoint = ?endpoint.addr,
+                    rack_id = endpoint.rack_id.as_ref().map(tracing::field::display),
+                    "Could not start drive health collector"
                 );
             }
         }
@@ -2158,6 +2204,68 @@ mod tests {
         assert_eq!(ctx.collectors.len(CollectorKind::GpuInventory), 1);
         assert_eq!(ctx.collectors.len(CollectorKind::Sensor), 0);
         assert_eq!(ctx.collectors.len(CollectorKind::Metrics), 0);
+    }
+
+    #[tokio::test]
+    async fn drive_health_only_starts_discovery() {
+        let mut config = Config::default();
+        config.collectors.sensors = Configurable::Disabled;
+        config.collectors.metrics = Configurable::Disabled;
+        config.collectors.logs = Configurable::Disabled;
+        config.collectors.firmware = Configurable::Disabled;
+        config.collectors.leak_detector = Configurable::Disabled;
+        config.collectors.nmxt = Configurable::Disabled;
+        config.collectors.nvue = Configurable::Disabled;
+        config.collectors.drive_health = Configurable::Enabled(Default::default());
+
+        let mut ctx = context_with_config(config, "test_discovery_with_drive_health");
+        let endpoint = test_endpoint(
+            Ipv4Addr::new(10, 0, 0, 24),
+            "aa:bb:cc:00:00:24",
+            Some(machine_metadata()),
+        );
+
+        spawn_collectors_for_endpoint(
+            &mut ctx,
+            &endpoint,
+            Some(Arc::new(NoopSink)),
+            "test_discovery_with_drive_health",
+        )
+        .expect("spawn should succeed");
+
+        assert_eq!(ctx.collectors.len(CollectorKind::Discovery), 1);
+        assert_eq!(ctx.collectors.len(CollectorKind::DriveHealth), 1);
+        assert_eq!(ctx.collectors.len(CollectorKind::Sensor), 0);
+        assert_eq!(ctx.collectors.len(CollectorKind::Metrics), 0);
+
+        // Non-machine endpoints (switches, power shelves) must not spawn DriveHealth or Discovery.
+        let switch = test_endpoint(
+            Ipv4Addr::new(10, 0, 0, 25),
+            "aa:bb:cc:00:00:25",
+            Some(switch_metadata()),
+        );
+        let power_shelf = test_endpoint(
+            Ipv4Addr::new(10, 0, 0, 26),
+            "aa:bb:cc:00:00:26",
+            Some(EndpointMetadata::PowerShelf(
+                crate::endpoint::PowerShelfData {
+                    id: None,
+                    serial: Some("ps-serial-1".to_string()),
+                    nvlink_domain_uuid: None,
+                },
+            )),
+        );
+        for non_machine in [&switch, &power_shelf] {
+            spawn_collectors_for_endpoint(
+                &mut ctx,
+                non_machine,
+                Some(Arc::new(NoopSink)),
+                "test_discovery_with_drive_health",
+            )
+            .expect("spawn should succeed");
+        }
+        assert_eq!(ctx.collectors.len(CollectorKind::Discovery), 1);
+        assert_eq!(ctx.collectors.len(CollectorKind::DriveHealth), 1);
     }
 
     #[tokio::test]
