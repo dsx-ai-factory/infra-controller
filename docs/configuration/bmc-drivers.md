@@ -1,12 +1,12 @@
 # Configuring BMC Drivers
 
-Preview the drivers NICo selects for each explored BMC, apply site-local overrides, and choose the backend for migrated operations.
+Preview the drivers NICo selects for each explored BMC, apply site-local overrides, and switch the backend for migrated operations.
 
 <Warning title="libredfish deprecation">
 
-NICo v2.5 deprecates the `libredfish` backend. Starting with NICo v2.6, `bmc_backend` defaults to `"drivers"`. NICo v2.5 defaults to `"libredfish"`. A site can set `bmc_backend = "libredfish"` to keep the deprecated backend during the migration to the BMC Driver Platform. Once the migration is complete, NICo will remove `libredfish` and the temporary `bmc_backend` configuration key.
+NICo v2.5 deprecates the `libredfish` backend. It remains the supported default during the migration to the BMC Driver Platform. Once the migration is complete, NICo will remove `libredfish` and the temporary `bmc_backend` configuration key.
 
-An upgrade to NICo v2.6 switches a site to `"drivers"` only when no configuration layer sets `bmc_backend`. Preview driver selection before you switch to `"drivers"`. Before upgrading production, verify BMC connectivity and exercise affected operations, such as reading the host power state, in a test deployment with `bmc_backend = "drivers"`. For hardware qualification, refer to [Adding Support for New Hardware](../development/new_hardware_support.md).
+Preview driver selection, then verify BMC connectivity with `bmc_backend = "drivers"` in a test deployment before rolling it out to production. For hardware qualification, refer to [Adding Support for New Hardware](../development/new_hardware_support.md).
 
 </Warning>
 
@@ -16,7 +16,7 @@ Two top-level `nico-api` configuration keys control the BMC Driver Platform:
 
 | Key | Type | Default | Description |
 | :-- | :--- | :------ | :---------- |
-| `bmc_backend` | `BmcBackend` (`"drivers"` or `"libredfish"`) | `"drivers"` | Selects the client for migrated operations. |
+| `bmc_backend` | `BmcBackend` (`"libredfish"` or `"drivers"`) | `"libredfish"` | Selects the client for migrated operations. |
 | `bmc_driver_rules` | Array of rule tables | `[]` | Overrides compiled driver selections or adds quirks for matching BMCs. |
 
 `nico-api` reads both settings at startup. Restart it after changing either setting. Invalid rules prevent startup even when `bmc_backend = "libredfish"`.
@@ -35,7 +35,7 @@ If a later layer defines `bmc_driver_rules`, that list replaces any `bmc_driver_
 
 ## Previewing Driver Selection Before Switching
 
-Preview driver selection before you switch to `"drivers"`. Apply proposed `[[bmc_driver_rules]]` entries while `bmc_backend` still resolves to `"libredfish"`, restart `nico-api`, and preview **every affected endpoint plus representative nonmatches**. The preview uses the latest stored report and the combined rules. Before upgrading production, verify BMC connectivity and exercise affected operations, such as reading the host power state, in a test deployment with `bmc_backend = "drivers"`.
+Apply proposed `[[bmc_driver_rules]]` entries while `bmc_backend` still resolves to `"libredfish"`, restart `nico-api`, and preview **every affected endpoint plus representative nonmatches** before switching to `"drivers"`. The preview uses the latest stored report and the combined rules. It does not contact the BMC or verify connectivity.
 
 Run [`nico-admin-cli site-explorer drivers`](https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/site-explorer/site-explorer-drivers.md) against an explored BMC IP address:
 
@@ -71,14 +71,12 @@ Initial credential setup and component-manager compute-tray operations use expli
 
 ### Site Configuration
 
-Starting with NICo v2.6, `bmc_backend` resolves to `"drivers"` when no [configuration layer](#configuration-layering-and-precedence) sets it. To keep the deprecated `libredfish` backend, for example while previewing driver selection before upgrading to NICo v2.6, set `CARBIDE_API_BMC_BACKEND=libredfish` if your deployment uses that environment override. Otherwise, set `bmc_backend` at the top level of the **site TOML** (before any `[section]` table header):
+Set `bmc_backend = "drivers"` at the top level of the **site TOML** (before any `[section]` table header):
 
 ```toml
 # Top-level nico-api site TOML
-bmc_backend = "libredfish"
+bmc_backend = "drivers"
 ```
-
-To switch to the BMC Driver Platform, set `CARBIDE_API_BMC_BACKEND=drivers` if your deployment uses that environment override. Otherwise, set `bmc_backend = "drivers"` in the site TOML. You can also remove the setting from every configuration layer to use the NICo v2.6 default.
 
 ### Applying Configuration Changes
 
@@ -86,7 +84,7 @@ To switch to the BMC Driver Platform, set `CARBIDE_API_BMC_BACKEND=drivers` if y
 - **Helm deployments (externally managed site ConfigMap):** With `nico-api.siteConfig.enabled: false`, update both `nico-api-site-config.toml` and `carbide-api-site-config.toml` in the mounted ConfigMap. Restart the `nico-api` Deployment manually if a reloader does not start the rollout. Refer to [Rollouts in Secrets Storage](secrets-storage.md#before-you-start).
 - **Directly managed TOML:** Edit the file passed to `--site-config-path` and restart `nico-api`.
 
-After rollout, repeat the preview and exercise the affected operations on test hardware. If the backend change fails, restore the previous effective `bmc_backend` value and restart `nico-api`. To roll back to `libredfish`, set `CARBIDE_API_BMC_BACKEND=libredfish` if your deployment uses that environment override. Otherwise, set `bmc_backend = "libredfish"` in the site TOML. Then inspect hardware state and any pending BMC operations separately—reverting the configuration setting does not roll back changes already sent to BMCs. If a rule prevents startup, correct or remove the rule first; changing only `bmc_backend` does not bypass rule validation.
+After rollout, repeat the preview and exercise the affected operations on test hardware. If the backend change fails, restore the previous effective `bmc_backend` value and restart `nico-api`, then inspect hardware state and any pending BMC operations separately—reverting the configuration setting does not roll back changes already sent to BMCs. If a rule prevents startup, correct or remove the rule first; changing only `bmc_backend` does not bypass rule validation.
 
 ## Overriding Driver Selection
 
