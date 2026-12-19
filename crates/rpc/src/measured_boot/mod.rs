@@ -20,6 +20,7 @@ use std::str::FromStr;
 use carbide_uuid::machine::MachineId;
 use chrono::{DateTime, Utc};
 use measured_boot::DisplayName;
+use sha2::{Digest, Sha256};
 
 use crate::errors::RpcDataConversionError;
 
@@ -31,6 +32,13 @@ pub mod profile;
 pub mod records;
 pub mod report;
 pub mod site;
+
+/// Derive the TPM2_Quote qualifying data from Core's fresh MakeCredential secret.
+/// Hashing binds the signed quote to this challenge without putting the credential
+/// itself in the public TPMS_ATTEST structure.
+pub fn quote_nonce(credential: &[u8]) -> [u8; 32] {
+    Sha256::digest(credential).into()
+}
 
 pub trait FromGrpc<M>: TryFrom<M, Error = RpcDataConversionError> + DisplayName {
     fn from_grpc(msg: M) -> Result<Self, RpcDataConversionError> {

@@ -2275,11 +2275,11 @@ message AttestKeyBindChallenge{
 
 message AttestQuoteRequest{
   common.MachineId machine_id = 1;
-  // Kind of AuthToken
+  // The credential recovered from Core's challenge by TPM2_ActivateCredential.
   bytes credential = 2;
-  // TPM generated Attestation struct, contains a hash of PcrValues
+  // TPMS_ATTEST for a quote over pcr_values with extraData = SHA-256(credential).
   bytes attestation = 3;
-  // Signature of Attenstation
+  // The attestation key's signature over the complete attestation.
   bytes signature = 4;
   // Actual PCR Values (from which Attestation is computed)
   repeated bytes pcr_values = 5;

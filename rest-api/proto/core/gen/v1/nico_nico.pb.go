@@ -12633,11 +12633,11 @@ func (x *AttestKeyBindChallenge) GetEncryptedSecret() []byte {
 type AttestQuoteRequest struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
 	MachineId *MachineId             `protobuf:"bytes,1,opt,name=machine_id,json=machineId,proto3" json:"machine_id,omitempty"`
-	// Kind of AuthToken
+	// The credential recovered from Core's challenge by TPM2_ActivateCredential.
 	Credential []byte `protobuf:"bytes,2,opt,name=credential,proto3" json:"credential,omitempty"`
-	// TPM generated Attestation struct, contains a hash of PcrValues
+	// TPMS_ATTEST for a quote over pcr_values with extraData = SHA-256(credential).
 	Attestation []byte `protobuf:"bytes,3,opt,name=attestation,proto3" json:"attestation,omitempty"`
-	// Signature of Attenstation
+	// The attestation key's signature over the complete attestation.
 	Signature []byte `protobuf:"bytes,4,opt,name=signature,proto3" json:"signature,omitempty"`
 	// Actual PCR Values (from which Attestation is computed)
 	PcrValues [][]byte `protobuf:"bytes,5,rep,name=pcr_values,json=pcrValues,proto3" json:"pcr_values,omitempty"`
