@@ -221,10 +221,12 @@ func (mmv *ManageMachineValidation) AddMachineValidationTestOnSite(ctx context.C
 		err = errors.New("received empty add machine validation test request")
 	} else if request.Name == "" {
 		err = errors.New("received add machine validation test request missing Name")
-	} else if request.Command == "" {
+	} else if request.GetPlugin() == nil && request.Command == "" {
 		err = errors.New("received add machine validation test request missing Command")
-	} else if request.Args == "" {
+	} else if request.GetPlugin() == nil && request.Args == "" {
 		err = errors.New("received add machine validation test request missing Args")
+	} else if request.GetPlugin() != nil && request.GetPlugin().GetImage() == "" {
+		err = errors.New("received add machine validation test request with a plugin missing Image")
 	}
 
 	if err != nil {
