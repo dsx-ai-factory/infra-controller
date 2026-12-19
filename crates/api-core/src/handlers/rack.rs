@@ -674,13 +674,16 @@ pub(crate) async fn terminate_rack_maintenance(
         .await
         .map_err(CarbideError::from)?;
     }
-    let member_racks =
-        db::nvlink_domain::members::resolve_domain_members(txn.as_mut(), &domain.domain)
-            .await
-            .map_err(CarbideError::from)?
-            .into_iter()
-            .map(|member| member.rack_id)
-            .collect::<std::collections::BTreeSet<_>>();
+    let member_racks = db::nvlink_domain::members::resolve_domain_members(
+        txn.as_mut(),
+        &domain.domain,
+        api.runtime_config.nvlink_domain_member_source,
+    )
+    .await
+    .map_err(CarbideError::from)?
+    .into_iter()
+    .map(|member| member.rack_id)
+    .collect::<std::collections::BTreeSet<_>>();
     txn.commit().await?;
 
     // The database request is durable before external credential cleanup. The

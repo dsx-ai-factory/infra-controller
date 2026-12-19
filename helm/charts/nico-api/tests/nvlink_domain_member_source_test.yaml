@@ -1,0 +1,26 @@
+suite: NVLink Domain member source
+templates:
+  - configmap.yaml
+tests:
+  - it: matches actual inventory by default
+    documentIndex: 0
+    asserts:
+      - matchRegex:
+          path: data["nico-api-config.toml"]
+          pattern: '(?m)^nvlink_domain_member_source = "actual"$'
+
+  - it: renders the configured value
+    documentIndex: 0
+    set:
+      nvlinkDomainMemberSource: expected
+    asserts:
+      - matchRegex:
+          path: data["nico-api-config.toml"]
+          pattern: '(?m)^nvlink_domain_member_source = "expected"$'
+
+  - it: rejects an unknown value
+    set:
+      nvlinkDomainMemberSource: physical
+    asserts:
+      - failedTemplate:
+          errorPattern: nvlinkDomainMemberSource must be actual or expected

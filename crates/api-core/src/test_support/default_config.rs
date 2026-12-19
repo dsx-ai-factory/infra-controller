@@ -288,6 +288,7 @@ pub fn get() -> CarbideConfig {
             controller: StateControllerConfig::default(),
         },
         managed_domain: false,
+        nvlink_domain_member_source: Default::default(),
         nvlink_domain_state_controller: Default::default(),
         rack_state_controller: RackStateControllerConfig {
             controller: StateControllerConfig::default(),
