@@ -58,7 +58,7 @@ use carbide_nvlink_manager::{NvLinkManager, NvLinkManagerArgs};
 use carbide_power_shelf_controller::context::PowerShelfStateHandlerServices;
 use carbide_power_shelf_controller::handler::PowerShelfStateHandler;
 use carbide_power_shelf_controller::io::PowerShelfStateControllerIO;
-use carbide_preingestion_manager::PreingestionManager;
+use carbide_preingestion_manager::{PreingestionManager, SwitchFirmwareDependencies};
 use carbide_rack::bms_client::BmsDsxExchangeHandle;
 use carbide_rack_controller::config::RackConfig;
 use carbide_rack_controller::context::RackStateHandlerServices;
@@ -3093,6 +3093,12 @@ async fn initialize_and_start_controllers<'a>(
             carbide_config
                 .switch_state_controller
                 .effective_switch_mtls_services_as_i32(),
+            SwitchFirmwareDependencies {
+                rack_profiles: carbide_config.rack_profiles.clone(),
+                firmware_object_fetcher: firmware_object_fetcher.clone(),
+                rack_firmware_update_manager: rack_firmware_update_manager.clone(),
+                nvos_update_manager: nvos_update_manager.clone(),
+            },
         ),
         None => preingestion_manager,
     };
