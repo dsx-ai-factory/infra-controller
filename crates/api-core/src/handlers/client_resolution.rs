@@ -528,7 +528,11 @@ async fn resolve_host_product_family(
         let endpoints = db::explored_endpoints::find_by_ips(&mut *conn, vec![host_bmc_ip]).await?;
         if let Some(product_family) = endpoints
             .first()
-            .and_then(|endpoint| endpoint.report.model())
+            .and_then(|endpoint| {
+                endpoint
+                    .report
+                    .model(&api.runtime_config.bluefield_bmc_rules)
+            })
             .as_deref()
             .and_then(RackProductFamily::from_hardware_model)
         {

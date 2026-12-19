@@ -62,7 +62,7 @@ async fn prepare_time_sync_endpoint(
         .pop()
         .expect("endpoint should exist");
     assert_eq!(
-        endpoint.report.identify_dpu(),
+        endpoint.report.identify_dpu(&Default::default()),
         is_dpu.then_some(DpuModel::BlueField3)
     );
     txn.commit().await?;

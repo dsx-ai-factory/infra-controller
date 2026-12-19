@@ -1338,6 +1338,7 @@ async fn test_gb200_deployment_migration_requires_every_dpu(pool: sqlx::PgPool) 
                     requested_dpus,
                     pool,
                     &env.config.rack_profiles,
+                    &env.config.bluefield_bmc_rules,
                     env.api.dpf_sdk.as_deref().unwrap(),
                 )
                 .await

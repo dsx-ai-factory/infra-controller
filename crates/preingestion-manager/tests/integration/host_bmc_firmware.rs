@@ -1659,7 +1659,10 @@ async fn test_preingestion_preupdate_fails_if_host_never_reaches_on_after_restar
         .await?
         .pop()
         .expect("endpoint should exist");
-    assert_eq!(endpoint.report.identify_dpu(), Some(DpuModel::BlueField3));
+    assert_eq!(
+        endpoint.report.identify_dpu(&Default::default()),
+        Some(DpuModel::BlueField3)
+    );
     txn.commit().await?;
 
     mgr.run_single_iteration().await?;

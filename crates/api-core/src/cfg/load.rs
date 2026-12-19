@@ -1197,6 +1197,126 @@ selections = { power = "standard" }"#
 
     #[test]
     #[allow(clippy::result_large_err)]
+    fn bluefield_bmc_rules_load_validate_and_reach_runtime_configs() {
+        use model::DpuModel;
+        use model::site_explorer::{ComputerSystem, EndpointExplorationReport};
+
+        // Keep this self-contained example identical to the operator example.
+        const SITE: &str = r#"
+# Synthetic OEM inventory for illustration. Replace it with verified site values.
+[[bluefield_bmc_rules]]
+id = "site-oem-bf3-pilot-exception"
+generation = "unknown"
+conditions = [
+  { sources = ["service_root_product", "chassis_model"], patterns = [{ exact = "OEM-BF3-PILOT" }] },
+  { sources = ["system_part_number", "chassis_part_number"], patterns = [{ exact = "OEM-BF3-100-A" }] },
+]
+
+[[bluefield_bmc_rules]]
+id = "site-oem-bf3-family"
+generation = "bluefield3"
+conditions = [
+  { sources = ["service_root_product", "chassis_model"], patterns = [{ prefix = "OEM-BF3-" }] },
+  { sources = ["system_part_number", "chassis_part_number"], patterns = [{ prefix = "OEM-BF3-100-" }] },
+]
+"#;
+        figment::Jail::expect_with(|jail| {
+            let global_rule = r#"[[bluefield_bmc_rules]]
+id = "global-rule"
+generation = "unknown"
+conditions = [{sources=["system_part_number"], patterns=[{prefix="OEM-"}]}]
+"#;
+            jail.create_file(
+                "base.toml",
+                &format!(
+                    "{}\n{}",
+                    include_str!("test_data/min_config.toml"),
+                    global_rule
+                ),
+            )?;
+            let load = |site: &str, strict: bool| {
+                jail.create_file(
+                    "site.toml",
+                    &format!("deny_unknown_fields = {strict}\n{site}"),
+                )
+                .unwrap();
+                parse_carbide_config(Path::new("base.toml"), Some(Path::new("site.toml")))
+            };
+            let config = load(SITE, true).unwrap();
+            let rules = &config.bluefield_bmc_rules;
+            // Site arrays replace the global list, rather than appending to it.
+            let saved = serde_json::to_value(rules).unwrap();
+            assert_eq!(saved.as_array().unwrap().len(), 2);
+            let roundtrip: model::site_explorer::BlueFieldBmcRules =
+                serde_json::from_value(saved).unwrap();
+            assert_eq!(*rules, roundtrip);
+            assert_eq!(config.get_firmware_config().bluefield_bmc_rules(), rules);
+            assert_eq!(
+                &config
+                    .machine_state_handler_site_config()
+                    .bluefield_bmc_rules,
+                rules
+            );
+            let preingestion = config.preingestion_manager();
+            assert_eq!(preingestion.firmware.bluefield_bmc_rules(), rules);
+            assert_eq!(
+                preingestion
+                    .firmware
+                    .create_snapshot()
+                    .bluefield_bmc_rules(),
+                rules
+            );
+            for (product, part, expected) in [
+                ("OEM-BF3-PILOT", "OEM-BF3-100-A", DpuModel::Unknown),
+                ("OEM-BF3-PILOT", "OEM-BF3-100-B", DpuModel::BlueField3),
+                ("OEM-BF3-PRODUCTION", "OEM-BF3-100-A", DpuModel::BlueField3),
+                ("Other", "OEM-BF3-100-A", DpuModel::Unknown),
+            ] {
+                let report = EndpointExplorationReport {
+                    service_root: Some(model::site_explorer::ServiceRoot {
+                        product: Some(product.into()),
+                        ..Default::default()
+                    }),
+                    systems: vec![ComputerSystem {
+                        id: "Bluefield".into(),
+                        part_number: Some(part.into()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                assert_eq!(report.identify_dpu(rules), Some(expected));
+            }
+            for strict in [false, true] {
+                for invalid in [
+                    SITE.replace(
+                        "generation = \"bluefield3\"",
+                        "generation = \"unsupported\"",
+                    ),
+                    SITE.replace("{ prefix = \"OEM-BF3-\" }", "{ prefix = \" \" }"),
+                    SITE.replace(
+                        "{ exact = \"OEM-BF3-PILOT\" }",
+                        "{ exact = \"OEM\", prefix = \"OEM\" }",
+                    ),
+                ] {
+                    assert!(
+                        load(&invalid, strict).is_err(),
+                        "accepted malformed rules: {invalid}"
+                    );
+                }
+            }
+            assert!(
+                load(
+                    &SITE.replace("generation =", "unexpected_field = 1\ngeneration ="),
+                    true
+                )
+                .is_err()
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    #[allow(clippy::result_large_err)]
     fn host_serial_rules_load_from_site_config() {
         figment::Jail::expect_with(|jail| {
             jail.create_file("base.toml", include_str!("test_data/min_config.toml"))?;

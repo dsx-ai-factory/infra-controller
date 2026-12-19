@@ -190,6 +190,6 @@ fn build_exploration_report(
         switch_id: None,
         ..Default::default()
     };
-    report.model = report.model();
+    report.model = report.model(&Default::default());
     report
 }

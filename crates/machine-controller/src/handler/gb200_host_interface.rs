@@ -118,7 +118,11 @@ async fn is_reported_gb200(
         db::explored_endpoints::find_by_ips(&ctx.services.db_pool, vec![host_bmc_ip]).await?;
     let product_family = endpoints
         .first()
-        .and_then(|endpoint| endpoint.report.model())
+        .and_then(|endpoint| {
+            endpoint
+                .report
+                .model(&ctx.services.site_config.bluefield_bmc_rules)
+        })
         .as_deref()
         .and_then(RackProductFamily::from_hardware_model);
 

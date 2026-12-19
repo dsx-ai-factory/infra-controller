@@ -196,6 +196,48 @@ checks.
 For a host whose cards should all operate as NICs, set `dpu_policy = "nic"`
 as described in [Section 3.3, DPU in NIC mode](#33-dpu-in-nic-mode).
 
+### BlueField generation from DPU BMC inventory
+
+Set top-level `bluefield_bmc_rules` in the API TOML (`--config-path` or
+`--site-config-path`) and restart `nico-api`. Rules infer generation from a
+recognized BlueField BMC's own Redfish inventory; they do not select DPU/NIC
+operating mode. The primary ComputerSystem ID must be `Bluefield` or `BlueField_0`.
+
+For example, identify a synthetic OEM family by model and part number:
+
+```toml
+[[bluefield_bmc_rules]]
+id = "site-oem-bf3"
+generation = "bluefield3"
+conditions = [
+  { sources = ["service_root_product", "chassis_model"], patterns = [{ prefix = "OEM-BF3-" }] },
+  { sources = ["system_part_number", "chassis_part_number"], patterns = [{ prefix = "OEM-BF3-100-" }] },
+]
+```
+
+Replace the synthetic values with verified site inventory. Rules run in order
+before built-ins; the first rule whose conditions all match wins. Within each
+condition, any inventory value from any listed source may match any pattern.
+Each pattern uses exactly one of `exact`, `prefix`, or `contains`; comparisons
+trim surrounding whitespace and ignore ASCII case.
+
+Sources are `service_root_product`, `system_part_number` (primary ComputerSystem),
+`chassis_model`, and `chassis_part_number`. Chassis sources read only `Card1`,
+`Bluefield_BMC`, and `BlueField_BMC_0`; system and chassis IDs are case-sensitive.
+Generation values are `bluefield2`, `bluefield3`, `bluefield4`, and `unknown`.
+An earlier `unknown` rule can exclude an exception from later rules, including
+built-ins. It leaves generation unknown and does not block ingestion.
+
+Use unique, nonblank rule IDs without surrounding whitespace; IDs must not
+collide with built-ins. Conditions, sources, and patterns must be nonempty,
+and pattern text must not be blank. Invalid rules fail configuration loading.
+
+Configuration layers apply in order: base TOML, site TOML, environment.
+Omitting the setting inherits the earlier list; supplying a list replaces it.
+`bluefield_bmc_rules = []` uses only built-ins.
+Rules also affect inferred model strings and firmware profile lookup; explicit
+primary ComputerSystem.Model values take precedence over inferred strings.
+
 ### Expected Machine Interface Declarations
 
 The optional `interfaces` array declares host and DPU interfaces. Each
