@@ -112,7 +112,7 @@ async fn patch_managers_oem_dell_attributes<C: Callbacks>(
         return http::not_found();
     };
     state.patch_attributes(attrs);
-    json!({}).into_ok_response()
+    http::ok_success()
 }
 
 const DELL_JOB_TYPE: &str = "DellConfiguration";
@@ -181,7 +181,7 @@ async fn post_dell_create_bios_job<C: Callbacks>(State(state): State<BmcState<C>
 }
 
 async fn post_delete_job_queue() -> Response {
-    json!({}).into_ok_response()
+    http::ok_success()
 }
 
 async fn post_import_sys_configuration<C: Callbacks>(State(state): State<BmcState<C>>) -> Response {

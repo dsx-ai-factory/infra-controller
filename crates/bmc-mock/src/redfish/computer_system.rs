@@ -978,7 +978,7 @@ async fn patch_settings<C: Callbacks>(
     ) {
         http::ok_no_content()
     } else {
-        json!({}).into_ok_response()
+        http::ok_success()
     }
 }
 
@@ -1010,18 +1010,18 @@ async fn patch_system<C: Callbacks>(
                 if matches!(&state.oem_state, OemState::DellIdrac(_)) {
                     redfish::oem::dell::idrac::create_job_with_location(state.clone())
                 } else {
-                    json!({}).into_ok_response()
+                    http::ok_success()
                 }
             }
             BootOrderMode::ViaSettings => json!("Boot order setup must use Settings resource")
                 .into_response(StatusCode::BAD_REQUEST),
             BootOrderMode::Generic | BootOrderMode::WithIloSettings => {
                 system_state.state.boot.set_order(new_boot_order);
-                json!({}).into_ok_response()
+                http::ok_success()
             }
         }
     } else {
-        json!({}).into_ok_response()
+        http::ok_success()
     };
     if let Some(boot) = boot {
         system_state
@@ -1064,7 +1064,7 @@ async fn post_reset_system<C: Callbacks>(
                 &resource(&system_id).odata_id,
                 reset_type,
             ));
-            json!({}).into_ok_response()
+            http::ok_success()
         }
         Err(ActionError::BadRequest(_)) => StatusCode::BAD_REQUEST.into_response(),
         Err(ActionError::Internal(_)) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -1102,7 +1102,7 @@ async fn post_hpe_system_reset<C: Callbacks>(
         return http::bad_request("AuxCycle requires the system to be powered off");
     }
     match callbacks.device_effect(DeviceEffect::AuxPowerCycle).await {
-        Ok(()) => json!({}).into_ok_response(),
+        Ok(()) => http::ok_success(),
         Err(ActionError::BadRequest(error)) => http::bad_request(&error.to_string()),
         Err(ActionError::Internal(error)) => {
             tracing::error!(%error, system_id, "HPE AuxCycle failed");
@@ -1144,7 +1144,7 @@ async fn patch_secure_boot<C: Callbacks>(
     {
         system_state.state.set_secure_boot_enabled(v);
     }
-    json!({}).into_ok_response()
+    http::ok_success()
 }
 
 async fn get_boot_options_collection<C: Callbacks>(
@@ -1218,7 +1218,7 @@ async fn patch_boot_option_settings<C: Callbacks>(
     ) {
         http::ok_no_content()
     } else {
-        json!({}).into_ok_response()
+        http::ok_success()
     }
 }
 
@@ -1260,7 +1260,7 @@ async fn patch_hpe_boot_settings<C: Callbacks>(
         return http::not_found();
     };
     boot_order.set(Some(request.persistent_boot_config_order));
-    json!({}).into_ok_response()
+    http::ok_success()
 }
 
 async fn get_log_services_collection<C: Callbacks>(
@@ -1552,7 +1552,7 @@ async fn change_bios_password_action<C: Callbacks>(
         &request.old_password,
         request.new_password,
     ) {
-        json!({}).into_ok_response()
+        http::ok_success()
     } else {
         http::bad_request("the old BIOS password does not match")
     }
@@ -1844,6 +1844,53 @@ mod tests {
         );
         let system = get_json(&router, &resource(system_id).odata_id).await;
         assert_eq!(system["Boot"]["BootSourceOverrideEnabled"], "Disabled");
+    }
+
+    /// A reset or boot-override reply is a success the driver backend's
+    /// Redfish client decodes. An empty object is neither the requested
+    /// resource nor a success message, so the client reports the completed
+    /// request as an invalid response.
+    #[tokio::test]
+    async fn reset_and_boot_override_replies_decode_as_successes() {
+        let (router, _state) = dell_router();
+        let system_id = "System.Embedded.1";
+        for (method, path, body) in [
+            (
+                Method::POST,
+                reset_target(system_id),
+                json!({"ResetType": "ForceRestart"}),
+            ),
+            (
+                Method::PATCH,
+                resource(system_id).odata_id.to_string(),
+                json!({"Boot": {
+                    "BootSourceOverrideEnabled": "Once",
+                    "BootSourceOverrideTarget": "Pxe",
+                }}),
+            ),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method.clone())
+                        .uri(&path)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let headers = response.headers().clone();
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let url = url::Url::parse(&format!("https://192.0.2.1{path}")).unwrap();
+            if let Err(error) =
+                nv_redfish::bmc_http::decode_modification::<()>(&url, status, &headers, &body)
+            {
+                panic!("{method} {path}: {error}");
+            }
+        }
     }
 
     #[tokio::test]

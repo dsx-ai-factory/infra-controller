@@ -688,7 +688,7 @@ async fn post_reset_manager<C: Callbacks>(
         event_service = state.event_service.is_some(),
         "BMC self-reset"
     );
-    json!({}).into_ok_response()
+    http::ok_success()
 }
 
 #[derive(Deserialize)]
@@ -779,7 +779,7 @@ async fn factory_reset<C: Callbacks>(
                 &resource(manager_id).odata_id,
                 action,
             ));
-            json!({}).into_ok_response()
+            http::ok_success()
         }
         Err(ActionError::BadRequest(error)) => {
             http::redfish_error(StatusCode::BAD_REQUEST, &error.to_string())
