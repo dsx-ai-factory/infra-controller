@@ -28,7 +28,9 @@ use mac_address::MacAddress;
 use model::errors::OperatorError;
 use model::expected_entity::ExpectedEntity;
 use model::machine::MachineInterfaceSnapshot;
-use model::site_explorer::{EndpointExplorationError, EndpointExplorationReport, ExploredEndpoint};
+use model::site_explorer::{
+    EndpointExplorationError, EndpointExplorationReport, EndpointType, ExploredEndpoint,
+};
 use sqlx::PgPool;
 
 use crate::endpoint_lock::{EndpointExplorationGuard, EndpointExplorationLocks};
@@ -74,6 +76,7 @@ pub enum EndpointExplorationServiceError {
 
 struct EndpointProbeResult {
     result: Result<EndpointExplorationReport, EndpointExplorationError>,
+    report_with_last_firmware: Option<EndpointExplorationReport>,
     redfish_explore_duration: Duration,
     _guard: EndpointExplorationGuard,
 }
@@ -82,6 +85,7 @@ struct EndpointProbeResult {
 pub(super) struct EndpointProbeFailure {
     pub(super) error: EndpointExplorationError,
     pub(super) latency: Duration,
+    pub(super) report_with_last_firmware: Option<EndpointExplorationReport>,
 }
 
 impl From<EndpointProbeFailure> for EndpointExplorationReport {
@@ -95,10 +99,20 @@ impl From<EndpointProbeFailure> for EndpointExplorationReport {
 
 pub(super) struct EndpointExplorationTaskResult<'a> {
     pub(super) endpoint: Endpoint<'a>,
-    /// A failed first probe creates a report. Later failures preserve the last known inventory.
+    /// A failed first probe creates a report. Later failures preserve the last known inventory,
+    /// or only its firmware list if that is all the BMC couldn't return.
     pub(super) result: Result<EndpointExplorationReport, EndpointProbeFailure>,
     pub(super) redfish_explore: Duration,
     pub(super) failure_context_load: Option<Duration>,
+}
+
+impl EndpointExplorationTaskResult<'_> {
+    pub(super) fn fresh_report_mut(&mut self) -> Option<&mut EndpointExplorationReport> {
+        match &mut self.result {
+            Ok(report) => Some(report),
+            Err(failure) => failure.report_with_last_firmware.as_mut(),
+        }
+    }
 }
 
 /// Coordinates endpoint report generation across periodic and explicit refresh callers.
@@ -169,9 +183,7 @@ impl EndpointExplorationService {
                 endpoint.target,
                 endpoint.iface,
                 endpoint.expected,
-                endpoint
-                    .last_explored
-                    .and_then(|e| e.report.last_exploration_error.as_ref()),
+                endpoint.last_explored.map(|e| &e.report),
                 endpoint
                     .last_explored
                     .and_then(ExploredEndpoint::boot_interface_target)
@@ -247,9 +259,17 @@ impl EndpointExplorationService {
                         "Failed to explore endpoint"
                     );
                 }
+                let latency = start.elapsed();
+                let report_with_last_firmware =
+                    probe.report_with_last_firmware.map(|mut report| {
+                        report.last_exploration_error = Some(error.clone());
+                        report.last_exploration_latency = Some(latency);
+                        report
+                    });
                 Err(EndpointProbeFailure {
                     error,
-                    latency: start.elapsed(),
+                    latency,
+                    report_with_last_firmware,
                 })
             }
         };
@@ -268,11 +288,14 @@ impl EndpointExplorationService {
         address: SocketAddr,
         interface: &MachineInterfaceSnapshot,
         expected: Option<&ExpectedEntity>,
-        last_exploration_error: Option<&EndpointExplorationError>,
+        last_report: Option<&EndpointExplorationReport>,
         boot_interface: Option<BootInterfaceTarget>,
         credentials: EndpointCredentials<'_>,
     ) -> Option<EndpointProbeResult> {
         let guard = self.locks.try_claim(address.ip())?;
+        let last_exploration_error =
+            last_report.and_then(|report| report.last_exploration_error.as_ref());
+        let mut report_with_last_firmware = None;
 
         let redfish_explore_started_at = Instant::now();
         let mut result = self
@@ -286,23 +309,44 @@ impl EndpointExplorationService {
                 IpAddressFamily::Ipv4,
                 credentials,
             )
-            .await;
+            .await
+            .and_then(|mut report| {
+                let Some(error) = report
+                    .last_exploration_error
+                    .take_if(|error| error.is_firmware_inventory_only())
+                else {
+                    return Ok(report);
+                };
+                report_with_last_firmware = last_report
+                    .filter(|last| last.endpoint_type != EndpointType::Unknown)
+                    .map(|last| EndpointExplorationReport {
+                        service: last.service.clone(),
+                        ..report
+                    });
+                Err(error)
+            });
         let redfish_explore_duration = redfish_explore_started_at.elapsed();
         if let Err(EndpointExplorationError::ConnectionTimeout {
-            consecutive_count, ..
+            consecutive_count,
+            firmware_inventory_only,
+            ..
         }) = &mut result
         {
             *consecutive_count = match last_exploration_error {
                 Some(EndpointExplorationError::ConnectionTimeout {
                     consecutive_count: previous,
+                    firmware_inventory_only: previous_firmware_inventory_only,
                     ..
-                }) => previous.saturating_add(1),
+                }) if previous_firmware_inventory_only == firmware_inventory_only => {
+                    previous.saturating_add(1)
+                }
                 _ => 1,
             };
         }
 
         Some(EndpointProbeResult {
             result,
+            report_with_last_firmware,
             redfish_explore_duration,
             _guard: guard,
         })
@@ -404,7 +448,7 @@ impl EndpointExplorationService {
                     bmc_address,
                     &bmc_interface,
                     expected.as_ref(),
-                    existing_report.last_exploration_error.as_ref(),
+                    Some(&existing_report),
                     boot_interface,
                     EndpointCredentials {
                         planned_root: None,
@@ -416,18 +460,19 @@ impl EndpointExplorationService {
                 .await
                 .ok_or(EndpointExplorationServiceError::AlreadyInProgress(bmc_ip))?;
 
-            let mut report = match probe.result {
-                Ok(mut report) => {
+            let (fresh_report, error) = match probe.result {
+                Ok(report) => (Some(report), None),
+                Err(error) => (probe.report_with_last_firmware, Some(error)),
+            };
+            let mut report = match fresh_report {
+                Some(mut report) => {
                     let firmware_config = service.firmware_config_snapshot().await?;
                     enrich_endpoint_exploration_report(&mut report, &firmware_config);
                     report
                 }
-                Err(error) => {
-                    let mut report = existing_report;
-                    report.last_exploration_error = Some(error);
-                    report
-                }
+                None => existing_report,
             };
+            report.last_exploration_error = error;
             report.last_exploration_latency = Some(probe.redfish_explore_duration);
 
             let mut txn = service.database_connection.txn_begin().await?;

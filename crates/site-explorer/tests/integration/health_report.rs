@@ -27,7 +27,9 @@ use carbide_uuid::machine::MachineId;
 use db::TransactionVending as _;
 use model::expected_machine::{ExpectedMachine, ExpectedMachineData};
 use model::machine::machine_search_config::MachineSearchConfig;
-use model::site_explorer::{EndpointExplorationError, EndpointType};
+use model::site_explorer::{
+    EndpointExplorationError, EndpointExplorationReport, EndpointType, PowerState,
+};
 use rpc::forge::forge_server::Forge;
 use tonic::Request;
 
@@ -278,6 +280,7 @@ async fn test_dual_stack_bmc_health_preserves_active_alerts(
     let ipv4_timeout = EndpointExplorationError::ConnectionTimeout {
         details: "IPv4 chassis query".to_string(),
         consecutive_count: 1,
+        firmware_inventory_only: false,
     };
     let ipv6_refusal = EndpointExplorationError::ConnectionRefused {
         details: "Redfish listener refused the probe".to_string(),
@@ -452,6 +455,7 @@ async fn test_site_explorer_timeouts_prevent_allocations_after_threshold(
         Err(EndpointExplorationError::ConnectionTimeout {
             details: "chassis collection".to_string(),
             consecutive_count: 1,
+            firmware_inventory_only: false,
         }),
     );
     for expected_classifications in [vec![], vec!["PreventAllocations".to_string()]] {
@@ -468,6 +472,177 @@ async fn test_site_explorer_timeouts_prevent_allocations_after_threshold(
             .expect("expected a BmcExplorationFailure alert");
         assert_eq!(alert.classifications, expected_classifications);
     }
+
+    Ok(())
+}
+
+#[sqlx_test]
+async fn test_site_explorer_firmware_inventory_failure_keeps_host_allocatable(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let test_harness = TestHarness::builder(pool.clone())
+        .with_resource_pools(ResourcePoolBuilder::default().build())
+        .build()
+        .await;
+    let domain = test_harness.test_domain().await;
+    let network_controller = test_harness.network_controller();
+    let underlay_segment = network_controller.create_underlay_segment(&domain).await;
+    network_controller.create_admin_segment(&domain).await;
+    let explorer = test_site_explorer(
+        &test_harness,
+        SiteExplorerConfig {
+            exploration_timeouts_before_prevent_allocations: 2,
+            ..health_site_explorer_config()
+        },
+    );
+    let (created_host, build_data) = test_harness
+        .managed_host_builder(&explorer, underlay_segment)
+        .with_dpu_network_status_reported()
+        .build()
+        .await;
+    let host_bmc_ip = build_data.host_bmc_ip();
+    let healthy = db::explored_endpoints::find_report_by_ip(&pool, host_bmc_ip)
+        .await?
+        .expect("the ingested host has a BMC report");
+
+    let timeout = |firmware_inventory_only| EndpointExplorationError::ConnectionTimeout {
+        details: "timed out".to_string(),
+        consecutive_count: 1,
+        firmware_inventory_only,
+    };
+    let redfish_error = |firmware_inventory_only| EndpointExplorationError::RedfishError {
+        details: "missing field `Id`".to_string(),
+        response_body: None,
+        response_code: None,
+        firmware_inventory_only,
+    };
+    let forbidden_inventory = EndpointExplorationError::VikingFWInventoryForbiddenError {
+        details: "HTTP 403".to_string(),
+        response_body: None,
+        response_code: Some(403),
+        firmware_inventory_only: true,
+    };
+    let without_firmware = |error| {
+        Ok(EndpointExplorationReport {
+            service: vec![],
+            last_exploration_error: Some(error),
+            ..healthy.clone()
+        })
+    };
+    let prevent_allocations = vec![health_report::HealthAlertClassification::prevent_allocations()];
+    for (step, result, expected_classifications) in [
+        (
+            "first inventory timeout",
+            without_firmware(timeout(true)),
+            vec![],
+        ),
+        (
+            "second inventory timeout",
+            without_firmware(timeout(true)),
+            vec![],
+        ),
+        (
+            "third inventory timeout",
+            without_firmware(timeout(true)),
+            vec![],
+        ),
+        ("first full timeout", Err(timeout(false)), vec![]),
+        (
+            "second full timeout",
+            Err(timeout(false)),
+            prevent_allocations.clone(),
+        ),
+        (
+            "broken inventory entry",
+            without_firmware(redfish_error(true)),
+            vec![],
+        ),
+        (
+            "refused inventory",
+            without_firmware(forbidden_inventory),
+            vec![],
+        ),
+        (
+            "other broken response",
+            Err(redfish_error(false)),
+            prevent_allocations,
+        ),
+    ] {
+        explorer.insert_endpoint_result(host_bmc_ip, result);
+        explorer.run_single_iteration().await?;
+        let report = stored_explorer_report(&pool, created_host.host.id.into())
+            .await?
+            .expect("expected a site explorer health report");
+        let [alert] = report.alerts.as_slice() else {
+            panic!("{step}: expected one alert, got {report:?}");
+        };
+        assert_eq!(alert.id.as_str(), "BmcExplorationFailure", "{step}");
+        assert_eq!(alert.classifications, expected_classifications, "{step}");
+    }
+
+    Ok(())
+}
+
+#[sqlx_test]
+async fn test_site_explorer_firmware_inventory_failure_updates_everything_else(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let test_harness = TestHarness::builder(pool.clone())
+        .with_resource_pools(ResourcePoolBuilder::default().build())
+        .build()
+        .await;
+    let domain = test_harness.test_domain().await;
+    let network_controller = test_harness.network_controller();
+    let underlay_segment = network_controller.create_underlay_segment(&domain).await;
+    network_controller.create_admin_segment(&domain).await;
+    let explorer = test_site_explorer(&test_harness, health_site_explorer_config());
+    let (created_host, build_data) = test_harness
+        .managed_host_builder(&explorer, underlay_segment)
+        .with_dpu_network_status_reported()
+        .build()
+        .await;
+    let host_bmc_ip = build_data.host_bmc_ip();
+    let healthy = db::explored_endpoints::find_report_by_ip(&pool, host_bmc_ip)
+        .await?
+        .expect("the ingested host has a BMC report");
+    assert!(!healthy.service.is_empty());
+
+    let mut powered_off = healthy.clone();
+    powered_off.systems[0].power_state = PowerState::Off;
+    powered_off.service = vec![];
+    powered_off.last_exploration_error = Some(EndpointExplorationError::RedfishError {
+        details: "HTTP 503 at firmware inventories".to_string(),
+        response_body: None,
+        response_code: Some(503),
+        firmware_inventory_only: true,
+    });
+    explorer.insert_endpoint_result(host_bmc_ip, Ok(powered_off.clone()));
+    explorer.run_single_iteration().await?;
+
+    let endpoint = db::explored_endpoints::find_by_ips(&pool, vec![host_bmc_ip])
+        .await?
+        .pop()
+        .expect("the host BMC is still explored");
+    assert_eq!(endpoint.report.systems, powered_off.systems);
+    assert_eq!(endpoint.report.service, healthy.service);
+    assert_eq!(
+        endpoint.report.last_exploration_error,
+        powered_off.last_exploration_error
+    );
+    assert!(endpoint.waiting_for_explorer_refresh);
+
+    let report = stored_explorer_report(&pool, created_host.host.id.into())
+        .await?
+        .expect("expected a site explorer health report");
+    let alert = report
+        .alerts
+        .iter()
+        .find(|alert| alert.id.as_str() == "PoweredOff")
+        .expect("expected a PoweredOff alert");
+    assert_eq!(
+        alert.classifications,
+        vec![health_report::HealthAlertClassification::prevent_allocations()]
+    );
 
     Ok(())
 }

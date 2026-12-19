@@ -129,6 +129,7 @@ impl Env {
             details: "transient failure on an ingested device".to_string(),
             response_body: None,
             response_code: Some(500),
+            firmware_inventory_only: false,
         };
         explorer.insert_endpoint_result(address, Err(error.clone()));
 

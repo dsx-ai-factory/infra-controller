@@ -441,7 +441,7 @@ impl RedfishClient {
             ),
         )
         .await
-        .map_err(map_nv_redfish_explore_error)?;
+        .or_else(report_without_firmware_inventory)?;
 
         // An IPv6 probe can check NIC settings, but it cannot verify the NIC's boot order.
         if boot_address_family == IpAddressFamily::Ipv4 {
@@ -1143,6 +1143,7 @@ pub(crate) fn map_platform_error(error: PlatformError) -> EndpointExplorationErr
                 UnreachableCause::TimedOut => EndpointExplorationError::ConnectionTimeout {
                     details,
                     consecutive_count: 1,
+                    firmware_inventory_only: false,
                 },
                 UnreachableCause::Other => EndpointExplorationError::Unreachable {
                     details: Some(details),
@@ -1158,11 +1159,13 @@ pub(crate) fn map_platform_error(error: PlatformError) -> EndpointExplorationErr
             details: error.to_string(),
             response_body: None,
             response_code: Some(*status),
+            firmware_inventory_only: false,
         },
         _ => EndpointExplorationError::RedfishError {
             details: error.to_string(),
             response_body: None,
             response_code: None,
+            firmware_inventory_only: false,
         },
     }
 }
@@ -1185,6 +1188,7 @@ pub(crate) fn map_redfish_error(error: RedfishError) -> EndpointExplorationError
                 EndpointExplorationError::ConnectionTimeout {
                     details,
                     consecutive_count: 1,
+                    firmware_inventory_only: false,
                 }
             } else {
                 EndpointExplorationError::Unreachable {
@@ -1206,6 +1210,7 @@ pub(crate) fn map_redfish_error(error: RedfishError) -> EndpointExplorationError
                 ),
                 response_body: Some(response_body.clone()),
                 response_code: Some(status_code.as_u16()),
+                firmware_inventory_only: false,
             }
         }
         RedfishError::HTTPErrorCode {
@@ -1231,18 +1236,21 @@ pub(crate) fn map_redfish_error(error: RedfishError) -> EndpointExplorationError
             details: format!("HTTP {status_code} at {url}"),
             response_body: Some(response_body.clone()),
             response_code: Some(status_code.as_u16()),
+            firmware_inventory_only: false,
         },
         RedfishError::JsonDeserializeError { url, body, source } => {
             EndpointExplorationError::RedfishError {
                 details: format!("Failed to deserialize data from {url}: {source}"),
                 response_body: Some(body.clone()),
                 response_code: None,
+                firmware_inventory_only: false,
             }
         }
         _ => EndpointExplorationError::RedfishError {
             details: error.to_string(),
             response_body: None,
             response_code: None,
+            firmware_inventory_only: false,
         },
     }
 }
@@ -1277,13 +1285,29 @@ fn record_evaluated_boot_interface(
     }
 }
 
+fn report_without_firmware_inventory(
+    mut err: bmc_explorer::Error<carbide_redfish::nv_redfish::RedfishBmc>,
+) -> Result<EndpointExplorationReport, EndpointExplorationError> {
+    let report = err.take_report();
+    let error = map_nv_redfish_explore_error(err);
+    match report {
+        Some(mut report) if error.is_firmware_inventory_only() => {
+            report.last_exploration_error = Some(error);
+            Ok(*report)
+        }
+        _ => Err(error),
+    }
+}
+
 fn map_nv_redfish_explore_error(
     err: bmc_explorer::Error<carbide_redfish::nv_redfish::RedfishBmc>,
 ) -> EndpointExplorationError {
     type BmcError = carbide_redfish::nv_redfish::BmcError;
     use carbide_redfish::nv_redfish::Error;
+    let firmware_inventory_only = err.is_firmware_inventory();
     match err {
-        bmc_explorer::Error::NvRedfish { context, err } => match *err {
+        bmc_explorer::Error::NvRedfish { context, err }
+        | bmc_explorer::Error::FirmwareInventory { context, err, .. } => match *err {
             Error::Bmc(err) => match err {
                 BmcError::ReqwestError(err) => {
                     let details = format!(
@@ -1296,6 +1320,7 @@ fn map_nv_redfish_explore_error(
                         EndpointExplorationError::ConnectionTimeout {
                             details,
                             consecutive_count: 1,
+                            firmware_inventory_only,
                         }
                     } else {
                         EndpointExplorationError::Unreachable {
@@ -1316,6 +1341,7 @@ fn map_nv_redfish_explore_error(
                                 ),
                                 response_body: Some(text),
                                 response_code: Some(status.as_u16()),
+                                firmware_inventory_only,
                             }
                         }
                         http::StatusCode::UNAUTHORIZED | http::StatusCode::FORBIDDEN
@@ -1334,6 +1360,7 @@ fn map_nv_redfish_explore_error(
                             details: format!("HTTP {status} at {context} ({url})"),
                             response_body: Some(text),
                             response_code: Some(status.as_u16()),
+                            firmware_inventory_only,
                         },
                     }
                 }
@@ -1341,22 +1368,26 @@ fn map_nv_redfish_explore_error(
                     details: format!("context: {context}; json error: {err}"),
                     response_body: None,
                     response_code: None,
+                    firmware_inventory_only,
                 },
                 err => EndpointExplorationError::RedfishError {
                     details: format!("context: {context}; error: {err}"),
                     response_body: None,
                     response_code: None,
+                    firmware_inventory_only,
                 },
             },
             Error::Json(err) => EndpointExplorationError::RedfishError {
                 details: format!("context: {context}; json error: {err}"),
                 response_body: None,
                 response_code: None,
+                firmware_inventory_only,
             },
             err => EndpointExplorationError::RedfishError {
                 details: format!("context: {context}; error: {err}"),
                 response_body: None,
                 response_code: None,
+                firmware_inventory_only,
             },
         },
         err => EndpointExplorationError::Other {
@@ -1409,6 +1440,7 @@ mod tests {
         InternalLockdownStatus, LockdownState, MachineSetupStatus, PowerDispatch, PowerState,
         ProxiedPools, RedfishClient, ResetType, lockdown_report, map_nv_redfish_explore_error,
         map_redfish_error, nv_bmc_explore_config, record_evaluated_boot_interface,
+        report_without_firmware_inventory,
     };
 
     fn test_addr() -> SocketAddr {
@@ -1441,6 +1473,85 @@ mod tests {
                 LockdownState::Unknown => InternalLockdownStatus::Partial,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn mapped_errors_tell_firmware_inventory_failures_apart() {
+        use std::time::Duration;
+
+        use carbide_redfish::nv_redfish::{BmcError, Error};
+        use nv_redfish::bmc_http::reqwest::{Client, ClientParams};
+        use nv_redfish::bmc_http::{BmcCredentials, HttpClient as _};
+
+        let silent_bmc = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", silent_bmc.local_addr().unwrap());
+        let client =
+            Client::with_params(ClientParams::new().timeout(Duration::from_millis(50))).unwrap();
+
+        for firmware_inventory_only in [true, false] {
+            let timeout = client
+                .poll::<Value>(
+                    url.parse().unwrap(),
+                    &BmcCredentials::new("root".to_string(), "password".to_string()),
+                    &http::HeaderMap::new(),
+                )
+                .await
+                .expect_err("a silent BMC times out");
+            let unavailable = BmcError::InvalidResponse {
+                url: url.parse().unwrap(),
+                status: http::StatusCode::SERVICE_UNAVAILABLE,
+                text: String::new(),
+            };
+            let forbidden = BmcError::InvalidResponse {
+                url: format!("{url}/redfish/v1/UpdateService/FirmwareInventory")
+                    .parse()
+                    .unwrap(),
+                status: http::StatusCode::FORBIDDEN,
+                text: String::new(),
+            };
+            let broken_entry = serde_json::from_str::<Value>("{").unwrap_err();
+
+            for err in [
+                Error::Bmc(timeout),
+                Error::Bmc(unavailable),
+                Error::Bmc(forbidden),
+                Error::Json(broken_entry),
+            ] {
+                let err = Box::new(err);
+                let err = if firmware_inventory_only {
+                    bmc_explorer::Error::FirmwareInventory {
+                        context: "firmware inventories",
+                        err,
+                        report: Box::default(),
+                    }
+                } else {
+                    bmc_explorer::Error::NvRedfish {
+                        context: "systems",
+                        err,
+                    }
+                };
+                let result = report_without_firmware_inventory(err);
+                if firmware_inventory_only {
+                    let error = result.unwrap().last_exploration_error.unwrap();
+                    assert!(error.is_firmware_inventory_only(), "{error:?}");
+                } else {
+                    let error = result.unwrap_err();
+                    assert!(!error.is_firmware_inventory_only(), "{error:?}");
+                }
+            }
+        }
+
+        let unauthorized = bmc_explorer::Error::FirmwareInventory {
+            context: "firmware inventories",
+            err: Box::new(Error::Bmc(BmcError::InvalidResponse {
+                url: url.parse().unwrap(),
+                status: http::StatusCode::UNAUTHORIZED,
+                text: String::new(),
+            })),
+            report: Box::default(),
+        };
+        let error = report_without_firmware_inventory(unauthorized).unwrap_err();
+        assert!(error.is_unauthorized(), "{error:?}");
     }
 
     /// Both mappers keep a 403 for an unlicensed request as a Redfish error

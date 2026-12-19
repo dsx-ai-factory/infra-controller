@@ -20,6 +20,7 @@ use nv_redfish::update_service::SoftwareInventory;
 use nv_redfish::{Bmc, ServiceRoot};
 
 use crate::drives::ExploredDrives;
+use crate::error::FIRMWARE_INVENTORIES;
 use crate::{Error, hw};
 
 pub(crate) struct ExploredInventories<B: Bmc> {
@@ -36,7 +37,7 @@ impl<B: Bmc> ExploredInventories<B> {
                 .ok_or_else(Error::bmc_not_provided("update service"))?
                 .firmware_inventories()
                 .await
-                .map_err(Error::nv_redfish("firmware inventories"))?
+                .map_err(Error::nv_redfish(FIRMWARE_INVENTORIES))?
                 .unwrap_or_default(),
         })
     }
