@@ -238,7 +238,21 @@ async fn run_integration() -> eyre::Result<()> {
     // Begin the integration test by starting an API server. This will be shared between multiple
     // individual machine-a-tron-based tests, which can run in parallel against the same instance.
     let cancel_token = CancellationToken::new();
-    let server_handle_1 = utils::start_api_server(
+    // `exercise_ib_partition_mtu_fallback` and `prepare_measured_boot_metric_aliases` create
+    // fixtures after the machine scenarios. Shorten the IB controller and measured-boot collector
+    // intervals on both servers so their metrics appear without the shared config's longer waits.
+    // These intervals apply for the whole test.
+    let catalogue_overrides: toml::Table = toml::from_str(
+        r#"
+        [ib_partition_state_controller.controller]
+        iteration_time = "100ms"
+        processor_dispatch_interval = "50ms"
+
+        [measured_boot_collector]
+        run_interval = "1s"
+        "#,
+    )?;
+    let server_handle_1 = utils::start_api_server_with_config(
         &mut test_env,
         TestApiServerArgs {
             bmc_proxy: Some(HostPortPair::HostAndPort(
@@ -251,6 +265,7 @@ async fn run_integration() -> eyre::Result<()> {
             insecure_discovery: true,
         },
         cancel_token.clone(),
+        catalogue_overrides.clone(),
     )
     .await?;
     let first_startup_bindings = db::resource_pool::binding::all(&test_env.db_pool).await?;
@@ -268,7 +283,7 @@ async fn run_integration() -> eyre::Result<()> {
     assert_eq!(vni_binding.backend_name, None);
     assert!(!vni_binding.binding_id.is_nil());
 
-    let server_handle_2 = utils::start_api_server(
+    let server_handle_2 = utils::start_api_server_with_config(
         &mut test_env,
         TestApiServerArgs {
             bmc_proxy: Some(HostPortPair::HostAndPort(
@@ -281,6 +296,7 @@ async fn run_integration() -> eyre::Result<()> {
             insecure_discovery: true,
         },
         cancel_token.clone(),
+        catalogue_overrides,
     )
     .await?;
 
