@@ -401,7 +401,7 @@ impl AgentService<'_> {
                     NetworkUpdate::default()
                 };
                 if let Some(Err(error)) = &update.astra_result {
-                    tracing::debug!(%error, "Astra attachment reconciliation has not converged");
+                    tracing::info!(%error, "Astra attachment reconciliation has not converged");
                 }
                 observation.healthy = platform.observe(&conf, instance, &update, status).await;
                 observation.has_changed_configs = update.has_changed_configs;

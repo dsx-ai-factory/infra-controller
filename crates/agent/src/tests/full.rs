@@ -925,8 +925,8 @@ async fn astra_failure_reports_without_blocking_network_configuration_and_recove
             "tests::full::astra_failure_reports_without_blocking_network_configuration_and_recovers",
             "ASTRA_RECOVERY_TEST_CHILD",
         )?;
-        // Both report phases allow 60 seconds, with time for startup and cleanup.
-        let output = tokio::time::timeout(Duration::from_secs(210), command.output()).await??;
+        // Allow each report phase to finish, including loss after success and omission.
+        let output = tokio::time::timeout(Duration::from_secs(330), command.output()).await??;
         eyre::ensure!(
             output.status.success()
                 && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
@@ -1008,10 +1008,22 @@ async fn astra_failure_reports_without_blocking_network_configuration_and_recove
                 .await
         });
         let result = async {
+            // Check the health report received by Core. Recovery requires an explicit
+            // success probe; a missing report or probe must not count as healthy.
+            let astra_health_matches = |status: &rpc::forge::DpuNetworkStatus, expect_alert: bool| {
+                status.dpu_health.as_ref().is_some_and(|health| {
+                    let alert = health.alerts.iter().find(|alert| alert.id == "AstraWeaveConvergence");
+                    if expect_alert {
+                        alert.is_some_and(|alert| alert.message.contains("injected virtual network list failure"))
+                    } else {
+                        alert.is_none() && health.successes.iter().any(|probe| probe.id == "AstraWeaveConvergence")
+                    }
+                })
+            };
             // First wait for the failed Astra attempt to reach the Core mock.
             // Its report must still acknowledge the successful HBN/DHCP work.
             let failed = wait_for_network_status(&state, |status| {
-                status.network_config_error.as_deref().is_some_and(|error| {
+                astra_health_matches(status, true) && status.network_config_error.as_deref().is_some_and(|error| {
                     error.contains("injected virtual network list failure")
                 })
             })
@@ -1042,7 +1054,7 @@ async fn astra_failure_reports_without_blocking_network_configuration_and_recove
             // must retry Astra while retaining the same network acknowledgements.
             weave_state.lock().await.reject_network_lists = false;
             let recovered = wait_for_network_status(&state, |status| {
-                status.astra_config_status.as_ref().is_some_and(|astra| {
+                astra_health_matches(status, false) && status.astra_config_status.as_ref().is_some_and(|astra| {
                     astra.astra_attachments_status.iter().any(|attachment| {
                         attachment.status.as_ref().is_some_and(|status| {
                             status.phase == rpc::forge::AstraPhase::PhaseReady as i32
@@ -1068,6 +1080,30 @@ async fn astra_failure_reports_without_blocking_network_configuration_and_recove
                     && attachment.revision == expected_attachment.revision,
                 "astra recovery did not acknowledge the unchanged attachment: {attachment:?}"
             );
+
+            // A previous success must not mask a later service failure. Verify
+            // the health alert reaches Core and clears after another successful retry.
+            // Keep the desired configuration unchanged so polling must detect both.
+            for reject in [true, false] {
+                weave_state.lock().await.reject_network_lists = reject;
+                let report = wait_for_network_status(&state, |status| astra_health_matches(status, reject)).await?;
+                eyre::ensure!(
+                    report.network_config_version == recovered.network_config_version
+                        && report.instance_network_config_version == recovered.instance_network_config_version,
+                    "astra health changed independent HBN/DHCP acknowledgements: {report:?}"
+                );
+            }
+
+            // A configuration that intentionally omits attachments must stop
+            // reporting the probe, even though attachments were required before.
+            // Neither an alert nor a success applies when convergence is not required.
+            state.lock().await.astra_config.as_mut().unwrap().is_attachment_config_present = Some(false);
+            wait_for_network_status(&state, |status| {
+                status.dpu_health.as_ref().is_some_and(|health| {
+                    !health.alerts.iter().any(|probe| probe.id == "AstraWeaveConvergence")
+                        && !health.successes.iter().any(|probe| probe.id == "AstraWeaveConvergence")
+                })
+            }).await?;
             eyre::ensure!(!agent.is_finished(), "agent exited during astra recovery");
             Ok::<_, eyre::Report>(())
         }

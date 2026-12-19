@@ -1247,7 +1247,7 @@ impl AgentServicePlatform for LinuxAgentPlatform<'_> {
 
         let tenant_peers = ethernet_virtualization::tenant_peers(conf);
         let min_healthy_links = conf.min_dpu_functioning_links.unwrap_or(2) as usize;
-        let health_report = match self.nvue_context.as_ref() {
+        let mut health_report = match self.nvue_context.as_ref() {
             None => {
                 // In `ContainerExec` mode, the DHCP flag represents a real local
                 // reload, so keep the existing wait while that service restarts.
@@ -1279,10 +1279,18 @@ impl AgentServicePlatform for LinuxAgentPlatform<'_> {
                 .await
             }
         };
-        let is_healthy = !health_report.successes.is_empty() && health_report.alerts.is_empty();
+        // Include Astra failures in the overall DPU health report. Do this
+        // only if hbn is up.
         self.is_hbn_up = health::is_up(&health_report);
-        // subset of is_healthy
-        tracing::trace!(%self.machine_id, ?health_report, "HBN health");
+        if conf
+            .astra_config
+            .as_ref()
+            .is_some_and(|config| config.is_attachment_config_present.unwrap_or(true))
+        {
+            health::record_astra_update(&mut health_report, update.astra_result.as_ref());
+        }
+        let is_healthy = !health_report.successes.is_empty() && health_report.alerts.is_empty();
+        tracing::info!(%self.machine_id, ?health_report, "DPU health");
         status_out.dpu_health = Some(health_report.into());
 
         // Process extension services if configuration is available
