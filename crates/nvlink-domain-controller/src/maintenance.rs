@@ -8,7 +8,7 @@ use db::db_read::DbReader;
 use db::nvlink_domain::members::{self, NvLinkDomainTray};
 use model::machine::MachineMaintenanceOperation;
 use model::nvlink_domain::{
-    NvLinkDomainMemberType, NvLinkDomainSnapshot, NvLinkDomainState,
+    NvLinkDomainMemberSource, NvLinkDomainMemberType, NvLinkDomainSnapshot, NvLinkDomainState,
     nvlink_domain_maintenance_initiator,
 };
 use model::power_manager::PowerState;
@@ -55,7 +55,7 @@ pub(crate) async fn handle_maintenance(
     txn: &mut PgConnection,
     state: &mut NvLinkDomainSnapshot,
     maintenance_state: &RackMaintenanceState,
-    _ctx: &mut StateHandlerContext<'_, NvLinkDomainStateHandlerContext>,
+    ctx: &mut StateHandlerContext<'_, NvLinkDomainStateHandlerContext>,
 ) -> Result<StateHandlerOutcome<NvLinkDomainState>, StateHandlerError> {
     match maintenance_state {
         RackMaintenanceState::PowerSequence {
@@ -84,7 +84,7 @@ pub(crate) async fn handle_maintenance(
                 ))
             }
             RackPowerState::PowerReset => match restart_machine_ids {
-                None => request_compute_host_restarts(txn, state).await,
+                None => request_compute_host_restarts(txn, state, ctx.services.member_source).await,
                 Some(machine_ids) => wait_for_compute_host_restarts(txn, state, machine_ids).await,
             },
         },
@@ -105,12 +105,13 @@ pub(crate) async fn handle_maintenance(
 async fn request_compute_host_restarts(
     txn: &mut PgConnection,
     state: &NvLinkDomainSnapshot,
+    member_source: NvLinkDomainMemberSource,
 ) -> Result<StateHandlerOutcome<NvLinkDomainState>, StateHandlerError> {
     let mut domain = state.domain.clone();
     domain
         .members
         .retain(|member| member.component_type == NvLinkDomainMemberType::Compute);
-    let members = members::resolve_domain_members(txn, &domain).await?;
+    let members = members::resolve_domain_members(txn, &domain, member_source).await?;
     if members.iter().any(|member| member.tray.is_none()) {
         return Ok(StateHandlerOutcome::wait(
             "waiting for declared domain compute members before restarting hosts".into(),

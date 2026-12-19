@@ -92,7 +92,9 @@ async fn fixture(pool: &sqlx::PgPool) -> NvLinkDomain {
 async fn resolves_actual_inventory_preserving_missing_positions(pool: sqlx::PgPool) {
     let domain = fixture(&pool).await;
     let mut reader = PgPoolReader::from(pool);
-    let resolved = resolve_domain_members(&mut reader, &domain).await.unwrap();
+    let resolved = resolve_domain_members(&mut reader, &domain, NvLinkDomainMemberSource::Actual)
+        .await
+        .unwrap();
     assert_eq!(
         resolved
             .iter()
@@ -165,7 +167,7 @@ async fn rejects_ambiguous_inventory_and_invalid_rack_indexes(pool: sqlx::PgPool
     .await
     .unwrap();
     assert!(matches!(
-        resolve_domain_members(&mut txn, &domain).await,
+        resolve_domain_members(&mut txn, &domain, NvLinkDomainMemberSource::Actual).await,
         Err(DatabaseError::FailedPrecondition(_))
     ));
     assert!(matches!(
@@ -184,7 +186,7 @@ async fn rejects_ambiguous_inventory_and_invalid_rack_indexes(pool: sqlx::PgPool
     domain.members[0].rack_index = 99;
     let mut reader = PgPoolReader::from(pool);
     assert!(matches!(
-        resolve_domain_members(&mut reader, &domain).await,
+        resolve_domain_members(&mut reader, &domain, NvLinkDomainMemberSource::Actual).await,
         Err(DatabaseError::FailedPrecondition(reason)) if reason.contains("rack index 99")
     ));
 }
@@ -235,7 +237,9 @@ async fn resolves_every_live_declaration_in_one_pass(pool: sqlx::PgPool) {
     txn.commit().await.unwrap();
 
     let mut reader = PgPoolReader::from(pool.clone());
-    let all = resolve_all_domain_members(&mut reader).await.unwrap();
+    let all = resolve_all_domain_members(&mut reader, NvLinkDomainMemberSource::Actual)
+        .await
+        .unwrap();
     let resolved_ids: Vec<NvLinkDomainId> = all
         .resolved
         .iter()
@@ -288,7 +292,9 @@ async fn resolves_every_live_declaration_in_one_pass(pool: sqlx::PgPool) {
     .execute(&mut *txn)
     .await
     .unwrap();
-    let all = resolve_all_domain_members(&mut txn).await.unwrap();
+    let all = resolve_all_domain_members(&mut txn, NvLinkDomainMemberSource::Actual)
+        .await
+        .unwrap();
     txn.rollback().await.unwrap();
     assert_eq!(
         all.resolved
@@ -394,4 +400,160 @@ async fn rack_ownership_follows_declared_positions(pool: sqlx::PgPool) {
         vec![RackId::new("rack-b")]
     );
     txn.rollback().await.unwrap();
+}
+
+/// One rack of expected trays whose actual trays all report the same physical
+/// slot, as racks merged into one virtual rack do.
+async fn expected_fixture(pool: &sqlx::PgPool) -> NvLinkDomain {
+    sqlx::raw_sql(
+        r#"INSERT INTO expected_rack_groups (rack_group_id, topology, racks)
+        VALUES ('group', 'topology', '[{"rack_id":"rack-a","members":[]}]');
+        INSERT INTO racks (id) VALUES ('rack-a');
+        INSERT INTO network_segments (id, name, version)
+        VALUES ('00000000-0000-0000-0000-00000000000a', 'bmc', 'V1-T0');"#,
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let member = |slot_index, component_type| NvLinkDomainMember {
+        rack_index: 0,
+        slot_index,
+        component_type,
+    };
+    let domain = NvLinkDomain {
+        id: NvLinkDomainId::new(uuid::Uuid::new_v4().to_string()),
+        rack_group_id: RackGroupId::new("group"),
+        name: None,
+        members: vec![
+            member(1, NvLinkDomainMemberType::Compute),
+            member(2, NvLinkDomainMemberType::Compute),
+            member(3, NvLinkDomainMemberType::Compute),
+            member(4, NvLinkDomainMemberType::Compute),
+            member(1, NvLinkDomainMemberType::Switch),
+        ],
+    };
+    let mut txn = pool.txn_begin().await.unwrap();
+    crate::nvlink_domain::create(&mut txn, &domain)
+        .await
+        .unwrap();
+    for (seed, mac) in [(1, "02:00:00:00:00:01"), (2, "02:00:00:00:00:02")] {
+        sqlx::query(
+            "INSERT INTO machines (id, dpf, rack_id, slot_number, controller_state)
+            VALUES ($1, '{}', 'rack-a', 5, '{\"state\":\"ready\"}')",
+        )
+        .bind(machine(seed, MachineType::Host))
+        .execute(&mut *txn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO machine_interfaces (machine_id, association_type, segment_id,
+                mac_address, primary_interface, hostname, interface_type)
+            VALUES ($1, 'Machine', '00000000-0000-0000-0000-00000000000a', $2::macaddr,
+                false, $2, 'Bmc')",
+        )
+        .bind(machine(seed, MachineType::Host))
+        .bind(mac)
+        .execute(&mut *txn)
+        .await
+        .unwrap();
+    }
+    // A switch's BMC MAC must already be expected.
+    sqlx::query(
+        "INSERT INTO expected_switches (serial_number, bmc_mac_address, bmc_username,
+            bmc_password, metadata_labels, rack_id)
+        VALUES ('switch', '02:00:00:00:00:11', 'user', 'password', '{\"slot_id\":\"1\"}', 'rack-a')",
+    )
+    .execute(&mut *txn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO switches (id, name, config, rack_id, slot_number, controller_state,
+            bmc_mac_address)
+        VALUES ($1, 'switch', '{}', 'rack-a', 9, '{\"state\":\"created\"}', '02:00:00:00:00:11')",
+    )
+    .bind(switch(1))
+    .execute(&mut *txn)
+    .await
+    .unwrap();
+    // Slot 3 is expected but not discovered; slot 4 is not expected at all.
+    for (mac, slot) in [
+        ("02:00:00:00:00:01", "1"),
+        ("02:00:00:00:00:02", "2"),
+        ("02:00:00:00:00:03", "3"),
+    ] {
+        insert_expected_machine(&mut txn, mac, slot).await;
+    }
+    txn.commit().await.unwrap();
+    domain
+}
+
+async fn insert_expected_machine(txn: &mut sqlx::PgConnection, mac: &str, slot: &str) {
+    sqlx::query(
+        "INSERT INTO expected_machines (serial_number, bmc_mac_address, bmc_username,
+            bmc_password, metadata_labels, rack_id)
+        VALUES ($1, $1::macaddr, 'user', 'password', jsonb_build_object('slot_id', $2::text),
+            'rack-a')",
+    )
+    .bind(mac)
+    .bind(slot)
+    .execute(txn)
+    .await
+    .unwrap();
+}
+
+#[crate::sqlx_test]
+async fn resolves_members_through_expected_slot_labels(pool: sqlx::PgPool) {
+    let domain = expected_fixture(&pool).await;
+    let mut reader = PgPoolReader::from(pool);
+    let resolved = resolve_domain_members(&mut reader, &domain, NvLinkDomainMemberSource::Expected)
+        .await
+        .unwrap();
+    let trays: Vec<Option<String>> = resolved
+        .iter()
+        .map(|member| match &member.tray {
+            Some(NvLinkDomainTray::Compute { machine_id, .. }) => Some(machine_id.to_string()),
+            Some(NvLinkDomainTray::Switch { switch_id, .. }) => Some(switch_id.to_string()),
+            None => None,
+        })
+        .collect();
+    assert_eq!(
+        trays,
+        vec![
+            Some(machine(1, MachineType::Host).to_string()),
+            Some(machine(2, MachineType::Host).to_string()),
+            None,
+            None,
+            Some(switch(1).to_string()),
+        ],
+        "each expected slot finds its tray by BMC MAC; undiscovered and unexpected slots stay empty"
+    );
+
+    // The trays report slots 5 and 9, so actual matching places none of them.
+    let actual = resolve_domain_members(&mut reader, &domain, NvLinkDomainMemberSource::Actual)
+        .await
+        .unwrap();
+    assert!(actual.iter().all(|member| member.tray.is_none()));
+}
+
+#[crate::sqlx_test]
+async fn rejects_duplicate_and_non_numeric_expected_slots(pool: sqlx::PgPool) {
+    let domain = expected_fixture(&pool).await;
+    for (name, slot, reason) in [
+        (
+            "duplicate slot",
+            "1",
+            "multiple Compute trays occupy rack rack-a slot 1",
+        ),
+        ("non-numeric slot", "first", "which is not a slot number"),
+    ] {
+        let mut txn = pool.txn_begin().await.unwrap();
+        insert_expected_machine(&mut txn, "02:00:00:00:00:04", slot).await;
+        let result =
+            resolve_domain_members(&mut txn, &domain, NvLinkDomainMemberSource::Expected).await;
+        assert!(
+            matches!(&result, Err(DatabaseError::FailedPrecondition(message)) if message.contains(reason)),
+            "{name}: {result:?}"
+        );
+        txn.rollback().await.unwrap();
+    }
 }
