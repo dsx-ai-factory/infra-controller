@@ -8,6 +8,13 @@
 - Modules auto-generated from the NICo OpenAPI specification covering
   hardware inventory, provisioning, power control, IP allocation, VPCs,
   networking, BMC/UEFI credentials, SSH keys, and instance lifecycle.
+- `nvidia.infra_controller.nico` inventory plugin: NICo instances as
+  inventory hosts, with API-side scoping (site, VPC, instance type,
+  status), constructed-inventory options (`compose`, `groups`,
+  `keyed_groups`), and inventory caching. The plugin exposes the API
+  payload only; consumers define derived mappings with `compose`.
+  Machines without an Instance can be exposed as hosts too
+  (`include_machines`) for hardware automation before provisioning.
 
 ### New Modules
 
