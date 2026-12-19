@@ -1013,7 +1013,7 @@ script = ["cargo --quiet xtask check-event-names"]
 
 [tasks.check-metric-docs]
 workspace = false
-description = "Fail if a #[derive(Event)] counter/histogram is missing a row in docs/observability/core_metrics.md"
+description = "Fail if a #[derive(Event)] counter/histogram or directly registered observable gauge is missing a row in docs/observability/core_metrics.md"
 script = [
   "cargo --quiet xtask check-metric-docs || (RC=$?; echo 'To fix automatically, run `cargo xtask check-metric-docs --fix`'; exit $RC)",
 ]
