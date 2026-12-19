@@ -187,11 +187,15 @@ func BmcKey(machineType, hardwareType string) string {
 	return machineType + "/" + hardwareType
 }
 
-// MatPod is one MAT pod and the records it served.
+// PodNameLabel is the MAT chart's pod name label: the name the chart's pods list keys, stable across restarts.
+const PodNameLabel = "nvidia-infra-controller/pod-name"
+
+// MatPod is one MAT pod and the records it served. PodName is its PodNameLabel.
 type MatPod struct {
 	UID     string
 	Ready   bool
 	Name    string
+	PodName string
 	IP      netip.Addr
 	Records Response
 }
@@ -292,6 +296,18 @@ dispatch:
 	return inv
 }
 
+// Select is the inventory of the pods keep accepts and their unit counts, without BMC counts or problems.
+func (s *SiteInventory) Select(keep func(*MatPod) bool) SiteInventory {
+	var out SiteInventory
+	for _, p := range s.Pods {
+		if keep(&p) {
+			out.Pods = append(out.Pods, p)
+			out.N.add(&p.Records)
+		}
+	}
+	return out
+}
+
 func readPod(ctx context.Context, reader RecordsReader, pod cluster.PodInfo, port uint16, populated ...bool) (MatPod, string) {
 	if !pod.Ready && (len(populated) == 0 || !populated[0]) {
 		return MatPod{}, fmt.Sprintf("pod %s: not Ready (phase %s)", pod.Name, pod.Phase)
@@ -310,7 +326,7 @@ func readPod(ctx context.Context, reader RecordsReader, pod cluster.PodInfo, por
 	if err != nil {
 		return MatPod{}, fmt.Sprintf("pod %s: reading its records: %s", pod.Name, err)
 	}
-	out := MatPod{Name: pod.Name, IP: ip, Records: records}
+	out := MatPod{Name: pod.Name, PodName: pod.Labels[PodNameLabel], IP: ip, Records: records}
 	if len(populated) > 0 && populated[0] {
 		out.UID = pod.UID
 		out.Ready = pod.Ready
