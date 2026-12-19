@@ -2947,6 +2947,15 @@ if [[ "${_KC_ENABLED}" == "true" ]]; then
             KEYCLOAK_DB_PASSWORD_SECRET_NAME KEYCLOAK_DB_PASSWORD_SECRET_KEY
     fi
 
+    # keycloak/setup.sh assigns client scopes in the realm, and to the client, that
+    # nico-rest-api is configured with. Those are not necessarily the names
+    # realm-configmap.yaml ships. The values file decides, not a KEYCLOAK_REALM left in
+    # the environment for get-token.sh, so that the installer and nico-rest-api agree.
+    # keycloak/setup.sh falls back to its defaults for a field the file leaves out.
+    KEYCLOAK_REALM="$(_yaml_toplevel_value "${SCRIPT_DIR}/values/nico-rest.yaml" keycloak realm)"
+    KEYCLOAK_REST_CLIENT_ID="$(_yaml_toplevel_value "${SCRIPT_DIR}/values/nico-rest.yaml" keycloak clientID)"
+    export KEYCLOAK_REALM KEYCLOAK_REST_CLIENT_ID
+
     _recheck_db_cutover keycloak "${_KEYCLOAK_USE_HA_POSTGRES}"
     "${SCRIPT_DIR}/keycloak/setup.sh"
     _record_db_location keycloak "${_KEYCLOAK_USE_HA_POSTGRES}"

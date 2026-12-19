@@ -4,6 +4,12 @@ Self-contained Keycloak deployment for `nico-rest-api` authentication.
 Uses `quay.io/keycloak/keycloak:26.8.3` with `--import-realm` to seed the
 `nico` realm on first boot.
 
+The first start of `26.8.3` migrates an existing `keycloak` database one way. Before running
+`setup.sh` against a database that Keycloak `24.0` used, back it up and record the domain
+of each identity provider, as
+[Bundled Keycloak Major Version Upgrade](../../docs/manuals/upgrade.md#bundled-keycloak-major-version-upgrade)
+describes. Going back to `24.0` means restoring that backup.
+
 ## Quick Start
 
 ```bash
@@ -15,6 +21,10 @@ Uses `quay.io/keycloak/keycloak:26.8.3` with `--import-realm` to seed the
 scopes in a realm that already exists, and exits with a nonzero status when that fails.
 After changing the admin password, name a file that holds the current one in
 `KEYCLOAK_ADMIN_PASSWORD_FILE`. Set `KEYCLOAK_ADMIN_USERNAME` as well for another admin user.
+
+Run this way, `setup.sh` assigns the scopes in realm `nico` and to client `nico-rest`. Set
+`KEYCLOAK_REALM` and `KEYCLOAK_REST_CLIENT_ID` for other names. `helm-prereqs/setup.sh` sets
+both from `keycloak.realm` and `keycloak.clientID` in `values/nico-rest.yaml`.
 
 ## Realm: `nico`
 

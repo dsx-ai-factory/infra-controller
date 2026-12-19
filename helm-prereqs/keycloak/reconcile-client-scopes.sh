@@ -83,8 +83,10 @@ KCADM="${KCADM:-/opt/keycloak/bin/kcadm.sh}"
 CONFIG="$(mktemp)"
 trap 'rm -f "${CONFIG}"' EXIT
 
+# kcadm never reads from the caller's stdin: inside the loops below that is the listing
+# being iterated, which a reading kcadm would consume.
 kcadm() {
-    "${KCADM}" "$@" --config "${CONFIG}"
+    "${KCADM}" "$@" --config "${CONFIG}" < /dev/null
 }
 
 # kcadm reads the password from KC_CLI_PASSWORD, which keeps it out of the process list.

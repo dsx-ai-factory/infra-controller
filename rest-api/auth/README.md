@@ -204,7 +204,9 @@ To use Keycloak as an identity provider, update the NICo REST API ConfigMap.
   - This URL must be accessible by both the API server and end users
 - **`kc-admin-api` client scope** on the `keycloak.clientID` client, for email login through an identity provider on Keycloak `26.8.2` and later
   - `nico-rest-api` looks up the identity provider through the Keycloak Admin API, which accepts only a token with this scope
-  - Assign it as an optional scope. `nico-rest-api` requests it for that lookup only, so the tokens of user logins do not carry it
+  - The client's service account also needs permission to list identity providers, such as the `view-identity-providers` role of the `realm-management` client
+  - Assign it as an optional scope. `nico-rest-api` requests it for that lookup only, so the tokens of user logins do not carry it. A client that holds the scope as a default works as well, but its user login tokens carry the scope
+  - For the bundled Keycloak, [Client Scopes in an Existing Realm](../../docs/manuals/upgrade.md#client-scopes-in-an-existing-realm) describes the script that assigns it
   - A Keycloak older than `26.8.2` has no such scope and needs no change
 
 ### Ingress Security Requirements

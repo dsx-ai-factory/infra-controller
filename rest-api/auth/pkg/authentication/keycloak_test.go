@@ -323,14 +323,13 @@ func TestKeycloakAuthService_getIDPAliasForDomain(t *testing.T) {
 }
 
 func TestKeycloakAuthService_InitiateAuthFlow(t *testing.T) {
-	// Create mock Keycloak server
-	testServer := CreateMockKeycloakServer(DefaultMockServerConfig())
-	defer testServer.Close()
-
 	tests := []struct {
-		name           string
-		email          string
-		redirectURI    string
+		name        string
+		email       string
+		redirectURI string
+		// adminAPIScope is how the mock Keycloak answers the Admin API token request
+		// that names the kc-admin-api scope.
+		adminAPIScope  MockAdminAPIScope
 		validateResp   func(*testing.T, *KeycloakAuthService, *model.APILoginResponse)
 		wantErr        bool
 		expectedErrMsg string
@@ -371,10 +370,35 @@ func TestKeycloakAuthService_InitiateAuthFlow(t *testing.T) {
 			},
 			wantErr: false,
 		},
+		{
+			// Keycloak 26.8.2 and later serve the Admin API only to a token with the scope.
+			name:          "requests the scope a client holds as optional",
+			email:         "john.doe@testorg.com",
+			redirectURI:   "http://localhost:3000/callback",
+			adminAPIScope: MockAdminAPIScopeOptional,
+			validateResp: func(t *testing.T, service *KeycloakAuthService, response *model.APILoginResponse) {
+				assert.Equal(t, "testorg-idp", response.IDP)
+			},
+		},
+		{
+			// An older Keycloak has no such scope and serves the Admin API without it.
+			name:          "retries without the scope after invalid_scope",
+			email:         "john.doe@testorg.com",
+			redirectURI:   "http://localhost:3000/callback",
+			adminAPIScope: MockAdminAPIScopeUnknown,
+			validateResp: func(t *testing.T, service *KeycloakAuthService, response *model.APILoginResponse) {
+				assert.Equal(t, "testorg-idp", response.IDP)
+			},
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			serverConfig := DefaultMockServerConfig()
+			serverConfig.AdminAPIScope = tt.adminAPIScope
+			testServer := CreateMockKeycloakServer(serverConfig)
+			defer testServer.Close()
+
 			keycloakConfig := &config.KeycloakConfig{
 				BaseURL:         testServer.URL,
 				ExternalBaseURL: testServer.URL,
@@ -397,48 +421,6 @@ func TestKeycloakAuthService_InitiateAuthFlow(t *testing.T) {
 					tt.validateResp(t, service, response)
 				}
 			}
-		})
-	}
-}
-
-// TestKeycloakAuthService_InitiateAuthFlow_AdminAPIScope covers the two ways a Keycloak
-// can answer the Admin API token request that names the kc-admin-api scope.
-func TestKeycloakAuthService_InitiateAuthFlow_AdminAPIScope(t *testing.T) {
-	tests := []struct {
-		name  string
-		scope MockAdminAPIScope
-	}{
-		{
-			// Keycloak 26.8.2 and later serve the Admin API only to a token with the scope.
-			name:  "requests the scope a client holds as optional",
-			scope: MockAdminAPIScopeOptional,
-		},
-		{
-			// An older Keycloak has no such scope and serves the Admin API without it.
-			name:  "retries without the scope after invalid_scope",
-			scope: MockAdminAPIScopeUnknown,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			serverConfig := DefaultMockServerConfig()
-			serverConfig.AdminAPIScope = tt.scope
-			testServer := CreateMockKeycloakServer(serverConfig)
-			defer testServer.Close()
-
-			service := NewKeycloakAuthService(&config.KeycloakConfig{
-				BaseURL:         testServer.URL,
-				ExternalBaseURL: testServer.URL,
-				ClientID:        "test-client",
-				ClientSecret:    "test-secret",
-				Realm:           "nico",
-			})
-
-			response, err := service.InitiateAuthFlow(context.Background(), "john.doe@testorg.com", "http://localhost:3000/callback")
-
-			require.NoError(t, err)
-			assert.Equal(t, "testorg-idp", response.IDP)
 		})
 	}
 }

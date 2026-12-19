@@ -15,6 +15,9 @@ trap 'rm -rf "${WORK}"' EXIT
 cat > "${WORK}/kcadm.sh" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
+# Read stdin to its end, as a kcadm that prompts would. The script must not leave the
+# listing it is iterating there.
+cat > /dev/null
 printf '%s %s\n' "$1" "$2" >> "${STATE}/calls"
 case "$1 $2" in
     'config credentials')

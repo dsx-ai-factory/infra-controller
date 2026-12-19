@@ -825,9 +825,9 @@ realm loses them.
 
 The bundled Keycloak imports `helm-prereqs/keycloak/realm-configmap.yaml` with
 `--import-realm`, which imports only a realm that does not already exist. **Editing that
-file and re-running `setup.sh` does not change an existing realm.** The one exception is
-the client scope step that `setup.sh` runs after the rollout, which assigns the
-`service_account` and `kc-admin-api` client scopes in an existing realm. See
+file and re-running `setup.sh` does not change an existing realm.** Separately from the
+import, `setup.sh` assigns the `service_account` and `kc-admin-api` client scopes to the
+clients of an existing realm after the rollout. See
 [Bundled Keycloak Major Version Upgrade](../manuals/upgrade.md#bundled-keycloak-major-version-upgrade).
 To fold a Tenant org
 into the reproducible baseline, add its roles and identities to the file and re-import

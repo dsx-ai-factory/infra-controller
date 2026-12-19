@@ -12,6 +12,7 @@ trap 'rm -rf "${WORK}"' EXIT
 
 kubectl() {
     local arg stdin=0 seen=0 args=()
+    printf '%s\n' "$1" >> "${WORK}/kubectl.calls"
     case "$1" in
         exec)
             [[ "$*" == *reconcile-client-scopes* ]] || return 0
@@ -43,11 +44,19 @@ envsubst() { cat; }
 export -f kubectl envsubst
 export WORK
 
-# run_setup [VAR=value...] records setup.sh's exit status in STATUS and its output in OUTPUT.
+# run_setup [VAR=value...] runs SETUP and records its exit status in STATUS and its
+# output in OUTPUT.
+SETUP="${SCRIPT_DIR}/../keycloak/setup.sh"
 run_setup() {
-    rm -f "${WORK}/reconcile.args" "${WORK}/reconcile.stdin"
+    rm -f "${WORK}/reconcile.args" "${WORK}/reconcile.stdin" "${WORK}/kubectl.calls"
     STATUS=0
-    OUTPUT="$(env "$@" bash "${SCRIPT_DIR}/../keycloak/setup.sh" 2>&1 < /dev/null)" || STATUS=$?
+    OUTPUT="$(env "$@" bash "${SETUP}" 2>&1 < /dev/null)" || STATUS=$?
+}
+
+# Nothing may reach the cluster when setup.sh stops on a local file it cannot read: the
+# Deployment apply is what starts the one-way database migration.
+expect_no_kubectl_call() {
+    [[ ! -e "${WORK}/kubectl.calls" ]] || fail "called kubectl: $(tr '\n' ' ' < "${WORK}/kubectl.calls")"
 }
 
 fail() {
@@ -80,6 +89,28 @@ CASE='password file is missing'
 run_setup TEST_RECONCILE_STATUS=0 KEYCLOAK_ADMIN_PASSWORD_FILE="${WORK}/missing"
 [[ "${STATUS}" -ne 0 ]] || fail 'expected a nonzero exit status'
 [[ "${OUTPUT}" == *'cannot read KEYCLOAK_ADMIN_PASSWORD_FILE'* ]] || fail 'expected the error message'
-[[ ! -e "${WORK}/reconcile.args" ]] || fail 'reconciled with other credentials'
+expect_no_kubectl_call
+
+CASE='realm and client from the environment'
+run_setup TEST_RECONCILE_STATUS=0 KEYCLOAK_REALM=acme KEYCLOAK_REST_CLIENT_ID=acme-rest
+[[ "${STATUS}" -eq 0 ]] || fail "expected exit status 0, got ${STATUS}"
+[[ "$(<"${WORK}/reconcile.args")" == 'acme acme-rest' ]] || fail 'unexpected reconcile arguments'
+
+# A copy of keycloak/ without the script that runs in the pod.
+CASE='reconcile script is missing'
+mkdir "${WORK}/keycloak"
+cp "${SCRIPT_DIR}/../keycloak/setup.sh" "${SCRIPT_DIR}"/../keycloak/*.yaml "${WORK}/keycloak/"
+SETUP="${WORK}/keycloak/setup.sh"
+run_setup TEST_RECONCILE_STATUS=0
+[[ "${STATUS}" -ne 0 ]] || fail 'expected a nonzero exit status'
+[[ "${OUTPUT}" == *'reconcile-client-scopes.sh, or the file is empty'* ]] || fail 'expected the error message'
+[[ "${OUTPUT}" != *'Keycloak ready'* ]] || fail 'reported ready without running the script'
+expect_no_kubectl_call
+
+CASE='reconcile script is empty'
+: > "${WORK}/keycloak/reconcile-client-scopes.sh"
+run_setup TEST_RECONCILE_STATUS=0
+[[ "${STATUS}" -ne 0 ]] || fail 'expected a nonzero exit status'
+expect_no_kubectl_call
 
 echo "keycloak setup reconcile tests passed"
