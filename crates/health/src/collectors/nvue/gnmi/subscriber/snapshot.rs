@@ -239,10 +239,13 @@ async fn collect_snapshot(
 
     drop(stream);
 
-    if let Err(error) = &result {
-        client_provider
-            .refresh_auth_if_needed(error, generation)
-            .await;
+    match &result {
+        Ok(_) => client_provider.credentials.observe_sync(generation),
+        Err(error) => {
+            client_provider
+                .refresh_auth_if_needed(error, generation)
+                .await
+        }
     }
 
     result

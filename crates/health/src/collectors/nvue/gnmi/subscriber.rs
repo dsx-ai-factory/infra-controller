@@ -20,7 +20,6 @@ mod snapshot;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -51,10 +50,10 @@ use super::sample_processor::{
 };
 use crate::HealthError;
 use crate::bmc::{CREDENTIAL_REFRESH_TIMEOUT, CredentialProvider};
-use crate::collectors::Collector;
 use crate::collectors::runtime::{
     BackoffConfig, ExponentialBackoff, StreamingConnectionGuard, collector_metric_labels,
 };
+use crate::collectors::{Collector, ReachabilityService, endpoint_credential_rejected};
 use crate::config::{MtlsProfileConfig, NvueGnmiConfig};
 use crate::endpoint::{BmcAddr, BmcCredentials, BmcEndpoint};
 use crate::metrics::CollectorRegistry;
@@ -373,8 +372,16 @@ struct GnmiCredentialCache {
     credential_provider: Arc<dyn CredentialProvider>,
     addr: BmcAddr,
     init: OnceCell<()>,
-    cached: RwLock<Option<GnmiUsernamePassword>>,
-    generation: AtomicU64,
+    cached: RwLock<Option<InstalledGnmiCredentials>>,
+    credential_rejection_sink: Option<(Arc<dyn DataSink>, EventContext)>,
+}
+
+struct InstalledGnmiCredentials {
+    credentials: GnmiUsernamePassword,
+    generation: u64,
+
+    // Allows one warning if refreshed credentials are rejected before this generation syncs.
+    check_after_refresh: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -545,10 +552,16 @@ where
     };
 
     match result {
-        Ok(true) => Some((
-            connection_guard,
-            StreamingConnectionGuard::inc(stream_metrics.synchronized.clone()),
-        )),
+        Ok(true) => {
+            client_provider
+                .credentials
+                .observe_sync(credential_generation);
+
+            Some((
+                connection_guard,
+                StreamingConnectionGuard::inc(stream_metrics.synchronized.clone()),
+            ))
+        }
         Ok(false) => {
             stream_metrics.connection_state.set(IDLE);
             stream_metrics.server_initiated_closures_total.inc();
@@ -603,16 +616,9 @@ impl GnmiClientProvider {
     }
 
     async fn refresh_auth_if_needed(&self, error: &HealthError, observed_generation: u64) {
-        if is_gnmi_auth_error(error)
-            && let Err(refresh_error) = self.credentials.refresh(observed_generation, error).await
-        {
-            tracing::error!(
-                error = ?refresh_error,
-                original_error = ?error,
-                switch_id = %self.switch_id,
-                rack_id = self.rack_id.as_ref().map(tracing::field::display),
-                "Failed to refresh NVUE gNMI credentials after authentication error"
-            );
+        if let HealthError::GnmiStatus(status) = error {
+            self.refresh_status_auth_if_needed(status, observed_generation)
+                .await;
         }
     }
 
@@ -622,20 +628,14 @@ impl GnmiClientProvider {
         observed_generation: u64,
     ) {
         if is_gnmi_auth_status(status)
-            && let Err(refresh_error) = self
-                .credentials
-                .refresh(
-                    observed_generation,
-                    &HealthError::GnmiStatus(status.clone()),
-                )
-                .await
+            && let Err(refresh_error) = self.credentials.refresh(observed_generation, status).await
         {
             tracing::error!(
                 error = ?refresh_error,
                 original_error = ?status,
                 switch_id = %self.switch_id,
                 rack_id = self.rack_id.as_ref().map(tracing::field::display),
-                "Failed to refresh NVUE gNMI credentials after authentication stream status"
+                "Failed to refresh NVUE gNMI credentials after authentication error"
             );
         }
     }
@@ -646,10 +646,6 @@ fn is_gnmi_auth_status(status: &tonic::Status) -> bool {
         status.code(),
         tonic::Code::Unauthenticated | tonic::Code::PermissionDenied
     )
-}
-
-fn is_gnmi_auth_error(error: &HealthError) -> bool {
-    matches!(error, HealthError::GnmiStatus(status) if is_gnmi_auth_status(status))
 }
 
 struct GnmiStreamOpenError {
@@ -682,13 +678,17 @@ async fn subscribe_with_cached_credentials(
 }
 
 impl GnmiCredentialCache {
-    fn new(credential_provider: Arc<dyn CredentialProvider>, addr: BmcAddr) -> Self {
+    fn new(
+        credential_provider: Arc<dyn CredentialProvider>,
+        addr: BmcAddr,
+        credential_rejection_sink: Option<(Arc<dyn DataSink>, EventContext)>,
+    ) -> Self {
         Self {
             credential_provider,
             addr,
             init: OnceCell::new(),
             cached: RwLock::new(None),
-            generation: AtomicU64::new(0),
+            credential_rejection_sink,
         }
     }
 
@@ -716,14 +716,34 @@ impl GnmiCredentialCache {
     async fn refresh(
         &self,
         observed_generation: u64,
-        error: &HealthError,
+        status: &tonic::Status,
     ) -> Result<(), HealthError> {
-        if observed_generation != self.generation.load(AtomicOrdering::Acquire) {
-            return Ok(());
+        let rejected = status.code() == tonic::Code::Unauthenticated;
+
+        let warn = {
+            let mut cached = self.cached.write().map_err(|_| {
+                HealthError::GnmiError("NVUE gNMI credential cache lock poisoned".to_string())
+            })?;
+
+            let Some(installed) = cached
+                .as_mut()
+                .filter(|item| item.generation == observed_generation)
+            else {
+                return Ok(());
+            };
+
+            rejected && std::mem::take(&mut installed.check_after_refresh)
+        };
+
+        if warn && let Some((sink, context)) = &self.credential_rejection_sink {
+            sink.handle_event(
+                context,
+                &endpoint_credential_rejected(ReachabilityService::Gnmi),
+            );
         }
 
         tracing::warn!(
-            error = ?error,
+            error = ?status,
             endpoint = ?self.addr,
             "NVUE gNMI authentication failed, refreshing credentials"
         );
@@ -735,10 +755,25 @@ impl GnmiCredentialCache {
         .await
         .map_err(|refresh_error| {
             HealthError::GnmiError(format!(
-                "Failed to refresh NVUE gNMI credentials after auth error {error}: {refresh_error}"
+                "Failed to refresh NVUE gNMI credentials after auth error {status}: {refresh_error}"
             ))
         })?;
-        self.store_credentials_if_current(credentials, observed_generation)?;
+
+        let mut cached = self.cached.write().map_err(|_| {
+            HealthError::GnmiError("NVUE gNMI credential cache lock poisoned".to_string())
+        })?;
+
+        if let Some(installed) = cached
+            .as_mut()
+            .filter(|item| item.generation == observed_generation)
+        {
+            *installed = InstalledGnmiCredentials {
+                credentials,
+                generation: observed_generation.wrapping_add(1),
+                check_after_refresh: true,
+            };
+        }
+
         Ok(())
     }
 
@@ -746,34 +781,32 @@ impl GnmiCredentialCache {
         let cached = self.cached.read().map_err(|_| {
             HealthError::GnmiError("NVUE gNMI credential cache lock poisoned".to_string())
         })?;
+
         Ok(cached
-            .clone()
-            .map(|credentials| (credentials, self.generation.load(AtomicOrdering::Acquire))))
+            .as_ref()
+            .map(|installed| (installed.credentials.clone(), installed.generation)))
     }
 
     fn store_credentials(&self, credentials: GnmiUsernamePassword) -> Result<(), HealthError> {
         let mut cached = self.cached.write().map_err(|_| {
             HealthError::GnmiError("NVUE gNMI credential cache lock poisoned".to_string())
         })?;
-        *cached = Some(credentials);
-        self.generation.fetch_add(1, AtomicOrdering::AcqRel);
+
+        *cached = Some(InstalledGnmiCredentials {
+            credentials,
+            generation: 1,
+            check_after_refresh: false,
+        });
+
         Ok(())
     }
 
-    fn store_credentials_if_current(
-        &self,
-        credentials: GnmiUsernamePassword,
-        observed_generation: u64,
-    ) -> Result<(), HealthError> {
-        let mut cached = self.cached.write().map_err(|_| {
-            HealthError::GnmiError("NVUE gNMI credential cache lock poisoned".to_string())
-        })?;
-        if observed_generation != self.generation.load(AtomicOrdering::Acquire) {
-            return Ok(());
+    fn observe_sync(&self, generation: u64) {
+        if let Ok(mut cached) = self.cached.write()
+            && let Some(installed) = cached.as_mut().filter(|item| item.generation == generation)
+        {
+            installed.check_after_refresh = false;
         }
-        *cached = Some(credentials);
-        self.generation.fetch_add(1, AtomicOrdering::AcqRel);
-        Ok(())
     }
 }
 
@@ -1050,6 +1083,12 @@ pub(super) fn spawn_gnmi_collector_with_settings(
         credentials: Arc::new(GnmiCredentialCache::new(
             credential_provider,
             endpoint.addr.clone(),
+            data_sink.as_ref().map(|sink| {
+                (
+                    sink.clone(),
+                    EventContext::from_endpoint(endpoint, ReachabilityService::Gnmi.as_str()),
+                )
+            }),
         )),
     };
 
@@ -1869,7 +1908,7 @@ mod tests {
             initial_retry_delay: INITIAL_RETRY_DELAY,
             dangerously_skip_tls_verification: false,
             tls_config: None,
-            credentials: Arc::new(GnmiCredentialCache::new(provider, addr)),
+            credentials: Arc::new(GnmiCredentialCache::new(provider, addr, None)),
         }
     }
 
@@ -3297,7 +3336,7 @@ mod tests {
         write_credentials(file.path(), "first");
         let addr = test_addr();
         let provider = provider_for_credentials_file(addr.clone(), file.path().to_owned()).await;
-        let cache = GnmiCredentialCache::new(provider.clone(), addr.clone());
+        let cache = GnmiCredentialCache::new(provider.clone(), addr.clone(), None);
         let (first, generation) = cache.ensure().await.unwrap();
         assert_eq!(first.password.as_deref(), Some("first"));
         assert_eq!(cache.ensure().await.unwrap().1, generation);
@@ -3310,7 +3349,7 @@ mod tests {
         cache
             .refresh(
                 generation,
-                &HealthError::GnmiStatus(tonic::Status::unauthenticated("rotated credentials")),
+                &tonic::Status::unauthenticated("rotated credentials"),
             )
             .await
             .unwrap();
@@ -3483,51 +3522,56 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
-    async fn gnmi_client_provider_ignores_stale_refresh_generation() {
-        let provider = RecordingProvider::new(BmcCredentials::UsernamePassword {
-            username: "nvos-admin".to_string(),
-            password: Some("nvos-secret".to_string()),
-        });
-        let client_provider = test_client_provider(provider.clone());
-        let (_client, generation) = client_provider.new_client().await.expect("client builds");
+    #[tokio::test(start_paused = true)]
+    async fn gnmi_stale_refresh_and_sync_preserve_the_new_generation() {
+        let provider = RecordingProvider::responding_with(ProviderResponse::CredentialsThenPaused(
+            BmcCredentials::UsernamePassword {
+                username: "test-user".into(),
+                password: None,
+            },
+        ));
 
-        client_provider
-            .refresh_auth_if_needed(
-                &HealthError::GnmiStatus(tonic::Status::unauthenticated(
-                    "expired gNMI credentials",
-                )),
-                generation,
-            )
-            .await;
-        assert_eq!(
-            provider.calls.load(Ordering::SeqCst),
-            2,
-            "auth failure should refresh cached credentials"
-        );
+        let cache = GnmiCredentialCache::new(provider.clone(), test_addr(), None);
+        let (_, generation) = cache.ensure().await.unwrap();
 
-        client_provider
-            .refresh_auth_if_needed(
-                &HealthError::GnmiStatus(tonic::Status::unauthenticated(
-                    "expired gNMI credentials",
-                )),
-                generation,
-            )
-            .await;
-        assert_eq!(
-            provider.calls.load(Ordering::SeqCst),
-            2,
-            "stale stream generations should not trigger duplicate credential refreshes"
-        );
+        let denial = tonic::Status::permission_denied("request forbidden");
+        let rejection = tonic::Status::unauthenticated("credentials rejected");
+        let denial_refresh = cache.refresh(generation, &denial);
+        let rejection_refresh = cache.refresh(generation, &rejection);
 
-        client_provider
-            .new_client()
-            .await
-            .expect("refreshed credentials are reused");
-        assert_eq!(
-            provider.calls.load(Ordering::SeqCst),
-            2,
-            "reconnect after refresh should reuse refreshed credentials"
-        );
+        tokio::pin!(denial_refresh, rejection_refresh);
+
+        std::future::poll_fn(|cx| {
+            assert!(denial_refresh.as_mut().poll(cx).is_pending());
+            assert!(rejection_refresh.as_mut().poll(cx).is_pending());
+
+            Poll::Ready(())
+        })
+        .await;
+
+        provider.resume_refresh.notify_one();
+        denial_refresh.await.unwrap();
+
+        cache.observe_sync(generation);
+
+        {
+            let cached = cache.cached.read().unwrap();
+
+            assert!(cached.as_ref().unwrap().check_after_refresh);
+        }
+
+        cache.observe_sync(generation + 1);
+        provider.resume_refresh.notify_one();
+        rejection_refresh.await.unwrap();
+
+        cache.refresh(generation, &rejection).await.unwrap();
+
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 3);
+
+        let cached = cache.cached.read().unwrap();
+        let installed = cached.as_ref().unwrap();
+
+        assert_eq!(installed.generation, generation + 1);
+        assert!(!installed.check_after_refresh);
     }
 }
