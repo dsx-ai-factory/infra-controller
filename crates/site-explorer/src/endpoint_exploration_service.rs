@@ -30,7 +30,8 @@ use model::errors::OperatorError;
 use model::expected_entity::ExpectedEntity;
 use model::machine::MachineInterfaceSnapshot;
 use model::site_explorer::{
-    EndpointExplorationError, EndpointExplorationReport, EndpointType, ExploredEndpoint,
+    BlueFieldBmcRules, EndpointExplorationError, EndpointExplorationReport, EndpointType,
+    ExploredEndpoint,
 };
 use sqlx::PgPool;
 
@@ -162,6 +163,10 @@ impl EndpointExplorationService {
         mac: MacAddress,
     ) -> Result<Credentials, EndpointExplorationError> {
         read_bmc_root_credentials(self.credential_reader.as_ref(), mac).await
+    }
+
+    pub(crate) fn bluefield_bmc_rules(&self) -> &BlueFieldBmcRules {
+        self.firmware_config.bluefield_bmc_rules()
     }
 
     pub(crate) async fn firmware_config_snapshot(

@@ -117,6 +117,10 @@ pub fn fully_populated() -> CarbideConfig {
         "product": "bluefield3_dpu"
     }]))
     .expect("valid host BlueField rule");
+    config.bluefield_bmc_rules = serde_json::from_value(serde_json::json!([{
+        "id": "example-oem-bmc", "generation": "bluefield3",
+        "conditions": [{"sources": ["system_part_number"], "patterns": [{"exact": "EXAMPLE-OEM-BF3"}]}]
+    }])).expect("valid BlueField BMC rule");
     config.site_explorer.host_serial_rules = serde_json::from_value(serde_json::json!([{
         "id": "site-enclosure",
         "source": {"kind": "chassis", "chassis_id": {"exact": "Enclosure"}}
@@ -230,6 +234,7 @@ pub fn get() -> CarbideConfig {
         max_concurrent_machine_updates: None,
         machine_update_run_interval: Some(1),
         retained_boot_interface_window: None,
+        bluefield_bmc_rules: Default::default(),
         site_explorer: SiteExplorerConfig {
             enabled: Arc::new(false.into()),
             run_interval: std::time::Duration::from_secs(0),
