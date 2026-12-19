@@ -239,7 +239,8 @@ switch skip the rotation call and continue to switch certificate setup, which
 also uses RMS, and then to firmware checks. First-time rotation requires a
 reachable RMS service and a published site password version. Refer to
 [Start the Rotation](../../operations/nvos-password-rotation.md#start-the-rotation).
-NICo creates the switch after preingestion completes.
+After preingestion completes, Site Explorer can create an eligible switch when
+`[site_explorer] create_switches = true` (the default).
 
 ### NMX-C Configuration
 
@@ -247,8 +248,9 @@ The rack's NVLink Domain waits in `Discovering` until every declared position
 has a discovered tray and every declared switch is Ready. It then runs
 maintenance, whose `ConfigureNmxCluster` step installs switch certificates and
 configures NMX-C through RMS. RMS selects the primary switch, and NICo records
-it with each switch's Fabric Manager status. Without `rack_hardware_topology`
-in the rack profile, the Domain moves to `Error`.
+it with each switch's Fabric Manager status. NICo reads `rack_hardware_topology`
+from the profile of the member rack with the lowest rack group index. If that
+field is missing, the Domain moves to `Error`.
 
 This step also moves the Domain to `Error` when the component manager is not
 configured or an RMS certificate or Fabric Manager job fails. The Domain stays
@@ -280,10 +282,14 @@ installation. Core uses the `nico-api` chart's `rms.apiUrl`, rendered while
 `rms.enabled` is `true` and defaulting to the in-cluster RMS Service. A site
 TOML value overrides it.
 
-Adding or changing the URL requires restarting `nico-api`. NICo retries a
-switch endpoint on each preingestion pass. An endpoint waiting for a Site
-Explorer refresh or with an exploration error is skipped until that condition
-clears.
+Adding or changing the URL requires restarting `nico-api`. NICo skips an
+endpoint while it waits for a Site Explorer refresh or has an exploration error.
+
+If a certificate status check times out, NICo polls the saved RMS job again
+on a later preingestion pass. If submission fails or times out, or RMS reports
+a failed job, the endpoint enters `Failed`. Reconcile the RMS operation and
+the switch's TLS state before clearing the endpoint error to retry preingestion.
+Refer to [Switch certificates before firmware](../../operations/firmware-updates/pre-ingestion.md#switch-certificates-before-firmware).
 
 ## Key Insights
 
