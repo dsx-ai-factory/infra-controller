@@ -410,8 +410,8 @@ keycloak:
 Key fields:
 
 - `enabled` turns on Keycloak integration.
-- `baseURL` is the internal URL the REST API uses to reach Keycloak from inside the cluster.
-- `externalBaseURL` must match the issuer URL in tokens issued to users.
+- `baseURL` is the internal Keycloak base URL the REST API uses to fetch signing keys and exchange authorization codes for tokens.
+- `externalBaseURL` is the browser-facing Keycloak base URL. The REST API builds its expected issuer as `<externalBaseURL>/realms/<realm>` and requires an exact match with the token's `iss` claim. In the example above, the issuer is `https://auth.nico.example.com/realms/nico`.
 - `realm` is the Keycloak realm.
 - `clientID` is the OAuth client ID.
 - `clientSecretPath` is the file path where the client secret is mounted.
@@ -430,6 +430,12 @@ kubectl create secret generic keycloak-client-secret \
 ```
 
 For Helm deployments, set `secrets.keycloakClientSecret` if the secret name differs from `keycloak-client-secret`. For Kustomize deployments, ensure the REST API Deployment mounts the secret at the path configured by `keycloak.clientSecretPath`.
+
+#### Obtain a Keycloak Token for REST API Clients
+
+The URL you use to call the REST API does not determine the token issuer. What matters is the issuer Keycloak puts in the token. For production Keycloak deployments, configure Keycloak to issue tokens with one canonical HTTPS issuer and set `externalBaseURL` to its base URL. Request tokens through a token endpoint approved for your deployment that issues tokens with that same `iss`.
+
+For local evaluation with the [bundled Keycloak defaults](/infra-controller/documentation/getting-started/quick-start-guide#acquire-a-keycloak-access-token), requesting a token against a forwarded Keycloak port on `localhost` produces a different `iss` and the REST API rejects the token with `401`. If you have Kubernetes access to run the Quick Start helper, use it to fetch a service-account token inside the cluster, then forward only the REST API to your workstation and send it the token as a bearer credential.
 
 #### Browser Login Flow
 
@@ -476,6 +482,6 @@ If requests fail after authentication is enabled, check the token and REST API c
 - `403 Forbidden` with a scope error usually means the token is missing one or more configured `scopes`. NICo checks `scope`, `scopes`, and `scp`.
 - Invalid token errors often come from an unreachable `jwks` URL, an unsupported signing key, or an `issuer` value that does not exactly match the token `iss` claim.
 - Missing authorization usually means the selected `claimMappings` entry did not produce a valid organization and role set. Check `orgName`, `orgAttribute`, `roles`, and `rolesAttribute`.
-- For Keycloak, confirm that `externalBaseURL` matches the token issuer and that the client secret is mounted at `clientSecretPath`.
+- For Keycloak, compare the token's `iss` with `<externalBaseURL>/realms/<realm>`. If they differ, obtain a fresh token with the configured issuer. For browser login failures, also verify that the client secret is mounted at `clientSecretPath`.
 
 After updating configuration, restart the REST API and inspect pod logs for configuration or token validation errors.

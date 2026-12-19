@@ -684,22 +684,22 @@ The `setup.sh` script deploys a dev Keycloak instance with a `nico` realm pre-lo
 | `client_id` | `ncx-service` |
 | `client_secret` | `nico-local-secret` |
 
-<Warning>Fetch tokens from inside the cluster only. *Do not* port-forward Keycloak and request tokens against `localhost`. The resulting JWT `iss` claim will not match what `nico-rest-api` expects, and the token will be rejected.</Warning>
+With these defaults, the REST API expects `iss` to be
+`http://keycloak.nico-rest:8082/realms/nico`. If you forward Keycloak and request a
+token against `localhost`, Keycloak issues a token with a different `iss` and
+the REST API returns `401 Unauthorized`. See
+[Keycloak token acquisition](/infra-controller/rest-api-reference/authentication-and-authorization#obtain-a-keycloak-token-for-rest-api-clients)
+for the issuer requirement and production guidance.
 
-Use the helper script, which runs `curl` from a throw-away in-cluster pod:
+From the repository root on your workstation, run the helper script. It
+requests a token from a temporary in-cluster pod and returns it to your shell:
 
 ```bash
 TOKEN=$(helm-prereqs/keycloak/get-token.sh)
 ```
 
-Verify the token against `nico-rest-api`:
-
-```bash
-kubectl run -i --rm --restart=Never --image=curlimages/curl curl-test \
-  -n nico-rest --quiet -- \
-  -sf http://nico-rest-api.nico-rest:8388/v2/org/ncx/nico/user/current \
-  -H "Authorization: Bearer $TOKEN"
-```
+Use this token from your workstation through the REST API port-forward in
+step 3 below. You don't need to forward Keycloak.
 
 ### Set up nicocli and Verify your Site
 
@@ -727,8 +727,19 @@ nicocli init             # writes ~/.nico/config.yaml
 
 #### 3. Port-forward `nico-rest-api` to localhost
 
+Run the port-forward in a separate terminal and leave it running:
+
 ```bash
 kubectl port-forward -n nico-rest svc/nico-rest-api 8388:8388
+```
+
+If you're using the bundled Keycloak, verify the token from the workstation
+shell where you ran the helper:
+
+```bash
+printf 'Authorization: Bearer %s\n' "$TOKEN" |
+  curl --fail-with-body --silent --show-error --header @- \
+    http://localhost:8388/v2/org/ncx/nico/user/current
 ```
 
 #### 4. Edit `~/.nico/config.yaml`
