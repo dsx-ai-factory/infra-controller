@@ -202,18 +202,26 @@ export NICO_REST_IMAGE_TAG=v2.1.0                      # new REST tag
 
 If you are upgrading DPF as part of this release, the DPF version is the pinned `helm-prereqs/doca-platform` commit of the `setup.sh` you run: the submodule gitlink in a git checkout, or `helm-prereqs/doca-platform.pin` in the packaged `nico-prereqs` chart, which `setup.sh` clones at that commit. There is no version variable to set, and both paths install the same commit. Air-gapped sites that set `NICO_DPF_SRC` manage that checkout themselves: update it to the same commit (`git submodule status helm-prereqs/doca-platform`, or the sha in `doca-platform.pin`), because `setup.sh` installs whatever it contains and only warns when its HEAD differs from the pin. Remove `NICO_DPF_VERSION` and `NICO_DPF_SRC_DIR` from your environment files: `setup.sh` now rejects them when installing DPF. A leftover `helm-prereqs/.dpf-src/` clone from earlier releases is no longer used and can be deleted.
 
-DPF is enabled by default, and on DPF sites two more variables are **required** — preflight raises hard errors when they are unset:
+DPF is enabled by default. On DPF sites, set the variables for the DPU cluster mode used at initial install. Preflight raises hard errors when they are unset.
+
+For a Kamaji DPU cluster, substitute the interface that advertises the DPU cluster VIP and a routable VIP for your site:
 
 ```bash
-export NICO_DPF_DPU_INTERFACE=<controller interface carrying the DPU cluster VIP>
-export NICO_DPF_DPU_CLUSTER_VIP=<VIP for the DPU cluster control plane>
+export NICO_DPF_DPU_INTERFACE=ens1f0np0
+export NICO_DPF_DPU_CLUSTER_VIP=192.0.2.100
 ```
 
-Set them to the same values used at initial install (they are not persisted by `setup.sh`).
+For an [existing DPU cluster](dpf.md#33b-existing-cluster), point the variable at the admin kubeconfig of the same DPU cluster:
+
+```bash
+export NICO_DPF_EXISTING_CLUSTER_KUBECONFIG=/path/to/dpu-cluster-admin.kubeconfig
+```
+
+Keep the mode and the values used at initial install, because `setup.sh` does not persist them. Setup stops if the installed `DPUCluster` uses the other mode or cannot be read.
 
 `setup.sh` also needs a resolver for the DPU cluster CoreDNS. It reads `nico-dhcp.config.kea.hookParameters.nameservers` from the core values file in every DPF run that does not set `NICO_DPF_COREDNS_UPSTREAM`, including with `--skip-core`. Reading the file needs `python3` with PyYAML. A site that passed `--core-values` at initial install passes the same file again. Export `NICO_DPF_COREDNS_UPSTREAM` only to use other resolvers or when that file is not available. Preflight reports an error when neither gives a value.
 
-`setup.sh` sets `spec.coreDNS.upstreamNameservers` in the `DPFOperatorConfig` to that resolver. Since DPF v26.8.0, the CoreDNS that serves the DPU cluster runs in the host cluster and forwards names outside the cluster domain, such as the `.forge` names, to the resolvers in this field. A site installed without the field gets it when `setup.sh` runs phase 5b again. Upgrades performed outside `setup.sh` must set the field. Refer to [DPFOperatorConfig](dpf.md#32-dpfoperatorconfig).
+`setup.sh` sets `spec.coreDNS.upstreamNameservers` in the `DPFOperatorConfig` in both DPU cluster modes. For a Kamaji DPU cluster with a keepalived VIP, since DPF v26.8.0, CoreDNS runs on the host cluster and forwards names outside the cluster domain, such as `.forge` names, to the resolvers in this field. If you upgrade Kamaji outside `setup.sh`, set the field yourself. An existing DPU cluster uses its own DNS, which must resolve `.forge` names. Refer to [DPFOperatorConfig](dpf.md#32-dpfoperatorconfig).
 
 On a DPF site, check the installed DPF version and any pending target:
 

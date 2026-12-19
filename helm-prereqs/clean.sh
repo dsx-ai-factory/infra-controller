@@ -97,6 +97,34 @@ helm uninstall nico -n nico-system 2>/dev/null || true
 #     The four prereq releases (argo-cd, kamaji, maintenance-operator, NFD)
 #     ride the helmfile destroy in step 2.
 # ---------------------------------------------------------------------------
+_KAMAJI_OWNED=false
+if [[ -z "${NICO_DPF_EXISTING_CLUSTER_KUBECONFIG:-}" ]]; then
+    _dpu_cluster_type="$(kubectl get dpuclusters.provisioning.dpu.nvidia.com carbide-dpf-cluster \
+        -n dpf-operator-system -o jsonpath='{.spec.type}' 2>/dev/null || true)"
+    _kamaji_label="$(kubectl get namespace dpf-operator-system \
+        -o jsonpath='{.metadata.labels.nico\.nvidia\.com/kamaji}' 2>/dev/null || true)"
+    if [[ "${_dpu_cluster_type}" == "kamaji" ]]; then
+        _KAMAJI_OWNED=true
+        kubectl label namespace dpf-operator-system \
+            nico.nvidia.com/kamaji=helm-prereqs --overwrite >/dev/null 2>&1 || true
+    elif [[ -z "${_dpu_cluster_type}" && "${_kamaji_label}" == "helm-prereqs" ]]; then
+        _KAMAJI_OWNED=true
+    fi
+fi
+echo "Kamaji owned by this install: ${_KAMAJI_OWNED}"
+
+_KEEP_DPF_NS=false
+if [[ "${_KAMAJI_OWNED}" != "true" ]]; then
+    if ! _kamaji_release="$(helm list -n dpf-operator-system --all --filter '^kamaji$' -q 2>/dev/null)"; then
+        _KEEP_DPF_NS=true
+        echo "Leaving namespace dpf-operator-system in place: the kamaji release lookup failed, so it may hold a kamaji release this install does not own."
+        echo "  Fix access to the Helm releases in dpf-operator-system and rerun clean.sh."
+    elif [[ -n "${_kamaji_release}" ]]; then
+        _KEEP_DPF_NS=true
+        echo "Leaving the kamaji release and namespace dpf-operator-system in place: this install is not confirmed to own them."
+        echo "  If NICo installed it, run 'helm uninstall kamaji -n dpf-operator-system' and rerun clean.sh."
+    fi
+fi
 if kubectl get namespace dpf-operator-system &>/dev/null; then
     echo "=== [1b] Removing DPF stack ==="
 
@@ -126,13 +154,17 @@ if kubectl get namespace dpf-operator-system &>/dev/null; then
     # TenantControlPlane behind the DPU cluster.
     kubectl delete dpucluster --all -n dpf-operator-system \
         --timeout=180s 2>/dev/null || true
-    kubectl delete tenantcontrolplane --all -A --timeout=180s 2>/dev/null || true
+    if [[ "${_KAMAJI_OWNED}" == "true" ]]; then
+        kubectl delete tenantcontrolplane --all -A --timeout=180s 2>/dev/null || true
+    fi
     # Kamaji `default` DataStore: carries helm.sh/resource-policy:keep (so
     # helmfile destroy won't remove it) and a kamaji finalizer. Delete it here,
     # while the kamaji controller is still alive to finalize it — otherwise its
     # finalizer blocks the datastores CRD deletion and namespace termination.
-    kubectl delete datastores.kamaji.clastix.io --all -A \
-        --timeout=120s 2>/dev/null || true
+    if [[ "${_KAMAJI_OWNED}" == "true" ]]; then
+        kubectl delete datastores.kamaji.clastix.io --all -A \
+            --timeout=120s 2>/dev/null || true
+    fi
     # Argo CD Applications carry resources-finalizer.argocd.argoproj.io, which
     # cascades a delete onto the (now-gone) DPU cluster and cannot complete on a
     # DPU-less / VIP-unroutable cluster. Delete best-effort; stragglers get their
@@ -146,13 +178,16 @@ if kubectl get namespace dpf-operator-system &>/dev/null; then
     # until all instances finalize, so any kind left finalizer-stuck would hang
     # the whole teardown. Applications must be stripped before argo-cd is
     # destroyed (below), or nothing can ever clear their cascade finalizer.
-    for _kind in dpudeployments dpuservices dpuservicechains dpuserviceinterfaces \
-                 dpuservicetemplates dpuserviceconfigurations dpuservicenads \
-                 dpus dpudevices dpunodes dpunodemaintenances dpusets \
-                 bfbs bluefieldsoftwares dpuflavors \
-                 dpfoperatorconfigs dpuclusters tenantcontrolplanes \
-                 datastores.kamaji.clastix.io \
-                 applications.argoproj.io appprojects.argoproj.io; do
+    _strip_kinds=(dpudeployments dpuservices dpuservicechains dpuserviceinterfaces
+                  dpuservicetemplates dpuserviceconfigurations dpuservicenads
+                  dpus dpudevices dpunodes dpunodemaintenances dpusets
+                  bfbs bluefieldsoftwares dpuflavors
+                  dpfoperatorconfigs dpuclusters)
+    if [[ "${_KAMAJI_OWNED}" == "true" ]]; then
+        _strip_kinds+=(tenantcontrolplanes datastores.kamaji.clastix.io)
+    fi
+    _strip_kinds+=(applications.argoproj.io appprojects.argoproj.io)
+    for _kind in "${_strip_kinds[@]}"; do
         # Discover with the namespace so the patch targets the resource's ACTUAL
         # namespace (a bare `-o name` + hard-coded `-n dpf-operator-system` would
         # silently miss anything outside it). Cluster-scoped kinds (e.g.
@@ -205,14 +240,14 @@ if [[ "$(kubectl get deployment contour-contour -n projectcontour \
 fi
 echo "Contour owned by this install: ${_CONTOUR_OWNED}"
 
-# Scope the destroy when Contour is not ours. A bare `helmfile destroy` covers
-# every release in helmfile.yaml, so it would uninstall a site's own `contour`
-# release without this.
-if [[ "${_CONTOUR_OWNED}" == "true" ]]; then
-    helmfile destroy 2>/dev/null || true
-else
-    helmfile destroy -l 'name!=contour' 2>/dev/null || true
-fi
+# Scope the destroy when Contour or Kamaji is not ours. A bare `helmfile destroy`
+# covers every release in helmfile.yaml, so it would uninstall a site's own
+# `contour` or `kamaji` release without this.
+_destroy_selector=""
+[[ "${_CONTOUR_OWNED}" == "true" ]] || _destroy_selector="name!=contour"
+[[ "${_KAMAJI_OWNED}" == "true" ]] || \
+    _destroy_selector="${_destroy_selector:+${_destroy_selector},}name!=kamaji"
+helmfile destroy ${_destroy_selector:+-l "${_destroy_selector}"} 2>/dev/null || true
 
 # MetalLB CRDs — helm does not delete CRDs on uninstall.
 echo "Removing MetalLB CRDs..."
@@ -290,12 +325,20 @@ kubectl get clusterrole,clusterrolebinding -o name \
 # otherwise have its workflows.argoproj.io CRDs (and live objects) deleted.
 # --timeout bounds the delete: `kubectl delete crd` blocks on CR finalizers
 # (the strip loop in step 1b handles those, but bound it anyway).
-echo "Removing DPF, Argo CD, Kamaji, NFD, and maintenance-operator CRDs..."
+_DPF_CRD_RE='\.dpu\.nvidia\.com|(applications|appprojects|applicationsets)\.argoproj\.io|kamaji\.clastix\.io|nfd\.k8s-sigs\.io|maintenance\.nvidia\.com'
+_DPF_RBAC_RE="dpf-operator|argo-cd|argocd|kamaji|maintenance-operator|node-feature-discovery"
+if [[ "${_KAMAJI_OWNED}" == "true" ]]; then
+    echo "Removing DPF, Argo CD, Kamaji, NFD, and maintenance-operator CRDs..."
+else
+    _DPF_CRD_RE='\.dpu\.nvidia\.com|(applications|appprojects|applicationsets)\.argoproj\.io|nfd\.k8s-sigs\.io|maintenance\.nvidia\.com'
+    _DPF_RBAC_RE="dpf-operator|argo-cd|argocd|maintenance-operator|node-feature-discovery"
+    echo "Removing DPF, Argo CD, NFD, and maintenance-operator CRDs (Kamaji left as is)..."
+fi
 kubectl get crd -o name \
-    | grep -E '\.dpu\.nvidia\.com|(applications|appprojects|applicationsets)\.argoproj\.io|kamaji\.clastix\.io|nfd\.k8s-sigs\.io|maintenance\.nvidia\.com' \
+    | grep -E "${_DPF_CRD_RE}" \
     | xargs -r kubectl delete --ignore-not-found --timeout=120s 2>/dev/null || true
 kubectl get clusterrole,clusterrolebinding -o name \
-    | grep -E "dpf-operator|argo-cd|argocd|kamaji|maintenance-operator|node-feature-discovery" \
+    | grep -E "${_DPF_RBAC_RE}" \
     | xargs kubectl delete --ignore-not-found 2>/dev/null || true
 # CertificateRequestPolicy + RBAC (only present on approver-policy clusters)
 kubectl delete certificaterequestpolicy dpf-approval-policy \
@@ -359,11 +402,13 @@ kubectl delete secret vault-cluster-keys vaultunsealkeys vaultroottoken \
 #    conflict with setup.sh's helmfile install into the external-secrets ns.
 # ---------------------------------------------------------------------------
 echo "=== [5/8] Deleting namespaces ==="
-# projectcontour is appended only when we installed Contour. Every other
-# namespace here is created unconditionally by setup.sh, so its name is ours by
-# construction; projectcontour is upstream Contour's default and may hold a
-# controller this install never created.
-_DELETE_NS=(nico-system cert-manager vault external-secrets postgres metallb-system dpf-operator-system)
+# projectcontour is appended only when we installed Contour. It is upstream
+# Contour's default namespace and may hold a controller this install never
+# created. dpf-operator-system stays when it holds a kamaji release that is not
+# ours, or when the kamaji release lookup fails. Every other namespace here is
+# ours by construction.
+_DELETE_NS=(nico-system cert-manager vault external-secrets postgres metallb-system)
+[[ "${_KEEP_DPF_NS}" == "true" ]] || _DELETE_NS+=(dpf-operator-system)
 [[ "${_CONTOUR_OWNED}" == "true" ]] && _DELETE_NS+=(projectcontour)
 
 kubectl delete ns "${_DELETE_NS[@]}" \

@@ -54,10 +54,16 @@ DPF provisions managed-host DPUs. Setup enables DPF by default regardless of
 site controller hardware. For deployments that do not use DPF, follow the
 opt-out steps in [Choose Whether to Install DPF](../getting-started/quick-start.md#choose-whether-to-install-dpf).
 
+The DPUs join a [Kamaji cluster](#33a-kamaji-cluster) that setup creates, or an
+[existing Kubernetes cluster](#33b-existing-cluster) that the site already runs.
+
 ```bash
 export NICO_DPF_DPU_INTERFACE=<controller-interface>   # keepalived interface for the DPU cluster VIP
 export NICO_DPF_DPU_CLUSTER_VIP=<vip>                  # VIP the DPUs use to reach their control plane
 export NICO_DPF_METALLB_POOL=<pool>                    # optional: MetalLB pool advertising the VIP
+# Or use an existing Kubernetes cluster as the DPU cluster instead of Kamaji
+# (§3.3.b). It replaces the three variables above.
+# export NICO_DPF_EXISTING_CLUSTER_KUBECONFIG=/path/to/dpu-cluster-admin.kubeconfig
 # Optional: seed a persistent watched version-0 credential Secret.
 # export NICO_DPF_BMC_ROOT_PASSWORD=<existing-site-wide-password>
 # Optional: pin NICo-owned DPF service chart versions when testing a dev/PR
@@ -77,10 +83,10 @@ The following table maps the sections on this page to what the run does:
 | §1.1 [Namespace](#11-create-the-dpf-operator-namespace) | Creates `dpf-operator-system`. |
 | §1.2 [Secrets](#12-image-pull-and-helm-repository-credentials) | Creates `hbn-user-password` (generated once), `dpf-pull-secret` / `nico-pull-secret` (from `NICO_DPF_NGC_API_KEY` / `NICO_DPF_NICO_NGC_API_KEY`, defaulting to `REGISTRY_PULL_SECRET`), and the three Argo CD repository Secrets (GA repo URLs; override with `NICO_DPF_HELM_REPO_OCI/HTTPS/CARBIDE`). |
 | §1.4 [Cert-manager policy](#14-cert-manager-policy-and-rbac-for-dpf) | Applied only when the approver-policy CRD exists. The stock helm-prereqs cert-manager does **not** run approver-policy, so this is normally skipped. |
-| [Prerequisites](#1-prerequisites) (Argo CD, Kamaji, NFD, maintenance-operator) | Installed with the versions and values in `helm-prereqs/helmfile.yaml`. Setup reuses cert-manager and local-path-provisioner from the base install.<br/><br/>Kamaji has a cold-start deadlock because its controller needs the `default` DataStore and serves its admission webhook. Setup breaks the deadlock automatically.<br/><br/>Kamaji follows the DPF v30.0.0 prerequisite list. That list also names cert-manager v1.21.1, Argo CD 10.2.2, maintenance-operator 0.4.0, and NFD 0.19.0. helm-prereqs ships cert-manager v1.17.1, Argo CD 9.4.1, maintenance-operator 0.3.0, and NFD 0.18.3. |
+| [Prerequisites](#1-prerequisites) (Argo CD, Kamaji, NFD, maintenance-operator) | Installed with the versions and values in `helm-prereqs/helmfile.yaml`. Setup reuses cert-manager and local-path-provisioner from the base install.<br/><br/>For Kamaji, setup breaks a startup deadlock between the controller and the admission webhook for the `default` DataStore.<br/><br/>If you use an [existing DPU cluster](#33b-existing-cluster), set `NICO_DPF_EXISTING_CLUSTER_KUBECONFIG`. Setup skips Kamaji and its bootstrap workaround.<br/><br/>Kamaji follows the DPF v30.0.0 prerequisite list. That list also names cert-manager v1.21.1, Argo CD 10.2.2, maintenance-operator 0.4.0, and NFD 0.19.0. helm-prereqs ships cert-manager v1.17.1, Argo CD 9.4.1, maintenance-operator 0.3.0, and NFD 0.18.3. |
 | §2 [Operator install](#2-dpf-installation) | Installs `deploy/charts/dpf-operator` from a `NVIDIA/doca-platform` checkout at the reviewed commit this repository pins. Two source paths enforce that commit: the `helm-prereqs/doca-platform` git submodule in a git checkout (initialized automatically), or a shallow clone of the commit in `helm-prereqs/doca-platform.pin` when running from the packaged `nico-prereqs` chart. `NICO_DPF_SRC` overrides both with an operator-managed local checkout (air-gapped sites); keep it at the pinned commit, because setup.sh installs whatever it contains and only warns when its HEAD differs from the pin.<br/><br/>The in-repo source chart ships an empty `controllerManager.image`, so setup.sh sets it to `nvcr.io/nvidia/doca/dpf-system:$NICO_DPF_IMAGE_TAG` (the tag defaults to the version in `helm-prereqs/dpf-versions.toml`, and `NICO_DPF_IMAGE_REPO` overrides the repository).<br/><br/>The GA `nvidia/doca` images are **public**, so they pull anonymously by default - a registry-scoped pull secret without `nvidia/doca` entitlement makes nvcr.io 403 the pull. Set `NICO_DPF_IMAGE_PULL_SECRET` only for private DPF/DOCA registries. |
 | §3.1 [RBAC](#31-rbac-for-the-nico-orchestrator) | Created by the NICo Core chart (`nico-api.dpf.rbacCreate=true`, set automatically) — the Role/RoleBinding subject is the chart's actual ServiceAccount. |
-| §3.2–3.4 CRs  | [DPFOperatorConfig](#32-dpfoperatorconfig) (API VIP/port derived from the `kubernetes` Endpoints unless `NICO_DPF_K8S_API_VIP/PORT` are set, CoreDNS upstream from the Kea `nameservers` value unless `NICO_DPF_COREDNS_UPSTREAM` is set), [DPUCluster](#33-dpucluster), and the optional [VIP LoadBalancer Service](#34-vip-loadbalancer-service-and-endpoints) are applied from `helm-prereqs/operators/dpf/`. |
+| §3.2–3.4 CRs  | [DPFOperatorConfig](#32-dpfoperatorconfig) (API VIP/port derived from the `kubernetes` Endpoints unless `NICO_DPF_K8S_API_VIP/PORT` are set, CoreDNS upstream from the Kea `nameservers` value unless `NICO_DPF_COREDNS_UPSTREAM` is set), [DPUCluster](#33-dpucluster), and the optional [VIP LoadBalancer Service](#34-vip-loadbalancer-service-and-endpoints) are applied from `helm-prereqs/operators/dpf/`.<br/><br/>With `NICO_DPF_EXISTING_CLUSTER_KUBECONFIG` set, setup stores the current context of that kubeconfig in the `carbide-dpf-cluster-existing-kubeconfig` Secret, turns the Kamaji cluster manager off and the static one on, and applies the [existing-cluster `DPUCluster`](#33b-existing-cluster). It creates no VIP Service. |
 | §3.5 [Site config](#35-enable-dpf-in-the-nico-site-config) + §4 [Enablement](#4-start-carbide-api-to-create-the-dpf-initialization-objects) | `setup.sh` renders `[dpf].enabled = true` and deploys Core once after the DPF prerequisites are ready. carbide-api initializes the DPF SDK and creates the BFB, DPUFlavor, and DPUDeployment on that first startup.<br/><br/>When `NICO_DPF_BMC_ROOT_PASSWORD` is set, setup creates or reuses a persistent watched version-0 credential Secret after deployment is accepted and configures local ownership before that rollout. Declining deployment leaves the Secret untouched. Otherwise the credential may come from an operator-managed credential-file Secret or be configured through the API later. In `local_first` or `backend` mode, a fresh site starts without it and Core retries every 60 seconds until it creates the `bmc-shared-password` Secret. Authoritative `local` mode requires version 0 before startup when v0 is current or the current target cannot be resolved. |
 
 [Per-host enablement](#37-mark-hosts-as-dpf-managed-in-expected-machines) (§3.7) and the [CLI appendix](#appendix-nico-admin-cli-dpf-command-reference) still apply unchanged. The sections below remain the reference for what is being installed, for manual installs, and for environments not using `setup.sh`.
@@ -114,7 +120,7 @@ The DPF operator, Kamaji `DPUCluster`, and carbide-api all come up, but `DPFOper
 
 ## 1. Prerequisites
 
-The official DPF guide lists a set of [cluster-level prerequisites](https://github.com/NVIDIA/doca-platform/blob/15f1775b1baa453fa8d7f53082ece17f8f2bf091/docs/public/getting-started/helm-prerequisites.md) (Argo CD, cert-manager, Kamaji etc.). Follow that guide for those components.
+The official DPF guide lists a set of [cluster-level prerequisites](https://github.com/NVIDIA/doca-platform/blob/15f1775b1baa453fa8d7f53082ece17f8f2bf091/docs/public/getting-started/helm-prerequisites.md) (Argo CD, cert-manager and others, and Kamaji unless you use an [existing DPU cluster](#33b-existing-cluster)). Follow that guide for those components.
 
 NICo reuses several of those same components (notably Argo CD and cert-manager). If they are already installed for NICo, **do not reinstall them** — only configure the missing pieces and adapt the existing installations so DPF can use them. The subsections below cover the prerequisite configuration that is specific to a NICo + DPF deployment.
 
@@ -620,14 +626,29 @@ Field-by-field:
 | `overrides.kubernetesAPIServerVIP` | Replace `REPLACE_ME` with the host-cluster API-server VIP that DPUs should reach. |
 | `overrides.kubernetesAPIServerPort` | Host-cluster API-server port (`6443` by default). |
 | `overrides.argoCDNamespace` | Namespace where Argo CD is installed. |
-| `kamajiClusterManager.disable: false` | Use Kamaji as the DPU control plane. |
+| `kamajiClusterManager.disable: false` | Use Kamaji as the DPU control plane. Set it to `true` to use an [existing cluster](#33b-existing-cluster) instead. |
+| `staticClusterManager.disable` | Absent above, so the static cluster manager stays off. Add it with `false` to use an [existing cluster](#33b-existing-cluster) as the DPU cluster. |
 | `coreDNS.upstreamNameservers` | Resolvers that the DPU cluster CoreDNS forwards to for names outside the cluster domain. The value is a space-separated string. Without it, CoreDNS uses `/etc/resolv.conf` of the host node it runs on, which usually cannot resolve `carbide-pxe.forge` and the other `.forge` names. Set it to the same resolver that DPUs get from DHCP (`nico-dhcp.config.kea.hookParameters.nameservers`). CoreDNS spreads queries across all listed resolvers, so each one must serve the `.forge` zone. |
 | `networking.highSpeedMTU: 9000` | Jumbo frames on the high-speed fabric. |
 | `imagePullSecrets: dpf-pull-secret` | Pull Secret inserted into every DPUService spawned by the operator. |
 
+To use an existing cluster as the DPU cluster, turn the Kamaji cluster manager off and the static cluster manager on:
+
+```yaml
+spec:
+  kamajiClusterManager:
+    disable: true
+  staticClusterManager:
+    disable: false
+```
+
 ### 3.3. `DPUCluster`
 
-The `DPUCluster` CR defines the Kubernetes control plane that DPU nodes will join. The `interface` and `vip` fields must be customized for the environment. For more information about the available fields and their details, refer to the official DPF guide.
+The `DPUCluster` CR defines the Kubernetes control plane that DPU nodes will join. DPF runs it on Kamaji (§3.3.a), or uses an existing Kubernetes cluster that the site already runs (§3.3.b). For more information about the available fields and their details, refer to the official DPF guide.
+
+#### 3.3.a. Kamaji cluster
+
+The `interface` and `vip` fields must be customized for the environment.
 
 ```yaml
 ---
@@ -663,9 +684,70 @@ Field-by-field:
 | `clusterEndpoint.keepalived.virtualRouterID: 126` | VRRP ID; **must be unique per host** if multiple keepalived instances run there. |
 | `nodeSelector` | Schedule keepalived only on control-plane nodes. |
 
+#### 3.3.b. Existing cluster
+
+A `DPUCluster` of `type: static` uses an existing Kubernetes cluster that meets the requirements below, such as a vCluster instance. DPF creates no control plane or keepalived VIP for it. Deleting the `DPUCluster` leaves the existing cluster running. First, enable the static cluster manager in [DPFOperatorConfig](#32-dpfoperatorconfig).
+
+During upgrades, DPF [checks the DPU kubelet versions against the existing cluster's API server version](https://github.com/NVIDIA/doca-platform/blob/15f1775b1baa453fa8d7f53082ece17f8f2bf091/internal/operator/controllers/dpfoperatorconfig_controller.go#L782-L852).
+
+The existing cluster must meet these requirements:
+
+- The stored kubeconfig contains one cluster and one user with cluster-admin rights. The cluster entry embeds the CA in `certificate-authority-data`. The user entry embeds a token, or both a client certificate and its private key. Setup rejects `tokenFile`, `exec`, and `auth-provider`.
+- The DPF operator on the host cluster and the DPUs can reach the API server address in the kubeconfig. DPF generates a `kubeadm join` command with a bootstrap token and the CA public key hash.
+- The cluster accepts `kubeadm join` with a bootstrap token. DPF creates the token Secret in `kube-system`.
+- The cluster assigns node pod CIDRs from the flannel range that DPF deploys: `10.244.0.0/14`, or `spec.flannel.podCIDR` when the `DPFOperatorConfig` sets it.
+- The cluster's own DNS resolves the `.forge` names. DPF serves DNS from the host cluster only for Kamaji clusters, so `coreDNS.upstreamNameservers` (§3.2) does not reach the DPUs here.
+
+If you use `setup.sh`, set `NICO_DPF_EXISTING_CLUSTER_KUBECONFIG` and skip the manual steps below. Setup creates its own Secret and refuses to overwrite one you created manually.
+
+For a manual installation, DPF reads the admin kubeconfig from the `super-admin.conf` key of a Secret in `dpf-operator-system` on the NICo host cluster. Store the DPU cluster's current context with its certificates embedded:
+
+```bash
+dpu_kubeconfig=/path/to/dpu-cluster-admin.kubeconfig
+host_kubeconfig=/path/to/nico-host.kubeconfig
+(
+  set +x
+  config="$(kubectl config view --kubeconfig "$dpu_kubeconfig" --minify --flatten --raw)" || exit 1
+  if [[ -z "$config" ]]; then
+    echo "The DPU cluster kubeconfig is empty." >&2
+    exit 1
+  fi
+  printf '%s\n' "$config" | kubectl --kubeconfig "$host_kubeconfig" -n dpf-operator-system \
+    create secret generic carbide-dpf-cluster-existing-kubeconfig \
+    --from-file=super-admin.conf=/dev/stdin
+)
+```
+
+After this command succeeds, create the `DPUCluster` on the same NICo host cluster:
+
+```yaml
+---
+apiVersion: provisioning.dpu.nvidia.com/v1alpha1
+kind: DPUCluster
+metadata:
+  name: carbide-dpf-cluster
+  namespace: dpf-operator-system
+spec:
+  type: static
+  maxNodes: 1000
+  kubeconfig: carbide-dpf-cluster-existing-kubeconfig
+```
+
+Field-by-field:
+
+| Field | Meaning |
+| --- | --- |
+| `type: static` | Use an existing Kubernetes cluster. DPF reads its admin kubeconfig from the referenced Secret. |
+| `maxNodes: 1000` | Maximum number of DPUs that DPF assigns to this cluster. |
+| `kubeconfig` | Name of the Secret in `dpf-operator-system` that holds the admin kubeconfig under `super-admin.conf`. DPF does not let you change this name once you set it. |
+
+With `setup.sh`, preflight checks the kubeconfig and probes admin access to the DPU cluster when it can reach the host cluster. A kubeconfig that fails the check stops setup before the probe, even with `--ignore-preflight-errors`, and setup checks it again before it stores it. A denial is an error. If the probe gets no response, preflight issues a warning.
+
+Setup creates the Secret, configures the cluster managers in `DPFOperatorConfig`, and applies the `DPUCluster`. DPF checks API server access from the host cluster. Verify separately that the DPUs can reach the API server. If the `DPUCluster` is still not `Ready` after 300 seconds, setup warns and continues. Run `kubectl describe dpucluster carbide-dpf-cluster -n dpf-operator-system` on the host cluster to inspect its status.
+
 ### 3.4. VIP LoadBalancer Service and Endpoints
 
-This step exposes the Kamaji cluster IP so it is routable from the DPUs. It may not be required in environments where routing to the VIP is already in place; in that case skip it.
+This step exposes the Kamaji cluster IP to the DPUs. Skip it if the DPUs can already route to the VIP. For an [existing cluster](#33b-existing-cluster), skip this step because setup creates neither a keepalived VIP nor a VIP LoadBalancer Service.
 
 The Service uses a fixed `loadBalancerIP` matching the VIP set in the `DPUCluster` above. Replace the `loadBalancerIP` value before applying.
 
