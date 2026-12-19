@@ -592,6 +592,17 @@ mod tests {
                     expect: Yields("5c:25:73:9e:ac:c6".parse().unwrap()),
                 },
                 Case {
+                    scenario: "part number enables PF0 fallback while reported model remains N/A",
+                    input: {
+                        let mut ep = bf3_with_empty_sys_image("Nvidia-BMCMezz");
+                        ep.report.systems[0].model = Some("N/A".to_string());
+                        ep.report.chassis[0].id = "Bluefield_BMC".to_string();
+                        ep.report.chassis[0].part_number = Some("900-9D3B6-00CV-AA0".to_string());
+                        ep
+                    },
+                    expect: Yields("5c:25:73:9e:ac:c6".parse().unwrap()),
+                },
+                Case {
                     scenario: "conflicting product models do not enable PF0 fallback",
                     input: {
                         let mut ep = bf3_with_empty_sys_image(BF3_MODEL_VARIANTS[1]);

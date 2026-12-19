@@ -15,25 +15,127 @@
  * limitations under the License.
  */
 
-//! Built-in rules for identifying BlueField generations by model name.
+//! Built-in rules for identifying BlueField generations by model name and part number.
 
-use super::{BlueFieldGeneration, BlueFieldModelRule, ModelSource};
-use crate::hw::{nvidia_bluefield_2, nvidia_bluefield_3, nvidia_bluefield_4};
+use super::{
+    BlueFieldGeneration, BlueFieldGenerationRule, GenerationSource, InventoryCondition, RuleOutcome,
+};
+use crate::hw::{
+    lenovo_thinksystem_sr650_v4, lenovo_thinksystem_sr675_v3, nvidia_bluefield_2,
+    nvidia_bluefield_3, nvidia_bluefield_4,
+};
 
-pub(super) static DEFAULT_BLUEFIELD_MODEL_RULES: &[BlueFieldModelRule] = &[
-    BlueFieldModelRule {
-        sources: &[ModelSource::ServiceRootProduct, ModelSource::ChassisModel],
-        model_names: nvidia_bluefield_2::MODEL_NAMES,
-        generation: BlueFieldGeneration::BlueField2,
+const BF2_MODEL: InventoryCondition = InventoryCondition {
+    sources: &[
+        GenerationSource::ServiceRootProduct,
+        GenerationSource::ChassisModel,
+    ],
+    patterns: nvidia_bluefield_2::MODEL_NAMES,
+};
+
+const BF3_MODEL: InventoryCondition = InventoryCondition {
+    sources: &[
+        GenerationSource::ServiceRootProduct,
+        GenerationSource::ChassisModel,
+    ],
+    patterns: nvidia_bluefield_3::MODEL_NAMES,
+};
+
+const BF4_MODEL: InventoryCondition = InventoryCondition {
+    sources: &[
+        GenerationSource::ServiceRootProduct,
+        GenerationSource::ChassisModel,
+    ],
+    patterns: nvidia_bluefield_4::BMC_MODEL_NAMES,
+};
+
+pub(super) static DEFAULT_BLUEFIELD_GENERATION_RULES: &[BlueFieldGenerationRule] = &[
+    // Preserve rejection of contradictory card models before trying part numbers.
+    BlueFieldGenerationRule {
+        conditions: &[BF2_MODEL, BF3_MODEL],
+        outcome: RuleOutcome::Unknown,
     },
-    BlueFieldModelRule {
-        sources: &[ModelSource::ServiceRootProduct, ModelSource::ChassisModel],
-        model_names: nvidia_bluefield_3::MODEL_NAMES,
-        generation: BlueFieldGeneration::BlueField3,
+    BlueFieldGenerationRule {
+        conditions: &[BF2_MODEL, BF4_MODEL],
+        outcome: RuleOutcome::Unknown,
     },
-    BlueFieldModelRule {
-        sources: &[ModelSource::ServiceRootProduct, ModelSource::ChassisModel],
-        model_names: nvidia_bluefield_4::BMC_MODEL_NAMES,
-        generation: BlueFieldGeneration::BlueField4,
+    BlueFieldGenerationRule {
+        conditions: &[BF3_MODEL, BF4_MODEL],
+        outcome: RuleOutcome::Unknown,
+    },
+    BlueFieldGenerationRule {
+        conditions: &[BF2_MODEL],
+        outcome: RuleOutcome::Generation(BlueFieldGeneration::BlueField2),
+    },
+    BlueFieldGenerationRule {
+        conditions: &[BF3_MODEL],
+        outcome: RuleOutcome::Generation(BlueFieldGeneration::BlueField3),
+    },
+    BlueFieldGenerationRule {
+        conditions: &[BF4_MODEL],
+        outcome: RuleOutcome::Generation(BlueFieldGeneration::BlueField4),
+    },
+    BlueFieldGenerationRule {
+        conditions: &[InventoryCondition {
+            sources: &[
+                GenerationSource::SystemPartNumber,
+                GenerationSource::ChassisPartNumber,
+            ],
+            patterns: nvidia_bluefield_2::DPU_PART_NUMBERS,
+        }],
+        outcome: RuleOutcome::Generation(BlueFieldGeneration::BlueField2),
+    },
+    BlueFieldGenerationRule {
+        conditions: &[InventoryCondition {
+            sources: &[
+                GenerationSource::SystemPartNumber,
+                GenerationSource::ChassisPartNumber,
+            ],
+            patterns: nvidia_bluefield_3::DPU_PART_NUMBERS,
+        }],
+        outcome: RuleOutcome::Generation(BlueFieldGeneration::BlueField3),
+    },
+    BlueFieldGenerationRule {
+        conditions: &[InventoryCondition {
+            sources: &[
+                GenerationSource::SystemPartNumber,
+                GenerationSource::ChassisPartNumber,
+            ],
+            patterns: &[
+                lenovo_thinksystem_sr675_v3::BLUEFIELD3_DPU_PART_NUMBER,
+                lenovo_thinksystem_sr650_v4::BLUEFIELD3_DPU_PART_NUMBER,
+            ],
+        }],
+        outcome: RuleOutcome::Generation(BlueFieldGeneration::BlueField3),
+    },
+    BlueFieldGenerationRule {
+        conditions: &[InventoryCondition {
+            sources: &[
+                GenerationSource::SystemPartNumber,
+                GenerationSource::ChassisPartNumber,
+            ],
+            patterns: nvidia_bluefield_3::SUPERNIC_9D3B4_PART_NUMBERS,
+        }],
+        outcome: RuleOutcome::Generation(BlueFieldGeneration::BlueField3),
+    },
+    BlueFieldGenerationRule {
+        conditions: &[InventoryCondition {
+            sources: &[
+                GenerationSource::SystemPartNumber,
+                GenerationSource::ChassisPartNumber,
+            ],
+            patterns: nvidia_bluefield_3::SUPERNIC_PART_NUMBERS,
+        }],
+        outcome: RuleOutcome::Generation(BlueFieldGeneration::BlueField3),
+    },
+    BlueFieldGenerationRule {
+        conditions: &[InventoryCondition {
+            sources: &[
+                GenerationSource::SystemPartNumber,
+                GenerationSource::ChassisPartNumber,
+            ],
+            patterns: nvidia_bluefield_4::DPU_PART_NUMBERS,
+        }],
+        outcome: RuleOutcome::Generation(BlueFieldGeneration::BlueField4),
     },
 ];

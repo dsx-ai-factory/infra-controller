@@ -22,7 +22,9 @@ use std::net::IpAddr;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use carbide_hw_identification::bluefield_bmc::{self, is_dpu_product_chassis_id};
+use carbide_hw_identification::bluefield_bmc::{
+    self, BmcInventory, ChassisInventory, is_dpu_product_chassis_id,
+};
 use carbide_hw_identification::host_serial::is_compute_tray_assembly;
 use carbide_network::BaseMac;
 use carbide_utils::arch::CpuArchitecture;
@@ -1284,17 +1286,22 @@ impl EndpointExplorationReport {
     }
 
     /// Return `DpuModel` if the explored endpoint is a DPU.
-    /// Return `Unknown` if no DPU generation is recognized or recognized generations conflict.
+    /// Use the first matching part-number rule for the primary system or product chassis
+    /// only when no model is recognized.
+    /// Return `Unknown` if recognized models conflict or no rule matches.
     pub fn identify_dpu(&self) -> Option<DpuModel> {
         self.is_dpu().then(|| {
-            bluefield_bmc::identify_generation(
-                self.service_root
+            BmcInventory {
+                service_root_product: self
+                    .service_root
                     .as_ref()
                     .and_then(|root| root.product.as_deref()),
-                self.chassis
-                    .iter()
-                    .filter_map(|chassis| Some((chassis.id.as_str(), chassis.model.as_deref()?))),
-            )
+                system_part_number: self
+                    .primary_system()
+                    .and_then(|system| system.part_number.as_deref()),
+                chassis: self.chassis.as_slice(),
+            }
+            .identify()
             .map(DpuModel::from_generation)
             .unwrap_or(DpuModel::Unknown)
         })
@@ -2150,6 +2157,16 @@ pub struct Chassis {
     pub topology_id: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision_id: Option<i32>,
+}
+
+impl<'a> From<&'a Chassis> for ChassisInventory<'a> {
+    fn from(chassis: &'a Chassis) -> Self {
+        Self {
+            id: chassis.id.as_str(),
+            model: chassis.model.as_deref(),
+            part_number: chassis.part_number.as_deref(),
+        }
+    }
 }
 
 impl Chassis {
@@ -3634,6 +3651,68 @@ mod tests {
                 ("BlueField_0", Some("B4240V"), "N/A") => Some(DpuModel::BlueField4),
                 ("Bluefield", Some("B4240"), "BlueField-3 DPU") => Some(DpuModel::Unknown),
                 ("System", Some("BlueField-4"), "BlueField-3 DPU") => None,
+            }
+        );
+    }
+
+    #[test]
+    fn identify_dpu_part_number_fallback_without_os_preserves_reported_model() {
+        // The fields reported in issue #10701; neither Product nor Card1 was supplied.
+        let mut report = EndpointExplorationReport {
+            systems: vec![ComputerSystem {
+                id: "Bluefield".into(),
+                model: Some("N/A".into()),
+                part_number: Some("900-9D3B6-00CV-AA0".into()),
+                ..Default::default()
+            }],
+            chassis: vec![Chassis {
+                id: "Bluefield_BMC".into(),
+                model: Some("Nvidia-BMCMezz".into()),
+                part_number: Some("900-9D3B6-00CV-AA0".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        assert_eq!(report.identify_dpu(), Some(DpuModel::BlueField3));
+        assert_eq!(report.model().as_deref(), Some("N/A"));
+
+        report.systems[0].model = None;
+        assert_eq!(report.identify_dpu(), Some(DpuModel::BlueField3));
+        assert_eq!(report.model().as_deref(), Some("bluefield3"));
+    }
+
+    #[test]
+    fn identify_dpu_part_number_fallback_uses_only_primary_system_and_product_chassis() {
+        value_scenarios!(
+            run = |(system_id, system_part, chassis_id): (&str, Option<&str>, Option<&str>)| {
+                let report = EndpointExplorationReport {
+                    systems: vec![ComputerSystem {
+                        id: system_id.into(),
+                        part_number: system_part.map(str::to_string),
+                        ..Default::default()
+                    }, ComputerSystem {
+                        id: "Bluefield".into(),
+                        part_number: Some("MBF2H536C-CECOT".into()),
+                        ..Default::default()
+                    }],
+                    chassis: chassis_id.into_iter().map(|id| Chassis {
+                        id: id.into(),
+                        model: None,
+                        part_number: Some("900-9D3B6-00CV-AA0".into()),
+                        ..Default::default()
+                    }).collect(),
+                    ..Default::default()
+                };
+                report.identify_dpu()
+            };
+            "saved part numbers work without any chassis model" {
+                ("Bluefield", Some("900-9D3B6-00CV-AA0"), None) => Some(DpuModel::BlueField3),
+                ("Bluefield", None, Some("Bluefield_BMC")) => Some(DpuModel::BlueField3),
+            }
+            "component inventory cannot identify the primary system" {
+                ("Bluefield", None, None) => Some(DpuModel::Unknown),
+                ("System", Some("900-9D3B6-00CV-AA0"), Some("Card1")) => None,
             }
         );
     }
