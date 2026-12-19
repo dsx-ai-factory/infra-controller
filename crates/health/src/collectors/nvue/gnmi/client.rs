@@ -1734,8 +1734,13 @@ mod tests {
 
         let mut snapshot = next_snapshot(subscriptions, live).await;
 
-        for warnings in [0, 1] {
-            snapshot.fail(tonic::Code::Unauthenticated).await;
+        for (status, warnings) in [
+            (tonic::Code::Unauthenticated, 0),
+            (tonic::Code::Unauthenticated, 1),
+            (tonic::Code::PermissionDenied, 1),
+            (tonic::Code::Unauthenticated, 2),
+        ] {
+            snapshot.fail(status).await;
 
             snapshot = next_snapshot(subscriptions, live).await;
 
@@ -1891,7 +1896,7 @@ mod tests {
 
         let mut interrupted = next_snapshot(&mut subscriptions, &live).await;
 
-        assert_eq!(recording.credential_warnings.load(Ordering::SeqCst), 1);
+        assert_eq!(recording.credential_warnings.load(Ordering::SeqCst), 2);
         live.fail(tonic::Code::Unavailable).await;
         wait_for_rpc_close(&mut interrupted.completed).await;
 

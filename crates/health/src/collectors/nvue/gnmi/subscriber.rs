@@ -382,10 +382,6 @@ struct InstalledGnmiCredentials {
 
     // Allows one warning if refreshed credentials are rejected before this generation syncs.
     check_after_refresh: bool,
-
-    // Shared rejection evidence survives failed or cancelled refreshes until
-    // this generation synchronizes or is replaced.
-    observed_rejection: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -736,8 +732,6 @@ impl GnmiCredentialCache {
                 return Ok(());
             };
 
-            installed.observed_rejection |= rejected;
-
             rejected && std::mem::take(&mut installed.check_after_refresh)
         };
 
@@ -776,8 +770,7 @@ impl GnmiCredentialCache {
             *installed = InstalledGnmiCredentials {
                 credentials,
                 generation: observed_generation.wrapping_add(1),
-                check_after_refresh: rejected || installed.observed_rejection,
-                observed_rejection: false,
+                check_after_refresh: true,
             };
         }
 
@@ -803,7 +796,6 @@ impl GnmiCredentialCache {
             credentials,
             generation: 1,
             check_after_refresh: false,
-            observed_rejection: false,
         });
 
         Ok(())
@@ -814,7 +806,6 @@ impl GnmiCredentialCache {
             && let Some(installed) = cached.as_mut().filter(|item| item.generation == generation)
         {
             installed.check_after_refresh = false;
-            installed.observed_rejection = false;
         }
     }
 }
@@ -3532,7 +3523,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn gnmi_denial_refresh_preserves_concurrent_rejection() {
+    async fn gnmi_stale_refresh_and_sync_preserve_the_new_generation() {
         let provider = RecordingProvider::responding_with(ProviderResponse::CredentialsThenPaused(
             BmcCredentials::UsernamePassword {
                 username: "test-user".into(),
@@ -3562,6 +3553,14 @@ mod tests {
         denial_refresh.await.unwrap();
 
         cache.observe_sync(generation);
+
+        {
+            let cached = cache.cached.read().unwrap();
+
+            assert!(cached.as_ref().unwrap().check_after_refresh);
+        }
+
+        cache.observe_sync(generation + 1);
         provider.resume_refresh.notify_one();
         rejection_refresh.await.unwrap();
 
@@ -3573,6 +3572,6 @@ mod tests {
         let installed = cached.as_ref().unwrap();
 
         assert_eq!(installed.generation, generation + 1);
-        assert!(installed.check_after_refresh);
+        assert!(!installed.check_after_refresh);
     }
 }
