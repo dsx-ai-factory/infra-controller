@@ -20,6 +20,7 @@ pub mod device;
 pub mod dhcp_option_set;
 pub mod dns_zone;
 pub mod domain;
+pub mod domain_profile;
 pub mod dpa_interface;
 pub mod dpu_remediations;
 pub mod extension_service;
