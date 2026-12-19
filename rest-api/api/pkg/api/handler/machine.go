@@ -1680,14 +1680,7 @@ func (gmsdh GetMachineStatusDetailsHandler) Handle(c echo.Context) error {
 	}
 
 	// handle retrieving and building status details response
-	apiSds, err := handleEntityStatusDetails(ctx, c, gmsdh.dbSession, machineID, logger)
-	if err != nil {
-		return err
-	}
-
-	logger.Info().Msg("finishing API handler")
-
-	return c.JSON(http.StatusOK, apiSds)
+	return sendEntityStatusDetails(ctx, c, gmsdh.dbSession, machineID, logger)
 }
 
 // ~~~~~ Delete Handler ~~~~~ //
