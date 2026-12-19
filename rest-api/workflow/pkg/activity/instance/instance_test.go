@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -3708,6 +3709,7 @@ func TestManageInstance_createOrUpdateDpuExtensionServiceDeploymentFromSite(t *t
 			}
 			deployment, err := activity.createOrUpdateDpuExtensionServiceDeploymentFromSite(
 				ctx,
+				nil,
 				site,
 				instance,
 				reported,
@@ -3726,6 +3728,7 @@ func TestManageInstance_createOrUpdateDpuExtensionServiceDeploymentFromSite(t *t
 				if tc.wantIdempotent {
 					repeated, repeatErr := activity.createOrUpdateDpuExtensionServiceDeploymentFromSite(
 						ctx,
+						nil,
 						site,
 						instance,
 						reported,
@@ -4076,7 +4079,7 @@ func TestManageInstance_createOrUpdateInfiniBandInterfaceFromSite(t *testing.T) 
 
 			activity := ManageInstance{dbSession: dbSession}
 			config := tc.config(f)
-			ibifc, err := activity.createOrUpdateInfiniBandInterfaceFromSite(ctx, f.site, f.instance, config)
+			ibifc, err := activity.createOrUpdateInfiniBandInterfaceFromSite(ctx, nil, f.site, f.instance, config)
 			require.NoError(t, err)
 
 			after, _, err := ibifcDAO.GetAll(ctx, nil, cdbm.InfiniBandInterfaceFilterInput{InstanceIDs: []uuid.UUID{f.instance.ID}}, cdbp.PageInput{}, nil)
@@ -4100,7 +4103,7 @@ func TestManageInstance_createOrUpdateInfiniBandInterfaceFromSite(t *testing.T) 
 			tc.want(t, f, ibifc)
 			require.Len(t, after, wantLen)
 
-			repeated, err := activity.createOrUpdateInfiniBandInterfaceFromSite(ctx, f.site, f.instance, config)
+			repeated, err := activity.createOrUpdateInfiniBandInterfaceFromSite(ctx, nil, f.site, f.instance, config)
 			require.NoError(t, err)
 			require.NotNil(t, repeated)
 			assert.Equal(t, ibifc.ID, repeated.ID)
@@ -4617,7 +4620,7 @@ func TestManageInstance_createOrUpdateInterfaceFromSite(t *testing.T) {
 
 			activity := ManageInstance{dbSession: dbSession}
 			config := tc.config(f)
-			ifc, err := activity.createOrUpdateInterfaceFromSite(ctx, f.site, f.instance, config)
+			ifc, err := activity.createOrUpdateInterfaceFromSite(ctx, nil, f.site, f.instance, config)
 			require.NoError(t, err)
 
 			after, _, err := interfaceDAO.GetAll(ctx, nil, cdbm.InterfaceFilterInput{InstanceIDs: []uuid.UUID{f.instance.ID}}, cdbp.PageInput{}, nil)
@@ -4641,7 +4644,7 @@ func TestManageInstance_createOrUpdateInterfaceFromSite(t *testing.T) {
 			tc.want(t, f, ifc)
 			require.Len(t, after, wantLen)
 
-			repeated, err := activity.createOrUpdateInterfaceFromSite(ctx, f.site, f.instance, config)
+			repeated, err := activity.createOrUpdateInterfaceFromSite(ctx, nil, f.site, f.instance, config)
 			require.NoError(t, err)
 			require.NotNil(t, repeated)
 			assert.Equal(t, ifc.ID, repeated.ID)
@@ -4917,7 +4920,7 @@ func TestManageInstance_createOrUpdateSpectrumXAttachmentFromSite(t *testing.T) 
 
 			activity := ManageInstance{dbSession: f.dbSession}
 			config := tc.config(f)
-			sxa, err := activity.createOrUpdateSpectrumXAttachmentFromSite(ctx, f.site, f.instance, config)
+			sxa, err := activity.createOrUpdateSpectrumXAttachmentFromSite(ctx, nil, f.site, f.instance, config)
 			require.NoError(t, err)
 
 			after, _, err := sxaDAO.GetAll(ctx, nil, cdbm.SpectrumXAttachmentFilterInput{InstanceIDs: []uuid.UUID{f.instance.ID}}, cdbp.PageInput{}, nil)
@@ -4941,7 +4944,7 @@ func TestManageInstance_createOrUpdateSpectrumXAttachmentFromSite(t *testing.T) 
 			tc.want(t, f, sxa)
 			require.Len(t, after, wantLen)
 
-			repeated, err := activity.createOrUpdateSpectrumXAttachmentFromSite(ctx, f.site, f.instance, config)
+			repeated, err := activity.createOrUpdateSpectrumXAttachmentFromSite(ctx, nil, f.site, f.instance, config)
 			require.NoError(t, err)
 			require.NotNil(t, repeated)
 			assert.Equal(t, sxa.ID, repeated.ID)
@@ -5159,7 +5162,7 @@ func TestManageInstance_createOrUpdateNVLinkInterfaceFromSite(t *testing.T) {
 
 			activity := ManageInstance{dbSession: dbSession}
 			config := tc.config(f)
-			nvlifc, err := activity.createOrUpdateNVLinkInterfaceFromSite(ctx, f.site, f.instance, config)
+			nvlifc, err := activity.createOrUpdateNVLinkInterfaceFromSite(ctx, nil, f.site, f.instance, config)
 			require.NoError(t, err)
 
 			after, _, err := nvlifcDAO.GetAll(ctx, nil, cdbm.NVLinkInterfaceFilterInput{InstanceIDs: []uuid.UUID{f.instance.ID}}, cdbp.PageInput{}, nil)
@@ -5183,10 +5186,796 @@ func TestManageInstance_createOrUpdateNVLinkInterfaceFromSite(t *testing.T) {
 			tc.want(t, f, nvlifc)
 			require.Len(t, after, wantLen)
 
-			repeated, err := activity.createOrUpdateNVLinkInterfaceFromSite(ctx, f.site, f.instance, config)
+			repeated, err := activity.createOrUpdateNVLinkInterfaceFromSite(ctx, nil, f.site, f.instance, config)
 			require.NoError(t, err)
 			require.NotNil(t, repeated)
 			assert.Equal(t, nvlifc.ID, repeated.ID)
+		})
+	}
+}
+
+func TestSiteInstanceNetworkFromProto(t *testing.T) {
+	vpcID := uuid.New()
+	segmentID := uuid.New()
+	prefixID := uuid.New()
+	otherPrefixID := uuid.New()
+	device := "BlueField"
+	otherDevice := "ConnectX"
+	requestedIP := "192.0.2.10"
+	vpcSelection := func(familyMode corev1.InstanceInterfaceIpFamilyMode) *corev1.InstanceInterfaceConfig_Vpc {
+		return &corev1.InstanceInterfaceConfig_Vpc{Vpc: &corev1.InstanceInterfaceVpcSelection{
+			VpcId:      &corev1.VpcId{Value: vpcID.String()},
+			FamilyMode: familyMode,
+		}}
+	}
+	prefix := func(id uuid.UUID) *corev1.InstanceInterfaceConfig_VpcPrefixId {
+		return &corev1.InstanceInterfaceConfig_VpcPrefixId{VpcPrefixId: &corev1.VpcPrefixId{Value: id.String()}}
+	}
+	segment := &corev1.InstanceInterfaceConfig_SegmentId{SegmentId: &corev1.NetworkSegmentId{Value: segmentID.String()}}
+
+	tests := []struct {
+		name    string
+		network *corev1.InstanceNetworkConfig
+		want    *siteInstanceNetwork
+		wantErr string
+	}{
+		{
+			name: "maps automatic network to its Controller VPC",
+			network: &corev1.InstanceNetworkConfig{
+				AutoConfig: &corev1.InstanceNetworkAutoConfig{VpcId: &corev1.VpcId{Value: vpcID.String()}},
+			},
+			want: &siteInstanceNetwork{autoNetwork: true, autoControllerVpcID: &vpcID},
+		},
+		{
+			name: "maps legacy Network Segment field to a Site segment",
+			network: &corev1.InstanceNetworkConfig{Interfaces: []*corev1.InstanceInterfaceConfig{{
+				FunctionType:     corev1.InterfaceFunctionType_PHYSICAL_FUNCTION,
+				NetworkSegmentId: &corev1.NetworkSegmentId{Value: segmentID.String()},
+			}}},
+			want: &siteInstanceNetwork{primary: &siteInterface{
+				input:     cdbm.InterfaceCreateInput{IsPhysical: true, Status: cdbm.InterfaceStatusPending},
+				segmentID: &segmentID,
+			}},
+		},
+		{
+			name: "takes the first physical Interface without device info",
+			network: &corev1.InstanceNetworkConfig{Interfaces: []*corev1.InstanceInterfaceConfig{
+				{FunctionType: corev1.InterfaceFunctionType_VIRTUAL_FUNCTION, NetworkDetails: prefix(otherPrefixID)},
+				{FunctionType: corev1.InterfaceFunctionType_PHYSICAL_FUNCTION, NetworkDetails: prefix(prefixID), IpAddress: &requestedIP},
+				{FunctionType: corev1.InterfaceFunctionType_PHYSICAL_FUNCTION, NetworkDetails: prefix(otherPrefixID)},
+			}},
+			want: &siteInstanceNetwork{primary: &siteInterface{input: cdbm.InterfaceCreateInput{
+				VpcPrefixID:        &prefixID,
+				IsPhysical:         true,
+				RequestedIpAddress: &requestedIP,
+				Status:             cdbm.InterfaceStatusPending,
+			}}},
+		},
+		{
+			name: "prefers the physical Interface on device instance 0",
+			network: &corev1.InstanceNetworkConfig{Interfaces: []*corev1.InstanceInterfaceConfig{
+				{FunctionType: corev1.InterfaceFunctionType_PHYSICAL_FUNCTION, NetworkDetails: prefix(otherPrefixID), Device: &device, DeviceInstance: 1},
+				{FunctionType: corev1.InterfaceFunctionType_PHYSICAL_FUNCTION, NetworkDetails: prefix(prefixID), Device: &device, DeviceInstance: 0},
+			}},
+			want: &siteInstanceNetwork{primary: &siteInterface{input: cdbm.InterfaceCreateInput{
+				VpcPrefixID:    &prefixID,
+				IsPhysical:     true,
+				Device:         &device,
+				DeviceInstance: cutil.GetPtr(0),
+				Status:         cdbm.InterfaceStatusPending,
+			}}},
+		},
+		{
+			// REST creation keeps the last device instance 0 PF as the primary.
+			name: "takes the last physical Interface on device instance 0",
+			network: &corev1.InstanceNetworkConfig{Interfaces: []*corev1.InstanceInterfaceConfig{
+				{FunctionType: corev1.InterfaceFunctionType_PHYSICAL_FUNCTION, NetworkDetails: prefix(otherPrefixID), Device: &device, DeviceInstance: 0},
+				{FunctionType: corev1.InterfaceFunctionType_PHYSICAL_FUNCTION, NetworkDetails: prefix(prefixID), Device: &otherDevice, DeviceInstance: 0},
+			}},
+			want: &siteInstanceNetwork{primary: &siteInterface{input: cdbm.InterfaceCreateInput{
+				VpcPrefixID:    &prefixID,
+				IsPhysical:     true,
+				Device:         &otherDevice,
+				DeviceInstance: cutil.GetPtr(0),
+				Status:         cdbm.InterfaceStatusPending,
+			}}},
+		},
+		{
+			name: "takes the first Interface when none is physical",
+			network: &corev1.InstanceNetworkConfig{Interfaces: []*corev1.InstanceInterfaceConfig{
+				{FunctionType: corev1.InterfaceFunctionType_VIRTUAL_FUNCTION, NetworkDetails: segment},
+			}},
+			want: &siteInstanceNetwork{primary: &siteInterface{
+				input:     cdbm.InterfaceCreateInput{Status: cdbm.InterfaceStatusPending},
+				segmentID: &segmentID,
+			}},
+		},
+		{
+			name: "rejects automatic and explicit interfaces together",
+			network: &corev1.InstanceNetworkConfig{
+				AutoConfig: &corev1.InstanceNetworkAutoConfig{VpcId: &corev1.VpcId{Value: vpcID.String()}},
+				Interfaces: []*corev1.InstanceInterfaceConfig{{NetworkDetails: segment}},
+			},
+			wantErr: "both automatic and explicit",
+		},
+		{
+			name: "rejects IPv6 configuration on the primary Interface",
+			network: &corev1.InstanceNetworkConfig{Interfaces: []*corev1.InstanceInterfaceConfig{{
+				NetworkDetails:      segment,
+				Ipv6InterfaceConfig: &corev1.InstanceInterfaceIpv6Config{},
+			}}},
+			wantErr: "IPv6 interface configuration is not supported",
+		},
+		{
+			name: "rejects VPC selection without a family mode",
+			network: &corev1.InstanceNetworkConfig{Interfaces: []*corev1.InstanceInterfaceConfig{{
+				FunctionType:   corev1.InterfaceFunctionType_PHYSICAL_FUNCTION,
+				NetworkDetails: vpcSelection(corev1.InstanceInterfaceIpFamilyMode_INSTANCE_INTERFACE_IP_FAMILY_MODE_UNSPECIFIED),
+			}}},
+			wantErr: "unsupported VPC IP family mode",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := siteInstanceNetworkFromProto(tc.network)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				assert.Nil(t, got)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestManageInstance_createOrUpdateInstanceFromSite(t *testing.T) {
+	type fixture struct {
+		user        *cdbm.User
+		ip          *cdbm.InfrastructureProvider
+		site        *cdbm.Site
+		tenant      *cdbm.Tenant
+		vpc         *cdbm.Vpc
+		subnet      *cdbm.Subnet
+		machine     *cdbm.Machine
+		sshKeyGroup *cdbm.SSHKeyGroup
+		instanceID  uuid.UUID
+		reported    *corev1.Instance
+		// existing is an active REST Instance with the reported ID that recovery must leave alone.
+		existing      *cdbm.Instance
+		wantName      string
+		wantCreatedBy uuid.UUID
+		// wantInstanceTypeID is the Instance Type the recovered Instance must carry.
+		wantInstanceTypeID *uuid.UUID
+		// wantDhcpOptionSetID is the DHCP Option Set the recovered Instance must boot from.
+		wantDhcpOptionSetID *uuid.UUID
+		// wantInterfaceNetworks are the Subnet or VPC IDs of the recovered Interfaces.
+		wantInterfaceNetworks []uuid.UUID
+		// oldInterfaceID is the Interface soft-deleted with the Instance.
+		oldInterfaceID uuid.UUID
+	}
+
+	const reportedName = "site-instance"
+	reportedMac := "02:00:00:00:00:01"
+
+	buildReadyVpc := func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture, tenant *cdbm.Tenant, name string) *cdbm.Vpc {
+		vpc := util.TestBuildVpc(t, dbSession, f.ip, f.site, tenant, name)
+		vpc.Status = cdbm.VpcStatusReady
+		// Keep Controller and REST IDs distinct so recovery must translate them.
+		vpc.ControllerVpcID = cutil.GetPtr(uuid.New())
+		_, err := dbSession.DB.NewUpdate().Model(vpc).Column("status", "controller_vpc_id").WherePK().Exec(ctx)
+		require.NoError(t, err)
+		return vpc
+	}
+	insertInstance := func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture, id, siteID uuid.UUID, name string, machineID *string) *cdbm.Instance {
+		instance := &cdbm.Instance{
+			ID:                       id,
+			Name:                     name,
+			TenantID:                 f.tenant.ID,
+			InfrastructureProviderID: f.ip.ID,
+			SiteID:                   siteID,
+			VpcID:                    f.vpc.ID,
+			MachineID:                machineID,
+			ControllerInstanceID:     &id,
+			Labels:                   map[string]string{},
+			Status:                   cdbm.InstanceStatusReady,
+			CreatedBy:                f.user.ID,
+		}
+		_, err := dbSession.DB.NewInsert().Model(instance).Exec(ctx)
+		require.NoError(t, err)
+		return instance
+	}
+	softDeleteInstance := func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+		existing := insertInstance(t, ctx, dbSession, f, f.instanceID, f.site.ID, reportedName, &f.machine.ID)
+		interfaceDAO := cdbm.NewInterfaceDAO(dbSession)
+		oldIfc, err := interfaceDAO.Create(ctx, nil, cdbm.InterfaceCreateInput{
+			InstanceID: existing.ID, SubnetID: &f.subnet.ID, IsPhysical: true, Status: cdbm.InterfaceStatusReady, CreatedBy: f.user.ID,
+		})
+		require.NoError(t, err)
+		require.NoError(t, interfaceDAO.Delete(ctx, nil, oldIfc.ID))
+		require.NoError(t, cdbm.NewInstanceDAO(dbSession).Delete(ctx, nil, existing.ID))
+		f.oldInterfaceID = oldIfc.ID
+		f.wantCreatedBy = f.user.ID
+	}
+	softDeleteStaleInstance := func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+		softDeleteInstance(t, ctx, dbSession, f)
+		util.TestInventoryAgeDeletedTimestamp(ctx, t, dbSession, (*cdbm.Instance)(nil), f.instanceID)
+		util.TestInventoryAgeDeletedTimestamp(ctx, t, dbSession, (*cdbm.Interface)(nil), f.oldInterfaceID)
+	}
+	vpcSelection := func(vpc *cdbm.Vpc, functionType corev1.InterfaceFunctionType) *corev1.InstanceInterfaceConfig {
+		return &corev1.InstanceInterfaceConfig{
+			FunctionType: functionType,
+			NetworkDetails: &corev1.InstanceInterfaceConfig_Vpc{Vpc: &corev1.InstanceInterfaceVpcSelection{
+				VpcId:      &corev1.VpcId{Value: vpc.ControllerVpcID.String()},
+				FamilyMode: corev1.InstanceInterfaceIpFamilyMode_INSTANCE_INTERFACE_IP_FAMILY_MODE_IPV4_ONLY,
+			}},
+		}
+	}
+
+	bootFromDhcpOptionSet := func(f *fixture, id uuid.UUID) {
+		f.reported.Config.Os = &corev1.InstanceOperatingSystemConfig{
+			Variant: &corev1.InstanceOperatingSystemConfig_External{External: &corev1.ExternalBoot{
+				DhcpOptionSetId: &corev1.DhcpOptionSetId{Value: id.String()},
+			}},
+		}
+	}
+
+	tests := []struct {
+		name          string
+		setup         func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture)
+		inventory     func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture, report func())
+		wantRecovered bool
+	}{
+		{
+			name:          "creates missing Instance and assigns its Machine",
+			wantRecovered: true,
+		},
+		{
+			name: "resolves VPC selection by Controller VPC ID",
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+				f.reported.Config.Network.Interfaces[0] = vpcSelection(f.vpc, corev1.InterfaceFunctionType_PHYSICAL_FUNCTION)
+				f.wantInterfaceNetworks = []uuid.UUID{f.vpc.ID}
+			},
+			wantRecovered: true,
+		},
+		{
+			name: "inventory defers a missing Instance until it can recover every reported child with it",
+			inventory: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture, report func()) {
+				ibID := uuid.New()
+				ibGUID := cutil.GetPtr("1070fd0300bd43ad")
+				f.reported.Config.Infiniband = &corev1.InstanceInfinibandConfig{IbInterfaces: []*corev1.InstanceIBInterfaceConfig{{
+					IbPartitionId: &corev1.IBPartitionId{Value: ibID.String()},
+					Device:        "MT2910 Family [ConnectX-7]",
+					FunctionType:  corev1.InterfaceFunctionType_PHYSICAL_FUNCTION,
+				}}}
+				f.reported.Status.Infiniband = &corev1.InstanceInfinibandStatus{
+					ConfigsSynced: corev1.SyncState_SYNCED,
+					IbInterfaces:  []*corev1.InstanceIBInterfaceStatus{{Guid: ibGUID}},
+				}
+				nv := util.TestBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp", nil, f.site, f.tenant, cdbm.NVLinkLogicalPartitionStatusReady, false)
+				nvID := &corev1.NVLinkLogicalPartitionId{Value: nv.ID.String()}
+				f.reported.Config.Nvlink = &corev1.InstanceNVLinkConfig{GpuConfigs: []*corev1.InstanceNVLinkGpuConfig{{LogicalPartitionId: nvID}}}
+				f.reported.Status.Nvlink = &corev1.InstanceNVLinkStatus{
+					ConfigsSynced: corev1.SyncState_SYNCED,
+					GpuStatuses:   []*corev1.InstanceNVLinkGpuStatus{{LogicalPartitionId: nvID, GpuGuid: cutil.GetPtr("a8f4c20500d71e9f")}},
+				}
+				spx := util.TestBuildSpectrumXPartition(t, dbSession, "test-spx", f.site, f.tenant, cutil.GetPtr(42), cdbm.SpectrumXPartitionStatusReady, false)
+				f.reported.Config.Spxconfig = &corev1.InstanceSpxConfig{SpxAttachments: []*corev1.InstanceSpxAttachment{{
+					SpxPartitionId: &corev1.SpxPartitionId{Value: spx.ID.String()},
+					Device:         testSpectrumXDevice,
+					AttachmentType: corev1.SpxAttachmentType_Physical,
+				}}}
+				f.reported.Status.SpxStatus = &corev1.InstanceSpxStatus{
+					ConfigsSynced:      corev1.SyncState_SYNCED,
+					AttachmentStatuses: []*corev1.InstanceSpxAttachmentStatus{{MacAddr: cutil.GetPtr("02:00:00:00:00:02")}},
+				}
+
+				getIB := func() []cdbm.InfiniBandInterface {
+					rows, _, err := cdbm.NewInfiniBandInterfaceDAO(dbSession).GetAll(ctx, nil, cdbm.InfiniBandInterfaceFilterInput{InstanceIDs: []uuid.UUID{f.instanceID}}, cdbp.PageInput{}, nil)
+					require.NoError(t, err)
+					return rows
+				}
+				getNVAndSpectrumXIDs := func() [2]uuid.UUID {
+					nvRows, _, err := cdbm.NewNVLinkInterfaceDAO(dbSession).GetAll(ctx, nil, cdbm.NVLinkInterfaceFilterInput{InstanceIDs: []uuid.UUID{f.instanceID}}, cdbp.PageInput{}, nil)
+					require.NoError(t, err)
+					require.Len(t, nvRows, 1)
+					assert.Equal(t, nv.ID, nvRows[0].NVLinkLogicalPartitionID)
+					assert.Equal(t, cdbm.NVLinkInterfaceStatusReady, nvRows[0].Status)
+
+					spxRows, _, err := cdbm.NewSpectrumXAttachmentDAO(dbSession).GetAll(ctx, nil, cdbm.SpectrumXAttachmentFilterInput{InstanceIDs: []uuid.UUID{f.instanceID}}, cdbp.PageInput{}, nil)
+					require.NoError(t, err)
+					require.Len(t, spxRows, 1)
+					assert.Equal(t, spx.ID, spxRows[0].SpectrumXPartitionID)
+					assert.Equal(t, cdbm.SpectrumXAttachmentStatusReady, spxRows[0].Status)
+					return [2]uuid.UUID{nvRows[0].ID, spxRows[0].ID}
+				}
+
+				// An Instance PATCH would remove from the Site the InfiniBand Interface REST cannot
+				// recover yet, so no part of the Instance is recovered.
+				report()
+				instances, _, err := cdbm.NewInstanceDAO(dbSession).GetAll(ctx, nil, cdbm.InstanceFilterInput{InstanceIDs: []uuid.UUID{f.instanceID}}, cdbp.PageInput{}, nil)
+				require.NoError(t, err)
+				require.Empty(t, instances, "the missing InfiniBand Partition must defer Instance recovery")
+				machine, err := cdbm.NewMachineDAO(dbSession).GetByID(ctx, nil, f.machine.ID, nil, false)
+				require.NoError(t, err)
+				require.False(t, machine.IsAssigned)
+				interfaces, _, err := cdbm.NewInterfaceDAO(dbSession).GetAll(ctx, nil, cdbm.InterfaceFilterInput{InstanceIDs: []uuid.UUID{f.instanceID}}, cdbp.PageInput{}, nil)
+				require.NoError(t, err)
+				require.Empty(t, interfaces)
+
+				partition := util.TestBuildInfiniBandPartition(t, dbSession, "test-ib", f.site, f.tenant, &ibID, cdbm.InfiniBandPartitionStatusReady, false)
+				report()
+				rows := getIB()
+				require.Len(t, rows, 1)
+				assert.Equal(t, partition.ID, rows[0].InfiniBandPartitionID)
+				assert.Equal(t, ibGUID, rows[0].GUID)
+				assert.Equal(t, cdbm.InfiniBandInterfaceStatusReady, rows[0].Status)
+				childIDs := getNVAndSpectrumXIDs()
+
+				util.TestInventoryAgeUpdatedTimestamp(ctx, t, dbSession, (*cdbm.Instance)(nil))
+				report()
+				assert.Equal(t, childIDs, getNVAndSpectrumXIDs())
+			},
+			wantRecovered: true,
+		},
+		{
+			name:          "undeletes stale soft-deleted Instance and its Interface",
+			setup:         softDeleteStaleInstance,
+			wantRecovered: true,
+		},
+		{
+			// An Instance PATCH sends these stored fields back to the Site.
+			name: "undeleted Instance takes its boot source and Network Security Group from the Site",
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+				softDeleteStaleInstance(t, ctx, dbSession, f)
+				storedNsg := util.TestBuildNetworkSecurityGroup(t, dbSession, "stored-nsg", f.site, f.tenant, cdbm.NetworkSecurityGroupStatusReady, f.user)
+				_, err := dbSession.DB.NewUpdate().Model((*cdbm.Instance)(nil)).WhereAllWithDeleted().Where("id = ?", f.instanceID).
+					Set("network_security_group_id = ?", storedNsg.ID).
+					Set("ipxe_script = ?", "#!ipxe\nexit").
+					Set("user_data = ?", "#cloud-config").
+					Exec(ctx)
+				require.NoError(t, err)
+
+				reportedNsg := util.TestBuildNetworkSecurityGroup(t, dbSession, "reported-nsg", f.site, f.tenant, cdbm.NetworkSecurityGroupStatusReady, f.user)
+				f.reported.Config.NetworkSecurityGroupId = &reportedNsg.ID
+				dos, err := cdbm.NewDhcpOptionSetDAO(dbSession).Create(ctx, nil, cdbm.DhcpOptionSetCreateInput{
+					Name: "boot-options", TenantOrg: f.tenant.Org, SiteID: f.site.ID, TenantID: f.tenant.ID,
+					Status: cdbm.DhcpOptionSetStatusReady, CreatedBy: f.user.ID,
+				})
+				require.NoError(t, err)
+				bootFromDhcpOptionSet(f, dos.ID)
+				f.wantDhcpOptionSetID = &dos.ID
+			},
+			inventory: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture, report func()) {
+				report()
+				recovered, err := cdbm.NewInstanceDAO(dbSession).GetByID(ctx, nil, f.instanceID, nil, false)
+				require.NoError(t, err)
+				assert.Equal(t, f.reported.Config.NetworkSecurityGroupId, recovered.NetworkSecurityGroupID)
+				assert.Nil(t, recovered.IpxeScript)
+				assert.Nil(t, recovered.UserData)
+			},
+			wantRecovered: true,
+		},
+		{
+			// Interface recovery reads the stored mode, so a stale automatic mode would defer the Instance.
+			name: "undeleted Instance takes its network mode from the Site",
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+				softDeleteStaleInstance(t, ctx, dbSession, f)
+				_, err := dbSession.DB.NewUpdate().Model((*cdbm.Instance)(nil)).WhereAllWithDeleted().Where("id = ?", f.instanceID).
+					Set("auto_network = ?", true).
+					Exec(ctx)
+				require.NoError(t, err)
+			},
+			inventory: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture, report func()) {
+				report()
+				recovered, err := cdbm.NewInstanceDAO(dbSession).GetByID(ctx, nil, f.instanceID, nil, false)
+				require.NoError(t, err)
+				assert.False(t, recovered.AutoNetwork)
+			},
+			wantRecovered: true,
+		},
+		{
+			// Core reports Unknown until a DPU observes the config. Without the row, an Instance
+			// PATCH would remove the service from the Site.
+			name: "recovers a configured DPU Extension Service the Site reports as Unknown as Pending",
+			inventory: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture, report func()) {
+				service := util.TestBuildDpuExtensionService(t, dbSession, "test-service", f.site, f.tenant, cdbm.DpuExtensionServiceServiceTypeDpfHelmChart, cutil.GetPtr("1.0.0"), nil, []string{"1.0.0"}, cdbm.DpuExtensionServiceStatusReady, f.user)
+				f.reported.Config.DpuExtensionServices = &corev1.InstanceDpuExtensionServicesConfig{ServiceConfigs: []*corev1.InstanceDpuExtensionServiceConfig{{
+					ServiceId: service.ID.String(), Version: "1.0.0",
+				}}}
+				f.reported.Status.DpuExtensionServices = &corev1.InstanceDpuExtensionServicesStatus{DpuExtensionServices: []*corev1.InstanceDpuExtensionServiceStatus{{
+					ServiceId: service.ID.String(), Version: "1.0.0", DeploymentStatus: corev1.DpuExtensionServiceDeploymentStatus_DPU_EXTENSION_SERVICE_UNKNOWN,
+				}}}
+
+				report()
+				deployments, _, err := cdbm.NewDpuExtensionServiceDeploymentDAO(dbSession).GetAll(ctx, nil, cdbm.DpuExtensionServiceDeploymentFilterInput{InstanceIDs: []uuid.UUID{f.instanceID}}, cdbp.PageInput{}, nil)
+				require.NoError(t, err)
+				require.Len(t, deployments, 1)
+				assert.Equal(t, service.ID, deployments[0].DpuExtensionServiceID)
+				assert.Equal(t, cdbm.DpuExtensionServiceDeploymentStatusPending, deployments[0].Status)
+			},
+			wantRecovered: true,
+		},
+		{
+			name: "suffixes stored name of an undeleted Instance that conflicts with an active Instance",
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+				softDeleteStaleInstance(t, ctx, dbSession, f)
+				insertInstance(t, ctx, dbSession, f, uuid.New(), f.site.ID, reportedName, nil)
+				f.wantName = fmt.Sprintf("%s-recovered-%s", reportedName, f.instanceID.String()[:8])
+			},
+			wantRecovered: true,
+		},
+		{
+			name:  "defers recently soft-deleted Instance",
+			setup: softDeleteInstance,
+		},
+		{
+			name: "defers Instance while its Machine is locked by another Instance operation",
+			inventory: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture, report func()) {
+				tx, err := cdb.BeginTx(ctx, dbSession, nil)
+				require.NoError(t, err)
+				require.NoError(t, tx.AcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString(f.machine.ID), false))
+				report()
+				count, err := cdbm.NewInstanceDAO(dbSession).GetCount(ctx, nil, cdbm.InstanceFilterInput{InstanceIDs: []uuid.UUID{f.instanceID}})
+				require.NoError(t, err)
+				assert.Zero(t, count)
+
+				require.NoError(t, tx.Rollback())
+				report()
+			},
+			wantRecovered: true,
+		},
+		{
+			// The inventory read the Site before its deletion, and Site teardown may already have
+			// listed the Instances it deletes.
+			name: "skips Instance whose Site was deleted after the inventory lookup",
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+				require.NoError(t, cdbm.NewSiteDAO(dbSession).Delete(ctx, nil, f.site.ID))
+			},
+		},
+		{
+			name: "skips Instance whose VPC has a DPS power resource group",
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+				_, err := dbSession.DB.NewUpdate().Model((*cdbm.Vpc)(nil)).Where("id = ?", f.vpc.ID).
+					Set("power_resource_group = ?", "test-power-group").
+					Exec(ctx)
+				require.NoError(t, err)
+			},
+		},
+		{
+			// Inventory sends REST metadata to the Site, so keeping the stored values would undo
+			// changes made on the Site after the REST delete.
+			name: "undeleted Instance takes its metadata from the Site",
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+				softDeleteStaleInstance(t, ctx, dbSession, f)
+				_, err := dbSession.DB.NewUpdate().Model((*cdbm.Instance)(nil)).WhereAllWithDeleted().Where("id = ?", f.instanceID).
+					Set("description = ?", "stored description").
+					Set("labels = ?", cdbm.Labels{"stored": "label"}).
+					Exec(ctx)
+				require.NoError(t, err)
+				f.reported.Metadata = &corev1.Metadata{
+					Name:        "site-renamed",
+					Description: "site description",
+					Labels:      []*corev1.Label{{Key: "site", Value: cutil.GetPtr("label")}},
+				}
+				f.wantName = "site-renamed"
+			},
+			inventory: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture, report func()) {
+				report()
+				recovered, err := cdbm.NewInstanceDAO(dbSession).GetByID(ctx, nil, f.instanceID, nil, false)
+				require.NoError(t, err)
+				require.NotNil(t, recovered.Description)
+				assert.Equal(t, "site description", *recovered.Description)
+				assert.Equal(t, map[string]string{"site": "label"}, recovered.Labels)
+			},
+			wantRecovered: true,
+		},
+		{
+			name: "skips Instance already created in REST",
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+				f.existing = insertInstance(t, ctx, dbSession, f, f.instanceID, f.site.ID, reportedName, nil)
+			},
+		},
+		{
+			// REST creation by Machine ID stores no Instance Type, so it does not count against
+			// the Instance Type allocation.
+			name: "leaves Instance Type unset when Site reports none",
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+				instanceType := util.TestBuildInstanceType(t, dbSession, f.ip, f.site, "test-instance-type")
+				f.machine.InstanceTypeID = &instanceType.ID
+				_, err := dbSession.DB.NewUpdate().Model(f.machine).Column("instance_type_id").WherePK().Exec(ctx)
+				require.NoError(t, err)
+			},
+			wantRecovered: true,
+		},
+		{
+			name: "keeps the Instance Type the Site reports",
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+				instanceType := util.TestBuildInstanceType(t, dbSession, f.ip, f.site, "test-instance-type")
+				f.machine.InstanceTypeID = &instanceType.ID
+				_, err := dbSession.DB.NewUpdate().Model(f.machine).Column("instance_type_id").WherePK().Exec(ctx)
+				require.NoError(t, err)
+				f.reported.InstanceTypeId = cutil.GetPtr(instanceType.ID.String())
+				f.wantInstanceTypeID = &instanceType.ID
+			},
+			wantRecovered: true,
+		},
+		{
+			// Core reports the old Interfaces until it promotes a staged update.
+			name: "defers Instance whose network configuration is unsynced",
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+				f.reported.Status.Network.ConfigsSynced = corev1.SyncState_PENDING
+			},
+		},
+		{
+			name: "skips Instance ID that exists on another Site",
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+				otherSite := util.TestBuildSite(t, dbSession, f.ip, "other-site", cdbm.SiteStatusRegistered, nil, f.user)
+				insertInstance(t, ctx, dbSession, f, f.instanceID, otherSite.ID, reportedName, nil)
+			},
+		},
+		{
+			name: "skips Machine already used by another Instance",
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+				insertInstance(t, ctx, dbSession, f, uuid.New(), f.site.ID, "other-instance", &f.machine.ID)
+			},
+		},
+		{
+			name: "skips unknown Tenant",
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+				f.reported.Config.Tenant.TenantOrganizationId = "unknown-tenant-org"
+			},
+		},
+		{
+			name: "skips unknown Machine",
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+				f.reported.MachineId = &corev1.MachineId{Id: "unknown-machine"}
+			},
+		},
+		{
+			name: "recovers Interfaces in secondary and cross-Tenant VPCs",
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+				secondaryVpc := buildReadyVpc(t, ctx, dbSession, f, f.tenant, "secondary-vpc")
+				otherTenant := util.TestBuildTenant(t, dbSession, "other-tenant", "other-tenant-org", nil, f.user)
+				otherTenantVpc := buildReadyVpc(t, ctx, dbSession, f, otherTenant, "other-tenant-vpc")
+				f.reported.Config.Network.Interfaces = []*corev1.InstanceInterfaceConfig{
+					vpcSelection(secondaryVpc, corev1.InterfaceFunctionType_VIRTUAL_FUNCTION),
+					vpcSelection(f.vpc, corev1.InterfaceFunctionType_PHYSICAL_FUNCTION),
+					vpcSelection(otherTenantVpc, corev1.InterfaceFunctionType_VIRTUAL_FUNCTION),
+				}
+				f.reported.Status.Network.Interfaces = []*corev1.InstanceInterfaceStatus{
+					{MacAddress: &reportedMac}, {MacAddress: &reportedMac}, {MacAddress: &reportedMac},
+				}
+				f.wantInterfaceNetworks = []uuid.UUID{secondaryVpc.ID, f.vpc.ID, otherTenantVpc.ID}
+			},
+			wantRecovered: true,
+		},
+		{
+			name: "skips primary Interface in another Tenant's VPC",
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+				otherTenant := util.TestBuildTenant(t, dbSession, "other-tenant", "other-tenant-org", nil, f.user)
+				otherTenantVpc := buildReadyVpc(t, ctx, dbSession, f, otherTenant, "other-tenant-vpc")
+				f.reported.Config.Network.Interfaces[0] = vpcSelection(otherTenantVpc, corev1.InterfaceFunctionType_PHYSICAL_FUNCTION)
+			},
+		},
+		{
+			name: "skips Instance terminating on Site",
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+				f.reported.Status.Tenant.State = corev1.TenantState_TERMINATING
+			},
+		},
+		{
+			name: "suffixes name that conflicts with an active Instance",
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+				insertInstance(t, ctx, dbSession, f, uuid.New(), f.site.ID, reportedName, nil)
+				f.wantName = fmt.Sprintf("%s-recovered-%s", reportedName, f.instanceID.String()[:8])
+			},
+			wantRecovered: true,
+		},
+		{
+			// The suffixed name must stay within the 256 characters Core accepts.
+			name: "trims a conflicting name of the maximum length to fit the suffix",
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+				longName := strings.Repeat("a", 256)
+				f.reported.Metadata.Name = longName
+				insertInstance(t, ctx, dbSession, f, uuid.New(), f.site.ID, longName, nil)
+				f.wantName = fmt.Sprintf("%s-recovered-%s", longName[:237], f.instanceID.String()[:8])
+			},
+			wantRecovered: true,
+		},
+		{
+			name: "recovers the DHCP Option Set the Instance boots from",
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+				dos, err := cdbm.NewDhcpOptionSetDAO(dbSession).Create(ctx, nil, cdbm.DhcpOptionSetCreateInput{
+					Name: "boot-options", TenantOrg: f.tenant.Org, SiteID: f.site.ID, TenantID: f.tenant.ID,
+					Status: cdbm.DhcpOptionSetStatusReady, CreatedBy: f.user.ID,
+				})
+				require.NoError(t, err)
+				bootFromDhcpOptionSet(f, dos.ID)
+				f.wantDhcpOptionSetID = &dos.ID
+			},
+			wantRecovered: true,
+		},
+		{
+			// The DHCP Option Set inventory creates the set, so a later inventory retries.
+			name: "defers Instance whose DHCP Option Set is not in REST",
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+				bootFromDhcpOptionSet(f, uuid.New())
+			},
+		},
+		{
+			// The SSH Key Group inventory recovers the association, so a later inventory retries.
+			name: "defers Instance whose SSH Key Group is not associated with the Site",
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+				unassociated := util.TestBuildSSHKeyGroup(t, dbSession, "unassociated-ssh-key-group", f.tenant.Org, nil, f.tenant.ID, nil, cdbm.SSHKeyGroupStatusSynced, f.user.ID)
+				f.reported.Config.Tenant.TenantKeysetIds = append(f.reported.Config.Tenant.TenantKeysetIds, unassociated.ID.String())
+			},
+		},
+		{
+			// Interface recovery cannot tell these apart, so the parent waits instead of
+			// being recovered without them.
+			name: "skips Instance with device-less Interfaces that select the same VPC",
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+				f.reported.Config.Network.Interfaces = []*corev1.InstanceInterfaceConfig{
+					vpcSelection(f.vpc, corev1.InterfaceFunctionType_PHYSICAL_FUNCTION),
+					vpcSelection(f.vpc, corev1.InterfaceFunctionType_VIRTUAL_FUNCTION),
+				}
+				f.reported.Status.Network.Interfaces = []*corev1.InstanceInterfaceStatus{
+					{MacAddress: &reportedMac}, {MacAddress: &reportedMac},
+				}
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			dbSession := util.TestInitDB(t)
+			t.Cleanup(func() {
+				dbSession.Close()
+			})
+			util.TestSetupSchema(t, dbSession)
+
+			f := &fixture{instanceID: uuid.New(), wantName: reportedName}
+			f.user = util.TestBuildUser(t, dbSession, uuid.NewString(), []string{"test-org"}, []string{"admin"})
+			f.ip = util.TestBuildInfrastructureProvider(t, dbSession, "test-provider", "test-org", f.user)
+			f.site = util.TestBuildSite(t, dbSession, f.ip, "test-site", cdbm.SiteStatusRegistered, nil, f.user)
+			f.tenant = util.TestBuildTenant(t, dbSession, "test-tenant", "test-tenant-org", nil, f.user)
+			f.vpc = buildReadyVpc(t, ctx, dbSession, f, f.tenant, "test-vpc")
+			segmentID := uuid.New()
+			f.subnet = util.TestBuildSubnet(t, dbSession, f.tenant, f.vpc, "test-subnet", cdbm.SubnetStatusReady, &segmentID)
+			f.wantInterfaceNetworks = []uuid.UUID{f.subnet.ID}
+			f.machine = util.TestBuildMachine(t, dbSession, f.ip.ID, f.site.ID, nil, cutil.GetPtr(false), cdbm.MachineStatusReady)
+			f.sshKeyGroup = util.TestBuildSSHKeyGroup(t, dbSession, "test-ssh-key-group", f.tenant.Org, nil, f.tenant.ID, nil, cdbm.SSHKeyGroupStatusSynced, f.user.ID)
+			util.TestBuildSSHKeyGroupSiteAssociation(t, dbSession, f.sshKeyGroup.ID, f.site.ID, nil, cdbm.SSHKeyGroupSiteAssociationStatusSynced, f.user.ID)
+			f.wantCreatedBy = f.site.ID
+			f.reported = &corev1.Instance{
+				Id:        &corev1.InstanceId{Value: f.instanceID.String()},
+				MachineId: &corev1.MachineId{Id: f.machine.ID},
+				Metadata:  &corev1.Metadata{Name: reportedName},
+				Config: &corev1.InstanceConfig{
+					Tenant: &corev1.TenantConfig{
+						TenantOrganizationId: f.tenant.Org,
+						TenantKeysetIds:      []string{f.sshKeyGroup.ID.String()},
+					},
+					Network: &corev1.InstanceNetworkConfig{Interfaces: []*corev1.InstanceInterfaceConfig{{
+						FunctionType:   corev1.InterfaceFunctionType_PHYSICAL_FUNCTION,
+						NetworkDetails: &corev1.InstanceInterfaceConfig_SegmentId{SegmentId: &corev1.NetworkSegmentId{Value: segmentID.String()}},
+					}}},
+				},
+				Status: &corev1.InstanceStatus{
+					Tenant: &corev1.InstanceTenantStatus{State: corev1.TenantState_READY},
+					Network: &corev1.InstanceNetworkStatus{
+						ConfigsSynced: corev1.SyncState_SYNCED,
+						Interfaces: []*corev1.InstanceInterfaceStatus{
+							{MacAddress: &reportedMac, Addresses: []string{"192.0.2.10"}},
+						},
+					},
+				},
+			}
+			if tc.setup != nil {
+				tc.setup(t, ctx, dbSession, f)
+			}
+
+			activity := ManageInstance{dbSession: dbSession}
+			// A recovered name that differs from the Site's is pushed back to the Site.
+			workflowRun := &tmocks.WorkflowRun{}
+			workflowRun.On("GetID").Return("test-workflow-id").Maybe()
+			siteClient := &tmocks.Client{}
+			siteClient.On("ExecuteWorkflow", mock.Anything, mock.Anything, "UpdateInstance", mock.Anything).Return(workflowRun, nil).Maybe()
+			tSiteClientPool := testTemporalSiteClientPool(t)
+			tSiteClientPool.IDClientMap[f.site.ID.String()] = siteClient
+			manager := NewManageInstance(dbSession, tSiteClientPool, &tmocks.Client{}, config.GetTestConfig())
+			report := func() {
+				_, err := manager.UpdateInstancesInDB(ctx, f.site.ID, &corev1.InstanceInventory{Instances: []*corev1.Instance{f.reported}})
+				require.NoError(t, err)
+			}
+
+			// Inventory reconciles the status of the children recovered with the Instance, so
+			// recovered cases run a full inventory pass.
+			var got *cdbm.Instance
+			switch {
+			case tc.inventory != nil:
+				tc.inventory(t, ctx, dbSession, f, report)
+			case tc.wantRecovered:
+				report()
+			default:
+				got = activity.createOrUpdateInstanceFromSite(ctx, f.site, f.reported)
+			}
+
+			instanceDAO := cdbm.NewInstanceDAO(dbSession)
+			active, _, err := instanceDAO.GetAll(ctx, nil, cdbm.InstanceFilterInput{
+				InstanceIDs: []uuid.UUID{f.instanceID}, SiteIDs: []uuid.UUID{f.site.ID},
+			}, cdbp.PageInput{}, nil)
+			require.NoError(t, err)
+			machine, err := cdbm.NewMachineDAO(dbSession).GetByID(ctx, nil, f.machine.ID, nil, false)
+			require.NoError(t, err)
+
+			if !tc.wantRecovered {
+				assert.Nil(t, got)
+				if f.existing != nil {
+					require.Len(t, active, 1)
+					assert.True(t, f.existing.Updated.Equal(active[0].Updated))
+				} else {
+					assert.Empty(t, active)
+				}
+				assert.False(t, machine.IsAssigned)
+				assert.Equal(t, cdbm.MachineStatusReady, machine.Status)
+				return
+			}
+
+			require.Len(t, active, 1)
+			recovered := active[0]
+			assert.Equal(t, f.wantName, recovered.Name)
+			assert.Equal(t, f.tenant.ID, recovered.TenantID)
+			assert.Equal(t, f.vpc.ID, recovered.VpcID)
+			assert.Equal(t, f.wantCreatedBy, recovered.CreatedBy)
+			assert.Equal(t, f.wantInstanceTypeID, recovered.InstanceTypeID)
+			assert.Equal(t, f.wantDhcpOptionSetID, recovered.DhcpOptionSetID)
+			assert.Equal(t, cdbm.InstanceStatusReady, recovered.Status)
+			require.NotNil(t, recovered.MachineID)
+			assert.Equal(t, f.machine.ID, *recovered.MachineID)
+			require.NotNil(t, recovered.ControllerInstanceID)
+			assert.Equal(t, f.instanceID, *recovered.ControllerInstanceID)
+			assert.True(t, machine.IsAssigned)
+			assert.Equal(t, cdbm.MachineStatusInUse, machine.Status)
+
+			interfaceDAO := cdbm.NewInterfaceDAO(dbSession)
+			assertChildren := func(t *testing.T) {
+				interfaces, _, ierr := interfaceDAO.GetAll(ctx, nil, cdbm.InterfaceFilterInput{InstanceIDs: []uuid.UUID{f.instanceID}}, cdbp.PageInput{}, nil)
+				require.NoError(t, ierr)
+				networks := []uuid.UUID{}
+				for _, ifc := range interfaces {
+					if ifc.SubnetID != nil {
+						networks = append(networks, *ifc.SubnetID)
+					} else {
+						require.NotNil(t, ifc.VpcID)
+						networks = append(networks, *ifc.VpcID)
+					}
+					assert.Equal(t, cdbm.InterfaceStatusReady, ifc.Status)
+					require.NotNil(t, ifc.MacAddress)
+					assert.Equal(t, reportedMac, *ifc.MacAddress)
+				}
+				assert.ElementsMatch(t, f.wantInterfaceNetworks, networks)
+				if f.oldInterfaceID != uuid.Nil {
+					require.Len(t, interfaces, 1)
+					assert.Equal(t, f.oldInterfaceID, interfaces[0].ID, "recovery must undelete the Interface deleted with the Instance")
+				}
+
+				associations, _, aerr := cdbm.NewSSHKeyGroupInstanceAssociationDAO(dbSession).GetAll(ctx, nil, cdbm.SSHKeyGroupInstanceAssociationFilterInput{
+					InstanceIDs: []uuid.UUID{f.instanceID},
+				}, cdbp.PageInput{}, nil)
+				require.NoError(t, aerr)
+				require.Len(t, associations, 1)
+				assert.Equal(t, f.sshKeyGroup.ID, associations[0].SSHKeyGroupID)
+			}
+			assertChildren(t)
+
+			// A later inventory reconciles the recovered Instance and must not recreate its children.
+			util.TestInventoryAgeUpdatedTimestamp(ctx, t, dbSession, (*cdbm.Instance)(nil))
+			report()
+			assertChildren(t)
 		})
 	}
 }

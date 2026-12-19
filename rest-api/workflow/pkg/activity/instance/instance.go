@@ -6,6 +6,7 @@ package instance
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -298,9 +299,20 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 			}
 		}
 
+		createdOrRestoredFromSite := false
 		if instance == nil {
-			logger.Warn().Str("Controller Instance ID", controllerInstance.Id.Value).Msg("Instance does not have a record in DB, possibly created directly on Site")
-			continue
+			instance = mi.createOrUpdateInstanceFromSite(ctx, site, controllerInstance)
+			if instance == nil {
+				continue
+			}
+
+			// Keep in-memory maps in sync so later inventory entries see this Instance.
+			existingInstanceIDMap[instance.ID.String()] = instance
+			if instance.ControllerInstanceID != nil {
+				existingInstanceCtrlIDMap[instance.ControllerInstanceID.String()] = instance
+			}
+			createdOrRestoredFromSite = true
+			slogger.Info().Str("Instance ID", instance.ID.String()).Msg("created or undeleted Instance from Site inventory")
 		}
 
 		sitePropagationStatus := instancePropagationStatus[controllerInstance.Id.Value]
@@ -317,7 +329,8 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 		// We'll add a 5 second buffer to account for a little clock skew/drift.
 		// The only thing that might be safe to perform is propagation status clearing,
 		// but only if we never allow multiple inventory processes to run concurrently.
-		if site.IsTimeWithinStaleInventoryThreshold(instance.Updated) {
+		// A record recovered from this inventory is current by construction.
+		if !createdOrRestoredFromSite && site.IsTimeWithinStaleInventoryThreshold(instance.Updated) {
 			slogger.Warn().Msg("instance updated more recently than inventory received time, skipping processing")
 			continue
 		}
@@ -660,7 +673,7 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 					if key == "" || siteInterfaceKeyCounts[key] > 1 {
 						continue
 					}
-					recovered, rerr := mi.createOrUpdateInterfaceFromSite(ctx, site, instance, interfaceConfig)
+					recovered, rerr := mi.createOrUpdateInterfaceFromSite(ctx, nil, site, instance, interfaceConfig)
 					if rerr != nil {
 						slogger.Error().Err(rerr).Int("Interface Index", idx).Msg("failed to recover Interface from Site inventory")
 						continue
@@ -863,7 +876,7 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 					interfaceConfig.GetFunctionType() == corev1.InterfaceFunctionType_PHYSICAL_FUNCTION)
 				ibifc, ok := infiniBandInterfaceMap[ibifcKey]
 				if !ok {
-					recovered, rerr := mi.createOrUpdateInfiniBandInterfaceFromSite(ctx, site, instance, interfaceConfig)
+					recovered, rerr := mi.createOrUpdateInfiniBandInterfaceFromSite(ctx, nil, site, instance, interfaceConfig)
 					if rerr != nil {
 						slogger.Error().Err(rerr).Int("InfiniBand Interface Index", idx).Msg("failed to recover InfiniBand Interface from Site inventory")
 					}
@@ -994,7 +1007,7 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 
 				sxa, ok := spectrumXAttachmentMap[sxaKey]
 				if !ok {
-					recovered, rerr := mi.createOrUpdateSpectrumXAttachmentFromSite(ctx, site, instance, attachmentConfig)
+					recovered, rerr := mi.createOrUpdateSpectrumXAttachmentFromSite(ctx, nil, site, instance, attachmentConfig)
 					if rerr != nil {
 						slogger.Error().Err(rerr).Int("SpectrumX Attachment Index", idx).Msg("failed to recover SpectrumX Attachment from Site inventory")
 					}
@@ -1209,7 +1222,7 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 						continue
 					}
 
-					desd, serr = mi.createOrUpdateDpuExtensionServiceDeploymentFromSite(ctx, site, instance, desdStatus, reportedStatus, serviceVpcIDs)
+					desd, serr = mi.createOrUpdateDpuExtensionServiceDeploymentFromSite(ctx, nil, site, instance, desdStatus, reportedStatus, serviceVpcIDs)
 					if serr != nil {
 						slogger.Error().Err(serr).Str("DPU Extension Service Deployment ID", desvID).
 							Msg("failed to recover DPU Extension Service Deployment from Site inventory")
@@ -1305,7 +1318,7 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 				nvlifcKey := nvLinkBinding{nvLinkGpuConfig.LogicalPartitionId.GetValue(), int(nvLinkGpuConfig.DeviceInstance)}
 				nvlifc, ok := nvLinkInterfaceMap[nvlifcKey]
 				if !ok {
-					recovered, rerr := mi.createOrUpdateNVLinkInterfaceFromSite(ctx, site, instance, nvLinkGpuConfig)
+					recovered, rerr := mi.createOrUpdateNVLinkInterfaceFromSite(ctx, nil, site, instance, nvLinkGpuConfig)
 					if rerr != nil {
 						slogger.Error().Err(rerr).Int("Index", idx).Msg("failed to recover NVLink Interface from Site inventory")
 					}
@@ -1598,9 +1611,11 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 
 // createOrUpdateDpuExtensionServiceDeploymentFromSite recovers a deployment reported
 // for an existing Instance. Site inventory owns deployment status, but the referenced
-// service, version, Site, and Tenant must already agree with REST state.
+// service, version, Site, and Tenant must already agree with REST state. A non-nil tx
+// runs the recovery in the caller's transaction.
 func (mi ManageInstance) createOrUpdateDpuExtensionServiceDeploymentFromSite(
 	ctx context.Context,
+	tx *cdb.Tx,
 	site *cdbm.Site,
 	instance *cdbm.Instance,
 	reported *corev1.InstanceDpuExtensionServiceStatus,
@@ -1630,7 +1645,7 @@ func (mi ManageInstance) createOrUpdateDpuExtensionServiceDeploymentFromSite(
 		Str("Version", version).
 		Logger()
 
-	return cdb.WithTxResult(ctx, mi.dbSession, func(tx *cdb.Tx) (*cdbm.DpuExtensionServiceDeployment, error) {
+	recoverInTx := func(tx *cdb.Tx) (*cdbm.DpuExtensionServiceDeployment, error) {
 		// Instance updates write the Instance before reconciling deployments. Taking
 		// the same row lock prevents inventory recovery from racing an API update,
 		// and serializes recoveries for this Instance.
@@ -1738,15 +1753,21 @@ func (mi ManageInstance) createOrUpdateDpuExtensionServiceDeploymentFromSite(
 			return nil, fmt.Errorf("unable to recover DPU Extension Service Deployment: failed to create deployment, DB error: %w", createErr)
 		}
 		return created, nil
-	})
+	}
+	if tx != nil {
+		return recoverInTx(tx)
+	}
+	return cdb.WithTxResult(ctx, mi.dbSession, recoverInTx)
 }
 
 // createOrUpdateInfiniBandInterfaceFromSite recovers an InfiniBand Interface the Site reports
 // for an existing Instance. Its InfiniBand Partition must exist on the Instance's Site and belong
 // to its Tenant, in any status, since the Site can report an Interface before Partition inventory
-// promotes a Pending Partition. Returns nil when skipped.
+// promotes a Pending Partition. Returns nil when skipped. A non-nil tx runs the
+// recovery in the caller's transaction.
 func (mi ManageInstance) createOrUpdateInfiniBandInterfaceFromSite(
 	ctx context.Context,
+	tx *cdb.Tx,
 	site *cdbm.Site,
 	instance *cdbm.Instance,
 	interfaceConfig *corev1.InstanceIBInterfaceConfig,
@@ -1783,7 +1804,7 @@ func (mi ManageInstance) createOrUpdateInfiniBandInterfaceFromSite(
 		Int("Device Instance", input.DeviceInstance).
 		Logger()
 
-	return cdb.WithTxResult(ctx, mi.dbSession, func(tx *cdb.Tx) (*cdbm.InfiniBandInterface, error) {
+	recoverInTx := func(tx *cdb.Tx) (*cdbm.InfiniBandInterface, error) {
 		// Instance updates write the Instance before changing its InfiniBand Interfaces. Taking
 		// the same row lock keeps recovery from racing an update and serializes recoveries.
 		lockedInstance, lockErr := cdbm.NewInstanceDAO(mi.dbSession).GetByID(ctx, tx, instance.ID, nil, true)
@@ -1900,15 +1921,21 @@ func (mi ManageInstance) createOrUpdateInfiniBandInterfaceFromSite(
 		}
 		logger.Info().Str("InfiniBand Interface ID", created.ID.String()).Msg("created InfiniBand Interface from Site inventory")
 		return created, nil
-	})
+	}
+	if tx != nil {
+		return recoverInTx(tx)
+	}
+	return cdb.WithTxResult(ctx, mi.dbSession, recoverInTx)
 }
 
 // createOrUpdateInterfaceFromSite recovers an Interface the Site reports for an existing
 // Instance. The Interface's Subnet, VPC Prefix, or VPC must belong to the Instance's Site.
 // A Subnet must also belong to the Instance's Tenant and VPC, while a VPC Prefix or VPC may
 // belong to another Tenant, as REST allows for cross-Tenant Interfaces. Returns nil when skipped.
+// A non-nil tx runs the recovery in the caller's transaction.
 func (mi ManageInstance) createOrUpdateInterfaceFromSite(
 	ctx context.Context,
+	tx *cdb.Tx,
 	site *cdbm.Site,
 	instance *cdbm.Instance,
 	interfaceConfig *corev1.InstanceInterfaceConfig,
@@ -1919,71 +1946,15 @@ func (mi ManageInstance) createOrUpdateInterfaceFromSite(
 		Str("Instance ID", instance.ID.String()).
 		Logger()
 
-	// REST never sends an IPv6 interface configuration, so it cannot persist one.
-	if interfaceConfig.GetIpv6InterfaceConfig() != nil {
-		logger.Warn().Msg("unable to recover Interface: IPv6 interface configuration is not supported")
+	ifc, err := siteInterfaceFromProto(interfaceConfig)
+	if err != nil {
+		logger.Warn().Msgf("unable to recover Interface: %s", err)
 		return nil, nil
 	}
+	input := &ifc.input
+	input.InstanceID = instance.ID
 
-	input := cdbm.InterfaceCreateInput{
-		InstanceID:         instance.ID,
-		IsPhysical:         interfaceConfig.GetFunctionType() == corev1.InterfaceFunctionType_PHYSICAL_FUNCTION,
-		RequestedIpAddress: interfaceConfig.IpAddress,
-		Status:             cdbm.InterfaceStatusPending,
-	}
-	if interfaceConfig.Device != nil {
-		input.Device = interfaceConfig.Device
-		input.DeviceInstance = cwutil.GetPtr(int(interfaceConfig.GetDeviceInstance()))
-	}
-	if !input.IsPhysical && interfaceConfig.VirtualFunctionId != nil {
-		input.VirtualFunctionID = cwutil.GetPtr(int(interfaceConfig.GetVirtualFunctionId()))
-	}
-	if interfaceConfig.GetRoutingProfile() != nil {
-		input.InlineRoutingProfile = &cdbm.InterfaceInlineRoutingProfile{}
-		input.InlineRoutingProfile.FromProto(interfaceConfig.GetRoutingProfile())
-	}
-
-	// The Site names Subnets by Network Segment ID and VPCs by Controller VPC ID, which are
-	// resolved below. VPC Prefix IDs are shared with the Site.
-	var segmentID, controllerVpcID *uuid.UUID
-	parseID := func(name, value string) (*uuid.UUID, bool) {
-		id, err := uuid.Parse(value)
-		if err != nil {
-			logger.Warn().Msgf("unable to recover Interface: failed to parse %s, not a valid UUID %s", name, value)
-			return nil, false
-		}
-		return &id, true
-	}
-	var parsed bool
-	switch networkDetails := interfaceConfig.GetNetworkDetails().(type) {
-	case *corev1.InstanceInterfaceConfig_SegmentId:
-		segmentID, parsed = parseID("Segment ID", networkDetails.SegmentId.GetValue())
-	case *corev1.InstanceInterfaceConfig_VpcPrefixId:
-		input.VpcPrefixID, parsed = parseID("VPC Prefix ID", networkDetails.VpcPrefixId.GetValue())
-	case *corev1.InstanceInterfaceConfig_Vpc:
-		controllerVpcID, parsed = parseID("VPC ID", networkDetails.Vpc.GetVpcId().GetValue())
-		var familyMode cdbm.InterfaceVpcIPFamilyMode
-		switch networkDetails.Vpc.GetFamilyMode() {
-		case corev1.InstanceInterfaceIpFamilyMode_INSTANCE_INTERFACE_IP_FAMILY_MODE_IPV4_ONLY:
-			familyMode = cdbm.InterfaceVpcIPFamilyModeIPv4Only
-		case corev1.InstanceInterfaceIpFamilyMode_INSTANCE_INTERFACE_IP_FAMILY_MODE_IPV6_ONLY:
-			familyMode = cdbm.InterfaceVpcIPFamilyModeIPv6Only
-		case corev1.InstanceInterfaceIpFamilyMode_INSTANCE_INTERFACE_IP_FAMILY_MODE_DUAL_STACK:
-			familyMode = cdbm.InterfaceVpcIPFamilyModeDualStack
-		default:
-			logger.Warn().Msgf("unable to recover Interface: unsupported VPC IP family mode %s", networkDetails.Vpc.GetFamilyMode())
-			return nil, nil
-		}
-		input.VpcIPFamilyMode = &familyMode
-	case nil:
-		// Older Site Controllers report Subnet Interfaces only through the legacy field.
-		segmentID, parsed = parseID("Network Segment ID", interfaceConfig.GetNetworkSegmentId().GetValue())
-	}
-	if !parsed {
-		return nil, nil
-	}
-
-	return cdb.WithTxResult(ctx, mi.dbSession, func(tx *cdb.Tx) (*cdbm.Interface, error) {
+	recoverInTx := func(tx *cdb.Tx) (*cdbm.Interface, error) {
 		// Instance updates write the Instance before changing its Interfaces. Taking the same
 		// row lock keeps recovery from racing an update and serializes recoveries.
 		lockedInstance, lockErr := cdbm.NewInstanceDAO(mi.dbSession).GetByID(ctx, tx, instance.ID, nil, true)
@@ -2003,50 +1974,18 @@ func (mi ManageInstance) createOrUpdateInterfaceFromSite(
 			return nil, nil
 		}
 
-		switch {
-		case segmentID != nil:
-			subnets, _, rerr := cdbm.NewSubnetDAO(mi.dbSession).GetAll(ctx, tx, cdbm.SubnetFilterInput{
-				ControllerNetworkSegmentIDs: []uuid.UUID{*segmentID}, SiteIDs: []uuid.UUID{site.ID},
-			}, cdbp.PageInput{Limit: cwutil.GetPtr(1)}, nil)
-			if rerr != nil {
-				return nil, fmt.Errorf("unable to recover Interface: failed to retrieve Subnet, DB error: %w", rerr)
-			}
-			if len(subnets) == 0 {
-				// The Subnet inventory activity creates a missing Subnet, so retry next inventory.
-				logger.Warn().Msgf("unable to recover Interface: no Subnet was found for Segment ID: %s", segmentID)
-				return nil, nil
-			}
-			if subnets[0].TenantID != lockedInstance.TenantID || subnets[0].VpcID != lockedInstance.VpcID {
-				logger.Warn().Msgf("unable to recover Interface: Subnet for Segment %s differs in Tenant or VPC from Instance", segmentID)
-				return nil, nil
-			}
-			input.SubnetID = &subnets[0].ID
-		case input.VpcPrefixID != nil:
-			vpcPrefix, rerr := cdbm.NewVpcPrefixDAO(mi.dbSession).GetByID(ctx, tx, *input.VpcPrefixID, nil)
-			if rerr != nil {
-				if rerr == cdb.ErrDoesNotExist {
-					logger.Warn().Msgf("unable to recover Interface: no VPC Prefix was found for ID: %s", input.VpcPrefixID)
-					return nil, nil
-				}
-				return nil, fmt.Errorf("unable to recover Interface: failed to retrieve VPC Prefix, DB error: %w", rerr)
-			}
-			if vpcPrefix.SiteID != site.ID {
-				logger.Warn().Msgf("unable to recover Interface: VPC Prefix %s belongs to a different Site", input.VpcPrefixID)
-				return nil, nil
-			}
-		default:
-			vpcs, _, rerr := cdbm.NewVpcDAO(mi.dbSession).GetAll(ctx, tx, cdbm.VpcFilterInput{
-				ControllerVpcIDs: []uuid.UUID{*controllerVpcID}, SiteIDs: []uuid.UUID{site.ID},
-			}, cdbp.PageInput{Limit: cwutil.GetPtr(1)}, nil)
-			if rerr != nil {
-				return nil, fmt.Errorf("unable to recover Interface: failed to retrieve VPC, DB error: %w", rerr)
-			}
-			if len(vpcs) == 0 {
-				// The VPC inventory activity creates a missing VPC, so retry next inventory.
-				logger.Warn().Msgf("unable to recover Interface: no VPC was found for Controller ID: %s", controllerVpcID)
-				return nil, nil
-			}
-			input.VpcID = &vpcs[0].ID
+		vpcID, reason, rerr := mi.resolveSiteInterfaceNetwork(ctx, tx, site.ID, lockedInstance.TenantID, ifc)
+		if rerr != nil {
+			return nil, fmt.Errorf("unable to recover Interface: %w", rerr)
+		}
+		if vpcID == nil {
+			logger.Warn().Msgf("unable to recover Interface: %s", reason)
+			return nil, nil
+		}
+		// REST requires Subnet Interfaces to use the Instance VPC.
+		if input.SubnetID != nil && *vpcID != lockedInstance.VpcID {
+			logger.Warn().Msgf("unable to recover Interface: Subnet for Segment %s belongs to a different VPC than the Instance", ifc.segmentID)
+			return nil, nil
 		}
 
 		// Subnet Interfaces match by Subnet alone, so only those rows are loaded for them.
@@ -2177,21 +2116,27 @@ func (mi ManageInstance) createOrUpdateInterfaceFromSite(
 		}
 
 		input.CreatedBy = lockedInstance.CreatedBy
-		created, createErr := interfaceDAO.Create(ctx, tx, input)
+		created, createErr := interfaceDAO.Create(ctx, tx, *input)
 		if createErr != nil {
 			return nil, fmt.Errorf("unable to recover Interface: failed to create Interface, DB error: %w", createErr)
 		}
 		logger.Info().Str("Interface ID", created.ID.String()).Msg("created Interface from Site inventory")
 		return created, nil
-	})
+	}
+	if tx != nil {
+		return recoverInTx(tx)
+	}
+	return cdb.WithTxResult(ctx, mi.dbSession, recoverInTx)
 }
 
 // createOrUpdateSpectrumXAttachmentFromSite recovers a SpectrumX Attachment the Site reports
 // for an existing Instance. Its SpectrumX Partition must exist on the Instance's Site and belong
 // to its Tenant, in any status, since the Site can report an attachment before Partition
-// inventory promotes a Pending Partition. Returns nil when skipped.
+// inventory promotes a Pending Partition. Returns nil when skipped. A non-nil tx runs the
+// recovery in the caller's transaction.
 func (mi ManageInstance) createOrUpdateSpectrumXAttachmentFromSite(
 	ctx context.Context,
+	tx *cdb.Tx,
 	site *cdbm.Site,
 	instance *cdbm.Instance,
 	attachmentConfig *corev1.InstanceSpxAttachment,
@@ -2222,7 +2167,7 @@ func (mi ManageInstance) createOrUpdateSpectrumXAttachmentFromSite(
 		Str("Attachment Type", string(reported.AttachmentType)).
 		Logger()
 
-	return cdb.WithTxResult(ctx, mi.dbSession, func(tx *cdb.Tx) (*cdbm.SpectrumXAttachment, error) {
+	recoverInTx := func(tx *cdb.Tx) (*cdbm.SpectrumXAttachment, error) {
 		// Instance updates write the Instance before changing its SpectrumX Attachments. Taking
 		// the same row lock keeps recovery from racing an update and serializes recoveries.
 		lockedInstance, lockErr := cdbm.NewInstanceDAO(mi.dbSession).GetByID(ctx, tx, instance.ID, nil, true)
@@ -2344,15 +2289,21 @@ func (mi ManageInstance) createOrUpdateSpectrumXAttachmentFromSite(
 		}
 		logger.Info().Str("SpectrumX Attachment ID", created.ID.String()).Msg("created SpectrumX Attachment from Site inventory")
 		return created, nil
-	})
+	}
+	if tx != nil {
+		return recoverInTx(tx)
+	}
+	return cdb.WithTxResult(ctx, mi.dbSession, recoverInTx)
 }
 
 // createOrUpdateNVLinkInterfaceFromSite recovers an NVLink Interface the Site reports for an
 // existing Instance. Its NVLink Logical Partition must exist on the Instance's Site and belong
 // to its Tenant, in any status, since the Site can report a GPU before Partition inventory
-// promotes a Pending Partition. Returns nil when skipped.
+// promotes a Pending Partition. Returns nil when skipped. A non-nil tx runs the
+// recovery in the caller's transaction.
 func (mi ManageInstance) createOrUpdateNVLinkInterfaceFromSite(
 	ctx context.Context,
+	tx *cdb.Tx,
 	site *cdbm.Site,
 	instance *cdbm.Instance,
 	gpuConfig *corev1.InstanceNVLinkGpuConfig,
@@ -2376,7 +2327,7 @@ func (mi ManageInstance) createOrUpdateNVLinkInterfaceFromSite(
 		Int("Device Instance", deviceInstance).
 		Logger()
 
-	return cdb.WithTxResult(ctx, mi.dbSession, func(tx *cdb.Tx) (*cdbm.NVLinkInterface, error) {
+	recoverInTx := func(tx *cdb.Tx) (*cdbm.NVLinkInterface, error) {
 		// Instance updates write the Instance before changing its NVLink Interfaces. Taking the
 		// same row lock keeps recovery from racing an update and serializes recoveries.
 		lockedInstance, lockErr := cdbm.NewInstanceDAO(mi.dbSession).GetByID(ctx, tx, instance.ID, nil, true)
@@ -2479,7 +2430,854 @@ func (mi ManageInstance) createOrUpdateNVLinkInterfaceFromSite(
 		}
 		logger.Info().Str("NVLink Interface ID", created.ID.String()).Msg("created NVLink Interface from Site inventory")
 		return created, nil
+	}
+	if tx != nil {
+		return recoverInTx(tx)
+	}
+	return cdb.WithTxResult(ctx, mi.dbSession, recoverInTx)
+}
+
+// siteInterface is an Interface create input parsed from a Site Interface config. The Site
+// names Subnets by Network Segment ID and VPCs by Controller VPC ID, which
+// resolveSiteInterfaceNetwork translates into REST IDs on input. VPC Prefix IDs are shared
+// with the Site, so input carries them directly.
+type siteInterface struct {
+	input           cdbm.InterfaceCreateInput
+	segmentID       *uuid.UUID
+	controllerVpcID *uuid.UUID
+}
+
+// siteInterfaceFromProto parses a Site Interface config. It rejects configs that REST
+// Interface creation cannot produce.
+func siteInterfaceFromProto(interfaceConfig *corev1.InstanceInterfaceConfig) (*siteInterface, error) {
+	// REST never sends an IPv6 interface configuration, so it cannot persist one.
+	if interfaceConfig.GetIpv6InterfaceConfig() != nil {
+		return nil, errors.New("IPv6 interface configuration is not supported")
+	}
+
+	ifc := &siteInterface{input: cdbm.InterfaceCreateInput{
+		IsPhysical:         interfaceConfig.GetFunctionType() == corev1.InterfaceFunctionType_PHYSICAL_FUNCTION,
+		RequestedIpAddress: interfaceConfig.IpAddress,
+		Status:             cdbm.InterfaceStatusPending,
+	}}
+	input := &ifc.input
+	if interfaceConfig.Device != nil {
+		input.Device = interfaceConfig.Device
+		input.DeviceInstance = cwutil.GetPtr(int(interfaceConfig.GetDeviceInstance()))
+	}
+	if !input.IsPhysical && interfaceConfig.VirtualFunctionId != nil {
+		input.VirtualFunctionID = cwutil.GetPtr(int(interfaceConfig.GetVirtualFunctionId()))
+	}
+	if interfaceConfig.GetRoutingProfile() != nil {
+		input.InlineRoutingProfile = &cdbm.InterfaceInlineRoutingProfile{}
+		input.InlineRoutingProfile.FromProto(interfaceConfig.GetRoutingProfile())
+	}
+
+	parseID := func(name, value string) (*uuid.UUID, error) {
+		id, err := uuid.Parse(value)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse %s, not a valid UUID %s", name, value)
+		}
+		return &id, nil
+	}
+	var err error
+	switch networkDetails := interfaceConfig.GetNetworkDetails().(type) {
+	case *corev1.InstanceInterfaceConfig_SegmentId:
+		ifc.segmentID, err = parseID("Segment ID", networkDetails.SegmentId.GetValue())
+	case *corev1.InstanceInterfaceConfig_VpcPrefixId:
+		input.VpcPrefixID, err = parseID("VPC Prefix ID", networkDetails.VpcPrefixId.GetValue())
+	case *corev1.InstanceInterfaceConfig_Vpc:
+		ifc.controllerVpcID, err = parseID("VPC ID", networkDetails.Vpc.GetVpcId().GetValue())
+		var familyMode cdbm.InterfaceVpcIPFamilyMode
+		switch networkDetails.Vpc.GetFamilyMode() {
+		case corev1.InstanceInterfaceIpFamilyMode_INSTANCE_INTERFACE_IP_FAMILY_MODE_IPV4_ONLY:
+			familyMode = cdbm.InterfaceVpcIPFamilyModeIPv4Only
+		case corev1.InstanceInterfaceIpFamilyMode_INSTANCE_INTERFACE_IP_FAMILY_MODE_IPV6_ONLY:
+			familyMode = cdbm.InterfaceVpcIPFamilyModeIPv6Only
+		case corev1.InstanceInterfaceIpFamilyMode_INSTANCE_INTERFACE_IP_FAMILY_MODE_DUAL_STACK:
+			familyMode = cdbm.InterfaceVpcIPFamilyModeDualStack
+		default:
+			return nil, fmt.Errorf("unsupported VPC IP family mode %s", networkDetails.Vpc.GetFamilyMode())
+		}
+		input.VpcIPFamilyMode = &familyMode
+	case nil:
+		// Older Site Controllers report Subnet Interfaces only through the legacy field.
+		ifc.segmentID, err = parseID("Network Segment ID", interfaceConfig.GetNetworkSegmentId().GetValue())
+	default:
+		return nil, errors.New("unsupported network details")
+	}
+	if err != nil {
+		return nil, err
+	}
+	return ifc, nil
+}
+
+// resolveSiteInterfaceNetwork translates the Subnet or VPC a Site Interface names into REST IDs
+// on its input, and returns the VPC the Interface uses. The Subnet, VPC Prefix, or VPC must be
+// on the Site, and a Subnet must also belong to the Tenant. A VPC Prefix or VPC may belong to
+// another Tenant, as REST allows for cross-Tenant Interfaces. When the network is not in REST,
+// it returns a nil VPC ID and the reason. The inventory activities for those objects create
+// them, so callers retry on a later inventory.
+func (mi ManageInstance) resolveSiteInterfaceNetwork(
+	ctx context.Context,
+	tx *cdb.Tx,
+	siteID uuid.UUID,
+	tenantID uuid.UUID,
+	ifc *siteInterface,
+) (*uuid.UUID, string, error) {
+	switch {
+	case ifc.segmentID != nil:
+		subnets, _, err := cdbm.NewSubnetDAO(mi.dbSession).GetAll(ctx, tx, cdbm.SubnetFilterInput{
+			ControllerNetworkSegmentIDs: []uuid.UUID{*ifc.segmentID}, SiteIDs: []uuid.UUID{siteID},
+		}, cdbp.PageInput{Limit: cwutil.GetPtr(1)}, nil)
+		if err != nil {
+			return nil, "", fmt.Errorf("failed to retrieve Subnet, DB error: %w", err)
+		}
+		if len(subnets) == 0 {
+			return nil, fmt.Sprintf("no Subnet was found for Segment ID: %s", ifc.segmentID), nil
+		}
+		if subnets[0].TenantID != tenantID {
+			return nil, fmt.Sprintf("Subnet for Segment %s belongs to a different Tenant", ifc.segmentID), nil
+		}
+		ifc.input.SubnetID = &subnets[0].ID
+		return &subnets[0].VpcID, "", nil
+	case ifc.input.VpcPrefixID != nil:
+		vpcPrefix, err := cdbm.NewVpcPrefixDAO(mi.dbSession).GetByID(ctx, tx, *ifc.input.VpcPrefixID, nil)
+		if err != nil {
+			if errors.Is(err, cdb.ErrDoesNotExist) {
+				return nil, fmt.Sprintf("no VPC Prefix was found for ID: %s", ifc.input.VpcPrefixID), nil
+			}
+			return nil, "", fmt.Errorf("failed to retrieve VPC Prefix, DB error: %w", err)
+		}
+		if vpcPrefix.SiteID != siteID {
+			return nil, fmt.Sprintf("VPC Prefix %s belongs to a different Site", ifc.input.VpcPrefixID), nil
+		}
+		return &vpcPrefix.VpcID, "", nil
+	default:
+		vpcs, _, err := cdbm.NewVpcDAO(mi.dbSession).GetAll(ctx, tx, cdbm.VpcFilterInput{
+			ControllerVpcIDs: []uuid.UUID{*ifc.controllerVpcID}, SiteIDs: []uuid.UUID{siteID},
+		}, cdbp.PageInput{Limit: cwutil.GetPtr(1)}, nil)
+		if err != nil {
+			return nil, "", fmt.Errorf("failed to retrieve VPC, DB error: %w", err)
+		}
+		if len(vpcs) == 0 {
+			return nil, fmt.Sprintf("no VPC was found for Controller ID: %s", ifc.controllerVpcID), nil
+		}
+		ifc.input.VpcID = &vpcs[0].ID
+		return &vpcs[0].ID, "", nil
+	}
+}
+
+// maxInstanceNameLength is the longest Instance name REST and Core accept.
+const maxInstanceNameLength = 256
+
+// recoveredInstanceName suffixes a recovered Instance name that conflicts with an active
+// Instance. The prefix is trimmed so the result stays within maxInstanceNameLength, otherwise
+// the metadata sync would send Core a name it rejects. Core only stores ASCII names, so
+// trimming bytes cannot split a character.
+func recoveredInstanceName(name string, instanceID uuid.UUID) string {
+	suffix := "-recovered-" + instanceID.String()[:8]
+	if len(name)+len(suffix) > maxInstanceNameLength {
+		name = name[:maxInstanceNameLength-len(suffix)]
+	}
+	return name + suffix
+}
+
+// siteInstanceNetwork is the Site network config that decides a recovered Instance's VPC.
+type siteInstanceNetwork struct {
+	autoNetwork         bool
+	autoControllerVpcID *uuid.UUID
+	// primary is the Interface that must use the Instance VPC.
+	primary *siteInterface
+}
+
+// siteInstanceNetworkFromProto finds what decides the Instance VPC in a Site network config.
+// Like REST Instance creation, the primary Interface is the last physical Interface on device
+// instance 0, else the first physical Interface. Other Interfaces can use secondary or
+// cross-Tenant VPCs, so they are not checked here.
+func siteInstanceNetworkFromProto(network *corev1.InstanceNetworkConfig) (*siteInstanceNetwork, error) {
+	if network == nil {
+		return nil, errors.New("site is reporting no network configuration")
+	}
+
+	if network.GetAutoConfig() != nil {
+		if len(network.GetInterfaces()) > 0 {
+			return nil, errors.New("site is reporting both automatic and explicit network interfaces")
+		}
+		vpcID, err := uuid.Parse(network.GetAutoConfig().GetVpcId().GetValue())
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse automatic network VPC ID, not a valid UUID %s", network.GetAutoConfig().GetVpcId().GetValue())
+		}
+		return &siteInstanceNetwork{autoNetwork: true, autoControllerVpcID: &vpcID}, nil
+	}
+
+	if len(network.GetInterfaces()) == 0 {
+		return nil, errors.New("site is reporting no network interfaces")
+	}
+
+	var primary *corev1.InstanceInterfaceConfig
+	for idx, interfaceConfig := range network.GetInterfaces() {
+		if interfaceConfig == nil {
+			return nil, fmt.Errorf("interface %d config is nil", idx)
+		}
+		if interfaceConfig.GetFunctionType() != corev1.InterfaceFunctionType_PHYSICAL_FUNCTION {
+			continue
+		}
+		// REST creation replaces its pick for each device instance 0 PF, so the last one wins.
+		if interfaceConfig.Device != nil && interfaceConfig.GetDeviceInstance() == 0 {
+			primary = interfaceConfig
+			continue
+		}
+		if primary == nil {
+			primary = interfaceConfig
+		}
+	}
+	// REST requires a physical Interface only for VPC Prefix and VPC selection Interfaces.
+	if primary == nil {
+		primary = network.GetInterfaces()[0]
+	}
+
+	ifc, err := siteInterfaceFromProto(primary)
+	if err != nil {
+		return nil, fmt.Errorf("primary Interface: %w", err)
+	}
+	return &siteInstanceNetwork{primary: ifc}, nil
+}
+
+// errInstanceRecoveryDeferred rolls back an Instance recovery that a later inventory retries.
+var errInstanceRecoveryDeferred = errors.New("not recovering Instance yet")
+
+// createOrUpdateInstanceFromSite creates a REST Instance from Site inventory, or undeletes
+// a matching soft-deleted row, and assigns its Machine. SSH Key Group associations are
+// recreated from the Site config. The Ethernet, InfiniBand, SpectrumX, NVLink, and DPU
+// Extension Service children the Site reports are recovered in the same transaction, so
+// the Instance is skipped until REST has every child's dependencies. Returns nil when
+// skipped or on failure.
+func (mi ManageInstance) createOrUpdateInstanceFromSite(
+	ctx context.Context,
+	site *cdbm.Site,
+	controllerInstance *corev1.Instance,
+) *cdbm.Instance {
+	logger := log.With().
+		Str("Activity", "UpdateInstancesInDB").
+		Str("Site ID", site.ID.String()).
+		Str("Controller Instance ID", controllerInstance.GetId().GetValue()).
+		Logger()
+
+	instanceID, err := uuid.Parse(controllerInstance.GetId().GetValue())
+	if err != nil {
+		logger.Warn().Msgf("unable to create Instance found on Site: failed to parse Controller Instance ID, not a valid UUID %s", controllerInstance.GetId().GetValue())
+		return nil
+	}
+
+	config := controllerInstance.GetConfig()
+	tenantOrg := config.GetTenant().GetTenantOrganizationId()
+	if tenantOrg == "" {
+		logger.Warn().Msg("unable to create Instance found on Site: Instance on Site is reporting empty Tenant organization ID")
+		return nil
+	}
+
+	machineID := controllerInstance.GetMachineId().GetId()
+	if machineID == "" {
+		logger.Warn().Msg("unable to create Instance found on Site: Instance on Site is reporting empty Machine ID")
+		return nil
+	}
+
+	if controllerInstance.GetStatus().GetTenant() == nil {
+		logger.Warn().Msg("unable to create Instance found on Site: Instance on Site is reporting no Tenant status")
+		return nil
+	}
+	status, _ := getNICoInstanceStatus(controllerInstance.GetStatus().GetTenant().GetState())
+	if status == cdbm.InstanceStatusTerminating || status == cdbm.InstanceStatusTerminated {
+		logger.Info().Msgf("skipping create or undelete of Instance from Site inventory: Site reports status %s", status)
+		return nil
+	}
+
+	network, err := siteInstanceNetworkFromProto(config.GetNetwork())
+	if err != nil {
+		logger.Warn().Msgf("unable to create Instance found on Site: %s", err)
+		return nil
+	}
+	// Core stages an Interface update and reports the old Interfaces until it promotes them.
+	// Inventory does not delete an active Interface the Site stops reporting, so recovering
+	// from that config would keep the replaced Interfaces. SYNCED is the zero value, so a
+	// missing status is unsynced too.
+	networkStatus := controllerInstance.GetStatus().GetNetwork()
+	if networkStatus == nil || networkStatus.GetConfigsSynced() != corev1.SyncState_SYNCED {
+		logger.Info().Msg("not recovering Instance yet because its network configuration is unsynced")
+		return nil
+	}
+	// Interface recovery matches each config by its key and skips a shared key, such as two
+	// device-less Interfaces selecting one VPC. Recovering the parent then would leave it
+	// without Interfaces the Site reports.
+	siteInterfaceKeys := map[string]bool{}
+	for _, interfaceConfig := range config.GetNetwork().GetInterfaces() {
+		key := siteInterfaceKey(interfaceConfig)
+		if key == "" || siteInterfaceKeys[key] {
+			logger.Warn().Msg("unable to create Instance found on Site: an Interface does not have a key of its own to recover by")
+			return nil
+		}
+		siteInterfaceKeys[key] = true
+	}
+
+	var instanceTypeID *uuid.UUID
+	if controllerInstance.InstanceTypeId != nil {
+		id, perr := uuid.Parse(controllerInstance.GetInstanceTypeId())
+		if perr != nil {
+			logger.Warn().Msgf("unable to create Instance found on Site: failed to parse Instance Type ID, not a valid UUID %s", controllerInstance.GetInstanceTypeId())
+			return nil
+		}
+		instanceTypeID = &id
+	}
+
+	var nsgID *string
+	if config.GetNetworkSecurityGroupId() != "" {
+		nsgID = config.NetworkSecurityGroupId
+	}
+
+	osConfig := config.GetOs()
+	var osID *uuid.UUID
+	var dhcpOptionSetID *uuid.UUID
+	var ipxeScript *string
+	var userData *string
+	if osConfig != nil {
+		userData = osConfig.UserData
+	}
+	switch variant := osConfig.GetVariant().(type) {
+	case *corev1.InstanceOperatingSystemConfig_Ipxe:
+		// REST sends raw iPXE Operating Systems inline, so their ID is not recoverable.
+		ipxeScript = cwutil.GetPtr(variant.Ipxe.GetIpxeScript())
+	case *corev1.InstanceOperatingSystemConfig_OperatingSystemId:
+		id, perr := uuid.Parse(variant.OperatingSystemId.GetValue())
+		if perr != nil {
+			logger.Warn().Msgf("unable to create Instance found on Site: failed to parse Operating System ID, not a valid UUID %s", variant.OperatingSystemId.GetValue())
+			return nil
+		}
+		osID = &id
+	case *corev1.InstanceOperatingSystemConfig_OsImageId:
+		id, perr := uuid.Parse(variant.OsImageId.GetValue())
+		if perr != nil {
+			logger.Warn().Msgf("unable to create Instance found on Site: failed to parse Operating System image ID, not a valid UUID %s", variant.OsImageId.GetValue())
+			return nil
+		}
+		osID = &id
+	case *corev1.InstanceOperatingSystemConfig_External:
+		id, perr := uuid.Parse(variant.External.GetDhcpOptionSetId().GetValue())
+		if perr != nil {
+			logger.Warn().Msgf("unable to create Instance found on Site: failed to parse DHCP Option Set ID, not a valid UUID %s", variant.External.GetDhcpOptionSetId().GetValue())
+			return nil
+		}
+		dhcpOptionSetID = &id
+	}
+
+	sshKeyGroupIDs := []uuid.UUID{}
+	for _, keysetID := range config.GetTenant().GetTenantKeysetIds() {
+		id, perr := uuid.Parse(keysetID)
+		if perr != nil {
+			logger.Warn().Msgf("unable to create Instance found on Site: failed to parse SSH Key Group ID, not a valid UUID %s", keysetID)
+			return nil
+		}
+		if !slices.Contains(sshKeyGroupIDs, id) {
+			sshKeyGroupIDs = append(sshKeyGroupIDs, id)
+		}
+	}
+
+	metadata := controllerInstance.GetMetadata()
+	name := metadata.GetName()
+	if name == "" {
+		name = fmt.Sprintf("recovered-%s", instanceID.String()[:8])
+	}
+	var description *string
+	if metadata.GetDescription() != "" {
+		description = cwutil.GetPtr(metadata.GetDescription())
+	}
+	labels := cdbm.Labels{}
+	labels.FromProto(metadata.GetLabels())
+
+	// Recovered records have no REST user, so the Site is recorded as creator.
+	createdBy := site.ID
+
+	instance, err := cdb.WithTxResult(ctx, mi.dbSession, func(tx *cdb.Tx) (*cdbm.Instance, error) {
+		// REST Instance creation holds this lock while its transaction creates the Instance on
+		// Site, so a busy lock means the Instance is not an orphan yet. Waiting would stall the
+		// whole inventory page behind that create; a later inventory recovers a real orphan.
+		lockErr := tx.TryAcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString(machineID), &cdb.LockRetryOptions{Retries: cwutil.GetPtr(1)})
+		if errors.Is(lockErr, cdb.ErrXactAdvisoryLockFailed) {
+			logger.Info().Msg("not recovering Instance yet because its Machine is locked by another Instance operation")
+			return nil, nil
+		}
+		if lockErr != nil {
+			return nil, fmt.Errorf("unable to create Instance found on Site: failed to acquire advisory lock on Machine, DB error: %w", lockErr)
+		}
+
+		// Site deletion may follow the inventory's Site lookup. Recheck under the Site row lock,
+		// which Site deletion waits on, so teardown cannot miss a recovered Instance.
+		_, serr := cdbm.NewSiteDAO(mi.dbSession).GetByID(ctx, tx, site.ID, nil, false, true)
+		if errors.Is(serr, cdb.ErrDoesNotExist) {
+			logger.Info().Msg("not recovering Instance because its Site was deleted")
+			return nil, nil
+		}
+		if serr != nil {
+			return nil, fmt.Errorf("unable to create Instance found on Site: failed to lock Site, DB error: %w", serr)
+		}
+
+		instanceDAO := cdbm.NewInstanceDAO(mi.dbSession)
+
+		// Lookup by primary key globally (not scoped to site.ID). A same-UUID row under
+		// another Site would otherwise be invisible here and Create would fail every cycle.
+		matches, _, serr := instanceDAO.GetAll(ctx, tx, cdbm.InstanceFilterInput{
+			InstanceIDs:    []uuid.UUID{instanceID},
+			IncludeDeleted: true,
+		}, cdbp.PageInput{Limit: cwutil.GetPtr(cdbp.TotalLimit)}, nil)
+		if serr != nil {
+			return nil, fmt.Errorf("unable to create Instance found on Site: failed to retrieve Instance by ID, DB error: %w", serr)
+		}
+
+		// Non-nil from here on means this inventory entry is an undelete, not a create.
+		var existingInstance *cdbm.Instance
+		if len(matches) > 0 {
+			existingInstance = &matches[0]
+			if existingInstance.SiteID != site.ID {
+				logger.Warn().Msg("unable to create Instance found on Site: Instance ID already exists under a different Site")
+				return nil, nil
+			}
+			if existingInstance.Deleted == nil {
+				// REST created this row after the inventory lookup. It is not a recovery, so the
+				// next inventory processes it through the stale check like any other Instance.
+				logger.Info().Msg("Instance was created in REST after inventory lookup, skipping recovery")
+				return nil, nil
+			}
+			// Deleted records when the delete happened, so a delete newer than the interval can
+			// postdate this inventory. A later inventory undeletes it if the Site still reports it.
+			if site.IsTimeWithinStaleInventoryThreshold(*existingInstance.Deleted) {
+				logger.Info().Msg("not undeleting Instance yet because it was deleted more recently than the inventory interval")
+				return nil, nil
+			}
+		}
+
+		tenants, _, serr := cdbm.NewTenantDAO(mi.dbSession).GetAll(ctx, tx, cdbm.TenantFilterInput{Orgs: []string{tenantOrg}}, cdbp.PageInput{Limit: cwutil.GetPtr(cdbp.TotalLimit)}, nil)
+		if serr != nil {
+			return nil, fmt.Errorf("unable to create Instance found on Site: failed to retrieve Tenant by organization, DB error: %w", serr)
+		}
+		if len(tenants) == 0 {
+			logger.Warn().Msgf("unable to create Instance found on Site: no Tenants were found for org: %s", tenantOrg)
+			return nil, nil
+		}
+		tenant := &tenants[0]
+		if existingInstance != nil && existingInstance.TenantID != tenant.ID {
+			logger.Warn().Msg("unable to create Instance found on Site: Tenant differs in REST cache and Site record")
+			return nil, nil
+		}
+
+		machineDAO := cdbm.NewMachineDAO(mi.dbSession)
+		machine, serr := machineDAO.GetByID(ctx, tx, machineID, nil, true)
+		if serr != nil {
+			if errors.Is(serr, cdb.ErrDoesNotExist) {
+				// The Machine inventory activity creates or restores the Machine, so retry next inventory.
+				logger.Warn().Msgf("unable to create Instance found on Site: no Machine was found for ID: %s", machineID)
+				return nil, nil
+			}
+			return nil, fmt.Errorf("unable to create Instance found on Site: failed to retrieve Machine, DB error: %w", serr)
+		}
+		if machine.SiteID != site.ID {
+			logger.Warn().Msg("unable to create Instance found on Site: Machine belongs to a different Site")
+			return nil, nil
+		}
+		if existingInstance != nil && (existingInstance.MachineID == nil || *existingInstance.MachineID != machine.ID) {
+			logger.Warn().Msg("unable to create Instance found on Site: Machine differs in REST cache and Site record")
+			return nil, nil
+		}
+
+		machineInstances, _, serr := instanceDAO.GetAll(ctx, tx, cdbm.InstanceFilterInput{MachineIDs: []string{machine.ID}}, cdbp.PageInput{Limit: cwutil.GetPtr(1)}, nil)
+		if serr != nil {
+			return nil, fmt.Errorf("unable to create Instance found on Site: failed to retrieve Instances for Machine, DB error: %w", serr)
+		}
+		if len(machineInstances) > 0 {
+			logger.Warn().Str("Instance ID", machineInstances[0].ID.String()).Msg("unable to create Instance found on Site: Machine is already used by another Instance in REST")
+			return nil, nil
+		}
+
+		// REST stores and sends an Instance Type only when the create request named one, and
+		// counts Instance Type allocations by it. An Instance created by Machine ID stays without one.
+		// Recovery does not check the allocation limit: the Site already runs the Instance, and
+		// skipping it would leave its Machine looking free.
+		if instanceTypeID != nil {
+			instanceType, ierr := cdbm.NewInstanceTypeDAO(mi.dbSession).GetByID(ctx, tx, *instanceTypeID, nil)
+			if ierr != nil {
+				if errors.Is(ierr, cdb.ErrDoesNotExist) {
+					logger.Warn().Msgf("unable to create Instance found on Site: no Instance Type was found for ID: %s", instanceTypeID)
+					return nil, nil
+				}
+				return nil, fmt.Errorf("unable to create Instance found on Site: failed to retrieve Instance Type, DB error: %w", ierr)
+			}
+			if instanceType.SiteID == nil || *instanceType.SiteID != site.ID {
+				logger.Warn().Msg("unable to create Instance found on Site: Instance Type belongs to a different Site")
+				return nil, nil
+			}
+			if machine.InstanceTypeID != nil && *machine.InstanceTypeID != instanceType.ID {
+				logger.Warn().Msg("unable to create Instance found on Site: Instance Type differs from the Machine's Instance Type")
+				return nil, nil
+			}
+		}
+
+		// The automatic network or the primary Interface decides the Instance VPC.
+		vpcDAO := cdbm.NewVpcDAO(mi.dbSession)
+		var vpc *cdbm.Vpc
+		if network.autoControllerVpcID != nil {
+			vpcs, _, verr := vpcDAO.GetAll(ctx, tx, cdbm.VpcFilterInput{
+				ControllerVpcIDs: []uuid.UUID{*network.autoControllerVpcID}, SiteIDs: []uuid.UUID{site.ID},
+			}, cdbp.PageInput{Limit: cwutil.GetPtr(1)}, nil)
+			if verr != nil {
+				return nil, fmt.Errorf("unable to create Instance found on Site: failed to retrieve VPC, DB error: %w", verr)
+			}
+			if len(vpcs) == 0 {
+				// The VPC inventory activity will create a missing VPC, so retry next inventory.
+				logger.Warn().Msgf("unable to create Instance found on Site: no VPC was found for Controller ID: %s", network.autoControllerVpcID)
+				return nil, nil
+			}
+			vpc = &vpcs[0]
+		} else {
+			vpcID, reason, rerr := mi.resolveSiteInterfaceNetwork(ctx, tx, site.ID, tenant.ID, network.primary)
+			if rerr != nil {
+				return nil, fmt.Errorf("unable to create Instance found on Site: primary Interface: %w", rerr)
+			}
+			if vpcID == nil {
+				logger.Warn().Msgf("unable to create Instance found on Site: primary Interface: %s", reason)
+				return nil, nil
+			}
+			vpc, serr = vpcDAO.GetByID(ctx, tx, *vpcID, nil)
+			if serr != nil {
+				if errors.Is(serr, cdb.ErrDoesNotExist) {
+					logger.Warn().Msgf("unable to create Instance found on Site: no VPC was found for ID: %s", vpcID)
+					return nil, nil
+				}
+				return nil, fmt.Errorf("unable to create Instance found on Site: failed to retrieve VPC, DB error: %w", serr)
+			}
+		}
+
+		if vpc.SiteID != site.ID || vpc.TenantID != tenant.ID {
+			logger.Warn().Msg("unable to create Instance found on Site: VPC differs in REST cache and Site record")
+			return nil, nil
+		}
+		if existingInstance != nil && existingInstance.VpcID != vpc.ID {
+			logger.Warn().Msg("unable to create Instance found on Site: VPC differs in REST cache and Site record")
+			return nil, nil
+		}
+		// REST Instance creation adds the Machine to the VPC's DPS power resource group, and removes
+		// it again when the REST transaction fails. Only the API server reaches DPS, so recovery
+		// cannot restore that membership and would record a power profile DPS does not enforce.
+		if vpc.PowerResourceGroup != nil {
+			logger.Warn().Msg("unable to create Instance found on Site: recovery cannot provision the Machine in the VPC's DPS power resource group")
+			return nil, nil
+		}
+
+		if nsgID != nil {
+			nsg, nerr := cdbm.NewNetworkSecurityGroupDAO(mi.dbSession).GetByID(ctx, tx, *nsgID, nil)
+			if nerr != nil {
+				if errors.Is(nerr, cdb.ErrDoesNotExist) {
+					logger.Warn().Msgf("unable to create Instance found on Site: no Network Security Group was found for ID: %s", *nsgID)
+					return nil, nil
+				}
+				return nil, fmt.Errorf("unable to create Instance found on Site: failed to retrieve Network Security Group, DB error: %w", nerr)
+			}
+			if nsg.SiteID != site.ID || nsg.TenantID != tenant.ID {
+				logger.Warn().Msg("unable to create Instance found on Site: Network Security Group differs in REST cache and Site record")
+				return nil, nil
+			}
+		}
+
+		if osID != nil {
+			operatingSystem, oerr := cdbm.NewOperatingSystemDAO(mi.dbSession).GetByID(ctx, tx, *osID, nil)
+			if oerr != nil {
+				if errors.Is(oerr, cdb.ErrDoesNotExist) {
+					logger.Warn().Msgf("unable to create Instance found on Site: no Operating System was found for ID: %s", osID)
+					return nil, nil
+				}
+				return nil, fmt.Errorf("unable to create Instance found on Site: failed to retrieve Operating System, DB error: %w", oerr)
+			}
+			if !operatingSystem.IsTenantUsable(tenant.ID.String()) {
+				logger.Warn().Msg("unable to create Instance found on Site: Operating System is not usable by the Tenant")
+				return nil, nil
+			}
+		}
+
+		if len(sshKeyGroupIDs) > 0 {
+			sshKeyGroups, _, kerr := cdbm.NewSSHKeyGroupDAO(mi.dbSession).GetAll(ctx, tx, cdbm.SSHKeyGroupFilterInput{
+				SSHKeyGroupIDs: sshKeyGroupIDs,
+				TenantIDs:      []uuid.UUID{tenant.ID},
+			}, cdbp.PageInput{Limit: cwutil.GetPtr(cdbp.TotalLimit)}, nil)
+			if kerr != nil {
+				return nil, fmt.Errorf("unable to create Instance found on Site: failed to retrieve SSH Key Groups, DB error: %w", kerr)
+			}
+			if len(sshKeyGroups) != len(sshKeyGroupIDs) {
+				logger.Warn().Msg("unable to create Instance found on Site: one or more SSH Key Groups were not found for the Tenant")
+				return nil, nil
+			}
+			// REST Instance creation requires each group's Site association. The SSH Key Group
+			// inventory recovers a missing association, so a later inventory retries.
+			siteAssociations, _, aerr := cdbm.NewSSHKeyGroupSiteAssociationDAO(mi.dbSession).GetAll(ctx, tx, cdbm.SSHKeyGroupSiteAssociationFilterInput{
+				SSHKeyGroupIDs: sshKeyGroupIDs,
+				SiteID:         &site.ID,
+			}, cdbp.PageInput{Limit: cwutil.GetPtr(cdbp.TotalLimit)}, nil)
+			if aerr != nil {
+				return nil, fmt.Errorf("unable to create Instance found on Site: failed to retrieve SSH Key Group Site associations, DB error: %w", aerr)
+			}
+			associatedGroupIDs := map[uuid.UUID]bool{}
+			for _, association := range siteAssociations {
+				associatedGroupIDs[association.SSHKeyGroupID] = true
+			}
+			if len(associatedGroupIDs) != len(sshKeyGroupIDs) {
+				logger.Warn().Msg("unable to create Instance found on Site: one or more SSH Key Groups are not associated with the Site")
+				return nil, nil
+			}
+		}
+
+		// The recovered row references the DHCP Option Set, so it must already be in REST for this
+		// Tenant and Site. The DHCP Option Set inventory creates a missing set, so a later
+		// inventory retries.
+		if dhcpOptionSetID != nil {
+			dhcpOptionSet, derr := cdbm.NewDhcpOptionSetDAO(mi.dbSession).GetByID(ctx, tx, *dhcpOptionSetID, nil)
+			if derr != nil {
+				if errors.Is(derr, cdb.ErrDoesNotExist) {
+					logger.Warn().Msgf("unable to create Instance found on Site: no DHCP Option Set was found for ID: %s", dhcpOptionSetID)
+					return nil, nil
+				}
+				return nil, fmt.Errorf("unable to create Instance found on Site: failed to retrieve DHCP Option Set, DB error: %w", derr)
+			}
+			if dhcpOptionSet.SiteID != site.ID || dhcpOptionSet.TenantID != tenant.ID {
+				logger.Warn().Msg("unable to create Instance found on Site: DHCP Option Set belongs to a different Site or Tenant")
+				return nil, nil
+			}
+		}
+
+		// The Site kept the Instance after the REST delete, so its metadata can be newer than the
+		// stored row. An undelete takes the metadata from the Site like the rest of the config, and
+		// keeps the stored name only when the Site reports none. If an active Instance already uses
+		// the name for the Tenant/Site, append a recovered suffix.
+		if existingInstance != nil && metadata.GetName() == "" {
+			name = existingInstance.Name
+		}
+		nameConflicts, _, serr := instanceDAO.GetAll(ctx, tx, cdbm.InstanceFilterInput{
+			Names: []string{name}, TenantIDs: []uuid.UUID{tenant.ID}, SiteIDs: []uuid.UUID{site.ID},
+		}, cdbp.PageInput{Limit: cwutil.GetPtr(1)}, nil)
+		if serr != nil {
+			return nil, fmt.Errorf("unable to create Instance found on Site: failed to retrieve Instance by name, DB error: %w", serr)
+		}
+		if len(nameConflicts) > 0 {
+			name = recoveredInstanceName(name, instanceID)
+		}
+
+		var instance *cdbm.Instance
+		if existingInstance != nil {
+			// An Instance PATCH sends the stored boot source, Network Security Group, and power
+			// profile back to the Site. So the undelete takes them from the Site config, and clears
+			// the ones the Site no longer reports.
+			_, serr = instanceDAO.Clear(ctx, tx, cdbm.InstanceClearInput{
+				InstanceID:             existingInstance.ID,
+				Description:            description == nil,
+				NetworkSecurityGroupID: nsgID == nil,
+				OperatingSystemID:      osID == nil,
+				IpxeScript:             ipxeScript == nil,
+				DhcpOptionSetID:        dhcpOptionSetID == nil,
+				UserData:               userData == nil,
+				PowerProfile:           config.PowerProfile == nil,
+				Deleted:                true,
+			})
+			if serr != nil {
+				return nil, fmt.Errorf("unable to create Instance found on Site: failed to clear soft-delete timestamp for Instance, DB error: %w", serr)
+			}
+			updateInput := cdbm.InstanceUpdateCommonInput{
+				Description:              description,
+				Labels:                   labels,
+				NetworkSecurityGroupID:   nsgID,
+				OperatingSystemID:        osID,
+				IpxeScript:               ipxeScript,
+				DhcpOptionSetID:          dhcpOptionSetID,
+				AlwaysBootWithCustomIpxe: cwutil.GetPtr(osConfig.GetRunProvisioningInstructionsOnEveryBoot()),
+				PhoneHomeEnabled:         cwutil.GetPtr(osConfig.GetPhoneHomeEnabled()),
+				UserData:                 userData,
+				PowerProfile:             config.PowerProfile,
+				// An Instance update can switch the Site's network mode, and child Interface
+				// recovery reads the stored one.
+				AutoNetwork: &network.autoNetwork,
+				Status:      &status,
+			}
+			if name != existingInstance.Name {
+				updateInput.Name = &name
+			}
+			instance, serr = instanceDAO.Update(ctx, tx, cdbm.InstanceUpdateInput{
+				InstanceID:                existingInstance.ID,
+				InstanceUpdateCommonInput: updateInput,
+			})
+			if serr != nil {
+				return nil, fmt.Errorf("unable to create Instance found on Site: failed to update Instance status after undelete, DB error: %w", serr)
+			}
+		} else {
+			instance, serr = instanceDAO.Create(ctx, tx, cdbm.InstanceCreateInput{
+				InstanceID:               &instanceID,
+				Name:                     name,
+				Description:              description,
+				TenantID:                 tenant.ID,
+				InfrastructureProviderID: machine.InfrastructureProviderID,
+				SiteID:                   site.ID,
+				InstanceTypeID:           instanceTypeID,
+				NetworkSecurityGroupID:   nsgID,
+				VpcID:                    vpc.ID,
+				MachineID:                &machine.ID,
+				ControllerInstanceID:     &instanceID,
+				Hostname:                 config.GetTenant().Hostname,
+				OperatingSystemID:        osID,
+				DhcpOptionSetID:          dhcpOptionSetID,
+				IpxeScript:               ipxeScript,
+				AlwaysBootWithCustomIpxe: osConfig.GetRunProvisioningInstructionsOnEveryBoot(),
+				PhoneHomeEnabled:         osConfig.GetPhoneHomeEnabled(),
+				UserData:                 userData,
+				AutoNetwork:              network.autoNetwork,
+				Labels:                   labels,
+				TpmEkCertificate:         controllerInstance.TpmEkCertificate,
+				Status:                   status,
+				PowerProfile:             config.PowerProfile,
+				CreatedBy:                createdBy,
+			})
+			if serr != nil {
+				return nil, fmt.Errorf("unable to create Instance found on Site: failed to create Instance, DB error: %w", serr)
+			}
+		}
+
+		sdDAO := cdbm.NewStatusDetailDAO(mi.dbSession)
+		_, serr = sdDAO.Create(ctx, tx, cdbm.StatusDetailCreateInput{
+			EntityID: instance.ID.String(), Status: status, Message: cwutil.GetPtr("Instance was found on Site"),
+		})
+		if serr != nil {
+			return nil, fmt.Errorf("unable to create Instance found on Site: failed to create Status Detail, DB error: %w", serr)
+		}
+
+		assignedStatus := machine.StatusForAssignment(true)
+		if !machine.IsAssigned || machine.Status != assignedStatus {
+			_, serr = machineDAO.Update(ctx, tx, cdbm.MachineUpdateInput{
+				MachineID:  machine.ID,
+				IsAssigned: cwutil.GetPtr(true),
+				Status:     &assignedStatus,
+			})
+			if serr != nil {
+				return nil, fmt.Errorf("unable to create Instance found on Site: failed to assign Machine, DB error: %w", serr)
+			}
+			if machine.Status != assignedStatus {
+				_, serr = sdDAO.Create(ctx, tx, cdbm.StatusDetailCreateInput{
+					EntityID: machine.ID, Status: assignedStatus, Message: cwutil.GetPtr(cdbm.MachineStatusInUseMessage),
+				})
+				if serr != nil {
+					return nil, fmt.Errorf("unable to create Instance found on Site: failed to create Machine Status Detail, DB error: %w", serr)
+				}
+			}
+		}
+
+		// Deletion soft-deleted the previous associations, so both paths recreate them from the Site config.
+		skgiaDAO := cdbm.NewSSHKeyGroupInstanceAssociationDAO(mi.dbSession)
+		for _, sshKeyGroupID := range sshKeyGroupIDs {
+			_, serr = skgiaDAO.Create(ctx, tx, cdbm.SSHKeyGroupInstanceAssociationCreateInput{
+				SSHKeyGroupID: sshKeyGroupID,
+				SiteID:        site.ID,
+				InstanceID:    instance.ID,
+				CreatedBy:     createdBy,
+			})
+			if serr != nil {
+				return nil, fmt.Errorf("unable to create Instance found on Site: failed to create SSH Key Group Instance association, DB error: %w", serr)
+			}
+		}
+
+		// An Instance PATCH sends the children REST stores as the full config, so it would remove
+		// from the Site any child REST does not have yet. Each child is recovered with the
+		// Instance, or the Instance is not recovered.
+		if !network.autoNetwork {
+			for _, interfaceConfig := range config.GetNetwork().GetInterfaces() {
+				recovered, cerr := mi.createOrUpdateInterfaceFromSite(ctx, tx, site, instance, interfaceConfig)
+				if cerr != nil {
+					return nil, cerr
+				}
+				if recovered == nil {
+					return nil, fmt.Errorf("%w: could not recover Site-reported Ethernet Interface", errInstanceRecoveryDeferred)
+				}
+			}
+		}
+		for _, interfaceConfig := range config.GetInfiniband().GetIbInterfaces() {
+			if interfaceConfig == nil {
+				continue
+			}
+			recovered, cerr := mi.createOrUpdateInfiniBandInterfaceFromSite(ctx, tx, site, instance, interfaceConfig)
+			if cerr != nil {
+				return nil, cerr
+			}
+			if recovered == nil {
+				return nil, fmt.Errorf("%w: could not recover Site-reported InfiniBand Interface", errInstanceRecoveryDeferred)
+			}
+		}
+		for _, attachmentConfig := range config.GetSpxconfig().GetSpxAttachments() {
+			if attachmentConfig == nil {
+				continue
+			}
+			recovered, cerr := mi.createOrUpdateSpectrumXAttachmentFromSite(ctx, tx, site, instance, attachmentConfig)
+			if cerr != nil {
+				return nil, cerr
+			}
+			if recovered == nil {
+				return nil, fmt.Errorf("%w: could not recover Site-reported SpectrumX Attachment", errInstanceRecoveryDeferred)
+			}
+		}
+		for _, gpuConfig := range config.GetNvlink().GetGpuConfigs() {
+			if gpuConfig == nil {
+				continue
+			}
+			recovered, cerr := mi.createOrUpdateNVLinkInterfaceFromSite(ctx, tx, site, instance, gpuConfig)
+			if cerr != nil {
+				return nil, cerr
+			}
+			if recovered == nil {
+				return nil, fmt.Errorf("%w: could not recover Site-reported NVLink Interface", errInstanceRecoveryDeferred)
+			}
+		}
+		configuredDeployments := map[string]*corev1.InstanceDpuExtensionServiceConfig{}
+		for _, serviceConfig := range config.GetDpuExtensionServices().GetServiceConfigs() {
+			configuredDeployments[fmt.Sprintf("%s-%s", serviceConfig.GetServiceId(), serviceConfig.GetVersion())] = serviceConfig
+		}
+		for _, desdStatus := range controllerInstance.GetStatus().GetDpuExtensionServices().GetDpuExtensionServices() {
+			if desdStatus == nil {
+				continue
+			}
+			// Like inventory, recover only configured deployments that are not terminal.
+			serviceConfig := configuredDeployments[fmt.Sprintf("%s-%s", desdStatus.GetServiceId(), desdStatus.GetVersion())]
+			reportedStatus, recoverable := dpuExtensionServiceDeploymentStatusFromSite(desdStatus.GetDeploymentStatus())
+			// Core reports a configured service as Unknown until its DPUs observe the config. An
+			// Instance PATCH would remove a service REST does not store, so recover it as Pending,
+			// the status REST creates a deployment with.
+			if desdStatus.GetDeploymentStatus() == corev1.DpuExtensionServiceDeploymentStatus_DPU_EXTENSION_SERVICE_UNKNOWN {
+				reportedStatus, recoverable = cdbm.DpuExtensionServiceDeploymentStatusPending, true
+			}
+			if serviceConfig == nil || !recoverable || desdStatus.GetRemoved() != "" {
+				continue
+			}
+			var serviceVpcIDs cdbm.DpuExtensionServiceVpcIDs
+			serviceVpcIDs.FromProto(serviceConfig.ServiceVpcIds)
+			recovered, cerr := mi.createOrUpdateDpuExtensionServiceDeploymentFromSite(ctx, tx, site, instance, desdStatus, reportedStatus, serviceVpcIDs)
+			if cerr != nil {
+				return nil, cerr
+			}
+			if recovered == nil {
+				return nil, fmt.Errorf("%w: could not recover Site-reported DPU Extension Service Deployment", errInstanceRecoveryDeferred)
+			}
+		}
+
+		return instance, nil
 	})
+	if errors.Is(err, errInstanceRecoveryDeferred) {
+		logger.Info().Msg(err.Error())
+		return nil
+	}
+	if err != nil {
+		logger.Error().Err(err).Msg("failed to recover Instance from Site inventory")
+		return nil
+	}
+	return instance
 }
 
 // deleteInstanceFromDB deletes an instance from the DB
