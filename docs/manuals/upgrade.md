@@ -757,9 +757,9 @@ Sites using the chart-generated IPv4 catch-all with existing subnet ID `1` can u
 
 ### Bundled Keycloak Major Version Upgrade
 
-`setup.sh` moves the bundled Keycloak from `24.0` to `26.8.3`. Keycloak `26.8.3` fixes `CVE-2026-127227`, an account takeover through identity brokering. It also fixes `CVE-2026-114461`. Keycloak published no fixed `24.x` image. This note applies to a Site where `nico-rest-api.config.keycloak.enabled` is `true` in `helm-prereqs/values/nico-rest.yaml`, which is the default. With `enabled: false`, `setup.sh` skips the Keycloak phase.
+`setup.sh` moves the bundled Keycloak from `24.0` to `26.8.3`. Keycloak `26.8.3` includes the fixes for `CVE-2026-127227` and `CVE-2026-114461`. Keycloak published no fixed `24.x` image. This note applies to a Site where `nico-rest-api.config.keycloak.enabled` is `true` in `helm-prereqs/values/nico-rest.yaml`, which is the default. With `enabled: false`, `setup.sh` skips the Keycloak phase.
 
-The bundled `nico` realm has no identity provider, so it does not meet the condition for `CVE-2026-127227`. A realm where an operator added an identity provider does.
+`CVE-2026-127227` concerns a realm with an identity provider. The bundled `nico` realm has none.
 
 **Impact:**
 
@@ -815,26 +815,43 @@ To assign the scopes by hand instead, [open an admin session](../configuration/t
   --fields clientId,serviceAccountsEnabled --format csv --noquotes | grep ',true$'
 ```
 
-Then assign a scope to a client. Run this as shown for each listed client. Then run it for `nico-rest` with `SCOPE=kc-admin-api` and `LIST=optional`:
+For each listed client, make `service_account` a default scope. Set `CLIENT_ID`, then run the whole block:
 
 ```bash
 CLIENT_ID=ncx-service
-SCOPE=service_account
-LIST=default
 
 CLIENT_UUID=$(/opt/keycloak/bin/kcadm.sh get clients -r nico \
   -q clientId="$CLIENT_ID" --fields id --format csv --noquotes)
 SCOPE_UUID=$(/opt/keycloak/bin/kcadm.sh get client-scopes -r nico \
-  --fields id,name --format csv --noquotes | grep ",$SCOPE\$" | cut -d, -f1)
-/opt/keycloak/bin/kcadm.sh update \
-  "clients/$CLIENT_UUID/$LIST-client-scopes/$SCOPE_UUID" -r nico
-```
-
-Keycloak ignores that assignment without an error when the client already holds the scope in its other list. To move `service_account` from optional to default, remove the optional assignment first:
-
-```bash
+  --fields id,name --format csv --noquotes | grep ',service_account$' | cut -d, -f1)
 /opt/keycloak/bin/kcadm.sh delete \
   "clients/$CLIENT_UUID/optional-client-scopes/$SCOPE_UUID" -r nico
+/opt/keycloak/bin/kcadm.sh update \
+  "clients/$CLIENT_UUID/default-client-scopes/$SCOPE_UUID" -r nico
+```
+
+The `delete` comes first because Keycloak ignores a default assignment, without an error, while the client holds the scope as optional. The `delete` removes the scope from the client whichever list holds it, so always run the `update` after it.
+
+Then assign `kc-admin-api` to `nico-rest` as an optional scope. This block sets both variables again, so it does not depend on the previous one:
+
+```bash
+CLIENT_UUID=$(/opt/keycloak/bin/kcadm.sh get clients -r nico \
+  -q clientId=nico-rest --fields id --format csv --noquotes)
+SCOPE_UUID=$(/opt/keycloak/bin/kcadm.sh get client-scopes -r nico \
+  --fields id,name --format csv --noquotes | grep ',kc-admin-api$' | cut -d, -f1)
+/opt/keycloak/bin/kcadm.sh update \
+  "clients/$CLIENT_UUID/optional-client-scopes/$SCOPE_UUID" -r nico
+```
+
+Keycloak ignores this assignment when `nico-rest` already holds `kc-admin-api` as a default scope. `nico-rest-api` gets its Admin API token either way.
+
+To check a client, list both of its scope lists:
+
+```bash
+/opt/keycloak/bin/kcadm.sh get "clients/$CLIENT_UUID/default-client-scopes" -r nico \
+  --fields name --format csv --noquotes
+/opt/keycloak/bin/kcadm.sh get "clients/$CLIENT_UUID/optional-client-scopes" -r nico \
+  --fields name --format csv --noquotes
 ```
 
 `nico-rest-api` requests `kc-admin-api` only for the token it uses to look up identity providers. The tokens Keycloak issues for user logins through `nico-rest` carry neither that scope nor the Admin API audience. The Admin API also requires a `realm-management` role, which the bundled realm does not grant to `nico-rest`. Email login needs the `nico-rest-api` image of the same release, because an earlier image does not request the scope.

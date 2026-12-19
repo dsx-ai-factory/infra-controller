@@ -100,7 +100,7 @@ On a site that runs Vault, the flag is a configuration change that requires the 
 
 ### Bundled Keycloak 26.8.3
 
-With [PR #10741](https://github.com/dsx-ai-factory/infra-controller/pull/10741), the Keycloak that `helm-prereqs` deploys moves from `24.0` to `26.8.3`. Keycloak `26.8.3` fixes `CVE-2026-127227`, an account takeover through identity brokering. It also fixes `CVE-2026-114461`. The bundled `nico` realm has no identity provider, so it does not meet the condition for `CVE-2026-127227`. A realm where an operator added an identity provider does.
+With [PR #10741](https://github.com/dsx-ai-factory/infra-controller/pull/10741), the Keycloak that `helm-prereqs` deploys moves from `24.0` to `26.8.3`. Keycloak `26.8.3` includes the fixes for `CVE-2026-127227` and `CVE-2026-114461`. `CVE-2026-127227` concerns a realm with an identity provider. The bundled `nico` realm has none.
 
 #### Before upgrading
 
