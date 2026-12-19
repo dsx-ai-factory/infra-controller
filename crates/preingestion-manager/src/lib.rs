@@ -3956,7 +3956,7 @@ impl PreingestionManagerStatic {
                 .references()
                 .next()
                 .map(OperationReference::encode_task_id)
-                .ok_or(PlatformError::InvalidResponse {
+                .ok_or_else(|| PlatformError::InvalidResponse {
                     message: "the firmware upload started no work to wait on".to_string(),
                 })
         }) {

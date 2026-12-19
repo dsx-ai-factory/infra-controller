@@ -425,9 +425,9 @@ impl LibvirtBackend {
     }
 
     async fn init(&mut self, state: Arc<SystemState<LibvirtCallbacks>>) -> eyre::Result<()> {
-        let controlled_system = state.controlled_system().ok_or(eyre::eyre!(
-            "libvirt backend has no controlled ComputerSystem"
-        ))?;
+        let controlled_system = state
+            .controlled_system()
+            .ok_or_else(|| eyre::eyre!("libvirt backend has no controlled ComputerSystem"))?;
         let applied = AppliedState::from(controlled_system);
         self.apply_persistent_boot_selection(applied.persistent_boot_selection)
             .await?;
