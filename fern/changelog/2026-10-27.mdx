@@ -265,3 +265,13 @@ A Site that changed the value for Machines and Instances changes the page size o
 The Site Agent reduces Expected Machine, Expected Switch, and Expected Power Shelf page sizes to fit the Temporal payload budget when it can split the page. A single item or a page carrying the site-wide ID list can still exceed the budget.
 
 If a Core read fails before any data page is published, the Site Agent makes a best-effort attempt to send `FAILED` to Cloud and returns the Core error. Data-page publishing uses the two-minute activity deadline. The failure notification has a separate 30-second timeout. Pages start at up to 100 items, with no configuration required.
+
+### BMC Driver Platform is the default BMC backend
+
+Starting with NICo v2.6 ([PR #10751](https://github.com/dsx-ai-factory/infra-controller/pull/10751)), `bmc_backend` defaults to `"drivers"`, so migrated BMC operations use the [BMC Driver Platform](../../docs/architecture/redfish/bmc_driver_platform.md) instead of the deprecated `libredfish` backend. Operations that have not migrated use `libredfish` under either setting. NICo v2.5 defaults to `"libredfish"`. A site can set `bmc_backend = "libredfish"` to keep the deprecated backend during the migration to the BMC Driver Platform. Once the migration is complete, NICo will remove `libredfish` and the temporary `bmc_backend` configuration key.
+
+#### Before upgrading
+
+The NICo Helm chart does not set `bmc_backend`. An upgrade to NICo v2.6 switches a site to `"drivers"` only when no configuration layer sets it: the base TOML, the site TOML, or `CARBIDE_API_BMC_BACKEND`. Preview driver selection before you switch to `"drivers"`. Before upgrading production, verify BMC connectivity and exercise affected operations, such as reading the host power state, in a test deployment with `bmc_backend = "drivers"`. Ordinary driver connections require an explored endpoint whose stored report includes `service_root`. For proxy, session, and direct-connectivity requirements, refer to [Prerequisites and Behavioral Differences](../../docs/configuration/bmc-drivers.md#prerequisites-and-behavioral-differences). For the preview procedure, refer to [Previewing Driver Selection Before Switching](../../docs/configuration/bmc-drivers.md#previewing-driver-selection-before-switching).
+
+To keep the previous behavior, set `CARBIDE_API_BMC_BACKEND=libredfish` before upgrading to NICo v2.6 if your deployment uses that environment override. Otherwise, set `bmc_backend = "libredfish"` at the top level of the site TOML. Refer to [Configuring BMC Drivers](../../docs/configuration/bmc-drivers.md#site-configuration).
