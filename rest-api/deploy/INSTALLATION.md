@@ -268,7 +268,7 @@ kubectl exec -i -n nico-rest deployment/keycloak -- \
   --password-stdin < /path/to/keycloak-admin-password
 ```
 
-Add `--admin-user <name>` before `--password-stdin` when the admin user is not the one in the Deployment. To assign the scopes with `kcadm.sh` instead, follow [Client Scopes in an Existing Realm](../../docs/manuals/upgrade.md#client-scopes-in-an-existing-realm), using `nico-dev` and `nico-api` in place of `nico` and `nico-rest`.
+Add `--admin-user <name>` before `--password-stdin` when the admin user is not the one in the Deployment.
 
 ---
 

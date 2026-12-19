@@ -808,52 +808,6 @@ kubectl exec -i -n nico-rest deployment/keycloak -- \
 
 Add `--admin-user <name>` before `--password-stdin` for another admin user.
 
-To assign the scopes by hand instead, [open an admin session](../configuration/tenant-management-keycloak.md#opening-an-admin-session) and use `kcadm`. List the clients that need `service_account`:
-
-```bash
-/opt/keycloak/bin/kcadm.sh get clients -r nico \
-  --fields clientId,serviceAccountsEnabled --format csv --noquotes | grep ',true$'
-```
-
-For each listed client, make `service_account` a default scope. Set `CLIENT_ID`, then run the whole block:
-
-```bash
-CLIENT_ID=ncx-service
-
-CLIENT_UUID=$(/opt/keycloak/bin/kcadm.sh get clients -r nico \
-  -q clientId="$CLIENT_ID" --fields id --format csv --noquotes)
-SCOPE_UUID=$(/opt/keycloak/bin/kcadm.sh get client-scopes -r nico \
-  --fields id,name --format csv --noquotes | grep ',service_account$' | cut -d, -f1)
-/opt/keycloak/bin/kcadm.sh delete \
-  "clients/$CLIENT_UUID/optional-client-scopes/$SCOPE_UUID" -r nico
-/opt/keycloak/bin/kcadm.sh update \
-  "clients/$CLIENT_UUID/default-client-scopes/$SCOPE_UUID" -r nico
-```
-
-The `delete` comes first because Keycloak ignores a default assignment, without an error, while the client holds the scope as optional. The `delete` removes the scope from the client whichever list holds it, so always run the `update` after it.
-
-Then assign `kc-admin-api` to `nico-rest` as an optional scope. This block sets both variables again, so it does not depend on the previous one:
-
-```bash
-CLIENT_UUID=$(/opt/keycloak/bin/kcadm.sh get clients -r nico \
-  -q clientId=nico-rest --fields id --format csv --noquotes)
-SCOPE_UUID=$(/opt/keycloak/bin/kcadm.sh get client-scopes -r nico \
-  --fields id,name --format csv --noquotes | grep ',kc-admin-api$' | cut -d, -f1)
-/opt/keycloak/bin/kcadm.sh update \
-  "clients/$CLIENT_UUID/optional-client-scopes/$SCOPE_UUID" -r nico
-```
-
-Keycloak ignores this assignment when `nico-rest` already holds `kc-admin-api` as a default scope. `nico-rest-api` gets its Admin API token either way.
-
-To check a client, list both of its scope lists:
-
-```bash
-/opt/keycloak/bin/kcadm.sh get "clients/$CLIENT_UUID/default-client-scopes" -r nico \
-  --fields name --format csv --noquotes
-/opt/keycloak/bin/kcadm.sh get "clients/$CLIENT_UUID/optional-client-scopes" -r nico \
-  --fields name --format csv --noquotes
-```
-
 `nico-rest-api` requests `kc-admin-api` only for the token it uses to look up identity providers. The tokens Keycloak issues for user logins through `nico-rest` carry neither that scope nor the Admin API audience. The Admin API also requires a `realm-management` role, which the bundled realm does not grant to `nico-rest`. Email login needs the `nico-rest-api` image of the same release, because an earlier image does not request the scope.
 
 #### Changed Behavior
