@@ -85,6 +85,7 @@ func TracingInterceptor() (interceptor.Interceptor, error) {
 		return nil, nil
 	}
 
+	// The first interceptor we define here is for all workflows except cron.
 	options := opentelemetry.TracerOptions{
 		TextMapPropagator: otel.GetTextMapPropagator(),
 		// Open workflows carry the tracing header written under the previous
@@ -97,7 +98,8 @@ func TracingInterceptor() (interceptor.Interceptor, error) {
 		return nil, fmt.Errorf("failed to create Temporal tracing interceptor: %w", err)
 	}
 
-	// Temporal copies the start header to every run of a cron, so all runs
+	// The second interceptor we define here is only for cron workflows.
+	// NOTE: Temporal copies the start header to every run of a cron, so all runs
 	// would otherwise join the trace of the span that registered it. Clear the
 	// run span's parent rather than pass trace.WithNewRoot: a tracer without a
 	// recording provider ignores that option and would forward the stored
@@ -115,17 +117,17 @@ func TracingInterceptor() (interceptor.Interceptor, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to create Temporal cron tracing interceptor: %w", err)
 	}
-	return &tracingInterceptor{Interceptor: otelInterceptor, cron: cronInterceptor}, nil
+	return &tracingMultiInterceptor{Interceptor: otelInterceptor, cron: cronInterceptor}, nil
 }
 
-// tracingInterceptor routes cron workflow runs to the interceptor that starts
+// tracingMultiInterceptor routes cron workflow runs to the interceptor that starts
 // a new trace per run.
-type tracingInterceptor struct {
+type tracingMultiInterceptor struct {
 	interceptor.Interceptor
 	cron interceptor.WorkerInterceptor
 }
 
-func (t *tracingInterceptor) InterceptWorkflow(ctx workflow.Context, next interceptor.WorkflowInboundInterceptor) interceptor.WorkflowInboundInterceptor {
+func (t *tracingMultiInterceptor) InterceptWorkflow(ctx workflow.Context, next interceptor.WorkflowInboundInterceptor) interceptor.WorkflowInboundInterceptor {
 	if workflow.GetInfo(ctx).CronSchedule != "" {
 		return t.cron.InterceptWorkflow(ctx, next)
 	}
