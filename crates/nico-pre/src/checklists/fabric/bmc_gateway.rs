@@ -39,9 +39,9 @@ use crate::probe::{self, Runner, Target};
 use crate::sitedef::SiteDef;
 
 /// Echo requests per gateway; one reply is enough.
-const COUNT: &str = "3";
+const COUNT: u64 = 3;
 /// Seconds `ping` waits for each reply.
-const WAIT: &str = "2";
+const WAIT: u64 = 2;
 
 pub(super) fn run(ctx: &Ctx) -> eyre::Result<Outcome> {
     check(ctx.sd, &probe::shared())
@@ -49,9 +49,7 @@ pub(super) fn run(ctx: &Ctx) -> eyre::Result<Outcome> {
 
 /// Seconds of one gateway's probe: every echo request waits for its reply when the gateway is
 /// silent, and the script runs the gateways one after the other.
-const PER_GATEWAY_SECONDS: u64 = (COUNT_N * WAIT_N) + 2;
-const COUNT_N: u64 = 3;
-const WAIT_N: u64 = 2;
+const PER_GATEWAY_SECONDS: u64 = (COUNT * WAIT) + 2;
 
 /// The runner for a script that pings `gateways` gateways one after the other: its own timeout,
 /// or the time that many silent gateways need when that is longer, so silence ends as a warning
@@ -390,12 +388,10 @@ mod tests {
         });
     }
 
-    /// The deadline of a read that pings many gateways grows with them, a longer one of the runner
-    /// is kept, and the per-gateway figures are the script's own.
+    /// The deadline of a read that pings many gateways grows with them, and a longer one of the
+    /// runner is kept.
     #[test]
     fn the_deadline_grows_with_the_gateways() {
-        assert_eq!(COUNT.parse::<u64>().unwrap(), COUNT_N);
-        assert_eq!(WAIT.parse::<u64>().unwrap(), WAIT_N);
         let default = Runner::default();
         // Sixteen silent gateways take about 16 x 6 s: over the default deadline of 30 s.
         let many = with_budget(&default, 16, false).timeout();

@@ -141,7 +141,7 @@ fn dpu_cluster_pairs(sd: &SiteDef, vip: IpAddr) -> Vec<Pair> {
 }
 
 /// An address of the prefix other than its gateway, to ask the kernel about.
-pub(super) fn probe_address(prefix: &IpNet, gateway: Option<IpAddr>) -> Option<IpAddr> {
+fn probe_address(prefix: &IpNet, gateway: Option<IpAddr>) -> Option<IpAddr> {
     prefix.hosts().find(|a| Some(*a) != gateway)
 }
 
