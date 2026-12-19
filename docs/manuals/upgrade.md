@@ -770,14 +770,14 @@ The bundled `nico` realm has no identity provider, so it does not meet the condi
 
 #### Client Scopes in an Existing Realm
 
-Keycloak `26.8.3` reads two client scopes that the clients of a realm created on `24.0` might not have. `--import-realm` skips a realm that already exists, so `setup.sh` runs `helm-prereqs/keycloak/reconcile-client-scopes.sh` in the Keycloak pod after the rollout. The script assigns these default client scopes in the `nico` realm:
+Keycloak `26.8.3` reads two client scopes that the clients of a realm created on `24.0` might not have. `--import-realm` skips a realm that already exists, so `setup.sh` runs `helm-prereqs/keycloak/reconcile-client-scopes.sh` in the Keycloak pod after the rollout. The script assigns these client scopes in the `nico` realm:
 
 | Client scope | Assigned to | Effect without it |
 | --- | --- | --- |
-| `service_account` | Every client with service accounts enabled | Keycloak leaves the `client_id` claim out of the token of a client that requested no token before the upgrade, so `nico-rest-api` does not treat that client as a service account |
-| `kc-admin-api` | `nico-rest` | The Keycloak Admin API answers `nico-rest-api` with `401`, so email login through an identity provider fails |
+| `service_account` | Every client with service accounts enabled, as a default scope | Keycloak leaves the `client_id` claim out of the token of a client that requested no token before the upgrade, so `nico-rest-api` does not treat that client as a service account |
+| `kc-admin-api` | `nico-rest`, as an optional scope | `nico-rest-api` cannot get a token that the Keycloak Admin API accepts. The Admin API answers `401`, so email login through an identity provider fails |
 
-The script only adds scope assignments, so it is safe to run again. It logs in with `KC_BOOTSTRAP_ADMIN_PASSWORD` from the pod. If it fails, `setup.sh` prints a warning and continues, because Keycloak itself is running. To run it again:
+The script reads each assignment back and exits with a nonzero status if one is missing. Running it again changes nothing. Keycloak ignores a default assignment of a scope that a client holds as optional, so the script moves `service_account` from a client's optional scopes to its default scopes. A client that holds `kc-admin-api` as a default scope keeps it that way. The script logs in with `KC_BOOTSTRAP_ADMIN_PASSWORD` from the pod. If it fails, `setup.sh` prints a warning and continues, because Keycloak itself is running. To run it again:
 
 ```bash
 kubectl exec -n nico-rest deployment/keycloak -- \
@@ -791,21 +791,29 @@ The script cannot log in after an operator changed the admin password. In that c
   --fields clientId,serviceAccountsEnabled --format csv --noquotes | grep ',true$'
 ```
 
-Then assign a scope to a client. Run this for `service_account` on each listed client, then for `kc-admin-api` on `nico-rest`:
+Then assign a scope to a client. Run this as shown for each listed client. Then run it for `nico-rest` with `SCOPE=kc-admin-api` and `LIST=optional`:
 
 ```bash
 CLIENT_ID=ncx-service
 SCOPE=service_account
+LIST=default
 
 CLIENT_UUID=$(/opt/keycloak/bin/kcadm.sh get clients -r nico \
   -q clientId="$CLIENT_ID" --fields id --format csv --noquotes)
 SCOPE_UUID=$(/opt/keycloak/bin/kcadm.sh get client-scopes -r nico \
   --fields id,name --format csv --noquotes | grep ",$SCOPE\$" | cut -d, -f1)
 /opt/keycloak/bin/kcadm.sh update \
-  "clients/$CLIENT_UUID/default-client-scopes/$SCOPE_UUID" -r nico
+  "clients/$CLIENT_UUID/$LIST-client-scopes/$SCOPE_UUID" -r nico
 ```
 
-With `kc-admin-api` as a default scope, every token Keycloak issues to `nico-rest` carries that scope and the Admin API audience. The Admin API still requires a `realm-management` role, which the bundled realm does not grant to `nico-rest`.
+Keycloak ignores that assignment without an error when the client already holds the scope in its other list. To move `service_account` from optional to default, remove the optional assignment first:
+
+```bash
+/opt/keycloak/bin/kcadm.sh delete \
+  "clients/$CLIENT_UUID/optional-client-scopes/$SCOPE_UUID" -r nico
+```
+
+`nico-rest-api` requests `kc-admin-api` only for the token it uses to look up identity providers. The tokens Keycloak issues for user logins through `nico-rest` carry neither that scope nor the Admin API audience. The Admin API also requires a `realm-management` role, which the bundled realm does not grant to `nico-rest`. Email login needs the `nico-rest-api` image of the same release, because an earlier image does not request the scope.
 
 #### Changed Behavior
 
@@ -825,7 +833,7 @@ The reconcile step covers a realm that already exists. A Site that imports its o
 
 - Every client needs `basic`. Without it, the token has no `sub` claim, so `nico-rest-api` answers `401 Invalid authorization token, could not find subject ID in claim`.
 - A client with service accounts enabled needs `service_account`.
-- The client that `nico-rest-api` uses needs `kc-admin-api` for email login through an identity provider.
+- The client that `nico-rest-api` uses needs `kc-admin-api` in `optionalClientScopes` for email login through an identity provider.
 
 Compare the file with `helm-prereqs/keycloak/realm-configmap.yaml`.
 

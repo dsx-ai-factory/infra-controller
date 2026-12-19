@@ -71,10 +71,11 @@ data:
           },
           "defaultClientScopes": [
             "web-origins", "acr", "profile", "roles", "email",
-            "basic", "service_account", "kc-admin-api"
+            "basic", "service_account"
           ],
           "optionalClientScopes": [
-            "address", "phone", "offline_access", "microprofile-jwt"
+            "address", "phone", "offline_access", "microprofile-jwt",
+            "kc-admin-api"
           ],
           "protocolMappers": [
             {

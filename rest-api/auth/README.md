@@ -202,6 +202,10 @@ To use Keycloak as an identity provider, update the NICo REST API ConfigMap.
 - **Fully Qualified Domain Name (FQDN)** for your Keycloak instance
   - Example: `https://auth.nico.acme.com`
   - This URL must be accessible by both the API server and end users
+- **`kc-admin-api` client scope** on the `keycloak.clientID` client, for email login through an identity provider on Keycloak `26.8.2` and later
+  - `nico-rest-api` looks up the identity provider through the Keycloak Admin API, which accepts only a token with this scope
+  - Assign it as an optional scope. `nico-rest-api` requests it for that lookup only, so the tokens of user logins do not carry it
+  - A Keycloak older than `26.8.2` has no such scope and needs no change
 
 ### Ingress Security Requirements
 

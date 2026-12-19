@@ -116,7 +116,8 @@ The upgrade removes the `kc.org.domain` entry from every identity provider in th
 
 - The Keycloak Deployment uses the `Recreate` strategy, so Keycloak issues no tokens between the `24.0` pod stopping and the `26.8.3` pod becoming Ready.
 - Keycloak serves `/health/ready` and `/health/live` on the management port `9000`. Port `8080` answers them with `404`.
-- After the rollout, `setup.sh` assigns the `service_account` client scope to every client with service accounts enabled and the `kc-admin-api` client scope to `nico-rest` in the existing `nico` realm. Without `service_account`, a client that requested no token before the upgrade gets tokens without the `client_id` claim. Without `kc-admin-api`, email login through an identity provider fails.
+- After the rollout, `setup.sh` assigns client scopes in the existing `nico` realm. Every client with service accounts enabled gets `service_account` as a default scope. `nico-rest` gets `kc-admin-api` as an optional scope. Without `service_account`, a client that requested no token before the upgrade gets tokens without the `client_id` claim. Without `kc-admin-api`, email login through an identity provider fails.
+- `nico-rest-api` requests the `kc-admin-api` client scope for the token it uses to look up identity providers. It retries without the scope when Keycloak answers `invalid_scope`, as a Keycloak older than `26.8.2` does.
 - The token endpoint answers a wrong username or password with HTTP `400`, where Keycloak `24.0` answered with `401`.
 - `kcadm.sh` does not read a password from a heredoc or a pipe. Use the prompt or the `KC_CLI_PASSWORD` environment variable.
 - Keycloak rejects every update of a client whose `client.session.idle.timeout` or `client.session.max.lifespan` exceeds the realm's SSO timeouts, until the override is lowered.
@@ -128,7 +129,7 @@ The upgrade removes the `kc.org.domain` entry from every identity provider in th
 | Keycloak image | `quay.io/keycloak/keycloak:26.8.3` in `helm-prereqs/keycloak/deployment.yaml`. |
 | `KC_BOOTSTRAP_ADMIN_USERNAME`, `KC_BOOTSTRAP_ADMIN_PASSWORD` | Replace `KEYCLOAK_ADMIN` and `KEYCLOAK_ADMIN_PASSWORD` in the Keycloak Deployment. |
 | `helm-prereqs/keycloak/reconcile-client-scopes.sh` | New. `helm-prereqs/keycloak/setup.sh` runs it in the Keycloak pod to assign the client scopes above. |
-| Client `defaultClientScopes` in `helm-prereqs/keycloak/realm-configmap.yaml` | `nico-rest` and `ncx-service` gain `basic` and `service_account`. `nico-rest` also gains `kc-admin-api`. |
+| Client scopes in `helm-prereqs/keycloak/realm-configmap.yaml` | `nico-rest` and `ncx-service` gain `basic` and `service_account` in `defaultClientScopes`. `nico-rest` also gains `kc-admin-api` in `optionalClientScopes`. |
 
 ### Keycloak service accounts
 

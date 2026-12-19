@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"time"
 
@@ -53,7 +54,25 @@ type MockKeycloakServerConfig struct {
 	ValidCredentials map[string]string // username -> password
 	ValidTokens      map[string]bool   // token -> valid
 	ValidCodes       map[string]bool   // code -> valid
+	// AdminAPIScope selects how the server treats the kc-admin-api client scope.
+	AdminAPIScope MockAdminAPIScope
 }
+
+// MockAdminAPIScope is how the mock Keycloak server treats the kc-admin-api client scope
+// on a client credentials request.
+type MockAdminAPIScope int
+
+const (
+	// MockAdminAPIScopeIgnored issues the same token with and without the scope.
+	MockAdminAPIScopeIgnored MockAdminAPIScope = iota
+	// MockAdminAPIScopeOptional issues a token the identity provider endpoint accepts only
+	// to a request that names the scope, as Keycloak 26.8.2 and later do for a client that
+	// holds the scope as optional.
+	MockAdminAPIScopeOptional
+	// MockAdminAPIScopeUnknown answers invalid_scope to a request that names the scope, as
+	// Keycloak does for a client that does not hold it.
+	MockAdminAPIScopeUnknown
+)
 
 // DefaultMockServerConfig provides a standard configuration
 func DefaultMockServerConfig() MockKeycloakServerConfig {
@@ -147,9 +166,20 @@ func handleTokenEndpoint(res http.ResponseWriter, req *http.Request, config Mock
 	case "client_credentials":
 		if (clientID == "service-client" && clientSecret == "service-secret") ||
 			(clientID == "test-client" && clientSecret == "test-secret") {
+			scoped := slices.Contains(strings.Fields(req.Form.Get("scope")), AdminAPIScope)
 			res.Header().Set("Content-Type", "application/json")
+			if scoped && config.AdminAPIScope == MockAdminAPIScopeUnknown {
+				res.WriteHeader(http.StatusBadRequest)
+				_, _ = res.Write([]byte(`{"error":"invalid_scope","error_description":"Invalid scopes: kc-admin-api"}`))
+				return
+			}
+			accessToken := "service-access-token"
+			if !scoped && config.AdminAPIScope == MockAdminAPIScopeOptional {
+				// Not a valid token, so the identity provider endpoint rejects it.
+				accessToken = "unscoped-access-token"
+			}
 			res.WriteHeader(http.StatusOK)
-			_, _ = res.Write([]byte(`{"access_token":"service-access-token","expires_in":3600,"token_type":"Bearer"}`))
+			_, _ = fmt.Fprintf(res, `{"access_token":"%s","expires_in":3600,"token_type":"Bearer"}`, accessToken)
 		} else {
 			res.WriteHeader(http.StatusUnauthorized)
 		}

@@ -86,14 +86,14 @@ data:
             "roles",
             "email",
             "basic",
-            "service_account",
-            "kc-admin-api"
+            "service_account"
           ],
           "optionalClientScopes": [
             "address",
             "phone",
             "offline_access",
-            "microprofile-jwt"
+            "microprofile-jwt",
+            "kc-admin-api"
           ],
           "protocolMappers": [
             {
