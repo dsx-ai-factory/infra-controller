@@ -395,8 +395,12 @@ async fn replies(mock: &MockRmsApi, id: &str, inventory_fails: bool, job_fails: 
         Ok(inventory_reply(&[(id, "installed-v1")]))
     })
     .await;
-    mock.enqueue_compare_firmware_object(Ok(comparison_reply(id, "expected-v2")))
-        .await;
+    mock.enqueue_compare_firmware_object(Ok(comparison_with_inventory(
+        id,
+        "expected-v2",
+        "installed-v1",
+    )))
+    .await;
 
     mock.enqueue_get_job_status(if job_fails {
         Err(librms::RackManagerError::ApiInvocationError(
@@ -428,7 +432,7 @@ fn inventory_reply(nodes: &[(&str, &str)]) -> rms::BatchGetFirmwareInventoryResp
             .map(|(id, version)| rms::NodeFirmwareInventory {
                 node_id: (*id).into(),
                 firmware_list: vec![rms::FirmwareInventoryInfo {
-                    name: "BMC".into(),
+                    name: "MGX_FW_BMC_0".into(),
                     version: (*version).into(),
                     target: PRIVATE.into(),
                     ..Default::default()
@@ -464,6 +468,19 @@ fn comparison_reply(id: &str, version: &str) -> rms::CompareFirmwareObjectRespon
         }],
         ..Default::default()
     }
+}
+
+/// RMS names the installed member separately from its logical BMC selector.
+fn comparison_with_inventory(
+    id: &str,
+    expected: &str,
+    installed: &str,
+) -> rms::CompareFirmwareObjectResponse {
+    let mut reply = comparison_reply(id, expected);
+    let row = &mut reply.nodes[0].components[0];
+    row.installed_component = "MGX_FW_BMC_0".into();
+    row.installed_version = installed.into();
+    reply
 }
 
 /// Seeds credentials and a durable reference without invoking a firmware writer.
@@ -527,6 +544,7 @@ async fn component_firmware_details_wire_all_roles_and_preserve_independent_fail
     struct Case<'a> {
         name: &'static str,
         target: &'a TargetFixture,
+        include_expected_entry_indices: bool,
         inventory_fails: bool,
         manifest_fails: bool,
         job_fails: bool,
@@ -534,13 +552,25 @@ async fn component_firmware_details_wire_all_roles_and_preserve_independent_fail
     for Case {
         name,
         target,
+        include_expected_entry_indices,
         inventory_fails,
         manifest_fails,
         job_fails,
     } in [
+        // Existing callers receive the same inventory and comparisons with no
+        // index, even when the two readers name the same installed member.
+        Case {
+            name: "compute with default request",
+            target: &host,
+            include_expected_entry_indices: false,
+            inventory_fails: false,
+            manifest_fails: false,
+            job_fails: false,
+        },
         Case {
             name: "compute",
             target: &host,
+            include_expected_entry_indices: true,
             inventory_fails: false,
             manifest_fails: false,
             job_fails: false,
@@ -548,6 +578,7 @@ async fn component_firmware_details_wire_all_roles_and_preserve_independent_fail
         Case {
             name: "switch",
             target: &switch,
+            include_expected_entry_indices: true,
             inventory_fails: false,
             manifest_fails: false,
             job_fails: false,
@@ -555,6 +586,7 @@ async fn component_firmware_details_wire_all_roles_and_preserve_independent_fail
         Case {
             name: "shelf",
             target: &shelf,
+            include_expected_entry_indices: true,
             inventory_fails: false,
             manifest_fails: false,
             job_fails: false,
@@ -562,6 +594,7 @@ async fn component_firmware_details_wire_all_roles_and_preserve_independent_fail
         Case {
             name: "installed failure",
             target: &host,
+            include_expected_entry_indices: true,
             inventory_fails: true,
             manifest_fails: false,
             job_fails: false,
@@ -569,6 +602,7 @@ async fn component_firmware_details_wire_all_roles_and_preserve_independent_fail
         Case {
             name: "expected failure",
             target: &host,
+            include_expected_entry_indices: true,
             inventory_fails: false,
             manifest_fails: true,
             job_fails: false,
@@ -576,6 +610,7 @@ async fn component_firmware_details_wire_all_roles_and_preserve_independent_fail
         Case {
             name: "backend failure",
             target: &host,
+            include_expected_entry_indices: true,
             inventory_fails: false,
             manifest_fails: false,
             job_fails: true,
@@ -595,6 +630,7 @@ async fn component_firmware_details_wire_all_roles_and_preserve_independent_fail
         let (response, logs) = capture_logs_async(api.get_component_firmware_details(
             Request::new(rpc::GetComponentFirmwareDetailsRequest {
                 target: Some(target.target.clone()),
+                include_expected_entry_indices,
             }),
         ))
         .await;
@@ -638,6 +674,11 @@ async fn component_firmware_details_wire_all_roles_and_preserve_independent_fail
                 panic!("{name}: readable member")
             };
             assert_eq!(component.version.as_deref(), Some("installed-v1"));
+            assert_eq!(
+                rows.entries[0].expected_entry_index,
+                (include_expected_entry_indices && !manifest_fails).then_some(0),
+                "{name}"
+            );
             assert!(actual.observed_at.is_some());
         }
         let desired = entry.desired.as_ref().unwrap();
@@ -721,13 +762,15 @@ async fn component_firmware_details_wire_all_roles_and_preserve_independent_fail
             "{name}"
         );
         let installed = mock.batch_get_firmware_inventory_calls().await;
+        assert_eq!(installed.len(), 1, "{name}");
         assert_eq!(
             installed[0].nodes.as_ref().unwrap().nodes[0].node_id,
             target.id,
             "{name}"
         );
+        let compared = mock.compare_firmware_object_calls().await;
+        assert_eq!(compared.len(), usize::from(!manifest_fails), "{name}");
         if !manifest_fails {
-            let compared = mock.compare_firmware_object_calls().await;
             assert_eq!(
                 compared[0].nodes.as_ref().unwrap().nodes[0].node_id,
                 target.id,
@@ -781,8 +824,20 @@ async fn component_firmware_details_wire_all_roles_and_preserve_independent_fail
         .await;
     mock.enqueue_batch_get_firmware_inventory(Ok(inventory))
         .await;
-    let mut compared = comparison_reply(&host.id, "expected-first");
-    let second = comparison_reply(&second_host.id, "expected-second");
+    // The first node's comparison quotes an old version of its BMC. Only the
+    // second node matches, and its preceding BIOS row has no installed member.
+    let mut compared = comparison_with_inventory(&host.id, "expected-first", "previous-first");
+    let mut second =
+        comparison_with_inventory(&second_host.id, "expected-second", "installed-second");
+    second.nodes[0].components.insert(
+        0,
+        rms::FirmwareManifestComponentComparison {
+            component: "BIOS".into(),
+            proposed_version: "expected-bios".into(),
+            status: rms::FirmwareComparisonStatus::Missing as i32,
+            ..Default::default()
+        },
+    );
     compared
         .response
         .as_mut()
@@ -813,6 +868,7 @@ async fn component_firmware_details_wire_all_roles_and_preserve_independent_fail
                 host.id.parse()?,
             ],
         })),
+        include_expected_entry_indices: true,
     };
 
     let response = api
@@ -837,9 +893,15 @@ async fn component_firmware_details_wire_all_roles_and_preserve_independent_fail
             host.id.clone()
         ]
     );
-    for (index, target, installed, expected) in [
-        (0, &second_host, "installed-second", "expected-second"),
-        (2, &host, "installed-first", "expected-first"),
+    for (index, target, installed, linked_index, expected) in [
+        (
+            0,
+            &second_host,
+            "installed-second",
+            Some(1),
+            &["expected-bios", "expected-second"][..],
+        ),
+        (2, &host, "installed-first", None, &["expected-first"][..]),
     ] {
         let entry = &response.entries[index];
         let Some(Installed::Inventory(inventory)) = &entry.actual.as_ref().unwrap().result else {
@@ -851,10 +913,17 @@ async fn component_firmware_details_wire_all_roles_and_preserve_independent_fail
             panic!("healthy installed member {index}")
         };
         assert_eq!(component.version.as_deref(), Some(installed));
+        assert_eq!(inventory.entries[0].expected_entry_index, linked_index);
         let Some(Expected::Comparisons(rows)) = &entry.desired.as_ref().unwrap().result else {
             panic!("healthy expected slot {index}")
         };
-        assert_eq!(rows.entries[0].proposed_version.as_deref(), Some(expected));
+        assert_eq!(
+            rows.entries
+                .iter()
+                .map(|row| row.proposed_version.as_deref().unwrap())
+                .collect::<Vec<_>>(),
+            expected
+        );
         let jobs = &entry
             .actions
             .as_ref()
@@ -904,6 +973,8 @@ async fn component_firmware_details_wire_all_roles_and_preserve_independent_fail
 
     assert_eq!(fetcher.calls.load(Ordering::SeqCst), 1);
     assert_eq!(mock.get_job_status_calls().await.len(), 2);
+    assert_eq!(mock.batch_get_firmware_inventory_calls().await.len(), 2);
+    assert_eq!(mock.compare_firmware_object_calls().await.len(), 1);
 
     // Deleting this owner removes its profile context and prevents another
     // fetch while the host's independent saved request remains visible.
@@ -914,6 +985,7 @@ async fn component_firmware_details_wire_all_roles_and_preserve_independent_fail
     let response = api
         .get_component_firmware_details(Request::new(rpc::GetComponentFirmwareDetailsRequest {
             target: Some(host.target),
+            ..Default::default()
         }))
         .await?
         .into_inner();
@@ -1001,6 +1073,7 @@ async fn component_firmware_details_reject_unowned_and_ineligible_targets(
         let response = api
             .get_component_firmware_details(Request::new(rpc::GetComponentFirmwareDetailsRequest {
                 target: Some(member.target.clone()),
+                ..Default::default()
             }))
             .await?
             .into_inner();
@@ -1029,6 +1102,7 @@ async fn component_firmware_details_reject_unowned_and_ineligible_targets(
     let response = api
         .get_component_firmware_details(Request::new(rpc::GetComponentFirmwareDetailsRequest {
             target: Some(target.target.clone()),
+            ..Default::default()
         }))
         .await?
         .into_inner();
@@ -1061,6 +1135,7 @@ async fn component_firmware_details_reject_unowned_and_ineligible_targets(
         let response = api
             .get_component_firmware_details(Request::new(rpc::GetComponentFirmwareDetailsRequest {
                 target: Some(target.target.clone()),
+                ..Default::default()
             }))
             .await?
             .into_inner();
@@ -1163,6 +1238,7 @@ async fn component_firmware_details_reject_unowned_and_ineligible_targets(
         let eligible = api
             .get_component_firmware_details(Request::new(rpc::GetComponentFirmwareDetailsRequest {
                 target: Some(member.target.clone()),
+                ..Default::default()
             }))
             .await?
             .into_inner();
@@ -1226,6 +1302,7 @@ async fn component_firmware_details_reject_unowned_and_ineligible_targets(
                 .get_component_firmware_details(Request::new(
                     rpc::GetComponentFirmwareDetailsRequest {
                         target: Some(member.target.clone()),
+                        ..Default::default()
                     },
                 ))
                 .await?
@@ -1308,6 +1385,7 @@ async fn component_firmware_details_validate_before_external_work(
                         .collect(),
                 })
             }),
+            ..Default::default()
         });
         if let Some(timeout) = timeout {
             request
@@ -1357,8 +1435,8 @@ async fn component_firmware_details_validate_before_external_work(
     Ok(())
 }
 
-/// Standalone inventory must use the direct pool even at a proxied site. The
-/// configured default comes from the runtime overlay, not the installed version.
+/// Standalone hosts read inventory directly and use the runtime catalog for
+/// defaults. An anonymous report must identify the same BMC before linking them.
 #[crate::sqlx_test]
 async fn component_firmware_details_use_direct_core_and_effective_host_defaults(
     pool: sqlx::PgPool,
@@ -1369,6 +1447,7 @@ async fn component_firmware_details_use_direct_core_and_effective_host_defaults(
     use model::firmware::{
         Firmware, FirmwareComponent, FirmwareComponentType, FirmwareEntry, HostFirmwareConfig,
     };
+    use model::site_explorer::{EndpointExplorationReport, EthernetInterface, Manager};
     let env = create_test_env(pool.clone()).await;
     let mut config = firmware_config();
     let rack = RackId::new("standalone-fixture");
@@ -1395,7 +1474,8 @@ async fn component_firmware_details_use_direct_core_and_effective_host_defaults(
     capabilities.compute.count = 0;
     capabilities.switch.count = 0;
     capabilities.power_shelf.count = 0;
-    let component = |version: &str| FirmwareComponent {
+    let component = |version: &str, selector: &str| FirmwareComponent {
+        current_version_reported_as: Some(regex::Regex::new(selector).unwrap()),
         known_firmware: vec![FirmwareEntry {
             version: version.into(),
             default: true,
@@ -1408,7 +1488,10 @@ async fn component_firmware_details_use_direct_core_and_effective_host_defaults(
         Firmware {
             vendor: bmc_vendor::BMCVendor::Dell,
             model: "standalone-model".into(),
-            components: HashMap::from([(FirmwareComponentType::Bmc, component("static-default"))]),
+            components: HashMap::from([(
+                FirmwareComponentType::Bmc,
+                component("static-default", "^old-bmc$"),
+            )]),
             ..Default::default()
         },
     )]);
@@ -1416,23 +1499,32 @@ async fn component_firmware_details_use_direct_core_and_effective_host_defaults(
     let ip = db::machine_interface_address::find_for_interface(&mut txn, target.bmc_interface)
         .await?[0]
         .address;
-    db::explored_endpoints::insert(
-        ip,
-        &model::site_explorer::EndpointExplorationReport {
-            vendor: Some(bmc_vendor::BMCVendor::Dell),
-            model: Some("standalone-model".into()),
+    // Ordinary host reports can lack a machine ID. Their Redfish Manager
+    // lists the management interfaces separately from the host's data ports.
+    let anonymous_report = |reported_mac| EndpointExplorationReport {
+        vendor: Some(bmc_vendor::BMCVendor::Dell),
+        model: Some("standalone-model".into()),
+        managers: vec![Manager {
+            id: "BMC".into(),
+            ethernet_interfaces: vec![EthernetInterface {
+                mac_address: reported_mac,
+                ..Default::default()
+            }],
             ..Default::default()
-        },
-        false,
-        &mut txn,
-    )
-    .await?;
+        }],
+        ..Default::default()
+    };
+    db::explored_endpoints::insert(ip, &anonymous_report(Some(target.mac)), false, &mut txn)
+        .await?;
     db::host_firmware_config::upsert(
         &mut txn,
         &HostFirmwareConfig {
             vendor: bmc_vendor::BMCVendor::Dell,
             model: "standalone-model".into(),
-            components: HashMap::from([(FirmwareComponentType::Bmc, component("runtime-default"))]),
+            components: HashMap::from([(
+                FirmwareComponentType::Bmc,
+                component("runtime-default", "^BMC_Firmware$"),
+            )]),
             ..Default::default()
         },
     )
@@ -1442,7 +1534,7 @@ async fn component_firmware_details_use_direct_core_and_effective_host_defaults(
     direct.set_enforce_auth(true);
     direct.seed_user("firmware-reader", "private-password");
     direct.set_resource("/redfish/v1/UpdateService/FirmwareInventory", serde_json::json!({
-        "Members@odata.count": 1, "Members": [{"@odata.id": "/redfish/v1/UpdateService/FirmwareInventory/BMC_Firmware"}]
+        "Members@odata.count": 1, "Members": [{"@odata.id": "/redfish/v1/UpdateService/FirmwareInventory/listed-bmc"}]
     }));
     let general = Arc::new(RedfishSim::default());
     general.set_create_client_error("general pool must not serve standalone firmware");
@@ -1454,15 +1546,28 @@ async fn component_firmware_details_use_direct_core_and_effective_host_defaults(
     let response = api
         .get_component_firmware_details(Request::new(rpc::GetComponentFirmwareDetailsRequest {
             target: Some(target.target.clone()),
+            include_expected_entry_indices: true,
         }))
         .await?
         .into_inner();
 
     let entry = &response.entries[0];
-    assert!(matches!(
-        entry.actual.as_ref().unwrap().result,
-        Some(Installed::Inventory(_))
-    ));
+    let Some(Installed::Inventory(inventory)) = &entry.actual.as_ref().unwrap().result else {
+        panic!("standalone Redfish inventory")
+    };
+    let [member] = inventory.entries.as_slice() else {
+        panic!("one Redfish member")
+    };
+    // Only the persisted selector matches the BMC member's returned Id. The
+    // lookup ID from the collection is independently visible to callers.
+    let Some(rpc::component_firmware_inventory_entry::Result::Component(component)) =
+        &member.result
+    else {
+        panic!("readable Redfish member")
+    };
+    assert_eq!(component.id.as_deref(), Some("BMC_Firmware"));
+    assert_eq!(member.inventory_id.as_deref(), Some("listed-bmc"));
+    assert_eq!(member.expected_entry_index, Some(0));
     assert_eq!(
         entry.actual.as_ref().unwrap().source,
         Some(rpc::ComponentFirmwareSource::Redfish as i32)
@@ -1507,11 +1612,52 @@ async fn component_firmware_details_use_direct_core_and_effective_host_defaults(
     assert!(mock.batch_get_firmware_inventory_calls().await.is_empty());
     assert_eq!(fetcher.calls.load(Ordering::SeqCst), 0);
 
+    // Keep the IP, vendor, model, and live inventory fixed. In each case only
+    // the index should disappear, leaving both collections available in full.
+    let mut unlinked_inventory = inventory.clone();
+    unlinked_inventory.entries[0].expected_entry_index = None;
+    let unlinked = Some(Installed::Inventory(unlinked_inventory));
+    let cases = [
+        ("matching BMC with opt-in off", Some(target.mac), false),
+        (
+            "previous BMC at the same IP",
+            Some(MacAddress::new([2, 0, 0, 0, 0, 71])),
+            true,
+        ),
+        ("report without a management MAC", None, true),
+    ];
+    let expected_live_reads = 1 + cases.len();
+    for (reason, reported_mac, include_expected_entry_indices) in cases {
+        sqlx::query("UPDATE explored_endpoints SET exploration_report = $1 WHERE address = $2")
+            .bind(sqlx::types::Json(anonymous_report(reported_mac)))
+            .bind(ip)
+            .execute(api.pg_pool())
+            .await?;
+        let response = api
+            .get_component_firmware_details(Request::new(rpc::GetComponentFirmwareDetailsRequest {
+                target: Some(target.target.clone()),
+                include_expected_entry_indices,
+            }))
+            .await?
+            .into_inner();
+        let [observed] = response.entries.as_slice() else {
+            panic!("{reason}: one standalone host")
+        };
+        assert_eq!(
+            observed.actual.as_ref().unwrap().result,
+            unlinked,
+            "{reason}"
+        );
+        assert_eq!(observed.desired, entry.desired, "{reason}");
+    }
+    assert_eq!(direct.create_client_calls().len(), expected_live_reads);
+
     let configured_manager = api.component_manager.take();
 
     let disabled = api
         .get_component_firmware_details(Request::new(rpc::GetComponentFirmwareDetailsRequest {
             target: Some(target.target.clone()),
+            ..Default::default()
         }))
         .await?
         .into_inner();
@@ -1539,7 +1685,7 @@ async fn component_firmware_details_use_direct_core_and_effective_host_defaults(
             .code,
         rpc::ComponentFirmwareErrorCode::Disabled as i32
     );
-    assert_eq!(direct.create_client_calls().len(), 1);
+    assert_eq!(direct.create_client_calls().len(), expected_live_reads);
     api.component_manager = configured_manager;
 
     // These host lifecycle states are distinct from a switch/shelf deletion
@@ -1558,6 +1704,7 @@ async fn component_firmware_details_use_direct_core_and_effective_host_defaults(
         let response = api
             .get_component_firmware_details(Request::new(rpc::GetComponentFirmwareDetailsRequest {
                 target: Some(target.target.clone()),
+                ..Default::default()
             }))
             .await?
             .into_inner();
@@ -1577,9 +1724,38 @@ async fn component_firmware_details_use_direct_core_and_effective_host_defaults(
         assert!(
             matches!(response.entries[0].desired.as_ref().unwrap().result, Some(Expected::Error(ref error)) if error.code == rpc::ComponentFirmwareErrorCode::Ineligible as i32)
         );
-        assert_eq!(direct.create_client_calls().len(), 1);
+        assert_eq!(direct.create_client_calls().len(), expected_live_reads);
     }
     Ok(())
+}
+
+/// Let ready sections finish before expiring the caller's clock, then allow
+/// cooperative stream wakeups without advancing to any later backend timeout.
+async fn finish_at_caller_deadline<T>(
+    read: impl Future<Output = T>,
+    deadline: tokio::time::Instant,
+) -> T {
+    tokio::pin!(read);
+    tokio::time::pause();
+    tokio::select! {
+        _ = &mut read => panic!("gated firmware read completed before caller expiry"),
+        _ = tokio::time::sleep_until(deadline - Duration::from_secs(1)) => {}
+    }
+    let before_expiry = tokio::time::Instant::now();
+    assert!(before_expiry < deadline);
+
+    // Tokio rounds timers to milliseconds. Cross that boundary explicitly
+    // and check that collecting the expired sections takes no virtual time.
+    let checkpoint = deadline + Duration::from_millis(1);
+    tokio::time::advance(checkpoint - before_expiry).await;
+    let response = tokio::time::timeout(Duration::from_millis(1), &mut read).await;
+    let finished = tokio::time::Instant::now();
+    tokio::time::resume();
+    assert_eq!(
+        finished, checkpoint,
+        "firmware read waited past caller expiry"
+    );
+    response.expect("caller expiry must finish the gated firmware read")
 }
 
 /// Caller drop and earlier caller expiry cancel owned hardware/comparison futures;
@@ -1630,6 +1806,7 @@ async fn component_firmware_details_own_pending_reads_and_preserve_completed_sec
         let started = tokio::time::Instant::now();
         let mut input = Request::new(rpc::GetComponentFirmwareDetailsRequest {
             target: Some(target.target.clone()),
+            ..Default::default()
         });
         if expires {
             input.extensions_mut().insert(RequestReceivedAt(started));
@@ -1640,31 +1817,14 @@ async fn component_firmware_details_own_pending_reads_and_preserve_completed_sec
             arrival = tokio::time::timeout(Duration::from_secs(10), async { inventory_arrived.await.unwrap(); comparison_arrived.await.unwrap(); job_arrived.await.unwrap(); }) => arrival.expect("all passive readers reached gates"),
             reply = &mut request => panic!("{name}: read completed before reader gates: {reply:?}"),
         }
-        // Release only the job read and drive its ready reply before expiring
-        // the other sections. The later assertion proves retained completion,
-        // not a race between the job poll and the caller deadline.
+        // Let the job finish while both hardware readers stay at their gates.
         job_release.send(()).expect("release job status");
-        assert!(futures::poll!(&mut request).is_pending());
 
         if expires {
-            tokio::time::pause();
-            let paused_at = tokio::time::Instant::now();
-            tokio::time::advance(Duration::from_secs(16)).await;
-            // Poll once: awaiting here could auto-advance to the backend's
-            // later 30-second timeout and conceal a lost caller deadline.
-            let std::task::Poll::Ready(response) = futures::poll!(&mut request) else {
-                panic!("caller expiry must already have completed the public read")
-            };
-            assert_eq!(
-                tokio::time::Instant::now(),
-                paused_at + Duration::from_secs(16)
-            );
-            assert!(
-                tokio::time::Instant::now() - started < Duration::from_secs(30),
-                "backend-local budgets have not expired"
-            );
-            tokio::time::resume();
-            let response = response?.into_inner();
+            let response =
+                finish_at_caller_deadline(&mut request, started + Duration::from_secs(15))
+                    .await?
+                    .into_inner();
 
             let entry = &response.entries[0];
             assert!(
@@ -1690,6 +1850,101 @@ async fn component_firmware_details_own_pending_reads_and_preserve_completed_sec
         assert!(comparison_release.is_closed(), "{name}");
         assert!(mock.apply_firmware_object_calls().await.is_empty());
     }
+    Ok(())
+}
+
+/// A later rack can exhaust the shared deadline after an earlier rack's
+/// comparison and inventory both succeeded. The earlier link remains usable.
+#[crate::sqlx_test]
+async fn component_firmware_details_keep_completed_rack_links_at_the_shared_deadline(
+    pool: sqlx::PgPool,
+) -> TestResult {
+    let env = create_test_env(pool.clone()).await;
+    let mut config = firmware_config();
+    let caps = &mut config
+        .rack_profiles
+        .rack_profiles
+        .get_mut(TEST_RMS_RACK_PROFILE_ID)
+        .unwrap()
+        .rack_capabilities;
+    caps.compute.count = 1;
+    caps.switch.count = 0;
+    caps.power_shelf.count = 0;
+    let first_rack = RackId::new("firmware-deadline-a");
+    let later_rack = RackId::new("firmware-deadline-b");
+    let mut txn = pool.txn_begin().await?;
+    for rack in [&first_rack, &later_rack] {
+        TestRackDbBuilder::new()
+            .with_rack_id(rack.clone())
+            .persist(&mut txn)
+            .await?;
+    }
+    txn.commit().await?;
+    let first = seed_target(&pool, &first_rack, Role::Compute, 68).await?;
+    let later = seed_target(&pool, &later_rack, Role::Compute, 69).await?;
+    let mock = Arc::new(MockRmsApi::new());
+    let inventory = inventory_reply(&[(&first.id, "installed-a"), (&later.id, "installed-b")]);
+    for target in [&first, &later] {
+        seed_credentials_and_tracking(&env, &pool, target).await?;
+        mock.enqueue_batch_get_firmware_inventory(Ok(inventory.clone()))
+            .await;
+        mock.enqueue_get_job_status(Ok(MockRmsApi::job_status_ok(
+            &format!("job-{}", target.id),
+            rms::JobExecutionState::Running,
+        )))
+        .await;
+    }
+    mock.enqueue_compare_firmware_object(Ok(comparison_with_inventory(
+        &first.id,
+        "expected-a",
+        "installed-a",
+    )))
+    .await;
+    let (first_entered, release_first) = mock.block_next_compare_firmware_object().await;
+    let (api, _) = api(&env, pool, config, mock.clone(), false).await?;
+    let mut input = Request::new(rpc::GetComponentFirmwareDetailsRequest {
+        target: Some(Target::MachineIds(::rpc::common::HostMachineIdList {
+            machine_ids: vec![first.id.parse()?, later.id.parse()?],
+        })),
+        include_expected_entry_indices: true,
+    });
+    let started = tokio::time::Instant::now();
+    input.extensions_mut().insert(RequestReceivedAt(started));
+    input.set_timeout(Duration::from_secs(15));
+    let mut request = Box::pin(api.get_component_firmware_details(input));
+
+    // The inventory and job RPCs return preloaded replies. Wait for all four
+    // calls before releasing the first comparison, while SQL uses real time.
+    let hold_later = tokio::select! {
+        gate = tokio::time::timeout(Duration::from_secs(10), async {
+            first_entered.await.expect("first comparison reached RMS");
+            let (later_entered, hold_later) = mock.block_next_compare_firmware_object().await;
+            while mock.batch_get_firmware_inventory_calls().await.len() < 2
+                || mock.get_job_status_calls().await.len() < 2
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            release_first.send(()).expect("release first comparison");
+            later_entered.await.expect("later comparison reached RMS");
+            hold_later
+        }) => gate?,
+        reply = &mut request => panic!("later rack should still be waiting: {reply:?}"),
+    };
+    let response = finish_at_caller_deadline(&mut request, started + Duration::from_secs(15))
+        .await?
+        .into_inner();
+    assert!(hold_later.is_closed());
+    let [completed, timed_out] = response.entries.as_slice() else {
+        panic!("one response per rack")
+    };
+    assert!(matches!(&completed.desired.as_ref().unwrap().result,
+        Some(Expected::Comparisons(rows)) if rows.entries[0].proposed_version.as_deref() == Some("expected-a")));
+    assert!(matches!(&completed.actual.as_ref().unwrap().result,
+        Some(Installed::Inventory(rows)) if rows.entries[0].expected_entry_index == Some(0)));
+    assert!(matches!(&timed_out.desired.as_ref().unwrap().result,
+        Some(Expected::Error(error)) if error.code == rpc::ComponentFirmwareErrorCode::DeadlineExceeded as i32));
+    assert!(matches!(&timed_out.actual.as_ref().unwrap().result,
+        Some(Installed::Inventory(rows)) if rows.entries[0].expected_entry_index.is_none()));
     Ok(())
 }
 
@@ -1750,6 +2005,7 @@ async fn component_firmware_details_keep_bmc_evidence_without_nvos_readiness(
         let (response, logs) = capture_logs_async(api.get_component_firmware_details(
             Request::new(rpc::GetComponentFirmwareDetailsRequest {
                 target: Some(target.target.clone()),
+                ..Default::default()
             }),
         ))
         .await;
@@ -1899,6 +2155,7 @@ async fn component_firmware_details_caller_budget_bounds_credentials(
     ));
     let mut request = Request::new(rpc::GetComponentFirmwareDetailsRequest {
         target: Some(target.target),
+        ..Default::default()
     });
     request.extensions_mut().insert(RequestReceivedAt(
         tokio::time::Instant::now() - Duration::from_secs(20),
@@ -1990,6 +2247,7 @@ async fn component_firmware_details_bound_installed_workflows(pool: sqlx::PgPool
             target: Some(Target::MachineIds(::rpc::common::HostMachineIdList {
                 machine_ids: ids,
             })),
+            ..Default::default()
         },
     )));
     let mut releases = Vec::new();
@@ -2163,6 +2421,7 @@ async fn component_firmware_details_keep_owning_sources_and_target_identity(
         target: Some(Target::MachineIds(::rpc::common::HostMachineIdList {
             machine_ids: vec![second.id.parse()?, missing, first.id.parse()?],
         })),
+        ..Default::default()
     };
 
     let response = api

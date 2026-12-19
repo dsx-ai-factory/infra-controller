@@ -14775,6 +14775,10 @@ message GetComponentFirmwareDetailsRequest {
     // Managed power shelf IDs.
     PowerShelfIdList power_shelf_ids = 3;
   }
+  // Request verified links between installed and expected entries for each device.
+  // Defaults to false. Servers that implement this RPC but predate the option
+  // return the independent sections and omit the links.
+  bool include_expected_entry_indices = 4;
 }
 
 // Firmware evidence for every requested managed ID.
@@ -14893,6 +14897,13 @@ message ComponentFirmwareInventoryEntry {
     // Categorized failure reading this member.
     ComponentFirmwareError error = 3;
   }
+  // Zero-based index into this device's desired.host.entries or
+  // desired.comparisons.entries, according to the selected desired result.
+  // Present only when requested and the two reads identify one installed member
+  // and one expected row unambiguously. A version mismatch can still have a
+  // link. Missing or competing evidence leaves the entries available separately.
+  // Older producers omit this field.
+  optional uint32 expected_entry_index = 4;
 }
 
 // Backend metadata. Reported versions do not establish active/staged image choice.
@@ -14917,7 +14928,8 @@ message ComponentFirmwareExpected {
   oneof result {
     // Configured defaults selected with stored vendor/model identity only.
     ComponentHostFirmwareExpectations host = 3;
-    // RMS comparisons, not an attribution to each physical inventory instance.
+    // RMS logical comparisons. An installed member can refer to one of these
+    // rows through expected_entry_index when Core verifies the association.
     ComponentFirmwareComparisons comparisons = 4;
     // The expected section is unavailable independently of installed/actions.
     ComponentFirmwareError error = 5;
@@ -14949,7 +14961,9 @@ message ComponentHostFirmwareExpectation {
 
 // Logical comparison rows in backend order, including duplicates and empty lists.
 message ComponentFirmwareComparisons {
-  // No row proves physical-instance matching or complete manifest compliance.
+  // A comparison alone identifies a logical manifest target. Consult the
+  // installed entries for verified associations within this device response.
+  // These rows alone do not establish compliance with the whole manifest.
   repeated ComponentFirmwareComparison entries = 1;
 }
 

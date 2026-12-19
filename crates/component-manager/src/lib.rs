@@ -33,9 +33,9 @@ pub use machine_info_provider::{
 };
 pub use nvos_update_manager::{NvosUpdateManager, NvosUpdateRequest};
 pub use rack_firmware_update_manager::{
-    DeviceFirmwareExpectations, FirmwareExpectation, FirmwareExpectationError,
-    FirmwareExpectationStatus, RackFirmwareExpectationsRequest, RackFirmwareUpdateManager,
-    RackFirmwareUpdateRequest,
+    DeviceFirmwareExpectations, FirmwareComparisonInventory, FirmwareExpectation,
+    FirmwareExpectationError, FirmwareExpectationStatus, RackFirmwareExpectationsRequest,
+    RackFirmwareUpdateManager, RackFirmwareUpdateRequest,
 };
 
 pub mod proto {
