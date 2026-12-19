@@ -1975,6 +1975,9 @@ pub enum MachineValidatingState {
         validation_id: MachineValidationId,
         #[serde(default)]
         retry_count: u32,
+        /// When NICo applied the BIOS settings this step verifies.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bios_applied_at: Option<DateTime<Utc>>,
     },
     RepairBootConfig {
         validation_id: MachineValidationId,
@@ -2054,6 +2057,9 @@ pub enum ReadyBootConfigState {
     PollingBiosSetup {
         #[serde(default)]
         retry_count: u32,
+        /// When NICo applied the BIOS settings this step verifies.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bios_applied_at: Option<DateTime<Utc>>,
     },
     /// Set, apply, and verify boot order.
     SetBootOrder {
@@ -2293,6 +2299,9 @@ pub enum ReprovisionState {
     PollingHostBiosSetup {
         #[serde(default)]
         retry_count: u32,
+        /// When NICo applied the BIOS settings this step verifies.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bios_applied_at: Option<DateTime<Utc>>,
     },
     SetHostBootOrder {
         set_boot_order_info: SetBootOrderInfo,
@@ -2751,6 +2760,9 @@ pub enum MachineState {
     PollingBiosSetup {
         #[serde(default)]
         retry_count: u32,
+        /// When NICo applied the BIOS settings this step verifies.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bios_applied_at: Option<DateTime<Utc>>,
     },
     SetBootOrder {
         set_boot_order_info: Option<SetBootOrderInfo>,
@@ -2853,6 +2865,9 @@ pub struct BiosConfigInfo {
     /// job-failure recovery cycles.
     #[serde(default)]
     pub retry_count: u32,
+    /// When NICo applied these BIOS settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_at: Option<DateTime<Utc>>,
 }
 
 /// Variant order follows BIOS job progression for derived reprovision-state comparisons.
@@ -3072,6 +3087,9 @@ pub enum HostPlatformConfigurationState {
     PollingBiosSetup {
         #[serde(default)]
         retry_count: u32,
+        /// When NICo applied the BIOS settings this step verifies.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bios_applied_at: Option<DateTime<Utc>>,
     },
     SetBootOrder {
         set_boot_order_info: SetBootOrderInfo,
@@ -4877,7 +4895,19 @@ mod tests {
 
             "BIOS verification starts with no retries" {
                 r#"{"state":"pollingbiossetup"}"# => Yields(
-                    ReadyBootConfigState::PollingBiosSetup { retry_count: 0 },
+                    ReadyBootConfigState::PollingBiosSetup {
+                        retry_count: 0,
+                        bios_applied_at: None,
+                    },
+                ),
+            }
+
+            "BIOS verification keeps when NICo applied the settings" {
+                r#"{"state":"pollingbiossetup","bios_applied_at":"2026-10-24T01:00:00Z"}"# => Yields(
+                    ReadyBootConfigState::PollingBiosSetup {
+                        retry_count: 0,
+                        bios_applied_at: Some("2026-10-24T01:00:00Z".parse().unwrap()),
+                    },
                 ),
             }
 
@@ -5902,13 +5932,19 @@ mod tests {
 
             "host init polling bios setup, default retry" {
                 r#"{"state":"hostinit","machine_state":{"state":"pollingbiossetup"}}"# => Yields(ManagedHostState::HostInit {
-                    machine_state: MachineState::PollingBiosSetup { retry_count: 0 },
+                    machine_state: MachineState::PollingBiosSetup {
+                        retry_count: 0,
+                        bios_applied_at: None,
+                    },
                 }),
             }
 
             "host init polling bios setup, explicit retry count" {
                 r#"{"state":"hostinit","machine_state":{"state":"pollingbiossetup","retry_count":2}}"# => Yields(ManagedHostState::HostInit {
-                    machine_state: MachineState::PollingBiosSetup { retry_count: 2 },
+                    machine_state: MachineState::PollingBiosSetup {
+                        retry_count: 2,
+                        bios_applied_at: None,
+                    },
                 }),
             }
 
@@ -5916,7 +5952,10 @@ mod tests {
                 r#"{"state":"assigned","instance_state":{"state":"hostplatformconfiguration","platform_config_state":{"state":"pollingbiossetup"}}}"# => Yields(ManagedHostState::Assigned {
                     instance_state: InstanceState::HostPlatformConfiguration {
                         platform_config_state:
-                            HostPlatformConfigurationState::PollingBiosSetup { retry_count: 0 },
+                            HostPlatformConfigurationState::PollingBiosSetup {
+                                retry_count: 0,
+                                bios_applied_at: None,
+                            },
                     },
                 }),
             }
