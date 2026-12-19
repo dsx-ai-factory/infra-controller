@@ -81,3 +81,19 @@ tests:
       - matchRegex:
           path: data["config.yaml"]
           pattern: '\Qxplane_(?:dropped|non_diverted|diverted)\E'
+
+  - it: renders the DTS allowlist for ppcc congestion control and ethtool priority counters
+    template: configmap.yaml
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'NUM_RTT_COUNTER\|\\\s*SUM_RTT_COUNTER\|\\\s*NUM_RATE_COUNTER\|\\\s*SUM_RATE_COUNTER'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'PLANE_UP_COUNTER\|\\\s*PLANE_DOWN_COUNTER'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '\Q(?:rx|tx)_prio[03]_bytes\E'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '\Q(?:rx|tx)_prio3_pause(?:_duration)?\E'
