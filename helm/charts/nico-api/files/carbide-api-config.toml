@@ -25,6 +25,11 @@ attestation_enabled = true
 {{- end }}
 # Create a default NVLink Domain per expected rack group; a site configuration value takes precedence.
 managed_domain = {{ .Values.managedDomain }}
+{{- if not (has .Values.nvlinkDomainMemberSource (list "actual" "expected")) }}
+{{- fail "nico-api.nvlinkDomainMemberSource must be actual or expected" }}
+{{- end }}
+# How a declared NVLink Domain position finds its tray; a site configuration value takes precedence.
+nvlink_domain_member_source = {{ .Values.nvlinkDomainMemberSource | quote }}
 
 # The original behavior of the BYOIP feature allowed
 # any announcement, so this isn't changing anything.

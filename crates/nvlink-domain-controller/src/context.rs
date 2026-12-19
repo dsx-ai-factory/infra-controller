@@ -10,6 +10,7 @@ use carbide_secrets::credentials::CredentialManager;
 use component_manager::component_manager::ComponentManager;
 use component_manager::config::SwitchMtlsService;
 use component_manager::{NvosUpdateManager, RackFirmwareUpdateManager};
+use model::nvlink_domain::NvLinkDomainMemberSource;
 use model::rack_type::RackProfileConfig;
 use sqlx::PgPool;
 use state_controller::state_handler::StateHandlerContextObjects;
@@ -36,6 +37,8 @@ pub struct NvLinkDomainStateHandlerServices {
     pub component_manager: Option<Arc<ComponentManager>>,
     /// Explicit services selected by `[switch_state_controller].switch_mtls_services`.
     pub switch_mtls_services: Vec<SwitchMtlsService>,
+    /// Inventory declared members are matched against to find their trays.
+    pub member_source: NvLinkDomainMemberSource,
 }
 
 impl StateHandlerContextObjects for NvLinkDomainStateHandlerContext {

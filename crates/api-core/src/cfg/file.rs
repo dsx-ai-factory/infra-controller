@@ -71,6 +71,7 @@ use model::network_security_group::{
     NetworkSecurityGroupRuleNet, NetworkSecurityGroupRuleProtocol,
 };
 use model::network_segment::NetworkDefinition;
+use model::nvlink_domain::NvLinkDomainMemberSource;
 use model::resource_pool::define::ResourcePoolConfig;
 use model::tenant::identity_config::SigningAlgorithm;
 pub use model::vpc::{PrefixFilterPolicyEntry, PrefixRouteTargetConfig, RouteTargetConfig};
@@ -672,6 +673,10 @@ pub struct CarbideConfig {
     /// Create a default NVLink Domain for each expected rack group that has no Domain.
     #[serde(default = "default_to_true")]
     pub managed_domain: bool,
+
+    /// The inventory NVLink Domain members are matched against to find their trays.
+    #[serde(default)]
+    pub nvlink_domain_member_source: NvLinkDomainMemberSource,
 
     /// NVLink Domain controller scheduling, independent of the Rack controller.
     #[serde(default)]
@@ -8175,6 +8180,10 @@ path = "credentials.yaml"
             ("{{ .Values.rms.enforceTls }}", "true"),
             ("{{ $nvlinkEnabled }}", "true"),
             ("{{ .Values.managedDomain }}", "true"),
+            (
+                "{{ .Values.nvlinkDomainMemberSource | quote }}",
+                r#""actual""#,
+            ),
             (
                 r#"{{ .Values.bmcProxy.address | default (printf "nico-bmc-proxy.%s.svc.cluster.local:1079" (include "nico-api.namespace" .)) }}"#,
                 "nico-bmc-proxy.nico-system.svc.cluster.local:1079",

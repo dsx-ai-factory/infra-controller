@@ -171,6 +171,12 @@ member has a position. Set it to `false` before replacing a default Domain with
 custom ones. See
 [Managed Domain creation](../crates/api-core/src/cfg/README.md#managed-domain-creation).
 
+`nico-api.nvlinkDomainMemberSource` (default `actual`, the same as the binary
+default) renders the top-level `nvlink_domain_member_source` into the base
+configuration; a value in the site configuration takes precedence. It must be
+`actual` or `expected`. See
+[Domain member source](../crates/api-core/src/cfg/README.md#domain-member-source).
+
 NVLink partitioning is off by default. Set `nico-api.nvlink.enabled` to render
 `nvlink_config.enabled` into the base configuration; a value in the site
 configuration takes precedence. On a rack with running instances, enabling it
