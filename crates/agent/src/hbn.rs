@@ -150,15 +150,15 @@ async fn fetch_hbn_version() -> eyre::Result<String> {
     let containers = container::Containers::list().await?;
     let hbn_container = containers.find_by_name("doca-hbn")?;
 
-    let hbn_version = hbn_container
+    hbn_container
         .image_ref
         .into_iter()
         .map(|x| x.version())
         .next()
-        .unwrap_or_default();
-    tracing::info!(hbn_version, "HBN version from doca-hbn container");
-
-    Ok(hbn_version)
+        .inspect(|hbn_version| tracing::info!(hbn_version, "HBN version from doca-hbn container"))
+        .ok_or_else(|| {
+            eyre::eyre!("failed to fetch HBN version: doca-hbn container has no associated image")
+        })
 }
 
 pub(super) async fn read_version() -> eyre::Result<String> {
