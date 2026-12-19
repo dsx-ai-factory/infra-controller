@@ -597,6 +597,7 @@ impl ClusterEndpointSource {
                 metadata: None,
                 rack_id,
                 labels: Default::default(),
+                periodic_logs: false,
                 bmc,
             }));
             built.insert(node.bmc_ip, index);

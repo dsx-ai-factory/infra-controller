@@ -305,6 +305,7 @@ Switch endpoints carry switch ID, serial number, rack ID, rack placement, and NV
 - Static power-shelf endpoints can include serial number and NVLink domain UUID metadata
 - `static_switch_host_endpoints` requires switch metadata; `endpoint_role` defaults to `host`, and only the `host` role is accepted
 - All static endpoints can provide `rack_id` and validated custom telemetry `labels`
+- A static endpoint without machine, switch, or power-shelf metadata opts in to periodic BMC log collection with `periodic_logs = true`
 - The primary Redfish system UUID remains BMC-derived and cannot be overridden by a custom label
 
 The publishing sinks expose that inventory context using the conventions of the target backend:
