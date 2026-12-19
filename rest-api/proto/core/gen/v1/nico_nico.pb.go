@@ -36646,10 +36646,16 @@ type ForgeAgentControlRequest struct {
 	// This Scout can pass authenticated SiteCache delivery to the durable
 	// firmware supervisor. Omission is false. Local transport settings are
 	// checked separately. Under SiteCache, an unsupported physical Scout gets
-	// NOOP for idle preparation on Ready. For an admitted SiteCache operation,
-	// the observation, unlock and update phases require this capability and
-	// return FAILED_PRECONDITION if absent. Inventory and restoration remain
-	// available. Existing receipt observation needs no current download settings.
+	// NOOP for idle preparation on Ready. Before the first SiteCache NIC write
+	// in a combined DPF maintenance window, the physical Scout must advertise
+	// support after the current preparation request, any inventory retry cutoff,
+	// the last host reboot, and the last hardware command's completion. The poll
+	// must match the latest Scout heartbeat and be younger than the site's
+	// positive scout_reporting_timeout. For an admitted SiteCache operation,
+	// the observation, unlock and update phases return FAILED_PRECONDITION if
+	// support is absent.
+	// Inventory and restoration remain available. Existing receipt observation
+	// needs no current download settings.
 	NicFirmwareSiteCacheSupported bool `protobuf:"varint,3,opt,name=nic_firmware_site_cache_supported,json=nicFirmwareSiteCacheSupported,proto3" json:"nic_firmware_site_cache_supported,omitempty"`
 	unknownFields                 protoimpl.UnknownFields
 	sizeCache                     protoimpl.SizeCache
@@ -36947,12 +36953,13 @@ type ForgeAgentControlResponse_Rediscovery struct {
 }
 
 type ForgeAgentControlResponse_IdleMlxDeviceInfoReport struct {
-	// Collect idle Ready inventory when DPA and S-VPC are both enabled.
-	// Scout omits report.machine_id from PublishMlxDeviceReport. Its authenticated
-	// identity supplies the host for inventory storage, and the report cannot
-	// register or refresh S-VPC interfaces. Startup publication stays independent.
-	// Older Scouts ignore this action (legacy NOOP). The host remains allocatable
-	// while preparation waits for fresh inventory.
+	// Collect idle NIC inventory when DPA and S-VPC are both enabled. A pending
+	// request leaves a Ready host allocatable. A host reserved for a NIC check
+	// during DPF reprovisioning stays unavailable while collecting fresh inventory.
+	// Scout omits report.machine_id from PublishMlxDeviceReport. Core stores the
+	// inventory under the authenticated host and skips S-VPC interface registration.
+	// Older Scouts ignore this action (legacy NOOP) and may leave either check
+	// waiting for inventory. Scout publishes startup inventory independently.
 	IdleMlxDeviceInfoReport *ForgeAgentControlResponse_MlxDeviceInfoReport `protobuf:"bytes,15,opt,name=idle_mlx_device_info_report,json=idleMlxDeviceInfoReport,proto3,oneof"`
 }
 
@@ -45482,8 +45489,11 @@ func (*MachineRebootCompletedResponse) Descriptor() ([]byte, []int) {
 }
 
 type MachineRebootCompletedRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	MachineId     *MachineId             `protobuf:"bytes,1,opt,name=machine_id,json=machineId,proto3" json:"machine_id,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Machine that completed the reboot. During NIC firmware activation or the
+	// terminal DPF reboot before a reserved idle NIC check, the authenticated
+	// host identity must match this ID or Core returns PERMISSION_DENIED.
+	MachineId     *MachineId `protobuf:"bytes,1,opt,name=machine_id,json=machineId,proto3" json:"machine_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }

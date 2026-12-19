@@ -382,8 +382,12 @@ async fn release_with_changed_firmware(pool: sqlx::PgPool) {
             submitted: Vec::new()
         })
     );
+    // Record the selected NIC before the previously started DPU resumes.
+    // Release still owns the check when the host returns after reprovision.
+    inventory(&env, id, vec![installed.clone(), dpu.clone()]).await;
     env.run_machine_state_controller_iteration_without_requeue()
         .await;
+    assert_eq!(saved_baseline(&env, id).await.idle_update, None);
     let reprovisioning = machine(&env, id).await;
     let ManagedHostState::DPUReprovision { dpu_states } = reprovisioning.current_state() else {
         panic!("Ready must resume the existing DPU request before NIC checking")
@@ -459,6 +463,19 @@ async fn release_with_changed_firmware(pool: sqlx::PgPool) {
             .instances
             .is_empty()
     );
+    inventory(&env, id, vec![installed.clone(), dpu.clone()]).await;
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    // Without an enrolled lockdown key the release check must keep the host unavailable.
+    report_lockdown(&env, id, &card, status(&card, true)).await;
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    assert!(matches!(machine(&env, id).await.current_state(),
+        ManagedHostState::HostInit { machine_state: MachineState::CheckingNicFirmware { preparation } }
+            if preparation.diagnostic.as_deref() == Some("locked NIC has no enrolled lockdown key version")));
+    assert_eq!(saved_baseline(&env, id).await.idle_update, None);
+
+    // A replacement collection and unlocked readback allow release to continue.
     inventory(&env, id, vec![installed, dpu.clone()]).await;
     env.run_machine_state_controller_iteration_without_requeue()
         .await;
