@@ -34,3 +34,43 @@ tests:
       - matchRegex:
           path: spec.template.metadata.annotations["checksum/config"]
           pattern: ^[0-9a-f]{64}$
+
+  - it: reads both identity fields from the mounted registration Secret
+    template: statefulset.yaml
+    set:
+      siteIdentityFromRegistrationSecret: true
+      secrets.siteRegistration: registered-site
+      envConfig.CLUSTER_ID: stale-id
+      envConfig.TEMPORAL_SUBSCRIBE_NAMESPACE: stale-namespace
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CLUSTER_ID
+            valueFrom:
+              secretKeyRef:
+                name: registered-site
+                key: site-uuid
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: TEMPORAL_SUBSCRIBE_NAMESPACE
+            valueFrom:
+              secretKeyRef:
+                name: registered-site
+                key: site-uuid
+  - it: rejects simultaneous registration sources
+    template: statefulset.yaml
+    set:
+      siteIdentityFromRegistrationSecret: true
+      bootstrap.enabled: true
+    asserts:
+      - failedTemplate:
+          errorMessage: siteIdentityFromRegistrationSecret requires bootstrap.enabled=false
+  - it: retains ConfigMap identity by default
+    template: statefulset.yaml
+    asserts:
+      - notExists:
+          path: spec.template.spec.containers[0].env[?(@.name == "CLUSTER_ID")]
+      - notExists:
+          path: spec.template.spec.containers[0].env[?(@.name == "TEMPORAL_SUBSCRIBE_NAMESPACE")]
