@@ -211,7 +211,7 @@ Users of NICo can also bring their own OpenID/OAuth JWT Provider, see [Auth docs
 
 | File | Contents |
 |---|---|
-| `base/keycloak/deployment.yaml` | Deployment `keycloak` — `quay.io/keycloak/keycloak:24.0` |
+| `base/keycloak/deployment.yaml` | Deployment `keycloak` — `quay.io/keycloak/keycloak:26.8.3` |
 | `base/keycloak/realm-configmap.yaml` | ConfigMap `keycloak-realm` — `nico-dev` realm JSON |
 | `base/keycloak/service.yaml` | ClusterIP Service on port 8082 — DNS: `keycloak.nico-rest` |
 
@@ -231,15 +231,50 @@ The `nico-dev` realm includes:
 
 ### Configuration to change for production
 
-- Replace `start-dev` in `deployment.yaml` args with `start` and configure proper TLS
+- Replace `start-dev` in `deployment.yaml` args with `start` and configure proper TLS. The [management interface](https://www.keycloak.org/server/management-interface) on port `9000` inherits the server's TLS settings, so set `scheme: HTTPS` on the probes as well
 - Remove or change the pre-seeded user passwords
 - Update the `keycloak-client-secret` in `base/common/keycloak-client-secret.yaml` — must match the `secret` field in the realm JSON
 
 ### Apply
 
+On a cluster whose `keycloak` database holds a realm created on Keycloak `24.0`, the command below starts `26.8.3`, which migrates that database one way. Before running it:
+
+- Dump the `keycloak` database. Keycloak does not support `24.0` on a migrated database, so the dump is the only way back.
+- Record the `kc.org.domain` of each identity provider in the realm, then set it again after the rollout. The upgrade removes that entry, and email login fails without it. [Identity Providers](../../docs/manuals/upgrade.md#identity-providers) has both commands. Pass `-r nico-dev` in place of `-r nico`.
+
+A new deployment needs neither step.
+
+The client scope script below and the admin login in [Opening an Admin Session](../../docs/configuration/tenant-management-keycloak.md#opening-an-admin-session) reach Keycloak at `http://localhost:8080` inside the pod. A Keycloak that serves only HTTPS refuses that connection, so the script exits with a nonzero status. On such a deployment, assign the two client scopes on each client's **Client scopes** tab in the Admin Console instead: `service_account` as a default scope on every client with service accounts enabled, then `kc-admin-api` as an optional scope on `nico-api`.
+
 ```bash
 kubectl apply -k deploy/kustomize/base/keycloak -n nico-rest
 ```
+
+`--import-realm` skips a realm that already exists. If the `keycloak` database holds a `nico-dev` realm created on Keycloak `24.0`, assign the client scopes that `26.8.3` reads once the rollout finishes. Run this in a Bash shell from `rest-api/`. The `script=` and `test` lines stop the command when the script cannot be read. Without them, the pod runs an empty command, which succeeds:
+
+```bash
+kubectl rollout status deployment/keycloak -n nico-rest &&
+  script=$(cat ../helm-prereqs/keycloak/reconcile-client-scopes.sh) &&
+  test -n "$script" &&
+  kubectl exec -n nico-rest deployment/keycloak -- \
+    bash -c "$script" reconcile-client-scopes nico-dev nico-api
+```
+
+Without this step, the Keycloak Admin API answers `nico-rest-api` with `401`. Keycloak also leaves the `client_id` claim out of the token of a service account client that requested no token before the upgrade. A `nico-dev` realm that `26.8.3` imports from `base/keycloak/realm-configmap.yaml` needs no extra step.
+
+A realm file of your own must list the client scopes that file lists, because a client that sets `defaultClientScopes` gets only those. The script does not assign `basic`. A token without it has no `sub` claim, so `nico-rest-api` answers `401`. [A Realm File of Your Own](../../docs/manuals/upgrade.md#a-realm-file-of-your-own) says which client needs which scope.
+
+The script logs in with `KC_BOOTSTRAP_ADMIN_PASSWORD` from the pod. If the `master` admin password no longer matches that value, the script fails at login and assigns no scope. In that case, send the current password on stdin from a file that only your user can read:
+
+```bash
+script=$(cat ../helm-prereqs/keycloak/reconcile-client-scopes.sh) &&
+  test -n "$script" &&
+  kubectl exec -i -n nico-rest deployment/keycloak -- \
+    bash -c "$script" reconcile-client-scopes nico-dev nico-api \
+    --password-stdin < /path/to/keycloak-admin-password
+```
+
+Add `--admin-user <name>` before `--password-stdin` when the admin user is not the one in the Deployment.
 
 ---
 

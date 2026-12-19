@@ -287,7 +287,7 @@ nico-rest-api:
         audience: "nico-api"
 ```
 
-When `keycloak.enabled: false`, the Keycloak deployment is still created by `setup.sh`, but `nico-rest-api` will not use it for token validation.
+When `keycloak.enabled: false`, `setup.sh` skips the Keycloak phase, so it deploys no Keycloak.
 
 #### Optional: Expose NICo REST over TLS with Ingress
 

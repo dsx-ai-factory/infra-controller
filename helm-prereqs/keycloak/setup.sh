@@ -40,6 +40,28 @@ export KEYCLOAK_DB_HOST KEYCLOAK_DB_NAME KEYCLOAK_DB_USER
 : "${KEYCLOAK_DB_SSLMODE:=disable}"
 export KEYCLOAK_DB_SSLMODE
 
+# KEYCLOAK_REALM / KEYCLOAK_REST_CLIENT_ID: the realm and the client that nico-rest-api
+# is configured with. setup.sh phase 7d exports them from values/nico-rest.yaml
+# (keycloak.realm and keycloak.clientID). The defaults are what realm-configmap.yaml
+# imports.
+REALM="${KEYCLOAK_REALM:-nico}"
+REST_CLIENT="${KEYCLOAK_REST_CLIENT_ID:-nico-rest}"
+
+# reconcile-client-scopes.sh runs in the Keycloak pod after the rollout (see below).
+# Check what it needs from this machine before anything is applied: the first start of
+# a newer Keycloak migrates the database one way, so a file that cannot be read has to
+# stop the install before that. An unreadable script would otherwise reach the pod as
+# an empty command, which exits 0.
+if ! _RECONCILE_SCRIPT="$(cat "${SCRIPT_DIR}/reconcile-client-scopes.sh")" \
+    || [[ -z "${_RECONCILE_SCRIPT}" ]]; then
+    echo "ERROR: cannot read ${SCRIPT_DIR}/reconcile-client-scopes.sh, or the file is empty" >&2
+    exit 1
+fi
+if [[ -n "${KEYCLOAK_ADMIN_PASSWORD_FILE:-}" && ! -r "${KEYCLOAK_ADMIN_PASSWORD_FILE}" ]]; then
+    echo "ERROR: cannot read KEYCLOAK_ADMIN_PASSWORD_FILE (${KEYCLOAK_ADMIN_PASSWORD_FILE})" >&2
+    exit 1
+fi
+
 kubectl create namespace "${NS}" 2>/dev/null || true
 
 if [[ "${KEYCLOAK_DB_HOST}" == "postgres.postgres" ]]; then
@@ -96,4 +118,52 @@ envsubst '${KEYCLOAK_DB_HOST} ${KEYCLOAK_DB_NAME} ${KEYCLOAK_DB_USER} ${KEYCLOAK
 echo "  Waiting for Keycloak to be ready..."
 kubectl rollout status deployment/keycloak -n "${NS}" --timeout=180s
 
-echo "  Keycloak ready (realm: nico, client: nico-rest)"
+# --import-realm skips a realm that already exists, so a realm created by an earlier
+# Keycloak never receives the client scopes realm-configmap.yaml now assigns; see the
+# script for which ones NICo depends on. The script logs in as the admin user from the
+# Deployment. A Site that changed that user's password, or replaced the user, passes the
+# current ones:
+#
+#   KEYCLOAK_ADMIN_PASSWORD_FILE  file holding the password of the master realm admin
+#                                 on its first line. Its content reaches the pod on
+#                                 stdin, so it appears in no argument list.
+#   KEYCLOAK_ADMIN_USERNAME       that admin's user name, when it is not the one in the
+#                                 Deployment.
+_RECONCILE_ARGS=("${REALM}" "${REST_CLIENT}")
+if [[ -n "${KEYCLOAK_ADMIN_USERNAME:-}" ]]; then
+    _RECONCILE_ARGS+=(--admin-user "${KEYCLOAK_ADMIN_USERNAME}")
+fi
+
+echo "  Reconciling client scopes in realm ${REALM}..."
+_RECONCILE_STATUS=0
+if [[ -n "${KEYCLOAK_ADMIN_PASSWORD_FILE:-}" ]]; then
+    kubectl exec -i -n "${NS}" deployment/keycloak -- \
+        bash -c "${_RECONCILE_SCRIPT}" reconcile-client-scopes \
+        "${_RECONCILE_ARGS[@]}" --password-stdin \
+        < "${KEYCLOAK_ADMIN_PASSWORD_FILE}" || _RECONCILE_STATUS=$?
+else
+    kubectl exec -n "${NS}" deployment/keycloak -- \
+        bash -c "${_RECONCILE_SCRIPT}" reconcile-client-scopes \
+        "${_RECONCILE_ARGS[@]}" || _RECONCILE_STATUS=$?
+fi
+
+# Keycloak is up at this point, but the install is not done: without these scopes the
+# tokens NICo depends on are wrong. Return the script's status so that whatever runs
+# this installer sees the failure.
+if (( _RECONCILE_STATUS != 0 )); then
+    {
+        echo "ERROR: Keycloak is running, but client scope reconciliation in realm ${REALM} failed"
+        echo "       (exit status ${_RECONCILE_STATUS}). Until the scopes are assigned:"
+        echo "       - a service account client without the service_account scope gets tokens"
+        echo "         with no client_id claim, which nico-rest-api does not accept as a"
+        echo "         service account"
+        echo "       - email login through an identity provider fails, because the Keycloak"
+        echo "         Admin API answers 401 to ${REST_CLIENT} without the kc-admin-api scope"
+        echo "       If the Keycloak admin password was changed, write the current one to a"
+        echo "       file only you can read and run setup.sh again with"
+        echo "       KEYCLOAK_ADMIN_PASSWORD_FILE set to its absolute path."
+    } >&2
+    exit "${_RECONCILE_STATUS}"
+fi
+
+echo "  Keycloak ready (realm: ${REALM}, client: ${REST_CLIENT})"
