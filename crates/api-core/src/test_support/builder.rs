@@ -313,8 +313,6 @@ impl TestApiBuilder {
         let real_endpoint_explorer = carbide_site_explorer::new_bmc_explorer(
             real_bmc_client.clone(),
             &runtime_config.site_explorer,
-            self.db_pool.clone(),
-            self.instrumentation.clone(),
         );
         // A mock supplies both narrow interfaces so tests asserting on BMC calls
         // still see them; production-like tests use the independently constructed

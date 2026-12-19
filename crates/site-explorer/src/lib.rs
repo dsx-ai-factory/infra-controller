@@ -71,21 +71,21 @@ pub use endpoint_exploration_service::{
     EndpointExplorationService, EndpointExplorationServiceError,
 };
 mod credentials;
-pub use credentials::{
-    EndpointCredentials, PlannedBmcRootCredentials, SiteWideBmcPassword, SiteWideBmcPasswordLoader,
-};
+use credentials::{CredentialTarget, SiteWideBmcPassword};
 mod endpoint_lock;
 mod metrics;
 pub mod suppression;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 pub use metrics::{SiteExplorationMetrics, site_explorer_latency_histogram_view};
+mod bmc_credential_reconciler;
+pub use bmc_credential_reconciler::BmcCredentialReconciler;
 mod bmc_endpoint_explorer;
 mod redfish;
 pub use bmc_endpoint_explorer::{AuthenticatedBmcClient, BmcEndpointExplorer};
 mod dpf_bmc_credential_recovery;
+use dpf_bmc_credential_recovery::DpfBmcCredentialRecovery;
 pub use dpf_bmc_credential_recovery::DpfBmcRecoveryDrainCheck;
-use dpf_bmc_credential_recovery::{DpfBmcCredentialRecovery, RecoveryTarget};
 pub use redfish::{BmcAccess, EstablishedBmc, ProxiedPools, lockdown_report};
 mod boot_interfaces;
 mod host_interfaces;
@@ -174,15 +174,12 @@ fn should_scan_underlay_interface_for_redfish(
 }
 
 /// Build an endpoint explorer over the authenticated BMC client supplied by
-/// the application composition root. Events use `instrumentation`; retain its provider
-/// while the explorer runs.
+/// the application composition root.
 pub fn new_bmc_explorer(
     bmc_client: Arc<AuthenticatedBmcClient>,
     config: &SiteExplorerConfig,
-    database_connection: PgPool,
-    instrumentation: carbide_instrument::Instrumentation,
 ) -> Arc<BmcEndpointExplorer> {
-    BmcEndpointExplorer::new(bmc_client, Some(database_connection), instrumentation)
+    BmcEndpointExplorer::new(bmc_client)
         .with_drive_firmware(config.explore_drive_firmware)
         .with_host_serial_rules(config.host_serial_rules.clone())
         .into()
@@ -303,8 +300,8 @@ pub struct Endpoint<'a> {
 }
 
 enum EndpointAction<'a> {
-    DpfRecovery(RecoveryTarget<'a>),
-    CredentialSetup,
+    DpfRecovery(CredentialTarget<'a>),
+    CredentialSetup(CredentialTarget<'a>),
     Explore,
 }
 
@@ -438,6 +435,7 @@ pub struct SiteExplorer {
     metric_holder: Arc<metrics::MetricHolder>,
     endpoint_explorer: Arc<dyn EndpointExplorer>,
     dpf_recovery: DpfBmcCredentialRecovery,
+    bmc_credential_reconciler: BmcCredentialReconciler,
     /// Authenticated BMC client for remediation (reset, power, NIC mode, etc.),
     /// supplied independently so BMC operations don't route through the explorer.
     bmc_client: Arc<dyn AuthenticatedBmc>,
@@ -482,6 +480,7 @@ impl SiteExplorer {
         explorer_config: SiteExplorerConfig,
         meter: opentelemetry::metrics::Meter,
         endpoint_exploration_service: Arc<EndpointExplorationService>,
+        bmc_credential_reconciler: BmcCredentialReconciler,
         bmc_client: Arc<dyn AuthenticatedBmc>,
         resource_pool_registry: ResourcePoolRegistry,
         common_pools: Arc<CommonPools>,
@@ -533,6 +532,7 @@ impl SiteExplorer {
             metric_holder,
             endpoint_explorer,
             dpf_recovery: DpfBmcCredentialRecovery::default(),
+            bmc_credential_reconciler,
             bmc_client,
             endpoint_exploration_service,
             work_lock_manager_handle,
@@ -1937,7 +1937,7 @@ impl SiteExplorer {
             None
         } else {
             Some(
-                self.endpoint_explorer
+                self.bmc_credential_reconciler
                     .load_sitewide_bmc_password()
                     .await
                     .map_err(|err| SiteExplorerError::EndpointExplorationError {
@@ -1949,7 +1949,11 @@ impl SiteExplorer {
         let sitewide_bmc_password = match sitewide {
             Some(Ok(ref password)) => Some(password),
             Some(Err(error)) if pending_dpf.is_empty() => return Err(error),
-            _ => None,
+            Some(Err(_)) => {
+                explore_endpoint_data.retain(|e| pending_dpf.contains(&e.iface.mac_address));
+                None
+            }
+            None => None,
         };
         let preload_macs = if sitewide_bmc_password.is_some() {
             planned_macs.as_slice()
@@ -1959,7 +1963,7 @@ impl SiteExplorer {
         let root_credentials = futures_util::stream::iter(preload_macs.iter().copied())
             .map(|mac| async move {
                 let credentials = self.endpoint_explorer.load_bmc_root_credentials(mac).await;
-                (mac, PlannedBmcRootCredentials::from_pointee(credentials))
+                (mac, credentials)
             })
             .buffer_unordered(concurrency)
             .collect::<HashMap<_, _>>()
@@ -1967,12 +1971,29 @@ impl SiteExplorer {
         let mut recoveries = self
             .dpf_recovery
             .select_targets(&explore_endpoint_data, &pending_dpf);
+        let needs_setup = |mac: &MacAddress| {
+            !pending_dpf.contains(mac)
+                && matches!(
+                    root_credentials[mac],
+                    Err(EndpointExplorationError::MissingCredentials { .. })
+                )
+        };
+        let candidates = explore_endpoint_data
+            .iter()
+            .copied()
+            .filter(|endpoint| needs_setup(&endpoint.iface.mac_address))
+            .collect::<Vec<_>>();
+        let mut setups = if candidates.is_empty() {
+            HashMap::new()
+        } else {
+            self.bmc_credential_reconciler.reconcile(candidates)
+        };
         metrics.record_phase_latency("update_explored_endpoints_plan", plan_start.elapsed());
 
         let concurrency_limiter = tokio::sync::Semaphore::new(concurrency);
 
         let probe_start = Instant::now();
-        // Submit one recovery at the MAC's first plan position, even when round-robin
+        // Submit one credential operation at the MAC's first plan position, even when round-robin
         // selected a later alias. All other addresses for that MAC skip probing.
         let mut exploration_results = explore_endpoint_data
             .into_iter()
@@ -1981,11 +2002,8 @@ impl SiteExplorer {
                 let credentials = root_credentials.get(&mac);
                 let action = if pending_dpf.contains(&mac) {
                     EndpointAction::DpfRecovery(recoveries.remove(&mac)?)
-                } else if matches!(
-                    credentials?.load().as_ref(),
-                    Err(EndpointExplorationError::MissingCredentials { .. })
-                ) {
-                    EndpointAction::CredentialSetup
+                } else if needs_setup(&mac) {
+                    EndpointAction::CredentialSetup(setups.remove(&mac)?)
                 } else {
                     EndpointAction::Explore
                 };
@@ -2003,14 +2021,19 @@ impl SiteExplorer {
                                 )
                                 .await
                         }
-                        EndpointAction::CredentialSetup | EndpointAction::Explore => {
-                            self.endpoint_exploration_service
-                                .probe_endpoint(
-                                    endpoint,
-                                    limiter,
-                                    credentials?,
+                        EndpointAction::CredentialSetup(target) => {
+                            self.bmc_credential_reconciler
+                                .reconcile_endpoint(
+                                    target,
                                     sitewide_bmc_password?,
+                                    &self.endpoint_exploration_service,
+                                    limiter,
                                 )
+                                .await
+                        }
+                        EndpointAction::Explore => {
+                            self.endpoint_exploration_service
+                                .probe_endpoint(endpoint, limiter, credentials?)
                                 .await
                         }
                     }

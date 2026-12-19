@@ -43,6 +43,7 @@ struct TestEnv {
 
 async fn create_test_env(pool: PgPool) -> TestEnv {
     let harness = TestHarness::builder(pool)
+        .with_sitewide_bmc_credentials()
         .with_api_builder_fn(|builder| {
             builder.with_credential_manager(Arc::new(TestCredentialManager::new(
                 Credentials::UsernamePassword {

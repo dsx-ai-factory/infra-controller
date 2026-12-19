@@ -544,14 +544,17 @@ impl From<EndpointExplorationServiceError> for CarbideError {
                 ))
             }
             suppressed_error @ (EndpointExplorationServiceError::Suppressed { .. }
-            | EndpointExplorationServiceError::DpfProvisioning { .. }) => {
+            | EndpointExplorationServiceError::DpfProvisioning { .. }
+            | EndpointExplorationServiceError::CredentialsNotInitialized(_)) => {
                 CarbideError::FailedPrecondition(suppressed_error.to_string())
             }
             EndpointExplorationServiceError::ConcurrentModification { kind, version } => {
                 CarbideError::ConcurrentModificationError(kind, version)
             }
-            background_error @ EndpointExplorationServiceError::BackgroundTaskFailed { .. } => {
-                CarbideError::internal(background_error.to_string())
+            internal_error @ (EndpointExplorationServiceError::BackgroundTaskFailed { .. }
+            | EndpointExplorationServiceError::CredentialLookup(_)
+            | EndpointExplorationServiceError::CredentialRecoveryPending(_)) => {
+                CarbideError::internal(internal_error.to_string())
             }
         }
     }

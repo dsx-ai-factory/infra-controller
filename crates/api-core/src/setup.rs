@@ -737,12 +737,8 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
         )
         .with_driver_connector(driver_connector.clone()),
     );
-    let bmc_explorer = carbide_site_explorer::new_bmc_explorer(
-        bmc_client.clone(),
-        &carbide_config.site_explorer,
-        db_pool.clone(),
-        instrumentation.clone(),
-    );
+    let bmc_explorer =
+        carbide_site_explorer::new_bmc_explorer(bmc_client.clone(), &carbide_config.site_explorer);
     let endpoint_exploration_service = Arc::new(EndpointExplorationService::new(
         db_pool.clone(),
         bmc_explorer.clone(),
@@ -815,12 +811,6 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
             ),
         ) => result?,
     };
-
-    bmc_explorer.set_dpf_per_dpu_bmc_credentials(
-        dpf_sdk
-            .as_ref()
-            .is_some_and(|sdk| sdk.supports_per_dpu_bmc_credentials()),
-    );
 
     let component_manager = if let Some(cd_config) = &carbide_config.component_manager {
         match component_manager::component_manager::build_component_manager(
@@ -3031,11 +3021,20 @@ async fn initialize_and_start_controllers<'a>(
         }
         config
     };
+    let bmc_credential_reconciler = carbide_site_explorer::BmcCredentialReconciler::new(
+        bmc_client.clone(),
+        Some(db_pool.clone()),
+        api_service.instrumentation.clone(),
+        dpf_sdk
+            .as_ref()
+            .is_some_and(|sdk| sdk.supports_per_dpu_bmc_credentials()),
+    );
     let mut site_explorer = SiteExplorer::new(
         db_pool.clone(),
         site_explorer_config,
         meter.clone(),
         endpoint_exploration_service.clone(),
+        bmc_credential_reconciler,
         bmc_client.clone(),
         api_service.resource_pool_registry.clone(),
         common_pools.clone(),

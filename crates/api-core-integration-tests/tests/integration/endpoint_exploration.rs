@@ -16,12 +16,18 @@
  */
 
 use std::net::IpAddr;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use carbide_redfish::libredfish::test_support::RedfishSim;
+use carbide_secrets::credentials::{
+    BmcCredentialType, CredentialKey, CredentialReader, CredentialWriter, Credentials,
+};
+use carbide_secrets::test_support::credentials::TestCredentialManager;
 use carbide_test_harness::MockEndpointExplorer;
 use carbide_test_harness::prelude::*;
 use carbide_test_harness::test_support::fixture_config::FixtureDefault as _;
+use futures_util::FutureExt;
 use model::site_explorer::{EndpointExplorationError, ExploredEndpoint};
 use model::test_support::{DpuConfig, ManagedHostConfig};
 use tonic::Request;
@@ -123,8 +129,11 @@ async fn manual_exploration_leaves_detached_dpf_recovery_to_the_periodic_explore
 async fn test_manual_exploration_preserves_endpoint_results_when_sitewide_password_loading_fails(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    use carbide_site_explorer::errors::SiteExplorerError;
+
     let endpoint_explorer = MockEndpointExplorer::default();
     let env = TestHarness::builder(pool)
+        .with_sitewide_bmc_credentials()
         .with_api_builder_fn({
             let endpoint_explorer = endpoint_explorer.clone();
             move |builder| builder.with_endpoint_explorer(endpoint_explorer)
@@ -147,15 +156,30 @@ async fn test_manual_exploration_preserves_endpoint_results_when_sitewide_passwo
     mh.advance_to_converged_ready().await;
     let bmc_ip = build_data.host_bmc_ip();
     let initial = explored_endpoint(&env, bmc_ip).await?;
-    let load_error = EndpointExplorationError::MissingCredentials {
-        key: "machines/bmc/site/root".to_string(),
-        cause: "site-wide password unavailable".to_string(),
+    // Manual probes can still use the per-device credentials supplied by the mock.
+    let sitewide = CredentialKey::BmcCredentials {
+        credential_type: BmcCredentialType::SiteWideRoot,
     };
-    endpoint_explorer.set_sitewide_bmc_password_result(Err(load_error.clone()));
+    env.api()
+        .credential_manager()
+        .delete_credentials(&sitewide)
+        .await
+        .expect("remove the site-wide BMC root credential");
+    assert!(matches!(
+        site_explorer.run_single_iteration().await,
+        Err(SiteExplorerError::EndpointExplorationError {
+            action: "load_sitewide_bmc_password",
+            err: EndpointExplorationError::MissingCredentials { key, .. },
+        }) if key == sitewide.to_key_str().as_ref()
+    ));
+
+    let probe_error = EndpointExplorationError::Unreachable {
+        details: Some("test transport failure".to_string()),
+    };
 
     for (scenario, endpoint_result) in [
         ("stored BMC credentials", Ok(initial.report.clone())),
-        ("site-wide password required", Err(load_error)),
+        ("the inventory probe fails", Err(probe_error)),
     ] {
         let expected_error = endpoint_result.as_ref().err().cloned();
         endpoint_explorer.insert_endpoint_result(bmc_ip, endpoint_result);
@@ -198,7 +222,7 @@ async fn test_manual_exploration_preserves_endpoint_results_when_sitewide_passwo
             let error = result.expect_err("ad-hoc exploration returns the endpoint error directly");
             assert_eq!(error.code(), tonic::Code::Internal, "{scenario}");
             assert!(
-                error.message().contains("machines/bmc/site/root"),
+                error.message().contains("test transport failure"),
                 "{scenario}: {error}"
             );
         } else {
@@ -216,6 +240,178 @@ async fn test_manual_exploration_preserves_endpoint_results_when_sitewide_passwo
         );
     }
 
+    Ok(())
+}
+
+#[sqlx_test]
+async fn test_harness_leaves_sitewide_bmc_credentials_missing_by_default(pool: PgPool) {
+    let env = TestHarness::builder(pool).build().await;
+    let store = env.api().credential_manager();
+    let key = CredentialKey::BmcCredentials {
+        credential_type: BmcCredentialType::SiteWideRoot,
+    };
+    assert_eq!(
+        store.get_credentials(&key).await.unwrap(),
+        None,
+        "generic harness construction must leave the store empty"
+    );
+    let explorer = env.default_test_site_explorer();
+    explorer
+        .run_single_iteration()
+        .await
+        .expect_err("unseeded exploration must expose the missing credential");
+    assert_eq!(store.get_credentials(&key).await.unwrap(), None);
+}
+
+#[sqlx_test]
+async fn test_harness_seeds_sitewide_bmc_credentials_once_before_host_creation(pool: PgPool) {
+    let store = Arc::new(TestCredentialManager::default());
+    let env = TestHarness::builder(pool)
+        .with_sitewide_bmc_credentials()
+        .with_api_builder_fn({
+            let store = store.clone();
+            move |b| b.with_credential_manager(store)
+        })
+        .build()
+        .await;
+    let key = CredentialKey::BmcCredentials {
+        credential_type: BmcCredentialType::SiteWideRoot,
+    };
+    let seeded = store
+        .get_credentials(&key)
+        .await
+        .unwrap()
+        .expect("opt-in harness build must seed the missing version-zero credential");
+    let explorer = env.default_test_site_explorer();
+    let domain = env.test_domain().await;
+    let underlay = env
+        .network_controller()
+        .create_underlay_segment(&domain)
+        .await;
+    env.managed_host_builder(&explorer, underlay).build().await;
+    assert_eq!(store.get_credentials(&key).await.unwrap(), Some(seeded));
+
+    store.delete_credentials(&key).await.unwrap();
+    let explorer = env.test_site_explorer(Default::default());
+    explorer
+        .run_single_iteration()
+        .await
+        .expect_err("creating or running another explorer must not reseed credentials");
+    let result = AssertUnwindSafe(env.managed_host_builder(&explorer, underlay).build())
+        .catch_unwind()
+        .await;
+    let panic = result
+        .err()
+        .expect("another host must encounter the missing periodic credential");
+    assert!(panic.downcast_ref::<String>().is_some_and(|message| {
+        message.contains("load_sitewide_bmc_password") && message.contains("MissingCredentials")
+    }));
+    assert_eq!(
+        store.get_credentials(&key).await.unwrap(),
+        None,
+        "host creation must not recreate an intentionally deleted secret"
+    );
+    explorer
+        .run_single_iteration()
+        .await
+        .expect_err("the credential must remain missing after host creation");
+}
+
+#[sqlx_test]
+async fn test_harness_preserves_supplied_sitewide_bmc_credentials(pool: PgPool) {
+    let store = Arc::new(TestCredentialManager::default());
+    let key = CredentialKey::BmcCredentials {
+        credential_type: BmcCredentialType::SiteWideRoot,
+    };
+    let supplied = Credentials::new("", "explicit-sitewide-password");
+    store.set_credentials(&key, &supplied).await.unwrap();
+    let env = TestHarness::builder(pool)
+        .with_sitewide_bmc_credentials()
+        .with_api_builder_fn({
+            let store = store.clone();
+            move |b| b.with_credential_manager(store)
+        })
+        .build()
+        .await;
+    assert_eq!(
+        env.api()
+            .credential_manager()
+            .get_credentials(&key)
+            .await
+            .unwrap(),
+        Some(supplied),
+        "opt-in setup must preserve the supplied credential manager and value"
+    );
+}
+
+#[sqlx_test]
+async fn test_harness_and_additional_hosts_use_active_version_without_accessing_v0(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use carbide_secrets::ChainedCredentialReader;
+    use carbide_secrets::chained_reader::BmcSiteWideRootV0BackendCredentialBlocker;
+    use carbide_secrets::credentials::CompositeCredentialManager;
+    use db::ConditionalWrite;
+    use db::credential_rotation::{CredentialRotationType, set_next_target_version};
+
+    let store = Arc::new(TestCredentialManager::default());
+    let old_key = CredentialKey::BmcCredentials {
+        credential_type: BmcCredentialType::SiteWideRoot,
+    };
+    let active_key = CredentialKey::BmcCredentials {
+        credential_type: BmcCredentialType::site_wide_root(1),
+    };
+    let active = Credentials::new("", "active-version-one-password");
+    store
+        .set_credentials(&old_key, &Credentials::new("", "obsolete-version-zero"))
+        .await
+        .unwrap();
+    store.set_credentials(&active_key, &active).await.unwrap();
+    let manager = Arc::new(CompositeCredentialManager::new(
+        ChainedCredentialReader::from(vec![
+            Box::new(BmcSiteWideRootV0BackendCredentialBlocker) as Box<dyn CredentialReader>,
+            Box::new(store.clone()),
+        ]),
+        store.clone(),
+    ));
+    let mut txn = pool.begin().await?;
+    assert!(matches!(
+        set_next_target_version(
+            txn.as_mut(),
+            CredentialRotationType::Bmc,
+            0,
+            serde_json::json!({})
+        )
+        .await?,
+        ConditionalWrite::Applied(_)
+    ));
+    txn.commit().await?;
+
+    // The configured reader rejects v0: even attempting that lookup would fail
+    // opt-in harness construction or the host builder rather than load the active v1.
+    let env = TestHarness::builder(pool)
+        .with_sitewide_bmc_credentials()
+        .with_api_builder_fn(move |b| b.with_credential_manager(manager))
+        .build()
+        .await;
+    assert_eq!(
+        store.get_credentials(&old_key).await.unwrap(),
+        Some(Credentials::new("", "obsolete-version-zero"))
+    );
+    let explorer = env.default_test_site_explorer();
+    let domain = env.test_domain().await;
+    let underlay = env
+        .network_controller()
+        .create_underlay_segment(&domain)
+        .await;
+    env.managed_host_builder(&explorer, underlay).build().await;
+    store.delete_credentials(&old_key).await.unwrap();
+    env.managed_host_builder(&explorer, underlay).build().await;
+    assert_eq!(store.get_credentials(&old_key).await.unwrap(), None);
+    assert_eq!(
+        store.get_credentials(&active_key).await.unwrap(),
+        Some(active)
+    );
     Ok(())
 }
 

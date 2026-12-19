@@ -27,9 +27,12 @@ use bmc_mock::HardwareType;
 use bmc_platform::{PowerState as BmcPowerState, ResetType};
 use carbide_instrument::testing::capture_logs_on_current_thread;
 use carbide_redfish::libredfish::test_support::RedfishSim;
+use carbide_secrets::SecretsError;
 use carbide_secrets::credentials::{
-    BmcCredentialType, CredentialKey, Credentials, DpfBmcRotationCandidate,
+    BmcCredentialType, CompositeCredentialManager, CredentialKey, CredentialManager,
+    CredentialReader, CredentialWriter, Credentials, DpfBmcRotationCandidate,
 };
+use carbide_secrets::test_support::credentials::TestCredentialManager;
 use carbide_site_explorer::EndpointExplorationServiceError;
 use carbide_site_explorer::config::SiteExplorerConfig;
 use carbide_test_harness::network::segment::TestNetworkSegment;
@@ -71,13 +74,187 @@ use tonic::Request;
 
 use crate::env::{self, Env};
 
-const LAST_RUN_MISSING_CREDENTIAL_KEY: &str = "machines/bmc/site/root";
+fn bmc_root_key(mac: MacAddress) -> CredentialKey {
+    CredentialKey::BmcCredentials {
+        credential_type: BmcCredentialType::BmcRoot {
+            bmc_mac_address: mac,
+        },
+    }
+}
+
+async fn stored_bmc_credentials(
+    store: Arc<TestCredentialManager>,
+    mac: MacAddress,
+) -> Result<Credentials, EndpointExplorationError> {
+    store
+        .get_credentials(&bmc_root_key(mac))
+        .await
+        .unwrap()
+        .ok_or_else(|| EndpointExplorationError::MissingCredentials {
+            key: bmc_root_key(mac).to_key_str().to_string(),
+            cause: "not initialized".to_string(),
+        })
+}
+
+async fn credential_test_env(
+    pool: PgPool,
+) -> Result<(Env, Arc<TestCredentialManager>, Arc<RedfishSim>), Box<dyn std::error::Error>> {
+    let credentials = Arc::new(TestCredentialManager::default());
+    credentials
+        .set_credentials(
+            &CredentialKey::BmcCredentials {
+                credential_type: BmcCredentialType::SiteWideRoot,
+            },
+            &Credentials::new("", "test-sitewide-password"),
+        )
+        .await
+        .expect("test credential store operation");
+    let (env, sim) = credential_env_with_manager(pool, credentials.clone()).await;
+    Ok((env, credentials, sim))
+}
+
+async fn credential_env_with_manager(
+    pool: PgPool,
+    credentials: Arc<dyn CredentialManager>,
+) -> (Env, Arc<RedfishSim>) {
+    let sim = Arc::new(RedfishSim::default());
+    sim.set_service_root_product(Some("BlueField-3 DPU".to_string()));
+    sim.seed_user("root", "0penBmc");
+    let test_harness = TestHarness::builder(pool.clone())
+        .with_sitewide_bmc_credentials()
+        .with_api_builder_fn({
+            let sim = sim.clone();
+            move |b| {
+                b.with_credential_manager(credentials)
+                    .with_redfish_pool(sim)
+            }
+        })
+        .build()
+        .await;
+    let domain = test_harness.test_domain().await;
+    let underlay_segment = test_harness
+        .network_controller()
+        .create_underlay_segment(&domain)
+        .await;
+    (
+        Env {
+            pool,
+            underlay_segment,
+            test_harness,
+        },
+        sim,
+    )
+}
+
+#[derive(Default)]
+struct SitewideRootReader {
+    store: Arc<TestCredentialManager>,
+    reads: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl CredentialReader for SitewideRootReader {
+    async fn get_credentials(
+        &self,
+        key: &CredentialKey,
+    ) -> Result<Option<Credentials>, SecretsError> {
+        if matches!(
+            key,
+            CredentialKey::BmcCredentials {
+                credential_type: BmcCredentialType::SiteWideRoot
+                    | BmcCredentialType::SiteWideRootVersioned { .. },
+            }
+        ) {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+        }
+        self.store.get_credentials(key).await
+    }
+}
+
+#[sqlx_test]
+async fn reconciliation_shares_one_sitewide_root_snapshot_per_iteration(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use db::credential_rotation::{
+        CredentialRotationType, device_rotation_status, set_next_target_version,
+    };
+
+    let reader = Arc::new(SitewideRootReader::default());
+    let store = reader.store.clone();
+    let manager = Arc::new(CompositeCredentialManager::new(
+        reader.clone(),
+        store.clone(),
+    ));
+    let (env, _) = credential_env_with_manager(pool, manager).await;
+    let explorer = env.test_site_explorer(SiteExplorerConfig::default());
+    let mock = explorer.endpoint_explorer();
+    mock.set_bmc_root_credential_loader({
+        let store = store.clone();
+        move |mac| Box::pin(stored_bmc_credentials(store.clone(), mac))
+    });
+
+    let mut first = vec![
+        env.new_machine("02:00:00:00:15:01", "Vendor"),
+        env.new_machine("02:00:00:00:15:02", "Vendor"),
+    ];
+    first.discover_dhcp(env.api()).await?;
+    let before = reader.reads.load(Ordering::Relaxed);
+    explorer.run_single_iteration().await?;
+    assert_eq!(reader.reads.load(Ordering::Relaxed) - before, 1);
+
+    // Leave v0 readable so a stale lookup would enroll the new BMC with the wrong password.
+    store
+        .set_credentials(
+            &CredentialKey::BmcCredentials {
+                credential_type: BmcCredentialType::site_wide_root(1),
+            },
+            &Credentials::new("", "rotated-sitewide-password"),
+        )
+        .await
+        .expect("stage the next site-wide BMC credential");
+    let mut txn = env.pool.txn_begin().await?;
+    let rotation = set_next_target_version(
+        txn.as_mut(),
+        CredentialRotationType::Bmc,
+        0,
+        serde_json::json!({}),
+    )
+    .await?;
+    assert!(matches!(rotation, ConditionalWrite::Applied(_)));
+    txn.commit().await?;
+
+    for bmc in &first {
+        mock.insert_endpoint_result(bmc.ip.parse()?, Ok(EndpointExplorationReport::default()));
+    }
+    let mut next = env.new_machine("02:00:00:00:15:03", "Vendor");
+    next.discover_dhcp(env.api()).await?;
+    let before = reader.reads.load(Ordering::Relaxed);
+    explorer.run_single_iteration().await?;
+    assert_eq!(reader.reads.load(Ordering::Relaxed) - before, 1);
+
+    for (mac, version, password) in [
+        (first[0].mac, 0, "test-sitewide-bmc-password"),
+        (first[1].mac, 0, "test-sitewide-bmc-password"),
+        (next.mac, 1, "rotated-sitewide-password"),
+    ] {
+        assert_eq!(
+            stored_bmc_credentials(store.clone(), mac).await?,
+            Credentials::new("root", password),
+        );
+        let enrolled = device_rotation_status(&env.pool, CredentialRotationType::Bmc, mac)
+            .await?
+            .expect("BMC must be enrolled");
+        assert_eq!(enrolled.current_version, Some(version), "{mac}");
+    }
+    Ok(())
+}
 
 #[sqlx_test]
 async fn periodic_plan_loads_selected_bmc_credentials_once_with_bounded_concurrency(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let env = Env::new(pool).await;
+    let (env, credentials, sim) = credential_test_env(pool).await?;
+    sim.set_enforce_auth(true);
     let mut bmcs = vec![
         env.new_machine("02:00:00:00:10:01", "Vendor"),
         env.new_machine("02:00:00:00:10:02", "Vendor"),
@@ -86,10 +263,12 @@ async fn periodic_plan_loads_selected_bmc_credentials_once_with_bounded_concurre
     ];
     bmcs.discover_dhcp(env.api()).await?;
     let alias = "2001:db8::10".parse()?;
+    let missing_alias = "2001:db8::11".parse()?;
     let selected = [
         bmcs[0].ip.parse()?,
         alias,
         bmcs[1].ip.parse()?,
+        missing_alias,
         bmcs[2].ip.parse()?,
     ];
     let report = EndpointExplorationReport {
@@ -97,32 +276,36 @@ async fn periodic_plan_loads_selected_bmc_credentials_once_with_bounded_concurre
         ..Default::default()
     };
     let mut txn = env.pool.txn_begin().await?;
-    let interfaces = db::machine_interface::find_by_mac_address(txn.as_mut(), bmcs[0].mac).await?;
-    db::machine_interface_address::insert(
-        txn.as_mut(),
-        interfaces[0].id,
-        alias,
-        AllocationType::Dhcp,
-    )
-    .await?;
+    for (mac, alias) in [(bmcs[0].mac, alias), (bmcs[1].mac, missing_alias)] {
+        let interfaces = db::machine_interface::find_by_mac_address(txn.as_mut(), mac).await?;
+        db::machine_interface_address::insert(
+            txn.as_mut(),
+            interfaces[0].id,
+            alias,
+            AllocationType::Dhcp,
+        )
+        .await?;
+    }
     for address in selected {
-        db::explored_endpoints::insert(address, &report, false, &mut txn).await?;
+        db::explored_endpoints::insert(address, &report, false, txn.as_mut()).await?;
     }
     db::explored_endpoints::request_exploration_for_addresses(&selected, txn.as_mut()).await?;
     txn.commit().await?;
-
+    let [stored_mac, missing_mac, failing_mac] = [bmcs[0].mac, bmcs[1].mac, bmcs[2].mac];
+    credentials
+        .set_credentials(
+            &bmc_root_key(stored_mac),
+            &Credentials::new("root", "stored-password"),
+        )
+        .await
+        .expect("test credential store operation");
     let explorer = env.test_site_explorer(SiteExplorerConfig {
         explorations_per_run: 0,
         concurrent_explorations: 2,
         ..Default::default()
     });
-    explorer.insert_endpoints(selected.map(|address| (address, report.clone())).to_vec());
-
-    let [stored_mac, missing_mac, failing_mac] = [bmcs[0].mac, bmcs[1].mac, bmcs[2].mac];
-    let missing = EndpointExplorationError::MissingCredentials {
-        key: "missing BMC credential".to_string(),
-        cause: "no credentials exist".to_string(),
-    };
+    let mock = explorer.endpoint_explorer();
+    mock.insert_endpoints(selected.map(|address| (address, report.clone())).to_vec());
     let vault_failure = EndpointExplorationError::SecretsEngineError {
         cause: "injected Vault failure".to_string(),
     };
@@ -130,40 +313,49 @@ async fn periodic_plan_loads_selected_bmc_credentials_once_with_bounded_concurre
     let peak = Arc::new(AtomicUsize::new(0));
     let release = Arc::new(Semaphore::new(0));
     let (started, mut loads) = mpsc::unbounded_channel();
-    explorer
-        .endpoint_explorer()
-        .set_bmc_root_credential_loader({
-            let (active, peak, release) = (active.clone(), peak.clone(), release.clone());
-            let (missing, vault_failure) = (missing.clone(), vault_failure.clone());
-            move |mac| {
-                let (active, peak, release) = (active.clone(), peak.clone(), release.clone());
-                let started = started.clone();
-                let result = match mac {
-                    mac if mac == stored_mac => Ok(Credentials::new("root", "test-password")),
-                    mac if mac == missing_mac => Err(missing.clone()),
-                    mac if mac == failing_mac => Err(vault_failure.clone()),
-                    _ => panic!("loaded credentials for an endpoint outside the plan"),
+    mock.set_bmc_root_credential_loader({
+        let (active, peak, release, credentials) = (
+            active.clone(),
+            peak.clone(),
+            release.clone(),
+            credentials.clone(),
+        );
+        let vault_failure = vault_failure.clone();
+        move |mac| {
+            assert!(
+                [stored_mac, missing_mac, failing_mac].contains(&mac),
+                "loaded an endpoint outside the selected plan"
+            );
+            let (active, peak, release, credentials, started, vault_failure) = (
+                active.clone(),
+                peak.clone(),
+                release.clone(),
+                credentials.clone(),
+                started.clone(),
+                vault_failure.clone(),
+            );
+            Box::pin(async move {
+                peak.fetch_max(
+                    active.fetch_add(1, Ordering::Relaxed) + 1,
+                    Ordering::Relaxed,
+                );
+                started.send(mac).unwrap();
+                release.acquire().await.unwrap().forget();
+                let result = if mac == failing_mac {
+                    Err(vault_failure)
+                } else {
+                    stored_bmc_credentials(credentials, mac).await
                 };
-                Box::pin(async move {
-                    peak.fetch_max(
-                        active.fetch_add(1, Ordering::Relaxed) + 1,
-                        Ordering::Relaxed,
-                    );
-                    started.send(mac).unwrap();
-                    release.acquire().await.unwrap().forget();
-                    active.fetch_sub(1, Ordering::Relaxed);
-                    result
-                })
-            }
-        });
-
+                active.fetch_sub(1, Ordering::Relaxed);
+                result
+            })
+        }
+    });
     let release_loads = async {
         let first = loads.recv().await.unwrap();
         let second = loads.recv().await.unwrap();
-        assert_eq!(
-            explorer.endpoint_explorer().explore_endpoint_call_count(),
-            0
-        );
+        assert_eq!(mock.explore_endpoint_call_count(), 0);
+        assert!(sim.create_client_calls().is_empty());
         release.add_permits(1);
         let third = loads.recv().await.unwrap();
         release.add_permits(2);
@@ -177,37 +369,417 @@ async fn periodic_plan_loads_selected_bmc_credentials_once_with_bounded_concurre
     assert_eq!(peak.load(Ordering::Relaxed), 2);
     assert_eq!(
         observed.into_iter().sorted().collect::<Vec<_>>(),
-        [stored_mac, missing_mac, failing_mac],
+        [stored_mac, missing_mac, failing_mac]
     );
     assert!(
         loads.try_recv().is_err(),
-        "an alias must not reload credentials"
+        "an alias or reconciliation must not reload root credentials"
     );
-    let calls = explorer
-        .endpoint_explorer()
+    let probed = mock
         .explore_endpoint_calls
         .lock()
-        .unwrap();
-    assert_eq!(calls.len(), selected.len());
-    for (address, expected) in
-        selected
-            .into_iter()
-            .zip([Ok(()), Ok(()), Err(missing), Err(vault_failure)])
-    {
-        let call = calls
+        .unwrap()
+        .iter()
+        .map(|call| call.ip_address)
+        .sorted()
+        .collect::<Vec<_>>();
+    assert_eq!(probed, selected[..2]);
+    assert!(
+        sim.create_client_calls()
             .iter()
-            .find(|call| call.ip_address == address)
+            .all(|call| call.host == selected[2].to_string())
+    );
+    assert!(!sim.auth_attempts().is_empty());
+    // A second initialization of this MAC would try the now-stale factory
+    // password again, even if it reused the same representative address.
+    assert!(sim.auth_attempts().iter().all(|attempt| attempt.authorized));
+    assert_eq!(
+        credentials
+            .get_credentials(&bmc_root_key(missing_mac))
+            .await
+            .expect("test credential store operation"),
+        Some(Credentials::new("root", "test-sitewide-password"))
+    );
+    assert_eq!(
+        sim.user_password("root").as_deref(),
+        Some("test-sitewide-password")
+    );
+    let reports = db::explored_endpoints::find_all(&env.pool).await?;
+    for address in &selected[2..4] {
+        let endpoint = reports
+            .iter()
+            .find(|report| report.address == *address)
             .unwrap();
-        assert_eq!(call.planned_root.as_ref(), Some(&expected));
-        assert_eq!(call.sitewide_bmc_password_version, Some(0));
+        assert!(endpoint.exploration_requested);
+        assert_eq!(endpoint.report_version.version_nr(), 1);
+        assert!(endpoint.report.last_exploration_error.is_none());
+    }
+    let failed = reports
+        .iter()
+        .find(|report| report.address == selected[4])
+        .unwrap();
+    assert_eq!(
+        failed.report.last_exploration_error.as_ref(),
+        Some(&vault_failure)
+    );
+    assert!(!failed.exploration_requested);
+
+    // The same loader now reads the credential persisted by real reconciliation.
+    // Leave its synchronization gate open for subsequent iterations.
+    release.add_permits(10);
+    let redfish_calls = sim.create_client_calls();
+    explorer.run_single_iteration().await?;
+    assert_eq!(loads.try_recv()?, missing_mac);
+    assert!(loads.try_recv().is_err());
+    assert_eq!(sim.create_client_calls(), redfish_calls);
+    let probed = mock.explore_endpoint_calls.lock().unwrap()[2..]
+        .iter()
+        .map(|call| call.ip_address)
+        .sorted()
+        .collect::<Vec<_>>();
+    assert_eq!(probed, selected[2..4]);
+    let reports = db::explored_endpoints::find_all(&env.pool).await?;
+    for address in &selected[2..4] {
+        let endpoint = reports
+            .iter()
+            .find(|report| report.address == *address)
+            .unwrap();
+        assert!(!endpoint.exploration_requested);
+        assert_eq!(endpoint.report_version.version_nr(), 2);
+    }
+
+    // Recovery has its own round-robin counter. Its first batch must report the
+    // missing drain check on IPv4 even though credential setup already ran.
+    let mut txn = env.pool.txn_begin().await?;
+    let host = model::test_support::machine_snapshot::host_machine_id();
+    let operation_id = uuid::Uuid::new_v4();
+    db::dpf_bmc_rotation::insert(
+        txn.as_mut(),
+        &db::dpf_bmc_rotation::Recovery {
+            device_mac: missing_mac,
+            operation_id,
+            host_machine_id: host.to_string(),
+            host_dpf_id: "02-00-00-00-00-10".to_string(),
+            previous_version: Some(0),
+            target_version: 1,
+            patch_pending: false,
+            detached: false,
+        },
+    )
+    .await?;
+    db::dpf_bmc_rotation::detach(txn.as_mut(), &host, &[missing_mac]).await?;
+    db::explored_endpoints::request_exploration_for_addresses(&selected[2..4], txn.as_mut())
+        .await?;
+    txn.commit().await?;
+    explorer.run_single_iteration().await?;
+    assert_eq!(mock.explore_endpoint_call_count(), 4);
+    assert_eq!(sim.create_client_calls(), redfish_calls);
+    let pending = db::dpf_bmc_rotation::get(&env.pool, missing_mac)
+        .await?
+        .unwrap();
+    assert_eq!(pending.operation_id, operation_id);
+    let reports = db::explored_endpoints::find_all(&env.pool).await?;
+    let failed = reports.iter().find(|e| e.address == selected[2]).unwrap();
+    assert!(
+        matches!(&failed.report.last_exploration_error, Some(EndpointExplorationError::Other { details }) if details.contains("drained"))
+    );
+    assert!(!failed.exploration_requested);
+    let waiting = reports.iter().find(|e| e.address == missing_alias).unwrap();
+    assert!(waiting.exploration_requested);
+    assert_eq!(waiting.report_version.version_nr(), 2);
+    assert!(waiting.report.last_exploration_error.is_none());
+    Ok(())
+}
+
+#[sqlx_test]
+async fn credential_reconciliation_batches_rotate_aliases_and_share_probe_concurrency(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (env, credentials, sim) = credential_test_env(pool).await?;
+    let explorer = env.test_site_explorer(SiteExplorerConfig {
+        explorations_per_run: 0,
+        concurrent_explorations: 2,
+        ..Default::default()
+    });
+    let mock = explorer.endpoint_explorer();
+    mock.set_bmc_root_credential_loader({
+        let credentials = credentials.clone();
+        move |mac| Box::pin(stored_bmc_credentials(credentials.clone(), mac))
+    });
+    // Empty iterations must not contact a BMC or advance round-robin selection.
+    explorer.run_single_iteration().await?;
+    assert!(sim.create_client_calls().is_empty());
+    let mut bmcs = vec![
+        env.new_machine("02:00:00:00:12:01", "Vendor"),
+        env.new_machine("02:00:00:00:12:02", "Vendor"),
+        env.new_machine("02:00:00:00:12:03", "Vendor"),
+    ];
+    bmcs.discover_dhcp(env.api()).await?;
+    let [first_mac, ready_mac, second_mac] = [bmcs[0].mac, bmcs[1].mac, bmcs[2].mac];
+    let [first_ipv4, first_ipv6, second_ipv4, second_ipv6, ready]: [IpAddr; 5] = [
+        bmcs[0].ip.parse()?,
+        "2001:db8::12".parse()?,
+        bmcs[2].ip.parse()?,
+        "2001:db8::13".parse()?,
+        bmcs[1].ip.parse()?,
+    ];
+    let addresses = [first_ipv4, first_ipv6, second_ipv4, second_ipv6, ready];
+    let initial = EndpointExplorationReport {
+        endpoint_type: EndpointType::Bmc,
+        ..Default::default()
+    };
+    let mut txn = env.pool.txn_begin().await?;
+    for (mac, ip) in [(first_mac, first_ipv6), (second_mac, second_ipv6)] {
+        let interfaces = db::machine_interface::find_by_mac_address(txn.as_mut(), mac).await?;
+        db::machine_interface_address::insert(
+            txn.as_mut(),
+            interfaces[0].id,
+            ip,
+            AllocationType::Dhcp,
+        )
+        .await?;
+    }
+    for ip in addresses {
+        db::explored_endpoints::insert(ip, &initial, false, txn.as_mut()).await?;
+    }
+    db::explored_endpoints::request_exploration_for_addresses(&addresses, txn.as_mut()).await?;
+    txn.commit().await?;
+    mock.insert_endpoints(addresses.map(|address| (address, initial.clone())).to_vec());
+    credentials
+        .set_credentials(
+            &bmc_root_key(ready_mac),
+            &Credentials::new("root", "initialized"),
+        )
+        .await
+        .expect("test credential store operation");
+    // Keep both devices uninitialized across batches and exercise real write-failure persistence.
+    credentials.set_set_credentials_failure(true);
+    let (paused, resume) = sim.pause_next_client_creation();
+    let inventory = mock.block_next_exploration();
+    let (iteration, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(explorer.run_single_iteration(), async {
+            paused.await.unwrap();
+            inventory.wait_until_started().await;
+            assert_eq!(mock.explore_endpoint_call_count(), 1);
+            // The first credential operation and inventory hold both permits;
+            // no call for the second MAC can have started.
+            let calls = sim.create_client_calls();
+            assert!(!calls.is_empty());
+            assert!(calls.iter().all(|call| call.host == first_ipv4.to_string()));
+            drop(resume);
+            inventory.release();
+        })
+    })
+    .await?;
+    iteration?;
+    let targets = sim
+        .create_client_calls()
+        .into_iter()
+        .map(|call| call.host)
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(
+        targets,
+        [first_ipv4.to_string(), second_ipv4.to_string()]
+            .into_iter()
+            .collect()
+    );
+    let reports = db::explored_endpoints::find_all(&env.pool).await?;
+    for endpoint in reports
+        .iter()
+        .filter(|e| e.address == first_ipv4 || e.address == second_ipv4)
+    {
+        assert!(matches!(
+            endpoint.report.last_exploration_error,
+            Some(EndpointExplorationError::SetCredentials { .. })
+        ));
+        assert!(!endpoint.exploration_requested);
+    }
+    for endpoint in reports
+        .iter()
+        .filter(|e| e.address == first_ipv6 || e.address == second_ipv6)
+    {
+        assert!(endpoint.report.last_exploration_error.is_none());
+        assert!(endpoint.exploration_requested);
+        assert_eq!(endpoint.report_version.version_nr(), 1);
+    }
+    let before = sim.create_client_calls().len();
+    let mut txn = env.pool.txn_begin().await?;
+    db::explored_endpoints::request_exploration_for_addresses(&addresses[..4], txn.as_mut())
+        .await?;
+    txn.commit().await?;
+    explorer.run_single_iteration().await?;
+    let targets = sim.create_client_calls()[before..]
+        .iter()
+        .map(|call| call.host.clone())
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(
+        targets,
+        [first_ipv6.to_string(), second_ipv6.to_string()]
+            .into_iter()
+            .collect()
+    );
+    assert_eq!(mock.explore_endpoint_call_count(), 1);
+    for mac in [first_mac, second_mac] {
+        assert_eq!(
+            credentials
+                .get_credentials(&bmc_root_key(mac))
+                .await
+                .expect("test credential store operation"),
+            None
+        );
+    }
+
+    credentials.set_set_credentials_failure(false);
+    let mut txn = env.pool.txn_begin().await?;
+    db::explored_endpoints::request_exploration_for_addresses(&addresses[..4], txn.as_mut())
+        .await?;
+    txn.commit().await?;
+    explorer.run_single_iteration().await?;
+    for mac in [first_mac, second_mac] {
+        assert_eq!(
+            credentials
+                .get_credentials(&bmc_root_key(mac))
+                .await
+                .expect("test credential store operation"),
+            Some(Credentials::new("root", "test-sitewide-password"))
+        );
     }
     assert_eq!(
-        explorer
-            .endpoint_explorer()
-            .sitewide_bmc_password_loads
-            .load(Ordering::Relaxed),
+        mock.explore_endpoint_call_count(),
         1,
+        "successful credential writes must defer inventory"
     );
+    let calls = sim.create_client_calls();
+    explorer.run_single_iteration().await?;
+    assert_eq!(sim.create_client_calls(), calls);
+    let probed = mock.explore_endpoint_calls.lock().unwrap()[1..]
+        .iter()
+        .map(|call| call.ip_address)
+        .sorted()
+        .collect::<Vec<_>>();
+    assert_eq!(
+        probed,
+        addresses[..4].iter().copied().sorted().collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+#[sqlx_test]
+async fn credential_reconciliation_and_inventory_follow_plan_order(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (env, credentials, sim) = credential_test_env(pool).await?;
+    let mut bmcs = vec![
+        env.new_machine("02:00:00:00:13:01", "Vendor"),
+        env.new_machine("02:00:00:00:13:02", "Vendor"),
+    ];
+    bmcs.discover_dhcp(env.api()).await?;
+    let missing_mac = bmcs[0].mac;
+    let missing: IpAddr = bmcs[0].ip.parse()?;
+    let alias: IpAddr = "2001:db8::14".parse()?;
+    let ready: IpAddr = bmcs[1].ip.parse()?;
+    let initial = EndpointExplorationReport {
+        endpoint_type: EndpointType::Bmc,
+        ..Default::default()
+    };
+    let mut txn = env.pool.txn_begin().await?;
+    let interfaces = db::machine_interface::find_by_mac_address(txn.as_mut(), missing_mac).await?;
+    db::machine_interface_address::insert(
+        txn.as_mut(),
+        interfaces[0].id,
+        alias,
+        AllocationType::Dhcp,
+    )
+    .await?;
+    for address in [missing, alias, ready] {
+        db::explored_endpoints::insert(address, &initial, false, txn.as_mut()).await?;
+    }
+    txn.commit().await?;
+    credentials
+        .set_credentials(
+            &bmc_root_key(bmcs[1].mac),
+            &Credentials::new("root", "initialized"),
+        )
+        .await
+        .expect("test credential store operation");
+    credentials.set_set_credentials_failure(true);
+    for priority_reconciliation in [false, true] {
+        let explorer = env.test_site_explorer(SiteExplorerConfig {
+            explorations_per_run: 3,
+            concurrent_explorations: 1,
+            ..Default::default()
+        });
+        let mock = explorer.endpoint_explorer();
+        mock.insert_endpoints(vec![(ready, initial.clone())]);
+        mock.set_bmc_root_credential_loader({
+            let credentials = credentials.clone();
+            move |mac| Box::pin(stored_bmc_credentials(credentials.clone(), mac))
+        });
+        let mut txn = env.pool.txn_begin().await?;
+        for endpoint in db::explored_endpoints::find_all(txn.as_mut()).await? {
+            assert_eq!(
+                db::explored_endpoints::try_update(
+                    endpoint.address,
+                    endpoint.report_version,
+                    &initial,
+                    false,
+                    txn.as_mut(),
+                )
+                .await?,
+                ConditionalWrite::Applied(()),
+            );
+        }
+        // The routine inventory report is explicitly older than representative IPv4.
+        // Using the representative's own position would admit inventory first even
+        // when this MAC's IPv6 alias occupies the priority tier.
+        for (address, version) in [(ready, "V1-T1"), (missing, "V1-T2")] {
+            sqlx::query("UPDATE explored_endpoints SET version=$1 WHERE address=$2")
+                .bind(version.parse::<config_version::ConfigVersion>()?)
+                .bind(address)
+                .execute(txn.as_mut())
+                .await?;
+        }
+        db::explored_endpoints::request_exploration_for_addresses(
+            &[if priority_reconciliation {
+                alias
+            } else {
+                ready
+            }],
+            txn.as_mut(),
+        )
+        .await?;
+        txn.commit().await?;
+        let before = sim.create_client_calls();
+        let (paused, resume) = sim.pause_next_client_creation();
+        let inventory = mock.block_next_exploration();
+        let (iteration, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(explorer.run_single_iteration(), async {
+                if priority_reconciliation {
+                    paused.await.unwrap();
+                    assert_eq!(mock.explore_endpoint_call_count(), 0);
+                    drop(resume);
+                    inventory.wait_until_started().await;
+                    inventory.release();
+                } else {
+                    inventory.wait_until_started().await;
+                    assert_eq!(sim.create_client_calls(), before);
+                    inventory.release();
+                    paused.await.unwrap();
+                    drop(resume);
+                }
+            })
+        })
+        .await?;
+        iteration?;
+        let calls = sim.create_client_calls();
+        assert!(calls.len() > before.len());
+        assert!(
+            calls[before.len()..]
+                .iter()
+                .all(|call| call.host == missing.to_string())
+        );
+        assert_eq!(mock.explore_endpoint_call_count(), 1);
+    }
     Ok(())
 }
 
@@ -278,9 +850,8 @@ async fn pending_dpf_bmc(
 async fn periodic_dpf_recovery_defers_inventory_for_both_aliases_until_after_cleanup(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let env = Env::new(pool).await;
+    let (env, store, sim) = credential_test_env(pool).await?;
     let (mac, address, alias) = pending_dpf_bmc(&env, None).await?;
-    let sim = Arc::new(RedfishSim::default());
     sim.set_enforce_auth(true);
     sim.seed_user("root", DPF_TARGET_PASSWORD);
     let explorer = env::test_site_explorer_with_dpf(
@@ -290,27 +861,12 @@ async fn periodic_dpf_recovery_defers_inventory_for_both_aliases_until_after_cle
         Box::new(|_, _| Box::pin(async { Ok(true) })),
     );
     let mock = explorer.endpoint_explorer();
-    let store = env.api().credential_manager();
-    let root = CredentialKey::BmcCredentials {
-        credential_type: BmcCredentialType::BmcRoot {
-            bmc_mac_address: mac,
-        },
-    };
+    let root = bmc_root_key(mac);
     mock.set_bmc_root_credential_loader({
         let store = store.clone();
-        let root = root.clone();
         move |selected| {
             assert_eq!(selected, mac);
-            let store = store.clone();
-            let root = root.clone();
-            Box::pin(async move {
-                store.get_credentials(&root).await.unwrap().ok_or_else(|| {
-                    EndpointExplorationError::MissingCredentials {
-                        key: root.to_key_str().to_string(),
-                        cause: "force-deleted".to_string(),
-                    }
-                })
-            })
+            Box::pin(stored_bmc_credentials(store.clone(), selected))
         }
     });
     let reports = async || {
@@ -355,6 +911,7 @@ async fn periodic_dpf_recovery_defers_inventory_for_both_aliases_until_after_cle
     assert_eq!(verified[1].report_version.version_nr(), 1);
 
     // The root now exists. Cleanup still owns this MAC and emits no inventory report.
+    let recovery_calls = sim.create_client_calls();
     explorer.run_single_iteration().await?;
     assert!(recovery::get(&env.pool, mac).await?.is_none());
     assert_eq!(reports().await, verified);
@@ -365,6 +922,7 @@ async fn periodic_dpf_recovery_defers_inventory_for_both_aliases_until_after_cle
         (alias, Default::default()),
     ]);
     explorer.run_single_iteration().await?;
+    assert_eq!(sim.create_client_calls(), recovery_calls);
     let calls = mock.explore_endpoint_calls.lock().unwrap();
     assert_eq!(
         calls
@@ -374,7 +932,6 @@ async fn periodic_dpf_recovery_defers_inventory_for_both_aliases_until_after_cle
             .collect_vec(),
         [address, alias]
     );
-    assert!(calls.iter().all(|call| call.planned_root == Some(Ok(()))));
     Ok(())
 }
 
@@ -476,41 +1033,71 @@ async fn periodic_dpf_recovery_shares_plan_order_and_permits_with_inventory(
 }
 
 #[sqlx_test]
-async fn periodic_dpf_recovery_reports_a_blocked_request_without_latching_the_alias(
+async fn periodic_dpf_recovery_and_setup_report_a_blocked_request_without_latching_the_alias(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let env = Env::new(pool).await;
-    let (mac, address, alias) =
-        pending_dpf_bmc(&env, Some(EndpointExplorationError::AvoidLockout)).await?;
-    let sim = Arc::new(RedfishSim::default());
+    let (env, store, sim) = credential_test_env(pool).await?;
+    sim.set_enforce_auth(true);
+    let (mac, address, alias) = pending_dpf_bmc(
+        &env,
+        Some(EndpointExplorationError::Unauthorized {
+            details: "original authentication failure".to_string(),
+            response_body: None,
+            response_code: None,
+        }),
+    )
+    .await?;
     let explorer = env::test_site_explorer_with_dpf(
         &env.test_harness,
         SiteExplorerConfig::default(),
         sim.clone(),
         Box::new(|_, _| Box::pin(async { Ok(true) })),
     );
-    for _ in 0..2 {
+    let mock = explorer.endpoint_explorer();
+    mock.set_bmc_root_credential_loader({
+        let store = store.clone();
+        move |mac| Box::pin(stored_bmc_credentials(store.clone(), mac))
+    });
+    for (pending, version) in [(true, 2), (false, 3)] {
+        if !pending {
+            // Repeat the same request through credential setup after DPF releases the MAC.
+            let row = recovery::get(&env.pool, mac).await?.unwrap();
+            assert!(row.patch_pending);
+            let mut txn = env.pool.txn_begin().await?;
+            recovery::remove(&mut txn, mac, row.operation_id).await?;
+            db::explored_endpoints::request_exploration_for_addresses(&[alias], &mut txn).await?;
+            txn.commit().await?;
+        }
+        // Rotate from the latched IPv4 address to the requested IPv6 alias.
         explorer.run_single_iteration().await?;
+        explorer.run_single_iteration().await?;
+        let original = db::explored_endpoints::find_all_by_ip(address, &env.pool).await?;
+        assert_eq!(original[0].report_version.version_nr(), version);
+        assert_eq!(
+            original[0].report.last_exploration_error,
+            Some(EndpointExplorationError::AvoidLockout)
+        );
+        let requested = db::explored_endpoints::find_all_by_ip(alias, &env.pool).await?;
+        assert_eq!(requested[0].report_version.version_nr(), version);
+        assert!(!requested[0].exploration_requested);
+        assert!(requested[0].waiting_for_explorer_refresh);
+        assert!(requested[0].report.last_exploration_latency.is_some());
+        assert!(matches!(
+            &requested[0].report.last_exploration_error,
+            Some(EndpointExplorationError::Other { details })
+                if details.contains("authentication failure at selected alias")
+                    && details.contains(&mac.to_string())
+                    && details.contains(&address.to_string())
+                    && details.contains(&alias.to_string())
+        ));
     }
-    let original = db::explored_endpoints::find_all_by_ip(address, &env.pool).await?;
-    assert_eq!(original[0].report_version.version_nr(), 2);
     assert_eq!(
-        original[0].report.last_exploration_error,
-        Some(EndpointExplorationError::AvoidLockout)
+        store.get_credentials(&bmc_root_key(mac)).await.unwrap(),
+        None
     );
-    let requested = db::explored_endpoints::find_all_by_ip(alias, &env.pool).await?;
-    assert!(!requested[0].exploration_requested);
-    assert!(matches!(
-        &requested[0].report.last_exploration_error,
-        Some(EndpointExplorationError::Other { details })
-            if details.contains("authentication failure at selected alias")
-    ));
-    assert!(recovery::get(&env.pool, mac).await?.unwrap().patch_pending);
     assert!(sim.create_client_calls().is_empty());
-    assert_eq!(
-        explorer.endpoint_explorer().explore_endpoint_call_count(),
-        0
-    );
+    assert!(sim.auth_attempts().is_empty());
+    assert_eq!(mock.explore_endpoint_call_count(), 0);
     Ok(())
 }
 
@@ -518,7 +1105,13 @@ async fn periodic_dpf_recovery_reports_a_blocked_request_without_latching_the_al
 async fn periodic_dpf_cleanup_preserves_a_latched_alias_without_authenticating(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let env = Env::new(pool).await;
+    let reader = Arc::new(SitewideRootReader::default());
+    let store = reader.store.clone();
+    let manager = Arc::new(CompositeCredentialManager::new(
+        reader.clone(),
+        store.clone(),
+    ));
+    let (env, sim) = credential_env_with_manager(pool, manager).await;
     let (mac, address, alias) =
         pending_dpf_bmc(&env, Some(EndpointExplorationError::AvoidLockout)).await?;
     let row = recovery::get(&env.pool, mac).await?.unwrap();
@@ -536,7 +1129,6 @@ async fn periodic_dpf_cleanup_preserves_a_latched_alias_without_authenticating(
         .await?;
     txn.commit().await?;
 
-    let sim = Arc::new(RedfishSim::default());
     sim.set_enforce_auth(true);
     let checks = AtomicUsize::new(0);
     let explorer = env::test_site_explorer_with_dpf(
@@ -548,10 +1140,10 @@ async fn periodic_dpf_cleanup_preserves_a_latched_alias_without_authenticating(
             Box::pin(async move { Ok(drained) })
         }),
     );
+    let before = reader.reads.load(Ordering::Relaxed);
     // Waiting for drain on the original address must not clear its auth latch.
     explorer.run_single_iteration().await?;
     assert!(recovery::get(&env.pool, mac).await?.is_some());
-    let store = env.api().credential_manager();
     assert!(store.get_credentials(&target).await.unwrap().is_some());
     let original = db::explored_endpoints::find_all_by_ip(address, &env.pool).await?;
     assert_eq!(
@@ -584,9 +1176,11 @@ async fn periodic_dpf_cleanup_preserves_a_latched_alias_without_authenticating(
     );
     assert!(sim.create_client_calls().is_empty());
     assert!(sim.auth_attempts().is_empty());
-    let mock = explorer.endpoint_explorer();
-    assert_eq!(mock.explore_endpoint_call_count(), 0);
-    assert_eq!(mock.sitewide_bmc_password_loads.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        explorer.endpoint_explorer().explore_endpoint_call_count(),
+        0
+    );
+    assert_eq!(reader.reads.load(Ordering::Relaxed), before);
     Ok(())
 }
 
@@ -596,11 +1190,10 @@ async fn periodic_dpf_recovery_finishes_when_the_sitewide_password_is_missing(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use carbide_site_explorer::errors::SiteExplorerError;
 
-    let env = Env::new(pool).await;
+    let (env, store, sim) = credential_test_env(pool).await?;
     let (mac, address, _) = pending_dpf_bmc(&env, None).await?;
     let mut other = env.new_machine("02:00:00:00:15:02", "Vendor");
     other.discover_dhcp(env.api()).await?;
-    let sim = Arc::new(RedfishSim::default());
     sim.set_enforce_auth(true);
     sim.seed_user("root", DPF_TARGET_PASSWORD);
     let explorer = env::test_site_explorer_with_dpf(
@@ -610,24 +1203,18 @@ async fn periodic_dpf_recovery_finishes_when_the_sitewide_password_is_missing(
         Box::new(|_, _| Box::pin(async { Ok(true) })),
     );
     let mock = explorer.endpoint_explorer();
-    let store = env.api().credential_manager();
-    let root = |mac| CredentialKey::BmcCredentials {
-        credential_type: BmcCredentialType::BmcRoot {
-            bmc_mac_address: mac,
-        },
+    let sitewide = CredentialKey::BmcCredentials {
+        credential_type: BmcCredentialType::SiteWideRoot,
     };
-    let missing = EndpointExplorationError::MissingCredentials {
-        key: LAST_RUN_MISSING_CREDENTIAL_KEY.to_string(),
-        cause: "missing site-wide credential".to_string(),
-    };
-    mock.set_sitewide_bmc_password_result(Err(missing.clone()));
+    store.delete_credentials(&sitewide).await.unwrap();
     // Verification saves the target in the first pass. Cleanup removes the row in the next.
     for pending in [Some(false), None] {
         assert!(matches!(
             explorer.run_single_iteration().await,
             Err(SiteExplorerError::EndpointExplorationError {
-                action: "load_sitewide_bmc_password", err,
-            }) if err == missing
+                action: "load_sitewide_bmc_password",
+                err: EndpointExplorationError::MissingCredentials { key, .. },
+            }) if key == sitewide.to_key_str().as_ref()
         ));
         assert_eq!(
             recovery::get(&env.pool, mac)
@@ -636,7 +1223,7 @@ async fn periodic_dpf_recovery_finishes_when_the_sitewide_password_is_missing(
             pending
         );
         assert_eq!(
-            store.get_credentials(&root(mac)).await.unwrap(),
+            store.get_credentials(&bmc_root_key(mac)).await.unwrap(),
             Some(Credentials::new("root", DPF_TARGET_PASSWORD))
         );
     }
@@ -649,7 +1236,7 @@ async fn periodic_dpf_recovery_finishes_when_the_sitewide_password_is_missing(
     ));
     assert!(
         store
-            .get_credentials(&root(other.mac))
+            .get_credentials(&bmc_root_key(other.mac))
             .await
             .unwrap()
             .is_none()
@@ -664,7 +1251,7 @@ async fn periodic_dpf_recovery_finishes_when_the_sitewide_password_is_missing(
 async fn periodic_dpf_lookup_failure_is_reported_per_endpoint_and_retried(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let env = Env::new(pool).await;
+    let (env, store, sim) = credential_test_env(pool).await?;
     let mut bmcs = vec![
         env.new_machine("02:00:00:00:15:01", "Vendor"),
         env.new_machine("02:00:00:00:15:02", "Vendor"),
@@ -672,8 +1259,19 @@ async fn periodic_dpf_lookup_failure_is_reported_per_endpoint_and_retried(
     bmcs.discover_dhcp(env.api()).await?;
     let explorer = env.test_site_explorer(SiteExplorerConfig::default());
     for bmc in &bmcs {
+        store
+            .set_credentials(
+                &bmc_root_key(bmc.mac),
+                &Credentials::new("root", "stored-password"),
+            )
+            .await
+            .unwrap();
         explorer.insert_endpoint_result(bmc.ip.parse()?, Ok(Default::default()));
     }
+    let mock = explorer.endpoint_explorer();
+    mock.set_bmc_root_credential_loader(move |mac| {
+        Box::pin(stored_bmc_credentials(store.clone(), mac))
+    });
 
     // Break both the batch read and individual lookups in this test database.
     sqlx::query("ALTER TABLE dpf_bmc_rotation_recovery RENAME TO unavailable_recovery")
@@ -684,10 +1282,8 @@ async fn periodic_dpf_lookup_failure_is_reported_per_endpoint_and_retried(
         .execute(&env.pool)
         .await?;
     iteration?;
-    assert_eq!(
-        explorer.endpoint_explorer().explore_endpoint_call_count(),
-        0
-    );
+    assert_eq!(mock.explore_endpoint_call_count(), 0);
+    assert!(sim.create_client_calls().is_empty());
     let failed = db::explored_endpoints::find_all(&env.pool).await?;
     assert_eq!(failed.len(), bmcs.len());
     for endpoint in failed {
@@ -700,10 +1296,7 @@ async fn periodic_dpf_lookup_failure_is_reported_per_endpoint_and_retried(
     }
 
     explorer.run_single_iteration().await?;
-    assert_eq!(
-        explorer.endpoint_explorer().explore_endpoint_call_count(),
-        2
-    );
+    assert_eq!(mock.explore_endpoint_call_count(), 2);
     let retried = db::explored_endpoints::find_all(&env.pool).await?;
     assert_eq!(retried.len(), bmcs.len());
     for endpoint in retried {
@@ -2020,7 +2613,7 @@ async fn test_preingestion_refresh_wait_is_served_within_the_budget(
 async fn test_suppression_is_acknowledged_before_credential_loading_failure(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let env = Env::new(pool).await;
+    let (env, credentials, _) = credential_test_env(pool).await?;
     // Leave an unsuppressed endpoint eligible, so a missing snapshot must prevent a probe.
     let mut machine = env.new_machine("02:00:00:00:12:02", "Vendor");
     machine.discover_dhcp(env.api()).await?;
@@ -2034,12 +2627,12 @@ async fn test_suppression_is_acknowledged_before_credential_loading_failure(
     txn.commit().await?;
 
     let explorer = env.test_site_explorer(suppression_test_config(1));
-    explorer
-        .endpoint_explorer()
-        .set_sitewide_bmc_password_result(Err(EndpointExplorationError::MissingCredentials {
-            key: LAST_RUN_MISSING_CREDENTIAL_KEY.to_string(),
-            cause: "missing site-wide credential".to_string(),
-        }));
+    credentials
+        .delete_credentials(&CredentialKey::BmcCredentials {
+            credential_type: BmcCredentialType::SiteWideRoot,
+        })
+        .await
+        .expect("test credential store operation");
     explorer
         .run_single_iteration()
         .await
@@ -3816,7 +4409,10 @@ async fn test_site_explorer_default_pause_ingestion_and_poweron(
 
 #[sqlx_test]
 async fn test_site_explorer_main(pool: PgPool) -> Result<(), Box<dyn std::error::Error>> {
-    let test_harness = TestHarness::builder(pool.clone()).build().await;
+    let test_harness = TestHarness::builder(pool.clone())
+        .with_sitewide_bmc_credentials()
+        .build()
+        .await;
     let domain = test_harness.test_domain().await;
     let network_controller = test_harness.network_controller();
     let underlay_segment = network_controller.create_underlay_segment(&domain).await;
@@ -3901,12 +4497,6 @@ async fn test_site_explorer_main(pool: PgPool) -> Result<(), Box<dyn std::error:
         ..Default::default()
     };
     let explorer = env::test_site_explorer(&test_harness, explorer_config);
-    explorer
-        .endpoint_explorer()
-        .set_sitewide_bmc_password_result(Ok(carbide_site_explorer::SiteWideBmcPassword {
-            version: 7,
-            password: "pass-wide-bmc-password".to_string(),
-        }));
     explorer.insert_endpoint_results(vec![
         (machines[0].ip.parse().unwrap(), Ok(mock_dpu.clone().into())),
         (
@@ -3949,14 +4539,6 @@ async fn test_site_explorer_main(pool: PgPool) -> Result<(), Box<dyn std::error:
     let test_meter = &test_harness.test_meter;
 
     explorer.run_single_iteration().await.unwrap();
-    assert_eq!(
-        explorer
-            .endpoint_explorer()
-            .sitewide_bmc_password_loads
-            .load(std::sync::atomic::Ordering::Relaxed),
-        1,
-        "one credential load serves every probe in the pass"
-    );
     {
         let calls = explorer
             .endpoint_explorer()
@@ -3964,11 +4546,6 @@ async fn test_site_explorer_main(pool: PgPool) -> Result<(), Box<dyn std::error:
             .lock()
             .unwrap();
         assert_eq!(calls.len(), 2);
-        assert!(
-            calls
-                .iter()
-                .all(|call| call.sitewide_bmc_password_version == Some(7))
-        );
     }
     // Since we configured a limit of 2 entries, we should have those 2 results now
     let explored = db::explored_endpoints::find_all(&pool).await.unwrap();
@@ -4029,21 +4606,7 @@ async fn test_site_explorer_main(pool: PgPool) -> Result<(), Box<dyn std::error:
         "0"
     );
 
-    // The next pass must load a fresh snapshot and share it across its probes.
-    explorer
-        .endpoint_explorer()
-        .set_sitewide_bmc_password_result(Ok(carbide_site_explorer::SiteWideBmcPassword {
-            version: 8,
-            password: "next-pass-wide-bmc-password".to_string(),
-        }));
     explorer.run_single_iteration().await.unwrap();
-    assert_eq!(
-        explorer
-            .endpoint_explorer()
-            .sitewide_bmc_password_loads
-            .load(std::sync::atomic::Ordering::Relaxed),
-        2,
-    );
     {
         let calls = explorer
             .endpoint_explorer()
@@ -4051,11 +4614,6 @@ async fn test_site_explorer_main(pool: PgPool) -> Result<(), Box<dyn std::error:
             .lock()
             .unwrap();
         assert!(calls.len() > 2);
-        assert!(
-            calls[2..]
-                .iter()
-                .all(|call| call.sitewide_bmc_password_version == Some(8))
-        );
     }
     // Since we configured a limit of 2 entries, we should have those 2 results now
     let explored = db::explored_endpoints::find_all(&pool).await.unwrap();
@@ -4931,6 +5489,7 @@ async fn test_clear_error_resets_failed_preingestion(
 #[sqlx_test]
 async fn test_fallback_dpu_serial(pool: PgPool) -> Result<(), Box<dyn std::error::Error>> {
     let test_harness = TestHarness::builder(pool.clone())
+        .with_sitewide_bmc_credentials()
         .with_resource_pools(ResourcePoolBuilder::default().build())
         .build()
         .await;
@@ -6806,7 +7365,10 @@ async fn test_site_explorer_pairs_vr_bf4_from_bluefield_chassis(
 async fn test_site_explorer_backfills_boot_interface_id_onto_machine_interface(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let test_harness = TestHarness::builder(pool).build().await;
+    let test_harness = TestHarness::builder(pool)
+        .with_sitewide_bmc_credentials()
+        .build()
+        .await;
     let domain = test_harness.test_domain().await;
     let network_controller = test_harness.network_controller();
     let underlay_segment = network_controller.create_underlay_segment(&domain).await;
