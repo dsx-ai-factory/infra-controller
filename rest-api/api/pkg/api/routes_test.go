@@ -67,7 +67,7 @@ func TestNewAPIRoutes(t *testing.T) {
 		"expected-rack-group":       8,
 		"expected-switch":           7,
 		"instance-type":             5,
-		"machine":                   25,
+		"machine":                   27,
 		"allocation":                6,
 		"subnet":                    5,
 		"machine-instance-type":     3,
