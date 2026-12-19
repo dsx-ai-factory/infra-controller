@@ -107,6 +107,8 @@ type APIClient struct {
 
 	NetworkSecurityGroupAPI *NetworkSecurityGroupAPIService
 
+	NetworkSegmentAPI *NetworkSegmentAPIService
+
 	OperatingSystemAPI *OperatingSystemAPIService
 
 	RackAPI *RackAPIService
@@ -196,6 +198,7 @@ func NewAPIClient(cfg *Configuration) *APIClient {
 	c.MetadataAPI = (*MetadataAPIService)(&c.common)
 	c.NVLinkLogicalPartitionAPI = (*NVLinkLogicalPartitionAPIService)(&c.common)
 	c.NetworkSecurityGroupAPI = (*NetworkSecurityGroupAPIService)(&c.common)
+	c.NetworkSegmentAPI = (*NetworkSegmentAPIService)(&c.common)
 	c.OperatingSystemAPI = (*OperatingSystemAPIService)(&c.common)
 	c.RackAPI = (*RackAPIService)(&c.common)
 	c.RuleAPI = (*RuleAPIService)(&c.common)

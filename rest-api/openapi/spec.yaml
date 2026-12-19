@@ -155,6 +155,9 @@ tags:
   - name: Site Explorer
     description: |-
       Site Explorer discovers BMC endpoints on a Site and tracks their exploration state.
+  - name: Network Segment
+    description: |-
+      Network Segments are the networks of a Site. A `HostInband` segment must be bound to a `FLAT` VPC before hosts can use it.
   - name: Allocation
     description: |-
       Allocations are the mechanism by which Provider can delegate Network and Compute resources to Tenant.
@@ -4407,6 +4410,71 @@ paths:
           $ref: '#/components/responses/GenericHttpError'
         '504':
           $ref: '#/components/responses/GatewayTimeoutError'
+  '/v2/org/{org}/nico/vpc/{vpcId}/network-segment/{networkSegmentId}':
+    parameters:
+      - schema:
+          type: string
+        name: org
+        in: path
+        required: true
+        description: Name of the Org
+      - schema:
+          type: string
+          format: uuid
+        name: vpcId
+        in: path
+        required: true
+        description: ID of the VPC
+      - schema:
+          type: string
+          format: uuid
+        name: networkSegmentId
+        in: path
+        required: true
+        description: ID of the Network Segment
+    put:
+      summary: Bind a Network Segment to a VPC
+      tags:
+        - Network Segment
+      operationId: create-or-update-vpc-network-segment
+      responses:
+        '200':
+          description: The Network Segment, bound to the VPC
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NetworkSegment'
+              examples:
+                example-1:
+                  value:
+                    id: 3f1f4c52-7c06-4d9f-9e4a-0b6a2f1d8c11
+                    name: host-inband
+                    type: HostInband
+                    prefixes:
+                      - 10.20.30.0/24
+                    vpcId: 497f6eca-6276-4993-bfeb-53cbbbba6f08
+                    status: Ready
+        '400':
+          description: The VPC is not `FLAT`, the VPC's Site is not registered, or the segment is not a `HostInband` segment.
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          description: The VPC or the Network Segment does not exist.
+          $ref: '#/components/responses/GenericHttpError'
+        '409':
+          description: The Network Segment is already bound to another VPC.
+          $ref: '#/components/responses/ConflictError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+        '504':
+          $ref: '#/components/responses/GenericHttpError'
+      description: |-
+        Bind a `HostInband` Network Segment to a `FLAT` VPC in the VPC's Site. The request has no body.
+
+        Binding a segment that is already bound to the same VPC returns `200` and changes nothing. A segment bound to another VPC is not moved.
+
+        User must have authorization role with `PROVIDER_ADMIN` suffix. The VPC's Site must belong to the Org's Infrastructure Provider.
   '/v2/org/{org}/nico/vpc/{vpcId}/routing-profile':
     parameters:
       - schema:
@@ -19602,6 +19670,103 @@ paths:
           $ref: '#/components/responses/ForbiddenError'
         '404':
           $ref: '#/components/responses/NotFoundError'
+  '/v2/org/{org}/nico/network-segment':
+    parameters:
+      - schema:
+          type: string
+        name: org
+        in: path
+        required: true
+        description: Name of the Org
+    get:
+      summary: Retrieve all Network Segments
+      tags:
+        - Network Segment
+      parameters:
+        - schema:
+            type: string
+            format: uuid
+          name: siteId
+          in: query
+          required: true
+          description: ID of the Site
+        - schema:
+            type: string
+            enum:
+              - Tenant
+              - Admin
+              - Underlay
+              - HostInband
+          name: type
+          in: query
+          required: false
+          description: Only return segments of this type. Omit to return all segments in the Site.
+        - schema:
+            $ref: '#/components/schemas/PageNumber'
+          name: pageNumber
+          in: query
+          required: false
+          description: Page number of results returned
+        - schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+          name: pageSize
+          in: query
+          required: false
+          description: Number of results per page
+        - schema:
+            type: string
+            enum:
+              - ID_ASC
+              - ID_DESC
+            default: ID_ASC
+          name: orderBy
+          in: query
+          required: false
+          description: Order results by segment ID
+      responses:
+        '200':
+          description: Network Segments for the Site
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/NetworkSegment'
+              examples:
+                example-1:
+                  value:
+                    - id: 3f1f4c52-7c06-4d9f-9e4a-0b6a2f1d8c11
+                      name: host-inband
+                      type: HostInband
+                      prefixes:
+                        - 10.20.30.0/24
+                      vpcId: null
+                      status: Ready
+          headers:
+            X-Pagination:
+              schema:
+                type: string
+                example: '{"pageNumber":1,"pageSize":20,"total":30,"orderBy":"ID_ASC"}'
+              description: Pagination result in JSON format
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/GenericHttpError'
+        '412':
+          $ref: '#/components/responses/GenericHttpError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+        '504':
+          $ref: '#/components/responses/GenericHttpError'
+      operationId: get-all-network-segment
+      description: |-
+        Retrieve the network segments of a Site, ordered by segment ID. Use `ID_ASC` or `ID_DESC` to choose the direction; the default is `ID_ASC`. Pagination metadata is returned in the `X-Pagination` response header.
+
+        User must have authorization role with `PROVIDER_ADMIN` suffix. The Site must belong to the Org's Infrastructure Provider and be registered.
   '/v2/org/{org}/nico/network-security-group':
     parameters:
       - schema:
@@ -22682,6 +22847,73 @@ components:
           description: BMC IP addresses for which the action completed.
           items:
             type: string
+    NetworkSegmentType:
+      type: string
+      title: NetworkSegmentType
+      description: Type of a Network Segment. `Unknown` is a type this API version does not recognize.
+      enum:
+        - Tenant
+        - Admin
+        - Underlay
+        - HostInband
+        - Unknown
+    NetworkSegmentStatus:
+      type: string
+      title: NetworkSegmentStatus
+      description: Current state of a Network Segment. `Unknown` is a state this API version does not recognize.
+      enum:
+        - Provisioning
+        - Ready
+        - Configuring
+        - Terminating
+        - Terminated
+        - Failed
+        - DpuReprovisioning
+        - HostReprovisioning
+        - Updating
+        - Invalid
+        - Repairing
+        - Unknown
+    NetworkSegment:
+      type: object
+      title: NetworkSegment
+      description: A network segment of a Site.
+      required:
+        - id
+        - name
+        - type
+        - prefixes
+        - vpcId
+        - status
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: ID of the Network Segment
+        name:
+          type: string
+          description: Name of the Network Segment
+        type:
+          $ref: '#/components/schemas/NetworkSegmentType'
+        prefixes:
+          type: array
+          description: Prefixes of the Network Segment in CIDR notation
+          items:
+            type: string
+        vpcId:
+          type: [string, 'null']
+          format: uuid
+          description: ID of the VPC the segment is bound to, or `null` when it is not bound
+        status:
+          $ref: '#/components/schemas/NetworkSegmentStatus'
+      example:
+        id: 3f1f4c52-7c06-4d9f-9e4a-0b6a2f1d8c11
+        name: host-inband
+        type: HostInband
+        prefixes:
+          - 10.20.30.0/24
+        vpcId: 497f6eca-6276-4993-bfeb-53cbbbba6f08
+        status: Ready
     ExploredEndpoint:
       type: object
       title: ExploredEndpoint

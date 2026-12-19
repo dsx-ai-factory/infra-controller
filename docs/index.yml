@@ -558,6 +558,8 @@ navigation:
                   path: automation/ansible/modules/network_security_group.md
                 - page: network_security_group_info
                   path: automation/ansible/modules/network_security_group_info.md
+                - page: network_segment_info
+                  path: automation/ansible/modules/network_segment_info.md
                 - page: nvlink_logical_partition
                   path: automation/ansible/modules/nvlink_logical_partition.md
                 - page: nvlink_logical_partition_info
@@ -672,6 +674,8 @@ navigation:
                   path: automation/ansible/modules/vpc.md
                 - page: vpc_info
                   path: automation/ansible/modules/vpc_info.md
+                - page: vpc_network_segment
+                  path: automation/ansible/modules/vpc_network_segment.md
                 - page: vpc_peering
                   path: automation/ansible/modules/vpc_peering.md
                 - page: vpc_peering_info
