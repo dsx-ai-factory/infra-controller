@@ -800,6 +800,28 @@ where
         .collect::<Result<Vec<Machine<_>>, _>>()?)
 }
 
+/// Returns stable hosts assigned through `machines.rack_id` and the BMC IP from each machine snapshot.
+/// A host stays in the result with `None` when its selected BMC interface has no live address.
+pub async fn find_host_bmc_ips_by_rack(
+    conn: impl DbReader<'_>,
+    rack_id: &RackId,
+) -> DatabaseResult<Vec<(StableHostMachineId, Option<IpAddr>)>> {
+    lazy_static! {
+        static ref QUERY: String = format!(
+            "SELECT m.id, (m.bmc_info->>'ip')::inet FROM ({}) m
+             WHERE m.rack_id = $1 AND NOT starts_with(m.id, $2) AND NOT starts_with(m.id, $3)",
+            queries::MACHINE_SNAPSHOTS_NO_HISTORY.as_str()
+        );
+    }
+    sqlx::query_as(sqlx::AssertSqlSafe(QUERY.as_str()))
+        .bind(rack_id)
+        .bind(MachineType::Dpu.id_prefix())
+        .bind(MachineType::PredictedHost.id_prefix())
+        .fetch_all(conn)
+        .await
+        .map_err(|e| DatabaseError::new("find_host_bmc_ips_by_rack", e))
+}
+
 pub async fn find_by_ip(
     conn: impl DbReader<'_>,
     ip: &IpAddr,
@@ -5377,8 +5399,10 @@ mod test {
         MachineInterfaceId, MachineType, StableHostMachineId,
     };
     use carbide_uuid::network::NetworkSegmentId;
+    use carbide_uuid::rack::RackId;
     use model::allocation_type::AllocationType;
     use model::bmc_info::BmcInfo;
+    use model::expected_machine::ExpectedMachineData;
     use model::hardware_info::HardwareInfo;
     use model::machine::machine_search_config::MachineSearchConfig;
     use model::machine::topology::{DiscoveryData, TopologyData};
@@ -7541,7 +7565,7 @@ mod test {
     async fn spx_multiplane_initializes_on_host_creation_only(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        use model::expected_machine::{ExpectedInterface, ExpectedMachineData};
+        use model::expected_machine::ExpectedInterface;
         let data = ExpectedMachineData {
             interfaces: vec![ExpectedInterface {
                 logical_ifname: Some("eth_r2_p6".to_string()),
@@ -10290,6 +10314,44 @@ mod test {
         panic!("expected {expected_count} queries blocked on {relation}");
     }
 
+    #[crate::sqlx_test]
+    async fn find_host_bmc_ips_by_rack_returns_only_stable_members(
+        pool: sqlx::PgPool,
+    ) -> eyre::Result<()> {
+        let mut conn = pool.acquire().await?;
+        let rack = RackId::new("rack-a");
+        let other_rack = RackId::new("rack-b");
+        for id in [&rack, &other_rack] {
+            crate::rack::create(&mut conn, id, None, &Default::default(), None).await?;
+        }
+
+        let member = machine_id(1, MachineType::Host);
+        for (id, rack_id) in [
+            (member, Some(&rack)),
+            (machine_id(2, MachineType::Host), None),
+            (machine_id(3, MachineType::PredictedHost), Some(&rack)),
+            (machine_id(4, MachineType::Dpu), Some(&rack)),
+            (machine_id(5, MachineType::Host), Some(&other_rack)),
+        ] {
+            super::create(
+                &mut conn,
+                None,
+                &id,
+                ManagedHostState::Created,
+                Some(&ExpectedMachineData {
+                    rack_id: rack_id.cloned(),
+                    ..Default::default()
+                }),
+                super::CURRENT_STATE_MODEL_VERSION,
+            )
+            .await?;
+        }
+
+        let hosts = super::find_host_bmc_ips_by_rack(conn.as_mut(), &rack).await?;
+        assert_eq!(hosts, [(StableHostMachineId::try_from(member)?, None)]);
+        Ok(())
+    }
+
     /// The machine snapshot reports the BMC IP from the *live* `machine_interface_addresses`
     /// row, and reports `None` once that address is gone -- it must never fall back to the
     /// stale copy cached in `machine_topologies.topology.bmc_info.ip`.
@@ -10302,7 +10364,9 @@ mod test {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let mut txn = pool.txn_begin().await?;
 
-        let live_bmc_ip: IpAddr = "10.1.2.3".parse()?;
+        let rack_id = RackId::new("live-bmc-rack");
+        crate::rack::create(&mut txn, &rack_id, None, &Default::default(), None).await?;
+        let live_bmc_ip: IpAddr = "2001:db8::3".parse()?;
         // A different value in the topology copy makes a fallback observable: if the
         // snapshot ever read the stale copy we'd see this instead of the live address.
         let stale_topology_ip: IpAddr = "10.9.9.9".parse()?;
@@ -10314,7 +10378,10 @@ mod test {
             None,
             &machine_id,
             ManagedHostState::Ready,
-            None,
+            Some(&ExpectedMachineData {
+                rack_id: Some(rack_id.clone()),
+                ..Default::default()
+            }),
             2,
         )
         .await?;
@@ -10367,6 +10434,13 @@ mod test {
             .await?
             .expect("machine snapshot should load");
         assert_eq!(machine.status.bmc_info.ip, Some(live_bmc_ip));
+        assert_eq!(
+            super::find_host_bmc_ips_by_rack(txn.as_mut(), &rack_id).await?,
+            [(
+                StableHostMachineId::try_from(machine_id)?,
+                Some(live_bmc_ip)
+            )]
+        );
 
         // Release the lease: drop the live address but keep the interface and the topology
         // row (with its stale bmc_info.ip) intact.

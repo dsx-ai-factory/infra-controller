@@ -29,7 +29,8 @@ use carbide_uuid::rack::{RackId, RackProfileId};
 use carbide_uuid::switch::SwitchId;
 use db::db_read::DbReader;
 use db::{
-    ObjectColumnFilter, TransactionVending as _, expected_rack as db_expected_rack, rack as db_rack,
+    ObjectColumnFilter, TransactionVending as _, expected_rack as db_expected_rack,
+    machine_interface_address, rack as db_rack,
 };
 use health_report::HealthAlertClassification;
 use model::expected_machine::ExpectedMachineData;
@@ -334,6 +335,42 @@ async fn test_rack_firmware_health_lifecycle(
         .await?;
         assert!(matches!(result, db::ConditionalWrite::Applied(())));
         drop(connection);
+        if expected_components == 0 {
+            // The reports agree, but the rack cannot use host B's report until its BMC address returns.
+            let previous = get_db_rack(&pool, &rack_id).await;
+            let address = addresses[1];
+            let mut txn = pool.txn_begin().await?;
+            let interface = machine_interface_address::find_by_address(txn.as_mut(), address)
+                .await?
+                .expect("host B's BMC address must have an owner");
+            assert!(
+                machine_interface_address::delete_by_interface_and_address(
+                    txn.as_mut(),
+                    interface.id,
+                    address,
+                    interface.allocation_type,
+                )
+                .await?
+            );
+            txn.commit().await?;
+            let members = db::machine::find_host_bmc_ips_by_rack(&pool, &rack_id).await?;
+            assert!(members.contains(&(host_b.host_snapshot.id.try_into()?, None)));
+
+            run_rack_handler_and_apply_writes(&env, &pool, &rack_id, RackState::Created).await?;
+            let retained = get_db_rack(&pool, &rack_id).await;
+            assert_eq!(
+                retained.health_reports.merges["rack-firmware"].alerts,
+                previous.health_reports.merges["rack-firmware"].alerts,
+            );
+
+            machine_interface_address::insert(
+                pool.acquire().await?.as_mut(),
+                interface.id,
+                address,
+                interface.allocation_type,
+            )
+            .await?;
+        }
         run_rack_handler_and_apply_writes(&env, &pool, &rack_id, RackState::Created).await?;
         let rack = get_db_rack(&env.pool, &rack_id).await;
         if expected_components > 0 {
