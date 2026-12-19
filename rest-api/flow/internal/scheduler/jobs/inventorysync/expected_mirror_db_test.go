@@ -898,7 +898,8 @@ func TestMirrorComponents_EmptyCoreSoftDeletesAll(t *testing.T) {
 func TestMirrorComponents_ResurrectOnReReport(t *testing.T) {
 	ctx, pool := mirrorTestPool(t)
 
-	c := model.Component{Type: compType(), Manufacturer: "Mfg", SerialNumber: "C-RES-1"}
+	machineID := "machine-res-1"
+	c := model.Component{Type: compType(), Manufacturer: "Mfg", SerialNumber: "C-RES-1", ComponentID: &machineID}
 	require.NoError(t, c.Create(ctx, pool.DB))
 	require.NoError(t, c.Delete(ctx, pool.DB))
 
@@ -910,6 +911,7 @@ func TestMirrorComponents_ResurrectOnReReport(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, got.DeletedAt, "re-reported component must be resurrected")
 	assert.Equal(t, c.ID, got.ID, "resurrection must keep the original UUID")
+	assert.Nil(t, got.ComponentID, "resurrection must drop the machine link so it cannot collide with a live row")
 }
 
 // #5: an UPDATE must touch only mirror-managed columns and leave runtime-owned
