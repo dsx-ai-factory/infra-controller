@@ -7,15 +7,19 @@ use std::sync::{Arc, Mutex};
 use carbide_utils::test_support::test_meter::TestMeter;
 use model::dpu_machine_update::OutdatedDpfDpu;
 use model::machine::nic_firmware::idle::{IdleFirmwareScout, NicFirmwareIdleUpdate};
-use model::machine::{DpfState, ReprovisionState};
+use model::machine::{DpfState, InstallDpuOsState, ReprovisionState};
 use model::machine_update_module::{DPU_FIRMWARE_UPDATE_TARGET, HOST_UPDATE_HEALTH_REPORT_SOURCE};
 use rpc::forge::dpu_reprovisioning_request::Mode;
 
 use super::idle_preparation::manager;
 use super::*;
 use crate::machine_update_manager::MachineUpdateManager;
-use crate::tests::common::api_fixtures::create_managed_host_with_dpf_multi;
+use crate::tests::common::api_fixtures::{
+    create_managed_host_multi_dpu, create_managed_host_with_dpf_multi,
+    network_configured_with_health, update_time_params,
+};
 use crate::tests::dpf::{dpf_config, provisioning_mock_with_dpu_count};
+use crate::tests::dpu_machine_update::update_nic_firmware_version;
 
 /// Report an eligible host card with older installed and running firmware.
 ///
@@ -101,6 +105,319 @@ fn report_bmc_reset(env: &TestEnv, message: &str) {
         }))
         .unwrap(),
     ]);
+}
+
+/// Every automatically updated classic DPU must report an approved live NIC version
+/// before the host returns to NIC maintenance.
+#[crate::sqlx_test]
+async fn classic_combined_update_verifies_live_dpu_firmware(pool: sqlx::PgPool) {
+    let agent_version = "2.0.0";
+    let bmc_version = "32.39.2048";
+    let mut config = idle_config();
+    config.dpf.enabled = false;
+    config.power_manager_options.enabled = false;
+    config.firmware_global.nic_firmware_updates_enabled = false;
+    config
+        .dpu_config
+        .dpu_nic_firmware_reprovision_update_enabled = true;
+    config.dpu_config.dpu_nic_firmware_update_versions = vec![agent_version.into()];
+    let initial =
+        create_test_env_with_overrides(pool, TestEnvOverrides::with_config(config.clone())).await;
+    let mut host = create_managed_host_multi_dpu(&initial, 2).await;
+    // Install the site's host-NIC policy only after ordinary ingestion completes.
+    config.firmware_global.nic_firmware_updates_enabled = true;
+    let env = initial.restart_with_config(config).await;
+    host.api = env.api.clone();
+    drop(initial);
+    host.network_configured(&env).await;
+    let card = fixtures::target();
+    let devices = select_outdated_nics(&env, &host, std::slice::from_ref(&card)).await;
+    manager(&env).run_single_iteration().await.unwrap();
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    assert_eq!(
+        saved_baseline(&env, *host.id).await.idle_update,
+        Some(NicFirmwareIdleUpdate::Started)
+    );
+    assert!(host.dpu_db_machines(&env.pool).await.iter().all(|dpu| {
+        dpu.reprovision_requested.as_ref().is_some_and(|r| {
+            r.started_at.is_some()
+                && matches!(
+                    r.combined_route,
+                    Some(ReprovisionState::InstallDpuOs {
+                        substate: InstallDpuOsState::InstallingBFB
+                    })
+                )
+                && model::machine_update_module::AutomaticFirmwareUpdateReference::is_initiator(
+                    &r.initiator,
+                )
+        })
+    }));
+
+    let first = host.dpu_n(0);
+    let second = host.dpu_n(1);
+    // Redfish installed the BFB on both classic DPUs. If discovery times out
+    // after secure boot is disabled, retry that image without starting a PXE install.
+    let discovery =
+        host.new_dpus_reprovision_state(&[&ReprovisionState::WaitingForNetworkInstall; 2]);
+    report_bmc_reset(&env, "DPU Warm Reset");
+    env.run_machine_state_controller_iteration_until_state_matches(&host.id, 10, discovery.clone())
+        .await;
+    second.discovery_completed().await;
+    first.reboot_completed().await;
+    let mut config = (*env.config).clone();
+    config.dpu_config.dpu_enable_secure_boot = false;
+    let env = env.restart_with_config(config).await;
+    let assert_installed_boot_on_retry = async |env: &TestEnv, state: &ManagedHostState| {
+        let pending = first.db_machine(&env.pool).await;
+        update_time_params(&env.pool, &pending, 1, None).await;
+        let retry = env.redfish_sim.timepoint();
+        env.run_machine_state_controller_iteration_without_requeue()
+            .await;
+        let actions = env
+            .redfish_sim
+            .actions_since(&retry)
+            .for_host(&pending.bmc_addr().unwrap().ip().to_string());
+        assert!(actions.contains(&RedfishSimAction::Power(SystemPowerControl::ForceRestart)));
+        assert!(!actions.contains(&RedfishSimAction::BootOnce(libredfish::Boot::UefiHttp)));
+        let retried = first.db_machine(&env.pool).await;
+        assert_eq!(retried.current_state(), state);
+        assert_eq!(retried.reprovision_requested, pending.reprovision_requested);
+        assert!(
+            retried.status.last_reboot_requested.unwrap().time
+                > pending.status.last_reboot_requested.unwrap().time
+        );
+    };
+    assert_installed_boot_on_retry(&env, &discovery).await;
+
+    // Both agents registered an approved version during installation. Both BMCs
+    // still report a different version when the controller resumes.
+    let network = ReprovisionState::WaitingForNetworkConfig;
+    let verify = host.new_dpus_reprovision_state(&[&ReprovisionState::VerifyFirmareVersions; 2]);
+    let mut txn = env.db_txn().await;
+    for id in [first.id, second.id] {
+        update_nic_firmware_version(txn.as_mut(), &id, agent_version)
+            .await
+            .unwrap();
+    }
+    db::machine::update_state(&mut txn, &host.id, &verify)
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    report_bmc_reset(&env, "DPU Warm Reset");
+    let blocked = env
+        .run_machine_state_controller_iteration_until_state_condition_with_requeue(
+            &host.id,
+            4,
+            false,
+            |machine| {
+                matches!(&machine.controller_state_outcome,
+            Some(PersistentStateHandlerOutcome::Wait { reason, .. }) if [first.id, second.id]
+                .iter().any(|id| reason.contains(&id.to_string()))
+                && reason.contains(bmc_version) && reason.contains(agent_version))
+            },
+        )
+        .await;
+    assert_eq!(blocked, verify);
+    for dpu in [&first, &second] {
+        assert_eq!(
+            dpu.db_machine(&env.pool)
+                .await
+                .reported_nic_firmware_version(),
+            Some(agent_version)
+        );
+    }
+
+    // After restart only the installed version is approved. Each DPU must
+    // advance from its own live read without another agent registration.
+    let mut config = (*env.config).clone();
+    config.dpu_config.dpu_nic_firmware_update_versions = vec![bmc_version.into()];
+    let recovered = env.restart_with_config(config).await;
+    let both_verified = host.new_dpus_reprovision_state(&[&network; 2]);
+    recovered
+        .run_machine_state_controller_iteration_until_state_condition_with_requeue(
+            &host.id,
+            3,
+            false,
+            |machine| machine.current_state() == &both_verified,
+        )
+        .await;
+    for dpu in [&first, &second] {
+        assert_eq!(
+            dpu.db_machine(&recovered.pool)
+                .await
+                .reported_nic_firmware_version(),
+            Some(bmc_version)
+        );
+    }
+    // After verification, only the second agent reports networking. The first
+    // DPU's reachability retry must still boot its installed image.
+    network_configured_with_health(&recovered, &second.id, None).await;
+    assert_installed_boot_on_retry(&recovered, &both_verified).await;
+    report_bmc_reset(&recovered, "DPU Warm Reset");
+    let discovered = reboot_into_nic_maintenance(&recovered, &host).await;
+    report_bmc_reset(&recovered, "Server reset.");
+    let after = report_reserved_host_boot(&recovered, &host, &discovered).await;
+    assert!(matches!(
+        after.managed_state,
+        ManagedHostState::HostInit {
+            machine_state: MachineState::CheckingNicFirmware { .. }
+        }
+    ));
+    // The classic reservation now owns the NIC handoff. A fresh physical
+    // report must let the same slot finish the update and return to allocation.
+    let id = *host.id;
+    inventory(&recovered, id, devices.clone()).await;
+    recovered
+        .run_machine_state_controller_iteration_without_requeue()
+        .await;
+    report_lockdown(&recovered, id, &card, status(&card, false)).await;
+    manager(&recovered).run_single_iteration().await.unwrap();
+    let admitted = operation(&recovered, id).await;
+    assert_eq!(admitted.targets.len(), 1);
+    let segment = recovered.create_vpc_and_tenant_segment().await;
+    Box::pin(finish_combined_update(
+        &recovered,
+        &host,
+        &admitted,
+        &[card],
+        devices,
+        segment,
+    ))
+    .await;
+}
+
+/// Reboot a reserved host and check that its remaining DPU alert cannot
+/// authorize another manual reprovision.
+///
+/// # Arguments
+/// * `env` - Controller and BMC simulator that own the current reprovision.
+/// * `host` - Dual-DPU host whose verified peers reached network configuration.
+async fn reboot_into_nic_maintenance(
+    env: &TestEnv,
+    host: &TestManagedHost,
+) -> Box<ManagedHostStateSnapshot> {
+    let id = *host.id;
+    // Host boot repair is exercised independently. Run its actual terminal
+    // reboot and check the gap between clearing DPU requests and NIC admission.
+    let reboot = host.new_dpus_reprovision_state(&[&ReprovisionState::RebootHost; 2]);
+    let mut txn = env.db_txn().await;
+    db::machine::update_state(&mut txn, &id, &reboot)
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    let host_bmc = host.host().bmc_ip(&env.pool).await.unwrap().to_string();
+    env.redfish_sim
+        .set_power_state(&host_bmc, libredfish::PowerState::On);
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    let discovered = host.snapshot(&mut env.db_reader()).await;
+    assert_eq!(
+        discovered.managed_state,
+        ManagedHostState::HostInit {
+            machine_state: MachineState::Discovered {
+                skip_reboot_wait: false
+            },
+        }
+    );
+    assert!(
+        discovered
+            .dpu_snapshots
+            .iter()
+            .all(|dpu| dpu.reprovision_requested.is_none())
+    );
+    assert!(
+        db::nic_firmware::idle::in_progress(&env.pool)
+            .await
+            .unwrap()
+            .contains(&id)
+    );
+    let marker = &discovered.host_snapshot.health_reports.merges[HOST_UPDATE_HEALTH_REPORT_SOURCE];
+    assert!(marker.alerts.iter().any(|alert| {
+        alert.target.as_deref() == Some(DPU_FIRMWARE_UPDATE_TARGET)
+            && alert
+                .classifications
+                .contains(&health_report::HealthAlertClassification::suppress_external_alerting())
+    }));
+    // The previous DPU alert expires at NIC handoff. A request relying on
+    // that alert alone would become impossible to cancel once Scout boots.
+    let rejected = env
+        .api
+        .trigger_dpu_reprovisioning(Request::new(rpc::forge::DpuReprovisioningRequest {
+            machine_id: Some(id.into()),
+            mode: Mode::Set as i32,
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(rejected.code(), Code::InvalidArgument);
+    assert!(rejected.message().contains("HostUpdateInProgress"));
+    assert!(
+        host.dpu_db_machines(&env.pool)
+            .await
+            .iter()
+            .all(|dpu| dpu.reprovision_requested.is_none())
+    );
+
+    discovered
+}
+
+/// Publish the terminal boot using the host's Scout identity. Check that
+/// the controller retires the DPU hold only after that report.
+///
+/// # Arguments
+/// * `env` - API and controller for this maintenance window.
+/// * `host` - Host that received the terminal reboot.
+/// * `discovered` - Persisted state before the host's authenticated callback.
+async fn report_reserved_host_boot(
+    env: &TestEnv,
+    host: &TestManagedHost,
+    discovered: &ManagedHostStateSnapshot,
+) -> Box<ManagedHostStateSnapshot> {
+    let id = *host.id;
+    // Neither the unbound simulator nor another machine can supply the
+    // host's callback while its reserved NIC check waits for this reboot.
+    let report = rpc::forge::MachineRebootCompletedRequest {
+        machine_id: Some(id.into()),
+    };
+    for (source, request) in [
+        ("unbound", Request::new(report.clone())),
+        (
+            "attached DPU",
+            authenticated(report.clone(), host.dpu().id.into()),
+        ),
+    ] {
+        assert_eq!(
+            env.api.reboot_completed(request).await.unwrap_err().code(),
+            Code::PermissionDenied,
+            "{source}"
+        );
+    }
+    let waiting = machine(env, id).await;
+    assert_eq!(waiting.current_state(), &discovered.managed_state);
+    assert_eq!(
+        waiting.status.last_reboot_time,
+        discovered.host_snapshot.status.last_reboot_time
+    );
+    env.api
+        .reboot_completed(authenticated(report, id.into()))
+        .await
+        .unwrap();
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    let after = host.snapshot(&mut env.db_reader()).await;
+    let checking = &after.host_snapshot;
+    assert!(
+        !checking
+            .health_reports
+            .merges
+            .contains_key(HOST_UPDATE_HEALTH_REPORT_SOURCE)
+    );
+    assert!(
+        checking.status.last_reboot_time.unwrap()
+            > discovered.host_snapshot.state.version.timestamp()
+    );
+    after
 }
 
 /// Two outdated DPUs and two outdated cards share one maintenance slot until
@@ -219,48 +536,8 @@ async fn automatic_dpf_and_nic_updates_retain_one_host_slot(pool: sqlx::PgPool) 
             host.new_dpus_reprovision_state(&[&ReprovisionState::PrepareHostBootRepair; 2])
         );
 
-        // Host boot repair is exercised independently. Run its actual terminal
-        // reboot and check the gap between clearing DPU requests and NIC admission.
-        let reboot = host.new_dpus_reprovision_state(&[&ReprovisionState::RebootHost; 2]);
-        let mut txn = env.db_txn().await;
-        db::machine::update_state(&mut txn, &id, &reboot)
-            .await
-            .unwrap();
-        txn.commit().await.unwrap();
-        let host_bmc = host.host().bmc_ip(&env.pool).await.unwrap().to_string();
-        env.redfish_sim
-            .set_power_state(&host_bmc, libredfish::PowerState::On);
         let before_reboot = env.redfish_sim.timepoint();
-        env.run_machine_state_controller_iteration_without_requeue()
-            .await;
-        let discovered = host.snapshot(&mut env.db_reader()).await;
-        assert_eq!(
-            discovered.managed_state,
-            ManagedHostState::HostInit {
-                machine_state: MachineState::Discovered {
-                    skip_reboot_wait: false
-                },
-            }
-        );
-        assert!(
-            discovered
-                .dpu_snapshots
-                .iter()
-                .all(|dpu| dpu.reprovision_requested.is_none())
-        );
-        assert!(
-            db::nic_firmware::idle::in_progress(&env.pool)
-                .await
-                .unwrap()
-                .contains(&id)
-        );
-        let marker =
-            &discovered.host_snapshot.health_reports.merges[HOST_UPDATE_HEALTH_REPORT_SOURCE];
-        assert!(marker.alerts.iter().any(|alert| alert.target.as_deref()
-            == Some(DPU_FIRMWARE_UPDATE_TARGET)
-            && alert.classifications.contains(
-                &health_report::HealthAlertClassification::suppress_external_alerting()
-            )));
+        let discovered = reboot_into_nic_maintenance(&env, &host).await;
         let segment = env.create_vpc_and_tenant_segment().await;
         let config = InstanceConfig::default_tenant_and_os()
             .network(single_interface_network_config(segment));
@@ -276,26 +553,6 @@ async fn automatic_dpf_and_nic_updates_retain_one_host_slot(pool: sqlx::PgPool) 
             .unwrap_err();
         assert_eq!(allocation.code(), Code::InvalidArgument);
         assert!(allocation.message().contains("Discovered"));
-
-        // The previous DPU alert expires at NIC handoff. A request relying on
-        // that alert alone would become impossible to cancel once Scout boots.
-        let rejected = env
-            .api
-            .trigger_dpu_reprovisioning(Request::new(rpc::forge::DpuReprovisioningRequest {
-                machine_id: Some(id.into()),
-                mode: Mode::Set as i32,
-                ..Default::default()
-            }))
-            .await
-            .unwrap_err();
-        assert_eq!(rejected.code(), Code::InvalidArgument);
-        assert!(rejected.message().contains("HostUpdateInProgress"));
-        assert!(
-            host.dpu_db_machines(&env.pool)
-                .await
-                .iter()
-                .all(|dpu| dpu.reprovision_requested.is_none())
-        );
 
         // An independent operator hold can authorize a new Set during the reboot
         // and remains available for Clear when the controller retires its own alert.
@@ -340,37 +597,7 @@ async fn automatic_dpf_and_nic_updates_retain_one_host_slot(pool: sqlx::PgPool) 
             )
             .await;
         assert_eq!(waiting_for_scout, discovered.managed_state);
-        // Neither the unbound simulator nor another machine can supply the
-        // host's callback while its reserved NIC check waits for this reboot.
-        let report = rpc::forge::MachineRebootCompletedRequest {
-            machine_id: Some(id.into()),
-        };
-        for (source, request) in [
-            ("unbound", Request::new(report.clone())),
-            (
-                "attached DPU",
-                authenticated(report.clone(), host.dpu().id.into()),
-            ),
-        ] {
-            assert_eq!(
-                env.api.reboot_completed(request).await.unwrap_err().code(),
-                Code::PermissionDenied,
-                "{source}"
-            );
-        }
-        let waiting = machine(&env, id).await;
-        assert_eq!(waiting.current_state(), &discovered.managed_state);
-        assert_eq!(
-            waiting.status.last_reboot_time,
-            discovered.host_snapshot.status.last_reboot_time
-        );
-        env.api
-            .reboot_completed(authenticated(report, id.into()))
-            .await
-            .unwrap();
-        env.run_machine_state_controller_iteration_without_requeue()
-            .await;
-        let after = host.snapshot(&mut env.db_reader()).await;
+        let after = report_reserved_host_boot(&env, &host, &discovered).await;
         let checking = &after.host_snapshot;
         let ManagedHostState::HostInit {
             machine_state: MachineState::CheckingNicFirmware { preparation },
@@ -378,16 +605,6 @@ async fn automatic_dpf_and_nic_updates_retain_one_host_slot(pool: sqlx::PgPool) 
         else {
             panic!("combined reservation must request post-reboot inventory")
         };
-        assert!(
-            !checking
-                .health_reports
-                .merges
-                .contains_key(HOST_UPDATE_HEALTH_REPORT_SOURCE)
-        );
-        assert!(
-            checking.status.last_reboot_time.unwrap()
-                > discovered.host_snapshot.state.version.timestamp()
-        );
         assert_eq!(
             checking.status.last_reboot_requested,
             Some(MachineLastRebootRequested {
@@ -396,10 +613,14 @@ async fn automatic_dpf_and_nic_updates_retain_one_host_slot(pool: sqlx::PgPool) 
                 ..terminal_reset
             })
         );
-        let actions = env
-            .redfish_sim
-            .actions_since(&before_reboot)
-            .for_host(&host_bmc);
+        let actions = env.redfish_sim.actions_since(&before_reboot).for_host(
+            &discovered
+                .host_snapshot
+                .bmc_addr()
+                .unwrap()
+                .ip()
+                .to_string(),
+        );
         let power: Vec<_> = actions
             .into_iter()
             .filter(|action| {
@@ -522,12 +743,12 @@ async fn automatic_dpf_and_nic_updates_retain_one_host_slot(pool: sqlx::PgPool) 
 /// * `admitted` - The manager's saved operation, in its actual execution order.
 /// * `cards` - Physical card identities used for the Scout reports.
 /// * `devices` - The complete pre-update inventory, including the attached DPUs.
-/// * `segment` - The tenant network used for the earlier allocation attempt.
+/// * `segment` - Tenant network used to allocate the host after maintenance.
 async fn finish_combined_update(
     env: &TestEnv,
     host: &TestManagedHost,
     admitted: &NicFirmwareOperation,
-    cards: &[NicFirmwareTarget; 2],
+    cards: &[NicFirmwareTarget],
     mut devices: Vec<pb::MlxDeviceInfo>,
     segment: NetworkSegmentId,
 ) {

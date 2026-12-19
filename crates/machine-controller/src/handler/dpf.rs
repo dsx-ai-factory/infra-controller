@@ -1363,6 +1363,7 @@ mod tests {
         state.host_snapshot.config.dpf.used_for_ingestion = used_for_ingestion;
         for dpu in &mut state.dpu_snapshots {
             dpu.reprovision_requested = Some(ReprovisionRequest {
+                combined_route: None,
                 requested_at: chrono::DateTime::UNIX_EPOCH,
                 initiator: "test".to_string(),
                 update_firmware: false,

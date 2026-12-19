@@ -1477,17 +1477,14 @@ async fn prepare_force_delete_attempt(
     let mut retire_idle_update = false;
     if let Some(host_machine) = &host_machine {
         let host_machine_id = host_machine.id;
-        let baseline = db::nic_firmware::baseline::find(txn.as_pgconn(), host_machine_id).await?;
-        retire_idle_update = baseline
-            .as_ref()
-            .is_some_and(|baseline| baseline.idle_update.is_some());
+        let (baseline, first_write) =
+            db::nic_firmware::initial::checking_baseline(txn.as_pgconn(), host_machine_id).await?;
+        retire_idle_update = baseline.idle_update.is_some();
         // Keep recovery evidence until the firmware operation has finished.
         // A host can then be retired even if later platform discovery cannot finish.
-        if let Some(baseline) = baseline
-            && let Some(
-                InitialNicFirmwareStage::Requalifying { .. }
-                | InitialNicFirmwareStage::Checked { .. },
-            ) = &baseline.initial_preparation
+        if let Some(
+            InitialNicFirmwareStage::Requalifying { .. } | InitialNicFirmwareStage::Checked { .. },
+        ) = &baseline.initial_preparation
         {
             let firmware_finished = match host_machine.current_state() {
                 ManagedHostState::NicFirmwareUpdating { operation } => {
@@ -1502,11 +1499,12 @@ async fn prepare_force_delete_attempt(
                 .is_some_and(|dispatch| dispatch.is_pending());
             let can_retire = firmware_finished
                 && baseline.restoring.is_none()
-                // An unsubmitted DPF reservation can retire without clearing earlier writes.
+                // An unsubmitted combined reservation can retire without clearing earlier writes.
                 // Otherwise an owed card's write may be stored under an alias.
                 && (baseline.writes.is_empty()
-                    || (host_machine.config.dpf.used_for_ingestion
-                        && baseline.is_unsubmitted_idle_check()))
+                    || baseline.can_yield_combined_check(
+                        first_write, host_machine.config.dpf.used_for_ingestion,
+                    ))
                 && !hardware_command_pending;
             if !can_retire {
                 let recovery = match host_machine.current_state() {

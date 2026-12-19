@@ -307,6 +307,7 @@ struct RedfishSimHostState {
     /// `is_boot_order_setup` check.
     is_boot_order_setup: Option<bool>,
     bmc_reset_unavailable_polls: usize,
+    missing_firmware_member: Option<String>,
     boss_decommission_results: VecDeque<Result<Option<String>, RedfishError>>,
     boss_create_results: VecDeque<Result<Option<String>, RedfishError>>,
     boss_create_requests: Vec<(String, String)>,
@@ -326,6 +327,7 @@ impl Default for RedfishSimHostState {
             http_dev1_enabled: true,
             is_boot_order_setup: None,
             bmc_reset_unavailable_polls: 0,
+            missing_firmware_member: None,
             boss_decommission_results: VecDeque::new(),
             boss_create_results: VecDeque::new(),
             boss_create_requests: Vec::new(),
@@ -440,6 +442,17 @@ impl RedfishSim {
     /// component metadata.
     pub fn set_firmware_for_component_error(&self, error: bool) {
         self.state.lock().unwrap().firmware_for_component_error = error;
+    }
+
+    /// Return HTTP 404 for a firmware member on one BMC. Passing `None` restores its inventory.
+    pub fn set_missing_firmware_member(&self, host: &str, member: Option<&str>) {
+        self.state
+            .lock()
+            .unwrap()
+            .hosts
+            .entry(host.to_owned())
+            .or_default()
+            .missing_firmware_member = member.map(str::to_owned);
     }
 
     /// Return the evidence-collection task as `Exception`, modelling a BMC
@@ -1063,6 +1076,8 @@ pub enum RedfishSimAction {
     SetEnableOnboardNics(EnabledDisabled),
     /// Records an onboard NIC write rejected before it was applied.
     SetEnableOnboardNicsFailed(EnabledDisabled),
+    /// The one-time boot source configured before the next power action.
+    BootOnce(libredfish::Boot),
     Power(libredfish::SystemPowerControl),
     /// A power request rejected before its effect was applied.
     PowerFailed(libredfish::SystemPowerControl),
@@ -1498,9 +1513,19 @@ impl Redfish for RedfishSimClient {
 
     fn boot_once<'a>(
         &'a self,
-        _target: libredfish::Boot,
+        target: libredfish::Boot,
     ) -> libredfish::RedfishFuture<'a, Result<(), RedfishError>> {
-        Box::pin(async move { Ok(()) })
+        Box::pin(async move {
+            self.state
+                .lock()
+                .unwrap()
+                .hosts
+                .get_mut(&self._host)
+                .unwrap()
+                .actions
+                .push(RedfishSimAction::BootOnce(target));
+            Ok(())
+        })
     }
 
     fn boot_first<'a>(
@@ -1668,6 +1693,20 @@ impl Redfish for RedfishSimClient {
         Result<libredfish::model::software_inventory::SoftwareInventory, RedfishError>,
     > {
         Box::pin(async move {
+            if self
+                .state
+                .lock()
+                .unwrap()
+                .hosts
+                .get(&self._host)
+                .is_some_and(|host| host.missing_firmware_member.as_deref() == Some(id))
+            {
+                return Err(sim_http_error(
+                    http::StatusCode::NOT_FOUND,
+                    &format!("/redfish/v1/UpdateService/FirmwareInventory/{id}"),
+                    "firmware inventory member not found",
+                ));
+            }
             if id == "Bluefield_FW_ERoT" {
                 Ok(serde_json::from_str(
                     "{
@@ -1681,19 +1720,26 @@ impl Redfish for RedfishSimClient {
             }",
                 )
                 .unwrap())
-            } else if id == "DPU_NIC" {
-                Ok(serde_json::from_str(
-                    "{
-            \"@odata.id\": \"/redfish/v1/UpdateService/FirmwareInventory/DPU_NIC\",
-            \"@odata.type\": \"#SoftwareInventory.v1_4_0.SoftwareInventory\",
-            \"Description\": \"Other image\",
-            \"Id\": \"DPU_NIC\",
-            \"Manufacturer\": \"NVIDIA\",
-            \"Name\": \"Software Inventory\",
-            \"Version\": \"32.39.2048\"
-            }",
-                )
-                .unwrap())
+            } else if matches!(id, "DPU_NIC" | "BlueField_FW_NIC_0") {
+                // The BF4 member can be read directly; the default collection models BF3.
+                let version = if id == "BlueField_FW_NIC_0" {
+                    "24.42.1000"
+                } else {
+                    "32.39.2048"
+                };
+                Ok(SoftwareInventory {
+                    odata: ODataLinks {
+                        odata_context: None,
+                        odata_id: format!("/redfish/v1/UpdateService/FirmwareInventory/{id}"),
+                        odata_type: "#SoftwareInventory.v1_4_0.SoftwareInventory".to_string(),
+                        odata_etag: None,
+                        links: None,
+                    },
+                    description: Some("Other image".to_string()),
+                    id: id.to_string(),
+                    version: Some(version.to_string()),
+                    release_date: None,
+                })
             } else {
                 let state = self.state.lock().unwrap();
                 Ok(serde_json::from_str(

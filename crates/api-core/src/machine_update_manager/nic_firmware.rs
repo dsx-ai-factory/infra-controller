@@ -252,32 +252,31 @@ async fn try_start(
     let Some(host) = db::machine::find_one(&mut *txn, &id, Default::default()).await? else {
         return Ok(false);
     };
-    let mut preparation = match &host.state.value {
+    let (mut preparation, first_write_pending) = match &host.state.value {
         ManagedHostState::HostInit {
             machine_state: MachineState::CheckingNicFirmware { preparation },
         } => {
-            // A power hold or credential request can arrive during DPF reprovision.
+            // A power hold or credential request can arrive during DPU reprovision.
             // Recheck under the admission locks before freezing NIC work.
-            if host.config.dpf.used_for_ingestion {
-                let (baseline, first_dpf_write) = initial::checking_baseline(&mut *txn, id).await?;
-                let can_yield = baseline.can_yield_dpf_check(first_dpf_write);
-                if (first_dpf_write || can_yield)
-                    && !matches!(
-                        initial::check_combined_hardware(
-                            txn,
-                            id,
-                            can_yield,
-                            config.power_manager_options.enabled,
-                            config.dpf.enabled,
-                        )
-                        .await?,
-                        initial::CombinedHardwareCheck::Eligible
+            let (baseline, first_write) = initial::checking_baseline(&mut *txn, id).await?;
+            let can_yield =
+                baseline.can_yield_combined_check(first_write, host.config.dpf.used_for_ingestion);
+            if (first_write || can_yield)
+                && !matches!(
+                    initial::check_combined_hardware(
+                        txn,
+                        id,
+                        can_yield,
+                        config.power_manager_options.enabled,
+                        config.dpf.enabled,
                     )
-                {
-                    return Ok(false);
-                }
+                    .await?,
+                    initial::CombinedHardwareCheck::Eligible
+                )
+            {
+                return Ok(false);
             }
-            preparation.clone()
+            (preparation.clone(), first_write)
         }
         ManagedHostState::Ready => {
             // Power policy has its own row. Retain its current value through
@@ -337,7 +336,7 @@ async fn try_start(
             if !try_lock_idle_object::<MachineStateControllerIO>(txn, &id).await? {
                 return Ok(false);
             }
-            preparation
+            (preparation, false)
         }
         _ => return Ok(false),
     };
@@ -430,8 +429,8 @@ async fn try_start(
     if !expected_stage {
         return Ok(false);
     }
-    if host.config.dpf.used_for_ingestion {
-        initial::finish_dpf_admission(txn, id).await?;
+    if first_write_pending {
+        initial::finish_combined_admission(txn, id).await?;
     }
     db::machine::update_state(
         txn,
