@@ -14,8 +14,11 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+use carbide_uuid::machine::HostMachineId;
 use model::dpu_machine_update::DpuMachineUpdate;
-use model::machine::{HostHealthConfig, LoadSnapshotOptions, ManagedHostState, ReprovisionRequest};
+use model::machine::{
+    DpuMachine, HostHealthConfig, LoadSnapshotOptions, ManagedHostState, ReprovisionRequest,
+};
 use model::machine_update_module::{
     AutomaticFirmwareUpdateReference, DPU_FIRMWARE_UPDATE_TARGET, DpuReprovisionInitiator,
     HOST_UPDATE_HEALTH_PROBE_ID, HOST_UPDATE_HEALTH_REPORT_SOURCE,
@@ -23,7 +26,12 @@ use model::machine_update_module::{
 use sqlx::PgConnection;
 
 use crate::db_read::DbReader;
-use crate::{DatabaseError, Transaction};
+use crate::{
+    ConditionalWrite, ControllerStateNotCurrent, DatabaseError, DatabaseResult, Transaction,
+};
+
+#[cfg(test)]
+mod tests;
 
 pub async fn get_fw_updates_running_count(conn: impl DbReader<'_>) -> Result<i64, DatabaseError> {
     let query = r#"SELECT COUNT(*) as count FROM machines m
@@ -76,6 +84,7 @@ pub async fn trigger_reprovisioning_for_managed_host(
             initiator: initiator.to_string(),
             update_firmware: true,
             started_at: None,
+            combined_route: None,
             user_approval_received: false,
             restart_reprovision_requested_at: reprovision_time,
         };
@@ -121,6 +130,77 @@ pub async fn get_reprovisioning_machines(
         .map_err(|e| DatabaseError::query(query, e))?;
 
     Ok(result)
+}
+
+/// Persist the live NIC component readback for a combined automatic DPU update.
+/// The caller holds the host's controller-state lock and commits the verified
+/// transition in this transaction. Missing inputs, a detached DPU, a superseded request,
+/// busy dependencies, and a missing DPU record or changed topology version all return
+/// `NotApplied`. Roll back and reload for another verification. A changed version clears
+/// its old release date. The write preserves unrelated hardware data and pending discovery.
+///
+/// # Arguments
+/// * `txn` - The transaction committing this DPU's verification.
+/// * `host` - Host whose state transition will update every attached DPU.
+/// * `dpu` - The DPU request and previous NIC version observed before the BMC read.
+/// * `verified` - The live version accepted by the automatic update policy.
+pub async fn record_verified_nic_version(
+    txn: &mut Transaction<'_>,
+    host: &HostMachineId,
+    dpu: &DpuMachine,
+    verified: &str,
+) -> DatabaseResult<ConditionalWrite<(), ControllerStateNotCurrent>> {
+    let rejected = ConditionalWrite::NotApplied(ControllerStateNotCurrent);
+    let (Some(expected), Some(previous)) = (
+        &dpu.reprovision_requested,
+        dpu.reported_nic_firmware_version(),
+    ) else {
+        return Ok(rejected);
+    };
+    // Public Restart locks the whole DPU group. Acquire the history and row locks
+    // needed by the later state transition before taking any one DPU out of order.
+    let attached = crate::machine::try_lock_attached_dpu_states(txn, host).await?;
+    if attached.is_none_or(|ids| !ids.contains(&dpu.id)) {
+        return Ok(rejected);
+    }
+    // Decode before comparing: older requests omit optional fields.
+    let query =
+        "SELECT COALESCE(reprovisioning_requested, 'null'::jsonb) FROM machines WHERE id = $1";
+    let current: sqlx::types::Json<Option<ReprovisionRequest>> = sqlx::query_scalar(query)
+        .bind(dpu.id)
+        .fetch_one(txn.as_mut())
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    if current.0.as_ref() != Some(expected) {
+        return Ok(rejected);
+    }
+    // Preserve independent topology fields and the discovery refresh flag. If
+    // discovery changed this version during the BMC read, collect a new sample.
+    // Serde omits an empty firmware_version from an existing DpuData object.
+    let query = r#"WITH matching_topology AS (
+                     SELECT machine_id FROM machine_topologies
+                     WHERE machine_id = $1
+                       AND jsonb_typeof(topology #> '{discovery_data,Info,dpu_info}') = 'object'
+                       AND COALESCE(topology #> '{discovery_data,Info,dpu_info,firmware_version}',
+                                    '""'::jsonb) = to_jsonb($2::text)
+                     FOR UPDATE SKIP LOCKED
+                 )
+                 UPDATE machine_topologies AS mt SET topology = CASE WHEN $2::text = $3::text
+                     THEN mt.topology ELSE jsonb_set(mt.topology #- '{discovery_data,Info,dpu_info,firmware_date}',
+                         '{discovery_data,Info,dpu_info,firmware_version}', to_jsonb($3::text)) END
+                 FROM matching_topology WHERE mt.machine_id = matching_topology.machine_id"#;
+    let updated = sqlx::query(query)
+        .bind(dpu.id)
+        .bind(previous)
+        .bind(verified)
+        .execute(txn.as_mut())
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    Ok(if updated.rows_affected() == 1 {
+        ConditionalWrite::Applied(())
+    } else {
+        rejected
+    })
 }
 
 pub async fn get_updated_machines<DB>(
@@ -186,12 +266,9 @@ where
                         host_machine_id: machine_id,
                         dpu_machine_id: dpu.id,
                         firmware_version: dpu
-                            .status
-                            .hardware_info
-                            .as_ref()
-                            .and_then(|info| info.dpu_info.as_ref())
-                            .map(|dpu_info| dpu_info.firmware_version.clone())
-                            .unwrap_or_default(),
+                            .reported_nic_firmware_version()
+                            .unwrap_or_default()
+                            .to_owned(),
                         dpf_managed,
                     })
                 })

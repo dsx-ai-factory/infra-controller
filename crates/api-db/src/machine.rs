@@ -70,7 +70,8 @@ use model::machine::{
     DpuInfoStatusObservation, DpuMachine, DpuOsOperationalState, DpuRepresentorStatus,
     FailureDetails, HostMachine, HostProfile, InstanceState, Machine, MachineInterfaceSnapshot,
     MachineLastRebootRequested, MachineLastRebootRequestedMode, MachineMaintenanceOperation,
-    MachineValidationContext, ManagedHostState, ReprovisionRequest, ResetRequest, UpgradeDecision,
+    MachineValidationContext, ManagedHostState, ReprovisionRequest, ReprovisionState, ResetRequest,
+    UpgradeDecision,
 };
 use model::machine_interface_address::MachineInterfaceAssociation;
 use model::metadata::Metadata;
@@ -3216,6 +3217,7 @@ pub async fn trigger_dpu_reprovisioning_request(
         initiator: initiator.to_string(),
         update_firmware,
         started_at: None,
+        combined_route: None,
         user_approval_received: false,
         restart_reprovision_requested_at: reprovision_time,
     };
@@ -3245,14 +3247,31 @@ pub async fn update_dpu_reprovision_explicit_start_time(
     time: DateTime<Utc>,
     txn: &mut PgConnection,
 ) -> Result<(), DatabaseError> {
-    let query = r#"UPDATE machines
-                        SET reprovisioning_requested=
-                                    jsonb_set(reprovisioning_requested,
-                                                '{started_at}', $2, true)
-                       WHERE id=$1 RETURNING id"#;
-    let _id = sqlx::query_as::<_, MachineId>(query)
+    start_dpu_reprovision_on_route(txn, machine_id, time, None).await
+}
+
+/// Start a reprovision request and optionally freeze its route before the first DPU reset.
+/// An ordinary start updates only the timestamp, including on a retry of a reserved request.
+///
+/// # Arguments
+/// * `txn` - Transaction holding the DPU row and committing a combined host reservation, if any.
+/// * `machine_id` - DPU whose request the caller has checked under that lock.
+/// * `started_at` - Start time shared by the participants.
+/// * `combined_route` - Initial reprovision state selected for this reserved window.
+pub async fn start_dpu_reprovision_on_route(
+    txn: &mut PgConnection,
+    machine_id: &DpuMachineId,
+    started_at: DateTime<Utc>,
+    combined_route: Option<&ReprovisionState>,
+) -> Result<(), DatabaseError> {
+    let query = "UPDATE machines SET reprovisioning_requested =
+                     jsonb_set_lax(jsonb_set(reprovisioning_requested, '{started_at}', $2),
+                                   '{combined_route}', $3, true, 'return_target')
+                 WHERE id = $1 RETURNING id";
+    sqlx::query(query)
         .bind(machine_id)
-        .bind(sqlx::types::Json(time))
+        .bind(sqlx::types::Json(started_at))
+        .bind(combined_route.map(sqlx::types::Json))
         .fetch_one(txn)
         .await
         .map_err(|e| DatabaseError::query(query, e))?;
@@ -4077,18 +4096,36 @@ pub async fn try_lock_nic_firmware_dependencies(
     txn: &mut PgConnection,
     host_id: &HostMachineId,
 ) -> Result<bool, DatabaseError> {
-    if try_lock_host_interfaces(txn, host_id).await? != InterfaceAdmission::Acquired {
+    if try_lock_attached_dpu_states(txn, host_id).await?.is_none() {
         return Ok(false);
     }
-    for dpu_id in attached_dpu_ids(txn, host_id).await? {
+    Ok(!has_recorded_managed_host_failure(txn, host_id).await?)
+}
+
+/// Try the interface, history, and machine locks the host's next state transition will need.
+/// Returns the attached data DPUs, or `None` if a dependency changed or is busy. On either
+/// outcome, locks remain in the transaction.
+///
+/// # Arguments
+/// * `txn` - Transaction already holding the host's history and row locks.
+/// * `host_id` - Host whose state and history are mirrored to its attached DPUs.
+pub(crate) async fn try_lock_attached_dpu_states(
+    txn: &mut PgConnection,
+    host_id: &HostMachineId,
+) -> DatabaseResult<Option<Vec<DpuMachineId>>> {
+    if try_lock_host_interfaces(txn, host_id).await? != InterfaceAdmission::Acquired {
+        return Ok(None);
+    }
+    let dpus = attached_dpu_ids(txn, host_id).await?;
+    for &dpu_id in &dpus {
         // DPU network writers take their row before the host. Try both locks
         // without waiting; the later CAS still takes history before the row.
         let history_locked = try_lock_machine_state_history(&mut *txn, &dpu_id.into()).await?;
         if !history_locked || !try_lock_by_id_for_update(&mut *txn, &dpu_id.into()).await? {
-            return Ok(false);
+            return Ok(None);
         }
     }
-    Ok(!has_recorded_managed_host_failure(txn, host_id).await?)
+    Ok(Some(dpus))
 }
 
 /// `prepare_nic_firmware_owner_release` checks that the original allocation is

@@ -299,23 +299,29 @@ async fn test_find_available_outdated_dpus_multidpu(
         update_nic_firmware_version(&mut txn, &dpu.id, "1.11.1000").await?;
     }
 
-    let snapshots = db::managed_host::load_by_machine_ids(
-        txn.as_mut(),
-        &[mh.id],
-        LoadSnapshotOptions {
-            include_history: false,
-            include_instance_data: false,
-            host_health_config: env.config.host_health,
-        },
-    )
-    .await
-    .expect("Failed to load snapshots")
-    .into_iter()
-    .map(|(id, snapshot)| (id.into(), snapshot))
-    .collect();
+    let mut snapshots: HashMap<HostMachineId, ManagedHostStateSnapshot> =
+        db::managed_host::load_by_machine_ids(
+            txn.as_mut(),
+            &[mh.id],
+            LoadSnapshotOptions {
+                include_history: false,
+                include_instance_data: false,
+                host_health_config: env.config.host_health,
+            },
+        )
+        .await
+        .expect("Failed to load snapshots")
+        .into_iter()
+        .map(|(id, snapshot)| (id.into(), snapshot))
+        .collect();
 
     txn.commit().await?;
 
+    // A second data link to one DPU produces a second snapshot for the same physical device.
+    let snapshot = snapshots.get_mut(&*mh.id).unwrap();
+    snapshot
+        .dpu_snapshots
+        .push(snapshot.dpu_snapshots[0].clone());
     let dpus = DpuMachineUpdate::find_available_outdated_dpus(
         None,
         &env.config.dpu_config.dpu_nic_firmware_update_versions,

@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
 use carbide_uuid::DbTable;
-use carbide_uuid::machine::{AsMachineId, MachineId, MachineIdSubtypeTrait};
+use carbide_uuid::machine::{AsMachineId, HostMachineId, MachineId, MachineIdSubtypeTrait};
 use chrono::{TimeDelta, Utc};
 use itertools::Itertools;
 use model::bmc_info::BmcInfo;
@@ -198,6 +198,27 @@ pub async fn lock_by_machine_id(
         .map_err(|e| DatabaseError::query(query, e))?;
 
     Ok(())
+}
+
+/// Hold the host's discovery data stable while reading its snapshot. Returns
+/// false if an existing topology could not be locked. A missing topology is
+/// stable because the caller's host lock fences inserts through the foreign key.
+///
+/// # Arguments
+/// * `txn` - Transaction holding the host machine row `FOR UPDATE` through the decision.
+/// * `host_id` - Host whose topology the snapshot reads.
+pub async fn try_lock_for_host_snapshot(
+    txn: &mut crate::Transaction<'_>,
+    host_id: &HostMachineId,
+) -> DatabaseResult<bool> {
+    let query = "SELECT EXISTS (
+                     SELECT 1 FROM machine_topologies WHERE machine_id = $1 FOR SHARE SKIP LOCKED
+                 ) OR NOT EXISTS (SELECT 1 FROM machine_topologies WHERE machine_id = $1)";
+    sqlx::query_scalar(query)
+        .bind(host_id)
+        .fetch_one(txn.as_mut())
+        .await
+        .map_err(|error| DatabaseError::query(query, error))
 }
 
 // TODO: should this be HostMachineId-only instead of an arbitrary machine type?

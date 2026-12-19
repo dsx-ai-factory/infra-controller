@@ -1086,6 +1086,18 @@ pub type HostMachine = Machine<HostMachineId>;
 /// A machine with an ID known to be a stable host (fm100h ID).
 pub type StableHostMachine = Machine<StableHostMachineId>;
 
+impl DpuMachine {
+    /// NIC firmware version from DPU discovery or live component verification during a combined update.
+    pub fn reported_nic_firmware_version(&self) -> Option<&str> {
+        self.status
+            .hardware_info
+            .as_ref()?
+            .dpu_info
+            .as_ref()
+            .map(|dpu| dpu.firmware_version.as_str())
+    }
+}
+
 /// A machine is a standalone system that performs network booting via normal DHCP processes.
 #[derive(Debug, Clone)]
 pub struct Machine<ID: MachineIdSubtypeTrait> {
@@ -3154,6 +3166,10 @@ pub enum FactoryResetBmcState {
 /// Struct to store information if Reprovision is requested.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReprovisionRequest {
+    /// Initial install route for a request that reserved the host for NIC maintenance.
+    /// A retry must use this route even if site configuration or hardware has changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub combined_route: Option<ReprovisionState>,
     pub requested_at: DateTime<Utc>,
     pub initiator: String,
     // Deprecated: Not used anymore. Now fw update is tried in every reprovision request.
@@ -5170,6 +5186,7 @@ mod tests {
                     .last_mut()
                     .expect("fixture has two DPUs");
                 dpu.reprovision_requested = Some(ReprovisionRequest {
+                    combined_route: None,
                     requested_at: DateTime::<Utc>::UNIX_EPOCH,
                     initiator: "test".to_string(),
                     update_firmware: false,
@@ -5497,6 +5514,7 @@ mod tests {
                     .part_number = input.part_number.to_string();
                 dpu.reprovision_requested =
                     input.reprovision_requested.then(|| ReprovisionRequest {
+                        combined_route: None,
                         requested_at: DateTime::<Utc>::UNIX_EPOCH,
                         initiator: "test".to_string(),
                         update_firmware: false,

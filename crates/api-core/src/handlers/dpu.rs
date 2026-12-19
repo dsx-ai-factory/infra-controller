@@ -2211,12 +2211,15 @@ fn validate_dpu_reprovisioning_request(
 async fn lock_attached_dpus(
     conn: &mut sqlx::PgConnection,
     snapshot: &ManagedHostStateSnapshot,
+    mode: rpc::dpu_reprovisioning_request::Mode,
 ) -> Result<(), CarbideError> {
-    let dpu_ids = snapshot
-        .dpu_snapshots
-        .iter()
-        .map(|dpu| dpu.id)
-        .collect::<Vec<_>>();
+    let ids = snapshot.dpu_snapshots.iter().map(|dpu| dpu.id);
+    let dpu_ids = if mode == rpc::dpu_reprovisioning_request::Mode::Restart {
+        // A restart targets each physical DPU once, even when it has several host data links.
+        ids.unique().collect_vec()
+    } else {
+        ids.collect_vec()
+    };
     let locked_dpus = db::machine::find(
         conn,
         db::ObjectFilter::List(&dpu_ids),
@@ -2335,7 +2338,7 @@ pub(crate) async fn trigger_dpu_reprovisioning(
     if matches!(mode, Mode::Set | Mode::Restart) || migration_node.is_some() {
         // Set replaces the request JSON, and migration validation depends on
         // the complete request set. Lock and reload before either can write or Restart can select it.
-        lock_attached_dpus(txn.as_mut(), &snapshot).await?;
+        lock_attached_dpus(txn.as_mut(), &snapshot, mode).await?;
         // Force deletion locks the host before DPUs, so do not wait for it while holding DPU locks.
         if matches!(mode, Mode::Set | Mode::Restart)
             && !db::machine::try_lock_by_id_for_update(
@@ -2355,11 +2358,13 @@ pub(crate) async fn trigger_dpu_reprovisioning(
         // Set needs a hold that will still authorize Clear after NIC preparation
         // retires that alert. Recompute only this admission snapshot under the host lock.
         if mode == Mode::Set
-            && snapshot.host_snapshot.config.dpf.used_for_ingestion
             && has_dpu_firmware_update_marker(&snapshot.host_snapshot.health_reports)
-            && db::nic_firmware::baseline::find(txn.as_mut(), snapshot.host_snapshot.id)
-                .await?
-                .is_some_and(|baseline| baseline.is_unsubmitted_idle_check())
+            && db::nic_firmware::initial::is_unsubmitted_combined_check(
+                txn.as_mut(),
+                snapshot.host_snapshot.id,
+                snapshot.host_snapshot.config.dpf.used_for_ingestion,
+            )
+            .await?
         {
             snapshot
                 .host_snapshot

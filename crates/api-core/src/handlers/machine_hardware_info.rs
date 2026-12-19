@@ -50,6 +50,8 @@ pub(crate) async fn handle_machine_hardware_info_update(
 
     let mut txn = api.txn_begin().await?;
 
+    // The GPU edit writes back the whole snapshot, including verified DPU firmware.
+    db::machine_topology::lock_by_machine_id(&mut txn, &machine_id).await?;
     let machine_topology =
         db::machine_topology::find_latest_by_machine_ids(&mut txn, &[machine_id]).await?;
 
