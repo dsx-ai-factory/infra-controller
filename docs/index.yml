@@ -408,6 +408,18 @@ navigation:
                   path: automation/ansible/modules/allocation_constraint.md
                 - page: allocation_info
                   path: automation/ansible/modules/allocation_info.md
+                - page: attestation_coverage_info
+                  path: automation/ansible/modules/attestation_coverage_info.md
+                - page: attestation_job_action
+                  path: automation/ansible/modules/attestation_job_action.md
+                - page: attestation_job_info
+                  path: automation/ansible/modules/attestation_job_info.md
+                - page: attestation_profile
+                  path: automation/ansible/modules/attestation_profile.md
+                - page: attestation_profile_info
+                  path: automation/ansible/modules/attestation_profile_info.md
+                - page: attestation_status_info
+                  path: automation/ansible/modules/attestation_status_info.md
                 - page: audit_info
                   path: automation/ansible/modules/audit_info.md
                 - page: credential_bmc
@@ -510,6 +522,10 @@ navigation:
                   path: automation/ansible/modules/ip_block_info.md
                 - page: machine
                   path: automation/ansible/modules/machine.md
+                - page: machine_attestation_job
+                  path: automation/ansible/modules/machine_attestation_job.md
+                - page: machine_attestation_status_info
+                  path: automation/ansible/modules/machine_attestation_status_info.md
                 - page: machine_bmc_reset
                   path: automation/ansible/modules/machine_bmc_reset.md
                 - page: machine_capability_info

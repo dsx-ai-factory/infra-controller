@@ -133,7 +133,12 @@ func generatedCommandRequiresRegisteredSite(info appcli.GeneratedCommandInfo) bo
 		"create-expected-rack", "create-expected-rack-group",
 		"replace-all-expected-machine", "replace-all-expected-switch",
 		"replace-all-expected-power-shelf", "replace-all-expected-rack",
-		"replace-all-expected-rack-group":
+		"replace-all-expected-rack-group",
+		"create-attestation-profile", "get-all-attestation-profile",
+		"get-attestation-profile", "update-attestation-profile",
+		"delete-attestation-profile", "get-attestation-coverage",
+		"get-all-attestation-job", "get-attestation-job",
+		"create-attestation-job-action", "get-all-machine-attestation-status":
 		return true
 	default:
 		return false

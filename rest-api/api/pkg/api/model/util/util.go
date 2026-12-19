@@ -10,9 +10,11 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"time"
 
 	corev1 "github.com/NVIDIA/infra-controller/rest-api/proto/core/gen/v1"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 	"gopkg.in/yaml.v3"
 )
 
@@ -808,6 +810,24 @@ func ProtobufLabelsFromAPILabels(labels map[string]string) []*corev1.Label {
 type ExpectedComponentUpdateField struct {
 	Path    string
 	Present bool
+}
+
+// RequiredTimestamp converts a protobuf timestamp that must be present and valid.
+// A nil timestamp is invalid.
+func RequiredTimestamp(ts *timestamppb.Timestamp) (time.Time, bool) {
+	if ts.CheckValid() != nil {
+		return time.Time{}, false
+	}
+	return ts.AsTime().UTC(), true
+}
+
+// OptionalTimestamp converts a protobuf timestamp that may be absent.
+func OptionalTimestamp(ts *timestamppb.Timestamp) (*time.Time, bool) {
+	if ts == nil {
+		return nil, true
+	}
+	t, ok := RequiredTimestamp(ts)
+	return &t, ok
 }
 
 // ExpectedComponentUpdateMask returns a nonnil mask of present fields in caller order.
