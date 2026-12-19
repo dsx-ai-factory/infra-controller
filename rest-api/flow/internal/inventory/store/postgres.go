@@ -5,6 +5,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	stderrors "errors"
 	"fmt"
 
@@ -25,9 +26,9 @@ import (
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/rackopreport"
 	commonutils "github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/utils"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/inventoryobjects/component"
-	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/inventoryobjects/nvldomain"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/inventoryobjects/rack"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/types"
+	flowvalidation "github.com/NVIDIA/infra-controller/rest-api/flow/pkg/validation"
 )
 
 // PostgresStore implements the Store interface using PostgreSQL.
@@ -163,6 +164,72 @@ func (s *PostgresStore) GetRacksByIDs(
 	return s.racksFromDAOs(ctx, s.pg.DB, rackDaos)
 }
 
+// ResolveRackID reads an active Rack UUID without loading status or relations.
+// Explicit ExternalID selectors never fall back to UUID or name matching.
+func (s *PostgresStore) ResolveRackID(ctx context.Context, ref identifier.Identifier) (uuid.UUID, error) {
+	if ref.Name != "" || (ref.ID != uuid.Nil) == (ref.ExternalID != "") {
+		return uuid.Nil, errors.GRPCErrorInvalidArgument("exactly one rack ID or external ID is required; name is unsupported")
+	}
+	if ref.ExternalID != "" {
+		err := flowvalidation.ValidateExternalID(ref.ExternalID)
+		if err != nil {
+			return uuid.Nil, errors.GRPCErrorInvalidArgument(err.Error())
+		}
+	}
+	query := s.pg.DB.NewSelect().Model((*model.Rack)(nil)).Column("r.id")
+	if ref.ID != uuid.Nil {
+		query = query.Where("r.id = ?", ref.ID)
+	} else {
+		query = query.Where("r.external_id = ?", ref.ExternalID)
+	}
+	var id uuid.UUID
+	err := query.Scan(ctx, &id)
+	if stderrors.Is(err, sql.ErrNoRows) {
+		return uuid.Nil, errors.GRPCErrorNotFound("rack not found")
+	}
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("resolve Rack identity: %w", err)
+	}
+	return id, nil
+}
+
+// GetRackExternalIDs reads only active Rack UUIDs and nonempty external IDs.
+// Duplicate inputs are queried once; zero UUIDs are invalid. Empty input performs
+// no query, and missing or retired Racks are omitted from the returned map.
+func (s *PostgresStore) GetRackExternalIDs(ctx context.Context, rackIDs []uuid.UUID) (map[uuid.UUID]string, error) {
+	externalIDs := make(map[uuid.UUID]string)
+	if len(rackIDs) == 0 {
+		return externalIDs, nil
+	}
+	uniqueIDs := make([]uuid.UUID, 0, len(rackIDs))
+	seen := make(map[uuid.UUID]struct{}, len(rackIDs))
+	for _, id := range rackIDs {
+		if id == uuid.Nil {
+			return nil, fmt.Errorf("rack ID must be a non-zero UUID")
+		}
+		_, exists := seen[id]
+		if !exists {
+			seen[id] = struct{}{}
+			uniqueIDs = append(uniqueIDs, id)
+		}
+	}
+	var rows []struct {
+		ID         uuid.UUID
+		ExternalID *string
+	}
+	err := s.pg.DB.NewSelect().Model((*model.Rack)(nil)).
+		Column("r.id", "r.external_id").Where("r.id IN (?)", bun.In(uniqueIDs)).Scan(ctx, &rows)
+	if err != nil {
+		return nil, fmt.Errorf("read Rack external IDs: %w", err)
+	}
+	for _, row := range rows {
+		if row.ExternalID != nil && *row.ExternalID != "" {
+			externalIDs[row.ID] = *row.ExternalID
+		}
+	}
+	return externalIDs, nil
+}
+
 // GetRacksByIDsIncludingDeleted retrieves multiple racks by UUID, including
 // soft-deleted rows.
 func (s *PostgresStore) GetRacksByIDsIncludingDeleted(
@@ -190,6 +257,11 @@ func (s *PostgresStore) GetRackByExternalID(
 ) (*rack.Rack, error) {
 	if externalID == "" {
 		return nil, errors.GRPCErrorInvalidArgument("rack external id is not specified")
+	}
+
+	err := flowvalidation.ValidateExternalID(externalID)
+	if err != nil {
+		return nil, errors.GRPCErrorInvalidArgument(err.Error())
 	}
 
 	var rackDAO model.Rack
@@ -463,7 +535,6 @@ func (s *PostgresStore) GetComponentsByExternalIDs(
 		Where("c.external_id IN (?)", bun.In(externalIDs)).
 		Relation("BMCs").
 		Relation("Rack").
-		Relation("Rack.NVLDomain").
 		Scan(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query components by external IDs: %w", err)
@@ -512,317 +583,6 @@ func (s *PostgresStore) GetComponentIdentitiesByIDsIncludingDeleted(
 	return identities, nil
 }
 
-// CreateNVLDomain creates a new NVL domain.
-func (s *PostgresStore) CreateNVLDomain(
-	ctx context.Context,
-	nvlDomain *nvldomain.NVLDomain,
-) (uuid.UUID, error) {
-	if err := nvlDomain.Validate(); err != nil {
-		return uuid.Nil, errors.GRPCErrorInvalidArgument(err.Error())
-	}
-
-	nvlDomainID := nvlDomain.Identifier.ID
-
-	operation := func(ctx context.Context, tx bun.Tx) error {
-		if err := dao.NVLDomainTo(nvlDomain).Create(ctx, tx); err != nil {
-			if !s.pg.GetErrorChecker().IsUniqueConstraintError(err) {
-				return errors.GRPCErrorInternal(err.Error())
-			}
-
-			queryNVLDomain := model.NVLDomain{ID: nvlDomain.Identifier.ID}
-			if cur, err := queryNVLDomain.Get(ctx, tx); err == nil {
-				nvlDomainID = cur.ID
-			} else {
-				queryNVLDomain = model.NVLDomain{
-					ID:   uuid.Nil,
-					Name: nvlDomain.Identifier.Name,
-				}
-				if cur, err := queryNVLDomain.Get(ctx, tx); err == nil {
-					nvlDomainID = cur.ID
-				} else {
-					return errors.GRPCErrorInternal(err.Error())
-				}
-			}
-		}
-
-		return nil
-	}
-
-	if err := s.runInTx(ctx, operation); err != nil {
-		return uuid.Nil, err
-	}
-
-	return nvlDomainID, nil
-}
-
-// AttachRacksToNVLDomain attaches racks to an NVL domain.
-func (s *PostgresStore) AttachRacksToNVLDomain(
-	ctx context.Context,
-	nvlDomainID identifier.Identifier,
-	rackIDs []identifier.Identifier,
-) error {
-	if !nvlDomainID.ValidateAtLeastOne() {
-		return errors.GRPCErrorInvalidArgument(
-			"nvl domain id and name both are not specfied",
-		)
-	}
-
-	for _, rackID := range rackIDs {
-		if !rackID.ValidateAtLeastOne() {
-			return errors.GRPCErrorInvalidArgument(
-				"rack id and name both are not specfied",
-			)
-		}
-	}
-
-	operation := func(ctx context.Context, tx bun.Tx) error {
-		nvlDomain, err := s.getNVLDomain(ctx, tx, nvlDomainID)
-		if err != nil {
-			return err
-		}
-
-		if nvlDomain == nil {
-			return errors.GRPCErrorNotFound(
-				fmt.Sprintf("nvl domain %+v", nvlDomainID),
-			)
-		}
-
-		racks := make([]*model.Rack, 0, len(rackIDs))
-		for _, rackID := range rackIDs {
-			rackDevInfo := deviceinfo.DeviceInfo{
-				ID:   rackID.ID,
-				Name: rackID.Name,
-			}
-
-			rack, err := s.getRackDao(ctx, tx, rackDevInfo, false)
-			if err != nil {
-				return err
-			}
-
-			if rack == nil {
-				return errors.GRPCErrorNotFound(
-					fmt.Sprintf("rack %+v", rackID),
-				)
-			}
-
-			if rack.NVLDomainID != uuid.Nil {
-				if rack.NVLDomainID != nvlDomain.ID {
-					return errors.GRPCErrorAlreadyExists(
-						fmt.Sprintf("rack %+v is already attached", rackID),
-					)
-				}
-			} else {
-				racks = append(racks, rack)
-			}
-		}
-
-		for _, rack := range racks {
-			err := updateRackNVLDomain(ctx, tx, rack.ID, &nvlDomain.ID)
-			if err != nil {
-				return errors.GRPCErrorInternal(err.Error())
-			}
-		}
-
-		return nil
-	}
-
-	return s.runInTx(ctx, operation)
-}
-
-// DetachRacksFromNVLDomain detaches racks from their NVL domain.
-func (s *PostgresStore) DetachRacksFromNVLDomain(
-	ctx context.Context,
-	rackIDs []identifier.Identifier,
-) error {
-	for _, rackID := range rackIDs {
-		if !rackID.ValidateAtLeastOne() {
-			return errors.GRPCErrorInvalidArgument(
-				"rack id and name both are not specfied",
-			)
-		}
-	}
-
-	operation := func(ctx context.Context, tx bun.Tx) error {
-		racks := make([]*model.Rack, 0, len(rackIDs))
-		for _, rackID := range rackIDs {
-			rackDevInfo := deviceinfo.DeviceInfo{
-				ID:   rackID.ID,
-				Name: rackID.Name,
-			}
-
-			rack, err := s.getRackDao(ctx, tx, rackDevInfo, false)
-			if err != nil {
-				return err
-			}
-
-			if rack == nil {
-				return errors.GRPCErrorNotFound(
-					fmt.Sprintf("rack %+v", rackID),
-				)
-			}
-
-			if rack.NVLDomainID != uuid.Nil {
-				racks = append(racks, rack)
-			} else {
-				return nil
-			}
-		}
-
-		for _, rack := range racks {
-			err := updateRackNVLDomain(ctx, tx, rack.ID, nil)
-			if err != nil {
-				return errors.GRPCErrorInternal(err.Error())
-			}
-		}
-
-		return nil
-	}
-
-	return s.runInTx(ctx, operation)
-}
-
-func updateRackNVLDomain(
-	ctx context.Context,
-	tx bun.Tx,
-	rackID uuid.UUID,
-	nvlDomainID *uuid.UUID,
-) error {
-	query := tx.NewUpdate().
-		Model((*model.Rack)(nil)).
-		Where("id = ?", rackID)
-	if nvlDomainID == nil {
-		query = query.Set("nvldomain_id = NULL")
-	} else {
-		query = query.Set("nvldomain_id = ?", *nvlDomainID)
-	}
-
-	result, err := query.Exec(ctx)
-	if err != nil {
-		return err
-	}
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if rowsAffected != 1 {
-		return fmt.Errorf("update rack %s NVL domain affected %d rows", rackID, rowsAffected)
-	}
-	return nil
-}
-
-// GetListOfNVLDomains lists NVL domains matching the given criteria.
-func (s *PostgresStore) GetListOfNVLDomains(
-	ctx context.Context,
-	info dbquery.StringQueryInfo,
-	pagination *dbquery.Pagination,
-	options ...nvldomain.ListOptions,
-) ([]*nvldomain.NVLDomain, int32, error) {
-	domains, total, err := model.GetListOfNVLDomains(
-		ctx, s.pg.DB, info, pagination, options...,
-	)
-	if err != nil {
-		return nil, 0, err
-	}
-
-	results := make([]*nvldomain.NVLDomain, 0, len(domains))
-	for _, domainDao := range domains {
-		results = append(results, dao.NVLDomainFrom(&domainDao))
-	}
-
-	return results, total, nil
-}
-
-// GetNVLDomain resolves typed internal or external domain identity.
-func (s *PostgresStore) GetNVLDomain(ctx context.Context, id identifier.Identifier) (*nvldomain.NVLDomain, error) {
-	domain, err := s.getNVLDomain(ctx, s.pg.DB, id)
-	if err != nil {
-		return nil, err
-	}
-	return dao.NVLDomainFrom(domain), nil
-}
-
-// GetRacksForNVLDomain retrieves all racks belonging to an NVL domain.
-func (s *PostgresStore) GetRacksForNVLDomain(
-	ctx context.Context,
-	nvlDomainID identifier.Identifier,
-	withComponents bool,
-) ([]*rack.Rack, error) {
-	if !nvlDomainID.ValidateAtLeastOne() {
-		return nil, errors.GRPCErrorInvalidArgument(
-			"nvl domain id, external id, or name is required",
-		)
-	}
-
-	results := make([]*rack.Rack, 0)
-
-	operation := func(ctx context.Context, tx bun.Tx) error {
-		domainUUID := nvlDomainID.ID
-		if domainUUID == uuid.Nil {
-			nvlDomain, err := s.getNVLDomain(ctx, tx, nvlDomainID)
-			if err != nil {
-				return err
-			}
-
-			if nvlDomain == nil {
-				return errors.GRPCErrorNotFound(
-					fmt.Sprintf("nvl domain %+v", nvlDomainID),
-				)
-			}
-
-			domainUUID = nvlDomain.ID
-		}
-
-		racks, err := model.GetRacksForNVLDomain(ctx, tx, domainUUID, withComponents)
-		if err != nil {
-			return err
-		}
-
-		results, err = s.racksFromDAOs(ctx, tx, racks)
-		if err != nil {
-			return err
-		}
-
-		return nil
-	}
-
-	if err := s.runInTx(ctx, operation); err != nil {
-		return nil, err
-	}
-
-	return results, nil
-}
-
-// GetRacksForNVLDomains bounds database round trips independently of page size.
-// Unknown or empty domains have no members; the caller owns domain existence.
-func (s *PostgresStore) GetRacksForNVLDomains(ctx context.Context, domainIDs []uuid.UUID, withComponents bool) (map[uuid.UUID][]*rack.Rack, error) {
-	results := make(map[uuid.UUID][]*rack.Rack)
-	if len(domainIDs) == 0 {
-		return results, nil
-	}
-	err := s.runInTx(ctx, func(ctx context.Context, tx bun.Tx) error {
-		var rows []model.Rack
-		query := tx.NewSelect().Model(&rows).Where("nvldomain_id IN (?)", bun.In(domainIDs)).Order("r.id ASC")
-		if withComponents {
-			query = query.Relation("Components").Relation("Components.BMCs")
-		}
-		if err := query.Scan(ctx); err != nil {
-			return err
-		}
-		racks, err := s.racksFromDAOs(ctx, tx, rows)
-		if err != nil {
-			return err
-		}
-		for _, rack := range racks {
-			results[rack.NVLDomainID] = append(results[rack.NVLDomainID], rack)
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return results, nil
-}
-
 // Helper methods
 
 func (s *PostgresStore) checkDBGetError(err error, info string) error {
@@ -848,32 +608,6 @@ func (s *PostgresStore) runInTx(
 		return err
 	}
 	return nil
-}
-
-func (s *PostgresStore) getNVLDomain(
-	ctx context.Context,
-	idb bun.IDB,
-	nvlDomainID identifier.Identifier,
-) (*model.NVLDomain, error) {
-	var nvlDomain model.NVLDomain
-
-	if nvlDomainID.ID != uuid.Nil {
-		nvlDomain.ID = nvlDomainID.ID
-	} else if nvlDomainID.ExternalID != "" {
-		nvlDomain.ExternalID = &nvlDomainID.ExternalID
-	} else {
-		nvlDomain.Name = nvlDomainID.Name
-	}
-
-	cur, err := nvlDomain.Get(ctx, idb)
-	if err != nil {
-		return nil, s.checkDBGetError(
-			err,
-			fmt.Sprintf("nvl domain %+v", nvlDomainID),
-		)
-	}
-
-	return cur, nil
 }
 
 func (s *PostgresStore) getRack(
@@ -925,25 +659,7 @@ func (s *PostgresStore) racksFromDAOs(
 	}
 
 	results := make([]*rack.Rack, 0, len(rackDAOs))
-	domainIDs := make([]uuid.UUID, 0, len(rackDAOs))
-	for _, row := range rackDAOs {
-		if row.NVLDomainID != uuid.Nil {
-			domainIDs = append(domainIDs, row.NVLDomainID)
-		}
-	}
-	domainsByID := make(map[uuid.UUID]*model.NVLDomain)
-	if len(domainIDs) > 0 {
-		var domains []model.NVLDomain
-		err = idb.NewSelect().Model(&domains).Where("id IN (?)", bun.In(domainIDs)).Scan(ctx)
-		if err != nil {
-			return nil, err
-		}
-		for i := range domains {
-			domainsByID[domains[i].ID] = &domains[i]
-		}
-	}
 	for i := range rackDAOs {
-		rackDAOs[i].NVLDomain = domainsByID[rackDAOs[i].NVLDomainID]
 		converted := dao.RackFrom(&rackDAOs[i])
 		trayCounts := counts[rackDAOs[i].ID]
 		converted.OperationStatus = trayCounts.Phase()
@@ -1260,23 +976,29 @@ func (s *PostgresStore) PatchComponent(ctx context.Context, patch ComponentPatch
 	return s.runInTx(ctx, operation)
 }
 
-// DeleteRack soft-deletes a rack and all its components in a single transaction.
+// DeleteRack soft-deletes a rack and its components and removes its event-rule
+// bindings in a single transaction.
 func (s *PostgresStore) DeleteRack(ctx context.Context, id uuid.UUID) error {
 	operation := func(ctx context.Context, tx bun.Tx) error {
 		rackDAO := &model.Rack{ID: id}
-		if _, err := rackDAO.Get(ctx, tx, false); err != nil {
+		_, err := rackDAO.Get(ctx, tx, false)
+		if err != nil {
 			return s.checkDBGetError(err, fmt.Sprintf("rack %s", id))
 		}
 
 		// Soft-delete all components belonging to this rack.
-		_, err := tx.NewDelete().Model((*model.Component)(nil)).
+		_, err = tx.NewDelete().Model((*model.Component)(nil)).
 			Where("rack_id = ?", id).
 			Exec(ctx)
 		if err != nil {
 			return err
 		}
 
-		return rackDAO.Delete(ctx, tx)
+		err = rackDAO.Delete(ctx, tx)
+		if err != nil {
+			return err
+		}
+		return model.DeleteEventRuleBindingsForRack(ctx, tx, id)
 	}
 	return s.runInTx(ctx, operation)
 }
@@ -1285,7 +1007,9 @@ func (s *PostgresStore) DeleteRack(ctx context.Context, id uuid.UUID) error {
 func (s *PostgresStore) PurgeRack(ctx context.Context, id uuid.UUID) error {
 	operation := func(ctx context.Context, tx bun.Tx) error {
 		rackDAO := &model.Rack{ID: id}
-		r, err := rackDAO.GetIncludingDeleted(ctx, tx)
+		var r model.Rack
+		err := tx.NewSelect().Model(&r).Where("r.id = ?", id).
+			WhereAllWithDeleted().For("UPDATE").Scan(ctx)
 		if err != nil {
 			return s.checkDBGetError(err, fmt.Sprintf("rack %s", id))
 		}
@@ -1303,6 +1027,10 @@ func (s *PostgresStore) PurgeRack(ctx context.Context, id uuid.UUID) error {
 			return err
 		}
 
+		err = model.DeleteEventRuleBindingsForRack(ctx, tx, id)
+		if err != nil {
+			return err
+		}
 		return rackDAO.ForceDelete(ctx, tx)
 	}
 	return s.runInTx(ctx, operation)

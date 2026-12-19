@@ -10,7 +10,7 @@ nico-admin-cli-expected-machine-delete - Delete expected machine
 
 ```text
 nico-admin-cli expected-machine delete [--id]
-[--extended] [--sort-by] [-h|--help]
+[--allow-delete-with-actual-inventory] [-h|--help]
 [BMC_MAC_ADDRESS]
 ```
 
@@ -25,23 +25,10 @@ Delete expected machine
 ID (UUID) of the expected machine to delete. Provide exactly one of this
 ID or the BMC MAC address.
 
-`--extended`
+`--allow-delete-with-actual-inventory`
 
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
+Allow removal even if a machine or explored endpoint still exists for
+the BMC MAC.
 
 `-h, --help`
 
@@ -57,6 +44,7 @@ of this address or --id.
 ```sh
 nico-admin-cli expected-machine delete 00:11:22:33:44:55
 nico-admin-cli expected-machine delete --id 12345678-1234-5678-90ab-cdef01234567
+nico-admin-cli expected-machine delete 00:11:22:33:44:55 --allow-delete-with-actual-inventory
 ```
 
 ---

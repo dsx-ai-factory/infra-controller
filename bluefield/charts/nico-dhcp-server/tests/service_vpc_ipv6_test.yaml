@@ -1,0 +1,65 @@
+suite: additive IPv6 service-VPC network
+templates:
+  - service-vpc-ipv4-nad.yaml
+  - service-vpc-ipv6-nad.yaml
+  - service-vpc-dhcp-cni-daemon.yaml
+tests:
+  # Retain existing installations until operators explicitly install and qualify IPv6.
+  - it: omits the IPv6 network by default
+    template: service-vpc-ipv6-nad.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+  # IPv6 has its own static IPAM and must not start the IPv4 DHCP CNI daemon.
+  - it: renders only the IPv6 NAD when IPv4 is disabled
+    release:
+      name: nico-service-vpc
+      namespace: qualified-dpu
+    set:
+      serviceVpcNetworks.ipv6.enabled: true
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: service-vpc-ipv4-nad.yaml
+      - hasDocuments:
+          count: 0
+        template: service-vpc-dhcp-cni-daemon.yaml
+      # Pin the NAD kind and API used by the fixed Multus network reference.
+      - hasDocuments:
+          count: 1
+        template: service-vpc-ipv6-nad.yaml
+      - isKind:
+          of: NetworkAttachmentDefinition
+        template: service-vpc-ipv6-nad.yaml
+      - equal:
+          path: apiVersion
+          value: k8s.cni.cncf.io/v1
+        template: service-vpc-ipv6-nad.yaml
+      - equal:
+          path: metadata.name
+          value: nico-service-vpc-ipv6
+        template: service-vpc-ipv6-nad.yaml
+      - equal:
+          path: metadata.namespace
+          value: qualified-dpu
+        template: service-vpc-ipv6-nad.yaml
+      - equal:
+          path: metadata.labels["app.kubernetes.io/instance"]
+          value: nico-service-vpc
+        template: service-vpc-ipv6-nad.yaml
+      - equal:
+          path: metadata.annotations["k8s.v1.cni.cncf.io/resourceName"]
+          value: nvidia.com/bf_sf
+        template: service-vpc-ipv6-nad.yaml
+      - equal:
+          path: spec.config
+          value: '{"bridge":"br-sfc","cniVersion":"0.4.0","interface_type":"dpdk","ipam":{"type":"nico-service-vpc-ipam"},"mtu":9000,"name":"nico-service-vpc-ipv6","type":"ovs"}'
+        template: service-vpc-ipv6-nad.yaml
+  # Avoid truthiness enabling an unqualified network when an operator mistypes a Boolean.
+  - it: rejects non-Boolean IPv6 enablement
+    template: service-vpc-ipv6-nad.yaml
+    set:
+      serviceVpcNetworks.ipv6.enabled: enabled
+    asserts:
+      - failedTemplate:
+          errorPattern: serviceVpcNetworks.ipv6.enabled

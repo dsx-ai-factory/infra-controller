@@ -306,3 +306,29 @@ func TestRackFilter_ToTargetSpec(t *testing.T) {
 		})
 	}
 }
+
+func TestAPIUpdateTrayPowerStateRequest_Validate(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		wantError  string
+	}{
+		{"omitted uses configured credentials", `{"siteId":"site","state":"on"}`, ""},
+		{"null uses configured credentials", `{"siteId":"site","state":"on","deviceCredentialOverrides":null}`, ""},
+		{"complete pair", `{"siteId":"site","state":"on","overrideReadinessCheck":true,"deviceCredentialOverrides":{"bmc":{"username":"operator","password":"example"}}}`, ""},
+		{"direct routing required", `{"siteId":"site","state":"on","deviceCredentialOverrides":{"bmc":{"username":"operator","password":"example"}}}`, "requires overrideReadinessCheck"},
+		{"incomplete pair", `{"siteId":"site","state":"on","overrideReadinessCheck":true,"deviceCredentialOverrides":{"bmc":{"username":"operator"}}}`, "password"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var request APIUpdateTrayPowerStateRequest
+			require.NoError(t, json.Unmarshal([]byte(tc.body), &request))
+			err := request.Validate()
+			if tc.wantError == "" {
+				require.NoError(t, err)
+				require.Equal(t, PowerControlStateOn, request.State)
+				return
+			}
+			require.ErrorContains(t, err, "deviceCredentialOverrides")
+			require.ErrorContains(t, err, tc.wantError)
+		})
+	}
+}

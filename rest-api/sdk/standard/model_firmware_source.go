@@ -18,22 +18,20 @@ import (
 	"fmt"
 )
 
-// FirmwareSource Selected reader or effective configuration source, retained after a read failure.
-// Null when selection did not complete or the source is unavailable or unrecognized.
+// FirmwareSource Hardware reader selected for installed firmware. Selection does not establish that
+// a hardware call was made.
 type FirmwareSource string
 
 // List of FirmwareSource
 const (
-	FIRMWARESOURCE_REDFISH                      FirmwareSource = "Redfish"
-	FIRMWARESOURCE_RMS                          FirmwareSource = "RMS"
-	FIRMWARESOURCE_EFFECTIVE_HOST_CONFIGURATION FirmwareSource = "EffectiveHostConfiguration"
+	FIRMWARESOURCE_REDFISH FirmwareSource = "Redfish"
+	FIRMWARESOURCE_RMS     FirmwareSource = "RMS"
 )
 
 // All allowed values of FirmwareSource enum
 var AllowedFirmwareSourceEnumValues = []FirmwareSource{
 	"Redfish",
 	"RMS",
-	"EffectiveHostConfiguration",
 }
 
 func (v *FirmwareSource) UnmarshalJSON(src []byte) error {
@@ -42,15 +40,8 @@ func (v *FirmwareSource) UnmarshalJSON(src []byte) error {
 	if err != nil {
 		return err
 	}
-	enumTypeValue := FirmwareSource(value)
-	for _, existing := range AllowedFirmwareSourceEnumValues {
-		if existing == enumTypeValue {
-			*v = enumTypeValue
-			return nil
-		}
-	}
-
-	return fmt.Errorf("%+v is not a valid FirmwareSource", value)
+	*v = FirmwareSource(value)
+	return nil
 }
 
 // NewFirmwareSourceFromValue returns a pointer to a valid FirmwareSource

@@ -150,12 +150,8 @@ func TestNewAPIRack(t *testing.T) {
 		{
 			name: "rack with NVLink domain memberships",
 			rack: &flowv1.Rack{
-				ExternalId: "core-rack-in-domain",
-				Info:       &flowv1.DeviceInfo{Id: &flowv1.UUID{Id: "flow-rack-uuid"}},
-				NvlDomainIds: []*flowv1.UUID{
-					{Id: "59202b81-65fb-45ec-b3b8-91ab0ad3f34a"},
-					{Id: "cfa95885-186f-49b7-993f-dccd417a67cb"},
-				},
+				ExternalId:           "core-rack-in-domain",
+				Info:                 &flowv1.DeviceInfo{Id: &flowv1.UUID{Id: "flow-rack-uuid"}},
 				NvlDomainExternalIds: []string{domainID, domainID2},
 			},
 			want: &APIRack{
@@ -307,6 +303,7 @@ func TestNewAPIRack(t *testing.T) {
 					assert.Equal(t, wantComp.OperationStatus, gotComp.OperationStatus)
 					assert.Equal(t, wantComp.LeakStatus, gotComp.LeakStatus)
 					assert.Equal(t, wantComp.LeakHandlingStatus, gotComp.LeakHandlingStatus)
+					assert.NotNil(t, gotComp.BMCs)
 				}
 			} else {
 				assert.Nil(t, got.Components)

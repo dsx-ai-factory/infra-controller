@@ -16,7 +16,7 @@
  */
 mod host_serial;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Display;
 use std::net::IpAddr;
 use std::str::FromStr;
@@ -132,9 +132,6 @@ pub struct ExploredEndpointSearchFilter {
     /// Match this machine ID; `None` includes reports with any or no machine ID.
     pub machine_id: Option<MachineId>,
 }
-
-#[derive(Clone, Debug, Default)]
-pub struct ExploredManagedHostSearchFilter {}
 
 /// One member of a BMC's `ComponentIntegrity` collection: what the BMC says it
 /// can attest, before any eligibility filter. `ComponentIntegrityEnabled` is
@@ -507,9 +504,13 @@ impl ExploredEndpoint {
             version = ?matching_inventory.version,
             "Found matching firmware version",
         );
-        matching_inventory.version.as_ref()
+        matching_inventory.reported_version()
     }
 
+    /// Returns the usable versions of every inventory entry that matches the
+    /// component. Entries without a usable version (see
+    /// [`Inventory::reported_version`]) are skipped, so an empty result means
+    /// "nothing to compare", never "current".
     pub fn find_all_versions(
         &self,
         fw_info: &Firmware,
@@ -521,7 +522,7 @@ impl ExploredEndpoint {
         for service in self.report.service.iter() {
             for inventory in service.inventories.iter() {
                 if fw_info.matching_version_id(&inventory.id, firmware_type)
-                    && let Some(ref version) = inventory.version
+                    && let Some(version) = inventory.reported_version()
                 {
                     versions.push(version);
                 };
@@ -537,6 +538,24 @@ impl ExploredEndpoint {
         );
 
         versions
+    }
+
+    /// Counts matching inventory entries that have no version yet. Some BMCs
+    /// report a blank version for a while after an upgrade.
+    pub fn matching_inventories_without_version(
+        &self,
+        fw_info: &Firmware,
+        firmware_type: FirmwareComponentType,
+    ) -> usize {
+        self.report
+            .service
+            .iter()
+            .flat_map(|service| service.inventories.iter())
+            .filter(|inventory| {
+                fw_info.matching_version_id(&inventory.id, firmware_type)
+                    && inventory.reported_version().is_none()
+            })
+            .count()
     }
 
     pub fn has_bluefield_part_number(&self) -> bool {
@@ -643,7 +662,7 @@ pub struct HostPrimaryInterfaceSelection {
 #[serde(tag = "state", rename_all = "lowercase")]
 pub enum PreingestionState {
     Initial,
-    /// Check firmware prerequisites after initial NVOS password handling.
+    /// Check firmware prerequisites after switch password and TLS setup.
     CheckFirmware,
     RecheckVersions,
     ScriptRunning,
@@ -732,6 +751,10 @@ pub enum PreingestionState {
     NvosPasswordRotation {
         /// Eligibility check or the captured password operation to resume.
         rotation_state: NvosPasswordRotationState,
+    },
+    /// Replace switch TLS certificates after NVOS password rotation and before firmware work.
+    SwitchCertificateRotation {
+        rotation_state: SwitchCertificateRotationState,
     },
     UpgradeFirmwareWait {
         task_id: String,
@@ -834,6 +857,18 @@ pub enum NvosPasswordRotationState {
         /// same target; `Some` retains the backend job for status polling.
         job_id: Option<String>,
     },
+}
+
+/// Durable progress of switch TLS setup before ingestion.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SwitchCertificateRotationState {
+    /// Remove stale mTLS bindings over SSH. `None` submits the operation;
+    /// `Some` polls the saved job. A restart before saving the ID may resubmit.
+    DisableMtls { job_id: Option<String> },
+    /// Install new certificates after mTLS removal completes.
+    /// `None` submits the operation; `Some` polls the saved job.
+    ConfigureCertificate { job_id: Option<String> },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1044,24 +1079,6 @@ impl ExploredManagedHost {
     pub fn bmc_info(&self) -> BmcInfo {
         BmcInfo {
             ip: Some(self.host_bmc_ip),
-            ..Default::default()
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-pub struct ExploredManagedSwitch {
-    /// The Switch's BMC IP
-    pub bmc_ip: IpAddr,
-    /// Exploration report for this switch endpoint
-    pub report: EndpointExplorationReport,
-}
-
-impl ExploredManagedSwitch {
-    pub fn bmc_info(&self) -> BmcInfo {
-        BmcInfo {
-            ip: Some(self.bmc_ip),
             ..Default::default()
         }
     }
@@ -2155,18 +2172,40 @@ pub const GPU_CHASSIS_ID_PREFIX: &str = "HGX_GPU_";
 /// Serial number and Redfish `SKU` of one GPU chassis in a stored exploration report.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GpuChassisSku {
-    pub serial_number: String,
-    /// `None` when the chassis reports no SKU or a blank one.
+    /// `None` when the chassis reports no serial number.
+    pub serial_number: Option<String>,
+    /// `None` when the chassis reports no SKU, a blank one, or `NA`.
     pub sku: Option<String>,
 }
 
 impl GpuChassisSku {
+    /// Builds the SKU view of a chassis whose ID starts with [`GPU_CHASSIS_ID_PREFIX`].
+    ///
+    /// Returns `None` for a chassis without a model: Vera Rubin NVL72 BMCs list an
+    /// extra `HGX_GPU_*` chassis that has a SKU but no model and is not a GPU.
+    /// Degraded boards report the SKU `NA`, which is treated as no SKU.
+    pub fn from_reported(
+        serial_number: Option<String>,
+        model: Option<&str>,
+        sku: Option<String>,
+    ) -> Option<Self> {
+        model.filter(|model| !model.trim().is_empty())?;
+        Some(Self {
+            serial_number,
+            sku: sku.filter(|sku| {
+                let sku = sku.trim();
+                !sku.is_empty() && !sku.eq_ignore_ascii_case("NA")
+            }),
+        })
+    }
+
     /// Returns the SKU of the host-discovered GPU with `gpu_serial`.
     ///
     /// A GPU board can carry several GPUs under one serial, so a serial can match
     /// several GPU chassis. The SKU is returned only when every match reports the
     /// same value; no match, a match without a SKU, or matches that disagree
-    /// return `None`.
+    /// return `None`. GB200 and GB300 boards report different SKUs for the two
+    /// GPUs that share a serial, so their GPUs get `None`; see [`Self::distinct_skus`].
     pub fn sku_for_gpu_serial<'a>(gpu_chassis: &'a [Self], gpu_serial: &str) -> Option<&'a str> {
         let gpu_serial = gpu_serial.trim();
         if gpu_serial.is_empty() {
@@ -2174,10 +2213,21 @@ impl GpuChassisSku {
         }
         let mut skus = gpu_chassis
             .iter()
-            .filter(|chassis| chassis.serial_number.trim() == gpu_serial)
+            .filter(|chassis| chassis.serial_number.as_deref().map(str::trim) == Some(gpu_serial))
             .map(|chassis| chassis.sku.as_deref());
         let sku = skus.next()??;
         skus.all(|other| other == Some(sku)).then_some(sku)
+    }
+
+    /// Returns the distinct SKUs that `gpu_chassis` report, sorted. Empty when
+    /// none reports a SKU.
+    pub fn distinct_skus(gpu_chassis: &[Self]) -> Vec<String> {
+        gpu_chassis
+            .iter()
+            .filter_map(|chassis| chassis.sku.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
     }
 }
 
@@ -2263,12 +2313,22 @@ pub struct DriveIdentity {
     pub media_type: Option<String>,
 }
 
+impl Inventory {
+    /// The version Redfish reported for this entry, if it is usable. An
+    /// absent, empty or whitespace-only `Version` means the BMC does not know
+    /// it (some BMCs report `"    "` for devices they cannot read), so it must
+    /// compare neither equal nor unequal to a desired version.
+    pub fn reported_version(&self) -> Option<&String> {
+        self.version
+            .as_ref()
+            .filter(|version| !version.trim().is_empty())
+    }
+}
+
 /// The result of one Redfish machine-setup check.
 ///
-/// `is_done` and `diffs` mirror the vendor result. The evaluated boot interface
-/// records the logical target NICo asked the backend to assess, so a later
-/// controller never has to infer it from endpoint columns that may have changed
-/// after the report was written.
+/// Differences can come from the backend or from Explorer comparing inventory
+/// with NICo policy. An unsupported boot check is a difference, not readiness.
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "PascalCase")]
 pub struct MachineSetupStatus {
@@ -2276,13 +2336,13 @@ pub struct MachineSetupStatus {
     pub diffs: Vec<MachineSetupDiff>,
     /// The logical boot-interface target NICo asked the backend to assess.
     ///
-    /// This does not claim that the backend used every identifier in the
-    /// target: a backend may match with a subset (NvRedfish currently uses the
-    /// MAC) while retaining the requested `Pair` identity. This lives inside
-    /// `MachineSetupStatus` so the report's versioned JSON stores the
-    /// observation and its target together. Reports written before target
-    /// capture leave it as `None`, which tells a later controller not to treat
-    /// the status as evidence for a newly selected interface.
+    /// Site Explorer's IPv4 adapter records the supplied target even when the firmware order
+    /// is unavailable or the platform checks only the network boot group. The
+    /// target is the probe input, not proof that the NIC was first. For example,
+    /// NvRedfish can match by MAC while the report retains the requested `Pair`.
+    /// IPv6 boot-order verification is unsupported: the report includes a setup
+    /// difference and leaves the target unset. Raw Explorer reports also leave
+    /// it unset, as do probes without a target and reports predating target capture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evaluated_boot_interface: Option<MachineBootInterfaceTarget>,
 }
@@ -2635,6 +2695,25 @@ impl EndpointExplorationReport {
     }
 }
 
+/// DPU BMCs keyed by pairing serial. A present key with no endpoint is ambiguous.
+pub type DpuEndpointsBySerial<'a> = HashMap<&'a str, Option<&'a ExploredEndpoint>>;
+
+/// Retains ambiguous serials without associating them with a specific BMC.
+pub fn index_dpu_endpoints_by_serial<'a>(
+    endpoints: impl IntoIterator<Item = &'a ExploredEndpoint>,
+) -> DpuEndpointsBySerial<'a> {
+    let mut index = DpuEndpointsBySerial::new();
+    for ep in endpoints {
+        if let Some(serial) = ep.report.dpu_pairing_serial_number() {
+            index
+                .entry(serial)
+                .and_modify(|endpoint| *endpoint = None)
+                .or_insert(Some(ep));
+        }
+    }
+    index
+}
+
 /// Builds the [`ExploredMlxDevice`] view across a set of explored endpoints.
 ///
 /// Host endpoints contribute their BlueField PCIe devices; DPU endpoints are
@@ -2644,23 +2723,7 @@ impl EndpointExplorationReport {
 /// without those two fields. This is the same serial correlation site
 /// exploration already uses to attach DPUs to their hosts.
 pub fn collect_explored_mlx_devices(endpoints: &[ExploredEndpoint]) -> Vec<ExploredMlxDevice> {
-    // Index explored DPU endpoints by the serial that host BMCs report for the
-    // same device. Empty serials are skipped, and a serial reported by more than
-    // one DPU endpoint is dropped as ambiguous: better to attach nothing than to
-    // join to the wrong DPU.
-    let mut dpu_by_serial: HashMap<&str, &ExploredEndpoint> = HashMap::new();
-    let mut ambiguous: HashSet<&str> = HashSet::new();
-    for ep in endpoints.iter().filter(|ep| ep.report.is_dpu()) {
-        let Some(serial) = ep.report.dpu_pairing_serial_number() else {
-            continue;
-        };
-        if dpu_by_serial.insert(serial, ep).is_some() {
-            ambiguous.insert(serial);
-        }
-    }
-    for serial in ambiguous {
-        dpu_by_serial.remove(serial);
-    }
+    let dpu_by_serial = index_dpu_endpoints_by_serial(endpoints);
 
     endpoints
         .iter()
@@ -2674,7 +2737,7 @@ pub fn collect_explored_mlx_devices(endpoints: &[ExploredEndpoint]) -> Vec<Explo
                 .as_deref()
                 .map(str::trim)
                 .none_if_empty()
-                .and_then(|serial| dpu_by_serial.get(serial))
+                .and_then(|serial| dpu_by_serial.get(serial).copied().flatten())
             {
                 device.dpu_bmc_ip = Some(dpu_ep.address);
                 device.nic_mode = dpu_ep.report.bluefield_operating_mode();
@@ -3746,6 +3809,7 @@ mod tests {
             FirmwareComponent {
                 current_version_reported_as: Some(Regex::new(regex_pattern).unwrap()),
                 preingest_upgrade_when_below: None,
+                version_format: None,
                 known_firmware: vec![],
             },
         );
@@ -4699,6 +4763,12 @@ mod tests {
                     ("Other_Component", Some("7.8.9")),
                 ] => Fails,
             }
+
+            // Some BMCs report "    " for devices whose version they cannot read.
+            "blank version is unknown" {
+                vec![("BMC_Firmware", Some(""))] => Fails,
+                vec![("BMC_Firmware", Some("    "))] => Fails,
+            }
         );
     }
 
@@ -4797,6 +4867,18 @@ mod tests {
                     },
                     expect: vec!["1.2.3".to_string(), "3.4.5".to_string()],
                 },
+                Check {
+                    scenario: "skips a matching inventory with an empty or blank version",
+                    input: FindAllVersionsInput {
+                        regex_pattern: r"BMC_Firmware",
+                        inventories: vec![
+                            ("BMC_Firmware_1", Some("1.2.3")),
+                            ("BMC_Firmware_2", Some("")),
+                            ("BMC_Firmware_3", Some("    ")),
+                        ],
+                    },
+                    expect: vec!["1.2.3".to_string()],
+                },
             ],
             |input| {
                 let fw_info = create_test_firmware(FirmwareComponentType::Bmc, input.regex_pattern);
@@ -4809,6 +4891,21 @@ mod tests {
                     .collect()
             },
         );
+    }
+
+    /// The update manager compares the report's `Versions` map with the
+    /// desired versions. A blank Redfish version must stay out of that map:
+    /// recorded as "    " it would read as an installed, wrong version.
+    #[test]
+    fn parse_versions_leaves_blank_versions_out() {
+        let fw_info = create_test_firmware(FirmwareComponentType::Nic, r"^NIC([3-9]|10)$");
+        let mut report =
+            create_test_endpoint(vec![("NIC3", Some("    ")), ("NIC4", Some("    "))]).report;
+
+        let not_found = report.parse_versions(&fw_info);
+
+        assert_eq!(not_found, vec![FirmwareComponentType::Nic]);
+        assert!(report.versions.is_empty());
     }
 
     #[test]
@@ -5693,55 +5790,115 @@ mod tests {
     /// one value. Serials compare after trimming; SKUs are returned as reported.
     #[test]
     fn gpu_chassis_sku_for_gpu_serial() {
-        fn chassis(serial_number: &str, sku: &str) -> GpuChassisSku {
-            GpuChassisSku {
-                serial_number: serial_number.to_string(),
-                sku: Some(sku.to_string()),
-            }
-        }
-
-        fn chassis_without_sku(serial_number: &str) -> GpuChassisSku {
-            GpuChassisSku {
-                serial_number: serial_number.to_string(),
-                sku: None,
-            }
-        }
-
         value_scenarios!(
             run = |(gpu_chassis, gpu_serial): (Vec<GpuChassisSku>, &str)| {
                 GpuChassisSku::sku_for_gpu_serial(&gpu_chassis, gpu_serial).map(str::to_string)
             };
             "single matching chassis" {
-                (vec![chassis("1653A", "0x6C070000"), chassis("1653B", "0x6D070000")], "1653B")
+                (vec![gpu_chassis("1653A", "0x6C070000"), gpu_chassis("1653B", "0x6D070000")], "1653B")
                     => Some("0x6D070000".to_string()),
             }
 
             "board serial shared by GPUs with the same SKU" {
-                (vec![chassis("1653A", "0x6C070000"), chassis("1653A", "0x6C070000")], "1653A")
+                (vec![gpu_chassis("1653A", "0x6C070000"), gpu_chassis("1653A", "0x6C070000")], "1653A")
                     => Some("0x6C070000".to_string()),
             }
 
-            "board serial shared by GPUs with different SKUs" {
-                (vec![chassis("1653A", "0x6C070000"), chassis("1653A", "0x6D070000")], "1653A")
+            "GB300 board serial shared by GPUs with different SKUs" {
+                (vec![gpu_chassis("1653A", "0x6C070000"), gpu_chassis("1653A", "0x6D070000")], "1653A")
                     => None,
             }
 
             "board serial shared with a GPU that reports no SKU" {
-                (vec![chassis("1653A", "0x6C070000"), chassis_without_sku("1653A")], "1653A")
+                (vec![gpu_chassis("1653A", "0x6C070000"), gpu_chassis_without_sku(Some("1653A"))], "1653A")
                     => None,
             }
 
             "serials compare after trimming" {
-                (vec![chassis(" 1653A ", "0x6C070000")], "1653A\n") => Some("0x6C070000".to_string()),
+                (vec![gpu_chassis(" 1653A ", "0x6C070000")], "1653A\n") => Some("0x6C070000".to_string()),
             }
 
             "no chassis with the GPU serial" {
-                (vec![chassis("1653A", "0x6C070000")], "1653C") => None,
+                (vec![gpu_chassis("1653A", "0x6C070000")], "1653C") => None,
+            }
+
+            "chassis without a serial does not match" {
+                (vec![GpuChassisSku { serial_number: None, sku: Some("0x6C070000".to_string()) }], "1653A")
+                    => None,
             }
 
             "blank GPU serial does not match a blank chassis serial" {
-                (vec![chassis("", "0x6C070000")], " ") => None,
+                (vec![gpu_chassis("", "0x6C070000")], " ") => None,
             }
         );
+    }
+
+    /// A GPU chassis needs a model, and `NA` or a blank value is no SKU.
+    #[test]
+    fn gpu_chassis_sku_from_reported() {
+        value_scenarios!(
+            run = |(model, sku): (Option<&str>, Option<&str>)| {
+                GpuChassisSku::from_reported(Some("1653A".to_string()), model, sku.map(str::to_string))
+            };
+            "GPU chassis keeps its SKU as reported" {
+                (Some("NVIDIA GB300"), Some("0x6C070000")) => Some(gpu_chassis("1653A", "0x6C070000")),
+            }
+
+            "NA is no SKU" {
+                (Some("NVIDIA GB300"), Some("NA")) => Some(gpu_chassis_without_sku(Some("1653A"))),
+            }
+
+            "blank is no SKU" {
+                (Some("NVIDIA GB300"), Some(" ")) => Some(gpu_chassis_without_sku(Some("1653A"))),
+            }
+
+            "Vera Rubin chassis without a model is not a GPU" {
+                (None, Some("0x18000002")) => None,
+            }
+
+            "blank model is not a GPU" {
+                (Some(" "), Some("0x18000002")) => None,
+            }
+        );
+    }
+
+    /// A Machine reports each SKU its GPU chassis report once, regardless of which
+    /// GPU carries it.
+    #[test]
+    fn gpu_chassis_distinct_skus() {
+        value_scenarios!(
+            run = |gpu_chassis: Vec<GpuChassisSku>| GpuChassisSku::distinct_skus(&gpu_chassis);
+            "GB300 tray with two boards sharing serials" {
+                vec![
+                    gpu_chassis("1653A", "0x6D070000"),
+                    gpu_chassis("1653A", "0x6C070000"),
+                    gpu_chassis("1653B", "0x6D070000"),
+                    gpu_chassis("1653B", "0x6C070000"),
+                ] => vec!["0x6C070000".to_string(), "0x6D070000".to_string()],
+            }
+
+            "chassis without a SKU are skipped" {
+                vec![gpu_chassis("1653A", "0xF1050000"), gpu_chassis_without_sku(Some("1653A"))]
+                    => vec!["0xF1050000".to_string()],
+            }
+
+            "no SKU reported" {
+                vec![gpu_chassis_without_sku(None)] => Vec::<String>::new(),
+            }
+        );
+    }
+
+    fn gpu_chassis(serial_number: &str, sku: &str) -> GpuChassisSku {
+        GpuChassisSku {
+            serial_number: Some(serial_number.to_string()),
+            sku: Some(sku.to_string()),
+        }
+    }
+
+    fn gpu_chassis_without_sku(serial_number: Option<&str>) -> GpuChassisSku {
+        GpuChassisSku {
+            serial_number: serial_number.map(str::to_string),
+            sku: None,
+        }
     }
 }

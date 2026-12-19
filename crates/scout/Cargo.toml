@@ -45,6 +45,7 @@ carbide-libmlx = { path = "../libmlx" }
 carbide-libmlx-model = { path = "../libmlx-model" }
 metrics-endpoint = { path = "../metrics-endpoint" }
 
+async-trait = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true }
 eyre = { workspace = true }

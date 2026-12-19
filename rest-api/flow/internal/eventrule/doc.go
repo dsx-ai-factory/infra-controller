@@ -39,11 +39,10 @@
 //
 // Persisted rule creation accepts RuleCreate, containing caller-owned metadata,
 // event type, and policy. The manager generates the rule identity, fixes its
-// origin to persisted, and creates it disabled. Disabled-by-default creation
-// prevents a partially configured rule from becoming effective while callers
-// establish its bindings; activation requires an explicit SetEnabled
-// operation. Persistence supplies timestamps and returns the canonical stored
-// rule.
+// origin to persisted, and atomically stores the requested initial enabled state.
+// A disabled rule can be staged before binding it. RuleUpdate changes only its
+// description and enabled state; identity, name, event type, and actions are
+// immutable. Persistence supplies timestamps and returns the stored snapshot.
 //
 // # Bindings and stores
 //
@@ -73,7 +72,7 @@
 //
 // Each Action has a stable name within its policy, an optional Condition, and a
 // concrete ActionSpec. Conditions intentionally support only demonstrated event
-// properties: severity and component type. Values within one condition field
+// properties: source resource kind, severity, and component type. Values within one condition field
 // use OR semantics, while different fields use AND semantics. An empty
 // condition applies to every event.
 //

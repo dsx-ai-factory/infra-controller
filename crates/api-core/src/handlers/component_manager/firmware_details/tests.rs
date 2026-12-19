@@ -138,6 +138,7 @@ fn shelf_fixture() -> PowerShelf {
             }],
         }),
         firmware_upgrade_status: None,
+        rack_firmware_reprovisioning_skip: None,
         metadata: Metadata::default(),
         version: ConfigVersion::initial(),
         health_reports: Default::default(),
@@ -1461,6 +1462,21 @@ fn nvos_member_progress_and_recovery_determine_current_work() {
                 input: Case {
                     image_status: "completed",
                     password: NvosPasswordUpdateState::Completed,
+                    image_job: Some("image-job"),
+                    aggregate_status: "in_progress",
+                    aggregate_completed: false,
+                    has_scope: true,
+                },
+                expect: StoredFirmwareActions::default(),
+            },
+            Check {
+                scenario: "failed recovery settles the switch while real peer remains",
+                input: Case {
+                    image_status: "completed",
+                    password: NvosPasswordUpdateState::Failed {
+                        job_id: Some("password-job".into()),
+                        cause: "recovery failed".into(),
+                    },
                     image_job: Some("image-job"),
                     aggregate_status: "in_progress",
                     aggregate_completed: false,

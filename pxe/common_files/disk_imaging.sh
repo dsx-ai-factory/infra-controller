@@ -122,9 +122,16 @@ function build_image_auth_args() {
 }
 
 function verify_sha() {
-	sha=$1
+	local sha=$1 shasum
 
-	len=${#sha}
+	if [[ $sha == sha256:* ]]; then
+		sha=${sha#sha256:}
+		if ! [[ $sha =~ ^[0-9A-Fa-f]{64}$ ]]; then
+			echo "Invalid SHA-256 digest" | tee "$log_output"
+			return 1
+		fi
+	fi
+	local len=${#sha}
 	if [ $len -eq 40 ]; then
 		shasum=sha1sum
 	elif [ $len -eq 64 ]; then
@@ -248,7 +255,7 @@ function get_distro_image() {
 		return 1
 	fi
 	file=$(basename $image_url)
-	image_sha=$(awk -v f="$file" '{n=$2; sub(/^\*/, "", n)} n==f {print; exit}' shafile)
+	image_sha=$(awk -v f="$file" '{n=$2; sub(/^\*/, "", n)} n==f {print $1; exit}' shafile)
 	if [ -z "$image_sha" ]; then
 		echo "Checksum for $file not found in $shaurl" | tee "$log_output"
 		return 1
@@ -370,7 +377,7 @@ function find_devices_by_identifier() {
 
 	devices_out=()
 	blkid_stderr_file=$(mktemp) || return 1
-	blkid_output=$(blkid -c /dev/null -t "$identifier_type=$identifier" -o device 2>"$blkid_stderr_file")
+	blkid_output=$(blkid -c /dev/null -t "$identifier_type=$identifier" -o device "${@:4}" 2>"$blkid_stderr_file")
 	blkid_status=$?
 	blkid_diagnostics=$(<"$blkid_stderr_file")
 	rm -f "$blkid_stderr_file"
@@ -638,14 +645,253 @@ function resolve_boot_partition() {
 	return 0
 }
 
+function fstab_identifier() {
+	case "$1" in
+		UUID=*|LABEL=*|PARTUUID=*|PARTLABEL=*) printf '%s\n' "$1" ;;
+		/dev/disk/by-uuid/?*) printf 'UUID=%s\n' "${1#/dev/disk/by-uuid/}" ;;
+		*) return 1 ;;
+	esac
+}
+
+# Resolve absolute symlinks against the guest root, including a missing final
+# directory. The /./ prefix keeps a guest path named /mnt distinct from our /mnt.
+function guest_realpath() {
+	dpkg-realpath --root /mnt "/.$1"
+}
+
+# Ubuntu can mount /boot through a symlink in fstab. Follow the link inside
+# the image so we update the same GRUB menu the guest will read on its next boot.
+function guest_boot_target() {
+	local guest_boot=$2 remaining="$1/" resolved= component link hops=0
+	# Follow each link before handling the next "..", as the guest does.
+	# Stop at /boot before reading a child from the root filesystem that
+	# we're about to cover. This also handles an alias for /boot/efi.
+	while [[ -n "$remaining" ]]; do
+		component=${remaining%%/*}
+		remaining=${remaining#*/}
+		case "$component" in
+			''|.) continue ;;
+			..) resolved=${resolved%/*}; continue ;;
+		esac
+		[[ "${resolved:-/}" != "$guest_boot" ]] || return 1
+		if [[ -L "/mnt$resolved/$component" ]]; then
+			# A loop in another mount's path cannot name the guest's /boot.
+			(( ++hops <= 40 )) || return 1
+			link=$(readlink -- "/mnt$resolved/$component") || return 2
+			[[ "$link" != /* ]] || resolved=
+			remaining="$link/$remaining"
+		else
+			resolved+="/$component"
+		fi
+	done
+	[[ "${resolved:-/}" == "$guest_boot" ]]
+}
+
+function read_update_grub_fstab() {
+	local fstab=$1 errors warnings status=0
+	[[ -f "$fstab" ]] || return 0
+	errors=$(mktemp) || return 1
+	findmnt --fstab --tab-file "$fstab" --nocanonicalize --raw --noheadings --vfs-all \
+		--output TARGET,SOURCE,FSTYPE,VFS-OPTIONS,OPTIONS 2>"$errors" || status=$?
+	warnings=$(<"$errors")
+	rm -f "$errors"
+	# A mixed fstab can return valid rows and a parse error together.
+	# An empty or comment-only file has no rows and findmnt exits with 1.
+	if [[ -z "$warnings" ]]; then
+		[[ "$status" == 0 ]] && return 0
+		if [[ "$status" == 1 ]] && awk 'NF && $1 !~ /^#/ { exit 1 }' "$fstab"; then return 0; fi
+	fi
+	echo "Cannot read boot mount declarations from $fstab (findmnt status $status) $warnings" | tee "$log_output" >&2
+	return 1
+}
+
+# Compare adjacent effective kernel flags in any order. A filesystem option
+# or an overridden flag ends the group, since its position can matter to mount.
+function boot_option_key() {
+	local options=$1 flags=$2 option group=0
+	local -a fields key=()
+	# A quoted value can contain commas. Keep the full spelling in that case.
+	if [[ "$options" == *\"* || "$options" == *\\* ]]; then
+		printf 'literal %s\n' "$options"
+		return
+	fi
+	IFS=, read -r -a fields <<< "$options"
+	for option in "${fields[@]}"; do
+		[[ "$option" != defaults ]] || continue
+		key+=("$group $option")
+		case "$option" in
+			ro|rw|suid|nosuid|dev|nodev|exec|noexec|sync|async|dirsync|atime|noatime|diratime|nodiratime|relatime|strictatime|lazytime|nolazytime)
+				[[ ",$flags," == *",$option,"* ]] && continue ;;
+		esac
+		((group += 1))
+	done
+	# For plain flags findmnt already reports the effective defaults. Other
+	# options, including shared and private, have to stay in guest order.
+	[[ "$group" -gt 0 ]] || return 0
+	printf '%s\n' "${key[@]}" | LC_ALL=C sort -u
+}
+
+function select_update_grub_boot() {
+	local rows target spec fs_type options identifier device first_target= guest_boot
+	local vfs_flags selected_flags= option_key first_key= selected_number declared_number
+	local -a matches
+	guest_boot=$(guest_realpath /boot) || return 1
+	guest_fstab=$(guest_realpath /etc/fstab) || return 1
+	guest_fstab="/mnt$guest_fstab"
+	if [[ -n "$bootfs_uuid" ]]; then
+		boot_part=$(resolve_device_on_disk UUID "$bootfs_uuid" "$image_disk") || return 1
+	fi
+	rows=$(read_update_grub_fstab "$guest_fstab") || return 1
+	while read -r target spec fs_type vfs_flags options; do
+		[[ "$target" == /* ]] || continue
+		# findmnt raw output hex-escapes whitespace and literal backslashes.
+		printf -v target '%b' "$target"
+		guest_boot_target "$target" "$guest_boot" || {
+			[[ $? -eq 1 ]] || return 1
+			[[ "$target" == / ]] || other_fstab_targets+=("$target")
+			continue
+		}
+		printf -v spec '%b' "$spec"
+		printf -v fs_type '%b' "${fs_type:-auto}"
+		if [[ -n "$bootfs_uuid" ]]; then
+			# Only borrow mount options from a row for the selected device.
+			if identifier=$(fstab_identifier "$spec"); then
+				find_devices_by_identifier "${identifier%%=*}" "${identifier#*=}" matches "$boot_part" || return 1
+				[[ ${#matches[@]} -gt 0 ]] || continue
+			else
+				[[ "$spec" == /dev/* ]] || continue
+				if [[ ! -b "$spec" ]]; then
+					echo "Cannot tell whether guest /boot source [$spec] in $guest_fstab names $boot_part. Use a filesystem UUID for the guest boot entry." | tee "$log_output" >&2
+					return 1
+				fi
+				declared_number=$(stat -Lc '%r' -- "$spec") || return 1
+				selected_number=$(stat -Lc '%r' -- "$boot_part") || return 1
+				[[ "$declared_number" == "$selected_number" ]] || continue
+			fi
+			device=$boot_part
+		else
+			identifier=$(fstab_identifier "$spec") || {
+				echo "$guest_fstab names guest /boot by [$spec]. Set bootfs_uuid to select a device on $image_disk." | tee "$log_output" >&2
+				return 1
+			}
+			device=$(resolve_device_on_disk "${identifier%%=*}" "${identifier#*=}" "$image_disk") || return 1
+		fi
+		option_key=$(boot_option_key "${options:-defaults}" "$vfs_flags") || return 1
+		printf -v options '%b' "${options:-defaults}"
+		# Two names for the same mount are fine. If the rows disagree,
+		# picking the first one could update a menu the guest never boots.
+		if [[ -n "$first_target" ]]; then
+			if [[ ( "$device" == "$boot_part" || "$device" -ef "$boot_part" ) && "$fs_type" == "$boot_type" &&
+				( "$options" == "$boot_options" || ( "$vfs_flags" == "$selected_flags" && "$option_key" == "$first_key" ) ) ]]; then
+				continue
+			fi
+			echo "Conflicting guest /boot declarations in $guest_fstab: $first_target ($boot_part $boot_type $boot_options) and $target ($device $fs_type $options). Check the boot device and mount options." | tee "$log_output" >&2
+			return 1
+		fi
+		first_target=$target boot_part=$device boot_type=$fs_type boot_options=$options
+		first_key=$option_key
+		selected_flags=$vfs_flags
+	done <<< "$rows"
+	# Keep the guest's read-only mount. Tell the operator why we can't update
+	# the menu while its EFI boot order is still untouched.
+	if [[ ",$selected_flags," == *,ro,* ]]; then
+		echo "Guest /boot is read-only in $guest_fstab ($first_target, $boot_part). update-grub needs a writable boot filesystem." | tee "$log_output" >&2
+		return 1
+	fi
+	if [[ -z "$first_target" && -n "$boot_part" && "$boot_part" -ef "$root_dev" ]]; then
+		boot_part=
+	fi
+	if [[ -n "$boot_part" ]]; then
+		echo "Selected $boot_part for guest /boot (fstab target ${first_target:-none}, options ${boot_options:-defaults})" | tee "$log_output"
+	fi
+}
+
+function mount_boot_for_update_grub() {
+	[[ -n "$boot_part" ]] || return 0
+	local -a mount_args=(-- "$boot_part" /boot)
+	if [[ -n "$boot_type" ]]; then
+		mount_args=(-t "$boot_type" -o "$boot_options" "${mount_args[@]}")
+	fi
+	chroot /mnt mkdir -p /boot || return 1
+	local guest_boot mountpoint_status=0 mount_status
+	guest_boot=$(guest_realpath /boot) || return 1
+	# Older Ubuntu guests use the same exit code for an ordinary directory
+	# and a lookup error. The imager's mountpoint can tell them apart.
+	mountpoint -q -- "/mnt$guest_boot" || mountpoint_status=$?
+	case "$mountpoint_status" in
+		0)
+			echo "Guest /boot is already mounted. Cannot take ownership of the boot mount." | tee "$log_output" >&2
+			return 1 ;;
+		32) ;; # mountpoint reports 32 for a directory that is not a mountpoint.
+		*)
+			echo "Cannot check the existing mount at guest /boot" | tee "$log_output" >&2
+			return 1 ;;
+	esac
+	chroot /mnt mount "${mount_args[@]}" 2>&1 | tee "$log_output"
+	mount_status=${PIPESTATUS[0]}
+	# With nofail, mount can succeed without attaching anything. A kernel
+	# match proves we attached the selected device and now own its cleanup.
+	if chroot /mnt findmnt --kernel --mountpoint /boot --source "$boot_part" --noheadings >/dev/null; then
+		update_grub_boot_mounted=yes
+		[[ "$mount_status" -eq 0 ]] && return 0
+	elif mountpoint -q -- "/mnt$guest_boot"; then
+		update_grub_boot_mounted=yes
+	fi
+	if [[ "$mount_status" -ne 0 ]]; then
+		echo "Failed to mount $boot_part on guest /boot" | tee "$log_output" >&2
+		return 1
+	fi
+	echo "Expected $boot_part to be mounted at guest /boot" | tee "$log_output" >&2
+	return 1
+}
+
+function check_update_grub_menu_mount() {
+	[[ ${#other_fstab_targets[@]} -gt 0 ]] || return 0
+	local menu_dir target resolved traversal
+	menu_dir=$(guest_realpath /boot/grub) || return 1
+	# Check after mounting /boot so links point where the guest sees them.
+	# If the menu lives on another mount, update-grub would write underneath
+	# it and report success while the guest still boots with the old menu.
+	for target in "${other_fstab_targets[@]}"; do
+		resolved=$(guest_realpath "$target" 2>/dev/null) || continue
+		if [[ "$resolved" == "$menu_dir" && "$resolved" != / ]]; then
+			# The guest must reach a directory before it can walk back out
+			# through "..". The mountpoint itself can still be missing.
+			traversal="$target/"
+			if [[ "$traversal" == */../* ]] && ! chroot /mnt test -d "${traversal%/../*}/."; then
+				continue
+			fi
+			echo "Guest fstab declares a separate /boot/grub mount ($target). The imager cannot update the menu on that mount. Use an image with the GRUB menu on the selected boot filesystem." | tee "$log_output" >&2
+			return 1
+		fi
+	done
+	return 0
+}
+
+function unmount_grub_esp() {
+	umount "$1" 2>&1 | tee "$log_output"
+	return "${PIPESTATUS[0]}"
+}
+
 function modify_grub_cfg() {
 	local efi_status
 	local grub_cfg_status
+	local update_grub_boot_mounted= boot_umount_status=0 esp_umount_status=0
+	local boot_part= boot_part_source= boot_type= boot_options= guest_fstab=
+	local efi_mountpoint=/mnt/boot/efi grub2=
+	local -a other_fstab_targets=()
 
 	efi_mounted=
-	if [ ! -d "/mnt/boot/grub" ]; then
-		if ! resolve_boot_partition; then
-			return 1
+	if [[ -f /mnt/usr/sbin/grub2-mkconfig ]]; then
+		grub2=yes
+	elif chroot /mnt /bin/sh -c 'command -v update-grub' >/dev/null 2>&1; then
+		select_update_grub_boot || return 1
+	fi
+	if [[ ! -d /mnt/boot/grub && -z "$boot_part" ]]; then
+		# Keep the partition-1 fallback for an image with no guest fstab.
+		# A guest fstab we already read can deliberately leave /boot on root.
+		if [[ -z "$guest_fstab" || ( ! -f "$guest_fstab" && -z "$bootfs_uuid" ) ]]; then
+			resolve_boot_partition "${guest_fstab:-/mnt/etc/fstab}" || return 1
 		fi
 
 		if [ ! -z "$boot_part" ]; then
@@ -654,17 +900,20 @@ function modify_grub_cfg() {
 				echo "Boot partition $boot_part not found or is not a block device" | tee $log_output
 			else
 				mount "$boot_part" /mnt/boot 2>&1 | tee "$log_output"
-				if [ "${PIPESTATUS[0]}" -ne 0 ] && [ "$boot_part_source" != "default" ]; then
+				if [ "${PIPESTATUS[0]}" -eq 0 ]; then
+					[[ -z "$guest_fstab" ]] || update_grub_boot_mounted=yes
+				elif [ "$boot_part_source" != "default" ]; then
 					echo "Failed to mount $boot_part on /mnt/boot" | tee "$log_output" >&2
 					return 1
 				fi
 			fi
 		fi
 		# we want to mount efi now as it can contain uefi grub.cfg
-		if ! mount_efi; then
+		if ! check_update_grub_menu_mount || ! mount_efi; then
 			if [[ $(grep '\/mnt\/boot' /proc/mounts) ]]; then
-				umount /mnt/boot
+				umount /mnt/boot || boot_umount_status=$?
 			fi
+			[[ -z "$guest_fstab" || "$boot_umount_status" -eq 0 ]] || return "$boot_umount_status"
 			return 1
 		fi
 		efi_mounted=true
@@ -680,9 +929,14 @@ function modify_grub_cfg() {
 		fi
 		if [ -z "$grub_cfg" ]; then
 			echo "grub.cfg not found" | tee $log_output
-			umount /mnt/boot/efi 2>&1 | tee "$log_output"
+			unmount_grub_esp "$efi_mountpoint" || esp_umount_status=$?
 			if mountpoint -q /mnt/boot; then
 				umount /mnt/boot 2>&1 | tee "$log_output"
+				boot_umount_status=${PIPESTATUS[0]}
+			fi
+			if [[ -n "$guest_fstab" ]]; then
+				[[ "$esp_umount_status" -eq 0 ]] || return "$esp_umount_status"
+				return "$boot_umount_status"
 			fi
 			return 0
 		fi
@@ -691,20 +945,22 @@ function modify_grub_cfg() {
 	mount -o bind /proc /mnt/proc
 	mount -o bind /sys /mnt/sys
 	echo "Updating grub configuration" | tee $log_output
-	# if we skipped grub mount before we want to mount efi now
 	if [ -z "$efi_mounted" ]; then
-		if ! mount_efi; then
+		if ! mount_boot_for_update_grub || ! check_update_grub_menu_mount || ! mount_efi; then
+			if [ -n "$update_grub_boot_mounted" ]; then
+				chroot /mnt umount /boot || boot_umount_status=$?
+			fi
 			umount /mnt/sys
 			umount /mnt/proc
 			umount /mnt/dev
-			if [[ $(grep '\/mnt\/boot' /proc/mounts) ]]; then
+			if [[ -z "$guest_fstab" && $(grep '\/mnt\/boot' /proc/mounts) ]]; then
 				umount /mnt/boot
 			fi
+			[[ "$boot_umount_status" -eq 0 ]] || return "$boot_umount_status"
 			return 1
 		fi
 	fi
-	# Check if grub2-mkconfig exists, means we are in rhel distro, falback to update-grub if not found
-	if [ -f "/mnt/usr/sbin/grub2-mkconfig" ]; then
+	if [[ -n "$grub2" ]]; then
 		is_bls=$(chroot /mnt /bin/sh -c "grub2-mkconfig --help" | grep "\-\-update-bls-cmdline")
 		grub_bls_cmd=
 		if [ ! -z "$is_bls" ]; then
@@ -712,27 +968,42 @@ function modify_grub_cfg() {
 		fi
 		chroot /mnt /bin/sh -c "grub2-mkconfig $grub_bls_cmd -o ${grub_cfg#'/mnt'}" 2>&1 | tee $log_output
 		grub_cfg_status=${PIPESTATUS[0]}
-	else
+	elif [[ -n "$guest_fstab" ]]; then
 		chroot /mnt /bin/sh -c update-grub 2>&1 | tee $log_output
 		grub_cfg_status=${PIPESTATUS[0]}
+	else
+		echo "Cannot run update-grub in the guest" | tee "$log_output" >&2
+		grub_cfg_status=127
 	fi
-	create_efi_boot_entry
-	efi_status=$?
-	if [ "$efi_status" -eq 0 ]; then
-		set_boot_order
+	efi_status=0
+	if [[ -n "$grub2" || "$grub_cfg_status" -eq 0 ]]; then
+		create_efi_boot_entry "$efi_mountpoint"
 		efi_status=$?
+		if [ "$efi_status" -eq 0 ]; then
+			set_boot_order
+			efi_status=$?
+		fi
 	fi
-	umount /mnt/boot/efi 2>&1 | tee $log_output
+	unmount_grub_esp "$efi_mountpoint" || esp_umount_status=$?
+	if [ -n "$update_grub_boot_mounted" ]; then
+		chroot /mnt umount /boot || boot_umount_status=$?
+	fi
 	umount /mnt/sys
 	umount /mnt/proc
 	umount /mnt/dev
-	if [[ $(grep '\/mnt\/boot' /proc/mounts) ]]; then
+	if [[ ( -n "$efi_mounted" || -z "$guest_fstab" ) && -z "$update_grub_boot_mounted" && $(grep '\/mnt\/boot' /proc/mounts) ]]; then
 		umount /mnt/boot
 	fi
 	if [ "$grub_cfg_status" -ne 0 ]; then
 		return "$grub_cfg_status"
 	fi
-	return "$efi_status"
+	if [ "$efi_status" -ne 0 ]; then
+		return "$efi_status"
+	fi
+	if [[ -n "$guest_fstab" && "$esp_umount_status" -ne 0 ]]; then
+		return "$esp_umount_status"
+	fi
+	return "$boot_umount_status"
 }
 
 function get_part_num() {
@@ -777,6 +1048,7 @@ function efi_entry_label() {
 }
 
 function create_efi_boot_entry() {
+	local esp=${1:-/mnt/boot/efi}
 	local efi_create_status
 	local efi_list_status
 
@@ -813,9 +1085,9 @@ function create_efi_boot_entry() {
 	# would pick between them nondeterministically. Prefer the distro_name
 	# directory when one was supplied, then a shim paired with an architecture-
 	# matching boot hint CSV whose first field names that shim.
-	shim_paths=$(find /mnt/boot/efi/EFI -mindepth 2 -maxdepth 2 -type f -iname "shim${shim_arch}.efi" 2>/dev/null | sort)
+	shim_paths=$(find "$esp/EFI" -mindepth 2 -maxdepth 2 -type f -iname "shim${shim_arch}.efi" 2>/dev/null | sort)
 	if [ -z "$shim_paths" ]; then
-		echo "No shim${shim_arch}.efi found under /mnt/boot/efi/EFI/*, skipping EFI boot entry creation" | tee $log_output
+		echo "No shim${shim_arch}.efi found under $esp/EFI/*, skipping EFI boot entry creation" | tee $log_output
 		return 0
 	fi
 	shim_path=$(printf '%s\n' "$shim_paths" | head -n1)
@@ -1053,18 +1325,41 @@ function set_boot_order() {
 }
 
 function mount_efi() {
-	local mount_status
+	local mount_status guest_esp guest_menu previous_mount= current_mount
+	if [[ -n "${guest_fstab:-}" ]]; then
+		# The boot partition is visible now, so /boot/efi can link elsewhere in the guest.
+		guest_esp=$(guest_realpath /boot/efi) || return 1
+		guest_menu=$(guest_realpath /boot/grub) || return 1
+		# Mounting EFI over the menu would send update-grub's write to
+		# the ESP and leave the file on the selected boot disk stale.
+		if [[ "$guest_menu/" == "${guest_esp%/}/"* ]]; then
+			echo "Guest /boot/efi resolves to $guest_esp and would cover the GRUB menu at $guest_menu. Use a separate ESP mountpoint." | tee "$log_output" >&2
+			return 1
+		fi
+		efi_mountpoint="/mnt$guest_esp"
+		# Even a failed mount can leave a new attachment. Remember which
+		# mount is visible so cleanup can leave any older one in place.
+		if [[ -e "$efi_mountpoint" ]]; then
+			previous_mount=$(findmnt --kernel --target "$efi_mountpoint" --noheadings --output ID) || return 1
+		fi
+	fi
 
 	if [ ! -z "$efifs_uuid" ]; then
 		efi_dev=$(resolve_device_on_disk UUID "$efifs_uuid" "$image_disk") || return 1
 	fi
 	if [ ! -z "$efi_dev" ]; then
-		mkdir -p /mnt/boot/efi
-		mount $efi_dev /mnt/boot/efi 2>&1 | tee $log_output
+		mkdir -p "$efi_mountpoint" || return 1
+		mount "$efi_dev" "$efi_mountpoint" 2>&1 | tee $log_output
 		mount_status=${PIPESTATUS[0]}
 	else
 		chroot /mnt /bin/sh -c 'mount /boot/efi' 2>&1 | tee $log_output
 		mount_status=${PIPESTATUS[0]}
+	fi
+	if [[ "$mount_status" -ne 0 && -n "${guest_fstab:-}" ]] && mountpoint -q -- "$efi_mountpoint"; then
+		current_mount=$(findmnt --kernel --target "$efi_mountpoint" --noheadings --output ID) || return "$mount_status"
+		if [[ "$current_mount" != "$previous_mount" ]]; then
+			unmount_grub_esp "$efi_mountpoint" || return $?
+		fi
 	fi
 	return "$mount_status"
 }
@@ -1212,9 +1507,21 @@ function parse_kernel_cmdline_argument() {
 		image_distro_release=*)
 			distro_release=${argument#image_distro_release=}
 			;;
-		"ds=nocloud;s="*|"ds=nocloud-net;s="*)
-			cloud_init_url=${argument#*;s=}
-			cloud_init_url=${cloud_init_url%%;*}
+		"ds=nocloud;"*|"ds=nocloud-net;"*)
+			local nocloud_options="${argument#*;};" nocloud_option seed_url=
+			while [ -n "$nocloud_options" ]; do
+				nocloud_option=${nocloud_options%%;*}
+				nocloud_options=${nocloud_options#*;}
+				case "$nocloud_option" in
+					s=*|seedfrom=*)
+						seed_url=${nocloud_option#*=}
+						;;
+				esac
+			done
+			if [ -z "$seed_url" ]; then
+				return 1
+			fi
+			cloud_init_url=$seed_url
 			;;
 		create_forge_test_user=*)
 			user_pass=${argument#create_forge_test_user=}
@@ -1247,17 +1554,212 @@ function parse_kernel_cmdline_argument() {
 	return 0
 }
 
-# Writes the downloaded image to image_disk and returns qemu-img's status, not tee's.
-function write_image_to_disk() {
+function local_image_path() {
 	# OCI registries serve blobs at .../blobs/sha256:<hash>, so the downloaded
 	# image can be named sha256:<hash>. qemu-img parses the text before a colon
 	# as a protocol and fails with "Unknown protocol 'sha256'", so anchor a
 	# bare filename to the working directory.
-	local image_path=$file
-	case "$image_path" in
-		/* | ./*) ;;
-		*) image_path="./$image_path" ;;
+	case "$file" in
+		/* | ./*) printf '%s\n' "$file" ;;
+		*) printf './%s\n' "$file" ;;
 	esac
+}
+
+# Check disk capacity, QCOW2 consistency and raw image signatures before cleanup.
+function validate_image() {
+	local image_path info format size capacity status
+	image_path=$(local_image_path)
+	capacity=$(blockdev --getsize64 "$image_disk") || return 1
+	info=$(qemu-img info --output=json "$image_path") || return 1
+	format=$(jq -er '.format | strings | select(length > 0)' <<< "$info") || return 1
+	size=$(jq -er '.["virtual-size"] | numbers' <<< "$info") || return 1
+	if [[ ! $size =~ ^[1-9][0-9]*$ || ! $capacity =~ ^[1-9][0-9]*$ || $size -gt $capacity ]]; then
+		echo "Invalid image size $size for disk capacity $capacity bytes" | tee "$log_output" >&2
+		return 1
+	fi
+	case "$format" in
+		qcow2)
+			# Even with -q, QEMU can report every bad cluster. Drain the entire
+			# stream so limiting serial output cannot interrupt the check.
+			qemu-img check -q -f qcow2 "$image_path" 2>&1 |
+				awk 'NR <= 3 { print } END { if (NR > 3) print NR - 3 " more diagnostics suppressed" }' |
+				tee "$log_output" >&2
+			status=${PIPESTATUS[0]}
+			case "$status" in
+				0) return 0 ;;
+				3)
+					echo "WARNING: QCOW2 image has leaked clusters only, continuing" | tee "$log_output" >&2
+					return 0
+					;;
+				*)
+					echo "QCOW2 consistency check failed (qemu-img exited $status)" | tee "$log_output" >&2
+					return "$status"
+					;;
+			esac
+			;;
+		# QEMU also identifies arbitrary downloads as raw.
+		raw) blkid -p "$image_path" >/dev/null ;;
+		*)
+			echo "Unsupported image format '$format'. Supported formats are qcow2 and raw." | tee "$log_output" >&2
+			return 1
+			;;
+	esac
+}
+
+# Compare every target PV with the complete VG before changing activation.
+# A PV with no local metadata can look unassigned if we scan only this disk.
+function target_lvm_inventory() {
+	local layout inventory
+
+	layout=$(lsblk -Jblo MAJ:MIN,TYPE,FSTYPE,SIZE,MODEL,SERIAL "$image_disk") || return 1
+	inventory=$(pvs --allpvs --foreign --shared --reportformat json_std --units b --nosuffix \
+		-o pv_major,pv_minor,pv_name,pv_uuid,pv_size,vg_name,vg_uuid,vg_size,pv_count,vg_missing_pv_count,pv_in_use) || return 1
+
+	# Match by device number so different aliases for a PV cannot change ownership.
+	jq -ce --argjson layout "$layout" --arg disk "$image_disk" '
+		INDEX(.report[0].pv[]; "\(.pv_major):\(.pv_minor)") as $pvs
+		| $layout.blockdevices
+		| first(.[] | select(.type == "disk")) as $target
+		| map(
+			.["maj:min"] as $dev
+			| if .type == "lvm" then empty
+			  elif .type != "disk" and .type != "part" then error("Unsupported device \($dev) (\(.type))")
+			  elif .fstype == "LVM2_member" and $pvs[$dev] == null then error("Missing LVM inventory for \($dev)")
+			  else ($pvs[$dev] // empty) + {dev: $dev} end
+			| if .vg_missing_pv_count != 0 or
+			     (.vg_uuid | type) != "string" or (.vg_uuid == "" and .pv_in_use != 0)
+			  then error("Incomplete or ambiguous LVM membership on \($dev)")
+			  else . end
+		)
+		| {
+			disk: $target,
+			pvs: map({dev, pv_uuid, pv_name, pv_size}),
+			groups: (map(select(.vg_uuid != "")) | group_by(.vg_uuid) | map(
+				if length == .[0].pv_count then
+					{uuid: .[0].vg_uuid, name: .[0].vg_name, size: .[0].vg_size, devices: (map(.pv_name) | join(","))}
+				else error("Volume group \(.[0].vg_name) (UUID \(.[0].vg_uuid)) is not entirely on \($disk)") end
+			))
+		}
+	' <<< "$inventory"
+}
+
+# Query LV state only for the target groups, before deactivation or after
+# activation. This report is informational and never determines what we change.
+function log_target_storage() {
+	local phase=$1 inventory=$2 devices volumes='[]'
+	devices=$(jq -r '[.groups[].devices] | join(",")' <<< "$inventory") || return 1
+	if [[ -n $devices ]]; then
+		volumes=$(lvs --devices "$devices" --reportformat json_std --units b --nosuffix \
+			-o vg_uuid,lv_name,lv_size,lv_active_locally | jq -ce '.report[0].lv | arrays') || {
+			echo "WARNING: Could not list logical volumes on $image_disk" >&2
+			volumes='[]'
+		}
+	fi
+	jq -r --arg phase "$phase" --arg disk "$image_disk" --argjson volumes "$volumes" '
+		def size:
+			tonumber | if . >= 1073741824 then "\(. / 1073741824 * 100 | round / 100) GiB"
+			else "\(. / 1048576 * 100 | round / 100) MiB" end;
+		def state: if . == 1 then "active" elif . == 0 then "inactive" else "unknown" end;
+		if $phase == "Existing" then
+			"Target disk \($disk) (\(.disk.size | size))",
+			"  Model   \(.disk.model // "unknown")",
+			"  Serial  \(.disk.serial // "unknown")"
+		else empty end,
+		if .pvs == [] then "No \($phase | ascii_downcase) LVM storage detected on \($disk)"
+		else
+			"\($phase) LVM storage detected on \($disk)",
+			(.pvs[] | "  PV  \(.pv_name)  \(.pv_size | size)"),
+			(.groups[] as $vg |
+				"  VG  \($vg.name)  \($vg.size | size)",
+				($volumes[] | select(.vg_uuid == $vg.uuid) |
+					"  LV  \($vg.name)/\(.lv_name)  \(.lv_size | size)  \(.lv_active_locally | state)"))
+		end
+	' <<< "$inventory"
+}
+
+# For a removed partition, pvscan --cache also deletes the lookup file
+# by VG name. Another disk can have a different VG with the same name.
+# Remove only the online record matching both the target PV and device.
+function forget_target_pv() {
+	local dev=$1 pvid=${2//-/} record recorded_dev
+	[[ $pvid =~ ^[[:alnum:]!#]{32}$ ]] || return 1
+	record="/run/lvm/pvs_online/$pvid"
+	[[ -f $record ]] || return 0
+	IFS= builtin read -r recorded_dev <"$record" || return 1
+	if [[ $recorded_dev == "$dev" ]]; then
+		rm -f -- "$record" || return 1
+	fi
+}
+
+function release_existing_disk_state() (
+	set -o pipefail
+	local inventory layout uuid name dev pvid
+	inventory=$(target_lvm_inventory) || return 1
+	log_target_storage Existing "$inventory" || echo "WARNING: Could not display existing storage on $image_disk" >&2
+	echo "WARNING: Existing data on $image_disk will be lost"
+	jq -r '.groups[] | [.uuid, .name] | @tsv' <<< "$inventory" |
+		while IFS=$'\t' builtin read -r uuid name; do
+			echo "Deactivating volume group $name"
+			vgchange -an --select "vg_uuid=$uuid" || return 1
+		done || return 1
+	udevadm settle || return 1
+
+	# Refuse mounts, swap and any remaining holders, including reactivated LVs.
+	layout=$(lsblk -Jlo TYPE,MOUNTPOINTS "$image_disk") || return 1
+	if ! jq -e '
+		.blockdevices
+		| any(.type == "disk") and
+		  all((.type == "disk" or .type == "part") and all(.mountpoints[]; . == null))
+	' <<< "$layout" >/dev/null; then
+		echo "Cannot confirm that $image_disk is free of mounts and holders" >&2
+		return 1
+	fi
+	echo "Removing existing disk signatures from $image_disk"
+	wipefs --all "$image_disk" || return 1
+	partprobe "$image_disk" || true
+	udevadm settle || return 1
+
+	# Confirm the old partitions are gone before marking their PVs offline.
+	# Slurp the report so even empty output fails the check with jq 1.6.
+	if ! lsblk -Jlo TYPE "$image_disk" | jq -se 'map(.blockdevices[].type) == ["disk"]' >/dev/null; then
+		echo "Cannot confirm that all partitions and holders have been removed from $image_disk" >&2
+		return 1
+	fi
+
+	# A recreated partition can have the same PV UUID but a different device
+	# number. Tell LVM the old PV is offline before the image reappears.
+	if jq -e '.pvs | length > 0' <<< "$inventory" >/dev/null; then
+		echo "Clearing stale LVM device records for $image_disk"
+	fi
+	jq -r '.pvs[] | [.dev, .pv_uuid] | @tsv' <<< "$inventory" |
+		while IFS=$'\t' builtin read -r dev pvid; do
+			if ! forget_target_pv "$dev" "$pvid"; then
+				echo "Failed to clear LVM device record for $dev" >&2
+				return 1
+			fi
+		done || return 1
+	echo "Disk cleanup completed successfully on $image_disk"
+)
+
+function activate_image_volume_groups() (
+	set -o pipefail
+	local inventory uuid name devices
+	udevadm settle || return 1
+	inventory=$(target_lvm_inventory) || return 1
+	# Read the new image's UUIDs and restrict each activation to its own PVs.
+	jq -r '.groups[] | [.uuid, .name, .devices] | @tsv' <<< "$inventory" |
+		while IFS=$'\t' builtin read -r uuid name devices; do
+			echo "Activating volume group $name"
+			vgchange -aay --activationmode complete --devices "$devices" --select "vg_uuid=$uuid" || return 1
+		done || return 1
+	udevadm settle || return 1
+	log_target_storage New "$inventory" || echo "WARNING: Could not display new storage on $image_disk" >&2
+)
+
+# Writes the downloaded image to image_disk and returns qemu-img's status, not tee's.
+function write_image_to_disk() {
+	local image_path
+	image_path=$(local_image_path)
 	echo "Imaging $file to $image_disk" | tee $log_output
 	qemu-img convert -p -O raw -S 0 "$image_path" "$image_disk" 2>&1 | tee $log_output
 	local ret=${PIPESTATUS[0]}
@@ -1267,6 +1769,24 @@ function write_image_to_disk() {
 	return $ret
 }
 
+# Keep udev from activating old LVM metadata under a partially written GPT.
+# Release the whole-disk lock before partprobe, which waits for udev itself.
+function write_image_and_update_gpt() (
+	local disk_fd status
+	if ! exec {disk_fd}<"$image_disk" || ! flock -x "$disk_fd"; then
+		echo "Failed to lock $image_disk for imaging" | tee "$log_output" >&2
+		return 1
+	fi
+	write_image_to_disk || return $?
+	sgdisk -epv "$image_disk" 2>&1 | tee "$log_output"
+	status=${PIPESTATUS[0]}
+	# sgdisk returns 3 for a non-GPT image when conversion was not requested.
+	if [[ "$status" -ne 0 && "$status" -ne 3 ]]; then
+		echo "Failed to update GPT on $image_disk (sgdisk exited $status)" | tee "$log_output"
+		return 1
+	fi
+)
+
 function main() {
 
 	get_serial_port
@@ -1275,7 +1795,7 @@ function main() {
 	#  image_distro_version=20.04
 	# or a url for a disk image (and a sha256 optionally)
 	#  image_url=<url>
-	#  image_sha=[sha1/sha256/sha384/sha512]
+	#  image_sha accepts a bare SHA-1/256/384/512 hex digest or sha256:<64 hex digits>
 	# use the disk the tenant specified optionally
 	#  image_disk=/dev/nvme0n1
 	#  image_disk=smallest
@@ -1321,8 +1841,7 @@ function main() {
 	fi
 	if [ ! -z "$image_sha" ]; then
 		echo "Verifying image with digest $image_sha" | tee $log_output
-		verify_sha $image_sha
-		if [ $? -ne 0 ]; then
+		if ! verify_sha "$image_sha"; then
 			echo "Image checksum validation failed" | tee $log_output
 			return 1;
 		fi
@@ -1342,22 +1861,43 @@ function main() {
 	fi
 	image_disk=$resolved_image_disk
 	precheck_image_identifiers || return 1
+	if ! validate_image; then
+		echo "Image validation failed for $image_disk" | tee "$log_output" >&2
+		return 1
+	fi
+	echo "Image validation passed" | tee "$log_output"
+	release_existing_disk_state 2>&1 | tee "$log_output" >&2
+	if [[ ${PIPESTATUS[0]} -ne 0 ]]; then
+		echo "Failed to release existing storage on $image_disk" | tee "$log_output" >&2
+		return 1
+	fi
 
-	write_image_to_disk || return $?
+	write_image_and_update_gpt || return $?
 
-	sgdisk -epv $image_disk 2>&1 | tee $log_output
-	partprobe $image_disk 2>&1 | tee $log_output
-	for cmd in pvscan vgscan lvscan
-	do
-		$cmd | tee $log_output
-		udevadm settle | tee $log_output
-	done
+	local status
+	echo "Refreshing partition table on $image_disk" | tee "$log_output"
+	partprobe "$image_disk" 2>&1 | tee "$log_output"
+	status=${PIPESTATUS[0]}
+	if [[ "$status" -ne 0 ]]; then
+		echo "Failed to refresh partition table on $image_disk (partprobe exited $status)" | tee "$log_output"
+		return 1
+	fi
+	activate_image_volume_groups 2>&1 | tee "$log_output" >&2
+	if [[ ${PIPESTATUS[0]} -ne 0 ]]; then
+		echo "Failed to activate image storage on $image_disk" | tee "$log_output" >&2
+		return 1
+	fi
 	if [ ! -z "$rootfs_uuid" -o ! -z "$rootfs_label" ]; then
 		# find the root partition/volume
 		get_root_dev || return 1
 		echo "Root device [$root_dev]" | tee $log_output
 		if [ -b "$root_dev" ]; then
-			mount "$root_dev" /mnt 2>&1 | tee $log_output
+			mount "$root_dev" /mnt 2>&1 | tee "$log_output"
+			status=${PIPESTATUS[0]}
+			if [[ "$status" -ne 0 ]]; then
+				echo "Failed to mount root filesystem $root_dev on /mnt (mount exited $status)" | tee "$log_output"
+				return 1
+			fi
 			if [ "${update_grub_template}" == "yes" ]; then
 				echo "Updating grub template" | tee $log_output
 				modify_grub_template

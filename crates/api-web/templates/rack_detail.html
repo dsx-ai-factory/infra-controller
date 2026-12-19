@@ -64,10 +64,18 @@
 		{% else %}
 		<div class="data-table-scroll">
 		<table class="data-table">
-			<thead><tr><th>Machine</th></tr></thead>
+			<thead><tr><th>Machine</th><th>Slot</th><th>Tray</th></tr></thead>
 			<tbody>
-			{% for machine_id in associated_machines %}
-				<tr><td>{{ machine_id|machine_id_link|safe }}</td></tr>
+			{% for machine in associated_machines %}
+				<tr>
+					<td>{{ machine.id|machine_id_link|safe }}</td>
+					{% if let Some(placement) = machine.placement %}
+					<td>{% if let Some(slot) = placement.slot_number %}{{ slot }}{% else %}<span class="text-muted">—</span>{% endif %}</td>
+					<td>{% if let Some(tray) = placement.tray_index %}{{ tray }}{% else %}<span class="text-muted">—</span>{% endif %}</td>
+					{% else %}
+					<td colspan="2"><span class="text-muted">Placement unavailable</span></td>
+					{% endif %}
+				</tr>
 			{% endfor %}
 			</tbody>
 		</table>
@@ -82,11 +90,13 @@
 		{% else %}
 		<div class="data-table-scroll">
 		<table class="data-table">
-			<thead><tr><th>Switch</th><th>Role</th></tr></thead>
+			<thead><tr><th>Switch</th><th>Slot</th><th>Tray</th><th>Role</th></tr></thead>
 			<tbody>
 			{% for switch in associated_switches %}
 				<tr>
 					<td>{{ switch.id|switch_id_link|safe }}</td>
+					<td>{% if let Some(slot) = switch.placement.slot_number %}{{ slot }}{% else %}<span class="text-muted">—</span>{% endif %}</td>
+					<td>{% if let Some(tray) = switch.placement.tray_index %}{{ tray }}{% else %}<span class="text-muted">—</span>{% endif %}</td>
 					<td>{% if switch.is_primary %}<span class="bubble success">Primary</span>{% else %}<span class="text-muted">—</span>{% endif %}</td>
 				</tr>
 			{% endfor %}

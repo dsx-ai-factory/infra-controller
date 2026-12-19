@@ -1,4 +1,4 @@
-# NMX-C Certificate Monitoring and Rotation <Badge intent="info">v2.2</Badge> <Badge intent="launch" minimal>New</Badge>
+# NMX-C Certificate Monitoring and Rotation <Badge intent="info">v2.2</Badge>
 
 NICo can monitor the TLS certificate presented by each discovered NMX-C
 certificate-monitor target and request certificate reconfiguration before
@@ -21,7 +21,7 @@ Related guidance:
 
 - [NVLink Partitioning](../manuals/nvlink_partitioning.md)
 - [Switch Certificate Configuration](../architecture/state_machines/switch_configure_certificate.md)
-- [Rack State Machine](../architecture/state_machines/rackstatemachine.md)
+- [NVLink Domain State Machine](../architecture/state_machines/nvlink_domain.md)
 - [RMS Configuration](../configuration/rms.md)
 
 ## How Rotation Works

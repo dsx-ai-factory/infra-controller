@@ -75,12 +75,25 @@ NICo retries temporary failures automatically. If an error persists or the messa
 requests manual intervention, check connectivity, credentials, and the procedure's
 prerequisites. Resolve the reported problem, then monitor the device for progress.
 
-If the workflow cannot recover automatically, manually advance the controller
-state after resolving the failure, or force-delete the device and ingest it
-again. After the device returns to `Ready`, start a new decommissioning request.
-Force-delete removes records but does not complete unfinished cleanup.
+If the workflow cannot recover automatically, resolve the failure and have the
+lifecycle owner verify that the blocked cleanup operation completed before
+manually advancing the controller state.
+
+Before force-deleting a managed host during recovery, complete the applicable
+[sanitization and hardware checks](hosts.md#after-decommissioning). If required
+cleanup is still unverified, keep the host out of service and retain its
+control-plane records.
+
+If you force-delete and re-ingest a device, meet the prerequisites in the
+[procedure for your device](#choose-a-procedure) before requesting
+decommissioning again. Force-delete removes records and leaves unfinished
+cleanup outstanding.
 
 ## Force-delete after decommissioning
+
+Before force-deleting a managed host, complete the
+[post-decommissioning verification](hosts.md#after-decommissioning),
+including any required sanitization and hardware checks.
 
 Use these commands when you are removing decommissioned hardware from a
 site. They remove records associated with the device:

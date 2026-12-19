@@ -12,10 +12,11 @@ use crate::v1::{
     AllocateExactRequest, AllocateExactResponse, AllocateRequest, AllocateResponse, Allocation,
     AllocationOperation, AssignmentMode, CancelRequest, CancelResponse, DefineRequest,
     DefineResponse, DescribeRequest, DescribeResponse, Eligibility, Empty, Failure, FailureCode,
-    LookupRequest, LookupResponse, OperationIdentity, OperationStatus, Owner, PoolBinding,
-    PoolStats, RecoverRequest, RecoverResponse, ReleaseRequest, ReleaseResponse, RouteTargetMode,
+    LookupRequest, LookupResponse, OperationIdentity, OperationStatus, PoolBinding, PoolStats,
+    RecoverRequest, RecoverResponse, ReleaseRequest, ReleaseResponse, RouteTargetMode,
     RouteTargetPolicy, StatsRequest, StatsResponse, Value, ValueDomain,
 };
+use crate::validate_identifier;
 
 /// `LocalProvider` exercises the provider RPCs against a finite inventory.
 ///
@@ -703,45 +704,6 @@ impl SavedState {
             Self::Cancelled | Self::Released | Self::Failed(_) => None,
         }
     }
-}
-
-impl PoolBinding {
-    fn validate(&self) -> Result<(), Status> {
-        for (value, field) in [
-            (&self.authority_id, "authority_id"),
-            (&self.pool_id, "pool_id"),
-            (&self.binding_id, "binding_id"),
-            (&self.logical_pool, "logical_pool"),
-        ] {
-            validate_identifier(value, field)?;
-        }
-        Ok(())
-    }
-}
-
-impl Owner {
-    fn validate(&self) -> Result<(), Status> {
-        for (value, field) in [
-            (&self.owner_type, "owner_type"),
-            (&self.owner_id, "owner_id"),
-            (&self.slot, "slot"),
-        ] {
-            validate_identifier(value, field)?;
-        }
-        Ok(())
-    }
-}
-
-fn validate_identifier(value: &str, field: &str) -> Result<(), Status> {
-    if value.is_empty() {
-        return Err(Status::invalid_argument(format!("{field} is required")));
-    }
-    if value.contains('\0') {
-        return Err(Status::invalid_argument(format!(
-            "{field} cannot contain NUL"
-        )));
-    }
-    Ok(())
 }
 
 fn assignment_mode(

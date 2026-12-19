@@ -45,7 +45,9 @@ use model::test_support::rms_rack_profiles;
 use sqlx::{PgConnection, PgPool};
 use state_controller::controller::StateController;
 use state_controller::db_write_batch::DbWriteBatch;
-use state_controller::state_handler::{StateHandler, StateHandlerContext, StateHandlerOutcome};
+use state_controller::state_handler::{
+    StateHandler, StateHandlerContext, StateHandlerError, StateHandlerOutcome,
+};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
@@ -242,6 +244,15 @@ pub(super) async fn run_handler(
     services: &mut PowerShelfStateHandlerServices,
     state: &mut PowerShelf,
 ) -> StateHandlerOutcome<PowerShelfControllerState> {
+    try_run_handler(services, state)
+        .await
+        .expect("state handler should not return an error result")
+}
+
+pub(super) async fn try_run_handler(
+    services: &mut PowerShelfStateHandlerServices,
+    state: &mut PowerShelf,
+) -> Result<StateHandlerOutcome<PowerShelfControllerState>, StateHandlerError> {
     let handler = PowerShelfStateHandler::default();
     let mut metrics = PowerShelfMetrics::default();
     let mut writes = DbWriteBatch::default();
@@ -257,7 +268,6 @@ pub(super) async fn run_handler(
     handler
         .handle_object_state(&power_shelf_id, state, &controller_state, &mut ctx)
         .await
-        .expect("state handler should not return an error result")
 }
 
 pub(super) fn extract_transition(

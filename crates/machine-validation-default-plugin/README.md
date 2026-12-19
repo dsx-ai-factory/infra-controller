@@ -50,8 +50,11 @@ is a plugin execution error.
 ## Registering the official plugin
 
 After the release pipeline publishes the digest-pinned image, a site admin
-creates its catalog revision with `--privileged --host-access-full`, verifies
-that exact revision, approves full-host access, and then enables it. The plugin
+creates its catalog revision with `--privileged --host-access-full`, approves
+full-host access, qualifies it on demand, verifies that exact revision, and then
+enables it. Pre-verification approval and qualification of a disabled revision
+require the API and Scout qualification support described in the
+[operator guide](../../docs/provisioning/machine-validation.md#4-qualify-verify-approve-and-enable). The plugin
 requires DCGM on the target host. By default it uses `/usr/bin/dcgmi`; set the
 `dcgmiPath` check parameter for a different absolute host path. The full-host
 mount makes the selected host path available under `/host` in the container.
@@ -61,9 +64,14 @@ nico-admin-cli machine-validation plugins create \
   --name basic-machine-validation \
   --image 'nvcr.io/<registry-path>/machine-validation-basic-plugin@sha256:<digest>' \
   --entrypoint /nico-machine-validation-default-plugin \
+  --context OnDemand \
   --context Discovery \
   --platform <platform> \
   --parameters '{}' \
   --privileged \
   --host-access-full
 ```
+
+Registration returns test ID `forge_basic-machine-validation` and its version.
+Use those returned values for qualification, approval, verification, and
+enablement; the plugin name is not its test ID.

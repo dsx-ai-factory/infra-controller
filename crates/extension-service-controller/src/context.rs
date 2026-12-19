@@ -52,10 +52,15 @@ impl ServiceVpcRegistrationConfig {
 
     /// Returns whether registration reconciliation can create DPF resources for the declared
     /// family.
-    /// IPv4 is implemented, while IPv6 retains durable identity and waits without creating DPF
-    /// resources.
+    /// IPv4 uses DHCP CNI, while IPv6 uses the agent's static reservation IPAM.
+    ///
+    /// # Arguments
+    /// * `family` - Registered address family whose DPF and pod IPAM paths must be implemented.
     pub fn family_implemented(&self, family: ServiceVpcAddressFamily) -> bool {
-        matches!(family, ServiceVpcAddressFamily::Ipv4)
+        matches!(
+            family,
+            ServiceVpcAddressFamily::Ipv4 | ServiceVpcAddressFamily::Ipv6
+        )
     }
 }
 

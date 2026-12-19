@@ -85,7 +85,46 @@ Review this entire step **before** running `setup.sh` and complete every item th
 Complete the [Control-Plane Network Requirements and Site Worksheet](https://github.com/dsx-ai-factory/infra-controller/blob/main/scripts/control-plane-dpu/control-plane-network.md)
 with your network team before filling in the site values below.
 
+### Choose Whether to Install DPF
+
+DOCA Platform Framework (DPF) provisions DPUs on managed hosts. The presence or
+absence of DPUs on the site controller nodes does not change the installer
+default. If you use DPF, set `NICO_DPF_DPU_INTERFACE` to the site controller
+interface on which keepalived advertises the DPU cluster VIP. Set
+`NICO_DPF_DPU_CLUSTER_VIP` to an unused IPv4 address reachable from the
+managed-host DPUs.
+
+If the deployment does not use DPF, pass `--skip-dpf` to both standalone
+`preflight.sh` and `setup.sh`, or set `NICO_SKIP_DPF=true` or
+`NICO_INSTALL_DPF=false` in the environment of both commands.
+`NICO_SKIP_DPF=true` overrides `NICO_INSTALL_DPF=true`. The flags
+`--skip-dpf` and `--install-dpf` override the environment. If you pass both,
+the last one wins. Without an opt-out, DPF is enabled and preflight reports
+missing interface or VIP values as errors, even with `--skip-core --skip-rest`.
+Skipping DPF removes those requirements and skips the operator install. For a
+non-DPF deployment, make sure the effective Core configuration also disables
+DPF. Setup respects an explicit `dpf.enabled` setting in supplied values and
+cannot inspect an externally managed site ConfigMap. Refer to
+[Upload the Expected Machines Manifest](#upload-the-expected-machines-manifest)
+for the Helm-managed default.
+
+`NICO_DPF_BMC_ROOT_PASSWORD` is an optional setup input for a DPF-enabled Core
+deployment. Leave it unset when skipping DPF or Core. With the default
+`local_first` mode or with `backend` mode, Core can start without the
+credential, but provisioning that uses the shared password waits until it is
+available. You can
+[set the credential after installation](../manuals/dpf.md#36-set-the-site-wide-bmc-root-credential).
+Core retries publishing the `bmc-shared-password` Secret in the
+`dpf-operator-system` namespace every 60 seconds. Authoritative `local` mode
+requires a local version-0 credential before Core starts when version 0 is
+current or Core cannot resolve the current target.
+
 ### 3a. Set Deployment Environment Variables
+
+<Warning>
+Multitenancy requires both Rack Management Service (RMS) and DOCA Platform
+Framework (DPF). If you plan to enable multitenancy, keep both enabled.
+</Warning>
 
 ```bash
 # export KUBECONFIG=/path/to/kubeconfig                  # optional if the current kubectl context is correct
@@ -97,10 +136,9 @@ export NICO_REST_IMAGE_TAG=<nico-rest-image-tag>         # e.g. v2.0.0
 # export REGISTRY_PULL_USERNAME='$oauthtoken'            # default for NGC API-key auth
 # export REGISTRY_PULL_SECRET=<pull-secret-or-api-key>   # registry password or API key
 
-# DPF DPU provisioning is installed by default. Pick one DPU cluster mode: set
-# these two for a Kamaji DPU cluster, set only the kubeconfig below for an
-# existing DPU cluster, or pass --skip-dpf to setup.sh (sites with no DPUs /
-# still on iPXE):
+# DPF is installed by default. Pick one DPU cluster mode: set both for a
+# Kamaji DPU cluster, set only the kubeconfig below for an existing DPU
+# cluster, or pass --skip-dpf if the site does not use DPF for managed hosts:
 export NICO_DPF_DPU_INTERFACE=<control-plane-nic>     # NIC facing the DPUs
 export NICO_DPF_DPU_CLUSTER_VIP=<free-routable-ip>    # DPU cluster control-plane VIP
 # For an existing DPU cluster, use this export in place of the two above:
@@ -141,7 +179,7 @@ For authenticated NGC pulls, obtain an API key at [ngc.nvidia.com](https://ngc.n
 | `NICO_CORE_IMAGE_TAG` | Unless `--skip-core` | NICo Core image tag (e.g. `v2.0.0`). |
 | `NICO_REST_IMAGE_TAG` | Unless `--skip-rest` | NICo REST image tag (e.g. `v2.0.0`). |
 | `KUBECONFIG` | No | Path to the target cluster kubeconfig. Omit when the current `kubectl` context is already correct. |
-| `NICO_DPF_DPU_INTERFACE`, `NICO_DPF_DPU_CLUSTER_VIP` | **Yes**, unless `--skip-dpf` or `NICO_DPF_EXISTING_CLUSTER_KUBECONFIG` | DPF DPU provisioning (default-on): the control-plane NIC facing the DPUs and a free DPU-routable VIP for the DPU cluster control plane. See [helm-prereqs → DPF](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#dpf). |
+| `NICO_DPF_DPU_INTERFACE`, `NICO_DPF_DPU_CLUSTER_VIP` | When DPF is enabled (the default), unless `NICO_DPF_EXISTING_CLUSTER_KUBECONFIG` is set | The controller interface on which keepalived advertises the DPU cluster VIP and the unused IPv4 address for that VIP. The address must be reachable from the managed-host DPUs. Refer to [Choose Whether to Install DPF](#choose-whether-to-install-dpf). |
 | `NICO_DPF_EXISTING_CLUSTER_KUBECONFIG` | No (DPF only) | Admin kubeconfig of an [existing DPU cluster](../manuals/dpf.md#33b-existing-cluster), used instead of Kamaji. It replaces the two variables above. |
 | `NICO_DPF_COREDNS_UPSTREAM` | Required for DPF in both DPU cluster modes if the Kea `nameservers` value is empty | Before preflight on a DPF site, set this variable to resolver IP addresses separated by spaces or commas, or set `nico-dhcp.config.kea.hookParameters.nameservers` in the Core values file as a quoted string, for example `"192.0.2.53,192.0.2.54"`. `setup.sh` writes them to `spec.coreDNS.upstreamNameservers` in the `DPFOperatorConfig`. For a Kamaji DPU cluster, each resolver must be reachable from host-cluster CoreDNS and serve `.forge`. An existing DPU cluster uses its own DNS, which must resolve `.forge` names. |
 | `NICO_DPF_BMC_ROOT_PASSWORD` | No (DPF only) | Existing site-wide BMC password. After a DPF-enabled Core deployment is accepted, setup stores it in `nico-system/nico-bmc-v0-credentials` and makes that watched Secret the authoritative local version-0 source. When omitted on such a deployment, setup reuses its marked Secret or leaves version 0 backend-managed. Declining deployment leaves the Secret untouched. A later non-DPF Core deployment preserves this configuration only when the installed release already uses it; a stray Secret is not adopted. A rerun rejects a different value, and using the variable with `--skip-core` or `--skip-dpf` is an error. |
@@ -192,7 +230,7 @@ Open `helm-prereqs/values/nico-core.yaml` and update the following values:
   | `sitename` | Short identifier matching `siteName` in `values.yaml` |
   | `initial_domain_name` | Base DNS domain for the site (e.g. `mysite.example.com`) |
   | `dhcp_servers` | List of DHCP server IPs reachable from bare-metal hosts, or `[]` |
-  | `ntp_servers` | List of enterprise NTP server IPs for BMC time setup and DHCP option 42, or `[]` to use the legacy DHCP/DNS fallback |
+  | `ntp_servers` | IPv4 or IPv6 NTP addresses for BMC time setup, DHCP option 42 (IPv4 entries), and DPU-local DHCPv6 option 56 (IPv6 entries). If this list has no IPv4 address, Kea DHCPv4 needs at least one reachable IPv4 NTP address in `nico-dhcp.config.kea.hookParameters.ntpServer`. |
   | `site_fabric_prefixes` | CIDRs that are part of the site fabric. Under mutual isolation, ETV uses these CIDRs for its isolation ACL and omitted `site_fabric_null_routes` inherits them for FNN blackholes |
   | `site_fabric_null_routes` | Optional FNN isolation CIDRs. Omit to inherit `site_fabric_prefixes`. Set `[]` to install no null routes |
   | `deny_prefixes` | CIDRs instances must not reach (OOB, control plane, management) |
@@ -216,7 +254,7 @@ address fields. The `[pools.lo-ip]`, `[pools.vlan-id]`, and `[pools.vni]` ranges
 must be non-empty.
 
 <Tip>
-The following fields are safe to leave as empty arrays: `dhcp_servers` and `ntp_servers`. Keep required fields in the TOML block; optional network fields follow the initial network configuration requirements above.
+You can leave `dhcp_servers` empty. For `ntp_servers`, follow the DHCPv4 rule in the table above. Keep required fields in the TOML block; optional network fields follow the initial network configuration requirements above.
 </Tip>
 
 ### 3d. NICo REST source tree
@@ -367,11 +405,16 @@ Review `helm-prereqs/values/nico-site-agent.yaml` together with the defaults in 
 MetalLB provides LoadBalancer IPs for NICo Core services (nico-api, DHCP, DNS, PXE, SSH console). Without it, those services stay in `<pending>` state and the site is unreachable.
 
 <Note>
-NICo includes a built-in NTP service (`nico-ntp`). This is a 3-replica chrony StatefulSet where each replica gets its own MetalLB VIP.
+The bundled `nico-ntp` service runs three chrony replicas by default. To expose them, set `nico-ntp.externalService.enabled: true` and assign one VIP per replica from your internal pool using `nico-ntp.externalService.perPodAnnotations`.
 
-To use the service, set `nico-ntp.externalService.enabled: true`, assign three VIPs from your internal pool via `nico-ntp.externalService.perPodAnnotations`, and set `nico-dhcp.config.kea.hookParameters.ntpServer` to a comma-separated list of those same VIPs so DPUs receive them over DHCP. Enterprise NTP server IPs in `siteConfig.ntp_servers` continue to be used for BMC pre-ingestion time sync independently of `nico-ntp`.
+Kea DHCPv4 and DPU-local DHCPv4 both advertise the IPv4 addresses in `siteConfig.ntp_servers` through option 42 when that list contains IPv4 addresses. If the site list has no IPv4 address, configure the bundled IPv4 VIPs for each server that should advertise them:
 
-For the DPU-local server to advertise NTP through DHCPv6 option 56, provide reachable IPv6 NTP addresses under `unbound.localData` for the NTP hostname baked into the agent (`carbide-ntp.forge` by default). The Unbound chart emits IPv6 entries as AAAA records. Without an AAAA record, the IPv4 NTP path remains available but there is no service-discovered IPv6 NTP fallback.
+- **Kea DHCPv4:** Set `nico-dhcp.config.kea.hookParameters.ntpServer` to a comma-separated list of the VIPs.
+- **DPU-local DHCPv4:** Point the DNS A records for `carbide-ntp.forge` at those VIPs.
+
+Enterprise NTP server IPs in `siteConfig.ntp_servers` continue to be used for BMC pre-ingestion time sync independently of `nico-ntp`.
+
+The DPU-local server prefers valid IPv6 entries in `siteConfig.ntp_servers` for DHCPv6 option 56. When none are configured, provide the service-discovered fallback through reachable IPv6 NTP addresses under `unbound.localData` for the NTP hostname baked into the agent (`carbide-ntp.forge` by default). The Unbound chart emits IPv6 entries as AAAA records. Without an AAAA record, there is no service-discovered IPv6 NTP fallback; configured IPv6 entries and the independent IPv4 NTP path remain available.
 </Note>
 
 Edit `helm-prereqs/values/metallb-config.yaml`--this file ships pre-populated with example values. Replace all values labeled `# EXAMPLE` with your site-specific configuration before running `setup.sh`.
@@ -455,10 +498,13 @@ Run the pre-flight check to catch issues before deployment:
 
 ```bash
 cd helm-prereqs/
-source ./preflight.sh
+bash ./preflight.sh
 ```
 
-The `preflight.sh` script is also run automatically at the start of every `setup.sh` invocation.
+Use the same [DPF settings](#choose-whether-to-install-dpf) for preflight and
+setup. If you pass `--core-values` or `--metallb-config` to `setup.sh`, pass
+the same options and paths to `preflight.sh`. Setup also runs preflight
+automatically.
 
 Failed prerequisite checks return exit code `1` and stop setup, including when
 `-y` is set. To continue despite ordinary errors reported in the preflight
@@ -568,7 +614,7 @@ contour + envoy            (optional - Ingress controller for REST API FQDN/TLS)
 postgres-operator          (zalando/postgres-operator 1.11.0 - manages nico-pg-cluster)
 cert-manager               (jetstack/cert-manager v1.17.1)
 vault                      (hashicorp/vault 0.25.0, 3-node HA Raft, TLS - default; --skip-vault to opt out)
-external-secrets           (external-secrets/external-secrets 0.14.3)
+external-secrets           (external-secrets/external-secrets 2.9.0)
 DPF stack                  (default; --skip-dpf to opt out: argo-cd, kamaji, NFD,
                             maintenance-operator, dpf-operator from the pinned
                             doca-platform commit: the submodule in a git checkout
@@ -576,8 +622,7 @@ DPF stack                  (default; --skip-dpf to opt out: argo-cd, kamaji, NFD
                             NICO_DPF_SRC override installs an operator-managed
                             checkout instead - see docs/manuals/dpf.md)
 rack-manager (RMS)         (default; --skip-rms to opt out - pinned nv-rms submodule, mTLS
-                            via vault-nico-issuer, or site-issuer with --skip-vault,
-                            rms database on nico-pg-cluster)
+                            via site-issuer, rms database on nico-pg-cluster)
 nico-prereqs               (this Helm chart - nico-system namespace)
 NICo Core                  (../helm - nico-core.yaml values)
 NICo REST                  (../helm/rest/nico-rest)

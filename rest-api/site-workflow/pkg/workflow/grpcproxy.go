@@ -6,7 +6,7 @@ package workflow
 import (
 	"github.com/NVIDIA/infra-controller/rest-api/common/pkg/grpcproxy"
 	"github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/activity"
-	"github.com/rs/zerolog/log"
+	temporallog "go.temporal.io/sdk/log"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
 )
@@ -46,8 +46,8 @@ func invokeGRPCProxy(
 	activityName string,
 	req grpcproxy.Request,
 ) (grpcproxy.Response, error) {
-	logger := log.With().Str("Workflow", backend.WorkflowName).Str("Method", req.FullMethod).Logger()
-	logger.Info().Msg("Starting workflow")
+	logger := temporallog.With(workflow.GetLogger(ctx), "Workflow", backend.WorkflowName, "Method", req.FullMethod)
+	logger.Info("Starting workflow")
 
 	// No automatic retries: a proxied call may be a non-idempotent mutation, so
 	// the activity runs exactly once and the caller decides whether to retry.
@@ -62,10 +62,10 @@ func invokeGRPCProxy(
 	var resp grpcproxy.Response
 	err := workflow.ExecuteActivity(ctx, activityFn, req).Get(ctx, &resp)
 	if err != nil {
-		logger.Error().Err(err).Str("Activity", activityName).Msg("Failed to execute activity from workflow")
+		logger.Error("Failed to execute activity from workflow", "Activity", activityName, "error", err.Error())
 		return grpcproxy.Response{}, err
 	}
 
-	logger.Info().Msg("Completing workflow")
+	logger.Info("Completing workflow")
 	return resp, nil
 }

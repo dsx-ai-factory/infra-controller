@@ -179,10 +179,10 @@ read:
 				return nil, unavailable("pages came from two snapshots")
 			}
 			if len(metadata) > 0 {
+				*metadata[0] = reply.SweepInfo
 				if reply.LastAttemptSucceeded == nil || !*reply.LastAttemptSucceeded {
 					return nil, unavailable("latest source attempt did not succeed")
 				}
-				*metadata[0] = reply.SweepInfo
 			}
 			snapshot, pages, total = &reply.SnapshotID, pages+1, total+len(reply.Units)
 			units = append(units, reply.Units...)
@@ -251,6 +251,7 @@ func Fresh(s probeapi.SweepInfo) bool {
 
 // SnapshotUnits preserves the complete source metadata and requires explicit
 // latest-attempt success on every page. Older probe contracts fail closed.
+// On an error the returned metadata is from the last page read.
 func SnapshotUnits(ctx context.Context, p Probe, until time.Time, f probeapi.Filter) ([]probeapi.Unit, probeapi.SweepInfo, error) {
 	var metadata probeapi.SweepInfo
 	units, err := allUnits(ctx, p, until, f, nil, readPages, readUnits, &metadata)

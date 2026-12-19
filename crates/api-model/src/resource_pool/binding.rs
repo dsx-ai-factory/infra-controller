@@ -16,7 +16,7 @@
  */
 
 //! Record which backend each resource pool uses, e.g. `vpc-vni` being backed
-//! by an Integrated or gRPC resource pool backend.
+//! by an Integrated, gRPC, or PostgreSQL resource pool backend.
 
 use std::fmt;
 
@@ -29,14 +29,27 @@ use super::ValueType;
 /// using separate databases, so this is not a globally unique allocator ID.
 pub const INTEGRATED_AUTHORITY_ID: &str = "local-db";
 
-/// `ResourcePoolBackendKind` identifies the implementation serving a pool.
+/// `ResourcePoolBackendKind` identifies the backend implementation saved for a
+/// pool, independently of the transport used to call its provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
 #[sqlx(type_name = "text", rename_all = "snake_case")]
 pub enum ResourcePoolBackendKind {
     /// Allocate from the resource pool integrated with the `nico-api` database backend.
     Integrated,
-    /// Allocate through a remote gRPC provider once remote activation is supported.
+    /// Use the gRPC provider binding and its independently committed allocations.
     Grpc,
+    /// Allocate through the in-process PostgreSQL provider.
+    Postgres,
+}
+
+impl ResourcePoolBackendKind {
+    /// Returns whether this backend reserves values independently of the Core entity transaction.
+    pub fn uses_provider(self) -> bool {
+        match self {
+            Self::Integrated => false,
+            Self::Grpc | Self::Postgres => true,
+        }
+    }
 }
 
 /// `ResourcePoolValueDomain` identifies the family of values a pool allocates.

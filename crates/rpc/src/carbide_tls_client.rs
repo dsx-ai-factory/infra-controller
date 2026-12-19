@@ -257,6 +257,11 @@ impl CarbideClientConfig {
         }
     }
 
+    /// The configured request timeout, or the default client ceiling.
+    pub fn effective_request_timeout(&self) -> Duration {
+        self.request_timeout.unwrap_or(REQUEST_TIMEOUT)
+    }
+
     /// Restores server-certificate validation on a config built without a
     /// client certificate.
     ///
@@ -715,10 +720,7 @@ impl<'a> CarbideTlsClient<'a> {
             hyper_client,
             self.carbide_client_config.node_token_provider.clone(),
         );
-        let request_timeout = self
-            .carbide_client_config
-            .request_timeout
-            .unwrap_or(REQUEST_TIMEOUT);
+        let request_timeout = self.carbide_client_config.effective_request_timeout();
         let hyper_client =
             crate::grpc_client_tracing::traced_transport(hyper_client, request_timeout);
 
@@ -928,10 +930,7 @@ impl<'a> CarbideTlsClient<'a> {
             .pool_max_idle_per_host(2)
             .timer(TokioTimer::new())
             .build(connector);
-        let request_timeout = self
-            .carbide_client_config
-            .request_timeout
-            .unwrap_or(REQUEST_TIMEOUT);
+        let request_timeout = self.carbide_client_config.effective_request_timeout();
         let hyper_client =
             crate::grpc_client_tracing::traced_transport(hyper_client, request_timeout);
 

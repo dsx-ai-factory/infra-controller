@@ -19,7 +19,7 @@
 
 use std::time::{Duration, Instant};
 
-use bmc_platform::{AuthError, Capability, PlatformError};
+use bmc_platform::{AuthError, Capability, IpAddressFamily, PlatformError};
 
 use super::UEFI_PASSWORD;
 use crate::checks::apply::lift_lockdown;
@@ -147,7 +147,11 @@ async fn reset_bios(cx: &CheckCx<'_>) -> Step {
     let status = cx
         .read_back(&outcome, Effect::OnRestart, async || {
             match bios
-                .status(&inputs.bios_profile, boot_interface.as_ref())
+                .status_for_family(
+                    &inputs.bios_profile,
+                    boot_interface.as_ref(),
+                    IpAddressFamily::Ipv4,
+                )
                 .await
             {
                 Ok(status) => Attempt::Done(status),

@@ -708,3 +708,13 @@ func TestAllUnitsStops(t *testing.T) {
 		}
 	})
 }
+
+func TestSnapshotUnitsKeepsTheRejectedMetadata(t *testing.T) {
+	failed := page("s1", 5, "", "a")
+	failed.r.LastAttemptSucceeded, failed.r.LastAttemptError = new(false), new("REST total changed during paging")
+	p := &scripted{next: pages(failed)}
+	units, meta, err := probe.SnapshotUnits(context.Background(), p, time.Now().Add(time.Hour), hosts)
+	if text(err) != "unavailable latest source attempt did not succeed" || units != nil || meta.SnapshotID != "s1" || meta.LastAttemptError == nil {
+		t.Fatalf("err=%q units=%v meta=%+v", text(err), units, meta)
+	}
+}

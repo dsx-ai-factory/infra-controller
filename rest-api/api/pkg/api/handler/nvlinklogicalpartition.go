@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strconv"
@@ -206,6 +207,7 @@ func (cibph CreateNVLinkLogicalPartitionHandler) Handle(c echo.Context) error {
 			tx,
 			cdbm.NVLinkLogicalPartitionCreateInput{
 				Name:        apiRequest.Name,
+				Labels:      apiRequest.Labels,
 				Description: apiRequest.Description,
 				TenantOrg:   org,
 				SiteID:      site.ID,
@@ -353,7 +355,8 @@ func NewGetAllNVLinkLogicalPartitionHandler(dbSession *cdb.Session, tc temporalC
 // @Produce json
 // @Security ApiKeyAuth
 // @Param org path string true "Name of NGC organization"
-// @Param siteId query string true "ID of Site"
+// @Param siteId query string false "ID of Site"
+// @Param name query []string false "Filter by name; repeated values are ORed" collectionFormat(multi)
 // @Param status query string false "Filter by status" e.g. 'Pending', 'Error'"
 // @Param query query string false "Query input for full text search"
 // @Param includeRelation query []string false "Related entities to include in response e.g. 'InfrastructureProvider', 'Tenant'" collectionFormat(multi)
@@ -392,9 +395,27 @@ func (gaibph GetAllNVLinkLogicalPartitionHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusForbidden, "User does not have Tenant Admin role with org", nil)
 	}
 
-	// Validate pagination request
+	apiRequest := model.APINVLinkLogicalPartitionGetAllRequest{}
 	pageRequest := pagination.PageRequest{}
-	err = c.Bind(&pageRequest)
+	err = common.ValidateKnownQueryParams(c.QueryParams(), apiRequest, pageRequest)
+	if err != nil {
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, err.Error(), nil)
+	}
+
+	err = (&echo.DefaultBinder{}).BindQueryParams(c, &apiRequest)
+	if err != nil {
+		logger.Warn().Err(err).Msg("error binding query parameters into API model")
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Failed to parse request query parameters", nil)
+	}
+
+	verr := apiRequest.Validate()
+	if verr != nil {
+		logger.Warn().Err(verr).Msg("error validating query parameters")
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Failed to validate request query parameters", verr)
+	}
+
+	// Validate pagination request
+	err = (&echo.DefaultBinder{}).BindQueryParams(c, &pageRequest)
 	if err != nil {
 		logger.Warn().Err(err).Msg("error binding pagination request data into API model")
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Failed to parse request pagination data", nil)
@@ -418,16 +439,18 @@ func (gaibph GetAllNVLinkLogicalPartitionHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve tenant for org", nil)
 	}
 
+	filter := cdbm.NVLinkLogicalPartitionFilterInput{
+		TenantIDs: []uuid.UUID{tenant.ID},
+	}
+
 	// Get site ID from query param
-	var siteIDs []uuid.UUID
-	siteIDStr := c.QueryParam("siteId")
-	if siteIDStr != "" {
-		site, err := common.GetSiteFromIDString(ctx, nil, siteIDStr, gaibph.dbSession)
+	if apiRequest.SiteID != "" {
+		site, err := common.GetSiteFromIDString(ctx, nil, apiRequest.SiteID, gaibph.dbSession)
 		if err != nil {
 			logger.Warn().Err(err).Msg("error getting site in request")
 			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Failed to retrieve Site specified in query param, invalid ID or DB error", nil)
 		}
-		siteIDs = append(siteIDs, site.ID)
+		filter.SiteIDs = []uuid.UUID{site.ID}
 
 		// Check Site association with Tenant
 		err = common.ValidateTenantSiteAccess(ctx, nil, gaibph.dbSession, tenant, site.ID)
@@ -440,83 +463,44 @@ func (gaibph GetAllNVLinkLogicalPartitionHandler) Handle(c echo.Context) error {
 		}
 	}
 
-	// Get and validate includeRelation params
-	qParams := c.QueryParams()
-	qIncludeRelations, errMsg := common.GetAndValidateQueryRelations(qParams, cdbm.NVLinkLogicalPartitionRelatedEntities)
-	if errMsg != "" {
-		logger.Warn().Msg(errMsg)
-		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, errMsg, nil)
-	}
-
 	// Get query text for full text search from query param
 	searchQuery := common.GetSearchQuery(c)
 	if searchQuery != nil {
 		cotel.SetAttribute(handlerSpan, attribute.String("query", *searchQuery))
+		filter.SearchQuery = searchQuery
 	}
 
-	// Get status from query param
-	var statuses []string
+	if apiRequest.Status != "" {
+		cotel.SetAttribute(handlerSpan, attribute.String("status", apiRequest.Status))
+		filter.Statuses = []string{apiRequest.Status}
+	}
 
-	statusQuery := c.QueryParam("status")
-	if statusQuery != "" {
-		cotel.SetAttribute(handlerSpan, attribute.String("status", statusQuery))
-		_, ok := cdbm.NVLinkLogicalPartitionStatusMap[cdbm.NVLinkLogicalPartitionStatus(statusQuery)]
-		if !ok {
-			logger.Warn().Msgf("invalid value in status query: %v", statusQuery)
-			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Invalid Status value in query", nil)
+	var names []string
+	for _, name := range apiRequest.Name {
+		if name != "" {
+			names = append(names, name)
 		}
-		statuses = append(statuses, statusQuery)
+	}
+	if len(names) > 0 {
+		cotel.SetAttribute(handlerSpan, attribute.StringSlice("name", names))
+		filter.Names = names
 	}
 
-	// Check `includeInterfaces` in query
-	includeInterfaces := false
-	qin := c.QueryParam("includeInterfaces")
-	if qin != "" {
-		includeInterfaces, err = strconv.ParseBool(qin)
-		if err != nil {
-			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Invalid value specified for `includeInterfaces` query param", err)
-		}
-		cotel.SetAttribute(handlerSpan, attribute.Bool("includeInterfaces", includeInterfaces))
-	}
-
-	// Check `includeVpcs` in query
-	includeVpcs := false
-	qvp := c.QueryParam("includeVpcs")
-	if qvp != "" {
-		includeVpcs, err = strconv.ParseBool(qvp)
-		if err != nil {
-			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Invalid value specified for `includeVpcs` query param", err)
-		}
-		cotel.SetAttribute(handlerSpan, attribute.Bool("includeVpcs", includeVpcs))
-	}
-
-	// Check `includeStats` in query
-	includeStats := false
-	qinlps := c.QueryParam("includeStats")
-	if qinlps != "" {
-		includeStats, err = strconv.ParseBool(qinlps)
-		if err != nil {
-			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Invalid value specified for `includeStats` query param", nil)
-		}
-		cotel.SetAttribute(handlerSpan, attribute.Bool("includeStats", includeStats))
-	}
+	cotel.SetAttribute(handlerSpan, attribute.Bool("includeInterfaces", apiRequest.IncludeInterfaces))
+	cotel.SetAttribute(handlerSpan, attribute.Bool("includeVpcs", apiRequest.IncludeVpcs))
+	cotel.SetAttribute(handlerSpan, attribute.Bool("includeStats", apiRequest.IncludeStats))
 
 	nvllpDAO := cdbm.NewNVLinkLogicalPartitionDAO(gaibph.dbSession)
 	nvllps, total, err := nvllpDAO.GetAll(
 
 		ctx,
 		nil,
-		cdbm.NVLinkLogicalPartitionFilterInput{
-			SiteIDs:     siteIDs,
-			TenantIDs:   []uuid.UUID{tenant.ID},
-			Statuses:    statuses,
-			SearchQuery: searchQuery,
-		},
+		filter,
 		cdbp.PageInput{Offset: pageRequest.Offset,
 			Limit:   pageRequest.Limit,
 			OrderBy: pageRequest.OrderBy,
 		},
-		qIncludeRelations,
+		apiRequest.IncludeRelation,
 	)
 	if err != nil {
 		logger.Error().Err(err).Msg("error getting NVLink Logical Partitions from db")
@@ -529,7 +513,7 @@ func (gaibph GetAllNVLinkLogicalPartitionHandler) Handle(c echo.Context) error {
 	}
 
 	nvlifcMap := map[uuid.UUID][]cdbm.NVLinkInterface{}
-	if includeInterfaces {
+	if apiRequest.IncludeInterfaces {
 		nvlifcDAO := cdbm.NewNVLinkInterfaceDAO(gaibph.dbSession)
 		dbnvlifcs, _, err := nvlifcDAO.GetAll(ctx, nil, cdbm.NVLinkInterfaceFilterInput{NVLinkLogicalPartitionIDs: nvllpIDs}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, []string{})
 		if err != nil {
@@ -544,7 +528,7 @@ func (gaibph GetAllNVLinkLogicalPartitionHandler) Handle(c echo.Context) error {
 	}
 
 	vpcMap := map[uuid.UUID][]cdbm.Vpc{}
-	if includeVpcs {
+	if apiRequest.IncludeVpcs {
 		vpcDAO := cdbm.NewVpcDAO(gaibph.dbSession)
 		dbvpc, _, err := vpcDAO.GetAll(ctx, nil, cdbm.VpcFilterInput{NVLinkLogicalPartitionIDs: nvllpIDs}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, []string{})
 		if err != nil {
@@ -563,7 +547,7 @@ func (gaibph GetAllNVLinkLogicalPartitionHandler) Handle(c echo.Context) error {
 
 	// Get NVLinkLogicalPartition stats if requested
 	var nvllpStats map[uuid.UUID]*model.APINVLinkLogicalPartitionStats
-	if includeStats {
+	if apiRequest.IncludeStats {
 		nvllpStats, err = common.GetNVLinkLogicalPartitionCountStats(ctx, nil, gaibph.dbSession, logger, nvllpIDs)
 		if err != nil {
 			logger.Error().Err(err).Msg("error retrieving NVLinkLogicalPartition stats from DB")
@@ -604,7 +588,7 @@ func (gaibph GetAllNVLinkLogicalPartitionHandler) Handle(c echo.Context) error {
 		}
 		apiNVLinkLogicalPartition := model.NewAPINVLinkLogicalPartition(&curnvllp, curnvpc, curnvllifcs, ssdMap[nvllp.ID.String()])
 		// Add NVLinkLogicalPartition stats if requested
-		if includeStats {
+		if apiRequest.IncludeStats {
 			curnvllpStats, ok := nvllpStats[nvllp.ID]
 			if !ok {
 				curnvllpStats = model.NewAPINVLinkLogicalPartitionStats()
@@ -941,6 +925,10 @@ func (uibph UpdateNVLinkLogicalPartitionHandler) Handle(c echo.Context) error {
 		needsUpdate = true
 	}
 
+	if apiRequest.Labels != nil && !maps.Equal(apiRequest.Labels, nvllp.Labels) {
+		needsUpdate = true
+	}
+
 	// get status details for the response
 	sdDAO := cdbm.NewStatusDetailDAO(uibph.dbSession)
 	ssds, _, err := sdDAO.GetAll(ctx, nil, cdbm.StatusDetailFilterInput{EntityIDs: []string{nvllp.ID.String()}}, cdbp.PageInput{Limit: cutil.GetPtr(pagination.MaxPageSize)})
@@ -991,6 +979,7 @@ func (uibph UpdateNVLinkLogicalPartitionHandler) Handle(c echo.Context) error {
 			cdbm.NVLinkLogicalPartitionUpdateInput{
 				NVLinkLogicalPartitionID: nvllpID,
 				Name:                     apiRequest.Name,
+				Labels:                   apiRequest.Labels,
 				Description:              apiRequest.Description,
 			},
 		)

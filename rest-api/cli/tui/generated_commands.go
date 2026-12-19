@@ -89,6 +89,8 @@ func appendGeneratedCommandInfos(commands []Command, infos []appcli.GeneratedCom
 	return append(commands, generated...)
 }
 
+// runGeneratedTUICommand resolves interactive input before invoking the generated
+// CLI, preserving the boundary between options and resource IDs.
 func runGeneratedTUICommand(s *Session, info appcli.GeneratedCommandInfo, args []string) error {
 	if s == nil || s.Client == nil {
 		return fmt.Errorf("interactive session client is required")
@@ -157,7 +159,13 @@ func runGeneratedTUICommand(s *Session, info appcli.GeneratedCommandInfo, args [
 		!hasGeneratedOption(info, flagArgs, "all", "page-number", "page-size") {
 		flagArgs = append(flagArgs, "--all")
 	}
-	preparedArgs := append(flagArgs, positionalArgs...)
+	preparedArgs := flagArgs
+	if len(positionalArgs) > 0 {
+		// Resolved IDs can begin with a dash, including IDs supplied by a picker.
+		// The second CLI parse must not interpret them as options.
+		preparedArgs = append(preparedArgs, "--")
+		preparedArgs = append(preparedArgs, positionalArgs...)
+	}
 
 	if info.Method != http.MethodGet && !confirmed {
 		ok, confirmErr := confirmGeneratedCommand(info)
@@ -493,7 +501,7 @@ func generatedCommandRequiresSiteScope(
 ) bool {
 	resource, _, _ := strings.Cut(info.Name, " ")
 	switch resource {
-	case "domain", "rack", "rule", "task-run", "tray":
+	case "domain", "dpu-machine", "rack", "rule", "task-run", "tray":
 		// Guided forms and scalar body flags need a persisted scope so their
 		// resource selectors use the correct Site. Opaque JSON already
 		// carries its own siteId and remains an explicit escape hatch unless

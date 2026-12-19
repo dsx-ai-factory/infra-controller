@@ -17,6 +17,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	dbquery "github.com/NVIDIA/infra-controller/rest-api/flow/internal/db/query"
+	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/nicoapi"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/operation"
 	taskcommon "github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/common"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/operations"
@@ -27,7 +28,6 @@ import (
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/location"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/inventoryobjects/bmc"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/inventoryobjects/component"
-	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/inventoryobjects/nvldomain"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/inventoryobjects/rack"
 	pb "github.com/NVIDIA/infra-controller/rest-api/flow/pkg/proto/v1"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/types"
@@ -563,7 +563,6 @@ func TestBMCFrom(t *testing.T) {
 }
 
 func TestComponentConverter(t *testing.T) {
-	domainID := uuid.New()
 	observedAt := time.Date(2026, time.September, 28, 12, 0, 0, 0, time.UTC)
 	health := &types.HealthReport{
 		Source:     "aggregate-host-health",
@@ -582,9 +581,8 @@ func TestComponentConverter(t *testing.T) {
 			TrayIndex: 12,
 			HostID:    0,
 		},
-		BmcsByType:  make(map[devicetypes.BMCType][]bmc.BMC),
-		NVLDomainID: domainID,
-		Health:      health,
+		BmcsByType: make(map[devicetypes.BMCType][]bmc.BMC),
+		Health:     health,
 	}
 
 	sharedP := pb.Component{
@@ -605,7 +603,6 @@ func TestComponentConverter(t *testing.T) {
 		},
 		Bmcs:           make([]*pb.BMCInfo, 0),
 		ComponentId:    shared.ComponentID,
-		NvlDomainId:    &pb.UUID{Id: domainID.String()},
 		RackExternalId: shared.RackExternalID,
 		Health: &pb.HealthReport{
 			Source:     health.Source,
@@ -640,12 +637,6 @@ func TestComponentConverter(t *testing.T) {
 			},
 			wantErr: "component info.id",
 		},
-		"malformed domain ID": {
-			sourceP: &pb.Component{
-				NvlDomainId: &pb.UUID{Id: "not-a-uuid"},
-			},
-			wantErr: "component nvl_domain_id",
-		},
 	}
 
 	for name, testCase := range testCases {
@@ -663,31 +654,98 @@ func TestComponentConverter(t *testing.T) {
 	}
 }
 
-func TestNVLinkDomainFromInventory(t *testing.T) {
+func TestNVLinkDomainTo(t *testing.T) {
+	deletedAt := time.Date(2026, time.December, 13, 9, 0, 0, 0, time.UTC)
+	domain := &nicoapi.NVLinkDomain{
+		ID:          "group-01",
+		RackGroupID: "group-01",
+		Name:        new("domain-a"),
+		Members: []nicoapi.NVLinkDomainMember{
+			{RackIndex: 1, SlotIndex: 2, ComponentType: "Compute", ComponentID: new("a")},
+			{RackIndex: 1, SlotIndex: 3, ComponentType: "Compute"},
+		},
+		LifecycleState:      new("error"),
+		LifecycleError:      new("cause"),
+		DeletionRequestedAt: &deletedAt,
+	}
+	components := []*component.Component{
+		{ComponentID: "a", Status: &types.ComponentOperationStatus{Phase: types.PhaseReady}},
+		{ComponentID: "b", Status: &types.ComponentOperationStatus{Phase: types.PhaseInUse}},
+	}
 	for _, tc := range []struct {
-		name, otherProfile, domainName string
-		topology                       *string
+		name           string
+		withComponents bool
+		wantComponents []string
 	}{
-		{name: "common topology", otherProfile: "GB200_NVL72R1_C2G4_SMC", topology: new("GB200_NVL72R1_C2G4")},
-		{name: "inconsistent topology", otherProfile: "GB300_NVL72R1_C2G4_SMC", domainName: "group-name"},
+		{name: "without components"},
+		{name: "with components", withComponents: true, wantComponents: []string{"a", "b"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cluster := uuid.New()
-			domain := &nvldomain.NVLDomain{Identifier: identifier.Identifier{ID: uuid.New(), ExternalID: "group-01", Name: tc.domainName}, NMXCClusterID: &cluster}
-			racks := []*rack.Rack{
-				{ExternalID: "rack-a", RackProfileID: new("GB200_NVL72R1_C2G4_NVIDIA"), OperationStatus: types.PhaseReady, Components: []component.Component{{ComponentID: "a"}}},
-				{ExternalID: "rack-b", RackProfileID: &tc.otherProfile, OperationStatus: types.PhaseInUse, Components: []component.Component{{ComponentID: "b"}}},
+			got := NVLinkDomainTo(domain, components, tc.withComponents)
+			assert.Equal(t, domain.ID, got.GetId())
+			assert.Equal(t, "group-01", got.GetRackGroupId())
+			assert.Equal(t, "domain-a", got.GetName())
+			assert.Equal(t, []*pb.NVLinkDomainMember{
+				{RackIndex: 1, SlotIndex: 2, ComponentType: "Compute", ComponentId: new("a")},
+				{RackIndex: 1, SlotIndex: 3, ComponentType: "Compute"},
+			}, got.GetMembers())
+			assert.Equal(t, "error", got.GetLifecycleState())
+			assert.Equal(t, "cause", got.GetLifecycleError())
+			assert.Equal(t, deletedAt, got.GetDeletionRequestedAt().AsTime())
+			assert.Equal(t, pb.Phase_PHASE_IN_USE, got.GetOperationStatus())
+			var gotComponents []string
+			for _, c := range got.GetComponents() {
+				gotComponents = append(gotComponents, c.GetComponentId())
 			}
-			got := NVLinkDomainFromInventory(domain, racks)
-			assert.Equal(t, "group-01", got.GetId())
-			assert.Equal(t, got.GetId(), got.GetRackGroupId())
-			assert.Equal(t, cluster.String(), got.GetNmxcClusterId())
-			assert.Equal(t, tc.domainName, got.GetName())
-			assert.Equal(t, tc.topology, got.Topology)
-			assert.Equal(t, pb.Phase_PHASE_IN_USE, got.OperationStatus)
-			require.Len(t, got.Components, 2)
-			assert.Equal(t, "a", got.Components[0].GetComponentId())
-			assert.Equal(t, "b", got.Components[1].GetComponentId())
+			assert.Equal(t, tc.wantComponents, gotComponents)
+		})
+	}
+}
+
+func TestNVLinkDomainClusterID(t *testing.T) {
+	cluster := "4f0e3d60-46a1-4a63-8f5e-6dd6d84bbe3c"
+	other := "7b1c3f1e-1d59-4a4e-9d55-3c2f4b7a2a10"
+	for _, tc := range []struct {
+		name     string
+		switches []string
+		observed map[string]string
+		want     string
+	}{
+		{name: "members agree", switches: []string{"s1", "s2", "s3"}, observed: map[string]string{"s1": cluster, "s2": cluster}, want: cluster},
+		{name: "no observation", switches: []string{"s1"}, observed: map[string]string{}},
+		{name: "members disagree", switches: []string{"s1", "s2"}, observed: map[string]string{"s1": cluster, "s2": other}},
+		{name: "invalid observation", switches: []string{"s1", "s2"}, observed: map[string]string{"s1": cluster, "s2": "not-a-uuid"}},
+		{name: "non-member observation", switches: []string{"s1"}, observed: map[string]string{"s1": cluster, "s9": other}, want: cluster},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := NVLinkDomainClusterID("domain-1", tc.switches, tc.observed)
+			if tc.want == "" {
+				assert.Nil(t, got)
+			} else {
+				assert.Equal(t, &tc.want, got)
+			}
+		})
+	}
+}
+
+func TestNVLinkDomainTopology(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		profiles []string
+		want     string
+	}{
+		{name: "racks agree", profiles: []string{"GB200_NVL72R1_C2G4_WIWYNN", "GB200_NVL72R1_C2G4_SMC"}, want: "GB200_NVL72R1_C2G4"},
+		{name: "no rack"},
+		{name: "racks disagree", profiles: []string{"GB200_NVL72R1_C2G4_WIWYNN", "GB300_NVL72R1_C2G4_WIWYNN"}},
+		{name: "profile without topology", profiles: []string{"GB200_NVL72R1_C2G4_WIWYNN", "NVL72"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := NVLinkDomainTopology(tc.profiles)
+			if tc.want == "" {
+				assert.Nil(t, got)
+			} else {
+				assert.Equal(t, &tc.want, got)
+			}
 		})
 	}
 }
@@ -712,7 +770,6 @@ func TestRackTopology(t *testing.T) {
 }
 
 func TestRackConverter(t *testing.T) {
-	domainID := uuid.New()
 	observedAt := time.Date(2026, time.September, 28, 12, 0, 0, 0, time.UTC)
 	health := &types.HealthReport{
 		Source:     "rack-aggregate-health",
@@ -730,7 +787,6 @@ func TestRackConverter(t *testing.T) {
 			Position:   "Row 12",
 		},
 		Components:      make([]component.Component, 0),
-		NVLDomainID:     domainID,
 		OperationStatus: types.PhaseError,
 		Health:          health,
 	}
@@ -751,7 +807,6 @@ func TestRackConverter(t *testing.T) {
 			Position:   shared.Loc.Position,
 		},
 		Components:      make([]*pb.Component, 0),
-		NvlDomainIds:    []*pb.UUID{{Id: domainID.String()}},
 		ExternalId:      shared.ExternalID,
 		OperationStatus: pb.Phase_PHASE_ERROR,
 		Health: &pb.HealthReport{
@@ -788,15 +843,6 @@ func TestRackConverter(t *testing.T) {
 			},
 			wantErr: "rack info.id",
 		},
-		"mixed valid and malformed domain IDs": {
-			sourceP: &pb.Rack{
-				NvlDomainIds: []*pb.UUID{
-					{Id: domainID.String()},
-					{Id: "not-a-uuid"},
-				},
-			},
-			wantErr: "rack nvl_domain_ids entry 1",
-		},
 		"malformed nested component ID": {
 			sourceP: &pb.Rack{
 				Components: []*pb.Component{
@@ -820,40 +866,6 @@ func TestRackConverter(t *testing.T) {
 			assert.Equal(t, testCase.convertedP, RackTo(testCase.source))
 		})
 	}
-}
-
-func TestRackConverterPropagatesDomainToNestedComponents(t *testing.T) {
-	domainID := uuid.New()
-	explicitComponentDomainID := uuid.New()
-	componentID := uuid.New()
-
-	fromProto, err := RackFrom(&pb.Rack{
-		Info:         &pb.DeviceInfo{Id: UUIDTo(uuid.New())},
-		NvlDomainIds: UUIDsTo([]uuid.UUID{domainID, uuid.New()}),
-		Components: []*pb.Component{
-			{Info: &pb.DeviceInfo{Id: UUIDTo(componentID)}},
-			{
-				Info:        &pb.DeviceInfo{Id: UUIDTo(uuid.New())},
-				NvlDomainId: UUIDTo(explicitComponentDomainID),
-			},
-		},
-	})
-	require.NoError(t, err)
-	require.Len(t, fromProto.Components, 2)
-	assert.Equal(t, domainID, fromProto.NVLDomainID)
-	assert.Equal(t, domainID, fromProto.Components[0].NVLDomainID)
-	assert.Equal(t, explicitComponentDomainID, fromProto.Components[1].NVLDomainID)
-
-	toProto := RackTo(&rack.Rack{
-		NVLDomainID: domainID,
-		Components: []component.Component{
-			{Info: deviceinfo.DeviceInfo{ID: componentID}},
-			{NVLDomainID: explicitComponentDomainID},
-		},
-	})
-	require.Len(t, toProto.GetComponents(), 2)
-	assert.Equal(t, domainID.String(), toProto.GetComponents()[0].GetNvlDomainId().GetId())
-	assert.Equal(t, explicitComponentDomainID.String(), toProto.GetComponents()[1].GetNvlDomainId().GetId())
 }
 
 func TestOrderByTo(t *testing.T) {

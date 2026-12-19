@@ -40,6 +40,7 @@ use crate::cfg::dispatch::Dispatch;
 #[derive(Parser, Debug, Dispatch)]
 pub(crate) enum Cmd {
     #[clap(about = "Display instance information")]
+    #[command(defer = crate::cfg::cli_options::show_sort_by)]
     Show(show::Args),
     #[clap(about = "Reboot instance, potentially applying firmware updates")]
     Reboot(reboot::Args),

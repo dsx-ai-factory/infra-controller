@@ -8,7 +8,7 @@ NVIDIA Infra Controller v0.2 made the project available as open-source software 
 
 ### APIs and orchestration
 
-- The REST API supports external identity providers for JWT authentication and batch instance creation through `/nico/instance/batch`.
+- The REST API supports external identity providers for JWT authentication and batch instance creation through [`POST /v2/org/{org}/carbide/instance/batch`](https://github.com/NVIDIA/infra-controller-rest/blob/v1.0.2/openapi/spec.yaml#L5579).
 - Instances can be rebooted by `instance_id` as well as `machine_id`.
 - State handling is split between a `PeriodicEnqueuer`, which schedules work for managed resources, and a `StateProcessor`, which dequeues and runs state handlers.
 - State handlers are rescheduled immediately after a `Transition` outcome or a detected DPU version change, reducing waits for transitions such as `WaitingForNetworkConfig` by up to 30 seconds.
@@ -22,6 +22,6 @@ NVIDIA Infra Controller v0.2 made the project available as open-source software 
 
 ### Platform update and bug fix
 
-The Go toolchain was updated to v1.25.4 and `nv-redfish` to v0.1.3. The `nv-redfish` update fixes a critical BMC cache bug that caused repeated cache misses and prevented health-monitor rediscovery.
+The REST API updated its Go toolchain to v1.25.4. Core updated `nv-redfish` to v0.1.3. The `nv-redfish` update fixes a critical BMC cache bug that caused repeated cache misses and prevented health-monitor rediscovery.
 
 <Button large intent="primary" rightIcon="arrow-right" href="/infra-controller/documentation/getting-started/quick-start-guide">Deploy NVIDIA Infra Controller</Button>

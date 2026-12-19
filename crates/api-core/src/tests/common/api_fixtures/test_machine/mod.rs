@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use carbide_utils::redfish::BmcAccessInfo;
 use carbide_uuid::machine::{MachineId, MachineIdSubtypeTrait};
-use db::db_read::DbReader;
+use db::db_read::{AsDbReader, DbReader};
 use model::machine::{Machine, ManagedHostState};
 use rpc::forge::forge_server::Forge;
 use tonic::Request;
@@ -79,14 +79,15 @@ where
         )
     }
 
-    pub(in crate::tests) async fn bmc_access<DB>(&self, db: &mut DB) -> BmcAccessInfo
-    where
-        for<'db> &'db mut DB: DbReader<'db>,
-    {
-        let addr = self.db_machine(&mut *db).await.bmc_addr().unwrap();
-        db::machine_interface::lookup_bmc_access_info(db, addr.ip(), Some(addr.port()))
-            .await
-            .unwrap()
+    pub(in crate::tests) async fn bmc_access<DB: AsDbReader>(&self, db: &mut DB) -> BmcAccessInfo {
+        let addr = self.db_machine(db.as_db_reader()).await.bmc_addr().unwrap();
+        db::machine_interface::lookup_bmc_access_info(
+            db.as_db_reader(),
+            addr.ip(),
+            Some(addr.port()),
+        )
+        .await
+        .unwrap()
     }
 
     pub(in crate::tests) async fn first_interface(

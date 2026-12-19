@@ -47,8 +47,24 @@ async fn async_main() -> eyre::Result<()> {
 
     match sub_cmd {
         Command::Migrate(m) => {
+            if let Some(inventory_path) = m.resource_pool_config {
+                // Use the provider datastore with SQLx's connection defaults.
+                // Core's mounted CA override applies only to Core migrations.
+                let datastore = m.resource_pool_datastore.as_deref().ok_or_else(|| {
+                    eyre::eyre!("--resource-pool-config requires --resource-pool-datastore")
+                })?;
+                let options = carbide_api_core::cfg::postgres_connect_options(datastore)?;
+                return carbide_api_core::cfg::resource_pool::initialize_postgres(
+                    options,
+                    &inventory_path,
+                )
+                .await;
+            }
             tracing::info!("Running migrations");
-            let mut pg_connection_options = postgres_connect_options(&m.datastore)?;
+            let datastore = m.datastore.as_deref().ok_or_else(|| {
+                eyre::eyre!("core migrations require --datastore or DATABASE_URL")
+            })?;
+            let mut pg_connection_options = postgres_connect_options(datastore)?;
             let root_cafile_path = Path::new("/var/run/secrets/spiffe.io/ca.crt");
             if root_cafile_path.exists() {
                 tracing::info!("using TLS for postgres connection.");

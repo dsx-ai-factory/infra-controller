@@ -219,6 +219,7 @@ type InterfaceUpdateInput struct {
 	SecondaryVpcPrefixID *uuid.UUID
 	Device               *string
 	DeviceInstance       *int
+	IsPhysical           *bool
 	VirtualFunctionID    *int
 	RequestedIpAddress   *string
 	InlineRoutingProfile *InterfaceInlineRoutingProfile
@@ -243,6 +244,8 @@ type InterfaceFilterInput struct {
 	IsPhysical        *bool
 	Statuses          []string
 	IPAddresses       []string
+	// IncludeDeleted returns soft-deleted rows in addition to active rows.
+	IncludeDeleted bool
 }
 
 // InterfaceClearInput input parameters for Clear method
@@ -252,6 +255,12 @@ type InterfaceClearInput struct {
 	SecondaryVpcPrefixID bool
 	RequestedIpAddress   bool
 	InlineRoutingProfile bool
+	MacAddress           bool
+	Device               bool
+	DeviceInstance       bool
+	VirtualFunctionID    bool
+	// Deleted clears the soft-delete timestamp.
+	Deleted bool
 }
 
 var _ bun.BeforeAppendModelHook = (*Interface)(nil)
@@ -453,6 +462,9 @@ func (ifcd InterfaceSQLDAO) GetAll(ctx context.Context, tx *db.Tx, filter Interf
 	iss := []Interface{}
 
 	query := db.GetIDB(tx, ifcd.dbSession).NewSelect().Model(&iss)
+	if filter.IncludeDeleted {
+		query = query.WhereAllWithDeleted()
+	}
 
 	query, err := ifcd.setQueryWithFilter(filter, query, interfaceDAOSpan)
 	if err != nil {
@@ -538,6 +550,10 @@ func (ifcd InterfaceSQLDAO) Update(ctx context.Context, tx *db.Tx, input Interfa
 		updatedFields = append(updatedFields, "device_instance")
 	}
 
+	if input.IsPhysical != nil {
+		is.IsPhysical = *input.IsPhysical
+		updatedFields = append(updatedFields, "is_physical")
+	}
 	if input.VirtualFunctionID != nil {
 		is.VirtualFunctionID = input.VirtualFunctionID
 		updatedFields = append(updatedFields, "virtual_function_id")
@@ -757,11 +773,35 @@ func (ifcd InterfaceSQLDAO) Clear(ctx context.Context, tx *db.Tx, input Interfac
 		i.InlineRoutingProfile = nil
 		updatedFields = append(updatedFields, "inline_routing_profile")
 	}
+	if input.MacAddress {
+		i.MacAddress = nil
+		updatedFields = append(updatedFields, "mac_address")
+	}
+	if input.Device {
+		i.Device = nil
+		updatedFields = append(updatedFields, "device")
+	}
+	if input.DeviceInstance {
+		i.DeviceInstance = nil
+		updatedFields = append(updatedFields, "device_instance")
+	}
+	if input.VirtualFunctionID {
+		i.VirtualFunctionID = nil
+		updatedFields = append(updatedFields, "virtual_function_id")
+	}
+	if input.Deleted {
+		i.Deleted = nil
+		updatedFields = append(updatedFields, "deleted")
+	}
 
 	if len(updatedFields) > 0 {
 		updatedFields = append(updatedFields, "updated")
 
-		_, err := db.GetIDB(tx, ifcd.dbSession).NewUpdate().Model(i).Column(updatedFields...).Where("id = ?", input.InterfaceID).Exec(ctx)
+		query := db.GetIDB(tx, ifcd.dbSession).NewUpdate().Model(i).Column(updatedFields...).Where("id = ?", input.InterfaceID)
+		if input.Deleted {
+			query = query.WhereAllWithDeleted()
+		}
+		_, err := query.Exec(ctx)
 		if err != nil {
 			return nil, err
 		}

@@ -15,10 +15,12 @@
  * limitations under the License.
  */
 
+use std::str::FromStr;
+
 use axum::body::Body;
 use carbide_uuid::rack::RackProfileId;
 use db::health_history::HealthHistoryTableId;
-use health_report::HealthReport;
+use health_report::{HealthProbeAlert, HealthProbeId, HealthReport};
 use http_body_util::BodyExt;
 use hyper::http::{Method, StatusCode};
 use model::test_support::power_shelf_config;
@@ -565,7 +567,7 @@ async fn test_health_history_pages(pool: sqlx::PgPool) {
 
     // Seed one health-history record per object directly through the persistence
     // layer (there is no controller loop in these tests) so we exercise the full
-    // read path: RPC -> handler -> fetch helper -> template.
+    // read path: handler -> fetch helper -> template.
     seed_health_history(
         &pool,
         HealthHistoryTableId::Rack,
@@ -624,20 +626,68 @@ async fn test_health_history_pages(pool: sqlx::PgPool) {
     }
 }
 
+#[crate::sqlx_test]
+async fn test_health_tab_shows_only_newest_history(pool: sqlx::PgPool) {
+    let env = TestEnv::new(pool.clone()).await;
+    let app = make_test_app(&env.test_harness);
+    let switch_id = env.test_harness.create_switch(1, 1).await.id.to_string();
+
+    let detail_path = format!("/admin/switch/{switch_id}");
+    let history_path = format!("{detail_path}/health-history");
+    let seed = async |index: usize| {
+        seed_health_history(
+            &pool,
+            HealthHistoryTableId::Switch,
+            &switch_id,
+            &format!("web-switch-history-{index:02}"),
+        )
+        .await
+    };
+
+    for index in 0..20 {
+        seed(index).await;
+    }
+    let detail = get_page(&app, &detail_path).await;
+    assert!(detail.contains("web-switch-history-00"));
+    assert!(!detail.contains("most recent records"));
+
+    seed(20).await;
+    let detail = get_page(&app, &detail_path).await;
+    assert!(detail.contains("web-switch-history-20"));
+    assert!(detail.contains("web-switch-history-01"));
+    assert!(!detail.contains("web-switch-history-00"));
+    assert!(detail.contains(&format!(
+        "Showing the 20 most recent records. <a href=\"{history_path}\">View full health history</a>"
+    )));
+
+    let history = get_page(&app, &history_path).await;
+    assert!(history.contains("web-switch-history-00"));
+    assert!(history.contains("web-switch-history-20"));
+}
+
 /// Persists a single health-history record for `object_id` via the shared
-/// persistence layer, tagged with `source` so tests can assert it renders.
+/// persistence layer, tagged with `label` so tests can assert it renders.
+/// History skips a report whose alerts match the previous record, so the
+/// record also carries `label` as an alert message.
 async fn seed_health_history(
     pool: &sqlx::PgPool,
     table: HealthHistoryTableId,
     object_id: &str,
-    source: &str,
+    label: &str,
 ) {
     let report = HealthReport {
-        source: source.to_string(),
+        source: label.to_string(),
         triggered_by: None,
         observed_at: None,
         successes: vec![],
-        alerts: vec![],
+        alerts: vec![HealthProbeAlert {
+            id: HealthProbeId::from_str("WebHistoryProbe").unwrap(),
+            target: None,
+            in_alert_since: None,
+            message: label.to_string(),
+            tenant_message: None,
+            classifications: vec![],
+        }],
     };
     let mut conn = pool.acquire().await.expect("acquire db connection");
     db::health_history::persist(&mut conn, table, &object_id, &report)

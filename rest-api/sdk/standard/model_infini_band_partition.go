@@ -14,7 +14,9 @@ API version: 2.0.0
 package standard
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"time"
 )
 
@@ -24,47 +26,66 @@ var _ MappedNullable = &InfiniBandPartition{}
 // InfiniBandPartition InfiniBand Partitions are network segments utilizing InfiniBand topology
 type InfiniBandPartition struct {
 	// Unique UUID v4 identifier for the InfiniBand Partition
-	Id *string `json:"id,omitempty"`
+	Id string `json:"id"`
 	// Name of the InfiniBand Partition
-	Name *string `json:"name,omitempty"`
+	Name string `json:"name"`
 	// Description of the InfiniBand Partition
-	Description NullableString `json:"description,omitempty"`
+	Description NullableString `json:"description"`
 	// ID of the Site
-	SiteId *string `json:"siteId,omitempty"`
+	SiteId string `json:"siteId"`
 	// ID of the Tenant
-	TenantId *string `json:"tenantId,omitempty"`
+	TenantId string `json:"tenantId"`
 	// ID of the Site Controller InfiniBand partition corresponding to this InfiniBand Partition
-	ControllerIBPartitionId NullableString `json:"controllerIBPartitionId,omitempty"`
+	ControllerIBPartitionId NullableString `json:"controllerIBPartitionId"`
 	// Partition key assigned to the InfiniBand Partition
-	PartitionKey NullableString `json:"partitionKey,omitempty"`
+	PartitionKey NullableString `json:"partitionKey"`
 	// Partition name assigned to the InfiniBand Partition
-	PartitionName NullableString `json:"partitionName,omitempty"`
+	PartitionName NullableString `json:"partitionName"`
 	// Service level configured for the InfiniBand Partition
-	ServiceLevel NullableInt32 `json:"serviceLevel,omitempty"`
+	ServiceLevel NullableInt32 `json:"serviceLevel"`
 	// Rate limit configured for the InfiniBand Partition
-	RateLimit NullableFloat32 `json:"rateLimit,omitempty"`
+	RateLimit NullableFloat32 `json:"rateLimit"`
 	// MTU configured for the InfiniBand Partition
-	Mtu NullableInt32 `json:"mtu,omitempty"`
+	Mtu NullableInt32 `json:"mtu"`
 	// Whether SHARP is enabled for the InfiniBand Partition
-	EnableSharp *bool `json:"enableSharp,omitempty"`
+	EnableSharp NullableBool `json:"enableSharp"`
 	// String key-value pairs describing InfiniBand Partition labels. Up to 10 key-value pairs can be specified
-	Labels map[string]string `json:"labels,omitempty"`
+	Labels map[string]string `json:"labels"`
 	// Status of the InfiniBand Partition
-	Status *InfiniBandPartitionStatus `json:"status,omitempty"`
+	Status InfiniBandPartitionStatus `json:"status"`
 	// Chronological status history for the InfiniBand Partition
-	StatusHistory []StatusDetail `json:"statusHistory,omitempty"`
+	StatusHistory []StatusDetail `json:"statusHistory"`
 	// Date/time when the InfiniBand Partition was created
-	Created *time.Time `json:"created,omitempty"`
+	Created time.Time `json:"created"`
 	// Date/time when the InfiniBand Partition was last updated
-	Updated *time.Time `json:"updated,omitempty"`
+	Updated time.Time `json:"updated"`
 }
+
+type _InfiniBandPartition InfiniBandPartition
 
 // NewInfiniBandPartition instantiates a new InfiniBandPartition object
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewInfiniBandPartition() *InfiniBandPartition {
+func NewInfiniBandPartition(id string, name string, description NullableString, siteId string, tenantId string, controllerIBPartitionId NullableString, partitionKey NullableString, partitionName NullableString, serviceLevel NullableInt32, rateLimit NullableFloat32, mtu NullableInt32, enableSharp NullableBool, labels map[string]string, status InfiniBandPartitionStatus, statusHistory []StatusDetail, created time.Time, updated time.Time) *InfiniBandPartition {
 	this := InfiniBandPartition{}
+	this.Id = id
+	this.Name = name
+	this.Description = description
+	this.SiteId = siteId
+	this.TenantId = tenantId
+	this.ControllerIBPartitionId = controllerIBPartitionId
+	this.PartitionKey = partitionKey
+	this.PartitionName = partitionName
+	this.ServiceLevel = serviceLevel
+	this.RateLimit = rateLimit
+	this.Mtu = mtu
+	this.EnableSharp = enableSharp
+	this.Labels = labels
+	this.Status = status
+	this.StatusHistory = statusHistory
+	this.Created = created
+	this.Updated = updated
 	return &this
 }
 
@@ -76,80 +97,66 @@ func NewInfiniBandPartitionWithDefaults() *InfiniBandPartition {
 	return &this
 }
 
-// GetId returns the Id field value if set, zero value otherwise.
+// GetId returns the Id field value
 func (o *InfiniBandPartition) GetId() string {
-	if o == nil || IsNil(o.Id) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.Id
+
+	return o.Id
 }
 
-// GetIdOk returns a tuple with the Id field value if set, nil otherwise
+// GetIdOk returns a tuple with the Id field value
 // and a boolean to check if the value has been set.
 func (o *InfiniBandPartition) GetIdOk() (*string, bool) {
-	if o == nil || IsNil(o.Id) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Id, true
+	return &o.Id, true
 }
 
-// HasId returns a boolean if a field has been set.
-func (o *InfiniBandPartition) HasId() bool {
-	if o != nil && !IsNil(o.Id) {
-		return true
-	}
-
-	return false
-}
-
-// SetId gets a reference to the given string and assigns it to the Id field.
+// SetId sets field value
 func (o *InfiniBandPartition) SetId(v string) {
-	o.Id = &v
+	o.Id = v
 }
 
-// GetName returns the Name field value if set, zero value otherwise.
+// GetName returns the Name field value
 func (o *InfiniBandPartition) GetName() string {
-	if o == nil || IsNil(o.Name) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.Name
+
+	return o.Name
 }
 
-// GetNameOk returns a tuple with the Name field value if set, nil otherwise
+// GetNameOk returns a tuple with the Name field value
 // and a boolean to check if the value has been set.
 func (o *InfiniBandPartition) GetNameOk() (*string, bool) {
-	if o == nil || IsNil(o.Name) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Name, true
+	return &o.Name, true
 }
 
-// HasName returns a boolean if a field has been set.
-func (o *InfiniBandPartition) HasName() bool {
-	if o != nil && !IsNil(o.Name) {
-		return true
-	}
-
-	return false
-}
-
-// SetName gets a reference to the given string and assigns it to the Name field.
+// SetName sets field value
 func (o *InfiniBandPartition) SetName(v string) {
-	o.Name = &v
+	o.Name = v
 }
 
-// GetDescription returns the Description field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetDescription returns the Description field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *InfiniBandPartition) GetDescription() string {
-	if o == nil || IsNil(o.Description.Get()) {
+	if o == nil || o.Description.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Description.Get()
 }
 
-// GetDescriptionOk returns a tuple with the Description field value if set, nil otherwise
+// GetDescriptionOk returns a tuple with the Description field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *InfiniBandPartition) GetDescriptionOk() (*string, bool) {
@@ -159,104 +166,71 @@ func (o *InfiniBandPartition) GetDescriptionOk() (*string, bool) {
 	return o.Description.Get(), o.Description.IsSet()
 }
 
-// HasDescription returns a boolean if a field has been set.
-func (o *InfiniBandPartition) HasDescription() bool {
-	if o != nil && o.Description.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetDescription gets a reference to the given NullableString and assigns it to the Description field.
+// SetDescription sets field value
 func (o *InfiniBandPartition) SetDescription(v string) {
 	o.Description.Set(&v)
 }
 
-// SetDescriptionNil sets the value for Description to be an explicit nil
-func (o *InfiniBandPartition) SetDescriptionNil() {
-	o.Description.Set(nil)
-}
-
-// UnsetDescription ensures that no value is present for Description, not even an explicit nil
-func (o *InfiniBandPartition) UnsetDescription() {
-	o.Description.Unset()
-}
-
-// GetSiteId returns the SiteId field value if set, zero value otherwise.
+// GetSiteId returns the SiteId field value
 func (o *InfiniBandPartition) GetSiteId() string {
-	if o == nil || IsNil(o.SiteId) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.SiteId
+
+	return o.SiteId
 }
 
-// GetSiteIdOk returns a tuple with the SiteId field value if set, nil otherwise
+// GetSiteIdOk returns a tuple with the SiteId field value
 // and a boolean to check if the value has been set.
 func (o *InfiniBandPartition) GetSiteIdOk() (*string, bool) {
-	if o == nil || IsNil(o.SiteId) {
+	if o == nil {
 		return nil, false
 	}
-	return o.SiteId, true
+	return &o.SiteId, true
 }
 
-// HasSiteId returns a boolean if a field has been set.
-func (o *InfiniBandPartition) HasSiteId() bool {
-	if o != nil && !IsNil(o.SiteId) {
-		return true
-	}
-
-	return false
-}
-
-// SetSiteId gets a reference to the given string and assigns it to the SiteId field.
+// SetSiteId sets field value
 func (o *InfiniBandPartition) SetSiteId(v string) {
-	o.SiteId = &v
+	o.SiteId = v
 }
 
-// GetTenantId returns the TenantId field value if set, zero value otherwise.
+// GetTenantId returns the TenantId field value
 func (o *InfiniBandPartition) GetTenantId() string {
-	if o == nil || IsNil(o.TenantId) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.TenantId
+
+	return o.TenantId
 }
 
-// GetTenantIdOk returns a tuple with the TenantId field value if set, nil otherwise
+// GetTenantIdOk returns a tuple with the TenantId field value
 // and a boolean to check if the value has been set.
 func (o *InfiniBandPartition) GetTenantIdOk() (*string, bool) {
-	if o == nil || IsNil(o.TenantId) {
+	if o == nil {
 		return nil, false
 	}
-	return o.TenantId, true
+	return &o.TenantId, true
 }
 
-// HasTenantId returns a boolean if a field has been set.
-func (o *InfiniBandPartition) HasTenantId() bool {
-	if o != nil && !IsNil(o.TenantId) {
-		return true
-	}
-
-	return false
-}
-
-// SetTenantId gets a reference to the given string and assigns it to the TenantId field.
+// SetTenantId sets field value
 func (o *InfiniBandPartition) SetTenantId(v string) {
-	o.TenantId = &v
+	o.TenantId = v
 }
 
-// GetControllerIBPartitionId returns the ControllerIBPartitionId field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetControllerIBPartitionId returns the ControllerIBPartitionId field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *InfiniBandPartition) GetControllerIBPartitionId() string {
-	if o == nil || IsNil(o.ControllerIBPartitionId.Get()) {
+	if o == nil || o.ControllerIBPartitionId.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.ControllerIBPartitionId.Get()
 }
 
-// GetControllerIBPartitionIdOk returns a tuple with the ControllerIBPartitionId field value if set, nil otherwise
+// GetControllerIBPartitionIdOk returns a tuple with the ControllerIBPartitionId field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *InfiniBandPartition) GetControllerIBPartitionIdOk() (*string, bool) {
@@ -266,40 +240,23 @@ func (o *InfiniBandPartition) GetControllerIBPartitionIdOk() (*string, bool) {
 	return o.ControllerIBPartitionId.Get(), o.ControllerIBPartitionId.IsSet()
 }
 
-// HasControllerIBPartitionId returns a boolean if a field has been set.
-func (o *InfiniBandPartition) HasControllerIBPartitionId() bool {
-	if o != nil && o.ControllerIBPartitionId.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetControllerIBPartitionId gets a reference to the given NullableString and assigns it to the ControllerIBPartitionId field.
+// SetControllerIBPartitionId sets field value
 func (o *InfiniBandPartition) SetControllerIBPartitionId(v string) {
 	o.ControllerIBPartitionId.Set(&v)
 }
 
-// SetControllerIBPartitionIdNil sets the value for ControllerIBPartitionId to be an explicit nil
-func (o *InfiniBandPartition) SetControllerIBPartitionIdNil() {
-	o.ControllerIBPartitionId.Set(nil)
-}
-
-// UnsetControllerIBPartitionId ensures that no value is present for ControllerIBPartitionId, not even an explicit nil
-func (o *InfiniBandPartition) UnsetControllerIBPartitionId() {
-	o.ControllerIBPartitionId.Unset()
-}
-
-// GetPartitionKey returns the PartitionKey field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetPartitionKey returns the PartitionKey field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *InfiniBandPartition) GetPartitionKey() string {
-	if o == nil || IsNil(o.PartitionKey.Get()) {
+	if o == nil || o.PartitionKey.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.PartitionKey.Get()
 }
 
-// GetPartitionKeyOk returns a tuple with the PartitionKey field value if set, nil otherwise
+// GetPartitionKeyOk returns a tuple with the PartitionKey field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *InfiniBandPartition) GetPartitionKeyOk() (*string, bool) {
@@ -309,40 +266,23 @@ func (o *InfiniBandPartition) GetPartitionKeyOk() (*string, bool) {
 	return o.PartitionKey.Get(), o.PartitionKey.IsSet()
 }
 
-// HasPartitionKey returns a boolean if a field has been set.
-func (o *InfiniBandPartition) HasPartitionKey() bool {
-	if o != nil && o.PartitionKey.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetPartitionKey gets a reference to the given NullableString and assigns it to the PartitionKey field.
+// SetPartitionKey sets field value
 func (o *InfiniBandPartition) SetPartitionKey(v string) {
 	o.PartitionKey.Set(&v)
 }
 
-// SetPartitionKeyNil sets the value for PartitionKey to be an explicit nil
-func (o *InfiniBandPartition) SetPartitionKeyNil() {
-	o.PartitionKey.Set(nil)
-}
-
-// UnsetPartitionKey ensures that no value is present for PartitionKey, not even an explicit nil
-func (o *InfiniBandPartition) UnsetPartitionKey() {
-	o.PartitionKey.Unset()
-}
-
-// GetPartitionName returns the PartitionName field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetPartitionName returns the PartitionName field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *InfiniBandPartition) GetPartitionName() string {
-	if o == nil || IsNil(o.PartitionName.Get()) {
+	if o == nil || o.PartitionName.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.PartitionName.Get()
 }
 
-// GetPartitionNameOk returns a tuple with the PartitionName field value if set, nil otherwise
+// GetPartitionNameOk returns a tuple with the PartitionName field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *InfiniBandPartition) GetPartitionNameOk() (*string, bool) {
@@ -352,40 +292,23 @@ func (o *InfiniBandPartition) GetPartitionNameOk() (*string, bool) {
 	return o.PartitionName.Get(), o.PartitionName.IsSet()
 }
 
-// HasPartitionName returns a boolean if a field has been set.
-func (o *InfiniBandPartition) HasPartitionName() bool {
-	if o != nil && o.PartitionName.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetPartitionName gets a reference to the given NullableString and assigns it to the PartitionName field.
+// SetPartitionName sets field value
 func (o *InfiniBandPartition) SetPartitionName(v string) {
 	o.PartitionName.Set(&v)
 }
 
-// SetPartitionNameNil sets the value for PartitionName to be an explicit nil
-func (o *InfiniBandPartition) SetPartitionNameNil() {
-	o.PartitionName.Set(nil)
-}
-
-// UnsetPartitionName ensures that no value is present for PartitionName, not even an explicit nil
-func (o *InfiniBandPartition) UnsetPartitionName() {
-	o.PartitionName.Unset()
-}
-
-// GetServiceLevel returns the ServiceLevel field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetServiceLevel returns the ServiceLevel field value
+// If the value is explicit nil, the zero value for int32 will be returned
 func (o *InfiniBandPartition) GetServiceLevel() int32 {
-	if o == nil || IsNil(o.ServiceLevel.Get()) {
+	if o == nil || o.ServiceLevel.Get() == nil {
 		var ret int32
 		return ret
 	}
+
 	return *o.ServiceLevel.Get()
 }
 
-// GetServiceLevelOk returns a tuple with the ServiceLevel field value if set, nil otherwise
+// GetServiceLevelOk returns a tuple with the ServiceLevel field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *InfiniBandPartition) GetServiceLevelOk() (*int32, bool) {
@@ -395,40 +318,23 @@ func (o *InfiniBandPartition) GetServiceLevelOk() (*int32, bool) {
 	return o.ServiceLevel.Get(), o.ServiceLevel.IsSet()
 }
 
-// HasServiceLevel returns a boolean if a field has been set.
-func (o *InfiniBandPartition) HasServiceLevel() bool {
-	if o != nil && o.ServiceLevel.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetServiceLevel gets a reference to the given NullableInt32 and assigns it to the ServiceLevel field.
+// SetServiceLevel sets field value
 func (o *InfiniBandPartition) SetServiceLevel(v int32) {
 	o.ServiceLevel.Set(&v)
 }
 
-// SetServiceLevelNil sets the value for ServiceLevel to be an explicit nil
-func (o *InfiniBandPartition) SetServiceLevelNil() {
-	o.ServiceLevel.Set(nil)
-}
-
-// UnsetServiceLevel ensures that no value is present for ServiceLevel, not even an explicit nil
-func (o *InfiniBandPartition) UnsetServiceLevel() {
-	o.ServiceLevel.Unset()
-}
-
-// GetRateLimit returns the RateLimit field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetRateLimit returns the RateLimit field value
+// If the value is explicit nil, the zero value for float32 will be returned
 func (o *InfiniBandPartition) GetRateLimit() float32 {
-	if o == nil || IsNil(o.RateLimit.Get()) {
+	if o == nil || o.RateLimit.Get() == nil {
 		var ret float32
 		return ret
 	}
+
 	return *o.RateLimit.Get()
 }
 
-// GetRateLimitOk returns a tuple with the RateLimit field value if set, nil otherwise
+// GetRateLimitOk returns a tuple with the RateLimit field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *InfiniBandPartition) GetRateLimitOk() (*float32, bool) {
@@ -438,40 +344,23 @@ func (o *InfiniBandPartition) GetRateLimitOk() (*float32, bool) {
 	return o.RateLimit.Get(), o.RateLimit.IsSet()
 }
 
-// HasRateLimit returns a boolean if a field has been set.
-func (o *InfiniBandPartition) HasRateLimit() bool {
-	if o != nil && o.RateLimit.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetRateLimit gets a reference to the given NullableFloat32 and assigns it to the RateLimit field.
+// SetRateLimit sets field value
 func (o *InfiniBandPartition) SetRateLimit(v float32) {
 	o.RateLimit.Set(&v)
 }
 
-// SetRateLimitNil sets the value for RateLimit to be an explicit nil
-func (o *InfiniBandPartition) SetRateLimitNil() {
-	o.RateLimit.Set(nil)
-}
-
-// UnsetRateLimit ensures that no value is present for RateLimit, not even an explicit nil
-func (o *InfiniBandPartition) UnsetRateLimit() {
-	o.RateLimit.Unset()
-}
-
-// GetMtu returns the Mtu field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetMtu returns the Mtu field value
+// If the value is explicit nil, the zero value for int32 will be returned
 func (o *InfiniBandPartition) GetMtu() int32 {
-	if o == nil || IsNil(o.Mtu.Get()) {
+	if o == nil || o.Mtu.Get() == nil {
 		var ret int32
 		return ret
 	}
+
 	return *o.Mtu.Get()
 }
 
-// GetMtuOk returns a tuple with the Mtu field value if set, nil otherwise
+// GetMtuOk returns a tuple with the Mtu field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *InfiniBandPartition) GetMtuOk() (*int32, bool) {
@@ -481,73 +370,50 @@ func (o *InfiniBandPartition) GetMtuOk() (*int32, bool) {
 	return o.Mtu.Get(), o.Mtu.IsSet()
 }
 
-// HasMtu returns a boolean if a field has been set.
-func (o *InfiniBandPartition) HasMtu() bool {
-	if o != nil && o.Mtu.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetMtu gets a reference to the given NullableInt32 and assigns it to the Mtu field.
+// SetMtu sets field value
 func (o *InfiniBandPartition) SetMtu(v int32) {
 	o.Mtu.Set(&v)
 }
 
-// SetMtuNil sets the value for Mtu to be an explicit nil
-func (o *InfiniBandPartition) SetMtuNil() {
-	o.Mtu.Set(nil)
-}
-
-// UnsetMtu ensures that no value is present for Mtu, not even an explicit nil
-func (o *InfiniBandPartition) UnsetMtu() {
-	o.Mtu.Unset()
-}
-
-// GetEnableSharp returns the EnableSharp field value if set, zero value otherwise.
+// GetEnableSharp returns the EnableSharp field value
+// If the value is explicit nil, the zero value for bool will be returned
 func (o *InfiniBandPartition) GetEnableSharp() bool {
-	if o == nil || IsNil(o.EnableSharp) {
+	if o == nil || o.EnableSharp.Get() == nil {
 		var ret bool
 		return ret
 	}
-	return *o.EnableSharp
+
+	return *o.EnableSharp.Get()
 }
 
-// GetEnableSharpOk returns a tuple with the EnableSharp field value if set, nil otherwise
+// GetEnableSharpOk returns a tuple with the EnableSharp field value
 // and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *InfiniBandPartition) GetEnableSharpOk() (*bool, bool) {
-	if o == nil || IsNil(o.EnableSharp) {
+	if o == nil {
 		return nil, false
 	}
-	return o.EnableSharp, true
+	return o.EnableSharp.Get(), o.EnableSharp.IsSet()
 }
 
-// HasEnableSharp returns a boolean if a field has been set.
-func (o *InfiniBandPartition) HasEnableSharp() bool {
-	if o != nil && !IsNil(o.EnableSharp) {
-		return true
-	}
-
-	return false
-}
-
-// SetEnableSharp gets a reference to the given bool and assigns it to the EnableSharp field.
+// SetEnableSharp sets field value
 func (o *InfiniBandPartition) SetEnableSharp(v bool) {
-	o.EnableSharp = &v
+	o.EnableSharp.Set(&v)
 }
 
-// GetLabels returns the Labels field value if set, zero value otherwise.
+// GetLabels returns the Labels field value
+// If the value is explicit nil, the zero value for map[string]string will be returned
 func (o *InfiniBandPartition) GetLabels() map[string]string {
-	if o == nil || IsNil(o.Labels) {
+	if o == nil {
 		var ret map[string]string
 		return ret
 	}
+
 	return o.Labels
 }
 
-// GetLabelsOk returns a tuple with the Labels field value if set, an empty map otherwise
-// and a boolean to check if the value has been set.
+// GetLabelsOk returns a tuple with the Labels field value
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *InfiniBandPartition) GetLabelsOk() (map[string]string, bool) {
 	if o == nil || IsNil(o.Labels) {
 		return map[string]string{}, false
@@ -555,146 +421,105 @@ func (o *InfiniBandPartition) GetLabelsOk() (map[string]string, bool) {
 	return o.Labels, true
 }
 
-// HasLabels returns a boolean if a field has been set.
-func (o *InfiniBandPartition) HasLabels() bool {
-	if o != nil && !IsNil(o.Labels) {
-		return true
-	}
-
-	return false
-}
-
-// SetLabels gets a reference to the given map[string]string and assigns it to the Labels field.
+// SetLabels sets field value
 func (o *InfiniBandPartition) SetLabels(v map[string]string) {
 	o.Labels = v
 }
 
-// GetStatus returns the Status field value if set, zero value otherwise.
+// GetStatus returns the Status field value
 func (o *InfiniBandPartition) GetStatus() InfiniBandPartitionStatus {
-	if o == nil || IsNil(o.Status) {
+	if o == nil {
 		var ret InfiniBandPartitionStatus
 		return ret
 	}
-	return *o.Status
+
+	return o.Status
 }
 
-// GetStatusOk returns a tuple with the Status field value if set, nil otherwise
+// GetStatusOk returns a tuple with the Status field value
 // and a boolean to check if the value has been set.
 func (o *InfiniBandPartition) GetStatusOk() (*InfiniBandPartitionStatus, bool) {
-	if o == nil || IsNil(o.Status) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Status, true
+	return &o.Status, true
 }
 
-// HasStatus returns a boolean if a field has been set.
-func (o *InfiniBandPartition) HasStatus() bool {
-	if o != nil && !IsNil(o.Status) {
-		return true
-	}
-
-	return false
-}
-
-// SetStatus gets a reference to the given InfiniBandPartitionStatus and assigns it to the Status field.
+// SetStatus sets field value
 func (o *InfiniBandPartition) SetStatus(v InfiniBandPartitionStatus) {
-	o.Status = &v
+	o.Status = v
 }
 
-// GetStatusHistory returns the StatusHistory field value if set, zero value otherwise.
+// GetStatusHistory returns the StatusHistory field value
 func (o *InfiniBandPartition) GetStatusHistory() []StatusDetail {
-	if o == nil || IsNil(o.StatusHistory) {
+	if o == nil {
 		var ret []StatusDetail
 		return ret
 	}
+
 	return o.StatusHistory
 }
 
-// GetStatusHistoryOk returns a tuple with the StatusHistory field value if set, nil otherwise
+// GetStatusHistoryOk returns a tuple with the StatusHistory field value
 // and a boolean to check if the value has been set.
 func (o *InfiniBandPartition) GetStatusHistoryOk() ([]StatusDetail, bool) {
-	if o == nil || IsNil(o.StatusHistory) {
+	if o == nil {
 		return nil, false
 	}
 	return o.StatusHistory, true
 }
 
-// HasStatusHistory returns a boolean if a field has been set.
-func (o *InfiniBandPartition) HasStatusHistory() bool {
-	if o != nil && !IsNil(o.StatusHistory) {
-		return true
-	}
-
-	return false
-}
-
-// SetStatusHistory gets a reference to the given []StatusDetail and assigns it to the StatusHistory field.
+// SetStatusHistory sets field value
 func (o *InfiniBandPartition) SetStatusHistory(v []StatusDetail) {
 	o.StatusHistory = v
 }
 
-// GetCreated returns the Created field value if set, zero value otherwise.
+// GetCreated returns the Created field value
 func (o *InfiniBandPartition) GetCreated() time.Time {
-	if o == nil || IsNil(o.Created) {
+	if o == nil {
 		var ret time.Time
 		return ret
 	}
-	return *o.Created
+
+	return o.Created
 }
 
-// GetCreatedOk returns a tuple with the Created field value if set, nil otherwise
+// GetCreatedOk returns a tuple with the Created field value
 // and a boolean to check if the value has been set.
 func (o *InfiniBandPartition) GetCreatedOk() (*time.Time, bool) {
-	if o == nil || IsNil(o.Created) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Created, true
+	return &o.Created, true
 }
 
-// HasCreated returns a boolean if a field has been set.
-func (o *InfiniBandPartition) HasCreated() bool {
-	if o != nil && !IsNil(o.Created) {
-		return true
-	}
-
-	return false
-}
-
-// SetCreated gets a reference to the given time.Time and assigns it to the Created field.
+// SetCreated sets field value
 func (o *InfiniBandPartition) SetCreated(v time.Time) {
-	o.Created = &v
+	o.Created = v
 }
 
-// GetUpdated returns the Updated field value if set, zero value otherwise.
+// GetUpdated returns the Updated field value
 func (o *InfiniBandPartition) GetUpdated() time.Time {
-	if o == nil || IsNil(o.Updated) {
+	if o == nil {
 		var ret time.Time
 		return ret
 	}
-	return *o.Updated
+
+	return o.Updated
 }
 
-// GetUpdatedOk returns a tuple with the Updated field value if set, nil otherwise
+// GetUpdatedOk returns a tuple with the Updated field value
 // and a boolean to check if the value has been set.
 func (o *InfiniBandPartition) GetUpdatedOk() (*time.Time, bool) {
-	if o == nil || IsNil(o.Updated) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Updated, true
+	return &o.Updated, true
 }
 
-// HasUpdated returns a boolean if a field has been set.
-func (o *InfiniBandPartition) HasUpdated() bool {
-	if o != nil && !IsNil(o.Updated) {
-		return true
-	}
-
-	return false
-}
-
-// SetUpdated gets a reference to the given time.Time and assigns it to the Updated field.
+// SetUpdated sets field value
 func (o *InfiniBandPartition) SetUpdated(v time.Time) {
-	o.Updated = &v
+	o.Updated = v
 }
 
 func (o InfiniBandPartition) MarshalJSON() ([]byte, error) {
@@ -707,58 +532,103 @@ func (o InfiniBandPartition) MarshalJSON() ([]byte, error) {
 
 func (o InfiniBandPartition) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
-	if !IsNil(o.Id) {
-		toSerialize["id"] = o.Id
-	}
-	if !IsNil(o.Name) {
-		toSerialize["name"] = o.Name
-	}
-	if o.Description.IsSet() {
-		toSerialize["description"] = o.Description.Get()
-	}
-	if !IsNil(o.SiteId) {
-		toSerialize["siteId"] = o.SiteId
-	}
-	if !IsNil(o.TenantId) {
-		toSerialize["tenantId"] = o.TenantId
-	}
-	if o.ControllerIBPartitionId.IsSet() {
-		toSerialize["controllerIBPartitionId"] = o.ControllerIBPartitionId.Get()
-	}
-	if o.PartitionKey.IsSet() {
-		toSerialize["partitionKey"] = o.PartitionKey.Get()
-	}
-	if o.PartitionName.IsSet() {
-		toSerialize["partitionName"] = o.PartitionName.Get()
-	}
-	if o.ServiceLevel.IsSet() {
-		toSerialize["serviceLevel"] = o.ServiceLevel.Get()
-	}
-	if o.RateLimit.IsSet() {
-		toSerialize["rateLimit"] = o.RateLimit.Get()
-	}
-	if o.Mtu.IsSet() {
-		toSerialize["mtu"] = o.Mtu.Get()
-	}
-	if !IsNil(o.EnableSharp) {
-		toSerialize["enableSharp"] = o.EnableSharp
-	}
-	if !IsNil(o.Labels) {
-		toSerialize["labels"] = o.Labels
-	}
-	if !IsNil(o.Status) {
-		toSerialize["status"] = o.Status
-	}
-	if !IsNil(o.StatusHistory) {
-		toSerialize["statusHistory"] = o.StatusHistory
-	}
-	if !IsNil(o.Created) {
-		toSerialize["created"] = o.Created
-	}
-	if !IsNil(o.Updated) {
-		toSerialize["updated"] = o.Updated
-	}
+	toSerialize["id"] = o.Id
+	toSerialize["name"] = o.Name
+	toSerialize["description"] = o.Description.Get()
+	toSerialize["siteId"] = o.SiteId
+	toSerialize["tenantId"] = o.TenantId
+	toSerialize["controllerIBPartitionId"] = o.ControllerIBPartitionId.Get()
+	toSerialize["partitionKey"] = o.PartitionKey.Get()
+	toSerialize["partitionName"] = o.PartitionName.Get()
+	toSerialize["serviceLevel"] = o.ServiceLevel.Get()
+	toSerialize["rateLimit"] = o.RateLimit.Get()
+	toSerialize["mtu"] = o.Mtu.Get()
+	toSerialize["enableSharp"] = o.EnableSharp.Get()
+	toSerialize["labels"] = o.Labels
+	toSerialize["status"] = o.Status
+	toSerialize["statusHistory"] = o.StatusHistory
+	toSerialize["created"] = o.Created
+	toSerialize["updated"] = o.Updated
 	return toSerialize, nil
+}
+
+func (o *InfiniBandPartition) UnmarshalJSON(data []byte) (err error) {
+	varInfiniBandPartition := _InfiniBandPartition{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varInfiniBandPartition)
+
+	if err != nil {
+		return err
+	}
+
+	*o = InfiniBandPartition(varInfiniBandPartition)
+
+	return err
+}
+
+func (o *InfiniBandPartition) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"id",
+		"name",
+		"siteId",
+		"tenantId",
+		"status",
+		"statusHistory",
+		"created",
+		"updated",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into InfiniBandPartition")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["description"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "description")
+	}
+	if _, exists := allProperties["controllerIBPartitionId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "controllerIBPartitionId")
+	}
+	if _, exists := allProperties["partitionKey"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "partitionKey")
+	}
+	if _, exists := allProperties["partitionName"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "partitionName")
+	}
+	if _, exists := allProperties["serviceLevel"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "serviceLevel")
+	}
+	if _, exists := allProperties["rateLimit"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "rateLimit")
+	}
+	if _, exists := allProperties["mtu"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "mtu")
+	}
+	if _, exists := allProperties["enableSharp"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "enableSharp")
+	}
+	if _, exists := allProperties["labels"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "labels")
+	}
+
+	varInfiniBandPartition := _InfiniBandPartition{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varInfiniBandPartition)
+	if err != nil {
+		return err
+	}
+
+	*o = InfiniBandPartition(varInfiniBandPartition)
+	return nil
 }
 
 type NullableInfiniBandPartition struct {

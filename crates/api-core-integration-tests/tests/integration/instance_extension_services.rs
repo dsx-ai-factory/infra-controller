@@ -150,14 +150,27 @@ async fn test_allocate_instance_with_extension_services_rejected_on_dpf_host(
     _: PgPoolOptions,
     options: PgConnectOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    use db::db_read::AsDbReader;
+
+    async fn ingested_with_dpf(host: &TestManagedHost, db: &mut impl AsDbReader) -> bool {
+        host.snapshot(db)
+            .await
+            .host_snapshot
+            .config
+            .dpf
+            .used_for_ingestion
+    }
+
     let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
     let env = InstanceEnv::new(pool, default_config::get()).await;
     let segment_id = env.segment_id;
     let mh = env.create_managed_host(ManagedHostConfig::default()).await;
     let (service, _, _) = create_dpu_extension_services(&env).await?;
 
+    assert!(!ingested_with_dpf(&mh, &mut env.harness.api().db_reader()).await);
     let mut txn = env.harness.api().txn_begin().await?;
     db::machine::mark_machine_ingestion_done_with_dpf(&mut txn, &host_id(&mh)).await?;
+    assert!(ingested_with_dpf(&mh, &mut txn).await);
     txn.commit().await?;
 
     let result = env

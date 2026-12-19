@@ -31,6 +31,8 @@ type DpuExtensionServiceDpfHelmChartData struct {
 	ChartVersion string `json:"chartVersion"`
 	// Required immutable DPF workload identity. Its value must be unique case-insensitively among active NICo-managed DPF Helm services.
 	ServiceID string `json:"serviceID"`
+	// Management-cluster namespace for the generated DPUService. Omission or null selects dpf-operator-system. The namespace is selected at creation and must be preserved in replacement data on update. Service VPC interfaces require dpf-operator-system. Prepare the namespace and its image pull secrets before deployment and grant the NICo service account permission to manage DPUServices there. If the namespace is missing, NICo retries creation in the requested namespace.
+	Namespace NullableString `json:"namespace,omitempty" validate:"regexp=^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"`
 	// Required DPF deployment location. NICo currently accepts only an explicit false value, which deploys the chart on DPUs.
 	DeployInCluster bool                                    `json:"deployInCluster"`
 	Security        DpuExtensionServiceDpfHelmChartSecurity `json:"security"`
@@ -159,6 +161,49 @@ func (o *DpuExtensionServiceDpfHelmChartData) GetServiceIDOk() (*string, bool) {
 // SetServiceID sets field value
 func (o *DpuExtensionServiceDpfHelmChartData) SetServiceID(v string) {
 	o.ServiceID = v
+}
+
+// GetNamespace returns the Namespace field value if set, zero value otherwise (both if not set or set to explicit null).
+func (o *DpuExtensionServiceDpfHelmChartData) GetNamespace() string {
+	if o == nil || IsNil(o.Namespace.Get()) {
+		var ret string
+		return ret
+	}
+	return *o.Namespace.Get()
+}
+
+// GetNamespaceOk returns a tuple with the Namespace field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
+func (o *DpuExtensionServiceDpfHelmChartData) GetNamespaceOk() (*string, bool) {
+	if o == nil {
+		return nil, false
+	}
+	return o.Namespace.Get(), o.Namespace.IsSet()
+}
+
+// HasNamespace returns a boolean if a field has been set.
+func (o *DpuExtensionServiceDpfHelmChartData) HasNamespace() bool {
+	if o != nil && o.Namespace.IsSet() {
+		return true
+	}
+
+	return false
+}
+
+// SetNamespace gets a reference to the given NullableString and assigns it to the Namespace field.
+func (o *DpuExtensionServiceDpfHelmChartData) SetNamespace(v string) {
+	o.Namespace.Set(&v)
+}
+
+// SetNamespaceNil sets the value for Namespace to be an explicit nil
+func (o *DpuExtensionServiceDpfHelmChartData) SetNamespaceNil() {
+	o.Namespace.Set(nil)
+}
+
+// UnsetNamespace ensures that no value is present for Namespace, not even an explicit nil
+func (o *DpuExtensionServiceDpfHelmChartData) UnsetNamespace() {
+	o.Namespace.Unset()
 }
 
 // GetDeployInCluster returns the DeployInCluster field value
@@ -298,6 +343,9 @@ func (o DpuExtensionServiceDpfHelmChartData) ToMap() (map[string]interface{}, er
 	toSerialize["chartName"] = o.ChartName
 	toSerialize["chartVersion"] = o.ChartVersion
 	toSerialize["serviceID"] = o.ServiceID
+	if o.Namespace.IsSet() {
+		toSerialize["namespace"] = o.Namespace.Get()
+	}
 	toSerialize["deployInCluster"] = o.DeployInCluster
 	toSerialize["security"] = o.Security
 	if o.Values != nil {
@@ -315,32 +363,6 @@ func (o DpuExtensionServiceDpfHelmChartData) ToMap() (map[string]interface{}, er
 }
 
 func (o *DpuExtensionServiceDpfHelmChartData) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"repoURL",
-		"chartName",
-		"chartVersion",
-		"serviceID",
-		"deployInCluster",
-		"security",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varDpuExtensionServiceDpfHelmChartData := _DpuExtensionServiceDpfHelmChartData{}
 
 	err = json.Unmarshal(data, &varDpuExtensionServiceDpfHelmChartData)
@@ -358,6 +380,7 @@ func (o *DpuExtensionServiceDpfHelmChartData) UnmarshalJSON(data []byte) (err er
 		delete(additionalProperties, "chartName")
 		delete(additionalProperties, "chartVersion")
 		delete(additionalProperties, "serviceID")
+		delete(additionalProperties, "namespace")
 		delete(additionalProperties, "deployInCluster")
 		delete(additionalProperties, "security")
 		delete(additionalProperties, "values")
@@ -366,6 +389,34 @@ func (o *DpuExtensionServiceDpfHelmChartData) UnmarshalJSON(data []byte) (err er
 	}
 
 	return err
+}
+
+func (o *DpuExtensionServiceDpfHelmChartData) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"repoURL",
+		"chartName",
+		"chartVersion",
+		"serviceID",
+		"deployInCluster",
+		"security",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into DpuExtensionServiceDpfHelmChartData")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	return o.UnmarshalJSON(data)
 }
 
 type NullableDpuExtensionServiceDpfHelmChartData struct {

@@ -273,6 +273,8 @@ async fn bootstrap_and_restart_retain_legacy_and_unpopulated_pool_bindings(
     Ok(())
 }
 
+/// Listeners adopt existing pools but leave new declarations unbound, including
+/// a provider pool whose runtime has not been prepared.
 #[carbide_macros::sqlx_test]
 async fn listen_only_adopts_legacy_pools_and_defers_new_bindings(
     database: sqlx::PgPool,
@@ -286,7 +288,16 @@ async fn listen_only_adopts_legacy_pools_and_defers_new_bindings(
     };
     let retained = integrated_selection("retained", ResourcePoolValueDomain::Integer);
     let configured_only = integrated_selection("new-pool", ResourcePoolValueDomain::Integer);
-    let configured = HashMap::from([(configured_only.pool_name.clone(), configured_only)]);
+    let provider_only = ResourcePoolSelection {
+        backend_name: Some("unprepared-provider".to_owned()),
+        backend_kind: ResourcePoolBackendKind::Postgres,
+        authority_id: "unprepared-authority".to_owned(),
+        ..integrated_selection("new-provider", ResourcePoolValueDomain::Integer)
+    };
+    let configured = HashMap::from([
+        (configured_only.pool_name.clone(), configured_only),
+        (provider_only.pool_name.clone(), provider_only),
+    ]);
     let mut txn = database.txn_begin().await?;
     populate(&legacy, &mut txn, vec![42], true).await?;
     db::resource_pool::insert_pool_def(&mut txn, "snapshot", &snapshot).await?;
@@ -325,12 +336,15 @@ async fn listen_only_adopts_legacy_pools_and_defers_new_bindings(
         original
     );
     assert_eq!(persisted_bindings.len(), 3);
-    assert!(listening.get("new-pool").is_none());
-    assert!(
-        persisted_bindings
-            .iter()
-            .all(|binding| binding.pool_name != "new-pool")
-    );
+    for name in configured.keys() {
+        assert!(listening.get(name).is_none(), "deferred pool {name}");
+        assert!(
+            persisted_bindings
+                .iter()
+                .all(|binding| &binding.pool_name != name),
+            "deferred binding {name}"
+        );
+    }
     drop(listening);
 
     // An ignored declaration must not fix the domain before a process with
@@ -787,16 +801,38 @@ async fn remote_resolution_rejects_local_inventory_and_mismatched_runtime(
         .fetch_one(&database)
         .await?;
 
-    for (name, authority, expected_inventory_conflict) in [
+    for (name, authority, backend_kind, expected_inventory_conflict) in [
         // A matching provider cannot take over existing local values.
-        (legacy.name(), "provider-a", true),
+        (
+            legacy.name(),
+            "provider-a",
+            ResourcePoolBackendKind::Grpc,
+            true,
+        ),
         // A lookup key cannot disguise the runtime's different authority.
-        (legacy.name(), "provider-b", false),
+        (
+            legacy.name(),
+            "provider-b",
+            ResourcePoolBackendKind::Grpc,
+            false,
+        ),
+        // Matching authority IDs cannot substitute a different backend kind.
+        (
+            legacy.name(),
+            "provider-a",
+            ResourcePoolBackendKind::Postgres,
+            false,
+        ),
         // No inventory remains, but the unbound seed still belongs to Integrated.
-        (snapshot_pool, "provider-a", true),
+        (
+            snapshot_pool,
+            "provider-a",
+            ResourcePoolBackendKind::Grpc,
+            true,
+        ),
     ] {
         let selection = ResourcePoolSelection {
-            backend_kind: ResourcePoolBackendKind::Grpc,
+            backend_kind,
             authority_id: authority.to_owned(),
             remote_pool: "tenant-vnis".to_owned(),
             ..integrated_selection(name, ResourcePoolValueDomain::Integer)

@@ -121,10 +121,11 @@ to the [glossary](docs/glossary.md#zero-dpu-host) for both host types.
   </tr>
 </table>
 
-For GB200 NVL72 systems, **NICo Flow** extends all of this to the rack. It
+For supported NVLink systems, **NICo Flow** provides rack-scale operations. It
 treats racks and NVL domains as first-class entities and sequences power and
-firmware operations across trays. NICo also gates instance allocation on
-NVLink fabric health. Refer to [Key Capabilities](docs/overview/capabilities.md) for the
+firmware operations across trays. By default, NICo blocks instance allocation
+on hosts with an active NVLink GPU health alert.
+Refer to [Key Capabilities](docs/overview/capabilities.md) for the
 complete list and to the [Hardware Compatibility List](docs/hcl.md) for
 supported servers and DPUs.
 
@@ -387,9 +388,10 @@ export NICO_REST_IMAGE_TAG="${IMAGE_TAG}"
 # never appears in shell history:
 # read -r -s -p 'Registry pull secret: ' REGISTRY_PULL_SECRET && export REGISTRY_PULL_SECRET
 
-# DPF (DOCA Platform Framework) DPU provisioning installs by default.
-# Set these two variables, set NICO_DPF_EXISTING_CLUSTER_KUBECONFIG instead to
-# use an existing DPU cluster (docs/manuals/dpf.md), or pass --skip-dpf to opt out:
+# DPF provisions managed-host DPUs and installs by default, even without
+# site controller DPUs. Set these two variables if using DPF, or set
+# NICO_DPF_EXISTING_CLUSTER_KUBECONFIG instead to use an existing DPU
+# cluster (docs/manuals/dpf.md):
 export NICO_DPF_DPU_INTERFACE=ens1f0          # controller NIC facing the DPUs
 export NICO_DPF_DPU_CLUSTER_VIP=192.0.2.10    # free routable IP for the DPU cluster control plane
 
@@ -413,8 +415,11 @@ read -r -s -p 'NGC API key for RMS: ' NICO_RMS_NGC_API_KEY && export NICO_RMS_NG
 cd helm-prereqs
 ./setup.sh                # interactive: prompts before deploying Core and REST
 ./setup.sh -y             # non-interactive: deploys everything including DPF (CI/CD)
-./setup.sh -y --skip-dpf  # non-interactive: skip DPF (no DPUs, or still on iPXE)
+./setup.sh -y --skip-dpf  # non-interactive: skip DPF if not using it for managed hosts
 ```
+
+See [Choose whether to install DPF](docs/getting-started/quick-start.md#choose-whether-to-install-dpf)
+for environment opt-outs, preflight behavior, and the optional BMC password input.
 
 To tear everything down:
 

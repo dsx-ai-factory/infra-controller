@@ -38,6 +38,7 @@ pub(crate) enum Cmd {
         about = "Show one or more network security groups",
         visible_alias = "s"
     )]
+    #[command(defer = crate::cfg::cli_options::show_extended)]
     Show(show::Args),
 
     #[clap(about = "Delete a network security group", visible_alias = "d")]

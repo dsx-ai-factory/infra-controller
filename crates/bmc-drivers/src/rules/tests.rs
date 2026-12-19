@@ -264,7 +264,7 @@ fn narrower_identity_outranks_broader_rules() {
             scenario: "Supermicro GB NVL tray takes the OpenBMC drivers",
             identity: identity("Supermicro", Some("GB NVL")),
             expect: vec![
-                (Power, driver(NvidiaOpenBmcPower)),
+                (Power, driver(NvidiaGbx00Power)),
                 (Lockdown, Unsupported),
                 (BmcControl, Standard),
                 (Console, driver(NvidiaOpenBmcConsole)),
@@ -288,6 +288,26 @@ fn narrower_identity_outranks_broader_rules() {
             ],
         },
         Case {
+            scenario: "Ingrasys Vera Rubin keeps the Vera Rubin drivers but its BIOS and boot order",
+            identity: identity("Ingrasys", Some("IGS-VR-NVL72")),
+            expect: vec![
+                (SuperNic, driver(NvidiaVeraRubinSuperNic)),
+                (Lockdown, Unsupported),
+                (Bios, driver(AmiIngrasysVeraRubinBios)),
+                (BootOrder, driver(AmiIngrasysVeraRubinBootOrder)),
+            ],
+        },
+        Case {
+            scenario: "LP30 uses LPX drivers without DPU assumptions",
+            identity: identity("NVIDIA", Some("LP30")),
+            expect: vec![
+                (Bios, driver(NvidiaLpxBios)),
+                (BootOrder, driver(NvidiaLpxBootOrder)),
+                (Dpu, Unsupported),
+                (SuperNic, Unsupported),
+            ],
+        },
+        Case {
             scenario: "DGX Viking",
             identity: viking(),
             expect: vec![
@@ -307,6 +327,7 @@ fn narrower_identity_outranks_broader_rules() {
             expect: vec![
                 (Dpu, driver(NvidiaBlueField2Dpu)),
                 (Power, driver(NvidiaBlueFieldPower)),
+                (Firmware, driver(NvidiaBlueFieldFirmware)),
             ],
         },
         Case {
@@ -315,6 +336,7 @@ fn narrower_identity_outranks_broader_rules() {
             expect: vec![
                 (Dpu, driver(NvidiaBlueField4Dpu)),
                 (Power, driver(NvidiaBlueField4Power)),
+                (Firmware, driver(NvidiaBlueFieldFirmware)),
                 (Bios, driver(NvidiaBlueField4Bios)),
                 (BootOrder, driver(NvidiaBlueFieldBootOrder)),
             ],
@@ -365,6 +387,7 @@ fn narrower_identity_outranks_broader_rules() {
             expect: vec![
                 (Lockdown, driver(LenovoGb300Lockdown)),
                 (Bios, driver(LenovoGb300Bios)),
+                (Firmware, driver(LenovoGb300Firmware)),
                 (Attestation, driver(NvidiaHgxAttestation)),
             ],
         },
@@ -611,6 +634,10 @@ fn service_root_accounts_selection_matches_full_report_for_every_accounts_rule()
         ("nvidia-gbx00-wiwynn", identity("Wiwynn", None)),
         ("nvidia-gbx00", identity("NVIDIA", Some("GB200 NVL"))),
         ("nvidia-vera", identity("NVIDIA", Some("VR NVL72"))),
+        (
+            "ingrasys-vera-rubin",
+            identity("Ingrasys", Some("IGS-VR-NVL72")),
+        ),
         ("nvidia-gh", identity("NVIDIA", Some("P3809"))),
         ("bluefield3", identity("Nvidia", Some("BlueField-3 DPU"))),
         ("bluefield4", identity("Nvidia", Some("BlueField-4"))),

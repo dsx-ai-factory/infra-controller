@@ -29,11 +29,15 @@ use bmc_mock::{
 use carbide_network::virtualization::build_dual_stack_list;
 use carbide_uuid::machine::{DpuMachineId, InvalidMachineType, MachineId, MachineInterfaceId};
 use nv_redfish::schema::resource::PowerState;
-use rpc::forge::{MachineArchitecture, MachineDiscoveryResult, ManagedHostNetworkConfigResponse};
+use rpc::forge::{
+    ForgeAgentControlResponse, MachineArchitecture, MachineDiscoveryResult,
+    ManagedHostNetworkConfigResponse,
+};
 use rpc::forge_agent_control_response::Action;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
+use tpm_mock::Tpm;
 use uuid::Uuid;
 
 use crate::api_client::{ClientApiError, DpuNetworkStatusArgs, MockDiscoveryData};
@@ -43,6 +47,7 @@ use crate::dhcp_wrapper::{
     DhcpRelayError, DhcpRelayResult, DhcpRequestInfo, DhcpRequester, DhcpResponseInfo,
     DpuDhcpRelay, vendor_class,
 };
+use crate::expected_inventory::pushback_delay;
 use crate::lifecycle_timings::{LifecycleTimings, PlatformTimingProfile};
 use crate::machine_fsm::{Action as FsmAction, DhcpType, Event, MachineFsm, Timer};
 use crate::machine_state_machine::MachineStateError::MissingMachineId;
@@ -52,7 +57,10 @@ use crate::machine_utils::{
 };
 use crate::run_jitter::{first_run_offset, jitter_interval};
 use crate::tenant_network::TenantNetworkConfig;
-use crate::{Guid, InfinibandPortState, PersistedDevice, PersistedDpuMachine, scout_stream};
+use crate::tpm::{EkCertificate, TpmIdentity};
+use crate::{
+    BootTpm, Guid, InfinibandPortState, PersistedDevice, PersistedDpuMachine, scout_stream,
+};
 
 type DpuDhcpRelayHandle = oneshot::Sender<()>;
 
@@ -120,6 +128,20 @@ fn resolve_pxe_boot(
     }
 }
 
+/// Wait before a DPU network observation that nico-api admission control
+/// rejected is sent again: `poll_interval` or the advertised pushback, whichever
+/// is longer, as the DPU agent keeps its fetch interval after a failed periodic
+/// fetch. `None` for any other failure.
+fn admission_rejection_wait(
+    error: &MachineStateError,
+    poll_interval: Duration,
+) -> Option<Duration> {
+    let MachineStateError::ClientApi(api_error) = error else {
+        return None;
+    };
+    pushback_delay(api_error).map(|pushback| pushback.max(poll_interval))
+}
+
 /// Installed OS a machine starts with. A DPF-managed DPU without a recorded OS gets the
 /// DPU agent image: DPF writes the BFB before NICo first answers its PXE request with
 /// EXIT, so the simulated disk must already be bootable.
@@ -157,6 +179,9 @@ pub(super) struct MachineStateMachine {
     /// `Timer::PowerOffGraceful`: a graceful shutdown completes when this passes.
     power_off_deadline: Option<Instant>,
     agent_polling_deadline: Option<(Instant, Timer)>,
+    /// Earliest time to send again a DPU network observation that nico-api
+    /// admission control rejected. An earlier wake-up leaves it queued.
+    network_observation_retry_at: Option<Instant>,
     /// Spreads a fleet that starts together over the idle interval.
     first_run_delay: Option<Duration>,
     bmc_dhcp_info: Option<DhcpResponseInfo>,
@@ -178,19 +203,14 @@ pub(super) struct MachineStateMachine {
 
 #[derive(Debug, Clone)]
 pub(super) struct LiveStateCallbacks {
-    state: Arc<RwLock<LiveState>>,
     command_channel: mpsc::UnboundedSender<BmcCommand>,
     #[cfg(test)]
     reset_admission: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl LiveStateCallbacks {
-    pub(super) fn new(
-        state: Arc<RwLock<LiveState>>,
-        command_channel: mpsc::UnboundedSender<BmcCommand>,
-    ) -> Self {
+    pub(super) fn new(command_channel: mpsc::UnboundedSender<BmcCommand>) -> Self {
         Self {
-            state,
             command_channel,
             #[cfg(test)]
             reset_admission: None,
@@ -198,7 +218,6 @@ impl LiveStateCallbacks {
     }
 
     pub(crate) fn set_power_state(&self, reset_type: ResourceResetType) -> Result<(), ActionError> {
-        bmc_mock::validate_power_reset(self.state.read().unwrap().power_state, reset_type)?;
         self.command_channel
             .send(BmcCommand::SetSystemPower {
                 request: reset_type,
@@ -243,9 +262,9 @@ impl Callbacks for LiveStateCallbacks {
     }
 
     fn state_refresh_indication(&self) {
-        let _ = self
-            .command_channel
-            .send(BmcCommand::StateRefreshIndication);
+        self.command_channel
+            .send(BmcCommand::StateRefreshIndication)
+            .ok();
     }
 }
 
@@ -281,7 +300,7 @@ pub(super) struct LiveState {
     pub(super) booted_os: MaybeOsImage,
     pub(super) installed_os: OsImage,
     pub(super) state_string: Option<&'static str>,
-    pub(super) tpm_ek_certificate: Option<Vec<u8>>,
+    pub(super) tpm_identity: TpmIdentity,
     pub(super) ssh_host_key: Option<String>,
     pub(super) infiniband_port_states: HashMap<Guid, InfinibandPortState>,
     /// For a DPU machine, whether its BlueField has flipped to NIC mode. Lets the
@@ -323,7 +342,7 @@ impl Default for LiveState {
             booted_os: Default::default(),
             installed_os: Default::default(),
             state_string: None,
-            tpm_ek_certificate: None,
+            tpm_identity: TpmIdentity::default(),
             ssh_host_key: None,
             infiniband_port_states: HashMap::new(),
             dpu_flipped_to_nic_mode: false,
@@ -344,7 +363,7 @@ impl LiveState {
     fn for_machine(
         machine_info: &MachineInfo,
         power_state: PowerState,
-        tpm_ek_certificate: Option<Vec<u8>>,
+        tpm_identity: TpmIdentity,
     ) -> Self {
         let infiniband_port_states = match machine_info {
             MachineInfo::Host(host) => host
@@ -360,7 +379,7 @@ impl LiveState {
         Self {
             is_up: matches!(power_state, PowerState::On),
             power_state,
-            tpm_ek_certificate,
+            tpm_identity,
             infiniband_port_states,
             ..Default::default()
         }
@@ -425,15 +444,18 @@ impl MachineStateMachine {
         dpu_dhcp_relay: Option<DpuDhcpRelay>,
         mat_host_id: Uuid,
     ) -> MachineStateMachine {
-        let (initial_os_image, tpm_ek_certificate, bmc_persistence) = match persisted_machine {
+        let (initial_os_image, tpm_identity, bmc_persistence) = match persisted_machine {
             PersistedMachine::Host(h) => (
                 h.installed_os,
-                h.tpm_ek_certificate,
+                TpmIdentity::Stored {
+                    certificate: h.tpm_ek_certificate,
+                    private_key: h.tpm_ek_private_key,
+                },
                 crate::bmc_mock_wrapper::BmcPersistence::from_saved(h.bmc_state),
             ),
             PersistedMachine::Dpu(d) => (
                 d.installed_os,
-                None,
+                TpmIdentity::default(),
                 crate::bmc_mock_wrapper::BmcPersistence::from_saved(d.bmc_state),
             ),
         };
@@ -454,8 +476,7 @@ impl MachineStateMachine {
                     initial_os_image,
                 )
             });
-        let mut live_state =
-            LiveState::for_machine(&machine_info, PowerState::On, tpm_ek_certificate);
+        let mut live_state = LiveState::for_machine(&machine_info, PowerState::On, tpm_identity);
         live_state.bmc_persistence = bmc_persistence;
         MachineStateMachine {
             fsm,
@@ -471,6 +492,7 @@ impl MachineStateMachine {
             os_ready_deadline: None,
             power_off_deadline: None,
             agent_polling_deadline: None,
+            network_observation_retry_at: None,
             first_run_delay: Some(first_run_offset(config.run_interval_idle)),
             bmc_dhcp_info: None,
             machine_dhcp_info: None,
@@ -497,7 +519,7 @@ impl MachineStateMachine {
         config: Arc<MachineConfig>,
         app_context: Arc<MachineATronContext>,
         bmc_command_channel: mpsc::UnboundedSender<BmcCommand>,
-        tpm_ek_certificate: Option<Vec<u8>>,
+        tpm_ek_certificate: Option<EkCertificate>,
         dpu_dhcp_relay: Option<DpuDhcpRelay>,
         mat_host_id: Uuid,
     ) -> MachineStateMachine {
@@ -512,7 +534,10 @@ impl MachineStateMachine {
             live_state: Arc::new(RwLock::new(LiveState::for_machine(
                 &machine_info,
                 PowerState::Off,
-                tpm_ek_certificate,
+                TpmIdentity::Stored {
+                    certificate: tpm_ek_certificate,
+                    private_key: None,
+                },
             ))),
             fsm,
             actions: actions.into_iter().collect(),
@@ -530,6 +555,7 @@ impl MachineStateMachine {
             os_ready_deadline: None,
             power_off_deadline: None,
             agent_polling_deadline: None,
+            network_observation_retry_at: None,
             first_run_delay: Some(first_run_offset(config.run_interval_idle)),
             power_cycle_deadline: None,
             power_on_command: None,
@@ -868,6 +894,13 @@ impl MachineStateMachine {
                     }
                 }
                 FsmAction::DpuAgentNetworkObservation => {
+                    if let Some(retry_at) = self.network_observation_retry_at {
+                        let remaining = retry_at.saturating_duration_since(Instant::now());
+                        if !remaining.is_zero() {
+                            return Some(remaining);
+                        }
+                        self.network_observation_retry_at = None;
+                    }
                     match self.dpu_agent_network_observation().await {
                         Ok(maybe_dhcp_relay_handle) => {
                             if let Some(dhcp_relay_handle) = maybe_dhcp_relay_handle {
@@ -882,7 +915,18 @@ impl MachineStateMachine {
                             self.live_state.write().unwrap().tenant_network_config = None;
                             self.fsm_event(Event::MachineNotFound)
                         }
-                        Err(_) => return Some(self.config.run_interval_working),
+                        Err(error) => {
+                            // Jitter the poll interval, not the result, so the wait
+                            // never ends before the advertised pushback.
+                            let Some(wait) = admission_rejection_wait(
+                                &error,
+                                jitter_interval(self.config.network_status_run_interval),
+                            ) else {
+                                return Some(self.config.run_interval_working);
+                            };
+                            self.network_observation_retry_at = Some(Instant::now() + wait);
+                            return Some(wait);
+                        }
                     }
                 }
                 FsmAction::CleanupOnPowerOff => {
@@ -958,6 +1002,7 @@ impl MachineStateMachine {
             self.power_off_deadline = None;
             self.power_cycle_deadline = None;
             self.agent_polling_deadline = None;
+            self.network_observation_retry_at = None;
         }
 
         let old_state = self.fsm;
@@ -1179,6 +1224,14 @@ impl MachineStateMachine {
                     )),
                 }
             }
+            Err(
+                e @ MachineStateError::ClientApi(
+                    ClientApiError::Tpm(_) | ClientApiError::AttestationDenied(_),
+                ),
+            ) => {
+                tracing::warn!(error = %e, "Host enrollment failed, retrying with a new TPM session");
+                Err(e)
+            }
             Err(e) => Err(e),
         }
     }
@@ -1202,10 +1255,31 @@ impl MachineStateMachine {
             "forge_agent_control action received",
         );
 
+        self.handle_agent_control_response(os_image, machine_id, &control_response)
+            .await
+    }
+
+    async fn handle_agent_control_response(
+        &self,
+        os_image: OsImage,
+        machine_id: MachineId,
+        control_response: &ForgeAgentControlResponse,
+    ) -> Result<(), MachineStateError> {
         match &control_response.action {
-            Some(Action::Discovery(_)) => self.send_discovery_complete(&machine_id).await?,
+            Some(Action::Discovery(_) | Action::Rediscovery(_)) => {
+                self.send_discovery_complete(&machine_id).await?
+            }
+            Some(Action::Measure(_))
+                if os_image == OsImage::Scout && self.app_context.app_config.tpm.is_some() =>
+            {
+                // Scout repeats enrollment for Measure. On failure the next control poll
+                // checks whether the API still requests it before starting a new exchange.
+                if let Err(error) = self.run_machine_discovery().await {
+                    tracing::warn!(%machine_id, %error, "Host measurement requested by Scout control failed");
+                }
+            }
             Some(Action::MachineValidation(_)) if os_image == OsImage::Scout => {
-                if let Some(validation_id) = get_validation_id(&control_response) {
+                if let Some(validation_id) = get_validation_id(control_response) {
                     self.app_context
                         .api_client()
                         .machine_validation_complete(&machine_id, &validation_id)
@@ -1406,7 +1480,25 @@ impl MachineStateMachine {
         };
 
         let start = Instant::now();
-        let tpm_ek_certificate = self.live_state.read().unwrap().tpm_ek_certificate.clone();
+        let (tpm, tpm_ek_certificate) = match (&self.machine_info, &self.app_context.app_config.tpm)
+        {
+            (MachineInfo::Host(_), Some(config)) => {
+                let host_tpm = self.require_host_tpm()?;
+                // Generating a fresh attestation key must not block the actor runtime.
+                let measurement = config.measurement.clone();
+                let boot =
+                    tokio::task::spawn_blocking(move || BootTpm::new(&host_tpm, &measurement))
+                        .await
+                        .map_err(|err| ClientApiError::Tpm(err.into()))?
+                        .map_err(ClientApiError::Tpm)?;
+                (Some(boot), None)
+            }
+            (MachineInfo::Host(_), None) => {
+                let certificate = self.live_state.read().unwrap().tpm_identity.certificate();
+                (None, certificate)
+            }
+            (MachineInfo::Dpu(_), _) => (None, None),
+        };
         let machine_discovery_result = self
             .app_context
             .api_client()
@@ -1415,6 +1507,7 @@ impl MachineStateMachine {
                 MockDiscoveryData {
                     machine_interface_id,
                     tpm_ek_certificate,
+                    tpm,
                 },
             )
             .await?;
@@ -1424,6 +1517,19 @@ impl MachineStateMachine {
             "discover_machine completed",
         );
         Ok(machine_discovery_result)
+    }
+
+    fn host_tpm(&self) -> Option<Tpm> {
+        match &self.live_state.read().unwrap().tpm_identity {
+            TpmIdentity::Active(tpm) => Some(tpm.clone()),
+            TpmIdentity::Stored { .. } => None,
+        }
+    }
+
+    fn require_host_tpm(&self) -> Result<Tpm, ClientApiError> {
+        self.host_tpm().ok_or_else(|| {
+            ClientApiError::Tpm(eyre::eyre!("host TPM identity was not initialized"))
+        })
     }
 
     // Machine-a-tron receives the compatibility fields from the agent-facing response.
@@ -1586,10 +1692,7 @@ impl MachineStateMachine {
         let bmc_mock = BmcMockWrapper::new(
             &self.machine_info,
             self.app_context.clone(),
-            Arc::new(LiveStateCallbacks::new(
-                self.live_state.clone(),
-                self.bmc_command_channel.clone(),
-            )),
+            Arc::new(LiveStateCallbacks::new(self.bmc_command_channel.clone())),
             Arc::new(LiveStateHostnameQuery(self.live_state.clone())),
             self.mat_host_id,
             self.bmc_injection.clone(),
@@ -1780,11 +1883,18 @@ pub(super) enum AddressConfigError {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use bmc_mock::HostMachineInfo;
     use bmc_mock::mac_address_pool::{MacAddressPool, PoolConfig as MacAddressPoolConfig};
     use carbide_test_support::Outcome::*;
     use carbide_test_support::{Case, Check, check_cases, check_values};
+    use carbide_uuid::machine::{MachineIdSource, MachineType};
     use mac_address::MacAddress;
+    use rpc::admission_retry::ADMISSION_RETRY_PUSHBACK_HEADER;
+    use rpc::carbide_api_client::CarbideApiClient;
+    use rpc::carbide_tls_client::CarbideClientT;
+    use tonic::metadata::MetadataValue;
 
     use super::*;
 
@@ -1835,22 +1945,11 @@ mod tests {
         assert!(live_state.read().unwrap().tenant_network_config.is_none());
     }
 
-    /// The BMC mock only queues a device effect. Unlike a Redfish `ForceOff`, it is
-    /// not rejected for an already-off machine, since the AC cycle drops power that a
-    /// controller's earlier `ForceOff` has already removed.
+    /// An AC power cycle is queued without waiting for a backend reply.
     #[tokio::test]
-    async fn device_effect_is_queued_whatever_the_power_state() {
+    async fn device_effect_is_queued_without_waiting_for_a_reply() {
         let (command_tx, mut command_rx) = mpsc::unbounded_channel();
-        let live_state = Arc::new(RwLock::new(LiveState::default()));
-        live_state.write().unwrap().power_state = PowerState::Off;
-        let callbacks = LiveStateCallbacks::new(live_state, command_tx);
-
-        assert!(
-            callbacks
-                .computer_system_reset(ResourceResetType::ForceOff)
-                .await
-                .is_err()
-        );
+        let callbacks = LiveStateCallbacks::new(command_tx);
         callbacks
             .device_effect(DeviceEffect::AuxPowerCycle)
             .await
@@ -1924,10 +2023,9 @@ mod tests {
             None,
             Uuid::new_v4(),
         );
-        // The BMC can only restart a running DPU.
+        // Start with the same published power state as a running DPU.
         state_machine.live_state.write().unwrap().power_state = PowerState::On;
-        let mut callbacks =
-            LiveStateCallbacks::new(state_machine.live_state.clone(), bmc_command_tx);
+        let mut callbacks = LiveStateCallbacks::new(bmc_command_tx);
         callbacks.reset_admission = gate;
         let (router, bmc_state) = bmc_mock::machine_router(
             &dpu_info,
@@ -1949,6 +2047,48 @@ mod tests {
         state_machine.set_installed_os(OsImage::DpuAgent);
 
         (router, bmc_state, state_machine, bmc_command_rx)
+    }
+
+    #[tokio::test]
+    async fn redfish_force_restart_boots_a_powered_off_dpu() {
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let (router, _, mut machine, mut commands) = dpu_with_bmc(None);
+        machine.fsm = MachineFsm::init(false, false)
+            .0
+            .event(Event::DhcpComplete)
+            .0;
+        machine
+            .set_system_power(ResourceResetType::ForceOff)
+            .unwrap();
+        assert_eq!(
+            machine.live_state.read().unwrap().power_state,
+            PowerState::Off
+        );
+
+        let response = router
+            .oneshot(
+                Request::post("/redfish/v1/Systems/Bluefield/Actions/ComputerSystem.Reset")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(r#"{"ResetType":"ForceRestart"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let BmcCommand::SetSystemPower { request, .. } = commands.try_recv().unwrap() else {
+            panic!("the BMC must forward the restart to the DPU");
+        };
+        assert_eq!(request, ResourceResetType::ForceRestart);
+        machine.set_system_power(request).unwrap();
+        machine.fsm_event(Event::TimerAlert(Timer::PowerCycle));
+        machine.fsm_event(Event::TimerAlert(Timer::MachineOn));
+        machine.update_live_state();
+        assert_eq!(
+            machine.live_state.read().unwrap().power_state,
+            PowerState::On
+        );
     }
 
     #[tokio::test]
@@ -2219,10 +2359,7 @@ mod tests {
             let info = bmc_mock::DpuMachineInfo::new(config.hw_type, &mut pool, Default::default());
             let (_, old_bmc) = bmc_mock::machine_router(
                 &MachineInfo::Dpu(info.clone()),
-                Arc::new(LiveStateCallbacks::new(
-                    Arc::new(RwLock::new(LiveState::default())),
-                    mpsc::unbounded_channel().0,
-                )),
+                Arc::new(LiveStateCallbacks::new(mpsc::unbounded_channel().0)),
                 "dpu-snapshot".into(),
                 false,
                 Default::default(),
@@ -2256,7 +2393,7 @@ mod tests {
             assert_eq!(machine.installed_os, OsImage::from_dpu_disk_image(image));
             let (_, fresh) = bmc_mock::machine_router(
                 &MachineInfo::Dpu(info),
-                Arc::new(LiveStateCallbacks::new(machine.live_state.clone(), sender)),
+                Arc::new(LiveStateCallbacks::new(sender)),
                 "restored".into(),
                 false,
                 Default::default(),
@@ -2276,6 +2413,190 @@ mod tests {
                 OsImage::from_dpu_disk_image(image)
             );
         }
+    }
+
+    fn admission_rejected(pushback: &str) -> tonic::Status {
+        let mut status = tonic::Status::resource_exhausted("admission");
+        status.metadata_mut().insert(
+            ADMISSION_RETRY_PUSHBACK_HEADER,
+            MetadataValue::try_from(pushback).unwrap(),
+        );
+        status
+    }
+
+    #[test]
+    fn admission_rejection_wait_is_the_longer_of_pushback_and_poll_interval() {
+        check_values(
+            [
+                Check {
+                    scenario: "admission pushback shorter than the poll interval",
+                    input: admission_rejected("2000"),
+                    expect: Some(Duration::from_secs(5)),
+                },
+                Check {
+                    scenario: "admission pushback longer than the poll interval",
+                    input: admission_rejected("30000"),
+                    expect: Some(Duration::from_secs(30)),
+                },
+                Check {
+                    scenario: "failure other than an admission rejection",
+                    input: tonic::Status::unavailable("connection refused"),
+                    expect: None,
+                },
+            ],
+            |status| {
+                admission_rejection_wait(&MachineStateError::from(status), Duration::from_secs(5))
+            },
+        );
+    }
+
+    /// Connection provider for an API that rejects every call for admission
+    /// and counts the calls.
+    #[derive(Debug)]
+    struct AdmissionRejectingApi(Arc<AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl tonic_client_wrapper::ConnectionProvider<CarbideClientT> for AdmissionRejectingApi {
+        async fn provide_connection(&self) -> Result<CarbideClientT, tonic::Status> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(admission_rejected("2000"))
+        }
+
+        async fn connection_is_stale(&self, _: std::time::SystemTime) -> bool {
+            false
+        }
+
+        fn connection_url(&self) -> &str {
+            "https://api.test"
+        }
+    }
+
+    #[tokio::test]
+    async fn scout_measure_action_attempts_enrollment_only_with_tpm_simulation() {
+        let ca = tpm_mock::LabCa::generate().unwrap();
+        let tpm = crate::TpmConfig {
+            ca_key_path: None,
+            measurement: "firmware1".into(),
+        };
+        let machine_id = MachineId::new(MachineIdSource::Tpm, [0; 32], MachineType::Host);
+        let response = ForgeAgentControlResponse::measure();
+
+        for (tpm, expected_attempts) in [(None, 0), (Some(tpm), 1)] {
+            let simulate_tpm = tpm.is_some();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut app_context = MachineATronContext::for_test();
+            let context = Arc::get_mut(&mut app_context).unwrap();
+            context.app_config.tpm = tpm;
+            context.carbide_api_client = CarbideApiClient::build(
+                AdmissionRejectingApi(calls.clone()),
+                carbide_instrument::Instrumentation::noop(),
+            );
+            let config = context.app_config.machines["config"].clone();
+            let mac = MacAddress::new([2, 0, 0, 0, 0, 0]);
+            let pool_config = MacAddressPoolConfig::new(mac, 24).unwrap();
+            let mut mac_pool = MacAddressPool::new_pool(pool_config);
+            let host = HostMachineInfo::new(config.hw_type, Vec::new(), &mut mac_pool, pool_config);
+            let host_id = host.bmc_mac_address.to_string();
+            let (bmc_command_tx, _bmc_command_rx) = mpsc::unbounded_channel();
+            let mut machine = MachineStateMachine::new(
+                MachineInfo::Host(host),
+                config,
+                app_context,
+                bmc_command_tx,
+                Some(vec![1].into()),
+                None,
+                Uuid::new_v4(),
+            );
+            machine.machine_interface_id = Some(MachineInterfaceId::new());
+            if simulate_tpm {
+                machine
+                    .live_state
+                    .write()
+                    .unwrap()
+                    .tpm_identity
+                    .initialize(&ca, &host_id)
+                    .unwrap();
+            }
+
+            // Admission failure must return control to the poll loop after one attempt.
+            machine
+                .handle_agent_control_response(OsImage::Scout, machine_id, &response)
+                .await
+                .unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), expected_attempts);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejected_network_observation_is_not_sent_again_before_its_wait_ends() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut app_context = MachineATronContext::for_test();
+        let context = Arc::get_mut(&mut app_context).expect("a new test context is not shared");
+        context.carbide_api_client = CarbideApiClient::build(
+            AdmissionRejectingApi(calls.clone()),
+            carbide_instrument::Instrumentation::noop(),
+        );
+        let config = app_context.app_config.machines["config"].clone();
+        let mac = MacAddress::new([2, 0, 0, 0, 0, 0]);
+        let mut mac_pool = MacAddressPool::new_pool(MacAddressPoolConfig::new(mac, 24).unwrap());
+        let dpu_info = bmc_mock::DpuMachineInfo::new(
+            config.hw_type,
+            &mut mac_pool,
+            bmc_mock::DpuSettings::default(),
+        );
+        let (bmc_command_tx, _bmc_command_rx) = mpsc::unbounded_channel();
+        let mut machine = MachineStateMachine::new(
+            MachineInfo::Dpu(dpu_info),
+            config,
+            app_context,
+            bmc_command_tx,
+            None,
+            None,
+            Uuid::new_v4(),
+        );
+        let dpu_id: MachineId = "fm100dsq7h9eabr4qrfh88vipv7il5sbpfgfq6lhb30n36offacbmusfb50"
+            .parse()
+            .unwrap();
+        machine.machine_discovery_result = Some(MachineDiscoveryResult {
+            machine_id: Some(dpu_id),
+            ..Default::default()
+        });
+        machine.actions = VecDeque::from([FsmAction::DpuAgentNetworkObservation]);
+
+        // The test config polls every 5 s, jittered by up to 10 percent, and
+        // the advertised pushback is 2 s.
+        let wait = machine
+            .process_actions()
+            .await
+            .expect("a rejected observation waits");
+        assert!(
+            (Duration::from_millis(4500)..=Duration::from_millis(5500)).contains(&wait),
+            "{wait:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // A wake-up before the wait ends sends nothing.
+        tokio::time::advance(wait - Duration::from_millis(1)).await;
+        assert_eq!(
+            machine.process_actions().await,
+            Some(Duration::from_millis(1))
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // The observation stayed queued and is sent again once the wait ends.
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(machine.process_actions().await.is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(matches!(
+            machine.actions.front(),
+            Some(FsmAction::DpuAgentNetworkObservation)
+        ));
+
+        // A power change drops the wait.
+        machine
+            .set_system_power(ResourceResetType::ForceOff)
+            .unwrap();
+        assert!(machine.network_observation_retry_at.is_none());
     }
 
     #[test]

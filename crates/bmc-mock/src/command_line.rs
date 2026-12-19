@@ -45,23 +45,24 @@ fn parse_hardware_profile(value: &str) -> Result<HardwareType, String> {
     }
 }
 
-#[derive(Clone, Parser, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct IpRouterPair {
     pub(super) ip_address: String,
-    pub(super) targz: std::path::PathBuf,
+    pub(super) targz: PathBuf,
 }
 
-impl From<String> for IpRouterPair {
-    fn from(value: String) -> Self {
-        let mut parts = value.split(',');
-        let ip_address = parts.next().unwrap();
-        let targz = parts.next().unwrap();
-        let targz = PathBuf::from_str(targz).unwrap();
+impl FromStr for IpRouterPair {
+    type Err = &'static str;
 
-        IpRouterPair {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let (ip_address, targz) = value
+            .split_once(',')
+            .filter(|(ip, path)| !ip.is_empty() && !path.is_empty())
+            .ok_or("expected IP_ADDRESS,ARCHIVE_PATH")?;
+        Ok(Self {
             ip_address: ip_address.to_owned(),
-            targz,
-        }
+            targz: PathBuf::from(targz),
+        })
     }
 }
 
@@ -437,4 +438,18 @@ pub(super) fn parse_args() -> eyre::Result<AppType> {
     let args = Args::parse();
     args.validate()?;
     Ok(args.app_type())
+}
+
+#[test]
+fn ip_router_requires_an_address_and_archive_path() {
+    let parse = |value| Args::try_parse_from(["bmc-mock", "--ip-router", value]);
+    for value in ["192.0.2.1", ",host.tar.gz", "192.0.2.1,"] {
+        let kind = parse(value).unwrap_err().kind();
+        assert_eq!(kind, clap::error::ErrorKind::ValueValidation, "{value}");
+    }
+
+    let args = parse("192.0.2.1,host,1.tar.gz").unwrap();
+    let routers = args.targz.ip_router.unwrap();
+    assert_eq!(routers[0].ip_address, "192.0.2.1");
+    assert_eq!(routers[0].targz, PathBuf::from("host,1.tar.gz"));
 }

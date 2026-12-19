@@ -90,8 +90,8 @@ func (ts *TargetSpec) Validate() error {
 	return nil
 }
 
-// NVLDomainTarget identifies an NVLink domain with optional component type
-// filtering. The domain is resolved to its member racks before execution.
+// NVLDomainTarget identifies a Core NVLink domain with optional component type
+// filtering. The domain is resolved to its member components before execution.
 type NVLDomainTarget struct {
 	Identifier     identifier.Identifier
 	ComponentTypes []devicetypes.ComponentType

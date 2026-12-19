@@ -53,6 +53,24 @@ async fn grpc_backend_satisfies_shared_provider_contract() {
     server.stop().await;
 }
 
+/// A direct service implements the same nine operations as a gRPC service.
+#[tokio::test]
+async fn in_process_backend_satisfies_shared_provider_contract() {
+    let service = FaultProvider::new(provider(), Fault::None);
+    let calls = service.allocation_calls.clone();
+    let client = crate::provider::ResourcePoolProvider::in_process(
+        model::resource_pool::ResourcePoolBackendKind::Grpc,
+        service,
+    )
+    .expect("provider binding");
+    bounded(verify_provider(
+        &RemoteProvider(client, calls),
+        pool(),
+        Some(route_target_policy()),
+    ))
+    .await;
+}
+
 #[tokio::test]
 async fn refused_connection_returns_a_connect_error() {
     // Reserve the port without listening so another test cannot claim it.

@@ -44,8 +44,7 @@ impl From<ExpectedRackGroup> for rpc::forge::ExpectedRackGroup {
 /// Distinguishes write validation from legacy stored data.
 #[derive(Clone, Copy)]
 enum ConversionMode {
-    Declaration,
-    Update,
+    Write,
     Stored,
 }
 
@@ -53,7 +52,7 @@ impl TryFrom<rpc::forge::ExpectedRackGroup> for ExpectedRackGroup {
     type Error = RpcDataConversionError;
 
     fn try_from(value: rpc::forge::ExpectedRackGroup) -> Result<Self, Self::Error> {
-        convert(value, ConversionMode::Declaration)
+        convert(value, ConversionMode::Write)
     }
 }
 
@@ -62,13 +61,6 @@ pub fn stored_expected_rack_group(
     value: rpc::forge::ExpectedRackGroup,
 ) -> Result<ExpectedRackGroup, RpcDataConversionError> {
     convert(value, ConversionMode::Stored)
-}
-
-/// Convert an update; the database validates positions when membership changes.
-pub fn updated_expected_rack_group(
-    value: rpc::forge::ExpectedRackGroup,
-) -> Result<ExpectedRackGroup, RpcDataConversionError> {
-    convert(value, ConversionMode::Update)
 }
 
 fn convert(
@@ -85,10 +77,9 @@ fn convert(
             "topology must contain 1 to 128 characters and not be blank",
         ));
     }
-    let declaration = matches!(mode, ConversionMode::Declaration);
     let protocol = match mode {
         ConversionMode::Stored if value.protocol.trim().is_empty() => None,
-        ConversionMode::Declaration | ConversionMode::Update if value.protocol.is_empty() => None,
+        ConversionMode::Write if value.protocol.is_empty() => None,
         _ if value.protocol.trim().is_empty() || value.protocol.chars().count() > 128 => {
             return Err(invalid(
                 "protocol must contain 1 to 128 characters and not be blank",
@@ -110,9 +101,6 @@ fn convert(
         }
         let mut devices = Vec::with_capacity(rack.members.len());
         for member in rack.members {
-            if declaration && member.position.is_none() {
-                return Err(invalid("member position is required"));
-            }
             if member.manufacturer.trim().is_empty() || member.id.trim().is_empty() {
                 return Err(invalid("member manufacturer and id must not be blank"));
             }
@@ -303,11 +291,8 @@ mod tests {
         for position in [None, Some(0), Some(7), Some(u32::MAX)] {
             let mut input = wire();
             input.racks[0].members[0].position = position;
-            assert_eq!(
-                ExpectedRackGroup::try_from(input.clone()).is_ok(),
-                position.is_some()
-            );
-            let mut group = stored_expected_rack_group(input.clone()).unwrap();
+            let mut group = ExpectedRackGroup::try_from(input.clone()).unwrap();
+            assert_eq!(stored_expected_rack_group(input.clone()).unwrap(), group);
             let stored = serde_json::to_value(&group.racks).unwrap();
             group.racks = serde_json::from_value(stored).unwrap();
             let output: rpc::forge::ExpectedRackGroup = group.into();

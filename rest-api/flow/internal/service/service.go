@@ -101,6 +101,7 @@ type Service struct {
 	grpcServer             *grpc.Server
 	session                *cdb.Session
 	inventoryManager       inventorymanager.Manager
+	core                   coreClient
 	taskStore              taskstore.Store
 	operationRunStore      operationrundispatcher.Store
 	taskManager            taskmanager.Manager
@@ -149,6 +150,7 @@ func New(ctx context.Context, c Config) (*Service, error) {
 
 	// 3. Create InventoryManager (Business Logic Layer)
 	invManager := inventorymanager.New(invStore)
+	core := coreClientFromRegistry(c.ProviderRegistry)
 
 	// 4. Create TaskManager (Business Logic Layer)
 	// Note: Task manager creates its own rule resolver internally
@@ -156,6 +158,7 @@ func New(ctx context.Context, c Config) (*Service, error) {
 		ctx,
 		&taskmanager.Config{
 			InventoryStore: invStore,
+			NVLinkDomains:  core,
 			TaskStore:      tskStore,
 			ExecutorConfig: c.ExecutorConf,
 		},
@@ -172,8 +175,9 @@ func New(ctx context.Context, c Config) (*Service, error) {
 			Runtime:    eventrulescheduler.DefaultRuntimeConfig(),
 			Policy:     eventrulescheduler.DefaultPolicyConfig(),
 		},
-		Inventory:   invManager,
-		TaskManager: taskManager,
+		Inventory:      invManager,
+		TaskManager:    taskManager,
+		HandlingReader: tskStore,
 	})
 	if err != nil {
 		session.Close()
@@ -195,6 +199,7 @@ func New(ctx context.Context, c Config) (*Service, error) {
 	// 7. Create OperationRunManager (Business Logic Layer)
 	operationRunLookup := operationrunplanner.NewInventoryTargetLookup(
 		invManager,
+		core,
 		operationRunStore,
 	)
 	operationRunPlanner := operationrunplanner.New(
@@ -216,6 +221,7 @@ func New(ctx context.Context, c Config) (*Service, error) {
 		conf:                   c,
 		session:                session,
 		inventoryManager:       invManager,
+		core:                   core,
 		taskStore:              tskStore,
 		operationRunStore:      operationRunStore,
 		taskManager:            taskManager,
@@ -344,7 +350,7 @@ func (s *Service) Start(ctx context.Context) (retErr error) {
 		s.operationRunManager,
 		s.eventRuleManager,
 		s.conf.DataCipher,
-		detailsReaderFromRegistry(s.conf.ProviderRegistry),
+		s.core,
 	)
 	if err != nil {
 		return err
