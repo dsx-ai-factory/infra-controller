@@ -368,6 +368,14 @@ func testRunGeneratedTUICommand_ResourceSelectors(t *testing.T) {
 				"/v2/org/acme/nico/site-explorer/endpoint": `[{"report":{"machineId":"machine-1","chassis":[{"id":"Chassis_0"}]}}]`,
 			},
 		},
+		{
+			name: "validation run results", command: "machine validation runs results", method: http.MethodGet,
+			path:        "/v2/org/acme/nico/machine/machine-1/validation/20000000-0000-0000-0000-000000000001/result",
+			scopeSiteID: "site-1",
+			responses: map[string]string{
+				"/v2/org/acme/nico/machine/machine-1/validation/run": `[{"validationID":"20000000-0000-0000-0000-000000000001","startTime":"2026-08-03T20:00:00Z","context":"OnDemand","status":{"state":"Success"}}]`,
+			},
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			executed := 0
@@ -598,10 +606,11 @@ func testResolveGeneratedPathParameters_ExplicitDiscoveryValues(t *testing.T) {
 		{command: "machine label-values list", args: []string{" Mixed/Case "}},
 		{command: "expected-machine label-values list", args: []string{" Mixed/Case "}},
 		{command: "machine reset-machine-chassis reset-machine-chassis", args: []string{"machine-1", "Chassis_0"}},
+		{command: "machine validation runs results", args: []string{"machine-1", "20000000-0000-0000-0000-000000000001"}},
 	} {
 		t.Run(test.command, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				t.Errorf("explicit key or chassis ID should not need discovery: %s", r.URL)
+				t.Errorf("explicit key, chassis ID or run ID should not need discovery: %s", r.URL)
 				http.NotFound(w, r)
 			}))
 			defer server.Close()

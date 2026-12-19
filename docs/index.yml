@@ -953,6 +953,7 @@ navigation:
                   - GET /v2/org/{org}/nico/machine/{machineId}/validation/run
                   - POST /v2/org/{org}/nico/machine/{machineId}/validation/run
                   - GET /v2/org/{org}/nico/machine/{machineId}/validation/result
+                  - GET /v2/org/{org}/nico/machine/{machineId}/validation/{validationId}/result
               - section: Statistics
                 skip-slug: true
                 contents:

@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/api/enums/v1"
+	tclient "go.temporal.io/sdk/client"
 	tmocks "go.temporal.io/sdk/mocks"
 	tp "go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
@@ -857,11 +858,14 @@ func TestGetMachineValidationResultsHandler(t *testing.T) {
 
 	scpClientWithTimeout.Mock.On("TerminateWorkflow", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
 
+	validationID := uuid.NewString()
+
 	tests := []struct {
 		name           string
 		reqOrgName     string
 		machineID      string
 		siteID         string
+		validationID   string
 		legacyRoute    bool
 		user           *cdbm.User
 		expectedErr    bool
@@ -924,6 +928,26 @@ func TestGetMachineValidationResultsHandler(t *testing.T) {
 			expectedErr:    true,
 			expectedStatus: http.StatusInternalServerError,
 			scpClient:      scpClientWithTimeout,
+		},
+		{
+			name:           "error when Validation ID is not a UUID",
+			reqOrgName:     ipOrg1,
+			machineID:      machine.ID,
+			validationID:   "not-a-uuid",
+			user:           pvu,
+			expectedErr:    true,
+			expectedStatus: http.StatusBadRequest,
+			scpClient:      scpClient,
+		},
+		{
+			name:           "Validation ID selects one run",
+			reqOrgName:     ipOrg1,
+			machineID:      machine.ID,
+			validationID:   validationID,
+			user:           pvu,
+			expectedErr:    false,
+			expectedStatus: http.StatusOK,
+			scpClient:      scpClient,
 		},
 		{
 			name:           "no error for machine route",
@@ -989,8 +1013,8 @@ func TestGetMachineValidationResultsHandler(t *testing.T) {
 				ec.SetParamNames("orgName", "siteID", "machineID")
 				ec.SetParamValues(tc.reqOrgName, tc.siteID, tc.machineID)
 			} else {
-				ec.SetParamNames("orgName", "id")
-				ec.SetParamValues(tc.reqOrgName, tc.machineID)
+				ec.SetParamNames("orgName", "id", "validationId")
+				ec.SetParamValues(tc.reqOrgName, tc.machineID, tc.validationID)
 			}
 			if tc.user != nil {
 				ec.Set("user", tc.user)
@@ -1021,6 +1045,16 @@ func TestGetMachineValidationResultsHandler(t *testing.T) {
 				for i, expected := range workflowResponse {
 					assert.Equal(t, expected.Name, apiResponse[i].Name)
 				}
+
+				expectedWorkflowID := "machine-validation-result-get-" + tc.machineID
+				if tc.validationID != "" {
+					expectedWorkflowID += "-" + tc.validationID
+				}
+				args := tc.scpClient.Calls[len(tc.scpClient.Calls)-1].Arguments
+				assert.Equal(t, expectedWorkflowID, args.Get(1).(tclient.StartWorkflowOptions).ID)
+				request := args.Get(3).(*corev1.MachineValidationGetRequest)
+				assert.Equal(t, tc.machineID, request.GetMachineId().GetId())
+				assert.Equal(t, tc.validationID, request.GetValidationId().GetValue())
 			}
 		})
 	}
