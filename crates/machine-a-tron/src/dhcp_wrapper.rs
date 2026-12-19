@@ -23,6 +23,7 @@ use dhcproto::v4::MessageType;
 use mac_address::MacAddress;
 use rpc::forge::ManagedHostNetworkConfigResponse;
 use tokio::sync::{RwLock, mpsc, oneshot};
+use tokio::task::JoinHandle;
 
 use crate::api_client::{ApiClient, ClientApiError};
 use crate::config::{DhcpType, MachineATronConfig};
@@ -258,6 +259,18 @@ pub(super) struct DpuDhcpRelayServer {
     request_rx: Arc<RwLock<mpsc::UnboundedReceiver<DhcpRelayReply>>>,
 }
 
+pub(super) struct DpuDhcpRelayHandle {
+    stop: Option<oneshot::Sender<()>>,
+    task: JoinHandle<()>,
+}
+
+impl DpuDhcpRelayHandle {
+    pub(super) async fn stop(&mut self) {
+        drop(self.stop.take());
+        let _ = (&mut self.task).await;
+    }
+}
+
 impl DpuDhcpRelayServer {
     pub(super) fn new(reply_rx: mpsc::UnboundedReceiver<DhcpRelayReply>) -> Self {
         Self {
@@ -271,18 +284,27 @@ impl DpuDhcpRelayServer {
     ///
     /// Only one service will run at a time, so if a prior call to spawn() is still running, this
     /// task will not start accepting requests until the prior task is complete.
+    /// Only the DPU selected as primary by Core can spawn a relay.
     ///
     /// The caller, [`MachineStateMachine`], stores the stop handle in the MachineUp state, so it is
     /// implicitly dropped (and this task stopped) when the mock DPU is rebooted.
     pub(super) fn spawn(
         &self,
         network_config: ManagedHostNetworkConfigResponse,
-    ) -> oneshot::Sender<()> {
+    ) -> Option<DpuDhcpRelayHandle> {
+        if !network_config.is_primary_dpu {
+            return None;
+        }
+
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
         let request_rx = self.request_rx.clone();
-        tokio::spawn(async move {
-            // Only one dhcp relay at a time can respond to requests.
-            let mut request_rx = request_rx.write().await;
+        let task = tokio::spawn(async move {
+            // Only one DHCP relay at a time can respond to requests.
+            let mut request_rx = tokio::select! {
+                biased;
+                _ = &mut stop_rx => return,
+                request_rx = request_rx.write() => request_rx,
+            };
             loop {
                 tokio::select! {
                     _ = &mut stop_rx => {
@@ -299,7 +321,10 @@ impl DpuDhcpRelayServer {
                 }
             }
         });
-        stop_tx
+        Some(DpuDhcpRelayHandle {
+            stop: Some(stop_tx),
+            task,
+        })
     }
 }
 
@@ -335,6 +360,54 @@ mod tests {
     use carbide_test_support::{Check, check_values};
 
     use super::*;
+
+    #[tokio::test]
+    async fn relay_stops_while_waiting_for_request_receiver() {
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let relay = DpuDhcpRelayServer::new(rx);
+        let held_receiver = relay.request_rx.write().await;
+        let mut handle = relay
+            .spawn(ManagedHostNetworkConfigResponse {
+                is_primary_dpu: true,
+                ..Default::default()
+            })
+            .expect("Core's primary DPU can serve the relay");
+        tokio::time::timeout(std::time::Duration::from_secs(1), handle.stop())
+            .await
+            .expect("shutdown waits for the relay task, even with the receiver held");
+        drop(held_receiver);
+    }
+
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn only_the_primary_dpu_serves_the_shared_relay() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let first_dpu = DpuDhcpRelayServer::new(rx);
+        let second_dpu = first_dpu.clone();
+        let mut config = ManagedHostNetworkConfigResponse {
+            use_admin_network: true,
+            admin_interface: Some(rpc::forge::FlatInterfaceConfig {
+                ip: Some("192.0.2.20".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(first_dpu.spawn(config.clone()).is_none());
+
+        config.is_primary_dpu = true;
+        let mut handle = second_dpu
+            .spawn(config)
+            .expect("Core selected the second DPU as primary");
+        let (reply, response) = oneshot::channel();
+        tx.send(reply).unwrap();
+        let response = tokio::time::timeout(std::time::Duration::from_secs(1), response)
+            .await
+            .expect("the primary DPU must answer the host request")
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.ip_address, Ipv4Addr::new(192, 0, 2, 20));
+        handle.stop().await;
+    }
 
     #[test]
     fn derives_vendor_class_from_requester_and_machine() {

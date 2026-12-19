@@ -400,7 +400,7 @@ impl MachineState {
                 let os_fsm = match os_image {
                     OsImage::None => OsFsm::None,
                     OsImage::DpuAgent => OsFsm::DpuAgent(DpuAgentFsm::Discovery),
-                    OsImage::Scout => OsFsm::Scout(ScoutFsm::Discovery),
+                    OsImage::Scout => OsFsm::Scout(ScoutFsm::Running),
                     OsImage::PreIngestionBfb => OsFsm::PreIngestionBfb,
                 };
                 let actions = match os_fsm {
@@ -552,6 +552,7 @@ pub(super) enum Event {
     InitialDiscoveryCompleted,
     AgentControlCompleted,
     MachineNotFound,
+    OsExited,
     NetworkObservationCompleted,
     DpuFlippedToNicMode,
 }
@@ -575,6 +576,7 @@ pub(super) enum Action {
     },
     CancelDhcpRetry,
     PxeBootRequest,
+    StartOs(OsImage),
     InitialDiscoveryRequest(OsImage),
     AgentControlRequest(OsImage),
     DpuAgentNetworkObservation,
@@ -592,7 +594,6 @@ pub(super) enum Timer {
     OsReady,
     /// `GracefulShutdown` → `PowerState` `Off` (`power_off_graceful`).
     PowerOffGraceful,
-    ScoutAgentControlPoll,
     DpuAgentControlPoll,
 }
 
@@ -615,7 +616,11 @@ impl OsFsm {
     fn init_actions(&self) -> Vec<Action> {
         match self {
             Self::None | Self::PreIngestionBfb => vec![],
-            Self::Scout(_) => vec![Action::InitialDiscoveryRequest(OsImage::Scout)],
+            Self::Scout(_) => vec![
+                Action::ConsoleOutputStop,
+                Action::BmcEvent(BmcEvent::BootCompleted),
+                Action::StartOs(OsImage::Scout),
+            ],
             Self::DpuAgent(_) => vec![Action::InitialDiscoveryRequest(OsImage::DpuAgent)],
         }
     }
@@ -648,51 +653,16 @@ impl OsFsm {
 
 #[derive(Copy, Clone, Debug)]
 pub(super) enum ScoutFsm {
-    Discovery,
-    PollingLoop,
+    Running,
     FailedAndWaitForReboot,
 }
 
 impl ScoutFsm {
     fn event(self, event: Event) -> (Self, Vec<Action>) {
-        match self {
-            Self::Discovery => self.fsm_discovery(event),
-            Self::PollingLoop => self.fsm_polling_loop(event),
-            Self::FailedAndWaitForReboot => (self, vec![]),
-        }
-    }
-
-    fn fsm_discovery(self, event: Event) -> (Self, Vec<Action>) {
-        match event {
-            Event::InitialDiscoveryCompleted => (
-                Self::PollingLoop,
-                vec![
-                    Action::ConsoleOutputStop,
-                    Action::BmcEvent(BmcEvent::BootCompleted),
-                    Action::AgentControlRequest(OsImage::Scout),
-                ],
-            ),
-            Event::MachineNotFound => (
-                Self::FailedAndWaitForReboot,
-                vec![
-                    Action::ConsoleOutputStop,
-                    Action::BmcEvent(BmcEvent::BootCompleted),
-                ],
-            ),
-            _ => (self, vec![]),
-        }
-    }
-
-    fn fsm_polling_loop(self, event: Event) -> (Self, Vec<Action>) {
-        match event {
-            Event::AgentControlCompleted => {
-                (self, vec![Action::SetTimer(Timer::ScoutAgentControlPoll)])
-            }
-            Event::TimerAlert(Timer::ScoutAgentControlPoll) => {
-                (self, vec![Action::AgentControlRequest(OsImage::Scout)])
-            }
-            Event::MachineNotFound => (Self::FailedAndWaitForReboot, vec![]),
-            _ => (self, vec![]),
+        if matches!(event, Event::OsExited) {
+            (Self::FailedAndWaitForReboot, vec![])
+        } else {
+            (self, vec![])
         }
     }
 }
@@ -1141,25 +1111,40 @@ mod tests {
     }
 
     #[test]
-    fn output_stops_before_boot_completion_and_steady_agent_work() {
-        for os_image in [OsImage::Scout, OsImage::DpuAgent] {
-            let fsm = host_at("DhcpComplete");
-            let (fsm, actions) = fsm.event(Event::PxeComplete(os_image));
-            assert!(matches!(
-                actions.as_slice(),
-                [Action::InitialDiscoveryRequest(discovery_os)] if *discovery_os == os_image
-            ));
+    fn scout_starts_at_pxe_handoff() {
+        let (fsm, actions) = host_at("DhcpComplete").event(Event::PxeComplete(OsImage::Scout));
+        assert!(matches!(
+            actions.as_slice(),
+            [
+                Action::ConsoleOutputStop,
+                Action::BmcEvent(BmcEvent::BootCompleted),
+                Action::StartOs(OsImage::Scout),
+            ]
+        ));
+        let (fsm, actions) = fsm.event(Event::OsExited);
+        assert!(actions.is_empty());
+        assert!(fsm.event(Event::PowerOn).0.booted_os().is_none());
+    }
 
-            let (_, actions) = fsm.event(Event::InitialDiscoveryCompleted);
-            assert!(matches!(
-                actions.as_slice(),
-                [
-                    Action::ConsoleOutputStop,
-                    Action::BmcEvent(BmcEvent::BootCompleted),
-                    Action::AgentControlRequest(agent_os),
-                ] if *agent_os == os_image
-            ));
-        }
+    #[test]
+    fn output_stops_before_boot_completion_and_steady_agent_work() {
+        let os_image = OsImage::DpuAgent;
+        let fsm = host_at("DhcpComplete");
+        let (fsm, actions) = fsm.event(Event::PxeComplete(os_image));
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::InitialDiscoveryRequest(discovery_os)] if *discovery_os == os_image
+        ));
+
+        let (_, actions) = fsm.event(Event::InitialDiscoveryCompleted);
+        assert!(matches!(
+            actions.as_slice(),
+            [
+                Action::ConsoleOutputStop,
+                Action::BmcEvent(BmcEvent::BootCompleted),
+                Action::AgentControlRequest(agent_os),
+            ] if *agent_os == os_image
+        ));
     }
 
     #[test]
@@ -1183,21 +1168,17 @@ mod tests {
 
     #[test]
     fn initial_discovery_failure_stops_output_and_completes_boot() {
-        for os_fsm in [
-            OsFsm::Scout(ScoutFsm::Discovery),
-            OsFsm::DpuAgent(DpuAgentFsm::Discovery),
-        ] {
-            let (os_fsm, actions) = os_fsm.event(Event::MachineNotFound);
-            assert!(os_fsm.is_awaiting_reboot());
-            // The OS has booted even if discovery cannot find its machine; the BMC must
-            // still consume the one-time boot override and record boot completion.
-            assert!(matches!(
-                actions.as_slice(),
-                [
-                    Action::ConsoleOutputStop,
-                    Action::BmcEvent(BmcEvent::BootCompleted)
-                ]
-            ));
-        }
+        let os_fsm = OsFsm::DpuAgent(DpuAgentFsm::Discovery);
+        let (os_fsm, actions) = os_fsm.event(Event::MachineNotFound);
+        assert!(os_fsm.is_awaiting_reboot());
+        // The OS has booted even if discovery cannot find its machine; the BMC must
+        // still consume the one-time boot override and record boot completion.
+        assert!(matches!(
+            actions.as_slice(),
+            [
+                Action::ConsoleOutputStop,
+                Action::BmcEvent(BmcEvent::BootCompleted)
+            ]
+        ));
     }
 }
