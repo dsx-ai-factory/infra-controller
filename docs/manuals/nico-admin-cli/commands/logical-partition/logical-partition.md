@@ -30,6 +30,7 @@ Print help
 | [`show`](./logical-partition-show.md) | Display logical partition information |
 | [`create`](./logical-partition-create.md) | Create logical partition |
 | [`delete`](./logical-partition-delete.md) | Delete logical partition |
+| [`set-multicast-limit`](./logical-partition-set-multicast-limit.md) | Set or clear the multicast groups limit override for new physical partitions |
 
 ---
 

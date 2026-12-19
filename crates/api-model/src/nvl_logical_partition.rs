@@ -15,9 +15,10 @@
  * limitations under the License.
  */
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use carbide_uuid::nvlink::NvLinkLogicalPartitionId;
+use carbide_uuid::rack::RackId;
 use chrono::{DateTime, Utc};
 use config_version::ConfigVersion;
 use serde::{Deserialize, Serialize};
@@ -42,9 +43,6 @@ pub struct NewLogicalPartition {
 pub struct LogicalPartitionConfig {
     pub metadata: Metadata,
     pub tenant_organization_id: TenantOrganizationId,
-    /// Size each physical partition's multicast groups limit by its GPU count.
-    #[serde(default)]
-    pub scale_multicast_with_gpu_count: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
@@ -68,8 +66,13 @@ pub struct LogicalPartition {
     pub description: String,
     pub labels: HashMap<String, String>,
     pub tenant_organization_id: TenantOrganizationId,
-    /// Size each physical partition's multicast groups limit by its GPU count.
-    pub scale_multicast_with_gpu_count: bool,
+    /// Multicast groups limits an admin set for this logical partition's physical
+    /// partitions on single racks, applied when each is created. Racks absent here
+    /// use the default.
+    pub rack_multicast_groups_limits: BTreeMap<RackId, u32>,
+    /// Like `rack_multicast_groups_limits`, for hosts without a rack, keyed by their
+    /// GPU chassis serial.
+    pub chassis_serial_multicast_groups_limits: BTreeMap<String, u32>,
 
     pub config_version: ConfigVersion,
 
@@ -78,6 +81,31 @@ pub struct LogicalPartition {
     pub created: DateTime<Utc>,
     pub updated: DateTime<Utc>,
     pub deleted: Option<DateTime<Utc>>,
+}
+
+/// Where an admin-set multicast groups limit applies: a logical partition's
+/// physical partitions on one rack, or, for hosts without a rack, on one GPU
+/// chassis. A host is in the scope of its rack if it has one, else its chassis.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MulticastGroupsLimitScope {
+    Rack(RackId),
+    ChassisSerial(String),
+}
+
+impl LogicalPartition {
+    /// The admin-set multicast groups limit for this logical partition in `scope`,
+    /// or `None` for the default.
+    pub fn multicast_groups_limit(&self, scope: &MulticastGroupsLimitScope) -> Option<u32> {
+        match scope {
+            MulticastGroupsLimitScope::Rack(rack_id) => {
+                self.rack_multicast_groups_limits.get(rack_id)
+            }
+            MulticastGroupsLimitScope::ChassisSerial(serial) => {
+                self.chassis_serial_multicast_groups_limits.get(serial)
+            }
+        }
+        .copied()
+    }
 }
 
 /// Returns whether a logical partition was deleted by user
@@ -92,7 +120,12 @@ pub struct LogicalPartitionSnapshotPgJson {
     pub description: String,
     pub labels: HashMap<String, String>,
     pub tenant_organization_id: TenantOrganizationId,
-    pub scale_multicast_with_gpu_count: bool,
+    pub rack_multicast_groups_limits: BTreeMap<RackId, u32>,
+    pub chassis_serial_multicast_groups_limits: BTreeMap<String, u32>,
+    // The row's `scale_multicast_with_gpu_count` column (#9925, never in a release) is
+    // deliberately not read: GPU-count scaling was replaced by the overrides above, and
+    // a row that saved `true` gets the default unless an override applies. A later
+    // migration drops the column.
     pub config_version: ConfigVersion,
     pub partition_state: LogicalPartitionState,
     pub created: DateTime<Utc>,
@@ -109,7 +142,8 @@ impl TryFrom<LogicalPartitionSnapshotPgJson> for LogicalPartition {
             description: value.description,
             labels: value.labels,
             tenant_organization_id: value.tenant_organization_id,
-            scale_multicast_with_gpu_count: value.scale_multicast_with_gpu_count,
+            rack_multicast_groups_limits: value.rack_multicast_groups_limits,
+            chassis_serial_multicast_groups_limits: value.chassis_serial_multicast_groups_limits,
             config_version: value.config_version,
             partition_state: value.partition_state,
             created: value.created,
