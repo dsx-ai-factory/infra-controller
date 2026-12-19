@@ -1793,24 +1793,31 @@ pub(super) fn effective_virtualization_type(
     Ok(virtualization_type)
 }
 
-/// `set_astra_config_status` reports attempted Astra reconciliation independently
-/// of HBN/DHCP acknowledgements. If there is no Astra config, then the
-/// report is unchanged. For ok case, attachment status is filled in.
-/// If an error is encountered, there are two cases cases, one where the
-/// failure includes attachment status (error is set to NotConverged) and
-/// the other where errpr is encountered but no status could be filled in
-/// due to the nature of the error (for example when deleting a stale vni).
+/// `set_astra_config_status` sends the result of attempted Astra
+/// reconciliation independently of HBN/DHCP acknowledgements to the core.
+/// Error and ok cases are converted to AstraConfigStatus which is reported to core.
+/// If there is no Astra config, then the report is unchanged. For ok case,
+/// attachment status is filled in. If an error is encountered, there are two
+/// cases, one where the failure includes attachment status (error is set to
+/// NotConverged) and the other where error is encountered but no status could
+/// be filled in. Both error cases are converted to AstraConfigStatus. We
+/// return an optional result for health reporting without carrying another
+/// copy of the attachment status. None means attachment configuration is absent
+/// or intentionally omitted.
 pub(super) fn set_astra_config_status(
     config: Option<&rpc::AstraConfig>,
     result: Result<rpc::AstraConfigStatus, astra_weave::AstraReconcileError>,
     status_out: &mut rpc::DpuNetworkStatus,
-) {
-    if config.is_none() {
-        return;
+) -> Option<eyre::Result<()>> {
+    if !config.is_some_and(|config| config.is_attachment_config_present.unwrap_or(true)) {
+        return None;
     }
 
-    status_out.astra_config_status = Some(match result {
-        Ok(status) | Err(astra_weave::AstraReconcileError::NotConverged { status, .. }) => status,
+    let (status, outcome) = match result {
+        Ok(status) => (status, Ok(())),
+        Err(astra_weave::AstraReconcileError::NotConverged { status, cause }) => {
+            (status, Err(cause))
+        }
         Err(astra_weave::AstraReconcileError::Failed(err)) => {
             tracing::error!(
                 error = format!("{err:#}"),
@@ -1822,13 +1829,18 @@ pub(super) fn set_astra_config_status(
             }
             // An empty report retracts Core's previous Astra readiness. Omitting
             // the report would leave that observation unchanged after failure.
-            rpc::AstraConfigStatus {
-                is_attachment_status_present: Some(true),
-                is_maintenance_status_present: Some(false),
-                ..Default::default()
-            }
+            (
+                rpc::AstraConfigStatus {
+                    is_attachment_status_present: Some(true),
+                    is_maintenance_status_present: Some(false),
+                    ..Default::default()
+                },
+                Err(err),
+            )
         }
-    });
+    };
+    status_out.astra_config_status = Some(status);
+    Some(outcome)
 }
 
 /// Reports network versions and service NSG metadata alongside the existing instance acknowledgement.

@@ -1019,8 +1019,8 @@ tokio::task_local! {
 
 /// Reconciles Astra configuration during an agent main-loop iteration.
 /// `None` returns an empty status without contacting Weave. `Ok` contains Ready
-/// only when the complete service state matches. `NotConverged` is returned
-/// if the response the attachment statuses. Invalid configuration, observation
+/// only when the complete service state matches. `NotConverged` is returned if
+/// error response contains attachment statuses. Invalid configuration, observation
 /// failures, incomplete cleanup and stale cleanup failures return `Failed`
 /// because no attachment can hold the diagnostic.
 pub(super) async fn build_notify_weave_ew_vpc_astra_config(

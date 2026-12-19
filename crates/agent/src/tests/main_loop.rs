@@ -62,33 +62,34 @@ fn astra_status_reporting_maps_results_and_preserves_network_errors() {
             ..Default::default()
         };
 
-        set_astra_config_status(
+        let convergence = set_astra_config_status(
             row.configured.then_some(&config),
             row.result,
             &mut status_out,
         );
-        (status_out.astra_config_status, status_out.network_config_error)
+        (status_out.astra_config_status, status_out.network_config_error,
+            convergence.map(|result| result.map_err(|error| error.to_string())))
     };
         "absent configuration leaves Astra status absent" {
             Row {
                 configured: false,
                 result: Ok(rpc::AstraConfigStatus::default()),
                 previous_error: None,
-            } => (None, None),
+            } => (None, None, None),
         }
         "successful reconciliation preserves its observations" {
             Row {
                 configured: true,
                 result: Ok(ready_status.clone()),
                 previous_error: None,
-            } => (Some(ready_status.clone()), None),
+            } => (Some(ready_status.clone()), None, Some(Ok(()))),
         }
         "successful reconciliation keeps an earlier network error" {
             Row {
                 configured: true,
                 result: Ok(ready_status.clone()),
                 previous_error: Some("HBN update failed"),
-            } => (Some(ready_status), Some("HBN update failed".to_string())),
+            } => (Some(ready_status), Some("HBN update failed".to_string()), Some(Ok(()))),
         }
         "attachment errors preserve their status and an earlier network error" {
             Row {
@@ -101,6 +102,7 @@ fn astra_status_reporting_maps_results_and_preserves_network_errors() {
             } => (
                 Some(error_status.clone()),
                 Some("HBN update failed".to_string()),
+                Some(Err("attachment is not ready".to_string())),
             ),
         }
         // Core retracts old readiness for an explicit empty report; an omitted
@@ -117,6 +119,7 @@ fn astra_status_reporting_maps_results_and_preserves_network_errors() {
                     ..Default::default()
                 }),
                 Some("astra list failed".to_string()),
+                Some(Err("astra list failed".to_string())),
             ),
         }
         "an earlier network error keeps its diagnostic" {
@@ -131,6 +134,7 @@ fn astra_status_reporting_maps_results_and_preserves_network_errors() {
                     ..Default::default()
                 }),
                 Some("HBN update failed".to_string()),
+                Some(Err("astra list failed".to_string())),
             ),
         }
     );
