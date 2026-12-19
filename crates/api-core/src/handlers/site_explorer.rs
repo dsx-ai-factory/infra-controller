@@ -95,6 +95,7 @@ pub(crate) async fn find_explored_managed_host_ids(
         api.pg_pool(),
         ManagedHostReportScope::All(&endpoints),
         &api.runtime_config.site_explorer,
+        &api.runtime_config.bluefield_bmc_rules,
     )
     .await?;
     let host_ids = managed_hosts
@@ -148,6 +149,7 @@ pub(crate) async fn find_explored_managed_hosts_by_ids(
         api.pg_pool(),
         ManagedHostReportScope::ByIps(ips),
         &api.runtime_config.site_explorer,
+        &api.runtime_config.bluefield_bmc_rules,
     )
     .await?;
     Ok(Response::new(
@@ -171,6 +173,7 @@ pub(crate) async fn get_site_exploration_report(
         api.pg_pool(),
         ManagedHostReportScope::All(&endpoints),
         &api.runtime_config.site_explorer,
+        &api.runtime_config.bluefield_bmc_rules,
     )
     .await?;
     let last_run = db::site_explorer_run_status::fetch(api.pg_pool()).await?;

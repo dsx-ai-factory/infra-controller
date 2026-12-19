@@ -22,6 +22,7 @@ use std::net::IpAddr;
 use std::str::FromStr;
 use std::sync::Arc;
 
+pub use carbide_hw_identification::bluefield_bmc::BlueFieldBmcRules;
 use carbide_hw_identification::bluefield_bmc::{
     self, BmcInventory, ChassisInventory, is_dpu_product_chassis_id,
 };
@@ -310,30 +311,24 @@ impl EndpointExplorationReport {
         })
     }
 
-    /// Returns the primary system model, falling back to DPU or chassis identification.
-    pub fn model(&self) -> Option<String> {
-        // Prefer Systems, not Chassis; at least for Lenovo, Chassis has what is more of a SKU instead of the actual model name.
-        let system_with_model = self
+    /// Returns the primary system model, falling back to DPU generation or a chassis model.
+    /// DPU generation uses the supplied rules.
+    /// Explicit primary-system values, including `N/A`, are preserved.
+    pub fn model(&self, rules: &BlueFieldBmcRules) -> Option<String> {
+        if let Some(model) = self
             .primary_system()
-            .filter(|system| system.model.is_some());
-        Some(match system_with_model {
-            Some(system) => match &system.model {
-                Some(model) => model.to_owned(),
-                None => {
-                    return None;
-                }
-            },
-            None if self.is_dpu() => self
-                .identify_dpu()
-                .map(|d| d.to_string())
-                .unwrap_or_else(|| "unknown model".to_string()),
-            None => match self.chassis.iter().find(|&x| x.model.is_some()) {
-                Some(chassis) => chassis.model.as_ref().unwrap().to_string(),
-                None => {
-                    return None;
-                }
-            },
-        })
+            .and_then(|system| system.model.as_ref())
+        {
+            return Some(model.clone());
+        }
+        if self.is_dpu() {
+            return self
+                .identify_dpu(rules)
+                .map(|generation| generation.to_string());
+        }
+        self.chassis
+            .iter()
+            .find_map(|chassis| chassis.model.clone())
     }
 
     pub fn all_mac_addresses(&self) -> Vec<MacAddress> {
@@ -1285,11 +1280,10 @@ impl EndpointExplorationReport {
             .any(|c| c.id.to_lowercase().contains("mgx_nvswitch_0"))
     }
 
-    /// Return `DpuModel` if the explored endpoint is a DPU.
-    /// Use the first matching part-number rule for the primary system or product chassis
-    /// only when no model is recognized.
-    /// Return `Unknown` if recognized models conflict or no rule matches.
-    pub fn identify_dpu(&self) -> Option<DpuModel> {
+    /// Returns a DPU's generation using configured rules ahead of built-in model and part-number rules.
+    /// Returns `Some(Unknown)` when a matching rule rejects the inventory or none matches,
+    /// and `None` when the endpoint is not a DPU.
+    pub fn identify_dpu(&self, rules: &BlueFieldBmcRules) -> Option<DpuModel> {
         self.is_dpu().then(|| {
             BmcInventory {
                 service_root_product: self
@@ -1301,7 +1295,7 @@ impl EndpointExplorationReport {
                     .and_then(|system| system.part_number.as_deref()),
                 chassis: self.chassis.as_slice(),
             }
-            .identify()
+            .identify(rules)
             .map(DpuModel::from_generation)
             .unwrap_or(DpuModel::Unknown)
         })
@@ -2932,6 +2926,7 @@ mod explored_mlx_device_tests {
 
     #[test]
     fn new_bf4_ids_use_bmc_chassis_for_identity_and_pairing() {
+        let rules = BlueFieldBmcRules::default();
         const SERIAL: &str = "MT2610604VN4";
         let mut report = dpu_report_with_bf4_bmc_chassis("BlueField_BMC_0", "900-9D4A4-00CB-TS4");
         let bmc_chassis = report
@@ -2942,7 +2937,7 @@ mod explored_mlx_device_tests {
         bmc_chassis.serial_number = Some(SERIAL.to_string());
         bmc_chassis.model = Some("B4240".to_string());
 
-        assert_eq!(report.identify_dpu(), Some(DpuModel::BlueField4));
+        assert_eq!(report.identify_dpu(&rules), Some(DpuModel::BlueField4));
         assert_eq!(report.machine_id_serial_number(), Some(SERIAL));
         assert_eq!(report.dpu_pairing_serial_number(), Some(SERIAL));
     }
@@ -3502,6 +3497,7 @@ mod tests {
 
     #[test]
     fn additional_systems_do_not_change_host_identity_or_model() {
+        let rules = BlueFieldBmcRules::default();
         let primary = ComputerSystem {
             id: "System_0".into(),
             manufacturer: Some("NVIDIA".into()),
@@ -3536,7 +3532,7 @@ mod tests {
         };
         multiple.generate_machine_id(true).unwrap();
         assert_eq!(multiple.machine_id, single.machine_id);
-        assert_eq!(multiple.model(), single.model());
+        assert_eq!(multiple.model(&rules), single.model(&rules));
         assert_eq!(multiple.primary_system().unwrap().id, "System_0");
         assert_eq!(multiple.all_mac_addresses(), single.all_mac_addresses());
         let encoded = serde_json::to_string(&multiple).unwrap();
@@ -3548,6 +3544,7 @@ mod tests {
 
     #[test]
     fn host_model_uses_primary_or_chassis_without_falling_back_to_component_systems() {
+        let rules = BlueFieldBmcRules::default();
         value_scenarios!(run = |primary_model: Option<&str>| {
             let report = EndpointExplorationReport {
                 systems: vec![ComputerSystem {
@@ -3560,7 +3557,7 @@ mod tests {
                     model: Some("host chassis".into()), ..Default::default()
                 }], ..Default::default()
             };
-            report.model()
+            report.model(&rules)
         };
             "model source" {
                 Some("host model") => Some("host model".to_string()),
@@ -3618,7 +3615,28 @@ mod tests {
     }
 
     #[test]
+    fn model_uses_dpu_identification_before_chassis_fallback() {
+        let rules = BlueFieldBmcRules::default();
+        let mut report = EndpointExplorationReport {
+            systems: vec![ComputerSystem {
+                id: "Bluefield".into(),
+                ..Default::default()
+            }],
+            chassis: vec![Chassis {
+                id: "Card1".into(),
+                model: Some("GB200".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(report.model(&rules).as_deref(), Some("unknown"));
+        report.systems[0].model = Some("N/A".into());
+        assert_eq!(report.model(&rules).as_deref(), Some("N/A"));
+    }
+
+    #[test]
     fn identify_dpu_recognizes_bluefield_model_variants() {
+        let rules = BlueFieldBmcRules::default();
         value_scenarios!(
             run = |(system_id, root_product, model): (&str, Option<&str>, &str)| {
                 let report = EndpointExplorationReport {
@@ -3637,9 +3655,9 @@ mod tests {
                     }],
                     ..Default::default()
                 };
-                let identified = report.identify_dpu();
+                let identified = report.identify_dpu(&rules);
                 if let Some(dpu_model) = &identified {
-                    assert_eq!(report.model(), Some(dpu_model.to_string()));
+                    assert_eq!(report.model(&rules), Some(dpu_model.to_string()));
                 }
                 identified
             };
@@ -3657,6 +3675,7 @@ mod tests {
 
     #[test]
     fn identify_dpu_part_number_fallback_without_os_preserves_reported_model() {
+        let rules = BlueFieldBmcRules::default();
         // The fields reported in issue #10701; neither Product nor Card1 was supplied.
         let mut report = EndpointExplorationReport {
             systems: vec![ComputerSystem {
@@ -3674,16 +3693,17 @@ mod tests {
             ..Default::default()
         };
 
-        assert_eq!(report.identify_dpu(), Some(DpuModel::BlueField3));
-        assert_eq!(report.model().as_deref(), Some("N/A"));
+        assert_eq!(report.identify_dpu(&rules), Some(DpuModel::BlueField3));
+        assert_eq!(report.model(&rules).as_deref(), Some("N/A"));
 
         report.systems[0].model = None;
-        assert_eq!(report.identify_dpu(), Some(DpuModel::BlueField3));
-        assert_eq!(report.model().as_deref(), Some("bluefield3"));
+        assert_eq!(report.identify_dpu(&rules), Some(DpuModel::BlueField3));
+        assert_eq!(report.model(&rules).as_deref(), Some("bluefield3"));
     }
 
     #[test]
     fn identify_dpu_part_number_fallback_uses_only_primary_system_and_product_chassis() {
+        let rules = BlueFieldBmcRules::default();
         value_scenarios!(
             run = |(system_id, system_part, chassis_id): (&str, Option<&str>, Option<&str>)| {
                 let report = EndpointExplorationReport {
@@ -3704,7 +3724,7 @@ mod tests {
                     }).collect(),
                     ..Default::default()
                 };
-                report.identify_dpu()
+                report.identify_dpu(&rules)
             };
             "saved part numbers work without any chassis model" {
                 ("Bluefield", Some("900-9D3B6-00CV-AA0"), None) => Some(DpuModel::BlueField3),
@@ -3719,6 +3739,7 @@ mod tests {
 
     #[test]
     fn identify_dpu_requires_agreeing_recognized_chassis_models() {
+        let rules = BlueFieldBmcRules::default();
         value_scenarios!(
             run = |models: Vec<(&str, Option<&str>)>| {
                 let mut report = EndpointExplorationReport {
@@ -3733,10 +3754,10 @@ mod tests {
                     }).collect(),
                     ..Default::default()
                 };
-                let identified = report.identify_dpu();
+                let identified = report.identify_dpu(&rules);
                 assert!(report.is_dpu());
                 report.chassis.reverse();
-                assert_eq!(report.identify_dpu(), identified, "chassis order must not affect identification");
+                assert_eq!(report.identify_dpu(&rules), identified, "chassis order must not affect identification");
                 identified
             };
             "placeholder Card1 model allows either product BMC chassis" {

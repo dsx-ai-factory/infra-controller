@@ -49,6 +49,7 @@ fn bluefield_bmc_reports_resolve_existing_firmware_profiles() {
             "Bluefield 2 SmartNIC Main Card",
             "Bluefield 3 SmartNIC Main Card",
         ]),
+        Default::default(),
     )
     .create_snapshot();
     for (system_model, card_model, expected_profile) in [
@@ -103,6 +104,105 @@ fn bluefield_bmc_reports_resolve_existing_firmware_profiles() {
     );
 }
 
+#[test]
+fn bluefield_bmc_rules_override_and_removal_recompute_persisted_dpu_models() {
+    use bmc_vendor::BMCVendor;
+    use model::site_explorer::{BlueFieldBmcRules, ComputerSystem, EndpointExplorationReport};
+
+    let profiles = [
+        "Bluefield 2 SmartNIC Main Card",
+        "Bluefield 3 SmartNIC Main Card",
+    ]
+    .into_iter()
+    .map(|name| {
+        (
+            name.to_owned(),
+            Firmware {
+                vendor: BMCVendor::Nvidia,
+                model: name.into(),
+                ..Default::default()
+            },
+        )
+    })
+    .collect();
+    let config = |generation: Option<&str>| {
+        let rules: BlueFieldBmcRules = generation.map(|generation| serde_json::from_value(serde_json::json!([{
+            "id": "site-card", "generation": generation,
+            "conditions": [{"sources": ["system_part_number"], "patterns": [{"prefix": "900-9D3B6"}]}]
+        }])).unwrap()).unwrap_or_default();
+        FirmwareConfig::new(Default::default(), &HashMap::new(), &profiles, rules)
+    };
+    let mut report = EndpointExplorationReport {
+        vendor: Some(BMCVendor::Nvidia),
+        model: Some("bluefield3".into()),
+        systems: vec![ComputerSystem {
+            id: "Bluefield".into(),
+            part_number: Some("900-9D3B6-00CV-AA0".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(
+        config(None)
+            .create_snapshot()
+            .find(BMCVendor::Nvidia, "unknown")
+            .is_none()
+    );
+    for (generation, expected) in [
+        (Some("unknown"), None),
+        (Some("bluefield2"), Some("Bluefield 2 SmartNIC Main Card")),
+    ] {
+        let config = config(generation);
+        assert_eq!(config.model_for_report(&report).as_deref(), generation);
+        let snapshot = config.create_snapshot_with_overrides([]);
+        assert_eq!(snapshot.bluefield_bmc_rules(), config.bluefield_bmc_rules());
+        assert_eq!(
+            snapshot
+                .find_fw_info_for_host_report(&report)
+                .map(|fw| fw.model),
+            expected.map(str::to_owned)
+        );
+    }
+    // A persisted site inference must not outlive removal of the site rules.
+    report.model = Some("bluefield2".into());
+    assert_eq!(
+        config(None)
+            .create_snapshot()
+            .find_fw_info_for_host_report(&report)
+            .unwrap()
+            .model,
+        "Bluefield 3 SmartNIC Main Card"
+    );
+    // Explicit Redfish facts retain priority over inferred generation and cache.
+    report.systems[0].model = Some("N/A".into());
+    assert!(
+        config(Some("bluefield2"))
+            .create_snapshot()
+            .find_fw_info_for_host_report(&report)
+            .is_none()
+    );
+    report.systems[0].model = Some("Bluefield 3 SmartNIC Main Card".into());
+    assert_eq!(
+        config(Some("unknown"))
+            .create_snapshot()
+            .find_fw_info_for_host_report(&report)
+            .unwrap()
+            .model,
+        "Bluefield 3 SmartNIC Main Card"
+    );
+    // Non-DPU reports keep the existing persisted-model lookup behavior.
+    report.systems[0].id = "System".into();
+    report.model = Some("bluefield2".into());
+    assert_eq!(
+        config(None)
+            .create_snapshot()
+            .find_fw_info_for_host_report(&report)
+            .unwrap()
+            .model,
+        "Bluefield 2 SmartNIC Main Card"
+    );
+}
+
 const LENOVO_CFG: &str = r#"
 model = "ThinkSystem HS350X V3"
 vendor = "Lenovo"
@@ -131,7 +231,12 @@ fn catalog_diagnostics_exclude_artifacts_and_invalid_source() -> eyre::Result<()
         .span()
         .expect("TOML parser exposes the invalid byte range");
     std::fs::write(invalid.join("metadata.toml"), invalid_source)?;
-    let mut config = FirmwareConfig::new(directory.path().into(), &HashMap::new(), &HashMap::new());
+    let mut config = FirmwareConfig::new(
+        directory.path().into(),
+        &HashMap::new(),
+        &HashMap::new(),
+        Default::default(),
+    );
     config.add_test_override(
         LENOVO_CFG
             .replace("filename =", "url =")

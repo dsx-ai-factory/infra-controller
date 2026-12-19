@@ -19,7 +19,7 @@ use carbide_network::{is_locally_administered_mac, sanitized_mac};
 use mac_address::MacAddress;
 use model::DpuModel;
 use model::site_explorer::{
-    EndpointExplorationReport, ExploredEndpoint, Service, is_bluefield_system,
+    BlueFieldBmcRules, EndpointExplorationReport, ExploredEndpoint, Service, is_bluefield_system,
 };
 
 /// Operations on the reports stored in an explored endpoint.
@@ -71,14 +71,14 @@ pub(super) trait ExploredEndpointExt {
     ///
     /// The method should be migrated to the DPU directly providing the
     /// MAC address: https://redmine.mellanox.com/issues/3749837
-    fn find_host_pf_mac_address(&self) -> Result<MacAddress, String>;
+    fn find_host_pf_mac_address(&self, rules: &BlueFieldBmcRules) -> Result<MacAddress, String>;
 
     /// The host-facing PF MAC of a discovered DPU, or `None` if it can't be determined.
-    fn get_host_pf_mac_address(&self) -> Option<MacAddress>;
+    fn get_host_pf_mac_address(&self, rules: &BlueFieldBmcRules) -> Option<MacAddress>;
 }
 
 impl ExploredEndpointExt for ExploredEndpoint {
-    fn find_host_pf_mac_address(&self) -> Result<MacAddress, String> {
+    fn find_host_pf_mac_address(&self, rules: &BlueFieldBmcRules) -> Result<MacAddress, String> {
         // Base-MAC derivation has three paths, tried in order of trust:
         //   1. Primary  : any explored ComputerSystem base_mac (OEM Redfish BaseMAC).
         //   2. Legacy   : derived from UpdateService/FirmwareInventory/DPU_SYS_IMAGE.Version.
@@ -116,11 +116,11 @@ impl ExploredEndpointExt for ExploredEndpoint {
         }
 
         // Path 3: BMC manager eth0 MAC minus a per-platform offset.
-        derive_base_mac_from_bmc_eth0(&self.report).ok_or(legacy_err)
+        derive_base_mac_from_bmc_eth0(&self.report, rules).ok_or(legacy_err)
     }
 
-    fn get_host_pf_mac_address(&self) -> Option<MacAddress> {
-        match self.find_host_pf_mac_address() {
+    fn get_host_pf_mac_address(&self, rules: &BlueFieldBmcRules) -> Option<MacAddress> {
+        match self.find_host_pf_mac_address(rules) {
             Ok(m) => Some(m),
             Err(error) => {
                 tracing::error!(%error, dpu_bmc_ip_address = %self.address, "Failed to find base mac address for DPU");
@@ -229,8 +229,11 @@ const BF3_ETH0_TO_BASE_MAC_OFFSET: u64 = 0x25; // measured: BlueField-3, see abo
 
 /// The per-platform offset to subtract from the BMC manager eth0 MAC to obtain
 /// the DPU PF0 base MAC, or `None` for platforms we can't classify (we never guess).
-fn bmc_eth0_to_base_mac_offset(report: &EndpointExplorationReport) -> Option<u64> {
-    match report.identify_dpu()? {
+fn bmc_eth0_to_base_mac_offset(
+    report: &EndpointExplorationReport,
+    rules: &BlueFieldBmcRules,
+) -> Option<u64> {
+    match report.identify_dpu(rules)? {
         DpuModel::BlueField3 => Some(BF3_ETH0_TO_BASE_MAC_OFFSET),
         DpuModel::BlueField2 | DpuModel::BlueField4 | DpuModel::Unknown => None,
     }
@@ -240,8 +243,11 @@ fn bmc_eth0_to_base_mac_offset(report: &EndpointExplorationReport) -> Option<u64
 /// BMC manager eth0 MAC minus a platform-specific offset. Returns `None` if the
 /// eth0 interface MAC is missing, locally-administered (pre-sync), the platform
 /// is unknown, or the subtraction would underflow.
-fn derive_base_mac_from_bmc_eth0(report: &EndpointExplorationReport) -> Option<MacAddress> {
-    let offset = bmc_eth0_to_base_mac_offset(report)?;
+fn derive_base_mac_from_bmc_eth0(
+    report: &EndpointExplorationReport,
+    rules: &BlueFieldBmcRules,
+) -> Option<MacAddress> {
+    let offset = bmc_eth0_to_base_mac_offset(report, rules)?;
 
     // Pick the eth0 interface specifically -- the OOB interface also lives in
     // the manager's ethernet_interfaces list.
@@ -430,6 +436,7 @@ mod tests {
 
     #[test]
     fn bmc_eth0_offset_skips_locally_administered_mac() {
+        let rules = BlueFieldBmcRules::default();
         check_values(
             [
                 Check {
@@ -455,40 +462,104 @@ mod tests {
             ],
             |(model, eth0_mac)| {
                 let report = report_with_card1_and_eth0(model, eth0_mac);
-                assert_eq!(bmc_eth0_to_base_mac_offset(&report), Some(0x25));
-                derive_base_mac_from_bmc_eth0(&report)
+                assert_eq!(bmc_eth0_to_base_mac_offset(&report, &rules), Some(0x25));
+                derive_base_mac_from_bmc_eth0(&report, &rules)
             },
         );
     }
 
     #[test]
     fn bmc_eth0_offset_fallback_unsupported_for_bf2() {
+        let rules = BlueFieldBmcRules::default();
         // BlueField-2 is intentionally not supported by the BMC eth0 offset
         // fallback, so derivation must return None even when an eth0 MAC exists.
         let mut report = load_bf2_ep_report();
-        assert_eq!(report.identify_dpu(), Some(DpuModel::BlueField2));
-        assert_eq!(report.model().as_deref(), Some("bluefield2"));
+        assert_eq!(report.identify_dpu(&rules), Some(DpuModel::BlueField2));
+        assert_eq!(report.model(&rules).as_deref(), Some("bluefield2"));
         for s in report.systems.iter_mut() {
             s.base_mac = None;
         }
-        assert!(bmc_eth0_to_base_mac_offset(&report).is_none());
-        assert!(derive_base_mac_from_bmc_eth0(&report).is_none());
+        assert!(bmc_eth0_to_base_mac_offset(&report, &rules).is_none());
+        assert!(derive_base_mac_from_bmc_eth0(&report, &rules).is_none());
     }
 
     #[test]
     fn bf4_with_legacy_ids_skips_bmc_eth0_offset() {
+        let rules = BlueFieldBmcRules::default();
         // This BF4 has a usable eth0 MAC and predates the BF4-specific topology IDs.
         let report = report_with_card1_and_eth0("B4240", "5c:25:73:9e:ac:eb");
-        assert_eq!(report.identify_dpu(), Some(DpuModel::BlueField4));
+        assert_eq!(report.identify_dpu(&rules), Some(DpuModel::BlueField4));
         assert!(
             explored_endpoint(report)
-                .find_host_pf_mac_address()
+                .find_host_pf_mac_address(&rules)
                 .is_err()
         );
     }
 
     #[test]
+    fn configured_generation_rules_reach_enrichment_and_pf0_classification() {
+        use figment::Figment;
+        use figment::providers::{Format, Toml};
+
+        use crate::host_dpu_matches::matched_inventory_dpu;
+
+        let rules: BlueFieldBmcRules = Figment::from(Toml::string(
+            r#"
+            [[bluefield_bmc_rules]]
+            id = "site-exclude"
+            generation = "unknown"
+            conditions = [
+                {sources = ["system_part_number"], patterns = [{exact = "OEM-BF3"}]},
+                {sources = ["chassis_model"], patterns = [{exact = "blocked"}]},
+            ]
+
+            [[bluefield_bmc_rules]]
+            id = "site-bf3"
+            generation = "bluefield3"
+            conditions = [
+                {sources = ["system_part_number"], patterns = [{exact = "OEM-BF3"}]},
+            ]
+        "#,
+        ))
+        .extract_inner("bluefield_bmc_rules")
+        .unwrap();
+        let firmware = carbide_firmware::FirmwareConfig::new(
+            Default::default(),
+            &Default::default(),
+            &Default::default(),
+            rules.clone(),
+        )
+        .create_snapshot();
+        let host = explored_endpoint(EndpointExplorationReport::default());
+        for (chassis_model, expected_model, expected_mac) in [
+            (
+                "OEM card",
+                "bluefield3",
+                Some("5c:25:73:9e:ac:c6".parse::<MacAddress>().unwrap()),
+            ),
+            ("blocked", "unknown", None),
+        ] {
+            let mut report = report_with_card1_and_eth0(chassis_model, "5c:25:73:9e:ac:eb");
+            report.systems[0].part_number = Some("OEM-BF3".into());
+            crate::enrich_endpoint_exploration_report(&mut report, &firmware);
+            assert_eq!(report.model.as_deref(), Some(expected_model));
+            let endpoint = explored_endpoint(report);
+            assert_eq!(endpoint.find_host_pf_mac_address(&rules).ok(), expected_mac,);
+            let crate::DiscoveredDpu::RunningAsDpu(dpu) = crate::classify_matched_dpu(
+                &matched_inventory_dpu(&endpoint),
+                &host,
+                Some(Ok(true)),
+                &rules,
+            ) else {
+                panic!("expected DPU classification");
+            };
+            assert_eq!(dpu.host_pf_mac_address, expected_mac);
+        }
+    }
+
+    #[test]
     fn test_find_host_pf_mac_address() {
+        let rules = BlueFieldBmcRules::default();
         // A freshly-loaded BF2 endpoint; each case starts from one of these and
         // perturbs the firmware inventory the legacy MAC lookup reads from.
         let endpoint = || ExploredEndpoint {
@@ -636,7 +707,7 @@ mod tests {
                     expect: FailsWith("Missing FirmwareInventory".to_string()),
                 },
             ],
-            |ep| ep.find_host_pf_mac_address(),
+            |ep| ep.find_host_pf_mac_address(&rules),
         );
     }
 }

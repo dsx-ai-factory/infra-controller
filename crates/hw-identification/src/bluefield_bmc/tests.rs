@@ -15,9 +15,11 @@
  * limitations under the License.
  */
 
+use std::borrow::Cow;
+
 use super::{
-    BlueFieldGeneration, BlueFieldGenerationRule, BmcInventory, ChassisInventory, GenerationSource,
-    InventoryCondition, RuleOutcome,
+    BlueFieldBmcRules, BlueFieldGeneration, BlueFieldGenerationRule, BmcInventory,
+    ChassisInventory, GenerationSource, InventoryCondition, RuleOutcome,
 };
 use crate::pattern::exact;
 
@@ -25,17 +27,19 @@ use crate::pattern::exact;
 fn identical_names_match_only_their_declared_redfish_source() {
     const RULES: &[BlueFieldGenerationRule] = &[
         BlueFieldGenerationRule {
-            conditions: &[InventoryCondition {
-                sources: &[GenerationSource::ServiceRootProduct],
-                patterns: &[exact("shared name")],
-            }],
+            id: Cow::Borrowed("test-rule-0"),
+            conditions: Cow::Borrowed(&[InventoryCondition {
+                sources: Cow::Borrowed(&[GenerationSource::ServiceRootProduct]),
+                patterns: Cow::Borrowed(&[exact("shared name")]),
+            }]),
             outcome: RuleOutcome::Generation(BlueFieldGeneration::BlueField3),
         },
         BlueFieldGenerationRule {
-            conditions: &[InventoryCondition {
-                sources: &[GenerationSource::ChassisModel],
-                patterns: &[exact("shared name")],
-            }],
+            id: Cow::Borrowed("test-rule-1"),
+            conditions: Cow::Borrowed(&[InventoryCondition {
+                sources: Cow::Borrowed(&[GenerationSource::ChassisModel]),
+                patterns: Cow::Borrowed(&[exact("shared name")]),
+            }]),
             outcome: RuleOutcome::Generation(BlueFieldGeneration::BlueField4),
         },
     ];
@@ -78,17 +82,19 @@ fn identical_part_numbers_match_only_their_declared_redfish_source() {
     use BlueFieldGeneration::{BlueField3, BlueField4};
 
     const SYSTEM_RULE: BlueFieldGenerationRule = BlueFieldGenerationRule {
-        conditions: &[InventoryCondition {
-            sources: &[GenerationSource::SystemPartNumber],
-            patterns: &[exact("shared part number")],
-        }],
+        id: Cow::Borrowed("test-rule-2"),
+        conditions: Cow::Borrowed(&[InventoryCondition {
+            sources: Cow::Borrowed(&[GenerationSource::SystemPartNumber]),
+            patterns: Cow::Borrowed(&[exact("shared part number")]),
+        }]),
         outcome: RuleOutcome::Generation(BlueField3),
     };
     const CHASSIS_RULE: BlueFieldGenerationRule = BlueFieldGenerationRule {
-        conditions: &[InventoryCondition {
-            sources: &[GenerationSource::ChassisPartNumber],
-            patterns: &[exact("shared part number")],
-        }],
+        id: Cow::Borrowed("test-rule-3"),
+        conditions: Cow::Borrowed(&[InventoryCondition {
+            sources: Cow::Borrowed(&[GenerationSource::ChassisPartNumber]),
+            patterns: Cow::Borrowed(&[exact("shared part number")]),
+        }]),
         outcome: RuleOutcome::Generation(BlueField4),
     };
     const RULES: &[BlueFieldGenerationRule] = &[SYSTEM_RULE, CHASSIS_RULE];
@@ -137,23 +143,26 @@ fn compound_unknown_rule_is_terminal_and_requires_every_condition() {
     use BlueFieldGeneration::{BlueField2, BlueField3};
 
     const MODEL: InventoryCondition = InventoryCondition {
-        sources: &[GenerationSource::ServiceRootProduct],
-        patterns: &[exact("model")],
+        sources: Cow::Borrowed(&[GenerationSource::ServiceRootProduct]),
+        patterns: Cow::Borrowed(&[exact("model")]),
     };
     const PART_NUMBER: InventoryCondition = InventoryCondition {
-        sources: &[GenerationSource::SystemPartNumber],
-        patterns: &[exact("part")],
+        sources: Cow::Borrowed(&[GenerationSource::SystemPartNumber]),
+        patterns: Cow::Borrowed(&[exact("part")]),
     };
     const EXCLUDE: BlueFieldGenerationRule = BlueFieldGenerationRule {
-        conditions: &[MODEL, PART_NUMBER],
+        id: Cow::Borrowed("test-rule-4"),
+        conditions: Cow::Borrowed(&[MODEL, PART_NUMBER]),
         outcome: RuleOutcome::Unknown,
     };
     const MODEL_RULE: BlueFieldGenerationRule = BlueFieldGenerationRule {
-        conditions: &[MODEL],
+        id: Cow::Borrowed("test-rule-5"),
+        conditions: Cow::Borrowed(&[MODEL]),
         outcome: RuleOutcome::Generation(BlueField2),
     };
     const PART_NUMBER_RULE: BlueFieldGenerationRule = BlueFieldGenerationRule {
-        conditions: &[PART_NUMBER],
+        id: Cow::Borrowed("test-rule-6"),
+        conditions: Cow::Borrowed(&[PART_NUMBER]),
         outcome: RuleOutcome::Generation(BlueField3),
     };
     const RULES: &[BlueFieldGenerationRule] = &[EXCLUDE, MODEL_RULE, PART_NUMBER_RULE];
@@ -222,7 +231,7 @@ fn generation_from_part_numbers() {
                 system_part_number: Some(part_number),
                 chassis: &[] as &[ChassisInventory<'_>],
             }
-            .identify(),
+            .identify(&BlueFieldBmcRules::default()),
             expected,
             "ComputerSystem.PartNumber={part_number:?}"
         );
@@ -392,7 +401,7 @@ fn part_number_fallback_respects_model_precedence_and_inventory_scope() {
                 system_part_number,
                 chassis: &chassis,
             }
-            .identify(),
+            .identify(&BlueFieldBmcRules::default()),
             expected,
             "{scenario}"
         );
@@ -449,9 +458,222 @@ fn generation_from_card_bmc_inventory() {
                     part_number: None,
                 }],
             }
-            .identify(),
+            .identify(&BlueFieldBmcRules::default()),
             expected,
             "ServiceRoot.Product={product:?}, {chassis_id}.Model={model:?}"
+        );
+    }
+}
+
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+struct Config {
+    #[serde(default)]
+    bluefield_bmc_rules: BlueFieldBmcRules,
+}
+
+#[test]
+fn site_rules_round_trip_and_override_only_declared_sources() {
+    use BlueFieldGeneration::{BlueField2, BlueField3, BlueField4};
+
+    let config: Config = toml::from_str(r#"
+        [[bluefield_bmc_rules]]
+        id = "site-oem-card"
+        generation = "bluefield4"
+        conditions = [{sources=["system_part_number", "chassis_part_number"], patterns=[{exact="OEM-X"}, {prefix="900-9D3B6"}]}]
+
+        [[bluefield_bmc_rules]]
+        id = "later-overlapping-card"
+        generation = "bluefield2"
+        conditions = [{sources=["system_part_number"], patterns=[{contains="900-"}]}]
+    "#).unwrap();
+    let saved: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+    assert_eq!(saved.bluefield_bmc_rules, config.bluefield_bmc_rules);
+
+    for (product, system_part, chassis_id, chassis_part, expected) in [
+        (Some("OEM-X"), None, "Card1", None, None),
+        (None, Some(" oem-x "), "Card1", None, Some(BlueField4)),
+        (None, None, "Bluefield_BMC", Some("OEM-X"), Some(BlueField4)),
+        (None, None, "OtherChassis", Some("OEM-X"), None),
+        (
+            Some("BlueField-3 DPU"),
+            Some("900-9D3B6-00CV-AA0"),
+            "Card1",
+            None,
+            Some(BlueField4),
+        ),
+        (
+            None,
+            Some("MBF2H332A-AEEOT"),
+            "Card1",
+            None,
+            Some(BlueField2),
+        ),
+        (
+            Some("BlueField-3 DPU"),
+            None,
+            "Card1",
+            None,
+            Some(BlueField3),
+        ),
+    ] {
+        assert_eq!(
+            BmcInventory {
+                service_root_product: product,
+                system_part_number: system_part,
+                chassis: &[ChassisInventory {
+                    id: chassis_id,
+                    model: None,
+                    part_number: chassis_part
+                }],
+            }
+            .identify(&saved.bluefield_bmc_rules),
+            expected,
+            "Product={product:?}, System.PartNumber={system_part:?}, {chassis_id}.PartNumber={chassis_part:?}",
+        );
+    }
+}
+
+#[test]
+fn configured_unknown_excludes_only_the_complete_combination() {
+    let config: Config = toml::from_str(r#"
+        [[bluefield_bmc_rules]]
+        id = "site-quarantine-revision"
+        generation = "unknown"
+        conditions = [
+            {sources=["service_root_product", "chassis_model"], patterns=[{exact="BlueField-3 DPU"}]},
+            {sources=["system_part_number"], patterns=[{prefix="BAD-REV"}]},
+        ]
+    "#).unwrap();
+    let saved: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+    assert_eq!(saved.bluefield_bmc_rules, config.bluefield_bmc_rules);
+    for (model, system_part, expected) in [
+        ("BlueField-3 DPU", Some("BAD-REV-A"), None),
+        (
+            "BlueField-3 DPU",
+            Some("900-9D3B6-00CV-AA0"),
+            Some(BlueFieldGeneration::BlueField3),
+        ),
+        (
+            "B4240",
+            Some("BAD-REV-A"),
+            Some(BlueFieldGeneration::BlueField4),
+        ),
+    ] {
+        assert_eq!(
+            BmcInventory {
+                service_root_product: None,
+                system_part_number: system_part,
+                chassis: &[ChassisInventory {
+                    id: "Card1",
+                    model: Some(model),
+                    part_number: None
+                }],
+            }
+            .identify(&saved.bluefield_bmc_rules),
+            expected,
+            "{model:?} / {system_part:?}"
+        );
+    }
+}
+
+#[test]
+fn omitted_and_empty_site_rules_preserve_defaults() {
+    let inventory = BmcInventory {
+        service_root_product: Some("B4240"),
+        system_part_number: None,
+        chassis: &[] as &[ChassisInventory<'_>],
+    };
+    for input in ["", "bluefield_bmc_rules = []"] {
+        let config: Config = toml::from_str(input).unwrap();
+        assert_eq!(
+            inventory.identify(&config.bluefield_bmc_rules),
+            Some(BlueFieldGeneration::BlueField4)
+        );
+    }
+}
+
+#[test]
+fn invalid_site_rule_shapes_and_values_fail_at_load_time() {
+    for (rule, message) in [
+        (
+            r#"{conditions=[{sources=["chassis_model"],patterns=[{exact="X"}]}],generation="bluefield3"}"#,
+            "missing field `id`",
+        ),
+        (
+            r#"{id="",conditions=[{sources=["chassis_model"],patterns=[{exact="X"}]}],generation="bluefield3"}"#,
+            "nonempty ID",
+        ),
+        (
+            r#"{id=" padded ",conditions=[{sources=["chassis_model"],patterns=[{exact="X"}]}],generation="bluefield3"}"#,
+            "nonempty ID",
+        ),
+        (
+            r#"{id="site",generation="bluefield3"}"#,
+            "missing field `conditions`",
+        ),
+        (
+            r#"{id="site",conditions=[],generation="bluefield3"}"#,
+            "at least one condition",
+        ),
+        (
+            r#"{id="site",conditions=[{sources=[],patterns=[{exact="X"}]}],generation="bluefield3"}"#,
+            "at least one source and pattern",
+        ),
+        (
+            r#"{id="site",conditions=[{sources=["chassis_model"],patterns=[]}],generation="bluefield3"}"#,
+            "at least one source and pattern",
+        ),
+        (
+            r#"{id="site",conditions=[{sources=["chassis_model"],patterns=[{exact=" "}]}],generation="bluefield3"}"#,
+            "blank pattern",
+        ),
+        (
+            r#"{id="site",conditions=[{sources=["system_model"],patterns=[{exact="X"}]}],generation="bluefield3"}"#,
+            "unknown variant",
+        ),
+        (
+            r#"{id="site",conditions=[{sources=["chassis_model"],patterns=[{exact="X"}]}]}"#,
+            "missing field `generation`",
+        ),
+        (
+            r#"{id="site",conditions=[{sources=["chassis_model"],patterns=[{exact="X"}]}],generation="bluefield5"}"#,
+            "did not match any variant",
+        ),
+        (
+            r#"{id="site",conditions=[{sources=["chassis_model"],patterns=[{exact="X"}]}],generation="bluefield3",unexpected=true}"#,
+            "unknown field `unexpected`",
+        ),
+        (
+            r#"{id="site",conditions=[{sources=["chassis_model"],patterns=[{exact="X"}],unexpected=true}],generation="bluefield3"}"#,
+            "unknown field `unexpected`",
+        ),
+    ] {
+        let error =
+            toml::from_str::<Config>(&format!("bluefield_bmc_rules = [{rule}]")).unwrap_err();
+        assert!(error.to_string().contains(message), "{rule}: {error}");
+    }
+}
+
+#[test]
+fn rule_ids_cannot_repeat_or_shadow_builtin_ids() {
+    for (first, second) in [
+        ("site-card", "site-card"),
+        ("site-card", "nvidia-bluefield3-model"),
+    ] {
+        let input = format!(
+            r#"
+            bluefield_bmc_rules = [
+                {{id="{first}",generation="bluefield3",conditions=[{{sources=["chassis_model"],patterns=[{{exact="X"}}]}}]}},
+                {{id="{second}",generation="unknown",conditions=[{{sources=["system_part_number"],patterns=[{{exact="Y"}}]}}]}},
+            ]
+        "#
+        );
+        let error = toml::from_str::<Config>(&input).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("duplicate BlueField BMC rule ID {second:?}")),
+            "{error}"
         );
     }
 }

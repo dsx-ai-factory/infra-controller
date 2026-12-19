@@ -28,7 +28,9 @@ use mac_address::MacAddress;
 use model::errors::OperatorError;
 use model::expected_entity::ExpectedEntity;
 use model::machine::MachineInterfaceSnapshot;
-use model::site_explorer::{EndpointExplorationError, EndpointExplorationReport, ExploredEndpoint};
+use model::site_explorer::{
+    BlueFieldBmcRules, EndpointExplorationError, EndpointExplorationReport, ExploredEndpoint,
+};
 use sqlx::PgPool;
 
 use crate::endpoint_lock::{EndpointExplorationGuard, EndpointExplorationLocks};
@@ -130,6 +132,10 @@ impl EndpointExplorationService {
 
     pub(crate) fn endpoint_explorer(&self) -> Arc<dyn EndpointExplorer> {
         self.endpoint_explorer.clone()
+    }
+
+    pub(crate) fn bluefield_bmc_rules(&self) -> &BlueFieldBmcRules {
+        self.firmware_config.bluefield_bmc_rules()
     }
 
     pub(crate) async fn firmware_config_snapshot(

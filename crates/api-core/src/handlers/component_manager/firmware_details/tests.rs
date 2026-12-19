@@ -315,6 +315,7 @@ fn effective_host_defaults_and_absence_reach_the_projector() {
         Default::default(),
         &HashMap::from([("host".into(), configured)]),
         &HashMap::new(),
+        Default::default(),
     );
     let runtime = HostFirmwareConfig {
         vendor: BMCVendor::Dell,

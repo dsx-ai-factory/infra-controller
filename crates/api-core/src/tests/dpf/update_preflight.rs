@@ -433,6 +433,7 @@ async fn automatic_update_times_out_blocked_inventory_and_recovers(pool: sqlx::P
             &f.host.dpu_ids,
             &reader_pool,
             &f.env.config.rack_profiles,
+            &f.env.config.bluefield_bmc_rules,
             f.updater.dpf.as_deref().unwrap(),
         ),
     )
@@ -1682,6 +1683,7 @@ async fn dpf_update_compatibility_rejects_mixed_deployments(pool: sqlx::PgPool) 
         &f.host.dpu_ids,
         &f.env.pool,
         &f.env.config.rack_profiles,
+        &f.env.config.bluefield_bmc_rules,
         &mock,
     )
     .await
@@ -1711,6 +1713,7 @@ async fn dpf_update_compatibility_uses_expected_astra_inventory(pool: sqlx::PgPo
             &f.host.dpu_ids,
             &f.env.pool,
             &f.env.config.rack_profiles,
+            &f.env.config.bluefield_bmc_rules,
             f.updater.dpf.as_deref().unwrap(),
         )
         .await

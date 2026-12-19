@@ -53,9 +53,10 @@ use model::machine_interface::InterfaceType;
 use model::rack_type::RackProfileConfig;
 use model::resource_pool::common::CommonPools;
 use model::site_explorer::{
-    BlueFieldOperatingMode, EndpointExplorationError, EndpointExplorationReport, EndpointType,
-    ExploredDpu, ExploredEndpoint, ExploredManagedHost, HostPrimaryInterfaceSelection,
-    MachineExpectation, PowerState, PreingestionState, SiteExplorerLastRun,
+    BlueFieldBmcRules, BlueFieldOperatingMode, EndpointExplorationError, EndpointExplorationReport,
+    EndpointType, ExploredDpu, ExploredEndpoint, ExploredManagedHost,
+    HostPrimaryInterfaceSelection, MachineExpectation, PowerState, PreingestionState,
+    SiteExplorerLastRun,
 };
 use sqlx::PgPool;
 use tokio::task::JoinSet;
@@ -192,13 +193,14 @@ pub fn enrich_endpoint_exploration_report(
     report: &mut EndpointExplorationReport,
     fw_config_snapshot: &FirmwareConfigSnapshot,
 ) {
+    let rules = fw_config_snapshot.bluefield_bmc_rules();
     if !report.is_power_shelf() {
         if !report.is_switch()
             && let Err(error) = report.generate_machine_id(false)
         {
             tracing::error!(%error, "Can not generate MachineId for explored endpoint");
         }
-        report.model = report.model();
+        report.model = report.model(rules);
         if let Some(fw_info) = fw_config_snapshot.find_fw_info_for_host_report(report) {
             let components_without_version = report.parse_versions(&fw_info);
             if !components_without_version.is_empty() {
@@ -213,7 +215,7 @@ pub fn enrich_endpoint_exploration_report(
             report.versions = HashMap::default();
             tracing::debug!(
                 vendor = ?report.vendor,
-                model = ?report.model(),
+                model = ?report.model(rules),
                 "Can not find firmware info"
             );
         }
@@ -1671,7 +1673,12 @@ impl SiteExplorer {
                 None => Ok(true),
             });
 
-            cfg_status.record_matched_dpu(&matched_dpu, host_ep, mode_check);
+            cfg_status.record_matched_dpu(
+                &matched_dpu,
+                host_ep,
+                mode_check,
+                self.endpoint_exploration_service.bluefield_bmc_rules(),
+            );
         }
 
         cfg_status
@@ -2756,7 +2763,9 @@ impl SiteExplorer {
         // This is a BlueField that should be pairable as a managed DPU. BF4 may
         // not report mode, so host pairing and the PF MAC check decide whether
         // it can continue.
-        match dpu_endpoint.find_host_pf_mac_address() {
+        match dpu_endpoint
+            .find_host_pf_mac_address(self.endpoint_exploration_service.bluefield_bmc_rules())
+        {
             Ok(_) => Ok(true),
             Err(error) => {
                 tracing::error!(
@@ -3129,8 +3138,9 @@ impl DpuConfigStatus {
         matched_dpu: &MatchedDpu<'_>,
         host_ep: &ExploredEndpoint,
         mode_check: Option<SiteExplorerResult<bool>>,
+        rules: &BlueFieldBmcRules,
     ) {
-        match classify_matched_dpu(matched_dpu, host_ep, mode_check) {
+        match classify_matched_dpu(matched_dpu, host_ep, mode_check, rules) {
             DiscoveredDpu::RunningAsDpu(dpu) => self.running_as_dpu.push(dpu),
             DiscoveredDpu::RunningAsNic => self.running_as_nic_total += 1,
             DiscoveredDpu::NeedsReconfig => self.configuration_requests += 1,
@@ -3165,6 +3175,7 @@ fn classify_matched_dpu(
     matched_dpu: &MatchedDpu<'_>,
     host_ep: &ExploredEndpoint,
     mode_check: Option<SiteExplorerResult<bool>>,
+    rules: &BlueFieldBmcRules,
 ) -> DiscoveredDpu {
     match mode_check {
         Some(Ok(false)) => return DiscoveredDpu::NeedsReconfig,
@@ -3181,7 +3192,7 @@ fn classify_matched_dpu(
 
     DiscoveredDpu::RunningAsDpu(ExploredDpu {
         bmc_ip: dpu_ep.address,
-        host_pf_mac_address: dpu_ep.get_host_pf_mac_address(),
+        host_pf_mac_address: dpu_ep.get_host_pf_mac_address(rules),
         host_chassis_id: None,
         report: dpu_ep.report.clone().into(),
     })
@@ -3985,48 +3996,52 @@ mod tests {
 
     #[test]
     fn classify_running_as_dpu_when_in_dpu_mode() {
+        let rules = BlueFieldBmcRules::default();
         let dpu = bf2_dpu(Some(BlueFieldOperatingMode::Dpu));
         let host = explored_endpoint(load_dell_ep_report());
         // Mode already correct (`Ok(true)`) -> attach as a managed DPU.
         assert!(matches!(
-            classify_matched_dpu(&matched_inventory_dpu(&dpu), &host, Some(Ok(true))),
+            classify_matched_dpu(&matched_inventory_dpu(&dpu), &host, Some(Ok(true)), &rules),
             DiscoveredDpu::RunningAsDpu(_)
         ));
         // A skipped mode check (`None`) behaves the same.
         assert!(matches!(
-            classify_matched_dpu(&matched_inventory_dpu(&dpu), &host, None),
+            classify_matched_dpu(&matched_inventory_dpu(&dpu), &host, None, &rules),
             DiscoveredDpu::RunningAsDpu(_)
         ));
     }
 
     #[test]
     fn classify_running_as_nic_when_dpu_reports_nic_mode() {
+        let rules = BlueFieldBmcRules::default();
         let dpu = bf2_dpu(Some(BlueFieldOperatingMode::Nic));
         let host = explored_endpoint(load_dell_ep_report());
         assert!(matches!(
-            classify_matched_dpu(&matched_inventory_dpu(&dpu), &host, Some(Ok(true))),
+            classify_matched_dpu(&matched_inventory_dpu(&dpu), &host, Some(Ok(true)), &rules),
             DiscoveredDpu::RunningAsNic
         ));
     }
 
     #[test]
     fn classify_needs_reconfig_when_set_nic_mode_was_issued() {
+        let rules = BlueFieldBmcRules::default();
         // `Ok(false)` means `set_nic_mode` was issued successfully.
         let dpu = bf2_dpu(Some(BlueFieldOperatingMode::Nic));
         let host = explored_endpoint(load_dell_ep_report());
         assert!(matches!(
-            classify_matched_dpu(&matched_inventory_dpu(&dpu), &host, Some(Ok(false))),
+            classify_matched_dpu(&matched_inventory_dpu(&dpu), &host, Some(Ok(false)), &rules),
             DiscoveredDpu::NeedsReconfig
         ));
     }
 
     #[test]
     fn classify_mode_check_failed_on_error() {
+        let rules = BlueFieldBmcRules::default();
         let dpu = bf2_dpu(Some(BlueFieldOperatingMode::Dpu));
         let host = explored_endpoint(load_dell_ep_report());
         let err = SiteExplorerError::InvalidArgument("boom".to_string());
         assert!(matches!(
-            classify_matched_dpu(&matched_inventory_dpu(&dpu), &host, Some(Err(err))),
+            classify_matched_dpu(&matched_inventory_dpu(&dpu), &host, Some(Err(err)), &rules),
             DiscoveredDpu::ModeCheckFailed(_)
         ));
     }
