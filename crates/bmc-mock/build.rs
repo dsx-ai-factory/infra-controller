@@ -37,6 +37,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "DeltaEnergySystemsPowerSupply.v1_0_0.PowerSupply",
         "DellAttributes.v1_0_0.DellAttributes",
         "DellJob.v1_5_0.DellJob",
+        "DellJobService.v1_2_2.DellJobService",
         "HpeiLO.v2_11_0.HpeiLO",
         "HpeServerBootSettings.v2_0_0.HpeServerBootSettings",
         "KCSInterface.v1_1_0.KCSInterface",
@@ -84,6 +85,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "SoftwareInventory.SoftwareInventory",
         "Storage.Storage",
         "Task.Task",
+        "TaskService.TaskService",
         "ThermalSubsystem.ThermalSubsystem",
         "UpdateService.UpdateService",
     ]

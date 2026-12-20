@@ -104,7 +104,8 @@ fn oem_patch(oem: &Oem, manager_id: &str) -> serde_json::Value {
                     }
                 }
             }
-        }),
+        })
+        .patch(redfish::oem::dell::idrac::manager_patch()),
         // bmc-explorer's HPE lockdown check reads
         // Oem.Hpe.VirtualNICEnabled; false is the locked-down state.
         Oem::Hpe { .. } => json!({

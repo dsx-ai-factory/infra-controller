@@ -125,7 +125,7 @@ pub(crate) fn add_routes<C: Callbacks + 'static>(
         .route(&reset_target(SYSTEM_ID), post(post_reset_system::<C>))
         .route(
             &bmc_vendor.make_settings_odata_id(&resource(SYSTEM_ID)),
-            patch(patch_settings::<C>),
+            get(get_system_settings::<C>).patch(patch_settings::<C>),
         )
         .route(
             &redfish::ethernet_interface::system_resource(SYSTEM_ID, ETH_ID).odata_id,
@@ -214,7 +214,7 @@ pub(crate) fn add_routes<C: Callbacks + 'static>(
         )
         .route(
             &bmc_vendor.make_settings_odata_id(&bios),
-            patch(patch_bios_settings::<C>),
+            get(get_bios_settings::<C>).patch(patch_bios_settings::<C>),
         )
         .route(
             &redfish::bios::change_password_target(&bios),
@@ -859,6 +859,14 @@ async fn get_system<C: Callbacks>(
     if !boot_source_override.is_empty() {
         document = document.patch(json!({"Boot": boot_source_override}));
     }
+    if config.boot_order_mode == BootOrderMode::ViaSettings {
+        document = document.patch(
+            state
+                .service_root_state
+                .vendor
+                .settings_annotation(&resource),
+        );
+    }
     if matches!(config.oem, Oem::NvidiaBluefield) {
         document = document.patch(json!({"Oem": {"Nvidia": redfish::oem::nvidia::bluefield::resource(&system_id).entity_ref()}}));
     }
@@ -932,6 +940,30 @@ async fn get_ethernet_interface_collection<C: Callbacks>(
     redfish::ethernet_interface::system_collection(&system_id)
         .with_members(&members)
         .into_ok_response()
+}
+
+/// The system settings object of a system that takes boot order through it.
+/// Writes apply at once, so it holds the current boot order.
+async fn get_system_settings<C: Callbacks>(
+    State(state): State<BmcState<C>>,
+    Path(system_id): Path<String>,
+) -> Response {
+    use super::schema::computer_system::{Boot, ComputerSystem};
+    let Some(system_state) = state.system_state.find(&system_id) else {
+        return http::not_found();
+    };
+    if system_state.config.boot_order_mode != BootOrderMode::ViaSettings {
+        return http::not_found();
+    }
+    let odata_id = state
+        .service_root_state
+        .vendor
+        .make_settings_odata_id(&resource(&system_id));
+    let mut settings = ComputerSystem::new(odata_id, "Settings", "System Pending Settings");
+    if let Some(order) = system_state.state.boot.order() {
+        settings = settings.boot(Boot::new().boot_order(order));
+    }
+    settings.into_json().into_ok_response()
 }
 
 async fn patch_settings<C: Callbacks>(
@@ -1008,7 +1040,7 @@ async fn patch_system<C: Callbacks>(
             BootOrderMode::OrderedCollection => {
                 system_state.state.boot.set_order(new_boot_order);
                 if matches!(&state.oem_state, OemState::DellIdrac(_)) {
-                    redfish::oem::dell::idrac::create_job_with_location(state.clone())
+                    redfish::oem::dell::idrac::accepted_job(state.clone())
                 } else {
                     http::ok_success()
                 }
@@ -1504,12 +1536,45 @@ async fn get_bios<C: Callbacks>(
     State(state): State<BmcState<C>>,
     Path(system_id): Path<String>,
 ) -> Response {
+    let settings = state
+        .service_root_state
+        .vendor
+        .settings_annotation(&redfish::bios::resource(&system_id));
     state
         .system_state
         .find(&system_id)
         .and_then(SingleSystemState::bios_json)
-        .map(JsonExt::into_ok_response)
+        .map(|bios| bios.patch(settings).into_ok_response())
         .unwrap_or_else(http::not_found)
+}
+
+/// The BIOS settings object. Writes apply at once, so it holds the current
+/// attributes.
+async fn get_bios_settings<C: Callbacks>(
+    State(state): State<BmcState<C>>,
+    Path(system_id): Path<String>,
+) -> Response {
+    let Some(bios) = state
+        .system_state
+        .find(&system_id)
+        .and_then(SingleSystemState::bios_json)
+    else {
+        return http::not_found();
+    };
+    let settings = redfish::Resource {
+        odata_id: Cow::Owned(
+            state
+                .service_root_state
+                .vendor
+                .make_settings_odata_id(&redfish::bios::resource(&system_id)),
+        ),
+        odata_type: Cow::Borrowed(redfish::schema::bios::Bios::ODATA_TYPE),
+        name: Cow::Borrowed("BIOS Pending Settings"),
+        id: Cow::Borrowed("Settings"),
+    };
+    redfish::bios::builder(&settings)
+        .with_attributes(bios["Attributes"].clone())
+        .into_ok_response()
 }
 
 async fn patch_bios_settings<C: Callbacks>(
@@ -1522,7 +1587,7 @@ async fn patch_bios_settings<C: Callbacks>(
     };
     system_state.state.bios.patch_settings(patch_bios_request);
     match system_state.state.bios.mode() {
-        BiosMode::DellOem => redfish::oem::dell::idrac::create_job_with_location(state),
+        BiosMode::DellOem => redfish::oem::dell::idrac::accepted_job(state),
         BiosMode::Generic => http::ok_no_content(),
     }
 }
@@ -2356,7 +2421,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
             let job = response.headers()[axum::http::header::LOCATION]
                 .to_str()
                 .unwrap();
