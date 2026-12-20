@@ -28,7 +28,9 @@ use carbide_uuid::spx::{NULL_SPX_PARTITION_ID, SpxPartitionId};
 use config_version::ConfigVersion;
 use db::ObjectColumnFilter;
 use mac_address::MacAddress;
-use model::dpa_interface::{DpaInterfaceControllerState, DpaInterfaceType, DpaSearchConfig};
+use model::dpa_interface::{
+    DpaInterface, DpaInterfaceControllerState, DpaInterfaceType, DpaSearchConfig,
+};
 use model::instance::config::spx::SpxAttachmentType;
 use model::machine::ManagedHostStateSnapshot;
 use model::machine::spx::{MachineSpxAttachmentStatusObservation, MachineSpxStatusObservation};
@@ -151,6 +153,19 @@ pub(super) async fn get_astra_config(
             .runtime_config
             .get_dpa_subnet_mask()
             .map_err(CarbideError::from)?;
+        // A card that carries no VNI, at the card's own revision: on Admin, or on an instance
+        // that does not attach it. That revision is what WaitingForDpaToBeReady expects from
+        // a card without an attachment (`expected_attachment_revision`).
+        let without_vni = |dpa_interface: &DpaInterface| AstraAttachment {
+            mac_address: astra_mac_address(dpa_interface.mac_address),
+            vni: 0,
+            subnet_ipv4: subnet_ip.to_string(),
+            subnet_mask,
+            attachment_type: None,
+            revision: dpa_interface.network_config.version.to_string(),
+            attachment_vf: None,
+            attachment_ovs: None,
+        };
 
         for dpa_interface in dpa_interfaces {
             if !dpa_interface.use_admin_network() {
@@ -165,7 +180,8 @@ pub(super) async fn get_astra_config(
                 };
 
                 // From the instance spxconfig, find the spx_attachments that match the dpa_interface.mac_address
-                // If we do not find a match, just continue and process other DPA interface objects.
+                // A card the instance does not attach goes out without a VNI: leaving it out would
+                // keep the host in WaitingForDpaToBeReady, which waits for every card.
                 let mac_address = dpa_interface.mac_address.to_string();
                 let Some(spx_attachment) =
                     instance
@@ -177,11 +193,12 @@ pub(super) async fn get_astra_config(
                             attachment.mac_address.as_deref() == Some(mac_address.as_str())
                         })
                 else {
-                    tracing::info!(
+                    tracing::debug!(
                         mac_address = %dpa_interface.mac_address,
                         instance_id = %instance.id,
-                        "SPX attachment was not found",
+                        "The instance does not attach this card, sending it without a VNI",
                     );
+                    astra_attachments.push(without_vni(&dpa_interface));
                     continue;
                 };
 
@@ -232,18 +249,7 @@ pub(super) async fn get_astra_config(
 
                 astra_attachments.push(astra_attachment);
             } else {
-                let astra_attachment = AstraAttachment {
-                    mac_address: astra_mac_address(dpa_interface.mac_address),
-                    vni: 0,
-                    subnet_ipv4: subnet_ip.to_string(),
-                    subnet_mask,
-                    attachment_type: None,
-                    revision: dpa_interface.network_config.version.to_string(),
-                    attachment_vf: None,
-                    attachment_ovs: None,
-                };
-
-                astra_attachments.push(astra_attachment);
+                astra_attachments.push(without_vni(&dpa_interface));
             }
         }
     }
