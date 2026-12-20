@@ -157,6 +157,19 @@ impl AgentNetworkPlan<'_> {
     }
 }
 
+/// The platform's HBN did not answer while the network was being prepared: HBN is
+/// restarting, so the service skips the network for this iteration instead of stopping.
+#[derive(Debug)]
+pub(super) struct HbnUnreachable;
+
+impl std::fmt::Display for HbnUnreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HBN did not answer")
+    }
+}
+
+impl std::error::Error for HbnUnreachable {}
+
 #[derive(Default)]
 pub(super) struct NetworkUpdate {
     pub(super) has_changed_configs: bool,
@@ -321,6 +334,12 @@ pub(super) trait AgentServicePlatform: Send {
         true
     }
 
+    /// Whether the HBN config the platform applied may have been lost since the last call, so
+    /// the next update must push it again even if Core's versions did not change.
+    fn take_applied_config_lost(&mut self) -> bool {
+        false
+    }
+
     async fn observe(
         &mut self,
         config: &Arc<ManagedHostNetworkConfigResponse>,
@@ -385,8 +404,11 @@ impl AgentService<'_> {
                 let status = &mut observation.status;
                 platform.prepare_network_status(&conf, status).await?;
                 let instance = self.config_reader.meta_data_conf_reader();
+                if platform.take_applied_config_lost() {
+                    version = CurrentNetworkVersion::default();
+                }
                 let update = if platform.network_ready() {
-                    reconcile_network(
+                    match reconcile_network(
                         platform.network(),
                         &mut version,
                         &conf,
@@ -395,7 +417,12 @@ impl AgentService<'_> {
                         status,
                         self.config_reader,
                     )
-                    .await?
+                    .await
+                    {
+                        Ok(update) => update,
+                        Err(err) if err.is::<HbnUnreachable>() => NetworkUpdate::default(),
+                        Err(err) => return Err(err),
+                    }
                 } else {
                     NetworkUpdate::default()
                 };
