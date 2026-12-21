@@ -2,7 +2,7 @@
 
 ## Software Design Document
 
-Revision history: 0.1 (2026-12-10), first draft. 0.2 (2026-12-11), provider rules now match [#9840](https://github.com/dsx-ai-factory/infra-controller/pull/9840), the DPU observation carries its own version, routing overrides are covered, and fixes from review.
+Revision history: 0.1 (2026-12-10), first draft. 0.2 (2026-12-11), provider rules now match [#9840](https://github.com/dsx-ai-factory/infra-controller/pull/9840), the DPU observation carries its own version, routing overrides are covered, and fixes from review. 0.3 (2026-12-20), the peer session terminates on the site's edge DPUs over operator-provisioned slots, the lifecycle is the one all edge objects share, and ports, the provider contract and the session options move to later work.
 
 Statements about current behavior describe `main` at commit `348bb003924d4dca35755f9477054b05b220c8eb`.
 
@@ -10,81 +10,79 @@ Requirement: [#10318](https://github.com/dsx-ai-factory/infra-controller/issues/
 
 ## Summary
 
-- An `InterconnectAttachment` connects one VPC to a customer's router, such as an office or an on-premises datacenter, over a VLAN on a dedicated port of the site's border pair, with eBGP on both border routers. The tenant asks NICo for it. The network team's automation applies it to the border routers through a small provider contract.
-- NICo owns what nothing else can: the ASNs and prefixes the operator vetted, the route-target plan, the import on the VPC's DPUs, and the order in which an attachment is torn down. The border configuration stays with whatever manages the border.
-- Each attachment gets its own VNI and route target. The border VRF imports the VPC's native route target and exports the customer's routes under the attachment's target, which only that VPC imports. Peering stays non-transitive.
-- On the DPUs, an attachment is one more route-target import, composed by the same code as the peered-VPC imports. Creation and deletion copy VPC peering deletion: Core advances the network config of the VPC's hosts and waits for their DPUs to report the import applied or removed.
-- There is no new DPU datapath and no per-tenant leaf change. A site with no interconnect provider sees no change.
+- An `InterconnectAttachment` connects one VPC to a customer's router, such as an office or an on-premises datacenter, with eBGP. The session terminates on the site's edge DPUs, in the VPC's own routing instance.
+- The operator provisions interconnect slots on each edge DPU in site configuration. A slot is a VLAN sub-interface on a DPU uplink with an address pair. Core assigns an attachment one free slot on every edge DPU and reports the slots in the attachment's status, so the customer can configure the far end.
+- The request carries the VPC, the peer ASN and the prefixes the peer may announce. Core vets the prefixes like VPC address space: private, and overlapping nothing in use at the site. The edge DPU accepts only those prefixes from the peer and tells the peer only the VPC's prefixes.
+- Routes learned from the peer enter EVPN under the VPC's own route target. The VPC's other DPUs already import that target, so their configuration does not change.
+- An attachment is `ready` when every edge DPU that holds a slot for it reports the BGP session established. A deleted attachment keeps its slots until every one of those DPUs dropped it.
+- Everything is additive. A site with no edge DPU refuses attachments and sees no other change.
 
 ## 1. Introduction
 
 An FNN VPC can reach other NICo VPCs through peering and shared services through route targets. A tenant has no way to ask NICo to connect a VPC to its own network. [#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988) lists this as one of the missing edge services, and maintainers suggested starting with it because it stands on its own.
 
-A site can already do this by hand. The network team builds a VRF on the border routers and peers it with the customer's router, and the operator gives the VPC a routing profile that imports the VRF's route target. Nothing in NICo knows the connection exists. NICo cannot check the prefixes the customer announces, cannot show the tenant whether the session is up, and cannot clean anything up when the VPC is deleted. The route target is picked by hand, and nothing stops it from being reused while an old VRF still exports it.
+A site can already do this by hand. The network team builds a VRF on the border routers and peers it with the customer's router, and the operator gives the VPC a routing profile that imports the VRF's route target. Nothing in NICo knows the connection exists. NICo cannot check the prefixes the customer announces, cannot show the tenant whether the session is up, and cannot clean anything up when the VPC is deleted.
 
-This design makes the connection a NICo object and leaves the routing where it already lives: on the border routers, in EVPN, with route targets. It follows the line the sibling public IP design draws: NICo provides what only NICo can provide. Only NICo knows which hosts carry a VPC, renders their DPUs, and can tell when every one of them has applied or removed an import. The border routers belong to the network team, so NICo states what it wants through a contract and shows what the provider reports.
+This design makes the connection a NICo object and terminates it on devices NICo already renders: the edge DPUs, which carry the other VPC edge services too. Core knows which edge DPUs hold a slot for an attachment, sends them the session to render, reads the BGP state they report, and can tell when every one of them dropped a deleted attachment.
 
 ### 1.1 Purpose
 
-1. An operator-managed `InterconnectPort`: a customer-facing port on the site's border pair, assigned to one tenant, with the peer ASNs and prefixes the operator has vetted for that tenant.
-2. A tenant-managed `InterconnectAttachment`: one eBGP connection between one VPC and the customer's router, over one VLAN on a port.
-3. A route-target scheme that gives the VPC the customer's routes and nothing else, and gives the customer the VPC's prefixes and nothing else.
-4. The DPU side: one import per attachment on the VPC's DPUs, with readiness and teardown confirmed by what the DPUs report.
-5. A provider contract through which the site's fabric automation applies attachments to the border routers and reports their state.
+1. Operator-provisioned interconnect slots on the edge DPUs: sub-interfaces toward interconnect routers, listed in site configuration.
+2. An `InterconnectAttachment`: one eBGP peering between one VPC's routing instance and the customer's router, over one slot on each edge DPU.
+3. Vetting of the peer ASN and of the prefixes the peer may announce.
+4. The edge DPU side: the slot interface, the BGP neighbor and its filters, rendered in the VPC's routing instance.
+5. A lifecycle driven by what the edge DPUs report, shared with the other edge objects.
 
-Everything is additive. With no interconnect provider configured, attachments are refused and nothing else changes.
+With no `[[edge_dpus]]` configured, attachments are refused and nothing else changes.
 
 ### 1.2 Definitions
 
-- **Border pair.** The two border routers, or border leaves, where the site's EVPN fabric meets outside networks. They already hold the VRFs that bring a default route or shared services into tenant VPCs.
-- **Interconnect port.** A physical port, or a LAG, on each router of a border pair, cabled to the customer's equipment. One port has two legs, one per border router.
-- **Attachment.** One VPC connected to the customer's router over one VLAN on a port. Each leg carries its own BGP session.
-- **Attachment VNI.** A VNI that NICo allocates per attachment. It is the L3 VNI of the attachment's VRF on the border pair, and it forms the attachment route target `<datacenter_asn>:<attachment_vni>`, the same way a VPC's native route target is formed from its VNI.
-- **Interconnect provider.** The service that applies attachments to the border routers and reports what it applied. The network operator runs it, and it holds the border credentials.
+- **Edge DPU.** A DPU named in `[[edge_dpus]]` that carries VPC edge services: public IPs, NAT gateways, routable prefixes and interconnects. It hosts no tenant.
+- **Interconnect slot.** One sub-interface on an edge DPU uplink, with a VLAN, the DPU's address and the far end's address. The operator provisions it once, with a matching sub-interface on the far end. The far end is the eBGP peer.
+- **Attachment.** One VPC peered with the customer's router. It holds one interconnect slot on every edge DPU, and each slot carries its own BGP session.
+- **Edge VPC.** A VPC as an edge DPU carries it: a routing instance with the VPC's L3 VNI that imports and exports only the VPC's own route target, `<datacenter_asn>:<vni>`.
+- **Remote prefixes.** The prefixes the peer may announce, declared when the attachment is created.
 
 ### 1.3 Scope
 
 In scope for v1:
 
-- IPv4 eBGP between the customer's router and both border routers, over an 802.1Q VLAN on a dedicated port.
-- FNN VPCs. One attachment connects one VPC. A VPC can have several attachments, on one port or on several.
-- Prefix vetting, max-prefix and session authentication.
-- Per-leg status: configured, BGP state, prefixes received and accepted.
+- IPv4 eBGP between the customer's router and each edge DPU, over an 802.1Q VLAN sub-interface.
+- One attachment connects one VPC. A VPC can have several attachments, each with its own slots.
+- Vetting of the peer ASN and the remote prefixes, and an inbound filter on the edge DPU that holds exactly the vetted prefixes.
+- Status: a state, a message with the reason, and the assigned slots.
 
-Out of scope for v1: IPv6 (open question 4), VPN tunnels over the internet, layer-2 extension, MACsec, ports shared between tenants (hosted connections), and transit between VPCs through the customer's router, which is refused (section 3.6).
+Out of scope for v1: IPv6 (open question 3), VPN tunnels over the internet, layer-2 extension, MACsec, a default route from the customer (open question 2), and the items in section 8.
 
 #### 1.3.1 Assumptions, Constraints, Dependencies
 
-- The border routers take part in the same EVPN fabric as the DPUs and can import and export type-5 routes between VRFs with different L3 VNIs. NICo's shared-storage pattern in `docs/manuals/vpc/tenant_connectivity.md` already relies on this.
-- A router that imports a route from EVPN into a VRF does not advertise it back into EVPN. NICo's peering already depends on this, and so does the attachment.
-- The site's `datacenter_asn` and route-target plan are agreed with the network team, as for routing profiles today. The attachment VNI pool is carved out of that plan, and Core refuses to start if it overlaps a VPC VNI pool (section 3.3).
-- The operator cables and assigns customer ports. Cross-connect orders and letters of authorization stay outside NICo.
+- The site has at least one edge DPU in `[[edge_dpus]]`. An edge DPU that hosts an instance renders no edge VPCs.
+- The operator provisions every interconnect slot and its far end before an attachment can use it. Cross-connect orders and letters of authorization stay outside NICo.
+- `[[edge_dpus]]` cannot be combined with `site_global_vpc_vni`. An edge DPU keeps its VPCs apart by VNI, and Core refuses to start with both set.
+- A VPC that shares address space with another VPC cannot use the edge DPUs (section 3.6).
 
 ## 2. System Architecture
 
 ### 2.1 Where Each Edge Service Lives
 
-The same figure appears in all three edge-service designs for [#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988). This document covers the border pair.
+This document covers the interconnect slots of the edge DPUs. The internet slots belong to the sibling public IP and NAT gateway designs.
 
 ```mermaid
-%%{init: {"flowchart": {"wrappingWidth": 260}}}%%
+%%{init: {"flowchart": {"wrappingWidth": 240}}}%%
 flowchart TB
     hosts["Tenant hosts<br/>bastion-1, db-1, web-1 to web-3"]
-    dpu["Each host's own DPU<br/>public IPs, egress, load-balancer listeners<br/>(public IP and load-balancer designs)"]
-    edge["Edge pair, optional<br/>shared NAT gateway, with its own<br/>leaf link (load-balancer design)"]
-    leaf["Leaf internet VRF<br/>same configuration on every tray port"]
-    border["Border pair<br/>interconnect VRFs (this document)"]
-    inet(("Internet"))
+    dpu["Each host's own DPU<br/>VPC routing instance"]
+    edge["Edge DPUs<br/>one routing instance per VPC<br/>with an edge service"]
+    border["Border routers"]
     office["Customer router"]
+    inet(("Internet"))
     hosts --> dpu
-    dpu -->|"VLAN sub-interfaces, eBGP"| leaf
     dpu <-->|"EVPN"| edge
-    dpu <-->|"EVPN"| border
-    leaf --> border
+    edge -->|"internet slots"| border
     border --> inet
-    border <-->|"eBGP"| office
+    edge <-->|"interconnect slots, eBGP"| office
     classDef focus stroke-width:3px
-    class border focus
+    class edge focus
 ```
 
 ### 2.2 Today and With This Design
@@ -98,485 +96,457 @@ flowchart TB
         t2 <-->|"EVPN, target chosen by hand"| t4
     end
     subgraph proposed["With this design"]
-        p1["Tenant creates an attachment"] --> p2["NICo Core vets it, allocates a VNI and /31s"]
-        p2 -->|"provider contract"| p3["Border pair"]
-        p2 -->|"network config"| p4["DPUs of VPC prod"]
-        p3 <-->|"EVPN, targets from the VNI"| p4
+        p1["Attachment is created"] --> p2["NICo Core vets it, assigns a slot on each edge DPU"]
+        p2 -->|"edge config"| p3["Edge DPUs"]
+        p3 -->|"BGP state per attachment"| p2
+        p3 <-->|"EVPN, prod's own target"| p4["DPUs of VPC prod"]
     end
-    today ~~~ proposed
+    t4 ~~~ p1
 ```
 
-Today the connection exists only in the border's configuration and in a routing profile, and the two are kept in step by people. With this design both sides come from one object. NICo vets what the customer may announce, derives every route target from a VNI it allocated, and removes the import from the DPUs before that VNI can be used again.
+Today the connection exists only in the border's configuration and in a routing profile, and the two are kept in step by people. With this design one object holds the peer ASN and the prefixes the peer may announce. Core vets them, the edge DPUs render the session, and the attachment's status shows whether it is up.
 
 ### 2.3 The Running Example
 
-All three designs use one tenant, `acme`:
+The edge-service designs use one tenant, `acme`:
 
 - VPC `prod`, prefix `10.20.0.0/16`, VNI 2024501. VPC `analytics`, `10.30.0.0/16`, VNI 2024502, is peered with it. The site's `datacenter_asn` is 64512.
-- acme's office network is `172.16.0.0/16` behind AS 65010. The operator has cabled port `swp31` on `border-1` and `border-2` to acme's router as port `acme-ix-1`.
-- The attachment `acme-office` connects `prod` to the office over VLAN 812, with attachment VNI 4100012 and link addresses from the site's interconnect link prefix, `100.127.250.0/24`.
-- The office must reach `prod` and must not reach `analytics`, and `analytics` must not learn the office's routes.
+- acme's office network is `172.16.0.0/16` behind AS 65010.
+- The site has two edge DPUs, `edge-a` and `edge-b`. Machine IDs are shortened to these names in the examples. Each has an interconnect slot on VLAN 812 of uplink `p0_if`: `100.64.250.2/30` toward `100.64.250.1` on `edge-a`, and `100.64.250.6/30` toward `100.64.250.5` on `edge-b`.
+- The attachment `acme-office` peers `prod` with the office router over those two slots.
 
 ### 2.4 Routes
 
-Each attachment comes down to two route targets:
-
 ```mermaid
-%%{init: {"flowchart": {"wrappingWidth": 280}}}%%
+%%{init: {"flowchart": {"wrappingWidth": 260}}}%%
 flowchart TB
     cust["acme's office router<br/>AS 65010, 172.16.0.0/16"]
     subgraph fabric["EVPN fabric"]
-        vrf["Border VRF for acme-office<br/>VNI 4100012<br/>import 64512:2024501<br/>export 64512:4100012"]
-        dpuA["DPUs of VPC prod<br/>VNI 2024501<br/>export 64512:2024501<br/>import 64512:4100012"]
-        dpuB["DPUs of VPC analytics, peered<br/>VNI 2024502<br/>import 64512:2024501"]
+        vrf["Edge DPUs, routing instance vpc_2024501<br/>import and export 64512:2024501"]
+        dpuA["DPUs of VPC prod<br/>VNI 2024501<br/>import 64512:2024501"]
     end
     cust -->|"announces 172.16.0.0/16"| vrf
-    vrf -->|"advertises 10.20.0.0/16"| cust
-    vrf -->|"172.16.0.0/16<br/>RT 64512:4100012"| dpuA
-    dpuA -->|"10.20.0.0/16 routes<br/>RT 64512:2024501"| vrf
-    dpuA -->|"prod's own routes,<br/>as peering does today"| dpuB
+    vrf -->|"advertises 10.20.0.0/16<br/>and longer prefixes inside it"| cust
+    vrf -->|"172.16.0.0/16<br/>RT 64512:2024501"| dpuA
+    dpuA -->|"prod's routes<br/>RT 64512:2024501"| vrf
 ```
 
-- The border VRF imports prod's native route target, so it learns prod's own routes and nothing else. Routes from `analytics` carry its native target, which the border VRF does not import.
-- The border VRF exports the office's prefixes under the attachment route target, and only prod imports it. `analytics` imports prod's native target to reach prod's instances. If the border exported under that target, the office's routes would leak into every VPC peered with prod. Peering in NICo is not transitive, and an attachment must not make it so.
-- prod's DPUs learn 172.16.0.0/16 from EVPN and do not advertise it back, so `analytics` never sees it.
-- Toward the customer, the border advertises prod's prefixes as aggregates, so instance churn never reaches the customer's routing table.
+- Each edge DPU carries `prod` as a routing instance with prod's L3 VNI. It imports and exports only `64512:2024501`. Routing profile targets, the common internal target and the site's additional imports are left out of an edge VPC.
+- The edge DPU accepts from the office router only prefixes inside `172.16.0.0/16`, tags them, and exports the tagged routes to EVPN under prod's target. prod's DPUs already import that target.
+- Toward the office router, the edge DPU advertises prod's prefixes and longer prefixes inside them. It advertises nothing else.
+- A VPC peered with `prod` imports prod's target, so `analytics` learns `172.16.0.0/16` too. The office router is told only prod's prefixes and has no route back to `analytics`. Open question 1 asks whether that is enough.
 
 ### 2.5 Component Breakdown
 
-Each piece copies a pattern NICo already has:
-
-- **Model and API.** `InterconnectPort` and `InterconnectAttachment` in `api-model`, `api-db` and `forge.proto`, with RBAC entries, admin-cli commands and `/v2` REST resources, in the shape of the network security group objects.
-- **Pools.** The attachment VNI and a link number for each leg come from integer resource pools, like the VPC VNI pool.
-- **Vetting.** Remote prefixes are checked against the VPC, its peers and the site under the `tenant_prefix_overlap` lock that VPC peering and VPC prefix writers take. The check always runs, including on sites where the tenant prefix overlap checks are off.
-- **DPU import.** Core resolves the attachment VNIs in `resolve_vpc_network_config`, where it resolves peer VNIs, and sends them for both host and service interfaces. The agent composes them through `RouteTargetContributions`.
-- **Readiness and teardown.** A state controller in the shape of `vpc_peering_controller`, which keeps a deleting peering until every receiving DPU has acknowledged it. The DPU's report follows the `service_vpc_network_observation` contract.
-- **Provider contract.** `interconnect-provider-api`, a protobuf contract, and `interconnect-provider`, a Rust trait with a gRPC client, an in-memory provider and a conformance suite, in the style of the provider contract proposed in [#9840](https://github.com/dsx-ai-factory/infra-controller/pull/9840), with a generation on every call for fencing (section 3.7).
-- **Interconnect manager.** One reconcile loop per configured provider makes every provider call and records what the provider reports, in the shape of the InfiniBand and NVLink monitors.
+- **Model and API.** `InterconnectAttachment` in `api-model`, `api-db` and `forge.proto`, with RBAC entries and admin-cli commands, in the shape of the other VPC edge objects.
+- **Slots.** `interconnect_slots` under each `[[edge_dpus]]` entry in site configuration. The `edge_slot_assignments` table records which attachment holds which slot. Slot details stay in configuration.
+- **Vetting.** The peer ASN is checked against the site's own ASNs. Remote prefixes are checked against the site's address space under the `tenant_prefix_overlap` lock that VPC prefix writers take.
+- **Edge config.** Core sends each edge DPU its `EdgeVpc` rows in the managed host network config, with one `EdgeInterconnect` per attachment, and an `edge_config_version` that identifies them.
+- **Report.** The agent reports the edge config version it applied and one `EdgeObjectStatus` per attachment, taken from the BGP session state.
+- **Lifecycle.** One controller pattern serves all six edge object kinds: public IP, NAT gateway, load balancer, interconnect attachment, endpoint service and endpoint. Each kind supplies its table and which DPUs render an object.
 
 ## 3. Detailed Design
 
-### 3.1 Interconnect Ports
+### 3.1 Edge DPUs and Interconnect Slots
 
-A provider admin creates a port after the cross-connect is in place and the customer's ownership of its ASN and prefixes has been checked. The port records what was checked, so a tenant can only ask for what the operator has vetted.
+The operator lists the edge DPUs and their slots in site configuration:
 
-```text
-nico-admin-cli interconnect-port create \
-  --name acme-ix-1 \
-  --tenant-org acme \
-  --provider border-a \
-  --leg border-1:swp31 --leg border-2:swp31 \
-  --vlan-range 800-899 \
-  --allowed-peer-asn 65010 \
-  --allowed-prefix 172.16.0.0/16 \
-  --allowed-prefix 172.17.0.0/16
+```toml
+[[edge_dpus]]
+dpu_machine_id = "<machine ID of edge-a>"
+interconnect_slots = [
+  { uplink = "p0_if", vlan_id = 812, address = "100.64.250.2/30", gateway = "100.64.250.1" },
+]
+
+[[edge_dpus]]
+dpu_machine_id = "<machine ID of edge-b>"
+interconnect_slots = [
+  { uplink = "p0_if", vlan_id = 812, address = "100.64.250.6/30", gateway = "100.64.250.5" },
+]
 ```
 
-- `tenant_org` is the only organization that can attach to the port.
-- `provider` is the configured interconnect provider that owns the border pair.
-- `legs` has one entry per border router, with device and interface names the provider understands. NICo stores them and never interprets them.
-- `vlan_range` holds the VLANs available for attachments on the port.
-- `allowed_peer_asns` and `allowed_prefixes` are what the operator checked. Attachments use a subset.
+- `uplink` is the DPU uplink the sub-interface is built on.
+- `vlan_id` is from 1 to 4094. A VLAN is used once per uplink on one edge DPU, across internet and interconnect slots.
+- `address` is the edge DPU's side of the slot, in CIDR notation.
+- `gateway` is the far end of the slot and the eBGP peer. It lies inside `address`'s subnet and differs from the DPU's address.
 
-The provider reports each leg's link state and the border's ASN, which the customer needs for its side. A port with attachments cannot be deleted. Narrowing `allowed_prefixes` or `allowed_peer_asns` is refused while an attachment uses the value being removed.
+The same entry holds `internet_slots`, `internet_routes` and `border_asn` for the internet-facing edge services. An attachment uses none of them, except that its peer ASN cannot equal a `border_asn`.
+
+An attachment takes one interconnect slot on every edge DPU, so the number of slots on the edge DPU with the fewest bounds the number of attachments at the site.
 
 ### 3.2 Attachments
 
-A tenant admin connects a VPC to a port:
+An attachment is created with the VPC, the peer ASN and the remote prefixes:
 
-```http
-POST /v2/org/acme/nico/interconnect-attachment
+```text
+nico-admin-cli interconnect-attachment create \
+  --vpc 9b1d2f6e-4c1a-4d58-9d0e-3f2a7c5b8e10 \
+  --peer-asn 65010 \
+  --remote-prefix 172.16.0.0/16 \
+  --name acme-office
+```
+
+The command sends an `InterconnectAttachmentCreationRequest`:
+
+```json
 {
-  "name": "acme-office",
-  "vpcId": "9b1d2f6e-4c1a-4d58-9d0e-3f2a7c5b8e10",
-  "interconnectPortId": "a3e9c0d4-71b2-4f0e-b6c8-52d1e4f9a7b3",
-  "vlan": 812,
-  "peerAsn": 65010,
-  "remotePrefixes": ["172.16.0.0/16"],
-  "maxPrefixes": 20,
-  "bfd": true,
-  "sessionKey": "<agreed with the customer's network team>"
+  "vpc_id": "9b1d2f6e-4c1a-4d58-9d0e-3f2a7c5b8e10",
+  "peer_asn": 65010,
+  "remote_prefixes": ["172.16.0.0/16"],
+  "metadata": { "name": "acme-office" }
 }
 ```
 
-Core vets the request (section 3.6), allocates an attachment VNI from the `interconnect-vni` pool and a link number per leg from the `interconnect-link` pool, and stores the attachment as `Pending`. The session key is write-only. The tenant sets it on create and rotates it with an update, Core stores it with its other credentials, and no response or log ever contains it. The REST layer handles it like any other secret field.
+Core vets the request (section 3.6). In one transaction it takes the `tenant_prefix_overlap` lock, checks the remote prefixes against stored address space, inserts the attachment as `pending`, and assigns it the lowest free interconnect slot on every edge DPU. If any edge DPU has no free slot the create fails and leaves nothing behind. The response carries the slots:
 
 ```json
 {
   "id": "7c41e2a0-5d3b-4f6a-8e21-0b9c4d7f1a52",
-  "name": "acme-office",
-  "vpcId": "9b1d2f6e-4c1a-4d58-9d0e-3f2a7c5b8e10",
-  "vlan": 812,
-  "peerAsn": 65010,
-  "localAsn": 64900,
-  "remotePrefixes": ["172.16.0.0/16"],
-  "advertisedPrefixes": ["10.20.0.0/16"],
-  "state": "Pending",
-  "dpus": { "expected": 3, "applied": 0 },
-  "legs": [
-    { "border": "border-1", "localAddress": "100.127.250.0/31", "peerAddress": "100.127.250.1",
-      "configured": false, "bgpState": "Unknown", "prefixesReceived": 0, "prefixesAccepted": 0 },
-    { "border": "border-2", "localAddress": "100.127.250.2/31", "peerAddress": "100.127.250.3",
-      "configured": false, "bgpState": "Unknown", "prefixesReceived": 0, "prefixesAccepted": 0 }
-  ]
+  "config": {
+    "vpc_id": "9b1d2f6e-4c1a-4d58-9d0e-3f2a7c5b8e10",
+    "peer_asn": 65010,
+    "remote_prefixes": ["172.16.0.0/16"]
+  },
+  "status": {
+    "state": "INTERCONNECT_ATTACHMENT_STATE_PENDING",
+    "slots": [
+      { "edge_dpu_machine_id": "edge-a", "vlan_id": 812,
+        "local_address": "100.64.250.2/30", "peer_address": "100.64.250.1" },
+      { "edge_dpu_machine_id": "edge-b", "vlan_id": 812,
+        "local_address": "100.64.250.6/30", "peer_address": "100.64.250.5" }
+    ]
+  },
+  "metadata": { "name": "acme-office" }
 }
 ```
 
-The customer configures two sessions, one per leg. The attachment is `Ready` once the provider reports both legs at the attachment's current generation and every DPU of the VPC reports the import (section 3.8). A leg is `configured` when it runs the current spec, so after a change to `remotePrefixes` or `sessionKey` the attachment is `Pending` until both routers have applied it. BGP state is shown per leg and does not gate `Ready`, because the far end belongs to the customer. An attachment the customer has not configured yet is ready on NICo's side and shows `bgpState: "Active"` on both legs.
+Each slot tells the customer what to configure on its router: the VLAN, `peer_address` as the router's own address, and the host address of `local_address` as its BGP neighbor. The customer configures two sessions, one per edge DPU.
 
-`localAsn` is the border pair's ASN, which the provider reports for the port. It can differ from the `datacenter_asn` that forms route targets.
+An attachment has no update. The VPC, the peer ASN and the remote prefixes are fixed, and changing one means a new attachment. A second attachment in the same VPC may repeat the first one's remote prefixes, for a redundant peer.
 
-After creation, `remotePrefixes`, `maxPrefixes`, `bfd` and `sessionKey` can change. The VPC, port, VLAN and peer ASN are fixed, and changing them means a new attachment.
+### 3.3 Routes and Route Targets
 
-### 3.3 Route Targets and the Attachment VNI
+An attachment adds no VNI and no route target. For `acme-office`:
 
-Each attachment gets a VNI and a link number per leg from two new integer pools, defined like the VPC VNI pools. Link n is the /31 at offset 2n in the site's link prefix. An IPv4 pool hands out single addresses at random and can't keep both ends of a /31 together, so this pool counts links instead:
+- Each edge DPU renders `prod` as routing instance `vpc_2024501` with L3 VNI 2024501. It exports to `64512:2024501` and imports `64512:2024501`.
+- Routes accepted from the office router get tag 65103. The edge DPU's export policy toward EVPN permits that tag, so the routes leave under `64512:2024501`.
+- Every DPU that carries `prod` imports `64512:2024501` as it does without an attachment. Its rendered configuration is the same with and without one.
 
-```toml
-[pools.interconnect-vni]
-type = "integer"
-ranges = [{ start = "4100000", end = "4100999" }]
+Because the peer's routes travel under the VPC's own target, every routing instance that imports that target learns them. That is the reason remote prefixes are vetted like VPC address space (section 3.6): no two VPCs at the site may hold the same remote prefix, and none may overlap a VPC prefix or a site prefix.
 
-[pools.interconnect-link]
-type = "integer"
-ranges = [{ start = "0", end = "127" }]
+### 3.4 On the Edge DPUs
 
-[interconnect]
-link_prefix = "100.127.250.0/24"
-```
-
-For `acme-office`:
-
-- The border VRF uses L3 VNI 4100012, imports `64512:2024501` and exports the accepted office prefixes under `64512:4100012`.
-- Every DPU that carries `prod`, for an instance or for a service in a service-VPC slot, imports `64512:4100012` into prod's VRF.
-- The attachment VNI goes back to the pool only after the provider no longer lists the attachment and no DPU reports the import (section 3.8).
-
-Core refuses to start if `interconnect-vni` overlaps a VPC VNI pool. An overlap would let an attachment target equal some VPC's native target. `find_integer_overlap` already compares integer pools, but Core runs it only when a VPC's routing changes, so the check at startup is new. Core also refuses to start if any number in the link pool maps outside `link_prefix`, since link n is the /31 at offset 2n, or if `link_prefix` overlaps the site's fabric prefixes or, where the public IP design is configured, its pools and link plan.
-
-Route targets can also be written out literally: in routing profiles, in the site's `additional_route_target_imports` and `common_internal_route_target`, and in a VPC's routing overrides. Today Core checks those only for their format. It refuses to start if any of them names `<datacenter_asn>:<vni>` with a VNI in `interconnect-vni`, and refuses a VPC routing override that names one. Such a target would import an attachment's routes into another VPC.
-
-### 3.4 On the DPUs
-
-Next to the peer VNIs, Core sends the VNIs whose route targets the interface's VPC imports for edge services. Here those are the VPC's attachment VNIs, and the load-balancer design's optional NAT gateway adds its gateway VNI to the same list. Field numbers are the next free ones at the time of writing.
+Core sends an edge DPU one `EdgeVpc` per VPC that holds a slot on it. The attachment's part is the `interconnects` list:
 
 ```protobuf
-message FlatInterfaceConfig {
-  // ...existing fields...
-  // Edge-service VNIs of this interface's VPC, imported as <datacenter_asn>:<vni>.
-  repeated uint32 edge_import_vnis = 110;
+message EdgeVpc {
+  string vpc_id = 1;
+  uint32 vni = 2;
+  // Every IPv4 prefix of the VPC: what interconnect peers are told.
+  repeated string vpc_prefixes = 3;
+  // ...fields of the internet slot...
+  // One slot each; the slot's gateway is the eBGP peer.
+  repeated EdgeInterconnect interconnects = 8;
 }
 
-message ManagedHostServiceInterfaceConfig {
-  // ...existing fields...
-  repeated uint32 edge_import_vnis = 18;
+message EdgeInterconnect {
+  string id = 1;
+  EdgeSlotConfig slot = 2;      // uplink, vlan_id, address, gateway
+  uint32 peer_asn = 3;
+  // The remote prefixes Core vetted. The DPU accepts only these,
+  // and longer prefixes inside them, from the peer.
+  repeated string accepted_prefixes = 4;
 }
 ```
 
-Core fills both from `resolve_vpc_network_config`, which already resolves the peer VNIs once per VPC for host and service interfaces, so a service in the VPC reaches the office as an instance does. The agent turns each VNI into `<datacenter_asn>:<vni>` and adds the targets to `RouteTargetContributions` after the site imports. `compose` keeps source order because reordering would rewrite the agent's saved NVUE configuration. Appending at the end leaves every VRF without an attachment rendered exactly as today.
+The managed host network config also carries `edge_config_version`, a digest of the rows. It changes whenever anything in them changes. A deleted attachment is left out of the rows from the moment of the delete.
 
-prod's VRF on each of its DPUs then renders:
+The agent reports back in `DpuNetworkStatus`: `applied_edge_config_version`, and in `edge_objects` one `EdgeObjectStatus` per attachment it renders. It reads the BGP neighbors of the VPC's routing instance and reports:
+
+- `EDGE_OBJECT_STATE_READY` with message `BGP established` when the session to the slot's gateway is established.
+- `EDGE_OBJECT_STATE_PENDING` with the session state, such as `BGP active`, in every other state. The message is `no BGP session yet` when the neighbor is not present and `BGP state unknown` when the state could not be read.
+
+Core ignores a report whose `applied_edge_config_version` is no longer the DPU's current edge config version.
+
+### 3.5 What the Edge DPU Renders
+
+For `acme-office`, `edge-a` renders the following in NVUE. The fragment is abridged to the attachment's parts.
 
 ```yaml
-route-import:
-  from-evpn:
-    route-target:
-      64512:2024501: {}    # prod itself
-      64512:2024502: {}    # analytics, peered
-      64512:4100012: {}    # attachment acme-office
-      auto: {}
+interface:
+  p0_if.812:
+    type: sub
+    base-interface: p0_if
+    vlan: 812
+    ip:
+      address:
+        100.64.250.2/30: {}
+      vrf: vpc_2024501
+router:
+  policy:
+    prefix-list:
+      EDGE_VPC_PREFIX_LIST_2024501:      # permit 10.20.0.0/16 up to /32, deny the rest
+      EDGE_PEER_2024501_1_IN:            # permit 172.16.0.0/16 up to /32, deny the rest
+    route-map:
+      edge_to_peer_2024501:              # permit EDGE_VPC_PREFIX_LIST_2024501, deny the rest
+      edge_from_peer_2024501_1:
+        rule:
+          '10': # deny a default route
+          '20': # deny EDGE_VPC_PREFIX_LIST_2024501
+          '30': # permit EDGE_PEER_2024501_1_IN, set tag 65103, remove communities
+          '65535': # deny the rest
+      dpu_to_evpn:
+        rule:
+          '8':  # permit tag 65103
+vrf:
+  vpc_2024501:
+    evpn:
+      vni:
+        '2024501': {}
+    router:
+      bgp:
+        neighbor:
+          100.64.250.1:
+            type: numbered
+            remote-as: 65010
+            address-family:
+              ipv4-unicast:
+                enable: on
+                policy:
+                  inbound:
+                    route-map: edge_from_peer_2024501_1
+                  outbound:
+                    route-map: edge_to_peer_2024501
+        route-export:
+          to-evpn:
+            route-target:
+              64512:2024501: {}
+        route-import:
+          from-evpn:
+            route-target:
+              64512:2024501: {}
+              auto: {}
 ```
 
-Unlike `vpc_peer_vnis`, the list needs no authoritative marker. An older Core never sends it, so a rolling upgrade adds no import until Core and agent both know the field.
+`edge-b` renders the same with `100.64.250.6/30` and neighbor `100.64.250.5`.
 
-An older agent ignores the field yet still reports the network config version it applied, so the version alone cannot show that the import was rendered. The agent therefore reports the edge VNIs in the configuration HBN last accepted, as a complete replacement of its previous report, and names the network config version they came from, as `service_vpc_network_observation` does. A VNI leaves the report only after HBN accepts a configuration without it. A configuration the agent rendered and HBN refused changes nothing in the report, and on a host that is ingested again the first report still lists the imports of its saved configuration. The report's outer `network_config_version` isn't enough, because the agent keeps its last applied report when it skips an apply, so the two can describe different configs:
+The inbound route map drops a default route and anything inside the VPC's own prefixes before it looks at the accepted list, and it removes communities and large communities from what it accepts. No NAT or ACL applies on an interconnect slot: traffic between the VPC and the peer is routed untranslated. The edge DPU peers with its own ASN, the one it uses in the fabric.
 
-```protobuf
-message DpuNetworkStatus {
-  // ...existing fields...
-  // 21 is proposed by the sibling public IP design. Whichever lands second takes the next free number.
-  optional EdgeImportObservation edge_import_observation = 22;
-}
-
-message EdgeImportObservation {
-  repeated uint32 imported_vnis = 1;            // edge VNIs in the VRFs HBN accepted
-  optional string network_config_version = 2;   // the config HBN accepted them from
-}
-```
-
-### 3.5 What the Border Renders
-
-The provider renders the attachment in its own vendor syntax. For `acme-office`, border-1 would end up with configuration equivalent to this FRR fragment:
-
-```text
-vrf ia-7c41e2a0
- vni 4100012
-exit-vrf
-!
-interface swp31.812
- vrf ia-7c41e2a0
- ip address 100.127.250.0/31
-!
-ip prefix-list ia-7c41e2a0-in seq 10 permit 172.16.0.0/16
-ip prefix-list ia-7c41e2a0-out seq 10 permit 10.20.0.0/16
-!
-router bgp 64900 vrf ia-7c41e2a0
- neighbor 100.127.250.1 remote-as 65010
- neighbor 100.127.250.1 ttl-security hops 1
- neighbor 100.127.250.1 password <session key>
- neighbor 100.127.250.1 bfd
- address-family ipv4 unicast
-  aggregate-address 10.20.0.0/16 summary-only
-  neighbor 100.127.250.1 prefix-list ia-7c41e2a0-in in
-  neighbor 100.127.250.1 prefix-list ia-7c41e2a0-out out
-  neighbor 100.127.250.1 maximum-prefix 20
- exit-address-family
- address-family l2vpn evpn
-  advertise ipv4 unicast route-map ia-7c41e2a0-to-fabric
-  route-target import 64512:2024501
-  route-target export 64512:4100012
- exit-address-family
-!
-route-map ia-7c41e2a0-to-fabric permit 10
- match ip address prefix-list ia-7c41e2a0-in
-```
-
-The route map keeps the link /31 and the aggregate out of EVPN, so prod learns only the office's prefixes. border-2 is the same with `100.127.250.2/31` and neighbor `100.127.250.3`.
-
-The aggregates come from prod's prefixes in NICo. When a VPC prefix is added or removed, Core updates `advertisedPrefixes` and the manager ensures the attachment again.
+When a VPC prefix is added or removed, the `EdgeVpc` rows and their version change, and the edge DPUs render the new prefix list.
 
 ### 3.6 Vetting
 
-Core refuses an attachment, or a change to one, when:
+Core refuses an attachment when:
 
-1. The port is assigned to another organization, or the VLAN is outside the port's range or already used on it.
-2. The peer ASN is not in the port's `allowed_peer_asns`.
-3. A remote prefix is not inside the port's `allowed_prefixes`.
-4. A remote prefix overlaps the site's fabric prefixes, the public IP design's pools where configured, a prefix of the VPC, or a prefix of any VPC peered with it. A more specific route wins over the site's null routes, so the first would send traffic for fabric addresses to the customer. The others would let the customer attract traffic meant for instances. Core runs this check holding the `tenant_prefix_overlap` lock that peering and VPC prefix writers take, so a peering or prefix created at the same moment cannot slip past it, and those writers check attachment prefixes in turn. The existing receiver-prefix checks run only when tenant prefix overlap is in use, so this one does not join them and always runs.
-5. A remote prefix is a default route. A customer who wants the VPC's default to point at their network is a later capability (open question 3).
-6. The VPC is not an FNN VPC, its routing profile is not in the site's `interconnect.allowed_routing_profiles`, or it has routing overrides. An override can add imports and leaks the listed profile doesn't have.
-7. The VPC reuses another VPC's prefixes under the tenant prefix overlap rules. Those rules admit duplicate prefixes only for VPCs without additional route targets, and an attachment is one. The reverse holds too: a VPC with an attachment cannot take a duplicate prefix (open question 7).
+1. The site has no edge DPU. The error is `FAILED_PRECONDITION`.
+2. The peer ASN is reserved: 0, 23456, 65535 or 4294967295.
+3. The peer ASN is one of the site's own: the `border_asn` of an edge DPU, the datacenter ASN or the site ASN. Peering with one of those would turn the session internal or loop routes.
+4. The remote prefix list is empty or has more than 64 entries. Exact duplicates in the request are dropped first.
+5. A remote prefix is IPv6, is not in canonical CIDR form, or has a length outside /8 through /32.
+6. A remote prefix lies outside `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` and `100.64.0.0/10`. The interconnect carries only private remote space.
+7. A remote prefix overlaps a configured deny prefix or site fabric prefix.
+8. A remote prefix overlaps stored address space: a VPC prefix or network segment prefix of any VPC, a site prefix, or a remote prefix of an attachment in another VPC. Attachments that are being deleted still count.
+9. The VPC does not exist, or it shares address space with another VPC. An edge DPU carries every VPC that holds a slot on it and takes routes from interconnect peers, so a VPC with a reused prefix gets no slot.
+10. An edge DPU has no free interconnect slot. The error is `FAILED_PRECONDITION` and names the DPU.
 
-While a VPC has attachments, Core also refuses to change its routing profile or give it routing overrides. A profile change moves the VPC to a new VNI, and the border VRF would keep importing the old native target.
+The overlap error names the conflicting space only when it belongs to the attachment's own VPC. Any other conflict reads `overlaps address space already in use at the site`, because that space may belong to another tenant.
 
-On the border, the inbound prefix list holds exactly the accepted remote prefixes, `maxPrefixes` tears the session down when the customer announces more than agreed, and the outbound list holds only the VPC's aggregates. A customer router therefore cannot become a transit path into other VPCs, and other VPCs never learn the customer's routes.
+The check in point 8 and the insert run in one transaction under the `tenant_prefix_overlap` lock, so a VPC prefix or attachment created at the same moment cannot slip between them. The reverse checks hold too:
 
-### 3.7 Provider Contract
+- `CreateVpcPrefix` refuses a prefix that overlaps a remote prefix of any attachment.
+- `CreateVpcPrefix` refuses a prefix that duplicates another VPC's address space while either VPC holds an edge slot.
+- Core refuses to start when stored state has a VPC that holds an edge slot and shares address space with another VPC.
 
-The provider is a gRPC service with an equivalent Rust trait, in the same style as the External VPC provider contract proposed in [#9840](https://github.com/dsx-ai-factory/infra-controller/pull/9840):
+On the edge DPU, the inbound prefix list holds exactly the vetted remote prefixes and the outbound list holds only the VPC's prefixes. A remote prefix shorter than /8 is refused and the inbound route map denies a default route, so a peer cannot attract the VPC's default traffic.
 
-| Call | Purpose |
-|---|---|
-| `GetCapabilities` | Contract version, provider identity, and capabilities such as `bfd` and `lag_legs`. |
-| `EnsurePort`, `GetPort`, `ListPorts` | Confirm the legs exist and report their link state. The operator creates and removes ports on the switches. |
-| `EnsureAttachment` | Converge one attachment to the full spec: VLAN, attachment VNI, route targets, link addresses, peer ASN, session key, accepted prefixes, advertised aggregates, max-prefix, BFD. |
-| `DeleteAttachment` | Remove the attachment from both border routers. |
-| `GetAttachment`, `ListAttachments` | Per leg: the generation it last realized, BGP state, prefixes received and accepted, and a message for operators. |
+### 3.7 Lifecycle
 
-The rules are the ones [#9840](https://github.com/dsx-ai-factory/infra-controller/pull/9840) section 3.6 sets out for its provider, applied to ports and attachments:
-
-- Calls are idempotent.
-- Every `Ensure` and `Delete` carries the object's generation, which Core raises in the same transaction as each change and the delete. The provider applies calls for one object in generation order and refuses one older than the last it accepted with `ABORTED`.
-- The provider keeps the id and last generation of a deleted attachment for good, and NICo never reuses attachment ids. So a late `Ensure` can't bring a VRF back, even after its VNI has gone to another attachment.
-- `Get` and `List` report what is on the routers, never what was merely recorded, with the generation each leg last realized.
-- The provider lists only objects created under the calling client identity.
-- Every change is tagged with a request id, `<object id>:<generation>`, for audit. Ordering comes from the generation, never from the id.
-
-The generation is there because the manager's work lock, like the InfiniBand and NVLink monitors', is a lease. Once it expires, a worker that stalled can still send a call, and arrival order would let that call undo a newer one. The conformance suite tests the fencing.
-
-If [#9840](https://github.com/dsx-ai-factory/infra-controller/pull/9840) lands first, these calls can join that contract as one more object kind with no change to the rules.
-
-### 3.8 Readiness, Teardown and States
-
-The two halves of an attachment converge separately, and its state waits for both.
-
-**Border.** The interconnect manager reads desired state, lists what the provider holds, ensures what is missing or changed, and writes the reported state back. It deletes only attachments NICo no longer wants that have a row in its provider object table, so it leaves alone anything it didn't create. Request ids are `<object id>:<generation>`, so a retry after a crash carries the same id and a later change never repeats an earlier one.
-
-**DPUs.** When an attachment is created, Core advances the network config version of every host that carries the VPC, in the same transaction, with `try_update_network_config`. VPC peering deletion does the same. The attachment controller then waits until each of those hosts reports an edge import observation for the host's current network config version, the same equality check the peering controller makes, with the attachment VNI in `imported_vnis`. Like the peering controller, it reads the hosts again on every pass, so a host that joins the VPC in the meantime is waited for too. An instance created later gets the import with the rest of its network config.
+An attachment has four states: `pending`, `ready`, `error` and `deleting`. Its status always carries the state, and a message with the reason whenever it is waiting for something.
 
 ```mermaid
-%%{init: {"sequence": {"actorMargin": 24, "width": 120}}}%%
-sequenceDiagram
-    participant C as NICo Core
-    participant D as DPUs of prod
-    participant M as Interconnect<br/>manager
-    participant P as Provider and<br/>border routers
-    Note over C: tenant creates the attachment,<br/>Core vets it, allocates VNI 4100012<br/>and two links, advances hosts,<br/>attachment is Pending
-    D->>C: fetch config (import<br/>64512:4100012)
-    D->>C: imported_vnis<br/>includes 4100012
-    M->>P: EnsureAttachment<br/>(spec, generation 1)
-    Note over P: border VRF, BGP,<br/>route targets
-    M->>P: ListAttachments
-    P-->>M: legs at generation 1,<br/>BGP Active
-    C->>C: Ready
-    Note over P: customer<br/>configures its side
-    P-->>D: 172.16.0.0/16 under<br/>64512:4100012
-    M->>P: ListAttachments
-    P-->>M: legs Established,<br/>1 prefix accepted
+flowchart TB
+    c(["created and vetted"]) --> p["pending"]
+    p -->|"BGP established on every<br/>edge DPU with a slot"| r["ready"]
+    r -->|"a session is no<br/>longer established"| p
+    p -->|"delete"| d["deleting"]
+    r -->|"delete"| d
+    d -->|"every edge DPU dropped it"| x(["row removed,<br/>slots freed"])
 ```
 
-```mermaid
-stateDiagram-v2
-    [*] --> Pending: created and vetted
-    Pending --> Ready: both legs at the current generation, every DPU of the VPC reports the import
-    Pending --> Error: provider refused the spec
-    Ready --> Pending: spec changed
-    Error --> Pending: spec changed or retry succeeded
-    Ready --> Deleting: tenant deletes
-    Pending --> Deleting
-    Error --> Deleting
-    Deleting --> [*]: provider no longer lists it, no DPU reports the import, VNI and link numbers released
-```
+**Ready.** The DPUs that render an attachment are the configured edge DPUs that hold a slot for it. The attachment is `ready` when every one of them reports it `ready` for its current edge config version, which means the BGP session on that DPU's slot is established. One established session is not enough. An edge DPU reports an attachment as `pending` or `ready` and never as error, so a session that is down reads `pending` with the BGP state.
 
-Deletion copies `vpc_peering_controller`. The delete request advances the same hosts' network config versions and records a deletion version, in one transaction. The provider removes the VRF from both border routers and the DPUs drop the import, in parallel. The controller deletes the row and releases the VNI and the link numbers only when both are done, and the provider has accepted the delete at the deletion's generation. An empty listing isn't enough: an `EnsureAttachment` delayed on its way would find no fence and could bring the VRF back after the VNI moved on. A delete for an attachment the provider never saw is accepted and remembered like any other. Releasing on either alone is unsafe. If a DPU still imported `64512:4100012` when the VNI went to another tenant's attachment, prod would learn that tenant's routes. If the provider still held the old VRF, it would keep exporting under a target that now belongs to someone else.
+What the tenant reads:
 
-A host whose agent sends no `edge_import_observation` counts as clear once it reports the deletion's version, because an agent that does not send it never rendered the import. A VPC cannot be deleted while it has attachments.
+- Just created: `pending`, `DPU edge-a has not reported it yet`.
+- The customer has not configured its router: `pending`, `DPU edge-a: BGP active`.
+- Both sessions up: `ready`, no message.
+- `pending` for more than 5 minutes: still `pending`, `DPU edge-a: BGP active, for longer than expected`.
+- An edge DPU whose last report is older than `edge_report_stale_after` (default 3 minutes): the state does not change. A `ready` attachment stays `ready` and reads `not confirmed since 2026-12-20T10:15:02Z: DPU edge-b stopped reporting`.
 
-A force-deleted host never goes through release, and its DPU keeps its saved HBN configuration, imports included. Core keeps out of the pool every VNI whose import it rendered for that host and the host hasn't reported gone, including imports the host applied but never got to report, until the host is ingested again and reports them gone, or a provider admin confirms its DPU was reimaged. Shutting its ports isn't enough: the saved configuration comes back when they reopen, and the import would learn routes from whichever attachment got the VNI next.
+**Delete.** `DeleteInterconnectAttachment` marks the attachment and records the edge DPUs that hold a slot for it. From that moment it reads `deleting`, it is left out of the edge config, and lookups by ID still return it with its slots. An edge DPU stops being waited for when it reports that it applied an edge config without the attachment. When the last one has, the controller removes the row, and that frees the slots. Deleting an attachment twice changes nothing.
 
-### 3.9 Redundancy and Failure
+What the tenant reads:
 
-No DPU holds interconnect state beyond the import, so both border routers carry every attachment, active/active. The customer gets two sessions and two paths, and prod's DPUs learn the office's prefixes from both border VTEPs and spread traffic across them.
+- Deleted, `edge-b` has not applied the new config: `deleting`, `waiting for edge DPU edge-b to drop it`.
+- `deleting` for more than 10 minutes: `deleting`, `waiting for edge DPU edge-b to drop it, for longer than expected`.
+- Every edge DPU dropped it: the attachment is no longer found.
+
+The slots stay taken until then. A slot handed out earlier would let another attachment's peer reach the old VPC through an edge DPU that is behind. An edge DPU that left the site, meaning it is no machine of the site and no longer in `[[edge_dpus]]`, is not waited for.
+
+A VPC cannot be deleted while it has an attachment, including one that is still `deleting`. Deleting the VPC frees its VNI, and the VNI must not go to another VPC while an edge DPU still renders this one.
+
+### 3.8 Redundancy and Failure
+
+Every edge DPU carries every attachment. With two edge DPUs the customer gets two sessions and two paths, and prod's DPUs learn the office's prefixes from both.
 
 | Failure | Effect |
 |---|---|
-| One leg's link or session | That border router withdraws the customer's routes and DPUs keep using the other. With BFD this takes about a second, otherwise the BGP hold time. The attachment stays `Ready` and shows the leg's state. |
-| One border router | Same as one leg, for every attachment on it. |
-| Customer exceeds `maxPrefixes` | The border closes that session. The leg shows the reason. |
-| Provider unavailable | Nothing changes on the routers. The manager keeps the last reported state, records the error, and retries on later passes. |
-| Core unavailable | Nothing changes on the routers or the DPUs. New attachments and deletions wait. |
-| A DPU of the VPC has an older agent | It never reports the import, so the attachment stays `Pending` and the status names the DPU. Upgrading the agent completes it. |
-| A DPU of the VPC stops reporting | Creation stays `Pending`, and a deletion keeps the VNI reserved until the DPU reports, as a deleting peering is kept today. |
+| One session or one slot's link | That edge DPU loses the peer's routes and withdraws them from EVPN. The other edge DPU keeps carrying traffic. The attachment reads `pending` and the message names the DPU and its BGP state. |
+| One edge DPU stops reporting | The attachment keeps its state. After `edge_report_stale_after` the message says since when it is not confirmed and names the DPU. |
+| The peer announces a prefix outside `remote_prefixes` | The edge DPU drops it. Sessions and state do not change. |
+| No free interconnect slot on an edge DPU | The create is refused and names the DPU. Nothing is stored. |
+| An edge DPU is behind on a delete | The attachment stays `deleting` and keeps its slots on every edge DPU. The message names the DPU. |
+| An edge DPU leaves the site during a delete | It is no longer waited for, and the delete completes when the others dropped the attachment. |
 
-### 3.10 Validation on Hardware
-
-Each check belongs to the milestone that introduces the behavior and must pass on a border pair and DPUs before that milestone merges:
-
-- **V1.** A border VRF with its own L3 VNI exchanges type-5 routes with prod's VRF in both directions, using only the two route targets of section 3.3. Repeated on a site with `site_global_vpc_vni`, where route targets still come from each VPC's allocated VNI.
-- **V2.** `analytics`, peered with prod, does not learn the office's prefixes, and the office does not learn `analytics`' prefixes.
-- **V3.** The customer sees only prod's aggregates, and EVPN carries neither the link /31 nor the aggregate.
-- **V4.** A prefix outside the accepted list is dropped, and announcing more than `maxPrefixes` closes the session.
-- **V5.** Taking one leg down moves traffic to the other within the BFD time.
-- **V6.** After deletion, the VNI is allocated to a new attachment for another VPC, and the old VPC's DPUs do not learn the new attachment's routes.
-
-### 3.11 API Surface
+### 3.9 API Surface
 
 ```protobuf
-message InterconnectPort {
-  common.UUID id = 1;
-  string name = 2;
-  string tenant_organization_id = 3;
-  string provider = 4;
-  repeated InterconnectLeg legs = 5;        // border device and interface, opaque to NICo
-  VlanRange vlan_range = 6;
-  repeated uint32 allowed_peer_asns = 7;
-  repeated string allowed_prefixes = 8;
-  Metadata metadata = 9;
-  string version = 10;
-  InterconnectPortStatus status = 11;       // per leg link state, border ASN
+message InterconnectAttachmentConfig {
+  common.VpcId vpc_id = 1;
+  uint32 peer_asn = 3;
+  repeated string remote_prefixes = 4;
+}
+
+message InterconnectAttachmentStatus {
+  InterconnectAttachmentState state = 1;   // PENDING, READY, ERROR, DELETING
+  repeated InterconnectSlot slots = 2;
+  optional string message = 3;
+}
+
+message InterconnectSlot {
+  string edge_dpu_machine_id = 1;
+  uint32 vlan_id = 2;
+  string local_address = 3;                // the edge DPU's side, in CIDR notation
+  string peer_address = 4;                 // the peer router's address on the slot
 }
 
 message InterconnectAttachment {
-  common.UUID id = 1;
-  common.UUID interconnect_port_id = 2;
-  common.VpcId vpc_id = 3;
-  uint32 vlan = 4;
-  uint32 peer_asn = 5;
+  common.InterconnectAttachmentId id = 1;
+  InterconnectAttachmentConfig config = 2;
+  InterconnectAttachmentStatus status = 3;
+  Metadata metadata = 4;
+  string version = 5;
+  google.protobuf.Timestamp created_at = 6;
+  google.protobuf.Timestamp updated_at = 7;
+}
+
+message InterconnectAttachmentCreationRequest {
+  optional common.InterconnectAttachmentId id = 1;
+  common.VpcId vpc_id = 2;
+  uint32 peer_asn = 4;
+  Metadata metadata = 5;
   repeated string remote_prefixes = 6;
-  uint32 max_prefixes = 7;
-  bool bfd = 8;
-  Metadata metadata = 9;
-  string version = 10;
-  InterconnectAttachmentStatus status = 11; // state, DPUs applied, per leg link and BGP, advertised prefixes
 }
 ```
 
-- RPCs: `CreateInterconnectPort`, `FindInterconnectPortIds`, `FindInterconnectPortsByIds`, `UpdateInterconnectPort`, `DeleteInterconnectPort`, and the same five for `InterconnectAttachment`. The create and update requests carry `session_key`, and no response does. Each RPC gets an `internal_rbac_rules.rs` entry for `ForgeAdminCLI` and `SiteAgent`, like the network security group RPCs.
-- The provider service, `interconnect_provider.v1alpha1`: the calls of section 3.7, over mTLS.
-- REST: `/v2/org/{org}/nico/interconnect-port` for provider admins, with read access for the assigned tenant, and `/v2/org/{org}/nico/interconnect-attachment` for tenant admins.
-- admin-cli: `interconnect-port create|show|update|delete` and `interconnect-attachment create|show|update|delete`.
+- RPCs: `CreateInterconnectAttachment`, `FindInterconnectAttachmentIds`, `FindInterconnectAttachmentsByIds` and `DeleteInterconnectAttachment`. There is no update RPC. Each has an `internal_rbac_rules.rs` entry for `ForgeAdminCLI` and `SiteAgent`.
+- `FindInterconnectAttachmentIds` filters by `vpc_id` and `state`. A deleted attachment is listed until its row is removed, and it matches the `DELETING` state filter.
+- `DeleteInterconnectAttachment` returns the attachment as it reads after the delete: `DELETING`, with its slots.
+- admin-cli: `interconnect-attachment create`, `show` and `delete`.
+- Site configuration: `interconnect_slots` under `[[edge_dpus]]` (section 3.1) and `edge_report_stale_after`.
 
-### 3.12 Compatibility and Migration
+### 3.10 Compatibility and Migration
 
-The migrations add the two tables. The two resource pools and the provider are optional configuration. The new network config fields and the observation are optional, so older agents ignore them and attachments on their VPCs stay `Pending`, which is what the tenant should see. Existing VPCs, peerings and routing profiles are not touched, and a VRF without an attachment renders exactly as before.
+The migrations add the `interconnect_attachments` table, the `edge_slot_assignments` table and the controller's queue tables. `[[edge_dpus]]` is optional configuration, and a site without it refuses attachments with `FAILED_PRECONDITION`. The `edge_vpcs` list of the network config is empty on every DPU that is not an edge DPU. Existing VPCs, peerings and routing profiles are not touched, and a DPU that hosts instances renders the same configuration whether or not its VPC has an attachment.
 
-A site that wired interconnects by hand can recreate them as attachments. Open question 5 asks whether an import path for existing border VRFs is worth building.
+A site that wired interconnects by hand can recreate them as attachments.
 
-### 3.13 Implementation Milestones
+### 3.11 Implementation Milestones
 
-Each step is its own pull request, touches at most two of the review domains in `AGENTS.md`, and leaves the tree working with no interconnect provider configured.
+Each step is its own pull request, touches at most two of the review domains in `AGENTS.md`, and leaves the tree working with no edge DPU configured.
 
 1. This document.
-2. The contract: protobuf, trait, in-memory provider and conformance suite, including generation fencing.
-3. Schema: port and attachment tables.
-4. Core: `InterconnectPort`, RPCs, RBAC and admin-cli.
-5. Core: `InterconnectAttachment`, vetting, pools, RPCs, RBAC and admin-cli.
-6. Core: the network config fields and the attachment controller that gates readiness and release.
-7. Agent: import composition and the observation. Checks V1, V2, V6.
-8. Core: the interconnect manager, with provider object state and garbage collection. Checks V3, V4, V5.
-9. REST: ports for provider admins, attachments for tenant admins, status per leg.
+2. Schema and model: the attachment table, its states, and the validation of peer ASN and remote prefixes.
+3. Core: the create, find and delete RPCs, vetting against stored address space, RBAC and admin-cli.
+4. Core: interconnect slots in `[[edge_dpus]]`, slot assignment, and slots in the status.
+5. Core and agent: `EdgeInterconnect` in the edge config, and the slot interface, neighbor and filters in the FNN template.
+6. Agent and Core: the BGP state report, and the attachment on the shared edge lifecycle.
 
 ## 4. Technical Considerations
 
 ### 4.1 Security
 
-- **A tenant reaches another tenant's VPC through an attachment.** Route targets are never tenant input. The tenant names a VPC and a port, and NICo derives every target from VNIs it allocated, checks that the port and the VPC belong to the caller's organization, and imports the attachment target only into that VPC. Literal route targets in profiles, site configuration and VPC overrides can't name an attachment VNI (section 3.3).
-- **A customer announces addresses it does not own, or addresses inside the site.** The operator sets the vetted ASNs and prefixes on the port after an out-of-band ownership check, and a tenant can only narrow them. Core refuses prefixes that overlap the fabric, the VPC or its peers, and the border filters to exactly the accepted list.
-- **A customer router turns into a transit path.** The border advertises only the VPC's aggregates and exports only under the attachment target. Peers never import that target, and DPUs do not re-advertise EVPN routes.
-- **The session is hijacked or flooded with routes.** Sessions run with `ttl-security hops 1`, a per-attachment key and `maxPrefixes`. The key is write-only: set by the tenant, passed to the provider in the `Ensure` call, stored by NICo with its other credentials, and never returned.
-- **A stale import or VRF after deletion.** VNIs and link addresses are released only after the provider and every DPU confirm removal, and generation fencing stops a stale worker from recreating a deleted VRF, so a VNI is never shared by two live attachments.
-- **Border credentials.** NICo authenticates to the provider with mTLS, and the border credentials stay with the provider.
+- **Route targets are never caller input.** The request names a VPC, a peer ASN and prefixes. The edge DPU renders the VPC with its own route target only, so nothing an attachment adds reaches a shared routing instance from the edge DPU.
+- **A peer announces addresses it was not vetted for, or addresses inside the site.** Core refuses remote prefixes that are public, that overlap any VPC, segment or site prefix, or that another VPC's attachment already holds. The edge DPU filters to exactly the accepted list and drops a default route and the VPC's own space.
+- **A peer learns more than the VPC.** The outbound route map permits only the VPC's prefixes.
+- **A slot is reused too early.** A deleted attachment keeps its slots until every edge DPU that held one applied a config without it.
+- **An error reveals another tenant's address space.** An overlap error names the conflicting space only when it belongs to the attachment's own VPC.
 
 ### 4.2 Observability
 
-Per attachment: state, DPUs expected and DPUs that report the import, and per leg configured, BGP state, uptime, prefixes received and accepted, and the provider's message. Per provider: pass duration, calls and writes per pass (zero writes at steady state), errors by status code, and attachments not ready.
+Per attachment: the state, the message with the reason, and the slots with their VLAN and addresses. The message names the edge DPU the attachment waits for and that DPU's BGP session state, says when a wait runs longer than expected, and says since when a quiet DPU has not confirmed the attachment.
 
 ### 4.3 Scale
 
-Attachments are bounded by the VRFs a border pair can hold and by the `interconnect-vni` pool. Each attachment adds one import to the DPUs of one VPC and a handful of EVPN routes. No other VPC and no DPU outside the VPC sees any change. Creating or deleting an attachment advances the network config of the VPC's hosts once, as a peering change does.
+Attachments at a site are bounded by the interconnect slots on its edge DPUs, since each attachment takes one on every edge DPU. An attachment carries at most 64 remote prefixes. Each edge DPU holds one routing instance per VPC with an edge service and one BGP neighbor per attachment. No DPU outside the edge DPUs changes its configuration.
 
 ### 4.4 Acceptance Criteria
 
-1. A provider admin creates a port with vetted ASNs and prefixes, and only the assigned organization can attach to it.
-2. A tenant creates an attachment, the provider configures both border routers, every DPU of the VPC reports the import, and the attachment reaches `Ready` with per-leg BGP state shown.
-3. Instances in the VPC reach the customer's prefixes and the customer reaches the instances, through either border router.
-4. A peered VPC does not learn the customer's prefixes, and the customer does not learn the peer's.
-5. Prefixes outside the accepted list, a default route, or more than `maxPrefixes` from the customer are dropped or close the session, as configured.
-6. Taking one leg down keeps traffic flowing on the other, and the leg's state shows it.
-7. Deleting the attachment removes it from both routers and from the DPUs, and its VNI is reused only after both report it gone.
-8. A VPC on a DPU with an older agent shows the attachment `Pending` and names the DPU.
-9. The conformance suite passes against the in-memory provider, and existing FNN tests pass unchanged.
+1. An operator lists interconnect slots under `[[edge_dpus]]`, and an attachment created for a VPC reports one slot per edge DPU.
+2. Once the customer configures both sessions, every edge DPU reports BGP established and the attachment reaches `ready`.
+3. Instances in the VPC reach the customer's prefixes and the customer reaches the instances, through either edge DPU.
+4. The customer learns only the VPC's prefixes.
+5. A prefix outside `remote_prefixes`, a default route, or a prefix inside the VPC's own space from the customer is dropped.
+6. A public remote prefix, one that overlaps address space in use at the site, and a peer ASN that is reserved or one of the site's own are refused at create.
+7. Taking one session down keeps traffic flowing through the other edge DPU, and the status names the DPU whose session is down.
+8. A deleted attachment reads `deleting` and keeps its slots until every edge DPU dropped it. Its slots are then assigned to a new attachment.
+9. A VPC with an attachment cannot be deleted, and existing FNN tests pass unchanged.
 
 ## 5. Alternatives Considered
 
-**Keep wiring interconnects by hand.** It works today, but NICo cannot vet prefixes, show state, or clean up, and the route targets are a manual plan with no protection against reuse.
+**Keep wiring interconnects by hand.** It works today, but NICo cannot vet prefixes, show state, or clean up.
 
-**Export the customer's routes under the VPC's native route target.** No new import on the DPUs, but every VPC peered with this one imports that target, so the customer's routes would leak to all of them and peering would become transitive.
+**Terminate the session on the border pair, through a provider contract.** The border pair would hold a VRF per attachment, and NICo would state what it wants through a contract with the network team's automation. This needs a provider service at every site and a second source of readiness next to the DPU reports. The edge DPUs are devices NICo already renders, and they already carry the VPC for public IPs and NAT gateways. They host no tenant, so a customer session does not depend on a tenant host's DPU. The agent reads the BGP state itself, so readiness and the release of a slot follow what the device reports. A provider-backed port is later work (section 8).
 
-**Use a routing profile per attachment.** Profiles already carry route-target imports, so no new DPU field would be needed. But profiles are site configuration that operators define, a profile per attachment would mean a configuration change for every tenant request, and the overlap and release rules would have to be rebuilt around them.
+**A VNI and route target per attachment.** The edge side would export the peer's routes under a target of its own, and only the attachment's VPC would import it, so a peered VPC would not learn them. It needs a VNI pool, a new import on every DPU that carries the VPC, and a release order for the VNI. Exporting under the VPC's own target changes nothing on the VPC's DPUs, and the remote prefixes are vetted as unique at the site. Open question 1 covers the peered VPC.
 
-**Terminate the session on a DPU.** NICo already configures DPUs, but a customer session would then depend on one host's DPU, its capacity and its lifecycle, and a DPU in front of a tenant's host would carry another tenant's routing. The border pair already holds the VRFs that bring outside routes into VPCs.
+**Use a routing profile per attachment.** Profiles already carry route-target imports. But profiles are site configuration that operators define, and a profile per attachment would mean a configuration change for every request.
 
-**NICo configures the border routers directly.** One component fewer, but NICo would carry vendor drivers and switch credentials for border devices it does not otherwise manage. The provider contract keeps that with the network team, the same split [#9840](https://github.com/dsx-ai-factory/infra-controller/pull/9840) proposes for tenant fabrics.
+**NICo configures the border routers directly.** NICo would carry vendor drivers and switch credentials for border devices it does not otherwise manage.
 
-**One shared interconnect VRF for all tenants.** Fewer VRFs on the border, but tenants' address spaces overlap and a shared table cannot keep them apart.
+**Terminate on the DPU of a tenant host.** The session would depend on one host's DPU and its lifecycle. The edge DPUs are dedicated and every one of them carries the attachment.
 
 ## 6. Relationship to Other Work
 
 - **[#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988).** The tracking issue for VPC edge services. This document covers its interconnect item.
-- **VPC public IPs and internet egress, VPC load balancing.** The other edge services from [#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988), in sibling design documents. This one depends on neither, and the public IP design doesn't depend on this one. The load-balancer design's optional NAT gateway imports its gateway route target through this design's `edge_import_vnis` and observation (section 3.4), so the gateway needs those two pieces.
-- **[#9840](https://github.com/dsx-ai-factory/infra-controller/pull/9840) (External VPC providers).** Same provider shape and the same contract rules. Attachments can become one more object kind in that contract.
-- **VPC peering.** Unchanged and kept non-transitive by the separate attachment target. Its deletion controller is the model for attachment teardown.
-- **Tenant prefix overlap.** Attachment prefixes join its receiver checks, and an attachment counts as an additional route target for its admission rules.
-- **Service-VPC slots.** Service interfaces get the same import as host interfaces, and the DPU report follows the service-VPC observation contract.
-- **Routing profiles.** Attachments do not change profiles. A site restricts which profiles may have attachments.
-- **[#982](https://github.com/dsx-ai-factory/infra-controller/issues/982) (modular SDN).** The border side sits behind a provider, so a site can realize it with whatever manages its border.
+- **VPC public IPs and internet egress, VPC load balancing.** The other edge services from [#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988), in sibling design documents. Public IPs placed on the edge and NAT gateways use the internet slots of the same edge DPUs. All of them share the slot assignment table, the edge config version, the DPU report and the lifecycle controller pattern.
+- **[#9840](https://github.com/dsx-ai-factory/infra-controller/pull/9840) (External VPC providers).** Independent of this design. A provider-backed interconnect port (section 8) would follow its contract rules.
+- **VPC peering.** Unchanged. A peered VPC imports the attachment VPC's route target and learns the remote prefixes with it (open question 1).
+- **Tenant prefix overlap.** A VPC that shares address space with another VPC gets no edge slot, and a VPC with an edge slot cannot take a duplicate prefix. Remote prefixes are checked under the same lock as VPC prefixes.
+- **Routing profiles.** Attachments do not change profiles. An edge VPC renders none of its profile's route targets.
+- **[#982](https://github.com/dsx-ai-factory/infra-controller/issues/982) (modular SDN).** The edge DPU render is one way to realize an attachment. The object and its lifecycle do not depend on it.
 
 ## 7. Open Questions
 
-1. **Contract home.** A separate `interconnect_provider` contract, or one more object kind in the [#9840](https://github.com/dsx-ai-factory/infra-controller/pull/9840) contract once it lands?
-2. **Port ownership.** Ports assigned to one tenant only, or ports that carry several tenants' VLANs (hosted connections) in a later version?
-3. **Customer default route.** Should an attachment be able to give the VPC a default route toward the customer, for sites that backhaul internet through the customer's network?
-4. **IPv6.** Dual-stack attachments once FNN VPCs carry IPv6 prefixes.
-5. **Existing hand-built interconnects.** Is an import path for border VRFs that already exist worth building, or is recreating them enough?
-6. **Link addressing.** Provider pool by default, or let the tenant choose the /31s to match the customer's plan?
-7. **Duplicate tenant prefixes.** The attachment target is imported by one VPC only, so it should not weaken isolation between VPCs that reuse a prefix. Is it worth qualifying attachments for the tenant prefix overlap rules in v1, or later?
+1. **Peered VPCs.** A VPC peered with the attachment's VPC learns the remote prefixes, and the peer router learns no route back to it. Is that acceptable for v1, or should the edge DPU export the peer's routes under a target of their own?
+2. **Customer default route.** Should an attachment be able to give the VPC a default route toward the customer, for sites that backhaul internet through the customer's network?
+3. **IPv6.** Dual-stack attachments once FNN VPCs carry IPv6 prefixes.
+4. **Ready with one session down.** An attachment is `ready` only while every edge DPU has its session established. Should it stay `ready` while one session carries traffic, with the degraded DPU named in the message?
+5. **The edge DPU's ASN.** The status reports each slot's VLAN and addresses. The peer router also needs the edge DPU's ASN for its neighbor statement. Should the slot carry it?
+6. **Link addressing.** Slots come from site configuration. Should a tenant be able to choose the addresses to match the customer's plan?
+7. **Duplicate tenant prefixes.** A VPC that reuses another VPC's prefix gets no attachment. Is it worth qualifying attachments for such VPCs?
+
+## 8. Later Work
+
+Designed in earlier revisions and not part of v1:
+
+- `InterconnectPort`: an operator-managed customer port with vetted peer ASNs and prefixes, assigned to one tenant organization.
+- An interconnect provider contract and manager that apply attachments to border routers.
+- `maxPrefixes` on the session.
+- `bfd` on the session.
+- `sessionKey`, a write-only BGP session password.
+- Per-leg status: BGP state, prefixes received and accepted.
+- Generation fencing of provider calls.
+- An attachment VNI and route target.
+- An update RPC for remote prefixes.
+- `/v2` REST resources for attachments.
