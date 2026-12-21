@@ -9,7 +9,7 @@ The base release is [NICo v2.4.0](https://github.com/dsx-ai-factory/infra-contro
 ### Patch releases
 
 - **[v2.4.3](https://github.com/dsx-ai-factory/infra-controller/releases/tag/v2.4.3)** updates dependencies.
-- **[v2.4.2](https://github.com/dsx-ai-factory/infra-controller/releases/tag/v2.4.2)** sets the DPF `p0` interface type and jumbo-frame MTU in one operation so OVS-DOCA starts with the intended MTU. [#10537](https://github.com/dsx-ai-factory/infra-controller/pull/10537)
+- **[v2.4.2](https://github.com/dsx-ai-factory/infra-controller/releases/tag/v2.4.2)** sets the DPF `p0` interface type and jumbo-frame MTU in one operation so OVS-DOCA starts with the intended MTU. It also fixes a DHCP image mismatch in v2.4.1 by pairing the NICo hook built for Kea 2.2 with the Kea 2.2 runtime. [#10537](https://github.com/dsx-ai-factory/infra-controller/pull/10537), [#10053](https://github.com/dsx-ai-factory/infra-controller/pull/10053)
 - **[v2.4.1](https://github.com/dsx-ai-factory/infra-controller/releases/tag/v2.4.1)** adds initial NVOS password rotation during switch pre-ingestion. For switches without a confirmed rotation version, publish the site target and verify Expected Switch credentials and RMS support before ingestion. [Prerequisites and retry behavior](https://github.com/dsx-ai-factory/infra-controller/blob/v2.4.1/docs/operations/nvos-password-rotation.md#initial-rotation-during-pre-ingestion), [#9861](https://github.com/dsx-ai-factory/infra-controller/pull/9861)
 
 ### Release highlights

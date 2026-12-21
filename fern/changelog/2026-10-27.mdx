@@ -4,7 +4,7 @@ tags: ["unreleased", "deployment", "dpu", "health", "networking", "nvlink", "pro
 
 ## Unreleased changes
 
-These notes cover changes available in builds that contain the linked pull requests. For shipped changes, refer to the numbered release notes.
+These notes cover changes available in builds that contain the linked pull requests. For NVLink partitioning, NMX-C certificates, KMIP, Vault-free installation, Keycloak service accounts, Site IP Blocks and RMS command changes, see the [v2.5 release notes](/infra-controller/documentation/release-notes/2027/1/8).
 
 ### Kea 3.0 LTS migration
 
@@ -103,7 +103,7 @@ Refer to [`Fmds`](../../docs/architecture/health/health_probe_ids.md#fmds) for e
 
 The Site Agent gets higher default resource limits, bounds on its Temporal worker, one page size setting for more inventory types, and adaptive page splitting for Expected inventory.
 
-#### Before upgrading
+#### Before upgrading the Site Agent
 
 Check the namespace quota against the configured limits for each Site Agent pod. The Helm chart defaults to `1000m` CPU and `1Gi` memory per pod.
 

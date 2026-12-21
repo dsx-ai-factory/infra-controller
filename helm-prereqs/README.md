@@ -1369,8 +1369,10 @@ Observability (opt-in)     (observability/ - only with --with-observability; als
 
 > [!WARNING]
 > The standalone `postgres.postgres` StatefulSet for Temporal and Keycloak is
-> deprecated. Support for it will be removed in `2.5`. Sites still
-> on it are highly encouraged to migrate to `nico-pg-cluster`. Refer to
+> deprecated. Support is scheduled to end in v2.5. The `auto` settings preserve
+> existing database locations. Plan a maintenance window to migrate to the
+> chart-managed `nico-pg-cluster`. The migration script stops each selected
+> service until you rerun `setup.sh`. Refer to
 > [Migrating an existing Site's data](#migrating-an-existing-sites-data).
 
 The NICo REST API database moved onto the shared, Zalando-managed
