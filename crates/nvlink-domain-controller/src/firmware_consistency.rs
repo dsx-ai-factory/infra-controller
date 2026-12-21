@@ -14,7 +14,7 @@
 //! entry, is unverified: it is never counted as matching and never raises an
 //! alert on its own. A Domain where no switch reports NVOS raises nothing.
 //! Unverified switches also cannot prove recovery, so an alert stays until
-//! every switch that reports NVOS agrees and none is unverified.
+//! every switch reports NVOS, all agree, and none is unverified.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
@@ -75,7 +75,7 @@ struct SwitchEvidence {
 enum Decision {
     /// Switches that report NVOS disagree.
     Alert(HealthProbeAlert),
-    /// Every switch that reports NVOS agrees and none is unverified.
+    /// Every switch reports NVOS, all agree, and none is unverified.
     Clear,
     /// The evidence neither shows a mismatch nor proves recovery.
     Keep,
@@ -181,8 +181,9 @@ fn decide(domain_id: &NvLinkDomainId, switches: &[SwitchEvidence]) -> Decision {
         }
     }
     if groups.len() < 2 {
-        // A switch without NVOS only blocks recovery next to ones that have it.
-        let blocks_clear = unreadable || (no_nvos && !groups.is_empty());
+        // A switch that is unreadable or reports no NVOS proves nothing, so it
+        // never clears an alert, whatever the other switches report.
+        let blocks_clear = unreadable || no_nvos;
         return if blocks_clear {
             Decision::Keep
         } else {
@@ -713,9 +714,9 @@ mod tests {
                     ),
                 },
                 Check {
-                    scenario: "no switch reports NVOS",
+                    scenario: "no switch reports NVOS raises nothing and clears nothing",
                     input: vec![switch("a", Evidence::NoNvos), switch("b", Evidence::NoNvos)],
-                    expect: ("clear", None),
+                    expect: ("keep", None),
                 },
                 Check {
                     scenario: "a switch without NVOS is not a match for the others",
