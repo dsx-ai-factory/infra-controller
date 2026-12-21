@@ -2,7 +2,7 @@
 
 ## Software Design Document
 
-Revision history: 0.1 (2026-12-10), first draft. 0.2 (2026-12-11), the DPU observation carries its own version, routing overrides and force-delete are covered, FNN VPCs only, and fixes from review.
+Revision history: 0.1 (2026-12-10), first draft. 0.2 (2026-12-11), the DPU observation carries its own version, routing overrides and force-delete are covered, FNN VPCs only, and fixes from review. 0.3 (2026-12-20), the public IP carries its target instance, two placements, internet egress as a NAT gateway, one lifecycle shared with the other edge objects, and the link on one uplink with addresses from a site pool.
 
 Statements about current behavior describe `main` at commit `348bb003924d4dca35755f9477054b05b220c8eb`.
 
@@ -10,11 +10,11 @@ Requirement: [#10319](https://github.com/dsx-ai-factory/infra-controller/issues/
 
 ## Summary
 
-- A public IP is a tenant object reserved from an operator pool. A **binding** attaches it to an instance, and the DPU in front of that instance's host does the translation. There is no NAT appliance, no central gateway and no state shared between hosts.
-- One binding primitive covers everything internet-facing: **one-to-one** (a public IP for one private address), **listeners** (listed ports on a public IP, which several instances can share to form a load balancer), and **source translation** (outbound egress for a host's addresses).
-- The DPU reaches the internet over a VLAN sub-interface of its uplinks toward an internet VRF on the leaf. The leaf side is configured once per port at commissioning, never per tenant. The link, the public /32s and the leaf's default never enter the VPC's routes in EVPN, so nothing a host does on the internet is visible to any other DPU.
-- The DPU is the right place for these functions. Every packet of the host crosses it, outside the tenant's control and where security groups already apply, and each DPU holds only its own host's state, so capacity grows with the hosts and a failure touches one host. Only NICo configures HBN, the DPU's uplinks and what the DPU announces to the leaf, so only NICo can provide them. What consumers build on top, such as load-balancer services, DNS names and certificates, stays with them.
-- Readiness and release reuse the existing DPU integration: per-DPU rendering through `GetManagedHostNetworkConfig`, observations through `RecordDpuNetworkStatus`, and `configs_synced`.
+- A `PublicIp` is one public address reserved in one VPC. It can name a target instance, and it then translates 1:1 to that instance's address in the VPC. Without a target it is a reservation.
+- The site chooses where public IPs are translated with `public_ip_placement`. With `edge`, the default, the site's edge DPUs translate them on the VPC's internet slot toward the border. With `tray`, the DPU in front of the target instance translates them on an internet link toward the leaf.
+- Internet egress for instances without a public IP is a `NatGateway`. A gateway without an address is distributed egress: each tray DPU translates its own instance to an egress address of its own. A gateway with an address, and load balancing, are separate objects described in `vpc-load-balancer.md`.
+- In tray placement the DPU reaches the internet over a VLAN sub-interface of one uplink, in the VPC's VRF, with an eBGP session to an internet VRF on the leaf. The link, the public /32s and the leaf's default never enter the VPC's routes in EVPN, so nothing a host does on the internet is visible to any other DPU.
+- A public IP is `pending`, `ready`, `error` or `deleting`, with a message that gives the reason. It is `ready` when every DPU that renders it reports its rules staged in hardware. A deleted public IP reads `deleting` until those DPUs dropped it. Its address is held from other VPCs until they dropped it and a reuse delay passed.
 
 ## 1. Introduction
 
@@ -24,301 +24,316 @@ An instance can be reachable today if its VPC prefix is itself public space and 
 
 The discussion on [#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988) settled that a public IP is per address, in the sense of an AWS elastic IP: one public address mapped 1:1 to one private address on one interface. It also raised where NICo's part ends. The maintainers' position was that NICo provides primitives, such as anycast through host BGP, and consumers build products such as NAT gateways and load balancers on them.
 
-This design answers that with the DPU. Translation for a bare-metal host belongs on the DPU in front of it. The DPU is the one point outside the tenant's control that all of the host's traffic crosses, and it carries only that host's state, so the function is spread across the site with no appliance in the path (section 2.2). Consumers can run their own workloads on a DPU as extension services, but only NICo configures HBN, the uplinks and what the DPU announces to the leaf, and translation for the host needs all three. On a DPU platform the translation itself is therefore the primitive, and NICo is the only component that can provide it. What a consumer builds on top, such as which instances back a service, how they scale, or their DNS names, stays with the consumer.
+This design answers that with the DPU. Translation for a bare-metal host runs on a DPU that NICo configures: an edge DPU that carries the VPC next to the border, or the DPU in front of the host. Consumers can run their own workloads on a DPU as extension services, but only NICo configures HBN, the uplinks and what the DPU announces to its neighbors, and translation needs all three. On a DPU platform the translation itself is therefore the primitive. What a consumer builds on top, such as which instances get an address, how they scale, or their DNS names, stays with the consumer.
 
 ### 1.1 Purpose
 
-1. Operator-defined public address pools.
-2. A tenant `PublicIp` object: one address reserved from a pool in one VPC.
-3. A `PublicIpBinding` object, the primitive: it attaches a public IP to an instance as one-to-one, listeners or source translation, and announces it always or only while a health check passes.
-4. A per-VPC `internet_egress` setting with which Core manages source-translation bindings for every host in the VPC.
-5. The DPU datapath: an internet link per host and VPC, translation rules on it, and the routing rules that keep it on the host.
-6. Readiness from what the DPU reports, through the existing network-status path.
+1. An operator-defined public address pool, `public_ip_pool`.
+2. A tenant `PublicIp` object: one address in one VPC, with an optional target instance.
+3. Two placements for the translation, chosen per site: the edge DPUs or the target instance's own DPU.
+4. Internet egress as a `NatGateway` without an address: one egress address per tray DPU and VPC.
+5. The tray datapath: an internet link per DPU and VPC, translation rules on it, and the routing rules that keep it on the host.
+6. A lifecycle driven by what the DPUs report, shared with the other edge objects.
 
-Everything is additive. A site with no public pools and no internet link VLANs sees no change.
+Everything is additive. A site with no edge DPUs and no `[tray_internet]` section sees no change.
 
 ### 1.2 Definitions
 
-- **Public pool.** Public IPv4 addresses the operator gives NICo. One pool feeds tenant public IPs, another feeds the per-host egress addresses that Core manages.
-- **Public IP.** One address from a public pool, reserved by a tenant in one VPC. It outlives the instances it is bound to.
-- **Binding.** A public IP attached to one instance with one of three kinds of translation, and an announcement policy.
-- **Internet link.** A VLAN sub-interface of a DPU uplink, in the VPC's VRF, with an eBGP session to the leaf's internet VRF. A DPU has one per uplink for each VPC with a binding on that DPU.
-- **Internet VRF.** A VRF on each tray-facing leaf that holds the internet links of all its tray ports and reaches the internet through the site's border.
+- **Public pool.** `public_ip_pool`, the IPv4 range a public IP created without an address is taken from.
+- **Public IP.** One public address reserved in one VPC. It outlives its target instance unless it was created with `release_with_instance`.
+- **Target instance.** The instance a public IP translates to. The private side is the IPv4 address of the instance's interface in the VPC, the physical interface first when the instance has several there.
+- **Placement.** Which DPU translates public IPs: `edge` or `tray`.
+- **Edge DPU.** A DPU listed in `[[edge_dpus]]`. It hosts no tenant and carries each VPC that has an edge service in that VPC's own routing instance.
+- **Internet slot.** A VLAN sub-interface of an edge DPU's uplink toward the border, listed in site configuration and assigned to one VPC.
+- **Internet link.** A VLAN sub-interface of a tray DPU's uplink, in the VPC's VRF, with an eBGP session to the leaf's internet VRF. A DPU has one for each VPC of its instance that needs one.
+- **Internet VRF.** A VRF on each tray-facing leaf that holds the internet links of its tray ports and reaches the internet through the site's border.
+- **Egress address.** The address a tray DPU translates its instance to in a VPC with distributed egress, from `[tray_internet] egress_pool`.
 
 ### 1.3 Scope
 
-In scope for v1: IPv4, FNN VPCs on hosts with a DPU in DPU mode, the three binding kinds, per-host egress, and security groups applied to inbound traffic after translation.
+In scope: IPv4, the `PublicIp` object with both placements, distributed egress, and the tray internet link.
 
-Bindings need the DPU's HBN uplinks marked for translation. [#9796](https://github.com/dsx-ai-factory/infra-controller/pull/9796) marks them in NICo's DPF flavors, and check V1 covers a DPU that NICo provisions without DPF. Core refuses bindings on BF4 Astra, which runs Weave and XPlane instead of HBN, and on hosts without a DPU.
+An internet link renders in an FNN VPC's routing instance on a DPU that carries the instance, and never while the host is on the admin network. Translation needs the DPU's HBN uplinks marked for it. [#9796](https://github.com/dsx-ai-factory/infra-controller/pull/9796) marks them in NICo's DPF flavors.
 
-Out of scope for v1: IPv6 (open question 6), tenant-owned public blocks (open question 5), hosts without a DPU, and a shared NAT gateway that gives a whole VPC one egress address (the sibling load-balancer design covers it as an option).
+Out of scope: IPv6 translation (open question 6), tenant-owned public blocks (open question 5), hosts without a DPU, and the load balancer and the NAT gateway with an address of its own, which `vpc-load-balancer.md` covers. A public IP with an IPv6 address is accepted and, once it has a target, stays `pending` with the message "only IPv4 public IPs are rendered".
 
 #### 1.3.1 Assumptions, Constraints, Dependencies
 
 - HBN translates only on uplink interfaces and their sub-interfaces, and only when the uplink is marked as an HBN uplink. [#9796](https://github.com/dsx-ai-factory/infra-controller/pull/9796) added that marking to NICo's DPF flavor.
-- HBN evaluates one-to-one rules before port-translation rules.
-- HBN's translation is not VRF-aware. Its connection tracking is one table for all of a DPU's VRFs, so a flow from one VRF can match an entry that a flow from another VRF created and leave with that VRF's public address. A DPU's VPCs with bindings therefore need prefixes that don't overlap (section 3.3).
-- Each tray-facing leaf carries the same short list of VLAN sub-interfaces on every tray port, in the internet VRF, with eBGP toward the DPU. The network team configures this once per leaf. A leaf with 32 tray ports and four VLANs configures 128 neighbors with BFD, idle until a DPU has a link. A site whose leaves cannot carry that leaves `fnn.internet_links` unset and sees no change.
-- The site's border gives the internet VRF a default route and announces the public pools to the internet.
-- Core learns which leaf port each DPU uplink is cabled to from the LLDP neighbors the agent already reports.
-- A VPC with internet links gets no default route from its routing profile. The leaf's default would otherwise take over destinations the profile's default reached. The operator lists the profiles that qualify (section 3.1).
+- HBN matches the rules of an ACL in index order. The 1:1 rules are numbered from 1 and the port-translation rules from 60000, so an instance with a public IP leaves with it.
+- HBN does not reverse a destination translation from connection state. A public IP is therefore a pair of stateless rules: one for the destination on the way in, one for the source on the way out.
+- HBN gives every 1:1 translation the same priority. An instance that is a backend of a load balancer in a VPC cannot also be the target of a public IP in that VPC, because the public IP's rule would take the load balancer's replies.
+- HBN's port translation keeps its state in one connection-tracking zone for the whole DPU, so two VPCs with the same private addresses could take each other's translation. Core never sends a DPU port translation for a VPC that overlaps another VPC on it (section 3.4). The stateless 1:1 rules are bound to the VPC's own sub-interface and are not affected.
+- NVUE applies NAT rules that HBN's hardware layer can still refuse. The agent reads HBN's outcome after each apply that changes the NAT rules, reports it, and stops rendering a rule set HBN refused.
+- For tray placement, each tray-facing leaf carries the VLANs of `[tray_internet] vlans` on its tray ports, in the internet VRF, with eBGP toward the DPU. NICo does not configure the leaf. A site whose leaves cannot carry that keeps `public_ip_placement = "edge"`.
+- The site's border gives the internet VRF a default route and routes the public pool and the egress pool toward the site.
+- `[[edge_dpus]]` needs `site_global_vpc_vni` unset, because an edge DPU keeps its VPCs apart by VNI.
 
 ## 2. System Architecture
 
 ### 2.1 Where Each Edge Service Lives
 
-The same figure appears in all three edge-service designs for [#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988). This document covers the parts on each host's own DPU.
+The sibling designs for [#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988) draw the same placement. The focused boxes carry public IPs in both placements and distributed egress.
 
 ```mermaid
 %%{init: {"flowchart": {"wrappingWidth": 260}}}%%
 flowchart TB
     hosts["Tenant hosts<br/>bastion-1, db-1, web-1 to web-3"]
-    dpu["Each host's own DPU<br/>public IPs, egress, load-balancer listeners<br/>(this document and the load-balancer design)"]
-    edge["Edge pair, optional<br/>shared NAT gateway, with its own<br/>leaf link (load-balancer design)"]
-    leaf["Leaf internet VRF<br/>same configuration on every tray port"]
-    border["Border pair<br/>interconnect VRFs (interconnect design)"]
+    dpu["Each host's own DPU<br/>public IPs (tray placement), distributed egress,<br/>load-balancer listeners"]
+    edge["Edge DPUs<br/>public IPs (edge placement), NAT gateway<br/>with an address, interconnects"]
+    leaf["Leaf internet VRF"]
+    border["Border"]
     inet(("Internet"))
     office["Customer router"]
     hosts --> dpu
-    dpu -->|"VLAN sub-interfaces, eBGP"| leaf
+    dpu -->|"internet link, eBGP"| leaf
     dpu <-->|"EVPN"| edge
-    dpu <-->|"EVPN"| border
+    edge -->|"internet slot"| border
+    edge <-->|"interconnect slot, eBGP"| office
     leaf --> border
     border --> inet
-    border <-->|"eBGP"| office
     classDef focus stroke-width:3px
-    class dpu focus
+    class dpu,edge focus
 ```
 
-### 2.2 Why the DPU
+### 2.2 The Two Placements
 
 ```mermaid
 flowchart TB
-    subgraph today["Today: a gateway the site builds"]
-        t2["Host N"] --> tl["Leaf"]
-        t1["Host 1"] --> tl
-        tl -->|"EVPN default from<br/>the routing profile"| t3["Gateway VRF and NAT appliance<br/>state for every flow of every host"]
-        t3 --> t4(("Internet"))
+    subgraph edgep["public_ip_placement = edge (default)"]
+        e1["Host"] --> e2["Host's DPU"]
+        e2 -->|"EVPN, VPC route target"| e3["Edge DPUs<br/>1:1 rules on the<br/>VPC's internet slot"]
+        e3 --> e4["Border"]
     end
-    subgraph proposed["With this design: each host's own DPU"]
-        p2["Host N"] --> d2["DPU N<br/>host N's state only"]
-        p1["Host 1"] --> d1["DPU 1<br/>host 1's state only"]
-        d2 -->|"VLAN sub-interface"| pl["Leaf internet VRF"]
-        d1 -->|"VLAN sub-interface"| pl
-        pl --> p4(("Internet"))
+    subgraph trayp["public_ip_placement = tray"]
+        t1["Host"] --> t2["Host's DPU<br/>1:1 rules on the<br/>VPC's internet link"]
+        t2 -->|"VLAN sub-interface, eBGP"| t3["Leaf internet VRF"]
+        t3 --> t4["Border"]
     end
-    today ~~~ proposed
+    e4 ~~~ t1
 ```
 
-The same function, placed on a central appliance compared with placed on the host's DPU:
+The same `PublicIp` object, rendered in one of two places:
 
-| | Central appliance | The host's DPU |
+| | Edge placement | Tray placement |
 |---|---|---|
-| Enforcement | Sees only what routing sends it. | Every packet of the host, outside the tenant's control, at the point where security groups already apply. |
-| Capacity | Sized for the sum of every host's traffic and flows, and resized as the site grows. | One host's traffic and flows per DPU, so capacity grows with the hosts. |
-| Failure | A failover moves or drops the state of every flow it carries. | A failure touches one host. Nothing is shared, so nothing fails over. |
-| Path | Traffic detours through the appliance. | Host, leaf, border, with no detour. One-to-one and listener rules run in hardware, and port-translated flows do once connection tracking has set them up (V4). |
-| Lifecycle | Learns about instances from outside NICo, so an address can keep pointing at a host after its instance is gone. | NICo removes a host's rules before the host goes to another tenant, with the release gate it already has. |
-| Who can configure it | Whoever runs the appliance. | Only NICo configures HBN and the uplinks. |
+| Who translates | Every edge DPU in `[[edge_dpus]]`. | The DPU that carries the target instance's physical interface. |
+| Where | The VPC's internet slot, in the VPC's routing instance on the edge DPU. | The DPU's internet link for the VPC, in the VPC's VRF. |
+| Path | Host DPU, EVPN, edge DPU, border. The edge DPU exports the slot's routes, such as `0.0.0.0/0`, to the VPC's other DPUs. | Host DPU, leaf, border. |
+| How the address reaches the DPU | The border routes the public pool to the edge DPU's slot. The edge DPU does not announce public IPs. | The DPU announces each public /32 to the leaf over eBGP. |
+| What the site provisions | Edge DPUs, and per edge DPU a list of slots with a matching sub-interface on the border. | An internet VRF on the tray-facing leaves, a VLAN list and a /31 pool. |
+| Limits | One internet slot per VPC on every edge DPU. A VPC that shares address space with another VPC gets no slot. | One link per VPC of the instance, up to the length of `vlans`. |
+| Ready when | Every edge DPU reports the rules staged. | The instance's DPU reports the rules staged. |
 
-The last row decides who provides it. Two other places can host the function, and neither keeps the right-hand column:
+Edge placement needs nothing from the leaves and is the default. Tray placement keeps the translation on the host's own DPU: each DPU holds only its own host's rules, and traffic goes from the host's leaf to the border without crossing another DPU.
 
-- **The tenant's host.** Host BGP can announce a public /32 today, and it scales and fails per host like the DPU. But the tenant controls it, the host holds the public address itself, and nothing ties an address to one tenant, because the allowed prefixes belong to the routing profile (section 5).
-- **An extension service on the DPU.** A consumer can run a workload on the DPU and attach it to a VPC through a service-VPC slot. The slot is a /31 into the VPC's VRF, so the function reaches outside only through that VRF's routes, over EVPN to whatever gateway the profile brings. It can translate, but it cannot give the host its own path to the leaf or keep public routes out of EVPN. Those are HBN configuration on the uplinks, and NICo's API gives consumers no way to set them.
+Two other places could host the function, and neither is configured by NICo:
 
-So for these functions the distributed function on the DPU is the primitive. NICo provides it, and products on top stay with consumers.
-
-Today a VPC's internet traffic converges on whatever the site built, and NICo knows nothing about it. With this design each host translates its own traffic on its own DPU, and the public addresses are NICo objects that tenants see and control. A VPC uses one model or the other: a routing profile that brings a default from the site's gateway, or internet links (section 3.1).
+- **The tenant's host.** Host BGP can announce a public /32 today. The tenant controls it, the host holds the public address itself, and nothing ties an address to one tenant, because the allowed prefixes belong to the routing profile (section 5).
+- **An extension service on the DPU.** A consumer can run a workload on the DPU and attach it to a VPC through a service-VPC slot. The slot is a /31 into the VPC's VRF, so the function reaches outside only through that VRF's routes. It can translate, but it cannot give the host its own path to the leaf or keep public routes out of EVPN. Those are HBN configuration on the uplinks.
 
 ### 2.3 The Running Example
 
-All three designs use one tenant, `acme`:
+The edge-service designs use one tenant, `acme`:
 
 - VPC `prod`, prefix `10.20.0.0/16`, VNI 2024501. VPC `analytics`, `10.30.0.0/16`, VNI 2024502, is peered with it.
-- `bastion-1` has `10.20.1.5` on its physical interface and `10.20.2.5` on a virtual function. The tenant binds public IP `203.0.113.25` to `10.20.1.5`.
-- `db-1` has `10.20.1.20` and no public IP. `prod` has `internetEgress: PerHost`, so db-1's DPU gets egress address `203.0.113.131`.
-- `web-1`, `web-2` and `web-3` (`10.20.1.11` to `.13`) serve HTTPS behind `203.0.113.40` (the load-balancer design).
+- `bastion-1` has `10.20.1.5` on its physical interface. The tenant creates public IP `203.0.113.25` with `bastion-1` as its target.
+- `db-1` has `10.20.1.20` and no public IP. `prod` has a NAT gateway without an address, so db-1's DPU gets an egress address, `203.0.113.129`, and bastion-1's DPU gets `203.0.113.128`.
+- `web-1`, `web-2` and `web-3` (`10.20.1.11` to `.13`) serve HTTPS behind `203.0.113.40` (`vpc-load-balancer.md`).
 - An office network, `172.16.0.0/16` behind AS 65010, connects to `prod` (the interconnect design).
-- Public pool `203.0.113.0/25`, egress pool `203.0.113.128/25`. bastion-1's DPU uplinks go to `leaf-12` and `leaf-13`, port `swp12` on each.
+- The site uses tray placement. `public_ip_pool` is `203.0.113.0/25`, `egress_pool` is `203.0.113.128/25`, `link_pool` is `100.127.0.0/24`, and the leaf's internet VRF has AS 65100.
 
 ### 2.4 Layers
 
 ```mermaid
+%%{init: {"flowchart": {"wrappingWidth": 150}}}%%
 flowchart TB
-    subgraph above["Built on bindings, by NICo or by a consumer"]
-        a1["Attach a public IP<br/>to an instance"]
-        a2["Per-host egress<br/>for a whole VPC"]
-        a3["Load balancer<br/>NICo object or consumer controller"]
+    subgraph objects["Tenant objects"]
+        a1["PublicIp<br/>address, target instance"]
+        a2["NatGateway<br/>without an address"]
+        a3["LoadBalancer,<br/>NatGateway with an address"]
     end
-    subgraph nico["Primitives only NICo can provide"]
-        b["PublicIpBinding<br/>one-to-one, listeners, source translation<br/>announce always or while healthy"]
-        l["Internet link<br/>per host, uplink and VPC"]
-        p["Public pools<br/>and address reuse rules"]
+    subgraph core["Core"]
+        p["Placement"]
+        s["Internet slot<br/>per VPC and<br/>edge DPU"]
+        l["Internet link<br/>per VPC and<br/>tray DPU"]
+        h["Address<br/>holds"]
     end
     subgraph dp["DPU datapath, rendered by the agent"]
-        h["HBN: sub-interface, NAT rules, BGP to the leaf, EVPN exclusion"]
+        n["HBN: sub-interface, NAT rules,<br/>BGP session, EVPN exclusion"]
     end
-    a1 --> b
-    a2 --> b
-    a3 --> b
-    b --> l
-    b --> p
-    l --> h
+    a1 --> p
+    a2 --> l
+    a3 --> p
+    p --> s
+    p --> l
+    a1 --> h
+    p ~~~ h
+    s --> n
+    l --> n
 ```
 
 ### 2.5 Component Breakdown
 
 Each part copies a pattern NICo already has:
 
-- **Objects**: `PublicIp` and `PublicIpBinding` follow the network security group path: model in `api-model`, tables in `api-db`, RPCs in `forge.proto` with `internal_rbac_rules.rs` entries, admin-cli, and `/v2` REST.
-- **Allocation**: public and egress addresses come from IPv4 resource pools, like `lo-ip`. Internet links take a VLAN from a fixed list and a /31 from the site's link plan, like service-VPC slots take a fixed slot and a /31 `link_prefix`.
-- **Rendering**: Core adds the DPU's internet links to `ManagedHostNetworkConfigResponse`. The agent renders them through NVUE next to the VPC's VRF.
-- **Observation**: the agent reports what HBN did in `DpuNetworkStatus`, as a complete replacement of its previous report, and names the network config version it describes, like `service_vpc_network_observation`.
-- **Instance status**: an `internet` part with its own `configs_synced`, per the per-integration rule in `docs/architecture/networking_integrations.md`.
+- **Objects**: `PublicIp` and `NatGateway` follow the network security group path: model in `api-model`, tables in `api-db`, RPCs in `forge.proto` with `internal_rbac_rules.rs` entries, and admin-cli.
+- **Allocation**: an address comes from `public_ip_pool`, or from the request. A tray internet link takes the DPU's lowest free VLAN of a fixed list and the lowest free /31 of `link_pool`, like service-VPC slots take a fixed slot and a /31 `link_prefix`. An internet slot is taken from the edge DPU's configured list.
+- **Rendering**: Core adds the DPU's internet links, or on an edge DPU its edge VPCs, to `ManagedHostNetworkConfigResponse`, with a version that identifies them. The agent renders them through NVUE next to the VPC's VRF.
+- **Observation**: the agent reports in `DpuNetworkStatus` the version it applied and one status per object it renders. Core replaces the DPU's previous report with it.
+- **Lifecycle**: one state controller per kind of object, all on the same pattern (section 3.9).
 
 ## 3. Detailed Design
 
 ### 3.1 Pools and Site Configuration
 
 ```toml
-[pools.public-ipv4]
-type = "ipv4"
-prefix = "203.0.113.0/25"
+public_ip_pool = "203.0.113.0/25"
+public_ip_placement = "tray"
+public_address_reuse_delay = "5m"
+edge_report_stale_after = "3m"
 
-[pools.public-ipv4-egress]
-type = "ipv4"
-prefix = "203.0.113.128/25"
-
-[fnn.internet_links]
+[tray_internet]
 vlans = [3901, 3902, 3903, 3904]
-link_plan = "/etc/nico/internet-link-plan.toml"
-allowed_routing_profiles = ["INTERNAL"]
+link_pool = "100.127.0.0/24"
+peer_asn = 65100
+uplink = "p0_if"
+egress_pool = "203.0.113.128/25"
 ```
 
-`vlans` is the list every tray port carries. A DPU takes the lowest free VLAN for each VPC that needs a link, so a host can have bindings in up to four VPCs with this list. A host with a physical interface and nine virtual functions in ten VPCs can bind public IPs in four of them. Most hosts carry their default route in one VPC and need one.
+`public_ip_pool` is optional. With it, a public IP created without an address gets the lowest free address of the pool. Core leaves out the pool's first and last address, every address a public IP, NAT gateway or load balancer holds, and every address on hold after a release. An empty pool returns `RESOURCE_EXHAUSTED`. Without the pool, every create has to supply the address.
 
-Core refuses to start if a link plan block overlaps a site prefix, a VPC prefix, `public-ipv4` or `public-ipv4-egress`, if `public-ipv4` and `public-ipv4-egress` overlap, if a public pool overlaps a VPC prefix, any routing profile's `allowed_anycast_prefixes` or the site's `anycast_site_prefixes`, or, where the interconnect design is configured, if the pools or the link plan overlap its link prefix. It refuses a VPC prefix that overlaps the link plan or a public pool, and a VPC routing override whose `allowed_anycast_prefixes` overlaps a public pool. The link sits in the tenant's VRF, so its addresses have to be ones no tenant can use. Pool entries are unique only within one pool, so two overlapping pools could hand the same address to two tenants.
+`public_ip_placement` is `edge` or `tray`, and `edge` is the default. `tray` needs the `[tray_internet]` section. Core refuses to start with tray placement and no section, with an empty or repeated VLAN, a VLAN outside 1 to 4094, a `link_pool` that holds no /31, `peer_asn = 0`, an empty `uplink`, or an `egress_pool` that overlaps `link_pool`.
 
-`allowed_routing_profiles` names the profiles that bring the VPC no default route. A DPU's VRF has one routing table, so a host with a link sends every destination without a more specific route to the leaf, whatever its source. In a VPC whose profile brings a default, that would take over destinations the profile's default reached, such as datacenter networks, and send them to the internet. Limiting links to profiles without a default means the leaf's default diverts nothing that was reachable before. More specific routes the profile brings still win for their destinations. Core refuses a change to a profile outside the list while the VPC has bindings, and open question 7 asks whether a later version should support profiles that bring a default.
+In `[tray_internet]`:
 
-The check uses the profile as the VPC's routing overrides leave it. An override that sets `leak_default_route_from_underlay` or adds route-target imports can bring a default, so a VPC with one doesn't qualify, and Core refuses such an override while the VPC has bindings. Tenants can only pick profiles at or above their own access tier, and new tenants get `EXTERNAL` by default. A site that wants those tenants to have public IPs defines a profile at that tier with no default and lists it here.
+- `vlans` is the list the tray ports carry. A DPU takes the lowest free VLAN for each VPC that needs a link, so the list also caps how many VPCs of one instance can have a link. With four VLANs, an instance with interfaces in ten VPCs can have public IPs or egress in four of them.
+- `link_pool` is carved into /31s. A link takes the lowest free /31 at the site. The leaf has the even address and the DPU the odd one.
+- `peer_asn` is the AS of the leaf's internet VRF, the eBGP peer on every link.
+- `uplink` is the DPU uplink the links are built on. It defaults to `p0_if`.
+- `egress_pool` is optional. It holds the egress addresses of distributed egress (section 3.4).
+
+Edge placement uses `[[edge_dpus]]`:
+
+```toml
+[[edge_dpus]]
+dpu_machine_id = "fm100ds6k1c0p4h3tq9bq8m2l5v7e0r1a3d5g7j9n2s4u6w8y0b2d4f6h8k"
+internet_routes = ["0.0.0.0/0"]
+
+[[edge_dpus.internet_slots]]
+uplink = "p0_if"
+vlan_id = 3001
+address = "198.51.100.1/31"
+gateway = "198.51.100.0"
+```
+
+Each slot is a sub-interface the operator provisions once, with a matching sub-interface on the border. A VPC with a public IP holds one internet slot on every edge DPU, in the VPC's routing instance there. The edge DPU routes `internet_routes` through the slot and exports them to the VPC's other DPUs, so the VPC's hosts send outside traffic to the edge DPU. With `border_asn` set, the edge DPU also peers with the border on the slot. Core checks each slot when it is used: a VLAN from 1 to 4094, a gateway inside the slot's subnet that differs from the slot's address, and no VLAN twice on one uplink.
+
+`public_address_reuse_delay` and `edge_report_stale_after` are described in sections 3.10 and 3.9.
 
 ### 3.2 Public IPs
 
-```http
-POST /v2/org/acme/nico/public-ip
-{ "name": "bastion-1", "vpcId": "9b1d2f6e-4c1a-4d58-9d0e-3f2a7c5b8e10" }
+```text
+nico-admin-cli public-ip create --vpc-id 9b1d2f6e-4c1a-4d58-9d0e-3f2a7c5b8e10 \
+    --address 203.0.113.25/32 --name bastion-1 \
+    --target-instance-id 4f8a7d21-0c3e-4b9a-a6f1-2d7e5c9b0a33
 ```
 
 ```json
 {
   "id": "e0a4c2b9-1f7d-4a36-9b55-6d2e8c0f4a11",
-  "name": "bastion-1",
-  "vpcId": "9b1d2f6e-4c1a-4d58-9d0e-3f2a7c5b8e10",
-  "address": "203.0.113.25",
-  "status": "Reserved"
+  "config": {
+    "vpc_id": "9b1d2f6e-4c1a-4d58-9d0e-3f2a7c5b8e10",
+    "address": "203.0.113.25/32",
+    "target_instance_id": "4f8a7d21-0c3e-4b9a-a6f1-2d7e5c9b0a33",
+    "release_with_instance": false
+  },
+  "status": { "state": "PUBLIC_IP_STATE_PENDING", "message": "" },
+  "metadata": { "name": "bastion-1" }
 }
 ```
 
-A public IP belongs to one VPC and one organization, and Core refuses one in a VPC that isn't an FNN VPC. It is `Reserved` until it has a binding and `Bound` while it has one or more. Deleting it is refused while it is bound. An address returned to the pool is not handed out again until every DPU that rendered a binding of it has reported the binding gone (section 3.10).
+`PublicIpCreationRequest` carries `vpc_id`, `address`, an optional `target_instance_id`, `release_with_instance`, metadata and an optional `id`. Core refuses the create when:
 
-### 3.3 Bindings
+1. The VPC does not exist.
+2. The address is not a single host address in canonical form (/32, or /128 for IPv6).
+3. The address is empty and the site has no `public_ip_pool`, or the pool has no free address (`RESOURCE_EXHAUSTED`).
+4. Another public IP holds the address.
+5. Another VPC released the address a short while ago and its hold has not ended (section 3.10).
+6. `release_with_instance` is set without a target.
+7. In edge placement, the site has no edge DPU, an edge DPU has no free internet slot (`FAILED_PRECONDITION`), or the VPC shares address space with another VPC. Every public IP of a VPC needs the VPC's slot, with or without a target.
 
-A binding attaches a public IP to one instance in the public IP's VPC.
+A public IP without a target is a reservation. It is `pending` with the message "not attached to an instance", for as long as the tenant keeps it.
 
-```http
-POST /v2/org/acme/nico/public-ip-binding
-{
-  "publicIpId": "e0a4c2b9-1f7d-4a36-9b55-6d2e8c0f4a11",
-  "instanceId": "4f8a7d21-0c3e-4b9a-a6f1-2d7e5c9b0a33",
-  "oneToOne": { "privateAddress": "10.20.1.5" }
-}
-```
+There is no update. A public IP keeps its address, VPC and target for its lifetime. A tenant who wants the address on another instance deletes the public IP and creates it again in the same VPC, which can take the address back at once.
 
-It has one of three kinds:
+### 3.3 Attaching to an Instance
 
-- **`oneToOne`**: all traffic to the public IP goes to one private address of the instance, and traffic from that address leaves as the public IP. A public IP has at most one one-to-one binding, and a private address has at most one.
-- **`listeners`**: listed protocols and ports on the public IP go to one private address, with a target port per listener, and replies leave from the public IP and listener port. A public IP can have listener bindings on several instances, all with the same listeners. The leaf spreads clients across them. This is the load-balancer case, and the sibling design covers it in detail.
-- **`sourceTranslation`**: outbound only. Traffic from the instance's addresses in the VPC that sit behind one DPU and have no one-to-one binding leaves as the public IP, with ports translated. An instance has one per DPU that serves it in the VPC, which for most hosts is one. Two DPUs translating to one address would both announce it. Source translation covers TCP, UDP and ICMP. Other protocols from those addresses match no rule and leave with the private source, and the leaf's reverse-path filter drops them.
+A public IP with `target_instance_id` translates 1:1 between its address and the target's address in the VPC. All traffic to the public address goes to the private address, and traffic from the private address leaves as the public address.
 
-And one of two announcement policies:
+The private side is not part of the request. Core takes the instance's interface on a network segment of the VPC, the physical interface first when the instance has several, and uses that interface's IPv4 address. An address of the instance on another interface in the same VPC has no translation from this public IP. While the instance has no IPv4 address in the VPC, the public IP is left out of the DPU's config and stays `pending`.
 
-- **`always`**: the DPU announces the public IP while the binding exists. The default for every kind.
-- **`whileHealthy`**: the DPU checks the bound private address and announces the public IP only while the check passes. Listener bindings only.
+Core refuses a target when:
 
-Core refuses a binding when:
+1. The instance does not exist, or has no interface in the public IP's VPC.
+2. The instance is a backend of a load balancer in that VPC (section 1.3.1).
+3. In tray placement, the instance has no DPU for its physical interface, the DPU has no free VLAN, or `link_pool` has no free /31 (`FAILED_PRECONDITION`).
 
-1. The instance is in another organization, has no interface in the public IP's VPC, or is on a host without a DPU in DPU mode.
-2. The VPC's routing profile is not in `fnn.internet_links.allowed_routing_profiles`, or its routing overrides could bring a default (section 3.1).
-3. The private address is not on the instance's interface in that VPC.
-4. The public IP already has a binding of a different kind, or a second one-to-one or source-translation binding.
-5. The private address already has a one-to-one binding and the new binding is a listener binding, or the reverse. HBN does not keep the order of one-to-one rules, so the two could match each other's replies (see the load-balancer design).
-6. The DPU would need more internet links than the site's VLAN list allows.
-7. The bound instance has no effective security group (open question 3).
-8. The DPU already has bindings in another VPC whose prefixes overlap this VPC's. HBN's translation doesn't separate VRFs (section 1.3.1). Core also refuses a new VPC prefix that would create such an overlap while both VPCs have bindings on one DPU.
+In tray placement the DPU that renders the public IP is the one that carries the instance's physical interface: the host's primary DPU, unless the interface names a device. The create allocates that DPU's internet link for the VPC, or keeps the one it has. The delete of the last public IP of the VPC that targets the instance frees the link, unless a load balancer or an egress address still uses it.
 
-A binding is deleted with the instance it is bound to. Its public IP stays reserved to the tenant.
+When an instance is deleted, the public IPs created with `release_with_instance` are deleted with it, and the instance's links are freed. Other public IPs that name the instance stay with the tenant.
 
 ### 3.4 Internet Egress
 
-```http
-PATCH /v2/org/acme/nico/vpc/9b1d2f6e-4c1a-4d58-9d0e-3f2a7c5b8e10
-{ "internetEgress": "PerHost" }
+```text
+nico-admin-cli nat-gateway create --vpc-id 9b1d2f6e-4c1a-4d58-9d0e-3f2a7c5b8e10
 ```
 
-With `PerHost`, Core keeps a source-translation binding for every instance in the VPC, one per DPU that serves it, with an address from `public-ipv4-egress`. Core creates it when the instance is allocated, refuses the allocation if the egress pool is empty, and deletes it when the instance is released or the VPC goes back to `None`. These bindings are marked as managed by the VPC and cannot be changed or deleted directly. Core refuses `PerHost` on a VPC that couldn't hold bindings (section 3.3). A tenant who wants a stable egress address for one host binds one of its own public IPs as `sourceTranslation` instead, and Core stops managing that instance's egress binding.
+Egress for instances without a public IP is a `NatGateway`. A VPC has at most one. A gateway created without an `address` is distributed egress: the DPU that carries the physical interface of each instance in the VPC translates that instance to an egress address of its own, with ports translated. It needs tray placement and `[tray_internet] egress_pool`, and Core refuses it otherwise. A gateway with an address translates the whole VPC to that address on the edge DPUs, and `vpc-load-balancer.md` covers it.
 
-The egress binding is part of the host's network config from allocation, so the config version the DPU applies before the instance boots already includes it. Core adds no new wait to the machine state machine, and with a current agent the instance boots with egress in place. Core manages these bindings itself because they have to exist before the instance boots, and a consumer can create a binding only for an instance that already exists. A consumer that does not need that leaves the VPC at `None` and creates source-translation bindings itself.
+Core keeps each DPU's egress addresses in step with the VPCs of its instance every time the DPU asks for its network config, so gateways and instances can come and go in any order. For each VPC of the instance with distributed egress, the DPU gets an internet link, if it has none for that VPC, and the lowest free address of `egress_pool`. When the gateway is deleted or the instance leaves the VPC, the address is taken back and put on hold (section 3.10).
 
-One address per host is the price of keeping translation state on the host. About 4,000 hosts need a /20 of egress space, which is why `PerHost` is chosen per VPC. Sharing one address across hosts would need return traffic steered by port, which IP routing cannot do. A VPC that needs one stable address for all its hosts uses the optional shared NAT gateway in the load-balancer design.
+`source_prefixes` limits a gateway to IPv4 prefixes inside the VPC's private prefixes. An instance whose address is outside them gets no egress address.
+
+The DPU translates TCP, UDP and ICMP from its instance's address to the egress address, with source ports from 1024 to 65535. NVUE treats a source translation without a port range as static and refuses a prefix source, so the ICMP rule carries the range too. The rules are numbered from 60000, after the 1:1 rules, so an instance with a public IP keeps leaving with it.
+
+One address per DPU and VPC is the price of keeping translation state on the host: replies come back to the DPU that holds the connection. A VPC that needs one address for all its hosts uses a gateway with an address.
+
+Port translation and overlapping VPCs do not mix on one DPU (section 1.3.1). Core refuses a distributed gateway for a VPC when an instance in it also has an interface in another VPC with overlapping prefixes. Core repeats the check on every config it builds. When it fails, Core leaves the port translation out for that DPU and the gateway reads `error` with the message "DPU fm100ds...: port translation is off on this DPU: the VPC's address space overlaps another VPC that is translated on the same DPU". Public IPs on the same link stay.
+
+A distributed gateway reads:
+
+- `pending`, "no instance of the VPC needs it yet", with no time limit, while no DPU has an egress address for the VPC.
+- `ready`, when every DPU with an egress address for the VPC reports the rules staged.
+- `error`, "no internet link or egress address left for DPU fm100ds...", when a DPU needs an address and the site has none. Core tries again with that DPU's next request.
 
 ### 3.5 The Internet Link
 
-For each VPC with a binding on a DPU, the DPU gets one sub-interface per uplink, in the VPC's VRF, with a /31 and an eBGP session to that uplink's leaf.
+In tray placement, for each VPC of its instance with a public IP, an egress address or a load-balancer backend, the DPU gets one sub-interface on the configured uplink, in the VPC's VRF, with a /31 and an eBGP session to the leaf.
 
-The leaf side is configured once per port, so the /31 for a given leaf port and VLAN has to be fixed. The link plan assigns it, and Core finds each uplink's leaf port from the LLDP neighbors the agent reports:
+Core allocates the link: the DPU's lowest free VLAN of `vlans` and the lowest free /31 of `link_pool` at the site. bastion-1's DPU gets VLAN 3901 and `100.127.0.0/31`, with the leaf on `100.127.0.0` and the DPU on `100.127.0.1`. db-1's DPU gets VLAN 3901 and `100.127.0.2/31`.
 
-```toml
-# internet-link-plan.toml: one block per leaf, /31s in port order, VLANs in list order
-[leaf.leaf-12]
-block = "100.127.12.0/24"
-ports = ["swp1", "swp2", "swp3", "swp4", "swp5", "swp6", "swp7", "swp8",
-         "swp9", "swp10", "swp11", "swp12", "swp13", "swp14", "swp15", "swp16"]
-
-[leaf.leaf-13]
-block = "100.127.13.0/24"
-ports = ["swp1", "swp2", "swp3", "swp4", "swp5", "swp6", "swp7", "swp8",
-         "swp9", "swp10", "swp11", "swp12", "swp13", "swp14", "swp15", "swp16"]
-```
-
-With four VLANs, `swp12` (port index 11) and VLAN 3901 (index 0) get pair 44: `100.127.12.88/31` on leaf-12, with the leaf on `.88` and the DPU on `.89`, and `100.127.13.88/31` on leaf-13. The leaf automation renders the same plan, so neither side waits on the other. Open question 2 asks whether BGP unnumbered, which the DPU's underlay sessions already use, should replace the plan.
-
-The leaf side, configured at commissioning, identical in shape on every tray port:
+NICo does not configure the leaf. For each link, the tray port's sub-interface for the VLAN is in the internet VRF with the even address of the link's /31, and the leaf peers with the odd address. An example of the leaf side of bastion-1's link:
 
 ```text
 interface swp12.3901
  vrf internet
- ip address 100.127.12.88/31
+ ip address 100.127.0.0/31
 !
 ip prefix-list FROM-TRAYS seq 10 permit 203.0.113.0/24 ge 32
 ip prefix-list TO-TRAYS seq 10 permit 0.0.0.0/0
 !
 router bgp 65100 vrf internet
- neighbor TRAYS peer-group
- neighbor TRAYS remote-as external
- neighbor TRAYS ttl-security hops 1
- neighbor TRAYS password <bgp_leaf_session_password>
- neighbor TRAYS bfd
- neighbor 100.127.12.89 peer-group TRAYS
+ neighbor 100.127.0.1 remote-as external
  address-family ipv4 unicast
-  neighbor TRAYS prefix-list FROM-TRAYS in
-  neighbor TRAYS prefix-list TO-TRAYS out
+  neighbor 100.127.0.1 prefix-list FROM-TRAYS in
+  neighbor 100.127.0.1 prefix-list TO-TRAYS out
  exit-address-family
 ```
 
-The leaf passes on the default it learns from the border and does not originate one, so a leaf that loses the border withdraws the default from every tray. Its tray sub-interfaces run strict reverse-path filtering (section 4.1).
+Open question 2 asks whether BGP unnumbered, which the DPU's underlay sessions already use, should replace the /31 pool.
 
-On bastion-1's DPU, the agent renders the sub-interface and its rules through NVUE. The p1 side is the same with `p1_if.3901` and `100.127.13.89/31`:
+On bastion-1's DPU, the agent renders the sub-interface and its rules through NVUE:
 
 ```yaml
 interface:
@@ -328,43 +343,49 @@ interface:
     vlan: 3901
     ip:
       address:
-        100.127.12.89/31: {}
-      vrf: prod
+        100.127.0.1/31: {}
+      vrf: vpc_2024501
     acl:
-      pubip_in_2024501: { inbound: {} }
-      pubip_out_2024501: { outbound: {} }
+      pubip_dnat_2024501: { inbound: {} }
+      pubip_snat_2024501: { outbound: {} }
 acl:
-  pubip_in_2024501:
+  pubip_dnat_2024501:
     type: ipv4
     rule:
-      '10':
+      '1':
         match: { ip: { dest-ip: 203.0.113.25/32 } }
         action: { dest-nat: { translate-ip: { 10.20.1.5: {} } } }
-  pubip_out_2024501:
+  pubip_snat_2024501:
     type: ipv4
     rule:
-      '10':
+      '1':
         match: { ip: { source-ip: 10.20.1.5/32 } }
         action: { source-nat: { translate-ip: { 203.0.113.25: {} } } }
-      '100':
-        match: { ip: { source-ip: 10.20.2.5/32, protocol: tcp } }
-        action: { source-nat: { translate-ip: { 203.0.113.130: {} }, translate-port: { 1024-65535: {} } } }
-      '101':
-        match: { ip: { source-ip: 10.20.2.5/32, protocol: udp } }
-        action: { source-nat: { translate-ip: { 203.0.113.130: {} }, translate-port: { 1024-65535: {} } } }
-      '102':
-        match: { ip: { source-ip: 10.20.2.5/32, protocol: icmp } }
-        action: { source-nat: { translate-ip: { 203.0.113.130: {} } } }
+      '60000':
+        match: { ip: { source-ip: 10.20.1.5/32, protocol: tcp } }
+        action: { source-nat: { translate-ip: { 203.0.113.128: {} }, translate-port: { 1024-65535: {} } } }
+      '60001':
+        match: { ip: { source-ip: 10.20.1.5/32, protocol: udp } }
+        action: { source-nat: { translate-ip: { 203.0.113.128: {} }, translate-port: { 1024-65535: {} } } }
+      '60002':
+        match: { ip: { source-ip: 10.20.1.5/32, protocol: icmp } }
+        action: { source-nat: { translate-ip: { 203.0.113.128: {} }, translate-port: { 1024-65535: {} } } }
+system:
+  reflexive-acl:
+    enable: on
+  nat:
+    enable: on
+    mode: dynamic
 ```
 
-Rule 10 is bastion-1's one-to-one binding. Rules 100 to 102 are its egress binding, which covers `10.20.2.5` on the virtual function. Egress rules match only the host's own addresses without a one-to-one binding, so they never overlap a one-to-one rule and never translate another host's traffic.
+Rule 1 in each ACL is bastion-1's public IP. Rules 60000 to 60002 are the VPC's distributed egress on this DPU. They match the same source as rule 1 and come after it, so bastion-1 leaves as `203.0.113.25`. db-1's DPU has no public IP, so its link carries only the outbound ACL with the three egress rules to `203.0.113.129`. A DPU with a link enables reflexive ACLs and runs NAT in dynamic mode, which port translation needs.
 
 In the VPC's BGP instance on the DPU:
 
-- Each leaf session accepts only `0.0.0.0/0` and sets local preference 200 on it, so it also beats the default of the optional shared NAT gateway, which arrives over EVPN (load-balancer design). The profile brings no default (section 3.1), so the leaf's default is the host's only one. There is no static default. If both sessions drop, the default is withdrawn and the host has no internet path until one returns. BFD makes that take about a second.
-- Addresses of the host without a translation on the link had no internet path before the binding and have none after. If they send to the internet anyway, the packets leave with a private source and the leaf's reverse-path filter drops them (check V6).
-- The DPU announces the public addresses of its own bindings and nothing else, each with a BGP `network` statement backed by a blackhole static in the VRF. It never uses `redistribute static`: the VRF already holds the site's null routes as blackhole statics, and redistributing them would leak them to the leaf and into EVPN. A `whileHealthy` binding's statement exists only while its check passes.
-- Both uplinks carry the same rules. Translation state lives in the DPU's connection tracking, which both uplinks share (validation check V3).
+- The leaf is a numbered neighbor at the link's even address with `remote-as` set to `peer_asn`.
+- Inbound, route map `tray_internet_from_leaf` accepts only `0.0.0.0/0`, exactly, sets local preference 200 on it and removes its communities. Local preference 200 makes it win over another default in the VRF, such as one leaked from the underlay. There is no static default: if the session drops, the leaf's default is withdrawn.
+- Outbound, route map `tray_internet_public_<vni>` permits only this DPU's addresses for the VPC: each public /32, the egress /32, and the VIP of each load balancer the instance backs. Nothing learned from the host or from EVPN goes to the leaf.
+- Each announced /32 is a blackhole static route in the VRF. The VRF redistributes static routes through the same route map, so only these /32s are redistributed and the site's null routes in the VRF stay local. Translated traffic never reaches the blackhole.
 
 ### 3.6 What Stays on the Host
 
@@ -375,293 +396,331 @@ flowchart TB
     others["Other DPUs<br/>of VPC prod"]
     peer["DPUs of the peered<br/>VPC analytics"]
     leaf -->|"0/0, local<br/>preference 200"| vrf
-    vrf -->|"203.0.113.25/32<br/>203.0.113.130/32"| leaf
+    vrf -->|"203.0.113.25/32<br/>203.0.113.128/32"| leaf
     vrf -->|"instance routes,<br/>as today"| others
     vrf -->|"instance routes,<br/>as today"| peer
-    vrf -.->|"never: link /31s, public<br/>/32s, leaf default"| others
+    vrf -.->|"never: link /31, public<br/>/32s, leaf default"| others
     vrf -.->|"never"| peer
 ```
 
-The VPC's export to EVPN excludes the link prefixes, the DPU's public /32s and every route learned from the leaf. The FNN VRF today redistributes connected routes and exports its table to EVPN, through the profile's `EXPORT_RT_<vrf>_V4` route map when the profile has per-prefix export targets. On a VRF with a link, the agent renders an export route map whose first entries deny those three sets and whose later entries are the profile's export entries, if any. A VRF without a link renders exactly as today. If they leaked, every other DPU in `prod`, and every DPU of a peered VPC, would learn the leaf default through bastion-1 and send its internet traffic over bastion-1's link, where it would leave with bastion-1's addresses or not be translated at all. Keeping the internet local to each host is what lets the design have no central part.
+Nothing on the link is advertised into EVPN. The DPU's export to EVPN goes through the route map `dpu_to_evpn`, and one of its rules denies the IP-prefix routes in `DPU_TO_EVPN_DROP_PREFIX_LIST`. The agent fills that list with each link's /31, each public /32, each egress /32 and each load-balancer VIP on the DPU. What the leaf sends has the leaf's AS in its path, and `dpu_to_evpn` already drops it. A DPU without a link renders an empty list.
+
+If these leaked, every other DPU in `prod`, and every DPU of a peered VPC, would learn the leaf default through bastion-1 and send its internet traffic over bastion-1's link. Tray placement has no shared part because each host's internet path stays on its own DPU.
 
 ### 3.7 Packet Walks
 
-Inbound to bastion-1:
+Inbound to bastion-1, tray placement:
 
-1. A client at `198.51.100.7` sends to `203.0.113.25:22`. The border and leaf-12 route it to `100.127.12.89`, bastion-1's DPU.
-2. On `p0_if.3901`, the inbound rule rewrites the destination to `10.20.1.5`.
-3. The VRF routes it to bastion-1's physical interface, where its security group decides whether it passes.
-4. The reply from `10.20.1.5` matches rule 10, leaves as `203.0.113.25` and follows the leaf default out.
+1. A client at `198.51.100.7` sends to `203.0.113.25:22`. The border and the leaf route it to `100.127.0.1`, bastion-1's DPU, which announced the /32.
+2. On `p0_if.3901`, rule 1 of `pubip_dnat_2024501` rewrites the destination to `10.20.1.5`.
+3. The VRF routes it to bastion-1's physical interface.
+4. The reply from `10.20.1.5` matches rule 1 of `pubip_snat_2024501`, leaves as `203.0.113.25` and follows the leaf default out.
 
 Outbound from db-1, with no public IP:
 
 1. `10.20.1.20` opens a connection to `198.51.100.7:443`.
 2. The VRF's best default is the leaf's, so the packet goes out db-1's internet link.
-3. The TCP egress rule rewrites the source to `203.0.113.131` and a free port, and HBN records the translation.
-4. The reply arrives at the leaf for `203.0.113.131`, which only db-1's DPU announces, and HBN reverses the translation.
+3. Rule 60000 rewrites the source to `203.0.113.129` and a port from 1024 to 65535, and HBN records the translation.
+4. The reply arrives at the leaf for `203.0.113.129`, which only db-1's DPU announces, and HBN reverses the translation.
+
+In edge placement, the same public IP is rule 1 on the VPC's internet slot on every edge DPU. The border routes `203.0.113.25` to an edge DPU's slot, the edge DPU rewrites the destination and sends the packet to bastion-1's DPU over EVPN in the VPC's routing instance. The reply follows the slot route the edge DPU exported, back to an edge DPU, which rewrites the source.
 
 ### 3.8 Network Config and Status
 
-Core adds the DPU's internet links to its network config. Field numbers are the next free ones at the time of writing.
+Core adds three things to `ManagedHostNetworkConfigResponse`: `edge_vpcs`, the VPCs an edge DPU carries; `tray_internet_links`, the links a tray DPU renders for its own instance; and `edge_config_version`, which identifies whichever of the two the DPU has.
 
 ```protobuf
-message ManagedHostNetworkConfigResponse {
-  // ...existing fields...
-  repeated InternetLinkConfig internet_links = 124;
+message TrayInternetLink {
+  string vpc_id = 1;
+  uint32 vni = 2;                         // the VPC's L3 VNI: the link goes into that routing instance
+  EdgeSlotConfig slot = 3;                // uplink, VLAN, the DPU's address on the /31, the leaf's address
+  uint32 peer_asn = 4;                    // AS of the leaf's internet VRF
+  repeated PublicIpMapping public_ips = 5;
+  NatGatewayRender nat_gateway = 6;       // distributed egress, rendered after the 1:1 rules
+  repeated LoadBalancerRender load_balancers = 7;
 }
 
-message InternetLinkConfig {
-  common.UUID internal_uuid = 1;      // stable per DPU, uplink and VPC
-  common.VpcId vpc_id = 2;
-  uint32 vpc_vni = 3;
-  string uplink = 4;                  // "p0_if" or "p1_if"
-  uint32 vlan_id = 5;                 // from fnn.internet_links.vlans
-  string link_prefix = 6;             // IPv4 /31 from the link plan, DPU on the odd address
-  repeated InternetBindingConfig bindings = 7;
+message EdgeSlotConfig {
+  string uplink = 1;                      // "p0_if"
+  uint32 vlan_id = 2;
+  string address = 3;                     // DPU side, CIDR
+  string gateway = 4;                     // far end
+  repeated string routes = 5;             // internet slots on an edge DPU
+  optional uint32 border_asn = 6;         // internet slots on an edge DPU
 }
 
-message InternetBindingConfig {
-  common.UUID binding_id = 1;
+message PublicIpMapping {
+  common.PublicIpId id = 1;
   string public_address = 2;
-  oneof kind {
-    OneToOneRule one_to_one = 3;
-    ListenerRules listeners = 4;
-    SourceTranslationRule source_translation = 5;
-  }
-  optional HealthCheck health_check = 6;  // present only for whileHealthy
+  string private_address = 3;
+}
+
+message NatGatewayRender {
+  string id = 1;
+  repeated string source_prefixes = 2;    // on a tray: the instance's address as a /32
+  string translate_address = 3;           // on a tray: the DPU's egress address
 }
 ```
 
-Internet links are part of the host's network config, so a binding change advances the host's network config version, as a peering change does. The agent reports what HBN did as a complete replacement of its previous report, and names the network config version it describes, as `service_vpc_network_observation` does. The report's outer `network_config_version` isn't enough, because the agent keeps its last applied report when it skips an apply, so the two can describe different configs:
+On a tray DPU, `edge_config_version` is a hash of the internet links and service links Core sends, so equal links give equal versions and any change to a public IP, an egress address or a load balancer on the DPU gives a new one. It is separate from the host's network config version. A tray DPU without links gets the fixed version `no-links`, and still reports against it. That is how Core learns the DPU dropped the links it had.
+
+The agent reports in `DpuNetworkStatus` the version it applied, `applied_edge_config_version`, and one `EdgeObjectStatus` per object it renders:
 
 ```protobuf
-message DpuNetworkStatus {
-  // ...existing fields...
-  optional InternetNetworkStatusObservation internet_observation = 21;
+enum EdgeObjectState {
+  EDGE_OBJECT_STATE_UNSPECIFIED = 0;
+  EDGE_OBJECT_STATE_PENDING = 1;          // rendered, HBN has not reported staging the NAT rules
+  EDGE_OBJECT_STATE_READY = 2;            // NAT rules staged in hardware
+  EDGE_OBJECT_STATE_ERROR = 3;            // HBN refused the NAT rules; the agent no longer renders them
 }
 
-message InternetNetworkStatusObservation {
-  repeated InternetLinkObservation links = 1;
-  optional string network_config_version = 2;   // the config this describes
-}
-
-message InternetLinkObservation {
-  common.UUID internal_uuid = 1;
-  string bgp_state = 2;               // the leaf session, as FRR reports it
-  repeated InternetBindingObservation bindings = 3;
-}
-
-message InternetBindingObservation {
-  common.UUID binding_id = 1;
-  bool rules_installed = 2;           // HBN accepted the rules and installed them
-  bool announced = 3;
-  optional bool healthy = 4;          // whileHealthy only
-  string message = 5;
+message EdgeObjectStatus {
+  EdgeObjectKind kind = 1;                // EDGE_OBJECT_KIND_PUBLIC_IP, EDGE_OBJECT_KIND_NAT_GATEWAY, ...
+  string id = 2;
+  EdgeObjectState state = 3;
+  string message = 4;                     // HBN's error, or why the state is unknown
+  optional bool backend_healthy = 5;      // load balancers and endpoint services only
 }
 ```
 
-Older agents leave `internet_observation` unset, so bindings on their hosts stay `Pending`. During a rolling Core upgrade, an older Core replica that records a DPU's status drops the observation it does not know, and that DPU's bindings show `Pending` until its next report.
+Core stores a report only when `applied_edge_config_version` equals the version of the links it would send the DPU now, and ignores a status for an object the DPU does not render. A stored report replaces the DPU's previous one. HBN's outcome is one result for all NAT rules on the DPU, so every public IP and NAT gateway on a DPU reports the same state.
 
-### 3.9 Readiness
+A DPU whose agent does not send `applied_edge_config_version` stores no report, and its public IPs stay `pending` with the message "DPU fm100ds... has not reported it yet".
 
-A binding is `Ready` when the DPU that renders it reports an internet observation for the host's current network config version with the binding's rules installed. Leaf sessions are shown on the binding's links and do not gate `Ready`: a leaf or border outage is not a configuration problem, and it already withdraws the routes. For a `whileHealthy` binding, readiness and health are separate too: a binding whose check fails is `Ready` with `healthy: false` and is not announced.
+### 3.9 Lifecycle
+
+One controller pattern serves all six kinds of edge object: public IP, NAT gateway, load balancer, interconnect attachment, endpoint service and endpoint. Each has a state and a message with the reason. A public IP's states are `pending`, `ready`, `error` and `deleting`.
 
 ```mermaid
-stateDiagram-v2
-    [*] --> Pending: created, rendered into the DPU's network config
-    Pending --> Ready: DPU reports rules installed for the current version
-    Pending --> Error: DPU reports HBN refused the rules
-    Ready --> Pending: a newer config not yet applied
-    Error --> Pending: binding or config changed
-    Ready --> Deleting: deleted, or instance released
-    Pending --> Deleting
-    Error --> Deleting
-    Deleting --> [*]: DPU reports the rules gone
+flowchart TB
+    start(["created"]) --> pending["pending"]
+    pending -->|"every rendering DPU<br/>reports ready"| ready["ready"]
+    pending -->|"a DPU reports that<br/>HBN refused the rules"| error["error"]
+    ready -->|"a DPU reports pending<br/>or has not reported yet"| pending
+    error -->|"the DPU reports<br/>pending"| pending
+    error -->|"the DPU reports<br/>ready"| ready
+    pending -->|"deleted"| deleting["deleting"]
+    ready -->|"deleted"| deleting
+    error -->|"deleted"| deleting
+    deleting -->|"every DPU dropped<br/>the address"| gone(["row removed"])
 ```
 
-The instance status gains an `internet` part: its bindings with their state, its egress address, its links with their sessions, and `configs_synced`, which is true when every binding of the instance is `Ready`. It joins the aggregate `configs_synced` like the other integrations, for DPUs whose agent sends `internet_observation`. On a DPU with an older agent the bindings stay `Pending`, which the tenant sees on the bindings, and the instance is not held in `Configuring` by them.
+A DPU reports the version it applied and a status per object. A public IP is `ready` when every DPU that has to render it reported it `ready`: every edge DPU in edge placement, the target instance's DPU in tray placement. An error from any of them wins. The leaf session does not gate `ready`: a leaf or border outage is not a configuration problem.
 
-```http
-GET /v2/org/acme/nico/instance/4f8a7d21-0c3e-4b9a-a6f1-2d7e5c9b0a33
-```
+What the tenant reads in `status`:
 
-```json
-"internet": {
-  "configsSynced": true,
-  "bindings": [
-    { "publicIp": "203.0.113.25", "kind": "oneToOne", "privateAddress": "10.20.1.5", "status": "Ready" },
-    { "publicIp": "203.0.113.130", "kind": "sourceTranslation", "managedByVpc": true, "status": "Ready" }
-  ],
-  "links": [
-    { "uplink": "p0_if", "vlan": 3901, "bgpState": "Established" },
-    { "uplink": "p1_if", "vlan": 3901, "bgpState": "Established" }
-  ]
-}
-```
+- No target: `pending`, "not attached to an instance". No time limit applies.
+- Tray placement, before the DPU's first report: `pending`, "DPU fm100ds6k1c0p4h3tq9bq8m2l5v7e0r1a3d5g7j9n2s4u6w8y0b2d4f6h8k has not reported it yet".
+- Tray placement, before the target's DPU has an internet link for the VPC: `pending`, "instance 4f8a7d21-0c3e-4b9a-a6f1-2d7e5c9b0a33 has no internet link on its DPU yet".
+- Rules staged: `ready`, with an empty message.
+- HBN refused the rules: `error`, "DPU fm100ds...: " followed by HBN's message.
+- Edge placement, after the edge DPUs were taken out of the site's configuration: `pending`, "the site has no edge DPU".
+- `pending` for more than 5 minutes: still `pending`, and the message gains ", for longer than expected". `deleting` for more than 10 minutes reads the same way.
+- The DPU went quiet: a DPU whose last report is older than `edge_report_stale_after` (default 3 minutes) does not change the state. A `ready` public IP stays `ready` and reads "not confirmed since 2026-12-20T09:14:05Z: DPU fm100ds... stopped reporting".
+- Deleted: `deleting`, "waiting for DPU fm100ds... to drop 203.0.113.25".
 
-### 3.10 Release, Reassignment and Address Reuse
+Delete is accepted in every state. It marks the public IP, takes it out of every DPU's config and puts its address on hold. From that moment the public IP reads `deleting`, and a search for state `deleting` finds it. Once every DPU that rendered it applied a config without the address, the row is removed. A second delete of the same public IP returns it unchanged. A DPU that left the site is not waited for.
 
-On termination, Core already waits for the DPU to report the isolated network config before the host can go to another tenant. That config has no internet links, so the host's links, rules and announcements are gone before the next tenant gets it, with no new gate.
+A VPC cannot be deleted while a public IP, NAT gateway or other edge object of it exists or is still being removed from its DPUs. Deleting the VPC frees its VNI, which must not go to another VPC while a DPU still renders this one.
 
-Addresses follow one invariant: **a public address is never rendered on a DPU while another DPU still reports a binding of it**, except for listener bindings, which are shared on purpose. Two DPUs announcing the same one-to-one address would make the leaf spread its traffic across two hosts. So when a tenant moves a public IP from one instance to another, Core renders the new binding only after the old DPU reports the old one gone. An address that goes back to a pool is not allocated again until that report too. A DPU whose agent sends no `internet_observation` counts as clear once it reports the release's network config version, because an agent that does not send it never rendered a binding. A DPU that never reports, because it is powered off, holds the address. HBN starts from its saved configuration, so such a DPU would announce the address again when it boots, before the agent applies the new config. A provider admin can force-release the address only once the saved binding can't come back: the host was replaced or its DPU reimaged. Shutting its leaf ports isn't enough, because the saved bindings announce again when the ports reopen. Force-deleting a host is the same case. It skips release, so Core removes the host's bindings with the instance and holds every address it rendered on any of the host's DPUs, bindings still `Pending` included, until the host is ingested again and reports them gone, or a provider admin force-releases them after its DPU is reimaged. Holding only what the DPU last reported would miss a binding HBN applied before its report reached Core.
+### 3.10 Release and Address Reuse
+
+Deleting a public IP, or taking an egress address off a link, frees the address in Core at once, while a DPU can still translate and announce it. A hold keeps the address away from other VPCs. The hold records the DPUs that rendered the address: the target instance's DPU for the VPC in tray placement, and the edge DPUs with an internet slot of the VPC. A DPU leaves the hold when it reports having applied a config without the address. The hold ends when no DPU is left on it and `public_address_reuse_delay` (default 5 minutes) has passed since the release.
+
+While the hold lasts:
+
+- A create by another VPC that supplies the address is refused with "address 203.0.113.25 was released a short while ago and cannot be taken yet".
+- The pool skips the address.
+- The VPC that had the address can take it again at once. The deleted public IP then has nothing left to wait for and its row is removed.
+
+A DPU that never reports again holds the address. When the DPU is removed from the site, it is taken off every hold.
+
+On instance delete, Core frees the instance's links and deletes the public IPs created with `release_with_instance`. A host on the admin network renders no internet link, so the next tenant of the host starts without the previous tenant's links, rules and announcements.
 
 ### 3.11 Failure Behavior
 
 | Event | Effect |
 |---|---|
-| One uplink's leaf session drops | That leaf withdraws the host's /32s, and the DPU loses that path to the default. Traffic continues on the other uplink. BFD makes this take about a second. |
-| Both leaf sessions drop | The default is withdrawn and the host has no internet path. Its public IPs are unreachable until a session returns. Bindings stay `Ready` and show both sessions down. |
-| Leaf loses the border | The leaf withdraws the default from every tray port, and those hosts have no internet path until it returns. |
-| HBN restarted or replaced | All of the host's traffic stops until the agent configures HBN again, as for any DPU config today. Port translations in flight reset. |
-| Host or DPU powered off | Its sessions drop and its addresses are withdrawn. Nothing moves to another host, and the addresses stay with the host's bindings. |
-| Agent stops | HBN keeps running the last configuration. Reports go stale and Core shows the bindings as stale. |
-| Core unavailable | No change to any datapath. New bindings wait. |
-| HBN refuses a rule set | That DPU's bindings go to `Error` with HBN's message. Other hosts are unaffected. |
-| Public or egress pool empty | Creating a public IP, or allocating an instance in a `PerHost` VPC, is refused with `RESOURCE_EXHAUSTED`. |
+| The leaf session of a link drops | The leaf withdraws the DPU's /32s and the DPU loses the leaf's default. The host has no internet path through the link until the session returns. The link is on one uplink. Public IPs stay `ready`. |
+| HBN refuses a rule set | The agent stops rendering the NAT rules on that DPU. Every public IP and NAT gateway on the DPU goes to `error` with HBN's message. Other hosts are unaffected. |
+| Host or DPU powered off, or the agent stops | Reports stop. After `edge_report_stale_after` the DPU's public IPs keep their state and read "not confirmed since" with the time of the last report. |
+| A DPU is removed from the site | Deleted objects and address holds stop waiting for it. |
+| Public pool empty | Creating a public IP without an address is refused with `RESOURCE_EXHAUSTED`. |
+| No free VLAN on the DPU, or `link_pool` empty | Creating a public IP with that target is refused with `FAILED_PRECONDITION`. |
+| No egress address or link left for a DPU | The VPC's NAT gateway reads `error` and names the DPU. Core tries again with the DPU's next config request. |
+| Edge DPU has no free internet slot | In edge placement, creating a public IP in a VPC that has no slot yet is refused with `FAILED_PRECONDITION`. |
 
 ### 3.12 Routable Site Prefixes
 
-[#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988) also asked for a routable site-prefix scope, drafted in [#9307](https://github.com/dsx-ai-factory/infra-controller/pull/9307) and parked until the scope question is settled. This design does not need it. Public addresses come from operator pools that are never VPC prefixes, and a VPC prefix that should itself be routable remains a routing-profile matter. [#9307](https://github.com/dsx-ai-factory/infra-controller/pull/9307) can follow whatever is decided about `SitePrefixRoutingScope`.
+[#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988) also asked for a routable site-prefix scope, drafted in [#9307](https://github.com/dsx-ai-factory/infra-controller/pull/9307). Public IPs do not need it. A public IP's address comes from `public_ip_pool` or from the request, and a VPC prefix that should itself be routable remains a matter for `SitePrefixRoutingScope`.
 
 ### 3.13 API Surface
 
 ```protobuf
-message PublicIp {
-  common.UUID id = 1;
-  string tenant_organization_id = 2;
-  common.VpcId vpc_id = 3;
-  string address = 4;
-  Metadata metadata = 5;
-  string version = 6;
-  PublicIpStatus status = 7;          // RESERVED or BOUND
+message PublicIpConfig {
+  common.VpcId vpc_id = 1;
+  string address = 2;                                   // host address, /32 or /128
+  optional common.InstanceId target_instance_id = 3;
+  bool release_with_instance = 4;
 }
 
-message PublicIpBinding {
-  common.UUID id = 1;
-  common.UUID public_ip_id = 2;
-  common.InstanceId instance_id = 3;
-  oneof kind {
-    OneToOneRule one_to_one = 4;              // private_address
-    ListenerRules listeners = 5;              // private_address, repeated (protocol, port, target_port)
-    SourceTranslationRule source_translation = 6;  // names the DPU whose addresses it covers
-  }
-  optional HealthCheck health_check = 7;      // whileHealthy; listeners only
-  bool managed_by_vpc = 8;
-  string version = 9;
-  PublicIpBindingStatus status = 10;          // state, DPU, healthy, announced, message
+message PublicIpStatus {
+  PublicIpState state = 1;                              // PENDING, READY, ERROR, DELETING
+  string message = 2;                                   // why it is not ready, or what it waits for
+}
+
+message PublicIp {
+  common.PublicIpId id = 1;
+  PublicIpConfig config = 2;
+  PublicIpStatus status = 3;
+  Metadata metadata = 4;
+  string version = 5;
+  google.protobuf.Timestamp created_at = 6;
+  google.protobuf.Timestamp updated_at = 7;
+}
+
+message PublicIpCreationRequest {
+  optional common.PublicIpId id = 1;
+  common.VpcId vpc_id = 2;
+  string address = 3;                                   // empty: lowest free address of public_ip_pool
+  optional common.InstanceId target_instance_id = 4;
+  Metadata metadata = 5;
+  bool release_with_instance = 6;                       // needs a target
+}
+
+message PublicIpSearchFilter {
+  optional common.VpcId vpc_id = 1;
+  optional common.InstanceId target_instance_id = 2;
+  optional PublicIpState state = 3;
 }
 ```
 
-- RPCs: `CreatePublicIp`, `FindPublicIpIds`, `FindPublicIpsByIds`, `UpdatePublicIp` (metadata only), `DeletePublicIp`, and the same five for `PublicIpBinding`. Each gets an `internal_rbac_rules.rs` entry for `ForgeAdminCLI` and `SiteAgent`, like the network security group RPCs.
-- VPC: `internet_egress` on the VPC create and update requests: `NONE` by default, or `PER_HOST`. The load-balancer design adds `GATEWAY`. REST spells them `None`, `PerHost` and `Gateway`.
-- `ListenerRules` and `HealthCheck` are reserved here and defined in the load-balancer design, which implements them.
-- REST: `/v2/org/{org}/nico/public-ip` and `/v2/org/{org}/nico/public-ip-binding`. Tenant admins manage their own organization's objects. Provider admins can read all of them and force-release an address held by a DPU that never reports, after that DPU is reimaged.
-- admin-cli: `public-ip create|show|delete` and `public-ip bind|unbind`.
+- RPCs: `CreatePublicIp`, `FindPublicIpIds`, `FindPublicIpsByIds` and `DeletePublicIp`, and `CreateNatGateway`, `FindNatGatewayIds`, `FindNatGatewaysByIds` and `DeleteNatGateway`. The public IP RPCs have `internal_rbac_rules.rs` entries for `ForgeAdminCLI` and `SiteAgent`, like the network security group RPCs.
+- `DeletePublicIp` returns the public IP as it reads after the delete, in state `deleting`.
+- `FindPublicIpsByIds` takes at least one id and at most `max_find_by_ids`.
+- `NatGatewayCreationRequest` carries `vpc_id`, an optional `address`, `source_prefixes` and metadata. `NatGateway` has the same `config`, `status`, `metadata` and `version` shape as `PublicIp`.
+- admin-cli: `public-ip create|show|delete` and `nat-gateway` with the same verbs. `public-ip show` filters by VPC, target instance and state.
 
 ### 3.14 Validation on Hardware
 
-Each check belongs to the milestone that introduces the behavior and must pass on a DPU before that milestone merges:
+Each check belongs to the milestone that introduces the behavior:
 
-- **V1.** HBN translates on a VLAN sub-interface of the uplink in a tenant VRF, both directions, with one-to-one rules offloaded to hardware. Runs on a DPF-managed DPU and on one NICo provisions without DPF.
-- **V2.** One-to-one rules match before port-translation rules on the same link.
-- **V3.** Port translation survives replies that arrive on the other uplink.
-- **V4.** Connection tracking: whether one-to-one flows use entries once port translation puts HBN in dynamic mode, and the forwarding rate of flows beyond the hardware table, which HBN handles in software.
-- **V5.** Losing a leaf session withdraws the /32s and the default on that uplink within the BFD time, and traffic moves to the other uplink. With both sessions down the host has no default.
-- **V6.** Strict reverse-path filtering on the leaf's tray sub-interfaces drops a spoofed source and accepts replies from any of several ECMP paths.
-- **V7.** No other DPU, in the VPC or in a peered VPC, learns a link prefix, a public /32 or the leaf default. No null route reaches the leaf or EVPN. A VRF without a link renders byte for byte as before.
-- **V8.** A public IP moved between instances is never announced by two DPUs at once.
-- **V9.** Bindings in two VPCs on one DPU, with prefixes that don't overlap, translate independently on their own links.
+- **V1.** HBN translates on a VLAN sub-interface of the uplink in a tenant VRF, both directions, with the 1:1 rules staged in hardware.
+- **V2.** The 1:1 rules match before the port-translation rules on the same link.
+- **V3.** Port translation of TCP, UDP and ICMP to the egress address, with replies returning to the DPU that holds the connection.
+- **V4.** Losing the leaf session withdraws the /32s and the default, and the host has no internet path through the link until it returns.
+- **V5.** No other DPU, in the VPC or in a peered VPC, learns a link prefix, a public /32, an egress /32 or the leaf default. No null route reaches the leaf or EVPN. A VRF without a link renders as before.
+- **V6.** A rule set HBN refuses puts the DPU's public IPs in `error`, and the refused rules leave the DPU.
+- **V7.** A deleted public IP reads `deleting` until its DPU dropped the address, and another VPC cannot take the address before the hold ends.
+- **V8.** Public IPs in two VPCs of one instance translate independently on their own links.
+- **V9.** In edge placement, a public IP is reachable through every edge DPU, and is `ready` only when all of them report it.
 
 ### 3.15 Compatibility and Migration
 
-Migrations add the `public_ips`, `public_ip_bindings` and internet link tables and the VPC's `internet_egress` column, defaulting to `NONE`. The network config and status fields are optional and ignored by older agents, whose bindings stay `Pending`, which is what the tenant should see. The pools and `fnn.internet_links` are optional configuration. [#9796](https://github.com/dsx-ai-factory/infra-controller/pull/9796), already merged, is the only prerequisite in the DPU flavor.
+Migrations add the `public_ips`, `tray_internet_links`, `edge_slot_assignments` and `public_address_holds` tables. The `nat_gateways` table comes with `vpc-load-balancer.md`. The network config and status fields are optional. An agent that does not know them renders no link and reports no version, so the public IPs on its DPU stay `pending`. `public_ip_pool`, `[tray_internet]` and `[[edge_dpus]]` are optional configuration. [#9796](https://github.com/dsx-ai-factory/infra-controller/pull/9796), already merged, is the only prerequisite in the DPU flavor.
 
 ### 3.16 Implementation Milestones
 
-Each step is its own pull request, touches at most two of the review domains in `AGENTS.md`, and leaves the tree working on a site with no public pools. Before milestone 2, V1 and V2 run on a DPU with hand-written NVUE. If either fails, the design stops there.
+Each step is its own pull request, touches at most two of the review domains in `AGENTS.md`, and leaves the tree working on a site with no public pool, no edge DPUs and no `[tray_internet]` section.
 
 1. This document.
-2. Schema: public IP, binding and internet link tables, and the VPC's `internet_egress` column.
+2. Schema: public IP, internet link, slot assignment and address hold tables.
 3. Core: `PublicIp`, pool allocation, RPCs, RBAC and admin-cli.
-4. Core: site configuration, link allocation per DPU from LLDP and the link plan, the one-to-one binding, and the network config fields.
-5. Agent: the link, its rules, sessions, announcements and EVPN exclusion, and the observation, with golden files under `crates/agent/templates/tests` like the existing FNN renderings. Checks V1, V2, V5, V6, V7, V9.
-6. Core: readiness, release gating and the instance's `internet` status. Check V8.
-7. Core and agent: source translation and `internet_egress`. Checks V3, V4.
-8. Listener bindings and `whileHealthy`: milestones 2 to 4 of the load-balancer design.
-9. REST for all of the above.
+4. Core: site configuration, placement, slot and link allocation, and the network config fields.
+5. Agent: the link, its rules, session, announcements and EVPN exclusion, and the status report, with golden files under `crates/agent/templates/tests` like the existing FNN renderings. Checks V1, V4, V5, V6, V8.
+6. Core: the shared lifecycle, address holds and reuse delay. Checks V7, V9.
+7. Agent and Core: distributed egress on the tray link (the `NatGateway` object is milestone 2 of `vpc-load-balancer.md`). Checks V2, V3.
 
 ## 4. Technical Considerations
 
 ### 4.1 Security
 
-The host is untrusted. Everything below is enforced on the DPU or the leaf, which the tenant cannot configure.
+The host is untrusted. Everything below is enforced on the DPU or in Core, which the tenant cannot configure.
 
-- **A host spoofs another tenant's public IP as its source.** FNN does not filter host source addresses today, and a spoofed source matches no translation rule, so the packet would leave untranslated. The leaf's tray sub-interfaces run strict reverse-path filtering: the /32 of another tenant's address is reachable through another port, so the packet is dropped (V6).
-- **A host announces public addresses or a default through host BGP.** Host-announced prefixes are filtered by the routing profile, and Core refuses a public pool that overlaps any profile's allowed set, the site's anycast prefixes or a VPC override's allowed set (section 3.1). Nothing learned from the host is ever sent to the leaf: the link announces only Core-assigned /32s.
-- **A host attacks the link's BGP session.** The link's addresses are in the tenant VRF and reachable from the host. The DPU drops host traffic to the link prefixes, the sessions use `ttl-security hops 1` and the site's `bgp_leaf_session_password`, and the leaf accepts BGP on each sub-interface only from the DPU's plan address.
-- **A tenant binds an address or an instance it does not own.** Core checks the organization of both, and REST scopes every call to the caller's organization.
-- **A new public IP opens a host to the internet.** Inbound traffic passes the instance's security group after translation, on the same DPU, and Core refuses a binding to an instance with no effective security group.
-- **An address is announced from two hosts.** The reuse invariant in section 3.10. Force-release requires reimaging the old host's DPU first, because it would announce the address again on boot or when its ports reopen.
-- **Internet traffic leaks into private destinations, or the reverse.** Links are allowed only in VPCs whose routing profile brings no default, so the leaf's default takes over no destination the profile reached (section 3.1).
+- **What the DPU sends the leaf.** The outbound route map on the link permits only the /32s Core assigned to this DPU for the VPC. Nothing learned from the host is sent to the leaf.
+- **What the DPU takes from the leaf.** Only `0.0.0.0/0`, exactly, with its communities removed.
+- **What leaves the host.** The link's /31, the public and egress /32s and the leaf's default are kept out of EVPN (section 3.6), so one host's internet path is never another host's route.
+- **Which instance a public IP reaches.** Core accepts a target only if the instance has an interface in the public IP's VPC, and the private side is always that interface's address. The request cannot name another private address.
+- **An address moving between tenants.** A released address is held from other VPCs until every DPU that rendered it dropped it and the reuse delay passed (section 3.10).
+- **Port translation across VPCs.** Core never sends a DPU port translation for a VPC that overlaps another VPC on it, and leaves it out if the overlap appears later (section 3.4).
+- **Who can call the API.** The public IP RPCs are limited to `ForgeAdminCLI` and `SiteAgent` in `internal_rbac_rules.rs`.
 
 ### 4.2 Observability
 
-Per binding: state, the rendering DPU, HBN's outcome, announcement and health. Per DPU: internet links with BGP state, rules installed, translated sessions in use. Per pool: free, reserved and bound addresses. Metrics: bindings not ready, by reason; time from create to `Ready`; time from health failure to withdrawal.
+Per public IP and NAT gateway: the state and the message, which names the DPU an object waits for, the DPU that refused it with HBN's message, or the DPU that stopped reporting and since when. Per DPU: the edge config version it applied and one status per object it renders. `public-ip show` filters by state, so an operator can list every public IP in `error` or `deleting`.
 
 ### 4.3 Scale
 
-- Internet links per host: one per uplink for each VLAN in the list, four VPCs in the example.
-- Rules per DPU: a few per binding. A DPU carries only its own host's rules, so nothing grows with the size of the site.
-- Translated flows: the connection-tracking size in the DPU flavor bounds the flows a host has in hardware. Flows beyond it are forwarded in software on the DPU.
-- The leaf holds one /32 per bound address on its ports. Nothing is central.
+- Internet links per DPU: one per VPC of its instance that needs one, up to the length of `vlans`. Each link takes one /31 of `link_pool`.
+- Rules per DPU: two per public IP and three per VPC with distributed egress. A tray DPU carries only its own instance's rules, so nothing on it grows with the size of the site. Rule indexes stay below 65535, the highest NVUE accepts.
+- Egress addresses: one per tray DPU and VPC with distributed egress. About 4,000 hosts in one such VPC need a /20 of egress space.
+- The leaf holds one /32 per public IP and per egress address on its ports.
+- Edge placement: every edge DPU carries every public IP of the site, and a VPC with a public IP takes one internet slot on each.
 
 ### 4.4 Acceptance Criteria
 
-1. A tenant reserves a public IP, binds it one-to-one, and reaches the instance from outside once the binding is `Ready`. Outbound traffic from that address leaves as the public IP.
-2. With `PerHost` egress, an instance address without a public IP reaches the internet as its host's egress address. With `None`, it gets no internet access through the link.
-3. No other DPU, in the VPC or a peered VPC, learns a link prefix, a public /32 or the leaf default.
-4. Inbound traffic not allowed by the security group is dropped after translation.
-5. A spoofed source from a host is dropped at the leaf.
-6. Moving a public IP between instances never has two DPUs announcing it.
-7. Releasing an instance removes its links, rules and announcements before the host reaches another tenant.
-8. Losing one uplink keeps the host reachable. Losing both withdraws the host's addresses and its default, and the bindings show the sessions down.
-9. Sites without public pools behave as before, and existing FNN tests pass unchanged.
+1. A tenant creates a public IP with a target and reaches the instance from outside once the public IP is `ready`. Outbound traffic from that address leaves as the public IP.
+2. In a VPC with distributed egress, an instance without a public IP reaches the internet as its DPU's egress address. Without a gateway, it gets no translation on the link.
+3. No other DPU, in the VPC or a peered VPC, learns a link prefix, a public /32, an egress /32 or the leaf default.
+4. A public IP without a target stays `pending` with "not attached to an instance" and is never reported late.
+5. Deleting a public IP is accepted in every state. It reads `deleting` until its DPUs dropped the address, and the address is held from other VPCs until the reuse delay passed.
+6. Deleting an instance frees its links and deletes the public IPs created with `release_with_instance`.
+7. A VPC with a public IP or NAT gateway cannot be deleted.
+8. Sites without a public pool, edge DPUs or `[tray_internet]` behave as before, and existing FNN tests pass unchanged.
 
 ## 5. Alternatives Considered
 
 **Public VPC prefixes.** Available today and unchanged. Every instance address is on the internet, every host needs public space, and no address outlives an instance.
 
-**A central NAT gateway or edge appliance.** One place to size and make redundant, a hairpin for every host's traffic, and translation state that resets when it fails. Consumers can build this today on routing profiles. The one case that needs a single shared address is covered as an option in the load-balancer design.
+**One object with a kind field: one-to-one, listeners, source translation.** One primitive and one place to check conflicts. The three uses differ in what the object needs. A public IP is stateless, can sit reserved with no target, and is `ready` when every DPU that renders it is. Egress is one per VPC, keeps connection state, and is the only one of the three that overlapping VPCs constrain. A load balancer has listeners and a health check, and serves while one backend's DPU is `ready`. A NAT gateway with an address stays on the edge DPUs even when public IPs are placed on the trays. Separate `PublicIp`, `NatGateway` and `LoadBalancer` objects give each its own fields, refusals and readiness rule, on one shared lifecycle and one shared address hold.
 
-**Separate objects per use: public IP, egress, load balancer.** Easier to read in an API listing, but three datapaths to validate and three sets of rules for the same DPU resources. One binding with three kinds gives one place to check conflicts, such as rule order, and lets a consumer build its own products on the same primitive.
+**A separate attachment object between the public IP and the instance.** It would let an address move without being deleted. The public IP carries `target_instance_id` itself, so there is one object to create, read and delete, and a move is a delete and a create in the same VPC.
 
-**Expose raw NAT rules on the internet link.** The smallest API, but every rule would need the same checks as a binding to keep tenants from translating addresses they do not own, and conflicts between rules would be the tenant's problem.
+**Only edge placement, or only tray placement.** Edge placement works on any site with edge DPUs and asks nothing of the leaves, but every public IP of the site crosses the edge DPUs. Tray placement keeps translation on the host's DPU, but needs an internet VRF on every tray-facing leaf. The site chooses.
 
-**Translate on the VXLAN path and reach the border through EVPN.** One internet VRF on the border and no leaf sub-interfaces, but HBN translates only on uplink interfaces, and the border would carry every tenant's translation state.
+**Expose raw NAT rules on the internet link.** The smallest API, but every rule would need the same checks as a public IP to keep tenants from translating addresses they do not own, and conflicts between rules would be the tenant's problem.
 
 **Put the internet link and public routes in EVPN.** Simpler leaf configuration, but every DPU in the VPC would learn the default through whichever host has a link.
 
-**Host BGP with a public /32.** Available today. The profile allows a public range, the instance interface narrows it, and community 65100:02 moves the route from EVPN to the underlay, so a tenant can move a /32 between instances by moving the announcement. The host holds the public address itself, so there is no translation and no backend with only a private address. Every host needs a BGP speaker, and the profile must accept leak communities. Nothing assigns an address to one tenant: the allowed range belongs to the routing profile, so two VPCs on one profile can announce the same /32 and the underlay spreads traffic between them, unless the operator gives each tenant its own profile and range. A `PublicIp` is reserved by one tenant and announced only by the DPU that Core picked.
+**Host BGP with a public /32.** Available today. The profile allows a public range, the instance interface narrows it, and community 65100:02 moves the route from EVPN to the underlay, so a tenant can move a /32 between instances by moving the announcement. The host holds the public address itself, so there is no translation and no backend with only a private address. Every host needs a BGP speaker, and the profile must accept leak communities. Nothing assigns an address to one tenant: the allowed range belongs to the routing profile, so two VPCs on one profile can announce the same /32 and the underlay spreads traffic between them, unless the operator gives each tenant its own profile and range. A `PublicIp` is held by one VPC and rendered only by the DPUs Core picked.
 
-**A NAT function as an extension service in a service-VPC slot.** A consumer can run a workload on the DPU and attach it to the VPC's VRF through a slot. NICo creates no chain for a slot, so an external controller wires it. The slot is a /31 into the VRF, so the function reaches outside only through the VRF's routes: the host gets no path to the leaf of its own, and the public routes travel in EVPN. It also adds a second datapath, with its own scalable functions, offload path, upgrades and failure behavior, for what HBN already does on the uplink. Slots are unavailable on sites with `site_global_vpc_vni` and ignored on BF4 Astra. The bindings in this design are HBN configuration on the chain DPF sets up today. The only change on that chain is [#9796](https://github.com/dsx-ai-factory/infra-controller/pull/9796), which marks the uplinks so HBN accepts translation rules on them.
+**A NAT function as an extension service in a service-VPC slot.** A consumer can run a workload on the DPU and attach it to the VPC's VRF through a slot. NICo creates no chain for a slot, so an external controller wires it. The slot is a /31 into the VRF, so the function reaches outside only through the VRF's routes: the host gets no path to the leaf of its own, and the public routes travel in EVPN. It also adds a second datapath, with its own scalable functions, offload path, upgrades and failure behavior, for what HBN already does on the uplink. Slots are unavailable on sites with `site_global_vpc_vni` and ignored on BF4 Astra. The rules in this design are HBN configuration on the chain DPF sets up today. The only change on that chain is [#9796](https://github.com/dsx-ai-factory/infra-controller/pull/9796), which marks the uplinks so HBN accepts translation rules on them.
 
 **Translate on the host.** The host is the tenant's, so the translation and its filtering could be bypassed.
 
 ## 6. Relationship to Other Work
 
-- **[#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988).** The tracking issue. This document covers its public IP, internet egress and routable-addressing items, and defines the primitive the load-balancer design builds on.
-- **[#9796](https://github.com/dsx-ai-factory/infra-controller/pull/9796).** HBN uplink marking in NICo's DPF flavor, a prerequisite for translation on `p0_if` and `p1_if` sub-interfaces. Merged.
-- **[#9307](https://github.com/dsx-ai-factory/infra-controller/pull/9307) and `SitePrefixRoutingScope`.** Not needed by this design (section 3.12).
-- **Service-VPC slots.** The precedent for a fixed per-DPU inventory, /31 link prefixes and complete-replacement observations.
-- **VPC load balancers and shared NAT gateway.** Builds on listener bindings and `whileHealthy`.
-- **VPC interconnect.** Independent. Private connections terminate on the border pair, and the DPUs only import one route target per attachment. Where both are configured, the pools and link plan here must not overlap its link prefix (section 3.1).
+- **[#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988).** The tracking issue, for its public IP and internet egress items.
+- **[#9796](https://github.com/dsx-ai-factory/infra-controller/pull/9796).** HBN uplink marking in NICo's DPF flavor, a prerequisite for translation on uplink sub-interfaces. Merged.
+- **[#9307](https://github.com/dsx-ai-factory/infra-controller/pull/9307) and `SitePrefixRoutingScope`.** Not needed for public IPs (section 3.12).
+- **Service-VPC slots.** The precedent for a fixed per-DPU inventory and /31 link prefixes.
+- **VPC load balancers and the NAT gateway with an address (`vpc-load-balancer.md`).** A load balancer is rendered on the internet link of each backend's DPU, next to that DPU's public IPs, and shares the address hold and the lifecycle described here.
+- **VPC interconnect.** Interconnect attachments hold interconnect slots on the edge DPUs and follow the same lifecycle.
 
 ## 7. Open Questions
 
-1. **Binding granularity.** One binding object with three kinds, as proposed, or separate objects per kind with the same datapath underneath?
-2. **Link addressing.** A per-leaf plan, as proposed, or BGP unnumbered over IPv6 link-local, which the DPU's underlay sessions already use and which needs no plan, if HBN translates on a sub-interface without an IPv4 address?
-3. **Security group requirement.** Should a binding require an effective security group on its instance, or should the site choose?
-4. **Connection-tracking budget.** What per-host budget should the flavor set, and should Core cap bindings per host to match (V4)?
+1. **Object granularity.** Separate `PublicIp`, `NatGateway` and `LoadBalancer` objects, as proposed, or one object with a kind field?
+2. **Link addressing.** A /31 per link from a site pool, as proposed, which the leaf side has to match, or BGP unnumbered over IPv6 link-local, which the DPU's underlay sessions already use and which needs no pool, if HBN translates on a sub-interface without an IPv4 address?
+3. **Security group requirement.** Should a public IP require an effective security group on its target instance, or should the site choose?
+4. **Connection-tracking budget.** What per-host budget should the flavor set for port-translated flows, and should Core cap egress per host to match?
 5. **Tenant-owned blocks.** Should a tenant's registered block become a public pool scoped to that tenant, and should that reuse the REST IP block's `Public` routing type?
 6. **IPv6.** Public IPv6 needs no translation, so it is mostly a routing and security-group design. Its own document?
-7. **Profiles with a default route.** Links are refused in VPCs whose profile brings a default, because one routing table cannot send private destinations to the profile's gateway and the rest to the leaf. Is that acceptable for v1, or should a later version route by source, if HBN supports it on the DPU?
+7. **Profiles with a default route.** The leaf's default gets local preference 200 and wins in the VRF, so in a VPC whose profile brings a default, destinations that default reached go to the leaf. Should Core refuse a link in such a VPC, or should a later version route by source, if HBN supports it on the DPU?
+8. **One uplink.** The link is built on one configured uplink. Should a DPU get a link per uplink, each with its own session, so that a leaf outage leaves the host a path?
+
+## 8. Later Work
+
+- One object with a kind field, if open question 1 is answered that way.
+- A VPC field that creates and removes the NAT gateway.
+- `allowed_routing_profiles`: limiting internet links to VPCs whose routing profile brings no default.
+- A required security group on the target instance.
+- An `internet` part in the instance status, joined to `configs_synced`.
+- The state of each link's leaf session in the status.
+- BFD, TTL security and a session password on the link's leaf session.
+- A link per uplink, with the leaf port found from LLDP.
+- Startup checks that the public pool, the egress pool and the link pool overlap no VPC prefix, site prefix or anycast prefix.
+- A check that a supplied address lies in an operator pool.
+- Changing a public IP's target or metadata in place.
+- An operator action that releases an address held by a DPU that never reports.
+- REST endpoints under `/v2` for public IPs and NAT gateways.
+- Metrics for public IPs not `ready`, time to `ready` and pool use.
