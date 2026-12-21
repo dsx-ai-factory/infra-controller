@@ -20,7 +20,7 @@ import (
 // checks if the InterfaceRoceConfig type satisfies the MappedNullable interface at compile time
 var _ MappedNullable = &InterfaceRoceConfig{}
 
-// InterfaceRoceConfig Optional RoCE runtime QoS settings for an Instance interface: trust mode and PFC priorities. These are physical-port settings applied on the DPU uplink. Interfaces that share an uplink must use the same values. Distinct from persistent DPU firmware configuration. Allowed on Subnet, VPC Prefix, and VPC selection interfaces (unlike `inlineRoutingProfile`, which Subnet interfaces reject).
+// InterfaceRoceConfig Optional RoCE runtime QoS settings for an Instance interface: trust mode and PFC priorities. These are physical-port settings applied on the DPU uplink. This release programs the PF0-family uplink (`p0`); dual-port `p1` mapping is not yet implemented. Interfaces that share an uplink must use the same values. Distinct from persistent DPU firmware configuration. Allowed on Subnet, VPC Prefix, and VPC selection interfaces (unlike `inlineRoutingProfile`, which Subnet interfaces reject).
 type InterfaceRoceConfig struct {
 	// Traffic classification trust mode on the DPU physical uplink. Omission or null leaves the stored trust mode unset when `roceConfig` is present; apply uses `Dscp` when trust is omitted. Specify `Dscp` or `Pcp` to set it explicitly.
 	TrustMode NullableInterfaceRoceTrustMode `json:"trustMode,omitempty"`

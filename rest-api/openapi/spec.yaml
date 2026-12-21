@@ -30883,10 +30883,12 @@ components:
       description: |-
         Optional RoCE runtime QoS settings for an Instance interface: trust
         mode and PFC priorities. These are physical-port settings applied on
-        the DPU uplink. Interfaces that share an uplink must use the same
-        values. Distinct from persistent DPU firmware configuration. Allowed
-        on Subnet, VPC Prefix, and VPC selection interfaces (unlike
-        `inlineRoutingProfile`, which Subnet interfaces reject).
+        the DPU uplink. This release programs the PF0-family uplink (`p0`);
+        dual-port `p1` mapping is not yet implemented. Interfaces that share
+        an uplink must use the same values. Distinct from persistent DPU
+        firmware configuration. Allowed on Subnet, VPC Prefix, and VPC
+        selection interfaces (unlike `inlineRoutingProfile`, which Subnet
+        interfaces reject).
       examples:
         - trustMode: Dscp
           pfcPriorities:

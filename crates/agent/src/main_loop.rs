@@ -1718,7 +1718,12 @@ impl AgentPlatform for LinuxAgentPlatform<'_> {
         &mut self,
         conf: &ManagedHostNetworkConfigResponse,
     ) -> eyre::Result<()> {
-        crate::roce_qos::ensure_for_network_config(conf, &mut self.last_applied_roce_qos).await
+        if let Some(socket) = self.options.roce_qos_socket.as_ref() {
+            // Containerized path: hostNetwork + OFED tools live in the roce-qos helper.
+            crate::roce_qos::ensure_via_socket(conf, socket).await
+        } else {
+            crate::roce_qos::ensure_for_network_config(conf, &mut self.last_applied_roce_qos).await
+        }
     }
 
     async fn interfaces(

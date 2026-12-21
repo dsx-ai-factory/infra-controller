@@ -387,10 +387,7 @@ impl TryFrom<rpc::InstanceNetworkConfig> for InstanceNetworkConfig {
                 )
                 .transpose()?;
 
-            let roce_config = iface
-                .roce_config
-                .map(TryInto::try_into)
-                .transpose()?;
+            let roce_config = iface.roce_config.map(TryInto::try_into).transpose()?;
 
             interfaces.push(InstanceInterfaceConfig {
                 function_id,
@@ -541,17 +538,19 @@ impl From<&InstanceInterfaceRoutingProfile> for rpc::forge::FlatInterfaceRouting
 impl From<&InstanceInterfaceRoceConfig> for rpc::forge::InstanceInterfaceRoceConfig {
     fn from(config: &InstanceInterfaceRoceConfig) -> Self {
         Self {
-            trust_mode: config.trust_mode.map(|mode| {
-                match mode {
-                    InstanceInterfaceRoceTrustMode::Dscp => {
-                        rpc::forge::InstanceInterfaceRoceTrustMode::Dscp as i32
-                    }
-                    InstanceInterfaceRoceTrustMode::Pcp => {
-                        rpc::forge::InstanceInterfaceRoceTrustMode::Pcp as i32
-                    }
+            trust_mode: config.trust_mode.map(|mode| match mode {
+                InstanceInterfaceRoceTrustMode::Dscp => {
+                    rpc::forge::InstanceInterfaceRoceTrustMode::Dscp as i32
+                }
+                InstanceInterfaceRoceTrustMode::Pcp => {
+                    rpc::forge::InstanceInterfaceRoceTrustMode::Pcp as i32
                 }
             }),
-            pfc_priorities: config.pfc_priorities.iter().map(|&p| u32::from(p)).collect(),
+            pfc_priorities: config
+                .pfc_priorities
+                .iter()
+                .map(|&p| u32::from(p))
+                .collect(),
         }
     }
 }
@@ -573,14 +572,13 @@ impl TryFrom<rpc::forge::InstanceInterfaceRoceConfig> for InstanceInterfaceRoceC
         let trust_mode = match config.trust_mode {
             None => None,
             Some(mode) => {
-                let mode = rpc::forge::InstanceInterfaceRoceTrustMode::try_from(mode).map_err(
-                    |_| {
+                let mode =
+                    rpc::forge::InstanceInterfaceRoceTrustMode::try_from(mode).map_err(|_| {
                         RpcDataConversionError::InvalidValue(
                             "roce_config.trust_mode".to_string(),
                             mode.to_string(),
                         )
-                    },
-                )?;
+                    })?;
                 match mode {
                     rpc::forge::InstanceInterfaceRoceTrustMode::Unspecified => None,
                     rpc::forge::InstanceInterfaceRoceTrustMode::Dscp => {

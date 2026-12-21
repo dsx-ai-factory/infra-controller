@@ -85,36 +85,39 @@ tests:
               path: /custom/cert/dir
               type: DirectoryOrCreate
 
-  - it: should use hostNetwork and mount host OFED tools for uplink RoCE QoS
+  - it: should dial the roce-qos helper over a hostPath unix socket without hostNetwork
     set:
       image:
         repository: test
         tag: test
     asserts:
-      - equal:
+      - notExists:
           path: spec.template.spec.hostNetwork
-          value: true
-      - equal:
-          path: spec.template.spec.dnsPolicy
-          value: ClusterFirstWithHostNet
       - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--roce-qos-socket=/var/run/nico/roce-qos/apply.sock"
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: roce-qos-socket
+            mountPath: /var/run/nico/roce-qos
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: roce-qos-socket
+            hostPath:
+              path: /var/run/nico/roce-qos
+              type: DirectoryOrCreate
+      - notContains:
           path: spec.template.spec.containers[0].volumeMounts
           content:
             name: host-usr-sbin
-            mountPath: /usr/sbin
-            readOnly: true
-      - contains:
+          any: true
+      - notContains:
           path: spec.template.spec.containers[0].volumeMounts
           content:
             name: host-lib
-            mountPath: /lib
-            readOnly: true
-      - contains:
-          path: spec.template.spec.containers[0].volumeMounts
-          content:
-            name: sys
-            mountPath: /sys
-            readOnly: true
+          any: true
 
   - it: should run the LLDP snapshot sidecar with read-only host runtime access
     set:

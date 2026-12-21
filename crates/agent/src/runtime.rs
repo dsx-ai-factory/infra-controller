@@ -253,10 +253,13 @@ pub(super) async fn reconcile_network(
             if version_recorded {
                 update.applied = true;
                 platform.ensure_mtu().await;
+                // Uplink QoS must not gate OVS restart or Admin network ACK: a
+                // failed clear/apply would otherwise strand release in
+                // WaitingForNetworkReconfig while unrelated dataplane work is ready.
                 if let Err(err) = platform.ensure_roce_qos(conf).await {
                     tracing::error!(error = format!("{err:#}"), "Applying RoCE uplink QoS");
-                    status.network_config_error = Some(err.to_string());
-                } else if platform.restart_ovs(conf, status).await {
+                }
+                if platform.restart_ovs(conf, status).await {
                     ack_network_config_update(
                         conf,
                         instance_data,
