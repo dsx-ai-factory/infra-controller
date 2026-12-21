@@ -2,7 +2,7 @@
 
 ## Software Design Document
 
-Revision history: 0.1 (2026-12-17), first draft.
+Revision history: 0.1 (2026-12-17), first draft. 0.2 (2026-12-20), object model, DPU rules and lifecycle revised.
 
 Statements about current behavior describe `main` at commit `836080a9b77a04cf38c7f81323833c8dfce6a244`.
 
@@ -11,11 +11,11 @@ Requirement: none filed yet. This design adds to the VPC edge services tracked i
 ## Summary
 
 - A tenant or the operator publishes a **service** that lives in one VPC. Another VPC gets an **endpoint** for it and reaches the service on one private address, with no peering and no route between the two VPCs. This is the model of AWS PrivateLink.
-- The provider side is the load-balancer design, pointed at a private address: a service address from an operator pool, with a listener binding on each backend's DPU, announced only while that backend's health check passes.
-- The consumer side is one rule pair per instance interface on the consumer's own DPU. It rewrites the instance's private address to a site-unique source address, so the provider always sees an address it can answer. The DPU installs a route to a service address only for a VPC with an accepted endpoint.
-- Both sides meet in a `services` VRF on the leaf, over a VLAN sub-interface of the DPU uplinks built like the public IP design's internet link. The leaf is configured once per port.
-- No rule in the path keeps connection state. Consumer and provider prefixes can overlap, two consumers can use the same prefix, and two VPCs with the same prefix can sit on one DPU.
-- In v1 the endpoint's address is the service's address, the same in every consumer VPC. An address from the consumer's own prefix needs one more translation, and section 3.12 says what that takes.
+- The provider side is the load-balancer design, pointed at a private address: a service address from an operator pool, with listener rules on each backend's DPU, announced only while that backend's health check passes.
+- The consumer side is a set of rules per instance interface on the consumer's own DPU. They rewrite the instance's private address to a site-unique source address, so the provider always sees an address it can answer. The DPU installs a route to a service address only for a VPC with an accepted endpoint, and translates only traffic to that service's listeners.
+- Both sides meet in a `services` VRF on the leaf, over a VLAN sub-interface of a DPU uplink built like the public IP design's internet link.
+- Every rule in the path is a static rule that translates a packet from its own headers, and each direction has its own rule. Consumer and provider prefixes can overlap, and two consumers can use the same prefix.
+- The endpoint's address is the service's address, the same in every consumer VPC.
 
 ## 1. Introduction
 
@@ -25,7 +25,7 @@ Both put the two sides' addresses in one routing table. Peering between tenants 
 
 What is missing is a way to expose one service, on listed ports, to chosen consumers, whatever addresses either side uses. That needs translation, and for a bare-metal host only the DPU in front of it can translate outside the tenant's control. The public IP design made that argument for internet traffic. This design applies the same primitives between VPCs.
 
-The first consumers to keep in mind are services the operator runs for every tenant at a site: object storage, a container registry, a managed Kubernetes API. Tenant-to-tenant services use the same objects.
+The first consumers to keep in mind are services the operator runs for every tenant at a site: a container registry, a managed Kubernetes API. Tenant-to-tenant services use the same objects.
 
 ### 1.1 Purpose
 
@@ -33,41 +33,42 @@ The first consumers to keep in mind are services the operator runs for every ten
 2. A `VpcEndpoint` object: one consumer VPC's connection to one service, with an acceptance step between the two owners.
 3. The DPU datapath for both sides, built from rules the public IP and load-balancer designs already define.
 4. The service link and the leaf's `services` VRF.
-5. Readiness, revocation and address reuse from what the DPUs report.
+5. One lifecycle for both objects, driven by what the DPUs report.
 
-Everything is additive. A site with no service pools and no service link VLANs sees no change.
+Everything is additive. A site without a `[service_links]` section sees no change, and Core refuses services and endpoints there.
 
 ### 1.2 Definitions
 
-- **Service.** A set of listeners on one service address, served by backends in the provider's VPC or by a system the operator runs outside NICo.
+- **Service.** A set of listeners on one service address, served by backend instances in the provider's VPC.
 - **Service address.** One private IPv4 address from an operator pool. It is unique at the site and is the address consumers connect to.
 - **Endpoint.** One VPC's accepted connection to one service. It gives the VPC's instances a route to the service address and nothing else.
 - **Source address.** One address from a second operator pool, assigned to one instance interface of a consumer VPC. The consumer's DPU rewrites the interface's private address to it on the way to a service.
-- **Service link.** A VLAN sub-interface of a DPU uplink, in the VPC's VRF, with an eBGP session to the leaf's `services` VRF. It is built like the public IP design's internet link.
+- **Service link.** A VLAN sub-interface of a DPU uplink, in the VPC's VRF, with an eBGP session to the leaf's `services` VRF. It is built like the public IP design's internet link. A link has one role: consumer or provider.
 - **Services VRF.** A VRF on each tray-facing leaf that holds the service links of its tray ports. The network team extends it across the fabric like any tenant-independent VRF.
 
 ### 1.3 Scope
 
-In scope for v1: IPv4, TCP and UDP listeners, consumer and provider VPCs that are FNN VPCs on hosts with a DPU in DPU mode, services whose backends are instances, services the operator announces from outside NICo, allow lists and acceptance, and security groups on both sides.
+In scope for v1: IPv4, TCP and UDP listeners, consumer and provider VPCs that are FNN VPCs on hosts with a DPU, services whose backends are instances, allow lists and acceptance, and security groups on both sides.
 
 Out of scope for v1:
 
-- An endpoint address from the consumer's own prefix (section 3.12).
+- An endpoint address from the consumer's own prefix.
 - Reaching an endpoint from a peered VPC, from an interconnect attachment, or from a service in a service-VPC slot.
 - Consumers on hosts without a DPU in DPU mode: Flat VPCs, zero-DPU hosts, BF4 Astra, and the External VPCs proposed in [#9840](https://github.com/dsx-ai-factory/infra-controller/pull/9840).
 - IPv6, SCTP, anything above layer 4, and ICMP to a service address.
-- The DNS mechanism, which the VPC DNS design defines. Section 3.11 says how an endpoint uses it.
+- Names. Endpoints work by address.
+
+Section 7 lists what is designed for later.
 
 #### 1.3.1 Assumptions, Constraints, Dependencies
 
-- The public IP design: the link construction, the link plan, the one-to-one rule pair, the EVPN exclusion, the observation contract and the reuse invariant. Service links need the HBN uplink marking that [#9796](https://github.com/dsx-ai-factory/infra-controller/pull/9796) added.
-- The load-balancer design: `Listener`, `HealthCheck`, listener and reply rules, health-conditional announcement and the leaf's ECMP behavior.
+- The public IP design: the link construction, the one-to-one rule pair, the EVPN exclusion and the DPU's report of what it applied. Service links need the HBN uplink marking that [#9796](https://github.com/dsx-ai-factory/infra-controller/pull/9796) added.
+- The load-balancer design: `LoadBalancerListener`, `LoadBalancerHealthCheck`, listener and reply rules, health-conditional announcement and the leaf's ECMP behavior.
 - HBN translation rules are not VRF-aware. Port address translation keeps its connections in one connection-tracking zone shared by every VRF on the DPU, so two VPCs with overlapping prefixes on one DPU collide there. This design uses no port address translation.
-- One-to-one static translation in HBN is stateless and bound to the sub-interface it is configured on. Every consumer rule in this design is of that kind.
-- Listener rules are stateless and match layer-4 ports. Only the first fragment of a datagram carries ports, so fragments after the first do not match.
-- Each tray-facing leaf carries a short list of VLAN sub-interfaces on every tray port in the `services` VRF, with eBGP toward the DPU, configured once at commissioning. The network team routes the `services` VRF between leaves and keeps it apart from the internet VRF and from tenant VRFs.
-- VPC prefixes cannot overlap the service pool, the source pool, the operator's external service prefixes or the service link plan (section 3.1).
-- For names only: the owned records of the VPC DNS design (section 3.11). Endpoints work by address without it.
+- A static translation rule in HBN is bound to the sub-interface it is configured on and translates each packet from its own headers. HBN does not reverse a translation from connection state, so each direction has its own rule. Every rule in this design is of that kind.
+- Listener rules match layer-4 ports. Only the first fragment of a datagram carries ports, so fragments after the first do not match.
+- Each tray-facing leaf carries the service link VLANs on every tray port in the `services` VRF, with eBGP toward the DPU. The network team routes the `services` VRF between leaves and keeps it apart from the internet VRF and from tenant VRFs.
+- VPC prefixes cannot overlap the service pool, the source pool or the service link pool (section 3.1).
 
 ## 2. System Architecture
 
@@ -78,15 +79,13 @@ Out of scope for v1:
 flowchart TB
     chost["Consumer instances<br/>VPC prod, tenant acme"]
     cdpu["Each consumer host's<br/>own DPU: source rules,<br/>route to accepted<br/>service addresses only"]
-    leaf["Leaf services VRF<br/>same configuration<br/>on every tray port"]
+    leaf["Leaf services VRF"]
     pdpu["Each backend's own DPU<br/>listener rules,<br/>health check, service<br/>address announced"]
     phost["Backends<br/>VPC registry, operator"]
-    ext["Operator service<br/>outside NICo:<br/>object storage"]
     chost --> cdpu
     cdpu -->|"service link: VLAN<br/>sub-interface, eBGP"| leaf
     leaf -->|"service link"| pdpu
     pdpu --> phost
-    leaf --> ext
     classDef focus stroke-width:3px
     class cdpu,pdpu focus
 ```
@@ -95,14 +94,13 @@ A flow crosses two DPUs and the leaf. Each DPU holds only the rules of its own h
 
 ### 2.2 The Running Example
 
-The sibling designs use one tenant, `acme`. This one adds the operator and a second tenant, and gives all three the same prefix on purpose:
+The running example of the other edge-service designs has one tenant, `acme`. Service endpoints add the operator and a second tenant, and all three get the same prefix on purpose:
 
 - acme's VPC `prod`, prefix `10.20.0.0/16`, VNI 2024501. `bastion-1` has `10.20.1.5` and `db-1` has `10.20.1.20`.
 - The operator's organization `site-ops` has VPC `registry`, prefix `10.20.0.0/16`, VNI 2024610. `reg-1` (`10.20.1.11`) and `reg-2` (`10.20.1.12`) serve a container registry on TCP 8443.
 - Tenant `globex` has VPC `ml`, prefix `10.20.0.0/16`, VNI 2024720. `train-1` has `10.20.1.5`, the same address as acme's bastion-1.
 - Service pool `100.80.0.0/16`, source pool `100.96.0.0/12`. The registry service gets service address `100.80.0.40`, with listener TCP 443 to 8443.
 - bastion-1's interface gets source address `100.96.3.17`, db-1's gets `100.96.3.18`, and train-1's gets `100.96.7.2`.
-- The site's object storage runs outside NICo. The operator publishes it at `100.81.0.10`, inside the external service prefix `100.81.0.0/24`.
 
 ### 2.3 What Each Routing Table Holds
 
@@ -110,102 +108,134 @@ The sibling designs use one tenant, `acme`. This one adds the operator and a sec
 %%{init: {"flowchart": {"wrappingWidth": 250}}}%%
 flowchart TB
     c["VRF prod on<br/>bastion-1's DPU:<br/>its own VPC routes,<br/>as today, plus<br/>100.80.0.40/32 via<br/>the service link"]
-    s["Leaf services VRF:<br/>100.80.0.40/32 via<br/>reg-1 and reg-2,<br/>100.96.3.17/32 via bastion-1,<br/>100.96.7.2/32 via train-1,<br/>100.81.0.0/24 via the<br/>storage network"]
+    s["Leaf services VRF:<br/>100.80.0.40/32 via<br/>reg-1 and reg-2,<br/>100.96.3.17/32 via bastion-1,<br/>100.96.7.2/32 via train-1"]
     p["VRF registry on<br/>reg-1's DPU:<br/>its own VPC routes,<br/>as today, plus<br/>100.96.0.0/12 via<br/>the service link"]
     c <-->|"eBGP on the<br/>service link"| s
     s <-->|"eBGP on the<br/>service link"| p
 ```
 
-No table holds another VPC's prefix. `prod` learns one /32. `registry` learns the source pool's aggregate. The leaf holds service addresses and source addresses, all from operator pools. That is why overlap does not matter anywhere in the path.
+No table holds another VPC's prefix. `prod` learns one /32. `registry` learns the source pool's aggregate. The leaf holds service addresses and source addresses, all from operator pools. Overlap between VPCs therefore has no effect anywhere in the path.
 
 ### 2.4 Component Breakdown
 
 Each part copies a pattern that exists or that a sibling design defines:
 
-- **Objects.** `VpcEndpointService` and `VpcEndpoint` follow the network security group path: model in `api-model`, tables in `api-db`, RPCs in `forge.proto` with `internal_rbac_rules.rs` entries, admin-cli and `/v2` REST.
-- **Allocation.** Service and source addresses come from IPv4 resource pools. Service links take a VLAN from a fixed list and a /31 from a link plan, as internet links do.
-- **Provider rules.** Listener bindings from the load-balancer design, rendered on a service link.
-- **Consumer rules.** The one-to-one rule pair from the public IP design, with a source address in place of a public IP.
-- **Readiness and release.** A controller in the shape of `vpc_peering_controller`, which today keeps a deleting peering until every affected DPU has acknowledged its removal. The DPU's report follows the `service_vpc_network_observation` contract.
+- **Objects.** `VpcEndpointService` and `VpcEndpoint` follow the network security group path: model in `api-model`, tables in `api-db`, RPCs in `forge.proto` with `internal_rbac_rules.rs` entries, and admin-cli.
+- **Allocation.** Core picks the lowest free address of the service pool for a service and of the source pool for an interface. A service link takes the DPU's lowest free VLAN from a fixed list and the lowest free /31 of a link pool, as an internet link does.
+- **Provider rules.** The load-balancer design's listener and reply rules, rendered on a provider service link.
+- **Consumer rules.** The one-to-one rule pair from the public IP design, with a source address in place of a public IP, narrowed to the listeners of the VPC's accepted endpoints.
+- **Lifecycle.** The controller pattern that serves public IPs, NAT gateways, load balancers and interconnect attachments also serves services and endpoints. A DPU reports the config version it applied and a state per object (section 3.12).
 
 ## 3. Detailed Design
 
 ### 3.1 Pools and Site Configuration
 
 ```toml
-[pools.service-ipv4]
-type = "ipv4"
-prefix = "100.80.0.0/16"
-
-[pools.service-source-ipv4]
-type = "ipv4"
-prefix = "100.96.0.0/12"
-
-[fnn.service_links]
+[service_links]
 vlans = [3911, 3912]
-link_plan = "/etc/nico/service-link-plan.toml"
-external_service_prefixes = ["100.81.0.0/24"]
+link_pool = "100.126.0.0/16"
+peer_asn = 65100
+uplink = "p0_if"
+service_pool = "100.80.0.0/16"
+source_pool = "100.96.0.0/12"
 max_endpoints_per_vpc = 32
 ```
 
-`service-ipv4` feeds service addresses. `service-source-ipv4` feeds source addresses, one per instance interface in a VPC with an endpoint. Neither pool hands out the first or the last address of its prefix. Every address is used as a /32 and those two would work, but hosts and middleboxes on the way treat them as network and broadcast addresses. Both are private space the operator sets aside, so the source pool can be sized for every interface at the site. `external_service_prefixes` lists the ranges in which the operator may publish services that NICo does not render (section 3.3). `vlans` and `link_plan` have the meaning they have in the public IP design, with their own VLAN list and their own blocks.
+`service_pool` feeds service addresses, one per service. `source_pool` feeds source addresses, one per instance interface in a VPC with an accepted endpoint. Neither pool hands out the first or the last address of its prefix. Every address is used as a /32 and those two would work, but hosts and middleboxes on the way treat them as network and broadcast addresses. Both are private space the operator sets aside, so the source pool can be sized for every interface at the site.
 
-Core refuses to start if any of these four ranges overlap each other, a site prefix, an existing VPC prefix, the public IP design's pools and link plan, the interconnect design's link prefix, any routing profile's `allowed_anycast_prefixes` or the site's `anycast_site_prefixes`. It refuses a new VPC prefix, a tenant-managed site prefix and a VPC routing override's `allowed_anycast_prefixes` that overlap them. This design adds them to the remote-prefix check in the interconnect design's vetting. A service address has to mean the same thing in every VPC, and a source address must never be an address a tenant could hold.
+`vlans` lists the VLANs a DPU can use for service links. A DPU takes the lowest free one for each VPC and role, so the list length caps the links of one DPU. `link_pool` is carved into /31s, with the leaf on the even address and the DPU on the odd one. `peer_asn` is the ASN of the leaf's `services` VRF. `uplink` is the DPU uplink the links are built on, `p0_if` when left out. `max_endpoints_per_vpc` is 32 when left out.
 
-The service link needs no restriction on routing profiles. The internet link brings a default route, which is why the public IP design limits it to profiles without one. The service link brings only /32s from operator pools.
+Core refuses to start when:
+
+- `vlans` is empty, holds a VLAN outside 1 to 4094 or holds one twice, `link_pool` holds no /31, or `peer_asn` or `max_endpoints_per_vpc` is 0.
+- The three ranges overlap each other.
+- One of them overlaps the public IP pool, the internet link pool or egress pool, an edge slot's address, a site fabric prefix or one of the site's `anycast_site_prefixes`.
+- A service VLAN is also an internet link VLAN or an edge slot VLAN on the same uplink.
+
+Core refuses a new VPC prefix that overlaps one of the three ranges. It refuses a service or an endpoint in a VPC that already holds such a prefix, and names the range in the error. A service address has to mean the same thing in every VPC, and a source address must never be an address a tenant could hold.
+
+The service link needs no restriction on routing profiles. The internet link brings a default route, which the public IP design leaves as an open question for profiles that carry one. The service link brings only /32s from operator pools.
 
 ### 3.2 Publishing a Service
 
 The registry, published by the operator from its own VPC:
 
-```http
-POST /v2/org/site-ops/nico/vpc-endpoint-service
+```text
+nico-admin-cli vpc-endpoint-service create \
+    --vpc c7a1e0b4-3d52-4f8a-9b6e-1f0d2a4c8e73 --name registry \
+    --listener tcp:443:8443 \
+    --backend 2e9b4c61-7a0d-4f35-8c12-5d6e7f809a1b \
+    --backend 91d3f7a2-0b6c-4e48-a5d9-3c2b1a0f9e8d \
+    --health-check http --health-port 8443 --health-path /healthz \
+    --allow acme --allow globex --acceptance manual
+```
+
+The command sends a `VpcEndpointServiceCreationRequest`:
+
+```json
 {
-  "name": "registry",
-  "vpcId": "c7a1e0b4-3d52-4f8a-9b6e-1f0d2a4c8e73",
-  "listeners": [ { "protocol": "TCP", "port": 443, "targetPort": 8443 } ],
-  "backends": [
-    { "instanceId": "2e9b4c61-7a0d-4f35-8c12-5d6e7f809a1b", "privateAddress": "10.20.1.11" },
-    { "instanceId": "91d3f7a2-0b6c-4e48-a5d9-3c2b1a0f9e8d", "privateAddress": "10.20.1.12" }
-  ],
-  "healthCheck": { "protocol": "HTTP", "port": 8443, "path": "/healthz" },
-  "access": { "allowedOrganizations": ["acme", "globex"], "acceptance": "Manual" },
-  "dnsName": "registry.site-ops.example."
+  "vpc_id": "c7a1e0b4-3d52-4f8a-9b6e-1f0d2a4c8e73",
+  "listeners": [ { "protocol": "LOAD_BALANCER_PROTOCOL_TCP", "port": 443, "target_port": 8443 } ],
+  "backends": { "instance_ids": [
+    "2e9b4c61-7a0d-4f35-8c12-5d6e7f809a1b",
+    "91d3f7a2-0b6c-4e48-a5d9-3c2b1a0f9e8d" ] },
+  "health_check": { "type": "LOAD_BALANCER_HEALTH_CHECK_TYPE_HTTP", "port": 8443, "http_path": "/healthz" },
+  "access": {
+    "allowed_tenant_organization_ids": ["acme", "globex"],
+    "allow_all_tenant_organizations": false,
+    "acceptance": "VPC_ENDPOINT_ACCEPTANCE_MANUAL"
+  },
+  "metadata": { "name": "registry" }
 }
 ```
 
-Core reserves a service address from `service-ipv4` and keeps one listener binding per backend, marked as managed by the service. The binding is the load-balancer design's listener binding with two differences: its address is the service address, and it is rendered on the backend's service link, so the address is announced to the `services` VRF and never to the internet VRF.
+Core stores the service as `pending`, owned by the tenant organization of the VPC, on the lowest free address of `service_pool`, here `100.80.0.40`. In the same transaction it gives each backend's DPU a provider service link for the VPC, or keeps the one that DPU already has. The service's listeners are fixed once it is created.
 
-`access` says who may connect. `allowedOrganizations` lists tenant organizations, and `allOrganizations: true` opens the service to every tenant at the site, which is what an operator service usually wants. `acceptance` is `Automatic` or `Manual`.
+`access` says who may connect. `allowed_tenant_organization_ids` lists up to 256 tenant organizations. `allow_all_tenant_organizations` opens the service to every tenant at the site, which is what an operator service usually wants. `acceptance` is `AUTOMATIC` or `MANUAL`, and `MANUAL` when left out.
 
-`dnsName` is optional, and only a provider admin can set it (section 3.11).
+A tenant publishes a service the same way from its own VPC.
 
-A tenant publishes a service the same way from its own organization. Core checks that the VPC and every backend instance belong to the caller's organization, as the binding checks do in the public IP design.
+Core refuses a service when:
 
-### 3.3 Three Kinds of Service
+1. The site has no `[service_links]` section, the VPC is not an FNN VPC, or one of the VPC's prefixes overlaps one of the three ranges.
+2. A backend does not exist, belongs to another tenant organization than the VPC, or has no interface in the VPC.
+3. It has no listener or more than 8, two listeners share a protocol and port, or two listeners go to the same backend port.
+4. It has more than 64 backends or names one twice.
+5. The allow list has more than 256 entries, an empty entry or a repeated one.
+6. A listener's backend port already answers for another service on one of the backends. A backend's DPU matches a reply on the backend's address and port alone, so it could not tell which of two services the reply belongs to. The error names the other service and asks for another target port.
+7. `service_pool` has no free address, a backend's DPU has no free service VLAN, or `link_pool` has no free /31. These are answered with `RESOURCE_EXHAUSTED`.
 
-A service names its backends in one of three ways.
+### 3.3 Backends and Health
 
-- **`backends`.** A list of instances and private addresses in the service's VPC, with the service's listeners and health check. Core manages the listener bindings. This is the load-balancer design's optional `LoadBalancer` object with a private address, and it does not depend on that object being adopted.
-- **`loadBalancerId`.** If the `LoadBalancer` object is adopted, a service can point at one in the same VPC. The service takes its listeners, backends and health check from the load balancer, and Core keeps a second listener binding per backend on the service link. One health check per backend drives both announcements. The backends then serve internet clients on the public VIP and consumers on the service address.
-- **`external`.** Provider admins only. The service has no VPC and no backends in NICo. The operator gives an address inside `external_service_prefixes` and the listeners, and the site's own network announces that address into the `services` VRF and routes the source pool back. NICo renders only the consumer side. This covers storage and other systems that do not run on NICo instances.
+A service names its backends as a list of instance ids in `backends.instance_ids`. Each backend is an instance with an interface in the service's VPC. Core reads the backend's private address from that interface, so the request carries no address.
 
-The `external` kind is also how a service is published from a VPC with no DPU. An External VPC under [#9840](https://github.com/dsx-ai-factory/infra-controller/pull/9840) is realized on switches by a provider, so NICo has no place to render a listener there. The provider admin publishes the service as `external`, and whoever runs that fabric announces the address into the `services` VRF. Flat VPCs are the same case.
+The health check is the load-balancer design's `LoadBalancerHealthCheck`. Each backend's DPU runs it against its local backend from inside the VPC, with the instance's gateway address on that DPU as the source. Zero values mean the defaults: a TCP connect to the first listener's target port every 5 seconds with a 5 second timeout, healthy after 3 passes and unhealthy after 2 failures. An HTTP check gets `http_path`, and any 2xx or 3xx status passes.
+
+A backend's DPU announces the service /32 only while its check passes. The service's status lists each backend with `HEALTHY`, `UNHEALTHY` or `UNKNOWN` and the DPU's message.
+
+A service is `ready` while at least one backend's DPU reports the rules applied and the address announced. One announcing backend is enough. A service with no healthy backend is `pending`, and so is a service without backends, whose message reads `it has no backend`.
+
+When a backend instance is deleted, Core takes it out of every service that names it and frees its provider link.
 
 ### 3.4 Endpoints and Acceptance
 
 acme asks for an endpoint in `prod`:
 
-```http
-POST /v2/org/acme/nico/vpc-endpoint
+```text
+nico-admin-cli vpc-endpoint create \
+    --vpc 9b1d2f6e-4c1a-4d58-9d0e-3f2a7c5b8e10 \
+    --service 5f0c9d3e-8a47-4b12-b6f1-0e2d4c6a8b90 --name registry
+```
+
+```json
 {
-  "name": "registry",
-  "vpcId": "9b1d2f6e-4c1a-4d58-9d0e-3f2a7c5b8e10",
-  "serviceId": "5f0c9d3e-8a47-4b12-b6f1-0e2d4c6a8b90"
+  "vpc_id": "9b1d2f6e-4c1a-4d58-9d0e-3f2a7c5b8e10",
+  "service_id": "5f0c9d3e-8a47-4b12-b6f1-0e2d4c6a8b90",
+  "metadata": { "name": "registry" }
 }
 ```
 
-A tenant finds services through `GET /vpc-endpoint-service?available=true`, which lists the services whose allow list includes the caller's organization. Each entry shows the id, name, DNS name, listeners and owning organization, and nothing about the provider's VPC, backends or other consumers. A request for a service that does not list the caller's organization is answered as if the service did not exist.
+The services a tenant organization may connect to are found with `FindVpcEndpointServiceIds` and its `available_to_tenant_organization_id` filter. A request for a service that does not allow the VPC's tenant organization is answered `NOT_FOUND`, as if the service did not exist.
 
 The REST API has no acceptance exchange between tenants today, so this one is new:
 
@@ -216,59 +246,63 @@ sequenceDiagram
     participant N as NICo Core
     participant O as site-ops<br/>(provider)
     participant D as DPUs of prod
-    A->>N: create endpoint<br/>for service registry
+    A->>N: CreateVpcEndpoint<br/>for service registry
     N->>N: acme on the allow list,<br/>VPC prod eligible
-    N-->>A: PendingAcceptance
-    O->>N: list connections<br/>of registry
-    N-->>O: acme, PendingAcceptance
-    O->>N: accept
-    N->>N: source addresses for prod's<br/>interfaces, hosts advanced
-    N-->>A: Pending
+    N-->>A: pending-acceptance
+    O->>N: FindVpcEndpointIds<br/>by service_id
+    N-->>O: acme, pending-acceptance
+    O->>N: AcceptVpcEndpoint
+    N->>N: consumer links and<br/>source addresses for<br/>prod's instances
+    N-->>A: pending
     D->>N: fetch config
-    D->>N: rules installed,<br/>route accepted
-    N-->>A: Ready, address<br/>100.80.0.40
+    D->>N: endpoint applied
+    N-->>A: ready, address<br/>100.80.0.40
 ```
 
-With `acceptance: Automatic`, Core accepts as soon as the allow list matches. The provider sees each connection as the consumer's organization, the endpoint's id and its state. It can reject a pending connection and revoke an accepted one at any time.
+With `acceptance: AUTOMATIC`, Core accepts the endpoint in the transaction that creates it. The provider lists the connections of its service with the `service_id` filter of `FindVpcEndpointIds`. `AcceptVpcEndpoint` and `RejectVpcEndpoint` take a `VpcEndpointDecisionRequest` with the endpoint's id and an optional `service_tenant_organization_id`. When that field is set and names another organization than the service's owner, the call is answered `NOT_FOUND`. The layer that calls Core for a tenant sets it to the caller's organization.
 
-Core refuses an endpoint when:
+Core refuses to create an endpoint when:
 
-1. The service does not list the caller's organization, or the VPC belongs to another organization.
-2. The VPC is not an FNN VPC, or any host that carries it has no DPU in DPU mode.
-3. The VPC already has an endpoint for the service or an endpoint with the same name, or has `max_endpoints_per_vpc` endpoints.
-4. A DPU that carries the VPC has no free VLAN in `fnn.service_links.vlans`.
-5. The source pool cannot cover the VPC's instance interfaces.
+1. The service does not exist, is deleted, or does not allow the VPC's tenant organization. All three are answered `NOT_FOUND`.
+2. The VPC is not an FNN VPC, or one of its prefixes overlaps one of the three ranges.
+3. The VPC is the service's own VPC. An endpoint connects another VPC to a service.
+4. The VPC already has an endpoint for the service or an endpoint with the same name.
+5. The VPC has `max_endpoints_per_vpc` endpoints. Endpoints in every state count, `rejected` ones included.
 
-An endpoint belongs to the whole VPC. Every instance in it can reach the service, subject to its security group, and an instance created later gets its source address and rules with the rest of its network config. While a VPC has endpoints, Core refuses to allocate an instance in it on a DPU with no free service VLAN, and refuses the allocation with `RESOURCE_EXHAUSTED` if the source pool is empty.
+Accepting an endpoint gives every instance of the VPC a consumer link on its DPU and a source address for each of its interfaces in the VPC. Core refuses the acceptance with `RESOURCE_EXHAUSTED` when a DPU has no free service VLAN, `link_pool` has no free /31 or `source_pool` has no free address, and refuses it when an instance of the VPC has no DPU. With automatic acceptance the same refusals apply to the creation. Accepting an endpoint that is already accepted changes nothing. A `rejected` endpoint cannot be accepted: the consumer deletes it and creates a new one.
+
+An endpoint belongs to the whole VPC. Every instance in it can reach the service, subject to its security group. An instance that joins the VPC later gets its consumer link and source addresses when its DPU next fetches its network config. If the DPU has no free VLAN or a pool is empty at that moment, Core logs it and tries again on the DPU's next request.
 
 ```mermaid
-stateDiagram-v2
-    [*] --> PendingAcceptance: created
-    PendingAcceptance --> Pending: accepted
-    PendingAcceptance --> Rejected: rejected
-    Pending --> Ready: all DPUs report it
-    Pending --> Error: HBN refused the rules
-    Ready --> Pending: newer config
-    Error --> Pending: config changed
-    Ready --> Revoking: revoked
-    Pending --> Revoking
-    Revoking --> Rejected: no DPU reports it
-    Ready --> Deleting: deleted
-    Rejected --> Deleting: deleted
-    Deleting --> [*]: no DPU reports it
+flowchart TB
+    new(["created"]) --> pa["pending-acceptance"]
+    new -->|"auto-<br/>accepted"| p["pending"]
+    pa -->|"accepted"| p
+    pa -->|"rejected"| rej["rejected"]
+    p -->|"DPUs applied,<br/>backend healthy"| r["ready"]
+    r -->|"DPU pending or<br/>no backend"| p
+    p -->|"DPU error"| e["error"]
+    e -->|"reported<br/>again"| p
+    p -->|"revoked"| rej
+    r -->|"revoked"| rej
+    e -->|"revoked"| rej
+    pa -->|"deleted"| d["deleting"]
+    p -->|"deleted"| d
+    r -->|"deleted"| d
+    e -->|"deleted"| d
+    rej -->|"deleted"| d
+    d -->|"every DPU<br/>dropped it"| gone(["removed"])
 ```
 
-An endpoint is created as `PendingAcceptance` once the allow list matches. It moves to `Pending` when the provider accepts it, or at once when acceptance is `Automatic`. It is `Ready` when every DPU of the VPC reports the endpoint for its current config, and goes back to `Pending` while a newer config is not yet applied. A provider's revocation and a consumer's deletion both wait until no DPU reports the endpoint. The consumer can delete an endpoint in any state, and the figure draws that only from `Ready` and `Rejected`.
-
-A service is `Ready` when every listener binding it manages is `Ready`. As in the load-balancer design, health does not change readiness: a service with no healthy backend is `Ready` and announced nowhere. An `external` service is `Ready` once stored, and NICo does not observe its far side.
+The provider can reject an endpoint that is `pending-acceptance`, `pending`, `ready` or `error`. Rejecting an accepted endpoint revokes it. The endpoint reads `rejected` at once and no DPU is sent it any more. The consumer can delete an endpoint in any state. Section 3.12 describes each state and what the status says in it.
 
 ### 3.5 The Service Link
 
-For each VPC with an endpoint, or with a backend of a service, a DPU gets one sub-interface per uplink in the VPC's VRF, with a /31 from the service link plan and an eBGP session to that uplink's leaf. The construction, the plan file, the use of LLDP to find the leaf port and the "lowest free VLAN" rule are those of the public IP design's internet link. The two link types use separate VLAN lists and separate sub-interfaces. One-to-one rules are bound to their sub-interface, so a host's public IP rules and its service rules should never see each other's packets (check V3).
+For each VPC with an accepted endpoint, an instance's DPU gets one consumer link. For each VPC in which its instance is a backend of a service, it gets one provider link. A link is one sub-interface of the configured uplink in the VPC's VRF, on the DPU's lowest free service VLAN, with the lowest free /31 of `link_pool` and an eBGP session to the leaf address of that /31. The construction is that of the public IP design's internet link. The two link types use separate VLAN lists and separate sub-interfaces. Translation rules are bound to their sub-interface, so a host's public IP rules and its service rules never see each other's packets (check V3).
 
-A VPC can both publish services and have endpoints. On a DPU that has a backend of that VPC, the VPC takes two service links, one for each role, and two VLANs from the list. A backend's reply rule and a source rule for the same private address would otherwise sit on one sub-interface at one priority, which is the ordering problem the load-balancer design describes for one-to-one bindings on a backend address. On separate sub-interfaces the two never meet, and routing picks the link: source addresses are reached through the provider link, service addresses through the consumer link (check V7).
+A VPC can both publish services and have endpoints. On a DPU whose instance is a backend in that VPC, the VPC takes two service links, one for each role, and two VLANs from the list. A backend's reply rule and a source rule for the same private address would otherwise sit on one sub-interface. On separate sub-interfaces the two never meet, and routing picks the link: source addresses are reached through the provider link, service addresses through the consumer link (check V7).
 
-The leaf side, configured at commissioning and identical in shape on every tray port:
+The leaf side of one link, for the tray port of bastion-1's DPU:
 
 ```text
 interface swp12.3911
@@ -279,15 +313,11 @@ ip route 100.96.0.0/12 blackhole vrf services
 ip prefix-list SVC-FROM-TRAYS seq 10 permit 100.80.0.0/16 ge 32
 ip prefix-list SVC-FROM-TRAYS seq 20 permit 100.96.0.0/12 ge 32
 ip prefix-list SVC-TO-TRAYS seq 10 permit 100.80.0.0/16 ge 32
-ip prefix-list SVC-TO-TRAYS seq 20 permit 100.81.0.0/24 le 32
-ip prefix-list SVC-TO-TRAYS seq 30 permit 100.96.0.0/12
+ip prefix-list SVC-TO-TRAYS seq 20 permit 100.96.0.0/12
 !
 router bgp 65100 vrf services
  neighbor SVC-TRAYS peer-group
  neighbor SVC-TRAYS remote-as external
- neighbor SVC-TRAYS ttl-security hops 1
- neighbor SVC-TRAYS password <bgp_leaf_session_password>
- neighbor SVC-TRAYS bfd
  neighbor 100.126.12.45 peer-group SVC-TRAYS
  address-family ipv4 unicast
   network 100.96.0.0/12
@@ -296,9 +326,9 @@ router bgp 65100 vrf services
  exit-address-family
 ```
 
-The leaf accepts only /32s from the two pools. It sends trays every service /32 it knows and the source pool's aggregate. Each DPU then filters what it installs (sections 3.6 and 3.7), so the leaf needs no per-tenant configuration. Tray sub-interfaces in the `services` VRF run strict reverse-path filtering, as in the internet VRF.
+The leaf accepts only /32s from the two pools. It sends trays every service /32 it knows and the source pool's aggregate. Each DPU then filters what it installs (sections 3.6 and 3.7), so the leaf needs no per-tenant policy. Tray sub-interfaces in the `services` VRF run strict reverse-path filtering, as in the internet VRF. NICo does not configure the leaf. Open question 9 covers how the leaf's side of each /31 is put in place.
 
-The VPC's export to EVPN excludes the service link prefixes, the DPU's source and service /32s and every route learned on a service link, with the export route map the public IP design adds for internet links. If a learned service /32 reached EVPN, every VPC peered with the consumer would reach the service through the consumer's DPU. An endpoint is not transitive, and the exclusion is what keeps it so.
+The VPC's export to EVPN excludes each service link's /31 and every /32 the DPU can announce on a service link. Routes learned on a service link carry the leaf's AS in their path, and the export policy's AS-path rule already drops those. If a learned service /32 reached EVPN, every VPC peered with the consumer would reach the service through the consumer's DPU. An endpoint is not transitive, and the exclusion is what keeps it so.
 
 ### 3.6 The Consumer's DPU
 
@@ -313,58 +343,77 @@ interface:
     ip:
       address:
         100.126.12.45/31: {}
-      vrf: prod
+      vrf: vpc_2024501
     acl:
-      svcsrc_in_2024501: { inbound: {} }
-      svcsrc_out_2024501: { outbound: {} }
+      svc_dnat_2024501_3911: { inbound: {} }
+      svc_snat_2024501_3911: { outbound: {} }
 acl:
-  svcsrc_in_2024501:
+  svc_dnat_2024501_3911:
     type: ipv4
     rule:
-      '10':
-        match: { ip: { dest-ip: 100.96.3.17/32 } }
+      '1':
+        match:
+          ip:
+            dest-ip: 100.96.3.17/32
+            protocol: tcp
+            source-ip: 100.80.0.40/32
+            source-port: { '443': {} }
         action: { dest-nat: { translate-ip: { 10.20.1.5: {} } } }
-  svcsrc_out_2024501:
+  svc_snat_2024501_3911:
     type: ipv4
     rule:
-      '10':
-        match: { ip: { source-ip: 10.20.1.5/32 } }
+      '1':
+        match:
+          ip:
+            source-ip: 10.20.1.5/32
+            protocol: tcp
+            dest-ip: 100.80.0.40/32
+            dest-port: { '443': {} }
         action: { source-nat: { translate-ip: { 100.96.3.17: {} } } }
 ```
 
-This is the one-to-one rule pair of the public IP design with a source address where the public IP was. There is one pair per instance interface of the VPC behind this DPU, whatever the number of endpoints. In the VPC's BGP instance on the DPU:
+This is the one-to-one rule pair of the public IP design with a source address where the public IP was, and with a narrower match. There is one pair per instance interface, accepted endpoint and listener. The outbound rule translates only a packet from the interface's address to that service address, protocol and port. The inbound rule translates only a reply from that service address, protocol and port to the source address. No port is rewritten. An instance with two interfaces in a VPC that has three endpoints with two listeners each gets twelve pairs.
 
-- Each leaf session on the service link accepts exactly the service /32s of the VPC's accepted endpoints. The filter is a prefix list the agent renders from the network config. A VPC with no endpoint for a service never installs a route to it, and nothing a host does can change that.
+A packet that enters the link from any other source keeps the source address as its destination. That address has a blackhole route in the VRF, so the packet is dropped on the DPU.
+
+In the VPC's BGP instance on the DPU:
+
+- The leaf session on the consumer link accepts exactly the service /32s of the VPC's accepted endpoints. The filter is a prefix list the agent renders from the network config. A VPC with no endpoint for a service never installs a route to it, and nothing a host does can change that.
 - For each accepted service address the VRF also holds a blackhole static at the administrative distance FNN already uses for the site's null routes. When every backend is unhealthy and the /32 is withdrawn, traffic to the service address is dropped on the DPU. Without the static it would follow whatever less specific route the VPC has, such as a profile's default (check V4).
-- The DPU announces the source addresses of its own interfaces, each with a `network` statement backed by a blackhole static, as the public IP design announces a public /32. It announces nothing else on a consumer link.
-- A DPU can hold a consumer link and a provider link at once, when one host has interfaces in both VPCs or backs a service its own VPC consumes. The service /32 the DPU announces on the provider link then comes back from the leaf on the consumer link with the DPU's own AS in the path, and BGP drops it as a loop. The consumer sessions therefore accept one occurrence of the DPU's own AS. The prefix list still limits what they accept to the accepted service /32s, so nothing else the DPU announces can return this way (check V11).
-- The link drops inbound packets whose source is not an accepted service address on one of its listener ports. Whether that is a filter rule ahead of the translation or a source match in the translation rule is check V5.
+- The DPU announces the source addresses of its own instance's interfaces. Each is a blackhole static, redistributed through a route map that lets it out only on this link. The DPU announces nothing else on a consumer link.
+- A DPU can hold a consumer link and a provider link at once, when its instance has interfaces in both VPCs. The service /32 the DPU announces on the provider link then comes back from the leaf on the consumer link with the DPU's own AS in the path, and BGP would drop it as a loop. Every consumer session therefore accepts one occurrence of the DPU's own AS. The prefix list still limits what it accepts to the accepted service /32s, so nothing else the DPU announces can return this way (check V11).
 
 Only the interface's own address gets a source address. An address a host announces through host BGP has no rule, so its packets leave the link with a private source and the leaf's reverse-path filter drops them.
 
+A DPU that renders translation rules on a service link runs HBN's NAT in `dynamic` mode with reflexive ACLs enabled, the same system settings a DPU with an internet link uses.
+
 ### 3.7 The Provider's DPU
 
-On reg-2's DPU, for VPC `registry`, the service link carries the load-balancer design's listener and reply rules:
+On reg-2's DPU, for VPC `registry`, the provider link carries the load-balancer design's listener and reply rules:
 
 ```yaml
 acl:
-  svc_in_2024610:
+  svc_dnat_2024610_3911:
+    type: ipv4
     rule:
-      '20':
+      '1':
         match: { ip: { dest-ip: 100.80.0.40/32, protocol: tcp, dest-port: { '443': {} } } }
         action: { dest-nat: { translate-ip: { 10.20.1.12: {} }, translate-port: { '8443': {} } } }
-  svc_out_2024610:
+  svc_snat_2024610_3911:
+    type: ipv4
     rule:
-      '20':
+      '1':
         match: { ip: { source-ip: 10.20.1.12/32, protocol: tcp, source-port: { '8443': {} } } }
         action: { source-nat: { translate-ip: { 100.80.0.40: {} }, translate-port: { '443': {} } } }
 ```
 
-The health check, its state machine, the hold-down and the announcement of the service /32 only while the backend is `Healthy` are sections 3.3 and 3.4 of the load-balancer design, unchanged. The leaf spreads consumers across the backends that announce the address. On the provider link the DPU accepts only the source pool's aggregate from the leaf, so a backend can answer any consumer and can route to nothing else in the `services` VRF.
+There is one pair per listener of each service the instance backs in the VPC. The reply rule matches on the backend's address and port alone, which is why a backend port answers for one service (section 3.2).
 
-A backend replies to a source address, and the reply has to leave on the interface the request arrived on. A host with one interface does this by itself. A host with interfaces in several VPCs needs a route for the source pool through the interface that backs the service, or its replies follow the default route into another VPC and are lost. NICo does not configure routes on the host, so the service's documentation states the source pool and the health check does not cover this: the check comes from the DPU, and the host answers it on the right interface either way.
+The DPU announces the service /32 only while the backend's health check passes. The /32 is always in the prefix list the leaf session lets out, and it originates as a blackhole static only while the check passes. The leaf spreads consumers across the backends that announce the address. On the provider link the DPU accepts only the source pool's aggregate from the leaf, so a backend can answer any consumer and can route to nothing else in the `services` VRF.
 
-The backend sees each consumer as its source address. That address is stable for the life of the consumer's interface, so the provider can log it and write security group rules against the source pool. The load-balancer design refuses a second VIP on a backend port because two reply rules on one link would match the same packets. A service listener sits on another sub-interface, so the same backend port can serve a public VIP and a service address (check V6).
+A backend replies to a source address, and the reply has to leave on the interface the request arrived on. A host with one interface does this by itself. A host with interfaces in several VPCs needs a route for the source pool through the interface that backs the service, or its replies follow the default route into another VPC and are lost. NICo does not configure routes on the host, so the service's documentation states the source pool. The health check does not cover this: the check comes from the DPU, and the host answers it on the right interface either way.
+
+The backend sees each consumer as its source address. That address stays with the interface while its VPC has an accepted endpoint, so the provider can log it and write security group rules against the source pool.
 
 ### 3.8 A Connection End to End
 
@@ -392,12 +441,12 @@ globex's train-1 has the same private address as bastion-1 and connects at the s
 
 ### 3.9 Overlapping Prefixes
 
-Overlap is harmless here for two reasons. Outside each VPC's own VRF, a packet carries only a service address and a source address, both from operator pools. And no rule in the path keeps connection state, so the shared connection-tracking zone that makes port translation collide across VRFs is never used (checks V1 and V2).
+Outside each VPC's own VRF, a packet carries only a service address and a source address, both from operator pools. The rules that put them there are static, bound to one sub-interface, and written for both directions, so no rule needs a connection table to find the way back (check V1).
 
 - **Consumer and provider use the same prefix.** Works. Neither VRF holds a route of the other (section 2.3).
 - **Two consumers use the same prefix.** Works. Each interface has its own source address.
-- **Two VPCs with the same prefix on one DPU.** Works. Each VPC's rules are on its own sub-interface, and one-to-one rules are bound to the sub-interface. The public IP design refuses bindings in overlapping VPCs on one DPU because its source-translation bindings translate ports. Endpoints need no such refusal, and the overlapping-prefix design (`designs/networking/vpc-nat-overlapping-prefixes.md`, section 3.7) places these rules in the stateless rows of its matrix. Check V2 covers a DPU that also has port translation active on an internet link. It asks on a service link what that design's check N1 asks on an internet link.
-- **The limit.** No VPC prefix can overlap the service pool, the source pool, the external service prefixes or the service link plan (section 3.1). The operator picks ranges tenants are unlikely to want.
+- **Two VPCs with the same prefix on one DPU.** Each VPC's rules are on its own sub-interface. The guard rails the overlapping-prefix design (`designs/networking/vpc-nat-overlapping-prefixes.md`) puts on port translation do not count service links, and Core does not refuse this case. Check V2 covers it, including a DPU that also has port translation active on an internet link.
+- **The limit.** No VPC prefix can overlap the service pool, the source pool or the service link pool (section 3.1). The operator picks ranges tenants are unlikely to want.
 
 ### 3.10 Security Groups
 
@@ -406,202 +455,224 @@ Security groups filter at the instance's interface, on the same DPU as the trans
 - **Consumer.** An egress rule to the service address and listener port. With stateless rules the consumer also permits the return traffic from the service address. With `stateful_egress`, where the site enables it, the return is permitted automatically.
 - **Provider.** An ingress rule from the source pool to the backend's target port, and one for the health check, which comes from the DPU's gateway address on the backend's interface as in the load-balancer design.
 
-The endpoint decides whether a route exists, and the security group decides which of the VPC's instances may use it. Core does not edit either group. Open question 5 asks whether it should require one.
+The endpoint decides whether a route exists, and the security group decides which of the VPC's instances may use it. Core does not edit either group. Open question 4 asks whether it should require one.
 
-A provider that needs to tell consumers apart at layer 3 cannot do it from the source pool alone. Open question 4 asks whether a connection should show the provider its source addresses.
+A provider that needs to tell consumers apart at layer 3 cannot do it from the source pool alone. Open question 3 asks whether a connection should show the provider its source addresses.
 
-### 3.11 DNS
+### 3.11 Network Config and Status
 
-Names come from the VPC DNS design (`designs/networking/vpc-dns.md`), through its owned records (section 3.4 there). This design adds no DNS mechanism of its own. `VpcEndpoint` is an owner kind there and reserves the label `svc`.
-
-- **The endpoint's name.** In the transaction that accepts an endpoint, Core calls `put_owned` for the consumer VPC with the endpoint as owner. It writes an A record at `<endpoint name>.svc.<zone>` whose value is the endpoint's address. With the private zone `corp.internal` on `prod`, acme's endpoint `registry` is `registry.svc.corp.internal` and answers `100.80.0.40`. Core keeps endpoint names unique per VPC, which the owner contract requires. The endpoint reports the FQDN next to its address.
-- **Removal.** Core calls `delete_owned` in the transaction that revokes or deletes the endpoint. A resolver can keep answering for one poll interval plus the record's TTL, as for any record. During that time the name points at an address the VPC no longer has a route to.
-- **Other VPCs.** The record exists only in the consumer VPC's zone, and only that VPC's resolvers hold it. A VPC without an endpoint has no record for the service.
-- **No zone.** In a consumer VPC without a private zone, `put_owned` writes nothing. The endpoint reports no name, and the consumer uses the address.
-- **Reverse.** An endpoint asks for no PTR. The service address is outside the VPC's prefixes.
-- **Readiness.** The name does not gate `Ready`. The endpoint's status carries the zone serial of the write, and the VPC's `atSerial` count shows when every resolver has it.
-
-The record is written at acceptance, before the endpoint is `Ready`. Until the DPUs install the route, the name resolves to an address with no route yet, which is what a consumer that uses the address directly sees too.
-
-The name under `svc` differs between consumer VPCs, because each VPC has its own zone. A provider that wants one name in every consumer VPC, for example to present one certificate, needs an absolute name. The VPC DNS design allows an owner kind to publish one into a VPC's overlay and leaves it to the owner kind to decide which names it may publish. This design decides as follows. A service can carry a `dnsName`, an absolute name, and only a provider admin can set it, so the operator answers for every such name. For each accepted endpoint of that service, Core also publishes `dnsName` with the endpoint's address into the consumer VPC's overlay, with the endpoint as owner, and removes it with the endpoint. A service a tenant publishes gets the names under `svc` only (open question 10).
-
-### 3.12 Endpoint Addresses from the Consumer's Own Prefix
-
-In v1 the endpoint's address is the service address. A consumer might want an address from its own VPC prefix instead: its own choice of address, and one that its peers and attachments could route to.
-
-That takes one more translation, between the local address and the service address. It has to happen before the packet leaves the consumer's routing domain, because a local address is not unique anywhere else. On the consumer's DPU that means translating the destination of a packet leaving the service link and the source of the reply entering it. Every rule in this design and in the sibling designs does the opposite: destinations are translated on packets entering a link, and sources on packets leaving it. This design does not assume HBN accepts a rule in the other direction, or two translations of one packet on one sub-interface.
-
-Two ways to add local addresses later, neither in v1:
-
-- **On the consumer's DPU**, if HBN supports it: one more stateless rule per endpoint and listener on the consumer link. Nothing else in this design changes, and the endpoint gains an optional `localAddress`.
-- **On an edge pair.** The leaf's `services` VRF sends destinations it does not know to the load-balancer design's edge pair. The consumer's DPU has already made the source unique, so the edge can match on the consumer VPC's source addresses and the local address, translate the destination on the way in and the source of the reply on the way out, and send the packet back to the leaf. The rules are stateless, so both edges can be active. The cost is a detour through the edge for every flow of every local endpoint, and source addresses allocated in per-VPC blocks so that the edge's match stays short.
-
-Open question 1 asks which, if either, is wanted.
-
-### 3.13 Network Config and Status
-
-Core adds the DPU's service links to its network config. Field numbers are the next free ones after those the sibling designs propose.
+Core adds the DPU's service links to its network config. `ManagedHostNetworkConfigResponse` gains `repeated ServiceLink service_links`, next to the `edge_config_version` string that identifies what the DPU is asked to render.
 
 ```protobuf
-message ManagedHostNetworkConfigResponse {
-  // ...existing fields...
-  repeated ServiceLinkConfig service_links = 125;
+enum ServiceLinkRole {
+  SERVICE_LINK_ROLE_UNSPECIFIED = 0;
+  SERVICE_LINK_ROLE_CONSUMER = 1;
+  SERVICE_LINK_ROLE_PROVIDER = 2;
 }
 
-message ServiceLinkConfig {
-  common.UUID internal_uuid = 1;      // stable per DPU, uplink, VPC and role
-  common.VpcId vpc_id = 2;
-  uint32 vpc_vni = 3;
-  string uplink = 4;                  // "p0_if" or "p1_if"
-  uint32 vlan_id = 5;                 // from fnn.service_links.vlans
-  string link_prefix = 6;             // IPv4 /31 from the service link plan
-  oneof role {
-    ServiceConsumerConfig consumer = 7;
-    ServiceProviderConfig provider = 8;
-  }
+message ServiceLink {
+  string vpc_id = 1;
+  uint32 vni = 2;                         // the VPC's L3 VNI
+  EdgeSlotConfig slot = 3;                // uplink, vlan_id, address (DPU), gateway (leaf)
+  uint32 peer_asn = 4;                    // ASN of the leaf's services VRF
+  ServiceLinkRole role = 5;
+  ServiceConsumerRender consumer = 6;
+  ServiceProviderRender provider = 7;
 }
 
-message ServiceConsumerConfig {
-  repeated ServiceSourceRule sources = 1;        // private_address, source_address
-  repeated ServiceEndpointConfig endpoints = 2;  // endpoint_id, service_address, listeners
+message ServiceConsumerRender {
+  repeated ServiceSourceMapping sources = 1;     // private_address, source_address
+  repeated ServiceEndpointRender endpoints = 2;  // id, service_id, service_address, listeners
 }
 
-message ServiceProviderConfig {
+message ServiceProviderRender {
   string source_pool = 1;                        // the only prefix accepted from the leaf
-  repeated InternetBindingConfig bindings = 2;   // listener bindings, public IP design
+  repeated ServiceBackendRender services = 2;    // id, service_address, backend_address,
+                                                 // listeners, health_check
 }
 ```
 
-The provider role reuses `InternetBindingConfig` with its `listeners` kind and `health_check`, so the agent renders a service listener with the code that renders a load-balancer listener. The agent reports what HBN did as a complete replacement of its previous report and names the network config version it describes, as `service_vpc_network_observation` does today:
+Exactly one of `consumer` and `provider` is set. A consumer link is sent only while its VPC has an accepted endpoint, and a provider link only while its instance is a backend of a service. Core derives a version from the links it sends and combines it with the version of the DPU's internet links into `edge_config_version`, so any change to a link changes the version.
+
+The agent reports through the fields the sibling designs add to `DpuNetworkStatus`: `applied_edge_config_version` and one `EdgeObjectStatus` per object in `edge_objects`. This design adds two kinds:
 
 ```protobuf
-message DpuNetworkStatus {
-  // ...existing fields...
-  // 21 and 22 are proposed by the sibling designs.
-  optional ServiceLinkStatusObservation service_link_observation = 23;
+enum EdgeObjectKind {
+  // ...existing kinds...
+  EDGE_OBJECT_KIND_VPC_ENDPOINT_SERVICE = 5;  // a ServiceBackendRender on a provider link
+  EDGE_OBJECT_KIND_VPC_ENDPOINT = 6;          // a ServiceEndpointRender on a consumer link
 }
 
-message ServiceLinkStatusObservation {
-  repeated ServiceLinkObservation links = 1;
-  optional string network_config_version = 2;    // the config this describes
-}
-
-message ServiceLinkObservation {
-  common.UUID internal_uuid = 1;
-  string bgp_state = 2;
-  repeated common.UUID endpoints_installed = 3;  // consumer role: route filter and source rules in place
-  repeated string source_addresses_announced = 4;
-  repeated InternetBindingObservation bindings = 5;  // provider role
-  string message = 6;
+message EdgeObjectStatus {
+  EdgeObjectKind kind = 1;
+  string id = 2;
+  EdgeObjectState state = 3;             // PENDING, READY or ERROR
+  string message = 4;
+  optional bool backend_healthy = 5;     // load balancers and services
 }
 ```
 
-Older agents leave the observation unset, so endpoints on their VPCs stay `Pending` and the status names the DPU.
+For an endpoint, `READY` means the route filter for the service address and the source rules are in place. For a service, `READY` means the rules are applied and the address is announced, and `backend_healthy` carries the health check's verdict. `ERROR` means HBN refused the rules, with HBN's message.
 
-### 3.14 Readiness, Revocation and Address Reuse
+A report against the DPU's current links also tells Core what the DPU dropped: a deleted service, or a deleted or `rejected` endpoint, that is no longer on the links is gone from that DPU.
 
-Accepting an endpoint advances the network config version of every host that carries the VPC, in the same transaction, with `try_update_network_config`, as VPC peering deletion does today. The endpoint controller then waits until each of those hosts reports a service link observation for its current config version with the endpoint in `endpoints_installed`. It reads the hosts again on every pass, so a host that joins the VPC in the meantime is waited for too. The endpoint shows `dpus: { expected, applied }` like an interconnect attachment. Leaf sessions are shown per link and do not gate `Ready`.
+### 3.12 Lifecycle
 
-Revocation and deletion run the same way in reverse. Core removes the endpoint from the hosts' config and keeps it in `Revoking` or `Deleting` until no DPU reports it. A provider that revokes a consumer can therefore see when the last DPU has dropped the route. A DPU that does not report holds the endpoint in that state, and the status names it.
+Services and endpoints follow the lifecycle of the other VPC edge objects. One controller pattern serves six kinds: public IP, NAT gateway, load balancer, interconnect attachment, endpoint service and endpoint. Every status carries a state and a message with the reason.
 
-Addresses follow the public IP design's invariant. A source address is never rendered on a DPU while another DPU still reports it, and goes back to the pool only when the DPU that announced it reports it gone. A service address goes back to the pool only when no backend's DPU reports a binding of it and no consumer's DPU reports an endpoint for it. A service cannot be deleted while it has endpoints that are not `Rejected`. Deleting it first revokes them. Termination needs no new gate: the isolated network config a released host must report has no service links. A force-deleted host is handled as in the public IP design, and its addresses are held until its DPU is reimaged or reports again.
+Both kinds have the states `pending`, `ready`, `error` and `deleting`. An endpoint also has `pending-acceptance` and `rejected`. Those two are decisions of the provider, and the controller leaves an endpoint in either of them alone.
 
-The instance status gains a `services` part with its own `configs_synced`, per the per-integration rule in `docs/architecture/networking_integrations.md`: the instance's source address per VPC, the endpoints installed for it, and its links.
+**Becoming ready.** The DPUs that render an endpoint are the ones that hold a consumer link of its VPC. The endpoint is `ready` when each of them reports it applied and the service has at least one healthy backend. Its status shows `dpus_expected` and `dpus_applied`, and while accepted it shows the service `address` and `listeners`. The DPUs that render a service are the ones of its backends, and one of them announcing is enough (section 3.3).
 
-### 3.15 Failure Behavior
+What a tenant reads on an endpoint in each situation:
+
+- Waiting for the provider: state `pending-acceptance`.
+- Accepted, the VPC has no instance yet: `pending`, `no instance of the VPC has a service link yet`.
+- A DPU has not applied it: `pending`, `DPU <id> has not reported it yet`, with `dpus_applied` below `dpus_expected`.
+- Every DPU applied it and every backend is down: `pending`, `the service has no healthy backend`. A `ready` endpoint goes back to `pending` with this message when the last healthy backend fails, and returns to `ready` when one recovers.
+- HBN refused the rules on a DPU: `error`, `DPU <id>: <HBN's message>`. An error from one DPU wins over the others.
+- Revoked or rejected by the provider: `rejected`, with no address.
+
+**Late.** An object that is `pending` for more than 5 minutes, or `deleting` for more than 10 minutes, keeps its state and its message gains a suffix: `DPU <id> has not reported it yet, for longer than expected`. An endpoint in `pending-acceptance` or `rejected` is never late, and neither is a service without backends. An accepted endpoint whose VPC has no instance yet does count as late after 5 minutes.
+
+**A DPU goes quiet.** A report older than `edge_report_stale_after`, 3 minutes by default, does not change an object's state. A `ready` endpoint stays `ready` and its message reads `not confirmed since 2026-12-20T10:42:07Z: DPU <id> stopped reporting`. For a service, one current `ready` report keeps it `ready` with no message, and it reads as not confirmed only when every DPU that last reported it `ready` went quiet. The health of a backend on a quiet DPU reads `UNKNOWN`, with `its DPU stopped reporting; healthy at <time>`.
+
+**Reject and revoke.** `RejectVpcEndpoint` moves the endpoint to `rejected` in the same transaction, whatever the DPUs have applied. Core stops sending it to the DPUs. The consumer VPC's links and source addresses stay allocated until every DPU that was sent an endpoint of the VPC applied a config without it. When the VPC has no accepted endpoint left and no DPU is awaited, Core frees the VPC's consumer links and source addresses. A source address is therefore not handed to another interface while a DPU may still announce it.
+
+**Delete an endpoint.** An endpoint that no DPU was sent, and that no DPU is awaited for, is removed at once. Otherwise it reads `deleting` with `waiting for DPU <id> to drop it` until every such DPU applied a config without it. Then the row is removed. A DPU that left the site is not waited for.
+
+**Delete a service.** Consumers go first. Core refuses to delete a service that has an endpoint in any state but `rejected`: `vpc endpoint service <id> still has endpoint <id>; reject it, or wait until its deletion finished`. It also refuses while a DPU has not dropped a `rejected` endpoint yet. Once the delete is taken, the `rejected` endpoints go with the service. The service reads `deleting` with `waiting for DPU <id> to drop 100.80.0.40`, and keeps its address and its backends' provider links until each backend's DPU applied a config without it. Then the row is removed, which frees the address. Deleting a service twice changes nothing.
+
+**Delete a VPC.** A VPC cannot be deleted while a service or an endpoint of it exists or is still being removed from its DPUs. Deleting the VPC frees its VNI, which must not go to another VPC while a DPU still renders this one.
+
+### 3.13 Failure Behavior
 
 | Event | Effect |
 |---|---|
 | A backend stops answering | Its DPU withdraws the service /32 after the health check's failure threshold. New flows go to the other backends. |
-| Every backend unhealthy | The service /32 is withdrawn everywhere. Consumers' DPUs drop traffic to it on the blackhole static. Endpoints stay `Ready`. |
-| Backend host or DPU powered off | Its leaf sessions drop and BFD withdraws its routes in about a second. |
-| One leaf session of a consumer's DPU drops | That leaf withdraws the host's source /32s and the DPU loses that path to the service. Traffic continues on the other uplink. |
-| Both leaf sessions of a consumer's DPU drop | That host cannot reach any service. Its endpoints stay `Ready` and its links show the sessions down. Other hosts are unaffected. |
+| Every backend unhealthy | The service /32 is withdrawn everywhere. Consumers' DPUs drop traffic to it on the blackhole static. The service and its endpoints go to `pending`, the endpoints with `the service has no healthy backend`. |
+| Backend host or DPU powered off | Its leaf session drops and the leaf withdraws its routes. |
+| The leaf session of a consumer's DPU drops | The leaf withdraws the host's source /32s and the DPU loses its route to every service. That host cannot reach any service until the session returns. Other hosts are unaffected. |
 | A backend joins or leaves | Some flows move to another backend and reset, as in the load-balancer design. The leaf's resilient hashing limits which. |
-| Provider revokes an endpoint | Consumers' DPUs remove the route on their next config. The endpoint is `Rejected` once all of them report. |
-| Agent stops on a DPU | HBN keeps the last configuration. Reports go stale, and Core shows the endpoints or bindings on that DPU as stale. |
+| Provider revokes an endpoint | The endpoint is `rejected` at once. Each consumer DPU removes the route and the rules when it applies its next config. |
+| Agent stops on a DPU | HBN keeps the last configuration. After `edge_report_stale_after` the objects on that DPU keep their state and read as not confirmed. |
 | Core unavailable | No change to any datapath. New endpoints, acceptances and revocations wait. |
-| Source pool empty | Accepting an endpoint, or allocating an instance in a VPC with endpoints, is refused with `RESOURCE_EXHAUSTED`. |
+| A pool or a DPU's VLAN list is used up | Creating a service or accepting an endpoint is refused with `RESOURCE_EXHAUSTED`. |
 
-Nothing in the path fails over, because nothing in the path holds state for more than one host.
+No element of the path holds state for more than one host.
 
-### 3.16 API Surface
+### 3.14 API Surface
 
 ```protobuf
+message VpcEndpointServiceAccess {
+  repeated string allowed_tenant_organization_ids = 1;
+  bool allow_all_tenant_organizations = 2;
+  VpcEndpointAcceptance acceptance = 3;       // AUTOMATIC or MANUAL
+}
+
+message VpcEndpointServiceBackends {
+  repeated common.InstanceId instance_ids = 1;
+}
+
+message VpcEndpointServiceConfig {
+  common.VpcId vpc_id = 1;
+  repeated LoadBalancerListener listeners = 2;  // fixed once created
+  VpcEndpointServiceBackends backends = 3;
+  // 4 and 5 are reserved for other kinds of backend
+  LoadBalancerHealthCheck health_check = 6;
+  VpcEndpointServiceAccess access = 7;
+}
+
+message VpcEndpointServiceStatus {
+  VpcEndpointServiceState state = 1;            // PENDING, READY, ERROR, DELETING
+  repeated LoadBalancerBackendStatus backends = 2;
+  optional string message = 3;
+}
+
 message VpcEndpointService {
-  common.UUID id = 1;
-  string tenant_organization_id = 2;
-  optional common.VpcId vpc_id = 3;        // unset for an external service
-  string address = 4;                      // from service-ipv4, or operator-supplied for external
-  repeated Listener listeners = 5;         // load-balancer design
-  oneof source {
-    ServiceBackends backends = 6;          // instance_id and private_address per backend
-    common.UUID load_balancer_id = 7;
-    ExternalService external = 8;
-  }
-  optional HealthCheck health_check = 9;   // load-balancer design
-  ServiceAccess access = 10;               // allowed organizations or all, acceptance mode
-  optional string dns_name = 11;           // absolute name, provider admins only
-  Metadata metadata = 12;
-  string version = 13;
-  VpcEndpointServiceStatus status = 14;    // state, per-backend binding, health, announced
+  common.VpcEndpointServiceId id = 1;
+  string tenant_organization_id = 2;            // the owner
+  string address = 3;                           // from service_pool, picked by Core
+  VpcEndpointServiceConfig config = 4;
+  VpcEndpointServiceStatus status = 5;
+  Metadata metadata = 6;
+  string version = 7;
+  google.protobuf.Timestamp created_at = 8;
+  google.protobuf.Timestamp updated_at = 9;
+}
+
+message VpcEndpointConfig {
+  common.VpcId vpc_id = 1;
+  common.VpcEndpointServiceId service_id = 2;
+}
+
+message VpcEndpointStatus {
+  VpcEndpointState state = 1;   // PENDING_ACCEPTANCE, PENDING, READY, ERROR, REJECTED, DELETING
+  optional string address = 2;
+  repeated LoadBalancerListener listeners = 3;
+  uint32 dpus_expected = 4;
+  uint32 dpus_applied = 5;
+  optional string message = 6;
 }
 
 message VpcEndpoint {
-  common.UUID id = 1;
+  common.VpcEndpointId id = 1;
   string tenant_organization_id = 2;
-  common.VpcId vpc_id = 3;
-  common.UUID service_id = 4;
+  VpcEndpointConfig config = 3;
+  VpcEndpointStatus status = 4;
   Metadata metadata = 5;
   string version = 6;
-  VpcEndpointStatus status = 7;            // state, address, listeners, DNS names, DPUs expected and applied
+  google.protobuf.Timestamp created_at = 7;
+  google.protobuf.Timestamp updated_at = 8;
+}
+
+message VpcEndpointDecisionRequest {
+  common.VpcEndpointId id = 1;
+  optional string service_tenant_organization_id = 2;
 }
 ```
 
-- RPCs: `CreateVpcEndpointService`, `FindVpcEndpointServiceIds`, `FindVpcEndpointServicesByIds`, `UpdateVpcEndpointService`, `DeleteVpcEndpointService`, the same five for `VpcEndpoint`, and `AcceptVpcEndpoint` and `RejectVpcEndpoint`, which also revokes. Each gets an `internal_rbac_rules.rs` entry for `ForgeAdminCLI` and `SiteAgent`, like the network security group RPCs.
-- After creation a service's listeners are fixed. Backends, health check, access and metadata can change. Narrowing the allow list does not revoke accepted endpoints, which the provider revokes one by one.
-- REST: `/v2/org/{org}/nico/vpc-endpoint-service` and `/v2/org/{org}/nico/vpc-endpoint` for tenant admins, and `/v2/org/{org}/nico/vpc-endpoint-service/{id}/connection` with `accept` and `reject` for the service's owner. The `external` kind is for provider admins.
-- admin-cli: `vpc-endpoint-service create|show|update|delete|connections` and `vpc-endpoint create|show|accept|reject|delete`.
+- RPCs: `CreateVpcEndpointService`, `FindVpcEndpointServiceIds`, `FindVpcEndpointServicesByIds`, `DeleteVpcEndpointService`, `CreateVpcEndpoint`, `FindVpcEndpointIds`, `FindVpcEndpointsByIds`, `DeleteVpcEndpoint`, `AcceptVpcEndpoint` and `RejectVpcEndpoint`, which also revokes. Each has an `internal_rbac_rules.rs` entry for `ForgeAdminCLI` and `SiteAgent`, like the network security group RPCs.
+- A service and an endpoint have no update RPC. To change a service's backends, listeners or allow list, the provider deletes it and creates it again.
+- Search filters. Services: `vpc_id`, `backend_instance_id`, `state`, `tenant_organization_id` and `available_to_tenant_organization_id`. Endpoints: `vpc_id`, `service_id`, `state` and `tenant_organization_id`.
+- admin-cli: `vpc-endpoint-service create|show|delete`, with `show --available-to <org>`, and `vpc-endpoint create|show|accept|reject|delete`, with `show --service <id>` for a service's connections and `--owner <org>` on `accept` and `reject`.
 
-The allow list and the acceptance state live in Core, because they decide what a DPU renders. REST scopes each call to the caller's organization, as it does for peering today.
+The allow list and the acceptance state live in Core, because they decide what a DPU renders.
 
-### 3.17 Validation on Hardware
+### 3.15 Validation on Hardware
 
-Each check belongs to the milestone that introduces the behavior and must pass on DPUs before that milestone merges. V1 and V2 run with hand-written NVUE before milestone 2. If either fails, the design stops there.
+Each check belongs to the milestone that introduces the behavior and must pass on DPUs before that milestone merges. V1 and V2 run with hand-written NVUE before milestone 4. If either fails, the design stops there.
 
-- **V1.** A one-to-one rule pair on a service link in a tenant VRF translates both directions in hardware and creates no connection state.
-- **V2.** Two VPCs with the same prefix on one DPU, each with a service link, send from the same private address and port to the same service address at the same time, and the two flows stay apart. Repeated with a source-translation binding active on an internet link of the same DPU.
-- **V3.** A service link and an internet link in one VRF: an address with a one-to-one public binding and a source address is translated by the rules of the link its packet leaves on, and by no others.
+- **V1.** A rule pair on a service link in a tenant VRF translates both directions in hardware, and the reply is translated by its own rule with no connection state needed.
+- **V2.** Two VPCs with the same prefix on one DPU, each with a service link, send from the same private address and port to the same service address at the same time, and the two flows stay apart. Repeated with distributed egress active on an internet link of the same DPU.
+- **V3.** A service link and an internet link in one VRF: an address with a public IP and a source address is translated by the rules of the link its packet leaves on, and by no others.
 - **V4.** The consumer link installs only the accepted service /32s. When a /32 is withdrawn, traffic to it is dropped on the DPU and does not follow the VPC's default.
-- **V5.** The consumer link drops inbound packets from any source that is not an accepted service address and listener port. The check fixes the mechanism.
-- **V6.** Listener and reply rules on a service link, on a backend port that also serves a public VIP on an internet link.
+- **V5.** A packet that enters the consumer link from a source that is not an accepted service address and listener port is not translated and is dropped on the source address's blackhole route.
+- **V6.** A backend port that serves a public VIP on an internet link and a service address on a service link: both translate, each on its own link.
 - **V7.** A VPC with both roles on one DPU: replies to consumers and the VPC's own connections to another service each leave on the right link with the right source.
 - **V8.** No other DPU, in the VPC or in a peered VPC, learns a service link prefix, a source /32 or a service /32. A VRF without a service link renders byte for byte as before.
 - **V9.** Strict reverse-path filtering in the `services` VRF drops a spoofed source address and accepts replies from every path of a service address.
 - **V10.** A released source address or service address is never announced by two DPUs.
 - **V11.** A DPU with a provider link and a consumer link for the same service: the consumer VRF installs the service /32 it learns back from the leaf, and a host behind that DPU reaches the service through the leaf.
 
-### 3.18 Compatibility and Migration
+### 3.16 Compatibility and Migration
 
-Migrations add the service, endpoint and service link tables. The pools and `fnn.service_links` are optional configuration. The network config and status fields are optional and ignored by older agents, whose endpoints stay `Pending`. Nothing existing changes, and a VRF without a service link renders as before.
+A migration adds the service, endpoint and service link tables. The `[service_links]` section is optional. The network config and status fields are optional and ignored by older agents, whose endpoints stay `pending` with a message that names the DPU. Nothing existing changes, and a VRF without a service link renders as before.
 
-A site that serves tenants through a shared-service route target today can keep it. Moving a service to endpoints means publishing it as `external` at an address inside `external_service_prefixes`, and removing the route target from the profiles once tenants have moved.
+A site that serves tenants through a shared-service route target today can keep it.
 
-### 3.19 Implementation Milestones
+### 3.17 Implementation Milestones
 
-Each step is its own pull request, touches at most two of the review domains in `AGENTS.md`, and leaves the tree working on a site with no service pools. Milestones 4 to 6 come after the public IP design's link and one-to-one milestones and the load-balancer design's listener and health-check milestones.
+Each step is its own pull request, touches at most two of the review domains in `AGENTS.md`, and leaves the tree working on a site without a `[service_links]` section. Milestones 4 to 6 come after the public IP design's link and one-to-one milestones and the load-balancer design's listener and health-check milestones.
 
 1. This document.
 2. Schema: service, endpoint and service link tables.
-3. Core: `VpcEndpointService` with the `external` kind, `VpcEndpoint`, allow list, acceptance, pools, RPCs, RBAC and admin-cli.
-4. Core: service link allocation, source addresses and the network config fields for the consumer role.
-5. Agent: the consumer link, its rules, route filter, blackhole statics, EVPN exclusion and the observation, with golden files under `crates/agent/templates/tests`. Checks V1 to V5, V8, V9.
-6. Core: the endpoint controller, revocation, address release and the instance's `services` status. Check V10.
-7. Core and agent: the `backends` kind on the provider role. Checks V6, V7, V11.
-8. The `loadBalancerId` kind, if the `LoadBalancer` object is adopted.
-9. REST for all of the above.
+3. Core: `VpcEndpointService`, `VpcEndpoint`, allow list, acceptance, the `[service_links]` section, RPCs, RBAC and admin-cli.
+4. Core: service link allocation, source addresses and the network config fields for both roles.
+5. Agent: the consumer link, its rules, route filter, blackhole statics and EVPN exclusion, and the provider link with listener rules and health-conditional announcement, with golden files under `crates/agent/templates/tests`. Checks V1 to V9 and V11.
+6. Core: the service and endpoint controllers on the shared lifecycle, revocation and release. Check V10.
 
-Milestones 3 to 6 give a usable feature by themselves: operator services published as `external`, reached from tenant VPCs through endpoints.
+Section 7 lists what follows.
 
 ## 4. Technical Considerations
 
@@ -609,59 +680,59 @@ Milestones 3 to 6 give a usable feature by themselves: operator services publish
 
 The hosts on both sides are untrusted. Everything below is enforced on a DPU or on the leaf.
 
-- **A VPC without an endpoint reaches a service.** Its DPUs have no service link, or have one whose route filter does not list the service address. The filter is DPU configuration that Core renders. A host cannot add the route through host BGP, because Core refuses pools that overlap any allowed anycast prefix.
-- **A consumer reaches more than the service.** The consumer's VRF holds one /32 per endpoint. The backend's DPU translates only the listener ports, and anything else addressed to the service address matches no rule and is dropped.
-- **A provider reaches into a consumer.** A backend's packets are translated only when they come from a listener's target port, and anything else leaves with a private source that the leaf drops. A packet from the target port to an arbitrary source address is delivered only if the VPC behind that address has an endpoint for the service (check V5), and is then subject to the consumer's security group like any reply.
+- **A VPC without an endpoint reaches a service.** Its DPUs have no service link, or have one whose route filter does not list the service address. The filter is DPU configuration that Core renders. A host cannot add the route through host BGP, because Core refuses pools that overlap the site's anycast prefixes.
+- **A consumer reaches more than the service.** The consumer's VRF holds one /32 per endpoint, and its DPU translates only packets to the service's listener ports. The backend's DPU translates only the listener ports, and anything else addressed to the service address matches no rule there.
+- **A provider reaches into a consumer.** A backend's packets are translated only when they come from a listener's target port, and anything else leaves with a private source that the leaf drops. On the consumer's DPU a packet is translated back to an interface only when it comes from the address and listener port of a service the VPC has an accepted endpoint for (check V5). It is then subject to the consumer's security group like any reply.
 - **A host spoofs another interface's source address.** A spoofed private source matches no rule and leaves untranslated. The leaf's strict reverse-path filter drops it, and it drops a forged source address for the same reason.
 - **A peered VPC or a customer network rides along.** The EVPN exclusion keeps service routes on the host's own DPU, so they reach no peer and no interconnect attachment.
-- **A tenant learns about services or tenants it should not see.** Listing shows only services whose allow list names the caller. The provider sees the consumer's organization and endpoint id, and the consumer sees the owning organization, and neither sees the other's VPC, prefixes or instances.
-- **A revoked consumer keeps access.** The endpoint stays `Revoking` until every DPU reports the route gone, and the provider can see which DPU has not.
-- **An address is reused too early.** Section 3.14.
+- **A tenant learns about services it should not see.** Creating an endpoint for a service that does not allow the tenant is answered as if the service did not exist, and the `available_to_tenant_organization_id` filter lists only services that allow the tenant. A decision on an endpoint of another organization's service is answered as if the endpoint did not exist.
+- **A revoked consumer keeps access.** Core stops sending the endpoint at once, and each DPU drops the route when it applies its next config. The VPC's links and source addresses stay held until every DPU did.
+- **An address is reused too early.** Section 3.12.
 
 ### 4.2 Observability
 
-Per endpoint: state, DPUs expected and applied, and the DPUs that have not reported. Per service: connections by state, and per backend the binding state, health and announcement. Per DPU: service links with BGP state, source addresses announced and endpoints installed. Per pool: free and used addresses. Metrics: endpoints not ready, by reason, time from acceptance to `Ready`, and time from revocation to the last DPU's report.
+Per endpoint: state, message, `dpus_expected` and `dpus_applied`, and the DPU the message names. Per service: state, message, and per backend the health and the DPU's message. The provider lists the connections of a service by state.
 
 ### 4.3 Scale
 
-- **Leaf.** One more VLAN list per tray port. With two VLANs, a leaf with 32 tray ports configures 64 more neighbors with BFD, idle until a DPU has a link. The `services` VRF holds one /32 per service address path and one /32 per instance interface in a VPC with an endpoint. A site with 4,000 such interfaces carries 4,000 more /32s in that VRF.
-- **Service links per host.** One per uplink for each VLAN in the list. A VPC that both publishes and consumes on one DPU uses two.
-- **Consumer DPU.** Two rules per instance interface and one prefix-list entry per endpoint. Nothing grows with the number of services at the site or with the number of consumers of a service.
+- **Leaf.** One more VLAN list per tray port. The `services` VRF holds one /32 per service address path and one /32 per instance interface in a VPC with an accepted endpoint. A site with 4,000 such interfaces carries 4,000 more /32s in that VRF.
+- **Service links per DPU.** One per VPC and role, on one uplink, up to the length of `vlans`. A VPC that both publishes and consumes on one DPU uses two.
+- **Consumer DPU.** Two rules per instance interface, endpoint and listener, and one prefix-list entry per endpoint. With 32 endpoints of 8 listeners each, an interface takes 512 rules. An ACL holds at most 65,535 rules, and the agent leaves out the rules beyond that and logs it. Nothing grows with the number of services at the site or with the number of consumers of a service.
 - **Provider DPU.** Two rules per listener, whatever the number of consumers.
-- **Endpoints per VPC.** Capped by `max_endpoints_per_vpc`. Accepting or revoking one advances the network config of the VPC's hosts once, as a peering change does.
-- **Backends per service.** Bounded by the leaf's ECMP width for one prefix.
-- **Throughput.** Both translations are stateless rewrites, so a flow is limited by the two DPUs and the fabric, and no connection table fills (check V1).
+- **Endpoints per VPC.** Capped by `max_endpoints_per_vpc`.
+- **Service.** At most 8 listeners, 64 backends and 256 allowed organizations. The usable backends are also bounded by the leaf's ECMP width for one prefix.
+- **Throughput.** Both translations are per-packet rewrites on the two hosts' own DPUs, so a flow is limited by those DPUs and the fabric.
 
 ### 4.4 Acceptance Criteria
 
-1. A provider publishes a service with two backends. A consumer on the allow list creates an endpoint, the provider accepts it, and instances in the consumer's VPC reach the service on its listener port once the endpoint is `Ready`.
+1. A provider publishes a service with two backends. A consumer on the allow list creates an endpoint, the provider accepts it, and instances in the consumer's VPC reach the service on its listener port once the endpoint is `ready`.
 2. The same works when the consumer's VPC, the provider's VPC and a second consumer's VPC all use one prefix, with identical private addresses in use at the same time.
 3. An instance in a VPC without an endpoint cannot reach the service address. An instance in a VPC peered with the consumer cannot either.
 4. A consumer cannot reach any other port or address of the provider's VPC, and a backend cannot reach an instance in a VPC that has no endpoint for its service.
-5. A backend whose health check fails stops getting new connections. With no healthy backend, consumers' packets are dropped on their own DPUs.
-6. Revoking an endpoint removes the route from every DPU of the consumer's VPC, and the endpoint reports `Rejected` only then.
-7. An `external` service announced by the site's network is reached through an endpoint, and the service sees source addresses from the source pool.
+5. A backend whose health check fails stops getting new connections. With no healthy backend, consumers' packets are dropped on their own DPUs and the endpoints read `pending` with the reason.
+6. Revoking an endpoint makes it `rejected` at once and removes the route from every DPU of the consumer's VPC with its next config.
+7. A service cannot be deleted while it has an endpoint that is not `rejected`, and a VPC cannot be deleted while it has a service or an endpoint.
 8. A released source address is not announced by two DPUs.
-9. Sites without service pools behave as before, and existing FNN tests pass unchanged.
+9. Sites without a `[service_links]` section behave as before, and existing FNN tests pass unchanged.
 
 ## 5. Alternatives Considered
 
 The three placements of the datapath, side by side:
 
-| | Leak a /32 between VRFs | Translate on each side's own DPU (chosen) | Translate on an edge pair |
+| | Leak a /32 between VRFs | Translate on each side's own DPU (chosen) | Translate on the edge DPUs |
 |---|---|---|---|
 | Mechanism | The provider exports the service /32 under a service route target that consumers import. The provider imports the consumers' routes for the return path. Filters limit the rest. | Source rule on the consumer's DPU, listener rule on the backend's DPU, routed through the leaf's `services` VRF. | Each consumer VPC gets a gateway VRF on the edge, joined over EVPN. The edge translates source and destination. |
-| Overlapping prefixes | Fail. The provider's VRF needs a route back to every consumer, so no two consumers can overlap and none can overlap the provider. | Work in every combination. | Work between a consumer and the provider. Port translation shares one connection-tracking zone, so the VPCs on an edge pair cannot overlap each other. |
+| Overlapping prefixes | Fail. The provider's VRF needs a route back to every consumer, so no two consumers can overlap and none can overlap the provider. | Work between consumer and provider and between consumers. | Work between a consumer and the provider. Port translation shares one connection-tracking zone, so the VPCs on the edge DPUs cannot overlap each other. |
 | What the other side can route to | The provider holds routes to every instance of every consumer. Isolation rests on filters. | One /32 on the consumer side, the source pool on the provider side. | One /32 on the consumer side. |
-| State and failure | None. | None. A failure touches one host. | Per flow, on the active edge. Flows reset on failover. |
+| State and failure | None. | Static rules. A failure touches one host. | Per flow, on the edge DPU that holds it. Flows reset when it fails. |
 | Path and capacity | Direct over EVPN, in hardware. | Through the leaf, in hardware. Grows with the hosts. | Every flow detours through one DPU. |
-| Cost | Nothing new on the leaf. No pools. | A second VLAN list on tray ports, two operator pools, one source address per interface. | Edge hosts, and a VLAN on the edge per consumer VPC. |
+| Cost | Nothing new on the leaf. No pools. | A second VLAN list on tray ports, three operator ranges, one source address per interface. | Edge hosts, and a VLAN on the edge per consumer VPC. |
 
-**Route leaking.** It is the cheapest path and it exists today in two forms, peering and the shared-service route target. A per-service form would add the service target through the interconnect design's `edge_import_vnis` and tag the service /32 with `route_targets_on_exports_by_prefix`. It fails the requirement that made this design necessary: the provider's routing table must hold every consumer's addresses. It stays the right tool for services whose consumers never overlap and where the operator accepts isolation by filter.
+**Route leaking.** It is the cheapest path and it exists today in two forms, peering and the shared-service route target. It cannot serve overlapping consumers: the provider's routing table must hold every consumer's addresses. It stays the right tool for services whose consumers never overlap and where the operator accepts isolation by filter.
 
-**An edge pair doing both translations.** It is the load-balancer design's NAT gateway turned inward, and it reuses the gateway VRF, the gateway route target and the active/standby pair. It is the only one of the three that could serve a consumer with no DPU of its own, if that VPC's routes can reach the edge. It brings back what the sibling designs avoid: a shared device sized for the sum of every consumer's traffic, per-flow state that resets on failover, and the overlap limit of port translation. It also needs the edge to translate a destination on a packet leaving a link (section 3.12). Object storage is the first consumer, and its traffic should not converge on two DPUs.
+**The edge DPUs doing both translations.** It is the load-balancer design's NAT gateway turned inward. It is the only one of the three that could serve a consumer with no DPU of its own, if that VPC's routes can reach the edge. It brings back what the sibling designs avoid: a shared device sized for the sum of every consumer's traffic, per-flow state that resets when an edge DPU fails, and the overlap limit of port translation.
 
-**Port translation to one source address per DPU.** One address per DPU and VPC, as the public IP design's egress binding does, would save source addresses. It keeps state, and its connection-tracking zone is shared across VRFs, so overlapping VPCs on one DPU would collide. Source addresses are private space, and one per interface is cheap.
+**Port translation to one source address per DPU.** One address per DPU and VPC, like a NAT gateway's egress address in the public IP design, would save source addresses. It keeps state, and its connection-tracking zone is shared across VRFs, so overlapping VPCs on one DPU would collide. Source addresses are private space, and one per interface is cheap.
 
 **Reuse the internet link and the internet VRF.** No second VLAN list. But the internet link's default route would carry any VPC with a link to any service address, the service would see the consumer's public egress address, and VPCs whose profile brings a default could have no endpoints at all.
 
@@ -672,25 +743,37 @@ The three placements of the datapath, side by side:
 ## 6. Relationship to Other Work
 
 - **[#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988).** The tracking issue for VPC edge services. Service endpoints are one more of them.
-- **VPC public IPs and internet egress.** Supplies the link construction, the one-to-one rule pair, the EVPN exclusion, the observation contract and the reuse invariant. A `PublicIp` is not used: service and source addresses come from their own pools and are announced to another leaf VRF.
-- **VPC load balancing.** Supplies listeners, health checks and conditional announcement. A service can point at a `LoadBalancer` if that object is adopted. The NAT gateway is unrelated: a service /32 is more specific than any default, so a VPC can have both. The edge pair is used only by the alternatives above.
-- **VPC interconnect.** Independent. Its vetting gains the service pools, and its `edge_import_vnis` field would carry the service target of the route-leaking alternative. An endpoint is not reachable from an attachment in v1.
-- **[#9840](https://github.com/dsx-ai-factory/infra-controller/pull/9840) (External VPC providers).** A proposal. An External VPC has no DPU, so it cannot hold an endpoint in v1, and a service that lives in one is published as `external` (section 3.3).
+- **VPC public IPs and internet egress.** Supplies the link construction, the one-to-one rule pair, the EVPN exclusion and the report of what a DPU applied. A `PublicIp` is not used: service and source addresses come from their own pools and are announced to another leaf VRF.
+- **VPC load balancing.** Supplies listeners, health checks and conditional announcement. The NAT gateway is unrelated: a service /32 is more specific than any default, so a VPC can have both.
+- **VPC interconnect.** Independent. An endpoint is not reachable from an attachment in v1.
+- **[#9840](https://github.com/dsx-ai-factory/infra-controller/pull/9840) (External VPC providers).** A proposal. An External VPC has no DPU, so it can neither hold an endpoint nor publish a service in v1.
 - **Service VPCs** (`designs/service-vpc`). A different problem: a client that runs on the DPU and attaches to a VPC through a slot. A slot's interface gets no source address in v1.
 - **Shared-service route targets and VPC peering.** Unchanged, and still the way to connect VPCs that should share a routing table.
 - **Network security groups.** Unchanged, applied on the private side of both translations.
-- **VPC DNS** (`designs/networking/vpc-dns.md`). Supplies owned records, the reserved label and absolute names in the overlay. `VpcEndpoint` is one of its owner kinds, with the label `svc` (section 3.11).
-- **NAT with overlapping prefixes** (`designs/networking/vpc-nat-overlapping-prefixes.md`). Its matrix places the rules of this design in the stateless rows, and none of its guard rails count service links. Check V2 here and its check N1 ask the same question.
+- **NAT with overlapping prefixes** (`designs/networking/vpc-nat-overlapping-prefixes.md`). Its guard rails apply to port translation and do not count service links. Check V2 here and its check N1 ask the same question.
 
-## 7. Open Questions
+## 7. Later Work
 
-1. **Local endpoint addresses.** v1 gives every consumer the service address. Is an address from the consumer's own prefix needed, and if so, can HBN translate a destination on a packet leaving an uplink sub-interface, or should the edge pair do it (section 3.12)?
-2. **One link type or two.** The service link repeats the internet link in a second leaf VRF. Should the two share one network config message with a role, and one VLAN list that the operator splits between the VRFs?
-3. **Where authorization lives.** The allow list and acceptance are in Core in this design. The Service VPC design leaves authorization to the layer above NICo. Which applies here?
-4. **Consumer identity at the provider.** Should a connection show the provider the consumer's source addresses, so it can filter and account per consumer? That also tells the provider how many interfaces the consumer has.
-5. **Security group requirement.** Should Core refuse an endpoint in a VPC whose instances have no effective security group, as the public IP design proposes for bindings?
-6. **Endpoints for part of a VPC.** An endpoint covers every instance of its VPC. Is a selector for some instances worth its cost, given that security groups already narrow who can use it?
-7. **Source address aggregation.** Source addresses are /32s in the `services` VRF. Should Core allocate them in blocks per leaf so the fabric carries aggregates?
-8. **Consumers without a DPU.** Flat and External VPCs cannot hold an endpoint in v1. Should the [#9840](https://github.com/dsx-ai-factory/infra-controller/pull/9840) contract gain a capability for it, or is the edge pair the place?
-9. **ICMP.** Listener rules match TCP and UDP ports, so ICMP errors addressed to a service address or sent by a backend are not translated. Is that acceptable for v1 when both links carry the same MTU?
-10. **Absolute names for tenant services.** Only a provider admin can set a service's `dnsName` in v1 (section 3.11). Should a tenant-published service be able to carry one, and how would the tenant show that the name is its own?
+- A service backed by a `LoadBalancer` of the same VPC. Field 4 of `VpcEndpointServiceConfig` is reserved for it.
+- A service the operator announces from outside NICo, for systems that do not run on NICo instances. Field 5 is reserved for it.
+- Update RPCs for a service's backends, health check and access.
+- A DNS name per endpoint and an operator-set name per service, through the VPC DNS design.
+- A `services` part in the instance status with the instance's source addresses and endpoints.
+- A hold-down before a recovered backend is announced again.
+- An endpoint address from the consumer's own prefix.
+- Service links on both uplinks of a DPU.
+- Tenant REST routes under `/v2/org/{org}/nico` for both objects.
+- Metrics for endpoints not `ready` and for the time from acceptance to `ready`.
+
+## 8. Open Questions
+
+1. **One link type or two.** The service link repeats the internet link in a second leaf VRF. Should the two share one network config message with a role, and one VLAN list that the operator splits between the VRFs?
+2. **Where authorization lives.** The allow list and acceptance are in Core in this design. The Service VPC design leaves authorization to the layer above NICo. Which applies here?
+3. **Consumer identity at the provider.** Should a connection show the provider the consumer's source addresses, so it can filter and account per consumer? That also tells the provider how many interfaces the consumer has.
+4. **Security group requirement.** Should Core refuse an endpoint in a VPC whose instances have no effective security group?
+5. **Endpoints for part of a VPC.** An endpoint covers every instance of its VPC. Is a selector for some instances worth its cost, given that security groups already narrow who can use it?
+6. **Source address aggregation.** Source addresses are /32s in the `services` VRF. Should Core allocate them in blocks per leaf so the fabric carries aggregates?
+7. **Consumers without a DPU.** Flat and External VPCs cannot hold an endpoint in v1. Should the [#9840](https://github.com/dsx-ai-factory/infra-controller/pull/9840) contract gain a capability for it, or are the edge DPUs the place?
+8. **ICMP.** The rules match TCP and UDP ports, so ICMP errors addressed to a service address or to a source address are not translated. Is that acceptable for v1 when both links carry the same MTU?
+9. **The leaf's side of a link.** Core picks a link's /31 from a site-wide pool when the link is created, and the leaf has to hold the even address on the matching tray port and VLAN. Should Core pick the /31 from a plan keyed by leaf port, so the leaf can be configured once, or should the leaf be driven from what Core allocated?
+10. **A late instance without a link.** When an instance joins a VPC with endpoints and its DPU has no free service VLAN, or a pool is empty, the instance has no path to the service and Core retries on each config request. Should the instance allocation be refused, or should the endpoint's status show it?
