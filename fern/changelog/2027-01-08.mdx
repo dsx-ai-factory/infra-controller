@@ -75,6 +75,16 @@ On a test Site, use the Admin CLI to declare the service network requirement and
 | RMS firmware monitoring | Trace `GetJobStatus` and replace `operation="get_firmware_job_status"` with `operation="get_job_status"` in filters. There is no fallback to `GetFirmwareJobStatus`. NVOS system-image jobs still use `GetSwitchSystemImageJobStatus`. [RMS polling](../../docs/architecture/backends/rms.md#rms-apis-nico-calls), [#9265](https://github.com/dsx-ai-factory/infra-controller/pull/9265) |
 | Redfish status logs | Enable `[processors.resource_status]`, the source collectors, and `[sinks.otlp]` to receive one report per resource type per collection iteration. Read aggregate health and individual resource details using the [v2 log schema](../../docs/operations/monitoring-health.md#redfish-resource-status-otlp-log-contract). [#9084](https://github.com/dsx-ai-factory/infra-controller/pull/9084) |
 
+### Update Admin CLI scripts
+
+**NVLink Domain declarations.** Replace `expected-nvlink-domain` with [`nvlink-domain`](https://github.com/dsx-ai-factory/infra-controller/blob/v2.5.0/docs/manuals/nico-admin-cli/commands/nvlink-domain/nvlink-domain.md) for `create`, `show`, and `delete`. For `create`, replace each tray BMC MAC address with a position. Repeat `--member RACK_INDEX:SLOT_INDEX:TYPE` for each tray. Rack indexes start at zero. Use `Compute` or `Switch` exactly as shown. After `delete`, check `show` with the declaration ID before reusing positions. They remain reserved until the declaration disappears. [#9111](https://github.com/dsx-ai-factory/infra-controller/pull/9111), [#9652](https://github.com/dsx-ai-factory/infra-controller/pull/9652)
+
+**SPDM attestation.** Replace `attestation spdm list` with `attestation spdm machines list` for fleet status. The machine-level `get` and `cancel` commands are gone. Under `attestation spdm`, use these [job commands](../../docs/design/attestation/spdm-jobs.md) instead. [#7664](https://github.com/dsx-ai-factory/infra-controller/pull/7664)
+
+- Find a job with `job list`. The required `--selector` accepts `in-progress`, `failed`, `passed`, or `waived`.
+- Inspect its device results with `job get` and the job ID.
+- To stop a run, choose the outcome explicitly. Use `job fail` to request failure or `job waive` to request a waiver. Both take a job ID and affect every retained device in the job, including devices with completed results.
+
 ### Direct RMS Admin CLI commands removed
 
 The Admin CLI no longer accepts the `rms` group or its `inventory`, `power-state`, and `firmware-inventory` commands. Remove these options and use the [Core API connection settings](../../docs/manuals/nico-admin-cli.md#connecting-to-nico-api) instead. [#8989](https://github.com/dsx-ai-factory/infra-controller/pull/8989)
