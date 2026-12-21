@@ -645,7 +645,16 @@ fi
 section "ClusterIssuers"
 # vault-nico-issuer (Vault PKI) exists only while NICo is integrated with
 # Vault; with --skip-vault, site-issuer signs the service certificates instead.
-_ISSUERS=(selfsigned-bootstrap site-issuer)
+# selfsigned-bootstrap issues a generated site-root, not a supplied one: a
+# Secret that cert-manager did not issue (certManager.siteRoot.create false).
+_ISSUERS=(site-issuer)
+_SITE_ROOT=$(kc get secret site-root -n "${CERT_MANAGER_NS}" \
+  -o jsonpath='{.metadata.name}/{.metadata.annotations.cert-manager\.io/certificate-name}' || true)
+if [[ "${_SITE_ROOT}" == "site-root/" ]]; then
+  skip "clusterissuer/selfsigned-bootstrap: supplied site-root"
+else
+  _ISSUERS+=(selfsigned-bootstrap)
+fi
 if [[ "${_VAULT_INTEGRATED}" == "true" ]]; then
   _ISSUERS+=(vault-nico-issuer)
 else
