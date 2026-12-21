@@ -22,7 +22,9 @@ func TestAPINetworkSegmentGetAllRequest_Validate(t *testing.T) {
 	}{
 		{"site only", APINetworkSegmentGetAllRequest{SiteID: siteID}, false},
 		{"HostInband type", APINetworkSegmentGetAllRequest{SiteID: siteID, Type: cutil.GetPtr(APINetworkSegmentTypeHostInband)}, false},
-		{"Tenant type", APINetworkSegmentGetAllRequest{SiteID: siteID, Type: cutil.GetPtr(APINetworkSegmentTypeTenant)}, false},
+		{"Admin type", APINetworkSegmentGetAllRequest{SiteID: siteID, Type: cutil.GetPtr(APINetworkSegmentTypeAdmin)}, false},
+		{"Underlay type", APINetworkSegmentGetAllRequest{SiteID: siteID, Type: cutil.GetPtr(APINetworkSegmentTypeUnderlay)}, false},
+		{"Tenant type is not listed", APINetworkSegmentGetAllRequest{SiteID: siteID, Type: cutil.GetPtr(APINetworkSegmentType("Tenant"))}, true},
 		{"missing site", APINetworkSegmentGetAllRequest{}, true},
 		{"invalid site", APINetworkSegmentGetAllRequest{SiteID: "not-a-uuid"}, true},
 		{"empty type", APINetworkSegmentGetAllRequest{SiteID: siteID, Type: cutil.GetPtr(APINetworkSegmentType(""))}, true},
@@ -44,7 +46,7 @@ func TestAPINetworkSegmentType_ToProto(t *testing.T) {
 		in   APINetworkSegmentType
 		want corev1.NetworkSegmentType
 	}{
-		{"tenant", APINetworkSegmentTypeTenant, corev1.NetworkSegmentType_TENANT},
+		{"tenant is not listed", "Tenant", corev1.NetworkSegmentType(-1)},
 		{"admin", APINetworkSegmentTypeAdmin, corev1.NetworkSegmentType_ADMIN},
 		{"underlay", APINetworkSegmentTypeUnderlay, corev1.NetworkSegmentType_UNDERLAY},
 		{"host inband", APINetworkSegmentTypeHostInband, corev1.NetworkSegmentType_HOST_INBAND},
@@ -64,7 +66,7 @@ func TestAPINetworkSegmentType_FromProto(t *testing.T) {
 		in   corev1.NetworkSegmentType
 		want APINetworkSegmentType
 	}{
-		{"tenant", corev1.NetworkSegmentType_TENANT, APINetworkSegmentTypeTenant},
+		{"tenant is not listed", corev1.NetworkSegmentType_TENANT, APINetworkSegmentTypeUnknown},
 		{"admin", corev1.NetworkSegmentType_ADMIN, APINetworkSegmentTypeAdmin},
 		{"underlay", corev1.NetworkSegmentType_UNDERLAY, APINetworkSegmentTypeUnderlay},
 		{"host inband", corev1.NetworkSegmentType_HOST_INBAND, APINetworkSegmentTypeHostInband},
@@ -79,37 +81,52 @@ func TestAPINetworkSegmentType_FromProto(t *testing.T) {
 	}
 }
 
-var networkSegmentStatusCases = []struct {
-	name  string
-	api   APINetworkSegmentStatus
-	proto corev1.TenantState
-}{
-	{"provisioning", APINetworkSegmentStatusProvisioning, corev1.TenantState_PROVISIONING},
-	{"ready", APINetworkSegmentStatusReady, corev1.TenantState_READY},
-	{"configuring", APINetworkSegmentStatusConfiguring, corev1.TenantState_CONFIGURING},
-	{"terminating", APINetworkSegmentStatusTerminating, corev1.TenantState_TERMINATING},
-	{"terminated", APINetworkSegmentStatusTerminated, corev1.TenantState_TERMINATED},
-	{"failed", APINetworkSegmentStatusFailed, corev1.TenantState_FAILED},
-	{"dpu reprovisioning", APINetworkSegmentStatusDpuReprovisioning, corev1.TenantState_DPU_REPROVISIONING},
-	{"host reprovisioning", APINetworkSegmentStatusHostReprovisioning, corev1.TenantState_HOST_REPROVISIONING},
-	{"updating", APINetworkSegmentStatusUpdating, corev1.TenantState_UPDATING},
-	{"invalid", APINetworkSegmentStatusInvalid, corev1.TenantState_INVALID},
-	{"repairing", APINetworkSegmentStatusRepairing, corev1.TenantState_REPAIRING},
-}
-
 func TestAPINetworkSegmentStatus_FromProto(t *testing.T) {
-	for _, tt := range networkSegmentStatusCases {
+	tests := []struct {
+		name  string
+		proto corev1.TenantState
+		want  APINetworkSegmentStatus
+	}{
+		{"provisioning", corev1.TenantState_PROVISIONING, APINetworkSegmentStatusProvisioning},
+		{"ready", corev1.TenantState_READY, APINetworkSegmentStatusReady},
+		{"terminating reads as deleting", corev1.TenantState_TERMINATING, APINetworkSegmentStatusDeleting},
+		{"state Core does not report for segments", corev1.TenantState_CONFIGURING, APINetworkSegmentStatusUnknown},
+		{"unknown", corev1.TenantState(99), APINetworkSegmentStatusUnknown},
+	}
+	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			var got APINetworkSegmentStatus
+			got := APINetworkSegmentStatusReady
 			got.FromProto(tt.proto)
-			assert.Equal(t, tt.api, got)
+			assert.Equal(t, tt.want, got)
 		})
 	}
-	t.Run("unknown", func(t *testing.T) {
-		got := APINetworkSegmentStatusReady
-		got.FromProto(corev1.TenantState(99))
-		assert.Equal(t, APINetworkSegmentStatusUnknown, got)
-	})
+}
+
+func TestAPINetworkSegmentGetAllRequest_ToProto(t *testing.T) {
+	tests := []struct {
+		name string
+		req  APINetworkSegmentGetAllRequest
+		want []corev1.NetworkSegmentType
+	}{
+		{
+			"no type lists every type but Tenant",
+			APINetworkSegmentGetAllRequest{},
+			[]corev1.NetworkSegmentType{corev1.NetworkSegmentType_ADMIN, corev1.NetworkSegmentType_UNDERLAY, corev1.NetworkSegmentType_HOST_INBAND},
+		},
+		{
+			"requested type only",
+			APINetworkSegmentGetAllRequest{Type: cutil.GetPtr(APINetworkSegmentTypeHostInband)},
+			[]corev1.NetworkSegmentType{corev1.NetworkSegmentType_HOST_INBAND},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := tt.req.ToProto()
+			assert.Equal(t, tt.want, got.GetSegmentTypes())
+			assert.Nil(t, got.Name)
+			assert.Nil(t, got.TenantOrgId)
+		})
+	}
 }
 
 func TestNewAPINetworkSegment(t *testing.T) {
@@ -144,11 +161,11 @@ func TestNewAPINetworkSegment(t *testing.T) {
 			"unbound segment without prefixes",
 			&corev1.NetworkSegment{
 				Id:     &corev1.NetworkSegmentId{Value: "seg-2"},
-				Config: &corev1.NetworkSegmentConfig{SegmentType: corev1.NetworkSegmentType_TENANT},
+				Config: &corev1.NetworkSegmentConfig{SegmentType: corev1.NetworkSegmentType_ADMIN},
 			},
 			&APINetworkSegment{
 				ID:       "seg-2",
-				Type:     APINetworkSegmentTypeTenant,
+				Type:     APINetworkSegmentTypeAdmin,
 				Prefixes: []string{},
 				Status:   APINetworkSegmentStatusProvisioning,
 			},

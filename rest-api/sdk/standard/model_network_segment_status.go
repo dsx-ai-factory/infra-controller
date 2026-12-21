@@ -24,33 +24,17 @@ type NetworkSegmentStatus string
 
 // List of NetworkSegmentStatus
 const (
-	NETWORKSEGMENTSTATUS_PROVISIONING        NetworkSegmentStatus = "Provisioning"
-	NETWORKSEGMENTSTATUS_READY               NetworkSegmentStatus = "Ready"
-	NETWORKSEGMENTSTATUS_CONFIGURING         NetworkSegmentStatus = "Configuring"
-	NETWORKSEGMENTSTATUS_TERMINATING         NetworkSegmentStatus = "Terminating"
-	NETWORKSEGMENTSTATUS_TERMINATED          NetworkSegmentStatus = "Terminated"
-	NETWORKSEGMENTSTATUS_FAILED              NetworkSegmentStatus = "Failed"
-	NETWORKSEGMENTSTATUS_DPU_REPROVISIONING  NetworkSegmentStatus = "DpuReprovisioning"
-	NETWORKSEGMENTSTATUS_HOST_REPROVISIONING NetworkSegmentStatus = "HostReprovisioning"
-	NETWORKSEGMENTSTATUS_UPDATING            NetworkSegmentStatus = "Updating"
-	NETWORKSEGMENTSTATUS_INVALID             NetworkSegmentStatus = "Invalid"
-	NETWORKSEGMENTSTATUS_REPAIRING           NetworkSegmentStatus = "Repairing"
-	NETWORKSEGMENTSTATUS_UNKNOWN             NetworkSegmentStatus = "Unknown"
+	NETWORKSEGMENTSTATUS_PROVISIONING NetworkSegmentStatus = "Provisioning"
+	NETWORKSEGMENTSTATUS_READY        NetworkSegmentStatus = "Ready"
+	NETWORKSEGMENTSTATUS_DELETING     NetworkSegmentStatus = "Deleting"
+	NETWORKSEGMENTSTATUS_UNKNOWN      NetworkSegmentStatus = "Unknown"
 )
 
 // All allowed values of NetworkSegmentStatus enum
 var AllowedNetworkSegmentStatusEnumValues = []NetworkSegmentStatus{
 	"Provisioning",
 	"Ready",
-	"Configuring",
-	"Terminating",
-	"Terminated",
-	"Failed",
-	"DpuReprovisioning",
-	"HostReprovisioning",
-	"Updating",
-	"Invalid",
-	"Repairing",
+	"Deleting",
 	"Unknown",
 }
 
