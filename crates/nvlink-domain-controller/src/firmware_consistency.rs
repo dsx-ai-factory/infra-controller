@@ -133,11 +133,12 @@ fn evidence_from_inventory(
         let Some(name) = component.name.as_deref() else {
             continue;
         };
+        // Trim only to detect a blank version; keep the reported value as is, so
+        // "1" and "1 " stay distinct.
         let version = component
             .version
             .as_deref()
-            .map(str::trim)
-            .filter(|version| !version.is_empty());
+            .filter(|version| !version.trim().is_empty());
         let Some(version) = version else {
             if name == NVOS {
                 return Evidence::Unreadable;
@@ -606,6 +607,11 @@ mod tests {
                         member(None, Some("9")),
                     ]),
                     expect: versions(&[("NVOS", "1")]),
+                },
+                Check {
+                    scenario: "versions are kept as reported, whitespace included",
+                    input: Ok(vec![member(Some("NVOS"), Some("1 "))]),
+                    expect: versions(&[("NVOS", "1 ")]),
                 },
                 Check {
                     scenario: "repeated name with the same version",
