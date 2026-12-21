@@ -10,6 +10,13 @@ metadata:
     app: keycloak
 spec:
   replicas: 1
+  # Keycloak migrates its database on start and does not support an older version
+  # running against the migrated schema, so the old pod stops before the new one
+  # starts. The explicit null lets `kubectl apply` drop the rollingUpdate defaults
+  # an existing Deployment carries, which Recreate rejects.
+  strategy:
+    type: Recreate
+    rollingUpdate: null
   selector:
     matchLabels:
       app: keycloak
@@ -22,17 +29,20 @@ spec:
         - name: image-pull-secret
       containers:
         - name: keycloak
-          image: quay.io/keycloak/keycloak:24.0
+          image: quay.io/keycloak/keycloak:26.8.3
           args:
             - start-dev
             - --import-realm
           ports:
             - containerPort: 8080
               name: http
+            # Keycloak serves /health and /metrics on the management port, not on http.
+            - containerPort: 9000
+              name: management
           env:
-            - name: KEYCLOAK_ADMIN
+            - name: KC_BOOTSTRAP_ADMIN_USERNAME
               value: "admin"
-            - name: KEYCLOAK_ADMIN_PASSWORD
+            - name: KC_BOOTSTRAP_ADMIN_PASSWORD
               value: "admin"
             - name: KC_DB
               value: "postgres"
@@ -56,13 +66,13 @@ spec:
           readinessProbe:
             httpGet:
               path: /health/ready
-              port: 8080
+              port: management
             initialDelaySeconds: 30
             periodSeconds: 10
           livenessProbe:
             httpGet:
               path: /health/live
-              port: 8080
+              port: management
             initialDelaySeconds: 60
             periodSeconds: 30
       volumes:

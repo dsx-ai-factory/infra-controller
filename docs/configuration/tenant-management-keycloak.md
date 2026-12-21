@@ -145,15 +145,20 @@ kubectl -n nico-rest exec -it deployment/keycloak -- bash
 
 Omitting `--password` makes `kcadm` prompt for it, which keeps the value out of the
 process arguments and the shell history of a pod other operators can also exec into. The
-bundled instance uses `admin`. To script the login instead, pass the password on stdin
-rather than as an argument:
+bundled instance uses `admin`. To script the login instead, set `KC_CLI_PASSWORD` for that
+one command rather than passing the password as an argument. The Keycloak container holds
+the bootstrap admin password in `KC_BOOTSTRAP_ADMIN_PASSWORD`, which is the admin password
+until an operator changes it:
 
 ```bash
-/opt/keycloak/bin/kcadm.sh config credentials \
-  --server http://localhost:8080 --realm master --user admin <<'EOF'
-admin
-EOF
+KC_CLI_PASSWORD="$KC_BOOTSTRAP_ADMIN_PASSWORD" /opt/keycloak/bin/kcadm.sh config credentials \
+  --server http://localhost:8080 --realm master --user admin
 ```
+
+`kcadm` does not read a password from stdin, so a heredoc or a pipe fails with
+`Console is not active, but password is required`. Use the prompt or `KC_CLI_PASSWORD`. Do not export
+`KC_CLI_PASSWORD` in the pod shell, because `kcadm.sh set-password` reads the same variable
+as the new password and then sets it without prompting.
 
 The admin console is an alternative for operators who prefer a UI. The bundled instance
 publishes no ingress, so reach it with
@@ -217,7 +222,7 @@ json.dump({
 **Option B, a human user.** The bundled realm ships no human users, so create one, set
 `oidc_id`, and assign the role.
 
-Keycloak 24 enables the declarative user profile with `unmanagedAttributePolicy` set to
+Keycloak enables the declarative user profile with `unmanagedAttributePolicy` set to
 `DISABLED`, so `oidc_id` is not a recognized attribute and a request setting it is
 accepted while the value is discarded. Allow it in the admin context once per realm
 before creating any user:
@@ -230,7 +235,7 @@ before creating any user:
 `ADMIN_EDIT` keeps the attribute writable through the admin API while leaving it out of
 end-user profile forms, which is the policy Keycloak recommends over `ENABLED`.
 
-Keycloak 24's default user profile requires `email`, `firstName`, and `lastName`, and the
+Keycloak's default user profile requires `email`, `firstName`, and `lastName`, and the
 password grant fails with `invalid_grant` and the description `Account is not fully set up`
 when any one of them is unset.
 Read the realm's own list rather than trusting this one, since a customized profile can
@@ -269,7 +274,13 @@ process list of a pod other operators can exec into:
   --username tenant-admin@acme-corp.example
 ```
 
-`kcadm` also reads the value from stdin, so a heredoc works when onboarding is scripted.
+When onboarding is scripted, set `KC_CLI_PASSWORD` to the new password for that one
+command. `kcadm` does not read it from a heredoc or a pipe:
+
+```bash
+KC_CLI_PASSWORD="$(cat /path/to/tenant-password)" /opt/keycloak/bin/kcadm.sh set-password -r nico \
+  --username tenant-admin@acme-corp.example
+```
 
 `set-password` sets a permanent password. Adding `--temporary` would leave an
 `UPDATE_PASSWORD` required action and fail the same way.
@@ -280,12 +291,13 @@ with `oidc_id` present, which also proves the policy change above took effect:
 ```bash
 /opt/keycloak/bin/kcadm.sh get users -r nico \
   -q username=tenant-admin@acme-corp.example \
-  --fields id,username,email,firstName,lastName,enabled,requiredActions,attributes
+  --fields 'id,username,email,firstName,lastName,enabled,requiredActions,attributes(*)'
 ```
 
 `kcadm` omits fields that are unset, so read this by what is missing: `email`,
-`firstName`, `lastName`, and `attributes` all have to appear. An empty `requiredActions`
-does not on its own mean the account can authenticate.
+`firstName`, `lastName`, and `oidc_id` under `attributes` all have to appear. Keep the
+`(*)`: a bare `attributes` prints an empty object even when `oidc_id` is set. An empty
+`requiredActions` does not on its own mean the account can authenticate.
 
 Any value for `oidc_id` works as long as it is unique within the realm and stable for
 the life of the user. Changing it later makes NICo treat the login as a new user.
@@ -758,8 +770,11 @@ command, and reopen the TUI to load the new token.
 | `client.session.max.lifespan` | Maximum session duration, even when refreshes continue |
 
 With no per-client override, Keycloak uses any realm-wide client timeouts, or the
-realm SSO timeouts if no realm-wide client values are set. The realm's SSO session can
-end sooner than the client's session settings. Check
+realm SSO timeouts if no realm-wide client values are set. A client override cannot
+exceed the realm's SSO timeouts. Keycloak rejects a `client.session.idle.timeout` above
+`ssoSessionIdleTimeout` with `Client session idle timeout cannot exceed realm SSO session
+idle timeout`. It rejects a `client.session.max.lifespan` above `ssoSessionMaxLifespan`
+with `Client session max lifespan cannot exceed realm SSO session max lifespan`. Check
 [the realm settings](#check-the-current-values) before extending a client override.
 Extending the realm's session affects every client in the realm.
 
@@ -810,7 +825,11 @@ realm loses them.
 
 The bundled Keycloak imports `helm-prereqs/keycloak/realm-configmap.yaml` with
 `--import-realm`, which imports only a realm that does not already exist. **Editing that
-file and re-running `setup.sh` does not change an existing realm.** To fold a Tenant org
+file and re-running `setup.sh` does not change an existing realm.** Separately from the
+import, `setup.sh` assigns the `service_account` and `kc-admin-api` client scopes to the
+clients of an existing realm after the rollout. See
+[Bundled Keycloak Major Version Upgrade](../manuals/upgrade.md#bundled-keycloak-major-version-upgrade).
+To fold a Tenant org
 into the reproducible baseline, add its roles and identities to the file and re-import
 from a clean state:
 
@@ -844,8 +863,8 @@ authentication inactive, so confirm Keycloak is ready first.
 | Symptom | Cause | Resolution |
 |---------|-------|-----------|
 | `401 Invalid authorization token in request` | Token `iss` is not `<externalBaseURL>/realms/<realm>`. Usually a token fetched over a port-forward, where Keycloak stamped the forwarded hostname instead | Decode the payload and compare `iss` with the configured issuer, then fetch the token from a host that produces a matching value |
-| `nicocli login` fails with `authentication failed (HTTP 400, invalid_grant)` | `nicocli` intentionally omits the token endpoint's `error_description`, which can echo credentials. A Keycloak `LOGIN_ERROR` event with `error=resolve_required_actions` usually means `email`, `firstName`, or `lastName` is unset, all three of which Keycloak 24's default user profile requires. Any one of them is enough to cause it. The validation runs at authentication time, so `requiredActions` is empty and the Admin UI shows nothing wrong. A temporary password can also require account setup through an `UPDATE_PASSWORD` action that *is* recorded | Check recent login events with `kubectl -n nico-rest logs -l app=keycloak -c keycloak --since=10m` and find the `LOGIN_ERROR` for the failed login. `error=invalid_user_credentials` points to the username or password; `error=resolve_required_actions` points to account setup. For account setup, read the affected account with `kcadm.sh get users -r nico -q 'username=<affected-username>' -q exact=true --fields id,username,email,firstName,lastName,requiredActions`, replacing `<affected-username>` with the username used for the failed login. Confirm the returned username, then check whether `email`, `firstName`, or `lastName` is absent; `kcadm` omits unset fields. `emailVerified: true` does not mean `email` is set. Fill them in with `kcadm.sh update users/<id> -r nico`, using the returned ID and checking `kcadm.sh get users/profile -r nico` for customized required fields. Clear `requiredActions` only if it is non-empty |
-| `401 Failed to retrieve or create user record, DB error` on a human user's first request, with a valid token | The `oidc_id` claim is empty because the attribute was discarded, and NICo rejects an empty user key rather than creating a row. Keycloak 24 defaults `unmanagedAttributePolicy` to `DISABLED` | Set the policy to `ADMIN_EDIT`, re-set `oidc_id` on the user, then decode the token and confirm the claim is present |
+| `nicocli login` fails with `authentication failed (HTTP 400, invalid_grant)` | `nicocli` intentionally omits the token endpoint's `error_description`, which can echo credentials. A Keycloak `LOGIN_ERROR` event with `error=resolve_required_actions` usually means `email`, `firstName`, or `lastName` is unset, all three of which Keycloak's default user profile requires. Any one of them is enough to cause it. A wrong username or password fails with the same message, because Keycloak answers both with HTTP `400` and `invalid_grant`. The validation runs at authentication time, so `requiredActions` is empty and the Admin UI shows nothing wrong. A temporary password can also require account setup through an `UPDATE_PASSWORD` action that *is* recorded | Check recent login events with `kubectl -n nico-rest logs -l app=keycloak -c keycloak --since=10m` and find the `LOGIN_ERROR` for the failed login. `error=invalid_user_credentials` points to the username or password; `error=resolve_required_actions` points to account setup. For account setup, read the affected account with `kcadm.sh get users -r nico -q 'username=<affected-username>' -q exact=true --fields id,username,email,firstName,lastName,requiredActions`, replacing `<affected-username>` with the username used for the failed login. Confirm the returned username, then check whether `email`, `firstName`, or `lastName` is absent; `kcadm` omits unset fields. `emailVerified: true` does not mean `email` is set. Fill them in with `kcadm.sh update users/<id> -r nico`, using the returned ID and checking `kcadm.sh get users/profile -r nico` for customized required fields. Clear `requiredActions` only if it is non-empty |
+| `401 Failed to retrieve or create user record, DB error` on a human user's first request, with a valid token | The `oidc_id` claim is empty because the attribute was discarded, and NICo rejects an empty user key rather than creating a row. Keycloak defaults `unmanagedAttributePolicy` to `DISABLED` | Set the policy to `ADMIN_EDIT`, re-set `oidc_id` on the user, then decode the token and confirm the claim is present |
 | `401 invalid_client` from a token request | The client does not exist in the realm, or its secret differs | List what exists with `kcadm.sh get clients -r nico --fields clientId`, then create the Tenant's identity if it is missing |
 | `403 Requested organization not found in token claims` | The token holds no role for the `{org}` in the request path. Either a case mismatch, or the token belongs to an identity with no role in that org | Use the lowercase org name in the path and in `api.org`, and log in as an identity holding a role in that org. See [Pointing `nicocli` at the Tenant Org](#pointing-nicocli-at-the-tenant-org) |
 | `403 User does not have any roles assigned` | No realm role parsed into an org. Usually a role name without exactly one colon | Check `realm_access.roles` in the decoded token |

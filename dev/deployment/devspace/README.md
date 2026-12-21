@@ -54,6 +54,8 @@ By default this script assumes an empty cluster and will idempotently:
 
 It is safe to re-run. It uses `helm upgrade --install`, `kubectl apply`, and Vault checks before writing mounts/roles/secrets.
 
+The bootstrap script deploys Keycloak `26.8.3`, which migrates an existing `keycloak` database one way on its first start. To keep a database that Keycloak `24.0` used, back it up and record each identity provider's domain before running the bootstrap script, as [Step 4 of the Kustomize install guide](../../../rest-api/deploy/INSTALLATION.md#step-4--deploy-keycloak) describes. Skip `kubectl apply -k` in Step 4 and let the bootstrap script deploy Keycloak, then follow Step 4 after the rollout to restore the domains and assign the client scopes in the existing realm. A new database needs none of this.
+
 The bootstrap script is responsible for cluster-facing dependencies and generated wiring only. The repo deploy step does not install PostgreSQL, Vault, cert-manager, Temporal, or Keycloak.
 
 After deployment, DevSpace replaces the chart's DHCP address placeholders with

@@ -281,6 +281,8 @@ nico-rest-api:
       clientID: "nico-api"
 ```
 
+`setup.sh` still deploys the bundled Keycloak with this option, because `keycloak.enabled` is `true`. It assigns client scopes in the bundled `nico` realm only. Your own Keycloak needs the client scopes that [Client Scopes in an Existing Realm](../manuals/upgrade.md#client-scopes-in-an-existing-realm) lists.
+
 **Option 2: Disable Keycloak and use a generic OIDC issuer**
 
 ```yaml
@@ -293,7 +295,7 @@ nico-rest-api:
         audience: "nico-api"
 ```
 
-When `keycloak.enabled: false`, the Keycloak deployment is still created by `setup.sh`, but `nico-rest-api` will not use it for token validation.
+When `keycloak.enabled: false`, `setup.sh` skips the Keycloak phase, so it deploys no Keycloak.
 
 #### Optional: Expose NICo REST over TLS with Ingress
 

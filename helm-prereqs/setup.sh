@@ -2951,6 +2951,9 @@ if [[ "${_KC_ENABLED}" == "true" ]]; then
             KEYCLOAK_DB_PASSWORD_SECRET_NAME KEYCLOAK_DB_PASSWORD_SECRET_KEY
     fi
 
+    # The realm and the client for the client scope step in keycloak/setup.sh.
+    _set_keycloak_scope_target "${SCRIPT_DIR}/values/nico-rest.yaml"
+
     _recheck_db_cutover keycloak "${_KEYCLOAK_USE_HA_POSTGRES}"
     "${SCRIPT_DIR}/keycloak/setup.sh"
     _record_db_location keycloak "${_KEYCLOAK_USE_HA_POSTGRES}"
