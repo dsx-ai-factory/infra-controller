@@ -74,9 +74,10 @@ func RedactSecrets(payload []byte, fields []string) (redacted []byte, secretsJSO
 }
 
 // MergeSecrets overlays the secret fields back into a redacted payload, undoing
-// RedactSecrets. The site calls it after decryption, immediately before the
-// gRPC call. An empty secretsJSON returns redacted unchanged; otherwise both
-// arguments must be JSON objects.
+// RedactSecrets. The site calls it on a request after decryption, immediately
+// before the gRPC call; the cloud calls it on a response after decryption,
+// before decoding it. An empty secretsJSON returns redacted unchanged;
+// otherwise both arguments must be JSON objects.
 func MergeSecrets(redacted []byte, secretsJSON []byte) ([]byte, error) {
 	if len(secretsJSON) == 0 {
 		return redacted, nil

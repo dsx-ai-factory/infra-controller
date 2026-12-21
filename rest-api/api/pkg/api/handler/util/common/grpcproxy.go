@@ -52,8 +52,7 @@ func ExecuteCoreGRPC(
 	secretKey string,
 	secretFields ...string,
 ) *cutil.APIError {
-	workflowID := fmt.Sprintf("core-grpc-%s-%s", path.Base(fullMethod), uuid.NewString())
-	return executeGRPCProxy(ctx, stc, grpcproxy.Core, fullMethod, req, resp, workflowID, temporalEnums.WORKFLOW_ID_CONFLICT_POLICY_UNSPECIFIED, secretKey, secretFields, nil)
+	return ExecuteCoreGRPCWithResponseSecrets(ctx, stc, fullMethod, req, resp, secretKey, secretFields, nil)
 }
 
 // ExecuteCoreGRPCWithResponseSecrets behaves like ExecuteCoreGRPC and also
