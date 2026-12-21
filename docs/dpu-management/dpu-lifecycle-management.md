@@ -425,7 +425,9 @@ Key fields to check in the output:
 - **Last seen**: when the DPU last reported to NICo. A stale timestamp suggests the DPU agent has crashed or the DPU is offline.
 - **State SLA**: if the host has been in its current state longer than the SLA, the output shows `In State > SLA: true` with the breach reason.
 
-Over REST, `nicocli` lists the DPU's health reports, one entry per report source:
+In v2.5.0, use the Core commands above. Builds with
+[DPU health reports over REST](https://github.com/dsx-ai-factory/infra-controller/pull/9496)
+also support the following `nicocli` command, which lists one entry per report source:
 
 ```bash
 nicocli dpu-machine health-report list --site-id <site-id> <dpu-machine-id>

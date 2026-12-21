@@ -225,7 +225,7 @@ Open `helm-prereqs/values/nico-core.yaml` and update the following values:
   | `sitename` | Short identifier matching `siteName` in `values.yaml` |
   | `initial_domain_name` | Base DNS domain for the site (e.g. `mysite.example.com`) |
   | `dhcp_servers` | List of DHCP server IPs reachable from bare-metal hosts, or `[]` |
-  | `ntp_servers` | IPv4 or IPv6 NTP addresses for BMC time setup, DHCP option 42 (IPv4 entries), and DPU-local DHCPv6 option 56 (IPv6 entries). If this list has no IPv4 address, Kea DHCPv4 needs at least one reachable IPv4 NTP address in `nico-dhcp.config.kea.hookParameters.ntpServer`. |
+  | `ntp_servers` | Use IPv4 addresses for BMC time setup and DHCP option 42. In v2.5.0, an IPv6 entry prevents Core from loading the configuration. See [NTP for DHCP clients](../provisioning/ip-and-network-configuration.md#configure-ntp-for-dhcp-clients) for IPv6 options. If this list has no IPv4 address, Kea DHCPv4 needs at least one reachable IPv4 NTP address in `nico-dhcp.config.kea.hookParameters.ntpServer`. |
   | `site_fabric_prefixes` | CIDRs that are part of the site fabric. Under mutual isolation, ETV uses these CIDRs for its isolation ACL and omitted `site_fabric_null_routes` inherits them for FNN blackholes |
   | `site_fabric_null_routes` | Optional FNN isolation CIDRs. Omit to inherit `site_fabric_prefixes`. Set `[]` to install no null routes |
   | `deny_prefixes` | CIDRs instances must not reach (OOB, control plane, management) |
@@ -415,7 +415,7 @@ Kea DHCPv4 and DPU-local DHCPv4 both advertise the IPv4 addresses in `siteConfig
 
 Enterprise NTP server IPs in `siteConfig.ntp_servers` continue to be used for BMC pre-ingestion time sync independently of `nico-ntp`.
 
-The DPU-local server prefers valid IPv6 entries in `siteConfig.ntp_servers` for DHCPv6 option 56. When none are configured, provide the service-discovered fallback through reachable IPv6 NTP addresses under `unbound.localData` for the NTP hostname baked into the agent (`carbide-ntp.forge` by default). The Unbound chart emits IPv6 entries as AAAA records. Without an AAAA record, there is no service-discovered IPv6 NTP fallback; configured IPv6 entries and the independent IPv4 NTP path remain available.
+For DPU-local DHCPv6 option 56 in v2.5.0, configure reachable IPv6 NTP addresses under `unbound.localData` for the NTP hostname baked into the agent (`carbide-ntp.forge` by default). The Unbound chart emits IPv6 entries as AAAA records. With [IPv6 NTP support](https://github.com/dsx-ai-factory/infra-controller/pull/8352) in both Core and the DPU agent, valid IPv6 entries in `siteConfig.ntp_servers` take precedence over these records.
 </Note>
 
 Edit `helm-prereqs/values/metallb-config.yaml`--this file ships pre-populated with example values. Replace all values labeled `# EXAMPLE` with your site-specific configuration before running `setup.sh`.

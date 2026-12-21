@@ -48,6 +48,16 @@ HTTP 202 means the device-facing power operation returned success to Core. The R
 
 The REST Machine inventory contains hosts. A DPU ID normally returns HTTP 404 from the Machine power endpoint. Substituting the host ID targets the host.
 
+<Warning>
+In v2.5.0, the DPU Machine REST API lacks both power control and health
+reports. A Site operator with direct Core access can use
+[`bmc-machine admin-power-control`](https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/bmc-machine/bmc-machine-admin-power-control.md)
+with the DPU's own Core machine ID for a graceful or forced restart.
+Check [DPU health through Core](../dpu-management/dpu-lifecycle-management.md#investigating-unhealthy-dpus).
+</Warning>
+
+The REST examples below require [DPU power and health support](https://github.com/dsx-ai-factory/infra-controller/pull/9496).
+
 To restart a DPU through REST, use the DPU Machine power operation with the DPU's Machine ID and the ID of its Site. The action applies to the DPU only, but it can interrupt the host Machine's network through this DPU while the DPU restarts.
 
 ```bash
@@ -72,8 +82,6 @@ nicocli dpu-machine health-report list \
 Watch the `forge-dpu-agent` entry. Core updates its `observedAt` each time it receives a report from the DPU, so `observedAt` stops advancing while the DPU is down and advances again once the DPU is back and reporting. If the DPU stays silent past Core's threshold (5 minutes by default) and its last report had no alerts, Core may replace the entry once with a `HeartbeatTimeout` alert stamped with the time Core wrote it. The DPU is healthy when its `forge-dpu-agent` `observedAt` is advancing and no entry has alerts.
 
 An advancing `observedAt` shows that the DPU is reporting, not that it restarted. If a request times out, Core may already have sent the command. Before sending another request, check whether `observedAt` stopped advancing after your request.
-
-A Site operator with [direct Core API access](../manuals/nico-admin-cli.md) can use [`nico-admin-cli bmc-machine admin-power-control`](https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/bmc-machine/bmc-machine-admin-power-control.md). Specify the DPU's own Core machine ID and choose a graceful or forced restart.
 
 ## Handle a refused restart
 

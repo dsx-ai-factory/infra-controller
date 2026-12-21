@@ -74,6 +74,11 @@ replace the generic proxy's key management.
 
 ## Device login overrides for tray power control
 
+In v2.5.0, omit `deviceCredentialOverrides` from single and batch tray
+power requests. They use configured credentials. Tray firmware updates
+support device overrides in v2.5.0. The power operations below require
+[tray power credential overrides](https://github.com/dsx-ai-factory/infra-controller/pull/10289).
+
 Provider admins can supply `deviceCredentialOverrides` to
 [`PATCH /v2/org/{org}/nico/tray/{id}/power`](api:PATCH/v2/org/:org/nico/tray/:id/power) or
 [`PATCH /v2/org/{org}/nico/tray/power`](api:PATCH/v2/org/:org/nico/tray/power)

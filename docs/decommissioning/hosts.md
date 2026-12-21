@@ -28,9 +28,13 @@ This procedure uses `nico-admin-cli` against the Core gRPC API.
 
 ## Start decommissioning
 
-Start decommissioning from `Ready` whenever possible. If an unassigned host is
-stuck in another state, you can request decommissioning when the host meets the
-prerequisites. A host in `ForceDeletion` is ineligible.
+In v2.5.0, release any attached Instance and wait for the host to return to
+`Ready`. Core returns `FailedPrecondition` if an Instance is still attached or
+the host is in any other state, including `Decommissioning`.
+
+With [early takeover support](https://github.com/dsx-ai-factory/infra-controller/pull/9730),
+you can also request decommissioning for an unassigned host stuck outside
+`Ready` if it meets the prerequisites. A host in `ForceDeletion` is ineligible.
 
 Check `nico-admin-cli -a <api-url> managed-host reset list` before starting.
 A reset with `Started At` shown as `Not Started` can still interrupt
@@ -63,9 +67,11 @@ nico-admin-cli -a <api-url> managed-host decommission <host-machine-id>
 ```
 
 **Expected result**: The command returns after Core accepts the request. Monitor the host until it
-enters `Decommissioning`. Repeating the command while the host is in
+enters `Decommissioning`.
+
+On builds with early takeover support, repeating the command during
 `Decommissioning`, including `Decommissioned`, preserves the current step.
-A new request from `Failed` starts again at `SuppressingSiteExplorer`.
+On those builds, a new request from `Failed` starts again at `SuppressingSiteExplorer`.
 
 ## Monitor decommissioning
 
