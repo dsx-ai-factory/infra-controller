@@ -1708,6 +1708,8 @@ GRUB_CMDLINE_LINUX_DEBUG="${GRUB_CMDLINE_LINUX} debug"' "quiet loglevel=3 $conso
 
 	check_grub_cmdline 'GRUB_CMDLINE_LINUX="quiet \
 loglevel=3"' "quiet loglevel=3 $consoles"
+	check_grub_cmdline 'GRUB_CMDLINE_LINUX="opt=\$(literal)"
+GRUB_CMDLINE_LINUX="$GRUB_CMDLINE_LINUX loglevel=3"' 'opt=$(literal) loglevel=3 '"$consoles"
 
 	export grub_marker="$grub_root/substitution-executed"
 	while IFS='|' read -r assignment expected_args; do
@@ -1756,19 +1758,30 @@ loglevel=3"' "quiet loglevel=3 $consoles"
 		"console=tty0 console=ttyS1,115200 -- console=d|serial|serial --speed=115200 --unit=1 --word=8 --parity=no --stop=1" \
 		"$(sh -ec '. "$1"; echo "$GRUB_CMDLINE_LINUX|$GRUB_TERMINAL|$GRUB_SERIAL_COMMAND"' sh "$grub_file")"
 
-	for invalid in 'GRUB_CMDLINE_LINUX="unfinished' 'GRUB_CMDLINE_LINUX="${GRUB_CMDLINE_LINUX:-quiet}"' \
-		'GRUB_TERMINAL=console; GRUB_CMDLINE_LINUX="quiet"' \
-		'GRUB_CMDLINE_LINUX="$(touch "$grub_marker")"
-GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX"
-GRUB_CMDLINE_LINUX="quiet"' \
-		"GRUB_CMDLINE_LINUX='foo=\"bar quiet'"; do
+	check_rejected_grub_assignment() {
+		local invalid=$1 diagnostic=${2-}
 		printf '%s\n' "$invalid" >"$grub_file"
 		if modify_grub_template 2>"$stderr_file"; then
 			fail "accepted invalid or unsupported assignment [$invalid]"
 		fi
 		[[ -s "$stderr_file" ]] || fail "no diagnostic for [$invalid]"
-		assert_eq "failed rewrite leaves original intact" "$invalid" "$(<"$grub_file")"
-	done
+		[[ -z $diagnostic ]] || assert_stderr_contains "$diagnostic"
+		cmp -s "$grub_file" <(printf '%s\n' "$invalid") || fail "failed rewrite changed [$invalid]"
+	}
+
+	check_rejected_grub_assignment 'GRUB_CMDLINE_LINUX="unfinished'
+	check_rejected_grub_assignment 'GRUB_CMDLINE_LINUX="${GRUB_CMDLINE_LINUX:-quiet}"'
+	check_rejected_grub_assignment 'GRUB_TERMINAL=console; GRUB_CMDLINE_LINUX="quiet"'
+	check_rejected_grub_assignment "GRUB_CMDLINE_LINUX='foo=\"bar quiet'"
+	check_rejected_grub_assignment 'GRUB_CMDLINE_LINUX="$(touch "$grub_marker")"
+GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX"
+GRUB_CMDLINE_LINUX="quiet"'
+	check_rejected_grub_assignment 'bootarg=intel_iommu=on
+GRUB_CMDLINE_LINUX="$(printf %s "$bootarg")"
+bootarg=intel_iommu=off
+GRUB_CMDLINE_LINUX="$GRUB_CMDLINE_LINUX loglevel=3"' 'lines 2 and 4'
+	check_rejected_grub_assignment 'GRUB_CMDLINE_LINUX="intel_iommu=on"
+GRUB_CMDLINE_LINUX="$(printf %s "$GRUB_CMDLINE_LINUX") loglevel=3"' 'lines 1 and 2'
 	[[ ! -e "$grub_marker" ]] || fail "evaluated a command substitution to resolve a GRUB reference"
 ) || fail "GRUB assignment rewrite failed"
 

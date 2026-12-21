@@ -1385,6 +1385,7 @@ function parse_grub_assignment() {
 	local value=$1
 	local -n words=$2
 	local -n body=$3
+	local -n substitution_count=$4
 	local suffix='^([[:blank:]]+#.*)?[[:blank:]]*$'
 	local single="^'([^']*)'${suffix#^}"
 	local plain="^([[:alnum:]_.,:/@%+=-]*)${suffix#^}"
@@ -1425,6 +1426,7 @@ function parse_grub_assignment() {
 			'$')
 				# Keep command substitutions opaque, including any nested quotes.
 				[[ ${value:i+1:1} == '(' ]] || return 1
+				((substitution_count+=1))
 				for ((end=i+2; end<${#value}; end++)); do
 					[[ ${value:end:1} == ')' ]] || continue
 					if sh -n <<< "x=${value:i:end-i+1}" 2>/dev/null; then
@@ -1488,6 +1490,7 @@ function preserve_grub_references() {
 function modify_grub_template() (
 	local grub_file candidate line next name value arg i number=0
 	local cmdline="" _ignored_body=""
+	local previous cmdline_substitutions=0 _ignored_substitutions=0
 	local -A position=()
 	local -a lines=() _ignored
 	local setting='(GRUB_CMDLINE_LINUX|GRUB_TERMINAL|GRUB_SERIAL_COMMAND)'
@@ -1511,8 +1514,9 @@ function modify_grub_template() (
 				echo "Unsupported conditional $name in /etc/default/grub at line $number" >&2
 				return 1
 			fi
-			if [[ $name == GRUB_CMDLINE_LINUX && -n ${position[$name]-} ]]; then
-				preserve_grub_references lines "${position[$name]}" "$number" "$cmdline" || return 1
+			previous=${position[$name]-}
+			if [[ $name == GRUB_CMDLINE_LINUX && -n $previous ]]; then
+				preserve_grub_references lines "$previous" "$number" "$cmdline" || return 1
 			fi
 			position[$name]=$number
 			while [[ $value == \"* && $value =~ $continuation ]] && ! sh -n <<< "x=$value" 2>/dev/null; do
@@ -1521,10 +1525,18 @@ function modify_grub_template() (
 				((number+=1))
 			done
 			if [[ $name == GRUB_CMDLINE_LINUX ]]; then
-				parse_grub_assignment "$value" args cmdline && continue
+				if parse_grub_assignment "$value" args cmdline cmdline_substitutions; then
+					# Combining assignments can move a command or remove a value it reads.
+					if [[ -n $previous ]] && ((cmdline_substitutions)); then
+						echo "Cannot combine $name assignments with command substitution in /etc/default/grub" \
+							"at lines $previous and ${position[$name]}" >&2
+						return 1
+					fi
+					continue
+				fi
 			else
 				# Only replace standalone assignments, never trailing commands.
-				parse_grub_assignment "$value" _ignored _ignored_body && continue
+				parse_grub_assignment "$value" _ignored _ignored_body _ignored_substitutions && continue
 			fi
 			echo "Unsupported $name assignment in /etc/default/grub at line $number" >&2
 			return 1
