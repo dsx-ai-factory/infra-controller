@@ -76,6 +76,18 @@ const HTTP_DEVICE_INTERFACE: &str = "HttpDev1Interface";
 const SET_BOOT_ORDER_ENABLED: &str = "SetBootOrderEn";
 const SET_BOOT_ORDER_DISABLED: &str = "SetBootOrderDis";
 
+const TPM_SETTINGS: [&str; 3] = ["TpmSecurity", "Tpm2Hierarchy", "Tpm2Algorithm"];
+
+/// Whether the BIOS states it has no TPM module: `TpmInfo` reads "No TPM present" and none of
+/// [`TPM_SETTINGS`] is reported. Only then are the TPM settings and the TPM clear skipped; a partial
+/// or contradictory report keeps them required.
+fn tpm_absent(current: &BiosSettings) -> bool {
+    TPM_SETTINGS
+        .iter()
+        .all(|name| !current.attributes.contains_key(*name))
+        && current.attributes.get("TpmInfo").and_then(Value::as_str) == Some("No TPM present")
+}
+
 /// The hierarchy reads back `Enabled` once the clear has run.
 fn tpm_clear() -> BiosSettings {
     settings([
@@ -105,9 +117,11 @@ fn expected_settings(
     profile: &BiosSettings,
     nic_slot: &str,
 ) -> BiosSettings {
+    let no_tpm = tpm_absent(current);
     let attributes: Vec<BiosAttribute> = ATTRIBUTES
         .iter()
         .copied()
+        .filter(|attribute| !(no_tpm && TPM_SETTINGS.contains(&attribute.name)))
         .chain(serial_redirection(current))
         .collect();
     let mut expected = desired_settings(&attributes, current);
@@ -274,6 +288,13 @@ where
     }
 
     async fn clear_tpm(&self, cx: &OpCx<'_, B>) -> Result<DriverOutcome, PlatformError> {
+        if cx
+            .current_bios_settings()
+            .await
+            .is_ok_and(|current| tpm_absent(&current))
+        {
+            return Ok(DriverOutcome::complete());
+        }
         dell::stage_bios_attributes(cx, &tpm_clear().attributes).await
     }
 
@@ -503,6 +524,58 @@ mod tests {
         };
         assert!(!writes(json!({})));
         assert!(writes(json!({"BootSeqRetry": "Disabled"})));
+    }
+
+    #[test]
+    fn tpm_settings_are_skipped_only_when_the_bios_says_no_tpm() {
+        let written = |current: serde_json::Value| {
+            let expected = expected_settings(
+                &serde_json::from_value(json!({"attributes": current})).expect("settings"),
+                &BiosSettings::default(),
+                "NIC.Slot.7-1-1",
+            );
+            TPM_SETTINGS.map(|name| expected.attributes.contains_key(name))
+        };
+        assert_eq!(written(json!({"TpmInfo": "No TPM present"})), [false; 3]);
+        assert_eq!(
+            written(
+                json!({"TpmSecurity": "Off", "Tpm2Hierarchy": "Disabled", "Tpm2Algorithm": "SHA1"})
+            ),
+            [true; 3]
+        );
+        // Partial, unknown or contradictory reports keep all three required.
+        assert_eq!(
+            written(json!({"TpmInfo": "Type: 2.0", "TpmSecurity": "On"})),
+            [true; 3]
+        );
+        assert_eq!(written(json!({})), [true; 3]);
+        assert_eq!(
+            written(json!({"TpmInfo": "No TPM present", "TpmSecurity": "Off"})),
+            [true; 3]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tpm_clear_writes_nothing_when_the_bios_says_no_tpm() {
+        let bmc = Fixture::new(
+            "Dell",
+            "Integrated Dell Remote Access Controller",
+            "System.Embedded.1",
+            "iDRAC.Embedded.1",
+        )
+        .bios(
+            "System.Embedded.1",
+            json!({"TpmInfo": "No TPM present"}),
+            json!({}),
+        )
+        .build()
+        .await;
+
+        IdracBios
+            .clear_tpm(&bmc.cx().await)
+            .await
+            .expect("there is nothing to clear");
+        assert!(bmc.writes().is_empty());
     }
 
     #[test]
