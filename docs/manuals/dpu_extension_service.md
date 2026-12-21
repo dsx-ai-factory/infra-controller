@@ -91,6 +91,10 @@ rejects a new Helm service attachment in any other lifecycle state with
 service ID and version through `dpuExtensionServiceDeployments`, then verify
 placement and workload health as described below.
 
+<Warning title="Service VPC interfaces in v2.5.0">
+NICo v2.5.0 supports IPv4 attachments only. The REST examples below require [service configuration support](https://github.com/dsx-ai-factory/infra-controller/pull/10084) for `serviceVpcInterfaces` and [attachment support](https://github.com/dsx-ai-factory/infra-controller/pull/10156) for `serviceVpcIds`. Neither field is available in v2.5.0. Follow the [v2.5 rollout procedure](https://github.com/dsx-ai-factory/infra-controller/blob/v2.5.0/bluefield/charts/nico-dhcp-server/README.md#rollout) to verify the DHCP CNI DaemonSet and the IPv4 NetworkAttachmentDefinition before enabling admission.
+</Warning>
+
 To declare a Service VPC interface, add `serviceVpcInterfaces` to the create request, for example `"serviceVpcInterfaces": [{"addressFamily": "IPv4"}]`. The array accepts at most one entry, with `addressFamily` set to `IPv4` or `IPv6`, and only `DemandDriven` `DpfHelmChart` services accept a nonempty array. Omission, `null`, or an empty array creates no service network. In a `PATCH` request, `serviceVpcInterfaces` is the complete desired list: an empty array removes the service network, and omission or `null` resubmits the list that the REST API last recorded for the service. A service registered before the REST API supported `serviceVpcInterfaces` has no recorded list until the next Site inventory update. Until then, omission returns HTTP `400` if the service has an interface requirement. REST responses show the unrecorded list as `[]`, and sending that value can remove the service network, so wait for the update or send the list that Core reports. Changing the list requires a complete Helm definition in `data`, and NICo returns HTTP `412` while active or terminating Instance attachments reference the service. Service VPCs require Site Agent and Core versions that support them. [Service VPCs](#service-vpcs) describes site preparation and admission.
 
 Helm services retain version number 1. API responses use the full
@@ -116,6 +120,8 @@ For a demand-driven Helm service without a Service VPC interface requirement, in
 [DPF Helm Attachment Status](#dpf-helm-attachment-status) describes the additional status and cleanup requirements for attachments with Service VPC interfaces. [Canary Verification](#canary-verification) lists the operator checks.
 
 ## Service VPCs
+
+For v2.5.0, follow the [IPv4 rollout procedure](https://github.com/dsx-ai-factory/infra-controller/blob/v2.5.0/bluefield/charts/nico-dhcp-server/README.md#rollout). New IPv6 attachments are rejected even if the configuration accepts `ipv6`. Use the Admin CLI only on a test Site. Attachment updates require `--cloud-unsafe-op`, which can leave Core and the REST database out of sync.
 
 Service VPCs connect demand-driven DPF Helm extension services to selected VPCs through hidden service-facing Scalable Functions (SFs) on tenant DPUs. NICo does not persist a service classification on the VPC. Select the VPC when attaching the service to an Instance. NICo allocates the Service VPC interfaces without adding them to the tenant's physical function (PF) and virtual function (VF) inventory. Host block-device presentation is outside this feature.
 
@@ -396,7 +402,7 @@ For staged workload migration, create a distinct extension-service registration.
 1. Follow the chart's [Disablement and Downgrade](https://github.com/dsx-ai-factory/infra-controller/blob/main/bluefield/charts/nico-dhcp-server/README.md#disablement-and-downgrade) procedure only after all consumers across deployments have drained. Explicitly disabling chart creation can delete the NAD and daemon. Deleting one service does not authorize removing shared resources.
 1. Reduce capacity or restore the qualified earlier component set only after cleanup. For an earlier release without Astra Service VPC support, keep Astra's family list empty, complete Service VPC interface and DPF cleanup while the current Core release runs, roll back with the qualified provisioning configuration of the earlier release, and explicitly reprovision affected Astra DPUs.
 
-A release without Astra Service VPC support rejects a nonempty Astra family list. The v2.5.0 release candidates also advertise zero Astra slots, so a retained active routed Astra Service VPC interface can fail the DPU network configuration RPC (`GetManagedHostNetworkConfig`). Release v2.4.1 instead returns no slot inventory and an empty Service VPC interface list, so the retained interface does not fail the RPC but is omitted from the response. Clearing admission alone does not make either rollback safe.
+A release without Astra Service VPC support rejects a nonempty Astra family list. v2.5.0 also advertises zero Astra slots, so a retained active routed Astra Service VPC interface can fail the DPU network configuration RPC (`GetManagedHostNetworkConfig`). Release v2.4.1 instead returns no slot inventory and an empty Service VPC interface list, so the retained interface does not fail the RPC but is omitted from the response. Clearing admission alone does not make either rollback safe.
 
 Never delete allocation rows or reuse terminating prefixes and slots to force progress. Never run a Core release that discards service-network configuration while Service VPC interfaces remain. Retained references block VPC and service deletion. VPC deletion also refuses inactive or inconsistent VXLAN Network Identifier (VNI) allocations. Explicit inactive-VNI release is a separate action after consumers, peers, and fabric routes stop using the VNI. Attachment readiness does not establish that broader condition.
 
@@ -599,6 +605,8 @@ removes all deployments.
   ]
 }
 ```
+
+The following REST attachment example requires a build with [Service VPC attachment support](https://github.com/dsx-ai-factory/infra-controller/pull/10156). NICo v2.5.0 does not support this field.
 
 For a service with a Service VPC interface, add `serviceVpcIds` with one VPC ID. When you create an attachment or reattach a `Terminating` deployment, the VPC must be an FNN VPC in the `Ready` state at the Instance's Site. A VPC owned by another Tenant also requires the Instance Tenant's effective `crossTenantInterfaceCreation` capability at that Site. A reattachment applies these checks to the stored selection when `serviceVpcIds` is omitted, `null`, or empty. A deployment that is not `Terminating` keeps its selection without these checks, even after the VPC leaves the `Ready` state or the Tenant loses the capability. On an existing attachment, omission, `null`, or an empty array preserves the stored selection, and a different selection returns HTTP `400`. To change the VPC, remove the deployment, wait until it disappears from the Instance `GET` response, and then add it with the new selection. A reattachment that is blocked because cleanup of the previous Service VPC interfaces is incomplete returns HTTP `412`. Service VPCs do not add tenant OS interfaces and do not belong in `vpcId` or `secondaryVpcIds`. The following example attaches a service with a Service VPC interface:
 

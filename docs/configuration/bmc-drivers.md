@@ -1,4 +1,4 @@
-# Configuring BMC Drivers
+# Configuring BMC Drivers <Badge intent="info">v2.5</Badge> <Badge intent="launch" minimal>New</Badge>
 
 Preview the drivers NICo selects for each explored BMC, apply site-local overrides, and switch the backend for migrated operations.
 
@@ -67,7 +67,7 @@ If a BMC does not advertise Redfish `SessionService`, `GetBmcCredentials` return
 
 Initial credential setup and component-manager compute-tray operations use explicit credentials and bypass `nico-bmc-proxy`. IPMI fallbacks also bypass it under either backend. Verify direct connectivity for these operations.
 
-**Coverage.** `bmc_backend` selects the backend for migrated server operations, including the initial anonymous Service Root probe. Full inventory collection uses `nv-redfish` with either setting. In NICo v2.5, the standalone `ProbeBmcVendor` call uses `libredfish` with either setting. Direct utilities such as `nico-admin-cli redfish` and operations that still use legacy clients also use `libredfish`. Test the affected operations in a deployment as well as on standalone hardware. Refer to [Validating Drivers Against a Live BMC with `bmc-validate`](../development/new_hardware_support.md#validating-drivers-against-a-live-bmc-with-bmc-validate).
+**Coverage.** `bmc_backend` selects the backend for migrated server operations, including the initial anonymous Service Root probe. In NICo v2.5, full inventory collection and the standalone `ProbeBmcVendor` call use `nv-redfish` with either setting. Direct utilities such as `nico-admin-cli redfish` and operations that still use legacy clients also use `libredfish`. Test the affected operations in a deployment as well as on standalone hardware. Refer to [Validating Drivers Against a Live BMC with `bmc-validate`](../development/new_hardware_support.md#validating-drivers-against-a-live-bmc-with-bmc-validate).
 
 ### Site Configuration
 
