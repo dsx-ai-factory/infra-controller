@@ -1133,33 +1133,43 @@ run_partition_table_tests() (
 )
 run_partition_table_tests || exit $?
 
-echo "root filesystem mount failure stops imaging before the image is changed"
-run_root_mount_failure_test() (
-	local result
+echo "root filesystem mount and unmount failures stop imaging"
+run_root_mount_tests() (
+	local row scenario mount_status umount_status expected_status expected_calls diagnostic result
 	local calls="$temp_dir/root-mount-calls"
+	local mount_call="mount /dev/test1 /mnt"
+	local through_umount="$mount_call,grub-template,test-user,umount /mnt"
 	stub_main_host_operations
 	read() {
 		kernel_arguments=(image_url=https://images.example/image.qcow2 image_disk=/dev/test
 			update_grub_template=yes update_grub_cfg=no)
 	}
-	mount() { echo "mount $*" >>"$calls"; return 32; }
+	mount() { echo "mount $*" >>"$calls"; return "$mount_status"; }
 	modify_grub_template() { echo grub-template >>"$calls"; }
 	add_testing_user() { echo test-user >>"$calls"; }
-	umount() { echo "umount $*" >>"$calls"; }
+	umount() { echo "umount $*" >>"$calls"; return "$umount_status"; }
 	expand_root_fs() { echo expand >>"$calls"; }
 	image_sha=
 	image_auth_token=
 	distro_name=
 	cloud_init_url=
-	: >"$log_output"
-	: >"$calls"
-	(main) >/dev/null 2>&1
-	result=$?
-	assert_eq "root mount failure main status" 1 "$result"
-	assert_eq "root mount failure provisioning steps" "mount /dev/test1 /mnt" "$(paste -sd, "$calls")"
-	assert_log_contains "Failed to mount root filesystem /dev/test1 on /mnt (mount exited 32)"
+	for row in \
+		"mount failure|32|0|1|$mount_call|Failed to mount root filesystem /dev/test1 on /mnt (mount exited 32)" \
+		"unmount failure|0|32|1|$through_umount|Failed to unmount root filesystem /dev/test1 from /mnt (umount exited 32)" \
+		"success|0|0|0|$through_umount,expand|"; do
+		IFS='|' builtin read -r scenario mount_status umount_status expected_status expected_calls diagnostic <<<"$row"
+		: >"$log_output"
+		: >"$calls"
+		(main) >/dev/null 2>&1
+		result=$?
+		assert_eq "root $scenario main status" "$expected_status" "$result"
+		assert_eq "root $scenario provisioning steps" "$expected_calls" "$(paste -sd, "$calls")"
+		if [[ -n "$diagnostic" ]]; then
+			assert_log_contains "$diagnostic"
+		fi
+	done
 )
-run_root_mount_failure_test || exit $?
+run_root_mount_tests || exit $?
 
 fstab="$temp_dir/fstab"
 stderr_file="$temp_dir/stderr"
@@ -1644,6 +1654,8 @@ echo "modify_grub_template: preserves kernel arguments and discards trailing com
 	GRUB_CMDLINE_LINUX="loglevel=3"|loglevel=3
 	export GRUB_CMDLINE_LINUX="loglevel=3"|loglevel=3
 	GRUB_CMDLINE_LINUX="loglevel=3" # some comment|loglevel=3
+	GRUB_CMDLINE_LINUX='quiet' # note|quiet
+	export GRUB_CMDLINE_LINUX='option="$value" path=a\b tag=`id`#suffix' # note|option=\"\$value\" path=a\\b tag=\`id\`#suffix
 	export GRUB_CMDLINE_LINUX="loglevel=3" # some comment|loglevel=3
 	export GRUB_CMDLINE_LINUX="loglevel=3"   |loglevel=3
 	export GRUB_CMDLINE_LINUX="some_option=value#suffix" # discard "this" comment|some_option=value#suffix
@@ -1655,6 +1667,12 @@ echo "modify_grub_template: preserves kernel arguments and discards trailing com
 	GRUB_CMDLINE_LINUX="$(printf " #tag"; touch "$grub_marker") quiet" # discard this comment|$(printf " #tag"; touch "$grub_marker") quiet
 	CASES
 	[ ! -e "$grub_marker" ] || fail "GRUB command substitution was executed"
+
+	printf "%s\n" "GRUB_CMDLINE_LINUX='console=ttyS0,115200 quiet'" >"$grub_file"
+	modify_grub_template
+	assert_eq "single-quoted GRUB arguments with an existing console" \
+		'GRUB_CMDLINE_LINUX="console=tty0 quiet console=ttyS0,115200"' \
+		"$(grep '^GRUB_CMDLINE_LINUX=' "$grub_file")"
 ) || fail "GRUB assignment rewrite failed"
 
 echo "verify_sha: accepts a matching digest for every supported length"
