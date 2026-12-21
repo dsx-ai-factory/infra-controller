@@ -199,7 +199,7 @@ If Domain maintenance enters `Error` (for example, a device upgrade fails, a bac
 
 A compute tray whose host firmware upgrade fails lands in
 `M_HostReprovision::FailedFirmwareUpgrade`. From there it retries
-automatically, bounded by `firmware_global.max_firmware_upgrade_retries` and
+automatically, bounded by `MAX_FIRMWARE_UPGRADE_RETRIES` and
 `host_firmware_upgrade_retry_interval`.
 
 When Domain firmware maintenance targets such a machine, it posts a fresh
