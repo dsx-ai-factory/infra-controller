@@ -1384,6 +1384,7 @@ function add_testing_user() {
 function parse_grub_assignment() {
 	local value=$1
 	local -n words=$2
+	local -n body=$3
 	local suffix='^([[:blank:]]+#.*)?[[:blank:]]*$'
 	local single="^'([^']*)'${suffix#^}"
 	local plain="^([[:alnum:]_.,:/@%+=-]*)${suffix#^}"
@@ -1402,6 +1403,7 @@ function parse_grub_assignment() {
 		value=${value:1+${#BASH_REMATCH[1]}}
 	else
 		words=()
+		body=""
 		value=${value:1}
 	fi
 
@@ -1410,6 +1412,8 @@ function parse_grub_assignment() {
 		case "$char" in
 			'"')
 				[[ $quoted == 0 && ${value:i+1} =~ $suffix ]] || return 1
+				# Preserve whitespace and shell escapes for settings that copy this value.
+				body+=${value:0:i}
 				[[ -z $word ]] || words+=("$word")
 				return 0
 				;;
@@ -1445,8 +1449,45 @@ function parse_grub_assignment() {
 	return 1
 }
 
+# Only references between two assignments lose their source. Substitute the
+# earlier literal there, leaving readers after the last assignment live.
+function preserve_grub_references() {
+	local -n config=$1
+	local first=$2 last=$3 earlier=$4 i line prefix value suffix
+	local reference='\$\{?GRUB_CMDLINE_LINUX([^[:alnum:]_]|$)'
+	local lhs='[[:blank:]]*(export[[:blank:]]+)?[[:alpha:]_][[:alnum:]_]*='
+	local double='"([^"\\]|\\.)*"'
+	local assignment="^($lhs)($double|'[^']*'|[^[:blank:]\"']*)([[:blank:]]+#.*)?[[:blank:]]*$"
+	local token='(\$GRUB_CMDLINE_LINUX|\$\{GRUB_CMDLINE_LINUX\})'
+	local literal='([^"\\$`]|\\.)*'
+	local quoted="^(\"$literal)$token($literal\")$"
+
+	for ((i=first+1; i<last; i++)); do
+		line=${config[i]-}
+		[[ $line =~ $reference && ! $line =~ ^[[:blank:]]*# ]] || continue
+		if [[ $line =~ $assignment ]]; then
+			prefix=${BASH_REMATCH[1]}
+			value=${BASH_REMATCH[3]}
+			suffix=${line#"$prefix$value"}
+			# Ignore references in comments, single quotes and escaped literals.
+			[[ $value =~ $reference && $value != \'* ]] || continue
+			[[ $value =~ ^\"$literal\"$ || $value =~ ^$literal$ ]] && continue
+			# Quote bare copies so a value with spaces stays one assignment.
+			[[ $value =~ ^$token$ ]] && value="\"$value\""
+			# Never run, move or duplicate a guest command to recover its output.
+			if [[ $earlier =~ ^$literal$ && $value =~ $quoted ]]; then
+				config[i]="$prefix${BASH_REMATCH[1]}$earlier${BASH_REMATCH[4]}$suffix"
+				continue
+			fi
+		fi
+		echo "Unsupported GRUB_CMDLINE_LINUX reference in /etc/default/grub at line $i" >&2
+		return 1
+	done
+}
+
 function modify_grub_template() (
 	local grub_file candidate line next name value arg i number=0
+	local cmdline="" _ignored_body=""
 	local -A position=()
 	local -a lines=() _ignored
 	local setting='(GRUB_CMDLINE_LINUX|GRUB_TERMINAL|GRUB_SERIAL_COMMAND)'
@@ -1470,6 +1511,9 @@ function modify_grub_template() (
 				echo "Unsupported conditional $name in /etc/default/grub at line $number" >&2
 				return 1
 			fi
+			if [[ $name == GRUB_CMDLINE_LINUX && -n ${position[$name]-} ]]; then
+				preserve_grub_references lines "${position[$name]}" "$number" "$cmdline" || return 1
+			fi
 			position[$name]=$number
 			while [[ $value == \"* && $value =~ $continuation ]] && ! sh -n <<< "x=$value" 2>/dev/null; do
 				IFS= read -r next || [[ -n $next ]] || return 1
@@ -1477,10 +1521,10 @@ function modify_grub_template() (
 				((number+=1))
 			done
 			if [[ $name == GRUB_CMDLINE_LINUX ]]; then
-				parse_grub_assignment "$value" args && continue
+				parse_grub_assignment "$value" args cmdline && continue
 			else
 				# Only replace standalone assignments, never trailing commands.
-				parse_grub_assignment "$value" _ignored && continue
+				parse_grub_assignment "$value" _ignored _ignored_body && continue
 			fi
 			echo "Unsupported $name assignment in /etc/default/grub at line $number" >&2
 			return 1

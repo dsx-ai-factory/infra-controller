@@ -1677,8 +1677,24 @@ GRUB_TERMINAL_OUTPUT=console' "$consoles"
 	check_grub_cmdline 'GRUB_CMDLINE_LINUX="loglevel=3"' "loglevel=3 $consoles"
 	check_grub_cmdline 'GRUB_CMDLINE_LINUX="quiet"
 GRUB_CMDLINE_LINUX="loglevel=3"' "loglevel=3 $consoles"
+	check_grub_cmdline 'GRUB_CMDLINE_LINUX="intel_iommu=on"
+GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX"
+GRUB_CMDLINE_LINUX="loglevel=3"' "loglevel=3 $consoles"
+	assert_eq "default arguments retain the earlier command line" "intel_iommu=on" \
+		"$(sh -ec 'unset GRUB_CMDLINE_LINUX; . "$1"; printf "%s" "$GRUB_CMDLINE_LINUX_DEFAULT"' sh "$grub_file")"
+	assert_eq "only the final command line is editable" 1 "$(grep -c '^GRUB_CMDLINE_LINUX=' "$grub_file")"
+
+	check_grub_cmdline 'GRUB_CMDLINE_LINUX="quiet  debug"
+saved=$GRUB_CMDLINE_LINUX
+GRUB_CMDLINE_LINUX_DEFAULT="${GRUB_CMDLINE_LINUX} splash"
+copy="$GRUB_CMDLINE_LINUX_DEFAULT" # copied from $GRUB_CMDLINE_LINUX
+GRUB_CMDLINE_LINUX=""' "$consoles"
+	assert_eq "bare and braced copies preserve whitespace and variable boundaries" "quiet  debug|quiet  debug splash" \
+		"$(sh -ec '. "$1"; printf "%s|%s" "$saved" "$copy"' sh "$grub_file")"
+
 	check_grub_cmdline 'GRUB_CMDLINE_LINUX="quiet"
-GRUB_CMDLINE_LINUX="$GRUB_CMDLINE_LINUX loglevel=3"' "quiet loglevel=3 $consoles"
+GRUB_CMDLINE_LINUX="$GRUB_CMDLINE_LINUX loglevel=3"
+GRUB_CMDLINE_LINUX_DEBUG="${GRUB_CMDLINE_LINUX} debug"' "quiet loglevel=3 $consoles"
 
 	# grub-pc reads the effective value, then rewrites every matching line.
 	# A later tenant edit of the first assignment must still take effect.
@@ -1687,11 +1703,13 @@ GRUB_CMDLINE_LINUX="$GRUB_CMDLINE_LINUX loglevel=3"' "quiet loglevel=3 $consoles
 	sed -i '0,/^GRUB_CMDLINE_LINUX=/s/^GRUB_CMDLINE_LINUX=.*/GRUB_CMDLINE_LINUX="loglevel=5"/' "$grub_file"
 	actual=$(read_grub_cmdline) || fail "line edit broke GRUB defaults"
 	assert_eq "tenant command line after package rewrite" "loglevel=5" "$actual"
+	assert_eq "later references follow tenant edits" "loglevel=5 debug" \
+		"$(sh -ec '. "$1"; printf "%s" "$GRUB_CMDLINE_LINUX_DEBUG"' sh "$grub_file")"
 
 	check_grub_cmdline 'GRUB_CMDLINE_LINUX="quiet \
 loglevel=3"' "quiet loglevel=3 $consoles"
 
-	grub_marker="$grub_root/substitution-executed"
+	export grub_marker="$grub_root/substitution-executed"
 	while IFS='|' read -r assignment expected_args; do
 		printf '%s\n' "$assignment" >"$grub_file"
 		bash -n "$grub_file" || fail "GRUB input is not valid shell"
@@ -1740,6 +1758,9 @@ loglevel=3"' "quiet loglevel=3 $consoles"
 
 	for invalid in 'GRUB_CMDLINE_LINUX="unfinished' 'GRUB_CMDLINE_LINUX="${GRUB_CMDLINE_LINUX:-quiet}"' \
 		'GRUB_TERMINAL=console; GRUB_CMDLINE_LINUX="quiet"' \
+		'GRUB_CMDLINE_LINUX="$(touch "$grub_marker")"
+GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX"
+GRUB_CMDLINE_LINUX="quiet"' \
 		"GRUB_CMDLINE_LINUX='foo=\"bar quiet'"; do
 		printf '%s\n' "$invalid" >"$grub_file"
 		if modify_grub_template 2>"$stderr_file"; then
@@ -1748,6 +1769,7 @@ loglevel=3"' "quiet loglevel=3 $consoles"
 		[[ -s "$stderr_file" ]] || fail "no diagnostic for [$invalid]"
 		assert_eq "failed rewrite leaves original intact" "$invalid" "$(<"$grub_file")"
 	done
+	[[ ! -e "$grub_marker" ]] || fail "evaluated a command substitution to resolve a GRUB reference"
 ) || fail "GRUB assignment rewrite failed"
 
 echo "verify_sha: accepts a matching digest for every supported length"
