@@ -63,7 +63,7 @@ pub(crate) fn add_routes<C: Callbacks>(r: Router<BmcState<C>>) -> Router<BmcStat
 }
 
 async fn hostrshim_set() -> Response {
-    json!({}).into_ok_response()
+    http::ok_success()
 }
 
 async fn get_oem_nvidia<C: Callbacks>(
@@ -101,7 +101,7 @@ async fn patch_managers_oem_nvidia<C: Callbacks>(
     }
 
     // This is used by enable_rshim_bmc() of libredfish client.
-    json!({}).into_ok_response()
+    http::ok_success()
 }
 
 /// BF-3 OEM `Mode.Set`: queue a DPU/NIC mode flip. Like real hardware, the

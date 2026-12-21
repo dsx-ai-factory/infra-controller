@@ -370,6 +370,10 @@ impl EndpointExplorer for BmcEndpointExplorer {
         self.bmc_client.get_bmc_root_credentials(mac_address).await
     }
 
+    fn forget_cached_bmc(&self, address: SocketAddr) {
+        self.bmc_client.redfish_client.forget_service_roots(address);
+    }
+
     // 1) Authenticate and set the BMC root account credentials
     // 2) Authenticate and set the BMC forge-admin account credentials (TODO)
     #[tracing::instrument(skip_all, fields(object_id=%bmc_ip_address))]
