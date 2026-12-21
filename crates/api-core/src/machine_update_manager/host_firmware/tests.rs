@@ -57,6 +57,7 @@ fn updater(
         Default::default(),
         &HashMap::from([("fixture".into(), firmware)]),
         &HashMap::new(),
+        Default::default(),
     );
     Ok(HostFirmwareUpdate::new(
         config,

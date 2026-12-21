@@ -845,13 +845,8 @@ impl PreingestionManagerStatic {
                 // This is the expected path for DPUs.
                 // A known vendor with no model may be a BMC still recovering from the
                 // reset this check follows: give it one refreshed report first. The
-                // model is resolved as the lookup resolves it (the explicit field,
-                // then the computed one).
-                let model = endpoint
-                    .report
-                    .model
-                    .clone()
-                    .or_else(|| endpoint.report.model());
+                // diagnostics use the catalog's current-rule handling of inferred DPU models.
+                let model = self.config.firmware.model_for_report(&endpoint.report);
                 if endpoint.report.vendor.is_some()
                     && model.is_none()
                     && !endpoint.report.is_dpu()
@@ -2294,7 +2289,10 @@ impl PreingestionManagerStatic {
             }
         };
         // BlueField-3 may report Paused after ForceOff; the resume helper handles it.
-        let is_bluefield3 = endpoint.report.identify_dpu() == Some(DpuModel::BlueField3);
+        let is_bluefield3 = endpoint
+            .report
+            .identify_dpu(self.config.firmware.bluefield_bmc_rules())
+            == Some(DpuModel::BlueField3);
         let is_off = status == Some(PowerState::Off)
             || (status == Some(PowerState::Paused) && is_bluefield3);
         if !is_off {
@@ -2339,7 +2337,10 @@ impl PreingestionManagerStatic {
         // A BlueField-3 left Paused by the earlier ForceOff ignores On, so restart it
         // directly, as the machine controller does.
         if state == Some(PowerState::Paused)
-            && endpoint.report.identify_dpu() == Some(DpuModel::BlueField3)
+            && endpoint
+                .report
+                .identify_dpu(self.config.firmware.bluefield_bmc_rules())
+                == Some(DpuModel::BlueField3)
         {
             tracing::warn!(
                 bmc_ip_address = %endpoint.address,

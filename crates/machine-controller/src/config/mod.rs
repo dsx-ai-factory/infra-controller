@@ -42,6 +42,8 @@ pub struct MachineStateHandlerSiteConfig {
     pub host_health: HostHealthConfig,
     /// Rack profiles used to refine DPF deployment selection from the host's rack identity.
     pub rack_profiles: model::rack_type::RackProfileConfig,
+    /// Global BlueField BMC generation rules from the startup configuration.
+    pub bluefield_bmc_rules: model::site_explorer::BlueFieldBmcRules,
 
     pub selected_profile: libredfish::BiosProfileType,
     pub bios_profiles: libredfish::BiosProfileVendor,
@@ -96,6 +98,7 @@ impl MachineStateHandlerSiteConfig {
             machine_state_controller: MachineStateControllerConfig::test_default(),
             host_health: HostHealthConfig::default(),
             rack_profiles: model::rack_type::RackProfileConfig::default(),
+            bluefield_bmc_rules: Default::default(),
             selected_profile: libredfish::BiosProfileType::Performance,
             bios_profiles: HashMap::new(),
             oem_manager_profiles: HashMap::new(),

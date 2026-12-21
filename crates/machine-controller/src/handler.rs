@@ -1686,6 +1686,7 @@ impl MachineStateHandler {
                                 &requested_dpus,
                                 &ctx.services.db_pool,
                                 &ctx.services.site_config.rack_profiles,
+                                &ctx.services.site_config.bluefield_bmc_rules,
                                 dpf_sdk,
                             )
                             .await

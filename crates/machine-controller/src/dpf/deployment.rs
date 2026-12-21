@@ -122,6 +122,7 @@ pub async fn validate_reprovision_compatibility(
     requested_dpus: &[DpuMachineId],
     pool: &PgPool,
     rack_profiles: &RackProfileConfig,
+    bluefield_bmc_rules: &model::site_explorer::BlueFieldBmcRules,
     dpf_sdk: &dyn DpfOperations,
 ) -> Result<(), StateHandlerError> {
     let check = async {
@@ -130,6 +131,7 @@ pub async fn validate_reprovision_compatibility(
             state,
             pool,
             rack_profiles,
+            bluefield_bmc_rules,
             dpf_sdk,
             expected_machine.as_ref(),
         )
@@ -254,6 +256,7 @@ async fn host_product_family(
     state: &ManagedHostStateSnapshot,
     pool: &PgPool,
     rack_profiles: &RackProfileConfig,
+    bluefield_bmc_rules: &model::site_explorer::BlueFieldBmcRules,
 ) -> Result<Option<RackProductFamily>, StateHandlerError> {
     let mut conn = DeploymentReadConnection::acquire(pool).await?;
     let mut txn = conn.begin().await?;
@@ -263,7 +266,7 @@ async fn host_product_family(
             db::explored_endpoints::find_by_ips(txn.as_pgconn(), vec![host_bmc_ip]).await?;
         if let Some(product_family) = endpoints
             .first()
-            .and_then(|endpoint| endpoint.report.model())
+            .and_then(|endpoint| endpoint.report.model(bluefield_bmc_rules))
             .as_deref()
             .and_then(RackProductFamily::from_hardware_model)
         {
@@ -306,10 +309,12 @@ pub(crate) async fn deployment_types_for_host(
     state: &ManagedHostStateSnapshot,
     pool: &PgPool,
     rack_profiles: &RackProfileConfig,
+    bluefield_bmc_rules: &model::site_explorer::BlueFieldBmcRules,
     dpf_sdk: &dyn DpfOperations,
     expected_machine: Option<&ExpectedMachine>,
 ) -> Result<Vec<DpuDeploymentType>, StateHandlerError> {
-    let product_family = host_product_family(state, pool, rack_profiles).await?;
+    let product_family =
+        host_product_family(state, pool, rack_profiles, bluefield_bmc_rules).await?;
     let astra_nics = expected_machine.is_some_and(|machine| {
         machine
             .data

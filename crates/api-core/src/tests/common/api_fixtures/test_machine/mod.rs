@@ -190,7 +190,7 @@ where
             .first_mut()
             .expect("fixture report should contain a Redfish system")
             .model = Some(model.to_string());
-        report.model = report.model();
+        report.model = report.model(&self.api.runtime_config.bluefield_bmc_rules);
 
         let updated = db::explored_endpoints::try_update(
             bmc_ip,

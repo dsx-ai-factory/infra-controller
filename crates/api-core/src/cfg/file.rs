@@ -72,6 +72,7 @@ use model::network_security_group::{
 };
 use model::network_segment::NetworkDefinition;
 use model::resource_pool::define::ResourcePoolConfig;
+use model::site_explorer::BlueFieldBmcRules;
 use model::tenant::identity_config::SigningAlgorithm;
 pub use model::vpc::{PrefixFilterPolicyEntry, PrefixRouteTargetConfig, RouteTargetConfig};
 use model::vpc::{RouteTargetConfigError, VpcConfig};
@@ -553,6 +554,10 @@ pub struct CarbideConfig {
     /// SiteExplorer related configuration
     #[serde(default)]
     pub site_explorer: SiteExplorerConfig,
+
+    /// BlueField BMC generation rules checked before the built-in rules.
+    #[serde(default, skip_serializing_if = "BlueFieldBmcRules::uses_only_defaults")]
+    pub bluefield_bmc_rules: BlueFieldBmcRules,
 
     /// BMC driver selection rules layered over the compiled ones. Each
     /// outranks every compiled rule, so a site can fix hardware that
@@ -1633,6 +1638,7 @@ impl CarbideConfig {
             machine_state_controller: self.machine_state_controller.clone(),
             host_health: self.host_health,
             rack_profiles: self.rack_profiles.clone(),
+            bluefield_bmc_rules: self.bluefield_bmc_rules.clone(),
 
             selected_profile: self.selected_profile,
             bios_profiles: self.bios_profiles.clone(),
@@ -3935,6 +3941,7 @@ impl CarbideConfig {
             self.firmware_global.firmware_directory.clone(),
             &self.host_models,
             &self.dpu_config.dpu_models,
+            self.bluefield_bmc_rules.clone(),
         )
     }
 
