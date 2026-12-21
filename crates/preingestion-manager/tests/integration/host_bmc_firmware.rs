@@ -963,6 +963,157 @@ async fn test_preingestion_failed_push_count_starts_at_zero_for_another_componen
     Ok(())
 }
 
+/// A completed BMC task without a usable version in the inventory must not
+/// start a new push. A new push would start with a failed-push count of 0,
+/// so the endpoint could get more failed pushes than the limit allows. The
+/// sequence is:
+///
+/// 1. A push fails. The count becomes 1.
+/// 2. The retry's BMC task completes, but the inventory reports a blank BMC
+///    version. The endpoint waits in `NewFirmwareReportedWait`.
+/// 3. The inventory reports the old version again. The endpoint continues to
+///    wait.
+///
+/// No push is sent in steps 2 and 3 after the retry.
+#[sqlx_test]
+async fn test_preingestion_completed_task_without_version_does_not_push_again(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    const MAX_RETRIES: u32 = 1;
+    const OLD_BMC_VERSION: &str = "4.9";
+    // Some BMCs report this for a device they cannot read.
+    const BLANK_VERSION: &str = "    ";
+
+    let env = TestHarness::builder(pool.clone()).build().await;
+    let domain = env.test_domain().await;
+    let nc = env.network_controller();
+    let underlay_segment = nc.create_underlay_segment(&domain).await;
+    let config = default_config::get();
+
+    let redfish_sim = Arc::new(RedfishSim::default());
+    redfish_sim.set_firmware_task_fails(true);
+    redfish_sim.set_firmware_upload_delay(Duration::ZERO);
+    let mut manager_config = config.preingestion_manager();
+    manager_config.max_firmware_upgrade_retries = MAX_RETRIES;
+    let mgr = PreingestionManager::new(
+        pool.clone(),
+        manager_config,
+        redfish_sim.clone(),
+        env.test_meter.meter(),
+        None,
+        None,
+        None,
+        env.api().work_lock_manager_handle(),
+        config.ntp_servers.clone(),
+        env.api().instrumentation().clone(),
+    );
+
+    let response = env
+        .api()
+        .discover_dhcp(
+            DhcpDiscovery::builder("b8:3f:d2:90:97:a6", underlay_segment.relay_address)
+                .vendor_string("iDRac")
+                .tonic_request(),
+        )
+        .await?
+        .into_inner();
+
+    // A BMC version low enough to start a pre-ingestion upgrade.
+    let mut txn = pool.txn_begin().await.unwrap();
+    common::insert_endpoint_version(
+        &mut txn,
+        response.address.as_str(),
+        OLD_BMC_VERSION,
+        "1.13.2",
+        false,
+    )
+    .await?;
+    txn.commit().await?;
+
+    // Runs one manager pass, then acts as site explorer: stores a report with
+    // the given BMC version, which clears the "waiting for explorer refresh"
+    // flag. Returns the state after the pass.
+    async fn run_pass(
+        mgr: &PreingestionManager,
+        pool: &PgPool,
+        bmc_version: &str,
+    ) -> Result<PreingestionState, Box<dyn std::error::Error>> {
+        mgr.run_single_iteration().await?;
+        let mut txn = pool.txn_begin().await?;
+        let endpoints = db::explored_endpoints::find_all(txn.as_mut()).await?;
+        assert_eq!(endpoints.len(), 1);
+        let mut endpoint = endpoints.into_iter().next().unwrap();
+        // The first inventory entry is the BMC firmware.
+        endpoint.report.service[0].inventories[0].version = Some(bmc_version.to_string());
+        assert_eq!(
+            db::explored_endpoints::try_update(
+                endpoint.address,
+                endpoint.report_version,
+                &endpoint.report,
+                false,
+                &mut txn,
+            )
+            .await?,
+            db::ConditionalWrite::Applied(())
+        );
+        txn.commit().await?;
+        Ok(endpoint.preingestion_state)
+    }
+
+    // Step 1: the first push fails. The count becomes 1.
+    let mut state = run_pass(&mgr, &pool, OLD_BMC_VERSION).await?;
+    for _ in 0..20 {
+        if matches!(state, PreingestionState::RecheckVersionsAfterFailure { .. }) {
+            break;
+        }
+        state = run_pass(&mgr, &pool, OLD_BMC_VERSION).await?;
+    }
+    assert!(
+        matches!(
+            state,
+            PreingestionState::RecheckVersionsAfterFailure { retry_count: 1, .. }
+        ),
+        "state: {state:?}"
+    );
+
+    // Step 2: the retry's task completes, but from the time the retry is
+    // sent, the inventory reports a blank BMC version.
+    redfish_sim.set_firmware_task_fails(false);
+    let mut bmc_version = OLD_BMC_VERSION;
+    for _ in 0..20 {
+        state = run_pass(&mgr, &pool, bmc_version).await?;
+        if matches!(state, PreingestionState::UpgradeFirmwareWait(_)) {
+            bmc_version = BLANK_VERSION;
+        }
+        if matches!(state, PreingestionState::NewFirmwareReportedWait { .. }) {
+            break;
+        }
+    }
+    assert!(
+        matches!(state, PreingestionState::NewFirmwareReportedWait { .. }),
+        "state: {state:?}"
+    );
+    let uploads_after_retry = redfish_sim.firmware_upload_count();
+
+    // More passes with the blank version, then step 3: passes with the old
+    // version. The endpoint waits, and nothing more is sent to the BMC.
+    for bmc_version in [
+        BLANK_VERSION,
+        BLANK_VERSION,
+        OLD_BMC_VERSION,
+        OLD_BMC_VERSION,
+    ] {
+        state = run_pass(&mgr, &pool, bmc_version).await?;
+        assert!(
+            matches!(state, PreingestionState::NewFirmwareReportedWait { .. }),
+            "BMC version {bmc_version:?}; state: {state:?}"
+        );
+    }
+    assert_eq!(redfish_sim.firmware_upload_count(), uploads_after_retry);
+
+    Ok(())
+}
+
 /// A blank version is unknown. It is not a version that is different from
 /// the target, so the version check after a firmware step must not push
 /// firmware for that component.
@@ -1509,8 +1660,40 @@ async fn test_preingestion_bmc_upgrade_uses_runtime_host_firmware_config(
     let saved = db::explored_endpoints::find_all_by_ip(endpoint.address, &pool)
         .await?
         .remove(0);
-    assert_eq!(saved.preingestion_state, PreingestionState::RecheckVersions);
+    assert!(
+        matches!(
+            saved.preingestion_state,
+            PreingestionState::NewFirmwareReportedWait { .. }
+        ),
+        "state: {:?}",
+        saved.preingestion_state
+    );
     assert!(saved.waiting_for_explorer_refresh);
+
+    // The next inventory reports the target version. The wait ends, and the
+    // endpoint goes back to the version check.
+    let mut report = saved.report.clone();
+    report.service[0].inventories[0].version = Some("6.50.00.00".to_string());
+    let mut txn = pool.txn_begin().await?;
+    assert_eq!(
+        db::explored_endpoints::try_update(
+            saved.address,
+            saved.report_version,
+            &report,
+            false,
+            &mut txn,
+        )
+        .await?,
+        db::ConditionalWrite::Applied(())
+    );
+    txn.commit().await?;
+
+    mgr.run_single_iteration().await?;
+
+    let saved = db::explored_endpoints::find_all_by_ip(endpoint.address, &pool)
+        .await?
+        .remove(0);
+    assert_eq!(saved.preingestion_state, PreingestionState::RecheckVersions);
 
     Ok(())
 }

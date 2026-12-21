@@ -1920,6 +1920,9 @@ impl PreingestionManagerStatic {
                         .boxed()
                 })
                 .await??;
+                // An unknown version does not show that the upgrade is done.
+                // Stay in this state until the inventory reports a version.
+                return Ok(());
             }
         } else {
             // This path should only happen if something strange happened with the version definitions
