@@ -18,11 +18,15 @@ describes. Going back to `24.0` means restoring that backup.
 ```
 
 `setup.sh` logs in to Keycloak as the admin user from `deployment.yaml` to assign client
-scopes in a realm that already exists, and exits with a nonzero status when that fails.
+scopes in a realm that already exists. It exits with a nonzero status when that fails.
 After changing the admin password, name a file that holds the current one in
 `KEYCLOAK_ADMIN_PASSWORD_FILE`. Set `KEYCLOAK_ADMIN_USERNAME` as well for another admin user.
 
-Run this way, `setup.sh` assigns the scopes in realm `nico` and to client `nico-rest`. Set
+On a Site installed with `helm-prereqs/setup.sh`, run `helm-prereqs/setup.sh` rather than
+`./keycloak/setup.sh` directly, because a bare `./keycloak/setup.sh` defaults to the legacy
+`postgres.postgres` database instead of `nico-pg-cluster`.
+
+Run directly, `setup.sh` assigns the scopes in realm `nico` and to client `nico-rest`. Set
 `KEYCLOAK_REALM` and `KEYCLOAK_REST_CLIENT_ID` for other names. `helm-prereqs/setup.sh` sets
 both from `keycloak.realm` and `keycloak.clientID` in `values/nico-rest.yaml` when
 `keycloak.baseURL` there names this Keycloak's Service. When `baseURL` names another

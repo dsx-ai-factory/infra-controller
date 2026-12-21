@@ -57,9 +57,17 @@ if ! _RECONCILE_SCRIPT="$(cat "${SCRIPT_DIR}/reconcile-client-scopes.sh")" \
     echo "ERROR: cannot read ${SCRIPT_DIR}/reconcile-client-scopes.sh, or the file is empty" >&2
     exit 1
 fi
-if [[ -n "${KEYCLOAK_ADMIN_PASSWORD_FILE:-}" && ! -r "${KEYCLOAK_ADMIN_PASSWORD_FILE}" ]]; then
-    echo "ERROR: cannot read KEYCLOAK_ADMIN_PASSWORD_FILE (${KEYCLOAK_ADMIN_PASSWORD_FILE})" >&2
-    exit 1
+_ADMIN_PASSWORD=""
+if [[ -n "${KEYCLOAK_ADMIN_PASSWORD_FILE:-}" ]]; then
+    if [[ ! -r "${KEYCLOAK_ADMIN_PASSWORD_FILE}" || -d "${KEYCLOAK_ADMIN_PASSWORD_FILE}" ]]; then
+        echo "ERROR: cannot read KEYCLOAK_ADMIN_PASSWORD_FILE (${KEYCLOAK_ADMIN_PASSWORD_FILE})" >&2
+        exit 1
+    fi
+    IFS= read -r _ADMIN_PASSWORD < "${KEYCLOAK_ADMIN_PASSWORD_FILE}" || true
+    if [[ -z "${_ADMIN_PASSWORD}" ]]; then
+        echo "ERROR: KEYCLOAK_ADMIN_PASSWORD_FILE (${KEYCLOAK_ADMIN_PASSWORD_FILE}) has an empty first line" >&2
+        exit 1
+    fi
 fi
 
 kubectl create namespace "${NS}" 2>/dev/null || true
@@ -136,11 +144,10 @@ fi
 
 echo "  Reconciling client scopes in realm ${REALM}..."
 _RECONCILE_STATUS=0
-if [[ -n "${KEYCLOAK_ADMIN_PASSWORD_FILE:-}" ]]; then
-    kubectl exec -i -n "${NS}" deployment/keycloak -- \
+if [[ -n "${_ADMIN_PASSWORD}" ]]; then
+    printf '%s\n' "${_ADMIN_PASSWORD}" | kubectl exec -i -n "${NS}" deployment/keycloak -- \
         bash -c "${_RECONCILE_SCRIPT}" reconcile-client-scopes \
-        "${_RECONCILE_ARGS[@]}" --password-stdin \
-        < "${KEYCLOAK_ADMIN_PASSWORD_FILE}" || _RECONCILE_STATUS=$?
+        "${_RECONCILE_ARGS[@]}" --password-stdin || _RECONCILE_STATUS=$?
 else
     kubectl exec -n "${NS}" deployment/keycloak -- \
         bash -c "${_RECONCILE_SCRIPT}" reconcile-client-scopes \

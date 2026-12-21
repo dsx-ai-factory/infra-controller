@@ -91,40 +91,98 @@ run_setup TEST_RECONCILE_STATUS=0 KEYCLOAK_ADMIN_PASSWORD_FILE="${WORK}/missing"
 [[ "${OUTPUT}" == *'cannot read KEYCLOAK_ADMIN_PASSWORD_FILE'* ]] || fail 'expected the error message'
 expect_no_kubectl_call
 
+CASE='password file is a directory'
+mkdir "${WORK}/password-dir"
+run_setup TEST_RECONCILE_STATUS=0 KEYCLOAK_ADMIN_PASSWORD_FILE="${WORK}/password-dir"
+[[ "${STATUS}" -ne 0 ]] || fail 'expected a nonzero exit status'
+[[ "${OUTPUT}" == *'cannot read KEYCLOAK_ADMIN_PASSWORD_FILE'* ]] || fail 'expected the error message'
+expect_no_kubectl_call
+
+CASE='password file is empty'
+: > "${WORK}/empty-password"
+run_setup TEST_RECONCILE_STATUS=0 KEYCLOAK_ADMIN_PASSWORD_FILE="${WORK}/empty-password"
+[[ "${STATUS}" -ne 0 ]] || fail 'expected a nonzero exit status'
+[[ "${OUTPUT}" == *'has an empty first line'* ]] || fail 'expected the empty-line error message'
+expect_no_kubectl_call
+
 CASE='realm and client from the environment'
 run_setup TEST_RECONCILE_STATUS=0 KEYCLOAK_REALM=acme KEYCLOAK_REST_CLIENT_ID=acme-rest
 [[ "${STATUS}" -eq 0 ]] || fail "expected exit status 0, got ${STATUS}"
 [[ "$(<"${WORK}/reconcile.args")" == 'acme acme-rest' ]] || fail 'unexpected reconcile arguments'
 
-# helm-prereqs/setup.sh picks the realm and the client with _set_keycloak_scope_target
-# from preflight.sh, then runs keycloak/setup.sh. Run the two the same way against a
-# nico-rest-api values file.
+# Run the real phase 7d block from helm-prereqs/setup.sh with the helper functions from
+# preflight.sh against a nico-rest-api values file.
 target_fns="$(sed -n \
     -e '/^_yaml_toplevel_value()/,/^}/p' \
     -e '/^_keycloak_ns()/,/^}/p' \
     -e '/^_set_keycloak_scope_target()/,/^}/p' "${SCRIPT_DIR}/../preflight.sh")"
-CASE='scope target from the values file'
+phase_7d="$(sed -n '/^_SETUP_PHASE="\[7d\/7\] Keycloak"/,/^fi$/p' "${SCRIPT_DIR}/../setup.sh")"
+CASE='scope target from phase 7d'
 [[ "${target_fns}" == *'_set_keycloak_scope_target()'* ]] \
     || fail 'could not extract _set_keycloak_scope_target from preflight.sh'
-printf 'keycloak:\n  namespace: nico-rest\n' > "${WORK}/values.yaml"
-printf 'set -euo pipefail\n_SITE_VALUES_CFG=%q\n%s\n_set_keycloak_scope_target %q\nbash %q\n' \
-    "${WORK}/values.yaml" "${target_fns}" "${WORK}/nico-rest.yaml" "${SETUP}" > "${WORK}/installer.sh"
+[[ "${phase_7d}" == *'_set_keycloak_scope_target'* ]] \
+    || fail 'could not extract phase 7d from setup.sh'
+mkdir -p "${WORK}/site/values"
+ln -s "${SCRIPT_DIR}/../keycloak" "${WORK}/site/keycloak"
+printf 'keycloak:\n  namespace: nico-rest\n' > "${WORK}/site/values.yaml"
+cat > "${WORK}/installer.sh" <<EOF
+set -euo pipefail
+SCRIPT_DIR="${WORK}/site"
+_SITE_VALUES_CFG="\${SCRIPT_DIR}/values.yaml"
+_KEYCLOAK_USE_HA_POSTGRES=false
+_recheck_db_cutover() { :; }
+_record_db_location() { :; }
+${target_fns}
+${phase_7d}
+EOF
 
-# run_installer BASE_URL REALM CLIENT_ID [VAR=value...] writes the values file, then
-# runs the installer steps with a stale KEYCLOAK_REALM in the environment.
-run_installer() {
-    printf 'nico-rest-api:\n  config:\n    keycloak:\n      enabled: true\n      baseURL: "%s"\n      realm: "%s"\n      clientID: "%s"\n' \
-        "$1" "$2" "$3" > "${WORK}/nico-rest.yaml"
-    shift 3
-    rm -f "${WORK}/reconcile.args"
+# run_installer_yaml [VAR=value...] runs phase 7d against the current nico-rest.yaml
+# with a stale KEYCLOAK_REALM in the environment.
+run_installer_yaml() {
+    rm -f "${WORK}/reconcile.args" "${WORK}/kubectl.calls"
     STATUS=0
     OUTPUT="$(env TEST_RECONCILE_STATUS=0 KEYCLOAK_REALM=stale "$@" bash "${WORK}/installer.sh" 2>&1 < /dev/null)" || STATUS=$?
+}
+
+run_installer() {
+    printf 'nico-rest-api:\n  config:\n    keycloak:\n      enabled: true\n      baseURL: "%s"\n      realm: "%s"\n      clientID: "%s"\n' \
+        "$1" "$2" "$3" > "${WORK}/site/values/nico-rest.yaml"
+    shift 3
+    run_installer_yaml "$@"
     [[ "${STATUS}" -eq 0 ]] || fail "expected exit status 0, got ${STATUS}"
 }
 
-CASE='nico-rest-api uses the bundled Keycloak'
-run_installer 'http://keycloak.nico-rest:8082' acme acme-rest
+CASE='single-quoted realm, client ID and baseURL in phase 7d'
+cat > "${WORK}/site/values/nico-rest.yaml" <<'YAML'
+nico-rest-api:
+  config:
+    keycloak:
+      enabled: true
+      baseURL: 'http://keycloak.nico-rest'
+      realm: 'acme'
+      clientID: 'acme-rest'
+YAML
+run_installer_yaml
+[[ "${STATUS}" -eq 0 ]] || fail "expected exit status 0, got ${STATUS}"
 [[ "$(<"${WORK}/reconcile.args")" == 'acme acme-rest' ]] || fail 'unexpected reconcile arguments'
+
+CASE='omitted realm and client ID keep bundled defaults'
+cat > "${WORK}/site/values/nico-rest.yaml" <<'YAML'
+nico-rest-api:
+  config:
+    keycloak:
+      enabled: true
+YAML
+run_installer_yaml
+[[ "${STATUS}" -eq 0 ]] || fail "expected exit status 0, got ${STATUS}"
+[[ "$(<"${WORK}/reconcile.args")" == 'nico nico-rest' ]] || fail 'unexpected reconcile arguments'
+
+CASE='invalid YAML in nico-rest.yaml stops before deploying Keycloak'
+printf "nico-rest-api:\n  config:\n    keycloak:\n      enabled: true\n      realm: 'unterminated\n" \
+    > "${WORK}/site/values/nico-rest.yaml"
+run_installer_yaml
+[[ "${STATUS}" -ne 0 ]] || fail 'expected a nonzero exit status'
+expect_no_kubectl_call
 
 CASE='bundled Keycloak by its full Service name, with a port and a path'
 run_installer 'http://keycloak.nico-rest.svc.cluster.local:8082/' acme acme-rest

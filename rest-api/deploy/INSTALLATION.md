@@ -240,11 +240,14 @@ The `nico-dev` realm includes:
 On a cluster whose `keycloak` database holds a realm created on Keycloak `24.0`, the command below starts `26.8.3`, which migrates that database one way. Before running it:
 
 - Dump the `keycloak` database. Keycloak does not support `24.0` on a migrated database, so the dump is the only way back.
-- Record the `kc.org.domain` of each identity provider in the realm, then set it again after the rollout. The upgrade removes that entry, and email login fails without it. [Identity Providers](../../docs/manuals/upgrade.md#identity-providers) has both commands. Pass `-r nico-dev` in place of `-r nico`.
+- Record the `kc.org.domain` of each identity provider in the realm, then set it again after the rollout. The upgrade removes that entry, so email login fails without it. [Identity Providers](../../docs/manuals/upgrade.md#identity-providers) has both commands. Pass `-r nico-dev` in place of `-r nico`.
 
 A new deployment needs neither step.
 
-The client scope script below and the admin login in [Opening an Admin Session](../../docs/configuration/tenant-management-keycloak.md#opening-an-admin-session) reach Keycloak at `http://localhost:8080` inside the pod. A Keycloak that serves only HTTPS refuses that connection, so the script exits with a nonzero status. On such a deployment, assign the two client scopes on each client's **Client scopes** tab in the Admin Console instead: `service_account` as a default scope on every client with service accounts enabled, then `kc-admin-api` as an optional scope on `nico-api`.
+The client scope script below and the admin login in [Opening an Admin Session](../../docs/configuration/tenant-management-keycloak.md#opening-an-admin-session) reach Keycloak at `http://localhost:8080` inside the pod, which a Keycloak that serves only HTTPS refuses:
+
+- To export and restore identity provider domains over HTTPS, pass a Keycloak HTTPS URL that the pod can reach to `kcadm.sh config credentials --server` instead of `http://localhost:8080` and configure `kcadm.sh` to trust the server certificate. Sign in before exporting on `24.0`, then sign in again in the replacement pod before restoring on `26.8.3`.
+- To assign client scopes without HTTP, open each client's **Client scopes** tab in the Admin Console instead of running the script below: assign `service_account` as a default scope on every client with service accounts enabled, then `kc-admin-api` as an optional scope on `nico-api`.
 
 ```bash
 kubectl apply -k deploy/kustomize/base/keycloak -n nico-rest

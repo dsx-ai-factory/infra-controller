@@ -881,17 +881,40 @@ _keycloak_ns() {
 # When keycloak.baseURL names another Keycloak, the realm in the values file is in that
 # one, which this installer does not manage. keycloak/setup.sh then keeps its defaults,
 # the realm realm-configmap.yaml imports.
+#
+# Renders $1 through helm + jq rather than _yaml_toplevel_value so YAML quotes decode the
+# same way phase 7g's helm install decodes them, while invalid YAML fails before
+# keycloak/setup.sh migrates the database.
 _set_keycloak_scope_target() {
-    local _values="$1" _url _host _ns
-    _url="$(_yaml_toplevel_value "${_values}" keycloak baseURL)"
+    local _values="$1" _chart _rendered _lines _url _realm _client _host _ns
+    _chart="$(mktemp -d)"
+    mkdir -p "${_chart}/templates"
+    printf 'apiVersion: v2\nname: keycloak-values\nversion: 0.1.0\n' > "${_chart}/Chart.yaml"
+    printf '{{ toJson .Values }}\n' > "${_chart}/templates/values.txt"
+    _rendered="$(helm template keycloak-values "${_chart}" -f "${_values}")" || {
+        rm -rf "${_chart}"
+        return 1
+    }
+    rm -rf "${_chart}"
+    _lines="$(jq -r '
+        .["nico-rest-api"].config.keycloak
+        | [(.baseURL // ""), (.realm // ""), (.clientID // "")]
+        | if all(type == "string" and (contains("\n") | not)) then .[]
+          else error("nico-rest-api.config.keycloak baseURL, realm and clientID must be strings") end
+    ' <<< "${_rendered#*$'\n'# Source: *$'\n'}")" || return 1
+    {
+        IFS= read -r _url || true
+        IFS= read -r _realm || true
+        IFS= read -r _client || true
+    } <<< "${_lines}"
     _host="${_url#*://}"
     _host="${_host%%/*}"
     _host="${_host%%:*}"
     _ns="$(_keycloak_ns)"
     case "${_host}" in
         ""|keycloak|"keycloak.${_ns}"|"keycloak.${_ns}.svc"|"keycloak.${_ns}.svc.cluster.local")
-            KEYCLOAK_REALM="$(_yaml_toplevel_value "${_values}" keycloak realm)"
-            KEYCLOAK_REST_CLIENT_ID="$(_yaml_toplevel_value "${_values}" keycloak clientID)"
+            KEYCLOAK_REALM="${_realm}"
+            KEYCLOAK_REST_CLIENT_ID="${_client}"
             export KEYCLOAK_REALM KEYCLOAK_REST_CLIENT_ID
             ;;
         *)
