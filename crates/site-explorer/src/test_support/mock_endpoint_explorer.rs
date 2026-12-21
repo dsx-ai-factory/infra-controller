@@ -249,7 +249,19 @@ impl EndpointExplorer for MockEndpointExplorer {
         credentials: EndpointCredentials<'_>,
     ) -> Result<EndpointExplorationReport, EndpointExplorationError> {
         tracing::info!(%bmc_ip_address, "Endpoint is getting explored");
-        let sitewide_bmc_password = (credentials.load_sitewide)().await;
+        let (sitewide_bmc_password_version, planned_root) = match credentials {
+            EndpointCredentials::Periodic(periodic) => (
+                (periodic.load_sitewide)()
+                    .await
+                    .ok()
+                    .map(|password| password.version),
+                periodic.planned_root,
+            ),
+            EndpointCredentials::Manual(lookup) => {
+                lookup?;
+                (None, None)
+            }
+        };
         self.explore_endpoint_calls
             .lock()
             .unwrap()
@@ -257,10 +269,8 @@ impl EndpointExplorer for MockEndpointExplorer {
                 ip_address: bmc_ip_address.ip(),
                 boot_interface: boot_interface.cloned(),
                 boot_address_family,
-                sitewide_bmc_password_version: sitewide_bmc_password
-                    .ok()
-                    .map(|password| password.version),
-                planned_root: credentials.planned_root.map(|lookup| {
+                sitewide_bmc_password_version,
+                planned_root: planned_root.map(|lookup| {
                     lookup
                         .load_full()
                         .as_ref()

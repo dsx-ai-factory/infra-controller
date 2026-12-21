@@ -72,7 +72,8 @@ pub use endpoint_exploration_service::{
 };
 mod credentials;
 pub use credentials::{
-    EndpointCredentials, PlannedBmcRootCredentials, SiteWideBmcPassword, SiteWideBmcPasswordLoader,
+    EndpointCredentials, PeriodicEndpointCredentials, PlannedBmcRootCredentials,
+    SiteWideBmcPassword, SiteWideBmcPasswordLoader,
 };
 mod endpoint_lock;
 mod metrics;
@@ -186,17 +187,13 @@ pub fn new_bmc_explorer(
 ) -> Arc<BmcEndpointExplorer> {
     let credential_reconciler = BmcCredentialReconciler::new(
         bmc_client.clone(),
-        Some(database_connection.clone()),
+        Some(database_connection),
         instrumentation,
     );
-    BmcEndpointExplorer::new(
-        bmc_client,
-        Some(database_connection),
-        Some(credential_reconciler),
-    )
-    .with_drive_firmware(config.explore_drive_firmware)
-    .with_host_serial_rules(config.host_serial_rules.clone())
-    .into()
+    BmcEndpointExplorer::new(bmc_client, Some(credential_reconciler))
+        .with_drive_firmware(config.explore_drive_firmware)
+        .with_host_serial_rules(config.host_serial_rules.clone())
+        .into()
 }
 
 pub fn enrich_endpoint_exploration_report(

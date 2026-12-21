@@ -30,7 +30,7 @@ use sqlx::PgPool;
 
 use super::bmc_endpoint_explorer::AuthenticatedBmcClient;
 use super::credentials::BMC_AUTH_RETRY_DURATION;
-use super::{EndpointCredentials, PlannedBmcRootCredentials, SiteWideBmcPassword};
+use super::{PeriodicEndpointCredentials, PlannedBmcRootCredentials, SiteWideBmcPassword};
 
 /// The site explorer moved a device's BMC root password onto the site-wide
 /// credential during ingestion (or failed to). Rotations are infrequent and
@@ -294,9 +294,9 @@ impl BmcCredentialReconciler {
         vendor: RedfishVendor,
         product: Option<&str>,
         expected: Option<&ExpectedEntity>,
-        credentials: EndpointCredentials<'_>,
+        credentials: PeriodicEndpointCredentials<'_>,
     ) -> Result<Credentials, EndpointExplorationError> {
-        let EndpointCredentials {
+        let PeriodicEndpointCredentials {
             planned_root,
             load_sitewide,
         } = credentials;
