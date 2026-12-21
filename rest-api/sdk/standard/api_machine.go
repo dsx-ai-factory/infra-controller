@@ -2966,7 +2966,7 @@ func (r ApiGetMachinePowerStateRequest) Execute() (*MachinePowerState, *http.Res
 /*
 GetMachinePowerState Get Machine power state
 
-Read the Machine's power state live from its BMC, together with its stored power policy. The read does not issue power commands.
+Read the Machine's power state live from its hardware, together with its stored power policy. Standalone Machines are read from the BMC over Redfish; rack-scale Machines use the Site's configured reader, which can be RMS. `actual.source` reports which reader was used. The read does not issue power commands.
 
 Use it to confirm the result of a power control request: `202` from `PATCH` means the BMC accepted the request, not that the Machine reached the requested state.
 
