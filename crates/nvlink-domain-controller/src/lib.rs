@@ -12,6 +12,7 @@ mod discovering;
 mod error_state;
 mod fabric_manager;
 mod firmware;
+mod firmware_consistency;
 mod handler;
 mod io;
 mod maintenance;
