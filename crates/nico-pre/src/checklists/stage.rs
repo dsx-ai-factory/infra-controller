@@ -410,7 +410,7 @@ pub(crate) const CHECKS: &[Check] = &[
                  gateway relays to is not seen, the configured one is 10.10.126.194; logs read \
                  from sc1`. The line shows that a `nico-dhcp` pod received the packet, not which \
                  address the gateway sent it to: a gateway still relaying to an old address that \
-                 reaches the same pods passes. a pass does not validate the return path or show \
+                 reaches the same pods passes. A pass does not validate the return path or show \
                  which address the relay forwarded the request to.\n\
                  Warn: a gateway's packet left no line; observed names the gateways and says \
                  the path is not validated. This may be a false negative, not a site failure: the \
