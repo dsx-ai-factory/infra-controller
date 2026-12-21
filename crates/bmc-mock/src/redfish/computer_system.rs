@@ -150,7 +150,7 @@ pub(crate) fn add_routes<C: Callbacks + 'static>(
         .route(
             &bmc_vendor
                 .make_settings_odata_id(&redfish::boot_option::resource(SYSTEM_ID, BOOT_OPTION_ID)),
-            patch(patch_boot_option_settings::<C>),
+            get(get_boot_option_settings::<C>).patch(patch_boot_option_settings::<C>),
         )
         .route(
             &bios.odata_id,
@@ -1227,16 +1227,50 @@ async fn get_boot_options_collection<C: Callbacks>(
         .into_ok_response()
 }
 
+/// A system that takes writes through settings objects advertises one on each
+/// boot option too, which is where clients change the option's enablement.
 async fn get_boot_option<C: Callbacks>(
     State(state): State<BmcState<C>>,
     Path((system_id, boot_option_id)): Path<(String, String)>,
 ) -> Response {
-    state
+    let Some(system_state) = state.system_state.find(&system_id) else {
+        return http::not_found();
+    };
+    let Some(mut option) = system_state.boot_option(&boot_option_id) else {
+        return http::not_found();
+    };
+    if system_state.config.boot_order_mode == BootOrderMode::ViaSettings {
+        option = option.patch(
+            state
+                .service_root_state
+                .vendor
+                .settings_annotation(&redfish::boot_option::resource(&system_id, &boot_option_id)),
+        );
+    }
+    option.into_ok_response()
+}
+
+/// A boot option's settings object. Writes apply at once, so it holds the
+/// option's current values.
+async fn get_boot_option_settings<C: Callbacks>(
+    State(state): State<BmcState<C>>,
+    Path((system_id, boot_option_id)): Path<(String, String)>,
+) -> Response {
+    let Some(option) = state
         .system_state
         .find(&system_id)
         .and_then(|system_state| system_state.boot_option(&boot_option_id))
-        .map(JsonExt::into_ok_response)
-        .unwrap_or_else(http::not_found)
+    else {
+        return http::not_found();
+    };
+    let odata_id = state
+        .service_root_state
+        .vendor
+        .make_settings_odata_id(&redfish::boot_option::resource(&system_id, &boot_option_id));
+    let id = odata_id.rsplit('/').next().unwrap_or_default().to_owned();
+    option
+        .patch(json!({"@odata.id": odata_id, "Id": id}))
+        .into_ok_response()
 }
 
 async fn patch_boot_option_settings<C: Callbacks>(

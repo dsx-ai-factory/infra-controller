@@ -28,7 +28,9 @@ use mac_address::MacAddress;
 use model::errors::OperatorError;
 use model::expected_entity::ExpectedEntity;
 use model::machine::MachineInterfaceSnapshot;
-use model::site_explorer::{EndpointExplorationError, EndpointExplorationReport, ExploredEndpoint};
+use model::site_explorer::{
+    EndpointExplorationError, EndpointExplorationReport, EndpointType, ExploredEndpoint,
+};
 use sqlx::PgPool;
 
 use crate::endpoint_lock::{EndpointExplorationGuard, EndpointExplorationLocks};
@@ -169,9 +171,7 @@ impl EndpointExplorationService {
                 endpoint.target,
                 endpoint.iface,
                 endpoint.expected,
-                endpoint
-                    .last_explored
-                    .and_then(|e| e.report.last_exploration_error.as_ref()),
+                endpoint.last_explored.map(|explored| &explored.report),
                 endpoint
                     .last_explored
                     .and_then(ExploredEndpoint::boot_interface_target)
@@ -244,17 +244,25 @@ impl EndpointExplorationService {
         })
     }
 
+    /// Explores `address`, given the report stored for it, if any.
     #[allow(clippy::too_many_arguments)]
     async fn try_explore_endpoint(
         &self,
         address: SocketAddr,
         interface: &MachineInterfaceSnapshot,
         expected: Option<&ExpectedEntity>,
-        last_exploration_error: Option<&EndpointExplorationError>,
+        last_report: Option<&EndpointExplorationReport>,
         boot_interface: Option<BootInterfaceTarget>,
         credentials: EndpointCredentials<'_>,
     ) -> Option<EndpointProbeResult> {
         let guard = self.locks.try_claim(address.ip())?;
+        // An address with no explored BMC yet may have served another BMC
+        // before DHCP leased it, and drivers are chosen from this report.
+        if last_report.is_none_or(|report| report.endpoint_type == EndpointType::Unknown) {
+            self.endpoint_explorer.forget_cached_bmc(address);
+        }
+        let last_exploration_error =
+            last_report.and_then(|report| report.last_exploration_error.as_ref());
 
         let redfish_explore_started_at = Instant::now();
         let mut result = self
@@ -386,7 +394,7 @@ impl EndpointExplorationService {
                     bmc_address,
                     &bmc_interface,
                     expected.as_ref(),
-                    existing_report.last_exploration_error.as_ref(),
+                    Some(&existing_report),
                     boot_interface,
                     EndpointCredentials {
                         planned_root: None,

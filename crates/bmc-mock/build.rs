@@ -39,6 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "DellJob.v1_5_0.DellJob",
         "DellJobService.v1_2_2.DellJobService",
         "HpeiLO.v2_11_0.HpeiLO",
+        "HpeiLOManagerNetworkService.v2_3_0.HpeiLOManagerNetworkService",
         "HpeServerBootSettings.v2_0_0.HpeServerBootSettings",
         "KCSInterface.v1_1_0.KCSInterface",
         "SysLockdown.v1_0_0.SysLockdown",

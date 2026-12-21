@@ -68,6 +68,10 @@ pub trait EndpointExplorer: Send + Sync + 'static {
         boot_address_family: IpAddressFamily,
         credentials: EndpointCredentials<'_>,
     ) -> Result<EndpointExplorationReport, EndpointExplorationError>;
+
+    /// Forgets what is cached about the BMC at `address`, which may have
+    /// belonged to another BMC before DHCP leased it to this one.
+    fn forget_cached_bmc(&self, _address: SocketAddr) {}
 }
 
 /// Core has prepared its client and any IPMI restart credential. When Redfish uses
