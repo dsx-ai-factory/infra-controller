@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# A failed configure run must end the Pod so the Job retries, instead of
+# patch-approle-secret waiting for /approle-creds/done until
+# activeDeadlineSeconds.
+suite: Vault configuration job failure handling
+templates:
+  - templates/vault-config-job.yaml
+tests:
+  - it: configure leaves a failure sentinel and patch-approle-secret exits on it
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: "trap '\\[ -f /approle-creds/done \\] \\|\\| touch /approle-creds/failed' EXIT"
+        documentSelector:
+          path: kind
+          value: Job
+      - equal:
+          path: spec.template.spec.containers[1].name
+          value: patch-approle-secret
+        documentSelector:
+          path: kind
+          value: Job
+      - matchRegex:
+          path: spec.template.spec.containers[1].command[2]
+          pattern: 'until \[ -f /approle-creds/done \] \|\| \[ -f /approle-creds/failed \]; do sleep 2; done\n\[ -f /approle-creds/done \] \|\| \{ echo "configure failed" >&2; exit 1; \}'
+        documentSelector:
+          path: kind
+          value: Job
