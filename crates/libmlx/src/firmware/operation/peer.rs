@@ -114,7 +114,14 @@ pub(super) async fn wait_for_exit(fd: Arc<OwnedFd>) -> io::Result<()> {
     let descriptor = fd.try_clone()?;
     let flags = OFlag::from_bits_truncate(fcntl(&descriptor, FcntlArg::F_GETFL)?);
     fcntl(&descriptor, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
-    let observer = AsyncFd::with_interest(descriptor, Interest::READABLE)?;
+    let observer = unsafe {
+        // SAFETY: AsyncFd::register_with_interest requires that the file
+        // descriptor inside `descriptor` that we give it with is open and valid
+        // for the lifetime of the `AsyncFd` it returns. In other words, we
+        // pinky swear that haven't done any shenanigans on the inner fd.
+        AsyncFd::register_with_interest(descriptor, Interest::READABLE)
+    }?;
+
     loop {
         let mut ready = observer.readable().await?;
         let mut descriptors = [PollFd::new(observer.get_ref().as_fd(), PollFlags::POLLIN)];
