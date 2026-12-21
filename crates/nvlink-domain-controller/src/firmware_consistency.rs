@@ -81,6 +81,16 @@ enum Decision {
     Keep,
 }
 
+/// What a write does to the Domain's alert on the racks that are members.
+enum MemberAlert {
+    /// Set the alert.
+    Set(HealthProbeAlert),
+    /// Remove the alert.
+    Remove,
+    /// Leave whatever is stored.
+    Unchanged,
+}
+
 /// The discovered switches of each member rack, and a label for every declared
 /// switch position that has no tray.
 fn declared_switches(
@@ -423,10 +433,12 @@ async fn apply(
     rack_ids: Vec<RackId>,
     decision: Decision,
 ) -> Result<(), String> {
+    // Even when the evidence changes nothing, racks that left the Domain must
+    // lose its alert.
     let desired = match decision {
-        Decision::Keep => return Ok(()),
-        Decision::Alert(alert) => Some(alert),
-        Decision::Clear => None,
+        Decision::Keep => MemberAlert::Unchanged,
+        Decision::Alert(alert) => MemberAlert::Set(alert),
+        Decision::Clear => MemberAlert::Remove,
     };
     let mut txn = db::Transaction::begin(&services.db_pool)
         .await
@@ -442,14 +454,14 @@ pub(crate) async fn clear(
     txn: &mut PgConnection,
     domain_id: &NvLinkDomainId,
 ) -> Result<(), String> {
-    write_alert(txn, domain_id, &[], None).await?;
+    write_alert(txn, domain_id, &[], MemberAlert::Remove).await?;
     forget(domain_id);
     Ok(())
 }
 
-/// Sets the Domain's alert on `member_racks` and removes it from every other
-/// rack that still carries it, such as one dropped from the Domain. Alerts of
-/// other Domains in the same report are kept.
+/// Applies `desired` to the Domain's alert on `member_racks` and removes it from
+/// every other rack that still carries it, such as one dropped from the Domain.
+/// Alerts of other Domains in the same report are kept.
 ///
 /// Every affected rack is locked, in a fixed order, before its report is read.
 /// Two Domains sharing a rack therefore apply one after the other, each on the
@@ -458,7 +470,7 @@ async fn write_alert(
     txn: &mut PgConnection,
     domain_id: &NvLinkDomainId,
     member_racks: &[RackId],
-    desired: Option<HealthProbeAlert>,
+    desired: MemberAlert,
 ) -> Result<(), String> {
     let target = alert_target(domain_id);
     let holders = db::rack::find_ids_with_health_report_merge_source(&mut *txn, SOURCE)
@@ -488,6 +500,9 @@ async fn write_alert(
     .map_err(|e| format!("failed to load racks: {e}"))?;
     for rack in &racks {
         let is_member = member_racks.contains(&rack.id);
+        if is_member && matches!(desired, MemberAlert::Unchanged) {
+            continue;
+        }
         let previous = rack.health_reports.merges.get(SOURCE);
         let mut alerts = previous
             .into_iter()
@@ -495,8 +510,8 @@ async fn write_alert(
             .filter(|alert| alert.target.as_deref() != Some(target.as_str()))
             .cloned()
             .collect::<Vec<_>>();
-        if is_member {
-            alerts.extend(desired.clone());
+        if let (true, MemberAlert::Set(alert)) = (is_member, &desired) {
+            alerts.push(alert.clone());
         }
         let write = if alerts.is_empty() {
             if previous.is_none() {
@@ -880,6 +895,39 @@ mod tests {
             Some(vec![alert_target(&domain)])
         );
         assert_eq!(stored_targets(&pool, "rack-b").await, None);
+    }
+
+    #[carbide_macros::sqlx_test]
+    async fn unverified_evidence_still_drops_racks_that_left(pool: sqlx::PgPool) {
+        sqlx::query("INSERT INTO racks (id) VALUES ('rack-a'), ('rack-b')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let services = crate::tests::test_services(pool.clone());
+        let domain = NvLinkDomainId::new("domain-1".to_string());
+        let racks = |ids: &[&str]| ids.iter().map(|id| id.parse().unwrap()).collect::<Vec<_>>();
+        apply(
+            &services,
+            &domain,
+            racks(&["rack-a", "rack-b"]),
+            Decision::Alert(domain_alert(&domain)),
+        )
+        .await
+        .unwrap();
+
+        apply(&services, &domain, racks(&["rack-a"]), Decision::Keep)
+            .await
+            .unwrap();
+        assert_eq!(
+            stored_targets(&pool, "rack-a").await,
+            Some(vec![alert_target(&domain)]),
+            "a current member keeps its alert"
+        );
+        assert_eq!(
+            stored_targets(&pool, "rack-b").await,
+            None,
+            "a rack that left loses it"
+        );
     }
 
     #[carbide_macros::sqlx_test]
