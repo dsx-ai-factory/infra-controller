@@ -293,9 +293,10 @@ func (h CreateOrUpdateVPCNetworkSegmentHandler) Handle(c echo.Context) error {
 }
 
 // findNetworkSegmentPage reads the segments of one page in the order of pageIDs.
-// Segments of other types are dropped: a Core older than the type filter
-// returns every type, and Tenant segments must never be listed. On such a Core
-// a page can come back short.
+// Segments of other types are dropped: a site agent or Core older than the type
+// filter loses it and returns every type, and Tenant segments must never be
+// listed. On such a Site the total counts every type and a page can come back
+// short, until the site agent and Core are upgraded.
 func findNetworkSegmentPage(ctx context.Context, stc tclient.Client, siteID string, pageIDs []string, types []corev1.NetworkSegmentType) ([]*model.APINetworkSegment, *cutil.APIError) {
 	apiSegments := []*model.APINetworkSegment{}
 	if len(pageIDs) == 0 {
