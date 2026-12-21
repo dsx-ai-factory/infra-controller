@@ -19,7 +19,8 @@ use std::borrow::Cow;
 use std::fmt::Display;
 
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::header::LOCATION;
+use axum::http::{HeaderValue, StatusCode};
 use axum::response::Response;
 use axum::routing::get;
 use axum::{Json, Router};
@@ -27,7 +28,7 @@ use serde_json::json;
 
 use crate::bmc_state::BmcState;
 use crate::json::JsonExt;
-use crate::state::accounts::Account;
+use crate::state::accounts::{Account, CreateAccountError};
 use crate::{Callbacks, http, redfish};
 
 pub(crate) fn resource() -> redfish::Resource<'static> {
@@ -43,7 +44,7 @@ pub(crate) fn add_routes<C: Callbacks>(r: Router<BmcState<C>>) -> Router<BmcStat
     r.route(&resource().odata_id, get(get_root).patch(patch_root))
         .route(
             &ACCOUNTS_COLLECTION_RESOURCE.odata_id,
-            get(get_accounts::<C>).post(create_account),
+            get(get_accounts::<C>).post(create_account::<C>),
         )
         .route(
             format!("{}/{{account_id}}", ACCOUNTS_COLLECTION_RESOURCE.odata_id).as_str(),
@@ -106,8 +107,43 @@ async fn get_accounts<C: Callbacks>(State(state): State<BmcState<C>>) -> Respons
         .into_ok_response()
 }
 
-async fn create_account() -> Response {
-    json!({}).into_ok_response()
+/// Creates the account the request describes and answers `201 Created` with
+/// it, naming it in `Location`, as BMCs do.
+async fn create_account<C: Callbacks>(
+    State(state): State<BmcState<C>>,
+    Json(request): Json<serde_json::Value>,
+) -> Response {
+    let property = |name| {
+        request
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+    };
+    match state
+        .account_service_state
+        .create_account(
+            property("UserName"),
+            property("Password"),
+            property("RoleId"),
+        )
+        .await
+    {
+        Ok(account) => {
+            let location = account_resource(&account.id).odata_id;
+            let mut response = account_json(&account).into_response(StatusCode::CREATED);
+            response.headers_mut().insert(
+                LOCATION,
+                HeaderValue::from_str(&location).expect("account URIs are valid header values"),
+            );
+            response
+        }
+        Err(CreateAccountError::MissingProperty(property)) => {
+            http::bad_request(&format!("{property} is required to create an account"))
+        }
+        Err(CreateAccountError::UserNameInUse) => {
+            http::bad_request("an account with this UserName already exists")
+        }
+    }
 }
 
 async fn patch_account<C: Callbacks>(

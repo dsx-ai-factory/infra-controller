@@ -210,6 +210,47 @@ impl AccountServiceState {
         Ok(true)
     }
 
+    /// Adds an account under the next unused numeric id. It has no factory
+    /// default password, so it never needs the first-use password change.
+    pub(crate) async fn create_account(
+        &self,
+        username: &str,
+        password: &str,
+        role_id: &str,
+    ) -> Result<Account, CreateAccountError> {
+        for (property, value) in [
+            ("UserName", username),
+            ("Password", password),
+            ("RoleId", role_id),
+        ] {
+            if value.is_empty() {
+                return Err(CreateAccountError::MissingProperty(property));
+            }
+        }
+        let _update = self.update_lock.lock().await;
+        let mut state = self.accounts.lock().expect("mutex poisoned");
+        if state
+            .accounts
+            .iter()
+            .any(|account| account.username == username)
+        {
+            return Err(CreateAccountError::UserNameInUse);
+        }
+        let id = (1u32..)
+            .map(|id| id.to_string())
+            .find(|id| state.accounts.iter().all(|account| account.id != *id))
+            .expect("an unused account id exists");
+        let account = Account {
+            id,
+            username: username.to_owned(),
+            password: password.to_owned(),
+            factory_default_password: String::new(),
+            role_id: role_id.to_owned(),
+        };
+        state.accounts.push(account.clone());
+        Ok(account)
+    }
+
     /// Rotates every account on its factory default password to `new_password`
     pub fn change_factory_default_password(&self, new_password: impl Into<String>) {
         let new_password = new_password.into();
@@ -222,6 +263,13 @@ impl AccountServiceState {
             }
         }
     }
+}
+
+/// Why [`AccountServiceState::create_account`] refused an account.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum CreateAccountError {
+    MissingProperty(&'static str),
+    UserNameInUse,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
