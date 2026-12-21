@@ -1081,6 +1081,8 @@ pub enum RedfishSimAction {
         reset_type: SystemPowerControl,
     },
     SetUtcTimezone,
+    /// Records the default account policy write.
+    SetMachinePasswordPolicy,
     SetNtpServers(Vec<String>),
     MachineSetup {
         oem_manager_profiles: libredfish::BiosProfileVendor,
@@ -2543,7 +2545,17 @@ impl Redfish for RedfishSimClient {
     fn set_machine_password_policy<'a>(
         &'a self,
     ) -> libredfish::RedfishFuture<'a, Result<(), RedfishError>> {
-        Box::pin(async move { Ok(()) })
+        Box::pin(async move {
+            self.state
+                .lock()
+                .unwrap()
+                .hosts
+                .get_mut(&self._host)
+                .unwrap()
+                .actions
+                .push(RedfishSimAction::SetMachinePasswordPolicy);
+            Ok(())
+        })
     }
     fn update_firmware_multipart<'a>(
         &'a self,

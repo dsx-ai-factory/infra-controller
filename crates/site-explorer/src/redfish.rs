@@ -20,14 +20,13 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bmc_backend::{BackendBmc, BmcConnector};
+use bmc_backend::{BackendBmc, BmcConnector, bmc_accounts};
 use bmc_platform::{
     AuthError, BiosSettings, BootInterfaceSelector, LockdownDesiredState, LockdownScope,
     LockdownState, NicMode, PlatformError, PowerState, ResetType, ServiceRootIdentity,
     UnreachableCause,
 };
 use bmc_runtime::DriverConnector;
-use carbide_credential_rotation::bmc_accounts;
 use carbide_network::ip::IpAddressFamily;
 use carbide_redfish::boot_interface::BootInterfaceTarget;
 use carbide_redfish::libredfish::{
@@ -301,30 +300,6 @@ impl RedfishClient {
             Some(vendor) => Ok(vendor.to_string()),
             None => chassis_manufacturer(&root).await,
         }
-    }
-
-    /// Changes the root password, then applies the default account policy as
-    /// the new password.
-    pub(super) async fn set_bmc_root_password(
-        &self,
-        bmc_ip_address: SocketAddr,
-        bmc_mac_address: MacAddress,
-        report: Option<&EndpointExplorationReport>,
-        current_bmc_root_credentials: Credentials,
-        new_password: String,
-    ) -> Result<(), EndpointExplorationError> {
-        let Credentials::UsernamePassword { username, .. } = &current_bmc_root_credentials;
-        let new_credentials = Credentials::new(username.as_str(), new_password.as_str());
-        self.change_bmc_root_password(
-            bmc_ip_address,
-            bmc_mac_address,
-            report,
-            current_bmc_root_credentials,
-            &new_password,
-        )
-        .await?;
-        self.apply_bmc_root_policy(bmc_ip_address, bmc_mac_address, report, new_credentials)
-            .await
     }
 
     pub(super) async fn change_bmc_root_password(
@@ -1545,10 +1520,12 @@ mod tests {
         );
     }
 
-    /// Rotate a BMC's root password against the sim and report the vendor
-    /// each `create_client` call was made with, in order.
+    /// Set a BMC's root password against the sim as the admin
+    /// `SetBmcRootPassword` path does -- change it, then apply the policy as
+    /// the new password -- and report the vendor each `create_client` call was
+    /// made with, in order.
     ///
-    /// This is what the password-rotation contract is asserted against: the
+    /// This is what the password-change contract is asserted against: the
     /// FIRST client (which makes the actual `change_password_by_id` PATCH to
     /// `/AccountService`) must be uninitialized (`Some(RedfishVendor::Unknown)`),
     /// and only the SECOND client (which sets the password policy afterward)
@@ -1610,12 +1587,14 @@ mod tests {
         };
 
         redfish
-            .set_bmc_root_password(
+            .change_bmc_root_password(test_addr(), mac, Some(&report), factory_creds, "site_pass")
+            .await?;
+        redfish
+            .apply_bmc_root_policy(
                 test_addr(),
                 mac,
                 Some(&report),
-                factory_creds,
-                "site_pass".to_string(),
+                Credentials::new("root", "site_pass"),
             )
             .await?;
 
@@ -1626,9 +1605,9 @@ mod tests {
             .collect())
     }
 
-    /// When site-explorer rotates a BMC's root password it must make the
-    /// rotation PATCH with an uninitialized `Unknown` client and only use the
-    /// real vendor on the follow-up policy client.
+    /// A root password change must make its PATCH with an uninitialized
+    /// `Unknown` client, and only the policy applied afterward uses the real
+    /// vendor.
     ///
     /// The vendor-specific client triggers libredfish's full init path
     /// (fetches `/Systems`, `/Managers`, `/Chassis`) which is unnecessary just
@@ -1645,7 +1624,7 @@ mod tests {
     /// which pins the call count, the uninitialized rotation client, and the
     /// vendor-specific policy client all at once.
     #[tokio::test]
-    async fn set_bmc_root_password_rotates_with_unknown_then_real_vendor() {
+    async fn admin_root_password_set_uses_unknown_then_real_vendor() {
         check_cases_async(
             [
                 Case {
@@ -2482,22 +2461,21 @@ mod tests {
     }
 
     /// On the drivers backend, factory takeover of a BMC that refuses its
-    /// factory password outside AccountService changes the password, then
-    /// applies the default account policy, which the BMC only accepts with
-    /// the new password.
+    /// factory password outside AccountService changes only the password;
+    /// preingestion applies the account policy once the BMC is explored.
     #[tokio::test]
-    async fn drivers_backend_factory_takeover_changes_the_password_then_applies_policy() {
+    async fn drivers_backend_factory_takeover_changes_only_the_password() {
         let (router, _state) = host_router_with_auth(HardwareType::WiwynnGB200Nvl);
         let (router, writes) = record_writes(router);
         let bmc = drivers_bmc(router);
         let mac: MacAddress = "02:00:00:00:00:0d".parse().unwrap();
         bmc.client
-            .set_bmc_root_password(
+            .change_bmc_root_password(
                 bmc.address,
                 mac,
                 None,
                 Credentials::new(DUMMY_FACTORY_USERNAME, DUMMY_FACTORY_PASSWORD),
-                "site-pass".to_string(),
+                "site-pass",
             )
             .await
             .expect("factory takeover succeeds on drivers backend");
@@ -2511,13 +2489,10 @@ mod tests {
             .collect();
         assert_eq!(
             accepted,
-            [
-                (
-                    Method::PATCH,
-                    format!("/redfish/v1/AccountService/Accounts/{DUMMY_FACTORY_USERNAME}"),
-                ),
-                (Method::PATCH, "/redfish/v1/AccountService".to_string()),
-            ]
+            [(
+                Method::PATCH,
+                format!("/redfish/v1/AccountService/Accounts/{DUMMY_FACTORY_USERNAME}"),
+            )]
         );
     }
 

@@ -25,6 +25,7 @@
 mod accounts;
 mod attestation;
 mod bios;
+pub mod bmc_accounts;
 mod bmc_control;
 mod connector;
 mod convert;

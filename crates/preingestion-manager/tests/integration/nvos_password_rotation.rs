@@ -32,8 +32,7 @@ use model::rack_type::{
     RackProfile, RackProfileConfig,
 };
 use model::site_explorer::{
-    InitialBmcResetPhase, NvosPasswordRotationState, PreingestionState,
-    SwitchCertificateRotationState,
+    NvosPasswordRotationState, PreingestionState, SwitchCertificateRotationState,
 };
 use model::switch::{NewSwitch, SwitchConfig};
 use rpc::forge::DhcpDiscovery;
@@ -769,9 +768,7 @@ async fn dual_stack_aliases_only_run_preingestion_on_ipv4(pool: PgPool) -> TestR
     manager.run_single_iteration().await?;
     assert_eq!(
         fixture.state(&pool).await?,
-        PreingestionState::InitialBMCReset {
-            phase: InitialBmcResetPhase::Start { attempts: 0 },
-        }
+        PreingestionState::ApplyBmcAccountPolicy { last_error: None }
     );
     assert_eq!(
         fixture.state_at(&pool, ipv6).await?,

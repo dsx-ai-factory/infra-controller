@@ -76,10 +76,10 @@
 
 use std::net::SocketAddr;
 
-use bmc_platform::PlatformError;
-use carbide_credential_rotation::bmc_accounts::{
+use bmc_backend::bmc_accounts::{
     apply_bmc_root_policy, change_bmc_root_password, probe_bmc_credentials,
 };
+use bmc_platform::PlatformError;
 use carbide_credential_rotation::site_explorer_pause::{self, GateDecision};
 use carbide_redfish::state_handler::state_handler_platform_error as platform_error;
 use carbide_secrets::credentials::{BmcCredentialType, CredentialKey, Credentials};

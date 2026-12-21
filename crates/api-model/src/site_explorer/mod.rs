@@ -706,7 +706,14 @@ pub enum PreingestionState {
         phase: InitialResetPhase,
         last_time: DateTime<Utc>,
     },
-    /// One-shot BMC reset run immediately after `Initial` for every endpoint,
+    /// Applies the BMC's default account policy as its stored root credentials
+    /// before `InitialBMCReset`. Each run retries until it applies;
+    /// `last_error` says why the latest attempt did not.
+    ApplyBmcAccountPolicy {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_error: Option<String>,
+    },
+    /// One-shot BMC reset run after `ApplyBmcAccountPolicy` for every endpoint,
     /// so a freshly-booted BMC report is what pairing/ingestion reads. Notably
     /// refreshes GB200 host BMCs that intermittently drop a DPU from their
     /// PCIe inventory.

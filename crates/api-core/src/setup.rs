@@ -2982,7 +2982,11 @@ async fn initialize_and_start_controllers<'a>(
         carbide_config.ntp_servers.clone(),
         api_service.instrumentation.clone(),
     )
-    .with_driver_connector(driver_connector.clone());
+    .with_bmc_connector(BmcConnector::new_with_direct(
+        shared_redfish_pool.clone(),
+        direct_redfish_pool.clone(),
+        driver_connector.clone(),
+    ));
 
     let preingestion_manager = match component_manager.as_ref() {
         Some(manager) => preingestion_manager.with_component_manager(
