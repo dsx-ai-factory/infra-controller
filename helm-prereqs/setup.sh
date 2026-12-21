@@ -1166,9 +1166,17 @@ if kubectl get configmap nodelocaldns -n kube-system &>/dev/null; then
           "${NODEDNS_DESIRED}" != "0" && "${NODEDNS_DESIRED}" != "-1" ]]; then
         echo "DNS OK — nodelocaldns ${NODEDNS_READY}/${NODEDNS_DESIRED} ready"
     else
-        echo "NodeLocal DNSCache not ready (${NODEDNS_READY}/${NODEDNS_DESIRED}) — deploying DaemonSet..."
-        # apply may fail with "selector immutable" if DaemonSet already exists
-        kubectl apply -f operators/nodelocaldns-daemonset.yaml 2>/dev/null || true
+        # Only a missing DaemonSet is created: an existing one can carry the
+        # cluster's own settings, such as its node-cache image.
+        _nodelocaldns="$(kubectl get daemonset nodelocaldns -n kube-system --ignore-not-found -o name)"
+        if [[ -n "${_nodelocaldns}" ]]; then
+            echo "NodeLocal DNSCache not ready (${NODEDNS_READY}/${NODEDNS_DESIRED}) — waiting for it..."
+        else
+            echo "NodeLocal DNSCache DaemonSet missing — deploying it..."
+            # Something else can create it first; it is waited for then too.
+            kubectl create -f operators/nodelocaldns-daemonset.yaml ||
+                kubectl get daemonset nodelocaldns -n kube-system -o name
+        fi
         kubectl rollout status daemonset/nodelocaldns -n kube-system --timeout=120s
         echo "NodeLocal DNSCache ready — waiting 10s for iptables to converge..."
         sleep 10
