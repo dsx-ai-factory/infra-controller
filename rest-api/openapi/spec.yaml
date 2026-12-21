@@ -19699,7 +19699,7 @@ paths:
           name: type
           in: query
           required: false
-          description: Only return segments of this type. Omit to return the `Admin`, `Underlay` and `HostInband` segments of the Site.
+          description: Only return segments of this type. Omit to return the Admin, Underlay and HostInband segments of the Site.
         - schema:
             $ref: '#/components/schemas/PageNumber'
           name: pageNumber

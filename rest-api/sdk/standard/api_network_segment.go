@@ -223,7 +223,7 @@ func (r ApiGetAllNetworkSegmentRequest) SiteId(siteId string) ApiGetAllNetworkSe
 	return r
 }
 
-// Only return segments of this type. Omit to return the &#x60;Admin&#x60;, &#x60;Underlay&#x60; and &#x60;HostInband&#x60; segments of the Site.
+// Only return segments of this type. Omit to return the Admin, Underlay and HostInband segments of the Site.
 func (r ApiGetAllNetworkSegmentRequest) Type_(type_ string) ApiGetAllNetworkSegmentRequest {
 	r.type_ = &type_
 	return r
