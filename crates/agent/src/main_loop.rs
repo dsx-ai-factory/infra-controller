@@ -1299,12 +1299,19 @@ impl AgentServicePlatform for LinuxAgentPlatform<'_> {
                 .await
             }
         };
-        // Include Astra failures in the overall DPU health report. Do this
-        // only if hbn is up.
-        self.is_hbn_up = health::is_up(&health_report);
+
+        // Include Astra failures in the DPU health report.
+        // The health::is_up() check below saves HBN availability for the next
+        // iteration. If that check found HBN unavailable in the previous
+        // iteration, reconcile_network() is skipped in this iteration and
+        // astra_result will be None.
         if astra_required {
             health::record_astra_update(&mut health_report, update.astra_result.as_ref());
         }
+
+        // Check if HBN is up, this determines whether the next iteration can
+        // reconcile network configuration.
+        self.is_hbn_up = health::is_up(&health_report);
         let is_healthy = !health_report.successes.is_empty() && health_report.alerts.is_empty();
         tracing::info!(%self.machine_id, ?health_report, "DPU health");
         status_out.dpu_health = Some(health_report.into());
