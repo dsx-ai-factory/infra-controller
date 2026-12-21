@@ -37,7 +37,7 @@ pub trait EndpointExplorer: Send + Sync + 'static {
         &self,
     ) -> Result<SiteWideBmcPassword, EndpointExplorationError>;
 
-    /// Loads a BMC's existing per-device root credential for a periodic plan.
+    /// Loads a BMC's existing per-device root credential.
     async fn load_bmc_root_credentials(
         &self,
         mac_address: MacAddress,
@@ -52,8 +52,8 @@ pub trait EndpointExplorer: Send + Sync + 'static {
     /// reads succeed, unsupported IPv6 verification returns inventory with a
     /// not-ready setup status.
     ///
-    /// The loader is called only when ingestion needs the site-wide password;
-    /// stored or retained BMC credentials do not require it for manual exploration.
+    /// Periodic setup can use the site-wide password.
+    /// Manual probes require an existing per-BMC credential.
     #[allow(
         clippy::too_many_arguments,
         reason = "the endpoint and credential loader are separate probe inputs; the boot family applies even without a NIC"

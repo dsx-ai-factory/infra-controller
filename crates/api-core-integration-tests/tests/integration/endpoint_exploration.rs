@@ -17,23 +17,27 @@
 
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use carbide_redfish::libredfish::test_support::RedfishSim;
+use carbide_secrets::credentials::{
+    BmcCredentialType, CredentialKey, CredentialReader, CredentialWriter, Credentials,
+};
 use carbide_test_harness::MockEndpointExplorer;
 use carbide_test_harness::prelude::*;
 use carbide_test_harness::test_support::fixture_config::FixtureDefault as _;
+use mac_address::MacAddress;
+use model::expected_machine::{ExpectedMachine, ExpectedMachineData};
 use model::site_explorer::{EndpointExplorationError, ExploredEndpoint};
 use model::test_support::{DpuConfig, ManagedHostConfig};
 use tonic::Request;
 
-#[sqlx_test]
-async fn manual_exploration_leaves_detached_dpf_recovery_to_the_periodic_explorer(
+async fn discover_bmc(
     pool: PgPool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    use db::dpf_bmc_rotation as recovery;
-
+    mac: MacAddress,
+) -> Result<(TestHarness, Arc<RedfishSim>, IpAddr), Box<dyn std::error::Error>> {
     let sim = Arc::new(RedfishSim::default());
-    let env = TestHarness::builder(pool.clone())
+    let env = TestHarness::builder(pool)
         .with_api_builder_fn({
             let sim = sim.clone();
             move |builder| builder.with_redfish_pool(sim)
@@ -44,8 +48,6 @@ async fn manual_exploration_leaves_detached_dpf_recovery_to_the_periodic_explore
         .network_controller()
         .create_underlay_segment(&env.test_domain().await)
         .await;
-    let dpu = DpuConfig::default();
-    let mac = dpu.bmc_mac_address;
     let ip: IpAddr = env
         .api()
         .discover_dhcp(
@@ -55,6 +57,98 @@ async fn manual_exploration_leaves_detached_dpf_recovery_to_the_periodic_explore
         .into_inner()
         .address
         .parse()?;
+    Ok((env, sim, ip))
+}
+
+#[sqlx_test]
+async fn manual_exploration_requires_initialized_per_bmc_credentials(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let host = ManagedHostConfig::default();
+    let mac = host.bmc_mac_address;
+    let (env, sim, ip) = discover_bmc(pool, mac).await?;
+    sim.set_enforce_auth(true);
+    sim.seed_user("root", "retained-password");
+    let mut txn = env.db_txn().await;
+    db::expected_machine::create(
+        &mut txn,
+        ExpectedMachine {
+            id: None,
+            bmc_mac_address: mac,
+            data: ExpectedMachineData {
+                bmc_retain_credentials: Some(true),
+                bmc_username: "root".to_string(),
+                bmc_password: "retained-password".to_string(),
+                ..Default::default()
+            },
+        },
+    )
+    .await?;
+    db::explored_endpoints::insert(ip, &host.into(), false, &mut txn).await?;
+    db::explored_endpoints::request_exploration_for_addresses(&[ip], &mut txn).await?;
+    txn.commit().await?;
+
+    assert_missing_bmc_credentials(&env, &sim, ip, mac).await
+}
+
+fn bmc_root_key(mac: MacAddress) -> CredentialKey {
+    CredentialKey::BmcCredentials {
+        credential_type: BmcCredentialType::BmcRoot {
+            bmc_mac_address: mac,
+        },
+    }
+}
+
+async fn assert_missing_bmc_credentials(
+    env: &TestHarness,
+    sim: &RedfishSim,
+    ip: IpAddr,
+    mac: MacAddress,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let before = explored_endpoint(env, ip).await?;
+    let explore = env
+        .api()
+        .explore(Request::new(rpc::forge::BmcEndpointRequest {
+            ip_address: ip.to_string(),
+            mac_address: None,
+        }))
+        .await
+        .unwrap_err();
+    let refresh = env
+        .api()
+        .refresh_endpoint_report(Request::new(rpc::forge::RefreshEndpointReportRequest {
+            ip_address: ip.to_string(),
+        }))
+        .await
+        .unwrap_err();
+    for error in [explore, refresh] {
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert!(error.message().contains("credential add-bmc"));
+        assert!(error.message().contains(&mac.to_string()));
+    }
+    assert_eq!(explored_endpoint(env, ip).await?, before);
+    assert!(sim.create_client_calls().is_empty());
+    assert!(sim.auth_attempts().is_empty());
+    assert_eq!(
+        env.api()
+            .credential_manager()
+            .get_credentials(&bmc_root_key(mac))
+            .await
+            .unwrap(),
+        None
+    );
+    Ok(())
+}
+
+#[sqlx_test]
+async fn manual_exploration_leaves_detached_dpf_recovery_to_the_periodic_explorer(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use db::dpf_bmc_rotation as recovery;
+
+    let dpu = DpuConfig::default();
+    let mac = dpu.bmc_mac_address;
+    let (env, sim, ip) = discover_bmc(pool.clone(), mac).await?;
     let host_id = model::test_support::machine_snapshot::host_machine_id();
     let operation_id = uuid::Uuid::new_v4();
     let mut txn = env.db_txn().await;
@@ -77,6 +171,13 @@ async fn manual_exploration_leaves_detached_dpf_recovery_to_the_periodic_explore
     recovery::detach(&mut txn, &host_id, &[mac]).await?;
     txn.commit().await?;
 
+    assert_missing_bmc_credentials(&env, &sim, ip, mac).await?;
+
+    // A stored password still cannot be used while DPF owns the credential.
+    let store = env.api().credential_manager();
+    let root = bmc_root_key(mac);
+    let stored = Credentials::new("root", "stored-password");
+    store.create_credentials(&root, &stored).await.unwrap();
     let baseline = explored_endpoint(&env, ip).await?;
     let error = env
         .api()
@@ -114,6 +215,7 @@ async fn manual_exploration_leaves_detached_dpf_recovery_to_the_periodic_explore
         .expect("recovery must remain pending");
     assert_eq!(pending.operation_id, operation_id);
     assert!(pending.detached && pending.patch_pending);
+    assert_eq!(store.get_credentials(&root).await.unwrap(), Some(stored));
     assert!(sim.create_client_calls().is_empty());
     assert!(sim.auth_attempts().is_empty());
     Ok(())
@@ -151,11 +253,16 @@ async fn test_manual_exploration_preserves_endpoint_results_when_sitewide_passwo
         key: "machines/bmc/site/root".to_string(),
         cause: "site-wide password unavailable".to_string(),
     };
-    endpoint_explorer.set_sitewide_bmc_password_result(Err(load_error.clone()));
+    endpoint_explorer.set_sitewide_bmc_password_result(Err(load_error));
+    let sitewide_loads = &endpoint_explorer.sitewide_bmc_password_loads;
+    let loads_before = sitewide_loads.load(Ordering::Relaxed);
+    let probe_error = EndpointExplorationError::Unreachable {
+        details: Some("test transport failure".to_string()),
+    };
 
     for (scenario, endpoint_result) in [
         ("stored BMC credentials", Ok(initial.report.clone())),
-        ("site-wide password required", Err(load_error)),
+        ("the inventory probe fails", Err(probe_error)),
     ] {
         let expected_error = endpoint_result.as_ref().err().cloned();
         endpoint_explorer.insert_endpoint_result(bmc_ip, endpoint_result);
@@ -198,7 +305,7 @@ async fn test_manual_exploration_preserves_endpoint_results_when_sitewide_passwo
             let error = result.expect_err("ad-hoc exploration returns the endpoint error directly");
             assert_eq!(error.code(), tonic::Code::Internal, "{scenario}");
             assert!(
-                error.message().contains("machines/bmc/site/root"),
+                error.message().contains("test transport failure"),
                 "{scenario}: {error}"
             );
         } else {
@@ -208,6 +315,11 @@ async fn test_manual_exploration_preserves_endpoint_results_when_sitewide_passwo
             endpoint_explorer.explore_endpoint_call_count(),
             calls_before + 2,
             "{scenario}: each manual request must reach the endpoint explorer"
+        );
+        assert_eq!(
+            sitewide_loads.load(Ordering::Relaxed),
+            loads_before,
+            "{scenario}: manual requests must not load the site-wide password"
         );
         assert_eq!(
             explored_endpoint(&env, bmc_ip).await?.report_version,

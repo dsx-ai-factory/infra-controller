@@ -103,8 +103,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         carbide_ipmi::test_support(),
         credential_provider.clone(),
     ));
-    let explorer = BmcEndpointExplorer::new(bmc_client, None, None)
-        .with_drive_firmware(args.explore_drive_firmware);
+    let explorer =
+        BmcEndpointExplorer::new(bmc_client, None).with_drive_firmware(args.explore_drive_firmware);
 
     let ip = args.bmc_ip.parse()?;
     let port = args.bmc_port;

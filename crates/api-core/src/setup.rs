@@ -926,7 +926,6 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
         database_connection: db_pool.clone(),
         dpu_health_log_limiter: LogLimiter::default(),
         dynamic_settings,
-        endpoint_explorer: bmc_explorer,
         bmc_client: bmc_client.clone(),
         endpoint_exploration_service: endpoint_exploration_service.clone(),
         eth_data,

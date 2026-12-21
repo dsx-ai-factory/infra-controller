@@ -51,12 +51,20 @@ pub type SiteWideBmcPasswordLoader<'a> = Box<
 /// Reading or replacing the value does not serialize probes.
 pub type PlannedBmcRootCredentials = ArcSwap<Result<Credentials, EndpointExplorationError>>;
 
-/// Credential inputs for one endpoint probe.
-pub struct EndpointCredentials<'a> {
-    /// Periodic probes reuse the plan's lookup. Ad-hoc probes load on demand.
+/// Credential inputs shared by a periodic probe and credential setup.
+pub struct PeriodicEndpointCredentials<'a> {
+    /// The plan's credential lookup for this MAC, when available.
     pub planned_root: Option<&'a PlannedBmcRootCredentials>,
     /// Called only if initialization needs the site-wide password.
     pub load_sitewide: SiteWideBmcPasswordLoader<'a>,
+}
+
+/// Only periodic probes may initialize per-BMC credentials.
+pub enum EndpointCredentials<'a> {
+    /// Periodic probes can initialize credentials if the per-BMC lookup was empty.
+    Periodic(PeriodicEndpointCredentials<'a>),
+    /// A manual probe uses the per-BMC credential or propagates its lookup error.
+    Manual(Result<Credentials, EndpointExplorationError>),
 }
 
 pub(super) fn get_bmc_root_credential_key(bmc_mac_address: MacAddress) -> CredentialKey {
