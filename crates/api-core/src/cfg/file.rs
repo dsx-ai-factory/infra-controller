@@ -1354,10 +1354,10 @@ pub struct CredentialFileSourceConfig {
 #[serde(rename_all = "snake_case")]
 pub enum BmcBackend {
     /// libredfish clients.
-    #[default]
     Libredfish,
     /// The drivers selected for each BMC by `bmc_driver_rules` and the
     /// compiled rules.
+    #[default]
     Drivers,
 }
 
