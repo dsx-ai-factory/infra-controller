@@ -166,8 +166,9 @@ pub(super) async fn setup_and_run(
 
     // Containerized (DPF) mode starts not-ready: the pod should only become
     // Ready once the first GetManagedHostNetworkConfig iteration has actually
-    // applied HBN, DHCP, and FMDS config in the same service iteration. DpuOs
-    // mode has no such probe wired up, so it stays ready by default.
+    // applied HBN, DHCP, and FMDS config in the same service iteration and
+    // verified any required Astra attachments. DpuOs mode has no such probe
+    // wired up, so it stays ready by default.
     let health_controller = metrics_endpoint::HealthController::new();
     if options.agent_platform_type.is_containerized() {
         health_controller.set_ready(false);
@@ -510,6 +511,7 @@ pub(super) async fn setup_and_run(
         client_cert_renewer,
         hbn_device_names,
         is_hbn_up: false,
+        initial_hbn_dhcp_fmds_apply_ok: false,
         hbn_file_configs: hbn::HBNContainerFileConfigs::default(),
         has_logged_stable: false,
         version_check_time: std::time::Instant::now(),
@@ -592,6 +594,9 @@ struct LinuxAgentPlatform<'a> {
     client_cert_renewer: ClientCertRenewer,
     hbn_device_names: HBNDeviceNames,
     is_hbn_up: bool,
+    /// Tracks if HBN, DHCP, and FMDS have been successfully applied together
+    /// at least once. Sticky, stays true for the agent process once set.
+    initial_hbn_dhcp_fmds_apply_ok: bool,
     hbn_file_configs: hbn::HBNContainerFileConfigs,
     has_logged_stable: bool,
     started_at: std::time::Instant,
@@ -609,9 +614,11 @@ struct LinuxAgentPlatform<'a> {
     extension_service_manager: extension_services::ExtensionServiceManager,
     nvue_context: Option<NvueClientContext>,
     dhcp_interface_translation_mode: Option<InterfaceTranslationMode>,
-    /// Backs the metrics endpoint's `/ready`. Sticky: only ever flips to ready
-    /// (never back to not-ready) once the first HBN+DHCP+FMDS apply succeeds
-    /// in containerized (DPF) mode; unused in DpuOs mode.
+    /// Backs the metrics endpoint's `/ready` in containerized (DPF) mode.
+    /// Requires initial_hbn_dhcp_fmds_apply_ok to be set and convergence of
+    /// Astra attachments. While initial_hbn_dhcp_fmds_apply_ok is sticky once
+    /// set, astra convergence can cause the readiness state to change;
+    /// unused in DpuOs mode.
     health_controller: metrics_endpoint::HealthController,
     fmds_instance_config_version: FmdsInstanceConfigVersion,
     last_ovs_restart_version: Option<String>,
@@ -1219,15 +1226,28 @@ impl AgentServicePlatform for LinuxAgentPlatform<'_> {
             .update(instance_data.clone(), Some(conf.clone()))
             .await;
 
-        // Mark the pod Ready once HBN, DHCP, and FMDS have all been
-        // applied successfully in the same iteration. Sticky: never
-        // reset back to not-ready by a later failure. No-op in DpuOs
-        // mode, which has no readiness probe wired up.
-        if self.options.agent_platform_type.is_containerized()
-            && update.applied
-            && fmds_update.is_ok()
-        {
-            self.health_controller.set_ready(true);
+        let astra_required = conf
+            .astra_config
+            .as_ref()
+            .is_some_and(|config| config.is_attachment_config_present.unwrap_or(true));
+
+        // Set the /ready state based on initial_hbn_dhcp_fmds_apply_ok and
+        // astra convergence state. The initial_hbn_dhcp_fmds_apply_ok is sticky
+        // once set, /ready can change based on astra convergence state.
+        if self.options.agent_platform_type.is_containerized() {
+            self.initial_hbn_dhcp_fmds_apply_ok |= update.applied && fmds_update.is_ok();
+            let ready = self.initial_hbn_dhcp_fmds_apply_ok
+                && (!astra_required || matches!(update.astra_result.as_ref(), Some(Ok(()))));
+            if ready != self.health_controller.is_ready() {
+                tracing::info!(
+                    %self.machine_id,
+                    ready,
+                    astra_required,
+                    initial_hbn_dhcp_fmds_apply_succeeded = self.initial_hbn_dhcp_fmds_apply_ok,
+                    "DPU agent pod readiness changed"
+                );
+                self.health_controller.set_ready(ready);
+            }
         }
 
         // Acknowledge only the instance config FMDS accepted. Core derives
@@ -1282,11 +1302,7 @@ impl AgentServicePlatform for LinuxAgentPlatform<'_> {
         // Include Astra failures in the overall DPU health report. Do this
         // only if hbn is up.
         self.is_hbn_up = health::is_up(&health_report);
-        if conf
-            .astra_config
-            .as_ref()
-            .is_some_and(|config| config.is_attachment_config_present.unwrap_or(true))
-        {
+        if astra_required {
             health::record_astra_update(&mut health_report, update.astra_result.as_ref());
         }
         let is_healthy = !health_report.successes.is_empty() && health_report.alerts.is_empty();

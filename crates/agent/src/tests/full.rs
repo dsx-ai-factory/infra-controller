@@ -904,8 +904,13 @@ async fn hbn_apply_failure_retries_the_same_network_configuration_before_acknowl
     result
 }
 
-/// An actual Weave failure must reach Core without withholding successful
-/// HBN/DHCP acknowledgements, and the same desired configuration must recover.
+/// Runs the agent against mock Core, DHCP, and Weave services to verify Astra
+/// health reporting and pod readiness without withholding successful HBN/DHCP
+/// acknowledgements. Checks initial failure, recovery, and failure after success
+/// with unchanged desired configuration: Core receives the corresponding health
+/// alert or success, and the real `/ready` endpoint returns 503 or 200. Removing
+/// or intentionally omitting attachment configuration restores readiness and
+/// removes the Astra health probe even while Weave remains unavailable.
 #[tokio::test(flavor = "multi_thread")]
 async fn astra_failure_reports_without_blocking_network_configuration_and_recovers()
 -> eyre::Result<()> {
@@ -926,7 +931,7 @@ async fn astra_failure_reports_without_blocking_network_configuration_and_recove
             "ASTRA_RECOVERY_TEST_CHILD",
         )?;
         // Allow each report phase to finish, including loss after success and omission.
-        let output = tokio::time::timeout(Duration::from_secs(330), command.output()).await??;
+        let output = tokio::time::timeout(Duration::from_secs(510), command.output()).await??;
         eyre::ensure!(
             output.status.success()
                 && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
@@ -988,9 +993,31 @@ async fn astra_failure_reports_without_blocking_network_configuration_and_recove
             eyre::bail!("test fixture did not configure an agent run");
         };
         run.dhcp_grpc_server = Some(format!("http://{dhcp_addr}"));
-        let config = fs::read_to_string(config_file.path())?
-            .replace("main-loop-idle-secs = 30", "main-loop-idle-secs = 1");
-        fs::write(config_file.path(), config)?;
+        run.agent_platform_type = crate::AgentPlatformType::Containerized;
+        let mut config = crate::AgentConfig::load_from(config_file.path())?;
+        config.period.main_loop_idle_secs = 1;
+        config.forge_system.local_api_socket = directory.path().join("agent.sock").display().to_string();
+        config.forge_system.client_cert = directory.path().join("client-cert.pem").display().to_string();
+        config.forge_system.client_key = directory.path().join("client-key.pem").display().to_string();
+        let root_ca = directory.path().join("root-ca.pem");
+        fs::copy(&config.forge_system.root_ca, &root_ca)?;
+        config.forge_system.root_ca = root_ca.display().to_string();
+
+        // Enable the real /ready endpoint on a private test port.
+        let metrics_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let metrics_address = metrics_listener.local_addr()?;
+        config.telemetry.prometheus_enabled = true;
+        config.telemetry.metrics_address = metrics_address.to_string();
+        fs::write(config_file.path(), toml::to_string(&config)?)?;
+        drop(metrics_listener);
+        let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build()?;
+        let readiness_url = format!("http://{metrics_address}/ready");
+        let check_readiness = async |expected: StatusCode| {
+            let response = client.get(&readiness_url).send().await?;
+            eyre::ensure!(response.status() == expected,
+                "unexpected pod readiness: expected {expected}, received {}", response.status());
+            Ok::<_, eyre::Report>(())
+        };
         fs::create_dir_all(directory.path().join("var/support/forge-dhcp/conf"))?;
         let startup_path = directory.path().join(crate::nvue::PATH);
         // A changed startup file proves HBN applied the configuration during
@@ -1028,6 +1055,7 @@ async fn astra_failure_reports_without_blocking_network_configuration_and_recove
                 })
             })
             .await?;
+            check_readiness(StatusCode::SERVICE_UNAVAILABLE).await?;
             eyre::ensure!(
                 failed.astra_config_status == Some(rpc::forge::AstraConfigStatus {
                     is_attachment_status_present: Some(true),
@@ -1063,6 +1091,7 @@ async fn astra_failure_reports_without_blocking_network_configuration_and_recove
                 })
             })
             .await?;
+            check_readiness(StatusCode::OK).await?;
             eyre::ensure!(
                 recovered.network_config_version == failed.network_config_version
                     && recovered.instance_network_config_version
@@ -1087,6 +1116,7 @@ async fn astra_failure_reports_without_blocking_network_configuration_and_recove
             for reject in [true, false] {
                 weave_state.lock().await.reject_network_lists = reject;
                 let report = wait_for_network_status(&state, |status| astra_health_matches(status, reject)).await?;
+                check_readiness(if reject { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK }).await?;
                 eyre::ensure!(
                     report.network_config_version == recovered.network_config_version
                         && report.instance_network_config_version == recovered.instance_network_config_version,
@@ -1094,16 +1124,28 @@ async fn astra_failure_reports_without_blocking_network_configuration_and_recove
                 );
             }
 
-            // A configuration that intentionally omits attachments must stop
-            // reporting the probe, even though attachments were required before.
-            // Neither an alert nor a success applies when convergence is not required.
-            state.lock().await.astra_config.as_mut().unwrap().is_attachment_config_present = Some(false);
-            wait_for_network_status(&state, |status| {
-                status.dpu_health.as_ref().is_some_and(|health| {
-                    !health.alerts.iter().any(|probe| probe.id == "AstraWeaveConvergence")
-                        && !health.successes.iter().any(|probe| probe.id == "AstraWeaveConvergence")
-                })
-            }).await?;
+            // Removing the requirement must restore readiness even while Weave
+            // remains unavailable. Neither an alert nor a success probe applies.
+            let required_config = state.lock().await.astra_config.clone().unwrap();
+            let omitted_config = rpc::forge::AstraConfig {
+                is_attachment_config_present: Some(false),
+                ..required_config.clone()
+            };
+            for config in [Some(omitted_config), None] {
+                state.lock().await.astra_config = Some(required_config.clone());
+                weave_state.lock().await.reject_network_lists = true;
+                wait_for_network_status(&state, |status| astra_health_matches(status, true)).await?;
+                check_readiness(StatusCode::SERVICE_UNAVAILABLE).await?;
+
+                state.lock().await.astra_config = config;
+                wait_for_network_status(&state, |status| {
+                    status.dpu_health.as_ref().is_some_and(|health| {
+                        !health.alerts.iter().any(|probe| probe.id == "AstraWeaveConvergence")
+                            && !health.successes.iter().any(|probe| probe.id == "AstraWeaveConvergence")
+                    })
+                }).await?;
+                check_readiness(StatusCode::OK).await?;
+            }
             eyre::ensure!(!agent.is_finished(), "agent exited during astra recovery");
             Ok::<_, eyre::Report>(())
         }
