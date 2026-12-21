@@ -416,20 +416,23 @@ pub async fn set_boot_interface_id(
 
 /// Set an interface's attached DPU within the caller's open transaction.
 /// Keep that transaction through the row lock, host-state check and update.
-/// Repeating the same association is allowed. Changing a host data interface's
-/// DPU during its initial NIC firmware update returns `FailedPrecondition`.
+/// Repeating the same association is allowed. A host data link cannot change
+/// during initial NIC flashing or while its attached DPU has a started request
+/// in a reserved NIC maintenance window. Failure recovery needs that link to
+/// find the original DPU, including after the host leaves reprovisioning.
 pub async fn associate_interface_with_dpu_machine(
     interface_id: &MachineInterfaceId,
     dpu_machine_id: &MachineId,
     txn: &mut PgConnection,
 ) -> Result<MachineInterfaceId, DatabaseError> {
-    // The manager locks the host's interfaces before selecting a physical NIC.
-    // Serialize a changed DPU link with that decision. Rediscovery may repeat
-    // the existing link while Scout is using the saved selection.
+    // Initial NIC admission and combined DPU/NIC admission lock the host's
+    // interfaces before committing. Read the host's state after taking this
+    // lock so a concurrent admission's reservation is visible.
     let query = "SELECT CASE WHEN interface_type = 'Data' AND machine_id != $2
-                       AND attached_dpu_machine_id IS DISTINCT FROM $2 THEN machine_id END
+                       AND attached_dpu_machine_id IS DISTINCT FROM $2 THEN machine_id END,
+                       attached_dpu_machine_id
                  FROM machine_interfaces WHERE id = $1 FOR NO KEY UPDATE";
-    let owner: Option<MachineId> = sqlx::query_scalar(query)
+    let (owner, previous_dpu): (Option<MachineId>, Option<MachineId>) = sqlx::query_as(query)
         .bind(*interface_id)
         .bind(dpu_machine_id)
         .fetch_one(&mut *txn)
@@ -438,17 +441,21 @@ pub async fn associate_interface_with_dpu_machine(
     if let Some(owner) =
         owner.and_then(|id| carbide_uuid::machine::HostMachineId::try_from(id).ok())
     {
-        let query = "SELECT EXISTS (SELECT 1 FROM machines WHERE id = $1
-                     AND controller_state->>'state' = 'nicfirmwareupdating'
-                     AND (nic_firmware_baseline->'initial_preparation') ? 'Requalifying')";
+        let query = "SELECT EXISTS (SELECT 1 FROM machines WHERE id = $1 AND (
+                         (controller_state->>'state' = 'nicfirmwareupdating'
+                          AND (nic_firmware_baseline->'initial_preparation') ? 'Requalifying')
+                         OR (nic_firmware_baseline->'idle_update'->>'state' = 'started'
+                             AND EXISTS (SELECT 1 FROM machines dpu WHERE dpu.id = $2
+                                         AND dpu.reprovisioning_requested->>'started_at' IS NOT NULL))))";
         if sqlx::query_scalar::<_, bool>(query)
             .bind(owner)
+            .bind(previous_dpu)
             .fetch_one(&mut *txn)
             .await
             .map_err(|e| DatabaseError::query(query, e))?
         {
             return Err(DatabaseError::FailedPrecondition(format!(
-                "host {owner} is updating NIC firmware; retry the DPU association after it finishes"
+                "NIC firmware maintenance on host {owner} still requires this interface; retry the DPU association after maintenance"
             )));
         }
     }

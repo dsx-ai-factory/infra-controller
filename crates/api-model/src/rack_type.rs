@@ -439,7 +439,7 @@ pub struct RackFirmwareObjectConfig {
     pub url: url::Url,
 
     /// Named credential containing the artifact access token sent to RMS during
-    /// compute-tray preingestion.
+    /// compute-tray and switch preingestion.
     ///
     /// The credential is read when the operation starts, so rack profiles do
     /// not contain secret material. When omitted, RMS receives its no-auth

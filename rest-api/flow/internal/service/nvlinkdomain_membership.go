@@ -57,8 +57,7 @@ func (rs *FlowServerImpl) populateComponentInfo(
 // populateNVLinkDomains sets the Core NVLink Domains of the returned racks and
 // components. A component belongs to the Domain whose discovered members
 // include it; a rack belongs to every Domain with a member in it. The fields
-// stay empty without a Core client. Core Domain IDs are strings, so only the
-// external ID fields carry them. Rack and component reads do not depend on
+// stay empty without a Core client. Rack and component reads do not depend on
 // Core: when Core cannot list Domains, the fields stay empty and the failure
 // is logged.
 func (rs *FlowServerImpl) populateNVLinkDomains(
@@ -74,12 +73,12 @@ func (rs *FlowServerImpl) populateNVLinkDomains(
 	}
 	for _, r := range racks {
 		if r != nil {
-			r.NvlDomainIds, r.NvlDomainExternalIds = nil, nil
+			r.NvlDomainExternalIds = nil
 		}
 	}
 	for _, c := range allComponents {
 		if c != nil {
-			c.NvlDomainId, c.NvlDomainExternalId = nil, nil
+			c.NvlDomainExternalId = nil
 		}
 	}
 	if rs.nvLinkDomains == nil || (len(racks) == 0 && len(allComponents) == 0) {

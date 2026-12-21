@@ -2,7 +2,7 @@
 
 This page explains what IP resource pools are, which named pools exist, what each pool is used for, how to size them correctly for a site, and how to inspect and grow them at runtime.
 
-It is intended for operations engineers deploying or scaling a NICo-managed site who need to configure IP address pools in the API server configuration.
+It is intended for operations engineers deploying or scaling a NICo-managed site who need to configure IP address pools.
 
 ---
 
@@ -46,13 +46,13 @@ When `fnn.admin_vpc.enabled` is true, an unassigned host can already use an Admi
 
 ## Pool Definition Structure
 
-IP pools are defined in the `[pools.<name>]` section of the API server TOML configuration.
+Define IP pools in `[pools.<name>]` tables in the file selected by `initial_objects_file`. Legacy pool tables in the API server configuration remain accepted but are deprecated. Omitting a backend selects Integrated. Refer to [Resource Pool Backends](../../configuration/resource-pool-backends.md) for configuration sources, backend selectors, and the gRPC support boundary.
 
-Every pool definition requires a `type` field and either a `prefix` or a `ranges` list. Providing both, or providing neither, is a configuration error that prevents startup.
+Every pool definition requires a `type` field. When defining Integrated inventory, provide either a `prefix` or a nonempty `ranges` list. A prefix with omitted or empty `ranges` is accepted. A prefix with nonempty `ranges`, or neither form, is rejected when that inventory definition is applied. For a pool with a saved definition and inventory rows, changing the seed produces a drift warning without reapplying these checks.
 
 ### Prefix-based definition
 
-The pool contains all usable host addresses within the given CIDR prefix. Broadcast and network addresses are excluded automatically.
+An IPv4 prefix expands from its network address, inclusive, to its broadcast address, exclusive. This includes the network address for prefixes shorter than `/32`. A `/32` adds no addresses because its two endpoints are equal. Using one to seed the required Integrated `lo-ip` pool leaves it empty and prevents startup. An IPv6 prefix includes every address. Choose a range instead if the pool must exclude additional addresses.
 
 ```toml
 [pools.lo-ip]
@@ -62,7 +62,7 @@ prefix = "10.180.62.0/26"
 
 ### Range-based definition
 
-The pool contains exactly the addresses specified. Multiple ranges may be listed; they are additive.
+The pool contains the addresses from each inclusive `start` through its exclusive `end`. Multiple ranges may be listed; they are additive.
 
 ```toml
 [pools.vpc-dpu-lo]
@@ -137,11 +137,11 @@ Plan for fleet growth and leave headroom in all pools. Growing a pool requires o
 
 ## Startup Behavior
 
-At startup, the API server registers every pool defined in `[pools.*]` into the database.
+Authoritative startup seeds a new Integrated pool and saves its definition. If the declared pool still has inventory rows, changing its seed produces a drift warning and leaves those rows in place. If the saved definition exists but the pool has no inventory rows, Core logs `manual recovery required` and skips reseeding. Editing the seed cannot repopulate the pool.
 
-This operation is additive only. Existing pools can be extended with new ranges or a larger prefix; they cannot be shrunk. This means a misconfigured range that was once registered cannot be removed by changing the config — it persists in the database. New ranges defined in the config are added to the existing pool on the next startup.
+Removing a declaration keeps its existing values. Use explicit growth to add capacity without restarting.
 
-If `listen_only = true` is set in the API server configuration, pool registration is skipped on that instance. It assumes another instance has already populated the pools.
+A listen-only instance skips seeding and uses existing pools. It can still save a missing Integrated binding for existing inventory, so this mode is not entirely read-only. Refer to [Startup and Growth](../../configuration/resource-pool-backends.md#startup-and-growth) for saved definitions, remote registration readiness, and the separate InfiniBand PKey behavior.
 
 ---
 
@@ -164,6 +164,8 @@ Declare loopbacks in the host `ExpectedMachine.interfaces` list using `role: "dp
 This is the interface portion of an ExpectedMachine configuration; retain the machine's identity and other required fields when creating it. Each MAC may declare one loopback per address family. Omitting `ip_allocation` infers Fixed from `fixed_ip`. Dynamic and Retained loopbacks are unsupported. Loopbacks reject interface names, segment hints, masks, gateways, and `primary`, including `primary: false`.
 
 ### Validation and allocation
+
+Fixed loopback declarations require Integrated inventory. Before first startup, keep `lo-ip` on Integrated for fixed IPv4 addresses and `lo-ip-v6` on Integrated for fixed IPv6 addresses. Core saves the pool binding before importing new expected machines. If a fixed address exists only in provider inventory, the import fails and the binding remains. Editing the seed cannot switch it to Integrated. Automatic allocation can use a provider-backed pool.
 
 A loopback address must belong to a non-auto-assign range (`auto_assign = false`) of `lo-ip` for IPv4 or `lo-ip-v6` for IPv6. It must not be reserved for another MAC or allocated to another DPU. MACs and per-family addresses are unique across the site, enforced by the reservation child table. Re-submitting unchanged intent is accepted, as is restoring an address already owned by the DPU with that MAC.
 
@@ -197,34 +199,31 @@ The table contains eight columns: `Name`, `Backend`, `Remote Pool`, `Min`, `Max`
 
 For IP pools, `Min` and `Max` show the lowest and highest addresses or prefixes in stored local inventory. Prefixes retain their CIDR length, such as `/64`; empty inventory has blank bounds.
 
-In v2.4, `nico-api` fails to start if a pool selects a gRPC backend; [gRPC lifecycle integration](https://github.com/dsx-ai-factory/infra-controller/issues/7140) is tracked separately. Monitor known counts and the required automatic or manual range before it is exhausted. Provisioning fails when the selected pool has no eligible free address or prefix.
+The `FindIpAddress` lookup checks Integrated pool inventory. An unassigned address held only by a provider has no pool match in Core. Once a provider-backed loopback is attached to a DPU, the lookup can identify the owning machine.
 
-### Growing a pool
+Refer to [Resource Pool Backends](../../configuration/resource-pool-backends.md#inspection-and-monitoring) for provider capacity and inspection status. Monitor known counts and the required automatic or manual range before it is exhausted. Provisioning fails when the selected pool has no eligible free address or prefix.
 
-```bash
-admin-cli resource-pool grow -f <toml-file>
-```
+### Growing a Pool
 
-The file must contain a TOML snippet using the same `[pools.<name>]` format as the API server configuration. Any pool definitions in the file that introduce new ranges or a larger prefix are applied immediately. The operation does not require a service restart.
-
-**Constraints:**
-
-- New ranges must not overlap any existing ranges in the same pool.
-- New ranges must not overlap ranges defined in any other pool.
-- Prefix-based pools can be extended by providing a new prefix that encompasses previously unused addresses; the existing allocated addresses remain unchanged.
-- Pools cannot be shrunk. Ranges cannot be removed.
-
-**Example grow file** (`grow-lo-ip.toml`):
+Save additional addresses in a growth file such as `grow-lo-ip.toml`. Growth uses a top-level pool name, without the seed file's `pools` table:
 
 ```toml
-[pools.lo-ip]
+[lo-ip]
 type = "ipv4"
 ranges = [
   { start = "10.180.62.128", end = "10.180.62.191" },
 ]
 ```
 
-If the original pool was prefix-based, the grow file may also provide additional ranges using `ranges` — the two forms are not mutually exclusive when growing.
+Apply the file with the following command:
+
+```bash
+nico-admin-cli resource-pool grow --filename grow-lo-ip.toml
+```
+
+With the Integrated backend, this example adds any missing addresses from `10.180.62.128` through `10.180.62.190`. Growth is additive and requires no restart. Existing Integrated values keep their assignment mode, even if the new input repeats them. The operation cannot remove values or shrink a pool. Coordinate address ranges across pools to avoid network conflicts. The allocator does not enforce cross-pool address uniqueness.
+
+A growth definition supplies either `prefix` or nonempty `ranges`, even if the original seed used the other form. Empty `ranges` alongside a prefix is equivalent to omitting `ranges`. Refer to [Grow a Pool](../../configuration/resource-pool-backends.md#grow-a-pool) for atomic Integrated batches, remote growth restrictions, and committed IPv6 growth followed by a backfill error.
 
 ---
 

@@ -16,6 +16,7 @@
  */
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use carbide_secrets::credentials::{
@@ -24,6 +25,8 @@ use carbide_secrets::credentials::{
 use futures_util::future::BoxFuture;
 use mac_address::MacAddress;
 use model::site_explorer::EndpointExplorationError;
+
+pub(super) const BMC_AUTH_RETRY_DURATION: Duration = Duration::from_secs(3);
 
 /// A site-wide BMC root password and the rotation version it belongs to.
 /// Load once per exploration pass and reuse both values through ingestion and fallback.

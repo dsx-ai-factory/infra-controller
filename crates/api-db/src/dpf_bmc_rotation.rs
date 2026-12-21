@@ -115,6 +115,20 @@ pub async fn detached_macs(
         .map_err(|error| DatabaseError::query(query, error))
 }
 
+/// Selected BMCs with pending DPF credential recovery, including active ownership.
+pub async fn pending_macs(
+    conn: impl DbReader<'_>,
+    macs: &[MacAddress],
+) -> DatabaseResult<Vec<MacAddress>> {
+    let query = "SELECT device_mac FROM dpf_bmc_rotation_recovery \
+                 WHERE device_mac = ANY($1)";
+    sqlx::query_scalar(query)
+        .bind(macs)
+        .fetch_all(conn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))
+}
+
 pub async fn record_applied_version(
     conn: &mut PgConnection,
     device_mac: MacAddress,

@@ -15,6 +15,7 @@ import (
 
 // Store implements all event-rule persistence in memory.
 type Store struct {
+	bindingRevision int64
 	mu              sync.RWMutex
 	rules           map[uuid.UUID]dbmodel.EventRule
 	bindings        map[uuid.UUID]dbmodel.EventRuleBinding

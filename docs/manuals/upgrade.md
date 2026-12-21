@@ -205,7 +205,7 @@ If you are upgrading DPF as part of this release, the DPF version is the pinned 
 DPF is enabled by default, and on DPF sites two more variables are **required** — preflight raises hard errors when they are unset:
 
 ```bash
-export NICO_DPF_DPU_INTERFACE=<DPU high-speed interface, e.g. ens1f0np0>
+export NICO_DPF_DPU_INTERFACE=<controller interface carrying the DPU cluster VIP>
 export NICO_DPF_DPU_CLUSTER_VIP=<VIP for the DPU cluster control plane>
 ```
 
@@ -234,8 +234,12 @@ Before upgrading an agent that serves an active Virtualized-to-Flat peering, ins
 
 ```bash
 cd helm-prereqs/
-source ./preflight.sh
+bash ./preflight.sh
 ```
+
+Use the same [DPF settings](../getting-started/quick-start.md#choose-whether-to-install-dpf)
+for preflight and setup. If you pass `--core-values` or `--metallb-config` to
+`setup.sh`, pass the same options and paths to `preflight.sh`.
 
 Fix all errors before proceeding. On DPF sites, DPUDevice registration that
 uses the shared password requires `bmc-shared-password`. In `local_first` or
@@ -749,6 +753,12 @@ After the upgrade:
    that it deletes, so it never uses a token from before a delete. The deleted
    resources free etcd space only after compaction and defragmentation.
 
+<a id="24--25-kea-30-lts"></a>
+
+### Upgrading from Kea 2.2 to Kea 3.0 LTS
+
+Sites using the chart-generated IPv4 catch-all with existing subnet ID `1` can upgrade directly, without a preparation release or Core database change. Check the lease storage and advertised server identifier, deploy the matching chart configuration and image, then verify a client through its relay. Stock lease storage is pod-local. Plan how active leases will survive before replacing the pod. Follow the [direct upgrade checklist](../provisioning/kea-lts-upgrade.md#direct-upgrade) for the rollout and any site-specific steps. [Issue #8084](https://github.com/dsx-ai-factory/infra-controller/issues/8084) tracks the migration.
+
 ### 2.4 → 2.5: Keycloak service account orgs are required
 
 **Impact:** A deployment with `keycloak.serviceAccount: true` fails to start unless it also lists `keycloak.serviceAccountOrgs`, with exactly one org in disconnected mode. The `helm-prereqs` values already list `ncx`. Before upgrading a deployment that uses its own values file, list each org whose client holds both `PROVIDER_ADMIN` and `TENANT_ADMIN`:
@@ -787,10 +797,6 @@ NICo 2.5 adds `Drive` components and the `upgradeScript` field to the Host Firmw
 - In a request without a `Drive` component, an `upgradeScript` is dropped without an error: the request succeeds, and the response shows the version without its script.
 
 Finish upgrading a Site's Core and Site Agent before configuring drive firmware or upgrade scripts for it. Refer to [Drive firmware through the API](../operations/firmware-updates/configuration.md#drive-firmware-through-the-api).
-
-### 2.4 → 2.5: Kea 3.0 LTS
-
-The DHCP runtime and NICo hook move to Kea 3.0 LTS in [issue #8084](https://github.com/dsx-ai-factory/infra-controller/issues/8084). Single IPv4 catch-all deployments whose retained leases use subnet ID `1` can upgrade directly, making that ID explicit; no preparation release or Core database change is required. Follow [Upgrade Kea to 3.0 LTS](../provisioning/kea-lts-upgrade.md) to preserve subnet IDs and replace obsolete hook-path and catch-all-pool overrides. Operator-owned IPv4 raw configurations and external ConfigMaps need those changes plus explicit cache and threading settings. Ship their GitOps source updates with the matching hook and daemon images; Kea 2.x hooks are incompatible. Preserve custom lease filenames where configured and the server identity. The stock IPv4 chart has no lease volume: release tooling must provide lease retention and writer coordination before applying the guide's retained-storage backup and rollback procedure. Exercise upgrade, renewal, and rollback before rollout. An image revert alone does not establish lease-format compatibility.
 
 ### 2.3 → 2.4: Standalone Temporal/Keycloak PostgreSQL deprecated
 
@@ -933,11 +939,11 @@ Downgrades are **not a supported version move**. The [release policy](../../RELE
 
 For NICo Core and REST, the Helm release is rolled back in-place, and the database migration Jobs for the prior version run on startup. NICo's database migrations are designed to be forward-compatible; rolling back does not guarantee schema compatibility if the new version added non-nullable columns. This is why a pre-upgrade database backup is essential.
 
+If the upgrade included the Kea cutover, follow the [Kea rollback procedure](../provisioning/kea-lts-upgrade.md#verify-service-and-rehearse-rollback) **before restoring the Core database**. Keep DHCP traffic fenced across the redeployment. Save the lease files separately and take a final Core backup after quiescing address writers. Proceed with the restore only if the site can recover the post-cutover assignments and reservations. Keep other address writers quiesced until the saved ownership matches the restored Core records and the lease stores are ready. Then resume DHCP service.
+
 The database dumps from the [pre-upgrade checklist](#back-up-the-databases) are the rollback foundation: `nico-pg-cluster` holds `nico_system_nico` (NICo Core), `nico_rest` (NICo REST), `flow`, and any retained `psm` or `nsm` databases from a predecessor bundled-manager deployment. The `temporal`, `temporal_visibility`, and `keycloak` databases are there too, unless the Site still runs the standalone `postgres` StatefulSet. Restoring means replaying the SQL against a clean instance (`psql -f <dump>.sql`).
 
 Re-running `setup.sh` with the prior image tags alone is **not** a complete rollback if the new version's migrations already ran. Restore the database dumps first, then deploy the prior version.
-
-For persistent Kea lease storage, also follow the [Kea recovery procedure](../provisioning/kea-lts-upgrade.md#deployment-and-recovery) before restoring older DHCP images. Database dumps do not include memfiles, and allocations made since the lease backup must be reconciled before restoring it.
 
 If you have upgraded to
 [asynchronous peering deletion](#upgrades-that-introduce-asynchronous-peering-deletion),

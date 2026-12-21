@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use super::{
     PreparedRegistration, RegistrationError, accepted, define, latest_accepted, prepare,
-    read_accepted_definition, resume,
+    read_accepted_definition, resume, verify_provider_identity,
 };
 use crate::grpc::test_server::{Fault, FaultProvider, Gate, TestServer, bounded, pool, provider};
 use crate::grpc::{GrpcResourcePoolBackend, GrpcResourcePoolError};
@@ -1017,8 +1017,8 @@ fn preparation_obeys_the_encoded_message_limit() {
     }
 }
 
-/// Recovery rejects both undecodable bytes and a decoded request belonging to
-/// another binding without altering the corrupt evidence or calling the provider.
+/// Startup verification and replay reject undecodable bytes and a request for
+/// another binding before contacting the provider or changing the saved row.
 #[carbide_macros::sqlx_test]
 async fn corrupt_saved_requests_are_not_replayed(database: PgPool) -> TestResult {
     let harness = Harness::new(database, Fault::None).await;
@@ -1061,6 +1061,22 @@ async fn corrupt_saved_requests_are_not_replayed(database: PgPool) -> TestResult
         sqlx::query("UPDATE resource_pool_registration SET request = $1 WHERE binding_id = $2 AND revision = 1")
             .bind(&case.request).bind(harness.binding.binding_id)
             .execute(&harness.database).await?;
+        let saved = harness.latest().await;
+        let describes = harness.provider.describe_calls.load(Ordering::SeqCst);
+        let error = bounded(verify_provider_identity(
+            &harness.backend,
+            &harness.binding,
+            Some(&saved),
+        ))
+        .await
+        .expect_err(case.name);
+        assert!((case.check)(&error), "{}: {error:?}", case.name);
+        assert_eq!(
+            harness.provider.describe_calls.load(Ordering::SeqCst),
+            describes,
+            "{}",
+            case.name
+        );
         let error = bounded(resume(
             &harness.database,
             &harness.backend,

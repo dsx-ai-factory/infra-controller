@@ -12,8 +12,7 @@
 //!
 //! Provider errors leave the request pending, including a rejected definition.
 //! Resolve the provider's reported problem before retrying; submitting different
-//! input cannot replace that request. The provider API README describes recovery
-//! and the production activation boundary.
+//! input cannot replace that request. The provider API README describes recovery.
 
 use std::time::Duration;
 
@@ -94,6 +93,28 @@ pub async fn preflight(
     })
     .await
     .map_err(|_| RegistrationError::DeadlineExceeded)?
+}
+
+/// Verify that the configured alias resolves to the binding's authority and value
+/// domain before startup writes another binding or replays a request. Any saved
+/// registration, including a pending one, also fixes the canonical provider pool ID.
+pub async fn verify_provider_identity(
+    backend: &ResourcePoolProvider,
+    binding: &ResourcePoolBinding,
+    saved: Option<&ResourcePoolRegistration>,
+) -> Result<(), RegistrationError> {
+    check_provider_binding(backend, binding)?;
+    let saved_pool = saved
+        .map(|saved| decode(saved, binding))
+        .transpose()?
+        .and_then(|request| request.pool);
+    let pool = describe_binding(backend, binding).await?;
+    if saved_pool.is_some_and(|saved| saved != pool) {
+        return Err(RegistrationError::Invalid(
+            "resolved provider pool differs from the saved definition",
+        ));
+    }
+    Ok(())
 }
 
 /// `define` saves and sends a complete remote pool definition, returning it only

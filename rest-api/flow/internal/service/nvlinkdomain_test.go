@@ -167,7 +167,6 @@ func TestFlowServerImpl_GetNVLinkDomain(t *testing.T) {
 		require.Len(t, got.GetDomain().GetComponents(), 2)
 		for _, c := range got.GetDomain().GetComponents() {
 			assert.Equal(t, domainID, c.GetNvlDomainExternalId(), c.GetComponentId())
-			assert.Nil(t, c.GetNvlDomainId(), c.GetComponentId())
 		}
 	})
 }
@@ -324,14 +323,14 @@ func TestFlowServerImpl_PopulateNVLinkDomains(t *testing.T) {
 		{ID: domainB, ComputeMachineIDs: []string{"machine-1"}},
 		{ID: domainA, SwitchIDs: []string{"switch-1"}},
 	}}
-	stale := &pb.UUID{Id: uuid.NewString()}
+	stale := "stale-domain"
 	newRacks := func() []*pb.Rack {
 		return []*pb.Rack{
-			{Info: &pb.DeviceInfo{Id: protobuf.UUIDTo(rack1)}, NvlDomainIds: []*pb.UUID{stale}},
+			{Info: &pb.DeviceInfo{Id: protobuf.UUIDTo(rack1)}, NvlDomainExternalIds: []string{stale}},
 			{
 				Info: &pb.DeviceInfo{Id: protobuf.UUIDTo(rack2)},
 				Components: []*pb.Component{
-					{ComponentId: "machine-9", Type: pb.ComponentType_COMPONENT_TYPE_COMPUTE, NvlDomainId: stale},
+					{ComponentId: "machine-9", Type: pb.ComponentType_COMPONENT_TYPE_COMPUTE, NvlDomainExternalId: &stale},
 					// Shares a member's ID but not its type.
 					{ComponentId: "machine-1", Type: pb.ComponentType_COMPONENT_TYPE_NVSWITCH},
 				},
@@ -340,7 +339,7 @@ func TestFlowServerImpl_PopulateNVLinkDomains(t *testing.T) {
 	}
 	newComponents := func() []*pb.Component {
 		return []*pb.Component{
-			{ComponentId: "machine-1", Type: pb.ComponentType_COMPONENT_TYPE_COMPUTE, NvlDomainId: stale},
+			{ComponentId: "machine-1", Type: pb.ComponentType_COMPONENT_TYPE_COMPUTE, NvlDomainExternalId: &stale},
 			{ComponentId: "switch-1", Type: pb.ComponentType_COMPONENT_TYPE_NVSWITCH},
 		}
 	}
@@ -351,29 +350,26 @@ func TestFlowServerImpl_PopulateNVLinkDomains(t *testing.T) {
 		require.NoError(t, server.populateNVLinkDomains(t.Context(), racks, components))
 
 		assert.Equal(t, []string{domainA, domainB}, racks[0].GetNvlDomainExternalIds())
-		assert.Empty(t, racks[0].GetNvlDomainIds(), "Core Domain IDs are not UUIDs")
 		assert.Empty(t, racks[1].GetNvlDomainExternalIds(), "a rack without members has no Domain")
-		assert.Nil(t, racks[1].GetComponents()[0].GetNvlDomainId(), "a non-member keeps no stale Domain")
+		assert.Nil(t, racks[1].GetComponents()[0].NvlDomainExternalId, "a non-member keeps no stale Domain")
 		assert.Empty(t, racks[1].GetComponents()[1].GetNvlDomainExternalId(), "membership matches type and ID")
 		assert.Equal(t, domainB, components[0].GetNvlDomainExternalId())
-		assert.Nil(t, components[0].GetNvlDomainId(), "Core Domain IDs are not UUIDs")
 		assert.Equal(t, domainA, components[1].GetNvlDomainExternalId())
 	})
 	t.Run("without the NICo provider", func(t *testing.T) {
 		server := &FlowServerImpl{inventoryManager: inventory}
 		racks, components := newRacks(), newComponents()
 		require.NoError(t, server.populateNVLinkDomains(t.Context(), racks, components))
-		assert.Empty(t, racks[0].GetNvlDomainIds())
-		assert.Nil(t, components[0].GetNvlDomainId())
+		assert.Empty(t, racks[0].GetNvlDomainExternalIds())
+		assert.Nil(t, components[0].NvlDomainExternalId)
 	})
 	t.Run("Core failure leaves the fields empty", func(t *testing.T) {
 		failing := &fakeNVLinkDomainClient{err: status.Error(codes.Unavailable, "core down")}
 		server := &FlowServerImpl{inventoryManager: inventory, nvLinkDomains: failing}
 		racks, components := newRacks(), newComponents()
 		require.NoError(t, server.populateNVLinkDomains(t.Context(), racks, components))
-		assert.Empty(t, racks[0].GetNvlDomainIds())
-		assert.Nil(t, racks[1].GetComponents()[0].GetNvlDomainId(), "no stale Domain survives")
-		assert.Nil(t, components[0].GetNvlDomainId())
-		assert.Empty(t, components[0].GetNvlDomainExternalId())
+		assert.Empty(t, racks[0].GetNvlDomainExternalIds())
+		assert.Nil(t, racks[1].GetComponents()[0].NvlDomainExternalId, "no stale Domain survives")
+		assert.Nil(t, components[0].NvlDomainExternalId)
 	})
 }

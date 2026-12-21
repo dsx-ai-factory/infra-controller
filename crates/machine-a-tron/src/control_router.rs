@@ -1082,8 +1082,7 @@ mod tests {
         assert!(state.domains().is_empty());
     }
 
-    /// RMS power reads the BMC's own state and is refused by the BMC's own
-    /// guard.
+    /// RMS power reads the BMC's state and propagates backend delivery errors.
     #[test]
     fn rms_power_is_the_bmc_power() {
         let handle = DeviceHandle::for_control_test(Vec::new(), None);
@@ -1091,11 +1090,11 @@ mod tests {
         let mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
 
         assert_eq!(state.power_state(mac).unwrap(), SimPowerState::On);
-        let refused = state
+        let error = state
             .set_power(mac, PowerOperation::On)
-            .expect_err("the BMC refuses to power on a machine that is on")
+            .expect_err("this fixture has no running BMC backend")
             .to_string();
-        assert!(refused.contains("already on"), "{refused}");
+        assert!(error.contains("channel closed"), "{error}");
         assert_eq!(state.power_state(mac).unwrap(), SimPowerState::On);
 
         let unknown = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x99]);

@@ -36,9 +36,8 @@ pub use postgres::initialize_postgres;
 pub enum ResourcePoolBackendConfig {
     /// Allocate through the local database in the caller's transaction.
     Integrated,
-    /// Configuration for a remote provider. Pool selection remains disabled
-    /// pending deployment qualification in
-    /// <https://github.com/dsx-ai-factory/infra-controller/issues/8566>.
+    /// Allocate through a gRPC provider. Core calls `Describe` before binding
+    /// a new pool and retains the issuing authority on restart.
     Grpc {
         /// HTTP or HTTPS origin with a host, no credentials, query, fragment,
         /// or path other than `/`.
@@ -119,7 +118,9 @@ impl<'de> Deserialize<'de> for ResourcePoolBackendConfig {
                     .map_err(|error| D::Error::custom(format!("invalid endpoint URL: {error}")))?;
                 Ok(Self::Grpc {
                     endpoint,
-                    tls: input.tls,
+                    tls: input
+                        .tls
+                        .filter(|tls| *tls != ResourcePoolTlsConfig::default()),
                 })
             }
             BackendKind::Postgres => {
@@ -178,6 +179,25 @@ mod tests {
                 "type = \"grpc\"\nendpoint = \"https://allocator.example\"" => Yields(ResourcePoolBackendConfig::Grpc {
                     endpoint: "https://allocator.example".parse().unwrap(),
                     tls: None,
+                }),
+                "type = \"grpc\"\nendpoint = \"https://allocator.example\"\ntls = {}" => Yields(ResourcePoolBackendConfig::Grpc {
+                    endpoint: "https://allocator.example".parse().unwrap(),
+                    tls: None,
+                }),
+                r#"
+                type = "grpc"
+                endpoint = "https://allocator.example"
+                [tls]
+                ca_cert_file = "ca.pem"
+                client_cert_file = "client.pem"
+                client_key_file = "client.key"
+                "# => Yields(ResourcePoolBackendConfig::Grpc {
+                    endpoint: "https://allocator.example".parse().unwrap(),
+                    tls: Some(ResourcePoolTlsConfig {
+                        ca_cert_file: Some("ca.pem".into()),
+                        client_cert_file: Some("client.pem".into()),
+                        client_key_file: Some("client.key".into()),
+                    }),
                 }),
                 "type = \"postgres\"\nauthority_id = \"site-pools\"\ndatabase_url_file = \"/run/secrets/pools-url\"" => Yields(ResourcePoolBackendConfig::Postgres {
                     authority_id: "site-pools".to_owned(),

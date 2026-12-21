@@ -28,6 +28,7 @@ use carbide_dpf::{
     DpuDeploymentType, SERVICE_VPC_MTU, ServiceVpcSlots, dpu_cr_name, dpu_node_cr_name,
 };
 use carbide_machine_controller::handler::is_bf4_dmi_product;
+use carbide_machine_controller::health_report::has_dpu_firmware_update_marker;
 use carbide_network::virtualization::VpcVirtualizationType;
 use carbide_secrets::credentials::{BgpCredentialType, CredentialKey, Credentials};
 use carbide_utils::arch::CpuArchitecture;
@@ -54,7 +55,7 @@ use model::machine::{
     DpuMachine, HardwareInfoScope, InstanceState, LoadSnapshotOptions, ManagedHostState,
     ManagedHostStateSnapshot, ReprovisionState,
 };
-use model::machine_update_module::HOST_UPDATE_HEALTH_PROBE_ID;
+use model::machine_update_module::{HOST_UPDATE_HEALTH_PROBE_ID, HOST_UPDATE_HEALTH_REPORT_SOURCE};
 use model::network_segment::{NetworkSegmentControllerState, NetworkSegmentSearchConfig};
 use model::os::OperatingSystemVariant;
 use model::rack_type::select_dpu_nvconfig_profile;
@@ -2350,6 +2351,23 @@ pub(crate) async fn trigger_dpu_reprovisioning(
             .into());
         }
         snapshot = load_dpu_reprovisioning_snapshot(api, txn.as_mut(), &machine_id).await?;
+        // The completed DPU window keeps its alert through the host reboot. A new
+        // Set needs a hold that will still authorize Clear after NIC preparation
+        // retires that alert. Recompute only this admission snapshot under the host lock.
+        if mode == Mode::Set
+            && snapshot.host_snapshot.config.dpf.used_for_ingestion
+            && has_dpu_firmware_update_marker(&snapshot.host_snapshot.health_reports)
+            && db::nic_firmware::baseline::find(txn.as_mut(), snapshot.host_snapshot.id)
+                .await?
+                .is_some_and(|baseline| baseline.is_unsubmitted_idle_check())
+        {
+            snapshot
+                .host_snapshot
+                .health_reports
+                .merges
+                .remove(HOST_UPDATE_HEALTH_REPORT_SOURCE);
+            snapshot.derive_aggregate_health(api.runtime_config.host_health);
+        }
         validate_dpu_reprovisioning_request(api, &snapshot, &machine_id, mode)?;
     }
 
