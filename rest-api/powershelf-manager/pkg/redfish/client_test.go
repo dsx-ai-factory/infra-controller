@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/stmcginnis/gofish"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -36,4 +37,13 @@ func TestBuildEndpoint(t *testing.T) {
 			assert.Equal(t, testCase.port, port)
 		})
 	}
+}
+
+func TestRedfishClient_UpdateService(t *testing.T) {
+	t.Run("missing service link", func(t *testing.T) {
+		client := RedfishClient{APIClient: &gofish.APIClient{Service: &gofish.Service{}}}
+		service, err := client.UpdateService()
+		require.ErrorContains(t, err, "does not advertise UpdateService")
+		require.Nil(t, service)
+	})
 }
