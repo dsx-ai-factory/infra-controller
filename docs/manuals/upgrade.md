@@ -759,6 +759,14 @@ After the upgrade:
 
 Sites using the chart-generated IPv4 catch-all with existing subnet ID `1` can upgrade directly, without a preparation release or Core database change. Check the lease storage and advertised server identifier, deploy the matching chart configuration and image, then verify a client through its relay. Stock lease storage is pod-local. Plan how active leases will survive before replacing the pod. Follow the [direct upgrade checklist](../provisioning/kea-lts-upgrade.md#direct-upgrade) for the rollout and any site-specific steps. [Issue #8084](https://github.com/dsx-ai-factory/infra-controller/issues/8084) tracks the migration.
 
+DHCPv6 firmware-to-OS handoff also requires the NICo hook and repository-patched
+Kea runtime from the same revision. Stock Kea and older NICo patches fail DHCPv6
+startup with `NICo DHCPv6 requires patched Kea`; the package version alone does
+not establish compatibility. Rebuild external images with the matching runtime.
+DHCPv4 does not require this DHCPv6 capability. Refer to
+[Kea Runtime Compatibility](../provisioning/dhcpv6-deployment.md#kea-runtime-compatibility)
+for installation and recovery requirements.
+
 ### 2.4 → 2.5: Keycloak service account orgs are required
 
 **Impact:** A deployment with `keycloak.serviceAccount: true` fails to start unless it also lists `keycloak.serviceAccountOrgs`, with exactly one org in disconnected mode. The `helm-prereqs` values already list `ncx`. Before upgrading a deployment that uses its own values file, list each org whose client holds both `PROVIDER_ADMIN` and `TENANT_ADMIN`:
