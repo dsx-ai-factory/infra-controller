@@ -50,6 +50,13 @@ service Flow {
     rpc PowerOffRack(PowerOffRackRequest) returns (SubmitTaskResponse);
     rpc PowerResetRack(PowerResetRackRequest) returns (SubmitTaskResponse);
     rpc ACPowerCycleRack(ACPowerCycleRackRequest) returns (SubmitTaskResponse);
+    // Preview RPCs take the same request as their submit counterpart and report
+    // the tasks a real submission would create, without creating, locking, or
+    // dispatching anything.
+    rpc PreviewPowerOnRack(PowerOnRackRequest) returns (PreviewTaskResponse);
+    rpc PreviewPowerOffRack(PowerOffRackRequest) returns (PreviewTaskResponse);
+    rpc PreviewPowerResetRack(PowerResetRackRequest) returns (PreviewTaskResponse);
+    rpc PreviewACPowerCycleRack(ACPowerCycleRackRequest) returns (PreviewTaskResponse);
     // Restores NVOS or SDN configuration defaults on switches. Accepted work is polled;
     // uncertain submissions are never automatically repeated. No reprovisioning.
     rpc FactoryResetSwitches(FactoryResetSwitchesRequest) returns (SubmitTaskResponse);
@@ -65,13 +72,11 @@ service Flow {
     rpc PurgeComponent(PurgeComponentRequest) returns (PurgeComponentResponse);
 
     // NVL Domain
-    rpc CreateNVLDomain(CreateNVLDomainRequest) returns (CreateNVLDomainResponse);
-    rpc AttachRacksToNVLDomain(AttachRacksToNVLDomainRequest) returns (google.protobuf.Empty);
-    rpc DetachRacksFromNVLDomain(DetachRacksFromNVLDomainRequest) returns (google.protobuf.Empty);
-    rpc GetListOfNVLDomains(GetListOfNVLDomainsRequest) returns (GetListOfNVLDomainsResponse);
-    rpc GetRacksForNVLDomain(GetRacksForNVLDomainRequest) returns (GetRacksForNVLDomainResponse);
     rpc GetNVLinkDomain(GetNVLinkDomainRequest) returns (GetNVLinkDomainResponse);
     rpc GetListOfNVLinkDomains(GetListOfNVLinkDomainsRequest) returns (GetListOfNVLinkDomainsResponse);
+    // Requests deletion of a Core-owned domain from Core. The domain stays
+    // listed, with deletion_requested_at set, until Core completes removal.
+    rpc DeleteNVLinkDomain(DeleteNVLinkDomainRequest) returns (google.protobuf.Empty);
 
     // Tasks
     rpc ListTasks(ListTasksRequest) returns (ListTasksResponse);
@@ -329,33 +334,30 @@ message Component {
     string power_state = 8;  // Current power state (synced from external system by inventory loop)
     ComponentOperationStatus status = 9;
     LeakStatus leak_status = 10;  // Coolant leak detection status (set by the leak-detection loop)
-    UUID nvl_domain_id = 11;  // NVLink Domain containing this component's rack; omitted when unassigned
+    reserved 11;
+    reserved "nvl_domain_id";
     TaskStats task_stats = 12;  // Active Tasks that explicitly target this component.
     string rack_external_id = 13;
     LeakHandlingStatus leak_handling_status = 14;  // Flow's leakage-handling status for this component.
     HealthReport health = 15;  // Latest Core aggregate health snapshot mirrored by inventory sync.
-    optional string nvl_domain_external_id = 16; // Owning rack's domain external ID (rack group ID).
+    optional string nvl_domain_external_id = 16; // Core NVLink Domain whose discovered members include this component; omitted otherwise or when Domain membership is unavailable
 }
 
 message Rack {
     DeviceInfo info = 1;
     Location location = 2;
     repeated Component components = 3;
-    repeated UUID nvl_domain_ids = 4;  // NVLink Domains containing this rack; empty when unassigned
+    reserved 4;
+    reserved "nvl_domain_ids";
     TaskStats task_stats = 5;  // All active Tasks on this rack, including component-scoped Tasks.
     string external_id = 6;
     // Operability phase aggregated from component phases.
     Phase operation_status = 7;
     HealthReport health = 8;  // Latest Core aggregate health snapshot mirrored by inventory sync.
     optional string rack_profile_id = 9; // Core rack profile mirrored by expected inventory sync.
-    repeated string nvl_domain_external_ids = 10; // Public rack-group domain identities.
+    repeated string nvl_domain_external_ids = 10; // Core NVLink Domains with a discovered member in this rack, ascending; empty when Domain membership is unavailable
     // Output only. Absent on older servers; ignored on inventory writes.
     RackOperationStatusDetails operation_status_details = 11;
-}
-
-message Identifier {
-    UUID id = 1;
-    string name = 2;
 }
 
 // OperationTargetSpec contains targets for an operation.
@@ -429,12 +431,6 @@ message ComponentTarget {
 message ExternalRef {
     ComponentType type = 1;  // UNKNOWN requires an unambiguous ID.
     string id = 2;
-}
-
-message NVLDomain {
-    Identifier identifier = 1;
-    optional string external_id = 2;
-    optional string nmxc_cluster_id = 3;
 }
 
 message Pagination {
@@ -548,47 +544,49 @@ message GetListOfRacksResponse {
     int32 total = 2;
 }
 
-message CreateNVLDomainRequest {
-    NVLDomain nvl_domain = 1;
-}
-
-message CreateNVLDomainResponse {
-    UUID id = 1;
-}
-
-message AttachRacksToNVLDomainRequest {
-    Identifier nvl_domain_identifier = 1;
-    repeated Identifier rack_identifiers = 2;
-}
-
-message DetachRacksFromNVLDomainRequest {
-    repeated Identifier rack_identifiers = 1;
-}
-
-message GetListOfNVLDomainsRequest {
-    StringQueryInfo info = 1;
-    // Results are ordered by name ascending, then UUID ascending.
-    optional Pagination pagination = 2;
-}
-
-message GetListOfNVLDomainsResponse {
-    repeated NVLDomain nvl_domains = 1;
-    int32 total = 2;
-}
-
 message GetNVLinkDomainRequest {
     string id = 1;
     bool with_components = 2;
 }
 
+// NVLinkDomain is a Core-owned NVLink domain, read from Core on each request.
 message NVLinkDomain {
-    string id = 1;
+    string id = 1;  // Core domain ID; a Core-managed domain uses its rack group ID.
     string name = 2;
+    // Topology shared by the rack profiles of the racks holding the discovered
+    // members; absent when unknown or when the racks disagree.
     optional string topology = 3;
+    // Aggregated from the member components' phases.
     Phase operation_status = 4;
+    // Flow components at the discovered members; populated only when requested.
     repeated Component components = 5;
+    // NMX-C domain UUID Core observed on the member switches; absent when
+    // unobserved or when the observations disagree.
     optional string nmxc_cluster_id = 6;
-    string rack_group_id = 7; // Same value as id: the domain's external ID.
+    string rack_group_id = 7;
+    // Declared tray positions, ordered by rack index, slot index and component type.
+    repeated NVLinkDomainMember members = 8;
+    // Core lifecycle state, such as "ready"; absent before Core initializes it.
+    optional string lifecycle_state = 9;
+    // Cause of Core's error state, or the latest controller run's error if it
+    // failed. Omitted when neither applies.
+    optional string lifecycle_error = 10;
+    // When Core accepted deletion; absent unless deletion is in progress.
+    optional google.protobuf.Timestamp deletion_requested_at = 11;
+}
+
+// NVLinkDomainMember is a declared tray position in the domain's rack group.
+message NVLinkDomainMember {
+    uint32 rack_index = 1;     // Zero-based position in the rack group's racks.
+    uint32 slot_index = 2;
+    string component_type = 3; // Core component type: Compute or Switch.
+    // Core ID of the tray discovered at this position: a machine ID for Compute,
+    // a switch ID for Switch. Absent until Core discovers the tray.
+    optional string component_id = 4;
+}
+
+message DeleteNVLinkDomainRequest {
+    string id = 1;  // Core domain ID.
 }
 
 message GetNVLinkDomainResponse {
@@ -599,21 +597,13 @@ message GetListOfNVLinkDomainsRequest {
     StringQueryInfo info = 1;
     bool with_components = 2;
     optional Pagination pagination = 3;
-    // NAME_ASC (default) or NAME_DESC. Equal names retain a stable inventory order.
+    // NAME_ASC (default) or NAME_DESC. Equal names are ordered by domain ID.
     string order_by = 4;
 }
 
 message GetListOfNVLinkDomainsResponse {
     repeated NVLinkDomain domains = 1;
     int32 total = 2;
-}
-
-message GetRacksForNVLDomainRequest {
-    Identifier nvl_domain_identifier = 1;
-}
-
-message GetRacksForNVLDomainResponse {
-    repeated Rack racks = 1;
 }
 
 message UpgradeFirmwareRequest {
@@ -661,6 +651,9 @@ message UpgradeFirmwareRequest {
     // All exclusions and failures remain in the task report. Tenant readiness
     // and task conflict checks remain enforced. Omitted means Strict.
     ExecutionMode execution_mode = 13;
+    // Reuses supplied logins for later power actions on one explicit component.
+    // Requires device_credential_overrides and a single component selector.
+    bool reuse_credentials_for_target_power = 14;
 }
 
 // FirmwareAuthenticationData selects either one value shared by every target
@@ -800,6 +793,57 @@ message SubmitTaskResponse {
     repeated UUID task_ids = 1;  // Multiple task IDs (1 task per rack)
 }
 
+// PreviewTaskResponse describes what a real submission of the same request
+// would do. Nothing is persisted, locked, or dispatched.
+message PreviewTaskResponse {
+    // One entry per rack, ordered by rack ID.
+    repeated WouldBeTask would_be_tasks = 1;
+}
+
+// TaskAdmission is the conflict outcome a task would have if it were submitted.
+enum TaskAdmission {
+    TASK_ADMISSION_UNSPECIFIED = 0;
+    // No conflicting active task, so admission would neither queue nor reject.
+    TASK_ADMISSION_RUN = 1;
+    // A conflicting task is active and the request chose CONFLICT_STRATEGY_QUEUE;
+    // the task would wait until the rack is available.
+    TASK_ADMISSION_QUEUE = 2;
+    // The task would not be admitted (conflicting task with
+    // CONFLICT_STRATEGY_REJECT, or the rack's waiting queue is full).
+    // A real submission of the same request fails as a whole.
+    TASK_ADMISSION_REJECT = 3;
+}
+
+// WouldBeTaskComponent identifies a component a would-be task targets or skips.
+message WouldBeTaskComponent {
+    ComponentType type = 1;
+    UUID id = 2;
+    // Why the component is excluded. Set only on skipped components.
+    string reason = 3;
+}
+
+// WouldBeTask describes the task a real submission would create for one rack.
+// It is a point-in-time snapshot: a later real submission can still be
+// rejected or queued if rack state changes in between. Checks that run at
+// execution time, such as component readiness, are not evaluated.
+message WouldBeTask {
+    UUID rack_id = 1;
+    string rack_name = 2;
+    // Components the operation rule would operate on.
+    repeated WouldBeTaskComponent components = 3;
+    // Components selected by the request but not operated on: excluded
+    // before execution (EXECUTION_MODE_BEST_EFFORT), or of a type the
+    // operation rule has no step for.
+    repeated WouldBeTaskComponent skipped_components = 4;
+    // The operation rule that would be applied. rule_id is unset when the
+    // built-in default rule applies.
+    optional UUID rule_id = 5;
+    string rule_name = 6;
+    TaskAdmission admission = 7;
+    // Human-readable explanation when admission is REJECT or QUEUE.
+    string admission_reason = 8;
+}
+
 // ExecutionMode controls admission and per-target failure handling.
 // Omission preserves Strict behavior.
 enum ExecutionMode {
@@ -853,6 +897,9 @@ message PowerOnRackRequest {
     // All exclusions and failures remain in the task report. Tenant readiness
     // and task conflict checks remain enforced. Omitted means Strict.
     ExecutionMode execution_mode = 7;
+    // Optional device logins for direct dispatch. Requires override_readiness_check.
+    // Omitted pairs retain configured credential lookup.
+    DeviceCredentialOverrides device_credential_overrides = 9;
 }
 
 // Targets must resolve exclusively to ingested switches. Domain selectors must
@@ -884,6 +931,9 @@ message PowerOffRackRequest {
     // All exclusions and failures remain in the task report. Tenant readiness
     // and task conflict checks remain enforced. Omitted means Strict.
     ExecutionMode execution_mode = 8;
+    // Optional device logins for direct dispatch. Requires override_readiness_check.
+    // Omitted pairs retain configured credential lookup.
+    DeviceCredentialOverrides device_credential_overrides = 10;
 }
 
 message PowerResetRackRequest {
@@ -906,6 +956,9 @@ message PowerResetRackRequest {
     // All exclusions and failures remain in the task report. Tenant readiness
     // and task conflict checks remain enforced. Omitted means Strict.
     ExecutionMode execution_mode = 8;
+    // Optional device logins for direct dispatch. Requires override_readiness_check.
+    // Omitted pairs retain configured credential lookup.
+    DeviceCredentialOverrides device_credential_overrides = 10;
 }
 
 message ACPowerCycleRackRequest {
@@ -927,6 +980,9 @@ message ACPowerCycleRackRequest {
     // All exclusions and failures remain in the task report. Tenant readiness
     // and task conflict checks remain enforced. Omitted means Strict.
     ExecutionMode execution_mode = 7;
+    // Optional device logins for direct dispatch. Requires override_readiness_check.
+    // Omitted pairs retain configured credential lookup.
+    DeviceCredentialOverrides device_credential_overrides = 9;
 }
 
 message BringUpRackRequest {
@@ -2028,13 +2084,13 @@ message NVLDomainTargets {
     repeated NVLDomainTarget targets = 1;
 }
 
-// NVLDomainTarget identifies an NVLink domain and optionally filters the
-// components selected from every rack currently belonging to that domain.
+// NVLDomainTarget identifies a Core NVLink domain and optionally filters the
+// components at its discovered members.
 message NVLDomainTarget {
     oneof identifier {
-        UUID id = 1;        // NVLink domain UUID
-        string name = 2;    // NVLink domain name
-        string external_id = 4;
+        UUID id = 1;        // Names the Core NVLink domain whose ID is this UUID's text
+        string name = 2;    // Unsupported: Core domain names are not unique
+        string external_id = 4;  // Core NVLink domain ID
     }
     // Optional: filter by component type. Omit (or send an empty list) to include all component types in the domain.
     repeated ComponentType component_types = 3;
@@ -2581,8 +2637,10 @@ message FirmwareOperations {
 }
 
 // Core stored and backend work, preserving their separate availability.
-// Nested Core targets/results are forwarded unchanged; consumers must treat
-// their absence as unsupported evidence, not completed or empty work.
+// Nested Core targets/results retain their recorded metadata, except unsafe or
+// malformed action object IDs are withheld for display. Their target kind and
+// other metadata remain available. Missing nested evidence is unsupported,
+// not completed or empty work.
 message FirmwareActionDetails {
     oneof result {
         forge.ComponentFirmwareActions value = 1;

@@ -1398,6 +1398,8 @@ type Gpu struct {
 	// SKU ID of the GPU, exactly as the host BMC reports Redfish `SKU` on the GPU chassis
 	// (`HGX_GPU_*`) whose `SerialNumber` matches `serial`. Core sets it in machine responses
 	// only when every matching chassis reports the same SKU, and omits it otherwise.
+	// GB200 and GB300 boards report different SKUs for the two GPUs that share a serial,
+	// so their GPUs omit it; `MachineStatus.gpu_skus` lists the Machine's GPU SKUs.
 	// Machine discovery does not report it; Core ignores it in discovery input.
 	Sku           *string `protobuf:"bytes,11,opt,name=sku,proto3,oneof" json:"sku,omitempty"`
 	unknownFields protoimpl.UnknownFields

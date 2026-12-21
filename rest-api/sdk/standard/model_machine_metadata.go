@@ -28,6 +28,8 @@ type MachineMetadata struct {
 	BmcInfo NullableMachineBMCInfo `json:"bmcInfo,omitempty"`
 	// GPU inventory reported for the Machine
 	Gpus []MachineGPUInfo `json:"gpus,omitempty"`
+	// Distinct SKU IDs of the Machine's GPUs, sorted, exactly as the host BMC reports them on its Redfish GPU chassis, for example `0x6C070000`. A GPU chassis has an ID that starts with `HGX_GPU_` and a model; chassis without a model are not GPUs. A blank SKU or `NA` is not listed. Lists SKUs without attributing them to GPUs, so it reports GB200 and GB300 boards, whose two GPUs share a serial number but report different SKUs. A GPU whose chassis reports no SKU adds no value, so a non-empty list does not show that every GPU reported one. Empty when the GPU SKUs are unknown: the host BMC has not been explored, or none of its GPU chassis reports a SKU.
+	GpuSkus []string `json:"gpuSkus,omitempty"`
 	// Disks reported by the Machine. Use model and serial to pick the disk for imageDisk when creating an image-based Operating System
 	Disks []MachineDisk `json:"disks,omitempty"`
 	// List of Ethernet interfaces of the machine
@@ -173,6 +175,38 @@ func (o *MachineMetadata) HasGpus() bool {
 // SetGpus gets a reference to the given []MachineGPUInfo and assigns it to the Gpus field.
 func (o *MachineMetadata) SetGpus(v []MachineGPUInfo) {
 	o.Gpus = v
+}
+
+// GetGpuSkus returns the GpuSkus field value if set, zero value otherwise.
+func (o *MachineMetadata) GetGpuSkus() []string {
+	if o == nil || IsNil(o.GpuSkus) {
+		var ret []string
+		return ret
+	}
+	return o.GpuSkus
+}
+
+// GetGpuSkusOk returns a tuple with the GpuSkus field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+func (o *MachineMetadata) GetGpuSkusOk() ([]string, bool) {
+	if o == nil || IsNil(o.GpuSkus) {
+		return nil, false
+	}
+	return o.GpuSkus, true
+}
+
+// HasGpuSkus returns a boolean if a field has been set.
+func (o *MachineMetadata) HasGpuSkus() bool {
+	if o != nil && !IsNil(o.GpuSkus) {
+		return true
+	}
+
+	return false
+}
+
+// SetGpuSkus gets a reference to the given []string and assigns it to the GpuSkus field.
+func (o *MachineMetadata) SetGpuSkus(v []string) {
+	o.GpuSkus = v
 }
 
 // GetDisks returns the Disks field value if set, zero value otherwise.
@@ -364,6 +398,9 @@ func (o MachineMetadata) ToMap() (map[string]interface{}, error) {
 	}
 	if !IsNil(o.Gpus) {
 		toSerialize["gpus"] = o.Gpus
+	}
+	if !IsNil(o.GpuSkus) {
+		toSerialize["gpuSkus"] = o.GpuSkus
 	}
 	if !IsNil(o.Disks) {
 		toSerialize["disks"] = o.Disks

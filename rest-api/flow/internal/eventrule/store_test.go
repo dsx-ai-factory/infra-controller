@@ -4,6 +4,8 @@
 package eventrule
 
 import (
+	"math"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -188,12 +190,16 @@ func TestRuleFilterMatches(t *testing.T) {
 }
 
 func TestRuleListRequest_Validate(t *testing.T) {
-	tests := map[string]struct {
+	type testCase struct {
 		request RuleListRequest
 		wantErr string
-	}{
+	}
+	tests := map[string]testCase{
 		"valid": {
 			request: RuleListRequest{Limit: 100},
+		},
+		"maximum pagination values": {
+			request: RuleListRequest{Offset: math.MaxInt32, Limit: math.MaxInt32},
 		},
 		"negative offset": {
 			request: RuleListRequest{Offset: -1, Limit: 100},
@@ -203,6 +209,12 @@ func TestRuleListRequest_Validate(t *testing.T) {
 			request: RuleListRequest{},
 			wantErr: "limit must be positive",
 		},
+	}
+
+	if strconv.IntSize == 64 {
+		tooLarge := int64(math.MaxInt32) + 1
+		tests["offset exceeds int32"] = testCase{request: RuleListRequest{Offset: int(tooLarge), Limit: 1}, wantErr: "offset must not exceed"}
+		tests["limit exceeds int32"] = testCase{request: RuleListRequest{Limit: int(tooLarge)}, wantErr: "limit must not exceed"}
 	}
 
 	for name, test := range tests {

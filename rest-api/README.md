@@ -15,7 +15,7 @@ View the latest OpenAPI schema in the [REST API Reference](https://docs.nvidia.c
 
 ## Prerequisites
 
-- Go 1.27.4 or later
+- Go 1.27.5 or later
 - Docker 20.10+ with BuildKit enabled
 - Make
 - [Kind](https://kind.sigs.k8s.io/docs/user/quick-start/#installation) (for local deployment)
@@ -287,6 +287,6 @@ deployments, please test thoroughly in non-critical environments first.
 ## License
 
 NICo REST is licensed under the [Apache License 2.0](../LICENSE). Licenses for
-the vendored go-ipam (`ipam/`) and Temporal Helm chart (`temporal-helm/`) are in
-[THIRD-PARTY-LICENSES](THIRD-PARTY-LICENSES).
+the vendored go-ipam and Temporal Helm chart are in
+[ipam/LICENSE](ipam/LICENSE) and [temporal-helm/LICENSE](temporal-helm/LICENSE).
 This project will download and install additional third-party open source software projects. Review the license terms of these open source projects before use.

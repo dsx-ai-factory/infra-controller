@@ -1,29 +1,44 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Initial host preparation uses ordinary platform setup, reboot and boot configuration.
+//! Ingestion and release use ordinary platform setup, reboot and boot configuration.
 //! The update manager alone can turn a read-only check into a firmware operation.
 
 use db::TransactionVending as _;
-use db::nic_firmware::initial::{Check, assess, recheck_qualified_cards};
+use db::nic_firmware::initial::{
+    Check, CombinedHardwareCheck, assess, check_combined_hardware, checking_baseline,
+    recheck_qualified_cards,
+};
+use model::machine::nic_firmware::idle::NicFirmwareIdleUpdate;
 use model::machine::nic_firmware::initial::{
     InitialNicFirmwareStage, NicFirmwarePreparation, merge_verified_card_selectors,
 };
 use model::machine::nic_firmware::{NicFirmwareBaselineContinuation, NicFirmwarePurpose};
-use model::machine::{MachineState, ManagedHostState, ManagedHostStateSnapshot};
+use model::machine::{
+    CleanupContext, CleanupState, HostReprovisionState, MachineState, ManagedHostState,
+    ManagedHostStateSnapshot,
+};
+use model::machine_interface::InterfaceType;
+use model::machine_update_module::HOST_UPDATE_HEALTH_REPORT_SOURCE;
 use state_controller::CheckApplied;
 use state_controller::state_handler::{
     StateHandlerContext, StateHandlerError, StateHandlerOutcome,
 };
 
 use crate::context::MachineStateHandlerContextObjects;
-use crate::handler::pending_ready_boot_config_state;
+use crate::handler::{pending_ready_boot_config_state, rebooted};
+use crate::health_report::has_dpu_firmware_update_marker;
 
 type Outcome = StateHandlerOutcome<ManagedHostState>;
 
-/// Start at the DPU-to-host handoff during ingestion, including an explicit
-/// full re-ingestion. Routine SKU validation and DPU reprovision also revisit
-/// Discovered and Ready without starting a new host preparation.
+// A later controller pass recognizes this saved diagnostic once restart verification settles.
+const DPF_RESTART_WAIT: &str = "waiting for restart verification before releasing DPF maintenance";
+
+/// Enroll ingestion (including full re-ingestion) at the DPU-to-host handoff and
+/// release when deprovisioning starts, including recovery from a failed release.
+/// Release keeps its ordinary cleanup and validation before the NIC check.
+/// Reserved idle NIC work returns through discovery after DPU maintenance.
+/// Routine SKU validation alone does not enroll the host.
 pub(in crate::handler) async fn lifecycle_transition(
     snapshot: &ManagedHostStateSnapshot,
     mut outcome: Outcome,
@@ -38,12 +53,22 @@ pub(in crate::handler) async fn lifecycle_transition(
         .site_config
         .firmware_global
         .nic_firmware_updates_enabled;
-    let entering = enabled
+    let entering_ingestion = enabled
         && matches!(
             snapshot.managed_state,
             ManagedHostState::DpuDiscoveringState { .. } | ManagedHostState::DPUInit { .. }
         )
         && matches!(next_state, ManagedHostState::HostInit { .. });
+    let entering_release = matches!(
+        snapshot.managed_state,
+        ManagedHostState::PostAssignedMeasuring { .. } | ManagedHostState::Failed { .. }
+    ) && matches!(
+        next_state,
+        ManagedHostState::WaitingForCleanup {
+            cleanup_state: CleanupState::Init,
+            cleanup_context: CleanupContext::Deprovision,
+        }
+    );
     let discovered = matches!(
         snapshot.managed_state,
         ManagedHostState::HostInit {
@@ -58,9 +83,9 @@ pub(in crate::handler) async fn lifecycle_transition(
         ManagedHostState::BootConfiguring { .. } | ManagedHostState::HostReprovision { .. }
     ) && *next_state == ManagedHostState::Ready;
     let entering_ready = *next_state == ManagedHostState::Ready;
-    // Maintenance and recovery can also return to Ready. Any saved initial
+    // Maintenance and recovery can also return to Ready. Any saved NIC
     // check must finish there, even when the automatic-update switch is off.
-    if !entering && !discovered && !entering_ready {
+    if !entering_ingestion && !entering_release && !discovered && !entering_ready {
         return Ok(outcome);
     }
 
@@ -73,10 +98,21 @@ pub(in crate::handler) async fn lifecycle_transition(
             .await
             .map_err(StateHandlerError::from_transaction)?,
     };
-    let stage = db::nic_firmware::baseline::find(&mut *txn, host.id)
-        .await?
-        .and_then(|baseline| baseline.initial_preparation);
-    if !entering && stage.is_none() {
+    let saved = db::nic_firmware::baseline::find(&mut *txn, host.id).await?;
+    let stage = saved
+        .as_ref()
+        .and_then(|baseline| baseline.initial_preparation.as_ref());
+    // API writers can change the baseline without the controller lock. Decide
+    // which writes to retain again inside baseline::update's row lock.
+    let entering = entering_ingestion
+        || (entering_release
+            && (enabled
+                || saved.as_ref().is_some_and(|baseline| {
+                    !baseline.cards.is_empty() || !baseline.writes.is_empty()
+                })));
+    // A release that enrolls nothing must still run cleanup. A saved stage must
+    // not replace the cleanup transition with CheckingNicFirmware here.
+    if !entering && (entering_release || stage.is_none()) {
         return Ok(outcome.with_txn(txn));
     }
     // Boot verification may already hold the host row. Yield to a history
@@ -85,15 +121,45 @@ pub(in crate::handler) async fn lifecycle_transition(
         txn.rollback()
             .await
             .map_err(StateHandlerError::from_transaction)?;
-        return Ok(Outcome::wait(
-            "waiting to finish initial NIC preparation".into(),
-        ));
+        return Ok(Outcome::wait("waiting to finish NIC preparation".into()));
     }
     db::machine::lock_controller_state(&mut txn, &host.id, host.state.version)
         .await?
         .check_applied()?;
     if entering {
         db::nic_firmware::baseline::update(&mut txn, host.id, |baseline| {
+            if entering_release {
+                // Disabling new updates cannot approve an unresolved write,
+                // including a first write with no earlier verified image.
+                if !enabled && baseline.writes.is_empty() {
+                    return;
+                }
+                // Keep the cleanup transition. HostInit checks current policy
+                // after cleanup and validation; retained cards cannot pass that
+                // check merely because their current selection disappeared.
+                let stage = baseline.initial_preparation.get_or_insert(
+                    InitialNicFirmwareStage::Requalifying {
+                        cards: Vec::new(),
+                        submitted: Vec::new(),
+                    },
+                );
+                if matches!(stage, InitialNicFirmwareStage::Discovery) {
+                    *stage = InitialNicFirmwareStage::Requalifying {
+                        cards: Vec::new(),
+                        submitted: Vec::new(),
+                    };
+                }
+                if let InitialNicFirmwareStage::Requalifying { cards, .. }
+                | InitialNicFirmwareStage::Checked { cards } = stage
+                {
+                    for write in &baseline.writes {
+                        if !cards.contains(&write.identity) {
+                            cards.push(write.identity.clone());
+                        }
+                    }
+                }
+                return;
+            }
             // Managed-host reset can delete an instance while retaining a
             // started host reprovision. Ready resumes that earlier request.
             if host
@@ -116,7 +182,15 @@ pub(in crate::handler) async fn lifecycle_transition(
         .await?;
         return Ok(outcome.with_txn(txn));
     }
-    if !enabled && matches!(stage, Some(InitialNicFirmwareStage::Discovery)) {
+    // A handout can change the saved cards while this transition waits for the
+    // host lock. Read the stage again after acquiring it.
+    let baseline = db::nic_firmware::baseline::find(&mut *txn, host.id)
+        .await?
+        .unwrap_or_default();
+    let Some(stage) = &baseline.initial_preparation else {
+        return Ok(outcome.with_txn(txn));
+    };
+    if !enabled && matches!(stage, InitialNicFirmwareStage::Discovery) {
         // `firmware_global.nic_firmware_updates_enabled` is off and this
         // discovery marker has not started an update. Clear it at Ready.
         if entering_ready {
@@ -127,6 +201,59 @@ pub(in crate::handler) async fn lifecycle_transition(
         }
         return Ok(outcome.with_txn(txn));
     }
+    // Instance deletion can mark an existing host reprovision as started before
+    // release. Run that existing workflow first, without exposing Ready to an
+    // allocator or dropping the NIC check that must follow it. Read through the
+    // outcome transaction: reprovision completion may have just cleared it.
+    // Both the host and attached-DPU snapshots join the SKU catalog. A
+    // replacement may already own it while waiting for this host's row.
+    if !db::sku::try_lock_for_machine_snapshot(&mut txn).await? {
+        return wait_for_sku_replacement(txn).await;
+    }
+    let current = db::machine::find_one(&mut *txn, &host.id, Default::default())
+        .await?
+        .ok_or_else(|| StateHandlerError::MissingData {
+            object_id: host.id.to_string(),
+            missing: "host during NIC preparation",
+        })?;
+    if current
+        .host_reprovision_requested
+        .as_ref()
+        .is_some_and(|request| request.started_at.is_some())
+    {
+        if !entering_ready {
+            // Discovered may still need boot configuration before reprovision.
+            return Ok(outcome.with_txn(txn));
+        }
+        db::machine::insert_health_report(
+            &mut txn,
+            &host.id,
+            health_report::HealthReportApplyMode::Merge,
+            &super::super::create_host_update_health_report_hostfw(),
+            false,
+        )
+        .await?;
+        return Ok(Outcome::transition(ManagedHostState::HostReprovision {
+            reprovision_state: HostReprovisionState::CheckingFirmwareV2 {
+                firmware_type: None,
+                firmware_number: None,
+            },
+            retry_count: 0,
+        })
+        .with_txn(txn));
+    }
+    // The Ready handler starts DPU reprovision with the existing DPF checks and
+    // restart. A started DPU request already prevents allocation in Ready.
+    // Its completion returns through Discovered after clearing the request, so
+    // the retained NIC check runs then. Read through any completion transaction.
+    let dpus = db::machine::find_dpus_by_host_machine_id(&mut *txn, &host.id).await?;
+    if dpus.iter().any(|dpu| {
+        dpu.reprovision_requested
+            .as_ref()
+            .is_some_and(|request| request.started_at.is_some())
+    }) {
+        return Ok(outcome.with_txn(txn));
+    }
     if finishing_boot {
         // Commit the boot controller's work before collecting fresh NIC evidence.
         return Ok(Outcome::transition(ManagedHostState::HostInit {
@@ -135,6 +262,22 @@ pub(in crate::handler) async fn lifecycle_transition(
             },
         })
         .with_txn(txn));
+    }
+    // An unstarted DPU request does not own a health marker. Retire the completed
+    // window's marker after the terminal reboot, even if another request is queued.
+    if discovered
+        && current.config.dpf.used_for_ingestion
+        && rebooted(&current)
+        && baseline.is_unsubmitted_idle_check()
+        && has_dpu_firmware_update_marker(&current.health_reports)
+    {
+        db::machine::remove_health_report(
+            &mut txn,
+            &host.id,
+            health_report::HealthReportApplyMode::Merge,
+            HOST_UPDATE_HEALTH_REPORT_SOURCE,
+        )
+        .await?;
     }
     let preparation = NicFirmwarePreparation {
         requested_at: db::machine::database_now(txn.as_mut()).await?,
@@ -153,11 +296,26 @@ fn checking(preparation: NicFirmwarePreparation) -> Outcome {
     })
 }
 
+/// Release the host and any work in the outcome transaction so the catalog
+/// writer can finish and the controller can retry the same saved state.
+///
+/// # Arguments
+/// * `txn` - Preparation transaction in which the SKU lock was unavailable.
+async fn wait_for_sku_replacement(txn: db::Transaction<'_>) -> Result<Outcome, StateHandlerError> {
+    txn.rollback()
+        .await
+        .map_err(StateHandlerError::from_transaction)?;
+    Ok(Outcome::wait(
+        "waiting for SKU replacement before checking NIC firmware".into(),
+    ))
+}
+
 /// Compare current host inventory and policy under the same state version as
 /// the transition. Waiting for a slot never reserves capacity or writes a card.
 pub(in crate::handler) async fn check(
     snapshot: &ManagedHostStateSnapshot,
     preparation: &NicFirmwarePreparation,
+    power_management_enabled: bool,
     ctx: &mut StateHandlerContext<'_, MachineStateHandlerContextObjects>,
 ) -> Result<Outcome, StateHandlerError> {
     let host = &snapshot.host_snapshot;
@@ -175,15 +333,16 @@ pub(in crate::handler) async fn check(
     db::machine::prepare_nic_firmware_completion(&mut txn, &host.id, host.state.version, &purpose)
         .await?
         .check_applied()?;
+    if !db::sku::try_lock_for_machine_snapshot(&mut txn).await? {
+        return wait_for_sku_replacement(txn).await;
+    }
     let host = db::machine::find_one(&mut *txn, &host.id, Default::default())
         .await?
         .ok_or_else(|| StateHandlerError::MissingData {
             object_id: host.id.to_string(),
-            missing: "host during initial NIC firmware preparation",
+            missing: "host during NIC firmware preparation",
         })?;
-    let baseline = db::nic_firmware::baseline::find(&mut *txn, host.id)
-        .await?
-        .unwrap_or_default();
+    let (baseline, first_dpf_write) = checking_baseline(&mut *txn, host.id).await?;
     let retained = match &baseline.initial_preparation {
         Some(
             InitialNicFirmwareStage::Requalifying { cards, .. }
@@ -192,13 +351,13 @@ pub(in crate::handler) async fn check(
         Some(InitialNicFirmwareStage::Discovery) => &[],
         None => {
             return Err(StateHandlerError::ManualInterventionRequired(
-                "initial NIC firmware check has no saved discovery marker".into(),
+                "NIC firmware check has no saved discovery marker".into(),
             ));
         }
     };
     let site = &ctx.services.site_config;
     let mut pending = preparation.clone();
-    if host
+    let reboot_pending = host
         .status
         .last_reboot_requested
         .is_some_and(|request| request.restart_verified == Some(false))
@@ -206,8 +365,8 @@ pub(in crate::handler) async fn check(
             dpu.status
                 .last_reboot_requested
                 .is_some_and(|request| request.restart_verified == Some(false))
-        })
-    {
+        });
+    if reboot_pending {
         // The verifier can retry either the host or an attached DPU before
         // reaching this check. Its queued result and this fresh-inventory cutoff
         // commit together; a failed commit leaves verification pending to retry.
@@ -221,45 +380,121 @@ pub(in crate::handler) async fn check(
     }
     // Ready consumes a pending decommission. Re-ingestion must finish any
     // previously authorized qualification without starting another flash.
-    let decision =
-        if site.firmware_global.nic_firmware_updates_enabled && !host.decommission_requested {
-            assess(
-                &mut txn,
-                &host,
-                &mut pending,
-                site.firmware_global.nic_firmware_delivery_mode,
-                |cards, changes| {
-                    site.firmware_global.initial_nic_firmware_options(
-                        &host,
-                        cards.iter().map(|card| &card.resolution.entry.firmware),
-                        changes,
-                        &site.legacy_supernic_firmware_pairs,
-                    )
-                },
-            )
-            .await?
-        } else if retained.is_empty() {
-            Check::Current(Vec::new())
-        } else if let Some(current) = pending
-            .current_inventory(&host.status)
-            .and_then(|_| recheck_qualified_cards(&host, &baseline, retained))
+    let updates_enabled =
+        site.firmware_global.nic_firmware_updates_enabled && !host.decommission_requested;
+    let can_yield_dpf_check =
+        host.config.dpf.used_for_ingestion && baseline.can_yield_dpf_check(first_dpf_write);
+    let before_dpf_write =
+        can_yield_dpf_check || (host.config.dpf.used_for_ingestion && first_dpf_write);
+    // Discovery can attach a different DPU without changing the host state version.
+    // The verifier needs a snapshot of each locked data-interface DPU before we release the host.
+    let waiting_for_dpf_restart = before_dpf_write
+        && (reboot_pending
+            || host
+                .status
+                .interfaces
+                .iter()
+                .filter(|interface| interface.interface_type != InterfaceType::Bmc)
+                .filter_map(|interface| interface.attached_dpu_machine_id)
+                .any(|id| !snapshot.dpu_snapshots.iter().any(|dpu| dpu.id == id)));
+    let hardware_blocker = if updates_enabled && before_dpf_write && !waiting_for_dpf_restart {
+        match check_combined_hardware(
+            &mut txn,
+            host.id,
+            can_yield_dpf_check,
+            power_management_enabled,
+            site.dpf_enabled,
+        )
+        .await?
         {
-            Check::Current(current)
-        } else {
-            pending.targets.clear();
-            pending.diagnostic = Some("waiting for verification of previously updated NICs".into());
-            pending.retry_inventory_after = pending.retry_inventory_after.max(
-                host.status
-                    .mlx_device_observation
-                    .as_ref()
-                    .map(|r| r.observed_at),
-            );
-            Check::Waiting
-        };
+            CombinedHardwareCheck::Retry(reason) => {
+                txn.rollback()
+                    .await
+                    .map_err(StateHandlerError::from_transaction)?;
+                return Ok(Outcome::wait(reason.into()));
+            }
+            CombinedHardwareCheck::Blocked(reason) => Some(reason),
+            CombinedHardwareCheck::Eligible => None,
+        }
+    } else {
+        None
+    };
+    let decision = if waiting_for_dpf_restart {
+        // Even an empty NIC selection must keep the slot while the verifier can restart the host.
+        pending.diagnostic = Some(DPF_RESTART_WAIT.into());
+        Check::Waiting
+    } else if hardware_blocker.is_some() && can_yield_dpf_check {
+        // An empty stage may yield immediately, even before Scout can produce inventory.
+        Check::PolicyBlocked
+    } else if updates_enabled {
+        // The inventory check preserves a rejected report's diagnostic until the next collection.
+        if pending.diagnostic.as_deref() == Some(DPF_RESTART_WAIT) {
+            pending.diagnostic = None;
+        }
+        assess(
+            &mut txn,
+            &host,
+            &mut pending,
+            site.firmware_global.nic_firmware_delivery_mode,
+            site.machine_state_controller.scout_reporting_timeout,
+            |cards, changes| {
+                site.firmware_global.initial_nic_firmware_options(
+                    &host,
+                    cards.iter().map(|card| &card.resolution.entry.firmware),
+                    changes,
+                    &site.legacy_supernic_firmware_pairs,
+                )
+            },
+        )
+        .await?
+    } else if before_dpf_write
+        && pending.retry_inventory_after.is_some()
+        && pending.current_inventory(&host.status).is_none()
+    {
+        // With new writes disabled, Scout must still report after the verifier's last reboot.
+        pending.diagnostic =
+            Some("waiting for fresh NIC inventory before releasing DPF maintenance".into());
+        Check::Waiting
+    } else if retained.is_empty() {
+        Check::Current(Vec::new())
+    } else if let Some(current) = pending
+        .current_inventory(&host.status)
+        .and_then(|_| recheck_qualified_cards(&host, &baseline, retained))
+    {
+        Check::Current(current)
+    } else {
+        pending.targets.clear();
+        pending.diagnostic = Some("waiting for verification of previously updated NICs".into());
+        pending.retry_inventory_after = pending.retry_inventory_after.max(
+            host.status
+                .mlx_device_observation
+                .as_ref()
+                .map(|r| r.observed_at),
+        );
+        Check::Waiting
+    };
+    // A retained card may still qualify without writing. Preserve that read-only result,
+    // but never hand an update to the manager while first-write hardware policy blocks it.
+    let decision = if let Some(reason) = hardware_blocker
+        && !matches!(decision, Check::Current(_))
+    {
+        pending.targets.clear();
+        pending.preflight_inventory_received_at = None;
+        pending.diagnostic = Some(reason.into());
+        Check::PolicyBlocked
+    } else {
+        decision
+    };
     match decision {
         Check::Current(current) => {
             let boot = pending_ready_boot_config_state(&host);
             db::nic_firmware::baseline::update(&mut txn, host.id, |baseline| {
+                if boot.is_none()
+                    && matches!(baseline.idle_update, Some(NicFirmwareIdleUpdate::Started))
+                {
+                    // Firmware verification and boot configuration are complete; release the slot.
+                    baseline.idle_update = None;
+                }
                 baseline.initial_preparation = boot.as_ref().map(|_| {
                     let mut cards = retained.to_vec();
                     merge_verified_card_selectors(
@@ -277,7 +512,33 @@ pub(in crate::handler) async fn check(
             .await?;
             Ok(Outcome::transition(boot.unwrap_or(ManagedHostState::Ready)).with_txn(txn))
         }
-        Check::Waiting | Check::Update { .. } => {
+        Check::PolicyBlocked
+            if can_yield_dpf_check
+                // Committed power/credential policy can require Ready before
+                // Scout can supply inventory.
+                && (hardware_blocker.is_some() || pending.current_inventory(&host.status).is_some())
+                && !host
+                    .status
+                    .hardware_dispatch
+                    .as_ref()
+                    .is_some_and(|dispatch| dispatch.is_pending()) =>
+        {
+            // DPU maintenance finished, but the new inventory or policy no
+            // longer qualifies this NIC. No NIC write has been admitted.
+            db::nic_firmware::baseline::update(&mut txn, host.id, |baseline| {
+                baseline.initial_preparation = None;
+                baseline.idle_update = Some(NicFirmwareIdleUpdate::Pending {
+                    preparation: pending,
+                    scout: None,
+                });
+            })
+            .await?;
+            Ok(Outcome::transition(
+                pending_ready_boot_config_state(&host).unwrap_or(ManagedHostState::Ready),
+            )
+            .with_txn(txn))
+        }
+        Check::Waiting | Check::PolicyBlocked | Check::Update { .. } => {
             if matches!(decision, Check::Update { .. })
                 && matches!(
                     baseline.initial_preparation,

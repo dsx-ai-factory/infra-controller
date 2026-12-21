@@ -59,7 +59,7 @@ fn notes() -> IndexMap<&'static str, String> {
 fn para(out: &mut String, indent: usize, text: &str, width: usize) {
     let pad = " ".repeat(indent);
     for line in crate::report::wrap(text, width.saturating_sub(indent).max(20)) {
-        let _ = writeln!(out, "{pad}{line}");
+        writeln!(out, "{pad}{line}").ok();
     }
 }
 
@@ -191,31 +191,32 @@ fn prompt_for<'a>(text: &str, line: usize, path: String, reg: &'a Register) -> P
 /// options with the recommendation and what each is checked by.
 fn render(p: &Prompt, current: Option<&str>, width: usize) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "\n{} (line {})", p.path, p.line);
+    writeln!(out, "\n{} (line {})", p.path, p.line).ok();
     if let Some(v) = current {
-        let _ = writeln!(out, "  current answer: {v}   (Enter keeps it)");
+        writeln!(out, "  current answer: {v}   (Enter keeps it)").ok();
     }
     match p.decision {
         Some(d) => {
-            let _ = writeln!(out, "  {}", d.title);
+            writeln!(out, "  {}", d.title).ok();
             let kind = if d.multiple {
                 "any of (comma-separated numbers or names; `none` for an empty list)"
             } else {
                 "one of (a number or a name)"
             };
-            let _ = writeln!(out, "  {kind}:");
+            writeln!(out, "  {kind}:").ok();
             for (i, o) in d.options.iter().enumerate() {
                 let recommended = d
                     .recommended
                     .as_deref()
                     .is_some_and(|r| r.split(" ; ").any(|r| r == o.name));
-                let _ = writeln!(
+                writeln!(
                     out,
                     "  {:>2}) {}{}",
                     i + 1,
                     o.name,
                     if recommended { "   (recommended)" } else { "" }
-                );
+                )
+                .ok();
                 para(&mut out, 6, &o.text, width);
                 if let Some(line) = o.coverage_line() {
                     para(&mut out, 6, &line, width);
@@ -271,7 +272,7 @@ fn help(p: &Prompt, notes: &IndexMap<&str, String>, width: usize) -> String {
                         .lines()
                         .filter(|l| !l.trim_start().starts_with("```"))
                     {
-                        let _ = writeln!(out, "    {line}");
+                        writeln!(out, "    {line}").ok();
                     }
                 } else {
                     para(&mut out, 2, paragraph, width);
@@ -491,7 +492,7 @@ fn pin_line(text: &str, line: usize, value: &str) -> eyre::Result<String> {
             .and_then(|b| b.split_once(':'))
             .map(|(k, _)| k.trim())
             .ok_or_else(|| eyre!("line {line} is not a commented decision"))?;
-        let _ = write!(out, "  {key}: {value}{}", line_end(l));
+        write!(out, "  {key}: {value}{}", line_end(l)).ok();
         done = true;
     }
     if !done {
@@ -641,7 +642,7 @@ fn set_value(text: &str, line: usize, value: &str) -> eyre::Result<String> {
         let (key, _) = code
             .split_once(':')
             .ok_or_else(|| eyre!("line {line} is not a key: value line"))?;
-        let _ = write!(out, "{key}: {value}{comment}{end}");
+        write!(out, "{key}: {value}{comment}{end}").ok();
         done = true;
     }
     if !done {
@@ -877,7 +878,7 @@ fn keep_original(path: &Path, text: &str) -> eyre::Result<std::path::PathBuf> {
                     Ok(())
                 })();
                 if let Err(e) = saved {
-                    let _ = std::fs::remove_file(&copy);
+                    std::fs::remove_file(&copy).ok();
                     return Err(e).wrap_err_with(|| format!("keeping {}", copy.display()));
                 }
                 return Ok(copy);
@@ -920,7 +921,7 @@ fn write_atomically(path: &Path, text: &str) -> eyre::Result<()> {
         std::fs::rename(&tmp, path)
     })();
     if written.is_err() && created {
-        let _ = std::fs::remove_file(&tmp);
+        std::fs::remove_file(&tmp).ok();
     }
     written.wrap_err_with(|| format!("writing {}", path.display()))
 }

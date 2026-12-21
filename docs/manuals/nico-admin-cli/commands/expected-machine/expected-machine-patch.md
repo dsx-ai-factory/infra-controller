@@ -170,13 +170,18 @@ accepted: `dpu-mode` maps to `manage`, `nic-mode` to `nic`, and
 
 `--bmc-ip-allocation <BMC_IP_ALLOCATION>`
 
-Per-host control over IP assignment and retention for this BMC. `auto`
-(default): infer from `--bmc-ip-address` -- a configured address is
+Per-host control over IP assignment and retention for this BMC.
+`auto`: infer from `--bmc-ip-address` -- a configured address is
 `fixed`, no address is `retained`; `dynamic`: a normal DHCP lease
 that may expire and change; `fixed`: the operator-specified
 `--bmc-ip-address` (static); `retained`: an auto-allocated DHCP
 address that stays static for the lifetime of its machine-interface
-record. Unset preserves the existing per-host value.
+record; `preserved`: learn through DHCP and keep the address reserved
+for this MAC across interface deletion. Preserved cannot include a fixed
+address. An explicit flag overrides the nested host_bmc policy. If you
+omit the flag, a supplied nested host_bmc policy can take effect. To
+switch to preserved, omit --bmc-ip-address. The patch clears the stored
+fixed BMC declaration.
 
 *Possible values:*
 
@@ -189,19 +194,30 @@ record. Unset preserves the existing per-host value.
 > - fixed
 >
 > - retained
+>
+> - preserved: Learn through stateful DHCP and reserve the address for
+>   this BMC MAC across interface deletion. Cannot be combined with
+>   bmc_ip_address. Requires Core and CLI versions that support
+>   Preserved; older readers are incompatible
 
 `--interfaces <INTERFACES>`
 
 Interfaces as a JSON array of ExpectedInterface objects (fields:
-mac_address, role, ip_allocation, network_segment_type, fixed_ip,
-fixed_mask, fixed_gateway, primary; legacy: nic_type). Accepted values:
+mac_address, physical_ifname, role, ip_allocation, network_segment_type,
+fixed_ip, fixed_mask, fixed_gateway, primary; legacy: nic_type).
+Accepted values:
 role=host|dpu_os|dpu_bmc|host_bmc|dpu_loopback|unspecified and
-ip_allocation=dynamic|fixed|retained|unspecified. dpu_loopback
-requires fixed_ip and only supports fixed allocation, explicit or
-inferred. network_segment_type uses protobuf enum numbers: tenant=0,
-admin=1, underlay=2, host_inband=3. Replaces the full interface list for
-the machine, including loopback reservations. For a matching stored MAC,
-omitting role preserves the stored physical-interface role. An omitted
+ip_allocation=dynamic|fixed|retained|preserved|unspecified. Set
+mac_address for DHCP matching. A physical_ifname-only declaration
+records inventory. A Host BMC declaration can inherit the machine's BMC
+MAC. Preserved learns through DHCP and keeps the address reserved for
+the MAC across interface deletion; it rejects fixed_ip, Tenant segments,
+and DPU-backed Host admin links. dpu_loopback requires fixed_ip and only
+supports fixed allocation, explicit or inferred. network_segment_type
+uses protobuf enum numbers: tenant=0, admin=1, underlay=2,
+host_inband=3. Replaces the full interface list for the machine,
+including loopback reservations. For a matching stored MAC, omitting
+role preserves the stored physical-interface role. An omitted
 dpu_loopback role is preserved only when both MAC and fixed_ip match the
 stored loopback; changing its address requires explicit
 role=dpu_loopback. role=unspecified resets a physical-interface role to
@@ -224,13 +240,18 @@ setting
 
 `--retain-hbn-config-on-boot <RETAIN_HBN_CONFIG_ON_BOOT>`
 
-If true, designate the machine to retain its HBN config on boot. This
-allows the machine to boot while NICO's DHCP and gRPC services are
-unavailable. The machine must declare a DPU BMC and a DPU OS interface,
-and the host BMC and both DPU interfaces must then use a fixed or
-retained IP allocation. A machine whose DPU policy attaches no DPU
-declares neither. If unset or false, the machine will need NICo to be up
-in order to boot.
+Set true to store the offline-boot designation and validate expected
+management addresses. Configure HBN persistence separately. The host BMC
+must use fixed, retained, or preserved IP allocation. DPU BMC and DPU OS
+declarations are also required unless this machine explicitly sets its
+DPU policy to `ignore`; any supplied DPU management declaration must
+use one of those allocation policies. Inheriting a site-level Ignore
+policy does not waive this validation. Retained and Preserved addresses
+must be learned through DHCP before offline boot. Selecting the policy
+leaves an active Dynamic lease unchanged. Preserved DPU management
+declarations must specify mac_address. The Host BMC uses the expected
+machine's stored BMC MAC. False removes the designation. Omission
+preserves the stored setting.
 
 *Possible values:*
 
@@ -252,6 +273,7 @@ nico-admin-cli expected-machine patch --bmc-mac-address 00:11:22:33:44:55 --bmc-
 nico-admin-cli expected-machine patch --bmc-mac-address 00:11:22:33:44:55 --bmc-username admin
 nico-admin-cli expected-machine patch --bmc-mac-address 00:11:22:33:44:55 --dpu-policy ignore
 nico-admin-cli expected-machine patch --bmc-mac-address 00:11:22:33:44:55 --bmc-ip-allocation retained
+nico-admin-cli expected-machine patch --bmc-mac-address 00:11:22:33:44:55 --bmc-ip-allocation preserved
 nico-admin-cli expected-machine patch --bmc-mac-address 00:11:22:33:44:55 --interfaces '[{"mac_address":"02:00:00:00:20:01","fixed_ip":"192.0.2.10"}]'
 nico-admin-cli expected-machine patch --bmc-mac-address 00:11:22:33:44:55 --interfaces '[{"mac_address":"02:00:00:00:20:01","role":"dpu_loopback","fixed_ip":"198.51.100.20"}]'
 nico-admin-cli expected-machine patch --bmc-mac-address 00:11:22:33:44:55 --interfaces '[]'

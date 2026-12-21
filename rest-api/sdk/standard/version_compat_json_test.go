@@ -294,6 +294,28 @@ func TestEnum_UnmarshalJSON(t *testing.T) {
 	}
 }
 
+func TestVpcPrefixUpdateRequest_MarshalJSON(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{name: "null labels are omitted", input: `{"name":"renamed","labels":null}`, want: `{"name":"renamed"}`},
+		{name: "empty labels are sent to clear them", input: `{"labels":{}}`, want: `{"labels":{}}`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var request VpcPrefixUpdateRequest
+			err := json.Unmarshal([]byte(tc.input), &request)
+			require.NoError(t, err)
+
+			body, err := json.Marshal(request)
+			require.NoError(t, err)
+			assert.JSONEq(t, tc.want, string(body))
+		})
+	}
+}
+
 func TestOneOfVariants_UnmarshalJSON(t *testing.T) {
 	t.Run("VpcPrefixCreateRequest distinguishes automatic and explicit variants", func(t *testing.T) {
 		var autoReq VpcPrefixCreateRequest

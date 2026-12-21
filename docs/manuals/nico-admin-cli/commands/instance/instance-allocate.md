@@ -9,13 +9,14 @@ nico-admin-cli-instance-allocate - Allocate instance
 ## SYNOPSIS
 
 ```text
-nico-admin-cli --cloud-unsafe-op <USERNAME> instance allocate [OPTIONS] --prefix-name <PREFIX_NAME> <--subnet <SUBNET>|--vpc-prefix-id <VPC_PREFIX_ID>|--flat-vpc-id <FLAT_VPC_ID>>
+nico-admin-cli --cloud-unsafe-op <USERNAME> instance allocate [OPTIONS] --prefix-name <PREFIX_NAME> --os <OS_JSON> <--subnet <SUBNET>|--vpc-prefix-id <VPC_PREFIX_ID>|--flat-vpc-id <FLAT_VPC_ID>>
 ```
 
 ## DESCRIPTION
 
-Allocate instances. Supply --cloud-unsafe-op `<USERNAME>` before
-instance for every allocation mode.
+Allocate instances. Use this command only on non-production sites. Every
+allocation mode requires `--cloud-unsafe-op <USERNAME>` before
+`instance`.
 
 ## OPTIONS
 
@@ -27,7 +28,9 @@ The name of the network segment to assign to a PF
 
 `-t, --tenant-org <TENANT_ORG>`
 
-Tenant organization ID. Required when allocating by VPC prefix
+Tenant organization ID. Required with --vpc-prefix-id. With --subnet,
+defaults to devenv_test_org when omitted. Ignored with --flat-vpc-id,
+which uses the VPC's tenant organization.
 
 `-p, --prefix-name <PREFIX_NAME>`
 
@@ -51,7 +54,7 @@ to type ID set for the machine of the request
 
 `--os <OS_JSON>`
 
-OS definition in JSON format. Core requires this for allocation
+OS definition in JSON format. Core requires this for allocation.
 
 `--spxconfig <SPX_JSON>`
 
@@ -109,13 +112,22 @@ Use batch API for all-or-nothing allocation (requires --number > 1)
 
 Request an extension service on each instance. Pass a JSON object with
 service_id, version, and optional service_vpc_ids. Repeat with a
-different service ID for each selection. Use the exact version from
-extension-service show (stable V1 for DPF Helm). Supply one VPC UUID in
-service_vpc_ids for a service with a registered interface. For other
-services, omit service_vpc_ids or supply an empty array. Core may return
-FAILED_PRECONDITION if service networking is unavailable. Sequential
-allocation can create some instances before the command exits with an
-error. Check which instances were created before retrying.
+different service ID for each selection. Use the exact version string
+from extension-service show (a DPF Helm chart service keeps a single V1
+version). Supply one VPC UUID in service_vpc_ids for a service with a
+registered interface. For other services, omit service_vpc_ids or supply
+an empty array. Core rejects a service VPC attachment that fails its
+admission checks. For example, it returns FAILED_PRECONDITION when the
+interface family is disabled for a target DPU's deployment, a target DPU
+has no physical host interface on a VPC network, the selected VPC or a
+target DPU's host VPC does not use FNN virtualization, or the selected
+VPC has no eligible prefix for that family. It returns INVALID_ARGUMENT
+when service_vpc_ids supplies no VPC ID for a service with a registered
+interface, NOT_FOUND when the selected VPC does not exist, and
+RESOURCE_EXHAUSTED when service VPC slot, interface, or link-prefix
+capacity is exhausted. Sequential allocation can create some instances
+before the command exits with an error. Check which instances were
+created before retrying.
 
 `-h, --help`
 
@@ -124,12 +136,12 @@ Print help (see a summary with '-h')
 ## Examples
 
 ```sh
-nico-admin-cli --cloud-unsafe-op test-operator instance allocate --prefix-name eth0 --tenant-org fds34511233a --vpc-prefix-id 12345678-1234-5678-90ab-cdef01234567 --os '{"phone_home_enabled":false,"run_provisioning_instructions_on_every_boot":false,"variant":{"Ipxe":{"ipxe_script":"#!ipxe\nchain https://boot.example.com/install.ipxe\n"}}}'
-nico-admin-cli --cloud-unsafe-op test-operator instance allocate --prefix-name eth0 --tenant-org fds34511233a --subnet tenant-segment --os '{"phone_home_enabled":false,"run_provisioning_instructions_on_every_boot":false,"variant":{"Ipxe":{"ipxe_script":"#!ipxe\nchain https://boot.example.com/install.ipxe\n"}}}'
-nico-admin-cli --cloud-unsafe-op test-operator instance allocate --number 4 --prefix-name eth0 --tenant-org fds34511233a --vpc-prefix-id 12345678-1234-5678-90ab-cdef01234567 --os '{"phone_home_enabled":false,"run_provisioning_instructions_on_every_boot":false,"variant":{"Ipxe":{"ipxe_script":"#!ipxe\nchain https://boot.example.com/install.ipxe\n"}}}'
-nico-admin-cli --cloud-unsafe-op test-operator instance allocate --number 4 --prefix-name eth0 --transactional --tenant-org fds34511233a --vpc-prefix-id 12345678-1234-5678-90ab-cdef01234567 --os '{"phone_home_enabled":false,"run_provisioning_instructions_on_every_boot":false,"variant":{"Ipxe":{"ipxe_script":"#!ipxe\nchain https://boot.example.com/install.ipxe\n"}}}'
-nico-admin-cli --cloud-unsafe-op test-operator instance allocate --prefix-name eth0 --tenant-org fds34511233a --vpc-prefix-id 12345678-1234-5678-90ab-cdef01234567 --machine-id fm100htjtiaehv1n5vh67tbmqq4eabcjdng40f7jupsadbedhruh6rag1l0 --instance-type-id abcdef01-2345-6789-abcd-ef0123456789 --network-security-group-id 12345678-1234-5678-90ab-cdef01234567 --os '{"phone_home_enabled":false,"run_provisioning_instructions_on_every_boot":false,"variant":{"Ipxe":{"ipxe_script":"#!ipxe\nchain https://boot.example.com/install.ipxe\n"}}}'
-nico-admin-cli --cloud-unsafe-op test-operator instance allocate --prefix-name eth0 --tenant-org fds34511233a --vpc-prefix-id 23072a44-0eb6-4867-9c2d-c65130b7134c --extension-service '{"service_id":"12345678-1234-5678-90ab-cdef01234567","version":"V1-T1720000000000000","service_vpc_ids":["abcdef01-2345-6789-abcd-ef0123456789"]}' --os '{"phone_home_enabled":false,"run_provisioning_instructions_on_every_boot":false,"variant":{"Ipxe":{"ipxe_script":"#!ipxe\nchain https://boot.example.com/install.ipxe\n"}}}'
+nico-admin-cli --cloud-unsafe-op admin instance allocate --prefix-name eth0 --tenant-org fds34511233a --vpc-prefix-id 12345678-1234-5678-90ab-cdef01234567 --os '{"phone_home_enabled":false,"run_provisioning_instructions_on_every_boot":false,"variant":{"Ipxe":{"ipxe_script":"#!ipxe\nchain https://boot.example.com/install.ipxe\n"}}}'
+nico-admin-cli --cloud-unsafe-op admin instance allocate --prefix-name eth0 --tenant-org fds34511233a --subnet tenant-segment --os '{"phone_home_enabled":false,"run_provisioning_instructions_on_every_boot":false,"variant":{"Ipxe":{"ipxe_script":"#!ipxe\nchain https://boot.example.com/install.ipxe\n"}}}'
+nico-admin-cli --cloud-unsafe-op admin instance allocate --number 4 --prefix-name eth0 --tenant-org fds34511233a --vpc-prefix-id 12345678-1234-5678-90ab-cdef01234567 --os '{"phone_home_enabled":false,"run_provisioning_instructions_on_every_boot":false,"variant":{"Ipxe":{"ipxe_script":"#!ipxe\nchain https://boot.example.com/install.ipxe\n"}}}'
+nico-admin-cli --cloud-unsafe-op admin instance allocate --number 4 --prefix-name eth0 --transactional --tenant-org fds34511233a --vpc-prefix-id 12345678-1234-5678-90ab-cdef01234567 --os '{"phone_home_enabled":false,"run_provisioning_instructions_on_every_boot":false,"variant":{"Ipxe":{"ipxe_script":"#!ipxe\nchain https://boot.example.com/install.ipxe\n"}}}'
+nico-admin-cli --cloud-unsafe-op admin instance allocate --prefix-name eth0 --tenant-org fds34511233a --vpc-prefix-id 12345678-1234-5678-90ab-cdef01234567 --machine-id fm100htjtiaehv1n5vh67tbmqq4eabcjdng40f7jupsadbedhruh6rag1l0 --instance-type-id abcdef01-2345-6789-abcd-ef0123456789 --network-security-group-id 12345678-1234-5678-90ab-cdef01234567 --os '{"phone_home_enabled":false,"run_provisioning_instructions_on_every_boot":false,"variant":{"Ipxe":{"ipxe_script":"#!ipxe\nchain https://boot.example.com/install.ipxe\n"}}}'
+nico-admin-cli --cloud-unsafe-op admin instance allocate --prefix-name eth0 --tenant-org fds34511233a --vpc-prefix-id 23072a44-0eb6-4867-9c2d-c65130b7134c --extension-service '{"service_id":"12345678-1234-5678-90ab-cdef01234567","version":"V1-T1720000000000000","service_vpc_ids":["abcdef01-2345-6789-abcd-ef0123456789"]}' --os '{"phone_home_enabled":false,"run_provisioning_instructions_on_every_boot":false,"variant":{"Ipxe":{"ipxe_script":"#!ipxe\nchain https://boot.example.com/install.ipxe\n"}}}'
 ```
 
 ---

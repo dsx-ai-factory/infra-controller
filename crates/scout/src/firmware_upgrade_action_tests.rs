@@ -213,6 +213,11 @@ async fn poll_firmware_task() {
     let mut config = options(&std::env::var("SCOUT_TEST_API").unwrap());
     let machine = TEST_MACHINE.parse().unwrap();
     let mut lookup = FirmwareScriptLookup::default();
+    let control = RunControl::default();
+    let timings = |poll_interval| ScoutTimings {
+        poll_interval,
+        ..Default::default()
+    };
     let mut wait = POLL_INTERVAL;
     match std::env::var("SCOUT_TEST_CASE").unwrap().as_str() {
         // Explicit standalone commands only use the initial contact with Core.
@@ -221,7 +226,7 @@ async fn poll_firmware_task() {
             for (command, uses_script) in [("reset", false), ("auto-detect", true)] {
                 config.subcmd = Options::parse_from(["forge-scout", command]).subcmd;
                 let (response, poll) = lookup
-                    .poll(&config, &machine, POLL_INTERVAL, None)
+                    .poll(&config, &machine, ScoutTimings::default(), None, &control)
                     .await
                     .unwrap()
                     .unwrap();
@@ -249,7 +254,10 @@ async fn poll_firmware_task() {
                 assert!(ready.send(locked).is_ok());
             };
             let (action, _) = tokio::time::timeout(Duration::from_secs(5), async {
-                tokio::join!(lookup.poll(&config, &machine, wait, None), finish_read)
+                tokio::join!(
+                    lookup.poll(&config, &machine, timings(wait), None, &control),
+                    finish_read
+                )
             })
             .await
             .expect("the stalled unary responses must yield the pass");
@@ -265,7 +273,7 @@ async fn poll_firmware_task() {
             let started = tokio::time::Instant::now();
             let action = tokio::time::timeout(
                 Duration::from_secs(5),
-                lookup.poll(&config, &machine, wait, None),
+                lookup.poll(&config, &machine, timings(wait), None, &control),
             )
             .await
             .expect("a Core Retry on confirmation must yield the pass")
@@ -338,7 +346,13 @@ async fn poll_firmware_task() {
             for _ in 0..2 {
                 assert!(
                     lookup
-                        .poll(&config, &machine, wait, Some(&mut discovery))
+                        .poll(
+                            &config,
+                            &machine,
+                            timings(wait),
+                            Some(&mut discovery),
+                            &control
+                        )
                         .await
                         .unwrap()
                         .is_none()
@@ -352,7 +366,7 @@ async fn poll_firmware_task() {
             config.mode = Mode::Standalone;
             config.subcmd = Options::parse_from(["forge-scout", "auto-detect"]).subcmd;
             let (response, receipt) = lookup
-                .poll(&config, &machine, wait, None)
+                .poll(&config, &machine, timings(wait), None, &control)
                 .await
                 .unwrap()
                 .unwrap();
@@ -369,7 +383,11 @@ async fn poll_firmware_task() {
         // An interrupted confirmation relinquishes the receipt before the next
         // request. A later pass must reacquire it to execute the confirmed task.
         let started = tokio::time::Instant::now();
-        if let Some(action) = lookup.poll(&config, &machine, wait, None).await.unwrap() {
+        if let Some(action) = lookup
+            .poll(&config, &machine, timings(wait), None, &control)
+            .await
+            .unwrap()
+        {
             break action;
         }
         assert!(
@@ -419,7 +437,7 @@ async fn poll_firmware_task() {
         );
         // The same service can poll Core again before the late writer releases the flock.
         let (next, receipt) = lookup
-            .poll(&config, &machine, wait, None)
+            .poll(&config, &machine, timings(wait), None, &control)
             .await
             .unwrap()
             .unwrap();

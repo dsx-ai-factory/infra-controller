@@ -15,6 +15,10 @@
  * limitations under the License.
  */
 
+// Checking Send for the future returned by TestSiteExplorer::run_single_iteration
+// exceeds the default recursion limit on nightly Rust (rust-lang/rust#159228).
+#![recursion_limit = "256"]
+
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -67,7 +71,9 @@ pub use endpoint_exploration_service::{
     EndpointExplorationService, EndpointExplorationServiceError,
 };
 mod credentials;
-pub use credentials::{SiteWideBmcPassword, SiteWideBmcPasswordLoader};
+pub use credentials::{
+    EndpointCredentials, PlannedBmcRootCredentials, SiteWideBmcPassword, SiteWideBmcPasswordLoader,
+};
 mod endpoint_lock;
 mod metrics;
 pub mod suppression;
@@ -76,9 +82,10 @@ pub mod test_support;
 pub use metrics::{SiteExplorationMetrics, site_explorer_latency_histogram_view};
 mod bmc_endpoint_explorer;
 mod redfish;
-pub use bmc_endpoint_explorer::{
-    AuthenticatedBmcClient, BmcEndpointExplorer, DpfBmcRecoveryDrainCheck,
-};
+pub use bmc_endpoint_explorer::{AuthenticatedBmcClient, BmcEndpointExplorer};
+mod dpf_bmc_credential_recovery;
+pub use dpf_bmc_credential_recovery::DpfBmcRecoveryDrainCheck;
+use dpf_bmc_credential_recovery::{DpfBmcCredentialRecovery, RecoveryTarget};
 pub use redfish::{BmcAccess, EstablishedBmc, ProxiedPools, lockdown_report};
 mod boot_interfaces;
 mod host_interfaces;
@@ -286,12 +293,19 @@ fn rms_location_value(value: Option<u32>) -> Result<Option<i32>, u32> {
         .transpose()
 }
 
+#[derive(Clone, Copy)]
 pub struct Endpoint<'a> {
     target: SocketAddr,
     iface: &'a MachineInterfaceSnapshot,
     last_explored: Option<&'a ExploredEndpoint>,
     pub(crate) expected: Option<&'a ExpectedEntity>,
     pause_ingestion_and_poweron: bool,
+}
+
+enum EndpointAction<'a> {
+    DpfRecovery(RecoveryTarget<'a>),
+    CredentialSetup,
+    Explore,
 }
 
 /// Probe and host-check parallelism: `concurrent_explorations`, at least 1 so
@@ -423,6 +437,7 @@ pub struct SiteExplorer {
     config: SiteExplorerConfig,
     metric_holder: Arc<metrics::MetricHolder>,
     endpoint_explorer: Arc<dyn EndpointExplorer>,
+    dpf_recovery: DpfBmcCredentialRecovery,
     /// Authenticated BMC client for remediation (reset, power, NIC mode, etc.),
     /// supplied independently so BMC operations don't route through the explorer.
     bmc_client: Arc<dyn AuthenticatedBmc>,
@@ -517,11 +532,25 @@ impl SiteExplorer {
             config: explorer_config,
             metric_holder,
             endpoint_explorer,
+            dpf_recovery: DpfBmcCredentialRecovery::default(),
             bmc_client,
             endpoint_exploration_service,
             work_lock_manager_handle,
             boot_order_tracker: BootOrderTracker::default(),
             recent_bmc_resets: RecentBmcResets::default(),
+        }
+    }
+
+    /// Enable periodic credential recovery once DPF confirms that a force-deleted
+    /// DPU has drained. Without this check, pending records still block exploration.
+    pub fn with_dpf_recovery(
+        self,
+        bmc_client: Arc<AuthenticatedBmcClient>,
+        check: Box<DpfBmcRecoveryDrainCheck>,
+    ) -> Self {
+        Self {
+            dpf_recovery: DpfBmcCredentialRecovery::new(bmc_client, check),
+            ..self
         }
     }
 
@@ -1043,14 +1072,6 @@ impl SiteExplorer {
         metrics: &mut SiteExplorationMetrics,
     ) -> SiteExplorerResult<SiteIdentifiedHosts> {
         let suppressions = self.acknowledge_site_explorer_suppressions().await?;
-        let sitewide_bmc_password = self
-            .endpoint_explorer
-            .load_sitewide_bmc_password()
-            .await
-            .map_err(|err| SiteExplorerError::EndpointExplorationError {
-                action: "load_sitewide_bmc_password",
-                err,
-            })?;
 
         let update_explored_endpoints_start = Instant::now();
         let expected_load_start = Instant::now();
@@ -1072,15 +1093,28 @@ impl SiteExplorer {
             "update_explored_endpoints_preallocate",
             reconcile_start.elapsed(),
         );
+        let report_load_start = Instant::now();
+        let explored_endpoints =
+            db::explored_endpoints::find_all(&self.database_connection).await?;
+        let report_load_duration = report_load_start.elapsed();
         let (expected_endpoint_index, load_metrics) =
             ExploredEndpointIndex::load(&self.database_connection, expected).await?;
-        metrics.record_endpoint_index_load(load_metrics);
+        metrics.record_endpoint_index_load(
+            load_metrics,
+            report_load_duration,
+            explored_endpoints.len(),
+        );
+        let explored_endpoints = explored_endpoints
+            .into_iter()
+            .map(|endpoint| (endpoint.address, endpoint))
+            .collect::<HashMap<_, _>>();
 
         let ExploredEndpointCandidates {
             eligible: exploration_candidates,
             stale_addresses: stale_endpoints,
         } = ExploredEndpointCandidates::new(
             &expected_endpoint_index,
+            &explored_endpoints,
             &suppressions,
             &self.instrumentation,
         );
@@ -1102,10 +1136,10 @@ impl SiteExplorer {
         let explored_this_run = self
             .update_explored_endpoints(
                 &expected_endpoint_index,
+                &explored_endpoints,
                 exploration_candidates,
                 metrics,
                 &suppressions,
-                &sitewide_bmc_password,
             )
             .await?;
         let ExploredThisRun {
@@ -1116,6 +1150,8 @@ impl SiteExplorer {
             "update_explored_endpoints",
             update_explored_endpoints_start.elapsed(),
         );
+        // Free the probe reports before ingestion loads the completed reports.
+        drop(explored_endpoints);
 
         // Create a list of DPUs and hosts that site explorer should try to ingest. Site explorer uses the following criteria to determine whether
         // to ingest a given endpoint (creating a managed host containing the endpoint and adding it to the state machine):
@@ -1125,9 +1161,32 @@ impl SiteExplorer {
         // 2b) If the endpoint is for a host: make sure that the host is on and that infinite boot is enabled. Otherwise, we will not be able to provision the DPU appropriately
         // once we create a managed host and add it to the state machine.
         let identify_machines_to_ingest_start = Instant::now();
+        // Probing can finish preingestion after the earlier index was loaded.
+        // Share this fresh read with inventory creation instead of decoding the
+        // switch and power shelf reports again unless a periodic pass refreshes them.
+        let mut completed_endpoints =
+            db::explored_endpoints::find_all_preingestion_complete(&self.database_connection)
+                .await?;
+        let mut inventory_endpoints = Some(
+            completed_endpoints
+                .extract_if(.., |endpoint| {
+                    endpoint.report.is_power_shelf() || endpoint.report.is_switch()
+                })
+                .filter(|endpoint| {
+                    endpoint.report.endpoint_type == EndpointType::Bmc
+                        && (expected_endpoint_index
+                            .matched_expected_power_shelf(&endpoint.address)
+                            .is_some()
+                            || expected_endpoint_index
+                                .matched_expected_switch(&endpoint.address)
+                                .is_some())
+                })
+                .collect::<Vec<_>>(),
+        );
         let (explored_dpus, explored_hosts, already_ingested_bmc_ips) = self
             .identify_machines_to_ingest(
                 metrics,
+                completed_endpoints,
                 &expected_endpoint_index,
                 suppressions.suppressed_bmc_macs(),
                 &refreshed_this_run,
@@ -1226,6 +1285,8 @@ impl SiteExplorer {
                 declared_primary: candidate.declared_primary,
             });
         }
+        // The candidates own their DPU reports. Free the originals before host identification.
+        drop(explored_dpus);
 
         let (mut identified_hosts, boot_interfaces, unmatched_reports) =
             MachineCreator::identify_managed_hosts(
@@ -1253,6 +1314,7 @@ impl SiteExplorer {
                 &expected_endpoint_index,
                 &already_ingested_bmc_ips,
                 suppressions.suppressed_bmc_macs(),
+                &mut inventory_endpoints,
             )
             .await;
 
@@ -1290,8 +1352,10 @@ impl SiteExplorer {
                 metrics,
                 &expected_endpoint_index,
                 suppressions.suppressed_bmc_macs(),
+                inventory_endpoints.as_deref(),
             )
             .await?;
+        drop(inventory_endpoints);
 
         // Audit after everything has been explored, identified, and created.
         let audit_exploration_results_start = Instant::now();
@@ -1352,15 +1416,17 @@ impl SiteExplorer {
             .collect())
     }
 
-    /// identify_machines_to_ingest returns two maps and a set.
+    /// Identifies machines from the completed reports read after probing,
+    /// with switch and power-shelf reports already separated by the caller.
     /// The first map returned identifies all of the DPUs that site explorer will try to ingest.
-    /// The latter identifies all of the hosts the the site explorer will try to ingest.
+    /// The second map identifies all of the hosts that site explorer will try to ingest.
     /// Both map from machine BMC IP address to the corresponding explored endpoint.
     /// The set holds the BMC IPs that already belong to an ingested machine, so
     /// `create_machines` can skip existing hosts without reading it again.
     async fn identify_machines_to_ingest(
         &self,
         metrics: &mut SiteExplorationMetrics,
+        explored_endpoints: Vec<ExploredEndpoint>,
         expected_endpoint_index: &ExploredEndpointIndex,
         suppressed_bmc_macs: &HashSet<MacAddress>,
         refreshed_this_run: &HashSet<IpAddr>,
@@ -1369,13 +1435,6 @@ impl SiteExplorer {
         HashMap<IpAddr, ExploredEndpoint>,
         HashSet<IpAddr>,
     )> {
-        // TODO: We reload the endpoint list even though we just regenerated it
-        // Could optimize this by keeping it in memory. But since the manipulations
-        // are quite complicated in the previous step, this makes things much easier
-        let explored_endpoints =
-            db::explored_endpoints::find_all_preingestion_complete(&self.database_connection)
-                .await?;
-
         // Ingested BMC IPs are read once for the whole loop and for `create_machines`
         // rather than per endpoint. The iteration work lock makes site-explorer the
         // only writer that ingests machines, so the snapshot stays exact until
@@ -1399,14 +1458,6 @@ impl SiteExplorer {
             }
 
             if ep.report.endpoint_type != EndpointType::Bmc {
-                continue;
-            }
-
-            if ep.report.is_power_shelf() {
-                continue;
-            }
-
-            if ep.report.is_switch() {
                 continue;
             }
 
@@ -1769,6 +1820,7 @@ impl SiteExplorer {
     fn prepare_exploration_plan<'a>(
         &self,
         index: &'a ExploredEndpointIndex,
+        explored_endpoints: &HashMap<IpAddr, ExploredEndpoint>,
         candidates: Vec<Candidate<'a>>,
         suppressions: &SiteExplorerSuppressions,
     ) -> ExplorationPlan<'a> {
@@ -1776,7 +1828,7 @@ impl SiteExplorer {
         // we need to detect it. This includes both regular machines, PowerShelves
         // and Switches.
         let unexplored_endpoints = index
-            .get_unexplored_endpoints()
+            .get_unexplored_endpoints(explored_endpoints)
             .into_iter()
             .filter(|(address, iface)| {
                 !suppressions.should_skip_periodic_probe(
@@ -1795,17 +1847,49 @@ impl SiteExplorer {
         )
     }
 
+    async fn pending_dpf_macs(
+        &self,
+        planned_macs: &[MacAddress],
+        concurrency: usize,
+    ) -> HashSet<MacAddress> {
+        if planned_macs.is_empty() {
+            return HashSet::new();
+        }
+        match db::dpf_bmc_rotation::pending_macs(&self.database_connection, planned_macs).await {
+            Ok(macs) => return macs.into_iter().collect(),
+            Err(error) => tracing::warn!(
+                %error,
+                "Failed to load pending DPF recoveries in bulk, checking individual BMCs"
+            ),
+        }
+
+        // Only a confirmed absence permits a probe. Recovery rechecks ownership
+        // under the endpoint guard and reports persistent read failures there.
+        futures_util::stream::iter(planned_macs.iter().copied())
+            .map(|mac| async move {
+                match db::dpf_bmc_rotation::get(&self.database_connection, mac).await {
+                    Ok(None) => None,
+                    Ok(Some(_)) | Err(_) => Some(mac),
+                }
+            })
+            .buffer_unordered(concurrency)
+            .filter_map(std::future::ready)
+            .collect()
+            .await
+    }
+
     /// Returns the addresses probed and the reports refreshed in this run.
     async fn update_explored_endpoints<'a>(
         &self,
         index: &'a ExploredEndpointIndex,
+        explored_endpoints: &HashMap<IpAddr, ExploredEndpoint>,
         candidates: Vec<Candidate<'a>>,
         metrics: &mut SiteExplorationMetrics,
         suppressions: &SiteExplorerSuppressions,
-        sitewide_bmc_password: &SiteWideBmcPassword,
     ) -> SiteExplorerResult<ExploredThisRun> {
         let plan_start = Instant::now();
-        let plan = self.prepare_exploration_plan(index, candidates, suppressions);
+        let plan =
+            self.prepare_exploration_plan(index, explored_endpoints, candidates, suppressions);
         for (kind, count) in plan.counts() {
             metrics.record_update_explored_endpoints_count(kind, count);
         }
@@ -1840,29 +1924,98 @@ impl SiteExplorer {
         }
         explore_endpoint_data.extend(refresh_waits.into_iter().map(explored));
         explore_endpoint_data.extend(routine.into_iter().map(explored));
+        let concurrency = exploration_concurrency(self.config.concurrent_explorations);
+        let planned_macs = explore_endpoint_data
+            .iter()
+            .map(|endpoint| endpoint.iface.mac_address)
+            .unique()
+            .collect::<Vec<_>>();
+        let pending_dpf = self.pending_dpf_macs(&planned_macs, concurrency).await;
+        // Recovery uses the credentials saved by DPF. Keep the normal site-wide
+        // check for empty plans and for passes with any non-recovery work.
+        let sitewide = if !planned_macs.is_empty() && pending_dpf.len() == planned_macs.len() {
+            None
+        } else {
+            Some(
+                self.endpoint_explorer
+                    .load_sitewide_bmc_password()
+                    .await
+                    .map_err(|err| SiteExplorerError::EndpointExplorationError {
+                        action: "load_sitewide_bmc_password",
+                        err,
+                    }),
+            )
+        };
+        let sitewide_bmc_password = match sitewide {
+            Some(Ok(ref password)) => Some(password),
+            Some(Err(error)) if pending_dpf.is_empty() => return Err(error),
+            _ => None,
+        };
+        let preload_macs = if sitewide_bmc_password.is_some() {
+            planned_macs.as_slice()
+        } else {
+            &[]
+        };
+        let root_credentials = futures_util::stream::iter(preload_macs.iter().copied())
+            .map(|mac| async move {
+                let credentials = self.endpoint_explorer.load_bmc_root_credentials(mac).await;
+                (mac, PlannedBmcRootCredentials::from_pointee(credentials))
+            })
+            .buffer_unordered(concurrency)
+            .collect::<HashMap<_, _>>()
+            .await;
+        let mut recoveries = self
+            .dpf_recovery
+            .select_targets(&explore_endpoint_data, &pending_dpf);
         metrics.record_phase_latency("update_explored_endpoints_plan", plan_start.elapsed());
 
-        let concurrency_limiter = tokio::sync::Semaphore::new(exploration_concurrency(
-            self.config.concurrent_explorations,
-        ));
+        let concurrency_limiter = tokio::sync::Semaphore::new(concurrency);
 
-        let fw_config_snapshot = self
-            .endpoint_exploration_service
-            .firmware_config_snapshot()
-            .await?;
         let probe_start = Instant::now();
-        // Drain all probes before persisting the batch.
+        // Submit one recovery at the MAC's first plan position, even when round-robin
+        // selected a later alias. All other addresses for that MAC skip probing.
         let mut exploration_results = explore_endpoint_data
             .into_iter()
-            .map(|endpoint| {
-                self.endpoint_exploration_service
-                    .probe_endpoint(
-                        endpoint,
-                        &concurrency_limiter,
-                        &fw_config_snapshot,
-                        sitewide_bmc_password,
-                    )
-                    .in_current_span()
+            .filter_map(|endpoint| {
+                let mac = endpoint.iface.mac_address;
+                let credentials = root_credentials.get(&mac);
+                let action = if pending_dpf.contains(&mac) {
+                    EndpointAction::DpfRecovery(recoveries.remove(&mac)?)
+                } else if matches!(
+                    credentials?.load().as_ref(),
+                    Err(EndpointExplorationError::MissingCredentials { .. })
+                ) {
+                    EndpointAction::CredentialSetup
+                } else {
+                    EndpointAction::Explore
+                };
+                let limiter = &concurrency_limiter;
+                let task = async move {
+                    match action {
+                        EndpointAction::DpfRecovery(target) => {
+                            self.dpf_recovery
+                                .recover_endpoint(
+                                    target,
+                                    &self.database_connection,
+                                    &self.work_lock_manager_handle,
+                                    &self.endpoint_exploration_service,
+                                    limiter,
+                                )
+                                .await
+                        }
+                        EndpointAction::CredentialSetup | EndpointAction::Explore => {
+                            self.endpoint_exploration_service
+                                .probe_endpoint(
+                                    endpoint,
+                                    limiter,
+                                    credentials?,
+                                    sitewide_bmc_password?,
+                                )
+                                .await
+                        }
+                    }
+                };
+                Some(task.in_current_span())
             })
             .collect::<FuturesUnordered<_>>()
             .filter_map(std::future::ready)
@@ -1884,6 +2037,19 @@ impl SiteExplorer {
                 .record_endpoint_exploration_step_latency("redfish_explore", probe.redfish_explore);
             if let Some(duration) = probe.failure_context_load {
                 metrics.record_endpoint_exploration_step_latency("failure_context_load", duration);
+            }
+        }
+
+        if exploration_results.iter().any(|probe| probe.result.is_ok()) {
+            let firmware = self
+                .endpoint_exploration_service
+                .firmware_config_snapshot()
+                .await?;
+            for report in exploration_results
+                .iter_mut()
+                .filter_map(|probe| probe.result.as_mut().ok())
+            {
+                enrich_endpoint_exploration_report(report, &firmware);
             }
         }
 
@@ -2110,6 +2276,11 @@ impl SiteExplorer {
             remediate_start.elapsed(),
         );
 
+        // Report the original loading failure only after persisting the
+        // recovery results from a mixed plan.
+        if let Some(Err(error)) = sitewide {
+            return Err(error);
+        }
         Ok(explored_this_run)
     }
 
@@ -2160,6 +2331,18 @@ impl SiteExplorer {
                 %endpoint,
                 %error,
                 "Site explorer will not remediate error because remediation is paused for this endpoint"
+            );
+            return;
+        }
+
+        let primary_bmc_ip_address = endpoint.iface.primary_bmc_address();
+        if primary_bmc_ip_address != Some(endpoint.target.ip()) {
+            tracing::info!(
+                %endpoint,
+                bmc_mac_address = %endpoint.iface.mac_address,
+                ?primary_bmc_ip_address,
+                %error,
+                "Site explorer will not remediate error through a secondary BMC address",
             );
             return;
         }

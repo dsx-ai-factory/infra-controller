@@ -467,6 +467,103 @@ async fn test_find_rack_health_histories_rejects_invalid_requests(
     Ok(())
 }
 
+/// The machine, switch, and power shelf history RPCs forward their page fields
+/// to the shared paged query covered by the rack tests above.
+#[crate::sqlx_test]
+async fn test_health_history_rpcs_forward_page_requests(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::str::FromStr;
+
+    use carbide_uuid::machine::MachineId;
+    use carbide_uuid::power_shelf::PowerShelfId;
+    use carbide_uuid::switch::SwitchId;
+    use db::health_history::HealthHistoryTableId;
+
+    let env = create_test_env_with_overrides(pool, TestEnvOverrides::no_network_segments()).await;
+    let machine_id =
+        MachineId::from_str("fm100htes3rn1npvbtm5qd57dkilaag7ljugl1llmm7rfuq1ov50i0rpl30")?;
+    let switch_id = SwitchId::from(uuid::Uuid::from_u128(1));
+    let power_shelf_id = PowerShelfId::from(uuid::Uuid::from_u128(2));
+    let objects = [
+        (HealthHistoryTableId::Machine, machine_id.to_string()),
+        (HealthHistoryTableId::Switch, switch_id.to_string()),
+        (HealthHistoryTableId::PowerShelf, power_shelf_id.to_string()),
+    ];
+
+    let mut conn = env.pool.acquire().await?;
+    for (table, id) in &objects {
+        // History skips a report whose alerts match the previous record.
+        db::health_history::persist(&mut conn, *table, id, &empty_healthy_report("older")).await?;
+        db::health_history::persist(&mut conn, *table, id, &leak_alert_report("newer")).await?;
+    }
+    drop(conn);
+
+    let fetch = async |table, page_token: &str| {
+        let page_size = 1;
+        let page_token = page_token.to_string();
+        match table {
+            HealthHistoryTableId::Machine => {
+                env.api
+                    .find_machine_health_histories(Request::new(
+                        rpc_forge::MachineHealthHistoriesRequest {
+                            machine_ids: vec![machine_id],
+                            page_size,
+                            page_token,
+                            ..Default::default()
+                        },
+                    ))
+                    .await
+            }
+            HealthHistoryTableId::Switch => {
+                env.api
+                    .find_switch_health_histories(Request::new(
+                        rpc_forge::SwitchHealthHistoriesRequest {
+                            switch_ids: vec![switch_id],
+                            page_size,
+                            page_token,
+                            ..Default::default()
+                        },
+                    ))
+                    .await
+            }
+            HealthHistoryTableId::PowerShelf => {
+                env.api
+                    .find_power_shelf_health_histories(Request::new(
+                        rpc_forge::PowerShelfHealthHistoriesRequest {
+                            power_shelf_ids: vec![power_shelf_id],
+                            page_size,
+                            page_token,
+                            ..Default::default()
+                        },
+                    ))
+                    .await
+            }
+            HealthHistoryTableId::Rack => unreachable!("rack paging is tested above"),
+        }
+        .map(tonic::Response::into_inner)
+    };
+    let sources = |page: &rpc_forge::HealthHistories, id: &str| {
+        page.histories[id]
+            .records
+            .iter()
+            .map(|record| record.health.as_ref().unwrap().source.clone())
+            .collect::<Vec<_>>()
+    };
+
+    for (table, id) in &objects {
+        let first = fetch(*table, "").await?;
+        assert_eq!(sources(&first, id), ["newer"], "{table:?}");
+        let next = first.next_page_token.as_deref().unwrap();
+        assert!(!next.is_empty(), "{table:?}");
+
+        let second = fetch(*table, next).await?;
+        assert_eq!(sources(&second, id), ["older"], "{table:?}");
+        assert_eq!(second.next_page_token.as_deref(), Some(""), "{table:?}");
+    }
+    Ok(())
+}
+
 #[crate::sqlx_test]
 async fn test_rack_health_aggregation(
     pool: sqlx::PgPool,

@@ -32,6 +32,7 @@ import (
 	cipam "github.com/NVIDIA/infra-controller/rest-api/ipam"
 	corev1 "github.com/NVIDIA/infra-controller/rest-api/proto/core/gen/v1"
 	swe "github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/error"
+	inventory "github.com/NVIDIA/infra-controller/rest-api/workflow/pkg/activity/vpcprefix"
 	"github.com/google/uuid"
 	"github.com/labstack/echo/v4"
 	"github.com/stretchr/testify/assert"
@@ -40,8 +41,12 @@ import (
 	"github.com/uptrace/bun"
 	oteltrace "go.opentelemetry.io/otel/trace"
 	"go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
+	temporalClient "go.temporal.io/sdk/client"
 	tmocks "go.temporal.io/sdk/mocks"
 	tp "go.temporal.io/sdk/temporal"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"go4.org/netipx"
 )
@@ -274,6 +279,19 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 	tsc1 := &tmocks.Client{}
 	scp.IDClientMap[site4.ID.String()] = tsc1
 
+	const missingParentPrefix = "10.98.2.0/24"
+	var missingParentRequest *corev1.VpcPrefixCreationRequest
+	missingParentRun := &tmocks.WorkflowRun{}
+	missingParentRun.On("GetID").Return("missing-parent")
+	missingParentRun.On("Get", mock.Anything, mock.Anything).Return(swe.WrapErr(status.Error(codes.NotFound, "site prefix not found")))
+	tsc1.On("ExecuteWorkflow", mock.Anything, mock.AnythingOfType("internal.StartWorkflowOptions"), "CreateVpcPrefix",
+		mock.MatchedBy(func(req *corev1.VpcPrefixCreationRequest) bool {
+			return req.GetConfig().GetPrefix() == missingParentPrefix
+		}),
+	).Run(func(args mock.Arguments) {
+		missingParentRequest = args.Get(3).(*corev1.VpcPrefixCreationRequest)
+	}).Return(missingParentRun, nil).Once()
+
 	wruntimeout := &tmocks.WorkflowRun{}
 	wruntimeout.On("GetID").Return("test-workflow-timeout-id")
 
@@ -429,6 +447,37 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 	explicitFamilyMismatchBody, err := json.Marshal(model.APIVpcPrefixCreateRequest{Name: "explicit-family-mismatch", VpcID: vpc1.ID.String(), IPBlockID: cutil.GetPtr(ipbV6.ID.String()), Prefix: cutil.GetPtr("10.40.0.0/24")})
 	require.NoError(t, err)
 
+	const nullLabelsPrefix = "192.168.250.0/30"
+	nullLabelsBody := fmt.Appendf(nil, `{"name":"null-labels","vpcId":%q,"ipBlockId":%q,"prefix":%q,"labels":null}`,
+		vpc1.ID.String(), ipb1.ID.String(), nullLabelsPrefix)
+
+	tenantRoot := testIPBlockBuildTenantSitePrefix(t, dbSession, "tenant-root", site, ip, tenant1, "10.96.0.0", 16, cdbm.IPBlockStatusReady, tnu)
+	pendingRoot := testIPBlockBuildTenantSitePrefix(t, dbSession, "pending-tenant-root", site, ip, tenant1, "10.95.0.0", 16, cdbm.IPBlockStatusPending, tnu)
+	operatorRoot := testIPBlockBuildIPBlock(t, dbSession, "operator-root", site, ip, nil, cdbm.IPBlockRoutingTypeDatacenterOnly, "10.94.0.0", 16, cdbm.IPBlockProtocolVersionV4, false, cdbm.IPBlockStatusReady, ipu)
+	_, err = cdbm.NewIPBlockDAO(dbSession).LinkSitePrefix(ctx, nil, operatorRoot.ID, uuid.New())
+	require.NoError(t, err)
+	smallRoot := testIPBlockBuildTenantSitePrefix(t, dbSession, "small-tenant-root", site, ip, tenant1, "10.97.0.0", 31, cdbm.IPBlockStatusReady, tnu)
+	disabledRoot := testIPBlockBuildTenantSitePrefix(t, dbSession, "disabled-tenant-root", site2, ip2, tenant1, "10.96.0.0", 16, cdbm.IPBlockStatusPending, tnu)
+	unlinked, err := cdbm.NewIPBlockDAO(dbSession).Create(ctx, nil, cdbm.IPBlockCreateInput{
+		Name: "unlinked", SiteID: site.ID, InfrastructureProviderID: ip.ID, TenantID: &tenant1.ID, Managed: cutil.GetPtr(false),
+		RoutingType: tenantRoot.RoutingType, ProtocolVersion: tenantRoot.ProtocolVersion, Prefix: "10.99.0.0", PrefixLength: 16,
+		Status: cdbm.IPBlockStatusReady, CreatedBy: &tnu.ID,
+	})
+	require.NoError(t, err)
+	uncertainRoot := testIPBlockBuildTenantSitePrefix(t, dbSession, "unknown-create", site4, ip2, tenant2, "10.98.0.0", 16, cdbm.IPBlockStatusReady, tnu)
+	testIPBlockBuildAllocation(t, dbSession, site4, tenant2, "site-access", ipu)
+	_, err = cdbm.NewSiteDAO(dbSession).Update(ctx, nil, cdbm.SiteUpdateInput{SiteID: site4.ID, Config: &cdbm.SiteConfigUpdateInput{TenantSitePrefix: cutil.GetPtr(true)}})
+	require.NoError(t, err)
+	testIPBlockBuildAllocation(t, dbSession, site, tenant1, "site-access", ipu)
+	testIPBlockBuildAllocation(t, dbSession, site2, tenant1, "site-access", ipu)
+	_, err = cdbm.NewSiteDAO(dbSession).Update(ctx, nil, cdbm.SiteUpdateInput{SiteID: site.ID, Config: &cdbm.SiteConfigUpdateInput{TenantSitePrefix: cutil.GetPtr(true)}})
+	require.NoError(t, err)
+	tenantRequest := func(name string, vpc *cdbm.Vpc, root *cdbm.IPBlock, prefix string) []byte {
+		body, err := json.Marshal(model.APIVpcPrefixCreateRequest{Name: name, VpcID: vpc.ID.String(), IPBlockID: cutil.GetPtr(root.ID.String()), Prefix: &prefix})
+		require.NoError(t, err)
+		return body
+	}
+
 	// OTEL Spanner configuration
 	ctx = common.TestCommonTraceProviderSetup(t, ctx)
 
@@ -444,6 +493,13 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 		expectedPrefix     string
 		expectedLabels     map[string]string
 		unexpectedPrefix   string
+		reuseVpc           *cdbm.Vpc
+		failParentLookup   bool
+		check              func(*testing.T)
+		holdRootLock       bool
+		recoverTimeout     bool
+		site4Calls         []string
+		expectedTenantRoot *cdbm.IPBlock
 		expectedFullGrant  *cdbm.IPBlock
 		verifyChildSpanner bool
 	}{
@@ -536,13 +592,22 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 			expectedStatus: http.StatusBadRequest,
 		},
 		{
-			name:           "Tenant SitePrefix cannot be the source IP Block for a VPC Prefix",
+			name:           "concurrent tenant root creates return a retryable conflict",
+			reqOrgName:     tnOrg1,
+			reqBody:        tenantRequest("locked-root", vpc1, tenantRoot, "10.96.5.0/24"),
+			user:           tnu,
+			holdRootLock:   true,
+			expectedErr:    true,
+			expectedStatus: http.StatusConflict,
+		},
+		{
+			name:           "tenant root requires an explicit CIDR",
 			reqOrgName:     tnOrg1,
 			reqBody:        errBodyTenantSitePrefixID,
 			user:           tnu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
-			expectedErrMsg: "Could not find a Ready tenant IP Block specified by ipBlockId",
+			expectedErrMsg: "Tenant-created IP Blocks require an explicit RFC1918 IPv4 prefix",
 		},
 		{
 			name:           "error when IP Block is not Ready",
@@ -626,6 +691,104 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 			expectedPrefix: "2001:db8:100::/64",
 		},
 		{
+			name:           "tenant exact create recovered after timeout",
+			reqOrgName:     tnOrg2,
+			user:           tnu,
+			reqBody:        tenantRequest("uncertain", vpc7, uncertainRoot, "10.98.1.0/24"),
+			expectedStatus: http.StatusInternalServerError,
+			expectedErr:    true,
+			recoverTimeout: true,
+			site4Calls:     []string{"ExecuteWorkflow", "TerminateWorkflow"},
+		},
+		{
+			name:           "Site cannot find the selected tenant parent",
+			reqOrgName:     tnOrg2,
+			user:           tnu,
+			reqBody:        tenantRequest("missing-parent", vpc7, uncertainRoot, missingParentPrefix),
+			site4Calls:     []string{"ExecuteWorkflow"},
+			expectedStatus: http.StatusNotFound,
+			expectedErr:    true,
+			expectedErrMsg: "site prefix not found",
+			check: func(t *testing.T) {
+				require.NotNil(t, missingParentRequest)
+				missingParentRun.AssertExpectations(t)
+				require.Equal(t, uncertainRoot.SitePrefixID.String(), missingParentRequest.GetSitePrefixId().GetValue())
+				_, err := cdbm.NewVpcPrefixDAO(dbSession).GetByID(ctx, nil, uuid.MustParse(missingParentRequest.GetId().GetValue()), nil)
+				require.ErrorIs(t, err, cdb.ErrDoesNotExist)
+			},
+		},
+		{
+			name:           "tenant exact child from another owner's root",
+			reqOrgName:     tnOrg2,
+			user:           tnu,
+			reqBody:        tenantRequest("wrong-owner", vpc6, tenantRoot, "10.96.2.0/24"),
+			expectedStatus: http.StatusBadRequest,
+			expectedErr:    true,
+		},
+		{
+			name: "exact child requires a Ready tenant root", reqOrgName: tnOrg1, user: tnu,
+			reqBody:     tenantRequest("pending-root", vpc1, pendingRoot, "10.95.2.0/24"),
+			expectedErr: true, expectedStatus: http.StatusBadRequest, expectedErrMsg: "Tenant IP Block must be Ready",
+		},
+		{
+			name: "linked operator root is not a tenant allocation", reqOrgName: tnOrg1, user: tnu,
+			reqBody:     tenantRequest("operator-root", vpc1, operatorRoot, "10.94.2.0/24"),
+			expectedErr: true, expectedStatus: http.StatusBadRequest, expectedErrMsg: readyVpcPrefixIPBlockNotFound,
+		},
+		{
+			name:           "tenant exact child from another Site",
+			reqOrgName:     tnOrg1,
+			user:           tnu,
+			reqBody:        tenantRequest("wrong-site", vpc1, disabledRoot, "10.96.2.0/24"),
+			expectedStatus: http.StatusBadRequest,
+			expectedErr:    true,
+		},
+		{
+			name:           "tenant exact child requires a linked root",
+			reqOrgName:     tnOrg1,
+			user:           tnu,
+			reqBody:        tenantRequest("unlinked", vpc1, unlinked, "10.99.1.0/24"),
+			expectedStatus: http.StatusBadRequest,
+			expectedErr:    true,
+		},
+		{
+			name:             "tenant IP Block lookup failure returns a server error",
+			reqOrgName:       tnOrg1,
+			user:             tnu,
+			reqBody:          tenantRequest("parent-lookup-error", vpc1, tenantRoot, "10.96.3.0/24"),
+			failParentLookup: true,
+			expectedErr:      true,
+			expectedStatus:   http.StatusInternalServerError,
+			expectedErrMsg:   "Failed to retrieve IP Block",
+		},
+		{
+			name:               "tenant exact reuse across VPCs",
+			reqOrgName:         tnOrg1,
+			user:               tnu,
+			reqBody:            tenantRequest("first tenant exact child", vpc1, tenantRoot, "10.96.2.0/24"),
+			expectedStatus:     http.StatusCreated,
+			expectedPrefix:     "10.96.2.0/24",
+			expectedTenantRoot: tenantRoot,
+			reuseVpc:           vpcMixedAllocation,
+		},
+		{
+			name:               "tenant exact whole slash 31",
+			reqOrgName:         tnOrg1,
+			user:               tnu,
+			reqBody:            tenantRequest("tenant exact whole slash 31", vpc1, smallRoot, "10.97.0.0/31"),
+			expectedStatus:     http.StatusCreated,
+			expectedPrefix:     "10.97.0.0/31",
+			expectedTenantRoot: smallRoot,
+		},
+		{
+			name:           "tenant exact disabled at Site",
+			reqOrgName:     tnOrg1,
+			user:           tnu,
+			reqBody:        tenantRequest("tenant exact disabled at Site", vpc2, disabledRoot, "10.96.2.0/24"),
+			expectedStatus: http.StatusPreconditionFailed,
+			expectedErr:    true,
+		},
+		{
 			name:           "success with explicit CIDR",
 			reqOrgName:     tnOrg1,
 			reqBody:        explicitBody,
@@ -633,6 +796,16 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 			expectedStatus: http.StatusCreated,
 			expectedIpam:   true,
 			expectedPrefix: "10.20.10.0/24",
+		},
+		{
+			name:           "explicit null labels create an unlabeled prefix",
+			reqOrgName:     tnOrg1,
+			reqBody:        nullLabelsBody,
+			user:           tnu,
+			expectedStatus: http.StatusCreated,
+			expectedIpam:   true,
+			expectedPrefix: nullLabelsPrefix,
+			expectedLabels: map[string]string{},
 		},
 		{
 			name:             "automatic allocation avoids explicit reservation across VPCs",
@@ -760,6 +933,7 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 			name:           "vpcprefix creation fails, sync workflow timeout",
 			reqOrgName:     tnOrg2,
 			reqBody:        okBodyTimeout,
+			site4Calls:     []string{"ExecuteWorkflow", "TerminateWorkflow"},
 			user:           tnu,
 			expectedErr:    true,
 			expectedStatus: http.StatusInternalServerError,
@@ -768,44 +942,108 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 			name:           "explicit full grant rolls back on workflow timeout",
 			reqOrgName:     tnOrg2,
 			reqBody:        fullGrantTimeoutBody,
+			site4Calls:     []string{"ExecuteWorkflow", "TerminateWorkflow"},
 			user:           tnu,
 			expectedErr:    true,
 			expectedStatus: http.StatusInternalServerError,
 		},
 	}
 
-	tscCallCount := 0
-
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.NotEqual(t, tc.name, "")
-			// Setup echo server/context
-			e := echo.New()
-			req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(tc.reqBody))
-			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
-			rec := httptest.NewRecorder()
-
-			ec := e.NewContext(req, rec)
-			ec.SetParamNames("orgName")
-			ec.SetParamValues(tc.reqOrgName)
-			if tc.user != nil {
-				ec.Set("user", tc.user)
-			}
-
-			ec.SetRequest(ec.Request().WithContext(ctx))
-
 			cipbh := CreateVpcPrefixHandler{
 				dbSession: dbSession,
 				tc:        tempClient,
 				cfg:       cfg,
 				scp:       scp,
 			}
-			err := cipbh.Handle(ec)
-			assert.Nil(t, err)
+			if tc.failParentLookup {
+				session := testMachineInitDB(t)
+				t.Cleanup(session.Close)
+				failed := false
+				session.DB.AddQueryHook(tenantIPBlockQueryHook(func(ctx context.Context, event *bun.QueryEvent) context.Context {
+					if event.Operation() != "SELECT" || !strings.Contains(event.Query, `FROM "ip_block" AS "ipb"`) {
+						return ctx
+					}
+					failed = true
+					queryCtx, cancel := context.WithCancel(ctx)
+					cancel()
+					return queryCtx
+				}))
+				cipbh.dbSession = session
+				t.Cleanup(func() { assert.True(t, failed, "expected the parent lookup to run") })
+			}
+			if tc.holdRootLock {
+				lock, err := cdb.BeginTx(ctx, dbSession, nil)
+				require.NoError(t, err)
+				defer func() { require.NoError(t, lock.Rollback()) }()
+				require.NoError(t, lock.AcquireAdvisoryLock(ctx, cdbm.SitePrefixIPBlockLockID(*tenantRoot.SitePrefixID), false))
+			}
+			post := func(body []byte) (echo.Context, *httptest.ResponseRecorder) {
+				e := echo.New()
+				req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body))
+				req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+				rec := httptest.NewRecorder()
+
+				ec := e.NewContext(req, rec)
+				ec.SetParamNames("orgName")
+				ec.SetParamValues(tc.reqOrgName)
+				if tc.user != nil {
+					ec.Set("user", tc.user)
+				}
+
+				ec.SetRequest(ec.Request().WithContext(ctx))
+				require.NoError(t, cipbh.Handle(ec))
+				return ec, rec
+			}
+			tscCallCount := len(tsc.Calls)
+			site4CallCount := len(tsc1.Calls)
+			ec, rec := post(tc.reqBody)
 			assert.Equal(t, tc.expectedErr, rec.Code != http.StatusCreated)
 			require.Equal(t, tc.expectedStatus, rec.Code, rec.Body.String())
 
+			if tc.check != nil {
+				tc.check(t)
+			}
+			if tc.recoverTimeout {
+				// Core committed the request while REST observed a workflow timeout.
+				call := tsc1.Calls[len(tsc1.Calls)-2]
+				require.Equal(t, "CreateVpcPrefix", call.Arguments.Get(2))
+				sent := call.Arguments.Get(3).(*corev1.VpcPrefixCreationRequest)
+				require.Equal(t, uncertainRoot.SitePrefixID.String(), sent.GetSitePrefixId().GetValue())
+				id := uuid.MustParse(sent.GetId().GetValue())
+				dao := cdbm.NewVpcPrefixDAO(dbSession)
+				_, err := dao.GetByID(ctx, nil, id, nil)
+				require.ErrorIs(t, err, cdb.ErrDoesNotExist)
+				manager := inventory.NewManageVpcPrefix(dbSession, nil)
+				err = manager.UpdateVpcPrefixesInDB(ctx, site4.ID, &corev1.VpcPrefixInventory{VpcPrefixes: []*corev1.VpcPrefix{{
+					Id: sent.Id, VpcId: sent.VpcId, Config: sent.Config, Metadata: sent.Metadata, SitePrefixId: sent.SitePrefixId,
+					Status: &corev1.VpcPrefixStatus{TenantState: corev1.TenantState_PROVISIONING},
+				}}})
+				require.NoError(t, err)
+				child, err := dao.GetByID(ctx, nil, id, nil)
+				require.NoError(t, err)
+				assert.Equal(t, vpc7.ID, child.VpcID)
+				assert.Equal(t, &uncertainRoot.ID, child.IPBlockID)
+				assert.Equal(t, "10.98.1.0/24", child.Prefix)
+				assert.Equal(t, cdbm.VpcPrefixStatusProvisioning, child.Status)
+				details, _, err := cdbm.NewStatusDetailDAO(dbSession).GetAll(ctx, nil, cdbm.StatusDetailFilterInput{EntityIDs: []string{id.String()}}, paginator.PageInput{})
+				require.NoError(t, err)
+				require.Len(t, details, 1)
+				assert.Equal(t, child.Status, details[0].Status)
+
+			}
 			if tc.expectedErr {
+				assert.Len(t, tsc.Calls, tscCallCount)
+				calls := tsc1.Calls[site4CallCount:]
+				require.Len(t, calls, len(tc.site4Calls))
+				for i, method := range tc.site4Calls {
+					require.Equal(t, method, calls[i].Method)
+					if method == "ExecuteWorkflow" {
+						assert.Equal(t, "CreateVpcPrefix", calls[i].Arguments.Get(2))
+					}
+				}
 				if tc.expectedErrMsg != "" {
 					assert.Contains(t, rec.Body.String(), tc.expectedErrMsg)
 				}
@@ -814,7 +1052,7 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 			}
 
 			resp := &model.APIVpcPrefix{}
-			err = json.Unmarshal(rec.Body.Bytes(), resp)
+			err := json.Unmarshal(rec.Body.Bytes(), resp)
 			assert.Nil(t, err)
 			// Validate response fields
 			assert.Equal(t, len(resp.StatusHistory), 1)
@@ -863,19 +1101,58 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 			}
 
 			require.Equal(t, tscCallCount+1, len(tsc.Calls))
-			tscCallCount++
 			require.Equal(t, "ExecuteWorkflow", tsc.Calls[len(tsc.Calls)-1].Method)
 			require.Equal(t, 4, len(tsc.Calls[len(tsc.Calls)-1].Arguments))
 
 			// Check Temporal workflow call arguments
 			temporalReq, ok := tsc.Calls[len(tsc.Calls)-1].Arguments[3].(*corev1.VpcPrefixCreationRequest)
 			require.True(t, ok)
+			assert.Equal(t, resp.ID, temporalReq.GetId().GetValue())
+			root := tc.expectedTenantRoot
+			if root != nil {
+				assert.Equal(t, root.SitePrefixID.String(), temporalReq.GetSitePrefixId().GetValue())
+				assert.Equal(t, &root.ID, persistedVpcPrefix.IPBlockID)
+				assert.Equal(t, cutil.GetPtr(root.ID.String()), resp.IPBlockID)
+				stored, err := cdbm.NewIPBlockDAO(dbSession).GetByID(ctx, nil, root.ID, nil)
+				require.NoError(t, err)
+				assert.False(t, stored.FullGrant)
+				ipamer := cipam.NewWithStorage(ipamStorage)
+				ipamer.SetNamespace(ipam.GetIpamNamespaceForIPBlock(ctx, root.RoutingType, root.InfrastructureProviderID.String(), root.SiteID.String()))
+				assert.Nil(t, ipamer.PrefixFrom(ctx, actualPrefix))
+			} else {
+				assert.Nil(t, temporalReq.GetSitePrefixId())
+			}
 			assert.Equal(t, resp.Name, temporalReq.Metadata.Name)
 			assert.Equal(t, *resp.Prefix, temporalReq.Config.Prefix)
 			if tc.expectedLabels != nil {
-				require.Len(t, temporalReq.Metadata.Labels, 1)
-				assert.Equal(t, "owner", temporalReq.Metadata.Labels[0].GetKey())
-				assert.Equal(t, "networking", temporalReq.Metadata.Labels[0].GetValue())
+				assert.Len(t, temporalReq.Metadata.Labels, len(tc.expectedLabels))
+				for _, label := range temporalReq.Metadata.Labels {
+					expected, ok := tc.expectedLabels[label.GetKey()]
+					assert.True(t, ok, "unexpected label %q", label.GetKey())
+					assert.Equal(t, expected, label.GetValue())
+				}
+			}
+
+			if tc.reuseVpc != nil {
+				_, secondResponse := post(tenantRequest("second tenant exact child", tc.reuseVpc, root, actualPrefix))
+				require.Equal(t, http.StatusCreated, secondResponse.Code, secondResponse.Body.String())
+				secondCall := tsc.Calls[len(tsc.Calls)-1]
+				require.Equal(t, "CreateVpcPrefix", secondCall.Arguments.Get(2))
+				secondRequest := secondCall.Arguments.Get(3).(*corev1.VpcPrefixCreationRequest)
+				assert.Equal(t, tc.reuseVpc.GetSiteID().String(), secondRequest.GetVpcId().GetValue())
+				var second model.APIVpcPrefix
+				require.NoError(t, json.Unmarshal(secondResponse.Body.Bytes(), &second))
+				require.NotEqual(t, resp.ID, second.ID)
+				rows, _, err := cdbm.NewVpcPrefixDAO(dbSession).GetAll(ctx, nil, cdbm.VpcPrefixFilterInput{
+					IpBlockIDs: []uuid.UUID{root.ID}, Prefixes: []string{actualPrefix},
+				}, paginator.PageInput{}, nil)
+				require.NoError(t, err)
+				require.Len(t, rows, 2)
+				idsByVpc := make(map[uuid.UUID]string)
+				for _, row := range rows {
+					idsByVpc[row.VpcID] = row.ID.String()
+				}
+				assert.Equal(t, map[uuid.UUID]string{vpc1.ID: resp.ID, tc.reuseVpc.ID: second.ID}, idsByVpc)
 			}
 
 			if tc.verifyChildSpanner {
@@ -884,6 +1161,57 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("concurrent creates under different roots share the tenant and Site name", func(t *testing.T) {
+		otherRoot := testIPBlockBuildTenantSitePrefix(t, dbSession, "other-name-test-root", site, ip, tenant1, "10.88.0.0", 16, cdbm.IPBlockStatusReady, tnu)
+		siteClient := &tmocks.Client{}
+		pool := sc.NewClientPool(tcfg)
+		pool.IDClientMap[site.ID.String()] = siteClient
+		handler := NewCreateVpcPrefixHandler(dbSession, tempClient, pool, cfg)
+		request := func(method, id string, body []byte, handle echo.HandlerFunc) *httptest.ResponseRecorder {
+			req := httptest.NewRequest(method, "/", bytes.NewReader(body))
+			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+			rec := httptest.NewRecorder()
+			ec := echo.New().NewContext(req, rec)
+			ec.SetParamNames("orgName", "id")
+			ec.SetParamValues(tnOrg1, id)
+			ec.Set("user", tnu)
+			require.NoError(t, handle(ec))
+			return rec
+		}
+		post := func(name string, root *cdbm.IPBlock, cidr string) *httptest.ResponseRecorder {
+			return request(http.MethodPost, "", tenantRequest(name, vpc1, root, cidr), handler.Handle)
+		}
+		const name = "concurrent-prefix"
+		const firstCIDR = "10.96.200.0/24"
+		// The first request has inserted its row and is waiting for the Site.
+		// Run the competing requests while that transaction is still open.
+		siteClient.On("ExecuteWorkflow", mock.Anything, mock.Anything, "CreateVpcPrefix", mock.Anything).
+			Run(func(args mock.Arguments) {
+				if args.Get(3).(*corev1.VpcPrefixCreationRequest).GetConfig().GetPrefix() == firstCIDR {
+					duplicate := post(name, otherRoot, "10.88.1.0/24")
+					assert.Equal(t, http.StatusConflict, duplicate.Code, duplicate.Body.String())
+					distinct := post("other-concurrent-prefix", otherRoot, "10.88.2.0/24")
+					require.Equal(t, http.StatusCreated, distinct.Code, distinct.Body.String())
+					var child model.APIVpcPrefix
+					require.NoError(t, json.Unmarshal(distinct.Body.Bytes(), &child))
+					renameBody, err := json.Marshal(model.APIVpcPrefixUpdateRequest{Name: cutil.GetPtr(name)})
+					require.NoError(t, err)
+					update := NewUpdateVpcPrefixHandler(dbSession, tempClient, pool, cfg)
+					rename := request(http.MethodPatch, child.ID, renameBody, update.Handle)
+					assert.Equal(t, http.StatusConflict, rename.Code, rename.Body.String())
+				}
+			}).Return(wrun, nil)
+		first := post(name, tenantRoot, firstCIDR)
+		require.Equal(t, http.StatusCreated, first.Code, first.Body.String())
+		require.Len(t, siteClient.Calls, 2)
+		rows, _, err := cdbm.NewVpcPrefixDAO(dbSession).GetAll(ctx, nil, cdbm.VpcPrefixFilterInput{
+			Names: []string{name}, SiteIDs: []uuid.UUID{site.ID}, TenantIDs: []uuid.UUID{tenant1.ID},
+		}, paginator.PageInput{}, nil)
+		require.NoError(t, err)
+		require.Len(t, rows, 1)
+		assert.Equal(t, firstCIDR, rows[0].Prefix)
+	})
 
 	t.Run("workflow failures roll back reservations for reuse", func(t *testing.T) {
 		ipamer := cipam.NewWithStorage(ipamStorage)
@@ -922,7 +1250,7 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, parentPrefix)
 
-		lockID := cdb.GetAdvisoryLockIDFromString(fmt.Sprintf("%s-%s", tenant1.ID, concurrentIPBlock.ID))
+		lockID := cdbm.TenantIPBlockLockID(tenant1.ID, concurrentIPBlock.ID)
 		lockingTx, err := cdb.BeginTx(ctx, dbSession, nil)
 		require.NoError(t, err)
 		lockingTxOpen := true
@@ -935,7 +1263,8 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 
 		lockAttempted := make(chan struct{})
 		releaseHandler := make(chan struct{})
-		dbSession.DB.AddQueryHook(&testVpcPrefixLockAttemptHook{
+		reader := testProviderGrantRepeatableReadSession(t)
+		reader.DB.AddQueryHook(&testVpcPrefixLockAttemptHook{
 			attempted: lockAttempted,
 			release:   releaseHandler,
 		})
@@ -960,7 +1289,7 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 		handlerDone := make(chan error, 1)
 		go func() {
 			handlerDone <- (CreateVpcPrefixHandler{
-				dbSession: dbSession,
+				dbSession: reader,
 				tc:        tempClient,
 				cfg:       cfg,
 				scp:       scp,
@@ -1000,6 +1329,17 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 		ipamer.SetNamespace(ipam.GetIpamNamespaceForIPBlock(ctx, concurrentIPBlock.RoutingType, concurrentIPBlock.InfrastructureProviderID.String(), concurrentIPBlock.SiteID.String()))
 		assert.Nil(t, ipamer.PrefixFrom(ctx, "10.50.0.0/24"))
 	})
+}
+
+func testProviderGrantRepeatableReadSession(t *testing.T) *cdb.Session {
+	t.Helper()
+	t.Setenv("PGOPTIONS", `-c default_transaction_isolation=repeatable\ read`)
+	session := testMachineInitDB(t)
+	t.Cleanup(session.Close)
+	var isolation string
+	require.NoError(t, session.DB.NewRaw("SHOW default_transaction_isolation").Scan(context.Background(), &isolation))
+	require.Equal(t, "repeatable read", isolation)
+	return session
 }
 
 func testCreateVpcPrefix(t *testing.T, dbSession *cdb.Session, scp *sc.ClientPool, ipamStorage cipam.Storage, user *cdbm.User, reqOrgName string, reqBody []byte) *model.APIVpcPrefix {
@@ -1053,6 +1393,19 @@ func testCreateVpcPrefix(t *testing.T, dbSession *cdb.Session, scp *sc.ClientPoo
 	err = json.Unmarshal(rec.Body.Bytes(), rsp)
 	assert.Nil(t, err)
 	return rsp
+}
+
+func testVpcPrefixBuildTenantChild(t *testing.T, session *cdb.Session, site *cdbm.Site, ip *cdbm.InfrastructureProvider, tenant *cdbm.Tenant, vpc *cdbm.Vpc, user *cdbm.User, name, status string) *cdbm.VpcPrefix {
+	t.Helper()
+	ctx := context.Background()
+	root := testIPBlockBuildTenantSitePrefix(t, session, name+"-root", site, ip, tenant, "10.96.0.0", 16, cdbm.IPBlockStatusReady, user)
+	child, err := cdbm.NewVpcPrefixDAO(session).Create(ctx, nil, cdbm.VpcPrefixCreateInput{
+		Name: name, TenantOrg: tenant.Org, TenantID: tenant.ID, VpcID: vpc.ID, SiteID: site.ID, IpBlockID: &root.ID,
+		Prefix: "10.96.1.0/24", PrefixLength: 24, Status: status, CreatedBy: user.ID,
+	})
+	require.NoError(t, err)
+	common.TestBuildStatusDetail(t, session, child.ID.String(), status, nil)
+	return child
 }
 
 func TestVpcPrefixHandler_GetAll(t *testing.T) {
@@ -1183,6 +1536,7 @@ func TestVpcPrefixHandler_GetAll(t *testing.T) {
 		expectedVpcName        *string
 		expectetIPv4Name       *string
 		expectedIPv6Name       *string
+		retiredParentUsage     bool
 		verifyChildSpanner     bool
 	}{
 		{
@@ -1382,6 +1736,10 @@ func TestVpcPrefixHandler_GetAll(t *testing.T) {
 			expectedCnt:    paginator.DefaultLimit,
 			expectedTotal:  &totalCount,
 		},
+		{
+			name: "reports usage after tenant parent retirement", reqOrgName: tnOrg1, user: tnu,
+			querySearch: cutil.GetPtr("retired-parent-child"), expectedStatus: http.StatusOK, expectedCnt: 1, retiredParentUsage: true,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1392,6 +1750,11 @@ func TestVpcPrefixHandler_GetAll(t *testing.T) {
 			q := url.Values{}
 			if tc.querySiteID != nil {
 				q.Add("siteId", *tc.querySiteID)
+			}
+			if tc.retiredParentUsage {
+				child := testVpcPrefixBuildTenantChild(t, dbSession, site, ip, tenant1, vpc1, tnu, *tc.querySearch, cdbm.VpcPrefixStatusDeleting)
+				require.NoError(t, cdbm.NewIPBlockDAO(dbSession).Delete(ctx, nil, *child.IPBlockID))
+				q.Set("includeUsageStats", "true")
 			}
 			if tc.queryVpcID != nil {
 				q.Add("vpcId", *tc.queryVpcID)
@@ -1457,7 +1820,14 @@ func TestVpcPrefixHandler_GetAll(t *testing.T) {
 			resp := []model.APIVpcPrefix{}
 			err = json.Unmarshal(rec.Body.Bytes(), &resp)
 			assert.Nil(t, err)
-			assert.Equal(t, tc.expectedCnt, len(resp))
+			require.Len(t, resp, tc.expectedCnt)
+			if tc.retiredParentUsage {
+				assert.Equal(t, *tc.querySearch, resp[0].Name)
+				assert.Equal(t, cdbm.VpcPrefixStatusDeleting, resp[0].Status)
+				require.NotNil(t, resp[0].UsageStats)
+				assert.Zero(t, resp[0].UsageStats.AcquiredIPs)
+				return
+			}
 
 			ph := rec.Header().Get(pagination.ResponseHeaderName)
 			assert.NotEmpty(t, ph)
@@ -1608,6 +1978,8 @@ func TestVpcPrefixHandler_Get(t *testing.T) {
 	})
 	require.NoError(t, err)
 
+	tenantChild := testVpcPrefixBuildTenantChild(t, dbSession, site, ip, tenant1, vpc1, tnu, "tenant-child", cdbm.VpcPrefixStatusReady)
+
 	// OTEL Spanner configuration
 	ctx = common.TestCommonTraceProviderSetup(t, ctx)
 
@@ -1624,6 +1996,7 @@ func TestVpcPrefixHandler_Get(t *testing.T) {
 		queryIncludeUsageStats          *string
 		expectedVpcName                 *string
 		expectetIPName                  *string
+		retireParent                    bool
 		expectUsageStatsNonNil          bool
 		expectUsageStatsNil             bool
 		verifyUsageAcquisitionFromIface bool
@@ -1746,6 +2119,14 @@ func TestVpcPrefixHandler_Get(t *testing.T) {
 			queryIncludeUsageStats: cutil.GetPtr("true"),
 			expectUsageStatsNil:    true,
 		},
+		{
+			name: "returns tenant child usage with creation disabled", reqOrgName: tnOrg1, user: tnu, id: tenantChild.ID.String(),
+			expectedStatus: http.StatusOK, queryIncludeUsageStats: cutil.GetPtr("true"), expectUsageStatsNonNil: true,
+		},
+		{
+			name: "returns tenant child usage after parent retirement", reqOrgName: tnOrg1, user: tnu, id: tenantChild.ID.String(),
+			expectedStatus: http.StatusOK, queryIncludeUsageStats: cutil.GetPtr("true"), expectUsageStatsNonNil: true, retireParent: true,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1753,6 +2134,11 @@ func TestVpcPrefixHandler_Get(t *testing.T) {
 			// Setup echo server/context
 			e := echo.New()
 
+			if tc.retireParent {
+				_, err := cdbm.NewVpcPrefixDAO(dbSession).Update(ctx, nil, cdbm.VpcPrefixUpdateInput{VpcPrefixID: tenantChild.ID, Status: cutil.GetPtr(cdbm.VpcPrefixStatusDeleting)})
+				require.NoError(t, err)
+				require.NoError(t, cdbm.NewIPBlockDAO(dbSession).Delete(ctx, nil, *tenantChild.IPBlockID))
+			}
 			q := url.Values{}
 			if tc.queryIncludeUsageStats != nil {
 				q.Set("includeUsageStats", *tc.queryIncludeUsageStats)
@@ -1809,8 +2195,17 @@ func TestVpcPrefixHandler_Get(t *testing.T) {
 						assert.Equal(t, *tc.expectetIPName, rsp.IPBlock.Name)
 					}
 					if tc.expectUsageStatsNonNil {
-						require.NotNil(t, rsp.IPBlock)
+						if tc.retireParent {
+							assert.Nil(t, rsp.IPBlock)
+							assert.Equal(t, cdbm.VpcPrefixStatusDeleting, rsp.Status)
+						} else {
+							require.NotNil(t, rsp.IPBlock)
+						}
 						require.NotNil(t, rsp.UsageStats)
+					}
+					if tc.id == tenantChild.ID.String() {
+						require.NotNil(t, rsp.UsageStats)
+						assert.Zero(t, rsp.UsageStats.AcquiredIPs)
 					}
 					if tc.expectUsageStatsNil {
 						require.NotNil(t, rsp.IPBlock)
@@ -1962,12 +2357,8 @@ func TestVpcPrefixHandler_Update(t *testing.T) {
 	assert.Nil(t, err)
 
 	clearLabelsBody, err := json.Marshal(model.APIVpcPrefixUpdateRequest{
-		Name:   cutil.GetPtr("test-vpcprefix-updated-1"),
 		Labels: map[string]string{},
 	})
-	assert.Nil(t, err)
-
-	okBody3, err := json.Marshal(model.APIVpcPrefixUpdateRequest{Name: cutil.GetPtr("test-vpcprefix-2")})
 	assert.Nil(t, err)
 
 	// OTEL Spanner configuration
@@ -2077,6 +2468,16 @@ func TestVpcPrefixHandler_Update(t *testing.T) {
 			expectedPrefix:     *vpcprefix.Prefix,
 		},
 		{
+			name:           "explicit null labels preserve stored labels while applying a name change",
+			reqOrgName:     tnOrg1,
+			reqBody:        []byte(`{"name":"test-vpcprefix-renamed","labels":null}`),
+			user:           tnu,
+			id:             vpcprefix.ID,
+			expectedStatus: http.StatusOK,
+			expectedName:   "test-vpcprefix-renamed",
+			expectedLabels: map[string]string{"owner": "original"},
+		},
+		{
 			name:           "success when name is updated with non-clashing value",
 			reqOrgName:     tnOrg1,
 			reqBody:        okBody1,
@@ -2089,7 +2490,7 @@ func TestVpcPrefixHandler_Update(t *testing.T) {
 			expectedLabels: map[string]string{"owner": "networking"},
 		},
 		{
-			name:           "success when an empty labels object clears labels",
+			name:           "empty labels clear labels and null name preserves the name",
 			reqOrgName:     tnOrg1,
 			reqBody:        clearLabelsBody,
 			user:           tnu,
@@ -2099,9 +2500,9 @@ func TestVpcPrefixHandler_Update(t *testing.T) {
 			expectedLabels: map[string]string{},
 		},
 		{
-			name:           "success case when name is updated with the same value",
+			name:           "omitted labels preserve stored labels when the name is unchanged",
 			reqOrgName:     tnOrg1,
-			reqBody:        okBody3,
+			reqBody:        []byte(`{"name":"test-vpcprefix-2"}`),
 			user:           tnu,
 			id:             vpcprefix2.ID,
 			expectedErr:    false,
@@ -2174,6 +2575,7 @@ func TestVpcPrefixHandler_Update(t *testing.T) {
 			require.NoError(t, err)
 			persistedVpcPrefix, err := cdbm.NewVpcPrefixDAO(dbSession).GetByID(ctx, nil, vpcPrefixID, nil)
 			require.NoError(t, err)
+			assert.Equal(t, tc.expectedName, persistedVpcPrefix.Name)
 			assert.Equal(t, cdbm.Labels(tc.expectedLabels), persistedVpcPrefix.Labels)
 
 			require.Equal(t, tscCallCount+1, len(tsc.Calls))
@@ -2327,22 +2729,92 @@ func TestVpcPrefixHandler_Delete(t *testing.T) {
 	// Prepare client pool for sync calls to Site
 	tcfg, _ := cfg.GetTemporalConfig()
 
-	// Temporal workflow timeout mocking
+	// Capture the execution and caller budgets while injecting a workflow-wait timeout.
 	scpWithTimeout := sc.NewClientPool(tcfg)
 	tscWithTimeout := &tmocks.Client{}
-
 	scpWithTimeout.IDClientMap[site.ID.String()] = tscWithTimeout
 	scpWithTimeout.IDClientMap[site2.ID.String()] = tscWithTimeout
-
+	var timeoutOriginal *cdbm.VpcPrefix
+	var timeoutOriginalDetails []cdbm.StatusDetail
+	var timeoutCause error
+	var timeoutStartContext, timeoutWaitContext context.Context
+	var timeoutStartBounded, timeoutTerminationBounded bool
+	var timeoutStartBudget, timeoutTerminationBudget time.Duration
+	var timeoutOptions temporalClient.StartWorkflowOptions
+	var timeoutTerminationTarget, timeoutTerminationRun string
+	var timeoutTerminationErr, timeoutReadErr, timeoutDetailReadErr, timeoutBeginErr, timeoutLockErr, timeoutEndErr error
+	var timeoutStored *cdbm.VpcPrefix
+	var timeoutStoredDetails []cdbm.StatusDetail
 	wrunTimeout := &tmocks.WorkflowRun{}
 	wrunTimeout.On("GetID").Return("workflow-with-timeout")
+	wrunTimeout.On("GetRunID").Return("run-with-timeout")
+	wrunTimeout.On("Get", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+		timeoutWaitContext = args.Get(0).(context.Context)
+	}).Return(func(context.Context, interface{}) error { return timeoutCause })
+	tscWithTimeout.On("ExecuteWorkflow", mock.Anything, mock.AnythingOfType("internal.StartWorkflowOptions"),
+		"DeleteVpcPrefix", mock.Anything).Run(func(args mock.Arguments) {
+		// Record observations without stopping a handler that still owns a transaction.
+		timeoutStartContext = args.Get(0).(context.Context)
+		deadline, bounded := timeoutStartContext.Deadline()
+		timeoutStartBounded = bounded
+		timeoutStartBudget = time.Until(deadline)
+		timeoutOptions = args.Get(1).(temporalClient.StartWorkflowOptions)
+	}).Return(wrunTimeout, nil)
+	tscWithTimeout.On("TerminateWorkflow", mock.Anything, mock.Anything, mock.Anything, "timeout occurred executing DeleteVpcPrefix workflow for VPCPrefix").Run(func(args mock.Arguments) {
+		terminationContext := args.Get(0).(context.Context)
+		timeoutTerminationErr = terminationContext.Err()
+		deadline, bounded := terminationContext.Deadline()
+		timeoutTerminationBounded = bounded
+		timeoutTerminationBudget = time.Until(deadline)
+		timeoutTerminationTarget = args.String(1)
+		timeoutTerminationRun = args.String(2)
+		// Read and probe now so later assertions measure state at termination, not after Handle.
+		timeoutStored, timeoutReadErr = cdbm.NewVpcPrefixDAO(dbSession).GetByID(ctx, nil, timeoutOriginal.ID, nil)
+		timeoutStoredDetails, _, timeoutDetailReadErr = cdbm.NewStatusDetailDAO(dbSession).GetAll(ctx, nil,
+			cdbm.StatusDetailFilterInput{EntityIDs: []string{timeoutOriginal.ID.String()}}, paginator.PageInput{})
+		lockTx, lockErr := cdb.BeginTx(ctx, dbSession, nil)
+		timeoutBeginErr = lockErr
+		if lockErr != nil {
+			return
+		}
+		timeoutLockErr = lockTx.AcquireAdvisoryLock(ctx,
+			cdbm.TenantIPBlockLockID(timeoutOriginal.TenantID, *timeoutOriginal.IPBlockID), false)
+		timeoutEndErr = lockTx.Rollback()
+	}).Return(serviceerror.NewNotFound("run closed"))
 
-	wrunTimeout.Mock.On("Get", mock.Anything, mock.Anything).Return(tp.NewTimeoutError(enums.TIMEOUT_TYPE_UNSPECIFIED, nil, nil))
+	// Cancel the real wait context while Get returns an unrelated error to exercise context state.
+	cancelRequestCtx, cancelRequest := context.WithCancel(ctx)
+	defer cancelRequest()
+	scpWithCancellation := sc.NewClientPool(tcfg)
+	tscWithCancellation := &tmocks.Client{}
+	scpWithCancellation.IDClientMap[site.ID.String()] = tscWithCancellation
+	var canceledWaitErr, canceledTerminationErr error
+	wrunCanceled := &tmocks.WorkflowRun{}
+	wrunCanceled.On("GetID").Return("workflow-with-cancellation")
+	wrunCanceled.On("GetRunID").Return("run-with-cancellation")
+	wrunCanceled.On("Get", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+		waitCtx := args.Get(0).(context.Context)
+		cancelRequest()
+		select {
+		case <-waitCtx.Done():
+			canceledWaitErr = waitCtx.Err()
+		case <-time.After(time.Second):
+			// A broken parent-context link must fail without waiting for the workflow budget.
+			canceledWaitErr = errors.New("workflow wait did not observe request cancellation")
+		}
+	}).Return(errors.New("workflow result unavailable after cancellation"))
+	tscWithCancellation.On("ExecuteWorkflow", mock.Anything, mock.AnythingOfType("internal.StartWorkflowOptions"),
+		"DeleteVpcPrefix", mock.Anything).Return(wrunCanceled, nil)
+	tscWithCancellation.On("TerminateWorkflow", mock.Anything, mock.Anything, mock.Anything, "timeout occurred executing DeleteVpcPrefix workflow for VPCPrefix").Run(func(args mock.Arguments) {
+		canceledTerminationErr = args.Get(0).(context.Context).Err()
+	}).Return(nil)
 
-	tscWithTimeout.Mock.On("ExecuteWorkflow", mock.Anything, mock.AnythingOfType("internal.StartWorkflowOptions"),
-		"DeleteVpcPrefix", mock.Anything).Return(wrunTimeout, nil)
-
-	tscWithTimeout.Mock.On("TerminateWorkflow", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	// A start timeout has no returned workflow run to terminate, but still rolls back Deleting.
+	scpWithStartError := sc.NewClientPool(tcfg)
+	tscWithStartError := &tmocks.Client{}
+	scpWithStartError.IDClientMap[site.ID.String()] = tscWithStartError
+	tscWithStartError.On("ExecuteWorkflow", mock.Anything, mock.AnythingOfType("internal.StartWorkflowOptions"),
+		"DeleteVpcPrefix", mock.Anything).Return(nil, context.DeadlineExceeded)
 
 	// Temporal workflow Core gRPC error mock
 	scpWithCoreGRPCError := sc.NewClientPool(tcfg)
@@ -2353,6 +2825,7 @@ func TestVpcPrefixHandler_Delete(t *testing.T) {
 
 	wrunWithCoreGRPCError := &tmocks.WorkflowRun{}
 	wrunWithCoreGRPCError.On("GetID").Return("workflow-with-core-grpc-error")
+	wrunWithCoreGRPCError.On("GetRunID").Return("run-with-core-grpc-error")
 
 	wrunWithCoreGRPCError.Mock.On("Get", mock.Anything, mock.Anything).Return(tp.NewNonRetryableApplicationError("core gRPC failed precondition", swe.ErrTypeNICoFailedPrecondition, errors.New("core gRPC failed precondition")))
 
@@ -2370,6 +2843,7 @@ func TestVpcPrefixHandler_Delete(t *testing.T) {
 	wid := "test-workflow-id"
 	wrun := &tmocks.WorkflowRun{}
 	wrun.On("GetID").Return(wid)
+	wrun.On("GetRunID").Return("test-delete-run-id")
 
 	wrun.Mock.On("Get", mock.Anything, mock.Anything).Return(nil)
 
@@ -2403,10 +2877,15 @@ func TestVpcPrefixHandler_Delete(t *testing.T) {
 	okBody3, err := json.Marshal(model.APIVpcPrefixCreateRequest{Name: "test-vpc-prefix-3", VpcID: vpc1.ID.String(), IPBlockID: cutil.GetPtr(ipb1.ID.String()), PrefixLength: cutil.GetPtr(prefixLen)})
 	assert.Nil(t, err)
 
-	okBodyFG, err := json.Marshal(model.APIVpcPrefixCreateRequest{Name: "test-vpc-prefix-full-grant", VpcID: vpc1.ID.String(), IPBlockID: cutil.GetPtr(ipbFG.ID.String()), PrefixLength: cutil.GetPtr(prefixLen)})
+	okBodyFG, err := json.Marshal(model.APIVpcPrefixCreateRequest{Name: "test-vpc-prefix-full-grant", VpcID: vpc1.ID.String(), IPBlockID: cutil.GetPtr(ipbFG.ID.String()), PrefixLength: cutil.GetPtr(ipbFG.PrefixLength)})
 	assert.Nil(t, err)
 
 	vpcp1 := testCreateVpcPrefix(t, dbSession, scp, ipamStorage, tnu, tnOrg1, okBody)
+	timeoutOriginal, err = cdbm.NewVpcPrefixDAO(dbSession).GetByID(ctx, nil, uuid.MustParse(vpcp1.ID), nil)
+	require.NoError(t, err)
+	timeoutOriginalDetails, _, err = cdbm.NewStatusDetailDAO(dbSession).GetAll(ctx, nil,
+		cdbm.StatusDetailFilterInput{EntityIDs: []string{vpcp1.ID}}, paginator.PageInput{})
+	require.NoError(t, err)
 
 	vpcp2 := testCreateVpcPrefix(t, dbSession, scp, ipamStorage, tnu, tnOrg1, okBody2)
 	vpcp2ID := uuid.MustParse(vpcp2.ID)
@@ -2414,6 +2893,9 @@ func TestVpcPrefixHandler_Delete(t *testing.T) {
 	vpcp3ID := uuid.MustParse(vpcp3.ID)
 
 	vpcp1FG := testCreateVpcPrefix(t, dbSession, scp, ipamStorage, tnu, tnOrg1, okBodyFG)
+	fullGrantBlock, err := cdbm.NewIPBlockDAO(dbSession).GetByID(ctx, nil, ipbFG.ID, nil)
+	require.NoError(t, err)
+	require.True(t, fullGrantBlock.FullGrant, "the deletion fixture must occupy the whole block")
 
 	ins1 := common.TestBuildInstance(t, dbSession, "test-instance-1", tn1.ID, ip.ID, site.ID, it1.ID, vpc1.ID, cutil.GetPtr(m1.ID), os1.ID)
 	dualStackInterface := common.TestBuildInterface(t, dbSession, ins1.ID, nil, &vpcp2ID, true, nil, nil, nil, cutil.GetPtr(cdbm.InterfaceStatusReady), tnu)
@@ -2423,8 +2905,39 @@ func TestVpcPrefixHandler_Delete(t *testing.T) {
 	})
 	require.NoError(t, err)
 
+	tenantChild := testVpcPrefixBuildTenantChild(t, dbSession, site, ip, tn1, vpc1, tnu, "tenant-child", cdbm.VpcPrefixStatusReady)
+
 	// OTEL Spanner configuration
 	ctx = common.TestCommonTraceProviderSetup(t, ctx)
+
+	// Both timeout sources must release the transaction before terminating the exact run.
+	checkTimeout := func(t *testing.T) {
+		tscWithTimeout.AssertNumberOfCalls(t, "TerminateWorkflow", 1)
+		_, inheritedDeadline := ctx.Deadline()
+		require.False(t, inheritedDeadline, "the handler must supply the workflow deadline")
+		require.NotNil(t, timeoutStartContext)
+		require.Same(t, timeoutStartContext, timeoutWaitContext)
+		require.True(t, timeoutStartBounded)
+		require.Greater(t, timeoutStartBudget, cutil.WorkflowExecutionTimeout,
+			"the caller must leave time to receive the server's execution timeout")
+		require.LessOrEqual(t, timeoutStartBudget, cutil.WorkflowContextTimeout)
+		require.Equal(t, cutil.WorkflowExecutionTimeout, timeoutOptions.WorkflowExecutionTimeout)
+		require.NoError(t, timeoutTerminationErr)
+		require.True(t, timeoutTerminationBounded)
+		require.Positive(t, timeoutTerminationBudget)
+		require.LessOrEqual(t, timeoutTerminationBudget, cutil.WorkflowContextNewAfterTimeout)
+		require.Equal(t, "workflow-with-timeout", timeoutTerminationTarget)
+		require.Equal(t, "run-with-timeout", timeoutTerminationRun)
+		require.NoError(t, timeoutReadErr)
+		require.NotNil(t, timeoutStored)
+		require.Equal(t, timeoutOriginal.Status, timeoutStored.Status)
+		require.Equal(t, timeoutOriginal.Updated, timeoutStored.Updated)
+		require.NoError(t, timeoutDetailReadErr)
+		require.ElementsMatch(t, timeoutOriginalDetails, timeoutStoredDetails)
+		require.NoError(t, timeoutBeginErr)
+		require.NoError(t, timeoutLockErr)
+		require.NoError(t, timeoutEndErr)
+	}
 
 	tests := []struct {
 		name               string
@@ -2437,9 +2950,14 @@ func TestVpcPrefixHandler_Delete(t *testing.T) {
 		expectedErrorMsg   *string
 		deleteInstanceID   *uuid.UUID
 		deleteVpcPrefixID  *uuid.UUID
+		holdParentLock     bool
 		verifyChildSpanner bool
 		tClient            *tmocks.Client
 		clientPool         *sc.ClientPool
+		lockIPBlock        bool
+		workflowError      error
+		requestContext     context.Context
+		check              func(*testing.T)
 	}{
 		{
 			name:           "error when user not found in request context",
@@ -2489,8 +3007,34 @@ func TestVpcPrefixHandler_Delete(t *testing.T) {
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
 		},
+		// A start timeout must not attempt termination without an identified workflow run.
 		{
-			name:               "error when Temporal workflow timeout occurs",
+			name:             "workflow start timeout rolls back without termination",
+			reqOrgName:       tnOrg1,
+			user:             tnu,
+			id:               vpcp1.ID,
+			expectedErr:      true,
+			expectedStatus:   http.StatusInternalServerError,
+			expectedErrorMsg: cutil.GetPtr("Failed to start sync workflow to delete VPC prefix on Site: context deadline exceeded"),
+			clientPool:       scpWithStartError,
+			tClient:          tscWithStartError,
+			check: func(t *testing.T) {
+				tscWithStartError.AssertNumberOfCalls(t, "ExecuteWorkflow", 1)
+				tscWithStartError.AssertNotCalled(t, "TerminateWorkflow", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+				stored, err := cdbm.NewVpcPrefixDAO(dbSession).GetByID(ctx, nil, timeoutOriginal.ID, nil)
+				require.NoError(t, err)
+				assert.Equal(t, timeoutOriginal.Status, stored.Status)
+				assert.Equal(t, timeoutOriginal.Updated, stored.Updated)
+				details, _, err := cdbm.NewStatusDetailDAO(dbSession).GetAll(ctx, nil,
+					cdbm.StatusDetailFilterInput{EntityIDs: []string{vpcp1.ID}}, paginator.PageInput{})
+				require.NoError(t, err)
+				assert.ElementsMatch(t, timeoutOriginalDetails, details)
+			},
+		},
+		// A server execution timeout retains the same rollback and cleanup contract as local expiry.
+		{
+			name:               "Temporal workflow timeout rolls back before termination",
+			expectedErrorMsg:   cutil.GetPtr("Failed to perform VPCPrefix DeleteVpcPrefix - timeout occurred executing workflow on Site"),
 			reqOrgName:         tnOrg1,
 			user:               tnu,
 			id:                 vpcp1.ID,
@@ -2499,6 +3043,63 @@ func TestVpcPrefixHandler_Delete(t *testing.T) {
 			verifyChildSpanner: true,
 			clientPool:         scpWithTimeout,
 			tClient:            tscWithTimeout,
+			workflowError:      tp.NewTimeoutError(enums.TIMEOUT_TYPE_START_TO_CLOSE, nil, nil),
+			check:              checkTimeout,
+		},
+		// Local waiting can expire without a server timeout response and still needs exact-run cleanup.
+		{
+			name:               "local workflow deadline rolls back before termination",
+			expectedErrorMsg:   cutil.GetPtr("Failed to perform VPCPrefix DeleteVpcPrefix - timeout occurred executing workflow on Site"),
+			reqOrgName:         tnOrg1,
+			user:               tnu,
+			id:                 vpcp1.ID,
+			expectedErr:        true,
+			expectedStatus:     http.StatusInternalServerError,
+			verifyChildSpanner: true,
+			clientPool:         scpWithTimeout,
+			tClient:            tscWithTimeout,
+			workflowError:      context.DeadlineExceeded,
+			check:              checkTimeout,
+		},
+		// An unrelated Get error still needs exact-run termination when the caller canceled its wait.
+		{
+			name:             "canceled workflow context terminates despite unrelated wait error",
+			expectedErrorMsg: cutil.GetPtr("Failed to perform VPCPrefix DeleteVpcPrefix - timeout occurred executing workflow on Site"),
+			reqOrgName:       tnOrg1,
+			user:             tnu,
+			id:               vpcp1.ID,
+			expectedErr:      true,
+			expectedStatus:   http.StatusInternalServerError,
+			clientPool:       scpWithCancellation,
+			tClient:          tscWithCancellation,
+			requestContext:   cancelRequestCtx,
+			check: func(t *testing.T) {
+				require.ErrorIs(t, canceledWaitErr, context.Canceled)
+				require.NoError(t, canceledTerminationErr)
+				tscWithCancellation.AssertNumberOfCalls(t, "TerminateWorkflow", 1)
+				tscWithCancellation.AssertCalled(t, "TerminateWorkflow", mock.Anything,
+					"workflow-with-cancellation", "run-with-cancellation", mock.Anything)
+
+				// Parent cancellation may roll back asynchronously. Observe eventual rollback with
+				// a live context, without asserting that the lock was free at termination time.
+				observeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				defer cancel()
+				tx, err := cdb.BeginTx(observeCtx, dbSession, nil)
+				require.NoError(t, err)
+				defer func() { assert.NoError(t, tx.Rollback()) }()
+				// Nonblocking attempts let the observation context bound SQL and retry backoff.
+				require.NoError(t, tx.TryAcquireAdvisoryLock(observeCtx,
+					cdbm.TenantIPBlockLockID(timeoutOriginal.TenantID, *timeoutOriginal.IPBlockID),
+					&cdb.LockRetryOptions{Retries: cutil.GetPtr(0)}))
+				stored, err := cdbm.NewVpcPrefixDAO(dbSession).GetByID(observeCtx, tx, timeoutOriginal.ID, nil)
+				require.NoError(t, err)
+				assert.Equal(t, timeoutOriginal.Status, stored.Status)
+				assert.Equal(t, timeoutOriginal.Updated, stored.Updated)
+				details, _, err := cdbm.NewStatusDetailDAO(dbSession).GetAll(observeCtx, tx,
+					cdbm.StatusDetailFilterInput{EntityIDs: []string{vpcp1.ID}}, paginator.PageInput{})
+				require.NoError(t, err)
+				assert.ElementsMatch(t, timeoutOriginalDetails, details)
+			},
 		},
 		{
 			name:               "error when Temporal workflow core gRPC precondition error occurs",
@@ -2529,6 +3130,17 @@ func TestVpcPrefixHandler_Delete(t *testing.T) {
 			expectedStatus:   http.StatusBadRequest,
 			expectedErrorMsg: cutil.GetPtr("VPC Prefix is being used by one or more Instances and cannot be deleted"),
 		},
+		// Deletion shares the allocation key and must request exclusive access.
+		{
+			name:             "error when the Tenant IP Block has a shared lock",
+			reqOrgName:       tnOrg1,
+			user:             tnu,
+			id:               vpcp1.ID,
+			expectedErr:      true,
+			expectedStatus:   http.StatusInternalServerError,
+			expectedErrorMsg: cutil.GetPtr("Failed to delete VPC Prefix, DB lock error"),
+			lockIPBlock:      true,
+		},
 		{
 			name:               "success when deleting VPC Prefix",
 			reqOrgName:         tnOrg1,
@@ -2545,6 +3157,20 @@ func TestVpcPrefixHandler_Delete(t *testing.T) {
 			id:             vpcp1FG.ID,
 			expectedErr:    false,
 			expectedStatus: http.StatusAccepted,
+			check: func(t *testing.T) {
+				// DELETE only requests Site deletion; inventory cleanup returns the full grant later.
+				block, err := cdbm.NewIPBlockDAO(dbSession).GetByID(ctx, nil, ipbFG.ID, nil)
+				require.NoError(t, err)
+				assert.True(t, block.FullGrant)
+			},
+		},
+		{
+			name: "sibling deletion holds the tenant root lock", reqOrgName: tnOrg1, user: tnu, id: tenantChild.ID.String(),
+			expectedErr: true, expectedStatus: http.StatusConflict, expectedErrorMsg: cutil.GetPtr(tenantIPBlockLockConflictMessage), holdParentLock: true,
+		},
+		{
+			name: "deletes tenant child with creation disabled after lock release", reqOrgName: tnOrg1, user: tnu, id: tenantChild.ID.String(),
+			expectedStatus: http.StatusAccepted,
 		},
 	}
 	for _, tc := range tests {
@@ -2552,7 +3178,7 @@ func TestVpcPrefixHandler_Delete(t *testing.T) {
 			assert.NotEqual(t, tc.name, "")
 			// Setup echo server/context
 			e := echo.New()
-			req := httptest.NewRequest(http.MethodPost, "/", nil)
+			req := httptest.NewRequest(http.MethodDelete, "/", nil)
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 
@@ -2565,7 +3191,11 @@ func TestVpcPrefixHandler_Delete(t *testing.T) {
 				ec.Set("user", tc.user)
 			}
 
-			ec.SetRequest(ec.Request().WithContext(ctx))
+			requestCtx := ctx
+			if tc.requestContext != nil {
+				requestCtx = tc.requestContext
+			}
+			ec.SetRequest(ec.Request().WithContext(requestCtx))
 
 			tClient := tempClient
 			if tc.tClient != nil {
@@ -2577,17 +3207,57 @@ func TestVpcPrefixHandler_Delete(t *testing.T) {
 				clientPool = tc.clientPool
 			}
 
+			var before *cdbm.VpcPrefix
+			var noSiteCalls *tmocks.Client
+			if tc.workflowError != nil {
+				timeoutCause = tc.workflowError
+				// Each timeout row must prove its own termination, including when run alone.
+				tscWithTimeout.Calls = nil
+			}
+			if tc.lockIPBlock {
+				var readErr error
+				before, readErr = cdbm.NewVpcPrefixDAO(dbSession).GetByID(ctx, nil, uuid.MustParse(tc.id), nil)
+				require.NoError(t, readErr)
+				lockingTx, lockErr := cdb.BeginTx(ctx, dbSession, nil)
+				require.NoError(t, lockErr)
+				defer func() { assert.NoError(t, lockingTx.Rollback()) }()
+				require.NoError(t, lockingTx.TryAcquireSharedAdvisoryLock(ctx, cdbm.TenantIPBlockLockID(before.TenantID, *before.IPBlockID), nil))
+				noSiteCalls = &tmocks.Client{}
+				clientPool = sc.NewClientPool(tcfg)
+				clientPool.IDClientMap[site.ID.String()] = noSiteCalls
+			}
+
 			dsh := DeleteVpcPrefixHandler{
 				dbSession: dbSession,
 				tc:        tClient,
 				scp:       clientPool,
 				cfg:       cfg,
 			}
+			if tc.holdParentLock {
+				lock, err := cdb.BeginTx(ctx, dbSession, nil)
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, lock.Rollback()) })
+				parent, err := cdbm.NewIPBlockDAO(dbSession).GetByID(ctx, lock, *tenantChild.IPBlockID, nil)
+				require.NoError(t, err)
+				require.NoError(t, lock.AcquireAdvisoryLock(ctx, cdbm.SitePrefixIPBlockLockID(*parent.SitePrefixID), false))
+			}
 			err := dsh.Handle(ec)
 			assert.Nil(t, err)
 
 			assert.Equal(t, tc.expectedErr, rec.Code != http.StatusAccepted)
 			assert.Equal(t, tc.expectedStatus, rec.Code)
+			if tc.check != nil {
+				tc.check(t)
+			}
+
+			if tc.lockIPBlock {
+				// Refusal leaves both status and Site untouched; the later success case deletes this row.
+				after, readErr := cdbm.NewVpcPrefixDAO(dbSession).GetByID(ctx, nil, before.ID, nil)
+				require.NoError(t, readErr)
+				assert.Equal(t, before.Status, after.Status)
+				assert.Equal(t, before.Updated, after.Updated)
+				noSiteCalls.AssertNotCalled(t, "ExecuteWorkflow", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+			}
 
 			if tc.expectedErr {
 				if tc.expectedErrorMsg != nil {

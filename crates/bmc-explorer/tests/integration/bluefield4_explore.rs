@@ -70,7 +70,7 @@ async fn explore_bluefield4_and_generate_machine_id_from_system_serial() {
     );
     assert!(
         !chassis_ids.contains(&"BlueField_IRoT_NIC_0"),
-        "BlueField_IRoT_NIC_0 should be skipped; NICo does not need it and some firmware returns a non-UUID STATIC value"
+        "BlueField-4 exploration reports should omit the IRoT NIC chassis"
     );
     let bmc_chassis_serial = report
         .chassis
@@ -151,9 +151,8 @@ async fn explore_bluefield4_succeeds_when_irot_nic_has_invalid_uuid() {
     })
     .await;
 
-    // Field BMCs have returned UUID = "STATIC:1026:0:MCTP_EID:101" on this
-    // chassis. nv-redfish rejects that while parsing the member; skipping the
-    // fetch keeps exploration healthy.
+    // Some BlueField-4 BMCs return a STATIC identifier as the chassis UUID.
+    // Exploration skips the IRoT NIC chassis before reading the UUID.
     h.state.injection.put(vec![bmc_mock::injection::Rule {
         id: "irot_invalid_uuid".into(),
         selector: bmc_mock::injection::Selector::Path {

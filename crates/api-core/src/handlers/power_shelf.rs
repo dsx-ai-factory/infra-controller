@@ -475,7 +475,8 @@ pub(crate) async fn find_power_shelf_health_histories(
         db::health_history::HealthHistoryTableId::PowerShelf,
         request.start_time,
         request.end_time,
-        None,
+        request.page_size,
+        &request.page_token,
     )
     .await
 }

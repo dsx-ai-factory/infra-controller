@@ -33,6 +33,7 @@ use carbide_uuid::machine::{
 };
 use db::ConditionalWrite;
 use db::resource_pool::ResourcePoolAllocationNotOwned;
+use model::attestation_message::WhatChanged;
 use model::bmc_info::BmcInfo;
 use model::bmc_suppression::{BmcSuppressionSource, BmcSuppressionSubsystem};
 use model::hardware_info::MachineNvLinkInfo;
@@ -368,7 +369,8 @@ pub(crate) async fn find_machine_health_histories(
         db::health_history::HealthHistoryTableId::Machine,
         request.start_time,
         request.end_time,
-        None,
+        request.page_size,
+        &request.page_token,
     )
     .await
 }
@@ -664,6 +666,13 @@ async fn force_delete_cleanup_txn(
             Vec::new()
         };
         if current {
+            db::attestation::message::record(
+                &mut txn,
+                &machine.id,
+                WhatChanged::MachineRemoved,
+                Vec::new(),
+            )
+            .await?;
             db::machine::force_cleanup(&mut txn, &machine.id).await?;
         }
 
@@ -831,6 +840,13 @@ async fn force_delete_cleanup_txn(
         } else {
             Vec::new()
         };
+        db::attestation::message::record(
+            &mut txn,
+            &dpu_machine.id,
+            WhatChanged::MachineRemoved,
+            Vec::new(),
+        )
+        .await?;
         db::machine::force_cleanup(&mut txn, &dpu_machine.id).await?;
 
         if request.delete_interfaces {
@@ -1458,12 +1474,16 @@ async fn prepare_force_delete_attempt(
     }
 
     let mut retire_initial_firmware = false;
+    let mut retire_idle_update = false;
     if let Some(host_machine) = &host_machine {
         let host_machine_id = host_machine.id;
+        let baseline = db::nic_firmware::baseline::find(txn.as_pgconn(), host_machine_id).await?;
+        retire_idle_update = baseline
+            .as_ref()
+            .is_some_and(|baseline| baseline.idle_update.is_some());
         // Keep recovery evidence until the firmware operation has finished.
         // A host can then be retired even if later platform discovery cannot finish.
-        if let Some(baseline) =
-            db::nic_firmware::baseline::find(txn.as_pgconn(), host_machine_id).await?
+        if let Some(baseline) = baseline
             && let Some(
                 InitialNicFirmwareStage::Requalifying { .. }
                 | InitialNicFirmwareStage::Checked { .. },
@@ -1482,9 +1502,11 @@ async fn prepare_force_delete_attempt(
                 .is_some_and(|dispatch| dispatch.is_pending());
             let can_retire = firmware_finished
                 && baseline.restoring.is_none()
-                // A MAC-selected card's write may be stored under its learned GUID.
-                // Retirement must preserve every unresolved write, regardless of alias.
-                && baseline.writes.is_empty()
+                // An unsubmitted DPF reservation can retire without clearing earlier writes.
+                // Otherwise an owed card's write may be stored under an alias.
+                && (baseline.writes.is_empty()
+                    || (host_machine.config.dpf.used_for_ingestion
+                        && baseline.is_unsubmitted_idle_check()))
                 && !hardware_command_pending;
             if !can_retire {
                 let recovery = match host_machine.current_state() {
@@ -1498,7 +1520,7 @@ async fn prepare_force_delete_attempt(
                     } => {
                         "operator reconciliation is required; inspect the saved NIC firmware operation before retrying deletion"
                     }
-                    _ => "wait for the initial NIC firmware update and post-flash checks to finish",
+                    _ => "wait for the NIC firmware update and post-flash checks to finish",
                 };
                 return Err(CarbideError::FailedPrecondition(format!(
                     "cannot delete host {host_machine_id}: {recovery} (unresolved firmware writes: {}, lockdown restoration pending: {}, hardware command pending: {hardware_command_pending})",
@@ -1653,14 +1675,17 @@ async fn prepare_force_delete_attempt(
                 None,
             )
             .await?;
-            if retire_initial_firmware {
-                // ForceDeletion commits before external cleanup. Clear the completed
-                // firmware marker with it so a failed cleanup can be retried.
-                db::nic_firmware::baseline::update(&mut *txn, host_machine.id, |baseline| {
+        }
+        if retire_initial_firmware || retire_idle_update {
+            // Entering ForceDeletion ends pending idle work and releases any
+            // reserved slot in the same commit as the retirement.
+            db::nic_firmware::baseline::update(&mut *txn, host_machine.id, |baseline| {
+                if retire_initial_firmware {
                     baseline.initial_preparation = None;
-                })
-                .await?;
-            }
+                }
+                baseline.idle_update = None;
+            })
+            .await?;
         }
         let instance_id = db::instance::find_id_by_machine_id(&mut *txn, &host_machine.id).await?;
         if let Some(instance_id) = instance_id {
@@ -2198,14 +2223,14 @@ fn snapshot_map_to_rpc_machines(
             snapshot.into_rpc_machine_state(dpu_machine_id.as_ref(), sla_config)
         {
             if let Some(gpu_chassis_skus) = gpu_chassis_skus
-                && let Some(discovery_info) = rpc_machine
-                    .status
-                    .as_mut()
-                    .and_then(|status| status.discovery_info.as_mut())
+                && let Some(status) = rpc_machine.status.as_mut()
             {
-                for gpu in &mut discovery_info.gpus {
-                    gpu.sku = GpuChassisSku::sku_for_gpu_serial(gpu_chassis_skus, &gpu.serial)
-                        .map(str::to_owned);
+                status.gpu_skus = GpuChassisSku::distinct_skus(gpu_chassis_skus);
+                if let Some(discovery_info) = status.discovery_info.as_mut() {
+                    for gpu in &mut discovery_info.gpus {
+                        gpu.sku = GpuChassisSku::sku_for_gpu_serial(gpu_chassis_skus, &gpu.serial)
+                            .map(str::to_owned);
+                    }
                 }
             }
             if let Some(spectrum_x_capabilities) = spectrum_x_capabilities

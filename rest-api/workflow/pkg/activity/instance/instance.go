@@ -277,6 +277,7 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 	}
 
 	sdDAO := cdbm.NewStatusDetailDAO(mi.dbSession)
+	nsgDAO := cdbm.NewNetworkSecurityGroupDAO(mi.dbSession)
 
 	ethernetInterfacesToDelete := []*cdbm.Interface{}
 	infiniBandInterfacesToDelete := []*cdbm.InfiniBandInterface{}
@@ -382,6 +383,31 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 			reportedPowerProfile = controllerInstance.Config.PowerProfile
 		}
 
+		// An Instance update sends the stored flag back to the Site, so a flag changed
+		// on the Site must be stored here or the next update reverts it.
+		var alwaysBootWithCustomIpxe *bool
+		reportedAlwaysBootWithCustomIpxe := controllerInstance.Config.GetOs().GetRunProvisioningInstructionsOnEveryBoot()
+		if instance.AlwaysBootWithCustomIpxe != reportedAlwaysBootWithCustomIpxe {
+			alwaysBootWithCustomIpxe = &reportedAlwaysBootWithCustomIpxe
+		}
+
+		// Likewise, the next update would attach again a Network Security Group
+		// that was detached on the Site.
+		reportedNetworkSecurityGroupID := controllerInstance.Config.NetworkSecurityGroupId
+		if reportedNetworkSecurityGroupID != nil && !util.PtrsEqual(instance.NetworkSecurityGroupID, reportedNetworkSecurityGroupID) {
+			// `instance.network_security_group_id` references `network_security_group.id`. A
+			// Network Security Group created directly on the Site has no record until Network
+			// Security Group inventory creates it, so its ID is stored on a later run.
+			_, serr := nsgDAO.GetByID(ctx, nil, *reportedNetworkSecurityGroupID, nil)
+			if serr == cdb.ErrDoesNotExist {
+				slogger.Warn().Str("Network Security Group ID", *reportedNetworkSecurityGroupID).Msg("Network Security Group does not have a record in DB yet, deferring its update for the Instance until Network Security Group inventory creates it")
+				reportedNetworkSecurityGroupID = instance.NetworkSecurityGroupID
+			} else if serr != nil {
+				slogger.Error().Err(serr).Msg("failed to retrieve Network Security Group from DB")
+				continue
+			}
+		}
+
 		// NOTE:  When adding new properties, make sure to explicitly check for changes between
 		// the DB instance and the site-reported instance here.
 		//
@@ -390,7 +416,9 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 			controllerInstanceID != nil ||
 			isUpdatePending != nil ||
 			tpmEkCertificateUpdated != nil ||
+			alwaysBootWithCustomIpxe != nil ||
 			!util.PtrsEqual(instance.PowerProfile, reportedPowerProfile) ||
+			!util.PtrsEqual(instance.NetworkSecurityGroupID, reportedNetworkSecurityGroupID) ||
 			!instance.NetworkSecurityGroupPropagationDetails.Equal(sitePropagationStatus)
 
 		if needsUpdate {
@@ -401,6 +429,17 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 				})
 				if err != nil {
 					slogger.Error().Err(err).Msg("failed to clear PowerProfile for Instance in DB")
+					continue
+				}
+			}
+
+			if instance.NetworkSecurityGroupID != nil && reportedNetworkSecurityGroupID == nil {
+				instance, err = instanceDAO.Clear(ctx, nil, cdbm.InstanceClearInput{
+					InstanceID:             instance.ID,
+					NetworkSecurityGroupID: true,
+				})
+				if err != nil {
+					slogger.Error().Err(err).Msg("failed to clear NetworkSecurityGroupID for Instance in DB")
 					continue
 				}
 			}
@@ -426,9 +465,10 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 			_, serr := instanceDAO.Update(ctx, nil, cdbm.InstanceUpdateInput{
 				InstanceID: instance.ID,
 				InstanceUpdateCommonInput: cdbm.InstanceUpdateCommonInput{
-					NetworkSecurityGroupID:                 controllerInstance.Config.NetworkSecurityGroupId,
+					NetworkSecurityGroupID:                 reportedNetworkSecurityGroupID,
 					NetworkSecurityGroupPropagationDetails: sitePropagationStatus,
 					ControllerInstanceID:                   controllerInstanceID,
+					AlwaysBootWithCustomIpxe:               alwaysBootWithCustomIpxe,
 					IsUpdatePending:                        isUpdatePending,
 					IsMissingOnSite:                        isMissingOnSite,
 					TpmEkCertificate:                       controllerInstance.TpmEkCertificate,
@@ -2004,10 +2044,6 @@ func (mi ManageInstance) createOrUpdateInterfaceFromSite(
 			if len(vpcs) == 0 {
 				// The VPC inventory activity creates a missing VPC, so retry next inventory.
 				logger.Warn().Msgf("unable to recover Interface: no VPC was found for Controller ID: %s", controllerVpcID)
-				return nil, nil
-			}
-			if vpcs[0].IsCreationPendingOrRejected() {
-				logger.Warn().Msgf("unable to recover Interface: VPC creation for Controller ID %s does not establish ownership of the Site VPC", controllerVpcID)
 				return nil, nil
 			}
 			input.VpcID = &vpcs[0].ID

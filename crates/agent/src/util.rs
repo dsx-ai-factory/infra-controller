@@ -211,7 +211,7 @@ impl ServiceAddresses {
         })
     }
 
-    fn fake() -> Self {
+    pub(super) fn fake() -> Self {
         Self {
             pxe_ips: vec![IpAddr::from([127, 0, 0, 1])],
             ntpservers: vec![],

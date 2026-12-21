@@ -264,7 +264,7 @@ mod tests {
         );
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
         let serving = tokio::spawn(serve(listener, app, HEADER_READ_TIMEOUT, async {
-            let _ = shutdown_rx.await;
+            shutdown_rx.await.ok();
         }));
 
         let mut stream = TcpStream::connect(server).await.unwrap();

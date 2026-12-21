@@ -17,6 +17,7 @@ import (
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/firmwareauth"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/operation"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/secret"
+	taskmanager "github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/manager"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/operations"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/devicetypes"
 	pb "github.com/NVIDIA/infra-controller/rest-api/flow/pkg/proto/v1"
@@ -187,10 +188,12 @@ func TestFlowServerImpl_UpgradeFirmwareDeviceCredentials(t *testing.T) {
 		direct     bool
 		subTargets []string
 		code       codes.Code
+		reusePower bool
 	}{
-		{"encrypted submission", true, nil, codes.OK},
-		{"routing required", false, nil, codes.InvalidArgument},
-		{"mixed DPU rejected", true, []string{"bmc", "dpu"}, codes.InvalidArgument},
+		{"encrypted submission", true, nil, codes.OK, false},
+		{"same-tray power credentials use their own authenticated purpose", true, nil, codes.OK, true},
+		{"routing required", false, nil, codes.InvalidArgument, false},
+		{"mixed DPU rejected", true, []string{"bmc", "dpu"}, codes.InvalidArgument, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cipher := newServiceTestCipher(t)
@@ -199,6 +202,7 @@ func TestFlowServerImpl_UpgradeFirmwareDeviceCredentials(t *testing.T) {
 			_, err := server.UpgradeFirmware(context.Background(), &pb.UpgradeFirmwareRequest{
 				TargetSpec:             &pb.OperationTargetSpec{Targets: &pb.OperationTargetSpec_Components{Components: &pb.ComponentTargets{Targets: []*pb.ComponentTarget{{Identifier: &pb.ComponentTarget_Id{Id: &pb.UUID{Id: uuid.NewString()}}}}}}},
 				OverrideReadinessCheck: tc.direct, SubTargets: tc.subTargets, DeviceCredentialOverrides: credentials,
+				ReuseCredentialsForTargetPower: tc.reusePower,
 			})
 			require.Equal(t, tc.code, status.Code(err))
 			if tc.code != codes.OK {
@@ -211,6 +215,20 @@ func TestFlowServerImpl_UpgradeFirmwareDeviceCredentials(t *testing.T) {
 			got, err := firmwareauth.DecryptDeviceCredentials(cipher, info.DeviceCredentials)
 			require.NoError(t, err)
 			require.Equal(t, "device-secret", got.GetBmc().GetPassword())
+			if !tc.reusePower {
+				require.Nil(t, info.PostFirmwarePowerCredentials)
+				return
+			}
+			got, err = firmwareauth.DecryptPowerDeviceCredentials(cipher, info.PostFirmwarePowerCredentials)
+			require.NoError(t, err)
+			require.Equal(t, "device-secret", got.GetBmc().GetPassword())
+			_, err = firmwareauth.DecryptPowerDeviceCredentials(cipher, info.DeviceCredentials)
+			require.Error(t, err)
+
 		})
 	}
+}
+
+func (*firmwareTaskManager) PreviewTask(context.Context, *operation.Request) ([]taskmanager.TaskPreview, error) {
+	return nil, nil
 }

@@ -1,0 +1,178 @@
+== lldpd version
+1.0.16
+
+== lldpcli show neighbors -f json0: two uplinks, the ToR named dc1-tor-01 with ifname port ids
+{
+  "lldp": [
+    {
+      "interface": [
+        {
+          "name": "p0",
+          "via": "LLDP",
+          "rid": "1",
+          "age": "0 day, 00:00:08",
+          "chassis": [
+            {
+              "id": [
+                {
+                  "type": "mac",
+                  "value": "1e:20:33:fd:ef:b1"
+                }
+              ],
+              "name": [
+                {
+                  "value": "dc1-tor-01"
+                }
+              ],
+              "descr": [
+                {
+                  "value": "Debian GNU/Linux 12 (bookworm) Linux 6.8.0-50-generic #51-Ubuntu SMP PREEMPT_DYNAMIC Sat Nov  9 18:03:35 UTC 2024 aarch64"
+                }
+              ],
+              "mgmt-ip": [
+                {
+                  "value": "fe80::1c20:33ff:fefd:efb1"
+                }
+              ],
+              "mgmt-iface": [
+                {
+                  "value": "2"
+                }
+              ],
+              "capability": [
+                {
+                  "type": "Bridge",
+                  "enabled": false
+                },
+                {
+                  "type": "Router",
+                  "enabled": true
+                },
+                {
+                  "type": "Wlan",
+                  "enabled": false
+                },
+                {
+                  "type": "Station",
+                  "enabled": false
+                }
+              ]
+            }
+          ],
+          "port": [
+            {
+              "id": [
+                {
+                  "type": "ifname",
+                  "value": "Ethernet1_1"
+                }
+              ],
+              "descr": [
+                {
+                  "value": "Ethernet1_1"
+                }
+              ],
+              "ttl": [
+                {
+                  "value": "120"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "p1",
+          "via": "LLDP",
+          "rid": "1",
+          "age": "0 day, 00:00:08",
+          "chassis": [
+            {
+              "id": [
+                {
+                  "type": "mac",
+                  "value": "1e:20:33:fd:ef:b1"
+                }
+              ],
+              "name": [
+                {
+                  "value": "dc1-tor-01"
+                }
+              ],
+              "descr": [
+                {
+                  "value": "Debian GNU/Linux 12 (bookworm) Linux 6.8.0-50-generic #51-Ubuntu SMP PREEMPT_DYNAMIC Sat Nov  9 18:03:35 UTC 2024 aarch64"
+                }
+              ],
+              "mgmt-ip": [
+                {
+                  "value": "fe80::1c20:33ff:fefd:efb1"
+                }
+              ],
+              "mgmt-iface": [
+                {
+                  "value": "2"
+                }
+              ],
+              "capability": [
+                {
+                  "type": "Bridge",
+                  "enabled": false
+                },
+                {
+                  "type": "Router",
+                  "enabled": true
+                },
+                {
+                  "type": "Wlan",
+                  "enabled": false
+                },
+                {
+                  "type": "Station",
+                  "enabled": false
+                }
+              ]
+            }
+          ],
+          "port": [
+            {
+              "id": [
+                {
+                  "type": "ifname",
+                  "value": "Ethernet1_2"
+                }
+              ],
+              "descr": [
+                {
+                  "value": "Ethernet1_2"
+                }
+              ],
+              "ttl": [
+                {
+                  "value": "120"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
+
+== lldpcli show neighbors -f json0: no neighbour
+{
+  "lldp": [
+    {
+      
+    }
+  ]
+}
+
+== ip -j link show dev eth0: an uplink that is up
+[{"ifindex":279,"link_index":280,"ifname":"eth0","flags":["BROADCAST","MULTICAST","UP","LOWER_UP"],"mtu":1500,"qdisc":"noqueue","operstate":"UP","linkmode":"DEFAULT","group":"default","link_type":"ether","address":"02:42:ac:12:00:03","broadcast":"ff:ff:ff:ff:ff:ff","link_netnsid":0}]
+
+== ip -j link show dev np0: a link that is down
+[{"ifindex":2,"ifname":"np0","flags":["BROADCAST","NOARP"],"mtu":1500,"qdisc":"noop","operstate":"DOWN","linkmode":"DEFAULT","group":"default","txqlen":1000,"link_type":"ether","address":"26:4f:43:ed:d8:7c","broadcast":"ff:ff:ff:ff:ff:ff"}]
+
+== ip -j link show dev p9: no such device
+Device "p9" does not exist.

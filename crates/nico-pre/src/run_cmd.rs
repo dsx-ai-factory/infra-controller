@@ -90,7 +90,7 @@ pub(crate) fn execute(
     let stdin = match stdin_value(args, cwd, env) {
         Ok(stdin) => stdin,
         Err(why) => {
-            let _ = writeln!(err, "nico-pre: {why}");
+            writeln!(err, "nico-pre: {why}").ok();
             return ExitCode::ToolFailure;
         }
     };
@@ -108,20 +108,21 @@ pub(crate) fn execute(
     };
     match runner.run_via(&hops, &argv, stdin.as_ref().map(|s| s.as_bytes())) {
         Ok(output) => {
-            let _ = writeln!(err, "nico-pre: ran {}", output.command_line);
+            writeln!(err, "nico-pre: ran {}", output.command_line).ok();
             // The command's bytes, as they came. A failed write is a tool failure: the output
             // was lost, whatever the command's own status says.
             let wrote_out = out.write_all(&output.stdout).and_then(|()| out.flush());
             let wrote_err = err.write_all(&output.stderr);
             if output.truncated {
-                let _ = writeln!(
+                writeln!(
                     err,
                     "nico-pre: the output may be incomplete (cut at the size limit, or still being written when the command ended)"
-                );
+                )
+                .ok();
             }
-            let _ = writeln!(err, "nico-pre: exit status {}", output.status);
+            writeln!(err, "nico-pre: exit status {}", output.status).ok();
             if let Err(why) = wrote_out.and(wrote_err) {
-                let _ = writeln!(err, "nico-pre: could not write the command's output: {why}");
+                writeln!(err, "nico-pre: could not write the command's output: {why}").ok();
                 ExitCode::ToolFailure
             } else if output.status == 0 {
                 ExitCode::Pass
@@ -130,7 +131,7 @@ pub(crate) fn execute(
             }
         }
         Err(why) => {
-            let _ = writeln!(err, "nico-pre: could not run the command: {why}");
+            writeln!(err, "nico-pre: could not run the command: {why}").ok();
             ExitCode::ToolFailure
         }
     }

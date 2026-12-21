@@ -233,13 +233,17 @@ pub async fn trigger_host_reprovisioning_request(
     Ok(())
 }
 
-/// Creates a reprovisioning request only when
-/// `host_reprovisioning_requested IS NULL`. Pending and started requests both
-/// prevent this write.
+/// Queues automatic host reprovisioning when the host request is absent and
+/// idle NIC work has yet to reserve the host. The UPDATE rechecks both fields
+/// on the locked row after a concurrent DPU/NIC claim commits.
 ///
-/// Returns `false` if the machine is missing or already has a request, leaving
-/// its request and completion flag unchanged. The caller owns the transaction
-/// and must commit an applied request.
+/// Returns `false` for a missing or occupied host. Only an applied request
+/// clears the completion flag, and the caller must commit it.
+///
+/// # Arguments
+/// * `txn` - Admission transaction that retains the host lock for an applied request.
+/// * `initiator` - Request source saved for the controller.
+/// * `machine_id` - Host selected by firmware discovery.
 pub async fn try_trigger_host_reprovisioning_request(
     txn: &mut PgConnection,
     initiator: &str,
@@ -255,6 +259,7 @@ pub async fn try_trigger_host_reprovisioning_request(
     let query = r#"UPDATE machines
         SET host_reprovisioning_requested = $2, update_complete = false
         WHERE id = $1 AND host_reprovisioning_requested IS NULL
+          AND nic_firmware_baseline->'idle_update'->>'state' IS DISTINCT FROM 'started'
         RETURNING id"#;
     let updated = sqlx::query_as::<_, HostMachineId>(query)
         .bind(machine_id)

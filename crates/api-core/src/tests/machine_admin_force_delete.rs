@@ -42,7 +42,6 @@ use common::api_fixtures::dpu::create_dpu_machine;
 use common::api_fixtures::host::host_discover_dhcp;
 use common::api_fixtures::ib_partition::{DEFAULT_TENANT, create_ib_partition};
 use common::api_fixtures::instance::{create_instance_with_ib_config, seed_service_vpc_endpoint};
-use common::api_fixtures::tpm_attestation::EK_CERT_SERIALIZED;
 use common::api_fixtures::vpc::create_vpc;
 use common::api_fixtures::{
     TestEnv, TestEnvOverrides, create_managed_host, create_managed_host_multi_dpu,
@@ -79,6 +78,7 @@ use tonic::Request;
 
 use crate::api::Api;
 use crate::attestation as attest;
+use crate::test_support::tpm::TEST_TPM;
 use crate::tests::common;
 use crate::tests::common::resource_pool::RemotePoolFixture;
 use crate::tests::dpf::phase_observation;
@@ -494,7 +494,7 @@ async fn test_admin_force_delete_dpu_and_host_by_host_machine_id(pool: sqlx::PgP
     let mut txn = env.pool.txn_begin().await.unwrap();
 
     // create entry in ek_cert_verification_status table
-    let ek_cert = TpmEkCertificate::from(EK_CERT_SERIALIZED.to_vec());
+    let ek_cert = TpmEkCertificate::from(TEST_TPM.ek_cert().to_vec());
 
     attest::match_insert_new_ek_cert_status_against_ca(&mut txn, &ek_cert, &host_machine_id)
         .await
@@ -4113,6 +4113,8 @@ mod machine_preparation {
 
     use super::*;
     use crate::tests::common::api_fixtures::TestManagedHost;
+    use crate::tests::common::api_fixtures::instance::single_interface_network_config;
+    use crate::tests::common::rpc_builder::InstanceConfigExt;
 
     const COMPLETION: Duration = Duration::from_secs(15);
     const STRONG_WAIT: &str = "SELECT id FROM machines WHERE id = $1 FOR UPDATE";
@@ -4205,6 +4207,60 @@ mod machine_preparation {
             network_configured_with_health(env, dpu, None).await;
         }
         (host, instance)
+    }
+
+    /// Seed an allocated `Assigned/Ready` host and acknowledge its Tenant network
+    /// configuration through the DPU report without provisioning the Instance.
+    async fn allocated_with_tenant_network(
+        env: &TestEnv,
+        segment: NetworkSegmentId,
+    ) -> (TestManagedHost, InstanceId) {
+        let host = create_managed_host(env).await;
+        let instance_id = env
+            .api
+            .allocate_instance(
+                rpc::forge::InstanceAllocationRequest::builder(false)
+                    .machine_id(host.id)
+                    .config(
+                        rpc::forge::InstanceConfig::default_tenant_and_os()
+                            .network(single_interface_network_config(segment)),
+                    )
+                    .tonic_request(),
+            )
+            .await
+            .expect("allocate the fixture Instance")
+            .into_inner()
+            .id
+            .expect("allocated Instance has an ID");
+
+        let mut setup = env.pool.begin().await.unwrap();
+        let (mut tenant, network_config_version) =
+            db::machine::get_network_config(setup.as_mut(), &host.id)
+                .await
+                .expect("load the allocated host's network configuration")
+                .take();
+        tenant.use_admin_network = Some(false);
+        assert_eq!(
+            db::machine::try_update_network_config(
+                setup.as_mut(),
+                &host.id,
+                network_config_version,
+                &tenant,
+            )
+            .await
+            .expect("request Tenant networking"),
+            db::ConditionalWrite::Applied(()),
+        );
+        let ready = ManagedHostState::Assigned {
+            instance_state: InstanceState::Ready,
+        };
+        db::machine::update_state(setup.as_mut(), &host.id, &ready)
+            .await
+            .expect("set the allocated host to Assigned/Ready");
+        setup.commit().await.unwrap();
+        host.network_configured(env).await;
+
+        (host, instance_id)
     }
 
     async fn gate_write(
@@ -5223,16 +5279,8 @@ mod machine_preparation {
             Schedule::DiscoveryFirst,
             Schedule::QueriedDpuReplaced,
         ] {
-            let (host, instance_id) = assigned(&env, segment).await;
+            let (host, instance_id) = allocated_with_tenant_network(&env, segment).await;
             let original = host.dpu_ids[0];
-            let before = host.snapshot(&mut env.db_reader()).await;
-            let link = before
-                .host_snapshot
-                .status
-                .interfaces
-                .iter()
-                .find(|interface| interface.attached_dpu_machine_id == Some(original))
-                .unwrap();
             let standalone = env.managed_host_config();
             let replacement = create_dpu_machine(&env, &standalone).await;
             // Site exploration also creates a predicted host. Detach that
@@ -5247,6 +5295,36 @@ mod machine_preparation {
             .await
             .unwrap();
             assert_eq!(detached.rows_affected(), 1);
+            let before = host.snapshot(&mut env.db_reader()).await;
+            assert_eq!(
+                before.managed_state,
+                ManagedHostState::Assigned {
+                    instance_state: InstanceState::Ready,
+                }
+            );
+            assert!(!before.use_admin_network());
+            assert!(before.managed_host_network_config_version_synced());
+            let instance = before
+                .instance
+                .as_ref()
+                .expect("load the allocated Instance");
+            assert_eq!(instance.id, instance_id);
+            assert!(instance.deleted.is_none());
+            assert_eq!(
+                instance
+                    .observations
+                    .network
+                    .get(&original)
+                    .map(|observation| observation.config_version),
+                Some(instance.network_config_version)
+            );
+            let link = before
+                .host_snapshot
+                .status
+                .interfaces
+                .iter()
+                .find(|interface| interface.attached_dpu_machine_id == Some(original))
+                .unwrap();
             let mut config = standalone.get_and_assert_single_dpu().clone();
             config.host_mac_address = link.mac_address;
             let oob = dpu_discover_dhcp(&env, &config.oob_mac_address.to_string()).await;
@@ -5301,13 +5379,13 @@ mod machine_preparation {
                         "UPDATE machines SET controller_state_version",
                     )
                     .await;
-                    // Association locks the interface before updating it. Observe
-                    // that first wait while deletion still holds the interface.
+                    // The Preserved guard locks the interface before association.
+                    // Observe that first wait while deletion still holds the row.
                     pending_at(
                         discovery.as_mut(),
                         &env.pool,
                         deleting,
-                        "FROM machine_interfaces WHERE id = $1 FOR NO KEY UPDATE",
+                        "SELECT segment_id FROM machine_interfaces WHERE id = $1 FOR UPDATE",
                     )
                     .await;
                     gate.rollback().await.unwrap();
@@ -5541,22 +5619,42 @@ mod machine_preparation {
             .await
             .try_into()
             .unwrap();
-        for (index, busy) in [
+        let cases = [
             Busy::Instance,
             Busy::BmcPeer,
             Busy::RetainedEndpoint,
             Busy::AttachedUpgrade,
             Busy::TerminatingBmcPeer,
             Busy::TerminatingAttached,
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        ];
+        // Ingestion runs the shared machine controller over every host.
+        // Prepare all hosts first so later ingestion avoids reconciling
+        // earlier cases' terminating Service VPC attachments.
+        let mut allocations = Vec::with_capacity(cases.len());
+        for _ in &cases {
+            allocations.push(allocated_with_tenant_network(&env, segment).await);
+        }
+
+        for ((index, busy), (host, instance_id)) in cases.into_iter().enumerate().zip(allocations) {
             let already_terminating =
                 matches!(busy, Busy::TerminatingBmcPeer | Busy::TerminatingAttached);
-            let (host, instance_id) = assigned(&env, segment).await;
+
             let mut setup = env.pool.begin().await.unwrap();
             let before = host.snapshot(setup.as_mut()).await;
+            assert_eq!(
+                before.managed_state,
+                ManagedHostState::Assigned {
+                    instance_state: InstanceState::Ready,
+                }
+            );
+            assert!(!before.use_admin_network());
+            assert!(before.managed_host_network_config_version_synced());
+            let instance = before
+                .instance
+                .as_ref()
+                .expect("load the allocated Instance");
+            assert_eq!(instance.id, instance_id);
+            assert!(instance.deleted.is_none());
             let peer = if matches!(busy, Busy::Instance) {
                 None
             } else if matches!(busy, Busy::AttachedUpgrade | Busy::TerminatingAttached) {
@@ -6089,20 +6187,67 @@ mod machine_preparation {
                 .is_none()
         );
     }
-    /// The interface writer commits between selection and successful admission,
-    /// without making any row try-lock fail. Both mutable aliases and DPU-to-host
-    /// resolution must reject the old selection and check the new host's consent.
+
+    // Consent refusals read persisted Instance membership and return before
+    // network cleanup, so `assigned`'s progress to `Assigned/Ready` and tenant
+    // network reports are unnecessary. Discover every host before calling this:
+    // discovery's controller iterations would start provisioning earlier allocations.
+    async fn allocate_for_consent(
+        env: &TestEnv,
+        host: &TestManagedHost,
+        segment: NetworkSegmentId,
+    ) {
+        let instance_id = env
+            .api
+            .allocate_instance(
+                rpc::forge::InstanceAllocationRequest::builder(false)
+                    .machine_id(host.id)
+                    .config(
+                        rpc::forge::InstanceConfig::default_tenant_and_os()
+                            .network(single_interface_network_config(segment)),
+                    )
+                    .tonic_request(),
+            )
+            .await
+            .expect("allocate Instance for consent check")
+            .into_inner()
+            .id
+            .expect("allocation returned an Instance ID");
+        let instance = db::instance::find_by_id(&env.pool, instance_id)
+            .await
+            .expect("reload allocated consent Instance")
+            .expect("allocated consent Instance exists");
+        assert_eq!(instance.machine_id, *host.id);
+        assert!(instance.deleted.is_none());
+    }
+
+    /// The interface writer commits during the initial Instance lookup without
+    /// making any row try-lock fail. The MAC consent recheck and the DPU attachment
+    /// recheck must reject the old selection and check the new host's consent.
     #[crate::sqlx_test]
     async fn force_delete_rechecks_selection_after_an_uncontended_admission(pool: sqlx::PgPool) {
         let env = create_test_env(pool).await;
         let segment = env.create_vpc_and_tenant_segment().await;
-        for query_by_mac in [true, false] {
-            let old = if query_by_mac {
-                assigned(&env, segment).await.0
-            } else {
-                create_managed_host(&env).await
-            };
-            let (new, _) = assigned(&env, segment).await;
+        // Discovery runs controller iterations over all managed hosts. Finish it
+        // before allocating so those iterations cannot start provisioning.
+        let cases = [
+            (
+                true,
+                create_managed_host(&env).await,
+                create_managed_host(&env).await,
+            ),
+            (
+                false,
+                create_managed_host(&env).await,
+                create_managed_host(&env).await,
+            ),
+        ];
+        for (query_by_mac, old, new) in cases {
+            // The MAC case needs an Instance on `old` to reach its consent recheck.
+            if query_by_mac {
+                allocate_for_consent(&env, &old, segment).await;
+            }
+            allocate_for_consent(&env, &new, segment).await;
             let mut read = env.pool.begin().await.unwrap();
             let snapshot = old.snapshot(read.as_mut()).await;
             let link = snapshot
@@ -6126,6 +6271,17 @@ mod machine_preparation {
                 new.dpu_ids[0].into(),
             ];
             let before = histories(&env.pool, &ids).await;
+            for (host, has_instance) in [(&old, query_by_mac), (&new, true)] {
+                assert_eq!(
+                    db::instance::find_id_by_machine_id(&env.pool, &host.id)
+                        .await
+                        .unwrap()
+                        .is_some(),
+                    has_instance,
+                    "Instance membership for {}",
+                    host.id
+                );
+            }
             let mut gate = env.pool.begin().await.unwrap();
             sqlx::query("LOCK TABLE instances IN ACCESS EXCLUSIVE MODE")
                 .execute(gate.as_mut())
@@ -6168,12 +6324,18 @@ mod machine_preparation {
     async fn force_delete_rechecks_dpu_address_after_consent_read(pool: sqlx::PgPool) {
         let env = create_test_env(pool).await;
         let segment = env.create_vpc_and_tenant_segment().await;
-        // Seed both cases before moving an address used by fixture discovery.
+        // Finish discovery before allocation or moving a DPU address used by discovery.
         let unassigned = create_managed_host(&env).await;
-        let (with_instance, _) = assigned(&env, segment).await;
-        let (first_target, _) = assigned(&env, segment).await;
-        let (second_target, _) = assigned(&env, segment).await;
-        for (old, new) in [(unassigned, first_target), (with_instance, second_target)] {
+        let with_instance = create_managed_host(&env).await;
+        let first_target = create_managed_host(&env).await;
+        let second_target = create_managed_host(&env).await;
+        for host in [&with_instance, &first_target, &second_target] {
+            allocate_for_consent(&env, host, segment).await;
+        }
+        for (old, new, has_instance) in [
+            (unassigned, first_target, false),
+            (with_instance, second_target, true),
+        ] {
             let (old_interface, address): (MachineInterfaceId, IpAddr) = sqlx::query_as(
                 "SELECT i.id, a.address FROM machine_interfaces i
                  JOIN machine_interface_addresses a ON a.interface_id = i.id
@@ -6207,6 +6369,17 @@ mod machine_preparation {
                     .id,
                 old.dpu_ids[0].into()
             );
+            for (host, expected) in [(&old, has_instance), (&new, true)] {
+                assert_eq!(
+                    db::instance::find_id_by_machine_id(&env.pool, &host.id)
+                        .await
+                        .unwrap()
+                        .is_some(),
+                    expected,
+                    "Instance membership for {}",
+                    host.id
+                );
+            }
             let mut gate = env.pool.begin().await.unwrap();
             sqlx::query("LOCK TABLE instances IN ACCESS EXCLUSIVE MODE")
                 .execute(gate.as_mut())
@@ -6467,7 +6640,7 @@ mod machine_preparation {
         request.set_timeout(Duration::from_secs(300));
         let delete = maybe_done(api.admin_force_delete_machine(request));
         tokio::pin!(delete);
-        pending_at(
+        let delete_pid = pending_at(
             delete.as_mut(),
             &env.pool,
             pid,
@@ -6493,17 +6666,25 @@ mod machine_preparation {
         assert_eq!(healthy, 1);
         assert_eq!(histories(&env.pool, &ids).await, before);
         gate.rollback().await.unwrap();
-        timeout(
-            COMPLETION,
-            db::machine::wait_for_force_delete_lock(
-                &env.pool,
-                &db::machine::ForceDeleteLock::Machine(host.id.into()),
-                COMPLETION,
-            ),
-        )
+        // PostgreSQL releases row locks before advisory locks during abort.
+        // The discarded session must exit before checking all its locks.
+        timeout(COMPLETION, async {
+            loop {
+                let exited: bool = sqlx::query_scalar(
+                    "SELECT NOT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1)",
+                )
+                .bind(delete_pid)
+                .fetch_one(&env.pool)
+                .await
+                .unwrap();
+                if exited {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
         .await
-        .unwrap()
-        .unwrap();
+        .expect("cancelled preparation backend must exit");
         remove_gate(&env.pool).await;
         let saved = db::machine::find_one(&env.pool, &host.id, Default::default())
             .await

@@ -75,8 +75,8 @@ extraEnv: {}
 
 # New settings are passed as environment variables so older images ignore them.
 authorization:
-  # -- AUDIT logs unauthorized issuance; ENFORCE rejects it after rollout verification.
-  mode: AUDIT
+  # -- ENFORCE rejects unauthorized issuance; AUDIT logs it and issues anyway.
+  mode: ENFORCE
   # -- Empty generates the default Site Manager URI in the release namespace.
   # Override when Site Manager has a different name, namespace, or client URI.
   allowedIdentities: []

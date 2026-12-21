@@ -170,11 +170,12 @@ pub(crate) async fn run_grpc_server(
 // ServerConfig without a default crypto provider. So we have to make our own rustls::ServerConfig
 // and pass that to RustlsConfig::from.
 fn make_rustls_server_config() -> eyre::Result<ServerConfig> {
-    let certs =
-        rustls_pemfile::certs(&mut TLS_CERT.to_vec().as_ref()).collect::<Result<Vec<_>, _>>()?;
+    let mut cert_pem = TLS_CERT;
+    let certs = rustls_pemfile::certs(&mut cert_pem).collect::<Result<Vec<_>, _>>()?;
 
     // Check the entire PEM file for the key in case it is not first section
-    let key = rustls_pemfile::read_all(&mut TLS_KEY.to_vec().as_ref())
+    let mut key_pem = TLS_KEY;
+    let key = rustls_pemfile::read_all(&mut key_pem)
         .collect::<Result<Vec<_>, _>>()?
         .into_iter()
         .filter_map(|i| match i {
@@ -185,7 +186,7 @@ fn make_rustls_server_config() -> eyre::Result<ServerConfig> {
         })
         .map(|data| PrivateKeyDer::try_from(data).map_err(|s| eyre::eyre!("{s}")))
         .next()
-        .ok_or(eyre::eyre!("no keys in key file"))??;
+        .ok_or_else(|| eyre::eyre!("no keys in key file"))??;
 
     let mut server_config = ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),

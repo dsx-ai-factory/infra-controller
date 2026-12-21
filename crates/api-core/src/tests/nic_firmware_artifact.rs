@@ -191,7 +191,18 @@ async fn request(
 async fn settled(router: &Router, host: HostMachineId, uri: &str) -> Response {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let response = request(router, Some(principal(host)), Method::GET, uri).await;
+            let mut response = request(router, Some(principal(host)), Method::GET, uri).await;
+            if response.status() == StatusCode::SERVICE_UNAVAILABLE {
+                let (parts, body) = response.into_parts();
+                let body = to_bytes(body, 1024).await.expect("artifact retry response");
+                // Queued preparations keep admission until the cache owner reaps
+                // them. A fast polling caller can temporarily exhaust all slots.
+                if body == "firmware service is busy" {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
+                response = Response::from_parts(parts, Body::from(body));
+            }
             if response.status() != StatusCode::ACCEPTED {
                 return response;
             }
@@ -202,6 +213,33 @@ async fn settled(router: &Router, host: HostMachineId, uri: &str) -> Response {
     })
     .await
     .expect("artifact publication completed")
+}
+
+/// Fetch the active target image as its authenticated host, starting with an empty cache.
+///
+/// # Arguments
+/// * `pool` - Database holding the operation admitted by the real update manager.
+/// * `host` - Scout identity authorized to fetch its saved target.
+/// * `operation` - Operation containing the requested image digest and operation ID.
+pub(super) async fn fetch_admitted_image(
+    pool: &PgPool,
+    host: HostMachineId,
+    operation: &NicFirmwareOperation,
+) -> StatusCode {
+    let cache = cache(64);
+    let app = router(pool.clone(), cache.cache.clone(), cache.cancel.clone());
+    let digest = &operation
+        .current_target()
+        .unwrap()
+        .resolution
+        .entry
+        .image
+        .sha256;
+    let status = settled(&app, host, &uri(operation, digest, "image"))
+        .await
+        .status();
+    cache.finish().await;
+    status
 }
 
 async fn ready(router: &Router, host: HostMachineId, uri: &str) -> Response {

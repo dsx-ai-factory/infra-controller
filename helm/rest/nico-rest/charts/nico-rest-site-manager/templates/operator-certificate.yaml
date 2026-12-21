@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+{{- if .Values.operatorCertificate.enabled }}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ .Values.operatorCertificate.secretName }}
+  namespace: {{ include "nico-rest-site-manager.namespace" . }}
+spec:
+  secretName: {{ .Values.operatorCertificate.secretName }}
+  duration: {{ .Values.operatorCertificate.duration }}
+  renewBefore: {{ .Values.operatorCertificate.renewBefore }}
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  usages:
+    - client auth
+  uris:
+    - {{ include "nico-rest-site-manager.operatorIdentity" . | quote }}
+  issuerRef:
+    {{- toYaml (.Values.operatorCertificate.issuerRef | default .Values.global.certificate.issuerRef) | nindent 4 }}
+{{- end }}

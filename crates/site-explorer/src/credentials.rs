@@ -16,13 +16,17 @@
  */
 
 use std::sync::Arc;
+use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use carbide_secrets::credentials::{
     BmcCredentialType, CredentialKey, CredentialManager, CredentialType, Credentials,
 };
 use futures_util::future::BoxFuture;
 use mac_address::MacAddress;
 use model::site_explorer::EndpointExplorationError;
+
+pub(super) const BMC_AUTH_RETRY_DURATION: Duration = Duration::from_secs(3);
 
 /// A site-wide BMC root password and the rotation version it belongs to.
 /// Load once per exploration pass and reuse both values through ingestion and fallback.
@@ -41,6 +45,19 @@ pub type SiteWideBmcPasswordLoader<'a> = Box<
         + Send
         + 'a,
 >;
+
+/// One periodic plan's root credential lookup for a BMC MAC. A successful
+/// Vault write replaces the value so later probes of its aliases can reuse it.
+/// Reading or replacing the value does not serialize probes.
+pub type PlannedBmcRootCredentials = ArcSwap<Result<Credentials, EndpointExplorationError>>;
+
+/// Credential inputs for one endpoint probe.
+pub struct EndpointCredentials<'a> {
+    /// Periodic probes reuse the plan's lookup. Ad-hoc probes load on demand.
+    pub planned_root: Option<&'a PlannedBmcRootCredentials>,
+    /// Called only if initialization needs the site-wide password.
+    pub load_sitewide: SiteWideBmcPasswordLoader<'a>,
+}
 
 pub(super) fn get_bmc_root_credential_key(bmc_mac_address: MacAddress) -> CredentialKey {
     CredentialKey::BmcCredentials {

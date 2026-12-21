@@ -2039,6 +2039,11 @@ fn not_allocatable_error(
         }
         NotAllocatableReason::MaintenanceMode => CarbideError::MaintenanceMode,
         NotAllocatableReason::HealthAlert(_) => CarbideError::UnhealthyHost,
+        NotAllocatableReason::DpuNetworkConfigNotApplied => {
+            CarbideError::FailedPrecondition(format!(
+                "machine {machine_id} has a DPU that has not applied the current network configuration; retry after it has been applied"
+            ))
+        }
     }
 }
 
@@ -2278,6 +2283,7 @@ pub(crate) async fn batch_allocate_instances(
                 NotAllocatableReason::PendingBootConfiguration
                     | NotAllocatableReason::DpuReprovisioningStarted
                     | NotAllocatableReason::PendingDecommission
+                    | NotAllocatableReason::DpuNetworkConfigNotApplied
             ) {
                 tracing::info!(
                     %machine_id,
@@ -2876,6 +2882,10 @@ pub(crate) async fn batch_allocate_instances(
         db::instance::nic_firmware::persist(txn.as_mut(), instance_id, &snapshot).await?;
     }
 
+    // The allocation owns these Machine rows. A queued idle update never
+    // becomes this tenant's preparation or survives to replay after release.
+    db::nic_firmware::idle::withdraw_pending(&mut txn, &machine_ids).await?;
+
     // ==== Phase 9: Load final instances ====
     let final_instances = db::instance::find_by_machine_ids(&mut txn, &machine_ids).await?;
     let mut final_instance_map: HashMap<_, _> = final_instances
@@ -3240,7 +3250,12 @@ pub(crate) fn allocate_spx_port_mac(
                         "SPX interface has no functional planes",
                     );
                     return Err(CarbideError::InvalidArgument(format!(
-                        "SPX interface {} has no functional planes",
+                        "SPX interface {} has no functional planes. \
+                         use nico-admin-cli spx-maintenance --machine-id <mid> show \
+                         to display the maintenance status of the planes. \
+                         use nico-admin-cli spx-maintenance --machine-id <mid> \
+                         multiplane rail <rail> plane <plane> off \
+                         to take a plane out of maintenance",
                         spx_interface.id,
                     )));
                 }
@@ -3403,6 +3418,18 @@ mod tests {
         MachineSpxMultiplaneStatus { interfaces }
     }
 
+    /// Admission's rejection of an Astra card with no plane proven out of maintenance.
+    fn no_functional_planes_error(interface_id: DpaInterfaceId) -> String {
+        format!(
+            "SPX interface {interface_id} has no functional planes. \
+             use nico-admin-cli spx-maintenance --machine-id <mid> show \
+             to display the maintenance status of the planes. \
+             use nico-admin-cli spx-maintenance --machine-id <mid> \
+             multiplane rail <rail> plane <plane> off \
+             to take a plane out of maintenance"
+        )
+    }
+
     /// An Astra card is usable only while one of its four planes is out of
     /// maintenance, so a host whose planes are all drained must be rejected
     /// instead of binding attachments to hardware that cannot carry traffic.
@@ -3454,7 +3481,7 @@ mod tests {
             .map(|card| astra_plane_name(card * 4 + 3))
             .collect::<Vec<_>>();
 
-        let drained = format!("SPX interface {first_bound} has no functional planes");
+        let drained = no_functional_planes_error(first_bound);
         check_cases(
             [
                 Case {
@@ -3536,7 +3563,7 @@ mod tests {
             Some(astra_multiplane_status(revision, &every_plane));
         // Attachments bind highest index first, so the last card fails first.
         let first_bound = snapshot.dpa_interface_snapshots.last().unwrap().id;
-        let drained = format!("SPX interface {first_bound} has no functional planes");
+        let drained = no_functional_planes_error(first_bound);
 
         check_cases(
             [
@@ -3642,10 +3669,7 @@ mod tests {
         else {
             panic!("an undeclared astra card must not bind");
         };
-        assert_eq!(
-            message,
-            format!("SPX interface {first_bound} has no functional planes")
-        );
+        assert_eq!(message, no_functional_planes_error(first_bound));
     }
 
     /// Legacy Astra inventory registers indexed `CX_n` locators and declares no
@@ -4460,6 +4484,13 @@ mod tests {
                     input: NotAllocatableReason::DpuReprovisioningStarted,
                     expect: Yields(format!(
                         "machine {machine_id} has started DPU reprovisioning; retry after it has completed"
+                    )),
+                },
+                Case {
+                    scenario: "unapplied DPU network configuration requires acknowledgement",
+                    input: NotAllocatableReason::DpuNetworkConfigNotApplied,
+                    expect: Yields(format!(
+                        "machine {machine_id} has a DPU that has not applied the current network configuration; retry after it has been applied"
                     )),
                 },
             ],

@@ -164,7 +164,7 @@ fn replacement_has_effective_host_bmc(
 /// `legacy_bmc_patch_fields` keeps old patch behavior unless the caller
 /// supplies a `HostBmc` replacement or an explicit legacy override.
 ///
-/// `Dynamic` and `Retained` use an empty address as an explicit clear. A
+/// `Dynamic`, `Retained`, and `Preserved` use an empty address as an explicit clear. A
 /// missing protobuf string cannot express that on a full update because it also
 /// means the legacy flag was omitted.
 fn legacy_bmc_patch_fields(
@@ -179,7 +179,9 @@ fn legacy_bmc_patch_fields(
     let clears_fixed_ip = bmc_ip_allocation_override.is_some_and(|allocation| {
         matches!(
             allocation,
-            rpc::BmcIpAllocationType::Dynamic | rpc::BmcIpAllocationType::Retained
+            rpc::BmcIpAllocationType::Dynamic
+                | rpc::BmcIpAllocationType::Retained
+                | rpc::BmcIpAllocationType::Preserved
         )
     });
 
@@ -708,6 +710,7 @@ impl ApiClient {
                 switch_ids: vec![switch_id],
                 start_time: None,
                 end_time: None,
+                ..Default::default()
             })
             .await?;
 
@@ -728,6 +731,7 @@ impl ApiClient {
                 power_shelf_ids: vec![power_shelf_id],
                 start_time: None,
                 end_time: None,
+                ..Default::default()
             })
             .await?;
 
@@ -808,6 +812,7 @@ impl ApiClient {
                 machine_ids: vec![machine_id],
                 start_time: None,
                 end_time: None,
+                ..Default::default()
             })
             .await?;
 
@@ -1276,6 +1281,7 @@ impl ApiClient {
             (Some(mac), None) => {
                 self.0
                     .get_expected_machine(rpc::ExpectedMachineRequest {
+                        allow_delete_with_actual_inventory: false,
                         bmc_mac_address: mac.to_string(),
                         id: None,
                     })
@@ -1402,10 +1408,12 @@ impl ApiClient {
                 ));
             }
             (_, Some(id)) => ::rpc::forge::ExpectedMachineRequest {
+                allow_delete_with_actual_inventory: false,
                 bmc_mac_address: String::new(),
                 id: Some(::rpc::common::Uuid { value: id }),
             },
             (Some(mac), None) => ::rpc::forge::ExpectedMachineRequest {
+                allow_delete_with_actual_inventory: false,
                 bmc_mac_address: mac.to_string(),
                 id: None,
             },
@@ -1505,6 +1513,7 @@ impl ApiClient {
     pub(crate) async fn replace_all_expected_machines(
         &self,
         expected_machine_list: Vec<ExpectedMachineJson>,
+        allow_delete_with_actual_inventory: bool,
     ) -> Result<(), CarbideCliError> {
         let request = rpc::ExpectedMachineList {
             expected_machines: expected_machine_list
@@ -1546,9 +1555,14 @@ impl ApiClient {
                     server_name: machine.server_name,
                 })
                 .collect(),
+            allow_delete_with_actual_inventory,
         };
 
-        Ok(self.0.replace_all_expected_machines(request).await?)
+        Ok(self
+            .0
+            .replace_all_expected_machines(request)
+            .await
+            .wrap_err("replace expected machine inventory")?)
     }
 
     pub(crate) async fn replace_all_expected_power_shelves(
@@ -2824,13 +2838,14 @@ impl ApiClient {
         version: String,
         metadata: Option<rpc::Metadata>,
         network_security_group_id: Option<String>,
+        default_nvlink_logical_partition_id: Option<carbide_uuid::nvlink::NvLinkLogicalPartitionId>,
     ) -> CarbideCliResult<rpc::Vpc> {
         let request = rpc::VpcUpdateRequest {
             id: Some(vpc_id),
             if_version_match: Some(version),
             metadata,
             network_security_group_id,
-            default_nvlink_logical_partition_id: None,
+            default_nvlink_logical_partition_id,
             routing_profile_overrides: None,
             power_resource_group: None,
         };
@@ -3752,6 +3767,18 @@ mod tests {
                     expect: LegacyBmcPatchFields {
                         bmc_ip_address: Some(String::new()),
                         bmc_ip_allocation: Some(LegacyAllocation::Retained as i32),
+                    },
+                },
+                Check {
+                    scenario: "an explicit preserved policy clears the compatibility address",
+                    input: LegacyBmcPatchCase {
+                        bmc_ip_address_override: None,
+                        bmc_ip_allocation_override: Some(LegacyAllocation::Preserved),
+                        replacement_interfaces: None,
+                    },
+                    expect: LegacyBmcPatchFields {
+                        bmc_ip_address: Some(String::new()),
+                        bmc_ip_allocation: Some(LegacyAllocation::Preserved as i32),
                     },
                 },
                 Check {

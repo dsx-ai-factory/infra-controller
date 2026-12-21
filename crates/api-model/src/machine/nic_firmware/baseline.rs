@@ -29,14 +29,16 @@ use config_version::ConfigVersion;
 use mac_address::MacAddress;
 use serde::{Deserialize, Serialize};
 
+use super::idle::NicFirmwareIdleUpdate;
 use super::initial::{InitialNicFirmwareStage, merge_verified_card_selectors};
 use super::{NicFirmwareLockdownStep, NicFirmwareTarget};
 use crate::nic_firmware::{
     NicFirmwareArtifact, NicFirmwareCardSelector, NicFirmwareHardware, NicFirmwareProfileId,
 };
 
-/// Approval survives a profile edit or PCI move. A write keeps the old image
-/// available for restoration but no longer certifies what is running.
+/// Approval survives a profile edit or PCI move. A write retains the old image
+/// as evidence but no longer certifies what is running. A new release flash uses
+/// the current selection, with no historical-image fallback.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NicFirmwareBaseline {
@@ -47,9 +49,14 @@ pub struct NicFirmwareBaseline {
     pub writes: Vec<NicFirmwareWrite>,
     /// Matching inventory accepted before the controller finished restoring lockdown.
     pub restoring: Option<NicFirmwareVerification>,
-    /// Where initial NIC preparation resumes across platform setup and rediscovery.
+    /// NIC readiness obligations retained across ingestion, release and rediscovery,
+    /// including unresolved writes while new updates are disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_preparation: Option<InitialNicFirmwareStage>,
+    /// Pending read-only preparation, or a reserved maintenance window retained
+    /// through NIC firmware verification and rediscovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_update: Option<NicFirmwareIdleUpdate>,
 }
 
 /// One whole-host collection already checked against the operation's frozen targets.
@@ -291,6 +298,33 @@ impl NicFirmwareWrite {
 }
 
 impl NicFirmwareBaseline {
+    /// A combined DPU window can give up its slot before the NIC admission
+    /// records a target. Legacy writes from this window enroll their own cards,
+    /// while older, unrelated writes stay in the baseline for their original owner.
+    pub fn is_unsubmitted_idle_check(&self) -> bool {
+        matches!(self.idle_update, Some(NicFirmwareIdleUpdate::Started))
+            && matches!(
+                &self.initial_preparation,
+                Some(InitialNicFirmwareStage::Requalifying { cards, submitted })
+                    if cards.is_empty() && submitted.is_empty()
+            )
+            && self.restoring.is_none()
+    }
+
+    /// An empty post-DPU check can return to Ready, including after boot configuration
+    /// saved an empty approval list while this reservation still owned its first NIC write.
+    ///
+    /// # Arguments
+    /// * `first_dpf_write` - Whether the saved first-write marker matches the current reservation.
+    pub fn can_yield_dpf_check(&self, first_dpf_write: bool) -> bool {
+        self.is_unsubmitted_idle_check()
+            || (first_dpf_write
+                && matches!(self.idle_update, Some(NicFirmwareIdleUpdate::Started))
+                && self.restoring.is_none()
+                && matches!(&self.initial_preparation,
+                    Some(InitialNicFirmwareStage::Checked { cards }) if cards.is_empty()))
+    }
+
     /// Refresh current firmware under its observed identity without retiring a
     /// historical alias or clearing an earlier firmware write.
     pub fn remember_current(&mut self, cards: impl IntoIterator<Item = VerifiedNicFirmware>) {
@@ -504,6 +538,17 @@ impl NicFirmwareBaseline {
             .map(|card| (card.identity.clone(), hardware(&card.firmware)))
             .collect();
         for (identity, pair) in identities {
+            // A legacy handout during release or rediscovery can invalidate a
+            // card after enrollment. Add only this handout's affected cards;
+            // ordinary ingestion must not import unrelated historical writes.
+            if let Some(
+                InitialNicFirmwareStage::Requalifying { cards, .. }
+                | InitialNicFirmwareStage::Checked { cards },
+            ) = &mut self.initial_preparation
+                && !cards.contains(&identity)
+            {
+                cards.push(identity.clone());
+            }
             self.record_write(identity, &pair, None);
         }
     }
@@ -739,6 +784,46 @@ impl NicFirmwareBaseline {
 mod tests {
     use super::*;
 
+    /// A later legacy handout extends an enrolled check with its affected cards,
+    /// without enrolling ordinary discovery or importing older unrelated writes.
+    #[test]
+    fn legacy_handout_retains_cards_only_in_an_enrolled_check() {
+        let card = crate::test_support::nic_firmware::verified_card("cx7", "ConnectX-7");
+        let other = crate::test_support::nic_firmware::verified_card("other", "BlueField-3");
+        let mut baseline = NicFirmwareBaseline {
+            cards: vec![card.clone(), other.clone()],
+            ..Default::default()
+        };
+        baseline.record_submission("older", &other.identity, &other.firmware, &[]);
+        let record = |stage| {
+            let mut baseline = baseline.clone();
+            baseline.initial_preparation = stage;
+            baseline.record_cx7_write();
+            assert_eq!(baseline.writes.len(), 2);
+            baseline.initial_preparation
+        };
+        carbide_test_support::value_scenarios!(record:
+            "unenrolled legacy behavior" {
+                // Disabled release does not acquire a new check from a handout.
+                None => None,
+                // Ordinary ingestion preserves its unselected historical writes.
+                Some(InitialNicFirmwareStage::Discovery)
+                    => Some(InitialNicFirmwareStage::Discovery),
+            }
+            "retained readiness obligations" {
+                // Keep another target's submission; add only the newly written CX7.
+                Some(InitialNicFirmwareStage::Requalifying {
+                    cards: vec![], submitted: vec![other.identity.clone()],
+                }) => Some(InitialNicFirmwareStage::Requalifying {
+                    cards: vec![card.identity.clone()], submitted: vec![other.identity.clone()],
+                }),
+                // A repeated handout cannot duplicate an already checked card.
+                Some(InitialNicFirmwareStage::Checked { cards: vec![card.identity.clone()] })
+                    => Some(InitialNicFirmwareStage::Checked { cards: vec![card.identity] }),
+            }
+        );
+    }
+
     /// A current version read refreshes its own record, but cannot discharge an
     /// earlier write or replace a card saved under another observed identity.
     #[test]
@@ -917,6 +1002,7 @@ mod tests {
         let legacy = serde_json::json!({"cards": [], "writes": [], "restoring": null});
         let mut baseline: NicFirmwareBaseline = serde_json::from_value(legacy.clone()).unwrap();
         assert_eq!(baseline.initial_preparation, None);
+        assert_eq!(baseline.idle_update, None);
         assert_eq!(serde_json::to_value(&baseline).unwrap(), legacy);
 
         // Rediscovery must retain the physical card from this update across a process restart.

@@ -61,14 +61,17 @@ For per-pool sizing formulas (servers, DPUs, VPCs, instance types), see [Network
 
 ### 1.1 Loopback Address Pools
 
-NICo defines two named loopback pools in the `[pools.<name>]` section of `siteConfig`:
+NICo defines two named loopback pools using `[pools.<name>]` tables. Prefer the
+file selected by `initial_objects_file`; legacy tables in `siteConfig` remain
+accepted with deprecation warnings. See [Resource Pool Backends](../configuration/resource-pool-backends.md)
+for configuration sources and Helm mounts.
 
 | Pool name | Allocation unit | Required | Purpose |
 |---|---|---|---|
 | `lo-ip` | One IP per managed DPU | Yes | DPU loopback advertised over BGP; VTEP address for the VXLAN underlay; BGP peer identifier |
-| `vpc-dpu-lo` | One IP per (VPC, DPU) pair | When `fnn.use_vpc_vrf_loopback` is enabled | Loopback in the VPC’s VRF for Admin, tenant, and active service interfaces. See [allocation and retention](../manuals/networking/ip_resource_pools.md#vpc-dpu-lo--vpc-dpu-loopback-ips) |
+| `vpc-dpu-lo` | One IP per (VPC, DPU) pair | When `fnn.use_vpc_vrf_loopback` is enabled | Loopback in the VPC’s VRF for Admin, tenant, and active Service VPC interfaces. See [allocation and retention](../manuals/networking/ip_resource_pools.md#vpc-dpu-lo--vpc-dpu-loopback-ips) |
 
-Define each pool with either a `prefix` or one or more `ranges`. Providing both, or neither, prevents the API server from starting.
+When defining new inventory, supply either a `prefix` or one or more `ranges`. An empty ranges list counts as absent. See [definition validation](../manuals/networking/ip_resource_pools.md#pool-definition-structure) for existing-pool behavior.
 
 ```toml
 [pools.lo-ip]
@@ -82,7 +85,7 @@ ranges = [
 ]
 ```
 
-For pool semantics, runtime inspection (`admin-cli resource-pool list`), and the `grow` operation, see [IP Resource Pools](../manuals/networking/ip_resource_pools.md).
+For pool semantics, runtime inspection (`nico-admin-cli resource-pool list`), and the `grow` operation, see [IP Resource Pools](../manuals/networking/ip_resource_pools.md).
 
 > **Note:** Tenant workload IPs (the addresses an instance sees on its NICs) are not managed through these pools.
 
@@ -347,6 +350,8 @@ DHCPv6 for relay-facing physical networks is opt-in and uses a separate Kea6 wor
   for the removal-history support boundary.
 - Vendor class (option 60) determines whether the client is a PXE/iPXE/BlueField boot client, which influences the boot options returned.
 
+This per-request `discover_dhcp` flow describes the site Kea service. The DPU-local DHCPv6 server that serves tenant hosts does not allocate through `discover_dhcp`. The agent receives the precomputed stateful binding or SLAAC prefix, interface fully qualified domain name (FQDN), DHCPv6 server preference, and any tenant DHCP Option Set values in `GetManagedHostNetworkConfig`. It combines them with startup-discovered DNS and NTP service addresses and fixed lifetimes (3,600-second preferred and 7,200-second valid, hardcoded in `crates/agent/src/dhcp.rs`) when configuring its local server. While Core includes a DHCP Option Set with IPv6 DNS servers in that response, those servers replace the startup-discovered list in option 23. Core omits the set in some instance states, including discovery-image boot and reprovisioning, even while the host uses tenant networking. Routed FNN tenant IPv6 addressing, router advertisement (RA) flags, DNS delivery, and exclusions are documented in [DPU Configuration](../dpu-management/dpu_configuration.md#tenant-ipv6-addressing-and-router-advertisements).
+
 The hook callouts (`lease4_select` and `lease4_renew`) overwrite the lease that Kea would have selected — `yiaddr`, valid lifetime, and DHCP options are replaced with the values `nico-api` produced, and the hook can return `SKIP` to cancel Kea's own lease assignment and database write. The result is written to Kea's memfile (`kea-leases4.csv`), but the authoritative record lives in `nico-api`. From an operator perspective this means:
 
 - The state-of-truth for every lease lives in `nico-api`'s database, not in Kea's lease file.
@@ -385,7 +390,7 @@ as `192.0.2.0/24` for IPv4 or `2001:db8:1::/64` for IPv6. An IPv4-only segment
 has one IPv4 prefix; an IPv6-only segment has one IPv6 prefix. A dual-stack
 segment has one prefix of each address family.
 
-Forge Native Networking (FNN) admin networks support IPv4-only, dual-stack, and
+[FNN](../glossary.md#fnn) admin networks support IPv4-only, dual-stack, and
 IPv6-only prefixes. Without FNN, an `admin` segment requires an IPv4 prefix and
 gateway. Before configuring IPv6-only admin networking, deploy Core and
 DPU-agent builds containing [PR #7651](https://github.com/dsx-ai-factory/infra-controller/pull/7651),
@@ -541,7 +546,7 @@ To configure these flows:
    reachable from bare-metal hosts. This list is informational and is passed
    through to agents; it does not change how `nico-dhcp` itself serves leases.
    May be left as `[]`.
-1. **Set `ntp_servers`** in `siteConfig` to your IPv4 NTP server IPs. NICo uses this list to configure BMC NTP through Redfish during pre-ingestion, includes it in `DiscoverDhcp` responses, and passes it to DPU agents for DHCPv4 option 42.
+1. **Set `ntp_servers`** in `siteConfig` to your NTP server IP addresses (IPv4 or IPv6). NICo uses this list to configure BMC NTP through Redfish during pre-ingestion, includes IPv4 entries in `DiscoverDhcp` responses, and passes both families to DPU agents for DHCP NTP options. NICo sends the list to BMCs in configured order, and some BMCs keep only the first entries (two on HPE iLO and AMI, three on Dell), so list the preferred servers first. Whether a BMC accepts an IPv6 NTP server depends on its firmware.
 
 The values that `nico-dhcp` returns in DHCP options (nameservers, NTP servers, next-server, boot file, etc.) are sourced from:
 
@@ -549,7 +554,7 @@ The values that `nico-dhcp` returns in DHCP options (nameservers, NTP servers, n
 - Set `nico-dhcp.config.kea.hookParameters.nameservers` to the IPv4 VIP of the `unbound.nico` recursive resolver or the IPv4 address of another recursive resolver that can resolve site and service names. Refer to [DNS Configuration](#3-dns-configuration).
 - The per-segment definitions in `siteConfig` `[networks.<name>]` blocks — gateway, MTU, additional routes.
 
-The DPU-local DHCP server evaluates NTP precedence independently for each address family. Valid site-configured addresses replace service-discovered addresses only for the same family. When a family has no valid site-configured address, its service-discovered fallback is retained. Because `siteConfig.ntp_servers` accepts IPv4 addresses, it overrides DHCPv4 option 42 without suppressing service-discovered IPv6 servers advertised through DHCPv6 option 56.
+The DPU-local DHCP server evaluates NTP precedence independently for each address family. Valid site-configured addresses replace service-discovered addresses only for the same family. When a family has no valid site-configured address, its service-discovered fallback is retained. Site-configured IPv4 addresses override DHCPv4 option 42, and site-configured IPv6 addresses override DHCPv6 option 56 on the DPU-local DHCP server without suppressing unconfigured fallbacks. DPU agents without IPv6 `ntp_servers` support ignore IPv6 entries and keep using the `carbide-ntp.forge` AAAA records for option 56, so keep those records until every DPU agent is updated.
 
 #### Configure NTP for DHCP Clients
 
@@ -561,13 +566,13 @@ The chart defaults `nico-ntp.externalService.enabled` to `false`. The supplied [
 Configure NTP for the DHCP server that answers each client.
 
 - **Relay-facing Kea DHCPv4.** Kea uses the IPv4 NTP addresses in `siteConfig.ntp_servers` for option 42.
-  If the site list is empty, set `nico-dhcp.config.kea.hookParameters.ntpServer` to one or more
+  If the site list has no IPv4 address, set `nico-dhcp.config.kea.hookParameters.ntpServer` to one or more
   reachable IPv4 NTP addresses, separated by commas. The chart writes the fallback to both
   `nico-ntpserver` and `carbide-ntpserver`. The Kea hook reads `carbide-ntpserver`.
 - **Relay-facing Kea DHCPv6.** When `nico-dhcp.dhcp.v6Enabled` is `true`, set `nico-dhcp.dhcp.v6NtpServers` to a comma-separated list of reachable IPv6 NTP addresses to advertise in option 56. Leave the value empty to omit option 56. Refer to [Deploy DHCPv6](dhcpv6-deployment.md).
-- **DPU-local DHCP.** The DPU agent resolves `carbide-ntp.forge` at startup. If your deployed agent has custom source changes, confirm the exact hostname it queries. Provide A records for the IPv4 fallback and AAAA records for the IPv6 fallback, pointing to reachable NTP addresses. The DPU-local DHCP server advertises these fallback addresses to managed hosts in options 42 and 56, respectively. Refer to [NICo DNS Service Endpoints](#33-nico-dns-service-endpoints).
+- **DPU-local DHCP.** The DPU agent resolves `carbide-ntp.forge` at startup. If your deployed agent has custom source changes, confirm the exact hostname it queries. Provide A records for the IPv4 fallback and AAAA records for the IPv6 fallback, pointing to reachable NTP addresses. The DPU-local DHCP server advertises these fallback addresses to managed hosts in options 42 and 56, respectively, for each family that has no valid entry in `siteConfig.ntp_servers`. Refer to [NICo DNS Service Endpoints](#33-nico-dns-service-endpoints).
 
-Set `siteConfig.ntp_servers` to the reachable IPv4 NTP addresses you want to use. During pre-ingestion, NICo attempts to set those servers on host BMCs through Redfish. After three failed attempts, NICo logs a warning and runs the initial pre-ingestion checks.
+Set `siteConfig.ntp_servers` to the reachable IPv4 or IPv6 NTP addresses you want to use. During pre-ingestion, NICo attempts to set those servers on host BMCs through Redfish. After three failed attempts, NICo logs a warning and runs the initial pre-ingestion checks.
 </Note>
 
 ### 2.3 How to Verify DHCP Is Working
@@ -682,7 +687,7 @@ Use the following records for the hostnames queried by your deployed components:
 | `carbide-api.forge` (default) or `nico-api.nico` (rebranded image) | 443 | `nico-api` external LoadBalancer VIP | NICo gRPC API | Partly - there is no `NICO_API_URL` setting. Stock DPU agents use `carbide-api.forge` unless the interface is on the static-assignments segment and `external_api_url` is set; see [DNS Service Endpoints](../configuration/dns-service-endpoints.md) |
 | `carbide-pxe.forge` (stock) or `nico-pxe.nico` (rebranded image) | 80 | `nico-pxe` LoadBalancer VIP | iPXE scripts, cloud-init, internal APT, and the legacy bootstrap-CA endpoint | The DNS record remains fixed for general consumers. Stock DPU agents resolve `carbide-pxe.forge` at startup and stop if it does not resolve. DPF can separately configure bootstrap CA acquisition through a complete URL override or mounted Secret or ConfigMap. Non-DPF boot instructions include `pxe_uri`. Other consumers retain the compatibility hostname. |
 | `carbide-static-pxe.forge` (stock fallback) | 80 | `nico-pxe` VIP in the reference Helm deployment, or a site-specific asset server | Full Scout filesystem and update checks | **Yes, at boot.** Refer to [Scout Static Boot Asset Server](../configuration/dns-service-endpoints.md#nico-static-pxenico---static-boot-asset-server) for full-image and update URL selection. |
-| `carbide-ntp.forge` | 123 | Reachable `nico-ntp` VIPs or site NTP servers (A for IPv4, AAAA for IPv6) | NTP fallback for DPU-local DHCP | Configure DNS records for the hostname compiled into the agent. An AAAA record enables DPU-local DHCPv6 to advertise NTP in option 56. Refer to [NTP Service](../configuration/dns-service-endpoints.md#carbide-ntpforge--nico-ntpnico---ntp-service). |
+| `carbide-ntp.forge` | 123 | Reachable `nico-ntp` VIPs or site NTP servers (A for IPv4, AAAA for IPv6) | Per-family NTP fallback for DPU-local DHCP when that family has no valid `siteConfig.ntp_servers` entry | Configure DNS records for the hostname compiled into the agent. When `siteConfig.ntp_servers` has no IPv6 address, an AAAA record enables DPU-local DHCPv6 to advertise NTP in option 56. Refer to [NTP Service](../configuration/dns-service-endpoints.md#carbide-ntpforge--nico-ntpnico---ntp-service). |
 | `unbound.nico` | 53 | `unbound` LoadBalancer VIP | Recursive DNS resolver | Yes — the resolver address itself is distributed via DHCP option 6 |
 | `otel-receiver.forge` (default) | 443 | OTel receiver VIP on the site controller | OTLP ingestion endpoint for DPU otel-collector sidecars | Yes — set in the otel-collector configuration YAML and re-deployed |
 
@@ -800,7 +805,8 @@ for name in carbide-api.forge carbide-pxe.forge carbide-static-pxe.forge \
     printf "%-30s -> %s\n" "$name" "$(dig +short "$name" @<UNBOUND_VIP> || echo 'FAILED')"
 done
 
-# Stock agent: A is the DPU-local IPv4 fallback; AAAA supplies DPU-local option 56.
+# Stock agent: DNS supplies DPU-local NTP fallback for families without a site-configured address.
+# A supplies the IPv4 fallback; AAAA supplies the DHCPv6 option-56 fallback.
 dig +short A carbide-ntp.forge @<UNBOUND_VIP>
 dig +short AAAA carbide-ntp.forge @<UNBOUND_VIP>
 ```
@@ -809,10 +815,11 @@ NTP is checked separately because stock agents query the exact
 `carbide-ntp.forge` name. Do not derive it by replacing only the TLD. If the
 deployed agent has custom source changes, confirm the hostname it queries and
 use that exact name in both commands. The loop checks A records; for IPv6 Scout
-endpoints, check AAAA records for the selected hostname instead. For dual-stack
-NTP service through DPU-local DHCP, the explicit AAAA query must also return
-at least one address. Otherwise, the DPU-local server has no DNS-discovered
-IPv6 NTP address to advertise through DHCPv6 option 56.
+endpoints, check AAAA records for the selected hostname instead. When
+`siteConfig.ntp_servers` has no valid IPv6 entry and you need dual-stack NTP
+service through DPU-local DHCP, the explicit AAAA query must also return at
+least one address. Otherwise, the DPU-local server has no IPv6 NTP address to
+advertise through DHCPv6 option 56.
 A `FAILED` or empty result for a required record type needs investigation:
 check resolver reachability and the hostname's authoritative records or
 forwarding configuration. Custom Scout hostnames do not necessarily use
@@ -907,7 +914,7 @@ expanding the rollout to the rest of the fleet:
       without managed DPUs.
 - [ ] `initial_domain_name` set in `siteConfig`.
 - [ ] `dhcp_servers` set in `siteConfig` (or left as `[]`).
-- [ ] Reachable IPv4 addresses set in `siteConfig.ntp_servers` if NICo should configure host BMC NTP during pre-ingestion.
+- [ ] Reachable IPv4 or IPv6 addresses set in `siteConfig.ntp_servers` if NICo should configure host BMC NTP during pre-ingestion.
 - [ ] For relay-facing Kea DHCPv4, reachable IPv4 NTP addresses set in `siteConfig.ntp_servers` or in the `nico-dhcp.config.kea.hookParameters.ntpServer` fallback. For DPU-local DHCPv4, use `siteConfig.ntp_servers` or A records for the hostname queried by the deployed agent.
 - [ ] For relay-facing Kea DHCPv6 that advertises NTP, reachable IPv6 addresses set in `nico-dhcp.dhcp.v6NtpServers`. For DPU-local DHCPv6 that advertises NTP, the hostname queried by the deployed agent has AAAA records for reachable IPv6 NTP addresses.
 - [ ] `expected_machines.json` uploaded for every host; a Fixed `host_bmc`
@@ -946,7 +953,7 @@ When every item is checked, proceed to [Ingesting Hosts](ingesting-hosts.md).
 
 - [Network Prerequisites](../getting-started/prerequisites/network.md) — VNI/ASN/IPv4 sizing, BGP/EVPN, route targets, switch configuration.
 - [BMC and Out-of-Band Setup](../getting-started/prerequisites/bmc-oob-setup.md) — physical management networks, DHCP relay setup, BMC credentials.
-- [IP Resource Pools](../manuals/networking/ip_resource_pools.md) — `lo-ip` / `vpc-dpu-lo` semantics, sizing, `admin-cli resource-pool grow`.
+- [IP Resource Pools](../manuals/networking/ip_resource_pools.md) — `lo-ip` / `vpc-dpu-lo` semantics, sizing, `nico-admin-cli resource-pool grow`.
 - [Quick Start Guide](../getting-started/quick-start.md) — the install flow that consumes the configuration described here.
 - [Reference Installation](../getting-started/installation-options/reference-install.md) — pointers to the manual, manifest-level install and troubleshooting references.
 - [Ingesting Hosts](ingesting-hosts.md) — `expected_machines.json` schema and upload commands.

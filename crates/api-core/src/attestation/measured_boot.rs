@@ -25,10 +25,9 @@ use carbide_machine_controller::{MeasuringOutcome, handle_measuring_state};
 use carbide_uuid::machine::MachineId;
 use carbide_uuid::measured_boot::MeasurementReportId;
 use chrono::Utc;
-use db::db_read::DbReader;
+use db::db_read::AsDbReader;
 use model::machine::MeasuringState;
-use pkcs1::LineEnding;
-use rsa::pkcs1::EncodeRsaPublicKey;
+use rsa::pkcs1::{EncodeRsaPublicKey, LineEnding};
 use sqlx::PgConnection;
 use temp_dir::TempDir;
 
@@ -141,7 +140,7 @@ pub(crate) fn verify_quote_state(
 }
 
 pub(crate) fn cli_make_cred(
-    pub_key: rsa::RsaPublicKey,
+    pub_key: rsa::PublicKey,
     ak_name_serialized: &Vec<u8>,
     session_key: &[u8],
 ) -> Result<(Vec<u8>, Vec<u8>), CarbideError> {
@@ -327,7 +326,7 @@ pub(crate) async fn compare_pub_key_against_cert(
     txn: &mut PgConnection,
     machine_id: &MachineId,
     ek_pub: &[u8],
-) -> CarbideResult<(bool, rsa::RsaPublicKey)> {
+) -> CarbideResult<(bool, rsa::PublicKey)> {
     let tpm_ek_cert = get_ek_cert_by_machine_id(txn, machine_id).await?;
     #[cfg(feature = "linux-build")]
     {
@@ -339,14 +338,11 @@ pub(crate) async fn compare_pub_key_against_cert(
     }
 }
 
-pub(crate) async fn has_passed_attestation<DB>(
+pub(crate) async fn has_passed_attestation<DB: AsDbReader>(
     db: &mut DB,
     machine_id: &MachineId,
     report_id: &MeasurementReportId,
-) -> CarbideResult<bool>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> CarbideResult<bool> {
     let measuring_outcome = handle_measuring_state(
         &MeasuringState::WaitingForMeasurements,
         machine_id,
@@ -363,7 +359,9 @@ where
     }
 
     // Read the report ID and passing state from the same latest journal entry.
-    let current = db::measured_boot::journal::get_latest_for_machine_id(db, *machine_id).await?;
+    let current =
+        db::measured_boot::journal::get_latest_for_machine_id(db.as_db_reader(), *machine_id)
+            .await?;
     Ok(current.is_some_and(|entry| {
         entry.report_id == *report_id
             && entry.state == ::measured_boot::records::MeasurementMachineState::Measured
@@ -379,7 +377,7 @@ fn attestation_unsupported_error() -> CarbideError {
 pub(crate) mod linux_build {
     use asn1_rs::FromDer;
     use model::hardware_info::TpmEkCertificate;
-    use rsa::{BigUint, RsaPublicKey};
+    use rsa::{BoxedUint, PublicKey as RsaPublicKey};
     use sha2::Digest;
     use tss_esapi::structures::Signature::RsaPss;
     use tss_esapi::structures::{Attest, AttestInfo, Public, Signature};
@@ -387,7 +385,6 @@ pub(crate) mod linux_build {
     use x509_parser::certificate::X509Certificate;
     use x509_parser::public_key::PublicKey as x509_parser_pub_key;
 
-    use crate::attestation::digest_crate_shim::Sha256LegacyDigestShim;
     use crate::errors::{CarbideError, CarbideResult};
 
     const RSA_PUBKEY_EXPONENT: u32 = 65537u32;
@@ -420,7 +417,7 @@ pub(crate) mod linux_build {
     pub(crate) fn do_compare_pub_key_against_cert(
         tpm_ek_cert: &TpmEkCertificate,
         ek_pub: &[u8],
-    ) -> CarbideResult<(bool, rsa::RsaPublicKey)> {
+    ) -> CarbideResult<(bool, rsa::PublicKey)> {
         // compare the pub key and the cert
 
         let cert = X509Certificate::from_der(tpm_ek_cert.as_bytes())
@@ -443,11 +440,9 @@ pub(crate) mod linux_build {
         };
 
         // now, we construct the actual public key from the modulus and exponent
-        let modulus = BigUint::from_bytes_be(ek_cert_modulus);
-        let exponent: BigUint = BigUint::from(RSA_PUBKEY_EXPONENT);
+        let modulus = BoxedUint::from_be_slice_vartime(ek_cert_modulus);
+        let exponent: BoxedUint = BoxedUint::from(RSA_PUBKEY_EXPONENT);
 
-        // pub_key_cert has a different type from pub_key_cert_data, even though their type names
-        // actually do coincide!
         let pub_key_cert = RsaPublicKey::new(modulus, exponent).map_err(|e| {
             CarbideError::AttestBindKeyError(format!(
                 "could not create RsaPublicKey from EK cert: {e}"
@@ -468,8 +463,8 @@ pub(crate) mod linux_build {
         };
 
         // now, we construct the actual public key from the modulus and exponent
-        let modulus = BigUint::from_bytes_be(unique.value());
-        let exponent: BigUint = BigUint::from(RSA_PUBKEY_EXPONENT);
+        let modulus = BoxedUint::from_be_slice_vartime(unique.value());
+        let exponent: BoxedUint = BoxedUint::from(RSA_PUBKEY_EXPONENT);
 
         let pub_key_ek = RsaPublicKey::new(modulus, exponent).map_err(|e| {
             CarbideError::AttestBindKeyError(format!(
@@ -500,8 +495,8 @@ pub(crate) mod linux_build {
         };
 
         // now, we construct the actual public key from the modulus and exponent
-        let modulus = BigUint::from_bytes_be(unique.value());
-        let exponent: BigUint = BigUint::from(RSA_PUBKEY_EXPONENT);
+        let modulus = BoxedUint::from_be_slice_vartime(unique.value());
+        let exponent: BoxedUint = BoxedUint::from(RSA_PUBKEY_EXPONENT);
 
         let pub_key = RsaPublicKey::new(modulus, exponent).map_err(|e| {
             CarbideError::AttestQuoteError(format!("could not create RsaPublicKey: {e}"))
@@ -517,7 +512,7 @@ pub(crate) mod linux_build {
         };
 
         match pub_key.verify(
-            rsa::Pss::new::<Sha256LegacyDigestShim>(),
+            rsa::Pss::<sha2::Sha256>::new(),
             &attest_hash,
             rsa_signature.signature().value(),
         ) {

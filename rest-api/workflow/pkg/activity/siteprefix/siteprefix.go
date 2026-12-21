@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"strings"
 	"unicode"
@@ -199,8 +200,9 @@ func (manager ManageSitePrefix) UpdateSitePrefixesInDB(ctx context.Context, site
 				}
 				tenantID = &tenants[0].ID
 			}
+			createdOrRestored := false
 			if block == nil {
-				block, err = manager.createOrUpdateSitePrefixFromSite(ctx, tx, lockedSite, prefix, tenantID)
+				block, createdOrRestored, err = manager.createOrUpdateSitePrefixFromSite(ctx, tx, lockedSite, prefix, tenantID)
 				if err != nil {
 					return nil, err
 				}
@@ -219,8 +221,19 @@ func (manager ManageSitePrefix) UpdateSitePrefixesInDB(ctx context.Context, site
 				}
 			}
 
-			// REST owns metadata after creation, including on adopted and restored
-			// roots. Only lifecycle changes produce writes and status details.
+			// REST owns names and descriptions after creation, including on adopted and
+			// restored roots, and labels on Managed blocks. Tenant blocks send their labels
+			// to Core on create and update, so their labels follow Core. A row written since
+			// the Site collected this inventory may hold labels just set through the API, which
+			// this snapshot would revert, so it waits for the next inventory.
+			if !block.Managed && (createdOrRestored || !lockedSite.IsTimeWithinStaleInventoryThreshold(block.Updated)) {
+				block, err = manager.updateIPBlockLabelsFromSitePrefix(ctx, tx, block, prefix)
+				if err != nil {
+					return nil, err
+				}
+			}
+
+			// Only lifecycle changes produce status details.
 			status := getSitePrefixStatus(prefix.Status.LifecycleState)
 			if !block.Managed && block.Status == cdbm.IPBlockStatusDeleting {
 				status = cdbm.IPBlockStatusDeleting
@@ -340,6 +353,21 @@ func (manager ManageSitePrefix) UpdateSitePrefixesInDB(ctx context.Context, site
 	return ctx.Err()
 }
 
+// updateIPBlockLabelsFromSitePrefix replaces the IP Block labels with the labels Core reports
+// for its SitePrefix. Absent Core labels clear them.
+func (manager ManageSitePrefix) updateIPBlockLabelsFromSitePrefix(ctx context.Context, tx *cdb.Tx, block *cdbm.IPBlock, prefix *corev1.SitePrefix) (*cdbm.IPBlock, error) {
+	var labels cdbm.Labels
+	labels.FromProto(prefix.Metadata.GetLabels())
+	if maps.Equal(block.Labels, labels) {
+		return block, nil
+	}
+	// The DAO does not write nil labels, so an empty map clears them.
+	if labels == nil {
+		labels = cdbm.Labels{}
+	}
+	return cdbm.NewIPBlockDAO(manager.dbSession).Update(ctx, tx, cdbm.IPBlockUpdateInput{IPBlockID: block.ID, Labels: labels})
+}
+
 func (manager ManageSitePrefix) updateIPBlockStatusInDB(ctx context.Context, tx *cdb.Tx, block *cdbm.IPBlock, status, message string) (*cdbm.IPBlock, error) {
 	if block.Status == status {
 		return block, nil
@@ -401,9 +429,11 @@ func (manager ManageSitePrefix) deleteSiteFabricIPBlockIfUnallocated(ctx context
 }
 
 // createOrUpdateSitePrefixFromSite creates, adopts, or restores the IP Block for
-// a validated SitePrefix whose ID has no active IP Block. It returns a nil block
-// without an error when it skips the SitePrefix. The caller must hold the Site
-// fabric and Site row locks, and applies lifecycle changes in the same transaction.
+// a validated SitePrefix whose ID had no active IP Block in the inventory snapshot.
+// It returns a nil block without an error when it skips the SitePrefix, and reports
+// whether it wrote the row, which is false for an active row another writer created.
+// The caller must hold the Site fabric and Site row locks, and applies lifecycle
+// changes in the same transaction.
 //
 // Adoption links an existing unlinked root with the same CIDR, keeping its REST
 // ID, IPAM entry, and Allocations. Restoration undeletes the same IP Block and
@@ -411,7 +441,7 @@ func (manager ManageSitePrefix) deleteSiteFabricIPBlockIfUnallocated(ctx context
 // while Core reports it as Deleting, and a Tenant block also stays deleted if this
 // inventory may predate its deletion. An operator prefix reported as Deleting is
 // not created if there is no root to adopt. This never removes IP Blocks or infers absence.
-func (manager ManageSitePrefix) createOrUpdateSitePrefixFromSite(ctx context.Context, tx *cdb.Tx, site *cdbm.Site, prefix *corev1.SitePrefix, tenantID *uuid.UUID) (*cdbm.IPBlock, error) {
+func (manager ManageSitePrefix) createOrUpdateSitePrefixFromSite(ctx context.Context, tx *cdb.Tx, site *cdbm.Site, prefix *corev1.SitePrefix, tenantID *uuid.UUID) (*cdbm.IPBlock, bool, error) {
 	id := uuid.MustParse(prefix.GetId().GetValue()) // validated before the transaction
 	cidr := netip.MustParsePrefix(prefix.Config.Prefix)
 	routingType := cdbm.GetSiteFabricIPBlockRoutingType(cidr)
@@ -426,7 +456,7 @@ func (manager ManageSitePrefix) createOrUpdateSitePrefixFromSite(ctx context.Con
 		SitePrefixIDs: []uuid.UUID{id}, IncludeDeleted: true,
 	}, paginator.PageInput{Limit: cutil.GetPtr(paginator.TotalLimit)}, nil)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	var existingBlock *cdbm.IPBlock
 	if len(matches) > 0 {
@@ -437,29 +467,29 @@ func (manager ManageSitePrefix) createOrUpdateSitePrefixFromSite(ctx context.Con
 	if existingBlock != nil {
 		err := validateIPBlockMatchesSitePrefix(existingBlock, site, prefix, tenantID)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if existingBlock.Deleted == nil {
 			block, err := dao.GetByIDForUpdate(ctx, tx, existingBlock.ID)
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			// Another inventory may have marked this tenant-created IP Block Deleting after the page snapshot.
 			if block.TenantID != nil && block.Status == cdbm.IPBlockStatusDeleting {
-				return nil, nil
+				return nil, false, nil
 			}
-			return block, nil
+			return block, false, nil
 		}
 		// REST soft-deleted this block while Core still reports its SitePrefix ID.
 		if prefix.Status.LifecycleState == corev1.SitePrefixLifecycleState_SITE_PREFIX_LIFECYCLE_STATE_DELETING {
 			logger.Info().Msg("Skipping retired SitePrefix still reported as Deleting")
-			return nil, nil
+			return nil, false, nil
 		}
 		// As with SpectrumX inventory, a tenant-created IP Block's recent deletion may postdate
 		// the snapshot. A later inventory can recover it if Core still reports it.
 		if tenantID != nil && site.IsTimeWithinStaleInventoryThreshold(*existingBlock.Deleted) {
 			logger.Info().Msg("Not restoring tenant SitePrefix deleted more recently than the inventory interval")
-			return nil, nil
+			return nil, false, nil
 		}
 	}
 	name := prefix.Metadata.Name
@@ -472,7 +502,7 @@ func (manager ManageSitePrefix) createOrUpdateSitePrefixFromSite(ctx context.Con
 		roots, _, err := dao.GetAll(ctx, tx, cdbm.IPBlockFilterInput{SiteIDs: []uuid.UUID{site.ID}, ExcludeDerived: true},
 			paginator.PageInput{Limit: cutil.GetPtr(paginator.TotalLimit)}, nil)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		var exact []cdbm.IPBlock
 		rootNames := make(map[string]bool, len(roots))
@@ -480,47 +510,48 @@ func (manager ManageSitePrefix) createOrUpdateSitePrefixFromSite(ctx context.Con
 			rootNames[root.Name] = true
 			other, err := netip.ParsePrefix(fmt.Sprintf("%s/%d", root.Prefix, root.PrefixLength))
 			if err != nil {
-				return nil, invalidSitePrefixTemporalApplicationError("existing operator IP Block %s has an invalid prefix", root.ID)
+				return nil, false, invalidSitePrefixTemporalApplicationError("existing operator IP Block %s has an invalid prefix", root.ID)
 			}
 			if other.Masked() == cidr {
 				exact = append(exact, root)
 			} else if other.Overlaps(cidr) {
-				return nil, invalidSitePrefixTemporalApplicationError("operator SitePrefix %s overlaps an existing root", id)
+				return nil, false, invalidSitePrefixTemporalApplicationError("operator SitePrefix %s overlaps an existing root", id)
 			}
 		}
 		if len(exact) > 1 {
-			return nil, invalidSitePrefixTemporalApplicationError("operator SitePrefix %s has ambiguous adoption candidates", id)
+			return nil, false, invalidSitePrefixTemporalApplicationError("operator SitePrefix %s has ambiguous adoption candidates", id)
 		}
 		if len(exact) == 1 {
 			candidate, err := dao.GetByIDForUpdate(ctx, tx, exact[0].ID)
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			err = validateIPBlockMatchesSitePrefix(candidate, site, prefix, tenantID)
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			if candidate.SitePrefixID != nil {
-				return nil, invalidSitePrefixTemporalApplicationError("operator SitePrefix %s matches root %s, which is already linked to SitePrefix %s", id, candidate.ID, *candidate.SitePrefixID)
+				return nil, false, invalidSitePrefixTemporalApplicationError("operator SitePrefix %s matches root %s, which is already linked to SitePrefix %s", id, candidate.ID, *candidate.SitePrefixID)
 			}
 			if existingBlock != nil {
-				return nil, invalidSitePrefixTemporalApplicationError("operator SitePrefix %s belongs to deleted IP Block %s, but root %s now has its prefix", id, existingBlock.ID, candidate.ID)
+				return nil, false, invalidSitePrefixTemporalApplicationError("operator SitePrefix %s belongs to deleted IP Block %s, but root %s now has its prefix", id, existingBlock.ID, candidate.ID)
 			}
-			return dao.LinkSitePrefix(ctx, tx, candidate.ID, id)
+			block, err := dao.LinkSitePrefix(ctx, tx, candidate.ID, id)
+			return block, true, err
 		}
 		if prefix.Status.LifecycleState == corev1.SitePrefixLifecycleState_SITE_PREFIX_LIFECYCLE_STATE_DELETING {
 			logger.Info().Msg("Skipping operator SitePrefix reported as Deleting with no root to adopt")
-			return nil, nil
+			return nil, false, nil
 		}
 		if existingBlock != nil && rootNames[existingBlock.Name] {
-			return nil, invalidSitePrefixTemporalApplicationError("operator SitePrefix %s preserved name %q is already used by another root", id, existingBlock.Name)
+			return nil, false, invalidSitePrefixTemporalApplicationError("operator SitePrefix %s preserved name %q is already used by another root", id, existingBlock.Name)
 		}
 		if existingBlock == nil && rootNames[name] {
 			// Match inventory recovery naming while respecting the IP Block name limit.
 			suffix := fmt.Sprintf("-recovered-%s", id.String()[:8])
 			name = name[:min(len(name), sitePrefixNameMaxLength-len(suffix))] + suffix
 			if rootNames[name] {
-				return nil, invalidSitePrefixTemporalApplicationError("operator SitePrefix %s recovery name %q is already used by another root", id, name)
+				return nil, false, invalidSitePrefixTemporalApplicationError("operator SitePrefix %s recovery name %q is already used by another root", id, name)
 			}
 		}
 	}
@@ -535,13 +566,14 @@ func (manager ManageSitePrefix) createOrUpdateSitePrefixFromSite(ctx context.Con
 		_, err := ipam.CreateIpamEntryForIPBlock(ctx, storage, cidr.Addr().String(), cidr.Bits(),
 			routingType, site.InfrastructureProviderID.String(), site.ID.String())
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
 	if existingBlock != nil {
 		// Restore the soft-deleted IP Block after recreating IPAM for an operator
 		// root, or without IPAM for a tenant block. The caller applies lifecycle.
-		return dao.Clear(ctx, tx, cdbm.IPBlockClearInput{IPBlockID: existingBlock.ID, Deleted: true})
+		block, err := dao.Clear(ctx, tx, cdbm.IPBlockClearInput{IPBlockID: existingBlock.ID, Deleted: true})
+		return block, true, err
 	}
 	status := getSitePrefixStatus(prefix.Status.LifecycleState)
 	var blockID *uuid.UUID
@@ -558,15 +590,15 @@ func (manager ManageSitePrefix) createOrUpdateSitePrefixFromSite(ctx context.Con
 		Status: status, CreatedBy: &site.CreatedBy,
 	})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	_, err = cdbm.NewStatusDetailDAO(manager.dbSession).Create(ctx, tx, cdbm.StatusDetailCreateInput{
 		EntityID: block.ID.String(), Status: status, Message: cutil.GetPtr(sitePrefixInventoryStatusMessage),
 	})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return block, nil
+	return block, true, nil
 }
 
 func validateIPBlockMatchesSitePrefix(block *cdbm.IPBlock, site *cdbm.Site, prefix *corev1.SitePrefix, tenantID *uuid.UUID) error {

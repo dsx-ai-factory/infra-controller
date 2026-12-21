@@ -63,7 +63,7 @@ PostgreSQL container. Its defaults are `postgres:14.4-alpine` on port `30432`.
 | `test-cli-commands` | Tests the public CLI commands in `cli/pkg`; the interactive TUI in `cli/tui` is outside this target |
 | `test-cli` | Tests all packages under `cli/`, including the TUI |
 | `test-sdk-standard` | Tests the nested standard SDK module separately |
-| `test` | Runs its listed targets, including `test-cli`; excludes `test-sdk-standard` |
+| `test` | Runs its listed targets, including `test-cli` and `test-sdk-standard` |
 
 Without mock servers, site-agent component tests retry on a `40s` backoff until
 the `10m` timeout. Run targets that reset the same database tables one at a
@@ -320,6 +320,13 @@ Choose the layer that can expose the regression:
   and TUI history. Redact nested authentication values regardless of field
   naming. Cover affected logging paths; audit redaction alone does not protect
   CLI output.
+- Temporal event history keeps workflow and activity inputs, results, and
+  failure messages readable for the namespace retention period. Treat it like
+  application and audit logs. When a proxied request or response field can carry
+  a credential or a credential-bearing URL, name its top-level protojson field
+  as a secret field: `secretFields` for requests and
+  `common.ExecuteCoreGRPCWithResponseSecrets` for responses. Keep such values
+  out of error messages, workflow IDs, search attributes, and memo.
 
 ## Validation and conversion
 

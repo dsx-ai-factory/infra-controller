@@ -9,7 +9,10 @@
 //! order the way its platform's hardware-verified integration does; these are
 //! the pieces they have in common.
 
-use bmc_platform::{BootInterfaceSelector, DriverOutcome, OpCx, PlatformError};
+use bmc_platform::{
+    BootInterfaceSelector, BootOrderEntry, DriverOutcome, OpCx, PlatformError,
+    matches_http_ipv4_device_path,
+};
 use mac_address::MacAddress;
 use nv_redfish::computer_system::{
     BootOption, BootOptionReference, ComputerSystem, ComputerSystemUpdate,
@@ -35,12 +38,11 @@ pub(crate) fn alias<B: Bmc>(option: &BootOption<B>) -> Option<BootSource> {
     option.raw().alias.flatten()
 }
 
-/// The option's non-empty `UefiDevicePath`, or `None` when omitted or empty.
-pub(crate) fn uefi_device_path<B: Bmc>(option: &BootOption<B>) -> Option<&str> {
+/// Whether the option's UEFI device path is IPv4 HTTP through `mac`.
+pub(crate) fn is_http_ipv4_option_for<B: Bmc>(option: &BootOption<B>, mac: MacAddress) -> bool {
     option
         .uefi_device_path()
-        .map(|path| *path.inner())
-        .filter(|path| !path.is_empty())
+        .is_some_and(|path| matches_http_ipv4_device_path(path.inner(), mac))
 }
 
 /// Whether the option is the one `entry` of a `BootOrder` names, by
@@ -58,6 +60,24 @@ pub(crate) fn boot_order<B: Bmc>(system: &ComputerSystem<B>) -> Vec<String> {
         .into_iter()
         .map(|reference| reference.inner().to_string())
         .collect()
+}
+
+/// `order` with each entry resolved to the boot option it names. Boot options
+/// that cannot be read, as `unreadable` judges the error, leave every entry
+/// unresolved rather than losing the order; an empty order reads none.
+pub(crate) async fn resolved_boot_order<B: Bmc>(
+    cx: &OpCx<'_, B>,
+    order: &[String],
+    unreadable: impl Fn(&PlatformError) -> bool,
+) -> Result<Vec<BootOrderEntry>, PlatformError> {
+    if order.is_empty() {
+        return Ok(Vec::new());
+    }
+    let options = match cx.boot_options().await {
+        Err(error) if unreadable(&error) => Vec::new(),
+        options => options?,
+    };
+    Ok(BootOrderEntry::resolve(order, &options))
 }
 
 /// The boot option reference a `BootOrder` entry names; some firmware reports
@@ -191,6 +211,13 @@ pub(super) trait RedfishBootOrderExt<B: Bmc> {
         selector: &BootInterfaceSelector,
     ) -> Result<String, PlatformError>;
 
+    /// [`Self::boot_interface_mac`] as an address; one that does not parse is
+    /// an invalid response.
+    async fn boot_interface_mac_address(
+        &self,
+        selector: &BootInterfaceSelector,
+    ) -> Result<MacAddress, PlatformError>;
+
     /// Writes `update` to the system resource at `uri`, with `If-Match` set
     /// to `etag` or `*`.
     async fn patch_system(
@@ -289,6 +316,16 @@ impl<B: Bmc> RedfishBootOrderExt<B> for OpCx<'_, B> {
             })
     }
 
+    async fn boot_interface_mac_address(
+        &self,
+        selector: &BootInterfaceSelector,
+    ) -> Result<MacAddress, PlatformError> {
+        let mac = self.boot_interface_mac(selector).await?;
+        mac.parse().map_err(|_| PlatformError::InvalidResponse {
+            message: format!("boot interface reports an invalid MAC address {mac}"),
+        })
+    }
+
     async fn patch_system(
         &self,
         uri: &ODataId,
@@ -377,106 +414,6 @@ pub(crate) fn boot_override(
         http_boot_uri: setting.http_boot_uri.clone(),
         ..BootUpdate::default()
     })
-}
-
-/// Formats a MAC address as 12 uppercase hex digits with no separators.
-pub(crate) fn compact_mac(mac: MacAddress) -> String {
-    hex::encode_upper(mac.bytes())
-}
-
-/// Whether `path` describes a UEFI HTTP IPv4 boot option targeting `mac`.
-///
-/// Redfish selects the whole `BootOption` reference, so every comma-separated
-/// device-path instance must identify `mac` by its complete MAC and end with
-/// an `IPv4(...)` node, an optional `Dns(...)` node, and a terminal `Uri(...)`
-/// node.
-pub(crate) fn matches_http_ipv4_device_path(mut path: &str, mac: MacAddress) -> bool {
-    let expected_mac = compact_mac(mac);
-    let mut after_uri = false;
-    loop {
-        let mut mac_matches = false;
-        // Never use the previous instance's MAC or IP as evidence for this one.
-        let (mut penultimate, mut previous) = ("", "");
-        path = path.strip_prefix('/').unwrap_or(path);
-        loop {
-            let Some((name, fields, rest)) = take_uefi_node(path, after_uri) else {
-                return false;
-            };
-            if name == "MAC" {
-                // The optional interface type follows the complete MAC address.
-                let node_mac = fields.split_once(',').map_or(fields, |(addr, _)| addr);
-                if !node_mac.eq_ignore_ascii_case(&expected_mac) {
-                    return false;
-                }
-                mac_matches = true;
-            }
-            if let Some(next) = rest.strip_prefix('/') {
-                if name == "Uri" {
-                    return false;
-                }
-                (penultimate, previous) = (previous, name);
-                path = next;
-                continue;
-            }
-            // A hostname URI may have a DNS node between the IP and URI nodes.
-            let address = if previous == "Dns" {
-                penultimate
-            } else {
-                previous
-            };
-            if !mac_matches || name != "Uri" || address != "IPv4" {
-                return false;
-            }
-            if rest.is_empty() {
-                return true;
-            }
-            let Some(next_instance) = rest.strip_prefix(',') else {
-                return false;
-            };
-            path = next_instance;
-            after_uri = true;
-            break;
-        }
-    }
-}
-
-/// Splits a UEFI device-path text node into `(name, fields, rest)`. A slash
-/// separates nodes; a comma separates instances.
-fn take_uefi_node(path: &str, after_uri: bool) -> Option<(&str, &str, &str)> {
-    let (name, fields) = path.split_once('(')?;
-    if name.is_empty() || name.contains(['/', ',', ')']) {
-        return None;
-    }
-    // EDK II prints URI bytes verbatim. URL parentheses need not balance, so
-    // never let one hide a possible node or instance separator. A literal
-    // `),` or `)/` in a URL needs percent-encoding to distinguish it from one.
-    if name == "Uri" {
-        return fields.match_indices(')').find_map(|(end, _)| {
-            let rest = &fields[end + 1..];
-            (rest.is_empty() || rest.starts_with([',', '/'])).then_some((
-                name,
-                &fields[..end],
-                rest,
-            ))
-        });
-    }
-    let mut depth = 0usize;
-    for (i, byte) in fields.bytes().enumerate() {
-        match byte {
-            b'(' => depth += 1,
-            b')' if depth == 0 => return Some((name, &fields[..i], &fields[i + 1..])),
-            // Never swallow an instance boundary. After a URI, this apparent
-            // vendor node could be URL text and a slash could start a real node.
-            b')' if fields[i + 1..].starts_with(',')
-                || (after_uri && fields[i + 1..].starts_with('/')) =>
-            {
-                return None;
-            }
-            b')' => depth -= 1,
-            _ => {}
-        }
-    }
-    None
 }
 
 /// Writes `boot` to the selected system itself.
@@ -649,73 +586,6 @@ mod tests {
         ];
         for (name, setting, expected) in cases {
             assert_eq!(persistent_device(&setting), expected, "{name}");
-        }
-    }
-
-    #[test]
-    fn http_ipv4_device_path_requires_every_instance_to_match_nic_and_protocol() {
-        let mac: MacAddress = "02:00:00:00:00:01".parse().expect("valid MAC");
-        let http = "MAC(020000000001,0x1)/IPv4(0.0.0.0)/Uri()";
-        let dns =
-            "/MAC(020000000001)/IPv4(0.0.0.0)/Dns(192.0.2.53)/Uri(http://boot.example/a,b/(c).efi)";
-        let open = "MAC(020000000001)/IPv4(0.0.0.0)/Uri(http://boot.example/a()";
-        let other_close = "MAC(020000000002)/IPv4(0.0.0.0)/Uri(http://boot.example/b))";
-        let pxe = "MAC(020000000001)/IPv4(0.0.0.0)";
-        let other_port = "MAC(020000000002,0x1)/IPv4(0.0.0.0)/Uri()";
-        let ipv6 = "MAC(020000000001,0x1)/IPv6(::)/Uri()";
-        for (scenario, path, expected) in [
-            ("standard path with interface type", http, true),
-            ("MAC without interface type and DNS node", dns, true),
-            (
-                "composite matching instances",
-                &format!("{http},{dns},{open}"),
-                true,
-            ),
-            (
-                "unpaired close paren in URL",
-                "MAC(020000000001)/IPv4(0.0.0.0)/Uri(http://h/b))",
-                true,
-            ),
-            (
-                "percent-encoded right paren in URL",
-                "MAC(020000000001)/IPv4(0.0.0.0)/Uri(http://h/(a%29,b/c)",
-                true,
-            ),
-            (
-                "unencoded ), in URL",
-                "MAC(020000000001)/IPv4(0.0.0.0)/Uri(http://h/(a),b/c)",
-                false,
-            ),
-            (
-                "unpaired parens across foreign instance",
-                &format!("{open},{other_close}"),
-                false,
-            ),
-            ("mixed HTTP and PXE", &format!("{http},{pxe}"), false),
-            ("mixed NICs", &format!("{http},{other_port}"), false),
-            ("mixed families", &format!("{http},{ipv6}"), false),
-            (
-                "nonterminal URI",
-                "MAC(020000000001)/IPv4(0.0.0.0)/Uri()/IPv4(0.0.0.0)/Uri()",
-                false,
-            ),
-            (
-                "conflicting MAC nodes",
-                "MAC(020000000002)/MAC(020000000001)/IPv4(0.0.0.0)/Uri()",
-                false,
-            ),
-            (
-                "wrong length MAC",
-                "MAC(02000000000100)/IPv4(0.0.0.0)/Uri()",
-                false,
-            ),
-            ("trailing empty instance", &format!("{http},"), false),
-        ] {
-            assert_eq!(
-                matches_http_ipv4_device_path(path, mac),
-                expected,
-                "{scenario}: {path}"
-            );
         }
     }
 

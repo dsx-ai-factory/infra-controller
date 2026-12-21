@@ -750,6 +750,7 @@ impl forge::ExpectedInterfaceIpAllocation {
                     "dynamic" | "expected_interface_ip_allocation_dynamic" => Self::Dynamic,
                     "fixed" | "expected_interface_ip_allocation_fixed" => Self::Fixed,
                     "retained" | "expected_interface_ip_allocation_retained" => Self::Retained,
+                    "preserved" | "expected_interface_ip_allocation_preserved" => Self::Preserved,
                     _ => {
                         return Err(serde::de::Error::custom(format!(
                             "unknown expected interface IP allocation {name:?}"
@@ -778,7 +779,36 @@ impl forge::ExpectedInterfaceIpAllocation {
             Self::Dynamic => "dynamic",
             Self::Fixed => "fixed",
             Self::Retained => "retained",
+            Self::Preserved => "preserved",
         })
+    }
+}
+
+impl forge::SpdmFailureCategory {
+    /// Serialize an optional category by name, such as `Evidence`.
+    pub fn serialize_optional<S>(value: &Option<i32>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let Some(value) = value else {
+            return serializer.serialize_none();
+        };
+        let category = Self::try_from(*value).map_err(Error::custom)?;
+        serializer.collect_str(&format_args!("{category:?}"))
+    }
+}
+
+impl forge::SpdmFailureReason {
+    /// Serialize an optional reason by name, such as `NonceMismatch`.
+    pub fn serialize_optional<S>(value: &Option<i32>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let Some(value) = value else {
+            return serializer.serialize_none();
+        };
+        let reason = Self::try_from(*value).map_err(Error::custom)?;
+        serializer.collect_str(&format_args!("{reason:?}"))
     }
 }
 
@@ -1066,7 +1096,7 @@ impl forge_agent_control_response::Action {
     }
 
     pub fn reset() -> Self {
-        Self::Reset(forge_agent_control_response::Reset {})
+        Self::Reset(forge_agent_control_response::Reset::default())
     }
 
     pub fn retry() -> Self {
@@ -1078,7 +1108,7 @@ impl forge_agent_control_response::Action {
     }
 
     pub fn discovery() -> Self {
-        Self::Discovery(forge_agent_control_response::Discovery {})
+        Self::Discovery(forge_agent_control_response::Discovery::default())
     }
 
     pub fn log_error() -> Self {
@@ -1099,6 +1129,7 @@ impl forge_agent_control_response::Action {
             Self::MlxAction(_) => "MLX_ACTION",
             Self::FirmwareUpgrade(_) => "FIRMWARE_UPGRADE",
             Self::MlxDeviceInfoReport(_) => "MLX_DEVICE_INFO_REPORT",
+            Self::IdleMlxDeviceInfoReport(_) => "IDLE_MLX_DEVICE_INFO_REPORT",
         }
     }
 }

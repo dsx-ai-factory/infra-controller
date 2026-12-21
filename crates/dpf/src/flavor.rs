@@ -4220,7 +4220,7 @@ done
     #[test]
     fn host_boot_hold_is_configurable_for_zero_trust_flavors() {
         let default_spec = |deployment_type, enable_delay_host_init| {
-            default_flavor_with_topology(
+            default_flavor_for_with_topology(
                 "ns",
                 &None,
                 &[],
@@ -4275,6 +4275,11 @@ done
                 Case {
                     scenario: "disabled for BF3",
                     input: default_spec(DpuDeploymentType::Bf3, false),
+                    expect: Yields((false, false)),
+                },
+                Case {
+                    scenario: "disabled for GB200 BF3",
+                    input: default_spec(DpuDeploymentType::Bf3Gb200, false),
                     expect: Yields((false, false)),
                 },
                 Case {

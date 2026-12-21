@@ -85,6 +85,8 @@ navigation:
           contents:
             - page: Redfish Workflow
               path: architecture/redfish_workflow.md
+            - page: BMC Driver Platform
+              path: architecture/redfish/bmc_driver_platform.md
             - page: Redfish Endpoints Reference
               path: architecture/redfish/endpoints_reference.md
         - page: Reliable State Handling
@@ -119,6 +121,8 @@ navigation:
               path: architecture/state_machines/rackstatemachine.md
             - page: On-Demand Rack Maintenance
               path: architecture/state_machines/rack.md
+            - page: NVLink Domain
+              path: architecture/state_machines/nvlink_domain.md
         - page: SuperNIC Lockdown Key Management
           path: architecture/supernic_lockdown_key_management.md
 
@@ -157,6 +161,8 @@ navigation:
       contents:
         - page: Network Isolation
           path: configuration/network-isolation.md
+        - page: Resource Pool Backends
+          path: configuration/resource-pool-backends.md
         - section: InfiniBand
           contents:
             - page: InfiniBand Setup
@@ -194,6 +200,8 @@ navigation:
           slug: flow-component-managers
         - page: RMS Configuration
           path: configuration/rms.md
+        - page: BMC Drivers
+          path: configuration/bmc-drivers.md
 
     - section: Operations (Day 2)
       contents:
@@ -335,6 +343,8 @@ navigation:
               path: playbooks/force_delete.md
             - page: Rebooting a Machine
               path: playbooks/machine_reboot.md
+            - page: Troubleshooting Service VPCs
+              path: playbooks/service_vpcs.md
             - section: Stuck Objects
               contents:
                 - page: Overview and General Troubleshooting
@@ -418,6 +428,8 @@ navigation:
                   path: automation/ansible/modules/domain_dns.md
                 - page: domain_dns_info
                   path: automation/ansible/modules/domain_dns_info.md
+                - page: domain_nvlink
+                  path: automation/ansible/modules/domain_nvlink.md
                 - page: domain_nvlink_factory_reset
                   path: automation/ansible/modules/domain_nvlink_factory_reset.md
                 - page: domain_nvlink_firmware
@@ -430,8 +442,12 @@ navigation:
                   path: automation/ansible/modules/dpu_extension_service.md
                 - page: dpu_extension_service_info
                   path: automation/ansible/modules/dpu_extension_service_info.md
+                - page: dpu_health_report_info
+                  path: automation/ansible/modules/dpu_health_report_info.md
                 - page: dpu_machine_info
                   path: automation/ansible/modules/dpu_machine_info.md
+                - page: dpu_power
+                  path: automation/ansible/modules/dpu_power.md
                 - page: expected_machine
                   path: automation/ansible/modules/expected_machine.md
                 - page: expected_machine_all
@@ -576,6 +592,8 @@ navigation:
                   path: automation/ansible/modules/site_explorer_endpoint_info.md
                 - page: site_info
                   path: automation/ansible/modules/site_info.md
+                - page: site_routing_profile_info
+                  path: automation/ansible/modules/site_routing_profile_info.md
                 - page: site_tenant_identity_config
                   path: automation/ansible/modules/site_tenant_identity_config.md
                 - page: site_tenant_identity_config_info
@@ -670,6 +688,10 @@ navigation:
                   path: automation/ansible/modules/vpc_routing_profile_info.md
                 - page: vpc_routing_profile_release_inactive_vni
                   path: automation/ansible/modules/vpc_routing_profile_release_inactive_vni.md
+        - section: Terraform Provider
+          contents:
+            - page: Getting Started
+              path: automation/terraform/getting-started.md
 
     - section: Reference
       contents:
@@ -732,6 +754,14 @@ navigation:
               path: manuals/nico-admin-cli/commands/attestation/attestation-spdm-machines.md
             - page: SPDM Machine Attestation Status
               path: manuals/nico-admin-cli/commands/attestation/attestation-spdm-machines-list.md
+            - page: Attestation Events
+              path: design/attestation/attestation-events.md
+            - page: SPDM Standing Waiver Commands
+              path: manuals/nico-admin-cli/commands/attestation/attestation-spdm-waiver.md
+            - page: Set a Standing Waiver
+              path: manuals/nico-admin-cli/commands/attestation/attestation-spdm-waiver-set.md
+            - page: Clear a Standing Waiver
+              path: manuals/nico-admin-cli/commands/attestation/attestation-spdm-waiver-clear.md
             - link: Machine Lifecycle States
               href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/machine/machine-states.md
             - link: Create a Domain
@@ -758,6 +788,12 @@ navigation:
                   href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/component-manager/component-manager-get-reset-status.md
                 - link: Inspect RMS Jobs
                   href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/backend/backend-rms-get-job-status.md
+            - section: Extension Service CLI Reference
+              contents:
+                - link: Extension Service Commands
+                  href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/extension-service/extension-service.md
+                - link: Update Instance Extension Services
+                  href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/instance/instance-update-extension-services.md
             - section: NIC Firmware CLI Reference
               contents:
                 - link: NIC Firmware Overview
@@ -798,6 +834,12 @@ navigation:
                   href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/firmware/firmware-nic-machine-set.md
                 - link: Show Desired Firmware
                   href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/firmware/firmware-nic-desired.md
+                - link: Update Overview
+                  href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/firmware/firmware-nic-update.md
+                - link: Request an Idle NIC Firmware Update
+                  href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/firmware/firmware-nic-update-request.md
+                - link: Check Idle NIC Firmware Update Status
+                  href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/firmware/firmware-nic-update-status.md
             - page: NICo mTLS and Authorization
               path: manuals/nico-api-auth.md
             - page: Re-creating Issuer/CA in Local Dev

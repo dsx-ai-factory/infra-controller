@@ -331,18 +331,27 @@ message ProfileTargetConstraints {
 
 
 // Publish NIC information. An authenticated host can replace its inventory with
-// a complete, timestamped report under the rules below. Partial reports only
-// update individual S-VPC devices when that feature is enabled.
+// a complete, timestamped report under the rules below. With DPA and S-VPC
+// enabled, both complete and partial reports can create or refresh S-VPC
+// interface records for reported SuperNICs. Only complete reports replace
+// host inventory.
 // If report.machine_id is set it must match that host. An authenticated host can
 // omit it for host-inventory storage, but S-VPC interface updates require it.
-// report.filters must be
-// absent or contain no filters. Every nonempty set is rejected, including
-// match-all filters. Core accepts an empty inventory only in an eligible
-// firmware phase, with collection strictly after its inventory cutoff. During
-// missing-target recovery, eligibility requires a missing target and a recorded
-// Scout contact, which need not be in the current phase. Core does not require
-// proof that it sent an inventory request. The state revision, reboot and settled
-// hardware-command times bound freshness in that recovery path. Core can advance
+// Scout omits it for idle_mlx_device_info_report. Startup and ordinary
+// mlx_device_info_report publications include it.
+// report.filters must be absent or contain no filters. Every nonempty set is
+// rejected, including match-all filters. A confirmed empty inventory requires a
+// collection strictly after the applicable cutoff. During firmware execution,
+// the current phase must allow it. During preparation Core checks whether
+// the saved request needs inventory. On Ready, idle updates must be enabled
+// and the host must still qualify for preflight. Core does not check whether
+// it offered inventory on a poll or whether a physical Scout advertised
+// SiteCache support. A fresh empty report can therefore qualify before the
+// first poll or after an unsupported SiteCache poll received NOOP.
+// During missing-target recovery, eligibility requires a missing target and a
+// recorded Scout contact, which can predate the phase. Core does not require
+// proof that it sent an inventory request. The state revision, reboot and
+// settled hardware-command times bound freshness in that path. Core can advance
 // the cutoff after activation when it needs another collection. The report has
 // no request ID.
 message PublishMlxDeviceReportRequest {

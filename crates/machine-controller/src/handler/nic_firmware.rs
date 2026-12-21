@@ -35,6 +35,7 @@ use state_controller::state_handler::{
 
 use crate::context::MachineStateHandlerContextObjects;
 
+pub(super) mod idle;
 pub(super) mod initial;
 
 // One attempt includes client/credential lookup and the power request. A timeout
@@ -76,7 +77,13 @@ pub(super) async fn handle(
     });
     let stop_reason = machine_failure_reason
         .clone()
-        .or_else(|| ownership_failure(snapshot, &operation.purpose));
+        .or_else(|| ownership_failure(snapshot, &operation.purpose))
+        .or_else(|| {
+            snapshot.host_snapshot.decommission_requested.then(|| {
+                "decommission requested; no further NIC firmware targets will be started"
+                    .to_string()
+            })
+        });
     if let Some(reason) = stop_reason {
         let recovering = matches!(
             operation.phase,

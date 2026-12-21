@@ -324,6 +324,10 @@ async fn main() -> color_eyre::Result<()> {
         api_config = api_config.with_retry_config(retry_config);
     }
     let ctx = RuntimeContext {
+        color_output: config.output.is_none()
+            && std::io::stdout().is_terminal()
+            && std::env::var_os("NO_COLOR").is_none()
+            && std::env::var_os("TERM").is_none_or(|term| term != "dumb"),
         api_client: ApiClient(CarbideApiClient::new(
             &api_config,
             carbide_instrument::Instrumentation::noop(),

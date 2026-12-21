@@ -207,6 +207,7 @@ async fn switch_health_history(
             switch_ids: vec![id],
             start_time: start_time.map(Into::into),
             end_time: end_time.map(Into::into),
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -282,6 +283,7 @@ async fn test_find_switch_health_histories_rejects_empty_ids(
             switch_ids: vec![],
             start_time: None,
             end_time: None,
+            ..Default::default()
         }))
         .await
         .expect_err("empty switch_ids must be rejected");

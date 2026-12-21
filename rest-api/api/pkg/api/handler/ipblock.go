@@ -45,7 +45,10 @@ import (
 	swe "github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/error"
 )
 
-const tenantIPBlockAcceptedMessage = "Core accepted tenant IP Block mutation; waiting for inventory"
+const (
+	tenantIPBlockAcceptedMessage     = "Core accepted tenant IP Block mutation; waiting for inventory"
+	tenantIPBlockLockConflictMessage = "Site or IP Block is being modified; retry the request"
+)
 
 // ~~~~~ Create Handler ~~~~~ //
 
@@ -234,6 +237,7 @@ func (cipbh CreateIPBlockHandler) Handle(c echo.Context) error {
 			cdbm.IPBlockCreateInput{
 				Name:                     apiRequest.Name,
 				Description:              apiRequest.Description,
+				Labels:                   apiRequest.Labels,
 				SiteID:                   site.ID,
 				InfrastructureProviderID: ip.ID,
 				RoutingType:              apiRequest.RoutingType,
@@ -324,7 +328,7 @@ func (h CreateIPBlockHandler) handleTenantRequest(c echo.Context, ctx context.Co
 			description = nil
 		}
 		block, err = cdbm.NewIPBlockDAO(h.dbSession).Create(ctx, tx, cdbm.IPBlockCreateInput{IPBlockID: &id, SitePrefixID: &id, Managed: cutil.GetPtr(false), TenantID: &tenant.ID,
-			Name: request.Name, Description: description, SiteID: site.ID, InfrastructureProviderID: site.InfrastructureProviderID,
+			Name: request.Name, Description: description, Labels: request.Labels, SiteID: site.ID, InfrastructureProviderID: site.InfrastructureProviderID,
 			Prefix: request.Prefix, PrefixLength: request.PrefixLength, ProtocolVersion: cdbm.IPBlockProtocolVersionV4,
 			RoutingType: cdbm.IPBlockRoutingTypeDatacenterOnly, Status: cdbm.IPBlockStatusProvisioning, CreatedBy: &user.ID})
 		if err != nil {
@@ -1087,6 +1091,7 @@ func (uipbh UpdateIPBlockHandler) Handle(c echo.Context) error {
 				IPBlockID:   ipbID,
 				Name:        apiRequest.Name,
 				Description: apiRequest.Description,
+				Labels:      apiRequest.Labels,
 			},
 		)
 		if derr != nil {
@@ -1172,7 +1177,14 @@ func (h UpdateIPBlockHandler) handleTenantRequest(c echo.Context, ctx context.Co
 			// Normalize an empty Core description, including recovery after an uncertain update.
 			description = nil
 		}
-		block, err = cdbm.NewIPBlockDAO(h.dbSession).Update(ctx, tx, cdbm.IPBlockUpdateInput{IPBlockID: block.ID, Name: &coreRequest.Metadata.Name, Description: description})
+		// Like the inventory sync, store the labels Core now holds. The DAO does not write
+		// nil labels, so an empty map clears them.
+		var labels cdbm.Labels
+		labels.FromProto(coreRequest.Metadata.Labels)
+		if labels == nil {
+			labels = cdbm.Labels{}
+		}
+		block, err = cdbm.NewIPBlockDAO(h.dbSession).Update(ctx, tx, cdbm.IPBlockUpdateInput{IPBlockID: block.ID, Name: &coreRequest.Metadata.Name, Description: description, Labels: labels})
 		if err != nil {
 			return err
 		}
@@ -1467,7 +1479,7 @@ func handleTenantIPBlockTxError(c echo.Context, ctx context.Context, logger zero
 		return cutil.NewAPIErrorResponse(c, http.StatusGatewayTimeout, "Tenant IP Block request timed out", nil)
 	}
 	if errors.Is(err, cdb.ErrXactAdvisoryLockFailed) {
-		return cutil.NewAPIErrorResponse(c, http.StatusConflict, "Site or IP Block is being modified; retry the request", nil)
+		return cutil.NewAPIErrorResponse(c, http.StatusConflict, tenantIPBlockLockConflictMessage, nil)
 	}
 	return common.HandleTxError(c, logger, err, "Failed to mutate tenant IP Block")
 }
