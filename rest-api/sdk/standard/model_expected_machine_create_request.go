@@ -33,7 +33,7 @@ type ExpectedMachineCreateRequest struct {
 	// Password for accessing the Expected Machine's BMC
 	DefaultBmcPassword NullableString `json:"defaultBmcPassword,omitempty"`
 	// Serial number of the Expected Machine's chassis
-	ChassisSerialNumber string `json:"chassisSerialNumber"`
+	ChassisSerialNumber string `json:"chassisSerialNumber" validate:"regexp=^[A-Za-z0-9_-]{4\\,32}$"`
 	// Serial numbers of the Expected Machine's fallback DPUs (Data Processing Units)
 	FallbackDPUSerialNumbers []string `json:"fallbackDPUSerialNumbers,omitempty"`
 	// Physical-interface and DPU-loopback declarations. For a new machine, omission or null creates an empty list.  In a complete inventory replacement, this list replaces the physical-interface subset; omission, null, or an empty list clears that subset. For a retained BMC MAC, stored loopbacks are preserved unless the list includes a DpuLoopback declaration (including one whose omitted role is preserved), or replaceDpuLoopbacks is true. Either case replaces the complete loopback subset with the supplied loopback declarations.

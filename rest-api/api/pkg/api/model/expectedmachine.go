@@ -22,6 +22,10 @@ import (
 	corev1 "github.com/NVIDIA/infra-controller/rest-api/proto/core/gen/v1"
 )
 
+// Match Core's CHASSIS_SERIAL_REGEX for both create and update.
+var expectedMachineChassisSerialRule = validation.Match(regexp.MustCompile(`^[A-Za-z0-9_-]{4,32}$`)).
+	Error("Chassis serial number must be 4-32 ASCII letters, digits, hyphens, or underscores")
+
 var (
 	expectedMachineInterfaceMACRegexp          = regexp.MustCompile(`^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$`)
 	expectedMachineInterfacePhysicalNameRegexp = regexp.MustCompile(`^[A-Za-z0-9_.:-]+$`)
@@ -483,8 +487,7 @@ func (emcr *APIExpectedMachineCreateRequest) validate(isReplaceAll bool) error {
 			validation.RuneLength(0, 255).Error("BMC password must be 255 characters or less")),
 		validation.Field(&emcr.ChassisSerialNumber,
 			validation.Required.Error(validationErrorValueRequired),
-			validation.Match(util.NotAllWhitespaceRegexp).Error("Chassis serial number consists only of whitespace"),
-			validation.RuneLength(1, 32).Error("Chassis serial number must be 32 characters or less")),
+			expectedMachineChassisSerialRule),
 		validation.Field(&emcr.SkuID,
 			validation.NilOrNotEmpty.Error("SkuID cannot be empty")),
 		validation.Field(&emcr.RackID,
@@ -647,9 +650,7 @@ func (emur *APIExpectedMachineUpdateRequest) Validate() error {
 			validation.RuneLength(1, 255).Error("BMC Password must be 1-255 characters")),
 		validation.Field(&emur.ChassisSerialNumber,
 			validation.NilOrNotEmpty.Error("Chassis Serial Number cannot be empty"),
-			validation.When(emur.ChassisSerialNumber != nil && *emur.ChassisSerialNumber != "",
-				validation.Match(util.NotAllWhitespaceRegexp).Error("Chassis Serial Number consists only of whitespace")),
-			validation.RuneLength(1, 32).Error("Chassis Serial Number must be 1-32 characters")),
+			expectedMachineChassisSerialRule),
 		validation.Field(&emur.SkuID,
 			validation.NilOrNotEmpty.Error("SkuID cannot be empty")),
 		validation.Field(&emur.RackID,
