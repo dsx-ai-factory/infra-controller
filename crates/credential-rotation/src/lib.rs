@@ -31,7 +31,7 @@
 //!
 //! # BMC flow (single synchronous step + crash marker)
 //!
-//! The BMC password change ([`bmc_accounts::change_bmc_root_password`]) is
+//! The BMC password change ([`change_bmc_root_password`]) is
 //! synchronous (no BIOS job to poll), so BMC rotation is one step guarded by
 //! the `rotating_to_version` crash marker:
 //!
@@ -41,14 +41,14 @@
 //! 3. Change the password with **change-then-verify recovery**: authenticate
 //!    with the current per-device secret and change to the rotate-TO value. On
 //!    failure, ask the BMC whether the rotate-TO value *already* authenticates
-//!    ([`bmc_accounts::probe_bmc_credentials`]) -- if so, a prior attempt
+//!    ([`probe_bmc_credentials`]) -- if so, a prior attempt
 //!    changed the hardware before crashing and the device is already at target.
 //!    This never re-issues a same-value (`new -> new`) change, which some BMCs
 //!    reject under a password-reuse policy, and costs at most one extra failed
 //!    login so it stays clear of BMC lockout.
 //! 4. On success (or an already-at-target verify): persist the per-device secret
 //!    at the new password, then apply the platform's default account policy
-//!    ([`bmc_accounts::apply_bmc_root_policy`]) as it, flush cached BMC Redfish
+//!    ([`apply_bmc_root_policy`]) as it, flush cached BMC Redfish
 //!    sessions, and [`promote_rotating_to_current`].
 //! 5. On failure: [`increment_rotate_attempt`] with a redacted error and an
 //!    exponential [`backoff_until`] window, and report
@@ -65,7 +65,7 @@
 //! failure (for example, Lenovo refusing IPMI access) quarantines the device
 //! with a stored secret the BMC accepts. When the per-device secret already
 //! holds the rotate-TO password, an earlier attempt changed and stored it: once
-//! [`bmc_accounts::probe_bmc_credentials`] confirms the BMC accepts it, step 3
+//! [`probe_bmc_credentials`] confirms the BMC accepts it, step 3
 //! is skipped and only the policy is applied; a rejected probe quarantines.
 //!
 //! # Entry gate ([`RotationGate`])
@@ -105,10 +105,9 @@ use model::site_explorer::EndpointExplorationReport;
 use model::switch::Switch;
 use sqlx::PgPool;
 
-pub mod bmc_accounts;
 pub mod site_explorer_pause;
 
-use bmc_accounts::{
+use bmc_backend::bmc_accounts::{
     BMC_SERVICE_USERNAME, apply_bmc_root_policy, change_bmc_root_password,
     change_bmc_service_password, probe_bmc_credentials,
 };

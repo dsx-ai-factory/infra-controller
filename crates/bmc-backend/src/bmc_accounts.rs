@@ -16,16 +16,18 @@
  */
 
 //! BMC account operations that authenticate with explicit credentials rather
-//! than the stored ones: rotation, factory-reset restore, and site-explorer's
-//! credential setup and user management all go through these.
+//! than the stored ones: rotation, factory-reset restore, preingestion's
+//! account policy, and site-explorer's credential setup and user management
+//! all go through these.
 
 use std::net::SocketAddr;
 
-use bmc_backend::{BackendAccountBmc, BmcConnector};
 use bmc_platform::{AuthError, PlatformError};
 use carbide_secrets::credentials::Credentials;
 use carbide_utils::redfish::{BmcAccessInfo, parse_uri_host_ip};
 use model::site_explorer::EndpointExplorationReport;
+
+use crate::{BackendAccountBmc, BmcConnector};
 
 /// The BF4 DPU BMC account whose password [`change_bmc_service_password`] sets.
 pub const BMC_SERVICE_USERNAME: &str = "service";
@@ -96,10 +98,12 @@ fn classify_probe_error(
 }
 
 /// Changes the root account's password from `current_credentials` to
-/// `new_password`. Callers then apply the default account policy as the new
-/// password ([`apply_bmc_root_policy`]); a caller with a stored credential for
-/// the BMC stores the new password first, so a failed policy step cannot leave
-/// the store behind the BMC.
+/// `new_password`. The default account policy is applied afterward as the new
+/// password ([`apply_bmc_root_policy`]), by preingestion for a BMC site
+/// explorer is taking over, since only an explored report identifies the
+/// accounts driver of platforms such as NVSwitch trays. A caller with a
+/// stored credential for the BMC stores the new password first, so a failed
+/// policy step cannot leave the store behind the BMC.
 pub async fn change_bmc_root_password(
     connector: &BmcConnector,
     access: &BmcAccessInfo,

@@ -516,6 +516,8 @@ impl BmcEndpointExplorer {
 
     /// Rotate from expected/factory credentials to the loaded site-wide password,
     /// then persist the per-BMC credential and the applied rotation version.
+    /// Preingestion applies the default account policy once exploration has
+    /// recorded the identity that selects the BMC's accounts driver.
     async fn set_sitewide_bmc_root_password(
         &self,
         bmc_ip_address: SocketAddr,
@@ -541,7 +543,7 @@ impl BmcEndpointExplorer {
         tracing::info!(%bmc_ip_address, %bmc_mac_address, %vendor, "attempting to set the administrative credentials to the site password");
         let rotation = self
             .bmc_client
-            .set_bmc_root_password(
+            .change_bmc_root_password(
                 bmc_ip_address,
                 bmc_mac_address,
                 None,
@@ -598,12 +600,9 @@ impl BmcEndpointExplorer {
         // before validating with the sitewide credentials.
         tokio::time::sleep(BMC_AUTH_RETRY_DURATION).await;
 
-        let redfish = &self.bmc_client.redfish_client;
-        redfish
+        self.bmc_client
+            .redfish_client
             .validate_bmc_root_credentials(bmc_ip_address, bmc_mac_address, credentials.clone())
-            .await?;
-        redfish
-            .apply_bmc_root_policy(bmc_ip_address, bmc_mac_address, None, credentials.clone())
             .await?;
 
         self.set_bmc_root_credentials(
@@ -763,7 +762,7 @@ impl AuthenticatedBmcClient {
             .await
     }
 
-    async fn set_bmc_root_password(
+    async fn change_bmc_root_password(
         &self,
         bmc_ip_address: SocketAddr,
         bmc_mac_address: MacAddress,
@@ -772,12 +771,12 @@ impl AuthenticatedBmcClient {
         new_password: String,
     ) -> Result<Credentials, EndpointExplorationError> {
         self.redfish_client
-            .set_bmc_root_password(
+            .change_bmc_root_password(
                 bmc_ip_address,
                 bmc_mac_address,
                 report,
                 current_bmc_credentials.clone(),
-                new_password.clone(),
+                &new_password,
             )
             .await?;
 
@@ -1639,7 +1638,9 @@ mod tests {
     use carbide_instrument::testing::{
         CapturedLog, MetricsCapture, capture_logs, capture_logs_async,
     };
-    use carbide_redfish::libredfish::test_support::{RedfishSim, RedfishSimAuthAttempt};
+    use carbide_redfish::libredfish::test_support::{
+        RedfishSim, RedfishSimAction, RedfishSimAuthAttempt,
+    };
     use carbide_redfish::nv_redfish::NvRedfishClientPool;
     use carbide_secrets::credentials::{
         BmcCredentialType, CredentialKey, CredentialReader, CredentialWriter,
@@ -2337,9 +2338,16 @@ mod tests {
 
         // Run initial ingestion to establish the state that exists before deletion.
         // It must rotate the DPU password and record the site-wide credential by MAC address.
+        let before_ingestion = sim.timepoint();
         ingest_credentials(&explorer, bmc_ip_address, &interface)
             .await
             .map_err(|error| format!("initial ingestion failed: {error}"))?;
+        assert!(
+            !sim.actions_since(&before_ingestion)
+                .for_host(&bmc_ip_address.ip().to_string())
+                .contains(&RedfishSimAction::SetMachinePasswordPolicy),
+            "initial ingestion must leave the account policy to preingestion"
+        );
         assert_eq!(
             credential_manager
                 .get_credentials(&per_bmc_credential_key)
@@ -2591,8 +2599,11 @@ mod tests {
         .await;
     }
 
+    /// Recovering a BMC already on the site-wide password stores its
+    /// credentials without the account policy or Lenovo IPMI repair:
+    /// preingestion applies both before the BMC can be ingested.
     #[tokio::test(start_paused = true)]
-    async fn recovered_lenovo_credentials_require_ipmi_repair_before_storage() {
+    async fn sitewide_recovery_leaves_the_account_policy_to_preingestion() {
         let fixture = prepare_reingestion_fixture(
             DpuGeneration {
                 product: "BlueField-3 DPU",
@@ -2603,34 +2614,11 @@ mod tests {
         .await
         .unwrap();
         let sitewide_bmc_password = fixture.explorer.load_sitewide_bmc_password().await.unwrap();
-        // Model a Lenovo whose password changed before the IPMI repair completed.
         fixture
             .sim
             .set_service_root_vendor(Some("Lenovo".to_string()));
         fixture.sim.seed_user("1", SITEWIDE_PASSWORD);
-        fixture
-            .sim
-            .fail_next_ipmi_access("transient IPMI repair failure");
-        let result = fixture
-            .explorer
-            .try_sitewide_bmc_root_credentials(
-                fixture.bmc_ip_address,
-                fixture.interface.mac_address,
-                "1",
-                &sitewide_bmc_password,
-                None,
-            )
-            .await;
-        assert!(result.is_err());
-        assert!(!fixture.sim.ipmi_account_access_enabled("1"));
-        assert!(
-            fixture
-                .credential_manager
-                .get_credentials(&fixture.per_bmc_credential_key)
-                .await
-                .unwrap()
-                .is_none()
-        );
+        let before_recovery = fixture.sim.timepoint();
 
         fixture
             .explorer
@@ -2643,7 +2631,14 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(fixture.sim.ipmi_account_access_enabled("1"));
+        assert!(
+            !fixture
+                .sim
+                .actions_since(&before_recovery)
+                .for_host(&fixture.bmc_ip_address.ip().to_string())
+                .contains(&RedfishSimAction::SetMachinePasswordPolicy)
+        );
+        assert!(!fixture.sim.ipmi_account_access_enabled("1"));
         assert_eq!(
             fixture
                 .credential_manager

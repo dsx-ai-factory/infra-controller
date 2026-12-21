@@ -36,13 +36,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use bmc_backend::{BackendBmc, BmcConnectError, BmcConnector, platform_error};
+use bmc_backend::{BackendBmc, BmcConnectError, BmcConnector, bmc_accounts, platform_error};
 use bmc_platform::{
     FirmwareComponent as PlatformFirmwareComponent, FirmwareFile, ImageUpdate,
     LockdownDesiredState, LockdownScope, OperationReference, OperationStatus, PlatformError,
     PowerState, ResetType,
 };
-use bmc_runtime::{ConnectError, DriverConnector, ExploredConnectError};
+use bmc_runtime::{ConnectError, ExploredConnectError};
 use carbide_firmware::{
     ArtifactStatus, FirmwareConfigSnapshot, FirmwareDownloader, ResolvedFirmwareArtifactSource,
     resolve_files_firmware_artifact,
@@ -55,6 +55,7 @@ use carbide_secrets::credentials::{
     BmcCredentialType, CredentialKey, CredentialManager, CredentialReader, Credentials,
 };
 use carbide_utils::periodic_timer::PeriodicTimer;
+use carbide_utils::redfish::BmcAccessInfo;
 use chrono::{DateTime, Utc};
 use component_manager::component_manager::ComponentManager as BackendComponentManager;
 use component_manager::compute_tray_manager::ComputeTrayManager;
@@ -123,7 +124,6 @@ struct PreingestionManagerStatic {
     database_connection: PgPool,
     instrumentation: Instrumentation,
     config: PreingestionManagerConfig,
-    redfish_client_pool: Arc<dyn RedfishClientPool>,
     /// Connects moved BMC operations through the site's `bmc_backend`.
     bmc_connector: BmcConnector,
     downloader: FirmwareDownloader,
@@ -222,8 +222,7 @@ impl PreingestionManager {
             static_info: Arc::new(PreingestionManagerStatic {
                 database_connection,
                 instrumentation,
-                bmc_connector: BmcConnector::Libredfish(redfish_client_pool.clone()),
-                redfish_client_pool,
+                bmc_connector: BmcConnector::Libredfish(redfish_client_pool),
                 downloader,
                 upload_limiter: upload_limiter.unwrap_or(Arc::new(Semaphore::new(5))),
                 upgrade_script_state: Default::default(),
@@ -247,12 +246,11 @@ impl PreingestionManager {
         }
     }
 
-    /// Runs moved BMC operations through `driver_connector`; `None` keeps them on
-    /// libredfish.
-    pub fn with_driver_connector(mut self, driver_connector: Option<Arc<DriverConnector>>) -> Self {
-        let static_info = Arc::make_mut(&mut self.static_info);
-        static_info.bmc_connector =
-            BmcConnector::new(static_info.redfish_client_pool.clone(), driver_connector);
+    /// Runs BMC operations through `bmc_connector`. Account operations
+    /// authenticate with explicit credentials, which nico-bmc-proxy rejects,
+    /// so its libredfish side needs a direct pool for them.
+    pub fn with_bmc_connector(mut self, bmc_connector: BmcConnector) -> Self {
+        Arc::make_mut(&mut self.static_info).bmc_connector = bmc_connector;
         self
     }
 
@@ -501,6 +499,10 @@ async fn one_endpoint(
             static_info.start_preingestion(endpoint).await?;
             false
         }
+        PreingestionState::ApplyBmcAccountPolicy { .. } => {
+            static_info.apply_bmc_account_policy(endpoint).await?;
+            false
+        }
         PreingestionState::InitialBMCReset { phase } => {
             static_info.initial_bmc_reset(endpoint, phase).await?
         }
@@ -747,7 +749,52 @@ impl PreingestionManagerStatic {
             return Ok(());
         }
 
-        // Kick off a one-shot BMC reset before time-sync and firmware checks.
+        self.with_txn(|txn| {
+            db::explored_endpoints::set_preingestion_apply_bmc_account_policy(
+                endpoint.address,
+                None,
+                txn,
+            )
+            .boxed()
+        })
+        .await??;
+        Ok(())
+    }
+
+    /// Applies the BMC's default account policy, then kicks off a one-shot
+    /// BMC reset before time-sync and firmware checks. While the policy does
+    /// not apply, the endpoint stays in `ApplyBmcAccountPolicy` with the
+    /// latest error. A BMC without an interface has no MAC to store
+    /// credentials under, so it has no policy to apply.
+    async fn apply_bmc_account_policy(
+        &self,
+        endpoint: &ExploredEndpoint,
+    ) -> PreingestionManagerResult<()> {
+        let interface =
+            db::machine_interface::find_by_ip(&self.database_connection, endpoint.address).await?;
+        if let Some(interface) = interface
+            && let Err(error) = self
+                .apply_bmc_root_policy(endpoint, interface.mac_address)
+                .await
+        {
+            let last_error = error.to_string();
+            tracing::warn!(
+                bmc_ip_address = %endpoint.address,
+                error = %last_error,
+                "Failed to apply the BMC default account policy",
+            );
+            self.with_txn(|txn| {
+                db::explored_endpoints::set_preingestion_apply_bmc_account_policy(
+                    endpoint.address,
+                    Some(last_error),
+                    txn,
+                )
+                .boxed()
+            })
+            .await??;
+            return Ok(());
+        }
+
         self.with_txn(|txn| {
             db::explored_endpoints::set_preingestion_initial_bmc_reset(
                 endpoint.address,
@@ -757,6 +804,58 @@ impl PreingestionManagerStatic {
             .boxed()
         })
         .await??;
+        Ok(())
+    }
+
+    /// Applies the default account policy as the BMC's stored root
+    /// credentials, choosing the accounts driver from the explored report.
+    /// NICo owns the account policy of every BMC whose root password it
+    /// manages at a site-wide version, so this runs whenever such a BMC enters
+    /// preingestion. Site explorer moves a BMC onto the site-wide password
+    /// before its report exists, when the service root alone cannot tell an
+    /// NVSwitch tray from a GH200 or DGX Viking from other AMI firmware.
+    /// Retained credentials record no site-wide version, so the BMC keeps its
+    /// own policy.
+    async fn apply_bmc_root_policy(
+        &self,
+        endpoint: &ExploredEndpoint,
+        bmc_mac_address: mac_address::MacAddress,
+    ) -> PreingestionManagerResult<()> {
+        let rotation = db::credential_rotation::device_rotation_operation_state(
+            &self.database_connection,
+            db::credential_rotation::CredentialRotationType::Bmc,
+            bmc_mac_address,
+        )
+        .await?;
+        if !rotation.is_some_and(|rotation| rotation.current_version.is_some()) {
+            return Ok(());
+        }
+        let Some(credential_reader) = &self.credential_reader else {
+            return Err(PreingestionManagerError::internal(
+                "no credential reader to load the BMC root credentials".to_string(),
+            ));
+        };
+        let key = CredentialKey::BmcCredentials {
+            credential_type: BmcCredentialType::BmcRoot { bmc_mac_address },
+        };
+        let credentials = credential_reader
+            .get_credentials(&key)
+            .await?
+            .ok_or_else(|| {
+                PreingestionManagerError::internal("no stored BMC root credentials".to_string())
+            })?;
+        let access = BmcAccessInfo {
+            host: endpoint.address.to_string(),
+            port: None,
+            mac_address: bmc_mac_address,
+        };
+        bmc_accounts::apply_bmc_root_policy(
+            &self.bmc_connector,
+            &access,
+            Some(&endpoint.report),
+            credentials,
+        )
+        .await?;
         Ok(())
     }
 

@@ -953,6 +953,15 @@ pub async fn set_preingestion_initial_bmc_reset(
     set_preingestion(address, state, txn).await
 }
 
+pub async fn set_preingestion_apply_bmc_account_policy(
+    address: IpAddr,
+    last_error: Option<String>,
+    txn: &mut PgConnection,
+) -> Result<(), DatabaseError> {
+    let state = PreingestionState::ApplyBmcAccountPolicy { last_error };
+    set_preingestion(address, state, txn).await
+}
+
 pub async fn set_preingestion_set_ntp_servers(
     address: IpAddr,
     set_at: Option<DateTime<Utc>>,
