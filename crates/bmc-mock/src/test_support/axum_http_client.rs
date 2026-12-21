@@ -50,7 +50,7 @@ pub enum Error {
     Json(serde_json::Error),
     /// A successful body that is neither the requested type nor a success
     /// message.
-    Decode(String),
+    Decode(Box<ModificationDecodeError>),
     Http(axum::http::Error),
     Cache(String),
     RejectedUriReference(String),
@@ -237,7 +237,7 @@ impl AxumRouterHttpClient {
                 Error::InvalidResponse { url, status, text }
             }
             ModificationDecodeError::Json(error) => Error::Json(error),
-            other => Error::Decode(other.to_string()),
+            other => Error::Decode(Box::new(other)),
         })
     }
 }

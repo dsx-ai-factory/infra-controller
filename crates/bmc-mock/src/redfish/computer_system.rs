@@ -538,6 +538,18 @@ impl<C: Callbacks> SingleSystemState<C> {
         }
     }
 
+    /// The boot order the system reports: the one last written, else its boot
+    /// options in configured order. A system without boot options reports none.
+    fn boot_order(&self) -> Option<Vec<String>> {
+        let options = self.config.boot_options.as_ref()?;
+        Some(self.state.boot.order().unwrap_or_else(|| {
+            options
+                .iter()
+                .map(|option| option.boot_reference().to_string())
+                .collect()
+        }))
+    }
+
     fn bios_json(&self) -> Option<serde_json::Value> {
         self.config.base_bios.as_ref().map(|base_bios| {
             base_bios
@@ -743,13 +755,7 @@ async fn get_system<C: Callbacks>(
     let config = &system_state.config;
     let resource = resource(&system_id);
     let power_state = system_state.state.power_state();
-    let boot = config.boot_options.as_ref().map(|options| {
-        let order = system_state.state.boot.order().unwrap_or_else(|| {
-            options
-                .iter()
-                .map(|v| v.boot_reference().to_string())
-                .collect()
-        });
+    let boot = system_state.boot_order().map(|order| {
         Boot::new().boot_order(order).boot_options(
             redfish::boot_option::collection(&system_id)
                 .odata_id
@@ -960,7 +966,7 @@ async fn get_system_settings<C: Callbacks>(
         .vendor
         .make_settings_odata_id(&resource(&system_id));
     let mut settings = ComputerSystem::new(odata_id, "Settings", "System Pending Settings");
-    if let Some(order) = system_state.state.boot.order() {
+    if let Some(order) = system_state.boot_order() {
         settings = settings.boot(Boot::new().boot_order(order));
     }
     settings.into_json().into_ok_response()
