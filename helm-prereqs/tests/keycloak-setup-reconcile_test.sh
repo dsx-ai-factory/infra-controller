@@ -79,7 +79,8 @@ run_setup TEST_RECONCILE_STATUS=17
 
 CASE='current admin credentials'
 printf 'rotated-synthetic\n' > "${WORK}/password"
-run_setup TEST_RECONCILE_STATUS=0 KEYCLOAK_ADMIN_USERNAME=ops KEYCLOAK_ADMIN_PASSWORD_FILE="${WORK}/password"
+ln -s "${WORK}/password" "${WORK}/password-link"
+run_setup TEST_RECONCILE_STATUS=0 KEYCLOAK_ADMIN_USERNAME=ops KEYCLOAK_ADMIN_PASSWORD_FILE="${WORK}/password-link"
 [[ "${STATUS}" -eq 0 ]] || fail "expected exit status 0, got ${STATUS}"
 [[ "$(<"${WORK}/reconcile.args")" == 'nico nico-rest --admin-user ops --password-stdin' ]] \
     || fail 'unexpected reconcile arguments'
@@ -91,18 +92,15 @@ run_setup TEST_RECONCILE_STATUS=0 KEYCLOAK_ADMIN_PASSWORD_FILE="${WORK}/password
 [[ "${STATUS}" -eq 0 ]] || fail "expected exit status 0, got ${STATUS}"
 [[ "$(<"${WORK}/reconcile.stdin")" == 'rotated-synthetic' ]] || fail 'the carriage return reached stdin'
 
-CASE='password file is missing'
-run_setup TEST_RECONCILE_STATUS=0 KEYCLOAK_ADMIN_PASSWORD_FILE="${WORK}/missing"
-[[ "${STATUS}" -ne 0 ]] || fail 'expected a nonzero exit status'
-[[ "${OUTPUT}" == *'cannot read KEYCLOAK_ADMIN_PASSWORD_FILE'* ]] || fail 'expected the error message'
-expect_no_kubectl_call
-
-CASE='password file is a directory'
 mkdir "${WORK}/password-dir"
-run_setup TEST_RECONCILE_STATUS=0 KEYCLOAK_ADMIN_PASSWORD_FILE="${WORK}/password-dir"
-[[ "${STATUS}" -ne 0 ]] || fail 'expected a nonzero exit status'
-[[ "${OUTPUT}" == *'cannot read KEYCLOAK_ADMIN_PASSWORD_FILE'* ]] || fail 'expected the error message'
-expect_no_kubectl_call
+mkfifo "${WORK}/password-fifo"
+for bad_pw in missing password-dir password-fifo; do
+    CASE="unusable password path (${bad_pw})"
+    run_setup TEST_RECONCILE_STATUS=0 KEYCLOAK_ADMIN_PASSWORD_FILE="${WORK}/${bad_pw}"
+    [[ "${STATUS}" -ne 0 ]] || fail 'expected a nonzero exit status'
+    [[ "${OUTPUT}" == *'cannot read KEYCLOAK_ADMIN_PASSWORD_FILE'* ]] || fail 'expected the error message'
+    expect_no_kubectl_call
+done
 
 CASE='password file is empty'
 : > "${WORK}/empty-password"

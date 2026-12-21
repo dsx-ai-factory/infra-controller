@@ -59,7 +59,7 @@ if ! _RECONCILE_SCRIPT="$(cat "${SCRIPT_DIR}/reconcile-client-scopes.sh")" \
 fi
 _ADMIN_PASSWORD=""
 if [[ -n "${KEYCLOAK_ADMIN_PASSWORD_FILE:-}" ]]; then
-    if [[ ! -r "${KEYCLOAK_ADMIN_PASSWORD_FILE}" || -d "${KEYCLOAK_ADMIN_PASSWORD_FILE}" ]]; then
+    if [[ ! -r "${KEYCLOAK_ADMIN_PASSWORD_FILE}" || ! -f "${KEYCLOAK_ADMIN_PASSWORD_FILE}" ]]; then
         echo "ERROR: cannot read KEYCLOAK_ADMIN_PASSWORD_FILE (${KEYCLOAK_ADMIN_PASSWORD_FILE})" >&2
         exit 1
     fi
