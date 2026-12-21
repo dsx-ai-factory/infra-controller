@@ -854,7 +854,6 @@ pub struct InstanceInterfaceRoutingProfile {
     pub allowed_anycast_prefixes: Vec<IpNetwork>,
 }
 
-
 /// IEEE 802.1Q priority range accepted for PFC enablement.
 const ROCE_PFC_PRIORITY_MIN: u8 = 0;
 /// Inclusive upper bound for PFC priorities (0..=7).

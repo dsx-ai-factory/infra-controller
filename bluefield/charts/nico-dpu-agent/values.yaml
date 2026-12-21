@@ -97,6 +97,13 @@ dhcp_server:
   interface_prepend: ""
   # Will be updated in dpf_services.rs
   service_name: ""
+### HostNetwork helper that runs mlnx_qos for uplink RoCE QoS. The agent dials
+### this helper over a hostPath unix socket so the agent pod stays off the host
+### network (same separation pattern as DHCP / OTel).
+roce_qos:
+  socket_dir: /var/run/nico/roce-qos
+  socket_path: /var/run/nico/roce-qos/apply.sock
+  resources: {}
 fmds:
   # Will be updated in dpf_services.rs
   service_name: ""

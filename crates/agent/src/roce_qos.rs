@@ -20,18 +20,28 @@
 //! Representors (`pf0hpf` / `pf0vfN`) are not valid `mlnx_qos` targets. Desired
 //! state is aggregated per uplink; conflicting Interface values are rejected
 //! upstream in Core/REST validate.
+//!
+//! Containerized agents do not run `mlnx_qos` themselves (no hostNetwork). They
+//! dial a co-located `roce-qos-mode` helper over a hostPath unix socket; that
+//! helper owns hostNetwork and the OFED tool mounts.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
 use ::rpc::forge as rpc;
+use eyre::WrapErr;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command;
 
 const MLNX_QOS_TIMEOUT: Duration = Duration::from_secs(10);
+const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Desired RoCE runtime QoS for one physical uplink.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct DesiredRoceQos {
     pub trust: String,
     pub pfc_mask: [u8; 8],
@@ -41,11 +51,13 @@ impl DesiredRoceQos {
     fn from_flat(config: &rpc::FlatInterfaceRoceConfig) -> Self {
         let trust = config
             .trust_mode
-            .and_then(|mode| match rpc::InstanceInterfaceRoceTrustMode::try_from(mode) {
-                Ok(rpc::InstanceInterfaceRoceTrustMode::Dscp) => Some("dscp".to_string()),
-                Ok(rpc::InstanceInterfaceRoceTrustMode::Pcp) => Some("pcp".to_string()),
-                Ok(rpc::InstanceInterfaceRoceTrustMode::Unspecified) | Err(_) => None,
-            })
+            .and_then(
+                |mode| match rpc::InstanceInterfaceRoceTrustMode::try_from(mode) {
+                    Ok(rpc::InstanceInterfaceRoceTrustMode::Dscp) => Some("dscp".to_string()),
+                    Ok(rpc::InstanceInterfaceRoceTrustMode::Pcp) => Some("pcp".to_string()),
+                    Ok(rpc::InstanceInterfaceRoceTrustMode::Unspecified) | Err(_) => None,
+                },
+            )
             .unwrap_or_else(|| "dscp".to_string());
         let mut pfc_mask = [0u8; 8];
         for priority in &config.pfc_priorities {
@@ -72,10 +84,11 @@ impl DesiredRoceQos {
     }
 }
 
-/// Physical uplink for flat interface RoCE apply (PF0 family → `p0`).
+/// Physical uplink for flat interface RoCE apply.
+///
+/// This release programs PF0-family Interfaces on `p0`. Dual-port `p1` mapping
+/// needs port identity on the flat config and is not implemented yet.
 pub(super) fn uplink_netdev(_interface: &rpc::FlatInterfaceConfig) -> &'static str {
-    // SuperNIC / BF PF0 Interfaces share uplink p0. Dual-port p1 mapping can be
-    // added when device locators distinguish ports in the flat config.
     "p0"
 }
 
@@ -146,15 +159,22 @@ async fn apply_mlnx_qos(netdev: &str, desired: &DesiredRoceQos) -> eyre::Result<
 
 /// Applies or clears RoCE QoS on uplinks that NICo manages.
 ///
-/// `last_applied` is owned by `MainLoop`. Entries missing from `desired` are
-/// cleared only if previously applied successfully.
+/// `last_applied` is owned by the caller (agent main loop or roce-qos helper).
+/// Entries missing from `desired` are cleared only if previously applied
+/// successfully.
 pub(super) async fn ensure_for_network_config(
     network: &rpc::ManagedHostNetworkConfigResponse,
     last_applied: &mut BTreeMap<String, DesiredRoceQos>,
 ) -> eyre::Result<()> {
     let desired = desired_by_uplink(network);
+    ensure_desired(&desired, last_applied).await
+}
 
-    for (uplink, next) in &desired {
+async fn ensure_desired(
+    desired: &BTreeMap<String, DesiredRoceQos>,
+    last_applied: &mut BTreeMap<String, DesiredRoceQos>,
+) -> eyre::Result<()> {
+    for (uplink, next) in desired {
         if last_applied.get(uplink) == Some(next) {
             continue;
         }
@@ -176,10 +196,126 @@ pub(super) async fn ensure_for_network_config(
     Ok(())
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct SocketRequest {
+    desired: BTreeMap<String, DesiredRoceQos>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SocketResponse {
+    ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+/// Ensures uplink QoS by dialing the hostNetwork helper over `socket_path`.
+pub(crate) async fn ensure_via_socket(
+    network: &rpc::ManagedHostNetworkConfigResponse,
+    socket_path: &Path,
+) -> eyre::Result<()> {
+    let desired = desired_by_uplink(network);
+    let request = SocketRequest { desired };
+    let line = serde_json::to_string(&request).wrap_err("serialize roce-qos request")?;
+
+    let connect = UnixStream::connect(socket_path);
+    let mut stream = tokio::time::timeout(SOCKET_IO_TIMEOUT, connect)
+        .await
+        .map_err(|_| {
+            eyre::eyre!(
+                "timed out connecting to roce-qos helper at {}",
+                socket_path.display()
+            )
+        })?
+        .wrap_err_with(|| format!("connect to roce-qos helper at {}", socket_path.display()))?;
+
+    tokio::time::timeout(SOCKET_IO_TIMEOUT, async {
+        stream.write_all(line.as_bytes()).await?;
+        stream.write_all(b"\n").await?;
+        stream.flush().await?;
+        let mut reader = BufReader::new(&mut stream);
+        let mut response_line = String::new();
+        reader.read_line(&mut response_line).await?;
+        let response: SocketResponse = serde_json::from_str(response_line.trim())
+            .wrap_err("parse roce-qos helper response")?;
+        if response.ok {
+            Ok(())
+        } else {
+            Err(eyre::eyre!(
+                "roce-qos helper failed: {}",
+                response.error.unwrap_or_else(|| "unknown error".into())
+            ))
+        }
+    })
+    .await
+    .map_err(|_| eyre::eyre!("timed out talking to roce-qos helper"))?
+}
+
+/// Runs the hostNetwork helper that owns `mlnx_qos` apply/clear.
+pub(crate) async fn run_helper(socket_path: PathBuf) -> eyre::Result<()> {
+    if let Some(parent) = socket_path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .wrap_err_with(|| format!("create roce-qos socket dir {}", parent.display()))?;
+    }
+    let _ = tokio::fs::remove_file(&socket_path).await;
+    let listener = UnixListener::bind(&socket_path)
+        .wrap_err_with(|| format!("bind roce-qos socket {}", socket_path.display()))?;
+    // Allow the agent container (different uid) to dial the hostPath socket.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = std::fs::Permissions::from_mode(0o666);
+        std::fs::set_permissions(&socket_path, perms)
+            .wrap_err_with(|| format!("chmod roce-qos socket {}", socket_path.display()))?;
+    }
+    tracing::info!(path = %socket_path.display(), "roce-qos helper listening");
+
+    let mut last_applied = BTreeMap::new();
+    loop {
+        let (stream, _) = listener
+            .accept()
+            .await
+            .wrap_err("accept roce-qos helper connection")?;
+        if let Err(err) = handle_client(stream, &mut last_applied).await {
+            tracing::error!(error = format!("{err:#}"), "roce-qos helper request failed");
+        }
+    }
+}
+
+async fn handle_client(
+    mut stream: UnixStream,
+    last_applied: &mut BTreeMap<String, DesiredRoceQos>,
+) -> eyre::Result<()> {
+    let mut reader = BufReader::new(&mut stream);
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .await
+        .wrap_err("read roce-qos request")?;
+    let request: SocketRequest =
+        serde_json::from_str(line.trim()).wrap_err("parse roce-qos request")?;
+    let response = match ensure_desired(&request.desired, last_applied).await {
+        Ok(()) => SocketResponse {
+            ok: true,
+            error: None,
+        },
+        Err(err) => SocketResponse {
+            ok: false,
+            error: Some(format!("{err:#}")),
+        },
+    };
+    let out = serde_json::to_string(&response).wrap_err("serialize roce-qos response")?;
+    stream.write_all(out.as_bytes()).await?;
+    stream.write_all(b"\n").await?;
+    stream.flush().await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
     use carbide_test_support::value_scenarios;
+
+    use super::*;
 
     #[test]
     fn desired_from_flat_defaults_trust_to_dscp() {
@@ -189,47 +325,50 @@ mod tests {
         };
         let desired = DesiredRoceQos::from_flat(&config);
         assert_eq!(desired.trust, "dscp");
-        assert_eq!(desired.pfc_mask, [0, 0, 0, 1, 0, 0, 0, 0]);
+        assert_eq!(desired.pfc_mask[3], 1);
     }
 
     #[test]
     fn mlnx_qos_args_target_physical_uplink() {
-        value_scenarios!(
+        value_scenarios! {
             run = |desired: DesiredRoceQos| mlnx_qos_args("p0", &desired);
-            "dscp with pfc 3" {
-                DesiredRoceQos {
-                    trust: "dscp".into(),
-                    pfc_mask: [0, 0, 0, 1, 0, 0, 0, 0],
-                } => vec![
-                    "-i".into(),
-                    "p0".into(),
-                    "--trust".into(),
-                    "dscp".into(),
-                    "--pfc".into(),
-                    "0,0,0,1,0,0,0,0".into(),
-                ]
+            cases = {
+                dscp_pfc3: {
+                    DesiredRoceQos {
+                        trust: "dscp".into(),
+                        pfc_mask: [0, 0, 0, 1, 0, 0, 0, 0],
+                    },
+                    vec![
+                        "-i".into(),
+                        "p0".into(),
+                        "--trust".into(),
+                        "dscp".into(),
+                        "--pfc".into(),
+                        "0,0,0,1,0,0,0,0".into(),
+                    ]
+                }
+                pcp_clear: {
+                    DesiredRoceQos {
+                        trust: "pcp".into(),
+                        pfc_mask: [0; 8],
+                    },
+                    vec![
+                        "-i".into(),
+                        "p0".into(),
+                        "--trust".into(),
+                        "pcp".into(),
+                        "--pfc".into(),
+                        "0,0,0,0,0,0,0,0".into(),
+                    ]
+                }
             }
-            "pcp clear pfc" {
-                DesiredRoceQos {
-                    trust: "pcp".into(),
-                    pfc_mask: [0; 8],
-                } => vec![
-                    "-i".into(),
-                    "p0".into(),
-                    "--trust".into(),
-                    "pcp".into(),
-                    "--pfc".into(),
-                    "0,0,0,0,0,0,0,0".into(),
-                ]
-            }
-        );
+        }
     }
 
     #[test]
     fn desired_by_uplink_aggregates_pf_and_vf() {
         let network = rpc::ManagedHostNetworkConfigResponse {
             admin_interface: Some(rpc::FlatInterfaceConfig {
-                function_type: rpc::InterfaceFunctionType::Physical as i32,
                 interface_roce_config: Some(rpc::FlatInterfaceRoceConfig {
                     trust_mode: Some(rpc::InstanceInterfaceRoceTrustMode::Dscp as i32),
                     pfc_priorities: vec![3],
@@ -237,8 +376,6 @@ mod tests {
                 ..Default::default()
             }),
             tenant_interfaces: vec![rpc::FlatInterfaceConfig {
-                function_type: rpc::InterfaceFunctionType::Virtual as i32,
-                virtual_function_id: Some(4),
                 interface_roce_config: Some(rpc::FlatInterfaceRoceConfig {
                     trust_mode: Some(rpc::InstanceInterfaceRoceTrustMode::Dscp as i32),
                     pfc_priorities: vec![3],

@@ -74,12 +74,12 @@ mod main_loop;
 mod managed_files;
 mod metadata_service;
 mod mtu;
-mod roce_qos;
 pub mod netlink;
 pub mod network_monitor;
 pub mod nvue; // pub so that integration tests can read nvue::PATH
 mod ovs;
 mod periodic_config_fetcher;
+mod roce_qos;
 mod runtime;
 pub use runtime::{AgentNetworkPlan, AgentPlatform, AgentRuntime, AgentTimings};
 mod service_network;
@@ -636,6 +636,10 @@ pub async fn start(cmdline: command_line::Options) -> eyre::Result<()> {
         }
 
         Some(AgentCommand::SidecarMode) => run_lldp_sidecar().await,
+
+        Some(AgentCommand::RoceQosMode(options)) => {
+            roce_qos::run_helper(options.socket_path).await?;
+        }
 
         // One-off network monitor check.
         // dumps JSON-formatted peer DPU network reachability and latency status
