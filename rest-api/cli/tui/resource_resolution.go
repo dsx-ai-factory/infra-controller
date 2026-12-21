@@ -502,13 +502,9 @@ func (s *Session) fetchLabelKeys(ctx context.Context, resourceType string) ([]Na
 // fetchBindableNetworkSegments lists the HostInband segments on the VPC's Site,
 // the only type that can be bound to a VPC.
 func (s *Session) fetchBindableNetworkSegments(ctx context.Context, vpcID string) ([]NamedItem, error) {
-	vpc, err := s.fetchResourceObject(ctx, "vpc/"+url.PathEscape(vpcID))
+	siteID, err := s.bindSiteID(ctx, vpcID)
 	if err != nil {
 		return nil, err
-	}
-	siteID := str(vpc, "siteId")
-	if siteID == "" {
-		return nil, fmt.Errorf("VPC %s has no siteId", vpcID)
 	}
 
 	segments, err := s.fetchAll(ctx, apiPath(s, "network-segment"), map[string]string{"siteId": siteID, "type": "HostInband"})
@@ -530,6 +526,29 @@ func (s *Session) fetchBindableNetworkSegments(ctx context.Context, vpcID string
 		}
 	}
 	return items, nil
+}
+
+// bindSiteID returns the VPC's Site. Only a Tenant Admin of the VPC's Tenant can
+// read the VPC, while binding needs a Provider Admin, so a 403 falls back to the
+// Site in scope.
+func (s *Session) bindSiteID(ctx context.Context, vpcID string) (string, error) {
+	vpc, err := s.fetchResourceObject(ctx, "vpc/"+url.PathEscape(vpcID))
+	var apiErr *appcli.APIError
+	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusForbidden {
+		if s.Scope.SiteID == "" {
+			return "", fmt.Errorf("cannot read VPC %s to find its Site; select a Site first: %w", vpcID, err)
+		}
+		return s.Scope.SiteID, nil
+	}
+	if err != nil {
+		return "", err
+	}
+
+	siteID := str(vpc, "siteId")
+	if siteID == "" {
+		return "", fmt.Errorf("VPC %s has no siteId", vpcID)
+	}
+	return siteID, nil
 }
 
 func (s *Session) fetchMachineChassis(ctx context.Context, machineID string) ([]NamedItem, error) {

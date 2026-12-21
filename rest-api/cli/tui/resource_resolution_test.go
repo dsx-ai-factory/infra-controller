@@ -237,23 +237,35 @@ func TestSession_fetchLabelKeys(t *testing.T) {
 }
 
 // TestSession_fetchBindableNetworkSegments checks the selector lists HostInband
-// segments of the VPC's own Site, not of the active Site scope.
+// segments of the VPC's own Site, and of the Site in scope only when the VPC
+// cannot be read.
 func TestSession_fetchBindableNetworkSegments(t *testing.T) {
 	for _, test := range []struct {
 		name      string
+		vpcStatus int
 		vpc       string
+		scopeSite string
+		wantSite  string
 		wantError string
 	}{
-		{name: "segments on the VPC Site", vpc: `{"siteId":"vpc-site"}`},
-		{name: "VPC without site", vpc: `{}`, wantError: "VPC vpc-1 has no siteId"},
+		{name: "segments on the VPC Site", vpc: `{"siteId":"vpc-site"}`, scopeSite: "different-active-site", wantSite: "vpc-site"},
+		{name: "VPC without site", vpc: `{}`, scopeSite: "different-active-site", wantError: "VPC vpc-1 has no siteId"},
+		{name: "forbidden VPC uses the Site in scope", vpcStatus: http.StatusForbidden, scopeSite: "scope-site", wantSite: "scope-site"},
+		{name: "forbidden VPC without a Site in scope", vpcStatus: http.StatusForbidden, wantError: "select a Site first"},
+		{name: "missing VPC does not fall back", vpcStatus: http.StatusNotFound, scopeSite: "scope-site", wantError: "404"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/v2/org/acme/nico/vpc/vpc-1":
+					if test.vpcStatus != 0 {
+						w.WriteHeader(test.vpcStatus)
+						_, _ = io.WriteString(w, `{"message":"denied"}`)
+						return
+					}
 					_, _ = io.WriteString(w, test.vpc)
 				case "/v2/org/acme/nico/network-segment":
-					assert.Equal(t, "vpc-site", r.URL.Query().Get("siteId"))
+					assert.Equal(t, test.wantSite, r.URL.Query().Get("siteId"))
 					assert.Equal(t, "HostInband", r.URL.Query().Get("type"))
 					_, _ = io.WriteString(w, `[{"id":"segment-1","name":"host-inband","status":"Ready"},{"id":"segment-2","name":""}]`)
 				default:
@@ -262,7 +274,7 @@ func TestSession_fetchBindableNetworkSegments(t *testing.T) {
 			}))
 			defer server.Close()
 			session := NewSession(appcli.NewClient(server.URL, "acme", "token", nil, false), "acme", "")
-			session.Scope.SiteID = "different-active-site"
+			session.Scope.SiteID = test.scopeSite
 
 			descriptor := GeneratedPathResourceDescriptor("network-segment bind", "networkSegmentId")
 			items, supported, err := session.GeneratedResourceItems(context.Background(), descriptor, map[string]string{"vpcId": "vpc-1"})
