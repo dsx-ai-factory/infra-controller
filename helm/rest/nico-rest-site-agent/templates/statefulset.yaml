@@ -17,6 +17,9 @@ spec:
     metadata:
       labels:
         {{- include "nico-rest-site-agent.selectorLabels" . | nindent 8 }}
+      annotations:
+        # The Site Agent reads its config only at startup, so roll the pod when it changes.
+        checksum/config: {{ include (print .Template.BasePath "/configmap.yaml") . | sha256sum }}
     spec:
       {{- with .Values.global.imagePullSecrets }}
       imagePullSecrets:

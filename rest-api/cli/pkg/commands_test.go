@@ -461,6 +461,35 @@ func TestGeneratedCommandInfos(t *testing.T) {
 		run  func(*testing.T)
 	}{
 		{
+			name: "tray-only power credentials",
+			run: func(t *testing.T) {
+				spec, err := ParseSpec(openapi.Spec)
+				require.NoError(t, err)
+				expected := map[string]bool{
+					"power-control-tray": true, "power-control-trays": true,
+					"power-control-rack": false, "power-control-racks": false,
+					"power-control-nvlink-domain": false, "power-control-nvlink-domains": false,
+				}
+				for _, info := range GeneratedCommandInfos(spec) {
+					want, ok := expected[info.OperationID]
+					if !ok {
+						continue
+					}
+					delete(expected, info.OperationID)
+					var names []string
+					for _, field := range info.BodyFormFields {
+						names = append(names, field.JSONName)
+					}
+					if want {
+						assert.Contains(t, names, "deviceCredentialOverrides", info.Name)
+					} else {
+						assert.NotContains(t, names, "deviceCredentialOverrides", info.Name)
+					}
+				}
+				require.Empty(t, expected)
+			},
+		},
+		{
 			name: "concise aliases",
 			run: func(t *testing.T) {
 				spec, err := ParseSpec(openapi.Spec)
@@ -474,6 +503,7 @@ func TestGeneratedCommandInfos(t *testing.T) {
 				assert.Equal(t, "machine-power-control-machine", operations["machine power"])
 				assert.Equal(t, "get-all-dpu-machines", operations["dpu-machine list"])
 				assert.Equal(t, "get-dpu-machine", operations["dpu-machine get"])
+				assert.Equal(t, "get-all-dpu-machine-health-report", operations["dpu-machine health-report list"])
 				assert.Equal(t,
 					"machine-power-control-machine",
 					operations["machine power-control-machine machine-power-control-machine"],
@@ -1272,6 +1302,45 @@ func testNewApp_DpuExtensionServiceServiceVpcInterfaces(t *testing.T) {
 	}
 }
 
+func testNewAppTrayCredentialObjectFlags(t *testing.T) {
+	app, err := NewApp(openapi.Spec)
+	require.NoError(t, err)
+	tray := app.Command("tray")
+	require.NotNil(t, tray)
+	for _, action := range []string{"power", "power-all", "firmware", "firmware-all"} {
+		t.Run(action, func(t *testing.T) {
+			command := tray.Command(action)
+			require.NotNil(t, command)
+			require.NotNil(t, command.Action)
+			var names []string
+			for _, flag := range command.Flags {
+				names = append(names, flag.Names()...)
+			}
+			assert.NotContains(t, names, "device-credential-overrides")
+			assert.Contains(t, names, "data-file")
+			assert.Contains(t, names, "override-readiness-check")
+		})
+	}
+}
+
+func testNewAppTrayPowerCredentialDataFile(t *testing.T) {
+	const body = `{"state":"Cycle","siteId":"60189e9c-7d12-438c-b9ca-6998d9c364b1","overrideReadinessCheck":true,"deviceCredentialOverrides":{"nvos":{"username":"operator","password":"example"}}}`
+	requestPath := filepath.Join(t.TempDir(), "power.json")
+	require.NoError(t, os.WriteFile(requestPath, []byte(body), 0600))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		assert.JSONEq(t, body, string(data))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"taskIds":[]}`)
+	}))
+	t.Cleanup(server.Close)
+	app, err := NewApp(openapi.Spec)
+	require.NoError(t, err)
+	require.NoError(t, app.Run([]string{"nicocli", "--base-url", server.URL, "--org", "test-org", "--token", "test-token",
+		"tray", "power", "--data-file", requestPath, "90189e9c-7d12-438c-b9ca-6998d9c364b1"}))
+}
+
 // TestBuildActionCommand_UsageTextUsesBinaryName guards against regressing the
 // dynamic usage string back to the literal "cli" prefix. Per-command --help
 // output renders UsageText, so a wrong prefix shows up as
@@ -1691,6 +1760,7 @@ func TestBuildCommands_RunnablePaths(t *testing.T) {
 		{name: "DNS Domain delete", path: []string{"dns-domain", "delete"}},
 		{name: "NVLink Domain list", path: []string{"domain", "list"}},
 		{name: "NVLink Domain get", path: []string{"domain", "get"}},
+		{name: "NVLink Domain delete", path: []string{"domain", "delete"}},
 		{name: "tenant current", path: []string{"tenant", "current"}},
 		{name: "infrastructure provider current", path: []string{"infrastructure-provider", "current"}},
 		{name: "service account current", path: []string{"service-account", "current"}},
@@ -1698,6 +1768,7 @@ func TestBuildCommands_RunnablePaths(t *testing.T) {
 		{name: "machine multiplane update", path: []string{"machine", "spectrumx-multiplane", "update"}},
 		{name: "machine health report delete", path: []string{"machine", "health-report", "delete"}},
 		{name: "machine health report list", path: []string{"machine", "health-report", "list"}},
+		{name: "DPU Machine health report list", path: []string{"dpu-machine", "health-report", "list"}},
 		{name: "machine health report update", path: []string{"machine", "health-report", "update"}},
 		{name: "machine BMC reset", path: []string{"machine", "bmc", "reset"}},
 		{name: "machine DPU reprovision", path: []string{"machine", "dpu", "reprovision"}},
@@ -2472,6 +2543,8 @@ func TestNewApp(t *testing.T) {
 		{name: "preserves repeated query flags", run: testNewAppPreservesRepeatedQueryFlags},
 		{name: "preserves repeated filters across pages", run: testNewAppListAllPreservesRepeatedFilters},
 		{name: "power commands", run: testNewAppPowerCommands},
+		{name: "tray credential object flags", run: testNewAppTrayCredentialObjectFlags},
+		{name: "tray power credential data file", run: testNewAppTrayPowerCredentialDataFile},
 		{name: "firmware commands", run: testNewAppFirmwareCommands},
 		{
 			name: "array enum values in help",
@@ -2533,6 +2606,15 @@ func testNewAppPowerCommands(t *testing.T) {
 			method:   http.MethodPatch,
 			wantBody: `{"siteId":"550e8400-e29b-41d4-a716-446655440000","state":"On"}`,
 			wantPath: "/v2/org/test-org/nico/rack/rack-01/power",
+		},
+		{
+			// The DPU Machine alias must send the Site in the body, not the query.
+			name:     "change DPU Machine power",
+			command:  []string{"dpu-machine", "power"},
+			args:     []string{"--site-id", siteID, "--action", "ForceRestart", "dpu-01"},
+			method:   http.MethodPatch,
+			wantBody: `{"siteId":"550e8400-e29b-41d4-a716-446655440000","action":"ForceRestart"}`,
+			wantPath: "/v2/org/test-org/nico/dpu/dpu-01/power",
 		},
 	}
 
@@ -2629,30 +2711,47 @@ func testNewAppArrayEnumHelp(t *testing.T) {
 	}
 }
 
-// testNewAppFirmwareCommands proves the generated getter is executable and
-// renders nested firmware evidence, without changing the existing update command.
+// testNewAppFirmwareCommands proves the generated getters render nested
+// firmware evidence while the existing update commands still send PATCH.
 func testNewAppFirmwareCommands(t *testing.T) {
 	const siteID = "550e8400-e29b-41d4-a716-446655440000"
 	for _, tc := range []struct {
-		name                          string
+		name, id, wantPath            string
 		command, flags                []string
 		method, query, body, response string
 	}{
 		{
 			// The default output must retain populated nested firmware evidence.
 			name: "read populated firmware", command: []string{"tray", "firmware-state", "get"},
+			id: "tray-01", wantPath: "/v2/org/test-org/nico/tray/tray-01/firmware",
 			flags: []string{"--site-id", siteID}, method: http.MethodGet, query: "siteId=" + siteID,
 			response: `{"id":"tray-01","type":"Compute","rackId":"rack-01","actual":{"source":"Redfish","observed":null,"entries":[{"inventoryId":"BMC","component":{"id":"BMC","name":"BMC firmware","version":"24.10"},"error":null}],"error":null},"desired":{"observed":null,"host":null,"comparisons":null,"error":"Unsupported"},"operations":{"actions":[],"actionsError":null,"tasks":[],"tasksError":null}}`,
 		},
 		{
 			// Empty lists and their availability errors must survive CLI output.
 			name: "read empty firmware", command: []string{"tray", "firmware-state", "get"},
+			id: "tray-01", wantPath: "/v2/org/test-org/nico/tray/tray-01/firmware",
 			flags: []string{"--site-id", siteID, "--output", "json"}, method: http.MethodGet, query: "siteId=" + siteID,
 			response: `{"id":null,"type":"NVSwitch","rackId":null,"actual":{"source":null,"observed":null,"entries":[],"error":"NotLinked"},"desired":{"observed":null,"host":null,"comparisons":null,"error":"NotLinked"},"operations":{"actions":[],"actionsError":{"read":"NotLinked","stored":null,"rackContext":null,"backend":null},"tasks":[],"tasksError":"NotLinked"}}`,
 		},
 		{
 			// The existing update alias still dispatches PATCH with a body at the same URL.
 			name: "update firmware", command: []string{"tray", "firmware"},
+			id: "tray-01", wantPath: "/v2/org/test-org/nico/tray/tray-01/firmware",
+			flags: []string{"--site-id", siteID, "--output", "json"}, method: http.MethodPatch,
+			body: `{"siteId":"550e8400-e29b-41d4-a716-446655440000"}`, response: `{"taskIds":[]}`,
+		},
+		{
+			// Opaque rack IDs and nested firmware must survive the generated command unchanged.
+			name: "read populated rack firmware", command: []string{"rack", "firmware-state", "get"},
+			id: "Rack/A%2F+", wantPath: "/v2/org/test-org/nico/rack/Rack%2FA%252F+/firmware",
+			flags: []string{"--site-id", siteID}, method: http.MethodGet, query: "siteId=" + siteID,
+			response: `{"id":"Rack/A%2F+","actual":{"total":1,"reporting":1,"unsupported":0,"unavailable":0},"desired":{"total":1,"reporting":0,"unsupported":1,"unavailable":0},"operations":{"tasks":[],"tasksError":null},"components":[{"id":"tray-01","type":"Compute","actual":{"source":"Redfish","observed":null,"entries":[{"inventoryId":"BMC","component":{"id":"BMC","name":"BMC firmware","version":"24.10"},"error":null}],"error":null},"desired":{"observed":null,"host":null,"comparisons":null,"error":"Unsupported"},"operations":{"actions":[],"actionsError":null,"tasks":[],"tasksError":null}}]}`,
+		},
+		{
+			// Adding the rack getter must not replace the existing firmware update alias.
+			name: "update rack firmware", command: []string{"rack", "firmware"},
+			id: "rack-01", wantPath: "/v2/org/test-org/nico/rack/rack-01/firmware",
 			flags: []string{"--site-id", siteID, "--output", "json"}, method: http.MethodPatch,
 			body: `{"siteId":"550e8400-e29b-41d4-a716-446655440000"}`, response: `{"taskIds":[]}`,
 		},
@@ -2662,8 +2761,9 @@ func testNewAppFirmwareCommands(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
 				assert.Equal(t, tc.method, r.Method)
-				assert.Equal(t, "/v2/org/test-org/nico/tray/tray-01/firmware", r.URL.Path)
+				assert.Equal(t, tc.wantPath, r.URL.EscapedPath())
 				assert.Equal(t, tc.query, r.URL.RawQuery)
+				assert.Equal(t, "Bearer test-token", r.Header.Get("Authorization"))
 				body, err := io.ReadAll(r.Body)
 				assert.NoError(t, err)
 				if tc.body == "" {
@@ -2695,7 +2795,7 @@ func testNewAppFirmwareCommands(t *testing.T) {
 			args := []string{"nicocli", "--base-url", server.URL, "--org", "test-org", "--token", "test-token"}
 			args = append(args, tc.command...)
 			args = append(args, tc.flags...)
-			args = append(args, "tray-01")
+			args = append(args, tc.id)
 
 			output := captureStdout(t, func() { err = app.Run(args) })
 

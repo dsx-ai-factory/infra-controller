@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use carbide_uuid::machine::MachineId;
-use carbide_uuid::nvlink::NvLinkDomainId;
+use carbide_uuid::nvlink::NvLinkFabricId;
 use carbide_uuid::power_shelf::PowerShelfId;
 use carbide_uuid::rack::RackId;
 use carbide_uuid::switch::SwitchId;
@@ -198,7 +198,7 @@ impl EventContext {
     }
 
     /// Returns the NVLink domain UUID associated with the endpoint, when known.
-    pub fn nvlink_domain_uuid(&self) -> Option<NvLinkDomainId> {
+    pub fn nvlink_domain_uuid(&self) -> Option<NvLinkFabricId> {
         match &self.metadata {
             Some(EndpointMetadata::Machine(machine)) => machine.nvlink_domain_uuid,
             Some(EndpointMetadata::Switch(switch)) => switch.nvlink_domain_uuid,
@@ -957,7 +957,7 @@ mod tests {
 
     use carbide_test_support::value_scenarios;
     use carbide_uuid::machine::MachineId;
-    use carbide_uuid::nvlink::NvLinkDomainId;
+    use carbide_uuid::nvlink::NvLinkFabricId;
     use carbide_uuid::power_shelf::PowerShelfId;
     use carbide_uuid::rack::RackId;
     use carbide_uuid::switch::SwitchId;
@@ -1139,8 +1139,8 @@ mod tests {
             .expect("valid power shelf id")
     }
 
-    fn nvlink_domain_id() -> NvLinkDomainId {
-        NvLinkDomainId::from_str("9f4b45ec-705a-4af4-89f7-a112bc9c8f4e")
+    fn nvlink_domain_id() -> NvLinkFabricId {
+        NvLinkFabricId::from_str("9f4b45ec-705a-4af4-89f7-a112bc9c8f4e")
             .expect("valid non-nil NVLink domain id")
     }
 

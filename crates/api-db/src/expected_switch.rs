@@ -388,33 +388,25 @@ pub async fn find_for_update(
 
     // Lock the base row only. The NVOS ports are loaded separately below rather
     // than via the JSON aggregate subquery, which cannot sit under `FOR UPDATE`.
-    let (query, key) = if let Some(id) = req.expected_switch_id {
-        (
-            format!(
-                "SELECT {EXPECTED_SWITCH_BASE_COLUMNS} FROM expected_switches \
-                 WHERE expected_switch_id=$1::uuid FOR UPDATE"
-            ),
-            id.to_string(),
-        )
+    let mut query = sqlx::QueryBuilder::new(format!(
+        "SELECT {EXPECTED_SWITCH_BASE_COLUMNS} FROM expected_switches WHERE "
+    ));
+    if let Some(id) = req.expected_switch_id {
+        query.push("expected_switch_id=").push_bind(id);
     } else if let Some(mac) = req.bmc_mac_address {
-        (
-            format!(
-                "SELECT {EXPECTED_SWITCH_BASE_COLUMNS} FROM expected_switches \
-                 WHERE bmc_mac_address=$1::macaddr FOR UPDATE"
-            ),
-            mac.to_string(),
-        )
+        query.push("bmc_mac_address=").push_bind(mac);
     } else {
         return Err(DatabaseError::InvalidArgument(
             "either expected_switch_id or bmc_mac_address must be provided".into(),
         ));
-    };
+    }
+    query.push(" FOR UPDATE");
 
-    let mut found: Option<ExpectedSwitch> = sqlx::query_as(sqlx::AssertSqlSafe(query.as_str()))
-        .bind(key)
+    let mut found: Option<ExpectedSwitch> = query
+        .build_query_as()
         .fetch_optional(&mut *txn)
         .await
-        .map_err(|err| DatabaseError::query(&query, err))?;
+        .map_err(|err| DatabaseError::query(query.sql(), err))?;
 
     if let Some(ref mut switch) = found {
         switch.nvos_interfaces =
@@ -500,6 +492,14 @@ pub async fn update(txn: &mut Transaction<'_>, switch: &ExpectedSwitch) -> Datab
     // one unit against concurrent expected-switch writers.
     lock_expected_switch_writes(&mut *txn).await?;
 
+    let not_found = || DatabaseError::NotFoundError {
+        kind: "expected_switch",
+        id: match switch.expected_switch_id {
+            Some(id) => id.to_string(),
+            None => switch.bmc_mac_address.to_string(),
+        },
+    };
+
     // Resolve the target first: a missing switch reports NotFound rather than
     // a MAC conflict, and the current row bounds the conflict check to newly
     // claimed MACs. Re-asserting a list the row already holds stays valid.
@@ -511,13 +511,7 @@ pub async fn update(txn: &mut Transaction<'_>, switch: &ExpectedSwitch) -> Datab
         },
     )
     .await?
-    .ok_or_else(|| DatabaseError::NotFoundError {
-        kind: "expected_switch",
-        id: switch
-            .expected_switch_id
-            .map(|id| id.to_string())
-            .unwrap_or_else(|| switch.bmc_mac_address.to_string()),
-    })?;
+    .ok_or_else(not_found)?;
 
     let current_macs = current.nvos_mac_addresses();
     let newly_claimed: Vec<MacAddress> = switch
@@ -532,32 +526,28 @@ pub async fn update(txn: &mut Transaction<'_>, switch: &ExpectedSwitch) -> Datab
     }
 
     macro_rules! update_expected_switch_query {
-        ($where_clause:literal) => {
-            concat!(
+        ($column:literal, $key:expr) => {{
+            let sql = concat!(
                 "UPDATE expected_switches \
-                 SET bmc_username=$1, bmc_password=$2, serial_number=$3, bmc_ip_address=$4, \
-                     metadata_name=$5, metadata_description=$6, metadata_labels=$7, \
-                     rack_id=$8, nvos_username=$9, nvos_password=$10, \
-                     bmc_retain_credentials=COALESCE($11, bmc_retain_credentials), \
-                     nvos_ip_address=$12::inet \
+                 SET bmc_username=$2, bmc_password=$3, serial_number=$4, bmc_ip_address=$5, \
+                     metadata_name=$6, metadata_description=$7, metadata_labels=$8, \
+                     rack_id=$9, nvos_username=$10, nvos_password=$11, \
+                     bmc_retain_credentials=COALESCE($12, bmc_retain_credentials), \
+                     nvos_ip_address=$13::inet \
                  WHERE ",
-                $where_clause,
-            )
-        };
+                $column,
+                "=$1",
+            );
+            (sql, sqlx::query(sql).bind($key))
+        }};
     }
 
-    let (query, target_id) = match switch.expected_switch_id {
-        Some(id) => (
-            update_expected_switch_query!("expected_switch_id=$13::uuid"),
-            id.to_string(),
-        ),
-        None => (
-            update_expected_switch_query!("bmc_mac_address=$13::macaddr"),
-            switch.bmc_mac_address.to_string(),
-        ),
+    let (sql, query) = match switch.expected_switch_id {
+        Some(id) => update_expected_switch_query!("expected_switch_id", id),
+        None => update_expected_switch_query!("bmc_mac_address", switch.bmc_mac_address),
     };
 
-    let result = sqlx::query(query)
+    let result = query
         .bind(&switch.bmc_username)
         .bind(&switch.bmc_password)
         .bind(&switch.serial_number)
@@ -570,16 +560,12 @@ pub async fn update(txn: &mut Transaction<'_>, switch: &ExpectedSwitch) -> Datab
         .bind(&switch.nvos_password)
         .bind(switch.bmc_retain_credentials)
         .bind(switch.nvos_ip_address)
-        .bind(&target_id)
         .execute(&mut *txn)
         .await
-        .map_err(|err| DatabaseError::query(query, err))?;
+        .map_err(|err| DatabaseError::query(sql, err))?;
 
     if result.rows_affected() == 0 {
-        return Err(DatabaseError::NotFoundError {
-            kind: "expected_switch",
-            id: target_id,
-        });
+        return Err(not_found());
     }
 
     let interfaces = prepare_interfaces_for_persist(&switch.nvos_interfaces);

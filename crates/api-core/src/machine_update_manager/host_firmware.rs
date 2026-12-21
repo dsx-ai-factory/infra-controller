@@ -117,21 +117,30 @@ impl MachineUpdateModule for HostFirmwareUpdate {
             .pending_firmware_updates
             .store(machine_updates.len() as u64, Ordering::Relaxed);
 
+        // Freeze the batch budget after catalog and candidate discovery. A
+        // manual combined window committed since the pass snapshot uses a slot.
+        let reserved = if machine_updates.is_empty() || available_updates <= 0 {
+            HashSet::new()
+        } else {
+            super::newly_reserved_idle_hosts(&mut txn, updating_host_machines).await?
+        };
+        let available_updates = (available_updates.max(0) as usize).saturating_sub(reserved.len());
         // Discovery can return a host once per BMC address. Only successful,
         // distinct admissions consume this pass's budget.
         for machine_update in machine_updates {
-            if updates_started.len() as i32 >= available_updates {
+            if updates_started.len() >= available_updates {
                 break;
             }
             if updating_host_machines.contains(&machine_update.id)
+                || reserved.contains(&machine_update.id)
                 || updates_started.contains(&machine_update.id)
                 || host_on_disable_list(&self.config.firmware_global, &machine_update.id)
             {
                 continue;
             }
 
-            // Manual and rack writers do not share the manager's work lock.
-            // Preserve any request they committed after candidate discovery.
+            // A manual host request or a DPU/NIC claim can commit after the
+            // batch read. Recheck both on the host row before queuing firmware.
             if !db::host_machine_update::try_trigger_host_reprovisioning_request(
                 &mut txn,
                 "Automated",

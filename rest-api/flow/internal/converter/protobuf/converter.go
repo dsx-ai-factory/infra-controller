@@ -16,18 +16,17 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	dbquery "github.com/NVIDIA/infra-controller/rest-api/flow/internal/db/query"
+	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/nicoapi"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/operation"
 	taskcommon "github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/common"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/operationrules"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/operations"
 	taskdef "github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/task"
-	identifier "github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/Identifier"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/deviceinfo"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/devicetypes"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/location"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/inventoryobjects/bmc"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/inventoryobjects/component"
-	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/inventoryobjects/nvldomain"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/inventoryobjects/rack"
 	pb "github.com/NVIDIA/infra-controller/rest-api/flow/pkg/proto/v1"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/types"
@@ -235,12 +234,7 @@ func ComponentFrom(c *pb.Component) (*component.Component, error) {
 	if componentID != nil {
 		info.ID = *componentID
 	}
-	domainID, err := OptionalUUIDFrom(c.GetNvlDomainId())
-	if err != nil {
-		return nil, fmt.Errorf("component nvl_domain_id %w", err)
-	}
-
-	result := &component.Component{
+	return &component.Component{
 		Type:            ComponentTypeFrom(c.GetType()),
 		Info:            info,
 		FirmwareVersion: c.GetFirmwareVersion(),
@@ -250,11 +244,7 @@ func ComponentFrom(c *pb.Component) (*component.Component, error) {
 		PowerState:      c.GetPowerState(),
 		RackExternalID:  c.GetRackExternalId(),
 		Health:          HealthReportFrom(c.GetHealth()),
-	}
-	if domainID != nil {
-		result.NVLDomainID = *domainID
-	}
-	return result, nil
+	}, nil
 }
 
 // RackFrom converts a protobuf Rack to an internal Rack. It rejects invalid
@@ -273,21 +263,6 @@ func RackFrom(r *pb.Rack) (*rack.Rack, error) {
 	if rackID != nil {
 		info.ID = *rackID
 	}
-	domainIDs, err := RequiredUUIDsFrom(r.GetNvlDomainIds())
-	if err != nil {
-		return nil, fmt.Errorf("rack nvl_domain_ids %w", err)
-	}
-	var domainID uuid.UUID
-	if len(domainIDs) > 0 {
-		domainID = domainIDs[0]
-	}
-	if len(domainIDs) > 1 {
-		log.Warn().
-			Int("domain_id_count", len(domainIDs)).
-			Str("rack_id", info.ID.String()).
-			Msg("Rack has multiple NVLink domain IDs; using the first")
-	}
-
 	components := make([]component.Component, 0, len(r.GetComponents()))
 	for i, c := range r.GetComponents() {
 		converted, err := ComponentFrom(c)
@@ -296,9 +271,6 @@ func RackFrom(r *pb.Rack) (*rack.Rack, error) {
 		}
 		if converted == nil {
 			return nil, fmt.Errorf("rack component %d is required", i)
-		}
-		if converted.NVLDomainID == uuid.Nil {
-			converted.NVLDomainID = domainID
 		}
 		components = append(components, *converted)
 	}
@@ -312,7 +284,6 @@ func RackFrom(r *pb.Rack) (*rack.Rack, error) {
 	}
 	// OperationStatus is deliberately ignored on input. Flow derives this
 	// read-only field from persisted component statuses for Rack responses.
-	result.NVLDomainID = domainID
 	return result, nil
 }
 
@@ -401,31 +372,6 @@ func componentFilterFieldToColumn(field pb.ComponentFilterField) string {
 	default:
 		return ""
 	}
-}
-
-// IdentifierFrom converts a protobuf Identifier to an internal Identifier.
-func IdentifierFrom(info *pb.Identifier) *identifier.Identifier {
-	if info == nil {
-		return nil
-	}
-
-	return identifier.New(UUIDFrom(info.GetId()), info.GetName())
-}
-
-// NVLDomainFrom converts a protobuf NVLDomain to an internal NVLDomain.
-func NVLDomainFrom(info *pb.NVLDomain) *nvldomain.NVLDomain {
-	if info == nil || info.GetIdentifier() == nil {
-		return nil
-	}
-
-	domain := &nvldomain.NVLDomain{
-		Identifier: *IdentifierFrom(info.GetIdentifier()),
-	}
-	domain.Identifier.ExternalID = info.GetExternalId()
-	if clusterID, err := uuid.Parse(info.GetNmxcClusterId()); err == nil && clusterID != uuid.Nil {
-		domain.NMXCClusterID = &clusterID
-	}
-	return domain
 }
 
 // PowerControlOpFrom converts a protobuf PowerControlOp to an internal PowerOperation.
@@ -682,20 +628,18 @@ func ComponentTo(c *component.Component) *pb.Component {
 	}
 
 	return &pb.Component{
-		Type:                ComponentTypeTo(c.Type),
-		Info:                DeviceInfoTo(&c.Info),
-		FirmwareVersion:     c.FirmwareVersion,
-		Position:            RackPositionTo(&c.Position),
-		Bmcs:                bmcInfos,
-		ComponentId:         c.ComponentID,
-		RackId:              UUIDTo(c.RackID),
-		NvlDomainId:         UUIDTo(c.NVLDomainID),
-		NvlDomainExternalId: c.NVLDomainExternalID,
-		PowerState:          c.PowerState,
-		Status:              ComponentOperationStatusTo(c.Status),
-		Health:              HealthReportTo(c.Health),
-		LeakStatus:          LeakStatusTo(c.LeakStatus),
-		RackExternalId:      c.RackExternalID,
+		Type:            ComponentTypeTo(c.Type),
+		Info:            DeviceInfoTo(&c.Info),
+		FirmwareVersion: c.FirmwareVersion,
+		Position:        RackPositionTo(&c.Position),
+		Bmcs:            bmcInfos,
+		ComponentId:     c.ComponentID,
+		RackId:          UUIDTo(c.RackID),
+		PowerState:      c.PowerState,
+		Status:          ComponentOperationStatusTo(c.Status),
+		Health:          HealthReportTo(c.Health),
+		LeakStatus:      LeakStatusTo(c.LeakStatus),
+		RackExternalId:  c.RackExternalID,
 	}
 }
 
@@ -849,29 +793,90 @@ func ComponentOperationStatusTo(s *types.ComponentOperationStatus) *pb.Component
 	}
 }
 
-// NVLinkDomainFromInventory exposes group identity while aggregating its member racks.
-func NVLinkDomainFromInventory(domain *nvldomain.NVLDomain, racks []*rack.Rack) *pb.NVLinkDomain {
-	d := &pb.NVLinkDomain{Id: domain.Identifier.ExternalID, RackGroupId: domain.Identifier.ExternalID, Name: domain.Name()}
-	if domain.NMXCClusterID != nil {
-		clusterID := domain.NMXCClusterID.String()
-		d.NmxcClusterId = &clusterID
+// NVLinkDomainTo converts a Core NVLink Domain and the Flow components of its
+// discovered members. The operation status aggregates those components'
+// phases; the components themselves are returned only when requested.
+func NVLinkDomainTo(domain *nicoapi.NVLinkDomain, components []*component.Component, withComponents bool) *pb.NVLinkDomain {
+	d := &pb.NVLinkDomain{
+		Id:             domain.ID,
+		RackGroupId:    domain.RackGroupID,
+		Members:        make([]*pb.NVLinkDomainMember, 0, len(domain.Members)),
+		LifecycleState: domain.LifecycleState,
+		LifecycleError: domain.LifecycleError,
 	}
-	statuses := make([]*types.ComponentOperationStatus, 0, len(racks))
-	for i, rack := range racks {
-		projected := RackTo(rack)
-		topology := rackTopology(projected.GetRackProfileId())
-		if i == 0 {
-			d.Topology = topology
-		} else if topology == nil || d.GetTopology() != *topology {
-			d.Topology = nil
+	if domain.Name != nil {
+		d.Name = *domain.Name
+	}
+	for _, member := range domain.Members {
+		d.Members = append(d.Members, &pb.NVLinkDomainMember{
+			RackIndex:     member.RackIndex,
+			SlotIndex:     member.SlotIndex,
+			ComponentType: member.ComponentType,
+			ComponentId:   member.ComponentID,
+		})
+	}
+	if domain.DeletionRequestedAt != nil {
+		d.DeletionRequestedAt = timestamppb.New(*domain.DeletionRequestedAt)
+	}
+	statuses := make([]*types.ComponentOperationStatus, 0, len(components))
+	for _, comp := range components {
+		statuses = append(statuses, comp.Status)
+		if withComponents {
+			d.Components = append(d.Components, ComponentTo(comp))
 		}
-		d.Components = append(d.Components, projected.Components...)
-		statuses = append(statuses, &types.ComponentOperationStatus{Phase: rack.OperationStatus})
 	}
 	d.OperationStatus = PhaseTo(types.AggregateComponentOperationStatus(statuses))
 	return d
 }
 
+// NVLinkDomainClusterID returns the NMX-C domain UUID observed on a Domain's
+// member switches when every observation agrees. It is nil without an
+// observation, or when an observation is invalid or they disagree; the last
+// two are logged, since member switches of one Domain share one NMX-C domain.
+func NVLinkDomainClusterID(domainID string, switchIDs []string, observed map[string]string) *string {
+	var cluster uuid.UUID
+	for _, id := range switchIDs {
+		value, ok := observed[id]
+		if !ok {
+			continue
+		}
+		parsed, err := uuid.Parse(value)
+		if err != nil || parsed == uuid.Nil {
+			log.Warn().Str("nvlink_domain_id", domainID).Str("switch_id", id).Str("nmxc_cluster_id", value).
+				Msg("NVLink Domain member switch reports an invalid NMX-C cluster ID; reporting none")
+			return nil
+		}
+		if cluster != uuid.Nil && cluster != parsed {
+			log.Warn().Str("nvlink_domain_id", domainID).Str("switch_id", id).
+				Str("nmxc_cluster_id", parsed.String()).Str("other_nmxc_cluster_id", cluster.String()).
+				Msg("NVLink Domain member switches report different NMX-C cluster IDs; reporting none")
+			return nil
+		}
+		cluster = parsed
+	}
+	if cluster == uuid.Nil {
+		return nil
+	}
+	clusterID := cluster.String()
+	return &clusterID
+}
+
+// NVLinkDomainTopology returns the topology shared by the rack profiles of a
+// Domain's member racks. It is nil without a member rack, or when a profile
+// names no topology or the profiles disagree.
+func NVLinkDomainTopology(rackProfileIDs []string) *string {
+	var topology *string
+	for _, profile := range rackProfileIDs {
+		current := rackTopology(profile)
+		if current == nil || (topology != nil && *topology != *current) {
+			return nil
+		}
+		topology = current
+	}
+	return topology
+}
+
+// rackTopology strips the vendor suffix from a rack profile ID.
 func rackTopology(profile string) *string {
 	profile = strings.TrimSuffix(profile, "_NO_POWERSHELF")
 	for _, suffix := range []string{"_WIWYNN", "_LENOVO", "_SMC", "_NVIDIA"} {
@@ -894,10 +899,6 @@ func RackTo(r *rack.Rack) *pb.Rack {
 
 	components := make([]*pb.Component, 0, len(r.Components))
 	for _, c := range r.Components {
-		if c.NVLDomainID == uuid.Nil {
-			c.NVLDomainID = r.NVLDomainID
-		}
-		c.NVLDomainExternalID = r.NVLDomainExternalID
 		components = append(components, ComponentTo(&c))
 	}
 
@@ -910,12 +911,6 @@ func RackTo(r *rack.Rack) *pb.Rack {
 		OperationStatus:        PhaseTo(r.OperationStatus),
 		OperationStatusDetails: r.OperationStatusDetails.ToProto(),
 		Health:                 HealthReportTo(r.Health),
-	}
-	if r.NVLDomainID != uuid.Nil {
-		result.NvlDomainIds = UUIDsTo([]uuid.UUID{r.NVLDomainID})
-	}
-	if r.NVLDomainExternalID != nil {
-		result.NvlDomainExternalIds = []string{*r.NVLDomainExternalID}
 	}
 
 	return result
@@ -1098,35 +1093,6 @@ func componentOrderByColumnToField(column string) pb.ComponentOrderByField {
 	default:
 		return pb.ComponentOrderByField_COMPONENT_ORDER_BY_FIELD_UNSPECIFIED
 	}
-}
-
-func IdentifierTo(info *identifier.Identifier) *pb.Identifier {
-	if info == nil {
-		return nil
-	}
-
-	return &pb.Identifier{
-		Id:   UUIDTo(info.ID),
-		Name: info.Name,
-	}
-}
-
-func NVLDomainTo(info *nvldomain.NVLDomain) *pb.NVLDomain {
-	if info == nil {
-		return nil
-	}
-
-	domain := &pb.NVLDomain{
-		Identifier: IdentifierTo(&info.Identifier),
-	}
-	if info.Identifier.ExternalID != "" {
-		domain.ExternalId = &info.Identifier.ExternalID
-	}
-	if info.NMXCClusterID != nil {
-		clusterID := info.NMXCClusterID.String()
-		domain.NmxcClusterId = &clusterID
-	}
-	return domain
 }
 
 // ========================================
@@ -1587,6 +1553,9 @@ func ScheduledOperationFrom(
 
 	switch r := scheduled.GetOperation().(type) {
 	case *pb.ScheduledOperation_PowerOn:
+		if r.PowerOn.GetDeviceCredentialOverrides() != nil {
+			return nil, operation.TargetSpec{}, nil, nil, fmt.Errorf("scheduled power operations do not support device credential overrides")
+		}
 		ts, err := TargetSpecFrom(r.PowerOn.GetTargetSpec())
 		if err != nil {
 			return nil, operation.TargetSpec{}, nil, nil, fmt.Errorf(
@@ -1600,6 +1569,9 @@ func ScheduledOperationFrom(
 		}, ts, r.PowerOn.GetQueueOptions(), r.PowerOn.GetRuleId(), nil
 
 	case *pb.ScheduledOperation_PowerOff:
+		if r.PowerOff.GetDeviceCredentialOverrides() != nil {
+			return nil, operation.TargetSpec{}, nil, nil, fmt.Errorf("scheduled power operations do not support device credential overrides")
+		}
 		powerOp := operations.PowerOperationPowerOff
 		if r.PowerOff.GetForced() {
 			powerOp = operations.PowerOperationForcePowerOff
@@ -1619,6 +1591,9 @@ func ScheduledOperationFrom(
 		}, ts, r.PowerOff.GetQueueOptions(), r.PowerOff.GetRuleId(), nil
 
 	case *pb.ScheduledOperation_PowerReset:
+		if r.PowerReset.GetDeviceCredentialOverrides() != nil {
+			return nil, operation.TargetSpec{}, nil, nil, fmt.Errorf("scheduled power operations do not support device credential overrides")
+		}
 		powerOp := operations.PowerOperationRestart
 		if r.PowerReset.GetForced() {
 			powerOp = operations.PowerOperationForceRestart
@@ -1660,7 +1635,7 @@ func ScheduledOperationFrom(
 		return &operations.BringUpTaskInfo{OpCode: taskcommon.OpCodeIngest}, ts, nil, r.Ingest.GetRuleId(), nil
 
 	case *pb.ScheduledOperation_UpgradeFirmware:
-		if r.UpgradeFirmware.GetDeviceCredentialOverrides() != nil {
+		if r.UpgradeFirmware.GetDeviceCredentialOverrides() != nil || r.UpgradeFirmware.GetReuseCredentialsForTargetPower() {
 			return nil, operation.TargetSpec{}, nil, nil, fmt.Errorf("scheduled firmware operations do not support device credential overrides")
 		}
 		info := &operations.FirmwareControlTaskInfo{

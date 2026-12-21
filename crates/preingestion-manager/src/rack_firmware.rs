@@ -19,7 +19,9 @@
 
 use std::net::IpAddr;
 
-use carbide_secrets::credentials::{BmcCredentialType, CredentialKey, Credentials};
+use carbide_secrets::credentials::{
+    BmcCredentialType, CredentialKey, CredentialReader, Credentials,
+};
 use component_manager::compute_tray_manager::{
     ComputeTrayEndpoint, ComputeTrayManager, ComputeTrayVendor,
 };
@@ -359,37 +361,21 @@ impl PreingestionManagerStatic {
             "credential reader is not configured for rack firmware updates".to_string()
         })?;
 
-        let access_token = match firmware_object.access_token_credential.as_ref() {
-            None => None,
-            Some(name) => {
-                let key = CredentialKey::FirmwareArtifactAccessToken { name: name.clone() };
+        let access_token =
+            match firmware_artifact_access_token(reader.as_ref(), firmware_object).await {
+                Ok(access_token) => access_token,
+                Err(error) => {
+                    tracing::warn!(
+                        bmc_ip_address = %explored.address,
+                        bmc_mac_address = %bmc_mac,
+                        credential_name = firmware_object.access_token_credential.as_deref(),
+                        %error,
+                        "Firmware artifact access-token credential is unavailable; will retry"
+                    );
 
-                match reader.get_credentials(&key).await {
-                    Ok(Some(Credentials::UsernamePassword { password, .. })) => Some(password),
-                    Ok(None) => {
-                        tracing::warn!(
-                            bmc_ip_address = %explored.address,
-                            bmc_mac_address = %bmc_mac,
-                            credential_name = %name,
-                            "Firmware artifact access-token credential is unavailable; will retry"
-                        );
-
-                        return Ok(None);
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            bmc_ip_address = %explored.address,
-                            bmc_mac_address = %bmc_mac,
-                            credential_name = %name,
-                            %error,
-                            "Firmware artifact access-token credential is unavailable; will retry"
-                        );
-
-                        return Ok(None);
-                    }
+                    return Ok(None);
                 }
-            }
-        };
+            };
 
         let config_json = match dependencies
             .firmware_object_fetcher
@@ -617,5 +603,28 @@ impl PreingestionManagerStatic {
         tracing::error!(bmc_ip_addresses = ?addresses, %reason, "Rack firmware preingestion failed");
         self.set_rack_firmware_state(addresses, PreingestionState::Failed { reason })
             .await
+    }
+}
+
+/// Reads the artifact access token that a rack profile's firmware object
+/// names. `Ok(None)` means it names none, so RMS receives its no-auth value.
+pub(super) async fn firmware_artifact_access_token(
+    reader: &dyn CredentialReader,
+    firmware_object: &RackFirmwareObjectConfig,
+) -> Result<Option<String>, String> {
+    let Some(name) = firmware_object.access_token_credential.as_ref() else {
+        return Ok(None);
+    };
+    match reader
+        .get_credentials(&CredentialKey::FirmwareArtifactAccessToken { name: name.clone() })
+        .await
+    {
+        Ok(Some(Credentials::UsernamePassword { password, .. })) => Ok(Some(password)),
+        Ok(None) => Err(format!(
+            "firmware artifact access-token credential {name} is not stored"
+        )),
+        Err(error) => Err(format!(
+            "firmware artifact access-token credential {name} is unavailable: {error}"
+        )),
     }
 }

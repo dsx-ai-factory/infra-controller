@@ -14,7 +14,6 @@ import (
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 )
 
 var (
@@ -53,10 +52,7 @@ Examples:
 func createUpdateClient() (pb.NVSwitchManagerClient, *grpc.ClientConn, context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 
-	conn, err := grpc.DialContext(ctx, updateServerAddr,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithBlock(),
-	)
+	conn, err := dialNVSwitchManager(ctx, updateServerAddr)
 	if err != nil {
 		cancel()
 		log.Fatalf("Failed to connect to server %s: %v", updateServerAddr, err)

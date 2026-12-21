@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-use carbide_uuid::nvlink::NvLinkDomainId;
+use carbide_uuid::nvlink::NvLinkFabricId;
 use health_report::{HealthReport, HealthReportApplyMode};
 use model::health::HealthReportSources;
 use sqlx::PgConnection;
@@ -28,7 +28,7 @@ const TABLE_NAME: &str = "nvlink_domain_health_reports";
 /// Finds the health report sources stored for an NVLink domain.
 pub async fn find(
     txn: impl DbReader<'_>,
-    domain_id: &NvLinkDomainId,
+    domain_id: &NvLinkFabricId,
 ) -> Result<Option<HealthReportSources>, DatabaseError> {
     let query = "SELECT health_reports FROM nvlink_domain_health_reports WHERE id = $1";
     let health_reports = sqlx::query_scalar::<_, sqlx::types::Json<HealthReportSources>>(query)
@@ -41,9 +41,9 @@ pub async fn find(
 }
 
 /// Lists NVLink domain IDs that have stored health reports.
-pub async fn list_domain_ids(txn: impl DbReader<'_>) -> Result<Vec<NvLinkDomainId>, DatabaseError> {
+pub async fn list_domain_ids(txn: impl DbReader<'_>) -> Result<Vec<NvLinkFabricId>, DatabaseError> {
     let query = "SELECT id FROM nvlink_domain_health_reports ORDER BY id";
-    let ids = sqlx::query_scalar::<_, NvLinkDomainId>(query)
+    let ids = sqlx::query_scalar::<_, NvLinkFabricId>(query)
         .fetch_all(txn)
         .await
         .map_err(|e| DatabaseError::new(query, e))?;
@@ -54,7 +54,7 @@ pub async fn list_domain_ids(txn: impl DbReader<'_>) -> Result<Vec<NvLinkDomainI
 /// Inserts or updates one health report source for an NVLink domain.
 pub async fn insert_health_report(
     txn: &mut PgConnection,
-    domain_id: &NvLinkDomainId,
+    domain_id: &NvLinkFabricId,
     mode: HealthReportApplyMode,
     health_report: &HealthReport,
 ) -> Result<(), DatabaseError> {
@@ -67,7 +67,7 @@ pub async fn insert_health_report(
 /// Removes one health report source from an NVLink domain.
 pub async fn remove_health_report(
     txn: &mut PgConnection,
-    domain_id: &NvLinkDomainId,
+    domain_id: &NvLinkFabricId,
     mode: HealthReportApplyMode,
     source: &str,
 ) -> Result<(), DatabaseError> {
@@ -94,7 +94,7 @@ pub async fn remove_health_report(
 /// Creates the domain row before applying a JSON health-report update.
 async fn ensure_row(
     txn: &mut PgConnection,
-    domain_id: &NvLinkDomainId,
+    domain_id: &NvLinkFabricId,
 ) -> Result<(), DatabaseError> {
     // Health reports can arrive before inventory creates an NVLink domain row,
     // so inserts lazily create the container row and then use the shared JSON

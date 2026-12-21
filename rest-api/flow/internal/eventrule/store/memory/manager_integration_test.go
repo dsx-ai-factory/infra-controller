@@ -32,8 +32,9 @@ func TestManagerIntegration(t *testing.T) {
 			Runtime:    eventscheduler.DefaultRuntimeConfig(),
 			Policy:     eventscheduler.DefaultPolicyConfig(),
 		},
-		Inventory:   integrationInventory{},
-		TaskManager: integrationTaskManager{},
+		Inventory:      integrationInventory{},
+		TaskManager:    integrationTaskManager{},
+		HandlingReader: integrationHandlingReader{},
 	})
 	require.NoError(t, err)
 
@@ -43,9 +44,10 @@ func TestManagerIntegration(t *testing.T) {
 
 	site, err := ruleManager.Create(ctx, integrationCreate(eventType, "site"))
 	require.NoError(t, err)
-	_, err = ruleManager.Bind(ctx, site.ID, eventrule.Scope{Type: eventrule.ScopeTypeSite})
+	_, err = ruleManager.Bind(ctx, site.ID, eventrule.Scope{Type: eventrule.ScopeTypeSite}, nil)
 	require.NoError(t, err)
-	require.NoError(t, ruleManager.SetEnabled(ctx, site.ID, true))
+	_, err = ruleManager.Update(ctx, site.ID, eventrule.RuleUpdate{Enabled: new(true)})
+	require.NoError(t, err)
 
 	loadedSite, err := ruleManager.GetByID(ctx, site.ID)
 	require.NoError(t, err)
@@ -57,11 +59,13 @@ func TestManagerIntegration(t *testing.T) {
 	_, err = ruleManager.Bind(ctx, rack.ID, eventrule.Scope{
 		Type: eventrule.ScopeTypeRack,
 		ID:   rackID,
-	})
+	}, nil)
 	require.NoError(t, err)
-	require.NoError(t, ruleManager.SetEnabled(ctx, rack.ID, true))
+	_, err = ruleManager.Update(ctx, rack.ID, eventrule.RuleUpdate{Enabled: new(true)})
+	require.NoError(t, err)
 
-	require.NoError(t, ruleManager.SetEnabled(ctx, rack.ID, false))
+	_, err = ruleManager.Update(ctx, rack.ID, eventrule.RuleUpdate{Enabled: new(false)})
+	require.NoError(t, err)
 
 	loadedRack, err := ruleManager.GetByID(ctx, rack.ID)
 	require.NoError(t, err)
@@ -75,6 +79,10 @@ func TestManagerIntegration(t *testing.T) {
 
 type integrationInventory struct{}
 
+func (integrationInventory) ResolveRackID(_ context.Context, ref identifier.Identifier) (uuid.UUID, error) {
+	return ref.ID, nil
+}
+
 func (integrationInventory) GetComponentByID(
 	context.Context,
 	uuid.UUID,
@@ -83,6 +91,8 @@ func (integrationInventory) GetComponentByID(
 }
 
 type integrationTaskManager struct{}
+
+type integrationHandlingReader struct{}
 
 func (integrationTaskManager) SubmitTask(
 	context.Context,
@@ -114,4 +124,8 @@ func integrationCreate(eventType eventrule.Type, name string) eventrule.RuleCrea
 			{Name: "noop", Spec: &eventrule.Noop{}},
 		}},
 	}
+}
+
+func (integrationHandlingReader) ListEventHandlings(context.Context, eventrule.HandlingQuery) ([]eventrule.Handling, int, error) {
+	return nil, 0, nil
 }

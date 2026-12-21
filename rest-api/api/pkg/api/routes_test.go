@@ -66,7 +66,7 @@ func TestNewAPIRoutes(t *testing.T) {
 		"expected-rack-group":       8,
 		"expected-switch":           7,
 		"instance-type":             5,
-		"machine":                   23,
+		"machine":                   25,
 		"allocation":                6,
 		"subnet":                    5,
 		"machine-instance-type":     3,
@@ -84,8 +84,8 @@ func TestNewAPIRoutes(t *testing.T) {
 		"task":                      3,
 		"rule":                      5,
 		"run":                       8,
-		"domain":                    12,
-		"rack":                      18,
+		"domain":                    13,
+		"rack":                      20,
 		"tray":                      16,
 		"stats":                     4,
 		"identity-config":           3,
@@ -183,6 +183,14 @@ func TestNewAPIRoutes(t *testing.T) {
 			assertRouteBefore(t, got, http.MethodGet, rackTaskPowerPath, http.MethodGet, "/org/:orgName/"+cfg.GetAPIName()+"/rack/task/:id")
 			assertRouteBefore(t, got, http.MethodGet, rackTaskPowerPath, http.MethodGet, rackPowerPath)
 
+			rackFirmwarePath := "/org/:orgName/" + cfg.GetAPIName() + "/rack/:id/firmware"
+			assertRouteExists(t, got, http.MethodGet, rackFirmwarePath)
+			assertRouteExists(t, got, http.MethodPatch, rackFirmwarePath)
+			rackTaskFirmwarePath := "/org/:orgName/" + cfg.GetAPIName() + "/rack/task/firmware"
+			assertRouteExists(t, got, http.MethodGet, rackTaskFirmwarePath)
+			assertRouteBefore(t, got, http.MethodGet, rackTaskFirmwarePath, http.MethodGet, "/org/:orgName/"+cfg.GetAPIName()+"/rack/task/:id")
+			assertRouteBefore(t, got, http.MethodGet, rackTaskFirmwarePath, http.MethodGet, rackFirmwarePath)
+
 			// Exercise Echo's selection among the actual routes. An inventory ID
 			// may equal the static task prefix; ordinary task UUIDs must still work.
 			router := echo.New()
@@ -215,6 +223,10 @@ func TestNewAPIRoutes(t *testing.T) {
 				{"rack named task", http.MethodGet, "/rack/task/power", apiHandler.NewGetRackPowerStateHandler(tt.args.dbSession, scp).ForRack("task")},
 				// PATCH retains its existing parameterized handler for the same rack ID.
 				{"power control rack named task", http.MethodPatch, "/rack/task/power", apiHandler.NewUpdateRackPowerStateHandler(tt.args.dbSession, tc, scp, cfg)},
+				// Rack firmware GET has its own handler and preserves the existing update.
+				{"rack firmware", http.MethodGet, "/rack/rack-01/firmware", apiHandler.NewGetRackFirmwareStateHandler(tt.args.dbSession, scp)},
+				{"rack firmware named task", http.MethodGet, "/rack/task/firmware", apiHandler.NewGetRackFirmwareStateHandler(tt.args.dbSession, scp).ForRack("task")},
+				{"firmware update rack named task", http.MethodPatch, "/rack/task/firmware", apiHandler.NewUpdateRackFirmwareHandler(tt.args.dbSession, tc, scp, cfg)},
 				// A valid task lookup continues to reach the original task handler.
 				{"rack task lookup", http.MethodGet, "/rack/task/00000000-0000-4000-8000-000000000001", apiHandler.NewGetTaskHandler(tt.args.dbSession, tc, scp, cfg)},
 			} {
@@ -231,7 +243,8 @@ func TestNewAPIRoutes(t *testing.T) {
 						}
 					}
 					assert.Equal(t, selection.want, selected)
-					if _, isFirmwareRead := selection.want.(apiHandler.GetTrayFirmwareStateHandler); isFirmwareRead {
+					switch selection.want.(type) {
+					case apiHandler.GetTrayFirmwareStateHandler, apiHandler.GetRackFirmwareStateHandler:
 						response := httptest.NewRecorder()
 						router.ServeHTTP(response, request)
 						assert.Equal(t, http.StatusForbidden, response.Code)
@@ -315,6 +328,8 @@ func TestNewAPIRoutes(t *testing.T) {
 			dpuPath := "/org/:orgName/" + cfg.GetAPIName() + "/dpu"
 			assertRouteExists(t, got, http.MethodGet, dpuPath)
 			assertRouteExists(t, got, http.MethodGet, dpuPath+"/:id")
+			assertRouteExists(t, got, http.MethodGet, dpuPath+"/:id/health-report")
+			assertRouteExists(t, got, http.MethodPatch, dpuPath+"/:id/power")
 			assertRouteExists(t, got, http.MethodPatch, machineAdminPath+"/bmc/reset")
 			assertRouteExists(t, got, http.MethodPatch, machineAdminPath+"/chassis/:chassisId/reset")
 			assertRouteExists(t, got, http.MethodPatch, machineAdminPath+"/dpu/reprovision")
@@ -358,6 +373,7 @@ func TestNewAPIRoutes(t *testing.T) {
 			domainPath := "/org/:orgName/" + cfg.GetAPIName() + "/domain/nvlink"
 			assertRouteExists(t, got, http.MethodGet, domainPath)
 			assertRouteExists(t, got, http.MethodGet, domainPath+"/:id")
+			assertRouteExists(t, got, http.MethodDelete, domainPath+"/:id")
 			assertRouteBefore(t, got, http.MethodPatch, domainPath+"/power", http.MethodGet, domainPath+"/:id")
 			assertRouteBefore(t, got, http.MethodPatch, domainPath+"/firmware", http.MethodGet, domainPath+"/:id")
 			assertRouteExists(t, got, http.MethodPatch, domainPath+"/power")

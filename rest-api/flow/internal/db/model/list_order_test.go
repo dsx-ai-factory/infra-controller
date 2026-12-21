@@ -77,17 +77,6 @@ func TestInventoryLists_StableOrderBeforePagination(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
-
-	t.Run("NVLink domains use default name and ID order", func(t *testing.T) {
-		db, mock := newListOrderTestDB(t)
-		mock.ExpectQuery(`ORDER BY "name" ASC, "id" ASC LIMIT 20`).
-			WillReturnRows(sqlmock.NewRows([]string{"id"}))
-
-		_, _, err := GetListOfNVLDomains(t.Context(), db, info, page)
-
-		require.NoError(t, err)
-		require.NoError(t, mock.ExpectationsWereMet())
-	})
 }
 
 func TestListOperationRules_StableOrderBeforePagination(t *testing.T) {

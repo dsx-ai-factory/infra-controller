@@ -14,28 +14,45 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+use std::future::Future;
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use carbide_host_support::registration::{DiscoveryRequest, register_with_client};
 use carbide_host_support::run_control::RunControl;
+use carbide_instrument::Instrumentation;
 use carbide_network::virtualization::VpcVirtualizationType;
+use carbide_uuid::machine::{DpuMachineId, MachineInterfaceId};
 use mac_address::MacAddress;
 use rpc::forge::{self, DpuNetworkStatus, ManagedHostNetworkConfigResponse};
+use rpc::protos::carbide_api_client::CarbideApiClient;
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 
-use crate::Registration;
+use crate::ethernet_virtualization::{self, Hostname, NvuePlatform, ServiceAddresses};
 use crate::main_loop::{
     CurrentNetworkVersion, ack_network_config_update, effective_virtualization_type,
-    ipv6_unicast_health_enabled, require_dhcp_before_ipv6_only_network_update,
-    set_astra_config_status,
+    ipv6_unicast_health_enabled, record_network_status_on_client,
+    require_dhcp_before_ipv6_only_network_update, set_astra_config_status,
 };
-use crate::periodic_config_fetcher::{InstanceMetadata, PeriodicConfigFetcherReader};
+use crate::periodic_config_fetcher::{
+    InstanceMetadata, PeriodicConfigFetcher, PeriodicConfigFetcherConfig,
+    PeriodicConfigFetcherReader,
+};
 use crate::util::jittered_interval;
+use crate::{HBNDeviceNames, Registration, registration_factory_mac};
 
 /// OS inputs and effects for the DPU agent's network reconciliation.
 #[async_trait]
-pub(super) trait AgentPlatform: Send {
+pub trait AgentPlatform: Send {
+    fn registered(&self, _machine_id: DpuMachineId) {}
+
+    fn health(&self) -> Option<rpc::health::HealthReport> {
+        None
+    }
+
     /// Prepares local HBN access and returns the configured virtualization override.
     async fn prepare_network(&mut self) -> eyre::Result<Option<VpcVirtualizationType>> {
         Ok(None)
@@ -83,14 +100,61 @@ pub(super) trait AgentPlatform: Send {
     ) -> eyre::Result<Vec<forge::InstanceInterfaceStatusObservation>>;
 
     async fn update_interface_state(&mut self, _plan: &AgentNetworkPlan<'_>, _applied: bool) {}
+
+    async fn stop_network(&mut self) {}
 }
 
 /// Inputs to the agent's network planners.
-pub(super) struct AgentNetworkPlan<'a> {
-    pub(super) desired: &'a ManagedHostNetworkConfigResponse,
+pub struct AgentNetworkPlan<'a> {
+    pub desired: &'a ManagedHostNetworkConfigResponse,
+    pub machine_id: DpuMachineId,
     pub(super) factory_mac: MacAddress,
     pub(super) virtualization_type: VpcVirtualizationType,
     pub(super) supplemental_config: Option<String>,
+}
+
+impl AgentNetworkPlan<'_> {
+    /// Simulated DPUs use the host listener from the gRPC DHCP configuration.
+    pub fn simulated_host_dhcp_address(&self) -> eyre::Result<Option<Ipv4Addr>> {
+        let device_names = HBNDeviceNames::hbn_23();
+        Ok(ethernet_virtualization::prepare_dhcp_grpc_update(
+            self.desired,
+            &ServiceAddresses::fake(),
+            device_names.clone(),
+            None,
+        )?
+        .and_then(|update| update.host_address(device_names.reps[0])))
+    }
+
+    pub fn render_simulated_nvue(&self, hostname: String) -> eyre::Result<String> {
+        ethernet_virtualization::render_nvue(
+            self.virtualization_type,
+            self.desired,
+            &ServiceAddresses::fake(),
+            NvuePlatform {
+                hostname: || Ok(Hostname::unqualified(hostname)),
+                hbn_version: "2.3.0-doca2.9.0".to_string(),
+                device_names: HBNDeviceNames::hbn_23(),
+                is_dpu_os: true,
+            },
+            self.supplemental_config.as_deref(),
+            None,
+        )
+    }
+    pub async fn observe_interfaces<F>(
+        &self,
+        virtual_mac: impl Fn(u32) -> F,
+    ) -> eyre::Result<Vec<forge::InstanceInterfaceStatusObservation>>
+    where
+        F: std::future::Future<Output = Option<String>> + Send,
+    {
+        ethernet_virtualization::build_interface_observations(
+            self.desired,
+            self.factory_mac,
+            virtual_mac,
+        )
+        .await
+    }
 }
 
 #[derive(Default)]
@@ -108,7 +172,7 @@ pub(super) async fn reconcile_network(
     version: &mut CurrentNetworkVersion,
     conf: &Arc<ManagedHostNetworkConfigResponse>,
     instance_data: Option<&InstanceMetadata>,
-    factory_mac: MacAddress,
+    identity: &Registration,
     status: &mut DpuNetworkStatus,
     config_reader: &PeriodicConfigFetcherReader,
 ) -> eyre::Result<NetworkUpdate> {
@@ -121,7 +185,8 @@ pub(super) async fn reconcile_network(
     };
     let mut plan = AgentNetworkPlan {
         desired: conf,
-        factory_mac,
+        machine_id: identity.machine_id,
+        factory_mac: identity.factory_mac_address,
         virtualization_type,
         supplemental_config: None,
     };
@@ -228,9 +293,12 @@ pub(super) async fn reconcile_network(
 
 /// Scheduling inputs for the DPU agent's long-running service.
 #[derive(Clone, Copy)]
-pub(super) struct AgentTimings {
-    pub(super) active_interval: Duration,
-    pub(super) idle_interval: Duration,
+pub struct AgentTimings {
+    pub config_fetch_interval: Duration,
+    pub active_interval: Duration,
+    pub idle_interval: Duration,
+    /// The embedded boot can retry while Site Explorer associates a device.
+    pub startup_retry_interval: Option<Duration>,
 }
 
 #[async_trait]
@@ -287,6 +355,7 @@ pub(super) struct AgentService<'a> {
     pub(super) identity: Registration,
     pub(super) build_version: &'a str,
     pub(super) timings: AgentTimings,
+    pub(super) exit_when_removed: bool,
 }
 
 impl AgentService<'_> {
@@ -322,7 +391,7 @@ impl AgentService<'_> {
                         &mut version,
                         &conf,
                         instance.as_deref(),
-                        self.identity.factory_mac_address,
+                        &self.identity,
                         status,
                         self.config_reader,
                     )
@@ -353,6 +422,9 @@ impl AgentService<'_> {
                 );
                 observation.healthy &= platform.report_status(report).await?;
             } else {
+                if self.exit_when_removed && self.config_reader.machine_removed() {
+                    eyre::bail!("DPU {} was removed", self.identity.machine_id);
+                }
                 // Reset only after two consecutive empty snapshots, as in the Linux agent.
                 if seen_blank {
                     platform.reset_network().await;
@@ -386,5 +458,209 @@ impl AgentService<'_> {
             }
         }
         Ok(())
+    }
+}
+
+async fn register_boot<F: Future<Output = eyre::Result<Registration>> + Send>(
+    control: &RunControl,
+    retry: Option<Duration>,
+    mut attempt: impl FnMut() -> F + Send,
+) -> eyre::Result<Option<Registration>> {
+    while let Some(active) = control.enter().await {
+        let result = control.cancellation().run_until_cancelled(attempt()).await;
+        drop(active);
+        match result {
+            Some(Ok(registration)) => return Ok(Some(registration)),
+            Some(Err(error)) => {
+                let Some(delay) = retry else {
+                    return Err(error);
+                };
+                tracing::debug!(%error, "DPU startup pending");
+                control.sleep(delay).await;
+            }
+            None => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+struct EmbeddedPlatform<P> {
+    network: P,
+    client: CarbideApiClient,
+    instrumentation: Instrumentation,
+}
+
+#[async_trait]
+impl<P: AgentPlatform> AgentServicePlatform for EmbeddedPlatform<P> {
+    type Network = P;
+
+    fn network(&mut self) -> &mut P {
+        &mut self.network
+    }
+
+    async fn observe(
+        &mut self,
+        _config: &Arc<ManagedHostNetworkConfigResponse>,
+        instance: Option<Arc<InstanceMetadata>>,
+        _update: &NetworkUpdate,
+        status: &mut DpuNetworkStatus,
+    ) -> bool {
+        status.instance_config_version = instance
+            .as_ref()
+            .map(|instance| instance.config_version.version_string());
+        status.dpu_health = self.network.health();
+        true
+    }
+
+    async fn report_status(&mut self, status: DpuNetworkStatus) -> eyre::Result<bool> {
+        let result = async {
+            let mut client = self.client.connection().await?;
+            record_network_status_on_client(&mut client, status, &self.instrumentation).await
+        }
+        .await;
+        match result {
+            Ok(()) => Ok(true),
+            Err(error)
+                if error
+                    .downcast_ref::<tonic::Status>()
+                    .is_some_and(|status| status.code() == tonic::Code::NotFound) =>
+            {
+                Err(error)
+            }
+            Err(error) => {
+                tracing::debug!(%error, "DPU status report failed");
+                Ok(false)
+            }
+        }
+    }
+}
+
+/// Configures one DPU boot with a caller-provided Core transport and platform.
+pub struct AgentRuntime<P> {
+    platform: P,
+    client: CarbideApiClient,
+    interface_id: MachineInterfaceId,
+    build_version: String,
+    inventory: rpc::DiscoveryInfo,
+}
+
+impl<P: AgentPlatform> AgentRuntime<P> {
+    pub fn new(
+        platform: P,
+        client: CarbideApiClient,
+        interface_id: MachineInterfaceId,
+        version_override: Option<String>,
+        inventory: rpc::DiscoveryInfo,
+    ) -> Self {
+        Self {
+            platform,
+            client,
+            interface_id,
+            build_version: version_override
+                .unwrap_or_else(|| carbide_version::v!(build_version).to_string()),
+            inventory,
+        }
+    }
+
+    async fn register(&self) -> eyre::Result<Registration> {
+        let factory_mac_address = registration_factory_mac(&self.inventory)?;
+        let registration = register_with_client(
+            &self.client,
+            DiscoveryRequest {
+                machine_interface_id: Some(self.interface_id.into()),
+                hardware_info: self.inventory.clone(),
+                create_machine: true,
+                discovery_reporter: rpc::MachineDiscoveryReporter::DpuAgent,
+                reporter_version: Some(self.build_version.clone()),
+            },
+        )
+        .await?;
+        Ok(Registration {
+            machine_id: DpuMachineId::try_from(registration.machine_id)?,
+            factory_mac_address,
+        })
+    }
+
+    /// Runs the shared agent service with the image's boot service, if configured.
+    pub async fn run<F>(
+        self,
+        control: RunControl,
+        timings: AgentTimings,
+        boot_service: impl FnOnce(DpuMachineId, RunControl) -> F + Send,
+    ) -> eyre::Result<()>
+    where
+        F: Future<Output = ()> + Send + 'static,
+        P: Sync,
+    {
+        let control = control.child();
+        let Some(identity) =
+            register_boot(&control, timings.startup_retry_interval, || self.register()).await?
+        else {
+            return Ok(());
+        };
+        self.platform.registered(identity.machine_id);
+        let mut tasks = JoinSet::new();
+        tasks.spawn(boot_service(identity.machine_id, control.child()));
+        let instrumentation = Instrumentation::noop();
+        let fetcher = PeriodicConfigFetcher::new(
+            PeriodicConfigFetcherConfig {
+                network_config: Arc::default(),
+                config_fetch_interval: timings.config_fetch_interval,
+                machine_id: identity.machine_id,
+                source: Arc::new(self.client.clone()),
+            },
+            instrumentation.clone(),
+            &control,
+            &mut tasks,
+        )
+        .await;
+        let mut platform = EmbeddedPlatform {
+            network: self.platform,
+            client: self.client,
+            instrumentation,
+        };
+        let outcome = AgentService {
+            config_reader: &fetcher.reader(),
+            identity,
+            build_version: &self.build_version,
+            timings,
+            exit_when_removed: true,
+        }
+        .run(&mut platform, &control, None)
+        .await;
+        control.cancellation().cancel();
+        tokio::join!(platform.network.stop_network(), tasks.join_all());
+        outcome
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::oneshot;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn cancellation_stops_registration_during_backoff() {
+        let control = RunControl::default();
+        let (attempted, wait_for_attempt) = oneshot::channel();
+        let mut attempted = Some(attempted);
+        let run = register_boot(&control, Some(Duration::from_secs(60)), || {
+            attempted
+                .take()
+                .expect("unexpected second attempt")
+                .send(())
+                .unwrap();
+            std::future::ready(Err(eyre::eyre!("association pending")))
+        });
+        let cancel = async {
+            wait_for_attempt.await.unwrap();
+            control.cancellation().cancel();
+        };
+        let (registration, ()) =
+            tokio::time::timeout(Duration::from_secs(1), async { tokio::join!(run, cancel) })
+                .await
+                .unwrap();
+        assert!(registration.unwrap().is_none());
     }
 }

@@ -31,7 +31,7 @@ use sqlx::query_builder::QueryBuilder;
 use sqlx::{FromRow, PgConnection, Postgres, Row};
 
 use crate::DatabaseError;
-use crate::db_read::DbReader;
+use crate::db_read::{AsDbReader, DbReader};
 use crate::measured_boot::interface::common;
 
 /// insert_measurement_profile_record is a very basic insert of a
@@ -228,17 +228,16 @@ pub async fn delete_profile_attr_records_for_id(
         .map_err(|e| e.with_op_name("delete_profile_attr_records_for_id"))
 }
 
-/// get_measurement_profile_record_by_attrs will attempt to get a single
-/// MeasurementSystemProfileRecord for the given attrs.
-pub async fn get_measurement_profile_record_by_attrs<DB>(
+/// Looks up the ID for an exact attribute set, then borrows the caller's reader
+/// again for its record. If either lookup misses, returns `None`.
+pub async fn get_measurement_profile_record_by_attrs<DB: AsDbReader>(
     conn: &mut DB,
     attrs: &HashMap<String, String>,
-) -> Result<Option<MeasurementSystemProfileRecord>, DatabaseError>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
-    match get_measurement_profile_id_by_attrs(&mut *conn, attrs).await? {
-        Some(profile_id) => get_measurement_profile_record_by_id(conn, profile_id).await,
+) -> Result<Option<MeasurementSystemProfileRecord>, DatabaseError> {
+    match get_measurement_profile_id_by_attrs(conn.as_db_reader(), attrs).await? {
+        Some(profile_id) => {
+            get_measurement_profile_record_by_id(conn.as_db_reader(), profile_id).await
+        }
         None => Ok(None),
     }
 }

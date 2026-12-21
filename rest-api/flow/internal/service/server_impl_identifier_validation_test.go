@@ -139,12 +139,6 @@ func TestFlowServerImplRejectsMalformedUUIDs(t *testing.T) {
 			})
 			return err
 		},
-		"component NVLink domain ID": func(ctx context.Context, server *FlowServerImpl) error {
-			_, err := server.AddComponent(ctx, &pb.AddComponentRequest{
-				Component: &pb.Component{NvlDomainId: invalid},
-			})
-			return err
-		},
 		"component rack reassignment": func(ctx context.Context, server *FlowServerImpl) error {
 			_, err := server.PatchComponent(ctx, &pb.PatchComponentRequest{
 				Id:     &pb.UUID{Id: uuid.NewString()},
@@ -159,18 +153,6 @@ func TestFlowServerImplRejectsMalformedUUIDs(t *testing.T) {
 						Id:           invalid,
 						Manufacturer: "NVIDIA",
 						SerialNumber: "rack-serial",
-					},
-				},
-			})
-			return err
-		},
-		"rack NVLink domain IDs": func(ctx context.Context, server *FlowServerImpl) error {
-			_, err := server.CreateExpectedRack(ctx, &pb.CreateExpectedRackRequest{
-				Rack: &pb.Rack{
-					Info: &pb.DeviceInfo{Id: &pb.UUID{Id: uuid.NewString()}},
-					NvlDomainIds: []*pb.UUID{
-						{Id: uuid.NewString()},
-						invalid,
 					},
 				},
 			})

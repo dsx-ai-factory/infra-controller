@@ -114,6 +114,7 @@ pub(crate) fn add_routes<C: Callbacks + 'static>(
     const LOG_ENTRY_ID: &str = "{log_entry_id}";
     const PROCESSOR_ID: &str = "{processor_id}";
     const MEMORY_ID: &str = "{memory_id}";
+    const STORAGE_ID: &str = "{storage_id}";
     let bios = redfish::bios::resource(SYSTEM_ID);
     let routes = r
         .route(&collection().odata_id, get(get_system_collection::<C>))
@@ -182,6 +183,10 @@ pub(crate) fn add_routes<C: Callbacks + 'static>(
         .route(
             &redfish::storage::system_collection(SYSTEM_ID).odata_id,
             get(get_storage_collection::<C>),
+        )
+        .route(
+            &redfish::storage::system_resource(SYSTEM_ID, STORAGE_ID).odata_id,
+            get(get_storage::<C>),
         )
         .route(
             &redfish::processor::system_collection(SYSTEM_ID).odata_id,
@@ -562,6 +567,14 @@ impl<C: Callbacks> SingleSystemState<C> {
             .iter()
             .flatten()
             .find(|memory| memory.id == memory_id)
+    }
+
+    fn find_storage(&self, storage_id: &str) -> Option<&redfish::storage::Storage> {
+        self.config
+            .storage
+            .iter()
+            .flatten()
+            .find(|storage| storage.id == storage_id)
     }
 
     pub(crate) fn find_boot_option(
@@ -1385,6 +1398,18 @@ async fn get_storage_collection<C: Callbacks>(
         .unwrap_or_else(http::not_found)
 }
 
+async fn get_storage<C: Callbacks>(
+    State(state): State<BmcState<C>>,
+    Path((system_id, storage_id)): Path<(String, String)>,
+) -> Response {
+    state
+        .system_state
+        .find(&system_id)
+        .and_then(|system_state| system_state.find_storage(&storage_id))
+        .map(|storage| storage.to_json(&system_id).into_ok_response())
+        .unwrap_or_else(http::not_found)
+}
+
 async fn get_processors_collection<C: Callbacks>(
     State(state): State<BmcState<C>>,
     Path(system_id): Path<String>,
@@ -1574,6 +1599,15 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         serde_json::from_slice(&body).unwrap()
+    }
+
+    async fn get_status(router: &Router, path: &str) -> StatusCode {
+        router
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .status()
     }
 
     #[tokio::test]
@@ -1897,6 +1931,69 @@ mod tests {
             "the fixture advertises an empty Storage collection"
         );
         assert_eq!(collection["Members@odata.count"], 0);
+    }
+
+    #[tokio::test]
+    async fn storage_resource_links_drives_hosted_by_its_enclosures() {
+        let (router, _) = create_test_bmc(
+            &host_info(HardwareType::GenericSupermicro),
+            TestBmcConfig::default(),
+            String::new(),
+            false,
+            MachineRouterOptions::default(),
+        );
+        let collection = get_json(&router, "/redfish/v1/Systems/Self/Storage").await;
+        let members = collection["Members"].as_array().unwrap();
+        assert_eq!(members.len(), 1);
+        let member = members[0]["@odata.id"].as_str().unwrap().to_owned();
+        assert_eq!(member, "/redfish/v1/Systems/Self/Storage/NVMeSSD");
+
+        let storage = get_json(&router, &member).await;
+        assert_eq!(storage["Id"], "NVMeSSD");
+        assert_eq!(storage["Status"]["Health"], "OK");
+        let drives = storage["Drives"].as_array().unwrap();
+        assert_eq!(drives.len(), 8);
+        assert_eq!(storage["Drives@odata.count"], 8);
+        assert_eq!(
+            drives.first().unwrap()["@odata.id"],
+            "/redfish/v1/Chassis/NVMeSSD.0.Group.0.StorageBackplane/Drives/Disk.Bay.0"
+        );
+        assert_eq!(
+            drives.last().unwrap()["@odata.id"],
+            "/redfish/v1/Chassis/NVMeSSD.0.Group.1.StorageBackplane/Drives/Disk.Bay.3"
+        );
+        let enclosures = storage["Links"]["Enclosures"].as_array().unwrap();
+        assert_eq!(
+            enclosures
+                .iter()
+                .map(|enclosure| enclosure["@odata.id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "/redfish/v1/Chassis/NVMeSSD.0.Group.0.StorageBackplane",
+                "/redfish/v1/Chassis/NVMeSSD.0.Group.1.StorageBackplane",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_storage_resources_are_not_found() {
+        let (router, _) = create_test_bmc(
+            &host_info(HardwareType::GenericSupermicro),
+            TestBmcConfig::default(),
+            String::new(),
+            false,
+            MachineRouterOptions::default(),
+        );
+        for path in [
+            "/redfish/v1/Systems/Self/Storage/Missing",
+            "/redfish/v1/Systems/Missing/Storage/NVMeSSD",
+        ] {
+            assert_eq!(
+                get_status(&router, path).await,
+                StatusCode::NOT_FOUND,
+                "{path}"
+            );
+        }
     }
 
     /// HPE OEM ordering round-trips without corrupting standard BootOption IDs.

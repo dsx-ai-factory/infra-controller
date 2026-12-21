@@ -314,6 +314,10 @@ fn format_markdown_links(md: &str) -> String {
         "[UFM Ownership Policy](../../../../configuration/credential-sources.md#ufm-ownership-policy)",
     )
     .replace(
+        "https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/operations/firmware-updates/rack-component-firmware.md#sot-firmware-object-json",
+        "[SOT firmware-object JSON](../../../../operations/firmware-updates/rack-component-firmware.md#sot-firmware-object-json)",
+    )
+    .replace(
         "https://github.com/dsx-ai-factory/infra-controller/pull/3706",
         "[PR #3706](https://github.com/dsx-ai-factory/infra-controller/pull/3706)",
     )
@@ -432,7 +436,9 @@ fn uses_clap_synopsis(path: &[String]) -> bool {
                 Some("allocate" | "update-extension-services")
             )
             | (Some("nvlink-domain"), Some("create" | "show"))
-            | (Some("firmware"), Some("nic"))
+            | (Some("logical-partition"), Some("set-multicast-limit"))
+            | (Some("nvl-partition"), Some("recreate"))
+            | (Some("firmware"), Some("nic" | "baseline"))
             | (Some("spx-maintenance"), _)
             | (
                 Some("component-manager"),
@@ -567,13 +573,19 @@ fn first_line(s: &str) -> String {
 
 fn render_examples(cmd: &Command, path: &[String]) -> Option<String> {
     let help = cmd.get_after_long_help()?.to_string();
-    // Copying all three replacements would detach the services added by the
-    // first two. Give each alternative its own caption and shell block.
-    if path == [BIN, "instance", "update-extension-services"] {
+    // Copying all of these alternatives at once would undo the earlier ones
+    // (extension services replacements, or a multicast limit set then cleared).
+    // Give each alternative its own caption and shell block, one option per line.
+    const ALTERNATIVES: [[&str; 3]; 2] = [
+        [BIN, "instance", "update-extension-services"],
+        [BIN, "logical-partition", "set-multicast-limit"],
+    ];
+    if ALTERNATIVES.iter().any(|alternative| path == alternative) {
         let examples: Vec<_> = help
             .split("\n\n")
             .filter_map(|example| {
                 let (caption, command) = example.trim().split_once("\n    $ ")?;
+                let command = one_option_per_line(command, path);
                 Some(format!("{caption}\n\n```sh\n{command}\n```"))
             })
             .collect();
@@ -585,6 +597,45 @@ fn render_examples(cmd: &Command, path: &[String]) -> Option<String> {
         .filter_map(|line| line.trim().strip_prefix("$ "))
         .collect();
     (!commands.is_empty()).then(|| format!("```sh\n{}\n```", commands.join("\n")))
+}
+
+/// Breaks a one-line example after the command path, then before each later
+/// `--option` outside quotes, with shell continuations aligned after the binary
+/// name. Commands that don't contain the path are returned unchanged.
+fn one_option_per_line(command: &str, path: &[String]) -> String {
+    let subcommands = format!(" {}", path[1..].join(" "));
+    let Some(start) = command.find(&subcommands) else {
+        return command.to_owned();
+    };
+    let (head, options) = command.split_at(start + subcommands.len());
+    let indent = " ".repeat(BIN.len() + 1);
+    // Split points: the space before each `--option` outside quotes. As in a POSIX
+    // shell, a backslash escapes the next character outside quotes and inside
+    // double quotes, but not inside single quotes.
+    let mut quote = None;
+    let mut escaped = false;
+    let mut splits = Vec::new();
+    for (index, c) in options.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match (quote, c) {
+            (None | Some('"'), '\\') => escaped = true,
+            (None, '\'' | '"') => quote = Some(c),
+            (Some(open), _) if c == open => quote = None,
+            (None, ' ') if options[index..].starts_with(" --") => splits.push(index),
+            _ => {}
+        }
+    }
+    // Anything before the first option (positionals) stays on the first line.
+    let first_option = splits.first().copied().unwrap_or(options.len());
+    let mut lines = vec![format!("{head}{}", &options[..first_option])];
+    for (position, &split) in splits.iter().enumerate() {
+        let end = splits.get(position + 1).copied().unwrap_or(options.len());
+        lines.push(options[split + 1..end].to_owned());
+    }
+    lines.join(&format!(" \\\n{indent}"))
 }
 
 fn slug(d: CliDomain) -> &'static str {
@@ -637,31 +688,118 @@ mod tests {
     }
 
     #[test]
-    fn extension_service_replacement_examples_are_separately_copyable() {
+    fn alternative_examples_are_separately_copyable() {
         let root = command_tree();
-        let path = [BIN, "instance", "update-extension-services"].map(String::from);
-        let cmd = root
-            .find_subcommand("instance")
-            .unwrap()
-            .find_subcommand("update-extension-services")
-            .unwrap();
-        let examples = super::render_examples(cmd, &path).expect("replacement examples");
-        let blocks: Vec<_> = examples.split("\n\n").collect();
-        let (alternatives, remainder) = blocks.as_chunks::<2>();
-        assert!(remainder.is_empty());
-        assert_eq!(alternatives.len(), 3);
-        let help = cmd.get_after_long_help().unwrap().to_string();
-        for [caption, block] in alternatives {
-            let command = block
-                .strip_prefix("```sh\n")
+        for (group, command, count, last_ends_with) in [
+            (
+                "instance",
+                "update-extension-services",
+                3,
+                "--detach-all\n```",
+            ),
+            (
+                "logical-partition",
+                "set-multicast-limit",
+                3,
+                "--clear\n```",
+            ),
+        ] {
+            let path = [BIN, group, command].map(String::from);
+            let cmd = root
+                .find_subcommand(group)
                 .unwrap()
-                .strip_suffix("\n```")
+                .find_subcommand(command)
                 .unwrap();
-            assert_eq!(command.lines().count(), 1);
-            assert!(command.starts_with("nico-admin-cli "));
-            assert!(help.contains(&format!("{caption}\n    $ {command}")));
+            let examples = super::render_examples(cmd, &path).expect("alternative examples");
+            let blocks: Vec<_> = examples.split("\n\n").collect();
+            let (alternatives, remainder) = blocks.as_chunks::<2>();
+            assert!(remainder.is_empty(), "{command}");
+            assert_eq!(alternatives.len(), count, "{command}");
+            let help = cmd.get_after_long_help().unwrap().to_string();
+            for [caption, block] in alternatives {
+                let rendered = block
+                    .strip_prefix("```sh\n")
+                    .unwrap()
+                    .strip_suffix("\n```")
+                    .unwrap();
+                // One option per continued line, aligned after the binary name;
+                // joined back, it is the one-line command from --help.
+                let continued: Vec<_> = rendered.lines().collect();
+                let (last, continuing) = continued.split_last().unwrap();
+                assert!(continued.len() > 1, "{command}: {rendered}");
+                assert!(
+                    continuing.iter().all(|line| line.ends_with(" \\")),
+                    "{rendered}"
+                );
+                assert!(!last.ends_with('\\'), "{rendered}");
+                assert!(
+                    continued[1..]
+                        .iter()
+                        .all(|line| line.starts_with("               --")),
+                    "{rendered}"
+                );
+                let rendered = continued
+                    .iter()
+                    .map(|line| line.trim().trim_end_matches(" \\"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                assert!(rendered.starts_with("nico-admin-cli "), "{command}");
+                assert!(
+                    help.contains(&format!("{caption}\n    $ {rendered}")),
+                    "{command}: {caption}"
+                );
+            }
+            assert!(
+                alternatives[count - 1][1].ends_with(last_ends_with),
+                "{command}"
+            );
         }
-        assert!(alternatives[2][1].ends_with("--detach-all\n```"));
+    }
+
+    #[test]
+    fn options_split_only_outside_quotes() {
+        let path = [BIN, "logical-partition", "set-multicast-limit"].map(String::from);
+        let command = "nico-admin-cli logical-partition set-multicast-limit POSITIONAL --id 1 \
+            --chassis-serial 'example --suffix' --label \"a --b\" --clear";
+        assert_eq!(
+            super::one_option_per_line(command, &path),
+            "nico-admin-cli logical-partition set-multicast-limit POSITIONAL \\\n               \
+             --id 1 \\\n               \
+             --chassis-serial 'example --suffix' \\\n               --label \"a --b\" \\\n               \
+             --clear"
+        );
+    }
+
+    /// Wrapping only adds line continuations between arguments: a POSIX shell
+    /// parses the wrapped example into the same arguments as the original.
+    #[test]
+    fn wrapped_examples_keep_their_shell_arguments() {
+        let path = [BIN, "logical-partition", "set-multicast-limit"].map(String::from);
+        let shell_arguments = |command: &str| {
+            let output = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("printf '%s\\n' {command}"))
+                .output()
+                .expect("run sh");
+            assert!(output.status.success(), "{command}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        for command in [
+            "nico-admin-cli logical-partition set-multicast-limit POSITIONAL --id 1 --clear",
+            "nico-admin-cli logical-partition set-multicast-limit --chassis-serial 'a --b' --clear",
+            "nico-admin-cli logical-partition set-multicast-limit --chassis-serial \"a --b\" --clear",
+            "nico-admin-cli logical-partition set-multicast-limit \
+             --chassis-serial \"example \\\" --suffix\" --clear",
+            "nico-admin-cli logical-partition set-multicast-limit --chassis-serial a\\ --b --clear",
+            "nico-admin-cli logical-partition set-multicast-limit --chassis-serial 'a\\' --rack r",
+        ] {
+            let wrapped = super::one_option_per_line(command, &path);
+            assert_eq!(
+                shell_arguments(&wrapped),
+                shell_arguments(command),
+                "{command}\n{wrapped}"
+            );
+        }
     }
 
     #[test]
@@ -860,6 +998,24 @@ An inline `HostInband` value and `mac=<mac>` selector.
             }
             "optional filter is represented by the options section" {
                 "show" => "Usage: nico-admin-cli nvlink-domain show [OPTIONS] [ID]".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn nvlink_partition_limit_synopses_preserve_ids_and_choices() {
+        value_scenarios!(run = |path: [&str; 3]| {
+            let path = path.map(String::from);
+            assert!(uses_clap_synopsis(&path));
+            clap_usage(&path)
+        };
+            "required ID, exactly one scope and exactly one value" {
+                [BIN, "logical-partition", "set-multicast-limit"] => "Usage: nico-admin-cli logical-partition set-multicast-limit \
+                    --id <ID> <--rack <RACK>|--chassis-serial <CHASSIS_SERIAL>> \
+                    <--limit <LIMIT>|--clear>".to_owned(),
+            }
+            "required ID and confirmation" {
+                [BIN, "nvl-partition", "recreate"] => "Usage: nico-admin-cli nvl-partition recreate --id <ID> --confirm".to_owned(),
             }
         );
     }

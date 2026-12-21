@@ -127,6 +127,12 @@ fn convert_nvl_partition_to_nice_format(
             "NVLINK DOMAIN UUID",
             nvl_partition.domain_uuid.unwrap_or_default().to_string(),
         ),
+        (
+            "MULTICAST GROUPS LIMIT",
+            nvl_partition
+                .multicast_groups_limit
+                .map_or_else(|| "unknown".to_string(), |limit| limit.to_string()),
+        ),
     ];
 
     for (key, value) in data {
@@ -134,4 +140,29 @@ fn convert_nvl_partition_to_nice_format(
     }
 
     Ok(lines)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn details_show_the_recorded_multicast_groups_limit() {
+        for (scenario, multicast_groups_limit, expect) in [
+            ("recorded at creation", Some(1020), "1020"),
+            ("created before limits were recorded", None, "unknown"),
+        ] {
+            let details = convert_nvl_partition_to_nice_format(forgerpc::NvLinkPartition {
+                multicast_groups_limit,
+                ..Default::default()
+            })
+            .unwrap();
+            assert!(
+                details
+                    .lines()
+                    .any(|line| line == format!("MULTICAST GROUPS LIMIT   : {expect}")),
+                "{scenario}: {details}"
+            );
+        }
+    }
 }

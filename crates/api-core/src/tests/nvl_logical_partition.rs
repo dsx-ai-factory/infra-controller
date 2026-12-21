@@ -18,9 +18,11 @@
 //use crate::tests::common;
 //use crate::tests::common::api_fixtures::TestEnvOverrides;
 use ::rpc::forge as rpc;
+use carbide_uuid::rack::RackId;
 use config_version::ConfigVersion;
 use rpc::TenantState;
 use rpc::forge_server::Forge;
+use rpc::set_nv_link_logical_partition_multicast_groups_limit_request::Scope;
 
 use crate::tests::common::api_fixtures::create_test_env;
 use crate::tests::common::api_fixtures::nvl_logical_partition::{
@@ -268,34 +270,196 @@ async fn test_update_nvl_logical_partition(pool: sqlx::PgPool) {
     assert_eq!(metadata.labels, [replacement]);
 }
 
-/// The multicast scaling setting is stored at create, returned on read, kept by an
-/// update that leaves it unset, and changed by an update that sets it.
+/// Creates a rack record and an NMX-C endpoint for a chassis, so both are known
+/// scopes for a multicast groups limit.
+async fn create_known_rack_and_chassis(pool: &sqlx::PgPool, rack_id: &RackId, serial: &str) {
+    let mut txn = pool.begin().await.unwrap();
+    db::rack::create(
+        &mut txn,
+        rack_id,
+        None,
+        &model::rack::RackConfig::default(),
+        None,
+    )
+    .await
+    .unwrap();
+    db::nvlink_nmxc_endpoints::create(&mut txn, serial, "https://192.0.2.10:9370")
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+}
+
+/// A logical partition's admin limits, as (rack, limit) and (chassis, limit) lists.
+type AdminLimits = (Vec<(String, u32)>, Vec<(String, u32)>);
+
+fn admin_limits(partition: &rpc::NvLinkLogicalPartition) -> AdminLimits {
+    (
+        partition
+            .rack_multicast_groups_limits
+            .iter()
+            .map(|entry| {
+                (
+                    entry.rack_id.as_ref().unwrap().to_string(),
+                    entry.multicast_groups_limit,
+                )
+            })
+            .collect(),
+        partition
+            .chassis_multicast_groups_limits
+            .iter()
+            .map(|entry| (entry.chassis_serial.clone(), entry.multicast_groups_limit))
+            .collect(),
+    )
+}
+
+/// Admin multicast groups limits are validated, stored per rack or chassis,
+/// returned, and cleared when unset. Setting one needs a known rack or chassis;
+/// clearing one doesn't. A missing scope or logical partition is refused.
 #[crate::sqlx_test]
-async fn test_nvl_logical_partition_scale_multicast_setting_round_trips(pool: sqlx::PgPool) {
-    let env = create_test_env(pool).await;
-    let config = |scale_multicast_with_gpu_count| rpc::NvLinkLogicalPartitionConfig {
-        metadata: Some(rpc::Metadata {
-            name: "scaled".to_string(),
-            ..Default::default()
-        }),
-        tenant_organization_id: "example".to_string(),
-        scale_multicast_with_gpu_count,
+async fn test_set_nvl_logical_partition_multicast_groups_limit(pool: sqlx::PgPool) {
+    let env = create_test_env(pool.clone()).await;
+    let NvlLogicalPartitionFixture { id, .. } =
+        create_nvl_logical_partition(&env, "rack-tenant".to_string()).await;
+    let unknown_partition: carbide_uuid::nvlink::NvLinkLogicalPartitionId =
+        uuid::Uuid::new_v4().into();
+    let rack_id: RackId = "rack-01".parse().unwrap();
+    create_known_rack_and_chassis(&pool, &rack_id, "1821220000001").await;
+    let rack = |name: &str| Some(Scope::RackId(name.parse().unwrap()));
+    let chassis = |serial: &str| Some(Scope::ChassisSerial(serial.to_string()));
+    let limits = |racks: &[(&str, u32)], chassis: &[(&str, u32)]| -> AdminLimits {
+        let pairs = |entries: &[(&str, u32)]| {
+            entries
+                .iter()
+                .map(|(key, limit)| (key.to_string(), *limit))
+                .collect()
+        };
+        (pairs(racks), pairs(chassis))
     };
-    let id = env
-        .api
-        .create_nv_link_logical_partition(tonic::Request::new(
-            rpc::NvLinkLogicalPartitionCreationRequest {
-                id: None,
-                config: Some(config(Some(true))),
+    let both = limits(&[("rack-01", 1020)], &[("1821220000001", 256)]);
+
+    for (scenario, partition_id, scope, limit, expect) in [
+        (
+            "set a rack",
+            id,
+            rack("rack-01"),
+            Some(1020),
+            Ok(limits(&[("rack-01", 1020)], &[])),
+        ),
+        (
+            "set a chassis",
+            id,
+            chassis("1821220000001"),
+            Some(256),
+            Ok(both.clone()),
+        ),
+        (
+            "not a multiple of 4",
+            id,
+            rack("rack-01"),
+            Some(1022),
+            Err(tonic::Code::InvalidArgument),
+        ),
+        (
+            "above the domain budget",
+            id,
+            rack("rack-01"),
+            Some(1028),
+            Err(tonic::Code::InvalidArgument),
+        ),
+        (
+            "no scope",
+            id,
+            None,
+            Some(56),
+            Err(tonic::Code::InvalidArgument),
+        ),
+        (
+            "blank rack ID",
+            id,
+            rack(" "),
+            Some(56),
+            Err(tonic::Code::InvalidArgument),
+        ),
+        (
+            "empty chassis serial",
+            id,
+            chassis(" "),
+            Some(56),
+            Err(tonic::Code::InvalidArgument),
+        ),
+        (
+            "unknown rack",
+            id,
+            rack("rack-missing"),
+            Some(56),
+            Err(tonic::Code::NotFound),
+        ),
+        (
+            "unknown chassis",
+            id,
+            chassis("missing"),
+            Some(56),
+            Err(tonic::Code::NotFound),
+        ),
+        (
+            "clearing doesn't need the rack to exist",
+            id,
+            rack("rack-missing"),
+            None,
+            Ok(both.clone()),
+        ),
+        (
+            "unknown logical partition",
+            unknown_partition,
+            rack("rack-01"),
+            Some(56),
+            Err(tonic::Code::NotFound),
+        ),
+        (
+            "unset clears it",
+            id,
+            rack("rack-01"),
+            None,
+            Ok(limits(&[], &[("1821220000001", 256)])),
+        ),
+    ] {
+        let result = env
+            .api
+            .set_nv_link_logical_partition_multicast_groups_limit(tonic::Request::new(
+                rpc::SetNvLinkLogicalPartitionMulticastGroupsLimitRequest {
+                    id: Some(partition_id),
+                    multicast_groups_limit: limit,
+                    scope,
+                },
+            ))
+            .await
+            .map(|response| admin_limits(&response.into_inner()))
+            .map_err(|status| status.code());
+        assert_eq!(result, expect, "{scenario}");
+    }
+}
+
+/// A tenant's metadata update, the path the REST API uses, can't change the admin
+/// multicast groups limits.
+#[crate::sqlx_test]
+async fn test_update_nvl_logical_partition_keeps_admin_multicast_groups_limit(pool: sqlx::PgPool) {
+    let env = create_test_env(pool.clone()).await;
+    let NvlLogicalPartitionFixture { id, .. } =
+        create_nvl_logical_partition(&env, "rack-tenant".to_string()).await;
+    let rack_id: RackId = "rack-01".parse().unwrap();
+    create_known_rack_and_chassis(&pool, &rack_id, "1821220000001").await;
+    env.api
+        .set_nv_link_logical_partition_multicast_groups_limit(tonic::Request::new(
+            rpc::SetNvLinkLogicalPartitionMulticastGroupsLimitRequest {
+                id: Some(id),
+                multicast_groups_limit: Some(1020),
+                scope: Some(Scope::RackId(rack_id)),
             },
         ))
         .await
-        .expect("create")
-        .into_inner()
-        .id
-        .expect("id");
+        .expect("set the admin limit");
 
-    let stored_setting = || async {
+    let find = || async {
         env.api
             .find_nv_link_logical_partitions_by_ids(tonic::Request::new(
                 rpc::NvLinkLogicalPartitionsByIdsRequest {
@@ -308,32 +472,102 @@ async fn test_nvl_logical_partition_scale_multicast_setting_round_trips(pool: sq
             .into_inner()
             .partitions
             .remove(0)
-            .config
-            .expect("config")
-            .scale_multicast_with_gpu_count
     };
-    assert_eq!(stored_setting().await, Some(true), "stored at create");
+    let mut config = find().await.config.expect("config");
+    config.metadata.as_mut().expect("metadata").name = "renamed".to_string();
+    env.api
+        .update_nv_link_logical_partition(tonic::Request::new(
+            rpc::NvLinkLogicalPartitionUpdateRequest {
+                id: Some(id),
+                config: Some(config),
+                if_version_match: None,
+            },
+        ))
+        .await
+        .expect("tenant update");
 
-    for (update, expect, why) in [
-        (None, Some(true), "an update that leaves it unset keeps it"),
-        (
-            Some(false),
-            Some(false),
-            "an update that sets it changes it",
-        ),
+    let partition = find().await;
+    assert_eq!(
+        partition
+            .config
+            .as_ref()
+            .unwrap()
+            .metadata
+            .as_ref()
+            .unwrap()
+            .name,
+        "renamed",
+        "the update applied"
+    );
+    assert_eq!(
+        admin_limits(&partition),
+        (vec![("rack-01".to_string(), 1020)], vec![])
+    );
+}
+
+/// The GPU-count multicast scaling opt-in from #9925 is no longer honored, so create
+/// and update reject a request that sets it instead of ignoring it. Unset or false is
+/// accepted, as older clients send.
+#[crate::sqlx_test]
+async fn test_scale_multicast_with_gpu_count_is_rejected(pool: sqlx::PgPool) {
+    let env = create_test_env(pool).await;
+    let NvlLogicalPartitionFixture { id, .. } =
+        create_nvl_logical_partition(&env, "scaled".to_string()).await;
+    let config = |name: String, scale: Option<bool>| rpc::NvLinkLogicalPartitionConfig {
+        metadata: Some(rpc::Metadata {
+            name,
+            ..Default::default()
+        }),
+        tenant_organization_id: "example".to_string(),
+        scale_multicast_with_gpu_count: scale,
+    };
+
+    for (scale, expect) in [
+        (Some(true), Err(tonic::Code::InvalidArgument)),
+        (Some(false), Ok(())),
+        (None, Ok(())),
     ] {
-        env.api
+        let created = env
+            .api
+            .create_nv_link_logical_partition(tonic::Request::new(
+                rpc::NvLinkLogicalPartitionCreationRequest {
+                    id: None,
+                    config: Some(config(format!("created-{scale:?}"), scale)),
+                },
+            ))
+            .await
+            .map(|_| ())
+            .map_err(|status| status.code());
+        assert_eq!(created, expect, "create with {scale:?}");
+
+        let updated = env
+            .api
             .update_nv_link_logical_partition(tonic::Request::new(
                 rpc::NvLinkLogicalPartitionUpdateRequest {
                     id: Some(id),
-                    config: Some(config(update)),
+                    config: Some(config("scaled".to_string(), scale)),
                     if_version_match: None,
                 },
             ))
             .await
-            .expect("update");
-        assert_eq!(stored_setting().await, expect, "{why}");
+            .map(|_| ())
+            .map_err(|status| status.code());
+        assert_eq!(updated, expect, "update with {scale:?}");
     }
+}
+
+/// Recreating a physical partition that has no record is refused.
+#[crate::sqlx_test]
+async fn test_recreate_unknown_nvl_partition_is_not_found(pool: sqlx::PgPool) {
+    let env = create_test_env(pool).await;
+    let status = env
+        .api
+        .recreate_nv_link_partition(tonic::Request::new(rpc::RecreateNvLinkPartitionRequest {
+            id: Some(uuid::Uuid::new_v4().into()),
+        }))
+        .await
+        .expect_err("no such partition");
+    assert_eq!(status.code(), tonic::Code::NotFound);
 }
 
 #[crate::sqlx_test]

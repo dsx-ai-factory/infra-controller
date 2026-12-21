@@ -53,6 +53,7 @@ async fn reconcile_once(pool: &PgPool) -> Result<(), db::DatabaseError> {
 
 #[cfg(test)]
 mod tests {
+    use carbide_uuid::nvlink::NvLinkDomainId;
     use carbide_uuid::rack::RackGroupId;
     use model::nvlink_domain::NvLinkDomain;
 
@@ -87,7 +88,7 @@ mod tests {
             .unwrap();
         assert_eq!(ids.len(), 1);
         assert!(
-            lifecycle::find_snapshot(&pool, ids[0])
+            lifecycle::find_snapshot(&pool, &ids[0])
                 .await
                 .unwrap()
                 .unwrap()
@@ -146,7 +147,7 @@ mod tests {
         sqlx::query(r#"INSERT INTO expected_rack_groups (rack_group_id, topology, racks) VALUES ('manual','NVL72','[{"rack_id":"rack-m","members":[{"id":"c1","type":"Compute","manufacturer":"NVIDIA","position":6}]}]'), ('fresh','NVL72','[{"rack_id":"rack-f","members":[{"id":"c1","type":"Compute","manufacturer":"NVIDIA","position":6}]}]')"#)
             .execute(&pool).await.unwrap();
         let manual = NvLinkDomain {
-            id: uuid::Uuid::new_v4(),
+            id: NvLinkDomainId::new(uuid::Uuid::new_v4().to_string()),
             rack_group_id: group.clone(),
             name: None,
             members: vec![],
@@ -161,15 +162,15 @@ mod tests {
             db::nvlink_domain::find_ids(&pool, Some(&group))
                 .await
                 .unwrap(),
-            [manual.id]
+            std::slice::from_ref(&manual.id)
         );
 
         let mut txn = pool.txn_begin().await.unwrap();
-        db::nvlink_domain::delete(&mut txn, manual.id)
+        db::nvlink_domain::delete(&mut txn, &manual.id)
             .await
             .unwrap();
         assert!(
-            lifecycle::delete_pre_hardware(&mut txn, manual.id)
+            lifecycle::delete_pre_hardware(&mut txn, &manual.id)
                 .await
                 .unwrap()
         );

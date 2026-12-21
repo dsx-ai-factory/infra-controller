@@ -12,13 +12,25 @@ use super::baseline::{VerifiedNicFirmware, usable_mac};
 use crate::machine::status::{MachineStatus, MlxDeviceObservation};
 use crate::nic_firmware::{NicFirmwareCardSelector, NicFirmwareResolution};
 
+/// Why the selected cards cannot be qualified for a write with the current evidence.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum NicFirmwareQualificationError {
+    /// Scout has yet to identify the host platform.
+    #[error("waiting for the host DMI identity for NIC firmware qualification")]
+    MissingDmi,
+    /// The selected cards conflict with site policy or require incompatible options.
+    #[error("{0}")]
+    Policy(&'static str),
+}
+
 /// Progress retained with the card approvals while the host follows its ordinary lifecycle.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InitialNicFirmwareStage {
     /// Ingestion still needs to check the selected cards.
     Discovery,
     /// Cards still requiring qualification before allocation, including earlier writes.
-    /// Release enrolls this stage before cleanup, even before a possible write.
+    /// Release enrolls this stage before cleanup. An idle DPU start can reserve
+    /// an empty stage so fresh discovery checks the NICs before allocation.
     Requalifying {
         /// Physical cards that remain readiness obligations through setup and rediscovery.
         cards: Vec<NicFirmwareCardSelector>,

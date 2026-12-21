@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -58,7 +58,7 @@ use carbide_nvlink_manager::{NvLinkManager, NvLinkManagerArgs};
 use carbide_power_shelf_controller::context::PowerShelfStateHandlerServices;
 use carbide_power_shelf_controller::handler::PowerShelfStateHandler;
 use carbide_power_shelf_controller::io::PowerShelfStateControllerIO;
-use carbide_preingestion_manager::PreingestionManager;
+use carbide_preingestion_manager::{PreingestionManager, SwitchFirmwareDependencies};
 use carbide_rack::bms_client::BmsDsxExchangeHandle;
 use carbide_rack_controller::config::RackConfig;
 use carbide_rack_controller::context::RackStateHandlerServices;
@@ -68,6 +68,8 @@ use carbide_rack_controller::io::RackStateControllerIO;
 use carbide_redfish::libredfish::{DirectRedfishPool, RedfishClientPool};
 use carbide_redfish::nv_redfish::NvRedfishClientPool;
 use carbide_resource_pool::PoolDefinitionSource;
+use carbide_resource_pool::provider::ResourcePoolProvider;
+use carbide_resource_pool::value::wire_domain;
 use carbide_secrets::credentials::{CredentialManager, CredentialReader};
 use carbide_site_explorer::dpu_loopback::update_dpu_loopback_ips_v6;
 use carbide_site_explorer::{AuthenticatedBmcClient, EndpointExplorationService, SiteExplorer};
@@ -93,7 +95,7 @@ use model::expected_machine::ExpectedMachine;
 use model::ib::DEFAULT_IB_FABRIC_NAME;
 use model::network_segment::NetworkDefinition;
 use model::resource_pool::binding::{
-    INTEGRATED_AUTHORITY_ID, ResourcePoolBackendKind, ResourcePoolSelection,
+    INTEGRATED_AUTHORITY_ID, ResourcePoolBackendKind, ResourcePoolBinding, ResourcePoolSelection,
     ResourcePoolValueDomain,
 };
 use model::resource_pool::{self, ResourcePoolConfig, ResourcePoolDef, ValueType};
@@ -264,7 +266,7 @@ fn create_redfish_pool(
     let pool = libredfish::RedfishClientPool::builder()
         .danger_accept_invalid_certs()
         .build()
-        .map_err(CarbideError::from)?;
+        .wrap_err("failed to build the libredfish client pool")?;
 
     // Support deprecated configuration for site_explorer.override_target_ip and
     // override_target_port. Configuration should migrate to site_explorer.bmc_proxy.
@@ -455,36 +457,60 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
         true => carbide_config.ib_fabrics.keys().cloned().collect(),
     };
 
-    // Record which backend allocates each pool's values, or check its saved binding,
-    // before adding any pool values. This also checks pools already in the
-    // database that are no longer in the config. Listen-only replicas check
-    // these bindings and record any missing ones for existing pools, but do
-    // not create pools or add values from the config.
-    let mut txn = db_pool.txn_begin().await?;
     let pool_definition_source = if carbide_config.listen_only {
         PoolDefinitionSource::ListenOnly
     } else {
         PoolDefinitionSource::SeedConfiguration
     };
-    // Production selection remains Integrated-only, including bindings left
-    // behind after their pool disappears from configuration. The lower
-    // registry initialization is also exercised with remote providers in tests.
-    for binding in db::resource_pool::binding::all(txn.as_pgconn()).await? {
-        eyre::ensure!(
-            binding.backend_kind == ResourcePoolBackendKind::Integrated,
-            "resource pool `{}` has a saved gRPC binding; v2.4 requires integrated allocation",
-            binding.pool_name,
-        );
-    }
-    let mut resource_pool_monitor = crate::resource_pool::ResourcePoolMonitor::new(
-        db_pool.clone(),
-        &carbide_config.resource_pool_backends,
-    )?;
+    let fabric_definitions = if ib_config.enabled {
+        crate::resource_pool::ib_fabric_pool_definitions(&carbide_config.ib_fabrics)
+    } else {
+        HashMap::new()
+    };
+    // Resolve provider connections before opening the Core binding transaction.
+    let (mut resource_pool_monitor, selections) = cancel_token
+        .run_until_cancelled(async {
+            let bindings = db::resource_pool::binding::all(&db_pool).await?;
+            let clients =
+                crate::resource_pool::configured_providers(&carbide_config.resource_pool_backends)?;
+            let selections = resolve_pool_authorities(
+                pool_config.selections,
+                &clients,
+                &bindings,
+                &db_pool,
+                seed_data.as_ref(),
+                &fabric_definitions,
+            )
+            .await?;
+            let monitor = crate::resource_pool::ResourcePoolMonitor::prepare(
+                db_pool.clone(),
+                &carbide_config.resource_pool_backends,
+                &selections,
+                pool_definition_source,
+                &bindings,
+                clients,
+            )
+            .await?;
+            if let Some(seed_data) = seed_data.as_ref() {
+                monitor
+                    .preflight_new(
+                        &selections,
+                        &seed_data.initial_pools,
+                        &fabric_definitions,
+                        &bindings,
+                    )
+                    .await?;
+            }
+            Ok::<_, eyre::Report>((monitor, selections))
+        })
+        .await
+        .ok_or_else(|| eyre::eyre!("resource pool preparation cancelled"))??;
+    let mut txn = db_pool.txn_begin().await?;
     let registry = resource_pool_monitor
         .resolve_registry(
             pool_definition_source,
             &mut txn,
-            &pool_config.selections,
+            &selections,
             &work_lock_manager_handle,
             &instrumentation,
         )
@@ -562,11 +588,6 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
     }
     txn.commit().await?;
 
-    let fabric_definitions = if ib_config.enabled {
-        crate::resource_pool::ib_fabric_pool_definitions(&carbide_config.ib_fabrics)
-    } else {
-        HashMap::new()
-    };
     resource_pool_monitor
         .register_pools(
             &registry,
@@ -647,6 +668,17 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
                     .iter()
                     .filter_map(|(fabric_id, fabric_definition)| {
                         fabric_definition.auth.map(|auth| (fabric_id.clone(), auth))
+                    })
+                    .collect()
+            } else {
+                Default::default()
+            },
+            request_timeouts: if ib_config.enabled {
+                carbide_config
+                    .ib_fabrics
+                    .iter()
+                    .map(|(fabric_id, fabric_definition)| {
+                        (fabric_id.clone(), fabric_definition.request_timeout)
                     })
                     .collect()
             } else {
@@ -800,20 +832,6 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
             .as_ref()
             .is_some_and(|sdk| sdk.supports_per_dpu_bmc_credentials()),
     );
-    if let Some(sdk) = &dpf_sdk {
-        let sdk = sdk.clone();
-        bmc_explorer.set_dpf_recovery(
-            work_lock_manager_handle.clone(),
-            Box::new(move |node_id, device_id| {
-                let sdk = sdk.clone();
-                Box::pin(async move {
-                    sdk.bmc_credential_resources_gone(&node_id, &device_id)
-                        .await
-                        .map_err(|_| "could not verify DPF resource drain".to_string())
-                })
-            }),
-        );
-    }
 
     let component_manager = if let Some(cd_config) = &carbide_config.component_manager {
         match component_manager::component_manager::build_component_manager(
@@ -909,7 +927,7 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
         dpu_health_log_limiter: LogLimiter::default(),
         dynamic_settings,
         endpoint_explorer: bmc_explorer,
-        bmc_client,
+        bmc_client: bmc_client.clone(),
         endpoint_exploration_service: endpoint_exploration_service.clone(),
         eth_data,
         ib_fabric_manager,
@@ -941,6 +959,7 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
         initialize_and_start_controllers(
             join_set,
             api_service.clone(),
+            bmc_client,
             site_explorer_machine_info_provider,
             meter.clone(),
             per_object_metrics,
@@ -1100,6 +1119,15 @@ fn scoped_service_interface_names(
 ///
 /// Keeping both results behind this seam prevents API service endpoints from drifting from the
 /// interface inventory validated by the DPF SDK.
+/// Returns whether the deployment uses the topology-free static VF inventory, the only inventory
+/// `dhcp_on_all_static_vfs` changes.
+fn uses_static_vf_inventory(
+    deployment_type: DpuDeploymentType,
+    intercept_bridging: Option<&DpfInterceptBridging>,
+) -> bool {
+    intercept_bridging.is_none() && deployment_type != DpuDeploymentType::Bf4Astra
+}
+
 fn build_dpf_interfaces_and_services(
     carbide_config: &CarbideConfig,
     deployment: &DpfDeploymentConfig,
@@ -1115,13 +1143,16 @@ fn build_dpf_interfaces_and_services(
         carbide_config.dpu_config.num_of_vfs,
         intercept_bridging,
     );
-    // Opt-in: give every static VF a DHCP endpoint. Intercept topologies already chain DHCP on
-    // every selected VF, and Astra keeps its own fixed inventory.
+    // Opt-in: give every static VF a DHCP endpoint and claim VF14 and VF15 with HBN and DHCP.
+    // Intercept topologies already chain DHCP on every selected VF, and Astra keeps its own fixed
+    // inventory.
     let interfaces = if carbide_config.dpf.dhcp_on_all_static_vfs
-        && intercept_bridging.is_none()
-        && deployment_type != DpuDeploymentType::Bf4Astra
+        && uses_static_vf_inventory(deployment_type, intercept_bridging)
     {
-        carbide_dpf::with_dhcp_on_all_static_vfs(interfaces)
+        carbide_dpf::with_static_vfs_through_vf15(
+            carbide_dpf::with_dhcp_on_all_static_vfs(interfaces),
+            carbide_config.dpu_config.num_of_vfs,
+        )
     } else {
         interfaces
     };
@@ -1534,7 +1565,7 @@ fn build_deployment_type_labels(
 /// config emits the existing deprecation warning.
 ///
 /// `start_runtime` repeats this resolution because callers can bypass the binary
-/// entry point. Neither path contacts providers or reads certificate files.
+/// entry point. Validation does not contact providers or read certificate files.
 #[doc(hidden)]
 pub fn validate_resource_pool_config(
     carbide_config: &CarbideConfig,
@@ -1548,7 +1579,16 @@ pub fn validate_resource_pool_config(
 #[derive(Debug)]
 struct ResourcePoolStartupConfig {
     definitions: HashMap<String, ResourcePoolDef>,
-    selections: HashMap<String, ResourcePoolSelection>,
+    selections: BTreeMap<String, ConfiguredPool>,
+}
+
+/// A pool declaration that can be checked without contacting its provider.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ConfiguredPool {
+    value_type: ValueType,
+    backend: ResourcePoolBackendConfig,
+    backend_name: Option<String>,
+    remote_pool: String,
 }
 
 fn resolve_resource_pool_config(
@@ -1576,17 +1616,29 @@ fn resolve_resource_pool_config(
     let initial_pools = initial_objects.and_then(|objects| objects.pools.as_ref());
     let legacy_pools = carbide_config.pools.as_ref();
 
-    // Check both sources before merging. A duplicate in the other file must not
-    // hide an invalid backend reference or a remote selection.
+    // Configuration aliases may name the same backend and provider pool.
+    let same_backend = |left: &ConfiguredPool, right: &ConfiguredPool| {
+        left.backend == right.backend && left.remote_pool == right.remote_pool
+    };
+
+    // Check both sources before merging. Duplicate definitions may use different
+    // aliases, but must still identify the same allocator and provider pool.
+    let mut selected_backends: HashMap<&str, ConfiguredPool> = HashMap::new();
     for source in [initial_pools, legacy_pools].into_iter().flatten() {
         for (name, pool) in source {
-            resolve_pool_selection(
+            let selection = resolve_pool_selection(
                 carbide_config,
                 name,
                 pool.definition.pool_type.into(),
                 pool.backend.as_deref(),
                 pool.remote_pool.as_deref(),
             )?;
+            if let Some(previous) = selected_backends.insert(name, selection.clone()) {
+                eyre::ensure!(
+                    same_backend(&previous, &selection),
+                    "resource pool {name:?} has conflicting backend selections in its configuration sources"
+                );
+            }
         }
     }
     let pools = SeedData::merge_objects(
@@ -1596,7 +1648,7 @@ fn resolve_resource_pool_config(
         !carbide_config.listen_only,
     )?;
     let mut definitions = HashMap::new();
-    let mut selections = HashMap::new();
+    let mut selections = BTreeMap::new();
     for (name, pool) in pools.iter() {
         selections.insert(
             name.clone(),
@@ -1625,7 +1677,9 @@ fn resolve_resource_pool_config(
         }
         if let Some(ordinary) = selections.get(&name) {
             eyre::ensure!(
-                ordinary.value_domain == selection.value_domain,
+                ordinary.value_type == selection.value_type
+                    && (fabric.backend.is_none() && fabric.remote_pool.is_none()
+                        || same_backend(ordinary, &selection)),
                 "resource pool `{name}` conflicts with the PKey pool for IB fabric `{fabric_id}`",
             );
         } else {
@@ -1644,36 +1698,150 @@ fn resolve_pool_selection(
     value_type: ValueType,
     backend_name: Option<&str>,
     remote_pool: Option<&str>,
-) -> eyre::Result<ResourcePoolSelection> {
+) -> eyre::Result<ConfiguredPool> {
     eyre::ensure!(
         !name.trim().is_empty(),
         "resource pool name must not be empty"
     );
-    if let Some(backend_name) = backend_name {
-        let backend = carbide_config
+    carbide_resource_pool_api::validate_identifier(name, "logical_pool")?;
+    let backend = if let Some(backend_name) = backend_name {
+        carbide_config
             .resource_pool_backends
             .get(backend_name)
             .ok_or_else(|| {
                 eyre::eyre!("resource pool `{name}` references unknown backend `{backend_name}`")
-            })?;
-        eyre::ensure!(
-            matches!(backend, ResourcePoolBackendConfig::Integrated),
-            "resource pool `{name}` selects gRPC backend `{backend_name}`; v2.4 requires integrated allocation",
-        );
-    }
-    let remote_pool = remote_pool.unwrap_or(name);
+            })?
+    } else {
+        &ResourcePoolBackendConfig::Integrated
+    };
     eyre::ensure!(
-        remote_pool == name,
-        "integrated resource pool `{name}` requires remote_pool to equal its logical name",
+        matches!(backend, ResourcePoolBackendConfig::Integrated) || name != "pkey",
+        "pkey pool is deprecated; use ib_fabrics.default.pkeys as replacement"
     );
-    Ok(ResourcePoolSelection {
-        pool_name: name.to_owned(),
-        value_domain: value_type.into(),
+    let remote_pool = remote_pool.unwrap_or(name);
+    if matches!(backend, ResourcePoolBackendConfig::Integrated) {
+        eyre::ensure!(
+            remote_pool == name,
+            "integrated resource pool `{name}` requires remote_pool to equal its logical name",
+        );
+    } else {
+        carbide_resource_pool_api::validate_identifier(remote_pool, "remote_pool")?;
+    }
+    Ok(ConfiguredPool {
+        value_type,
+        backend: backend.clone(),
         backend_name: backend_name.map(str::to_owned),
-        backend_kind: ResourcePoolBackendKind::Integrated,
-        authority_id: INTEGRATED_AUTHORITY_ID.to_owned(),
         remote_pool: remote_pool.to_owned(),
     })
+}
+
+/// An authoritative startup learns a new gRPC pool's authority through Describe.
+/// A listener skips absent pools. Both retain the authority on saved bindings.
+async fn resolve_pool_authorities(
+    declarations: BTreeMap<String, ConfiguredPool>,
+    clients: &HashMap<String, ResourcePoolProvider>,
+    bindings: &[ResourcePoolBinding],
+    database: &PgPool,
+    seed_data: Option<&SeedData<'_>>,
+    fabric_definitions: &HashMap<String, ResourcePoolDef>,
+) -> eyre::Result<HashMap<String, ResourcePoolSelection>> {
+    let saved: HashMap<_, _> = bindings.iter().map(|b| (b.pool_name.as_str(), b)).collect();
+    let mut selections = HashMap::new();
+    for (name, pool) in declarations {
+        let (backend_kind, authority_id) = match pool.backend {
+            ResourcePoolBackendConfig::Integrated => (
+                ResourcePoolBackendKind::Integrated,
+                INTEGRATED_AUTHORITY_ID.to_owned(),
+            ),
+            ResourcePoolBackendConfig::Postgres { authority_id, .. } => {
+                (ResourcePoolBackendKind::Postgres, authority_id)
+            }
+            ResourcePoolBackendConfig::Grpc { .. } => {
+                let authority_id = if let Some(binding) = saved.get(name.as_str()) {
+                    eyre::ensure!(
+                        binding.backend_kind == ResourcePoolBackendKind::Grpc,
+                        "resource pool {name:?} cannot change its saved backend to gRPC"
+                    );
+                    binding.authority_id.clone()
+                } else {
+                    // A pool with pre-binding Integrated inventory cannot change providers.
+                    if crate::resource_pool::has_integrated_inventory(database, &name).await? {
+                        return Err(
+                            carbide_resource_pool::ResourcePoolRegistryError::IntegratedInventory {
+                                name,
+                            }
+                            .into(),
+                        );
+                    }
+                    let Some(seed_data) = seed_data else {
+                        continue;
+                    };
+                    validate_grpc_consumer_type(&name, pool.value_type)?;
+                    crate::resource_pool::initial_eligibility(
+                        &name,
+                        seed_data.initial_pools.get(&name),
+                        fabric_definitions.get(&name),
+                    )?;
+                    let client = pool
+                        .backend_name
+                        .as_ref()
+                        .and_then(|alias| clients.get(alias))
+                        .ok_or_else(|| {
+                            eyre::eyre!(
+                                "resource pool {name:?} requires a configured gRPC provider"
+                            )
+                        })?;
+                    // Keep the large Describe future out of the surrounding startup future.
+                    let description = Box::pin(client.describe(
+                        carbide_resource_pool_api::v1::DescribeRequest {
+                            pool_alias: pool.remote_pool.clone(),
+                        },
+                    ))
+                    .await
+                    .wrap_err_with(|| format!("describing gRPC resource pool {name:?}"))?;
+                    let expected = wire_domain(pool.value_type.into());
+                    eyre::ensure!(
+                        description.value_domain() == expected,
+                        "gRPC resource pool {name:?} declares {} but the provider reports {}",
+                        expected.as_str_name(),
+                        description.value_domain().as_str_name(),
+                    );
+                    description.authority_id
+                };
+                (ResourcePoolBackendKind::Grpc, authority_id)
+            }
+        };
+        selections.insert(
+            name.clone(),
+            ResourcePoolSelection {
+                pool_name: name,
+                value_domain: pool.value_type.into(),
+                backend_name: pool.backend_name,
+                backend_kind,
+                authority_id,
+                remote_pool: pool.remote_pool,
+            },
+        );
+    }
+    Ok(selections)
+}
+
+/// Check the type a built-in consumer can allocate before its first gRPC binding.
+fn validate_grpc_consumer_type(name: &str, value_type: ValueType) -> eyre::Result<()> {
+    if let Some(expected_type) = resource_pool::common::ethernet_pool_value_type(name) {
+        let expected = ResourcePoolValueDomain::from(expected_type);
+        let configured = ResourcePoolValueDomain::from(value_type);
+        eyre::ensure!(
+            expected == configured,
+            "gRPC resource pool {name:?} requires {expected} values but its declaration uses {configured}"
+        );
+        // The IPv6 loopback stores Ipv6Addr. The other address handles store IpAddr.
+        eyre::ensure!(
+            expected_type != ValueType::Ipv6 || value_type == ValueType::Ipv6,
+            "gRPC resource pool {name:?} requires an IPv6 address pool"
+        );
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -1724,8 +1892,8 @@ impl SeedKind for VpcDefinition {
 impl SeedKind for ResourcePoolConfig {
     fn equivalent(&self, other: &Self) -> bool {
         // `resolve_resource_pool_config` checks both sources before this merge.
-        // They select the same Integrated allocator and pool name, so different
-        // backend configuration names do not change the pool.
+        // Their allocator and provider pool match, so different backend
+        // configuration names do not change the pool.
         self.definition == other.definition
     }
 
@@ -1889,6 +2057,7 @@ fn service_vpc_registration_config(
 async fn initialize_and_start_controllers<'a>(
     join_set: &mut JoinSet<()>,
     api_service: Arc<Api>,
+    bmc_client: Arc<AuthenticatedBmcClient>,
     site_explorer_machine_info_provider: Option<Arc<dyn component_manager::MachineInfoProvider>>,
     meter: Meter,
     per_object_prometheus_registry: Option<prometheus::Registry>,
@@ -2664,7 +2833,6 @@ async fn initialize_and_start_controllers<'a>(
                 db_pool: db_pool.clone(),
                 site_config: RackConfig {
                     rms: carbide_config.rms.clone(),
-                    rack_validation_config: carbide_config.rack_validation_config.clone(),
                     rack_profiles: carbide_config.rack_profiles.clone(),
                 }
                 .into(),
@@ -2710,6 +2878,16 @@ async fn initialize_and_start_controllers<'a>(
         .processor_id(state_controller_id.clone())
         .services(Arc::new(NvLinkDomainStateHandlerServices {
             db_pool: db_pool.clone(),
+            rack_profiles: Arc::new(carbide_config.rack_profiles.clone()),
+            firmware_object_fetcher: firmware_object_fetcher.clone(),
+            credential_manager: credential_manager.clone(),
+            rack_firmware_update_manager: rack_firmware_update_manager.clone(),
+            nvos_update_manager: nvos_update_manager.clone(),
+            component_manager: component_manager.clone().map(Arc::new),
+            switch_mtls_services: carbide_config
+                .switch_state_controller
+                .switch_mtls_services
+                .clone(),
         }))
         .per_object_state_metrics(per_object_state_recorder("nvlink_domain"))
         .iteration_config((&carbide_config.nvlink_domain_state_controller.controller).into())
@@ -2864,12 +3042,12 @@ async fn initialize_and_start_controllers<'a>(
         }
         config
     };
-    SiteExplorer::new(
+    let mut site_explorer = SiteExplorer::new(
         db_pool.clone(),
         site_explorer_config,
         meter.clone(),
         endpoint_exploration_service.clone(),
-        api_service.bmc_client.clone(),
+        bmc_client.clone(),
         api_service.resource_pool_registry.clone(),
         common_pools.clone(),
         work_lock_manager_handle.clone(),
@@ -2878,8 +3056,22 @@ async fn initialize_and_start_controllers<'a>(
         credential_manager.clone(),
         carbide_config.dpf.enabled && dpf_sdk.is_some(),
         api_service.instrumentation.clone(),
-    )
-    .start(join_set, cancel_token.clone())?;
+    );
+    if let Some(sdk) = dpf_sdk {
+        let sdk = sdk.clone();
+        site_explorer = site_explorer.with_dpf_recovery(
+            bmc_client,
+            Box::new(move |node_id, device_id| {
+                let sdk = sdk.clone();
+                Box::pin(async move {
+                    sdk.bmc_credential_resources_gone(&node_id, &device_id)
+                        .await
+                        .map_err(|_| "could not verify DPF resource drain".to_string())
+                })
+            }),
+        );
+    }
+    site_explorer.start(join_set, cancel_token.clone())?;
 
     MachineUpdateManager::new(
         db_pool.clone(),
@@ -2906,8 +3098,19 @@ async fn initialize_and_start_controllers<'a>(
     .with_driver_connector(driver_connector.clone());
 
     let preingestion_manager = match component_manager.as_ref() {
-        Some(manager) => preingestion_manager
-            .with_component_manager(Arc::new(manager.clone()), credential_manager.clone()),
+        Some(manager) => preingestion_manager.with_component_manager(
+            Arc::new(manager.clone()),
+            credential_manager.clone(),
+            carbide_config
+                .switch_state_controller
+                .effective_switch_mtls_services_as_i32(),
+            SwitchFirmwareDependencies {
+                rack_profiles: carbide_config.rack_profiles.clone(),
+                firmware_object_fetcher: firmware_object_fetcher.clone(),
+                rack_firmware_update_manager: rack_firmware_update_manager.clone(),
+                nvos_update_manager: nvos_update_manager.clone(),
+            },
+        ),
         None => preingestion_manager,
     };
 
@@ -3015,12 +3218,16 @@ mod tests {
     };
     use crate::cfg::load::parse_carbide_config;
 
+    /// Verifies `dhcp_on_all_static_vfs` claims VF0-VF15 with HBN and DHCP only for opted-in
+    /// static BF3 and generic-BF4 inventories, and that the omitted setting keeps the established
+    /// VF0-VF13 HBN layout with its VF0-VF7 DHCP subset.
     #[test]
     fn dpf_dhcp_on_all_static_vfs_extends_only_opted_in_static_inventories() {
-        use carbide_dpf::types::DHCP_SERVER_SERVICE_NAME;
+        use carbide_dpf::types::{DHCP_SERVER_SERVICE_NAME, DOCA_HBN_SERVICE_NAME};
 
-        let dhcp_vfs =
-            |interfaces: &[carbide_dpf::types::DpuServiceInterfaceTemplateDefinition]| {
+        let vfs_with =
+            |interfaces: &[carbide_dpf::types::DpuServiceInterfaceTemplateDefinition],
+             service_name: &str| {
                 interfaces
                     .iter()
                     .filter(|interface| {
@@ -3029,16 +3236,16 @@ mod tests {
                                 .chained_svc_if
                                 .iter()
                                 .flatten()
-                                .any(|(service, _)| service == DHCP_SERVER_SERVICE_NAME)
+                                .any(|(service, _)| service == service_name)
                     })
                     .count()
             };
 
-        // Omitted and false keep the legacy VF0-VF7 DHCP subset; true covers VF0-VF13.
-        for (input, expected) in [
-            ("", 8),
-            ("dhcp_on_all_static_vfs = false", 8),
-            ("dhcp_on_all_static_vfs = true", 14),
+        // (config, HBN VFs, DHCP VFs)
+        for (input, hbn_vfs, dhcp_vfs) in [
+            ("", 14, 8),
+            ("dhcp_on_all_static_vfs = false", 14, 8),
+            ("dhcp_on_all_static_vfs = true", 16, 16),
         ] {
             let mut config = crate::test_support::default_config::get();
             config.dpf = toml::from_str(input).unwrap();
@@ -3051,12 +3258,46 @@ mod tests {
                     None,
                 );
                 assert_eq!(
-                    dhcp_vfs(&interfaces),
-                    expected,
-                    "{input} {deployment_type:?}"
+                    (
+                        vfs_with(&interfaces, DOCA_HBN_SERVICE_NAME),
+                        vfs_with(&interfaces, DHCP_SERVER_SERVICE_NAME),
+                    ),
+                    (hbn_vfs, dhcp_vfs),
+                    "{input:?} {deployment_type:?}"
                 );
             }
         }
+    }
+
+    /// Verifies startup rejects `dhcp_on_all_static_vfs` with a pool that cannot hold the claimed
+    /// endpoints, and accepts the documented configuration.
+    #[test]
+    fn dpf_dhcp_on_all_static_vfs_is_validated_at_startup() {
+        let build = |pool: u32| {
+            let mut config = minimal_carbide_config();
+            config.dpf.dhcp_on_all_static_vfs = true;
+            config.dpf.pf_total_sf_reserved = pool;
+            build_dpf_init_config(
+                &config,
+                &config.dpf.deployments.bf3,
+                DpuDeploymentType::Bf3,
+                None,
+                ServiceVpcSlots::default(),
+                None,
+            )
+        };
+
+        // BF3 chains 37 endpoints with the setting, so smaller pools fail before any write.
+        for pool in [30, 36] {
+            let error = build(pool).expect_err("a pool below BF3's 37 endpoints must fail");
+            assert!(
+                error
+                    .to_string()
+                    .contains("configured DPF managed SFs (37)"),
+                "{error}"
+            );
+        }
+        build(48).expect("the documented 48-SF pool must be accepted");
     }
 
     #[test]
@@ -4431,6 +4672,104 @@ mod tests {
     }
 
     #[test]
+    fn pool_sources_compare_postgres_identity() {
+        // Identical ranges must not conceal a different allocator or provider pool.
+        // Two configuration names for the same provider remain equivalent.
+        for (authority, remote_pool, path, expected) in [
+            ("site-pools", "provider-pool", "/unread/primary-url", true),
+            (
+                "other-provider",
+                "provider-pool",
+                "/unread/primary-url",
+                false,
+            ),
+            ("site-pools", "different-pool", "/unread/primary-url", false),
+            ("site-pools", "provider-pool", "/unread/other-url", false),
+        ] {
+            let mut config = minimal_carbide_config();
+            config.resource_pool_backends = HashMap::from([
+                (
+                    "primary".to_owned(),
+                    ResourcePoolBackendConfig::Postgres {
+                        authority_id: "site-pools".to_owned(),
+                        database_url_file: "/unread/primary-url".into(),
+                    },
+                ),
+                (
+                    "alias".to_owned(),
+                    ResourcePoolBackendConfig::Postgres {
+                        authority_id: authority.to_owned(),
+                        database_url_file: path.into(),
+                    },
+                ),
+            ]);
+            let pool = ResourcePoolConfig {
+                definition: ipv4_pool("192.0.2.0/24"),
+                backend: Some("primary".to_owned()),
+                remote_pool: Some("provider-pool".to_owned()),
+            };
+            let initial_objects = InitialObjectsConfig {
+                pools: Some(HashMap::from([("test-pool".to_owned(), pool.clone())])),
+                networks: None,
+                vpcs: None,
+            };
+            config.pools = Some(HashMap::from([(
+                "test-pool".to_owned(),
+                ResourcePoolConfig {
+                    backend: Some("alias".to_owned()),
+                    remote_pool: Some(remote_pool.to_owned()),
+                    ..pool
+                },
+            )]));
+
+            let result = resolve_resource_pool_config(&config, Some(&initial_objects));
+            if expected {
+                let resolved = result.expect("aliases select the same PostgreSQL provider");
+                assert_eq!(
+                    resolved.selections["test-pool"].backend,
+                    config.resource_pool_backends["primary"]
+                );
+                assert_eq!(
+                    resolved.selections["test-pool"].backend_name.as_deref(),
+                    Some("primary")
+                );
+            } else {
+                let error = result
+                    .expect_err("conflicting provider selection")
+                    .to_string();
+                assert!(error.contains("conflicting backend selections"), "{error}");
+            }
+        }
+    }
+
+    /// Provider seeding preserves the obsolete name rejection from native seeding.
+    #[test]
+    fn pool_preflight_rejects_obsolete_provider_pkey_name() {
+        let mut config = minimal_carbide_config();
+        config.resource_pool_backends.insert(
+            "provider".into(),
+            ResourcePoolBackendConfig::Postgres {
+                authority_id: "fabric".into(),
+                database_url_file: "/unread/provider-url".into(),
+            },
+        );
+        config.pools = Some(HashMap::from([(
+            "pkey".into(),
+            ResourcePoolConfig {
+                definition: ipv4_pool("192.0.2.0/24"),
+                backend: Some("provider".into()),
+                remote_pool: None,
+            },
+        )]));
+        let error =
+            resolve_resource_pool_config(&config, None).expect_err("obsolete provider pkey name");
+        assert!(
+            error.to_string().contains("pkey pool is deprecated"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
     fn listen_only_accepts_no_configured_pools() {
         let mut config = minimal_carbide_config();
         config.listen_only = true;
@@ -4438,6 +4777,51 @@ mod tests {
         let resolved = resolve_resource_pool_config(&config, None).unwrap();
         assert!(resolved.definitions.is_empty());
         assert!(resolved.selections.is_empty());
+    }
+
+    /// A provider alias cannot hide an invalid logical identity from offline validation.
+    #[test]
+    fn pool_preflight_rejects_nul_in_aliased_logical_name() {
+        let mut config = minimal_carbide_config();
+        config.resource_pool_backends.insert(
+            "provider".into(),
+            ResourcePoolBackendConfig::Grpc {
+                endpoint: "https://fabric.example".parse().unwrap(),
+                tls: None,
+            },
+        );
+        let error = resolve_pool_selection(
+            &config,
+            "bad\0name",
+            ValueType::Integer,
+            Some("provider"),
+            Some("valid-remote-pool"),
+        )
+        .expect_err("NUL in logical name");
+        let status = error.downcast_ref::<tonic::Status>().unwrap();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(status.message(), "logical_pool cannot contain NUL");
+    }
+
+    /// Address-family limits come from the consumer; custom pools choose their own type.
+    #[test]
+    fn pool_grpc_consumer_type_accepts_supported_address_families_and_extensions() {
+        use resource_pool::common::{LOOPBACK_IP, LOOPBACK_IP_V6, VPC_DPU_LOOPBACK};
+
+        value_scenarios!(
+            run = |(name, value_type)| validate_grpc_consumer_type(name, value_type).is_ok();
+            "IpAddr handles accept IPv6 with the historical IPv4 descriptor" {
+                (LOOPBACK_IP, ValueType::Ipv6) => true,
+                (VPC_DPU_LOOPBACK, ValueType::Ipv6) => true,
+            }
+            "IPv6-only handles reject IPv4 within the shared IP domain" {
+                (LOOPBACK_IP_V6, ValueType::Ipv4) => false,
+                (LOOPBACK_IP_V6, ValueType::Ipv6) => true,
+            }
+            "a custom pool has no built-in consumer constraint" {
+                ("custom-prefixes", ValueType::Ipv6Prefix) => true,
+            }
+        );
     }
 
     #[test]
@@ -4484,12 +4868,10 @@ mod tests {
         )
         .unwrap();
         let name = resource_pool::common::ib_pkey_pool_name("default");
-        let expected = ResourcePoolSelection {
-            pool_name: name.clone(),
-            value_domain: model::resource_pool::binding::ResourcePoolValueDomain::Integer,
+        let expected = ConfiguredPool {
+            value_type: ValueType::Integer,
             backend_name: Some("fabric-local".to_owned()),
-            backend_kind: ResourcePoolBackendKind::Integrated,
-            authority_id: INTEGRATED_AUTHORITY_ID.to_owned(),
+            backend: ResourcePoolBackendConfig::Integrated,
             remote_pool: name.clone(),
         };
         let fabric = config.ib_fabrics[DEFAULT_IB_FABRIC_NAME].clone();
@@ -4498,12 +4880,12 @@ mod tests {
                 Case {
                     scenario: "enabled IB accepts no configured fabrics",
                     input: (true, vec![]),
-                    expect: Yields(HashMap::new()),
+                    expect: Yields(BTreeMap::new()),
                 },
                 Case {
                     scenario: "enabled IB resolves the default fabric binding",
                     input: (true, vec![DEFAULT_IB_FABRIC_NAME]),
-                    expect: Yields(HashMap::from([(name, expected)])),
+                    expect: Yields(BTreeMap::from([(name, expected)])),
                 },
                 Case {
                     scenario: "enabled IB rejects an unsupported fabric name",
@@ -4520,7 +4902,7 @@ mod tests {
                 Case {
                     scenario: "disabled IB leaves unsupported fabrics unbound",
                     input: (false, vec![DEFAULT_IB_FABRIC_NAME, "other"]),
-                    expect: Yields(HashMap::new()),
+                    expect: Yields(BTreeMap::new()),
                 },
             ],
             |(enabled, fabric_ids)| {
@@ -4558,6 +4940,65 @@ ranges = [{ start = "1000", end = "1002", auto_assign = false }]"#,
         let resolved = resolve_resource_pool_config(&ordinary, None).unwrap();
         assert_eq!(resolved.definitions.get(&pool), Some(&seed));
         assert_eq!(resolved.selections[&pool].backend_name, None);
+
+        // The fabric and seed can use different aliases for the same endpoint.
+        // Resolving their configuration must not read TLS credentials.
+        let mut providers = ordinary.clone();
+        let fabric_ca = "/unread/fabric-ca.pem";
+        for (alias, endpoint, ca) in [
+            ("ordinary-provider", "https://fabric.example", fabric_ca),
+            ("same-provider", "https://fabric.example", fabric_ca),
+            ("other-provider", "https://other.example", fabric_ca),
+            ("other-ca", "https://fabric.example", "/unread/other-ca.pem"),
+        ] {
+            providers.resource_pool_backends.insert(
+                alias.into(),
+                ResourcePoolBackendConfig::Grpc {
+                    endpoint: endpoint.parse().unwrap(),
+                    tls: Some(crate::cfg::resource_pool::ResourcePoolTlsConfig {
+                        ca_cert_file: Some(ca.into()),
+                        ..Default::default()
+                    }),
+                },
+            );
+        }
+        providers.pools = Some(HashMap::from([(
+            pool.clone(),
+            ResourcePoolConfig {
+                definition: seed,
+                backend: Some("ordinary-provider".into()),
+                remote_pool: Some("fabric-values".into()),
+            },
+        )]));
+        for (backend, remote_pool, accepted) in [
+            (None, None, true),
+            (Some("same-provider"), Some("fabric-values"), true),
+            (Some("other-provider"), Some("fabric-values"), false),
+            (Some("other-ca"), Some("fabric-values"), false),
+            (Some("same-provider"), Some("other-values"), false),
+            (Some("fabric-local"), None, false),
+        ] {
+            let fabric = providers
+                .ib_fabrics
+                .get_mut(DEFAULT_IB_FABRIC_NAME)
+                .unwrap();
+            fabric.backend = backend.map(str::to_owned);
+            fabric.remote_pool = remote_pool.map(str::to_owned);
+            let result = resolve_resource_pool_config(&providers, None);
+            if accepted {
+                let selected = result.expect("compatible fabric selection");
+                assert_eq!(
+                    selected.selections[&pool].backend_name.as_deref(),
+                    Some("ordinary-provider")
+                );
+            } else {
+                let error = result.expect_err("explicit fabric identity conflicts");
+                assert!(
+                    error.to_string().contains("conflicts with the PKey pool"),
+                    "{error:#}"
+                );
+            }
+        }
 
         ordinary.pools = Some(HashMap::from([(pool, ipv4_pool("192.0.2.0/30").into())]));
         let error = resolve_resource_pool_config(&ordinary, None)
@@ -4616,9 +5057,9 @@ ranges = [{ start = "1000", end = "1002", auto_assign = false }]"#,
                 assert!(error.contains(expected), "{error}");
                 assert!(error.contains("test-pool"), "{error}");
             };
-            "every explicit backend must name a supported definition" {
+            "every explicit backend must name a compatible definition" {
                 (Some("missing"), None, "unknown backend") => (),
-                (Some("remote"), None, "v2.4 requires integrated") => (),
+                (Some("remote"), None, "conflicting backend selections") => (),
             }
             "Integrated SQL inventory requires the logical pool name" {
                 (Some("local"), Some("different"), "logical name") => (),

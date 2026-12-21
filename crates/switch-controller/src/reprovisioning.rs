@@ -18,23 +18,15 @@
 //! Handler for SwitchControllerState::ReProvisioning.
 
 use carbide_uuid::switch::SwitchId;
-use db::{ObjectColumnFilter, TransactionVending as _, rack as db_rack, switch as db_switch};
-use model::rack::{MaintenanceActivity, RackState};
+use db::{TransactionVending as _, switch as db_switch};
+use model::nvlink_domain::is_rack_firmware_initiator;
+use model::rack::MaintenanceActivity;
 use model::switch::{ReProvisioningState, Switch, SwitchControllerState, SwitchReprovisionRequest};
 use state_controller::state_handler::{
     StateHandlerContext, StateHandlerError, StateHandlerOutcome,
 };
 
 use crate::context::SwitchStateHandlerContextObjects;
-
-/// Returns true if the switch reprovisioning request was initiated by a
-/// rack-level service (i.e. the rack firmware upgrade flow).
-fn is_rack_level_reprovisioning(state: &Switch) -> bool {
-    state
-        .switch_reprovisioning_requested
-        .as_ref()
-        .is_some_and(|req| req.initiator.starts_with("rack-"))
-}
 
 fn should_run(activities: &[MaintenanceActivity], activity: &MaintenanceActivity) -> bool {
     activities.is_empty() || activities.iter().any(|a| a.same_kind(activity))
@@ -101,10 +93,10 @@ fn next_state_after_nvos(request: &SwitchReprovisionRequest) -> Option<ReProvisi
         .then_some(ReProvisioningState::WaitingForNMXCConfigure)
 }
 
-/// If the parent rack is in `RackState::Error`, clear
-/// `switch_reprovisioning_requested` and short-circuit to `Ready`. The
-/// rack will never advance the remaining `ReProvisioning` sub-states once
-/// it has bailed out, so waiting on them would leave the switch stuck.
+/// If the rack or NVLink Domain maintenance that requested this update has
+/// failed, clear `switch_reprovisioning_requested` and short-circuit to
+/// `Ready`. The failed maintenance will never advance the remaining
+/// `ReProvisioning` sub-states, so waiting on them would leave the switch stuck.
 ///
 /// Only applies to rack-level reprovisioning requests; non-rack-initiated
 /// reprovisions are independent of the rack's lifecycle.
@@ -113,30 +105,27 @@ async fn rack_failed_abort_outcome(
     state: &Switch,
     ctx: &mut StateHandlerContext<'_, SwitchStateHandlerContextObjects>,
 ) -> Result<Option<StateHandlerOutcome<SwitchControllerState>>, StateHandlerError> {
-    if !is_rack_level_reprovisioning(state) {
-        return Ok(None);
-    }
-
-    let Some(rack_id) = state.rack_id.as_ref() else {
+    let Some(request) = state
+        .switch_reprovisioning_requested
+        .as_ref()
+        .filter(|request| is_rack_firmware_initiator(&request.initiator))
+    else {
         return Ok(None);
     };
-
-    let racks = db_rack::find_by(
-        &ctx.services.db_pool,
-        ObjectColumnFilter::One(db_rack::IdColumn, rack_id),
+    if !db::nvlink_domain::lifecycle::maintenance_initiator_failed(
+        &mut db::db_read::PgPoolReader::from(ctx.services.db_pool.clone()),
+        &request.initiator,
+        state.rack_id.as_ref(),
     )
-    .await?;
-    let Some(rack) = racks.into_iter().next() else {
-        return Ok(None);
-    };
-    if !matches!(rack.controller_state.value, RackState::Error { .. }) {
+    .await?
+    {
         return Ok(None);
     }
 
     tracing::info!(
         switch_id = %switch_id,
-        rack_id = %rack_id,
-        "Rack is in Error; aborting switch ReProvisioning and returning to Ready",
+        initiator = %request.initiator,
+        "Requesting maintenance failed or no longer runs; aborting switch ReProvisioning and returning to Ready",
     );
 
     let mut txn = ctx

@@ -783,7 +783,6 @@ impl KeepAliveError {
 #[cfg(test)]
 mod tests {
     use std::env;
-    use std::time::Instant;
 
     use carbide_instrument::testing::MetricsCapture;
     use carbide_test_support::{Check, check_values};
@@ -1120,15 +1119,28 @@ mod tests {
 
     #[crate::sqlx_test]
     async fn test_db_failure(pool: PgPool) {
+        // A fixture connection may still be closing on the server. Only target
+        // a backend opened after the manager starts.
+        let existing_backend_pids: Vec<i32> = tokio::time::timeout(
+            Duration::from_secs(10),
+            sqlx::query_scalar(
+                "SELECT pid FROM pg_stat_activity WHERE datname = current_database()",
+            )
+            .fetch_all(&pool),
+        )
+        .await
+        .expect("could not finish sampling fixture backends")
+        .expect("could not sample fixture backends");
         let mut join_set = JoinSet::new();
+        let keepalive_config = KeepaliveConfig {
+            // Make the interval fast, to make sure reconnection works
+            interval: Duration::from_millis(100),
+            timeout: Duration::from_millis(500),
+        };
         let manager = start(
             &mut join_set,
             pool.clone(),
-            KeepaliveConfig {
-                // Make the interval fast, to make sure reconnection works
-                interval: Duration::from_millis(100),
-                timeout: Duration::from_millis(500),
-            },
+            keepalive_config,
             carbide_instrument::Instrumentation::noop(),
         )
         .await
@@ -1136,34 +1148,78 @@ mod tests {
 
         let lock = manager.try_acquire_lock("work_key_1".into()).await.unwrap();
 
-        let db_name = pool
-            .connect_options()
-            .get_database()
-            .expect("Unknown database name")
-            .to_string();
-
-        // Kill all open db connections
-        sqlx::query(
-            r#"
-SELECT pg_terminate_backend(pid)
+        tokio::time::timeout(Duration::from_secs(10), async {
+            // Exclude the recorded fixture backends and this query's connection.
+            // Confirm termination before sampling the persisted heartbeat.
+            let manager_pid: i32 = sqlx::query_scalar(
+                r#"
+SELECT pid
 FROM pg_stat_activity
-WHERE datname = $1 AND pid <> pg_backend_pid()"#,
-        )
-        .bind(db_name)
-        .execute(&pool)
-        .await
-        .expect("could not kill active database connections");
+WHERE datname = current_database() AND pid <> pg_backend_pid()
+  AND backend_type = 'client backend' AND pid <> ALL($1)"#,
+            )
+            .bind(&existing_backend_pids)
+            .fetch_one(&pool)
+            .await
+            .expect("could not find the manager's database backend");
+            let terminated: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1, 5000)")
+                .bind(manager_pid)
+                .fetch_one(&pool)
+                .await
+                .expect("could not terminate the manager's database backend");
+            assert!(
+                terminated,
+                "manager backend {manager_pid} was not terminated"
+            );
 
-        tokio::time::sleep(Duration::from_millis(1000)).await;
+            let last_keepalive: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+                "SELECT last_keepalive FROM work_locks WHERE work_key = $1 AND worker_id = $2",
+            )
+            .bind(&lock.work_key)
+            .bind(lock.worker_id)
+            .fetch_one(&pool)
+            .await
+            .expect("could not read the lock after backend termination");
+            let mut renewed = false;
+            loop {
+                // Keep the contender off the manager's FIFO so a reconnect cannot
+                // delay its probe until after the next keepalive.
+                assert!(
+                    try_acquire_lock(&pool, &lock.work_key, keepalive_config.timeout)
+                        .await
+                        .expect("competing acquisition failed unexpectedly")
+                        .is_none(),
+                    "competing worker acquired the lock during recovery"
+                );
+                if renewed {
+                    break;
+                }
+                let current: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+                    "SELECT last_keepalive FROM work_locks WHERE work_key = $1 AND worker_id = $2",
+                )
+                .bind(&lock.work_key)
+                .bind(lock.worker_id)
+                .fetch_one(&pool)
+                .await
+                .expect("could not read the recovering lock");
+                renewed = current != last_keepalive;
+                if !renewed {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+
+            match manager.try_acquire_lock(lock.work_key.clone()).await {
+                Err(AcquireLockError::WorkAlreadyLocked(key)) => assert_eq!(key, lock.work_key),
+                Err(error) => panic!("competing acquisition failed unexpectedly: {error}"),
+                Ok(_) => panic!("competing worker acquired the lock after recovery"),
+            }
+        })
+        .await
+        .expect("background keepalive did not reconnect and renew the lock");
 
         assert!(
             lock.is_alive(),
             "Lock should still be acquired even if the database connection died (it should have reconnected)"
-        );
-
-        assert!(
-            manager.try_acquire_lock("work_key_1".into()).await.is_err(),
-            "New locks should not be acquired even if the database connection died (it should have reconnected)"
         );
     }
 
@@ -1247,27 +1303,56 @@ WHERE datname = $1 AND pid <> pg_backend_pid()"#,
         .await
         .unwrap();
 
-        let old_lock = manager.try_acquire_lock("work_key_1".into()).await.unwrap();
+        let mut old_lock = manager.try_acquire_lock("work_key_1".into()).await.unwrap();
 
-        let start = Instant::now();
-        let new_lock = loop {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            if start.elapsed() > Duration::from_secs(2) {
-                panic!("Lock should have expired by now");
+        let new_lock = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match manager.try_acquire_lock("work_key_1".into()).await {
+                    Ok(lock) => break lock,
+                    Err(AcquireLockError::WorkAlreadyLocked(_)) => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Err(error) => panic!("replacement acquisition failed unexpectedly: {error}"),
+                }
             }
-            match manager.try_acquire_lock("work_key_1".into()).await {
-                Ok(lock) => break lock,
-                Err(_) => continue,
+        })
+        .await
+        .expect("lock should have expired by now");
+
+        // Join the old task before observing the replacement and the loss counter.
+        tokio::time::timeout(Duration::from_secs(3), &mut old_lock.join_handle)
+            .await
+            .expect("expired lock's keepalive task did not stop")
+            .expect("expired lock's keepalive task panicked");
+
+        // A later replacement heartbeat proves the old worker's loss handling
+        // left the new worker able to renew, beyond its immediate first tick.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let last_keepalive: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+                "SELECT last_keepalive FROM work_locks WHERE work_key = $1 AND worker_id = $2",
+            )
+            .bind(&new_lock.work_key)
+            .bind(new_lock.worker_id)
+            .fetch_one(&pool)
+            .await
+            .expect("could not read the replacement lock");
+            loop {
+                let current: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+                    "SELECT last_keepalive FROM work_locks WHERE work_key = $1 AND worker_id = $2",
+                )
+                .bind(&new_lock.work_key)
+                .bind(new_lock.worker_id)
+                .fetch_one(&pool)
+                .await
+                .expect("could not observe replacement renewal");
+                if current != last_keepalive {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        };
-
-        // Give the keep-alive time to fire again
-        tokio::time::sleep(Duration::from_millis(1000)).await;
-
-        assert!(
-            !old_lock.is_alive(),
-            "Old lock should be dead, since the new lock has taken its place."
-        );
+        })
+        .await
+        .expect("replacement worker did not renew after the old worker stopped");
         assert!(new_lock.is_alive(), "New lock should be alive still");
         assert_eq!(
             metrics.counter_delta(

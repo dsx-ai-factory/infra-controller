@@ -21,6 +21,8 @@ mod errors;
 mod metrics;
 mod nvos_password_rotation;
 mod rack_firmware;
+mod switch_certificate_rotation;
+mod switch_firmware_update;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
@@ -34,7 +36,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use bmc_backend::{BackendBmc, BmcConnectError, BmcConnector};
+use bmc_backend::{BackendBmc, BmcConnectError, BmcConnector, platform_error};
 use bmc_platform::{
     FirmwareComponent as PlatformFirmwareComponent, FirmwareFile, ImageUpdate,
     LockdownDesiredState, LockdownScope, OperationReference, OperationStatus, PlatformError,
@@ -56,6 +58,7 @@ use carbide_utils::periodic_timer::PeriodicTimer;
 use chrono::{DateTime, Utc};
 use component_manager::component_manager::ComponentManager as BackendComponentManager;
 use component_manager::compute_tray_manager::ComputeTrayManager;
+use component_manager::{NvosUpdateManager, RackFirmwareUpdateManager};
 pub use config::PreingestionManagerConfig;
 use db::ConditionalWrite::{Applied, NotApplied};
 use db::explored_endpoints::EndpointReportNotCurrent;
@@ -138,6 +141,16 @@ struct PreingestionManagerStatic {
     // Bound individual requests; firmware jobs may outlive these deadlines.
     rack_firmware_submission_timeout: Duration,
     rack_firmware_status_timeout: Duration,
+
+    // Like rack firmware: 60s to submit, 30s to poll, including backend preparation
+    // and retries per call. Remote TLS jobs may outlive these request deadlines.
+    switch_certificate_submission_timeout: Duration,
+    switch_certificate_status_timeout: Duration,
+
+    // Like rack firmware: 60s to submit, 30s to poll. Switch firmware and NVOS
+    // jobs may outlive these request deadlines.
+    switch_firmware_submission_timeout: Duration,
+    switch_firmware_status_timeout: Duration,
 }
 
 #[derive(Clone)]
@@ -147,10 +160,24 @@ struct RackFirmwareDependencies {
     firmware_object_fetcher: Arc<dyn FirmwareObjectFetcher>,
 }
 
+/// Switch firmware and NVOS update dependencies: the rack-level RMS managers
+/// that switch reprovisioning uses, and the rack profiles that select each
+/// switch's firmware object. A `None` manager fails a switch whose rack profile
+/// has a firmware object, as switch reprovisioning does.
+#[derive(Clone)]
+pub struct SwitchFirmwareDependencies {
+    pub rack_profiles: RackProfileConfig,
+    pub firmware_object_fetcher: Arc<dyn FirmwareObjectFetcher>,
+    pub rack_firmware_update_manager: Option<Arc<dyn RackFirmwareUpdateManager>>,
+    pub nvos_update_manager: Option<Arc<dyn NvosUpdateManager>>,
+}
+
 #[derive(Clone)]
 struct ComponentManager {
     component_manager: Arc<BackendComponentManager>,
     credential_manager: Arc<dyn CredentialManager>,
+    switch_mtls_services: Vec<i32>,
+    switch_firmware: SwitchFirmwareDependencies,
 }
 
 impl db::TransactionVending for PreingestionManagerStatic {
@@ -210,6 +237,10 @@ impl PreingestionManager {
                 component_manager: None,
                 rack_firmware_submission_timeout: Duration::from_secs(60),
                 rack_firmware_status_timeout: Duration::from_secs(30),
+                switch_certificate_submission_timeout: Duration::from_secs(60),
+                switch_certificate_status_timeout: Duration::from_secs(30),
+                switch_firmware_submission_timeout: Duration::from_secs(60),
+                switch_firmware_status_timeout: Duration::from_secs(30),
                 config,
             }),
             metric_holder,
@@ -241,15 +272,25 @@ impl PreingestionManager {
         self
     }
 
-    /// Configure the component backend and credential store for preingestion work.
+    /// Configure the component backend, credential store, effective switch mTLS
+    /// service list, and switch firmware dependencies for preingestion work.
+    /// Primary-only services are deferred until a primary switch has been
+    /// selected after ingestion.
     pub fn with_component_manager(
         mut self,
         component_manager: Arc<BackendComponentManager>,
         credential_manager: Arc<dyn CredentialManager>,
+        switch_mtls_services: Vec<i32>,
+        switch_firmware: SwitchFirmwareDependencies,
     ) -> Self {
         Arc::make_mut(&mut self.static_info).component_manager = Some(ComponentManager {
             component_manager,
             credential_manager,
+            switch_mtls_services: component_manager::config::switch_mtls_services_for_role(
+                &switch_mtls_services,
+                false,
+            ),
+            switch_firmware,
         });
         self
     }
@@ -457,18 +498,7 @@ async fn one_endpoint(
     // Main state machine match.
     let delayed_upgrade = match &endpoint.preingestion_state {
         PreingestionState::Initial => {
-            // Kick off a one-shot BMC reset before the time-sync / firmware
-            // checks so pairing sees a stable BMC.
-            static_info
-                .with_txn(|txn| {
-                    db::explored_endpoints::set_preingestion_initial_bmc_reset(
-                        endpoint.address,
-                        InitialBmcResetPhase::Start { attempts: 0 },
-                        txn,
-                    )
-                    .boxed()
-                })
-                .await??;
+            static_info.start_preingestion(endpoint).await?;
             false
         }
         PreingestionState::InitialBMCReset { phase } => {
@@ -524,6 +554,18 @@ async fn one_endpoint(
         PreingestionState::NvosPasswordRotation { rotation_state } => {
             static_info
                 .rotate_switch_nvos_password(endpoint, rotation_state)
+                .await?;
+            false
+        }
+        PreingestionState::SwitchCertificateRotation { rotation_state } => {
+            static_info
+                .rotate_switch_certificates(endpoint, rotation_state)
+                .await?;
+            false
+        }
+        PreingestionState::SwitchFirmwareUpdate { update_state } => {
+            static_info
+                .update_switch_firmware(endpoint, update_state)
                 .await?;
             false
         }
@@ -632,6 +674,22 @@ async fn one_endpoint(
 }
 
 impl PreingestionManagerStatic {
+    /// Persists `state` as the preingestion state of the endpoint at `address`.
+    async fn set_preingestion_state(
+        &self,
+        address: IpAddr,
+        state: PreingestionState,
+    ) -> PreingestionManagerResult<()> {
+        self.with_txn(|txn| {
+            async move {
+                db::explored_endpoints::set_preingestion_for_addresses(&[address], state, txn).await
+            }
+            .boxed()
+        })
+        .await??;
+        Ok(())
+    }
+
     /// Whether the BMC at `address` answers an anonymous service-root read on
     /// the port its machine interface records; the error says why it does not.
     /// The read spends no login attempt, so it is safe to repeat while a BMC
@@ -647,6 +705,60 @@ impl PreingestionManagerStatic {
             .await
             .map(drop)
             .map_err(|error| error.to_string())
+    }
+
+    async fn start_preingestion(
+        &self,
+        endpoint: &ExploredEndpoint,
+    ) -> PreingestionManagerResult<()> {
+        if let Some(interface) =
+            db::machine_interface::find_by_ip(&self.database_connection, endpoint.address).await?
+            && let Some(primary_address) = interface.primary_bmc_address()
+            && primary_address != endpoint.address
+        {
+            let primary = db::explored_endpoints::find_by_ips(
+                &self.database_connection,
+                vec![primary_address],
+            )
+            .await?
+            .pop();
+            let primary_state = primary.as_ref().map(|primary| &primary.preingestion_state);
+            if primary_state == Some(&PreingestionState::Complete) {
+                self.with_txn(|txn| {
+                    db::explored_endpoints::set_preingestion_complete(endpoint.address, txn).boxed()
+                })
+                .await??;
+                tracing::info!(
+                    bmc_ip_address = %endpoint.address,
+                    bmc_mac_address = %interface.mac_address,
+                    primary_bmc_ip_address = %primary_address,
+                    "Skipping preingestion because the primary BMC address completed it",
+                );
+            } else {
+                // Complete endpoints are eligible for ingestion, so the alias must
+                // wait until the primary has actually finished the work.
+                tracing::info!(
+                    bmc_ip_address = %endpoint.address,
+                    bmc_mac_address = %interface.mac_address,
+                    primary_bmc_ip_address = %primary_address,
+                    ?primary_state,
+                    "Waiting for preingestion on the primary BMC address",
+                );
+            }
+            return Ok(());
+        }
+
+        // Kick off a one-shot BMC reset before time-sync and firmware checks.
+        self.with_txn(|txn| {
+            db::explored_endpoints::set_preingestion_initial_bmc_reset(
+                endpoint.address,
+                InitialBmcResetPhase::Start { attempts: 0 },
+                txn,
+            )
+            .boxed()
+        })
+        .await??;
+        Ok(())
     }
 
     /// Connects to the BMC at `address` through the configured `bmc_backend`,
@@ -673,7 +785,7 @@ impl PreingestionManagerStatic {
             .map_err(|error| match error {
                 BmcConnectError::Report(error) => error,
                 BmcConnectError::Libredfish(RedfishClientCreationError::RedfishError(error)) => {
-                    PreingestionManagerError::RedfishError(error)
+                    PreingestionManagerError::PlatformError(platform_error(error))
                 }
                 BmcConnectError::Libredfish(error) => {
                     PreingestionManagerError::internal(format!("{error}"))
@@ -720,7 +832,8 @@ impl PreingestionManagerStatic {
         endpoint: &ExploredEndpoint,
         repeat: bool,
     ) -> PreingestionManagerResult<bool> {
-        if self.start_rack_firmware(endpoint).await? {
+        if self.start_switch_firmware(endpoint).await? || self.start_rack_firmware(endpoint).await?
+        {
             return Ok(false);
         }
         let repeat = repeat && self.config.autoupdate;
@@ -3874,7 +3987,7 @@ impl PreingestionManagerStatic {
                 .references()
                 .next()
                 .map(OperationReference::encode_task_id)
-                .ok_or(PlatformError::InvalidResponse {
+                .ok_or_else(|| PlatformError::InvalidResponse {
                     message: "the firmware upload started no work to wait on".to_string(),
                 })
         }) {

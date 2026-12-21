@@ -23,6 +23,8 @@ use sqlx::migrate::{MigrateError, Migrator};
 #[cfg(test)]
 mod machine_health_history_index;
 #[cfg(test)]
+mod nvlink_domain_string_ids;
+#[cfg(test)]
 mod nvlink_logical_partition_multicast_groups_limit;
 #[cfg(test)]
 mod prefix_overlap_scope;

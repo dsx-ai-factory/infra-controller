@@ -29,6 +29,7 @@ use config_version::ConfigVersion;
 use mac_address::MacAddress;
 use serde::{Deserialize, Serialize};
 
+use super::idle::NicFirmwareIdleUpdate;
 use super::initial::{InitialNicFirmwareStage, merge_verified_card_selectors};
 use super::{NicFirmwareLockdownStep, NicFirmwareTarget};
 use crate::nic_firmware::{
@@ -52,6 +53,10 @@ pub struct NicFirmwareBaseline {
     /// including unresolved writes while new updates are disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_preparation: Option<InitialNicFirmwareStage>,
+    /// Pending read-only preparation, or a reserved maintenance window retained
+    /// through NIC firmware verification and rediscovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_update: Option<NicFirmwareIdleUpdate>,
 }
 
 /// One whole-host collection already checked against the operation's frozen targets.
@@ -293,6 +298,33 @@ impl NicFirmwareWrite {
 }
 
 impl NicFirmwareBaseline {
+    /// A combined DPU window can give up its slot before the NIC admission
+    /// records a target. Legacy writes from this window enroll their own cards,
+    /// while older, unrelated writes stay in the baseline for their original owner.
+    pub fn is_unsubmitted_idle_check(&self) -> bool {
+        matches!(self.idle_update, Some(NicFirmwareIdleUpdate::Started))
+            && matches!(
+                &self.initial_preparation,
+                Some(InitialNicFirmwareStage::Requalifying { cards, submitted })
+                    if cards.is_empty() && submitted.is_empty()
+            )
+            && self.restoring.is_none()
+    }
+
+    /// An empty post-DPU check can return to Ready, including after boot configuration
+    /// saved an empty approval list while this reservation still owned its first NIC write.
+    ///
+    /// # Arguments
+    /// * `first_dpf_write` - Whether the saved first-write marker matches the current reservation.
+    pub fn can_yield_dpf_check(&self, first_dpf_write: bool) -> bool {
+        self.is_unsubmitted_idle_check()
+            || (first_dpf_write
+                && matches!(self.idle_update, Some(NicFirmwareIdleUpdate::Started))
+                && self.restoring.is_none()
+                && matches!(&self.initial_preparation,
+                    Some(InitialNicFirmwareStage::Checked { cards }) if cards.is_empty()))
+    }
+
     /// Refresh current firmware under its observed identity without retiring a
     /// historical alias or clearing an earlier firmware write.
     pub fn remember_current(&mut self, cards: impl IntoIterator<Item = VerifiedNicFirmware>) {
@@ -970,6 +1002,7 @@ mod tests {
         let legacy = serde_json::json!({"cards": [], "writes": [], "restoring": null});
         let mut baseline: NicFirmwareBaseline = serde_json::from_value(legacy.clone()).unwrap();
         assert_eq!(baseline.initial_preparation, None);
+        assert_eq!(baseline.idle_update, None);
         assert_eq!(serde_json::to_value(&baseline).unwrap(), legacy);
 
         // Rediscovery must retain the physical card from this update across a process restart.

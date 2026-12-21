@@ -22,7 +22,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use carbide_uuid::machine::MachineId;
-use carbide_uuid::nvlink::NvLinkDomainId;
+use carbide_uuid::nvlink::NvLinkFabricId;
 use carbide_uuid::power_shelf::PowerShelfId;
 use carbide_uuid::rack::RackId;
 use carbide_uuid::switch::SwitchId;
@@ -277,7 +277,7 @@ pub struct MachineData {
     pub tray_index: Option<i32>,
 
     /// NVLink domain UUID for the machine, when it participates in an NVLink domain.
-    pub nvlink_domain_uuid: Option<NvLinkDomainId>,
+    pub nvlink_domain_uuid: Option<NvLinkFabricId>,
 
     /// Machine-level GPU driver version.
     ///
@@ -297,7 +297,7 @@ pub struct PowerShelfData {
     ///
     /// The API power shelf record carries no domain, so API discovery resolves
     /// it from the machines and switches that share the shelf's rack.
-    pub nvlink_domain_uuid: Option<NvLinkDomainId>,
+    pub nvlink_domain_uuid: Option<NvLinkFabricId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -332,7 +332,7 @@ pub struct SwitchData {
     ///
     /// Discovery restarts collectors when this value changes so subsequent
     /// telemetry uses current metadata.
-    pub nvlink_domain_uuid: Option<NvLinkDomainId>,
+    pub nvlink_domain_uuid: Option<NvLinkFabricId>,
 
     pub endpoint_role: SwitchEndpointRole,
     pub is_primary: bool,

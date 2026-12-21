@@ -51,6 +51,7 @@ use model::firmware_baseline::FirmwareBaselineScope;
 use model::hardware_info::{
     MachineInventory, MachineNvLinkInfo, mnnvl_gpu_name_sql_like_conditions,
 };
+use model::health::HealthReportSources;
 use model::instance::status::extension_service::InstanceExtensionServiceStatusObservation;
 use model::machine::infiniband::MachineInfinibandStatusObservation;
 use model::machine::machine_search_config::MachineSearchConfig;
@@ -82,7 +83,7 @@ use sqlx::postgres::PgRow;
 use sqlx::{FromRow, PgConnection, Pool, Postgres, Row};
 
 use super::{DatabaseError, ObjectFilter, Transaction, queries};
-use crate::db_read::DbReader;
+use crate::db_read::{AsDbReader, DbReader};
 use crate::{ConditionalWrite, ControllerStateNotCurrent, DatabaseResult, TransactionVending as _};
 
 mod creation_identity;
@@ -678,14 +679,23 @@ pub async fn advance<ID: MachineIdSubtypeTrait>(
     state: &ManagedHostState,
     version: Option<ConfigVersion>,
 ) -> Result<bool, DatabaseError> {
-    // Get current version
     let version = version.unwrap_or_else(|| machine.state.version.increment());
+    advance_to_version(txn, &machine.id, state, version).await?;
+    Ok(true)
+}
 
-    // Store history of machine state changes.
+/// Persist the history entry and machine state at the same caller-supplied revision.
+/// Attached DPUs use the host's revision even when their previous revisions differ.
+async fn advance_to_version<ID: MachineIdSubtypeTrait>(
+    txn: &mut PgConnection,
+    machine_id: &ID,
+    state: &ManagedHostState,
+    version: ConfigVersion,
+) -> Result<(), DatabaseError> {
     crate::state_history::persist(
         txn,
         crate::state_history::StateHistoryTableId::Machine,
-        &machine.id,
+        machine_id,
         state,
         version,
     )
@@ -696,12 +706,12 @@ pub async fn advance<ID: MachineIdSubtypeTrait>(
         )
         .bind(version)
         .bind(sqlx::types::Json(state))
-        .bind(machine.id)
+        .bind(*machine_id)
         .fetch_one(txn)
         .await
         .map_err(|e| DatabaseError::new("update machines state", e))?;
 
-    Ok(true)
+    Ok(())
 }
 
 /// Find machines given a set of criteria
@@ -1542,12 +1552,12 @@ pub async fn lookup_managed_host_state(
     Ok(Some(json.0))
 }
 
-/// Read the current state, or `None` for a missing host. The row's
-/// `FOR NO KEY UPDATE` lock protects the inventory decision until the
-/// transaction ends. Callers that also change state must lock history first.
+/// Read the current controller state, or `None` for a missing machine. The
+/// row lock keeps that state stable until the caller's transaction ends.
+/// Callers that also change state must lock history first.
 pub async fn lock_managed_host_state(
     txn: &mut Transaction<'_>,
-    machine_id: &HostMachineId,
+    machine_id: &MachineId,
 ) -> DatabaseResult<Option<ManagedHostState>> {
     let query = "SELECT controller_state FROM machines WHERE id = $1 FOR NO KEY UPDATE";
     sqlx::query_scalar::<_, sqlx::types::Json<ManagedHostState>>(query)
@@ -1632,6 +1642,24 @@ pub async fn find_dpus_by_host_machine_id(
         .map_err(|e| DatabaseError::query(query, e))?;
 
     Ok(machines)
+}
+
+/// Return each existing DPU attached through at least one non-BMC host interface.
+/// State writes need only IDs and must not wait for the SKU catalog while holding the host.
+async fn attached_dpu_ids(
+    txn: &mut PgConnection,
+    host_id: &HostMachineId,
+) -> Result<Vec<DpuMachineId>, DatabaseError> {
+    let query = "SELECT id FROM machines WHERE id IN (
+                     SELECT attached_dpu_machine_id FROM machine_interfaces
+                     WHERE machine_id = $1 AND interface_type != 'Bmc'
+                       AND attached_dpu_machine_id IS NOT NULL
+                 ) ORDER BY id";
+    sqlx::query_scalar(query)
+        .bind(host_id)
+        .fetch_all(txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))
 }
 
 pub async fn update_metadata(
@@ -2431,6 +2459,22 @@ pub async fn clear_attestation_standing_waiver(
         .await
         .map_err(|e| DatabaseError::query(query, e))?;
     Ok(true)
+}
+
+/// Reads the stored report sources without locking the machine row. A missing
+/// machine returns `None`. SQL NULL and JSON null return empty report sources.
+/// Query and decoding errors propagate to the caller.
+pub async fn find_health_reports(
+    db: impl DbReader<'_>,
+    machine_id: &MachineId,
+) -> DatabaseResult<Option<HealthReportSources>> {
+    let query = "SELECT COALESCE(health_reports, 'null'::jsonb) FROM machines WHERE id = $1";
+    let reports = sqlx::query_scalar::<_, sqlx::types::Json<Option<HealthReportSources>>>(query)
+        .bind(machine_id)
+        .fetch_optional(db)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    Ok(reports.map(|stored| stored.0.unwrap_or_default()))
 }
 
 pub async fn insert_health_report(
@@ -3582,15 +3626,15 @@ pub async fn list_machines_requested_for_reset(
 
 /// `find_dpu_agent_upgrade_status` reads the current upgrade inputs for an attached DPU.
 /// Returns `None` if the DPU, its host, or their non-BMC attachment is absent.
-pub async fn find_dpu_agent_upgrade_status<DB>(
+/// Both queries borrow the supplied reader. With a pool reader the attachment can change
+/// between reads, so the status query checks that the same host is still attached.
+pub async fn find_dpu_agent_upgrade_status<DB: AsDbReader>(
     conn: &mut DB,
     dpu_machine_id: &DpuMachineId,
-) -> DatabaseResult<Option<DpuAgentUpgradeStatus>>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> DatabaseResult<Option<DpuAgentUpgradeStatus>> {
     let host_ids =
-        DpuHostAssociations::load(&mut *conn, std::slice::from_ref(dpu_machine_id)).await?;
+        DpuHostAssociations::load(conn.as_db_reader(), std::slice::from_ref(dpu_machine_id))
+            .await?;
     let Some(host_machine_id) = host_ids.host_machine_id(dpu_machine_id) else {
         return Ok(None);
     };
@@ -3616,7 +3660,7 @@ where
     sqlx::query_as(query)
         .bind(dpu_machine_id)
         .bind(host_machine_id)
-        .fetch_optional(conn)
+        .fetch_optional(conn.as_db_reader())
         .await
         .map_err(|e| DatabaseError::query(query, e))
 }
@@ -3864,9 +3908,7 @@ pub async fn try_update_controller_state(
     }
 
     tracing::info!(machine_id = %host_id, next_state = ?new_state, "Updating host state");
-    for dpu in find_dpus_by_host_machine_id(inner_txn.as_pgconn(), host_id).await? {
-        advance(&dpu, inner_txn.as_pgconn(), new_state, Some(new_version)).await?;
-    }
+    advance_attached_dpus(inner_txn.as_pgconn(), host_id, new_state, new_version).await?;
     inner_txn.commit().await?;
     Ok(ConditionalWrite::Applied(()))
 }
@@ -3915,20 +3957,36 @@ pub async fn has_recorded_managed_host_failure(
     conn: impl DbReader<'_>,
     host_id: &HostMachineId,
 ) -> Result<bool, DatabaseError> {
-    let query = "SELECT failure_details FROM machines
+    Ok(recorded_managed_host_failure(conn, host_id)
+        .await?
+        .is_some())
+}
+
+/// Read the first failure blocking this host's maintenance. Prefer the host, then
+/// the lowest attached data-DPU ID. Decode every selected row so a malformed
+/// failure stays visible even when another machine has a known failure.
+///
+/// # Arguments
+/// * `conn` - Reader for the caller's snapshot.
+/// * `host_id` - Host whose failure and data-interface DPU failures are relevant.
+pub async fn recorded_managed_host_failure(
+    conn: impl DbReader<'_>,
+    host_id: &HostMachineId,
+) -> DatabaseResult<Option<(MachineId, FailureDetails)>> {
+    let query = "SELECT id, failure_details FROM machines
                  WHERE id = $1 OR id IN (
                      SELECT attached_dpu_machine_id FROM machine_interfaces
                      WHERE machine_id = $1 AND interface_type != 'Bmc'
                        AND attached_dpu_machine_id IS NOT NULL
-                 )";
-    let failures: Vec<sqlx::types::Json<FailureDetails>> = sqlx::query_scalar(query)
+                 ) ORDER BY (id = $1) DESC, id";
+    let failures: Vec<(MachineId, sqlx::types::Json<FailureDetails>)> = sqlx::query_as(query)
         .bind(host_id)
         .fetch_all(conn)
         .await
         .map_err(|error| DatabaseError::query(query, error))?;
-    Ok(failures
-        .iter()
-        .any(|details| details.cause != model::machine::FailureCause::NoError))
+    Ok(failures.into_iter().find_map(|(id, details)| {
+        (details.cause != model::machine::FailureCause::NoError).then_some((id, details.0))
+    }))
 }
 
 /// Recheck the lifecycle owner under Instance -> History -> Machine locks.
@@ -4000,7 +4058,7 @@ pub async fn prepare_nic_firmware_completion(
         return Ok(ConditionalWrite::NotApplied(ControllerStateNotCurrent));
     }
 
-    if !lock_nic_firmware_failure_state(inner_txn.as_pgconn(), host_id).await? {
+    if !try_lock_nic_firmware_dependencies(inner_txn.as_pgconn(), host_id).await? {
         inner_txn.rollback().await?;
         return Ok(ConditionalWrite::NotApplied(ControllerStateNotCurrent));
     }
@@ -4008,47 +4066,21 @@ pub async fn prepare_nic_firmware_completion(
     Ok(ConditionalWrite::Applied(()))
 }
 
-// The caller already holds the host history and row locks. True means every
-// host-interface row and attached non-BMC DPU history/row lock is held, and the
-// selected machines record no failure. False means a dependency was busy or
-// changed, or a selected machine records a failure. Both results retain acquired
-// locks; completion rolls its savepoint back on false, while owner release leaves
-// them with its caller. Never wait behind writers that take a DPU before the host.
-async fn lock_nic_firmware_failure_state(
+/// Lock the host interfaces and attached non-BMC DPU histories and rows before
+/// reading a firmware snapshot. Returns false for a busy or changed dependency
+/// or a recorded machine failure. Both results retain all locks acquired so far.
+///
+/// # Arguments
+/// * `txn` - Transaction already holding the host history and row locks.
+/// * `host_id` - Host whose attachments and failure state must remain stable.
+pub async fn try_lock_nic_firmware_dependencies(
     txn: &mut PgConnection,
     host_id: &HostMachineId,
 ) -> Result<bool, DatabaseError> {
-    // Freeze existing interfaces before choosing the DPU set, including BMC
-    // rows that could become data interfaces. New host references wait on the
-    // host lock. Discovery takes interfaces before machines, so never wait here.
-    let query = "SELECT id FROM machine_interfaces WHERE machine_id = $1 ORDER BY id";
-    let expected_interfaces: Vec<MachineInterfaceId> = sqlx::query_scalar(query)
-        .bind(host_id)
-        .fetch_all(&mut *txn)
-        .await
-        .map_err(|error| DatabaseError::query(query, error))?;
-    let query = "SELECT id FROM machine_interfaces WHERE machine_id = $1
-                 ORDER BY id FOR UPDATE SKIP LOCKED";
-    let locked_interfaces: Vec<MachineInterfaceId> = sqlx::query_scalar(query)
-        .bind(host_id)
-        .fetch_all(&mut *txn)
-        .await
-        .map_err(|error| DatabaseError::query(query, error))?;
-    if locked_interfaces != expected_interfaces {
+    if try_lock_host_interfaces(txn, host_id).await? != InterfaceAdmission::Acquired {
         return Ok(false);
     }
-
-    let query = "SELECT id FROM machines WHERE id IN (
-                     SELECT attached_dpu_machine_id FROM machine_interfaces
-                     WHERE machine_id = $1 AND interface_type != 'Bmc'
-                       AND attached_dpu_machine_id IS NOT NULL
-                 ) ORDER BY id";
-    let dpu_ids: Vec<DpuMachineId> = sqlx::query_scalar(query)
-        .bind(host_id)
-        .fetch_all(&mut *txn)
-        .await
-        .map_err(|error| DatabaseError::query(query, error))?;
-    for dpu_id in dpu_ids {
+    for dpu_id in attached_dpu_ids(txn, host_id).await? {
         // DPU network writers take their row before the host. Try both locks
         // without waiting; the later CAS still takes history before the row.
         let history_locked = try_lock_machine_state_history(&mut *txn, &dpu_id.into()).await?;
@@ -4096,7 +4128,7 @@ pub async fn prepare_nic_firmware_owner_release(
     {
         return Ok(ConditionalWrite::NotApplied(reason));
     }
-    Ok(if lock_nic_firmware_failure_state(txn, host_id).await? {
+    Ok(if try_lock_nic_firmware_dependencies(txn, host_id).await? {
         ConditionalWrite::Applied(())
     } else {
         ConditionalWrite::NotApplied(ControllerStateNotCurrent)
@@ -4123,11 +4155,19 @@ pub async fn update_state(
     tracing::info!(machine_id = %host.id, next_state = ?new_state, "Updating host state");
     advance(&host, txn, new_state, Some(version)).await?;
 
-    // Keep both host and dpu's states in sync.
-    let dpus = find_dpus_by_host_machine_id(&mut *txn, host_id).await?;
+    advance_attached_dpus(txn, host_id, new_state, version).await
+}
 
-    for dpu in dpus {
-        advance(&dpu, txn, new_state, Some(version)).await?;
+/// Mirror a host decision in its attached DPUs' state and history
+/// within the same transaction, using the revision already chosen for the host.
+async fn advance_attached_dpus(
+    txn: &mut PgConnection,
+    host_id: &HostMachineId,
+    new_state: &ManagedHostState,
+    version: ConfigVersion,
+) -> Result<(), DatabaseError> {
+    for dpu_id in attached_dpu_ids(txn, host_id).await? {
+        advance_to_version(txn, &dpu_id, new_state, version).await?;
     }
     Ok(())
 }
@@ -4889,6 +4929,25 @@ pub async fn update_dpu_asns(
     Ok(())
 }
 
+/// Read both assignment preconditions from the locked machine row, or return
+/// `None` if the machine is absent.
+///
+/// # Arguments
+/// * `txn` - Keep this transaction open through assignment and its verification request.
+/// * `machine_id` - Machine whose lifecycle state and assigned SKU are being checked.
+pub async fn lock_sku_assignment(
+    txn: &mut Transaction<'_>,
+    machine_id: &MachineId,
+) -> DatabaseResult<Option<(ManagedHostState, Option<String>)>> {
+    let query = "SELECT controller_state, hw_sku FROM machines WHERE id = $1 FOR NO KEY UPDATE";
+    sqlx::query_as::<_, (sqlx::types::Json<ManagedHostState>, Option<String>)>(query)
+        .bind(machine_id)
+        .fetch_optional(txn.as_mut())
+        .await
+        .map(|row| row.map(|(state, sku)| (state.0, sku)))
+        .map_err(|error| DatabaseError::query(query, error))
+}
+
 pub async fn assign_sku(
     txn: &mut PgConnection,
     machine_id: &MachineId,
@@ -4953,15 +5012,29 @@ pub async fn update_sku_status_last_generate_attempt(
     Ok(())
 }
 
+// Capture each machine's own revision in the same row write as the public
+// timestamp. Two Core replicas can have different wall clocks.
+const RECORD_SKU_VERIFICATION_REQUEST: &str = r#"
+    UPDATE machines
+    SET hw_sku_status = COALESCE(hw_sku_status, '{}') || jsonb_build_object(
+        'verify_request_time', $1::jsonb,
+        'verify_request_revision', jsonb_build_object(
+            'requested_at', $1::jsonb, 'state_version', controller_state_version))
+    WHERE id = ANY($2) RETURNING id
+"#;
+
+/// Record a SKU verification request for this machine's current controller revision.
+///
+/// # Arguments
+/// * `txn` - Use the caller's transaction when the request depends on a preceding eligibility check.
+/// * `machine_id` - Existing machine to stamp with the request.
 pub async fn update_sku_status_verify_request_time(
     txn: &mut PgConnection,
     machine_id: &MachineId,
 ) -> Result<(), DatabaseError> {
-    let query = "UPDATE machines SET hw_sku_status=jsonb_set(coalesce(hw_sku_status, '{}'), '{verify_request_time}', $1) WHERE id=$2 RETURNING id";
-
-    sqlx::query_as::<_, ()>(query)
+    sqlx::query(RECORD_SKU_VERIFICATION_REQUEST)
         .bind(sqlx::types::Json(Utc::now()))
-        .bind(machine_id)
+        .bind(std::slice::from_ref(machine_id))
         .fetch_one(txn)
         .await
         .map_err(|e| DatabaseError::new("update sku status", e))?;
@@ -4969,16 +5042,30 @@ pub async fn update_sku_status_verify_request_time(
     Ok(())
 }
 
-pub async fn update_sku_status_verify_request_time_for_sku(
+/// Request verification for machines assigned to a replaced SKU. The caller
+/// holds the SKU replacement transaction through the machine locks and write.
+///
+/// # Arguments
+/// * `txn` - Transaction holding the exclusive SKU replacement lock.
+/// * `sku_id` - Replaced definition whose assigned machines need verification.
+pub(crate) async fn update_sku_status_verify_request_time_for_sku(
     txn: &mut PgConnection,
     sku_id: &str,
 ) -> Result<(), DatabaseError> {
-    let query = "UPDATE machines SET hw_sku_status=jsonb_set(coalesce(hw_sku_status, '{}'), '{verify_request_time}', $1) WHERE hw_sku=$2 RETURNING id";
-
-    let ids: Vec<MachineId> = sqlx::query_as(query)
-        .bind(sqlx::types::Json(Utc::now()))
+    // Legacy controllers compare timestamps. Preserve their post-lock request
+    // time as well as consistent lock order across multi-machine updates.
+    let query = r#"SELECT id FROM machines WHERE hw_sku = $1
+                   ORDER BY id COLLATE "C" FOR NO KEY UPDATE"#;
+    let ids: Vec<MachineId> = sqlx::query_scalar(query)
         .bind(sku_id)
-        .fetch_all(txn)
+        .fetch_all(&mut *txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+
+    sqlx::query(RECORD_SKU_VERIFICATION_REQUEST)
+        .bind(sqlx::types::Json(Utc::now()))
+        .bind(&ids)
+        .execute(txn)
         .await
         .map_err(|e| DatabaseError::new("update sku status", e))?;
 
@@ -5564,6 +5651,53 @@ mod test {
         assert_eq!(host_ids, expected_host_ids);
 
         txn.rollback().await?;
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn find_health_reports_distinguishes_missing_empty_and_invalid(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let id = machine_id(1, MachineType::Host);
+        let mut txn = pool.txn_begin().await?;
+        assert_eq!(super::find_health_reports(txn.as_mut(), &id).await?, None);
+        super::create(
+            txn.as_mut(),
+            None,
+            &id,
+            ManagedHostState::Ready,
+            None,
+            super::CURRENT_STATE_MODEL_VERSION,
+        )
+        .await?;
+
+        for (case, stored) in [
+            ("SQL NULL", None),
+            ("JSON null", Some(serde_json::Value::Null)),
+        ] {
+            sqlx::query("UPDATE machines SET health_reports = $1 WHERE id = $2")
+                .bind(stored)
+                .bind(id)
+                .execute(txn.as_mut())
+                .await?;
+            assert_eq!(
+                super::find_health_reports(txn.as_mut(), &id).await?,
+                Some(super::HealthReportSources::default()),
+                "{case}",
+            );
+        }
+
+        sqlx::query(
+            r#"UPDATE machines SET health_reports = '{"merges":{"bad":{}}}' WHERE id = $1"#,
+        )
+        .bind(id)
+        .execute(txn.as_mut())
+        .await?;
+        let result = super::find_health_reports(txn.as_mut(), &id).await;
+        assert!(
+            matches!(&result, Err(crate::DatabaseError::Sqlx(error)) if matches!(error.source, sqlx::Error::ColumnDecode { .. })),
+            "expected a column decode error, got {result:?}",
+        );
         Ok(())
     }
 
@@ -7151,6 +7285,10 @@ mod test {
         let mut expected = dpu_ids.to_vec();
         expected.sort();
         assert_eq!(found, expected);
+        // State propagation must select the same DPUs without joining their hardware or SKU.
+        let mut for_state = super::attached_dpu_ids(txn.as_mut(), &host_id).await?;
+        for_state.sort();
+        assert_eq!(for_state, expected);
 
         fn actual_loops(node: &serde_json::Value, relation: &str, loops: &mut Vec<u64>) {
             if node["Relation Name"] == relation {
@@ -7293,6 +7431,14 @@ mod test {
     async fn dpu_agent_upgrade_status_reads_current_attached_host_data(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        // Keep the lookup usable by callers that promise only an AsDbReader.
+        async fn read_status(
+            db: &mut impl crate::db_read::AsDbReader,
+            id: &DpuMachineId,
+        ) -> crate::DatabaseResult<Option<super::DpuAgentUpgradeStatus>> {
+            super::find_dpu_agent_upgrade_status(db, id).await
+        }
+
         let host_id: HostMachineId =
             "fm100htes3rn1npvbtm5qd57dkilaag7ljugl1llmm7rfuq1ov50i0rpl30".parse()?;
         let dpu_id: DpuMachineId =
@@ -7351,15 +7497,14 @@ mod test {
         }
         txn.commit().await?;
 
-        let mut reader = pool.txn_begin().await?;
-        let status = super::find_dpu_agent_upgrade_status(reader.as_mut(), &dpu_id)
+        let mut reader = PgPoolReader::from(pool.clone());
+        let status = read_status(&mut reader, &dpu_id)
             .await?
             .expect("data interfaces attach the DPU");
         assert_eq!(status.id, dpu_id);
         assert_eq!(status.agent_version, None);
         assert!(!status.upgrade_requested);
         assert!(!status.host_dpf_used_for_ingestion);
-        reader.commit().await?;
 
         let mut writer = pool.txn_begin().await?;
         let observation = model::machine::network::MachineNetworkStatusObservation {
@@ -7383,14 +7528,12 @@ mod test {
         super::mark_machine_ingestion_done_with_dpf(writer.as_mut(), &host_id).await?;
         writer.commit().await?;
 
-        let mut reader = pool.txn_begin().await?;
-        let status = super::find_dpu_agent_upgrade_status(reader.as_mut(), &dpu_id)
+        let status = read_status(&mut reader, &dpu_id)
             .await?
             .expect("data interfaces still attach the DPU");
         assert_eq!(status.agent_version.as_deref(), Some("v2026.10"));
         assert!(status.upgrade_requested);
         assert!(status.host_dpf_used_for_ingestion);
-        reader.commit().await?;
         Ok(())
     }
 

@@ -182,9 +182,11 @@ class ScoutNetworkTest(unittest.TestCase):
             (link / "carrier").write_text("1\n")
 
     def run_helper(self, *args, expected=0):
+        # The fixture drives the polling deadline with a fake clock. Allow time
+        # for the command stubs to start on slow runners before stopping a hang.
         result = subprocess.run(
             ["sh", str(self.script), *map(str, args)], env=self.env,
-            capture_output=True, text=True, timeout=10,
+            capture_output=True, text=True, timeout=30,
         )
         stub_error = self.directory / "stub_error"
         self.assertFalse(stub_error.exists(), stub_error.read_text() if stub_error.exists() else "")

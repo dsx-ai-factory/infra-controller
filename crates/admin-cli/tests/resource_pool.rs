@@ -62,6 +62,15 @@ async fn resource_pool_list_displays_capacity_and_observation_status() {
             stats_message: Some("Statistics are unsupported".to_string()),
             ..Default::default()
         },
+        // The in-process provider uses the same listing with its own backend label.
+        ResourcePoolInspection {
+            name: "postgres".to_string(),
+            backend_kind: ResourcePoolBackendKind::Postgres.into(),
+            backend_name: Some("shared".to_string()),
+            remote_pool: "shared-vnis".to_string(),
+            stats_status: ResourcePoolStatsStatus::Unknown.into(),
+            ..Default::default()
+        },
         // A failed read stays distinguishable from unsupported statistics.
         ResourcePoolInspection {
             name: "unreachable".to_string(),
@@ -122,6 +131,16 @@ async fn resource_pool_list_displays_capacity_and_observation_status() {
                 "remote",
                 "gRPC (fabric)",
                 "tenant-vnis",
+                "",
+                "",
+                "Unknown",
+                "Unknown",
+                "Unknown"
+            ],
+            vec![
+                "postgres",
+                "PostgreSQL (shared)",
+                "shared-vnis",
                 "",
                 "",
                 "Unknown",

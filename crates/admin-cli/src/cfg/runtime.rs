@@ -27,6 +27,7 @@ use crate::rpc::ApiClient;
 // dispatch handlers. This is built at the beginning of
 // runtime and then passed to the appropriate dispatcher.
 pub(crate) struct RuntimeContext {
+    pub(crate) color_output: bool,
     pub(crate) api_client: ApiClient,
     pub(crate) config: RuntimeConfig,
     pub(crate) output_file: Box<dyn tokio::io::AsyncWrite + Unpin>,
@@ -45,9 +46,9 @@ pub(crate) struct RuntimeConfig {
 }
 
 impl RuntimeConfig {
-    /// Deadline for one complete page read, including connection and response body.
+    /// Deadline for one complete RPC, including connection acquisition, body and trailers.
     /// Use the Core client's 300-second default when no override is configured.
-    pub(crate) fn page_read_timeout(&self) -> Duration {
+    pub(crate) fn rpc_timeout(&self) -> Duration {
         self.request_timeout.unwrap_or(Duration::from_secs(300))
     }
 }

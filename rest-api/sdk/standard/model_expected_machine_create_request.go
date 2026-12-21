@@ -46,6 +46,8 @@ type ExpectedMachineCreateRequest struct {
 	RackId NullableString `json:"rackId,omitempty"`
 	// Optional BMC IP address (IPv4 or IPv6). When set, pre-allocates a reserved IP for the BMC. It must not be unspecified, multicast, or IPv4 limited broadcast.
 	BmcIpAddress NullableString `json:"bmcIpAddress,omitempty"`
+	// Sets the Host BMC policy on create or full replacement, even without a `HostBmc` interface. A top-level policy overrides the nested `HostBmc.ipAllocation`. With no top-level policy, a supplied `bmcIpAddress` selects `Auto`.  `Auto` uses the configured address or retains a DHCP address for the lifetime of the interface. `Fixed` requires `bmcIpAddress` or a nested `HostBmc.fixedIp`. `Dynamic`, `Retained`, and `Preserved` use DHCP. They discard a nested `fixedIp` and do not accept a nonempty `bmcIpAddress`. `Preserved` reserves the learned address for the BMC MAC after interface deletion.  Omission or null sends no top-level policy. On full replacement with a `HostBmc` declaration, Core ignores top-level BMC values copied from its previous record if neither supplied value changed. This lets you edit the nested address or policy. If either top-level value changes, the supplied top-level values take precedence. With no `HostBmc` declaration, omitting the policy resets it to `Auto`.  You can keep a `Host` that shares the BMC MAC only if the destination Site already has that same `Host` declaration and you leave it unchanged.
+	BmcIpAllocation NullableString `json:"bmcIpAllocation,omitempty"`
 	// Display name for this component
 	Name NullableString `json:"name,omitempty"`
 	// Manufacturer of this component
@@ -68,7 +70,7 @@ type ExpectedMachineCreateRequest struct {
 	DpuPolicy NullableString `json:"dpuPolicy,omitempty"`
 	// When true, Site Explorer skips BMC password rotation for this host and stores its factory-default credentials as-is. Optional. Omission or null stores false, which rotates BMC credentials.
 	RetainBmcCredentials NullableBool `json:"retainBmcCredentials,omitempty"`
-	// User-defined key-value pairs for organizing and categorizing Expected Machines
+	// User-defined key-value pairs for organizing and categorizing Expected Machines. Omitting `labels` or sending `null` or an empty object creates the resource without labels.
 	Labels map[string]string `json:"labels,omitempty"`
 	// Optional per-host lifecycle profile
 	HostLifecycleProfile *HostLifecycleProfile `json:"hostLifecycleProfile,omitempty"`
@@ -492,6 +494,49 @@ func (o *ExpectedMachineCreateRequest) SetBmcIpAddressNil() {
 // UnsetBmcIpAddress ensures that no value is present for BmcIpAddress, not even an explicit nil
 func (o *ExpectedMachineCreateRequest) UnsetBmcIpAddress() {
 	o.BmcIpAddress.Unset()
+}
+
+// GetBmcIpAllocation returns the BmcIpAllocation field value if set, zero value otherwise (both if not set or set to explicit null).
+func (o *ExpectedMachineCreateRequest) GetBmcIpAllocation() string {
+	if o == nil || IsNil(o.BmcIpAllocation.Get()) {
+		var ret string
+		return ret
+	}
+	return *o.BmcIpAllocation.Get()
+}
+
+// GetBmcIpAllocationOk returns a tuple with the BmcIpAllocation field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
+func (o *ExpectedMachineCreateRequest) GetBmcIpAllocationOk() (*string, bool) {
+	if o == nil {
+		return nil, false
+	}
+	return o.BmcIpAllocation.Get(), o.BmcIpAllocation.IsSet()
+}
+
+// HasBmcIpAllocation returns a boolean if a field has been set.
+func (o *ExpectedMachineCreateRequest) HasBmcIpAllocation() bool {
+	if o != nil && o.BmcIpAllocation.IsSet() {
+		return true
+	}
+
+	return false
+}
+
+// SetBmcIpAllocation gets a reference to the given NullableString and assigns it to the BmcIpAllocation field.
+func (o *ExpectedMachineCreateRequest) SetBmcIpAllocation(v string) {
+	o.BmcIpAllocation.Set(&v)
+}
+
+// SetBmcIpAllocationNil sets the value for BmcIpAllocation to be an explicit nil
+func (o *ExpectedMachineCreateRequest) SetBmcIpAllocationNil() {
+	o.BmcIpAllocation.Set(nil)
+}
+
+// UnsetBmcIpAllocation ensures that no value is present for BmcIpAllocation, not even an explicit nil
+func (o *ExpectedMachineCreateRequest) UnsetBmcIpAllocation() {
+	o.BmcIpAllocation.Unset()
 }
 
 // GetName returns the Name field value if set, zero value otherwise (both if not set or set to explicit null).
@@ -967,9 +1012,9 @@ func (o *ExpectedMachineCreateRequest) UnsetRetainBmcCredentials() {
 	o.RetainBmcCredentials.Unset()
 }
 
-// GetLabels returns the Labels field value if set, zero value otherwise.
+// GetLabels returns the Labels field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *ExpectedMachineCreateRequest) GetLabels() map[string]string {
-	if o == nil || IsNil(o.Labels) {
+	if o == nil {
 		var ret map[string]string
 		return ret
 	}
@@ -1068,6 +1113,9 @@ func (o ExpectedMachineCreateRequest) ToMap() (map[string]interface{}, error) {
 	if o.BmcIpAddress.IsSet() {
 		toSerialize["bmcIpAddress"] = o.BmcIpAddress.Get()
 	}
+	if o.BmcIpAllocation.IsSet() {
+		toSerialize["bmcIpAllocation"] = o.BmcIpAllocation.Get()
+	}
 	if o.Name.IsSet() {
 		toSerialize["name"] = o.Name.Get()
 	}
@@ -1101,7 +1149,7 @@ func (o ExpectedMachineCreateRequest) ToMap() (map[string]interface{}, error) {
 	if o.RetainBmcCredentials.IsSet() {
 		toSerialize["retainBmcCredentials"] = o.RetainBmcCredentials.Get()
 	}
-	if !IsNil(o.Labels) {
+	if o.Labels != nil {
 		toSerialize["labels"] = o.Labels
 	}
 	if !IsNil(o.HostLifecycleProfile) {

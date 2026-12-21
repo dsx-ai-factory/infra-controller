@@ -85,6 +85,8 @@ trait TestManagedHostFirmwareExt {
         report_time: chrono::DateTime<chrono::Utc>,
         retry_count: u32,
     );
+
+    async fn blank_uefi_version(&self);
 }
 
 impl TestManagedHostFirmwareExt for TestManagedHost {
@@ -144,6 +146,50 @@ impl TestManagedHostFirmwareExt for TestManagedHost {
         })
         .await;
     }
+
+    /// Blanks the fixture's UEFI version the way some BMCs do right after an
+    /// upgrade.
+    async fn blank_uefi_version(&self) {
+        let bmc_ip = self
+            .host
+            .machine()
+            .await
+            .status
+            .bmc_info
+            .ip_addr()
+            .expect("fixture host should have a BMC address");
+        let mut txn = self.api.txn_begin().await.unwrap();
+        let mut endpoint = db::explored_endpoints::find_by_ips(txn.as_mut(), vec![bmc_ip])
+            .await
+            .unwrap()
+            .pop()
+            .expect("host Site Explorer report should exist");
+        let mut blanked = 0;
+        for inventory in endpoint
+            .report
+            .service
+            .iter_mut()
+            .flat_map(|service| service.inventories.iter_mut())
+            .filter(|inventory| inventory.version.as_deref() == Some("1.12.0"))
+        {
+            inventory.version = Some("    ".to_string());
+            blanked += 1;
+        }
+        assert!(blanked > 0, "fixture should report UEFI 1.12.0");
+        assert_eq!(
+            db::explored_endpoints::try_update(
+                endpoint.address,
+                endpoint.report_version,
+                &endpoint.report,
+                endpoint.waiting_for_explorer_refresh,
+                txn.as_mut(),
+            )
+            .await
+            .unwrap(),
+            db::ConditionalWrite::Applied(()),
+        );
+        txn.commit().await.unwrap();
+    }
 }
 
 #[sqlx_test]
@@ -168,6 +214,67 @@ async fn new_firmware_reported_wait_retries_reset_after_timeout(pool: PgPool) {
         panic!("expected NewFirmwareReportedWait, got {reprovision_state:?}");
     };
     assert_eq!(*reset_retry_count, 1);
+}
+
+/// Right after an upgrade some BMCs list a component with a blank version until
+/// they read it again. Blank is not an answer: the host keeps waiting for the new
+/// version (and resets again once the wait runs out) instead of moving on as if the
+/// component were no longer listed.
+#[sqlx_test]
+async fn new_firmware_reported_wait_treats_blank_versions_as_not_reported(pool: PgPool) {
+    let TestContext { mut env, mh } = TestContext::init(pool).await;
+    mh.put_in_new_firmware_reported_wait(chrono::Utc::now().timestamp() - 31 * 60, 0)
+        .await;
+
+    mh.blank_uefi_version().await;
+
+    env.run_single_iteration().await;
+
+    let machine = mh.host.machine().await;
+    let ManagedHostState::HostReprovision {
+        reprovision_state, ..
+    } = machine.current_state()
+    else {
+        panic!("Not in HostReprovision");
+    };
+    let HostReprovisionState::NewFirmwareReportedWait {
+        reset_retry_count, ..
+    } = reprovision_state
+    else {
+        panic!("expected NewFirmwareReportedWait, got {reprovision_state:?}");
+    };
+    assert_eq!(*reset_retry_count, 1);
+}
+
+/// An upgrade task that goes missing for too long sends the host back to the
+/// repeat check with the component it was upgrading. A blank version there
+/// means the upgrade was never confirmed, so the component is installed again.
+#[sqlx_test]
+async fn checking_firmware_repeat_reinstalls_upgraded_component_with_blank_version(pool: PgPool) {
+    let TestContext { mut env, mh } = TestContext::init(pool).await;
+    mh.advance_state(ManagedHostState::HostReprovision {
+        reprovision_state: HostReprovisionState::CheckingFirmwareRepeatV2 {
+            firmware_type: Some(FirmwareComponentType::Uefi),
+            firmware_number: Some(0),
+        },
+        retry_count: 0,
+    })
+    .await;
+    mh.blank_uefi_version().await;
+
+    env.run_single_iteration_without_requeue().await;
+
+    let machine = mh.host.machine().await;
+    let ManagedHostState::HostReprovision {
+        reprovision_state, ..
+    } = machine.current_state()
+    else {
+        panic!("Not in HostReprovision");
+    };
+    let HostReprovisionState::WaitingForUpload { firmware_type, .. } = reprovision_state else {
+        panic!("expected WaitingForUpload, got {reprovision_state:?}");
+    };
+    assert_eq!(*firmware_type, FirmwareComponentType::Uefi);
 }
 
 #[sqlx_test]

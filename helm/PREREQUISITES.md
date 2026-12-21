@@ -272,7 +272,11 @@ it, set `nico-api.nvSwitchTls.nicoClient.enabled: false`.
 
 ## 6. Site Configuration
 
-`nico-api` **exits at startup** if resource pools are not defined. Include the four required pool definitions in the site TOML. Set `nico-api.siteConfig.enabled: true` and supply `nicoApiSiteConfig` to have Helm create the ConfigMap, or [manage the site ConfigMap externally](../docs/configuration/secrets-storage.md).
+At startup, `nico-api` checks `lo-ip`, `vlan-id`, `vni`, and `vpc-vni`. An Integrated pool or a pool without a saved binding needs at least one free local value. A provider-backed pool needs an accepted definition and can pass this check even when full. The provider checks availability when it handles an allocation request.
+
+For a new deployment, prefer defining those pools in the file selected by `initial_objects_file`. Legacy `[pools.<name>]` tables in the site TOML remain accepted with deprecation warnings, as in the example below. See [Resource Pool Backends](../docs/configuration/resource-pool-backends.md) for the preferred file layout and Helm mounts.
+
+Set `nico-api.siteConfig.enabled: true` and supply `nicoApiSiteConfig` to have Helm create the ConfigMap, or [manage the site ConfigMap externally](../docs/configuration/secrets-storage.md).
 
 ```yaml
 nico-api:

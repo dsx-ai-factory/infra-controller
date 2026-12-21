@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! VPC creation, routing, retained release and recovery against remote VNI pools.
-//! Providers are injected below the production selection gate.
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;

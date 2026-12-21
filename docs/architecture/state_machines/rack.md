@@ -1,95 +1,85 @@
 # On-Demand Rack Maintenance
 
-On-demand maintenance allows an operator to trigger a maintenance cycle on a rack that is in the **Ready** or **Error** state. It supports both **full-rack** and **partial-rack** scoping — the caller can optionally specify which machines, switches, or power shelves to maintain, and which maintenance **activities** to perform.
+On-demand maintenance allows an operator to trigger a maintenance cycle through a rack. The request is addressed by `rack_id`, but it runs on the rack's [NVLink Domain](nvlink_domain.md): the rack must belong to exactly one Domain, and that Domain must be in the **Ready** or **Error** state. The [rack state machine](rackstatemachine.md) does not run maintenance. The request supports both **full** and **device** scoping: the caller can optionally specify which machines, switches, or power shelves to maintain, and which maintenance **activities** to perform.
 
-## Scope: Full Rack vs Partial Rack
+<a id="scope-full-rack-vs-partial-rack"></a>
+
+## Scope: Full vs Device Scope
 
 The maintenance request carries an optional **`MaintenanceScope`** that specifies which devices to include:
 
 | Scenario | `machine_ids` | `switch_ids` | `power_shelf_ids` | Effect |
-|----------|--------------|--------------|-------------------|--------|
-| Full rack | *(empty)* | *(empty)* | *(empty)* | All machines, switches, and power shelves in the rack are maintained. |
-| Machines only | `[id1, id2]` | *(empty)* | *(empty)* | Only the specified machines are reprovisioned and firmware-upgraded. Switches and power shelves are skipped. |
+| :------- | :------------ | :----------- | :---------------- | :----- |
+| Full | *(empty)* | *(empty)* | *(empty)* | Every declared compute and switch member of the Domain, in every member rack, and the power shelves of each member rack. |
+| Machines only | `[id1, id2]` | *(empty)* | *(empty)* | Only the specified machines are reprovisioned and firmware-upgraded. Switch steps and power shelves are skipped. |
 | Mixed | `[id1]` | `[sid1]` | *(empty)* | Only the listed machines and switches are maintained; power shelves are skipped. |
 
-When no device IDs are specified (all three lists empty), the scope is treated as **full rack** — identical to the existing `reprovision_requested` behavior.
+When no device IDs are specified (all three lists empty), the scope is **full**. Because maintenance runs on the Domain, a full request made through one rack of a multi-rack Domain maintains every member rack. Listed devices must belong to the rack named in the request, and a device-scoped request applies only to that rack (`requested_rack_id`).
+
+Power shelves are not Domain members. Firmware covers the power shelves of a member rack only when that rack also has a compute or switch target, so a request that lists only power shelves updates none.
 
 ## Activities
 
-The request also carries an optional list of **maintenance activities** to perform. When the list is empty, all non-power activities are selected. On-demand compute-host reboots require an explicit `PowerSequence` activity. Available activities:
+The request can specify which **maintenance activities** to perform. An empty list selects all activities except the power sequence. On-demand compute-host reboots require an explicit `PowerSequence` activity. The following table lists the available activities.
 
 | Activity | Proto `oneof` variant | Per-activity config | Description |
-|----------|----------------------|---------------------|-------------|
-| Firmware Upgrade | `FirmwareUpgradeActivity` | `firmware_version`: SOT JSON (required for explicit selection). `components`: empty selects all. `access_token`: optional. `force_update`: defaults to false. | Reprovisioning and firmware upgrade via RMS. |
-| NVOS Update | `NvosUpdateActivity` | `config_json`: SOT JSON passed to RMS `ApplySwitchSystemImage` (required for explicit selection). `access_token`: optional. | NVOS image update for scoped switches through RMS. |
-| Power Sequence | `PowerSequenceActivity` | None | Gracefully reboot all rack compute hosts before NMX-C configuration; device scope does not narrow this batch. |
-| Configure NMX Cluster | `ConfigureNmxClusterActivity` | None | NMX cluster configuration. |
+| :------- | :-------------------- | :------------------ | :---------- |
+| Firmware Upgrade | `FirmwareUpgradeActivity` | `firmware_version`: SOT JSON (required for explicit selection). `components`: empty selects all. `access_token`: optional. `force_update`: defaults to false. | Reprovisioning and firmware upgrade through the rack firmware backend, one job per member rack. |
+| NVOS Update | `NvosUpdateActivity` | `config_json`: SOT JSON passed to RMS `ApplySwitchSystemImage` (required for explicit selection). `access_token`: optional. | NVOS image update and NVOS admin password recovery for scoped switches, one job per member rack. |
+| Power Sequence | `PowerSequenceActivity` | None | Gracefully reboot every declared compute member of the Domain before NMX-C configuration; device scope does not narrow this batch. |
+| Configure NMX Cluster | `ConfigureNmxClusterActivity` | None | NMX cluster configuration. Supported when the Domain's member switches are in one rack. |
 
 Each activity is represented as a `MaintenanceActivityConfig` message with a `oneof activity` field. The `oneof` discriminant identifies the activity type, and each variant carries only the configuration fields relevant to that activity.
 
-Selected activities execute in firmware upgrade, NVOS update, power sequence, then NMX-C configuration order, regardless of request ordering. An on-demand NVOS update alone does not reboot compute hosts. See the [rack maintenance flow](rackstatemachine.md#maintenance-r_maintenance) for ingestion, reboot completion, and resume behavior.
+Selected activities execute in firmware upgrade, NVOS update, power sequence, then NMX-C configuration order, regardless of request ordering. An on-demand NVOS update alone does not reboot compute hosts. See [Maintenance](nvlink_domain.md#maintenance) for each step's behavior.
 
 ### Firmware Configuration Source
 
 The update configuration depends on how maintenance was requested:
 
 | Trigger | Configuration source |
-|---------|----------------------|
-| Ingestion or ordinary reprovision | Rack-profile `firmware_object` |
-| On-demand, activities omitted or empty | Rack-profile `firmware_object` |
+| :------ | :------------------- |
+| Domain ingestion | Domain profile `firmware_object` |
+| On-demand, activities omitted or empty | Domain profile `firmware_object` |
 | On-demand, explicit firmware upgrade | SOT JSON in `FirmwareUpgradeActivity.firmware_version` |
 | On-demand, explicit NVOS update | SOT JSON in `NvosUpdateActivity.config_json` |
 
-Explicit update activities require nonempty, valid JSON; the API rejects missing or invalid JSON. Despite its name, `firmware_version` carries SOT JSON, not a firmware record ID. Omitted or empty access tokens are passed to RMS as `NOAUTH`.
+Explicit update activities require nonempty, valid JSON; the API rejects missing or invalid JSON. Despite its name, `firmware_version` carries SOT JSON, not a firmware record ID. All activities in one request must carry the same access token. Omitted or empty access tokens are passed to RMS as `NOAUTH`. The token is not stored in the maintenance request: the API stores it as a credential for each member rack of the Domain, and the Domain does not start the request until those credentials are stored.
 
-Without a configured rack-profile firmware object, implicit update phases are skipped. NVOS update instead enters `Error` if a scoped switch is already waiting for that update. See the [rack maintenance flow](rackstatemachine.md#maintenance-r_maintenance) for details.
+Every member rack is maintained with the Domain profile: the rack profile of the Domain's member rack at the lowest rack group index. Without a known Domain profile, or when it has no firmware object, implicit update steps are skipped. The NVOS step instead enters `Error` if a targeted switch is already waiting for an NVOS update from this Domain. An explicit source requires the Domain profile to be known.
 
 ## Flow
 
 ```text
-┌────────┐       ┌──────────────┐       ┌──────────┐       ┌─────────────────┐
-│ Caller │──────▶│ gRPC Endpoint│──────▶│ Postgres │       │ Rack State      │
-│ (CLI)  │       │ OnDemandRack │       │          │       │ Handler         │
-│        │       │ Maintenance  │       │          │       │                 │
-└────────┘       └──────┬───────┘       └────┬─────┘       └────────┬────────┘
-                        │                    │                      │
-                        │ 1. Load rack       │                      │
-                        │ verify Ready/Error │                      │
-                        │ 2. Set config.     │                      │
-                        │    maintenance_    │                      │
-                        │    requested=scope │                      │
-                        │──────────────────▶ │                      │
-                        │                    │                      │
-                        │ 3. Return OK       │                      │
-                        │◀───────────────────│                      │
-                        │                    │                      │
-                        │                    │  4. Poll rack       │
-                        │                    │◀─────────────────────│
-                        │                    │                      │
-                        │                    │  5. Detect           │
-                        │                    │     maintenance_     │
-                        │                    │     requested        │
-                        │                    │                      │
-                        │                    │  6. Transition to    │
-                        │                    │     Maintenance      │
-                        │                    │ (first selected     │
-                        │                    │  activity)          │
-                        │                    │◀─────────────────────│
+Caller ──▶ OnDemandRackMaintenance(rack_id, scope)
+             │ 1. validate rack, activities, and device IDs
+             │ 2. lock rack, resolve its single NVLink Domain, lock Domain
+             │ 3. check pending request, Domain state, shared racks
+             │ 4. write scope to Domain config, reset per-rack jobs
+             │ 5. store access token per member rack, release request
+             ▼
+          NVLink Domain state controller (Ready or Error)
+             │ 6. enter Maintenance(FirmwareUpgrade(Start))
+             ▼
+          Firmware ─▶ NVOS ─▶ PowerSequence ─▶ ConfigureNmxCluster ─▶ Completed ─▶ Ready
+          (each step runs only when selected; after the last one, Completed)
 ```
 
-1. The caller invokes the `OnDemandRackMaintenance` gRPC method with a `rack_id` and optional device-ID lists.
-2. The handler validates that the rack is in `Ready` or `Error` state and no maintenance is already pending.
-3. It writes a `MaintenanceScope` to `RackConfig.maintenance_requested` and persists the config.
-4. On the next state-handler tick, `handle_ready` or `handle_error` detects `maintenance_requested` and enters the first selected maintenance activity.
-5. Update activities use the configuration source described above and filter device reprovisioning and firmware-upgrade operations to the scope. An explicitly selected power sequence gracefully reboots all rack compute hosts, regardless of device scope.
-6. After maintenance completes, the rack flows through `Validating` back to `Ready` as usual.
+1. The caller invokes the `OnDemandRackMaintenance` gRPC method with a `rack_id` and an optional scope. The handler rejects an unknown rack, invalid activities, malformed device IDs, and device IDs that do not belong to the rack.
+1. It locks the rack and resolves the single NVLink Domain that declares positions in it, then locks the Domain.
+1. If the Domain already holds the same request (same devices and activities), the call succeeds without change. A different pending request is rejected. Otherwise the Domain must be `Ready` or `Error`, and none of its member racks may be declared by another Domain.
+1. It stamps the scope with `requested_at` and `requested_rack_id`, writes it to the Domain's `maintenance_requested`, and clears the Domain's per-rack firmware jobs when firmware upgrade is selected. It clears the per-rack NVOS jobs when the scope covers switches and selects firmware upgrade or NVOS update. When a token must be stored, it also sets `maintenance_credentials_pending`.
+1. After the transaction commits, it stores the access token for each member rack and then clears `maintenance_credentials_pending`.
+1. On the next iteration, the Domain's `Ready` or `Error` handler enters `Maintenance` at `FirmwareUpgrade(Start)`. Device requests carry the initiator `nvlink-domain-{id}`.
+1. After maintenance completes, the Domain returns to `Ready`. No validation runs.
 
 ## gRPC API
 
-**Service method** (in `NICo` service):
+**Service methods** (in `NICo` service):
 
 ```protobuf
 rpc OnDemandRackMaintenance(RackMaintenanceOnDemandRequest) returns (RackMaintenanceOnDemandResponse);
+rpc TerminateRackMaintenance(RackMaintenanceTerminateRequest) returns (RackMaintenanceTerminateResponse);
 ```
 
 **Messages**:
@@ -128,131 +118,125 @@ message RackMaintenanceScope {
 
 message RackMaintenanceOnDemandRequest {
   common.RackId rack_id = 1;
-  RackMaintenanceScope scope = 2;  // unset/empty = full rack, non-power activities
+  RackMaintenanceScope scope = 2;  // unset/empty = full scope, non-power activities
 }
 
 message RackMaintenanceOnDemandResponse {}
+
+message RackMaintenanceTerminateRequest {
+  common.RackId rack_id = 1;
+}
+
+message RackMaintenanceTerminateResponse {}
 ```
+
+`TerminateRackMaintenance` resolves the rack's Domain, accepts the request only while the Domain is in `Maintenance`, and records the termination request. It returns before the Domain transitions to `Error`. See [Termination](nvlink_domain.md#termination).
 
 ## Component Manager Integration
 
-The `UpdateComponentFirmware` gRPC endpoint provides a higher-level interface for firmware updates. For **compute trays** and **switches**, it delegates to the rack state machine by internally calling `on_demand_rack_maintenance`, rather than managing firmware directly.
+The `UpdateComponentFirmware` gRPC endpoint provides a higher-level interface for firmware updates. It submits firmware through rack maintenance in these cases:
+
+- **Compute trays, switches, and power shelves**, when the Component Manager setting for that type (`compute_tray_use_state_controller`, `nv_switch_use_state_controller`, or `power_shelf_use_state_controller`) is enabled and the request does not set `bypass_state_controller`. For compute trays, only rack-scale machines use this path.
+- **Racks**, always. `bypass_state_controller` is rejected for this target.
 
 ### How it works
 
-When `update_component_firmware` receives a request targeting compute trays or switches:
-
-1. **Resolve the rack** — looks up the first device (machine or switch) in the database to find its `rack_id`.
-2. **Build a maintenance request** — constructs a `RackMaintenanceOnDemandRequest` with:
-   - The resolved `rack_id`
-   - The machine IDs and/or switch IDs from the request
-   - A `FirmwareUpgrade` activity carrying the `target_version` as `firmware_version`
-3. **Delegate** — calls `on_demand_rack_maintenance`, which writes the `MaintenanceScope` to the rack config and lets the rack state machine handle the actual firmware upgrade.
-4. **Return success** — once the maintenance is scheduled, returns a success `ComponentResult` for each device.
-
-Power shelves continue to use the component manager backend directly (they do not go through the rack state machine).
+1. **Group by rack** — device targets are grouped by their rack.
+1. **Resolve the source** — for device targets, an empty `target_version` is replaced by the rack profile's `firmware_object`; this requires all targets to be in one rack. Otherwise `target_version` must be valid SOT JSON.
+1. **Build a maintenance request per rack** — each request carries the rack's device IDs (none for a `Racks` target, which requests full scope) and a `FirmwareUpgrade` activity carrying the SOT JSON as `firmware_version`. For switches, the NVOS component is requested as an `NvosUpdate` activity with the same JSON; the `FirmwareUpgrade` activity is omitted when NVOS is the only selected component.
+1. **Delegate** — calls `OnDemandRackMaintenance` for each rack, which writes the request to the rack's NVLink Domain.
+1. **Return results** — each device's `ComponentResult` reports whether its rack's request was scheduled.
 
 ```text
 ┌──────────────┐      ┌──────────────────────┐      ┌──────────────────────┐
-│ Caller       │─────▶│ UpdateComponent       │─────▶│ OnDemandRack         │
-│              │      │ Firmware (gRPC)       │      │ Maintenance (gRPC)   │
+│ Caller       │─────▶│ UpdateComponent      │─────▶│ OnDemandRack         │
+│              │      │ Firmware (gRPC)      │      │ Maintenance (gRPC)   │
 └──────────────┘      └──────────┬───────────┘      └──────────┬───────────┘
-                                  │                             │
-                      ┌───────────▼──────────┐      ┌──────────▼───────────┐
-                      │ Resolve rack_id from │      │ Write maintenance_   │
-                      │ machine/switch DB    │      │ requested to config  │
+                                 │                             │
+                      ┌──────────▼───────────┐      ┌──────────▼───────────┐
+                      │ Group devices by     │      │ Write request to the │
+                      │ rack_id              │      │ rack's NVLink Domain │
                       └──────────────────────┘      └──────────┬───────────┘
                                                                │
                                                     ┌──────────▼───────────┐
-                                                    │ Rack State Machine   │
+                                                    │ Domain State Machine │
                                                     │ Ready → Maintenance  │
                                                     │ (FirmwareUpgrade/    │
                                                     │  Start)              │
                                                     └──────────────────────┘
 ```
 
-| Target type | Behavior |
-|-------------|----------|
-| `ComputeTrays` | Resolves `rack_id` from first machine, delegates to `on_demand_rack_maintenance` with `machine_ids` and `firmware_version` |
-| `Switches` | Resolves `rack_id` from first switch, delegates to `on_demand_rack_maintenance` with `switch_ids` and `firmware_version` |
-| `PowerShelves` | Handled directly by the component manager power shelf backend (no state machine interaction) |
-
 ### Example: compute tray firmware upgrade
 
 1. The caller sends `UpdateComponentFirmware` with `ComputeTrays { machine_ids: [machine-001, machine-002] }` and the SOT JSON object encoded in `target_version`.
-2. Machine `machine-001` is looked up to discover `rack_id = rack-42`.
-3. `OnDemandRackMaintenance` is called with `rack_id = rack-42`, `machine_ids = [machine-001, machine-002]`, and a `FirmwareUpgradeActivity` carrying that same JSON in `firmware_version`.
-4. The rack state machine runs the firmware upgrade via RMS for the specified machines, using the supplied JSON rather than looking up a firmware record ID.
+1. Both machines are found in `rack_id = rack-42`.
+1. `OnDemandRackMaintenance` is called with `rack_id = rack-42`, `machine_ids = [machine-001, machine-002]`, and a `FirmwareUpgradeActivity` carrying that same JSON in `firmware_version`.
+1. The Domain containing `rack-42` runs the firmware upgrade for those machines, using the supplied JSON rather than looking up a firmware record ID.
 
 ## Preconditions
 
-The gRPC handler rejects the request with an error if:
+The `OnDemandRackMaintenance` handler rejects the request if:
 
-- The rack is **not in `Ready` or `Error` state** — maintenance can only be triggered from these two states.
-- A maintenance request is **already pending** (`maintenance_requested` is already set).
-- Any provided device ID is **malformed** (cannot be parsed).
+- The rack does not exist.
+- An activity entry has no activity set, an explicit update activity has missing or invalid SOT JSON, or activities carry different access tokens.
+- Any provided device ID is **malformed**, or does not belong to the rack.
+- The rack is in **no NVLink Domain** or in **more than one**. A rack outside any Domain has no rack maintenance. A firmware update of one of its ingested devices succeeds only when it bypasses the state controller: the Component Manager `*_use_state_controller` setting for that device type is disabled, or the request sets `bypass_state_controller`. Otherwise the update is routed to rack maintenance and rejected here. A rack-target firmware update always uses rack maintenance and rejects `bypass_state_controller`.
+- The Domain is being deleted, or one of its member racks is also declared by another Domain.
+- A **different** maintenance request is already pending on the Domain. Repeating the pending request succeeds.
+- The Domain is **not in `Ready` or `Error`**.
+
+If storing the access token fails, the call returns an error. The request it wrote is withdrawn while it is still pending on a `Ready` or `Error` Domain and still waiting for its tokens; a request the Domain already started fails on the missing token.
 
 ## RBAC
 
-The `OnDemandRackMaintenance` permission is granted to the `NicoAdminCLI` role.
+The `OnDemandRackMaintenance` and `TerminateRackMaintenance` permissions are granted to the `ForgeAdminCLI` principal.
 
 ## Failure Handling
 
-If the maintenance state machine transitions to `Error` (for example, a
-firmware upgrade fails, the requested rack firmware cannot be found, or RMS is
-unreachable), the handler clears `maintenance_requested` while persisting the
-`Error` transition.
-
-This is important because `handle_error` re-enters `Maintenance` whenever
-`maintenance_requested` is set; without clearing it, the rack would loop
-between `Maintenance` and `Error` on the same failing request. The user must
-issue a new `OnDemandRackMaintenance` call to retry.
+If Domain maintenance enters `Error` (for example, a device upgrade fails, a backend is not configured, or a submission fails), the Domain clears `maintenance_requested` in the same transaction as the `Error` transition, and deletes stored access tokens when the request carried its own SOT JSON. Device requests carrying the initiator `nvlink-domain-{id}` are abandoned by their controllers once the Domain is outside `Maintenance`. The Domain stays in `Error` until a new `OnDemandRackMaintenance` call is accepted.
 
 ### Restarting a compute stuck in `FailedFirmwareUpgrade`
 
 A compute tray whose host firmware upgrade fails lands in
-`M_HostReprovision::FailedFirmwareUpgrade`. From there it normally retries
-automatically (bounded by `firmware_global.max_firmware_upgrade_retries` and
-`host_firmware_upgrade_retry_interval`).
+`M_HostReprovision::FailedFirmwareUpgrade`. From there it retries
+automatically, bounded by `firmware_global.max_firmware_upgrade_retries` and
+`host_firmware_upgrade_retry_interval`.
 
-When an on-demand maintenance call (or, equivalently, the rack maintenance
-flow) issues a fresh `trigger_host_reprovisioning_request` against such a
-machine, `host_reprovisioning_requested` is overwritten with
-`started_at = None`. The `FailedFirmwareUpgrade` arm in
-`HostUpgradeState::handle_host_reprovision` detects this fresh request
-(`started_at.is_none()`) and:
+When Domain firmware maintenance targets such a machine, it posts a fresh
+host reprovisioning request with `trigger_host_reprovisioning_request`, which
+overwrites `host_reprovisioning_requested` with `started_at = None`. The
+`FailedFirmwareUpgrade` arm in `HostUpgradeState::handle_host_reprovision`
+detects a fresh request (`started_at.is_none()`) whose initiator is a rack
+firmware initiator (prefix `rack-` or `nvlink-domain-`) and transitions to
+`M_HostReprovision::WaitingForRackFirmwareUpgrade`, where the Domain's
+firmware job drives the upgrade. It does not wait for the retry interval.
 
-- For rack-initiated requests (initiator prefixed `rack-`), transitions to
-  `M_HostReprovision::WaitingForRackFirmwareUpgrade` so the rack-level RMS
-  flow can drive the upgrade.
-- Otherwise transitions to `M_HostReprovision::CheckingFirmwareV2` with
-  `retry_count` reset to `0`, mirroring the way `ManagedHostState::Ready`
-  kicks off a Host Reprovision (including the `host-fw-update` health-report
-  alert merge).
+Other fresh requests do not leave `FailedFirmwareUpgrade` through this path;
+the machine continues with its automatic retries.
 
-This means an on-demand maintenance call always converges a stuck compute back
-toward `M_Ready` without waiting for the auto-retry interval, which is what
-allows the rack to progress out of `R_Maintenance` into `R_Validation`.
+<a id="ready-state-priority"></a>
 
-## Ready State Priority
+## Request Pickup
 
-When the rack is in `Ready`, three config flags are checked in order. The first match wins:
+The Domain controller evaluates, in order:
 
-1. **`topology_changed`** → transition to `Discovering`
-2. **`reprovision_requested`** → transition to `Maintenance(FirmwareUpgrade/Start)` *(clears any pending `maintenance_requested`)*
-3. **`maintenance_requested`** → transition to `Maintenance(FirmwareUpgrade/Start)` with device scope
+1. **Deletion** — a Domain marked deleted leaves for deletion, ending a pending request. See [Deletion](nvlink_domain.md#deletion).
+1. **Termination** — only in `Maintenance`.
+1. **State handler** — in `Ready` or `Error`, a pending `maintenance_requested` waits while `maintenance_credentials_pending` is set, then transitions to `Maintenance(FirmwareUpgrade(Start))` with the request's scope.
 
 ## Implementation
 
 | Component | Location |
-|-----------|----------|
+| :-------- | :------- |
 | Scope model (`MaintenanceScope`) | `crates/api-model/src/rack.rs` |
-| Config field (`maintenance_requested`) | `RackConfig` in the same file |
-| gRPC handler | `on_demand_rack_maintenance` in `crates/api/src/handlers/rack.rs` |
-| API wiring | `crates/api/src/api.rs` |
-| RBAC rule | `crates/api/src/auth/internal_rbac_rules.rs` |
-| Ready state check | `handle_ready` in `crates/api/src/state_controller/rack/ready.rs` |
-| Firmware resolution & upgrade start | `start_firmware_upgrade` in `crates/api/src/state_controller/rack/maintenance.rs` |
-| Maintenance state dispatch | `handle_maintenance` in `crates/api/src/state_controller/rack/maintenance.rs` |
-| Component manager firmware entry point | `update_component_firmware` in `crates/api/src/handlers/component_manager.rs` |
-| Protobuf definitions | `crates/rpc/proto/nico.proto` |
+| Domain request fields (`maintenance_requested`, `maintenance_termination_requested`, `maintenance_credentials_pending`) | `NvLinkDomainConfig` in `crates/api-model/src/nvlink_domain.rs` |
+| gRPC handlers | `on_demand_rack_maintenance` and `terminate_rack_maintenance` in `crates/api-core/src/handlers/rack.rs` |
+| API wiring | `crates/api-core/src/api.rs` |
+| RBAC rule | `crates/api-core/src/auth/internal_rbac_rules.rs` |
+| Rack to Domain resolution and request write | `nvlink_domain_for_rack` and `request_rack_maintenance_via_state_controller` in `crates/component-manager/src/component_manager.rs` |
+| Request pickup | `start_requested_maintenance` in `crates/nvlink-domain-controller/src/maintenance.rs`, called from `ready.rs` and `error_state.rs` |
+| Maintenance steps | `firmware.rs`, `nvos.rs`, `maintenance.rs`, `nmx.rs` in `crates/nvlink-domain-controller/src/` |
+| Request cleanup on completion or failure | `finish_request` in `crates/nvlink-domain-controller/src/termination.rs` |
+| Rack status projection | `with_domain_maintenance` in `crates/api-core/src/handlers/component_manager.rs` |
+| Component manager firmware entry point | `update_component_firmware` in `crates/api-core/src/handlers/component_manager.rs` |
+| Protobuf definitions | `crates/rpc/proto/forge.proto` |

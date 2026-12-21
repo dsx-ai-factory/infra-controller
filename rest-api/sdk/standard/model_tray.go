@@ -55,7 +55,7 @@ type Tray struct {
 	NvosPorts []SwitchNvosPortInfo `json:"nvosPorts,omitempty"`
 	// ID of the Rack this Tray belongs to
 	RackId string `json:"rackId"`
-	// Domain external ID (rack group ID) containing this Tray's Rack. Null when no rack-group Domain is assigned.
+	// ID of the NVLink Domain whose discovered members include this Tray. Null when the Tray is not a discovered member of any Domain or when Domain membership is unavailable.
 	NvLinkDomainId NullableString `json:"nvLinkDomainId,omitempty"`
 	TaskStats      *TaskStats     `json:"taskStats,omitempty"`
 	// Latest Core aggregate health snapshot synchronized by Flow. Null when Core reports no aggregate health, including before the first successful inventory sync.

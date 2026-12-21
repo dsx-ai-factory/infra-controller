@@ -799,6 +799,16 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 			Handler: apiHandler.NewGetDpuMachineHandler(dbSession, scp),
 		},
 		{
+			Path:    apiPathPrefix + "/dpu/:id/health-report",
+			Method:  http.MethodGet,
+			Handler: apiHandler.NewGetAllDpuMachineHealthReportHandler(dbSession, scp),
+		},
+		{
+			Path:    apiPathPrefix + "/dpu/:id/power",
+			Method:  http.MethodPatch,
+			Handler: apiHandler.NewUpdateDpuMachinePowerHandler(dbSession, scp),
+		},
+		{
 			Path:    apiPathPrefix + "/machine",
 			Method:  http.MethodGet,
 			Handler: apiHandler.NewGetAllMachineHandler(dbSession, tc, cfg),
@@ -1253,6 +1263,12 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 			Handler: apiHandler.NewDeleteSkuHandler(dbSession, scp),
 		},
 		{
+			// Rack ID `task` would otherwise match `/rack/task/:id`.
+			Path:    apiPathPrefix + "/rack/task/firmware",
+			Method:  http.MethodGet,
+			Handler: apiHandler.NewGetRackFirmwareStateHandler(dbSession, scp).ForRack("task"),
+		},
+		{
 			// `/rack/task/power` preserves the inventory rack ID `task` before
 			// `/rack/task/:id` and `/rack/:id/power` can capture it. `power`
 			// is not a task UUID, so valid task lookups still use their route.
@@ -1398,6 +1414,11 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 			Method:  http.MethodGet,
 			Handler: apiHandler.NewGetNVLinkDomainHandler(dbSession, tc, scp, cfg),
 		},
+		{
+			Path:    apiPathPrefix + "/domain/nvlink/:id",
+			Method:  http.MethodDelete,
+			Handler: apiHandler.NewDeleteNVLinkDomainHandler(dbSession, scp),
+		},
 		// DNS Domain (DNS zone) endpoints (Provider Admin).
 		{
 			Path:    apiPathPrefix + "/domain/dns",
@@ -1483,6 +1504,11 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 			Path:    apiPathPrefix + "/rack/:id/power",
 			Method:  http.MethodPatch,
 			Handler: apiHandler.NewUpdateRackPowerStateHandler(dbSession, tc, scp, cfg),
+		},
+		{
+			Path:    apiPathPrefix + "/rack/:id/firmware",
+			Method:  http.MethodGet,
+			Handler: apiHandler.NewGetRackFirmwareStateHandler(dbSession, scp),
 		},
 		{
 			Path:    apiPathPrefix + "/rack/:id/firmware",

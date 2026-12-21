@@ -22,7 +22,7 @@ import (
 // checks if the ExpectedPowerShelfList type satisfies the MappedNullable interface at compile time
 var _ MappedNullable = &ExpectedPowerShelfList{}
 
-// ExpectedPowerShelfList Complete replacement set of Expected Power Shelves for one Site. Every entry must use the top-level `siteId`; the array may be empty to clear the set.
+// ExpectedPowerShelfList Complete replacement set of Expected Power Shelves for one Site. Every entry must use the top-level `siteId`; the array may be empty to clear the set. Each replacement entry uses only the labels supplied for it. Omitting `labels` or sending `null` or an empty object leaves that entry unlabeled.
 type ExpectedPowerShelfList struct {
 	// ID of the Site whose Expected Power Shelves should be replaced
 	SiteId string `json:"siteId"`

@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+mod baseline;
 mod nic;
 mod show;
 mod start_updates;
@@ -27,6 +28,10 @@ use crate::cfg::dispatch::Dispatch;
 
 #[derive(Parser, Debug, Dispatch)]
 pub(crate) enum Cmd {
+    #[dispatch]
+    #[clap(subcommand, about = "Manage firmware baselines")]
+    Baseline(baseline::Cmd),
+
     #[dispatch]
     #[clap(subcommand, about = "Manage NIC firmware")]
     Nic(nic::Cmd),

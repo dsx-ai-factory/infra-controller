@@ -10,6 +10,7 @@ use model::machine::nic_firmware::baseline::{
 };
 use model::machine::nic_firmware::initial::{
     InitialNicFirmwareStage, NicFirmwarePreparation, NicFirmwarePreparationTarget,
+    NicFirmwareQualificationError,
 };
 use model::machine::nic_firmware::{
     NicFirmwareBaselineContinuation, NicFirmwareExecutionOptions, NicFirmwareLockdownPolicy,
@@ -24,18 +25,21 @@ use crate::credential_rotation::{CredentialRotationType, device_rotation_operati
 use crate::db_read::AsDbReader;
 use crate::{DatabaseError, DatabaseResult};
 
-/// The controller can finish a read-only check immediately. Only the update
-/// manager can reserve capacity and commit an operation returned here.
+/// The controller can finish a read-only check immediately. The update manager
+/// admits proposed NIC writes, including those on a host reserved by a DPU start.
 pub enum Check {
-    /// More inventory, lockdown evidence, or a corrected selection is required.
+    /// More inventory, lockdown evidence or hardware recovery is required.
     Waiting,
+    /// Selection, credentials, platform policy or Scout capability prevents a write.
+    /// A combined idle check may return to Pending if it has no readiness obligation.
+    PolicyBlocked,
     /// Every selected card is current; the controller can save these approvals.
     Current(Vec<VerifiedNicFirmware>),
-    /// The manager must recheck and reserve the operation before it can run.
+    /// The manager must recheck the proposed operation before it can run.
     Update {
         /// Approvals for selected cards that already run their requested firmware.
         current: Vec<VerifiedNicFirmware>,
-        /// Proposed work that has not yet reserved capacity or been saved.
+        /// Proposed work the manager has yet to admit and save.
         operation: Box<NicFirmwareOperation>,
     },
 }
@@ -50,16 +54,21 @@ pub enum Check {
 ///
 /// `qualify` checks site policy for all selected cards and the subset needing a
 /// write. It returns common execution options for those writes, or `None` when
-/// no write is needed. A rejection becomes a waiting diagnostic in `pending`.
+/// no write is needed. Missing platform identity waits for discovery. A policy
+/// rejection saves its diagnostic and returns [`Check::PolicyBlocked`].
+/// The first SiteCache write in a DPF maintenance window needs a physical
+/// Scout that advertised support after the last reboot and within `scout_timeout`.
 pub async fn assess<DB: AsDbReader>(
     db: &mut DB,
     host: &HostMachine,
     pending: &mut NicFirmwarePreparation,
     delivery: FirmwareDeliveryMode,
+    scout_timeout: chrono::TimeDelta,
     qualify: impl FnOnce(
         &[SelectedCard],
         &[NicFirmwarePreparationTarget],
-    ) -> Result<Option<NicFirmwareExecutionOptions>, &'static str>,
+    )
+        -> Result<Option<NicFirmwareExecutionOptions>, NicFirmwareQualificationError>,
 ) -> DatabaseResult<Check> {
     let dispatch = host.status.hardware_dispatch.as_ref();
     let token = dispatch.map(|command| command.token);
@@ -79,7 +88,11 @@ pub async fn assess<DB: AsDbReader>(
     }
     let cards = match plan(db.as_db_reader(), host, report).await? {
         Plan::Selected(cards) => cards,
-        Plan::InvalidSelection(reason) => return Ok(wait(pending, reason, None)),
+        Plan::InvalidSelection(reason) => {
+            pending.targets.clear();
+            pending.diagnostic = Some(reason);
+            return Ok(Check::PolicyBlocked);
+        }
         Plan::NeedInventory(reason) => {
             // Preserve the specific reason for the last rejected collection until
             // Scout supplies a newer one.
@@ -92,9 +105,7 @@ pub async fn assess<DB: AsDbReader>(
             return Ok(wait(pending, reason, report.map(|r| r.observed_at)));
         }
     };
-    let baseline = crate::nic_firmware::baseline::find(db.as_db_reader(), host.id)
-        .await?
-        .unwrap_or_default();
+    let (baseline, first_dpf_write) = super::checking_baseline(db.as_db_reader(), host.id).await?;
     // Only the cards promised by this initial lifecycle remain due after a
     // policy edit. Other historical write markers belong to their own lifecycle.
     let committed = match &baseline.initial_preparation {
@@ -189,10 +200,57 @@ pub async fn assess<DB: AsDbReader>(
     current.extend(retained_current);
     let options = match qualify(&cards, &changes) {
         Ok(options) => options,
-        Err(reason) => return Ok(wait(pending, reason, None)),
+        Err(reason) => {
+            pending.targets.clear();
+            pending.diagnostic = Some(reason.to_string());
+            return Ok(match reason {
+                NicFirmwareQualificationError::MissingDmi => Check::Waiting,
+                NicFirmwareQualificationError::Policy(_) => Check::PolicyBlocked,
+            });
+        }
     };
     if changes.is_empty() {
         return Ok(Check::Current(current));
+    }
+    if delivery == FirmwareDeliveryMode::SiteCache
+        && host.config.dpf.used_for_ingestion
+        && first_dpf_write
+    {
+        if scout_timeout <= chrono::TimeDelta::zero() {
+            // No poll can meet this cutoff. The unsubmitted window may yield.
+            pending.targets.clear();
+            pending.diagnostic =
+                Some("SiteCache admission requires a positive Scout reporting timeout".into());
+            return Ok(Check::PolicyBlocked);
+        }
+        match super::checking_site_cache_support(
+            db.as_db_reader(),
+            host.id,
+            pending.inventory_not_before(&host.status),
+            scout_timeout,
+        )
+        .await?
+        {
+            Some(true) => {}
+            Some(false) => {
+                pending.targets.clear();
+                pending.diagnostic =
+                    Some("physical Scout does not support NIC firmware SiteCache delivery".into());
+                return Ok(Check::PolicyBlocked);
+            }
+            None => {
+                if pending.targets != changes {
+                    pending.targets.clear();
+                }
+                // The download capability is independent of a read-only lockdown
+                // query. Keep its revision while a matching reply is in flight.
+                if pending.targets.iter().all(|t| t.lockdown.is_some()) {
+                    pending.diagnostic =
+                        Some("waiting for a current physical Scout SiteCache advertisement".into());
+                }
+                return Ok(Check::Waiting);
+            }
+        }
     }
     // A verified update can retain an older writer's evidence. Another
     // identical flash cannot resolve that history, so keep the obligation visible.
@@ -252,13 +310,20 @@ pub async fn assess<DB: AsDbReader>(
                     mac_address,
                 )
                 .await?;
-                let Some(ikm_version) = key
-                    .filter(|key| key.rotating_to_version.is_none())
-                    .and_then(|key| u32::try_from(key.current_version?).ok())
-                else {
+                if key
+                    .as_ref()
+                    .is_some_and(|key| key.rotating_to_version.is_some())
+                {
                     pending.diagnostic =
                         Some("waiting for a settled NIC lockdown key version".into());
                     return Ok(Check::Waiting);
+                }
+                let Some(ikm_version) =
+                    key.and_then(|key| u32::try_from(key.current_version?).ok())
+                else {
+                    pending.diagnostic =
+                        Some("locked NIC has no enrolled lockdown key version".into());
+                    return Ok(Check::PolicyBlocked);
                 };
                 NicFirmwareLockdownPolicy::Locked {
                     mac_address,
@@ -297,7 +362,9 @@ pub async fn assess<DB: AsDbReader>(
         lockdown: Default::default(),
     };
     if let Err(error) = operation.validate() {
-        return Ok(wait(pending, error.to_string(), None));
+        pending.targets.clear();
+        pending.diagnostic = Some(error.to_string());
+        return Ok(Check::PolicyBlocked);
     }
     pending.diagnostic = None;
     Ok(Check::Update {
@@ -401,6 +468,30 @@ pub fn target_still_owned(host: &HostMachine, target: &NicFirmwareTarget) -> boo
         }
 }
 
+/// Return whether current inventory and site policy identify a NIC write worth
+/// reserving with DPU maintenance. Admission repeats the check after reboot.
+///
+/// # Arguments
+/// * `db` - Reader in the reservation transaction that locked the host and its DPUs.
+/// * `host` - Host reloaded under those locks.
+/// * `baseline` - Saved approvals and outstanding writes for this host.
+/// * `qualified` - Returns true when the selected cards and proposed writes meet site policy.
+pub async fn needs_post_dpu_check(
+    db: impl crate::db_read::DbReader<'_>,
+    host: &HostMachine,
+    baseline: &NicFirmwareBaseline,
+    qualified: impl FnOnce(&[SelectedCard], &[NicFirmwarePreparationTarget]) -> bool,
+) -> DatabaseResult<bool> {
+    let Some((report, received_at)) = current_inventory(host) else {
+        return Ok(false);
+    };
+    let Plan::Selected(cards) = plan(db, host, Some(report)).await? else {
+        return Ok(false);
+    };
+    let changes = card_evidence(&cards, baseline, report, received_at, &[]).changes;
+    Ok(!changes.is_empty() && qualified(&cards, &changes))
+}
+
 /// Inventory collected and received after the latest reboot or hardware dispatch.
 pub fn current_inventory(host: &HostMachine) -> Option<(&MlxDeviceObservation, DateTime<Utc>)> {
     let report = host.status.mlx_device_observation.as_ref()?;
@@ -489,7 +580,7 @@ fn card_evidence(
 
 /// A MAC-only NIC can have historical GUIDs. Once its current selector has
 /// its own verified image, other cards' saved images and writes stay with them.
-fn applicable_approvals<'a>(
+pub(super) fn applicable_approvals<'a>(
     baseline: &'a NicFirmwareBaseline,
     device: &'a MlxDeviceInfo,
     selector: &'a NicFirmwareCardSelector,
@@ -507,7 +598,7 @@ fn applicable_approvals<'a>(
 /// which writer last changed a card after its verification.
 /// On first discovery, matching installed and running versions suffice when
 /// Core has no saved image or possible write for the card.
-fn firmware_is_current(
+pub(super) fn firmware_is_current(
     card: &SelectedCard,
     device: &MlxDeviceInfo,
     baseline: &NicFirmwareBaseline,

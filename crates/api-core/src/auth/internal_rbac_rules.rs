@@ -750,6 +750,8 @@ impl InternalRBACRules {
         x.perm("GetTenantNicFirmwareConfig", vec![ForgeAdminCLI]);
         x.perm("SetTenantNicFirmwareConfig", vec![ForgeAdminCLI]);
         x.perm("GetDesiredNicFirmware", vec![ForgeAdminCLI]);
+        x.perm("RequestNicFirmwareUpdate", vec![ForgeAdminCLI]);
+        x.perm("GetNicFirmwareUpdateStatus", vec![ForgeAdminCLI]);
         x.perm("CreateSku", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("GenerateSkuFromMachine", vec![ForgeAdminCLI]);
         x.perm("AssignSkuToMachine", vec![ForgeAdminCLI]);
@@ -1121,6 +1123,11 @@ impl InternalRBACRules {
             "NVLinkLogicalPartitionsForTenant",
             vec![ForgeAdminCLI, SiteAgent],
         );
+        x.perm(
+            "SetNVLinkLogicalPartitionMulticastGroupsLimit",
+            vec![ForgeAdminCLI],
+        );
+        x.perm("RecreateNVLinkPartition", vec![ForgeAdminCLI]);
         x.perm(
             "GetMachinePositionInfo",
             vec![ForgeAdminCLI, SiteAgent, Flow],
@@ -1546,14 +1553,16 @@ mod rbac_rule_tests {
         }
     }
 
-    /// Firmware configuration stays operator-only, including tenant selections
-    /// that ordinary tenant callers must neither read nor change.
+    /// Tenant firmware selections and idle NIC requests are restricted to operators.
     #[test]
-    fn nic_firmware_profile_operator_permissions() {
-        // Check the complete grant set for the tenant NIC firmware methods so
-        // service or anonymous grants cannot hide behind the sampled callers below.
+    fn nic_firmware_operator_permissions() {
         let operator_principals = RuleInfo::new(vec![ForgeAdminCLI]).principals;
-        for method in ["GetTenantNicFirmwareConfig", "SetTenantNicFirmwareConfig"] {
+        for method in [
+            "GetTenantNicFirmwareConfig",
+            "SetTenantNicFirmwareConfig",
+            "RequestNicFirmwareUpdate",
+            "GetNicFirmwareUpdateStatus",
+        ] {
             assert_eq!(
                 INTERNAL_RBAC_RULES.perms[method].principals, operator_principals,
                 "{method} must remain operator-only"
@@ -1586,6 +1595,8 @@ mod rbac_rule_tests {
                 "SetMachineNicFirmwareConfig",
                 "GetTenantNicFirmwareConfig",
                 "SetTenantNicFirmwareConfig",
+                "RequestNicFirmwareUpdate",
+                "GetNicFirmwareUpdateStatus",
                 "GetDesiredNicFirmware",
             ] {
                 assert_eq!(
@@ -1841,6 +1852,34 @@ mod rbac_rule_tests {
                 scenario: method,
                 input: method,
                 expect: [true, true, false, false],
+            }),
+            |method| {
+                principals.each_ref().map(|principal| {
+                    InternalRBACRules::allowed_from_static(method, std::slice::from_ref(principal))
+                })
+            },
+        );
+    }
+
+    /// Only the admin CLI can change a partition's multicast groups limit or have a
+    /// partition recreated; the site agent, which acts for tenants, cannot.
+    #[test]
+    fn nvlink_multicast_admin_rpcs_allow_only_admin_cli() {
+        use carbide_test_support::{Check, check_values};
+
+        let principals = [
+            Principal::ExternalUser(ExternalUserInfo::new(None, "nico-admin-cli".into(), None)),
+            Principal::SpiffeServiceIdentifier("elektra-site-agent".into()),
+        ];
+        check_values(
+            [
+                "SetNVLinkLogicalPartitionMulticastGroupsLimit",
+                "RecreateNVLinkPartition",
+            ]
+            .map(|method| Check {
+                scenario: method,
+                input: method,
+                expect: [true, false],
             }),
             |method| {
                 principals.each_ref().map(|principal| {

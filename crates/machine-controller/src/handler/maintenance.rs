@@ -304,13 +304,16 @@ async fn invoke_power_operation(
         .await
     {
         Ok(results) => {
-            let result = results.into_iter().next().unwrap_or(ComputeTrayResult {
-                bmc_ip: endpoint.bmc_ip,
-                bmc_mac: endpoint.bmc_mac,
-                success: false,
-                error: Some("component manager returned no result".into()),
-                backend_job_id: None,
-            });
+            let result = results
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| ComputeTrayResult {
+                    bmc_ip: endpoint.bmc_ip,
+                    bmc_mac: endpoint.bmc_mac,
+                    success: false,
+                    error: Some("component manager returned no result".into()),
+                    backend_job_id: None,
+                });
 
             if result.success {
                 if restore_onboard_nics {
