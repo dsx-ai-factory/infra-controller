@@ -868,6 +868,41 @@ _keycloak_ns() {
     printf '%s\n' "${_ns:-nico-rest}"
 }
 
+# Sets the realm and the client that keycloak/setup.sh assigns client scopes in, from the
+# nico-rest-api values file $1.
+#
+# keycloak/setup.sh works in the Keycloak it deploys. When keycloak.baseURL names that
+# Keycloak's Service, the realm and the client are the ones nico-rest-api is configured
+# with, which are not necessarily the names realm-configmap.yaml ships. The values file
+# decides, not a KEYCLOAK_REALM left in the environment for get-token.sh, so that the
+# installer and nico-rest-api agree. keycloak/setup.sh falls back to its defaults for a
+# field the file leaves out. A file without baseURL is treated the same way.
+#
+# When keycloak.baseURL names another Keycloak, the realm in the values file is in that
+# one, which this installer does not manage. keycloak/setup.sh then keeps its defaults,
+# the realm realm-configmap.yaml imports.
+_set_keycloak_scope_target() {
+    local _values="$1" _url _host _ns
+    _url="$(_yaml_toplevel_value "${_values}" keycloak baseURL)"
+    _host="${_url#*://}"
+    _host="${_host%%/*}"
+    _host="${_host%%:*}"
+    _ns="$(_keycloak_ns)"
+    case "${_host}" in
+        ""|keycloak|"keycloak.${_ns}"|"keycloak.${_ns}.svc"|"keycloak.${_ns}.svc.cluster.local")
+            KEYCLOAK_REALM="$(_yaml_toplevel_value "${_values}" keycloak realm)"
+            KEYCLOAK_REST_CLIENT_ID="$(_yaml_toplevel_value "${_values}" keycloak clientID)"
+            export KEYCLOAK_REALM KEYCLOAK_REST_CLIENT_ID
+            ;;
+        *)
+            unset KEYCLOAK_REALM KEYCLOAK_REST_CLIENT_ID
+            echo "  nico-rest-api is configured with the Keycloak at ${_url}, which this"
+            echo "  installer does not deploy. Client scopes are assigned in the bundled realm"
+            echo "  only. Assign the ones rest-api/auth/README.md lists in that Keycloak."
+            ;;
+    esac
+}
+
 # Prints the PostgreSQL host the deployed Temporal or Keycloak connects to, or
 # nothing when it isn't deployed. Fails when the cluster can't be read, when
 # Temporal's services don't all name the same host, or when a deployed Keycloak

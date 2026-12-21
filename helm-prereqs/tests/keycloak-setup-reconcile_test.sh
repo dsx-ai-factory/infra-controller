@@ -96,6 +96,55 @@ run_setup TEST_RECONCILE_STATUS=0 KEYCLOAK_REALM=acme KEYCLOAK_REST_CLIENT_ID=ac
 [[ "${STATUS}" -eq 0 ]] || fail "expected exit status 0, got ${STATUS}"
 [[ "$(<"${WORK}/reconcile.args")" == 'acme acme-rest' ]] || fail 'unexpected reconcile arguments'
 
+# helm-prereqs/setup.sh picks the realm and the client with _set_keycloak_scope_target
+# from preflight.sh, then runs keycloak/setup.sh. Run the two the same way against a
+# nico-rest-api values file.
+target_fns="$(sed -n \
+    -e '/^_yaml_toplevel_value()/,/^}/p' \
+    -e '/^_keycloak_ns()/,/^}/p' \
+    -e '/^_set_keycloak_scope_target()/,/^}/p' "${SCRIPT_DIR}/../preflight.sh")"
+CASE='scope target from the values file'
+[[ "${target_fns}" == *'_set_keycloak_scope_target()'* ]] \
+    || fail 'could not extract _set_keycloak_scope_target from preflight.sh'
+printf 'keycloak:\n  namespace: nico-rest\n' > "${WORK}/values.yaml"
+printf 'set -euo pipefail\n_SITE_VALUES_CFG=%q\n%s\n_set_keycloak_scope_target %q\nbash %q\n' \
+    "${WORK}/values.yaml" "${target_fns}" "${WORK}/nico-rest.yaml" "${SETUP}" > "${WORK}/installer.sh"
+
+# run_installer BASE_URL REALM CLIENT_ID [VAR=value...] writes the values file, then
+# runs the installer steps with a stale KEYCLOAK_REALM in the environment.
+run_installer() {
+    printf 'nico-rest-api:\n  config:\n    keycloak:\n      enabled: true\n      baseURL: "%s"\n      realm: "%s"\n      clientID: "%s"\n' \
+        "$1" "$2" "$3" > "${WORK}/nico-rest.yaml"
+    shift 3
+    rm -f "${WORK}/reconcile.args"
+    STATUS=0
+    OUTPUT="$(env TEST_RECONCILE_STATUS=0 KEYCLOAK_REALM=stale "$@" bash "${WORK}/installer.sh" 2>&1 < /dev/null)" || STATUS=$?
+    [[ "${STATUS}" -eq 0 ]] || fail "expected exit status 0, got ${STATUS}"
+}
+
+CASE='nico-rest-api uses the bundled Keycloak'
+run_installer 'http://keycloak.nico-rest:8082' acme acme-rest
+[[ "$(<"${WORK}/reconcile.args")" == 'acme acme-rest' ]] || fail 'unexpected reconcile arguments'
+
+CASE='bundled Keycloak by its full Service name, with a port and a path'
+run_installer 'http://keycloak.nico-rest.svc.cluster.local:8082/' acme acme-rest
+[[ "$(<"${WORK}/reconcile.args")" == 'acme acme-rest' ]] || fail 'unexpected reconcile arguments'
+
+CASE='bundled Keycloak in another namespace'
+run_installer 'http://keycloak.auth:8082' acme acme-rest KEYCLOAK_NS=auth
+[[ "$(<"${WORK}/reconcile.args")" == 'acme acme-rest' ]] || fail 'unexpected reconcile arguments'
+
+CASE='values file without a base URL'
+run_installer '' acme acme-rest
+[[ "$(<"${WORK}/reconcile.args")" == 'acme acme-rest' ]] || fail 'unexpected reconcile arguments'
+
+# The realm in the values file is in the other Keycloak, so the bundled one keeps the
+# realm it imports. Looking for the configured realm there would fail the install.
+CASE='nico-rest-api uses another Keycloak'
+run_installer 'https://keycloak.mysite.example.com' your-realm nico-api
+[[ "$(<"${WORK}/reconcile.args")" == 'nico nico-rest' ]] || fail 'unexpected reconcile arguments'
+[[ "${OUTPUT}" == *'https://keycloak.mysite.example.com, which this'* ]] || fail 'expected the note'
+
 # A copy of keycloak/ without the script that runs in the pod.
 CASE='reconcile script is missing'
 mkdir "${WORK}/keycloak"

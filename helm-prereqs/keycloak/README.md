@@ -24,7 +24,9 @@ After changing the admin password, name a file that holds the current one in
 
 Run this way, `setup.sh` assigns the scopes in realm `nico` and to client `nico-rest`. Set
 `KEYCLOAK_REALM` and `KEYCLOAK_REST_CLIENT_ID` for other names. `helm-prereqs/setup.sh` sets
-both from `keycloak.realm` and `keycloak.clientID` in `values/nico-rest.yaml`.
+both from `keycloak.realm` and `keycloak.clientID` in `values/nico-rest.yaml` when
+`keycloak.baseURL` there names this Keycloak's Service. When `baseURL` names another
+Keycloak, it leaves both unset, so the scopes go to realm `nico` and client `nico-rest`.
 
 ## Realm: `nico`
 

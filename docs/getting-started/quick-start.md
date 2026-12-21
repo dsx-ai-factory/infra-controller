@@ -242,6 +242,8 @@ nico-rest-api:
       clientID: "nico-api"
 ```
 
+`setup.sh` still deploys the bundled Keycloak with this option, because `keycloak.enabled` is `true`. It assigns client scopes in the bundled `nico` realm only. Your own Keycloak needs the client scopes that [Client Scopes in an Existing Realm](../manuals/upgrade.md#client-scopes-in-an-existing-realm) lists.
+
 **Option 2: Disable Keycloak and use a generic OIDC issuer**
 
 ```yaml
