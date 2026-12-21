@@ -1938,6 +1938,9 @@ impl PreingestionManagerStatic {
                     .boxed()
             })
             .await??;
+            // Without firmware info the version cannot be checked.
+            // Stay in this state until a report gives the firmware info.
+            return Ok(());
         }
 
         // Go back to checking versions as there may be other things that need upgrading
