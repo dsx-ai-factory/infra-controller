@@ -485,14 +485,17 @@ if [[ "${_VAULT_INSTALLED}" == "true" ]]; then
   _VAULT_REPLICAS="${_VAULT_REPLICAS:-0}"
   [[ "${_VAULT_REPLICAS}" =~ ^[0-9]+$ ]] || _VAULT_REPLICAS=0
   _VAULT_HA=false
+  _VAULT_ANSWERED=""
 
   if [[ "${_VAULT_REPLICAS}" -le 0 ]]; then
     fail "vault: no replicas found"
   else
     for _IDX in $(seq 0 $(( _VAULT_REPLICAS - 1 ))); do
       _VAULT_POD="vault-${_IDX}"
+      # The pod's own VAULT_ADDR: the Service answers from any unsealed replica.
       _VAULT_JSON=$(kubectl exec -n "${VAULT_NS}" "${_VAULT_POD}" -c vault -- \
-        vault status -address="${VAULT_ADDR}" -tls-skip-verify -format=json 2>/dev/null || printf '{}')
+        vault status -tls-skip-verify -format=json 2>/dev/null || printf '{}')
+      [[ "${_VAULT_JSON}" == '{}' ]] || _VAULT_ANSWERED="${_VAULT_POD}"
 
       _VAULT_INIT=$(_vault_json_field "${_VAULT_JSON}" initialized)
       _VAULT_SEALED=$(_vault_json_field "${_VAULT_JSON}" sealed)
@@ -506,10 +509,19 @@ if [[ "${_VAULT_INSTALLED}" == "true" ]]; then
       if [[ "${_VAULT_SEALED}" == "false" ]]; then
         pass "${_VAULT_POD}: unsealed"
       else
-        fail "${_VAULT_POD}: sealed — cluster cannot operate"
+        fail "${_VAULT_POD}: sealed"
       fi
       [[ "${_VAULT_POD_HA}" == "true" ]] && _VAULT_HA=true
     done
+    if [[ "${_VAULT_INTEGRATED}" == "true" ]]; then
+      # From a pod whose vault CLI just answered.
+      if [[ -n "${_VAULT_ANSWERED}" ]] && kubectl exec -n "${VAULT_NS}" "${_VAULT_ANSWERED}" -c vault -- \
+          vault status -address="${VAULT_ADDR}" -tls-skip-verify &>/dev/null; then
+        pass "vault: unsealed at ${VAULT_ADDR}"
+      else
+        fail "vault: no unsealed answer at ${VAULT_ADDR}"
+      fi
+    fi
   fi
 
   if [[ "${_VAULT_HA}" == "true" ]]; then
