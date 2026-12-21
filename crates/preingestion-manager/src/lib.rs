@@ -898,7 +898,7 @@ impl PreingestionManagerStatic {
                 not_checked.push(format!("{fwtype:?}: no matching inventory entry"));
                 continue;
             };
-            let Some(current) = inventory.version.as_ref() else {
+            let Some(current) = inventory.reported_version() else {
                 tracing::debug!(
                     bmc_ip_address = %endpoint.address,
                     firmware_type = ?fwtype,
@@ -3808,19 +3808,9 @@ fn need_upgrade(
     fw_info: &Firmware,
     firmware_type: FirmwareComponentType,
 ) -> Option<FirmwareEntry> {
-    // First, find the BMC version.
-    let mut current_version = None;
-    for service in endpoint.report.service.iter() {
-        if let Some(matching_inventory) = service
-            .inventories
-            .iter()
-            .find(|&x| fw_info.matching_version_id(&x.id, firmware_type))
-        {
-            current_version = matching_inventory.version.as_ref();
-            break;
-        };
-    }
-    let current_version = current_version?;
+    // First, find the current version. An absent or blank version is unknown:
+    // it does not show that an upgrade is necessary.
+    let current_version = endpoint.find_version(fw_info, firmware_type)?;
 
     // Now find the desired version, if it's not the version that is currently installed.
     fw_info

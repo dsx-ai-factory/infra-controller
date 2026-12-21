@@ -122,6 +122,15 @@ async fn test_preingestion_defers_once_on_an_incomplete_report(
             expect_upgrade: true,
         },
         Case {
+            scenario: "version is blank, which is unknown and not below the minimum, then arrives with the refresh",
+            explicit_model_only: false,
+            expect_deferral: true,
+            model: Some("PowerEdge R750"),
+            bmc_version: Some("    "),
+            refreshed_bmc_version: Some("4.9"),
+            expect_upgrade: true,
+        },
+        Case {
             scenario: "version is still missing after the refresh",
             explicit_model_only: false,
             expect_deferral: true,
@@ -950,6 +959,64 @@ async fn test_preingestion_failed_push_count_starts_at_zero_for_another_componen
         redfish_sim.firmware_upload_count(),
         MAX_RETRIES as usize + 1
     );
+
+    Ok(())
+}
+
+/// A blank version is unknown. It is not a version that is different from
+/// the target, so the version check after a firmware step must not push
+/// firmware for that component.
+#[sqlx_test]
+async fn test_preingestion_recheck_does_not_push_for_a_blank_version(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = TestHarness::builder(pool.clone()).build().await;
+    let domain = env.test_domain().await;
+    let nc = env.network_controller();
+    let underlay_segment = nc.create_underlay_segment(&domain).await;
+    let config = default_config::get();
+
+    let redfish_sim = Arc::new(RedfishSim::default());
+    redfish_sim.set_firmware_upload_delay(Duration::ZERO);
+    let mgr = PreingestionManager::new(
+        pool.clone(),
+        config.preingestion_manager(),
+        redfish_sim.clone(),
+        env.test_meter.meter(),
+        None,
+        None,
+        None,
+        env.api().work_lock_manager_handle(),
+        config.ntp_servers.clone(),
+        env.api().instrumentation().clone(),
+    );
+
+    let response = env
+        .api()
+        .discover_dhcp(
+            DhcpDiscovery::builder("b8:3f:d2:90:97:a6", underlay_segment.relay_address)
+                .vendor_string("iDRac")
+                .tonic_request(),
+        )
+        .await?
+        .into_inner();
+    let address = IpAddr::from_str(response.address.as_str())?;
+
+    // The BMC reports a blank version. The UEFI is at its target version.
+    // The endpoint is at the version check that follows a firmware step.
+    let mut txn = pool.txn_begin().await?;
+    common::insert_endpoint_version(&mut txn, response.address.as_str(), "    ", "1.13.2", false)
+        .await?;
+    db::explored_endpoints::set_preingestion_recheck_versions(address, &mut txn).await?;
+    txn.commit().await?;
+
+    mgr.run_single_iteration().await?;
+
+    let saved = db::explored_endpoints::find_all_by_ip(address, &pool)
+        .await?
+        .remove(0);
+    assert_eq!(saved.preingestion_state, PreingestionState::Complete);
+    assert_eq!(redfish_sim.firmware_upload_count(), 0);
 
     Ok(())
 }
