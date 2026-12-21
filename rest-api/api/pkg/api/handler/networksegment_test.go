@@ -6,7 +6,6 @@ package handler
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -152,85 +151,148 @@ func TestGetAllNetworkSegmentHandler_Handle(t *testing.T) {
 			Status: &corev1.NetworkSegmentStatus{TenantState: corev1.TenantState_READY},
 		}
 	}
-	ids := &corev1.NetworkSegmentIdList{NetworkSegmentsIds: []*corev1.NetworkSegmentId{{Value: "3"}, {Value: "1"}, {Value: "2"}}}
-	segments := &corev1.NetworkSegmentList{NetworkSegments: []*corev1.NetworkSegment{
-		segment("3", corev1.NetworkSegmentType_HOST_INBAND, ""),
-		segment("1", corev1.NetworkSegmentType_HOST_INBAND, "vpc-1"),
-		segment("2", corev1.NetworkSegmentType_TENANT, ""),
-	}}
+	idList := func(ids ...string) *corev1.NetworkSegmentIdList {
+		list := &corev1.NetworkSegmentIdList{}
+		for _, id := range ids {
+			list.NetworkSegmentsIds = append(list.NetworkSegmentsIds, &corev1.NetworkSegmentId{Value: id})
+		}
+		return list
+	}
+	segmentList := func(segments ...*corev1.NetworkSegment) *corev1.NetworkSegmentList {
+		return &corev1.NetworkSegmentList{NetworkSegments: segments}
+	}
+	listedTypes := []corev1.NetworkSegmentType{
+		corev1.NetworkSegmentType_ADMIN,
+		corev1.NetworkSegmentType_UNDERLAY,
+		corev1.NetworkSegmentType_HOST_INBAND,
+	}
 
 	tests := []struct {
-		name       string
-		roles      []string
-		query      string // appended after siteId, or the full query when noSiteID
-		noSiteID   bool
-		noUser     bool
-		otherOrg   bool
-		unregister bool
-		legacyVPC  bool // binds the segment to a VPC whose Core ID differs from its REST ID
-		ids        *corev1.NetworkSegmentIdList
-		segments   *corev1.NetworkSegmentList
-		proxyError error
-		wantStatus int
-		wantCalls  int
-		wantIDs    []string
-		wantTotal  int
+		name        string
+		roles       []string
+		query       string // appended after siteId, or the full query when noSiteID
+		noSiteID    bool
+		noUser      bool
+		otherOrg    bool
+		unregister  bool
+		legacyVPC   bool // binds the segment to a VPC whose Core ID differs from its REST ID
+		ids         *corev1.NetworkSegmentIdList
+		segments    *corev1.NetworkSegmentList
+		idsError    error
+		pageError   error
+		wantStatus  int
+		wantCalls   int
+		wantTypes   []corev1.NetworkSegmentType
+		wantPageIDs []string
+		wantIDs     []string
+		wantTotal   int
 	}{
 		{
-			name:       "type filter returns only HostInband segments ordered by ID",
-			roles:      []string{authz.ProviderAdminRole},
-			query:      "&type=HostInband",
-			ids:        ids,
-			segments:   segments,
-			wantStatus: http.StatusOK,
-			wantCalls:  3,
-			wantIDs:    []string{"1", "3"},
-			wantTotal:  2,
+			name:  "type filter is sent to Core and the page is read by ID",
+			roles: []string{authz.ProviderAdminRole},
+			query: "&type=HostInband",
+			ids:   idList("3", "1"),
+			segments: segmentList(
+				segment("3", corev1.NetworkSegmentType_HOST_INBAND, ""),
+				segment("1", corev1.NetworkSegmentType_HOST_INBAND, "vpc-1"),
+			),
+			wantStatus:  http.StatusOK,
+			wantCalls:   2,
+			wantTypes:   []corev1.NetworkSegmentType{corev1.NetworkSegmentType_HOST_INBAND},
+			wantPageIDs: []string{"1", "3"},
+			wantIDs:     []string{"1", "3"},
+			wantTotal:   2,
 		},
 		{
-			name:       "no type returns every segment",
-			roles:      []string{authz.ProviderAdminRole},
-			ids:        ids,
-			segments:   segments,
-			wantStatus: http.StatusOK,
-			wantCalls:  3,
-			wantIDs:    []string{"1", "2", "3"},
-			wantTotal:  3,
+			name:  "no type asks Core for every type but Tenant",
+			roles: []string{authz.ProviderAdminRole},
+			ids:   idList("3", "1", "2"),
+			segments: segmentList(
+				segment("3", corev1.NetworkSegmentType_HOST_INBAND, ""),
+				segment("1", corev1.NetworkSegmentType_HOST_INBAND, "vpc-1"),
+				segment("2", corev1.NetworkSegmentType_ADMIN, ""),
+			),
+			wantStatus:  http.StatusOK,
+			wantCalls:   2,
+			wantTypes:   listedTypes,
+			wantPageIDs: []string{"1", "2", "3"},
+			wantIDs:     []string{"1", "2", "3"},
+			wantTotal:   3,
 		},
 		{
-			name:       "descending order and paging",
-			roles:      []string{authz.ProviderAdminRole},
-			query:      "&orderBy=ID_DESC&pageSize=2&pageNumber=2",
-			ids:        ids,
-			segments:   segments,
-			wantStatus: http.StatusOK,
-			wantCalls:  3,
-			wantIDs:    []string{"1"},
-			wantTotal:  3,
+			name:        "descending order reads only the requested page",
+			roles:       []string{authz.ProviderAdminRole},
+			query:       "&orderBy=ID_DESC&pageSize=2&pageNumber=2",
+			ids:         idList("3", "1", "2"),
+			segments:    segmentList(segment("1", corev1.NetworkSegmentType_HOST_INBAND, "")),
+			wantStatus:  http.StatusOK,
+			wantCalls:   2,
+			wantTypes:   listedTypes,
+			wantPageIDs: []string{"1"},
+			wantIDs:     []string{"1"},
+			wantTotal:   3,
 		},
 		{
-			name:       "legacy VPC is reported by its REST ID",
-			roles:      []string{authz.ProviderAdminRole},
-			legacyVPC:  true,
-			wantStatus: http.StatusOK,
-			wantCalls:  3,
-			wantIDs:    []string{"1"},
-			wantTotal:  1,
+			name:  "older Core ignoring the type filter never leaks Tenant segments",
+			roles: []string{authz.ProviderAdminRole},
+			ids:   idList("3", "1", "2"),
+			segments: segmentList(
+				segment("3", corev1.NetworkSegmentType_HOST_INBAND, ""),
+				segment("1", corev1.NetworkSegmentType_HOST_INBAND, "vpc-1"),
+				segment("2", corev1.NetworkSegmentType_TENANT, ""),
+			),
+			wantStatus:  http.StatusOK,
+			wantCalls:   2,
+			wantTypes:   listedTypes,
+			wantPageIDs: []string{"1", "2", "3"},
+			wantIDs:     []string{"1", "3"},
+			wantTotal:   3,
+		},
+		{
+			name:        "legacy VPC is reported by its REST ID",
+			roles:       []string{authz.ProviderAdminRole},
+			legacyVPC:   true,
+			wantStatus:  http.StatusOK,
+			wantCalls:   2,
+			wantTypes:   listedTypes,
+			wantPageIDs: []string{"1"},
+			wantIDs:     []string{"1"},
+			wantTotal:   1,
 		},
 		{
 			name:       "no segments skips the by-IDs call",
 			roles:      []string{authz.ProviderAdminRole},
-			ids:        &corev1.NetworkSegmentIdList{},
+			ids:        idList(),
 			wantStatus: http.StatusOK,
 			wantCalls:  1,
+			wantTypes:  listedTypes,
 			wantIDs:    []string{},
 		},
 		{
-			name:       "core error is translated",
+			name:       "page past the end skips the by-IDs call",
 			roles:      []string{authz.ProviderAdminRole},
-			proxyError: swe.WrapErr(status.Error(codes.InvalidArgument, "bad filter")),
+			query:      "&pageNumber=5",
+			ids:        idList("3", "1", "2"),
+			wantStatus: http.StatusOK,
+			wantCalls:  1,
+			wantTypes:  listedTypes,
+			wantIDs:    []string{},
+			wantTotal:  3,
+		},
+		{
+			name:       "core error on the ID search is translated",
+			roles:      []string{authz.ProviderAdminRole},
+			idsError:   swe.WrapErr(status.Error(codes.InvalidArgument, "bad filter")),
 			wantStatus: http.StatusBadRequest,
 			wantCalls:  1,
+		},
+		{
+			name:       "core error on the page read is translated",
+			roles:      []string{authz.ProviderAdminRole},
+			ids:        idList("1"),
+			pageError:  swe.WrapErr(status.Error(codes.InvalidArgument, "too many IDs")),
+			wantStatus: http.StatusBadRequest,
+			wantCalls:  2,
 		},
 		{
 			name:       "tenant admin is forbidden",
@@ -259,6 +321,12 @@ func TestGetAllNetworkSegmentHandler_Handle(t *testing.T) {
 			name:       "missing siteId",
 			roles:      []string{authz.ProviderAdminRole},
 			noSiteID:   true,
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "Tenant type is not listed",
+			roles:      []string{authz.ProviderAdminRole},
+			query:      "&type=Tenant",
 			wantStatus: http.StatusBadRequest,
 		},
 		{
@@ -293,19 +361,18 @@ func TestGetAllNetworkSegmentHandler_Handle(t *testing.T) {
 			if tt.legacyVPC {
 				coreVPCID := uuid.New()
 				legacyVPC = f.buildVPC(t, f.site, f.ip, cdbm.VpcFlat, &coreVPCID)
-				tt.ids = &corev1.NetworkSegmentIdList{NetworkSegmentsIds: []*corev1.NetworkSegmentId{{Value: "1"}}}
-				tt.segments = &corev1.NetworkSegmentList{NetworkSegments: []*corev1.NetworkSegment{
-					segment("1", corev1.NetworkSegmentType_HOST_INBAND, coreVPCID.String()),
-				}}
+				tt.ids = idList("1")
+				tt.segments = segmentList(segment("1", corev1.NetworkSegmentType_HOST_INBAND, coreVPCID.String()))
 			}
 
-			if tt.ids != nil {
+			if tt.idsError != nil {
+				f.expectProxyResponse(t, nil, tt.idsError)
+			} else if tt.ids != nil {
 				f.expectProxyResponse(t, tt.ids, nil)
-			} else if tt.proxyError != nil {
-				f.expectProxyResponse(t, nil, tt.proxyError)
 			}
-			if tt.segments != nil {
-				f.expectProxyResponse(t, &corev1.BuildInfo{RuntimeConfig: &corev1.RuntimeConfig{MaxFindByIds: 100}}, nil)
+			if tt.pageError != nil {
+				f.expectProxyResponse(t, nil, tt.pageError)
+			} else if tt.segments != nil {
 				f.expectProxyResponse(t, tt.segments, nil)
 			}
 
@@ -323,16 +390,30 @@ func TestGetAllNetworkSegmentHandler_Handle(t *testing.T) {
 			rec := httptest.NewRecorder()
 			require.NoError(t, h.Handle(f.newContext(http.MethodGet, target, org, user, rec)))
 
-			require.Equal(t, tt.wantStatus, rec.Code)
+			require.Equal(t, tt.wantStatus, rec.Code, rec.Body.String())
 			require.Len(t, f.proxiedReqs, tt.wantCalls)
+
+			// A shared budget gives every Core call the same deadline.
+			for _, deadline := range f.deadlines {
+				assert.Equal(t, f.deadlines[0], deadline)
+			}
 			if tt.wantStatus != http.StatusOK {
 				return
 			}
 
 			assert.Equal(t, corev1.Forge_FindNetworkSegmentIds_FullMethodName, f.proxiedReqs[0].FullMethod)
-			if tt.wantCalls == 3 {
-				assert.Equal(t, corev1.Forge_Version_FullMethodName, f.proxiedReqs[1].FullMethod)
-				assert.Equal(t, corev1.Forge_FindNetworkSegmentsByIds_FullMethodName, f.proxiedReqs[2].FullMethod)
+			var filter corev1.NetworkSegmentSearchFilter
+			require.NoError(t, protojson.Unmarshal(f.proxiedReqs[0].RequestJSON, &filter))
+			assert.Equal(t, tt.wantTypes, filter.GetSegmentTypes())
+			if tt.wantCalls == 2 {
+				assert.Equal(t, corev1.Forge_FindNetworkSegmentsByIds_FullMethodName, f.proxiedReqs[1].FullMethod)
+				var pageReq corev1.NetworkSegmentsByIdsRequest
+				require.NoError(t, protojson.Unmarshal(f.proxiedReqs[1].RequestJSON, &pageReq))
+				gotPageIDs := []string{}
+				for _, id := range pageReq.GetNetworkSegmentsIds() {
+					gotPageIDs = append(gotPageIDs, id.GetValue())
+				}
+				assert.Equal(t, tt.wantPageIDs, gotPageIDs)
 			}
 
 			var got []*model.APINetworkSegment
@@ -347,7 +428,7 @@ func TestGetAllNetworkSegmentHandler_Handle(t *testing.T) {
 			require.NoError(t, json.Unmarshal([]byte(rec.Header().Get(pagination.ResponseHeaderName)), &page))
 			assert.Equal(t, tt.wantTotal, page.Total)
 
-			if tt.name == "descending order and paging" {
+			if tt.name == "descending order reads only the requested page" {
 				assert.Equal(t, 2, page.PageNumber)
 				assert.Equal(t, 2, page.PageSize)
 				require.NotNil(t, page.OrderBy)
@@ -357,88 +438,12 @@ func TestGetAllNetworkSegmentHandler_Handle(t *testing.T) {
 				require.NotNil(t, got[0].VpcID)
 				assert.Equal(t, legacyVPC.ID.String(), *got[0].VpcID)
 			}
-
-			if tt.name == "type filter returns only HostInband segments ordered by ID" {
+			if tt.name == "type filter is sent to Core and the page is read by ID" {
 				assert.Equal(t, "vpc-1", *got[0].VpcID)
 				assert.Nil(t, got[1].VpcID)
 				assert.Equal(t, model.APINetworkSegmentTypeHostInband, got[0].Type)
 				assert.Equal(t, []string{"10.0.0.1/24"}, got[0].Prefixes)
 			}
-		})
-	}
-}
-
-// TestGetAllNetworkSegmentHandler_Batches checks that records are read within
-// Core's ID limit, all under one deadline, and that later batches still count.
-func TestGetAllNetworkSegmentHandler_Batches(t *testing.T) {
-	const segmentCount = 101
-
-	tests := []struct {
-		name        string
-		maxFindByID uint32
-		wantBatches []int
-	}{
-		{name: "Core default limit", maxFindByID: 100, wantBatches: []int{100, 1}},
-		{name: "lower configured limit", maxFindByID: 50, wantBatches: []int{50, 50, 1}},
-		{name: "limit not reported", maxFindByID: 0, wantBatches: []int{100, 1}},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			f := newNetworkSegmentFixture(t, []string{authz.ProviderAdminRole})
-			h := NewGetAllNetworkSegmentHandler(f.dbSession, f.scp, common.GetTestConfig())
-
-			ids := &corev1.NetworkSegmentIdList{}
-			for i := range segmentCount {
-				ids.NetworkSegmentsIds = append(ids.NetworkSegmentsIds, &corev1.NetworkSegmentId{Value: fmt.Sprintf("segment-%03d", i)})
-			}
-			lastID := ids.NetworkSegmentsIds[segmentCount-1].GetValue()
-
-			// Only the last segment, which lands in the final batch, is HostInband.
-			f.expectProxyResponse(t, ids, nil)
-			f.expectProxyResponse(t, &corev1.BuildInfo{RuntimeConfig: &corev1.RuntimeConfig{MaxFindByIds: tt.maxFindByID}}, nil)
-			start := 0
-			for _, size := range tt.wantBatches {
-				segments := &corev1.NetworkSegmentList{}
-				for _, id := range ids.NetworkSegmentsIds[start : start+size] {
-					segmentType := corev1.NetworkSegmentType_TENANT
-					if id.GetValue() == lastID {
-						segmentType = corev1.NetworkSegmentType_HOST_INBAND
-					}
-					segments.NetworkSegments = append(segments.NetworkSegments, &corev1.NetworkSegment{
-						Id:     id,
-						Config: &corev1.NetworkSegmentConfig{SegmentType: segmentType},
-					})
-				}
-				f.expectProxyResponse(t, segments, nil)
-				start += size
-			}
-
-			rec := httptest.NewRecorder()
-			target := "/?siteId=" + f.site.ID.String() + "&type=HostInband&pageSize=1"
-			require.NoError(t, h.Handle(f.newContext(http.MethodGet, target, f.org, f.user, rec)))
-			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-
-			require.Len(t, f.proxiedReqs, 2+len(tt.wantBatches))
-			for i, size := range tt.wantBatches {
-				var coreReq corev1.NetworkSegmentsByIdsRequest
-				require.NoError(t, protojson.Unmarshal(f.proxiedReqs[2+i].RequestJSON, &coreReq))
-				assert.Len(t, coreReq.GetNetworkSegmentsIds(), size)
-			}
-
-			// A shared budget gives every Core call the same deadline.
-			for _, deadline := range f.deadlines {
-				assert.Equal(t, f.deadlines[0], deadline)
-			}
-
-			var got []*model.APINetworkSegment
-			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
-			require.Len(t, got, 1)
-			assert.Equal(t, lastID, got[0].ID)
-
-			var page pagination.PageResponse
-			require.NoError(t, json.Unmarshal([]byte(rec.Header().Get(pagination.ResponseHeaderName)), &page))
-			assert.Equal(t, 1, page.Total)
 		})
 	}
 }

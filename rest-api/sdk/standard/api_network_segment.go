@@ -223,7 +223,7 @@ func (r ApiGetAllNetworkSegmentRequest) SiteId(siteId string) ApiGetAllNetworkSe
 	return r
 }
 
-// Only return segments of this type. Omit to return all segments in the Site.
+// Only return segments of this type. Omit to return the &#x60;Admin&#x60;, &#x60;Underlay&#x60; and &#x60;HostInband&#x60; segments of the Site.
 func (r ApiGetAllNetworkSegmentRequest) Type_(type_ string) ApiGetAllNetworkSegmentRequest {
 	r.type_ = &type_
 	return r
@@ -254,7 +254,7 @@ func (r ApiGetAllNetworkSegmentRequest) Execute() ([]NetworkSegment, *http.Respo
 /*
 GetAllNetworkSegment Retrieve all Network Segments
 
-Retrieve the network segments of a Site, ordered by segment ID. Use `ID_ASC` or `ID_DESC` to choose the direction; the default is `ID_ASC`. Pagination metadata is returned in the `X-Pagination` response header.
+Retrieve the `Admin`, `Underlay` and `HostInband` network segments of a Site, ordered by segment ID. Tenant segments are listed as Subnets and are not returned here. Use `ID_ASC` or `ID_DESC` to choose the direction; the default is `ID_ASC`. Pagination metadata is returned in the `X-Pagination` response header.
 
 User must have authorization role with `PROVIDER_ADMIN` suffix. The Site must belong to the Org's Infrastructure Provider and be registered.
 

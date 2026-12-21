@@ -666,6 +666,7 @@ impl ApiClient {
         let request = rpc::NetworkSegmentSearchFilter {
             tenant_org_id,
             name,
+            ..Default::default()
         };
         Ok(self.0.find_network_segment_ids(request).await?)
     }
@@ -2098,6 +2099,7 @@ impl ApiClient {
             let segment_request = rpc::NetworkSegmentSearchFilter {
                 name: Some(network_segment_name.clone()),
                 tenant_org_id: None,
+                ..Default::default()
             };
 
             match self.0.find_network_segment_ids(segment_request).await {

@@ -24,7 +24,6 @@ type NetworkSegmentType string
 
 // List of NetworkSegmentType
 const (
-	NETWORKSEGMENTTYPE_TENANT      NetworkSegmentType = "Tenant"
 	NETWORKSEGMENTTYPE_ADMIN       NetworkSegmentType = "Admin"
 	NETWORKSEGMENTTYPE_UNDERLAY    NetworkSegmentType = "Underlay"
 	NETWORKSEGMENTTYPE_HOST_INBAND NetworkSegmentType = "HostInband"
@@ -33,7 +32,6 @@ const (
 
 // All allowed values of NetworkSegmentType enum
 var AllowedNetworkSegmentTypeEnumValues = []NetworkSegmentType{
-	"Tenant",
 	"Admin",
 	"Underlay",
 	"HostInband",

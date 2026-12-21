@@ -956,6 +956,16 @@ pub async fn find_ids(
             builder.push(" WHERE s.name = ");
         }
         builder.push_bind(name);
+        has_filter = true;
+    }
+    if !filter.segment_types.is_empty() {
+        if has_filter {
+            builder.push(" AND s.network_segment_type = ANY(");
+        } else {
+            builder.push(" WHERE s.network_segment_type = ANY(");
+        }
+        builder.push_bind(&filter.segment_types);
+        builder.push(")");
     }
 
     let query = builder.build_query_as();
