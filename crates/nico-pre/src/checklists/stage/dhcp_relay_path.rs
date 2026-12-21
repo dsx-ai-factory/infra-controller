@@ -233,7 +233,7 @@ fn judge(forwarded: &[&Gateway], silent: &[&Gateway], vip: Ipv4Addr, from: &str)
         .join(", ");
     Outcome::Warn {
         observed: format!(
-            "not validated for {names}: a routed DHCP request sent to {} left no \"{REACH_LINE}\" line with its own index in the nico-dhcp log, so the gateway did not forward it or its path to the DHCP server at {vip} is broken ({} of {} gateways forwarded it)",
+            "not validated for {names}: a routed DHCP request sent to {} left no \"{REACH_LINE}\" line with its own index in the nico-dhcp log, so this may be a false negative: the gateway may not act on routed requests, or its path to the DHCP server at {vip} is broken; the check cannot tell which ({} of {} gateways forwarded it)",
             if silent.len() == 1 {
                 "that gateway"
             } else {
@@ -470,6 +470,10 @@ mod tests {
                 assert!(
                     observed.starts_with(&format!("not validated for {names}: "))
                         && observed.contains("left no \"Invalid UTF-8 byte string for vendor_class\" line with its own index")
+                        && observed.contains("this may be a false negative")
+                        && observed.contains("the gateway may not act on routed requests")
+                        && observed.contains("or its path to the DHCP server at 10.10.126.194 is broken")
+                        && observed.contains("the check cannot tell which")
                         && observed.ends_with(&format!("({count} gateways forwarded it)")),
                     "{observed}"
                 );
