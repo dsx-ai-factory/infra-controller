@@ -80,6 +80,8 @@ pub mod suppression;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 pub use metrics::{SiteExplorationMetrics, site_explorer_latency_histogram_view};
+mod bmc_credential_reconciler;
+pub use bmc_credential_reconciler::BmcCredentialReconciler;
 mod bmc_endpoint_explorer;
 mod redfish;
 pub use bmc_endpoint_explorer::{AuthenticatedBmcClient, BmcEndpointExplorer};
@@ -182,10 +184,19 @@ pub fn new_bmc_explorer(
     database_connection: PgPool,
     instrumentation: carbide_instrument::Instrumentation,
 ) -> Arc<BmcEndpointExplorer> {
-    BmcEndpointExplorer::new(bmc_client, Some(database_connection), instrumentation)
-        .with_drive_firmware(config.explore_drive_firmware)
-        .with_host_serial_rules(config.host_serial_rules.clone())
-        .into()
+    let credential_reconciler = BmcCredentialReconciler::new(
+        bmc_client.clone(),
+        Some(database_connection.clone()),
+        instrumentation,
+    );
+    BmcEndpointExplorer::new(
+        bmc_client,
+        Some(database_connection),
+        Some(credential_reconciler),
+    )
+    .with_drive_firmware(config.explore_drive_firmware)
+    .with_host_serial_rules(config.host_serial_rules.clone())
+    .into()
 }
 
 pub fn enrich_endpoint_exploration_report(
