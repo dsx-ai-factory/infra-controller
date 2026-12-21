@@ -61,14 +61,17 @@ For per-pool sizing formulas (servers, DPUs, VPCs, instance types), see [Network
 
 ### 1.1 Loopback Address Pools
 
-NICo defines two named loopback pools in the `[pools.<name>]` section of `siteConfig`:
+NICo defines two named loopback pools using `[pools.<name>]` tables. Prefer the
+file selected by `initial_objects_file`; legacy tables in `siteConfig` remain
+accepted with deprecation warnings. See [Resource Pool Backends](../configuration/resource-pool-backends.md)
+for configuration sources and Helm mounts.
 
 | Pool name | Allocation unit | Required | Purpose |
 |---|---|---|---|
 | `lo-ip` | One IP per managed DPU | Yes | DPU loopback advertised over BGP; VTEP address for the VXLAN underlay; BGP peer identifier |
 | `vpc-dpu-lo` | One IP per (VPC, DPU) pair | When `fnn.use_vpc_vrf_loopback` is enabled | Loopback in the VPC’s VRF for Admin, tenant, and active Service VPC interfaces. See [allocation and retention](../manuals/networking/ip_resource_pools.md#vpc-dpu-lo--vpc-dpu-loopback-ips) |
 
-Define each pool with either a `prefix` or one or more `ranges`. Providing both, or neither, prevents the API server from starting.
+When defining new inventory, supply either a `prefix` or one or more `ranges`. An empty ranges list counts as absent. See [definition validation](../manuals/networking/ip_resource_pools.md#pool-definition-structure) for existing-pool behavior.
 
 ```toml
 [pools.lo-ip]
@@ -82,7 +85,7 @@ ranges = [
 ]
 ```
 
-For pool semantics, runtime inspection (`admin-cli resource-pool list`), and the `grow` operation, see [IP Resource Pools](../manuals/networking/ip_resource_pools.md).
+For pool semantics, runtime inspection (`nico-admin-cli resource-pool list`), and the `grow` operation, see [IP Resource Pools](../manuals/networking/ip_resource_pools.md).
 
 > **Note:** Tenant workload IPs (the addresses an instance sees on its NICs) are not managed through these pools.
 
@@ -950,7 +953,7 @@ When every item is checked, proceed to [Ingesting Hosts](ingesting-hosts.md).
 
 - [Network Prerequisites](../getting-started/prerequisites/network.md) — VNI/ASN/IPv4 sizing, BGP/EVPN, route targets, switch configuration.
 - [BMC and Out-of-Band Setup](../getting-started/prerequisites/bmc-oob-setup.md) — physical management networks, DHCP relay setup, BMC credentials.
-- [IP Resource Pools](../manuals/networking/ip_resource_pools.md) — `lo-ip` / `vpc-dpu-lo` semantics, sizing, `admin-cli resource-pool grow`.
+- [IP Resource Pools](../manuals/networking/ip_resource_pools.md) — `lo-ip` / `vpc-dpu-lo` semantics, sizing, `nico-admin-cli resource-pool grow`.
 - [Quick Start Guide](../getting-started/quick-start.md) — the install flow that consumes the configuration described here.
 - [Reference Installation](../getting-started/installation-options/reference-install.md) — pointers to the manual, manifest-level install and troubleshooting references.
 - [Ingesting Hosts](ingesting-hosts.md) — `expected_machines.json` schema and upload commands.

@@ -161,6 +161,8 @@ navigation:
       contents:
         - page: Network Isolation
           path: configuration/network-isolation.md
+        - page: Resource Pool Backends
+          path: configuration/resource-pool-backends.md
         - section: InfiniBand
           contents:
             - page: InfiniBand Setup
