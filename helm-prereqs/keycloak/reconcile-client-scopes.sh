@@ -59,6 +59,8 @@ while (( $# > 0 )); do
         --password-stdin)
             # A last line without a newline makes read fail after it filled the variable.
             IFS= read -r ADMIN_PASSWORD || true
+            # A file saved with CRLF line endings leaves a carriage return on the line.
+            ADMIN_PASSWORD="${ADMIN_PASSWORD%$'\r'}"
             if [[ -z "${ADMIN_PASSWORD}" ]]; then
                 echo "--password-stdin: no password on stdin" >&2
                 exit 1

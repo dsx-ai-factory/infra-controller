@@ -85,6 +85,12 @@ run_setup TEST_RECONCILE_STATUS=0 KEYCLOAK_ADMIN_USERNAME=ops KEYCLOAK_ADMIN_PAS
     || fail 'unexpected reconcile arguments'
 [[ "$(<"${WORK}/reconcile.stdin")" == 'rotated-synthetic' ]] || fail 'the password did not reach stdin'
 
+CASE='password file with CRLF line endings'
+printf 'rotated-synthetic\r\n' > "${WORK}/password"
+run_setup TEST_RECONCILE_STATUS=0 KEYCLOAK_ADMIN_PASSWORD_FILE="${WORK}/password"
+[[ "${STATUS}" -eq 0 ]] || fail "expected exit status 0, got ${STATUS}"
+[[ "$(<"${WORK}/reconcile.stdin")" == 'rotated-synthetic' ]] || fail 'the carriage return reached stdin'
+
 CASE='password file is missing'
 run_setup TEST_RECONCILE_STATUS=0 KEYCLOAK_ADMIN_PASSWORD_FILE="${WORK}/missing"
 [[ "${STATUS}" -ne 0 ]] || fail 'expected a nonzero exit status'

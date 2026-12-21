@@ -64,6 +64,8 @@ if [[ -n "${KEYCLOAK_ADMIN_PASSWORD_FILE:-}" ]]; then
         exit 1
     fi
     IFS= read -r _ADMIN_PASSWORD < "${KEYCLOAK_ADMIN_PASSWORD_FILE}" || true
+    # A file saved with CRLF line endings leaves a carriage return on the line.
+    _ADMIN_PASSWORD="${_ADMIN_PASSWORD%$'\r'}"
     if [[ -z "${_ADMIN_PASSWORD}" ]]; then
         echo "ERROR: KEYCLOAK_ADMIN_PASSWORD_FILE (${KEYCLOAK_ADMIN_PASSWORD_FILE}) has an empty first line" >&2
         exit 1

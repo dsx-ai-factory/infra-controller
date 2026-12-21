@@ -182,6 +182,14 @@ expect_status 0
 expect_login ops rotated-synthetic
 expect_scopes rest-uuid optional 'admin-id'
 
+CASE='password on stdin with a CRLF line ending'
+new_realm "${REST}"
+printf 'rotated-synthetic\r\n' > "${WORK}/password"
+STDIN="${WORK}/password"
+reconcile '' --password-stdin
+expect_status 0
+[[ "$(<"${STATE}/login.password")" == 'rotated-synthetic' ]] || fail 'logged in with the carriage return'
+
 CASE='no password on stdin'
 new_realm "${REST}"
 STDIN=/dev/null
