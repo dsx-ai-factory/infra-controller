@@ -28,7 +28,6 @@ use sqlx::PgPool;
 
 use crate::DpuConfigStatus;
 use crate::config::SiteExplorerConfig;
-use crate::endpoint_exploration_report_ext::EndpointExplorationReportExt;
 use crate::host_dpu_matches::HostDpuMatches;
 use crate::inventory_creator::MachineCreator;
 

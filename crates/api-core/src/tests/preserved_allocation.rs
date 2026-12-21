@@ -2046,6 +2046,7 @@ async fn preserved_proactive_dpu_adoption_checks_policy_and_active_owner(
             &dpu,
             false,
             None,
+            true,
         )
         .await
         .unwrap_err();
@@ -2081,6 +2082,7 @@ async fn preserved_proactive_dpu_adoption_checks_policy_and_active_owner(
         &dpu,
         false,
         None,
+        true,
     )
     .await
     .unwrap_err();
