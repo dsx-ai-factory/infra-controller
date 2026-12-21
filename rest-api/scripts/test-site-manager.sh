@@ -158,8 +158,10 @@ spiffe_san() {
 }
 
 secret_digest() {
-    kubectl -n "$NAMESPACE" get "secret/$1" -o jsonpath='{.data.tls\.crt}' 2>/dev/null \
-        | openssl dgst -sha256 | awk '{print $NF}'
+    local crt
+    crt=$(kubectl -n "$NAMESPACE" get "secret/$1" -o jsonpath='{.data.tls\.crt}' 2>/dev/null) || return 1
+    [[ -n "$crt" ]] || return 1
+    printf '%s' "$crt" | openssl dgst -sha256 | awk '{print $NF}'
 }
 
 # Nothing in the chart renews during a test run -- the leaves last 2160h -- so
@@ -174,14 +176,14 @@ renew_certificate() {
     fi
 }
 
-# Polls `command` until its output differs from `before`, or the deadline.
+# Polls `command` until it succeeds and its output differs from `before`, or the
+# deadline.
 wait_for_change() {
     local before=$1 deadline=$((SECONDS + $2))
     shift 2
     local now
     while ((SECONDS < deadline)); do
-        now=$("$@" || true)
-        if [[ -n "$now" && "$now" != "$before" ]]; then
+        if now=$("$@") && [[ -n "$now" && "$now" != "$before" ]]; then
             echo "$now"
             return 0
         fi

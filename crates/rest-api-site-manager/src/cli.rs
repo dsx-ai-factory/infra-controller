@@ -138,12 +138,19 @@ impl Cli {
 #[cfg(test)]
 mod tests {
     use carbide_test_support::value_scenarios;
+    use clap::{CommandFactory, FromArgMatches};
 
     use super::*;
 
-    /// Parses `args` as if they followed the binary name.
+    /// Parses `args` as if they followed the binary name, ignoring any ambient
+    /// environment variables bound to CLI flags.
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
-        Cli::try_parse_from(std::iter::once("nico-rest-site-manager").chain(args.iter().copied()))
+        let matches = Cli::command()
+            .mut_args(|arg| arg.env(None))
+            .try_get_matches_from(
+                std::iter::once("nico-rest-site-manager").chain(args.iter().copied()),
+            )?;
+        Cli::from_arg_matches(&matches)
     }
 
     #[test]

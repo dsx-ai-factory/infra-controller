@@ -69,7 +69,10 @@ pub(crate) async fn run(cli: Cli, cancel: CancellationToken) -> eyre::Result<()>
             );
             paths
         }
-        None => self_issued_tls(&cert_manager, &cli.ingress_host, &cancel).await?,
+        None => match self_issued_tls(&cert_manager, &cli.ingress_host, &cancel).await? {
+            Some(paths) => paths,
+            None => return Ok(()),
+        },
     };
     let kube = Client::try_default()
         .await
@@ -145,20 +148,26 @@ fn listener(port: u16) -> eyre::Result<std::net::TcpListener> {
 /// Asks Cert Manager for a TLS certificate under `ingress_host` and writes it
 /// where the server reads it from.
 ///
-/// Retries until one is issued or `cancel` is triggered. This is the normal
-/// path: no deployment passes `--tls-cert-path`.
+/// Retries until one is issued or `cancel` is triggered; returns `Ok(None)`
+/// when cancelled so startup exits through the normal shutdown path. This is
+/// the normal path: no deployment passes `--tls-cert-path`.
 async fn self_issued_tls(
     cert_manager: &certmanager::Client,
     ingress_host: &str,
     cancel: &CancellationToken,
-) -> eyre::Result<TlsPaths> {
+) -> eyre::Result<Option<TlsPaths>> {
     tracing::info!(ingress_host, "getting a TLS certificate from Cert Manager");
 
     let certificate = loop {
-        match cert_manager
-            .issue_certificate(ingress_host, "", SELF_ISSUED_TTL_HOURS)
-            .await
-        {
+        let attempt = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(None),
+            result = cert_manager.issue_certificate(ingress_host, "", SELF_ISSUED_TTL_HOURS) => {
+                result
+            }
+        };
+
+        match attempt {
             Ok(certificate) => break certificate,
             Err(error) => tracing::info!(
                 %error,
@@ -168,9 +177,8 @@ async fn self_issued_tls(
         }
 
         tokio::select! {
-            () = cancel.cancelled() => {
-                eyre::bail!("cancelled while waiting for a TLS certificate");
-            }
+            biased;
+            () = cancel.cancelled() => return Ok(None),
             () = tokio::time::sleep(CERTIFICATE_RETRY_INTERVAL) => {}
         }
     };
@@ -184,10 +192,10 @@ async fn self_issued_tls(
         .await
         .wrap_err("write the TLS key")?;
 
-    Ok(TlsPaths {
+    Ok(Some(TlsPaths {
         certificate: SELF_ISSUED_CERTIFICATE.to_string(),
         key: SELF_ISSUED_KEY.to_string(),
-    })
+    }))
 }
 
 /// Writes `pem` to `path` with `mode`.
@@ -248,5 +256,169 @@ mod tests {
             .permissions()
             .mode()
             & 0o777
+    }
+
+    /// Serves `router` over HTTPS on loopback and returns a `certmanager::Client`
+    /// trusting its self-signed certificate.
+    async fn fake_cert_manager(
+        router: axum::Router,
+    ) -> (
+        certmanager::Client,
+        tempfile::TempDir,
+        CancellationToken,
+        tokio::task::JoinHandle<eyre::Result<()>>,
+    ) {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let issued = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()])
+            .expect("a self-signed server certificate");
+
+        let paths = |name: &str| directory.path().join(name).display().to_string();
+        let (cert_path, key_path) = (paths("tls.crt"), paths("tls.key"));
+        std::fs::write(&cert_path, issued.cert.pem()).expect("the server certificate writes");
+        std::fs::write(&key_path, issued.signing_key.serialize_pem())
+            .expect("the server key writes");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a bound port");
+        let address = listener.local_addr().expect("the bound address");
+        let server_cancel = CancellationToken::new();
+        let tls_paths = TlsPaths {
+            certificate: cert_path.clone(),
+            key: key_path,
+        };
+        let serving = tokio::spawn({
+            let server_cancel = server_cancel.clone();
+            async move { server::serve(listener, &tls_paths, router, server_cancel).await }
+        });
+
+        let client = certmanager::Client::new(
+            &certmanager::Options {
+                url: format!("https://{address}"),
+                ca_path: cert_path,
+                ..certmanager::Options::default()
+            },
+            server_cancel.clone(),
+        )
+        .await
+        .expect("a client trusting the fake server");
+
+        (client, directory, server_cancel, serving)
+    }
+
+    #[tokio::test]
+    async fn self_issued_tls_cancels_an_in_flight_request() {
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let router = axum::Router::new().route(
+            "/v1/pki/cloud-cert",
+            axum::routing::post({
+                let arrived = Arc::clone(&arrived);
+                move || {
+                    let arrived = Arc::clone(&arrived);
+                    async move {
+                        arrived.notify_one();
+                        std::future::pending::<&'static str>().await
+                    }
+                }
+            }),
+        );
+
+        let (client, _dir, server_cancel, serving) = fake_cert_manager(router).await;
+        let cancel = CancellationToken::new();
+
+        let task = tokio::spawn({
+            let cancel = cancel.clone();
+            async move { self_issued_tls(&client, "sitemgr.example.com", &cancel).await }
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), arrived.notified())
+            .await
+            .expect("request reaches Cert Manager");
+        cancel.cancel();
+
+        let result = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("in-flight issuance cancels without waiting for REQUEST_TIMEOUT")
+            .expect("task joins")
+            .expect("cancellation returns cleanly");
+        assert!(result.is_none());
+
+        server_cancel.cancel();
+        let _ = serving.await;
+    }
+
+    #[tokio::test]
+    async fn self_issued_tls_prefers_cancellation_when_already_cancelled() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let router = axum::Router::new().route(
+            "/v1/pki/cloud-cert",
+            axum::routing::post({
+                let requests = Arc::clone(&requests);
+                move || {
+                    let requests = Arc::clone(&requests);
+                    async move {
+                        requests.fetch_add(1, Ordering::SeqCst);
+                        r#"{"key":"k","certificate":"c"}"#
+                    }
+                }
+            }),
+        );
+
+        let (client, _dir, server_cancel, serving) = fake_cert_manager(router).await;
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let result = self_issued_tls(&client, "sitemgr.example.com", &cancel)
+            .await
+            .expect("cancellation returns cleanly");
+        assert!(result.is_none());
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+
+        server_cancel.cancel();
+        serving.await.expect("server task").expect("clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn self_issued_tls_cancels_during_retry_backoff() {
+        let failed = Arc::new(tokio::sync::Notify::new());
+        let router = axum::Router::new().route(
+            "/v1/pki/cloud-cert",
+            axum::routing::post({
+                let failed = Arc::clone(&failed);
+                move || {
+                    let failed = Arc::clone(&failed);
+                    async move {
+                        failed.notify_one();
+                        (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            "temporary error",
+                        )
+                    }
+                }
+            }),
+        );
+
+        let (client, _dir, server_cancel, serving) = fake_cert_manager(router).await;
+        let cancel = CancellationToken::new();
+
+        let task = tokio::spawn({
+            let cancel = cancel.clone();
+            async move { self_issued_tls(&client, "sitemgr.example.com", &cancel).await }
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), failed.notified())
+            .await
+            .expect("first attempt reaches Cert Manager");
+        cancel.cancel();
+
+        let result = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("retry backoff cancels without waiting for CERTIFICATE_RETRY_INTERVAL")
+            .expect("task joins")
+            .expect("cancellation returns cleanly");
+        assert!(result.is_none());
+
+        server_cancel.cancel();
+        serving.await.expect("server task").expect("clean shutdown");
     }
 }

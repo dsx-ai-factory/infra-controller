@@ -31,7 +31,7 @@ hyper-util = { workspace = true, features = ["tokio"] }
 k8s-openapi = { workspace = true, features = ["latest"] }
 kube = { workspace = true, features = ["client", "rustls-tls", "aws-lc-rs"] }
 logfmt = { path = "../logfmt" }
-prometheus = { workspace = true }
+prometheus = { workspace = true, features = ["process"] }
 rand = { workspace = true }
 reqwest = { workspace = true, default-features = false, features = ["rustls"] }
 rustls = { workspace = true }

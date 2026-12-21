@@ -23,6 +23,7 @@ use crate::api::handler::system::System;
 use crate::authz::{self, Authorizer};
 use crate::middleware::metrics::RequestMetrics;
 use crate::middleware::{logger, metrics};
+use crate::server;
 
 /// Builds Site Manager's routes with their per-route middleware.
 ///
@@ -41,6 +42,7 @@ pub(crate) fn router(
         .route("/version", get(handler::system::version))
         .route("/metrics", get(handler::system::metrics))
         .with_state(system)
+        .route_layer(from_fn(server::deadline))
         .route_layer(from_fn_with_state(request_metrics.clone(), metrics::record));
 
     let mut site_routes = Router::new()
@@ -64,9 +66,12 @@ pub(crate) fn router(
         .route("/v1/sitecreds", post(handler::sitecreds::create))
         .with_state(site_creds);
 
+    // `deadline` sits inside `metrics::record` and `logger::logger` so a `503`
+    // timeout is still counted and logged on the request span.
     system_routes.merge(
         site_routes
             .merge(creds_routes)
+            .route_layer(from_fn(server::deadline))
             .route_layer(from_fn_with_state(request_metrics, metrics::record))
             .route_layer(from_fn(logger::logger)),
     )

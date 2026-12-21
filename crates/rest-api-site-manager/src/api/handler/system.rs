@@ -102,4 +102,22 @@ mod tests {
             "# HELP test_total A test counter.\n# TYPE test_total counter\ntest_total 1\n"
         );
     }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_default_registry_includes_process_series() {
+        let system = System {
+            version: "v1.2.3",
+            registry: prometheus::default_registry().clone(),
+        };
+
+        let response = metrics(State(system)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let scrape = String::from_utf8_lossy(&body);
+        assert!(
+            scrape.contains("process_resident_memory_bytes"),
+            "expected process_* series in default registry scrape:\n{scrape}"
+        );
+    }
 }

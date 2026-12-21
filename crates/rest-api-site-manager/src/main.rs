@@ -143,5 +143,6 @@ fn setup_tracing() -> eyre::Result<carbide_instrument::otlp_tracing::Tracing> {
         )
         .try_init()?;
 
+    tracing.report();
     Ok(tracing)
 }

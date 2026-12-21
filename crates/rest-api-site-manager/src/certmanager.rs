@@ -60,6 +60,12 @@ pub(crate) enum Error {
     /// Cert Manager answered with no body where one was required.
     #[error("certificate manager returned an empty response")]
     EmptyResponse,
+    /// Cert Manager answered with a body larger than [`MAX_RESPONSE_BYTES`].
+    #[error("certificate manager response exceeded {limit} bytes")]
+    ResponseTooLarge {
+        /// Maximum response size accepted, in bytes.
+        limit: usize,
+    },
     /// The reply did not deserialize into a [`Certificate`].
     #[error("decode certificate manager response: {0}")]
     Decode(String),
@@ -232,7 +238,9 @@ impl Client {
     }
 
     /// Sends `request` and returns its body. A status outside `200..=226` is an
-    /// error carrying the status and body; `204` returns `None`.
+    /// error carrying the status and a truncated body; `204` returns `None`.
+    /// A successful body larger than [`MAX_RESPONSE_BYTES`] fails with
+    /// [`Error::ResponseTooLarge`].
     async fn send(&self, request: reqwest::RequestBuilder) -> Result<Option<Vec<u8>>, Error> {
         let span = tracing::info_span!("cert-manager-client", otel.kind = "client");
         let response = request
@@ -248,7 +256,10 @@ impl Client {
             status.canonical_reason().unwrap_or_default()
         );
         if status.as_u16() < 200 || status.as_u16() > 226 {
-            let body = read_capped(response).await.unwrap_or_default();
+            let body = read_capped(response)
+                .await
+                .map(|body| body.bytes)
+                .unwrap_or_default();
             return Err(Error::Status {
                 status: status_line,
                 body: String::from_utf8_lossy(&body).into_owned(),
@@ -258,10 +269,15 @@ impl Client {
             return Ok(None);
         }
 
-        read_capped(response)
+        let body = read_capped(response)
             .await
-            .map(Some)
-            .map_err(|error| Error::Request(error.to_string()))
+            .map_err(|error| Error::Request(error.to_string()))?;
+        if body.truncated {
+            return Err(Error::ResponseTooLarge {
+                limit: MAX_RESPONSE_BYTES,
+            });
+        }
+        Ok(Some(body.bytes))
     }
 
     /// The client in use, which [`refresh_identity`] keeps current.
@@ -334,25 +350,52 @@ async fn refresh_identity(
     }
 }
 
-/// Reads at most [`MAX_RESPONSE_BYTES`] of `response`.
-async fn read_capped(mut response: reqwest::Response) -> reqwest::Result<Vec<u8>> {
-    let mut body = Vec::new();
+/// Result of reading a response body up to [`MAX_RESPONSE_BYTES`].
+struct CappedBody {
+    /// Bytes read, at most [`MAX_RESPONSE_BYTES`].
+    bytes: Vec<u8>,
+    /// Whether the response contained at least one byte beyond
+    /// [`MAX_RESPONSE_BYTES`].
+    truncated: bool,
+}
+
+/// Reads up to [`MAX_RESPONSE_BYTES`] of `response` and reports whether more
+/// bytes followed.
+///
+/// Reaching the limit does not stop immediately: subsequent chunks are read
+/// until either a non-empty chunk proves the body exceeded the limit or EOF
+/// confirms it ended right at the limit.
+async fn read_capped(mut response: reqwest::Response) -> reqwest::Result<CappedBody> {
+    let mut bytes = Vec::new();
+    let mut truncated = false;
     while let Some(chunk) = response.chunk().await? {
-        let remaining = MAX_RESPONSE_BYTES.saturating_sub(body.len());
-        if chunk.len() >= remaining {
-            body.extend_from_slice(&chunk[..remaining]);
+        if chunk.is_empty() {
+            continue;
+        }
+        let remaining = MAX_RESPONSE_BYTES.saturating_sub(bytes.len());
+        if remaining == 0 {
+            truncated = true;
             break;
         }
-        body.extend_from_slice(&chunk);
+        if chunk.len() > remaining {
+            bytes.extend_from_slice(&chunk[..remaining]);
+            truncated = true;
+            break;
+        }
+        bytes.extend_from_slice(&chunk);
     }
-    Ok(body)
+    Ok(CappedBody { bytes, truncated })
 }
 
 /// Checks that `url` is an HTTPS endpoint Site Manager will present its
 /// identity to, and returns it without a trailing slash.
 fn validated_endpoint(url: &str) -> Result<String, Error> {
     let parsed = reqwest::Url::parse(url).map_err(|error| Error::Endpoint(error.to_string()))?;
-    if parsed.scheme() != "https" || !parsed.has_host() || !parsed.username().is_empty() {
+    if parsed.scheme() != "https"
+        || !parsed.has_host()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
         return Err(Error::Endpoint(
             "must use HTTPS with a host and without user information".to_string(),
         ));
@@ -535,6 +578,7 @@ mod tests {
             "refused, because credentials ride on these requests" {
                 "http://nico-rest-cert-manager:8000" => Fails,
                 "https://user:pass@nico-rest-cert-manager:8000" => Fails,
+                "https://:pass@nico-rest-cert-manager:8000" => Fails,
                 "nico-rest-cert-manager:8000" => Fails,
                 "" => Fails,
             }
@@ -588,5 +632,246 @@ mod tests {
             serving,
             serde_json::json!({ "name": "sitemgr.forge.nvidia.com", "ttl": 8760 })
         );
+    }
+
+    /// Serves `router` over HTTPS on loopback and returns a [`Client`] trusting
+    /// its self-signed certificate.
+    async fn fake_cert_manager(
+        router: axum::Router,
+    ) -> (
+        Client,
+        TempDir,
+        CancellationToken,
+        tokio::task::JoinHandle<eyre::Result<()>>,
+    ) {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let issued = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()])
+            .expect("a self-signed server certificate");
+
+        let paths = |name: &str| directory.path().join(name).display().to_string();
+        let (cert_path, key_path) = (paths("tls.crt"), paths("tls.key"));
+        std::fs::write(&cert_path, issued.cert.pem()).expect("the server certificate writes");
+        std::fs::write(&key_path, issued.signing_key.serialize_pem())
+            .expect("the server key writes");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a bound port");
+        let address = listener.local_addr().expect("the bound address");
+        let cancel = CancellationToken::new();
+        let tls_paths = crate::cli::TlsPaths {
+            certificate: cert_path.clone(),
+            key: key_path,
+        };
+        let serving = tokio::spawn({
+            let cancel = cancel.clone();
+            async move { crate::server::serve(listener, &tls_paths, router, cancel).await }
+        });
+
+        let client = Client::new(
+            &Options {
+                url: format!("https://{address}"),
+                ca_path: cert_path,
+                ..Options::default()
+            },
+            cancel.clone(),
+        )
+        .await
+        .expect("a client trusting the fake server");
+
+        (client, directory, cancel, serving)
+    }
+
+    /// Builds a chunked HTTP response from `chunks` with `status`.
+    fn chunked_response(
+        status: axum::http::StatusCode,
+        chunks: Vec<Vec<u8>>,
+    ) -> axum::response::Response {
+        let stream = futures_util::stream::iter(
+            chunks
+                .into_iter()
+                .map(|chunk| Ok::<_, std::io::Error>(axum::body::Bytes::from(chunk))),
+        );
+        axum::response::Response::builder()
+            .status(status)
+            .body(axum::body::Body::from_stream(stream))
+            .expect("a valid response")
+    }
+
+    /// Builds a JSON [`Certificate`] body whose length is `target_len`.
+    fn certificate_json_of_len(target_len: usize) -> Vec<u8> {
+        let prefix = r#"{"key":"k","certificate":""#;
+        let suffix = r#""}"#;
+        let fill = target_len
+            .checked_sub(prefix.len() + suffix.len())
+            .expect("target_len accommodates the JSON envelope");
+        let mut body = Vec::with_capacity(target_len);
+        body.extend_from_slice(prefix.as_bytes());
+        body.resize(prefix.len() + fill, b'c');
+        body.extend_from_slice(suffix.as_bytes());
+        assert_eq!(body.len(), target_len);
+        body
+    }
+
+    #[tokio::test]
+    async fn successful_responses_at_the_limit_succeed_after_eof() {
+        let ca_exact = vec![b'a'; MAX_RESPONSE_BYTES];
+        let cert_exact = certificate_json_of_len(MAX_RESPONSE_BYTES);
+        let expected_cert_len = cert_exact.len() - r#"{"key":"k","certificate":""}"#.len();
+
+        let router = axum::Router::new()
+            .route(
+                "/v1/pki/ca/pem",
+                axum::routing::get({
+                    let ca_exact = ca_exact.clone();
+                    move || {
+                        let first = ca_exact[..MAX_RESPONSE_BYTES / 2].to_vec();
+                        let second = ca_exact[MAX_RESPONSE_BYTES / 2..].to_vec();
+                        async move {
+                            // Empty chunk before EOF must not be mistaken for overflow.
+                            chunked_response(
+                                axum::http::StatusCode::OK,
+                                vec![first, second, Vec::new()],
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/pki/cloud-cert",
+                axum::routing::post({
+                    let cert_exact = cert_exact.clone();
+                    move || {
+                        let body = cert_exact.clone();
+                        async move { chunked_response(axum::http::StatusCode::OK, vec![body]) }
+                    }
+                }),
+            );
+
+        let (client, _dir, cancel, serving) = fake_cert_manager(router).await;
+
+        let ca = client
+            .get_ca()
+            .await
+            .expect("a CA body at the exact limit succeeds after EOF");
+        assert_eq!(ca.len(), MAX_RESPONSE_BYTES);
+
+        let cert = client
+            .issue_certificate("client", "site-uuid", 24)
+            .await
+            .expect("a certificate body at the exact limit succeeds after EOF");
+        assert_eq!(cert.key, "k");
+        assert_eq!(cert.certificate.len(), expected_cert_len);
+
+        cancel.cancel();
+        serving.await.expect("server task").expect("clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn successful_responses_over_the_limit_fail_with_size_error() {
+        let cert_oversized = certificate_json_of_len(MAX_RESPONSE_BYTES + 1);
+        let router = axum::Router::new()
+            .route(
+                "/v1/pki/ca/pem",
+                axum::routing::get(|| async {
+                    // Exact limit in the first chunk, one extra byte in a later chunk
+                    // (after an empty chunk) to prove EOF is required.
+                    chunked_response(
+                        axum::http::StatusCode::OK,
+                        vec![vec![b'a'; MAX_RESPONSE_BYTES], Vec::new(), vec![b'b']],
+                    )
+                }),
+            )
+            .route(
+                "/v1/pki/cloud-cert",
+                axum::routing::post(move || {
+                    let body = cert_oversized.clone();
+                    async move { chunked_response(axum::http::StatusCode::OK, vec![body]) }
+                }),
+            );
+
+        let (client, _dir, cancel, serving) = fake_cert_manager(router).await;
+
+        let ca_err = client
+            .get_ca()
+            .await
+            .expect_err("a CA body exceeding the limit must fail");
+        assert!(
+            matches!(ca_err, Error::ResponseTooLarge { limit } if limit == MAX_RESPONSE_BYTES),
+            "expected ResponseTooLarge, got: {ca_err:?}"
+        );
+
+        let cert_err = client
+            .issue_certificate("client", "site-uuid", 24)
+            .await
+            .expect_err("a certificate body exceeding the limit must fail");
+        assert!(
+            matches!(cert_err, Error::ResponseTooLarge { limit } if limit == MAX_RESPONSE_BYTES),
+            "expected ResponseTooLarge, got: {cert_err:?}"
+        );
+
+        cancel.cancel();
+        serving.await.expect("server task").expect("clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn error_responses_over_the_limit_keep_truncated_diagnostics() {
+        let diagnostic = "upstream failure: ";
+        let mut oversized = Vec::with_capacity(MAX_RESPONSE_BYTES + 64);
+        oversized.extend_from_slice(diagnostic.as_bytes());
+        oversized.resize(MAX_RESPONSE_BYTES + 64, b'x');
+
+        let router = axum::Router::new()
+            .route(
+                "/v1/pki/ca/pem",
+                axum::routing::get({
+                    let oversized = oversized.clone();
+                    move || {
+                        let body = oversized.clone();
+                        async move {
+                            chunked_response(
+                                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                vec![body],
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/pki/cloud-cert",
+                axum::routing::post(move || {
+                    let body = oversized.clone();
+                    async move {
+                        chunked_response(
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            vec![
+                                body[..MAX_RESPONSE_BYTES].to_vec(),
+                                body[MAX_RESPONSE_BYTES..].to_vec(),
+                            ],
+                        )
+                    }
+                }),
+            );
+
+        let (client, _dir, cancel, serving) = fake_cert_manager(router).await;
+
+        for result in [
+            client.get_ca().await.map(|_| ()),
+            client
+                .issue_certificate("client", "site-uuid", 24)
+                .await
+                .map(|_| ()),
+        ] {
+            let err = result.expect_err("500 response must fail with Error::Status");
+            match err {
+                Error::Status { status, body } => {
+                    assert_eq!(status, "500 Internal Server Error");
+                    assert_eq!(body.len(), MAX_RESPONSE_BYTES);
+                    assert!(body.starts_with(diagnostic));
+                }
+                other => panic!("expected Error::Status with truncated body, got: {other:?}"),
+            }
+        }
+
+        cancel.cancel();
+        serving.await.expect("server task").expect("clean shutdown");
     }
 }

@@ -790,3 +790,136 @@ async fn an_answered_site_request_is_counted_under_its_request_path() {
     );
     assert!(scrape.contains(&expected), "{scrape}");
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_deadline_timeout_is_counted_and_logged_while_unmatched_paths_are_not_counted() {
+    use std::io::Write;
+
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    #[derive(Clone, Default)]
+    struct BufferWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for BufferWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .expect("log buffer lock")
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let directory = tempfile::tempdir().expect("a temporary directory");
+    let stalling_kube = kube::Client::new(
+        tower::service_fn(|_request: Request<kube::client::Body>| async {
+            std::future::pending::<Result<Response<kube::client::Body>, std::convert::Infallible>>()
+                .await
+        }),
+        NAMESPACE,
+    );
+    let sites = kube::Api::namespaced_with(stalling_kube, NAMESPACE, &crds::api_resource());
+    let registry = Registry::new();
+    let request_metrics =
+        RequestMetrics::register("test", &registry).expect("a fresh registry is empty");
+    let routes = super::router(
+        System {
+            version: "v0.0.0-test",
+            registry,
+        },
+        Sites {
+            api: sites.clone(),
+            otp_validity: Duration::from_secs(24 * 3600),
+        },
+        SiteCreds {
+            sites,
+            cert_manager: Arc::new(unreachable_cert_manager(directory.path()).await),
+        },
+        request_metrics,
+        None,
+    );
+    let app = server::app(routes).layer(axum::Extension(ConnectInfo(
+        "127.0.0.1:54321"
+            .parse::<SocketAddr>()
+            .expect("a literal socket address"),
+    )));
+
+    let logs = BufferWriter::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::registry().with(
+        logfmt::layer().with_writer(Arc::new(move || Box::new(writer.clone()) as Box<dyn Write>)),
+    );
+
+    let site_path = format!("/v1/site/{SITE_UUID}");
+    let (status, body) = call(
+        app.clone(),
+        Request::get(&site_path)
+            .body(Body::empty())
+            .expect("a literal request"),
+    )
+    .with_subscriber(subscriber)
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        body,
+        json!({ "source": "", "message": "Service Unavailable", "data": null })
+    );
+
+    let (not_found_status, _) = call(
+        app.clone(),
+        Request::get("/does-not-exist")
+            .body(Body::empty())
+            .expect("a literal request"),
+    )
+    .await;
+    assert_eq!(not_found_status, StatusCode::NOT_FOUND);
+
+    let (_, scrape) = call(
+        app,
+        Request::get("/metrics")
+            .body(Body::empty())
+            .expect("a literal request"),
+    )
+    .await;
+    let scrape = scrape.as_str().expect("the scrape is text");
+
+    let expected_total = format!(
+        r#"test_http_requests_total{{method="GET",path="{site_path}",status_code="503"}} 1"#
+    );
+    let expected_counts = format!(
+        r#"test_http_request_counts{{method="GET",path="{site_path}",status_code="503"}} 1"#
+    );
+    assert!(scrape.contains(&expected_total), "{scrape}");
+    assert!(scrape.contains(&expected_counts), "{scrape}");
+    assert!(!scrape.contains("/does-not-exist"), "{scrape}");
+
+    let captured = String::from_utf8(logs.0.lock().expect("log buffer lock").clone())
+        .expect("logfmt writes UTF-8");
+    let request_event = captured
+        .lines()
+        .find(|line| line.contains(r#"msg="HTTP request""#))
+        .unwrap_or_else(|| panic!("expected HTTP request log line in:\n{captured}"));
+    assert!(request_event.contains("level=ERROR"), "{request_event}");
+
+    let request_span = captured
+        .lines()
+        .find(|line| line.contains("level=SPAN") && line.contains("name=request"))
+        .unwrap_or_else(|| panic!("expected request span log line in:\n{captured}"));
+    assert!(
+        request_span.contains("response_status=503"),
+        "{request_span}"
+    );
+    assert!(
+        request_span.contains("latency_milliseconds="),
+        "{request_span}"
+    );
+    assert!(
+        request_span.contains(&format!("request_path={site_path}")),
+        "{request_span}"
+    );
+}

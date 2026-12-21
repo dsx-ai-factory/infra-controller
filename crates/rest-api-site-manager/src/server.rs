@@ -86,16 +86,16 @@ impl std::ops::Deref for PeerCertificates {
     }
 }
 
-/// Wraps `routes` in the limits and the error envelope every request shares.
+/// Wraps `routes` in the body limit and error envelope every request shares.
 ///
 /// Listed innermost first, so the envelope applied last is the one that wraps
 /// the rest. It has to see the replies the layers under it produce, so a
-/// rejected body or an expired deadline is answered in the same JSON shape a
-/// handler would have used.
+/// rejected route or an oversized body is answered in the same JSON shape a
+/// handler would have used. These stay outside the metrics/logging layers
+/// on purpose, as they do not alter request/response behavior directly.
 pub(crate) fn app(routes: Router) -> Router {
     routes
         .layer(DefaultBodyLimit::max(REQUEST_BODY_LIMIT))
-        .layer(from_fn(deadline))
         .layer(from_fn(error::envelope))
 }
 
@@ -363,7 +363,9 @@ impl ClientCertVerifier for RequestClientCertificate {
 ///
 /// Dropping the handler's future cancels the Kubernetes and Cert Manager calls
 /// it was waiting on, so a stalled dependency cannot accumulate requests.
-async fn deadline(request: Request, next: Next) -> Response {
+/// Installed inside [`crate::api::router`] so timed-out requests still record
+/// metrics and emit their `"HTTP request"` log line.
+pub(crate) async fn deadline(request: Request, next: Next) -> Response {
     match tokio::time::timeout(REQUEST_DEADLINE, next.run(request)).await {
         Ok(response) => response,
         Err(_) => {
@@ -404,7 +406,8 @@ mod tests {
                     tokio::time::sleep(Duration::from_secs(3600)).await;
                     "never"
                 }),
-            ))
+            )
+            .route_layer(from_fn(deadline)))
     }
 
     async fn json_body(response: Response) -> serde_json::Value {
