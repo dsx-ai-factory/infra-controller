@@ -40,7 +40,7 @@ use crate::fabric_manager::{
     observed_primary_switch, persist_fabric_manager_statuses, persist_primary_switch,
     switch_endpoint_from_firmware_device, validate_switch_inventory_for_nmx_cluster,
 };
-use crate::firmware::{Outcome, error, generic, member_targets, rack_profile, transition};
+use crate::firmware::{Outcome, domain_profile, error, generic, member_targets, transition};
 use crate::maintenance::domain_scope;
 use crate::{NvLinkDomainStateHandlerContext, NvLinkDomainStateHandlerServices};
 
@@ -79,7 +79,7 @@ pub(crate) async fn handle_configure_nmx_cluster(
     let Some(component_manager) = ctx.services.component_manager.clone() else {
         return Ok(error("component manager not configured"));
     };
-    let profile = rack_profile(&rack, ctx.services).await?;
+    let profile = domain_profile(&state.domain, ctx.services).await?;
     let nmx = Nmx {
         state,
         rack_id: &rack,
@@ -228,7 +228,7 @@ impl Nmx<'_> {
         purpose: &str,
     ) -> StateHandlerOutcome<model::nvlink_domain::NvLinkDomainState> {
         error(format!(
-            "rack {} profile is missing or unknown; cannot {purpose}",
+            "domain rack profile is missing or unknown; cannot {purpose} on rack {}",
             self.rack_id
         ))
     }
@@ -499,7 +499,7 @@ impl Nmx<'_> {
         };
 
         let mut txn = self.services.db_pool.txn_begin().await?;
-        db::nvlink_domain::lifecycle::lock_snapshot(&mut txn, self.state)
+        db::nvlink_domain::lifecycle::lock_controller_state(&mut txn, self.state)
             .await?
             .check_applied()?;
         if let Err(cause) =

@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	validation "github.com/go-ozzo/ozzo-validation/v4"
 	validationis "github.com/go-ozzo/ozzo-validation/v4/is"
@@ -51,7 +52,8 @@ func (r *APIBatchUpdateNVLinkDomainPowerStateRequest) Validate() error {
 }
 
 // APINVLinkDomainFirmwareUpdateRequest updates firmware on one NVLink Domain. It
-// omits tray sub-target selection because an NVLink Domain resolves to whole racks.
+// omits tray sub-target selection because an NVLink Domain resolves to its
+// member trays.
 type APINVLinkDomainFirmwareUpdateRequest struct {
 	SiteID string `json:"siteId"`
 	// Version is the target firmware version. When nil or empty, the operation
@@ -170,21 +172,28 @@ func NVLinkDomainTargetSpec(nvLinkDomainIDs []string) *flowv1.OperationTargetSpe
 
 // APINVLinkDomainGetRequest selects the Site for a domain read.
 type APINVLinkDomainGetRequest struct {
-	SiteID            string `query:"siteId"`
-	IncludeComponents bool   `query:"includeComponents"`
+	SiteID string `query:"siteId"`
 }
 
 func (r *APINVLinkDomainGetRequest) Validate() error {
 	return validation.ValidateStruct(r, validation.Field(&r.SiteID, validation.Required, validationis.UUID))
 }
 
+// APINVLinkDomainDeleteRequest selects the Site for a domain deletion.
+type APINVLinkDomainDeleteRequest struct {
+	SiteID string `query:"siteId"`
+}
+
+func (r *APINVLinkDomainDeleteRequest) Validate() error {
+	return validation.ValidateStruct(r, validation.Field(&r.SiteID, validation.Required, validationis.UUID))
+}
+
 type APINVLinkDomainGetAllRequest struct {
-	IncludeComponents bool     `query:"includeComponents"`
-	SiteID            string   `query:"siteId"`
-	Name              []string `query:"name"`
-	PageNumber        string   `query:"pageNumber"`
-	PageSize          string   `query:"pageSize"`
-	OrderBy           string   `query:"orderBy"`
+	SiteID     string   `query:"siteId"`
+	Name       []string `query:"name"`
+	PageNumber string   `query:"pageNumber"`
+	PageSize   string   `query:"pageSize"`
+	OrderBy    string   `query:"orderBy"`
 }
 
 func (r *APINVLinkDomainGetAllRequest) Validate() error {
@@ -200,28 +209,36 @@ func (r *APINVLinkDomainGetAllRequest) ToQueryInfo() *flowv1.StringQueryInfo {
 
 func (r *APINVLinkDomainGetAllRequest) QueryValues() url.Values {
 	v := url.Values{"siteId": {r.SiteID}, "pageNumber": {r.PageNumber}, "pageSize": {r.PageSize}, "orderBy": {r.OrderBy}}
-	if r.IncludeComponents {
-		v.Set("includeComponents", "true")
-	}
 	for _, name := range r.Name {
 		v.Add("name", name)
 	}
 	return v
 }
 
-// APINVLinkDomain is the NVLink domain inventory response.
+// APINVLinkDomain is the NVLink domain response.
 type APINVLinkDomain struct {
-	ID              string              `json:"id"`
-	RackGroupID     string              `json:"rackGroupId"`
-	NMXCClusterID   *string             `json:"nmxcClusterId"`
-	Name            string              `json:"name"`
-	Topology        *string             `json:"topology"`
-	OperationStatus string              `json:"operationStatus"`
-	Components      []*APIRackComponent `json:"components"`
+	ID                  string                   `json:"id"`
+	RackGroupID         string                   `json:"rackGroupId"`
+	NMXCClusterID       *string                  `json:"nmxcClusterId"`
+	Name                string                   `json:"name"`
+	Topology            *string                  `json:"topology"`
+	OperationStatus     string                   `json:"operationStatus"`
+	LifecycleState      *string                  `json:"lifecycleState"`
+	LifecycleError      *string                  `json:"lifecycleError"`
+	DeletionRequestedAt *time.Time               `json:"deletionRequestedAt"`
+	Members             []*APINVLinkDomainMember `json:"members"`
+}
+
+// APINVLinkDomainMember is a declared tray position and the tray discovered at it.
+type APINVLinkDomainMember struct {
+	RackIndex     uint32  `json:"rackIndex"`
+	SlotIndex     uint32  `json:"slotIndex"`
+	ComponentType string  `json:"componentType"`
+	ComponentID   *string `json:"componentId"`
 }
 
 // FromProto converts Flow domain inventory into the REST response.
-func (d *APINVLinkDomain) FromProto(r *flowv1.NVLinkDomain, includeComponents bool) {
+func (d *APINVLinkDomain) FromProto(r *flowv1.NVLinkDomain) {
 	if r == nil {
 		return
 	}
@@ -231,23 +248,30 @@ func (d *APINVLinkDomain) FromProto(r *flowv1.NVLinkDomain, includeComponents bo
 	d.Name = r.GetName()
 	d.Topology = r.Topology
 	d.OperationStatus = enumOr(ProtoToAPIPhaseName, r.GetOperationStatus(), "Unknown")
-	d.Components = nil
-	if includeComponents {
-		d.Components = make([]*APIRackComponent, 0, len(r.GetComponents()))
-		for _, component := range r.GetComponents() {
-			converted := &APIRackComponent{}
-			converted.FromProto(component)
-			d.Components = append(d.Components, converted)
-		}
+	d.LifecycleState = r.LifecycleState
+	d.LifecycleError = r.LifecycleError
+	d.DeletionRequestedAt = nil
+	if r.GetDeletionRequestedAt() != nil {
+		deletionRequestedAt := r.GetDeletionRequestedAt().AsTime()
+		d.DeletionRequestedAt = &deletionRequestedAt
+	}
+	d.Members = make([]*APINVLinkDomainMember, 0, len(r.GetMembers()))
+	for _, member := range r.GetMembers() {
+		d.Members = append(d.Members, &APINVLinkDomainMember{
+			RackIndex:     member.GetRackIndex(),
+			SlotIndex:     member.GetSlotIndex(),
+			ComponentType: member.GetComponentType(),
+			ComponentID:   member.ComponentId,
+		})
 	}
 }
 
 // NewAPINVLinkDomain creates an API domain from Flow domain inventory.
-func NewAPINVLinkDomain(r *flowv1.NVLinkDomain, includeComponents bool) *APINVLinkDomain {
+func NewAPINVLinkDomain(r *flowv1.NVLinkDomain) *APINVLinkDomain {
 	if r == nil {
 		return nil
 	}
 	d := &APINVLinkDomain{}
-	d.FromProto(r, includeComponents)
+	d.FromProto(r)
 	return d
 }

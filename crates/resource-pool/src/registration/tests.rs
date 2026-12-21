@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use super::{
     PreparedRegistration, RegistrationError, accepted, define, latest_accepted, prepare,
-    read_accepted_definition, resume,
+    read_accepted_definition, resume, verify_provider_identity,
 };
 use crate::grpc::test_server::{Fault, FaultProvider, Gate, TestServer, bounded, pool, provider};
 use crate::grpc::{GrpcResourcePoolBackend, GrpcResourcePoolError};
@@ -377,6 +377,28 @@ async fn lost_define_reply_resumes_saved_bytes_after_client_restart(
         Err(RegistrationError::Conflict)
     ));
     assert_eq!(harness.latest().await, pending);
+
+    // A pending request rejects a different provider kind before Describe or Define.
+    let mismatched_provider = FaultProvider::new(provider(), Fault::None);
+    let mismatched = ResourcePoolProvider::in_process(
+        ResourcePoolBackendKind::Postgres,
+        mismatched_provider.clone(),
+    )?;
+    assert!(matches!(
+        resume(&harness.database, &mismatched, &harness.binding, 1).await,
+        Err(RegistrationError::Invalid(
+            "provider backend differs from the saved binding"
+        ))
+    ));
+    assert_eq!(harness.latest().await, pending);
+    assert_eq!(mismatched_provider.describe_calls.load(Ordering::SeqCst), 0);
+    assert!(
+        mismatched_provider
+            .define_requests
+            .lock()
+            .expect("definition requests lock")
+            .is_empty()
+    );
 
     harness.backend = GrpcResourcePoolBackend::new(harness.server.endpoint.clone(), None)?;
     assert_eq!(
@@ -850,6 +872,17 @@ async fn invalid_registration_input_never_saves_or_defines(database: PgPool) -> 
             ..defaults.clone()
         },
         Case {
+            name: "provider-backend-kind",
+            backend_kind: ResourcePoolBackendKind::Postgres,
+            check: |error| {
+                matches!(
+                    error,
+                    RegistrationError::Invalid("provider backend differs from the saved binding")
+                )
+            },
+            ..defaults.clone()
+        },
+        Case {
             name: "empty-eligibility",
             change: |_, eligibility| eligibility.entries.clear(),
             ..defaults.clone()
@@ -977,15 +1010,15 @@ fn preparation_obeys_the_encoded_message_limit() {
                 assert!(!saved.accepted);
             }
             Err(RegistrationError::Invalid(reason)) if size > MAX_MESSAGE_BYTES => {
-                assert_eq!(reason, "definition exceeds the gRPC message size limit");
+                assert_eq!(reason, "definition exceeds the provider message size limit");
             }
             _ => panic!("unexpected preparation outcome for an encoded length of {size}"),
         }
     }
 }
 
-/// Recovery rejects both undecodable bytes and a decoded request belonging to
-/// another binding without altering the corrupt evidence or calling the provider.
+/// Startup verification and replay reject undecodable bytes and a request for
+/// another binding before contacting the provider or changing the saved row.
 #[carbide_macros::sqlx_test]
 async fn corrupt_saved_requests_are_not_replayed(database: PgPool) -> TestResult {
     let harness = Harness::new(database, Fault::None).await;
@@ -1028,6 +1061,22 @@ async fn corrupt_saved_requests_are_not_replayed(database: PgPool) -> TestResult
         sqlx::query("UPDATE resource_pool_registration SET request = $1 WHERE binding_id = $2 AND revision = 1")
             .bind(&case.request).bind(harness.binding.binding_id)
             .execute(&harness.database).await?;
+        let saved = harness.latest().await;
+        let describes = harness.provider.describe_calls.load(Ordering::SeqCst);
+        let error = bounded(verify_provider_identity(
+            &harness.backend,
+            &harness.binding,
+            Some(&saved),
+        ))
+        .await
+        .expect_err(case.name);
+        assert!((case.check)(&error), "{}: {error:?}", case.name);
+        assert_eq!(
+            harness.provider.describe_calls.load(Ordering::SeqCst),
+            describes,
+            "{}",
+            case.name
+        );
         let error = bounded(resume(
             &harness.database,
             &harness.backend,

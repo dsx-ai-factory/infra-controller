@@ -631,23 +631,23 @@ pub async fn allocate(
             // skipped (e.g. a v6 prefix on a v4-only host).
             let mut all_addresses = Vec::new();
             for prefix in &segment.prefixes {
-                match iface.assign_ips_from((machine, prefix)) {
-                    Ok(mut assigned) => all_addresses.append(&mut assigned),
-                    Err(DatabaseError::InvalidConfiguration(
-                        ConfigValidationError::NetworkSegmentUnavailableOnHost,
-                    )) => {
-                        tracing::debug!(
-                            network_segment_id = %segment.id,
-                            prefix = %prefix.prefix,
-                            "Host has no address in this prefix, skipping.",
-                        );
-                    }
-                    Err(e) => return Err(e),
+                let mut assigned = iface.assign_ips_from((machine, prefix))?;
+                if assigned.is_empty() {
+                    tracing::debug!(
+                        machine_id = %machine.id,
+                        network_segment_id = %segment.id,
+                        prefix = %prefix.prefix,
+                        "Host has no address in this prefix, skipping.",
+                    );
                 }
+                all_addresses.append(&mut assigned);
             }
             if all_addresses.is_empty() {
                 return Err(DatabaseError::InvalidConfiguration(
-                    ConfigValidationError::NetworkSegmentUnavailableOnHost,
+                    ConfigValidationError::NetworkSegmentUnavailableOnHost {
+                        machine_id: machine.id.into(),
+                        segment_id: segment.id,
+                    },
                 ));
             }
             all_addresses
@@ -856,9 +856,7 @@ impl<ID: MachineIdSubtypeTrait> AssignIpsFrom<(&Machine<ID>, &NetworkPrefix)>
 
         let Some(inband_host_interface) = host_interfaces_in_instance_segment.into_iter().next()
         else {
-            return Err(DatabaseError::InvalidConfiguration(
-                ConfigValidationError::NetworkSegmentUnavailableOnHost,
-            ));
+            return Ok(Vec::new());
         };
 
         let matching_addresses = inband_host_interface
@@ -877,9 +875,7 @@ impl<ID: MachineIdSubtypeTrait> AssignIpsFrom<(&Machine<ID>, &NetworkPrefix)>
         }
 
         let Some(address) = matching_addresses.into_iter().next() else {
-            return Err(DatabaseError::InvalidConfiguration(
-                ConfigValidationError::NetworkSegmentUnavailableOnHost,
-            ));
+            return Ok(Vec::new());
         };
 
         let assigned_address = IpNetwork::new(address, network_prefix.prefix.prefix())?;

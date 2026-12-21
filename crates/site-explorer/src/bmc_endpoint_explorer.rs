@@ -16,12 +16,9 @@
  */
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::sync::Arc;
 
 use bmc_backend::redfish_vendor;
-use bmc_explorer::Product;
 use bmc_platform::{LockdownDesiredState, NicMode, PowerState, ResetType};
 use bmc_runtime::DriverConnector;
 use carbide_hw_identification::host_serial::HostSerialRules;
@@ -30,15 +27,10 @@ use carbide_network::ip::IpAddressFamily;
 use carbide_redfish::boot_interface::BootInterfaceTarget;
 use carbide_redfish::libredfish::DirectRedfishPool;
 use carbide_redfish::nv_redfish::NvRedfishClientPool;
-use carbide_secrets::credentials::{
-    BmcCredentialType, CredentialKey, CredentialManager, Credentials, DpfBmcRotationCandidate,
-};
-use db::TransactionVending as _;
-use db::work_lock_manager::WorkLockManagerHandle;
-use futures_util::future::BoxFuture;
+use carbide_secrets::credentials::{CredentialManager, Credentials};
 use libredfish::model::service_root::RedfishVendor;
 use mac_address::MacAddress;
-use model::expected_entity::{BmcCredentialsData, ExpectedEntity};
+use model::expected_entity::ExpectedEntity;
 use model::machine::MachineInterfaceSnapshot;
 use model::site_explorer::{
     BlueFieldOperatingMode, EndpointExplorationError, EndpointExplorationReport, LockdownStatus,
@@ -48,54 +40,18 @@ use sqlx::PgPool;
 use super::credentials::{CredentialClient, get_bmc_root_credential_key};
 use super::redfish::{BmcAccess, EstablishedBmc, ProxiedPools, RedfishClient};
 use super::{
-    AuthenticatedBmc, EndpointCredentials, EndpointExplorer, PlannedBmcRootCredentials,
-    SiteWideBmcPassword,
+    AuthenticatedBmc, BmcCredentialReconciler, EndpointCredentials, EndpointExplorer,
+    PlannedBmcRootCredentials, SiteWideBmcPassword,
 };
-
-const BMC_AUTH_RETRY_DURATION: Duration = Duration::from_secs(3);
-
-/// The production DPF SDK checks that the previously managed resources are gone.
-pub type DpfBmcRecoveryDrainCheck =
-    dyn Fn(String, String) -> BoxFuture<'static, Result<bool, String>> + Send + Sync;
-
-/// The site explorer moved a device's BMC root password onto the site-wide
-/// credential during ingestion (or failed to). Rotations are infrequent and
-/// security-relevant: the counter is the audit signal by outcome, and the log
-/// line carries the device address plus the error when one occurred.
-#[derive(carbide_instrument::Event)]
-#[event(
-    event_name = "bmc_password_rotation_finished",
-    metric_name = "carbide_site_explorer_bmc_password_rotations_total",
-    component = "site-explorer",
-    log = info,
-    metric = counter,
-    message = "BMC root password rotation finished",
-    describe = "Number of BMC root password rotations onto the site-wide credential, by \
-                outcome"
-)]
-struct BmcPasswordRotationFinished {
-    #[label]
-    outcome: carbide_instrument::Outcome,
-    #[context]
-    bmc_ip_address: SocketAddr,
-    /// The device's stable identity (it keys the vault credential entry).
-    #[context]
-    bmc_mac_address: MacAddress,
-    #[context]
-    vendor: RedfishVendor,
-    /// The rotation failure, when there was one; empty on success.
-    #[context]
-    error: String,
-}
 
 /// Credential resolution plus authenticated Redfish/IPMI access. Owns the
 /// [`AuthenticatedBmc`] implementation, so BMC admin ops live here rather than
 /// on the explorer.
 #[derive(Clone)]
 pub struct AuthenticatedBmcClient {
-    redfish_client: RedfishClient,
+    pub(super) redfish_client: RedfishClient,
     ipmi_tool: Arc<dyn IPMITool>,
-    credential_client: CredentialClient,
+    pub(super) credential_client: CredentialClient,
 }
 
 impl AuthenticatedBmcClient {
@@ -135,36 +91,28 @@ impl AuthenticatedBmcClient {
 
 /// An `EndpointExplorer` which uses redfish APIs to query the endpoint
 pub struct BmcEndpointExplorer {
-    instrumentation: carbide_instrument::Instrumentation,
+    credential_reconciler: Option<BmcCredentialReconciler>,
     bmc_client: Arc<AuthenticatedBmcClient>,
     /// Whether nv-redfish reports include drive firmware inventory entries.
     explore_drive_firmware: bool,
     host_serial_rules: HostSerialRules,
-    dpf_per_dpu_bmc_credentials: AtomicBool,
-    dpf_recovery: OnceLock<(WorkLockManagerHandle, Box<DpfBmcRecoveryDrainCheck>)>,
-    /// Used to record per-device BMC rotation convergence at the moment the
-    /// device is moved onto the site-wide BMC root (see
-    /// [`Self::set_bmc_root_credentials`]). `None` only for the standalone
-    /// `bmc-explorer-cli` debug tool, which runs against an in-memory credential
-    /// store and no database; in that case the rotation bookkeeping is skipped.
+    /// Checks DPF ownership before probing. The standalone debug tool has no database.
     database_connection: Option<PgPool>,
 }
 
 impl BmcEndpointExplorer {
-    /// Builds an explorer over the shared authenticated BMC client and supplied
-    /// Event instrumentation. Retain its provider while the explorer runs.
+    /// Builds an explorer with optional credential setup. Without a reconciler,
+    /// exploration requires existing BMC credentials.
     pub fn new(
         bmc_client: Arc<AuthenticatedBmcClient>,
         database_connection: Option<PgPool>,
-        instrumentation: carbide_instrument::Instrumentation,
+        credential_reconciler: Option<BmcCredentialReconciler>,
     ) -> Self {
         Self {
-            instrumentation,
+            credential_reconciler,
             bmc_client,
             explore_drive_firmware: false,
             host_serial_rules: HostSerialRules::default(),
-            dpf_per_dpu_bmc_credentials: AtomicBool::new(false),
-            dpf_recovery: OnceLock::new(),
             database_connection,
         }
     }
@@ -184,369 +132,9 @@ impl BmcEndpointExplorer {
     /// Set the startup-cached DPF capability before exploration starts. When enabled, DPF
     /// owns BF4 service-account passwords and ingestion leaves that account unchanged.
     pub fn set_dpf_per_dpu_bmc_credentials(&self, enabled: bool) {
-        self.dpf_per_dpu_bmc_credentials
-            .store(enabled, Ordering::Relaxed);
-    }
-
-    /// Set before exploration starts. Needed when force-delete did not drain DPF.
-    pub fn set_dpf_recovery(
-        &self,
-        lock_manager: WorkLockManagerHandle,
-        check: Box<DpfBmcRecoveryDrainCheck>,
-    ) {
-        self.dpf_recovery.get_or_init(|| (lock_manager, check));
-    }
-
-    /// Restore the credential of a force-deleted DPU before normal exploration.
-    /// The deletion transaction detaches the row by BMC MAC. Wait for old DPF
-    /// resources to drain because they could still change the hardware password.
-    async fn reconcile_detached_dpf_bmc(
-        &self,
-        address: SocketAddr,
-        mac: MacAddress,
-        planned_root: Option<&PlannedBmcRootCredentials>,
-    ) -> Result<(), EndpointExplorationError> {
-        use DpfBmcRotationCandidate::{Previous, Target};
-        use db::dpf_bmc_rotation as recovery;
-        use model::bmc_suppression::{BmcSuppressionSource, BmcSuppressionSubsystem};
-
-        let Some(pool) = &self.database_connection else {
-            return Ok(());
-        };
-        let error = |detail: &str| EndpointExplorationError::Other {
-            details: format!("DPF BMC credential recovery for {mac}: {detail}"),
-        };
-        let Some(pending) = recovery::get(pool, mac)
-            .await
-            .map_err(|_| error("could not read recovery record"))?
-        else {
-            return Ok(());
-        };
-        if !pending.detached {
-            return Err(error(
-                "waiting for DPF credential rotation or teardown to finish",
-            ));
+        if let Some(reconciler) = &self.credential_reconciler {
+            reconciler.set_dpf_per_dpu_bmc_credentials(enabled);
         }
-        let Some((manager, check)) = self.dpf_recovery.get() else {
-            return Err(error(
-                "waiting for DPF to confirm that the old resources have drained",
-            ));
-        };
-        let lease = manager
-            .try_acquire_lock(recovery::work_key(&pending.host_machine_id))
-            .await
-            .map_err(|_| error("waiting to acquire the recovery work lock"))?;
-        let Some(current) = recovery::get(pool, mac)
-            .await
-            .map_err(|_| error("could not read recovery record"))?
-        else {
-            return Ok(());
-        };
-        if current.operation_id != pending.operation_id || !current.detached {
-            return Err(error(
-                "waiting for DPF credential rotation or teardown to finish",
-            ));
-        }
-        let device_id = mac.to_string().to_lowercase().replace(':', "-");
-        if !check(current.host_dpf_id.clone(), device_id)
-            .await
-            .map_err(|detail| error(&detail))?
-        {
-            return Err(error("waiting for the old DPF resources to drain"));
-        }
-
-        let store = self.bmc_client.credential_client.manager();
-        let key = |candidate| CredentialKey::BmcCredentials {
-            credential_type: BmcCredentialType::DpfBmcRotation {
-                operation_id: *current.operation_id.as_bytes(),
-                candidate,
-            },
-        };
-        if current.patch_pending {
-            let read = |candidate| async move {
-                store
-                    .get_credentials_from_writer(&key(candidate))
-                    .await
-                    .map_err(|_| error("could not read the saved credential"))?
-                    .ok_or_else(|| error("saved credential is missing"))
-            };
-            let redfish = &self.bmc_client.redfish_client;
-            let target = read(Target).await?;
-            let (credential, version) = match redfish
-                .validate_bmc_root_credentials(address, mac, target.clone())
-                .await
-            {
-                Ok(()) => (target, Some(current.target_version)),
-                Err(EndpointExplorationError::Unauthorized { .. }) => {
-                    let previous = read(Previous).await?;
-                    if previous == target {
-                        return Err(recovery_rejected(mac));
-                    }
-                    tokio::time::sleep(BMC_AUTH_RETRY_DURATION).await;
-                    match redfish
-                        .validate_bmc_root_credentials(address, mac, previous.clone())
-                        .await
-                    {
-                        Ok(()) => (previous, current.previous_version),
-                        Err(EndpointExplorationError::Unauthorized { .. }) => {
-                            return Err(recovery_rejected(mac));
-                        }
-                        Err(_) => return Err(error("could not verify the previous credential")),
-                    }
-                }
-                Err(_) => return Err(error("could not verify the pending credential")),
-            };
-            store
-                .set_credentials(&get_bmc_root_credential_key(mac), &credential)
-                .await
-                .map_err(|_| error("could not save the verified credential"))?;
-            if let Some(planned_root) = planned_root {
-                planned_root.store(Arc::new(Ok(credential)));
-            }
-            let mut txn = pool
-                .txn_begin()
-                .await
-                .map_err(|_| error("could not start recovery transaction"))?;
-            lease
-                .fence_transaction(&mut txn)
-                .await
-                .map_err(|_| error("lost the recovery work lock"))?;
-            db::bmc_redfish_session::delete_by_mac(&mut txn, mac)
-                .await
-                .map_err(|_| error("could not invalidate old BMC sessions"))?;
-            recovery::record_applied_version(&mut txn, mac, version)
-                .await
-                .map_err(|_| error("could not record the verified version"))?;
-            recovery::set_patch_pending(&mut txn, mac, current.operation_id, false)
-                .await
-                .map_err(|_| error("could not resolve the recovery record"))?;
-            txn.commit()
-                .await
-                .map_err(|_| error("could not commit the verified credential"))?;
-            return Err(error(
-                "verified the credential; waiting to finish recovery cleanup",
-            ));
-        }
-        // Delete the saved copies only after the verified credential is durable.
-        for candidate in [Previous, Target] {
-            store
-                .delete_credentials(&key(candidate))
-                .await
-                .map_err(|_| error("could not remove the saved recovery credential"))?;
-        }
-        let mut txn = pool
-            .txn_begin()
-            .await
-            .map_err(|_| error("could not start recovery cleanup transaction"))?;
-        lease
-            .fence_transaction(&mut txn)
-            .await
-            .map_err(|_| error("lost the recovery work lock"))?;
-        recovery::remove(&mut txn, mac, current.operation_id)
-            .await
-            .map_err(|_| error("could not remove the recovery record"))?;
-        db::bmc_suppression::delete_many_for_source(
-            &mut txn,
-            &[mac],
-            BmcSuppressionSubsystem::SiteExplorer,
-            BmcSuppressionSource::BmcCredentialRotation,
-        )
-        .await
-        .map_err(|_| error("could not release the rotation suppression"))?;
-        txn.commit()
-            .await
-            .map_err(|_| error("could not commit recovery cleanup"))?;
-        Ok(())
-    }
-
-    async fn get_sitewide_dpu_bmc_service_password(
-        &self,
-        version: u32,
-        create_if_missing: bool,
-    ) -> Result<String, EndpointExplorationError> {
-        self.bmc_client
-            .credential_client
-            .get_sitewide_dpu_bmc_service_password(version, create_if_missing)
-            .await
-    }
-
-    /// Resolve which site-wide BMC root version is currently live from
-    /// `sitewide_credential_rotation.target_version`. This is the table-driven
-    /// "current site-wide credential" lookup: rather than reading a fixed
-    /// unversioned alias, ingestion consults the rotation table so a device
-    /// ingested after a rotation lands on the version the fleet moved to (and is
-    /// then recorded at that version by [`Self::set_bmc_root_credentials`]).
-    ///
-    /// A `target_version` of 0 means "no rotation yet" (the legacy unversioned
-    /// path). The backfill migration seeds a row at version 0 for every active
-    /// credential type, so a *missing* row is a broken/unmigrated database and is
-    /// surfaced as an error rather than silently assuming 0. Only the standalone
-    /// `bmc-explorer-cli` debug tool falls back to 0; it has no database at all.
-    async fn current_sitewide_bmc_version(&self) -> Result<u32, EndpointExplorationError> {
-        let Some(database_connection) = &self.database_connection else {
-            return Ok(0);
-        };
-        let read_err = |cause: String| EndpointExplorationError::Other {
-            details: format!("failed to read site-wide BMC rotation target: {cause}"),
-        };
-        let target_version = db::credential_rotation::current_target_version(
-            database_connection,
-            db::credential_rotation::CredentialRotationType::Bmc,
-        )
-        .await
-        .map_err(|e| read_err(e.to_string()))?
-        .ok_or_else(|| {
-            read_err(
-                "no site-wide BMC rotation target row exists; the backfill migration seeds one \
-                 for every active credential type, so a missing row indicates a broken or \
-                 unmigrated database"
-                    .to_string(),
-            )
-        })?;
-        // The column is constrained non-negative, so a failed conversion means a
-        // corrupt value, not "no rotation" -- surface it rather than masking it as
-        // the legacy v0 path.
-        u32::try_from(target_version).map_err(|_| {
-            read_err(format!(
-                "site-wide BMC rotation target version {target_version} is negative; the column \
-                 is constrained non-negative, so this indicates a corrupt database"
-            ))
-        })
-    }
-
-    /// Resolve which site-wide DPU BMC `service` version is currently live from
-    /// `sitewide_credential_rotation.target_version` for the `dpu_bmc_service`
-    /// family, mirroring [`Self::current_sitewide_bmc_version`]. A newly ingested
-    /// BF4 DPU lands on this version and is recorded there by
-    /// [`Self::rotate_dpu_service_password_from_factory_defaults`]. The seed
-    /// migration creates a row at version 0, so a missing row is a broken or
-    /// unmigrated database and is surfaced rather than assumed 0; the only 0
-    /// fallback is the no-database `bmc-explorer-cli` debug tool.
-    async fn current_sitewide_dpu_bmc_service_version(
-        &self,
-    ) -> Result<u32, EndpointExplorationError> {
-        let Some(database_connection) = &self.database_connection else {
-            return Ok(0);
-        };
-        let read_err = |cause: String| EndpointExplorationError::Other {
-            details: format!("failed to read site-wide DPU BMC service rotation target: {cause}"),
-        };
-        let target_version = db::credential_rotation::current_target_version(
-            database_connection,
-            db::credential_rotation::CredentialRotationType::DpuBmcService,
-        )
-        .await
-        .map_err(|e| read_err(e.to_string()))?
-        .ok_or_else(|| {
-            read_err(
-                "no site-wide DPU BMC service rotation target row exists; the seed migration \
-                 creates one, so a missing row indicates a broken or unmigrated database"
-                    .to_string(),
-            )
-        })?;
-        u32::try_from(target_version).map_err(|_| {
-            read_err(format!(
-                "site-wide DPU BMC service rotation target version {target_version} is negative; \
-                 the column is constrained non-negative, so this indicates a corrupt database"
-            ))
-        })
-    }
-
-    /// The factory credentials for the DPU model a service root's `Product`
-    /// names, or the catch-all ones when it names none.
-    async fn get_dpu_factory_default_credentials(&self, product: Option<&str>) -> Credentials {
-        let model = product
-            .map(::bmc_vendor::DpuModel::from_service_root_product)
-            .unwrap_or_default();
-        self.bmc_client
-            .credential_client
-            .get_dpu_factory_default_credentials(model)
-            .await
-    }
-
-    async fn set_bmc_root_credentials(
-        &self,
-        bmc_mac_address: MacAddress,
-        credentials: &Credentials,
-        applied_version: Option<u32>,
-        planned_root: Option<&PlannedBmcRootCredentials>,
-    ) -> Result<(), EndpointExplorationError> {
-        self.bmc_client
-            .credential_client
-            .set_bmc_root_credentials(bmc_mac_address, credentials)
-            .await?;
-        if let Some(planned_root) = planned_root {
-            planned_root.store(Arc::new(Ok(credentials.clone())));
-        }
-
-        // Retained passwords have no proven site version, but still need an
-        // enrollment row so rotation can use their stored per-device password.
-        if let Some(database_connection) = &self.database_connection {
-            let record_err = |cause: String| EndpointExplorationError::SetCredentials {
-                key: format!("device_credential_rotation/bmc/{bmc_mac_address}"),
-                cause,
-            };
-            let mut txn = database_connection
-                .txn_begin()
-                .await
-                .map_err(|e| record_err(e.to_string()))?;
-            db::credential_rotation::record_device_enrolled(
-                &mut txn,
-                bmc_mac_address,
-                db::credential_rotation::CredentialRotationType::Bmc,
-                applied_version.map(|version| version as i32),
-            )
-            .await
-            .map_err(|e| record_err(e.to_string()))?;
-            txn.commit().await.map_err(|e| record_err(e.to_string()))?;
-        }
-
-        Ok(())
-    }
-
-    async fn rotate_dpu_service_password_from_factory_defaults(
-        &self,
-        bmc_ip_address: SocketAddr,
-        bmc_mac_address: MacAddress,
-        root_credentials: &Credentials,
-    ) -> Result<(), EndpointExplorationError> {
-        let version = self.current_sitewide_dpu_bmc_service_version().await?;
-        let new_password = self
-            .get_sitewide_dpu_bmc_service_password(version, true)
-            .await?;
-        self.bmc_client
-            .redfish_client
-            .set_bf4_dpu_service_password(
-                bmc_ip_address,
-                bmc_mac_address,
-                root_credentials.clone(),
-                new_password,
-            )
-            .await?;
-
-        // Record the password we sent, even if a newer target was published
-        // while the BMC was applying it. The no-database debug tool skips this.
-        if let Some(database_connection) = &self.database_connection {
-            let record_err = |cause: String| EndpointExplorationError::SetCredentials {
-                key: format!("device_credential_rotation/dpu_bmc_service/{bmc_mac_address}"),
-                cause,
-            };
-            let mut txn = database_connection
-                .txn_begin()
-                .await
-                .map_err(|e| record_err(e.to_string()))?;
-            db::credential_rotation::record_device_enrolled(
-                &mut txn,
-                bmc_mac_address,
-                db::credential_rotation::CredentialRotationType::DpuBmcService,
-                Some(version as i32),
-            )
-            .await
-            .map_err(|e| record_err(e.to_string()))?;
-            txn.commit().await.map_err(|e| record_err(e.to_string()))?;
-        }
-
-        Ok(())
     }
 
     /// Reads the endpoint's Redfish inventory and checks its setup against
@@ -572,238 +160,6 @@ impl BmcEndpointExplorer {
                 &|chassis| self.host_serial_rules.needs_chassis_assembly(&chassis.id),
             )
             .await
-    }
-
-    /// Moves a BMC with no per-BMC vault entry onto the site-wide root
-    /// password and returns the credentials to explore it with.
-    async fn ingest_bmc_credentials(
-        &self,
-        bmc_ip_address: SocketAddr,
-        bmc_mac_address: MacAddress,
-        vendor: RedfishVendor,
-        product: Option<&str>,
-        expected: Option<&ExpectedEntity>,
-        credentials: EndpointCredentials<'_>,
-    ) -> Result<Credentials, EndpointExplorationError> {
-        let EndpointCredentials {
-            planned_root,
-            load_sitewide,
-        } = credentials;
-        tracing::info!(
-            %bmc_ip_address,
-            %bmc_mac_address,
-            "Site explorer could not find a BMC root credential entry in vault - this is expected if the BMC has never been seen before.",
-        );
-
-        // When no expected entity is present and the vendor is a DPU, look up the
-        // per-model factory default from vault (or fall back to the hardcoded default).
-        // Declared before `bmc_cred_data` so it outlives the borrow.
-        let dpu_factory_creds = if expected.is_none() && vendor == RedfishVendor::NvidiaDpu {
-            Some(self.get_dpu_factory_default_credentials(product).await)
-        } else {
-            None
-        };
-
-        let is_bf4_dpu = bmc_explorer::is_bf4_product(product.map(Product::new));
-
-        let bmc_cred_data = match expected {
-            Some(v) => {
-                tracing::info!(
-                    %bmc_ip_address,
-                    %bmc_mac_address,
-                    expected_entity = v.name(),
-                    "Found an expected entity"
-                );
-                v.bmc_credentials_data()
-            }
-            None => {
-                tracing::info!(%bmc_ip_address, %bmc_mac_address, %vendor, "No expected machine found, could be a BlueField");
-                match vendor {
-                    RedfishVendor::NvidiaDpu => {
-                        // This machine is a DPU. Use the per-model factory default credential
-                        // (looked up above from vault, with hardcoded fallback).
-                        let Credentials::UsernamePassword {
-                            ref username,
-                            ref password,
-                        } = *dpu_factory_creds.as_ref().unwrap();
-                        BmcCredentialsData {
-                            username,
-                            password,
-                            retain_credentials: false,
-                        }
-                    }
-                    _ => {
-                        return Err(EndpointExplorationError::MissingCredentials {
-                            key: "expected_machine".to_owned(),
-                            cause: format!(
-                                "The expected machine credentials do not exist for {vendor} machine {bmc_ip_address}/{bmc_mac_address} "
-                            ),
-                        });
-                    }
-                }
-            }
-        };
-
-        let bmc_credentials = if bmc_cred_data.retain_credentials
-            && !bmc_cred_data.password.is_empty()
-        {
-            tracing::info!(
-                %bmc_ip_address, %bmc_mac_address, %vendor,
-                "bmc_retain_credentials is set; skipping BMC password rotation + storing existing credentials"
-            );
-            let credentials = Credentials::new(bmc_cred_data.username, bmc_cred_data.password);
-            self.set_bmc_root_credentials(bmc_mac_address, &credentials, None, planned_root)
-                .await?;
-            credentials
-        } else {
-            let sitewide_bmc_password = load_sitewide().await?;
-            match self
-                .set_sitewide_bmc_root_password(
-                    bmc_ip_address,
-                    bmc_mac_address,
-                    vendor,
-                    bmc_cred_data,
-                    &sitewide_bmc_password,
-                    planned_root,
-                )
-                .await
-            {
-                Ok(bmc_credentials) => bmc_credentials,
-                Err(
-                    EndpointExplorationError::Unauthorized { .. }
-                    | EndpointExplorationError::MissingCredentials { .. },
-                ) => {
-                    self.try_sitewide_bmc_root_credentials(
-                        bmc_ip_address,
-                        bmc_mac_address,
-                        bmc_cred_data.username,
-                        &sitewide_bmc_password,
-                        planned_root,
-                    )
-                    .await?
-                }
-                Err(e) => return Err(e),
-            }
-        };
-
-        if is_bf4_dpu && !self.dpf_per_dpu_bmc_credentials.load(Ordering::Relaxed) {
-            self.rotate_dpu_service_password_from_factory_defaults(
-                bmc_ip_address,
-                bmc_mac_address,
-                &bmc_credentials,
-            )
-            .await?;
-        }
-
-        Ok(bmc_credentials)
-    }
-
-    /// Rotate from expected/factory credentials to the loaded site-wide password,
-    /// then persist the per-BMC credential and the applied rotation version.
-    async fn set_sitewide_bmc_root_password(
-        &self,
-        bmc_ip_address: SocketAddr,
-        bmc_mac_address: MacAddress,
-        vendor: RedfishVendor,
-        cred_data: BmcCredentialsData<'_>,
-        sitewide_bmc_password: &SiteWideBmcPassword,
-        planned_root: Option<&PlannedBmcRootCredentials>,
-    ) -> Result<Credentials, EndpointExplorationError> {
-        if cred_data.password.is_empty() {
-            return Err(EndpointExplorationError::MissingCredentials {
-                key: "expected_entity_password".to_string(),
-                cause: format!(
-                    "Expected entity for {bmc_mac_address} has no BMC password configured"
-                ),
-            });
-        }
-
-        let current_bmc_credentials = Credentials::UsernamePassword {
-            username: cred_data.username.to_string(),
-            password: cred_data.password.to_string(),
-        };
-        tracing::info!(%bmc_ip_address, %bmc_mac_address, %vendor, "attempting to set the administrative credentials to the site password");
-        let rotation = self
-            .bmc_client
-            .set_bmc_root_password(
-                bmc_ip_address,
-                bmc_mac_address,
-                None,
-                current_bmc_credentials,
-                sitewide_bmc_password.password.clone(),
-            )
-            .await;
-        self.instrumentation.emit(BmcPasswordRotationFinished {
-            outcome: carbide_instrument::Outcome::from(&rotation),
-            bmc_ip_address,
-            bmc_mac_address,
-            vendor,
-            error: rotation
-                .as_ref()
-                .err()
-                .map(ToString::to_string)
-                .unwrap_or_default(),
-        });
-        let bmc_credentials = rotation?;
-        self.set_bmc_root_credentials(
-            bmc_mac_address,
-            &bmc_credentials,
-            Some(sitewide_bmc_password.version),
-            planned_root,
-        )
-        .await?;
-
-        Ok(bmc_credentials)
-    }
-
-    /// Fallback for reingested hardware: try the configured sitewide BMC root
-    /// password with the expected/factory username. If the BMC is already on
-    /// the sitewide password, we just need to re-populate the per-BMC vault entry.
-    async fn try_sitewide_bmc_root_credentials(
-        &self,
-        bmc_ip_address: SocketAddr,
-        bmc_mac_address: MacAddress,
-        username: &str,
-        sitewide_bmc_password: &SiteWideBmcPassword,
-        planned_root: Option<&PlannedBmcRootCredentials>,
-    ) -> Result<Credentials, EndpointExplorationError> {
-        tracing::info!(
-            %bmc_ip_address, %bmc_mac_address,
-            "Attempting sitewide BMC root credentials fallback for possible reingested hardware"
-        );
-
-        let credentials = Credentials::UsernamePassword {
-            username: username.to_string(),
-            password: sitewide_bmc_password.password.clone(),
-        };
-
-        // Some BMCs (notably HPE iLO) enforce a brief auth-failure throttle
-        // after an attempt fails. Wait long enough to clear it
-        // before validating with the sitewide credentials.
-        tokio::time::sleep(BMC_AUTH_RETRY_DURATION).await;
-
-        let redfish = &self.bmc_client.redfish_client;
-        redfish
-            .validate_bmc_root_credentials(bmc_ip_address, bmc_mac_address, credentials.clone())
-            .await?;
-        redfish
-            .apply_bmc_root_policy(bmc_ip_address, bmc_mac_address, None, credentials.clone())
-            .await?;
-
-        self.set_bmc_root_credentials(
-            bmc_mac_address,
-            &credentials,
-            Some(sitewide_bmc_password.version),
-            planned_root,
-        )
-        .await?;
-
-        tracing::info!(
-            %bmc_ip_address, %bmc_mac_address,
-            "Sitewide BMC root credentials succeeded - stored per-BMC vault entry"
-        );
-
-        Ok(credentials)
     }
 
     async fn root_credentials_for_probe(
@@ -900,16 +256,6 @@ impl BmcEndpointExplorer {
     }
 }
 
-fn recovery_rejected(mac: MacAddress) -> EndpointExplorationError {
-    EndpointExplorationError::Unauthorized {
-        details: format!(
-            "no saved DPF BMC credential authenticated for {mac}; operator recovery is required"
-        ),
-        response_body: None,
-        response_code: None,
-    }
-}
-
 impl AuthenticatedBmcClient {
     async fn prepare_power(
         &self,
@@ -957,7 +303,7 @@ impl AuthenticatedBmcClient {
             .await
     }
 
-    async fn set_bmc_root_password(
+    pub(super) async fn set_bmc_root_password(
         &self,
         bmc_ip_address: SocketAddr,
         bmc_mac_address: MacAddress,
@@ -1008,13 +354,13 @@ impl EndpointExplorer for BmcEndpointExplorer {
     async fn load_sitewide_bmc_password(
         &self,
     ) -> Result<SiteWideBmcPassword, EndpointExplorationError> {
-        let version = self.current_sitewide_bmc_version().await?;
-        let Credentials::UsernamePassword { password, .. } = self
-            .bmc_client
-            .credential_client
-            .get_sitewide_bmc_root_credentials(version)
-            .await?;
-        Ok(SiteWideBmcPassword { version, password })
+        self.credential_reconciler
+            .as_ref()
+            .ok_or_else(|| EndpointExplorationError::Other {
+                details: "BMC credential setup is not configured".to_string(),
+            })?
+            .load_sitewide_bmc_password()
+            .await
     }
 
     async fn load_bmc_root_credentials(
@@ -1056,8 +402,11 @@ impl EndpointExplorer for BmcEndpointExplorer {
 
         let bmc_mac_address = interface.mac_address;
         let planned_root = credential_inputs.planned_root;
-        self.reconcile_detached_dpf_bmc(bmc_ip_address, bmc_mac_address, planned_root)
-            .await?;
+        // A rotation can start after periodic planning. Manual probes enter here too.
+        if let Some(pool) = &self.database_connection {
+            super::dpf_bmc_credential_recovery::check_exploration_allowed(pool, bmc_mac_address)
+                .await?;
+        }
         let (vendor, product) = self
             .resolve_redfish_vendor(bmc_ip_address, bmc_mac_address, expected, planned_root)
             .await?;
@@ -1140,7 +489,8 @@ impl EndpointExplorer for BmcEndpointExplorer {
                 }
             }
 
-            Err(EndpointExplorationError::MissingCredentials { .. }) => {
+            Err(error @ EndpointExplorationError::MissingCredentials { .. }) => {
+                let reconciler = self.credential_reconciler.as_ref().ok_or(error)?;
                 // No per-BMC vault entry exists. Now try to:
                 //   1) Login with expected/factory credentials
                 //   2) Rotate the BMC root password to the sitewide root password
@@ -1154,7 +504,7 @@ impl EndpointExplorer for BmcEndpointExplorer {
                 // This covers reingested hardware whose per-BMC vault entry was
                 // lost but whose BMC is already set to the sitewide password.
 
-                let bmc_credentials = self
+                let bmc_credentials = reconciler
                     .ingest_bmc_credentials(
                         bmc_ip_address,
                         bmc_mac_address,
@@ -1821,15 +1171,13 @@ impl AuthenticatedBmc for AuthenticatedBmcClient {
 #[cfg(test)]
 mod tests {
     use std::net::TcpListener;
+    use std::sync::atomic::Ordering;
 
     use arc_swap::ArcSwap;
     use axum::Router;
     use bmc_mock::test_support::{delta_powershelf_router, nvidia_gh200_swapped_managers_router};
     use bmc_mock::{CombinedServer, ListenerOrAddress};
-    use carbide_instrument::Outcome;
-    use carbide_instrument::testing::{
-        CapturedLog, MetricsCapture, capture_logs, capture_logs_async,
-    };
+    use carbide_instrument::testing::{MetricsCapture, capture_logs_async};
     use carbide_redfish::libredfish::test_support::{RedfishSim, RedfishSimAuthAttempt};
     use carbide_redfish::nv_redfish::NvRedfishClientPool;
     use carbide_secrets::credentials::{
@@ -1840,6 +1188,7 @@ mod tests {
     use carbide_test_support::Outcome::*;
     use carbide_test_support::{Case, check_cases_async};
     use carbide_utils::test_support::test_meter::TestMeter;
+    use db::TransactionVending as _;
     use model::expected_power_shelf::ExpectedPowerShelf;
     use model::metadata::Metadata;
 
@@ -1847,6 +1196,8 @@ mod tests {
 
     fn explorer_with_redfish_sim(
         sim: Arc<RedfishSim>,
+        credential_manager: Arc<TestCredentialManager>,
+        database_connection: Option<PgPool>,
         instrumentation: carbide_instrument::Instrumentation,
     ) -> BmcEndpointExplorer {
         let proxy_address = Arc::new(ArcSwap::new(Arc::new(None)));
@@ -1855,156 +1206,14 @@ mod tests {
             Arc::new(NvRedfishClientPool::new(proxy_address)),
             None,
             carbide_ipmi::test_support(),
-            Arc::new(TestCredentialManager::default()),
+            credential_manager,
         ));
-        BmcEndpointExplorer::new(bmc_client, None, instrumentation)
-    }
-
-    #[sqlx_test]
-    async fn dpf_force_delete_recovers_the_exact_credential_after_drain(pool: PgPool) {
-        use DpfBmcRotationCandidate::{Previous, Target};
-        use db::credential_rotation::{CredentialRotationType, device_rotation_operation_state};
-        use db::dpf_bmc_rotation as recovery;
-
-        let host_id = model::test_support::machine_snapshot::host_machine_id();
-        let test_meter = TestMeter::default();
-        let address = "127.0.0.1:443".parse().unwrap();
-        let sim = Arc::new(RedfishSim::default());
-        sim.set_enforce_auth(true);
-        let mut explorer = explorer_with_redfish_sim(
-            sim.clone(),
-            carbide_instrument::Instrumentation::new(test_meter.meter()),
+        let credential_reconciler = BmcCredentialReconciler::new(
+            bmc_client.clone(),
+            database_connection.clone(),
+            instrumentation,
         );
-        explorer.database_connection = Some(pool.clone());
-        let drained = Arc::new(AtomicBool::new(false));
-        let observed_drain = drained.clone();
-        let mut tasks = tokio::task::JoinSet::new();
-        let locks = db::work_lock_manager::start(
-            &mut tasks,
-            pool.clone(),
-            Default::default(),
-            carbide_instrument::Instrumentation::new(test_meter.meter()),
-        )
-        .await
-        .unwrap();
-        explorer.set_dpf_recovery(
-            locks,
-            Box::new(move |_, _| {
-                let observed_drain = observed_drain.clone();
-                Box::pin(async move { Ok(observed_drain.load(Ordering::Relaxed)) })
-            }),
-        );
-        let store = explorer.bmc_client.credential_client.manager();
-
-        for (mac, hardware_password, expected_version) in [
-            ("02:00:00:00:00:01", "pending-password", Some(3)),
-            ("02:00:00:00:00:02", "previous-password", Some(2)),
-            ("02:00:00:00:00:03", "unrecognized-password", None),
-        ] {
-            let mac = mac.parse().unwrap();
-            let planned_root = PlannedBmcRootCredentials::from_pointee(
-                explorer.load_bmc_root_credentials(mac).await,
-            );
-            let id = uuid::Uuid::new_v4();
-            sim.seed_user("root", hardware_password);
-            let mut txn = pool.txn_begin().await.unwrap();
-            recovery::insert(
-                &mut txn,
-                &recovery::Recovery {
-                    device_mac: mac,
-                    operation_id: id,
-                    host_machine_id: host_id.to_string(),
-                    host_dpf_id: "02-00-00-00-00-10".to_string(),
-                    previous_version: Some(2),
-                    target_version: 3,
-                    patch_pending: false,
-                    detached: false,
-                },
-            )
-            .await
-            .unwrap();
-            recovery::set_patch_pending(&mut txn, mac, id, true)
-                .await
-                .unwrap();
-            recovery::detach(&mut txn, &host_id, &[mac]).await.unwrap();
-            txn.commit().await.unwrap();
-            for (candidate, password) in [
-                (Previous, "previous-password"),
-                (Target, "pending-password"),
-            ] {
-                store
-                    .set_credentials(
-                        &CredentialKey::BmcCredentials {
-                            credential_type: BmcCredentialType::DpfBmcRotation {
-                                operation_id: *id.as_bytes(),
-                                candidate,
-                            },
-                        },
-                        &Credentials::new("root", password),
-                    )
-                    .await
-                    .unwrap();
-            }
-            drained.store(false, Ordering::Relaxed);
-            let attempts = sim.auth_attempts().len();
-            assert!(
-                explorer
-                    .reconcile_detached_dpf_bmc(address, mac, Some(&planned_root))
-                    .await
-                    .is_err()
-            );
-            assert_eq!(
-                sim.auth_attempts().len(),
-                attempts,
-                "orphaned DPF resources must block re-ingestion"
-            );
-
-            drained.store(true, Ordering::Relaxed);
-            let error = explorer
-                .reconcile_detached_dpf_bmc(address, mac, Some(&planned_root))
-                .await
-                .unwrap_err();
-            let pending = recovery::get(&pool, mac).await.unwrap().unwrap();
-            assert_eq!(pending.patch_pending, expected_version.is_none());
-            if let Some(version) = expected_version {
-                explorer
-                    .reconcile_detached_dpf_bmc(address, mac, Some(&planned_root))
-                    .await
-                    .unwrap();
-                assert!(recovery::get(&pool, mac).await.unwrap().is_none());
-                assert_eq!(
-                    planned_root.load_full().as_ref(),
-                    &Ok(Credentials::new("root", hardware_password)),
-                );
-                assert_eq!(
-                    store
-                        .get_credentials(&get_bmc_root_credential_key(mac))
-                        .await
-                        .unwrap(),
-                    Some(Credentials::new("root", hardware_password)),
-                );
-                assert_eq!(
-                    device_rotation_operation_state(&pool, CredentialRotationType::Bmc, mac)
-                        .await
-                        .unwrap()
-                        .unwrap()
-                        .current_version,
-                    Some(version),
-                );
-            } else {
-                assert!(matches!(
-                    planned_root.load_full().as_ref(),
-                    Err(EndpointExplorationError::MissingCredentials { .. }),
-                ));
-                assert!(error.is_unauthorized());
-                assert!(
-                    device_rotation_operation_state(&pool, CredentialRotationType::Bmc, mac)
-                        .await
-                        .unwrap()
-                        .is_none()
-                );
-            }
-        }
+        BmcEndpointExplorer::new(bmc_client, database_connection, Some(credential_reconciler))
     }
 
     #[sqlx_test]
@@ -2022,11 +1231,12 @@ mod tests {
             let sim = Arc::new(RedfishSim::default());
             sim.set_enforce_auth(true);
             sim.seed_user("root", "sitewide-password");
-            let mut explorer = explorer_with_redfish_sim(
+            let explorer = explorer_with_redfish_sim(
                 sim,
+                Arc::default(),
+                Some(pool.clone()),
                 carbide_instrument::Instrumentation::new(test_meter.meter()),
             );
-            explorer.database_connection = Some(pool.clone());
             let mac = mac.parse().unwrap();
             let expected = ExpectedEntity::PowerShelf(ExpectedPowerShelf {
                 bmc_mac_address: mac,
@@ -2037,6 +1247,9 @@ mod tests {
             });
             let load_calls = std::sync::atomic::AtomicUsize::new(0);
             let credentials = explorer
+                .credential_reconciler
+                .as_ref()
+                .unwrap()
                 .ingest_bmc_credentials(
                     "127.0.0.1:443".parse().unwrap(),
                     mac,
@@ -2110,6 +1323,8 @@ mod tests {
         sim.set_service_root_vendor(Some("Unrecognized Vendor".to_string()));
         let explorer = explorer_with_redfish_sim(
             sim,
+            Arc::default(),
+            None,
             carbide_instrument::Instrumentation::new(test_meter.meter()),
         );
         let bmc_ip_address = server.address;
@@ -2148,6 +1363,8 @@ mod tests {
         sim.set_service_root_vendor(Some("Unrecognized Vendor".to_string()));
         let explorer = explorer_with_redfish_sim(
             sim,
+            Arc::default(),
+            None,
             carbide_instrument::Instrumentation::new(test_meter.meter()),
         );
         let bmc_ip_address: SocketAddr = "127.0.0.1:443".parse().unwrap();
@@ -2192,17 +1409,16 @@ mod tests {
 
         let explorer = explorer_with_redfish_sim(
             Arc::new(RedfishSim::default()),
+            Arc::default(),
+            None,
             carbide_instrument::Instrumentation::new(test_meter.meter()),
         );
         let interface =
             MachineInterfaceSnapshot::mock_with_mac("02:00:00:00:00:01".parse().unwrap());
         explorer
-            .set_bmc_root_credentials(
-                interface.mac_address,
-                &Credentials::new("root", "password"),
-                None,
-                None,
-            )
+            .bmc_client
+            .credential_client
+            .set_bmc_root_credentials(interface.mac_address, &Credentials::new("root", "password"))
             .await
             .unwrap();
 
@@ -2261,6 +1477,71 @@ mod tests {
         }
     }
 
+    #[sqlx_test]
+    async fn periodic_probe_rechecks_dpf_ownership_after_planning(pool: PgPool) {
+        use db::dpf_bmc_rotation as recovery;
+
+        let test_meter = TestMeter::default();
+        let sim = Arc::new(RedfishSim::default());
+        let explorer = explorer_with_redfish_sim(
+            sim.clone(),
+            Arc::default(),
+            Some(pool.clone()),
+            carbide_instrument::Instrumentation::new(test_meter.meter()),
+        );
+        let mac = "02:00:00:00:00:01".parse().unwrap();
+        let interface = MachineInterfaceSnapshot::mock_with_mac(mac);
+        let planned_root =
+            PlannedBmcRootCredentials::from_pointee(explorer.load_bmc_root_credentials(mac).await);
+        assert!(
+            recovery::pending_macs(&pool, &[mac])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Rotation takes ownership after the endpoint was selected for ordinary setup.
+        let mut txn = pool.txn_begin().await.unwrap();
+        recovery::insert(
+            &mut txn,
+            &recovery::Recovery {
+                device_mac: mac,
+                operation_id: uuid::Uuid::new_v4(),
+                host_machine_id: model::test_support::machine_snapshot::host_machine_id()
+                    .to_string(),
+                host_dpf_id: "02-00-00-00-00-10".to_string(),
+                previous_version: Some(2),
+                target_version: 3,
+                patch_pending: false,
+                detached: false,
+            },
+        )
+        .await
+        .unwrap();
+        txn.commit().await.unwrap();
+        let result = explorer
+            .explore_endpoint(
+                "127.0.0.1:443".parse().unwrap(),
+                &interface,
+                None,
+                None,
+                None,
+                IpAddressFamily::Ipv4,
+                EndpointCredentials {
+                    planned_root: Some(&planned_root),
+                    load_sitewide: Box::new(|| panic!("credential setup must not start")),
+                },
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(EndpointExplorationError::Other { details })
+                if details.contains("waiting for DPF credential rotation or teardown to finish")
+        ));
+        assert!(sim.create_client_calls().is_empty());
+        assert!(sim.auth_attempts().is_empty());
+    }
+
     #[tokio::test]
     async fn planned_root_lookup_preserves_errors_and_reuses_initialized_credentials() {
         let test_meter = TestMeter::default();
@@ -2270,6 +1551,8 @@ mod tests {
         );
         let explorer = explorer_with_redfish_sim(
             Arc::new(RedfishSim::default()),
+            Arc::default(),
+            None,
             carbide_instrument::Instrumentation::new(test_meter.meter()),
         );
         let mac = "02:00:00:00:00:01".parse().unwrap();
@@ -2314,6 +1597,26 @@ mod tests {
             lookup,
             Err(EndpointExplorationError::MissingCredentials { .. })
         ));
+        // Without setup, even retained credentials must leave the store untouched.
+        let probe_only = BmcEndpointExplorer::new(explorer.bmc_client.clone(), None, None);
+        let error = probe_only
+            .explore_endpoint(
+                server.address,
+                &interface,
+                Some(&expected),
+                None,
+                None,
+                IpAddressFamily::Ipv4,
+                EndpointCredentials {
+                    planned_root: None,
+                    load_sitewide: Box::new(|| panic!("credential setup must not start")),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(&error, lookup.as_ref().unwrap_err());
+        assert_eq!(explorer.load_bmc_root_credentials(mac).await, lookup);
+
         let planned_root = PlannedBmcRootCredentials::from_pointee(lookup);
         // First ingestion generates its own report before the credential-reuse path runs.
         let report = explore(&planned_root, Some(&expected), IpAddressFamily::Ipv6)
@@ -2362,16 +1665,9 @@ mod tests {
             )
             .await
             .unwrap();
-        let proxy_address = Arc::new(ArcSwap::new(Arc::new(None)));
-        let bmc_client = Arc::new(AuthenticatedBmcClient::new(
-            Arc::new(RedfishSim::default()).into(),
-            Arc::new(NvRedfishClientPool::new(proxy_address)),
-            None,
-            carbide_ipmi::test_support(),
+        let explorer = explorer_with_redfish_sim(
+            Arc::new(RedfishSim::default()),
             credentials.clone(),
-        ));
-        let explorer = BmcEndpointExplorer::new(
-            bmc_client,
             None,
             carbide_instrument::Instrumentation::new(test_meter.meter()),
         );
@@ -2516,7 +1812,7 @@ mod tests {
     }
 
     struct ReingestionFixture {
-        _test_meter: TestMeter,
+        test_meter: TestMeter,
         sim: Arc<RedfishSim>,
         credential_manager: Arc<TestCredentialManager>,
         explorer: BmcEndpointExplorer,
@@ -2544,6 +1840,9 @@ mod tests {
             .resolve_redfish_vendor(bmc_ip_address, interface.mac_address, None, None)
             .await?;
         explorer
+            .credential_reconciler
+            .as_ref()
+            .unwrap()
             .ingest_bmc_credentials(
                 bmc_ip_address,
                 interface.mac_address,
@@ -2585,18 +1884,11 @@ mod tests {
             .await
             .expect("seed site-wide BMC credentials");
 
-        let proxy_address = Arc::new(ArcSwap::new(Arc::new(None)));
-        let bmc_client = Arc::new(AuthenticatedBmcClient::new(
-            sim.clone().into(),
-            Arc::new(NvRedfishClientPool::new(proxy_address)),
-            None,
-            carbide_ipmi::test_support(),
-            credential_manager.clone(),
-        ));
         let test_meter = TestMeter::default();
         let metrics = MetricsCapture::for_registry(test_meter.registry());
-        let explorer = BmcEndpointExplorer::new(
-            bmc_client,
+        let explorer = explorer_with_redfish_sim(
+            sim.clone(),
+            credential_manager.clone(),
             None,
             carbide_instrument::Instrumentation::new(test_meter.meter()),
         );
@@ -2644,7 +1936,7 @@ mod tests {
             1.0
         );
         Ok(ReingestionFixture {
-            _test_meter: test_meter,
+            test_meter,
             sim,
             credential_manager,
             explorer,
@@ -2731,7 +2023,7 @@ mod tests {
 
     #[sqlx_test]
     async fn sitewide_password_loading_pins_version_and_password_through_fallback(pool: PgPool) {
-        let mut fixture = prepare_reingestion_fixture(
+        let fixture = prepare_reingestion_fixture(
             DpuGeneration {
                 product: "BlueField-3 DPU",
                 username: "root",
@@ -2740,7 +2032,18 @@ mod tests {
         )
         .await
         .unwrap();
-        fixture.explorer.database_connection = Some(pool.clone());
+        // Enable rotation tracking only for re-ingestion so the initial setup
+        // does not enroll the device at version 0.
+        let credential_reconciler = BmcCredentialReconciler::new(
+            fixture.explorer.bmc_client.clone(),
+            Some(pool.clone()),
+            carbide_instrument::Instrumentation::new(fixture.test_meter.meter()),
+        );
+        let explorer = BmcEndpointExplorer::new(
+            fixture.explorer.bmc_client,
+            Some(pool.clone()),
+            Some(credential_reconciler),
+        );
         sqlx::query("UPDATE sitewide_credential_rotation SET target_version = 1 WHERE credential_type = 'bmc'")
             .execute(&pool)
             .await
@@ -2750,13 +2053,9 @@ mod tests {
             .delete_credentials(&fixture.sitewide_credential_key)
             .await
             .unwrap();
-        let error = ingest_credentials(
-            &fixture.explorer,
-            fixture.bmc_ip_address,
-            &fixture.interface,
-        )
-        .await
-        .unwrap_err();
+        let error = ingest_credentials(&explorer, fixture.bmc_ip_address, &fixture.interface)
+            .await
+            .unwrap_err();
         assert!(matches!(
             error,
             EndpointExplorationError::MissingCredentials { .. }
@@ -2776,7 +2075,7 @@ mod tests {
             .set_credentials(&version_one_key, &Credentials::new("", SITEWIDE_PASSWORD))
             .await
             .unwrap();
-        let password = fixture.explorer.load_sitewide_bmc_password().await.unwrap();
+        let password = explorer.load_sitewide_bmc_password().await.unwrap();
         assert_eq!(password.version, 1);
         assert_eq!(password.password, SITEWIDE_PASSWORD);
 
@@ -2801,8 +2100,10 @@ mod tests {
             .await
             .unwrap();
 
-        fixture
-            .explorer
+        explorer
+            .credential_reconciler
+            .as_ref()
+            .unwrap()
             .ingest_bmc_credentials(
                 fixture.bmc_ip_address,
                 fixture.interface.mac_address,
@@ -2874,7 +2175,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let sitewide_bmc_password = fixture.explorer.load_sitewide_bmc_password().await.unwrap();
+        let password = fixture.explorer.load_sitewide_bmc_password().await.unwrap();
         // Model a Lenovo whose password changed before the IPMI repair completed.
         fixture
             .sim
@@ -2883,16 +2184,32 @@ mod tests {
         fixture
             .sim
             .fail_next_ipmi_access("transient IPMI repair failure");
-        let result = fixture
-            .explorer
-            .try_sitewide_bmc_root_credentials(
-                fixture.bmc_ip_address,
-                fixture.interface.mac_address,
-                "1",
-                &sitewide_bmc_password,
-                None,
-            )
-            .await;
+        let expected = ExpectedEntity::Switch(model::expected_switch::ExpectedSwitch {
+            bmc_mac_address: fixture.interface.mac_address,
+            bmc_username: "1".to_string(),
+            ..Default::default()
+        });
+        let ingest = || {
+            fixture
+                .explorer
+                .credential_reconciler
+                .as_ref()
+                .unwrap()
+                .ingest_bmc_credentials(
+                    fixture.bmc_ip_address,
+                    fixture.interface.mac_address,
+                    RedfishVendor::Lenovo,
+                    None,
+                    Some(&expected),
+                    EndpointCredentials {
+                        planned_root: None,
+                        load_sitewide: Box::new(|| {
+                            Box::pin(std::future::ready(Ok(password.clone())))
+                        }),
+                    },
+                )
+        };
+        let result = ingest().await;
         assert!(result.is_err());
         assert!(!fixture.sim.ipmi_account_access_enabled("1"));
         assert!(
@@ -2904,17 +2221,7 @@ mod tests {
                 .is_none()
         );
 
-        fixture
-            .explorer
-            .try_sitewide_bmc_root_credentials(
-                fixture.bmc_ip_address,
-                fixture.interface.mac_address,
-                "1",
-                &sitewide_bmc_password,
-                None,
-            )
-            .await
-            .unwrap();
+        ingest().await.unwrap();
         assert!(fixture.sim.ipmi_account_access_enabled("1"));
         assert_eq!(
             fixture
@@ -3033,69 +2340,6 @@ mod tests {
                 .expect("read the MAC-specific credential record after failed re-ingestion"),
             None,
             "hard failure must leave the MAC-specific credential record absent"
-        );
-    }
-
-    /// One emit per rotation attempt writes the INFO log line and moves
-    /// carbide_site_explorer_bmc_password_rotations_total, split by outcome.
-    #[test]
-    fn bmc_password_rotation_counts_both_outcomes() {
-        let metrics = MetricsCapture::owned();
-        let bmc_ip_address: SocketAddr = "10.2.3.4:443".parse().expect("socket address");
-        let bmc_mac_address: MacAddress = "aa:bb:cc:dd:ee:ff".parse().expect("mac address");
-
-        let logs = capture_logs(|| {
-            metrics.instrumentation().emit(BmcPasswordRotationFinished {
-                outcome: Outcome::Ok,
-                bmc_ip_address,
-                bmc_mac_address,
-                vendor: RedfishVendor::Dell,
-                error: String::new(),
-            });
-            metrics.instrumentation().emit(BmcPasswordRotationFinished {
-                outcome: Outcome::Error,
-                bmc_ip_address,
-                bmc_mac_address,
-                vendor: RedfishVendor::Dell,
-                error: "unable to log into the BMC".to_string(),
-            });
-        });
-
-        assert_eq!(logs.len(), 2);
-        for log in &logs {
-            assert_eq!(log.level, tracing::Level::INFO);
-            assert_eq!(log.message, "BMC root password rotation finished");
-        }
-        let field = |log: &CapturedLog, name: &str| {
-            log.fields
-                .iter()
-                .find(|(key, _)| key == name)
-                .map(|(_, value)| value.clone())
-        };
-        assert_eq!(field(&logs[0], "outcome"), Some("ok".to_string()));
-        assert_eq!(
-            field(&logs[0], "bmc_ip_address"),
-            Some("10.2.3.4:443".to_string())
-        );
-        assert_eq!(field(&logs[1], "outcome"), Some("error".to_string()));
-        assert_eq!(
-            field(&logs[1], "error"),
-            Some("unable to log into the BMC".to_string())
-        );
-
-        assert_eq!(
-            metrics.counter_delta(
-                "carbide_site_explorer_bmc_password_rotations_total",
-                &[("outcome", "ok")]
-            ),
-            1.0
-        );
-        assert_eq!(
-            metrics.counter_delta(
-                "carbide_site_explorer_bmc_password_rotations_total",
-                &[("outcome", "error")]
-            ),
-            1.0
         );
     }
 }

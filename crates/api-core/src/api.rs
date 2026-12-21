@@ -3438,6 +3438,20 @@ impl Forge for Api {
         crate::handlers::nic_firmware::get_desired(self, request).await
     }
 
+    async fn request_nic_firmware_update(
+        &self,
+        request: Request<rpc::RequestNicFirmwareUpdateRequest>,
+    ) -> Result<Response<rpc::NicFirmwareUpdateStatus>, Status> {
+        crate::handlers::nic_firmware::idle::request(self, request).await
+    }
+
+    async fn get_nic_firmware_update_status(
+        &self,
+        request: Request<rpc::GetNicFirmwareUpdateStatusRequest>,
+    ) -> Result<Response<rpc::NicFirmwareUpdateStatus>, Status> {
+        crate::handlers::nic_firmware::idle::status(self, request).await
+    }
+
     async fn delete_nic_firmware_profile(
         &self,
         request: Request<rpc::DeleteNicFirmwareProfileRequest>,
@@ -3613,6 +3627,20 @@ impl Forge for Api {
         request: Request<rpc::NvLinkLogicalPartitionUpdateRequest>,
     ) -> Result<Response<rpc::NvLinkLogicalPartitionUpdateResult>, Status> {
         crate::handlers::logical_partition::update(self, request).await
+    }
+
+    async fn set_nv_link_logical_partition_multicast_groups_limit(
+        &self,
+        request: Request<rpc::SetNvLinkLogicalPartitionMulticastGroupsLimitRequest>,
+    ) -> Result<Response<rpc::NvLinkLogicalPartition>, Status> {
+        crate::handlers::logical_partition::set_multicast_groups_limit(self, request).await
+    }
+
+    async fn recreate_nv_link_partition(
+        &self,
+        request: Request<rpc::RecreateNvLinkPartitionRequest>,
+    ) -> Result<Response<()>, Status> {
+        crate::handlers::nvl_partition::recreate(self, request).await
     }
 
     async fn nmxc_browse(

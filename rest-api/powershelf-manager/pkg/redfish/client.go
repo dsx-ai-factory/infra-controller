@@ -24,7 +24,7 @@ import (
 	"os"
 
 	"github.com/stmcginnis/gofish"
-	"github.com/stmcginnis/gofish/redfish"
+	redfish "github.com/stmcginnis/gofish/schemas"
 )
 
 // checkResponse returns an error if the HTTP status code indicates failure (>= 300),
@@ -176,7 +176,14 @@ func (c *RedfishClient) FactoryResetPmc() (*http.Response, error) {
 
 // UpdateService returns the Redfish UpdateService resource.
 func (c *RedfishClient) UpdateService() (*redfish.UpdateService, error) {
-	return c.Service.UpdateService()
+	service, err := c.Service.UpdateService()
+	if err != nil {
+		return nil, err
+	}
+	if service == nil {
+		return nil, fmt.Errorf("redfish service root does not advertise UpdateService")
+	}
+	return service, nil
 }
 
 // FirmwareInventories lists software/firmware inventories.
@@ -186,7 +193,7 @@ func (c *RedfishClient) FirmwareInventories() ([]*redfish.SoftwareInventory, err
 		return nil, err
 	}
 
-	return updateService.FirmwareInventories()
+	return updateService.FirmwareInventory()
 }
 
 // SetHttpPushUriApplyTimeImmediate configures firmware apply time to Immediate on UpdateService.

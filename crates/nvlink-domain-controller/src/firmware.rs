@@ -31,7 +31,7 @@ use db::{
 };
 use model::machine::{HostMachine, HostReprovisionState, ManagedHostState};
 use model::nvlink_domain::{
-    NvLinkDomainSnapshot, NvLinkDomainState, nvlink_domain_maintenance_initiator,
+    NvLinkDomain, NvLinkDomainSnapshot, NvLinkDomainState, nvlink_domain_maintenance_initiator,
 };
 use model::power_manager::PowerState;
 use model::rack::{
@@ -180,7 +180,7 @@ pub(crate) fn join_ids<T: std::fmt::Display>(ids: &[T]) -> String {
 }
 
 /// The rack's configured profile, if it names a known one.
-pub(crate) async fn rack_profile(
+async fn rack_profile(
     rack_id: &RackId,
     services: &NvLinkDomainStateHandlerServices,
 ) -> Result<Option<model::rack_type::RackProfile>, StateHandlerError> {
@@ -193,6 +193,26 @@ pub(crate) async fn rack_profile(
     Ok(rack
         .and_then(|rack| rack.rack_profile_id)
         .and_then(|profile_id| services.rack_profiles.get(profile_id.as_str()).cloned()))
+}
+
+/// The profile every member rack of the Domain is maintained with: the
+/// profile of its member rack at the lowest rack group index.
+// TODO(#7302): take the firmware source and topology from a Domain profile
+// instead of the Domain's first member rack.
+pub(crate) async fn domain_profile(
+    domain: &NvLinkDomain,
+    services: &NvLinkDomainStateHandlerServices,
+) -> Result<Option<model::rack_type::RackProfile>, StateHandlerError> {
+    let mut conn = services
+        .db_pool
+        .acquire()
+        .await
+        .map_err(|e| generic(format!("failed to acquire database connection: {e}")))?;
+    let Some(rack_id) = members::first_declared_rack_id(&mut *conn, domain).await? else {
+        return Ok(None);
+    };
+    drop(conn);
+    rack_profile(&rack_id, services).await
 }
 
 /// The operator access token stored with a maintenance request that names its
@@ -216,47 +236,43 @@ pub(crate) async fn requested_access_token(
     }
 }
 
-/// A firmware source for one member rack: the operator's requested SOT JSON
-/// with the rack's profile, or the profile's configured firmware object.
+/// The Domain's firmware source: the operator's requested SOT JSON with the
+/// Domain profile, or that profile's configured firmware object.
 /// Returns Err with a Domain error cause when a requested source cannot be used.
-pub(crate) async fn rack_source(
-    rack_id: &RackId,
+pub(crate) async fn domain_source(
+    domain: &NvLinkDomain,
     requested: Option<&str>,
     services: &NvLinkDomainStateHandlerServices,
 ) -> Result<Result<Option<(model::rack_type::RackProfile, String)>, String>, StateHandlerError> {
+    let profile = domain_profile(domain, services).await?;
     let Some(config_json) = requested else {
-        return Ok(Ok(profile_firmware_object(rack_id, services).await?));
+        return Ok(Ok(profile_firmware_object(domain, profile, services).await?));
     };
-    Ok(match rack_profile(rack_id, services).await? {
+    Ok(match profile {
         Some(profile) => Ok(Some((profile, config_json.to_string()))),
         None => Err(format!(
-            "rack {rack_id} profile is missing or unknown; cannot build RMS node descriptors"
+            "domain {} rack profile is missing or unknown; cannot build RMS node descriptors",
+            domain.id
         )),
     })
 }
 
-/// Loads a rack profile's default firmware object. A rack without a known
-/// profile or without a firmware object has no source and is skipped, as Rack
-/// maintenance does. Fetch and JSON failures are returned so the step retries.
-pub(crate) async fn profile_firmware_object(
-    rack_id: &RackId,
+/// Loads the Domain profile's default firmware object. Without a known
+/// profile or a firmware object there is no source and the step is skipped,
+/// as Rack maintenance does. Fetch and JSON failures are returned so the step
+/// retries.
+async fn profile_firmware_object(
+    domain: &NvLinkDomain,
+    profile: Option<model::rack_type::RackProfile>,
     services: &NvLinkDomainStateHandlerServices,
 ) -> Result<Option<(model::rack_type::RackProfile, String)>, StateHandlerError> {
-    let rack = db_rack::find_by(
-        &services.db_pool,
-        db::ObjectColumnFilter::One(db_rack::IdColumn, rack_id),
-    )
-    .await?
-    .pop();
-    let Some(profile) = rack
-        .and_then(|rack| rack.rack_profile_id)
-        .and_then(|profile_id| services.rack_profiles.get(profile_id.as_str()))
-    else {
-        tracing::info!(%rack_id, "Rack profile is missing or unknown; no firmware source");
+    let domain_id = &domain.id;
+    let Some(profile) = profile else {
+        tracing::info!(%domain_id, "Domain rack profile is missing or unknown; no firmware source");
         return Ok(None);
     };
     let Some(firmware_object) = profile.firmware_object.as_ref() else {
-        tracing::info!(%rack_id, "Rack profile has no firmware object; no firmware source");
+        tracing::info!(%domain_id, "Domain rack profile has no firmware object; no firmware source");
         return Ok(None);
     };
     let config_json = services
@@ -270,7 +286,7 @@ pub(crate) async fn profile_firmware_object(
                 "configured SOT firmware object is not a JSON object: {e}"
             ))
         })?;
-    Ok(Some((profile.clone(), config_json)))
+    Ok(Some((profile, config_json)))
 }
 
 async fn start(
@@ -304,12 +320,18 @@ async fn start(
     };
 
     let mut sources = Vec::new();
-    for (rack_id, rack) in &targets {
-        if rack.machine_ids.is_empty() && rack.switch_ids.is_empty() {
-            continue;
-        }
-        match rack_source(rack_id, requested.as_deref(), ctx.services).await? {
-            Ok(Some((profile, config_json))) => sources.push((rack_id, rack, profile, config_json)),
+    if targets
+        .values()
+        .any(|rack| !rack.machine_ids.is_empty() || !rack.switch_ids.is_empty())
+    {
+        match domain_source(&state.domain, requested.as_deref(), ctx.services).await? {
+            Ok(Some((profile, config_json))) => {
+                for (rack_id, rack) in &targets {
+                    if !rack.machine_ids.is_empty() || !rack.switch_ids.is_empty() {
+                        sources.push((rack_id, rack, profile.clone(), config_json.clone()));
+                    }
+                }
+            }
             Ok(None) => {}
             Err(cause) => return Ok(error(cause)),
         }
@@ -432,7 +454,7 @@ async fn start(
 
     if submitted.is_empty() {
         let mut txn = ctx.services.db_pool.txn_begin().await?;
-        db::nvlink_domain::lifecycle::lock_snapshot(&mut txn, state)
+        db::nvlink_domain::lifecycle::lock_controller_state(&mut txn, state)
             .await?
             .check_applied()?;
         db::nvlink_domain::lifecycle::update_firmware_upgrade_jobs(
@@ -448,7 +470,7 @@ async fn start(
 
     let initiator = nvlink_domain_maintenance_initiator(&state.domain.id);
     let mut txn = ctx.services.db_pool.txn_begin().await?;
-    db::nvlink_domain::lifecycle::lock_snapshot(&mut txn, state)
+    db::nvlink_domain::lifecycle::lock_controller_state(&mut txn, state)
         .await?
         .check_applied()?;
     for rack_id in submitted {
@@ -738,7 +760,7 @@ async fn wait_for_complete(
 
     let initiator = nvlink_domain_maintenance_initiator(&state.domain.id);
     let mut txn = ctx.services.db_pool.txn_begin().await?;
-    db::nvlink_domain::lifecycle::lock_snapshot(&mut txn, state)
+    db::nvlink_domain::lifecycle::lock_controller_state(&mut txn, state)
         .await?
         .check_applied()?;
 

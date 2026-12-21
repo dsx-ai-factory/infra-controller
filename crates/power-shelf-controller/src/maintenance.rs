@@ -177,7 +177,7 @@ async fn invoke_power_operation(
             let result = results
                 .into_iter()
                 .next()
-                .unwrap_or(PowerShelfComponentResult {
+                .unwrap_or_else(|| PowerShelfComponentResult {
                     pmc_mac: endpoint.pmc_mac,
                     success: false,
                     error: Some("component manager returned no result".into()),

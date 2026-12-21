@@ -618,11 +618,13 @@ REST Cert Manager (`nico-rest-cert-manager`) checks the client certificate and
 exact SPIFFE URI of callers to `POST /v1/pki/cloud-cert`. Its mode determines
 whether a failed check blocks issuance:
 
-- `AUDIT`, the binary and deployment default, logs callers it would reject but
-  still issues their certificates. It supports mixed-version upgrades but
-  **does not protect the endpoint**.
-- `ENFORCE` returns HTTP 401 for missing or invalid client credentials and
-  HTTP 403 for a trusted certificate whose URI is outside the allowlist.
+- `ENFORCE`, the Helm and Kustomize default, returns HTTP 401 for missing or
+  invalid client credentials and HTTP 403 for a trusted certificate whose URI
+  is outside the allowlist.
+- `AUDIT`, the binary default, logs callers it would reject but still issues
+  their certificates. It supports mixed-version upgrades but **does not protect
+  the endpoint**. Upgrading from a release that predates client authentication
+  goes through it; see [Turn on enforcement](#turn-on-enforcement).
 
 The CA endpoints (`/v1/pki/ca` and `/v1/pki/ca/pem`) and health checks do not
 require a client certificate. Both modes apply the certificate lifetime bounds
@@ -637,10 +639,18 @@ CA trust changes still require a restart.
 
 #### Turn on enforcement
 
-1. Deploy or upgrade with authorization in `AUDIT`. The umbrella chart rolls
-   both services without ordering guarantees. Wait for the client certificate
-   and both deployments to become ready. For an externally managed client
-   certificate, provision its Secret before upgrading.
+A fresh install needs none of this. It starts in `ENFORCE`, and the same
+release issues Site Manager's client certificate and allowlists the identity
+it carries, so there is no earlier state to verify against.
+
+Upgrading a release that predates client authentication does need `AUDIT` in
+between. The two deployments roll without ordering guarantees, and a Site
+Manager that has not restarted yet presents no client certificate at all.
+
+1. Upgrade with authorization held in `AUDIT`: `CERT_AUTH_MODE=AUDIT`, or
+   Helm's `nico-rest-cert-manager.authorization.mode: AUDIT`. Wait for the
+   client certificate and both deployments to become ready. For an externally
+   managed client certificate, provision its Secret before upgrading.
 2. Complete a Site Agent credential handshake using a valid, unexpired OTP
    (`POST /v1/sitecreds`). Creating or registering a Site alone does not request
    a certificate. Inspect issuance logs from every REST Cert Manager replica
@@ -655,10 +665,9 @@ CA trust changes still require a restart.
    `authorized caller` entry with Site Manager's configured `service_identity`;
    no matching log lines is not evidence of success. Investigate every
    `rejected caller` entry and any unexpected authorized identity before continuing.
-3. Set `CERT_AUTH_MODE=ENFORCE`, or Helm's
-   `nico-rest-cert-manager.authorization.mode: ENFORCE`, and roll out REST Cert
-   Manager again. Enabling it during the initial upgrade rejects older Site
-   Manager pods and can interrupt Site Agent handshakes.
+3. Drop the `AUDIT` override to return to the `ENFORCE` default, and roll out
+   REST Cert Manager again. Enforcing during the initial upgrade rejects older
+   Site Manager pods and can interrupt Site Agent handshakes.
 
 Before rolling back to a release without client authentication, return to
 `AUDIT` and wait for REST Cert Manager's rollout. This avoids rejecting older
@@ -673,7 +682,7 @@ keys in `extraEnv`; use the dedicated values instead.
 
 | Environment variable (CLI flag) | Helm value | Default and behavior |
 |---|---|---|
-| `CERT_AUTH_MODE` (`--authorization-mode`) | `nico-rest-cert-manager.authorization.mode` | `AUDIT`. Set `ENFORCE` to reject unauthorized callers. |
+| `CERT_AUTH_MODE` (`--authorization-mode`) | `nico-rest-cert-manager.authorization.mode` | `ENFORCE` in Helm and Kustomize, `AUDIT` in the binary. Set `AUDIT` to log unauthorized callers and issue for them anyway. |
 | `CERT_AUTH_ALLOWED_IDENTITIES` (`--allowed-identities`) | `nico-rest-cert-manager.authorization.allowedIdentities` | Site Manager's ID in Helm and Kustomize, empty in the binary. `ENFORCE` won't start with an empty list. |
 | `CERT_AUTH_CLIENT_CA_FILE` (`--client-ca-file`) | `nico-rest-cert-manager.authorization.clientCaSecretName` or `nico-rest-cert-manager.authorization.clientCaFile` | Empty trusts the effective signing CA. The Secret option mounts `ca.crt` at `/etc/pki/client-ca/ca.crt`; the path option reads an existing mount. Set only one. |
 | `CREDS_MANAGER_CLIENT_CERT_PATH` / `CREDS_MANAGER_CLIENT_KEY_PATH` (`--creds-manager-client-cert-path` / `--creds-manager-client-key-path`) | `nico-rest-site-manager.clientCertificate.secretName` | Helm and Kustomize mount `/etc/credsmgr-client/tls.crt` and `/etc/credsmgr-client/tls.key` from `site-manager-client-tls`. The binary defaults to neither, which only works with `AUDIT` or an older REST Cert Manager. |

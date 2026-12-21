@@ -18,9 +18,10 @@
 # preflight.sh — pre-flight checks for setup.sh
 #
 # Run standalone before setup.sh to catch configuration issues early:
-#   source ./preflight.sh
+#   bash ./preflight.sh
 #
-# Also sourced automatically at the start of every setup.sh run.
+# Use the same DPF flags or environment as for setup.sh. When setup.sh
+# sources preflight, it supplies the settings it has already resolved.
 # -y accepts routine prompts. To bypass ordinary preflight errors explicitly,
 # run bash ./preflight.sh --ignore-preflight-errors. Database safety errors
 # always stop preflight.

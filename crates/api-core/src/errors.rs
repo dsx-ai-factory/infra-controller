@@ -21,8 +21,6 @@ use std::sync::Arc;
 
 use ::rpc::errors::RpcDataConversionError;
 use carbide_ib_fabric::errors::IbError;
-use carbide_redfish::libredfish::RedfishClientCreationError;
-use carbide_redfish::libredfish::dpu_bios::is_dpu_bios_attributes_not_ready;
 use carbide_resource_pool::provider::ResourcePoolProviderError;
 use carbide_resource_pool::registration::RegistrationError;
 use carbide_resource_pool::remote::RemoteResourcePoolError;
@@ -44,7 +42,6 @@ use model::errors::{ErrorCode, ErrorSubsystem, ModelError, OperatorError};
 use model::hardware_info::HardwareInfoError;
 use model::network_devices::LldpError;
 use model::resource_pool::remote::AllocationFailureCode;
-use model::site_explorer::EndpointExplorationError;
 use model::tenant::TenantError;
 use model::vpc::VpcCapabilityError;
 use model::{ConfigValidationError, resource_pool};
@@ -176,15 +173,6 @@ pub enum CarbideError {
 
     #[error("error in DHCP allocation/handling: {0}")]
     DhcpError(#[from] DhcpError),
-
-    #[error("error in libredfish: {0}")]
-    RedfishError(#[from] libredfish::RedfishError),
-
-    #[error("could not create connection to redfish API to {machine_id}, check logs")]
-    RedfishClientCreation {
-        inner: Box<RedfishClientCreationError>,
-        machine_id: MachineId,
-    },
 
     #[error("could not connect to BMC: {0}")]
     BmcConnection(String),
@@ -321,6 +309,11 @@ pub enum CarbideError {
         /// The local step whose wait budget expired, such as `DPU admin lock admission`.
         operation: &'static str,
     },
+
+    /// An operator NIC firmware RPC exceeded its database deadline. The message
+    /// identifies the RPC and advises queue callers to read status before retrying.
+    #[error("{0}")]
+    NicFirmwareDeadlineExceeded(&'static str),
 
     /// A reserved MLX command's local database or reply wait expired.
     #[error(
@@ -659,6 +652,7 @@ impl OperatorError for CarbideError {
             CarbideError::ResourcePoolCancelled { .. } => ErrorCode::nico(Api, 499),
             CarbideError::ForceDeletePreparationDeadlineExceeded
             | CarbideError::ResourcePoolDeadlineExceeded { .. }
+            | CarbideError::NicFirmwareDeadlineExceeded(_)
             | CarbideError::MlxCommandDeadlineExceeded { .. } => ErrorCode::nico(Api, 504),
             CarbideError::ResourcePoolRegistration(error) => ErrorCode::nico(
                 Api,
@@ -681,24 +675,14 @@ impl OperatorError for CarbideError {
                     _ => 500,
                 },
             ),
-            CarbideError::RedfishError(error) if is_dpu_bios_attributes_not_ready(error) => {
-                EndpointExplorationError::INVALID_DPU_REDFISH_BIOS_RESPONSE_CODE
-            }
-            CarbideError::RedfishError(_)
-            | CarbideError::RedfishClientCreation { .. }
-            | CarbideError::BmcConnection(_) => ErrorCode::nico(Redfish, 500),
+            CarbideError::BmcConnection(_) => ErrorCode::nico(Redfish, 500),
             _ => ErrorCode::nico(Api, 500),
         }
     }
 
     fn operator_mitigation(&self) -> Option<&'static str> {
         match self {
-            CarbideError::RedfishError(error) if is_dpu_bios_attributes_not_ready(error) => {
-                Some(EndpointExplorationError::INVALID_DPU_REDFISH_BIOS_RESPONSE_MITIGATION)
-            }
-            CarbideError::RedfishError(_)
-            | CarbideError::RedfishClientCreation { .. }
-            | CarbideError::BmcConnection(_) => {
+            CarbideError::BmcConnection(_) => {
                 Some("Check BMC reachability, credentials, and Redfish service health.")
             }
             CarbideError::Ipv6LoopbackBackfillContended { .. } => Some(
@@ -939,7 +923,8 @@ impl From<CarbideError> for tonic::Status {
             CarbideError::ResourcePoolDeadlineExceeded { operation } => {
                 Status::deadline_exceeded(format!("{operation} timed out"))
             }
-            error @ CarbideError::MlxCommandDeadlineExceeded { .. } => {
+            error @ (CarbideError::MlxCommandDeadlineExceeded { .. }
+            | CarbideError::NicFirmwareDeadlineExceeded(_)) => {
                 Status::deadline_exceeded(error.to_string())
             }
             CarbideError::PermissionDeniedError(msg) => Status::permission_denied(msg),
@@ -1699,25 +1684,6 @@ fn uuid_conversion_status_includes_invalid_argument_metadata() {
                 .expect("operator error code should be ASCII");
             (status.code(), code.to_owned())
         },
-    );
-}
-
-#[test]
-fn dpu_bios_redfish_error_uses_dpu_operator_schema() {
-    let err = CarbideError::RedfishError(libredfish::RedfishError::MissingKey {
-        key: "HostPrivilegeLevel".to_string(),
-        url: "Systems/{}/Bios".to_string(),
-    });
-
-    let schema = err.operator_error_schema();
-
-    assert_eq!(
-        schema.error_code,
-        EndpointExplorationError::INVALID_DPU_REDFISH_BIOS_RESPONSE_CODE
-    );
-    assert_eq!(
-        schema.mitigation.as_deref(),
-        Some(EndpointExplorationError::INVALID_DPU_REDFISH_BIOS_RESPONSE_MITIGATION)
     );
 }
 

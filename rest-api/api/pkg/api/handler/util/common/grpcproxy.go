@@ -53,7 +53,26 @@ func ExecuteCoreGRPC(
 	secretFields ...string,
 ) *cutil.APIError {
 	workflowID := fmt.Sprintf("core-grpc-%s-%s", path.Base(fullMethod), uuid.NewString())
-	return executeGRPCProxy(ctx, stc, grpcproxy.Core, fullMethod, req, resp, workflowID, temporalEnums.WORKFLOW_ID_CONFLICT_POLICY_UNSPECIFIED, secretKey, secretFields...)
+	return executeGRPCProxy(ctx, stc, grpcproxy.Core, fullMethod, req, resp, workflowID, temporalEnums.WORKFLOW_ID_CONFLICT_POLICY_UNSPECIFIED, secretKey, secretFields, nil)
+}
+
+// ExecuteCoreGRPCWithResponseSecrets behaves like ExecuteCoreGRPC and also
+// keeps the named top-level protojson response fields out of Temporal history:
+// the site returns them encrypted with secretKey and they are merged back
+// before resp is decoded. A site agent that predates response redaction
+// returns them unredacted.
+func ExecuteCoreGRPCWithResponseSecrets(
+	ctx context.Context,
+	stc tclient.Client,
+	fullMethod string,
+	req proto.Message,
+	resp proto.Message,
+	secretKey string,
+	secretFields []string,
+	responseSecretFields []string,
+) *cutil.APIError {
+	workflowID := fmt.Sprintf("core-grpc-%s-%s", path.Base(fullMethod), uuid.NewString())
+	return executeGRPCProxy(ctx, stc, grpcproxy.Core, fullMethod, req, resp, workflowID, temporalEnums.WORKFLOW_ID_CONFLICT_POLICY_UNSPECIFIED, secretKey, secretFields, responseSecretFields)
 }
 
 // ExecuteCoreGRPCWithConflictPolicy proxies a Core request with a caller-supplied
@@ -79,7 +98,7 @@ func ExecuteCoreGRPCWithConflictPolicy(
 	if strings.TrimSpace(workflowID) == "" {
 		return cutil.NewAPIError(http.StatusInternalServerError, "Core proxy request requires a workflow ID", nil)
 	}
-	apiErr := executeGRPCProxy(ctx, stc, grpcproxy.Core, fullMethod, req, resp, workflowID, conflictPolicy, secretKey, secretFields...)
+	apiErr := executeGRPCProxy(ctx, stc, grpcproxy.Core, fullMethod, req, resp, workflowID, conflictPolicy, secretKey, secretFields, nil)
 	if apiErr == nil {
 		return nil
 	}
@@ -120,7 +139,7 @@ func ExecuteFlowGRPC(
 	secretKey string,
 	secretFields ...string,
 ) *cutil.APIError {
-	return executeGRPCProxy(ctx, stc, grpcproxy.Flow, fullMethod, req, resp, workflowID, conflictPolicy, secretKey, secretFields...)
+	return executeGRPCProxy(ctx, stc, grpcproxy.Flow, fullMethod, req, resp, workflowID, conflictPolicy, secretKey, secretFields, nil)
 }
 
 // ProxyFlowGRPC dispatches one already-validated request to Flow through the
@@ -231,13 +250,14 @@ func executeGRPCProxy(
 	workflowID string,
 	conflictPolicy temporalEnums.WorkflowIdConflictPolicy,
 	secretKey string,
-	secretFields ...string,
+	secretFields []string,
+	responseSecretFields []string,
 ) *cutil.APIError {
 	// Refuse the combination rather than fall through to sending the request
 	// unredacted: without a key the secrets cannot travel encrypted, and the
 	// caller named them precisely because they must not reach Temporal history
 	// in cleartext.
-	if len(secretFields) > 0 && secretKey == "" {
+	if (len(secretFields) > 0 || len(responseSecretFields) > 0) && secretKey == "" {
 		return cutil.NewAPIError(http.StatusInternalServerError, fmt.Sprintf("Failed to encode %s proxy request", backend.Label), fmt.Errorf("secret fields named for %s without a secret key", fullMethod))
 	}
 
@@ -273,9 +293,10 @@ func executeGRPCProxy(
 	defer cancel()
 
 	we, err := stc.ExecuteWorkflow(wfCtx, workflowOptions, backend.WorkflowName, grpcproxy.Request{
-		FullMethod:       fullMethod,
-		RequestJSON:      reqJSON,
-		EncryptedSecrets: encryptedSecrets,
+		FullMethod:           fullMethod,
+		RequestJSON:          reqJSON,
+		EncryptedSecrets:     encryptedSecrets,
+		ResponseSecretFields: responseSecretFields,
 	})
 	if err != nil {
 		// Either way the start may have reached the server before the wait
@@ -318,8 +339,33 @@ func executeGRPCProxy(
 		return cutil.NewAPIError(code, werr.Error(), nil).WithCause(resultErr)
 	}
 
-	if resp != nil && len(out.ResponseJSON) > 0 {
-		decodeErr := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(out.ResponseJSON, resp)
+	respJSON := []byte(out.ResponseJSON)
+	if len(responseSecretFields) > 0 && len(respJSON) > 0 {
+		redacted, ciphertext, detachErr := grpcproxy.DetachEncryptedSecrets(respJSON)
+		if detachErr != nil {
+			return cutil.NewAPIError(http.StatusInternalServerError, fmt.Sprintf("Failed to decode %s proxy response", backend.Label), fmt.Errorf("read response secrets for %s: %w", fullMethod, detachErr))
+		}
+		respJSON = redacted
+		// No ciphertext means the response held none of the named fields, or
+		// the site agent predates response redaction and returned them in the
+		// response itself.
+		var secretsJSON []byte
+		if len(ciphertext) > 0 {
+			decrypted, decryptErr := cutil.TryDecryptData(ciphertext, secretKey)
+			if decryptErr != nil {
+				return cutil.NewAPIError(http.StatusInternalServerError, fmt.Sprintf("Failed to decode %s proxy response", backend.Label), fmt.Errorf("decrypt response secrets for %s: %w", fullMethod, decryptErr))
+			}
+			secretsJSON = decrypted
+		}
+		merged, mergeErr := grpcproxy.MergeSecrets(respJSON, secretsJSON)
+		if mergeErr != nil {
+			return cutil.NewAPIError(http.StatusInternalServerError, fmt.Sprintf("Failed to decode %s proxy response", backend.Label), fmt.Errorf("merge response secrets for %s: %w", fullMethod, mergeErr))
+		}
+		respJSON = merged
+	}
+
+	if resp != nil && len(respJSON) > 0 {
+		decodeErr := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(respJSON, resp)
 		if decodeErr != nil {
 			return cutil.NewAPIError(http.StatusInternalServerError, fmt.Sprintf("Failed to decode %s proxy response", backend.Label), fmt.Errorf("decode response for %s: %w", fullMethod, decodeErr))
 		}

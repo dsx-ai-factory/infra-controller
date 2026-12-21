@@ -1337,6 +1337,7 @@ dependencies = [
  "carbide-redfish",
  "carbide-resource-pool",
  "carbide-resource-pool-api",
+ "carbide-resource-pool-postgres",
  "carbide-rms-mock",
  "carbide-rpc",
  "carbide-rpc-utils",
@@ -1375,6 +1376,7 @@ dependencies = [
  "itertools 0.14.0",
  "jsonwebtoken",
  "lazy_static",
+ "libc",
  "libnmxc",
  "libredfish",
  "librms",
@@ -1426,6 +1428,8 @@ dependencies = [
  "tonic-reflection",
  "tower",
  "tower-http 0.7.0",
+ "tpm",
+ "tpm-mock",
  "trace-propagation",
  "tracing",
  "tracing-opentelemetry",
@@ -1454,6 +1458,7 @@ dependencies = [
  "carbide-instrument",
  "carbide-ipmi",
  "carbide-machine-controller",
+ "carbide-measured-boot",
  "carbide-nvlink-manager",
  "carbide-rack",
  "carbide-redfish",
@@ -1475,18 +1480,23 @@ dependencies = [
  "ipnetwork",
  "itertools 0.14.0",
  "mac_address",
+ "rcgen",
  "serde_json",
  "sha2 0.11.0",
  "sqlx",
  "state-controller",
  "tempfile",
+ "time",
  "tokio",
  "tokio-util",
  "toml 1.1.2+spec-1.1.0",
  "tonic",
  "tracing",
  "tracing-subscriber",
+ "tss-esapi",
  "uuid",
+ "x509-parser",
+ "yasna",
 ]
 
 [[package]]
@@ -2217,7 +2227,6 @@ dependencies = [
  "tonic",
  "tracing",
  "tracing-subscriber",
- "typed-builder",
 ]
 
 [[package]]
@@ -3137,6 +3146,7 @@ dependencies = [
  "async-trait",
  "carbide-api-db",
  "carbide-api-model",
+ "carbide-health-report",
  "carbide-instrument",
  "carbide-macros",
  "carbide-rack",
@@ -3530,6 +3540,22 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+]
+
+[[package]]
+name = "carbide-resource-pool-postgres"
+version = "0.0.0"
+dependencies = [
+ "carbide-resource-pool-api",
+ "carbide-test-support",
+ "prost",
+ "sha2 0.11.0",
+ "sqlx",
+ "thiserror 2.0.18",
+ "tokio",
+ "tonic",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -8119,6 +8145,9 @@ version = "0.0.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -12478,6 +12507,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tpm"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "hex",
+ "sha2 0.11.0",
+ "thiserror 2.0.18",
+ "zeroize",
+]
+
+[[package]]
 name = "tpm-mock"
 version = "0.1.0"
 dependencies = [
@@ -12490,6 +12530,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.18",
  "time",
+ "tpm",
  "x509-parser",
  "zeroize",
 ]

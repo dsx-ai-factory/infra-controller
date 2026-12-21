@@ -87,21 +87,25 @@ use crate::{
 /// same accepted network configuration for service-VPC reservations.
 ///
 /// # Arguments
-/// * `machine_id` - DPU identity used for Core requests, status, inventory, and metrics.
-/// * `factory_mac_address` - Factory MAC used when collecting Ethernet interface status.
+/// * `identity` - DPU ID for Core requests and factory MAC for Ethernet interface status.
 /// * `carbide_client_config` - TLS and node-token settings shared by Core clients for fetches and reports.
 /// * `agent_config` - Agent settings for networking, metadata services, and periodic work.
 /// * `options` - Run-command options selecting the deployment mode, HBN updates, and enabled services.
 /// * `network_config` - Cache populated by the fetcher; `None` makes reservation lookup unavailable.
 ///   Callers must pass the same cache to AgentLocal for service-VPC reservation lookups.
 pub(super) async fn setup_and_run(
-    machine_id: DpuMachineId,
-    factory_mac_address: MacAddress,
+    crate::Registration {
+        machine_id,
+        factory_mac_address,
+    }: crate::Registration,
     carbide_client_config: Arc<CarbideClientConfig>,
     agent_config: AgentConfig,
     options: command_line::RunOptions,
     network_config: Arc<arc_swap::ArcSwapOption<rpc::ManagedHostNetworkConfigResponse>>,
+    control: &RunControl,
+    background_tasks: &mut JoinSet<()>,
 ) -> eyre::Result<()> {
+    let cancel_token = control.cancellation().clone();
     let fmds_requires_ipv6 = agent_config.fmds_armos_networking.ipv6_gateway()?.is_some();
     systemd::notify_start().await?;
     tracing::info!(
@@ -139,8 +143,11 @@ pub(super) async fn setup_and_run(
         machine_info,
         instrumentation.clone(),
     );
-    tokio::task::spawn(async move {
-        remediation_executor.run().await;
+    let remediation_cancel = cancel_token.child_token();
+    background_tasks.spawn(async move {
+        remediation_executor
+            .run(remediation_cancel.cancelled_owned())
+            .await;
     });
 
     let instance_metadata_state = Arc::new(
@@ -204,11 +211,6 @@ pub(super) async fn setup_and_run(
         }
     }
 
-    // Retain the metadata listener with the other background services so it
-    // stops before the main loop hands control back to its caller.
-    let mut background_tasks = JoinSet::new();
-    let control = RunControl::default();
-    let cancel_token = control.cancellation().clone();
     let mut pending_metadata_service = None;
 
     // And now set up our FMDS updater, which will either be our original
@@ -251,7 +253,7 @@ pub(super) async fn setup_and_run(
                 metrics.clone(),
                 instance_metadata_state.clone(),
                 fmds_requires_ipv6,
-                &mut background_tasks,
+                background_tasks,
                 cancel_token.clone(),
             )
             .await;
@@ -317,12 +319,12 @@ pub(super) async fn setup_and_run(
         tracing::error!(error = %e, "Couldn't ensure DOCA pods");
     }
 
-    let fmds_minimum_hbn_version = Version::from(FMDS_MINIMUM_HBN_VERSION).ok_or(eyre::eyre!(
-        "unable to convert string: {FMDS_MINIMUM_HBN_VERSION} to version"
-    ))?;
-    let nvue_minimum_hbn_version = Version::from(NVUE_MINIMUM_HBN_VERSION).ok_or(eyre::eyre!(
-        "unable to convert string: {NVUE_MINIMUM_HBN_VERSION} to version"
-    ))?;
+    let fmds_minimum_hbn_version = Version::from(FMDS_MINIMUM_HBN_VERSION).ok_or_else(|| {
+        eyre::eyre!("unable to convert string: {FMDS_MINIMUM_HBN_VERSION} to version")
+    })?;
+    let nvue_minimum_hbn_version = Version::from(NVUE_MINIMUM_HBN_VERSION).ok_or_else(|| {
+        eyre::eyre!("unable to convert string: {NVUE_MINIMUM_HBN_VERSION} to version")
+    })?;
 
     if options.agent_platform_type.is_dpu_os()
         && let Err(err) = crate::ovs::set_vswitchd_yield().await
@@ -355,6 +357,8 @@ pub(super) async fn setup_and_run(
             }),
         },
         instrumentation.clone(),
+        control,
+        background_tasks,
     )
     .await;
 
@@ -491,7 +495,7 @@ pub(super) async fn setup_and_run(
             }
         },
         LLDP_COLLECTION_INTERVAL,
-        &mut background_tasks,
+        background_tasks,
         cancel_token.clone(),
     );
 
@@ -528,16 +532,13 @@ pub(super) async fn setup_and_run(
         fmds_instance_config_version: FmdsInstanceConfigVersion::default(),
         last_ovs_restart_version: None,
         ovs_restart_retry_backoff: None,
-        background_tasks: &mut background_tasks,
+        background_tasks,
         cancel_token: &cancel_token,
         fmds_ipv6_gateway: None,
         fmds_supported: false,
     };
 
-    let outcome = main_loop.run(&control).await;
-    cancel_token.cancel();
-    background_tasks.join_all().await;
-    outcome
+    main_loop.run(control).await
 }
 
 /// Keep an exact IPv6 listener pending until reconciliation assigns its address.
@@ -1095,7 +1096,12 @@ impl LinuxAgentPlatform<'_> {
                 factory_mac_address: self.factory_mac_address,
             },
             build_version: &version,
+            exit_when_removed: false,
             timings: AgentTimings {
+                config_fetch_interval: Duration::from_secs(
+                    self.agent_config.period.network_config_fetch_secs,
+                ),
+                startup_retry_interval: None,
                 active_interval: Duration::from_secs(
                     self.agent_config.period.main_loop_active_secs,
                 ),
@@ -1571,7 +1577,7 @@ impl AgentPlatform for LinuxAgentPlatform<'_> {
         };
 
         let hbn_version = Version::from(hbn_version.as_str())
-            .ok_or(eyre::eyre!("unable to convert string to version"))?;
+            .ok_or_else(|| eyre::eyre!("unable to convert string to version"))?;
         // HBN changed their naming scheme in HBN 2.3 from _sf to _if so we will pass that little bit around
         // after doing an initial version check instead of assuming _sf
         self.hbn_device_names = HBNDeviceNames::new(hbn_version.clone());
@@ -1608,6 +1614,11 @@ impl AgentPlatform for LinuxAgentPlatform<'_> {
     }
 
     async fn apply_dhcp(&mut self, plan: &AgentNetworkPlan<'_>) -> eyre::Result<bool> {
+        self.service_addrs
+            .retry_unresolved_pxe(ethernet_virtualization::dhcp_required_pxe_families(
+                plan.desired,
+            ))
+            .await;
         ethernet_virtualization::update_dhcp(
             &self.agent_config.hbn.root_dir,
             plan.desired,
@@ -1992,6 +2003,14 @@ async fn record_network_status(
         }
     };
 
+    record_network_status_on_client(&mut client, status, instrumentation).await
+}
+
+pub(super) async fn record_network_status_on_client(
+    client: &mut carbide_tls_client::CarbideClientT,
+    status: rpc::DpuNetworkStatus,
+    instrumentation: &carbide_instrument::Instrumentation,
+) -> Result<(), eyre::Report> {
     match client
         .record_dpu_network_status(tonic::Request::new(status))
         .await

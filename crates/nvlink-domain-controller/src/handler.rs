@@ -19,6 +19,7 @@ use crate::deleting::handle_deleting;
 use crate::discovering::handle_discovering;
 use crate::error_state::handle_error;
 use crate::firmware::handle_firmware_upgrade;
+use crate::firmware_consistency::observe as observe_firmware_consistency;
 use crate::maintenance::handle_maintenance;
 use crate::nmx::handle_configure_nmx_cluster;
 use crate::nvos::handle_nvos_update;
@@ -94,6 +95,11 @@ impl NvLinkDomainStateHandler {
                 } => return handle_configure_nmx_cluster(state, configure_nmx_cluster, ctx).await,
                 _ => {}
             }
+        }
+        if state.deleted.is_none() && matches!(controller_state, NvLinkDomainState::Ready) {
+            // The check reads switch inventory from the backend, so it runs
+            // before the Domain row is locked and never fails the iteration.
+            observe_firmware_consistency(state, ctx.services).await;
         }
         let mut txn = ctx.services.db_pool.txn_begin().await?;
         db::nvlink_domain::lifecycle::lock_snapshot(&mut txn, state)

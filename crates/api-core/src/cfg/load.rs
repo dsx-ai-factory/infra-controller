@@ -23,14 +23,15 @@ use carbide_nvlink_manager::config::{
     DefaultNmxCCa, DefaultNmxCClientTls, DefaultNmxCTls, NvLinkConfig,
 };
 use eyre::WrapErr;
-use figment::providers::{Env, Format, Toml};
+use figment::providers::{Env, Format, Serialized, Toml};
 use figment::value::{Dict, Map, Value};
 use figment::{Figment, Metadata, Profile, Provider};
 use itertools::Itertools;
 use serde::de::DeserializeOwned;
 
 use super::file::{
-    CarbideConfig, InitialObjectsConfig, SupernicFirmwareProfileDiagnostic, VpcPeeringPolicy,
+    CarbideConfig, DpfDeploymentConfig, InitialObjectsConfig, SupernicFirmwareProfileDiagnostic,
+    VpcPeeringPolicy,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -329,7 +330,12 @@ fn merge_carbide_config_providers(
     site: Option<impl Provider>,
     environment: impl Provider,
 ) -> Figment {
-    let mut figment = Figment::new().merge(NormalizeLegacyKeys(global));
+    // Apply defaults only to BF3, below all operator-supplied configuration sources.
+    let mut figment = Figment::from(Serialized::default(
+        "dpf.deployments.bf3",
+        DpfDeploymentConfig::default(),
+    ))
+    .merge(NormalizeLegacyKeys(global));
     if let Some(site) = site {
         figment = figment.merge(NormalizeLegacyKeys(site));
     }
@@ -644,6 +650,64 @@ mod tests {
     use super::*;
     use crate::cfg::file::BmcBackend;
     use crate::logging::stream::{LogStream, LogStreamLayer};
+
+    #[test]
+    #[allow(clippy::result_large_err)] // Figment controls the error representation.
+    fn bf3_boot_hold_inherits_deployment_defaults() {
+        figment::Jail::expect_with(|jail| {
+            let defaults = DpfDeploymentConfig::default();
+            let gb200_defaults = defaults.bf3_gb200();
+            let boot_hold = "[dpf.deployments.bf3]\nenable_delay_host_init = true";
+            let site_bfb = "https://example.com/site.bfb";
+            for (site, custom_bfb, enabled) in [
+                ("", None, false),
+                (boot_hold, None, true),
+                (boot_hold, Some(site_bfb), true),
+            ] {
+                let mut base = include_str!("test_data/min_config.toml").to_string();
+                if let Some(bfb) = custom_bfb {
+                    base += &format!("\n[dpf.deployments.bf3]\nbfb_url = '{bfb}'\n");
+                }
+                jail.create_file("base.toml", &base)?;
+                jail.create_file("site.toml", site)?;
+                let config =
+                    parse_carbide_config(Path::new("base.toml"), Some(Path::new("site.toml")))
+                        .expect("a partial BF3 deployment must load");
+                let deployments = &config.dpf.deployments;
+                deployments.validate_provisioning_sources().unwrap();
+                deployments.validate_unique_identifiers().unwrap();
+                for (deployment, expected) in [
+                    (&deployments.bf3, &defaults),
+                    (&deployments.bf3.bf3_gb200(), &gb200_defaults),
+                ] {
+                    assert_eq!(deployment.enable_delay_host_init, enabled);
+                    assert_eq!(
+                        deployment.bfb_url.as_deref(),
+                        custom_bfb.or(expected.bfb_url.as_deref())
+                    );
+                    assert_eq!(deployment.flavor_name, expected.flavor_name);
+                    assert_eq!(deployment.deployment_name, expected.deployment_name);
+                    assert_eq!(deployment.node_label_key, expected.node_label_key);
+                }
+            }
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn bf3_defaults_do_not_supply_bf4_identifiers() {
+        for name in ["bf4_generic", "bf4_astra"] {
+            let partial = format!("[dpf.deployments.{name}]\nenable_delay_host_init = true");
+            let error = merge_carbide_config_providers(
+                Toml::string(include_str!("test_data/min_config.toml")),
+                Some(Toml::string(&partial)),
+                Toml::string(""),
+            )
+            .extract::<CarbideConfig>()
+            .expect_err("BF4 deployment identifiers are required");
+            assert!(error.to_string().contains("missing field `flavor_name`"));
+        }
+    }
 
     #[test]
     fn web_ui_settings_use_the_right_source() {

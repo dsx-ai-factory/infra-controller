@@ -17,9 +17,14 @@
 
 pub mod file;
 pub mod load;
+mod postgres;
 mod provenance;
 /// Named resource-pool backend configuration and endpoint validation.
 pub mod resource_pool;
+
+pub use postgres::postgres_connect_options;
+#[cfg(test)]
+pub(crate) use postgres::postgres_url_option_supported;
 
 /// The configuration reference document (`README.md`), embedded so the admin
 /// web UI can render per-field types, defaults, and descriptions for every

@@ -33,7 +33,7 @@ use model::network_segment::{
 use sqlx::PgConnection;
 
 use crate::config_drift::{ConfigDefinitionDrifted, ConfigDriftKind, ConfigResourceKind};
-use crate::db_read::DbReader;
+use crate::db_read::{AsDbReader, DbReader};
 use crate::instance_address::UsedOverlayNetworkIpResolver;
 use crate::ip_allocator::{IpAllocator, UsedIpResolver};
 use crate::machine_interface::{UsedAdminNetworkIpResolver, num_free_host_addresses};
@@ -308,19 +308,17 @@ pub async fn for_managed_static_address(
     Ok(segment)
 }
 
-/// Resolve the segment that owns a configured static address.
+/// Resolves the segment that owns a configured static address.
 ///
-/// Addresses outside managed prefixes use `static-assignments`.
-pub async fn for_static_address<DB>(
+/// Only an address outside all managed prefixes falls back to `static-assignments`.
+/// Both lookups use the supplied reader; a pool reader does not give them a shared snapshot.
+pub async fn for_static_address<DB: AsDbReader>(
     conn: &mut DB,
     address: IpAddr,
-) -> DatabaseResult<NetworkSegment>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
-    match for_prefix_containing_address(&mut *conn, address).await? {
+) -> DatabaseResult<NetworkSegment> {
+    match for_prefix_containing_address(conn.as_db_reader(), address).await? {
         Some(segment) => Ok(segment),
-        None => static_assignments(&mut *conn).await,
+        None => static_assignments(conn.as_db_reader()).await,
     }
 }
 
@@ -969,14 +967,40 @@ pub async fn find_ids(
     Ok(ids)
 }
 
-pub async fn find_by<'a, C: ColumnInfo<'a, TableType = NetworkSegment>, DB>(
+/// Loads matching segments, with history or per-prefix free-address counts when requested.
+/// Each query borrows the supplied reader. With a pool reader, address usage can change
+/// between loading the segments and counting their free addresses.
+///
+/// For example, to look up a static address and read capacity for its segment if it is ready:
+///
+/// ```rust,no_run
+/// use std::net::IpAddr;
+///
+/// use db::db_read::AsDbReader;
+/// use db::{DatabaseResult, ObjectColumnFilter, network_segment};
+/// use model::network_segment::{NetworkSegment, NetworkSegmentSearchConfig};
+///
+/// async fn ready_segment_with_counts(
+///     db: &mut impl AsDbReader,
+///     address: IpAddr,
+/// ) -> DatabaseResult<Option<NetworkSegment>> {
+///     let id = network_segment::for_static_address(db, address).await?.id;
+///     if !network_segment::are_network_segments_ready(db, &[id]).await? {
+///         return Ok(None);
+///     }
+///     let options = NetworkSegmentSearchConfig {
+///         include_num_free_ips: true,
+///         ..Default::default()
+///     };
+///     let filter = ObjectColumnFilter::One(network_segment::IdColumn, &id);
+///     Ok(network_segment::find_by(db, filter, options).await?.pop())
+/// }
+/// ```
+pub async fn find_by<'a, C: ColumnInfo<'a, TableType = NetworkSegment>, DB: AsDbReader>(
     conn: &mut DB,
     filter: ObjectColumnFilter<'a, C>,
     search_config: NetworkSegmentSearchConfig,
-) -> Result<Vec<NetworkSegment>, DatabaseError>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> Result<Vec<NetworkSegment>, DatabaseError> {
     let mut query = FilterableQueryBuilder::new(if search_config.include_history {
         network_segment_snapshot_with_history_query!()
     } else {
@@ -986,7 +1010,7 @@ where
 
     let mut all_records = query
         .build_query_as()
-        .fetch_all(&mut *conn)
+        .fetch_all(conn.as_db_reader())
         .await
         .map_err(|e| DatabaseError::query(query.sql(), e))?;
 
@@ -1051,13 +1075,10 @@ pub async fn batch_find_ids_by_machine_ids(
     Ok(result)
 }
 
-async fn update_num_free_ips_into_prefix_list<DB>(
+async fn update_num_free_ips_into_prefix_list<DB: AsDbReader>(
     conn: &mut DB,
     all_records: &mut [NetworkSegment],
-) -> Result<(), DatabaseError>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> Result<(), DatabaseError> {
     for record in all_records.iter_mut().filter(|s| !s.prefixes.is_empty()) {
         // Admin, Underlay, and HostInband capacity follows host address ownership.
         // HostInband instances reuse host NIC addresses; their stored instance
@@ -1066,7 +1087,7 @@ where
             let used_ips = UsedAdminNetworkIpResolver {
                 segment_id: record.id,
             }
-            .used_ips(&mut *conn)
+            .used_ips(conn.as_db_reader())
             .await?;
             for prefix in &mut record.prefixes {
                 prefix.num_free_ips = Some(num_free_host_addresses(prefix, &used_ips)?);
@@ -1083,7 +1104,7 @@ where
         // Tenant counts use `instance_addresses.prefix`, which can reserve
         // more than one host address per allocation.
         let allocator = IpAllocator::new(
-            &mut *conn,
+            conn.as_db_reader(),
             record,
             UsedOverlayNetworkIpResolver {
                 segment_id: record.id,
@@ -1393,15 +1414,12 @@ pub async fn admin(conn: impl DbReader<'_>) -> Result<Vec<NetworkSegment>, Datab
     Ok(segments)
 }
 
-/// Are queried segment in ready state?
-/// Returns true if all segments are in Ready state, else false
-pub async fn are_network_segments_ready<DB>(
+/// Returns `true` if every matching segment is ready, including segments marked for deletion.
+/// Missing IDs are ignored, so an empty input or a query that matches no segments returns `true`.
+pub async fn are_network_segments_ready<DB: AsDbReader>(
     conn: &mut DB,
     segment_ids: &[NetworkSegmentId],
-) -> Result<bool, DatabaseError>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> Result<bool, DatabaseError> {
     let segments = find_by(
         conn,
         ObjectColumnFilter::List(IdColumn, segment_ids),
@@ -1933,6 +1951,10 @@ mod tests {
             None,
         )
         .await?;
+        txn.commit().await?;
+
+        // A separate reader can see the fallback segment, but not this parked address or prefix.
+        let mut txn = pool.txn_begin().await?;
         crate::machine_interface_address::insert_reserved(
             txn.as_mut(),
             "aa:bb:cc:dd:49:22".parse()?,
@@ -1954,6 +1976,19 @@ mod tests {
             NetworkSegmentControllerState::Ready,
         )
         .await?;
+        let matched = for_static_address(&mut txn, active_address).await?;
+        assert_eq!(matched.id, segment.id);
+
+        let filter = ObjectColumnFilter::One(IdColumn, &segment.id);
+        let options = NetworkSegmentSearchConfig {
+            include_num_free_ips: true,
+            ..Default::default()
+        };
+        let pending = find_by(&mut txn, filter.clone(), options).await?;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].prefixes.len(), 1);
+        // Five eligible hosts (.2 through .6), minus the active and parked owners.
+        assert_eq!(pending[0].prefixes[0].num_free_ips, Some(3));
         txn.commit().await?;
 
         let mut conn = pool.acquire().await?;
@@ -1971,18 +2006,9 @@ mod tests {
         assert_eq!(parked.len(), 1);
         assert_eq!(parked[0].address, parked_address);
 
-        let found = find_by(
-            conn.as_mut(),
-            ObjectColumnFilter::One(IdColumn, &segment.id),
-            NetworkSegmentSearchConfig {
-                include_num_free_ips: true,
-                ..Default::default()
-            },
-        )
-        .await?;
+        let found = find_by(conn.as_mut(), filter, options).await?;
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].prefixes.len(), 1);
-        // Five eligible hosts (.2 through .6), minus the active and parked owners.
         assert_eq!(found[0].prefixes[0].num_free_ips, Some(3));
 
         Ok(())

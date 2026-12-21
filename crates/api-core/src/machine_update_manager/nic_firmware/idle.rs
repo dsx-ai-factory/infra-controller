@@ -277,6 +277,7 @@ impl MachineUpdateManager {
             host,
             &mut preparation,
             self.config.firmware_global.nic_firmware_delivery_mode,
+            self.config.machine_state_controller.scout_reporting_timeout,
             |selected, targets| {
                 self.config.firmware_global.initial_nic_firmware_options(
                     host,
@@ -304,7 +305,9 @@ impl MachineUpdateManager {
                 .await?;
                 None
             }
-            initial::Check::Waiting | initial::Check::Update { .. } => {
+            initial::Check::Waiting
+            | initial::Check::PolicyBlocked
+            | initial::Check::Update { .. } => {
                 Some(NicFirmwareIdleUpdate::Pending { preparation, scout })
             }
         };

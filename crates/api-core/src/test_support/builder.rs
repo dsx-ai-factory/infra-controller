@@ -261,6 +261,7 @@ impl TestApiBuilder {
             self.db_pool.clone(),
             configured_providers(&runtime_config.resource_pool_backends)
                 .expect("valid resource pool backend configuration"),
+            Default::default(),
         );
         resource_pool_monitor.use_registry_clients(&self.resource_pool_registry);
 

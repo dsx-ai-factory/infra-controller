@@ -15,8 +15,9 @@
  * limitations under the License.
  */
 
-//! The probe hosts the segment-wide fabric checks run from: the admin probe host, which stands for
-//! the admin segment and, with DPF, for the DPU network, and the BMC probe host.
+//! The vantage point the segment-wide fabric checks run from: a site controller, the control
+//! plane's own view. A host inside a segment NICo manages is a vantage point of the `ingest`
+//! checklist, not of `fabric`.
 
 use std::net::IpAddr;
 
@@ -29,49 +30,25 @@ use crate::sitedef::SiteDef;
 pub(super) struct Vantage {
     pub(super) name: String,
     pub(super) target: Target,
-    /// The admin probe host: the checks that are about the DPU network run only from it.
+    /// Whether the checks that ask the DPU network's questions may run from it: a site controller
+    /// answers every question the control plane can.
     pub(super) admin: bool,
 }
 
-/// The vantage points the site definition states, and what the others lack. With a `--scope` the
-/// admin segment is probed from this host (the staging host, or the site controller the tool runs
-/// on), and with `pre-dpu` the BMC segment is left out.
-pub(super) fn probe_hosts(sd: &SiteDef) -> (Vec<Vantage>, Vec<&'static str>) {
-    let mut out = Vec::new();
-    let mut deferred = Vec::new();
-    let scope = super::scope();
-    if let Some(scope) = scope {
-        out.push(Vantage {
-            name: match scope {
-                super::Scope::Services => "this host (the staging host)".to_string(),
-                super::Scope::PreDpu => "this host (the site controller)".to_string(),
-            },
-            target: Target::Local,
-            admin: true,
-        });
-    } else {
-        match sd.hosts.probe_hosts.as_ref().and_then(|p| p.admin) {
-            Some(a) => out.push(Vantage {
-                name: format!("probeHosts.admin {a}"),
-                target: Target::Ssh(a.to_string()),
+/// The vantage points of the control plane: the first site controller, over SSH to its `hostName`.
+/// The second item says what a run lacks when the site states no controller.
+pub(super) fn vantages(sd: &SiteDef) -> (Vec<Vantage>, Vec<&'static str>) {
+    match sd.hosts.site_controllers.first() {
+        Some(sc) => (
+            vec![Vantage {
+                name: format!("site controller {}", sc.host_name),
+                target: Target::Ssh(sc.host_name.clone()),
                 admin: true,
-            }),
-            None => deferred.push("the admin segment (no hosts.probeHosts.admin)"),
-        }
+            }],
+            Vec::new(),
+        ),
+        None => (Vec::new(), vec!["no site controller is stated"]),
     }
-    if scope == Some(super::Scope::PreDpu) {
-        deferred.push("the BMC segment (outside --scope pre-dpu)");
-        return (out, deferred);
-    }
-    match sd.hosts.bmc_probe_host {
-        Some(a) => out.push(Vantage {
-            name: format!("hosts.bmcProbeHost {a}"),
-            target: Target::Ssh(a.to_string()),
-            admin: false,
-        }),
-        None => deferred.push("the BMC segment (no hosts.bmcProbeHost)"),
-    }
-    (out, deferred)
 }
 
 /// The next hop the plan states for the replies and the default route of the site controller
@@ -103,52 +80,19 @@ pub(super) fn expected_next_hop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::checklists::fabric::{Scope, with_test_scope};
     use crate::fixture::Example;
 
-    fn names(sd: &SiteDef, scope: Option<Scope>) -> (Vec<String>, Vec<&'static str>, Vec<bool>) {
-        let (v, deferred) = with_test_scope(scope, || probe_hosts(sd));
-        let local = v.iter().map(|x| x.target == Target::Local).collect();
-        (v.into_iter().map(|x| x.name).collect(), deferred, local)
-    }
-
-    /// Without a scope the probe hosts of the site definition are the vantage points. With
-    /// `services` the admin segment is probed from this host and the BMC probe host stays; with
-    /// `pre-dpu` only this host remains and the BMC segment is deferred, naming the scope.
+    /// The vantage point is the first site controller, reached over SSH by its host name.
     #[test]
-    fn a_scope_probes_the_admin_segment_from_this_host() {
+    fn the_vantage_point_is_the_first_site_controller() {
         let example = Example::new();
         example.with_ctx(|ctx| {
-            assert_eq!(
-                names(ctx.sd, None),
-                (
-                    vec![
-                        "probeHosts.admin 10.10.60.250".to_string(),
-                        "hosts.bmcProbeHost 10.10.250.20".to_string()
-                    ],
-                    vec![],
-                    vec![false, false]
-                )
-            );
-            assert_eq!(
-                names(ctx.sd, Some(Scope::Services)),
-                (
-                    vec![
-                        "this host (the staging host)".to_string(),
-                        "hosts.bmcProbeHost 10.10.250.20".to_string()
-                    ],
-                    vec![],
-                    vec![true, false]
-                )
-            );
-            assert_eq!(
-                names(ctx.sd, Some(Scope::PreDpu)),
-                (
-                    vec!["this host (the site controller)".to_string()],
-                    vec!["the BMC segment (outside --scope pre-dpu)"],
-                    vec![true]
-                )
-            );
+            let (v, deferred) = vantages(ctx.sd);
+            assert!(deferred.is_empty());
+            assert_eq!(v.len(), 1);
+            assert_eq!(v[0].name, "site controller sc1");
+            assert_eq!(v[0].target, Target::Ssh("sc1".to_string()));
+            assert!(v[0].admin);
         });
     }
 }

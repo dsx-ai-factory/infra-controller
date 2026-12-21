@@ -20,6 +20,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use carbide_uuid::machine::MachineId;
 use common::api_fixtures::{TestEnv, create_test_env};
@@ -30,16 +31,21 @@ use model::resource_pool::binding::{
     INTEGRATED_AUTHORITY_ID, ResourcePoolBackendKind, ResourcePoolBinding, ResourcePoolSelection,
     ResourcePoolValueDomain,
 };
-use model::resource_pool::common::LOOPBACK_IP_V6;
+use model::resource_pool::common::{LOOPBACK_IP_V6, VPC_VNI};
 use model::resource_pool::{
     OwnerType, ResourcePool, ResourcePoolError, ResourcePoolStats as St, ValueType,
 };
 use rpc::forge::forge_server::Forge;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
-use crate::cfg::file::{AuthConfig, CarbideConfig, ListenMode};
+use crate::cfg::file::{AuthConfig, CarbideConfig, InitialObjectsConfig, ListenMode};
 use crate::cfg::resource_pool::{ResourcePoolBackendConfig, ResourcePoolTlsConfig};
 use crate::tests::common;
+use crate::tests::common::resource_pool::{
+    REMOTE_POOL, RemotePool, RemotePoolFixture, with_sql_stall_pool,
+};
 
+mod postgres;
 mod startup;
 
 // Define an IPv4 pool from a range via the admin grpc
@@ -789,184 +795,260 @@ async fn test_allocate(db_pool: sqlx::PgPool) -> Result<(), eyre::Report> {
     Ok(())
 }
 
+/// An unknown provider pool fails before Core persists the binding or seeds its inventory.
+/// A corrected alias serves VPCs across restarts with and without the original seed.
 #[crate::sqlx_test]
-async fn startup_rejects_remote_selection_before_pool_effects(
+async fn startup_allocates_from_a_configured_and_then_retained_grpc_pool(
     db_pool: sqlx::PgPool,
 ) -> eyre::Result<()> {
-    let env = create_test_env(db_pool.clone()).await;
-    // A late rejection must not adopt a pool that predates backend bindings.
-    let legacy_pool = ResourcePool::new("unbound-before-invalid".to_owned(), ValueType::Integer);
-    let mut txn = db_pool.txn_begin().await?;
-    db::resource_pool::populate(&legacy_pool, &mut txn, vec![42], true).await?;
-    txn.commit().await?;
-    let provider = std::net::TcpListener::bind("127.0.0.1:0")?;
-    provider.set_nonblocking(true)?;
-    let original = pool_database_snapshot(&db_pool).await?;
-    assert!(
-        original
-            .bindings
-            .iter()
-            .all(|binding| binding.pool_name != legacy_pool.name())
-    );
+    use carbide_resource_pool::provider::ResourcePoolProviderError;
+    use carbide_resource_pool_api::v1;
 
-    for (scenario, listen_only, pkey_selection) in [
-        ("ordinary pool on authoritative startup", false, false),
-        ("ordinary pool on listen-only startup", true, false),
-        ("enabled IB PKey pool on authoritative startup", false, true),
-        ("disabled IB PKey pool on listen-only startup", true, true),
-    ] {
-        let mut config = (*env.api.runtime_config).clone();
-        config.listen_only = listen_only;
-        config.pools = Some(HashMap::from([(
-            "new-before-invalid".to_owned(),
-            model::resource_pool::ResourcePoolDef {
-                pool_type: model::resource_pool::ResourcePoolType::Ipv4,
-                prefix: Some("192.0.2.0/30".to_owned()),
-                ranges: Vec::new(),
-                delegate_prefix_len: None,
-            }
-            .into(),
-        )]));
-        config.resource_pool_backends.insert(
-            "remote".to_owned(),
-            ResourcePoolBackendConfig::Grpc {
-                endpoint: format!("http://{}", provider.local_addr()?).parse()?,
-                tls: None,
-            },
-        );
-        let rejected_name = if pkey_selection {
-            let fabric = config.ib_fabrics.get_mut("default").unwrap();
-            fabric.backend = Some("remote".to_owned());
-            if !listen_only {
-                config.ib_config = Some(carbide_ib_fabric::config::IBFabricConfig {
-                    enabled: true,
-                    ..Default::default()
-                });
-                fabric.pkeys = vec![model::resource_pool::Range {
-                    start: "2000".to_owned(),
-                    end: "2003".to_owned(),
-                    auto_assign: true,
-                }];
-            }
-            model::resource_pool::common::ib_pkey_pool_name("default")
-        } else {
-            let mut remote = config.pools.as_ref().unwrap()["new-before-invalid"].clone();
-            remote.backend = Some("remote".to_owned());
-            config
-                .pools
-                .as_mut()
-                .unwrap()
-                .insert("invalid-ordinary".to_owned(), remote);
-            "invalid-ordinary".to_owned()
-        };
-        let mut join_set = tokio::task::JoinSet::new();
-        let error = Box::pin(crate::start_runtime(crate::bootstrap::RuntimeInputs {
-            carbide_config: Arc::new(config),
-            initial_objects: None,
-            meter: env.test_meter.meter(),
-            instrumentation: env.api.instrumentation.clone(),
-            per_object_metrics: None,
-            join_set: &mut join_set,
-            runtime_prelude: crate::bootstrap::RuntimePrelude {
-                dynamic_settings: env.api.dynamic_settings.clone(),
-            },
-            credential_manager: env.api.credential_manager.clone(),
-            certificate_provider: env.api.certificate_provider.clone(),
-            db_pool: db_pool.clone(),
-            work_lock_manager_handle: env.api.work_lock_manager_handle.clone(),
-            secrets_context: None,
-            admin_ui_routes_builder: Box::new(|_, _| {
-                panic!("invalid pools must fail before routes")
-            }),
-            cancel_token: tokio_util::sync::CancellationToken::new(),
-        }))
+    let fixture = RemotePoolFixture::start(db_pool.clone()).await?;
+    let mut config = pool_startup_config(&fixture.env);
+    config.listen_only = false;
+    config.resource_pool_backends = fixture.env.config.resource_pool_backends.clone();
+    let initial_objects: InitialObjectsConfig = toml::from_str(
+        r#"
+        [pools.vpc-vni]
+        type = "integer"
+        backend = "fabric"
+        remote_pool = "test-remote-integer"
+        ranges = [{ start = "20001", end = "20004" }]
+
+        [vpcs.first-vpc]
+        network_virtualization_type = "flat"
+        organization_id = "grpc-tenant"
+        "#,
+    )?;
+    config.pools = initial_objects.pools.clone();
+    config.vpcs = initial_objects.vpcs.clone();
+    // An existing Integrated binding cannot be transferred by changing TOML.
+    let before = pool_database_snapshot(&db_pool).await?;
+    let error = start_and_stop_runtime(&fixture.env, config.clone())
         .await
-        .unwrap_err()
-        .to_string();
-        assert!(
-            error.contains("v2.4 requires integrated"),
-            "{scenario}: {error}"
-        );
-        assert!(error.contains(&rejected_name), "{scenario}: {error}");
-        assert!(join_set.is_empty());
-        assert_eq!(
-            pool_database_snapshot(&db_pool).await?,
-            original,
-            "{scenario}",
-        );
-    }
-    assert_eq!(
-        provider.accept().unwrap_err().kind(),
-        std::io::ErrorKind::WouldBlock
+        .expect_err("vpc-vni is already bound to Integrated");
+    assert!(
+        format!("{error:#}").contains("cannot change its saved backend"),
+        "{error:#}"
     );
-    Ok(())
-}
+    assert_eq!(fixture.provider.describes.load(Ordering::SeqCst), 0);
+    assert_eq!(pool_database_snapshot(&db_pool).await?, before);
 
-/// A saved remote binding cannot activate a provider through an otherwise
-/// unused backend definition, even after its pool selector is removed.
-#[crate::sqlx_test]
-async fn startup_rejects_saved_remote_binding_before_pool_effects(
-    db_pool: sqlx::PgPool,
-) -> eyre::Result<()> {
-    let env = create_test_env(db_pool.clone()).await;
-    // Removing a pool selector leaves its saved binding behind. Seed that
-    // state directly so startup has to check the database, too.
+    // Set up the same configuration on a site with a fresh vpc-vni pool.
+    remove_fixture_pool(&db_pool, VPC_VNI).await?;
+    // An unrelated unbound pool must not be adopted during an invalid boot.
+    let native = ResourcePool::new("unbound-local".into(), ValueType::Integer);
     let mut txn = db_pool.txn_begin().await?;
-    db::resource_pool::binding::bind_or_verify(
-        &mut txn,
-        &ResourcePoolSelection {
-            pool_name: "removed-remote-pool".to_owned(),
-            value_domain: ResourcePoolValueDomain::Integer,
-            backend_name: Some("unused".to_owned()),
-            backend_kind: ResourcePoolBackendKind::Grpc,
-            authority_id: "remote-authority".to_owned(),
-            remote_pool: "provider-pool".to_owned(),
-        },
+    db::resource_pool::populate(&native, &mut txn, vec![42], true).await?;
+    txn.commit().await?;
+    let before = pool_database_snapshot(&db_pool).await?;
+
+    // Even if the provider agrees with an IPv4 declaration, VPCs consume integers.
+    let mut wrong_domain = config.clone();
+    let ipv4_definition = toml::from_str(
+        r#"
+        type = "ipv4"
+        prefix = "192.0.2.0/24"
+        "#,
+    )?;
+    wrong_domain
+        .pools
+        .as_mut()
+        .expect("pool seeds")
+        .get_mut(VPC_VNI)
+        .expect("VNI pool")
+        .definition = ipv4_definition;
+    *fixture
+        .provider
+        .describe_response
+        .lock()
+        .expect("Describe response") = Some(v1::DescribeResponse {
+        authority_id: "test-fabric".into(),
+        pool_id: "test-integers".into(),
+        value_domain: v1::ValueDomain::IpAddress as i32,
+        ..Default::default()
+    });
+    let error = start_and_stop_runtime(&fixture.env, wrong_domain)
+        .await
+        .expect_err("VNI pool needs integers");
+    let diagnostic = format!("{error:#}");
+    assert!(
+        diagnostic.contains(VPC_VNI) && diagnostic.contains("requires integer"),
+        "{diagnostic}"
+    );
+    assert_eq!(fixture.provider.describes.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.provider.defines.load(Ordering::SeqCst), 0);
+    assert_eq!(pool_database_snapshot(&db_pool).await?, before);
+    *fixture
+        .provider
+        .describe_response
+        .lock()
+        .expect("Describe response") = None;
+
+    let mut missing_alias = config.clone();
+    missing_alias
+        .pools
+        .as_mut()
+        .expect("pool seeds")
+        .get_mut(VPC_VNI)
+        .expect("VNI pool")
+        .remote_pool = None;
+    let error = start_and_stop_runtime(&fixture.env, missing_alias)
+        .await
+        .expect_err("provider does not recognize the logical vpc-vni name");
+    assert!(error.to_string().contains(VPC_VNI), "{error:#}");
+    assert!(
+        matches!(error.downcast_ref::<ResourcePoolProviderError>(),
+            Some(ResourcePoolProviderError::Rpc(status)) if status.code() == tonic::Code::NotFound),
+        "{error:#}"
+    );
+    assert_eq!(pool_database_snapshot(&db_pool).await?, before);
+    assert_eq!(fixture.provider.defines.load(Ordering::SeqCst), 0);
+
+    let mut from_initial_objects = config.clone();
+    from_initial_objects.pools = None;
+    from_initial_objects.vpcs = None;
+    start_and_stop_runtime_with_initial_objects(
+        &fixture.env,
+        from_initial_objects,
+        Some(initial_objects),
     )
     .await?;
-    txn.commit().await?;
-    // Any connection would mean startup reached the provider before rejecting
-    // the saved binding.
-    let provider = std::net::TcpListener::bind("127.0.0.1:0")?;
-    provider.set_nonblocking(true)?;
-    let original = pool_database_snapshot(&db_pool).await?;
-    let mut config = pool_startup_config(&env);
-    config.listen_only = false;
-    // A normal seed gets past source validation. The saved remote binding
-    // must still reject startup before this new pool is written.
-    config.pools = Some(HashMap::from([(
-        "new-before-saved-remote".to_owned(),
-        model::resource_pool::ResourcePoolDef {
-            pool_type: model::resource_pool::ResourcePoolType::Ipv4,
-            prefix: Some("192.0.2.0/30".to_owned()),
-            ranges: Vec::new(),
-            delegate_prefix_len: None,
-        }
-        .into(),
-    )]));
-    config.resource_pool_backends.insert(
-        "unused".to_owned(),
-        ResourcePoolBackendConfig::Grpc {
-            endpoint: format!("http://{}", provider.local_addr()?).parse()?,
-            tls: None,
-        },
-    );
-    let error = start_and_stop_runtime(&env, config)
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("removed-remote-pool"), "{error}");
-    assert!(error.contains("v2.4 requires integrated"), "{error}");
-    assert_eq!(pool_database_snapshot(&db_pool).await?, original);
+    let binding = db::resource_pool::binding::load(&db_pool, VPC_VNI)
+        .await?
+        .expect("configured VNI pool binding");
+    assert_eq!(binding.backend_kind, ResourcePoolBackendKind::Grpc);
+    assert_eq!(binding.backend_name.as_deref(), Some("fabric"));
+    assert_eq!(binding.authority_id, "test-fabric");
+    assert_eq!(binding.remote_pool, REMOTE_POOL);
+    let definition = carbide_resource_pool::registration::latest_accepted(&db_pool, &binding)
+        .await?
+        .expect("registered VNI pool");
     assert_eq!(
-        provider.accept().unwrap_err().kind(),
-        std::io::ErrorKind::WouldBlock,
+        definition.pool.expect("provider pool").pool_id,
+        "test-integers"
     );
-    Ok(())
+    let first = db::vpc::find_by_name(&db_pool, "first-vpc").await?;
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].status.vni, Some(20_001));
+
+    // Allocating a fresh VNI proves each new runtime can use its registry.
+    for (pool_seeds, name, vni) in [
+        (config.pools.take(), "second-vpc", 20_002),
+        (Some(HashMap::new()), "third-vpc", 20_003),
+    ] {
+        config.pools = pool_seeds;
+        let vpcs = config.vpcs.as_mut().expect("VPC seeds");
+        vpcs.insert(name.to_owned(), vpcs["first-vpc"].clone());
+        start_and_stop_runtime(&fixture.env, config.clone()).await?;
+        let retained = db::resource_pool::binding::load(&db_pool, VPC_VNI).await?;
+        assert_eq!(retained.as_ref(), Some(&binding));
+        let created = db::vpc::find_by_name(&db_pool, name).await?;
+        assert_eq!(created.len(), 1, "{name}");
+        assert_eq!(created[0].status.vni, Some(vni), "{name}");
+    }
+    assert_eq!(db::vpc::find_by_name(&db_pool, "first-vpc").await?, first);
+    assert_eq!(fixture.provider.defines.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.provider.allocations.load(Ordering::SeqCst), 3);
+    fixture.stop().await
+}
+
+/// An unbound native allocation or seed still belongs to Integrated. A listener
+/// skips only genuinely absent pools; neither startup mode transfers ownership.
+#[crate::sqlx_test]
+async fn grpc_startup_preserves_unbound_native_allocations(
+    db_pool: sqlx::PgPool,
+) -> eyre::Result<()> {
+    use carbide_resource_pool::ResourcePoolRegistryError;
+
+    let fixture = RemotePoolFixture::start(db_pool.clone()).await?;
+    let mut config = pool_startup_config(&fixture.env);
+    config.resource_pool_backends = fixture.env.config.resource_pool_backends.clone();
+    let selection: model::resource_pool::ResourcePoolConfig = toml::from_str(
+        r#"
+        type = "integer"
+        backend = "fabric"
+        remote_pool = "test-integers"
+        ranges = [{ start = "41", end = "44" }]
+        "#,
+    )?;
+    let pool = ResourcePool::new("legacy-vni".to_owned(), ValueType::Integer);
+    config.pools = Some(HashMap::from([(pool.name().to_owned(), selection.clone())]));
+
+    // A listener skips a configuration-only pool even with a reachable provider.
+    config.listen_only = true;
+    start_and_stop_runtime(&fixture.env, config.clone()).await?;
+    assert_eq!(fixture.provider.describes.load(Ordering::SeqCst), 0);
+    assert!(
+        db::resource_pool::binding::load(&db_pool, pool.name())
+            .await?
+            .is_none()
+    );
+
+    let mut txn = db_pool.txn_begin().await?;
+    db::resource_pool::insert_pool_def(&mut txn, "seed-only", &selection.definition).await?;
+    db::resource_pool::populate(&pool, &mut txn, vec![42], true).await?;
+    db::resource_pool::allocate(&pool, &mut txn, OwnerType::Vpc, "existing-vpc", None).await?;
+    txn.commit().await?;
+    let before = pool_database_snapshot(&db_pool).await?;
+    for (listen_only, pool_name) in [
+        (true, "seed-only"),
+        (true, pool.name()),
+        (false, pool.name()),
+    ] {
+        config.listen_only = listen_only;
+        config.pools = Some(HashMap::from([(pool_name.to_owned(), selection.clone())]));
+        let error = start_and_stop_runtime(&fixture.env, config.clone())
+            .await
+            .expect_err("unbound native inventory cannot move to a provider");
+        assert!(
+            matches!(
+                error.downcast_ref::<ResourcePoolRegistryError>(),
+                Some(ResourcePoolRegistryError::IntegratedInventory { name }) if name == pool_name
+            ),
+            "listen_only={listen_only}: {error:#}"
+        );
+        assert_eq!(pool_database_snapshot(&db_pool).await?, before);
+        assert_eq!(fixture.provider.describes.load(Ordering::SeqCst), 0);
+    }
+    fixture.stop().await
+}
+
+/// A stalled lookup of the legacy seed must identify the pool and return within
+/// Core's inventory-read budget even without a PostgreSQL statement timeout.
+#[crate::sqlx_test]
+async fn grpc_startup_bounds_a_stalled_native_inventory_read(
+    pool_options: PgPoolOptions,
+    options: PgConnectOptions,
+) -> eyre::Result<()> {
+    let options = options.options([("statement_timeout", "0"), ("lock_timeout", "0")]);
+    // The blocker, inventory reader, and lock observer each need a connection.
+    with_sql_stall_pool(pool_options.max_connections(3), options, |database| async move {
+        let mut blocker = database.txn_begin().await?;
+        let blocker_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *blocker)
+            .await?;
+        sqlx::query("LOCK TABLE resource_pool_def IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *blocker)
+            .await?;
+        let mut lookup = Box::pin(crate::resource_pool::has_integrated_inventory(&database, "locked-pool"));
+        tokio::select! {
+            result = &mut lookup => panic!("inventory lookup finished before reaching the lock: {result:?}"),
+            _ = crate::tests::wait_for_blocked_query(&database, blocker_pid, "FROM resource_pool_def") => {},
+        }
+        let result = tokio::time::timeout(Duration::from_secs(10), lookup).await;
+        blocker.rollback().await?;
+        let error = result?.expect_err("Core's read deadline must expire while the seed is locked");
+        assert!(error.is::<tokio::time::error::Elapsed>(), "{error:#}");
+        assert!(error.to_string().contains("locked-pool"), "{error:#}");
+        Ok(())
+    })
+    .await
 }
 
 #[crate::sqlx_test]
-async fn listen_only_restart_retains_bindings_without_seeding_or_contacting_unused_backend(
+async fn listen_only_restart_preserves_existing_pools_and_skips_new_declarations(
     db_pool: sqlx::PgPool,
 ) -> eyre::Result<()> {
     let env = create_test_env(db_pool.clone()).await;
@@ -979,8 +1061,10 @@ async fn listen_only_restart_retains_bindings_without_seeding_or_contacting_unus
 
     let provider = std::net::TcpListener::bind("127.0.0.1:0")?;
     provider.set_nonblocking(true)?;
-    let absent_certificate =
-        std::env::temp_dir().join(format!("unused-resource-pool-{}.pem", uuid::Uuid::new_v4()));
+    let absent_certificate = std::env::temp_dir().join(format!(
+        "missing-resource-pool-{}.pem",
+        uuid::Uuid::new_v4()
+    ));
     assert!(!absent_certificate.exists());
     let original_bindings = db::resource_pool::binding::all(&db_pool).await?;
     assert!(
@@ -1010,38 +1094,36 @@ async fn listen_only_restart_retains_bindings_without_seeding_or_contacting_unus
             end: "2003".to_owned(),
             auto_assign: true,
         }];
-        config.pools = if restart {
-            config.resource_pool_backends.insert(
-                "unused".to_owned(),
-                ResourcePoolBackendConfig::Grpc {
-                    endpoint: format!("https://{}", provider.local_addr()?).parse()?,
-                    tls: Some(ResourcePoolTlsConfig {
-                        ca_cert_file: Some(absent_certificate.clone()),
-                        client_cert_file: Some(absent_certificate.clone()),
-                        client_key_file: Some(absent_certificate.clone()),
-                    }),
+        config.resource_pool_backends.insert(
+            "fabric".to_owned(),
+            ResourcePoolBackendConfig::Grpc {
+                endpoint: format!("https://{}", provider.local_addr()?).parse()?,
+                tls: Some(ResourcePoolTlsConfig {
+                    ca_cert_file: Some(absent_certificate.clone()),
+                    client_cert_file: Some(absent_certificate.clone()),
+                    client_key_file: Some(absent_certificate.clone()),
+                }),
+            },
+        );
+        config.resource_pool_backends.insert(
+            "local-alias".to_owned(),
+            ResourcePoolBackendConfig::Integrated,
+        );
+        // A new pool may reference a provider whose credentials have not been mounted.
+        let backend = if restart { "fabric" } else { "local-alias" };
+        config.pools = Some(HashMap::from([(
+            "listen-only-new".to_owned(),
+            model::resource_pool::ResourcePoolConfig {
+                definition: model::resource_pool::ResourcePoolDef {
+                    pool_type: model::resource_pool::ResourcePoolType::Ipv4,
+                    prefix: Some("192.0.2.0/30".to_owned()),
+                    ranges: Vec::new(),
+                    delegate_prefix_len: None,
                 },
-            );
-            None
-        } else {
-            config.resource_pool_backends.insert(
-                "local-alias".to_owned(),
-                ResourcePoolBackendConfig::Integrated,
-            );
-            Some(HashMap::from([(
-                "listen-only-new".to_owned(),
-                model::resource_pool::ResourcePoolConfig {
-                    definition: model::resource_pool::ResourcePoolDef {
-                        pool_type: model::resource_pool::ResourcePoolType::Ipv4,
-                        prefix: Some("192.0.2.0/30".to_owned()),
-                        ranges: Vec::new(),
-                        delegate_prefix_len: None,
-                    },
-                    backend: Some("local-alias".to_owned()),
-                    remote_pool: None,
-                },
-            )]))
-        };
+                backend: Some(backend.to_owned()),
+                remote_pool: None,
+            },
+        )]));
 
         // Seed declarations do not change an existing pool's value type.
         config.pools.get_or_insert_default().insert(
@@ -1117,7 +1199,7 @@ async fn authoritative_restart_grows_pkeys_and_preserves_allocations_and_seeded_
 ) -> eyre::Result<()> {
     let env = create_test_env(db_pool.clone()).await;
     let pkey_pool = &env.common_pools.infiniband.pkey_pools["default"];
-    remove_fixture_pkey_pool(&db_pool, pkey_pool.name()).await?;
+    remove_fixture_pool(&db_pool, pkey_pool.name()).await?;
     let mut config = pool_startup_config(&env);
     config.listen_only = false;
     config.ib_config = Some(carbide_ib_fabric::config::IBFabricConfig {
@@ -1210,8 +1292,6 @@ async fn remote_pkey_startup_grows_configured_ranges_without_reseeding(
     use model::resource_pool::allocation::{AllocationSource, AllocationState};
     use model::resource_pool::remote::AllocationResult;
     use model::resource_pool::{Range, ResourcePoolDef, ResourcePoolType};
-
-    use crate::tests::common::resource_pool::{RemotePool, RemotePoolFixture};
 
     const PKEY_POOL: &str = "ib_fabrics.default.pkey";
     let mut fixture = RemotePoolFixture::start_with_values(
@@ -1410,7 +1490,7 @@ async fn authoritative_startup_rejects_persisted_ip_address_pkey_pool_without_ch
 ) -> eyre::Result<()> {
     let env = create_test_env(db_pool.clone()).await;
     let pkey_name = model::resource_pool::common::ib_pkey_pool_name("default");
-    remove_fixture_pkey_pool(&db_pool, &pkey_name).await?;
+    remove_fixture_pool(&db_pool, &pkey_name).await?;
     let mut txn = db_pool.txn_begin().await?;
     let existing_pool = ResourcePool::new(pkey_name.clone(), ValueType::Ipv4);
     db::resource_pool::populate(
@@ -1746,11 +1826,20 @@ fn pool_startup_config(env: &TestEnv) -> CarbideConfig {
 }
 
 async fn start_and_stop_runtime(env: &TestEnv, config: CarbideConfig) -> eyre::Result<SocketAddr> {
+    start_and_stop_runtime_with_initial_objects(env, config, None).await
+}
+
+/// Start the runtime with its independently loaded initial objects and join its tasks on shutdown.
+async fn start_and_stop_runtime_with_initial_objects(
+    env: &TestEnv,
+    config: CarbideConfig,
+    initial_objects: Option<InitialObjectsConfig>,
+) -> eyre::Result<SocketAddr> {
     let cancel_token = tokio_util::sync::CancellationToken::new();
     let mut join_set = tokio::task::JoinSet::new();
     let started = Box::pin(crate::start_runtime(crate::bootstrap::RuntimeInputs {
         carbide_config: Arc::new(config),
-        initial_objects: None,
+        initial_objects,
         meter: env.test_meter.meter(),
         instrumentation: env.api.instrumentation.clone(),
         per_object_metrics: None,
@@ -1774,7 +1863,8 @@ async fn start_and_stop_runtime(env: &TestEnv, config: CarbideConfig) -> eyre::R
     started
 }
 
-async fn remove_fixture_pkey_pool(db_pool: &sqlx::PgPool, name: &str) -> eyre::Result<()> {
+/// Remove a fixture's native seed so startup can register a fresh pool of the same name.
+async fn remove_fixture_pool(db_pool: &sqlx::PgPool, name: &str) -> eyre::Result<()> {
     let mut txn = db_pool.txn_begin().await?;
     sqlx::query("DELETE FROM resource_pool WHERE name = $1")
         .bind(name)

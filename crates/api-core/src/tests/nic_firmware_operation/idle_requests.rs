@@ -54,6 +54,348 @@ async fn request_status(env: &TestEnv, id: HostMachineId) -> fac::MlxDeviceLockd
     lockdown_action(env, id).await
 }
 
+/// Clearing a DPU reprovision request while Redfish is accepting its restart
+/// must leave the Ready iteration free to commit its hardware evidence.
+#[crate::sqlx_test]
+async fn idle_operator_request_yields_to_in_flight_dpu_restart(
+    pool: sqlx::PgPool,
+) -> eyre::Result<()> {
+    use forge::dpu_reprovisioning_request::Mode;
+
+    let mut config = super::idle_preflight::idle_config();
+    config.power_manager_options.enabled = false;
+    config.dpf.enabled = false;
+    let env = create_test_env_with_overrides(pool, TestEnvOverrides::with_config(config)).await;
+    let host = super::idle_preflight::create_ready_host(&env).await;
+    host.network_configured(&env).await;
+    let id = *host.id;
+    let dpu = host.dpu();
+    let bmc = dpu.bmc_ip(&env.pool).await.unwrap().to_string();
+    host.mark_machine_for_updates().await;
+    dpu.trigger_dpu_reprovisioning(Mode::Set, false).await;
+    let before = env.redfish_sim.timepoint();
+    let started = Utc::now();
+    let restart = SystemPowerControl::ForceRestart;
+    let (entered, resume) = env.redfish_sim.pause_next_power_action(&bmc, restart);
+    let controller = env.run_machine_state_controller_iteration_without_requeue();
+    tokio::pin!(controller);
+    tokio::select! {
+        _ = &mut controller => panic!("the controller must send the DPU restart"),
+        result = timeout(Duration::from_secs(15), entered) => result??,
+    }
+    // The ordinary eligibility snapshot now looks idle, but the controller
+    // still owns its queue entry and the transition following this restart.
+    dpu.trigger_dpu_reprovisioning(Mode::Clear, false).await;
+    remove_health_report_entry(&env, &id.into(), "host-update".into()).await;
+    let snapshot = host.snapshot(&mut env.db_reader()).await;
+    assert!(snapshot.is_usable_as_instance(false).is_ok());
+    let rejected = env
+        .api
+        .request_nic_firmware_update(Request::new(forge::RequestNicFirmwareUpdateRequest {
+            machine_id: Some(id.into()),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(rejected.code(), Code::Unavailable);
+    assert!(rejected.message().contains("state controller"));
+    assert_eq!(
+        machine(&env, id).await.current_version(),
+        snapshot.host_snapshot.state.version
+    );
+    assert!(saved_baseline(&env, id).await.idle_update.is_none());
+
+    resume
+        .send(())
+        .expect("the controller is waiting for the simulated BMC");
+    controller.await;
+    assert!(
+        env.redfish_sim
+            .actions_since(&before)
+            .for_host(&bmc)
+            .contains(&RedfishSimAction::Power(restart))
+    );
+    assert!(matches!(
+        machine(&env, id).await.current_state(),
+        ManagedHostState::DPUReprovision { .. }
+    ));
+    let saved = dpu
+        .db_machine(&env.pool)
+        .await
+        .status
+        .last_reboot_requested
+        .unwrap();
+    assert!(saved.time >= started);
+    assert_eq!(saved.restart_verified, Some(false));
+    Ok(())
+}
+
+/// A Ready host can have an unsettled admin dispatch or a reboot still awaiting verification.
+#[crate::sqlx_test]
+async fn idle_operator_request_waits_for_outstanding_hardware_work(
+    pool: sqlx::PgPool,
+) -> eyre::Result<()> {
+    use model::hardware_dispatch::{HardwareDispatchOwner, MlxAdminCommand};
+
+    let env = idle_environment(pool).await;
+    let host = super::idle_preflight::create_ready_host(&env).await;
+    host.network_configured(&env).await;
+    let id = *host.id;
+    let version = machine(&env, id).await.current_version();
+    let request = || {
+        env.api
+            .request_nic_firmware_update(Request::new(forge::RequestNicFirmwareUpdateRequest {
+                machine_id: Some(id.into()),
+            }))
+    };
+    let assert_blocked = async |case: &str| {
+        let rejected = request().await.unwrap_err();
+        assert_eq!(rejected.code(), Code::FailedPrecondition, "{case}");
+        assert!(
+            rejected.message().contains("hardware work"),
+            "{case}: {rejected}"
+        );
+        assert!(
+            saved_baseline(&env, id).await.idle_update.is_none(),
+            "{case}"
+        );
+        assert_eq!(machine(&env, id).await.current_version(), version, "{case}");
+    };
+
+    // A command sent outside the state controller can still own a Ready host.
+    let owner = HardwareDispatchOwner::MlxAdmin {
+        machine_id: id.into(),
+        command: MlxAdminCommand::ConfigSet,
+    };
+    let token = uuid::Uuid::new_v4();
+    let mut txn = env.db_txn().await;
+    assert_eq!(
+        db::hardware_dispatch::begin(&mut txn, token, &owner).await?,
+        Some(id)
+    );
+    txn.commit().await?;
+    assert_blocked("unsettled MLX command").await;
+    let mut txn = env.db_txn().await;
+    assert!(db::hardware_dispatch::settle(&mut txn, id, token, &owner).await?);
+    txn.commit().await?;
+
+    // Verify each reboot before recording the next so each refusal has one cause.
+    for (case, machine_id) in [
+        ("host reboot", id.into()),
+        ("DPU reboot", host.dpu().id.into()),
+    ] {
+        let reboot = MachineLastRebootRequested {
+            time: Utc::now(),
+            mode: MachineLastRebootRequestedMode::Reboot,
+            restart_verified: Some(false),
+            verification_attempts: Some(0),
+        };
+        let mut txn = env.db_txn().await;
+        db::machine::record_reboot_request(&machine_id, txn.as_mut(), &reboot).await?;
+        txn.commit().await?;
+        assert_blocked(case).await;
+        let mut txn = env.db_txn().await;
+        assert_eq!(
+            db::machine::update_restart_verification_status(
+                &machine_id,
+                reboot,
+                Some(true),
+                1,
+                &mut txn
+            )
+            .await?,
+            db::ConditionalWrite::Applied(()),
+            "{case}"
+        );
+        txn.commit().await?;
+    }
+    assert_eq!(
+        request().await?.into_inner().state(),
+        forge::NicFirmwareUpdateState::Pending
+    );
+    Ok(())
+}
+
+/// A request must release its locks and healthy pool connection after contention,
+/// and a failed commit must roll back both the request and the Scout revisions.
+#[crate::sqlx_test]
+async fn idle_operator_request_rolls_back_before_retry(pool: sqlx::PgPool) -> eyre::Result<()> {
+    let env = idle_environment(pool).await;
+    let host = super::idle_preflight::create_ready_host(&env).await;
+    host.network_configured(&env).await;
+    let id = *host.id;
+    let host_version = machine(&env, id).await.current_version();
+    let dpu_version = host.dpu().db_machine(&env.pool).await.current_version();
+    // A single connection exposes unnecessary disconnects on ordinary rejection.
+    let single_connection_api = |options: sqlx::postgres::PgPoolOptions| {
+        let pool = options
+            .max_connections(1)
+            .connect_lazy_with(env.pool.connect_options().as_ref().clone());
+        crate::test_support::builder::TestApiBuilder::new(
+            pool,
+            env.api.common_pools.clone(),
+            env.api.work_lock_manager_handle.clone(),
+        )
+        .with_runtime_config(env.config.clone())
+        .build()
+    };
+    let options = sqlx::postgres::PgPoolOptions::new();
+    let api = single_connection_api(options.clone().acquire_timeout(Duration::from_secs(2)));
+    let default_checkout = single_connection_api(options);
+    let message = || {
+        Request::new(forge::RequestNicFirmwareUpdateRequest {
+            machine_id: Some(id.into()),
+        })
+    };
+    let request = || api.request_nic_firmware_update(message());
+    let backend =
+        || sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(api.pg_pool());
+    let original_backend = backend().await?;
+    for (case, service, limit) in [
+        // A shorter SQLx checkout limit must produce the public deadline error.
+        ("pool deadline", &api, Duration::from_secs(2)),
+        // Default SQLx waits longer than the RPC, so Core must enforce five seconds.
+        ("RPC deadline", &default_checkout, Duration::from_secs(5)),
+    ] {
+        let _held = service.pg_pool().acquire().await?;
+        tokio::time::pause();
+        let waiting = service.request_nic_firmware_update(message());
+        tokio::pin!(waiting);
+        assert!(futures::poll!(waiting.as_mut()).is_pending(), "{case}");
+        tokio::time::advance(limit - Duration::from_millis(100)).await;
+        assert!(futures::poll!(waiting.as_mut()).is_pending(), "{case}");
+        tokio::time::advance(Duration::from_millis(200)).await;
+        tokio::time::resume();
+        let std::task::Poll::Ready(Err(deadline)) = futures::poll!(waiting.as_mut()) else {
+            panic!("{case} must expire while the only connection is still checked out");
+        };
+        assert_eq!(deadline.code(), Code::DeadlineExceeded, "{case}");
+        assert!(deadline.message().contains("read status"), "{case}");
+        assert_eq!(
+            deadline.metadata().get("nico-error-code").unwrap(),
+            "NICO-API-504",
+            "{case}"
+        );
+    }
+
+    let mut replacement = env.db_txn().await;
+    sqlx::query("LOCK TABLE machine_skus IN ACCESS EXCLUSIVE MODE")
+        .execute(replacement.as_mut())
+        .await?;
+    let busy = request().await.unwrap_err();
+    assert_eq!(busy.code(), Code::Unavailable);
+    assert!(busy.message().contains("SKU replacement"));
+    assert!(db::machine::try_lock_by_id_for_update(replacement.as_mut(), &id.into()).await?);
+    replacement.commit().await?;
+    assert_eq!(backend().await?, original_backend);
+
+    for hold_history in [true, false] {
+        // Both controller history and the host row can be held independently.
+        let mut holder = env.db_txn().await;
+        if hold_history {
+            db::machine::lock_machine_state_history(holder.as_mut(), &id.into()).await?;
+        } else {
+            db::machine::lock_by_id_for_update(holder.as_mut(), &id.into()).await?;
+        }
+        let busy = request().await.unwrap_err();
+        assert_eq!(busy.code(), Code::Unavailable);
+        assert!(busy.message().contains("host is busy"));
+        // SKU replacement can proceed before the busy host is released.
+        sqlx::query("LOCK TABLE machine_skus IN ACCESS EXCLUSIVE MODE NOWAIT")
+            .execute(holder.as_mut())
+            .await?;
+        assert!(db::machine::try_lock_machine_state_history(holder.as_mut(), &id.into()).await?);
+        holder.commit().await?;
+    }
+    assert!(saved_baseline(&env, id).await.idle_update.is_none());
+    assert_eq!(machine(&env, id).await.current_version(), host_version);
+    assert_eq!(backend().await?, original_backend);
+
+    // The first history INSERT follows the Pending and operator attribution writes.
+    // Cancel the RPC while PostgreSQL is waiting there, before it can reach COMMIT.
+    let mut history = env.db_txn().await;
+    sqlx::query("LOCK TABLE machine_state_history IN SHARE MODE")
+        .execute(history.as_mut())
+        .await?;
+    let blocker = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(history.as_mut())
+        .await?;
+    {
+        let interrupted = request();
+        tokio::pin!(interrupted);
+        let writer = pending_at(
+            interrupted.as_mut(),
+            &env.pool,
+            blocker,
+            "INSERT INTO machine_state_history",
+        )
+        .await;
+        assert_eq!(writer, original_backend);
+    }
+    assert_ne!(backend().await?, original_backend);
+
+    // Keep the history INSERT blocked until a separate connection takes the
+    // host lock. Releasing history first could let the abandoned writer finish.
+    timeout(
+        Duration::from_secs(15),
+        db::machine::lock_by_id_for_update(&mut *env.pool.acquire().await?, &id.into()),
+    )
+    .await??;
+    history.commit().await?;
+    let assert_unchanged = async || -> eyre::Result<()> {
+        let saved = db::nic_firmware::idle::read_request(&env.pool, id)
+            .await?
+            .unwrap();
+        assert!(saved.idle_update.is_none() && saved.requested_by.is_none());
+        assert!(saved.requested_at.is_none() && saved.started_at.is_none());
+        assert_eq!(machine(&env, id).await.current_version(), host_version);
+        assert_eq!(
+            host.dpu().db_machine(&env.pool).await.current_version(),
+            dpu_version
+        );
+        Ok(())
+    };
+    assert_unchanged().await?;
+
+    // Reject COMMIT after Pending, attribution and both revisions have been written.
+    sqlx::raw_sql("CREATE TABLE test_allowed_request_sources (source machine_pending_action_actor PRIMARY KEY);
+                   ALTER TABLE machines ADD CONSTRAINT test_request_source
+                   FOREIGN KEY (nic_firmware_idle_requested_by) REFERENCES test_allowed_request_sources
+                   DEFERRABLE INITIALLY DEFERRED").execute(&env.pool).await?;
+    let rejected = request().await.unwrap_err();
+    let source = std::error::Error::source(&rejected)
+        .unwrap()
+        .downcast_ref::<crate::errors::CarbideErrorWithLocation>()
+        .unwrap();
+    let crate::errors::CarbideError::DBError(error) = &source.error else {
+        panic!("the deferred request write must reach commit: {source:?}");
+    };
+    assert_eq!(
+        error.source.as_database_error().unwrap().constraint(),
+        Some("test_request_source")
+    );
+    assert_unchanged().await?;
+    sqlx::query("INSERT INTO test_allowed_request_sources VALUES ($1)")
+        .bind(model::machine_pending_action::MachinePendingActionActor::AdminCli)
+        .execute(&env.pool)
+        .await?;
+    let queued = request().await?.into_inner();
+    assert_eq!(queued.state(), forge::NicFirmwareUpdateState::Pending);
+    assert_eq!(
+        queued.initiator,
+        Some(forge::UpdateInitiator::AdminCli.into())
+    );
+    assert!(queued.requested_at.is_some());
+    assert!(queued.started_at.is_none());
+    assert_eq!(super::idle_lifecycle::update_status(&env, id).await, queued);
+    let queued_version = machine(&env, id).await.current_version();
+    assert_ne!(queued_version, host_version);
+    assert_eq!(
+        host.dpu().db_machine(&env.pool).await.current_version(),
+        queued_version
+    );
+    Ok(())
+}
+
 /// Neither a valid status reply nor a new inventory assessment may consume the
 /// timestamp that makes an acknowledged SKU verification visible to the controller.
 #[crate::sqlx_test]
@@ -267,6 +609,19 @@ async fn idle_admission_yields_to_accepted_machine_validation(pool: sqlx::PgPool
     let accepted = machine(&env, id).await;
     let run_id = accepted.on_demand_machine_validation_id.unwrap();
     assert_eq!(accepted.on_demand_machine_validation_request, Some(true));
+    let conflict = env
+        .api
+        .request_nic_firmware_update(Request::new(forge::RequestNicFirmwareUpdateRequest {
+            machine_id: Some(id.into()),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(conflict.code(), Code::FailedPrecondition);
+    assert!(
+        conflict
+            .message()
+            .contains("waiting for on-demand machine validation")
+    );
     blocker.commit().await.unwrap();
     pass.await.unwrap();
     let deferred = machine(&env, id).await;
@@ -677,6 +1032,7 @@ async fn idle_site_cache_reservation_rechecks_scout_contact_and_capability(pool:
     )
     .await;
     let timeout = env.config.machine_state_controller.scout_reporting_timeout;
+    let now = db::machine::database_now(&mut gate).await.unwrap();
     db::nic_firmware::baseline::update(&mut gate, id, |baseline| {
         let Some(NicFirmwareIdleUpdate::Pending {
             scout: Some(scout), ..
@@ -685,7 +1041,7 @@ async fn idle_site_cache_reservation_rechecks_scout_contact_and_capability(pool:
             panic!("a physical Scout advertised SiteCache support");
         };
         assert!(scout.site_cache_supported);
-        scout.last_seen = Utc::now() - timeout - chrono::Duration::seconds(1);
+        scout.last_seen = now - timeout - chrono::Duration::seconds(1);
     })
     .await
     .unwrap();
@@ -693,10 +1049,32 @@ async fn idle_site_cache_reservation_rechecks_scout_contact_and_capability(pool:
     pass.await.unwrap();
     let offline = machine(&env, id).await;
     assert_eq!(offline.current_state(), &ManagedHostState::Ready);
-    assert!(matches!(
-        saved_baseline(&env, id).await.idle_update,
-        Some(NicFirmwareIdleUpdate::Pending { .. })
-    ));
+    let expired = super::idle_lifecycle::update_status(&cache, id).await;
+    assert_eq!(expired.state(), forge::NicFirmwareUpdateState::Pending);
+    assert_eq!(
+        expired.diagnostic.as_deref(),
+        Some("waiting for a recent physical Scout poll")
+    );
+
+    // Keep the manager's last assessment visible alongside the expired Scout contact.
+    let mut txn = env.db_txn().await;
+    db::nic_firmware::baseline::update(&mut txn, id, |baseline| {
+        let Some(NicFirmwareIdleUpdate::Pending { preparation, .. }) = &mut baseline.idle_update
+        else {
+            panic!("the expired Scout must leave the request pending");
+        };
+        preparation.diagnostic = Some("waiting for machine update capacity".into());
+    })
+    .await
+    .unwrap();
+    txn.commit().await.unwrap();
+    assert_eq!(
+        super::idle_lifecycle::update_status(&cache, id)
+            .await
+            .diagnostic
+            .as_deref(),
+        Some("waiting for a recent physical Scout poll (waiting for machine update capacity)")
+    );
 
     // The old Scout gets no SiteCache preflight even though its return after
     // the outage invalidates the previous report and makes inventory actionable.
@@ -743,6 +1121,12 @@ async fn idle_site_cache_reservation_rechecks_scout_contact_and_capability(pool:
         panic!("a downgraded Scout cannot reserve SiteCache work");
     };
     assert!(!scout.site_cache_supported);
+    // The request remains fully prepared, so its blocker comes from the last Scout poll.
+    let blocked = super::idle_lifecycle::update_status(&cache, id).await;
+    assert_eq!(
+        blocked.diagnostic.as_deref(),
+        Some("the last Scout poll did not advertise SiteCache support")
+    );
     assert_eq!(
         preparation.targets[0].lockdown,
         Some(NicFirmwareLockdownStatus::Unlocked)

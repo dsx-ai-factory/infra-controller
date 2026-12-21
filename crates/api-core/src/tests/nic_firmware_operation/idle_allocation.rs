@@ -6,9 +6,14 @@
 use std::sync::Arc;
 
 use carbide_utils::test_support::test_meter::TestMeter;
+use model::machine::NotAllocatableReason;
 use model::machine::nic_firmware::baseline::VerifiedNicFirmware;
 use model::machine::nic_firmware::idle::NicFirmwareIdleUpdate;
 use model::machine::nic_firmware::initial::InitialNicFirmwareStage;
+use rpc::forge::{
+    GetNicFirmwareUpdateStatusRequest, NicFirmwareUpdateState, RequestNicFirmwareUpdateRequest,
+    UpdateInitiator,
+};
 
 use super::idle_preflight::{create_ready_host, idle_environment};
 use super::*;
@@ -27,6 +32,21 @@ pub(super) async fn prepared_idle_update(
     manager: &MachineUpdateManager,
     desired: NicFirmwareTarget,
 ) -> (TestManagedHost, NicFirmwareBaseline) {
+    let (host, old) = idle_update_candidate(env, &desired).await;
+    let approved = preflight_idle_update(env, manager, &host, &old, &desired).await;
+    (host, approved)
+}
+
+/// Approve the currently installed image and select its replacement, without
+/// running the manager so that the caller can choose how to queue the update.
+///
+/// # Arguments
+/// * `env` - Site fixture with no selected firmware.
+/// * `desired` - Replacement image to select for the installed card.
+pub(super) async fn idle_update_candidate(
+    env: &TestEnv,
+    desired: &NicFirmwareTarget,
+) -> (TestManagedHost, NicFirmwareTarget) {
     let host = create_ready_host(env).await;
     host.network_configured(env).await;
     let id = *host.id;
@@ -37,7 +57,7 @@ pub(super) async fn prepared_idle_update(
     let approval = VerifiedNicFirmware::from_inventory(
         &old,
         NicFirmwareCardSelector::Guid(reported.base_guid.clone().unwrap()),
-        &reported.clone().try_into().unwrap(),
+        &reported.try_into().unwrap(),
         Utc::now(),
         Utc::now(),
     );
@@ -68,6 +88,26 @@ pub(super) async fn prepared_idle_update(
     .await
     .unwrap();
     txn.commit().await.unwrap();
+    (host, old)
+}
+
+/// Collect inventory and lockdown evidence and return the baseline from before preflight.
+///
+/// # Arguments
+/// * `env` - Site fixture serving the Scout reports.
+/// * `manager` - Updater that assesses the selected image between reports.
+/// * `host` - Ready host with the previous image approved.
+/// * `installed` - Firmware to report as present on the card.
+/// * `desired` - Site selection the manager should qualify for admission.
+pub(super) async fn preflight_idle_update(
+    env: &TestEnv,
+    manager: &MachineUpdateManager,
+    host: &TestManagedHost,
+    installed: &NicFirmwareTarget,
+    desired: &NicFirmwareTarget,
+) -> NicFirmwareBaseline {
+    let id = *host.id;
+    let reported = device(installed);
     let approved = saved_baseline(env, id).await;
     // Include the attached DPU on a different slot so the ordinary reset-scope
     // qualification sees the whole host, not an invented NIC-only topology.
@@ -87,8 +127,8 @@ pub(super) async fn prepared_idle_update(
         ..reported.clone()
     };
     let report = vec![reported, dpu];
-    // A Ready host can have an approval but no retained Scout report. The
-    // manager must enroll it and request the first collection through Scout.
+    // The first manager pass must request fresh Scout evidence even if the host
+    // has an approval and has never submitted an inventory report.
     assert!(
         machine(env, id)
             .await
@@ -99,7 +139,7 @@ pub(super) async fn prepared_idle_update(
     manager.run_single_iteration().await.unwrap();
     let requested = saved_baseline(env, id).await;
     let Some(NicFirmwareIdleUpdate::Pending { preparation, .. }) = &requested.idle_update else {
-        panic!("the changed selection must create an idle request");
+        panic!("idle preflight must queue the selected firmware");
     };
     assert!(preparation.targets.is_empty());
     assert_eq!(requested.cards, approved.cards);
@@ -109,7 +149,7 @@ pub(super) async fn prepared_idle_update(
     ));
     inventory(env, id, report).await;
     manager.run_single_iteration().await.unwrap();
-    report_lockdown(env, id, &old, status(&old, false)).await;
+    report_lockdown(env, id, installed, status(installed, false)).await;
     let pending = saved_baseline(env, id).await;
     let Some(NicFirmwareIdleUpdate::Pending { preparation, .. }) = &pending.idle_update else {
         panic!("read-only preflight must leave the request pending");
@@ -137,7 +177,7 @@ pub(super) async fn prepared_idle_update(
             .is_ok()
     );
     txn.commit().await.unwrap();
-    (host, approved)
+    approved
 }
 
 /// Allocation can win after preflight. The final locked admission must reload
@@ -154,9 +194,42 @@ async fn idle_allocation_withdraws_pending_update_before_manager_reservation(poo
         None,
         env.api.instrumentation.clone(),
     );
-    let (host, approved) = prepared_idle_update(&env, &manager, fixtures::target()).await;
+    let target = fixtures::target();
+    let (host, installed) = idle_update_candidate(&env, &target).await;
     let id = *host.id;
+    let approved = saved_baseline(&env, id).await;
+    let update = RequestNicFirmwareUpdateRequest {
+        machine_id: Some(id.into()),
+    };
+    let read = || {
+        env.api
+            .get_nic_firmware_update_status(Request::new(GetNicFirmwareUpdateStatusRequest {
+                machine_id: Some(id.into()),
+            }))
+    };
+    let manual = env
+        .api
+        .request_nic_firmware_update(Request::new(update.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+    preflight_idle_update(&env, &manager, &host, &installed, &target).await;
     let pending = saved_baseline(&env, id).await;
+    // Retrying after Scout's preflight must preserve the collected evidence
+    // and the original operator's place in the queue.
+    let revision = machine(&env, id).await.current_version();
+    let duplicate = env
+        .api
+        .request_nic_firmware_update(Request::new(update.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(duplicate.state(), NicFirmwareUpdateState::Pending);
+    assert_eq!(duplicate.initiator, Some(UpdateInitiator::AdminCli.into()));
+    assert_eq!(duplicate.requested_at, manual.requested_at);
+    assert!(duplicate.started_at.is_none());
+    assert_eq!(saved_baseline(&env, id).await, pending);
+    assert_eq!(machine(&env, id).await.current_version(), revision);
     let segment = env.create_vpc_and_tenant_segment().await;
     let request = InstanceAllocationRequest::builder(false)
         .machine_id(host.host().id)
@@ -194,6 +267,7 @@ async fn idle_allocation_withdraws_pending_update_before_manager_reservation(poo
         Some("test_reject_instance_commit")
     );
     assert_eq!(saved_baseline(&env, id).await, pending);
+    assert_eq!(read().await.unwrap().into_inner(), duplicate);
     assert!(
         db::instance::find_id_by_machine_id(&env.pool, &id.into())
             .await
@@ -232,6 +306,19 @@ async fn idle_allocation_withdraws_pending_update_before_manager_reservation(poo
         .unwrap()
         .into_inner();
     assert_eq!(saved_baseline(&env, id).await, approved);
+    let withdrawn = read().await.unwrap().into_inner();
+    assert_eq!(withdrawn.state(), NicFirmwareUpdateState::NoRequest);
+    assert!(withdrawn.initiator.is_none() && withdrawn.requested_at.is_none());
+    // The public view also omits metadata when the slot is absent. Verify
+    // that withdrawal cleared the stored values before a new request can start.
+    let row = db::nic_firmware::idle::read_request(&env.pool, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (row.requested_by, row.requested_at, row.started_at),
+        (None, None, None)
+    );
     blocker.commit().await.unwrap();
     pass.await.unwrap();
     assert_eq!(
@@ -239,6 +326,22 @@ async fn idle_allocation_withdraws_pending_update_before_manager_reservation(poo
             .await
             .unwrap(),
         instance.id,
+    );
+    assert_eq!(
+        machine(&env, id).await.current_state(),
+        &ManagedHostState::Ready
+    );
+    let occupied = env
+        .api
+        .request_nic_firmware_update(Request::new(update))
+        .await
+        .unwrap_err();
+    assert_eq!(occupied.code(), Code::FailedPrecondition);
+    assert!(
+        occupied
+            .message()
+            .contains(&NotAllocatableReason::PendingInstanceCreation.to_string()),
+        "{occupied}"
     );
     assert_eq!(saved_baseline(&env, id).await, approved);
 
@@ -277,8 +380,17 @@ async fn idle_manager_reservation_prevents_public_allocation(pool: sqlx::PgPool)
         None,
         carbide_instrument::Instrumentation::new(meter.meter()),
     );
-    let (host, approved) = prepared_idle_update(&env, &manager, fixtures::target()).await;
+    let target = fixtures::target();
+    let (host, installed) = idle_update_candidate(&env, &target).await;
     let id = *host.id;
+    let approved = saved_baseline(&env, id).await;
+    env.api
+        .request_nic_firmware_update(Request::new(RequestNicFirmwareUpdateRequest {
+            machine_id: Some(id.into()),
+        }))
+        .await
+        .unwrap();
+    preflight_idle_update(&env, &manager, &host, &installed, &target).await;
     let pending = saved_baseline(&env, id).await;
     let mut disabled = (*env.config).clone();
     disabled.firmware_global.nic_firmware_updates_enabled = false;
@@ -356,6 +468,17 @@ async fn idle_manager_reservation_prevents_public_allocation(pool: sqlx::PgPool)
         panic!("capacity does not reserve the candidate");
     };
     preparation.diagnostic = Some("waiting for machine update capacity".into());
+    let status = env
+        .api
+        .get_nic_firmware_update_status(Request::new(GetNicFirmwareUpdateStatusRequest {
+            machine_id: Some(id.into()),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(status.state(), NicFirmwareUpdateState::Pending);
+    assert_eq!(status.initiator, Some(UpdateInitiator::AdminCli.into()));
+    assert_eq!(status.diagnostic, preparation.diagnostic);
     assert_eq!(saved_baseline(&env, id).await, waiting);
     assert_eq!(machine(&env, id).await.current_version(), ready_version);
     let tuple_version = || {
@@ -417,6 +540,16 @@ async fn idle_manager_reservation_prevents_public_allocation(pool: sqlx::PgPool)
     let reset = machine(&env, id).await;
     assert!(reset.reset_requested.is_some());
     assert_eq!(reset.current_version(), before_reset.current_version());
+    let rejected = env
+        .api
+        .request_nic_firmware_update(Request::new(RequestNicFirmwareUpdateRequest {
+            machine_id: Some(id.into()),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(rejected.code(), Code::FailedPrecondition);
+    assert!(rejected.message().contains("hardware work"), "{rejected}");
+    assert_eq!(saved_baseline(&env, id).await, prepared);
     blocker.commit().await.unwrap();
     pass.await.unwrap();
     let deferred = machine(&env, id).await;
@@ -565,6 +698,42 @@ async fn idle_manager_reservation_prevents_public_allocation(pool: sqlx::PgPool)
     );
     assert_eq!(operation(&env, id).await, admitted);
     assert_eq!(saved_baseline(&env, id).await, started);
+}
+
+/// An operator retry must preserve the automatic request and its collected evidence.
+#[crate::sqlx_test]
+async fn idle_operator_request_preserves_automatic_preflight(pool: sqlx::PgPool) {
+    let env = idle_environment(pool).await;
+    let manager = super::idle_preparation::manager(&env);
+    let (host, _) = prepared_idle_update(&env, &manager, fixtures::target()).await;
+    let id = *host.id;
+    let pending = saved_baseline(&env, id).await;
+    let version = machine(&env, id).await.current_version();
+    let update = RequestNicFirmwareUpdateRequest {
+        machine_id: Some(id.into()),
+    };
+    let duplicate = env
+        .api
+        .request_nic_firmware_update(Request::new(update))
+        .await
+        .unwrap()
+        .into_inner();
+    let Some(NicFirmwareIdleUpdate::Pending { preparation, .. }) = &pending.idle_update else {
+        panic!("expected the manager's prepared request");
+    };
+    assert_eq!(duplicate.state(), NicFirmwareUpdateState::Pending);
+    assert_eq!(duplicate.initiator, Some(UpdateInitiator::Automatic.into()));
+    assert_eq!(
+        duplicate.requested_at,
+        Some(preparation.requested_at.into())
+    );
+    assert!(duplicate.started_at.is_none());
+    assert_eq!(
+        super::idle_lifecycle::update_status(&env, id).await,
+        duplicate
+    );
+    assert_eq!(saved_baseline(&env, id).await, pending);
+    assert_eq!(machine(&env, id).await.current_version(), version);
 }
 
 /// Losing platform qualification after lockdown preflight must leave the

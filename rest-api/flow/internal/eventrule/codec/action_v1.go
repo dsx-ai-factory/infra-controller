@@ -50,28 +50,6 @@ type noopSpecV1 struct {
 	Reason string `json:"reason,omitempty"`
 }
 
-func marshalActionV1(action eventrule.Action) (json.RawMessage, error) {
-	persisted := actionV1{
-		Version:   actionVersionV1,
-		Name:      action.Name,
-		Type:      string(action.Spec.Type()),
-		Condition: actionConditionToV1(action.Condition),
-	}
-
-	spec, err := marshalActionSpecV1(action.Spec)
-	if err != nil {
-		return nil, err
-	}
-	persisted.Spec = spec
-
-	encoded, err := json.Marshal(persisted)
-	if err != nil {
-		return nil, fmt.Errorf("encode event policy action v1: %w", err)
-	}
-
-	return encoded, nil
-}
-
 func unmarshalActionV1(data json.RawMessage) (eventrule.Action, error) {
 	var persisted actionV1
 	if err := decodeStrict(data, &persisted); err != nil {

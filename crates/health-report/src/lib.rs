@@ -540,9 +540,9 @@ impl HealthProbeAlert {
         }
     }
 
-    /// Creates a NmxtUnreachable alert for a primary switch whose NMX-T telemetry listener did
-    /// not accept a connection for several consecutive checks. `target` is the probed
-    /// `address:port`, and `reason` is the last connection error. Carries `hardware` only.
+    /// Builds the `NmxtUnreachable` alert for a failed TCP probe to the configured
+    /// NMX-T endpoint on a primary switch. `target` is the probed `address:port`,
+    /// and `reason` is the connection error. Carries `hardware` only.
     pub fn nmxt_unreachable(
         target: String,
         reason: &str,
@@ -767,6 +767,12 @@ impl HealthProbeId {
         HealthProbeId("RackFirmwareMismatch".to_string())
     }
 
+    /// The ID used when the switches of an NVLink domain report different NVOS or
+    /// firmware versions.
+    pub fn nvlink_domain_firmware_mismatch() -> Self {
+        HealthProbeId("NvlinkDomainFirmwareMismatch".to_string())
+    }
+
     /// The ID used while a new HBN configuration waits for a later health sample.
     pub fn post_config_check_wait() -> Self {
         HealthProbeId("PostConfigCheckWait".to_string())
@@ -785,8 +791,8 @@ impl HealthProbeId {
         HealthProbeId("SwitchUnreachable".to_string())
     }
 
-    /// The ID used when the switch reachability monitor cannot connect to the NMX-T telemetry
-    /// listener on a primary switch.
+    /// The ID used when the switch reachability monitor cannot open a TCP
+    /// connection to the configured NMX-T endpoint on a primary switch.
     pub fn nmxt_unreachable() -> Self {
         HealthProbeId("NmxtUnreachable".to_string())
     }

@@ -501,6 +501,14 @@ pub struct CarbideConfig {
     #[serde(default)]
     pub maintenance_end_boot_config_recheck_enabled: bool,
 
+    /// When `true`, Scout disables the UEFI expansion ROM on a host's non-DPU
+    /// InfiniBand cards each time discovery or cleanup resets them, so the cards
+    /// stop offering network boot ahead of the DPU. Supermicro and Lenovo GB300
+    /// trays, and hosts whose platform site exploration has not identified, are
+    /// left unchanged. Defaults to `false`.
+    #[serde(default)]
+    pub disable_host_nic_option_rom: bool,
+
     /// `ib_fabrics` defines the InfiniBand fabrics managed by the site.
     /// When `ib_config.enabled` is true, v2.4 accepts at most one fabric,
     /// named `default`. Each fabric accepts `backend` and `remote_pool`
@@ -2205,17 +2213,22 @@ pub struct DpfConfig {
     /// endpoints plus fixed allocations.
     #[serde(default = "default_dpf_pf_total_sf_reserved")]
     pub pf_total_sf_reserved: u32,
-    /// Chains the DHCP server on every static VF (VF0 through VF13) for topology-free BF3,
-    /// BF3 GB200 and generic BF4 deployments, instead of only the legacy VF0 through VF7 subset.
+    /// Claims every static VF (VF0 through VF15) with HBN and DHCP for topology-free BF3, BF3
+    /// GB200 and generic BF4 deployments, instead of only the legacy VF0 through VF13 HBN
+    /// inventory with its VF0 through VF7 DHCP subset. VFs at or above `dpu_config.num_of_vfs`
+    /// are still omitted, and VF15 is the highest VF claimed, matching the intercept-bridging
+    /// bound.
     ///
     /// Defaults to false, which keeps existing ServiceInterfaces and SF use unchanged. When true,
-    /// each retained VF8 through VF13 gains one DHCP ServiceInterface and consumes one more SF,
-    /// so the managed endpoints must fit `pf_total_sf_reserved`. NICo counts 33 endpoints for
-    /// BF3 or 34 for generic BF4 with the default 16-VF inventory and rejects a smaller pool at
-    /// startup; DPF and DPU services can use a few SFs that NICo does not count, so use 40.
-    /// Enabling or disabling it on a site with ingested DPUs is an inventory transition that
-    /// requires controlled cleanup and DPU re-ingestion. Ignored when intercept bridging is
-    /// configured, which already chains DHCP on every selected VF, and for BF4 Astra.
+    /// each retained VF8 through VF13 gains one DHCP ServiceInterface and one SF, and VF14 and
+    /// VF15 each gain an HBN and a DHCP ServiceInterface and two SFs. NICo counts 37 endpoints
+    /// for BF3 or 38 for generic BF4 with the default 16-VF inventory and rejects a smaller
+    /// `pf_total_sf_reserved` at startup; use 48 to leave room for SFs that DPF and DPU services
+    /// use without NICo counting them. VF14 and VF15 also lower the number of service-VPC slots
+    /// that fit HBN's 32-interface limit by two. Enabling or disabling it on a site with ingested
+    /// DPUs is an inventory transition that requires controlled cleanup and DPU re-ingestion.
+    /// Ignored when intercept bridging is configured, which already chains DHCP on every selected
+    /// VF, and for BF4 Astra.
     #[serde(default)]
     pub dhcp_on_all_static_vfs: bool,
     /// Whether carbide automatically releases DPF maintenance holds for changed
@@ -2778,16 +2791,12 @@ impl<'de> Deserialize<'de> for ServiceVpcEnabledAddressFamilies {
 
 /// Per-deployment DPF configuration for named entries under `[dpf.deployments]`.
 ///
-/// `flavor_name`, `deployment_name`, and `node_label_key` are required when a
-/// `[dpf.deployments.<name>]` block is written. A written BF3 block must also
-/// set `bfb_url`, while a written BF4 block must set `bluefield_software`.
+/// The Core config loader fills omitted BF3 fields from the BF3 defaults.
+/// BF4 blocks require `flavor_name`, `deployment_name`, `node_label_key`, and
+/// `bluefield_software`.
 /// `services` remains optional. When it is omitted, the deployment inherits
 /// the top-level `[dpf.services]` (see [`DpfConfig::resolved_services_for`]).
 /// Extra services are configured per deployment in `extra_services`.
-///
-/// The `Default` impl (BF3 values) is used when the entire
-/// `[dpf.deployments.bf3]` block is absent, via `#[serde(default)]` on the
-/// `bf3` field of [`DpfDeploymentsConfig`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DpfDeploymentConfig {
@@ -2818,8 +2827,8 @@ pub struct DpfDeploymentConfig {
     /// Address families whose CNI runtime and raw NAD have been installed
     /// and qualified for this deployment. The BF3 declaration also applies to
     /// BF3 GB200. A nonempty declaration requires `dpu_config.service_vpc_slot_count > 0`.
-    /// Registration is enabled globally when any supported deployment enables an
-    /// implemented family (IPv4 only). IPv6 registrations remain deferred.
+    /// Registration of a family (IPv4 or IPv6) is enabled globally when any supported
+    /// deployment enables it. Activation still checks each target DPU's own deployment.
     /// Omission retains this deployment and any derivative in the map with no enabled family.
     #[serde(default)]
     pub service_vpc_enabled_address_families: ServiceVpcEnabledAddressFamilies,
@@ -2947,9 +2956,7 @@ pub struct DpfBlueFieldSoftwareConfig {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DpfDeploymentsConfig {
-    /// BF3 deployment. The default applies only when the complete block is absent.
-    /// A written `[dpf.deployments.bf3]` block must include every required field
-    /// and a site-qualified `bfb_url`.
+    /// BF3 deployment. The Core config loader overlays configured fields on the defaults.
     #[serde(default)]
     pub bf3: DpfDeploymentConfig,
     /// BF4 generic deployment (NICo + BF4 via DPF).
@@ -4041,8 +4048,8 @@ impl CarbideConfig {
         Ok(())
     }
 
-    /// `validate_resource_pool_backends` checks backend names, endpoints, and
-    /// TLS options without connecting to providers or reading certificate files.
+    /// `validate_resource_pool_backends` checks backend names, identities, and
+    /// connection settings without contacting providers or reading credentials.
     /// Pool selection is checked separately; definitions need not be selected.
     pub(crate) fn validate_resource_pool_backends(&self) -> eyre::Result<()> {
         for (name, backend) in &self.resource_pool_backends {
@@ -7818,6 +7825,7 @@ path = "credentials.yaml"
         assert!(!config.allow_insecure_discovery);
         assert!(!config.scout_boot_interface_correction_enabled);
         assert!(!config.maintenance_end_boot_config_recheck_enabled);
+        assert!(!config.disable_host_nic_option_rom);
         assert!(config.route_servers.is_empty());
         assert!(config.tls.is_none());
         assert!(config.auth.is_none());
@@ -8166,6 +8174,7 @@ path = "credentials.yaml"
             ),
             ("{{ .Values.rms.enforceTls }}", "true"),
             ("{{ $nvlinkEnabled }}", "true"),
+            ("{{ .Values.managedDomain }}", "true"),
             (
                 r#"{{ .Values.bmcProxy.address | default (printf "nico-bmc-proxy.%s.svc.cluster.local:1079" (include "nico-api.namespace" .)) }}"#,
                 "nico-bmc-proxy.nico-system.svc.cluster.local:1079",

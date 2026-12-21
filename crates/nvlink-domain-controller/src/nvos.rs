@@ -22,7 +22,9 @@ use component_manager::error::ComponentManagerError;
 use component_manager::nv_switch_manager::SwitchPasswordRotationState;
 use component_manager::{NvosUpdateManager, NvosUpdateRequest};
 use db::{TransactionVending as _, switch as db_switch};
-use model::nvlink_domain::{NvLinkDomainSnapshot, nvlink_domain_maintenance_initiator};
+use model::nvlink_domain::{
+    NvLinkDomain, NvLinkDomainSnapshot, nvlink_domain_maintenance_initiator,
+};
 use model::rack::{
     MaintenanceActivity, MaintenanceScope, NvosPasswordUpdateState, NvosUpdateJob, NvosUpdateState,
     NvosUpdateSwitchStatus, RackMaintenanceState, RackNvosUpdateRequest, RackPowerState,
@@ -35,7 +37,7 @@ use state_controller::state_handler::{
 };
 
 use crate::firmware::{
-    Outcome, error, generic, member_targets, rack_profile, rack_source, requested_access_token,
+    Outcome, domain_profile, domain_source, error, generic, member_targets, requested_access_token,
     transition,
 };
 use crate::maintenance::{domain_scope, next_state_after_nvos};
@@ -141,19 +143,25 @@ async fn start(
     };
 
     let mut sources = Vec::new();
-    for (rack_id, rack) in &targets {
-        if rack.switch_ids.is_empty() {
-            continue;
-        }
-        match rack_source(rack_id, requested.as_deref(), ctx.services).await? {
+    if targets.values().any(|rack| !rack.switch_ids.is_empty()) {
+        match domain_source(&state.domain, requested.as_deref(), ctx.services).await? {
             Err(cause) => return Ok(error(cause)),
-            Ok(Some((profile, config_json))) => sources.push((rack_id, rack, profile, config_json)),
+            Ok(Some((profile, config_json))) => {
+                for (rack_id, rack) in &targets {
+                    if !rack.switch_ids.is_empty() {
+                        sources.push((rack_id, rack, profile.clone(), config_json.clone()));
+                    }
+                }
+            }
             Ok(None) => {
-                if switch_waiting_for_nvos(ctx.services, &state.domain.id, &rack.switch_ids).await?
-                {
-                    return Ok(error(format!(
-                        "rack {rack_id} profile firmware object is unavailable while a member switch is waiting for NVOS update"
-                    )));
+                for (rack_id, rack) in &targets {
+                    if switch_waiting_for_nvos(ctx.services, &state.domain.id, &rack.switch_ids)
+                        .await?
+                    {
+                        return Ok(error(format!(
+                            "domain rack profile firmware object is unavailable while a member switch in rack {rack_id} is waiting for NVOS update"
+                        )));
+                    }
                 }
             }
         }
@@ -281,7 +289,7 @@ async fn start(
     }
 
     let mut txn = ctx.services.db_pool.txn_begin().await?;
-    db::nvlink_domain::lifecycle::lock_snapshot(&mut txn, state)
+    db::nvlink_domain::lifecycle::lock_controller_state(&mut txn, state)
         .await?
         .check_applied()?;
     for switch_id in &submitted_switch_ids {
@@ -393,6 +401,7 @@ fn switch_status(job: &NvosUpdateJob, switch: &NvosUpdateSwitchStatus) -> Switch
 /// transient errors that stopped some of it; those switches are retried on the
 /// next iteration. A recovery that cannot succeed is recorded on its switch.
 async fn poll_rack(
+    domain: &NvLinkDomain,
     rack_id: &RackId,
     job: &NvosUpdateJob,
     services: &NvLinkDomainStateHandlerServices,
@@ -416,12 +425,14 @@ async fn poll_rack(
     if !images_terminal {
         return Ok((job, Vec::new()));
     }
-    let profile = match rack_profile(rack_id, services).await {
+    let profile = match domain_profile(domain, services).await {
         Ok(profile) => profile,
         Err(e) => {
             return Ok((
                 job,
-                vec![format!("rack {rack_id}: rack profile lookup failed: {e}")],
+                vec![format!(
+                    "rack {rack_id}: domain rack profile lookup failed: {e}"
+                )],
             ));
         }
     };
@@ -432,7 +443,7 @@ async fn poll_rack(
                 switch.password_update = NvosPasswordUpdateState::Failed {
                     job_id: None,
                     cause: format!(
-                        "rack {rack_id} profile is missing or unknown; cannot recover NVOS credentials"
+                        "domain rack profile is missing or unknown; cannot recover NVOS credentials on rack {rack_id}"
                     ),
                 };
             }
@@ -550,13 +561,13 @@ async fn wait_for_complete(
             jobs.insert(rack_id.clone(), job.clone());
             continue;
         }
-        let (job, errors) = poll_rack(rack_id, job, ctx.services).await?;
+        let (job, errors) = poll_rack(&state.domain, rack_id, job, ctx.services).await?;
         jobs.insert(rack_id.clone(), job);
         poll_errors.extend(errors);
     }
 
     let mut txn = ctx.services.db_pool.txn_begin().await?;
-    db::nvlink_domain::lifecycle::lock_snapshot(&mut txn, state)
+    db::nvlink_domain::lifecycle::lock_controller_state(&mut txn, state)
         .await?
         .check_applied()?;
     for (rack_id, job) in jobs.iter().filter(|(_, job)| !is_submission_failure(job)) {

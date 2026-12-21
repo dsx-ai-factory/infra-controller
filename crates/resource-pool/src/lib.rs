@@ -42,8 +42,7 @@
 //! consumer's current identity and desire and [`AllocationCleanup::is_complete`].
 //!
 //! [`ResourcePoolRegistry`] saves and checks backend selections. API startup owns
-//! remote recovery and cleanup metrics. Production configuration rejects
-//! remote selection; tests exercise the shared API below that gate.
+//! provider recovery and cleanup metrics for PostgreSQL and gRPC pools.
 //! Shared foreground allocation supports automatic, requested manual, and exact values.
 //! [`ResourcePoolRegistry::inspect_allocations`] reports typed ownership and
 //! unfinished cleanup without exposing provider records to consumers.
