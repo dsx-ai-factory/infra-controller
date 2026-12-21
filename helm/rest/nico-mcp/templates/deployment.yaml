@@ -71,11 +71,29 @@ spec:
             - containerPort: {{ .Values.metrics.port }}
               name: metrics
             {{- end }}
-          {{- with .Values.extraEnv }}
+          {{- $extraEnv := .Values.extraEnv | default dict }}
+          {{- /* A null GOMEMLIMIT counts as unset. */}}
+          {{- if kindIs "invalid" (get $extraEnv "GOMEMLIMIT") }}
+          {{- $extraEnv = omit $extraEnv "GOMEMLIMIT" }}
+          {{- end }}
+          {{- /* A GOMEMLIMIT in extraEnv replaces the one derived from the memory limit. */}}
+          {{- $goMemLimit := "" }}
+          {{- if hasKey $extraEnv "GOMEMLIMIT" }}
+          {{- if not (kindIs "string" (get $extraEnv "GOMEMLIMIT")) }}
+          {{- fail "extraEnv.GOMEMLIMIT must be a quoted string, for example \"1500MiB\" or \"off\"" }}
+          {{- end }}
+          {{- else }}
+          {{- $goMemLimit = include "nico-mcp.goMemLimit" .Values.resources }}
+          {{- end }}
+          {{- if or $extraEnv $goMemLimit }}
           env:
-            {{- range $k, $v := . }}
+            {{- range $k, $v := $extraEnv }}
             - name: {{ $k }}
               value: {{ $v | quote }}
+            {{- end }}
+            {{- with $goMemLimit }}
+            - name: GOMEMLIMIT
+              value: {{ . | quote }}
             {{- end }}
           {{- end }}
           # The MCP endpoint only answers JSON-RPC POSTs, so use a TCP probe

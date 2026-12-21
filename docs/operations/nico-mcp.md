@@ -124,8 +124,8 @@ Deployment starts when the registry requires authentication.
 | `metrics.enabled` | `true` | Serve Prometheus metrics and add the `metrics` port to the pod and Service. |
 | `metrics.port` | `9360` | Metrics listener and Service port. Must differ from `service.port` when `metrics.enabled` is `true`; the chart fails to render otherwise. |
 | `resources.requests` | `50m` CPU, `64Mi` memory | Pod resource requests. |
-| `resources.limits` | `250m` CPU, `256Mi` memory | Pod resource limits. |
-| `extraEnv` | `{}` | Extra container environment variables as a map of names to values, mainly the `OTEL_*` variables described in [Tracing](#tracing). The chart fails to render when a name starts with `NICO_`. |
+| `resources.limits` | `250m` CPU, `256Mi` memory | Pod resource limits. The chart also sets `GOMEMLIMIT` to 85 percent of `limits.memory`, which is `217MiB` at the default. Refer to [GOMEMLIMIT Defaults in the Helm Charts](https://github.com/dsx-ai-factory/infra-controller/blob/main/rest-api/deploy/INSTALLATION.md#gomemlimit-defaults-in-the-helm-charts). |
+| `extraEnv` | `{}` | Extra container environment variables as a map of names to values, mainly the `OTEL_*` variables described in [Tracing](#tracing). The chart fails to render when a name starts with `NICO_`. A `GOMEMLIMIT` key replaces the value derived from `resources.limits` and must be a quoted string, such as `"1500MiB"` or `"off"`. |
 
 Bearer tokens are intentionally not exposed as chart values. Shared production
 deployments should use the authenticated caller's token instead of a static

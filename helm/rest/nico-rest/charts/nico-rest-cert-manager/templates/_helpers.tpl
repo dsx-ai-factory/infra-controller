@@ -56,3 +56,22 @@ not.
 {{- toYaml (list (printf "spiffe://%s/%s/sa/nico-rest-site-manager" (default "nico.local" (.Values.global.spiffe | default dict).trustDomain) .Release.Namespace)) -}}
 {{- end -}}
 {{- end -}}
+
+{{/*
+GOMEMLIMIT value for the container's resources: 85 percent of limits.memory,
+rounded down to whole MiB. Empty unless the limit is a whole number of Mi or
+Gi, of at most nine digits, and the result is at least 1 MiB.
+*/}}
+{{- define "nico-rest-cert-manager.goMemLimit" -}}
+{{- $limit := ((. | default dict).limits | default dict).memory | default "" | toString -}}
+{{- if regexMatch "^[0-9]{1,9}(Mi|Gi)$" $limit -}}
+{{- $mib := regexFind "^[0-9]+" $limit | atoi -}}
+{{- if hasSuffix "Gi" $limit -}}
+{{- $mib = mul $mib 1024 -}}
+{{- end -}}
+{{- $value := div (mul $mib 85) 100 -}}
+{{- if gt $value 0 -}}
+{{- printf "%dMiB" $value -}}
+{{- end -}}
+{{- end -}}
+{{- end }}
