@@ -1502,9 +1502,11 @@ async fn prepare_force_delete_attempt(
                 .is_some_and(|dispatch| dispatch.is_pending());
             let can_retire = firmware_finished
                 && baseline.restoring.is_none()
-                // A MAC-selected card's write may be stored under its learned GUID.
-                // Retirement must preserve every unresolved write, regardless of alias.
-                && baseline.writes.is_empty()
+                // An unsubmitted DPF reservation can retire without clearing earlier writes.
+                // Otherwise an owed card's write may be stored under an alias.
+                && (baseline.writes.is_empty()
+                    || (host_machine.config.dpf.used_for_ingestion
+                        && baseline.is_unsubmitted_idle_check()))
                 && !hardware_command_pending;
             if !can_retire {
                 let recovery = match host_machine.current_state() {

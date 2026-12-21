@@ -372,6 +372,13 @@ func TestExecuteGRPCProxyRejectsSecretFieldsWithoutKey(t *testing.T) {
 			message: "Failed to encode Core proxy request",
 		},
 		{
+			name: "core response fields only",
+			execute: func(stc tclient.Client) *cutil.APIError {
+				return ExecuteCoreGRPCWithResponseSecrets(context.Background(), stc, "/forge.Forge/UpsertHostFirmwareConfig", &emptypb.Empty{}, nil, "", nil, []string{"components"})
+			},
+			message: "Failed to encode Core proxy request",
+		},
+		{
 			name: "flow",
 			execute: func(stc tclient.Client) *cutil.APIError {
 				return ExecuteFlowGRPC(context.Background(), stc, "/v1.Flow/CreateOperationRun", &emptypb.Empty{}, nil, "create-1", temporalEnums.WORKFLOW_ID_CONFLICT_POLICY_UNSPECIFIED, "", "password")

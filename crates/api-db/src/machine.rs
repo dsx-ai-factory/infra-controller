@@ -4077,26 +4077,9 @@ pub async fn try_lock_nic_firmware_dependencies(
     txn: &mut PgConnection,
     host_id: &HostMachineId,
 ) -> Result<bool, DatabaseError> {
-    // Freeze existing interfaces before choosing the DPU set, including BMC
-    // rows that could become data interfaces. New host references wait on the
-    // host lock. Discovery takes interfaces before machines, so never wait here.
-    let query = "SELECT id FROM machine_interfaces WHERE machine_id = $1 ORDER BY id";
-    let expected_interfaces: Vec<MachineInterfaceId> = sqlx::query_scalar(query)
-        .bind(host_id)
-        .fetch_all(&mut *txn)
-        .await
-        .map_err(|error| DatabaseError::query(query, error))?;
-    let query = "SELECT id FROM machine_interfaces WHERE machine_id = $1
-                 ORDER BY id FOR UPDATE SKIP LOCKED";
-    let locked_interfaces: Vec<MachineInterfaceId> = sqlx::query_scalar(query)
-        .bind(host_id)
-        .fetch_all(&mut *txn)
-        .await
-        .map_err(|error| DatabaseError::query(query, error))?;
-    if locked_interfaces != expected_interfaces {
+    if try_lock_host_interfaces(txn, host_id).await? != InterfaceAdmission::Acquired {
         return Ok(false);
     }
-
     for dpu_id in attached_dpu_ids(txn, host_id).await? {
         // DPU network writers take their row before the host. Try both locks
         // without waiting; the later CAS still takes history before the row.

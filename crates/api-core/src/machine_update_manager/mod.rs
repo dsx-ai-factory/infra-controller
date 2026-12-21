@@ -388,6 +388,18 @@ async fn update_transaction(
     Ok(txn)
 }
 
+/// Find additional hosts with a started idle NIC reservation since the manager's earlier count.
+/// Automatic admission uses the claims committed at this read. Manual DPU work
+/// can still start later, including when the automatic limit is full.
+async fn newly_reserved_idle_hosts(
+    db: impl db::db_read::DbReader<'_>,
+    already_counted: &HashSet<HostMachineId>,
+) -> db::DatabaseResult<HashSet<HostMachineId>> {
+    let mut reserved = db::nic_firmware::idle::in_progress(db).await?;
+    reserved.retain(|host| !already_counted.contains(host));
+    Ok(reserved)
+}
+
 /// Whether `host_disable_autoupdate` lists the host. The list holds host IDs.
 pub(crate) fn host_on_disable_list(
     firmware_global: &FirmwareGlobal,

@@ -556,6 +556,7 @@ type ApiGetAllNvlinkLogicalPartitionRequest struct {
 	org               string
 	siteId            *string
 	status            *string
+	name              *[]string
 	query             *string
 	includeInterfaces *bool
 	includeStats      *bool
@@ -575,6 +576,12 @@ func (r ApiGetAllNvlinkLogicalPartitionRequest) SiteId(siteId string) ApiGetAllN
 // Filter NVLink Logical Partitions by Status
 func (r ApiGetAllNvlinkLogicalPartitionRequest) Status(status string) ApiGetAllNvlinkLogicalPartitionRequest {
 	r.status = &status
+	return r
+}
+
+// Filter NVLink Logical Partitions by Name. Repeat the parameter to match any of the specified names. Empty values are ignored.
+func (r ApiGetAllNvlinkLogicalPartitionRequest) Name(name []string) ApiGetAllNvlinkLogicalPartitionRequest {
+	r.name = &name
 	return r
 }
 
@@ -678,6 +685,17 @@ func (a *NVLinkLogicalPartitionAPIService) GetAllNvlinkLogicalPartitionExecute(r
 	if r.status != nil {
 		parameterAddToHeaderOrQuery(localVarQueryParams, "status", r.status, "form", "")
 	}
+	if r.name != nil {
+		t := *r.name
+		if reflect.TypeOf(t).Kind() == reflect.Slice {
+			s := reflect.ValueOf(t)
+			for i := 0; i < s.Len(); i++ {
+				parameterAddToHeaderOrQuery(localVarQueryParams, "name", s.Index(i).Interface(), "form", "multi")
+			}
+		} else {
+			parameterAddToHeaderOrQuery(localVarQueryParams, "name", t, "form", "multi")
+		}
+	}
 	if r.query != nil {
 		parameterAddToHeaderOrQuery(localVarQueryParams, "query", r.query, "form", "")
 	}
@@ -752,6 +770,17 @@ func (a *NVLinkLogicalPartitionAPIService) GetAllNvlinkLogicalPartitionExecute(r
 		newErr := &GenericOpenAPIError{
 			body:  localVarBody,
 			error: localVarHTTPResponse.Status,
+		}
+		if localVarHTTPResponse.StatusCode == 400 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
 		}
 		if localVarHTTPResponse.StatusCode == 403 {
 			var v NICoAPIError

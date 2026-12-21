@@ -7,10 +7,10 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/operations"
+	flowvalidation "github.com/NVIDIA/infra-controller/rest-api/flow/pkg/validation"
 	"github.com/google/uuid"
 )
-
-const maxRuleNameLength = 128
 
 // RuleOrigin identifies whether a rule is persisted or defined by code.
 type RuleOrigin string
@@ -64,21 +64,49 @@ type Rule struct {
 	UpdatedAt time.Time
 }
 
-// RuleMetadata contains the independently mutable descriptive fields of a rule.
+// RuleMetadata contains the descriptive fields supplied when creating a rule.
 type RuleMetadata struct {
 	Name        string
 	Description string
 }
 
+// RuleUpdate contains only mutable rule fields. Nil fields remain unchanged;
+// an explicit empty description clears it. Both fields may be updated together.
+type RuleUpdate struct {
+	Description *string
+	Enabled     *bool
+}
+
+// Validate requires an update and validates only the supplied text.
+func (u RuleUpdate) Validate() error {
+	if u.Description == nil && u.Enabled == nil {
+		return fmt.Errorf("at least one mutable field is required")
+	}
+	if u.Description != nil {
+		err := flowvalidation.ValidateText(*u.Description)
+		if err != nil {
+			return fmt.Errorf("event rule description: %w", err)
+		}
+		return validateOptionalString("event rule description", *u.Description)
+	}
+	return nil
+}
+
 // RuleCreate contains the caller-provided fields for a persisted rule.
 type RuleCreate struct {
+	Enabled   bool
 	Metadata  RuleMetadata
 	EventType Type
 	Policy    Policy
 }
 
-// Validate checks fields supplied when creating a persisted rule.
+// Validate checks new policy definitions. Stored rules use Rule.Validate so
+// legacy firmware windows remain readable and mutable fields can still change.
 func (c RuleCreate) Validate() error {
+	err := flowvalidation.ValidateText(c.Metadata.Description)
+	if err != nil {
+		return fmt.Errorf("event rule description: %w", err)
+	}
 	if err := c.Metadata.Validate(); err != nil {
 		return err
 	}
@@ -90,16 +118,41 @@ func (c RuleCreate) Validate() error {
 		return fmt.Errorf("actions are required")
 	}
 
-	return c.Policy.Validate()
-}
-
-// Validate checks mutable rule metadata.
-func (m RuleMetadata) Validate() error {
-	if err := validateRequiredString("event rule name", m.Name); err != nil {
+	err = c.Policy.Validate()
+	if err != nil {
 		return err
 	}
-	if len(m.Name) > maxRuleNameLength {
-		return fmt.Errorf("event rule name exceeds %d characters", maxRuleNameLength)
+	// Enforce complete windows only for new definitions, not when decoding
+	// existing policies or capturing their actions in handling snapshots.
+	for i, action := range c.Policy.Actions {
+		submit, ok := action.Spec.(*SubmitTask)
+		if !ok {
+			continue
+		}
+		firmware, ok := submit.Operation.(*operations.FirmwareControlTaskInfo)
+		if !ok {
+			continue
+		}
+		var start, end *time.Time
+		if firmware.StartTime != 0 {
+			start = new(time.Unix(firmware.StartTime, 0))
+		}
+		if firmware.EndTime != 0 {
+			end = new(time.Unix(firmware.EndTime, 0))
+		}
+		err = flowvalidation.ValidateUnixSecondTimeWindow(start, end)
+		if err != nil {
+			return fmt.Errorf("actions[%d] firmware control: %w", i, err)
+		}
+	}
+	return nil
+}
+
+// Validate checks rule metadata.
+func (m RuleMetadata) Validate() error {
+	err := flowvalidation.ValidateEventRuleName(m.Name)
+	if err != nil {
+		return err
 	}
 	return validateOptionalString("event rule description", m.Description)
 }
@@ -176,10 +229,42 @@ func (s Scope) Validate() error {
 
 // Binding associates a persisted rule with an event-rule scope.
 type Binding struct {
+	Revision  int64
 	ID        uuid.UUID
 	RuleID    uuid.UUID
 	EventType Type
 	Scope     Scope
+}
+
+// BindingListRequest filters explicit assignments before deterministic pagination.
+// Empty selectors impose no constraint; disabled policies' bindings are included.
+// Offset and Limit use the same bounds as RuleListRequest.
+type BindingListRequest struct {
+	EventType Type
+	RuleID    uuid.UUID
+	ScopeType ScopeType
+	RackID    uuid.UUID
+	Offset    int
+	Limit     int
+}
+
+// Validate checks scope selectors and pagination bounds.
+func (q BindingListRequest) Validate() error {
+	if q.EventType != "" {
+		err := q.EventType.Validate()
+		if err != nil {
+			return err
+		}
+	}
+	switch q.ScopeType {
+	case "", ScopeTypeSite, ScopeTypeRack:
+	default:
+		return fmt.Errorf("unknown binding scope type %q", q.ScopeType)
+	}
+	if q.ScopeType == ScopeTypeSite && q.RackID != uuid.Nil {
+		return fmt.Errorf("rack ID cannot be combined with Site scope")
+	}
+	return (RuleListRequest{Offset: q.Offset, Limit: q.Limit}).Validate()
 }
 
 // Validate checks binding identity, event type, and scope.

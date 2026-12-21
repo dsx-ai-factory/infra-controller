@@ -301,8 +301,7 @@ async fn inspection_keeps_remote_status_and_saved_identity(database: PgPool) -> 
     let mut tasks = JoinSet::new();
     let (endpoint, _) = start_stats_provider(provider, &mut tasks, shutdown.clone()).await?;
 
-    // The fixture starts with only Integrated selections. Saved remote bindings
-    // are injected afterward; production startup still rejects such selections.
+    // Add saved gRPC bindings after starting the fixture with Integrated pools.
     let mut config = default_config::get();
     config.resource_pool_backends.insert(
         "inspection-provider".into(),
@@ -682,8 +681,6 @@ async fn polling_keeps_healthy_pools_moving_and_stops_active_calls(
     )
     .await?;
     txn.commit().await?;
-    // Add remote bindings after fixture startup, below the production gate
-    // that still requires Integrated selections.
     for name in ["poll-healthy", "a-poll-stalled"] {
         save_remote_definition(&database, name, "poll-provider").await?;
     }

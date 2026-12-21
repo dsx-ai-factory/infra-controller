@@ -120,7 +120,7 @@ pub async fn wait_for_network_segment_state(
             network_segment_state = %latest_state,
             "\tCurrent network segment state",
         );
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 
     eyre::bail!(

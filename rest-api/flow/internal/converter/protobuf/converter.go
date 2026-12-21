@@ -22,13 +22,11 @@ import (
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/operationrules"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/operations"
 	taskdef "github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/task"
-	identifier "github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/Identifier"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/deviceinfo"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/devicetypes"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/location"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/inventoryobjects/bmc"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/inventoryobjects/component"
-	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/inventoryobjects/nvldomain"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/inventoryobjects/rack"
 	pb "github.com/NVIDIA/infra-controller/rest-api/flow/pkg/proto/v1"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/types"
@@ -236,12 +234,7 @@ func ComponentFrom(c *pb.Component) (*component.Component, error) {
 	if componentID != nil {
 		info.ID = *componentID
 	}
-	domainID, err := OptionalUUIDFrom(c.GetNvlDomainId())
-	if err != nil {
-		return nil, fmt.Errorf("component nvl_domain_id %w", err)
-	}
-
-	result := &component.Component{
+	return &component.Component{
 		Type:            ComponentTypeFrom(c.GetType()),
 		Info:            info,
 		FirmwareVersion: c.GetFirmwareVersion(),
@@ -251,11 +244,7 @@ func ComponentFrom(c *pb.Component) (*component.Component, error) {
 		PowerState:      c.GetPowerState(),
 		RackExternalID:  c.GetRackExternalId(),
 		Health:          HealthReportFrom(c.GetHealth()),
-	}
-	if domainID != nil {
-		result.NVLDomainID = *domainID
-	}
-	return result, nil
+	}, nil
 }
 
 // RackFrom converts a protobuf Rack to an internal Rack. It rejects invalid
@@ -274,21 +263,6 @@ func RackFrom(r *pb.Rack) (*rack.Rack, error) {
 	if rackID != nil {
 		info.ID = *rackID
 	}
-	domainIDs, err := RequiredUUIDsFrom(r.GetNvlDomainIds())
-	if err != nil {
-		return nil, fmt.Errorf("rack nvl_domain_ids %w", err)
-	}
-	var domainID uuid.UUID
-	if len(domainIDs) > 0 {
-		domainID = domainIDs[0]
-	}
-	if len(domainIDs) > 1 {
-		log.Warn().
-			Int("domain_id_count", len(domainIDs)).
-			Str("rack_id", info.ID.String()).
-			Msg("Rack has multiple NVLink domain IDs; using the first")
-	}
-
 	components := make([]component.Component, 0, len(r.GetComponents()))
 	for i, c := range r.GetComponents() {
 		converted, err := ComponentFrom(c)
@@ -297,9 +271,6 @@ func RackFrom(r *pb.Rack) (*rack.Rack, error) {
 		}
 		if converted == nil {
 			return nil, fmt.Errorf("rack component %d is required", i)
-		}
-		if converted.NVLDomainID == uuid.Nil {
-			converted.NVLDomainID = domainID
 		}
 		components = append(components, *converted)
 	}
@@ -313,7 +284,6 @@ func RackFrom(r *pb.Rack) (*rack.Rack, error) {
 	}
 	// OperationStatus is deliberately ignored on input. Flow derives this
 	// read-only field from persisted component statuses for Rack responses.
-	result.NVLDomainID = domainID
 	return result, nil
 }
 
@@ -402,31 +372,6 @@ func componentFilterFieldToColumn(field pb.ComponentFilterField) string {
 	default:
 		return ""
 	}
-}
-
-// IdentifierFrom converts a protobuf Identifier to an internal Identifier.
-func IdentifierFrom(info *pb.Identifier) *identifier.Identifier {
-	if info == nil {
-		return nil
-	}
-
-	return identifier.New(UUIDFrom(info.GetId()), info.GetName())
-}
-
-// NVLDomainFrom converts a protobuf NVLDomain to an internal NVLDomain.
-func NVLDomainFrom(info *pb.NVLDomain) *nvldomain.NVLDomain {
-	if info == nil || info.GetIdentifier() == nil {
-		return nil
-	}
-
-	domain := &nvldomain.NVLDomain{
-		Identifier: *IdentifierFrom(info.GetIdentifier()),
-	}
-	domain.Identifier.ExternalID = info.GetExternalId()
-	if clusterID, err := uuid.Parse(info.GetNmxcClusterId()); err == nil && clusterID != uuid.Nil {
-		domain.NMXCClusterID = &clusterID
-	}
-	return domain
 }
 
 // PowerControlOpFrom converts a protobuf PowerControlOp to an internal PowerOperation.
@@ -1148,35 +1093,6 @@ func componentOrderByColumnToField(column string) pb.ComponentOrderByField {
 	default:
 		return pb.ComponentOrderByField_COMPONENT_ORDER_BY_FIELD_UNSPECIFIED
 	}
-}
-
-func IdentifierTo(info *identifier.Identifier) *pb.Identifier {
-	if info == nil {
-		return nil
-	}
-
-	return &pb.Identifier{
-		Id:   UUIDTo(info.ID),
-		Name: info.Name,
-	}
-}
-
-func NVLDomainTo(info *nvldomain.NVLDomain) *pb.NVLDomain {
-	if info == nil {
-		return nil
-	}
-
-	domain := &pb.NVLDomain{
-		Identifier: IdentifierTo(&info.Identifier),
-	}
-	if info.Identifier.ExternalID != "" {
-		domain.ExternalId = &info.Identifier.ExternalID
-	}
-	if info.NMXCClusterID != nil {
-		clusterID := info.NMXCClusterID.String()
-		domain.NmxcClusterId = &clusterID
-	}
-	return domain
 }
 
 // ========================================

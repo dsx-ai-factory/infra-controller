@@ -15,12 +15,13 @@
  * limitations under the License.
  */
 use ::rpc::forge as rpc;
+use ::rpc::forge::set_nv_link_logical_partition_multicast_groups_limit_request::Scope;
 use config_version::ConfigVersion;
 use db::{
     self, ConditionalWrite, ObjectColumnFilter, WithTransaction, instance, nvl_logical_partition,
 };
 use futures_util::FutureExt;
-use model::nvl_logical_partition::NewLogicalPartition;
+use model::nvl_logical_partition::{MulticastGroupsLimitScope, NewLogicalPartition};
 use tonic::{Request, Response, Status};
 
 use crate::CarbideError;
@@ -207,6 +208,7 @@ pub(crate) async fn update(
     let config = req
         .config
         .ok_or_else(|| CarbideError::InvalidArgument("config must be provided".to_string()))?;
+    ::rpc::model::nvl_logical_partition::reject_scale_multicast_with_gpu_count(&config)?;
 
     let metadata: model::metadata::Metadata = config
         .metadata
@@ -258,14 +260,7 @@ pub(crate) async fn update(
         }
     };
 
-    match db::nvl_logical_partition::update(
-        &partition,
-        &metadata,
-        config.scale_multicast_with_gpu_count,
-        &mut txn,
-    )
-    .await?
-    {
+    match db::nvl_logical_partition::update(&partition, &metadata, &mut txn).await? {
         ConditionalWrite::Applied(_) => {}
         ConditionalWrite::NotApplied(nvl_logical_partition::LogicalPartitionNotCurrent) => {
             // A missing partition here was removed after the initial lookup, so
@@ -281,4 +276,102 @@ pub(crate) async fn update(
     txn.commit().await?;
 
     Ok(Response::new(rpc::NvLinkLogicalPartitionUpdateResult {}))
+}
+
+/// The most multicast groups an NVL72 domain has. NMX-C refuses a create whose limit
+/// does not fit beside the domain's other partitions.
+const MAX_MULTICAST_GROUPS_LIMIT: u32 = 1024;
+
+pub(crate) async fn set_multicast_groups_limit(
+    api: &Api,
+    request: Request<rpc::SetNvLinkLogicalPartitionMulticastGroupsLimitRequest>,
+) -> Result<Response<rpc::NvLinkLogicalPartition>, Status> {
+    log_request_data(&request);
+
+    let req = request.into_inner();
+    let id = req
+        .id
+        .ok_or_else(|| CarbideError::InvalidArgument("ID must be provided".to_string()))?;
+    if let Some(limit) = req.multicast_groups_limit
+        && (limit % 4 != 0 || limit > MAX_MULTICAST_GROUPS_LIMIT)
+    {
+        return Err(CarbideError::InvalidArgument(format!(
+            "multicast groups limit must be a multiple of 4 and at most {MAX_MULTICAST_GROUPS_LIMIT}, got {limit}"
+        ))
+        .into());
+    }
+
+    let scope = match req.scope {
+        Some(Scope::RackId(rack_id)) if !rack_id.as_str().trim().is_empty() => {
+            MulticastGroupsLimitScope::Rack(rack_id)
+        }
+        Some(Scope::RackId(_)) => {
+            return Err(
+                CarbideError::InvalidArgument("rack ID must not be empty".to_string()).into(),
+            );
+        }
+        Some(Scope::ChassisSerial(serial)) if !serial.trim().is_empty() => {
+            MulticastGroupsLimitScope::ChassisSerial(serial.trim().to_string())
+        }
+        Some(Scope::ChassisSerial(_)) => {
+            return Err(CarbideError::InvalidArgument(
+                "chassis serial must not be empty".to_string(),
+            )
+            .into());
+        }
+        None => {
+            return Err(CarbideError::InvalidArgument(
+                "a rack ID or chassis serial must be provided".to_string(),
+            )
+            .into());
+        }
+    };
+
+    let mut txn = api.txn_begin().await?;
+    let partition = db::nvl_logical_partition::set_multicast_groups_limit(
+        id,
+        &scope,
+        req.multicast_groups_limit,
+        &mut txn,
+    )
+    .await?
+    .ok_or_else(|| CarbideError::NotFoundError {
+        kind: "logical_partition",
+        id: id.to_string(),
+    })?;
+    // A limit for a rack or chassis NICo doesn't know would never apply, so it is
+    // refused (dropping the transaction rolls the write back). Clearing one stays
+    // possible after it is gone.
+    if req.multicast_groups_limit.is_some() {
+        let known = match &scope {
+            MulticastGroupsLimitScope::Rack(rack_id) => {
+                db::rack::is_known(txn.as_mut(), rack_id).await?
+            }
+            MulticastGroupsLimitScope::ChassisSerial(serial) => {
+                db::nvlink_nmxc_endpoints::find_by_chassis_serial(txn.as_mut(), serial)
+                    .await?
+                    .is_some()
+            }
+        };
+        if !known {
+            let (kind, id) = match &scope {
+                MulticastGroupsLimitScope::Rack(rack_id) => ("rack", rack_id.to_string()),
+                MulticastGroupsLimitScope::ChassisSerial(serial) => {
+                    ("chassis_serial", serial.clone())
+                }
+            };
+            return Err(CarbideError::NotFoundError { kind, id }.into());
+        }
+    }
+    txn.commit().await?;
+
+    tracing::info!(
+        nvlink_logical_partition_id = %id,
+        scope = ?scope,
+        multicast_groups_limit = ?req.multicast_groups_limit,
+        "Set NVLink logical partition multicast groups limit",
+    );
+
+    let resp = rpc::NvLinkLogicalPartition::try_from(partition).map(Response::new)?;
+    Ok(resp)
 }

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Exercise DPU pool callers below the production remote-selection gate.
+//! DPU resource allocation and recovery against a gRPC provider.
 
 use std::collections::HashSet;
 use std::future::{Future, poll_fn};

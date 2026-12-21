@@ -1428,6 +1428,8 @@ dependencies = [
  "tonic-reflection",
  "tower",
  "tower-http 0.7.0",
+ "tpm",
+ "tpm-mock",
  "trace-propagation",
  "tracing",
  "tracing-opentelemetry",
@@ -1456,6 +1458,7 @@ dependencies = [
  "carbide-instrument",
  "carbide-ipmi",
  "carbide-machine-controller",
+ "carbide-measured-boot",
  "carbide-nvlink-manager",
  "carbide-rack",
  "carbide-redfish",
@@ -1477,18 +1480,23 @@ dependencies = [
  "ipnetwork",
  "itertools 0.14.0",
  "mac_address",
+ "rcgen",
  "serde_json",
  "sha2 0.11.0",
  "sqlx",
  "state-controller",
  "tempfile",
+ "time",
  "tokio",
  "tokio-util",
  "toml 1.1.2+spec-1.1.0",
  "tonic",
  "tracing",
  "tracing-subscriber",
+ "tss-esapi",
  "uuid",
+ "x509-parser",
+ "yasna",
 ]
 
 [[package]]
@@ -2219,7 +2227,6 @@ dependencies = [
  "tonic",
  "tracing",
  "tracing-subscriber",
- "typed-builder 0.24.0",
 ]
 
 [[package]]
@@ -7175,7 +7182,7 @@ dependencies = [
  "strum",
  "syn 2.0.117",
  "tokio",
- "typed-builder 0.23.2",
+ "typed-builder",
 ]
 
 [[package]]
@@ -8137,6 +8144,9 @@ version = "0.0.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -11765,17 +11775,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "syn"
-version = "3.0.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79"
-dependencies = [
- "proc-macro2",
- "quote",
- "unicode-ident",
-]
-
-[[package]]
 name = "sync_wrapper"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12507,6 +12506,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tpm"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "hex",
+ "sha2 0.11.0",
+ "thiserror 2.0.18",
+ "zeroize",
+]
+
+[[package]]
 name = "tpm-mock"
 version = "0.1.0"
 dependencies = [
@@ -12519,6 +12529,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.18",
  "time",
+ "tpm",
  "x509-parser",
  "zeroize",
 ]
@@ -12709,16 +12720,7 @@ version = "0.23.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "31aa81521b70f94402501d848ccc0ecaa8f93c8eb6999eb9747e72287757ffda"
 dependencies = [
- "typed-builder-macro 0.23.2",
-]
-
-[[package]]
-name = "typed-builder"
-version = "0.24.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "141038ce12f2a949c5272e841828f21de9033ad0016b72c8543c0e0e066a67b8"
-dependencies = [
- "typed-builder-macro 0.24.0",
+ "typed-builder-macro",
 ]
 
 [[package]]
@@ -12730,17 +12732,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.117",
-]
-
-[[package]]
-name = "typed-builder-macro"
-version = "0.24.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2eab989f9f1753d8988eb697cff80ab58dae2d28a0dfd27cfc9b5fbad8023b01"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
 ]
 
 [[package]]

@@ -1123,7 +1123,16 @@ mod tests {
                     )));
                 }
                 let mut power = self.power.lock().unwrap();
-                crate::validate_power_reset(*power, request)?;
+                // Deliberately reject a stale power decision to exercise fallback.
+                if matches!(
+                    (*power, request),
+                    (PowerState::Off, crate::ResourceResetType::ForceRestart)
+                        | (PowerState::On, crate::ResourceResetType::On)
+                ) {
+                    return Err(crate::ActionError::BadRequest(eyre::eyre!(
+                        "injected power state mismatch"
+                    )));
+                }
                 *power = PowerState::On;
                 Ok(())
             }

@@ -191,8 +191,26 @@ impl EndpointExplorationService {
             );
             return None;
         };
+        Some(
+            self.finish_periodic_attempt(
+                endpoint,
+                probe.result,
+                start,
+                probe.redfish_explore_duration,
+            )
+            .await,
+        )
+    }
+
+    pub(super) async fn finish_periodic_attempt<'a>(
+        &self,
+        endpoint: Endpoint<'a>,
+        result: Result<EndpointExplorationReport, EndpointExplorationError>,
+        start: Instant,
+        redfish_explore: Duration,
+    ) -> EndpointExplorationTaskResult<'a> {
         let mut failure_context_load = None;
-        let result = match probe.result {
+        let result = match result {
             Ok(mut report) => {
                 report.last_exploration_latency = Some(start.elapsed());
                 Ok(report)
@@ -236,12 +254,12 @@ impl EndpointExplorationService {
             }
         };
 
-        Some(EndpointExplorationTaskResult {
+        EndpointExplorationTaskResult {
             endpoint,
             result,
-            redfish_explore: probe.redfish_explore_duration,
+            redfish_explore,
             failure_context_load,
-        })
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
