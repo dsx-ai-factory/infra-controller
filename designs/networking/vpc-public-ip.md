@@ -203,7 +203,7 @@ egress_pool = "203.0.113.128/25"
 
 `public_ip_pool` is optional. With it, a public IP created without an address gets the lowest free address of the pool. Core leaves out the pool's first and last address, every address a public IP, NAT gateway or load balancer holds, and every address on hold after a release. An empty pool returns `RESOURCE_EXHAUSTED`. Without the pool, every create has to supply the address.
 
-`public_ip_placement` is `edge` or `tray`, and `edge` is the default. `tray` needs the `[tray_internet]` section. Core refuses to start with tray placement and no section, with an empty or repeated VLAN, a VLAN outside 1 to 4094, a `link_pool` that holds no /31, `peer_asn = 0`, an empty `uplink`, or an `egress_pool` that overlaps `link_pool`.
+`public_ip_placement` is `edge` or `tray`, and `edge` is the default. `tray` needs the `[tray_internet]` section. Core refuses to start with tray placement and no section, with an empty or repeated VLAN, a VLAN outside 1 to 4094, a `link_pool` that holds no /31, `peer_asn = 0`, an empty `uplink`, an `egress_pool` that overlaps `link_pool`, or a `link_pool` or `egress_pool` that overlaps `public_ip_pool`.
 
 In `[tray_internet]`:
 
