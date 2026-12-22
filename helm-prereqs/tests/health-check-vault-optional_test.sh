@@ -19,7 +19,7 @@ trap 'rm -rf "${TEST_TMP_DIR}"' EXIT
 export TEST_LOG="${TEST_TMP_DIR}/kubectl.log"
 
 mkdir -p "${TEST_TMP_DIR}/bin"
-# TEST_VAULT is installed, degraded (two replicas, only the second answers),
+# TEST_VAULT is installed, degraded (vault-0 gives no answer, vault-1 is unsealed, vault-2 sealed),
 # partial (namespace only), or absent; TEST_NICO_API is
 # the set of Deployments in the NICo namespace: vault (a renamed Core with the
 # chart's Vault environment), mounted (a Deployment that only mounts a Vault
@@ -73,9 +73,12 @@ case "$*" in
             *) echo 'Error from server (NotFound): statefulsets.apps "vault" not found' >&2; exit 1 ;;
         esac ;;
     'get statefulset -n vault vault -o jsonpath={.spec.replicas}'|'get statefulset -n vault vault -o jsonpath={.status.readyReplicas}')
-        [[ "${TEST_VAULT}" == degraded ]] && printf '2' || printf '1' ;;
-    'exec -n vault vault-1 -c vault -- vault status '*)
+        [[ "${TEST_VAULT}" == degraded ]] && printf '3' || printf '1' ;;
+    'exec -n vault vault-1 -c vault -- vault status -tls-skip-verify -format=json')
         printf '{"initialized":true,"sealed":false,"ha_enabled":true}' ;;
+    'exec -n vault vault-2 -c vault -- vault status -tls-skip-verify -format=json')
+        printf '{"initialized":true,"sealed":true,"ha_enabled":true}'; exit 2 ;;
+    'exec -n vault vault-2 -c vault -- vault status -address='*) ;;
     'get namespace vault')
         [[ "${TEST_VAULT}" == partial ]] || exit 1 ;;
     *'jsonpath={.data.DB_HOST}') printf 'nico-pg-cluster.postgres.svc.cluster.local' ;;
@@ -189,12 +192,14 @@ assert_not_called 'vault status -address='
 assert_called 'get deployments -n nico-system -o json'
 assert_not_called 'get configmap -n nico-system vault-cluster-info -o name'
 
-CASE="Vault replica 0 unavailable while replica 1 serves the Service"
+CASE="Vault replica 0 unavailable and 2 sealed while 1 serves the Service"
 run_health_check degraded vault none absent nico-system ""
 assert_output 'FAIL  vault-0: not initialized'
 assert_output 'PASS  vault-1: unsealed'
+assert_output 'PASS  vault-2: initialized'
+assert_output 'FAIL  vault-2: sealed'
 assert_output 'PASS  vault: unsealed at https://vault.vault.svc.cluster.local:8200'
-assert_called 'exec -n vault vault-1 -c vault -- vault status -address=https://vault.vault.svc.cluster.local:8200 '
+assert_called 'exec -n vault vault-2 -c vault -- vault status -address=https://vault.vault.svc.cluster.local:8200 '
 
 CASE="Vault running after --skip-vault moved NICo off it"
 run_health_check installed novault none absent nico-system ""
