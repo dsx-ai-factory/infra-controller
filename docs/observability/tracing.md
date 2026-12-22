@@ -880,7 +880,8 @@ workflow chart also takes `cloudWorker.extraEnv` and `siteWorker.extraEnv`, merg
 map with the worker's keys winning. `extraEnv` cannot override a variable the chart sets itself,
 which is `CONFIG_FILE_PATH` and, on the workers, `TEMPORAL_NAMESPACE` and `TEMPORAL_QUEUE`.
 Rendering fails if it tries. The one exception is the `GOMEMLIMIT` that each of these charts derives
-from its container's memory limit, which a `GOMEMLIMIT` key in `extraEnv` replaces.
+from its container's memory limit, which a `GOMEMLIMIT` string in `extraEnv` replaces. A `null` value
+keeps the derived value. Set `"off"` for no limit.
 
 ```yaml
 nico-rest-api:
