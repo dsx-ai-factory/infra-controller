@@ -36,17 +36,19 @@ use crate::{SpiffeContext, SpiffeError};
 // This middleware is not expected to enforce anything on its own, so anything
 // that an access control policy might need to do its work should be passed
 // along in the request extensions.
-/// Verifies a bearer token (a node-auth JWT) and, on success, returns the
-/// validated SPIFFE ID URI string from the token's `sub` claim. The
-/// implementation lives outside this crate (api-core's `node_auth`) so the
-/// authn layer stays free of JWT signing/key-management concerns.
+/// Verifies a bearer token and, on success, returns the SPIFFE ID URI of the
+/// caller it identifies: the `sub` claim of a node-auth JWT, or the machine
+/// identity that an issuer-signed workload token resolves to. The
+/// implementations live outside this crate (api-core's `node_auth` and
+/// `dsx_node_auth`) so the authn layer stays free of JWT signing/key-management
+/// concerns.
 ///
 /// Returning the raw SPIFFE URI — rather than a `Principal` — lets the
 /// middleware map it through the SAME [`SpiffeContext`] used for client certs,
 /// so a JWT and an mTLS cert for the same machine yield identical principals.
 pub trait BearerTokenAuthenticator: Send + Sync {
-    /// Returns the validated SPIFFE ID URI if `token` is a valid node-auth JWT,
-    /// or `None` if it is invalid/expired/unrecognized.
+    /// Returns the SPIFFE ID URI of the caller `token` identifies, or `None`
+    /// if the token is invalid/expired/unrecognized.
     fn spiffe_id_from_bearer(&self, token: &str) -> Option<String>;
 }
 

@@ -469,25 +469,33 @@ pub(crate) async fn start(
         // premise that this listener terminates TLS, and once
         // mtls_enabled = false there is no other credential to fall back to.
         match (
-            &api_service.node_jwt_validator,
+            crate::node_auth::bearer_authenticator(
+                api_service.node_jwt_validator.clone(),
+                api_service.dsx_jwt_validator.clone(),
+            ),
             tls_config.is_some(),
             tls_acceptor.is_some(),
         ) {
-            (node_jwt_validator, true, false) => {
+            (bearer_authenticator, true, false) => {
                 eyre::bail!(
                     "the TLS acceptor could not be built from the configured identity \
                      certificate and key, or the site or admin client CA bundle; refusing to start, because the listener would \
                      serve plaintext on a TLS-configured port{}",
-                    if node_jwt_validator.is_some() {
+                    if bearer_authenticator.is_some() {
                         " while accepting node-auth bearer tokens"
                     } else {
                         ""
                     }
                 );
             }
-            (Some(node_jwt_validator), true, true) => {
-                tracing::info!(target: "node_auth", "node-auth: bearer token authentication enabled");
-                layer.with_bearer_authenticator(node_jwt_validator.clone())
+            (Some(bearer_authenticator), true, true) => {
+                tracing::info!(
+                    target: "node_auth",
+                    certificate_signed_tokens = api_service.node_jwt_validator.is_some(),
+                    dsx_tokens = api_service.dsx_jwt_validator.is_some(),
+                    "node-auth: bearer token authentication enabled"
+                );
+                layer.with_bearer_authenticator(bearer_authenticator)
             }
             (Some(_), false, _) => {
                 tracing::warn!(

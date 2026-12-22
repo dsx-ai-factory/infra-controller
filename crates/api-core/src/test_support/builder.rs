@@ -390,6 +390,7 @@ impl TestApiBuilder {
             bms_client: std::sync::OnceLock::new(),
             secrets_context: self.secrets_context,
             node_jwt_validator: None,
+            dsx_jwt_validator: None,
             console_log_source: self
                 .console_log_source
                 .unwrap_or_else(|| Arc::new(crate::console_logs::UnavailableSource)),

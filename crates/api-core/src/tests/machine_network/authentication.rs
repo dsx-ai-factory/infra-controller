@@ -156,6 +156,15 @@ async fn authenticated_callers(pool: sqlx::PgPool) {
     api.node_jwt_validator = Some(Arc::new(
         NodeJwtValidator::from_root_ca_file(&ca_path, &config.node_auth).unwrap(),
     ));
+    // With both validators installed, each bearer token below also proves it
+    // reaches the validator for its kind.
+    let dsx = crate::dsx_node_auth::test_support::Fixture::for_dpu(
+        dpu_a,
+        config.auth.as_ref().unwrap().trust.as_ref().unwrap(),
+        api.instrumentation.clone(),
+    );
+    let dsx_token = dsx.token(&dsx.claims());
+    api.dsx_jwt_validator = Some(dsx.validator.clone());
     let api = Arc::new(api);
     let cancel = CancellationToken::new();
     let _cancel_guard = cancel.clone().drop_guard();
@@ -212,6 +221,20 @@ async fn authenticated_callers(pool: sqlx::PgPool) {
             "mismatched JWT without client certificate",
             None,
             Some(token.as_str()),
+            dpu_b,
+            Code::PermissionDenied,
+        ),
+        (
+            "matching DSX token without client certificate",
+            None,
+            Some(dsx_token.as_str()),
+            dpu_a,
+            Code::Ok,
+        ),
+        (
+            "mismatched DSX token without client certificate",
+            None,
+            Some(dsx_token.as_str()),
             dpu_b,
             Code::PermissionDenied,
         ),
