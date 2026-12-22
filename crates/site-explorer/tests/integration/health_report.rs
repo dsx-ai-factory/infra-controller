@@ -20,8 +20,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use carbide_site_explorer::config::SiteExplorerConfig;
-use carbide_site_explorer::test_support::{MockEndpointExplorer, TestSiteExplorer};
-use carbide_site_explorer::{EndpointExplorationService, SiteExplorer};
 use carbide_test_harness::prelude::*;
 use carbide_uuid::machine::MachineId;
 use db::TransactionVending as _;
@@ -51,36 +49,6 @@ fn health_site_explorer_config() -> SiteExplorerConfig {
         switches_created_per_run: 1,
         ..site_explorer_config()
     }
-}
-
-fn test_site_explorer(
-    test_harness: &TestHarness,
-    explorer_config: SiteExplorerConfig,
-) -> TestSiteExplorer {
-    let endpoint_explorer = Arc::new(MockEndpointExplorer::default());
-    let api = test_harness.api();
-    let endpoint_exploration_service = Arc::new(EndpointExplorationService::new(
-        api.database_connection.clone(),
-        endpoint_explorer.clone(),
-        Arc::new(api.runtime_config.get_firmware_config()),
-    ));
-    let site_explorer = SiteExplorer::new(
-        api.database_connection.clone(),
-        explorer_config,
-        test_harness.test_meter.meter(),
-        endpoint_exploration_service,
-        api.test_bmc_credential_reconciler(),
-        endpoint_explorer.clone(),
-        Default::default(),
-        api.common_pools().clone(),
-        api.work_lock_manager_handle(),
-        api.runtime_config.rack_profiles.clone(),
-        None,
-        api.credential_manager().clone(),
-        false,
-        api.instrumentation().clone(),
-    );
-    TestSiteExplorer::new(site_explorer, endpoint_explorer)
 }
 
 async fn find_machine(
@@ -150,7 +118,7 @@ async fn test_site_explorer_health_report(pool: PgPool) -> Result<(), Box<dyn st
     let network_controller = test_harness.network_controller();
     let underlay_segment = network_controller.create_underlay_segment(&domain).await;
     network_controller.create_admin_segment(&domain).await;
-    let explorer = test_site_explorer(&test_harness, health_site_explorer_config());
+    let explorer = test_harness.test_site_explorer(health_site_explorer_config());
 
     // Start with successful site explorer iterations to update
     // ExploredEndpoints with valid info and create the managed host.
@@ -256,14 +224,11 @@ async fn test_dual_stack_bmc_health_preserves_active_alerts(
     let network_controller = test_harness.network_controller();
     let underlay_segment = network_controller.create_underlay_segment(&domain).await;
     network_controller.create_admin_segment(&domain).await;
-    let explorer = test_site_explorer(
-        &test_harness,
-        SiteExplorerConfig {
-            // All three IPv4 timeouts below remain transient, even as their count increases.
-            exploration_timeouts_before_prevent_allocations: 4,
-            ..health_site_explorer_config()
-        },
-    );
+    let explorer = test_harness.test_site_explorer(SiteExplorerConfig {
+        // All three IPv4 timeouts below remain transient, even as their count increases.
+        exploration_timeouts_before_prevent_allocations: 4,
+        ..health_site_explorer_config()
+    });
     let (created_host, build_data) = test_harness
         .managed_host_builder(&explorer, underlay_segment)
         .with_dpu_network_status_reported()
@@ -438,13 +403,10 @@ async fn test_site_explorer_timeouts_prevent_allocations_after_threshold(
     let network_controller = test_harness.network_controller();
     let underlay_segment = network_controller.create_underlay_segment(&domain).await;
     network_controller.create_admin_segment(&domain).await;
-    let explorer = test_site_explorer(
-        &test_harness,
-        SiteExplorerConfig {
-            exploration_timeouts_before_prevent_allocations: 2,
-            ..health_site_explorer_config()
-        },
-    );
+    let explorer = test_harness.test_site_explorer(SiteExplorerConfig {
+        exploration_timeouts_before_prevent_allocations: 2,
+        ..health_site_explorer_config()
+    });
     let (created_host, build_data) = test_harness
         .managed_host_builder(&explorer, underlay_segment)
         .with_dpu_network_status_reported()
@@ -488,7 +450,7 @@ async fn test_site_explorer_machine_audit_state_bulk_lookup_matches_existing_pat
     let network_controller = test_harness.network_controller();
     let underlay_segment = network_controller.create_underlay_segment(&domain).await;
     network_controller.create_admin_segment(&domain).await;
-    let explorer = test_site_explorer(&test_harness, site_explorer_config());
+    let explorer = test_harness.test_site_explorer(site_explorer_config());
     let (created_host, build_data) = test_harness
         .managed_host_builder(&explorer, underlay_segment)
         .build()
@@ -572,7 +534,7 @@ async fn test_orphan_managed_host_alert_emitted(
     let network_controller = test_harness.network_controller();
     let underlay_segment = network_controller.create_underlay_segment(&domain).await;
     network_controller.create_admin_segment(&domain).await;
-    let explorer = test_site_explorer(&test_harness, site_explorer_config());
+    let explorer = test_harness.test_site_explorer(site_explorer_config());
     let (created_host, build_data) = test_harness
         .managed_host_builder(&explorer, underlay_segment)
         .build()

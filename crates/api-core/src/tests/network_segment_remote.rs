@@ -570,6 +570,7 @@ fn configure_admin_fnn(fixture: &mut RemotePoolFixture, admin_vni: u32) {
         )
         .with_resource_pool_registry(fixture.env.api.resource_pool_registry.clone())
         .with_endpoint_explorer(fixture.env.endpoint_explorer.clone())
+        .with_credential_reader(fixture.env.bmc_root_reader.clone())
         .with_runtime_config(fixture.env.config.clone())
         .build(),
     );

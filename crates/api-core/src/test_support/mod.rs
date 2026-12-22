@@ -33,6 +33,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use carbide_redfish::libredfish::DirectRedfishPool;
 use carbide_secrets::SecretsError;
 use carbide_secrets::credentials::{
     BmcCredentialType, CompositeCredentialManager, CredentialKey, CredentialManager,
@@ -150,17 +151,20 @@ impl Api {
         }
     }
 
-    /// Build the real credential reconciler over this fixture's Redfish pool and store.
-    pub fn test_bmc_credential_reconciler(&self) -> Arc<BmcCredentialReconciler> {
-        let client = Arc::new(AuthenticatedBmcClient::new(
-            self.direct_redfish_pool.clone(),
+    fn test_bmc_client(&self, pool: DirectRedfishPool) -> Arc<AuthenticatedBmcClient> {
+        Arc::new(AuthenticatedBmcClient::new(
+            pool,
             carbide_redfish::nv_redfish::new_pool(Default::default()),
             None,
             carbide_ipmi::test_support(),
             self.credential_manager.clone(),
-        ));
+        ))
+    }
+
+    /// Build the real credential reconciler over this fixture's Redfish pool and store.
+    pub fn test_bmc_credential_reconciler(&self) -> Arc<BmcCredentialReconciler> {
         Arc::new(BmcCredentialReconciler::new(
-            client,
+            self.test_bmc_client(self.direct_redfish_pool.clone()),
             Some(self.database_connection.clone()),
             self.instrumentation.clone(),
             false,
