@@ -1,0 +1,61 @@
+suite: BF4 host PF opt-in configuration
+templates:
+  - configmap.yaml
+  - daemonset.yaml
+tests:
+  # No feature-specific agent configuration is published for an unchanged deployment.
+  - it: omits the config map with default values
+    template: configmap.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  # The agent must receive the opt-in before its first registration RPC.
+  - it: supplies the machine setting when PF discovery is enabled
+    template: configmap.yaml
+    set:
+      bf4HostPfAlignmentEnabled: true
+    asserts:
+      - equal:
+          path: metadata.name
+          value: RELEASE-NAME-config
+      - equal:
+          path: data["config.toml"]
+          value: |
+            [machine]
+            bf4-host-pf-alignment-enabled = true
+
+  # PF discovery alone must mount its config and publish the checksum used for pod rollout.
+  - it: mounts and loads the PF-only configuration
+    template: daemonset.yaml
+    set:
+      bf4HostPfAlignmentEnabled: true
+      image:
+        repository: test
+        tag: test
+      serviceDaemonSet:
+        annotations:
+          checksum/machine-identity-config: user-value
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].args[0]
+          value: --config-path=/etc/forge/config.toml
+      - equal:
+          path: spec.template.spec.containers[0].args[1]
+          value: run
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: agent-config
+            mountPath: /etc/forge/config.toml
+            subPath: config.toml
+            readOnly: true
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: agent-config
+            configMap:
+              name: RELEASE-NAME-config
+      - matchRegex:
+          path: spec.template.metadata.annotations["checksum/machine-identity-config"]
+          pattern: "^[a-f0-9]{64}$"

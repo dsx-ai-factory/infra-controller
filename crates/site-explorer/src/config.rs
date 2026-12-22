@@ -49,6 +49,9 @@ pub struct SiteExplorerConfig {
     /// honor the same knob as DHCP.
     #[serde(skip)]
     pub retained_boot_interface_window: Option<chrono::Duration>,
+    /// Startup-resolved opt-in copied from the root configuration by Core setup.
+    #[serde(skip)]
+    pub bf4_host_pf_alignment_enabled: bool,
     /// Whether proactive host discovery can use IPv6-only admin segments. Setup copies
     /// `[fnn.admin_vpc].enabled`; this is not an independent `[site_explorer]` setting.
     #[serde(skip)]
@@ -300,7 +303,9 @@ impl From<&SiteExplorerConfig> for crate::inventory_creator::Config {
             switches_created_per_run: config.switches_created_per_run,
             admin_fnn_enabled: config.admin_fnn_enabled,
             dpu_policy: config.dpu_policy,
+            host_bluefield_rules: config.host_bluefield_rules.clone(),
             retained_boot_interface_window: config.retained_boot_interface_window,
+            bf4_host_pf_alignment_enabled: config.bf4_host_pf_alignment_enabled,
         }
     }
 }
@@ -310,6 +315,7 @@ impl Default for SiteExplorerConfig {
         SiteExplorerConfig {
             enabled: Self::default_enabled(),
             retained_boot_interface_window: None,
+            bf4_host_pf_alignment_enabled: false,
             admin_fnn_enabled: false,
             run_interval: Self::default_run_interval(),
             concurrent_explorations: Self::default_concurrent_explorations(),
@@ -350,6 +356,7 @@ impl PartialEq for SiteExplorerConfig {
         let Self {
             enabled,
             retained_boot_interface_window,
+            bf4_host_pf_alignment_enabled,
             admin_fnn_enabled,
             run_interval,
             concurrent_explorations,
@@ -380,6 +387,7 @@ impl PartialEq for SiteExplorerConfig {
         } = self;
 
         enabled.load(AtomicOrdering::Relaxed) == other.enabled.load(AtomicOrdering::Relaxed)
+            && *bf4_host_pf_alignment_enabled == other.bf4_host_pf_alignment_enabled
             && *retained_boot_interface_window == other.retained_boot_interface_window
             && *admin_fnn_enabled == other.admin_fnn_enabled
             && *run_interval == other.run_interval
