@@ -4954,7 +4954,8 @@ message InstanceInterfaceStatus {
 
   // The DPU that serves this interface. Set from the device locator. When the
   // config names no device, set to the DPU whose observation supplied this
-  // interface's status. Unset when a configured locator does not resolve,
+  // interface's status. Unset when a configured locator does not resolve, when no device is
+  // configured and no interface observation exists,
   // while a network config request is pending or a DPU reports an older
   // config version, and for host-inband interfaces. Can be set while the
   // interface itself is still pending (no observation from that DPU yet).
