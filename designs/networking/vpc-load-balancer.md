@@ -2,7 +2,7 @@
 
 ## Software Design Document
 
-Revision history: 0.1 (2026-12-10), first draft. 0.2 (2026-12-11), the NAT gateway's dependency on the interconnect design is stated, a load balancer's state follows its bindings, and fixes from review. 0.3 (2026-12-20), the load balancer is an object of its own, the NAT gateway is rendered on the edge DPUs or on each tray, and a lifecycle section is added.
+Revision history: 0.1 (2026-12-10), first draft. 0.2 (2026-12-11), the NAT gateway's dependency on the interconnect design is stated, a load balancer's state follows its bindings, and fixes from review. 0.3 (2026-12-20), the load balancer is an object of its own, the NAT gateway is rendered on the edge DPUs or on each tray, and a lifecycle section is added. 0.4 (2026-12-21), edge DPUs form groups, a VPC lives on one group, and `edge_max_vpcs_per_dpu` bounds the VPCs on an edge DPU.
 
 Statements about current behavior describe `main` at commit `348bb003924d4dca35755f9477054b05b220c8eb`.
 
@@ -14,7 +14,7 @@ Requirement: [#10319](https://github.com/dsx-ai-factory/infra-controller/issues/
 - Each backend's own DPU translates the VIP to its backend, sends the replies back from the VIP, checks the backend, and announces the VIP to the leaf only while the check passes. The leaf spreads clients across the DPUs that announce the VIP. No device is shared between backends.
 - A load balancer is `ready` while at least one backend's DPU has the rules staged and announces the VIP. With no healthy backend it reads `pending`, with the reason in its status message.
 - Internal VIPs stay with host BGP anycast, which NICo already supports.
-- A `NatGateway` gives a VPC outbound port translation, one per VPC. With an `address` the site's edge DPUs translate the whole VPC to that one address. Without an `address` each tray DPU translates its own instance to an egress address of its own.
+- A `NatGateway` gives a VPC outbound port translation, one per VPC. With an `address` the edge DPUs of the VPC's edge group translate the whole VPC to that one address. Without an `address` each tray DPU translates its own instance to an egress address of its own.
 
 ## 1. Introduction
 
@@ -38,7 +38,8 @@ On [#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988) the m
 - **Backend.** An instance in `backend_instance_ids`. Its DPU translates for it, checks it and announces the VIP for it.
 - **Health check.** A TCP connect or an HTTP GET that the backend's DPU sends to its own backend on an interval, with a healthy and an unhealthy threshold.
 - **Internet link.** A tray DPU's uplink sub-interface toward the leaf's internet VRF for one VPC, with an eBGP session to the leaf. The document `vpc-public-ip.md` defines it.
-- **Edge DPU.** A DPU listed in `[[edge_dpus]]`. It hosts no tenant and carries edge services for VPCs.
+- **Edge DPU.** A DPU listed in `[[edge_dpus]]`. It hosts no tenant and carries edge services for the VPCs of its group.
+- **Edge group.** The edge DPUs that share a `group` name in `[[edge_dpus]]`, typically two. They back each other up. A VPC with an edge service lives on one group: a NAT gateway with an address holds the VPC's internet slot on every edge DPU of its VPC's group, and only they render it.
 
 ### 1.3 Scope
 
@@ -52,7 +53,7 @@ Out of scope: internal VIPs (host BGP anycast), SCTP listeners, TLS termination 
 - HBN one-to-one translation with port rewrite. HBN does not undo a destination translation from connection state, so each listener needs an explicit reply rule.
 - HBN gives every one-to-one translation the same priority. A backend therefore cannot also be the target of a public IP in the same VPC (section 3.7).
 - HBN keeps port translation state in one connection-tracking zone for the whole DPU. Core never places port translation for two VPCs with overlapping address space on one DPU (section 3.9).
-- A NAT gateway with an `address` needs at least one edge DPU. A NAT gateway without one needs tray placement and `[tray_internet] egress_pool`.
+- A NAT gateway with an `address` needs at least one edge DPU, and an edge group with room for the VPC (section 3.10). A NAT gateway without one needs tray placement and `[tray_internet] egress_pool`.
 - The leaf's internet VRF does ECMP across tray ports with enough paths for the largest backend set (section 3.4).
 
 ## 2. System Architecture
@@ -385,7 +386,7 @@ With an `address`, the VPC leaves with one stable address, for example because a
 }
 ```
 
-The address is a single IPv4 host address and must differ from every public IP and every load balancer VIP. The site needs at least one edge DPU. Create assigns the VPC an internet slot on the edge DPUs.
+The address is a single IPv4 host address and must differ from every public IP and every load balancer VIP. The site needs at least one edge DPU. Create assigns the VPC an internet slot on every edge DPU of its group. A VPC that holds no edge slot yet is placed on a group first, and the create is refused with `RESOURCE_EXHAUSTED` when every group is at `edge_max_vpcs_per_dpu` (section 3.10).
 
 Without an `address`, egress is distributed: each tray DPU translates its own instance to an egress address the site picks for that DPU and VPC from `[tray_internet] egress_pool`. This needs `public_ip_placement = "tray"` and an `egress_pool`. Without them a request with no address is refused.
 
@@ -419,9 +420,9 @@ flowchart TB
     b1 ~~~ h2
 ```
 
-**With an address.** Every edge DPU in `[[edge_dpus]]` renders the gateway. An edge DPU carries the VPC as the VPC's own routing instance, with the same L3 VNI, importing and exporting the VPC's own route target. At a site without `[edge_route_target]` a VPC peered with this one imports that target and learns the edge DPU's `internet_routes` with it. With the section the edge DPU exports under the VPC's edge route target, which a peered VPC never imports (section 3.3 of the interconnect design, [#10320](https://github.com/dsx-ai-factory/infra-controller/pull/10320)). The VPC's internet slot is an uplink sub-interface in that instance toward the border. The edge DPU's `internet_routes`, for example `0.0.0.0/0`, are static routes through the slot and are redistributed into the VPC's EVPN routes, so the VPC's tray DPUs send outside traffic to the edge DPU. On the slot, the edge DPU translates the VPC's private prefixes to the gateway address with ports 1024 to 65535, one rule per source prefix and protocol for TCP, UDP and ICMP. Prefixes of the VPC carved from routable site prefixes leave untranslated. The border routes the gateway address to the edge DPU like a public IP. The gateway address is never the slot's own address.
+**With an address.** Every edge DPU of the VPC's edge group renders the gateway, with the same address. Edge DPUs of other groups do not render it. An edge DPU carries the VPC as the VPC's own routing instance, with the same L3 VNI, importing and exporting the VPC's own route target. At a site without `[edge_route_target]` a VPC peered with this one imports that target and learns the edge DPU's `internet_routes` with it. With the section the edge DPU exports under the VPC's edge route target, which a peered VPC never imports (section 3.3 of the interconnect design, [#10320](https://github.com/dsx-ai-factory/infra-controller/pull/10320)). The VPC's internet slot is an uplink sub-interface in that instance toward the border. The edge DPU's `internet_routes`, for example `0.0.0.0/0`, are static routes through the slot and are redistributed into the VPC's EVPN routes, so the VPC's tray DPUs send outside traffic to the edge DPU. On the slot, the edge DPU translates the VPC's private prefixes to the gateway address with ports 1024 to 65535, one rule per source prefix and protocol for TCP, UDP and ICMP. Prefixes of the VPC carved from routable site prefixes leave untranslated. The border routes the gateway address to the edge DPU like a public IP. The gateway address is never the slot's own address.
 
-The gateway is `ready` when every edge DPU reported the rules staged.
+The gateway is `ready` when every edge DPU of the VPC's group reported the rules staged. A deleted gateway is waited for on those DPUs only. A change to a VPC in one group does not change the edge config or its version on an edge DPU of another group.
 
 **Without an address.** A tray DPU gets an egress address for a VPC when its instance has an interface in the VPC and the instance's address is inside the gateway's prefixes. The DPU gets an internet link for the VPC if it has none, translates its instance's /32 to the egress address with the same port range and protocols, and announces the egress address /32 to the leaf on the link. Replies come back to the DPU that holds the connection. The port translation rules are numbered after the one-to-one rules, so an instance with a public IP keeps leaving with it. Instances and gateways can come and go in any order: each DPU's egress addresses follow the VPCs of its instance.
 
@@ -433,6 +434,7 @@ A site configures the two placements like this:
 
 ```toml
 public_ip_placement = "tray"
+edge_max_vpcs_per_dpu = 20
 
 [tray_internet]
 vlans = [3901, 3902, 3903, 3904]
@@ -442,6 +444,7 @@ egress_pool = "203.0.113.128/25"
 
 [[edge_dpus]]
 dpu_machine_id = "fm100ds..."
+group = "a"
 internet_routes = ["0.0.0.0/0"]
 border_asn = 65001
 
@@ -451,6 +454,14 @@ vlan_id = 3001
 address = "198.51.100.1/31"
 gateway = "198.51.100.0"
 ```
+
+**Edge groups.** Each `[[edge_dpus]]` entry has an optional `group`, a name of 1 to 32 letters, digits, `-` or `_`, and `default` when absent. Edge DPUs with the same group back each other up, and a group is typically two edge DPUs. A VPC with an edge service lives on exactly one group: all its edge slots are on that group's edge DPUs, and only they render it. Core chooses the group when the VPC takes its first edge slot. It takes the group with the fewest VPCs among those where every edge DPU carries fewer than `edge_max_vpcs_per_dpu` VPCs and has a free slot of the kind needed, the first by name among equals. The VPC stays on that group until its last edge slot is released. The group is not stored: it is the group of the edge DPUs that hold the VPC's slots.
+
+`edge_max_vpcs_per_dpu` is a site setting from 1 to 1000 that bounds the routing instances one edge DPU carries. The default of 20 matches the number of routing instances the DPU software is validated for, and a site whose DPU software is validated for more raises it. When every group has an edge DPU at that number, a create that needs a VPC's first edge slot is refused with `RESOURCE_EXHAUSTED`, and the message says an edge group must be added. When a group has room but one of its edge DPUs has no free slot, the create is refused with `FAILED_PRECONDITION`, "edge DPU fm100ds... has no free internet slot".
+
+A site grows by adding a group: two more edge DPUs with their slots. Existing VPCs do not move. With groups `a` and `b` of two edge DPUs each and `edge_max_vpcs_per_dpu = 20`, the first VPC with an edge service goes to `a`, the second to `b`, and so on. The site carries 40 such VPCs, and the create for the 41st is refused until the operator adds group `c`. A site that sets no `group` has one group, `default`, and every edge DPU carries every VPC with an edge service, up to that number.
+
+Changing the `group` of an edge DPU that holds slots does not move VPCs: they keep the slots they hold, and Core logs a warning at startup. An edge DPU added to an existing group gets slots for a VPC already placed there only when that VPC takes its next edge service, and Core logs a warning at startup that names such DPUs.
 
 ### 3.11 API Surface
 
@@ -519,19 +530,19 @@ Each check must pass on a DPU before the milestone that introduces the behavior 
 - **V2.** The health check from HBN's namespace in the VPC's VRF reaches the backend from the instance's gateway address.
 - **V3.** Withdrawal after a backend failure and announcement after recovery, seen at the leaf.
 - **V4.** ECMP spread across three or more backends, and the share of flows moved when a backend leaves or joins.
-- **V5.** NAT gateway with an address: instances of the VPC leave as the gateway address through an edge DPU, for TCP, UDP and ICMP.
+- **V5.** NAT gateway with an address: instances of the VPC leave as the gateway address through an edge DPU of the VPC's group, for TCP, UDP and ICMP. With two edge groups, only the VPC's group renders the gateway.
 - **V6.** NAT gateway without an address: each instance leaves as its DPU's egress address, and an instance with a public IP leaves as the public IP.
 
 ### 3.13 Compatibility and Migration
 
-The `LoadBalancer` and `NatGateway` objects are new tables and RPCs. The fields they add to the DPU's network config and status are empty on every DPU that renders neither. A site without `public_ip_placement = "tray"` refuses load balancers and gateways without an address. A site with no `[[edge_dpus]]` refuses gateways with an address. Nothing existing changes.
+The `LoadBalancer` and `NatGateway` objects are new tables and RPCs. The fields they add to the DPU's network config and status are empty on every DPU that renders neither. A site without `public_ip_placement = "tray"` refuses load balancers and gateways without an address. A site with no `[[edge_dpus]]` refuses gateways with an address. `group` and `edge_max_vpcs_per_dpu` are optional, and a site that sets no `group` has one group, `default`. Nothing existing changes.
 
 ### 3.14 Implementation Milestones
 
 Each step is its own pull request, touches at most two of the review domains in `AGENTS.md`, and leaves the tree working on a site with no edge configuration.
 
 1. This document.
-2. Core: the `NatGateway` object, its validation, its controller and the edge DPU's network config.
+2. Core: the `NatGateway` object, its validation, its controller, edge groups and the edge DPU's network config.
 3. Agent: port translation on the edge DPU's internet slot. Check V5.
 4. Core and agent: distributed egress from `egress_pool`. Check V6.
 5. Core: the `LoadBalancer` object, its validation, its controller and the network config fields.
@@ -558,7 +569,7 @@ Per load balancer: the state, the message, and per backend the health and the DP
 - A load balancer adds two rules per listener to each backend's DPU and nothing anywhere else, so capacity grows with the backends.
 - A backend's link holds the load balancers of that backend in rule indices 30000 to 59999, 16 per load balancer.
 - A tray DPU has one internet link per VPC of its instance, so `[tray_internet] vlans` caps the VPCs with a public IP, load balancer or distributed egress on one DPU.
-- A NAT gateway with an address takes one internet slot per VPC on each edge DPU, so an edge DPU's `internet_slots` cap the VPCs it serves. Its throughput and sessions are those of the edge DPUs.
+- A NAT gateway with an address takes one internet slot per VPC on each edge DPU of the VPC's group. An edge DPU carries at most `edge_max_vpcs_per_dpu` routing instances for edge VPCs, and the site's edge VPC capacity is that number times the number of groups. The `internet_slots` of an edge DPU need only cover the VPCs of one group. A gateway's throughput and sessions are those of its group's edge DPUs.
 - Distributed egress takes one address from `egress_pool` per tray DPU and VPC.
 
 ### 4.4 Acceptance Criteria
@@ -574,6 +585,7 @@ Per load balancer: the state, the message, and per backend the health and the DP
 9. A deleted load balancer or NAT gateway reads `deleting` until its DPUs dropped it, and its VPC cannot be deleted before that.
 10. Sites without edge configuration behave as before, and existing FNN tests pass unchanged.
 11. A UDP listener delivers datagrams to a backend, and the replies leave from the VIP and the listener port.
+12. At a site with two edge groups, VPCs that take their first edge service are placed on the groups alternately, and only the edge DPUs of a VPC's group render its NAT gateway. When every group is at `edge_max_vpcs_per_dpu`, a create for a further VPC is refused with `RESOURCE_EXHAUSTED`.
 
 ## 5. Alternatives Considered
 
@@ -593,7 +605,7 @@ Per load balancer: the state, the message, and per backend the health and the DP
 
 - **[#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988).** The tracking issue, for its load-balancer and NAT-gateway items.
 - **VPC public IPs (`vpc-public-ip.md`).** Defines tray placement, the internet link, the edge DPUs' internet slot and the hold on a released address, which this design uses.
-- **VPC interconnect.** Neither object depends on it. Interconnect attachments are rendered on the same edge DPUs.
+- **VPC interconnect.** Neither object depends on it. A VPC's interconnect attachments are rendered on the same edge group as its NAT gateway.
 - **VPC endpoint services.** A service's backends are rendered like a load balancer's, on a service link, with the same listener and health check messages.
 - **BGP peering from hosts.** Unchanged, and still the way to build internal VIPs.
 
@@ -601,6 +613,8 @@ Per load balancer: the state, the message, and per backend the health and the DP
 
 - A hold-down that delays the announcement of a recovered backend.
 - A preferred edge DPU for a gateway with an address.
+- Core fills the slots of an edge DPU added to a group, for the VPCs already placed on that group.
+- Moving a VPC from one edge group to another.
 - A VPC field that creates and removes the NAT gateway.
 - A dedicated route target for the gateway's default route.
 - A per-backend `announced` field next to `health`.
@@ -618,4 +632,4 @@ Per load balancer: the state, the message, and per backend the health and the DP
 3. **No healthy backend.** Withdraw the VIP, as designed, or announce it from every backend so clients reach something?
 4. **Agent stops on a backend's DPU.** Should the announcement be tied to something that expires without the agent?
 5. **Health-check source.** Should Core add an allow rule for it to the backend's security group?
-6. **Several edge DPUs.** Every edge DPU renders a NAT gateway with an address. Should one edge DPU be preferred?
+6. **Several edge DPUs.** Both edge DPUs of the VPC's group render a NAT gateway with an address, with the same address. Should one edge DPU be preferred?
