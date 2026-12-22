@@ -257,7 +257,12 @@ pub(crate) async fn run_helper(socket_path: PathBuf) -> eyre::Result<()> {
             .await
             .wrap_err_with(|| format!("create roce-qos socket dir {}", parent.display()))?;
     }
-    let _ = tokio::fs::remove_file(&socket_path).await;
+    if let Err(err) = tokio::fs::remove_file(&socket_path).await
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(err)
+            .wrap_err_with(|| format!("remove old roce-qos socket {}", socket_path.display()));
+    }
     let listener = UnixListener::bind(&socket_path)
         .wrap_err_with(|| format!("bind roce-qos socket {}", socket_path.display()))?;
     // Allow the agent container (different uid) to dial the hostPath socket.
@@ -332,35 +337,31 @@ mod tests {
     fn mlnx_qos_args_target_physical_uplink() {
         value_scenarios! {
             run = |desired: DesiredRoceQos| mlnx_qos_args("p0", &desired);
-            cases = {
-                dscp_pfc3: {
-                    DesiredRoceQos {
-                        trust: "dscp".into(),
-                        pfc_mask: [0, 0, 0, 1, 0, 0, 0, 0],
-                    },
-                    vec![
-                        "-i".into(),
-                        "p0".into(),
-                        "--trust".into(),
-                        "dscp".into(),
-                        "--pfc".into(),
-                        "0,0,0,1,0,0,0,0".into(),
-                    ]
-                }
-                pcp_clear: {
-                    DesiredRoceQos {
-                        trust: "pcp".into(),
-                        pfc_mask: [0; 8],
-                    },
-                    vec![
-                        "-i".into(),
-                        "p0".into(),
-                        "--trust".into(),
-                        "pcp".into(),
-                        "--pfc".into(),
-                        "0,0,0,0,0,0,0,0".into(),
-                    ]
-                }
+            "DSCP with PFC on priority 3" {
+                DesiredRoceQos {
+                    trust: "dscp".into(),
+                    pfc_mask: [0, 0, 0, 1, 0, 0, 0, 0],
+                } => vec![
+                    "-i".into(),
+                    "p0".into(),
+                    "--trust".into(),
+                    "dscp".into(),
+                    "--pfc".into(),
+                    "0,0,0,1,0,0,0,0".into(),
+                ]
+            }
+            "PCP with PFC disabled" {
+                DesiredRoceQos {
+                    trust: "pcp".into(),
+                    pfc_mask: [0; 8],
+                } => vec![
+                    "-i".into(),
+                    "p0".into(),
+                    "--trust".into(),
+                    "pcp".into(),
+                    "--pfc".into(),
+                    "0,0,0,0,0,0,0,0".into(),
+                ]
             }
         }
     }
