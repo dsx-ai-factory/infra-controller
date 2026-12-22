@@ -1,0 +1,123 @@
+suite: hosted DPU cluster networking
+templates:
+  - daemonset.yaml
+  - configmap.yaml
+tests:
+  - it: preserves the default pod network and service names
+    template: daemonset.yaml
+    set:
+      image:
+        repository: test
+        tag: test
+      dhcp_server:
+        service_name: dhcp
+      fmds:
+        service_name: fmds
+    asserts:
+      - notExists:
+          path: spec.template.spec.hostNetwork
+      - notExists:
+          path: spec.template.spec.hostAliases
+      - equal:
+          path: spec.template.spec.dnsPolicy
+          value: ClusterFirst
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --dhcp-grpc-server=http://carbide-dpf-cluster-dhcp.dpf-operator-system.svc.cluster.local:10079
+      - equal:
+          path: spec.template.spec.containers[1].name
+          value: nico-lldp-sidecar
+
+  - it: uses the management network and multi-cluster service names when configured
+    template: daemonset.yaml
+    set:
+      image:
+        repository: test
+        tag: test
+      hostNetwork: true
+      multiClusterSupport: true
+      dpf:
+        dpuService:
+          namespace: dpf-operator-system
+      serviceDaemonSet:
+        hostAliases:
+          - ip: 10.6.135.159
+            hostnames:
+              - carbide-api.forge
+      dhcp_server:
+        service_name: doca-carbide-dhcp-server-cfccw
+      fmds:
+        service_name: doca-carbide-fmds-mzffj
+      hbn:
+        nvue_https_address: doca-doca-hbn-4rfts
+      lldpSidecar:
+        enabled: false
+        hostLibraryPath: /usr/lib64
+    asserts:
+      - equal:
+          path: spec.template.spec.hostNetwork
+          value: true
+      - equal:
+          path: spec.template.spec.dnsPolicy
+          value: ClusterFirstWithHostNet
+      - equal:
+          path: spec.template.spec.hostAliases[0].hostnames[0]
+          value: carbide-api.forge
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --dhcp-grpc-server=http://doca-carbide-dhcp-server-cfccw.dpf-operator-system.svc.cluster.local:10079
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --fmds-grpc-server=http://doca-carbide-fmds-mzffj.dpf-operator-system.svc.cluster.local:50052
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --disable-lldp-collection
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: NVUE_HTTPS_ADDRESS
+            value: doca-doca-hbn-4rfts.dpf-operator-system.svc.cluster.local:8765
+      - notExists:
+          path: spec.template.spec.containers[1]
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: host-library
+          any: true
+
+  - it: writes an explicit NICo API address for the agent
+    template: configmap.yaml
+    set:
+      forgeSystem:
+        apiServer: https://carbide-api.forge:31079
+    asserts:
+      - equal:
+          path: data["config.toml"]
+          value: |
+            [forge-system]
+            api-server = "https://carbide-api.forge:31079"
+
+  - it: keeps collecting LLDP when the sidecar is enabled
+    template: daemonset.yaml
+    set:
+      image:
+        repository: test
+        tag: test
+      dhcp_server:
+        service_name: dhcp
+      fmds:
+        service_name: fmds
+      lldpSidecar:
+        enabled: true
+        resources:
+          requests:
+            cpu: 10m
+            memory: 16Mi
+          limits:
+            cpu: 100m
+            memory: 128Mi
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --disable-lldp-collection
+          any: true

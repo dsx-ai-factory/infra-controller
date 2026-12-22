@@ -326,6 +326,14 @@ pub struct RunOptions {
     pub skip_upgrade_check: bool,
     #[clap(
         long,
+        default_value = "false",
+        help = "Do not collect LLDP neighbors. Set by the agent chart when the LLDP snapshot \
+                sidecar is disabled: status reports then carry no LLDP data, which is a legal \
+                wire state, and the agent stops logging snapshot-collection errors."
+    )]
+    pub disable_lldp_collection: bool,
+    #[clap(
+        long,
         help = "gRPC address of the DHCP server control service (e.g. http://localhost:50051). \
                 When set, the agent sends config updates via gRPC instead of writing files directly."
     )]
@@ -733,6 +741,36 @@ mod tests {
             "/tmp/x",
         ]);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_run_disable_lldp_collection_flag() {
+        // The chart passes this when the LLDP snapshot sidecar is disabled, so
+        // the agent must accept it and default it to false when absent.
+        check_values(
+            [
+                Check {
+                    scenario: "flag present parses as true",
+                    input: true,
+                    expect: true,
+                },
+                Check {
+                    scenario: "flag absent keeps the default false",
+                    input: false,
+                    expect: true,
+                },
+            ],
+            |enabled: bool| {
+                let mut argv = vec!["forge-dpu-agent", "run"];
+                if enabled {
+                    argv.push("--disable-lldp-collection");
+                }
+                Options::try_parse_from(argv).is_ok_and(|opts| {
+                    matches!(opts.cmd, Some(AgentCommand::Run(run))
+                        if run.disable_lldp_collection == enabled)
+                })
+            },
+        );
     }
 
     #[test]

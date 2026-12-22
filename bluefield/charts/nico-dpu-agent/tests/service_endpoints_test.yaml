@@ -56,3 +56,9 @@ tests:
           content:
             name: NVUE_HTTPS_ADDRESS
             value: carbide-dpf-cluster-hbn-abc123.dpf-operator-system.svc.cluster.local:8765
+  - it: rejects a legacy service name that exceeds the DNS label limit
+    set:
+      dhcp_server.service_name: dhcp-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    asserts:
+      - failedTemplate:
+          errorMessage: 'legacy service name "carbide-dpf-cluster-dhcp-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" exceeds the 63-character DNS label limit; DPF v30 shortens the Service names it generates, so the rendered endpoint would not resolve. Enable multiClusterSupport so DPF supplies the full Service names.'

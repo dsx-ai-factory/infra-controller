@@ -471,33 +471,46 @@ pub(super) async fn setup_and_run(
 
     let lldp_platform_type = options.agent_platform_type.clone();
     let lldp_instrumentation = instrumentation.clone();
-    let latest_lldp = carbide_host_support::lldp_collector_task::start_lldp_collector(
-        move || {
-            // The clone must happen here, outside the future, so the future
-            // owns it. An `async move ||` closure would borrow it from the
-            // closure instead, and a lending future implements only
-            // `AsyncFnMut`, whose future cannot be bounded `Send` on stable.
-            let platform_type = lldp_platform_type.clone();
-            let instrumentation = lldp_instrumentation.clone();
-            async move {
-                let collected = crate::collect_lldp_neighbors(&platform_type).await;
-                // Emitted here rather than where the collection is reported, so
-                // the metric keeps counting collection attempts rather than the
-                // status loop's reads of them.
-                match &collected {
-                    Ok(_) => LldpCollection::Succeeded.emit(&instrumentation),
-                    Err(error) => LldpCollection::Failed {
-                        error: error.to_string(),
+    let latest_lldp = if options.disable_lldp_collection {
+        // The chart sets this when the LLDP snapshot sidecar is disabled, so
+        // the collector task is not started: no snapshot directory is read and
+        // no collection errors are logged. The empty slot is a legal state —
+        // the status loop treats `latest() == None` as "LLDP not observed" and
+        // still pushes the status without LLDP data.
+        tracing::info!(
+            "LLDP collection disabled via --disable-lldp-collection; \
+             status reports will not carry LLDP neighbor data"
+        );
+        carbide_host_support::lldp_collector_task::LatestLldpCollection::default()
+    } else {
+        carbide_host_support::lldp_collector_task::start_lldp_collector(
+            move || {
+                // The clone must happen here, outside the future, so the future
+                // owns it. An `async move ||` closure would borrow it from the
+                // closure instead, and a lending future implements only
+                // `AsyncFnMut`, whose future cannot be bounded `Send` on stable.
+                let platform_type = lldp_platform_type.clone();
+                let instrumentation = lldp_instrumentation.clone();
+                async move {
+                    let collected = crate::collect_lldp_neighbors(&platform_type).await;
+                    // Emitted here rather than where the collection is reported, so
+                    // the metric keeps counting collection attempts rather than the
+                    // status loop's reads of them.
+                    match &collected {
+                        Ok(_) => LldpCollection::Succeeded.emit(&instrumentation),
+                        Err(error) => LldpCollection::Failed {
+                            error: error.to_string(),
+                        }
+                        .emit(&instrumentation),
                     }
-                    .emit(&instrumentation),
+                    collected
                 }
-                collected
-            }
-        },
-        LLDP_COLLECTION_INTERVAL,
-        background_tasks,
-        cancel_token.clone(),
-    );
+            },
+            LLDP_COLLECTION_INTERVAL,
+            background_tasks,
+            cancel_token.clone(),
+        )
+    };
 
     let mut main_loop = LinuxAgentPlatform {
         instrumentation,
