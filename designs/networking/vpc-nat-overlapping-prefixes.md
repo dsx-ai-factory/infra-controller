@@ -2,7 +2,7 @@
 
 ## Software Design Document
 
-Revision history: 0.1 (2026-12-17), first draft. 0.2 (2026-12-20), the two forms of `NatGateway`, the guard rails and the gateway status.
+Revision history: 0.1 (2026-12-17), first draft. 0.2 (2026-12-20), the two forms of `NatGateway`, the guard rails and the gateway status. 0.3 (2026-12-22), after review: a DPU removes the connection-tracking entries of a translation it drops before it reports, and the reverse order of the remote prefix check is stated.
 
 Statements about current behavior describe `main` at commit `836080a9b77a04cf38c7f81323833c8dfce6a244`.
 
@@ -201,9 +201,11 @@ One interaction needs a decision. The tenant prefix overlap rules admit a duplic
 
 A VPC that shares address space with another VPC cannot have a gateway with an `address` in v1 at all, because it gets no slot on the edge DPUs. A site that needs egress for overlapping VPCs uses distributed egress: a `NatGateway` without an `address`, where each tray DPU leaves with its own address. A single egress address shared by the hosts of such a VPC needs the fix in section 3.4.
 
-An edge DPU carries every VPC that holds a slot on it and takes routes from the border and from interconnect peers, and the retained-host validation looks at instance hosts only, so nothing else checks what an edge DPU carries. In v1 Core refuses three things for a VPC that shares address space with another VPC: a public IP placed on the edge, the gateway with an `address`, and an interconnect attachment. The refusal reads `VPC <id> shares address space with another VPC and cannot use the shared edge DPUs`. The check runs in both directions. `CreateVpcPrefix` refuses a prefix that would duplicate another VPC's address space while either of the two VPCs holds an edge slot. It also refuses a prefix that overlaps the remote prefixes of an interconnect attachment at the site, because those prefixes are imported untranslated. Stored state that already has an edge slot on such a VPC fails the startup validation, with the gate on or off. Startup blocks on this and does not block on a port-translation overlap: G5 contains a port-translation fault on one DPU, and nothing contains a duplicate prefix that an edge DPU announces to the border.
+An edge DPU carries every VPC that holds a slot on it and takes routes from the border and from interconnect peers, and the retained-host validation looks at instance hosts only, so nothing else checks what an edge DPU carries. In v1 Core refuses three things for a VPC that shares address space with another VPC: a public IP placed on the edge, the gateway with an `address`, and an interconnect attachment. The refusal reads `VPC <id> shares address space with another VPC and cannot use the shared edge DPUs`. The check runs in both directions. `CreateVpcPrefix` refuses a prefix that would duplicate another VPC's address space while either of the two VPCs holds an edge slot. It also refuses a prefix that overlaps the remote prefixes of an interconnect attachment at the site, because those prefixes are imported untranslated. The other order is refused by the interconnect design: an attachment whose remote prefix overlaps any stored VPC or segment prefix is refused at create (check 8 in section 3.6 of [#10320](https://github.com/dsx-ai-factory/infra-controller/pull/10320)). An attachment has no update, so its remote prefixes cannot change into an overlap later. Stored state that already has an edge slot on such a VPC fails the startup validation, with the gate on or off. Startup blocks on this and does not block on a port-translation overlap: G5 contains a port-translation fault on one DPU, and nothing contains a duplicate prefix that an edge DPU announces to the border.
 
-A VPC's internet slots are freed when it has no gateway and no edge-placed public IP left. Once a VPC holds no slot, the prefix refusal no longer applies to it.
+A VPC's internet slots are freed when it has no gateway and no edge-placed public IP left, and only after every edge DPU of its group reports a config without the VPC. Once a VPC holds no slot, the prefix refusal no longer applies to it.
+
+**Connection state left behind.** Entries in a shared zone outlive the rules that made them, and an established TCP entry can be kept for a day or more. A VPC that later takes the same prefix and a slot on that DPU could match one of them with the same 5-tuple and leave with the old VPC's address. So when a DPU drops a port translation, it removes the connection-tracking entries that translate to the translation's address before it reports the config. On an edge DPU that is the gateway's address, and on a tray DPU the egress address of the link. The address is held after the release and belongs to one VPC, so it selects that VPC's entries and no other. Core already waits for the report before it frees the slot or the link. How the agent removes the entries inside HBN is open question 8, and check N6 tests it.
 
 ### 3.4 The Fix: One Zone per VRF
 
@@ -297,6 +299,7 @@ Each check belongs to the milestone that introduces the behavior and must pass o
 - **N3.** On a DPU with a zone per VRF, two VPCs with the same prefix and the same instance address port-translate flows with identical 5-tuples at the same time. Each leaves with its own address and each reply reaches its own VPC.
 - **N4.** A zone at its limit drops new flows of that VPC only. Existing flows of that VPC and new flows of another VPC continue, in hardware and in software forwarding.
 - **N5.** A table at its limit, with zones shared, drops new flows and passes nothing untranslated.
+- **N6.** After an edge DPU drops a VPC's gateway and reports the config, no connection-tracking entry translates to the gateway's address. A flow from another VPC with the same 5-tuple gets a new entry and leaves with its own gateway's address.
 
 ### 3.10 Implementation Milestones
 
@@ -305,7 +308,7 @@ Each step is its own pull request and leaves the tree working on a site with no 
 1. This document.
 2. A test that pins G1 for interfaces in two VPCs with one prefix.
 3. Core: the edge-slot rule of section 3.3 with its startup validation, and G2, G3 and G4 with the `NatGateway` handlers.
-4. Core: G5 for edge and tray DPUs, and the gateway status of section 3.1.1. Checks N1, N2, N5.
+4. Core: G5 for edge and tray DPUs, and the gateway status of section 3.1.1. Agent: removing a dropped translation's entries before the report. Checks N1, N2, N5, N6.
 5. After HBN provides zones per VRF: the later work of section 7. Checks N3, N4.
 6. Only if open question 1 is closed without zones: the fallback of section 3.5, as its own design.
 
@@ -315,6 +318,7 @@ Each step is its own pull request and leaves the tree working on a site with no 
 
 - **Flows of two VPCs are confused on a shared DPU.** Section 2.1. v1 prevents it with G1 to G5 and the edge-slot rule, and zones prevent it afterward.
 - **One VPC fills a table that others share.** On an edge DPU in v1 this can happen. Distributed egress keeps a VPC's flows in the tables of its own trays. A per-VPC limit on the edge needs zones (section 3.6).
+- **A VPC inherits a released VPC's translations.** A DPU removes the entries of a translation it drops before it reports, and the slot or link is freed only after that report (section 3.3).
 - **An error names another tenant's VPC.** Refusals and status messages name only the caller's resources.
 - **A check is passed because of a race or old state.** Writers share the `tenant_prefix_overlap` lock. G5 does not trust the writers and runs on every config.
 - **Stateful security groups in overlapping VPCs.** No path today because of G1. Open question 5 asks for the zone behavior so that a later change to G1 does not open one.
@@ -338,6 +342,8 @@ Per gateway: `status.state` and `status.message`, which name the DPU that has no
 5. A new gateway without an `address` is refused for a VPC whose instance also has an interface in an overlapping VPC.
 6. Core does not start while a VPC with an edge slot shares address space with another VPC.
 7. Sites without public pools behave as before.
+8. An interconnect attachment whose remote prefix overlaps a stored VPC prefix is refused, and so is a VPC prefix that overlaps a remote prefix.
+9. After a VPC's gateway is deleted and its slot freed, a VPC that takes the same prefix and a slot on the same edge DPU leaves with its own gateway's address, including for a 5-tuple the deleted VPC used.
 
 ## 5. Alternatives Considered
 
@@ -391,7 +397,7 @@ Not part of v1:
 
 ## 8. Open Questions
 
-Questions 1 to 3 and 5 are for HBN maintainers and question 7 is for DPF maintainers.
+Questions 1 to 3, 5 and 8 are for HBN maintainers and question 7 is for DPF maintainers.
 
 1. **Zone per VRF.** Can HBN assign a connection-tracking zone per VRF for translated flows? If so, is it derived by HBN or set through NVUE, and from which release? If it is set through NVUE, what is the range of zone numbers NICo may use? Do flows in the shared zone reset when a DPU moves to zones per VRF? Is there any supported way to add connection-tracking flows beside HBN's own pipeline?
 2. **Zone limits and counters.** Does HBN's datapath honor OVS zone limits for flows offloaded to hardware as well as flows in software? Should NICo set them with `ovs-appctl` inside the HBN container or through NVUE, and do they survive an HBN restart? Is there a per-zone or per-table counter of new flows dropped at the limit, and how should the agent read the table's limit and current use?
@@ -400,3 +406,4 @@ Questions 1 to 3 and 5 are for HBN maintainers and question 7 is for DPF maintai
 5. **Stateful security groups.** Do reflexive ACL entries use the same zone as translation, and are they per VRF? Do they count against the same table limit?
 6. **Prefix or address.** Is refusing on prefixes acceptable for v1, or should G2 to G4 compare the addresses that are translated?
 7. **Service chaining.** Can a DPUServiceChain place a service between a physical port and HBN's uplink interface and keep the `hbn_uplink` marking valid? Does adding such a service to the flavor mean reprovisioning DPUs? The answers close candidate (b). The design does not plan to use it.
+8. **Removing a VPC's entries.** When a translation rule is removed through NVUE, does HBN remove the connection-tracking entries it created? If not, can the agent remove the entries whose translated address is a given address, for flows in hardware as well as in software?
