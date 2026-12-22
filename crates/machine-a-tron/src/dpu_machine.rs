@@ -32,7 +32,7 @@ use tracing::instrument;
 use uuid::Uuid;
 
 use crate::bmc_mock_wrapper::BmcCommand;
-use crate::config::{MachineATronContext, PersistedDpuMachine};
+use crate::config::{DpuFirmwareVersions, MachineATronContext, PersistedDpuMachine};
 use crate::dhcp_wrapper::{DhcpRelayResult, DhcpResponseInfo, DpuDhcpRelay, DpuDhcpRelayServer};
 use crate::machine_state_machine::{LiveState, MachineStateMachine, OsImage, PersistedMachine};
 use crate::status::{BmcStatus, DeviceKind, DeviceStatus, DeviceStatusConfig, EndpointStatus};
@@ -50,6 +50,13 @@ pub(super) struct DpuMachine {
     bmc_control_rx: mpsc::UnboundedReceiver<BmcCommand>,
     paused: bool,
     sleep_until: Instant,
+}
+
+/// The versions the server wants, which a BFB install leaves on the DPU.
+fn desired_dpu_firmware(app_context: &MachineATronContext) -> bmc_mock::DpuFirmwareVersions {
+    DpuFirmwareVersions::default()
+        .fill_missing_from_desired_firmware(&app_context.desired_firmware_versions.read().unwrap())
+        .into()
 }
 
 impl DpuMachine {
@@ -72,7 +79,10 @@ impl DpuMachine {
             host_mac_address: persisted_dpu_machine.host_mac_address,
             oob_mac_address: persisted_dpu_machine.oob_mac_address,
             serial: persisted_dpu_machine.serial.clone(),
-            settings: persisted_dpu_machine.settings.clone(),
+            settings: DpuSettings {
+                desired_firmware_versions: desired_dpu_firmware(&app_context),
+                ..persisted_dpu_machine.settings.clone()
+            },
         };
         let state_machine = MachineStateMachine::from_persisted(
             PersistedMachine::Dpu(persisted_dpu_machine),
@@ -126,6 +136,7 @@ impl DpuMachine {
             DpuSettings {
                 nic_mode: config.dpus_in_nic_mode,
                 firmware_versions: firmware_versions.into(),
+                desired_firmware_versions: desired_dpu_firmware(&app_context),
                 ..Default::default()
             },
         );

@@ -165,6 +165,10 @@ impl DpuFirmwareVersions {
 pub struct DpuSettings {
     pub nic_mode: bool,
     pub firmware_versions: DpuFirmwareVersions,
+    /// Versions a BFB install leaves on a BlueField-3. Not persisted: the
+    /// embedder supplies them each time it builds the DPU.
+    #[serde(skip)]
+    pub desired_firmware_versions: DpuFirmwareVersions,
     #[serde(default = "default_true")]
     pub exposes_oob_eth: bool,
 }
@@ -206,6 +210,7 @@ impl Default for DpuSettings {
         Self {
             nic_mode: false,
             firmware_versions: Default::default(),
+            desired_firmware_versions: Default::default(),
             exposes_oob_eth: true,
         }
     }
@@ -358,8 +363,20 @@ impl DpuMachineInfo {
     }
 
     fn update_service_config(&self) -> UpdateServiceConfig {
-        let mut config = match self.dpu_type() {
-            DpuType::Bluefield3 => self.bluefield3().update_service_config(),
+        let dpu_type = self.dpu_type();
+        let mut config = match dpu_type {
+            DpuType::Bluefield3 => UpdateServiceConfig {
+                bfb_firmware: self
+                    .settings
+                    .desired_firmware_versions
+                    .configured()
+                    .filter_map(|(component, version)| {
+                        let id = dpu_type.firmware_inventory_id(component)?;
+                        Some((id.to_owned(), version.to_owned()))
+                    })
+                    .collect(),
+                ..self.bluefield3().update_service_config()
+            },
             DpuType::Bluefield4 => self.bluefield4().update_service_config(),
         };
         self.append_configured_firmware_inventory(&mut config);

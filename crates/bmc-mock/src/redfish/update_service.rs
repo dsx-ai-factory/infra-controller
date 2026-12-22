@@ -20,7 +20,7 @@
 //! Successful uploads return a 202 with both the task body and its Location.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use axum::Router;
@@ -108,6 +108,8 @@ pub(crate) struct UpdateServiceConfig {
     /// upload retries cannot lose the pending entry. Both peeking and looking up
     /// an explicit target leave the queue intact.
     pub(crate) pending_upgrades: IndexMap<String, String>,
+    /// Firmware versions, by inventory ID, that a landed BFB install activates.
+    pub(crate) bfb_firmware: BTreeMap<String, String>,
     /// How long to wait before transitioning a task from `Running` to `Completed`.
     /// Add `task_completion_jitter` of random jitter to desynchronise resets
     /// across many simulated hosts in a load environment.
@@ -124,6 +126,7 @@ impl Default for UpdateServiceConfig {
         Self {
             firmware_inventory: Vec::new(),
             pending_upgrades: IndexMap::new(),
+            bfb_firmware: BTreeMap::new(),
             task_completion_delay: DEFAULT_TASK_COMPLETION_DELAY,
             task_completion_jitter: DEFAULT_TASK_COMPLETION_JITTER,
             advertise_multipart_push_uri: true,
@@ -143,7 +146,7 @@ impl UpdateServiceConfig {
             inventory.insert(id, metadata);
         }
         let updates = UpdateServiceState::new(
-            FirmwareState::new(active_versions, self.pending_upgrades),
+            FirmwareState::new(active_versions, self.pending_upgrades, self.bfb_firmware),
             self.mode,
             self.task_completion_delay,
             self.task_completion_jitter,
@@ -1010,8 +1013,37 @@ mod tests {
         crate::MachineInfo::Dpu(crate::DpuMachineInfo::new(
             HardwareType::DellPowerEdgeR750,
             &mut pool,
-            crate::DpuSettings::default(),
+            crate::DpuSettings {
+                firmware_versions: dpu_firmware("old"),
+                desired_firmware_versions: dpu_firmware("new"),
+                ..Default::default()
+            },
         ))
+    }
+
+    fn dpu_firmware(version: &str) -> crate::DpuFirmwareVersions {
+        crate::DpuFirmwareVersions {
+            bmc: Some(format!("bmc-{version}")),
+            cec: Some(format!("cec-{version}")),
+            nic: Some(format!("nic-{version}")),
+            ..Default::default()
+        }
+    }
+
+    /// The versions NICo checks after a DPU install.
+    async fn assert_dpu_firmware(router: &axum::Router, version: &str) {
+        for (id, component) in [
+            ("BMC_Firmware", "bmc"),
+            ("Bluefield_FW_ERoT", "cec"),
+            ("DPU_NIC", "nic"),
+        ] {
+            let path = software_inventory::firmware_inventory_resource(id).odata_id;
+            assert_eq!(
+                get_json(router, &path).await["Version"],
+                format!("{component}-{version}"),
+                "{id}"
+            );
+        }
     }
 
     fn bluefield3_dpu_bmc() -> (
@@ -1325,6 +1357,7 @@ mod tests {
                 "Completed"
             );
             assert_eq!(fresh.update_service_state.dpu_os_status(), Some(expected));
+            assert_dpu_firmware(&fresh_router, "new").await;
             assert!(
                 fresh
                     .callbacks
@@ -1600,9 +1633,11 @@ mod tests {
                 }
             );
             assert_eq!(get_json(&router, &task_path).await["TaskState"], "Running");
+            assert_dpu_firmware(&router, if round == 0 { "old" } else { "new" }).await;
             state.on_event(&crate::bmc_state::BmcEvent::PowerOn);
             let completed = get_json(&router, &task_path).await;
             assert_eq!(completed["TaskState"], "Completed");
+            assert_dpu_firmware(&router, "new").await;
             assert_eq!(
                 state.update_service_state.dpu_os_status(),
                 Some(DpuOsStatus {
