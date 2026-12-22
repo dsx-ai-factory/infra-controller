@@ -2,7 +2,7 @@
 
 ## Software Design Document
 
-Revision history: 0.1 (2026-12-10), first draft. 0.2 (2026-12-11), provider rules now match [#9840](https://github.com/dsx-ai-factory/infra-controller/pull/9840), the DPU observation carries its own version, routing overrides are covered, and fixes from review. 0.3 (2026-12-20), the peer session terminates on the site's edge DPUs over operator-provisioned slots, the lifecycle is the one all edge objects share, and ports, the provider contract and the session options move to later work. 0.4 (2026-12-21), a site can give each VPC an edge route target, so a peered VPC no longer learns what the edge DPUs export, and the open question on peered VPCs is replaced. 0.5 (2026-12-21), edge DPUs form groups, a VPC lives on one group, and `edge_max_vpcs_per_dpu` bounds the VPCs on an edge DPU.
+Revision history: 0.1 (2026-12-10), first draft. 0.2 (2026-12-11), provider rules now match [#9840](https://github.com/dsx-ai-factory/infra-controller/pull/9840), the DPU observation carries its own version, routing overrides are covered, and fixes from review. 0.3 (2026-12-20), the peer session terminates on the site's edge DPUs over operator-provisioned slots, the lifecycle is the one all edge objects share, and ports, the provider contract and the session options move to later work. 0.4 (2026-12-21), a site can give each VPC an edge route target, so a peered VPC no longer learns what the edge DPUs export, and the open question on peered VPCs is replaced. 0.5 (2026-12-21), edge DPUs form groups, a VPC lives on one group, and `edge_max_vpcs_per_dpu` bounds the VPCs on an edge DPU. 0.6 (2026-12-22), after review: edge config versions never repeat, an edge DPU that leaves is waited for until it reports or is fenced, a new edge DPU takes slots for its group's VPCs, a group change is refused while a DPU holds slots, and the edge ASN is a two-byte ASN reserved for edge route targets.
 
 Statements about current behavior describe `main` at commit `348bb003924d4dca35755f9477054b05b220c8eb`.
 
@@ -146,7 +146,7 @@ flowchart TB
 ### 2.5 Component Breakdown
 
 - **Model and API.** `InterconnectAttachment` in `api-model`, `api-db` and `forge.proto`, with RBAC entries and admin-cli commands, in the shape of the other VPC edge objects.
-- **Slots.** `interconnect_slots` and `group` under each `[[edge_dpus]]` entry in site configuration, and the site setting `edge_max_vpcs_per_dpu`. The `edge_slot_assignments` table records which attachment holds which slot. Slot details stay in configuration, and a VPC's group is read from the edge DPUs that hold its slots.
+- **Slots.** `interconnect_slots` and `group` under each `[[edge_dpus]]` entry in site configuration, and the site setting `edge_max_vpcs_per_dpu`. The `edge_slot_assignments` table records which attachment holds which slot. Slot details stay in configuration. Each assignment also records the group it was taken in, and a VPC's group is read from its assignments.
 - **Vetting.** The peer ASN is checked against the site's own ASNs. Remote prefixes are checked against the site's address space under the `tenant_prefix_overlap` lock that VPC prefix writers take.
 - **Edge config.** Core sends each edge DPU its `EdgeVpc` rows in the managed host network config, with one `EdgeInterconnect` per attachment, and an `edge_config_version` that identifies them. Each `EdgeVpc` carries the VPC's edge route target when the site configures one.
 - **Report.** The agent reports the edge config version it applied and one `EdgeObjectStatus` per attachment, taken from the BGP session state.
@@ -190,7 +190,7 @@ An attachment takes one interconnect slot on every edge DPU of its VPC's group, 
 
 Edge DPUs with the same `group` back each other up. A group is typically two edge DPUs. A VPC with an edge service lives on exactly one group: its interconnect slots and its internet slot are all on that group's edge DPUs, and only they render it.
 
-**Placement.** Core chooses the group when the VPC takes its first edge slot, internet or interconnect. It considers the groups where every edge DPU carries fewer than `edge_max_vpcs_per_dpu` VPCs and has a free slot of the kind needed, and takes the one with the fewest VPCs. Among equals it takes the first by name. The VPC stays on that group until its last edge slot is released, and every later edge object of the VPC takes its slots there. A VPC is never spread over two groups. The group is not stored: it is the group of the edge DPUs that hold the VPC's slots.
+**Placement.** Core chooses the group when the VPC takes its first edge slot, internet or interconnect. It considers the groups where every edge DPU carries fewer than `edge_max_vpcs_per_dpu` VPCs and has a free slot of the kind needed, and takes the one with the fewest VPCs. Among equals it takes the first by name. The VPC stays on that group until its last edge slot is released, and every later edge object of the VPC takes its slots there. A VPC is never spread over two groups. The VPC does not store its group. Each slot assignment records the group it was taken in, and the VPC's group is the one on its assignments.
 
 **The cap.** `edge_max_vpcs_per_dpu` is a site setting from 1 to 1000, and Core refuses to start with a value outside that range. It bounds the routing instances one edge DPU carries. The default of 20 matches the number of routing instances the DPU software is validated for. A site whose DPU software is validated for more raises it.
 
@@ -202,10 +202,11 @@ Edge DPUs with the same `group` back each other up. A group is typically two edg
 
 **One group.** A site that sets no `group` has one group, `default`. Every edge DPU then carries every VPC with an edge service, up to the cap.
 
-Two operational notes:
+**Joining.** When Core starts, an edge DPU takes a slot for every edge object of the VPCs already on its group, the same way a create takes one. An edge DPU added to group `a` therefore carries every VPC of `a` from its first edge config, and each attachment of those VPCs lists a slot on it. Core refuses to start when the DPU lacks the free slots, and names the DPU and the number missing. The attachment reads `pending`, `DPU edge-c: BGP active`, until the customer configures the session on the new slot.
 
-- Changing the `group` of an edge DPU that holds slots does not move VPCs. The VPCs keep the slots they hold, and Core logs a warning at startup that names the edge DPUs.
-- An edge DPU added to an existing group holds no slot for the VPCs already placed there. Each of those VPCs takes its slots on the new DPU with its next edge service. Core logs a warning at startup that names such DPUs.
+**Leaving.** An edge DPU leaves when it is removed from `[[edge_dpus]]` or its machine leaves the site. Core sends it no edge rows from then on, and it no longer counts for placement or for an attachment's readiness. It keeps its slot assignments until it reports an applied edge config without them, or until the operator records it as fenced (section 3.7). A deleted attachment with a slot on it stays `deleting` until then, and its VPC cannot be deleted, so no VNI is reused while the DPU may still render it.
+
+**Changing group.** Core refuses to start when an edge DPU's configured `group` differs from the group on the slot assignments it holds, and names the DPU. The operator moves an edge DPU by removing it, waiting until it has left, and adding it back under the new group.
 
 ### 3.2 Attachments
 
@@ -282,7 +283,9 @@ The section is optional. With it, every VPC has an edge route target, `<edge_rou
 
 A DPU that still lacks the import when step 3 happens loses the edge's routes until it applies the new config. Core does not yet report when every DPU has the import (section 8).
 
-**Startup check.** Core refuses to start when `asn` is 0 or equals the datacenter ASN. An edge route target can therefore never equal the own target of any VPC.
+**Startup check.** Core refuses to start when `asn` is 0, 23456, above 65534, or the datacenter ASN. A route target with a four-byte ASN has room for a 16-bit number only, and VPC VNIs are larger, so the edge ASN is a two-byte one. An edge route target can therefore never equal the own target of any VPC.
+
+**Reserved for the edge.** No other target may use the edge `asn`. Core refuses to start when a routing profile or `fnn.additional_route_target_imports` names a target under it, in imports or exports, and when a stored VPC override does. A VPC override that names one is refused with `INVALID_ARGUMENT`. Without this, a VPC could import `65000:2024501` and learn what prod's peers announce, without peering with `prod`.
 
 **Without the section.** The edge VPC imports and exports only the VPC's own target, `64512:2024501` for `prod`, and no other DPU of the VPC changes its configuration. VPC peering imports the other VPC's whole target, so a peered VPC then learns everything the edge DPUs export: the routes an interconnect peer announces and the routes of the internet slot, such as a default route.
 
@@ -318,7 +321,7 @@ message EdgeInterconnect {
 }
 ```
 
-The managed host network config also carries `edge_config_version`, a digest of the rows. It changes whenever anything in them changes. A deleted attachment is left out of the rows from the moment of the delete.
+The managed host network config also carries `edge_config_version`. Core keeps a number and a digest of the rows for each edge DPU. Each time Core builds the DPU's config and the digest differs, it stores the new digest and raises the number, so a version is never sent twice, even when the rows return to an earlier state. A deleted attachment is left out of the rows from the moment of the delete. The delete and the build both lock the DPU's version, so a version built before the delete is always lower than one built after it.
 
 The agent reports back in `DpuNetworkStatus`: `applied_edge_config_version`, and in `edge_objects` one `EdgeObjectStatus` per attachment it renders. It reads the BGP neighbors of the VPC's routing instance and reports:
 
@@ -444,7 +447,7 @@ What the tenant reads:
 - `pending` for more than 5 minutes: still `pending`, `DPU edge-a: BGP active, for longer than expected`.
 - An edge DPU whose last report is older than `edge_report_stale_after` (default 3 minutes): the state does not change. A `ready` attachment stays `ready` and reads `not confirmed since 2026-12-20T10:15:02Z: DPU edge-b stopped reporting`.
 
-**Delete.** `DeleteInterconnectAttachment` marks the attachment and records the edge DPUs that hold a slot for it. From that moment it reads `deleting`, it is left out of the edge config, and lookups by ID still return it with its slots. An edge DPU stops being waited for when it reports that it applied an edge config without the attachment. When the last one has, the controller removes the row, and that frees the slots. Deleting an attachment twice changes nothing.
+**Delete.** `DeleteInterconnectAttachment` marks the attachment and records each edge DPU that holds a slot for it, with that DPU's current edge config version. From that moment it reads `deleting`, it is left out of the edge config, and lookups by ID still return it with its slots. An edge DPU stops being waited for when it reports an applied version above the recorded one, because every such version was built without the attachment. When the last one has, the controller removes the row, and that frees the slots. Deleting an attachment twice changes nothing.
 
 What the tenant reads:
 
@@ -452,7 +455,9 @@ What the tenant reads:
 - `deleting` for more than 10 minutes: `deleting`, `waiting for edge DPU edge-b to drop it, for longer than expected`.
 - Every edge DPU of the group dropped it: the attachment is no longer found.
 
-The slots stay taken until then. A slot handed out earlier would let another attachment's peer reach the old VPC through an edge DPU that is behind. An edge DPU that left the site, meaning it is no machine of the site and no longer in `[[edge_dpus]]`, is not waited for.
+The slots stay taken until then. A slot handed out earlier would let another attachment's peer reach the old VPC through an edge DPU that is behind. An edge DPU that left its group is still waited for, since it may still render the attachment.
+
+**Fencing.** A DPU that will never report again, because it failed or was taken out of the site, is released by the operator with `nico-admin-cli dpu fenced <dpu machine id>`. The command records that the DPU is powered off or its uplinks are shut. Core then stops waiting for that DPU everywhere it waits for one, including the address holds of the public IP design. Core refuses the command for a DPU in `[[edge_dpus]]` and for one that reported within `edge_report_stale_after`. NICo programs no switch, so the fence rests on the operator's statement.
 
 A VPC cannot be deleted while it has an attachment, including one that is still `deleting`. Deleting the VPC frees its VNI, and the VNI must not go to another VPC while an edge DPU still renders this one.
 
@@ -468,7 +473,8 @@ Every edge DPU of a group carries every attachment of the group's VPCs. With two
 | No free interconnect slot on an edge DPU of the VPC's group | The create is refused and names the DPU. Nothing is stored. |
 | Every edge group is at `edge_max_vpcs_per_dpu` | A create for a VPC that holds no edge slot is refused with `RESOURCE_EXHAUSTED`. VPCs already placed keep working and can take further edge services on their group. |
 | An edge DPU is behind on a delete | The attachment stays `deleting` and keeps its slots on every edge DPU of the group. The message names the DPU. |
-| An edge DPU leaves the site during a delete | It is no longer waited for, and the delete completes when the others dropped the attachment. |
+| An edge DPU joins a group | It carries every VPC of the group. Each attachment reads `pending` and names the new DPU until the customer configures that session. |
+| An edge DPU leaves its group or the site during a delete | It is still waited for. The delete completes when it reports a config without the attachment, or when the operator records it fenced. |
 
 ### 3.9 API Surface
 
@@ -511,16 +517,16 @@ message InterconnectAttachmentCreationRequest {
 }
 ```
 
-- RPCs: `CreateInterconnectAttachment`, `FindInterconnectAttachmentIds`, `FindInterconnectAttachmentsByIds` and `DeleteInterconnectAttachment`. There is no update RPC. Each has an `internal_rbac_rules.rs` entry for `ForgeAdminCLI` and `SiteAgent`.
+- RPCs: `CreateInterconnectAttachment`, `FindInterconnectAttachmentIds`, `FindInterconnectAttachmentsByIds` and `DeleteInterconnectAttachment`. There is no update RPC. Each has an `internal_rbac_rules.rs` entry for `ForgeAdminCLI` and `SiteAgent`. `MarkDpuFenced` has one for `ForgeAdminCLI` only.
 - `FindInterconnectAttachmentIds` filters by `vpc_id` and `state`. A deleted attachment is listed until its row is removed, and it matches the `DELETING` state filter.
 - `DeleteInterconnectAttachment` returns the attachment as it reads after the delete: `DELETING`, with its slots.
-- admin-cli: `interconnect-attachment create`, `show` and `delete`.
+- admin-cli: `interconnect-attachment create`, `show` and `delete`, and `dpu fenced`.
 - Site configuration: `interconnect_slots` and `group` under `[[edge_dpus]]` (section 3.1), `edge_max_vpcs_per_dpu` (section 3.1.1), `edge_report_stale_after`, and the optional `[edge_route_target]` with `asn` and `export` (section 3.3).
 - Network config: `EdgeVpc` carries `edge_route_target` and `edge_route_target_export` (section 3.4).
 
 ### 3.10 Compatibility and Migration
 
-The migrations add the `interconnect_attachments` table, the `edge_slot_assignments` table and the controller's queue tables. `[[edge_dpus]]` is optional configuration, and a site without it refuses attachments with `FAILED_PRECONDITION`. The `edge_vpcs` list of the network config is empty on every DPU that is not an edge DPU. Existing VPCs, peerings and routing profiles are not touched. `group` and `edge_max_vpcs_per_dpu` are optional: a site that sets no `group` has one group, `default`, and every edge DPU carries every VPC with an edge service, up to the cap.
+The migrations add the `interconnect_attachments` table, the `edge_slot_assignments` table with the group of each assignment, the per-DPU edge config versions and the controller's queue tables. `[[edge_dpus]]` is optional configuration, and a site without it refuses attachments with `FAILED_PRECONDITION`. The `edge_vpcs` list of the network config is empty on every DPU that is not an edge DPU. Existing VPCs, peerings and routing profiles are not touched. `group` and `edge_max_vpcs_per_dpu` are optional: a site that sets no `group` has one group, `default`, and every edge DPU carries every VPC with an edge service, up to the cap.
 
 `[edge_route_target]` is optional too. Without it a DPU that hosts instances renders the same configuration whether or not its VPC has an attachment, and an edge VPC imports and exports only the VPC's own target. With it, the DPUs of an FNN VPC that holds an edge slot render one more route-target import, and nothing else on them changes. `edge_route_target` is unset and `edge_route_target_export` is false in the network config of a site without the section. A site that already runs edge DPUs turns the section on in the two steps of section 3.3.
 
@@ -533,10 +539,10 @@ Each step is its own pull request, touches at most two of the review domains in 
 1. This document.
 2. Schema and model: the attachment table, its states, and the validation of peer ASN and remote prefixes.
 3. Core: the create, find and delete RPCs, vetting against stored address space, RBAC and admin-cli.
-4. Core: interconnect slots and `group` in `[[edge_dpus]]`, `edge_max_vpcs_per_dpu`, group placement, slot assignment, and slots in the status.
+4. Core: interconnect slots and `group` in `[[edge_dpus]]`, `edge_max_vpcs_per_dpu`, group placement, slot assignment, joining and leaving a group, and slots in the status.
 5. Core and agent: `EdgeInterconnect` in the edge config, and the slot interface, neighbor and filters in the FNN template.
-6. Agent and Core: the BGP state report, and the attachment on the shared edge lifecycle.
-7. Core and agent: `[edge_route_target]` and its startup check, the two `EdgeVpc` fields, and the extra import on the VPC's other DPUs.
+6. Agent and Core: the BGP state report, the attachment on the shared edge lifecycle, and `dpu fenced`.
+7. Core and agent: `[edge_route_target]`, its startup checks and the reserved `asn`, the two `EdgeVpc` fields, and the extra import on the VPC's other DPUs.
 
 ## 4. Technical Considerations
 
@@ -546,7 +552,8 @@ Each step is its own pull request, touches at most two of the review domains in 
 - **A peered VPC learns the peer's routes.** With `[edge_route_target]` and `export = true`, the edge DPUs export under the edge route target, which only the VPC's own DPUs import. Core refuses to start with an `asn` that could make an edge route target equal a VPC's own target. Without the section a peered VPC does learn the remote prefixes, and the peer router has no route back to it.
 - **A peer announces addresses it was not vetted for, or addresses inside the site.** Core refuses remote prefixes that are public, that overlap any VPC, segment or site prefix, or that another VPC's attachment already holds. The edge DPU filters to exactly the accepted list and drops a default route and the VPC's own space.
 - **A peer learns more than the VPC.** The outbound route map permits only the VPC's prefixes.
-- **A slot is reused too early.** A deleted attachment keeps its slots until every edge DPU that held one applied a config without it.
+- **A VPC imports another VPC's edge route target.** No routing profile, site import or VPC override can name a target under the edge `asn`.
+- **A slot is reused too early.** A deleted attachment keeps its slots until every edge DPU that held one applied a config without it. Versions never repeat, so a late report of an older config releases nothing, and an edge DPU that left is waited for until it reports or is fenced.
 - **An error reveals another tenant's address space.** An overlap error names the conflicting space only when it belongs to the attachment's own VPC.
 
 ### 4.2 Observability
@@ -569,8 +576,10 @@ An edge DPU carries at most `edge_max_vpcs_per_dpu` routing instances for edge V
 8. A deleted attachment reads `deleting` and keeps its slots until every edge DPU of its group dropped it. Its slots are then assigned to a new attachment.
 9. A VPC with an attachment cannot be deleted, and existing FNN tests pass unchanged.
 10. At a site with `[edge_route_target]` and `export = true`, a VPC peered with the attachment's VPC learns the VPC's prefixes and none of the remote prefixes. Instances in the attachment's VPC still reach the customer's prefixes.
-11. Core refuses to start with an `[edge_route_target]` whose `asn` is 0 or the datacenter ASN.
+11. Core refuses to start with an `[edge_route_target]` whose `asn` is 0, 23456, above 65534 or the datacenter ASN, or that a routing profile's targets use. A VPC override with a target under that `asn` is refused.
 12. At a site with two edge groups, VPCs that take their first edge service are placed on the groups alternately. Only the edge DPUs of a VPC's group render it, and the edge config version of the other group's DPUs does not change. When every group is at `edge_max_vpcs_per_dpu`, a create for a further VPC is refused with `RESOURCE_EXHAUSTED`.
+13. An edge DPU added to a group carries every VPC of the group from its first edge config, and each attachment lists a slot on it. Core refuses to start when that DPU has too few free slots, or when an edge DPU that holds slots is configured under another group.
+14. An attachment deleted while one of its edge DPUs is unreachable and removed from `[[edge_dpus]]` stays `deleting`, and its VPC cannot be deleted, until `dpu fenced` is run for that DPU. A report of an older edge config version that arrives late frees no slot.
 
 ## 5. Alternatives Considered
 
@@ -626,5 +635,4 @@ New with the edge route target:
 
 New with edge groups:
 
-- Core fills the slots of an edge DPU added to a group, for the VPCs already placed on that group.
 - Moving a VPC from one edge group to another.
