@@ -52,7 +52,10 @@ impl ZeroDpuEnv {
 }
 
 async fn init(pool: PgPool) -> ZeroDpuEnv {
-    let test_harness = TestHarness::builder(pool.clone()).build().await;
+    let test_harness = TestHarness::builder(pool.clone())
+        .with_sitewide_bmc_credentials()
+        .build()
+        .await;
     let domain = test_harness.test_domain().await;
     let network_controller = test_harness.network_controller();
     let underlay_segment = network_controller.create_underlay_segment(&domain).await;
@@ -79,6 +82,7 @@ async fn init(pool: PgPool) -> ZeroDpuEnv {
             },
             test_harness.test_meter.meter(),
             endpoint_exploration_service,
+            api.test_bmc_credential_reconciler(),
             endpoint_explorer.clone(),
             Default::default(),
             api.common_pools().clone(),

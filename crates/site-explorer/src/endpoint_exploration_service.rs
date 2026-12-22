@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use carbide_firmware::{FirmwareConfig, FirmwareConfigSnapshot};
 use carbide_network::ip::IpAddressFamily;
 use carbide_redfish::boot_interface::BootInterfaceTarget;
+use carbide_secrets::credentials::Credentials;
 use db::explored_endpoints::EndpointReportNotCurrent;
 use db::{ConditionalWrite, TransactionVending as _};
 use mac_address::MacAddress;
@@ -36,9 +37,8 @@ use sqlx::PgPool;
 use crate::dpf_bmc_credential_recovery::check_exploration_allowed;
 use crate::endpoint_lock::{EndpointExplorationGuard, EndpointExplorationLocks};
 use crate::{
-    Endpoint, EndpointCredentials, EndpointExplorer, PeriodicEndpointCredentials,
-    PlannedBmcRootCredentials, SiteWideBmcPassword, attester_inventory,
-    enrich_endpoint_exploration_report, get_machine_state_by_bmc_ip,
+    Endpoint, EndpointExplorer, attester_inventory, enrich_endpoint_exploration_report,
+    get_machine_state_by_bmc_ip,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -83,12 +83,6 @@ pub enum EndpointExplorationServiceError {
 
     #[error("endpoint refresh background task failed for {bmc_ip}: {message}")]
     BackgroundTaskFailed { bmc_ip: IpAddr, message: String },
-}
-
-struct EndpointProbeResult {
-    result: Result<EndpointExplorationReport, EndpointExplorationError>,
-    redfish_explore_duration: Duration,
-    _guard: EndpointExplorationGuard,
 }
 
 fn count_consecutive_timeouts(
@@ -173,70 +167,69 @@ impl EndpointExplorationService {
             .create_snapshot_with_overrides(host_firmware_configs))
     }
 
-    /// Probe one endpoint selected for periodic exploration. The report latency includes
-    /// time spent waiting for a permit from the iteration's concurrency limit.
+    /// Run one periodic inventory probe under the endpoint guard.
+    /// The report latency includes time spent waiting for a concurrency permit.
     pub(super) async fn probe_endpoint<'a>(
         &self,
         endpoint: Endpoint<'a>,
         concurrency_limiter: &tokio::sync::Semaphore,
-        planned_root: &PlannedBmcRootCredentials,
-        sitewide_bmc_password: &SiteWideBmcPassword,
+        credentials: &Result<Credentials, EndpointExplorationError>,
     ) -> Option<EndpointExplorationTaskResult<'a>> {
         let start = Instant::now();
 
-        // Acquire a permit which will block more than `concurrent_explorations`
-        // tasks from running.
-        // Note that assigning the permit to a named variable is necessary
-        // to make it live until the end of the scope. Using `_` would
-        // immediately dispose the permit.
         let _permit = concurrency_limiter
             .acquire()
             .await
             .expect("Semaphore can't be closed");
 
-        let Some(probe) = self
-            .try_explore_endpoint(
-                endpoint.target,
-                endpoint.iface,
-                endpoint.expected,
-                endpoint.last_explored.map(|explored| &explored.report),
-                endpoint
-                    .last_explored
-                    .and_then(ExploredEndpoint::boot_interface_target)
-                    .map(Into::into),
-                EndpointCredentials::Periodic(PeriodicEndpointCredentials {
-                    planned_root: Some(planned_root),
-                    load_sitewide: Box::new(|| {
-                        Box::pin(std::future::ready(Ok(sitewide_bmc_password.clone())))
-                    }),
-                }),
-            )
-            .await
-        else {
-            tracing::info!(
-                bmc_ip_address = %endpoint.target.ip(),
-                "Skipping periodic endpoint exploration; endpoint already in progress"
-            );
-            return None;
+        let _guard = self.try_claim_planned_endpoint(endpoint)?;
+        let probe_start = Instant::now();
+        let previous = endpoint
+            .last_explored
+            .and_then(|e| e.report.last_exploration_error.as_ref());
+        let mac = endpoint.iface.mac_address;
+        // A rotation can start after planning. A DPF error must not replace
+        // the explorer's AvoidLockout response to a previous authentication failure.
+        let result = if !previous.is_some_and(EndpointExplorationError::is_unauthorized)
+            && let Err(error) = check_exploration_allowed(&self.database_connection, mac).await
+        {
+            Err(error)
+        } else {
+            self.endpoint_explorer
+                .explore_endpoint(
+                    endpoint.target,
+                    endpoint.iface,
+                    endpoint.expected,
+                    previous,
+                    endpoint
+                        .last_explored
+                        .and_then(ExploredEndpoint::boot_interface_target)
+                        .map(Into::into)
+                        .as_ref(),
+                    IpAddressFamily::Ipv4,
+                    credentials.as_ref().map_err(Clone::clone),
+                )
+                .await
         };
         Some(
-            self.finish_periodic_attempt(
-                endpoint,
-                probe.result,
-                start,
-                probe.redfish_explore_duration,
-            )
-            .await,
+            self.finish_periodic_attempt(endpoint, result, start, probe_start.elapsed())
+                .await,
         )
     }
 
     pub(super) async fn finish_periodic_attempt<'a>(
         &self,
         endpoint: Endpoint<'a>,
-        result: Result<EndpointExplorationReport, EndpointExplorationError>,
+        mut result: Result<EndpointExplorationReport, EndpointExplorationError>,
         start: Instant,
         redfish_explore: Duration,
     ) -> EndpointExplorationTaskResult<'a> {
+        let previous = endpoint
+            .last_explored
+            .and_then(|e| e.report.last_exploration_error.as_ref());
+        if let Err(error) = &mut result {
+            count_consecutive_timeouts(error, previous);
+        }
         let mut failure_context_load = None;
         let result = match result {
             Ok(mut report) => {
@@ -290,56 +283,26 @@ impl EndpointExplorationService {
         }
     }
 
-    /// Explores `address`, given the report stored for it, if any.
-    #[allow(clippy::too_many_arguments)]
-    async fn try_explore_endpoint(
+    pub(super) fn try_claim_planned_endpoint(
         &self,
-        address: SocketAddr,
-        interface: &MachineInterfaceSnapshot,
-        expected: Option<&ExpectedEntity>,
-        last_report: Option<&EndpointExplorationReport>,
-        boot_interface: Option<BootInterfaceTarget>,
-        credentials: EndpointCredentials<'_>,
-    ) -> Option<EndpointProbeResult> {
-        let guard = self.locks.try_claim(address.ip())?;
+        endpoint: Endpoint<'_>,
+    ) -> Option<EndpointExplorationGuard> {
+        let Some(guard) = self.try_claim_endpoint(endpoint.target.ip()) else {
+            tracing::info!(
+                bmc_ip_address = %endpoint.target.ip(),
+                "Skipping periodic endpoint exploration; endpoint already in progress"
+            );
+            return None;
+        };
         // An address with no explored BMC yet may have served another BMC
         // before DHCP leased it, and drivers are chosen from this report.
-        if last_report.is_none_or(|report| report.endpoint_type == EndpointType::Unknown) {
-            self.endpoint_explorer.forget_cached_bmc(address);
+        if endpoint
+            .last_explored
+            .is_none_or(|explored| explored.report.endpoint_type == EndpointType::Unknown)
+        {
+            self.endpoint_explorer.forget_cached_bmc(endpoint.target);
         }
-        let last_exploration_error =
-            last_report.and_then(|report| report.last_exploration_error.as_ref());
-
-        let redfish_explore_started_at = Instant::now();
-        let mut result = async {
-            // A rotation can start after planning. A DPF error must not replace
-            // the explorer's AvoidLockout response to a previous authentication failure.
-            if !last_exploration_error.is_some_and(EndpointExplorationError::is_unauthorized) {
-                check_exploration_allowed(&self.database_connection, interface.mac_address).await?;
-            }
-            self.endpoint_explorer
-                .explore_endpoint(
-                    address,
-                    interface,
-                    expected,
-                    last_exploration_error,
-                    boot_interface.as_ref(),
-                    IpAddressFamily::Ipv4,
-                    credentials,
-                )
-                .await
-        }
-        .await;
-        let redfish_explore_duration = redfish_explore_started_at.elapsed();
-        if let Err(error) = &mut result {
-            count_consecutive_timeouts(error, last_exploration_error);
-        }
-
-        Some(EndpointProbeResult {
-            result,
-            redfish_explore_duration,
-            _guard: guard,
-        })
+        Some(guard)
     }
 
     pub(crate) fn try_claim_endpoint(&self, bmc_ip: IpAddr) -> Option<EndpointExplorationGuard> {
@@ -379,7 +342,7 @@ impl EndpointExplorationService {
                 last_exploration_error,
                 boot_interface,
                 IpAddressFamily::Ipv4,
-                EndpointCredentials::Manual(lookup),
+                lookup.as_ref().map_err(Clone::clone),
             )
             .await
             .map_err(EndpointExplorationServiceError::Probe)

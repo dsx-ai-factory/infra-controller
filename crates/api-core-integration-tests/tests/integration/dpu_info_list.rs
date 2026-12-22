@@ -24,7 +24,10 @@ use rpc::forge::{DpuNetworkStatus, FabricInterfaceData, LinkData};
 
 #[sqlx_test]
 async fn test_get_dpu_info_list(pool: PgPool) {
-    let env = TestHarness::builder(pool).build().await;
+    let env = TestHarness::builder(pool)
+        .with_sitewide_bmc_credentials()
+        .build()
+        .await;
     let domain = env.test_domain().await;
     let network_controller = env.network_controller();
     let underlay_segment = network_controller.create_underlay_segment(&domain).await;
