@@ -207,6 +207,17 @@ pub mod test_support {
                 .insert(partition_id, listings);
         }
 
+        /// Serves one partition named `name` holding `gpu_uids`.
+        pub fn with_partition(
+            partition_id: u32,
+            name: impl Into<String>,
+            gpu_uids: Vec<u64>,
+        ) -> Self {
+            let client = Self::default();
+            client.push_partition(partition_id, name, gpu_uids);
+            client
+        }
+
         /// The name and members of each partition currently held, in creation order.
         pub fn partitions(&self) -> Vec<(String, Vec<u64>)> {
             self._partitions
