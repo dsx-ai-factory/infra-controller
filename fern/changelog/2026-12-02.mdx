@@ -9,7 +9,9 @@ Instance Interfaces now accept an optional `roceConfig` object
 [Instance create](api:POST/v2/org/:org/nico/instance) and
 [Instance update](api:PATCH/v2/org/:org/nico/instance/:instanceId).
 
-Values are validated, stored, and applied on the DPU physical uplink.
-Interfaces that share an uplink must use the same `trustMode` and
-`pfcPriorities`. `roceConfig` is allowed on Subnet, VPC Prefix, and VPC
-selection Interfaces.
+NICo validates and stores the settings and applies them to the DPU's
+`p0` uplink. This release does not support `p1`. Interfaces that share
+an uplink must use the same `trustMode` and `pfcPriorities`.
+`roceConfig` is allowed on Subnet, VPC Prefix, and VPC selection
+Interfaces. In the DPF chart deployment, a dedicated hostNetwork helper
+runs `mlnx_qos`.
