@@ -31,11 +31,13 @@ while [[ $# -gt 0 ]]; do
         case "$2" in
             templates/site-root-certificate.yaml)
                 case "${RENDER}" in
-                    empty) echo "Error: could not find template templates/site-root-certificate.yaml in chart" >&2; exit 1 ;;
+                    empty|none) echo "Error: could not find template templates/site-root-certificate.yaml in chart" >&2; exit 1 ;;
                     error) echo "Error: values parse failure" >&2; exit 1 ;;
                 esac
                 out+=$'---\nkind: Certificate\nname: site-root\n' ;;
-            templates/site-issuer.yaml) out+=$'---\nkind: ClusterIssuer\nname: site-issuer\n' ;;
+            templates/site-issuer.yaml)
+                [[ "${RENDER}" != none ]] || { echo "Error: could not find template templates/site-issuer.yaml in chart" >&2; exit 1; }
+                out+=$'---\nkind: ClusterIssuer\nname: site-issuer\n' ;;
             templates/vault-tls-certs.yaml) out+=$'---\nkind: Certificate\nname: vault-tls\n' ;;
         esac
         shift
@@ -64,7 +66,7 @@ exit 0
 FAKE_KUBECTL
 chmod +x "${TEST_TMP_DIR}/bin/"*
 
-# name, INSTALL_VAULT, site-root render (rendered|empty|error), Secret keys, leftover Certificate (yes|no|error), or issued: a Secret another Certificate issued
+# name, INSTALL_VAULT, site-root render (rendered|empty|error, or none: site-issuer renders nothing either), Secret keys, leftover Certificate (yes|no|error), or issued: a Secret another Certificate issued
 run_case() {
     CASE_DIR="${TEST_TMP_DIR}/$1"
     mkdir "${CASE_DIR}"
@@ -96,6 +98,9 @@ for vault in true false; do
 done
 CASE_DIR="${TEST_TMP_DIR}/supplied-true"
 grep -q 'name: vault-tls' "${CASE_DIR}/applied" || fail "supplied site-root with Vault: Vault TLS Certificates not applied"
+
+run_case supplied-both false none "ca.crt tls.crt tls.key " no || fail "supplied site-root and site-issuer: bootstrap failed"
+! grep -Eq '^kubectl (apply|wait)' "${CASE_DIR}/calls" || fail "supplied site-root and site-issuer: applied or waited"
 
 for missing in tls.crt tls.key ca.crt; do
     keys=" ca.crt tls.crt tls.key "
