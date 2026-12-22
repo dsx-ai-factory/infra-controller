@@ -20,7 +20,7 @@ extract() {
     fi
     eval "${definition}"
 }
-for fn in _version_lt _nico_prereqs_manifest _records_eso_v1beta1 \
+for fn in _version_lt _helm_list_any_status _nico_prereqs_manifest _records_eso_v1beta1 \
     _nico_prereqs_records_eso_v1beta1 _reject_unstaged_eso_upgrade; do
     extract "${fn}"
 done
@@ -71,8 +71,16 @@ printf '%s\n' "$*" >> "${TEST_LOG}"
 
 release() { printf '[{"name":"%s","status":"%s","chart":"%s"}]\n' "$1" "$2" "$3"; }
 
+# Helm 4 has no --all flag, and Helm 3 hides pending releases without it, so
+# the guards must name every status.
+if [[ " $* " == *' --all '* ]]; then
+    echo 'Error: unknown flag: --all' >&2
+    exit 1
+fi
+statuses='--deployed --failed --pending --superseded --uninstalled --uninstalling'
+
 case "$*" in
-    'list -n external-secrets --all -o json --filter ^external-secrets$')
+    "list ${statuses} -n external-secrets -o json --filter ^external-secrets\$")
         case "${ESO}" in
             error) exit 1 ;;
             absent) echo '[]' ;;
@@ -80,7 +88,7 @@ case "$*" in
             *) release external-secrets deployed "external-secrets-${ESO}" ;;
         esac
         ;;
-    'list -n nico-system --all -o json --filter ^nico-prereqs$')
+    "list ${statuses} -n nico-system -o json --filter ^nico-prereqs\$")
         case "${PREREQS}" in
             absent) echo '[]' ;;
             *) release nico-prereqs deployed nico-prereqs-0.1.0 ;;
