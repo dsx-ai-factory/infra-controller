@@ -1074,7 +1074,7 @@ rest_image(
 docker_build(
     'localhost/nico-rest-site-manager',
     repo_root,
-    dockerfile=os.path.join(repo_root, 'crates/rest-api-site-manager/Dockerfile'),
+    dockerfile=os.path.join(repo_root, 'crates/rest-site-manager/Dockerfile'),
     platform=build_platform,
     only=['crates', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml'],
 )

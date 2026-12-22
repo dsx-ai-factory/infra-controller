@@ -6,7 +6,7 @@
 # Build from the repository root, which is where the cargo workspace lives:
 #
 #   docker buildx build --platform linux/amd64,linux/arm64 \
-#     -f crates/rest-api-site-manager/Dockerfile \
+#     -f crates/rest-site-manager/Dockerfile \
 #     --build-arg VERSION=0.1.0 -t nico-rest-site-manager:latest .
 #
 # NOTE: Cross-compilation architecture

@@ -24,9 +24,11 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
-use crate::api::handler::site::Sites;
-use crate::api::handler::sitecreds::SiteCreds;
-use crate::api::handler::system::System;
+use super::{
+    SiteCreds, Sites, System, decode_body, is_already_exists, is_not_found, site_error,
+    site_resource_name,
+};
+use crate::api::error::ApiError;
 use crate::authz::{self, Authorizer};
 use crate::middleware::metrics::RequestMetrics;
 use crate::{certmanager, crds, server};
@@ -962,5 +964,59 @@ async fn a_deadline_timeout_is_counted_and_logged_while_unmatched_paths_are_not_
     assert!(
         request_span.contains(&format!("request_path={site_path}")),
         "{request_span}"
+    );
+}
+
+#[test]
+fn a_site_resource_is_named_for_its_uuid() {
+    carbide_test_support::value_scenarios!(run = |uuid: &str| site_resource_name(uuid);
+        "the names the Go service wrote" {
+            "11111111-2222-3333-4444-555555555555" =>
+                "site-11111111-2222-3333-4444-555555555555".to_string(),
+            "" => "site-".to_string(),
+        }
+    );
+}
+
+#[test]
+fn a_body_without_a_content_type_still_decodes() {
+    #[derive(serde::Deserialize)]
+    struct Sample {
+        siteuuid: String,
+    }
+
+    let request: Sample = decode_body(&axum::body::Bytes::from_static(
+        br#"{"siteuuid":"site-uuid"}"#,
+    ))
+    .unwrap();
+    assert_eq!(request.siteuuid, "site-uuid");
+}
+
+#[test]
+fn an_empty_body_is_a_decode_failure() {
+    assert!(decode_body::<Value>(&axum::body::Bytes::new()).is_err());
+}
+
+#[test]
+fn kubernetes_statuses_are_classified_for_the_reply_they_become() {
+    let not_found = kube::Error::Api(Box::new(
+        kube::core::Status::failure("not found", "NotFound").with_code(404),
+    ));
+    let already_exists = kube::Error::Api(Box::new(
+        kube::core::Status::failure("already exists", "AlreadyExists").with_code(409),
+    ));
+
+    assert!(is_not_found(&not_found));
+    assert!(!is_already_exists(&not_found));
+    assert!(is_already_exists(&already_exists));
+    assert!(!is_not_found(&already_exists));
+
+    assert_eq!(
+        site_error(&not_found, "Failed to retrieve Site"),
+        ApiError::not_found("Site not found")
+    );
+    assert_eq!(
+        site_error(&already_exists, "Failed to retrieve Site"),
+        ApiError::internal("Failed to retrieve Site")
     );
 }

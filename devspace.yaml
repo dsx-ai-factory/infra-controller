@@ -192,7 +192,7 @@ images:
     tags:
       - ${DEVSPACE_GIT_COMMIT}-${DEVSPACE_TIMESTAMP}
     # Rust crate: builds from the repository root, where the cargo workspace lives.
-    dockerfile: crates/rest-api-site-manager/Dockerfile
+    dockerfile: crates/rest-site-manager/Dockerfile
     context: .
     buildKit: {}
     skipPush: true

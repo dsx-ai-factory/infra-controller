@@ -19,7 +19,6 @@ mod crds;
 mod manager;
 mod middleware;
 mod server;
-mod types;
 
 use clap::Parser;
 use tokio::signal::unix::{SignalKind, signal};

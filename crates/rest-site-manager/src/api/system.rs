@@ -22,17 +22,17 @@ pub(crate) struct System {
 /// Answers the Kubernetes probes.
 ///
 /// A reply means the process is up and serving TLS.
-pub(crate) async fn healthz() -> &'static str {
+pub(super) async fn healthz() -> &'static str {
     "ok\n"
 }
 
 /// Returns the build version, with the trailing newline the Go service sent.
-pub(crate) async fn version(State(system): State<System>) -> String {
+pub(super) async fn version(State(system): State<System>) -> String {
     format!("{}\n", system.version)
 }
 
 /// Returns the registry in the Prometheus text exposition format.
-pub(crate) async fn metrics(State(system): State<System>) -> Response {
+pub(super) async fn metrics(State(system): State<System>) -> Response {
     let encoder = TextEncoder::new();
     let mut body = Vec::new();
     if let Err(error) = encoder.encode(&system.registry.gather(), &mut body) {

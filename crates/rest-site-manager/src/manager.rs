@@ -17,9 +17,7 @@ use kube::{Api, Client};
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
-use crate::api::handler::site::Sites;
-use crate::api::handler::sitecreds::SiteCreds;
-use crate::api::handler::system::System;
+use crate::api::{SiteCreds, Sites, System};
 use crate::cli::{Cli, TlsPaths};
 use crate::crds::api_resource;
 use crate::middleware::metrics::{self, RequestMetrics};

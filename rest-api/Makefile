@@ -33,7 +33,7 @@ REST_IMAGES := nico-rest-api nico-rest-workflow \
 # cargo workspace lives, rather than from this directory like the Go services.
 SITE_MANAGER_IMAGE := nico-rest-site-manager
 SITE_MANAGER_CONTEXT := ..
-SITE_MANAGER_DOCKERFILE := ../crates/rest-api-site-manager/Dockerfile
+SITE_MANAGER_DOCKERFILE := ../crates/rest-site-manager/Dockerfile
 
 TEST_PACKAGES ?= ./...
 

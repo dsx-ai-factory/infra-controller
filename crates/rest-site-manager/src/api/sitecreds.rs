@@ -9,14 +9,14 @@ use axum::Json;
 use axum::body::Bytes;
 use axum::extract::State;
 use kube::Api;
+use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use tracing::field::Empty;
 
+use super::{decode_body, is_not_found, site_resource_name, write_status};
 use crate::api::error::ApiError;
-use crate::api::handler::{decode_body, is_not_found, otp, site_resource_name, write_status};
 use crate::certmanager;
 use crate::crds::{BootstrapState, Site};
-use crate::types::{SiteCredsRequest, SiteCredsResponse};
 
 /// Validity of a Site's client certificate, 90 days. Site Agent renews well
 /// before this.
@@ -35,6 +35,36 @@ pub(crate) struct SiteCreds {
     pub(crate) cert_manager: Arc<certmanager::Client>,
 }
 
+/// Body of `POST /v1/sitecreds`, sent by a bootstrapping Site Agent.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct SiteCredsRequest {
+    /// UUID of the Site claiming the credentials.
+    #[serde(rename = "siteuuid", default, skip_serializing_if = "String::is_empty")]
+    site_uuid: String,
+    /// The passcode issued when the Site was created or last rolled.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    otp: String,
+}
+
+/// Reply to `POST /v1/sitecreds`: the Site's client identity and the CA that
+/// signed the services it will call.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct SiteCredsResponse {
+    /// PEM private key.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    key: String,
+    /// PEM client certificate for `key`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    certificate: String,
+    /// PEM CA certificate used to verify servers.
+    #[serde(
+        rename = "cacertificate",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    ca_certificate: String,
+}
+
 /// Issues a Site's client credentials in exchange for its OTP.
 ///
 /// Every failure after the body is read answers `500`, as Site Agent expects.
@@ -47,7 +77,7 @@ pub(crate) struct SiteCreds {
         otp = Empty,
     )
 )]
-pub(crate) async fn create(
+pub(super) async fn create(
     State(state): State<SiteCreds>,
     body: Bytes,
 ) -> Result<Json<SiteCredsResponse>, ApiError> {
@@ -87,7 +117,7 @@ pub(crate) async fn create(
         return Err(ApiError::internal("Bad OTP"));
     }
 
-    let expiry = otp::expiry(&status.otp).map_err(|error| {
+    let expiry = status.otp.expiry().map_err(|error| {
         tracing::error!(
             %error,
             otp_expiry = status.otp.timestamp,
@@ -149,6 +179,7 @@ fn redacted(passcode: &str) -> String {
 #[cfg(test)]
 mod tests {
     use carbide_test_support::value_scenarios;
+    use serde_json::json;
 
     use super::*;
 
@@ -167,6 +198,19 @@ mod tests {
             "a passcode whose fourth byte lands mid-character" {
                 "é€a" => "[REDACTED] len=6".to_string(),
             }
+        );
+    }
+
+    #[test]
+    fn creds_response_omits_the_fields_it_has_no_value_for() {
+        let response = SiteCredsResponse {
+            key: "key-pem".to_string(),
+            certificate: String::new(),
+            ca_certificate: "ca-pem".to_string(),
+        };
+        assert_eq!(
+            serde_json::to_value(response).unwrap(),
+            json!({ "key": "key-pem", "cacertificate": "ca-pem" })
         );
     }
 }

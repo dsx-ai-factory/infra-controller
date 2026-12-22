@@ -132,7 +132,7 @@ jobs:
       service_name: nico-rest-site-manager
       binary_name: site-manager
       binary_path: /app/nico-rest-site-manager
-      dockerfile: ./crates/rest-api-site-manager/Dockerfile
+      dockerfile: ./crates/rest-site-manager/Dockerfile
       context: '.'
       go_module_cache: false
       semantic_version: ${{ inputs.semantic_version }}
