@@ -386,6 +386,8 @@ pub(super) async fn setup_and_run(
 
     if options.agent_platform_type.is_dpu_os() {
         managed_files::main_sync(duppet_options, &machine_id, &host_machine_id);
+    } else if options.agent_platform_type.is_containerized() {
+        managed_files::sync_otel_resource_files(duppet_options, &machine_id, &host_machine_id);
     }
 
     if options.agent_platform_type.is_dpu_os() {

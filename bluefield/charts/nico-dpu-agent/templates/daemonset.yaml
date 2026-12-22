@@ -244,6 +244,10 @@ spec:
             - name: hw-cache
               mountPath: /data
               readOnly: true
+            # The agent writes machine-id and host-machine-id here; nico-otelcol
+            # reads them from the same host directory to label DPU logs.
+            - name: otelcol-resource-dir
+              mountPath: /run/otelcol-contrib
             - name: host-grpc-socket-dir
               mountPath: /var/run/dpf/weave/grpc
               readOnly: true
@@ -323,6 +327,10 @@ spec:
           hostPath:
             path: /run
             type: Directory
+        - name: otelcol-resource-dir
+          hostPath:
+            path: /run/otelcol-contrib
+            type: DirectoryOrCreate
         - name: host-usr-sbin
           hostPath:
             path: /usr/sbin
