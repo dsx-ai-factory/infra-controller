@@ -2071,7 +2071,7 @@ jobs:
           fi
 
       - name: Run TruffleHog Scan
-        uses: dsx-ai-factory/dsx-github-actions/.github/actions/trufflehog-scan@7288c4d29726d296c97b50dab5ab1871cb4299b0
+        uses: dsx-ai-factory/dsx-github-actions/.github/actions/trufflehog-scan@9feb7daee2057038ba897cc38bf9b5e7bcdef1f3
         with:
           base: ${{ steps.scan-range.outputs.base }}
           head: ${{ steps.scan-range.outputs.head }}
@@ -2103,7 +2103,7 @@ jobs:
         # still lets the post steps run, rather than the runner being killed
         # mid-flight with no attribution.
         timeout-minutes: 15
-        uses: dsx-ai-factory/dsx-github-actions/.github/actions/codeql-scan@7288c4d29726d296c97b50dab5ab1871cb4299b0
+        uses: dsx-ai-factory/dsx-github-actions/.github/actions/codeql-scan@9feb7daee2057038ba897cc38bf9b5e7bcdef1f3
         with:
           languages: 'rust'
           build-mode: 'none'
@@ -2774,7 +2774,7 @@ jobs:
 
       # Charts with tests must be listed explicitly.
       - name: Run Helm unit tests
-        uses: dsx-ai-factory/dsx-github-actions/.github/actions/helm-unittest@7288c4d29726d296c97b50dab5ab1871cb4299b0
+        uses: dsx-ai-factory/dsx-github-actions/.github/actions/helm-unittest@9feb7daee2057038ba897cc38bf9b5e7bcdef1f3
         with:
           plugin-oci-ref: oci://nvcr.io/0837451325059433/carbide-dev/unittest:1.1.2
           registry-password: ${{ secrets.NVCR_TOKEN }}
@@ -2824,7 +2824,7 @@ jobs:
 
       - name: Package and push Helm chart to NGC
         if: ${{ needs.prepare.outputs.target_ngc_path != '' }}
-        uses: dsx-ai-factory/dsx-github-actions/.github/actions/helm-package-push@7288c4d29726d296c97b50dab5ab1871cb4299b0 # v1.35.4
+        uses: dsx-ai-factory/dsx-github-actions/.github/actions/helm-package-push@9feb7daee2057038ba897cc38bf9b5e7bcdef1f3 # v1.36.1
         with:
           chart-path: helm
           chart-version: ${{ needs.prepare.outputs.helm_version }}
@@ -2854,7 +2854,7 @@ jobs:
           template: 'true'
 
       - name: Run Helm unit tests
-        uses: dsx-ai-factory/dsx-github-actions/.github/actions/helm-unittest@7288c4d29726d296c97b50dab5ab1871cb4299b0
+        uses: dsx-ai-factory/dsx-github-actions/.github/actions/helm-unittest@9feb7daee2057038ba897cc38bf9b5e7bcdef1f3
         with:
           plugin-oci-ref: oci://nvcr.io/0837451325059433/carbide-dev/unittest:1.1.2
           registry-password: ${{ secrets.NVCR_TOKEN }}
@@ -2969,7 +2969,7 @@ jobs:
 
       - name: Package and push Helm prereqs chart to NGC
         if: ${{ needs.prepare.outputs.target_ngc_path != '' }}
-        uses: dsx-ai-factory/dsx-github-actions/.github/actions/helm-package-push@7288c4d29726d296c97b50dab5ab1871cb4299b0 # v1.35.4
+        uses: dsx-ai-factory/dsx-github-actions/.github/actions/helm-package-push@9feb7daee2057038ba897cc38bf9b5e7bcdef1f3 # v1.36.1
         with:
           chart-path: helm-prereqs
           chart-version: ${{ needs.prepare.outputs.helm_version }}
@@ -3278,7 +3278,7 @@ jobs:
 
       - name: Package and push nico-otelcol chart
         if: ${{ needs.prepare.outputs.target_ngc_path != '' }}
-        uses: dsx-ai-factory/dsx-github-actions/.github/actions/helm-package-push@7288c4d29726d296c97b50dab5ab1871cb4299b0 # v1.35.4
+        uses: dsx-ai-factory/dsx-github-actions/.github/actions/helm-package-push@9feb7daee2057038ba897cc38bf9b5e7bcdef1f3 # v1.36.1
         with:
           chart-path: bluefield/charts/nico-otelcol
           chart-version: ${{ needs.prepare.outputs.helm_version }}
@@ -3291,7 +3291,7 @@ jobs:
 
       - name: Package and push nico-dpu-agent chart
         if: ${{ needs.prepare.outputs.target_ngc_path != '' }}
-        uses: dsx-ai-factory/dsx-github-actions/.github/actions/helm-package-push@7288c4d29726d296c97b50dab5ab1871cb4299b0 # v1.35.4
+        uses: dsx-ai-factory/dsx-github-actions/.github/actions/helm-package-push@9feb7daee2057038ba897cc38bf9b5e7bcdef1f3 # v1.36.1
         with:
           chart-path: bluefield/charts/nico-dpu-agent
           chart-version: ${{ needs.prepare.outputs.helm_version }}
@@ -3304,7 +3304,7 @@ jobs:
 
       - name: Package and push nico-dhcp-server chart
         if: ${{ needs.prepare.outputs.target_ngc_path != '' }}
-        uses: dsx-ai-factory/dsx-github-actions/.github/actions/helm-package-push@7288c4d29726d296c97b50dab5ab1871cb4299b0 # v1.35.4
+        uses: dsx-ai-factory/dsx-github-actions/.github/actions/helm-package-push@9feb7daee2057038ba897cc38bf9b5e7bcdef1f3 # v1.36.1
         with:
           chart-path: bluefield/charts/nico-dhcp-server
           chart-version: ${{ needs.prepare.outputs.helm_version }}
@@ -3317,7 +3317,7 @@ jobs:
 
       - name: Package and push nico-fmds chart
         if: ${{ needs.prepare.outputs.target_ngc_path != '' }}
-        uses: dsx-ai-factory/dsx-github-actions/.github/actions/helm-package-push@7288c4d29726d296c97b50dab5ab1871cb4299b0 # v1.35.4
+        uses: dsx-ai-factory/dsx-github-actions/.github/actions/helm-package-push@9feb7daee2057038ba897cc38bf9b5e7bcdef1f3 # v1.36.1
         with:
           chart-path: bluefield/charts/nico-fmds
           chart-version: ${{ needs.prepare.outputs.helm_version }}
@@ -3330,7 +3330,7 @@ jobs:
 
       - name: Package and push nico-unbound-local chart
         if: ${{ needs.prepare.outputs.target_ngc_path != '' }}
-        uses: dsx-ai-factory/dsx-github-actions/.github/actions/helm-package-push@7288c4d29726d296c97b50dab5ab1871cb4299b0 # v1.35.4
+        uses: dsx-ai-factory/dsx-github-actions/.github/actions/helm-package-push@9feb7daee2057038ba897cc38bf9b5e7bcdef1f3 # v1.36.1
         with:
           chart-path: bluefield/charts/nico-unbound-local
           chart-version: ${{ needs.prepare.outputs.helm_version }}
@@ -3517,7 +3517,7 @@ jobs:
     needs:
       - prepare
       - build-release-container-x86_64
-    uses: dsx-ai-factory/dsx-github-actions/.github/workflows/promote-image.yml@7288c4d29726d296c97b50dab5ab1871cb4299b0 # v1.35.4
+    uses: dsx-ai-factory/dsx-github-actions/.github/workflows/promote-image.yml@9feb7daee2057038ba897cc38bf9b5e7bcdef1f3 # v1.36.1
     with:
       source: ${{ needs.prepare.outputs.image_registry }}/nvmetal-carbide
       source_tag: ${{ needs.prepare.outputs.version }}
