@@ -62,18 +62,6 @@ impl FromStr for DomainProfileId {
     }
 }
 
-impl From<&str> for DomainProfileId {
-    fn from(s: &str) -> Self {
-        Self(s.to_string())
-    }
-}
-
-impl From<String> for DomainProfileId {
-    fn from(s: String) -> Self {
-        Self(s)
-    }
-}
-
 impl AsRef<str> for DomainProfileId {
     fn as_ref(&self) -> &str {
         &self.0

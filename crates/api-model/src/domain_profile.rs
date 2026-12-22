@@ -23,7 +23,10 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::rack_type::{RackFirmwareObjectConfig, RackHardwareTopology, RackProductFamily};
+use crate::rack_type::{
+    RackFirmwareObjectConfig, RackHardwareClass, RackHardwareTopology, RackHardwareType,
+    RackProductFamily,
+};
 
 /// Fabric topology of an NVLink Domain.
 ///
@@ -79,6 +82,15 @@ pub struct DomainMemberRequirement {
     /// Vendor name the trays are expected to report (e.g. "NVIDIA").
     #[serde(default)]
     pub vendor: Option<String>,
+
+    /// Optional custom attributes for trays of this kind.
+    ///
+    /// Missing maps default to empty. Keys and values are preserved exactly,
+    /// with case-sensitive key matching. These attributes override the
+    /// profile-level `attributes` with identical keys when a consumer combines
+    /// both maps, as for Rack Profile roles.
+    #[serde(default)]
+    pub attributes: HashMap<String, String>,
 }
 
 /// Trays that make up a Domain. Unlike Rack capabilities, members are not tied
@@ -105,6 +117,27 @@ pub struct DomainProfile {
     /// Product family of the Domain members.
     #[serde(default)]
     pub product_family: Option<RackProductFamily>,
+
+    /// Hardware type sent to RMS in firmware requests, as the Rack Profile's
+    /// `rack_hardware_type` is. The rack firmware apply request uses `any`
+    /// when it is unset or blank.
+    #[serde(default)]
+    pub hardware_type: Option<RackHardwareType>,
+
+    /// Whether the Domain members are dev or production hardware. RMS
+    /// firmware requests use it as the firmware type, as the Rack Profile's
+    /// `rack_hardware_class` does. Unset is treated as production.
+    #[serde(default)]
+    pub hardware_class: Option<RackHardwareClass>,
+
+    /// Optional custom attributes inherited by each member kind and sent in
+    /// the RMS node descriptor.
+    ///
+    /// Missing maps default to empty. Keys and values are preserved exactly,
+    /// with case-sensitive key matching. Member-level attributes override
+    /// these with identical keys.
+    #[serde(default)]
+    pub attributes: HashMap<String, String>,
 
     /// Default firmware-object source for firmware operations on Domain members.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -271,7 +304,7 @@ count = 9
             ),
             (
                 "rack-only field",
-                "[P]\ntopology = \"vr_nvl72r1_c2g4_topology\"\nrack_hardware_type = \"x\"\n[P.members.compute]\ncount = 1\n[P.members.switch]\ncount = 1\n",
+                "[P]\ntopology = \"vr_nvl72r1_c2g4_topology\"\nrack_capabilities = 1\n[P.members.compute]\ncount = 1\n[P.members.switch]\ncount = 1\n",
             ),
         ] {
             assert!(
@@ -296,6 +329,9 @@ count = 9
                 },
             },
             product_family: None,
+            hardware_type: None,
+            hardware_class: None,
+            attributes: HashMap::new(),
             firmware_object: None,
         };
         for (scenario, id, compute, switch, expect) in [
@@ -327,6 +363,41 @@ count = 9
             };
             assert_eq!(config.validate().err().as_deref(), expect, "{scenario}");
         }
+    }
+
+    #[test]
+    fn loads_rms_request_fields_like_a_rack_profile() {
+        let profile: DomainProfile = toml::from_str(
+            r#"
+topology = "gb200_nvl36r1_c2g4_topology"
+hardware_type = "dsx_gb200nvl_36x1"
+hardware_class = "dev"
+attributes = { site = "profile", tier = "profile" }
+[members.compute]
+count = 9
+attributes = { tier = "compute" }
+[members.switch]
+count = 9
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            profile.hardware_type.as_ref().unwrap().0,
+            "dsx_gb200nvl_36x1"
+        );
+        assert_eq!(profile.hardware_class, Some(RackHardwareClass::Dev));
+        assert_eq!(profile.attributes["tier"], "profile");
+        assert_eq!(profile.members.compute.attributes["tier"], "compute");
+        assert!(profile.members.switch.attributes.is_empty());
+
+        let bare: DomainProfile = toml::from_str(
+            "topology = \"gb200_nvl36r1_c2g4_topology\"\n[members.compute]\ncount = 1\n[members.switch]\ncount = 1\n",
+        )
+        .unwrap();
+        assert_eq!(bare.hardware_type, None);
+        assert_eq!(bare.hardware_class, None);
+        assert!(bare.attributes.is_empty());
     }
 
     #[test]
