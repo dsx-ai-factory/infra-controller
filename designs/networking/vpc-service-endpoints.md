@@ -2,7 +2,7 @@
 
 ## Software Design Document
 
-Revision history: 0.1 (2026-12-17), first draft. 0.2 (2026-12-20), object model, DPU rules and lifecycle revised.
+Revision history: 0.1 (2026-12-17), first draft. 0.2 (2026-12-20), object model, DPU rules and lifecycle revised. 0.3 (2026-12-22), after review: an endpoint waits for every DPU of its VPC's instances, including one that got no consumer link, `max_endpoints_per_vpc` is capped so every rule fits the ACL, config versions never repeat, and a DPU that left the site is waited for until it reports or is fenced.
 
 Statements about current behavior describe `main` at commit `836080a9b77a04cf38c7f81323833c8dfce6a244`.
 
@@ -148,6 +148,7 @@ max_endpoints_per_vpc = 32
 Core refuses to start when:
 
 - `vlans` is empty, holds a VLAN outside 1 to 4094 or holds one twice, `link_pool` holds no /31, or `peer_asn` or `max_endpoints_per_vpc` is 0.
+- `max_endpoints_per_vpc` is above 481. Each ACL of a consumer link takes one rule per instance interface, endpoint and listener. A DPU carries at most 17 interfaces of one VPC, the physical function and 16 virtual functions, and a service has at most 8 listeners, so 481 endpoints is the most that fits the 65,535 rules of an ACL.
 - The three ranges overlap each other.
 - One of them overlaps the public IP pool, the internet link pool or egress pool, an edge slot's address, a site fabric prefix or one of the site's `anycast_site_prefixes`.
 - A service VLAN is also an internet link VLAN or an edge slot VLAN on the same uplink.
@@ -271,7 +272,7 @@ Core refuses to create an endpoint when:
 
 Accepting an endpoint gives every instance of the VPC a consumer link on its DPU and a source address for each of its interfaces in the VPC. Core refuses the acceptance with `RESOURCE_EXHAUSTED` when a DPU has no free service VLAN, `link_pool` has no free /31 or `source_pool` has no free address, and refuses it when an instance of the VPC has no DPU. With automatic acceptance the same refusals apply to the creation. Accepting an endpoint that is already accepted changes nothing. A `rejected` endpoint cannot be accepted: the consumer deletes it and creates a new one.
 
-An endpoint belongs to the whole VPC. Every instance in it can reach the service, subject to its security group. An instance that joins the VPC later gets its consumer link and source addresses when its DPU next fetches its network config. If the DPU has no free VLAN or a pool is empty at that moment, Core logs it and tries again on the DPU's next request.
+An endpoint belongs to the whole VPC. Every instance in it can reach the service, subject to its security group. An instance that joins the VPC later gets its consumer link and source addresses when its DPU next fetches its network config. If the DPU has no free VLAN or a pool is empty at that moment, Core tries again on the DPU's next request, and the VPC's accepted endpoints read `error` and name the DPU until it has its link (section 3.12).
 
 ```mermaid
 flowchart TB
@@ -492,7 +493,7 @@ message ServiceProviderRender {
 }
 ```
 
-Exactly one of `consumer` and `provider` is set. A consumer link is sent only while its VPC has an accepted endpoint, and a provider link only while its instance is a backend of a service. Core derives a version from the links it sends and combines it with the version of the DPU's internet links into `edge_config_version`, so any change to a link changes the version.
+Exactly one of `consumer` and `provider` is set. A consumer link is sent only while its VPC has an accepted endpoint, and a provider link only while its instance is a backend of a service. The service links are part of what `edge_config_version` covers on a tray DPU, so any change to a link raises the version. As in the public IP design, the version is a number that never repeats, even when the links return to an earlier state.
 
 The agent reports through the fields the sibling designs add to `DpuNetworkStatus`: `applied_edge_config_version` and one `EdgeObjectStatus` per object in `edge_objects`. This design adds two kinds:
 
@@ -522,7 +523,7 @@ Services and endpoints follow the lifecycle of the other VPC edge objects. One c
 
 Both kinds have the states `pending`, `ready`, `error` and `deleting`. An endpoint also has `pending-acceptance` and `rejected`. Those two are decisions of the provider, and the controller leaves an endpoint in either of them alone.
 
-**Becoming ready.** The DPUs that render an endpoint are the ones that hold a consumer link of its VPC. The endpoint is `ready` when each of them reports it applied and the service has at least one healthy backend. Its status shows `dpus_expected` and `dpus_applied`, and while accepted it shows the service `address` and `listeners`. The DPUs that render a service are the ones of its backends, and one of them announcing is enough (section 3.3).
+**Becoming ready.** The DPUs that render an endpoint are the DPUs of the VPC's instances, whether or not they got a consumer link. The endpoint is `ready` when each of them reports it applied and the service has at least one healthy backend. Its status shows `dpus_expected` and `dpus_applied`, and while accepted it shows the service `address` and `listeners`. The DPUs that render a service are the ones of its backends, and one of them announcing is enough (section 3.3).
 
 What a tenant reads on an endpoint in each situation:
 
@@ -530,6 +531,7 @@ What a tenant reads on an endpoint in each situation:
 - Accepted, the VPC has no instance yet: `pending`, `no instance of the VPC has a service link yet`.
 - A DPU has not applied it: `pending`, `DPU <id> has not reported it yet`, with `dpus_applied` below `dpus_expected`.
 - Every DPU applied it and every backend is down: `pending`, `the service has no healthy backend`. A `ready` endpoint goes back to `pending` with this message when the last healthy backend fails, and returns to `ready` when one recovers.
+- A DPU of the VPC got no consumer link: `error`, `DPU <id>: no free service VLAN`, or `DPU <id>: source_pool is empty`. It goes to `ready` once the DPU has its link and reports the endpoint applied.
 - HBN refused the rules on a DPU: `error`, `DPU <id>: <HBN's message>`. An error from one DPU wins over the others.
 - Revoked or rejected by the provider: `rejected`, with no address.
 
@@ -539,7 +541,7 @@ What a tenant reads on an endpoint in each situation:
 
 **Reject and revoke.** `RejectVpcEndpoint` moves the endpoint to `rejected` in the same transaction, whatever the DPUs have applied. Core stops sending it to the DPUs. The consumer VPC's links and source addresses stay allocated until every DPU that was sent an endpoint of the VPC applied a config without it. When the VPC has no accepted endpoint left and no DPU is awaited, Core frees the VPC's consumer links and source addresses. A source address is therefore not handed to another interface while a DPU may still announce it.
 
-**Delete an endpoint.** An endpoint that no DPU was sent, and that no DPU is awaited for, is removed at once. Otherwise it reads `deleting` with `waiting for DPU <id> to drop it` until every such DPU applied a config without it. Then the row is removed. A DPU that left the site is not waited for.
+**Delete an endpoint.** An endpoint that no DPU was sent, and that no DPU is awaited for, is removed at once. Otherwise it reads `deleting` with `waiting for DPU <id> to drop it` until every such DPU applied a config without it. Then the row is removed. A DPU that left the site is still waited for, until it reports or the operator records it fenced with `dpu fenced` (section 3.7 of [#10320](https://github.com/dsx-ai-factory/infra-controller/pull/10320)).
 
 **Delete a service.** Consumers go first. Core refuses to delete a service that has an endpoint in any state but `rejected`: `vpc endpoint service <id> still has endpoint <id>; reject it, or wait until its deletion finished`. It also refuses while a DPU has not dropped a `rejected` endpoint yet. Once the delete is taken, the `rejected` endpoints go with the service. The service reads `deleting` with `waiting for DPU <id> to drop 100.80.0.40`, and keeps its address and its backends' provider links until each backend's DPU applied a config without it. Then the row is removed, which frees the address. Deleting a service twice changes nothing.
 
@@ -697,7 +699,7 @@ Per endpoint: state, message, `dpus_expected` and `dpus_applied`, and the DPU th
 
 - **Leaf.** One more VLAN list per tray port. The `services` VRF holds one /32 per service address path and one /32 per instance interface in a VPC with an accepted endpoint. A site with 4,000 such interfaces carries 4,000 more /32s in that VRF.
 - **Service links per DPU.** One per VPC and role, on one uplink, up to the length of `vlans`. A VPC that both publishes and consumes on one DPU uses two.
-- **Consumer DPU.** Two rules per instance interface, endpoint and listener, and one prefix-list entry per endpoint. With 32 endpoints of 8 listeners each, an interface takes 512 rules. An ACL holds at most 65,535 rules, and the agent leaves out the rules beyond that and logs it. Nothing grows with the number of services at the site or with the number of consumers of a service.
+- **Consumer DPU.** Two rules per instance interface, endpoint and listener, and one prefix-list entry per endpoint. With 32 endpoints of 8 listeners each, an interface takes 512 rules. An ACL holds at most 65,535 rules. The cap on `max_endpoints_per_vpc` (section 3.1) keeps the worst case, 17 interfaces and 481 endpoints of 8 listeners, within it. Nothing grows with the number of services at the site or with the number of consumers of a service.
 - **Provider DPU.** Two rules per listener, whatever the number of consumers.
 - **Endpoints per VPC.** Capped by `max_endpoints_per_vpc`.
 - **Service.** At most 8 listeners, 64 backends and 256 allowed organizations. The usable backends are also bounded by the leaf's ECMP width for one prefix.
@@ -714,6 +716,7 @@ Per endpoint: state, message, `dpus_expected` and `dpus_applied`, and the DPU th
 7. A service cannot be deleted while it has an endpoint that is not `rejected`, and a VPC cannot be deleted while it has a service or an endpoint.
 8. A released source address is not announced by two DPUs.
 9. Sites without a `[service_links]` section behave as before, and existing FNN tests pass unchanged.
+10. An instance whose DPU has no free service VLAN keeps the VPC's accepted endpoints in `error`, naming the DPU, until the DPU has a link. Core refuses to start with `max_endpoints_per_vpc` above 481.
 
 ## 5. Alternatives Considered
 
@@ -776,4 +779,3 @@ The three placements of the datapath, side by side:
 7. **Consumers without a DPU.** Flat and External VPCs cannot hold an endpoint in v1. Should the [#9840](https://github.com/dsx-ai-factory/infra-controller/pull/9840) contract gain a capability for it, or are the edge DPUs the place?
 8. **ICMP.** The rules match TCP and UDP ports, so ICMP errors addressed to a service address or to a source address are not translated. Is that acceptable for v1 when both links carry the same MTU?
 9. **The leaf's side of a link.** Core picks a link's /31 from a site-wide pool when the link is created, and the leaf has to hold the even address on the matching tray port and VLAN. Should Core pick the /31 from a plan keyed by leaf port, so the leaf can be configured once, or should the leaf be driven from what Core allocated?
-10. **A late instance without a link.** When an instance joins a VPC with endpoints and its DPU has no free service VLAN, or a pool is empty, the instance has no path to the service and Core retries on each config request. Should the instance allocation be refused, or should the endpoint's status show it?
