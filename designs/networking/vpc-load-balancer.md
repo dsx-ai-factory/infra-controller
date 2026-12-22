@@ -2,7 +2,7 @@
 
 ## Software Design Document
 
-Revision history: 0.1 (2026-12-10), first draft. 0.2 (2026-12-11), the NAT gateway's dependency on the interconnect design is stated, a load balancer's state follows its bindings, and fixes from review. 0.3 (2026-12-20), the load balancer is an object of its own, the NAT gateway is rendered on the edge DPUs or on each tray, and a lifecycle section is added. 0.4 (2026-12-21), edge DPUs form groups, a VPC lives on one group, and `edge_max_vpcs_per_dpu` bounds the VPCs on an edge DPU.
+Revision history: 0.1 (2026-12-10), first draft. 0.2 (2026-12-11), the NAT gateway's dependency on the interconnect design is stated, a load balancer's state follows its bindings, and fixes from review. 0.3 (2026-12-20), the load balancer is an object of its own, the NAT gateway is rendered on the edge DPUs or on each tray, and a lifecycle section is added. 0.4 (2026-12-21), edge DPUs form groups, a VPC lives on one group, and `edge_max_vpcs_per_dpu` bounds the VPCs on an edge DPU. 0.5 (2026-12-22), edge DPUs join and leave groups as the interconnect design now describes, a DPU that left the site is waited for until it reports or is fenced, addresses stay out of the egress and link pools, and `internet_routing_profiles` applies.
 
 Statements about current behavior describe `main` at commit `348bb003924d4dca35755f9477054b05b220c8eb`.
 
@@ -170,7 +170,7 @@ The running example, as a `LoadBalancerCreationRequest` (ids shown as plain stri
 }
 ```
 
-The caller supplies the VIP in `address`. It is a single IPv4 host address (/32) and must differ from every public IP, every NAT gateway address and every other load balancer's VIP. An address that another VPC released a short while ago is refused until its hold ends (section 3.6).
+The caller supplies the VIP in `address`. It is a single IPv4 host address (/32) and must differ from every public IP, every NAT gateway address and every other load balancer's VIP, and lie outside `egress_pool` and `link_pool`. An address that another VPC released a short while ago is refused until its hold ends (section 3.6).
 
 A load balancer takes 1 to 8 listeners. Each has a protocol, TCP or UDP, a `port` from 1 to 65535, and a `target_port`. A `target_port` of 0 on create means the same as `port`, and it is always set on read. Within one load balancer a protocol and port appears once, and a protocol and target port appears once.
 
@@ -342,7 +342,7 @@ A read of the `ready` load balancer returns:
 
 A DPU whose last report is older than `edge_report_stale_after` (default 3 minutes) does not change an object's state. A load balancer stays `ready` while another backend's DPU still reports it `ready`. When every DPU that reported it `ready` went quiet, it keeps its state and the message reads "not confirmed since 2026-12-20T10:15:00Z: DPU fm100ds... stopped reporting". The health of a backend on a quiet DPU reads unknown, with the message "its DPU stopped reporting; healthy at 2026-12-20T10:15:00Z".
 
-Delete marks the object and takes it off the DPUs. It reads `deleting` with a message such as "waiting for DPU fm100ds... to drop 203.0.113.40" until every DPU dropped it. Then the row is removed. A DPU that left the site is not waited for. Deleting an object twice changes nothing.
+Delete marks the object and takes it off the DPUs. It reads `deleting` with a message such as "waiting for DPU fm100ds... to drop 203.0.113.40" until every DPU dropped it. Then the row is removed. A DPU that left the site is still waited for, until it reports or the operator records it fenced with `dpu fenced` (section 3.7 of [#10320](https://github.com/dsx-ai-factory/infra-controller/pull/10320)). Deleting an object twice changes nothing.
 
 A released VIP or gateway address is held from other VPCs until every DPU dropped it and `public_address_reuse_delay` (default 5 minutes) has passed since the release. A create in another VPC during the hold is refused with "address 203.0.113.40 was released a short while ago and cannot be taken yet". The same VPC can take the address again at once.
 
@@ -355,6 +355,7 @@ A VPC cannot be deleted while a load balancer or NAT gateway of it exists or is 
 - **One VPC.** Every backend has an interface in the load balancer's VPC and belongs to the VPC's tenant.
 - **Internet links.** Each backend needs an internet link for the VPC, which takes one VLAN from `[tray_internet] vlans` on its DPU and one /31 from `link_pool`. A create or update that finds neither free is refused.
 - **Tray placement.** Without `public_ip_placement = "tray"` and a `[tray_internet]` section, create and update are refused.
+- **Routing profile.** A load balancer or NAT gateway in a VPC whose routing profile is not in `internet_routing_profiles`, or that overrides its route-target imports, is refused. Section 3.5 of the public IP design gives the reason.
 - **Limits.** 8 listeners and 64 backends per load balancer.
 
 ### 3.8 Failure Behavior
@@ -386,7 +387,7 @@ With an `address`, the VPC leaves with one stable address, for example because a
 }
 ```
 
-The address is a single IPv4 host address and must differ from every public IP and every load balancer VIP. The site needs at least one edge DPU. Create assigns the VPC an internet slot on every edge DPU of its group. A VPC that holds no edge slot yet is placed on a group first, and the create is refused with `RESOURCE_EXHAUSTED` when every group is at `edge_max_vpcs_per_dpu` (section 3.10).
+The address is a single IPv4 host address and must differ from every public IP, every other gateway address and every load balancer VIP, and lie outside `egress_pool` and `link_pool`. The site needs at least one edge DPU. Create assigns the VPC an internet slot on every edge DPU of its group. A VPC that holds no edge slot yet is placed on a group first, and the create is refused with `RESOURCE_EXHAUSTED` when every group is at `edge_max_vpcs_per_dpu` (section 3.10).
 
 Without an `address`, egress is distributed: each tray DPU translates its own instance to an egress address the site picks for that DPU and VPC from `[tray_internet] egress_pool`. This needs `public_ip_placement = "tray"` and an `egress_pool`. Without them a request with no address is refused.
 
@@ -455,13 +456,13 @@ address = "198.51.100.1/31"
 gateway = "198.51.100.0"
 ```
 
-**Edge groups.** Each `[[edge_dpus]]` entry has an optional `group`, a name of 1 to 32 letters, digits, `-` or `_`, and `default` when absent. Edge DPUs with the same group back each other up, and a group is typically two edge DPUs. A VPC with an edge service lives on exactly one group: all its edge slots are on that group's edge DPUs, and only they render it. Core chooses the group when the VPC takes its first edge slot. It takes the group with the fewest VPCs among those where every edge DPU carries fewer than `edge_max_vpcs_per_dpu` VPCs and has a free slot of the kind needed, the first by name among equals. The VPC stays on that group until its last edge slot is released. The group is not stored: it is the group of the edge DPUs that hold the VPC's slots.
+**Edge groups.** Each `[[edge_dpus]]` entry has an optional `group`, a name of 1 to 32 letters, digits, `-` or `_`, and `default` when absent. Edge DPUs with the same group back each other up, and a group is typically two edge DPUs. A VPC with an edge service lives on exactly one group: all its edge slots are on that group's edge DPUs, and only they render it. Core chooses the group when the VPC takes its first edge slot. It takes the group with the fewest VPCs among those where every edge DPU carries fewer than `edge_max_vpcs_per_dpu` VPCs and has a free slot of the kind needed, the first by name among equals. The VPC stays on that group until its last edge slot is released. Each slot assignment records the group it was taken in, and the VPC's group is the one on its assignments.
 
 `edge_max_vpcs_per_dpu` is a site setting from 1 to 1000 that bounds the routing instances one edge DPU carries. The default of 20 matches the number of routing instances the DPU software is validated for, and a site whose DPU software is validated for more raises it. When every group has an edge DPU at that number, a create that needs a VPC's first edge slot is refused with `RESOURCE_EXHAUSTED`, and the message says an edge group must be added. When a group has room but one of its edge DPUs has no free slot, the create is refused with `FAILED_PRECONDITION`, "edge DPU fm100ds... has no free internet slot".
 
 A site grows by adding a group: two more edge DPUs with their slots. Existing VPCs do not move. With groups `a` and `b` of two edge DPUs each and `edge_max_vpcs_per_dpu = 20`, the first VPC with an edge service goes to `a`, the second to `b`, and so on. The site carries 40 such VPCs, and the create for the 41st is refused until the operator adds group `c`. A site that sets no `group` has one group, `default`, and every edge DPU carries every VPC with an edge service, up to that number.
 
-Changing the `group` of an edge DPU that holds slots does not move VPCs: they keep the slots they hold, and Core logs a warning at startup. An edge DPU added to an existing group gets slots for a VPC already placed there only when that VPC takes its next edge service, and Core logs a warning at startup that names such DPUs.
+Edge DPUs join and leave groups as section 3.1.1 of the interconnect design ([#10320](https://github.com/dsx-ai-factory/infra-controller/pull/10320)) describes. A DPU added to a group takes slots for the group's VPCs when Core starts. A DPU that leaves keeps its slots until it reports or is fenced. Core refuses to start when a DPU that holds slots is configured under another group.
 
 ### 3.11 API Surface
 
@@ -613,7 +614,6 @@ Per load balancer: the state, the message, and per backend the health and the DP
 
 - A hold-down that delays the announcement of a recovered backend.
 - A preferred edge DPU for a gateway with an address.
-- Core fills the slots of an edge DPU added to a group, for the VPCs already placed on that group.
 - Moving a VPC from one edge group to another.
 - A VPC field that creates and removes the NAT gateway.
 - A dedicated route target for the gateway's default route.
