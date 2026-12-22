@@ -113,6 +113,17 @@ If none of those exist either, the CLI panics with the full enumerated list of
 where it looked. That message is the most reliable troubleshooting aid when a
 setup goes sideways — read it before guessing.
 
+### Unknown ROOT_CA_PATH
+
+If the CLI panics with `Unknown ROOT_CA_PATH`, no server root CA is configured in
+the current shell. The CLI reads it from `--root-ca-path`, the `ROOT_CA_PATH`
+environment variable, or `root_ca_path` in the config file, as listed in
+[TLS options](#tls-options). The error can appear after switching users, for
+example from the operator account that has the site CA configured to `root`,
+because the new shell does not carry the same environment or home-directory
+config file. Return to the configured shell and retry the command, or supply the CA
+with `--root-ca-path`.
+
 ## Logging
 
 `-d` / `--debug` is a repeatable flag controlling the tracing level. The CLI
