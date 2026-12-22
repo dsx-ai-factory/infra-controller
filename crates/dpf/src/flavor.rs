@@ -127,10 +127,17 @@ fn get_default_ovs_defaults_base() -> String {
         "_ovs-vsctl set Open_vSwitch . other_config:max-revalidator=5000\n",
         "_ovs-vsctl remove Open_vSwitch . other_config default-datapath-type || true\n",
 
-        // dpf-ovs.service Requires=openvswitch.service, so restarting it here would have
-        // systemd propagate that deactivation back and SIGTERM this still-running script.
-        // This runs once per boot before any dpdk port exists, so no restart is needed for
-        // these other_config keys to take effect.
+        // ovs-vswitchd reads doca-init, dpdk-max-memzones and hw-offload only at startup, so it must
+        // restart after the writes above and before the DPDK ports below are created. On DPF v30 the
+        // dpu-agent runs this script directly: no unit in its chain requires openvswitch.service, and
+        // rig validation showed the script survives the synchronous restart and the daemon comes back
+        // with offload active.
+        "if systemctl list-unit-files openvswitch-switch.service &>/dev/null; then\n",
+            "systemctl restart openvswitch-switch\n",
+        "elif systemctl list-unit-files openvswitch.service &>/dev/null; then\n",
+            "systemctl restart openvswitch\n",
+        "fi\n",
+
         "_ovs-vsctl --may-exist add-br br-sfc\n",
         "_ovs-vsctl set bridge br-sfc datapath_type=netdev\n",
         "_ovs-vsctl set bridge br-sfc fail_mode=secure\n",
@@ -6617,6 +6624,20 @@ done
                 expect: Yields(true),
             }],
             |(raw, tokens): (String, &[&str])| Ok::<_, ()>(tokens.iter().all(|t| raw.contains(t))),
+        );
+    }
+
+    #[test]
+    fn bf3_ovs_restarts_vswitchd_between_key_writes_and_dpdk_ports() {
+        let raw = get_default_ovs_defaults_base();
+        let position = |needle: &str| raw.lines().position(|l| l.contains(needle));
+        let last_key_write =
+            position("default-datapath-type").expect("default-datapath-type removal present");
+        let restart = position("systemctl restart").expect("service restart present");
+        let first_dpdk_port = position("add-br br-sfc").expect("br-sfc creation present");
+        assert!(
+            last_key_write < restart && restart < first_dpdk_port,
+            "restart must follow the other_config writes and precede DPDK port creation"
         );
     }
 
