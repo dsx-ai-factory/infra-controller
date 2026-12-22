@@ -113,10 +113,17 @@ fn get_default_ovs_defaults_base() -> String {
         "_ovs-vsctl() {\n",
             "ovs-vsctl --no-wait --timeout 15 \"$@\"\n",
         "}\n",
+        // Deletions must wait for ovs-vswitchd: under --no-wait the daemon may coalesce a del-br
+        // with the later add-br and never destroy the old bridge's datapath, so a re-run keeps the
+        // previous runtime state. The wait is bounded by --timeout; a timeout fails the command,
+        // which set -e turns into an aborted script the dpu-agent re-runs on its next attempt.
+        "_ovs-vsctl-del() {\n",
+            "ovs-vsctl --timeout 15 \"$@\"\n",
+        "}\n",
 
         "# Remove default OVS configuration on the DPU and ensure no leftovers on the OVS kernel side\n",
-        "_ovs-vsctl --if-exists del-br ovsbr1\n",
-        "_ovs-vsctl --if-exists del-br ovsbr2\n",
+        "_ovs-vsctl-del --if-exists del-br ovsbr1\n",
+        "_ovs-vsctl-del --if-exists del-br ovsbr2\n",
         "ovs-appctl --timeout 15 dpctl/del-dp system@ovs-system || true\n",
 
         "_ovs-vsctl set Open_vSwitch . other_config:doca-init=true\n",
@@ -150,7 +157,7 @@ fn get_default_ovs_defaults_base() -> String {
         // adding it here lets it carry hbn_uplink too.
         "_ovs-vsctl --may-exist add-port br-sfc p1 -- set Interface p1 type=dpdk mtu_request=9216 external_ids:hbn_uplink=p1_if\n",
         "_ovs-vsctl set Port p1 external_ids:dpf-type=physical\n",
-        "_ovs-vsctl --if-exists del-br br-hbn\n",
+        "_ovs-vsctl-del --if-exists del-br br-hbn\n",
         "_ovs-vsctl --may-exist add-br br-hbn\n",
         "_ovs-vsctl set bridge br-hbn datapath_type=netdev\n",
         "_ovs-vsctl set bridge br-hbn fail_mode=secure\n",
@@ -4346,6 +4353,15 @@ done
 
         assert_eq!(bf3.len(), 15);
         assert_eq!(gb200.len(), 31);
+        for parameters in [&bf3, &gb200] {
+            assert!(
+                parameters
+                    .iter()
+                    .all(|parameter| !parameter.starts_with("HIDE_PORT2_PF")
+                        && !parameter.starts_with("NUM_OF_PF=")),
+                "HIDE_PORT2_PF and NUM_OF_PF must stay absent; they force the single-port topology"
+            );
+        }
         assert_eq!(&gb200[..bf3.len()], expected_gb200_base.as_slice());
         assert_eq!(
             &gb200[bf3.len()..],
@@ -6618,7 +6634,7 @@ done
                         "datapath_type=netdev",
                         "type=dpdk",
                         "mtu_request=9216",
-                        "_ovs-vsctl --if-exists del-br br-hbn\n_ovs-vsctl --may-exist add-br br-hbn",
+                        "_ovs-vsctl-del --if-exists del-br br-hbn\n_ovs-vsctl --may-exist add-br br-hbn",
                     ][..],
                 ),
                 expect: Yields(true),
@@ -6660,6 +6676,15 @@ done
 
             "parameter count" {
                 nv.parameters.as_ref().map(|p| p.len()) == Some(14) => true,
+            }
+
+            "port-hiding parameters stay absent" {
+                nv
+                    .parameters
+                    .as_ref()
+                    .map(|p| p.iter().all(|s| !s.starts_with("HIDE_PORT2_PF")
+                        && !s.starts_with("NUM_OF_PF=")))
+                    == Some(true) => true,
             }
 
             "carries the SRIOV enable flag" {
