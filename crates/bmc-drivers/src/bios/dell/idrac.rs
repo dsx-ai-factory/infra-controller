@@ -288,11 +288,7 @@ where
     }
 
     async fn clear_tpm(&self, cx: &OpCx<'_, B>) -> Result<DriverOutcome, PlatformError> {
-        if cx
-            .current_bios_settings()
-            .await
-            .is_ok_and(|current| tpm_absent(&current))
-        {
+        if tpm_absent(&cx.current_bios_settings().await?) {
             return Ok(DriverOutcome::complete());
         }
         dell::stage_bios_attributes(cx, &tpm_clear().attributes).await
@@ -311,6 +307,7 @@ where
 mod tests {
     use std::collections::BTreeSet;
 
+    use axum::http::{Method, StatusCode};
     use carbide_test_support::value_scenarios;
 
     use super::*;
@@ -575,6 +572,27 @@ mod tests {
             .clear_tpm(&bmc.cx().await)
             .await
             .expect("there is nothing to clear");
+        assert!(bmc.writes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_bios_read_stops_the_tpm_clear_before_any_write() {
+        let bmc = dell::idrac_with_job_service("Disabled")
+            .bios("System.Embedded.1", json!({}), json!({}))
+            .respond(
+                Method::GET,
+                "/redfish/v1/Systems/System.Embedded.1/Bios",
+                StatusCode::SERVICE_UNAVAILABLE,
+                None,
+            )
+            .build()
+            .await;
+
+        let error = IdracBios
+            .clear_tpm(&bmc.cx().await)
+            .await
+            .expect_err("the BIOS read failed");
+        assert!(matches!(error, PlatformError::Bmc { status: 503, .. }));
         assert!(bmc.writes().is_empty());
     }
 
