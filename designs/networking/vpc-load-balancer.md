@@ -419,7 +419,7 @@ flowchart TB
     b1 ~~~ h2
 ```
 
-**With an address.** Every edge DPU in `[[edge_dpus]]` renders the gateway. An edge DPU carries the VPC as the VPC's own routing instance, with the same L3 VNI, importing and exporting only the VPC's own route target. The VPC's internet slot is an uplink sub-interface in that instance toward the border. The edge DPU's `internet_routes`, for example `0.0.0.0/0`, are static routes through the slot and are redistributed into the VPC's EVPN routes, so the VPC's tray DPUs send outside traffic to the edge DPU. On the slot, the edge DPU translates the VPC's private prefixes to the gateway address with ports 1024 to 65535, one rule per source prefix and protocol for TCP, UDP and ICMP. Prefixes of the VPC carved from routable site prefixes leave untranslated. The border routes the gateway address to the edge DPU like a public IP. The gateway address is never the slot's own address.
+**With an address.** Every edge DPU in `[[edge_dpus]]` renders the gateway. An edge DPU carries the VPC as the VPC's own routing instance, with the same L3 VNI, importing and exporting the VPC's own route target. At a site without `[edge_route_target]` a VPC peered with this one imports that target and learns the edge DPU's `internet_routes` with it. With the section the edge DPU exports under the VPC's edge route target, which a peered VPC never imports (section 3.3 of the interconnect design, [#10320](https://github.com/dsx-ai-factory/infra-controller/pull/10320)). The VPC's internet slot is an uplink sub-interface in that instance toward the border. The edge DPU's `internet_routes`, for example `0.0.0.0/0`, are static routes through the slot and are redistributed into the VPC's EVPN routes, so the VPC's tray DPUs send outside traffic to the edge DPU. On the slot, the edge DPU translates the VPC's private prefixes to the gateway address with ports 1024 to 65535, one rule per source prefix and protocol for TCP, UDP and ICMP. Prefixes of the VPC carved from routable site prefixes leave untranslated. The border routes the gateway address to the edge DPU like a public IP. The gateway address is never the slot's own address.
 
 The gateway is `ready` when every edge DPU reported the rules staged.
 
@@ -546,7 +546,7 @@ Each step is its own pull request, touches at most two of the review domains in 
 - **Who announces the VIP.** The backend's DPU announces it, on the internet link only, and never into EVPN. The prefix list on the link permits only that DPU's own public addresses and VIPs.
 - **The health check as a probe.** It targets only the backend's own address in the VPC and the configured port, from the instance's gateway address.
 - **Overlapping VPCs.** Port translation for two VPCs with overlapping address space is never placed on one DPU, and the refusal never names the other VPC, which may belong to another tenant.
-- **Edge DPUs.** They host no tenant. A VPC on an edge DPU imports and exports only its own route target.
+- **Edge DPUs.** They host no tenant. A VPC on an edge DPU imports and exports only its own route target and, at a site with `[edge_route_target]`, its edge route target.
 
 ### 4.2 Observability
 
