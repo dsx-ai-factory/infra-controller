@@ -2278,6 +2278,62 @@ async fn test_dpu_reset(pool: sqlx::PgPool) {
     .await;
 }
 
+/// A predicted host is a host whose hardware Scout has not reported yet, the
+/// usual state while its DPUs are first brought up. Restart must accept its ID,
+/// as it accepts a discovered host's, or a failed reprovision there has no
+/// recovery short of starting over with `Set`.
+#[crate::sqlx_test]
+async fn test_restart_dpu_reprov_by_predicted_host_id(pool: sqlx::PgPool) {
+    let env = create_test_env(pool).await;
+    let host_config = env.managed_host_config();
+    let mh = create_dpu_machine_in_waiting_for_network_install(&env, &host_config).await;
+    assert!(mh.host().id.machine_type().is_predicted_host());
+
+    mh.mark_machine_for_updates().await;
+    mh.host().trigger_dpu_reprovisioning(Mode::Set, false).await;
+    let requested = mh
+        .dpu()
+        .db_machine(&env.pool)
+        .await
+        .reprovision_requested
+        .expect("Set records a reprovision request");
+
+    mh.host()
+        .trigger_dpu_reprovisioning(Mode::Restart, true)
+        .await;
+
+    let restarted = mh
+        .dpu()
+        .db_machine(&env.pool)
+        .await
+        .reprovision_requested
+        .expect("Restart keeps the reprovision request");
+    assert_ne!(
+        restarted.restart_reprovision_requested_at,
+        requested.restart_reprovision_requested_at
+    );
+    assert!(restarted.update_firmware);
+
+    let error = env
+        .api
+        .trigger_dpu_reprovisioning(tonic::Request::new(
+            ::rpc::forge::DpuReprovisioningRequest {
+                dpu_id: None,
+                machine_id: Some(mh.dpu_ids[0].into()),
+                mode: Mode::Restart as i32,
+                initiator: ::rpc::forge::UpdateInitiator::AdminCli as i32,
+                update_firmware: false,
+            },
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert!(
+        error.message().contains("only host_id is accepted"),
+        "{error}"
+    );
+}
+
 #[crate::sqlx_test]
 async fn test_restart_dpu_reprov(pool: sqlx::PgPool) {
     let env = create_test_env(pool).await;
