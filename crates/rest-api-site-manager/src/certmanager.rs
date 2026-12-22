@@ -243,7 +243,10 @@ impl Client {
     /// [`Error::ResponseTooLarge`].
     async fn send(&self, request: reqwest::RequestBuilder) -> Result<Option<Vec<u8>>, Error> {
         let span = tracing::info_span!("cert-manager-client", otel.kind = "client");
+        let mut trace_headers = reqwest::header::HeaderMap::new();
+        span.in_scope(|| trace_propagation::inject_current_context(&mut trace_headers));
         let response = request
+            .headers(trace_headers)
             .send()
             .instrument(span)
             .await
@@ -873,5 +876,154 @@ mod tests {
 
         cancel.cancel();
         serving.await.expect("server task").expect("clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn outbound_requests_propagate_trace_context_from_the_client_span() {
+        use opentelemetry::trace::{TraceContextExt as _, TracerProvider as _};
+        use opentelemetry_sdk::propagation::TraceContextPropagator;
+        use opentelemetry_sdk::trace::{InMemorySpanExporter, Sampler, SdkTracerProvider};
+        use tracing::instrument::WithSubscriber as _;
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        carbide_instrument::testing::keep_callsites_enabled();
+        opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
+
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_sampler(Sampler::AlwaysOn)
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let tracer = provider.tracer("certmanager-trace-propagation-test");
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_subscriber::EnvFilter::new(
+                "nico_rest_site_manager=info",
+            ))
+            .with(tracing_opentelemetry::layer().with_tracer(tracer));
+
+        let received = Arc::new(Mutex::new(Vec::<axum::http::HeaderMap>::new()));
+        let router = axum::Router::new()
+            .route(
+                "/v1/pki/ca/pem",
+                axum::routing::get({
+                    let received = Arc::clone(&received);
+                    move |headers: axum::http::HeaderMap| {
+                        let received = Arc::clone(&received);
+                        async move {
+                            received.lock().expect("lock").push(headers);
+                            (
+                                [(axum::http::header::CONNECTION, "close")],
+                                "-----BEGIN CERTIFICATE-----\nca\n-----END CERTIFICATE-----\n",
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/pki/cloud-cert",
+                axum::routing::post({
+                    let received = Arc::clone(&received);
+                    move |headers: axum::http::HeaderMap| {
+                        let received = Arc::clone(&received);
+                        async move {
+                            received.lock().expect("lock").push(headers);
+                            (
+                                [(axum::http::header::CONNECTION, "close")],
+                                r#"{"key":"k","certificate":"c"}"#,
+                            )
+                        }
+                    }
+                }),
+            );
+
+        let (client, _dir, cancel, serving) = fake_cert_manager(router).await;
+
+        let inbound_trace = "0af7651916cd43dd8448eb211c80319c";
+        let inbound_span = "b7ad6b7169203331";
+        let mut inbound_headers = axum::http::HeaderMap::new();
+        inbound_headers.insert(
+            "traceparent",
+            format!("00-{inbound_trace}-{inbound_span}-01")
+                .parse()
+                .unwrap(),
+        );
+        inbound_headers.insert("tracestate", "vendor1=val1,vendor2=val2".parse().unwrap());
+
+        async {
+            let request_span = tracing::info_span!("request");
+            trace_propagation::set_span_parent_from_headers(&request_span, &inbound_headers);
+            async {
+                client.get_ca().await.expect("get_ca succeeds");
+                client
+                    .issue_certificate("client", "site-uuid", 24)
+                    .await
+                    .expect("issue_certificate succeeds");
+            }
+            .instrument(request_span)
+            .await;
+        }
+        .with_subscriber(subscriber)
+        .await;
+
+        drop(client);
+        cancel.cancel();
+        serving.await.expect("server task").expect("clean shutdown");
+
+        let spans = exporter.get_finished_spans().expect("finished spans");
+        let request_span = spans
+            .iter()
+            .find(|span| span.name == "request")
+            .expect("request span exported");
+        let client_spans: Vec<_> = spans
+            .iter()
+            .filter(|span| span.name == "cert-manager-client")
+            .collect();
+        assert_eq!(client_spans.len(), 2, "expected two client spans");
+
+        let captured = received.lock().expect("lock");
+        assert_eq!(captured.len(), 2, "expected two captured outbound requests");
+        assert_eq!(
+            captured[1]
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("application/json"),
+            "injecting trace headers must preserve existing request headers"
+        );
+
+        let mut matched_span_ids = std::collections::HashSet::new();
+        for headers in captured.iter() {
+            let extracted = trace_propagation::extract_context(headers);
+            let extracted_span = extracted.span();
+            let propagated = extracted_span.span_context();
+            assert_eq!(
+                propagated.trace_id().to_string(),
+                inbound_trace,
+                "outbound traceparent must continue the inbound trace"
+            );
+
+            let client_span = client_spans
+                .iter()
+                .find(|span| span.span_context.span_id() == propagated.span_id())
+                .expect("outbound traceparent must carry a cert-manager-client span id");
+            assert_eq!(
+                client_span.parent_span_id,
+                request_span.span_context.span_id(),
+                "client span must be a child of the request span"
+            );
+            assert!(
+                matched_span_ids.insert(propagated.span_id()),
+                "each outbound request must carry its own cert-manager-client span id"
+            );
+
+            let tracestate = headers
+                .get("tracestate")
+                .expect("outbound request must carry tracestate")
+                .to_str()
+                .expect("utf-8 tracestate");
+            assert!(
+                tracestate.contains("vendor1=val1") && tracestate.contains("vendor2=val2"),
+                "outbound tracestate must preserve inbound entries, got: {tracestate}"
+            );
+        }
     }
 }

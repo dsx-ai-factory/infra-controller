@@ -96,7 +96,9 @@ fn register_counter(
 /// Times a request and counts its answer.
 ///
 /// Install with `Router::route_layer` so unmatched `404` paths are not counted
-/// and cannot inflate the series.
+/// and cannot inflate the series. `405` responses are skipped here because
+/// `Router::route_layer` runs before Axum's `MethodRouter` rejects unknown
+/// verbs, and `http::Method` accepts arbitrary token strings.
 pub(crate) async fn record(
     State(metrics): State<RequestMetrics>,
     request: Request,
@@ -107,7 +109,9 @@ pub(crate) async fn record(
 
     let start = Instant::now();
     let response = next.run(request).await;
-    metrics.observe(&path, method.as_str(), response.status(), start.elapsed());
+    if response.status() != StatusCode::METHOD_NOT_ALLOWED {
+        metrics.observe(&path, method.as_str(), response.status(), start.elapsed());
+    }
     response
 }
 

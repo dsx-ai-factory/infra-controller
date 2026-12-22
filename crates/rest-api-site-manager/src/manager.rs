@@ -57,7 +57,7 @@ pub(crate) async fn run(cli: Cli, cancel: CancellationToken) -> eyre::Result<()>
     let cert_manager = Arc::new(
         certmanager::Client::new(&cli.cert_manager(), cancel.clone())
             .await
-            .wrap_err("connect to Cert Manager")?,
+            .wrap_err("connect to cert manager")?,
     );
 
     let tls_paths = match cli.tls_paths() {
@@ -76,7 +76,7 @@ pub(crate) async fn run(cli: Cli, cancel: CancellationToken) -> eyre::Result<()>
     };
     let kube = Client::try_default()
         .await
-        .wrap_err("build the Kubernetes client")?;
+        .wrap_err("build the kubernetes client")?;
     let sites: Api<_> = Api::namespaced_with(kube, &cli.namespace, &api_resource());
 
     // The default registry carries the `process_*` series a scrape of this
@@ -114,7 +114,7 @@ pub(crate) async fn run(cli: Cli, cancel: CancellationToken) -> eyre::Result<()>
 /// CA is an error rather than a quiet fallback.
 fn site_route_authorizer(config: &authz::Config) -> eyre::Result<Option<Arc<authz::Authorizer>>> {
     let authorizer =
-        authz::Authorizer::new(config).wrap_err("configure Site route authorization")?;
+        authz::Authorizer::new(config).wrap_err("configure site route authorization")?;
 
     let Some(authorizer) = authorizer else {
         tracing::warn!(
@@ -187,10 +187,10 @@ async fn self_issued_tls(
     // reads either of them.
     write_pem(SELF_ISSUED_CERTIFICATE, &certificate.certificate, 0o644)
         .await
-        .wrap_err("write the TLS certificate")?;
+        .wrap_err("write the tls certificate")?;
     write_pem(SELF_ISSUED_KEY, &certificate.key, 0o600)
         .await
-        .wrap_err("write the TLS key")?;
+        .wrap_err("write the tls key")?;
 
     Ok(Some(TlsPaths {
         certificate: SELF_ISSUED_CERTIFICATE.to_string(),

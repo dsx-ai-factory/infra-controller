@@ -541,9 +541,10 @@ async fn rolling_a_site_replaces_its_passcode_and_reopens_the_handshake() {
 async fn a_method_the_site_route_does_not_serve_is_refused() {
     let directory = tempfile::tempdir().expect("a temporary directory");
     let kube = FakeKube::default();
+    let app = app(&kube, directory.path()).await;
 
     let (status, body) = call(
-        app(&kube, directory.path()).await,
+        app.clone(),
         Request::put(format!("/v1/site/{SITE_UUID}"))
             .body(Body::empty())
             .expect("a literal request"),
@@ -552,6 +553,45 @@ async fn a_method_the_site_route_does_not_serve_is_refused() {
 
     assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(body["message"], "Method Not Allowed");
+
+    let custom_method = Method::from_bytes(b"BOGUS").expect("valid RFC 9110 method token");
+    let (bogus_status, _) = call(
+        app.clone(),
+        Request::builder()
+            .method(custom_method)
+            .uri("/healthz")
+            .body(Body::empty())
+            .expect("a literal request"),
+    )
+    .await;
+    assert_eq!(bogus_status, StatusCode::METHOD_NOT_ALLOWED);
+
+    let (ok_status, _) = call(
+        app.clone(),
+        Request::get("/healthz")
+            .body(Body::empty())
+            .expect("a literal request"),
+    )
+    .await;
+    assert_eq!(ok_status, StatusCode::OK);
+
+    let (_, scrape) = call(
+        app,
+        Request::get("/metrics")
+            .body(Body::empty())
+            .expect("a literal request"),
+    )
+    .await;
+    let scrape = scrape.as_str().expect("the scrape is text");
+    assert!(
+        scrape.contains(
+            r#"test_http_requests_total{method="GET",path="/healthz",status_code="200"} 1"#
+        ),
+        "{scrape}"
+    );
+    assert!(!scrape.contains(r#"status_code="405""#), "{scrape}");
+    assert!(!scrape.contains(r#"method="BOGUS""#), "{scrape}");
+    assert!(!scrape.contains(r#"method="PUT""#), "{scrape}");
 }
 
 #[tokio::test]
@@ -849,6 +889,7 @@ async fn a_deadline_timeout_is_counted_and_logged_while_unmatched_paths_are_not_
             .expect("a literal socket address"),
     )));
 
+    carbide_instrument::testing::keep_callsites_enabled();
     let logs = BufferWriter::default();
     let writer = logs.clone();
     let subscriber = tracing_subscriber::registry().with(

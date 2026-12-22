@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 .PHONY: test postgres-up postgres-down ensure-postgres postgres-wait clean check-source-headers fix-source-headers check-command-bundle
-.PHONY: build docker-build docker-build-site-manager docker-build-local
+.PHONY: build ensure-local-registry docker-build docker-build-site-manager docker-build-local
 .PHONY: test-ipam test-site-agent test-site-manager test-workflow test-db test-api test-auth test-common test-cert-manager test-cli-commands test-site-workflow test-cli test-flow test-powershelf-manager test-nvswitch-manager test-proto test-sdk-simple test-mcp migrate core-mock-server-build core-mock-server-start core-mock-server-stop flow-mock-server-build flow-mock-server-start flow-mock-server-stop
 .PHONY: validate-openapi preview-openapi generate-client
 .PHONY: core-proto core-proto-clean core-proto-fetch core-proto-fmt core-protogen flow-proto flow-protogen ipam-protogen tools-build tools-clean
@@ -315,7 +315,7 @@ nico-mcp:
 	go build -o $(INSTALL_DIR)/nico-mcp ./mcp/cmd/nico-mcp
 	@echo "Installed nico-mcp to $(INSTALL_DIR)/nico-mcp"
 
-docker-build:
+ensure-local-registry:
 	@if [ "$(IMAGE_REGISTRY)" = "localhost:5000" ] && ! curl -fsS http://localhost:5000/v2/ >/dev/null 2>&1; then \
 		if docker inspect $(LOCAL_REGISTRY_CONTAINER) >/dev/null 2>&1; then \
 			docker start $(LOCAL_REGISTRY_CONTAINER); \
@@ -323,6 +323,8 @@ docker-build:
 			docker run -d --rm --name $(LOCAL_REGISTRY_CONTAINER) -p 5000:5000 registry:2; \
 		fi; \
 	fi
+
+docker-build: ensure-local-registry
 	@set -e; \
 	for image in $(REST_IMAGES); do \
 		tags=""; \
@@ -339,7 +341,7 @@ docker-build:
 	done
 	$(MAKE) docker-build-site-manager
 
-docker-build-site-manager:
+docker-build-site-manager: ensure-local-registry
 	@set -e; \
 	tags=""; \
 	for arch in $(DOCKER_ARCHES); do \

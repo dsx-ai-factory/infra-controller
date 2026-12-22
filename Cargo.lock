@@ -8337,6 +8337,8 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "logfmt",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "prometheus",
  "rand 0.10.1",
  "rcgen",
@@ -8354,6 +8356,7 @@ dependencies = [
  "tower",
  "trace-propagation",
  "tracing",
+ "tracing-opentelemetry",
  "tracing-subscriber",
 ]
 

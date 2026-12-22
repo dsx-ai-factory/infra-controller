@@ -135,12 +135,16 @@ fn setup_tracing() -> eyre::Result<carbide_instrument::otlp_tracing::Tracing> {
     );
 
     tracing_subscriber::registry()
-        .with(span_layer)
         .with(
             logfmt::layer()
+                .with_trace_context()
                 .with_event_fields([logfmt::EventField::with_default("component", COMPONENT)])
                 .with_filter(log_filter),
         )
+        // Layers run inner-to-outer for all life cycle events,
+        // so installing OTel after logfmt lets span completions read `trace_id`
+        // before OTel removes its span context.
+        .with(span_layer)
         .try_init()?;
 
     tracing.report();
