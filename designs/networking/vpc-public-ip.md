@@ -227,7 +227,7 @@ address = "198.51.100.1/31"
 gateway = "198.51.100.0"
 ```
 
-Each slot is a sub-interface the operator provisions once, with a matching sub-interface on the border. A VPC with a public IP holds one internet slot on every edge DPU, in the VPC's routing instance there. The edge DPU routes `internet_routes` through the slot and exports them to the VPC's other DPUs, so the VPC's hosts send outside traffic to the edge DPU. With `border_asn` set, the edge DPU also peers with the border on the slot. Core checks each slot when it is used: a VLAN from 1 to 4094, a gateway inside the slot's subnet that differs from the slot's address, and no VLAN twice on one uplink.
+Each slot is a sub-interface the operator provisions once, with a matching sub-interface on the border. A VPC with a public IP holds one internet slot on every edge DPU, in the VPC's routing instance there. The edge DPU routes `internet_routes` through the slot and exports them to the VPC's other DPUs, so the VPC's hosts send outside traffic to the edge DPU. The export goes under the VPC's own route target, so a peered VPC learns these routes too, unless the site sets `[edge_route_target]` (section 3.3 of the interconnect design, [#10320](https://github.com/dsx-ai-factory/infra-controller/pull/10320)). With `border_asn` set, the edge DPU also peers with the border on the slot. Core checks each slot when it is used: a VLAN from 1 to 4094, a gateway inside the slot's subnet that differs from the slot's address, and no VLAN twice on one uplink.
 
 `public_address_reuse_delay` and `edge_report_stale_after` are described in sections 3.10 and 3.9.
 
