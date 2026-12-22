@@ -7874,6 +7874,7 @@ esac
             ipv6_interface_config: None,
             vpc_routing_profile: None,
             interface_routing_profile: None,
+            interface_roce_config: None,
             addresses: vec![],
         };
         assert_eq!(admin_interface.svi_ip, None);
@@ -7958,6 +7959,7 @@ esac
                     }],
                 }),
                 interface_routing_profile: None,
+                interface_roce_config: None,
                 addresses: vec![],
             },
             rpc::FlatInterfaceConfig {
@@ -8165,6 +8167,7 @@ esac
                     }],
                 }),
                 interface_routing_profile: None,
+                interface_roce_config: None,
                 addresses: vec![],
             },
         ];
@@ -8930,6 +8933,7 @@ esac
             ipv6_interface_config: None,
             vpc_routing_profile: None,
             interface_routing_profile: None,
+            interface_roce_config: None,
             addresses: vec![
                 rpc::InterfaceAddressConfig {
                     address_family: rpc::AddressFamily::V4.into(),
@@ -8987,6 +8991,7 @@ esac
                 ipv6_interface_config: None,
                 vpc_routing_profile: None,
                 interface_routing_profile: None,
+                interface_roce_config: None,
                 addresses: vec![],
             },
             rpc::FlatInterfaceConfig {
@@ -9016,6 +9021,7 @@ esac
                 ipv6_interface_config: None,
                 vpc_routing_profile: None,
                 interface_routing_profile: None,
+                interface_roce_config: None,
                 addresses: vec![rpc::InterfaceAddressConfig {
                     address_family: rpc::AddressFamily::V6.into(),
                     ip: "2001:db8:185::1".to_string(),

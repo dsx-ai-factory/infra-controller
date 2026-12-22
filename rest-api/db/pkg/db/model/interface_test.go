@@ -77,6 +77,31 @@ func testInterfaceSetupSchema(t *testing.T, dbSession *db.Session) {
 	assert.Nil(t, err)
 }
 
+func TestInterfaceRoceConfig_ToProtoFromProto(t *testing.T) {
+	var nilConfig *InterfaceRoceConfig
+	assert.Nil(t, nilConfig.ToProto())
+
+	dscp := "Dscp"
+	config := &InterfaceRoceConfig{
+		TrustMode:     &dscp,
+		PfcPriorities: []int{3},
+	}
+	protoConfig := config.ToProto()
+	require.NotNil(t, protoConfig)
+	require.NotNil(t, protoConfig.TrustMode)
+	assert.Equal(t, corev1.InstanceInterfaceRoceTrustMode_INSTANCE_INTERFACE_ROCE_TRUST_MODE_DSCP, *protoConfig.TrustMode)
+	assert.Equal(t, []uint32{3}, protoConfig.PfcPriorities)
+
+	var roundTrip InterfaceRoceConfig
+	roundTrip.FromProto(protoConfig)
+	assert.Equal(t, "Dscp", *roundTrip.TrustMode)
+	assert.Equal(t, []int{3}, roundTrip.PfcPriorities)
+
+	roundTrip.FromProto(nil)
+	assert.Nil(t, roundTrip.TrustMode)
+	assert.Nil(t, roundTrip.PfcPriorities)
+}
+
 func TestInterfaceInlineRoutingProfile_ToProtoFromProto(t *testing.T) {
 	var nilProfile *InterfaceInlineRoutingProfile
 	assert.Nil(t, nilProfile.ToProto())

@@ -321,7 +321,6 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 			slogger.Warn().Msg("instance updated more recently than inventory received time, skipping processing")
 			continue
 		}
-
 		if controllerInstance.Config == nil {
 			slogger.Warn().Msg("instance config missing from Site inventory, skipping processing")
 			continue
@@ -705,6 +704,11 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 						inlineRoutingProfile = &cdbm.InterfaceInlineRoutingProfile{}
 						inlineRoutingProfile.FromProto(interfaceConfig.RoutingProfile)
 					}
+					var roceConfig *cdbm.InterfaceRoceConfig
+					if interfaceConfig.RoceConfig != nil {
+						roceConfig = &cdbm.InterfaceRoceConfig{}
+						roceConfig.FromProto(interfaceConfig.RoceConfig)
+					}
 
 					// A VPC selector remains the desired intent; synchronize Core's
 					// resolved prefix IDs from the aligned status.
@@ -750,7 +754,10 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 					if ifc.InlineRoutingProfile != nil && interfaceConfig.RoutingProfile == nil {
 						clearInput.InlineRoutingProfile = true
 					}
-					if clearInput.VpcPrefixID || clearInput.SecondaryVpcPrefixID || clearInput.RequestedIpAddress || clearInput.InlineRoutingProfile {
+					if ifc.RoceConfig != nil && interfaceConfig.RoceConfig == nil {
+						clearInput.RoceConfig = true
+					}
+					if clearInput.VpcPrefixID || clearInput.SecondaryVpcPrefixID || clearInput.RequestedIpAddress || clearInput.InlineRoutingProfile || clearInput.RoceConfig {
 						_, serr := interfaceDAO.Clear(ctx, nil, clearInput)
 						if serr != nil {
 							slogger.Error().Err(serr).Str("Interface ID", ifc.ID.String()).Msg("failed to update Interface in DB")
@@ -774,6 +781,7 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 						VirtualFunctionID:    vfID,
 						RequestedIpAddress:   requestedIpAddress,
 						InlineRoutingProfile: inlineRoutingProfile,
+						RoceConfig:           roceConfig,
 						MacAddress:           macAddress,
 						IpAddresses:          ipAddresses,
 						IPPrefixes:           append([]string{}, interfaceStatus.Prefixes...),
@@ -1942,6 +1950,10 @@ func (mi ManageInstance) createOrUpdateInterfaceFromSite(
 		input.InlineRoutingProfile = &cdbm.InterfaceInlineRoutingProfile{}
 		input.InlineRoutingProfile.FromProto(interfaceConfig.GetRoutingProfile())
 	}
+	if interfaceConfig.GetRoceConfig() != nil {
+		input.RoceConfig = &cdbm.InterfaceRoceConfig{}
+		input.RoceConfig.FromProto(interfaceConfig.GetRoceConfig())
+	}
 
 	// The Site names Subnets by Network Segment ID and VPCs by Controller VPC ID, which are
 	// resolved below. VPC Prefix IDs are shared with the Site.
@@ -2149,6 +2161,7 @@ func (mi ManageInstance) createOrUpdateInterfaceFromSite(
 				VirtualFunctionID:    input.VirtualFunctionID == nil,
 				RequestedIpAddress:   input.RequestedIpAddress == nil,
 				InlineRoutingProfile: input.InlineRoutingProfile == nil,
+				RoceConfig:           input.RoceConfig == nil,
 			})
 			if clearErr != nil {
 				return nil, fmt.Errorf("unable to recover Interface: failed to undelete Interface, DB error: %w", clearErr)
@@ -2166,6 +2179,7 @@ func (mi ManageInstance) createOrUpdateInterfaceFromSite(
 				VirtualFunctionID:    input.VirtualFunctionID,
 				RequestedIpAddress:   input.RequestedIpAddress,
 				InlineRoutingProfile: input.InlineRoutingProfile,
+				RoceConfig:           input.RoceConfig,
 				IpAddresses:          []string{},
 				IPPrefixes:           []string{},
 			})

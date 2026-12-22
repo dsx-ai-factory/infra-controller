@@ -18,6 +18,10 @@
 # The binary is cross-compiled externally using the
 # build-artifacts-container-cross-aarch64 image and copied into this
 # minimal runtime container.
+#
+# RoCE uplink QoS (`mlnx_qos` on p0/p1) uses the DPU host OFED tools in DPF:
+# the nico-dpu-agent DaemonSet sets hostNetwork and mounts host /usr/sbin and
+# /lib into the agent container. Do not rely on a distroless-bundled mlnx_qos.
 
 ARG DEBIAN_IMAGE=debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 # 'dev' provides a busybox shell.

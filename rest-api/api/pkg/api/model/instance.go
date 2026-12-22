@@ -213,6 +213,47 @@ func ValidateInterfaces(ifcs *[]APIInterfaceCreateOrUpdateRequest) error {
 		}
 	}
 
+	if err := validateRoceConfigPortConsistency(*ifcs); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// roceUplinkKey groups Interfaces that share a DPU physical uplink.
+func roceUplinkKey(ifc APIInterfaceCreateOrUpdateRequest) string {
+	if ifc.Device != nil && ifc.DeviceInstance != nil {
+		return fmt.Sprintf("%s/%d", *ifc.Device, *ifc.DeviceInstance)
+	}
+	return "p0"
+}
+
+// validateRoceConfigPortConsistency rejects differing roceConfig on one uplink.
+func validateRoceConfigPortConsistency(ifcs []APIInterfaceCreateOrUpdateRequest) error {
+	type portKey struct {
+		trust APIInterfaceRoceTrustMode
+		pfc   [8]int
+	}
+	byUplink := map[string]portKey{}
+	for _, ifc := range ifcs {
+		if ifc.RoceConfig == nil {
+			continue
+		}
+		key := roceUplinkKey(ifc)
+		desired := portKey{
+			trust: ifc.RoceConfig.EffectiveTrustMode(),
+			pfc:   ifc.RoceConfig.PfcMask(),
+		}
+		if existing, ok := byUplink[key]; ok {
+			if existing != desired {
+				return validation.Errors{
+					"roceConfig": errors.New("Interfaces that share a DPU physical port must use the same trustMode and pfcPriorities"),
+				}
+			}
+			continue
+		}
+		byUplink[key] = desired
+	}
 	return nil
 }
 
@@ -1025,6 +1066,7 @@ func BuildInterfacesForCrossTenantAuthorization(interfaces []APIInterfaceCreateO
 			IsPhysical:           ifc.IsPhysical,
 			RequestedIpAddress:   ifc.IPAddress,
 			InlineRoutingProfile: ifc.InlineRoutingProfile.ToDB(),
+			RoceConfig:           ifc.RoceConfig.ToDB(),
 		}
 
 		switch {

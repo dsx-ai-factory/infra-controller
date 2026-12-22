@@ -1,0 +1,117 @@
+{{- /*
+  HostNetwork helper for uplink RoCE QoS (mlnx_qos on p0/p1). Kept as a separate
+  DaemonSet so the agent pod does not inherit hostNetwork, host OFED mounts, or
+  expose agent/LLDP/init ports on the host (DHCP/OTel pattern).
+*/}}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "nico-dpu-agent.fullname" . }}-roce-qos
+  labels:
+    helm.sh/chart: {{ include "nico-dpu-agent.chart" . }}
+    app.kubernetes.io/name: nico-roce-qos
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: roce-qos
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    {{- with .Values.serviceDaemonSet.labels }}
+      {{- toYaml . | nindent 4 }}
+    {{- end }}
+  annotations:
+    {{- with .Values.serviceDaemonSet.annotations }}
+      {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  {{- with .Values.serviceDaemonSet.updateStrategy }}
+  updateStrategy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nico-roce-qos
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: roce-qos
+  template:
+    metadata:
+      annotations:
+        {{- with .Values.serviceDaemonSet.annotations }}
+          {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        app.kubernetes.io/name: nico-roce-qos
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/component: roce-qos
+        {{- with .Values.serviceDaemonSet.labels }}
+          {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      {{- if not (empty .Values.serviceDaemonSet.nodeSelector) }}
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+              {{- toYaml .Values.serviceDaemonSet.nodeSelector | nindent 12 }}
+      {{- end }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: nico-roce-qos
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          args:
+            - roce-qos-mode
+            - "--socket-path={{ .Values.roce_qos.socket_path }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with .Values.roce_qos.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          env:
+            - name: RUST_BACKTRACE
+              value: "full"
+            - name: RUST_LIB_BACKTRACE
+              value: "0"
+            - name: RUST_LOG
+              value: "info"
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          volumeMounts:
+            - name: roce-qos-socket
+              mountPath: {{ .Values.roce_qos.socket_dir }}
+            - name: host-usr-sbin
+              mountPath: /usr/sbin
+              readOnly: true
+            - name: host-lib
+              mountPath: /lib
+              readOnly: true
+            - name: sys
+              mountPath: /sys
+              readOnly: true
+      volumes:
+        - name: roce-qos-socket
+          hostPath:
+            path: {{ .Values.roce_qos.socket_dir }}
+            type: DirectoryOrCreate
+        - name: host-usr-sbin
+          hostPath:
+            path: /usr/sbin
+            type: Directory
+        - name: host-lib
+          hostPath:
+            path: /lib
+            type: Directory
+        - name: sys
+          hostPath:
+            path: /sys
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

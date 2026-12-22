@@ -1,0 +1,54 @@
+suite: roce-qos hostNetwork helper
+templates:
+  - roce-qos-daemonset.yaml
+tests:
+  - it: should run mlnx_qos apply on the host network with OFED mounts
+    set:
+      image:
+        repository: test
+        tag: test
+    asserts:
+      - equal:
+          path: spec.template.spec.hostNetwork
+          value: true
+      - equal:
+          path: spec.template.spec.dnsPolicy
+          value: ClusterFirstWithHostNet
+      - equal:
+          path: spec.template.spec.containers[0].name
+          value: nico-roce-qos
+      - equal:
+          path: spec.template.spec.containers[0].args[0]
+          value: roce-qos-mode
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--socket-path=/var/run/nico/roce-qos/apply.sock"
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: host-usr-sbin
+            mountPath: /usr/sbin
+            readOnly: true
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: host-lib
+            mountPath: /lib
+            readOnly: true
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: sys
+            mountPath: /sys
+            readOnly: true
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: roce-qos-socket
+            mountPath: /var/run/nico/roce-qos
+      - equal:
+          path: metadata.labels["app.kubernetes.io/name"]
+          value: nico-roce-qos
+      - equal:
+          path: metadata.labels["app.kubernetes.io/component"]
+          value: roce-qos
