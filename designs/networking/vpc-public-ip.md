@@ -2,7 +2,7 @@
 
 ## Software Design Document
 
-Revision history: 0.1 (2026-12-10), first draft. 0.2 (2026-12-11), the DPU observation carries its own version, routing overrides and force-delete are covered, FNN VPCs only, and fixes from review. 0.3 (2026-12-20), the public IP carries its target instance, two placements, internet egress as a NAT gateway, one lifecycle shared with the other edge objects, and the link on one uplink with addresses from a site pool.
+Revision history: 0.1 (2026-12-10), first draft. 0.2 (2026-12-11), the DPU observation carries its own version, routing overrides and force-delete are covered, FNN VPCs only, and fixes from review. 0.3 (2026-12-20), the public IP carries its target instance, two placements, internet egress as a NAT gateway, one lifecycle shared with the other edge objects, and the link on one uplink with addresses from a site pool. 0.4 (2026-12-21), edge DPUs form groups, a VPC lives on one group, and `edge_max_vpcs_per_dpu` bounds the VPCs on an edge DPU.
 
 Statements about current behavior describe `main` at commit `348bb003924d4dca35755f9477054b05b220c8eb`.
 
@@ -11,7 +11,7 @@ Requirement: [#10319](https://github.com/dsx-ai-factory/infra-controller/issues/
 ## Summary
 
 - A `PublicIp` is one public address reserved in one VPC. It can name a target instance, and it then translates 1:1 to that instance's address in the VPC. Without a target it is a reservation.
-- The site chooses where public IPs are translated with `public_ip_placement`. With `edge`, the default, the site's edge DPUs translate them on the VPC's internet slot toward the border. With `tray`, the DPU in front of the target instance translates them on an internet link toward the leaf.
+- The site chooses where public IPs are translated with `public_ip_placement`. With `edge`, the default, the edge DPUs of the VPC's edge group translate them on the VPC's internet slot toward the border. A VPC lives on one group, and an edge DPU carries at most `edge_max_vpcs_per_dpu` VPCs. With `tray`, the DPU in front of the target instance translates them on an internet link toward the leaf.
 - Internet egress for instances without a public IP is a `NatGateway`. A gateway without an address is distributed egress: each tray DPU translates its own instance to an egress address of its own. A gateway with an address, and load balancing, are separate objects described in `vpc-load-balancer.md`.
 - In tray placement the DPU reaches the internet over a VLAN sub-interface of one uplink, in the VPC's VRF, with an eBGP session to an internet VRF on the leaf. The link, the public /32s and the leaf's default never enter the VPC's routes in EVPN, so nothing a host does on the internet is visible to any other DPU.
 - A public IP is `pending`, `ready`, `error` or `deleting`, with a message that gives the reason. It is `ready` when every DPU that renders it reports its rules staged in hardware. A deleted public IP reads `deleting` until those DPUs dropped it. Its address is held from other VPCs until they dropped it and a reuse delay passed.
@@ -43,8 +43,9 @@ Everything is additive. A site with no edge DPUs and no `[tray_internet]` sectio
 - **Public IP.** One public address reserved in one VPC. It outlives its target instance unless it was created with `release_with_instance`.
 - **Target instance.** The instance a public IP translates to. The private side is the IPv4 address of the instance's interface in the VPC, the physical interface first when the instance has several there.
 - **Placement.** Which DPU translates public IPs: `edge` or `tray`.
-- **Edge DPU.** A DPU listed in `[[edge_dpus]]`. It hosts no tenant and carries each VPC that has an edge service in that VPC's own routing instance.
-- **Internet slot.** A VLAN sub-interface of an edge DPU's uplink toward the border, listed in site configuration and assigned to one VPC.
+- **Edge DPU.** A DPU listed in `[[edge_dpus]]`. It hosts no tenant and carries each VPC of its group in that VPC's own routing instance.
+- **Edge group.** The edge DPUs that share a `group` name in `[[edge_dpus]]`, typically two. They back each other up. A VPC with an edge service lives on one group: all its slots are on that group's edge DPUs, and only they render it.
+- **Internet slot.** A VLAN sub-interface of an edge DPU's uplink toward the border, listed in site configuration and assigned to one VPC. A VPC with a public IP in edge placement or a NAT gateway with an address holds one on every edge DPU of its group.
 - **Internet link.** A VLAN sub-interface of a tray DPU's uplink, in the VPC's VRF, with an eBGP session to the leaf's internet VRF. A DPU has one for each VPC of its instance that needs one.
 - **Internet VRF.** A VRF on each tray-facing leaf that holds the internet links of its tray ports and reaches the internet through the site's border.
 - **Egress address.** The address a tray DPU translates its instance to in a VPC with distributed egress, from `[tray_internet] egress_pool`.
@@ -117,13 +118,13 @@ The same `PublicIp` object, rendered in one of two places:
 
 | | Edge placement | Tray placement |
 |---|---|---|
-| Who translates | Every edge DPU in `[[edge_dpus]]`. | The DPU that carries the target instance's physical interface. |
+| Who translates | Every edge DPU of the VPC's edge group. | The DPU that carries the target instance's physical interface. |
 | Where | The VPC's internet slot, in the VPC's routing instance on the edge DPU. | The DPU's internet link for the VPC, in the VPC's VRF. |
 | Path | Host DPU, EVPN, edge DPU, border. The edge DPU exports the slot's routes, such as `0.0.0.0/0`, to the VPC's other DPUs. | Host DPU, leaf, border. |
 | How the address reaches the DPU | The border routes the public pool to the edge DPU's slot. The edge DPU does not announce public IPs. | The DPU announces each public /32 to the leaf over eBGP. |
-| What the site provisions | Edge DPUs, and per edge DPU a list of slots with a matching sub-interface on the border. | An internet VRF on the tray-facing leaves, a VLAN list and a /31 pool. |
-| Limits | One internet slot per VPC on every edge DPU. A VPC that shares address space with another VPC gets no slot. | One link per VPC of the instance, up to the length of `vlans`. |
-| Ready when | Every edge DPU reports the rules staged. | The instance's DPU reports the rules staged. |
+| What the site provisions | Edge DPUs in groups, and per edge DPU a list of slots with a matching sub-interface on the border. | An internet VRF on the tray-facing leaves, a VLAN list and a /31 pool. |
+| Limits | One internet slot per VPC on every edge DPU of its group, and at most `edge_max_vpcs_per_dpu` VPCs on an edge DPU. A VPC that shares address space with another VPC gets no slot. | One link per VPC of the instance, up to the length of `vlans`. |
+| Ready when | Every edge DPU of the VPC's group reports the rules staged. | The instance's DPU reports the rules staged. |
 
 Edge placement needs nothing from the leaves and is the default. Tray placement keeps the translation on the host's own DPU: each DPU holds only its own host's rules, and traffic goes from the host's leaf to the border without crossing another DPU.
 
@@ -178,7 +179,7 @@ flowchart TB
 Each part copies a pattern NICo already has:
 
 - **Objects**: `PublicIp` and `NatGateway` follow the network security group path: model in `api-model`, tables in `api-db`, RPCs in `forge.proto` with `internal_rbac_rules.rs` entries, and admin-cli.
-- **Allocation**: an address comes from `public_ip_pool`, or from the request. A tray internet link takes the DPU's lowest free VLAN of a fixed list and the lowest free /31 of `link_pool`, like service-VPC slots take a fixed slot and a /31 `link_prefix`. An internet slot is taken from the edge DPU's configured list.
+- **Allocation**: an address comes from `public_ip_pool`, or from the request. A tray internet link takes the DPU's lowest free VLAN of a fixed list and the lowest free /31 of `link_pool`, like service-VPC slots take a fixed slot and a /31 `link_prefix`. An internet slot is taken from the configured list of each edge DPU in the VPC's group.
 - **Rendering**: Core adds the DPU's internet links, or on an edge DPU its edge VPCs, to `ManagedHostNetworkConfigResponse`, with a version that identifies them. The agent renders them through NVUE next to the VPC's VRF.
 - **Observation**: the agent reports in `DpuNetworkStatus` the version it applied and one status per object it renders. Core replaces the DPU's previous report with it.
 - **Lifecycle**: one state controller per kind of object, all on the same pattern (section 3.9).
@@ -192,6 +193,7 @@ public_ip_pool = "203.0.113.0/25"
 public_ip_placement = "tray"
 public_address_reuse_delay = "5m"
 edge_report_stale_after = "3m"
+edge_max_vpcs_per_dpu = 20
 
 [tray_internet]
 vlans = [3901, 3902, 3903, 3904]
@@ -218,6 +220,7 @@ Edge placement uses `[[edge_dpus]]`:
 ```toml
 [[edge_dpus]]
 dpu_machine_id = "fm100ds6k1c0p4h3tq9bq8m2l5v7e0r1a3d5g7j9n2s4u6w8y0b2d4f6h8k"
+group = "a"
 internet_routes = ["0.0.0.0/0"]
 
 [[edge_dpus.internet_slots]]
@@ -227,7 +230,15 @@ address = "198.51.100.1/31"
 gateway = "198.51.100.0"
 ```
 
-Each slot is a sub-interface the operator provisions once, with a matching sub-interface on the border. A VPC with a public IP holds one internet slot on every edge DPU, in the VPC's routing instance there. The edge DPU routes `internet_routes` through the slot and exports them to the VPC's other DPUs, so the VPC's hosts send outside traffic to the edge DPU. The export goes under the VPC's own route target, so a peered VPC learns these routes too, unless the site sets `[edge_route_target]` (section 3.3 of the interconnect design, [#10320](https://github.com/dsx-ai-factory/infra-controller/pull/10320)). With `border_asn` set, the edge DPU also peers with the border on the slot. Core checks each slot when it is used: a VLAN from 1 to 4094, a gateway inside the slot's subnet that differs from the slot's address, and no VLAN twice on one uplink.
+Each slot is a sub-interface the operator provisions once, with a matching sub-interface on the border. A VPC with a public IP holds one internet slot on every edge DPU of its group, in the VPC's routing instance there. The edge DPU routes `internet_routes` through the slot and exports them to the VPC's other DPUs, so the VPC's hosts send outside traffic to the edge DPU. The export goes under the VPC's own route target, so a peered VPC learns these routes too, unless the site sets `[edge_route_target]` (section 3.3 of the interconnect design, [#10320](https://github.com/dsx-ai-factory/infra-controller/pull/10320)). With `border_asn` set, the edge DPU also peers with the border on the slot. Core checks each slot when it is used: a VLAN from 1 to 4094, a gateway inside the slot's subnet that differs from the slot's address, and no VLAN twice on one uplink.
+
+**Edge groups.** Each `[[edge_dpus]]` entry has an optional `group`, a name of 1 to 32 letters, digits, `-` or `_`, and `default` when absent. Edge DPUs with the same group back each other up, and a group is typically two edge DPUs. A VPC with an edge service lives on exactly one group: its internet slot and its interconnect slots are on that group's edge DPUs, and only they render it. Core chooses the group when the VPC takes its first edge slot. It takes the group with the fewest VPCs among those where every edge DPU carries fewer than `edge_max_vpcs_per_dpu` VPCs and has a free slot of the kind needed, the first by name among equals. The VPC stays on that group until its last edge slot is released. The group is not stored: it is the group of the edge DPUs that hold the VPC's slots.
+
+`edge_max_vpcs_per_dpu` is a site setting from 1 to 1000 that bounds the routing instances one edge DPU carries. The default of 20 matches the number of routing instances the DPU software is validated for, and a site whose DPU software is validated for more raises it. When every group has an edge DPU at that number, a create that needs a VPC's first edge slot is refused with `RESOURCE_EXHAUSTED`, and the message says an edge group must be added. When a group has room but one of its edge DPUs has no free slot, the create is refused with `FAILED_PRECONDITION`, "edge DPU fm100ds... has no free internet slot".
+
+A site grows by adding a group: two more edge DPUs with their slots. Existing VPCs do not move. With groups `a` and `b` of two edge DPUs each and `edge_max_vpcs_per_dpu = 20`, the first VPC with an edge service goes to `a`, the second to `b`, and so on. The site carries 40 such VPCs, and the create for the 41st is refused until the operator adds group `c`. A site that sets no `group` has one group, `default`, and every edge DPU carries every VPC with an edge service, up to that number.
+
+Changing the `group` of an edge DPU that holds slots does not move VPCs: they keep the slots they hold, and Core logs a warning at startup. An edge DPU added to an existing group gets slots for a VPC already placed there only when that VPC takes its next edge service, and Core logs a warning at startup that names such DPUs.
 
 `public_address_reuse_delay` and `edge_report_stale_after` are described in sections 3.10 and 3.9.
 
@@ -261,7 +272,7 @@ nico-admin-cli public-ip create --vpc-id 9b1d2f6e-4c1a-4d58-9d0e-3f2a7c5b8e10 \
 4. Another public IP holds the address.
 5. Another VPC released the address a short while ago and its hold has not ended (section 3.10).
 6. `release_with_instance` is set without a target.
-7. In edge placement, the site has no edge DPU, an edge DPU has no free internet slot (`FAILED_PRECONDITION`), or the VPC shares address space with another VPC. Every public IP of a VPC needs the VPC's slot, with or without a target.
+7. In edge placement, the site has no edge DPU, an edge DPU of the VPC's group has no free internet slot (`FAILED_PRECONDITION`), the VPC holds no edge slot yet and every edge group is at `edge_max_vpcs_per_dpu` (`RESOURCE_EXHAUSTED`), or the VPC shares address space with another VPC. Every public IP of a VPC needs the VPC's slot, with or without a target.
 
 A public IP without a target is a reservation. It is `pending` with the message "not attached to an instance", for as long as the tenant keeps it.
 
@@ -289,7 +300,7 @@ When an instance is deleted, the public IPs created with `release_with_instance`
 nico-admin-cli nat-gateway create --vpc-id 9b1d2f6e-4c1a-4d58-9d0e-3f2a7c5b8e10
 ```
 
-Egress for instances without a public IP is a `NatGateway`. A VPC has at most one. A gateway created without an `address` is distributed egress: the DPU that carries the physical interface of each instance in the VPC translates that instance to an egress address of its own, with ports translated. It needs tray placement and `[tray_internet] egress_pool`, and Core refuses it otherwise. A gateway with an address translates the whole VPC to that address on the edge DPUs, and `vpc-load-balancer.md` covers it.
+Egress for instances without a public IP is a `NatGateway`. A VPC has at most one. A gateway created without an `address` is distributed egress: the DPU that carries the physical interface of each instance in the VPC translates that instance to an egress address of its own, with ports translated. It needs tray placement and `[tray_internet] egress_pool`, and Core refuses it otherwise. A gateway with an address translates the whole VPC to that address on the edge DPUs of the VPC's group, and `vpc-load-balancer.md` covers it.
 
 Core keeps each DPU's egress addresses in step with the VPCs of its instance every time the DPU asks for its network config, so gateways and instances can come and go in any order. For each VPC of the instance with distributed egress, the DPU gets an internet link, if it has none for that VPC, and the lowest free address of `egress_pool`. When the gateway is deleted or the instance leaves the VPC, the address is taken back and put on hold (section 3.10).
 
@@ -423,11 +434,11 @@ Outbound from db-1, with no public IP:
 3. Rule 60000 rewrites the source to `203.0.113.129` and a port from 1024 to 65535, and HBN records the translation.
 4. The reply arrives at the leaf for `203.0.113.129`, which only db-1's DPU announces, and HBN reverses the translation.
 
-In edge placement, the same public IP is rule 1 on the VPC's internet slot on every edge DPU. The border routes `203.0.113.25` to an edge DPU's slot, the edge DPU rewrites the destination and sends the packet to bastion-1's DPU over EVPN in the VPC's routing instance. The reply follows the slot route the edge DPU exported, back to an edge DPU, which rewrites the source.
+In edge placement, the same public IP is rule 1 on the VPC's internet slot on every edge DPU of the VPC's group. The border routes `203.0.113.25` to an edge DPU's slot, the edge DPU rewrites the destination and sends the packet to bastion-1's DPU over EVPN in the VPC's routing instance. The reply follows the slot route the edge DPU exported, back to an edge DPU, which rewrites the source.
 
 ### 3.8 Network Config and Status
 
-Core adds three things to `ManagedHostNetworkConfigResponse`: `edge_vpcs`, the VPCs an edge DPU carries; `tray_internet_links`, the links a tray DPU renders for its own instance; and `edge_config_version`, which identifies whichever of the two the DPU has.
+Core adds three things to `ManagedHostNetworkConfigResponse`: `edge_vpcs`, the VPCs an edge DPU carries, which are VPCs of its group only; `tray_internet_links`, the links a tray DPU renders for its own instance; and `edge_config_version`, which identifies whichever of the two the DPU has.
 
 ```protobuf
 message TrayInternetLink {
@@ -505,7 +516,7 @@ flowchart TB
     deleting -->|"every DPU dropped<br/>the address"| gone(["row removed"])
 ```
 
-A DPU reports the version it applied and a status per object. A public IP is `ready` when every DPU that has to render it reported it `ready`: every edge DPU in edge placement, the target instance's DPU in tray placement. An error from any of them wins. The leaf session does not gate `ready`: a leaf or border outage is not a configuration problem.
+A DPU reports the version it applied and a status per object. A public IP is `ready` when every DPU that has to render it reported it `ready`: every edge DPU of the VPC's group in edge placement, the target instance's DPU in tray placement. An error from any of them wins. Edge DPUs of other groups do not render the VPC and are not waited for, and a change to a VPC in one group does not change the edge config or its version on an edge DPU of another group. The leaf session does not gate `ready`: a leaf or border outage is not a configuration problem.
 
 What the tenant reads in `status`:
 
@@ -525,7 +536,7 @@ A VPC cannot be deleted while a public IP, NAT gateway or other edge object of i
 
 ### 3.10 Release and Address Reuse
 
-Deleting a public IP, or taking an egress address off a link, frees the address in Core at once, while a DPU can still translate and announce it. A hold keeps the address away from other VPCs. The hold records the DPUs that rendered the address: the target instance's DPU for the VPC in tray placement, and the edge DPUs with an internet slot of the VPC. A DPU leaves the hold when it reports having applied a config without the address. The hold ends when no DPU is left on it and `public_address_reuse_delay` (default 5 minutes) has passed since the release.
+Deleting a public IP, or taking an egress address off a link, frees the address in Core at once, while a DPU can still translate and announce it. A hold keeps the address away from other VPCs. The hold records the DPUs that rendered the address: the target instance's DPU for the VPC in tray placement, and the edge DPUs with an internet slot of the VPC, which are those of its group. A DPU leaves the hold when it reports having applied a config without the address. The hold ends when no DPU is left on it and `public_address_reuse_delay` (default 5 minutes) has passed since the release.
 
 While the hold lasts:
 
@@ -548,7 +559,9 @@ On instance delete, Core frees the instance's links and deletes the public IPs c
 | Public pool empty | Creating a public IP without an address is refused with `RESOURCE_EXHAUSTED`. |
 | No free VLAN on the DPU, or `link_pool` empty | Creating a public IP with that target is refused with `FAILED_PRECONDITION`. |
 | No egress address or link left for a DPU | The VPC's NAT gateway reads `error` and names the DPU. Core tries again with the DPU's next config request. |
-| Edge DPU has no free internet slot | In edge placement, creating a public IP in a VPC that has no slot yet is refused with `FAILED_PRECONDITION`. |
+| An edge DPU of the VPC's group has no free internet slot | In edge placement, creating a public IP in a VPC that has no slot yet is refused with `FAILED_PRECONDITION`. |
+| Every edge group is at `edge_max_vpcs_per_dpu` | In edge placement, creating a public IP in a VPC that holds no edge slot is refused with `RESOURCE_EXHAUSTED` until an edge group is added. VPCs already placed are unaffected. |
+| One edge DPU of a group fails | The other edge DPU of the group keeps translating the group's VPCs. VPCs of other groups are unaffected. |
 
 ### 3.12 Routable Site Prefixes
 
@@ -613,11 +626,12 @@ Each check belongs to the milestone that introduces the behavior:
 - **V6.** A rule set HBN refuses puts the DPU's public IPs in `error`, and the refused rules leave the DPU.
 - **V7.** A deleted public IP reads `deleting` until its DPU dropped the address, and another VPC cannot take the address before the hold ends.
 - **V8.** Public IPs in two VPCs of one instance translate independently on their own links.
-- **V9.** In edge placement, a public IP is reachable through every edge DPU, and is `ready` only when all of them report it.
+- **V9.** In edge placement, a public IP is reachable through every edge DPU of its VPC's group, and is `ready` only when all of them report it.
+- **V10.** With two edge groups, a VPC is rendered only on the edge DPUs of its group, and a change to it leaves the edge config version of the other group's DPUs unchanged.
 
 ### 3.15 Compatibility and Migration
 
-Migrations add the `public_ips`, `tray_internet_links`, `edge_slot_assignments` and `public_address_holds` tables. The `nat_gateways` table comes with `vpc-load-balancer.md`. The network config and status fields are optional. An agent that does not know them renders no link and reports no version, so the public IPs on its DPU stay `pending`. `public_ip_pool`, `[tray_internet]` and `[[edge_dpus]]` are optional configuration. [#9796](https://github.com/dsx-ai-factory/infra-controller/pull/9796), already merged, is the only prerequisite in the DPU flavor.
+Migrations add the `public_ips`, `tray_internet_links`, `edge_slot_assignments` and `public_address_holds` tables. The `nat_gateways` table comes with `vpc-load-balancer.md`. The network config and status fields are optional. An agent that does not know them renders no link and reports no version, so the public IPs on its DPU stay `pending`. `public_ip_pool`, `[tray_internet]` and `[[edge_dpus]]` are optional configuration, and so are `group` and `edge_max_vpcs_per_dpu`: a site that sets no `group` has one group, `default`. [#9796](https://github.com/dsx-ai-factory/infra-controller/pull/9796), already merged, is the only prerequisite in the DPU flavor.
 
 ### 3.16 Implementation Milestones
 
@@ -626,9 +640,9 @@ Each step is its own pull request, touches at most two of the review domains in 
 1. This document.
 2. Schema: public IP, internet link, slot assignment and address hold tables.
 3. Core: `PublicIp`, pool allocation, RPCs, RBAC and admin-cli.
-4. Core: site configuration, placement, slot and link allocation, and the network config fields.
+4. Core: site configuration, placement, edge groups, slot and link allocation, and the network config fields.
 5. Agent: the link, its rules, session, announcements and EVPN exclusion, and the status report, with golden files under `crates/agent/templates/tests` like the existing FNN renderings. Checks V1, V4, V5, V6, V8.
-6. Core: the shared lifecycle, address holds and reuse delay. Checks V7, V9.
+6. Core: the shared lifecycle, address holds and reuse delay. Checks V7, V9, V10.
 7. Agent and Core: distributed egress on the tray link (the `NatGateway` object is milestone 2 of `vpc-load-balancer.md`). Checks V2, V3.
 
 ## 4. Technical Considerations
@@ -655,7 +669,7 @@ Per public IP and NAT gateway: the state and the message, which names the DPU an
 - Rules per DPU: two per public IP and three per VPC with distributed egress. A tray DPU carries only its own instance's rules, so nothing on it grows with the size of the site. Rule indexes stay below 65535, the highest NVUE accepts.
 - Egress addresses: one per tray DPU and VPC with distributed egress. About 4,000 hosts in one such VPC need a /20 of egress space.
 - The leaf holds one /32 per public IP and per egress address on its ports.
-- Edge placement: every edge DPU carries every public IP of the site, and a VPC with a public IP takes one internet slot on each.
+- Edge placement: an edge DPU carries at most `edge_max_vpcs_per_dpu` routing instances for edge VPCs, and every public IP of those VPCs. The site's edge VPC capacity is `edge_max_vpcs_per_dpu` times the number of groups. A VPC with a public IP takes one internet slot on each edge DPU of its group, so the slots of an edge DPU need only cover the VPCs of one group.
 
 ### 4.4 Acceptance Criteria
 
@@ -667,6 +681,7 @@ Per public IP and NAT gateway: the state and the message, which names the DPU an
 6. Deleting an instance frees its links and deletes the public IPs created with `release_with_instance`.
 7. A VPC with a public IP or NAT gateway cannot be deleted.
 8. Sites without a public pool, edge DPUs or `[tray_internet]` behave as before, and existing FNN tests pass unchanged.
+9. In edge placement at a site with two edge groups, VPCs that take their first edge service are placed on the groups alternately, and only the edge DPUs of a VPC's group render its public IPs. When every group is at `edge_max_vpcs_per_dpu`, a create for a further VPC is refused with `RESOURCE_EXHAUSTED`.
 
 ## 5. Alternatives Considered
 
@@ -676,7 +691,7 @@ Per public IP and NAT gateway: the state and the message, which names the DPU an
 
 **A separate attachment object between the public IP and the instance.** It would let an address move without being deleted. The public IP carries `target_instance_id` itself, so there is one object to create, read and delete, and a move is a delete and a create in the same VPC.
 
-**Only edge placement, or only tray placement.** Edge placement works on any site with edge DPUs and asks nothing of the leaves, but every public IP of the site crosses the edge DPUs. Tray placement keeps translation on the host's DPU, but needs an internet VRF on every tray-facing leaf. The site chooses.
+**Only edge placement, or only tray placement.** Edge placement works on any site with edge DPUs and asks nothing of the leaves, but every public IP of the site crosses an edge group. Tray placement keeps translation on the host's DPU, but needs an internet VRF on every tray-facing leaf. The site chooses.
 
 **Expose raw NAT rules on the internet link.** The smallest API, but every rule would need the same checks as a public IP to keep tenants from translating addresses they do not own, and conflicts between rules would be the tenant's problem.
 
@@ -695,7 +710,7 @@ Per public IP and NAT gateway: the state and the message, which names the DPU an
 - **[#9307](https://github.com/dsx-ai-factory/infra-controller/pull/9307) and `SitePrefixRoutingScope`.** Not needed for public IPs (section 3.12).
 - **Service-VPC slots.** The precedent for a fixed per-DPU inventory and /31 link prefixes.
 - **VPC load balancers and the NAT gateway with an address (`vpc-load-balancer.md`).** A load balancer is rendered on the internet link of each backend's DPU, next to that DPU's public IPs, and shares the address hold and the lifecycle described here.
-- **VPC interconnect.** Interconnect attachments hold interconnect slots on the edge DPUs and follow the same lifecycle.
+- **VPC interconnect.** Interconnect attachments hold interconnect slots on the edge DPUs of the same group as the VPC's internet slot, and follow the same lifecycle.
 
 ## 7. Open Questions
 
@@ -724,3 +739,5 @@ Per public IP and NAT gateway: the state and the message, which names the DPU an
 - An operator action that releases an address held by a DPU that never reports.
 - REST endpoints under `/v2` for public IPs and NAT gateways.
 - Metrics for public IPs not `ready`, time to `ready` and pool use.
+- Core fills the slots of an edge DPU added to a group, for the VPCs already placed on that group.
+- Moving a VPC from one edge group to another.
