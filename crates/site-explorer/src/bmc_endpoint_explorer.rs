@@ -409,12 +409,19 @@ impl EndpointExplorer for BmcEndpointExplorer {
             }
         };
         // The service-root read carries no credential, so a 401 or 403 there
-        // spends no login attempt. It still gets the same retry allowance as a
-        // credentialed rejection, rather than latching AvoidLockout at once.
+        // spends no login attempt, and it gets the same retry allowance as a
+        // credentialed rejection rather than latching AvoidLockout at once. A
+        // power shelf is the exception: after a rejected service root, its
+        // vendor is read from the chassis with credentials, so a rejection there
+        // still latches on the first failure, as it did before.
+        let vendor_probe_uses_credentials = matches!(expected, Some(ExpectedEntity::PowerShelf(_)));
         let (vendor, product) = self
             .resolve_redfish_vendor(bmc_ip_address, bmc_mac_address, expected, planned_root)
             .await
             .map_err(|error| {
+                if vendor_probe_uses_credentials {
+                    return error;
+                }
                 retry_unauthorized(
                     error,
                     last_exploration_error,
@@ -1488,6 +1495,61 @@ mod tests {
                 "{status}"
             );
         }
+    }
+
+    /// A power shelf whose service root rejects the anonymous read has its
+    /// vendor read from the chassis with credentials. A rejection there must not
+    /// earn retries that would repeat those credentialed requests, so it is
+    /// `Unauthorized` at once and the next exploration avoids the BMC.
+    #[tokio::test]
+    async fn power_shelf_service_root_rejection_latches_at_once() {
+        let test_meter = TestMeter::default();
+        let sim = Arc::new(RedfishSim::default());
+        sim.set_service_root_status(Some(http::StatusCode::UNAUTHORIZED));
+        let explorer = explorer_with_redfish_sim(
+            sim,
+            Arc::default(),
+            None,
+            carbide_instrument::Instrumentation::new(test_meter.meter()),
+        );
+        let bmc_mac_address = "02:00:00:00:00:01".parse().unwrap();
+        let interface = MachineInterfaceSnapshot::mock_with_mac(bmc_mac_address);
+        let bmc_ip_address: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let expected = ExpectedEntity::PowerShelf(ExpectedPowerShelf {
+            bmc_mac_address,
+            bmc_username: "root".to_string(),
+            bmc_password: "factory_password".to_string(),
+            ..Default::default()
+        });
+        let planned_root =
+            PlannedBmcRootCredentials::from_pointee(Ok(Credentials::new("root", "rejected")));
+        let explore = async |last: Option<&EndpointExplorationError>| {
+            explorer
+                .explore_endpoint(
+                    bmc_ip_address,
+                    &interface,
+                    Some(&expected),
+                    last,
+                    None,
+                    IpAddressFamily::Ipv4,
+                    EndpointCredentials::Periodic(PeriodicEndpointCredentials {
+                        planned_root: Some(&planned_root),
+                        load_sitewide: Box::new(|| panic!("credential setup must not start")),
+                    }),
+                )
+                .await
+                .unwrap_err()
+        };
+
+        let error = explore(None).await;
+        assert!(
+            matches!(&error, EndpointExplorationError::Unauthorized { .. }),
+            "{error:?}"
+        );
+        assert_eq!(
+            explore(Some(&error)).await,
+            EndpointExplorationError::AvoidLockout
+        );
     }
 
     async fn explore_router_in_default_mode(
