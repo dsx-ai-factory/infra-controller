@@ -89,10 +89,14 @@ with your network team before filling in the site values below.
 
 DOCA Platform Framework (DPF) provisions DPUs on managed hosts. The presence or
 absence of DPUs on the site controller nodes does not change the installer
-default. If you use DPF, set `NICO_DPF_DPU_INTERFACE` to the site controller
-interface on which keepalived advertises the DPU cluster VIP. Set
-`NICO_DPF_DPU_CLUSTER_VIP` to an unused IPv4 address reachable from the
-managed-host DPUs.
+default. If you use DPF, choose a DPU cluster mode. For a Kamaji DPU cluster,
+set `NICO_DPF_DPU_INTERFACE` to the site controller interface on which
+keepalived advertises the DPU cluster VIP, and set `NICO_DPF_DPU_CLUSTER_VIP`
+to an unused IPv4 address reachable from the managed-host DPUs. For an
+[existing DPU cluster](../manuals/dpf.md#33b-existing-cluster), set
+`NICO_DPF_EXISTING_CLUSTER_KUBECONFIG` to its admin kubeconfig instead of the
+interface and VIP. Both modes need resolver input, described in
+[Validate Configuration](#3j-validate-configuration).
 
 If the deployment does not use DPF, pass `--skip-dpf` to both standalone
 `preflight.sh` and `setup.sh`, or set `NICO_SKIP_DPF=true` or
@@ -100,7 +104,9 @@ If the deployment does not use DPF, pass `--skip-dpf` to both standalone
 `NICO_SKIP_DPF=true` overrides `NICO_INSTALL_DPF=true`. The flags
 `--skip-dpf` and `--install-dpf` override the environment. If you pass both,
 the last one wins. Without an opt-out, DPF is enabled and preflight reports
-missing interface or VIP values as errors, even with `--skip-core --skip-rest`.
+missing interface or VIP values as errors unless
+`NICO_DPF_EXISTING_CLUSTER_KUBECONFIG` is set, even with
+`--skip-core --skip-rest`.
 Skipping DPF removes those requirements and skips the operator install. For a
 non-DPF deployment, make sure the effective Core configuration also disables
 DPF. Setup respects an explicit `dpf.enabled` setting in supplied values and
@@ -480,7 +486,7 @@ The resolved UUID is used as the Temporal namespace for the site and as the `CLU
 
 ### 3j. Validate Configuration
 
-On a DPF site, configure the resolvers for the DPU cluster CoreDNS before you run preflight. The shipped Kea `nameservers` value is empty, and preflight reports an error when it finds no resolver. This value is also the DNS resolver that DHCP gives to DPUs. Use the VIP of Unbound or another recursive resolver. Set the value in `helm-prereqs/values/nico-core.yaml` as a quoted string, with your resolver addresses in place of the example values:
+On a DPF site, configure the resolvers before you run preflight. Setup needs them in both DPU cluster modes. The shipped Kea `nameservers` value is empty, and preflight reports an error when it finds no resolver. This value is also the DNS resolver that DHCP gives to DPUs. Use the VIP of Unbound or another recursive resolver. Set the value in `helm-prereqs/values/nico-core.yaml` as a quoted string, with your resolver addresses in place of the example values:
 
 ```yaml
 nico-dhcp:
@@ -492,7 +498,7 @@ nico-dhcp:
 
 To use other resolvers for the DPU cluster CoreDNS, export `NICO_DPF_COREDNS_UPSTREAM` in the shell that runs preflight and `setup.sh`. The variable does not change the value that DHCP gives to DPUs.
 
-With either setting, each resolver must be reachable from the DPU cluster CoreDNS, which runs in the host cluster, and serve `.forge`.
+For a Kamaji DPU cluster, each resolver must be reachable from the DPU cluster CoreDNS, which runs in the host cluster, and serve `.forge`. An existing DPU cluster uses its own DNS, which must resolve `.forge` names.
 
 Run the pre-flight check to catch issues before deployment:
 
