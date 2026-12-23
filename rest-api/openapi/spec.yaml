@@ -24378,7 +24378,7 @@ components:
     MachineValidationTestCreateRequest:
       type: object
       title: MachineValidationTestCreateRequest
-      description: Request to register a Machine validation plugin. Include `plugin` and omit `command`, `args`, `containerImgName`, `isExecuteInHost`, `containerArgs`, and `isEnabled`.
+      description: Request to register a Machine validation plugin. Core requires `plugin` for new registrations. Omit the legacy fields `command`, `args`, `containerImgName`, `isExecuteInHost`, `containerArgs`, and `isEnabled`.
       examples:
         - name: basic-machine-validation
           description: DCGM diagnostics level 3
@@ -24414,10 +24414,10 @@ components:
           description: Name of the validation test. Registering a plugin with an existing plugin test name creates the next revision of that test.
         command:
           type: string
-          description: Command run by a test without a plugin. Required without `plugin` and must be omitted with it.
+          description: Legacy field; omit it. Core requires `plugin` for new registrations.
         args:
           type: string
-          description: Arguments supplied to the command. Required without `plugin` and must be omitted with it.
+          description: Legacy field; omit it. Core requires `plugin` for new registrations.
         description:
           type:
             - string
@@ -24432,17 +24432,17 @@ components:
           type:
             - string
             - 'null'
-          description: Container image for a test without a plugin. Must be omitted with `plugin`.
+          description: Legacy field; omit it. Core requires `plugin` for new registrations.
         isExecuteInHost:
           type:
             - boolean
             - 'null'
-          description: Whether a containerized test without a plugin runs its command in the host. Must be omitted with `plugin`.
+          description: Legacy field; omit it. Core requires `plugin` for new registrations.
         containerArgs:
           type:
             - string
             - 'null'
-          description: Container arguments for a test without a plugin. Must be omitted with `plugin`.
+          description: Legacy field; omit it. Core requires `plugin` for new registrations.
         extraErrFile:
           type:
             - string
@@ -24493,7 +24493,7 @@ components:
           type:
             - boolean
             - 'null'
-          description: Whether a test without a plugin is enabled. Must be omitted with `plugin`; enable a plugin revision after it is verified.
+          description: Legacy field; omit it. Enable a plugin revision after it is verified.
         plugin:
           oneOf:
             - $ref: '#/components/schemas/MachineValidationPlugin'

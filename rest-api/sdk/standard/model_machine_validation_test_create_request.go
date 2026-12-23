@@ -22,25 +22,25 @@ import (
 // checks if the MachineValidationTestCreateRequest type satisfies the MappedNullable interface at compile time
 var _ MappedNullable = &MachineValidationTestCreateRequest{}
 
-// MachineValidationTestCreateRequest Request to register a Machine validation plugin. Include `plugin` and omit `command`, `args`, `containerImgName`, `isExecuteInHost`, `containerArgs`, and `isEnabled`.
+// MachineValidationTestCreateRequest Request to register a Machine validation plugin. Core requires `plugin` for new registrations. Omit the legacy fields `command`, `args`, `containerImgName`, `isExecuteInHost`, `containerArgs`, and `isEnabled`.
 type MachineValidationTestCreateRequest struct {
 	// ID of the Site that runs the validation test.
 	SiteId string `json:"siteId"`
 	// Name of the validation test. Registering a plugin with an existing plugin test name creates the next revision of that test.
 	Name string `json:"name"`
-	// Command run by a test without a plugin. Required without `plugin` and must be omitted with it.
+	// Legacy field; omit it. Core requires `plugin` for new registrations.
 	Command *string `json:"command,omitempty"`
-	// Arguments supplied to the command. Required without `plugin` and must be omitted with it.
+	// Legacy field; omit it. Core requires `plugin` for new registrations.
 	Args *string `json:"args,omitempty"`
 	// Description of the validation test.
 	Description NullableString `json:"description,omitempty"`
 	// Contexts in which the validation test runs.
 	Contexts []string `json:"contexts,omitempty"`
-	// Container image for a test without a plugin. Must be omitted with `plugin`.
+	// Legacy field; omit it. Core requires `plugin` for new registrations.
 	ContainerImgName NullableString `json:"containerImgName,omitempty"`
-	// Whether a containerized test without a plugin runs its command in the host. Must be omitted with `plugin`.
+	// Legacy field; omit it. Core requires `plugin` for new registrations.
 	IsExecuteInHost NullableBool `json:"isExecuteInHost,omitempty"`
-	// Container arguments for a test without a plugin. Must be omitted with `plugin`.
+	// Legacy field; omit it. Core requires `plugin` for new registrations.
 	ContainerArgs NullableString `json:"containerArgs,omitempty"`
 	// File that receives additional error output from the test.
 	ExtraErrFile NullableString `json:"extraErrFile,omitempty"`
@@ -60,7 +60,7 @@ type MachineValidationTestCreateRequest struct {
 	CustomTags []string `json:"customTags,omitempty"`
 	// System components exercised by the validation test.
 	Components []string `json:"components,omitempty"`
-	// Whether a test without a plugin is enabled. Must be omitted with `plugin`; enable a plugin revision after it is verified.
+	// Legacy field; omit it. Enable a plugin revision after it is verified.
 	IsEnabled NullableBool                    `json:"isEnabled,omitempty"`
 	Plugin    NullableMachineValidationPlugin `json:"plugin,omitempty"`
 }
