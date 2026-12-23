@@ -205,6 +205,35 @@ if kubectl get namespace dpf-operator-system &>/dev/null; then
             -o jsonpath='{range .items[*]}{.metadata.namespace}{"\t"}{.metadata.name}{"\n"}{end}' 2>/dev/null)
     done
 
+    _tab=$'\t'
+    _kubeconfig_secret="carbide-dpf-cluster-existing-kubeconfig"
+    if ! _secret_owner="$(kubectl get secret "${_kubeconfig_secret}" \
+            -n dpf-operator-system --ignore-not-found -o json | \
+        jq -r 'if .metadata.labels["app.kubernetes.io/managed-by"] == "helm-prereqs"
+            then "setup.sh\t" + .metadata.uid + "\t" + .metadata.resourceVersion
+            else "other" end')"; then
+        echo "WARNING: could not inspect Secret dpf-operator-system/${_kubeconfig_secret} — if setup.sh stored the DPU cluster admin kubeconfig there, delete it by hand"
+    elif [[ "${_secret_owner}" == "other" ]]; then
+        if [[ "${_KEEP_DPF_NS}" == "true" ]]; then
+            echo "Leaving Secret dpf-operator-system/${_kubeconfig_secret} in place: setup.sh did not create it."
+        fi
+    elif [[ -n "${_secret_owner}" ]]; then
+        _secret_uid="${_secret_owner#*"${_tab}"}"
+        _secret_version="${_secret_uid#*"${_tab}"}"
+        _secret_uid="${_secret_uid%%"${_tab}"*}"
+        _err_file="$(mktemp -t nico-dpf-kubeconfig.XXXXXX)"
+        if printf '{"kind":"DeleteOptions","apiVersion":"v1","preconditions":{"uid":"%s","resourceVersion":"%s"}}' \
+                "${_secret_uid}" "${_secret_version}" | \
+            kubectl delete --raw "/api/v1/namespaces/dpf-operator-system/secrets/${_kubeconfig_secret}" \
+                -f - >/dev/null 2>"${_err_file}"; then
+            echo "Deleted Secret dpf-operator-system/${_kubeconfig_secret}, which setup.sh created."
+        else
+            _reason="$(sed -n -E 's/^Error from server \(([A-Za-z]+)\).*/\1/p' "${_err_file}" | head -n 1)"
+            echo "WARNING: could not delete Secret dpf-operator-system/${_kubeconfig_secret}${_reason:+ (kubectl reported ${_reason})} — it holds the DPU cluster admin kubeconfig; delete it by hand"
+        fi
+        rm -f "${_err_file}"
+    fi
+
     helm uninstall dpf-operator -n dpf-operator-system 2>/dev/null || true
 fi
 

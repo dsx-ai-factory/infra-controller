@@ -31,6 +31,18 @@ case "$*" in
     "get nodes -o jsonpath="*) printf 'node-a' ;;
     "get pods -n kube-system -l nico-lpp-run="*) echo Succeeded ;;
     "logs nico-lpp-"*) cat "${TEST_SWEEP_LOG}" ;;
+    "get secret carbide-dpf-cluster-existing-kubeconfig -n dpf-operator-system --ignore-not-found -o json")
+        case "${TEST_SECRET}" in
+            setup) echo '{"metadata":{"uid":"uid-1","resourceVersion":"41","labels":{"app.kubernetes.io/managed-by":"helm-prereqs"}}}' ;;
+            manual) echo '{"metadata":{"uid":"uid-2","resourceVersion":"7"}}' ;;
+            unreadable) exit 1 ;;
+        esac ;;
+    "delete --raw "*)
+        echo "kubectl body $(cat)" >> "${TEST_LOG}"
+        if [[ "${TEST_SECRET_DELETE}" == "conflict" ]]; then
+            echo 'Error from server (Conflict): Operation cannot be fulfilled on secrets "carbide-dpf-cluster-existing-kubeconfig": the object has been modified' >&2
+            exit 1
+        fi ;;
     "apply -f -")
         manifest="$(cat)"
         value_after() {
@@ -78,6 +90,7 @@ run_clean() {
         TEST_KAMAJI_RELEASE="${release}" SKIP_HOSTPATH_SWEEP="${skip_sweep}" \
         TEST_PVS="${pvs}" TEST_HOST_DIR="${host_dir}" \
         TEST_SWEEP_LOG="${TEST_TMP_DIR}/${name}.sweep" \
+        TEST_SECRET="${TEST_SECRET:-}" TEST_SECRET_DELETE="${TEST_SECRET_DELETE:-}" \
         LOCAL_PATH_DIR=/opt/local-path-provisioner \
         NICO_DPF_EXISTING_CLUSTER_KUBECONFIG="${kubeconfig}" \
         "${TEST_BASH}" "${CLEAN_SH}" > "${TEST_TMP_DIR}/${name}.out" 2>&1; then
@@ -164,6 +177,29 @@ for row in \
     expect_dir "${name}" "${host_dir}" pvc-dpf-bound_dpf-operator-system_data true
     expect_dir "${name}" "${host_dir}" pvc-nico-released_nico-system_data false
 done
+
+expect_output() {
+    local name="$1" pattern="$2"
+    if ! grep -qE -- "${pattern}" "${TEST_TMP_DIR}/${name}.out"; then
+        echo "FAIL ${name}: output lacks ${pattern}" >&2
+        failures=$((failures + 1))
+    fi
+}
+
+secret="dpf-operator-system/carbide-dpf-cluster-existing-kubeconfig"
+for row in \
+    "secret-from-setup|setup||true|Deleted Secret ${secret}, which setup.sh created" \
+    "secret-created-by-hand|manual||false|Leaving Secret ${secret} in place: setup.sh did not create it" \
+    "secret-unreadable|unreadable||false|WARNING: could not inspect Secret ${secret}" \
+    "secret-replaced-before-delete|setup|conflict|true|WARNING: could not delete Secret ${secret} \\(kubectl reported Conflict\\)"; do
+    IFS='|' read -r name TEST_SECRET TEST_SECRET_DELETE deletes message <<< "${row}"
+    run_clean "${name}" "" "" "" true
+    expect "${name}" "${deletes}" "deletes the Secret" '^kubectl delete --raw /api/v1/namespaces/dpf-operator-system/secrets/carbide-dpf-cluster-existing-kubeconfig -f -$'
+    expect "${name}" "${deletes}" "deletes only the inspected Secret" '^kubectl body .*"preconditions":\{"uid":"uid-1","resourceVersion":"41"\}'
+    expect_output "${name}" "${message}"
+done
+TEST_SECRET=""
+TEST_SECRET_DELETE=""
 
 if (( failures > 0 )); then
     exit 1
