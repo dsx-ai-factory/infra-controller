@@ -2,7 +2,7 @@
 
 ## Software Design Document
 
-Revision history: 0.1 (2026-12-10), first draft. 0.2 (2026-12-11), provider rules now match [#9840](https://github.com/dsx-ai-factory/infra-controller/pull/9840), the DPU observation carries its own version, routing overrides are covered, and fixes from review. 0.3 (2026-12-20), the peer session terminates on the site's edge DPUs over operator-provisioned slots, the lifecycle is the one all edge objects share, and ports, the provider contract and the session options move to later work. 0.4 (2026-12-21), a site can give each VPC an edge route target, so a peered VPC no longer learns what the edge DPUs export, and the open question on peered VPCs is replaced. 0.5 (2026-12-21), edge DPUs form groups, a VPC lives on one group, and `edge_max_vpcs_per_dpu` bounds the VPCs on an edge DPU. 0.6 (2026-12-22), after review: edge config versions never repeat, an edge DPU that leaves is waited for until it reports or is fenced, a new edge DPU takes slots for its group's VPCs, a group change is refused while a DPU holds slots, and the edge ASN is a two-byte ASN reserved for edge route targets. 0.7 (2026-12-22), one edge DPU of a group is preferred for each VPC's internet slot and the others are standby, while every edge DPU stays active for interconnect attachments.
+Revision history: 0.1 (2026-12-10), first draft. 0.2 (2026-12-11), provider rules now match [#9840](https://github.com/dsx-ai-factory/infra-controller/pull/9840), the DPU observation carries its own version, routing overrides are covered, and fixes from review. 0.3 (2026-12-20), the peer session terminates on the site's edge DPUs over operator-provisioned slots, the lifecycle is the one all edge objects share, and ports, the provider contract and the session options move to later work. 0.4 (2026-12-21), a site can give each VPC an edge route target, so a peered VPC no longer learns what the edge DPUs export, and the open question on peered VPCs is replaced. 0.5 (2026-12-21), edge DPUs form groups, a VPC lives on one group, and `edge_max_vpcs_per_dpu` bounds the VPCs on an edge DPU. 0.6 (2026-12-22), after review: edge config versions never repeat, an edge DPU that leaves is waited for until it reports or is fenced, a new edge DPU takes slots for its group's VPCs, a group change is refused while a DPU holds slots, and the edge ASN is a two-byte ASN reserved for edge route targets. 0.7 (2026-12-22), one edge DPU of a group is preferred for each VPC's internet slot and the others are standby, while every edge DPU stays active for interconnect attachments. 0.8 (2026-12-23), edge groups and placement land once, with the public IP design's milestone 4, and a site with edge DPUs runs its admin network on FNN so every DPU renders the FNN template.
 
 Statements about current behavior describe `main` at commit `348bb003924d4dca35755f9477054b05b220c8eb`.
 
@@ -60,6 +60,7 @@ Out of scope for v1: IPv6 (open question 3), VPN tunnels over the internet, laye
 #### 1.3.1 Assumptions, Constraints, Dependencies
 
 - The site has at least one edge DPU in `[[edge_dpus]]`. An edge DPU that hosts an instance renders no edge VPCs.
+- The site runs its admin network on FNN (`fnn.admin_vpc.enabled`). An edge DPU's host runs no instance, so the DPU renders the admin network, and its edge VPCs are added to that FNN rendering. Every DPU that carries an FNN VPC then renders one template. Core refuses to start with `[[edge_dpus]]` while admin FNN is off.
 - The operator provisions every interconnect slot and its far end before an attachment can use it. Cross-connect orders and letters of authorization stay outside NICo.
 - `[[edge_dpus]]` cannot be combined with `site_global_vpc_vni`. An edge DPU keeps its VPCs apart by VNI, and Core refuses to start with both set.
 - A VPC that shares address space with another VPC cannot use the edge DPUs (section 3.6).
@@ -532,16 +533,18 @@ The migrations add the `interconnect_attachments` table, the `edge_slot_assignme
 
 `[edge_route_target]` is optional too. Without it a DPU that hosts instances renders the same configuration whether or not its VPC has an attachment, and an edge VPC imports and exports only the VPC's own target. With it, the DPUs of an FNN VPC that holds an edge slot render one more route-target import, and nothing else on them changes. `edge_route_target` is unset and `edge_route_target_export` is false in the network config of a site without the section. A site that already runs edge DPUs turns the section on in the two steps of section 3.3.
 
+A site whose admin network is not on FNN turns `fnn.admin_vpc` on, and lets its agents apply it, before it lists edge DPUs.
+
 A site that wired interconnects by hand can recreate them as attachments.
 
 ### 3.11 Implementation Milestones
 
-Each step is its own pull request, touches at most two of the review domains in `AGENTS.md`, and leaves the tree working with no edge DPU configured.
+Each step is one or more pull requests. Each pull request touches at most two of the review domains in `AGENTS.md` and leaves the tree working with no edge DPU configured.
 
 1. This document.
 2. Schema and model: the attachment table, its states, and the validation of peer ASN and remote prefixes.
 3. Core: the create, find and delete RPCs, vetting against stored address space, RBAC and admin-cli.
-4. Core: interconnect slots and `group` in `[[edge_dpus]]`, `edge_max_vpcs_per_dpu`, group placement, slot assignment, joining and leaving a group, and slots in the status.
+4. Core: interconnect slots, their assignment, and slots in the status. Edge groups with `group` and `edge_max_vpcs_per_dpu`, group placement, joining and leaving a group, `EdgeVpc` and the edge config version come from milestone 4 of `vpc-public-ip.md` ([#10321](https://github.com/dsx-ai-factory/infra-controller/pull/10321)).
 5. Core and agent: `EdgeInterconnect` in the edge config, and the slot interface, neighbor and filters in the FNN template.
 6. Agent and Core: the BGP state report, the attachment on the shared edge lifecycle, and `dpu fenced`.
 7. Core and agent: `[edge_route_target]`, its startup checks and the reserved `asn`, the two `EdgeVpc` fields, and the extra import on the VPC's other DPUs.
@@ -583,6 +586,7 @@ An edge DPU carries at most `edge_max_vpcs_per_dpu` routing instances for edge V
 13. An edge DPU added to a group carries every VPC of the group from its first edge config, and each attachment lists a slot on it. Core refuses to start when that DPU has too few free slots, or when an edge DPU that holds slots is configured under another group.
 14. An attachment deleted while one of its edge DPUs is unreachable and removed from `[[edge_dpus]]` stays `deleting`, and its VPC cannot be deleted, until `dpu fenced` is run for that DPU. A report of an older edge config version that arrives late frees no slot.
 15. In a VPC that also has a NAT gateway with an address, both edge DPUs of the group carry the attachment's traffic, whichever of them is preferred for the VPC's internet slot.
+16. Core refuses to start with `[[edge_dpus]]` while `fnn.admin_vpc` is off. An edge DPU whose host runs no instance renders its edge VPCs in the FNN template next to the admin network.
 
 ## 5. Alternatives Considered
 
