@@ -2,7 +2,7 @@
 
 ## Software Design Document
 
-Revision history: 0.1 (2026-12-10), first draft. 0.2 (2026-12-11), the DPU observation carries its own version, routing overrides and force-delete are covered, FNN VPCs only, and fixes from review. 0.3 (2026-12-20), the public IP carries its target instance, two placements, internet egress as a NAT gateway, one lifecycle shared with the other edge objects, and the link on one uplink with addresses from a site pool. 0.4 (2026-12-21), edge DPUs form groups, a VPC lives on one group, and `edge_max_vpcs_per_dpu` bounds the VPCs on an edge DPU. 0.5 (2026-12-22), after review: a supplied address is checked against every address owner and the operator pools, one public IP per instance in a VPC, internet links and same-VPC reuse wait for the old DPU, a DPU leaves a hold only by reporting or being fenced, config versions never repeat, the pools are kept out of VPC address space, and `internet_routing_profiles` decides which VPCs can have an internet path. 0.6 (2026-12-22), a VPC can have several NAT gateways with separate source prefixes, one edge DPU of a group is preferred for each VPC's internet slot, an edge DPU with a border session learns its internet routes from the border, and the NAT anchor address is reserved.
+Revision history: 0.1 (2026-12-10), first draft. 0.2 (2026-12-11), the DPU observation carries its own version, routing overrides and force-delete are covered, FNN VPCs only, and fixes from review. 0.3 (2026-12-20), the public IP carries its target instance, two placements, internet egress as a NAT gateway, one lifecycle shared with the other edge objects, and the link on one uplink with addresses from a site pool. 0.4 (2026-12-21), edge DPUs form groups, a VPC lives on one group, and `edge_max_vpcs_per_dpu` bounds the VPCs on an edge DPU. 0.5 (2026-12-22), after review: a supplied address is checked against every address owner and the operator pools, one public IP per instance in a VPC, internet links and same-VPC reuse wait for the old DPU, a DPU leaves a hold only by reporting or being fenced, config versions never repeat, the pools are kept out of VPC address space, and `internet_routing_profiles` decides which VPCs can have an internet path. 0.6 (2026-12-22), a VPC can have several NAT gateways with separate source prefixes, one edge DPU of a group is preferred for each VPC's internet slot, an edge DPU with a border session learns its internet routes from the border, and the NAT anchor address is reserved. 0.7 (2026-12-23), a NAT gateway's address no longer enters EVPN, an edge DPU reports whether it announces a gateway address, and milestone 4 owns edge groups and placement for all three edge designs.
 
 Statements about current behavior describe `main` at commit `348bb003924d4dca35755f9477054b05b220c8eb`.
 
@@ -423,7 +423,7 @@ flowchart TB
     vrf -.->|"never"| peer
 ```
 
-Nothing on the link is advertised into EVPN. The DPU's export to EVPN goes through the route map `dpu_to_evpn`, and one of its rules denies the IP-prefix routes in `DPU_TO_EVPN_DROP_PREFIX_LIST`. The agent fills that list with each link's /31, each public /32, each egress /32 and each load-balancer VIP on the DPU. What the leaf sends has the leaf's AS in its path, and `dpu_to_evpn` already drops it. A DPU without a link renders an empty list. The address of a NAT gateway with an address is not on a link. The VPC's DPUs export that /32 on purpose, as a blackhole route (section 3.11 of `vpc-load-balancer.md`).
+Nothing on the link is advertised into EVPN. The DPU's export to EVPN goes through the route map `dpu_to_evpn`, and one of its rules denies the IP-prefix routes in `DPU_TO_EVPN_DROP_PREFIX_LIST`. The agent fills that list with each link's /31, each public /32, each egress /32 and each load-balancer VIP on the DPU. What the leaf sends has the leaf's AS in its path, and `dpu_to_evpn` already drops it. A DPU without a link renders an empty list. The address of a NAT gateway with an address is not on a link and never enters EVPN. The VPC's tray DPUs keep its /32 to themselves and export only the NAT anchor `192.0.0.8/32` (section 3.11.2 of `vpc-load-balancer.md`).
 
 If these leaked, every other DPU in `prod`, and every DPU of a peered VPC, would learn the leaf default through bastion-1 and send its internet traffic over bastion-1's link. Tray placement has no shared part because each host's internet path stays on its own DPU.
 
@@ -500,6 +500,7 @@ message EdgeObjectStatus {
   EdgeObjectState state = 3;
   string message = 4;                     // HBN's error, or why the state is unknown
   optional bool backend_healthy = 5;      // load balancers and endpoint services only
+  optional bool announced = 6;            // NAT gateways with an address, on edge DPUs only
 }
 ```
 
@@ -633,7 +634,7 @@ Each check belongs to the milestone that introduces the behavior:
 - **V2.** The 1:1 rules match before the port-translation rules on the same link.
 - **V3.** Port translation of TCP, UDP and ICMP to the egress address, with replies returning to the DPU that holds the connection.
 - **V4.** Losing the leaf session withdraws the /32s and the default, and the host has no internet path through the link until it returns.
-- **V5.** No other DPU, in the VPC or in a peered VPC, learns a link prefix, a public /32, an egress /32 or the leaf default. No null route reaches the leaf, and none reaches EVPN except the /32 of a NAT gateway with an address. A VRF without a link renders as before.
+- **V5.** No other DPU, in the VPC or in a peered VPC, learns a link prefix, a public /32, an egress /32 or the leaf default. No null route reaches the leaf, and none reaches EVPN except the NAT anchor `192.0.0.8/32`. A VRF without a link renders as before.
 - **V6.** A rule set HBN refuses puts the DPU's public IPs in `error`, and the refused rules leave the DPU.
 - **V7.** A deleted public IP reads `deleting` until its DPU dropped the address, and another VPC cannot take the address before the hold ends.
 - **V8.** Public IPs in two VPCs of one instance translate independently on their own links.
@@ -646,15 +647,15 @@ Migrations add the `public_ips`, `tray_internet_links`, `edge_slot_assignments` 
 
 ### 3.16 Implementation Milestones
 
-Each step is its own pull request, touches at most two of the review domains in `AGENTS.md`, and leaves the tree working on a site with no public pool, no edge DPUs and no `[tray_internet]` section.
+Each step is one or more pull requests. Each pull request touches at most two of the review domains in `AGENTS.md` and leaves the tree working on a site with no public pool, no edge DPUs and no `[tray_internet]` section.
 
 1. This document.
 2. Schema: public IP, internet link, slot assignment and address hold tables.
 3. Core: `PublicIp`, pool allocation, RPCs, RBAC and admin-cli.
-4. Core: site configuration, placement, edge groups, slot and link allocation, and the network config fields.
+4. Core: site configuration, placement, slot and link allocation, and the network config fields. This milestone also brings what the interconnect and load balancer designs share: edge groups with `group` and `edge_max_vpcs_per_dpu`, group placement, joining and leaving a group, `EdgeVpc` and the edge config version.
 5. Agent: the link, its rules, session, announcements and EVPN exclusion, and the status report, with golden files under `crates/agent/templates/tests` like the existing FNN renderings. Checks V1, V4, V5, V6, V8.
 6. Core: the shared lifecycle, address holds and reuse delay. Checks V7, V9, V10.
-7. Agent and Core: distributed egress on the tray link (the `NatGateway` object is milestone 2 of `vpc-load-balancer.md`). Checks V2, V3.
+7. Agent and Core: distributed egress on the tray link. It needs the `NatGateway` object and is the same step as milestone 4 of `vpc-load-balancer.md`. Checks V2, V3.
 
 ## 4. Technical Considerations
 
