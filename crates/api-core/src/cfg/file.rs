@@ -1649,6 +1649,10 @@ impl CarbideConfig {
             bmc_factory_reset_on_instance_termination_enabled: self
                 .bmc_factory_reset_on_instance_termination_enabled,
 
+            dpu_nic_firmware_update_versions: self
+                .dpu_config
+                .dpu_nic_firmware_update_versions
+                .clone(),
             dpu_enable_secure_boot: self.dpu_config.dpu_enable_secure_boot,
             restart_ovs_on_use_admin_network_change: self
                 .dpu_config
@@ -4750,6 +4754,8 @@ pub struct DpuConfig {
     #[serde(default)]
     pub dpu_models: HashMap<String, Firmware>,
 
+    /// Versions the automatic DPU updater accepts as current. A combined classic
+    /// DPU and host NIC update waits before its first reset if this list is empty.
     #[serde(default)]
     pub dpu_nic_firmware_update_versions: Vec<String>,
 

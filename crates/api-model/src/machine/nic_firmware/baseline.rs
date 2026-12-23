@@ -311,14 +311,24 @@ impl NicFirmwareBaseline {
             && self.restoring.is_none()
     }
 
+    /// Identify an unsubmitted DPU reservation, including one saved before the first-write marker existed.
+    ///
+    /// # Arguments
+    /// * `first_write` - Whether this reservation owns the durable first-write marker.
+    /// * `dpf_ingested` - Whether the host could have a legacy DPF reservation without the marker.
+    pub fn is_unsubmitted_combined_check(&self, first_write: bool, dpf_ingested: bool) -> bool {
+        (first_write || dpf_ingested) && self.is_unsubmitted_idle_check()
+    }
+
     /// An empty post-DPU check can return to Ready, including after boot configuration
     /// saved an empty approval list while this reservation still owned its first NIC write.
     ///
     /// # Arguments
-    /// * `first_dpf_write` - Whether the saved first-write marker matches the current reservation.
-    pub fn can_yield_dpf_check(&self, first_dpf_write: bool) -> bool {
-        self.is_unsubmitted_idle_check()
-            || (first_dpf_write
+    /// * `first_write` - Whether the saved first-write marker matches the current reservation.
+    /// * `dpf_ingested` - Whether the host could have a legacy DPF reservation without the marker.
+    pub fn can_yield_combined_check(&self, first_write: bool, dpf_ingested: bool) -> bool {
+        self.is_unsubmitted_combined_check(first_write, dpf_ingested)
+            || (first_write
                 && matches!(self.idle_update, Some(NicFirmwareIdleUpdate::Started))
                 && self.restoring.is_none()
                 && matches!(&self.initial_preparation,

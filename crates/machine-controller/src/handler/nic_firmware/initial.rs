@@ -32,7 +32,9 @@ use crate::health_report::has_dpu_firmware_update_marker;
 type Outcome = StateHandlerOutcome<ManagedHostState>;
 
 // A later controller pass recognizes this saved diagnostic once restart verification settles.
-const DPF_RESTART_WAIT: &str = "waiting for restart verification before releasing DPF maintenance";
+const DPU_RESTART_WAIT: &str = "waiting for restart verification before releasing DPU maintenance";
+const LEGACY_DPF_RESTART_WAIT: &str =
+    "waiting for restart verification before releasing DPF maintenance";
 
 /// Enroll ingestion (including full re-ingestion) at the DPU-to-host handoff and
 /// release when deprovisioning starts, including recovery from a failed release.
@@ -184,9 +186,7 @@ pub(in crate::handler) async fn lifecycle_transition(
     }
     // A handout can change the saved cards while this transition waits for the
     // host lock. Read the stage again after acquiring it.
-    let baseline = db::nic_firmware::baseline::find(&mut *txn, host.id)
-        .await?
-        .unwrap_or_default();
+    let (baseline, first_write) = checking_baseline(&mut *txn, host.id).await?;
     let Some(stage) = &baseline.initial_preparation else {
         return Ok(outcome.with_txn(txn));
     };
@@ -242,7 +242,7 @@ pub(in crate::handler) async fn lifecycle_transition(
         })
         .with_txn(txn));
     }
-    // The Ready handler starts DPU reprovision with the existing DPF checks and
+    // The Ready handler starts DPU reprovision with its selected install route and
     // restart. A started DPU request already prevents allocation in Ready.
     // Its completion returns through Discovered after clearing the request, so
     // the retained NIC check runs then. Read through any completion transaction.
@@ -266,9 +266,9 @@ pub(in crate::handler) async fn lifecycle_transition(
     // An unstarted DPU request does not own a health marker. Retire the completed
     // window's marker after the terminal reboot, even if another request is queued.
     if discovered
-        && current.config.dpf.used_for_ingestion
         && rebooted(&current)
-        && baseline.is_unsubmitted_idle_check()
+        && baseline
+            .is_unsubmitted_combined_check(first_write, current.config.dpf.used_for_ingestion)
         && has_dpu_firmware_update_marker(&current.health_reports)
     {
         db::machine::remove_health_report(
@@ -342,7 +342,7 @@ pub(in crate::handler) async fn check(
             object_id: host.id.to_string(),
             missing: "host during NIC firmware preparation",
         })?;
-    let (baseline, first_dpf_write) = checking_baseline(&mut *txn, host.id).await?;
+    let (baseline, first_write) = checking_baseline(&mut *txn, host.id).await?;
     let retained = match &baseline.initial_preparation {
         Some(
             InitialNicFirmwareStage::Requalifying { cards, .. }
@@ -382,13 +382,12 @@ pub(in crate::handler) async fn check(
     // previously authorized qualification without starting another flash.
     let updates_enabled =
         site.firmware_global.nic_firmware_updates_enabled && !host.decommission_requested;
-    let can_yield_dpf_check =
-        host.config.dpf.used_for_ingestion && baseline.can_yield_dpf_check(first_dpf_write);
-    let before_dpf_write =
-        can_yield_dpf_check || (host.config.dpf.used_for_ingestion && first_dpf_write);
+    let can_yield =
+        baseline.can_yield_combined_check(first_write, host.config.dpf.used_for_ingestion);
+    let before_first_write = can_yield || first_write;
     // Discovery can attach a different DPU without changing the host state version.
     // The verifier needs a snapshot of each locked data-interface DPU before we release the host.
-    let waiting_for_dpf_restart = before_dpf_write
+    let waiting_for_restart = before_first_write
         && (reboot_pending
             || host
                 .status
@@ -397,11 +396,11 @@ pub(in crate::handler) async fn check(
                 .filter(|interface| interface.interface_type != InterfaceType::Bmc)
                 .filter_map(|interface| interface.attached_dpu_machine_id)
                 .any(|id| !snapshot.dpu_snapshots.iter().any(|dpu| dpu.id == id)));
-    let hardware_blocker = if updates_enabled && before_dpf_write && !waiting_for_dpf_restart {
+    let hardware_blocker = if updates_enabled && before_first_write && !waiting_for_restart {
         match check_combined_hardware(
             &mut txn,
             host.id,
-            can_yield_dpf_check,
+            can_yield,
             power_management_enabled,
             site.dpf_enabled,
         )
@@ -419,16 +418,19 @@ pub(in crate::handler) async fn check(
     } else {
         None
     };
-    let decision = if waiting_for_dpf_restart {
+    let decision = if waiting_for_restart {
         // Even an empty NIC selection must keep the slot while the verifier can restart the host.
-        pending.diagnostic = Some(DPF_RESTART_WAIT.into());
+        pending.diagnostic = Some(DPU_RESTART_WAIT.into());
         Check::Waiting
-    } else if hardware_blocker.is_some() && can_yield_dpf_check {
+    } else if hardware_blocker.is_some() && can_yield {
         // An empty stage may yield immediately, even before Scout can produce inventory.
         Check::PolicyBlocked
     } else if updates_enabled {
         // The inventory check preserves a rejected report's diagnostic until the next collection.
-        if pending.diagnostic.as_deref() == Some(DPF_RESTART_WAIT) {
+        if matches!(
+            pending.diagnostic.as_deref(),
+            Some(DPU_RESTART_WAIT | LEGACY_DPF_RESTART_WAIT)
+        ) {
             pending.diagnostic = None;
         }
         assess(
@@ -447,13 +449,13 @@ pub(in crate::handler) async fn check(
             },
         )
         .await?
-    } else if before_dpf_write
+    } else if before_first_write
         && pending.retry_inventory_after.is_some()
         && pending.current_inventory(&host.status).is_none()
     {
         // With new writes disabled, Scout must still report after the verifier's last reboot.
         pending.diagnostic =
-            Some("waiting for fresh NIC inventory before releasing DPF maintenance".into());
+            Some("waiting for fresh NIC inventory before releasing DPU maintenance".into());
         Check::Waiting
     } else if retained.is_empty() {
         Check::Current(Vec::new())
@@ -513,7 +515,7 @@ pub(in crate::handler) async fn check(
             Ok(Outcome::transition(boot.unwrap_or(ManagedHostState::Ready)).with_txn(txn))
         }
         Check::PolicyBlocked
-            if can_yield_dpf_check
+            if can_yield
                 // Committed power/credential policy can require Ready before
                 // Scout can supply inventory.
                 && (hardware_blocker.is_some() || pending.current_inventory(&host.status).is_some())

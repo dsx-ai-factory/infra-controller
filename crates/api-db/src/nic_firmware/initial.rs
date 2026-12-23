@@ -167,9 +167,8 @@ pub async fn check_combined_hardware(
     Ok(CombinedHardwareCheck::Eligible)
 }
 
-// A later standalone reservation must ignore an earlier DPF window left by teardown.
-const FIRST_DPF_WRITE_PENDING: &str =
-    "nic_firmware_first_write_window = nic_firmware_idle_started_at";
+// A later standalone reservation must ignore an earlier post-DPU window left by teardown.
+const FIRST_WRITE_PENDING: &str = "nic_firmware_first_write_window = nic_firmware_idle_started_at";
 
 /// Load the saved approvals and whether this reservation still owns the first post-DPU write.
 /// A read-only approval can survive boot configuration before any write is admitted.
@@ -183,10 +182,10 @@ pub async fn checking_baseline(
 ) -> DatabaseResult<(NicFirmwareBaseline, bool)> {
     let query = concatcp!(
         "SELECT nic_firmware_baseline, (",
-        FIRST_DPF_WRITE_PENDING,
+        FIRST_WRITE_PENDING,
         ") IS TRUE FROM machines WHERE id=$1"
     );
-    let (baseline, first_dpf_write): (Option<Json<NicFirmwareBaseline>>, bool) =
+    let (baseline, first_write_pending): (Option<Json<NicFirmwareBaseline>>, bool) =
         sqlx::query_as(query)
             .bind(host)
             .fetch_optional(db)
@@ -195,8 +194,26 @@ pub async fn checking_baseline(
             .unwrap_or_default();
     Ok((
         baseline.map(|saved| saved.0).unwrap_or_default(),
-        first_dpf_write,
+        first_write_pending,
     ))
+}
+
+/// Identify a saved, unsubmitted DPU reservation that is still checking the host NICs.
+///
+/// # Arguments
+/// * `db` - Reader for the host's saved reservation. A caller using this result to
+///   authorize a write must hold the host row through that write. An unlocked read
+///   observes the reservation only at the time of the query.
+/// * `host` - The physical host owning the maintenance window.
+/// * `dpf_ingested` - Enables compatibility with DPF reservations saved before the
+///   first-write marker.
+pub async fn is_unsubmitted_combined_check(
+    db: impl DbReader<'_>,
+    host: HostMachineId,
+    dpf_ingested: bool,
+) -> DatabaseResult<bool> {
+    let (baseline, first_write_pending) = checking_baseline(db, host).await?;
+    Ok(baseline.is_unsubmitted_combined_check(first_write_pending, dpf_ingested))
 }
 
 /// Reserve the locked host with its DPU start and require fresh Scout capability
@@ -225,7 +242,7 @@ pub async fn reserve_after_dpu(
 }
 
 /// Consume the first-write requirement in the transaction that admits the NIC operation.
-pub async fn finish_dpf_admission(
+pub async fn finish_combined_admission(
     txn: &mut crate::Transaction<'_>,
     host: HostMachineId,
 ) -> DatabaseResult<()> {
@@ -239,10 +256,10 @@ pub async fn finish_dpf_admission(
     Ok(())
 }
 
-/// Record physical Scout contact during NIC preparation on a DPF-ingested host.
+/// Record physical Scout contact while checking firmware after DPU maintenance.
 /// Save the transport capability until the first combined NIC admission, including after
 /// boot configuration retains cards that have only been observed.
-/// Returns the locked controller revision and whether Scout should collect idle inventory.
+/// Returns the locked controller revision and whether this reservation still owns its first write.
 ///
 /// # Arguments
 /// * `txn` - Poll transaction, rolled back if authentication or the revision check fails.
@@ -257,15 +274,15 @@ pub async fn record_checking_scout_contact(
     // advertisement and prefer lack of support when two samples have the same time.
     // Other checks record ordinary contact.
     let query = concatcp!(
-        "UPDATE machines SET last_scout_contact_time = CASE WHEN ", FIRST_DPF_WRITE_PENDING, "
+        "UPDATE machines SET last_scout_contact_time = CASE WHEN ", FIRST_WRITE_PENDING, "
              THEN GREATEST(last_scout_contact_time, NOW()) ELSE NOW() END,
-         nic_firmware_scout = CASE WHEN ", FIRST_DPF_WRITE_PENDING, "
+         nic_firmware_scout = CASE WHEN ", FIRST_WRITE_PENDING, "
              AND GREATEST(last_scout_contact_time, (nic_firmware_scout->>'last_seen')::timestamptz, NOW()) = NOW()
              THEN jsonb_build_object('last_seen', NOW(), 'site_cache_supported',
                   $2::boolean AND ((nic_firmware_scout->>'last_seen')::timestamptz IS DISTINCT FROM NOW()
                                    OR (nic_firmware_scout->>'site_cache_supported')::boolean))
              ELSE nic_firmware_scout END
-         WHERE id=$1 RETURNING controller_state_version, (", FIRST_DPF_WRITE_PENDING, ") IS TRUE"
+         WHERE id=$1 RETURNING controller_state_version, (", FIRST_WRITE_PENDING, ") IS TRUE"
     );
     sqlx::query_as(query)
         .bind(host)

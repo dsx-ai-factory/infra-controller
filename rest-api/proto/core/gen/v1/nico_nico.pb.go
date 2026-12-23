@@ -36647,7 +36647,7 @@ type ForgeAgentControlRequest struct {
 	// firmware supervisor. Omission is false. Local transport settings are
 	// checked separately. Under SiteCache, an unsupported physical Scout gets
 	// NOOP for idle preparation on Ready. Before the first SiteCache NIC write
-	// in a combined DPF maintenance window, the physical Scout must advertise
+	// after classic or DPF reprovisioning reserves the host, the physical Scout must advertise
 	// support after the current preparation request, any inventory retry cutoff,
 	// the last host reboot, and the last hardware command's completion. The poll
 	// must match the latest Scout heartbeat and be younger than the site's
@@ -36955,7 +36955,7 @@ type ForgeAgentControlResponse_Rediscovery struct {
 type ForgeAgentControlResponse_IdleMlxDeviceInfoReport struct {
 	// Collect idle NIC inventory when DPA and S-VPC are both enabled. A pending
 	// request leaves a Ready host allocatable. A host reserved for a NIC check
-	// during DPF reprovisioning stays unavailable while collecting fresh inventory.
+	// during classic or DPF reprovisioning stays unavailable while collecting fresh inventory.
 	// Scout omits report.machine_id from PublishMlxDeviceReport. Core stores the
 	// inventory under the authenticated host and skips S-VPC interface registration.
 	// Older Scouts ignore this action (legacy NOOP) and may leave either check
@@ -45491,8 +45491,8 @@ func (*MachineRebootCompletedResponse) Descriptor() ([]byte, []int) {
 type MachineRebootCompletedRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Machine that completed the reboot. During NIC firmware activation or the
-	// terminal DPF reboot before a reserved idle NIC check, the authenticated
-	// host identity must match this ID or Core returns PERMISSION_DENIED.
+	// host reboot between DPU reprovisioning and its reserved NIC check, the
+	// authenticated host identity must match this ID or Core returns PERMISSION_DENIED.
 	MachineId     *MachineId `protobuf:"bytes,1,opt,name=machine_id,json=machineId,proto3" json:"machine_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

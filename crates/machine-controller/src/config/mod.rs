@@ -82,6 +82,9 @@ pub struct MachineStateHandlerSiteConfig {
     /// factory-reset sub-flow and proceeds directly to `PowerCycle`.
     pub bmc_factory_reset_on_instance_termination_enabled: bool,
 
+    /// Accepted live DPU NIC versions for a combined automatic classic update.
+    /// An empty list defers a qualifying update before its first reset.
+    pub dpu_nic_firmware_update_versions: Vec<String>,
     pub dpu_enable_secure_boot: bool,
     pub restart_ovs_on_use_admin_network_change: bool,
 }
@@ -108,6 +111,7 @@ impl MachineStateHandlerSiteConfig {
             uefi_rotation_enabled: false,
             nic_lockdown_ikm_rotation_enabled: false,
             bmc_factory_reset_on_instance_termination_enabled: false,
+            dpu_nic_firmware_update_versions: Vec::new(),
             dpu_enable_secure_boot: true,
             restart_ovs_on_use_admin_network_change: false,
         }
