@@ -2,7 +2,7 @@
 
 ## Software Design Document
 
-Revision history: 0.1 (2026-11-30) and 0.2 (2026-12-01), delegated network provider with switch-port membership. 0.3 (2026-12-02), rewritten against [#9843](https://github.com/dsx-ai-factory/infra-controller/issues/9843): External VPCs, named providers, endpoints and provider-owned IPAM. 0.4 (2026-12-11), figures, a generation on every provider call, and fixes to release and garbage collection after another pass through `main`. 0.5 (2026-12-11), External VPCs refuse the FNN edge services, and a section reference fixed. 0.6 (2026-12-11), routed segments give each attachment its own /31 or /127 link, as FNN does behind a DPU. 0.7 (2026-12-14), an interface's endpoint moves between providers through a delete at the old one. 0.8 (2026-12-18), after review: a rule for what NICo does with provider data, a provider declared per interface, endpoints from ingestion with the provisioning network confirmed by the provider, generations that never restart, queued changes with a slower sweep, and the delete paths spelled out. 0.9 (2026-12-22), after review: External VPCs carry north-south and storage traffic, Spectrum-X east-west stays with SPX partitions, and open question 10 asks whether a provider should realize those.
+Revision history: 0.1 (2026-11-30) and 0.2 (2026-12-01), delegated network provider with switch-port membership. 0.3 (2026-12-02), rewritten against [#9843](https://github.com/dsx-ai-factory/infra-controller/issues/9843): External VPCs, named providers, endpoints and provider-owned IPAM. 0.4 (2026-12-11), figures, a generation on every provider call, and fixes to release and garbage collection after another pass through `main`. 0.5 (2026-12-11), External VPCs refuse the FNN edge services, and a section reference fixed. 0.6 (2026-12-11), routed segments give each attachment its own /31 or /127 link, as FNN does behind a DPU. 0.7 (2026-12-14), an interface's endpoint moves between providers through a delete at the old one. 0.8 (2026-12-18), after review: a rule for what NICo does with provider data, a provider declared per interface, endpoints from ingestion with the provisioning network confirmed by the provider, generations that never restart, queued changes with a slower sweep, and the delete paths spelled out. 0.9 (2026-12-22), after review: External VPCs carry north-south and storage traffic, Spectrum-X east-west stays with SPX partitions, and open question 10 asks whether a provider should realize those. The External rule is per interface, so a host with a DPU in DPU mode can put its other NICs on External segments, and a model where NICo stays authoritative and a provider extends an existing VPC is named as later work (open question 11).
 
 Statements about current behavior describe `main` at commit `aafad9407ad230281441dbae6ccc7cea4067ecb6`.
 
@@ -41,7 +41,7 @@ Everything is additive. With no providers configured, External VPCs are refused 
 In scope for v1, following [#9843](https://github.com/dsx-ai-factory/infra-controller/issues/9843):
 
 - Switch-managed Ethernet fabrics, with bridged and routed tenant segments, including Spectrum-X switches carrying RoCE storage traffic.
-- Hosts without a DPU, or with the DPU in NIC mode, attached through their own NICs.
+- Host NICs that aren't behind a DPU in DPU mode: every data NIC of a host without one or with its DPU in NIC mode, and the other NICs of a host whose DPU is in DPU mode.
 - IPv4, IPv6, delegated prefixes and same-provider peering, each where the provider declares it.
 
 Out of scope for v1, as in [#9843](https://github.com/dsx-ai-factory/infra-controller/issues/9843): DPU eSwitch realization and VF/SF allocation, InfiniBand partitions, NVLink partitions, and portable security-group or ACL enforcement. Vendor adapters live outside this repository. Underlay configuration (routing, MLAG, switch provisioning, NOS upgrades) stays with the network operator.
@@ -49,6 +49,8 @@ Out of scope for v1, as in [#9843](https://github.com/dsx-ai-factory/infra-contr
 Two parts of [#9843](https://github.com/dsx-ai-factory/infra-controller/issues/9843) aren't in v1: overlapping addresses with translation between peers (section 3.7), and one-way peering (section 3.2).
 
 External VPCs carry the traffic NICo's VPCs carry today: north-south, and storage on its own segment. Spectrum-X east-west traffic between GPUs stays with SPX partitions, a separate object with its own VNI pool that NICo realizes through the SuperNIC's DPA. A host can have both, External segments on its north-south NICs and SPX attachments on its SuperNICs. Whether a provider should also realize SPX partitions is open question 10.
+
+v1 follows [#9843](https://github.com/dsx-ai-factory/infra-controller/issues/9843): the provider is authoritative for how an External VPC is realized, for its VNIs and for its addresses. Another model keeps NICo authoritative. The VPC stays an FNN VPC with NICo's VNI, route targets, prefixes and addresses, and a provider is handed those values to extend the VPC to hosts without a DPU in DPU mode, for example by creating the VPC's VRF on a leaf and putting a port into it, while NICo serves the host's DHCP through the switch's relay. [#8864](https://github.com/dsx-ai-factory/infra-controller/issues/8864) asks for the read side of it. That model isn't in v1, and the parts of this design that don't depend on who chooses the values stay free of that assumption so it can reuse them: the provider declared per interface, endpoints, generations, the queue and sweep, the release check and ownership. Only the VPC, segment and attachment specs would change, carrying NICo's values where v1 asks the provider for them. Open question 11 asks whether that's a mode of this contract or a separate one.
 
 #### 1.3.1 Assumptions, Constraints, Dependencies
 
@@ -94,7 +96,7 @@ Tenants and operators use the existing NICo APIs. The VPC, segment and instance 
 - **`network-provider-api`**: the protobuf contract, `network_provider.v1alpha1`.
 - **`network-provider`**: the `NetworkProvider` trait, the gRPC client and server, an in-memory provider, the conformance suite, and a reference agent binary that serves the in-memory provider over the contract, for development, CI and adapter authors.
 - **External VPC manager**: a new crate started from `api-core`, in the shape of the InfiniBand and NVLink monitors.
-- **Core changes**: the `External` VPC type, the External segment type, endpoint naming and the zero-DPU branch at allocation, readiness, the release check, the force-delete rule and the DHCP branch described in section 3.
+- **Core changes**: the `External` VPC type, the External segment type, endpoint naming and the External interfaces at allocation on hosts with and without a DPU in DPU mode, readiness, the release check, the force-delete rule and the DHCP branch described in section 3.
 
 ## 3. Detailed Design
 
@@ -141,7 +143,7 @@ flowchart LR
 
 NICo's peering object is a symmetric pair today, so v1 sends each peering as imports in both directions, like `shared` and `prod` above. A one-way peering, like `dev` to `shared`, needs a direction on NICo's peering API. That's open question 5.
 
-Deleting a peering waits on the provider. For FNN, the peering controller holds a deleted peering in `WaitingForDpus` until the DPUs of every host that received routes through it acknowledge a config without it. Hosts on External VPCs have no DPU in DPU mode, so nothing would acknowledge. An External peering is gone once both VPCs are observed `READY` at a generation whose `import_from` no longer lists the other. Until then NICo shows it as deleting, and because VPC deletion is refused while peerings exist, neither VPC can be deleted first.
+Deleting a peering waits on the provider. For FNN, the peering controller holds a deleted peering in `WaitingForDpus` until the DPUs of every host that received routes through it acknowledge a config without it. External interfaces have no DPU in front of them, so nothing would acknowledge. An External peering is gone once both VPCs are observed `READY` at a generation whose `import_from` no longer lists the other. Until then NICo shows it as deleting, and because VPC deletion is refused while peerings exist, neither VPC can be deleted first.
 
 ### 3.3 Segments
 
@@ -159,7 +161,7 @@ An endpoint is one host interface. It is identified by a host reference, the mac
 
 The expected machine also declares which provider's fabric each of these interfaces is cabled to: a provider name on `ExpectedInterface`, next to `physical_ifname` and `logical_ifname`. It's declared inventory like the cabling identifier, and NICo doesn't discover it. Allocation refuses an External segment of any other provider, with an error that names the interface and both providers, before anything is sent to a provider. The machine API shows the mapping, so a caller that picks machines can filter on it.
 
-Zero-DPU hosts accept only `auto` network configs today, attached to the host's own HostInband segments, and the instance address is the host's own. External adds a branch to both. An instance on an External VPC lists its interfaces explicitly, each naming an External segment and a logical interface of the expected machine, and its addresses come from the provider. NICo records each interface as pending, with no NICo-allocated addresses. In v1, an instance's interfaces are either all on External segments or none are, and the host must have no DPU in DPU mode. The rule covers instance network interfaces. SPX attachments are not network interfaces, and it does not apply to them.
+Zero-DPU hosts accept only `auto` network configs today, attached to the host's own HostInband segments, and the instance address is the host's own. Hosts with DPUs list their interfaces, each on a segment of a VPC whose fabric interface type is `dpu`. External adds a kind of interface to both. An External interface is listed explicitly, names an External segment and a logical interface that the expected machine maps to the segment's provider and that isn't the DPU, and takes its addresses from the provider. NICo records it as pending, with no NICo-allocated addresses. On a host without a DPU in DPU mode, every interface of the instance is External. On a host whose DPU is in DPU mode, the instance lists its DPU interfaces as today and can add External interfaces for its other NICs, a storage NIC for example. The DPU's network config leaves External interfaces out, and the provider never sees the DPU's. `Flat` keeps today's rule, where a host with DPUs allocates only into `dpu` VPCs and a host without one only into `nic` VPCs. SPX attachments are not network interfaces, and none of this applies to them.
 
 An endpoint can carry several attachments, one per segment, which is how one port carries several networks. An instance interface binds to one segment in NICo's model, so one port on several segments is several instance interfaces with the same logical name, and the manager groups them into one endpoint. Whether an attachment is tagged is tenant intent, stored on each interface's config. Allocation refuses more than one untagged interface per logical name, and refuses a tagged one when the provider doesn't declare `tagged_attachments`. A tagged attachment carries an 802.1q tag the provider chooses and returns. An example, one endpoint on two segments of the same VPC, with what the provider returned:
 
@@ -425,9 +427,9 @@ The other consistent position is a fully external one: the provider also serves 
 
 ### 3.8 Existing Networking Integration
 
-- **Overlay suppression.** External interfaces get no NICo tenant overlay programming, the same way `Flat` interfaces get none today. The data plane kind drives this. The instance code does gain the zero-DPU branch from section 3.4.
+- **Overlay suppression.** External interfaces get no NICo tenant overlay programming, the same way `Flat` interfaces get none today. The data plane kind drives this. The instance code does gain the zero-DPU branch from section 3.4, and on a host with a DPU in DPU mode the DPU's network config leaves the instance's External interfaces out.
 - **Provisioning and administrative networking.** Hosts keep NICo's existing provisioning path. A port whose endpoint has no attachments is on the provisioning network, and the provider confirms it (section 3.4). While a host is on tenant segments, each External segment carries the DHCP relay targets for NICo's DHCP servers, and service prefixes for NICo's boot and metadata services, so hosts on tenant segments still reach them.
-- **DHCP.** NICo's DHCP handling already identifies an interface by MAC and relay address. It gains one branch for External segments: it answers with the provider's allocation for that interface, and sends no offer while none is recorded. It never falls through to allocating from an External segment's prefix.
+- **DHCP.** NICo's DHCP handling already identifies an interface by MAC and relay address. It gains one branch for External segments: it answers with the provider's allocation for that interface, and sends no offer while none is recorded. It never falls through to allocating from an External segment's prefix. A host with a DPU in DPU mode boots through its DPU as today, so an External interface of such a host gets no offer while it has no attachments.
 - **ETV, FNN and Flat.** Unchanged. Each change in this design is gated on the External type.
 
 The two paths a host's DHCP and boot traffic can take:
@@ -512,7 +514,7 @@ sequenceDiagram
 
 ### 3.10 Readiness, Release and Reassignment
 
-Instance readiness follows the pattern in `docs/architecture/networking_integrations.md`. The External endpoint status joins the per-integration `configs_synced`, and `WaitingForNetworkConfig` waits until every External endpoint of the instance is `READY` at its current generation with its allocations recorded. A tenant OS never boots before its network exists.
+Instance readiness follows the pattern in `docs/architecture/networking_integrations.md`. The External endpoint status joins the per-integration `configs_synced`, and `WaitingForNetworkConfig` waits until every External endpoint of the instance is `READY` at its current generation with its allocations recorded. On a host with a DPU in DPU mode it still waits for the DPU as well, so both kinds of interface are ready first. A tenant OS never boots before its network exists.
 
 ```mermaid
 %%{init: {"sequence": {"actorMargin": 24, "width": 120}}}%%
@@ -540,7 +542,7 @@ A network update on a running instance goes through `NetworkConfigUpdate` the sa
 Release is where [#9843](https://github.com/dsx-ai-factory/infra-controller/issues/9843)'s requirement that the previous tenant's access is removed before reuse is enforced. It uses the existing release states:
 
 1. When the instance is marked deleted, its endpoints are wanted with no attachments. The manager sends `EnsureEndpoint` with an empty list at the new generation, even if a listing already shows them isolated.
-2. `WaitingForNetworkReconfig` already waits for service VPC endpoints, extension services and InfiniBand cleanup before its reboot. It also waits until each External endpoint is `READY` at that generation with no attachments, so the host restarts on the provisioning network.
+2. `WaitingForNetworkReconfig` already waits for service VPC endpoints, extension services and InfiniBand cleanup before its reboot. It also waits until each External endpoint is `READY` at that generation with no attachments, so the host restarts on the provisioning network. On a host with a DPU in DPU mode this is one more thing the state waits for, next to the DPU.
 3. The instance is then deleted as it is today, and its allocations go with it.
 
 ```mermaid
@@ -621,7 +623,7 @@ Each step is its own pull request and leaves the tree working with no providers 
 3. The gRPC client and server, and the reference agent binary.
 4. The `External` VPC type and provider configuration.
 5. External segments, held in `Provisioning` until the provider reports prefixes.
-6. Endpoint naming and the provider declared per interface, their checks at allocation, the zero-DPU External branch, and pending External interfaces.
+6. Endpoint naming and the provider declared per interface, their checks at allocation, External interfaces on hosts with and without a DPU in DPU mode, and pending External interfaces.
 7. The reconcile loop for VPCs and segments, with the provider object table, generations, the queue, the sweep and garbage collection.
 8. Endpoints from ingestion and allocations in the loop, with their validation, readiness, the release check, the force deletion option with its alert, and the abandon action.
 9. The DHCP branch, relay targets and service prefixes.
@@ -651,7 +653,7 @@ These are [#9843](https://github.com/dsx-ai-factory/infra-controller/issues/9843
 4. With injected failures and lost responses, a restarted Core, an unavailable agent and a stalled pass, the provider ends with one object per NICo object and no leaked allocations, and no call older than an accepted one takes effect.
 5. After release, the endpoint is observed isolated at the release generation before the host's last reboot, and reassignment to another tenant gets new allocations.
 6. A tenant cannot see or attach to another organization's External VPCs or segments.
-7. Existing ETV, FNN and Flat tests pass unchanged.
+7. Existing ETV, FNN and Flat tests pass unchanged, and a host with a DPU in DPU mode can carry an FNN interface and an External interface, with readiness and release waiting for both.
 8. A real fabric integration shows provisioning, connectivity, isolation, peering, release and reprovisioning.
 9. The conformance suite passes against the in-memory provider and the reference agent.
 
@@ -675,7 +677,7 @@ These are [#9843](https://github.com/dsx-ai-factory/infra-controller/issues/9843
 - **[#9952](https://github.com/dsx-ai-factory/infra-controller/pull/9952).** The contract, milestone 2. It follows this document.
 - **[#982](https://github.com/dsx-ai-factory/infra-controller/issues/982) (modular SDN).** This is the switch-managed slice of that direction, with NICo keeping intent and the provider realizing it.
 - **`Flat` ([#1522](https://github.com/dsx-ai-factory/infra-controller/issues/1522)).** `Flat` stays as it is. `External` is the type for sites that want NICo to drive the fabric through a provider.
-- **[#8864](https://github.com/dsx-ai-factory/infra-controller/issues/8864) (VPC lifecycle events).** Events would help a provider react sooner. The reconcile loop gives a path that does not depend on never missing one.
+- **[#8864](https://github.com/dsx-ai-factory/infra-controller/issues/8864) (VPC lifecycle events).** Events would help a provider react sooner. The reconcile loop gives a path that does not depend on never missing one. The issue also asks for the read side of a model where NICo stays authoritative and an external controller configures the fabric for VPCs NICo owns (section 1.3 and open question 11).
 - **ResourcePoolBackend ([#7129](https://github.com/dsx-ai-factory/infra-controller/issues/7129)).** Remote backends behind a contract with conformance checks. This design uses the same shape for networking.
 
 ## 7. Open Questions
@@ -690,3 +692,4 @@ These are [#9843](https://github.com/dsx-ai-factory/infra-controller/issues/9843
 8. **Packaging.** Contract, manager, in-memory provider, reference agent and conformance suite in this repository, adapters outside it. Is that the split maintainers want?
 9. **The type's name.** `External` is [#9843](https://github.com/dsx-ai-factory/infra-controller/issues/9843)'s name, and NICo's routing profiles already use the word for something else (section 3.2). Should the type be `ProviderManaged`, the data plane kind this document introduces, or `Delegated`?
 10. **Spectrum-X east-west.** v1 reads [#9843](https://github.com/dsx-ai-factory/infra-controller/issues/9843)'s Spectrum-X fabrics carrying RoCE as the switches of a north-south and storage fabric, and leaves east-west between GPUs to SPX partitions. Should a provider also be able to realize an SPX partition, reusing the endpoint part of the contract, for sites where a fabric manager owns the east-west switches? Rail and plane placement and the RoCE settings would then need a place in section 3.7.1.
+11. **Providers that extend NICo's VPCs.** A provider could also extend an existing FNN VPC to hosts without a DPU in DPU mode, with NICo's VNI, route targets, prefixes and addresses in the specs and only status coming back (section 1.3). Should that be a mode of this contract, declared as a capability with those fields added to the specs, or a separate contract that shares the endpoint, generation and release parts?
