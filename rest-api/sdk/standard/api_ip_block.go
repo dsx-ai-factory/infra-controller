@@ -53,7 +53,7 @@ A `TENANT_ADMIN` can create a private root (`managed: false`) at a Registered Si
 
 A successful tenant creation returns 201, a block in Provisioning status, and its Location. Initial tenant setup at a Site shares the creation request deadline. Concurrent creation can return 503 until setup completes. If the response is lost, the block can still appear with its original ID. Check for it before retrying creation.
 
-Tenant-created blocks remain outside cloud IPAM. Allocated tenant blocks keep their Allocation workflow and `managed: true`. VPC Prefix and Subnet creation accept only allocated blocks.
+Tenant-created blocks remain outside cloud IPAM. Allocated tenant blocks keep their Allocation workflow and `managed: true`. Tenant-created blocks support exact VPC Prefix creation. Subnet creation requires an allocated block.
 
 	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
 	@param org Name of the Org
@@ -266,7 +266,7 @@ For an automatically managed Site fabric IP Block, remove its address range from
 
 Allocated tenant blocks remain managed through Allocations.
 
-A `TENANT_ADMIN` can retire its own tenant-created block at a Registered Site, including after losing Site access or after tenant creation is disabled. A successful request returns 202, including when the prefix is already absent and the block is still visible. Retry an uncertain DELETE. The block remains Deleting until a complete inventory confirms absence and the recent-resource protection interval has elapsed. Poll GET until it returns 404.
+A `TENANT_ADMIN` can retire its own tenant-created block at a Registered Site, including after losing Site access or after tenant creation is disabled. A successful request returns 202, including when the prefix is already absent and the block is still visible. Retry an uncertain DELETE. Delete every VPC Prefix attached to the block. Core keeps the block in Deleting until it physically removes the last child. REST removes the block after a complete inventory confirms absence and the recent-resource protection interval has elapsed. Poll GET until it returns 404.
 
 Unknown IDs, other tenants' blocks, and allocated blocks requested by a tenant return 404. Providers cannot delete tenant-created blocks unless they also have the owning tenant's admin role.
 
@@ -1113,7 +1113,7 @@ For provider updates, the org must have an Infrastructure Provider and the user 
 
 The name and description of a Site fabric IP Block are preserved across Site updates. Renaming it does not prevent automatic deletion when its configured address range is removed.
 
-A `TENANT_ADMIN` with effective Site access can update the name and description of its own private block at a Registered Site, including when tenant creation is disabled. Names require printable ASCII. Descriptions permit Unicode and newlines, exclude NUL, and allow up to 1024 UTF-8 bytes. Omitted or null JSON properties retain their values. An empty description clears it. The request rejects unknown properties in the JSON object, including owner, Site, prefix, protocol version, routing type, and managed value. Updates preserve labels and detect conflicting changes. A Deleting block returns 409 after admission checks. If the result is uncertain, GET can show earlier metadata. Retry the desired PATCH to bring the values up to date.
+A `TENANT_ADMIN` with effective Site access can update the name, description and labels of its own private block at a Registered Site, including when tenant creation is disabled. Names require printable ASCII. Descriptions permit Unicode and newlines, exclude NUL, and allow up to 1024 UTF-8 bytes. Omitted or null JSON properties retain their values. An empty description clears it. A supplied `labels` object replaces all labels, and an empty object clears them. The request rejects unknown properties in the JSON object, including owner, Site, prefix, protocol version, routing type, and managed value. Updates detect conflicting changes. A Deleting block returns 409 after admission checks. If the result is uncertain, GET can show earlier metadata. Retry the desired PATCH to bring the values up to date.
 
 Allocated tenant blocks remain managed through Allocations. Unknown IDs, other tenants' blocks, and allocated blocks requested by a tenant return 404. Providers cannot update tenant-created blocks unless they also have the owning tenant's admin role.
 

@@ -21,4 +21,5 @@ mod host_bmc_firmware;
 mod initial;
 mod nvos_password_rotation;
 mod rack_firmware;
+mod switch_firmware;
 mod time_sync;

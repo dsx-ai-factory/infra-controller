@@ -15,28 +15,26 @@
  * limitations under the License.
  */
 
-use carbide_uuid::nvlink::NvLinkDomainId;
-use db::nvlink_domain as domains;
+use std::collections::HashMap;
+
+use carbide_uuid::nvlink::{NvLinkDomainId, NvLinkFabricId};
+use db::db_read::PgPoolReader;
+use db::nvlink_domain::members::{NvLinkDomainTray, ResolvedNvLinkDomainMember};
+use db::{DatabaseError, nvlink_domain as domains};
 use health_report::HealthReportApplyMode;
 use model::health::HealthReportSources;
 use model::nvlink_domain::{NvLinkDomain, NvLinkDomainRecord, NvLinkDomainState};
 use rpc::forge;
 use rpc::forge::HealthReportEntry;
 use tonic::{Request, Response, Status};
-use uuid::Uuid;
 
 use crate::CarbideError;
 use crate::api::{Api, log_request_data};
 use crate::auth::AuthContext;
 
-fn declaration_id(value: Option<rpc::common::Uuid>) -> Result<Uuid, CarbideError> {
+fn declaration_id(value: Option<rpc::common::Uuid>) -> Result<NvLinkDomainId, CarbideError> {
     let value = value.ok_or(CarbideError::MissingArgument("id"))?;
-    let id = Uuid::parse_str(&value.value)
-        .map_err(|_| CarbideError::InvalidArgument("id must be a UUID".into()))?;
-    if id.is_nil() {
-        return Err(CarbideError::InvalidArgument("id must not be nil".into()));
-    }
-    Ok(id)
+    Ok(rpc::model::nvlink_domain::nvlink_domain_id(&value)?)
 }
 
 pub(crate) async fn create(
@@ -72,7 +70,7 @@ pub(crate) async fn delete(
     log_request_data(&request);
     let id = declaration_id(request.into_inner().id)?;
     let mut txn = api.txn_begin().await?;
-    domains::delete(&mut txn, id)
+    domains::delete(&mut txn, &id)
         .await
         .map_err(CarbideError::from)?;
     txn.commit().await?;
@@ -85,7 +83,7 @@ pub(crate) async fn get(
 ) -> Result<Response<forge::NvLinkDomain>, Status> {
     log_request_data(&request);
     let id = declaration_id(request.into_inner().id)?;
-    let domain = domains::find_by_ids(api.pg_pool(), &[id])
+    let domain = domains::find_by_ids(api.pg_pool(), std::slice::from_ref(&id))
         .await
         .map_err(CarbideError::from)?
         .pop()
@@ -93,7 +91,7 @@ pub(crate) async fn get(
             kind: "nvlink_domain",
             id: id.to_string(),
         })?;
-    Ok(Response::new(domain.into()))
+    Ok(Response::new(with_members(api, domain).await?))
 }
 
 pub(crate) async fn find_ids(
@@ -129,12 +127,89 @@ pub(crate) async fn find_by_ids(
         .into_iter()
         .map(|id| declaration_id(Some(id)))
         .collect::<Result<Vec<_>, _>>()?;
-    let domains = domains::find_by_ids(api.pg_pool(), &ids)
+    let records = domains::find_by_ids(api.pg_pool(), &ids)
         .await
         .map_err(CarbideError::from)?;
-    Ok(Response::new(forge::NvLinkDomainList {
-        domains: domains.into_iter().map(Into::into).collect(),
-    }))
+    let resolved = db::nvlink_domain::members::resolve_domains_members(
+        &mut PgPoolReader::from(api.pg_pool().clone()),
+        records.iter().map(|record| record.domain.clone()).collect(),
+    )
+    .await
+    .map_err(CarbideError::from)?;
+    let mut members: HashMap<_, _> = resolved
+        .resolved
+        .into_iter()
+        .map(|domain| (domain.id, domain.members))
+        .collect();
+    let list = records
+        .into_iter()
+        .map(|record| {
+            let resolved = members.remove(&record.domain.id).unwrap_or_default();
+            with_discovered(record, resolved)
+        })
+        .collect();
+    Ok(Response::new(forge::NvLinkDomainList { domains: list }))
+}
+
+/// Converts a record and reports the hosts and switches discovered at its
+/// declared positions, so consumers can target Domain members.
+async fn with_members(
+    api: &Api,
+    record: NvLinkDomainRecord,
+) -> Result<forge::NvLinkDomain, Status> {
+    let resolved = match db::nvlink_domain::members::resolve_domain_members(
+        &mut PgPoolReader::from(api.pg_pool().clone()),
+        &record.domain,
+    )
+    .await
+    {
+        Ok(members) => members,
+        Err(e @ (DatabaseError::NotFoundError { .. } | DatabaseError::FailedPrecondition(_))) => {
+            // A declaration that cannot be placed reports no members, which
+            // consumers cannot tell apart from undiscovered trays.
+            tracing::warn!(
+                domain_id = %record.domain.id,
+                error = %e,
+                "NVLink domain members cannot be resolved from its declaration"
+            );
+            Vec::new()
+        }
+        Err(e) => return Err(CarbideError::from(e).into()),
+    };
+    Ok(with_discovered(record, resolved))
+}
+
+/// Converts a record and reports the tray discovered at each resolved member.
+/// A Domain that cannot be placed reports none.
+fn with_discovered(
+    record: NvLinkDomainRecord,
+    resolved: Vec<ResolvedNvLinkDomainMember>,
+) -> forge::NvLinkDomain {
+    use forge::nv_link_domain_discovered_member::Tray;
+
+    let mut domain = forge::NvLinkDomain::from(record);
+    if let Some(status) = domain.status.as_mut() {
+        status.discovered_members = resolved
+            .into_iter()
+            .filter_map(|resolved| {
+                let tray = match resolved.tray? {
+                    NvLinkDomainTray::Compute { machine_id, .. } => {
+                        Tray::MachineId(machine_id.into())
+                    }
+                    NvLinkDomainTray::Switch { switch_id, .. } => Tray::SwitchId(switch_id),
+                };
+                Some(forge::NvLinkDomainDiscoveredMember {
+                    member: Some(forge::NvLinkDomainMember {
+                        rack_index: Some(resolved.member.rack_index),
+                        slot_index: Some(resolved.member.slot_index),
+                        component_type: resolved.member.component_type.to_string(),
+                    }),
+                    tray: Some(tray),
+                })
+            })
+            .collect();
+    }
+    domain
 }
 
 pub(crate) async fn list_nv_link_domain_health_reports(
@@ -236,7 +311,7 @@ pub(crate) async fn remove_nv_link_domain_health_report(
 
 async fn remove_by_source(
     txn: &mut db::Transaction<'_>,
-    domain_id: &NvLinkDomainId,
+    domain_id: &NvLinkFabricId,
     health_reports: &HealthReportSources,
     source: String,
 ) -> Result<(), CarbideError> {

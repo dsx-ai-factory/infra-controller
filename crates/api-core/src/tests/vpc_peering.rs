@@ -365,6 +365,34 @@ async fn create_peering_overlap_fixture(
     Ok((env, vpcs))
 }
 
+/// A VPC prefix precedes a direct segment prefix even when sorting all CIDRs
+/// together would put the segment first.
+#[crate::sqlx_test]
+async fn peering_prefixes_keep_vpc_prefixes_before_segment_prefixes(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (env, vpcs) =
+        create_peering_overlap_fixture(pool, false, None, VpcVirtualizationType::Fnn).await?;
+    let source = vpcs[1].id.unwrap();
+    env.api
+        .create_vpc_prefix(Request::new(rpc::forge::VpcPrefixCreationRequest {
+            vpc_id: Some(source),
+            config: Some(rpc::forge::VpcPrefixConfig {
+                prefix: "10.160.0.0/24".into(),
+            }),
+            metadata: Some(rpc::forge::Metadata {
+                name: "peer prefix".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+        .await?;
+    let prefixes =
+        db::vpc_peering::get_prefixes_by_vpcs(&mut env.api.db_reader(), &vec![source]).await?;
+    assert_eq!(prefixes, ["10.160.0.0/24", "10.120.1.0/24"]);
+    Ok(())
+}
+
 async fn retain_peering_overlap_prefix(
     txn: &mut sqlx::PgConnection,
     source: &rpc::forge::Vpc,

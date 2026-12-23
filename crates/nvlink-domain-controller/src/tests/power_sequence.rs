@@ -4,6 +4,7 @@
  */
 
 use carbide_uuid::machine::{HostMachineId, MachineId, MachineIdSource, MachineType};
+use carbide_uuid::nvlink::NvLinkDomainId;
 use chrono::{DateTime, Duration, Utc};
 use config_version::ConfigVersion;
 use db::TransactionVending as _;
@@ -21,15 +22,14 @@ use model::rack::{
 use sqlx::PgPool;
 use sqlx::types::Json;
 use tokio::task::JoinSet;
-use uuid::Uuid;
 
-fn host(seed: u8) -> HostMachineId {
+pub(super) fn host(seed: u8) -> HostMachineId {
     MachineId::new(MachineIdSource::Tpm, [seed; 32], MachineType::Host)
         .try_into()
         .unwrap()
 }
 
-fn member(rack_index: u32, slot_index: u32) -> NvLinkDomainMember {
+pub(super) fn member(rack_index: u32, slot_index: u32) -> NvLinkDomainMember {
     NvLinkDomainMember {
         rack_index,
         slot_index,
@@ -46,7 +46,7 @@ fn reset_state(targets: Option<Vec<HostMachineId>>) -> NvLinkDomainState {
     }
 }
 
-async fn fixture(pool: &PgPool, members: Vec<NvLinkDomainMember>) -> NvLinkDomain {
+pub(super) async fn fixture(pool: &PgPool, members: Vec<NvLinkDomainMember>) -> NvLinkDomain {
     sqlx::raw_sql(
         r#"INSERT INTO expected_rack_groups (rack_group_id, topology, racks)
         VALUES ('group', 'topology', '[{"rack_id":"rack-a","members":[]},{"rack_id":"rack-b","members":[]}]');
@@ -56,7 +56,7 @@ async fn fixture(pool: &PgPool, members: Vec<NvLinkDomainMember>) -> NvLinkDomai
     .await
     .unwrap();
     let domain = NvLinkDomain {
-        id: Uuid::new_v4(),
+        id: NvLinkDomainId::new(uuid::Uuid::new_v4().to_string()),
         rack_group_id: "group".parse().unwrap(),
         name: None,
         members,
@@ -64,13 +64,13 @@ async fn fixture(pool: &PgPool, members: Vec<NvLinkDomainMember>) -> NvLinkDomai
     let mut txn = pool.txn_begin().await.unwrap();
     lifecycle::create(&mut txn, &domain).await.unwrap();
     txn.commit().await.unwrap();
-    set_state(pool, domain.id, reset_state(None), None).await;
+    set_state(pool, &domain.id.clone(), reset_state(None), None).await;
     domain
 }
 
-async fn set_state(
+pub(super) async fn set_state(
     pool: &PgPool,
-    domain_id: Uuid,
+    domain_id: &NvLinkDomainId,
     state: NvLinkDomainState,
     scope: Option<MaintenanceScope>,
 ) {
@@ -90,7 +90,7 @@ async fn set_state(
     .unwrap();
 }
 
-async fn insert_host(
+pub(super) async fn insert_host(
     pool: &PgPool,
     id: HostMachineId,
     rack: &str,
@@ -118,7 +118,7 @@ async fn insert_host(
     txn.commit().await.unwrap();
 }
 
-async fn snapshot(pool: &PgPool, id: Uuid) -> NvLinkDomainSnapshot {
+pub(super) async fn snapshot(pool: &PgPool, id: &NvLinkDomainId) -> NvLinkDomainSnapshot {
     lifecycle::find_snapshot(pool, id).await.unwrap().unwrap()
 }
 
@@ -211,7 +211,7 @@ async fn declared_cross_rack_batch_resumes_until_fresh_reboot_reports(pool: PgPo
     let mut tasks = JoinSet::new();
     let mut controller = super::controller(&pool, &mut tasks).await;
     controller.run_single_iteration().await;
-    let submitted = snapshot(&pool, domain.id).await;
+    let submitted = snapshot(&pool, &domain.id.clone()).await;
     assert_eq!(
         submitted.controller_state.value,
         reset_state(Some(targets.to_vec()))
@@ -238,7 +238,7 @@ async fn declared_cross_rack_batch_resumes_until_fresh_reboot_reports(pool: PgPo
     // Even a new boot report cannot complete a request still owned by the machine controller.
     controller.run_single_iteration().await;
     assert_waiting(
-        &snapshot(&pool, domain.id).await,
+        &snapshot(&pool, &domain.id.clone()).await,
         &submitted,
         "waiting for compute host",
     );
@@ -255,7 +255,7 @@ async fn declared_cross_rack_batch_resumes_until_fresh_reboot_reports(pool: PgPo
         report_reboot(&pool, targets[1], time).await;
         controller.run_single_iteration().await;
         assert_waiting(
-            &snapshot(&pool, domain.id).await,
+            &snapshot(&pool, &domain.id.clone()).await,
             &submitted,
             "waiting for compute host",
         );
@@ -263,7 +263,7 @@ async fn declared_cross_rack_batch_resumes_until_fresh_reboot_reports(pool: PgPo
     report_reboot(&pool, targets[1], Some(fresh)).await;
     controller.run_single_iteration().await;
     assert_eq!(
-        snapshot(&pool, domain.id).await.controller_state.value,
+        snapshot(&pool, &domain.id).await.controller_state.value,
         NvLinkDomainState::Maintenance {
             maintenance_state: RackMaintenanceState::ConfigureNmxCluster {
                 configure_nmx_cluster: ConfigureNmxClusterState::Start,
@@ -280,12 +280,12 @@ async fn rejected_later_claim_rolls_back_requests_and_actions_before_retry(pool:
     let targets = [host(1), host(2)];
     insert_host(&pool, targets[0], "rack-a", 1, ManagedHostState::Ready).await;
     insert_host(&pool, targets[1], "rack-b", 2, ManagedHostState::Created).await;
-    let before = snapshot(&pool, domain.id).await;
+    let before = snapshot(&pool, &domain.id.clone()).await;
     let mut tasks = JoinSet::new();
     let mut controller = super::controller(&pool, &mut tasks).await;
     controller.run_single_iteration().await;
     assert_waiting(
-        &snapshot(&pool, domain.id).await,
+        &snapshot(&pool, &domain.id.clone()).await,
         &before,
         "is not eligible for the domain restart request",
     );
@@ -302,7 +302,7 @@ async fn rejected_later_claim_rolls_back_requests_and_actions_before_retry(pool:
         .unwrap();
     controller.run_single_iteration().await;
     assert_eq!(
-        snapshot(&pool, domain.id).await.controller_state.value,
+        snapshot(&pool, &domain.id).await.controller_state.value,
         reset_state(Some(targets.to_vec()))
     );
     for id in targets {
@@ -371,9 +371,9 @@ async fn desired_off_and_replaced_requests_fail_without_overwriting_work(pool: P
             .unwrap();
         sqlx::query("UPDATE power_options SET desired_power_state=CASE WHEN host_id=$1 AND $2 THEN 'off'::host_power_state_t ELSE 'on'::host_power_state_t END")
             .bind(id).bind(saved.is_none()).execute(&pool).await.unwrap();
-        set_state(&pool, domain.id, reset_state(saved), None).await;
+        set_state(&pool, &domain.id.clone(), reset_state(saved), None).await;
         controller.run_single_iteration().await;
-        let after = snapshot(&pool, domain.id).await;
+        let after = snapshot(&pool, &domain.id.clone()).await;
         assert!(
             matches!(&after.controller_state.value, NvLinkDomainState::Error { cause } if cause.contains(expected_cause)),
             "{name}: {after:?}"
@@ -389,12 +389,12 @@ async fn missing_members_wait_and_replacement_does_not_change_saved_batch(pool: 
     let domain = fixture(&pool, vec![member(0, 1), member(1, 2)]).await;
     let targets = [host(1), host(2)];
     insert_host(&pool, targets[0], "rack-a", 1, ManagedHostState::Ready).await;
-    let initial = snapshot(&pool, domain.id).await;
+    let initial = snapshot(&pool, &domain.id.clone()).await;
     let mut tasks = JoinSet::new();
     let mut controller = super::controller(&pool, &mut tasks).await;
     controller.run_single_iteration().await;
     assert_waiting(
-        &snapshot(&pool, domain.id).await,
+        &snapshot(&pool, &domain.id.clone()).await,
         &initial,
         "waiting for declared domain compute members",
     );
@@ -403,7 +403,7 @@ async fn missing_members_wait_and_replacement_does_not_change_saved_batch(pool: 
 
     insert_host(&pool, targets[1], "rack-b", 2, ManagedHostState::Ready).await;
     controller.run_single_iteration().await;
-    let submitted = snapshot(&pool, domain.id).await;
+    let submitted = snapshot(&pool, &domain.id.clone()).await;
     assert_eq!(
         submitted.controller_state.value,
         reset_state(Some(targets.to_vec()))
@@ -421,7 +421,7 @@ async fn missing_members_wait_and_replacement_does_not_change_saved_batch(pool: 
     report_reboot(&pool, replacement, Some(fresh)).await;
     controller.run_single_iteration().await;
     assert_waiting(
-        &snapshot(&pool, domain.id).await,
+        &snapshot(&pool, &domain.id).await,
         &submitted,
         "waiting for saved domain restart targets",
     );
@@ -444,12 +444,15 @@ async fn empty_batches_resume_without_claiming_new_members_and_select_next_activ
     let mut controller = super::controller(&pool, &mut tasks).await;
     controller.run_single_iteration().await;
     assert_eq!(
-        snapshot(&pool, domain.id).await.controller_state.value,
+        snapshot(&pool, &domain.id.clone())
+            .await
+            .controller_state
+            .value,
         reset_state(Some(vec![]))
     );
     controller.run_single_iteration().await;
     assert_eq!(
-        snapshot(&pool, domain.id).await.controller_state.value,
+        snapshot(&pool, &domain.id).await.controller_state.value,
         NvLinkDomainState::Maintenance {
             maintenance_state: RackMaintenanceState::ConfigureNmxCluster {
                 configure_nmx_cluster: ConfigureNmxClusterState::Start,
@@ -458,7 +461,7 @@ async fn empty_batches_resume_without_claiming_new_members_and_select_next_activ
     );
 
     let saved_empty = NvLinkDomain {
-        id: Uuid::new_v4(),
+        id: NvLinkDomainId::new(uuid::Uuid::new_v4().to_string()),
         members: vec![member(0, 2)],
         ..domain
     };
@@ -468,7 +471,7 @@ async fn empty_batches_resume_without_claiming_new_members_and_select_next_activ
     insert_host(&pool, host(1), "rack-a", 2, ManagedHostState::Ready).await;
     set_state(
         &pool,
-        saved_empty.id,
+        &saved_empty.id.clone(),
         reset_state(Some(vec![])),
         Some(MaintenanceScope {
             activities: vec![MaintenanceActivity::PowerSequence],
@@ -478,7 +481,10 @@ async fn empty_batches_resume_without_claiming_new_members_and_select_next_activ
     .await;
     controller.run_single_iteration().await;
     assert_eq!(
-        snapshot(&pool, saved_empty.id).await.controller_state.value,
+        snapshot(&pool, &saved_empty.id)
+            .await
+            .controller_state
+            .value,
         NvLinkDomainState::Maintenance {
             maintenance_state: RackMaintenanceState::Completed,
         }

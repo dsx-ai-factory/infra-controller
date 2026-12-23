@@ -30,7 +30,7 @@ type InfiniBandPartitionCreateRequest struct {
 	Description NullableString `json:"description,omitempty"`
 	// ID of the Site the Partition should belong to
 	SiteId string `json:"siteId"`
-	// String key-value pairs describing Partition labels. Up to 10 key-value pairs can be specified
+	// String key-value pairs describing Partition labels. Up to 10 key-value pairs can be specified. Omitting `labels` or sending `null` or an empty object creates the resource without labels.
 	Labels map[string]string `json:"labels,omitempty"`
 }
 
@@ -146,9 +146,9 @@ func (o *InfiniBandPartitionCreateRequest) SetSiteId(v string) {
 	o.SiteId = v
 }
 
-// GetLabels returns the Labels field value if set, zero value otherwise.
+// GetLabels returns the Labels field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *InfiniBandPartitionCreateRequest) GetLabels() map[string]string {
-	if o == nil || IsNil(o.Labels) {
+	if o == nil {
 		var ret map[string]string
 		return ret
 	}
@@ -193,7 +193,7 @@ func (o InfiniBandPartitionCreateRequest) ToMap() (map[string]interface{}, error
 		toSerialize["description"] = o.Description.Get()
 	}
 	toSerialize["siteId"] = o.SiteId
-	if !IsNil(o.Labels) {
+	if o.Labels != nil {
 		toSerialize["labels"] = o.Labels
 	}
 	return toSerialize, nil

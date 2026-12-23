@@ -5,6 +5,7 @@ package handler
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1205,8 +1206,8 @@ func (dah DeleteAllocationHandler) Handle(c echo.Context) error {
 
 	aDAO := cdbm.NewAllocationDAO(dah.dbSession)
 
-	// start a database transaction
-	err = cdb.WithTx(ctx, dah.dbSession, func(tx *cdb.Tx) error {
+	// Dependency counts must see child admissions that committed while waiting for the grant lock.
+	err = cdb.WithTxOpts(ctx, dah.dbSession, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(tx *cdb.Tx) error {
 		// Check that Allocation exists
 		a, derr := aDAO.GetByID(ctx, tx, aID, []string{"InfrastructureProvider", "Site", "Tenant"})
 		if derr != nil {

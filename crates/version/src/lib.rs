@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Set build script environment variables. Call this from a build script.
@@ -184,7 +184,65 @@ pub fn build() {
         );
 
         println!("cargo:rerun-if-changed={git_head}");
+        // HEAD changes only on a switch or a detached move, so also watch the
+        // files that change when the checked-out branch moves.
+        for path in git_ref_paths(repo) {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
     }
+}
+
+/// The existing files the ref backend rewrites when the checked-out branch
+/// moves. A missing path would make cargo rerun the build script every time.
+fn git_ref_paths(repo: &Path) -> Vec<PathBuf> {
+    let repo = repo.to_string_lossy();
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .args(["-C", repo.as_ref()])
+            .args(args)
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+    };
+    let Some(dirs) = git(&[
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-dir",
+        "--git-common-dir",
+    ]) else {
+        return Vec::new();
+    };
+    let mut dirs = dirs.lines().map(PathBuf::from);
+    let (Some(git_dir), Some(common_dir)) = (dirs.next(), dirs.next()) else {
+        return Vec::new();
+    };
+
+    let tables = common_dir.join("reftable/tables.list");
+    let mut paths = if tables.exists() {
+        // reftable: HEAD is a fixed stub. Branch updates rewrite the shared
+        // table list, and a linked worktree's switch rewrites its own.
+        vec![tables, git_dir.join("reftable/tables.list")]
+    } else if let Some(branch) = git(&["symbolic-ref", "--quiet", "HEAD"]) {
+        // files: moving a branch rewrites its loose ref, or creates one when
+        // the branch is only in packed-refs, so fall back to the nearest
+        // existing directory under refs/.
+        let refs = common_dir.join("refs");
+        common_dir
+            .join(branch)
+            .ancestors()
+            .take_while(|path| path.starts_with(&refs))
+            .find(|path| path.exists())
+            .map(Path::to_path_buf)
+            .into_iter()
+            .collect()
+    } else {
+        // Detached HEAD: HEAD itself holds the commit.
+        Vec::new()
+    };
+    paths.retain(|path| path.exists());
+    paths.dedup();
+    paths
 }
 
 /// In CI the committer date comes from the environment, like the SHA and
@@ -493,6 +551,106 @@ mod tests {
             build_date(snapshot.path(), None, Some(SOURCE_DATE_EPOCH.to_string())),
             SOURCE_DATE
         );
+    }
+
+    // The bytes of every file cargo watches through `paths`, expanding a
+    // directory to the files under it. Reading fails if a path is missing.
+    fn snapshot(paths: &[PathBuf]) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut files = Vec::new();
+        let mut pending = paths.to_vec();
+        while let Some(path) = pending.pop() {
+            if path.is_dir() {
+                for entry in std::fs::read_dir(&path).expect("read watched directory") {
+                    pending.push(entry.expect("read watched entry").path());
+                }
+            } else {
+                let bytes = std::fs::read(&path).expect("read watched file");
+                files.push((path, bytes));
+            }
+        }
+        files.sort();
+        files
+    }
+
+    // Moving the checked-out branch leaves a loose HEAD untouched (#10586),
+    // so a file watched before the move must change, and nothing may change
+    // between builds without a move.
+    #[test]
+    fn ref_paths_change_when_head_moves() {
+        let commit: &[&str] = &["commit", "--quiet", "--allow-empty", "-m", "next"];
+        let no_reflog_packed: &[&[&str]] = &[
+            &["config", "core.logAllRefUpdates", "false"],
+            &["pack-refs", "--all"],
+        ];
+        for (scenario, reftable, setup, worktree, operation) in [
+            ("files: commit", false, &[][..], false, commit),
+            (
+                "files: packed branch, no reflog",
+                false,
+                no_reflog_packed,
+                false,
+                commit,
+            ),
+            ("files: linked worktree commit", false, &[], true, commit),
+            ("reftable: commit", true, &[], false, commit),
+            ("reftable: linked worktree commit", true, &[], true, commit),
+            (
+                "reftable: linked worktree switch",
+                true,
+                &[],
+                true,
+                &["switch", "--quiet", "other"][..],
+            ),
+        ] {
+            let dir = tempfile::tempdir().expect("create temporary directory");
+            let repo = dir.path().join("repo");
+            std::fs::create_dir(&repo).expect("create repository directory");
+            let mut init = vec!["init", "--quiet"];
+            if reftable {
+                init.push("--ref-format=reftable");
+                let supported = Command::new("git")
+                    .args(&init)
+                    .current_dir(&repo)
+                    .status()
+                    .is_ok_and(|status| status.success());
+                if !supported {
+                    eprintln!("{scenario}: skipped, git does not support reftable");
+                    continue;
+                }
+            } else {
+                git(&repo, &init);
+            }
+            git(
+                &repo,
+                &["commit", "--quiet", "--allow-empty", "-m", "initial"],
+            );
+            git(&repo, &["branch", "other"]);
+            let checkout = if worktree {
+                let checkout = dir.path().join("worktree");
+                let path = checkout.to_string_lossy().to_string();
+                git(
+                    &repo,
+                    &["worktree", "add", "--quiet", "-b", "linked", &path],
+                );
+                checkout
+            } else {
+                repo
+            };
+            for step in setup {
+                git(&checkout, step);
+            }
+
+            let paths = git_ref_paths(&checkout);
+            assert!(!paths.is_empty(), "{scenario}: no watched paths");
+            let before = snapshot(&paths);
+            assert_eq!(
+                snapshot(&paths),
+                before,
+                "{scenario}: changed without a move"
+            );
+            git(&checkout, operation);
+            assert_ne!(snapshot(&paths), before, "{scenario}: move not seen");
+        }
     }
 
     #[test]

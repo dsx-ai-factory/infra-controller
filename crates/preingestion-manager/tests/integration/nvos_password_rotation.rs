@@ -7,8 +7,9 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use api_test_helper::mock_rms::MockRmsApi;
-use carbide_preingestion_manager::PreingestionManager;
 use carbide_preingestion_manager::test_support::set_switch_certificate_request_timeout;
+use carbide_preingestion_manager::{PreingestionManager, SwitchFirmwareDependencies};
+use carbide_rack_controller::firmware_object::FirmwareObjectFetcher;
 use carbide_redfish::libredfish::test_support::RedfishSim;
 use carbide_secrets::credentials::{CredentialKey, Credentials};
 use carbide_test_harness::prelude::*;
@@ -28,8 +29,8 @@ use model::expected_switch::{ExpectedNvosInterface, ExpectedSwitch};
 use model::firmware::FirmwareComponentType;
 use model::machine_interface::InterfaceType;
 use model::rack_type::{
-    RackCapabilitiesSet, RackCapabilitySwitch, RackHardwareTopology, RackProductFamily,
-    RackProfile, RackProfileConfig,
+    RackCapabilitiesSet, RackCapabilitySwitch, RackFirmwareObjectConfig, RackHardwareTopology,
+    RackProductFamily, RackProfile, RackProfileConfig,
 };
 use model::site_explorer::{
     InitialBmcResetPhase, NvosPasswordRotationState, PreingestionState,
@@ -40,26 +41,37 @@ use rpc::forge::DhcpDiscovery;
 
 use crate::common;
 
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+/// Serves a fixed firmware object, as the rack profile's URL would.
+#[derive(Debug)]
+struct StaticFirmwareObjectFetcher;
+
+#[async_trait::async_trait]
+impl FirmwareObjectFetcher for StaticFirmwareObjectFetcher {
+    async fn fetch(&self, _url: &str, _timeout: Duration) -> Result<String, String> {
+        Ok(r#"{"switch":"firmware"}"#.to_string())
+    }
+}
+
+pub(crate) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const PROFILE_ID: &str = "preingestion-nvos";
 const CURRENT_PASSWORD: &str = "Current-Nvos-Password-0!";
 const INITIAL_TARGET_PASSWORD: &str = "Older-Nvos-Password-0!";
 const TARGET_PASSWORD: &str = "Next-Nvos-Password-1!";
 
-struct Fixture {
+pub(crate) struct Fixture {
     env: TestHarness,
-    rms: Arc<MockRmsApi>,
-    bmc_mac: MacAddress,
-    bmc_ip: IpAddr,
+    pub(crate) rms: Arc<MockRmsApi>,
+    pub(crate) bmc_mac: MacAddress,
+    pub(crate) bmc_ip: IpAddr,
     nvos_mac: MacAddress,
-    nvos_ip: IpAddr,
+    pub(crate) nvos_ip: IpAddr,
     firmware_updates_enabled: bool,
     switch_mtls_services: Vec<i32>,
 }
 
 impl Fixture {
-    async fn new(pool: &PgPool, with_nvos_address: bool) -> TestResult<Self> {
+    pub(crate) async fn new(pool: &PgPool, with_nvos_address: bool) -> TestResult<Self> {
         let env = TestHarness::builder(pool.clone()).build().await;
         let domain = env.test_domain().await;
         let underlay = env
@@ -159,12 +171,72 @@ impl Fixture {
     }
 
     fn manager(&self, pool: &PgPool) -> PreingestionManager {
-        let profiles = RackProfileConfig {
+        self.manager_with_switch_firmware(pool, None)
+    }
+
+    /// Builds a manager whose switch firmware updates go through the rack-level
+    /// RMS managers. The profile has a firmware object only when
+    /// `firmware_object` is set.
+    pub(crate) fn manager_with_switch_firmware(
+        &self,
+        pool: &PgPool,
+        firmware_object: Option<RackFirmwareObjectConfig>,
+    ) -> PreingestionManager {
+        self.manager_with_component_manager(
+            pool,
+            Some(self.component_manager(pool)),
+            firmware_object,
+        )
+    }
+
+    fn switch_firmware(
+        &self,
+        firmware_object: Option<RackFirmwareObjectConfig>,
+    ) -> SwitchFirmwareDependencies {
+        let instrumentation = carbide_instrument::Instrumentation::noop();
+        SwitchFirmwareDependencies {
+            rack_profiles: Self::profiles(firmware_object),
+            firmware_object_fetcher: Arc::new(StaticFirmwareObjectFetcher),
+            rack_firmware_update_manager: Some(Arc::new(
+                component_manager::rms::rms_rack_firmware_update_manager(
+                    self.rms.clone(),
+                    instrumentation.clone(),
+                ),
+            )),
+            nvos_update_manager: Some(Arc::new(component_manager::rms::rms_nvos_update_manager(
+                self.rms.clone(),
+                instrumentation,
+            ))),
+        }
+    }
+
+    fn component_manager(&self, pool: &PgPool) -> Arc<ComponentManager> {
+        let backend = Arc::new(RmsBackend::new(
+            self.rms.clone(),
+            None,
+            pool.clone(),
+            Arc::new(Self::profiles(None)),
+            false,
+            carbide_instrument::Instrumentation::noop(),
+        ));
+        Arc::new(ComponentManager::new(
+            backend,
+            Arc::new(MockPowerShelfManager),
+            Arc::new(MockComputeTrayManager),
+            false,
+            false,
+            false,
+        ))
+    }
+
+    fn profiles(firmware_object: Option<RackFirmwareObjectConfig>) -> RackProfileConfig {
+        RackProfileConfig {
             rack_profiles: [(
                 PROFILE_ID.to_string(),
                 RackProfile {
                     product_family: Some(RackProductFamily::Gb200),
                     rack_hardware_topology: Some(RackHardwareTopology::Gb200Nvl72r1C2g4Topology),
+                    firmware_object,
                     rack_capabilities: RackCapabilitiesSet {
                         switch: RackCapabilitySwitch {
                             count: 1,
@@ -177,30 +249,14 @@ impl Fixture {
                 },
             )]
             .into(),
-        };
-        let backend = Arc::new(RmsBackend::new(
-            self.rms.clone(),
-            None,
-            pool.clone(),
-            Arc::new(profiles),
-            false,
-            carbide_instrument::Instrumentation::noop(),
-        ));
-        let component_manager = Arc::new(ComponentManager::new(
-            backend,
-            Arc::new(MockPowerShelfManager),
-            Arc::new(MockComputeTrayManager),
-            false,
-            false,
-            false,
-        ));
-        self.manager_with_component_manager(pool, Some(component_manager))
+        }
     }
 
     fn manager_with_component_manager(
         &self,
         pool: &PgPool,
         component_manager: Option<Arc<ComponentManager>>,
+        firmware_object: Option<RackFirmwareObjectConfig>,
     ) -> PreingestionManager {
         let config = default_config::get();
         config
@@ -229,6 +285,7 @@ impl Fixture {
                 component_manager,
                 self.env.api().credential_manager().clone(),
                 self.switch_mtls_services.clone(),
+                self.switch_firmware(firmware_object),
             ),
             None => manager,
         }
@@ -273,7 +330,7 @@ impl Fixture {
         Ok(())
     }
 
-    async fn state(&self, pool: &PgPool) -> TestResult<PreingestionState> {
+    pub(crate) async fn state(&self, pool: &PgPool) -> TestResult<PreingestionState> {
         self.state_at(pool, self.bmc_ip).await
     }
 
@@ -297,7 +354,7 @@ impl Fixture {
             .expect("read per-switch NVOS credentials"))
     }
 
-    async fn store_credentials(&self, credentials: &Credentials) {
+    pub(crate) async fn store_credentials(&self, credentials: &Credentials) {
         self.env
             .api()
             .credential_manager()
@@ -309,6 +366,21 @@ impl Fixture {
             )
             .await
             .expect("store per-switch NVOS credentials");
+    }
+
+    /// Stores the firmware artifact access token that a rack profile names.
+    pub(crate) async fn store_firmware_access_token(&self, name: &str, token: &str) {
+        self.env
+            .api()
+            .credential_manager()
+            .set_credentials(
+                &CredentialKey::FirmwareArtifactAccessToken {
+                    name: name.to_string(),
+                },
+                &Credentials::new("", token),
+            )
+            .await
+            .expect("store the firmware artifact access token");
     }
 
     async fn run_to_state(
@@ -1550,7 +1622,7 @@ async fn unavailable_rotation_backend_enters_check_then_reports_error(pool: PgPo
         )
         .await?;
         txn.commit().await?;
-        let manager = fixture.manager_with_component_manager(&pool, component_manager);
+        let manager = fixture.manager_with_component_manager(&pool, component_manager, None);
         manager.run_single_iteration().await?;
         assert_eq!(fixture.state(&pool).await?, check_state(), "{label}");
 

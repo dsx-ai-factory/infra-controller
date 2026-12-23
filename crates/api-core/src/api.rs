@@ -44,7 +44,7 @@ use carbide_secrets::certificates::CertificateProvider;
 use carbide_secrets::credentials::{
     BmcCredentialType, CredentialKey, CredentialManager, CredentialType, Credentials,
 };
-use carbide_site_explorer::{AuthenticatedBmc, EndpointExplorationService, EndpointExplorer};
+use carbide_site_explorer::{AuthenticatedBmc, EndpointExplorationService};
 use carbide_utils::redfish::{BmcAccessInfo, parse_uri_host_ip};
 use carbide_uuid::machine::{
     AsMachineId, DpuMachineId, MachineId, MachineInterfaceId, StableHostMachineId,
@@ -125,7 +125,6 @@ pub struct Api {
     pub runtime_config: Arc<CarbideConfig>,
     pub(crate) dpu_health_log_limiter: LogLimiter<DpuMachineId>,
     pub dynamic_settings: DynamicSettings,
-    pub(crate) endpoint_explorer: Arc<dyn EndpointExplorer>,
     /// Authenticated BMC client for admin operations, supplied independently of
     /// endpoint exploration.
     pub(crate) bmc_client: Arc<dyn AuthenticatedBmc>,
@@ -177,7 +176,6 @@ fn _validate_api_auto_traits(api: &Api) {
         runtime_config,
         dpu_health_log_limiter,
         dynamic_settings,
-        endpoint_explorer,
         bmc_client,
         endpoint_exploration_service,
         scout_stream_registry,
@@ -212,7 +210,6 @@ fn _validate_api_auto_traits(api: &Api) {
     assert_send_sync(runtime_config);
     assert_send_sync(dpu_health_log_limiter);
     assert_send_sync(dynamic_settings);
-    assert_send_sync(endpoint_explorer);
     assert_send_sync(bmc_client);
     assert_send_sync(endpoint_exploration_service);
     assert_send_sync(scout_stream_registry);
@@ -3438,6 +3435,20 @@ impl Forge for Api {
         crate::handlers::nic_firmware::get_desired(self, request).await
     }
 
+    async fn request_nic_firmware_update(
+        &self,
+        request: Request<rpc::RequestNicFirmwareUpdateRequest>,
+    ) -> Result<Response<rpc::NicFirmwareUpdateStatus>, Status> {
+        crate::handlers::nic_firmware::idle::request(self, request).await
+    }
+
+    async fn get_nic_firmware_update_status(
+        &self,
+        request: Request<rpc::GetNicFirmwareUpdateStatusRequest>,
+    ) -> Result<Response<rpc::NicFirmwareUpdateStatus>, Status> {
+        crate::handlers::nic_firmware::idle::status(self, request).await
+    }
+
     async fn delete_nic_firmware_profile(
         &self,
         request: Request<rpc::DeleteNicFirmwareProfileRequest>,
@@ -3613,6 +3624,20 @@ impl Forge for Api {
         request: Request<rpc::NvLinkLogicalPartitionUpdateRequest>,
     ) -> Result<Response<rpc::NvLinkLogicalPartitionUpdateResult>, Status> {
         crate::handlers::logical_partition::update(self, request).await
+    }
+
+    async fn set_nv_link_logical_partition_multicast_groups_limit(
+        &self,
+        request: Request<rpc::SetNvLinkLogicalPartitionMulticastGroupsLimitRequest>,
+    ) -> Result<Response<rpc::NvLinkLogicalPartition>, Status> {
+        crate::handlers::logical_partition::set_multicast_groups_limit(self, request).await
+    }
+
+    async fn recreate_nv_link_partition(
+        &self,
+        request: Request<rpc::RecreateNvLinkPartitionRequest>,
+    ) -> Result<Response<()>, Status> {
+        crate::handlers::nvl_partition::recreate(self, request).await
     }
 
     async fn nmxc_browse(

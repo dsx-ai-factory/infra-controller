@@ -209,6 +209,7 @@ func (cemh CreateExpectedMachineHandler) Handle(c echo.Context) error {
 				SiteID:                   site.ID,
 				BmcMacAddress:            apiRequest.BmcMacAddress,
 				BmcIpAddress:             apiRequest.BmcIpAddress,
+				BmcIpAllocation:          apiRequest.BmcIpAllocation,
 				ChassisSerialNumber:      apiRequest.ChassisSerialNumber,
 				SkuID:                    apiRequest.SkuID,
 				FallbackDpuSerialNumbers: apiRequest.FallbackDPUSerialNumbers,
@@ -1127,6 +1128,7 @@ func (cemh CreateExpectedMachinesHandler) Handle(c echo.Context) error {
 			SiteID:                   site.ID,
 			BmcMacAddress:            machineReq.BmcMacAddress,
 			BmcIpAddress:             machineReq.BmcIpAddress,
+			BmcIpAllocation:          machineReq.BmcIpAllocation,
 			ChassisSerialNumber:      machineReq.ChassisSerialNumber,
 			SkuID:                    machineReq.SkuID,
 			FallbackDpuSerialNumbers: machineReq.FallbackDPUSerialNumbers,
@@ -2017,6 +2019,7 @@ func (h ReplaceAllExpectedMachinesHandler) Handle(c echo.Context) error {
 			Model: machine.Model, Description: machine.Description, ServerName: machine.ServerName, SlotID: machine.SlotID,
 			TrayIdx: machine.TrayIdx, HostID: machine.HostID, IsDpfEnabled: machine.IsDpfEnabled,
 			DpuPolicy:            machine.DpuPolicy,
+			BmcIpAllocation:      machine.BmcIpAllocation,
 			RetainBmcCredentials: machine.RetainBmcCredentials, Labels: machine.Labels,
 			HostLifecycleProfile: machine.HostLifecycleProfile.ToDBModel(), CreatedBy: dbUser.ID,
 		})

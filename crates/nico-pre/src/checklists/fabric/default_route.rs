@@ -30,11 +30,12 @@ use std::net::IpAddr;
 use eyre::eyre;
 use serde::Deserialize;
 
+use super::frr::ssh_target;
 use super::vantage::expected_next_hop;
 use crate::derived_values;
 use crate::harness::{Ctx, Outcome};
 use crate::probe::{self, Runner, Target};
-use crate::sitedef::{DefaultRoute, SiteController, SiteDef};
+use crate::sitedef::{DefaultRoute, SiteDef};
 
 /// The script a DPU runs: `vtysh` in the HBN container, whose id `crictl` finds. A listing that
 /// fails (a refused `sudo`) is told apart from one that is empty: the first stops with the reason
@@ -222,14 +223,6 @@ fn judge_dpu(protocols: &[String], selected: Option<&FrrRoute>, want: DefaultRou
             found: r.protocol.clone(),
         },
     }
-}
-
-fn ssh_target(sc: &SiteController) -> Option<Target> {
-    let ssh = sc.dpu_ssh.as_ref()?;
-    Some(Target::Ssh(match &ssh.user {
-        Some(u) => format!("{u}@{}", ssh.address),
-        None => ssh.address.to_string(),
-    }))
 }
 
 fn read_host(runner: &Runner, host: &str) -> Result<Vec<HostRoute>, String> {

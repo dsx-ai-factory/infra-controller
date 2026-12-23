@@ -189,7 +189,10 @@ async fn test_zero_dpu_rediscovery_after_stable_registration(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let _admission_test_guard = ADMIN_LOCK_ADMISSION_TEST_SERIAL.lock().await;
-    let test_harness = TestHarness::builder(pool.clone()).build().await;
+    let test_harness = TestHarness::builder(pool.clone())
+        .with_sitewide_bmc_credentials()
+        .build()
+        .await;
     let domain = test_harness.test_domain().await;
     let network_controller = test_harness.network_controller();
     let underlay_segment = network_controller.create_underlay_segment(&domain).await;
@@ -1847,12 +1850,15 @@ async fn test_ingested_host_ipv6_alias_preserves_inventory_and_settled_dpu_mode(
     explorer.insert_endpoints(vec![(alias, fixture.host_report.clone())]);
     let identified = explorer.run_single_iteration().await?;
 
-    assert!(
+    // Changing how Explorer reaches the BMC does not select IPv6 for host boot.
+    assert_eq!(
         mock.explore_endpoint_calls
             .lock()
             .unwrap()
             .iter()
-            .any(|call| call.ip_address == alias)
+            .find(|call| call.ip_address == alias)
+            .map(|call| call.boot_address_family),
+        Some(bmc_platform::IpAddressFamily::Ipv4)
     );
     let discovered = db::explored_endpoints::find_all_by_ip(alias, &env.pool).await?;
     assert_eq!(discovered.len(), 1);

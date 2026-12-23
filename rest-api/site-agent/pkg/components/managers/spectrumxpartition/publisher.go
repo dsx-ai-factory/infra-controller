@@ -4,9 +4,9 @@
 package spectrumxpartition
 
 import (
+	wfmgr "github.com/NVIDIA/infra-controller/rest-api/site-agent/pkg/components/managers/workflow"
 	swa "github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/activity"
 	sww "github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/workflow"
-	"github.com/google/uuid"
 )
 
 // RegisterPublisher registers SpectrumX Partition inventory workflow and activity with Temporal.
@@ -22,14 +22,7 @@ func (api *API) RegisterPublisher() error {
 	ManagerAccess.Data.EB.Log.Info().Msg("SpectrumXPartition: Successfully registered DiscoverSpectrumXPartitionInventory workflow")
 
 	// Register DiscoverSpectrumXPartitionInventory activity
-	inventoryManager := swa.NewManageSpectrumXPartitionInventory(swa.ManageInventoryConfig{
-		SiteID:                uuid.MustParse(ManagerAccess.Conf.EB.Temporal.ClusterID),
-		CoreGrpcAtomicClient:  ManagerAccess.Data.EB.Managers.CoreGrpc.Client,
-		TemporalPublishClient: ManagerAccess.Data.EB.Managers.Workflow.Temporal.Publisher,
-		TemporalPublishQueue:  ManagerAccess.Conf.EB.Temporal.TemporalPublishQueue,
-		SitePageSize:          InventoryCarbidePageSize,
-		CloudPageSize:         InventoryCloudPageSize,
-	})
+	inventoryManager := swa.NewManageSpectrumXPartitionInventory(wfmgr.InventoryConfig(InventoryCarbidePageSize))
 
 	ManagerAccess.Data.EB.Managers.Workflow.Temporal.Worker.RegisterActivity(inventoryManager.DiscoverSpectrumXPartitionInventory)
 	ManagerAccess.Data.EB.Log.Info().Msg("SpectrumXPartition: Successfully registered DiscoverSpectrumXPartitionInventory activity")

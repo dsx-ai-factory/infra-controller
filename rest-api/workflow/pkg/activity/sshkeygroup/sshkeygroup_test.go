@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1488,15 +1489,30 @@ func TestManageSSHKeyGroup_getTenantKeysetDetailsFromSite(t *testing.T) {
 		}
 	}
 
+	widePage := make([]*corev1.TenantKeysetIdentifier, 60)
+	widePageResponse := &corev1.TenantKeySetList{}
+	widePageVersions := map[string]string{}
+	widePageFirstBatchVersions := map[string]string{}
+	for i := range widePage {
+		widePage[i] = &corev1.TenantKeysetIdentifier{OrganizationId: tenantOrg, KeysetId: uuid.NewString()}
+		version := fmt.Sprintf("wide-page-version-%d", i)
+		widePageResponse.Keyset = append(widePageResponse.Keyset, detailedKeyset(widePage[i], version))
+		widePageVersions[getTenantKeysetKey(widePage[i])] = version
+		if i < tenantKeysetDetailBatchSize {
+			widePageFirstBatchVersions[getTenantKeysetKey(widePage[i])] = version
+		}
+	}
+
 	tests := []struct {
-		name                string
-		identifiers         []*corev1.TenantKeysetIdentifier
-		response            *corev1.TenantKeySetList
-		getErr              error
-		addUnknownField     bool
-		wantErr             bool
-		wantVersions        map[string]string
-		wantWorkflowStarted bool
+		name        string
+		identifiers []*corev1.TenantKeysetIdentifier
+		response    *corev1.TenantKeySetList
+		// failingBatch is the 1-based batch whose result fails. Zero fails none.
+		failingBatch    int
+		addUnknownField bool
+		wantErr         bool
+		wantVersions    map[string]string
+		wantBatchSizes  []int
 	}{
 		{
 			name:        "returns batched details by identifier",
@@ -1510,7 +1526,14 @@ func TestManageSSHKeyGroup_getTenantKeysetDetailsFromSite(t *testing.T) {
 				getTenantKeysetKey(firstIdentifier):  "first-detailed-version",
 				getTenantKeysetKey(secondIdentifier): "second-detailed-version",
 			},
-			wantWorkflowStarted: true,
+			wantBatchSizes: []int{2},
+		},
+		{
+			name:           "splits a page above the batch size",
+			identifiers:    widePage,
+			response:       widePageResponse,
+			wantVersions:   widePageVersions,
+			wantBatchSizes: []int{25, 25, 10},
 		},
 		{
 			name:        "returns available details when Core omits a keyset",
@@ -1521,15 +1544,24 @@ func TestManageSSHKeyGroup_getTenantKeysetDetailsFromSite(t *testing.T) {
 			wantVersions: map[string]string{
 				getTenantKeysetKey(firstIdentifier): "first-detailed-version",
 			},
-			wantWorkflowStarted: true,
+			wantBatchSizes: []int{2},
 		},
 		{
-			name:                "returns the proxy failure",
-			identifiers:         []*corev1.TenantKeysetIdentifier{firstIdentifier},
-			response:            &corev1.TenantKeySetList{},
-			getErr:              fmt.Errorf("core proxy failure"),
-			wantErr:             true,
-			wantWorkflowStarted: true,
+			name:           "returns the proxy failure",
+			identifiers:    []*corev1.TenantKeysetIdentifier{firstIdentifier},
+			response:       &corev1.TenantKeySetList{},
+			failingBatch:   1,
+			wantErr:        true,
+			wantBatchSizes: []int{1},
+		},
+		{
+			name:           "keeps the batches before a failed batch",
+			identifiers:    widePage,
+			response:       widePageResponse,
+			failingBatch:   2,
+			wantErr:        true,
+			wantVersions:   widePageFirstBatchVersions,
+			wantBatchSizes: []int{25, 25},
 		},
 		{
 			name:         "does not start a workflow for an empty request",
@@ -1543,19 +1575,34 @@ func TestManageSSHKeyGroup_getTenantKeysetDetailsFromSite(t *testing.T) {
 			siteClientPool := sc.NewClientPool(nil)
 			siteClientPool.IDClientMap[siteID.String()] = temporalClient
 
-			var workflowRun *tmocks.WorkflowRun
-			if tc.wantWorkflowStarted {
-				responseJSON, err := protojson.Marshal(tc.response)
-				require.NoError(t, err)
-				if tc.addUnknownField {
-					responseJSON = []byte(strings.TrimSuffix(string(responseJSON), "}") + `,"futureField":"ignored"}`)
+			// Each request is answered with the keysets Core holds for that batch.
+			var requested [][]*corev1.TenantKeysetIdentifier
+			var batchContexts []context.Context
+			workflowRun := &tmocks.WorkflowRun{}
+			for batchIndex := range tc.wantBatchSizes {
+				var getErr error
+				if batchIndex+1 == tc.failingBatch {
+					getErr = fmt.Errorf("core proxy failure")
 				}
-
-				workflowRun = &tmocks.WorkflowRun{}
 				workflowRun.On("Get", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+					assert.True(t, args.Get(0) == batchContexts[len(batchContexts)-1], "the result is read under the context of its batch")
+					batchResponse := &corev1.TenantKeySetList{}
+					for _, keyset := range tc.response.GetKeyset() {
+						if slices.ContainsFunc(requested[len(requested)-1], func(identifier *corev1.TenantKeysetIdentifier) bool {
+							return getTenantKeysetKey(identifier) == getTenantKeysetKey(keyset.GetKeysetIdentifier())
+						}) {
+							batchResponse.Keyset = append(batchResponse.Keyset, keyset)
+						}
+					}
+					responseJSON, err := protojson.Marshal(batchResponse)
+					require.NoError(t, err)
+					if tc.addUnknownField {
+						responseJSON = []byte(strings.TrimSuffix(string(responseJSON), "}") + `,"futureField":"ignored"}`)
+					}
 					args.Get(1).(*grpcproxy.Response).ResponseJSON = responseJSON
-				}).Return(tc.getErr).Once()
-
+				}).Return(getErr).Once()
+			}
+			if len(tc.wantBatchSizes) > 0 {
 				temporalClient.On(
 					"ExecuteWorkflow",
 					mock.Anything,
@@ -1566,41 +1613,53 @@ func TestManageSSHKeyGroup_getTenantKeysetDetailsFromSite(t *testing.T) {
 					}),
 					grpcproxy.Core.WorkflowName,
 					mock.MatchedBy(func(request grpcproxy.Request) bool {
-						if request.FullMethod != corev1.Forge_FindTenantKeysetsByIds_FullMethodName {
-							return false
-						}
-						var decoded corev1.TenantKeysetsByIdsRequest
-						decodeErr := protojson.Unmarshal(request.RequestJSON, &decoded)
-						if decodeErr != nil || !decoded.GetIncludeKeyData() ||
-							len(decoded.GetKeysetIds()) != len(tc.identifiers) {
-							return false
-						}
-						for index, expected := range tc.identifiers {
-							actual := decoded.GetKeysetIds()[index]
-							if actual.GetOrganizationId() != expected.GetOrganizationId() ||
-								actual.GetKeysetId() != expected.GetKeysetId() {
-								return false
-							}
-						}
-						return true
+						return request.FullMethod == corev1.Forge_FindTenantKeysetsByIds_FullMethodName
 					}),
-				).Return(workflowRun, nil).Once()
+				).Run(func(args mock.Arguments) {
+					var decoded corev1.TenantKeysetsByIdsRequest
+					require.NoError(t, protojson.Unmarshal(args.Get(3).(grpcproxy.Request).RequestJSON, &decoded))
+					assert.True(t, decoded.GetIncludeKeyData())
+					requested = append(requested, decoded.GetKeysetIds())
+					// Each batch has its own timeout, released before the next batch starts.
+					for _, earlier := range batchContexts {
+						assert.Error(t, earlier.Err(), "the context of an earlier batch is still open")
+					}
+					batchContext := args.Get(0).(context.Context)
+					_, hasDeadline := batchContext.Deadline()
+					assert.True(t, hasDeadline)
+					batchContexts = append(batchContexts, batchContext)
+				}).Return(workflowRun, nil).Times(len(tc.wantBatchSizes))
 			}
 
 			manager := ManageSSHKeyGroup{siteClientPool: siteClientPool}
 			got, err := manager.getTenantKeysetDetailsFromSite(context.Background(), siteID, tc.identifiers)
 			assert.Equal(t, tc.wantErr, err != nil)
-			if !tc.wantErr {
-				require.Len(t, got, len(tc.wantVersions))
-				for key, wantVersion := range tc.wantVersions {
-					require.Contains(t, got, key)
-					assert.Equal(t, wantVersion, got[key].GetVersion())
+			require.Len(t, got, len(tc.wantVersions))
+			for key, wantVersion := range tc.wantVersions {
+				require.Contains(t, got, key)
+				assert.Equal(t, wantVersion, got[key].GetVersion())
+			}
+			for _, batchContext := range batchContexts {
+				assert.Error(t, batchContext.Err(), "a batch context is still open after the call")
+			}
+
+			// The batches carry each identifier once, in order, through a failed batch.
+			var gotBatchSizes []int
+			var gotKeys, wantKeys []string
+			for _, batch := range requested {
+				gotBatchSizes = append(gotBatchSizes, len(batch))
+				for _, identifier := range batch {
+					gotKeys = append(gotKeys, getTenantKeysetKey(identifier))
 				}
 			}
-			temporalClient.AssertExpectations(t)
-			if workflowRun != nil {
-				workflowRun.AssertExpectations(t)
+			for _, identifier := range tc.identifiers[:len(gotKeys)] {
+				wantKeys = append(wantKeys, getTenantKeysetKey(identifier))
 			}
+			assert.Equal(t, tc.wantBatchSizes, gotBatchSizes)
+			assert.Equal(t, wantKeys, gotKeys)
+
+			temporalClient.AssertExpectations(t)
+			workflowRun.AssertExpectations(t)
 		})
 	}
 }
@@ -2139,6 +2198,90 @@ func TestManageSSHKeyGroup_UpdateSSHKeyGroupsInDB(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A failed recovery detail batch must not cost the groups of the batches before it,
+// including a group that Core returns without keys.
+func TestManageSSHKeyGroup_UpdateSSHKeyGroupsInDB_RecoversBatchesBeforeAFailedBatch(t *testing.T) {
+	ctx := context.Background()
+
+	dbSession := util.TestInitDB(t)
+	defer dbSession.Close()
+
+	util.TestSetupSchema(t, dbSession)
+
+	ipOrg := "test-provider-org"
+	ipu := util.TestBuildUser(t, dbSession, uuid.NewString(), []string{ipOrg}, []string{"FORGE_PROVIDER_ADMIN"})
+	ip := util.TestBuildInfrastructureProvider(t, dbSession, "test-provider", ipOrg, ipu)
+
+	tnOrg := "test-tenant-org"
+	tnu := util.TestBuildUser(t, dbSession, uuid.NewString(), []string{tnOrg}, []string{"FORGE_TENANT_ADMIN"})
+	tn := util.TestBuildTenant(t, dbSession, "Test Tenant", tnOrg, nil, tnu)
+
+	st := util.TestBuildSite(t, dbSession, ip, "test-site", cdbm.SiteStatusRegistered, nil, ipu)
+
+	// The page holds one group more than a detail batch. Core answers the first batch,
+	// where the first group has no keys, and fails the second batch.
+	inventory := &corev1.SSHKeyGroupInventory{}
+	firstBatchResponse := &corev1.TenantKeySetList{}
+	var firstBatchGroupIDs []uuid.UUID
+	for i := range tenantKeysetDetailBatchSize + 1 {
+		groupID := uuid.New()
+		identifier := &corev1.TenantKeysetIdentifier{OrganizationId: tn.Org, KeysetId: groupID.String()}
+		version := fmt.Sprintf("recovered-version-%d", i)
+		inventory.TenantKeysets = append(inventory.TenantKeysets, &corev1.TenantKeyset{
+			KeysetIdentifier: identifier,
+			Version:          version,
+		})
+		if i == tenantKeysetDetailBatchSize {
+			continue
+		}
+		detailedKeyset := &corev1.TenantKeyset{
+			KeysetIdentifier: identifier,
+			KeysetContent:    &corev1.TenantKeysetContent{},
+			Version:          version,
+		}
+		if i > 0 {
+			detailedKeyset.KeysetContent.PublicKeys = []*corev1.TenantPublicKey{{PublicKey: testRecoveredED25519Key}}
+		}
+		firstBatchResponse.Keyset = append(firstBatchResponse.Keyset, detailedKeyset)
+		firstBatchGroupIDs = append(firstBatchGroupIDs, groupID)
+	}
+	lastGroupID := uuid.MustParse(inventory.TenantKeysets[tenantKeysetDetailBatchSize].GetKeysetIdentifier().GetKeysetId())
+	firstBatchResponseJSON, err := protojson.Marshal(firstBatchResponse)
+	require.NoError(t, err)
+
+	firstBatchRun := &tmocks.WorkflowRun{}
+	firstBatchRun.On("Get", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+		args.Get(1).(*grpcproxy.Response).ResponseJSON = firstBatchResponseJSON
+	}).Return(nil).Once()
+	secondBatchRun := &tmocks.WorkflowRun{}
+	secondBatchRun.On("Get", mock.Anything, mock.Anything).Return(context.DeadlineExceeded).Once()
+
+	temporalClient := &tmocks.Client{}
+	temporalClient.On("ExecuteWorkflow", mock.Anything, mock.Anything, grpcproxy.Core.WorkflowName, mock.Anything).
+		Return(firstBatchRun, nil).Once()
+	temporalClient.On("ExecuteWorkflow", mock.Anything, mock.Anything, grpcproxy.Core.WorkflowName, mock.Anything).
+		Return(secondBatchRun, nil).Once()
+	siteClientPool := sc.NewClientPool(nil)
+	siteClientPool.IDClientMap[st.ID.String()] = temporalClient
+
+	manager := ManageSSHKeyGroup{dbSession: dbSession, siteClientPool: siteClientPool}
+	_, err = manager.UpdateSSHKeyGroupsInDB(ctx, st.ID, inventory)
+	require.NoError(t, err)
+
+	skgsaDAO := cdbm.NewSSHKeyGroupSiteAssociationDAO(dbSession)
+	for i, groupID := range firstBatchGroupIDs {
+		association, derr := skgsaDAO.GetBySSHKeyGroupIDAndSiteID(ctx, nil, groupID, st.ID, nil)
+		require.NoError(t, derr, "group %d of the first batch is not recovered", i)
+		assert.Equal(t, fmt.Sprintf("recovered-version-%d", i), *association.Version)
+	}
+	_, derr := skgsaDAO.GetBySSHKeyGroupIDAndSiteID(ctx, nil, lastGroupID, st.ID, nil)
+	assert.ErrorIs(t, derr, cdb.ErrDoesNotExist)
+
+	temporalClient.AssertExpectations(t)
+	firstBatchRun.AssertExpectations(t)
+	secondBatchRun.AssertExpectations(t)
 }
 
 func TestManageSSHKeyGroup_DeleteSSHKeyGroupViaSiteAgent(t *testing.T) {

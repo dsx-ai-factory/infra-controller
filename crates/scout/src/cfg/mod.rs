@@ -16,4 +16,5 @@
  */
 mod command_line;
 
-pub(super) use command_line::{AutoDetect, Command, MlxAction, Mode, Options};
+pub use command_line::Options;
+pub(super) use command_line::{AutoDetect, Command, MlxAction, Mode};

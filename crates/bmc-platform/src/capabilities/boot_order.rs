@@ -27,7 +27,7 @@ use nv_redfish::schema::boot_option::BootOption as BootOptionSchema;
 use nv_redfish::schema::computer_system::{BootUpdate, ComputerSystem as ComputerSystemSchema};
 use serde::{Deserialize, Serialize};
 
-use crate::{DriverOutcome, FixedBiosSettings, OpCx, PlatformError};
+use crate::{DriverOutcome, FixedBiosSettings, IpAddressFamily, OpCx, PlatformError};
 
 /// The individual iLO System's persistent order and its optional write revision.
 pub struct HpeBootOrder {
@@ -251,7 +251,7 @@ pub enum BootInterfaceSelector {
 /// Whether the boot order is configured for the selected interface.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct BootOrderStatus {
-    /// The selected interface's HTTP boot option is first in the boot order.
+    /// The platform's boot option for the selected host interface is first.
     pub boot_interface_first: bool,
     /// The disks remain in the boot order; `None` on platforms whose boot
     /// order setup does not manage disks.
@@ -350,15 +350,13 @@ impl fmt::Display for OemBootOrder {
 
 /// One-time boot override and persistent boot-order policy.
 ///
-/// Every operation defaults to delegating to [`Self::standard`], so a driver
-/// implements only the operations its platform deviates on.
+/// IPv4 requests use the selected driver's persistent boot policy for the host
+/// interface. Checking or configuring boot order for IPv6 requires an override.
 #[async_trait]
 pub trait BootOrder<B: Bmc>: Send + Sync {
-    /// The driver every operation this driver does not implement delegates to.
-    ///
-    /// Vendor and model drivers return the capability's standard driver and
-    /// implement only their deviations. The standard driver implements every
-    /// operation and returns `self`.
+    /// Vendor and model drivers return the standard Redfish driver to inherit
+    /// its behavior. That driver returns `self` and implements each operation
+    /// whose default calls [`Self::standard`].
     fn standard(&self) -> &dyn BootOrder<B>;
 
     /// The BIOS attributes this driver writes itself; the default is empty.
@@ -366,7 +364,7 @@ pub trait BootOrder<B: Bmc>: Send + Sync {
         FixedBiosSettings::default()
     }
 
-    /// Whether the selected host interface boots first.
+    /// Whether the platform's boot option for the selected host interface is first.
     ///
     /// The interface may be a DPU, a DPU in NIC mode, or a conventional NIC.
     async fn status(
@@ -375,6 +373,21 @@ pub trait BootOrder<B: Bmc>: Send + Sync {
         boot_interface_selector: &BootInterfaceSelector,
     ) -> Result<BootOrderStatus, PlatformError> {
         self.standard().status(cx, boot_interface_selector).await
+    }
+
+    /// Checks persistent boot order for the requested family. The default
+    /// delegates IPv4 to [`Self::status`] without an additional protocol check
+    /// and reports IPv6 as unsupported.
+    async fn status_for_family(
+        &self,
+        cx: &OpCx<'_, B>,
+        boot_interface_selector: &BootInterfaceSelector,
+        family: IpAddressFamily,
+    ) -> Result<BootOrderStatus, PlatformError> {
+        match family {
+            IpAddressFamily::Ipv4 => self.status(cx, boot_interface_selector).await,
+            IpAddressFamily::Ipv6 => Err(PlatformError::Unsupported),
+        }
     }
 
     /// The host's persistent boot order as the BMC reports it now, with the
@@ -397,14 +410,30 @@ pub trait BootOrder<B: Bmc>: Send + Sync {
         self.standard().set_override(cx, override_setting).await
     }
 
-    /// Moves the selected host interface's HTTP boot option first in the
-    /// persistent boot order.
+    /// Moves the platform's boot option for the selected host interface first
+    /// in the persistent boot order.
     async fn configure(
         &self,
         cx: &OpCx<'_, B>,
         boot_interface_selector: &BootInterfaceSelector,
     ) -> Result<DriverOutcome, PlatformError> {
         self.standard().configure(cx, boot_interface_selector).await
+    }
+
+    /// Configures persistent boot order for the requested family. The default
+    /// delegates IPv4 to [`Self::configure`] without an additional protocol
+    /// check and rejects IPv6 without writing. A completed request does not
+    /// prove the order changed; verify it with [`Self::status_for_family`].
+    async fn configure_for_family(
+        &self,
+        cx: &OpCx<'_, B>,
+        boot_interface_selector: &BootInterfaceSelector,
+        family: IpAddressFamily,
+    ) -> Result<DriverOutcome, PlatformError> {
+        match family {
+            IpAddressFamily::Ipv4 => self.configure(cx, boot_interface_selector).await,
+            IpAddressFamily::Ipv6 => Err(PlatformError::Unsupported),
+        }
     }
 }
 

@@ -5,6 +5,7 @@ package authentication
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -24,6 +25,10 @@ const (
 	ClientScopes               = "openid"
 	LoginResponseType          = "code"
 	CodeChallengeMethod        = "S256"
+
+	// AdminAPIScope is the client scope a token needs for the Keycloak Admin REST API
+	// since Keycloak 26.8.2.
+	AdminAPIScope = "kc-admin-api"
 )
 
 // KeycloakAuthService handles Keycloak OAuth 2.0 authentication flows
@@ -93,13 +98,25 @@ func (k *KeycloakAuthService) InitiateAuthFlow(ctx context.Context, email, redir
 		return nil, fmt.Errorf("client credentials not configured")
 	}
 
+	// Request the Admin API scope explicitly, so that the client can hold it as an optional
+	// scope and the tokens it issues for user logins do not carry it.
 	tokenOptions := gocloak.TokenOptions{
 		ClientID:     &k.config.ClientID,
 		ClientSecret: &k.config.ClientSecret,
 		GrantType:    gocloak.StringP("client_credentials"),
+		Scope:        gocloak.StringP(AdminAPIScope),
 	}
 
 	token, err := k.client.GetToken(ctx, k.config.Realm, tokenOptions)
+
+	// Keycloak answers invalid_scope when the client does not hold the scope. That is every
+	// client on a Keycloak older than 26.8.2, which serves the Admin API without it, so
+	// retry without the scope.
+	var apiErr *gocloak.APIError
+	if errors.As(err, &apiErr) && apiErr.Code == http.StatusBadRequest && strings.Contains(apiErr.Message, "invalid_scope") {
+		tokenOptions.Scope = nil
+		token, err = k.client.GetToken(ctx, k.config.Realm, tokenOptions)
+	}
 	if err != nil {
 		log.Error().Err(err).Msg("Failed to get admin token using client credentials")
 		return nil, fmt.Errorf("failed to get admin token using client credentials: %w", err)

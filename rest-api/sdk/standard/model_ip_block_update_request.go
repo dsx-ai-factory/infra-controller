@@ -26,7 +26,7 @@ type IpBlockUpdateRequest struct {
 	Name NullableString `json:"name,omitempty"`
 	// Description of the IP Block. Tenant requests accept at most 1024 UTF-8 bytes and reject NUL.
 	Description NullableString `json:"description,omitempty"`
-	// Update labels of the IP Block. The supplied map replaces all stored labels; an empty object clears them, while omission preserves them. Tenant requests require ASCII label keys
+	// Omitting `labels` or sending `null` preserves existing labels. A supplied object replaces all existing labels; an empty object clears them. Tenant requests require ASCII label keys.
 	Labels map[string]string `json:"labels,omitempty"`
 }
 
@@ -133,9 +133,9 @@ func (o *IpBlockUpdateRequest) UnsetDescription() {
 	o.Description.Unset()
 }
 
-// GetLabels returns the Labels field value if set, zero value otherwise.
+// GetLabels returns the Labels field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *IpBlockUpdateRequest) GetLabels() map[string]string {
-	if o == nil || IsNil(o.Labels) {
+	if o == nil {
 		var ret map[string]string
 		return ret
 	}
@@ -181,7 +181,7 @@ func (o IpBlockUpdateRequest) ToMap() (map[string]interface{}, error) {
 	if o.Description.IsSet() {
 		toSerialize["description"] = o.Description.Get()
 	}
-	if !IsNil(o.Labels) {
+	if o.Labels != nil {
 		toSerialize["labels"] = o.Labels
 	}
 	return toSerialize, nil

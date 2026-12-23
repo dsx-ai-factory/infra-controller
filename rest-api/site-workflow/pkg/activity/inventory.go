@@ -15,7 +15,6 @@ import (
 	"github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/util"
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
-	"github.com/rs/zerolog/log"
 	tClient "go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
 	"google.golang.org/grpc/codes"
@@ -125,7 +124,7 @@ func (impl *manageInventoryImpl[K, R, P]) CollectAndPublishInventory(ctx context
 		// The fallback reports its own failures, so returning here keeps a failed fallback from
 		// publishing a second FAILED page under the same workflow ID.
 		if status.Code(err) == codes.Unimplemented && impl.internalFindFallback != nil {
-			log.Info().Msg("Using fallback API to get inventory")
+			logger.Debug().Msg("Using fallback API to get inventory")
 			return impl.collectAndPublishFallback(ctx, logger, grpcClient)
 		}
 		logger.Warn().Err(err).Msg("Failed to retrieve IDs using Core gRPC API")

@@ -10,22 +10,28 @@ package service
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/rs/zerolog/log"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/converter/protobuf"
 	dbquery "github.com/NVIDIA/infra-controller/rest-api/flow/internal/db/query"
+	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/eventrule"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/firmwareauth"
 	inventorymanager "github.com/NVIDIA/infra-controller/rest-api/flow/internal/inventory/manager"
 	inventoryresolver "github.com/NVIDIA/infra-controller/rest-api/flow/internal/inventory/resolver"
+	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/nicoapi"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/operation"
 	operationrunmanager "github.com/NVIDIA/infra-controller/rest-api/flow/internal/operationrun/manager"
 	taskschedule "github.com/NVIDIA/infra-controller/rest-api/flow/internal/scheduler/taskschedule"
@@ -39,10 +45,10 @@ import (
 	identifier "github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/Identifier"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/devicetypes"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/inventoryobjects/component"
-	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/inventoryobjects/nvldomain"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/inventoryobjects/rack"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/metadata"
 	pb "github.com/NVIDIA/infra-controller/rest-api/flow/pkg/proto/v1"
+	flowvalidation "github.com/NVIDIA/infra-controller/rest-api/flow/pkg/validation"
 )
 
 // FlowServerImpl implements the gRPC Flow server interface.
@@ -51,6 +57,7 @@ import (
 type FlowServerImpl struct {
 	firmwareReader             componentFirmwareReader     // Shared NICo client for passive firmware details
 	powerReader                componentPowerReader        // Shared NICo client for passive power details
+	nvLinkDomains              nvLinkDomainClient          // Shared NICo client for Core NVLink Domains
 	inventoryManager           inventorymanager.Manager    // Business logic manager for inventory operations
 	taskManager                taskmanager.Manager         // Task manager for orchestrating task lifecycle
 	taskStore                  taskstore.Store             // Task store for task queries
@@ -71,11 +78,12 @@ type FlowServerImpl struct {
 //   - taskManager: The Task manager for orchestrating task lifecycle
 //   - taskStore: The task store for task queries
 //   - operationRunManager: The operation-run manager for planning and persisting operation runs
-//   - coreReader: Shared passive Core reader, or nil when the NICo provider is absent
+//   - eventRuleManager: The event-rule manager, which requires inventoryManager when configured
+//   - core: Shared Core client, or nil when the NICo provider is absent
 //
 // Returns:
 //   - *FlowServerImpl: A new server implementation instance
-//   - error: Always nil in current implementation, reserved for future error handling
+//   - error: An event-rule manager was provided without its inventory dependency
 func newServerImplementation(
 	inventoryManager inventorymanager.Manager,
 	taskManager taskmanager.Manager,
@@ -85,8 +93,12 @@ func newServerImplementation(
 	operationRunManager operationrunmanager.Manager,
 	eventRuleManager eventRuleManager,
 	dataCipher *secret.Cipher,
-	coreReader componentDetailsReader,
+	core coreClient,
 ) (*FlowServerImpl, error) {
+	// Event-rule RPCs require inventory to resolve source identities and scopes.
+	if eventRuleManager != nil && inventoryManager == nil {
+		return nil, errors.New("inventory manager is required when event rules are configured")
+	}
 	return &FlowServerImpl{
 		inventoryManager:       inventoryManager,
 		taskManager:            taskManager,
@@ -96,8 +108,9 @@ func newServerImplementation(
 		operationRunManager:    operationRunManager,
 		eventRuleManager:       eventRuleManager,
 		dataCipher:             dataCipher,
-		powerReader:            coreReader,
-		firmwareReader:         coreReader,
+		powerReader:            core,
+		firmwareReader:         core,
+		nvLinkDomains:          core,
 		conflictResolver:       conflict.NewResolver(taskStore),
 	}, nil
 }
@@ -165,35 +178,41 @@ func (rs *FlowServerImpl) GetRackInfoByID(
 	}
 
 	result := protobuf.RackTo(r)
-	if err := rs.populateTaskDerivedFields(ctx, []*pb.Rack{result}, nil); err != nil {
+	err = rs.populateDerivedFields(ctx, []*pb.Rack{result}, nil)
+	if err != nil {
 		return nil, err
 	}
 	return &pb.GetRackInfoResponse{Rack: result}, nil
 }
 
-// GetNVLinkDomain retrieves domain inventory by external ID.
+// GetNVLinkDomain reads one NVLink Domain from Core, which owns it.
 func (rs *FlowServerImpl) GetNVLinkDomain(ctx context.Context, req *pb.GetNVLinkDomainRequest) (*pb.GetNVLinkDomainResponse, error) {
-	if strings.TrimSpace(req.GetId()) == "" {
-		return nil, status.Error(codes.InvalidArgument, "domain identifier is required")
-	}
-	domain, err := rs.inventoryManager.GetNVLDomain(ctx, identifier.Identifier{ExternalID: req.GetId()})
+	id, err := inventoryresolver.NVLinkDomainID(identifier.Identifier{ExternalID: req.GetId()})
 	if err != nil {
 		return nil, err
 	}
-	racks, err := rs.inventoryManager.GetRacksForNVLDomain(ctx, identifier.Identifier{ID: domain.ID()}, req.GetWithComponents())
+	if rs.nvLinkDomains == nil {
+		return nil, errNVLinkDomainsUnavailable
+	}
+	domain, err := rs.nvLinkDomains.GetNVLinkDomain(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	return &pb.GetNVLinkDomainResponse{Domain: protobuf.NVLinkDomainFromInventory(domain, racks)}, nil
+	results, err := rs.nvLinkDomainsTo(ctx, []*nicoapi.NVLinkDomain{domain}, req.GetWithComponents())
+	if err != nil {
+		return nil, err
+	}
+	return &pb.GetNVLinkDomainResponse{Domain: results[0]}, nil
 }
 
-// GetListOfNVLinkDomains retrieves paginated domain inventory.
+// GetListOfNVLinkDomains lists NVLink Domains from Core, filtered by name and
+// ordered by name, then ID.
 func (rs *FlowServerImpl) GetListOfNVLinkDomains(ctx context.Context, req *pb.GetListOfNVLinkDomainsRequest) (*pb.GetListOfNVLinkDomainsResponse, error) {
-	direction := "ASC"
+	descending := false
 	switch req.GetOrderBy() {
 	case "", "NAME_ASC":
 	case "NAME_DESC":
-		direction = "DESC"
+		descending = true
 	default:
 		return nil, status.Error(codes.InvalidArgument, "order_by must be NAME_ASC or NAME_DESC")
 	}
@@ -201,27 +220,227 @@ func (rs *FlowServerImpl) GetListOfNVLinkDomains(ctx context.Context, req *pb.Ge
 	if err := page.Validate(); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	info := dbquery.StringQueryInfo{}
-	if req.GetInfo() != nil {
-		info = *protobuf.StringQueryInfoFrom(req.GetInfo())
+	if rs.nvLinkDomains == nil {
+		return nil, errNVLinkDomainsUnavailable
 	}
-	rows, total, err := rs.inventoryManager.GetListOfNVLDomains(ctx, info, page, nvldomain.ListOptions{ExternalOnly: true, Descending: direction == "DESC"})
+	all, err := rs.nvLinkDomains.GetNVLinkDomains(ctx)
 	if err != nil {
 		return nil, err
 	}
-	domains := make([]*pb.NVLinkDomain, 0, len(rows))
-	domainIDs := make([]uuid.UUID, 0, len(rows))
-	for _, domain := range rows {
-		domainIDs = append(domainIDs, domain.ID())
+	matched := make([]nicoapi.NVLinkDomain, 0, len(all))
+	for _, domain := range all {
+		if nvLinkDomainNameMatches(req.GetInfo(), domain.Name) {
+			matched = append(matched, domain)
+		}
 	}
-	members, err := rs.inventoryManager.GetRacksForNVLDomains(ctx, domainIDs, req.GetWithComponents())
+	slices.SortFunc(matched, func(a, b nicoapi.NVLinkDomain) int {
+		order := cmp.Compare(nvLinkDomainName(a.Name), nvLinkDomainName(b.Name))
+		if descending {
+			order = -order
+		}
+		if order != 0 {
+			return order
+		}
+		return cmp.Compare(a.ID, b.ID)
+	})
+	total := len(matched)
+	start := min(page.Offset, total)
+	matched = matched[start:min(start+page.Limit, total)]
+	selected := make([]*nicoapi.NVLinkDomain, 0, len(matched))
+	for i := range matched {
+		selected = append(selected, &matched[i])
+	}
+	domains, err := rs.nvLinkDomainsTo(ctx, selected, req.GetWithComponents())
 	if err != nil {
 		return nil, err
 	}
-	for _, domain := range rows {
-		domains = append(domains, protobuf.NVLinkDomainFromInventory(domain, members[domain.ID()]))
+	return &pb.GetListOfNVLinkDomainsResponse{Domains: domains, Total: int32(total)}, nil
+}
+
+// DeleteNVLinkDomain asks Core to delete an NVLink Domain. Core keeps
+// reporting the Domain, with its deletion time, until removal completes.
+func (rs *FlowServerImpl) DeleteNVLinkDomain(ctx context.Context, req *pb.DeleteNVLinkDomainRequest) (*emptypb.Empty, error) {
+	id, err := inventoryresolver.NVLinkDomainID(identifier.Identifier{ExternalID: req.GetId()})
+	if err != nil {
+		return nil, err
 	}
-	return &pb.GetListOfNVLinkDomainsResponse{Domains: domains, Total: total}, nil
+	if rs.nvLinkDomains == nil {
+		return nil, errNVLinkDomainsUnavailable
+	}
+	err = rs.nvLinkDomains.DeleteNVLinkDomain(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return &emptypb.Empty{}, nil
+}
+
+var errNVLinkDomainsUnavailable = status.Error(codes.Unavailable, "NVLink domains require the NICo provider")
+
+// nvLinkDomainsTo converts Domains with the Flow components of their
+// discovered members. Inventory, Core switch observations, and racks are read
+// once for all of them.
+func (rs *FlowServerImpl) nvLinkDomainsTo(ctx context.Context, domains []*nicoapi.NVLinkDomain, withComponents bool) ([]*pb.NVLinkDomain, error) {
+	components, err := inventoryresolver.NVLinkDomainsComponents(ctx, rs.inventoryManager, domains)
+	if err != nil {
+		return nil, err
+	}
+	var switchIDs []string
+	for _, domain := range domains {
+		for _, id := range domain.SwitchIDs {
+			if !slices.Contains(switchIDs, id) {
+				switchIDs = append(switchIDs, id)
+			}
+		}
+	}
+	observed, err := rs.nvLinkDomains.FindSwitchNVLinkDomainUUIDs(ctx, switchIDs)
+	if err != nil {
+		return nil, err
+	}
+	profiles, err := rs.rackProfiles(ctx, slices.Concat(components...))
+	if err != nil {
+		return nil, err
+	}
+
+	results := make([]*pb.NVLinkDomain, 0, len(domains))
+	var memberComponents []*pb.Component
+	for i, domain := range domains {
+		result := protobuf.NVLinkDomainTo(domain, components[i], withComponents)
+		result.NmxcClusterId = protobuf.NVLinkDomainClusterID(domain.ID, domain.SwitchIDs, observed)
+		result.Topology = nvLinkDomainTopology(domain.ID, components[i], profiles)
+		if withComponents {
+			domainID := domain.ID
+			for _, c := range result.GetComponents() {
+				c.NvlDomainExternalId = &domainID
+			}
+			memberComponents = append(memberComponents, result.GetComponents()...)
+		}
+		results = append(results, result)
+	}
+	if len(memberComponents) > 0 {
+		err := rs.populateTaskDerivedFields(ctx, nil, memberComponents)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return results, nil
+}
+
+// rackProfiles returns the rack profile ID of each Flow rack holding one of
+// the components. A rack without a profile is absent.
+func (rs *FlowServerImpl) rackProfiles(ctx context.Context, components []*component.Component) (map[uuid.UUID]string, error) {
+	var rackIDs []uuid.UUID
+	for _, comp := range components {
+		if comp.RackID != uuid.Nil && !slices.Contains(rackIDs, comp.RackID) {
+			rackIDs = append(rackIDs, comp.RackID)
+		}
+	}
+	if len(rackIDs) == 0 {
+		return nil, nil
+	}
+	racks, err := rs.inventoryManager.GetRacksByIDs(ctx, rackIDs, false)
+	if err != nil {
+		return nil, err
+	}
+	profiles := make(map[uuid.UUID]string, len(racks))
+	for _, r := range racks {
+		if r != nil && r.RackProfileID != nil {
+			profiles[r.Info.ID] = *r.RackProfileID
+		}
+	}
+	return profiles, nil
+}
+
+// nvLinkDomainTopology derives a Domain's topology from the rack profiles of
+// the Flow racks holding its member components. It is unknown when any of
+// those racks has no profile.
+func nvLinkDomainTopology(domainID string, components []*component.Component, profiles map[uuid.UUID]string) *string {
+	var rackProfiles []string
+	var seen []uuid.UUID
+	for _, comp := range components {
+		if comp.RackID == uuid.Nil || slices.Contains(seen, comp.RackID) {
+			continue
+		}
+		seen = append(seen, comp.RackID)
+		profile, ok := profiles[comp.RackID]
+		if !ok {
+			log.Debug().Str("nvlink_domain_id", domainID).Str("rack_id", comp.RackID.String()).
+				Msg("NVLink Domain member rack has no rack profile; reporting no topology")
+			return nil
+		}
+		rackProfiles = append(rackProfiles, profile)
+	}
+	if len(rackProfiles) == 0 {
+		return nil
+	}
+	topology := protobuf.NVLinkDomainTopology(rackProfiles)
+	if topology == nil {
+		log.Debug().Str("nvlink_domain_id", domainID).Strs("rack_profiles", rackProfiles).
+			Msg("NVLink Domain member rack profiles name no common topology; reporting none")
+	}
+	return topology
+}
+
+// nvLinkDomainName treats an absent Domain name as empty.
+func nvLinkDomainName(name *string) string {
+	if name == nil {
+		return ""
+	}
+	return *name
+}
+
+// nvLinkDomainNameMatches applies a name filter with the semantics of Flow's
+// SQL name filters: exact names, or SQL LIKE patterns when the filter is a
+// wildcard, where a pattern without a leading or trailing % matches a
+// substring. Several patterns match any one with UseOr, or else all of them.
+func nvLinkDomainNameMatches(info *pb.StringQueryInfo, name *string) bool {
+	patterns := info.GetPatterns()
+	if len(patterns) == 0 {
+		return true
+	}
+	value := nvLinkDomainName(name)
+	matches := func(pattern string) bool {
+		if info.GetIsWildcard() {
+			return sqlLikeMatches(value, pattern)
+		}
+		return value == pattern
+	}
+	if info.GetUseOr() || !info.GetIsWildcard() {
+		return slices.ContainsFunc(patterns, matches)
+	}
+	for _, pattern := range patterns {
+		if !matches(pattern) {
+			return false
+		}
+	}
+	return true
+}
+
+// sqlLikeMatches reports whether value matches a PostgreSQL LIKE pattern: %
+// matches any sequence, _ any one character, and a backslash escapes the next
+// character. Like the SQL filters, a pattern that neither starts nor ends with
+// % matches a substring.
+func sqlLikeMatches(value, pattern string) bool {
+	if pattern != "" && !strings.HasPrefix(pattern, "%") && !strings.HasSuffix(pattern, "%") {
+		pattern = "%" + pattern + "%"
+	}
+	var expr strings.Builder
+	expr.WriteString("(?s)^")
+	runes := []rune(pattern)
+	for i := 0; i < len(runes); i++ {
+		switch r := runes[i]; {
+		case r == '\\' && i+1 < len(runes):
+			i++
+			expr.WriteString(regexp.QuoteMeta(string(runes[i])))
+		case r == '%':
+			expr.WriteString(".*")
+		case r == '_':
+			expr.WriteString(".")
+		default:
+			expr.WriteString(regexp.QuoteMeta(string(r)))
+		}
+	}
+	expr.WriteString("$")
+	return regexp.MustCompile(expr.String()).MatchString(value)
 }
 
 func externalRackIdentifier(rawID string) identifier.Identifier {
@@ -254,7 +473,8 @@ func (rs *FlowServerImpl) GetRackInfoBySerial(
 	}
 
 	result := protobuf.RackTo(r)
-	if err := rs.populateTaskDerivedFields(ctx, []*pb.Rack{result}, nil); err != nil {
+	err = rs.populateDerivedFields(ctx, []*pb.Rack{result}, nil)
+	if err != nil {
 		return nil, err
 	}
 	return &pb.GetRackInfoResponse{Rack: result}, nil
@@ -339,8 +559,13 @@ func (rs *FlowServerImpl) AddComponent(
 		return nil, fmt.Errorf("failed to get created component: %w", err)
 	}
 
+	result := protobuf.ComponentTo(created)
+	err = rs.populateNVLinkDomains(ctx, nil, []*pb.Component{result})
+	if err != nil {
+		return nil, err
+	}
 	return &pb.AddComponentResponse{
-		Component: protobuf.ComponentTo(created),
+		Component: result,
 	}, nil
 }
 
@@ -489,8 +714,13 @@ func (rs *FlowServerImpl) PatchComponent(
 		return nil, fmt.Errorf("failed to get updated component: %w", err)
 	}
 
+	result := protobuf.ComponentTo(updated)
+	err = rs.populateNVLinkDomains(ctx, nil, []*pb.Component{result})
+	if err != nil {
+		return nil, err
+	}
 	return &pb.PatchComponentResponse{
-		Component: protobuf.ComponentTo(updated),
+		Component: result,
 	}, nil
 }
 
@@ -554,12 +784,14 @@ func (rs *FlowServerImpl) GetComponentInfoByID(
 	}
 
 	result := protobuf.ComponentTo(c)
-	if err := rs.populateTaskDerivedFields(ctx, nil, []*pb.Component{result}); err != nil {
+	rackResult := protobuf.RackTo(r)
+	err = rs.populateComponentInfo(ctx, result, rackResult)
+	if err != nil {
 		return nil, err
 	}
 	return &pb.GetComponentInfoResponse{
 		Component: result,
-		Rack:      protobuf.RackTo(r),
+		Rack:      rackResult,
 	}, nil
 }
 
@@ -616,12 +848,14 @@ func (rs *FlowServerImpl) GetComponentInfoBySerial(
 	}
 
 	result := protobuf.ComponentTo(c)
-	if err := rs.populateTaskDerivedFields(ctx, nil, []*pb.Component{result}); err != nil {
+	rackResult := protobuf.RackTo(r)
+	err = rs.populateComponentInfo(ctx, result, rackResult)
+	if err != nil {
 		return nil, err
 	}
 	return &pb.GetComponentInfoResponse{
 		Component: result,
-		Rack:      protobuf.RackTo(r),
+		Rack:      rackResult,
 	}, nil
 }
 
@@ -693,7 +927,8 @@ func (rs *FlowServerImpl) GetListOfRacks(
 	for _, r := range racks {
 		results = append(results, protobuf.RackTo(r))
 	}
-	if err := rs.populateTaskDerivedFields(ctx, results, nil); err != nil {
+	err = rs.populateDerivedFields(ctx, results, nil)
+	if err != nil {
 		return nil, err
 	}
 
@@ -701,119 +936,6 @@ func (rs *FlowServerImpl) GetListOfRacks(
 		Racks: results,
 		Total: total,
 	}, nil
-}
-
-func (rs *FlowServerImpl) CreateNVLDomain(
-	ctx context.Context,
-	req *pb.CreateNVLDomainRequest,
-) (*pb.CreateNVLDomainResponse, error) {
-	id, err := rs.inventoryManager.CreateNVLDomain(
-		ctx,
-		protobuf.NVLDomainFrom(req.GetNvlDomain()),
-	)
-
-	return &pb.CreateNVLDomainResponse{Id: protobuf.UUIDTo(id)}, err
-}
-
-func (rs *FlowServerImpl) AttachRacksToNVLDomain(
-	ctx context.Context,
-	req *pb.AttachRacksToNVLDomainRequest,
-) (*emptypb.Empty, error) {
-	if req.GetNvlDomainIdentifier() == nil {
-		return &emptypb.Empty{}, errors.New(
-			"nvl domain identifier is required",
-		)
-	}
-
-	if req.GetRackIdentifiers() == nil {
-		// Nothing to do, return as no error.
-		return &emptypb.Empty{}, nil
-	}
-
-	rackIDs := make([]identifier.Identifier, 0, len(req.GetRackIdentifiers()))
-	for _, pbRackID := range req.GetRackIdentifiers() {
-		rackIDs = append(rackIDs, *protobuf.IdentifierFrom(pbRackID))
-	}
-
-	return &emptypb.Empty{}, rs.inventoryManager.AttachRacksToNVLDomain(
-		ctx,
-		*protobuf.IdentifierFrom(req.GetNvlDomainIdentifier()),
-		rackIDs,
-	)
-}
-
-func (rs *FlowServerImpl) DetachRacksFromNVLDomain(
-	ctx context.Context,
-	req *pb.DetachRacksFromNVLDomainRequest,
-) (*emptypb.Empty, error) {
-	if req.GetRackIdentifiers() == nil {
-		// Nothing to do, return as no error.
-		return &emptypb.Empty{}, nil
-	}
-
-	rackIDs := make([]identifier.Identifier, 0, len(req.GetRackIdentifiers()))
-	for _, pbRackID := range req.GetRackIdentifiers() {
-		rackIDs = append(rackIDs, *protobuf.IdentifierFrom(pbRackID))
-	}
-
-	return &emptypb.Empty{}, rs.inventoryManager.DetachRacksFromNVLDomain(
-		ctx,
-		rackIDs,
-	)
-}
-
-func (rs *FlowServerImpl) GetListOfNVLDomains(
-	ctx context.Context,
-	req *pb.GetListOfNVLDomainsRequest,
-) (*pb.GetListOfNVLDomainsResponse, error) {
-	pg := protobuf.PaginationFrom(req.GetPagination())
-	if err := pg.Validate(); err != nil {
-		return nil, fmt.Errorf("invalid pagination information: %w", err)
-	}
-
-	if req.GetInfo() == nil {
-		return nil, errors.New("info is required")
-	}
-
-	nvlDomains, total, err := rs.inventoryManager.GetListOfNVLDomains(
-		ctx,
-		*protobuf.StringQueryInfoFrom(req.GetInfo()),
-		pg,
-	)
-
-	results := make([]*pb.NVLDomain, 0, len(nvlDomains))
-	for _, n := range nvlDomains {
-		results = append(results, protobuf.NVLDomainTo(n))
-	}
-
-	return &pb.GetListOfNVLDomainsResponse{
-		NvlDomains: results,
-		Total:      total,
-	}, err
-}
-
-func (rs *FlowServerImpl) GetRacksForNVLDomain(
-	ctx context.Context,
-	req *pb.GetRacksForNVLDomainRequest,
-) (*pb.GetRacksForNVLDomainResponse, error) {
-	if req.GetNvlDomainIdentifier() == nil {
-		return nil, errors.New(
-			"nvl domain identifier is required",
-		)
-	}
-
-	racks, err := rs.inventoryManager.GetRacksForNVLDomain(
-		ctx,
-		*protobuf.IdentifierFrom(req.GetNvlDomainIdentifier()),
-		true,
-	)
-
-	results := make([]*pb.Rack, 0, len(racks))
-	for _, r := range racks {
-		results = append(results, protobuf.RackTo(r))
-	}
-
-	return &pb.GetRacksForNVLDomainResponse{Racks: results}, err
 }
 
 func powerOnInfo(req *pb.PowerOnRackRequest) *operations.PowerControlTaskInfo {
@@ -860,7 +982,7 @@ func (rs *FlowServerImpl) PowerOnRack(
 ) (*pb.SubmitTaskResponse, error) {
 	return rs.handlePowerControlTask(
 		ctx, req.GetTargetSpec(), req.GetDescription(), req.GetQueueOptions(),
-		req.GetRuleId(), powerOnInfo(req), req.ExecutionMode,
+		req.GetRuleId(), powerOnInfo(req), req.ExecutionMode, req.GetDeviceCredentialOverrides(),
 	)
 }
 
@@ -870,7 +992,7 @@ func (rs *FlowServerImpl) PreviewPowerOnRack(
 ) (*pb.PreviewTaskResponse, error) {
 	return rs.previewPowerControlTask(
 		ctx, req.GetTargetSpec(), req.GetDescription(), req.GetQueueOptions(),
-		req.GetRuleId(), powerOnInfo(req), req.ExecutionMode,
+		req.GetRuleId(), powerOnInfo(req), req.ExecutionMode, req.GetDeviceCredentialOverrides(),
 	)
 }
 
@@ -880,7 +1002,7 @@ func (rs *FlowServerImpl) PowerOffRack(
 ) (*pb.SubmitTaskResponse, error) {
 	return rs.handlePowerControlTask(
 		ctx, req.GetTargetSpec(), req.GetDescription(), req.GetQueueOptions(),
-		req.GetRuleId(), powerOffInfo(req), req.ExecutionMode,
+		req.GetRuleId(), powerOffInfo(req), req.ExecutionMode, req.GetDeviceCredentialOverrides(),
 	)
 }
 
@@ -890,7 +1012,7 @@ func (rs *FlowServerImpl) PreviewPowerOffRack(
 ) (*pb.PreviewTaskResponse, error) {
 	return rs.previewPowerControlTask(
 		ctx, req.GetTargetSpec(), req.GetDescription(), req.GetQueueOptions(),
-		req.GetRuleId(), powerOffInfo(req), req.ExecutionMode,
+		req.GetRuleId(), powerOffInfo(req), req.ExecutionMode, req.GetDeviceCredentialOverrides(),
 	)
 }
 
@@ -900,7 +1022,7 @@ func (rs *FlowServerImpl) PowerResetRack(
 ) (*pb.SubmitTaskResponse, error) {
 	return rs.handlePowerControlTask(
 		ctx, req.GetTargetSpec(), req.GetDescription(), req.GetQueueOptions(),
-		req.GetRuleId(), powerResetInfo(req), req.ExecutionMode,
+		req.GetRuleId(), powerResetInfo(req), req.ExecutionMode, req.GetDeviceCredentialOverrides(),
 	)
 }
 
@@ -910,7 +1032,7 @@ func (rs *FlowServerImpl) PreviewPowerResetRack(
 ) (*pb.PreviewTaskResponse, error) {
 	return rs.previewPowerControlTask(
 		ctx, req.GetTargetSpec(), req.GetDescription(), req.GetQueueOptions(),
-		req.GetRuleId(), powerResetInfo(req), req.ExecutionMode,
+		req.GetRuleId(), powerResetInfo(req), req.ExecutionMode, req.GetDeviceCredentialOverrides(),
 	)
 }
 
@@ -921,7 +1043,7 @@ func (rs *FlowServerImpl) ACPowerCycleRack(
 ) (*pb.SubmitTaskResponse, error) {
 	return rs.handlePowerControlTask(
 		ctx, req.GetTargetSpec(), req.GetDescription(), req.GetQueueOptions(),
-		req.GetRuleId(), acPowerCycleInfo(req), req.ExecutionMode,
+		req.GetRuleId(), acPowerCycleInfo(req), req.ExecutionMode, req.GetDeviceCredentialOverrides(),
 	)
 }
 
@@ -931,7 +1053,7 @@ func (rs *FlowServerImpl) PreviewACPowerCycleRack(
 ) (*pb.PreviewTaskResponse, error) {
 	return rs.previewPowerControlTask(
 		ctx, req.GetTargetSpec(), req.GetDescription(), req.GetQueueOptions(),
-		req.GetRuleId(), acPowerCycleInfo(req), req.ExecutionMode,
+		req.GetRuleId(), acPowerCycleInfo(req), req.ExecutionMode, req.GetDeviceCredentialOverrides(),
 	)
 }
 
@@ -1136,6 +1258,7 @@ func (rs *FlowServerImpl) powerControlRequest(
 	pbRuleID *pb.UUID,
 	info *operations.PowerControlTaskInfo,
 	executionMode pb.ExecutionMode,
+	credentials *pb.DeviceCredentialOverrides,
 ) (*operation.Request, error) {
 	if rs.taskManager == nil {
 		return nil, errors.New("task manager is not available")
@@ -1151,6 +1274,16 @@ func (rs *FlowServerImpl) powerControlRequest(
 
 	if ruleID != nil {
 		info.RuleID = ruleID.String()
+	}
+
+	if credentials != nil {
+		if !info.OverrideReadinessCheck {
+			return nil, status.Error(codes.InvalidArgument, "device credential overrides require override_readiness_check")
+		}
+		info.DeviceCredentials, err = firmwareauth.EncryptPowerDeviceCredentials(rs.dataCipher, credentials)
+		if err != nil {
+			return nil, protectedAuthenticationStatusError(err)
+		}
 	}
 
 	// Convert pb.OperationTargetSpec to internal operation.Request
@@ -1176,8 +1309,9 @@ func (rs *FlowServerImpl) handlePowerControlTask(
 	pbRuleID *pb.UUID,
 	info *operations.PowerControlTaskInfo,
 	executionMode pb.ExecutionMode,
+	credentials *pb.DeviceCredentialOverrides,
 ) (*pb.SubmitTaskResponse, error) {
-	req, err := rs.powerControlRequest(targetSpec, description, queueOptions, pbRuleID, info, executionMode)
+	req, err := rs.powerControlRequest(targetSpec, description, queueOptions, pbRuleID, info, executionMode, credentials)
 	if err != nil {
 		return nil, err
 	}
@@ -1203,8 +1337,9 @@ func (rs *FlowServerImpl) previewPowerControlTask(
 	pbRuleID *pb.UUID,
 	info *operations.PowerControlTaskInfo,
 	executionMode pb.ExecutionMode,
+	credentials *pb.DeviceCredentialOverrides,
 ) (*pb.PreviewTaskResponse, error) {
-	req, err := rs.powerControlRequest(targetSpec, description, queueOptions, pbRuleID, info, executionMode)
+	req, err := rs.powerControlRequest(targetSpec, description, queueOptions, pbRuleID, info, executionMode, credentials)
 	if err != nil {
 		return nil, err
 	}
@@ -1248,37 +1383,74 @@ func (rs *FlowServerImpl) ListTasks(
 	ctx context.Context,
 	req *pb.ListTasksRequest,
 ) (*pb.ListTasksResponse, error) {
-	var rackID uuid.UUID
-	if rawID := req.GetRackId().GetId(); rawID != "" {
-		resolved, err := rs.inventoryManager.GetRackByIdentifier(ctx, externalRackIdentifier(rawID), false)
-		if err != nil {
-			return nil, err
-		}
-		rackID = resolved.Info.ID
+	// Validate selectors and filters before inventory lookups can mask invalid input.
+	pagination := protobuf.PaginationFrom(req.GetPagination())
+	err := pagination.Validate()
+	if err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid pagination information: %v", err)
 	}
-	var componentID uuid.UUID
-	if rawID := req.GetComponentId().GetId(); rawID != "" {
-		resolved, err := rs.resolveComponentIdentifier(ctx, rawID)
-		if err != nil {
-			return nil, err
-		}
-		componentID = resolved.Info.ID
+	if req.GetRackId() != nil && req.GetRackId().GetId() == "" {
+		return nil, status.Error(codes.InvalidArgument, "rack_id must contain a nonempty ID")
 	}
-	options := &taskcommon.TaskListOptions{
-		TaskType:    taskcommon.TaskTypeUnknown,
-		RackID:      rackID,
-		ComponentID: componentID,
-		ActiveOnly:  req.GetActiveOnly(),
+	if req.GetComponentId() != nil {
+		err = flowvalidation.ValidateExternalID(req.GetComponentId().GetId())
+		if err != nil {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
 	}
 
-	pagination := protobuf.PaginationFrom(req.GetPagination())
-	if err := pagination.Validate(); err != nil {
-		return nil, fmt.Errorf("invalid pagination information: %w", err)
+	options := &taskcommon.TaskListOptions{
+		TaskType:   taskcommon.TaskTypeUnknown,
+		ActiveOnly: req.GetActiveOnly(),
+	}
+
+	filter := req.GetEventFilter()
+	if filter != nil {
+		options.EventFilter = &taskcommon.EventTaskFilter{}
+		if filter.EventType != nil {
+			manager, err := rs.requireEventRuleManager()
+			if err != nil {
+				return nil, err
+			}
+			err = manager.ValidateEventType(eventrule.Type(filter.GetEventType()))
+			if filter.GetEventType() == "" || err != nil {
+				return nil, status.Error(codes.InvalidArgument, "event_type must be a supported, nonempty event type")
+			}
+			options.EventFilter.EventType = filter.GetEventType()
+		}
+		if filter.PolicyId != nil {
+			id, err := requiredEventRuleUUID(filter.PolicyId, "event_filter.policy_id")
+			if err != nil {
+				return nil, status.Error(codes.InvalidArgument, err.Error())
+			}
+			options.EventFilter.PolicyID = id
+		}
+	}
+
+	if req.GetRackId() != nil {
+		resolved, err := rs.inventoryManager.ResolveRackID(ctx, externalRackIdentifier(req.GetRackId().GetId()))
+		if err != nil {
+			rpcStatus, ok := status.FromError(err)
+			if ok && rpcStatus.Code() != codes.Internal && rpcStatus.Code() != codes.Unknown {
+				return nil, err
+			}
+			log.Error().Err(err).Msg("failed to resolve Task Rack filter")
+			return nil, status.Error(codes.Internal, "Failed to resolve Rack filter")
+		}
+		options.RackID = resolved
+	}
+	if req.GetComponentId() != nil {
+		resolved, err := rs.resolveComponentIdentifier(ctx, req.GetComponentId().GetId())
+		if err != nil {
+			return nil, err
+		}
+		options.ComponentID = resolved.Info.ID
 	}
 
 	tasks, total, err := rs.taskStore.ListTasks(ctx, options, pagination)
 	if err != nil {
-		return nil, err
+		log.Error().Err(err).Msg("failed to list Tasks")
+		return nil, status.Error(codes.Internal, "Failed to list Tasks")
 	}
 
 	results := make([]*pb.Task, 0, len(tasks))
@@ -1289,7 +1461,13 @@ func (rs *FlowServerImpl) ListTasks(
 		stripTaskReports(results)
 	}
 
-	return &pb.ListTasksResponse{Tasks: results, Total: total}, nil
+	return &pb.ListTasksResponse{
+		Tasks: results,
+		Total: total,
+		AppliedFilters: &pb.TaskListAppliedFilters{
+			RackId: req.GetRackId(), ComponentId: req.GetComponentId(), EventFilter: req.GetEventFilter(),
+		},
+	}, nil
 }
 
 // stripTaskReports clears the report field on each task in place. Used by
@@ -1685,12 +1863,21 @@ func (rs *FlowServerImpl) UpgradeFirmware(
 		}
 		info.DeviceCredentials, err = firmwareauth.EncryptDeviceCredentials(rs.dataCipher, req.GetDeviceCredentialOverrides())
 		if err != nil {
-			return nil, firmwareAuthenticationStatusError(err)
+			return nil, protectedAuthenticationStatusError(err)
+		}
+	}
+	if req.GetReuseCredentialsForTargetPower() {
+		if info.DeviceCredentials == nil || len(targetSpec.GetComponents().GetTargets()) != 1 {
+			return nil, status.Error(codes.InvalidArgument, "power credential reuse requires overrides and one explicit component target")
+		}
+		info.PostFirmwarePowerCredentials, err = firmwareauth.EncryptPowerDeviceCredentials(rs.dataCipher, req.GetDeviceCredentialOverrides())
+		if err != nil {
+			return nil, protectedAuthenticationStatusError(err)
 		}
 	}
 	err = rs.encryptFirmwareAuthenticationData(info, req.GetAuthenticationData())
 	if err != nil {
-		return nil, firmwareAuthenticationStatusError(err)
+		return nil, protectedAuthenticationStatusError(err)
 	}
 
 	// Parse optional time parameters for scheduled upgrade
@@ -1746,7 +1933,7 @@ func (rs *FlowServerImpl) encryptFirmwareAuthenticationData(
 	return nil
 }
 
-func firmwareAuthenticationStatusError(err error) error {
+func protectedAuthenticationStatusError(err error) error {
 	if firmwareauth.IsInvalidData(err) {
 		return status.Error(codes.InvalidArgument, err.Error())
 	}
@@ -1884,7 +2071,8 @@ func (rs *FlowServerImpl) GetComponents(
 	for _, c := range components {
 		results = append(results, protobuf.ComponentTo(c))
 	}
-	if err := rs.populateTaskDerivedFields(ctx, nil, results); err != nil {
+	err := rs.populateDerivedFields(ctx, nil, results)
+	if err != nil {
 		return nil, err
 	}
 
@@ -2382,23 +2570,17 @@ func (rs *FlowServerImpl) extractComponentsFromTargetSpec(
 		components = append(components, resolved...)
 	}
 
-	domainRackTargets, err := inventoryresolver.ResolveNVLDomainRackTargets(
+	domainComponentTargets, err := inventoryresolver.ResolveNVLDomainComponentTargets(
 		ctx,
+		rs.nvLinkDomains,
 		rs.inventoryManager,
 		spec.NVLDomains,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve NVLink domain targets: %w", err)
 	}
-	for _, rackTarget := range domainRackTargets {
-		resolved, err := rs.resolveRackTarget(ctx, rackTarget)
-		if err != nil {
-			return nil, err
-		}
-		components = append(components, resolved...)
-	}
 
-	for _, ct := range spec.Components {
+	for _, ct := range append(slices.Clone(spec.Components), domainComponentTargets...) {
 		resolved, err := rs.fetchComponentTarget(ctx, ct)
 		if err != nil {
 			return nil, err

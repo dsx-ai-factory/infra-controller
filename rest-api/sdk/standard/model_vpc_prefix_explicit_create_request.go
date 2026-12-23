@@ -29,7 +29,7 @@ type VpcPrefixExplicitCreateRequest struct {
 	Labels    map[string]string `json:"labels,omitempty"`
 	VpcId     string            `json:"vpcId"`
 	IpBlockId string            `json:"ipBlockId"`
-	// Exact network-aligned IPv4 or IPv6 CIDR to reserve. Accepted IPv6 text is canonicalized before persistence and response. IPv4 accepts `/8` through `/31`. IPv6 accepts `/8` through `/63` when the FNN VPC has `slaacEnabled=true`, or `/8` through `/126` otherwise.
+	// Exact network-aligned CIDR. Tenant-created blocks require RFC1918 IPv4. Accepted IPv6 text is canonicalized before persistence and response. IPv4 accepts `/8` through `/31`. IPv6 accepts `/8` through `/63` when the FNN VPC has `slaacEnabled=true`, or `/8` through `/126` otherwise.
 	Prefix string `json:"prefix"`
 }
 
@@ -80,9 +80,9 @@ func (o *VpcPrefixExplicitCreateRequest) SetName(v string) {
 	o.Name = v
 }
 
-// GetLabels returns the Labels field value if set, zero value otherwise.
+// GetLabels returns the Labels field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *VpcPrefixExplicitCreateRequest) GetLabels() map[string]string {
-	if o == nil || IsNil(o.Labels) {
+	if o == nil {
 		var ret map[string]string
 		return ret
 	}
@@ -195,7 +195,7 @@ func (o VpcPrefixExplicitCreateRequest) MarshalJSON() ([]byte, error) {
 func (o VpcPrefixExplicitCreateRequest) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
 	toSerialize["name"] = o.Name
-	if !IsNil(o.Labels) {
+	if o.Labels != nil {
 		toSerialize["labels"] = o.Labels
 	}
 	toSerialize["vpcId"] = o.VpcId

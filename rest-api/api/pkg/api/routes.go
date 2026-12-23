@@ -799,6 +799,16 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 			Handler: apiHandler.NewGetDpuMachineHandler(dbSession, scp),
 		},
 		{
+			Path:    apiPathPrefix + "/dpu/:id/health-report",
+			Method:  http.MethodGet,
+			Handler: apiHandler.NewGetAllDpuMachineHealthReportHandler(dbSession, scp),
+		},
+		{
+			Path:    apiPathPrefix + "/dpu/:id/power",
+			Method:  http.MethodPatch,
+			Handler: apiHandler.NewUpdateDpuMachinePowerHandler(dbSession, scp),
+		},
+		{
 			Path:    apiPathPrefix + "/machine",
 			Method:  http.MethodGet,
 			Handler: apiHandler.NewGetAllMachineHandler(dbSession, tc, cfg),
@@ -1403,6 +1413,11 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 			Path:    apiPathPrefix + "/domain/nvlink/:id",
 			Method:  http.MethodGet,
 			Handler: apiHandler.NewGetNVLinkDomainHandler(dbSession, tc, scp, cfg),
+		},
+		{
+			Path:    apiPathPrefix + "/domain/nvlink/:id",
+			Method:  http.MethodDelete,
+			Handler: apiHandler.NewDeleteNVLinkDomainHandler(dbSession, scp),
 		},
 		// DNS Domain (DNS zone) endpoints (Provider Admin).
 		{

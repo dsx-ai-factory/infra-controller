@@ -59,6 +59,7 @@ fn driver_runs_and_emits_expected_lint() {
 
     let output = Command::new(cargo)
         .arg("check")
+        .arg("--locked")
         .arg("--manifest-path")
         .arg(&manifest_path)
         .env("RUSTC", driver)

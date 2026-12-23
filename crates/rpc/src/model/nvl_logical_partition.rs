@@ -52,10 +52,26 @@ impl TryFrom<rpc_forge::NvLinkLogicalPartitionCreationRequest> for NewLogicalPar
     }
 }
 
+/// Rejects the removed GPU-count multicast scaling opt-in, so a client that still
+/// sets it learns the setting no longer applies instead of having it ignored.
+pub fn reject_scale_multicast_with_gpu_count(
+    conf: &rpc_forge::NvLinkLogicalPartitionConfig,
+) -> Result<(), RpcDataConversionError> {
+    if conf.scale_multicast_with_gpu_count == Some(true) {
+        return Err(RpcDataConversionError::InvalidArgument(
+            "scale_multicast_with_gpu_count is no longer supported; an admin sets the \
+             multicast groups limit with SetNVLinkLogicalPartitionMulticastGroupsLimit"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 impl TryFrom<rpc_forge::NvLinkLogicalPartitionConfig> for LogicalPartitionConfig {
     type Error = RpcDataConversionError;
 
     fn try_from(conf: rpc_forge::NvLinkLogicalPartitionConfig) -> Result<Self, Self::Error> {
+        reject_scale_multicast_with_gpu_count(&conf)?;
         if conf.tenant_organization_id.is_empty() {
             return Err(RpcDataConversionError::InvalidArgument(
                 "NvLinkLogicalPartition organization_id is empty".to_string(),
@@ -70,7 +86,6 @@ impl TryFrom<rpc_forge::NvLinkLogicalPartitionConfig> for LogicalPartitionConfig
         Ok(LogicalPartitionConfig {
             metadata: conf.metadata.unwrap_or_default().try_into()?,
             tenant_organization_id,
-            scale_multicast_with_gpu_count: conf.scale_multicast_with_gpu_count.unwrap_or(false),
         })
     }
 }
@@ -81,7 +96,7 @@ impl TryFrom<LogicalPartitionConfig> for rpc_forge::NvLinkLogicalPartitionConfig
         Ok(rpc_forge::NvLinkLogicalPartitionConfig {
             metadata: Some(src.metadata.into()),
             tenant_organization_id: src.tenant_organization_id.to_string(),
-            scale_multicast_with_gpu_count: Some(src.scale_multicast_with_gpu_count),
+            scale_multicast_with_gpu_count: None,
         })
     }
 }
@@ -114,7 +129,7 @@ impl TryFrom<LogicalPartition> for rpc_forge::NvLinkLogicalPartition {
                 .into(),
             ),
             tenant_organization_id: src.tenant_organization_id.to_string(),
-            scale_multicast_with_gpu_count: Some(src.scale_multicast_with_gpu_count),
+            scale_multicast_with_gpu_count: None,
         };
 
         Ok(rpc_forge::NvLinkLogicalPartition {
@@ -123,6 +138,26 @@ impl TryFrom<LogicalPartition> for rpc_forge::NvLinkLogicalPartition {
             status,
             config: Some(config),
             created: Some(src.created.into()),
+            rack_multicast_groups_limits: src
+                .rack_multicast_groups_limits
+                .into_iter()
+                .map(|(rack_id, multicast_groups_limit)| {
+                    rpc_forge::nv_link_logical_partition::RackMulticastGroupsLimit {
+                        rack_id: Some(rack_id),
+                        multicast_groups_limit,
+                    }
+                })
+                .collect(),
+            chassis_multicast_groups_limits: src
+                .chassis_serial_multicast_groups_limits
+                .into_iter()
+                .map(|(chassis_serial, multicast_groups_limit)| {
+                    rpc_forge::nv_link_logical_partition::ChassisMulticastGroupsLimit {
+                        chassis_serial,
+                        multicast_groups_limit,
+                    }
+                })
+                .collect(),
         })
     }
 }

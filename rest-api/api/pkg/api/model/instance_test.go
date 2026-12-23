@@ -2961,6 +2961,12 @@ func TestAPIInstanceUpdateRequest_ValidateAndSetOperatingSystemData(t *testing.T
 		AlwaysBootWithCustomIpxe: true,
 	}
 
+	// Instance whose boot flag was set directly on the Site.
+	instanceBootFlagFromSite := &cdbm.Instance{
+		ID:                       uuid.New(),
+		AlwaysBootWithCustomIpxe: true,
+	}
+
 	tests := []struct {
 		name                         string
 		request                      *APIInstanceUpdateRequest
@@ -3084,6 +3090,13 @@ func TestAPIInstanceUpdateRequest_ValidateAndSetOperatingSystemData(t *testing.T
 			os:       osImage,
 			instance: instanceWithVals,
 			wantErr:  true,
+		},
+		{
+			name:     "os image, no boot change, always boot ipxe set in instance, expect success",
+			request:  &APIInstanceUpdateRequest{Name: cutil.GetPtr("test-name")},
+			cfg:      cfg1,
+			os:       osImage,
+			instance: instanceBootFlagFromSite,
 		},
 		{
 			name: "os image, no ipxe set, phone home set in req, expect no error",
@@ -4152,6 +4165,88 @@ func TestValidateInfiniBandRequestForMachineCapability(t *testing.T) {
 		assert.True(t, match.CountSatisfiable)
 		assert.Equal(t, []int{0}, match.UnsatisfiedRequestIndices)
 	})
+}
+
+func TestValidateNVLinkInterfaces(t *testing.T) {
+	partition := uuid.NewString()
+	gb200 := cdbm.MachineCapability{Name: "NVIDIA GB200", Count: cutil.GetPtr(2)}
+	gb300 := cdbm.MachineCapability{Name: "NVIDIA GB300", Count: cutil.GetPtr(2)}
+	uncounted := cdbm.MachineCapability{Name: "NVIDIA GB200"}
+	nvlifcs := func(deviceInstances ...int) []APINVLinkInterfaceCreateOrUpdateRequest {
+		reqs := make([]APINVLinkInterfaceCreateOrUpdateRequest, 0, len(deviceInstances))
+		for _, deviceInstance := range deviceInstances {
+			reqs = append(reqs, APINVLinkInterfaceCreateOrUpdateRequest{DeviceInstance: deviceInstance, NVLinkLogicalPartitionID: partition})
+		}
+		return reqs
+	}
+	tests := []struct {
+		name    string
+		nvlCaps []cdbm.MachineCapability
+		nvlifcs []APINVLinkInterfaceCreateOrUpdateRequest
+		wantErr string
+	}{
+		{name: "all GPUs of a single capability", nvlCaps: []cdbm.MachineCapability{gb200}, nvlifcs: nvlifcs(0, 1)},
+		{name: "subset of GPUs", nvlCaps: []cdbm.MachineCapability{gb200}, nvlifcs: nvlifcs(1)},
+		{name: "GPU indices continue across capabilities", nvlCaps: []cdbm.MachineCapability{gb200, gb300}, nvlifcs: nvlifcs(0, 1, 2, 3)},
+		{name: "capability without a count does not extend the range", nvlCaps: []cdbm.MachineCapability{gb200, uncounted, gb300}, nvlifcs: nvlifcs(3)},
+		{
+			name:    "more interfaces than GPUs across capabilities",
+			nvlCaps: []cdbm.MachineCapability{gb200, gb300},
+			nvlifcs: nvlifcs(0, 1, 2, 3, 4),
+			wantErr: "number of NVLink Interfaces (5) exceeds the number of available GPU indexes (4)",
+		},
+		{
+			name:    "index beyond the total GPU count across capabilities",
+			nvlCaps: []cdbm.MachineCapability{gb200, gb300},
+			nvlifcs: nvlifcs(4),
+			wantErr: "deviceInstance: 4 is out of available range [0, 3]",
+		},
+		{
+			name:    "index beyond a single capability",
+			nvlCaps: []cdbm.MachineCapability{gb200},
+			nvlifcs: nvlifcs(2),
+			wantErr: "deviceInstance: 2 is out of available range [0, 1]",
+		},
+		{
+			name:    "duplicate index",
+			nvlCaps: []cdbm.MachineCapability{gb200, gb300},
+			nvlifcs: nvlifcs(2, 2),
+			wantErr: "duplicate deviceInstance: 2 specified in NVLink Interfaces",
+		},
+		{
+			name:    "negative index",
+			nvlCaps: []cdbm.MachineCapability{gb200},
+			nvlifcs: nvlifcs(-1),
+			wantErr: "deviceInstance: -1 is out of available range [0, 1]",
+		},
+		{
+			name:    "capability with a zero count permits no interfaces",
+			nvlCaps: []cdbm.MachineCapability{{Name: "NVIDIA GB200", Count: cutil.GetPtr(0)}},
+			nvlifcs: nvlifcs(0),
+			wantErr: "number of NVLink Interfaces (1) exceeds the number of available GPU indexes (0)",
+		},
+		{
+			name:    "capability without a count permits no interfaces",
+			nvlCaps: []cdbm.MachineCapability{uncounted},
+			nvlifcs: nvlifcs(0),
+			wantErr: "number of NVLink Interfaces (1) exceeds the number of available GPU indexes (0)",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateNVLinkInterfaces(tt.nvlCaps, tt.nvlifcs)
+			if tt.wantErr == "" {
+				assert.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErr)
+
+			// Create and update requests share the same validation
+			assert.Error(t, (&APIInstanceCreateRequest{NVLinkInterfaces: tt.nvlifcs}).ValidateNVLinkInterfaces(tt.nvlCaps))
+			assert.Error(t, (&APIInstanceUpdateRequest{NVLinkInterfaces: tt.nvlifcs}).ValidateNVLinkInterfaces(tt.nvlCaps))
+		})
+	}
 }
 
 func TestValidateSpectrumXAttachments(t *testing.T) {

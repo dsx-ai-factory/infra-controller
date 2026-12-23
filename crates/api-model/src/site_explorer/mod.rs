@@ -504,9 +504,13 @@ impl ExploredEndpoint {
             version = ?matching_inventory.version,
             "Found matching firmware version",
         );
-        matching_inventory.version.as_ref()
+        matching_inventory.reported_version()
     }
 
+    /// Returns the usable versions of every inventory entry that matches the
+    /// component. Entries without a usable version (see
+    /// [`Inventory::reported_version`]) are skipped, so an empty result means
+    /// "nothing to compare", never "current".
     pub fn find_all_versions(
         &self,
         fw_info: &Firmware,
@@ -518,7 +522,7 @@ impl ExploredEndpoint {
         for service in self.report.service.iter() {
             for inventory in service.inventories.iter() {
                 if fw_info.matching_version_id(&inventory.id, firmware_type)
-                    && let Some(ref version) = inventory.version
+                    && let Some(version) = inventory.reported_version()
                 {
                     versions.push(version);
                 };
@@ -534,6 +538,24 @@ impl ExploredEndpoint {
         );
 
         versions
+    }
+
+    /// Counts matching inventory entries that have no version yet. Some BMCs
+    /// report a blank version for a while after an upgrade.
+    pub fn matching_inventories_without_version(
+        &self,
+        fw_info: &Firmware,
+        firmware_type: FirmwareComponentType,
+    ) -> usize {
+        self.report
+            .service
+            .iter()
+            .flat_map(|service| service.inventories.iter())
+            .filter(|inventory| {
+                fw_info.matching_version_id(&inventory.id, firmware_type)
+                    && inventory.reported_version().is_none()
+            })
+            .count()
     }
 
     pub fn has_bluefield_part_number(&self) -> bool {
@@ -640,7 +662,8 @@ pub struct HostPrimaryInterfaceSelection {
 #[serde(tag = "state", rename_all = "lowercase")]
 pub enum PreingestionState {
     Initial,
-    /// Check firmware prerequisites after switch password and TLS setup.
+    /// Check firmware prerequisites after switch password and TLS setup. A
+    /// switch whose rack profile has a firmware object starts its updates here.
     CheckFirmware,
     RecheckVersions,
     ScriptRunning,
@@ -733,6 +756,11 @@ pub enum PreingestionState {
     /// Replace switch TLS certificates after NVOS password rotation and before firmware work.
     SwitchCertificateRotation {
         rotation_state: SwitchCertificateRotationState,
+    },
+    /// Update switch firmware and NVOS after `CheckFirmware` submits the
+    /// firmware object, in the order switch reprovisioning applies them.
+    SwitchFirmwareUpdate {
+        update_state: SwitchFirmwareUpdateState,
     },
     UpgradeFirmwareWait {
         task_id: String,
@@ -847,6 +875,38 @@ pub enum SwitchCertificateRotationState {
     /// Install new certificates after mTLS removal completes.
     /// `None` submits the operation; `Some` polls the saved job.
     ConfigureCertificate { job_id: Option<String> },
+}
+
+/// Durable progress of switch firmware and NVOS updates before ingestion.
+///
+/// Each state polls its saved RMS job when `job_id` is `Some`. The firmware
+/// object and NVOS image are saved as submitted before dispatch, so finding
+/// one submitted without a job ID means RMS may have accepted a job that was
+/// never saved; preingestion fails rather than risk a duplicate update.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SwitchFirmwareUpdateState {
+    /// Apply the rack profile's firmware object (BMC, CPLD and BIOS).
+    /// `CheckFirmware` saves this state with `job_id: None` just before it
+    /// submits.
+    FirmwareObject { job_id: Option<String> },
+    /// Install the NVOS system image selected from the same firmware object.
+    /// `backend_job_submitted` is saved just before submission; without it,
+    /// `job_id: None` means the image has not been submitted.
+    Nvos {
+        job_id: Option<String>,
+        backend_job_submitted: bool,
+    },
+    /// Verify, or restore, the rotated NVOS password once the NVOS image job
+    /// ends. An install can reset the password even when RMS reports the job
+    /// as failed, including a job RMS lost, so recovery runs either way.
+    /// `nvos_failure` holds the image job's failure, which fails preingestion
+    /// once recovery finishes. `job_id: None` submits; resubmitting the same
+    /// password is safe.
+    PasswordRecovery {
+        job_id: Option<String>,
+        nvos_failure: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2313,12 +2373,22 @@ pub struct DriveIdentity {
     pub media_type: Option<String>,
 }
 
+impl Inventory {
+    /// The version Redfish reported for this entry, if it is usable. An
+    /// absent, empty or whitespace-only `Version` means the BMC does not know
+    /// it (some BMCs report `"    "` for devices they cannot read), so it must
+    /// compare neither equal nor unequal to a desired version.
+    pub fn reported_version(&self) -> Option<&String> {
+        self.version
+            .as_ref()
+            .filter(|version| !version.trim().is_empty())
+    }
+}
+
 /// The result of one Redfish machine-setup check.
 ///
-/// `is_done` and `diffs` mirror the vendor result. The evaluated boot interface
-/// records the logical target NICo asked the backend to assess, so a later
-/// controller never has to infer it from endpoint columns that may have changed
-/// after the report was written.
+/// Differences can come from the backend or from Explorer comparing inventory
+/// with NICo policy. An unsupported boot check is a difference, not readiness.
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "PascalCase")]
 pub struct MachineSetupStatus {
@@ -2326,13 +2396,13 @@ pub struct MachineSetupStatus {
     pub diffs: Vec<MachineSetupDiff>,
     /// The logical boot-interface target NICo asked the backend to assess.
     ///
-    /// This does not claim that the backend used every identifier in the
-    /// target: a backend may match with a subset (NvRedfish currently uses the
-    /// MAC) while retaining the requested `Pair` identity. This lives inside
-    /// `MachineSetupStatus` so the report's versioned JSON stores the
-    /// observation and its target together. Reports written before target
-    /// capture leave it as `None`, which tells a later controller not to treat
-    /// the status as evidence for a newly selected interface.
+    /// Site Explorer's IPv4 adapter records the supplied target even when the firmware order
+    /// is unavailable or the platform checks only the network boot group. The
+    /// target is the probe input, not proof that the NIC was first. For example,
+    /// NvRedfish can match by MAC while the report retains the requested `Pair`.
+    /// IPv6 boot-order verification is unsupported: the report includes a setup
+    /// difference and leaves the target unset. Raw Explorer reports also leave
+    /// it unset, as do probes without a target and reports predating target capture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evaluated_boot_interface: Option<MachineBootInterfaceTarget>,
 }
@@ -4758,6 +4828,12 @@ mod tests {
                     ("Other_Component", Some("7.8.9")),
                 ] => Fails,
             }
+
+            // Some BMCs report "    " for devices whose version they cannot read.
+            "blank version is unknown" {
+                vec![("BMC_Firmware", Some(""))] => Fails,
+                vec![("BMC_Firmware", Some("    "))] => Fails,
+            }
         );
     }
 
@@ -4856,6 +4932,18 @@ mod tests {
                     },
                     expect: vec!["1.2.3".to_string(), "3.4.5".to_string()],
                 },
+                Check {
+                    scenario: "skips a matching inventory with an empty or blank version",
+                    input: FindAllVersionsInput {
+                        regex_pattern: r"BMC_Firmware",
+                        inventories: vec![
+                            ("BMC_Firmware_1", Some("1.2.3")),
+                            ("BMC_Firmware_2", Some("")),
+                            ("BMC_Firmware_3", Some("    ")),
+                        ],
+                    },
+                    expect: vec!["1.2.3".to_string()],
+                },
             ],
             |input| {
                 let fw_info = create_test_firmware(FirmwareComponentType::Bmc, input.regex_pattern);
@@ -4868,6 +4956,21 @@ mod tests {
                     .collect()
             },
         );
+    }
+
+    /// The update manager compares the report's `Versions` map with the
+    /// desired versions. A blank Redfish version must stay out of that map:
+    /// recorded as "    " it would read as an installed, wrong version.
+    #[test]
+    fn parse_versions_leaves_blank_versions_out() {
+        let fw_info = create_test_firmware(FirmwareComponentType::Nic, r"^NIC([3-9]|10)$");
+        let mut report =
+            create_test_endpoint(vec![("NIC3", Some("    ")), ("NIC4", Some("    "))]).report;
+
+        let not_found = report.parse_versions(&fw_info);
+
+        assert_eq!(not_found, vec![FirmwareComponentType::Nic]);
+        assert!(report.versions.is_empty());
     }
 
     #[test]

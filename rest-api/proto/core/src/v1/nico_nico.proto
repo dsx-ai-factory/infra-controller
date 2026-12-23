@@ -508,13 +508,18 @@ service Forge {
   rpc DecommissionManagedHost(DecommissionManagedHostRequest) returns (DecommissionManagedHostResponse);
 
   // Lists local inventory counts and bounds, including IPv6 prefixes with their lengths.
-  // Any saved gRPC binding makes the whole call fail with FailedPrecondition;
+  // Any saved provider binding makes the whole call fail with FailedPrecondition;
   // use AdminInspectResourcePools to inspect every backend.
   rpc AdminListResourcePools(ListResourcePoolsRequest) returns (ResourcePools);
   // Inspects local and remote pools without treating unknown capacity as zero.
   rpc AdminInspectResourcePools(InspectResourcePoolsRequest) returns (InspectResourcePoolsResponse);
 
-  // Add capacity to a resource pool.
+  // Integrated growth adds inventory. Provider growth extends eligibility without
+  // adding provider inventory; only eligible values present there can be allocated.
+  // PostgreSQL provider inventory is immutable after installation, so provision
+  // the full intended inventory up front. A request containing any provider pool
+  // must contain exactly one pool; otherwise it returns FailedPrecondition.
+  //
   // Adding IPv6 loopback capacity commits the pool before DPU backfill.
   // Backfill makes up to three fresh attempts per DPU. If the reported failure
   // is lock contention, the call returns Unavailable. Exhausted capacity returns
@@ -1036,7 +1041,8 @@ service Forge {
   // On-demand rack maintenance (full rack or partial)
   rpc OnDemandRackMaintenance(RackMaintenanceOnDemandRequest) returns (RackMaintenanceOnDemandResponse);
 
-  // Terminate active rack maintenance and transition the rack to Error.
+  // Terminate active maintenance of the rack's NVLink Domain and transition the
+  // Domain to Error.
   rpc TerminateRackMaintenance(RackMaintenanceTerminateRequest) returns (RackMaintenanceTerminateResponse);
 
   // TPM CA certs Management
@@ -1087,6 +1093,11 @@ service Forge {
   rpc SetTenantNicFirmwareConfig(SetTenantNicFirmwareConfigRequest) returns (SetTenantNicFirmwareConfigResponse);
   // Get desired firmware for each device using stored host observations.
   rpc GetDesiredNicFirmware(GetDesiredNicFirmwareRequest) returns (GetDesiredNicFirmwareResponse);
+
+  // Queue the configured NIC firmware for one idle host. Operator access is required.
+  rpc RequestNicFirmwareUpdate(RequestNicFirmwareUpdateRequest) returns (NicFirmwareUpdateStatus);
+  // Read the saved request and host progress without contacting Scout. Operator access is required.
+  rpc GetNicFirmwareUpdateStatus(GetNicFirmwareUpdateStatusRequest) returns (NicFirmwareUpdateStatus);
 
   // Create A SKU to be assigned to a machine so the machine hardware can be validated.
   rpc CreateSku(SkuList) returns (SkuIdList);
@@ -1411,6 +1422,15 @@ service Forge {
   rpc DeleteNVLinkLogicalPartition(NVLinkLogicalPartitionDeletionRequest) returns (NVLinkLogicalPartitionDeletionResult);
   // Find all Logical partitions under a specified tenant
   rpc NVLinkLogicalPartitionsForTenant(TenantSearchQuery) returns (NVLinkLogicalPartitionList);
+  // Set or clear a logical partition's multicast groups limit override on one
+  // rack, or for hosts without a rack, one GPU chassis. Admin only. Applies when
+  // each physical partition is next created; running NMX-C partitions keep their
+  // limit, including when hosts from another rack or chassis join them later.
+  rpc SetNVLinkLogicalPartitionMulticastGroupsLimit(SetNVLinkLogicalPartitionMulticastGroupsLimitRequest) returns (NVLinkLogicalPartition);
+  // Delete a physical partition's record so the partition monitor recreates its
+  // NMX-C partition with the logical partition's current settings. Admin only.
+  // NVLink traffic for the partition's GPUs stops until it is recreated.
+  rpc RecreateNVLinkPartition(RecreateNVLinkPartitionRequest) returns (google.protobuf.Empty);
   // Get position related information for machines
   rpc GetMachinePositionInfo(MachinePositionQuery) returns (MachinePositionInfoList);
 
@@ -5504,7 +5524,27 @@ message InstanceNetworkRestrictions {
   // instance is allocated (empty for no limitations.) Currently this will always be empty if
   // network_segment_membership_type is TENANT_CONFIGURABLE
   repeated common.NetworkSegmentId network_segment_ids = 2;
+
+
+  // The way in which this host is tied to a given VPC or not.
+  HostVpcBindingType vpc_binding = 3;
+
+  // The VPC this host is bound to, if vpc_binding is VPC_BINDING_BOUND. This means that the network segments the host
+  // interfaces are tied to, each have a vpc_id assigned, and this host is a member of that VPC through the given
+  // network segment.
+  repeated common.VpcId bound_vpc_ids = 4;
 }
+
+enum HostVpcBindingType {
+  // This host is not bound to any VPC, and cannot have Host
+  VPC_BINDING_NONE = 0;
+  // This host is a member of a HostInband network segment without a VPC ID, and can thus allow instances assigned to
+  // any flat VPC
+  VPC_BINDING_ANY = 1;
+  // This host is a member of a HostInband network segment with a VPC ID
+  VPC_BINDING_BOUND = 2;
+}
+
 
 // Describes how a machine can connect to network segments.
 //
@@ -6962,10 +7002,16 @@ message ForgeAgentControlRequest {
   // This Scout can pass authenticated SiteCache delivery to the durable
   // firmware supervisor. Omission is false. Local transport settings are
   // checked separately. Under SiteCache, an unsupported physical Scout gets
-  // NOOP for idle preparation on Ready. For an admitted SiteCache operation,
-  // the observation, unlock and update phases require this capability and
-  // return FAILED_PRECONDITION if absent. Inventory and restoration remain
-  // available. Existing receipt observation needs no current download settings.
+  // NOOP for idle preparation on Ready. Before the first SiteCache NIC write
+  // in a combined DPF maintenance window, the physical Scout must advertise
+  // support after the current preparation request, any inventory retry cutoff,
+  // the last host reboot, and the last hardware command's completion. The poll
+  // must match the latest Scout heartbeat and be younger than the site's
+  // positive scout_reporting_timeout. For an admitted SiteCache operation,
+  // the observation, unlock and update phases return FAILED_PRECONDITION if
+  // support is absent.
+  // Inventory and restoration remain available. Existing receipt observation
+  // needs no current download settings.
   bool nic_firmware_site_cache_supported = 3;
 }
 
@@ -7000,9 +7046,16 @@ message ForgeAgentControlResponse {
   }
 
   message Reset {
+    // After resetting the host's non-DPU InfiniBand cards, also disable their
+    // UEFI expansion ROM so they stop offering network boot ahead of the DPU.
+    // Omitted or false leaves the ROM at the value the reset restores.
+    bool disable_host_nic_option_rom = 1;
   }
 
   message Discovery {
+    // As in Reset. Scout reads it only for ordinary discovery; rediscovery
+    // after a NIC firmware update does not reset the cards, so ignores it.
+    bool disable_host_nic_option_rom = 1;
   }
 
   message Rebuild {
@@ -7215,12 +7268,13 @@ message ForgeAgentControlResponse {
     // Skip the mlxconfig reset and link settings on all InfiniBand cards.
     // A separate action keeps older Scouts from performing ordinary discovery.
     Discovery rediscovery = 14;
-    // Collect idle Ready inventory when DPA and S-VPC are both enabled.
-    // Scout omits report.machine_id from PublishMlxDeviceReport. Its authenticated
-    // identity supplies the host for inventory storage, and the report cannot
-    // register or refresh S-VPC interfaces. Startup publication stays independent.
-    // Older Scouts ignore this action (legacy NOOP). The host remains allocatable
-    // while preparation waits for fresh inventory.
+    // Collect idle NIC inventory when DPA and S-VPC are both enabled. A pending
+    // request leaves a Ready host allocatable. A host reserved for a NIC check
+    // during DPF reprovisioning stays unavailable while collecting fresh inventory.
+    // Scout omits report.machine_id from PublishMlxDeviceReport. Core stores the
+    // inventory under the authenticated host and skips S-VPC interface registration.
+    // Older Scouts ignore this action (legacy NOOP) and may leave either check
+    // waiting for inventory. Scout publishes startup inventory independently.
     MlxDeviceInfoReport idle_mlx_device_info_report = 15;
   }
 }
@@ -8655,6 +8709,9 @@ message MachineRebootCompletedResponse {
 }
 
 message MachineRebootCompletedRequest {
+  // Machine that completed the reboot. During NIC firmware activation or the
+  // terminal DPF reboot before a reserved idle NIC check, the authenticated
+  // host identity must match this ID or Core returns PERMISSION_DENIED.
   common.MachineId machine_id = 1;
 }
 
@@ -8855,7 +8912,8 @@ message ConfigureNmxClusterActivity {
 }
 
 message PowerSequenceActivity {
-  // Explicitly gracefully reboot all rack compute hosts before NMX-C configuration.
+  // Explicitly gracefully reboot every declared compute member of the NVLink
+  // Domain before NMX-C configuration.
   // Pending maintenance, instances, or ineligible hosts block the entire batch.
 }
 
@@ -10661,6 +10719,9 @@ message NVLinkPartition {
   string nmx_m_id = 3;
   common.NVLinkDomainId domain_uuid = 4;
   common.NVLinkLogicalPartitionId logical_partition_id = 5;
+  // The multicast groups limit the NMX-C partition was created with. Unset when
+  // it was created before NICo recorded the limit.
+  optional uint32 multicast_groups_limit = 6;
 }
 
 message NVLinkPartitionList {
@@ -10698,10 +10759,9 @@ message NVLinkLogicalPartitionConfig {
   Metadata metadata = 1;
   // The ID of tenant that NVLPartition belong to
   string tenant_organization_id = 2;
-  // When true, each physical partition of this logical partition is created with a
-  // multicast groups limit proportional to the number of GPUs assigned to it in that
-  // NVLink domain, instead of the flat default. Unset on create means false; unset on
-  // update leaves the stored value unchanged.
+  // No longer supported: scaling the multicast groups limit with the GPU count was
+  // replaced by admin-set limits (SetNVLinkLogicalPartitionMulticastGroupsLimit).
+  // Create and update reject true with INVALID_ARGUMENT; unset or false is ignored.
   optional bool scale_multicast_with_gpu_count = 3;
 }
 
@@ -10721,6 +10781,26 @@ message NVLinkLogicalPartition {
   NVLinkLogicalPartitionStatus status = 4;
 
   google.protobuf.Timestamp created = 5;
+
+  // Multicast groups limit overrides an admin set for this logical partition's
+  // physical partitions on single racks, sorted by rack ID. Set only through
+  // SetNVLinkLogicalPartitionMulticastGroupsLimit, which describes how a new
+  // physical partition picks among them.
+  repeated RackMulticastGroupsLimit rack_multicast_groups_limits = 6;
+
+  // Like rack_multicast_groups_limits, for hosts without a rack, keyed by GPU
+  // chassis serial and sorted by it.
+  repeated ChassisMulticastGroupsLimit chassis_multicast_groups_limits = 7;
+
+  message RackMulticastGroupsLimit {
+    common.RackId rack_id = 1;
+    uint32 multicast_groups_limit = 2;
+  }
+
+  message ChassisMulticastGroupsLimit {
+    string chassis_serial = 1;
+    uint32 multicast_groups_limit = 2;
+  }
 }
 
 message NVLinkLogicalPartitionList {
@@ -14001,7 +14081,8 @@ message ListMachineAttestationStatusesResponse {
 // Administrator-managed desired inventory, separate from an NMX-C observed domain.
 // Membership and attributes are immutable; delete and recreate to change them.
 message NvLinkDomain {
-  // Core-generated declaration UUID, not an NMX-C domain UUID.
+  // Domain ID, not an NMX-C domain UUID. The value is an opaque string: Core
+  // uses the rack group ID for a Domain it manages for a group.
   common.UUID id = 1;
   common.RackGroupId rack_group_id = 2;
   // Absent when no name was supplied. Names are not unique.
@@ -14017,6 +14098,20 @@ message NvLinkDomain {
 message NvLinkDomainStatus {
   // State JSON, state version and last controller outcome, as in RackStatus.
   LifecycleStatus lifecycle = 1;
+  // Declared positions with a discovered tray, in declaration order. Positions
+  // without one are omitted. Empty when the positions cannot be resolved.
+  repeated NvLinkDomainDiscoveredMember discovered_members = 2;
+}
+
+// A declared Domain position and the tray discovered at it.
+message NvLinkDomainDiscoveredMember {
+  NvLinkDomainMember member = 1;
+  oneof tray {
+    // Host discovered at a Compute position.
+    common.MachineId machine_id = 2;
+    // Switch discovered at a Switch position.
+    common.SwitchId switch_id = 3;
+  }
 }
 
 message NvLinkDomainMember {
@@ -14040,12 +14135,12 @@ message CreateNvLinkDomainRequest {
 }
 
 message NvLinkDomainRequest {
-  // Required non-nil declaration UUID.
+  // Required Domain ID, nonblank and at most 128 characters.
   common.UUID id = 1;
 }
 
 message NvLinkDomainSearchFilter {
-  // Optional group filter; omission lists all declaration IDs, sorted by UUID.
+  // Optional group filter; omission lists all declaration IDs, sorted by ID.
   common.RackGroupId rack_group_id = 1;
 }
 
@@ -14054,8 +14149,8 @@ message NvLinkDomainIdList {
 }
 
 message NvLinkDomainsByIdsRequest {
-  // Nonempty batch of non-nil UUIDs, limited by max_find_by_ids. Missing IDs are
-  // omitted and duplicates collapsed; results are sorted by UUID.
+  // Nonempty batch of Domain IDs, limited by max_find_by_ids. Missing IDs are
+  // omitted and duplicates collapsed; results are sorted by ID.
   repeated common.UUID ids = 1;
 }
 
@@ -14194,6 +14289,8 @@ enum ResourcePoolBackendKind {
   RESOURCE_POOL_BACKEND_KIND_INTEGRATED = 1;
   // Allocation uses a remote gRPC resource pool service.
   RESOURCE_POOL_BACKEND_KIND_GRPC = 2;
+  // Allocation uses an independent PostgreSQL provider database.
+  RESOURCE_POOL_BACKEND_KIND_POSTGRES = 3;
 }
 
 // `ResourcePoolStatsStatus` distinguishes unavailable information from zero capacity.
@@ -14202,8 +14299,9 @@ enum ResourcePoolStatsStatus {
   RESOURCE_POOL_STATS_STATUS_UNSPECIFIED = 0;
   // All six counts and their total fit in uint64; stats and observed_at are present.
   RESOURCE_POOL_STATS_STATUS_KNOWN = 1;
-  // The Stats RPC returned Unimplemented; stats and observed_at are absent.
-  // This can also indicate that the endpoint does not serve the expected RPC.
+  // Statistics are unsupported by the backend (including PostgreSQL), or the
+  // Stats RPC returned Unimplemented. stats and observed_at are absent.
+  // Unimplemented can also mean the endpoint does not serve the expected RPC.
   RESOURCE_POOL_STATS_STATUS_UNKNOWN = 2;
   // Reading or validating counts failed, including a missing accepted registration
   // or numeric overflow; stats and observed_at are absent.
@@ -15137,4 +15235,93 @@ message NicFirmwareDispatchStatus {
     // such an attempt it requires manual intervention.
     optional google.protobuf.Timestamp reconcile_after = 5;
   }
+}
+
+// Queue an unassigned, allocatable Ready host for its configured NIC firmware.
+// Disabled updates, an ineligible host or conflicting maintenance return FAILED_PRECONDITION.
+// Temporary contention for the controller or its dependencies returns UNAVAILABLE.
+// Repeating an eligible pending request preserves its initiator, timing and preparation.
+// The pending request leaves the host allocatable. Allocation can withdraw it before
+// the update manager resolves and freezes the plan under its shared admission rules.
+// Exceeding the database or RPC deadline returns DEADLINE_EXCEEDED. Core may
+// have saved the request before the reply was lost. Read status before retrying.
+message RequestNicFirmwareUpdateRequest {
+  // Required stable or predicted host ID. Missing or non-host IDs return INVALID_ARGUMENT.
+  // With updates enabled, Core returns UNAVAILABLE if SKU replacement blocks the
+  // catalog lock before host lookup. If the lookup finds no host, Core returns NOT_FOUND.
+  common.MachineId machine_id = 1;
+}
+
+// Read the saved request and controller progress even when new updates are disabled.
+message GetNicFirmwareUpdateStatusRequest {
+  // Required stable or predicted host ID. Missing or non-host IDs return INVALID_ARGUMENT.
+  // An unknown host returns NOT_FOUND.
+  common.MachineId machine_id = 1;
+}
+
+// Lifecycle of the idle request on this host.
+enum NicFirmwareUpdateState {
+  NIC_FIRMWARE_UPDATE_STATE_UNSPECIFIED = 0; // Never emitted by Core.
+  // Core clears the request after completion, withdrawal, or finding the NICs current.
+  NIC_FIRMWARE_UPDATE_STATE_NO_REQUEST = 1;
+  // The manager is preparing or waiting to reserve this host.
+  NIC_FIRMWARE_UPDATE_STATE_PENDING = 2;
+  // Maintenance has reserved the host, including subsequent rediscovery.
+  NIC_FIRMWARE_UPDATE_STATE_STARTED = 3;
+}
+
+// Current request and host progress read together. NO_REQUEST alone is not proof
+// of convergence. Use GetDesiredNicFirmware for the configured selection.
+message NicFirmwareUpdateStatus {
+  // Host queried. Always present on success.
+  common.MachineId machine_id = 1;
+  // Whether this host has a pending or started idle request.
+  NicFirmwareUpdateState state = 2;
+  // Source that queued the request. Check presence before reading the enum:
+  // an absent field and AdminCli have the same default accessor value.
+  // Absent when no idle request is saved.
+  optional UpdateInitiator initiator = 3;
+  // When the host was queued. Absent without a request or a recorded queue time.
+  optional google.protobuf.Timestamp requested_at = 4;
+  // When maintenance reserved the host. Absent until started or for older records.
+  optional google.protobuf.Timestamp started_at = 5;
+  // Current machine-controller state.
+  string host_state = 6;
+  // Last recorded state-controller outcome, when available.
+  optional ControllerStateReason state_reason = 7;
+  // Preparation or scheduling wait, or a diagnostic from this request's operation.
+  // A saved blocker describes the last assessment. Absent without an idle request.
+  optional string diagnostic = 8;
+  // Present while the host is in NicFirmwareUpdating for this started idle request.
+  optional string operation_id = 9;
+  // Human-readable phase of that operation, when present.
+  optional string phase = 10;
+}
+
+message SetNVLinkLogicalPartitionMulticastGroupsLimitRequest {
+  common.NVLinkLogicalPartitionId id = 1;
+  // The override: a multiple of 4, at most 1024. 0 is an explicit override.
+  // Unset clears this scope's override. Another participating scope's override
+  // can still apply; with none, a new physical partition requests the default of
+  // 56 and retries with 0 if the NVLink domain lacks resources.
+  optional uint32 multicast_groups_limit = 2;
+  // Where the override applies. Required. A host contributes its rack ID when it
+  // has one, else its GPU chassis serial. When creating a physical partition, the
+  // monitor considers the eligible hosts assigned to the logical partition whose
+  // NVLink domain it knows at that time. It uses the first participating rack ID
+  // with an override in ascending string order. If no participating rack has an
+  // override, it uses the first participating chassis serial with an override in
+  // ascending string order. The physical partition keeps its limit as hosts join
+  // and overrides change. Setting an override requires a rack or chassis NICo
+  // knows. Clearing an override also works if NICo no longer knows the scope.
+  oneof scope {
+    // A rack with an active rack record or a machine with that rack ID.
+    common.RackId rack_id = 3;
+    // A GPU chassis serial with an NMX-C endpoint (nvlink_nmxc_endpoints).
+    string chassis_serial = 4;
+  }
+}
+
+message RecreateNVLinkPartitionRequest {
+  common.NVLinkPartitionId id = 1;
 }

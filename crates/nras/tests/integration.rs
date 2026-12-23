@@ -402,6 +402,37 @@ fn signed_ear_validation_failures_name_why_the_result_cannot_be_trusted() {
 }
 
 #[tokio::test]
+async fn coordinate_only_jwks_verifies_a_signed_ear() {
+    let mut server = mockito::Server::new_async().await;
+    let fixture = SignedEarFixture::new();
+    let mut jwks: serde_json::Value = serde_json::from_str(&fixture.jwks).unwrap();
+    jwks["keys"][0].as_object_mut().unwrap().remove("x5c");
+    let response = server
+        .mock("GET", "/keystore")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(jwks.to_string())
+        .create_async()
+        .await;
+    let keystore = nras::NrasKeyStore::new_with_config(
+        &nras::Config {
+            nras_jwks_url: format!("{}/keystore", server.url()),
+            ..Default::default()
+        },
+        &carbide_instrument::Instrumentation::noop(),
+    )
+    .await
+    .expect("load coordinate-only key");
+    let claims = ear_claims();
+    let parsed = VerifierResponseJwt::from(fixture.sign(&claims, Some(KEY_ID)))
+        .validate_and_parse(&keystore, true, None)
+        .expect("verify ES384 signature from JWK coordinates");
+    assert_eq!(parsed.jti, claims["jti"].as_str().unwrap());
+    assert_eq!(parsed.ear_status, EarStatus::Affirming);
+    response.assert_async().await;
+}
+
+#[tokio::test]
 async fn keystore_reports_transport_http_and_decoding_failures() {
     let mut server = mockito::Server::new_async().await;
     for (scenario, status, body, expected_kind) in [

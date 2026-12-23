@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use carbide_libmlx_model::firmware::FirmwareDeliveryMode;
 use carbide_machine_controller::io::MachineStateControllerIO;
 use carbide_uuid::machine::HostMachineId;
-use db::db_read::DbReader;
+use db::db_read::AsDbReader;
 use db::nic_firmware::initial;
 use db::work_lock_manager::WorkLock;
 use model::machine::nic_firmware::idle::NicFirmwareIdleUpdate;
@@ -30,21 +30,21 @@ mod idle;
 #[cfg(test)]
 mod tests;
 
-/// Count operations and idle updates until the controller returns them to Ready,
-/// including failed operations and post-update discovery and boot configuration.
+/// Return hosts with a current NIC firmware operation or a started idle update.
+/// This includes failed operations and idle updates still in discovery or boot
+/// configuration. A host reported by both reads occupies one slot.
 ///
 /// # Arguments
 /// * `db` - Reader shared across operation and idle-window queries.
-pub(super) async fn in_progress<DB>(db: &mut DB) -> db::DatabaseResult<HashSet<HostMachineId>>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
-    let mut hosts: HashSet<_> = db::machine::find_host_nic_firmware_operations(&mut *db)
+pub(super) async fn in_progress<DB: AsDbReader>(
+    db: &mut DB,
+) -> db::DatabaseResult<HashSet<HostMachineId>> {
+    let mut hosts: HashSet<_> = db::machine::find_host_nic_firmware_operations(db.as_db_reader())
         .await?
         .into_iter()
         .map(|(id, _)| id)
         .collect();
-    hosts.extend(db::nic_firmware::idle::in_progress(&mut *db).await?);
+    hosts.extend(db::nic_firmware::idle::in_progress(db.as_db_reader()).await?);
     Ok(hosts)
 }
 
@@ -255,7 +255,30 @@ async fn try_start(
     let mut preparation = match &host.state.value {
         ManagedHostState::HostInit {
             machine_state: MachineState::CheckingNicFirmware { preparation },
-        } => preparation.clone(),
+        } => {
+            // A power hold or credential request can arrive during DPF reprovision.
+            // Recheck under the admission locks before freezing NIC work.
+            if host.config.dpf.used_for_ingestion {
+                let (baseline, first_dpf_write) = initial::checking_baseline(&mut *txn, id).await?;
+                let can_yield = baseline.can_yield_dpf_check(first_dpf_write);
+                if (first_dpf_write || can_yield)
+                    && !matches!(
+                        initial::check_combined_hardware(
+                            txn,
+                            id,
+                            can_yield,
+                            config.power_manager_options.enabled,
+                            config.dpf.enabled,
+                        )
+                        .await?,
+                        initial::CombinedHardwareCheck::Eligible
+                    )
+                {
+                    return Ok(false);
+                }
+            }
+            preparation.clone()
+        }
         ManagedHostState::Ready => {
             // Power policy has its own row. Retain its current value through
             // reservation, just as the host lock protects allocation ownership.
@@ -327,6 +350,7 @@ async fn try_start(
         &host,
         &mut preparation,
         firmware.nic_firmware_delivery_mode,
+        config.machine_state_controller.scout_reporting_timeout,
         |selected, targets| {
             firmware.initial_nic_firmware_options(
                 &host,
@@ -405,6 +429,9 @@ async fn try_start(
     .await?;
     if !expected_stage {
         return Ok(false);
+    }
+    if host.config.dpf.used_for_ingestion {
+        initial::finish_dpf_admission(txn, id).await?;
     }
     db::machine::update_state(
         txn,

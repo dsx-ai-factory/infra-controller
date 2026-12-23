@@ -29,19 +29,22 @@ use carbide_machine_controller::dpf::{
 };
 use carbide_machine_controller::io::MachineStateControllerIO;
 use carbide_redfish::libredfish::test_support::RedfishSimAction;
+use carbide_utils::test_support::test_meter::TestMeter;
 use carbide_uuid::machine::{AsMachineId, StableHostMachineId};
 use libredfish::{PowerState, SystemPowerControl};
 use model::controller_outcome::PersistentStateHandlerOutcome;
 use model::dpu_machine_update::{DpuMachineUpdate, OutdatedDpfDpu};
 use model::expected_machine::ExpectedInterface;
 use model::machine::{
-    DecommissioningState, FailureCause, InstallDpuOsState, Machine, MachineValidationContext,
-    MachineValidationFilter, ManagedHostState, ReprovisionState,
+    DecommissioningState, DpfState, FailureCause, InstallDpuOsState, Machine,
+    MachineValidationContext, MachineValidationFilter, ManagedHostState, ReprovisionState,
 };
 use model::machine_update_module::{
     AutomaticFirmwareUpdateReference, DpuReprovisionInitiator, HOST_UPDATE_HEALTH_REPORT_SOURCE,
 };
 use model::test_support::dpu::DPU_BF4_INFO_JSON;
+use model::test_support::nic_firmware;
+use rpc::forge::dpu_reprovisioning_request::Mode;
 use rpc::forge::forge_server::Forge;
 use state_controller::controller::StateController;
 use tokio::time::timeout;
@@ -49,6 +52,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{bf4_deployment_config, dpf_config, expect_dpf_service_inventory, phase_observation};
 use crate::cfg::file::CarbideConfig;
+use crate::machine_update_manager::MachineUpdateManager;
 use crate::machine_update_manager::dpu_nic_firmware::DpuNicFirmwareUpdate;
 use crate::machine_update_manager::machine_update_module::MachineUpdateModule;
 use crate::tests::common::api_fixtures::instance::{
@@ -59,8 +63,12 @@ use crate::tests::common::api_fixtures::{
     create_managed_host_with_dpf_multi, create_managed_host_with_dpf_multi_hw,
     create_test_env_with_overrides, get_config,
 };
-use crate::tests::common::postgres::wait_for_blocked_query;
+use crate::tests::common::postgres::{pending_at, wait_for_blocked_query};
+use crate::tests::common::rpc_builder::{
+    InstanceAllocationRequest, InstanceConfig, InstanceConfigExt,
+};
 use crate::tests::dpu_machine_update::get_all_snapshots;
+use crate::tests::nic_firmware_operation::{idle_config, select_outdated_nics};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -93,6 +101,34 @@ async fn fixture_with_deployment(
     dpu_count: usize,
 ) -> Fixture {
     fixture_with_config(pool, deployment, dpu_count, get_config()).await
+}
+
+/// Provision the host before enabling idle NIC updates. This isolates DPU
+/// maintenance from initial NIC preparation at ingestion.
+///
+/// # Arguments
+/// * `pool` - Database shared across controller restarts.
+/// * `deployment` - DPF deployment and hardware used for ingestion.
+/// * `dpu_count` - Number of DPUs attached to the same host.
+/// * `slots` - Site's automatic update budget during reprovisioning.
+async fn fixture_for_combined_update(
+    pool: sqlx::PgPool,
+    deployment: DpuDeploymentType,
+    dpu_count: usize,
+    slots: i32,
+) -> Fixture {
+    let mut config = idle_config();
+    config.firmware_global.nic_firmware_updates_enabled = false;
+    config
+        .machine_updater
+        .max_concurrent_machine_updates_absolute = Some(slots);
+    let mut f = fixture_with_config(pool, deployment, dpu_count, config).await;
+    let mut config = (*f.env.config).clone();
+    config.firmware_global.nic_firmware_updates_enabled = true;
+    f.env = f.env.restart_with_config(config).await;
+    f.host.api = f.env.api.clone();
+    f.updater.config = f.env.config.clone();
+    f
 }
 
 async fn fixture_with_config(
@@ -471,7 +507,9 @@ async fn automatic_update_times_out_blocked_inventory_and_recovers(pool: sqlx::P
 /// must not block its automatic update.
 #[crate::sqlx_test]
 async fn automatic_update_skips_dpf_preflight_for_legacy_reprovision(pool: sqlx::PgPool) {
-    let f = fixture_with_deployment(pool, DpuDeploymentType::Bf3, 1).await;
+    let f = fixture_for_combined_update(pool, DpuDeploymentType::Bf3, 1, 1).await;
+    // A qualified NIC and DPF ingestion cannot turn this network-install route into a combined start.
+    select_outdated_nics(&f.env, &f.host, &[nic_firmware::target()]).await;
     let work_lock = f
         .env
         .api
@@ -533,6 +571,12 @@ async fn automatic_update_skips_dpf_preflight_for_legacy_reprovision(pool: sqlx:
         snapshot.dpu_snapshots[0].status.last_reboot_requested
     );
     assert_eq!(f.label_reads.load(Ordering::SeqCst), 0);
+    assert!(
+        db::nic_firmware::idle::in_progress(&f.env.pool)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 /// Disabling DPF at runtime preserves Ready's legacy reprovision route for
@@ -686,6 +730,96 @@ async fn automatic_update_preserves_concurrent_manual_request(pool: sqlx::PgPool
         expected_request
     );
     assert_eq!(f.label_reads.load(Ordering::SeqCst), 1);
+}
+
+/// A manual DPU/NIC claim made during compatibility checking consumes one
+/// automatic slot, including when a later pass has already counted the host.
+#[crate::sqlx_test]
+async fn automatic_update_rechecks_capacity_after_dpf_compatibility(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use model::machine::nic_firmware::idle::NicFirmwareIdleUpdate;
+    use model::machine::nic_firmware::initial::InitialNicFirmwareStage;
+
+    let f = fixture(pool).await;
+    let peer = create_managed_host_with_dpf_bf4(&f.env).await;
+    let work_lock = f
+        .env
+        .api
+        .work_lock_manager_handle
+        .try_acquire_lock("dpf-update-preflight-test".into())
+        .await?;
+    let mut txn = f.env.db_txn().await;
+    db::machine::trigger_dpu_reprovisioning_request(
+        &peer.dpu_ids[0],
+        txn.as_mut(),
+        rpc::forge::UpdateInitiator::AdminCli.as_str_name(),
+        false,
+    )
+    .await?;
+    // A queued manual request alone leaves the automatic slot free.
+    let counted = f.updater.get_updates_in_progress(txn.as_mut()).await?;
+    assert!(counted.is_empty());
+    txn.commit().await?;
+    let snapshots = get_all_snapshots(&f.env).await;
+    f.label_reads.store(0, Ordering::SeqCst);
+
+    // Commit the controller's combined claim only after the automatic candidate
+    // is waiting on its DPF compatibility read.
+    let mut claim = f.env.db_txn().await;
+    db::machine::update_dpu_reprovision_start_time(&peer.dpu_ids[0], claim.as_mut()).await?;
+    db::nic_firmware::baseline::update(&mut claim, *peer.id, |baseline| {
+        baseline.idle_update = Some(NicFirmwareIdleUpdate::Started);
+        baseline.initial_preparation = Some(InitialNicFirmwareStage::Requalifying {
+            cards: Vec::new(),
+            submitted: Vec::new(),
+        });
+    })
+    .await?;
+    sqlx::query("LOCK TABLE expected_machines IN ACCESS EXCLUSIVE MODE")
+        .execute(claim.as_mut())
+        .await?;
+    let claim_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(claim.as_mut())
+        .await?;
+    let admission = f
+        .updater
+        .start_updates(&f.env.pool, &work_lock, 1, &counted, &snapshots);
+    tokio::pin!(admission);
+    tokio::select! {
+        result = &mut admission => panic!("expected compatibility to wait for inventory: {result:?}"),
+        _ = wait_for_blocked_query(&f.env.pool, claim_pid, "expected_machines") => {}
+    }
+    claim.commit().await?;
+    assert!(timeout(TEST_TIMEOUT, admission).await??.is_empty());
+    assert_eq!(f.label_reads.load(Ordering::SeqCst), 1);
+    assert!(
+        f.host
+            .dpu()
+            .db_machine(&f.env.pool)
+            .await
+            .reprovision_requested
+            .is_none()
+    );
+
+    // With two slots the persisted peer already accounts for one. The manager
+    // must be able to commit the automatic request into the remaining slot.
+    let counted = db::nic_firmware::idle::in_progress(&f.env.pool).await?;
+    assert_eq!(counted, HashSet::from([*peer.id]));
+    let started = f
+        .updater
+        .start_updates(&f.env.pool, &work_lock, 1, &counted, &snapshots)
+        .await?;
+    assert_eq!(started, HashSet::from([*f.host.id]));
+    assert!(
+        f.host
+            .dpu()
+            .db_machine(&f.env.pool)
+            .await
+            .reprovision_requested
+            .is_some()
+    );
+    Ok(())
 }
 
 /// A blocked candidate leaves the update slot available for another host.
@@ -893,7 +1027,7 @@ async fn queued_dpf_update_preserves_concurrent_request_changes(pool: sqlx::PgPo
             "clear before claim",
             LabelObservation::Current,
             None,
-            "request or host changed",
+            "claim inputs changed or were busy",
         ),
         (
             "replace before claim",
@@ -903,7 +1037,7 @@ async fn queued_dpf_update_preserves_concurrent_request_changes(pool: sqlx::PgPo
                     .as_str_name()
                     .to_string(),
             ),
-            "request or host changed",
+            "claim inputs changed or were busy",
         ),
         (
             "replace before withdrawal",
@@ -1117,7 +1251,7 @@ async fn queued_dpf_update_preserves_concurrent_allocation(pool: sqlx::PgPool) {
         host_before.health_reports
     );
     assert!(
-        matches!(&snapshot.host_snapshot.controller_state_outcome, Some(PersistentStateHandlerOutcome::Wait { reason, .. }) if reason.contains("request or host changed"))
+        matches!(&snapshot.host_snapshot.controller_state_outcome, Some(PersistentStateHandlerOutcome::Wait { reason, .. }) if reason.contains("claim inputs changed or were busy"))
     );
     assert_eq!(
         snapshot.dpu_snapshots[0].reprovision_requested,
@@ -1373,7 +1507,7 @@ async fn queued_dpf_update_rechecks_pending_work_before_claim(pool: sqlx::PgPool
         assert_eq!(host.state.version, host_before.state.version, "{work:?}");
         assert!(check_request(&host), "{work:?}");
         assert!(
-            matches!(host.controller_state_outcome, Some(PersistentStateHandlerOutcome::Wait { reason, .. }) if reason.contains("request or host changed")),
+            matches!(host.controller_state_outcome, Some(PersistentStateHandlerOutcome::Wait { reason, .. }) if reason.contains("claim inputs changed or were busy")),
             "{work:?}"
         );
         assert_eq!(dpu.reprovision_requested, expected_request, "{work:?}");
@@ -1518,6 +1652,223 @@ async fn manual_dpf_update_defers_and_recovers(pool: sqlx::PgPool) {
     assert_eq!(f.label_reads.load(Ordering::SeqCst), 2);
 }
 
+/// Observe the first of two physical restart commands before it returns, then
+/// reject the second and return its index in the host fixture.
+///
+/// # Arguments
+/// * `env` - Controller and BMC simulator for this request generation.
+/// * `bmcs` - BMCs in the host fixture's DPU order.
+/// * `at_first_command` - Assertions to run before the first BMC accepts its command.
+async fn reject_second_dpu_restart(
+    env: &TestEnv,
+    bmcs: &[String; 2],
+    at_first_command: impl std::future::Future<Output = ()>,
+) -> usize {
+    let restart = SystemPowerControl::ForceRestart;
+    let (mut entered0, resume0) = env.redfish_sim.pause_next_power_action(&bmcs[0], restart);
+    let (mut entered1, resume1) = env.redfish_sim.pause_next_power_action(&bmcs[1], restart);
+    let before = env.redfish_sim.timepoint();
+    let reject_sibling = async {
+        let (resume_first, second, resume_second, accepted, rejected) = tokio::select! {
+            done = &mut entered0 => {
+                done.unwrap();
+                (resume0, entered1, resume1, 0, 1)
+            }
+            done = &mut entered1 => {
+                done.unwrap();
+                (resume1, entered0, resume0, 1, 0)
+            }
+        };
+        at_first_command.await;
+        resume_first.send(()).unwrap();
+        second.await.unwrap();
+        env.redfish_sim
+            .fail_next_power_action(restart, "rejected sibling restart");
+        resume_second.send(()).unwrap();
+        (accepted, rejected)
+    };
+    let (_, (accepted, rejected)) = timeout(TEST_TIMEOUT, async {
+        tokio::join!(
+            env.run_machine_state_controller_iteration_without_requeue(),
+            reject_sibling
+        )
+    })
+    .await
+    .expect("both DPU BMCs must receive the requested restart");
+    let actions = env.redfish_sim.actions_since(&before);
+    assert!(
+        actions
+            .for_host(&bmcs[accepted])
+            .contains(&RedfishSimAction::Power(restart))
+    );
+    assert!(
+        actions
+            .for_host(&bmcs[rejected])
+            .contains(&RedfishSimAction::PowerFailed(restart))
+    );
+    rejected
+}
+
+/// A partial DPF restart keeps one manual maintenance slot and prevents allocation
+/// while a fresh controller resumes the original request.
+#[crate::sqlx_test]
+async fn manual_dpf_nic_reservation_survives_a_partial_restart(pool: sqlx::PgPool) {
+    let f = fixture_for_combined_update(pool, DpuDeploymentType::Bf4Generic, 2, 0).await;
+    select_outdated_nics(&f.env, &f.host, &[nic_firmware::target()]).await;
+    f.host.mark_machine_for_updates().await;
+    f.host
+        .host()
+        .trigger_dpu_reprovisioning(Mode::Set, true)
+        .await;
+    let bmcs = [
+        f.host
+            .dpu_n(0)
+            .bmc_ip(&f.env.pool)
+            .await
+            .unwrap()
+            .to_string(),
+        f.host
+            .dpu_n(1)
+            .bmc_ip(&f.env.pool)
+            .await
+            .unwrap()
+            .to_string(),
+    ];
+    for bmc in &bmcs {
+        f.env.redfish_sim.set_power_state(bmc, PowerState::On);
+    }
+    let env = &f.env;
+    let host = &f.host;
+    let segment = env.create_vpc_and_tenant_segment().await;
+    // Ignore health so the allocation RPC must enforce the durable DPU claim.
+    let assert_unavailable = async || {
+        let allocation = InstanceAllocationRequest::builder(true)
+            .machine_id(host.id)
+            .config(
+                InstanceConfig::default_tenant_and_os()
+                    .network(single_interface_network_config(segment)),
+            )
+            .tonic_request();
+        let error = env.api.allocate_instance(allocation).await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            error.message().contains("started DPU reprovisioning"),
+            "{error}"
+        );
+    };
+    let rejected = reject_second_dpu_restart(env, &bmcs, async {
+        assert_unavailable().await;
+        // The manual window must already own its slot before either BMC replies.
+        assert_eq!(
+            db::nic_firmware::idle::in_progress(&env.pool)
+                .await
+                .unwrap(),
+            HashSet::from([*host.id])
+        );
+    })
+    .await;
+    let failed = host.snapshot(&mut env.db_reader()).await;
+    assert_eq!(failed.managed_state, ManagedHostState::Ready);
+    assert!(
+        matches!(failed.host_snapshot.controller_state_outcome.as_ref(),
+        Some(PersistentStateHandlerOutcome::Error { err, .. }) if err.contains("rejected sibling restart"))
+    );
+    assert!(failed.dpu_snapshots.iter().all(|dpu| {
+        dpu.reprovision_requested
+            .as_ref()
+            .is_some_and(|request| request.started_at.is_some())
+    }));
+
+    assert_unavailable().await;
+    let meter = TestMeter::default();
+    let manager = MachineUpdateManager::new(
+        env.pool.clone(),
+        env.config.clone(),
+        meter.meter(),
+        env.api.work_lock_manager_handle.clone(),
+        env.api.dpf_sdk.clone(),
+        env.api.instrumentation.clone(),
+    );
+    manager.run_single_iteration().await.unwrap();
+    assert_eq!(
+        meter
+            .formatted_metric("carbide_machines_in_maintenance_count")
+            .as_deref(),
+        Some("1")
+    );
+
+    // A site restart can select the classic route while this request still belongs
+    // to DPF. Keep the pending host reserved for the original route.
+    let mut config = (*env.config).clone();
+    config.dpf.enabled = false;
+    let disabled = env.restart_with_config(config).await;
+    let route_change = disabled.redfish_sim.timepoint();
+    let deferred = disabled
+        .run_machine_state_controller_iteration_until_state_condition_with_requeue(
+            &host.id, 4, false, |machine| matches!(
+                &machine.controller_state_outcome,
+                Some(PersistentStateHandlerOutcome::Wait { reason, .. })
+                    if reason == "waiting for DPF reprovisioning to resume reserved NIC maintenance"
+            ),
+        ).await;
+    assert_eq!(deferred, ManagedHostState::Ready);
+    assert!(
+        disabled
+            .redfish_sim
+            .actions_since(&route_change)
+            .all_hosts()
+            .iter()
+            .all(|a| !matches!(
+                a,
+                RedfishSimAction::Power(_) | RedfishSimAction::PowerFailed(_)
+            ))
+    );
+
+    // Re-enable DPF with new NIC admissions disabled. The same reservation
+    // must recover when the previously rejecting sibling accepts its restart.
+    let mut config = (*env.config).clone();
+    config.firmware_global.nic_firmware_updates_enabled = false;
+    let recovered = disabled.restart_with_config(config).await;
+    let retry = recovered.redfish_sim.timepoint();
+    let start = ReprovisionState::DpfStates {
+        substate: DpfState::Reprovisioning,
+    };
+    let expected = host.new_dpus_reprovision_state(&[&start, &start]);
+    recovered
+        .run_machine_state_controller_iteration_until_state_condition_with_requeue(
+            &host.id,
+            4,
+            false,
+            |machine| machine.current_state() == &expected,
+        )
+        .await;
+    assert!(
+        recovered
+            .redfish_sim
+            .actions_since(&retry)
+            .for_host(&bmcs[rejected])
+            .contains(&RedfishSimAction::Power(SystemPowerControl::ForceRestart))
+    );
+    let resumed = host.snapshot(&mut recovered.db_reader()).await;
+    for dpu in &resumed.dpu_snapshots {
+        let prior = failed
+            .dpu_snapshots
+            .iter()
+            .find(|old| old.id == dpu.id)
+            .unwrap();
+        let request = dpu.reprovision_requested.as_ref().unwrap();
+        let prior = prior.reprovision_requested.as_ref().unwrap();
+        assert_eq!(request.requested_at, prior.requested_at);
+        assert_eq!(request.started_at, prior.started_at);
+    }
+    assert_eq!(
+        db::nic_firmware::idle::in_progress(&recovered.pool)
+            .await
+            .unwrap(),
+        HashSet::from([*host.id])
+    );
+}
+
 /// A later DPU's existing request rolls back earlier writes in the same host
 /// batch, even when the caller commits its surrounding transaction.
 #[crate::sqlx_test]
@@ -1573,11 +1924,125 @@ async fn automatic_dpf_update_rolls_back_rejected_batch(pool: sqlx::PgPool) {
     );
 }
 
-/// A failed restart retains its committed start and can retry after labels
-/// change, without running admission again or replacing the start time.
+/// Install real site policy and return the matching Scout report for a later
+/// commit. Earlier snapshots will see the policy without host NIC inventory.
+async fn withhold_selected_nic_report(f: &Fixture) -> model::machine::status::MlxDeviceObservation {
+    select_outdated_nics(&f.env, &f.host, &[nic_firmware::target()]).await;
+    let report = f
+        .host
+        .host()
+        .db_machine(&f.env.pool)
+        .await
+        .status
+        .mlx_device_observation
+        .unwrap();
+    sqlx::query("UPDATE machines SET mlx_device_observation = NULL WHERE id = $1")
+        .bind(*f.host.id)
+        .execute(&f.env.pool)
+        .await
+        .unwrap();
+    report
+}
+
+/// A report committed while Ready waits to claim the host changes the locks needed
+/// for NIC assessment. Keep the DPU queued until a fresh iteration can reserve both.
+#[crate::sqlx_test]
+async fn queued_dpf_update_retries_when_qualifying_inventory_arrives_during_claim(
+    pool: sqlx::PgPool,
+) -> eyre::Result<()> {
+    let f = fixture_for_combined_update(pool, DpuDeploymentType::Bf4Generic, 1, 1).await;
+    let env = &f.env;
+    let host = &f.host;
+    let id = *host.id;
+    let report = withhold_selected_nic_report(&f).await;
+    host.mark_machine_for_updates().await;
+    host.host()
+        .trigger_dpu_reprovisioning(Mode::Set, true)
+        .await;
+    let queued = host
+        .dpu()
+        .db_machine(&env.pool)
+        .await
+        .reprovision_requested
+        .unwrap();
+    assert!(queued.started_at.is_none());
+
+    // The report writer holds the host row. The controller reads the old inventory
+    // before its claim reaches this lock, then reloads the new report under the lock.
+    let mut writer = env.db_txn().await;
+    assert_eq!(
+        db::machine::update_mlx_device_observation(writer.as_mut(), &id, &report).await?,
+        db::ConditionalWrite::Applied(())
+    );
+    let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(writer.as_mut())
+        .await?;
+    let before = env.redfish_sim.timepoint();
+    let claim = env.run_machine_state_controller_iteration_without_requeue();
+    tokio::pin!(claim);
+    pending_at(
+        claim.as_mut(),
+        &env.pool,
+        pid,
+        "SELECT id FROM machines WHERE id = $1 FOR UPDATE",
+    )
+    .await;
+    writer.commit().await?;
+    timeout(TEST_TIMEOUT, claim).await?;
+
+    let deferred = host.snapshot(&mut env.db_reader()).await;
+    assert_eq!(deferred.managed_state, ManagedHostState::Ready);
+    assert!(matches!(&deferred.host_snapshot.controller_state_outcome,
+        Some(PersistentStateHandlerOutcome::Wait { reason, .. }) if reason.contains("claim inputs changed")));
+    assert_eq!(
+        deferred.dpu_snapshots[0].reprovision_requested.as_ref(),
+        Some(&queued)
+    );
+    assert!(
+        db::nic_firmware::idle::in_progress(&env.pool)
+            .await?
+            .is_empty()
+    );
+    assert!(
+        env.redfish_sim
+            .actions_since(&before)
+            .all_hosts()
+            .iter()
+            .all(|action| !matches!(
+                action,
+                RedfishSimAction::Power(_) | RedfishSimAction::PowerFailed(_)
+            ))
+    );
+
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    let admitted = host.snapshot(&mut env.db_reader()).await;
+    let route = ReprovisionState::DpfStates {
+        substate: DpfState::Reprovisioning,
+    };
+    assert_eq!(
+        admitted.managed_state,
+        host.new_dpu_reprovision_state(route)
+    );
+    let request = admitted.dpu_snapshots[0]
+        .reprovision_requested
+        .as_ref()
+        .unwrap();
+    assert_eq!(request.requested_at, queued.requested_at);
+    assert!(request.started_at.is_some());
+    assert_eq!(
+        db::nic_firmware::idle::in_progress(&env.pool).await?,
+        HashSet::from([id])
+    );
+    Ok(())
+}
+
+/// A failed DPU-only start retains its original scope when matching NIC
+/// inventory arrives before the retry. A site selection alone cannot reserve it.
 #[crate::sqlx_test]
 async fn started_dpf_update_retry_preserves_start_time(pool: sqlx::PgPool) {
-    let f = fixture(pool).await;
+    let f = fixture_for_combined_update(pool, DpuDeploymentType::Bf4Generic, 1, 1).await;
+    let report = withhold_selected_nic_report(&f).await;
     let work_lock = f
         .env
         .api
@@ -1633,6 +2098,21 @@ async fn started_dpf_update_retry_preserves_start_time(pool: sqlx::PgPool) {
     );
     assert_eq!(f.label_reads.load(Ordering::SeqCst), 2);
 
+    assert!(
+        db::nic_firmware::idle::in_progress(&f.env.pool)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // The card now qualifies. Retrying the already-started request must still leave its slot DPU-only.
+    let mut txn = f.env.db_txn().await;
+    assert_eq!(
+        db::machine::update_mlx_device_observation(txn.as_mut(), &f.host.id, &report)
+            .await
+            .unwrap(),
+        db::ConditionalWrite::Applied(())
+    );
+    txn.commit().await.unwrap();
     *f.labels.lock().unwrap() = LabelObservation::Stale;
     let timepoint = f.env.redfish_sim.timepoint();
     f.env.run_machine_state_controller_iteration().await;
@@ -1642,6 +2122,12 @@ async fn started_dpf_update_retry_preserves_start_time(pool: sqlx::PgPool) {
         host.state.value,
         ManagedHostState::DPUReprovision { .. }
     ));
+    assert!(
+        db::nic_firmware::idle::in_progress(&f.env.pool)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         dpu.reprovision_requested.unwrap().started_at,
         Some(started_at)

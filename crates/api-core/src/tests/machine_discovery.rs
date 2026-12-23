@@ -52,13 +52,11 @@ use tonic::{Code, Request};
 
 use crate::test_support::builder::TestApiBuilder;
 use crate::test_support::fixture_config::{FixtureDefault, ManagedHostConfigExt as _};
+use crate::test_support::tpm::TEST_TPM;
 use crate::tests::common;
 use crate::tests::common::api_fixtures::instance::{
     default_os_config, default_tenant_config, interface_network_config_with_devices,
     single_interface_network_config,
-};
-use crate::tests::common::api_fixtures::tpm_attestation::{
-    AK_NAME_SERIALIZED, AK_PUB_SERIALIZED, EK_PUB_SERIALIZED,
 };
 use crate::tests::common::api_fixtures::{TestEnvOverrides, create_test_env_with_overrides};
 use crate::tests::common::postgres::wait_for_blocked_query;
@@ -387,11 +385,7 @@ async fn submit_scout_pci_report(
     hardware_info: HardwareInfo,
 ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     let mut discovery_info = rpc::DiscoveryInfo::try_from(hardware_info)?;
-    discovery_info.attest_key_info = Some(rpc::machine_discovery::AttestKeyInfo {
-        ek_pub: EK_PUB_SERIALIZED.to_vec(),
-        ak_pub: AK_PUB_SERIALIZED.to_vec(),
-        ak_name: AK_NAME_SERIALIZED.to_vec(),
-    });
+    discovery_info.attest_key_info = Some(TEST_TPM.key_info());
 
     let (response, logs) = carbide_instrument::testing::capture_logs_async(api.discover_machine(
         Request::new(rpc::MachineDiscoveryInfo {
@@ -4780,4 +4774,185 @@ mod force_delete_history {
         assert_eq!(saved_dpu.state.value, predicted.state.value);
         assert_eq!(saved_dpu.state.version, predicted.state.version);
     }
+}
+
+/// Discovery and cleanup carry the site's option ROM choice only when the host's
+/// explored platform is known and is not an exempt GB300 tray.
+#[crate::sqlx_test]
+async fn test_scout_actions_carry_host_nic_option_rom_choice(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use model::machine::{CleanupContext, CleanupState, MachineState};
+    use model::site_explorer::{Chassis, ComputerSystem, EndpointExplorationReport, ServiceRoot};
+    use rpc::forge_agent_control_response::{Action, Discovery, Reset};
+
+    let mut enabled = common::api_fixtures::get_config();
+    enabled.disable_host_nic_option_rom = true;
+    let env = create_test_env_with_overrides(pool, TestEnvOverrides::with_config(enabled)).await;
+    let disabled_api = TestApiBuilder::new(
+        env.pool.clone(),
+        env.api.common_pools.clone(),
+        env.api.work_lock_manager_handle.clone(),
+    )
+    .with_runtime_config(Arc::new(common::api_fixtures::get_config()))
+    .build();
+    let host = create_managed_host(&env).await;
+    let host_id = *host.id;
+    let bmc_ip = host
+        .host()
+        .db_machine(&env.pool)
+        .await
+        .status
+        .bmc_info
+        .ip
+        .expect("managed host fixture has a BMC address");
+
+    let set_state = async |state: ManagedHostState| {
+        let mut txn = env.pool.txn_begin().await.unwrap();
+        db::machine::update_state(&mut txn, &host_id, &state)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+    };
+    let set_report = async |report: EndpointExplorationReport| {
+        let mut txn = env.pool.txn_begin().await.unwrap();
+        sqlx::query("DELETE FROM explored_endpoints WHERE address = $1")
+            .bind(bmc_ip)
+            .execute(txn.as_mut())
+            .await
+            .unwrap();
+        db::explored_endpoints::insert(bmc_ip, &report, false, &mut txn)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+    };
+    let poll = async |api: &crate::api::Api| {
+        api.forge_agent_control(Request::new(rpc::forge::ForgeAgentControlRequest {
+            machine_id: Some(host_id.into()),
+            nic_firmware_site_cache_supported: false,
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .action
+    };
+    let platform =
+        |vendor: &str, manufacturer: &str, chassis_model: &str| EndpointExplorationReport {
+            service_root: Some(ServiceRoot {
+                vendor: Some(vendor.to_string()),
+                ..Default::default()
+            }),
+            systems: vec![ComputerSystem {
+                id: "System_0".to_string(),
+                manufacturer: Some(manufacturer.to_string()),
+                ..Default::default()
+            }],
+            chassis: vec![Chassis {
+                id: "HGX_Chassis_0".to_string(),
+                model: Some(chassis_model.to_string()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+    let discovery = |disable_host_nic_option_rom| {
+        Some(Action::Discovery(Discovery {
+            disable_host_nic_option_rom,
+        }))
+    };
+
+    set_state(ManagedHostState::HostInit {
+        machine_state: MachineState::WaitingForDiscovery,
+    })
+    .await;
+    struct Case {
+        scenario: &'static str,
+        report: EndpointExplorationReport,
+        disable: bool,
+    }
+    for case in [
+        Case {
+            scenario: "identified non-GB300 platform",
+            report: platform("Dell", "Dell Inc.", "PowerEdge R760"),
+            disable: true,
+        },
+        Case {
+            scenario: "report without a service root",
+            report: EndpointExplorationReport::default(),
+            disable: false,
+        },
+        Case {
+            scenario: "service root without a vendor",
+            report: EndpointExplorationReport {
+                service_root: Some(ServiceRoot::default()),
+                ..platform("Lenovo", "Lenovo", "GB300 NVL")
+            },
+            disable: false,
+        },
+        Case {
+            scenario: "Supermicro report without a chassis model",
+            report: EndpointExplorationReport {
+                chassis: Vec::new(),
+                ..platform("Supermicro", "Supermicro", "GB300 NVL")
+            },
+            disable: false,
+        },
+        Case {
+            scenario: "AMI report without a system manufacturer",
+            report: EndpointExplorationReport {
+                systems: Vec::new(),
+                ..platform("AMI", "Lenovo", "GB300 NVL")
+            },
+            disable: false,
+        },
+        Case {
+            scenario: "Supermicro GB300 tray",
+            report: platform("Supermicro", "Supermicro", "GB300 NVL"),
+            disable: false,
+        },
+        Case {
+            scenario: "Lenovo GB300 tray",
+            report: platform("AMI", "Lenovo", "GB300 NVL"),
+            disable: false,
+        },
+    ] {
+        set_report(case.report).await;
+        assert_eq!(
+            poll(env.api.as_ref()).await,
+            discovery(case.disable),
+            "{}",
+            case.scenario
+        );
+    }
+
+    // The site default leaves every platform's ROM alone.
+    set_report(platform("Dell", "Dell Inc.", "PowerEdge R760")).await;
+    assert_eq!(poll(&disabled_api).await, discovery(false));
+
+    // Cleanup resets the cards too, so it carries the same choice.
+    set_state(ManagedHostState::WaitingForCleanup {
+        cleanup_state: CleanupState::HostCleanup {
+            boss_controller_id: None,
+        },
+        cleanup_context: CleanupContext::Deprovision,
+    })
+    .await;
+    assert_eq!(
+        poll(env.api.as_ref()).await,
+        Some(Action::Reset(Reset {
+            disable_host_nic_option_rom: true,
+        }))
+    );
+
+    // Release's BOM inventory is ordinary discovery, which resets the cards.
+    set_state(ManagedHostState::BomValidating {
+        bom_validating_state: model::machine::BomValidating::UpdatingInventory(
+            model::machine::BomValidatingContext {
+                machine_validation_context: Some(model::machine::MachineValidationContext::Cleanup),
+                ..Default::default()
+            },
+        ),
+    })
+    .await;
+    assert_eq!(poll(env.api.as_ref()).await, discovery(true));
+    Ok(())
 }

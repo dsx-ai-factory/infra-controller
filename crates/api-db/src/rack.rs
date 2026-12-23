@@ -67,6 +67,18 @@ pub async fn find_by<'a, C: ColumnInfo<'a, TableType = Rack>>(
         .map_err(|e| DatabaseError::new(query.sql(), e))
 }
 
+/// Whether `rack_id` names a rack NICo knows: an active `racks` row, or the
+/// `rack_id` of any machine (which has no foreign key to `racks`).
+pub async fn is_known(conn: impl DbReader<'_>, rack_id: &RackId) -> DatabaseResult<bool> {
+    let query = "SELECT EXISTS (SELECT 1 FROM racks WHERE id = $1 AND deleted IS NULL)
+                     OR EXISTS (SELECT 1 FROM machines WHERE rack_id = $1)";
+    sqlx::query_scalar(query)
+        .bind(rack_id)
+        .fetch_one(conn)
+        .await
+        .map_err(|e| DatabaseError::new(query, e))
+}
+
 /// Lock one active rack until the caller's transaction completes.
 pub async fn lock_for_update(txn: &mut PgConnection, rack_id: &RackId) -> DatabaseResult<bool> {
     let query = "SELECT id FROM racks WHERE id = $1 AND deleted IS NULL FOR UPDATE";

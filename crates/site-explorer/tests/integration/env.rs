@@ -20,9 +20,12 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use carbide_instrument::testing::capture_logs_on_current_thread;
+use carbide_redfish::libredfish::test_support::RedfishSim;
 use carbide_site_explorer::config::SiteExplorerConfig;
 use carbide_site_explorer::test_support::{MockEndpointExplorer, TestSiteExplorer};
-use carbide_site_explorer::{EndpointExplorationService, SiteExplorer};
+use carbide_site_explorer::{
+    AuthenticatedBmcClient, DpfBmcRecoveryDrainCheck, EndpointExplorationService, SiteExplorer,
+};
 use carbide_test_harness::network::segment::TestNetworkSegment;
 use carbide_test_harness::prelude::*;
 use db::TransactionVending as _;
@@ -45,7 +48,10 @@ pub(super) struct Env {
 
 impl Env {
     pub(super) async fn new(pool: PgPool) -> Self {
-        let test_harness = TestHarness::builder(pool.clone()).build().await;
+        let test_harness = TestHarness::builder(pool.clone())
+            .with_sitewide_bmc_credentials()
+            .build()
+            .await;
         let domain = test_harness.test_domain().await;
         let nc = test_harness.network_controller();
         let underlay_segment = nc.create_underlay_segment(&domain).await;
@@ -187,6 +193,34 @@ pub(super) fn test_site_explorer(
     test_harness: &TestHarness,
     explorer_config: SiteExplorerConfig,
 ) -> TestSiteExplorer {
+    let (site_explorer, endpoint_explorer) = site_explorer_parts(test_harness, explorer_config);
+    TestSiteExplorer::new(site_explorer, endpoint_explorer)
+}
+
+pub(super) fn test_site_explorer_with_dpf(
+    test_harness: &TestHarness,
+    explorer_config: SiteExplorerConfig,
+    sim: Arc<RedfishSim>,
+    check: Box<DpfBmcRecoveryDrainCheck>,
+) -> TestSiteExplorer {
+    let (site_explorer, endpoint_explorer) = site_explorer_parts(test_harness, explorer_config);
+    let bmc_client = Arc::new(AuthenticatedBmcClient::new(
+        sim.into(),
+        carbide_redfish::nv_redfish::new_pool(Default::default()),
+        None,
+        carbide_ipmi::test_support(),
+        test_harness.api().credential_manager().clone(),
+    ));
+    TestSiteExplorer::new(
+        site_explorer.with_dpf_recovery(bmc_client, check),
+        endpoint_explorer,
+    )
+}
+
+fn site_explorer_parts(
+    test_harness: &TestHarness,
+    explorer_config: SiteExplorerConfig,
+) -> (SiteExplorer, Arc<MockEndpointExplorer>) {
     let endpoint_explorer = Arc::new(MockEndpointExplorer::default());
     let api = test_harness.api();
     let endpoint_exploration_service = Arc::new(EndpointExplorationService::new(
@@ -199,6 +233,7 @@ pub(super) fn test_site_explorer(
         explorer_config,
         test_harness.test_meter.meter(),
         endpoint_exploration_service,
+        api.test_bmc_credential_reconciler(),
         endpoint_explorer.clone(),
         Default::default(),
         api.common_pools().clone(),
@@ -209,7 +244,7 @@ pub(super) fn test_site_explorer(
         false,
         api.instrumentation().clone(),
     );
-    TestSiteExplorer::new(site_explorer, endpoint_explorer)
+    (site_explorer, endpoint_explorer)
 }
 
 /// An expected switch record whose BMC and NVOS MAC addresses and serial are

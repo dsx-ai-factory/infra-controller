@@ -25,6 +25,7 @@ use rpc::forge::forge_server::Forge;
 #[sqlx_test]
 async fn test_machine_metadata(pool: PgPool) -> Result<(), Box<dyn std::error::Error>> {
     let env = TestHarness::builder(pool)
+        .with_sitewide_bmc_credentials()
         .with_resource_pools(ResourcePoolBuilder::default().build())
         .build()
         .await;

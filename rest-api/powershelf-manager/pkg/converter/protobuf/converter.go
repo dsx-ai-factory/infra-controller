@@ -6,9 +6,10 @@ package protobuf
 import (
 	"fmt"
 
-	gofish "github.com/stmcginnis/gofish/redfish"
+	gofish "github.com/stmcginnis/gofish/schemas"
 
 	"github.com/NVIDIA/infra-controller/rest-api/common/pkg/credential"
+	"github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 	pb "github.com/NVIDIA/infra-controller/rest-api/powershelf-manager/internal/proto/v1"
 	"github.com/NVIDIA/infra-controller/rest-api/powershelf-manager/pkg/common/vendor"
 	"github.com/NVIDIA/infra-controller/rest-api/powershelf-manager/pkg/objects/pmc"
@@ -100,7 +101,7 @@ func ThresholdTo(threshold *gofish.Threshold) *pb.SensorThreshold {
 	}
 
 	return &pb.SensorThreshold{
-		Reading: threshold.Reading,
+		Reading: float32(util.GetValueOrZero(threshold.Reading)),
 	}
 }
 
@@ -125,9 +126,9 @@ func SensorTo(sensor *gofish.Sensor) *pb.Sensor {
 	return &pb.Sensor{
 		Id:              sensor.ID,
 		Name:            sensor.Name,
-		Reading:         sensor.Reading,
-		ReadingRangeMax: sensor.ReadingRangeMax,
-		ReadingRangeMin: sensor.ReadingRangeMin,
+		Reading:         float32(util.GetValueOrZero(sensor.Reading)),
+		ReadingRangeMax: util.GetValueOrZero(sensor.ReadingRangeMax),
+		ReadingRangeMin: float32(util.GetValueOrZero(sensor.ReadingRangeMin)),
 		ReadingType:     string(sensor.ReadingType),
 		ReadingUnits:    sensor.ReadingUnits,
 		Thresholds:      ThresholdsTo(&sensor.Thresholds),

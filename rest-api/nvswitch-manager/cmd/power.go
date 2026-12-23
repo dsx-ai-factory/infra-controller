@@ -12,8 +12,6 @@ import (
 
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 )
 
 var (
@@ -44,10 +42,7 @@ Examples:
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
 
-		conn, err := grpc.DialContext(ctx, powerServerAddr,
-			grpc.WithTransportCredentials(insecure.NewCredentials()),
-			grpc.WithBlock(),
-		)
+		conn, err := dialNVSwitchManager(ctx, powerServerAddr)
 		if err != nil {
 			log.Fatalf("Failed to connect to server %s: %v", powerServerAddr, err)
 		}

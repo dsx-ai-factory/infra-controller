@@ -182,6 +182,15 @@ func TestServer_PKICloudCertificateHandler(t *testing.T) {
 							assert.Equal(t, siteManagerIdentity, entry.Data["service_identity"])
 						} else {
 							assert.NotEmpty(t, entry.Data["rejection_reason"])
+							// An audit rollout reads these entries to find the
+							// callers it would reject, so each one has to name
+							// a caller, including the ones whose certificate
+							// yields no identity to name.
+							wantIdentity := unidentified
+							if !tc.noCert && !tc.expired && len(tc.uris) == 1 {
+								wantIdentity = tc.uris[0]
+							}
+							assert.Equal(t, wantIdentity, entry.Data["service_identity"])
 						}
 					}
 				}

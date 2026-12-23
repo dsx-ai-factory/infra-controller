@@ -197,7 +197,6 @@ pub(in crate::tests) mod site_explorer;
 pub(in crate::tests) mod tenant;
 pub(in crate::tests) mod test_machine;
 pub(in crate::tests) mod test_managed_host;
-pub(in crate::tests) mod tpm_attestation;
 pub(in crate::tests) mod vpc;
 
 pub(in crate::tests) type TestMachine<ID> = test_machine::TestMachine<ID>;
@@ -358,7 +357,7 @@ pub(crate) struct TestEnv {
 }
 
 impl TestEnv {
-    /// Reopen Core on this fixture's database with its existing BMCs and secrets.
+    /// Reopen Core on this fixture's database with its existing BMCs, secrets, and DPF backend.
     /// The new API and controllers use the supplied site configuration.
     pub(in crate::tests) fn restart_with_config(
         &self,
@@ -368,6 +367,7 @@ impl TestEnv {
             self.pool.clone(),
             TestEnvOverrides {
                 config: Some(Box::new(config)),
+                dpf_sdk: self.api.dpf_sdk.clone(),
                 ..TestEnvOverrides::no_network_segments()
             },
             self.redfish_sim.clone(),
@@ -1979,7 +1979,6 @@ async fn create_test_env_with_overrides_inner(
                 db_pool: db_pool.clone(),
                 site_config: RackConfig {
                     rms: config.rms.clone(),
-                    rack_validation_config: config.rack_validation_config.clone(),
                     rack_profiles: config.rack_profiles.clone(),
                 }
                 .into(),
@@ -2001,6 +2000,7 @@ async fn create_test_env_with_overrides_inner(
     // on its own. TestEnv's site_explorer is a separate instance talking to the same database that
     // *is* enabled, so it gets a different config. The purpose is so that tests can manually run
     // site explorer iterations to seed data/etc.
+    api.seed_sitewide_bmc_credentials().await;
     let site_explorer = SiteExplorer::new(
         db_pool.clone(),
         SiteExplorerConfig {
@@ -2044,6 +2044,7 @@ async fn create_test_env_with_overrides_inner(
         },
         test_meter.meter(),
         api.endpoint_exploration_service.clone(),
+        api.test_bmc_credential_reconciler(),
         api.bmc_client.clone(),
         api.resource_pool_registry.clone(),
         common_pools.clone(),
