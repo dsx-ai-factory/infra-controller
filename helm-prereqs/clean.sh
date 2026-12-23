@@ -541,8 +541,9 @@ fi
 # PVC, so there is no storage to strand, and step 5 only deletes that namespace
 # when this install created it.
 _STACK_NS="nico-system cert-manager vault external-secrets postgres \
-metallb-system dpf-operator-system nico-rest temporal flow \
+metallb-system nico-rest temporal flow \
 loki tempo monitoring otel"
+[[ "${_KEEP_DPF_NS}" == "true" ]] || _STACK_NS+=" dpf-operator-system"
 _STACK_NS="$(printf '%s' "${_STACK_NS}" | tr -s '[:space:]' ' ')"
 _STACK_NS_RE="^($(printf '%s' "${_STACK_NS}" | tr ' ' '|'))$"
 
