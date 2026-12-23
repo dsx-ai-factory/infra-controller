@@ -52,7 +52,7 @@ type MachineValidationTestCreateRequest struct {
 	Timeout NullableInt64 `json:"timeout,omitempty"`
 	// File that receives additional standard output from the test.
 	ExtraOutputFile NullableString `json:"extraOutputFile,omitempty"`
-	// Platforms that support the validation test.
+	// Normalized platforms that support the validation test. Scout selects the test only on a listed platform, so an empty list matches no platform.
 	SupportedPlatforms []string `json:"supportedPlatforms,omitempty"`
 	// Whether the validation test is read-only.
 	IsReadOnly NullableBool `json:"isReadOnly,omitempty"`

@@ -237,7 +237,7 @@ CreateMachineValidationTest Create a Machine validation test
 
 Register a Machine validation plugin on the Site named by `siteId` and return the created revision.
 
-Registering a plugin with an existing plugin test name creates its next revision. Each new revision starts unverified and disabled. If the revision requests full host access, approve that access first. Qualify the revision with an on-demand run that specifies `allowedTests` and `runUnverifiedTests`. Confirm that the run selected the intended revision and inspect the result before marking it verified and enabling it. Refer to [Approve access, qualify, verify, and enable](https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/provisioning/machine-validation.md#4-qualify-verify-approve-and-enable).
+Registering a plugin with an existing plugin test name creates its next revision. Each new revision starts unverified and disabled. If the revision requests full host access, approve that access first. Qualify the revision with an on-demand run that puts the returned `testID` in `allowedTests` and sets `runUnverifiedTests` to `true`. Confirm that the run selected the intended revision and inspect the result before marking it verified and enabling it. Refer to [Approve access, qualify, verify, and enable](https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/provisioning/machine-validation.md#4-qualify-verify-approve-and-enable).
 
 With `nicocli`, put the request body in a file and run `nicocli machine validation test create --data-file ./validation-plugin.json`:
 
@@ -247,6 +247,7 @@ With `nicocli`, put the request body in a file and run `nicocli machine validati
 	  "siteId": "60189e9c-7d12-438c-b9ca-6998d9c364b1",
 	  "name": "basic-machine-validation",
 	  "contexts": ["OnDemand"],
+	  "supportedPlatforms": ["h100"],
 	  "plugin": {
 	    "image": "nvcr.io/nvidia/machine-validation-basic-plugin@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 	    "entrypoint": ["/nico-machine-validation-default-plugin"],
@@ -257,7 +258,7 @@ With `nicocli`, put the request body in a file and run `nicocli machine validati
 
 ```
 
-Replace the Site ID, the registry path and the digest with your own.
+Replace the Site ID, `h100`, the registry path and the digest with your own. Use the target Machine's [normalized platform](https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/provisioning/machine-validation.md#machine-id-and-platform).
 
 Org must have an Infrastructure Provider entity that owns the Site. User must have authorization role with `PROVIDER_ADMIN` suffix.
 

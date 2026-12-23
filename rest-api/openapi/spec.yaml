@@ -14410,12 +14410,14 @@ paths:
                     timeout: 1800
                     extraOutputFile: ''
                     version: V2-T1764547200000000
-                    supportedPlatforms: null
+                    supportedPlatforms:
+                      - h100
                     modifiedBy: User
                     isVerified: false
                     isReadOnly: false
                     customTags: null
-                    components: null
+                    components:
+                      - Compute
                     lastModifiedAt: '2026-12-01 00:00:00 UTC'
                     isEnabled: false
                     plugin:
@@ -14445,7 +14447,7 @@ paths:
       description: |-
         Register a Machine validation plugin on the Site named by `siteId` and return the created revision.
 
-        Registering a plugin with an existing plugin test name creates its next revision. Each new revision starts unverified and disabled. If the revision requests full host access, approve that access first. Qualify the revision with an on-demand run that specifies `allowedTests` and `runUnverifiedTests`. Confirm that the run selected the intended revision and inspect the result before marking it verified and enabling it. Refer to [Approve access, qualify, verify, and enable](https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/provisioning/machine-validation.md#4-qualify-verify-approve-and-enable).
+        Registering a plugin with an existing plugin test name creates its next revision. Each new revision starts unverified and disabled. If the revision requests full host access, approve that access first. Qualify the revision with an on-demand run that puts the returned `testID` in `allowedTests` and sets `runUnverifiedTests` to `true`. Confirm that the run selected the intended revision and inspect the result before marking it verified and enabling it. Refer to [Approve access, qualify, verify, and enable](https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/provisioning/machine-validation.md#4-qualify-verify-approve-and-enable).
 
         With `nicocli`, put the request body in a file and run `nicocli machine validation test create --data-file ./validation-plugin.json`:
 
@@ -14454,6 +14456,7 @@ paths:
           "siteId": "60189e9c-7d12-438c-b9ca-6998d9c364b1",
           "name": "basic-machine-validation",
           "contexts": ["OnDemand"],
+          "supportedPlatforms": ["h100"],
           "plugin": {
             "image": "nvcr.io/nvidia/machine-validation-basic-plugin@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             "entrypoint": ["/nico-machine-validation-default-plugin"],
@@ -14463,7 +14466,7 @@ paths:
         }
         ```
 
-        Replace the Site ID, the registry path and the digest with your own.
+        Replace the Site ID, `h100`, the registry path and the digest with your own. Use the target Machine's [normalized platform](https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/provisioning/machine-validation.md#machine-id-and-platform).
 
         Org must have an Infrastructure Provider entity that owns the Site. User must have authorization role with `PROVIDER_ADMIN` suffix.
   '/v2/org/{org}/nico/machine-validation/test/{testId}/version/{version}':
@@ -24381,6 +24384,8 @@ components:
           description: DCGM diagnostics level 3
           contexts:
             - OnDemand
+          supportedPlatforms:
+            - h100
           timeout: 1800
           plugin:
             image: nvcr.io/nvidia/machine-validation-basic-plugin@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
@@ -24466,7 +24471,7 @@ components:
           description: File that receives additional standard output from the test.
         supportedPlatforms:
           type: array
-          description: Platforms that support the validation test.
+          description: Normalized platforms that support the validation test. Scout selects the test only on a listed platform, so an empty list matches no platform.
           items:
             type: string
         isReadOnly:
@@ -24632,12 +24637,14 @@ components:
           timeout: 1800
           extraOutputFile: ''
           version: V2-T1764547200000000
-          supportedPlatforms: null
+          supportedPlatforms:
+            - h100
           modifiedBy: User
           isVerified: true
           isReadOnly: false
           customTags: null
-          components: null
+          components:
+            - Compute
           lastModifiedAt: '2026-12-01 00:00:00 UTC'
           isEnabled: true
           plugin:
