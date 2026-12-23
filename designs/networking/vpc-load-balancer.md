@@ -2,7 +2,7 @@
 
 ## Software Design Document
 
-Revision history: 0.1 (2026-12-10), first draft. 0.2 (2026-12-11), the NAT gateway's dependency on the interconnect design is stated, a load balancer's state follows its bindings, and fixes from review. 0.3 (2026-12-20), the load balancer is an object of its own, the NAT gateway is rendered on the edge DPUs or on each tray, and a lifecycle section is added. 0.4 (2026-12-21), edge DPUs form groups, a VPC lives on one group, and `edge_max_vpcs_per_dpu` bounds the VPCs on an edge DPU. 0.5 (2026-12-22), edge DPUs join and leave groups as the interconnect design now describes, a DPU that left the site is waited for until it reports or is fenced, addresses stay out of the egress and link pools, and `internet_routing_profiles` applies. 0.6 (2026-12-22), a VPC can have several NAT gateways with separate source prefixes, one edge DPU of the group is preferred for each VPC and the others are standby, the edge DPUs announce the gateway addresses through a NAT anchor that the tray DPUs originate, the edge DPUs learn the internet routes from the border, and the open question on several edge DPUs is settled.
+Revision history: 0.1 (2026-12-10), first draft. 0.2 (2026-12-11), the NAT gateway's dependency on the interconnect design is stated, a load balancer's state follows its bindings, and fixes from review. 0.3 (2026-12-20), the load balancer is an object of its own, the NAT gateway is rendered on the edge DPUs or on each tray, and a lifecycle section is added. 0.4 (2026-12-21), edge DPUs form groups, a VPC lives on one group, and `edge_max_vpcs_per_dpu` bounds the VPCs on an edge DPU. 0.5 (2026-12-22), edge DPUs join and leave groups as the interconnect design now describes, a DPU that left the site is waited for until it reports or is fenced, addresses stay out of the egress and link pools, and `internet_routing_profiles` applies. 0.6 (2026-12-22), a VPC can have several NAT gateways with separate source prefixes, one edge DPU of the group is preferred for each VPC and the others are standby, the edge DPUs announce the gateway addresses through a NAT anchor that the tray DPUs originate, the edge DPUs learn the internet routes from the border, and the open question on several edge DPUs is settled. 0.7 (2026-12-23), an edge DPU keeps the gateway addresses out of EVPN with a route map on the VRF's export, which holds whatever policy its EVPN session carries.
 
 Statements about current behavior describe `main` at commit `348bb003924d4dca35755f9477054b05b220c8eb`.
 
@@ -517,7 +517,7 @@ Every edge DPU of the group announces the gateway addresses to the border, throu
 
 An edge DPU of the group imports the VPC's target and so learns the anchor from every tray DPU of the VPC. It renders each gateway /32 as a static route with the anchor as its next hop and redistributes it to the border session only. The static route is active only while the anchor resolves, so an edge DPU that can no longer reach any tray DPU of the VPC withdraws the gateway addresses from the border by itself. It stops attracting replies it could not deliver. Next-hop resolution through the default route stays off in the VPC's VRF; with it on, the static route would resolve through the border's default and stay up with no tray DPU behind it. Any other route that covers the anchor does the same, so NICo refuses a VPC prefix, a tenant site prefix, an `internet_routes` entry, a slot address, a `site_fabric_prefixes` entry or a public address that covers it.
 
-Every VPC uses the same anchor. Each VPC's VRF holds its own copy, and an edge DPU's VRF for a VPC imports only that VPC's own target and its edge route target, so the anchor of another VPC never resolves an edge DPU's static route. An edge DPU never sends a gateway address into EVPN: its export policy drops the VPC's gateway addresses.
+Every VPC uses the same anchor. Each VPC's VRF holds its own copy, and an edge DPU's VRF for a VPC imports only that VPC's own target and its edge route target, so the anchor of another VPC never resolves an edge DPU's static route. An edge DPU never sends a gateway address into EVPN. The VPC's VRF exports into EVPN through a route map that denies the VPC's gateway addresses. The filter is on the VRF's export, so it holds whatever outbound policy the DPU's EVPN session carries.
 
 The default route travels the other way. The edge DPU learns `internet_routes` from the border on the slot session and exports them to the tray DPUs. An edge DPU whose border side is down has no default to export, and the tray DPUs stop sending it traffic.
 
@@ -590,15 +590,14 @@ router:
       EDGE_SLOT_ROUTE_PREFIX_LIST_2024501:    # permit 0.0.0.0/0 exactly
       EDGE_NAT_ADDRESS_PREFIX_LIST_2024501:   # permit 203.0.113.50/32 and 203.0.113.51/32
       EDGE_BORDER_PREFIX_LIST_2024501:        # the same two /32s
-      DPU_TO_EVPN_DROP_PREFIX_LIST:           # holds both gateway /32s
     route-map:
       edge_from_border_2024501:   # permit EDGE_SLOT_ROUTE_PREFIX_LIST_2024501, tag 65104, prepend 65202 five times
       edge_to_border_2024501:     # permit EDGE_BORDER_PREFIX_LIST_2024501, prepend 65202 five times
       edge_slot_static_2024501:   # permit EDGE_NAT_ADDRESS_PREFIX_LIST_2024501, deny the rest
+      edge_to_evpn_2024501:       # deny EDGE_NAT_ADDRESS_PREFIX_LIST_2024501, permit the rest
       dpu_to_evpn:
         rule:
           # permit tag 65104: the slot routes, prepended on the way in
-          # deny DPU_TO_EVPN_DROP_PREFIX_LIST, as on every DPU
 vrf:
   vpc_2024501:
     router:
@@ -611,6 +610,9 @@ vrf:
             redistribute:
               static:
                 route-map: edge_slot_static_2024501
+            route-export:
+              to-evpn:
+                route-map: edge_to_evpn_2024501
         neighbor:
           198.51.100.2:
             type: numbered
@@ -763,7 +765,7 @@ Each step is its own pull request, touches at most two of the review domains in 
 - **Who announces the VIP.** The backend's DPU announces it, on the internet link only, and never into EVPN. The prefix list on the link permits only that DPU's own public addresses and VIPs.
 - **The health check as a probe.** It targets only the backend's own address in the VPC and the configured port, from the instance's gateway address.
 - **Overlapping VPCs.** Port translation for two VPCs with overlapping address space is never placed on one DPU, and the refusal never names the other VPC, which may belong to another tenant.
-- **The gateway address.** It never enters EVPN: the tray DPUs keep their /32 to themselves and the edge DPUs drop it from their export. The tray DPUs export only the anchor, which carries no traffic, so a VPC that imports this VPC's routes learns no route for the address. Every FNN VPC at the site drops the anchor on its own tray DPUs, so an instance cannot make two DPUs pass a packet to it back and forth. Toward the border an edge DPU announces only the gateway addresses of the slot's VPC, and from the border it accepts only its `internet_routes`.
+- **The gateway address.** It never enters EVPN: the tray DPUs keep their /32 to themselves and the edge DPUs drop it from the VRF's export into EVPN. The tray DPUs export only the anchor, which carries no traffic, so a VPC that imports this VPC's routes learns no route for the address. Every FNN VPC at the site drops the anchor on its own tray DPUs, so an instance cannot make two DPUs pass a packet to it back and forth. Toward the border an edge DPU announces only the gateway addresses of the slot's VPC, and from the border it accepts only its `internet_routes`.
 - **Edge DPUs.** They host no tenant. A VPC on an edge DPU imports and exports only its own route target and, at a site with `[edge_route_target]`, its edge route target.
 
 ### 4.2 Observability
@@ -797,7 +799,7 @@ Per load balancer: the state, the message, and per backend the health and the DP
 13. A VPC with two gateways on separate source prefixes leaves from each subnet as that subnet's gateway address. A gateway whose prefixes overlap another gateway of the VPC is refused, and so is a second gateway next to one without source prefixes.
 14. Both edge DPUs of a group render the same gateways. For each VPC one of them is preferred, the choice is the same after Core restarts, and over many VPCs each edge DPU is preferred for about half. No setting names the preferred edge DPU.
 15. The standby's routes carry its ASN `edge_standby_prepend` more times than the preferred one's, toward the tray DPUs and toward the border. Tray DPUs and border each use one path, through the preferred edge DPU. Core refuses to start with a value outside 1 to 10.
-16. No DPU exports a gateway /32 into EVPN, and the VPC's tray DPUs export the anchor. An edge DPU that learns the anchor from no tray DPU does not announce the gateway addresses to the border. A packet to the gateway address with no translation state is dropped at a tray DPU. A peered VPC learns the anchor and no route for the gateway addresses.
+16. No DPU exports a gateway /32 into EVPN, an edge DPU whose host runs no instance included, and the VPC's tray DPUs export the anchor. An edge DPU that learns the anchor from no tray DPU does not announce the gateway addresses to the border. A packet to the gateway address with no translation state is dropped at a tray DPU. A peered VPC learns the anchor and no route for the gateway addresses.
 17. An edge DPU whose border session is down exports no default to the tray DPUs.
 18. When the preferred edge DPU fails, loses its fabric side or loses its border side, the VPC's instances reach the internet through the standby with new connections, from the same gateway address.
 19. When the preferred edge DPU returns, tray DPUs and border move back to it, and new connections go through it.
@@ -826,6 +828,8 @@ Per load balancer: the state, the message, and per backend the health and the DP
 **Conditional advertisement of the gateway address.** The edge DPU would originate the address itself and announce it to the border under an `advertise-map` with an `exist-map` that looks for a route from the tray DPUs. The condition is not evaluated again when routes imported from EVPN come and go, so the address can stay withdrawn after the tray DPUs are back.
 
 **The tray DPUs originate each gateway /32.** Each tray DPU would export the gateway addresses into EVPN, and the edge DPU would pass them on to the border. A VPC that imports this VPC's route target, a peered VPC among them, would then learn a blackhole for each gateway address, and its replies to connections from the gateway's VPC would be dropped. The border would also see the fabric's ASNs and the EVPN extended communities on the address.
+
+**Deny rows for the gateway addresses in the EVPN session's outbound policy.** A tray DPU already filters what it sends to the route servers there, and the rows would sit next to the others. An edge DPU whose host runs no instance is rendered without that policy, though, and would export each gateway /32 to every DPU that imports the VPC's routes. The route map on the VRF's export is rendered with the VPC, so every edge DPU has it.
 
 **A static route through a tray DPU's own address.** The edge DPU would route the address to a next hop that only the tray DPUs announce, such as a host route of one of them. The route would follow one tray DPU and not the VPC. The anchor is announced by all of them, and the packets that no connection takes are dropped by the local /32 on whichever tray DPU they reach, so they do not loop back through the default.
 
