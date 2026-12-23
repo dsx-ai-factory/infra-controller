@@ -30,7 +30,7 @@
 //! and delays its completion until the backend admits the recovery restart.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 
@@ -164,6 +164,11 @@ impl UpdateServiceState {
             .write()
             .unwrap()
             .retarget(component_id, desired);
+    }
+
+    /// Set the versions, by inventory ID, that the next landed BFB install activates.
+    pub fn set_bfb_firmware(&self, versions: BTreeMap<String, String>) {
+        self.firmware.write().unwrap().set_bfb(versions);
     }
 
     /// Which host firmware component an inventory id names on this platform.

@@ -47,14 +47,17 @@ impl FirmwareState {
     pub(crate) fn new(
         active: HashMap<String, Option<String>>,
         pending: IndexMap<String, String>,
-        bfb: BTreeMap<String, String>,
     ) -> Self {
         Self {
             active,
             pending,
             staged: HashMap::new(),
-            bfb,
+            bfb: BTreeMap::new(),
         }
+    }
+
+    pub(crate) fn set_bfb(&mut self, versions: BTreeMap<String, String>) {
+        self.bfb = versions;
     }
 
     /// Activate the firmware that a landed BFB install carries.

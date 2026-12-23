@@ -42,7 +42,7 @@ use uuid::Uuid;
 
 use crate::api_client::{ClientApiError, DpuNetworkStatusArgs, MockDiscoveryData};
 use crate::bmc_mock_wrapper::{BmcCommand, BmcDhcpRecovery, BmcMockWrapper, BmcMockWrapperHandle};
-use crate::config::{MachineATronContext, MachineConfig};
+use crate::config::{DpuFirmwareVersions, MachineATronContext, MachineConfig};
 use crate::dhcp_wrapper::{
     DhcpRelayError, DhcpRelayResult, DhcpRequestInfo, DhcpRequester, DhcpResponseInfo,
     DpuDhcpRelay, vendor_class,
@@ -799,6 +799,18 @@ impl MachineStateMachine {
                         BmcEvent::BootCompleted => None,
                     };
                     if let Some(bmc_state) = &self.bmc_state {
+                        if matches!(event, BmcEvent::PowerOn)
+                            && let MachineInfo::Dpu(dpu) = &self.machine_info
+                        {
+                            // A BFB lands on a power-on, with the versions the server wants by then.
+                            let desired = DpuFirmwareVersions::default()
+                                .fill_missing_from_desired_firmware(
+                                    &self.app_context.desired_firmware_versions.read().unwrap(),
+                                );
+                            bmc_state
+                                .update_service_state
+                                .set_bfb_firmware(dpu.bfb_firmware(&desired.into()));
+                        }
                         bmc_state.on_event(event);
                         if let Some(command) = completed_command {
                             bmc_state.record_power_command_completed(command);
@@ -2029,10 +2041,6 @@ mod tests {
                     nic: Some("nic-old".into()),
                     ..Default::default()
                 },
-                desired_firmware_versions: bmc_mock::DpuFirmwareVersions {
-                    nic: Some("nic-new".into()),
-                    ..Default::default()
-                },
                 ..Default::default()
             },
         ));
@@ -2228,6 +2236,16 @@ mod tests {
                 .firmware_version
         };
         assert_eq!(discovered_nic_firmware(&state_machine), "nic-old");
+        // The server changes its desired versions while the DPU is running.
+        *state_machine
+            .app_context
+            .desired_firmware_versions
+            .write()
+            .unwrap() = vec![rpc::forge::DesiredFirmwareVersionEntry {
+            vendor: "nvidia".into(),
+            model: "BlueField-3".into(),
+            component_versions: [("nic".into(), "nic-new".into())].into(),
+        }];
 
         state_machine.actions = VecDeque::from([FsmAction::BmcEvent(BmcEvent::PowerOn)]);
         assert!(state_machine.process_actions().await.is_none());

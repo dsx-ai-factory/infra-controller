@@ -38,7 +38,6 @@ fn make_state_with_delay(
             .iter()
             .map(|&(id, version)| (id.to_owned(), version.to_owned()))
             .collect(),
-        Default::default(),
     );
     Arc::new(UpdateServiceState::new(
         firmware,
@@ -54,7 +53,7 @@ fn pending_pairs(state: &UpdateServiceState) -> Vec<(String, String)> {
 
 fn dpu_os_state(delay: Duration) -> Arc<UpdateServiceState> {
     Arc::new(UpdateServiceState::new(
-        FirmwareState::new(Default::default(), Default::default(), Default::default()),
+        FirmwareState::new(Default::default(), Default::default()),
         UpdateModeConfig::BlueField {
             bfb_install_target: "DPU_OS",
         },

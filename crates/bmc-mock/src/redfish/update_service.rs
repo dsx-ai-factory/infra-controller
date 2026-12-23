@@ -20,7 +20,7 @@
 //! Successful uploads return a 202 with both the task body and its Location.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::time::Duration;
 
 use axum::Router;
@@ -108,8 +108,6 @@ pub(crate) struct UpdateServiceConfig {
     /// upload retries cannot lose the pending entry. Both peeking and looking up
     /// an explicit target leave the queue intact.
     pub(crate) pending_upgrades: IndexMap<String, String>,
-    /// Firmware versions, by inventory ID, that a landed BFB install activates.
-    pub(crate) bfb_firmware: BTreeMap<String, String>,
     /// How long to wait before transitioning a task from `Running` to `Completed`.
     /// Add `task_completion_jitter` of random jitter to desynchronise resets
     /// across many simulated hosts in a load environment.
@@ -126,7 +124,6 @@ impl Default for UpdateServiceConfig {
         Self {
             firmware_inventory: Vec::new(),
             pending_upgrades: IndexMap::new(),
-            bfb_firmware: BTreeMap::new(),
             task_completion_delay: DEFAULT_TASK_COMPLETION_DELAY,
             task_completion_jitter: DEFAULT_TASK_COMPLETION_JITTER,
             advertise_multipart_push_uri: true,
@@ -146,7 +143,7 @@ impl UpdateServiceConfig {
             inventory.insert(id, metadata);
         }
         let updates = UpdateServiceState::new(
-            FirmwareState::new(active_versions, self.pending_upgrades, self.bfb_firmware),
+            FirmwareState::new(active_versions, self.pending_upgrades),
             self.mode,
             self.task_completion_delay,
             self.task_completion_jitter,
@@ -1015,7 +1012,6 @@ mod tests {
             &mut pool,
             crate::DpuSettings {
                 firmware_versions: dpu_firmware("old"),
-                desired_firmware_versions: dpu_firmware("new"),
                 ..Default::default()
             },
         ))
@@ -1051,7 +1047,7 @@ mod tests {
         crate::bmc_state::BmcState<crate::test_support::TestCallbacks>,
     ) {
         let machine_info = bluefield3_dpu_info();
-        create_test_bmc(
+        let (router, state) = create_test_bmc(
             &machine_info,
             TestBmcConfig::default(),
             "test-dpu".into(),
@@ -1060,7 +1056,14 @@ mod tests {
                 firmware_upgrade_duration: Some(Duration::ZERO),
                 ..Default::default()
             },
-        )
+        );
+        let crate::MachineInfo::Dpu(dpu) = &machine_info else {
+            unreachable!("the helper builds a DPU");
+        };
+        state
+            .update_service_state
+            .set_bfb_firmware(dpu.bfb_firmware(&dpu_firmware("new")));
+        (router, state)
     }
 
     async fn post_bfb(router: &axum::Router) -> (StatusCode, String) {
