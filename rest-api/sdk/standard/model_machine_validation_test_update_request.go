@@ -22,7 +22,7 @@ import (
 // checks if the MachineValidationTestUpdateRequest type satisfies the MappedNullable interface at compile time
 var _ MappedNullable = &MachineValidationTestUpdateRequest{}
 
-// MachineValidationTestUpdateRequest Request to update a Machine validation test revision. Set `isEnabled` and no other field to enable or disable the revision.
+// MachineValidationTestUpdateRequest Request to update a Machine validation test revision. Send `siteId` and `isEnabled` and no other field to enable or disable the revision.
 type MachineValidationTestUpdateRequest struct {
 	// ID of the Site that runs the validation test.
 	SiteId string `json:"siteId"`

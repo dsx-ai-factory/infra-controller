@@ -24501,7 +24501,7 @@ components:
     MachineValidationTestUpdateRequest:
       type: object
       title: MachineValidationTestUpdateRequest
-      description: Request to update a Machine validation test revision. Set `isEnabled` and no other field to enable or disable the revision.
+      description: Request to update a Machine validation test revision. Send `siteId` and `isEnabled` and no other field to enable or disable the revision.
       examples:
         - siteId: 60189e9c-7d12-438c-b9ca-6998d9c364b1
           isEnabled: true
