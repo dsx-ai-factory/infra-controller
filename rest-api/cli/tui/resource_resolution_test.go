@@ -13,7 +13,10 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	appcli "github.com/NVIDIA/infra-controller/rest-api/cli/pkg"
 	"github.com/stretchr/testify/assert"
@@ -67,6 +70,18 @@ func TestSession_fetchDPUMachines(t *testing.T) {
 }
 
 func TestSession_GeneratedResourceItems(t *testing.T) {
+	t.Run("rack picker leaves legacy inventory in the session cache", func(t *testing.T) {
+		session := NewSession(nil, "acme", "")
+		legacy := NamedItem{Name: "Legacy"}
+		managed := NamedItem{ID: "rack-b", Name: "Lab"}
+		session.Cache.Set("rack", []NamedItem{legacy, managed})
+
+		items, _, err := session.GeneratedResourceItems(context.Background(), GeneratedResourceDescriptor{ResourceType: "rack"}, nil)
+		require.NoError(t, err)
+		assert.Equal(t, []NamedItem{managed}, items)
+		assert.Equal(t, []NamedItem{legacy, managed}, session.Cache.Get("rack"))
+	})
+
 	const siteID = "550e8400-e29b-41d4-a716-446655440000"
 	for _, test := range []struct {
 		name           string
@@ -607,14 +622,80 @@ func testResolveGeneratedPathParameters_ExplicitDiscoveryValues(t *testing.T) {
 			defer server.Close()
 			session := NewSession(appcli.NewClient(server.URL, "acme", "token", nil, false), "acme", "")
 			session.Cache.Set("machine", []NamedItem{{Name: "host", ID: "machine-1"}})
-			got, _, err := resolveGeneratedPathParameters(session, requireGeneratedInfo(t, test.command), test.args)
+			got, _, err := resolveGeneratedPathParameters(session, requireGeneratedInfo(t, test.command), test.args, commandSuggestion{})
 			require.NoError(t, err)
 			assert.Equal(t, test.args, got)
 		})
 	}
 }
 
+// TestSession_ResolveGeneratedResource checks how an operator's selection
+// maps to an inventory ID before the TUI sends a request.
 func TestSession_ResolveGeneratedResource(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  func(*testing.T)
+	}{
+		{name: "routing profile", run: testResolveGeneratedResourceRoutingProfile},
+		{name: "missing interactive resolver", run: testResolveGeneratedResourceMissingResolver},
+		{name: "ambiguous names", run: testResolveGeneratedResourceAmbiguousNames},
+		{name: "case matching", run: testResolveGeneratedResourceCaseMatching},
+		{name: "firmware read continues after stalled rack inventory", run: testResolveGeneratedResourceRackLookupTimeout},
+		{name: "caller cancels rack lookup", run: testResolveGeneratedResourceRackLookupCancelled},
+	} {
+		t.Run(tc.name, tc.run)
+	}
+}
+
+// testResolveGeneratedResourceRackLookupTimeout checks that a delayed rack list
+// leaves the firmware endpoint reachable by the exact ID the operator entered.
+func testResolveGeneratedResourceRackLookupTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := appcli.NewClient("https://api.example.com", "acme", "token", nil, false)
+		var paths []string
+		client.HTTPClient.Transport = contextRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			paths = append(paths, req.URL.EscapedPath())
+			assert.Equal(t, http.MethodGet, req.Method)
+			assert.Equal(t, "site-1", req.URL.Query().Get("siteId"))
+			if req.URL.Path == "/v2/org/acme/nico/rack" {
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"components":[]}`))}, nil
+		})
+		session := NewSession(client, "acme", "")
+		session.Scope.SiteID = "site-1"
+		start := time.Now()
+
+		cmd := requireTUICommand(t, "rack firmware-state get")
+		err := cmd.Run(session, []string{" Lab Rack "})
+
+		require.NoError(t, err)
+		assert.Equal(t, autocompleteFetchTimeout, time.Since(start))
+		assert.Equal(t, []string{"/v2/org/acme/nico/rack", "/v2/org/acme/nico/rack/%20Lab%20Rack%20/firmware"}, paths)
+	})
+}
+
+// testResolveGeneratedResourceRackLookupCancelled checks that cancellation by
+// the caller stops the lookup before the resolver can return a fallback ID.
+func testResolveGeneratedResourceRackLookupCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	session := &Session{Resolver: NewResolver(NewCache())}
+	session.Resolver.RegisterFetcher("rack", func(lookupCtx context.Context) ([]NamedItem, error) {
+		cancel()
+		return nil, lookupCtx.Err()
+	})
+	descriptor := GeneratedPathResourceDescriptor("rack firmware-state get", "id")
+
+	item, supported, err := session.ResolveGeneratedResource(ctx, descriptor, nil, "Rack", "Lab Rack")
+
+	require.ErrorIs(t, err, context.Canceled)
+	assert.True(t, supported)
+	assert.Nil(t, item)
+}
+
+func testResolveGeneratedResourceRoutingProfile(t *testing.T) {
 	for _, test := range []struct {
 		name      string
 		scope     string

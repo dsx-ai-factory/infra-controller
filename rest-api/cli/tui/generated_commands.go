@@ -10,12 +10,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 
 	appcli "github.com/NVIDIA/infra-controller/rest-api/cli/pkg"
 	"github.com/NVIDIA/infra-controller/rest-api/openapi"
+	"github.com/google/uuid"
 )
 
 // generatedCommandAliases records generated REST leaves already covered by a
@@ -92,6 +94,12 @@ func appendGeneratedCommandInfos(commands []Command, infos []appcli.GeneratedCom
 // runGeneratedTUICommand resolves interactive input before invoking the generated
 // CLI, preserving the boundary between options and resource IDs.
 func runGeneratedTUICommand(s *Session, info appcli.GeneratedCommandInfo, args []string) error {
+	return runGeneratedTUICommandWithSelection(s, info, args, commandSuggestion{})
+}
+
+// runGeneratedTUICommandWithSelection executes the rack ID that the operator
+// accepted in the REPL. A typed command resolves its input against inventory.
+func runGeneratedTUICommandWithSelection(s *Session, info appcli.GeneratedCommandInfo, args []string, selected commandSuggestion) error {
 	if s == nil || s.Client == nil {
 		return fmt.Errorf("interactive session client is required")
 	}
@@ -132,7 +140,7 @@ func runGeneratedTUICommand(s *Session, info appcli.GeneratedCommandInfo, args [
 			return err
 		}
 	}
-	positionalArgs, bodyContext, err := resolveGeneratedPathParameters(s, info, positionalArgs)
+	positionalArgs, bodyContext, err := resolveGeneratedPathParameters(s, info, positionalArgs, selected)
 	if err != nil {
 		return err
 	}
@@ -154,6 +162,14 @@ func runGeneratedTUICommand(s *Session, info appcli.GeneratedCommandInfo, args [
 	flagArgs, err = validateGeneratedSiteSelections(s, info, flagArgs)
 	if err != nil {
 		return err
+	}
+	if selected.rackID != "" && info.Method != http.MethodGet {
+		// JSON entered at the body prompt can name a different site after
+		// the operator selects the rack. Check it before confirming the write.
+		err = selected.validateRackRequestSite(info, flagArgs)
+		if err != nil {
+			return err
+		}
 	}
 	if generatedCommandSupportsPagination(info) &&
 		!hasGeneratedOption(info, flagArgs, "all", "page-number", "page-size") {
@@ -222,7 +238,9 @@ func addMachineDeleteForceFlag(
 	return append(args, "--force=true"), true, nil
 }
 
-func splitGeneratedArguments(info appcli.GeneratedCommandInfo, args []string) ([]string, []string, error) {
+// generatedFlagValueRequirements includes the built-in help flags so execution
+// and completion recognize the same option names when reading a flag's value.
+func generatedFlagValueRequirements(info appcli.GeneratedCommandInfo) map[string]bool {
 	flagTakesValue := map[string]bool{
 		"help": false,
 		"h":    false,
@@ -230,7 +248,11 @@ func splitGeneratedArguments(info appcli.GeneratedCommandInfo, args []string) ([
 	for _, flag := range info.Flags {
 		flagTakesValue[flag.Name] = flag.TakesValue
 	}
+	return flagTakesValue
+}
 
+func splitGeneratedArguments(info appcli.GeneratedCommandInfo, args []string) ([]string, []string, error) {
+	flagTakesValue := generatedFlagValueRequirements(info)
 	var flagArgs []string
 	for i := 0; i < len(args); {
 		token := args[i]
@@ -251,7 +273,8 @@ func splitGeneratedArguments(info appcli.GeneratedCommandInfo, args []string) ([
 		if !takesValue || hasInlineValue {
 			continue
 		}
-		if i >= len(args) {
+		// Validate the site before its value can change the session scope.
+		if i >= len(args) || (name == "site-id" && generatedOptionNeedsValue(flagTakesValue, args[i])) {
 			return nil, nil, fmt.Errorf("option --%s requires a value", name)
 		}
 		flagArgs = append(flagArgs, args[i])
@@ -264,6 +287,17 @@ func isGeneratedFlagToken(token string) bool {
 	return len(token) > 1 && strings.HasPrefix(token, "-")
 }
 
+// generatedOptionNeedsValue reports whether the next token begins another
+// option or ends option parsing. A dash-prefixed literal can use --flag=value.
+func generatedOptionNeedsValue(flagTakesValue map[string]bool, next string) bool {
+	if !isGeneratedFlagToken(next) {
+		return false
+	}
+	name, _ := generatedFlagName(next)
+	_, known := flagTakesValue[name]
+	return next == "--" || known
+}
+
 func generatedFlagName(token string) (string, bool) {
 	name := strings.TrimLeft(token, "-")
 	if before, _, ok := strings.Cut(name, "="); ok {
@@ -272,10 +306,47 @@ func generatedFlagName(token string) (string, bool) {
 	return name, false
 }
 
+// validateRackRequestSite keeps the selected rack and the final request in
+// the same site when an operator supplies siteId in an interactive body.
+func (selected commandSuggestion) validateRackRequestSite(info appcli.GeneratedCommandInfo, args []string) error {
+	siteID, _ := generatedOptionValue(info, args, "site-id")
+	data, hasData := generatedOptionValue(info, args, "data")
+	if hasData {
+		var body struct {
+			SiteID string `json:"siteId"`
+		}
+		err := json.Unmarshal([]byte(data), &body)
+		if err != nil {
+			return fmt.Errorf("reading rack request site: %w", err)
+		}
+		if body.SiteID != "" && !selected.matchesSite(body.SiteID) {
+			return fmt.Errorf("rack selected in site %q, but the request body specifies site %q", selected.siteID, body.SiteID)
+		}
+	}
+	if siteID != "" && !selected.matchesSite(siteID) {
+		return fmt.Errorf("rack selected in site %q, but --site-id specifies %q", selected.siteID, siteID)
+	}
+	return nil
+}
+
+// matchesSite accepts the spellings of a site UUID recognized by the REST API.
+func (selected commandSuggestion) matchesSite(siteID string) bool {
+	if selected.siteID == siteID {
+		return true
+	}
+	selectedID, err := uuid.Parse(selected.siteID)
+	if err != nil {
+		return false
+	}
+	requestID, err := uuid.Parse(siteID)
+	return err == nil && selectedID == requestID
+}
+
 func resolveGeneratedPathParameters(
 	s *Session,
 	info appcli.GeneratedCommandInfo,
 	args []string,
+	selected commandSuggestion,
 ) ([]string, map[string]string, error) {
 	resolved := append([]string(nil), args...)
 	bodyContext := make(map[string]string)
@@ -289,6 +360,17 @@ func resolveGeneratedPathParameters(
 			value = resolved[i]
 		}
 		descriptor := GeneratedPathResourceDescriptor(info.Name, parameter)
+		if selected.rackID != "" && descriptor.ResourceType == "rack" {
+			if !selected.matchesSite(s.Scope.SiteID) {
+				return nil, nil, fmt.Errorf("selected rack belongs to site %q, but the command uses site %q", selected.siteID, s.Scope.SiteID)
+			}
+			if value == "" {
+				return nil, nil, fmt.Errorf("missing rack argument for %s", info.Name)
+			}
+			resolved[i] = selected.rackID
+			resolvedValues[parameter] = selected.rackID
+			continue
+		}
 		descriptor.RegisteredSiteOnly = descriptor.ResourceType == "site" && generatedCommandRequiresRegisteredSite(info)
 
 		if value == "" {
@@ -414,12 +496,23 @@ func generatedOptionValue(
 	args []string,
 	name string,
 ) (string, bool) {
+	// Scalar site flags use the last value. Repeatable filters omit an empty
+	// string on the wire but preserve whitespace, even when REST rejects it.
+	repeatableSite := name == "site-id" && slices.ContainsFunc(info.QueryParameters, func(p appcli.GeneratedCommandQueryParameter) bool {
+		return p.FlagName == name && p.Repeatable
+	})
+	var value string
+	var found bool
 	for _, option := range generatedArgumentOptions(info, args) {
-		if option.name == name {
-			return strings.TrimSpace(option.value), true
+		if option.name != name {
+			continue
+		}
+		value, found = strings.TrimSpace(option.value), true
+		if name != "site-id" || (repeatableSite && option.value != "") {
+			break
 		}
 	}
-	return "", false
+	return value, found
 }
 
 func persistGeneratedSiteScopeFromArgs(
@@ -599,13 +692,7 @@ type generatedArgumentOption struct {
 }
 
 func generatedArgumentOptions(info appcli.GeneratedCommandInfo, args []string) []generatedArgumentOption {
-	flagTakesValue := map[string]bool{
-		"help": false,
-		"h":    false,
-	}
-	for _, flag := range info.Flags {
-		flagTakesValue[flag.Name] = flag.TakesValue
-	}
+	flagTakesValue := generatedFlagValueRequirements(info)
 
 	var options []generatedArgumentOption
 	for i := 0; i < len(args); {
