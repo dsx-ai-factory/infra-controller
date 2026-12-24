@@ -98,7 +98,7 @@ func TestHandler_ToolsListAndJSONResponse(t *testing.T) {
 			name: "embedded production spec",
 			spec: openapi.Spec,
 			check: func(t *testing.T, names []string, tools []rpcTool) {
-				require.Len(t, names, 133)
+				require.Len(t, names, 134)
 				require.Contains(t, names, "nico_get_metadata")
 				require.Contains(t, names, "nico_get_all_site")
 				require.NotContains(t, names, "nico_create_site")
