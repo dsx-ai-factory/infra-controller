@@ -270,7 +270,7 @@ Core refuses to create an endpoint when:
 
 Accepting an endpoint gives every instance of the VPC a consumer link on its DPU and a source address for each of its interfaces in the VPC. Core refuses the acceptance with `RESOURCE_EXHAUSTED` when a DPU has no free service VLAN, `link_pool` has no free /31 or `source_pool` has no free address, and refuses it when an instance of the VPC has no DPU. With automatic acceptance the same refusals apply to the creation. Accepting an endpoint that is already accepted changes nothing. A `rejected` endpoint cannot be accepted: the consumer deletes it and creates a new one.
 
-An endpoint belongs to the whole VPC. Every instance in it can reach the service, subject to its security group. An instance that joins the VPC later gets its consumer link and source addresses when its DPU next fetches its network config. If the DPU has no free VLAN or a pool is empty at that moment, Core tries again on the DPU's next request, and the VPC's accepted endpoints read `error` and name the DPU until it has its link (section 3.12).
+An endpoint belongs to the whole VPC. Every instance in it can reach the service, subject to its security group. An instance that joins the VPC later gets its consumer link and source addresses when its DPU next fetches its network config, and so does an interface added to an instance later. If the DPU has no free VLAN or a pool is empty at that moment, Core tries again on the DPU's next request, and the VPC's accepted endpoints read `error` and name the DPU until it has its link and a source address for every interface (section 3.12).
 
 ```mermaid
 flowchart TB
@@ -529,7 +529,7 @@ What a tenant reads on an endpoint in each situation:
 - Accepted, the VPC has no instance yet: `pending`, `no instance of the VPC has a service link yet`.
 - A DPU has not applied it: `pending`, `DPU <id> has not reported it yet`, with `dpus_applied` below `dpus_expected`.
 - Every DPU applied it and every backend is down: `pending`, `the service has no healthy backend`. A `ready` endpoint goes back to `pending` with this message when the last healthy backend fails, and returns to `ready` when one recovers.
-- A DPU of the VPC got no consumer link: `error`, `DPU <id>: no free service VLAN`, or `DPU <id>: source_pool is empty`. It goes to `ready` once the DPU has its link and reports the endpoint applied.
+- A DPU of the VPC got no consumer link, or an interface of its instance got no source address: `error`, `DPU <id>: no free service VLAN`, or `DPU <id>: source_pool is empty`. The error clears once the DPU has its link and a source address for every interface and reports the endpoint applied. The endpoint then reads `ready` if the service has a healthy backend and `pending` if it has none.
 - HBN refused the rules on a DPU: `error`, `DPU <id>: <HBN's message>`. An error from one DPU wins over the others.
 - Revoked or rejected by the provider: `rejected`, with no address.
 
@@ -714,7 +714,7 @@ Per endpoint: state, message, `dpus_expected` and `dpus_applied`, and the DPU th
 7. A service cannot be deleted while it has an endpoint that is not `rejected`, and a VPC cannot be deleted while it has a service or an endpoint.
 8. A released source address is not announced by two DPUs.
 9. Sites without a `[service_links]` section behave as before, and existing FNN tests pass unchanged.
-10. An instance whose DPU has no free service VLAN keeps the VPC's accepted endpoints in `error`, naming the DPU, until the DPU has a link. Core refuses to start with `max_endpoints_per_vpc` above 481.
+10. An instance whose DPU has no free service VLAN keeps the VPC's accepted endpoints in `error`, naming the DPU, until the DPU has a link. An interface that gets no source address does the same until it has one. Core refuses to start with `max_endpoints_per_vpc` above 481.
 
 ## 5. Alternatives Considered
 
