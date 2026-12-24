@@ -12,7 +12,7 @@ Requirement: [#10318](https://github.com/dsx-ai-factory/infra-controller/issues/
 - The operator provisions interconnect slots on each GW DPU in site configuration. A slot is a VLAN sub-interface on a DPU uplink with an address pair. Core assigns an attachment one free slot on every GW DPU of its VPC's group and reports the slots in the attachment's status, so the customer can configure the far end.
 - GW DPUs with the same `group` back each other up, and a VPC lives on one group. A GW DPU carries at most `gw_max_vpcs_per_dpu` VPCs, 20 by default. A site grows by adding a group.
 - The request carries the VPC, the peer ASN and the prefixes the peer may announce. Core vets the prefixes like VPC address space: private, and overlapping nothing in use at the site. The GW DPU accepts only those prefixes from the peer and tells the peer only the VPC's prefixes.
-- Routes learned from the peer enter EVPN under the VPC's own route target, which the VPC's other DPUs already import. A site can set `[gw_route_target]` to give every VPC a second target for what the GW DPUs export. The VPC's other DPUs then get one more import, and a VPC peered with the attachment's VPC no longer learns the peer's routes.
+- Routes learned from the peer enter EVPN under the VPC's GW route target, a second target per VPC that every site with GW DPUs sets through `[gw_route_target]`. The VPC's other DPUs import it next to the VPC's own target. A VPC peered with the attachment's VPC never imports it, so it does not learn the peer's routes.
 - An attachment is `ready` when every GW DPU that holds a slot for it reports the BGP session established. A deleted attachment keeps its slots until every one of those DPUs dropped it.
 - Everything is additive. A site with no GW DPU refuses attachments and sees no other change.
 
@@ -40,8 +40,8 @@ With no `[[gw_dpus]]` configured, attachments are refused and nothing else chang
 - **GW group.** The GW DPUs that share a `group` name in `[[gw_dpus]]`, typically two. They back each other up. A VPC that uses GW DPUs lives on one group: all its slots are on that group's GW DPUs, and only they render it.
 - **Interconnect slot.** One sub-interface on a GW DPU uplink, with a VLAN, the DPU's address and the far end's address. The operator provisions it once, with a matching sub-interface on the far end. The far end is the eBGP peer.
 - **Attachment.** One VPC peered with the customer's router. It holds one interconnect slot on every GW DPU of its VPC's group, and each slot carries its own BGP session.
-- **GW VPC.** A VPC as a GW DPU carries it: a routing instance with the VPC's L3 VNI. It imports and exports the VPC's own route target, `<datacenter_asn>:<vni>`. At a site with `[gw_route_target]` it also imports the VPC's GW route target and can export under it in place of the VPC's own target (section 3.3).
-- **GW route target.** `<gw_route_target.asn>:<vni>`, a second route target per VPC for the routes the GW DPUs export. It exists only at a site that sets `[gw_route_target]`.
+- **GW VPC.** A VPC as a GW DPU carries it: a routing instance with the VPC's L3 VNI. It imports the VPC's own route target, `<datacenter_asn>:<vni>`, and the VPC's GW route target, and exports under the GW route target only (section 3.3).
+- **GW route target.** `<gw_route_target.asn>:<vni>`, a second route target per VPC for the routes the GW DPUs export. Every site with GW DPUs sets `[gw_route_target]`.
 - **Remote prefixes.** The prefixes the peer may announce, declared when the attachment is created.
 
 ### 1.3 Scope
@@ -53,7 +53,7 @@ In scope for v1:
 - Vetting of the peer ASN and the remote prefixes, and an inbound filter on the GW DPU that holds exactly the vetted prefixes.
 - Status: a state, a message with the reason, and the assigned slots.
 
-Out of scope for v1: IPv6 (open question 3), VPN tunnels over the internet, layer-2 extension, MACsec, a default route from the customer (open question 2), and the items in section 8.
+Out of scope for v1: IPv6 (open question 2), VPN tunnels over the internet, layer-2 extension, MACsec, a default route from the customer (open question 1), and the items in section 8.
 
 #### 1.3.1 Assumptions, Constraints, Dependencies
 
@@ -115,7 +115,7 @@ Today the connection exists only in the border's configuration and in a routing 
 The VPC service designs use one tenant, `acme`:
 
 - VPC `prod`, prefix `10.20.0.0/16`, VNI 2024501. VPC `analytics`, `10.30.0.0/16`, VNI 2024502, is peered with it. The site's `datacenter_asn` is 64512.
-- The site sets `[gw_route_target]` with `asn = 65000` and `export = true`, so prod's GW route target is `65000:2024501`.
+- The site sets `[gw_route_target]` with `asn = 65000`, so prod's GW route target is `65000:2024501`.
 - acme's office network is `172.16.0.0/16` behind AS 65010.
 - The site has two GW DPUs, `gw-a` and `gw-b`, in one GW group, `a`. Machine IDs are shortened to these names in the examples. Each has an interconnect slot on VLAN 812 of uplink `p0_if`: `100.64.250.2/30` toward `100.64.250.1` on `gw-a`, and `100.64.250.6/30` toward `100.64.250.5` on `gw-b`.
 - The attachment `acme-office` peers `prod` with the office router over those two slots.
@@ -142,14 +142,13 @@ flowchart TB
 - The GW DPU accepts from the office router only prefixes inside `172.16.0.0/16`, tags them, and exports the tagged routes to EVPN under prod's GW route target. prod's DPUs import that target because `prod` holds a slot on the GW DPUs.
 - Toward the office router, the GW DPU advertises prod's prefixes and longer prefixes inside them. It advertises nothing else.
 - A VPC peered with `prod` imports prod's own target and never the GW route target. `analytics` learns `10.20.0.0/16` from prod's DPUs and does not learn `172.16.0.0/16`.
-- At a site without `[gw_route_target]` the GW DPUs export under prod's own target, and `analytics` learns `172.16.0.0/16` too. The office router is told only prod's prefixes and has no route back to `analytics` (section 3.3).
 
 ### 2.5 Component Breakdown
 
 - **Model and API.** `InterconnectAttachment` in `api-model`, `api-db` and `forge.proto`, with RBAC entries and admin-cli commands, in the shape of the other VPC GW objects.
 - **Slots.** `interconnect_slots` and `group` under each `[[gw_dpus]]` entry in site configuration, and the site setting `gw_max_vpcs_per_dpu`. The `gw_slot_assignments` table records which attachment holds which slot. Slot details stay in configuration. Each assignment also records the group it was taken in, and a VPC's group is read from its assignments.
 - **Vetting.** The peer ASN is checked against the site's own ASNs. Remote prefixes are checked against the site's address space under the `tenant_prefix_overlap` lock that VPC prefix writers take.
-- **GW config.** Core sends each GW DPU its `GwVpc` rows in the managed host network config, with one `GwInterconnect` per attachment, and an `gw_config_version` that identifies them. Each `GwVpc` carries the VPC's GW route target when the site configures one.
+- **GW config.** Core sends each GW DPU its `GwVpc` rows in the managed host network config, with one `GwInterconnect` per attachment, and an `gw_config_version` that identifies them. Each `GwVpc` carries the VPC's GW route target.
 - **Report.** The agent reports the GW config version it applied and one `GwObjectStatus` per attachment, taken from the BGP session state.
 - **Lifecycle.** One controller pattern serves all six GW object kinds: public IP, NAT gateway, load balancer, interconnect attachment, endpoint service and endpoint. Each kind supplies its table and which DPUs render an object.
 
@@ -263,36 +262,31 @@ An attachment has no update. The VPC, the peer ASN and the remote prefixes are f
 
 ### 3.3 Routes and Route Targets
 
-An attachment adds no VNI of its own, and the request carries no route target. Core derives every target from site configuration and the VPC's L3 VNI. Which target the peer's routes travel under is a site setting:
+An attachment adds no VNI of its own, and the request carries no route target. Core derives every target from site configuration and the VPC's L3 VNI. The peer's routes travel under the VPC's GW route target:
 
 ```toml
 [gw_route_target]
 asn = 65000      # administrator half; the number half is the VPC's L3 VNI
-export = false   # default
 ```
 
-The section is optional. With it, every VPC has a GW route target, `<gw_route_target.asn>:<vni>`. For `acme-office`, with `export = true`:
+Every VPC has a GW route target, `<gw_route_target.asn>:<vni>`. For `acme-office`:
 
-- Each GW DPU renders `prod` as routing instance `vpc_2024501` with L3 VNI 2024501. It imports `64512:2024501` and `65000:2024501`, so the GW DPUs keep learning prod's own prefixes and each other's GW routes. It exports to `65000:2024501` in place of `64512:2024501`.
+- Each GW DPU renders `prod` as routing instance `vpc_2024501` with L3 VNI 2024501. It imports `64512:2024501` and `65000:2024501`, so the GW DPUs keep learning prod's own prefixes and each other's GW routes. It exports under `65000:2024501` only.
 - Routes accepted from the office router get tag 65103. The GW DPU's export policy toward EVPN permits that tag, so the routes leave under `65000:2024501`.
 - Every other DPU that carries `prod` imports `65000:2024501` next to the targets it already imports. Core appends the GW route target to the route-target imports it sends for the VPC's routing profile. It does so only for an FNN VPC that holds a slot on GW DPUs.
 - A peered VPC never imports a GW route target. Peering imports the other VPC's own target only. `analytics` learns prod's own prefixes, which prod's DPUs export under `64512:2024501`, and nothing the GW DPUs add: no remote prefix and no route of an internet slot.
 
-**Turning it on.** `export` is a second step, so that every DPU of a VPC has the import before the GW DPUs change their export:
+**Why the section is required.** VPC peering imports the other VPC's whole own target. If the GW DPUs exported under it, a peered VPC would learn everything they export: the routes an interconnect peer announces, to which the peer router has no route back, and the default route of the VPC's internet slot, which would send the peered VPC's outside traffic to GW DPUs that do not translate it. Core therefore refuses to start when `[[gw_dpus]]` lists a GW DPU and `[gw_route_target]` is absent.
 
-1. The operator adds the section with `export = false`. The GW DPUs and the VPC's other DPUs gain the import, and the GW DPUs still export under the VPC's own target.
-2. The operator waits until the VPC's other DPUs have applied the new network config.
-3. The operator sets `export = true`. The GW DPUs now export under the GW route target.
+**Placing a VPC.** The VPC's other DPUs gain the import in the same network config change that gives the VPC its first GW slot. A DPU that has not applied it yet has no route through the GW DPUs, which it did not have before either.
 
-A DPU that still lacks the import when step 3 happens loses the GW DPUs' routes until it applies the new config. Core does not yet report when every DPU has the import (section 8).
+**Changing `asn`.** A new `asn` moves every GW VPC to a new target at once, and each DPU loses the GW DPUs' routes until it applies the new network config. A site picks it once.
 
 **Startup check.** Core refuses to start when `asn` is 0, 23456, above 65534, or the datacenter ASN. A route target with a four-byte ASN has room for a 16-bit number only, and VPC VNIs are larger, so the GW ASN is a two-byte one. A GW route target can therefore never equal the own target of any VPC.
 
 **Reserved for GW route targets.** No other target may use the GW `asn`. Core refuses to start when a routing profile or `fnn.additional_route_target_imports` names a target under it, in imports or exports, and when a stored VPC override does. A VPC override that names one is refused with `INVALID_ARGUMENT`. Without this, a VPC could import `65000:2024501` and learn what prod's peers announce, without peering with `prod`.
 
-**Without the section.** The GW VPC imports and exports only the VPC's own target, `64512:2024501` for `prod`, and no other DPU of the VPC changes its configuration. VPC peering imports the other VPC's whole target, so a peered VPC then learns everything the GW DPUs export: the routes an interconnect peer announces and the routes of the internet slot, such as a default route.
-
-Remote prefixes are vetted like VPC address space under either setting (section 3.6): no two VPCs at the site may hold the same remote prefix, and none may overlap a VPC prefix or a site prefix.
+Remote prefixes are vetted like VPC address space (section 3.6): no two VPCs at the site may hold the same remote prefix, and none may overlap a VPC prefix or a site prefix.
 
 ### 3.4 On the GW DPUs
 
@@ -307,11 +301,8 @@ message GwVpc {
   // ...fields of the internet slot...
   // One slot each; the slot's gateway is the eBGP peer.
   repeated GwInterconnect interconnects = 8;
-  // Set when the site has [gw_route_target]: imported next to
-  // the VPC's own target.
-  optional common.RouteTarget gw_route_target = 9;
-  // Export under gw_route_target in place of the VPC's own target.
-  bool gw_route_target_export = 10;
+  // Imported next to the VPC's own target; the only export target.
+  common.RouteTarget gw_route_target = 9;
 }
 
 message GwInterconnect {
@@ -394,7 +385,7 @@ vrf:
               auto: {}
 ```
 
-`gw-b` renders the same with `100.64.250.6/30` and neighbor `100.64.250.5`. With `export = false` the export target is `64512:2024501`. Without `[gw_route_target]` the import list also loses `65000:2024501`.
+`gw-b` renders the same with `100.64.250.6/30` and neighbor `100.64.250.5`.
 
 The inbound route map drops a default route and anything inside the VPC's own prefixes before it looks at the accepted list, and it removes communities and large communities from what it accepts. No NAT or ACL applies on an interconnect slot: traffic between the VPC and the peer is routed untranslated. The GW DPU peers with its own ASN, the one it uses in the fabric.
 
@@ -524,14 +515,14 @@ message InterconnectAttachmentCreationRequest {
 - `FindInterconnectAttachmentIds` filters by `vpc_id` and `state`. A deleted attachment is listed until its row is removed, and it matches the `DELETING` state filter.
 - `DeleteInterconnectAttachment` returns the attachment as it reads after the delete: `DELETING`, with its slots.
 - admin-cli: `interconnect-attachment create`, `show` and `delete`. `dpu fenced` comes with milestone 5 of `vpc-public-ip.md`.
-- Site configuration: `interconnect_slots` and `group` under `[[gw_dpus]]` (section 3.1), `gw_max_vpcs_per_dpu` (section 3.1.1), `gw_report_stale_after`, and the optional `[gw_route_target]` with `asn` and `export` (section 3.3).
-- Network config: `GwVpc` carries `gw_route_target` and `gw_route_target_export` (section 3.4).
+- Site configuration: `interconnect_slots` and `group` under `[[gw_dpus]]` (section 3.1), `gw_max_vpcs_per_dpu` (section 3.1.1), `gw_report_stale_after`, and `[gw_route_target]` with `asn`, required with GW DPUs (section 3.3).
+- Network config: `GwVpc` carries `gw_route_target` (section 3.4).
 
 ### 3.10 Compatibility and Migration
 
 The migrations add the `interconnect_attachments` table, the `gw_slot_assignments` table with the group of each assignment, the per-DPU GW config versions and the controller's queue tables. `[[gw_dpus]]` is optional configuration, and a site without it refuses attachments with `FAILED_PRECONDITION`. The `gw_vpcs` list of the network config is empty on every DPU that is not a GW DPU. Existing VPCs, peerings and routing profiles are not touched. `group` and `gw_max_vpcs_per_dpu` are optional: a site that sets no `group` has one group, `default`, and every GW DPU carries every VPC that uses GW DPUs, up to the cap.
 
-`[gw_route_target]` is optional too. Without it a DPU that hosts instances renders the same configuration whether or not its VPC has an attachment, and a GW VPC imports and exports only the VPC's own target. With it, the DPUs of an FNN VPC that holds a GW slot render one more route-target import, and nothing else on them changes. `gw_route_target` is unset and `gw_route_target_export` is false in the network config of a site without the section. A site that already runs GW DPUs turns the section on in the two steps of section 3.3.
+`[gw_route_target]` comes with `[[gw_dpus]]`, and a site without GW DPUs leaves both out. At a site with them, the DPUs of an FNN VPC that holds a GW slot render one more route-target import, and nothing else on them changes. A DPU that hosts instances renders the same configuration whether or not its VPC has an attachment.
 
 A site whose admin network is not on FNN turns `fnn.admin_vpc` on, and lets its agents apply it, before it lists GW DPUs.
 
@@ -544,17 +535,16 @@ Each step is one or more pull requests. Each pull request touches at most two of
 1. This document.
 2. Schema and model: the attachment table, its states, and the validation of peer ASN and remote prefixes.
 3. Core: the create, find and delete RPCs, vetting against stored address space, RBAC and admin-cli.
-4. Core: interconnect slots, their assignment, and slots in the status. GW groups with `group` and `gw_max_vpcs_per_dpu`, group placement, joining and leaving a group, `GwVpc` and the GW config version come from milestone 4 of `vpc-public-ip.md` ([#10321](https://github.com/dsx-ai-factory/infra-controller/pull/10321)).
+4. Core: interconnect slots, their assignment, and slots in the status. GW groups with `group` and `gw_max_vpcs_per_dpu`, group placement, joining and leaving a group, `GwVpc` and the GW config version come from milestone 4 of `vpc-public-ip.md`, and `[gw_route_target]` with its startup checks and the extra import on the VPC's other DPUs from the step that follows it ([#10321](https://github.com/dsx-ai-factory/infra-controller/pull/10321)).
 5. Core and agent: `GwInterconnect` in the GW config, and the slot interface, neighbor and filters in the FNN template.
 6. Agent and Core: the BGP state report and the attachment on the shared GW lifecycle. The lifecycle and `dpu fenced` come from milestone 5 of `vpc-public-ip.md`.
-7. Core and agent: `[gw_route_target]`, its startup checks and the reserved `asn`, the two `GwVpc` fields, and the extra import on the VPC's other DPUs.
 
 ## 4. Technical Considerations
 
 ### 4.1 Security
 
 - **Route targets are never caller input.** The request names a VPC, a peer ASN and prefixes. Core derives the VPC's own route target and its GW route target from site configuration and the VPC's VNI, and the GW DPU renders the VPC with those targets only. Nothing an attachment adds reaches a shared routing instance from the GW DPU.
-- **A peered VPC learns the peer's routes.** With `[gw_route_target]` and `export = true`, the GW DPUs export under the GW route target, which only the VPC's own DPUs import. Core refuses to start with an `asn` that could make a GW route target equal a VPC's own target. Without the section a peered VPC does learn the remote prefixes, and the peer router has no route back to it.
+- **A peered VPC learns the peer's routes.** The GW DPUs export under the GW route target, which only the VPC's own DPUs import. Core refuses to start with GW DPUs and no `[gw_route_target]`, and with an `asn` that could make a GW route target equal a VPC's own target.
 - **A peer announces addresses it was not vetted for, or addresses inside the site.** Core refuses remote prefixes that are public, that overlap any VPC, segment or site prefix, or that another VPC's attachment already holds. The GW DPU filters to exactly the accepted list and drops a default route and the VPC's own space.
 - **A peer learns more than the VPC.** The outbound route map permits only the VPC's prefixes.
 - **A VPC imports another VPC's GW route target.** No routing profile, site import or VPC override can name a target under the GW `asn`.
@@ -580,8 +570,8 @@ A GW DPU carries at most `gw_max_vpcs_per_dpu` routing instances for GW VPCs, on
 7. Taking one session down keeps traffic flowing through the other GW DPU of the group, and the status names the DPU whose session is down.
 8. A deleted attachment reads `deleting` and keeps its slots until every GW DPU of its group dropped it. Its slots are then assigned to a new attachment.
 9. A VPC with an attachment cannot be deleted, and existing FNN tests pass unchanged.
-10. At a site with `[gw_route_target]` and `export = true`, a VPC peered with the attachment's VPC learns the VPC's prefixes and none of the remote prefixes. Instances in the attachment's VPC still reach the customer's prefixes.
-11. Core refuses to start with an `[gw_route_target]` whose `asn` is 0, 23456, above 65534 or the datacenter ASN, or that a routing profile's targets use. A VPC override with a target under that `asn` is refused.
+10. A VPC peered with the attachment's VPC learns the VPC's prefixes, none of the remote prefixes and no default route from the GW DPUs. Instances in the attachment's VPC still reach the customer's prefixes.
+11. Core refuses to start with `[[gw_dpus]]` and no `[gw_route_target]`, and with a `[gw_route_target]` whose `asn` is 0, 23456, above 65534 or the datacenter ASN, or that a routing profile's targets use. A VPC override with a target under that `asn` is refused.
 12. At a site with two GW groups, VPCs that first need GW DPUs are placed on the groups alternately. Only the GW DPUs of a VPC's group render it, and the GW config version of the other group's DPUs does not change. When every group is at `gw_max_vpcs_per_dpu`, a create for a further VPC is refused with `RESOURCE_EXHAUSTED`.
 13. A GW DPU added to a group carries every VPC of the group from its first GW config, and each attachment lists a slot on it. Core refuses to start when that DPU has too few free slots, or when a GW DPU that holds slots is configured under another group.
 14. An attachment deleted while one of its GW DPUs is unreachable and removed from `[[gw_dpus]]` stays `deleting`, and its VPC cannot be deleted, until `dpu fenced` is run for that DPU. A report of an older GW config version that arrives late frees no slot.
@@ -594,7 +584,7 @@ A GW DPU carries at most `gw_max_vpcs_per_dpu` routing instances for GW VPCs, on
 
 **Terminate the session on the border pair, through a provider contract.** The border pair would hold a VRF per attachment, and NICo would state what it wants through a contract with the network team's automation. This needs a provider service at every site and a second source of readiness next to the DPU reports. The GW DPUs are devices NICo already renders, and they already carry the VPC for public IPs and NAT gateways. They host no tenant, so a customer session does not depend on a tenant host's DPU. The agent reads the BGP state itself, so readiness and the release of a slot follow what the device reports. A provider-backed port is later work (section 8).
 
-**A VNI and route target per attachment.** The GW side would export each attachment's routes under a target of its own, and only the attachment's VPC would import it, so a peered VPC would not learn them. It needs a VNI pool, a new import on every DPU that carries the VPC for every attachment, and a release order for the VNI. The per-VPC GW route target keeps a peered VPC from learning the routes without any of that: its number half is the VPC's L3 VNI, so nothing is allocated or released, and the VPC's DPUs get one import however many attachments the VPC has. What a target per attachment would add is a way to import two attachments of one VPC separately. v1 has no use for that, because every DPU of the VPC needs the routes of all its attachments. The GW route target costs a site setting and a two-step rollout, and at a site that leaves it out a peered VPC keeps learning the remote prefixes.
+**A VNI and route target per attachment.** The GW side would export each attachment's routes under a target of its own, and only the attachment's VPC would import it, so a peered VPC would not learn them. It needs a VNI pool, a new import on every DPU that carries the VPC for every attachment, and a release order for the VNI. The per-VPC GW route target keeps a peered VPC from learning the routes without any of that: its number half is the VPC's L3 VNI, so nothing is allocated or released, and the VPC's DPUs get one import however many attachments the VPC has. What a target per attachment would add is a way to import two attachments of one VPC separately. v1 has no use for that, because every DPU of the VPC needs the routes of all its attachments. The GW route target costs one site setting.
 
 **Use a routing profile per attachment.** Profiles already carry route-target imports. But profiles are site configuration that operators define, and a profile per attachment would mean a configuration change for every request.
 
@@ -607,20 +597,19 @@ A GW DPU carries at most `gw_max_vpcs_per_dpu` routing instances for GW VPCs, on
 - **[#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988).** The tracking issue for VPC services. This document covers its interconnect item.
 - **VPC public IPs and internet egress, VPC load balancing.** The other VPC services from [#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988), in sibling design documents. Public IPs placed on the GW DPUs and NAT gateways use the internet slots of the same GW DPUs, on the same group as the VPC's attachments. All of them share the GW groups, the slot assignment table, the GW config version, the DPU report and the lifecycle controller pattern.
 - **[#9840](https://github.com/dsx-ai-factory/infra-controller/pull/9840) (External VPC providers).** Independent of this design. A provider-backed interconnect port (section 8) would follow its contract rules.
-- **VPC peering.** Unchanged. A peered VPC imports the attachment VPC's own route target. With `[gw_route_target]` and `export = true` it learns the VPC's prefixes and no remote prefix. Without the section it learns the remote prefixes too (section 3.3).
+- **VPC peering.** Unchanged. A peered VPC imports the attachment VPC's own route target. It learns the VPC's prefixes and no remote prefix (section 3.3).
 - **Tenant prefix overlap.** A VPC that shares address space with another VPC gets no GW slot, and a VPC with a GW slot cannot take a duplicate prefix. Remote prefixes are checked under the same lock as VPC prefixes.
-- **Routing profiles.** Attachments do not change profiles. A GW VPC renders none of its profile's route targets. At a site with `[gw_route_target]`, Core appends the GW route target to the profile's imports it sends to the VPC's other DPUs while the VPC holds a GW slot.
+- **Routing profiles.** Attachments do not change profiles. A GW VPC renders none of its profile's route targets. Core appends the GW route target to the profile's imports it sends to the VPC's other DPUs while the VPC holds a GW slot.
 - **[#982](https://github.com/dsx-ai-factory/infra-controller/issues/982) (modular SDN).** The GW DPU render is one way to realize an attachment. The object and its lifecycle do not depend on it.
 
 ## 7. Open Questions
 
-1. **GW route target by default.** `[gw_route_target]` is optional, and without it a VPC peered with the attachment's VPC learns the remote prefixes. Should a site with GW DPUs be required to set it, or should Core derive one when the section is absent?
-2. **Customer default route.** Should an attachment be able to give the VPC a default route toward the customer, for sites that backhaul internet through the customer's network?
-3. **IPv6.** Dual-stack attachments once FNN VPCs carry IPv6 prefixes.
-4. **Ready with one session down.** An attachment is `ready` only while every GW DPU of its group has its session established. Should it stay `ready` while one session carries traffic, with the degraded DPU named in the message?
-5. **The GW DPU's ASN.** The status reports each slot's VLAN and addresses. The peer router also needs the GW DPU's ASN for its neighbor statement. Should the slot carry it?
-6. **Link addressing.** Slots come from site configuration. Should a tenant be able to choose the addresses to match the customer's plan?
-7. **Duplicate tenant prefixes.** A VPC that reuses another VPC's prefix gets no attachment. Is it worth qualifying attachments for such VPCs?
+1. **Customer default route.** Should an attachment be able to give the VPC a default route toward the customer, for sites that backhaul internet through the customer's network?
+2. **IPv6.** Dual-stack attachments once FNN VPCs carry IPv6 prefixes.
+3. **Ready with one session down.** An attachment is `ready` only while every GW DPU of its group has its session established. Should it stay `ready` while one session carries traffic, with the degraded DPU named in the message?
+4. **The GW DPU's ASN.** The status reports each slot's VLAN and addresses. The peer router also needs the GW DPU's ASN for its neighbor statement. Should the slot carry it?
+5. **Link addressing.** Slots come from site configuration. Should a tenant be able to choose the addresses to match the customer's plan?
+6. **Duplicate tenant prefixes.** A VPC that reuses another VPC's prefix gets no attachment. Is it worth qualifying attachments for such VPCs?
 
 ## 8. Later Work
 
@@ -635,10 +624,6 @@ Not part of v1:
 - Generation fencing of provider calls.
 - An update RPC for remote prefixes.
 - `/v2` REST resources for attachments.
-
-New with the GW route target:
-
-- Core reports when every DPU of a VPC has the GW route target import, so the operator knows when `export = true` is safe to set.
 
 New with GW groups:
 
