@@ -56,7 +56,7 @@ Out of scope: internal VIPs (host BGP anycast), SCTP listeners, TLS termination 
 - HBN one-to-one translation with port rewrite. HBN does not undo a destination translation from connection state, so each listener needs an explicit reply rule.
 - HBN gives every one-to-one translation the same priority. A backend therefore cannot also be the target of a public IP in the same VPC (section 3.7).
 - HBN keeps port translation state in one connection-tracking zone for the whole DPU. Core never places port translation for two VPCs with overlapping address space on one DPU (section 3.9).
-- A NAT gateway with an `address` needs an FNN VPC, at least one GW DPU, a GW group with room for the VPC (section 3.10), and `border_asn` on every GW DPU of that group. A NAT gateway without one needs tray placement and `[tray_internet] egress_pool`.
+- A NAT gateway with an `address` needs an FNN VPC, at least one GW DPU and a GW group with room for the VPC (section 3.10), whose internet slots carry a BGP session to the border. A NAT gateway without one needs tray placement and `[tray_internet] egress_pool`.
 - NICo reserves `192.0.0.8/32`, the IPv4 dummy address of RFC 7600, as the NAT anchor at a site with GW DPUs (section 3.11.2). No VPC prefix, tenant site prefix, `internet_routes` entry, slot address, `site_fabric_prefixes` entry or public address may cover it.
 - For a NAT gateway with an address, the border peers with every GW DPU of the group on the VPC's internet slot. It sends the GW DPU the site's `internet_routes`, accepts the VPC's gateway /32s from it, and chooses between two GW DPUs by AS-path length. NICo does not configure the border.
 - The VPC's BGP instance on a DPU is rendered with `path-selection: multipath: aspath-ignore: on`, which is `bestpath as-path multipath-relax` in the routing daemon. Two paths are then used together only when their AS paths have the same length (section 3.11.1).
@@ -395,13 +395,15 @@ With an `address`, the VPC leaves with one stable address, for example because a
 }
 ```
 
-The address is a single IPv4 host address and must differ from every public IP, every other gateway address and every load balancer VIP, and lie outside `egress_pool` and `link_pool`. The site needs at least one GW DPU, and every GW DPU of the VPC's group needs `border_asn`, because the gateway address reaches the border over the slot's BGP session. Create assigns the VPC an internet slot on every GW DPU of its group. A VPC that holds no GW slot yet is placed on a group first, and the create is refused with `RESOURCE_EXHAUSTED` when every group is at `gw_max_vpcs_per_dpu` (section 3.10).
+The address is a single IPv4 host address and must differ from every public IP, every other gateway address and every load balancer VIP, and lie outside `egress_pool` and `link_pool`. The site needs at least one GW DPU. The gateway address reaches the border over the slot's BGP session. Create assigns the VPC an internet slot on every GW DPU of its group. A VPC that holds no GW slot yet is placed on a group first, and the create is refused with `RESOURCE_EXHAUSTED` when every group is at `gw_max_vpcs_per_dpu` (section 3.10).
 
 Without an `address`, egress is distributed: each tray DPU translates its own instance to an egress address the site picks for that DPU and VPC from `[tray_internet] egress_pool`. This needs `public_ip_placement = "tray"` and an `egress_pool`. Without them a request with no address is refused.
 
 `source_prefixes` limits either kind to the listed IPv4 prefixes, each inside a private prefix of the VPC. Instances outside them get no egress from the gateway. Left empty, the gateway translates every private prefix of the VPC.
 
-A VPC can have several gateways, for example one per subnet, so that each subnet leaves with an address of its own. The source prefixes of two gateways of a VPC never overlap, so an instance address belongs to at most one gateway. A gateway with no source prefixes covers the whole VPC and is the VPC's only gateway. Core refuses a create whose prefixes overlap those of another gateway of the VPC, a create without source prefixes in a VPC that has a gateway, and any create in a VPC whose gateway has none. Gateways with an address share the VPC's one internet slot on each GW DPU of the group. A VPC's gateways are all of one kind, with an address or without one, and Core refuses a create of the other kind. A tray DPU holds one default route for the VPC, from the GW DPUs or from the leaf on its internet link, so it cannot send one source prefix to the GW DPUs and another to the leaf.
+A VPC can have several gateways, for example one per subnet, so that each subnet leaves with an address of its own. The source prefixes of two gateways of a VPC never overlap, so an instance address belongs to at most one gateway. A gateway with no source prefixes covers the whole VPC and is the VPC's only gateway. Core refuses a create whose prefixes overlap those of another gateway of the VPC, a create without source prefixes in a VPC that has a gateway, and any create in a VPC whose gateway has none. Gateways with an address share the VPC's one internet slot on each GW DPU of the group.
+
+A tray DPU holds one default route for each VPC of its instance: the leaf's, from its internet link, when it has a link, and the GW DPUs' otherwise. The leaf's wins at local preference 200. One VPC can therefore have gateways of both kinds on separate source prefixes. An instance under a gateway without an address leaves through its own link, and an instance under a gateway with an address through the GW DPUs. The target of a public IP in tray placement has a link too and leaves with its public IP. A backend of a load balancer always has a link, and its DPU cannot send the backend's replies to the leaf and the backend's own connections to the GW DPUs, because both leave from the same address toward the same destinations. Core therefore refuses, with `FAILED_PRECONDITION`, a gateway with an address whose source prefixes hold a backend of a load balancer of the VPC, and a backend inside the source prefixes of such a gateway. An instance with addresses under gateways of both kinds has one DPU, which gets the leaf's default. The network config check finds it, the gateway with an address reads `error`, "DPU fm100ds...: its instance has addresses under gateways with and without an address", and the VPC's other DPUs are unaffected.
 
 HBN keeps port translation state in one connection-tracking zone for the whole DPU. Core therefore never sends a DPU port translation for a VPC that overlaps another VPC translated on it. A gateway with an address is refused when the VPC's address space overlaps another VPC that has one. A VPC that shares address space with any other VPC gets no GW slot, so it cannot have a gateway with an address. A gateway without an address is refused when the VPC overlaps another VPC of one of its instances. A new VPC prefix that would create such an overlap is refused too. The network config repeats the check for every DPU. When it fails, the DPU gets no port translation for that VPC and the gateway reads `error`, "DPU fm100ds...: port translation is off on this DPU: the VPC's address space overlaps another VPC that is translated on the same DPU". The message never names the other VPC.
 
@@ -413,8 +415,8 @@ The RPCs are `CreateNatGateway`, `FindNatGatewayIds`, `FindNatGatewaysByIds` and
 %%{init: {"flowchart": {"wrappingWidth": 240}}}%%
 flowchart TB
     subgraph a["With an address"]
-        h1["db-1 10.20.1.20"]
-        t1["db-1's DPU"]
+        h1["batch-1 10.20.2.7"]
+        t1["batch-1's DPU"]
         e1["GW DPU: VPC routing instance<br/>port translation<br/>to 203.0.113.50"]
         b1["Border"]
         h1 --> t1
@@ -431,7 +433,7 @@ flowchart TB
     b1 ~~~ h2
 ```
 
-**With an address.** Every GW DPU of the VPC's GW group renders the gateway, with the same address and the same translation rules. One of them is the VPC's preferred GW DPU and carries its traffic. The others are standby (section 3.11). GW DPUs of other groups do not render it. A GW DPU carries the VPC as the VPC's own routing instance, with the same L3 VNI, importing and exporting the VPC's own route target. At a site without `[gw_route_target]` a VPC peered with this one imports that target and learns the GW DPU's `internet_routes` with it. With the section the GW DPU exports under the VPC's GW route target, which a peered VPC never imports (section 3.3 of the interconnect design, [#10320](https://github.com/dsx-ai-factory/infra-controller/pull/10320)). The VPC's internet slot is an uplink sub-interface in that instance toward the border. The GW DPU peers with the border on the slot and accepts exactly its `internet_routes`, for example `0.0.0.0/0`, from it. It exports what it learned into the VPC's EVPN routes, so the VPC's tray DPUs send outside traffic to a GW DPU. A GW DPU holds no static route for `internet_routes` on such a slot, and one whose border session is down has nothing to export. On the slot, the GW DPU translates each gateway's source prefixes to that gateway's address with ports 1024 to 65535, one rule per source prefix and protocol for TCP, UDP and ICMP. A gateway without source prefixes gets one set of rules per private prefix of the VPC. The rules of all the VPC's gateways are numbered from 60000, and their order does not matter because their sources never overlap. Once site prefixes can be routable ([#9307](https://github.com/dsx-ai-factory/infra-controller/pull/9307)), prefixes of the VPC carved from one leave untranslated. The GW DPU announces the gateway address to the border while it learns the address from the VPC's tray DPUs (section 3.11.2). The gateway address is never the slot's own address.
+**With an address.** Every GW DPU of the VPC's GW group renders the gateway, with the same address and the same translation rules. One of them is the VPC's preferred GW DPU and carries its traffic. The others are standby (section 3.11). GW DPUs of other groups do not render it. A GW DPU carries the VPC as the VPC's own routing instance, with the same L3 VNI. It imports the VPC's own route target and its GW route target, and exports under the GW route target, which a peered VPC never imports (section 3.3 of the interconnect design, [#10320](https://github.com/dsx-ai-factory/infra-controller/pull/10320)). The VPC's internet slot is an uplink sub-interface in that instance toward the border. The GW DPU peers with the border on the slot and accepts exactly its `internet_routes`, for example `0.0.0.0/0`, from it. It exports what it learned into the VPC's EVPN routes, so the VPC's tray DPUs send outside traffic to a GW DPU. A GW DPU holds no static route for `internet_routes` on such a slot, and one whose border session is down has nothing to export. On the slot, the GW DPU translates each gateway's source prefixes to that gateway's address with ports 1024 to 65535, one rule per source prefix and protocol for TCP, UDP and ICMP. A gateway without source prefixes gets one set of rules per private prefix of the VPC. The rules of all the VPC's gateways are numbered from 60000, and their order does not matter because their sources never overlap. Once site prefixes can be routable ([#9307](https://github.com/dsx-ai-factory/infra-controller/pull/9307)), prefixes of the VPC carved from one leave untranslated. The GW DPU announces the gateway address to the border while it learns the NAT anchor from the VPC's tray DPUs (section 3.11.2). The gateway address is never the slot's own address.
 
 The gateway is `ready` when every GW DPU of the VPC's group reported the rules staged. Each GW DPU also reports, in `announced`, whether the gateway addresses are among the routes it sends the border on the slot session, and the gateway's status lists the GW DPUs that do. The state follows the configuration and the list follows the network: a gateway whose border sessions are all down stays `ready` with an empty list, and it never moves between states as sessions come and go. A deleted gateway is waited for on those DPUs only. A change to a VPC in one group does not change the GW config or its version on a GW DPU of another group.
 
@@ -501,44 +503,42 @@ Core orders the GW DPUs of the group for each VPC that holds an internet slot. F
 The k-th standby in the order prepends its own ASN `gw_standby_prepend + k - 1` times in two places:
 
 - On the routes of the VPC's internet slot that it exports to the VPC's tray DPUs. In the usual case that is the default route.
-- On the gateway addresses it announces to the border for that VPC.
+- On the gateway addresses and the public IPs in GW placement it announces to the border for that VPC.
 
-The preferred GW DPU prepends nothing. A tray DPU then holds one default per GW DPU, each of a different AS-path length, and installs the shortest one, through the preferred GW DPU. The border holds one path per GW DPU to each gateway address and does the same. When the shortest path is withdrawn, traffic moves to the first standby, and no two GW DPUs ever tie. A tie would put both in one multipath group, with the problem described below. In a group of two this is `gw_standby_prepend` on the one standby.
+The preferred GW DPU prepends nothing. A tray DPU then holds one default per GW DPU, each of a different AS-path length, and installs the shortest one, through the preferred GW DPU. The border holds one path per GW DPU to each of those addresses and does the same. When the shortest path is withdrawn, traffic moves to the first standby, and no two GW DPUs ever tie. A tie would put both in one multipath group, with the problem described below. In a group of two this is `gw_standby_prepend` on the one standby.
 
 `gw_standby_prepend` is a site setting from 1 to 10, with a default of 5. Core refuses to start with a value outside that range. One value applies to every group of the site.
 
 The choice of one path depends on how BGP treats paths of different length. The DPU's NVUE setting `multipath: aspath-ignore: on` is `bestpath as-path multipath-relax`: paths through different neighbor ASNs form a multipath group only when their AS paths are equally long, so the prepended path stays out of the group. `bestpath as-path ignore` is a different setting and must stay off. With it the AS-path length is not compared at all, both GW DPUs would be used at once, and connections whose two directions crossed different GW DPUs would fail. The border has the same requirement (section 1.3.1).
 
-The order applies to the internet slot only. Routes of an interconnect attachment are never prepended: both GW DPUs carry them, and they need no connection state. Public IPs in GW placement are stateless as well. Their VPC's outbound traffic follows the same default to the preferred GW DPU, and either GW DPU can translate the inbound direction.
+The order applies to the internet slot only. Routes of an interconnect attachment are never prepended: both GW DPUs carry them, and they need no connection state. Public IPs in GW placement are stateless as well. Their VPC's outbound traffic follows the same default to the preferred GW DPU, the border sends their inbound traffic to the same one, and either GW DPU can translate either direction.
 
 #### 3.11.2 The Gateway Address and the Default Route
 
-Every GW DPU of the group announces the gateway addresses to the border, through a route that holds only while the VPC's tray DPUs are reachable. NICo reserves one address for this, the NAT anchor `192.0.0.8/32`, the IPv4 dummy address of RFC 7600. Core sends the anchor to every tray DPU that carries an FNN VPC at a site whose GW DPUs have a border session, and the VPC's gateway addresses with it. The tray DPU renders a blackhole route for the anchor in the VPC's VRF. When the VPC has a gateway address it exports the anchor into the VPC's EVPN routes under the VPC's own route target, and renders a blackhole route for each gateway /32 that stays on the DPU. A VPC without one keeps the anchor to itself.
+Every GW DPU of the group announces the gateway addresses, and the VPC's public IPs in GW placement, to the border through a route that holds only while the VPC's tray DPUs are reachable. NICo reserves one address for this, the NAT anchor `192.0.0.8/32`, the IPv4 dummy address of RFC 7600. Core sends the anchor to every tray DPU that carries an FNN VPC at a site with GW DPUs, and with it the VPC's gateway addresses and its public IPs in GW placement. The tray DPU renders a blackhole route for the anchor in the VPC's VRF. When the VPC has either kind of address, the DPU exports the anchor into the VPC's EVPN routes under the VPC's own route target, and renders a blackhole route for each of those /32s that stays on the DPU. A VPC without one keeps the anchor to itself.
 
-A GW DPU of the group imports the VPC's target and so learns the anchor from every tray DPU of the VPC. It renders each gateway /32 as a static route with the anchor as its next hop and redistributes it to the border session only. The static route is active only while the anchor resolves, so a GW DPU that can no longer reach any tray DPU of the VPC withdraws the gateway addresses from the border by itself. It stops attracting replies it could not deliver. Next-hop resolution through the default route stays off in the VPC's VRF; with it on, the static route would resolve through the border's default and stay up with no tray DPU behind it. Any other route that covers the anchor does the same, so NICo refuses a VPC prefix, a tenant site prefix, an `internet_routes` entry, a slot address, a `site_fabric_prefixes` entry or a public address that covers it.
+A GW DPU of the group imports the VPC's target and so learns the anchor from every tray DPU of the VPC. It renders each of those /32s as a static route with the anchor as its next hop and redistributes it to the border session only. The static route is active only while the anchor resolves, so a GW DPU that can no longer reach any tray DPU of the VPC withdraws them from the border by itself. It stops attracting replies it could not deliver. Next-hop resolution through the default route stays off in the VPC's VRF; with it on, the static route would resolve through the border's default and stay up with no tray DPU behind it. Any other route that covers the anchor does the same, so NICo refuses a VPC prefix, a tenant site prefix, an `internet_routes` entry, a slot address, a `site_fabric_prefixes` entry or a public address that covers it.
 
-Every VPC uses the same anchor. Each VPC's VRF holds its own copy, and a GW DPU's VRF for a VPC imports only that VPC's own target and its GW route target, so the anchor of another VPC never resolves a GW DPU's static route. A GW DPU never sends a gateway address into EVPN. A VRF has one route map on its export into EVPN, `EXPORT_RT_<vrf>_V4`, which also carries the route targets a routing profile sets per prefix. On a GW DPU that map denies the VPC's gateway addresses in rule 65534, after the route target rules and before the closing permit. A route target rule passes a route on to the next rule, so the deny holds for a route it matched. The GW DPU renders the map for every VPC it carries, also when the routing profile sets no route targets per prefix. The filter is on the VRF's export, so it holds whatever outbound policy the DPU's EVPN session carries.
+Every VPC uses the same anchor. Each VPC's VRF holds its own copy, and a GW DPU's VRF for a VPC imports only that VPC's own target and its GW route target, so the anchor of another VPC never resolves a GW DPU's static route. A GW DPU never sends one of these /32s into EVPN. A VRF has one route map on its export into EVPN, `EXPORT_RT_<vrf>_V4`, which also carries the route targets a routing profile sets per prefix. On a GW DPU that map denies them in rule 65534, after the route target rules and before the closing permit. A route target rule passes a route on to the next rule, so the deny holds for a route it matched. The GW DPU renders the map for every VPC it carries, also when the routing profile sets no route targets per prefix. The filter is on the VRF's export, so it holds whatever outbound policy the DPU's EVPN session carries.
 
 The default route travels the other way. The GW DPU learns `internet_routes` from the border on the slot session and exports them to the tray DPUs. A GW DPU whose border side is down has no default to export, and the tray DPUs stop sending it traffic.
 
 A reply to a translated connection is matched against the connection state on the slot, rewritten, and routed to the instance. It never follows the static route. What follows from the anchor:
 
 - A packet from outside to the gateway address that matches no connection follows the static route to a tray DPU and is dropped there by its local /32.
-- An instance that connects to its own VPC's gateway address is dropped on its own tray DPU.
-- A VPC peered with this one imports the VPC's own route target. It learns the anchor and no route for the gateway addresses, so its replies to a connection that came from a gateway address leave through its own way out. Its own anchor blackhole wins over the learned one, so a packet one of its instances sends to the anchor is dropped on its own tray DPU. Without it, the remote tray DPU would send the packet back in the peered VPC's VNI and the two would pass it between them until its TTL ran out.
+- An instance that connects to a gateway address or a GW-placed public IP of its own VPC is dropped on its own tray DPU.
+- A VPC peered with this one imports the VPC's own route target. It learns the anchor and no route for these addresses, so its replies to a connection that came from a gateway address leave through its own way out. Its own anchor blackhole wins over the learned one, so a packet one of its instances sends to the anchor is dropped on its own tray DPU. Without it, the remote tray DPU would send the packet back in the peered VPC's VNI and the two would pass it between them until its TTL ran out.
 - The border sees a path of one AS for the address, the GW DPU's, with the standby's prepends.
 - The GW DPU holds one multipath group for the anchor over the tray DPUs of the VPC, whatever the number of gateways.
 
 #### 3.11.3 Example
 
-VPC `prod` has two subnets. `10.20.1.0/24` holds the hosts of the running example, and `10.20.2.0/24` holds a batch host, `batch-1`, at `10.20.2.7`. The tenant creates one gateway per subnet:
+VPC `prod` has two subnets. `10.20.1.0/24` holds the other hosts of the running example and leaves through a gateway without an address. `10.20.2.0/24` holds a batch host, `batch-1`, at `10.20.2.7`, whose traffic has to come from one address a partner can allow. The tenant creates:
 
 ```json
 [
   { "vpc_id": "9b1d2f6e-4c1a-4d58-9d0e-3f2a7c5b8e10", "address": "203.0.113.50/32",
-    "source_prefixes": ["10.20.1.0/24"], "metadata": { "name": "acme-egress" } },
-  { "vpc_id": "9b1d2f6e-4c1a-4d58-9d0e-3f2a7c5b8e10", "address": "203.0.113.51/32",
-    "source_prefixes": ["10.20.2.0/24"], "metadata": { "name": "acme-batch" } }
+    "source_prefixes": ["10.20.2.0/24"], "metadata": { "name": "acme-egress" } }
 ]
 ```
 
@@ -547,18 +547,18 @@ VPC `prod` has two subnets. `10.20.1.0/24` holds the hosts of the running exampl
 - `gw-a`, AS 65201. Its internet slot for `prod` is VLAN 3001 with `198.51.100.1/31`, and the border is at `198.51.100.0`.
 - `gw-b`, AS 65202. Its slot is VLAN 3001 with `198.51.100.3/31`, and the border is at `198.51.100.2`.
 
-The border is AS 65001 and originates the default. db-1's DPU is AS 65311 and batch-1's DPU is AS 65312. The ASNs between a tray DPU and a GW DPU depend on the site's fabric. In this example there are three: 65121 for the tray's leaf, 65110 for the spines and 65122 for the GW DPUs' leaf.
+The border is AS 65001 and originates the default. batch-1's DPU is AS 65312. The ASNs between a tray DPU and a GW DPU depend on the site's fabric. In this example there are three: 65121 for the tray's leaf, 65110 for the spines and 65122 for the GW DPUs' leaf.
 
 For `prod`, the hash puts `gw-a` first, so `gw-a` is preferred and `gw-b` is standby. With `gw_standby_prepend = 5`, `gw-b` shows its ASN six times where `gw-a` shows its own once:
 
 | Route, and who holds it | Through `gw-a` | Through `gw-b` |
 |---|---|---|
-| `0.0.0.0/0` on db-1's DPU | `65121 65110 65122 65201 65001` | `65121 65110 65122 65202 65202 65202 65202 65202 65202 65001` |
+| `0.0.0.0/0` on batch-1's DPU | `65121 65110 65122 65201 65001` | `65121 65110 65122 65202 65202 65202 65202 65202 65202 65001` |
 | `203.0.113.50/32` on the border | `65201` | `65202 65202 65202 65202 65202 65202` |
 
-The path to `203.0.113.51/32` on the border looks the same. db-1's DPU installs the default through `gw-a`, and the border sends replies for both gateway addresses to `gw-a`.
+batch-1's DPU installs the default through `gw-a`, and the border sends replies for the gateway address to `gw-a`. db-1's DPU has an internet link for its gateway without an address, so the leaf's default wins there and db-1 never uses the GW DPUs.
 
-A connection from db-1 at `10.20.1.20` to `198.51.100.7:443` goes to `gw-a` over EVPN and leaves the slot as `203.0.113.50` with a translated port. The reply reaches the border, which sends it to `gw-a`, and `gw-a` reverses the translation. A connection from batch-1 takes the same path and leaves as `203.0.113.51`.
+A connection from batch-1 at `10.20.2.7` to `198.51.100.7:443` goes to `gw-a` over EVPN and leaves the slot as `203.0.113.50` with a translated port. The reply reaches the border, which sends it to `gw-a`, and `gw-a` reverses the translation.
 
 `gw-b` renders the following, abridged to the gateways' parts. `gw-a` differs in the slot address, the neighbor and the two prepends.
 
@@ -578,18 +578,15 @@ acl:
   pubip_snat_2024501:
     type: ipv4
     rule:
-      '60000': # source 10.20.1.0/24, tcp: to 203.0.113.50, ports 1024-65535
+      '60000': # source 10.20.2.0/24, tcp: to 203.0.113.50, ports 1024-65535
       '60001': # the same for udp
       '60002': # the same for icmp
-      '60003': # source 10.20.2.0/24, tcp: to 203.0.113.51, ports 1024-65535
-      '60004': # the same for udp
-      '60005': # the same for icmp
 router:
   policy:
     prefix-list:
       GW_SLOT_ROUTE_PREFIX_LIST_2024501:    # permit 0.0.0.0/0 exactly
-      GW_NAT_ADDRESS_PREFIX_LIST_2024501:   # permit 203.0.113.50/32 and 203.0.113.51/32
-      GW_BORDER_PREFIX_LIST_2024501:        # the same two /32s
+      GW_NAT_ADDRESS_PREFIX_LIST_2024501:   # permit 203.0.113.50/32
+      GW_BORDER_PREFIX_LIST_2024501:        # the same /32
     route-map:
       gw_from_border_2024501:   # permit GW_SLOT_ROUTE_PREFIX_LIST_2024501, tag 65104, prepend 65202 five times
       gw_to_border_2024501:     # permit GW_BORDER_PREFIX_LIST_2024501, prepend 65202 five times
@@ -603,7 +600,6 @@ vrf:
     router:
       static:
         203.0.113.50/32:                 # via 192.0.0.8
-        203.0.113.51/32:                 # via 192.0.0.8
       bgp:
         address-family:
           ipv4-unicast:
@@ -627,7 +623,7 @@ vrf:
                     route-map: gw_to_border_2024501
 ```
 
-Every tray DPU of `prod` renders the anchor, the two addresses and a static redistribution that lets only the anchor out:
+Every tray DPU of `prod` renders the anchor, the gateway address and a static redistribution that lets only the anchor out:
 
 ```yaml
 router:
@@ -642,7 +638,6 @@ vrf:
       static:
         192.0.0.8/32:                    # blackhole, exported into EVPN
         203.0.113.50/32:                 # blackhole, stays on this DPU
-        203.0.113.51/32:                 # blackhole, stays on this DPU
       bgp:
         address-family:
           ipv4-unicast:
@@ -767,7 +762,7 @@ Each step is one or more pull requests. Each pull request touches at most two of
 - **The health check as a probe.** It targets only the backend's own address in the VPC and the configured port, from the instance's gateway address.
 - **Overlapping VPCs.** Port translation for two VPCs with overlapping address space is never placed on one DPU, and the refusal never names the other VPC, which may belong to another tenant.
 - **The gateway address.** It never enters EVPN: the tray DPUs keep their /32 to themselves and the GW DPUs drop it from the VRF's export into EVPN. The tray DPUs export only the anchor, which carries no traffic, so a VPC that imports this VPC's routes learns no route for the address. Every FNN VPC at the site drops the anchor on its own tray DPUs, so an instance cannot make two DPUs pass a packet to it back and forth. Toward the border a GW DPU announces only the gateway addresses of the slot's VPC, and from the border it accepts only its `internet_routes`.
-- **GW DPUs.** They host no tenant. A VPC on a GW DPU imports and exports only its own route target and, at a site with `[gw_route_target]`, its GW route target.
+- **GW DPUs.** They host no tenant. A VPC on a GW DPU imports its own route target and its GW route target, and exports only under the GW route target.
 
 ### 4.2 Observability
 
@@ -807,7 +802,7 @@ Per load balancer: the state, the message, and per backend the health and the DP
 20. A link loss on the preferred GW DPU moves traffic without waiting for a timer. A neighbor that stops answering with its link up moves it when the BGP hold time ends, or when BFD reports the neighbor down.
 21. At a site with GW DPUs, a VPC prefix, a tenant site prefix or a public address that covers `192.0.0.8` is refused, Core refuses to start with an `internet_routes` entry, a slot address or a `site_fabric_prefixes` entry that covers it, and a NAT gateway with an address in a VPC that is not FNN is refused.
 23. A gateway lists the GW DPUs that announce its address. With every border session of the group down it stays `ready` with an empty list, and the list fills again as the sessions return.
-24. In a VPC with a gateway with an address, a create without one is refused, and the other way round.
+24. A gateway with an address whose source prefixes hold a load balancer backend is refused, and so is a backend inside such a gateway's prefixes. Gateways of both kinds on separate prefixes of one VPC both work: an instance under the one without an address leaves through its link, and an instance under the other through the GW DPUs.
 22. In a VPC peered with a VPC that has a NAT gateway, a ping from an instance to `192.0.0.8` is dropped on the instance's own tray DPU and does not appear on any other DPU.
 
 ## 5. Alternatives Considered
