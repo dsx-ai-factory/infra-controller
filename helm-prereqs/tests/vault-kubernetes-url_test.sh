@@ -16,6 +16,7 @@ configure_script="$(
 # Kubernetes or Vault. Stop after the auth configuration, before AppRole writes.
 stubs='cat() { printf "test-token\n"; }
 sed() { :; }
+touch() { :; }
 sleep() { exit 1; }
 wget() {
     for arg; do :; done
