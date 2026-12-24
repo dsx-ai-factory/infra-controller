@@ -687,6 +687,8 @@ pub struct PartitionProcessingContext {
     unknown_partition_addition_operations: HashMap<u32, NmxcPartitionOperation>,
     /// Pending NMX-C `Create` for tray default partitions (key: GPU `slot_id`), merged after scanning hosts.
     pending_tray_partition_creates_by_slot: HashMap<i32, NmxcPartitionOperation>,
+    /// Observations of hosts without an instance, written best-effort after the pass's own.
+    idle_host_observations: HashMap<HostMachineId, MachineNvLinkStatusObservation>,
 }
 
 fn nmx_c_partition_id_string(pi: &PartitionInfo) -> String {
@@ -905,6 +907,7 @@ impl PartitionProcessingContext {
             unknown_partition_removal_operations: HashMap::new(),
             unknown_partition_addition_operations: HashMap::new(),
             pending_tray_partition_creates_by_slot: HashMap::new(),
+            idle_host_observations: HashMap::new(),
         }
     }
 
@@ -1135,6 +1138,66 @@ impl PartitionProcessingContext {
         MachineNvLinkStatusObservation {
             observed_at: Utc::now(),
             nvlink_gpus,
+        }
+    }
+
+    /// Queue a `Remove` for each tracked physical partition that NMX-C lists with no GPUs.
+    ///
+    /// A `Remove` is otherwise only queued while processing a GPU that is in the partition. If the
+    /// last GPUs left some other way, such as an NMX-C update that took effect but was reported
+    /// as failed, nothing maps to the partition any more and its row would stay forever. A
+    /// partition that another operation of this pass updates or removes is left to that operation.
+    fn enqueue_removal_of_empty_partitions(&mut self) {
+        let targeted: HashSet<u32> =
+            self.nmx_c_operations
+                .values()
+                .flatten()
+                .filter_map(|operation| match operation.operation_type {
+                    NmxcPartitionOperationType::Update(id)
+                    | NmxcPartitionOperationType::Remove(id) => Some(id),
+                    _ => None,
+                })
+                .collect();
+        let mut empty: Vec<(u32, &NvlPartition)> = self
+            .db_nvl_partitions
+            .iter()
+            .filter(|(nmx_c_id, _)| !targeted.contains(nmx_c_id))
+            .filter(|(nmx_c_id, _)| {
+                self.nmx_c_partitions
+                    .get(&libnmxc::nmxc_model::PartitionId {
+                        partition_id: **nmx_c_id,
+                    })
+                    .is_some_and(|partition| partition.gpu_uid_list.is_empty())
+            })
+            .map(|(nmx_c_id, partition)| (*nmx_c_id, partition))
+            .collect();
+        empty.sort_by_key(|(nmx_c_id, _)| *nmx_c_id);
+        let operations: Vec<(NvLinkLogicalPartitionId, NmxcPartitionOperation)> = empty
+            .into_iter()
+            .map(|(nmx_c_id, partition)| {
+                tracing::info!(
+                    nvlink_partition_id = %partition.id,
+                    nmx_c_partition_id = nmx_c_id,
+                    "Removing physical partition that NMX-C lists with no GPUs"
+                );
+                (
+                    partition.logical_partition_id.unwrap_or_default(),
+                    NmxcPartitionOperation {
+                        domain_uuid: Some(partition.domain_uuid),
+                        operation_type: NmxcPartitionOperationType::Remove(nmx_c_id),
+                        gpu_uids: vec![],
+                        name: partition.name.clone().into(),
+                        db_partition_id: Some(partition.id),
+                        multicast_groups_limit: None,
+                    },
+                )
+            })
+            .collect();
+        for (logical_partition_id, operation) in operations {
+            self.nmx_c_operations
+                .entry(logical_partition_id)
+                .or_default()
+                .push(operation);
         }
     }
 
@@ -3237,6 +3300,11 @@ impl NvlPartitionMonitor {
             &self.instrumentation,
         );
 
+        self.record_idle_host_nvlink_status_observations(std::mem::take(
+            &mut partition_processing_context.idle_host_observations,
+        ))
+        .await;
+
         let nmx_c_operations = partition_processing_context.nmx_c_operations;
 
         if !nmx_c_operations.is_empty() {
@@ -3598,6 +3666,14 @@ impl NvlPartitionMonitor {
                 // For machines with no instance, check if machine is in admin network and any cleanup is required
                 self.check_machine_and_handle_gpu_removals(mh, partition_ctx, GpuRemovalMode::Idle)
                     .ok();
+                // Report where NMX-C has the GPUs now, so an observation left from the released
+                // instance does not keep showing them in its tenant partition.
+                if mh.host_snapshot.status.nvlink_info.is_some() {
+                    let observation = partition_ctx.isolated_host_observation(mh);
+                    partition_ctx
+                        .idle_host_observations
+                        .insert(mh.host_snapshot.id, observation);
+                }
                 continue;
             };
             metrics.num_instances_scanned += 1;
@@ -3923,6 +3999,8 @@ impl NvlPartitionMonitor {
 
         metrics.num_machine_nvl_status_updates = machine_gpu_statuses.len();
 
+        partition_ctx.enqueue_removal_of_empty_partitions();
+
         // Add all default partition removals to the normal list so they get executed.
         for operations in partition_ctx.unknown_partition_removal_operations.values() {
             for operation in operations {
@@ -4223,6 +4301,39 @@ impl NvlPartitionMonitor {
             ))
         })?;
         Ok(())
+    }
+
+    /// Records where NMX-C has the GPUs of hosts without an instance, so an observation left from
+    /// a released instance stops reporting them in a tenant partition. Best effort: a host that
+    /// is gone or whose stored observation is newer must not block reconciliation.
+    async fn record_idle_host_nvlink_status_observations(
+        &self,
+        observations: HashMap<HostMachineId, MachineNvLinkStatusObservation>,
+    ) {
+        if observations.is_empty() {
+            return;
+        }
+        let result: NvLinkManagerResult<()> = async {
+            let mut txn = self.db_pool.txn_begin().await?;
+            for (machine_id, observation) in &observations {
+                if let db::ConditionalWrite::NotApplied(reason) =
+                    db::machine::update_nvlink_status_observation(
+                        &mut txn,
+                        &(*machine_id).into(),
+                        observation,
+                    )
+                    .await?
+                {
+                    tracing::debug!(%machine_id, ?reason, "Idle host NVLink observation not applied");
+                }
+            }
+            txn.commit().await?;
+            Ok(())
+        }
+        .await;
+        if let Err(error) = result {
+            tracing::warn!(%error, "Failed to record NVLink observations of hosts without an instance");
+        }
     }
 
     async fn execute_nmx_c_operations(
@@ -5688,6 +5799,68 @@ mod nmxc_operation_tests {
     use carbide_instrument::testing::{MetricsCapture, capture_logs};
 
     use super::*;
+
+    /// A tracked partition that NMX-C lists with no GPUs is removed, unless another operation of
+    /// the pass already updates it. Partitions with members and partitions NMX-C does not list
+    /// are not touched here.
+    #[test]
+    fn empty_tracked_partitions_are_queued_for_removal() {
+        let logical_partition_id = NvLinkLogicalPartitionId::from(uuid::Uuid::from_u128(0x40));
+        let domain_uuid = NvLinkFabricId::from(uuid::Uuid::from_u128(9));
+        let now = chrono::Utc::now();
+        let row = |nmx_c_id: i32| NvlPartition {
+            id: NvLinkPartitionId::new(),
+            nmx_c_partition_id: nmx_c_id,
+            domain_uuid,
+            name: NvlPartitionName::try_from(format!("row-{nmx_c_id}")).unwrap(),
+            created: now,
+            updated: now,
+            deleted: None,
+            logical_partition_id: Some(logical_partition_id),
+            multicast_groups_limit: None,
+        };
+        let listed = |id: u32, gpus: Vec<u64>| PartitionInfo {
+            partition_id: Some(libnmxc::nmxc_model::PartitionId { partition_id: id }),
+            name: format!("nmx-{id}"),
+            gpu_uid_list: gpus,
+            ..Default::default()
+        };
+        let rows = vec![row(1), row(2), row(3), row(4)];
+        let empty_row_id = rows[0].id;
+        let mut ctx = PartitionProcessingContext::new(
+            // 1: empty; 2: has members; 3: empty but updated this pass; 4: not listed.
+            vec![listed(1, vec![]), listed(2, vec![0xa1]), listed(3, vec![])],
+            &[],
+            rows,
+            HashMap::new(),
+        );
+        ctx.nmx_c_operations.insert(
+            logical_partition_id,
+            vec![NmxcPartitionOperation {
+                domain_uuid: Some(domain_uuid),
+                operation_type: NmxcPartitionOperationType::Update(3),
+                gpu_uids: vec![0xb2],
+                name: "row-3".to_string(),
+                db_partition_id: None,
+                multicast_groups_limit: None,
+            }],
+        );
+
+        ctx.enqueue_removal_of_empty_partitions();
+
+        let queued: Vec<_> = ctx.nmx_c_operations[&logical_partition_id]
+            .iter()
+            .map(|op| match op.operation_type {
+                NmxcPartitionOperationType::Update(id) => ("update", id, op.db_partition_id),
+                NmxcPartitionOperationType::Remove(id) => ("remove", id, op.db_partition_id),
+                _ => ("other", 0, None),
+            })
+            .collect();
+        assert_eq!(
+            queued,
+            vec![("update", 3, None), ("remove", 1, Some(empty_row_id))]
+        );
+    }
 
     #[test]
     fn fatal_default_partition_delete_is_recorded_before_it_propagates() {
