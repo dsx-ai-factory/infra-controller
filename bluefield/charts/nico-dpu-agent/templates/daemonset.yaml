@@ -88,7 +88,6 @@ spec:
           {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
-      dnsPolicy: ClusterFirst
       {{- /* No container in this pod calls the Kubernetes API, so the default
              service-account token is not mounted. The token's mount point,
              /var/run/secrets/kubernetes.io/serviceaccount, would land inside
@@ -167,6 +166,7 @@ spec:
             - "--agent-platform-type=containerized"
             - "--dhcp-grpc-server=http://{{ include "nico-dpu-agent.serviceHost" (dict "context" . "name" .Values.dhcp_server.service_name) }}:10079"
             - "--fmds-grpc-server=http://{{ include "nico-dpu-agent.serviceHost" (dict "context" . "name" .Values.fmds.service_name) }}:50052"
+            - "--roce-qos-socket={{ .Values.roce_qos.socket_path }}"
             {{- if not (empty .Values.dhcp_server.interface_prepend) }}
             - "--dhcp-server-interface-prepend={{ .Values.dhcp_server.interface_prepend }}"
             {{ end }}
@@ -247,6 +247,9 @@ spec:
             - name: host-grpc-socket-dir
               mountPath: /var/run/dpf/weave/grpc
               readOnly: true
+            {{- /* Unix socket to the hostNetwork roce-qos helper (mlnx_qos). */}}
+            - name: roce-qos-socket
+              mountPath: {{ .Values.roce_qos.socket_dir }}
             {{- if .Values.xplaneMaintenance.enabled }}
             - name: xplane-socket-dir
               mountPath: /var/run/xplane
@@ -353,6 +356,10 @@ spec:
         - name: host-grpc-socket-dir
           hostPath:
             path: /var/run/dpf/weave/grpc
+            type: DirectoryOrCreate
+        - name: roce-qos-socket
+          hostPath:
+            path: {{ .Values.roce_qos.socket_dir }}
             type: DirectoryOrCreate
         {{- if .Values.xplaneMaintenance.enabled }}
         - name: xplane-socket-dir

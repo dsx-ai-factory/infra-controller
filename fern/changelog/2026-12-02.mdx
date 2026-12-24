@@ -1,0 +1,17 @@
+---
+tags: ["unreleased", "rest-api", "networking"]
+---
+
+## Upcoming: Interface `roceConfig` for RoCE runtime QoS
+
+Instance Interfaces now accept an optional `roceConfig` object
+(`trustMode`, `pfcPriorities`) on
+[Instance create](api:POST/v2/org/:org/nico/instance) and
+[Instance update](api:PATCH/v2/org/:org/nico/instance/:instanceId).
+
+NICo validates and stores the settings and applies them to the DPU's
+`p0` uplink. This release does not support `p1`. Interfaces that share
+an uplink must use the same `trustMode` and `pfcPriorities`.
+`roceConfig` is allowed on Subnet, VPC Prefix, and VPC selection
+Interfaces. In the DPF chart deployment, a dedicated hostNetwork helper
+runs `mlnx_qos`.

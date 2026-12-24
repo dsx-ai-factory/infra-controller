@@ -85,6 +85,40 @@ tests:
               path: /custom/cert/dir
               type: DirectoryOrCreate
 
+  - it: should dial the roce-qos helper over a hostPath unix socket without hostNetwork
+    set:
+      image:
+        repository: test
+        tag: test
+    asserts:
+      - notExists:
+          path: spec.template.spec.hostNetwork
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--roce-qos-socket=/var/run/nico/roce-qos/apply.sock"
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: roce-qos-socket
+            mountPath: /var/run/nico/roce-qos
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: roce-qos-socket
+            hostPath:
+              path: /var/run/nico/roce-qos
+              type: DirectoryOrCreate
+      - notContains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: host-usr-sbin
+          any: true
+      - notContains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: host-lib
+          any: true
+
   - it: should run the LLDP snapshot sidecar with read-only host runtime access
     set:
       image:

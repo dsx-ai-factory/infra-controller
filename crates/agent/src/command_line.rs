@@ -64,6 +64,12 @@ pub enum AgentCommand {
     #[clap(about = "Continuously publish host LLDP snapshots for a containerized agent")]
     SidecarMode,
 
+    #[clap(
+        about = "Apply RoCE uplink QoS via hostNetwork helper (mlnx_qos). Used by the \
+                 nico-roce-qos DaemonSet; the agent dials this helper over a unix socket."
+    )]
+    RoceQosMode(RoceQosModeOptions),
+
     #[clap(about = "One-off network monitor")]
     Network(NetworkOptions),
 
@@ -91,6 +97,13 @@ fn parse_bootstrap_ca_url(value: &str) -> Result<Url, String> {
 pub enum InitContainerBootstrapCaSource {
     LegacyDownload,
     Mounted,
+}
+
+#[derive(Parser, Debug)]
+pub struct RoceQosModeOptions {
+    /// Unix socket path the helper listens on for agent apply requests.
+    #[clap(long, default_value = "/var/run/nico/roce-qos/apply.sock")]
+    pub socket_path: PathBuf,
 }
 
 #[derive(Parser, Debug)]
@@ -330,6 +343,12 @@ pub struct RunOptions {
                 When set, the agent sends config updates via gRPC instead of writing files directly."
     )]
     pub dhcp_grpc_server: Option<String>,
+    #[clap(
+        long,
+        help = "Unix socket path of the hostNetwork RoCE QoS helper (roce-qos-mode). \
+                When set, the agent dials that helper instead of running mlnx_qos locally."
+    )]
+    pub roce_qos_socket: Option<PathBuf>,
     #[clap(
         long,
         help = "gRPC address of the external FMDS service (e.g. http://localhost:50052). \
