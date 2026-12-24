@@ -60,6 +60,7 @@ pub mod expected_rack;
 pub mod expected_rack_group;
 pub mod expected_switch;
 pub mod extension_service;
+pub mod external_validation;
 pub mod firmware;
 pub mod firmware_baseline;
 pub mod hardware_dispatch;
