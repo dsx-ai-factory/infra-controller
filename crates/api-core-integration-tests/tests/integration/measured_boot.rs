@@ -123,6 +123,52 @@ async fn test_discover_machine_key_pub_key_does_not_match_cert_returns_error(poo
 }
 
 #[sqlx_test]
+async fn discovery_checks_the_ak_name_before_issuing_a_challenge(pool: PgPool) -> eyre::Result<()> {
+    let mut attestation = TEST_TPM.attestation(PCR_COUNT);
+    let host_config = ManagedHostConfig {
+        tpm_ek_cert: TpmEkCertificate::from(TEST_TPM.ek_cert().to_vec()),
+        ..ManagedHostConfig::default()
+    };
+    let env = attestation_env(pool, true).await;
+    let key_info = rpc::machine_discovery::AttestKeyInfo {
+        ek_pub: attestation.ek_public().to_vec(),
+        ak_pub: attestation.ak_public().to_vec(),
+        ak_name: attestation.ak_name().as_ref().to_vec(),
+    };
+    let request = DiscoveryNetwork::new(&env)
+        .await
+        .host_request(host_config, Some(key_info))
+        .await;
+    let mut invalid_request = request.clone();
+    let Some(rpc::DiscoveryData::Info(info)) = &mut invalid_request.discovery_data else {
+        panic!("a host discovery request should contain discovery info");
+    };
+    info.attest_key_info
+        .as_mut()
+        .expect("the request should contain the supplied attestation key")
+        .ak_name
+        .clear();
+
+    let error = env
+        .api()
+        .discover_machine(Request::new(invalid_request))
+        .await
+        .expect_err("an empty AK Name should be rejected");
+    assert_eq!(error.code(), Code::InvalidArgument);
+    assert_eq!(error.message(), "invalid SHA-256 TPM object name");
+
+    let challenge = env
+        .api()
+        .discover_machine(Request::new(request))
+        .await?
+        .into_inner()
+        .attest_key_challenge
+        .expect("a valid AK Name should receive a challenge");
+    attestation.activate(&challenge.cred_blob, &challenge.encrypted_secret)?;
+    Ok(())
+}
+
+#[sqlx_test]
 async fn approved_quote_receives_a_certificate(pool: PgPool) -> eyre::Result<()> {
     check_certificate_decision(pool, true, true).await
 }

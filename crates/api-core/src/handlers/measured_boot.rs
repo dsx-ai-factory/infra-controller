@@ -19,8 +19,11 @@ use ::rpc::protos::measured_boot as pb;
 use ::rpc::{forge as rpc_forge, machine_discovery as rpc_md};
 use carbide_uuid::machine::MachineId;
 use db::attestation::secret_ak_pub;
+use rsa::pkcs8::EncodePublicKey;
+use rustls_pki_types::SubjectPublicKeyInfoDer;
 use sqlx::PgConnection;
 use tonic::{Request, Response, Status};
+use tpm::{Credential, EncryptedCredential, TpmName};
 
 use crate::api::Api;
 use crate::measured_boot::rpc::{bundle, journal, machine, profile, report, site};
@@ -44,17 +47,31 @@ pub(super) async fn create_attest_key_bind_challenge(
         .into());
     }
 
-    // generate a secret/credential
-    let secret_bytes: [u8; 32] = rand::random();
+    let ak_name = TpmName::try_from(attest_key_info.ak_name.as_slice())
+        .map_err(|error| Status::invalid_argument(error.to_string()))?;
+    let ek_der = ek_pub_rsa.to_public_key_der().map_err(|error| {
+        CarbideError::AttestBindKeyError(format!("could not encode EK public key: {error}"))
+    })?;
+    let credential = Credential::generate().map_err(|error| {
+        CarbideError::AttestBindKeyError(format!("could not generate TPM credential: {error}"))
+    })?;
+    let EncryptedCredential {
+        cred_blob,
+        encrypted_secret,
+    } = tpm::make_credential(
+        &SubjectPublicKeyInfoDer::from(ek_der.as_bytes()),
+        &ak_name,
+        &credential,
+    )
+    .map_err(|error| {
+        CarbideError::AttestBindKeyError(format!("could not encrypt TPM credential: {error}"))
+    })?;
 
-    let (cli_cred_blob, cli_secret) =
-        attest::measured_boot::cli_make_cred(ek_pub_rsa, &attest_key_info.ak_name, &secret_bytes)?;
-
-    secret_ak_pub::insert(txn, &Vec::from(secret_bytes), &attest_key_info.ak_pub).await?;
+    secret_ak_pub::insert(txn, credential.as_bytes(), &attest_key_info.ak_pub).await?;
 
     Ok(rpc_forge::AttestKeyBindChallenge {
-        cred_blob: cli_cred_blob,
-        encrypted_secret: cli_secret,
+        cred_blob,
+        encrypted_secret,
     })
 }
 
