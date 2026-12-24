@@ -17,9 +17,10 @@ use crate::NvLinkDomainStateHandlerContext;
 pub(crate) async fn handle_discovering(
     txn: &mut PgConnection,
     state: &mut NvLinkDomainSnapshot,
-    _ctx: &mut StateHandlerContext<'_, NvLinkDomainStateHandlerContext>,
+    ctx: &mut StateHandlerContext<'_, NvLinkDomainStateHandlerContext>,
 ) -> Result<StateHandlerOutcome<NvLinkDomainState>, StateHandlerError> {
-    let members = members::resolve_domain_members(txn, &state.domain).await?;
+    let members =
+        members::resolve_domain_members(txn, &state.domain, ctx.services.member_source).await?;
     if members.is_empty() {
         return Ok(StateHandlerOutcome::wait(
             "waiting for declared domain members".into(),

@@ -156,6 +156,7 @@ async fn expected_domain_api_lifecycle(pool: sqlx::PgPool) {
             nvos_update_manager: None,
             component_manager: None,
             switch_mtls_services: Vec::new(),
+            member_source: Default::default(),
         }))
         .state_handler(Arc::new(NvLinkDomainStateHandler))
         .build_for_manual_iterations(CancellationToken::new())

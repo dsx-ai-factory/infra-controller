@@ -71,6 +71,7 @@ use model::network_security_group::{
     NetworkSecurityGroupRuleNet, NetworkSecurityGroupRuleProtocol,
 };
 use model::network_segment::NetworkDefinition;
+use model::nvlink_domain::NvLinkDomainMemberSource;
 use model::resource_pool::define::ResourcePoolConfig;
 use model::tenant::identity_config::SigningAlgorithm;
 pub use model::vpc::{PrefixFilterPolicyEntry, PrefixRouteTargetConfig, RouteTargetConfig};
@@ -672,6 +673,10 @@ pub struct CarbideConfig {
     /// Create a default NVLink Domain for each expected rack group that has no Domain.
     #[serde(default = "default_to_true")]
     pub managed_domain: bool,
+
+    /// The inventory NVLink Domain members are matched against to find their trays.
+    #[serde(default)]
+    pub nvlink_domain_member_source: NvLinkDomainMemberSource,
 
     /// NVLink Domain controller scheduling, independent of the Rack controller.
     #[serde(default)]
@@ -6134,6 +6139,26 @@ path = "credentials.yaml"
     }
 
     #[test]
+    fn nvlink_domain_member_source_defaults_to_actual_and_parses_helm_values() {
+        scenarios!(
+            run = |patch| Figment::new()
+                .merge(Toml::file(format!("{TEST_DATA_DIR}/min_config.toml")))
+                .merge(Toml::string(patch))
+                .extract::<CarbideConfig>()
+                .map(|config| config.nvlink_domain_member_source)
+                .map_err(Box::new);
+            "values the Helm chart renders" {
+                "" => Yields(NvLinkDomainMemberSource::Actual),
+                r#"nvlink_domain_member_source = "actual""# => Yields(NvLinkDomainMemberSource::Actual),
+                r#"nvlink_domain_member_source = "expected""# => Yields(NvLinkDomainMemberSource::Expected),
+            }
+            "unknown source" {
+                r#"nvlink_domain_member_source = "physical""# => Fails,
+            }
+        );
+    }
+
+    #[test]
     fn site_prefix_isolation_limit_defaults_and_bounds() {
         scenarios!(
             run = |patch| Figment::new()
@@ -8181,6 +8206,10 @@ path = "credentials.yaml"
             ("{{ .Values.rms.enforceTls }}", "true"),
             ("{{ $nvlinkEnabled }}", "true"),
             ("{{ .Values.managedDomain }}", "true"),
+            (
+                "{{ .Values.nvlinkDomainMemberSource | quote }}",
+                r#""actual""#,
+            ),
             (
                 r#"{{ .Values.bmcProxy.address | default (printf "nico-bmc-proxy.%s.svc.cluster.local:1079" (include "nico-api.namespace" .)) }}"#,
                 "nico-bmc-proxy.nico-system.svc.cluster.local:1079",

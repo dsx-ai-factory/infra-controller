@@ -263,6 +263,13 @@ certificate:
 ## Domain with custom ones.
 managedDomain: true
 
+## How a declared NVLink Domain position finds its tray, rendered as
+## nvlink_domain_member_source in the base configuration; a value in the site
+## configuration takes precedence. actual matches the slot number each tray
+## reports. expected matches the slot_id label of expected machines and
+## switches, then the tray with the same BMC MAC address.
+nvlinkDomainMemberSource: actual
+
 ## NVLink partitioning. When nvlink.enabled is set, it is rendered as
 ## nvlink_config.enabled in the base configuration; a value in the site
 ## configuration takes precedence. When it is unset, nico-api's default (false)

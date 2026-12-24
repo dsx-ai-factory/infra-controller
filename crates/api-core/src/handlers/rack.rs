@@ -674,13 +674,11 @@ pub(crate) async fn terminate_rack_maintenance(
         .await
         .map_err(CarbideError::from)?;
     }
-    let member_racks =
-        db::nvlink_domain::members::resolve_domain_members(txn.as_mut(), &domain.domain)
-            .await
-            .map_err(CarbideError::from)?
-            .into_iter()
-            .map(|member| member.rack_id)
-            .collect::<std::collections::BTreeSet<_>>();
+    // Token cleanup needs only the declared racks. Reading tray inventory here
+    // would let an unresolvable member block the termination request.
+    let member_racks = db::nvlink_domain::members::declared_rack_ids(txn.as_mut(), &domain.domain)
+        .await
+        .map_err(CarbideError::from)?;
     txn.commit().await?;
 
     // The database request is durable before external credential cleanup. The

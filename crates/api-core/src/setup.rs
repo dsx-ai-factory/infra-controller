@@ -2877,6 +2877,7 @@ async fn initialize_and_start_controllers<'a>(
                 .switch_state_controller
                 .switch_mtls_services
                 .clone(),
+            member_source: carbide_config.nvlink_domain_member_source,
         }))
         .per_object_state_metrics(per_object_state_recorder("nvlink_domain"))
         .iteration_config((&carbide_config.nvlink_domain_state_controller.controller).into())
@@ -2956,6 +2957,7 @@ async fn initialize_and_start_controllers<'a>(
         host_health: carbide_config.host_health,
         component_manager: api_service.component_manager.clone().map(Arc::new),
         work_lock_manager_handle: work_lock_manager_handle.clone(),
+        domain_member_source: carbide_config.nvlink_domain_member_source,
     })
     .start(join_set, cancel_token.clone())?;
 

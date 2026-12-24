@@ -96,6 +96,13 @@ Member discovery runs asynchronously in the controller. A successful create
 response does not confirm that members have been found or physical NVLink
 connectivity has been validated.
 
+By default, a position's tray is the one that reports that slot number in the
+rack. When Core's `nvlink_domain_member_source` is `expected`, it is instead the
+expected machine or switch in the rack whose `slotId` equals the slot index,
+followed to the tray with the same BMC MAC address. Give every expected Compute
+and Switch tray in the rack a distinct `slotId` for its type. See
+[Domain member source](https://github.com/dsx-ai-factory/infra-controller/blob/main/crates/api-core/src/cfg/README.md#domain-member-source).
+
 While a declaration references a group, the group's `racks` field cannot change
 and the group cannot be deleted. These restrictions remain while deletion is
 pending. Core also blocks site-wide RackGroup replacement or deletion while any

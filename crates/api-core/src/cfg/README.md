@@ -99,6 +99,7 @@ compatibility parsing does not restore their former behavior.
 | `dpa_interface_state_controller` | `DpaInterfaceStateControllerConfig` | *(see below)* | `networking` | DPA interface state controller timing. |
 | `rack_state_controller` | `RackStateControllerConfig` | *(see below)* | `hardware` | Rack state controller timing, optional automatic rack firmware and switch NVOS updates, and primary-switch mTLS service selection. |
 | `managed_domain` | `bool` | `true` | `hardware` | Create a default NVLink Domain for eligible expected rack groups. The nico-api Helm chart renders it from `managedDomain`, which defaults to `true`. Changes require a Core restart. See [NVLink Domain controller settings](#nvlinkdomainstatecontrollerconfig). |
+| `nvlink_domain_member_source` | `string` | `"actual"` | `hardware` | How a declared NVLink Domain position finds its tray: `actual` or `expected`. The nico-api Helm chart renders it from `nvlinkDomainMemberSource`, which defaults to `actual`. Changes require a Core restart. See [Domain member source](#domain-member-source). |
 | `nvlink_domain_state_controller` | `NvLinkDomainStateControllerConfig` | *(see below)* | `hardware` | NVLink Domain state controller timing, configured independently of the Rack controller. |
 | `power_shelf_state_controller` | `PowerShelfStateControllerConfig` | *(see below)* | `hardware` | Power shelf state controller timing and optional rack firmware reprovisioning. |
 | `switch_state_controller` | `SwitchStateControllerConfig` | *(see below)* | `hardware` | Switch state controller timing and per-switch mTLS service selection. |
@@ -974,6 +975,17 @@ With the top-level `managed_domain` key set to `true`, Core creates a default NV
 - **After deletion:** After the group's last Domain finishes deletion, the next pass creates a new default Domain. Set `managed_domain` to `false` before replacing a default Domain with custom ones. Neither deletion nor termination waits for submitted backend jobs, and a replacement Domain can submit jobs to the same racks while they run. Let the running backend jobs finish before any replacement Domain, default or declared, starts on those racks, including after termination leaves a Domain in `Error`.
 - **Disabling:** Setting `managed_domain` to `false` stops only default Domain creation. It does not delete any Domain or prevent declaring one.
 - **Startup:** Core reads the setting at startup. Changes require a Core restart.
+
+#### Domain member source
+
+The top-level `nvlink_domain_member_source` key selects how each declared position (`rack_index`, `slot_index`, component type) finds its tray. In both modes the rack group maps `rack_index` to a rack ID, and the tray's identity and state come from actual inventory.
+
+- **`actual` (default):** The Compute host or Switch in that rack whose reported slot number equals `slot_index`.
+- **`expected`:** The expected machine or switch in that rack whose `slot_id` label equals `slot_index`, then the discovered host or switch with the same BMC MAC address. The tray's reported rack and slot are not used, so expected inventory can place trays that report the same slot, such as racks combined into one virtual rack.
+
+In both modes, a position with no tray is undiscovered, and a position claimed by more than one tray of the type keeps the Domain from resolving. With `expected`, an expected machine or switch without a `slot_id` label is not placed, and a `slot_id` that is not a non-negative integer keeps every Domain with a position of that type in the rack from resolving. Maintenance termination reads only the declared racks, so it is accepted even when a Domain's members do not resolve.
+
+Core reads the setting at startup, and changes require a Core restart. Changing it can change which trays existing Domains contain.
 
 ### `SpdmStateControllerConfig`
 
