@@ -54,6 +54,11 @@ reserve_first = 5
 [host_health]
 hardware_health_reports = "MonitorOnly"
 
+# DPF provisions DPUs through a Kubernetes cluster (it needs a kubeconfig), and
+# DPF is on by default. There is no cluster in this setup, so turn it off.
+[dpf]
+enabled = false
+
 [firmware_global]
 autoupdate = true
 
