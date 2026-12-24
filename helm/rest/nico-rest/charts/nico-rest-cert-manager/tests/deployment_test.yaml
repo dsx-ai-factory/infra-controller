@@ -171,3 +171,80 @@ tests:
       - lengthEqual:
           path: spec.template.spec.containers[0].volumeMounts
           count: 2
+
+  - it: sets GOMEMLIMIT to 85 percent of the memory limit
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: GOMEMLIMIT
+            value: 217MiB
+
+  - it: renders an extraEnv GOMEMLIMIT once in place of the derived value
+    set:
+      extraEnv:
+        GOMEMLIMIT: "off"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: GOMEMLIMIT
+            value: "off"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: GOMEMLIMIT
+          any: true
+          count: 1
+
+  # An unquoted off in a values file reaches the chart as this boolean.
+  - it: rejects an extraEnv GOMEMLIMIT that is not a string
+    set:
+      extraEnv:
+        GOMEMLIMIT: false
+    asserts:
+      - failedTemplate:
+          errorMessage: extraEnv.GOMEMLIMIT must be a quoted string, for example "1500MiB" or "off"
+
+  - it: derives GOMEMLIMIT from a limit in Gi when the extraEnv GOMEMLIMIT is null
+    set:
+      resources:
+        limits:
+          memory: 1Gi
+      extraEnv:
+        GOMEMLIMIT: null
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: GOMEMLIMIT
+            value: 870MiB
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: GOMEMLIMIT
+          any: true
+          count: 1
+
+  - it: sets no GOMEMLIMIT for a fractional memory limit
+    set:
+      resources:
+        limits:
+          memory: 1.5Gi
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: GOMEMLIMIT
+          any: true
+
+  - it: sets no GOMEMLIMIT without a memory limit
+    set:
+      resources:
+        limits: null
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: GOMEMLIMIT
+          any: true

@@ -98,12 +98,26 @@ spec:
               value: {{ include "nico-rest-site-manager.allowedIdentities" . | fromYamlArray | join "," | quote }}
             - name: SITE_AUTH_CLIENT_CA_FILE
               value: {{ $clientCaFile | quote }}
-          {{- with .Values.extraEnv }}
-            {{- range $k, $v := . }}
+            {{- $extraEnv := .Values.extraEnv | default dict }}
+            {{- /* A null GOMEMLIMIT counts as unset. */}}
+            {{- if kindIs "invalid" (get $extraEnv "GOMEMLIMIT") }}
+            {{- $extraEnv = omit $extraEnv "GOMEMLIMIT" }}
+            {{- end }}
+            {{- range $k, $v := $extraEnv }}
             - name: {{ $k }}
               value: {{ $v | quote }}
             {{- end }}
-          {{- end }}
+            {{- /* A GOMEMLIMIT in extraEnv replaces the one derived from the memory limit. */}}
+            {{- if hasKey $extraEnv "GOMEMLIMIT" }}
+            {{- if not (kindIs "string" (get $extraEnv "GOMEMLIMIT")) }}
+            {{- fail "extraEnv.GOMEMLIMIT must be a quoted string, for example \"1500MiB\" or \"off\"" }}
+            {{- end }}
+            {{- else }}
+            {{- with include "nico-rest-site-manager.goMemLimit" .Values.resources }}
+            - name: GOMEMLIMIT
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
           volumeMounts:
             - name: credsmgr-client
               mountPath: /etc/credsmgr-client

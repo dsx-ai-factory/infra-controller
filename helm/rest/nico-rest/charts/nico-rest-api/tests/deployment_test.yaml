@@ -79,3 +79,86 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: extraEnv must not override chart-managed variable CONFIG_FILE_PATH
+
+  - it: sets GOMEMLIMIT to 85 percent of the memory limit
+    template: deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: GOMEMLIMIT
+            value: 435MiB
+
+  - it: renders an extraEnv GOMEMLIMIT once in place of the derived value
+    template: deployment.yaml
+    set:
+      extraEnv:
+        GOMEMLIMIT: "off"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: GOMEMLIMIT
+            value: "off"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: GOMEMLIMIT
+          any: true
+          count: 1
+
+  # An unquoted off in a values file reaches the chart as this boolean.
+  - it: rejects an extraEnv GOMEMLIMIT that is not a string
+    template: deployment.yaml
+    set:
+      extraEnv:
+        GOMEMLIMIT: false
+    asserts:
+      - failedTemplate:
+          errorMessage: extraEnv.GOMEMLIMIT must be a quoted string, for example "1500MiB" or "off"
+
+  - it: derives GOMEMLIMIT from a limit in Gi when the extraEnv GOMEMLIMIT is null
+    template: deployment.yaml
+    set:
+      resources:
+        limits:
+          memory: 1Gi
+      extraEnv:
+        GOMEMLIMIT: null
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: GOMEMLIMIT
+            value: 870MiB
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: GOMEMLIMIT
+          any: true
+          count: 1
+
+  - it: sets no GOMEMLIMIT for a fractional memory limit
+    template: deployment.yaml
+    set:
+      resources:
+        limits:
+          memory: 1.5Gi
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: GOMEMLIMIT
+          any: true
+
+  - it: sets no GOMEMLIMIT without a memory limit
+    template: deployment.yaml
+    set:
+      resources:
+        limits: null
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: GOMEMLIMIT
+          any: true

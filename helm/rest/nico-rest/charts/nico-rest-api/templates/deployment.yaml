@@ -60,12 +60,28 @@ spec:
             {{- if .Values.caBundle }}
             {{- $reservedEnv = append $reservedEnv "SSL_CERT_FILE" }}
             {{- end }}
-            {{- range $k, $v := .Values.extraEnv }}
+            {{- $extraEnv := .Values.extraEnv | default dict }}
+            {{- /* A null GOMEMLIMIT counts as unset. */}}
+            {{- if kindIs "invalid" (get $extraEnv "GOMEMLIMIT") }}
+            {{- $extraEnv = omit $extraEnv "GOMEMLIMIT" }}
+            {{- end }}
+            {{- range $k, $v := $extraEnv }}
             {{- if has $k $reservedEnv }}
             {{- fail (printf "extraEnv must not override chart-managed variable %s" $k) }}
             {{- end }}
             - name: {{ $k }}
               value: {{ $v | quote }}
+            {{- end }}
+            {{- /* A GOMEMLIMIT in extraEnv replaces the one derived from the memory limit. */}}
+            {{- if hasKey $extraEnv "GOMEMLIMIT" }}
+            {{- if not (kindIs "string" (get $extraEnv "GOMEMLIMIT")) }}
+            {{- fail "extraEnv.GOMEMLIMIT must be a quoted string, for example \"1500MiB\" or \"off\"" }}
+            {{- end }}
+            {{- else }}
+            {{- with include "nico-rest-api.goMemLimit" .Values.resources }}
+            - name: GOMEMLIMIT
+              value: {{ . | quote }}
+            {{- end }}
             {{- end }}
             {{- if .Values.caBundle }}
             - name: SSL_CERT_FILE
