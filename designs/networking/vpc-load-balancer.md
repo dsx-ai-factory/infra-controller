@@ -449,7 +449,7 @@ gw_max_vpcs_per_dpu = 20
 gw_standby_prepend = 5   # default
 
 [tray_internet]
-vlans = [3901, 3902, 3903, 3904]
+vlans = [2994, 2995, 2996, 2997]
 link_pool = "100.127.0.0/24"
 peer_asn = 65100
 egress_pool = "203.0.113.128/25"
