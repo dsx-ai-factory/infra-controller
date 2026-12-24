@@ -96,6 +96,7 @@ pub mod pci;
 pub mod power_manager;
 pub mod power_shelf;
 pub mod predicted_machine_interface;
+pub mod public_ip;
 pub mod rack;
 pub mod rack_type;
 pub mod redfish;
