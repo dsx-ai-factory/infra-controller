@@ -36,6 +36,18 @@ tests:
           path: spec.template.metadata.annotations["checksum/config"]
           pattern: ^[0-9a-f]{64}$
 
+  - it: keeps both worker checksums when podAnnotations sets the same key
+    set:
+      podAnnotations:
+        checksum/config: user-value
+    asserts:
+      - template: deployment-cloud-worker.yaml
+        matchRegex: &checksum
+          path: spec.template.metadata.annotations["checksum/config"]
+          pattern: ^[0-9a-f]{64}$
+      - template: deployment-site-worker.yaml
+        matchRegex: *checksum
+
   - it: sets GOMEMLIMIT to 85 percent of each worker's own memory limit
     asserts:
       - template: deployment-site-worker.yaml

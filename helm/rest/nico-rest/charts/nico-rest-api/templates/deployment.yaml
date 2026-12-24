@@ -20,14 +20,16 @@ spec:
       annotations:
         # The API reads its config only at startup, so roll the pod when it changes.
         checksum/config: {{ include (print .Template.BasePath "/configmap.yaml") . | sha256sum }}
-        {{- with omit (.Values.podAnnotations | default dict) "checksum/config" }}
-        {{- toYaml . | nindent 8 }}
-        {{- end }}
+        {{- $annotations := omit (.Values.podAnnotations | default dict) "checksum/config" }}
         {{- /* The CA bundle is mounted with subPath, which does not propagate
                ConfigMap updates. Annotate the pod template with the rendered
                bundle's checksum so a caBundle change rolls the Deployment. */}}
         {{- if .Values.caBundle }}
         checksum/ca-bundle: {{ include (print .Template.BasePath "/ca-bundle-configmap.yaml") . | sha256sum }}
+        {{- $annotations = omit $annotations "checksum/ca-bundle" }}
+        {{- end }}
+        {{- with $annotations }}
+        {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
       {{- with .Values.global.imagePullSecrets }}
