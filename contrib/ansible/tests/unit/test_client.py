@@ -248,6 +248,75 @@ class TestNicoClientListAllExtended:
         assert len(result) == 2
 
     @patch('module_utils.client.open_url')
+    def test_proxy_complete_response_passes(self, mock_open_url):
+        """require_complete accepts a proxy response holding every record."""
+        module = MagicMock()
+        module.params = {
+            'api_url': 'https://api.example.com',
+            'api_token': 'tok',
+            'org': 'myorg',
+            'api_path_prefix': 'carbide',
+        }
+        client = NicoClient(module)
+
+        items = [{'id': str(i)} for i in range(20)]
+        mock_resp = MagicMock()
+        mock_resp.getcode.return_value = 200
+        mock_resp.read.return_value = json.dumps(items).encode()
+        mock_resp.headers = {'X-Pagination': json.dumps({'total': 20})}
+        mock_open_url.return_value = mock_resp
+
+        result = client.list_all('/v2/org/{org}/nico/vpc', require_complete=True)
+        assert len(result) == 20
+        assert not module.fail_json.called
+
+    @patch('module_utils.client.open_url')
+    def test_proxy_partial_response_fails(self, mock_open_url):
+        """require_complete rejects a truncated proxy response loudly."""
+        module = MagicMock()
+        module.params = {
+            'api_url': 'https://api.example.com',
+            'api_token': 'tok',
+            'org': 'myorg',
+            'api_path_prefix': 'carbide',
+        }
+        client = NicoClient(module)
+
+        items = [{'id': str(i)} for i in range(20)]
+        mock_resp = MagicMock()
+        mock_resp.getcode.return_value = 200
+        mock_resp.read.return_value = json.dumps(items).encode()
+        mock_resp.headers = {'X-Pagination': json.dumps({'total': 21})}
+        mock_open_url.return_value = mock_resp
+
+        client.list_all('/v2/org/{org}/nico/vpc', require_complete=True)
+        assert module.fail_json.called
+        assert 'complete list' in module.fail_json.call_args.kwargs['msg']
+
+    @patch('module_utils.client.open_url')
+    def test_proxy_partial_response_silent_without_require_complete(self, mock_open_url):
+        """Without require_complete the historical partial-result behavior is kept."""
+        module = MagicMock()
+        module.params = {
+            'api_url': 'https://api.example.com',
+            'api_token': 'tok',
+            'org': 'myorg',
+            'api_path_prefix': 'carbide',
+        }
+        client = NicoClient(module)
+
+        items = [{'id': str(i)} for i in range(20)]
+        mock_resp = MagicMock()
+        mock_resp.getcode.return_value = 200
+        mock_resp.read.return_value = json.dumps(items).encode()
+        mock_resp.headers = {'X-Pagination': json.dumps({'total': 21})}
+        mock_open_url.return_value = mock_resp
+
+        result = client.list_all('/v2/org/{org}/nico/vpc')
+        assert len(result) == 20
+        assert not module.fail_json.called
+
+    @patch('module_utils.client.open_url')
     def test_proxy_mode_client_side_filter(self, mock_open_url):
         """Proxy mode filters results client-side when params are given."""
         module = MagicMock()

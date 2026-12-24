@@ -1,7 +1,9 @@
 # Getting Started with the NICo Ansible Collection
 
 The `nvidia.infra_controller` Ansible collection provides modules for managing every NICo resource
-from your playbooks — machines, VPCs, allocations, instances, networking, and more.
+from your playbooks — machines, VPCs, allocations, instances, networking, and more — plus the
+`nvidia.infra_controller.nico` inventory plugin, which turns NICo instances (and, before
+provisioning, unattached Machines) into inventory hosts.
 
 ## Installation
 
@@ -86,6 +88,30 @@ completes. If a run fails ambiguously (for example, on a timeout), wait for
 reconciliation and look the VPC up by the stable `id` you supplied — for
 example with `vpc_info` — before rerunning the task, rather than retrying
 immediately.
+
+## Inventory
+
+The `nvidia.infra_controller.nico` inventory plugin discovers NICo instances as
+inventory hosts. Set `NVIDIA_NICO_API_URL`, `NVIDIA_NICO_API_TOKEN`, and
+`NVIDIA_NICO_ORG` on the controller. Save the following example as `nico.yml`,
+replace the Site ID, then run `ansible-inventory -i nico.yml --graph`:
+
+```yaml
+plugin: nvidia.infra_controller.nico
+site_ids:
+  - 550e8400-e29b-41d4-a716-446655440000
+```
+
+By default, the plugin includes only `Ready` instances; set `statuses: []` to
+include every status. Run `ansible-doc -t inventory nvidia.infra_controller.nico`
+to see all options.
+
+For hardware automation before provisioning, add `include_machines: true` with
+`include_instances: false` to target unattached Machines instead — the Instance
+list requires a Tenant Admin role, while listing Machines accepts a Provider
+Admin/Viewer or a privileged Tenant Admin (see the
+[collection README](https://github.com/dsx-ai-factory/infra-controller/blob/main/contrib/ansible/README.md#machines-without-instances)
+for the full inventory contract, including permissions and caching).
 
 ## Module reference
 
