@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use carbide_uuid::machine::MachineId;
 
@@ -63,15 +63,6 @@ pub(super) fn main_sync(
                 .with_perms(0o755)
                 .with_exec_on_change(),
         ),
-        (
-            "/run/otelcol-contrib/machine-id".into(),
-            duppet::FileSpec::new().with_content(build_otel_machine_id_file_content(machine_id)),
-        ),
-        (
-            "/run/otelcol-contrib/host-machine-id".into(),
-            duppet::FileSpec::new()
-                .with_content(build_otel_host_machine_id_file_content(host_machine_id)),
-        ),
         // September 30, 2025.
         //
         // /etc/rc.local was added as a workaround for a bug pre-HBN 1.5,
@@ -89,9 +80,56 @@ pub(super) fn main_sync(
             duppet::FileSpec::new().with_ensure(FileEnsure::Absent),
         ),
     ]);
+    let duppet_files = duppet_files
+        .into_iter()
+        .chain(otel_resource_files(
+            Path::new(OTEL_RESOURCE_DIR),
+            machine_id,
+            host_machine_id,
+        ))
+        .collect();
     if let Err(e) = duppet::sync(duppet_files, sync_options) {
         tracing::error!(error = %e, "error during duppet run")
     }
+}
+
+/// The directory nico-otelcol reads its machine resource attributes from, on
+/// the DPU OS and, through a hostPath mount, on DPF.
+const OTEL_RESOURCE_DIR: &str = "/run/otelcol-contrib";
+
+/// Writes only the files nico-otelcol reads its `machine.id` and
+/// `host.machine.id` resource attributes from. A containerized (DPF) agent
+/// owns none of the DPU OS files [`main_sync`] manages, but its logs are still
+/// shipped by nico-otelcol, which labels them from these files.
+pub(super) fn sync_otel_resource_files(
+    sync_options: SyncOptions,
+    machine_id: &MachineId,
+    host_machine_id: &MachineId,
+) {
+    let files = otel_resource_files(Path::new(OTEL_RESOURCE_DIR), machine_id, host_machine_id)
+        .into_iter()
+        .collect();
+    if let Err(e) = duppet::sync(files, sync_options) {
+        tracing::error!(error = %e, "error writing the OpenTelemetry resource files")
+    }
+}
+
+fn otel_resource_files(
+    dir: &Path,
+    machine_id: &MachineId,
+    host_machine_id: &MachineId,
+) -> [(PathBuf, duppet::FileSpec); 2] {
+    [
+        (
+            dir.join("machine-id"),
+            duppet::FileSpec::new().with_content(build_otel_machine_id_file_content(machine_id)),
+        ),
+        (
+            dir.join("host-machine-id"),
+            duppet::FileSpec::new()
+                .with_content(build_otel_host_machine_id_file_content(host_machine_id)),
+        ),
+    ]
 }
 
 // Write "machine.id=<value>" to a file so the OpenTelemetry collector can apply it as a resource
@@ -104,4 +142,46 @@ fn build_otel_machine_id_file_content(machine_id: &MachineId) -> String {
 // resource attribute.
 fn build_otel_host_machine_id_file_content(host_machine_id: &MachineId) -> String {
     format!("host.machine.id={host_machine_id}\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::duppet::SummaryFormat;
+
+    /// The files nico-otelcol reads its machine resource attributes from, in
+    /// the `key=value` form its `fileresource` processor expects.
+    #[test]
+    fn otel_resource_files_carry_the_machine_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let machine_id: MachineId = "fm100dsasb5dsh6e6ogogslpovne4rj82rp9jlf00qd7mcvmaadv85phk3g"
+            .parse()
+            .unwrap();
+        let host_machine_id: MachineId =
+            "fm100htjsaledfasinabqqer70e2ua5ksqj4kfjii0v0a90vulps48c1h7g"
+                .parse()
+                .unwrap();
+        let files = otel_resource_files(dir.path(), &machine_id, &host_machine_id)
+            .into_iter()
+            .collect();
+        duppet::sync(
+            files,
+            SyncOptions {
+                dry_run: false,
+                quiet: true,
+                no_color: true,
+                summary_format: SummaryFormat::PlainText,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("machine-id")).unwrap(),
+            format!("machine.id={machine_id}\n")
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("host-machine-id")).unwrap(),
+            format!("host.machine.id={host_machine_id}\n")
+        );
+    }
 }
