@@ -160,7 +160,7 @@ json-patch = "4.2.0"
 jsonwebtoken = "12.0.0"
 k8s-openapi = "0.27.0"
 kmip-ttlv = "0.3.5"
-kube = { version = "3.0.0", default-features = false }
+kube = { version = "5.3.0", default-features = false }
 lazy_static = "1.5.0"
 libc = "0.2.176"
 libfuzzer-sys = "0.4"
