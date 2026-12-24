@@ -1,0 +1,5 @@
+version = 3
+
+[[plugins."io.containerd.transfer.v1.local".unpack_config]]
+  platform = "linux/arm64"
+  snapshotter = "native"
