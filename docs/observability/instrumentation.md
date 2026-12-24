@@ -360,6 +360,12 @@ and fails if any production framework counter or histogram -- other than a
 exporter -- is missing a catalogue row. An unchecked metric can enter through the current
 generator only when it appears in that carbide-api scrape; compatibility metrics owned by
 other binaries remain outside the catalogue. New checked metrics cannot land undocumented.
+The check also covers observable gauges registered directly on a meter with a literal
+`carbide_` name, such as `meter.u64_observable_gauge("carbide_queue_depth")`. The same
+builder chain must supply a string literal to `with_description`. If the catalogue row is
+missing, the check fails and `--fix` adds the row using that description. A gauge that sets
+`with_unit` fails the check, because the unit adds a suffix to the exported name. Gauges with
+runtime-built names enter the catalogue when the integration test scrapes them.
 Precisely matching unchecked declarations to exported families remains tracked in
 [#3221](https://github.com/dsx-ai-factory/infra-controller/issues/3221).
 
